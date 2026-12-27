@@ -2507,7 +2507,7 @@ order.
       through. Where only the computation tells the size, as for `transitive_closure`, memory is reserved
       in a way that can fail. Both raise `LimitExceededError`, and so does a generator whose graph no
       version holds.
-111. **A ref is read, asked for its name, and read again (issues #537, #541).** Decision 85 made ref
+111. **A ref is read, asked for its name, and read again (issues #537, #541, #542).** Decision 85 made ref
      names exact. But a reader asked how a file is spelled after it had read it, and took "no other
      spelling found" for proof that the file system tells case apart. When somebody deleted the file
      in between, `MAIN` held the commit of `main`, and the lock file of `foo` was a corrupted ref.
@@ -2528,13 +2528,30 @@ order.
        for every ref alone made it quadratic where nobody tells real names: 4 seconds instead of 0.3
        for 2,000 refs behind a link. The groups are small on POSIX, where their files are open
        meanwhile.
-     - **Writers that create two spellings of a name give way to each other.** Where file names tell
-       case apart, `main` and `MAIN` have different locks, and two writers that started together
-       created both. Now each one creates its lock first and then looks, for locks before refs. So
-       at least one of them sees the other, and starts again after a pause of random length.
+     - **Writers that create refs that exclude each other give way to each other.** `a` and `a/b`
+       cannot both exist, nor can `main` and `MAIN`, but they have different locks (the latter where
+       file names tell case apart). Two writers that started together created both spellings, and
+       `a` and `a/b` ended in an error of the file system. Now each one creates its lock first and
+       then looks, for the locks of all refs that would exclude its own before the refs themselves.
+       So at least one of them sees the other, and starts again after a pause of random length.
        Rejected: one lock file for all spellings (for a ref `MAIN`, an earlier version would hold
        another lock than this one, and a move could be lost), and one for all creations (a writer
        that crashed would stop them all).
+     - **One rule for all pairs (#542).** The first version of this knew other spellings only,
+       because that was the finding, and the next review found the same mistake one step further on.
+       What excludes a ref follows from the two names, so one function answers for all of them now,
+       and one table tries every operation beside every state of another ref against a model that
+       knows the names only. It found what no review had: a crash leaves the temporary file beside
+       the lock, and the two were taken for a ref.
+     - **What others do in between is no error of the file system.** A directory can appear in the
+       place of a ref, a ref in the place of its directory, and a directory can go. The kind of the
+       error tells these cases, and the writer starts again; a look at the directory afterwards
+       would be about another moment. Earlier versions do not look for locks, so this is also how
+       one gets along with them.
+     - **A lock left behind stops the names around it.** `a.lock` keeps `a/b` from being created
+       until somebody deletes it, which the error asks for. Rejected: ignoring it once there are
+       other refs below `a` (one more rule, for a lock that can hardly come into being then), and
+       deleting old locks (a writer can be slow).
      - **One commit ID is not a list of them.** For Python and its type checkers a `str` is an
        iterable of `str`, so `gc(keep_commits=commit_id)` is an error only because `gc` says so. An
        empty text used to keep nothing. `Graph.add_nodes("abc")` still adds three nodes, as in
@@ -2607,3 +2624,46 @@ order.
       ends with a bare hyphen is excluded (`[--z]`). The same rules give a meaning to classes that we
       refused, such as `[a-k-z]` (their own example), `[\d-a]` and `[a--[b]]`. The test derives every class
       of up to five tokens from the grammar.
+104. **A blank node belongs to one dataset, and a triple to a graph, not to an edge (0.5, second review
+    of ontologies and SHACL: #464, #466, #469, #471, #480, #483).** Three of the six findings took a
+    record for what it stands for: a label for a blank node, a parallel edge for a triple.
+    - **Versions share the blank nodes of the last version that both contain (#466, #471).** Labels say
+      how a node is described, so equal ones prove nothing. `integrate` looked for edges that both
+      versions still have, and a graph with a blank name became another one when it had lost its last old
+      triple. SHACL compared labels, and accepted the node of an unrelated document that is described
+      alike. One module (`rdf/blank.rs`) answers both now, from the histories: a label is shared if one of
+      the best common versions, which a merge would start from, has it anywhere. Rejected: following each
+      node through the commits (a node that is removed and added again under its label would be new, as
+      in no other part of the library); a mark in the snapshot that says where a node comes from (the
+      format would have to change, and edits by hand would not have it).
+    - **What cannot be known is not shared.** Documents, other lineages and what lies before a cut
+      (`without_history`) have no known common version with the data. A constant with such a node equals
+      nothing, so a gate says no where it said yes. The version that was cut is known on both sides.
+    - **The shapes keep their version, not their labels in the data.** Results name shapes and constants
+      as the shapes graph does. Rejected: new labels for the blank nodes of the shapes when they meet the
+      data (results would have names that nobody has written, and other ones after an update), and
+      refusing blank nodes in `sh:hasValue` (the Recommendation allows them, and they mean something
+      where shapes and data are graphs of one dataset). The price is that shapes from a snapshot keep its
+      history.
+    - **Queries see a stand-in.** SPARQL compares node IDs, so a parameter that the data does not share
+      enters a query under a label that no node of the data has. It begins with U+EFFFF, the last
+      character that a label can begin with, so that it is the last one in every order. Whether a label is
+      free is asked of the nodes alone. The labels inside triple terms are in an index that costs a pass
+      over the data, which an update must not pay for.
+    - **Unions lose a triple with the last graph that has it (#480).** The conservative policy rebuilt when
+      an edge went whose triple another selected graph still had. It follows the commits of a path and
+      asks after each what the graphs have. Rejected: the net change alone (a triple that goes and comes
+      back would count as kept, which this policy does not promise), and a count for every triple in the
+      index (memory for all of them, for a question about a few).
+    - **One place writes the weight of a pair (#464).** `materialize` and `integrate` put edges into the
+      graph themselves and wrote the weight of the new edge over a smaller one. They ask the multigraph
+      code now (`Graph::add_records`), and in debug builds every commit checks that the weight of
+      each pair that it touched is the smallest of its edges.
+    - **Ontologies are read by the rule of decision 103.** `align`, `repair` and `integrate` refuse edges
+      that are no triples in what they read, and in what they write. The ends of a correspondence must
+      be absolute IRIs, whether an ontology knows them or not (#483), so `Correspondence::triple` can
+      fail. A report that cannot be written is an error and no panic (#469).
+    - **A reasoner knows its numbers.** The WebAssembly answer of an index listed a million triples to
+      count them. All but one of the numbers are sizes of relations. The last one, how many facts are no
+      RDF triples, is counted once and then follows the updates. Rejected: leaving the numbers out (the
+      Studio shows them after every commit).

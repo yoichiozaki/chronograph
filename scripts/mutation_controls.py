@@ -103,6 +103,7 @@ DATALOG_CHANGES = "crates/chronograph-core/src/datalog/changes.rs"
 DATALOG_EDB = "crates/chronograph-core/src/datalog/edb.rs"
 DATALOG_FORECAST = "crates/chronograph-core/src/datalog/forecast.rs"
 DATALOG_SYNTAX = "crates/chronograph-core/src/datalog/syntax.rs"
+RDF_BLANK = "crates/chronograph-core/src/rdf/blank.rs"
 RDF_CANON = "crates/chronograph-core/src/rdf/canon.rs"
 RDF_DATASET = "crates/chronograph-core/src/rdf/dataset.rs"
 RDF_GRAPHS = "crates/chronograph-core/src/rdf/graphs.rs"
@@ -120,6 +121,7 @@ SHACL_API = "crates/chronograph-core/src/shacl/mod.rs"
 SHACL_SHAPES = "crates/chronograph-core/src/shacl/shapes.rs"
 SHACL_DEPS = "crates/chronograph-core/src/shacl/deps.rs"
 SHACL_EVAL = "crates/chronograph-core/src/shacl/eval.rs"
+SHACL_QUERIES = "crates/chronograph-core/src/shacl/sparql.rs"
 SPARQL_PARSER = "crates/chronograph-core/src/sparql/parser.rs"
 SPARQL_ALGEBRA = "crates/chronograph-core/src/sparql/algebra.rs"
 SPARQL_EVAL = "crates/chronograph-core/src/sparql/eval.rs"
@@ -402,8 +404,8 @@ MUTATIONS = [
     Mutation(
         "a ref update ignores the expected commit (no compare-and-swap)",
         REPO,
-        "        let actual = self.get_ref(name)?;\n        if actual != expected {",
-        "        let actual = self.get_ref(name)?;\n        if false && actual != expected {",
+        "        let refused = if actual != expected {",
+        "        let refused = if false && actual != expected {",
         "ref_updates_compare_and_swap",
     ),
     Mutation(
@@ -433,6 +435,14 @@ MUTATIONS = [
         "        let in_order = handles.is_sorted();",
         "        let in_order = true;",
         "tests::a_version_filled_in_one_pass_is_the_one_that_edits_make",
+        target="lib",
+    ),
+    Mutation(
+        "an inferred or integrated triple gives its weight to a pair that has a cheaper edge",
+        MULTI,
+        "                Some((w, _)) if p.least < w => {",
+        "                Some((w, _)) if p.least != w => {",
+        "ontology::tests::what_is_written_keeps_the_smallest_weight_of_a_pair",
         target="lib",
     ),
     Mutation(
@@ -760,26 +770,42 @@ MUTATIONS = [
     Mutation(
         "a ref is created beside one whose name differs only in letter case",
         REPO,
-        "                if found != part && found.eq_ignore_ascii_case(part) {\n",
-        "                if false && found != part && found.eq_ignore_ascii_case(part) {\n",
+        "                found.eq_ignore_ascii_case(part)\n",
+        "                found == part\n",
         "names_that_differ_only_in_case_never_share_a_ref",
         target="repository",
     ),
     Mutation(
         "a ref is not created if another writer removes one of its directories meanwhile",
         REPO,
-        "                    && missing.last().is_some_and(|d| d.parent().is_some())\n",
-        "                    && missing.is_empty()\n",
+        "                    io::ErrorKind::NotFound\n                    | io::ErrorKind::AlreadyExists\n",
+        "                    io::ErrorKind::AlreadyExists\n",
         "repo::tests::a_ref_is_created_whoever_removes_its_directories",
         target="lib",
     ),
     Mutation(
         "two writers create refs whose names differ only in letter case at the same moment",
         REPO,
-        "                    .check_other_locks(name)\n                    .and_then(|()| self.check_new_ref(name))\n",
-        "                    .check_new_ref(name)\n",
+        "                    (locked != part || !is_last).then_some(Held::Lock(path))\n",
+        "                    (locked == part && !is_last).then_some(Held::Lock(path))\n",
         "repo::tests::a_ref_is_not_created_beside_one_that_is_being_created",
         target="lib",
+    ),
+    Mutation(
+        "a ref does not wait for the lock of a ref above it",
+        REPO,
+        "                    (locked != part || !is_last).then_some(Held::Lock(path))\n",
+        "                    (locked != part).then_some(Held::Lock(path))\n",
+        "refs_beside_everything_that_there_can_be_of_another",
+        target="repository",
+    ),
+    Mutation(
+        "the lock of a ref below a new one counts as a ref",
+        REPO,
+        "                Some(Held::Lock(path))\n            } else if check_ref_name(&name).is_ok() {\n",
+        "                Some(Held::Ref)\n            } else if check_ref_name(&name).is_ok() {\n",
+        "a_new_ref_is_refused_for_the_strongest_reason",
+        target="repository",
     ),
     Mutation(
         "a look at a ref counts although another file has taken its place",
@@ -1519,8 +1545,8 @@ MUTATIONS = [
     Mutation(
         "the conservative SHACL policy maintains removals without reporting a rebuild",
         SHACL_API,
-        "first_removal(c, to, &path, graphs)",
-        "first_removal(c, to, &path, graphs).filter(|_| false)",
+        "first_removal(c, me, to, &path, graphs)",
+        "first_removal(c, me, to, &path, graphs).filter(|_| false)",
         "shacl_conservative_policy_rebuilds_after_a_removal",
     ),
     Mutation(
@@ -1552,6 +1578,38 @@ MUTATIONS = [
         "    Compiler::run(g, &kinds, &components, &in_order(g, &shapes)?, true)?;\n",
         "",
         "unused_definitions_are_checked_but_change_no_validation",
+        target="shacl",
+    ),
+    Mutation(
+        "a blank node of the shapes graph equals the one of the data that has its label",
+        SHACL_EVAL,
+        "if !(values.contains(t) && self.shared.has_term(t)) {",
+        "if !values.contains(t) {",
+        "a_blank_node_of_the_shapes_graph_is_one_of_the_data_only_if_they_share_it",
+        target="shacl",
+    ),
+    Mutation(
+        "a query takes a parameter for the blank node of the data that has its label",
+        SHACL_QUERIES,
+        "        if shared.has_term(id) {\n",
+        "        if shared.has_term(id) || self.labels.is_empty() {\n",
+        "a_blank_node_of_the_shapes_graph_is_one_of_the_data_only_if_they_share_it",
+        target="shacl",
+    ),
+    Mutation(
+        "a SHACL validator goes on with the shared blank nodes of the version that it left",
+        SHACL_API,
+        "            && inner.shapes.shared(compared, to) != *shared\n",
+        "            && inner.shapes.shared(compared, to) != *shared\n            && false\n",
+        "validations_follow_the_blank_nodes_that_the_shapes_graph_shares_with_the_data",
+        target="shacl",
+    ),
+    Mutation(
+        "a validation report makes one node of a shape and a focus node with its label",
+        SHACL_API,
+        "            twice.retain(|label| !shared.has(label));\n",
+        "            twice.retain(|label| false && !shared.has(label));\n",
+        "reports_keep_the_blank_nodes_of_the_shapes_graph_and_of_the_data_apart",
         target="shacl",
     ),
     Mutation(
@@ -1868,6 +1926,14 @@ MUTATIONS = [
         target="lib",
     ),
     Mutation(
+        "a triple is deleted from a union of graphs that still has it in another graph",
+        RDF_GRAPHS,
+        "        if !is_union {\n            return;\n",
+        "        if true {\n            return;\n",
+        "ontology::tests::a_triple_leaves_a_union_with_the_last_graph_that_has_it",
+        target="lib",
+    ),
+    Mutation(
         "list rules read lists that do not end in rdf:nil",
         ONTOLOGY_RULES,
         '"lmember(L, X) :- lcell(L, C), lend(C), t(C, rdf:first, X).",',
@@ -1966,10 +2032,18 @@ MUTATIONS = [
     ),
     Mutation(
         "blank nodes of two ontologies with the same label become one node",
-        RDF_MAPPING,
-        "    labels_apart(&labels, &taken)\n",
-        "    labels_apart(&labels, &taken).into_iter().take(0).collect()\n",
+        RDF_BLANK,
+        "    labels_apart(&new, &taken)\n",
+        "    labels_apart(&new, &taken).into_iter().take(0).collect()\n",
         "ontology::tests::unions_are_rdf_merges",
+        target="lib",
+    ),
+    Mutation(
+        "a graph with a blank name is another one once the triple is gone that it had",
+        RDF_BLANK,
+        "    for ((_, key), _) in edges.iter().filter(|(_, there)| **there) {",
+        "    for ((_, key), _) in edges.iter().filter(|(_, there)| **there && false) {",
+        "ontology::tests::versions_share_a_blank_node_wherever_it_is_now",
         target="lib",
     ),
     Mutation(

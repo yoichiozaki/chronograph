@@ -1814,6 +1814,24 @@ fn assert_same_facts(x: &Reasoner, y: &Reasoner, what: &str) {
         "{what}"
     );
     assert_eq!(x.inconsistencies(), y.inconsistencies(), "{what}");
+    for r in [x, y] {
+        let counts = r.counts();
+        let counted = [
+            counts.triples,
+            counts.inferred,
+            counts.classes,
+            counts.unsatisfiable_classes,
+            counts.inconsistencies,
+        ];
+        let listed = [
+            r.triples().len(),
+            r.inferred().len(),
+            r.classes().len(),
+            r.unsatisfiable_classes().len(),
+            r.inconsistencies().len(),
+        ];
+        assert_eq!(counted, listed.map(|n| n as u64), "{what}");
+    }
 }
 
 /// `changes` between two versions, both ways, lists what `triples`, `unsatisfiable_classes` and
@@ -1842,6 +1860,8 @@ fn assert_changes(a: &Reasoner, b: &Reasoner, what: &str) -> usize {
 #[test]
 fn incremental_reasoning_equals_fresh_reasoning_on_random_histories() {
     let mut updates = [0u32; 3];
+    // Updates that changed the number of facts that are no RDF triples, which they knew.
+    let mut counted = 0;
     let mut changes = 0;
     for seed in 0..10u64 {
         for profile in [Profile::Rdfs, Profile::OwlRl] {
@@ -1859,6 +1879,7 @@ fn incremental_reasoning_equals_fresh_reasoning_on_random_histories() {
             let mut dynamic = Reasoner::build_with(&root, profile, options).unwrap();
             let mut conservative = Reasoner::build(&root, profile).unwrap();
             let from_root = dynamic.clone();
+            from_root.counts();
             let mut tip = root;
             for step in 0..10 {
                 let mut g = tip.branch();
@@ -1883,6 +1904,8 @@ fn incremental_reasoning_equals_fresh_reasoning_on_random_histories() {
                 let parents = (dynamic.clone(), conservative.clone());
                 dynamic = dynamic.at(&tip).unwrap();
                 conservative = conservative.at(&tip).unwrap();
+                let known = dynamic.generalized.get();
+                counted += u32::from(known.is_some_and(|n| Some(n) != parents.0.generalized.get()));
                 let what = format!("seed {seed} {profile:?} step {step}");
                 for (old, new) in [
                     (&parents.0, &dynamic),
@@ -1909,8 +1932,8 @@ fn incremental_reasoning_equals_fresh_reasoning_on_random_histories() {
     // The histories exercise incremental updates under both policies and rebuilds.
     assert!(updates.iter().all(|&n| n > 10), "{updates:?}");
     assert!(
-        changes > 50,
-        "{changes} classes and inconsistencies changed"
+        changes > 50 && counted > 10,
+        "{changes} classes and inconsistencies changed, {counted} counts"
     );
 }
 
@@ -1934,10 +1957,22 @@ fn changes_after_one_triple_read_little_of_many_entailments() {
     let options = DatalogOptions::new().with_policy(UpdatePolicy::Dynamic);
     for profile in [Profile::Rdfs, Profile::OwlRl] {
         let r = Reasoner::build_with(&base, profile, options).unwrap();
+        let before = r.counts();
         let mut w = r.snapshot().branch();
         put(&mut w, &id(":new"), &id("rdf:type"), &id(":C100"));
+        take(&DIFF_WORK);
         let next = r.at(&w.commit("one instance")).unwrap();
         assert_eq!(next.mode(), UpdateMode::Incremental);
+        // The update has counted what it changed, so nobody has to read all triples again.
+        let read = take(&DIFF_WORK);
+        assert!(
+            0 < read && read < 2_000,
+            "read {read} of {} facts",
+            r.fact_count()
+        );
+        assert!(next.generalized.get().is_some());
+        let inferred = next.counts().inferred;
+        assert!(before.inferred < inferred && inferred == next.inferred().len() as u64);
         let mut other = r.snapshot().branch();
         other
             .remove_parallel_edge(&id(":i7"), &id(":C7"), &id("rdf:type"))
@@ -2044,6 +2079,81 @@ fn selected_graphs_are_reasoned_over_as_one_graph() {
         dynamic[0] > 200 && conservative[0] > 50 && conservative[1] > 50,
         "{modes:?}"
     );
+}
+
+/// The conservative policy asks what a commit takes from the union of the graphs, not from one of them.
+#[test]
+fn a_triple_leaves_a_union_with_the_last_graph_that_has_it() {
+    use crate::shacl::{Shapes, Validator};
+    let names = [None, Some("urn:g"), Some("urn:h"), Some("urn:other")];
+    let graphs = Graphs::union(names[..3].iter().copied()).unwrap();
+    let everything =
+        "PREFIX sh: <http://www.w3.org/ns/shacl#> <urn:S> sh:targetNode <urn:a> ; sh:closed true .";
+    let shapes = Shapes::parse(everything, crate::rdf::Format::Turtle, None).unwrap();
+    // Updates after which nothing is gone although a graph has lost a triple, and rebuilds for a triple
+    // that a later commit has brought back.
+    let (mut withdrawn, mut restored) = (0, 0);
+    for seed in 0..40 {
+        let mut rng = Rng::new(480 + seed);
+        let mut g = Graph::new_multi(true);
+        let mut quads: BTreeSet<[&str; 3]> = BTreeSet::new();
+        let mut versions: Vec<(Snapshot, BTreeSet<[&str; 3]>)> = Vec::new();
+        for _ in 0..8 {
+            for _ in 0..1 + rng.below(3) {
+                let mut pick = |from: [&'static str; 2]| from[rng.below(2) as usize];
+                let (p, o) = (pick(["urn:p", "urn:q"]), pick(["urn:b", "urn:c"]));
+                let graph = names[rng.below(4) as usize];
+                let quad = [p, o, graph.unwrap_or_default()];
+                if quads.insert(quad) {
+                    put(&mut g, "urn:a", &edge_key(p, graph), o);
+                } else {
+                    quads.remove(&quad);
+                    g.remove_parallel_edge("urn:a", o, &edge_key(p, graph))
+                        .unwrap();
+                }
+            }
+            let selected = quads.iter().filter(|q| q[2] != "urn:other").copied();
+            versions.push((g.commit("step"), selected.collect()));
+        }
+        let union =
+            |v: usize| -> BTreeSet<_> { versions[v].1.iter().map(|q| (q[0], q[1])).collect() };
+        for (i, (old, of_old)) in versions.iter().enumerate() {
+            let options = DatalogOptions::new();
+            let reasoner = Reasoner::build_on(old, &graphs, Profile::Rdfs, options).unwrap();
+            let validator =
+                Validator::build_on(old, &graphs, &shapes, UpdatePolicy::Conservative).unwrap();
+            for (j, (new, of_new)) in versions.iter().enumerate().skip(i + 1) {
+                let first = (i + 1..=j).find(|&v| !union(v - 1).is_subset(&union(v)));
+                let (r, v) = (reasoner.at(new).unwrap(), validator.at(new).unwrap());
+                let found = [
+                    (r.mode(), r.stats().reason.clone(), r.stats().changed_facts),
+                    (
+                        v.mode(),
+                        v.stats().reason.clone(),
+                        v.stats().changed_triples,
+                    ),
+                ];
+                let what = format!("seed {seed}, from {i} to {j}");
+                for (mode, reason, changed) in found {
+                    let changes = union(i).symmetric_difference(&union(j)).count() as u64;
+                    assert_eq!(changed, changes, "{what}");
+                    match first {
+                        None => {
+                            assert_eq!((mode, reason), (UpdateMode::Incremental, None), "{what}")
+                        }
+                        Some(at) => {
+                            let version = format!("in version {} ", versions[at].0.version_id());
+                            assert_eq!(mode, UpdateMode::Rebuild, "{what}");
+                            assert!(reason.unwrap().contains(&version), "{what}");
+                        }
+                    }
+                }
+                withdrawn += u32::from(first.is_none() && !of_old.is_subset(of_new));
+                restored += u32::from(first.is_some() && union(i).is_subset(&union(j)));
+            }
+        }
+    }
+    assert!(withdrawn > 50 && restored > 50, "{withdrawn} {restored}");
 }
 
 #[test]
@@ -2453,8 +2563,14 @@ fn subsumptions_are_proposed_from_label_containment() {
         ),
         (&*id(":viral"), &*id(":hep"), "containment")
     );
-    assert_eq!(sub.triple(Vocabulary::Owl).1, id("rdfs:subClassOf"));
-    assert_eq!(sub.triple(Vocabulary::Skos).1, id("skos:broadMatch"));
+    assert_eq!(
+        sub.triple(Vocabulary::Owl).unwrap().1,
+        id("rdfs:subClassOf")
+    );
+    assert_eq!(
+        sub.triple(Vocabulary::Skos).unwrap().1,
+        id("skos:broadMatch")
+    );
     assert!(
         align(&a, &b, &AlignOptions::new())
             .unwrap()
@@ -2552,7 +2668,7 @@ fn coherent(a: &Snapshot, b: &Snapshot, kept: &[Correspondence]) -> bool {
     let mut g = integrate::union(a, b).unwrap().branch();
     let before = reason(&g.commit(""), Profile::OwlRl).unsatisfiable_classes();
     for c in kept {
-        let (s, p, o) = c.triple(Vocabulary::Owl);
+        let (s, p, o) = c.triple(Vocabulary::Owl).unwrap();
         put(&mut g, &s, &p, &o);
     }
     let after = reason(&g.commit(""), Profile::OwlRl).unsatisfiable_classes();
@@ -2626,7 +2742,7 @@ fn repair_removes_the_cheapest_conflicting_correspondence() {
                 let conflict = &r.conflicts[k];
                 assert!(conflict.correspondences.contains(&removal.index));
                 assert_eq!(conflict.explanation[0].relation, "unsat");
-                let (s, p, o) = r.alignment[removal.index].triple(Vocabulary::Owl);
+                let (s, p, o) = r.alignment[removal.index].triple(Vocabulary::Owl).unwrap();
                 assert!(
                     conflict
                         .explanation
@@ -2786,7 +2902,7 @@ fn exact_repairs_are_minimal_against_brute_force() {
             );
             if alignment
                 .iter()
-                .all(|d| d.triple(Vocabulary::Owl) != c.triple(Vocabulary::Owl))
+                .all(|d| d.triple(Vocabulary::Owl).unwrap() != c.triple(Vocabulary::Owl).unwrap())
             {
                 alignment.push(c);
             }
@@ -2952,6 +3068,46 @@ fn integration_records_provenance_and_builds_a_taxonomy() {
     ));
 }
 
+#[test]
+fn what_is_written_keeps_the_smallest_weight_of_a_pair() {
+    let none = Vec::<(&str, Value)>::new;
+    let (a, b) = (id(":a"), id(":b"));
+    let between = |s: &Snapshot| s.parallel_edges_between(&a, &b).unwrap();
+    // `before` with one triple more, of weight 1, between the nodes `a` and `b`.
+    let check = |before: &Snapshot, after: &Snapshot, key: &str| {
+        let (old, mut new) = (between(before), between(after));
+        let least = new.iter().map(|e| e.weight).min();
+        assert_eq!(after.weight(&a, &b).ok(), least);
+        let added = new.iter().position(|e| &*e.key == key).unwrap();
+        assert_eq!(new.remove(added).weight, 1);
+        assert_eq!(new, old);
+        let read = Snapshot::from_bytes(&after.to_bytes()).unwrap();
+        assert_eq!(read.content_digest(), after.content_digest());
+    };
+    let (p, q) = (id(":p"), id(":q"));
+    let other = snapshot(&[(":a", ":q", ":b")], &[]);
+    for least in [0, 1, 5] {
+        // The triple that the new one follows from, and an edge of a graph that nobody reads.
+        for triple in [least, 1] {
+            let mut g = Graph::new_multi(true);
+            add(&mut g, ":p", "rdfs:subPropertyOf", ":q");
+            add(&mut g, ":a", ":p", ":b");
+            g.set_parallel_edge(&a, &b, &p, triple, none()).unwrap();
+            let route = Some("urn:route urn:costs");
+            g.add_parallel_edge(&a, &b, route, least, none()).unwrap();
+            let s = g.commit("");
+            let r = reason(&s, Profile::Rdfs);
+            check(&s, &r.materialize("").unwrap(), &q);
+            for graph in ["urn:costs", "urn:new"] {
+                let m = r.materialize_into(Some(graph), "").unwrap();
+                check(&s, &m, &edge_key(&q, Some(graph)));
+            }
+            let out = integrate(&s, &other, &[], &IntegrateOptions::new()).unwrap();
+            check(&s, &out.snapshot, &q);
+        }
+    }
+}
+
 /// Unions and intersections, a list in an anonymous class, and lists that name no class.
 fn set_axioms(ns: &str) -> Snapshot {
     let doc = format!(
@@ -3073,7 +3229,7 @@ fn correspondences_that_share_a_triple_keep_their_evidence() {
                 let out = out.unwrap();
                 let view = crate::rdf::RdfView::new(&out.snapshot).unwrap();
                 for c in &given {
-                    let (s, p, o) = c.triple(vocabulary);
+                    let (s, p, o) = c.triple(vocabulary).unwrap();
                     let attrs = view.annotations(&s, &p, &o, None).expect("written");
                     assert_eq!(attrs.get("confidence"), Some(&Value::Float(c.confidence)));
                     assert_eq!(
@@ -3097,6 +3253,96 @@ fn correspondences_that_share_a_triple_keep_their_evidence() {
                     (again.report.written, again.report.already_asserted),
                     (0, 2)
                 );
+            }
+        }
+    }
+}
+
+#[test]
+fn correspondences_relate_absolute_iris() {
+    use crate::Error;
+    let (a, b) = (classes(&[":A"], &[], &[]), classes(&[":B"], &[], &[]));
+    let term = "<<( urn:a urn:p urn:b )>>";
+    let versions = a.inner.lineage.sequence();
+    for end in [
+        "", "relative", "urn:A<", "urn:A B", "urn:A\n", "1:b", "_:b", "\"x\"", term,
+    ] {
+        for (source, target) in [(end, "urn:B"), ("urn:A", end)] {
+            let (relation, kind) = (Relation::Subsumes, EntityKind::Class);
+            let c = Correspondence::new(source, target, relation, kind, 1.0, "test");
+            let given = std::slice::from_ref(&c);
+            let mut refused = vec![super::repair(&a, &b, given, &RepairOptions::new()).err()];
+            for vocabulary in [Vocabulary::Owl, Vocabulary::Skos] {
+                refused.push(c.triple(vocabulary).err());
+                for repair in [true, false] {
+                    let options = IntegrateOptions::new().with_vocabulary(vocabulary);
+                    let out = integrate(&a, &b, given, &options.with_repair(repair));
+                    refused.push(out.err());
+                }
+            }
+            let why = format!("a correspondence relates two absolute IRIs, not {end:?}");
+            for e in refused {
+                assert_eq!(e, Some(Error::InvalidArgument(why.clone())), "{c}");
+            }
+        }
+    }
+    assert_eq!(
+        a.inner.lineage.sequence(),
+        versions,
+        "nothing was committed"
+    );
+    // One that no ontology knows can be written.
+    let unknown = [eq(":Unknown", ":B", 1.0)];
+    let out = integrate(&a, &b, &unknown, &IntegrateOptions::new()).unwrap();
+    let turtle = crate::rdf::serialize(
+        &out.snapshot,
+        crate::rdf::Format::Turtle,
+        &Default::default(),
+    );
+    assert!(turtle.unwrap().contains("Unknown"));
+}
+
+#[test]
+fn an_edge_of_an_ontology_that_is_no_triple_is_an_error_where_it_is_read() {
+    use crate::Error;
+    let given = [eq(":A", ":B", 1.0)];
+    let good = [classes(&[":A"], &[], &[]), classes(&[":B"], &[], &[])];
+    for (s, p, o) in [
+        ("urn:a", "knows", "urn:b"),
+        ("\"x\"", "urn:p", "urn:b"),
+        ("urn:a", "urn:p", "b"),
+    ] {
+        for side in 0..2 {
+            for graph in [None, Some("urn:g")] {
+                let mut both = good.clone();
+                let mut g = both[side].branch();
+                put(&mut g, s, &edge_key(p, graph), o);
+                both[side] = g.commit("");
+                let [a, b] = &both;
+                let versions = a.inner.lineage.sequence();
+                let mut refused = vec![
+                    align(a, b, &AlignOptions::new()).err(),
+                    super::repair(a, b, &given, &RepairOptions::new()).err(),
+                ];
+                for repair in [true, false] {
+                    let options = IntegrateOptions::new().with_repair(repair);
+                    refused.push(integrate(a, b, &given, &options).err());
+                }
+                // They read the default graphs; an integration also writes the others of `b`.
+                let read = [graph.is_none(), graph.is_none(), side == 1, side == 1];
+                let read = read.map(|also| also || graph.is_none());
+                for (e, read) in refused.iter().zip(read) {
+                    let what = format!("{s} {p} {o} of ontology {side} in {graph:?}: {e:?}");
+                    assert_eq!(matches!(e, Some(Error::InvalidArgument(_))), read, "{what}");
+                    assert!(read || e.is_none(), "{what}");
+                }
+                if graph.is_none() {
+                    assert_eq!(
+                        a.inner.lineage.sequence(),
+                        versions,
+                        "nothing was committed"
+                    );
+                }
             }
         }
     }
@@ -3225,6 +3471,94 @@ fn blank_nodes_of_two_ontologies_stay_apart() {
     assert_eq!(blank_nodes(&twice.unwrap()), 2 * labels.len());
 }
 
+#[test]
+fn versions_share_a_blank_node_wherever_it_is_now() {
+    use crate::rdf::{Format, ParseOptions, append_into, parse};
+    let trig = |doc: &str| parse(doc, Format::TriG, &ParseOptions::default(), "").unwrap();
+    // Parallel edges `(subject, object, key)`.
+    type Quads = BTreeSet<[String; 3]>;
+    let quads = |s: &Snapshot| -> Quads {
+        let quads = RdfView::new(s).unwrap().quads();
+        let quads = quads.iter().map(|q| [q.subject(), q.object(), q.key()]);
+        quads.map(|q| q.map(str::to_owned)).collect()
+    };
+    let change = |s: &Snapshot, gone: [&str; 3], new: [&str; 3]| {
+        let mut g = s.branch();
+        put(&mut g, new[0], new[2], new[1]);
+        let both = g.commit("one more");
+        g.remove_parallel_edge(gone[0], gone[1], gone[2]).unwrap();
+        for n in &gone[..2] {
+            let at = g.find(n).unwrap();
+            if g.state.out(at).is_empty() && g.state.inc(at).is_empty() {
+                g.remove_node(n).unwrap();
+            }
+        }
+        [both, g.commit("one less")]
+    };
+    let options = IntegrateOptions::new().with_repair(false);
+    let integrated = |a: &Snapshot, b: &Snapshot| {
+        let out = integrate(a, b, &[], &options).unwrap();
+        out.snapshot
+    };
+    // In both orders, the triples of both sides with the blank nodes that they have there.
+    let one = |a: &Snapshot, b: &Snapshot| {
+        for (a, b) in [(a, b), (b, a)] {
+            assert_eq!(quads(&integrated(a, b)), &quads(a) | &quads(b));
+        }
+    };
+
+    // A graph gets another triple and loses the one that it had, on one side or on both.
+    let doc = "_:g { <urn:a> <urn:p> <urn:b> }";
+    let s = trig(doc);
+    let name = RdfView::new(&s).unwrap().graph_names().remove(0);
+    let key = |p: &str| edge_key(p, Some(&name));
+    let old = ["urn:a", "urn:b", &key("urn:p")];
+    let [u, t] = change(&s, old, ["urn:a", "urn:b", &key("urn:q")]);
+    let [_, v] = change(&s, old, ["urn:c", "urn:b", &key("urn:r")]);
+    for (a, b) in [(&s, &t), (&u, &t), (&t, &v), (&u, &v), (&s, &v)] {
+        one(a, b);
+        let names = RdfView::new(&integrated(a, b)).unwrap().graph_names();
+        assert_eq!(names, std::slice::from_ref(&name));
+    }
+    // A blank node goes from a triple into a triple term and into the name of a graph.
+    let x = trig("_:x <urn:p> <urn:b> .");
+    let node = x.nodes().into_iter().find(|n| n.starts_with("_:")).unwrap();
+    let old = [&*node, "urn:b", "urn:p"];
+    let term = format!("<<( {node} <urn:p> <urn:b> )>>");
+    let named = edge_key("urn:p", Some(&node));
+    let places = [
+        ["urn:a", &term, "urn:says"],
+        ["urn:a", "urn:b", &named],
+        ["urn:a", &node, "urn:knows"],
+    ];
+    let moved = places.map(|new| change(&x, old, new)[1].clone());
+    for (i, a) in moved.iter().enumerate() {
+        one(&x, a);
+        moved[i + 1..].iter().for_each(|b| one(a, b));
+    }
+
+    // What a side has got by a merge is common, too, although no ancestor of it has that.
+    let root = trig("<urn:a> <urn:p> <urn:b> .");
+    let with = |s: &Snapshot, doc: &str| {
+        let mut g = s.branch();
+        append_into(&mut g, doc, Format::TriG, &ParseOptions::default()).unwrap();
+        g.commit("")
+    };
+    let feature = with(&root, doc);
+    let merged = crate::merge(&with(&root, "<urn:c> <urn:p> 1 ."), &feature, "").unwrap();
+    let later = with(&feature, "<urn:c> <urn:p> 2 .");
+    one(&merged, &later);
+    assert_eq!(blank_nodes(&integrated(&merged, &later)), 1);
+
+    // What two sides have got on their own is not, whether they are versions of one ontology or not.
+    let other = with(&root, doc);
+    for (a, b) in [(&feature, &other), (&s, &trig(doc)), (&t, &trig(doc))] {
+        for (a, b) in [(a, b), (b, a)] {
+            assert_eq!(blank_nodes(&integrated(a, b)), 2);
+        }
+    }
+}
+
 /// Statements that share few forms, so that documents of them have many isomorphic parts; every
 /// blank node label starts with `scope`.
 fn random_document(rng: &mut Rng, scope: &str, statements: usize) -> String {
@@ -3275,7 +3609,8 @@ fn unions_are_rdf_merges() {
             g.commit("")
         };
         let (a, b) = (version(&x), version(&y));
-        let merged = super::integrate::union(&a, &b).unwrap();
+        let plain = IntegrateOptions::new().with_repair(false);
+        let merged = integrate(&a, &b, &[], &plain).unwrap().snapshot;
         // The documents have no label in common, so together they are their RDF merge.
         let expected = parse_dataset(&format!("{core}{x}{y}"), Format::TriG, None).unwrap();
         let actual = to_dataset(&merged).unwrap();
@@ -3290,7 +3625,11 @@ fn unions_are_rdf_merges() {
             let kept = view.annotations(q.subject(), q.predicate(), q.object(), q.graph());
             assert_eq!(kept.as_ref(), Some(q.annotations()), "{q:?}");
         }
-        relabelled += crate::rdf::mapping::standardize_apart(&a, &b).len();
+        relabelled += crate::rdf::blank::standardize_apart(&a, &b).len();
+        // A repair reasons over the same default graph.
+        let read = super::integrate::union(&a, &b).unwrap();
+        let read = crate::rdf::RdfView::new(&read).unwrap().quads();
+        assert_eq!(read, view.graph(None));
     }
     assert!(relabelled > 100, "{relabelled}");
 }

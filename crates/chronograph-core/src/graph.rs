@@ -2089,11 +2089,12 @@ impl Graph {
 
     fn seal(&mut self, message: &str, timestamp: Option<i64>, after: Option<u64>) -> Snapshot {
         cancel::poll();
-        let delta = self
-            .pending
-            .take()
-            .map(Pending::into_delta)
-            .unwrap_or_default();
+        let delta = self.pending.take().map(Pending::into_delta);
+        debug_assert!(
+            self.is_projection(delta.as_ref()),
+            "an edge of a multigraph does not have the smallest weight of its parallel edges"
+        );
+        let delta = delta.unwrap_or_default();
         let parent = self.parent.take();
         let depth = parent.as_ref().map_or(0, |p| p.depth + 1);
         let time = timestamp.or_else(|| parent.as_ref().and_then(|p| p.time()));

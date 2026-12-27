@@ -389,6 +389,14 @@ impl VersionMeta {
     pub(crate) fn successor(&self) -> Option<NonZeroU64> {
         NonZeroU64::new(self.seq + 1)
     }
+
+    /// The version whose content this root took over, if it did.
+    pub(crate) fn continued(&self) -> Option<VersionId> {
+        self.continues.map(|successor| VersionId {
+            lineage: self.lineage_id,
+            seq: successor.get() - 1,
+        })
+    }
 }
 
 impl Drop for VersionMeta {

@@ -10,6 +10,7 @@ use crate::graph::Snapshot;
 use crate::multi::decode_record;
 use crate::order::end_ids;
 use crate::rdf::Graphs;
+use crate::rdf::graphs::Held;
 use crate::rdf::mapping::split_key;
 use crate::symbols::{Handle, NamesView};
 use crate::version::{EdgeAttrChange, VersionMeta};
@@ -356,15 +357,19 @@ pub(crate) fn changes(
     (deleted, inserted)
 }
 
-/// Whether turning the record `before` of the parallel edge `key` into `after` deletes a fact.
-fn record_loses(key: &Arc<str>, before: &Value, after: Option<&Value>, used: Used) -> bool {
+/// Whether a change of a parallel edge, whose record was `before`, deletes a fact.
+fn record_loses(c: &EdgeAttrChange, before: &Value, used: Used, held: Option<&Held<'_>>) -> bool {
     let Some((weight, attrs)) = decode_record(before) else {
         return false;
     };
-    match after.and_then(decode_record) {
+    let triple = || {
+        let predicate = used.predicate(&c.key);
+        predicate.is_some_and(|p| !held.is_some_and(|held| held.keep((c.u, c.v), &p)))
+    };
+    match c.after.as_ref().and_then(decode_record) {
         None => {
             used.any(&[Builtin::PEdge, Builtin::WPEdge, Builtin::Quad])
-                || (used.has(Builtin::Triple) && used.predicate(key).is_some())
+                || (used.has(Builtin::Triple) && triple())
                 || (used.has(Builtin::PAttr) && !attrs.is_empty())
         }
         Some((w, kept)) => {
@@ -417,7 +422,8 @@ impl Labels<'_> {
 
 /// The first commit on `path` (from `old` to `new`) that deletes a fact of a relation in `used`,
 /// described for a rebuild reason. Exact, commit by commit: a fact that a later commit brings back
-/// was deleted, and an attribute or an edge without a fact in these relations was not one.
+/// was deleted, and an attribute or an edge without a fact in these relations was not one. Neither was
+/// an edge whose triple another one of the selected graphs has.
 pub(crate) fn first_deletion(
     old: &Snapshot,
     new: &Snapshot,
@@ -428,8 +434,12 @@ pub(crate) fn first_deletion(
         old,
         now: HashMap::new(),
     };
+    let mut held = used.graphs.map(|graphs| Held::new(old, graphs));
     path.iter().find_map(|meta| {
-        let what = deletion(meta, new, used, &mut labels)?;
+        if let Some(held) = &mut held {
+            held.follow(meta);
+        }
+        let what = deletion(meta, new, used, &mut labels, held.as_ref())?;
         let version = meta.id();
         Some(format!(
             "{what} in version {version} (snapshot facts deleted)"
@@ -444,6 +454,7 @@ fn deletion(
     new: &Snapshot,
     used: Used,
     labels: &mut Labels<'_>,
+    held: Option<&Held<'_>>,
 ) -> Option<String> {
     let (names, multi) = (&new.names(), new.is_multigraph());
     let ends = |u, v| end_ids(names, new.is_directed(), (u, v));
@@ -478,9 +489,9 @@ fn deletion(
         return Some(format!("label {:?} of node {node:?} removed", &*label));
     }
     let loses = |c: &&EdgeAttrChange| {
+        cancel::poll();
         c.before.as_ref().is_some_and(|before| {
-            used.has(Builtin::EAttr)
-                || (multi && record_loses(&c.key, before, c.after.as_ref(), used))
+            used.has(Builtin::EAttr) || (multi && record_loses(c, before, used, held))
         })
     };
     let attrs = delta.edge_attrs().iter().filter(loses);

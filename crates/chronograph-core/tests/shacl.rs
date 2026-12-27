@@ -2752,6 +2752,15 @@ fn queries_read_what_a_reasoner_entails_from_its_graphs() {
         );
         check_equal_to_materialized(&v, data);
     }
+    // The entailment that bob is a person joins an edge that weighs less than a triple.
+    let (bob, person) = (ex("bob"), ex("Person"));
+    let none = Vec::<(&str, Value)>::new();
+    let mut g = v.snapshot().branch();
+    g.add_parallel_edge(&bob, &person, Some("urn:route urn:costs"), 0, none)
+        .unwrap();
+    let reasoner = v.reasoner().unwrap().at(&g.commit("a route")).unwrap();
+    let v = Validator::from_reasoner(&reasoner, &shapes, UpdatePolicy::Dynamic).unwrap();
+    assert_eq!(untitled(&v), ["bob logic"]);
 }
 
 #[test]
@@ -3231,4 +3240,369 @@ fn recursive_shapes_have_their_greatest_solution() {
         failed > 5000 && incremental > 500 && recursive > 100,
         "{failed}, {incremental}, {recursive}"
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// The blank nodes of the shapes graph and those of the data.
+
+/// Toggles the triples of a document. Its blank nodes keep the labels that they have there.
+fn toggle_all(g: &mut Graph, trig: &str) {
+    let dataset = rdf::parse_dataset(&format!("{PREFIXES}{trig}"), Format::TriG, None).unwrap();
+    for q in dataset.quads() {
+        let graph = q.graph().map(|g| format!(" {}", g.to_node_id()));
+        let key = format!("{}{}", q.predicate().as_str(), graph.unwrap_or_default());
+        let [s, o] = [q.subject(), q.object()].map(|t| t.to_node_id());
+        toggle(g, [&s, &o, &key]);
+    }
+}
+
+fn labelled(trig: &str) -> Snapshot {
+    let mut g = Graph::new_multi(true);
+    toggle_all(&mut g, trig);
+    g.commit("")
+}
+
+/// A constraint component for each kind of query whose parameter is compared with the data.
+const COMPARE: &str = r#"
+    ex:Is a sh:ConstraintComponent ; sh:parameter ex:IsParameter ; sh:validator ex:AskIs .
+    ex:IsParameter sh:path ex:is . ex:AskIs a sh:SPARQLAskValidator ; sh:ask "ASK { FILTER(?value = ?is) }" .
+    ex:Has a sh:ConstraintComponent ; sh:parameter ex:HasParameter ; sh:propertyValidator ex:SelectHas .
+    ex:HasParameter sh:path ex:has . ex:SelectHas a sh:SPARQLSelectValidator ;
+        sh:message "no {$has}" ;
+        sh:select "SELECT $this ($has AS ?value) { FILTER NOT EXISTS { $this $PATH $has } }" .
+"#;
+
+#[test]
+fn a_blank_node_of_the_shapes_graph_is_one_of_the_data_only_if_they_share_it() {
+    const TERM: &str = "<<( ex:c ex:q <<( _:n ex:q ex:b )>> )>>";
+    // A value of `ex:p`, a constraint for it, and the results where `_:n` is one node and where it
+    // is two.
+    let cases: [(&str, &str, &[&str], &[&str]); 9] = [
+        ("_:n", "sh:hasValue _:n", &[], &["a <p> - HasValue - -"]),
+        ("_:n", "sh:in ( ex:c _:n )", &[], &["a <p> _:n In - -"]),
+        (
+            "_:n",
+            "sh:not [ sh:in ( _:n ) ]",
+            &["a <p> _:n Not - -"],
+            &[],
+        ),
+        (TERM, "sh:hasValue TERM", &[], &["a <p> - HasValue - -"]),
+        ("_:n", "ex:is _:n", &[], &["a <p> _:n Is - -"]),
+        ("_:n", "ex:has _:n", &[], &["a <p> _:n Has - \"no _:n\""]),
+        // Another value, whatever the blank node is.
+        (
+            "ex:c",
+            "sh:hasValue _:n",
+            &["a <p> - HasValue - -"],
+            &["a <p> - HasValue - -"],
+        ),
+        (
+            "ex:c",
+            "sh:hasValue ex:c ; sh:in ( _:n ex:c ) ; ex:is ex:c ; ex:has ex:c",
+            &[],
+            &[],
+        ),
+        // The label that `_:n` has in queries where the data does not share it.
+        (
+            "_:\u{effff}n",
+            "ex:is _:n",
+            &["a <p> _:\u{effff}n Is - -"],
+            &["a <p> _:\u{effff}n Is - -"],
+        ),
+    ];
+    for (value, constraint, shared, apart) in cases {
+        let check = |data: &Snapshot, shapes: Shapes, expected: &[&str], what: &str| {
+            let v = Validator::build(data, &shapes).unwrap();
+            let rows: Vec<String> = rows(&v.results());
+            let rows: Vec<String> = rows.iter().map(|r| r.replace("_:other", "_:n")).collect();
+            assert_eq!(rows, expected, "{constraint}: {what}");
+        };
+        let data = format!("ex:a ex:p {value} .");
+        let shape = |label: &str| {
+            let constraint = constraint.replace("TERM", TERM).replace("_:n", label);
+            format!("{COMPARE} ex:S sh:targetNode ex:a ; sh:path ex:p ; {constraint} .")
+        };
+        // A document or a snapshot of its own, with the same label or another one.
+        for label in ["_:n", "_:other"] {
+            let (data, document) = (labelled(&data), shape(label));
+            check(&data, shapes(&document), apart, "a document");
+            let snapshot = Shapes::from_snapshot(&labelled(&document)).unwrap();
+            check(&data, snapshot, apart, "a snapshot");
+        }
+
+        let in_graph = format!("ex:shapes {{ {} }}", shape("_:n"));
+        let of = |s: &Snapshot| {
+            Shapes::from_snapshot_graphs(s, &Graphs::named(&ex("shapes")).unwrap()).unwrap()
+        };
+        let change = |s: &Snapshot, trig: &str| {
+            let mut g = s.branch();
+            toggle_all(&mut g, trig);
+            g.commit("")
+        };
+        // Graphs of one dataset, also of two of its versions.
+        let one = labelled(&format!("{data} {in_graph}"));
+        let [later, other] = ["ex:a ex:q ex:b .", "ex:a ex:q ex:c ."].map(|t| change(&one, t));
+        check(&one, of(&one), shared, "one dataset");
+        check(&later, of(&one), shared, "a later version");
+        check(&one, of(&later), shared, "an earlier version");
+        check(&other, of(&later), shared, "two branches");
+        // Two versions that have got the node on their own.
+        let root = labelled("ex:x ex:y ex:z .");
+        check(
+            &change(&root, &data),
+            of(&change(&root, &in_graph)),
+            apart,
+            "two new nodes",
+        );
+    }
+}
+
+#[test]
+fn changes_are_between_validations_against_the_same_blank_nodes() {
+    let shape = "ex:S sh:targetNode ex:a ; sh:path ex:p ; sh:hasValue _:n .";
+    let data = labelled(&format!("ex:a ex:p _:n . ex:shapes {{ {shape} }}"));
+    let graph = Graphs::named(&ex("shapes")).unwrap();
+    let of_data = || Shapes::from_snapshot_graphs(&data, &graph).unwrap();
+    let [a, b, c, d] = [of_data(), of_data(), shapes(shape), shapes(shape)]
+        .map(|shapes| Validator::build(&data, &shapes).unwrap());
+    assert_eq!([a.result_count(), c.result_count()], [0, 1]);
+    assert_eq!(check_changes(&a, &b, "one node"), (0, 0));
+    assert_eq!(check_changes(&c, &d, "two nodes"), (0, 0));
+    assert!(matches!(a.changes(&c), Err(Error::IndexMismatch(_))));
+}
+
+#[test]
+fn reports_keep_the_blank_nodes_of_the_shapes_graph_and_of_the_data_apart() {
+    // A shape is the parameter of its own component, whose query returns it, alone and in a term.
+    let shape = |label: &str| {
+        format!(
+            "{COMPARE} {label} sh:targetSubjectsOf ex:p ; sh:path ex:p ; ex:has {label} ;
+               ex:both {label} ; sh:sparql [ sh:select \"SELECT $this {{}}\" ] .
+             ex:Both a sh:ConstraintComponent ; sh:parameter ex:BothParameter ; sh:propertyValidator ex:SelectBoth .
+             ex:BothParameter sh:path ex:both . ex:SelectBoth a sh:SPARQLSelectValidator ;
+               sh:select \"SELECT $this (TRIPLE($this, <urn:q>, $both) AS ?value) {{}}\" ."
+        )
+    };
+    let data = "_:n ex:p _:nx1 .";
+    let objects = |v: &Validator, p: &str| -> BTreeSet<String> {
+        let report = v.report().to_dataset().unwrap();
+        let quads = report.quads().iter();
+        let quads = quads.filter(|q| q.predicate().as_str() == sh(p));
+        quads.map(|q| q.object().to_node_id()).collect()
+    };
+    let check = |data: &Snapshot, shapes: Shapes, one: bool| {
+        let v = Validator::build(data, &shapes).unwrap();
+        assert_eq!(v.result_count(), 3);
+        let [node, shape] = ["focusNode", "sourceShape"].map(|p| {
+            let found = objects(&v, p);
+            assert_eq!(found.len(), 1, "{found:?}");
+            found.into_iter().next().unwrap()
+        });
+        assert_eq!(node, "_:n");
+        assert_eq!(node == shape, one, "{shape}");
+        let term = format!("<<( {node} <urn:q> {shape} )>>");
+        assert_eq!(objects(&v, "value"), BTreeSet::from([shape, term]));
+        // The results name the shape and the parameter as the shapes graph does.
+        let results = v.results();
+        let name = results[0].source_shape();
+        let values: Vec<&str> = results.iter().filter_map(|r| r.value()).collect();
+        assert_eq!(values.len(), 2);
+        assert!(
+            values.contains(&name) && values.contains(&&*format!("<<( _:n <urn:q> {name} )>>"))
+        );
+        // As a graph of its own the report has stable labels.
+        v.report().to_snapshot("").unwrap();
+    };
+    for label in ["_:n", "_:other", "_:nx1"] {
+        let shape = shape(label);
+        check(&labelled(data), shapes(&shape), false);
+        check(
+            &labelled(data),
+            Shapes::from_snapshot(&labelled(&shape)).unwrap(),
+            false,
+        );
+    }
+    let one = labelled(&format!("{data} ex:shapes {{ {} }}", shape("_:n")));
+    let graph = Graphs::named(&ex("shapes")).unwrap();
+    check(
+        &one,
+        Shapes::from_snapshot_graphs(&one, &graph).unwrap(),
+        true,
+    );
+}
+
+/// The labels of the blank nodes that a version has anywhere.
+fn labels_in(s: &Snapshot) -> BTreeSet<String> {
+    let quads = RdfView::new(s).unwrap().quads();
+    let graphs = quads.iter().filter_map(|q| q.graph());
+    let nodes = s.nodes();
+    let text: Vec<&str> = nodes.iter().map(|n| &**n).chain(graphs).collect();
+    let words = text.iter().flat_map(|t| t.split(' '));
+    words
+        .filter(|w| w.starts_with("_:"))
+        .map(str::to_string)
+        .collect()
+}
+
+/// What `shapes` says about the version `data`, to the letter: `shared` has the labels of the blank
+/// nodes that are the same in both.
+fn compare_values(shapes: &Snapshot, data: &Snapshot, shared: &BTreeSet<String>) -> Vec<String> {
+    let of = |s: &Snapshot, graph: Option<&str>, p: &str| -> BTreeSet<(String, String)> {
+        let quads = RdfView::new(s).unwrap().quads();
+        let quads = quads
+            .iter()
+            .filter(|q| q.graph() == graph && q.predicate() == p);
+        quads
+            .map(|q| (q.subject().to_string(), q.object().to_string()))
+            .collect()
+    };
+    let graph = ex("shapes");
+    let objects = |p: &str| of(shapes, Some(&graph), p).into_iter().map(|(_, o)| o);
+    let own = |t: &str| {
+        t.split(' ')
+            .any(|w| w.starts_with("_:") && !shared.contains(w))
+    };
+    let same = |t: &str, v: &str| t == v && !own(t);
+    let triples = of(data, None, &ex("p"));
+    let subjects: BTreeSet<&String> = triples.iter().map(|(s, _)| s).collect();
+    let mut rows = Vec::new();
+    for s in subjects {
+        let values: Vec<&String> = triples
+            .iter()
+            .filter(|(x, _)| x == s)
+            .map(|(_, v)| v)
+            .collect();
+        let is = |t: &str| values.iter().any(|v| same(t, v));
+        rows.extend(
+            objects(&sh("hasValue"))
+                .filter(|t| !is(t))
+                .map(|_| format!("{s} - HasValue")),
+        );
+        rows.extend(
+            objects(&ex("has"))
+                .filter(|t| !is(t))
+                .map(|t| format!("{s} {t} Has")),
+        );
+        for t in objects(&ex("is")) {
+            rows.extend(
+                values
+                    .iter()
+                    .filter(|v| !same(&t, v))
+                    .map(|v| format!("{s} {v} Is")),
+            );
+        }
+        if objects(&sh("in")).next().is_some() {
+            let first = "http://www.w3.org/1999/02/22-rdf-syntax-ns#first";
+            let list: Vec<String> = objects(first).collect();
+            let outside = values.iter().filter(|v| !list.iter().any(|t| same(t, v)));
+            rows.extend(outside.map(|v| format!("{s} {v} In")));
+        }
+    }
+    let mut rows: Vec<String> = rows.iter().map(|r| r.replace(EX, "")).collect();
+    rows.sort();
+    rows
+}
+
+#[test]
+fn validations_follow_the_blank_nodes_that_the_shapes_graph_shares_with_the_data() {
+    let graphs = Graphs::named(&ex("shapes")).unwrap();
+    let constraints = [
+        "sh:hasValue _:x0",
+        "sh:hasValue _:x1",
+        "sh:hasValue <<( _:x2 ex:q ex:b )>>",
+        "sh:in ex:list . ex:list rdf:rest rdf:nil ; rdf:first _:x3",
+        "ex:is _:x0",
+        "ex:has _:x1",
+    ];
+    let values = [
+        "_:x0",
+        "_:x1",
+        "_:x3",
+        "ex:c",
+        "<<( _:x2 ex:q ex:b )>>",
+        "<<( _:x0 ex:q ex:b )>>",
+    ];
+    // Updates, rebuilds because of other blank nodes, results where all and where some are shared.
+    let mut found = [0u32; 4];
+    for seed in 1..=40 {
+        let mut rng = Rng(0x0466 * seed);
+        let change = |g: &mut Graph, rng: &mut Rng| match rng.below(3) {
+            0 => {
+                let c = constraints[rng.below(constraints.len())];
+                toggle_all(g, &format!("ex:shapes {{ ex:S {c} . }}"));
+            }
+            _ => {
+                let s = ["ex:a", "ex:b", "_:x0"][rng.below(3)];
+                toggle_all(
+                    g,
+                    &format!("{s} ex:p {} .", values[rng.below(values.len())]),
+                );
+            }
+        };
+        let mut g = Graph::new_multi(true);
+        toggle_all(
+            &mut g,
+            &format!("ex:shapes {{ {COMPARE} ex:S sh:targetSubjectsOf ex:p ; sh:path ex:p . }}"),
+        );
+        change(&mut g, &mut rng);
+        // Versions, and the numbers of those that each one contains.
+        let mut versions = vec![(g.commit(""), BTreeSet::from([0]))];
+        while versions.len() < 10 {
+            let (i, j) = (rng.below(versions.len()), rng.below(versions.len()));
+            let (version, before) = &versions[i];
+            let (next, mut contained) = match rng.below(12) {
+                0 => (version.without_history(), BTreeSet::from([i])),
+                1..=4 => match chronograph_core::merge(version, &versions[j].0, "") {
+                    Ok(merged) => (merged, before | &versions[j].1),
+                    Err(_) => continue,
+                },
+                _ => {
+                    let mut g = version.branch();
+                    (0..1 + rng.below(3)).for_each(|_| change(&mut g, &mut rng));
+                    (g.commit(""), before.clone())
+                }
+            };
+            contained.insert(versions.len());
+            versions.push((next, contained));
+        }
+        for (o, (origin, in_origin)) in versions.iter().enumerate() {
+            let shapes = Shapes::from_snapshot_graphs(origin, &graphs).unwrap();
+            for (d, (data, _)) in versions.iter().enumerate() {
+                let v = Validator::build_with(data, &shapes, UpdatePolicy::Dynamic, None).unwrap();
+                for (t, (target, in_target)) in versions.iter().enumerate().skip(d) {
+                    let Ok(moved) = v.at(target) else { continue };
+                    let what = format!("seed {seed}: shapes of {o}, data from {d} to {t}");
+                    check_equal_to_fresh(&moved, &what);
+                    let common = in_origin & in_target;
+                    let behind =
+                        |v: usize| common.iter().any(|&w| w != v && versions[w].1.contains(&v));
+                    let last = common.iter().filter(|&&v| !behind(v));
+                    let shared = last.flat_map(|&v| labels_in(&versions[v].0)).collect();
+                    let mut rows: Vec<String> = moved
+                        .results()
+                        .iter()
+                        .map(|r| {
+                            let component =
+                                r.constraint_component().replace(SH, "").replace(EX, "");
+                            let component = component.replace("ConstraintComponent", "");
+                            format!(
+                                "{} {} {component}",
+                                r.focus_node(),
+                                r.value().unwrap_or("-")
+                            )
+                            .replace(EX, "")
+                        })
+                        .collect();
+                    rows.sort();
+                    assert_eq!(rows, compare_values(origin, target, &shared), "{what}");
+                    let reason = moved.stats().reason.as_deref().unwrap_or_default();
+                    found[0] += u32::from(moved.mode() == UpdateMode::Incremental);
+                    found[1] += u32::from(reason.contains("other blank nodes"));
+                    let all = labels_in(origin).is_subset(&shared);
+                    found[2 + usize::from(all)] += u32::from(!rows.is_empty());
+                }
+            }
+        }
+    }
+    assert!(found.iter().all(|&n| n > 100), "{found:?}");
 }

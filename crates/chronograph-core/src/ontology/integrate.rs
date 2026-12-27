@@ -1,7 +1,7 @@
 //! Integration of two ontologies through an alignment: the union of their triples plus the
 //! correspondences with their provenance, a taxonomy view and a report.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use crate::attrs::{Attrs, Value};
@@ -9,9 +9,11 @@ use crate::cancel;
 use crate::error::{Error, Result};
 use crate::graph::{Graph, Snapshot};
 use crate::multi::record;
+use crate::rdf::blank::standardize_apart;
+use crate::rdf::check::check_graphs;
 use crate::rdf::dataset::relabel_id;
-use crate::rdf::mapping::{edge_key, standardize_apart};
-use crate::rdf::{RdfQuad, RdfView};
+use crate::rdf::mapping::{edge_key, plain_record};
+use crate::rdf::{Graphs, RdfQuad, RdfView};
 
 use super::align::{Correspondence, Entities, Vocabulary, entities};
 use super::reasoner::Reasoner;
@@ -23,88 +25,54 @@ use super::{OWL_NOTHING, OWL_THING};
 /// `attr:confidence`, `attr:matcher` and `attr:provenance`.
 pub const PROVENANCE_ATTRIBUTES: [&str; 3] = ["confidence", "matcher", "provenance"];
 
+/// Triples as parallel edges: `(subject, object, key, record)`.
 type Records = Vec<(Arc<str>, Arc<str>, Arc<str>, Value)>;
 
-/// Adds parallel edges `(subject, object, key, record)` to a directed multigraph, creating the
-/// nodes they need; keys already present between two nodes are left as they are.
-fn add_records(g: &mut Graph, items: Records) -> Result<usize> {
-    let mut nodes: BTreeSet<Arc<str>> = BTreeSet::new();
-    for (s, o, _, _) in &items {
-        cancel::poll();
-        for n in [s, o] {
-            if !g.has_node(n) {
-                nodes.insert(n.clone());
-            }
-        }
-    }
-    let mut fresh: Records = Vec::with_capacity(items.len());
-    let mut seen: HashSet<(Arc<str>, Arc<str>, Arc<str>)> = HashSet::with_capacity(items.len());
-    for item in items {
-        cancel::poll();
-        let (s, o, k) = (&item.0, &item.1, &item.2);
-        let exists = g.has_node(s)
-            && g.has_node(o)
-            && g.has_edge(s, o)
-            && g.edge_attrs(s, o)?.contains_key(&**k);
-        if !exists && seen.insert((s.clone(), o.clone(), k.clone())) {
-            fresh.push(item);
-        }
-    }
-    let added = fresh.len();
-    g.unlocked(|g| {
-        g.add_nodes(nodes.iter().map(|n| &**n))?;
-        let mut pairs: BTreeSet<(&str, &str)> = BTreeSet::new();
-        let mut reweighed: BTreeSet<(&str, &str)> = BTreeSet::new();
-        for (s, o, _, _) in &fresh {
-            cancel::poll();
-            if !g.has_edge(s, o) {
-                pairs.insert((s, o));
-            } else if g.weight(s, o)? != 1 {
-                reweighed.insert((s, o));
-            }
-        }
-        g.add_edges(pairs.iter().map(|(s, o)| (*s, *o, 1)))?;
-        g.set_weights(reweighed.iter().map(|(s, o)| (*s, *o, 1)))?;
-        g.set_edge_attrs(
-            fresh
-                .iter()
-                .map(|(s, o, k, r)| (&**s, &**o, k.clone(), r.clone())),
-        )
-    })?;
-    Ok(added)
+/// Which quads of a snapshot are read.
+#[derive(Clone, Copy, PartialEq)]
+enum Part {
+    Default,
+    All,
 }
 
 /// The quads of `b` for the RDF merge with `a`, with new labels for the blank nodes of `b` that
 /// have the label of another blank node of `a` (see [`standardize_apart`]).
-fn quads_to_add(a: &Snapshot, b: &Snapshot) -> Result<Records> {
+fn quads_to_add(a: &Snapshot, b: &Snapshot, part: Part) -> Result<Records> {
     RdfView::new(a)?;
     let labels = standardize_apart(a, b);
-    records(b, |id| {
+    records(b, part, |id| {
         let relabelled = (!labels.is_empty()).then(|| relabel_id(id, &labels));
         relabelled.flatten().map_or_else(|| id.into(), Arc::from)
     })
 }
 
-/// The quads of `s` with their nodes renamed.
-fn records(s: &Snapshot, new: impl Fn(&str) -> Arc<str>) -> Result<Records> {
-    let quads = RdfView::new(s)?.quads().into_iter();
-    let quads = quads.map(|q| {
+/// The quads of `s` with their nodes renamed; `InvalidArgument` if one of them is no RDF.
+fn records(s: &Snapshot, part: Part, new: impl Fn(&str) -> Arc<str>) -> Result<Records> {
+    let mut quads = RdfView::new(s)?.quads();
+    quads.retain(|q| part == Part::All || q.graph().is_none());
+    let mut each = quads.iter().inspect(|_| cancel::poll());
+    each.try_for_each(RdfQuad::check)?;
+    let quads = quads.into_iter().map(|q| {
         cancel::poll();
         let key = edge_key(q.predicate(), q.graph().map(&new).as_deref());
-        let rec = record(1, q.annotations().clone());
+        let rec = match q.annotations().is_empty() {
+            true => plain_record(),
+            false => record(1, q.annotations().clone()),
+        };
         (new(q.subject()), new(q.object()), key.into(), rec)
     });
     Ok(quads.collect())
 }
 
-/// The RDF merge of two snapshots that hold RDF: the quads of `a` and those of `b` (a quad in both
-/// keeps the annotations of `a`). Blank nodes stay apart as [`integrate`] keeps them. The merge has
-/// a lineage of its own, so that of `a` does not keep the IDs of `b` for work that only reads it.
+/// The RDF merge of the default graphs of two snapshots, which are what a reasoner reads of two
+/// ontologies (a triple in both keeps the annotations of `a`). Blank nodes have the labels that
+/// [`integrate`] gives them. The merge has a lineage of its own, so that of `a` does not keep the IDs
+/// of `b` for work that only reads it.
 pub(crate) fn union(a: &Snapshot, b: &Snapshot) -> Result<Snapshot> {
-    let mut items = records(a, |id| id.into())?;
-    items.extend(quads_to_add(a, b)?);
+    let mut items = records(a, Part::Default, |id| id.into())?;
+    items.extend(quads_to_add(a, b, Part::Default)?);
     let mut g = Graph::new_multi(true).draft();
-    add_records(&mut g, items)?;
+    g.add_records(&items)?;
     Ok(g.commit("ontologies"))
 }
 
@@ -237,13 +205,15 @@ pub struct Integration {
 /// annotations. The taxonomy and the report come from a reasoner over the result.
 ///
 /// The ontologies are merged as RDF 1.1 Semantics defines it: a blank node of `b` is never one
-/// of `a`, so its label gets a copy number if `a` uses it. Only the blank nodes that two
-/// versions of one lineage have from their last common version are the same.
+/// of `a`, so its label gets a copy number if `a` uses it. Two versions of one lineage are one
+/// ontology that was edited: they share the blank nodes of the last version that both contain
+/// (what they merged included), wherever these occur now.
 ///
 /// A triple holds the evidence of one correspondence. SKOS does not tell classes from
 /// properties, so a pair of IRIs that denote both (punning) can have two correspondences with
 /// the same SKOS triple: `InvalidArgument` if their confidences or matchers differ. Also
-/// `InvalidArgument` for the alignments that [`repair`] rejects, and `LimitExceeded` when
+/// `InvalidArgument` for the alignments that [`repair`] rejects, for a parallel edge of `b` or of
+/// the default graph of `a` that is no triple ([`RdfQuad::check`]), and `LimitExceeded` when
 /// reasoning exceeds the limits of the repair options.
 pub fn integrate(
     a: &Snapshot,
@@ -254,13 +224,16 @@ pub fn integrate(
     let alignment = check_alignment(alignment)?;
     let view_a = RdfView::new(a)?;
     let view_b = RdfView::new(b)?;
+    // An edge of `a` that is no triple would stop the reasoner too, but only after the commit.
+    check_graphs(a, &Graphs::default(), None)?;
+    let mut items = quads_to_add(a, b, Part::All)?;
     let asserted =
         |(s, p, o): &TripleIds| view_a.contains(s, p, o, None) || view_b.contains(s, p, o, None);
     // A triple records the evidence of one correspondence, so two may share it only if they
     // have the same evidence.
     let mut evidence: BTreeMap<TripleIds, &Correspondence> = BTreeMap::new();
     for c in &alignment {
-        let t = c.triple(options.vocabulary);
+        let t = c.checked_triple(options.vocabulary);
         if asserted(&t) {
             continue;
         }
@@ -283,11 +256,10 @@ pub fn integrate(
         Some(r) => r.kept_correspondences(),
         None => alignment.clone(),
     };
-    let mut items = quads_to_add(a, b)?;
     let mut already = 0usize;
     let mut written: BTreeSet<TripleIds> = BTreeSet::new();
     for c in &kept {
-        let t = c.triple(options.vocabulary);
+        let t = c.checked_triple(options.vocabulary);
         if asserted(&t) {
             already += 1;
             continue;
@@ -311,7 +283,7 @@ pub fn integrate(
     let reasoning = &options.repair_options;
     // As a transaction: if the limits of reasoning are too tight, `a`'s lineage forgets the new IDs.
     let (snapshot, reasoner, taxonomy, mut report) = a.branch().transaction(|g| {
-        add_records(g, items)?;
+        g.add_records(&items)?;
         let snapshot = g.commit(&options.message);
         let reasoner = Reasoner::build_with(&snapshot, reasoning.profile, reasoning.datalog())?;
         let (taxonomy, report) = taxonomy(&reasoner, a, b)?;

@@ -11,6 +11,7 @@ use super::sparql::{self, Component, SparqlConstraint};
 use super::vocab::*;
 use crate::error::{Error, Result};
 use crate::graph::{Graph, Snapshot};
+use crate::rdf::blank::{Labels, Shared, add_labels};
 use crate::rdf::xsd;
 use crate::rdf::{Graphs, RDF_DIR_LANG_STRING, RDF_LANG_STRING, RDF_TYPE, TermRef};
 use crate::regex::Regex;
@@ -262,6 +263,21 @@ impl Compiled {
     /// Whether a validation reads triples with the predicate `p`.
     pub(crate) fn reads_predicate(&self, p: &str) -> bool {
         self.closed || self.predicates.contains(p)
+    }
+
+    /// The labels of the blank nodes in the terms that nodes of the data are compared with. (Other
+    /// constraints compare with IRIs and literals.)
+    pub(crate) fn compared(&self) -> Labels {
+        let mut labels = Labels::new();
+        for constraint in self.shapes.iter().flat_map(|s| &s.constraints) {
+            match constraint {
+                Constraint::HasValue(t) => add_labels(t, &mut labels),
+                Constraint::In(list) => list.iter().for_each(|t| add_labels(t, &mut labels)),
+                Constraint::Sparql(c) => c.terms().for_each(|t| add_labels(t, &mut labels)),
+                _ => {}
+            }
+        }
+        labels
     }
 }
 
@@ -1097,7 +1113,8 @@ fn check_parameters(
     };
     let snapshot = g.snapshot()?;
     let graphs = Graphs::default();
-    let mut ev = Eval::new(&compiled, Data::Asserted(Asserted::new(&snapshot, &graphs)));
+    let data = Data::Asserted(Asserted::new(&snapshot, &graphs));
+    let mut ev = Eval::new(&compiled, data, &Shared::All);
     for shape in shapes {
         for component in components.iter().filter(|c| c.applies(g, shape)) {
             for p in &component.parameters {
@@ -1110,7 +1127,7 @@ fn check_parameters(
                     return Err(invalid(
                         shape,
                         format!(
-                            "the value {value} of <{}> breaks a constraint of the parameter                              ({})",
+                            "the value {value} of <{}> breaks a constraint of the parameter ({})",
                             p.path,
                             r.constraint_component()
                         ),

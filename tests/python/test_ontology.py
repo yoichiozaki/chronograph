@@ -38,7 +38,7 @@ import unittest
 import warnings
 from collections.abc import Callable, Iterable, Iterator
 from collections.abc import Set as AbstractSet
-from typing import Any
+from typing import Any, Literal
 
 import chronograph as cg
 from chronograph import ontology, rdf, sparql
@@ -1174,6 +1174,47 @@ class Alignment(unittest.TestCase):
             for wrong in ([("x:a", "x:b", "=", True)], [("x:a", "x:b", "=", "1")], [("x:a", 1)], ["ab"], "ab", [1], 1):
                 with self.subTest(use=i, wrong=wrong), self.assertRaises(TypeError):
                     use(wrong)
+
+    def test_correspondences_relate_absolute_iris(self) -> None:
+        a = rdf.parse(f"<urn:A> a <{OWL}Class> .", "turtle")
+        b = rdf.parse(f"<urn:B> a <{OWL}Class> .", "turtle")
+        vocabularies: tuple[Literal["owl", "skos"], ...] = ("owl", "skos")
+
+        def next_version() -> int:
+            return int(a.branch().commit().version_id.split(":")[1])
+
+        before = next_version()
+        for end in ("", "relative", "urn:A<", "urn:A B", "urn:A\n", "_:b", '"x"', "<<( urn:a urn:p urn:b )>>"):
+            for c in (ontology.Correspondence(end, "urn:B"), ontology.Correspondence("urn:A", end)):
+                with self.subTest(end=end, source=c.source), self.assertRaises(cg.InvalidValueError):
+                    ontology.repair(a, b, [c])
+                for vocabulary in vocabularies:
+                    with self.subTest(end=end, vocabulary=vocabulary), self.assertRaises(cg.InvalidValueError):
+                        c.triple(vocabulary)
+                    for fix in (True, False):
+                        with self.subTest(end=end, repair=fix), self.assertRaises(cg.InvalidValueError):
+                            ontology.integrate(a, b, [c], vocabulary=vocabulary, repair=fix)
+        self.assertEqual(next_version(), before + 1)  # nothing was committed
+        # An absolute IRI may be one that no ontology mentions.
+        merged = ontology.integrate(a, b, [("urn:unknown", "urn:B")])
+        self.assertEqual(merged.report["written"], 1)
+        self.assertIn("urn:unknown", rdf.serialize(merged.snapshot, "turtle"))
+
+    def test_ontologies_with_an_edge_that_is_no_triple_are_refused(self) -> None:
+        good = rdf.parse(f"<urn:A> a <{OWL}Class> .", "turtle")
+        g = good.branch()
+        g.add_node("Penguin")
+        g.add_parallel_edge("urn:A", "Penguin", key=RDFS + "subClassOf")
+        bad = g.commit()
+        for a, b in ((good, bad), (bad, good)):
+            for use in (
+                lambda a, b: ontology.align(a, b),
+                lambda a, b: ontology.repair(a, b, []),
+                lambda a, b: ontology.integrate(a, b, []),
+                lambda a, b: ontology.integrate(a, b, [], repair=False),
+            ):
+                with self.assertRaisesRegex(cg.InvalidValueError, '"Penguin" is not an RDF term'):
+                    use(a, b)
 
     def test_a_confidence_of_a_subclass_is_the_number_it_stores(self) -> None:
         called: list[str] = []

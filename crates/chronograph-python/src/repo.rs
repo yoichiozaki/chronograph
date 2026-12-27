@@ -372,7 +372,10 @@ impl PyRepository {
     /// currently points at ``expected`` (None: the ref must not exist); RefConflictError
     /// otherwise, and nothing changes. CommitNotFoundError if ``commit_id`` is not stored. A ref
     /// cannot be created beside one whose name differs only in letter case, which many file
-    /// systems would keep in the same file (InvalidValueError).
+    /// systems would keep in the same file (InvalidValueError), nor above or below another one
+    /// (``a`` and ``a/b``: RepositoryError). RepositoryLockedError if somebody holds the lock file
+    /// of the ref for longer than ``lock_timeout``, or that of a ref which cannot exist beside a
+    /// new one.
     #[pyo3(signature = (name, commit_id, *, expected))]
     fn update_ref(
         &self,

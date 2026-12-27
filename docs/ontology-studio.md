@@ -217,10 +217,11 @@ repetitions after a warm-up, a fresh module instance each, Node.js 26.15.1) and 
 | integrate (without repair) | 162 ms | 180 ms |
 | reason over the integrated version (`index_at`, a rebuild at that time) | 175 ms | 180 ms |
 | the page, from navigation to ready (fetches included) | — | 974 ms |
-| a curation commit: reasoner / validator / alignment query update | 18 / 0.06 / 0.09 ms | — |
+| a curation commit: reasoner / validator / alignment query update | 0.5 / 0.06 / 0.09 ms | — |
 
-A fresh reasoner on the integrated version takes 144 ms, so the incremental update of a curation
-commit is about 8 times faster; a fresh validation takes 4.9 ms, against 0.06 ms for the update.
+A fresh reasoner on the integrated version takes 144 ms, against 0.5 ms for the incremental update of a
+curation commit (measured again after [a change](performance.md#ontology-studio-05) that brought it down
+from 18 ms); a fresh validation takes 4.9 ms, against 0.06 ms for the update.
 Moving the reasoner onto the integration itself took longer than a fresh build when these times
 were taken (175 against 144 ms), because the update gave up and rebuilt. It goes through now, in
 about the time of a fresh build (0.90 to 1.02 times).

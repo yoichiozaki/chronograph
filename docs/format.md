@@ -185,12 +185,24 @@ tell files apart, and the reader keeps the first file open, so that no other one
 Elsewhere the content and the time of the last change do, and for that a writer sets the time of a
 new ref file from the precise clock of the system.
 
-Where file names tell case apart, refs whose names differ only in case have different locks. So that
-no two of them are created at the same moment, a writer that creates a ref looks, while it holds its
-lock, first for locks and then for refs, and directories of refs, with other spellings of the name or
-of the directories in it. If it finds a ref, the name is refused. If there is only a lock, another
-writer may be about to create such a ref: the writer gives up its own lock and starts again after a
-short pause of random length, until its lock timeout has passed.
+Two refs **exclude** each other if one is a directory of the other (`a` and `a/b`), or if their names
+differ only in case, in full or up to a directory (`a` and `A`, `a` and `A/b`, `a/b` and `A/c`). They
+have different lock files, except that names which differ only in case share one where the file system
+ignores case. So that no two such refs are created at the same moment, a writer that creates one
+keeps to these rules:
+
+- Before it creates a directory, which could be in the place of a ref that somebody else is creating,
+  and twice more while it holds its lock, it looks for refs that exclude its own and for their lock
+  files. If there is a ref, the name is refused. If there is only a lock file, somebody may be about
+  to create such a ref: the writer gives up its own lock and starts again after a short pause of
+  random length, until its lock timeout has passed.
+- If a directory is in the place of its ref after all, or a ref in the place of its directory, or if
+  its directory is gone, others were faster, and the writer starts again.
+- A directory in its way that holds no file is removed. One that holds neither a ref nor a lock file,
+  but the temporary file of an interrupted writer, stays in its way until a garbage collection has
+  deleted that file.
+
+Moving and deleting a ref needs its own lock only.
 
 A **garbage collection** (`Repository.gc`) deletes objects while others read and write, and needs
 no lock from them. Holding `gc.lock`, it renames the objects that no ref reaches from `cdef…` to
@@ -290,12 +302,12 @@ first line and its fields on the following ones, which clients turn back into th
 | `405` | `MethodNotAllowed` | a method the path does not take (with `Allow`) |
 | `409` | `NotFastForward` | name, current and new commit on the next lines |
 | `409` | `RefConflict` | name, expected and actual commit on the next lines (`-` for none) |
-| `409` | `NestedRef` | on the next line which refs keep the ref from being created: one that it would be nested below, or some that are nested below it (`a` and `a/b`) |
+| `409` | `NestedRef` | on the next line which refs keep the ref from being created: one that it would be nested below, or some that are nested below it (`a` and `a/b`); or which file of an interrupted writer does |
 | `413` | `TooLarge` | a declared body larger than the path accepts |
 | `500` | `Io` | a failure of the server's file system (details stay in the server) |
 | `501` | `NotImplemented` | a transfer encoding |
 | `503` | `Busy` | too many connections, or a server that is shutting down |
-| `503` | `Locked` | the ref's lock was held by another writer past the server's lock timeout |
+| `503` | `Locked` | on the next line the lock file that another writer held past the server's lock timeout, by its name in the repository (`refs/a.lock`): that of the ref, or for a new ref also that of one that excludes it |
 | `503` | `Unavailable` | `/healthz` only: the repository cannot be read (the cause stays in the server) |
 
 Every request is idempotent (objects are content-addressed, and a fast-forward to the commit a

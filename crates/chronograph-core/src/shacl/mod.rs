@@ -178,7 +178,9 @@ use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 use crate::once::Once;
 use crate::ontology::Reasoner;
+use crate::rdf::blank::{Labels, Origin, Shared};
 use crate::rdf::check::is_triple;
+use crate::rdf::graphs::Held;
 use crate::rdf::{self, Dataset, Format, Graphs, RDF_TYPE, RdfView};
 use crate::sssp::{UpdateMode, UpdatePolicy};
 use crate::symbols::Handle;
@@ -195,6 +197,11 @@ pub const SH: &str = "http://www.w3.org/ns/shacl#";
 
 /// A compiled shapes graph. Cloning is `O(1)`; shapes can be shared by any number of
 /// validators and threads.
+///
+/// A blank node in a constraint (`sh:hasValue`, `sh:in`, the parameters of a component) is a node of
+/// the data only if both have it from one dataset: the shapes are those of the validated snapshot, or of
+/// a version of its lineage with which it shares the node. The blank nodes of documents, datasets and
+/// other snapshots are none of the data, even if their labels are the same.
 #[derive(Clone)]
 pub struct Shapes {
     inner: Arc<ShapesInner>,
@@ -203,6 +210,10 @@ pub struct Shapes {
 struct ShapesInner {
     compiled: Compiled,
     index: deps::Index,
+    /// The version that holds the shapes graph, unless it is a document of its own.
+    origin: Option<Origin>,
+    /// The labels of the blank nodes in the terms that nodes of the data are compared with.
+    compared: Labels,
 }
 
 impl fmt::Debug for Shapes {
@@ -215,12 +226,32 @@ impl fmt::Debug for Shapes {
 }
 
 impl Shapes {
-    fn from_triples(t: Triples) -> Result<Shapes> {
+    fn from_triples(t: Triples, origin: Option<Origin>) -> Result<Shapes> {
         let compiled = shapes::compile(&t)?;
         let index = deps::Index::new(&compiled);
+        let compared = compiled.compared();
         Ok(Shapes {
-            inner: Arc::new(ShapesInner { compiled, index }),
+            inner: Arc::new(ShapesInner {
+                compiled,
+                index,
+                origin,
+                compared,
+            }),
         })
+    }
+
+    /// Those of the blank nodes `labels` of the shapes graph that are blank nodes of `s`.
+    fn shared(&self, labels: &Labels, s: &Snapshot) -> Shared {
+        if labels.is_empty() {
+            return Shared::All;
+        }
+        match self.inner.origin.as_ref().map(|o| o.shared_with(s)) {
+            None => Shared::Only(Labels::new()),
+            Some(Shared::Only(there)) => {
+                Shared::Only(labels.intersection(&there).cloned().collect())
+            }
+            Some(all) => all,
+        }
     }
 
     /// The shapes of the default graph of a snapshot that holds RDF.
@@ -235,35 +266,35 @@ impl Shapes {
         let mut quads = RdfView::new(snapshot)?.quads();
         quads.retain(|q| graphs.contains(q.graph()));
         quads.iter().try_for_each(|q| q.check())?;
-        Shapes::from_triples(Triples::new(quads.into_iter().map(|q| {
+        let triples = quads.into_iter().map(|q| {
             (
                 Arc::from(q.subject()),
                 Arc::from(q.predicate()),
                 Arc::from(q.object()),
             )
-        })))
+        });
+        Shapes::from_triples(Triples::new(triples), Some(Origin::of(snapshot)))
     }
 
-    /// The shapes of the default graph of a dataset (blank nodes keep their labels).
+    /// The shapes of the default graph of a dataset. Its blank nodes keep their labels, but none of
+    /// them is a node of the data.
     pub fn from_dataset(dataset: &Dataset) -> Result<Shapes> {
         Shapes::from_dataset_graphs(dataset, &Graphs::default())
     }
 
     /// [`Shapes::from_dataset`] with the shapes graph that `graphs` selects.
     pub fn from_dataset_graphs(dataset: &Dataset, graphs: &Graphs) -> Result<Shapes> {
-        Shapes::from_triples(Triples::new(
-            dataset
-                .quads()
-                .iter()
-                .filter(|q| graphs.contains(q.graph().map(rdf::Term::to_node_id).as_deref()))
-                .map(|q| {
-                    (
-                        Arc::from(q.subject().to_node_id()),
-                        Arc::from(q.predicate().as_str()),
-                        Arc::from(q.object().to_node_id()),
-                    )
-                }),
-        ))
+        let quads = dataset.quads().iter();
+        let quads =
+            quads.filter(|q| graphs.contains(q.graph().map(rdf::Term::to_node_id).as_deref()));
+        let triples = quads.map(|q| {
+            (
+                Arc::from(q.subject().to_node_id()),
+                Arc::from(q.predicate().as_str()),
+                Arc::from(q.object().to_node_id()),
+            )
+        });
+        Shapes::from_triples(Triples::new(triples), None)
     }
 
     /// The shapes of a document (its default graph; blank nodes keep the document's labels).
@@ -281,7 +312,7 @@ impl Shapes {
     /// graph, or from two that differ in other triples only).
     fn same_as(&self, other: &Shapes) -> bool {
         let (a, b) = (&self.inner.compiled, &other.inner.compiled);
-        Arc::ptr_eq(&self.inner, &other.inner) || (&a.shapes, &a.roots) == (&b.shapes, &b.roots)
+        (&a.shapes, &a.roots) == (&b.shapes, &b.roots)
     }
 
     /// The node IDs of the shapes with targets that are not deactivated, sorted.
@@ -301,6 +332,9 @@ pub struct ValidationResult {
     focus_node: Arc<str>,
     path: Option<Arc<Path>>,
     value: Option<Arc<str>>,
+    /// The value with [`sparql::MARK`] before the labels of the blank nodes in it that are not of the
+    /// data but of the shapes graph, if there are any.
+    marked: Option<Arc<str>>,
     source_shape: Arc<str>,
     component: Cow<'static, str>,
     source_constraint: Option<Arc<str>>,
@@ -320,7 +354,9 @@ impl ValidationResult {
         self.path.as_deref()
     }
 
-    /// `sh:value`: the node ID of the value node that caused the result, if any.
+    /// `sh:value`: the node ID of the value node that caused the result, if any. (A query can also
+    /// return a parameter of its constraint component. Then a blank node in it has the label that it
+    /// has in the shapes graph.)
     pub fn value(&self) -> Option<&str> {
         self.value.as_deref()
     }
@@ -360,7 +396,7 @@ impl Ord for ValidationResult {
             &self.source_shape,
             &self.component,
             &self.path,
-            &self.value,
+            (&self.value, &self.marked),
             &self.severity,
             &self.messages,
             &self.source_constraint,
@@ -370,7 +406,7 @@ impl Ord for ValidationResult {
                 &other.source_shape,
                 &other.component,
                 &other.path,
-                &other.value,
+                (&other.value, &other.marked),
                 &other.severity,
                 &other.messages,
                 &other.source_constraint,
@@ -389,6 +425,8 @@ impl PartialOrd for ValidationResult {
 pub struct ValidationReport {
     conforms: bool,
     results: Arc<[ValidationResult]>,
+    /// See [`Inner::apart`].
+    apart: Arc<Labels>,
 }
 
 impl ValidationReport {
@@ -405,9 +443,10 @@ impl ValidationReport {
     /// The report as an RDF graph: a `sh:ValidationReport` blank node with `sh:conforms` and
     /// one `sh:result` per result (with `sh:focusNode`, `sh:resultPath` as SHACL path
     /// syntax, `sh:value`, `sh:sourceShape`, `sh:sourceConstraintComponent`,
-    /// `sh:resultSeverity` and `sh:resultMessage`).
+    /// `sh:resultSeverity` and `sh:resultMessage`). A blank node of the shapes graph gets a new label
+    /// if another one of the data has its label in the results.
     pub fn to_dataset(&self) -> Result<Dataset> {
-        report::dataset(self.conforms, &self.results)
+        report::dataset(self.conforms, &self.results, &self.apart)
     }
 
     /// The report graph as the root snapshot of a new lineage (see [`rdf::from_dataset`]).
@@ -504,6 +543,8 @@ struct Store {
     results: Tree<Bucket>,
     result_count: u64,
     focus_count: u64,
+    /// The blank nodes of [`ShapesInner::compared`] that are blank nodes of this version.
+    shared: Shared,
 }
 
 impl Store {
@@ -670,7 +711,8 @@ impl Source {
 fn fresh(shapes: &Shapes, source: &Source) -> Result<(Store, u64)> {
     RdfView::new(source.snapshot())?;
     let c = &shapes.inner.compiled;
-    let mut ev = Eval::new(c, source.data());
+    let shared = shapes.shared(&shapes.inner.compared, source.snapshot());
+    let mut ev = Eval::new(c, source.data(), &shared);
     let mut entries: Vec<([u32; 3], Arc<str>, Results)> = Vec::new();
     let mut focus_count = 0u64;
     let mut result_count = 0u64;
@@ -707,12 +749,14 @@ fn fresh(shapes: &Shapes, source: &Source) -> Result<(Store, u64)> {
         );
         i = j;
     }
+    let work = ev.work;
     let store = Store {
         results: Tree::from_sorted(3, &keys, buckets),
         result_count,
         focus_count,
+        shared,
     };
-    Ok((store, ev.work))
+    Ok((store, work))
 }
 
 /// A triple of the data graph that changed between two versions.
@@ -795,22 +839,27 @@ fn removal(s: &str, p: &str, o: &str, how: &str, version: VersionId) -> String {
     )
 }
 
-/// The first commit on the way that removes a triple the shapes read (the conservative policy
-/// rebuilds after such removals) and the smallest such triple, described for the rebuild reason.
+/// The first commit on the way from `old` to `target` that removes a triple the shapes read (the
+/// conservative policy rebuilds after such removals) and the smallest such triple, described for the
+/// rebuild reason.
 fn first_removal(
     c: &Compiled,
+    old: &Snapshot,
     target: &Snapshot,
     path: &[&VersionMeta],
     graphs: &Graphs,
 ) -> Option<String> {
     let names = target.names();
+    let mut held = Held::new(old, graphs);
     path.iter().find_map(|meta| {
+        held.follow(meta);
         let removed = meta.delta.edge_attrs().iter().filter_map(|ch| {
+            cancel::poll();
             if ch.before.is_none() || ch.after.is_some() {
                 return None;
             }
             let p = graphs.predicate_of(&ch.key)?;
-            c.reads_predicate(p)
+            (c.reads_predicate(p) && !held.keep((ch.u, ch.v), p))
                 .then(|| (names.get(ch.u), p, names.get(ch.v)))
         });
         let (s, p, o) = removed.min()?;
@@ -833,6 +882,9 @@ struct Inner {
     /// validated, with those that updates added to it.
     full: (u64, u64),
     sorted: Once<Arc<[ValidationResult]>>,
+    /// The labels that stand for two blank nodes in the results, one of the data and one of the
+    /// shapes graph (computed on first use and kept).
+    apart: Once<Arc<Labels>>,
 }
 
 /// The SHACL validation of one version, kept current with [`Validator::at`]. Immutable;
@@ -918,6 +970,7 @@ impl Validator {
                 stats,
                 full,
                 sorted: Once::default(),
+                apart: Once::default(),
             }),
         })
     }
@@ -939,6 +992,7 @@ impl Validator {
                 stats,
                 full,
                 sorted: Once::default(),
+                apart: Once::default(),
             }),
         }
     }
@@ -960,13 +1014,15 @@ impl Validator {
     /// if a new validation of `target` does.
     ///
     /// * `Conservative` (default): incremental unless a commit on the way removes a triple
-    ///   the shapes read (any triple if a shape is closed or a query reads every predicate) from a
-    ///   graph of the data graph; then a rebuild with the reason.
+    ///   the shapes read (any triple if a shape is closed or a query reads every predicate) from the
+    ///   data graph; then a rebuild with the reason. In a union of graphs a triple is removed when the
+    ///   last one of them loses it.
     /// * `Dynamic`: insertions and removals are incremental (net changes between the versions).
     ///
     /// An update validates again the (shape, focus node) pairs whose targets or reads a
     /// changed triple touches, in either version. It rebuilds with the reason when
-    /// `rdfs:subClassOf` changes alter the subclasses of a class the shapes use, or when the
+    /// `rdfs:subClassOf` changes alter the subclasses of a class the shapes use, when a merge or
+    /// another branch changes which blank nodes of the constraints the data shares, or when the
     /// search for those pairs takes more than half the work of a full validation of this version
     /// (at least 4,096 units). Validating the pairs is no reason to stop, however many they are:
     /// a full validation does that as well.
@@ -1025,7 +1081,7 @@ impl Validator {
         stats.changed_triples = changes.len() as u64;
         if inner.policy == UpdatePolicy::Conservative {
             let reason = match &target {
-                Source::Asserted(_, graphs) => first_removal(c, to, &path, graphs),
+                Source::Asserted(_, graphs) => first_removal(c, me, to, &path, graphs),
                 Source::Entailed(_) => {
                     let gone = changes
                         .iter()
@@ -1038,11 +1094,21 @@ impl Validator {
                 return self.rebuild(target, stats, reason);
             }
         }
+        let shared = &inner.store.shared;
+        let still = |o: &Origin| o.holds_after(shared, me, &path);
+        let compared = &inner.shapes.inner.compared;
+        if !compared.is_empty()
+            && !inner.shapes.inner.origin.as_ref().is_none_or(still)
+            && inner.shapes.shared(compared, to) != *shared
+        {
+            let reason = "the data has other blank nodes of the shapes graph than before".into();
+            return self.rebuild(target, stats, reason);
+        }
         // Entailed types are closed under `rdfs:subClassOf`: a node is an instance of the classes
         // that it has as types, and of no others.
         let closed = matches!(target, Source::Entailed(_));
-        let mut old = Eval::new(c, inner.source.data());
-        let mut new = Eval::new(c, target.data());
+        let mut old = Eval::new(c, inner.source.data(), shared);
+        let mut new = Eval::new(c, target.data(), shared);
         if !c.classes.is_empty() && changes.iter().any(|ch| &*ch.p == vocab::RDFS_SUB_CLASS_OF) {
             for class in &c.classes {
                 if old.subclasses(class) != new.subclasses(class) {
@@ -1155,15 +1221,19 @@ impl Validator {
 
     /// The results that appeared (`added`) and disappeared (`removed`) from this version to
     /// `other`, a multiset difference like the results themselves. `other` must validate the same
-    /// data graph, or the entailments of the same profile over it, against the same shapes
-    /// (`IndexMismatch` otherwise; policies may differ) in the same lineage (`UnrelatedLineage`):
+    /// data graph, or the entailments of the same profile over it, against the same shapes, whose
+    /// blank nodes the data shares in the same way (`IndexMismatch` otherwise; policies may differ), in
+    /// the same lineage (`UnrelatedLineage`):
     /// any version, sibling or ancestor. Cost: the nodes of the result trees that the two versions
     /// do not share, so it follows the changes between a version and one that [`Validator::at`]
     /// made from it, and the results of both when one of them was rebuilt.
     pub fn changes(&self, other: &Validator) -> Result<ValidationChanges> {
         let (a, b) = (&self.inner, &other.inner);
         a.source.check_same(&b.source)?;
-        if !a.shapes.same_as(&b.shapes) {
+        // Of two shapes graphs with the same terms perhaps only one shares its blank nodes with the
+        // data.
+        let one = Arc::ptr_eq(&a.shapes.inner, &b.shapes.inner);
+        if !(one || a.shapes.same_as(&b.shapes) && a.store.shared == b.store.shared) {
             return Err(Error::IndexMismatch(
                 "they validate against different shapes".into(),
             ));
@@ -1234,9 +1304,18 @@ impl Validator {
 
     /// The validation report.
     pub fn report(&self) -> ValidationReport {
+        let inner = &self.inner;
+        let results = self.results();
+        let apart = inner.apart.get_or_init(|| {
+            let mut twice = report::in_both(&results);
+            let shared = inner.shapes.shared(&twice, self.snapshot());
+            twice.retain(|label| !shared.has(label));
+            Arc::new(twice)
+        });
         ValidationReport {
             conforms: self.conforms(),
-            results: self.results(),
+            results,
+            apart: apart.clone(),
         }
     }
 
