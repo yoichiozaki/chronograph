@@ -960,9 +960,9 @@ Short record of reversible decisions and their tradeoffs. Newest last.
       decision 95). The index of
       edge keys costs a pass over the edges on the first query that reads a predicate alone
       (0.18 s for 1,060,000 edges). An update with blank nodes or annotations costs about as much
-      as loading the whole dataset (5.6 s for 1,090,000 triples; no longer since decision 79). The
-      XML, CSV and TSV results formats (supported since), `SERVICE`, entailment regimes and the
-      SPARQL 1.2 syntax (supported since decision 95) are not supported.
+      as loading the whole dataset (5.6 s for 1,090,000 triples; no longer since decision 79).
+      `SERVICE` and entailment regimes are not supported. The XML, CSV and TSV results formats and the
+      SPARQL 1.2 syntax (decision 95) came later.
 71. **Standing queries: delta queries from every changed element, results in persistent B+ trees
     ordered by match keys, recomputation wherever maintenance would not be exact (issue #266).**
     `standing_query` evaluates a read query once and moves with `at` like the other indexes
@@ -1974,7 +1974,7 @@ Short record of reversible decisions and their tradeoffs. Newest last.
       a single pattern, but not a join or a filter, where nobody knows how many inputs one answer takes);
       blocks of a fixed size (they read more than the answer needs, and an `EXISTS` runs once for each
       solution); keeping the best `n` for `ORDER BY ... LIMIT n` (everything is read all the same).
-103. **SPARQL: data that is not RDF, results and limits (0.5, #468, #476, #478, #479).** A second review
+103. **SPARQL: data that is not RDF, results and limits (0.5, #468, #476, #478, #479, #533).** A second review
     found places where the engine did not keep its own rules.
     - **Whoever reads triples minds what fits, and nothing else (#476, #478).** A workspace can hold edges
       that are no triples. `SELECT ?s` failed at one, while `ASK`, `COUNT(*)` and `SELECT ?o` took it for a
@@ -2003,3 +2003,7 @@ Short record of reversible decisions and their tradeoffs. Newest last.
     - **A parameter has the name of a variable (#479).** The results show the names of parameters, and a
       line break in one made a header of two lines. The parser's rule for names decides now what a name is.
       Rejected: an escape in the header, because the format has none.
+    - **Results have one writer (#533).** Python had writers of its own for every format. The one for XML
+      searched the finished document for an attribute to see whether a literal has a base direction, and
+      found it in the text of a literal. Python hands its table to the Rust writers now, which takes a
+      quarter of the time. Anybody can make such a table, so `Solutions::new` checks it first.

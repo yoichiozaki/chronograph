@@ -890,9 +890,10 @@ assert sparql.query(work.commit("typed"), "ASK { ?x a <http://ex/Pathogen> }") i
 |---|---|
 | `sparql.query(snapshot, text, params=None, *, base=None, now=None, seed=0, max_solutions=None)` | Run a query: `Solutions` (`SELECT`), `bool` (`ASK`) or `Triples` (`CONSTRUCT`, `DESCRIBE`). `params` binds variables to node IDs or Python values; `now` is `NOW()`, `seed` drives `RAND()` and UUIDs, `max_solutions` bounds intermediate results (`LimitExceededError`). |
 | `sparql.update(graph, text, *, base=None, now=None, seed=0, max_solutions=None)` | Apply an update request to a workspace, all or nothing: an `UpdateResult(operations, deleted, inserted)`. |
-| `Solutions.variables`, `.rows`, `.column(variable)`, `.value()`, `.to_json()`, iteration | Projected variables; rows of node IDs (`None` when unbound); one column (`NotFoundError` for another name); the only value (`InvalidValueError` unless there is one row and one variable); the JSON results format; one dict per row. |
+| `Solutions.variables`, `.rows`, `.column(variable)`, `.value()`, iteration | Projected variables; rows of node IDs (`None` when unbound); one column (`NotFoundError` for another name); the only value (`InvalidValueError` unless there is one row and one variable); one dict per row. |
+| `Solutions.to_json()`, `.to_xml()`, `.to_csv()`, `.to_tsv()` | The document in one of the [results formats](sparql.md#results-formats). `InvalidValueError` from `to_xml` for control characters, which XML 1.0 cannot write. |
 | `Triples.triples`, `.to_snapshot(message="")`, `.serialize(format="turtle", *, prefixes=None)` | `rdf.Triple`s of node IDs; the root snapshot of a new lineage holding them; an RDF document. |
-| `sparql.to_json(result)` | A `SELECT` or `ASK` result in the SPARQL 1.1 Query Results JSON Format. |
+| `sparql.to_json(result)`, `sparql.to_xml(result)` | A `SELECT` or `ASK` result in the SPARQL 1.1 Query Results JSON Format or the SPARQL Query Results XML Format. |
 
 ## Repositories: durable, shared histories
 

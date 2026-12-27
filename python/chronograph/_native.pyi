@@ -116,7 +116,9 @@ __all__ = [
     "_shacl_validator",
     "_shacl_validator_of_reasoner",
     "_snapshot_from_bytes",
+    "_sparql_boolean",
     "_sparql_query",
+    "_sparql_solutions",
     "_sparql_update",
     "_standing_query",
     "_static_triangles",
@@ -1575,6 +1577,8 @@ def _sparql_query(
     seed: int = 0,
     max_solutions: int | None = None,
 ) -> tuple[Literal["select", "ask", "graph"], Any, Any]: ...
+def _sparql_boolean(value: bool, format: str) -> str: ...
+def _sparql_solutions(variables: Sequence[str], rows: Sequence[Sequence[str | None]], format: str) -> str: ...
 def _sparql_update(
     graph: Graph,
     text: str,

@@ -22,15 +22,20 @@ from __future__ import annotations
 
 import datetime
 import decimal
-import json
-import re
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
-from typing import Any, TypeAlias
+from typing import TypeAlias
 
 from chronograph import rdf
 from chronograph._errors import InvalidValueError
-from chronograph._native import Graph, Snapshot, _sparql_query, _sparql_update
+from chronograph._native import (
+    Graph,
+    Snapshot,
+    _sparql_boolean,
+    _sparql_query,
+    _sparql_solutions,
+    _sparql_update,
+)
 from chronograph._query import _index
 
 __all__ = [
@@ -56,7 +61,11 @@ class Solutions:
     """The solutions of a ``SELECT`` query: the projected variables (without ``?``) and one row
     per solution, each value the node ID of an RDF term or ``None`` for an unbound variable.
     Iterating yields one ``{variable: node ID}`` dict per row, without the unbound variables.
-    :func:`chronograph.rdf.term` and :func:`chronograph.rdf.value` decode the values."""
+    :func:`chronograph.rdf.term` and :func:`chronograph.rdf.value` decode the values.
+
+    Solutions can come from elsewhere too, to be written in a results format:
+    :class:`~chronograph.InvalidValueError` for a name that no variable can have or that comes
+    twice, a row that does not have one value for each variable and a string that is no node ID."""
 
     variables: tuple[str, ...]
     rows: tuple[tuple[str | None, ...], ...]
@@ -83,14 +92,7 @@ class Solutions:
 
     def to_json(self) -> str:
         """The solutions in the SPARQL 1.1 Query Results JSON Format."""
-        bindings = [
-            {v: _json_term(t) for v, t in zip(self.variables, row, strict=True) if t is not None} for row in self.rows
-        ]
-        return json.dumps(
-            {"head": {"vars": list(self.variables)}, "results": {"bindings": bindings}},
-            ensure_ascii=False,
-            separators=(",", ":"),
-        )
+        return _sparql_solutions(self.variables, self.rows, "json")
 
     def to_csv(self) -> str:
         """The solutions in the SPARQL 1.1 CSV format: a header line with the variables, then
@@ -98,32 +100,19 @@ class Solutions:
         lexical forms without datatype or language, ``_:label`` for a blank node,
         ``<<( s p "o" )>>`` for a triple term, nothing for an unbound variable. The format cannot
         tell them apart; :meth:`to_tsv` can."""
-        lines = [self.variables, *(["" if t is None else _plain(t) for t in row] for row in self.rows)]
-        return "".join(",".join(map(_csv_field, line)) + "\r\n" for line in lines)
+        return _sparql_solutions(self.variables, self.rows, "csv")
 
     def to_tsv(self) -> str:
         """The solutions in the SPARQL 1.1 TSV format: a header line with the variables (with
         ``?``), then one line per solution, terms in the syntax of Turtle, nothing for an unbound
         variable. Every term can be read back exactly."""
-        lines = [[f"?{v}" for v in self.variables], *(["" if t is None else _turtle(t) for t in r] for r in self.rows)]
-        return "".join("\t".join(line) + "\n" for line in lines)
+        return _sparql_solutions(self.variables, self.rows, "tsv")
 
     def to_xml(self) -> str:
         """The solutions in the SPARQL Query Results XML Format.
         :class:`~chronograph.InvalidValueError` for a value with a character that no XML 1.0
         document can hold (most control characters)."""
-        head = "".join(f'<variable name="{_xml(v, _ATTRIBUTE)}"/>' for v in self.variables)
-        results = "".join(
-            "\n<result>"
-            + "".join(
-                f'<binding name="{_xml(v, _ATTRIBUTE)}">{_xml_term(t)}</binding>'
-                for v, t in zip(self.variables, row, strict=True)
-                if t is not None
-            )
-            + "</result>"
-            for row in self.rows
-        )
-        return _xml_document(head, f"<results>{results}\n</results>")
+        return _sparql_solutions(self.variables, self.rows, "xml")
 
 
 @dataclass(frozen=True)
@@ -175,110 +164,6 @@ def _nt(node_id: str) -> str:
     if node_id.startswith(('"', "_:", "<<(")):
         return node_id
     return f"<{node_id}>"
-
-
-def _json_term(node_id: str) -> dict[str, Any]:
-    t = rdf.term(node_id)
-    if t.kind == "iri":
-        return {"type": "uri", "value": t.value}
-    if t.kind == "blank":
-        return {"type": "bnode", "value": t.value}
-    if t.kind == "triple":
-        assert t.subject is not None and t.predicate is not None and t.object is not None
-        return {
-            "type": "triple",
-            "value": {
-                "subject": _json_term(t.subject),
-                "predicate": _json_term(t.predicate),
-                "object": _json_term(t.object),
-            },
-        }
-    out: dict[str, Any] = {"type": "literal", "value": t.value}
-    if t.language is not None:
-        out["xml:lang"] = t.language
-        if t.direction is not None:
-            out["its:dir"] = t.direction
-    elif t.datatype != rdf.XSD + "string":
-        out["datatype"] = t.datatype
-    return out
-
-
-def _plain(node_id: str) -> str:
-    """A term as a string of the CSV format."""
-    t = rdf.term(node_id)
-    if t.kind != "triple":
-        return t.value if t.kind == "literal" else node_id
-    # The parts are fields of their own, and a literal is always in quotation marks there. A triple term
-    # inside is not quoted again: `<<( )>>` holds it together.
-    assert t.subject is not None and t.predicate is not None and t.object is not None
-    kind, text = rdf.term(t.object).kind, _plain(t.object)
-    last = _quoted(text) if kind == "literal" else text if kind == "triple" else _csv_field(text)
-    return f"<<( {_csv_field(t.subject)} {_csv_field(t.predicate)} {last} )>>"
-
-
-def _quoted(text: str) -> str:
-    return '"' + text.replace('"', '""') + '"'
-
-
-def _csv_field(text: str) -> str:
-    return _quoted(text) if re.search('[",\r\n]', text) else text
-
-
-_BARE = {
-    rdf.XSD + "integer": re.compile(r"[+-]?[0-9]+"),
-    rdf.XSD + "decimal": re.compile(r"[+-]?[0-9]*\.[0-9]+"),
-    rdf.XSD + "double": re.compile(r"[+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)[eE][+-]?[0-9]+"),
-}
-"""The numbers that Turtle reads without quotes, by datatype."""
-
-
-def _turtle(node_id: str) -> str:
-    """A term in the syntax of Turtle, on one line."""
-    t = rdf.term(node_id)
-    if t.kind == "iri":
-        return f"<{node_id}>"
-    bare = _BARE.get(t.datatype or "") if t.kind == "literal" else None
-    return t.value if bare and bare.fullmatch(t.value) else node_id
-
-
-_TEXT = str.maketrans({"&": "&amp;", "<": "&lt;", ">": "&gt;", "\r": "&#13;"})
-# XML readers turn white space in attributes into spaces.
-_ATTRIBUTE = _TEXT | str.maketrans({'"': "&quot;", "\t": "&#9;", "\n": "&#10;"})
-_NOT_XML = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]")
-
-
-def _xml(text: str, table: dict[int, str]) -> str:
-    if bad := _NOT_XML.search(text):
-        raise InvalidValueError(
-            f"XML 1.0 has no way to write the character U+{ord(bad[0]):04X}; use the JSON or the TSV results format"
-        )
-    return text.translate(table)
-
-
-def _xml_term(node_id: str) -> str:
-    t = rdf.term(node_id)
-    if t.kind == "iri":
-        return f"<uri>{_xml(t.value, _TEXT)}</uri>"
-    if t.kind == "blank":
-        return f"<bnode>{_xml(t.value, _TEXT)}</bnode>"
-    if t.kind == "triple":
-        assert t.subject is not None and t.predicate is not None and t.object is not None
-        parts = (("subject", t.subject), ("predicate", t.predicate), ("object", t.object))
-        return f"<triple>{''.join(f'<{name}>{_xml_term(part)}</{name}>' for name, part in parts)}</triple>"
-    attributes = ""
-    if t.language is not None:
-        attributes = f' xml:lang="{t.language}"' + (f' its:dir="{t.direction}"' if t.direction else "")
-    elif t.datatype is not None and t.datatype != rdf.XSD + "string":
-        attributes = f' datatype="{_xml(t.datatype, _ATTRIBUTE)}"'
-    return f"<literal{attributes}>{_xml(t.value, _TEXT)}</literal>"
-
-
-def _xml_document(head: str, body: str) -> str:
-    its = ' xmlns:its="http://www.w3.org/2005/11/its" its:version="2.0"' if ' its:dir="' in body else ""
-    return (
-        '<?xml version="1.0" encoding="UTF-8"?>\n'
-        f'<sparql xmlns="http://www.w3.org/2005/sparql-results#"{its}>\n<head>{head}</head>\n{body}\n</sparql>\n'
-    )
 
 
 def _param(name: str, value: Param) -> tuple[str, str]:
@@ -338,7 +223,7 @@ def to_json(result: Solutions | bool) -> str:
     Format. :class:`~chronograph.InvalidValueError` for :class:`Triples`, which are a graph (see
     :meth:`Triples.serialize`)."""
     if isinstance(result, bool):
-        return json.dumps({"head": {}, "boolean": result}, separators=(",", ":"))
+        return _sparql_boolean(result, "json")
     if isinstance(result, Solutions):
         return result.to_json()
     raise _no_result_set(result)
@@ -349,7 +234,7 @@ def to_xml(result: Solutions | bool) -> str:
     :meth:`Solutions.to_xml`). :class:`~chronograph.InvalidValueError` for :class:`Triples`,
     which are a graph (see :meth:`Triples.serialize`)."""
     if isinstance(result, bool):
-        return _xml_document("", f"<boolean>{str(result).lower()}</boolean>")
+        return _sparql_boolean(result, "xml")
     if isinstance(result, Solutions):
         return result.to_xml()
     raise _no_result_set(result)

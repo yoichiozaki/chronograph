@@ -133,7 +133,9 @@ assert said.to_csv() == 'who,age,text\r\nhttp://ex/ann,41,"hi, you"\r\n'
 assert said.to_tsv() == '?who\t?age\t?text\n<http://ex/ann>\t41\t"hi, you"@en\n'
 ```
 
-CSV writes values as they are, as the Recommendation asks. A spreadsheet runs a cell that starts
+Every method writes what the Rust library writes, also for `sparql.Solutions` that a program puts together
+itself (`InvalidValueError` for a name that no variable can have, a row of another length or a string that is
+no node ID). CSV writes values as they are, as the Recommendation asks. A spreadsheet runs a cell that starts
 with `=`, `+`, `-` or `@` as a formula: do not open results from data you do not trust in one.
 
 ### Datasets
@@ -435,7 +437,7 @@ let stats = sparql::update(&mut g, "DELETE WHERE { ?s <http://ex/obsolete> ?o }"
 ```
 
 `QueryResult` is `Solutions`, `Boolean` or `Graph` (triples), with `to_json`, `to_xml`, `to_csv`,
-`to_tsv`, `to_dataset` and `to_snapshot`. See the
+`to_tsv`, `to_dataset` and `to_snapshot`; `Solutions::new` makes solutions of rows of terms. See the
 [Rust API](https://yoichiozaki.github.io/chronograph/rustdoc/chronograph_core/sparql/index.html).
 
 ## Conformance and verification

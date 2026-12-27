@@ -192,11 +192,7 @@ fn run_parsed(snapshot: &Snapshot, q: &ast::Query, options: &QueryOptions) -> Re
     let mut names = HashSet::with_capacity(options.bindings.len());
     for (name, term) in &options.bindings {
         let name = name.strip_prefix(['?', '$']).unwrap_or(name);
-        if !parser::is_variable_name(name) {
-            return Err(Error::InvalidArgument(format!(
-                "{name:?} is not the name of a variable: letters, digits and _"
-            )));
-        }
+        parser::check_variable_name(name)?;
         if !names.insert(name) {
             return Err(Error::InvalidArgument(format!("?{name} is bound twice")));
         }
