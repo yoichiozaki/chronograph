@@ -73,6 +73,19 @@ def _too_deep() -> InvalidValueError:
     return InvalidValueError(f"invalid argument: attribute values may nest at most {_MAX_DEPTH} levels deep")
 
 
+def _unboxed(value: Any) -> Any:
+    """The object in a NumPy array of objects that has no dimensions, and anything else as it is. Such an
+    array is no list around its object, so any number of them can be around one another; those that hold
+    each other hold nothing, which is an ``InvalidValueError``."""
+    boxes: dict[int, Any] = {}
+    while type(value).__module__ == "numpy" and getattr(value, "ndim", None) == 0 and value.dtype.kind == "O":
+        if id(value) in boxes:
+            raise InvalidValueError("invalid argument: a NumPy array of objects contains itself")
+        boxes[id(value)] = value
+        value = value.item()
+    return value
+
+
 def _plain(value: Any, level: int = 0) -> Any:
     """Converts NumPy scalars and arrays (common in NetworkX graphs built from pandas) to
     built-in values, recursively inside lists, tuples and dicts. ``level`` counts the containers
@@ -82,10 +95,13 @@ def _plain(value: Any, level: int = 0) -> Any:
     if kind is int or kind is str or kind is float or kind is bool:
         return value
     if kind.__module__ == "numpy" and hasattr(value, "tolist"):
+        inner = _unboxed(value)
+        if inner is not value:
+            return _plain(inner, level)
         converted = value.tolist()
         # An object array holds arbitrary objects, NumPy scalars and arrays among them, which
         # tolist() leaves as they are: convert them too (the level bounds self-containing ones).
-        if getattr(getattr(value, "dtype", None), "kind", None) == "O" and converted is not value:
+        if getattr(getattr(value, "dtype", None), "kind", None) == "O":
             return _plain(converted, level)
         return converted
     if isinstance(value, (list, tuple, dict)) and level >= _MAX_DEPTH:
