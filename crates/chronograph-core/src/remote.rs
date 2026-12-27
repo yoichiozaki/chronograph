@@ -79,6 +79,7 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{
     IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs,
 };
+use std::path::Path;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -87,8 +88,8 @@ use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result};
 use crate::repo::{
-    BATCH_BYTES, CommitId, Links, MAX_BATCH, MERGE_FORMAT, Obstacle, Remote, Repository,
-    check_ref_name, sha256,
+    BATCH_BYTES, CommitId, Links, MAX_BATCH, MERGE_FORMAT, Remote, Repository, check_ref_name,
+    name_below, refusal, sha256,
 };
 
 /// Largest object a server accepts and a client reads.
@@ -811,7 +812,12 @@ impl RemoteRepository {
             },
             (400, "InvalidFormat") => Error::InvalidFormat(fields.join("\n")),
             (400, "InvalidArgument") => Error::InvalidArgument(fields.join("\n")),
-            (503, "Locked") => Error::Locked(field(0)),
+            (503, "Locked") => {
+                // Servers used to say no more than that the ref is locked.
+                let lock = Some(field(0)).filter(|lock| lock.ends_with(".lock"));
+                let lock = lock.unwrap_or_else(|| "the ref".into());
+                Error::Locked(format!("{lock} of {}", self.url()))
+            }
             (401, _) => Error::Io {
                 path: self.url(),
                 message: "the server refused the request: missing or wrong token".into(),
@@ -1851,11 +1857,17 @@ fn execute(action: Action, body: &[u8], repo: &Repository) -> Result<Reply> {
                 return Err(Error::CommitNotFound(id.to_string()));
             }
             let moved = Repository::fast_forward(repo, &name, id);
-            if let Err(Error::Io { .. }) = moved
-                && let Ok(Some(Obstacle::Nested(_, why))) = repo.obstacle(&name)
+            // The path of the repository stays on the server, but the client may know which ref or
+            // lock file in it is in the way.
+            if let Err(e) = &moved
+                && let Some(why) = refusal(e)
             {
-                // The path stays on the server, but the client may know which refs are in the way.
                 return Ok(Reply::text(409, format!("NestedRef\n{why}")));
+            }
+            if let Err(Error::Locked(lock)) = &moved
+                && let Some(lock) = name_below(repo.path(), Path::new(lock))
+            {
+                return Ok(Reply::text(503, format!("Locked\n{lock}")));
             }
             moved.map(|id| Reply::text(200, format!("{id}\n")))
         }

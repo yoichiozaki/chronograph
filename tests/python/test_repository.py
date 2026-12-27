@@ -516,6 +516,43 @@ class Refs(RepoTest):
         self.assertEqual((caught.exception.expected, caught.exception.actual), (tip, None))
         self.assertEqual(repo.refs(), {"crew": tip, "ops/x": tip})
 
+    def test_what_a_crash_leaves_in_the_way_of_a_ref_is_named(self) -> None:
+        repo, other = self.repo(lock_timeout=0), self.repo("other")
+        g = cg.Graph()
+        g.add_node("a")
+        tip = other.publish("a", g.commit("v1"), base=None)
+        self.assertEqual(repo.store(tip), tip.commit_id)
+        refs = repo.path / "refs"
+        (refs / "a").mkdir()
+        lock, temporary = refs / "a" / "b.lock", refs / "a" / ".b.1.2.3.tmp"
+        lock.write_text("1")
+        temporary.write_text(tip.commit_id)
+        with repo.serve() as server:
+            remote = cg.RemoteRepository(server.url)
+            # A writer may still be at work, so nobody claims that there is a ref.
+            for name in ("a", "A"):
+                with self.subTest(name), self.assertRaises(cg.RepositoryLockedError) as locked:
+                    repo.update_ref(name, tip.commit_id, expected=None)
+                self.assertTrue(str(locked.exception).startswith(f"{lock} is locked"), locked.exception)
+            with self.assertRaises(cg.RepositoryLockedError) as locked:
+                other.push(remote, "a")
+            self.assertIn(f"refs/a/b.lock of {server.url} is locked", str(locked.exception))
+            self.assertEqual(repo.refs(), {})
+            lock.unlink()
+            for push in (lambda: repo.publish("a", tip, base=None), lambda: other.push(remote, "a")):
+                with self.assertRaisesRegex(cg.RepositoryError, r'while "a/\.b\.1\.2\.3\.tmp" exists .*garbage'):
+                    push()
+            self.assertEqual(repo.gc().temporary_files, 1)
+            other.push(remote, "a")
+        self.assertEqual(repo.refs(), {"a": tip.commit_id})
+        # The lock of a ref keeps those below it from being created, but not from being moved.
+        repo.update_ref("a", None, expected=tip.commit_id)
+        repo.update_ref("a/b", tip.commit_id, expected=None)
+        (refs / "a.lock").write_text("1")
+        with self.assertRaisesRegex(cg.RepositoryLockedError, r"a\.lock is locked"):
+            repo.update_ref("a/c", tip.commit_id, expected=None)
+        repo.update_ref("a/b", None, expected=tip.commit_id)
+
     def test_names_that_differ_only_in_case_never_share_a_ref(self) -> None:
         repo = self.repo()
         g = cg.Graph()

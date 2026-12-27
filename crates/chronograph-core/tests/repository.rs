@@ -1254,44 +1254,525 @@ fn refs_that_differ_only_in_case_stay_usable_where_they_exist() {
     assert_eq!(copy.refs().unwrap(), []);
 }
 
-/// Writers that create a ref at the same moment under different spellings: one of them does.
-#[test]
-fn one_spelling_of_a_ref_is_created_at_a_time() {
-    let tmp = TempDir::new("case-create");
-    let refs = tmp.path("r").join("refs");
-    tell_case_apart(&refs);
-    let repo = Repository::init(tmp.path("r")).unwrap();
-    let id = repo.store(&history(23, 1)[0]).unwrap();
-    for names in [
-        ["main", "MAIN", "Main"],
-        ["team/x", "team/X", "Team/x"],
-        ["a", "A/b", "A/c"],
-    ] {
-        for round in 0..20 {
-            let barrier = std::sync::Barrier::new(names.len());
-            let create = |name| {
-                barrier.wait();
-                repo.update_ref(name, Some(id), None)
-            };
-            let results = std::thread::scope(|s| {
-                let writers = names.map(|name| s.spawn(move || create(name)));
-                writers.map(|writer| writer.join().unwrap())
-            });
-            let refs = repo.refs().unwrap();
-            let created: Vec<&str> = refs.iter().map(|(name, _)| name.as_str()).collect();
-            // `A/b` and `A/c` differ in more than case.
-            let one = created.len() == 1 || created == ["A/b", "A/c"];
-            assert!(one, "{round}: {created:?} {results:?}");
-            for (name, result) in names.iter().zip(&results) {
-                let done = result.is_ok() == created.contains(name);
-                let done = done && !matches!(result, Err(Error::Locked(_)));
-                assert!(done, "{round}: {created:?} {results:?}");
+/// How two names stand to each other.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Relation {
+    /// Both can be refs.
+    Apart,
+    Same,
+    /// The first part in which they differ, and it differs in case only.
+    Spelling(usize),
+    /// The first one is a directory of the second one.
+    Above,
+    /// The second one is a directory of the first one.
+    Below,
+}
+
+fn relation(name: &str, other: &str) -> Relation {
+    let [a, b] = [name, other].map(|name| name.split('/').collect::<Vec<_>>());
+    for (i, (a, b)) in a.iter().zip(&b).enumerate() {
+        if !a.eq_ignore_ascii_case(b) {
+            return Relation::Apart;
+        }
+        if a != b {
+            return Relation::Spelling(i);
+        }
+    }
+    match a.len().cmp(&b.len()) {
+        std::cmp::Ordering::Less => Relation::Above,
+        std::cmp::Ordering::Equal => Relation::Same,
+        std::cmp::Ordering::Greater => Relation::Below,
+    }
+}
+
+/// What there is of another ref while somebody works on one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum There {
+    Ref,
+    /// Its lock file: somebody holds it, or a crash has left it behind.
+    Lock,
+    /// Its lock file and the temporary file of the writer.
+    Writer,
+    /// The ref and its lock file.
+    Moving,
+    /// The temporary file alone.
+    Temporary,
+    /// An empty directory of its name.
+    Directory,
+    /// Its lock file for a moment: the ref has been deleted, or its writer gives up.
+    Leaving,
+    /// Its lock file and the temporary file, which becomes the ref in a moment.
+    Coming,
+}
+
+type Operation = (&'static str, fn(&Bench, &str) -> Result<(), Error>);
+
+/// Point a ref at the third version, whether or not it exists.
+const PLACE: [Operation; 4] = [
+    ("update", |b, name| {
+        let next = |_: Option<&Snapshot>| Ok::<_, Error>(b.versions[2].clone());
+        b.repo.update(name, next).map(drop)
+    }),
+    ("push over HTTP", |b, name| {
+        b.source.push(&b.remote, name).map(drop)
+    }),
+    ("pull", |b, name| b.repo.pull(&b.source, name).map(drop)),
+    ("clone", |b, _| b.repo.copy_refs_from(&b.source)),
+];
+/// Need that it does not exist.
+const CREATE: [Operation; 2] = [
+    ("create", |b, name| {
+        b.repo.update_ref(name, Some(b.id(2)), None)
+    }),
+    ("publish", |b, name| {
+        b.repo.publish(name, &b.versions[2], None).map(drop)
+    }),
+];
+/// Need that it points at the second version.
+const CHANGE: [Operation; 4] = [
+    ("move", |b, name| {
+        b.repo.update_ref(name, Some(b.id(2)), Some(b.id(1)))
+    }),
+    ("delete", |b, name| {
+        b.repo.update_ref(name, None, Some(b.id(1)))
+    }),
+    ("publish again", |b, name| {
+        let base = Some(b.id(1));
+        b.repo.publish(name, &b.versions[2], base).map(drop)
+    }),
+    ("compact_ref", |b, name| {
+        b.repo.compact_ref(name, 0).map(drop)
+    }),
+];
+const OTHER: [Operation; 2] = [
+    ("delete nothing", |b, name| {
+        b.repo.update_ref(name, None, None)
+    }),
+    ("gc", |b, _| b.repo.gc(&GcOptions::new()).map(drop)),
+];
+
+/// What must come of `operation` on ref `name`, which exists if it is `held`, beside what is
+/// `there` of `other`. File names that differ only in case are the same if the file system `folds`.
+fn expected(
+    (operation, name, held): (&str, &str, bool),
+    (other, there): (&str, There),
+    folds: bool,
+) -> String {
+    use There::*;
+    let relation = relation(name, other);
+    let is_new = !held && (PLACE.iter().chain(&CREATE)).any(|(new, _)| *new == operation);
+    if is_new && !matches!(relation, Relation::Same | Relation::Apart) {
+        // The two cannot both exist. Whoever may be about to create the other one is waited for.
+        // The directories that hold its files must go, unless they hold `name`, too.
+        let in_the_way = match relation {
+            Relation::Spelling(i) => i + 1 < other.split('/').count(),
+            _ => relation == Relation::Above,
+        };
+        return match there {
+            Lock | Writer => format!("locked by {other}.lock"),
+            Directory | Leaving => "done".into(),
+            Temporary if !in_the_way => "done".into(),
+            Temporary => format!("no {name} while {:?} exists", temporary(other)),
+            Ref | Moving | Coming => match relation {
+                Relation::Spelling(i) => {
+                    let parts: Vec<&str> = other.split('/').take(i + 1).collect();
+                    format!("no {name}: {:?} exists", parts.join("/"))
+                }
+                Relation::Above => format!("no {name} while refs nested below it exist"),
+                _ => format!("no {name} while ref {other:?} exists"),
+            },
+        };
+    }
+    // Only the ref itself matters.
+    let one_lock = name == other || folds && name.eq_ignore_ascii_case(other);
+    match operation {
+        "gc" => "done".into(),
+        "compact_ref" if !held => "not found".into(),
+        _ if one_lock && matches!(there, Lock | Writer | Moving) => {
+            format!("locked by {name}.lock")
+        }
+        "delete nothing" if held => "conflict".into(),
+        "delete nothing" => "done".into(),
+        _ if CHANGE.iter().any(|(change, _)| *change == operation) && !held => "conflict".into(),
+        _ => "done".into(),
+    }
+}
+
+/// The temporary file of the writer of ref `name`.
+fn temporary(name: &str) -> String {
+    match name.rsplit_once('/') {
+        Some((above, base)) => format!("{above}/.{base}.1.2.3.tmp"),
+        None => format!(".{name}.1.2.3.tmp"),
+    }
+}
+
+/// An outcome in the words of [`expected`].
+fn in_words(result: Result<(), Error>) -> String {
+    let words = |why: &str| {
+        let why = why
+            .strip_prefix("ref \"")
+            .and_then(|why| why.split_once('"'));
+        let (name, why) = why.unwrap_or(("?", ""));
+        let why = why.replace(" cannot be created", "");
+        let why = why.split([',', '(']).next().unwrap().trim_end();
+        format!("no {name}{why}")
+    };
+    match result {
+        Ok(()) => "done".into(),
+        Err(Error::Locked(lock)) => {
+            let lock = lock.replace('\\', "/");
+            let lock = lock.rsplit_once("refs/").map_or("?", |(_, lock)| lock);
+            format!("locked by {}", lock.split(' ').next().unwrap())
+        }
+        Err(Error::InvalidArgument(why)) => words(&why),
+        Err(Error::Io { message, .. }) if message.starts_with("ref \"") => words(&message),
+        Err(Error::RefConflict { .. }) => "conflict".into(),
+        Err(Error::RefNotFound(_)) => "not found".into(),
+        Err(e) => format!("{e:?}"),
+    }
+}
+
+/// A repository, another one whose refs are copied, and the first one over HTTP. Both have three
+/// versions of one history.
+struct Bench {
+    repo: Repository,
+    source: Repository,
+    server: Option<RepositoryServer>,
+    remote: RemoteRepository,
+    versions: Vec<Snapshot>,
+}
+
+impl Bench {
+    fn new(dir: &Path, versions: &[Snapshot], lock_timeout: Duration) -> Bench {
+        let open = |name: &str| {
+            let repo = Repository::init(dir.join(name)).unwrap();
+            repo.store(&versions[2]).unwrap();
+            repo.with_lock_timeout(lock_timeout)
+        };
+        let server = RepositoryServer::start(open("r"), "127.0.0.1:0", None).unwrap();
+        Bench {
+            repo: open("r"),
+            source: open("source"),
+            remote: RemoteRepository::new(&server.url()).unwrap(),
+            server: Some(server),
+            versions: versions.to_vec(),
+        }
+    }
+
+    fn id(&self, version: usize) -> CommitId {
+        self.versions[version].commit_id()
+    }
+
+    /// Runs `operation` on ref `name`, which exists if it is `held`, beside what is `there` of
+    /// `other`, and compares the outcome, the refs and the files with what is expected. `None` if
+    /// there can be no such situation, or if it tells nothing.
+    fn run(
+        &self,
+        (operation, run): Operation,
+        (name, held): (&str, bool),
+        (other, there): (&str, There),
+        folds: bool,
+    ) -> Option<Result<(), String>> {
+        use There::*;
+        let waits = matches!(there, Leaving | Coming);
+        let impossible = match relation(name, other) {
+            Relation::Same => matches!(there, Ref | Moving | Coming),
+            // Here it is enough to see that nothing happens.
+            Relation::Apart => waits || !["create", "move", "delete"].contains(&operation),
+            _ => there == Coming && held,
+        };
+        if impossible || waits && operation == "gc" {
+            return None;
+        }
+        let refs = self.repo.path().join("refs");
+        let copied = self.source.path().join("refs");
+        for dir in [&refs, &copied] {
+            for (path, is_file) in tree(dir).into_iter().rev() {
+                let path = below(dir, &path);
+                match is_file {
+                    true => std::fs::remove_file(path).unwrap(),
+                    false => std::fs::remove_dir(path).unwrap(),
+                }
             }
-            for (name, _) in refs {
-                repo.update_ref(&name, None, Some(id)).unwrap();
+        }
+        let write = |path: &Path, version: usize| {
+            std::fs::create_dir_all(path.parent().unwrap())?;
+            let mut file = std::fs::File::create_new(path)?;
+            std::io::Write::write_all(&mut file, format!("{}\n", self.id(version)).as_bytes())
+        };
+        write(&below(&copied, name), 2).unwrap();
+        if held {
+            write(&below(&refs, name), 1).unwrap();
+        }
+        let its_ref = below(&refs, other);
+        let its_lock = below(&refs, &format!("{other}.lock"));
+        let its_file = below(&refs, &temporary(other));
+        let made = match there {
+            Ref => write(&its_ref, 0),
+            Lock | Leaving => write(&its_lock, 0),
+            Writer | Coming => write(&its_lock, 0).and_then(|()| write(&its_file, 0)),
+            Moving => write(&its_lock, 0).and_then(|()| write(&its_ref, 0)),
+            Temporary => write(&its_file, 0),
+            Directory => std::fs::create_dir_all(its_ref.parent().unwrap())
+                .and_then(|()| std::fs::create_dir(&its_ref)),
+        };
+        let before = tree(&refs);
+        // Two refs that exclude each other cannot exist where file names ignore case.
+        if made.is_err() || matches!(there, Ref | Moving) && !before.contains_key(other) {
+            return None;
+        }
+
+        let result = std::thread::scope(|s| {
+            if waits {
+                s.spawn(|| {
+                    std::thread::sleep(Duration::from_millis(1));
+                    let begun = std::time::Instant::now();
+                    while there == Coming && std::fs::rename(&its_file, &its_ref).is_err() {
+                        assert!(begun.elapsed() < Duration::from_secs(5), "{name}, {other}");
+                    }
+                    std::fs::remove_file(&its_lock).unwrap();
+                    let mut dir = its_lock.parent().unwrap();
+                    while dir != refs && std::fs::remove_dir(dir).is_ok() {
+                        dir = dir.parent().unwrap();
+                    }
+                });
+            }
+            run(self, name)
+        });
+
+        let expected = expected((operation, name, held), (other, there), folds);
+        let seen = in_words(result);
+        let mut left = BTreeMap::new();
+        if matches!(there, Ref | Moving | Coming) {
+            left.insert(other.to_string(), self.id(0));
+        }
+        match (expected == "done", operation) {
+            (true, "delete") => {}
+            (true, "compact_ref") => {
+                let root = self.versions[1].without_history();
+                left.insert(name.to_string(), root.commit_id());
+            }
+            (true, _) if !OTHER.iter().any(|(other, _)| *other == operation) => {
+                left.insert(name.to_string(), self.id(2));
+            }
+            _ if held => {
+                left.insert(name.to_string(), self.id(1));
+            }
+            _ => {}
+        }
+        let mut files: BTreeSet<String> = left.keys().cloned().collect();
+        let gone = |path: &str| {
+            path.ends_with(".tmp") && (operation == "gc" || there == Coming)
+                || path.ends_with(".lock") && waits
+        };
+        for (path, is_file) in &before {
+            if *is_file && (path.contains(".lock") || path.contains(".tmp")) && !gone(path) {
+                files.insert(path.clone());
+            }
+        }
+        let after = tree(&refs);
+        let found = after.iter().filter(|(_, is_file)| **is_file);
+        let found: BTreeSet<String> = found.map(|(path, _)| path.clone()).collect();
+        // A directory is there for what it holds, or somebody else has left it.
+        let idle = after.iter().find(|(dir, is_file)| {
+            let holds = |path: &String| path.starts_with(&format!("{dir}/"));
+            !**is_file && !after.keys().any(holds) && !before.contains_key(*dir)
+        });
+        let refs: Result<BTreeMap<_, _>, _> = self.repo.refs().map(|r| r.into_iter().collect());
+        let wrong = if seen != expected {
+            format!("{seen}, not {expected}")
+        } else if refs.as_ref().ok() != Some(&left) {
+            format!("{seen}, but the refs are {refs:?}")
+        } else if found != files {
+            format!("{seen}, but the files are {found:?}")
+        } else if let Some((dir, _)) = idle {
+            format!("{seen}, but {dir} is left")
+        } else {
+            return Some(Ok(()));
+        };
+        let held = if held { "" } else { "new " };
+        let cell = format!("{operation}, {held}{name} beside {there:?} {other}");
+        Some(Err(format!("{cell}: {wrong}")))
+    }
+}
+
+impl Drop for Bench {
+    fn drop(&mut self) {
+        self.server.take().unwrap().stop();
+    }
+}
+
+/// The path of what is called `name` below `dir`.
+fn below(dir: &Path, name: &str) -> PathBuf {
+    let mut path = dir.to_path_buf();
+    path.extend(name.split('/'));
+    path
+}
+
+/// The files (`true`) and directories below `dir`, directories before what they hold.
+fn tree(dir: &Path) -> BTreeMap<String, bool> {
+    let mut out = BTreeMap::new();
+    let mut dirs = vec![(dir.to_path_buf(), String::new())];
+    while let Some((dir, above)) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let name = format!("{above}{}", entry.file_name().to_string_lossy());
+            let is_dir = entry.file_type().unwrap().is_dir();
+            if is_dir {
+                dirs.push((entry.path(), format!("{name}/")));
+            }
+            out.insert(name, !is_dir);
+        }
+    }
+    out
+}
+
+/// Names that exclude each other in every way, and some that do not.
+const NAMES: [&str; 8] = ["a", "A", "a/b", "A/b", "a/B", "a/c", "a/b/c", "a.b"];
+
+/// Everything that one can do with a ref, beside everything that there can be of another one. What
+/// must come of it follows from the two names (see [`expected`]).
+#[test]
+fn refs_beside_everything_that_there_can_be_of_another() {
+    use There::*;
+    let mut g = Graph::directed();
+    let versions = ["0", "1", "2"].map(|name| {
+        g.add_node(name).unwrap();
+        g.commit(name)
+    });
+    let run = |i: usize| {
+        let (name, tmp) = (NAMES[i], TempDir::new(&format!("beside-{i}")));
+        let refs = tmp.path("r").join("refs");
+        if i % 2 == 1 {
+            tell_case_apart(&refs);
+        }
+        let hasty = Bench::new(&tmp.0, &versions, Duration::ZERO);
+        let patient = Bench::new(&tmp.0, &versions, Duration::from_secs(20));
+        std::fs::write(refs.join("probe"), "").unwrap();
+        let folds = refs.join("PROBE").exists();
+        let (mut cells, mut wrong) = (0, Vec::new());
+        for other in NAMES {
+            for there in [
+                Ref, Lock, Writer, Moving, Temporary, Directory, Leaving, Coming,
+            ] {
+                let bench = if matches!(there, Leaving | Coming) {
+                    &patient
+                } else {
+                    &hasty
+                };
+                for held in [false, true] {
+                    let new = if held { &[][..] } else { &CREATE };
+                    for &operation in PLACE.iter().chain(new).chain(&CHANGE).chain(&OTHER) {
+                        let done = bench.run(operation, (name, held), (other, there), folds);
+                        cells += usize::from(done.is_some());
+                        wrong.extend(done.and_then(Result::err));
+                    }
+                }
+            }
+        }
+        (cells, wrong)
+    };
+    let (mut cells, mut wrong) = (0, Vec::new());
+    std::thread::scope(|s| {
+        let threads = std::array::from_fn::<_, { NAMES.len() }, _>(|i| s.spawn(move || run(i)));
+        for thread in threads {
+            let (more, bad) = thread.join().unwrap();
+            cells += more;
+            wrong.extend(bad);
+        }
+    });
+    assert!(
+        wrong.is_empty(),
+        "{} of {cells}:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+    assert!(cells > 5000, "{cells}");
+}
+
+/// Of all that keeps a ref from being created, the strongest is the reason, whatever a directory lists
+/// first: a ref, then a lock, then what else a crash has left.
+#[test]
+fn a_new_ref_is_refused_for_the_strongest_reason() {
+    let tmp = TempDir::new("reasons");
+    let refs = tmp.path("r").join("refs");
+    let repo = Repository::init(tmp.path("r")).unwrap();
+    let repo = repo.with_lock_timeout(Duration::ZERO);
+    let id = repo.store(&history(24, 1)[0]).unwrap();
+    let create = || in_words(repo.update_ref("a", Some(id), None));
+    let there = [
+        ("a/c/x", "no a while refs nested below it exist"),
+        ("a/z", "no a while refs nested below it exist"),
+        ("a/c.lock", "locked by a/c.lock"),
+        ("a/d/x.lock", "locked by a/d/x.lock"),
+        ("a/.z.1.tmp", "no a while \"a/.z.1.tmp\" exists"),
+        ("a/c/.x.1.tmp", "no a while \"a/c/.x.1.tmp\" exists"),
+    ];
+    for (name, _) in there {
+        std::fs::create_dir_all(below(&refs, name).parent().unwrap()).unwrap();
+        std::fs::write(below(&refs, name), format!("{id}\n")).unwrap();
+    }
+    for (name, why) in there {
+        assert_eq!(create(), why);
+        std::fs::remove_file(below(&refs, name)).unwrap();
+    }
+    assert_eq!(create(), "done");
+}
+
+/// Two writers that create refs that exclude each other at the same moment, and delete them again:
+/// there is never more than one of the two, and whoever is refused is told why.
+#[test]
+fn refs_that_exclude_each_other_are_created_one_at_a_time() {
+    let mut pairs = Vec::new();
+    for (i, one) in NAMES.into_iter().enumerate() {
+        for other in &NAMES[i + 1..] {
+            if relation(one, other) != Relation::Apart {
+                pairs.push([one, other]);
             }
         }
     }
+    let race = |(i, [one, other]): (usize, [&str; 2])| {
+        let tmp = TempDir::new(&format!("exclude-{i}"));
+        if i % 2 == 1 {
+            tell_case_apart(&tmp.path("r").join("refs"));
+        }
+        let repo = Repository::init(tmp.path("r")).unwrap();
+        let id = repo.store(&history(23, 1)[0]).unwrap();
+        for round in 0..30 {
+            let barrier = std::sync::Barrier::new(2);
+            let write = |name: &str, other: &str| {
+                barrier.wait();
+                let created = repo.update_ref(name, Some(id), None);
+                let is_there = created.is_ok();
+                if is_there {
+                    assert_eq!(repo.refs().unwrap(), [(name.to_string(), id)]);
+                    repo.update_ref(name, None, Some(id)).unwrap();
+                } else {
+                    let why = expected(("create", name, false), (other, There::Ref), false);
+                    assert_eq!(in_words(created), why);
+                }
+                is_there
+            };
+            let created = std::thread::scope(|s| {
+                let first = s.spawn(|| write(one, other));
+                let second = write(other, one);
+                first.join().unwrap() || second
+            });
+            assert!(created, "{one}, {other}, {round}");
+        }
+        assert_eq!(repo.refs().unwrap(), []);
+        assert!(
+            tree(&tmp.path("r").join("refs")).is_empty(),
+            "{one}, {other}"
+        );
+    };
+    std::thread::scope(|s| {
+        for part in 0..4 {
+            let pairs = pairs.iter().copied().enumerate();
+            let race = &race;
+            s.spawn(move || pairs.filter(|(i, _)| i % 4 == part).for_each(race));
+        }
+    });
 }
 
 /// A link is spelled as it is here, whatever the directory is called that it leads to.
@@ -1308,6 +1789,19 @@ fn names_behind_a_link_are_exact() {
         let held = (name == "Team/x").then_some(id);
         assert_eq!(repo.get_ref(name).unwrap(), held, "{name}");
     }
+    // The link stays, empty or not, and keeps others from its name.
+    let refused = |name: &str| in_words(repo.update_ref(name, Some(id), None));
+    assert_eq!(refused("Team"), "no Team while refs nested below it exist");
+    assert_eq!(refused("team/y"), "no team/y: \"Team\" exists");
+    repo.update_ref("Team/x", None, Some(id)).unwrap();
+    assert_eq!(refused("Team"), "no Team while \"Team\" exists");
+    assert_eq!(refused("TEAM"), "no TEAM while \"Team\" exists");
+    repo.update_ref("Team/x", Some(id), None).unwrap();
+    // It may lead nowhere, for a while.
+    std::fs::rename(tmp.path("team"), tmp.path("away")).unwrap();
+    assert_eq!(refused("Team/z"), "no Team/z while \"Team\" exists");
+    std::fs::rename(tmp.path("away"), tmp.path("team")).unwrap();
+    assert_eq!(repo.refs().unwrap(), [("Team/x".to_string(), id)]);
 }
 
 /// Where the file system ignores case, a file opens under every spelling of its name, and it can be
@@ -1381,9 +1875,11 @@ fn parent_and_nested_refs_race_without_spurious_failures() {
                             created += 1;
                             repo.update_ref(name, None, Some(a)).unwrap();
                         }
-                        // The parent or a nested ref exists at that moment. Nothing is in the way
-                        // of the others, whichever directories are removed with a last ref.
-                        Err(Error::Io { .. }) if name.starts_with('p') => {}
+                        // The parent or a nested ref exists at that moment, and the message says so.
+                        // Nothing is in the way of the others, whichever directories are removed
+                        // with a last ref.
+                        Err(Error::Io { message, .. })
+                            if name.starts_with('p') && message.contains("cannot be created") => {}
                         Err(e) => panic!("{name}: {e}"),
                     }
                 }

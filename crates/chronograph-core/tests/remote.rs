@@ -512,6 +512,35 @@ fn a_push_names_the_nested_refs_that_are_in_the_way() {
     }
 }
 
+/// A lock that keeps a ref from being created is told by its name in the repository.
+#[test]
+fn a_push_names_the_lock_that_is_in_the_way() {
+    let tmp = TempDir::new();
+    let origin = Repository::init(tmp.join("origin")).unwrap();
+    let refs = origin.path().join("refs");
+    let mine = Repository::init(tmp.join("mine")).unwrap();
+    mine.publish("a", &base(), None).unwrap();
+    let origin = origin.with_lock_timeout(std::time::Duration::ZERO);
+    let server = RepositoryServer::start(origin, "127.0.0.1:0", None).unwrap();
+    let remote = RemoteRepository::new(&server.url()).unwrap();
+    for lock in ["a.lock", "a/b.lock"] {
+        let path = refs.join(lock);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "1\n").unwrap();
+        let refused = mine.push(&remote, "a").unwrap_err();
+        let place = format!("refs/{lock} of {}", server.url());
+        assert_eq!(refused, Error::Locked(place.clone()));
+        let text = refused.to_string();
+        assert!(
+            text.starts_with(&format!("{place} is locked by another writer;")),
+            "{text}"
+        );
+        std::fs::remove_file(&path).unwrap();
+    }
+    mine.push(&remote, "a").unwrap();
+    server.stop();
+}
+
 #[test]
 fn error_kinds_and_header_limits_match_the_protocol_page() {
     let tmp = TempDir::new();
@@ -1383,7 +1412,9 @@ fn clients_handle_early_answers_silent_servers_and_busy_servers() {
         String::new()
     });
     let remote = RemoteRepository::new(&url).unwrap();
-    assert!(matches!(remote.remote_ref("main"), Err(Error::Locked(_))));
+    // An earlier server does not tell which lock it is.
+    let place = format!("the ref of {}", remote.url());
+    assert_eq!(remote.remote_ref("main"), Err(Error::Locked(place)));
     done.join().unwrap();
 }
 

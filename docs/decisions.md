@@ -2393,7 +2393,7 @@ order.
       through. Where only the computation tells the size, as for `transitive_closure`, memory is reserved
       in a way that can fail. Both raise `LimitExceededError`, and so does a generator whose graph no
       version holds.
-111. **A ref is read, asked for its name, and read again (issues #537, #541).** Decision 85 made ref
+111. **A ref is read, asked for its name, and read again (issues #537, #541, #542).** Decision 85 made ref
      names exact. But a reader asked how a file is spelled after it had read it, and took "no other
      spelling found" for proof that the file system tells case apart. When somebody deleted the file
      in between, `MAIN` held the commit of `main`, and the lock file of `foo` was a corrupted ref.
@@ -2414,13 +2414,30 @@ order.
        for every ref alone made it quadratic where nobody tells real names: 4 seconds instead of 0.3
        for 2,000 refs behind a link. The groups are small on POSIX, where their files are open
        meanwhile.
-     - **Writers that create two spellings of a name give way to each other.** Where file names tell
-       case apart, `main` and `MAIN` have different locks, and two writers that started together
-       created both. Now each one creates its lock first and then looks, for locks before refs. So
-       at least one of them sees the other, and starts again after a pause of random length.
+     - **Writers that create refs that exclude each other give way to each other.** `a` and `a/b`
+       cannot both exist, nor can `main` and `MAIN`, but they have different locks (the latter where
+       file names tell case apart). Two writers that started together created both spellings, and
+       `a` and `a/b` ended in an error of the file system. Now each one creates its lock first and
+       then looks, for the locks of all refs that would exclude its own before the refs themselves.
+       So at least one of them sees the other, and starts again after a pause of random length.
        Rejected: one lock file for all spellings (for a ref `MAIN`, an earlier version would hold
        another lock than this one, and a move could be lost), and one for all creations (a writer
        that crashed would stop them all).
+     - **One rule for all pairs (#542).** The first version of this knew other spellings only,
+       because that was the finding, and the next review found the same mistake one step further on.
+       What excludes a ref follows from the two names, so one function answers for all of them now,
+       and one table tries every operation beside every state of another ref against a model that
+       knows the names only. It found what no review had: a crash leaves the temporary file beside
+       the lock, and the two were taken for a ref.
+     - **What others do in between is no error of the file system.** A directory can appear in the
+       place of a ref, a ref in the place of its directory, and a directory can go. The kind of the
+       error tells these cases, and the writer starts again; a look at the directory afterwards
+       would be about another moment. Earlier versions do not look for locks, so this is also how
+       one gets along with them.
+     - **A lock left behind stops the names around it.** `a.lock` keeps `a/b` from being created
+       until somebody deletes it, which the error asks for. Rejected: ignoring it once there are
+       other refs below `a` (one more rule, for a lock that can hardly come into being then), and
+       deleting old locks (a writer can be slow).
      - **One commit ID is not a list of them.** For Python and its type checkers a `str` is an
        iterable of `str`, so `gc(keep_commits=commit_id)` is an error only because `gc` says so. An
        empty text used to keep nothing. `Graph.add_nodes("abc")` still adds three nodes, as in
