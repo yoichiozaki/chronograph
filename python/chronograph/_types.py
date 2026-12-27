@@ -5,7 +5,7 @@ annotations that use them, and are public through :mod:`chronograph.typing`."""
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from typing import Literal, Protocol, TypeAlias, TypedDict
+from typing import Literal, Protocol, SupportsFloat, SupportsIndex, TypeAlias, TypedDict
 
 __all__ = [
     "ArrowStream",
@@ -19,6 +19,7 @@ __all__ = [
     "DegreeKind",
     "Direction",
     "DominatorStats",
+    "FloatInput",
     "FlowObjectiveKind",
     "FlowStats",
     "LinearProgramStats",
@@ -43,6 +44,11 @@ attribute that is not set is absent, never ``None``."""
 AttrInput: TypeAlias = bool | int | float | str | Sequence["AttrInput | None"] | Mapping[str, "AttrInput | None"]
 """An attribute value chronograph accepts: sequences (``list``, ``tuple``, ...; not bytes) are stored
 as lists and mappings with ``str`` keys as dicts."""
+
+FloatInput: TypeAlias = SupportsFloat | SupportsIndex
+"""A number that chronograph takes for a ``float``: an ``int``, a ``float``, or an object whose type has
+``__float__`` or else ``__index__``, such as the numbers of NumPy, ``Fraction`` and ``Decimal``. (Where it
+takes one for an ``int``, the annotation is ``SupportsIndex``.)"""
 
 
 class ArrowStream(Protocol):

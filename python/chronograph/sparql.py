@@ -24,7 +24,7 @@ import datetime
 import decimal
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
-from typing import TypeAlias
+from typing import SupportsIndex, TypeAlias
 
 from chronograph import rdf
 from chronograph._errors import InvalidValueError
@@ -187,8 +187,8 @@ def query(
     *,
     base: str | None = None,
     now: datetime.datetime | str | None = None,
-    seed: int = 0,
-    max_solutions: int | None = None,
+    seed: SupportsIndex = 0,
+    max_solutions: SupportsIndex | None = None,
 ) -> QueryResult:
     """Runs a SPARQL query on a snapshot that holds RDF (a directed multigraph, see
     :mod:`chronograph.rdf`).
@@ -256,8 +256,8 @@ def update(
     *,
     base: str | None = None,
     now: datetime.datetime | str | None = None,
-    seed: int = 0,
-    max_solutions: int | None = None,
+    seed: SupportsIndex = 0,
+    max_solutions: SupportsIndex | None = None,
 ) -> UpdateResult:
     """Runs a SPARQL Update request on a workspace that holds RDF (a directed multigraph),
     all or nothing: on error ``graph`` and its pending changes are unchanged. Each operation

@@ -977,7 +977,8 @@ fn bipartite_layout<'py>(
     .to_py(py)
 }
 
-/// One line per layer of ``subset_key`` (a mapping ``{layer: nodes}``).
+/// One line per layer of ``subset_key`` (a mapping ``{layer: nodes}``), in the order of the layers,
+/// which are integers.
 #[pyfunction]
 #[pyo3(signature = (snapshot, subset_key, *, align = "vertical", scale = 1.0, center = None))]
 fn multipartite_layout<'py>(

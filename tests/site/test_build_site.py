@@ -377,7 +377,9 @@ class Pages(unittest.TestCase):
         url, text = named["stochastic_block_model"]
         self.assertEqual(url, "docs/reference/generators.html#generators.stochastic_block_model")
         self.assertIn(
-            "sizes: Iterable[int], p: Iterable[Iterable[float]], *, seed: int = 0, directed: bool = False", text
+            "sizes: Iterable[SupportsIndex], p: Iterable[Iterable[FloatInput]], *, seed: SupportsIndex = 0, "
+            "directed: bool = False",
+            text,
         )
         self.assertIn("Snapshot.branch", named)
 
@@ -386,8 +388,9 @@ class Pages(unittest.TestCase):
         start = page.index('id="algorithms.node2vec_walks"')
         entry = page[start : page.index("</section>", start)]
         for part in (
-            "walk_length: int",
-            "walks_per_node: int = 1",
+            "walk_length: SupportsIndex",
+            "walks_per_node: SupportsIndex = 1",
+            'p: <a href="#type-FloatInput">FloatInput</a> = 1.0',
             "<dt>Method</dt>",
             "<dt>Cost</dt><dd><code>O(n + m",
         ):

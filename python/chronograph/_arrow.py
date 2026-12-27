@@ -15,7 +15,7 @@ import types
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from itertools import accumulate, chain
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple, SupportsIndex
 
 from chronograph import _interop
 from chronograph._errors import InvalidValueError
@@ -633,7 +633,7 @@ def from_arrow(
     multigraph: bool = False,
     default_weight: int = 1,
     message: str = "",
-    timestamp: int | None = None,
+    timestamp: SupportsIndex | None = None,
 ) -> Snapshot:
     """Builds the root snapshot of a new lineage from a table of edges and, optionally, one of nodes:
     PyArrow tables and readers, data frames of Polars and pandas (2.2 or newer), relations of DuckDB,

@@ -645,12 +645,15 @@ Versioned knowledge graphs, live queries and exact optimization
   one is asked for. A mapping that made all of them in one object gave every key the last value, and so
   a linear program another optimum (#639). Sequences of your own in the attributes of `from_edges` had
   that defect, too (#677), and for a list that contains itself twice the import never ended.
+- **Python: annotations of numbers** say what the functions take. Nearly everywhere a type checker refused
+  NumPy's numbers and whatever else stands for an `int` or a `float`. A size, a limit, a seed, a timestamp,
+  a position or a bound in time is `SupportsIndex` now, and a number to calculate with is
+  `chronograph.typing.FloatInput`. Weights stay `int`, and the types of results are the same (#638).
 - **Python: names of classes of their own.** `PageRankResult.score` and `column` of all results looked a name
   up as its class compares, not by its characters. `rdflib`'s IRIs and variables were not found, and a
   class that ignores case got the value of another node or column. `rdf.edge_key` with a graph wrote
-  `Vocabulary.KNOWS` for a constant of a class of `str` and `Enum`, `rdf.term` returned the object that it was
-  given, and of two parameters, prefixes or attributes whose keys are equal for their class one was
-  dropped where the mapping is no `dict` (#647).
+  `Vocabulary.KNOWS` for a constant of a class of `str` and `Enum`, and of two parameters, prefixes or
+  attributes whose names are equal for their class one was dropped where the mapping is no `dict` (#647).
 - **Python: attributes that contain themselves** in NumPy's arrays of objects without a dimension are an
   `InvalidValueError` in `from_networkx`, like all others. They were a `RecursionError` or a `TypeError` (#678).
 - `examples/constellation.py` runs for any number of `--seconds`. From 130 on it ended with

@@ -9,10 +9,12 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass
+from typing import SupportsIndex
 
 from chronograph._errors import NodeNotFoundError
 from chronograph._interop import _text
 from chronograph._native import Snapshot, _label_propagation, _pagerank
+from chronograph._types import FloatInput
 
 __all__ = ["LabelPropagationResult", "PageRankResult", "label_propagation", "pagerank"]
 
@@ -59,9 +61,9 @@ class LabelPropagationResult:
 def pagerank(
     snapshot: Snapshot,
     *,
-    damping: float = 0.85,
-    max_iterations: int = 100,
-    tolerance: float = 1e-10,
+    damping: FloatInput = 0.85,
+    max_iterations: SupportsIndex = 100,
+    tolerance: FloatInput = 1e-10,
 ) -> PageRankResult:
     """PageRank as defined by LDBC Graphalytics.
 
@@ -80,7 +82,7 @@ def pagerank(
     return PageRankResult(dict(scores), iterations, converged)
 
 
-def label_propagation(snapshot: Snapshot, *, max_iterations: int = 10) -> LabelPropagationResult:
+def label_propagation(snapshot: Snapshot, *, max_iterations: SupportsIndex = 10) -> LabelPropagationResult:
     """Community detection by label propagation as defined by LDBC Graphalytics (CDLP).
 
     Every node starts with its own ID as label; in each synchronous iteration a node takes the

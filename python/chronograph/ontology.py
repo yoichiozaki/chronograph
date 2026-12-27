@@ -33,7 +33,7 @@ import operator
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from types import EllipsisType
-from typing import Literal, NamedTuple, NoReturn, TypeAlias
+from typing import Literal, NamedTuple, NoReturn, SupportsIndex, TypeAlias
 
 from chronograph._errors import InvalidValueError
 from chronograph._interop import _exact_id
@@ -49,7 +49,7 @@ from chronograph._native import (
     _Reasoner,
     _watched,
 )
-from chronograph._types import DatalogStats
+from chronograph._types import DatalogStats, FloatInput
 from chronograph.rdf import OWL, RDFS, GraphSelection, Triple, _graph_names, _selection
 from chronograph.rdf import iri as _iri
 
@@ -366,8 +366,8 @@ def reasoner(
     *,
     graph: GraphSelection = None,
     policy: Literal["conservative", "dynamic"] = "conservative",
-    max_facts: int = 10_000_000,
-    max_work: int = 1_000_000_000,
+    max_facts: SupportsIndex = 10_000_000,
+    max_work: SupportsIndex = 1_000_000_000,
 ) -> Reasoner:
     """The entailments of a snapshot that holds RDF under ``profile``: ``"owl-rl"`` (the OWL 2
     RL/RDF rules, for which literals of the same data value are the same) or ``"rdfs"`` (RDFS
@@ -494,7 +494,7 @@ def align(
     a: Snapshot,
     b: Snapshot,
     *,
-    threshold: float = 0.6,
+    threshold: FloatInput = 0.6,
     structural: bool = True,
     properties: bool = True,
     subsumptions: bool = False,
@@ -625,8 +625,8 @@ def repair(
     *,
     method: Literal["auto", "greedy", "exact"] = "auto",
     profile: Profile = "owl-rl",
-    exact_limit: int = 40,
-    max_nodes: int = 1_000_000,
+    exact_limit: SupportsIndex = 40,
+    max_nodes: SupportsIndex = 1_000_000,
 ) -> Repair:
     """The correspondences to remove so that the alignment makes no class unsatisfiable that
     ``a`` and ``b`` together leave satisfiable, read as OWL axioms (a correspondence whose axiom
@@ -679,8 +679,8 @@ def integrate(
     repair: bool = True,
     method: Literal["auto", "greedy", "exact"] = "auto",
     profile: Profile = "owl-rl",
-    exact_limit: int = 40,
-    max_nodes: int = 1_000_000,
+    exact_limit: SupportsIndex = 40,
+    max_nodes: SupportsIndex = 1_000_000,
     vocabulary: Literal["owl", "skos"] = "owl",
     provenance: str = "chronograph.ontology",
     message: str = "integrate",
@@ -730,16 +730,16 @@ class SyntheticPair(NamedTuple):
 
 
 def generate_pair(
-    seed: int = 0,
+    seed: SupportsIndex = 0,
     *,
-    classes: int = 60,
-    properties: int = 8,
-    synonyms: float = 0.3,
-    label_noise: float = 0.3,
-    structure_noise: float = 0.1,
-    drop: float = 0.1,
-    extra: float = 0.1,
-    disjointness: float = 0.3,
+    classes: SupportsIndex = 60,
+    properties: SupportsIndex = 8,
+    synonyms: FloatInput = 0.3,
+    label_noise: FloatInput = 0.3,
+    structure_noise: FloatInput = 0.1,
+    drop: FloatInput = 0.1,
+    extra: FloatInput = 0.1,
+    disjointness: FloatInput = 0.3,
 ) -> SyntheticPair:
     """A seeded pair of ontologies with a reference alignment. Ontology ``a``
     (``http://example.org/a/``) is a random taxonomy of ``classes`` named classes with

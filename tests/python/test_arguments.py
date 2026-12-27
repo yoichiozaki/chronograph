@@ -389,12 +389,13 @@ class Arguments(unittest.TestCase):
                 yield rdflib.Graph()
         else:
             name = node.attr if isinstance(node, ast.Attribute) else ast.unparse(node)
+            name = BOUNDS.get(name, name)
             if name == leaf:
                 yield self.own(SIMPLE[name]) if self.own and wrong is self.own else wrong
             elif name in VALUES:
                 if not leaf:
                     yield 1
-            elif name in ALIASES:
+            elif name in ALIASES and name not in SIMPLE:
                 yield from self.values(ALIASES[name], leaf, wrong)
             elif not leaf:
                 yield self.objects[name] if name in self.objects else SIMPLE[name]
@@ -482,7 +483,7 @@ class Arguments(unittest.TestCase):
         self.assertGreater(found, 600)
 
     def test_integers_out_of_range_are_limit_exceeded_errors(self) -> None:
-        """Every ``int`` parameter, also inside containers: a value that the native type cannot hold
+        """Every parameter for integers, also inside containers: a value that the native type cannot hold
         raises the class of the library that the documentation names, not a bare OverflowError."""
         found = set()
         for call in calls():
@@ -499,8 +500,8 @@ class Arguments(unittest.TestCase):
                 too_small = [-(2**128), -(10**5000)]
                 if ("", parameter.name) not in SIGNED:
                     too_small.append(-1)
-                for value in too_large + too_small:
-                    for _, run in self.wrong("int", [value], call, parameter):
+                for value, leaf in itertools.product(too_large + too_small, INTEGERS):
+                    for _, run in self.wrong(leaf, [value], call, parameter):
                         found.add(place)
                         error = expected if expected and (value < 0 or expected[1]) else (cg.LimitExceededError, True)
                         with self.subTest(call.label, parameter=parameter.name, bits=value.bit_length()):
@@ -509,12 +510,12 @@ class Arguments(unittest.TestCase):
                             self.assertIs(type(caught.exception), error[0])
                             if error[0] is cg.LimitExceededError and not parameter.name.endswith("edges"):
                                 self.assertRegex(str(caught.exception), " must be (in|at most) ")
-                for wrong in (True, "1", 1.0, None, (1,)):
+                for wrong, leaf in itertools.product((True, "1", 1.0, None, (1,)), INTEGERS):
                     if wrong is None and "None" in ast.unparse(parameter.annotation):
                         continue
                     if type(wrong) is float and "Time" in ast.unparse(parameter.annotation):
                         continue
-                    for _, run in self.wrong("int", [wrong], call, parameter):
+                    for _, run in self.wrong(leaf, [wrong], call, parameter):
                         with (
                             self.subTest(call.label, parameter=parameter.name, wrong=wrong),
                             self.assertRaises(TypeError),
@@ -530,14 +531,14 @@ class Arguments(unittest.TestCase):
         for call in calls():
             if call.owner in RESULTS:
                 continue
-            for value in (10**400, -(10**400), 10**5000):
-                for parameter, run in self.wrong("float", [value], call):
+            for value, leaf in itertools.product((10**400, -(10**400), 10**5000), FLOATS):
+                for parameter, run in self.wrong(leaf, [value], call):
                     found.add((call.label, parameter.name))
                     limit = self.assertRaisesRegex(cg.LimitExceededError, " must be in ")
                     with self.subTest(call.label, parameter=parameter.name, bits=value.bit_length()), limit:
                         run()
-            for wrong in (True, "1", None, (1.0,)):
-                for parameter, run in self.wrong("float", [wrong], call):
+            for wrong, leaf in itertools.product((True, "1", None, (1.0,)), FLOATS):
+                for parameter, run in self.wrong(leaf, [wrong], call):
                     if wrong is None and "None" in ast.unparse(parameter.annotation):
                         continue
                     with self.subTest(call.label, parameter=parameter.name, wrong=wrong), self.assertRaises(TypeError):
@@ -801,6 +802,51 @@ class Arguments(unittest.TestCase):
             with self.subTest(got), self.assertRaisesRegex(TypeError, message):
                 algorithms.circular_layout(single, center=shape)  # type: ignore[arg-type]
 
+    def test_the_annotation_says_which_objects_stand_for_a_number(self) -> None:
+        """``SupportsIndex`` where ``__index__`` is asked, ``FloatInput`` where ``__float__`` is, too, and ``int``
+        for the weights of a graph, which are plain numbers."""
+
+        class Index:
+            def __index__(self) -> int:
+                return 1
+
+        class Float:
+            def __float__(self) -> float:
+                return 0.5
+
+        class Int:
+            def __int__(self) -> int:
+                return 1
+
+        def outcome(run: Callable[[], object]) -> type:
+            try:
+                return type(run())
+            except Exception as exc:
+                return type(exc)
+
+        stand_for: dict[str, dict[type, object]] = {
+            "SupportsIndex": {Index: 1},
+            "FloatInput": {Index: 1, Float: 0.5},
+            "ExactNumber": {Index: 1},
+            "int": {},
+            "float": {Index: 1},  # of a bound in time, where an integer is possible as well
+        }
+        found: collections.Counter[tuple[str, type]] = collections.Counter()
+        for call in calls():
+            if call.owner in RESULTS or call.owner == "RemoteRepository":
+                continue
+            for (leaf, plain), kind in itertools.product(stand_for.items(), (Index, Float, Int)):
+                right = self.wrong(leaf, [plain.get(kind)], call)
+                for (parameter, run), (_, expected) in zip(self.wrong(leaf, [kind()], call), right, strict=True):
+                    found[leaf, kind] += 1
+                    with self.subTest(call.label, parameter=parameter.name, leaf=leaf, kind=kind.__name__):
+                        if kind in plain:
+                            self.assertEqual(outcome(run), outcome(expected))
+                        else:
+                            self.assertRaises(TypeError, run)
+        self.assertEqual(len(found), 15)
+        self.assertGreater(min(found["SupportsIndex", Index], 2 * found["FloatInput", Index]), 200)
+
     def test_exceptions_of_the_callers_code_come_through(self) -> None:
         """Whatever a method of an argument raises is what the caller gets, whatever its class: that a
         number is out of range or no number is for the package to say, not for the argument."""
@@ -820,8 +866,8 @@ class Arguments(unittest.TestCase):
             # Python itself replaces a TypeError of two methods: pathlib since 3.12, dict since 3.14.
             replaced = kind is TypeError
             arguments: dict[str, list[Any]] = {
-                "int": [raising("__index__")],
-                "float": [raising("__float__"), raising("__index__")],
+                "SupportsIndex": [raising("__index__")],
+                "FloatInput": [raising("__float__"), raising("__index__")],
                 "ExactNumber": [type("Raising", (), {"numerator": property(fail)})()],
                 "Mapping": [raising(*container, "items", "keys", base=Mapping)],
                 "Iterable": [raising("__iter__")],
@@ -995,8 +1041,8 @@ class Arguments(unittest.TestCase):
         own_decimal = overriding(decimal.Decimal, called)
         any_numbers = [own_int(1), own_int(-(10**700)), own_float(0.5), own_decimal("0.5")]
         numbers: dict[str, list[object]] = {
-            "int": [own_int(1), own_int(2**64), own_int(-1), own_int(2**200)],
-            "float": [own_float(0.5), own_int(1), own_int(10**400)],
+            **{leaf: [own_int(1), own_int(2**64), own_int(-1), own_int(2**200)] for leaf in INTEGERS},
+            **{leaf: [own_float(0.5), own_int(1), own_int(10**400)] for leaf in FLOATS},
             **{union: any_numbers for union in VALUES},
         }
         found: dict[str, int] = dict.fromkeys(numbers, 0)
@@ -1238,6 +1284,10 @@ REFUSED_FIRST = {
     ("rdf.edge_key", "graph"),  # with a predicate that is no IRI
 }
 """The parameters that do not go with the other arguments of the sweeps, which is said first."""
+INTEGERS, FLOATS = ("SupportsIndex", "int"), ("FloatInput", "float")
+"""The annotations of numbers: of all that can stand for one, and of plain ones."""
+BOUNDS = {"_Layer": "SupportsIndex"}
+"""The type variables that stand for a number, and what it has to be."""
 VALUES = {"AttrInput", "DatalogInput", "ExactNumber", "Param", "NativeValue"}
 """The unions that stand for a value of the user's: every int is one."""
 SIMPLE: dict[str, Any] = {
@@ -1246,7 +1296,9 @@ SIMPLE: dict[str, Any] = {
     "Buffer": b"a",
     "str": "a",
     "int": 1,
+    "SupportsIndex": 1,
     "float": 0.5,
+    "FloatInput": 0.5,
     "bool": False,
     "bytes": b"a",
     "object": "a",

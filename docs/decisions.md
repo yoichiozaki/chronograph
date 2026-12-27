@@ -2512,8 +2512,9 @@ order.
        RDF triples, is counted once and then follows the updates. Rejected: leaving the numbers out (the
        Studio shows them after every commit).
 105. **The conversions keep names, indexes and graphs, or refuse them (0.5, #467, #470, #472, #475, #492,
-     #493, #508, #510, #522, #562, #563, #589, #634–#636, #666).** Those of decision 94 lost some of what they were given without
-     an error: the values of a dictionary, the end of a name, an index, the name of a graph.
+     #493, #508, #510, #522, #562, #563, #589, #634–#636, #666).** Those of decision 94 lost some of what
+     they were given without an error: the values of a dictionary, the end of a name, an index, the name of
+     a graph.
      - **What PyArrow and pandas made does not go through the interface between libraries.** In an Arrow C
        stream, names are C strings, which end at a NUL. A PyArrow table is read as it is, and a data frame of
        pandas becomes one, so every name stays. Others have only the stream, but most tell the names of
@@ -2577,10 +2578,10 @@ order.
      - **A benchmark reports the sizes of its data**, not those that were asked for, and makes only what the
        chosen ways need, so that wheels without the others can be measured.
 106. **An argument means what Python says it means, and an object says at once what it cannot do
-     (#502–#504, #523, #524, #587, #588, #637, #639, #647–#649, #677).** The one reader for numbers (decision 88) had rules of its own:
-     it looked for `__index__` in the object, where Python asks the type, and it took exceptions of the
-     caller's methods for its own. Native objects that no pickle can bring back were written with two of
-     the six protocols.
+     (#502–#504, #523, #524, #587, #588, #637–#639, #647–#649, #677).** The one reader for numbers
+     (decision 88) had rules of its own: it looked for `__index__` in the object, where Python asks the
+     type, and it took exceptions of the caller's methods for its own. Native objects that no pickle can
+     bring back were written with two of the six protocols.
      - **Python decides which int an object stands for.** `operator.index` does, by the rules that every
        other function follows. It also makes a plain int of an instance of a subclass, without a call of
        the subclass. Weights, facts, coefficients and RDF literals start from there as well: they were
@@ -2636,6 +2637,14 @@ order.
        attribute or a fact becomes a part of a graph, where 1 and 1.0 differ, so that its type has to be
        plain. Rejected: taking NumPy's integers there as well (its floats and booleans would follow, and
        `from_networkx` already converts all three where they come from data).
+     - **The annotation says what can stand for a number (#638).** The stubs asked for `int` and `float`
+       where the reader takes whatever has `__index__` or `__float__`, so a type checker refused NumPy's
+       numbers. An integer that chooses something is `SupportsIndex` now, a number to calculate with
+       `FloatInput`, and a weight stays `int`. A test calls every function with objects that have one such
+       method each and compares the answer with the annotation. Rejected: a type variable for the keys of
+       sparse rows. Within a list of tuples it keeps mypy from seeing what the literals are for, and every
+       usual call of `linear_program` would be an error. A `dict` with keys of any such type is accepted
+       without it.
      - **What is made while it is read is read at once (#639, #677).** Decision 88 says so for the items of an
        iterable, but a mapping had to make all its entries first. One that makes them in one object gave
        every variable of a linear program the last coefficient, and so it was for attributes, parameters of

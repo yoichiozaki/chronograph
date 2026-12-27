@@ -1099,7 +1099,11 @@ The stubs describe every member precisely. `chronograph.typing` has the names th
 annotations need: the literal types of arguments and results (`Policy`, `Direction`, `Mode`,
 `ColoringStrategy`, `TspMethod`, ...), a `TypedDict` for the `stats` of every index and exact solver
 (`PathsStats`, `FlowStats`, `DatalogStats`, ...), the steps of an explanation (`DatalogStep`) and the
-tables that `from_arrow` reads (`ArrowStream`).
+tables that `from_arrow` reads (`ArrowStream`). The annotation of a number says what can stand for it: an
+object with `__index__` where it is `SupportsIndex`, as for sizes, seeds and positions, one with
+`__float__` as well where it is `FloatInput`, and nothing else where it is `int`, as for weights. So the
+numbers of NumPy pass a type checker wherever the library takes them. What it returns is an
+`int`, a `float` or a `Fraction`.
 `import chronograph` does not import it. `cg.AttrValue` / `cg.AttrInput` describe attribute values as
 returned and as accepted:
 

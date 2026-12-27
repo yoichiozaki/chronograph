@@ -34,7 +34,7 @@ import sys
 import types
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Literal, NamedTuple, TypeAlias, TypeVar, overload
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, SupportsIndex, TypeAlias, TypeVar, overload
 
 from chronograph import _interop
 from chronograph._errors import InvalidValueError
@@ -230,7 +230,7 @@ def parse(
     *,
     base: str | None = None,
     message: str = "",
-    work_limit: int | None = None,
+    work_limit: SupportsIndex | None = None,
 ) -> Snapshot:
     """The snapshot of an RDF document: the root of a new lineage (a directed multigraph),
     committed with ``message``. ``format`` may be omitted for a path with a known extension.
@@ -259,7 +259,7 @@ def load_into(
     format: Format | str | None = None,
     *,
     base: str | None = None,
-    work_limit: int | None = None,
+    work_limit: SupportsIndex | None = None,
 ) -> None:
     """Replaces the content of ``graph`` (a directed multigraph workspace) with a document,
     changing only what differs: the next commit's :func:`~chronograph.diff` is exactly the
@@ -276,7 +276,7 @@ def append_into(
     format: Format | str | None = None,
     *,
     base: str | None = None,
-    work_limit: int | None = None,
+    work_limit: SupportsIndex | None = None,
 ) -> None:
     """Adds a document to the content of ``graph`` (a directed multigraph workspace). The result is
     the RDF merge of the two: blank nodes, ``base`` and prefixes are local to a document, so its
@@ -335,7 +335,7 @@ def _dataset_quads(dataset: Any) -> Iterator[tuple[Any, ...]]:
         yield s, p, o, None if name == default else name
 
 
-def from_rdflib(graph: rdflib.Graph, *, message: str = "", work_limit: int | None = None) -> Snapshot:
+def from_rdflib(graph: rdflib.Graph, *, message: str = "", work_limit: SupportsIndex | None = None) -> Snapshot:
     """The snapshot of an ``rdflib.Graph``, whose triples become the default graph, or of an
     ``rdflib.Dataset`` with its named graphs: the root of a new lineage, committed with ``message``.
     It has the content that :func:`parse` gives for the same RDF as text, so blank nodes get labels
@@ -410,7 +410,7 @@ def canonicalize(
     *,
     base: str | None = None,
     hash: Literal["sha256", "sha384"] = "sha256",
-    work_limit: int | None = None,
+    work_limit: SupportsIndex | None = None,
 ) -> str:
     """The RDFC-1.0 canonical N-Quads of a snapshot or a document: isomorphic datasets give
     equal text. ``hash`` is the RDFC-1.0 hash algorithm; ``work_limit`` bounds the work
