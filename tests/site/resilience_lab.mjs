@@ -382,6 +382,15 @@ test("a year stands where it is among the simulated ones, however many there are
   assert.equal(claims.yearsText({ ...simulated, years: 1 }, [1877, 1007]), `1 simulated year: ${average}`);
 });
 
+test("cuts are unique only where there are any", () => {
+  // `risk.criticality` of the report of the site, of --seed 0 and of --seed 1 with one event each, and one with two kinds.
+  const says = (short, unique, unattributed) => claims.cutsText({ shortfall_events: short, unique, unattributed });
+  assert.equal(says(303, 303, 0), "The minimum cut was unique in all 303 events with a shortfall.");
+  assert.equal(says(1, 1, 0), "The minimum cut was unique in the only event with a shortfall.");
+  assert.equal(says(0, 0, 0), "No event of the main sample leaves capacity short.");
+  assert.match(says(1303, 1290, 2.778), /^The minimum cut was unique in 1,290 of 1,303 events with a shortfall\. 2\.78 pallets\/day per event stay unattributed: no lane lies in every minimum cut/);
+});
+
 test("the goods are those of events that are among the worst of all or of their hazard", () => {
   const text = (count, worst, each) => claims.goodsText(count, { top_events: worst, replay_per_kind: each });
   assert.equal(text(63, 40, 15), "the goods were computed for 63 events only: those with a loss among the 40 worst of all and the 15 worst of each hazard, by the demand that is unserved on the day");

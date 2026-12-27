@@ -629,29 +629,37 @@ import * as T from "./timeline.js";
     return out;
   }
 
-  // Share of events whose loss exceeds x, on a log x axis.
+  /** The place of a chart or a table of losses if there are none. */
+  const none = (text) => `<p class="small">${text}</p>`;
+  const twoNetworks = (text) => `<p class="legend-inline small"><span style="color:var(--accent)">━</span> current network · <span style="color:var(--add)">━</span> with the portfolio — ${text}</p>`;
+
+  // Share of events whose loss exceeds x, on a log x axis of at least one decade.
   function exceedance(series, demand) {
     const W = 440, H = 170, L = 38, B = 30, T = 8;
     const xmax = Math.max(...series.flatMap((s) => s.values));
-    const lx = (v) => L + (Math.log10(Math.max(v, 1)) / Math.log10(xmax)) * (W - L - 8);
+    if (!(xmax > 0)) return none("No event of the main sample costs a delivery.");
+    const decades = Math.max(1, Math.log10(xmax));
+    const lx = (v) => L + (Math.log10(Math.max(v, 1)) / decades) * (W - L - 8);
     const ymax = Math.max(...series.map((s) => s.values.filter((v) => v > 0).length / s.values.length));
     const ly = (p) => T + (1 - p / ymax) * (H - T - B);
+    // Enough digits that one event of many is not 0%.
+    const digits = Math.max(0, Math.ceil(-Math.log10(ymax)) - 1);
     let out = `<svg class="chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="Loss exceedance curve">`;
     out += `<line class="axis" x1="${L}" x2="${W - 8}" y1="${H - B}" y2="${H - B}"/><line class="axis" x1="${L}" x2="${L}" y1="${T}" y2="${H - B}"/>`;
-    for (let e = 0; 10 ** e <= xmax; e++) {
+    for (let e = 0; 10 ** e <= Math.max(10, xmax); e++) {
       out += `<text x="${lx(10 ** e)}" y="${H - B + 13}" text-anchor="middle">${fmt(10 ** e)}</text>`;
     }
-    for (const p of [0, ymax / 2, ymax]) out += `<text x="${L - 4}" y="${ly(p) + 3}" text-anchor="end">${pct(p, 0)}</text>`;
+    for (const p of [0, ymax / 2, ymax]) out += `<text x="${L - 4}" y="${ly(p) + 3}" text-anchor="end">${pct(p, p && digits)}</text>`;
     out += `<text x="${(L + W) / 2}" y="${H - 2}" text-anchor="middle">unserved pallets/day (log scale) — share of ${fmt(demand)} total</text>`;
     for (const s of series) {
       const v = s.values.filter((x) => x > 0).sort((a, b) => a - b);
       const N = s.values.length;
+      if (!v.length) continue;
       let d = `M${lx(1)},${ly(v.length / N)}`;
       v.forEach((x, i) => (d += ` H${lx(x)} V${ly((v.length - i - 1) / N)}`));
       out += `<path class="line ${s.cls || ""}" d="${d}"><title>${esc(s.name)}</title></path>`;
     }
-    out += `</svg>`;
-    return out;
+    return `${out}</svg>${twoNetworks("share of events whose loss exceeds a value")}`;
   }
 
   function laneLinks(keys) {
@@ -864,18 +872,19 @@ import * as T from "./timeline.js";
   // ------------------------------------------------------------------ Risk
 
   function renderRisk() {
-    const R = D.risk, demand = D.network.demand, st = R.structure, cutInfo = R.criticality;
-    const crit = lanes.filter((l) => l.critical[1] > 0).sort((a, b) => b.critical[1] - a.critical[1]);
+    const R = D.risk, demand = D.network.demand, st = R.structure;
+    // Expected values are rounded: those of rare events can be 0.
+    const crit = lanes.filter((l) => l.critical[0] > 0).sort((a, b) => b.critical[1] - a.critical[1] || b.critical[0] - a.critical[0]);
     const top = crit.slice(0, 12);
-    const maxC = top.length ? top[0].critical[1] : 1;
+    const maxC = top[0]?.critical[1] || 1;
     const iso = Object.entries(R.isolation_by_pref).sort((a, b) => b[1] - a[1]).slice(0, 10);
-    const maxIso = iso.length ? iso[0][1] : 1;
+    const maxIso = iso[0]?.[1] || 1;
     const depots = st.articulation_points.filter((s) => s.startsWith("depot:"));
     const cores = Object.entries(st.hub_cores).filter(([, k]) => k === st.degeneracy).map(([h]) => siteName(h));
     panel.innerHTML = `
       <div class="box">
         <h2>How much demand does a disaster cut off?</h2>
-        <p class="muted small">${fmt(R.events)} equally likely events applied to the current network (${esc(D.quarters.at(-1).label)}).
+        <p class="muted small">${T.plural(R.events, "equally likely event")} applied to the current network (${esc(D.quarters.at(-1).label)}).
           Unserved demand is the shortfall of the maximum flow from the plants to the delivery points, in pallets per day, on the day of the event;
           lost pallet-days add it up over the event's recovery (see the Annual tab for frequencies).</p>
         <div class="stats">
@@ -892,18 +901,17 @@ import * as T from "./timeline.js";
       <div class="box">
         <h3>Critical lanes</h3>
         <p class="muted small">Lanes in <em>every</em> minimum cut when an event leaves capacity short (cut-off demand excluded): the minimal cut (closest to the plants) and the maximal one (closest to the customers, found on a reversed copy of the capacity layer) both contain them, so more capacity on any of them delivers more.
-          The shortfall is split evenly over them. ${cutInfo.shortfall_events === cutInfo.unique ? `The minimum cut was unique in all ${fmt(cutInfo.shortfall_events)} events with a shortfall.` : `The minimum cut was unique in ${fmt(cutInfo.unique)} of ${fmt(cutInfo.shortfall_events)} events with a shortfall.`}
-          ${cutInfo.unattributed ? `${fmt(cutInfo.unattributed, 2)} pallets/day per event stay unattributed: no lane lies in every minimum cut of those events (production rather than lane capacity was short, or bottlenecks lay in series).` : ""} Click a lane for its history.</p>
-        <div class="wide"><table><thead><tr><th>Lane</th><th class="num">Capacity</th><th class="num">Events</th><th>Expected shortfall</th></tr></thead><tbody>
+          The shortfall is split evenly over them. ${claims.cutsText(R.criticality)}${top.length ? " Click a lane for its history." : ""}</p>
+        ${top.length ? `<div class="wide"><table><thead><tr><th>Lane</th><th class="num">Capacity</th><th class="num">Events</th><th>Expected shortfall</th></tr></thead><tbody>
         ${top.map((l) => `<tr class="clickable" data-lane="${l.i}"><td>${laneLinks([[l.u, l.v]])} <span class="muted small">${esc(kindLabel(l.kind))}</span></td>
           <td class="num">${fmt(l.capacity)}</td><td class="num">${fmt(l.critical[0])}</td>
           <td class="bar-cell"><i style="width:${(l.critical[1] / maxC) * 100}%"></i><span>${fmt(l.critical[1], 2)}</span></td></tr>`).join("")}
-        </tbody></table></div>
+        </tbody></table></div>` : R.criticality.shortfall_events ? none("No trunk or depot lane is one of them.") : ""}
       </div>
       <div class="box">
         <h3>Where customers get cut off</h3>
         <p class="muted small">Expected demand per event with no route from any plant, by prefecture (the map's bubbles).</p>
-        <div class="wide"><table><tbody>${iso.map(([p, v]) => `<tr><td>${esc(p)}</td><td class="bar-cell"><i style="width:${(v / maxIso) * 100}%"></i><span>${fmt(v, 1)}</span></td></tr>`).join("")}</tbody></table></div>
+        ${iso.length ? `<div class="wide"><table><tbody>${iso.map(([p, v]) => `<tr><td>${esc(p)}</td><td class="bar-cell"><i style="width:${(v / maxIso) * 100}%"></i><span>${fmt(v, 1)}</span></td></tr>`).join("")}</tbody></table></div>` : none("No event of the main sample cuts a customer off.")}
       </div>
       <div class="box">
         <h3>Single points of failure</h3>
@@ -942,7 +950,7 @@ import * as T from "./timeline.js";
     const W = 440, H = 190, L = 50, B = 34, T = 8, R = 10;
     const pts = series.map((s) => s.curve.map(([x, rate]) => [1 / rate, x]).reverse());
     const all = pts.flat();
-    if (!all.length) return `<p class="small">No event of the sample costs a delivery.</p>`;
+    if (!all.length) return none("No event of the sample costs a delivery.");
     const tmin = Math.min(...all.map((p) => p[0])), tmax = Math.max(...all.map((p) => p[0]));
     const ymax = Math.max(...all.map((p) => p[1])), ymin = Math.max(1, Math.min(...all.map((p) => p[1])));
     const lt0 = Math.floor(Math.log10(tmin)), lt1 = Math.ceil(Math.log10(tmax));
@@ -960,11 +968,12 @@ import * as T from "./timeline.js";
       for (let i = 1; i < p.length; i++) d += ` H${sx(p[i][0])} V${sy(p[i][1])}`;
       out += `<path class="line ${series[j].cls || ""}" d="${d}"><title>${esc(series[j].name)}</title></path>`;
     });
-    return out + `</svg>`;
+    return `${out}</svg>${twoNetworks("an event losing at least this much happens once in so many years on average")}`;
   }
 
   // Rows of two bars (before and after) with a label; values share one scale.
   function pairBars(rows, unit) {
+    if (!rows.length) return none("No event of the sample costs a delivery.");
     const max = Math.max(1e-9, ...rows.flatMap((r) => [r.before, r.after]));
     return `<div class="wide"><table><thead><tr><th>${esc(unit)}</th><th class="num">now</th><th class="num">with the plan</th><th class="bars"><span class="sr">bars</span></th></tr></thead><tbody>
       ${rows.map((r) => `<tr><td>${r.label}</td><td class="num">${fmt(r.before)}</td><td class="num">${fmt(r.after)}</td>
@@ -1005,7 +1014,6 @@ import * as T from "./timeline.js";
           ${stat(`${fmt(B.return_levels["100"])} → ${fmt(F.return_levels["100"])}`, "100-year loss", "pallet-days, one event")}
         </div>
         ${returnChart([{ name: "current network", curve: B.curve, cls: "" }, { name: "with the portfolio", curve: F.curve, cls: "after" }])}
-        <p class="legend-inline small"><span style="color:var(--accent)">━</span> current network · <span style="color:var(--add)">━</span> with the portfolio — an event losing at least this much happens once in so many years on average</p>
       </div>
       <div class="box">
         <h3>Return levels</h3>
@@ -1384,9 +1392,8 @@ import * as T from "./timeline.js";
           ${stat(`${fmt(before.p99_unserved)} → ${fmt(after.p99_unserved)}`, "99th percentile")}
           ${stat(`${pct(before.share_with_loss, 0)} → ${pct(after.share_with_loss, 0)}`, "events with loss")}
         </div>
-        <p class="muted small">Per-event figures over the ${fmt(before.events)} events of the main sample, none of which the planner used; the annual ones on a second stratified sample of ${fmt(A.sample.events)} events.</p>
+        <p class="muted small">Per-event figures over the ${T.plural(before.events, "event")} of the main sample, none of which the planner used; the annual ones on a second stratified sample of ${fmt(A.sample.events)} events.</p>
         ${exceedance([{ name: "current network", values: events.map((e) => e.unserved), cls: "" }, { name: "with the portfolio", values: events.map((e) => e.after), cls: "after" }], demand)}
-        <p class="legend-inline small"><span style="color:var(--accent)">━</span> current network · <span style="color:var(--add)">━</span> with the portfolio — share of events whose loss exceeds a value</p>
       </div>
       <div class="box">
         <h3>How good is the greedy portfolio?</h3>

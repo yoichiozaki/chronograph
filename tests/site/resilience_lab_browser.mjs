@@ -329,6 +329,41 @@ await browserChecks(page, async (t) => {
     quiet.push(await evaluate(`({ curves: document.querySelectorAll("#panel path.line").length, text: document.getElementById("panel").textContent })`));
   }
   check("a sample without losses has no curve", quiet.map((x) => x.curves).join() === "1,0" && quiet[0].text.includes("−100%") && quiet[1].text.includes("±0%") && quiet[1].text.includes("No event of the sample costs a delivery."), JSON.stringify(quiet).slice(0, 900));
+  // The main sample can be as quiet, or miss a single pallet on one day, which rounds to nothing in the
+  // figures per event. Nothing divides by a loss that is not there, in any view.
+  const VIEWS = ["replay", "events", "risk", "annual", "history", "plan", "families", "engine"];
+  const views = async () => {
+    const seen = { odd: [] };
+    for (const tab of VIEWS) {
+      await press(`#tab-${tab}`);
+      seen[tab] = (await text("#panel")).replace(/\s+/g, " ");
+      const odd = await evaluate(`[document.querySelector("#panel").textContent, ...[...document.querySelectorAll("#panel *, #map *, #strip *")].flatMap((e) => [...e.attributes].map((a) => a.name + "=" + a.value))].filter((x) => /NaN|Infinity|undefined/.test(x)).map((x) => x.slice(0, 60))`);
+      seen.odd.push(...odd.map((x) => `${tab}: ${x}`));
+      if (tab === "plan") seen.chart = await evaluate(`(() => { const svg = document.querySelector('svg[aria-label="Loss exceedance curve"]'); return svg && { texts: [...svg.querySelectorAll("text")].slice(0, -1).map((e) => e.textContent), lines: [...svg.querySelectorAll("path")].map((e) => e.getAttribute("d")) }; })()`);
+    }
+    return seen;
+  };
+  const costing = (before, after) => `({ events, geo, risk }) => {
+    const at = Object.fromEntries(events.columns.map((name, i) => [name, i]));
+    events.rows.forEach((row, i) => {
+      for (const name of ["unserved", "unserved_after", "isolated", "lost", "lost_after", "short_days"]) row[at[name]] = 0;
+      if (!i) for (const [name, n] of [["unserved", ${before}], ["lost", ${before}], ["unserved_after", ${after}], ["lost_after", ${after}]]) row[at[name]] = n;
+    });
+    geo.lanes.forEach((lane, i) => (lane.critical = [i ? 0 : ${before}, 0]));
+    Object.assign(risk, { max_unserved: ${before}, isolation_by_pref: ${before} ? { Okinawa: 0 } : {} });
+    Object.assign(risk.criticality, { shortfall_events: ${before}, unique: ${before}, unattributed: 0 });
+  }`;
+  const [nothing, today, always] = [[0, 0], [1, 0], [1, 1]].map(([before, after]) => costing(before, after));
+  await given(nothing);
+  const without = await views();
+  check("a main sample without losses has no curve, and every view says what there is not", !without.odd.length && !without.chart && without.plan.includes("No event of the main sample costs a delivery.") && !without.plan.includes("share of events whose loss exceeds") && ["No event of the main sample leaves capacity short.", "No event of the main sample cuts a customer off."].every((x) => without.risk.includes(x)) && !/Expected shortfall|Click a lane/.test(without.risk), JSON.stringify([without.odd, without.chart, without.risk]));
+  const least = [];
+  for (const change of [today, always]) {
+    await given(change);
+    least.push(await views());
+  }
+  check("one pallet in one event is a curve with numbers", least.every((x) => !x.odd.length && x.risk.includes("The minimum cut was unique in the only event with a shortfall.")) && least.map((x) => x.chart?.lines.length).join() === "1,2" && least[0].chart.texts.join() === "1,10,0%,0.025%,0.050%", JSON.stringify(least.map((x) => [x.odd, x.chart])));
+  await given(`({ annual, replay }) => { for (const side of ["before", "after"]) Object.assign(annual[side], { eal: 0, eal_se: 0, curve: [] }); replay.simulated.years = 1; }`);
   await press("#tab-replay");
   await press(`[data-scenario="disaster"]`);
   const alone = (await text("#panel")).replace(/\s+/g, " ");

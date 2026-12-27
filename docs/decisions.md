@@ -2477,6 +2477,11 @@ order.
       state before it, and the counter of lost pallet-days took that state without the days that it had
       lasted: 4,643 became 1,526 for the length of a strike. The day of the strike counts for every figure
       now, whatever the picture is doing; the counter stands still and never runs back.
+    - **Where nothing is lost, the page says so (#593).** The charts were made for a report with losses. In
+      one without, the exceedance curve was drawn from divisions by zero, two tables were empty, and a
+      minimum cut was unique "in all 0 events". A chart or a table of losses that has none is a sentence
+      now, and a scale has a length however small the largest loss is. The browser test goes through every
+      view of such reports, and of one with a single lost pallet, and looks for values that are no numbers.
 110. **Indexes go by IDs and sizes, and limits are exact (second 0.5 review of the core engine, #532,
     #534, #538–#540).** The corrections of the first review had stopped short: two of the indexes worked
     in the order of the IDs, sums were exact if no cost had a fraction, and the sizes of products left

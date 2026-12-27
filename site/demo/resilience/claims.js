@@ -54,6 +54,15 @@ export function goodsText(count, { top_events: worst, replay_per_kind: each }) {
   return `the goods were computed for ${plural(count, "event")} only: those with a loss among ${chosen.join(" and ")}, by the demand that is unserved on the day`;
 }
 
+/** Whether the minimum cuts of the main sample's events that leave capacity short are unique, and what no
+ * lane explains. */
+export function cutsText({ shortfall_events: short, unique, unattributed }) {
+  if (!short) return "No event of the main sample leaves capacity short.";
+  const all = short === 1 ? "the only event" : `all ${number(short)} events`;
+  const rest = unattributed ? ` ${number(unattributed, 2)} pallets/day per event stay unattributed: no lane lies in every minimum cut of those events (production rather than lane capacity was short, or bottlenecks lay in series).` : "";
+  return `The minimum cut was unique in ${unique === short ? all : `${number(unique)} of ${number(short)} events`} with a shortfall.${rest}`;
+}
+
 /** What the exact search says about the greedy portfolio at one budget (a row of `plan.exact`): `gap`, the
  * part of the best portfolio's savings that it misses, or a bound of that, and how the search ended. */
 export function searchResult({ gap, nodes, proved }) {
