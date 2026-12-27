@@ -594,4 +594,31 @@ await browserChecks(page, async (t) => {
   await click(await evaluate(`document.querySelector("#alignment tr.held [data-list=pairs]").id`));
   misses.push(await missing());
   check("the pairs that the aligner missed are as many as its score says, before and after a decision", misses.every(([shown, counted]) => shown === counted) && misses[1][0] > misses[0][0] && misses[1][2] > 0 && misses[2][2] === misses[1][2] + 1 && misses[3][2] === misses[1][2] && (await alert()) === "", `${JSON.stringify(misses)} ${await alert()}`);
+
+  // A long difference says how much of it is shown, and the rest is one click away.
+  await show("history");
+  const compared = async (old, now) => {
+    await choose("diff-old", await evaluate(`studio.order[${old}]`));
+    await choose("diff-new", await evaluate(`studio.order[${now}]`));
+    await click("diff");
+  };
+  const listed = () => evaluate(`(() => {
+    const table = [...document.querySelectorAll("#history table")].at(-1);
+    return { caption: table.caption.textContent, rows: table.tBodies[0].rows.length, last: [...table.tBodies[0].rows].at(-1).innerText.replace(/\\s+/g, " ").trim(), more: document.getElementById("diff-all")?.textContent ?? "" };
+  })()`);
+  await compared(1, 2);
+  const [reports, integrated] = await evaluate(`studio.order.slice(1, 3)`);
+  const changes = await evaluate(`studio.diff(studio.order[1], studio.order[2]).length`);
+  const count = changes.toLocaleString("en-US");
+  const part = await listed();
+  await click("diff-all");
+  const complete = await listed();
+  const [u, , v] = await evaluate(`studio.diff(studio.order[1], studio.order[2]).at(-1).triple`);
+  check("a difference that is cut says so", changes > 1000 && part.rows === 1000 && part.caption === `${count} changes from ${reports} to ${integrated}, the first 1,000 shown` && part.more === `Show all ${count} changes`, JSON.stringify(part));
+  check("and the rest can be shown", complete.rows === changes && complete.caption === `${count} changes from ${reports} to ${integrated}` && complete.more === "" && complete.last.includes(await evaluate(`studio.name(${JSON.stringify(u)}, studio.order[2])`)) && complete.last.includes(await evaluate(`studio.name(${JSON.stringify(v)}, studio.order[2])`)) && (await focus()) === "diff", `${JSON.stringify(complete)} ${await focus()}`);
+  await write("main", "INSERT DATA { GRAPH <urn:graph> { <urn:a> <urn:p> <urn:b> } }");
+  await show("history");
+  await compared(await evaluate(`studio.order.indexOf(studio.head("main").parentVersion)`), await evaluate(`studio.order.length - 1`));
+  const short = await listed();
+  check("a short one is there as a whole, with the graph of a triple", short.rows === 1 && short.more === "" && /^1 change from \S+ to \S+$/.test(short.caption) && short.last === "added <urn:a> <urn:p> in <urn:graph> <urn:b> no annotations", JSON.stringify(short));
 });

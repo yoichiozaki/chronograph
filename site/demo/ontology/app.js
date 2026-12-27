@@ -1077,9 +1077,13 @@ function chart(timeline) {
   return svg;
 }
 
+/** A difference is shown up to this many changes until somebody asks for all of them. */
+const CHANGES = 1000;
+
 function renderHistory(panel) {
   const timeline = studio.timeline();
   const diff = S.diff;
+  const cut = diff && !diff.all && diff.changes.length > CHANGES;
   const versions = studio.order.map((v) => [v, `${v} · ${studio.record(v).message}`]);
   panel.replaceChildren(
     h("h2", { tabindex: "-1" }, "History"),
@@ -1109,14 +1113,18 @@ function renderHistory(panel) {
           const now = $("diff-new").value;
           S.diff = { old, new: now, changes: studio.diff(old, now) };
           return `${plural(S.diff.changes.length, "triple change")} from ${old} to ${now}.`;
-        }), { id: "diff" }),
+        }), { id: "diff", "data-list": "difference" }),
+        cut ? button(`Show all ${plural(diff.changes.length, "change")}`, () => act(() => {
+          diff.all = true;
+          return `All ${plural(diff.changes.length, "triple change")} from ${diff.old} to ${diff.new} are shown.`;
+        }), { id: "diff-all", "data-list": "difference" }) : null,
       ),
       diff
-        ? h("div", { class: "scroll" }, table(`${plural(diff.changes.length, "change")} from ${diff.old} to ${diff.new}`, ["Change", "Subject", "Predicate", "Object", "Annotations"], diff.changes.slice(0, 1000).map((c) => {
+        ? h("div", { class: "scroll" }, table(`${plural(diff.changes.length, "change")} from ${diff.old} to ${diff.new}${cut ? `, the first ${fmt(CHANGES)} shown` : ""}`, ["Change", "Subject", "Predicate", "Object", "Annotations"], diff.changes.slice(0, cut ? CHANGES : undefined).map((c) => {
           const [subject, predicate, object] = c.triple;
           const version = c.kind === "removed" ? diff.old : diff.new;
           return [
-            chip(c.kind, c.kind), term(subject, version), h("span", { class: "mono" }, curie(predicate, studio.prefixes)), term(object, version),
+            chip(c.kind, c.kind), term(subject, version), h("span", { class: "mono" }, keyText(predicate, studio.prefixes)), term(object, version),
             c.kind === "annotated" ? [record({ attrs: c.before }), " → ", record({ attrs: c.after })] : record(c.after ?? c.before ? { attrs: c.after ?? c.before } : null),
           ];
         })))

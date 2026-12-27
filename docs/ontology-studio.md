@@ -27,7 +27,7 @@ engine when you open it.
 | Curators | Alice's and Bob's branches with their scenario, a three-way merge and its conflict view, the semantic conflict the reasoner finds after the merge, and undo | `commit`, `merge`, `revert`, `diff` |
 | Query | SPARQL queries and updates, Cypher (and a watched Cypher query that follows the branch as a standing query), Datalog with explanations | `sparql_query`, `sparql_update`, `query`, `index` (`standing_query`, `datalog`), `standing_changes`, `explain` |
 | Export | the viewed version as Turtle, TriG, N-Triples or N-Quads, with the correspondences' provenance as RDF 1.2 annotations and, optionally, the entailments marked `attr:inferred`; how many triples the text has and how many the version keeps, how many annotations tell a provenance and how many triples are marked, the same for every format | `rdf_serialize`, `ontology_materialize`, `query`, `sparql_query` |
-| History | every commit of every branch with its figures (a triple and the annotation that is kept with it count as one) and how each index reached it, a chart, and the triple-level difference between two versions | `diff` and the indexes above |
+| History | every commit of every branch with its figures (a triple and the annotation that is kept with it count as one) and how each index reached it, a chart, and the triple-level difference between two versions, its first 1,000 changes until somebody asks for all | `diff` and the indexes above |
 
 The views read the version chosen in the bar at the top; actions commit on the head of the
 selected branch and then show the new version. What somebody decides on is what they saw. So nothing is
