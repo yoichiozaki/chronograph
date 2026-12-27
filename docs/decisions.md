@@ -2409,7 +2409,10 @@ order.
       from sizes that also change with triples that no pattern matches. A `LIMIT` or a `SAMPLE` would then
       change without a reason that the analysis could see. So ties are broken by the terms, and
       aggregates that depend on the order get sorted solutions. `NOW`, `RAND`, `UUID`, `STRUUID` and
-      `BNODE` are errors for the same reason.
+      `BNODE` are errors for the same reason. The order of terms is that of `ORDER BY`, for which a time
+      as `xsd:dateTime` and as `xsd:dateTimeStamp` is one, also inside a triple term. The plan still
+      chose between these two (#560), so in the queries of shapes the node IDs decide in the end, for
+      `MIN` and `MAX` as well. Rejected: doing so in all queries, whose `ORDER BY` promises to be stable.
     - **Mistakes are found when the shapes are compiled.** All that the Recommendation forbids in a query
       is an error then, with the name of the shape, used or not, and so is a parameter whose value its
       declaration does not allow. pyshacl looks for most of it with regular expressions, when a constraint

@@ -2257,6 +2257,18 @@ fn updates_validate_what_a_query_connects_to_a_change() {
 fn updates_find_the_dependencies_that_do_not_follow_a_path() {
     let one = "\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>";
     let two = "\"2\"^^<http://www.w3.org/2001/XMLSchema#integer>";
+    // The same time for ORDER BY, but two terms.
+    let day = "\"2026-01-01T00:00:00Z\"^^<http://www.w3.org/2001/XMLSchema#dateTime>";
+    let stamp = "\"2026-01-01T00:00:00Z\"^^<http://www.w3.org/2001/XMLSchema#dateTimeStamp>";
+    let [day_term, stamp_term] =
+        [day, stamp].map(|t| format!("<<( ex:s ex:t <<( ex:s ex:t {t} )>> )>>"));
+    let in_ids = |t: &str| t.replace("ex:s", "<ex:s>").replace("ex:t", "<ex:t>");
+    let [day_id, stamp_id] = [&day_term, &stamp_term].map(|t| in_ids(t));
+    let days = format!(
+        "ex:a ex:p ex:u , ex:v . ex:u ex:q {stamp} . ex:v ex:q {day} . ex:fixed ex:r {day} , {stamp} ."
+    );
+    let day_terms = days.replace(day, &day_term).replace(stamp, &stamp_term);
+    let unrelated = "ex:a ex:unrelated ex:z .";
     for (query, data, added, before, after) in [
         // A path of length zero leads from a node of the graph to itself. ex:a becomes one.
         (
@@ -2345,6 +2357,43 @@ fn updates_find_the_dependencies_that_do_not_follow_a_path() {
             vec![one],
             vec![one],
         ),
+        // Terms that are equal for ORDER BY are told apart as well.
+        (
+            "SELECT $this ?value { $this ex:p ?x . ?x ex:q ?value . ex:fixed ex:r ?value } LIMIT 1",
+            &days,
+            unrelated,
+            vec![day],
+            vec![day],
+        ),
+        (
+            "SELECT $this ?value { $this ex:p ?x . ?x ex:q ?value . ex:fixed ex:r ?value }
+               ORDER BY DESC(?value) LIMIT 1",
+            &day_terms,
+            unrelated,
+            vec![&day_id],
+            vec![&day_id],
+        ),
+        (
+            "SELECT $this (SAMPLE(?v) AS ?value) { $this ex:p [ ex:q ?v ] . ex:fixed ex:r ?v } GROUP BY $this",
+            &days,
+            unrelated,
+            vec![day],
+            vec![day],
+        ),
+        (
+            "SELECT $this (MIN(?v) AS ?value) { $this ex:p ?x . ?x ex:q ?v . ex:fixed ex:r ?v } GROUP BY $this",
+            &days,
+            unrelated,
+            vec![day],
+            vec![day],
+        ),
+        (
+            "SELECT $this (MAX(?v) AS ?value) { $this ex:p ?x . ?x ex:q ?v . ex:fixed ex:r ?v } GROUP BY $this",
+            &day_terms,
+            unrelated,
+            vec![&stamp_id],
+            vec![&stamp_id],
+        ),
     ] {
         let s = shapes(&format!(
             "{VOC} ex:S sh:targetNode ex:a ; sh:sparql [ sh:prefixes ex:voc ; sh:select \"\"\"{query}\"\"\" ] ."
@@ -2356,17 +2405,15 @@ fn updates_find_the_dependencies_that_do_not_follow_a_path() {
             let of = |r: &ValidationResult| r.value().unwrap().replace(EX, "ex:");
             v.results().iter().map(of).collect()
         };
+        let strings = |of: &[&str]| -> Vec<String> { of.iter().map(|s| s.to_string()).collect() };
         assert_eq!(values(&v), before, "{query}");
         load(&mut g, &format!("{data} {added}"));
         let v = v.at(&g.commit("")).unwrap();
-        assert_eq!(
-            (v.mode(), values(&v)),
-            (
-                UpdateMode::Incremental,
-                after.iter().map(|s| s.to_string()).collect()
-            ),
-            "{query}"
-        );
+        assert_eq!((v.mode(), values(&v)), (UpdateMode::Incremental, strings(&after)), "{query}");
+        check_equal_to_fresh(&v, query);
+        load(&mut g, data);
+        let v = v.at(&g.commit("")).unwrap();
+        assert_eq!((v.mode(), values(&v)), (UpdateMode::Incremental, strings(&before)), "{query}");
         check_equal_to_fresh(&v, query);
     }
 }

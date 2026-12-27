@@ -1693,6 +1693,14 @@ MUTATIONS = [
         target="shacl",
     ),
     Mutation(
+        "a query of a shape takes the first of two terms that are equal for ORDER BY as the engine finds them",
+        SPARQL_PREBOUND,
+        "            exact_order: true,\n",
+        "",
+        "updates_find_the_dependencies_that_do_not_follow_a_path",
+        target="shacl",
+    ),
+    Mutation(
         "a path of length zero does not lead from a given term that the graph does not have to itself",
         SPARQL_PREBOUND,
         "                    return self.run_inserted(q, values);\n",

@@ -750,7 +750,18 @@ impl Eval<'_> {
     pub(crate) fn order_cmp(&self, a: Option<Tid>, b: Option<Tid>) -> Ordering {
         let ka = a.map(|t| self.sort_key(t));
         let kb = b.map(|t| self.sort_key(t));
-        compare_keys(ka.as_ref(), kb.as_ref())
+        compare_keys(ka.as_ref(), kb.as_ref()).then_with(|| self.exact_cmp(&[a], &[b]))
+    }
+
+    /// The order of values that are equal otherwise, if there is one ([`Settings::exact_order`]).
+    ///
+    /// [`Settings::exact_order`]: super::eval::Settings::exact_order
+    pub(super) fn exact_cmp(&self, a: &[Option<Tid>], b: &[Option<Tid>]) -> Ordering {
+        if !self.settings.exact_order {
+            return Ordering::Equal;
+        }
+        let id = |t: &Option<Tid>| t.map(|t| self.store.id(t));
+        a.iter().map(id).cmp(b.iter().map(id))
     }
 
     pub(crate) fn add_values(&self, a: &Val, b: &Val) -> Er<Val> {

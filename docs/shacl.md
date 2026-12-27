@@ -242,6 +242,8 @@ assert checked.mode == "incremental" and checked.stats["affected_focus_nodes"] =
 - **Results depend on the data alone.** `NOW`, `RAND`, `UUID`, `STRUUID` and `BNODE` are errors. Where
   the order of solutions decides about a result (`LIMIT`, `OFFSET`, `SAMPLE`, `GROUP_CONCAT`, sums of
   floating-point numbers), solutions that `ORDER BY` leaves tied are taken in the order of their terms.
+  There no two terms are equal: the same time as an `xsd:dateTime` and as an `xsd:dateTimeStamp` has the
+  first of its node IDs, for `MIN` and `MAX` too. (Other queries leave such solutions as they were found.)
 - **What is an error.** The Recommendation does not allow `MINUS`, `VALUES`, `SERVICE`, `AS` with a
   variable that has a value already, and subqueries that do not return all of these variables. Queries
   read the data graph, so `FROM` is not allowed either. `$PATH` can be the predicate of a triple pattern

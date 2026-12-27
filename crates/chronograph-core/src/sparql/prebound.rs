@@ -598,6 +598,7 @@ impl Runner {
         };
         let settings = Settings {
             base: q.base.clone(),
+            exact_order: true,
             ..Settings::default()
         };
         let mut random = Random::new(0);
@@ -1139,6 +1140,7 @@ mod tests {
                         "SUM(?x)",
                         "AVG(?x)",
                         "MIN(?x)",
+                        "MAX(?x)",
                         "SAMPLE(?x)",
                         "GROUP_CONCAT(STR(?x))",
                     ];
@@ -1270,10 +1272,24 @@ mod tests {
         }
     }
 
-    fn random_triple(rng: &mut Rng, terms: bool) -> String {
+    /// With `ties`, the literals are two that are equal for `ORDER BY`.
+    fn random_triple(rng: &mut Rng, terms: bool, ties: bool) -> String {
         let values = [
-            "1", "2", "0.5", "1.0", "1e0", "0.1e0", "0.2e0", "0.7e0", "1e16", "\"text\"",
+            "1",
+            "2",
+            "0.5",
+            "1.0",
+            "1e0",
+            "0.1e0",
+            "0.2e0",
+            "0.7e0",
+            "1e16",
+            "\"text\"",
+            "\"2026-01-01T00:00:00Z\"^^<http://www.w3.org/2001/XMLSchema#dateTime>",
+            "\"2026-01-01T00:00:00Z\"^^<http://www.w3.org/2001/XMLSchema#dateTimeStamp>",
         ];
+        let values = &values[if ties { 10 } else { 0 }..];
+        let value = values[rng.below(values.len() as u64) as usize];
         // n8 and n9 are in the data only now and then, and no query names s.
         let s = rng.below(10).min(rng.below(10));
         if terms && rng.below(5) < 3 {
@@ -1281,16 +1297,15 @@ mod tests {
             let p = ["p", "p", "q"][rng.below(3) as usize];
             let (a, b, c) = (rng.below(4), rng.below(4), rng.below(4));
             let term = match rng.below(4) {
-                0 => format!("<<( :n{a} :{p} 1 )>>"),
+                0 => format!("<<( :n{a} :{p} {value} )>>"),
                 1 => format!("<<( :n{a} :p <<( :n{b} :{p} :n{c} )>> )>>"),
                 _ => format!("<<( :n{a} :{p} :n{b} )>>"),
             };
             return format!(":n{s} {says} {term} .");
         }
         let p = ["p", "p", "q", "q", "r", "s"][rng.below(6) as usize];
-        if rng.below(4) == 0 {
-            let v = values[rng.below(values.len() as u64) as usize];
-            return format!(":n{s} :{p} {v} .");
+        if rng.below(4) == 0 || ties && rng.below(2) == 0 {
+            return format!(":n{s} :{p} {value} .");
         }
         format!(":n{s} :{p} :n{} .", rng.below(10).min(rng.below(10)))
     }
@@ -1303,20 +1318,58 @@ mod tests {
         g.commit("")
     }
 
-    #[test]
-    fn one_plan_for_all_nodes_gives_what_values_insertion_gives() {
-        for (terms, least) in [(false, [500, 40]), (true, [400, 10])] {
-            let (solutions, inserted) = compare_with_values_insertion(terms);
-            assert!(solutions > least[0], "{solutions} with solutions");
-            assert!(inserted > least[1], "{inserted} with a path of length zero");
+    /// Whether a query reads triples of every predicate.
+    struct ReadsAll(bool);
+
+    impl Reads for ReadsAll {
+        fn follow(&mut self, _: u32, _: &Path, _: bool) -> u32 {
+            0
+        }
+
+        fn merge(&mut self, _: &[u32]) -> u32 {
+            0
+        }
+
+        fn around(&mut self, _: u32) {
+            self.0 = true;
+        }
+
+        fn anywhere(&mut self, _: Option<&str>, p: Option<&str>, _: Option<&str>) {
+            self.0 |= p.is_none();
         }
     }
 
-    /// The numbers of nodes with solutions and of queries with a path that may have length zero.
-    fn compare_with_values_insertion(terms: bool) -> (usize, usize) {
-        let (mut solutions, mut inserted) = (0, 0);
+    /// The same data and triples with a predicate that no query names. They change the numbers of
+    /// neighbors, and so the order in which patterns are matched.
+    fn with_noise(triples: &BTreeSet<String>, seed: u64) -> Snapshot {
+        let mut rng = Rng::new(seed);
+        let mut triples = triples.clone();
+        for z in 0..24 {
+            let n = rng.below(5);
+            triples.insert(match rng.below(3) {
+                0 => format!(":z{z} :noise :n{n} ."),
+                _ => format!(":n{n} :noise :z{z} ."),
+            });
+        }
+        commit(&mut Graph::new_multi(true), &triples)
+    }
+
+    #[test]
+    fn one_plan_for_all_nodes_gives_what_values_insertion_gives() {
+        for (terms, least) in [(false, [500, 40, 200]), (true, [400, 10, 200])] {
+            let [solutions, inserted, noisy] = compare_with_values_insertion(terms);
+            assert!(solutions > least[0], "{solutions} with solutions");
+            assert!(inserted > least[1], "{inserted} with a path of length zero");
+            assert!(noisy > least[2], "{noisy} that do not read every predicate");
+        }
+    }
+
+    /// The numbers of nodes with solutions, of queries with a path that may have length zero, and of
+    /// queries that are also evaluated beside triples that they do not read.
+    fn compare_with_values_insertion(terms: bool) -> [usize; 3] {
+        let (mut solutions, mut inserted, mut undisturbed) = (0, 0, 0);
         for seed in 0..400 {
-            let c = case(seed, terms);
+            let (c, ties) = (case(seed, terms), seed % 3 == 0);
             let mut given: Vec<Var> = vec!["this".into()];
             if c.kind == Kind::Ask {
                 given.push("value".into());
@@ -1326,10 +1379,17 @@ mod tests {
             let q = Prebound::parse(&c.query, &prefixes(), c.kind, given.clone(), path);
             let q = q.unwrap_or_else(|e| panic!("{}: {e}", c.query));
             let mut rng = Rng::new(seed);
-            let triples: BTreeSet<String> =
-                (0..14).map(|_| random_triple(&mut rng, terms)).collect();
+            let triples: BTreeSet<String> = (0..14)
+                .map(|_| random_triple(&mut rng, terms, ties))
+                .collect();
             let data = commit(&mut Graph::new_multi(true), &triples);
             let mut runner = Runner::new(&data, &Graphs::default());
+            let mut all = ReadsAll(false);
+            let origins = given.iter().map(|v| (v.clone(), Origin::State(0)));
+            q.reads(origins.collect(), &mut all);
+            let noise = (!all.0).then(|| with_noise(&triples, seed));
+            let mut noise = noise.map(|s| Runner::new(&s, &Graphs::default()));
+            undisturbed += usize::from(noise.is_some());
             for i in 0..if terms { 14 } else { 10 } {
                 // The last ones are triple terms, most of them in the data.
                 let node = |i: u64| -> Arc<str> {
@@ -1362,13 +1422,104 @@ mod tests {
                 let ours = sorted(runner.run(&q, &values).unwrap());
                 let letter = sorted(runner.run_inserted(&q, &values).unwrap());
                 assert_eq!(ours, letter, "seed {seed}, {values:?}: {}", c.query);
+                if let Some(runner) = &mut noise {
+                    let beside = sorted(runner.run(&q, &values).unwrap());
+                    assert_eq!(ours, beside, "seed {seed}, {values:?}: {}", c.query);
+                }
                 if let Answer::Solutions(_, rows) = &ours {
                     solutions += usize::from(!rows.is_empty());
                 }
             }
             inserted += usize::from(!q.loose.is_empty());
         }
-        (solutions, inserted)
+        [solutions, inserted, undisturbed]
+    }
+
+    /// `LIMIT`, `MIN` and `MAX` choose by the terms, in an order in which no two of them are equal, and
+    /// not by the order in which the engine finds them. Half of the terms here are equal for `ORDER BY`,
+    /// which leaves them as they are in a query without pre-bound variables.
+    #[test]
+    fn a_choice_among_solutions_follows_from_the_solutions() {
+        let time = "\"2026-01-01T00:00:00Z\"^^<http://www.w3.org/2001/XMLSchema#dateTime>";
+        let term = format!("<<( :n0 :p <<( :n0 :p {time} )>> )>>");
+        // The kinds of terms in their order, and the terms as far as `ORDER BY` tells them apart.
+        let kind = |t: &str| ["h", "\"", "<"].map(|c| t.starts_with(c)).map(|is| !is);
+        let key = |t: &String| (kind(t), t.replace("Stamp", ""));
+        let mut ties = 0;
+        for seed in 0..400 {
+            let mut rng = Rng::new(seed);
+            let value = if rng.below(2) == 0 { time } else { &term };
+            let triple = |_| {
+                let o = match rng.below(4) {
+                    0 | 1 => format!(":n{}", rng.below(4)),
+                    2 => value.to_string(),
+                    _ => value.replace("dateTime>", "dateTimeStamp>"),
+                };
+                let p = [":p", ":q"][rng.below(2) as usize];
+                format!(":n{} {p} {o} .", rng.below(4))
+            };
+            let triples: BTreeSet<String> = (0..18).map(triple).collect();
+            let mut pick = |of: &[&'static str]| of[rng.below(of.len() as u64) as usize];
+            let patterns = [
+                ["$this", pick(&[":p", ":q"]), pick(&["?x", "?y"]), ". "],
+                [pick(&["?x", "?y"]), pick(&[":p", ":q"]), "?value", ". "],
+                [
+                    pick(&["?x", "?y", ":n1"]),
+                    pick(&[":p", ":q"]),
+                    pick(&["?y", "?value"]),
+                    ". ",
+                ],
+            ];
+            let patterns = patterns.map(|t| t.join(" ")).concat();
+            let data = commit(&mut Graph::new_multi(true), &triples);
+            for data in [data, with_noise(&triples, seed)] {
+                for this in (0..4).map(|i| format!("{EX}n{i}")) {
+                    let of_this = |query: String| -> Vec<String> {
+                        let given = vec!["this".into()];
+                        let q = Prebound::parse(&query, &prefixes(), Kind::Select, given, None);
+                        let mut runner = Runner::new(&data, &Graphs::default());
+                        let values = [("this".into(), this.as_str().into())];
+                        let Answer::Solutions(_, rows) = runner.run(&q.unwrap(), &values).unwrap()
+                        else {
+                            unreachable!("it is a SELECT query");
+                        };
+                        rows.iter()
+                            .flat_map(|r| r[1].as_deref().map(str::to_string))
+                            .collect()
+                    };
+                    let mut all = of_this(format!("SELECT DISTINCT $this ?value {{ {patterns} }}"));
+                    all.sort_by_key(|t| (kind(t), t.clone()));
+                    ties += all.windows(2).filter(|w| key(&w[0]) == key(&w[1])).count();
+                    for (function, chosen) in [("MIN", all.first()), ("MAX", all.last())] {
+                        let found = of_this(format!(
+                            "SELECT $this ({function}(?value) AS ?v) {{ {patterns} }} GROUP BY $this"
+                        ));
+                        assert_eq!(found.first(), chosen, "seed {seed}: {function} {patterns}");
+                    }
+                    for offset in 0..3 {
+                        let found = of_this(format!(
+                            "SELECT DISTINCT $this ?value {{ {patterns} }} LIMIT 1 OFFSET {offset}"
+                        ));
+                        assert_eq!(found.first(), all.get(offset), "seed {seed}: {patterns}");
+                    }
+
+                    let public = |order: &str| -> Vec<String> {
+                        let query = format!(
+                            "PREFIX : <{EX}> SELECT ?value {{ VALUES $this {{ <{this}> }} {patterns} }} {order}"
+                        );
+                        let found = sparql::query(&data, &query, &QueryOptions::default()).unwrap();
+                        let rows = found.solutions().unwrap().rows();
+                        rows.iter()
+                            .flat_map(|r| r[0].as_ref().map(Term::to_node_id))
+                            .collect()
+                    };
+                    let mut stable = public("");
+                    stable.sort_by_key(key);
+                    assert_eq!(public("ORDER BY ?value"), stable, "seed {seed}: {patterns}");
+                }
+            }
+        }
+        assert!(ties > 100, "{ties}");
     }
 
     /// A random path. Most of its steps may be empty.
@@ -1519,12 +1670,13 @@ mod tests {
     fn follow_through_versions(terms: bool) -> [u64; 4] {
         let (mut moved, mut validated, mut fresh_nodes, mut violations) = (0, 0, 0, 0);
         for seed in 0..300 {
-            let c = case(seed, terms);
+            let (c, ties) = (case(seed, terms), seed % 3 == 0);
             let shapes = Shapes::parse(&c.shapes, Format::Turtle, None)
                 .unwrap_or_else(|e| panic!("{}: {e}", c.shapes));
             let mut rng = Rng::new(seed + 1000);
-            let mut triples: BTreeSet<String> =
-                (0..14).map(|_| random_triple(&mut rng, terms)).collect();
+            let mut triples: BTreeSet<String> = (0..14)
+                .map(|_| random_triple(&mut rng, terms, ties))
+                .collect();
             let mut g = Graph::new_multi(true);
             let first = commit(&mut g, &triples);
             let build = |s: &Snapshot, policy| Validator::build_with(s, &shapes, policy, None);
@@ -1532,7 +1684,7 @@ mod tests {
                 .map(|policy| build(&first, policy).unwrap());
             for step in 0..8 {
                 for _ in 0..1 + rng.below(3) {
-                    let t = random_triple(&mut rng, terms);
+                    let t = random_triple(&mut rng, terms, ties);
                     if rng.below(2) == 0 {
                         triples.insert(t);
                     } else {

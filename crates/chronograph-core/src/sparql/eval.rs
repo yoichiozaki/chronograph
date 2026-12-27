@@ -112,6 +112,10 @@ pub(crate) struct Settings {
     /// Whether the solutions are those of an update, which gives new blank nodes their labels when
     /// it writes them.
     pub(crate) update: bool,
+    /// Whether `ORDER BY`, `MIN` and `MAX` put different terms that are equal in their order (a time as
+    /// `xsd:dateTime` and as `xsd:dateTimeStamp`) in the order of their node IDs. Otherwise such
+    /// solutions stay in the order in which they were found.
+    pub(crate) exact_order: bool,
 }
 
 /// The random numbers behind `RAND()`, `UUID()` and `STRUUID()`: a reproducible sequence
@@ -630,7 +634,7 @@ impl<'a> Eval<'a> {
                     return c;
                 }
             }
-            Ordering::Equal
+            self.exact_cmp(a, b)
         });
         Ok(keyed.into_inner().into_iter().map(|(_, r)| r).collect())
     }
