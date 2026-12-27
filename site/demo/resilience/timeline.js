@@ -147,11 +147,13 @@ export function yearTimeline(report, id) {
 
 /** One main event: the intact network, the strike, then the recovery until the last repair.
  * `goods` tells whether the report knows the goods all along: it does for the worst events of all and
- * of every hazard, and for those that damage nothing, which leave the goods as they were. */
+ * of every hazard, and for those that damage neither network, which leave the goods as they were. An event
+ * can spare today's network and hit a lane that only the plan has. */
 export function eventTimeline(report, position) {
   const e = named(report.events.columns, report.events.rows[position]);
   const full = report.replay.events[String(e.id)];
-  const harmless = !(e.failed.length + e.degraded.length + e.outages.length + e.local_failed + e.local_degraded);
+  const course = named(report.replay.course_columns, report.replay.courses[position]);
+  const harmless = !course.done && !course.done_after;
   const intact = intactStates(report);
   const tracks = Object.fromEntries(
     NETWORKS.map((n) => [n, full ? trackStates(report, full[n], n) : courseStates(report, position, n)]),

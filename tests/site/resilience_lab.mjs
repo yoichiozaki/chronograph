@@ -46,6 +46,7 @@ const report = {
       [11, "earthquake", "Quake", 0.7, CIRCLE, 100, [], [0], [2], [3, 4], 0, 0, 700, 700],
       [12, "snow", "Snow", 0.6, CIRCLE, 0, [], [1], [], [], 0, 2, 0, 0],
       [13, "flood", "Rain", 0.2, CIRCLE, 0, [], [], [], [], 0, 0, 0, 0],
+      [14, "typhoon", "Swell", 0.3, BAND, 0, [], [], [], [], 0, 0, 0, 0],
     ],
   },
   quarters: [
@@ -84,6 +85,7 @@ const report = {
       ["", "1", "3", "33", "33", 7, 7, [100, 100, 100], [100, 100, 100], [], []],
       ["", "1", "", "", "", 1, 3, [], [], [], [2, 2]],
       ["", "", "", "", "", 0, 0, [], [], [], []],
+      ["", "", "", "", "", 0, 3, [], [], [2, 2], []],
     ],
     quarters: [[0, 80, 1, -80], [0, 100, 1, -100]],
     rounds: [[0, 100, 1, -100], [0, 40, 1, -40, 2, -60]],
@@ -178,6 +180,10 @@ test("events without computed goods show none, except those that change nothing"
   assert.deepEqual([...rain.tracks.plan[0].goods], [40, -40, -60]);
   assert.equal(rain.end, 0);
   assert.ok(rain.seconds > 0);
+  // The swell spares today's network and stops the sea route that only the plan has: no goods go over that.
+  const swell = T.eventTimeline(report, 4);
+  assert.deepEqual([swell.goods, swell.end], [false, 3]);
+  assert.deepEqual(T.NETWORKS.map((n) => swell.tracks[n].map((s) => [s.day, sorted(s.failed), s.goods])), [[[0, [], null]], [[0, [2], null], [3, [], null]]]);
 });
 
 test("a year waits at its strikes and joins events of one day", () => {
@@ -533,11 +539,17 @@ if (process.argv[2]) {
     assert.ok(compared > 0 || !ofSite);
   });
 
-  test("goods never use a broken lane, and what is short is what is missing", () => {
+  test("no replay lets goods use a broken lane", () => {
+    const timelines = [...rows.keys()].map((i) => T.eventTimeline(real, i)).concat(real.replay.years.map((y) => T.yearTimeline(real, y.id)));
+    for (const { id, tracks } of timelines) {
+      for (const n of T.NETWORKS) for (const s of tracks[n]) assert.ok(!s.goods || [...s.failed].every((lane) => !s.goods[lane]), `${id}, ${n}, day ${s.day}`);
+    }
+  });
+
+  test("what is short is what is missing", () => {
     const tracks = [...real.replay.years, ...Object.values(real.replay.events)].flatMap((x) => T.NETWORKS.map((n) => T.trackStates(real, x[n], n)));
     for (const states of tracks) {
       for (const s of states) {
-        assert.ok([...s.failed].every((lane) => !s.goods[lane]));
         assert.equal([...s.short.values()].reduce((a, b) => a + b, 0), s.unserved);
         assert.ok(s.cutOff <= s.unserved);
       }

@@ -166,7 +166,8 @@ the demand that is unserved on the day), and for all others the report holds the
 the checkpoint at which every element comes back, from which the page replays them without goods. Such a
 replay counts all demand that does not arrive, but its map has only the customers that are cut off, not the
 regions that go short because the remaining lanes are full. The page says so in every view; in a run with
-`--top-events 0 --replay-per-kind 0` that is every event.
+`--top-events 0 --replay-per-kind 0` that is every event with damage. One that damages neither today's
+network nor the plan's leaves the goods as they were.
 
 **Goods.** A maximum flow is not unique, and the incremental index vouches only for its value. To
 have something to look at, every state of a replay is solved a second time from scratch: a

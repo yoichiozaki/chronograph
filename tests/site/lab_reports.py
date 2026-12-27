@@ -31,6 +31,8 @@ REPORTS = {
     "singles": replace(SMALL, seed=7, density=0.05, plan_events=1, plan_floor=1, budget=0, replay_years=1),
     # A flood and a snowfall that cost deliveries, without their goods.
     "coarse": replace(SMALL, seed=3, events=7, plan_events=30, exact_limit=1, budget=30, replay_years=2, top_events=0),
+    # An earthquake that hits nothing but a lane of the plan, for 60 days.
+    "coast": replace(SMALL, seed=28, density=0.02, events=63, plan_events=24, plan_floor=2, budget=600, top_events=0),
     # Integers that a float would round.
     "digits": replace(SMALL, seed=2**53 + 1, budget=2**53 + 1, replay_years=1),
 }

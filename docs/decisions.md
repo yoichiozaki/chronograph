@@ -1771,6 +1771,13 @@ order.
       remaining lanes could not carry. The *Events* view knew that. Legend, both views and the caption go
       by the one property of a replay that tells whether its goods are there. Rejected: routing the worst
       event of each hazard in every run (`--replay-per-kind 0` asks for the opposite).
+    - **An event is harmless if both networks say so (#673).** What damages nothing leaves the goods as
+      they were, so the page lets them flow on. It asked today's network alone. With other parameters an
+      earthquake can hit nothing but a lane that the plan has added, and 50 pallets a day went over it for
+      the 60 days for which it was cut. The day of the last repair on each network decides now, which is
+      day 0 without damage. Rejected: goods on the network that was spared (the sentences about a replay
+      would depend on the network on display); hiding the goods of failed lanes in the drawing (all others
+      would still be those of an intact network).
 92. **A call can be stopped anywhere, and nothing shows that it was (0.5, #411).** Ctrl+C had to wait for
     the end of a native call, and a server had no way to give one up. Hundreds of functions, most of which
     cannot fail, would have needed a parameter and an error path for it.
