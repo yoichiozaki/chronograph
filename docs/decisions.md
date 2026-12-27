@@ -2652,10 +2652,12 @@ order.
       where shapes and data are graphs of one dataset). The price is that shapes from a snapshot keep its
       history.
     - **Queries see a stand-in.** SPARQL compares node IDs, so a parameter that the data does not share
-      enters a query under a label that no node of the data has. It begins with U+EFFFF, the last
-      character that a label can begin with, so that it is the last one in every order. Whether a label is
-      free is asked of the nodes alone. The labels inside triple terms are in an index that costs a pass
-      over the data, which an update must not pay for.
+      enters a query under a label that no data has. It begins with U+10FFFF, which no label of RDF
+      contains, and it is the last one in every order. So nobody has to ask whether a label is free.
+      Before that it began with U+EFFFF, the last character that a label can have, and only the nodes
+      were asked: a label inside a triple term of the data could be the same (#546), and the report of a
+      result with both nodes made them one. Rejected: asking for the labels inside triple terms as well.
+      They are in an index that costs a pass over the data, which an update must not pay for.
     - **Unions lose a triple with the last graph that has it (#480).** The conservative policy rebuilt when
       an edge went whose triple another selected graph still had. It follows the commits of a path and
       asks after each what the graphs have. Rejected: the net change alone (a triple that goes and comes

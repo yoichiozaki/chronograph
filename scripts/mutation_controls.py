@@ -1591,8 +1591,16 @@ MUTATIONS = [
     Mutation(
         "a query takes a parameter for the blank node of the data that has its label",
         SHACL_QUERIES,
-        "        if shared.has_term(id) {\n",
-        "        if shared.has_term(id) || self.labels.is_empty() {\n",
+        "(!shared.has(label)).then(",
+        "(false && !shared.has(label)).then(",
+        "a_blank_node_of_the_shapes_graph_is_one_of_the_data_only_if_they_share_it",
+        target="shacl",
+    ),
+    Mutation(
+        "a query names a blank node of the shapes graph as a triple term of the data can name another one",
+        SHACL_QUERIES,
+        "pub(crate) const MARK: char = char::MAX;",
+        "pub(crate) const MARK: char = '\\u{EFFFF}';",
         "a_blank_node_of_the_shapes_graph_is_one_of_the_data_only_if_they_share_it",
         target="shacl",
     ),

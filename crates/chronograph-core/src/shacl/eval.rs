@@ -11,7 +11,6 @@ use super::path::Path;
 use super::shapes::{
     Bound, Compiled, Constraint, KIND_BLANK, KIND_IRI, KIND_LITERAL, Shape, ShapeId,
 };
-use super::sparql::Guests;
 use super::vocab::*;
 use crate::error::Error;
 use crate::rdf::blank::Shared;
@@ -205,7 +204,6 @@ pub(crate) struct Eval<'c, 'd> {
     pending: Vec<Pair>,
     /// Runs the SPARQL queries of constraints, from the first one on.
     pub(crate) runner: Option<Runner>,
-    pub(crate) guests: Guests,
     /// The first error of a query. The results are not complete then.
     pub(crate) error: Option<Error>,
 }
@@ -222,7 +220,6 @@ impl<'c, 'd> Eval<'c, 'd> {
             solvers: Vec::new(),
             pending: Vec::new(),
             runner: None,
-            guests: Guests::default(),
             error: None,
         }
     }

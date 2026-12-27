@@ -502,6 +502,7 @@ ten. A mutant that is ended at its limit is not caught, whatever its test had pr
 | SHACL shapes that no target leads to are not checked | `unused_definitions_are_checked_but_change_no_validation` (`tests/shacl.rs`) |
 | a blank node of the shapes graph equals the one of the data that has its label | `a_blank_node_of_the_shapes_graph_is_one_of_the_data_only_if_they_share_it` (`tests/shacl.rs`) |
 | a query takes a parameter for the blank node of the data that has its label | `a_blank_node_of_the_shapes_graph_is_one_of_the_data_only_if_they_share_it` (`tests/shacl.rs`) |
+| a query names a blank node of the shapes graph as a triple term of the data can name another one | `a_blank_node_of_the_shapes_graph_is_one_of_the_data_only_if_they_share_it` (`tests/shacl.rs`) |
 | a SHACL validator goes on with the shared blank nodes of the version that it left | `validations_follow_the_blank_nodes_that_the_shapes_graph_shares_with_the_data` (`tests/shacl.rs`) |
 | a validation report makes one node of a shape and a focus node with its label | `reports_keep_the_blank_nodes_of_the_shapes_graph_and_of_the_data_apart` (`tests/shacl.rs`) |
 | a rebuilt SHACL validator reports every result as removed and inserted | `counters_report_only_the_results_that_changed` (`tests/shacl.rs`) |

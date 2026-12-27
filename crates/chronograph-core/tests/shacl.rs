@@ -3292,6 +3292,9 @@ const COMPARE: &str = r#"
     ex:HasParameter sh:path ex:has . ex:SelectHas a sh:SPARQLSelectValidator ;
         sh:message "no {$has}" ;
         sh:select "SELECT $this ($has AS ?value) { FILTER NOT EXISTS { $this $PATH $has } }" .
+    ex:Says a sh:ConstraintComponent ; sh:parameter ex:SaysParameter ; sh:validator ex:AskSays .
+    ex:SaysParameter sh:path ex:says . ex:AskSays a sh:SPARQLAskValidator ;
+        sh:ask "PREFIX ex: <http://example.org/> ASK { $this ex:p <<( ex:c ex:q <<( $says ex:q ex:b )>> )>> }" .
 "#;
 
 #[test]
@@ -3299,7 +3302,7 @@ fn a_blank_node_of_the_shapes_graph_is_one_of_the_data_only_if_they_share_it() {
     const TERM: &str = "<<( ex:c ex:q <<( _:n ex:q ex:b )>> )>>";
     // A value of `ex:p`, a constraint for it, and the results where `_:n` is one node and where it
     // is two.
-    let cases: [(&str, &str, &[&str], &[&str]); 9] = [
+    let cases: [(&str, &str, &[&str], &[&str]); 11] = [
         ("_:n", "sh:hasValue _:n", &[], &["a <p> - HasValue - -"]),
         ("_:n", "sh:in ( ex:c _:n )", &[], &["a <p> _:n In - -"]),
         (
@@ -3324,12 +3327,25 @@ fn a_blank_node_of_the_shapes_graph_is_one_of_the_data_only_if_they_share_it() {
             &[],
             &[],
         ),
-        // The label that `_:n` has in queries where the data does not share it.
+        // Inside a term, where no node of the graph shows its label.
+        (
+            TERM,
+            "ex:says _:n",
+            &[],
+            &["a <p> <<( <c> <q> <<( _:n <q> <b> )>> )>> Says - -"],
+        ),
+        // The last label of all: no name that `_:n` gets in queries can be one of the data.
         (
             "_:\u{effff}n",
             "ex:is _:n",
             &["a <p> _:\u{effff}n Is - -"],
             &["a <p> _:\u{effff}n Is - -"],
+        ),
+        (
+            "<<( ex:c ex:q <<( _:\u{effff}n ex:q ex:b )>> )>>",
+            "ex:says _:n",
+            &["a <p> <<( <c> <q> <<( _:\u{effff}n <q> <b> )>> )>> Says - -"],
+            &["a <p> <<( <c> <q> <<( _:\u{effff}n <q> <b> )>> )>> Says - -"],
         ),
     ];
     for (value, constraint, shared, apart) in cases {
@@ -3379,6 +3395,31 @@ fn a_blank_node_of_the_shapes_graph_is_one_of_the_data_only_if_they_share_it() {
     }
 }
 
+/// A label that the data has only inside a triple term is one of its labels all the same, and a node of
+/// its own changes no triple.
+#[test]
+fn a_node_without_triples_does_not_change_which_blank_nodes_are_of_the_data() {
+    let label = "_:\u{effff}n";
+    let shapes = shapes(&format!(
+        "{COMPARE} ex:S sh:targetNode ex:a ; sh:path ex:p ; ex:says _:n ; ex:has _:n ."
+    ));
+    let mut g = Graph::new_multi(true);
+    toggle_all(
+        &mut g,
+        &format!("ex:a ex:p <<( ex:c ex:q <<( {label} ex:q ex:b )>> )>> ."),
+    );
+    let first = g.commit("");
+    g.add_node(label).unwrap();
+    let last = g.commit("");
+    for policy in [UpdatePolicy::Dynamic, UpdatePolicy::Conservative] {
+        let v = Validator::build_with(&first, &shapes, policy, None).unwrap();
+        assert_eq!(v.result_count(), 2);
+        let next = v.at(&last).unwrap();
+        assert_eq!(next.mode(), UpdateMode::Incremental);
+        check_equal_to_fresh(&next, "a node without triples");
+    }
+}
+
 #[test]
 fn changes_are_between_validations_against_the_same_blank_nodes() {
     let shape = "ex:S sh:targetNode ex:a ; sh:path ex:p ; sh:hasValue _:n .";
@@ -3405,14 +3446,13 @@ fn reports_keep_the_blank_nodes_of_the_shapes_graph_and_of_the_data_apart() {
                sh:select \"SELECT $this (TRIPLE($this, <urn:q>, $both) AS ?value) {{}}\" ."
         )
     };
-    let data = "_:n ex:p _:nx1 .";
     let objects = |v: &Validator, p: &str| -> BTreeSet<String> {
         let report = v.report().to_dataset().unwrap();
         let quads = report.quads().iter();
         let quads = quads.filter(|q| q.predicate().as_str() == sh(p));
         quads.map(|q| q.object().to_node_id()).collect()
     };
-    let check = |data: &Snapshot, shapes: Shapes, one: bool| {
+    let check = |focus: &str, data: &Snapshot, shapes: Shapes, one: bool| {
         let v = Validator::build(data, &shapes).unwrap();
         assert_eq!(v.result_count(), 3);
         let [node, shape] = ["focusNode", "sourceShape"].map(|p| {
@@ -3420,7 +3460,7 @@ fn reports_keep_the_blank_nodes_of_the_shapes_graph_and_of_the_data_apart() {
             assert_eq!(found.len(), 1, "{found:?}");
             found.into_iter().next().unwrap()
         });
-        assert_eq!(node, "_:n");
+        assert_eq!(node, focus);
         assert_eq!(node == shape, one, "{shape}");
         let term = format!("<<( {node} <urn:q> {shape} )>>");
         assert_eq!(objects(&v, "value"), BTreeSet::from([shape, term]));
@@ -3430,23 +3470,27 @@ fn reports_keep_the_blank_nodes_of_the_shapes_graph_and_of_the_data_apart() {
         let values: Vec<&str> = results.iter().filter_map(|r| r.value()).collect();
         assert_eq!(values.len(), 2);
         assert!(
-            values.contains(&name) && values.contains(&&*format!("<<( _:n <urn:q> {name} )>>"))
+            values.contains(&name) && values.contains(&&*format!("<<( {focus} <urn:q> {name} )>>"))
         );
         // As a graph of its own the report has stable labels.
         v.report().to_snapshot("").unwrap();
     };
-    for label in ["_:n", "_:other", "_:nx1"] {
-        let shape = shape(label);
-        check(&labelled(data), shapes(&shape), false);
-        check(
-            &labelled(data),
-            Shapes::from_snapshot(&labelled(&shape)).unwrap(),
-            false,
-        );
+    for focus in ["_:n", "_:\u{effff}n"] {
+        let data = labelled(&format!("{focus} ex:p _:nx1 ."));
+        for label in ["_:n", "_:other", "_:nx1"] {
+            let shape = shape(label);
+            check(focus, &data, shapes(&shape), false);
+            let snapshot = Shapes::from_snapshot(&labelled(&shape)).unwrap();
+            check(focus, &data, snapshot, false);
+        }
     }
-    let one = labelled(&format!("{data} ex:shapes {{ {} }}", shape("_:n")));
+    let one = labelled(&format!(
+        "_:n ex:p _:nx1 . ex:shapes {{ {} }}",
+        shape("_:n")
+    ));
     let graph = Graphs::named(&ex("shapes")).unwrap();
     check(
+        "_:n",
         &one,
         Shapes::from_snapshot_graphs(&one, &graph).unwrap(),
         true,

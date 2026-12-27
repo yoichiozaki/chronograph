@@ -25,11 +25,11 @@ use super::ast::{
     TriplePattern, Values, Var,
 };
 use super::eval::{Dataset, Eval, Random, Settings};
-use super::store::{GraphSel, Store, Tid, UNBOUND};
+use super::store::{GraphSel, Store, Tid, UNBOUND, term_of};
 use super::{empty_snapshot, parser, unbox};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
-use crate::rdf::{Graphs, Iri, Term};
+use crate::rdf::{Graphs, Iri};
 use crate::shacl::Path;
 
 /// The variable that stands for the path of a property shape in the position of a predicate.
@@ -523,11 +523,6 @@ impl Runner {
         self.store.matched + self.runs
     }
 
-    /// Whether the data or a query so far has this term.
-    pub(crate) fn knows(&self, id: &str) -> bool {
-        self.store.find_term(id).is_some()
-    }
-
     /// Evaluates `q` with the node IDs `values` for pre-bound variables (one without a value is an
     /// ordinary variable).
     ///
@@ -570,7 +565,7 @@ impl Runner {
     ) -> Result<Answer> {
         let mut row = Vec::with_capacity(values.len());
         for (_, id) in values {
-            row.push(Some(Term::from_node_id(id)?));
+            row.push(Some(term_of(id)?));
         }
         let table = Values {
             vars: values.iter().map(|(v, _)| v.clone()).collect(),
@@ -976,7 +971,7 @@ fn collect<'e>(e: &'e Expr, patterns: &mut Vec<&'e Group>, arguments: &mut Vec<&
 mod tests {
     use super::*;
     use crate::algorithms::rng::Rng;
-    use crate::rdf::{self, Format, ParseOptions};
+    use crate::rdf::{self, Format, ParseOptions, Term};
     use crate::shacl::{Shapes, Validator};
     use crate::sparql::{self, QueryOptions};
     use crate::{Graph, UpdateMode, UpdatePolicy};
