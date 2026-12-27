@@ -576,6 +576,20 @@ async function useSelection({ evaluate, check, key }) {
   await pick("b", "a");
   const cut = await evaluate(`act.use("minimum_edge_cut").slice(0, 3)`);
   check("arguments that can be left out are filled in as well when the user asks for it", same(cut, ["{}", '{"s": "b", "t": "a"}', '[["b", "a"]]']), JSON.stringify(cut));
+  // One of several nodes, and the only one there is.
+  await pick("b", "");
+  const several = await evaluate(`["voronoi_cells", "steiner_tree"].map((name) => act.use(name)[1])`);
+  await evaluate(`act.open("one.cgs", [{ op: "add_node", id: "a" }], { directed: false })`);
+  await pick("a", "");
+  const single = await evaluate(`["voronoi_cells", "steiner_tree", "shortest_path", "maximum_flow_value"].map((name) => act.use(name).slice(0, 4).map((text) => text.replace(/\\s+/g, " ")))`);
+  const says = await evaluate(`$("#status").textContent`);
+  check("one selected node is enough where an algorithm takes any number, and as both ends in a graph that has no other", same(several, ['{"centers": ["b"]}', '{"terminals": ["b"]}']) && same(single.slice(0, 3), [
+    ['{"centers": ["a"]}', '{"centers": ["a"]}', '{"cells": [["a", ["a"]]], "unreachable": []}', ""],
+    ['{"terminals": ["a"]}', '{"terminals": ["a"]}', "[]", ""],
+    ['{"source": "a", "target": "a"}', '{"source": "a", "target": "a"}', '["a"]', ""],
+  ]), JSON.stringify([several, single]));
+  check("and where two are needed the page says that there is only one", same(single[3], [...Array(2).fill('{"source": "a", "sink": "a"}'), "", "InvalidValueError: invalid argument: source and sink must differ"]) && says === "maximum_flow_value needs two different nodes, and this graph has only one.", JSON.stringify([single[3], says]));
+  await evaluate(`act.open("loop.cgs", [..."abc"].map((id) => ({ op: "add_node", id })).concat([["a", "a"], ["a", "b"], ["b", "a"], ["b", "c"]].map(([u, v]) => ({ op: "add_edge", u, v, weight: 1 }))))`);
   // The selection stays when a version is viewed that lacks one of its nodes.
   await evaluate(`act.submit("#form-node", "add", { node: "new", attrs: "" }); act.commit()`);
   await pick("new", "a");

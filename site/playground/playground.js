@@ -1,7 +1,7 @@
 // Chronograph Playground: a versioned-graph editor running the real engine (WebAssembly).
 // Everything here talks to the engine through chronograph.js; see docs/wasm.md for the protocol.
 
-import { emptyMarks, FEATURED, graphsIn, needsAnother, nodeValues, pathEdges, template, valueName, visualize } from "./algorithms.js";
+import { emptyMarks, FEATURED, graphsIn, lacksAnother, needsAnother, nodeValues, pathEdges, template, valueName, visualize } from "./algorithms.js";
 import { ChronographError, load } from "./chronograph.js";
 import { ARROW, edgeShape, freeAngle, freePlace, loopShape } from "./drawing.js";
 import { changeOf, describeEdit, freeKey, noEdge, replay } from "./staging.js";
@@ -1532,7 +1532,8 @@ function proposeArguments(asked) {
   const { name, args, selected } = fillArguments({ selected: S.selected, asked, snapshot: viewed().snapshot });
   askAnew("algorithm");
   collectDerived(); // what the field held before may have named one
-  if (needsAnother(name, selected)) setStatus(`${name} needs two different nodes, so the page proposes the second one.`);
+  if (lacksAnother(name, args)) setStatus(`${name} needs two different nodes, and this graph has only one.`);
+  else if (needsAnother(name, selected)) setStatus(`${name} needs two different nodes, so the page proposes the second one.`);
   else if (asked && selected.length === 0) setStatus("No node is selected, so the arguments are what the page proposes.");
   else if (graphsIn(name, args).length) setStatus(`The arguments name the graph that you view now. View another one and run ${name} there to compare the two.`);
 }

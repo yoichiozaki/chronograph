@@ -5,7 +5,7 @@
 
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
-import { graphsIn, nodeValues, pathEdges, template, visualize } from "../../site/playground/algorithms.js";
+import { graphsIn, lacksAnother, nodeValues, pathEdges, template, visualize } from "../../site/playground/algorithms.js";
 import { decode, encode, float, Float64, load } from "../../site/playground/chronograph.js";
 import { APART, ARROW, edgeShape, freeAngle, freePlace, loopShape } from "../../site/playground/drawing.js";
 import { changeOf, describeEdit, freeKey, replay } from "../../site/playground/staging.js";
@@ -495,6 +495,49 @@ check("the selected nodes are the arguments, one node twice wherever the engine 
   assert.deepEqual([propose("eccentricity", ["c"]), propose("eccentricity", ["c"], true), propose("eccentricity", [], true)], [{}, { v: "c" }, {}]);
   assert.deepEqual([propose("steiner_tree", ["d", "a"]), propose("steiner_tree", ["b"])], [{ terminals: ["d", "a"] }, { terminals: ["b", "d", "c"] }]);
   cg.release(samples.map((s) => s.snapshot));
+});
+check("a graph with one node gets proposals for that node, whatever it is called", () => {
+  /** What the engine makes of every proposal for a graph with this node alone, with "?" in the place of its name. */
+  const outcomes = (id) => [false, true].flatMap((directed) => {
+    const { snapshot } = cg.create({ directed, edits: [{ op: "add_node", id }] });
+    const out = [];
+    for (const name of cg.version().algorithms) {
+      for (const [selected, optional] of [[[], false], [[], true], [[id], false], [[id], true], [[id, id], true]]) {
+        const args = template(name, { ids: [id], selected, snapshot, optional });
+        let says = "ok";
+        try {
+          const result = cg.run(snapshot, name, args);
+          if (result?.snapshot !== undefined) cg.release([result.snapshot]);
+        } catch (e) {
+          says = e.message;
+          assert.ok(!/^(NodeNotFoundError|RequestError)$/.test(e.name), `${name} ${JSON.stringify(args)}: ${e}`);
+        }
+        // Only flows and cuts need a second node, and there is none. The page says so beforehand.
+        assert.equal(/must differ|no node cut between adjacent/.test(says), lacksAnother(name, args), `${name} ${JSON.stringify(args)}: ${says}`);
+        out.push([name, selected.length, optional, says, JSON.stringify(args).replaceAll(JSON.stringify(id), "?").replace(String(snapshot), "#")]);
+      }
+    }
+    cg.release([snapshot]);
+    return out;
+  });
+  const [a, b, other] = ["a", "b", "x y"].map(outcomes);
+  assert.deepEqual([b, other], [a, a]);
+  const refused = new Set(a.filter(([, , , says]) => says.includes("must differ") || says.includes("no node cut between")).map(([name]) => name));
+  assert.deepEqual([...refused].sort(), ["edge_connectivity", "maximum_flow", "maximum_flow_value", "minimum_cut", "minimum_edge_cut", "minimum_node_cut", "multicommodity_flow", "node_connectivity"]);
+  // Where an algorithm takes any number of nodes, the one that is selected is enough, also among others.
+  const propose = (name, options) => template(name, { ids: [..."abcd"], ...options });
+  const lists = new Set();
+  for (const name of cg.version().algorithms) {
+    for (const [key, value] of Object.entries(propose(name, { selected: ["b"], optional: true }))) {
+      if (key === "communities" || !Array.isArray(value) || Array.isArray(value[0])) continue;
+      assert.deepEqual(value, ["b"], `${name} ${key}`);
+      lists.add(key);
+    }
+  }
+  assert.deepEqual([...lists].sort(), ["centers", "nodes", "sources", "start", "terminals"]);
+  assert.deepEqual([propose("voronoi_cells", { selected: ["b"] }), propose("voronoi_cells", {})], [{ centers: ["b", "d"] }, { centers: ["a", "d"] }]);
+  // An empty graph has no node to propose, so the arguments only show what they look like.
+  assert.deepEqual(["shortest_path", "maximum_flow", "voronoi_cells"].map((name) => template(name, { ids: [] })), [{ source: "a", target: "b" }, { source: "a", sink: "b" }, { centers: ["a", "b"] }]);
 });
 check("a cycle is drawn with the edge that closes it, a path without one", () => {
   const ring = [["a", "b", 1], ["b", "c", 1], ["c", "a", 1]];

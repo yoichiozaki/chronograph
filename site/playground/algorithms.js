@@ -41,13 +41,21 @@ const TWO_NODES = new Set(["maximum_flow", "maximum_flow_value", "minimum_cut", 
 /** Whether the algorithm cannot take the selected nodes as its ends, because they are one node. */
 export const needsAnother = (name, selected) => TWO_NODES.has(name) && selected.length > 1 && selected[0] === selected[1];
 
+/** Whether the arguments of `template` name one node as both ends of such an algorithm, because the graph
+ * has no other. */
+export function lacksAnother(name, args) {
+  const [a, b] = args.commodities?.[0] ?? [args.source ?? args.s, args.sink ?? args.t];
+  return TWO_NODES.has(name) && a !== undefined && a === b;
+}
+
 /** Arguments for the algorithm `name` on a graph with the nodes `ids`: all that it needs, and with
  * `optional` also those that only name nodes to begin with, to go between or to look at. They hold the
  * `selected` nodes and no other: one node twice as both ends, and as many as there are where it takes
- * any number. For what is not selected the page proposes the first and the last node. */
+ * any number. For what is not selected the page proposes the first and the last node, which are one in
+ * a graph that has no other. "a" and "b" only show where nodes would stand in an empty graph. */
 export function template(name, { ids, selected = [], snapshot, optional = false }) {
   const a = selected[0] ?? ids[0] ?? "a";
-  const other = ids.slice().reverse().find((id) => id !== a) ?? "b";
+  const other = ids.slice().reverse().find((id) => id !== a) ?? (ids.length ? a : "b");
   const b = selected.length < 2 || needsAnother(name, selected) ? other : selected[1];
   const nodes = selected.length ? [...new Set(selected)] : [a];
   const chosen = optional && selected.length > 0;
@@ -63,8 +71,8 @@ export function template(name, { ids, selected = [], snapshot, optional = false 
     case "bfs_layers": return { sources: nodes };
     case "maximum_flow": case "maximum_flow_value": case "minimum_cut": return { source: a, sink: b };
     case "multicommodity_flow": return { commodities: [[a, b]] };
-    case "voronoi_cells": return { centers: selected.length > 1 ? nodes : [a, b] };
-    case "steiner_tree": return { terminals: selected.length > 1 ? nodes : [...new Set([a, b, ids[Math.floor(ids.length / 2)] ?? a])] };
+    case "voronoi_cells": return { centers: chosen || selected.length > 1 ? nodes : [...new Set([a, b])] };
+    case "steiner_tree": return { terminals: chosen || selected.length > 1 ? nodes : [...new Set([a, b, ids[Math.floor(ids.length / 2)] ?? a])] };
     case "common_neighbors": return { u: a, v: b };
     case "k_clique_communities": case "k_truss": return { k: 3 };
     case "modularity": return { communities: [ids] };

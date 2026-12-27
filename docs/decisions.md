@@ -2679,7 +2679,10 @@ order.
        proposes nodes only where one is needed and none is selected. Whether an algorithm takes the same
        node twice is for the engine to say, and a test asks it about every one. Only flows and cuts
        refuse; for them the page proposes a second node, and says so. An algorithm that is merely chosen
-       gets the selection only if the viewed version has all of it.
+       gets the selection only if the viewed version has all of it. In a graph with one node that node is
+       both ends, and the page says that a flow or a cut lacks another one (fourth review, #660). It had
+       proposed "b" for the second end, its example for an empty graph, so in the first graph that somebody
+       makes most proposals failed unless the node was called that.
      - **A new node gets a free place where the user looks**: beside its neighbours, or else in the middle
        of the view, at a distance at which neither it nor its name covers another. The view stays unless
        the node would be outside of it. A graph that an algorithm has built has places and a view of its
