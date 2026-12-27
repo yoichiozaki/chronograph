@@ -1694,14 +1694,21 @@ fn shapes_nest_as_deep_as_the_limit_whatever_their_order() {
         Shapes::parse(&text, Format::Turtle, None)
     };
     let data = Graph::new_multi(true).commit("empty");
-    for forwards in [true, false] {
-        let deepest = chain(256, forwards).unwrap();
-        assert_eq!(deepest.shape_count(), 256);
-        let v = Validator::build(&data, &deepest).unwrap();
-        assert_eq!(v.result_count(), 255);
-        let e = chain(257, forwards).unwrap_err();
-        assert!(e.to_string().contains("more than 256 levels"), "{e}");
-    }
+    let nest = || {
+        for forwards in [true, false] {
+            let deepest = chain(256, forwards).unwrap();
+            assert_eq!(deepest.shape_count(), 256);
+            let v = Validator::build(&data, &deepest).unwrap();
+            assert_eq!(v.result_count(), 255);
+            let e = chain(257, forwards).unwrap_err();
+            assert!(e.to_string().contains("more than 256 levels"), "{e}");
+        }
+    };
+    // The main thread of a program on Windows has a stack of 1 MiB.
+    std::thread::scope(|scope| {
+        let small = std::thread::Builder::new().stack_size(1 << 20);
+        small.spawn_scoped(scope, nest).unwrap().join().unwrap();
+    });
 }
 
 #[test]

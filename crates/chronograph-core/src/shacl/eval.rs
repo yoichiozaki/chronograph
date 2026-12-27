@@ -388,6 +388,9 @@ impl<'c, 'd> Eval<'c, 'd> {
 
     /// Validates `focus` against shape `s`, appending results to `out`; with `first`, stops at
     /// the first result. Returns whether there was a result.
+    ///
+    /// Shapes nest, and so do these calls. What does not lead to other shapes is done elsewhere
+    /// ([`Eval::check`], [`fail`]), so that a level takes little of the stack.
     fn run(
         &mut self,
         s: ShapeId,
@@ -402,202 +405,8 @@ impl<'c, 'd> Eval<'c, 'd> {
         }
         let values = self.value_nodes(shape, focus);
         let start = out.len();
-        let result = |value: Option<&Arc<str>>, component: &'static str| ValidationResult {
-            focus_node: focus.clone(),
-            path: shape.path.clone(),
-            value: value.cloned(),
-            marked: None,
-            source_shape: shape.node.clone(),
-            component: Cow::Borrowed(component),
-            source_constraint: None,
-            severity: shape.severity.clone(),
-            messages: shape.messages.clone(),
-        };
-        macro_rules! emit {
-            ($r:expr) => {{
-                out.push($r);
-                if first {
-                    return true;
-                }
-            }};
-        }
         for constraint in &shape.constraints {
             match constraint {
-                Constraint::Class(class) => {
-                    for v in &values {
-                        if !self.is_instance(v, class) {
-                            emit!(result(Some(v), CLASS_COMPONENT));
-                        }
-                    }
-                }
-                Constraint::Datatype(d) => {
-                    for v in &values {
-                        let ok = literal(v).is_some_and(|l| {
-                            l.datatype == &**d
-                                && (l.language.is_some() || well_formed(&l.lexical, d))
-                        });
-                        if !ok {
-                            emit!(result(Some(v), DATATYPE_COMPONENT));
-                        }
-                    }
-                }
-                Constraint::NodeKind(bits) => {
-                    for v in &values {
-                        if kind(v) & bits == 0 {
-                            emit!(result(Some(v), NODE_KIND_COMPONENT));
-                        }
-                    }
-                }
-                Constraint::MinCount(n) => {
-                    if (values.len() as u64) < *n {
-                        emit!(result(None, MIN_COUNT_COMPONENT));
-                    }
-                }
-                Constraint::MaxCount(n) => {
-                    if (values.len() as u64) > *n {
-                        emit!(result(None, MAX_COUNT_COMPONENT));
-                    }
-                }
-                Constraint::MinExclusive(b)
-                | Constraint::MinInclusive(b)
-                | Constraint::MaxExclusive(b)
-                | Constraint::MaxInclusive(b) => {
-                    let (accept, component): (&[Ordering], _) = match constraint {
-                        Constraint::MinExclusive(_) => {
-                            (&[Ordering::Greater], MIN_EXCLUSIVE_COMPONENT)
-                        }
-                        Constraint::MinInclusive(_) => (
-                            &[Ordering::Greater, Ordering::Equal],
-                            MIN_INCLUSIVE_COMPONENT,
-                        ),
-                        Constraint::MaxExclusive(_) => (&[Ordering::Less], MAX_EXCLUSIVE_COMPONENT),
-                        _ => (&[Ordering::Less, Ordering::Equal], MAX_INCLUSIVE_COMPONENT),
-                    };
-                    for v in &values {
-                        if !compare_bound(v, b).is_some_and(|o| accept.contains(&o)) {
-                            emit!(result(Some(v), component));
-                        }
-                    }
-                }
-                Constraint::MinLength(n) | Constraint::MaxLength(n) => {
-                    let min = matches!(constraint, Constraint::MinLength(_));
-                    for v in &values {
-                        let ok = string_of(v).is_some_and(|s| {
-                            let len = s.chars().count() as u64;
-                            if min { len >= *n } else { len <= *n }
-                        });
-                        if !ok {
-                            let component = if min {
-                                MIN_LENGTH_COMPONENT
-                            } else {
-                                MAX_LENGTH_COMPONENT
-                            };
-                            emit!(result(Some(v), component));
-                        }
-                    }
-                }
-                Constraint::Pattern(re) => {
-                    for v in &values {
-                        if !string_of(v).is_some_and(|s| re.is_match(&s)) {
-                            emit!(result(Some(v), PATTERN_COMPONENT));
-                        }
-                    }
-                }
-                Constraint::LanguageIn(ranges) => {
-                    for v in &values {
-                        let ok = literal(v)
-                            .and_then(|l| l.language)
-                            .is_some_and(|tag| ranges.iter().any(|r| lang_matches(tag, r)));
-                        if !ok {
-                            emit!(result(Some(v), LANGUAGE_IN_COMPONENT));
-                        }
-                    }
-                }
-                Constraint::UniqueLang => {
-                    let mut tags: BTreeMap<&str, usize> = BTreeMap::new();
-                    for v in &values {
-                        if let Some(tag) = literal(v).and_then(|l| l.language)
-                            && !tag.is_empty()
-                        {
-                            *tags.entry(tag).or_default() += 1;
-                        }
-                    }
-                    for (_, n) in tags {
-                        if n > 1 {
-                            emit!(result(None, UNIQUE_LANG_COMPONENT));
-                        }
-                    }
-                }
-                Constraint::Equals(p) | Constraint::Disjoint(p) => {
-                    let others = self.data.objects(focus, p, &mut self.work);
-                    if let Constraint::Equals(_) = constraint {
-                        for v in &values {
-                            if others.binary_search(v).is_err() {
-                                emit!(result(Some(v), EQUALS_COMPONENT));
-                            }
-                        }
-                        for o in &others {
-                            if values.binary_search(o).is_err() {
-                                emit!(result(Some(o), EQUALS_COMPONENT));
-                            }
-                        }
-                    } else {
-                        for v in &values {
-                            if others.binary_search(v).is_ok() {
-                                emit!(result(Some(v), DISJOINT_COMPONENT));
-                            }
-                        }
-                    }
-                }
-                Constraint::LessThan(p) | Constraint::LessThanOrEquals(p) => {
-                    let (accept, component): (&[Ordering], _) = match constraint {
-                        Constraint::LessThan(_) => (&[Ordering::Less], LESS_THAN_COMPONENT),
-                        _ => (
-                            &[Ordering::Less, Ordering::Equal],
-                            LESS_THAN_OR_EQUALS_COMPONENT,
-                        ),
-                    };
-                    let others = self.data.objects(focus, p, &mut self.work);
-                    for v in &values {
-                        for o in &others {
-                            if !compare_nodes(v, o).is_some_and(|ord| accept.contains(&ord)) {
-                                emit!(result(Some(v), component));
-                            }
-                        }
-                    }
-                }
-                Constraint::Not(t) => {
-                    for v in &values {
-                        if self.conforms(*t, v) {
-                            emit!(result(Some(v), NOT_COMPONENT));
-                        }
-                    }
-                }
-                Constraint::And(ts) | Constraint::Or(ts) | Constraint::Xone(ts) => {
-                    for v in &values {
-                        let mut n = 0;
-                        for t in ts {
-                            if self.conforms(*t, v) {
-                                n += 1;
-                            }
-                        }
-                        let (ok, component) = match constraint {
-                            Constraint::And(_) => (n == ts.len(), AND_COMPONENT),
-                            Constraint::Or(_) => (n > 0, OR_COMPONENT),
-                            _ => (n == 1, XONE_COMPONENT),
-                        };
-                        if !ok {
-                            emit!(result(Some(v), component));
-                        }
-                    }
-                }
-                Constraint::Node(t) => {
-                    for v in &values {
-                        if !self.conforms(*t, v) {
-                            emit!(result(Some(v), NODE_COMPONENT));
-                        }
-                    }
-                }
                 Constraint::Property(t) => {
                     let recursive = c.shapes[*t as usize].cycle.is_some();
                     for v in &values {
@@ -612,6 +421,20 @@ impl<'c, 'd> Eval<'c, 'd> {
                         };
                         if failed && first {
                             return true;
+                        }
+                    }
+                }
+                Constraint::Not(_)
+                | Constraint::And(_)
+                | Constraint::Or(_)
+                | Constraint::Xone(_)
+                | Constraint::Node(_) => {
+                    for v in &values {
+                        if let Some(component) = self.fails(constraint, v) {
+                            fail(shape, focus, Some(v), component, out);
+                            if first {
+                                return true;
+                            }
                         }
                     }
                 }
@@ -638,42 +461,259 @@ impl<'c, 'd> Eval<'c, 'd> {
                         _ => (n <= *count, QUALIFIED_MAX_COUNT_COMPONENT),
                     };
                     if !ok {
-                        emit!(result(None, component));
+                        fail(shape, focus, None, component, out);
                     }
                 }
-                Constraint::Closed(allowed) => {
-                    for v in &values {
-                        for (p, o) in self.data.out_triples(v, &mut self.work) {
-                            if !allowed.contains(&p) {
-                                let mut r = result(Some(&o), CLOSED_COMPONENT);
-                                r.path = Some(Arc::new(Path::Predicate(p)));
-                                emit!(r);
-                            }
-                        }
-                    }
-                }
-                Constraint::HasValue(t) => {
-                    if !(values.contains(t) && self.shared.has_term(t)) {
-                        emit!(result(None, HAS_VALUE_COMPONENT));
-                    }
-                }
-                Constraint::In(list) => {
-                    for v in &values {
-                        if !(list.contains(v) && self.shared.has_term(v)) {
-                            emit!(result(Some(v), IN_COMPONENT));
-                        }
-                    }
-                }
-                Constraint::Sparql(c) => {
-                    out.extend(self.query(c, shape, focus, &values, first));
-                    if first && out.len() > start {
-                        return true;
-                    }
-                }
+                _ => self.check(constraint, shape, focus, &values, out, first),
+            }
+            if first && out.len() > start {
+                return true;
             }
         }
         out.len() > start
     }
+
+    /// The component that `v` fails if `constraint` combines other shapes and `v` does not conform.
+    fn fails(&mut self, constraint: &Constraint, v: &Arc<str>) -> Option<&'static str> {
+        let (ok, component) = match constraint {
+            Constraint::Not(t) => (!self.conforms(*t, v), NOT_COMPONENT),
+            Constraint::Node(t) => (self.conforms(*t, v), NODE_COMPONENT),
+            Constraint::And(ts) | Constraint::Or(ts) | Constraint::Xone(ts) => {
+                let mut n = 0;
+                for t in ts {
+                    n += usize::from(self.conforms(*t, v));
+                }
+                match constraint {
+                    Constraint::And(_) => (n == ts.len(), AND_COMPONENT),
+                    Constraint::Or(_) => (n > 0, OR_COMPONENT),
+                    _ => (n == 1, XONE_COMPONENT),
+                }
+            }
+            _ => unreachable!("`run` asks for those above"),
+        };
+        (!ok).then_some(component)
+    }
+
+    /// The part of [`Eval::run`] for a constraint that refers to no other shape.
+    #[inline(never)]
+    fn check(
+        &mut self,
+        constraint: &Constraint,
+        shape: &Shape,
+        focus: &Arc<str>,
+        values: &[Arc<str>],
+        out: &mut Vec<ValidationResult>,
+        first: bool,
+    ) {
+        macro_rules! emit {
+            ($value:expr, $component:expr) => {{
+                fail(shape, focus, $value, $component, out);
+                if first {
+                    return;
+                }
+            }};
+        }
+        match constraint {
+            Constraint::Class(class) => {
+                for v in values {
+                    if !self.is_instance(v, class) {
+                        emit!(Some(v), CLASS_COMPONENT);
+                    }
+                }
+            }
+            Constraint::Datatype(d) => {
+                for v in values {
+                    let ok = literal(v).is_some_and(|l| {
+                        l.datatype == &**d && (l.language.is_some() || well_formed(&l.lexical, d))
+                    });
+                    if !ok {
+                        emit!(Some(v), DATATYPE_COMPONENT);
+                    }
+                }
+            }
+            Constraint::NodeKind(bits) => {
+                for v in values {
+                    if kind(v) & bits == 0 {
+                        emit!(Some(v), NODE_KIND_COMPONENT);
+                    }
+                }
+            }
+            Constraint::MinCount(n) => {
+                if (values.len() as u64) < *n {
+                    emit!(None, MIN_COUNT_COMPONENT);
+                }
+            }
+            Constraint::MaxCount(n) => {
+                if (values.len() as u64) > *n {
+                    emit!(None, MAX_COUNT_COMPONENT);
+                }
+            }
+            Constraint::MinExclusive(b)
+            | Constraint::MinInclusive(b)
+            | Constraint::MaxExclusive(b)
+            | Constraint::MaxInclusive(b) => {
+                let (accept, component): (&[Ordering], _) = match constraint {
+                    Constraint::MinExclusive(_) => (&[Ordering::Greater], MIN_EXCLUSIVE_COMPONENT),
+                    Constraint::MinInclusive(_) => (
+                        &[Ordering::Greater, Ordering::Equal],
+                        MIN_INCLUSIVE_COMPONENT,
+                    ),
+                    Constraint::MaxExclusive(_) => (&[Ordering::Less], MAX_EXCLUSIVE_COMPONENT),
+                    _ => (&[Ordering::Less, Ordering::Equal], MAX_INCLUSIVE_COMPONENT),
+                };
+                for v in values {
+                    if !compare_bound(v, b).is_some_and(|o| accept.contains(&o)) {
+                        emit!(Some(v), component);
+                    }
+                }
+            }
+            Constraint::MinLength(n) | Constraint::MaxLength(n) => {
+                let min = matches!(constraint, Constraint::MinLength(_));
+                for v in values {
+                    let ok = string_of(v).is_some_and(|s| {
+                        let len = s.chars().count() as u64;
+                        if min { len >= *n } else { len <= *n }
+                    });
+                    if !ok {
+                        let component = if min {
+                            MIN_LENGTH_COMPONENT
+                        } else {
+                            MAX_LENGTH_COMPONENT
+                        };
+                        emit!(Some(v), component);
+                    }
+                }
+            }
+            Constraint::Pattern(re) => {
+                for v in values {
+                    if !string_of(v).is_some_and(|s| re.is_match(&s)) {
+                        emit!(Some(v), PATTERN_COMPONENT);
+                    }
+                }
+            }
+            Constraint::LanguageIn(ranges) => {
+                for v in values {
+                    let ok = literal(v)
+                        .and_then(|l| l.language)
+                        .is_some_and(|tag| ranges.iter().any(|r| lang_matches(tag, r)));
+                    if !ok {
+                        emit!(Some(v), LANGUAGE_IN_COMPONENT);
+                    }
+                }
+            }
+            Constraint::UniqueLang => {
+                let mut tags: BTreeMap<&str, usize> = BTreeMap::new();
+                for v in values {
+                    if let Some(tag) = literal(v).and_then(|l| l.language)
+                        && !tag.is_empty()
+                    {
+                        *tags.entry(tag).or_default() += 1;
+                    }
+                }
+                for (_, n) in tags {
+                    if n > 1 {
+                        emit!(None, UNIQUE_LANG_COMPONENT);
+                    }
+                }
+            }
+            Constraint::Equals(p) | Constraint::Disjoint(p) => {
+                let others = self.data.objects(focus, p, &mut self.work);
+                if let Constraint::Equals(_) = constraint {
+                    for v in values {
+                        if others.binary_search(v).is_err() {
+                            emit!(Some(v), EQUALS_COMPONENT);
+                        }
+                    }
+                    for o in &others {
+                        if values.binary_search(o).is_err() {
+                            emit!(Some(o), EQUALS_COMPONENT);
+                        }
+                    }
+                } else {
+                    for v in values {
+                        if others.binary_search(v).is_ok() {
+                            emit!(Some(v), DISJOINT_COMPONENT);
+                        }
+                    }
+                }
+            }
+            Constraint::LessThan(p) | Constraint::LessThanOrEquals(p) => {
+                let (accept, component): (&[Ordering], _) = match constraint {
+                    Constraint::LessThan(_) => (&[Ordering::Less], LESS_THAN_COMPONENT),
+                    _ => (
+                        &[Ordering::Less, Ordering::Equal],
+                        LESS_THAN_OR_EQUALS_COMPONENT,
+                    ),
+                };
+                let others = self.data.objects(focus, p, &mut self.work);
+                for v in values {
+                    for o in &others {
+                        if !compare_nodes(v, o).is_some_and(|ord| accept.contains(&ord)) {
+                            emit!(Some(v), component);
+                        }
+                    }
+                }
+            }
+            Constraint::Closed(allowed) => {
+                for v in values {
+                    for (p, o) in self.data.out_triples(v, &mut self.work) {
+                        if !allowed.contains(&p) {
+                            fail(shape, focus, Some(&o), CLOSED_COMPONENT, out);
+                            if let Some(r) = out.last_mut() {
+                                r.path = Some(Arc::new(Path::Predicate(p)));
+                            }
+                            if first {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+            Constraint::HasValue(t) => {
+                if !(values.contains(t) && self.shared.has_term(t)) {
+                    emit!(None, HAS_VALUE_COMPONENT);
+                }
+            }
+            Constraint::In(list) => {
+                for v in values {
+                    if !(list.contains(v) && self.shared.has_term(v)) {
+                        emit!(Some(v), IN_COMPONENT);
+                    }
+                }
+            }
+            Constraint::Sparql(c) => out.extend(self.query(c, shape, focus, values, first)),
+            Constraint::Not(_)
+            | Constraint::And(_)
+            | Constraint::Or(_)
+            | Constraint::Xone(_)
+            | Constraint::Node(_)
+            | Constraint::Property(_)
+            | Constraint::QualifiedMin { .. }
+            | Constraint::QualifiedMax { .. } => unreachable!("`run` follows these"),
+        }
+    }
+}
+
+/// Adds the result that `focus`, or its value node `value`, fails `component` of `shape`.
+#[inline(never)]
+fn fail(
+    shape: &Shape,
+    focus: &Arc<str>,
+    value: Option<&Arc<str>>,
+    component: &'static str,
+    out: &mut Vec<ValidationResult>,
+) {
+    out.push(ValidationResult {
+        focus_node: focus.clone(),
+        path: shape.path.clone(),
+        value: value.cloned(),
+        marked: None,
+        source_shape: shape.node.clone(),
+        component: Cow::Borrowed(component),
+        source_constraint: None,
+        severity: shape.severity.clone(),
+        messages: shape.messages.clone(),
+    });
 }
 
 #[cfg(test)]
