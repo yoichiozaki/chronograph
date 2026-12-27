@@ -17,7 +17,6 @@ import os
 import random
 import re
 import struct
-import sys
 import types
 import unittest
 from collections.abc import Iterable, Iterator, Sequence
@@ -25,6 +24,7 @@ from typing import Any, NamedTuple
 from unittest import mock
 
 import chronograph as cg
+from _modules import replaced_modules
 from chronograph import _arrow, _interop, _native
 
 try:
@@ -1287,7 +1287,7 @@ class WithoutPyArrow(unittest.TestCase):
 
         s = cg.from_edges([("a", "b")])
         workspace: Any = s.branch()
-        with mock.patch.dict(sys.modules, {"pyarrow": None}):  # importing it fails
+        with replaced_modules({"pyarrow": None}):  # importing it fails
             with self.assertRaisesRegex(ImportError, r"^from_arrow requires pyarrow \(pip install pyarrow\)$"):
                 cg.from_arrow(Table())
             with self.assertRaisesRegex(ImportError, r"^to_arrow requires pyarrow \(pip install pyarrow\)$"):
@@ -1305,7 +1305,7 @@ class WithoutPyArrow(unittest.TestCase):
                 cg.from_arrow(Table(), key="line")
             with self.assertRaisesRegex(TypeError, "^snapshot must be a Snapshot, not Graph"):
                 cg.to_arrow(workspace)
-        old = mock.patch.dict(sys.modules, {"pyarrow": mock.Mock(__version__="17.0.0")})
+        old = replaced_modules({"pyarrow": mock.Mock(__version__="17.0.0")})
         with old, self.assertRaisesRegex(ImportError, "^to_arrow requires pyarrow 18 or newer, not 17.0.0$"):
             cg.to_arrow(s)
 

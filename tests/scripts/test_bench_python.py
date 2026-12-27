@@ -17,7 +17,9 @@ from typing import Any, ClassVar
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+sys.path.append(str(Path(__file__).resolve().parents[1] / "python"))
 import bench_python
+from _modules import replaced_modules
 
 SPEED = {"B": 1000, "C": 100, "D": 100_000}
 
@@ -341,13 +343,13 @@ LIFETIME_PLAN: dict[str, Any] = {
 class ResultLifetime(unittest.TestCase):
     def run_method(self, method: str, verify_limit: int) -> dict[str, Any]:
         Live.reset()
-        with mock.patch.dict(sys.modules, {"chronograph": FAKE_CHRONOGRAPH, "networkx": FAKE_NETWORKX}):
+        with replaced_modules({"chronograph": FAKE_CHRONOGRAPH, "networkx": FAKE_NETWORKX}):
             if method == "D":
                 return bench_python.run_networkx(LIFETIME_PLAN, None, verify_limit)
             return bench_python.run_chronograph(LIFETIME_PLAN, method, None, "conservative", verify_limit)
 
     def verify(self, result: dict[str, Any], verify_limit: int) -> int:
-        with mock.patch.dict(sys.modules, {"networkx": FAKE_NETWORKX}):
+        with replaced_modules({"networkx": FAKE_NETWORKX}):
             return bench_python.verify_against_networkx(LIFETIME_PLAN, result, None, verify_limit)
 
     def test_each_result_is_released_in_its_scenario(self) -> None:
