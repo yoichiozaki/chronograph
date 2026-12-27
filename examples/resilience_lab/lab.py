@@ -76,8 +76,9 @@ class Params:
     simulated years the replays pick theirs from, and ``replay_per_kind`` the number of events of
     each hazard replayed with their goods besides the ``top_events`` worst ones. ``budget`` is in
     billion yen; without one (0) nothing is built. ``density`` is a positive finite number, the
-    others are integers: those in :data:`POSITIVE` at least 1, those in :data:`NON_NEGATIVE` at
-    least 0 (``ValueError``)."""
+    others are integers: ``seed`` any, those in :data:`POSITIVE` at least 1, those in
+    :data:`NON_NEGATIVE` at least 0. Everything else, a ``bool`` included, is a ``ValueError``: the
+    command line takes the parameters of every report."""
 
     seed: int = 7
     density: float = 1.0
@@ -93,11 +94,11 @@ class Params:
     replay_per_kind: int = 15
 
     def __post_init__(self) -> None:
-        for least, names in ((1, POSITIVE), (0, NON_NEGATIVE)):
+        for least, names in ((-math.inf, ("seed",)), (1, POSITIVE), (0, NON_NEGATIVE)):
             for name in names:
                 value = getattr(self, name)
-                if not isinstance(value, int):
-                    raise ValueError(f"{name} must be an integer, got {value}")
+                if not isinstance(value, int) or isinstance(value, bool):
+                    raise ValueError(f"{name} must be an integer, got {value!r}")
                 if value < least:
                     raise ValueError(f"{name} must be at least {least}, got {value}")
         check_density(self.density)

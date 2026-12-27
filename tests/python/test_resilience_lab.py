@@ -176,10 +176,16 @@ class ResilienceLab(unittest.TestCase):
                 lab.Params(density=float(bad))
             with self.assertRaisesRegex(ValueError, "^density must be a positive finite number"):
                 network.generate(density=float(bad))
-        for name in ("budget", "events"):
-            wrong: dict[str, Any] = {name: math.nan}
-            with self.assertRaisesRegex(ValueError, f"^{name} must be an integer"):
-                lab.Params(**wrong)
+        # What is no number of the right kind makes no report, for the command line could not make it again.
+        for f in dataclasses.fields(lab.Params):
+            kind = "a positive finite number" if f.name == "density" else "an integer"
+            for value in (True, None, "7", math.nan, 10**400 if f.name == "density" else 0.5):
+                wrong: dict[str, Any] = {f.name: value}
+                with (
+                    self.subTest(wrong=repr(wrong)[:40]),
+                    self.assertRaisesRegex(ValueError, f"^{f.name} must be {kind}, got "),
+                ):
+                    lab.Params(**wrong)
         # The script of the site build has an option of its own.
         site = runpy.run_path(str(Path(lab.__file__).parents[2] / "scripts" / "resilience_data.py"))
         err = io.StringIO()
@@ -215,18 +221,27 @@ class ResilienceLab(unittest.TestCase):
         # The page gives the options with which a report is made again.
         from resilience_lab.__main__ import main
 
-        params = lab.Params(2**53 + 1, 0.03, 3, 2, 5, 1, 7, 4, 1, 0, 6, 2)
-        given = [getattr(params, f.name) for f in dataclasses.fields(params)]
-        self.assertFalse(any(x == f.default for x, f in zip(given, dataclasses.fields(params), strict=True)))
-        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
-            out = Path(tmp) / "report.json"
-            options = [f"--{name.replace('_', '-')}={x}" for name, x in dataclasses.asdict(params).items()]
-            self.assertEqual(main([*options, "--out", str(out)]), 0)
-            report = json.loads(out.read_text(encoding="utf-8"))
-        self.assertEqual(lab.Params(**report["meta"]["params"]), params)
-        self.assertEqual(comparable(report), comparable(lab.run(params)))
+        given = lab.Params(2**53 + 1, 0.03, 3, 2, 5, 1, 7, 4, 1, 0, 6, 2)
+        for f in dataclasses.fields(given):
+            self.assertNotEqual(getattr(given, f.name), f.default)
+        least = lab.Params(-3, 0.03, 1, 1, 1, 0, 0, 1, 0, 0, 1, 0)
+        reports = []
+        for params in (given, least, dataclasses.replace(least, seed=-(2**70))):
+            # As the page writes them, from the JSON of the report.
+            words = json.loads(json.dumps(dataclasses.asdict(params))).items()
+            options = [word for name, x in words for word in (f"--{name.replace('_', '-')}", str(x))]
+            with (
+                self.subTest(options=options),
+                tempfile.TemporaryDirectory() as tmp,
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                out = Path(tmp) / "report.json"
+                self.assertEqual(main([*options, "--out", str(out)]), 0)
+                reports.append(json.loads(out.read_text(encoding="utf-8")))
+                self.assertEqual(lab.Params(**reports[-1]["meta"]["params"]), params)
+                self.assertEqual(comparable(reports[-1]), comparable(lab.run(params)))
         # Parts of a budget that is this small are the same, or none.
-        self.assertEqual([row["budget"] for row in report["plan"]["exact"]], [2, 4, 5, 7])
+        self.assertEqual([row["budget"] for row in reports[0]["plan"]["exact"]], [2, 4, 5, 7])
 
     def test_a_search_that_does_not_end_reports_bounds(self) -> None:
         # The same plans without a search, with one that stops and with one that ends. What the first two

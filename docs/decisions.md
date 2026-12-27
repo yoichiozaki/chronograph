@@ -1790,6 +1790,11 @@ order.
       two simulated years they share a bar, and the names were written over each other. The chart grows by
       a line for each further name, so all bars keep their scale. Rejected: one label for the bar (as wide
       as three names, and the first bar stands at the edge of the chart).
+    - **What `Params` takes, the command line takes (#657).** The page gives the command that makes its
+      report again. From Python, a seed of 0.5 or a count of `True` made a report whose command was
+      refused. Such values are a `ValueError` now, before anything runs, and so are wrong types, which
+      ended in a traceback later. Rejected: turning them into integers (0.5 is no seed, and a report states
+      what was asked for); a command line that takes more (the seed goes into integer arithmetic).
 92. **A call can be stopped anywhere, and nothing shows that it was (0.5, #411).** Ctrl+C had to wait for
     the end of a native call, and a server had no way to give one up. Hundreds of functions, most of which
     cannot fail, would have needed a parameter and an error path for it.

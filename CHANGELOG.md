@@ -702,7 +702,8 @@ Versioned knowledge graphs, live queries and exact optimization
   of a lane no longer drop the focus (#418), and rows of tables that only a click could choose have a
   link or a button. A negative `--budget` and a `--density` that is not a
   positive finite number are usage errors, and `Params` refuses them too; they made reports of plans
-  that nobody could build, or tracebacks (#393). The *Plan* view calls a portfolio the best one only
+  that nobody could build, or tracebacks (#393). `Params` also refuses what is no number of the right kind,
+  such as a seed of 0.5 or `True`, whose report the command line could not make again (#657). The *Plan* view calls a portfolio the best one only
   where the search has proved it; after a search that stopped, or without one (`--exact-limit 0`), it
   gives a bound (#490). It says for which share of the hazards a sample stands that leaves strata out
   (`--plan-floor 0`), where it promised all of them (#509). Its tables scroll in frames of their own on a

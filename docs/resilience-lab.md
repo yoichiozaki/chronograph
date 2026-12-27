@@ -497,8 +497,9 @@ branch-and-bound search may evaluate per budget; 0 skips it, and a search that h
 upper bound of the greedy gap instead of a proof), `--replay-years` (simulated years from which the shown
 ones are picked) and `--replay-per-kind` (events of each hazard replayed with their goods, besides those;
 events without a loss are not among them). A value out of range is a usage error that names the option,
-and nothing is run or written; `Params` refuses the same values with a `ValueError`. The *Engine* view of
-the page gives the command with all of them. The report is a JSON document with the sections `meta`,
+and nothing is run or written. `Params` refuses the same values with a `ValueError`, and what is no number
+of the right kind, such as a seed of 0.5 or `True`: the *Engine* view of the page gives the command with all
+of them, and that must make the report again. The report is a JSON document with the sections `meta`,
 `geo`, `network`, `quarters`, `risk`, `events` (one compact row per event, plus index statistics and the
 recovery of the worst events), `annual`, `plan`, `families` (the product families of the reference
 events), `replay` (the states of the replayed years and events with their goods, and the course of every
