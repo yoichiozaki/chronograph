@@ -64,13 +64,15 @@ TRIPLES_OUT = {
 
 @dataclass
 class Case:
-    """A task: how many rows or triples it converts, the ways to do it by name, and what of their
-    results must be equal: how many rows or triples these have, and their content."""
+    """A task: how many rows or triples it converts, the ways to do it by name, what of their
+    results must be equal (how many rows or triples these have, and their content), and how many of the
+    triples have a blank node."""
 
     name: str
     size: int
     ways: dict[str, Callable[[], Any]]
     result: Callable[[Any], tuple[int, object]]
+    blank: int | None = None
 
 
 def edge_table(edges: int) -> Any:
@@ -156,7 +158,9 @@ def edge_cases(edges: int, chosen: Set[str]) -> Iterator[Case]:
 
 
 def triple_graph(triples: int) -> Any:
-    """An rdflib ``Graph`` of random triples, a tenth of them with a blank node that has a number."""
+    """An rdflib ``Graph`` of random triples. A tenth of the steps make a new blank node and two triples with it, its
+    number and a link from a person; the others make one triple without any. So about two triples in eleven have a
+    blank node."""
     import rdflib
 
     rng = random.Random(444)
@@ -185,6 +189,7 @@ def rdf_cases(triples: int, chosen: Set[str]) -> Iterator[Case]:
     from chronograph import rdf
 
     graph = triple_graph(triples)
+    blank = sum(any(isinstance(term, rdflib.BNode) for term in triple) for triple in graph)
 
     def read(graph: Any) -> Any:
         return rdf.parse(graph.serialize(format="nt"), "nt")
@@ -194,16 +199,15 @@ def rdf_cases(triples: int, chosen: Set[str]) -> Iterator[Case]:
             FROM_RDFLIB: lambda: rdf.from_rdflib(graph),
             FROM_TEXT: lambda: read(graph),
         }
-        yield Case(
-            "triples in", len(graph), picked(ways, chosen), lambda s: (s.parallel_edge_count, s.content_digest())
-        )
+        chosen_ways = picked(ways, chosen)
+        yield Case("triples in", len(graph), chosen_ways, lambda s: (s.parallel_edge_count, s.content_digest()), blank)
     if chosen & TRIPLES_OUT:
         snapshot = read(graph)
         ways = {
             TO_RDFLIB: lambda: rdf.to_rdflib(snapshot),
             TO_TEXT: lambda: rdflib.Graph().parse(data=rdf.serialize(snapshot, "nt"), format="nt"),
         }
-        yield Case("triples out", len(graph), picked(ways, chosen), lambda g: (len(g), read(g).content_digest()))
+        yield Case("triples out", len(graph), picked(ways, chosen), lambda g: (len(g), read(g).content_digest()), blank)
 
 
 def timed(way: Callable[[], Any]) -> int:
@@ -268,9 +272,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     chosen = {way for way in ways if args.only is None or args.only in way}
     if not chosen:
         parser.error(f"--only {args.only}: no way has this in its name")
-    results, sizes = {}, {}
+    results, sizes, blank = {}, {}, {}
     for case in itertools.chain(edge_cases(args.edges, chosen), rdf_cases(args.triples, chosen)):
         results[case.name], sizes[case.name] = measure(case, args.reps), case.size
+        if case.blank is not None:
+            blank[case.name] = case.blank
         print(summary({case.name: results[case.name]}).split("\n", 2)[2], end="", flush=True)
     if not results:
         parser.error(f"--only {args.only}: nothing of the chosen sizes is done that way")
@@ -279,6 +285,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     machine = {"platform": platform.platform(), "processor": platform.processor(), "logical_processors": os.cpu_count()}
     document = {
         "sizes": sizes,
+        "triples_with_blank_nodes": blank,
         "reps": args.reps,
         "python": sys.version,
         "versions": versions,

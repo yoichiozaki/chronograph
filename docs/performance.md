@@ -3514,7 +3514,8 @@ between 100,000 nodes in a PyArrow table with `source`, `target` and `weight`, o
 once with three more columns (one of three strings, an integer and a float), which become
 attributes. *The rows of the table* are tuples of what `to_pylist()` gives for each column, made
 within the measured time; *a list of tuples* exists before. The triples are an rdflib `Graph` of
-200,000 random ones, a tenth of them with blank nodes. Before anything is timed, all ways of a task
+200,000 random ones. 35,922 of them (18%) have a blank node: there are 17,961, each with its number and a
+link from another node, that is with two triples. Before anything is timed, all ways of a task
 must give the same content digest or equal Arrow tables, with the same names, types and order of the
 columns. Medians and ranges of 5 repetitions in
 changing order, in one process on the performance cores, with the garbage collector off inside the

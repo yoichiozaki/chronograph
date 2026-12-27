@@ -8,6 +8,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -91,6 +92,24 @@ class InteropBenchmark(unittest.TestCase):
                 expected = {name: {rows} for name in ("from_arrow", "from_edges", "to_arrow")}
                 self.assertEqual(sizes, {**expected, "from_rdflib": {triples}, "to_rdflib": {triples}})
                 self.assertEqual(set(report["versions"]), {"chronograph-vg", "pyarrow", "rdflib"})
+
+    def test_the_report_counts_the_triples_with_blank_nodes(self) -> None:
+        script = benchmark()
+        made: list[Any] = []
+
+        def noted(triples: int, make: Callable[[int], Any] = script.triple_graph) -> Any:
+            made.append(make(triples))
+            return made[-1]
+
+        with mock.patch.object(script, "triple_graph", noted):
+            report = self.report("--edges", "1", "--triples", "2000")
+        # In N-Triples, which has a line per triple, a blank node is all that begins with "_:".
+        lines = [line for line in made[0].serialize(format="nt").splitlines() if re.search(r"(^| )_:", line)]
+        nodes = {name for line in lines for name in re.findall(r"_:\w+", line)}
+        self.assertEqual(len(lines), 2 * len(nodes))
+        self.assertEqual(report["triples_with_blank_nodes"], dict.fromkeys(["triples in", "triples out"], len(lines)))
+        # Two of eleven, not a tenth, as the guide said.
+        self.assertAlmostEqual(len(lines) / 2000, 2 / 11, delta=0.03)
 
     def test_tables_that_are_called_equal_are_equal(self) -> None:
         import pyarrow as pa
