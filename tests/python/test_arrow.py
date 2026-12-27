@@ -1233,8 +1233,92 @@ class Pandas(unittest.TestCase):
                     self.assertEqual(s.edges(data=True), [("s", "t", 1, attrs)])
                     self.assertEqual(s.node_attrs("n"), attrs)
 
+    def test_every_kind_of_column_and_index_keeps_its_values(self) -> None:
+        import pandas as pd
+
+        def dtypes(names: str, *types: Any) -> list[Any]:
+            return [*names.split(), *(pd.ArrowDtype(type_) for type_ in types), object, "category"]
+
+        big = 2**53 + 1  # no float is equal to it, and pandas makes floats of integers in many places
+        kinds: list[tuple[list[Any], list[Any]]] = [
+            ([1, -128, 127], dtypes("int8 int16 int32 int64 Int8 Int16 Int32 Int64", pa.int8())),
+            ([1, 0, 255], dtypes("uint8 uint16 uint32 uint64 UInt8 UInt16 UInt32 UInt64", pa.uint8())),
+            ([big, -big, 2**63 - 1], dtypes("int64 Int64", pa.int64())),
+            ([big, 0, 2**63 - 1], dtypes("uint64 UInt64", pa.uint64())),
+            ([0.5, -0.0, math.inf], dtypes("float32 float64 Float32 Float64", pa.float32(), pa.float64())),
+            ([True, False, True], dtypes("bool boolean", pa.bool_())),
+            (["x", "", "é"], [None, *dtypes("string", pa.string(), pa.large_string())]),
+        ]
+        no_edges = pd.DataFrame({"source": [], "target": []}, dtype=object)
+        ids, other = ["a", "b", "c"], ["p", "q", "r"]
+        read = 0
+        for values, types_ in kinds:
+            for dtype, gap in itertools.product(types_, (None, 0, 2)):
+                cells = [None if i == gap else value for i, value in enumerate(values)]
+                frames = {
+                    "codes": pd.DataFrame(
+                        {"id": ids},
+                        index=pd.MultiIndex(
+                            levels=[pd.Index(values[:2], dtype=dtype), other],
+                            codes=[[-1 if i == gap else i % 2 for i in range(3)], [2, 1, 0]],
+                            names=["x", None],
+                        ),
+                    )
+                }
+                # Other than its labels, a column and an index of these types cannot lack an entry.
+                if gap is None or not re.fullmatch("u?int[0-9]+|bool", str(dtype)):
+                    column = pd.Series(cells, dtype=dtype)
+                    frames["column"] = pd.DataFrame({"id": ids, "x": column})
+                    frames["index"] = pd.DataFrame({"id": ids}, index=pd.Index(column, name="x"))
+                    levels = pd.MultiIndex.from_arrays([other, column], names=[None, "x"])
+                    frames["level"] = pd.DataFrame({"id": ids}, index=levels)
+                for form, frame in frames.items():
+                    held = [cells[i] if form != "codes" or i == gap else values[i % 2] for i in range(3)]
+                    with self.subTest(form=form, dtype=str(dtype), cells=cells):
+                        s = cg.from_arrow(no_edges, frame)
+                        self.assertEqual(typed([attrs.get("x") for _, attrs in s.nodes(data=True)]), typed(held))
+                        read += 1
+        self.assertGreater(read, 500)
+        # A column of objects has one type, too, for which an int becomes the equal float.
+        frame = pd.DataFrame({"id": ids, "x": pd.Series([1, 0.5, None], dtype=object)})
+        self.assertEqual(typed(cg.from_arrow(no_edges, frame).node_attrs("a")), typed({"x": 1.0}))
+        for mixed in ([big, 0.5, None], [True, 1, None], ["1", 1, None]):
+            with (
+                self.subTest(mixed=mixed),
+                self.assertRaisesRegex(TypeError, "^the nodes cannot be read as an Arrow table: "),
+            ):
+                cg.from_arrow(no_edges, frame.assign(x=pd.Series(mixed, dtype=object)))
+
+    def test_levels_and_the_labels_that_rows_lack(self) -> None:
+        import pandas as pd
+
+        ends = {"source": ["a", "b", "c"], "target": ["b", "c", "d"]}
+        weights = pd.Index([2**64 - 1, 2**63 + 1], dtype="uint64")
+        for codes, expected in (([1, -1, 0], [2**63 + 1, 7, 2**64 - 1]), ([-1] * 3, [7] * 3)):
+            levels = pd.MultiIndex(levels=[weights, ["x"]], codes=[codes, [0] * 3], names=["weight", None])
+            s = cg.from_arrow(pd.DataFrame(ends, index=levels), default_weight=7)
+            self.assertEqual([w for _, _, w in s.edges()], expected)
+        levels = pd.MultiIndex.from_arrays([pd.Categorical(ends["source"]), ends["target"]], names=["source", "target"])
+        frame = pd.DataFrame({"x": [1, 2, 3]}, index=levels)
+        edges: list[Any] = [("a", "b", 1, {"x": 1}), ("b", "c", 1, {"x": 2}), ("c", "d", 1, {"x": 3})]
+        self.assertEqual(cg.from_arrow(frame).edges(data=True), edges)
+        # A part of a frame has the levels of the whole, whose labels need not all have an Arrow type.
+        levels = pd.MultiIndex.from_arrays([["p", 1, "q"], [4, 5, 6]], names=["mixed", "n"])
+        frame = pd.DataFrame(ends, index=levels)
+        with self.assertRaisesRegex(TypeError, "^the edges cannot be read as an Arrow table: "):
+            cg.from_arrow(frame)
+        edges = [("a", "b", 1, {"mixed": "p", "n": 4}), ("c", "d", 1, {"mixed": "q", "n": 6})]
+        self.assertEqual(cg.from_arrow(frame.iloc[[0, 2]]).edges(data=True), edges)
+        self.assertEqual(cg.from_arrow(frame.iloc[:0]).edge_count, 0)
+
     def test_random_indexes(self) -> None:
         import pandas as pd
+
+        def entries(rng: random.Random, name: Any, rows: int) -> list[Any]:
+            """The entries of a level. What one without a name holds does not matter."""
+            if name is None:
+                return rng.choices([1, "x", None, 0.5], k=rows)
+            return rng.choices(rng.choice([range(9), ["x", "y", None], [2**53 + 1, 3, None]]), k=rows)
 
         names = [None, None, "row", "x", "__index_level_0__", "__index_level_1__", 0, 1, 2, ("a", "b")]
         read = refused = 0
@@ -1243,20 +1327,12 @@ class Pandas(unittest.TestCase):
             rows, labels = rng.randrange(4), rng.sample(names, rng.choice([1, 1, 2, 3]))
             columns: dict[Any, list[Any]] = {"id": [f"n{i}" for i in range(rows)]}
             columns.update((name, [7] * rows) for name in rng.sample(["x", "y", "row"], rng.randrange(3)))
-            levels: list[list[Any]] = [
-                rng.choice(
-                    [[rng.randrange(9) for _ in range(rows)], [rng.choice(["x", "y", None]) for _ in range(rows)]]
-                )
-                # What a level without a name holds does not matter.
-                if name is not None
-                else [rng.choice([1, "x", None, 0.5]) for _ in range(rows)]
-                for name in labels
-            ]
+            levels = [entries(rng, name, rows) for name in labels]
             index: Any
             if len(labels) == 1 and rng.random() < 0.3:
                 index, levels = pd.RangeIndex(5, 5 + rows, name=labels[0]), [list(range(5, 5 + rows))]
             elif len(labels) == 1 and rng.random() < 0.5:
-                index = pd.Index(levels[0], name=labels[0])
+                index = pd.Index(levels[0], name=labels[0], dtype=object if None in levels[0] else None)
             else:
                 index = pd.MultiIndex.from_arrays(levels, names=labels)
             frame = pd.DataFrame(columns, index=index, dtype=None if rows else object)

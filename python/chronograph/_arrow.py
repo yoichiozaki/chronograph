@@ -116,12 +116,23 @@ def _from_pandas(pyarrow: Any, title: str, frame: Any) -> Any:
         [*frame.columns, *named.values()],
         ", one of which is the index (rename it, or leave it out with reset_index(drop=True))",
     )
-    frames = [frame]
-    if named:
-        # By their positions: a level can have a number as its name.
-        levels = index.to_frame(index=False, name=range(index.nlevels) if hasattr(index, "levels") else 0)
-        frames.append(levels.iloc[:, list(named)].set_axis(list(named.values()), axis=1))
-    tables = [pyarrow.Table.from_pandas(part, preserve_index=False) for part in frames]
+    tables = [pyarrow.Table.from_pandas(frame, preserve_index=False)]
+    several = hasattr(index, "levels")
+    if named and several:
+        # A label that no row has any more may be one that no Arrow type can hold.
+        index = index.remove_unused_levels()
+    for i, name in named.items():
+        labels = index.levels[i] if several else index
+        table = pyarrow.Table.from_pandas(
+            labels.to_frame(index=False, name=0).set_axis([name], axis=1), preserve_index=False
+        )
+        if several:
+            # The labels and their codes stay apart, as pandas keeps them. Written out by pandas, integers
+            # would become floats if a row has no label.
+            labels = table.column(0).combine_chunks()
+            column = pyarrow.DictionaryArray.from_arrays(index.codes[i], labels, from_pandas=True)
+            table = pyarrow.table([column], names=table.column_names)
+        tables.append(table)
     return pyarrow.Table.from_arrays(
         [column for table in tables for column in table.columns],
         names=[name for table in tables for name in table.column_names],
@@ -418,10 +429,11 @@ def from_arrow(
     has a name, and ignored without one.
 
     Attributes can hold columns of booleans, integers, floats and strings, of lists, structs and
-    maps with string keys of these, and dictionary-encoded ones. A null means that there is no value: the
-    attribute is not set and a field of a struct is left out, while an item of a list is
-    ``None``. Structs and maps become dicts. A column of another type (times, decimals, binary data, ...) raises
-    ``TypeError``, which names it. An error in a cell names the row, counted from 0, and the column.
+    maps with string keys of these, and dictionary-encoded ones. A null, or an entry that pandas calls
+    missing, means that there is no value: the attribute is not set and a field of a struct is left out,
+    while an item of a list is ``None``. Structs and maps become dicts. A column of another type (times,
+    decimals, binary data, ...) raises ``TypeError``, which names it. An error in a cell names the row,
+    counted from 0, and the column.
 
     The table is read once, in batches of at most 1,000,000 rows, so that a reader can stream a
     large one. ``message`` and ``timestamp`` are those of the commit (see :meth:`Graph.commit`).

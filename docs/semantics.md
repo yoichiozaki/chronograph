@@ -1257,6 +1257,11 @@ that order. What a cell means depends on its column:
   `InvalidValueError`, like two columns with one name. A PyArrow table that was made from a data
   frame has the columns that it shows, except those of levels without a name (`Table.from_pandas`
   makes a column of a range only with `preserve_index=True`).
+- What pandas calls missing (`isna()`: `None`, `NaN`, `pandas.NA`) is no value. The labels of a
+  `MultiIndex` keep their type if some rows have none, whereas a column or an index of NumPy's integers
+  consists of floats in pandas already once an entry is missing. For a column of Python objects PyArrow
+  finds one type: integers next to a float become the equal floats, and most other mixtures are a
+  `TypeError`. A name that is no string is read as text (`1` as `"1"`).
 - The names of columns and fields are taken as they are, also with a NUL in them: tables, batches and
   readers of PyArrow and data frames of pandas are read directly. In an Arrow stream between two
   libraries, a name ends at its first NUL. So in a data frame of Polars or a relation of DuckDB, such a

@@ -2309,7 +2309,7 @@ order.
        random target of the test is compared with the same expression behind a `WITH`, where the check
        cannot see it.
 105. **The conversions keep names, indexes and graphs, or refuse them (0.5, #467, #470, #472, #475, #492,
-    #493, #508, #510, #522, #589).** Those of decision 94 lost some of what they were given without an
+    #493, #508, #510, #522, #562, #589).** Those of decision 94 lost some of what they were given without an
     error: the values of a dictionary, the end of a name, an index, the name of a graph.
     - **What PyArrow and pandas made does not go through the interface between libraries.** In an Arrow C
       stream, names are C strings, which end at a NUL. A PyArrow table is read as it is, and a data frame of
@@ -2325,6 +2325,12 @@ order.
       for pandas, also where the two are equal (`set_index("id", drop=False)`). Rejected: telling a level
       without a name by the look of its field (a real name can look so), and every level as an attribute
       (row numbers on every edge).
+    - **A level goes over as pandas keeps it, in labels and codes (#562).** Written out by pandas, integer
+      labels become floats as soon as one row has no label, and two numbers above `2**53` became one. A
+      dictionary-encoded column says the same as the level and changes no label. Labels that no row uses
+      are dropped before, for they may have no Arrow type. Rejected: writing out the labels in Arrow (texts
+      that are short as labels can exceed what one array addresses) and pandas' nullable types (a rule for
+      every type of a level).
     - **A dictionary is known again by its memory, if the buffers are all of it.** The batches of a table
       share their dictionaries, and copying a large one for each small batch would cost more than the
       rows. But the buffers of lists, structs and dictionaries leave out the dictionaries in them, so
