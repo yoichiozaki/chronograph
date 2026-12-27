@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
-use crate::rdf::{RDF_FIRST, RDF_NIL, RDF_REST, RdfView, TermRef};
+use crate::rdf::{RDF_FIRST, RDF_NIL, RDF_REST, RdfView, TermRef, iri};
 
 use super::{
     OWL, OWL_EQUIVALENT_CLASS, OWL_EQUIVALENT_PROPERTY, RDF_TYPE, RDFS_LABEL, RDFS_SUBCLASS_OF,
@@ -161,8 +161,15 @@ impl Correspondence {
         (self.kind, &self.source, &self.target, self.relation)
     }
 
-    /// The triple that states it, `(subject, predicate, object)`.
-    pub fn triple(&self, vocabulary: Vocabulary) -> (String, String, String) {
+    /// The triple that states it, `(subject, predicate, object)`. `InvalidArgument` unless the
+    /// source and the target are absolute IRIs.
+    pub fn triple(&self, vocabulary: Vocabulary) -> Result<(String, String, String)> {
+        self.check_ends()?;
+        Ok(self.checked_triple(vocabulary))
+    }
+
+    /// [`Correspondence::triple`] after [`Correspondence::check`].
+    pub(crate) fn checked_triple(&self, vocabulary: Vocabulary) -> (String, String, String) {
         let (s, o) = (self.source.clone(), self.target.clone());
         let class = self.kind == EntityKind::Class;
         match (vocabulary, self.relation) {
@@ -201,15 +208,20 @@ impl Correspondence {
         (self.confidence * 1e6).round() as u64
     }
 
-    /// Checks the IRIs and the confidence (`InvalidArgument` otherwise).
-    pub(crate) fn check(&self) -> Result<()> {
-        for iri in [&self.source, &self.target] {
-            if iri.is_empty() || !is_iri(iri) || iri.contains(' ') {
+    fn check_ends(&self) -> Result<()> {
+        for end in [&self.source, &self.target] {
+            if !iri::is_absolute(end) {
                 return Err(Error::InvalidArgument(format!(
-                    "a correspondence relates two IRIs, not {iri:?}"
+                    "a correspondence relates two absolute IRIs, not {end:?}"
                 )));
             }
         }
+        Ok(())
+    }
+
+    /// Checks the IRIs and the confidence (`InvalidArgument` otherwise).
+    pub(crate) fn check(&self) -> Result<()> {
+        self.check_ends()?;
         if !(0.0..=1.0).contains(&self.confidence) {
             return Err(Error::InvalidArgument(format!(
                 "a confidence is in [0, 1], not {} ({} {} {})",

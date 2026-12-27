@@ -2458,8 +2458,14 @@ fn subsumptions_are_proposed_from_label_containment() {
         ),
         (&*id(":viral"), &*id(":hep"), "containment")
     );
-    assert_eq!(sub.triple(Vocabulary::Owl).1, id("rdfs:subClassOf"));
-    assert_eq!(sub.triple(Vocabulary::Skos).1, id("skos:broadMatch"));
+    assert_eq!(
+        sub.triple(Vocabulary::Owl).unwrap().1,
+        id("rdfs:subClassOf")
+    );
+    assert_eq!(
+        sub.triple(Vocabulary::Skos).unwrap().1,
+        id("skos:broadMatch")
+    );
     assert!(
         align(&a, &b, &AlignOptions::new())
             .unwrap()
@@ -2557,7 +2563,7 @@ fn coherent(a: &Snapshot, b: &Snapshot, kept: &[Correspondence]) -> bool {
     let mut g = integrate::union(a, b).unwrap().branch();
     let before = reason(&g.commit(""), Profile::OwlRl).unsatisfiable_classes();
     for c in kept {
-        let (s, p, o) = c.triple(Vocabulary::Owl);
+        let (s, p, o) = c.triple(Vocabulary::Owl).unwrap();
         put(&mut g, &s, &p, &o);
     }
     let after = reason(&g.commit(""), Profile::OwlRl).unsatisfiable_classes();
@@ -2631,7 +2637,7 @@ fn repair_removes_the_cheapest_conflicting_correspondence() {
                 let conflict = &r.conflicts[k];
                 assert!(conflict.correspondences.contains(&removal.index));
                 assert_eq!(conflict.explanation[0].relation, "unsat");
-                let (s, p, o) = r.alignment[removal.index].triple(Vocabulary::Owl);
+                let (s, p, o) = r.alignment[removal.index].triple(Vocabulary::Owl).unwrap();
                 assert!(
                     conflict
                         .explanation
@@ -2791,7 +2797,7 @@ fn exact_repairs_are_minimal_against_brute_force() {
             );
             if alignment
                 .iter()
-                .all(|d| d.triple(Vocabulary::Owl) != c.triple(Vocabulary::Owl))
+                .all(|d| d.triple(Vocabulary::Owl).unwrap() != c.triple(Vocabulary::Owl).unwrap())
             {
                 alignment.push(c);
             }
@@ -3118,7 +3124,7 @@ fn correspondences_that_share_a_triple_keep_their_evidence() {
                 let out = out.unwrap();
                 let view = crate::rdf::RdfView::new(&out.snapshot).unwrap();
                 for c in &given {
-                    let (s, p, o) = c.triple(vocabulary);
+                    let (s, p, o) = c.triple(vocabulary).unwrap();
                     let attrs = view.annotations(&s, &p, &o, None).expect("written");
                     assert_eq!(attrs.get("confidence"), Some(&Value::Float(c.confidence)));
                     assert_eq!(
@@ -3145,6 +3151,50 @@ fn correspondences_that_share_a_triple_keep_their_evidence() {
             }
         }
     }
+}
+
+#[test]
+fn correspondences_relate_absolute_iris() {
+    use crate::Error;
+    let (a, b) = (classes(&[":A"], &[], &[]), classes(&[":B"], &[], &[]));
+    let term = "<<( urn:a urn:p urn:b )>>";
+    let versions = a.inner.lineage.sequence();
+    for end in [
+        "", "relative", "urn:A<", "urn:A B", "urn:A\n", "1:b", "_:b", "\"x\"", term,
+    ] {
+        for (source, target) in [(end, "urn:B"), ("urn:A", end)] {
+            let (relation, kind) = (Relation::Subsumes, EntityKind::Class);
+            let c = Correspondence::new(source, target, relation, kind, 1.0, "test");
+            let given = std::slice::from_ref(&c);
+            let mut refused = vec![super::repair(&a, &b, given, &RepairOptions::new()).err()];
+            for vocabulary in [Vocabulary::Owl, Vocabulary::Skos] {
+                refused.push(c.triple(vocabulary).err());
+                for repair in [true, false] {
+                    let options = IntegrateOptions::new().with_vocabulary(vocabulary);
+                    let out = integrate(&a, &b, given, &options.with_repair(repair));
+                    refused.push(out.err());
+                }
+            }
+            let why = format!("a correspondence relates two absolute IRIs, not {end:?}");
+            for e in refused {
+                assert_eq!(e, Some(Error::InvalidArgument(why.clone())), "{c}");
+            }
+        }
+    }
+    assert_eq!(
+        a.inner.lineage.sequence(),
+        versions,
+        "nothing was committed"
+    );
+    // One that no ontology knows can be written.
+    let unknown = [eq(":Unknown", ":B", 1.0)];
+    let out = integrate(&a, &b, &unknown, &IntegrateOptions::new()).unwrap();
+    let turtle = crate::rdf::serialize(
+        &out.snapshot,
+        crate::rdf::Format::Turtle,
+        &Default::default(),
+    );
+    assert!(turtle.unwrap().contains("Unknown"));
 }
 
 #[test]

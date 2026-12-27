@@ -215,7 +215,7 @@ pub fn integrate(
     // have the same evidence.
     let mut evidence: BTreeMap<TripleIds, &Correspondence> = BTreeMap::new();
     for c in &alignment {
-        let t = c.triple(options.vocabulary);
+        let t = c.checked_triple(options.vocabulary);
         if asserted(&t) {
             continue;
         }
@@ -242,7 +242,7 @@ pub fn integrate(
     let mut already = 0usize;
     let mut written: BTreeSet<TripleIds> = BTreeSet::new();
     for c in &kept {
-        let t = c.triple(options.vocabulary);
+        let t = c.checked_triple(options.vocabulary);
         if asserted(&t) {
             already += 1;
             continue;

@@ -49,6 +49,7 @@ from chronograph._native import (
 )
 from chronograph._types import DatalogStats
 from chronograph.rdf import OWL, RDFS, GraphSelection, Triple, _graph_names, _selection
+from chronograph.rdf import iri as _iri
 
 __all__ = [
     "SKOS",
@@ -415,23 +416,25 @@ class Correspondence(NamedTuple):
         """The triple that states it: ``owl:equivalentClass`` / ``owl:equivalentProperty`` or
         ``rdfs:subClassOf`` / ``rdfs:subPropertyOf`` (``"owl"``), or ``skos:exactMatch``,
         ``skos:broadMatch`` and ``skos:narrowMatch`` (``"skos"``).
-        :class:`~chronograph.InvalidValueError` for another vocabulary, relation or kind."""
+        :class:`~chronograph.InvalidValueError` for another vocabulary, relation or kind, and unless
+        ``source`` and ``target`` are absolute IRIs."""
         if vocabulary not in ("owl", "skos"):
             raise InvalidValueError(f"a vocabulary is 'owl' or 'skos', not {vocabulary!r}")
         if self.relation not in ("=", "<", ">"):
             raise InvalidValueError(f"a relation is '=', '<' or '>', not {self.relation!r}")
         if self.kind not in ("class", "property"):
             raise InvalidValueError(f"a kind is 'class' or 'property', not {self.kind!r}")
+        source, target = _iri(self.source), _iri(self.target)
         cls = self.kind == "class"
         if vocabulary == "skos":
             p = {"=": "exactMatch", "<": "broadMatch", ">": "narrowMatch"}[self.relation]
-            return Triple(self.source, SKOS + p, self.target)
+            return Triple(source, SKOS + p, target)
         if self.relation == "=":
-            return Triple(self.source, OWL + ("equivalentClass" if cls else "equivalentProperty"), self.target)
+            return Triple(source, OWL + ("equivalentClass" if cls else "equivalentProperty"), target)
         sub = RDFS + ("subClassOf" if cls else "subPropertyOf")
         if self.relation == "<":
-            return Triple(self.source, sub, self.target)
-        return Triple(self.target, sub, self.source)
+            return Triple(source, sub, target)
+        return Triple(target, sub, source)
 
 
 _RawCorrespondence: TypeAlias = tuple[str, str, str, float, str, str]
@@ -634,8 +637,8 @@ def repair(
       ``exact_limit`` correspondences or the search visits more than ``max_nodes`` nodes.
     * ``"auto"`` is exact when it can be and greedy otherwise, with the ``reason``.
 
-    :class:`~chronograph.InvalidValueError` for a confidence outside ``[0, 1]``, IRIs that are
-    not IRIs or two correspondences with the same axiom."""
+    :class:`~chronograph.InvalidValueError` for a confidence outside ``[0, 1]``, a source or a
+    target that is not an absolute IRI, or two correspondences with the same axiom."""
     raw = _ontology_repair(a, b, _raw(alignment), method, profile, exact_limit, max_nodes)
     return _repair(raw)
 
