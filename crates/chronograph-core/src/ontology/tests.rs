@@ -1193,9 +1193,10 @@ fn what_is_left_out_of_the_datatype_rules_makes_no_difference() {
 #[test]
 fn triples_about_rdf_type_read_the_types_of_literals() {
     type Triple = (&'static str, &'static str, &'static str);
+    /// Axioms, and what they say about a datatype that has the value.
+    type Case = (&'static [Triple], fn(&'static str) -> Triple);
     const SHORT: &str = "\"300\"^^xsd:short";
-    // The axioms, and what they say about a datatype that has the value.
-    let cases: [(&[Triple], fn(&'static str) -> Triple); 4] = [
+    let cases: [Case; 4] = [
         (&[("rdf:type", "rdfs:range", ":Kind")], |d| {
             (d, "rdf:type", ":Kind")
         }),
