@@ -1,4 +1,5 @@
-// Tests of the Resilience Lab's playback logic (site/demo/resilience/timeline.js), without a browser:
+// Tests of the Resilience Lab's playback logic (site/demo/resilience/timeline.js) and of what its page says
+// about a report (claims.js), without a browser:
 //
 //   node tests/site/resilience_lab.mjs [data.json]
 //
@@ -9,6 +10,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import * as claims from "../../site/demo/resilience/claims.js";
 import * as T from "../../site/demo/resilience/timeline.js";
 
 const STATE = ["day", "unserved", "cut_off", "flow", "short", "failed", "degraded", "outages", "isolated", "local_failed", "local_degraded"];
@@ -283,6 +285,46 @@ test("more goods make more and bigger dots, and a slowed lane carries them slowe
   assert.deepEqual(T.dotPositions(0, few, 1, 1), []);
 });
 
+/** A page's sentence without its markup. */
+const words = (html) => html.replace(/<[^>]*>/g, "").replace(/\s+/g, " ");
+
+test("only a search that has ended calls a portfolio the best one", () => {
+  // Rows of `plan.exact` from examples/resilience_lab, --density 0.1 --events 4 --plan-events 30: the same
+  // plans without a search, with one that stopped and with one that ended; and with --plan-floor 1, a
+  // search that stopped after it had seen a better portfolio, which a longer one improves again.
+  const greedy = { portfolio: ["ring", "ferry", "centre"], spent: 57, eal: 3202 };
+  const best = { portfolio: ["ring", "tomei", "naha", "centre-l", "ferry"], spent: 117, eal: 2914 };
+  const row = { budget: 150, greedy, bound: 32518.9, gap: 0.0089 };
+  const skipped = { ...row, best: greedy, nodes: 0, proved: false };
+  const stopped = { ...row, best: greedy, nodes: 4, proved: false };
+  const improved = { budget: 150, greedy: { ...greedy, spent: 112, eal: 10270.7 }, best: { ...best, spent: 146, eal: 9557.5 }, bound: 11205.7, nodes: 40, proved: false, gap: 0.0783 };
+  const ended = { ...row, best, nodes: 9, proved: true };
+  const same = { ...row, best: { ...greedy, portfolio: ["ferry", "centre", "ring"] }, nodes: 1, proved: true, gap: 0 };
+  const says = (r) => words(claims.verdict(r, (ids) => ids.join(" · ")));
+  assert.equal(says(skipped), "At ¥150B nobody has looked for a better portfolio than the greedy one. The greedy portfolio saves at least 99.1% of what the best one does.");
+  assert.equal(says(stopped), "At ¥150B the search stopped after 4 plans, none of them better than the greedy portfolio. There may be a better one. The greedy portfolio saves at least 99.1% of what the best one does.");
+  assert.equal(
+    says(improved),
+    "At ¥150B the search stopped after 40 plans. The best that it saw is ring · tomei · naha · centre-l · ferry (¥146B, EAL 9,558), against the greedy ring · ferry · centre (¥112B, EAL 10,271). There may be a better one. The greedy portfolio saves at least 92.1% of what the best one does.",
+  );
+  assert.equal(says(ended), "At ¥150B the best portfolio is ring · tomei · naha · centre-l · ferry (¥117B, EAL 2,914), against the greedy ring · ferry · centre (¥57B, EAL 3,202).");
+  assert.equal(says(same), "At ¥150B the greedy portfolio is the best one.");
+  // A gap that is not proved is a bound, and stays one when it is written in tenths of a percent.
+  assert.deepEqual([skipped, stopped, improved, ended].map(claims.searchResult), [
+    { gap: "≤ 0.9%", end: "no search: bound" },
+    { gap: "≤ 0.9%", end: "search stopped: bound" },
+    { gap: "≤ 7.9%", end: "search stopped: bound" },
+    { gap: "0.9%", end: "optimal" },
+  ]);
+  for (const [gap, shown] of [[0, "0.0"], [0.0001, "0.1"], [0.001, "0.1"], [0.009, "0.9"], [0.0091, "1.0"], [0.07, "7.0"], [1, "100.0"]]) {
+    assert.equal(claims.searchResult({ gap, nodes: 1, proved: false }).gap, `≤ ${shown}%`);
+  }
+  // How it was done: without a search, with some that stopped, with all of them ended.
+  assert.match(claims.searchText([skipped, skipped]), /This report was made without it/);
+  assert.match(claims.searchText([ended, improved]), /if it comes to its end\. Where it stopped/);
+  assert.match(claims.searchText([ended, same]), /finds the lowest EAL on the planning sample\.\s/);
+});
+
 if (process.argv[2]) {
   const real = JSON.parse(readFileSync(process.argv[2], "utf8"));
   const column = Object.fromEntries(real.events.columns.map((name, i) => [name, i]));
@@ -341,6 +383,17 @@ if (process.argv[2]) {
       assert.ok(timeline.seconds > 30 && timeline.seconds < 120, `${timeline.seconds} s`);
     }
     assert.equal(real.replay.years.length, 3);
+  });
+
+  test("what the page says about the plan is what the report proves", () => {
+    const { exact, baseline } = real.plan;
+    for (const row of exact) {
+      const text = claims.verdict(row, (ids) => ids.join(" · "));
+      assert.equal(/ is the best one\.$|the best portfolio is /.test(text), row.proved, text);
+      const [greedy, best] = [row.greedy, row.best].map(({ eal }) => baseline.eal - eal);
+      if (row.proved && best > 0) assert.ok(Math.abs(row.gap - (1 - greedy / best)) < 2e-4, `¥${row.budget}B: ${row.gap}`);
+    }
+    assert.ok(exact.length > 0);
   });
 
   test("the page has something to show for every scenario", () => {

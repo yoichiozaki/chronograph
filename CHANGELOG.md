@@ -657,7 +657,9 @@ Versioned knowledge graphs, live queries and exact optimization
   of a lane no longer drop the focus (#418), and rows of tables that only a click could choose have a
   link or a button. A negative `--budget` and a `--density` that is not a
   positive finite number are usage errors, and `Params` refuses them too; they made reports of plans
-  that nobody could build, or tracebacks (#393). Its tables scroll in frames of their own on a phone,
+  that nobody could build, or tracebacks (#393). The *Plan* view calls a portfolio the best one only
+  where the search has proved it; after a search that stopped, or without one (`--exact-limit 0`), it
+  gives a bound (#490). Its tables scroll in frames of their own on a phone,
   where they widened the page or stuck out of their boxes, and the labels of the time axis no longer
   run into each other there (#383).
 - **Constellation.** Every version that the page counts as open can be opened. Several changes can fall

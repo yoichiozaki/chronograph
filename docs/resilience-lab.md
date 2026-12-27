@@ -213,7 +213,10 @@ which complementary projects violate. A *branch-and-bound* search finds the best
 quarter, half, three quarters and all of the budget: its bound adds, per project, the capacity its
 arcs add across the plan's cuts, capped by what the union of all projects (the larger of each
 alternative) saves, and fills the remaining budget fractionally — valid because a cut's capacity
-bounds the flow whatever else is built. The portfolio is assessed on a second, independent
+bounds the flow whatever else is built. A search that ends has proved its portfolio the best one for
+the planning sample. One that stops at its limit has the best portfolio that it saw, and the bound,
+which is rounded up; without a search the greedy portfolio stands beside the bound alone. The page
+calls a portfolio the best one only in the first case. The portfolio is assessed on a second, independent
 stratified sample (annual figures) and on the 2,000 main events (per event), none of which the
 planner used.
 
@@ -469,8 +472,8 @@ every prefecture), `--events`, `--quarter-events`,
 (events per stratum at least; 0 lets strata stay empty, and the report states the share of the
 generator they cover), `--budget` (billion yen; 0 builds nothing), `--check-every` (recompute every
 k-th evaluation; 1 checks all of them), `--exact-limit` (plans the branch-and-bound search may
-evaluate per budget; 0 skips it, and a search that hits the limit reports an upper bound instead of a
-proof), `--replay-years` (simulated years from which the shown ones are picked) and
+evaluate per budget; 0 skips it, and a search that hits the limit reports an upper bound of the greedy
+gap instead of a proof), `--replay-years` (simulated years from which the shown ones are picked) and
 `--replay-per-kind` (events of each hazard replayed with their goods, besides the 40 worst ones). A
 value out of range is a usage error that names the option, and nothing is run or written; `Params`
 refuses the same values with a `ValueError`.
@@ -483,7 +486,8 @@ takes just under two minutes, almost half of it for the product families and a q
 replays.
 
 The page is plain JavaScript without dependencies ([`site/demo/resilience`](../site/demo/resilience/)):
-`timeline.js` turns the report into timelines, states and captions, `player.js` moves the time, the
+`timeline.js` turns the report into timelines, states and captions, `claims.js` says in words what the
+report proves, whatever its parameters, `player.js` moves the time, the
 goods and the hazards, `app.js` draws the map and the panels, and `../frames.js` keeps wide tables in
 frames. To look at a report of your own, put it next to the page as `data.json` and serve the site.
 The tests:

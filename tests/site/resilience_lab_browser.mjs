@@ -259,6 +259,30 @@ await browserChecks(page, async (t) => {
   await key("ArrowRight");
   check("its rounds build one project at a time", (await text("#clock")) === "Round 1" && (await built()) === 1 && (await evaluate(`document.querySelectorAll("#map .lane.chosen:not(.hit)").length`)) > 0);
 
+  // What the page says about the plan is what the report proves: the one of the site, and reports that
+  // other parameters make (without a search, with one that stops).
+  const claims = () => evaluate(`({ verdict: document.getElementById("verdict").textContent, search: [...document.querySelectorAll("#exact tbody tr")].map((row) => [3, 5].map((i) => row.children[i].textContent)) })`);
+  const given = async (change) => {
+    const undo = await t.before(`const get = window.fetch; window.fetch = async (...request) => {
+      const response = await get(...request);
+      if (!String(request[0]).endsWith("data.json")) return response;
+      const report = await response.json();
+      (${change})(report);
+      return new Response(JSON.stringify(report));
+    };`);
+    await load("plan");
+    await undo();
+    return claims();
+  };
+  const optimal = /the greedy portfolio is the best one|the best portfolio is/;
+  const last = report.plan.exact.at(-1);
+  const own = await given("() => {}");
+  check("the plan calls a portfolio the best one if that is proved", optimal.test(own.verdict) === last.proved && own.search.every(([gap, how], i) => report.plan.exact[i].proved === (how === "optimal") && report.plan.exact[i].proved === !gap.startsWith("≤")), JSON.stringify(own));
+  const skipped = await given(`({ plan, meta }) => { meta.params.exact_limit = 0; for (const row of plan.exact) Object.assign(row, { best: row.greedy, nodes: 0, proved: false, gap: 0.1021 }); }`);
+  check("without a search it does not", skipped.verdict === `At ¥${last.budget}B nobody has looked for a better portfolio than the greedy one. The greedy portfolio saves at least 89.7% of what the best one does.` && skipped.search.every((row) => row.join() === "≤ 10.3%,no search: bound"), JSON.stringify(skipped));
+  const halted = await given(`({ plan, meta }) => { meta.params.exact_limit = 40; Object.assign(plan.exact.at(-1), { nodes: 40, proved: false, gap: 0.15 }); }`);
+  check("nor after a search that stopped", halted.verdict.startsWith(`At ¥${last.budget}B the search stopped after 40 plans`) && /There may be a better one\. .* at least 85\.0% of what the best one does\.$/.test(halted.verdict) && !optimal.test(halted.verdict) && halted.search.at(-1).join() === "≤ 15.0%,search stopped: bound", JSON.stringify(halted));
+
   // One of something is not called several.
   const trunk = (i) => ["road", "fixed", "sea"].includes(report.geo.lanes[i].kind);
   const single = report.events.rows.find((row) => row[column.failed].filter(trunk).length === 1);

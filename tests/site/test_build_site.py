@@ -160,11 +160,11 @@ class SiteBuild(unittest.TestCase):
             if not ref.startswith("https://github.com/"):
                 self.assertTrue((lab / ref).resolve().is_file(), ref)
         imported = {"app.js"}
-        for module in ("app.js", "player.js", "timeline.js"):
+        for module in ("app.js", "claims.js", "player.js", "timeline.js"):
             text = (lab / module).read_text(encoding="utf-8")
             imported.update(re.findall(r'from "\./([^"]+)"', text))
             self.assertNotRegex(text, r'(import|fetch)\s*\(?\s*["\']https?:')
-        self.assertEqual(imported, {"app.js", "player.js", "timeline.js"})
+        self.assertEqual(imported, {"app.js", "claims.js", "player.js", "timeline.js"})
 
     def test_constellation_ships_with_everything_it_loads(self) -> None:
         engine = self.tmp / "chronograph_wasm.wasm"

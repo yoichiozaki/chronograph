@@ -2,6 +2,7 @@
 // map and panels, and plays its replays (timeline.js, player.js). No dependencies; every number
 // shown comes from the report.
 import { watchFrames } from "../frames.js";
+import * as claims from "./claims.js";
 import { Player } from "./player.js";
 import * as T from "./timeline.js";
 
@@ -1361,9 +1362,8 @@ import * as T from "./timeline.js";
     const label = (id) => (chosen.has(id) ? '<span class="chip merged">chosen</span>' : status.get(id) === "conflict" ? '<span class="chip conflict">conflict</span>' : status.get(id) === "over budget" ? '<span class="chip over">budget</span>' : byId.get(id).gain > 0 ? '<span class="chip">not picked</span>' : '<span class="chip">no gain</span>');
     const A = D.annual, smp = P.sample, X = P.exact, full = X.at(-1);
     const names = (ids) => ids.map((id) => esc(byId.get(id) ? byId.get(id).name : id)).join(" · ");
-    const sameSet = (a, b) => a.length === b.length && a.every((x) => b.includes(x));
-    const exactRows = X.map((r) => `<tr><td class="num">¥${fmt(r.budget)}B</td><td class="num">${fmt(r.greedy.eal)}</td><td class="num">${fmt(r.best.eal)}</td>
-        <td class="num">${r.proved ? pct(r.gap, 1) : `≤ ${pct(r.gap, 1)}`}</td><td class="num">${fmt(r.nodes)}</td><td>${r.proved ? "optimal" : "search stopped: bound"}</td></tr>`).join("");
+    const exactRows = X.map((r) => [r, claims.searchResult(r)]).map(([r, { gap, end }]) => `<tr><td class="num">¥${fmt(r.budget)}B</td><td class="num">${fmt(r.greedy.eal)}</td><td class="num">${fmt(r.best.eal)}</td>
+        <td class="num">${gap}</td><td class="num">${fmt(r.nodes)}</td><td>${end}</td></tr>`).join("");
     const screen = P.screening;
     panel.innerHTML = `
       <div class="box">
@@ -1389,10 +1389,9 @@ import * as T from "./timeline.js";
       </div>
       <div class="box">
         <h3>How good is the greedy portfolio?</h3>
-        <p class="muted small">A branch-and-bound search over every portfolio within the budget (conflicting pairs excluded by their merges) finds the lowest EAL on the planning sample.
-          Its bound adds the capacity each project brings across the plan's minimum cuts, capped by what all projects together save: a cut's capacity bounds the flow, whatever else is built.</p>
-        <div class="wide"><table><thead><tr><th class="num">Budget</th><th class="num">Greedy EAL</th><th class="num">Best EAL</th><th class="num">Greedy gap</th><th class="num">Plans evaluated</th><th></th></tr></thead><tbody>${exactRows}</tbody></table></div>
-        ${sameSet(full.best.portfolio, full.greedy.portfolio) ? `<p class="small">At ¥${fmt(full.budget)}B the greedy portfolio is the best one.</p>` : `<p class="small">At ¥${fmt(full.budget)}B the best portfolio (¥${fmt(full.best.spent)}B) is <b>${names(full.best.portfolio)}</b>, against the greedy <b>${names(full.greedy.portfolio)}</b> (¥${fmt(full.greedy.spent)}B).</p>`}
+        <p class="muted small">${claims.searchText(X)}</p>
+        <div class="wide"><table id="exact"><thead><tr><th class="num">Budget</th><th class="num">Greedy EAL</th><th class="num">Lowest EAL found</th><th class="num">Greedy gap</th><th class="num">Plans evaluated</th><th>Search</th></tr></thead><tbody>${exactRows}</tbody></table></div>
+        <p class="small" id="verdict">${claims.verdict(full, names)}</p>
         <p class="small">The lazy greedy (CELF), which re-evaluates a project only when its gain from an earlier round could still lead, evaluated ${fmt(P.lazy.trials)} merged plans after the standalone ones instead of ${fmt(P.greedy_trials)}, and ${P.lazy.same ? "chose the same portfolio" : `chose ${names(P.lazy.portfolio)} (EAL ${fmt(P.lazy.eal)})`}.
           Its shortcut is exact only if a project never gains more once others are built, which projects that complement each other violate.</p>
         <p class="muted small">Screening: a project can only help at a checkpoint where one of its lanes crosses the plan's minimum cut, so ${fmt(screen.screened)} event checkpoints were skipped and ${fmt(screen.evaluated)} evaluated,
