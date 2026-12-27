@@ -4,6 +4,7 @@ defective ones, and the evidence fingerprint must change with every input."""
 
 from __future__ import annotations
 
+import ast
 import base64
 import contextlib
 import functools
@@ -21,6 +22,7 @@ import time
 import tomllib
 import types
 import unittest
+import venv
 import warnings
 import zipfile
 from pathlib import Path
@@ -117,6 +119,32 @@ class Execute(unittest.TestCase):
         self.assertTrue(output.startswith("early\n\n[verify] TIMEOUT after 5s: the command had ended"), output)
         self.assertTrue(output.endswith("could not be ended within 1s and may still run"), output)
 
+    def test_a_command_of_the_script_itself_has_a_limit_too(self) -> None:
+        script = "import sys; print('\u00e9'); print('a warning', file=sys.stderr); sys.exit(3)"
+        done = verify.capture([sys.executable, "-I", "-X", "utf8", "-c", script])
+        self.assertEqual((done.stdout, done.stderr, done.returncode), ("\u00e9\n", "a warning\n", 3))
+        hanging = "import sys, time; print('locked', file=sys.stderr, flush=True); time.sleep(600)"
+        with (
+            mock.patch.object(verify, "COMMAND_LIMIT", 3),
+            self.assertRaisesRegex(TimeoutError, r"(?s)time\.sleep\(600\).*\nlocked\n.*TIMEOUT after 3s"),
+        ):
+            verify.capture([sys.executable, "-c", hanging])
+
+    def test_no_command_starts_without_a_limit(self) -> None:
+        for name in ("verify.py", "mutation_controls.py"):
+            tree = ast.parse((REAL_ROOT / "scripts" / name).read_text(encoding="utf-8"))
+            starting = {
+                function.name
+                for function in ast.walk(tree)
+                if isinstance(function, ast.FunctionDef)
+                for node in ast.walk(function)
+                if isinstance(node, ast.Call)
+                and re.match(
+                    r"subprocess\.(?!CompletedProcess|TimeoutExpired)|os\.(system|popen)", ast.unparse(node.func)
+                )
+            }
+            self.assertEqual(starting, {"process_tree"} if name == "verify.py" else set())
+
 
 class CargoEvidence(unittest.TestCase):
     def test_zero_executed_tests_are_incomplete(self) -> None:
@@ -196,14 +224,10 @@ class UnittestEvidence(unittest.TestCase):
         self.assertEqual(verify.skip_reasons(output), ["it's optional"])
 
     def test_gil_skips_depend_on_the_interpreter_build(self) -> None:
-        py = Path(sys.executable)
-        gil = "no GIL to release" if verify.free_threaded(py) else "free-threaded CPython only"
-        other = "free-threaded CPython only" if gil == "no GIL to release" else "no GIL to release"
-        allowed = verify.python_suite_skips(py, numpy=True)
-        self.assertEqual(allowed, frozenset({gil}))
-        self.assertNotIn(other, allowed)
-        self.assertIn("numpy is not installed", verify.python_suite_skips(py))
-        self.assertIn("scipy is not installed", verify.python_suite_skips(py))
+        self.assertEqual(verify.python_suite_skips("3.13", numpy=True), {"free-threaded CPython only"})
+        self.assertEqual(verify.python_suite_skips("3.14t", numpy=True), {"no GIL to release"})
+        self.assertIn("numpy is not installed", verify.python_suite_skips("3.12"))
+        self.assertIn("scipy is not installed", verify.python_suite_skips("3.12"))
 
 
 class TestRequirements(unittest.TestCase):
@@ -234,8 +258,7 @@ class TestRequirements(unittest.TestCase):
                     with self.subTest(version, package=package):
                         self.assertEqual(row[column] == "required", package.lower() in installed)
             skips = {reason for row in self.rows for reason in re.findall(r"`([^`]+)`", row[column])}
-            with mock.patch.object(verify, "free_threaded", return_value=version.endswith("t")):
-                allowed = verify.python_suite_skips(Path("python"), numpy=version == verify.NUMPY_PYTHON)
+            allowed = verify.python_suite_skips(version, numpy=version == verify.NUMPY_PYTHON)
             self.assertEqual(skips, allowed, version)
 
     def test_the_python_tests_skip_for_no_other_reason(self) -> None:
@@ -289,8 +312,8 @@ class Interpreters(unittest.TestCase):
 
     def test_the_venv_interpreter_must_match_the_request(self) -> None:
         py = Path(sys.executable)
-        here = f"{sys.version_info.major}.{sys.version_info.minor}"
-        built = here + ("t" if verify.free_threaded(py) else "")
+        built = verify.this_python()
+        here = built.removesuffix("t")
         self.assertTrue(verify.check_interpreter(py, built)[0])
         wrong_build = here if built.endswith("t") else here + "t"
         ok, note = verify.check_interpreter(py, wrong_build)
@@ -1016,30 +1039,103 @@ class RunnerGate(unittest.TestCase):
         self.assertEqual(log, "so far\nso far UNFINISHED 1\n")
         self.assertEqual((self.summary()["result"], len(self.summary()["steps"])), ("PASS", 2))
 
+    def works(self, beat: Path) -> list[str]:
+        """A command that starts another one, which shows by the file `beat` that it is alive."""
+        work = (
+            "import pathlib, time\nprint('so far', flush=True)\n"
+            f"while True:\n    pathlib.Path({str(beat)!r}).touch()\n    time.sleep(0.05)\n"
+        )
+        return [sys.executable, "-c", f"import subprocess, sys\nsubprocess.run([sys.executable, '-c', {work!r}])\n"]
+
+    def assert_gone(self, beat: Path) -> None:
+        """The command had begun, and nothing of it is left."""
+        beat.unlink()
+        time.sleep(1)
+        self.assertFalse(beat.exists())
+
+    def test_a_check_that_hangs_leaves_no_command_behind(self) -> None:
+        beat = verify.ROOT / "beat"
+
+        def stubborn() -> tuple[bool, str]:
+            # It goes on after its command was ended, and could start others for ever.
+            while True:
+                with contextlib.suppress(TimeoutError):
+                    verify.capture(self.works(beat))
+                if release.wait(0.05):
+                    return True, "all is well"
+
+        release = threading.Event()
+        self.addCleanup(release.set)
+        self.runner.limit = 3
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertFalse(self.runner.check("hangs", stubborn))
+            self.assert_gone(beat)
+            self.assertTrue(self.runner.check("next", lambda: (verify.capture([sys.executable, "-V"]).stdout > "", "")))
+        step = self.runner.results[0]
+        self.assertEqual((step.status, step.mandatory), ("ERROR", True))
+        log = (verify.ROOT / step.log).read_text(encoding="utf-8")
+        self.assertRegex(log, r"(?s)^TIMEOUT after 3s: \S.*\nso far\n")
+
+    def test_a_check_that_puts_up_with_the_end_of_its_command_has_no_result(self) -> None:
+        def content() -> tuple[bool, str]:
+            with contextlib.suppress(TimeoutError):
+                verify.capture([sys.executable, "-c", "import time; time.sleep(600)"])
+            return True, "all is well"
+
+        self.runner.limit = 1
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertFalse(self.runner.check("content", content))
+        self.assertEqual(self.runner.results[0].status, "ERROR")
+
     def test_a_run_that_is_ended_leaves_no_process_behind(self) -> None:
         # Its command would go on without anybody who watches the time limit.
-        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
-            beat = Path(tmp) / "beat"
-            work = f"import pathlib, time\nwhile True:\n    pathlib.Path({str(beat)!r}).touch()\n    time.sleep(0.05)\n"
-            command = f"import subprocess, sys\nsubprocess.run([sys.executable, '-c', {work!r}])\n"
-            script = (
-                f"import os, pathlib, sys\nsys.path.insert(0, {str(REAL_ROOT / 'scripts')!r})\nimport verify\n"
-                f"verify.ROOT = pathlib.Path({tmp!r})\nverify.EVIDENCE_ROOT = verify.ROOT / 'evidence'\n"
-                "verify.toolchain_environment = lambda: (dict(os.environ), 'fixture')\n"
-                f"verify.profile_quick = lambda r: r.run('works', [sys.executable, '-c', {command!r}])\n"
-                "verify.main(['--profile', 'quick'])\n"
-            )
-            run = subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            deadline = time.monotonic() + 60
-            while not beat.exists() and time.monotonic() < deadline:
-                time.sleep(0.05)
-            self.assertTrue(beat.exists())
-            run.terminate()
-            self.assertNotEqual(run.wait(60), 0)
-            time.sleep(0.5)
-            beat.unlink()
-            time.sleep(1.5)
-            self.assertFalse(beat.exists())
+        for how in ("r.run('works', command)", "r.check('works', lambda: (verify.capture(command).stdout == '', ''))"):
+            with self.subTest(how), tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+                beat = Path(tmp) / "beat"
+                script = (
+                    f"import os, pathlib, sys\nsys.path.insert(0, {str(REAL_ROOT / 'scripts')!r})\nimport verify\n"
+                    f"verify.ROOT = pathlib.Path({tmp!r})\nverify.EVIDENCE_ROOT = verify.ROOT / 'evidence'\n"
+                    "verify.toolchain_environment = lambda: (dict(os.environ), 'fixture')\n"
+                    f"command = {self.works(beat)!r}\n"
+                    f"verify.profile_quick = lambda r: {how}\n"
+                    "verify.main(['--profile', 'quick'])\n"
+                )
+                quiet = subprocess.DEVNULL
+                run = subprocess.Popen([sys.executable, "-c", script], stdout=quiet, stderr=quiet)
+                deadline = time.monotonic() + 60
+                while not beat.exists() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertTrue(beat.exists())
+                run.terminate()
+                self.assertNotEqual(run.wait(60), 0)
+                time.sleep(0.5)
+                self.assert_gone(beat)
+
+    def test_the_instrumented_extension_is_installed_with_the_package(self) -> None:
+        package, library = verify.ROOT / "python" / "chronograph", verify.ROOT / "built module"
+        (package / "__pycache__").mkdir(parents=True)
+        (package / "__pycache__" / "x.pyc").touch()
+        (package / "__init__.py").write_text("__version__ = '1.2'\n", encoding="utf-8")
+        library.write_bytes(b"machine code")
+        venv.create(verify.ROOT / "venv")
+        py = verify.venv_python(verify.ROOT / "venv")
+        with contextlib.redirect_stdout(io.StringIO()):
+            for expected in (True, False):  # the second time the package is there, and the step says so
+                done = verify.install_instrumented(self.runner, py, library, verify.ROOT, self.runner.env)
+                self.assertEqual(
+                    done, expected, (verify.ROOT / self.runner.results[-1].log).read_text(encoding="utf-8")
+                )
+        look = (
+            "import chronograph, importlib.metadata, pathlib\n"
+            "print(importlib.metadata.version('chronograph-vg'), chronograph.__version__)\n"
+            "for file in sorted(pathlib.Path(chronograph.__file__).parent.iterdir()):\n"
+            "    print(file.stem, file.read_bytes() if file.is_file() else '')\n"
+        )
+        native = "_native" if os.name == "nt" else "_native.abi3"
+        self.assertEqual(
+            verify.capture([py, "-I", "-B", "-c", look]).stdout.replace("__pycache__ \n", ""),
+            f"1.2 1.2\n__init__ {(package / '__init__.py').read_bytes()!r}\n{native} b'machine code'\n",
+        )
 
 
 class SiteTests(unittest.TestCase):
@@ -1116,7 +1212,7 @@ class DependencyChecks(unittest.TestCase):
 
     def inventory(self) -> tuple[bool, str, list[dict[str, Any]]]:
         runner = types.SimpleNamespace(env={}, out_dir=self.root)
-        with mock.patch.object(verify.subprocess, "run", side_effect=self.metadata):
+        with mock.patch.object(verify, "capture", side_effect=self.metadata):
             ok, note = verify.license_inventory(runner, self.workspaces)  # type: ignore[arg-type]
         return ok, note, json.loads((self.root / "licenses-cargo.json").read_text(encoding="utf-8"))
 

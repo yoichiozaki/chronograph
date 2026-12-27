@@ -2107,6 +2107,12 @@ order.
       have several times that, and a test compares the two. A mutant that is ended is not caught, because
       nobody knows what its run would have shown. Logs and summaries are written on the way, for a run
       that is ended from outside.
+    - **A check inside the script only computes and asks** (#581). It is a thread, and nobody can end a thread:
+      at the limit the run went on, and so did the command that the thread waited for. All commands of the script now
+      go through one function, which gives them what is left of the time of the check, and ends them. What
+      changes files is a command of its own, such as the installation for the coverage run. Rejected: a
+      process for every check (they use what the script has read), and a list of the running processes for the main
+      thread to end (the other thread could start the next one in between).
     - **A package holds what git tracks, byte for byte, and what the build is known to add.** A list of
       required files had been forgotten when a module was added. Rejected: whatever lies in the source
       directory (maturin packs a stray file there, and the check would find it right), and the names alone (an
