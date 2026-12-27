@@ -348,7 +348,8 @@ snapshot plus every inferred triple, in the graph the reasoner reads, as a paral
 attribute `inferred: True` (`INFERRED_ATTRIBUTE` in Rust), which RDF serialization writes as the
 annotation `{| attr:inferred true |}`. Its diff from the reasoner's version is exactly
 `inferred()`. `graph=` names another graph to write to (`None` for the default graph), whose
-triples stay as they are.
+triples stay as they are. So do all other edges, and between two nodes the smallest weight of their
+[parallel edges](semantics.md#multigraphs) counts as before.
 
 **Validation.** `shacl.validator(reasoner, shapes)` validates everything that the reasoner entails
 against [SHACL shapes](shacl.md#validating-what-an-ontology-entails) and follows its versions, without
@@ -418,7 +419,10 @@ assert set(rdf.triples(closure, "urn:inferred")) == set(both.inferred())
 ```
 
 Updates read only the changes to these graphs; a graph that the snapshot does not hold is empty
-until a version adds triples to it. A reasoner over several graphs cannot tell where inferred
+until a version adds triples to it. A triple leaves a union with the last graph that has it: when a
+source withdraws what another one asserts as well, or a commit moves a triple from graph to graph,
+nothing changes, and the `"conservative"` policy has nothing to rebuild. A reasoner over several graphs
+cannot tell where inferred
 triples belong, so `materialize` needs `graph=` there (`InvalidValueError` otherwise). A string
 that cannot name a graph and a selection without any graph raise `InvalidValueError` too.
 
@@ -609,7 +613,9 @@ subsumptions, as in the Alignment API; `c.triple("owl")` is the axiom it states
 (`owl:equivalentClass`, `owl:equivalentProperty`, `rdfs:subClassOf`, `rdfs:subPropertyOf`) and
 `c.triple("skos")` the SKOS mapping property (`skos:exactMatch`, `skos:broadMatch`,
 `skos:narrowMatch`; `ontology.SKOS` is the namespace). Another relation or kind is an
-`InvalidValueError`, as it is in `evaluate`, `repair` and `integrate`.
+`InvalidValueError`, as it is in `evaluate`, `repair` and `integrate`. So is a source or a target that
+is no absolute IRI, for `triple`, `repair` and `integrate`; whether an ontology mentions it does not
+matter.
 
 - **Entities.** A class is an IRI typed `owl:Class` or `rdfs:Class`, a term of an
   `rdfs:subClassOf`, `owl:equivalentClass` or `owl:disjointWith` triple, or the subject or a
@@ -774,8 +780,8 @@ message="integrate")` repairs the alignment (unless `repair=False`), then commit
 are; a triple of both ontologies keeps the annotations of `a`. Blank nodes stay apart, as in an
 RDF merge: `[ a :Person ]` in both ontologies is two persons. A blank node of `b` with the label
 of one of `a` gets the next [copy number](rdf.md#the-mapping), so the labels of the result are
-stable as well. Only the blank nodes that two versions of one lineage have from their last common
-version are the same nodes. The result:
+stable as well. Two versions of one lineage are one ontology that was edited, so they
+[share blank nodes](rdf.md#the-mapping): those of the last version that both contain. The result:
 
 - `snapshot`: the integrated ontology, a child of `a`, so `cg.diff(a, snapshot)` is what
   integration added. Each correspondence's triple has the edge attributes `confidence`,
@@ -905,7 +911,8 @@ let closure = of_graphs.materialize_into(Some("urn:inferred"), "closure")?;
   the values of literals of others. The class-level rules do not follow the types of literals: a
   class whose instances need a value of two disjoint datatypes is not reported as unsatisfiable.
 - `align`, `repair` and `integrate` read the classes, names and axioms of the default graphs.
-  `integrate` copies the named graphs of `b` as well, but does not reason over them.
+  `integrate` copies the named graphs of `b` as well, but does not reason over them. A parallel edge
+  that they read or copy and that is [no triple](rdf.md#the-mapping) raises `InvalidValueError`.
 - Alignment compares names and the subclass structure; it does not use instances,
   definitions written as restrictions, or external background knowledge.
 - The exact repair is limited to conflicts over `exact_limit` correspondences; larger ones get

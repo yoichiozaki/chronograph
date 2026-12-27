@@ -568,6 +568,68 @@ class ShaclApiTests(unittest.TestCase):
             with self.assertRaises(TypeError):
                 call([1])  # type: ignore[list-item]
 
+    def test_a_key_that_is_no_predicate_is_an_error_and_not_a_path(self) -> None:
+        closed = shacl.Shapes(f"<{EX}S> <{shacl.SH}targetNode> <{EX}a> ; <{shacl.SH}closed> true .")
+        for graph in (None, "urn:g"):
+            for predicate in (EX + "knows", "knows"):
+                g = cg.Graph(multigraph=True)
+                g.add_nodes([EX + "a", EX + "b"])
+                g.add_parallel_edge(EX + "a", EX + "b", key=predicate if graph is None else f"{predicate} {graph}")
+                s = g.commit()
+                if predicate == "knows":
+                    with self.assertRaisesRegex(cg.InvalidValueError, "its key is not a predicate IRI"):
+                        shacl.validator(s, closed, graph=graph)
+                    self.assertTrue(shacl.validator(s, closed, graph="urn:other").conforms)
+                    continue
+                v = shacl.validator(s, closed, graph=graph)
+                self.assertEqual([(r.path, r.value) for r in v.results], [(EX + "knows", EX + "b")])
+                paths = [t.object for t in rdf.triples(v.report()) if t.predicate == shacl.SH + "resultPath"]
+                self.assertEqual(paths, [EX + "knows"])
+
+        shape = f"<{EX}S> <{shacl.SH}targetNode> <{EX}a> ; <{shacl.SH}path> <{EX}knows> ; <{shacl.SH}minCount> 1 ."
+        g = rdf.parse(shape, "turtle").branch()
+        self.assertEqual(shacl.Shapes(g.commit()).shape_count, 1)
+        g.remove_parallel_edge(EX + "S", EX + "knows", shacl.SH + "path")
+        g.add_node("knows")
+        g.add_parallel_edge(EX + "S", "knows", key=shacl.SH + "path")
+        with self.assertRaisesRegex(cg.InvalidValueError, '"knows" is not an RDF term'):
+            shacl.Shapes(g.commit())
+
+    def test_a_triple_leaves_a_union_with_the_last_graph_that_has_it(self) -> None:
+        def change(s: cg.Snapshot, removed: str, added: str = "") -> cg.Snapshot:
+            g = s.branch()
+            for name in removed:
+                g.remove_parallel_edge(EX + "a", EX + "b", rdf.edge_key(EX + "p", f"urn:{name}"))
+            for name in added:
+                g.add_parallel_edge(EX + "a", EX + "b", key=rdf.edge_key(EX + "p", f"urn:{name}"))
+            return g.commit()
+
+        start = rdf.parse(f"PREFIX : <{EX}> <urn:g> {{ :a :p :b }} <urn:h> {{ :a :p :b }}", "trig")
+        withdrawn = change(start, "g")
+        moved = change(withdrawn, "h", "g")
+        gone = change(moved, "g")
+        back = change(gone, "", "h")
+        graphs = ["urn:g", "urn:h"]
+        closed = shacl.Shapes(f"<{EX}S> <{shacl.SH}targetNode> <{EX}a> ; <{shacl.SH}closed> true .")
+        first = [ontology.reasoner(start, profile, graph=graphs) for profile in PROFILES]
+        checked = shacl.validator(start, closed, graph=graphs)
+        for target, there, lost in (
+            (withdrawn, True, False),
+            (moved, True, False),
+            (gone, False, True),
+            (back, True, True),  # in between it was gone
+        ):
+            for r in first:
+                now = r.at(target)
+                self.assertEqual((EX + "a", EX + "p", EX + "b") in now, there)
+                self.assertEqual(now.mode, "rebuild" if lost else "incremental")
+                self.assertEqual((now.stats["changed_facts"] > 0), not there)
+                self.assertEqual(f"in version {gone.version_id} " in (now.stats["reason"] or ""), lost)
+            v = checked.at(target)
+            self.assertEqual((v.result_count, v.stats["changed_triples"]), (1, 0) if there else (0, 1))
+            self.assertEqual(v.mode, "rebuild" if lost else "incremental")
+            self.assertEqual(f"in version {gone.version_id} " in (v.stats["reason"] or ""), lost)
+
     def test_validators_are_shared_by_threads(self) -> None:
         g = cg.Graph(directed=True, multigraph=True)
         doc = "".join(f"ex:n{i} a ex:Person .\n" for i in range(200))
@@ -941,6 +1003,51 @@ class PyshaclOracleTests(unittest.TestCase):
                     more += v.results != shacl.validator(snapshot, shapes).results
                     model = model.symmetric_difference(rnd.sample(pool + AXIOMS, 5))
         self.assertGreater(more, 15)  # the entailments matter
+
+    def test_pyshacl_agrees_on_blank_nodes_in_constraints(self) -> None:
+        """A blank node of a constraint is a node of the data if both are graphs of one dataset."""
+        assert rdflib is not None and pyshacl is not None
+        prefixes = f"PREFIX sh: <{shacl.SH}> PREFIX : <{EX}> "
+        component = """
+            :Is a sh:ConstraintComponent ; sh:parameter [ sh:path :is ] ; sh:validator [
+                a sh:SPARQLAskValidator ; sh:ask "ASK { FILTER ($value = $is) }" ] .
+        """
+
+        def count(data: rdflib.Graph, shapes: rdflib.Graph) -> int:
+            conforms, report, _ = pyshacl.validate(data, shacl_graph=shapes)
+            assert isinstance(report, rdflib.Graph)
+            results = len(list(report.subjects(rdflib.RDF.type, rdflib.URIRef(shacl.SH + "ValidationResult"))))
+            self.assertEqual(conforms, results == 0)
+            return results
+
+        for constraint, expected in (
+            ("sh:hasValue _:n", (1, 0)),
+            ("sh:in ( :c _:n )", (1, 0)),
+            ("sh:not [ sh:hasValue _:n ]", (0, 1)),
+            (":is _:n", (1, 0)),
+        ):
+            # The blank node is described alike in both documents, which gives it one label.
+            alike = f":x :p _:n . :S {constraint} . "
+            shape = f"{component} :S sh:targetNode :x ; sh:path :p . "
+            data = rdf.parse(prefixes + alike, "turtle")
+            shapes = rdf.parse(prefixes + alike + shape, "turtle")
+            blank = [{n for n in s.nodes() if n.startswith("_:")} for s in (data, shapes)]
+            self.assertTrue(blank[0] and blank[0] < blank[1], constraint)
+            theirs = [rdflib.Graph().parse(data=prefixes + text, format="turtle") for text in (alike, alike + shape)]
+            self.assertEqual(count(*theirs), expected[0], constraint)
+            renamed = (prefixes + alike + shape).replace("_:n", "_:m")
+            for source in (prefixes + alike + shape, shapes, renamed, rdf.parse(renamed, "turtle")):
+                v = shacl.validator(data, shacl.Shapes(source))
+                self.assertEqual(v.result_count, expected[0], constraint)
+
+            one = f"{prefixes} :shapes {{ :S {constraint} . {shape} }} :data {{ :x :p _:n . }}"
+            dataset = rdflib.Dataset()
+            dataset.parse(data=one, format="trig")
+            graphs = [dataset.graph(rdflib.URIRef(EX + name)) for name in ("data", "shapes")]
+            self.assertEqual(count(*graphs), expected[1], constraint)
+            s = rdf.parse(one, "trig")
+            v = shacl.validator(s, shacl.Shapes(s, graph=EX + "shapes"), graph=EX + "data")
+            self.assertEqual(v.result_count, expected[1], constraint)
 
     def test_changes_equal_the_differences_of_pyshacl_reports(self) -> None:
         assert rdflib is not None

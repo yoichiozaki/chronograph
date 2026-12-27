@@ -331,6 +331,26 @@ check = check.at(g.commit("Carol has a name"))
 assert check.conforms and check.mode == "incremental"
 ```
 
+A blank node that a shape names, in `sh:hasValue`, in `sh:in` or as a parameter of a constraint
+component, alone or inside a triple term, is a node of the data only if shapes and data
+[share it](rdf.md#the-mapping): if they are graphs of one snapshot, or of versions of one lineage that
+have the node in common. The blank nodes of a document, or of a snapshot with a history of its own,
+are none of the data, even where the labels are the same (as they are for nodes that are described
+alike):
+
+```python
+plant = """
+PREFIX ex: <http://example.org/>
+PREFIX sh: <http://www.w3.org/ns/shacl#>
+<urn:shapes> { ex:Pump sh:targetNode ex:pump ; sh:path ex:partOf ; sh:hasValue _:plant . }
+<urn:data> { ex:pump ex:partOf _:plant . }
+"""
+site = rdf.parse(plant, "trig")
+assert shacl.validator(site, shacl.Shapes(site, graph="urn:shapes"), graph="urn:data").conforms
+elsewhere = shacl.Shapes(plant, "trig", graph="urn:shapes")          # another plant
+assert not shacl.validator(site, elsewhere, graph="urn:data").conforms
+```
+
 Commits that change other graphs do not touch the validation. A graph that the snapshot does not
 hold is empty, and `at` follows what later versions put into it; a string that cannot name a graph
 (a literal, an IRI with a space) and a selection without any graph raise `InvalidValueError`.
@@ -360,7 +380,8 @@ literal in canonical N-Triples, see [terms](rdf.md#terms-and-values)):
 source constraint, and `results_for(node)` returns those of one focus node. `conforms` is true when there is no
 result of any severity. `report()` returns the report graph (`sh:ValidationReport` with
 `sh:conforms` and one `sh:ValidationResult` per result, paths written as SHACL paths) as the
-root snapshot of a new lineage, to serialize with `rdf.serialize`.
+root snapshot of a new lineage, to serialize with `rdf.serialize`. A blank node of the shapes graph and
+one of the data are two nodes there as well, unless they share it.
 
 ## Validating what an ontology entails
 
@@ -461,10 +482,13 @@ change can reach an unbounded number of focus nodes:
   budgets](semantics.md#work-budgets)). The candidates that it finds are validated however many they
   are, since a full validation validates them as well;
 - under the `"conservative"` policy (the default), a commit on the way removes a triple whose
-  predicate the shapes read from a graph of the data graph. That is any triple if a shape is closed, or
+  predicate the shapes read from the data graph (in a union of graphs, from the last one that has it).
+  That is any triple if a shape is closed, or
   if a query has a variable in the place of a predicate, a negated property set, or a path that may
   have length zero.
-  `"dynamic"` maintains insertions and removals alike.
+  `"dynamic"` maintains insertions and removals alike;
+- a merge on the way, or a move to another branch, changes which blank nodes of the constants in the
+  shapes the data [shares](#the-data-graph).
 
 ```python
 c = shacl.validator(v1, shapes)                 # conservative
@@ -511,7 +535,8 @@ assert since_release1.added == (new,) and list(since_release1.removed) == [missi
 The feed is the difference of two multisets, each sorted like `results`. `other` validates the same
 data graph against the same shapes (`IndexMismatchError` otherwise) anywhere in the lineage, so a
 branch compares with the version that it leaves. Two compilations of one shapes graph are the same
-shapes, and so are those of two documents that say the same with the same node IDs. The cost follows
+shapes, and so are those of two documents that say the same with the same node IDs (if they name blank
+nodes, the data must share those of both or of neither). The cost follows
 the results that `at` replaced between the two versions, not the number of all results.
 
 ## Regular expressions
@@ -583,9 +608,12 @@ each; and 294 versions in Python, 72 of them with queries and 150 with recursive
 [Mutation controls](verification.md#mutation-controls) cover the dependency search (inverse steps,
 nested shapes, queries), recursive shapes, parameters of components, target and class-hierarchy
 changes, the conservative policy, sibling versions, the counters of a rebuild, unused shapes, qualified
-value shapes, entailments that go or are no RDF, and the regular-expression engine. Selections of
+value shapes, entailments that go or are no RDF, blank nodes that shapes and data share or do not, and
+the regular-expression engine. Selections of
 graphs are checked against snapshots that hold the same triples in their default graph, version by
-version under both policies. Validators of entailments are checked at every version of random histories
+version under both policies. Shapes that name blank nodes, taken from any version of random histories
+with merges, are checked on every other version against a model that knows what each version contains.
+Validators of entailments are checked at every version of random histories
 of data and axioms, under both profiles and policies, against the snapshot that has the entailments
 written down (with a query among the shapes), and in Python against pyshacl on the closure that owlrl
 computes (`inference="rdfs"` and `"owlrl"`).
@@ -609,6 +637,13 @@ patterns and texts.
   (`ex:limits ex:latest ?max`) or from a connected variable where you can. `work` counts neither this pass
   nor the one that writes the entailments of a [reasoner](#validating-what-an-ontology-entails) down for
   queries.
+- Shapes compiled from a snapshot remember which version it is, because blank nodes may be
+  [shared](#the-data-graph) with it. So they keep the history before it (what its commits changed, not
+  the content) as long as they live. After a cut with
+  [`without_history()`](semantics.md#endless-histories-without_history) compile them from the new root to
+  let go of it; that is also the version whose blank nodes the later ones share. If a constraint names a
+  blank node, an update past a merge reads the IDs of all nodes, unless the target contains the version
+  of the shapes.
 - Recursive shapes cost an evaluation for every shape and node that the focus node leads to, and
   another one when an assumption about it turns out wrong. They use a queue, not the stack, so ways may
   be long.

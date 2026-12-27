@@ -423,7 +423,7 @@ pub(crate) fn check_alignment(alignment: &[Correspondence]) -> Result<Vec<Corres
     sorted.sort_by(|x, y| x.key().cmp(&y.key()));
     let mut seen = BTreeSet::new();
     for c in &sorted {
-        if !seen.insert(c.triple(Vocabulary::Owl)) {
+        if !seen.insert(c.checked_triple(Vocabulary::Owl)) {
             return Err(Error::InvalidArgument(format!(
                 "two correspondences state the same axiom ({c})"
             )));
@@ -456,9 +456,10 @@ pub(crate) fn check_alignment(alignment: &[Correspondence]) -> Result<Vec<Corres
 ///   correspondences and the search stays within `max_nodes`; otherwise [`RepairMethod::Auto`]
 ///   returns the greedy repair with the reason.
 ///
-/// `InvalidArgument` for confidences outside `[0, 1]`, IRIs that are not IRIs or two
-/// correspondences with the same axiom; `LimitExceeded` when `method` is `Exact` and the exact
-/// search is out of reach, or when reasoning exceeds its limits.
+/// `InvalidArgument` for confidences outside `[0, 1]`, ends that are not absolute IRIs, two
+/// correspondences with the same axiom, or a parallel edge of a default graph that is no triple
+/// ([`crate::rdf::RdfQuad::check`]); `LimitExceeded` when `method` is `Exact` and the exact search is
+/// out of reach, or when reasoning exceeds its limits.
 pub fn repair(
     a: &Snapshot,
     b: &Snapshot,
@@ -472,7 +473,7 @@ pub fn repair(
     let preexisting: BTreeSet<String> = r0.unsatisfiable_classes().into_iter().collect();
     let triples: Vec<TripleIds> = alignment
         .iter()
-        .map(|c| c.triple(Vocabulary::Owl))
+        .map(|c| c.checked_triple(Vocabulary::Owl))
         .collect();
     let mut owner = HashMap::new();
     let mut removable = Vec::new();

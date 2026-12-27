@@ -335,6 +335,7 @@ ten. A mutant that is ended at its limit is not caught, whatever its test had pr
 | a serializable update compares with a re-read tip (lost update) | `update_reruns_after_a_concurrent_write` |
 | a multigraph projects the most expensive parallel edge | `projection_is_the_cheapest_parallel_edge` |
 | a batch of cheaper parallel edges leaves the projected weight as it was | `projection_is_the_cheapest_parallel_edge` |
+| an inferred or integrated triple gives its weight to a pair that has a cheaper edge | `ontology::tests::what_is_written_keeps_the_smallest_weight_of_a_pair` (core unit) |
 | a version built in one pass takes the order of its IDs for that of their handles | `tests::a_version_filled_in_one_pass_is_the_one_that_edits_make` (core unit) |
 | multigraph change sets are applied to the projected edges directly | `multigraph_merges_recompute_the_projection` |
 | a query binds the same edge twice in one MATCH | `query_relationships_are_used_once` |
@@ -496,6 +497,10 @@ ten. A mutant that is ended at its limit is not caught, whatever its test had pr
 | an updated SHACL validator accepts an edge that is no triple, on which a new one fails | `validations_and_reasoners_fail_on_the_versions_on_which_new_ones_fail` (`tests/shacl.rs`) |
 | a moved reasoner accepts an edge that is no triple, on which a new one fails | `validations_and_reasoners_fail_on_the_versions_on_which_new_ones_fail` (`tests/shacl.rs`) |
 | SHACL shapes that no target leads to are not checked | `unused_definitions_are_checked_but_change_no_validation` (`tests/shacl.rs`) |
+| a blank node of the shapes graph equals the one of the data that has its label | `a_blank_node_of_the_shapes_graph_is_one_of_the_data_only_if_they_share_it` (`tests/shacl.rs`) |
+| a query takes a parameter for the blank node of the data that has its label | `a_blank_node_of_the_shapes_graph_is_one_of_the_data_only_if_they_share_it` (`tests/shacl.rs`) |
+| a SHACL validator goes on with the shared blank nodes of the version that it left | `validations_follow_the_blank_nodes_that_the_shapes_graph_shares_with_the_data` (`tests/shacl.rs`) |
+| a validation report makes one node of a shape and a focus node with its label | `reports_keep_the_blank_nodes_of_the_shapes_graph_and_of_the_data_apart` (`tests/shacl.rs`) |
 | a rebuilt SHACL validator reports every result as removed and inserted | `counters_report_only_the_results_that_changed` (`tests/shacl.rs`) |
 | a validator of entailments ignores the triples that are not entailed any more | `validations_of_entailments_equal_those_of_materialized_snapshots` (`tests/shacl.rs`) |
 | a validator of entailments takes a literal that has a class by entailment for a focus node | `validations_of_entailments_equal_those_of_materialized_snapshots` (`tests/shacl.rs`) |
@@ -515,6 +520,7 @@ ten. A mutant that is ended at its limit is not caught, whatever its test had pr
 | a replacement keeps the matches that a better one voids | `regex::tests::replacing_in_one_pass_equals_a_search_after_every_match` (core unit) |
 | a replacement keeps the groups of every match that a better one may void | `regex::tests::matches_that_wait_take_little_memory_and_time` (core unit) |
 | the reasoner reads the triples of graphs that were not selected | `ontology::tests::named_graphs_are_not_reasoned_over` (core unit) |
+| a triple is deleted from a union of graphs that still has it in another graph | `ontology::tests::a_triple_leaves_a_union_with_the_last_graph_that_has_it` (core unit) |
 | list rules read lists that do not end in `rdf:nil` | `ontology::tests::rules_without_their_premises_derive_nothing` (core unit) |
 | a class under one of two disjoint classes is reported unsatisfiable | `ontology::tests::class_level_rules_decide_subsumption_and_satisfiability` (core unit) |
 | generalized triples with literal subjects are reported as RDF triples | `ontology::tests::what_is_left_out_of_the_datatype_rules_makes_no_difference` (core unit) |
@@ -528,6 +534,7 @@ ten. A mutant that is ended at its limit is not caught, whatever its test had pr
 | integration records the matcher as the provenance | `ontology::tests::integration_records_provenance_and_builds_a_taxonomy` (core unit) |
 | integration drops the evidence of a correspondence whose SKOS triple another one has | `ontology::tests::correspondences_that_share_a_triple_keep_their_evidence` (core unit) |
 | blank nodes of two ontologies with the same label become one node | `ontology::tests::unions_are_rdf_merges` (core unit) |
+| a graph with a blank name is another one once the triple is gone that it had | `ontology::tests::versions_share_a_blank_node_wherever_it_is_now` (core unit) |
 | `revert` undoes a merged-in commit against the merge base (its branch's earlier commits too) | `revert_undoes_a_merged_commit_against_its_own_parent` |
 | a merge does not record the version it merged (merged-in commits cannot be reverted) | `revert_undoes_a_merged_commit_against_its_own_parent` |
 | a merge starts from the common ancestor in the tree of parents (what was undone comes back) | `a_branch_merged_again_brings_only_what_is_new` (merge) |

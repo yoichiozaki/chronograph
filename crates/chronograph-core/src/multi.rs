@@ -41,7 +41,7 @@
 //! the pair for each.
 
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
@@ -52,7 +52,7 @@ use crate::diff::GraphDiff;
 use crate::error::{Error, Result};
 use crate::graph::{Graph, Snapshot, edge_target};
 use crate::symbols::{Handle, NamesView};
-use crate::version::{Lineage, VersionId};
+use crate::version::{CommitDelta, Lineage, VersionId};
 
 /// One parallel edge of a multigraph (see the [module documentation](self)).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -97,14 +97,7 @@ pub(crate) fn decode_record(value: &Value) -> Option<(u64, Arc<Attrs>)> {
     if map.len() != 2 {
         return None;
     }
-    let weight = match map.get(WEIGHT)? {
-        Value::Int(w) => u64::try_from(*w).ok()?,
-        Value::Str(s) => {
-            let w: u64 = s.parse().ok()?;
-            (i64::try_from(w).is_err() && **s == *w.to_string()).then_some(w)?
-        }
-        _ => return None,
-    };
+    let weight = decode_weight(map)?;
     let Value::Map(attrs) = map.get(ATTRS)? else {
         return None;
     };
@@ -112,6 +105,17 @@ pub(crate) fn decode_record(value: &Value) -> Option<(u64, Arc<Attrs>)> {
         return None;
     }
     Some((weight, attrs.clone()))
+}
+
+fn decode_weight(record: &Attrs) -> Option<u64> {
+    match record.get(WEIGHT)? {
+        Value::Int(w) => u64::try_from(*w).ok(),
+        Value::Str(s) => {
+            let w: u64 = s.parse().ok()?;
+            (i64::try_from(w).is_err() && **s == *w.to_string()).then_some(w)
+        }
+        _ => None,
+    }
 }
 
 fn weight_of(value: &Value) -> u64 {
@@ -229,6 +233,49 @@ impl PairPlan {
             self.added = Arc::unwrap_or_clone(first);
         }
         self.added.insert(key, record);
+    }
+}
+
+/// The pairs that a batch concerns, in the order in which it names them.
+struct Batch {
+    pairs: Vec<PairPlan>,
+    position: HashMap<(Handle, Handle), usize>,
+}
+
+impl Batch {
+    /// For a batch of `n` edges.
+    fn new(n: usize) -> Batch {
+        Batch {
+            pairs: Vec::new(),
+            position: HashMap::with_capacity(n),
+        }
+    }
+
+    /// What the batch does to the pair of the nodes `ends` of `g`.
+    fn pair(&mut self, g: &Graph, names: &NamesView, ends: (Handle, Handle)) -> &mut PairPlan {
+        let edge = g.key(ends.0, ends.1);
+        let at = match self.position.entry(edge) {
+            Entry::Occupied(e) => *e.get(),
+            Entry::Vacant(e) => {
+                let connected = g.state.edge_count > 0;
+                let weight = connected.then(|| g.state.edge_weight(ends.0, ends.1, names));
+                let before = weight.flatten().map(|w| {
+                    let records = g.state.edge_attr_map(edge);
+                    (w, records.cloned().unwrap_or_else(empty_attrs))
+                });
+                self.pairs.push(PairPlan {
+                    ends,
+                    edge,
+                    before,
+                    shared: None,
+                    added: Attrs::new(),
+                    least: u64::MAX,
+                    automatic: 0,
+                });
+                *e.insert(self.pairs.len() - 1)
+            }
+        };
+        &mut self.pairs[at]
     }
 }
 
@@ -416,9 +463,7 @@ impl Graph {
             .collect();
         let known = self.lineage.symbols.lookup_many(&ends);
         let names = self.names_view();
-        let connected = self.state.edge_count > 0;
-        let mut pairs: Vec<PairPlan> = Vec::new();
-        let mut position: HashMap<(Handle, Handle), usize> = HashMap::with_capacity(rest.len());
+        let mut batch = Batch::new(rest.len());
         let mut keys: Vec<Arc<str>> = Vec::with_capacity(rest.len());
         let mut plain = Plain::new(rest.len());
         let mut automatic = String::new();
@@ -429,29 +474,8 @@ impl Graph {
                     .filter(|&h| self.state.contains(h))
                     .ok_or_else(|| Error::NodeNotFound(ends[j].into()))
             };
-            let (hu, hv) = (end(2 * i)?, end(2 * i + 1)?);
-            let edge = self.key(hu, hv);
-            let at = match position.entry(edge) {
-                Entry::Occupied(e) => *e.get(),
-                Entry::Vacant(e) => {
-                    let weight = connected.then(|| self.state.edge_weight(hu, hv, &names));
-                    let before = weight.flatten().map(|w| {
-                        let records = self.state.edge_attr_map(edge);
-                        (w, records.cloned().unwrap_or_else(empty_attrs))
-                    });
-                    pairs.push(PairPlan {
-                        ends: (hu, hv),
-                        edge,
-                        before,
-                        shared: None,
-                        added: Attrs::new(),
-                        least: u64::MAX,
-                        automatic: 0,
-                    });
-                    *e.insert(pairs.len() - 1)
-                }
-            };
-            let pair = &mut pairs[at];
+            let ends = (end(2 * i)?, end(2 * i + 1)?);
+            let pair = batch.pair(self, &names, ends);
             // Converted once, too: what was checked is what is written.
             let key: &str = match key.as_ref().map(N::as_ref) {
                 Some(k) if pair.has(k) => {
@@ -484,8 +508,72 @@ impl Graph {
                 pair.add(keys[i].clone(), value);
             }
         }
-        self.apply_pairs(pairs, &names);
+        self.apply_pairs(batch.pairs, &names);
         Ok(keys)
+    }
+
+    /// Adds parallel edges that are given as records, `(u, v, key, record)`, and the nodes at their
+    /// ends that are missing. Like [`Graph::add_parallel_edges`], but edges can share a record, and
+    /// one whose pair has its key already, or gets it from an edge before, is left out. All or
+    /// nothing.
+    pub(crate) fn add_records<S: AsRef<str>>(
+        &mut self,
+        edges: &[(S, S, Arc<str>, Value)],
+    ) -> Result<()> {
+        self.require_multi()?;
+        let ends = edges.iter().flat_map(|(u, v, ..)| [u, v]);
+        let ends: Vec<&str> = ends.map(AsRef::as_ref).collect();
+        self.transaction(|g| {
+            let known = g.lineage.symbols.lookup_many(&ends);
+            let there = |h: &Option<Handle>| h.is_some_and(|h| g.state.contains(h));
+            let missing = ends.iter().zip(&known).filter(|(_, h)| !there(h));
+            let missing: BTreeSet<&str> = missing.map(|(id, _)| *id).collect();
+            g.add_nodes(missing)?;
+            let handles = g.lineage.symbols.lookup_many(&ends);
+            let handle = |i: usize| handles[i].expect("a node of the workspace");
+            let names = g.names_view();
+            let mut batch = Batch::new(edges.len());
+            for (i, (_, _, key, record)) in edges.iter().enumerate() {
+                let pair = batch.pair(g, &names, (handle(2 * i), handle(2 * i + 1)));
+                if !pair.has(key) {
+                    pair.least = pair.least.min(weight_of(record));
+                    pair.add(key.clone(), record.clone());
+                }
+            }
+            batch.pairs.retain(|p| !p.added.is_empty());
+            g.apply_pairs(batch.pairs, &names);
+            Ok(())
+        })
+    }
+
+    /// Whether every pair that `delta` changes has the smallest weight of its parallel edges and
+    /// at least one of them (every pair at all without a `delta`, in the first version of a
+    /// lineage). Whatever writes projected edges itself has to see to that.
+    pub(crate) fn is_projection(&self, delta: Option<&CommitDelta>) -> bool {
+        if !self.lineage.multi {
+            return true;
+        }
+        let (state, names) = (&self.state, self.names_view());
+        let holds = |u: Handle, v: Handle| {
+            let records = state.edge_attr_map(self.key(u, v));
+            let records = records.into_iter().flat_map(|r| r.values());
+            let weights = records.map(|r| match r {
+                Value::Map(record) => decode_weight(record),
+                _ => None,
+            });
+            // (`None`, for what is no record, is less than any weight.)
+            weights.min().flatten() == state.edge_weight(u, v, &names)
+        };
+        match delta {
+            Some(delta) => {
+                delta.edges.iter().all(|c| holds(c.u, c.v))
+                    && delta.edge_attrs().iter().all(|c| holds(c.u, c.v))
+            }
+            None => state.nodes.iter().all(|(h, _)| {
+                let h = h as Handle;
+                state.out(h).iter().all(|a| holds(h, a.node))
+            }),
+        }
     }
 
     /// Adds edges between nodes of the workspace that no edge connects yet, with their weights and
