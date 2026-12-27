@@ -12,7 +12,8 @@
 //!   [`common_ancestor`].
 //! * **Changes**: [`diff`] (net structural difference of any two versions),
 //!   [`Graph::apply_diff`] (replay a change set with three-way conflict detection), [`merge()`],
-//!   [`merge_changes`] (what a merge would change).
+//!   [`merge_changes`] (what a merge would change), and [`Nodes`] for graphs whose nodes are implied
+//!   by their edges, like those that hold RDF.
 //! * **Incremental indexes**: [`ShortestPaths`] (single source, or single target with
 //!   [`Direction::Reverse`]) and [`Components`] (undirected or weak connectivity) move to
 //!   descendant versions with `at()`. [`UpdatePolicy::Conservative`] (default) repairs

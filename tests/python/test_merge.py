@@ -363,24 +363,27 @@ class RandomMerges(unittest.TestCase):
 
     def test_merges_whose_nodes_follow_from_their_edges_match_the_oracle(self) -> None:
         outcomes = {"merged": 0, "conflict": 0, "nodes": 0}
-        pool = [f"n{i}" for i in range(5)]
+        pool = [f"n{i}" for i in range(4)]
 
-        def commit(g: cg.Graph) -> cg.Snapshot:
+        def edited(rng: random.Random, g: cg.Graph) -> cg.Snapshot:
+            """A commit that adds, changes and takes a few edges, and leaves no node alone."""
+            for _ in range(rng.randint(2, 5)):
+                u, v = rng.choice(pool), rng.choice(pool)
+                g.add_nodes(n for n in {u, v} if not g.has_node(n))
+                if not g.has_edge(u, v):
+                    g.add_edge(u, v, rng.randrange(3))
+                elif rng.randrange(3):
+                    g.remove_edge(u, v)
+                else:
+                    g.set_weight(u, v, rng.randrange(3))
             nodes, edges = content(g.commit())
             g.remove_nodes(nodes - {end for pair in edges for end in pair})
             return g.commit()
 
         for seed in range(600):
             rng = random.Random(seed)
-            g = cg.Graph(directed=seed % 2 == 0)
-            g.add_nodes(pool)
-            for _ in range(5):
-                random_edits(rng, g, pool)
-            root = commit(g)
-            ours, theirs = root.branch(), root.branch()
-            random_edits(rng, ours, pool)
-            random_edits(rng, theirs, pool)
-            b, o, t = root, commit(ours), commit(theirs)
+            b = edited(rng, cg.Graph(directed=seed % 2 == 0))
+            o, t = edited(rng, b.branch()), edited(rng, b.branch())
             every = frozenset(pool)
             expected = three_way(*((every, content(s)[1]) for s in (b, o, t)))
             for pair in ((o, t), (t, o)):

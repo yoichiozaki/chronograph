@@ -9,6 +9,10 @@ Annotations with literal values (``:s :p :o {| :source "A" |}``) become the attr
 triple's edge. Blank nodes get stable labels derived from RDFC-1.0 hashes, so isomorphic
 documents give equal ``content_digest()`` values. See ``docs/rdf.md`` for the full mapping.
 
+Wherever versions or changes of RDF are combined (``merge``, ``merge_changes``, ``Graph.apply_diff``,
+``rebase``, ``amend``, ``revert``, ``Repository.publish`` and ``Repository.transaction``), pass
+``implied_nodes=True``: a term is there as long as a triple has it.
+
 Example::
 
     from chronograph import rdf

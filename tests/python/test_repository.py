@@ -658,7 +658,7 @@ class Publish(RepoTest):
         # Both have annotated the same triple.
         notes = [root.branch(), root.branch()]
         for i, work in enumerate(notes):
-            work.set_parallel_edge("urn:x", '"a"', "urn:p", 1, {"urn:note": i})
+            work.set_parallel_edge("urn:x", '"a"', "urn:p", attrs={"urn:note": i})
         three, four = (work.commit() for work in notes)
         for write in (publish, transaction):
             for first, second in ((one, two), (two, one), (three, four)):

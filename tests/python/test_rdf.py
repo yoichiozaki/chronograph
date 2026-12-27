@@ -907,12 +907,20 @@ class AgainstRdflib(unittest.TestCase):
 
         def triples(snapshot: cg.Snapshot) -> set[Any]:
             read = _rdflib_graph(rdf.serialize(snapshot, "ntriples"), "nt")
-            nodes = {rdf.term(node) for node in snapshot.nodes()}
-            self.assertEqual({str(n) for n in nodes}, {str(n) for s, _, o in read for n in (s, o)})
+            terms = {rdf.term(node).value for node in snapshot.nodes()}
+            self.assertEqual(terms, {str(term) for s, _, o in read for term in (s, o)})
             return set(read)
 
         def three_way(ours: set[Any], before: set[Any], after: set[Any]) -> set[Any]:
             return ours - (before - after) | (after - before)
+
+        def replayed(on: set[Any], tip: cg.Snapshot, base: str) -> set[Any]:
+            """``on`` with the commits after ``base`` up to ``tip``, one after the other."""
+            if tip.version_id == base:
+                return on
+            parent = tip.parent()
+            assert parent is not None
+            return three_way(replayed(on, parent, base), read[parent.version_id], read[tip.version_id])
 
         def apply(on: cg.Snapshot, changes: cg.Diff) -> cg.Snapshot:
             work = on.branch()
@@ -936,25 +944,23 @@ class AgainstRdflib(unittest.TestCase):
             root, *others = versions
             read = {v.version_id: triples(v) for v in versions}
             for a, b in itertools.permutations(others, 2):
-                bases = cg.merge_bases(a, b)
-                base = read[bases[0]]
+                (base,) = cg.merge_bases(a, b)
                 ours, theirs = read[a.version_id], read[b.version_id]
-                expected = three_way(ours, base, theirs)
+                expected = three_way(ours, read[base], theirs)
                 with self.subTest(seed=seed, ours=a.version_id, theirs=b.version_id):
                     merged = cg.merge(a, b, implied_nodes=True)
                     self.assertEqual(triples(merged), expected)
                     self.assertEqual(triples(apply(a, cg.merge_changes(a, b, implied_nodes=True))), expected)
                     self.assertEqual(triples(apply(a, cg.diff(a, b))), theirs)
-                    # A commit that is made again on another version, undone, or corrected.
-                    self.assertEqual(triples(cg.rebase(b, a, implied_nodes=True)), expected)
+                    # Commits that are made again, undone or corrected.
+                    self.assertEqual(triples(cg.rebase(b, a, implied_nodes=True)), replayed(ours, b, base))
                     self.assertEqual(triples(cg.revert(merged, merged.version_id, implied_nodes=True)), ours)
                     parent = b.parent()
                     assert parent is not None
                     undone = three_way(expected, theirs, read[parent.version_id])
                     self.assertEqual(triples(cg.revert(merged, b.version_id, implied_nodes=True)), undone)
-                    change = cg.diff(root, a)
-                    amended = cg.amend(b, root.version_id, change, implied_nodes=True)
-                    self.assertEqual(triples(amended), three_way(ours, read[root.version_id], theirs))
+                    amended = cg.amend(b, root.version_id, cg.diff(root, a), implied_nodes=True)
+                    self.assertEqual(triples(amended), replayed(ours, b, root.version_id))
                     try:
                         triples(cg.merge(a, b))
                     except (cg.MergeConflictError, cg.InvalidValueError):

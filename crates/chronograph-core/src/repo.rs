@@ -2178,6 +2178,8 @@ impl Repository {
     /// the tip's history holds no commit of `snapshot`'s; `RefConflict` with `expected: base` and
     /// `actual: None` if the ref no longer exists, because there is no tip to replay on and
     /// creating the ref again would undo its deletion (publish with `base` `None` to do that).
+    ///
+    /// For versions that hold RDF, use [`Repository::publish_with`] and [`Nodes::Implied`].
     pub fn publish(
         &self,
         name: &str,
@@ -2189,7 +2191,7 @@ impl Repository {
 
     /// [`Repository::publish`], and `nodes` tells whether nodes are implied by their edges when the
     /// commits are replayed ([`crate::rebase_with`]). Always say so for versions that hold RDF: then
-    /// the commits of two writers conflict only if they give one triple different annotations.
+    /// two writers conflict only if they have changed the same triple in different ways.
     pub fn publish_with(
         &self,
         name: &str,

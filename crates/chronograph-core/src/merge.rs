@@ -225,6 +225,8 @@ impl Graph {
     /// fails with `DuplicateNode` / `DuplicateEdge` / `DuplicateAttribute`, an empty node ID with
     /// `EmptyNodeId`.
     ///
+    /// For a graph that holds RDF, use [`Graph::apply_diff_with`] and [`Nodes::Implied`].
+    ///
     /// ```
     /// use chronograph_core::{Graph, diff};
     ///
@@ -738,6 +740,8 @@ impl Graph {
 /// [`merge_changes`] tells beforehand what a merge changes. `LimitExceeded` if two branches have
 /// merged each other about 100 times and both had changed one element each time, without a conflict:
 /// then it takes too long to find its base.
+///
+/// For versions that hold RDF, use [`merge_with`] and [`Nodes::Implied`].
 ///
 /// ```
 /// use chronograph_core::{Graph, merge};

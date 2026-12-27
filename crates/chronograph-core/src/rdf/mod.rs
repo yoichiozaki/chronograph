@@ -26,6 +26,11 @@
 //! is exactly the triple-level change between two releases. [`append_into`] adds a document
 //! instead: the RDF merge, which keeps the blank nodes of the two apart.
 //!
+//! A term is there as long as a triple has it. A graph keeps a node until somebody removes it, so say
+//! wherever changes come together that nodes are implied by their edges: pass
+//! [`crate::Nodes::Implied`] to [`crate::merge_with`], [`crate::rebase_with`], [`crate::revert_with`]
+//! and every other function that takes it.
+//!
 //! [`serialize`] is the inverse: `parse(serialize(s)) == s` for every snapshot made by
 //! [`parse`] or [`load_into`]. Snapshots that RDF cannot represent are rejected with a clear
 //! error, never written partially: node attributes, isolated nodes, weights other than 1, keys

@@ -408,7 +408,7 @@ impl PyRepository {
     /// (``actual`` is None) and it stays deleted: publish with ``base=None`` to create it again.
     /// Use ``update`` for read-modify-write. ``implied_nodes=True`` lets nodes follow from their edges
     /// in a replay (see ``Graph.apply_diff``). Always pass it for RDF: then two writers conflict only
-    /// where they annotate one triple in different ways. Returns the published version.
+    /// if they have changed the same triple in different ways. Returns the published version.
     #[pyo3(signature = (name, snapshot, *, base, implied_nodes = false))]
     fn publish(
         &self,

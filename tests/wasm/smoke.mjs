@@ -575,7 +575,8 @@ check("versions of RDF are merged by their triples", () => {
   assert.equal(nt(merged.snapshot), '<urn:y> <urn:q> "d" .\n');
   assert.equal(cg.merge(two, one, "both", undefined, implied).digest, merged.digest);
   assert.deepEqual(cg.mergeChanges(one, two, implied), cg.diff(one, merged.snapshot));
-  assert.throws(() => cg.merge(one, two, "both", undefined, { impliedNodes: true }), (e) => e.name === "RequestError");
+  // A field that the operation does not know is no wish that gets lost.
+  assert.throws(() => cg.merge(one, one, "both", undefined, { impliedNodes: true }), (e) => e.name === "RequestError");
 });
 
 check("RDF documents are appended with blank nodes of their own", () => {
