@@ -86,7 +86,8 @@ TspMethod: TypeAlias = Literal[
 """The methods of :func:`chronograph.algorithms.traveling_salesman_problem`."""
 
 RelationKind: TypeAlias = Literal["<=", "==", ">="]
-"""The relations of the constraints of :func:`chronograph.algorithms.linear_program`."""
+"""The relations of the constraints of :func:`chronograph.algorithms.linear_program` and
+:class:`chronograph.algorithms.LinearProgram`."""
 
 FlowObjectiveKind: TypeAlias = Literal["max_total", "max_concurrent", "min_cost"]
 """The objectives of :func:`chronograph.algorithms.multicommodity_flow`."""

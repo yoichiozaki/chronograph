@@ -1,53 +1,72 @@
-//! The two number types the simplex engine runs on: `f64` for the guiding solve and
-//! [`Rational`] for the exact one. Tolerances only exist for `f64`; the exact type compares
-//! exactly.
+//! The numbers of the simplex engine: `f64` for the guiding solve and [`Rational`] for the exact one,
+//! and for factorizations also the residues modulo a prime (see [`super::lift`]). Tolerances only
+//! exist for `f64`; the exact types compare exactly.
 
 use std::cmp::Ordering;
 use std::fmt;
 
 use crate::rational::Rational;
 
-/// Arithmetic the factorization and the simplex need.
-pub(crate) trait Num: Clone + fmt::Debug + PartialEq {
-    /// Whether comparisons are exact (no tolerances).
-    const EXACT: bool;
-    fn zero() -> Self;
+/// What a factorization computes with. The default value is zero.
+pub(crate) trait Field: Clone + Default + fmt::Debug + PartialEq {
     fn one() -> Self;
     fn is_zero(&self) -> bool;
     fn add(&self, o: &Self) -> Self;
     fn sub(&self, o: &Self) -> Self;
-    fn div(&self, o: &Self) -> Self;
+    fn mul(&self, o: &Self) -> Self;
     fn neg(&self) -> Self;
-    /// `self -= a * b`; for `f64` a result that is only cancellation noise becomes zero.
+    /// `1 / self`, for a nonzero value.
+    fn inverse(&self) -> Self;
+    /// `self -= a * b`
     fn sub_mul(&mut self, a: &Self, b: &Self);
-    /// `self += a * b`, with the same noise rule.
+    /// `self += a * b`
     fn add_mul(&mut self, a: &Self, b: &Self);
+
+    fn zero() -> Self {
+        Self::default()
+    }
+
+    /// Whether the value is zero, for `f64` also if it is what rounding left of zero.
+    fn is_negligible(&self) -> bool {
+        self.is_zero()
+    }
+
+    /// The size that makes a good pivot: exact numbers are all alike.
+    fn magnitude(&self) -> f64 {
+        1.0
+    }
+
+    /// The cost of computing with the value: its length in bits for rationals.
+    fn length(&self) -> u64 {
+        0
+    }
+}
+
+/// The ordered numbers of the simplex methods.
+pub(crate) trait Num: Field {
+    /// Whether comparisons are exact (no tolerances).
+    const EXACT: bool;
     fn sign(&self) -> Ordering;
     fn cmp(&self, o: &Self) -> Ordering;
     /// The value as an `f64` (heuristics only).
     fn approx(&self) -> f64;
-    /// The cost of computing with the value: its size in bits for rationals (pivot choice keeps
-    /// numbers small), 0 for `f64`.
-    fn size(&self) -> u64;
-}
+    /// The number with the value of a finite `f64`.
+    fn from_f64(x: f64) -> Self;
 
-/// `x + y`, or zero when that is only cancellation noise. The comparison is strict so that an
-/// overflow (`inf < inf` is false) stays infinite, for the simplex to notice.
-fn sum(x: f64, y: f64) -> f64 {
-    let r = x + y;
-    if r.abs() < 1e-14 * x.abs().max(y.abs()) {
-        0.0
-    } else {
-        r
+    fn div(&self, o: &Self) -> Self {
+        self.mul(&o.inverse())
+    }
+
+    fn abs(&self) -> Self {
+        if self.sign() == Ordering::Less {
+            self.neg()
+        } else {
+            self.clone()
+        }
     }
 }
 
-impl Num for f64 {
-    const EXACT: bool = false;
-
-    fn zero() -> Self {
-        0.0
-    }
+impl Field for f64 {
     fn one() -> Self {
         1.0
     }
@@ -60,18 +79,32 @@ impl Num for f64 {
     fn sub(&self, o: &Self) -> Self {
         self - o
     }
-    fn div(&self, o: &Self) -> Self {
-        self / o
+    fn mul(&self, o: &Self) -> Self {
+        self * o
     }
     fn neg(&self) -> Self {
         -self
     }
+    fn inverse(&self) -> Self {
+        1.0 / self
+    }
     fn sub_mul(&mut self, a: &Self, b: &Self) {
-        *self = sum(*self, -(a * b));
+        *self -= a * b;
     }
     fn add_mul(&mut self, a: &Self, b: &Self) {
-        *self = sum(*self, a * b);
+        *self += a * b;
     }
+    fn is_negligible(&self) -> bool {
+        f64::abs(*self) < 1e-14
+    }
+    fn magnitude(&self) -> f64 {
+        f64::abs(*self)
+    }
+}
+
+impl Num for f64 {
+    const EXACT: bool = false;
+
     fn sign(&self) -> Ordering {
         self.partial_cmp(&0.0).unwrap_or(Ordering::Equal)
     }
@@ -81,17 +114,18 @@ impl Num for f64 {
     fn approx(&self) -> f64 {
         *self
     }
-    fn size(&self) -> u64 {
-        0
+    fn from_f64(x: f64) -> Self {
+        x
+    }
+    fn div(&self, o: &Self) -> Self {
+        self / o
+    }
+    fn abs(&self) -> Self {
+        f64::abs(*self)
     }
 }
 
-impl Num for Rational {
-    const EXACT: bool = true;
-
-    fn zero() -> Self {
-        Rational::zero()
-    }
+impl Field for Rational {
     fn one() -> Self {
         Rational::one()
     }
@@ -104,11 +138,14 @@ impl Num for Rational {
     fn sub(&self, o: &Self) -> Self {
         self - o
     }
-    fn div(&self, o: &Self) -> Self {
-        self / o
+    fn mul(&self, o: &Self) -> Self {
+        self * o
     }
     fn neg(&self) -> Self {
         -self
+    }
+    fn inverse(&self) -> Self {
+        self.recip().expect("a nonzero number")
     }
     fn sub_mul(&mut self, a: &Self, b: &Self) {
         if a.is_zero() || b.is_zero() {
@@ -122,6 +159,14 @@ impl Num for Rational {
         }
         *self = &*self + &(a * b);
     }
+    fn length(&self) -> u64 {
+        self.numer().bits() + self.denom().bits()
+    }
+}
+
+impl Num for Rational {
+    const EXACT: bool = true;
+
     fn sign(&self) -> Ordering {
         self.signum()
     }
@@ -131,7 +176,7 @@ impl Num for Rational {
     fn approx(&self) -> f64 {
         self.to_f64()
     }
-    fn size(&self) -> u64 {
-        self.numer().bits() + self.denom().bits()
+    fn from_f64(x: f64) -> Self {
+        Rational::from_f64(x).expect("a finite number")
     }
 }

@@ -2013,3 +2013,94 @@ Short record of reversible decisions and their tradeoffs. Newest last.
       copy the graph); a deadline in the options of single functions (Datalog, SPARQL and others have limits
       of work instead, which do not depend on the speed of the machine); `extern "C-unwind"` handlers that
       leave a call from inside of a signal.
+107. **What a user has not changed is not sent, and one thing is taken for one thing only (0.5, second
+    review of the Playground and the WebAssembly build).** Four of its findings had one cause: a form, a
+    staged edit and a list kept copies of an edge from the time when it was picked. The others were
+    about values that the wrapper or the protocol took for something else.
+    - **Staged edits are operations that are applied anew.** Each holds the names that it is about and
+      what the user changed, down to single attributes, and the list is applied to the head whenever the
+      list or the head changes. Complete edits exist only at that moment, for the commit. So unstaging an
+      edit, a merge and a revert need no code that corrects others: there is nothing to correct. Rejected:
+      refreshing the copies in each of the four places (the next feature that moves the head would be the
+      fifth), and complete edits that are adjusted when another one goes (which part of them the user
+      meant is lost by then).
+    - **An edit that has lost what it is about is marked, not dropped.** It stays with the reason, and
+      nothing is committed until the user unstages it. Edits are found out that way where the page needs
+      the state anyway, for parallel edges. For all others the engine stays the judge, when it gets them
+      together: rules that are written twice drift apart.
+    - **A generated key is settled when the edge is staged**, by the engine's rule. If it were settled
+      by the commit, unstaging one new edge would give its number to the next one, and an edit of the
+      first would change the second.
+    - **The form shows the edge that it names**, on the head with the staged edits, until the user writes
+      into a field. "Set" makes the edge what the form shows, so nobody has to know what was written and
+      what was filled in, and the edit keeps the difference. Rejected: comparing with what the form showed
+      at first (a value could then be visible in the form, be "set", and not arrive).
+    - **The page reads the notation that it writes**: JSON, and `NaN`, `Infinity` and `-Infinity`, which
+      JSON lacks. Rejected: strings or tags for these numbers in the forms (a second notation, and a
+      string that looks like one could not be told apart).
+    - **A tagged number is a number everywhere.** `{"$int": "3"}` where an object belongs is refused like
+      `3`. Rejected: refusing it for attributes only (parameters, arguments and maps by node ID are read
+      by the same function, and had the same defect).
+    - **Changes of a part keep the rest, in the protocol as well.** `set_parallel_edge` takes the weight,
+      the attributes or both, as in Python. That a missing part means "none" can be seen in no request.
+    - **Plain objects are recognized by what they inherit**, which is nothing or an `Object.prototype`, of
+      any realm. All others are refused. What is not enumerable is not sent, as in `JSON.stringify`:
+      frameworks keep their notes in such properties. A `Map` is recognized by its class or its tag and
+      read through its own iteration, because proxies and drafts keep their entries elsewhere.
+96. **Exact programs at the speed of floating point, solved again from a basis (#459, #269).** Decision
+    67 left a plain simplex behind, which took minutes for a concurrent flow on a 30 × 30 grid, and a
+    solver that knew nothing of the program before.
+    - **A basis is a hint without numbers (#459).** It holds one state per variable and constraint, so
+      it fits a program with other costs, bounds and right-hand sides, can be stored and compared, and
+      cannot make an answer wrong: the certificate is checked against the program at hand. One that
+      is smaller than the program is taken for an earlier state of it, one that is larger is refused,
+      and whatever else does not fit is repaired. Rejected: tying a basis to its program by an ID (a
+      program built anew, or read back in another process, would have none that fits); a solver object
+      that keeps its factorization (state between calls that nobody sees, for a part of the time that
+      is small by now); coefficients that change (the basis would say little about the new program, and
+      copies could not share them).
+    - **Programs as handles in WebAssembly.** `lp_create`, `lp_update` and `lp_solve` keep a program in
+      the session like a snapshot, because sending it with every scenario costs more than solving it.
+      `linear_program` takes and returns a basis as well, for callers that do not want to keep state.
+    - **Two simplex methods.** After a change of right-hand sides or bounds the last basis is dual
+      feasible, after a change of costs or with new columns primal feasible, so each case has its
+      method, and any basis is served by the dual method followed by the primal one. Steepest-edge
+      prices, the long-step ratio test and changed costs give the dual method as many pivots as HiGHS
+      takes; the exact dual method takes the largest infeasibility, because it only corrects. Rejected:
+      the composite phase 1 of decision 67 (it treats a slightly infeasible basis like any other);
+      partial pricing (a scan of the prices is cheap next to a pivot, and a worse choice costs pivots);
+      steepest edge in the primal method (its weights cost one more solve per pivot than those of devex,
+      with which it takes as many pivots as that of HiGHS).
+    - **Lifting instead of a rational factorization.** The numbers in a rational LU are determinants. On
+      a 50 × 50 grid it took 100 s where the solution, found by p-adic lifting, takes 0.2 s. The digits
+      are taken for the solution only when a bound on both sides of the system makes that certain, so
+      there is no probability in it. The integers have any length; words are the fast case. Rejected: a
+      check of the lifted solution by multiplication (the bound costs nothing); several primes and the
+      Chinese remainder theorem (a factorization for every word of the result instead of one).
+    - **The certificate is checked as before**, from the definitions and against the program as it was
+      given, but with every vector over one denominator, so that the sums are sums of integers. Sums of
+      fractions take a gcd for every term, which was more than half of the time of a solve from a good
+      basis.
+    - **Refinement before exact pivots.** What the tolerances of floating point hide is found by looking
+      again from the exact solution, with the errors magnified, which takes a few more pivots in
+      floating point. The exact simplex stays for what that cannot settle, for `float_guidance=False`,
+      and as the method that terminates on every input.
+    - **First paths from prices, not from the master problem.** Column generation spent its rounds on
+      finding prices. A few passes of the multiplicative-weights method find nearly the right ones
+      without a linear program, and the paths on the way: 3 rounds instead of 136 for the largest
+      concurrent flow of 100 commodities. It is the approximation scheme that decision 67 rejected as an
+      answer, used as a start. Of equally short paths the one with the fewest edges is taken: a master
+      problem without many prices makes every detour a shortest path, and columns that take one get in
+      each other's way (17 s instead of 0.9 s on a 20 × 20 grid before the passes existed). Rejected:
+      smoothing the prices between rounds (no gain after the passes); passes from the duals in every
+      round (fewer rounds, but larger master problems and nearly as many pivots); stopping the master
+      problem early to price more often (more columns than it saves pivots).
+    - **Phase 1 only where it is needed.** Minimum costs start with a price on what is not routed, which
+      looks for room and for cheap paths at the same time, where phase 1 looked for room alone and
+      phase 2 then left most of its paths again. Floating point can take a demand for routed that is
+      not, and the price can be too low for a path that is the only one, so phase 1 remains for what
+      this start does not settle, and for the proof that demands cannot be routed.
+    - **Costs.** No presolve, and two methods, a prime field and a refinement to maintain. What is left
+      of the time of a solve from a good basis is the exact part and the certificate, a few microseconds
+      per variable. Several solutions can be optimal, and the engine returns other ones of them than
+      before.

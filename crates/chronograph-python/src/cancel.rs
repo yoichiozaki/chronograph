@@ -241,7 +241,7 @@ impl<'py, T: IntoPyObject<'py>> IntoPyObject<'py> for Checked<'_, T> {
 /// The items of an iterable, with a [`check`] now and then.
 pub(crate) fn items<'py>(
     obj: &Bound<'py, PyAny>,
-) -> PyResult<impl Iterator<Item = PyResult<Bound<'py, PyAny>>>> {
+) -> PyResult<impl Iterator<Item = PyResult<Bound<'py, PyAny>>> + use<'py>> {
     let (py, objects) = (obj.py(), Objects::default());
     Ok(obj.try_iter()?.map(move |item| {
         objects.next(py)?;

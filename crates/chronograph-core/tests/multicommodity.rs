@@ -226,7 +226,8 @@ fn check_certificate(s: &Snapshot, list: &[Commodity], result: &MulticommodityFl
         let dst = a.nodes.iter().position(|x| *x == c.sink).unwrap();
         let mut dist: Vec<Option<Rational>> = vec![None; n];
         dist[src] = Some(r(0));
-        for _ in 0..n {
+        let mut changed = true;
+        while std::mem::take(&mut changed) {
             for &(u, v, e) in &a.arcs {
                 if let Some(du) = dist[u].clone() {
                     let mut w = &du + &len[e];
@@ -235,6 +236,7 @@ fn check_certificate(s: &Snapshot, list: &[Commodity], result: &MulticommodityFl
                     }
                     if dist[v].as_ref().is_none_or(|dv| w < *dv) {
                         dist[v] = Some(w);
+                        changed = true;
                     }
                 }
             }
@@ -290,10 +292,28 @@ fn one_commodity_equals_the_maximum_flow() {
     }
 }
 
+/// The same problem with another capacity, unit cost or demand.
+fn changed(rng: &mut Rng, s: &Snapshot, list: &[Commodity]) -> (Snapshot, Vec<Commodity>) {
+    let (mut g, mut list) = (s.branch(), list.to_vec());
+    let edges = s.edges();
+    let (u, v, w) = &edges[rng.int(0, edges.len() as i64 - 1) as usize];
+    match rng.int(0, 2) {
+        0 => g.set_weight(u, v, (w + rng.int(1, 3) as u64) % 7).unwrap(),
+        1 => g.set_edge_attr(u, v, "cost", rng.int(0, 4)).unwrap(),
+        _ => {
+            let k = rng.int(0, list.len() as i64 - 1) as usize;
+            list[k].demand = Some(r(rng.int(0, 7)));
+        }
+    }
+    (g.commit("changed"), list)
+}
+
 #[test]
 fn random_instances_match_the_arc_formulation() {
     let mut rng = Rng(7);
+    let mut changes = Rng(8);
     let mut checked = [0usize; 3];
+    let mut accepted = [[0usize; 2]; 3];
     for case in 0..240 {
         let directed = case % 2 == 0;
         let n = rng.int(3, 7) as usize;
@@ -322,8 +342,20 @@ fn random_instances_match_the_arc_formulation() {
         check_certificate(&s, &list, &got);
         got.verify(&s, &list).unwrap();
         checked[case % 3] += 1;
+        // It proves something about another problem only if the answer there is the same.
+        for _ in 0..6 {
+            let (s, list) = changed(&mut changes, &s, &list);
+            let proved = got.verify(&s, &list).is_ok();
+            if proved {
+                check_certificate(&s, &list, &got);
+                let expected = arc_program(&s, &list, &objective);
+                assert_eq!(got.value(), expected.as_ref(), "case {case} {objective:?}");
+            }
+            accepted[case % 3][usize::from(proved)] += 1;
+        }
     }
     assert!(checked.iter().all(|&c| c >= 60), "{checked:?}");
+    assert!(accepted.iter().flatten().all(|&c| c >= 60), "{accepted:?}");
 }
 
 /// Every simple path of a commodity, as arc lists.
@@ -613,6 +645,125 @@ fn demands_beyond_the_float_range() {
         assert_eq!(got.value(), value.as_ref());
         check_certificate(&s, &list, &got);
     }
+}
+
+/// A square grid with capacities of 5 to 30 `unit`s, costs made from 1 to 9 by `cost`, and 30
+/// commodities between random nodes with demands of 1 to 6 `unit`s.
+fn grid(unit: u64, cost: impl Fn(i64) -> Value) -> (Snapshot, Vec<Commodity>) {
+    let mut rng = Rng(269);
+    let side = 12;
+    let name = |i: usize| format!("n{:02}_{:02}", i / side, i % side);
+    let names: Vec<String> = (0..side * side).map(name).collect();
+    let mut g = Graph::undirected();
+    g.add_nodes(names.iter().map(String::as_str)).unwrap();
+    for u in 0..side * side {
+        let below = (u + side < side * side).then_some(u + side);
+        let right = (u % side + 1 < side).then_some(u + 1);
+        for v in below.into_iter().chain(right) {
+            let capacity = rng.int(5, 30) as u64 * unit;
+            g.add_edge(&names[u], &names[v], capacity).unwrap();
+            let c = cost(rng.int(1, 9));
+            g.set_edge_attr(&names[u], &names[v], "cost", c).unwrap();
+        }
+    }
+    let list = (0..30)
+        .map(|_| {
+            let s = rng.int(0, 143);
+            let t = (s + rng.int(1, 143)) % 144;
+            let demand = &r(rng.int(1, 6)) * &Rational::from(unit);
+            Commodity::new(name(s as usize), name(t as usize), Some(demand))
+        })
+        .collect();
+    (g.commit("grid"), list)
+}
+
+/// Networks that are too large for the other oracles, where the certificate proves the value: a few
+/// rounds are enough, and the exact simplex has nothing to correct, whatever the units are and even
+/// where paths differ in cost by less than the rounding error of an `f64`.
+#[test]
+fn larger_networks_take_few_rounds() {
+    let mut values = Vec::new();
+    for (unit, tenths) in [(1, false), (1 << 50, false), (1, true)] {
+        let (s, list) = grid(unit, |c| match tenths {
+            true => Value::Float(c as f64 / 10.0),
+            false => Value::Int(c),
+        });
+        for objective in [
+            FlowObjective::MaxTotal,
+            FlowObjective::MaxConcurrent,
+            FlowObjective::MinCost("cost".into()),
+        ] {
+            let got = multicommodity_flow(&s, &list, objective.clone()).unwrap();
+            assert_eq!(got.status(), LpStatus::Optimal);
+            check_certificate(&s, &list, &got);
+            let stats = got.stats();
+            assert!(
+                stats.rounds <= 10 && stats.float_pivots <= 300 && stats.exact_pivots == 0,
+                "{objective:?} {unit}: {stats:?}"
+            );
+            values.push(got.value().unwrap().clone());
+        }
+    }
+    let large = Rational::from(1u64 << 50);
+    assert_eq!(values[3], &values[0] * &large);
+    assert_eq!(values[4], values[1]);
+    assert_eq!(values[5], &values[2] * &large);
+    let tenths = &values[8] * &r(10);
+    let off = (&tenths - &values[2]).abs();
+    assert!(off.is_positive() && off.to_f64() < 1e-9 * values[2].to_f64());
+}
+
+/// Where the best paths of all commodities fit together, nobody looks for others.
+#[test]
+fn flows_without_congestion_take_one_path_each() {
+    let (s, mut list) = grid(1, Value::Int);
+    for c in &mut list {
+        c.demand = c.demand.as_ref().map(|d| d / &r(10));
+    }
+    let cost = FlowObjective::MinCost("cost".into());
+    for objective in [FlowObjective::MaxTotal, cost] {
+        let got = multicommodity_flow(&s, &list, objective).unwrap();
+        check_certificate(&s, &list, &got);
+        let stats = got.stats();
+        assert_eq!((stats.columns, stats.rounds), (30, 1), "{stats:?}");
+    }
+}
+
+/// Demands that all fit or just do not, by less than an `f64` shows or only on a path that costs far
+/// more than the others.
+#[test]
+fn demands_at_the_limit_of_what_can_be_routed() {
+    let (one, dear) = (r(1), r(1_000_000_000));
+    let hair = &one / &Rational::from(10u64.pow(19));
+    // Both commodities use the arc m → n, and the second one has an arc of its own if `detour`.
+    let route = |capacity: u64, detour: bool, second: &Rational| {
+        let mut g = Graph::directed();
+        g.add_nodes(["a", "b", "c", "d", "m", "n"]).unwrap();
+        let mut arcs = vec![("a", "m", 9, 1), ("c", "m", 9, 1), ("m", "n", capacity, 1)];
+        arcs.extend([("n", "b", 9, 1), ("n", "d", 9, 1)]);
+        if detour {
+            arcs.push(("c", "d", 9, 1_000_000_000));
+        }
+        for (u, v, capacity, cost) in arcs {
+            g.add_edge(u, v, capacity).unwrap();
+            g.set_edge_attr(u, v, "cost", Value::Int(cost)).unwrap();
+        }
+        let s = g.commit("shared");
+        let list = [
+            Commodity::new("a", "b", Some(r(1))),
+            Commodity::new("c", "d", Some(second.clone())),
+        ];
+        let cost = FlowObjective::MinCost("cost".into());
+        let got = multicommodity_flow(&s, &list, cost).unwrap();
+        check_certificate(&s, &list, &got);
+        (got.value().cloned(), got.bound().clone())
+    };
+    let less = &one - &hair;
+    assert_eq!(route(2, false, &less).0, Some(&r(3) * &(&one + &less)));
+    // What cannot be routed is the bound that the certificate proves.
+    assert_eq!(route(2, false, &(&one + &hair)), (None, hair.clone()));
+    assert_eq!(route(1, true, &one).0, Some(&r(3) + &dear));
+    assert_eq!(route(1, true, &hair).0, Some(&r(3) + &(&dear * &hair)));
 }
 
 #[test]

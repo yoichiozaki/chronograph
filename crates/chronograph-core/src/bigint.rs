@@ -3,8 +3,8 @@
 //! Values that fit an `i64` are stored inline; larger ones as a sign and a magnitude of 32-bit
 //! limbs (least significant first). The representation is canonical (every value has exactly
 //! one), so equality and hashing are structural. Multiplication is schoolbook, division is
-//! Knuth's algorithm D (TAOCP vol. 2, 4.3.1) and the greatest common divisor is Euclid's
-//! algorithm on limbs that finishes with Stein's binary algorithm once both operands fit 128
+//! Knuth's algorithm D (TAOCP vol. 2, 4.3.1) and the greatest common divisor is Lehmer's variant
+//! of Euclid's algorithm, which finishes with Stein's binary algorithm once both operands fit 128
 //! bits.
 
 use std::cmp::Ordering;
@@ -100,6 +100,37 @@ impl BigInt {
             (m >> 64) as u32,
             (m >> 96) as u32,
         ];
+        Self::from_parts(neg, mag)
+    }
+
+    /// The number whose digits in `base`, below `2^62`, are given from the highest to the lowest; they
+    /// may be negative, but at most half the base.
+    pub(crate) fn from_digits(digits: impl Iterator<Item = i64>, base: u64) -> Self {
+        let mut neg = false;
+        let mut limbs: Vec<u64> = Vec::new();
+        for d in digits {
+            if limbs.is_empty() {
+                if d != 0 {
+                    neg = d < 0;
+                    limbs.push(d.unsigned_abs());
+                }
+                continue;
+            }
+            // The sum is positive: the limbs times the base are more than any digit.
+            let mut carry = i128::from(if neg { -d } else { d });
+            for limb in &mut limbs {
+                let t = (u128::from(*limb) * u128::from(base)) as i128 + carry;
+                *limb = t as u64;
+                carry = t >> 64;
+            }
+            if carry != 0 {
+                limbs.push(carry as u64);
+            }
+        }
+        let mag = limbs
+            .iter()
+            .flat_map(|&l| [l as u32, (l >> 32) as u32])
+            .collect();
         Self::from_parts(neg, mag)
     }
 
@@ -252,7 +283,23 @@ impl BigInt {
         if let (Repr::Small(a), Repr::Small(b)) = (&self.0, &other.0) {
             return BigInt::from(gcd_u64(a.unsigned_abs(), b.unsigned_abs()));
         }
+        if self.is_one() || other.is_one() {
+            return Self::one();
+        }
         self.with_mag(|_, a| other.with_mag(|_, b| Self::from_parts(false, mag_gcd(a, b))))
+    }
+
+    /// The least common multiple of two positive numbers.
+    pub(crate) fn lcm(self, other: &BigInt) -> BigInt {
+        if other.is_one() || self == *other {
+            return self;
+        }
+        // Often this one is a multiple of the other, and a division takes less time than a gcd.
+        let (_, rest) = self.div_rem(other).expect("a positive number");
+        if rest.is_zero() {
+            return self;
+        }
+        &self.div_exact(&self.gcd(other)) * other
     }
 
     /// `self · 2^bits`.
@@ -303,13 +350,34 @@ pub(crate) fn ldexp(mut x: f64, mut e: i64) -> f64 {
     x * f64::from_bits(((e + 1023) as u64) << 52)
 }
 
+/// `n / d` for `d != 0` to nearly all digits of an `f64`, whatever the lengths of the two are; infinite
+/// or zero beyond the `f64` range.
+pub(crate) fn ratio_to_f64(n: &BigInt, d: &BigInt) -> f64 {
+    // The top 64 bits, and how many follow.
+    let leading = |x: &BigInt| {
+        let shift = x.bits().saturating_sub(64);
+        let top = x.with_mag(|_, mag| mag_to_u128(&mag_shr(mag, shift)));
+        (top.unwrap_or(0) as f64, shift as i64)
+    };
+    let ((a, i), (b, j)) = (leading(n), leading(d));
+    let x = ldexp(a / b, i - j);
+    if n.is_negative() == d.is_negative() {
+        x
+    } else {
+        -x
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Magnitudes: little-endian `u32` limbs, possibly with trailing zeros on input, normalized on
 // output.
 
-/// Polls for `steps` steps on limbs.
+/// Polls for `steps` steps on limbs, if those are many.
+#[inline]
 fn poll_limbs(steps: usize) {
-    poll_by(steps / 64);
+    if steps >= 64 {
+        poll_by(steps / 64);
+    }
 }
 
 /// Loops over at least so many limbs poll in between, too.
@@ -597,12 +665,80 @@ pub(crate) fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
     }
 }
 
+/// The top 64 bits of `a` and the bits of `b` at the same places, for `a >= b` of three limbs or
+/// more.
+fn leading_words(a: &[u32], b: &[u32]) -> (u64, u64) {
+    let n = a.len();
+    let shift = a[n - 1].leading_zeros();
+    let word = |v: &[u32]| {
+        let limb = |i: usize| u128::from(v.get(i).copied().unwrap_or(0));
+        let top = limb(n - 1) << 64 | limb(n - 2) << 32 | limb(n - 3);
+        (top << shift >> 32) as u64
+    };
+    (word(a), word(b))
+}
+
+/// Several steps of Euclid's algorithm at once.
+struct EuclidSteps {
+    /// The numbers `(a, b)` become `(|p a - q b|, |r a - s b|)`, factors of at most `2^32`.
+    factors: [u64; 4],
+    /// Whether the first of the two differences is the positive one, `p a - q b`.
+    even: bool,
+}
+
+/// The steps that the leading words of two numbers determine whatever the other digits are (Lehmer's
+/// algorithm with the condition of Collins; Knuth, TAOCP vol. 2, 4.5.2, and Jebelean 1993). `None` if
+/// they do not even determine the first one.
+fn euclid_steps((mut a, mut b): (u64, u64)) -> Option<EuclidSteps> {
+    // The last three members of the sequences of factors.
+    let (mut p, mut q) = ([0, 1, 0], [0, 0, 1]);
+    let mut even = false;
+    while b >= q[2] && a - b >= q[1] + q[2] {
+        let quotient = a / b;
+        (a, b) = (b, a % b);
+        p = [p[1], p[2], p[1] + quotient * p[2]];
+        q = [q[1], q[2], q[1] + quotient * q[2]];
+        even = !even;
+    }
+    (q[0] != 0).then_some(EuclidSteps {
+        factors: [p[0], q[0], p[1], q[1]],
+        even,
+    })
+}
+
+impl EuclidSteps {
+    /// Takes the steps on numbers of the same number of limbs.
+    fn take(&self, a: &mut [u32], b: &mut [u32]) {
+        let [p, q, r, s] = self.factors.map(i128::from);
+        let ([p, q], [r, s]) = if self.even {
+            ([p, -q], [-r, s])
+        } else {
+            ([-p, q], [r, -s])
+        };
+        let (mut carry_a, mut carry_b) = (0i128, 0i128);
+        for (a, b) in a.iter_mut().zip(b) {
+            let (x, y) = (i128::from(*a), i128::from(*b));
+            carry_a += p * x + q * y;
+            carry_b += r * x + s * y;
+            *a = carry_a as u32;
+            *b = carry_b as u32;
+            carry_a >>= 32;
+            carry_b >>= 32;
+        }
+        debug_assert_eq!((carry_a, carry_b), (0, 0));
+    }
+}
+
 fn mag_gcd(a: &[u32], b: &[u32]) -> Vec<u32> {
     let (mut a, mut b) = (trim(a.to_vec()), trim(b.to_vec()));
+    if mag_cmp(&a, &b) == Ordering::Less {
+        std::mem::swap(&mut a, &mut b);
+    }
     loop {
         if b.is_empty() {
             return a;
         }
+        poll_limbs(a.len());
         if let (Some(x), Some(y)) = (mag_to_u128(&a), mag_to_u128(&b)) {
             let g = gcd_u128(x, y);
             return trim(vec![
@@ -612,9 +748,15 @@ fn mag_gcd(a: &[u32], b: &[u32]) -> Vec<u32> {
                 (g >> 96) as u32,
             ]);
         }
-        let r = mag_div_rem(&a, &b).1;
-        a = b;
-        b = r;
+        if let Some(steps) = euclid_steps(leading_words(&a, &b)) {
+            b.resize(a.len(), 0);
+            steps.take(&mut a, &mut b);
+            (a, b) = (trim(a), trim(b));
+        } else {
+            let r = mag_div_rem(&a, &b).1;
+            a = b;
+            b = r;
+        }
     }
 }
 
@@ -997,10 +1139,66 @@ mod tests {
             assert_eq!(&(&q * &y) + &rem, x);
             assert!(rem.abs() < y.abs());
             assert!(rem.is_zero() || rem.is_negative() == x.is_negative());
-            let g = x.gcd(&y);
-            assert!(x.div_rem(&g).unwrap().1.is_zero() && y.div_rem(&g).unwrap().1.is_zero());
-            let (a1, b1) = (x.div_exact(&g), y.div_exact(&g));
-            assert!(a1.gcd(&b1).is_one());
+        }
+    }
+
+    /// Euclid's algorithm, one division per step.
+    fn euclid(a: &BigInt, b: &BigInt) -> BigInt {
+        let (mut a, mut b) = (a.abs(), b.abs());
+        while !b.is_zero() {
+            (a, b) = (b.clone(), a.div_rem(&b).unwrap().1);
+        }
+        a
+    }
+
+    #[test]
+    fn gcd_matches_euclid() {
+        let mut r = Rng::new(11);
+        let mut number = |limbs: u64| {
+            // Limbs of all ones and zeros put the leading words at the edge of what they determine.
+            let kind = r.below(4);
+            let limb = |r: &mut Rng| match kind {
+                0 => [0, 1, u32::MAX, 1 << 31][r.below(4) as usize],
+                _ => r.next_u64() as u32,
+            };
+            let mag = (0..r.below(limbs) + 1).map(|_| limb(&mut r)).collect();
+            BigInt::from_parts(r.below(2) == 0, mag)
+        };
+        for _ in 0..3000 {
+            let (x, y, common) = (number(12), number(12), number(6));
+            let (a, b) = (&x * &common, &y * &common);
+            let g = a.gcd(&b);
+            assert_eq!(g, euclid(&a, &b), "{a} {b}");
+            assert_eq!(b.gcd(&a), g);
+        }
+        // Consecutive Fibonacci numbers: only quotients of one, the most steps.
+        let (mut a, mut b) = (BigInt::one(), BigInt::one());
+        for _ in 0..500 {
+            (a, b) = (&a + &b, a);
+        }
+        assert!(a.gcd(&b).is_one());
+        let common = big("340282366920938463463374607431768211507");
+        assert_eq!((&a * &common).gcd(&(&b * &common)), common);
+    }
+
+    #[test]
+    fn digits_in_a_large_base() {
+        let mut r = Rng::new(3);
+        let base = (1u64 << 62) - 57;
+        for _ in 0..200 {
+            let digits: Vec<i64> = (0..r.below(9))
+                .map(|_| match r.below(5) {
+                    0 => 0,
+                    1 => -((base / 2) as i64),
+                    2 => (base / 2) as i64,
+                    _ => r.below(base) as i64 - (base / 2) as i64,
+                })
+                .collect();
+            let expected = digits.iter().fold(BigInt::zero(), |s, &d| {
+                &(&s * &BigInt::from(base)) + &BigInt::from(d)
+            });
+            let got = BigInt::from_digits(digits.iter().copied(), base);
+            assert_eq!(got, expected, "{digits:?}");
         }
     }
 
@@ -1017,6 +1215,29 @@ mod tests {
         assert_eq!((&p - &BigInt::one()).to_u128(), Some(u128::MAX));
         assert_eq!(p.bits(), 129);
         assert_eq!(BigInt::one().shl(128), p);
+    }
+
+    #[test]
+    fn ratios_of_long_numbers() {
+        let mut r = Rng::new(29);
+        for _ in 0..500 {
+            let mut number = |bits: u64| {
+                let x = BigInt::from((r.next_u64() | 1) as i64);
+                x.shl(r.below(bits))
+            };
+            let (n, d) = (number(900), number(900));
+            let expected = crate::Rational::new(n.clone(), d.clone()).unwrap().to_f64();
+            let got = ratio_to_f64(&n, &d);
+            assert!(
+                (got - expected).abs() <= 1e-15 * expected.abs(),
+                "{n} / {d}"
+            );
+        }
+        let long = BigInt::one().shl(5000);
+        assert_eq!(ratio_to_f64(&BigInt::zero(), &long), 0.0);
+        assert_eq!(ratio_to_f64(&long, &BigInt::from(3)), f64::INFINITY);
+        assert_eq!(ratio_to_f64(&BigInt::from(-3), &long), 0.0);
+        assert_eq!(ratio_to_f64(&-&long, &long), -1.0);
     }
 
     #[test]
