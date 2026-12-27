@@ -29,6 +29,32 @@ def release() -> str:
     return page("CHANGELOG.md").split("\n## ")[1]
 
 
+def twins(text: str) -> list[tuple[str, str]]:
+    """The pairs of lines, not far from each other, that consist of nearly the same words."""
+    lines = [(line.strip(), set(re.findall(r"[^\W\d_]{2,}", line.lower()))) for line in text.splitlines()]
+    return [
+        (one, other)
+        for i, (one, words) in enumerate(lines)
+        for other, others in lines[i + 1 : i + 13]
+        if min(len(words), len(others)) > 4 and len(words & others) >= 0.8 * max(len(words), len(others))
+    ]
+
+
+class Merges(unittest.TestCase):
+    def test_no_line_is_there_in_two_versions(self) -> None:
+        # Every branch adds to these files, so the branches of a review are merged without conflicts (`merge=union`).
+        # That keeps both versions of a line that two of them changed: the changelog had two results of one test suite.
+        old, new = (
+            "- The suite (`tests/a`) passes 540 of its 637 scenarios.",
+            "- The suite passes 535 of its 637 scenarios.",
+        )
+        log = f"# Log\n\n{old}\n  More.\n{new}\n- An entry about something else.\n"
+        self.assertEqual(twins(log), [(old, new)])
+        for name, text in (("CHANGELOG.md", release()), (decisions.LOG, page(decisions.LOG))):
+            with self.subTest(name):
+                self.assertEqual(twins(text), [])
+
+
 class Conformance(unittest.TestCase):
     def test_the_counts_of_the_opencypher_suite(self) -> None:
         # Its runner (crates/chronograph-core/tests/tck.rs) fails unless exactly the listed scenarios fail.

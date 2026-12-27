@@ -401,7 +401,6 @@ Versioned knowledge graphs, live queries and exact optimization
   page's new Families tab compares the two, shows which family falls short, and lists the lanes
   that the certificates price.
 - Mutation controls for the solver and the arithmetic.
-- Six mutation controls for the solver and the arithmetic.
 
 ### Changed
 
