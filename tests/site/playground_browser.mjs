@@ -452,6 +452,126 @@ async function marks({ evaluate, check }) {
   await evaluate(`$("#tab-edit").click()`);
 }
 
+/** What the panels show belongs to the last run, to what the fields ask for and to the graph at hand,
+ * or it says what it belongs to. */
+async function answers({ evaluate, check }) {
+  await evaluate(`act.path = () => act.open("path.cgs", [..."abc"].map((id) => ({ op: "add_node", id })).concat([["a", "b"], ["b", "c"]].map(([u, v]) => ({ op: "add_edge", u, v, weight: 1 }))))`);
+  await evaluate(`act.shown = (tool) => {
+    const [panel, error, time] = ["result", "error", "time"].map((part) => $("#" + tool + "-" + part));
+    const text = (e) => (e && !e.hidden ? e.textContent : "").replace(/[\\d.]+ ms/, "N ms");
+    const note = panel.querySelector(".pg-stale-note")?.textContent ?? "";
+    return { result: panel.textContent.slice(note.length).replace(/[\\d.]+ ms/, "N ms"), note, error: text(error).split(":")[0], time: text(time), marks: all("#canvas .marked, #canvas .path").length };
+  }`);
+  await evaluate(`act.write = (id, text) => { $(id).value = text; $(id).dispatchEvent(new Event("input", { bubbles: true })); }`);
+  await evaluate(`act.ask = (query, params = "{}") => { act.write("#query-text", query); act.write("#query-params", params); $("#run-query").click(); return act.shown("query"); }`);
+  await evaluate(`act.run = (name, args) => { if ($("#algorithm").value !== name) { $("#algorithm").value = name; $("#algorithm").dispatchEvent(new Event("change", { bubbles: true })); } if (args) act.write("#algorithm-args", args); $("#run-algorithm").click(); return act.shown("algorithm"); }`);
+  const nothing = { result: "", note: "", error: "", time: "", marks: 0 };
+  const rows = 'MATCH (n) WHERE id(n) = "a" RETURN id(n) AS x';
+  const good = { ...nothing, result: "1 row(s) in N msxa", marks: 1 };
+  const queries = await evaluate(`act.path().then(() => [act.ask(${JSON.stringify(rows)}), act.ask("bad query"), act.ask(${JSON.stringify(rows)}), act.ask("RETURN 1", "{oops")])`);
+  check("a query that fails leaves nothing of the answer before it", same(queries, [good, { ...nothing, error: "QuerySyntaxError" }, good, { ...nothing, error: "Parameters is not valid JSON" }]), JSON.stringify(queries));
+  const found = { ...nothing, result: '["a", "b", "c"]', time: "N ms", marks: 5 };
+  const runs = await evaluate(`[act.run("shortest_path", '{"source": "a", "target": "c"}'), act.run("shortest_path", '{"source": "a", "target": "absent"}'), act.run("shortest_path", '{"source": "a", "target": "c"}'), act.run("shortest_path", '{"source": ')]`);
+  check("nor does an algorithm that fails", same(runs, [found, { ...nothing, error: "NodeNotFoundError" }, found, { ...nothing, error: "Arguments is not valid JSON" }]), JSON.stringify(runs));
+  const switched = await evaluate(`(() => { act.ask("bad query"); act.run("shortest_path", '{"source": "a", "target": "absent"}'); $("#index-source").value = "absent"; $("#build-index").click(); act.sample("rail"); return [act.shown("query"), act.shown("algorithm"), $("#index-error").textContent]; })()`);
+  check("another graph starts without the errors of the one before", same(switched, [nothing, nothing, ""]), JSON.stringify(switched));
+
+  // What the fields ask for can change after the run.
+  await evaluate(`act.path()`);
+  const asked = await evaluate(`(() => {
+    act.ask(${JSON.stringify(rows)}, '{"p": 1}');
+    act.write("#query-text", ${JSON.stringify(rows.replace('"a"', '"b"'))});
+    const steps = [act.shown("query").note];
+    act.write("#query-text", ${JSON.stringify(rows)});
+    steps.push(act.shown("query").note);
+    act.run("shortest_path", '{"source": "a", "target": "c"}');
+    $("#algorithm").value = "pagerank"; $("#algorithm").dispatchEvent(new Event("change", { bubbles: true }));
+    const { note, time, result } = act.shown("algorithm");
+    steps.push(note, time, result);
+    $("#algorithm").value = "shortest_path"; $("#algorithm").dispatchEvent(new Event("change", { bubbles: true }));
+    act.write("#algorithm-args", '{"source": "a", "target": "c"}');
+    steps.push(act.shown("algorithm").note, act.shown("algorithm").time);
+    return steps;
+  })()`);
+  check("an answer says what it answers as soon as the fields ask for something else", same(asked, [`This is the answer to ${rows} with {"p": 1}. `, "", 'This is the answer to shortest_path {"source": "a", "target": "c"}. ', "", '["a", "b", "c"]', "", "N ms"]), JSON.stringify(asked));
+  const later = await evaluate(`(() => {
+    const steps = [];
+    act.run("shortest_path", '{"source": "a", "target": "d"}'); act.ask("bad query");
+    act.submit("#form-node", "add", { node: "d", attrs: "" }); act.commit();
+    steps.push(act.shown("algorithm").error, act.shown("query").error);
+    act.run("shortest_path", '{"source": "a", "target": "c"}');
+    all("#graph-log .commit").at(-1).dispatchEvent(new MouseEvent("click"));
+    const { note, time } = act.shown("algorithm");
+    steps.push(note.replace(/v\\d+/g, "v"), time);
+    act.run("shortest_path", '{"source": "a", "target": "d"}');
+    $("#algorithm").value = "pagerank"; $("#algorithm").dispatchEvent(new Event("change", { bubbles: true }));
+    steps.push(act.shown("algorithm").error);
+    return steps;
+  })()`);
+  check("an error goes with the version or the arguments that it was about", same(later, ["", "", "Computed on v:1; the canvas shows v:0, so its marks are hidden.", "", ""]), JSON.stringify(later));
+  const built = await evaluate(`act.path().then(() => {
+    const steps = [];
+    act.ask(${JSON.stringify(rows)});
+    act.run("shortest_path", '{"source": "a", "target": "c"}');
+    const before = act.handles().snapshots;
+    steps.push(act.run("reverse", "{}").marks, act.handles().snapshots - before);
+    steps.push(act.run("shortest_path", '{"source": "a", "target": "absent"}').marks, act.handles().snapshots - before);
+    act.ask(${JSON.stringify(rows)});
+    steps.push(act.run("shortest_path", '{"source": "a", "target": "absent"}').marks);
+    return steps;
+  })`);
+  check("a run takes back the marks and the graph of the last one, but not the marks of a query", same(built, [0, 1, 0, 0, 1]), JSON.stringify(built));
+
+  // What the page itself has filled in is about the graph at hand, what the user wrote stays.
+  const fields = await evaluate(`(() => {
+    const args = () => $("#algorithm-args").value;
+    act.sample("rail");
+    act.run("pagerank");
+    act.run("shortest_path");
+    const steps = [args()];
+    act.sample("karate");
+    steps.push(args(), act.run("shortest_path").error);
+    act.write("#algorithm-args", '{"source": "0", "target": "5"}');
+    act.sample("grid");
+    steps.push(args());
+    act.sample("rail");
+    const pick = (id) => { $("#inspect-node").value = id; $("#inspect-second").value = ""; $("#inspect-node").dispatchEvent(new Event("change")); };
+    $("#index-source").value = "";
+    for (const id of ["Tokyo", "Kyoto"]) { pick(id); $("#build-index").click(); steps.push($("#index-state").textContent.replace(/^.*?: |, at .*/g, "")); }
+    act.sample("karate");
+    $("#build-index").click();
+    steps.push($("#index-error").textContent, $("#index-source").value);
+    $("#index-source").value = "absent"; $("#build-index").click();
+    steps.push($("#index-error").textContent.split(":")[0]);
+    act.submit("#form-branch", "", { name: "side" });
+    steps.push($("#index-error").textContent);
+    $("#build-index").click();
+    act.submit("#form-node", "add", { node: "absent", attrs: "" }); act.commit();
+    steps.push($("#index-error").textContent);
+    $("#index-source").value = "";
+    return steps;
+  })()`);
+  check("what the page has filled in itself is renewed with the graph", same(fields, ['{"source": "Atami", "target": "Toyohashi"}', '{"source": "0", "target": "9"}', "", '{"source": "0", "target": "5"}', "shortest paths from Tokyo", "shortest paths from Kyoto", "", "", "NodeNotFoundError", "", ""]), JSON.stringify(fields));
+  const names = await evaluate(`(() => {
+    const form = { "#form-node": ["node"], "#form-edge": ["u", "v", "key"], "#form-attr": ["node", "u", "v", "parallel"] };
+    const now = () => Object.entries(form).flatMap(([id, names]) => names.map((name) => $(id).elements[name].value)).join();
+    const pick = (u, v = "") => { $("#inspect-node").value = u; $("#inspect-second").value = v; $("#inspect-node").dispatchEvent(new Event("change")); };
+    act.sample("timetable");
+    pick("Tokyo", "Osaka");
+    all("#parallel button").at(-1).click();
+    const steps = [now()];
+    pick("Osaka");
+    steps.push(now());
+    pick("Tokyo", "Osaka");
+    $("#form-edge").elements.v.value = "Fukuoka";
+    act.sample("karate");
+    steps.push(now());
+    for (const id of Object.keys(form)) $(id).reset();
+    return steps;
+  })()`);
+  check("the forms name what is selected, and nothing of an edge or a graph from before", same(names, ["Tokyo,Tokyo,Osaka,rail,Tokyo,Tokyo,Osaka,rail", "Osaka,Osaka,,,Osaka,Osaka,,", ",,Fukuoka,,,,,"]), JSON.stringify(names));
+}
+
 await browserChecks(page, async (t) => {
   const { evaluate, until, check } = t;
   const engine = await load(readFileSync(join(site, "playground", "chronograph.wasm")));
@@ -633,6 +753,7 @@ await browserChecks(page, async (t) => {
   check("an index that cannot follow stops, and the page says why", stopped[0].startsWith("Committed") && stopped[0].includes("stopped: SourceMissingError") && stopped[1] === 0 && stopped[2].startsWith("No index") && !stopped[3].includes("(index)"), JSON.stringify(stopped));
 
   await marks(t);
+  await answers(t);
 
   // --- The tools are tabs: one stop of the Tab key, the arrow keys between them, named panels.
   await evaluate(`act.sample("rail")`);

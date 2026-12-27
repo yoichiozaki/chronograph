@@ -770,6 +770,9 @@ Versioned knowledge graphs, live queries and exact optimization
   "Use selection" takes the selected nodes as they are: the ends of a loop as well, and also for
   arguments that can be left out, such as the two sides of a cut (#567).
   "Clear marks" clears those of the live index too, until it has followed the next commit (#568).
+  A query or algorithm that fails no longer stands beside the answer, the time and the marks of the
+  one before, and an answer says which question it is about once the fields ask for another. Another
+  graph starts without the errors, arguments and names that belonged to the last one (#569).
 - **Interactive demo.** Versions and shortest paths can be chosen from the keyboard, in the graph or
   from a list, and the page says which version and path it shows (#388).
 - The error for single-edge edits of a multigraph had a line break and spaces in the middle.
