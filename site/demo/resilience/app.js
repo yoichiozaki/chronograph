@@ -847,22 +847,24 @@ import * as T from "./timeline.js";
   }
   painters.replay = paintReplay;
 
-  // How the losses of the simulated years are spread, with the years that can be replayed.
+  // How the losses of the simulated years are spread, with the years that can be replayed. Each has its name
+  // above the bar that counts it, one above the other if several fall into the same bin.
   function yearsBox() {
-    const Y = D.replay.simulated, W = 440, H = 112, B = 30, n = Y.edges.length, bw = (W - 8) / n;
-    const max = Math.max(...Y.histogram.flat());
+    const Y = D.replay.simulated, names = Y.edges.map(() => []);
+    for (const y of D.replay.years) names[Y.edges.findLastIndex((e) => e <= y.added_up[0])].push((YEAR_NAME[y.id] ?? y.id).split(" ")[0]);
+    const LINE = 14, W = 440, H = 98 + LINE * Math.max(...names.map((x) => x.length)), B = 30, n = Y.edges.length, bw = (W - 8) / n;
+    const max = Math.max(...Y.histogram.flat()), height = (c) => (c / max) * 86;
     const short = (x) => (x >= 1000 ? `${x / 1000}k` : String(x));
     let out = `<svg class="chart" viewBox="0 0 ${W} ${H + B}" role="img" aria-label="Simulated years by the pallet-days they lose, on today's network and with the plan">`;
     out += `<line class="axis" x1="4" x2="${W - 4}" y1="${H}" y2="${H}"/>`;
     Y.histogram.forEach((counts, j) => counts.forEach((c, i) => {
-      const h = (c / max) * (H - 26), x = 6 + i * bw + j * (bw / 2 - 2);
+      const h = height(c), x = 6 + i * bw + j * (bw / 2 - 2);
       out += `<rect class="bar${j ? " after" : ""}" x="${x}" y="${H - h}" width="${bw / 2 - 4}" height="${h}"><title>${fmt(c)} years lose ${fmt(Y.edges[i])}${i + 1 < n ? `–${fmt(Y.edges[i + 1])}` : " or more"}${j ? " with the plan" : ""}</title></rect>`;
     }));
     Y.edges.forEach((e, i) => (out += `<text x="${6 + i * bw}" y="${H + 13}" text-anchor="${i ? "middle" : "start"}">${short(e)}</text>`));
-    for (const y of D.replay.years) {
-      const i = Y.edges.findLastIndex((e) => e <= y.added_up[0]); // what the bars count
-      out += `<text class="val" x="${6 + i * bw + bw / 4}" y="${H - (Y.histogram[0][i] / max) * (H - 26) - 5}" text-anchor="middle">${esc((YEAR_NAME[y.id] ?? y.id).split(" ")[0])}</text>`;
-    }
+    names.forEach((list, i) => list.forEach((name, k) => {
+      out += `<text class="val" x="${6 + i * bw + bw / 4}" y="${H - height(Y.histogram[0][i]) - 5 - LINE * (list.length - 1 - k)}" text-anchor="middle">${esc(name)}</text>`;
+    }));
     out += `<text x="${W / 2}" y="${H + B - 2}" text-anchor="middle">pallet-days lost in a year (bin edges) — number of simulated years</text></svg>`;
     return `<div class="box"><h3>How bad is a year?</h3>
       <p class="muted small">${claims.yearsText(Y, [D.annual.before.eal, D.annual.after.eal])}</p>

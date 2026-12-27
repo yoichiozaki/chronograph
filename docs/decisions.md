@@ -1763,7 +1763,8 @@ order.
       tables scroll in frames, which are stops for Tab only while there is something to scroll. Rejected:
       updating views in place (much more code for the same effect) and pages of their own for phones.
 
-    The fourth review found places in the Resilience Lab where two parts still told different stories.
+    The fourth review found places in the Resilience Lab where two parts still told different stories, or
+    where a small report had not been thought of.
 
     - **A replay says what the report has of it (#643).** The *Replay* view explained dots of goods and red
       regions that miss deliveries, whatever it played. A run can leave out the goods of single events.
@@ -1784,6 +1785,11 @@ order.
       afterwards. A state knows now whether anything is left to repair, and until then the caption says
       that local repairs go on. Rejected: drawing the last mile (two lanes for each of 1,282 delivery
       points); speaking of visible lanes only (whoever watches wants to know whether it is over).
+    - **Years that share a bar have their names one above the other (#644).** The chart of the simulated
+      years names the typical, the bad and the disaster year above the bar that counts them. With one or
+      two simulated years they share a bar, and the names were written over each other. The chart grows by
+      a line for each further name, so all bars keep their scale. Rejected: one label for the bar (as wide
+      as three names, and the first bar stands at the edge of the chart).
 92. **A call can be stopped anywhere, and nothing shows that it was (0.5, #411).** Ctrl+C had to wait for
     the end of a native call, and a server had no way to give one up. Hundreds of functions, most of which
     cannot fail, would have needed a parameter and an error path for it.

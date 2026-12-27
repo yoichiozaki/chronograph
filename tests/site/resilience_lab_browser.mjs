@@ -522,6 +522,15 @@ await browserChecks(page, async (t) => {
       const cost = `it costs ${fmt(y.lost[0])} pallet-days on today's network and ${fmt(y.lost[1])} with the plan`;
       if (shown.join() !== expected.join() || !(await text("#panel p")).includes(cost)) wrong.push(`${y.id}: ${shown.join(" ")}`);
     }
+    // The names of the years stand apart from each other, each above the bar that counts its year.
+    const names = await evaluate(`(() => {
+      const chart = document.querySelector('svg[aria-label^="Simulated years by"]'), box = (e) => { const { left, top, right, bottom } = e.getBoundingClientRect(); return { left, top, right, bottom }; };
+      const bars = [...chart.querySelectorAll("rect:not(.after)")].map(box), frame = box(chart);
+      return [...chart.querySelectorAll("text.val")].map((e) => { const r = box(e), middle = (r.left + r.right) / 2, bin = bars.findIndex((b) => b.left < middle && middle < b.right); return { ...r, name: e.textContent, bin, above: r.bottom <= bars[bin]?.top && r.top >= frame.top }; });
+    })()`);
+    const { edges } = other.replay.simulated, bins = other.replay.years.map((y) => edges.findLastIndex((e) => e <= y.added_up[0]));
+    const touching = names.flatMap((a, i) => names.slice(i + 1).filter((b) => a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom).map((b) => `${a.name} and ${b.name}`));
+    if (touching.length || names.map((x) => `${x.name} ${x.bin} ${x.above}`).join() !== ["Typical", "Bad", "Disaster"].map((name, i) => `${name} ${bins[i]} true`).join()) wrong.push(`${touching.join(", ")}; ${JSON.stringify(names)}`);
     // The replay of an event tells of goods and of regions that go short if the report has the goods, and says that it
     // does not know them otherwise, as the Events view does.
     for (const id of other.replay.featured) {
