@@ -2760,9 +2760,9 @@ build, 2026-12-27; other builds were running on the machine, so the times are in
   nodes that read it, three to four orders of magnitude faster than a fresh validation, and a
   batch of 100 validates about two hundred (shape, focus node) pairs again, a hundred times
   faster. Batches of 10,000 changes, one for every 13 triples, reach two thirds of the focus nodes and are
-  still 1.4 times (insertions) and 1.2 to 1.3 times (deletions) as fast in two runs. While validating the
-  affected focus nodes [had a budget](#when-an-update-gives-up-05), they ran at 0.6 to 0.7 times the speed
-  (two runs, in turn with these).
+  still 1.3 to 1.4 times (insertions) and 1.0 to 1.4 times (deletions) as fast in five runs. While
+  validating the affected focus nodes [had a budget](#when-an-update-gives-up-05), they ran at 0.6 to 0.7
+  times the speed (two runs, in turn with two of these).
 - The conservative policy rebuilds on every deletion of a triple the shapes read, which here is
   any triple, so its deletions cost a fresh validation; insertions are incremental under both
   policies.
@@ -2974,6 +2974,11 @@ and their work, which was the same in every run:
   asks for the class of an acquaintance, as `sh:class` does.)
 - One plan of a query serves all focus nodes of a version. An update plans the queries that it runs
   again.
+- Larger batches were measured later on the same day, in three runs of both halves. With the queries, 1,000
+  insertions were followed at 12 to 14 times the speed of a fresh validation and 10,000 at 1.5 to 1.7
+  times, and as many deletions at 15 to 18 and at 1.6 to 1.9 times. The batches of 10,000 do 0.8 to 0.9
+  times the work of a full validation, so they go through only since [validating has no
+  budget](#when-an-update-gives-up-05).
 
 ## Query engine (0.5)
 
