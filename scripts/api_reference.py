@@ -122,7 +122,8 @@ def _classes(file: Path) -> dict[str, tuple[ast.ClassDef, Path]]:
         if isinstance(node, ast.ClassDef):
             out[node.name] = node, file
         elif isinstance(node, ast.ImportFrom) and node.module and node.module.startswith("chronograph."):
-            for source in PACKAGE.glob(f"{node.module.removeprefix('chronograph.')}.py*"):
+            module = PACKAGE / node.module.removeprefix("chronograph.")
+            for source in filter(Path.exists, (module.with_suffix(".py"), module.with_suffix(".pyi"))):
                 defined = {n.name: n for n in _tree(source).body if isinstance(n, ast.ClassDef)}
                 out.update((a.asname or a.name, (defined[a.name], source)) for a in node.names if a.name in defined)
     return out
