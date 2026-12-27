@@ -2496,6 +2496,9 @@ order.
       report in a module of their own, `claims.js`, which Node.js checks for every case without a page.
       What is only bounded is called a bound and is rounded up. Rejected: sentences in the report (it is
       data for other programs too); refusing the parameters (a run without the search is the quick one).
+      The Studio had such a sentence about its merges, that two coherent branches met in unsatisfiable
+      classes, written for the order in which its scenario is told. It asks the reasoners of the two
+      versions now, and lays to the merge only what neither had.
     - **A benchmark compares what is promised.** A standing query with `ORDER BY` promises an order, so it
       is compared as a table, while reasoners and validators promise sets. Both demo benchmarks take the
       median from one function. The published figures stay as they were measured, with a note on what the

@@ -242,7 +242,8 @@ await browserChecks(page, async (t) => {
   await evaluate(`document.getElementById("keep-0-ours").click()`);
   await click("resolve");
   check("resolving merges", /Merge bob into main/.test(await status()), await status());
-  check("the reasoner shows the semantic conflict of the merge", (await evaluate(`document.querySelector("#curators").textContent.includes("unsatisfiable")`)) === true);
+  const outcome = () => evaluate(`document.getElementById("merge-result").textContent`);
+  check("the reasoner shows the semantic conflict of the merge, which neither side had", /the merged ontology has 2 unsatisfiable classes, and both main \(\d+:\d+\) and bob \(\d+:\d+\) were coherent:/.test(await outcome()) && !(await outcome()).includes("before this merge"), await outcome());
   const undo = await evaluate(`[...document.getElementById("undo-version").options].find((o) => o.textContent.includes("Every pneumonia"))?.value ?? ""`);
   await evaluate(`document.getElementById("undo-version").value = ${JSON.stringify(undo)}`);
   await click("undo");
@@ -374,7 +375,7 @@ await browserChecks(page, async (t) => {
 
   // Of several commits in one go, those before a failure stand and are shown.
   await show("curators");
-  await evaluate(`studio.m.scenario.alice.push(...["y", "z"].map((o) => ({ message: "a step more", add: [["urn:new", "urn:p", "urn:" + o]] })), { message: "a step that fails", remove: [["urn:no", "urn:p", "urn:no"]] }); location.hash = "#sources"`);
+  await evaluate(`studio.m.scenario.alice.push(...["y", "z"].map((o) => ({ message: "a step more", add: [["urn:new", "urn:p", "urn:" + o]] })), { message: "a step that fails", add: [["", "urn:p", "urn:no"]] }); location.hash = "#sources"`);
   await show("curators");
   const steps = await place();
   await click("steps-alice");
@@ -481,4 +482,15 @@ await browserChecks(page, async (t) => {
   await until(`document.activeElement.scrollLeft > 0`, "the table to scroll", 5000);
   check("a table wider than the screen is a stop for Tab that the arrow keys scroll", JSON.stringify([roomy, cramped]) === JSON.stringify([{ stop: -1, role: null, name: null, left: 0 }, { stop: 0, role: "region", name: "SHACL shapes", left: 0 }]), JSON.stringify([roomy, cramped]));
   check("the page loaded its data and the Playground's engine", ["/demo/ontology/data/bundle.json", "/playground/chronograph.wasm"].every((p) => t.requests.includes(p)));
+
+  // The curators' steps in another order, on a page of its own: merging without the repair causes nothing.
+  await t.emulate({});
+  await t.open("demo/ontology/index.html?again#curators");
+  await until(`location.search === "?again" && document.getElementById("status")?.textContent.startsWith("Ready")`, "the pipeline");
+  await click("step-alice-0");
+  await click("merge");
+  check("classes that were unsatisfiable before a merge are not laid to it", /^Merged alice into main .*4 classes were unsatisfiable before this merge:.*Appendix \(Clinic\), in main \(1:2\) and alice \(1:3\) · Explain.*2 classes that were unsatisfiable before are satisfiable now: Tuberculosis \(Clinic\), TB \(Registry\)\.$/.test(await outcome()) && !/coherent|axioms from both|Undo one/.test(await outcome()), await outcome());
+  await click("step-bob-0");
+  await click("steps-bob");
+  check("a curator who starts from a merge can do every step", (await evaluate(`studio.pendingSteps("bob").length`)) === 0 && (await alert()) === "", await alert());
 });

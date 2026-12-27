@@ -946,13 +946,14 @@ RETURN id(t) AS triple, id(r) AS reifier, property, id(v) AS value ORDER BY trip
   // ------------------------------------------------------------ curators and merges
 
   /** Turns a scenario step (triples to remove and to add, correspondences to accept) into edits
-   * on the head of `branch`. */
+   * on the head of `branch`: what is left to do there, for the branch can have started from a version
+   * into which another curator has brought the same change. */
   stepEdits(step, branch) {
     const head = this.head(branch);
-    const edits = [];
-    for (const triple of step.remove ?? []) edits.push(removed(...triple));
+    const there = ([s, p, o]) => this.edge(branch, s, o, p) !== null;
+    const edits = (step.remove ?? []).filter(there).map((triple) => removed(...triple));
     const known = new Set(this.cg.content(head.snapshot).nodes.map((n) => n.id));
-    for (const [s, p, o] of step.add ?? []) {
+    for (const [s, p, o] of (step.add ?? []).filter((triple) => !there(triple))) {
       for (const n of [s, o]) {
         if (known.has(n)) continue;
         edits.push({ op: "add_node", id: n });
@@ -1002,8 +1003,28 @@ RETURN id(t) AS triple, id(r) AS reifier, property, id(v) AS value ORDER BY trip
       if (e instanceof ChronographError && e.name === "MergeConflictError") return { ...tried, conflicts: e.details.conflicts };
       throw e;
     }
-    const record = this.adopt(summary, ours, { branch: into, kind: "merge", mergeOf: [ours.version, theirs.version] });
+    const record = this.adopt(summary, ours, { branch: into, kind: "merge", mergeOf: [ours.version, theirs.version], merged: [into, from] });
     return { ...tried, record };
+  }
+
+  /** What a merge did to the classes, by the reasoners of the two versions that were merged, `inputs`:
+   * `{ branch, version, unsatisfiable }`. Classes have `arisen` that are unsatisfiable now and were so in
+   * neither. The rules only ever conclude more from more triples, and every triple of a merge is in one
+   * of the two versions, so each derivation of such a class needs triples of both that the other lacks.
+   * Others are `inherited`, `{ iri, from }` with the inputs that had them, or `settled`, which one had and the
+   * merge has not. */
+  mergeEffect(version) {
+    const { mergeOf, merged } = this.record(version);
+    const unsatisfiable = (v) => this.cg.call("index_read", { index: this.record(v).reasoner.index, query: "unsatisfiable" }).classes;
+    const inputs = mergeOf.map((v, i) => ({ branch: merged[i], version: v, unsatisfiable: unsatisfiable(v) }));
+    const now = unsatisfiable(version).map((iri) => ({ iri, from: inputs.filter((input) => input.unsatisfiable.includes(iri)) }));
+    const known = new Set(now.map(({ iri }) => iri));
+    return {
+      inputs,
+      arisen: now.filter(({ from }) => !from.length).map(({ iri }) => iri),
+      inherited: now.filter(({ from }) => from.length),
+      settled: [...new Set(inputs.flatMap((input) => input.unsatisfiable))].filter((iri) => !known.has(iri)),
+    };
   }
 
   /** The branches that have moved on since a merge of them was tried. */

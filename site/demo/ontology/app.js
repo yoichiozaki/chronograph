@@ -808,17 +808,38 @@ function conflictView(merge) {
   );
 }
 
+/** What came of a merge: the classes that it made unsatisfiable, those that were so before, and those that are
+ * no longer, as far as the reasoners of the two versions tell. */
 function mergeResult(rec) {
-  const r = studio.reasoning(rec.version);
+  const { version } = rec;
+  const { inputs, arisen, inherited, settled } = studio.mergeEffect(version);
+  const place = (input) => `${input.branch} (${input.version})`;
+  const [ours, theirs] = inputs.map(place);
+  const classes = (n) => plural(n, "class", "classes");
+  const list = (iris, note = () => null) => h("ul", {}, iris.map((c) => h("li", {}, term(c, version), note(c), " · ", explainToggle(`merge-${version}-${c}`, "Explain", version, () => studio.explainClass(version, c)))));
+  const before = new Map(inherited.map(({ iri, from }) => [iri, `, in ${from.map(place).join(" and ")}`]));
   return h(
     "div",
-    {},
-    h("p", {}, `Merged into ${rec.branch} as version ${rec.version}. Reasoner `, chip(rec.reasoner.mode, rec.reasoner.mode), ` in ${ms(rec.timing.reasoner)}.`),
-    r.unsatisfiable.length
-      ? h("div", {}, h("p", {}, `No change conflicted, but the merged ontology has ${plural(r.unsatisfiable.length, "unsatisfiable class", "unsatisfiable classes")}:`),
-        h("ul", {}, r.unsatisfiable.map((c) => h("li", {}, term(c, rec.version), " · ", explainToggle(`merge-${rec.version}-${c}`, "Explain", rec.version, () => studio.explainClass(rec.version, c))))),
-        h("p", { class: "small" }, "Each curator's branch was coherent; the explanation shows the axioms from both that meet. Undo one of them below."))
-      : h("p", {}, "The merged ontology is coherent."),
+    { id: "merge-result" },
+    h("p", {}, `Merged ${rec.merged[1]} into ${rec.branch} as version ${version}. Reasoner `, chip(rec.reasoner.mode, rec.reasoner.mode), ` in ${ms(rec.timing.reasoner)}.`),
+    arisen.length
+      ? [
+        h("p", {}, inputs.some((input) => input.unsatisfiable.length)
+          ? `No conflict shows it, but ${classes(arisen.length)} that both ${ours} and ${theirs} could satisfy ${arisen.length === 1 ? "is" : "are"} unsatisfiable now:`
+          : `No conflict shows it, but the merged ontology has ${plural(arisen.length, "unsatisfiable class", "unsatisfiable classes")}, and both ${ours} and ${theirs} were coherent:`),
+        list(arisen),
+        h("p", { class: "small" }, "The explanation shows the axioms from both that meet. Undo one of them below."),
+      ]
+      : null,
+    inherited.length
+      ? [
+        h("p", {}, `${classes(inherited.length)} ${inherited.length === 1 ? "was" : "were"} unsatisfiable before this merge:`),
+        list([...before.keys()], (c) => before.get(c)),
+        h("p", { class: "small" }, "The merge has not caused that. The Repair view finds the correspondences to remove, and what the ontologies themselves have wrong."),
+      ]
+      : null,
+    settled.length ? h("p", {}, `${classes(settled.length)} that ${settled.length === 1 ? "was" : "were"} unsatisfiable before ${settled.length === 1 ? "is" : "are"} satisfiable now: `, settled.map((c, i) => [i ? ", " : "", term(c, version)]), ".") : null,
+    arisen.length || inherited.length ? null : h("p", {}, "The merged ontology is coherent."),
   );
 }
 

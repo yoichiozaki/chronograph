@@ -767,6 +767,54 @@ check("a conflict is resolved between the versions that it was found between, or
   for (const first of ["ours", "theirs"]) for (const second of ["ours", "theirs"]) refused(own, () => own.resolve(merge, [first, second]), /cannot be resolved by choosing a side/);
 });
 
+check("a merge is said to cause what neither of its two versions had, and no more", () => {
+  const unsatisfiable = (own, version) => {
+    const { index } = cg.call("index", { snapshot: own.record(version).snapshot, kind: "reasoner" });
+    const { classes } = cg.call("index_read", { index, query: "unsatisfiable" });
+    cg.release([], [index]);
+    return new Set(classes);
+  };
+  /** The effect of a merge, compared with fresh reasoners on the three versions. */
+  const effect = (own, { version, mergeOf }) => {
+    const { inputs, arisen, inherited, settled } = own.mergeEffect(version);
+    const [now, ...before] = [version, ...mergeOf].map((v) => unsatisfiable(own, v));
+    assert.deepEqual(inputs.map((x) => [x.version, new Set(x.unsatisfiable)]), mergeOf.map((v, i) => [v, before[i]]));
+    assert.deepEqual(sorted(arisen), sorted([...now].filter((c) => before.every((x) => !x.has(c)))));
+    assert.deepEqual(sorted(inherited.map(({ iri, from }) => [iri, ...from.map((x) => x.version)].join(" "))), sorted([...now].filter((c) => before.some((x) => x.has(c))).map((c) => [c, ...mergeOf.filter((_, i) => before[i].has(c))].join(" "))));
+    assert.deepEqual(sorted(settled), sorted([...new Set(before.flatMap((x) => [...x]))].filter((c) => !now.has(c))));
+    // Axioms of both versions meet in what has arisen: each has one that the other lacks.
+    for (const iri of arisen) {
+      const asserted = own.explainClass(version, iri).filter((s) => s.kind === "asserted" && s.relation === "triple").map((s) => s.fact.join(" "));
+      for (const v of mergeOf) assert.ok(asserted.some((fact) => !contents(own, v).has(fact)), `${iri} needs more than ${v}`);
+    }
+    return [inputs.map((x) => `${x.branch} ${x.unsatisfiable.length}`), arisen.length, inherited.length, settled.length];
+  };
+  const contents = (own, version) => new Set(cg.content(own.record(version).snapshot).parallel.map((e) => `${e.u} ${e.key} ${e.v}`));
+  const pneumonitis = m.scenario.bob.flatMap((s) => s.add ?? []).find((t) => t[1].endsWith("#disjointWith"))[0];
+  // Before the repair, Alice's first step alone: her branch has fewer unsatisfiable classes than main, and
+  // the merge has those.
+  const early = new Studio(cg, bundle).run();
+  early.applyStep("alice", 0);
+  assert.deepEqual(effect(early, early.merge("main", "alice").record), [["main 6", "alice 4"], 0, 4, 2]);
+  // Bob starts from there. What his first step is about is done; it goes through, and so do the others.
+  const { digest } = early.head();
+  assert.equal(early.applyStep("bob", 0).digest, digest);
+  for (const who of ["alice", "bob"]) for (const step of early.pendingSteps(who)) early.applyStep(who, step.index);
+  assert.deepEqual([early.pendingSteps("alice"), early.pendingSteps("bob")], [[], []]);
+  assert.deepEqual(effect(early, early.merge("alice", "main").record), [["alice 4", "main 4"], 0, 4, 0], "the other way round");
+  early.merge("main", "alice");
+  // Now both work on: what has arisen stands beside what was there.
+  const both = early.resolve(early.merge("main", "bob"), ["ours"]).record;
+  assert.deepEqual(effect(early, both), [["main 4", "bob 2"], 2, 2, 2]);
+  assert.ok(early.mergeEffect(both.version).arisen.includes(pneumonitis));
+  // The scenario as it is told, after the repair.
+  const own = curated();
+  assert.deepEqual(effect(own, own.merge("main", "alice").record), [["main 0", "alice 0"], 0, 0, 0]);
+  const told = own.resolve(own.merge("main", "bob"), ["ours"]).record;
+  assert.deepEqual(effect(own, told), [["main 0", "bob 0"], 2, 0, 0]);
+  assert.ok(own.mergeEffect(told.version).arisen.includes(pneumonitis));
+});
+
 check("a repair and a decision about a correspondence are ones about a version, too", () => {
   const own = new Studio(cg, bundle).run();
   const { version } = own.head();
