@@ -6,6 +6,7 @@
 //! [`BigInt`] arithmetic. Sums and products cancel common factors before multiplying (Knuth,
 //! TAOCP vol. 2, 4.5.1).
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::fmt;
 use std::str::FromStr;
@@ -96,6 +97,9 @@ impl Rational {
         if num == 0 {
             return Self::zero();
         }
+        if den == 1 {
+            return Self::from_integer(BigInt::from(num));
+        }
         let g = gcd_u128(num.unsigned_abs(), den as u128) as i128;
         Rational {
             num: BigInt::from(num / g),
@@ -167,6 +171,15 @@ impl Rational {
     /// `self / other`, or `None` if `other` is zero.
     pub fn checked_div(&self, other: &Rational) -> Option<Rational> {
         other.recip().map(|r| self * &r)
+    }
+
+    /// `self · multiple` for a multiple of the denominator.
+    pub(crate) fn times(&self, multiple: &BigInt) -> Cow<'_, BigInt> {
+        if self.den == *multiple || self.is_zero() {
+            Cow::Borrowed(&self.num)
+        } else {
+            Cow::Owned(&self.num * &multiple.div_exact(&self.den))
+        }
     }
 
     fn small(&self) -> Option<(i64, i64)> {
@@ -383,6 +396,9 @@ impl std::ops::Mul<&Rational> for &Rational {
         }
         if let (Some((a, b)), Some((c, d))) = (self.small(), other.small()) {
             let (a, b, c, d) = (a as i128, b as i128, c as i128, d as i128);
+            if b == 1 && d == 1 {
+                return Rational::from_integer(BigInt::from(a * c));
+            }
             let g1 = gcd_u128(a.unsigned_abs(), d as u128) as i128;
             let g2 = gcd_u128(c.unsigned_abs(), b as u128) as i128;
             return Rational {
@@ -485,6 +501,71 @@ impl FromStr for Rational {
     }
 }
 
+/// Numbers with a common denominator, which is positive.
+#[derive(Clone, Debug)]
+pub(crate) struct Fractions {
+    pub(crate) numerators: Vec<BigInt>,
+    pub(crate) denominator: BigInt,
+}
+
+impl Fractions {
+    /// The numbers over their least common denominator.
+    pub(crate) fn new<'a>(numbers: impl Iterator<Item = &'a Rational> + Clone) -> Self {
+        let denominator = numbers
+            .clone()
+            .fold(BigInt::one(), |common, x| common.lcm(&x.den));
+        Fractions {
+            numerators: numbers
+                .map(|x| x.times(&denominator).into_owned())
+                .collect(),
+            denominator,
+        }
+    }
+}
+
+/// A sum of products of numbers with integers, for example with the numerators of [`Fractions`]. It
+/// takes one gcd at the end instead of several for every term.
+#[derive(Clone, Debug)]
+pub(crate) struct Sum {
+    numerator: BigInt,
+    /// A common multiple of the denominators so far.
+    denominator: BigInt,
+}
+
+impl Sum {
+    pub(crate) const fn new() -> Self {
+        Sum {
+            numerator: BigInt::zero(),
+            denominator: BigInt::one(),
+        }
+    }
+
+    /// Adds `a n`.
+    pub(crate) fn add(&mut self, a: &Rational, n: &BigInt) {
+        if n.is_zero() {
+            return;
+        }
+        if !a.is_integer() && a.den != self.denominator {
+            let common = self.denominator.clone().lcm(&a.den);
+            self.numerator = &self.numerator * &common.div_exact(&self.denominator);
+            self.denominator = common;
+        }
+        self.numerator = &self.numerator + &(&*a.times(&self.denominator) * n);
+    }
+
+    pub(crate) fn total(self) -> Rational {
+        Rational::reduce(self.numerator, self.denominator)
+    }
+}
+
+impl<'a> FromIterator<(&'a Rational, &'a BigInt)> for Sum {
+    fn from_iter<I: IntoIterator<Item = (&'a Rational, &'a BigInt)>>(terms: I) -> Self {
+        let mut sum = Sum::new();
+        terms.into_iter().for_each(|(a, n)| sum.add(a, n));
+        sum
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -559,6 +640,30 @@ mod tests {
         }
         assert_eq!(acc, Rational::one());
         assert!(Rational::zero().recip().is_none());
+    }
+
+    #[test]
+    fn scalar_products_over_one_denominator() {
+        let long = "123456789012345678901234567890/98765432109876543210987654321";
+        let v = ["1/2", "0", "-1/3", "5", "1/2", long].map(q);
+        let a = ["3", "1/7", "-2/9", "0", "1/2", "-4"].map(q);
+        let over = Fractions::new(v.iter());
+        for (v, n) in v.iter().zip(&over.numerators) {
+            assert_eq!(
+                Rational::new(n.clone(), over.denominator.clone()),
+                Ok(v.clone())
+            );
+        }
+        let product = a.iter().zip(&over.numerators).collect::<Sum>().total();
+        let expected = a
+            .iter()
+            .zip(&v)
+            .fold(Rational::zero(), |s, (a, v)| &s + &(a * v));
+        assert_eq!(&product / &Rational::from(over.denominator), expected);
+        assert_eq!(
+            Fractions::new([q("1/6"), q("3/4")].iter()).denominator,
+            12.into()
+        );
     }
 
     #[test]

@@ -369,17 +369,27 @@ Versioned knowledge graphs, live queries and exact optimization
   constraints, *, bounds, maximize, float_guidance)` returns a `LinearProgramResult` of
   `Fraction`s, which is optimal (values, duals, reduced costs), infeasible (Farkas multipliers)
   or unbounded (a point and a ray). The certificate is checked in rational arithmetic before
-  the result is returned. A floating-point simplex finds a candidate basis, which is solved
-  again exactly, and the exact simplex continues from it when needed, with Bland's rule after
-  degenerate runs. Rust: `chronograph_core::lp` (`LinearProgram`, `Goal`, `Relation`,
-  `LpOptions`, `LpStatus`, `LpStats`, `LpSolution` with `verify`) on the new std-only
-  `BigInt` and `Rational`.
+  the result is returned. A floating-point simplex finds a basis, whose exact solution proves the
+  answer or leads to another basis, so that an exact answer takes about as long as a floating-point
+  one from HiGHS ([decision 96](docs/decisions.md), #269). Where that gets stuck, the exact simplex
+  continues, with Bland's rule after degenerate runs. Rust: `chronograph_core::lp`
+  (`LinearProgram`, `Goal`, `Relation`, `LpOptions`, `LpStatus`, `LpStats`, `LpSolution` with
+  `verify`) on the new std-only `BigInt` and `Rational`.
+- **Scenarios of a linear program** ([scenarios](docs/linear-programming.md#scenarios)): an
+  `algorithms.LinearProgram` can be changed (`set_cost`, `set_bounds`, `set_rhs`, `add_variable`,
+  `add_constraint`) and solved again from the `basis` of an earlier result, which takes a few pivots
+  after a small change; `linear_program` takes a `basis` too. The answer is checked against the
+  program at hand like any other, so a basis from another program costs time, not correctness. A
+  `LinearProgramBasis` holds one letter per variable and constraint and can be pickled. Rust:
+  `LinearProgram::{set_cost, set_bounds, set_rhs, solve_from}`, `LpSolution::basis`, `LpBasis` and
+  `BasisState`. WebAssembly: `lp_create`, `lp_update` and `lp_solve` (#459).
 - **Multicommodity flows**: `chronograph.algorithms.multicommodity_flow(snapshot, commodities,
   *, objective, cost)` finds the maximum total, maximum concurrent or minimum-cost flow of
   several commodities through the shared edge capacities, exactly, by column generation with
   exact pricing. It returns a `MulticommodityFlowResult` with flows per commodity and a
   certificate (edge lengths and potentials). One commodity gives exactly
-  `maximum_flow_value`. Rust: `algorithms::{multicommodity_flow, Commodity, FlowObjective,
+  `maximum_flow_value`. The largest concurrent flow of 100 commodities on a 30 × 30 grid takes
+  0.2 s. Rust: `algorithms::{multicommodity_flow, Commodity, FlowObjective,
   MulticommodityFlow, MulticommodityStats, RationalEdge}`.
 - WebAssembly: the `linear_program` operation and the `multicommodity_flow` library function,
   with rationals as `"p/q"` strings ([WebAssembly](docs/wasm.md#protocol)).
@@ -391,6 +401,7 @@ Versioned knowledge graphs, live queries and exact optimization
   page's new Families tab compares the two, shows which family falls short, and lists the lanes
   that the certificates price.
 - Mutation controls for the solver and the arithmetic.
+- Six mutation controls for the solver and the arithmetic.
 
 ### Changed
 
@@ -672,6 +683,8 @@ Versioned knowledge graphs, live queries and exact optimization
 - **WebAssembly: a rejected request leaves no trace** (#395). One that failed, even at an unknown
   field, kept the node IDs that it was the first to use and its version numbers, so later requests
   could take another path (an incremental update instead of a rebuild) and got other version IDs.
+- **WebAssembly**: a `set_parallel_edge` edit without `attrs` removed the attributes of the edge. The
+  weight or the attributes that it does not name now stay, as in Python.
 - **WebAssembly: values cross exactly or not at all.**
   Exact linear programs and flows take `$float` tags, the form in which the JavaScript wrapper sends
   `-0` and `float(x)` (#440).
@@ -680,6 +693,8 @@ Versioned knowledge graphs, live queries and exact optimization
   Options must be a plain object or a `Map` with string keys: `create(false)` made a directed graph
   (#373).
   A NaN keeps its sign and payload through the wrapper, as a `Float64` with `bits` (#372).
+  A number where attributes, parameters or another object belong is an error in each of its forms:
+  `attrs: 3n` was stored as an attribute named `$int`, while `attrs: 3` was refused (#511).
 - **Playground.**
   Results show every value as it is, where infinities, `-0.0` and `1.0` had become `null`, `0` and
   `1` (#404).
@@ -694,6 +709,7 @@ Versioned knowledge graphs, live queries and exact optimization
   Opposite edges and loops are drawn apart, each with its weight beside it (#422).
   `multicommodity_flow` gets complete arguments, and the edges that each commodity uses are marked
   with its amounts (#389).
+  A cycle is drawn with the edge that closes it, which is all there is of a loop (#517).
 - **Interactive demo.** Versions and shortest paths can be chosen from the keyboard, in the graph or
   from a list, and the page says which version and path it shows (#388).
 - The error for single-edge edits of a multigraph had a line break and spaces in the middle.

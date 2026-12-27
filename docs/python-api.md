@@ -586,7 +586,8 @@ and ontologies below have `changes(other)` instead, which lists what appeared an
 and node IDs as `str`; `chronograph.generators` builds classic, named and seeded random graphs.
 The [algorithm library](library.md) page lists every function with its method and cost.
 `linear_program` and `multicommodity_flow` return exact `Fraction`s with a checked certificate
-([linear programs](linear-programming.md)).
+([linear programs](linear-programming.md)); a `LinearProgram` can be changed and solved again from
+the basis of an earlier result.
 
 ```python
 from chronograph import algorithms as alg
