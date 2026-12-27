@@ -2575,6 +2575,51 @@ order.
       which is the view of the exported text. Rejected: counting in the text (once per format), and
       knowing in the page how the engine divides them. The price is an export with entailments that takes
       about 50 ms longer, for the first SPARQL query on that version.
+    - **Two numbers of triples have two names.** The export said how many triples the version keeps, 5,204,
+      beside a text of 6,392. Its number is that of the text now, *triples written*, and the other one
+      stands beside it as *triples kept*, which is also the name of the column in the history. Rejected: the
+      number of the text everywhere (the reasoner counts what is kept, 5,204 asserted and 12,268 inferred
+      triples, and a difference between versions shows an annotated triple as one change); counting the
+      annotations apart (a version keeps some of them as triples, which would then be missing from its
+      own count).
+    - **A decision is about the version that was on display.** The third review lost a curator's note: the
+      Studio resolved a conflict that was found between two versions on the branches, one of which had
+      moved on, and wrote the old values over the new ones. A conflict goes with its two versions now, a
+      repair with the version that it was computed for, and accepting or rejecting a correspondence with
+      what the row said. The method that writes compares, not the page, and writes nothing if the head says
+      something else. Rejected: merging again without a word when a branch has moved (whoever has read the
+      choices once would not read them again); refusing every action while an older version is on display
+      (what has not changed since can be decided there).
+    - **The Studio's objects say what the graph says.** A correspondence was a pair with a text for its
+      matcher. The graph has axioms, two of them on a pair now and then, and annotations of any terms. A
+      matcher in English stopped the whole page, and a second annotation or an IRI hid the confidence, so
+      that a repair took a doubtful axiom for certain. A row is an axiom now, with all values of what the
+      studio reads, and the engine gets only what it compares or weighs. The standing query gives what the
+      edges hold, and another query what is in triples; it costs 0.4 ms on a version without any.
+      Rejected: reading the alignment with SPARQL alone, which sees both alike (3 ms for every version, and
+      nothing left that follows it); the literals' texts in place of the terms (`"1"@en` is no
+      confidence); refusing such annotations (they are RDF like any other).
+    - **A term is there as long as a triple has it.** The engine keeps a node until somebody removes it,
+      RDF knows no terms but those of its triples, and the writers refuse a graph with others. A rejected
+      correspondence could leave its ends behind. Two branches that each took other triples of a term, such
+      as the year in which two patients were born, merged without a conflict into a version that no format
+      could write, nor any version after it. The studio's edits take such terms along now. A merge that
+      leaves some is made again with the other version without them, and an undo that leaves some is
+      committed as one change that takes them, too. Rejected: a commit that tidies up after the merge
+      (undoing the merge would be refused then, because its triple comes back and the term does not);
+      leaving such terms out of the text (it would not have the content of the version).
+    - **A name belongs to a version.** The page had one map of labels, from the documents that it starts
+      with, so a renamed class kept its old name everywhere, beside the new label in the same row. Every
+      name is asked for with its version now. The first version takes a query over all labels, 2.4 ms;
+      the next ones take the map of the last version before them that has one, corrected where the
+      difference between the two touches a label, which takes 0.01 ms to find out. Rejected: a fourth
+      index that follows every version (each commit would pay for names that no view may ask for); a
+      query for each name (some views show a thousand).
+    - **A field stands where somebody has put it.** A view is drawn anew after every action, and its lists
+      went back to their first entry: a merge of Alice's branch where Bob's was chosen, another commit undone
+      than the one that was read about a moment before. Choices that only an action reads are kept by the
+      ID of their field; the text of a query is its own even when it is empty, and an example is put there
+      only when one is chosen.
     - **How a value is shown decides nothing.** The page looks up whether a text is a node before it reads
       it as RDF, and its reader takes everything that is no literal for a text. A standing query ends when
       the engine cannot follow, and for no other reason. Names that come from a query are looked up
@@ -2585,6 +2630,9 @@ order.
       report in a module of their own, `claims.js`, which Node.js checks for every case without a page.
       What is only bounded is called a bound and is rounded up. Rejected: sentences in the report (it is
       data for other programs too); refusing the parameters (a run without the search is the quick one).
+      The Studio had such a sentence about its merges, that two coherent branches met in unsatisfiable
+      classes, written for the order in which its scenario is told. It asks the reasoners of the two
+      versions now, and lays to the merge only what neither had.
     - **A benchmark compares what is promised.** A standing query with `ORDER BY` promises an order, so it
       is compared as a table, while reasoners and validators promise sets. Both demo benchmarks take the
       median from one function. The published figures stay as they were measured, with a note on what the

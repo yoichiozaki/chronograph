@@ -3348,7 +3348,8 @@ busy.
 ## Ontology Studio (0.5)
 
 The [Ontology Studio](ontology-studio.md)'s pipeline and interactive steps on its bundled data
-(seed 7: two ontologies of 323 and 316 classes, 160 case reports, 5,204 triples once integrated),
+(seed 7: two ontologies of 323 and 316 classes, 160 case reports, 5,204 triples once integrated, an
+annotated one counted once),
 with the WebAssembly module (`--profile wasm`). `node scripts/bench_ontology_studio.mjs` runs the
 studio's logic (`site/demo/ontology/studio.js`) 7 times after a warm-up, each time with a fresh
 module instance, and times every step around its engine calls with `performance.now()`. It checks that

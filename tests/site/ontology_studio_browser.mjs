@@ -182,6 +182,21 @@ await browserChecks(page, async (t) => {
   check("the repair is computed", (await status()).startsWith("Repair computed"), await status());
   await evaluate(`document.querySelectorAll("#repair details").forEach((d) => { d.open = true; })`);
   await narrow("the repair with its derivations");
+  // It is the repair of that version, wherever the branch goes and whatever is on display.
+  const applicable = () => evaluate(`!document.getElementById("apply-repair").disabled`);
+  const computed = await evaluate(`document.getElementById("version").value`);
+  const appliable = [await applicable()];
+  await show("query");
+  await update("INSERT DATA { <urn:elsewhere> <urn:p> <urn:q> }");
+  await language("cypher");
+  await show("repair");
+  appliable.push(await applicable());
+  await choose("version", computed);
+  appliable.push(await applicable());
+  await choose("version", await evaluate(`studio.head("main").version`));
+  await click("compute-repair");
+  appliable.push(await applicable());
+  check("a repair is committed on the version that it was computed for only", appliable.join() === "true,false,false,true", appliable.join());
   await click("apply-repair");
   check("applying the repair commits, and the reasoner follows incrementally", /reasoner incremental/.test(await status()), await status());
   check("when the last control of a task is done with, the heading has the focus", (await focus()) === "H2 Repair", await focus());
@@ -199,9 +214,36 @@ await browserChecks(page, async (t) => {
   await click("merge");
   check("bob's merge reports a conflict", /conflict/.test(await status()) && (await evaluate(`document.querySelectorAll("#curators tbody input[type=radio]").length`)) >= 2, await status());
   await narrow("a merge conflict");
+  // The conflict is one between the two versions that were merged. When a branch moves on, there is nothing
+  // to resolve before the merge has run again and shows what the new versions say.
+  const conflict = () => evaluate(`({
+    buttons: [...document.querySelectorAll("#merge-again, #resolve")].map((e) => e.id).join(),
+    moved: document.getElementById("merge-moved")?.textContent ?? "",
+    sides: [...document.querySelectorAll("#curators tbody tr td:nth-child(-n+4)")].slice(2, 4).map((e) => e.textContent),
+    kept: document.querySelector("#curators tbody input:checked")?.value,
+    commits: studio.order.length,
+  })`);
+  const seen = [];
+  for (const [branch, text] of [["bob", `INSERT { ?r <https://yoichiozaki.github.io/chronograph/attr#note> "signed off" } WHERE { ?r <https://yoichiozaki.github.io/chronograph/attr#provenance> "bob" ; <https://yoichiozaki.github.io/chronograph/attr#confidence> ?c FILTER(?c < 1) }`], ["main", "INSERT DATA { <urn:elsewhere> <urn:p> <urn:o> }"]]) {
+    await show("query");
+    await choose("branch", branch);
+    await update(text);
+    await language("cypher");
+    await show("curators");
+    const stale = await conflict();
+    await click("merge-again");
+    seen.push([stale, await conflict()]);
+    await evaluate(`document.getElementById("keep-0-theirs").click()`);
+  }
+  const [[one, other], [two, last]] = seen;
+  check("a conflict cannot be resolved after a branch has moved on", one.buttons === "merge-again" && /bob has moved on to \d+:\d+ \(SPARQL update\)/.test(one.moved) && two.buttons === "merge-again" && /main has moved on to/.test(two.moved), JSON.stringify([one, two]));
+  check("the merge runs again and shows what was written since", other.buttons === "resolve" && other.commits === one.commits && other.sides[1].includes('note "signed off"') && !other.sides[0].includes("note") && last.commits === two.commits && !(await alert()), JSON.stringify([other, last]));
+  check("a choice stays with a conflict that is the same", other.kept === "ours" && last.kept === "theirs" && JSON.stringify(last.sides) === JSON.stringify(other.sides), JSON.stringify([other, last]));
+  await evaluate(`document.getElementById("keep-0-ours").click()`);
   await click("resolve");
   check("resolving merges", /Merge bob into main/.test(await status()), await status());
-  check("the reasoner shows the semantic conflict of the merge", (await evaluate(`document.querySelector("#curators").textContent.includes("unsatisfiable")`)) === true);
+  const outcome = () => evaluate(`document.getElementById("merge-result").textContent`);
+  check("the reasoner shows the semantic conflict of the merge, which neither side had", /the merged ontology has 2 unsatisfiable classes, and both main \(\d+:\d+\) and bob \(\d+:\d+\) were coherent:/.test(await outcome()) && !(await outcome()).includes("before this merge"), await outcome());
   const undo = await evaluate(`[...document.getElementById("undo-version").options].find((o) => o.textContent.includes("Every pneumonia"))?.value ?? ""`);
   await evaluate(`document.getElementById("undo-version").value = ${JSON.stringify(undo)}`);
   await click("undo");
@@ -238,9 +280,102 @@ await browserChecks(page, async (t) => {
   check("and says that the watch ended there, and why", (await alert()).includes(`failed on version ${after.head}`) && /division by zero/.test(await alert()) && (await evaluate(`document.getElementById("watch-ended").textContent.includes("division by zero")`)), await alert());
   await update("DELETE DATA { <urn:new> <urn:p> <urn:y> . }");
   check("the next edit goes through", (await place()).commits === after.commits + 1 && (await alert()) === "", await alert());
+
+  // What the annotations of a correspondence say can be any term, and every view takes it.
+  const clinic = "http://clinic.example/onto#", registry = "http://registry.example/rd/", attr = "https://yoichiozaki.github.io/chronograph/attr#";
+  const size = () => evaluate(`document.querySelector("#kpis div:nth-child(3) dd").firstChild.textContent`);
+  const search = async (text) => {
+    await show("alignment");
+    await fill("align-text", text);
+    return cells("#alignment .scroll");
+  };
+  const correspondences = parseInt(await size(), 10);
+  await show("query");
+  await update(`PREFIX attr: <${attr}> INSERT DATA { <${clinic}New> <http://www.w3.org/2002/07/owl#equivalentClass> <${registry}New> {| attr:matcher "manual"@en ; attr:confidence "high" ; attr:provenance <urn:person:dora>, "erin" |} }`);
+  check("a correspondence counts whatever its annotations say", (await size()) === `${correspondences + 1} correspondences` && (await alert()) === "", `${correspondences} ${await size()} ${await alert()}`);
+  const drawn = [];
+  for (const view of views) {
+    await show(view);
+    drawn.push(await evaluate(`document.querySelector("#${view} h2")?.nextElementSibling?.textContent.startsWith("This cannot be shown") === false`));
+  }
+  check("every view shows the version", drawn.every(Boolean), drawn.join());
+  const [annotated, ...more] = await search(`${clinic}New`);
+  check("a row shows the terms as they are", JSON.stringify([annotated, more]) === JSON.stringify([["clinic:New (Clinic)", "rd:New (Registry)", "class", '"high"', '"manual"@en', "no", "erin, <urn:person:dora>", "Reject"], []]), JSON.stringify([annotated, more]));
+  await show("repair");
+  await click("compute-repair");
+  check("the repair says which correspondences it takes for certain", (await evaluate(`document.getElementById("repair").textContent.includes("1 correspondence of this version has no confidence from 0 to 1")`)) && (await alert()) === "", await alert());
+  await show("export");
+  await click("run-export");
+  check("the export has them, too", await evaluate(`['attr:matcher "manual"@en', 'attr:confidence "high"', "<urn:person:dora>", '"erin"'].every((said) => document.getElementById("export-text").value.includes(said))`), await alert());
+  await search(`${clinic}New`);
+  await evaluate(`document.querySelector("#alignment [data-list=pairs]").focus()`);
+  await key(" ");
+  check("rejecting it takes it away with all of that", (await size()) === `${correspondences} correspondences` && (await search(`${clinic}New`)).length === 0 && (await evaluate(`studio.query("sparql", studio.head("main").version, "SELECT ?s { { ?s ?p <urn:person:dora> } UNION { ?s ?p '''manual'''@en } }").rows.length`)) === 0, `${await size()} ${await alert()}`);
+  await show("export");
+  await click("run-export");
+  check("and the version can be exported", / characters in /.test(await status()) && (await alert()) === "", await alert());
+
+  // A pair of one IRI each can be equivalent as classes and as properties.
+  await show("query");
+  await update(`INSERT DATA { <${clinic}Tuberculosis> <http://www.w3.org/2002/07/owl#equivalentProperty> <${registry}R11914> }`);
+  const kinds = async () => (await search(`${clinic}Tuberculosis`)).map((r) => `${r[2]} ${r[7]}`).join(", ");
+  const pairIds = () => evaluate(`[...document.querySelectorAll("#alignment [data-list=pairs]")].map((e) => e.id)`);
+  const kindsSeen = [[await kinds(), await size()]];
+  check("each of the two has a row and a button of its own", new Set(await pairIds()).size === 2, (await pairIds()).join());
+  for (const id of await pairIds()) {
+    await click(id);
+    kindsSeen.push([await kinds(), await size(), await alert()]);
+  }
+  check("rejecting removes the axiom of the row", JSON.stringify(kindsSeen) === JSON.stringify([["class Reject, property Reject", `${correspondences + 1} correspondences`], ["class Accept, property Reject", `${correspondences} correspondences`, ""], ["class Accept", `${correspondences - 1} correspondences`, ""]]), JSON.stringify(kindsSeen));
+  await fill("align-text", "");
+  await show("curators");
+  await choose("undo-version", await evaluate(`studio.order.at(-2)`));
+  await click("undo");
+  check("undoing brings the axiom back with its provenance", (await size()) === `${correspondences} correspondences` && (await alert()) === "", `${await size()} ${await alert()}`);
+
+  // A resource has the name that the version on display gives it.
+  const earlier = await evaluate(`studio.head("main").version`);
+  await show("query");
+  await update(`PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#> DELETE { <${clinic}Tuberculosis> rdfs:label ?name } INSERT { <${clinic}Tuberculosis> rdfs:label "TB - updated"@en } WHERE { <${clinic}Tuberculosis> rdfs:label ?name }`);
+  const later = await evaluate(`studio.head("main").version`);
+  await language("cypher");
+  await language("sparql");
+  const named = [];
+  for (const version of [later, earlier, later]) {
+    await choose("version", version);
+    await fill("query-text", `SELECT ?entity ?label { VALUES ?entity { <${clinic}Tuberculosis> } ?entity <http://www.w3.org/2000/01/rdf-schema#label> ?label }`);
+    await click("run-query");
+    named.push(...(await cells("#query")).map((r) => r.join(" ")));
+  }
+  check("an answer names a resource as its version does", named.join() === 'TB - updated (Clinic) "TB - updated"@en,Tuberculosis (Clinic) "Tuberculosis"@en,TB - updated (Clinic) "TB - updated"@en', named.join());
+  await choose("version", earlier);
+  check("an answer keeps the names of its version when another one is on display", (await cells("#query"))[0][0] === "TB - updated (Clinic)" && (await search("tuberculosis")).some((r) => r[0] === "Tuberculosis (Clinic)") && (await search("tb - updated")).length === 0, JSON.stringify(await cells("#query")));
+  await choose("version", later);
+  check("a search finds the names of the version", (await search("tb - updated")).map((r) => r[0]).join() === "TB - updated (Clinic)" && (await evaluate(`document.querySelector("#alignment [data-list=pairs]").getAttribute("aria-label")`)).includes("TB - updated = "), JSON.stringify(await search("tb - updated")));
+  await fill("align-text", "");
+  await show("history");
+  await choose("diff-old", earlier);
+  await choose("diff-new", later);
+  await click("diff");
+  const renaming = (await evaluate(`[...document.querySelectorAll("#history .box:last-child tbody tr")].map((row) => [...row.children].slice(0, 2).map((cell) => cell.textContent).join(" "))`)).sort();
+  check("a difference has the names of both", renaming.join() === "added TB - updated (Clinic),removed Tuberculosis (Clinic)", renaming.join());
+  await show("curators");
+  await choose("undo-version", later);
+  await click("undo");
+
+  // A figure that cannot be computed is no reason to show nothing.
+  await evaluate(`{ window.evaluated = studio.evaluate; window.complained = console.error; console.error = () => {}; studio.evaluate = () => { throw new Error("no score"); }; }`);
+  await show("history");
+  const without = await evaluate(`[document.getElementById("kpis").textContent, document.querySelector("#history table").tBodies[0].rows.length === studio.order.length]`);
+  await show("alignment");
+  without.push(await evaluate(`document.getElementById("alignment").textContent`));
+  await evaluate(`{ studio.evaluate = window.evaluated; console.error = window.complained; }`);
+  await show("alignment");
+  check("a part that cannot be drawn says so, and the others are there", without[0].includes("This cannot be shown: no score") && without[1] && without[2].startsWith("AlignmentThis cannot be shown: no score"), JSON.stringify(without));
+
   // Of several commits in one go, those before a failure stand and are shown.
   await show("curators");
-  await evaluate(`studio.m.scenario.alice.push(...["y", "z"].map((o) => ({ message: "a step more", add: [["urn:new", "urn:p", "urn:" + o]] })), { message: "a step that fails", remove: [["urn:no", "urn:p", "urn:no"]] }); location.hash = "#sources"`);
+  await evaluate(`studio.m.scenario.alice.push(...["y", "z"].map((o) => ({ message: "a step more", add: [["urn:new", "urn:p", "urn:" + o]] })), { message: "a step that fails", add: [["", "urn:p", "urn:no"]] }); location.hash = "#sources"`);
   await show("curators");
   const steps = await place();
   await click("steps-alice");
@@ -277,19 +412,43 @@ await browserChecks(page, async (t) => {
   await click("run-export");
   check("the export carries the provenance", (await evaluate(`document.getElementById("export-text").value.includes('attr:provenance "alice"')`)) === true, await status());
   const figure = (label) => evaluate(`[...document.querySelectorAll("#export .stat")].find((s) => s.textContent.endsWith(${JSON.stringify(label)}))?.firstChild.textContent ?? ""`);
+  // What a click on Download would save: the link is not followed, or the browser would put files into
+  // somebody's directory.
+  await evaluate(`{
+    window.saved = [];
+    const make = URL.createObjectURL;
+    URL.createObjectURL = (blob) => (window.saved.push({ blob }), make.call(URL, blob));
+    HTMLAnchorElement.prototype.click = function () { Object.assign(window.saved.at(-1), { name: this.download }); };
+  }`);
+  const saved = () => evaluate(`(async () => { const { blob, name } = window.saved.at(-1); const text = await blob.text(); return { name, type: blob.type, characters: text.length, lines: text.trimEnd().split("\\n").length }; })()`);
   const figures = {};
+  const files = [];
+  const counted = [];
   for (const inferred of [false, true]) {
     await evaluate(`document.getElementById("export-inferred").checked = ${inferred}`);
     for (const format of ["turtle", "trig", "ntriples", "nquads"]) {
       await evaluate(`document.getElementById("export-format").value = "${format}"`);
       await click("run-export");
-      (figures[inferred] ??= new Set()).add(`${await figure("provenance annotations")} ${await figure("triples marked inferred")}`);
+      (figures[inferred] ??= new Set()).add((await Promise.all(["triples written", inferred ? "triples kept, with the entailments" : "triples kept by the version", "provenance annotations", "triples marked inferred"].map(figure))).join(" "));
+      await click("save-export");
+      const file = await saved();
+      files.push(`${file.name.replace(/^studio-\d+-\d+/, "")} ${file.type}`);
+      if (format.startsWith("n")) counted.push([await figure("triples written"), file.lines.toLocaleString("en-US")]);
+      const text = await status();
+      if (!text.startsWith(`${await figure("triples written")} triples written, ${file.characters.toLocaleString("en-US")} characters in `)) counted.push([text, file.characters]);
     }
   }
-  const expected = await evaluate(`(() => { const { version, reasoner } = studio.record(document.getElementById("version").value); const n = studio.alignmentOf(version).length.toLocaleString("en-US"); return [n + " 0", n + " " + reasoner.inferred.toLocaleString("en-US")]; })()`);
-  check("every format shows the same annotations", JSON.stringify([...figures.false, ...figures.true]) === JSON.stringify(expected), JSON.stringify([[...figures.false], [...figures.true], expected]));
+  const expected = await evaluate(`(() => {
+    const { version, triples, reasoner } = studio.record(document.getElementById("version").value);
+    const held = studio.alignmentOf(version).length;
+    return [[triples + 4 * held, triples, held, 0], [triples + 4 * held + 3 * reasoner.inferred, triples + reasoner.inferred, held, reasoner.inferred]].map((row) => row.map((n) => n.toLocaleString("en-US")).join(" "));
+  })()`);
+  check("every format shows the same figures", JSON.stringify([...figures.false, ...figures.true]) === JSON.stringify(expected), JSON.stringify([[...figures.false], [...figures.true], expected]));
+  check("an export has as many triples as it says, a line for each", counted.length === 4 && counted.every(([said, lines]) => said === lines), JSON.stringify(counted));
+  const types = [".ttl text/turtle", ".trig application/trig", ".nt application/n-triples", ".nq application/n-quads"].map((file) => `${file};charset=utf-8`);
+  check("a file has the ending and the media type of its format", JSON.stringify(files) === JSON.stringify([...types, ...types.map((file) => `-closure${file}`)]), files.join(", "));
   await show("history");
-  const rows = await evaluate(`document.querySelectorAll("#history table tbody tr").length`);
+  const rows = await evaluate(`document.querySelector("#history table").tBodies[0].rows.length`);
   check("the history lists every version", rows === (await evaluate(`window.studio.order.length`)), String(rows));
 
   check("no control loses the focus", lost.length === 0, lost.join(", "));
@@ -323,4 +482,72 @@ await browserChecks(page, async (t) => {
   await until(`document.activeElement.scrollLeft > 0`, "the table to scroll", 5000);
   check("a table wider than the screen is a stop for Tab that the arrow keys scroll", JSON.stringify([roomy, cramped]) === JSON.stringify([{ stop: -1, role: null, name: null, left: 0 }, { stop: 0, role: "region", name: "SHACL shapes", left: 0 }]), JSON.stringify([roomy, cramped]));
   check("the page loaded its data and the Playground's engine", ["/demo/ontology/data/bundle.json", "/playground/chronograph.wasm"].every((p) => t.requests.includes(p)));
+
+  // What somebody has entered or chosen is there again when a view is drawn anew.
+  await t.emulate({});
+  const drafts = () => evaluate(`["query-text", "query-params"].map((id) => document.getElementById(id).value).join(" ")`);
+  await show("query");
+  await language("datalog");
+  await language("cypher");
+  const example = await drafts();
+  await fill("query-text", "");
+  await fill("query-params", '{"a": "entered"}');
+  const kept = [];
+  await show("history");
+  await show("query");
+  kept.push(await drafts());
+  await choose("version", earlier);
+  kept.push(await drafts());
+  check("an empty query keeps its place, and the parameters theirs", kept.join() === ' {"a": "entered"}, {"a": "entered"}' && example.startsWith("MATCH"), kept.join());
+  await choose("query-example", "2");
+  const picked = await drafts();
+  await language("sparql");
+  await language("cypher");
+  check("until an example or a language is chosen", !picked.includes("entered") && picked !== example && (await drafts()) === example, [picked, await drafts()].join());
+  const lists = [];
+  for (const [view, id] of [["curators", "merge-from"], ["curators", "merge-into"], ["curators", "undo-version"], ["export", "export-format"], ["history", "diff-old"], ["history", "diff-new"]]) {
+    await show(view);
+    await choose(id, await evaluate(`[...document.getElementById("${id}").options].filter((o) => !o.selected).at(-1).value`));
+    const before = await evaluate(`document.getElementById("${id}").value`);
+    // Another view, and an action in the same one.
+    await show("sources");
+    await show(view);
+    const after = [await evaluate(`document.getElementById("${id}").value`)];
+    if (view === "curators") {
+      await click("view-branch-main");
+      after.push(await evaluate(`document.getElementById("${id}").value`));
+    }
+    if (after.some((value) => value !== before)) lists.push(`${id}: ${before}, ${after}`);
+  }
+  for (const [view, id] of [["export", "export-inferred"], ["alignment", "align-structural"]]) {
+    await show(view);
+    await evaluate(`document.getElementById("${id}").click()`);
+    const before = await evaluate(`document.getElementById("${id}").checked`);
+    await show("sources");
+    await show(view);
+    if ((await evaluate(`document.getElementById("${id}").checked`)) !== before) lists.push(id);
+  }
+  check("a list stays where somebody has put it", lists.length === 0, lists.join("; "));
+
+  // The curators' steps in another order, on a page of its own: merging without the repair causes nothing.
+  await t.open("demo/ontology/index.html?again#curators");
+  await until(`location.search === "?again" && document.getElementById("status")?.textContent.startsWith("Ready")`, "the pipeline");
+  await click("step-alice-0");
+  await click("merge");
+  check("classes that were unsatisfiable before a merge are not laid to it", /^Merged alice into main .*4 classes were unsatisfiable before this merge:.*Appendix \(Clinic\), in main \(1:2\) and alice \(1:3\) · Explain.*2 classes that were unsatisfiable before are satisfiable now: Tuberculosis \(Clinic\), TB \(Registry\)\.$/.test(await outcome()) && !/coherent|axioms from both|Undo one/.test(await outcome()), await outcome());
+  await click("step-bob-0");
+  await click("steps-bob");
+  check("a curator who starts from a merge can do every step", (await evaluate(`studio.pendingSteps("bob").length`)) === 0 && (await alert()) === "", await alert());
+  // An edge cannot hold an annotation with an IRI. It is shown beside a conflict all the same.
+  await click("steps-alice");
+  await choose("branch", "bob");
+  await show("query");
+  await update(`INSERT { ?r <${attr}source> <urn:report> } WHERE { ?r <${attr}provenance> "bob" ; <${attr}confidence> ?c FILTER(?c < 1) }`);
+  await show("curators");
+  for (const from of ["alice", "bob"]) {
+    await choose("merge-from", from);
+    await choose("merge-into", "main");
+    await click("merge");
+  }
+  check("a conflict shows what the versions say in triples, too", JSON.stringify((await conflict()).sides) === JSON.stringify(['confidence 1.0; matcher "curator"; provenance "alice"', 'confidence 0.95; matcher "curator"; provenance "bob"; source <urn:report>']), JSON.stringify(await conflict()));
 });

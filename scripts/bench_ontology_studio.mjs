@@ -112,7 +112,7 @@ export function run(cg, now = () => performance.now()) {
   assert.ok(first.record);
   const conflicted = studio.merge("main", "bob");
   let resolved;
-  [resolved, t["resolve the conflict and merge bob (with index updates)"]] = timed(() => studio.resolve("main", "bob", conflicted.conflicts, ["ours"]));
+  [resolved, t["resolve the conflict and merge bob (with index updates)"]] = timed(() => studio.resolve(conflicted, ["ours"]));
   assert.equal(resolved.record.reasoner.unsatisfiable, 2);
   versions.push(["alice's merge", first.record, {}], ["bob's side of the conflict", studio.head("bob"), {}], ["bob's merge", resolved.record, {}]);
   const [sparql] = studio.backends().find((b) => b.id === "sparql").examples;

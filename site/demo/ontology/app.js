@@ -6,7 +6,7 @@
 import { ChronographError, Float64, load } from "../../playground/chronograph.js";
 import { formatValue } from "../../playground/values.js";
 import { FRAMES, watchFrames } from "../frames.js";
-import { curie, EQUIVALENT_CLASS, exactText, literalTag, MAIN, numeric, parseLiteral, parseParams, SH, SHOWN, Studio } from "./studio.js";
+import { confidenceOf, curie, EQUIVALENT_CLASS, EQUIVALENT_PROPERTY, exactText, FORMATS, literalTag, MAIN, parseLiteral, parseParams, SH, SHOWN, Studio } from "./studio.js";
 
 const $ = (id) => document.getElementById(id);
 const VIEWS = ["sources", "alignment", "reasoning", "repair", "validation", "curators", "query", "export", "history"];
@@ -25,7 +25,7 @@ const S = {
   repair: null,
   method: "auto",
   merge: null,
-  query: { backend: "cypher", example: 0, text: "", params: "{}", explained: null, exact: false },
+  query: { backend: "cypher", example: 0, text: null, params: "{}", explained: null, exact: false }, // no text: that of the example
   exported: null,
   diff: null,
 };
@@ -67,11 +67,12 @@ function literal(parts, title) {
   return h("span", { class: "literal", title }, quote(), parts.value, quote(), tag ? h("span", { class: "tag" }, tag) : null);
 }
 
-/** An RDF term by its node ID: a literal, or the name of a resource and the ontology it belongs to. */
-function term(id) {
+/** An RDF term by its node ID: a literal, or the name that a version gives a resource (of several versions,
+ * the first one that has any) and the ontology it belongs to. */
+function term(id, ...versions) {
   const parts = parseLiteral(id);
   if (parts) return literal(parts, id);
-  const name = studio.name(id);
+  const name = studio.name(id, ...versions);
   const which = studio.ontologyName(id);
   const title = id;
   const badge = which ? h("span", { class: `ns ${which.toLowerCase()}` }, h("span", { class: "sr" }, " ("), which, h("span", { class: "sr" }, ")")) : null;
@@ -84,6 +85,18 @@ const stat = (value, label) => h("div", { class: "stat" }, h("b", {}, value), h(
  * of a list also name the list (`data-list`). Not every browser gives a clicked button the focus. */
 const button = (label, onclick, props = {}) =>
   h("button", { type: "button", class: "act", onclick: (e) => (e.currentTarget.focus(), onclick(e)), ...props }, label);
+
+/** What somebody has chosen in the fields that only an action reads, by their IDs. A view is drawn anew after
+ * every action and when somebody comes back to it. The choice must be there then, or the next click would
+ * merge or undo something else. */
+const chosen = new Map();
+const kept = (id) => ({ id, onchange: (e) => chosen.set(id, e.target.type === "checkbox" ? e.target.checked : e.target.value) });
+
+/** A list of `[value, label]` to choose from: it stands where somebody has put it, or else at `usual`. */
+function choice(id, options, usual) {
+  const value = [chosen.get(id), usual].find((x) => options.some(([v]) => v === x));
+  return h("select", kept(id), options.map(([v, label]) => h("option", { value: v, selected: v === value }, label)));
+}
 
 /** A table or a derivation in a frame of its own (frames.js); long tables have a `.scroll` frame. */
 const wide = (content) => h("div", { class: "wide" }, content);
@@ -180,41 +193,42 @@ function download(id, name, text, type = "text/plain") {
 
 // ---------------------------------------------------------------- explanations
 
-function factText(step) {
+function factText(step, version) {
   const f = step.fact;
-  const corr = step.relation === "triple" && f[1] === EQUIVALENT_CLASS && studio.ontologyName(f[0]) && studio.ontologyName(f[2]);
+  const named = (id) => term(id, version);
+  const corr = step.relation === "triple" && [EQUIVALENT_CLASS, EQUIVALENT_PROPERTY].includes(f[1]) && studio.ontologyName(f[0]) && studio.ontologyName(f[2]);
   switch (step.relation) {
     case "triple":
-      return h("span", { class: corr ? "corr" : null }, term(f[0]), " ", h("span", { class: "mono" }, curie(f[1], studio.prefixes)), " ", term(f[2]));
+      return h("span", { class: corr ? "corr" : null }, named(f[0]), " ", h("span", { class: "mono" }, curie(f[1], studio.prefixes)), " ", named(f[2]));
     case "unsat":
-      return h("span", {}, term(f[0]), " is unsatisfiable");
+      return h("span", {}, named(f[0]), " is unsatisfiable");
     case "ptype":
-      return h("span", {}, "an instance of ", term(f[0]), " is a ", term(f[1]));
+      return h("span", {}, "an instance of ", named(f[0]), " is a ", named(f[1]));
     case "pval":
-      return h("span", {}, "an instance of ", term(f[0]), " has ", h("span", { class: "mono" }, curie(f[1], studio.prefixes)), " ", term(f[2]));
+      return h("span", {}, "an instance of ", named(f[0]), " has ", h("span", { class: "mono" }, curie(f[1], studio.prefixes)), " ", named(f[2]));
     case "class":
-      return h("span", {}, term(f[0]), " is a class");
+      return h("span", {}, named(f[0]), " is a class");
     case "inconsistent":
-      return h("span", {}, "inconsistency ", h("span", { class: "mono" }, f[0]), ": ", f.slice(1).filter((x) => x !== "").map((x, i) => [i ? ", " : "", term(x)]));
+      return h("span", {}, "inconsistency ", h("span", { class: "mono" }, f[0]), ": ", f.slice(1).filter((x) => x !== "").map((x, i) => [i ? ", " : "", named(x)]));
     default:
       return h("span", { class: "mono" }, `${step.relation}(${f.map((x) => (typeof x === "string" ? curie(x, studio.prefixes) : String(x))).join(", ")})`);
   }
 }
 
-/** A derivation as nested lists: the conclusion first, then its premises; a step that several
+/** A derivation in a version as nested lists: the conclusion first, then its premises; a step that several
  * steps share is spelled out once and referenced by number elsewhere. */
-function derivation(steps, datalog = false) {
+function derivation(steps, version, datalog = false) {
   const rules = datalog ? null : studio.ruleTable();
   const shown = new Set();
   const item = (i) => {
     const s = steps[i];
-    if (shown.has(i)) return h("li", {}, h("span", { class: "muted" }, `(step ${i + 1}, above)`), " ", datalog ? s.relation : factText(s));
+    if (shown.has(i)) return h("li", {}, h("span", { class: "muted" }, `(step ${i + 1}, above)`), " ", datalog ? s.relation : factText(s, version));
     shown.add(i);
     const rule = datalog ? (s.kind === "rule" ? s.text : s.kind) : s.rule;
     const note = rules?.get(s.rule)?.note ?? rules?.get(String(s.rule).replace(/^class:/, ""))?.note;
     const text = datalog
       ? h("span", { class: "mono" }, `${s.relation}(${s.fact.map((x) => (typeof x === "string" ? curie(x, studio.prefixes) : formatValue(x))).join(", ")})`)
-      : factText(s);
+      : factText(s, version);
     return h(
       "li",
       {},
@@ -230,7 +244,7 @@ function derivation(steps, datalog = false) {
   return wide(h("ol", { class: "why", "aria-label": "Derivation" }, item(0)));
 }
 
-function explainToggle(key, label, fn) {
+function explainToggle(key, label, version, fn) {
   const open = S.explained.has(key);
   return [
     h("button", { type: "button", class: "link", "aria-expanded": String(open), id: `why-${key}`, onclick: () => act(() => {
@@ -238,7 +252,7 @@ function explainToggle(key, label, fn) {
       else S.explained.set(key, fn());
       return null;
     }) }, open ? "Hide the explanation" : label),
-    open ? (S.explained.get(key) ? derivation(S.explained.get(key)) : h("p", { class: "muted" }, "No derivation.")) : null,
+    open ? (S.explained.get(key) ? derivation(S.explained.get(key), version) : h("p", { class: "muted" }, "No derivation.")) : null,
   ];
 }
 
@@ -387,38 +401,37 @@ function renderAlignment(panel) {
   const f = S.alignment;
   const passes = (r) => {
     if (f.filter === "held" && !r.held) return false;
-    if (f.filter === "absent" && (r.held || r.origin === "missed")) return false;
+    if (f.filter === "absent" && (r.held || r.missed)) return false;
     if (f.filter === "wrong" && r.reference) return false;
-    if (f.filter === "missed" && r.origin !== "missed") return false;
-    if (f.filter === "curated" && !(r.held && r.held.provenance !== "aligner")) return false;
+    if (f.filter === "missed" && !r.missed) return false;
+    if (f.filter === "curated" && (!r.held || (r.held.provenance.length && r.held.provenance.every((who) => who === "aligner")))) return false;
     const text = f.text.trim().toLowerCase();
-    return !text || [r.source, r.target, studio.name(r.source), studio.name(r.target)].some((x) => x.toLowerCase().includes(text));
+    return !text || [r.source, r.target, studio.name(r.source, rec.version), studio.name(r.target, rec.version)].some((x) => x.toLowerCase().includes(text));
   };
   const head = studio.head(S.branch);
   const where = head.version === rec.version ? S.branch : `${S.branch} (head ${head.version})`;
-  const source = (provenance) => (provenance === null ? "held" : typeof provenance === "string" ? provenance : annotation(provenance));
   const row = (r) => {
-    const label = `${studio.name(r.source)} = ${studio.name(r.target)}`;
     const [verb, method] = r.held ? ["Reject", "reject"] : ["Accept", "accept"];
-    const confidence = r.confidence === null ? "–" : h("div", { class: "bar-cell" }, h("i", { style: `width:${Math.round(numeric(r.confidence) * 100)}%` }), h("span", {}, fmt(numeric(r.confidence), 3)));
+    const sure = confidenceOf(r.confidence);
     return {
       class: r.held ? "held" : null,
       cells: [
-        term(r.source),
-        term(r.target),
-        confidence,
-        r.matcher ?? (r.origin === "missed" ? "not found" : r.origin),
+        term(r.source, rec.version),
+        term(r.target, rec.version),
+        r.kind,
+        sure === null ? confidence(r, rec.version) : h("div", { class: "bar-cell" }, h("i", { style: `width:${Math.round(sure * 100)}%` }), h("span", {}, confidence(r, rec.version))),
+        said(r.matcher, rec.version, r.missed ? "not found" : "–"),
         r.reference ? chip("yes", "yes") : chip("no", "no"),
-        r.held ? source(r.held.provenance) : "–",
+        r.held ? said(r.held.provenance, rec.version, "held") : "–",
         button(verb, () => act(() => committed(studio[method](r, S.branch, curatorOf(S.branch)))), {
-          id: `pair-${curie(r.source, studio.prefixes)}=${curie(r.target, studio.prefixes)}`, "data-list": "pairs", "aria-label": `${verb} ${label} on ${S.branch}`,
+          id: `pair-${r.kind}-${curie(r.source, studio.prefixes)}=${curie(r.target, studio.prefixes)}`, "data-list": "pairs", "aria-label": `${verb} ${studio.title(r, rec.version)} on ${S.branch}`,
         }),
       ],
     };
   };
   const list = longList(rows, passes, (visible) => table(
     `Commits go to ${where} as ${curatorOf(S.branch)}`,
-    ["Clinic", "Registry", "Confidence", "Evidence", "Reference", `Held by ${rec.version}`, "Action"],
+    ["Clinic", "Registry", "Kind", "Confidence", "Evidence", "Reference", `Held by ${rec.version}`, "Action"],
     visible.map(row),
   ));
   const thresholdId = "align-threshold";
@@ -436,8 +449,8 @@ function renderAlignment(panel) {
       { class: "box" },
       h("div", { class: "row" },
         h("label", { for: thresholdId }, "Threshold "),
-        h("input", { type: "number", id: thresholdId, min: "0", max: "1", step: "0.05", value: String(studio.alignOptions?.threshold ?? 0.6) }),
-        h("label", {}, h("input", { type: "checkbox", id: "align-structural", checked: studio.alignOptions?.structural !== false }), " structural matchers"),
+        h("input", { type: "number", ...kept(thresholdId), min: "0", max: "1", step: "0.05", value: chosen.get(thresholdId) ?? String(studio.alignOptions?.threshold ?? 0.6) }),
+        h("label", {}, h("input", { type: "checkbox", ...kept("align-structural"), checked: chosen.get("align-structural") ?? studio.alignOptions?.structural !== false }), " structural matchers"),
         button("Run the aligner again", () => act(() => {
           const threshold = Number($(thresholdId).value);
           const found = studio.align({ threshold, structural: $("align-structural").checked });
@@ -521,7 +534,7 @@ function renderReasoning(panel) {
       { class: "box" },
       h("h3", {}, `Unsatisfiable classes (${fmt(r.unsatisfiable.length)})`),
       r.unsatisfiable.length
-        ? h("ul", {}, r.unsatisfiable.map((c) => h("li", {}, term(c), " ", h("span", { class: "mono small muted" }, curie(c, studio.prefixes)), " · ", explainToggle(`unsat-${rec.version}-${c}`, "Explain", () => studio.explainClass(rec.version, c)))))
+        ? h("ul", {}, r.unsatisfiable.map((c) => h("li", {}, term(c, rec.version), " ", h("span", { class: "mono small muted" }, curie(c, studio.prefixes)), " · ", explainToggle(`unsat-${rec.version}-${c}`, "Explain", rec.version, () => studio.explainClass(rec.version, c)))))
         : h("p", { class: "muted" }, "None: the integrated ontology is coherent."),
     ),
     h(
@@ -529,7 +542,7 @@ function renderReasoning(panel) {
       { class: "box" },
       h("h3", {}, `Inconsistencies (${fmt(r.inconsistencies.length)})`),
       r.inconsistencies.length
-        ? h("ul", {}, r.inconsistencies.map((x, i) => h("li", {}, h("span", { class: "mono" }, x.rule), " ", x.terms.map((t, k) => [k ? ", " : "", term(t)]), " · ", explainToggle(`inc-${rec.version}-${i}`, "Explain", () => studio.explainInconsistency(rec.version, x)))))
+        ? h("ul", {}, r.inconsistencies.map((x, i) => h("li", {}, h("span", { class: "mono" }, x.rule), " ", x.terms.map((t, k) => [k ? ", " : "", term(t, rec.version)]), " · ", explainToggle(`inc-${rec.version}-${i}`, "Explain", rec.version, () => studio.explainInconsistency(rec.version, x)))))
         : h("p", { class: "muted" }, "None."),
     ),
   );
@@ -540,7 +553,7 @@ function renderReasoning(panel) {
 function renderRepair(panel) {
   const rec = viewed();
   const result = S.repair;
-  const stale = result && result.version !== rec.version;
+  const head = studio.head(S.branch);
   const children = [
     h("h2", { tabindex: "-1" }, "Repair"),
     h("p", {}, "The repair reads every correspondence the viewed version holds as its OWL axiom and finds the correspondences to remove so that no class becomes unsatisfiable, losing as little confidence as possible (exact: a minimum-weight hitting set of the conflicts; greedy: in order of confidence). It reasons over the version's own ontologies, curators' fixes included. Applying it is a commit."),
@@ -556,23 +569,28 @@ function renderRepair(panel) {
     ),
   ];
   if (result) {
+    const named = (id) => term(id, result.version);
     const removed = result.removed.map(({ index, conflicts }) => ({ c: result.alignment[index], conflicts }));
     children.push(
       h(
         "div",
         { class: "box" },
-        h("h3", {}, `Repair of version ${result.version}`, stale ? h("span", { class: "muted small" }, ` (viewing ${rec.version})`) : null),
+        h("h3", {}, `Repair of version ${result.version}`, result.version !== rec.version ? h("span", { class: "muted small" }, ` (viewing ${rec.version})`) : null),
         h("div", { class: "stats" }, stat(result.method, "method"), stat(result.optimal ? "yes" : "no", "optimal"), stat(fmt(result.loss, 3), "confidence lost"), stat(fmt(result.removed.length), "removed"), stat(fmt(result.conflicts.length), "conflicts"), stat(fmt(result.unsatisfiable.length), "classes it fixes"), stat(fmt(result.preexisting.length), "unsatisfiable anyway"), stat(fmt(result.updates), "reasoner updates"), stat(ms(result.ms), "time")),
         result.reason ? h("p", { class: "small muted" }, result.reason) : null,
         removed.length
-          ? wide(table("Correspondences to remove", ["Clinic", "Registry", "Confidence", "Evidence", "Reference", "Resolves"], removed.map(({ c, conflicts }) => [term(c.source), term(c.target), fmt(c.confidence, 3), c.matcher, studio.inReference(c) ? chip("yes", "yes") : chip("no", "no"), conflicts.map((k) => `#${k + 1}`).join(" ")]), [2]))
+          ? wide(table("Correspondences to remove", ["Clinic", "Registry", "Kind", "Confidence", "Evidence", "Reference", "Resolves"], removed.map(({ c, conflicts }) => [named(c.source), named(c.target), c.kind, confidence(c, result.version), said(c.matcher, result.version), studio.inReference(c) ? chip("yes", "yes") : chip("no", "no"), conflicts.map((k) => `#${k + 1}`).join(" ")]), [3]))
           : h("p", { class: "muted" }, "Nothing to remove: the alignment makes no class unsatisfiable."),
+        result.unsure ? h("p", { class: "small muted" }, `${plural(result.unsure, "correspondence")} of this version ${result.unsure === 1 ? "has" : "have"} no confidence from 0 to 1. The repair takes such an axiom for certain.`) : null,
         removed.length
           ? button(`Apply: commit the removals on ${S.branch}`, () => act(() => {
             const out = studio.applyRepair(result, S.branch);
             S.repair = null;
             return committed(out);
-          }), { class: "act primary", id: "apply-repair", disabled: stale && studio.head(S.branch).version !== result.version })
+          }), { class: "act primary", id: "apply-repair", disabled: head.version !== result.version })
+          : null,
+        removed.length && head.version !== result.version
+          ? h("p", { class: "small muted" }, `${S.branch} is at version ${head.version}, for which this repair was not computed.`)
           : null,
       ),
     );
@@ -583,9 +601,9 @@ function renderRepair(panel) {
           { class: "box" },
           h("h3", {}, "Conflicts"),
           h("ol", {}, result.conflicts.map((k, i) => h("li", { id: `conflict-${i}` },
-            term(k.class), " becomes unsatisfiable with ",
-            k.correspondences.map((j, n) => [n ? " and " : "", term(result.alignment[j].source), " = ", term(result.alignment[j].target), ` (${fmt(result.alignment[j].confidence, 3)})`]),
-            h("details", {}, h("summary", {}, "Derivation"), derivation(k.explanation)),
+            named(k.class), " becomes unsatisfiable with ",
+            k.correspondences.map((j) => result.alignment[j]).map((c, n) => [n ? " and " : "", named(c.source), " = ", named(c.target), " (", c.kind === "property" ? "properties, " : "", confidence(c, result.version), ")"]),
+            h("details", {}, h("summary", {}, "Derivation"), derivation(k.explanation, result.version)),
           ))),
         ),
       );
@@ -597,7 +615,7 @@ function renderRepair(panel) {
           { class: "box" },
           h("h3", {}, "Unsatisfiable without the alignment"),
           h("p", { class: "small" }, "These classes are unsatisfiable in the ontologies themselves: removing correspondences cannot help; a change of the ontologies (or undoing one) can."),
-          h("ul", {}, result.preexisting.map((c) => h("li", {}, term(c), " · ", explainToggle(`pre-${result.version}-${c}`, "Explain", () => studio.explainClass(result.version, c))))),
+          h("ul", {}, result.preexisting.map((c) => h("li", {}, named(c), " · ", explainToggle(`pre-${result.version}-${c}`, "Explain", result.version, () => studio.explainClass(result.version, c))))),
         ),
       );
     }
@@ -615,12 +633,12 @@ function renderValidation(panel) {
   const passes = (r) => {
     if (f.severity !== "all" && r.severity !== `${SH}${f.severity}`) return false;
     const text = f.text.trim().toLowerCase();
-    return !text || [r.focus_node, r.path ?? "", r.value ?? "", studio.name(r.focus_node), r.value ? studio.name(r.value) : "", r.constraint_component, ...r.messages].some((x) => x.toLowerCase().includes(text));
+    return !text || [r.focus_node, r.path ?? "", r.value ?? "", studio.name(r.focus_node, rec.version), r.value ? studio.name(r.value, rec.version) : "", r.constraint_component, ...r.messages].some((x) => x.toLowerCase().includes(text));
   };
   const list = longList(v.results, passes, (visible) => table(null, ["Focus node", "Path", "Value", "Constraint", "Severity", "Message"], visible.map((r) => [
-    term(r.focus_node),
+    term(r.focus_node, rec.version),
     r.path ? h("span", { class: "mono" }, curie(r.path, studio.prefixes)) : "–",
-    r.value ? term(r.value) : "–",
+    r.value ? term(r.value, rec.version) : "–",
     r.constraint_component.replace(SH, "sh:"),
     r.severity === `${SH}Warning` ? chip("warning", "warning") : chip(r.severity.replace(SH, "").toLowerCase(), "rebuild"),
     r.messages.map((x) => parseLiteral(x)?.value ?? x).join(" "),
@@ -714,17 +732,14 @@ function renderCurators(panel) {
       others.length
         ? h("div", { class: "row" },
           h("label", { for: "merge-from" }, "Merge "),
-          h("select", { id: "merge-from" }, others.map((b) => h("option", { value: b, selected: merge?.from === b }, b))),
+          choice("merge-from", others.map((b) => [b, b]), merge?.from),
           h("label", { for: "merge-into" }, " into "),
-          h("select", { id: "merge-into" }, [...studio.branches.keys()].map((b) => h("option", { value: b, selected: (merge?.into ?? MAIN) === b }, b))),
+          choice("merge-into", [...studio.branches.keys()].map((b) => [b, b]), merge?.into ?? MAIN),
           button("Merge", () => act(() => {
             const from = $("merge-from").value;
             const into = $("merge-into").value;
             if (from === into) throw new Error("choose two different branches");
-            const out = studio.merge(into, from);
-            S.merge = { into, from, ...out, choices: (out.conflicts ?? []).map(() => "ours") };
-            if (out.conflicts) return `${plural(out.conflicts.length, "conflict")}: nothing was merged yet.`;
-            return committed(out.record);
+            return tried(studio.merge(into, from));
           }), { class: "act primary", id: "merge" }))
         : h("p", { class: "muted" }, "Commit a curator's first step to start their branch."),
       merge?.conflicts ? conflictView(merge) : null,
@@ -737,55 +752,108 @@ function renderCurators(panel) {
 }
 
 /** The value of an annotation: strings in quotes, floats with a decimal point, other literals (value
- * objects) with their language or datatype. */
-function annotation(x) {
-  if (x === null || typeof x !== "object" || !("@value" in x)) return formatValue(x);
-  return literal({ value: x["@value"], language: x["@language"], direction: x["@direction"], datatype: x["@type"] });
+ * objects) with their language or datatype, resources by the names of a version. */
+function annotation(x, version) {
+  if (x !== null && typeof x === "object") {
+    if ("@id" in x) return term(x["@id"], version);
+    if ("@value" in x) return literal({ value: x["@value"], language: x["@language"], direction: x["@direction"], datatype: x["@type"] });
+  }
+  return formatValue(x);
 }
 
-function record(value) {
+const listed = (values, show, none) => (values.length ? values.map((x, i) => [i ? ", " : "", show(x)]) : none);
+/** Who or what the annotations of a correspondence name in a version, strings without quotes. */
+const said = (values, version, none = "–") => listed(values, (x) => (typeof x === "string" && x ? x : annotation(x, version)), none);
+/** How sure a correspondence is: a number from 0 to 1, or what is said if that is none. */
+const confidence = (c, version) => {
+  const sure = confidenceOf(c.confidence);
+  return sure === null ? listed(c.confidence, (x) => annotation(x, version), "–") : fmt(sure, 3);
+};
+
+/** What a parallel edge holds, and what triples say `beside` it in a version. */
+function record(value, beside = [], version = undefined) {
   if (value === null) return h("span", { class: "muted" }, "absent");
-  const attrs = value.attrs ?? {};
-  return h("span", { class: "small" }, Object.keys(attrs).length ? Object.entries(attrs).map(([k, x], i) => [i ? "; " : "", `${k} `, annotation(x)]) : "no annotations");
+  const all = [...Object.entries(value.attrs ?? {}), ...beside];
+  return h("span", { class: "small" }, all.length ? all.map(([k, x], i) => [i ? "; " : "", `${k} `, annotation(x, version)]) : "no annotations");
+}
+
+/** Shows what came of a merge: the new version, or its conflicts, each with the choice that was made for
+ * it already if it is just what it was at the last try. */
+function tried(merge) {
+  const made = new Map((S.merge?.conflicts ?? []).map((c, i) => [formatValue(c), S.merge.choices[i]]));
+  S.merge = { ...merge, choices: (merge.conflicts ?? []).map((c) => made.get(formatValue(c)) ?? "ours") };
+  return merge.record ? committed(merge.record) : `${plural(merge.conflicts.length, "conflict")}: nothing was merged yet.`;
 }
 
 function conflictView(merge) {
+  const { into, from, ours, theirs, conflicts, choices } = merge;
+  const found = `The three-way merge of ${from} (${theirs.version}) into ${into} (${ours.version}) found ${plural(conflicts.length, "conflict")}`;
+  const moved = studio.movedSince(merge);
+  if (moved.length) {
+    return h(
+      "div",
+      {},
+      h("p", { id: "merge-moved" }, `${found}. Since then, ${moved.map((b) => `${b} has moved on to ${studio.head(b).version} (${studio.head(b).message})`).join(", and ")}: what is in conflict now can be something else. Merge again to see it.`),
+      button(`Merge ${from} into ${into} again`, () => act(() => tried(studio.merge(into, from))), { class: "act primary", id: "merge-again" }),
+    );
+  }
+  const stuck = conflicts.filter((c) => !Studio.canChoose(c)).length;
+  const named = (id) => term(id, ours.version, theirs.version);
+  const side = (value, { version }, c) => h("td", {}, record(value ?? null, studio.beside(version, c.edge, c.key), version));
+  const row = (c, i) => h("tr", {},
+    h("td", {}, named(c.edge[0]), " ", h("span", { class: "mono" }, curie(c.key, studio.prefixes)), " ", named(c.edge[1])),
+    h("td", {}, record(c.base ?? null)),
+    side(c.ours, ours, c),
+    side(c.theirs, theirs, c),
+    h("td", {}, h("fieldset", { class: "row" }, h("legend", { class: "sr" }, `Conflict ${i + 1}`),
+      ["ours", "theirs"].map((x) => h("label", {}, h("input", { type: "radio", name: `keep-${i}`, id: `keep-${i}-${x}`, value: x, checked: choices[i] === x, onchange: () => { choices[i] = x; } }), ` ${x === "ours" ? into : from}`)))),
+  );
   return h(
     "div",
     {},
-    h("p", {}, `The three-way merge of ${merge.from} (${merge.theirs.version}) into ${merge.into} (${merge.ours.version}) found ${plural(merge.conflicts.length, "conflict")}. Choose a side for each: the other side gives way with a commit, and the merge runs again.`),
+    h("p", {}, `${found}. Choose a side for each: the other side gives way with a commit, and the merge runs again.`),
     wide(h("table", {},
       h("caption", {}, "Conflicts"),
-      h("thead", {}, h("tr", {}, ["Element", "Base", merge.into, merge.from, "Keep"].map((x) => h("th", { scope: "col" }, x)))),
-      h("tbody", {}, merge.conflicts.map((c, i) => h("tr", {},
-        h("td", {}, Array.isArray(c.edge) ? [term(c.edge[0]), " ", h("span", { class: "mono" }, curie(c.key, studio.prefixes)), " ", term(c.edge[1])] : c.message),
-        h("td", {}, record(c.base ?? null)),
-        h("td", {}, record(c.ours ?? null)),
-        h("td", {}, record(c.theirs ?? null)),
-        h("td", {}, h("fieldset", { class: "row" }, h("legend", { class: "sr" }, `Conflict ${i + 1}`),
-          ["ours", "theirs"].map((side) => h("label", {}, h("input", { type: "radio", name: `keep-${i}`, id: `keep-${i}-${side}`, value: side, checked: merge.choices[i] === side, onchange: () => { merge.choices[i] = side; } }), ` ${side === "ours" ? merge.into : merge.from}`)))),
-      ))),
+      h("thead", {}, h("tr", {}, ["Element", "Base", into, from, "Keep"].map((x) => h("th", { scope: "col" }, x)))),
+      h("tbody", {}, conflicts.map((c, i) => (Studio.canChoose(c) ? row(c, i) : h("tr", {}, h("td", { colspan: "5" }, c.message))))),
     )),
-    button("Resolve and merge", () => act(() => {
-      const out = studio.resolve(merge.into, merge.from, merge.conflicts, merge.choices);
-      S.merge = { into: merge.into, from: merge.from, ...out, choices: (out.conflicts ?? []).map(() => "ours") };
-      if (out.conflicts) return `${plural(out.conflicts.length, "conflict")} remain.`;
-      return committed(out.record);
-    }), { class: "act primary", id: "resolve" }),
+    stuck ? h("p", { class: "small" }, `${plural(stuck, "conflict")} of these cannot be resolved by choosing a side: one branch uses a term that the other one has given up. Change one of them, then merge again.`) : null,
+    button("Resolve and merge", () => act(() => tried(studio.resolve(merge, choices))), { class: "act primary", id: "resolve", disabled: stuck > 0 }),
   );
 }
 
+/** What came of a merge: the classes that it made unsatisfiable, those that were so before, and those that are
+ * no longer, as far as the reasoners of the two versions tell. */
 function mergeResult(rec) {
-  const r = studio.reasoning(rec.version);
+  const { version } = rec;
+  const { inputs, arisen, inherited, settled } = studio.mergeEffect(version);
+  const place = (input) => `${input.branch} (${input.version})`;
+  const [ours, theirs] = inputs.map(place);
+  const classes = (n) => plural(n, "class", "classes");
+  const list = (iris, note = () => null) => h("ul", {}, iris.map((c) => h("li", {}, term(c, version), note(c), " · ", explainToggle(`merge-${version}-${c}`, "Explain", version, () => studio.explainClass(version, c)))));
+  const before = new Map(inherited.map(({ iri, from }) => [iri, `, in ${from.map(place).join(" and ")}`]));
   return h(
     "div",
-    {},
-    h("p", {}, `Merged into ${rec.branch} as version ${rec.version}. Reasoner `, chip(rec.reasoner.mode, rec.reasoner.mode), ` in ${ms(rec.timing.reasoner)}.`),
-    r.unsatisfiable.length
-      ? h("div", {}, h("p", {}, `No change conflicted, but the merged ontology has ${plural(r.unsatisfiable.length, "unsatisfiable class", "unsatisfiable classes")}:`),
-        h("ul", {}, r.unsatisfiable.map((c) => h("li", {}, term(c), " · ", explainToggle(`merge-${rec.version}-${c}`, "Explain", () => studio.explainClass(rec.version, c))))),
-        h("p", { class: "small" }, "Each curator's branch was coherent; the explanation shows the axioms from both that meet. Undo one of them below."))
-      : h("p", {}, "The merged ontology is coherent."),
+    { id: "merge-result" },
+    h("p", {}, `Merged ${rec.merged[1]} into ${rec.branch} as version ${version}. Reasoner `, chip(rec.reasoner.mode, rec.reasoner.mode), ` in ${ms(rec.timing.reasoner)}.`),
+    arisen.length
+      ? [
+        h("p", {}, inputs.some((input) => input.unsatisfiable.length)
+          ? `No conflict shows it, but ${classes(arisen.length)} ${arisen.length === 1 ? "is unsatisfiable now that was" : "are unsatisfiable now that were"} satisfiable in both ${ours} and ${theirs}:`
+          : `No conflict shows it, but the merged ontology has ${plural(arisen.length, "unsatisfiable class", "unsatisfiable classes")}, and both ${ours} and ${theirs} were coherent:`),
+        list(arisen),
+        h("p", { class: "small" }, "The explanation shows the axioms from both that meet. Undo one of them below."),
+      ]
+      : null,
+    inherited.length
+      ? [
+        h("p", {}, `${classes(inherited.length)} ${inherited.length === 1 ? "was" : "were"} unsatisfiable before this merge:`),
+        list([...before.keys()], (c) => before.get(c)),
+        h("p", { class: "small" }, "The merge has not caused that. The Repair view finds the correspondences to remove, and what the ontologies themselves have wrong."),
+      ]
+      : null,
+    settled.length ? h("p", {}, `${classes(settled.length)} that ${settled.length === 1 ? "was" : "were"} unsatisfiable before ${settled.length === 1 ? "is" : "are"} satisfiable now: `, settled.map((c, i) => [i ? ", " : "", term(c, version)]), ".") : null,
+    arisen.length || inherited.length ? null : h("p", {}, "The merged ontology is coherent."),
   );
 }
 
@@ -799,7 +867,7 @@ function undoBox() {
     candidates.length
       ? h("div", { class: "row" },
         h("label", { for: "undo-version" }, "Commit "),
-        h("select", { id: "undo-version" }, candidates.map((v) => h("option", { value: v }, `${v} · ${studio.record(v).branch} · ${studio.record(v).message}`))),
+        choice("undo-version", candidates.map((v) => [v, `${v} · ${studio.record(v).branch} · ${studio.record(v).message}`])),
         button(`Undo it on ${S.branch}`, () => act(() => committed(studio.undo($("undo-version").value, S.branch))), { id: "undo" }))
       : h("p", { class: "muted" }, "No commit to undo yet."),
     h("p", { class: "small muted" }, "The commits of the branch's history and those that a merge brought into it can be undone: revert applies the inverse of the commit's own change with the three-way rule, as a new commit."),
@@ -813,7 +881,7 @@ function renderQuery(panel) {
   const backends = studio.backends();
   const backend = backends.find((b) => b.id === q.backend);
   const examples = backend.examples;
-  if (!q.text) {
+  if (q.text === null) {
     q.text = examples[q.example].text;
     q.params = JSON.stringify(examples[q.example].params ?? {}, null, 1);
   }
@@ -841,7 +909,7 @@ function renderQuery(panel) {
       "div",
       { class: "box" },
       h("fieldset", { class: "row" }, h("legend", {}, "Language"),
-        backends.map((b) => h("label", { title: b.enabled ? null : b.unavailable }, h("input", { type: "radio", name: "backend", id: `language-${b.id}`, value: b.id, checked: b.id === q.backend, disabled: !b.enabled, onchange: () => choose({ backend: b.id, example: 0, text: "" }) }), ` ${b.label}${b.enabled ? "" : " (unavailable)"}`))),
+        backends.map((b) => h("label", { title: b.enabled ? null : b.unavailable }, h("input", { type: "radio", name: "backend", id: `language-${b.id}`, value: b.id, checked: b.id === q.backend, disabled: !b.enabled, onchange: () => choose({ backend: b.id, example: 0, text: null }) }), ` ${b.label}${b.enabled ? "" : " (unavailable)"}`))),
       h("div", { class: "row" },
         h("label", { for: "query-example" }, "Example "),
         h("select", { id: "query-example", onchange: (e) => {
@@ -886,12 +954,13 @@ function renderQuery(panel) {
 
 const IRI = /^https?:\/\/[^\s<>"{}|\\^`]+$/;
 
-/** A value of an answer: RDF terms by name, numbers with all their digits, text as it is. `literals`
- * are the strings that are RDF literals; if the answer is `rdf`, every other string is a resource. */
-function cell(x, { literals, rdf = false }) {
+/** A value of an answer on a version: RDF terms by their names there, numbers with all their digits, text as
+ * it is. `literals` are the strings that are RDF literals; if the answer is `rdf`, every other string is a
+ * resource. */
+function cell(x, { literals, version, rdf = false }) {
   if (x === null || x === undefined) return h("span", { class: "muted" }, "–");
   if (typeof x === "string") {
-    if (rdf || literals.has(x) || IRI.test(x)) return term(x);
+    if (rdf || literals.has(x) || IRI.test(x)) return term(x, version);
     return x === "" ? h("span", { class: "muted" }, "(no text)") : h("span", { class: "literal" }, x);
   }
   if (typeof x === "bigint" || Number.isSafeInteger(x)) return Object.is(x, -0) ? "-0.0" : fmt(x);
@@ -914,7 +983,7 @@ function queryResult(result) {
       S.query.explained = { row: i, steps: studio.explainFact(result, r) };
       return null;
     }), { id: `explain-${i}`, "aria-label": `Explain row ${i + 1}` })] : [])]))),
-    S.query.explained ? h("div", {}, h("h3", {}, `Why row ${S.query.explained.row + 1} holds`), S.query.explained.steps ? derivation(S.query.explained.steps, true) : h("p", {}, "No derivation.")) : null,
+    S.query.explained ? h("div", {}, h("h3", {}, `Why row ${S.query.explained.row + 1} holds`), S.query.explained.steps ? derivation(S.query.explained.steps, result.version, true) : h("p", {}, "No derivation.")) : null,
   );
 }
 
@@ -928,7 +997,7 @@ function watchFeed(w) {
       ? h("p", { class: "small", id: "watch-ended" }, `It fails on the data of version ${w.at}: ${describeError(w.error)}`)
       : h("p", { class: "small" }, `Standing query at version ${w.version}: ${plural(w.index.rows, "row")}. Commit on ${w.branch} to see its change feed.`),
     w.feed.length
-      ? wide(table("Change feed", ["Version", "Commit", "Mode", "Added", "Removed", "Time"], w.feed.map((f) => [f.version, f.message, chip(f.mode, f.mode), rows(f.added, f), rows(f.removed, f), ms(f.ms)]), [5]))
+      ? wide(table("Change feed", ["Version", "Commit", "Mode", "Added", "Removed", "Time"], w.feed.map((f) => [f.version, f.message, chip(f.mode, f.mode), rows(f.added, f), rows(f.removed, { ...f, version: f.from }), ms(f.ms)]), [5]))
       : null,
   );
 }
@@ -938,31 +1007,32 @@ function watchFeed(w) {
 function renderExport(panel) {
   const rec = viewed();
   const out = S.exported;
-  const ext = { turtle: "ttl", trig: "trig", ntriples: "nt", nquads: "nq" };
+  const format = FORMATS.find((f) => f.id === out?.format);
 
   fill(
     panel,
     h("h2", { tabindex: "-1" }, "Export"),
     h("p", {}, "Write the viewed version as RDF. Every correspondence keeps its confidence, matcher and provenance as RDF 1.2 annotations; with the reasoner's entailments, each inferred triple is marked attr:inferred. Reading the export back gives the same content digest."),
+    h("p", { class: "small muted" }, "A version keeps an annotation with its triple, and the history counts the two as one. In RDF an annotation is triples of its own, one for the triple that it is about and one for each thing that it says, so a text has more triples."),
     h(
       "div",
       { class: "box row" },
       h("label", { for: "export-format" }, "Format "),
-      h("select", { id: "export-format" }, [["turtle", "Turtle"], ["trig", "TriG"], ["ntriples", "N-Triples"], ["nquads", "N-Quads"]].map(([v, l]) => h("option", { value: v, selected: (out?.format ?? "turtle") === v }, l))),
-      h("label", {}, h("input", { type: "checkbox", id: "export-inferred", checked: out?.inferred ?? false }), " with the reasoner's entailments"),
+      choice("export-format", FORMATS.map((f) => [f.id, f.name]), out?.format),
+      h("label", {}, h("input", { type: "checkbox", ...kept("export-inferred"), checked: chosen.get("export-inferred") ?? out?.inferred ?? false }), " with the reasoner's entailments"),
       button(`Export version ${rec.version}`, () => act(() => {
         const result = studio.exportText(rec.version, $("export-format").value, $("export-inferred").checked);
         S.exported = { ...result, version: rec.version };
-        return `${fmt(result.triples)} triples, ${fmt(result.data.length)} characters in ${ms(result.ms)}.`;
+        return `${plural(result.triples, "triple")} written, ${fmt(result.data.length)} characters in ${ms(result.ms)}.`;
       }), { class: "act primary", id: "run-export" }),
     ),
     out
       ? h(
         "div",
         { class: "box" },
-        h("h3", {}, `Version ${out.version} as ${out.format}${out.inferred ? " with entailments" : ""}`),
-        h("div", { class: "stats" }, stat(fmt(out.triples), "triples"), stat(fmt(out.data.length), "characters"), stat(fmt(out.provenance), "provenance annotations"), stat(fmt(out.marked), "triples marked inferred"), stat(ms(out.ms), "time")),
-        download("save-export", `studio-${out.version.replace(":", "-")}${out.inferred ? "-closure" : ""}.${ext[out.format]}`, out.data, out.format === "turtle" ? "text/turtle" : "application/n-quads"),
+        h("h3", {}, `Version ${out.version} as ${format.name}${out.inferred ? " with entailments" : ""}`),
+        h("div", { class: "stats" }, stat(fmt(out.triples), "triples written"), stat(fmt(out.kept), out.inferred ? "triples kept, with the entailments" : "triples kept by the version"), stat(fmt(out.data.length), "characters"), stat(fmt(out.provenance), "provenance annotations"), stat(fmt(out.marked), "triples marked inferred"), stat(ms(out.ms), "time")),
+        download("save-export", `studio-${out.version.replace(":", "-")}${out.inferred ? "-closure" : ""}.${format.ending}`, out.data, format.type),
         h("label", { for: "export-text", class: "sr" }, "Exported text"),
         h("textarea", { id: "export-text", rows: "18", readonly: true, spellcheck: "false" }, out.data.length > 400000 ? `${out.data.slice(0, 400000)}\n… (download for the rest)` : out.data),
       )
@@ -1000,11 +1070,12 @@ function chart(timeline) {
 function renderHistory(panel) {
   const timeline = studio.timeline();
   const diff = S.diff;
+  const versions = studio.order.map((v) => [v, `${v} · ${studio.record(v).message}`]);
   panel.replaceChildren(
     h("h2", { tabindex: "-1" }, "History"),
-    h("p", {}, "Every commit of the session, on every branch, with the figures of its indexes and how each index got there: a build, an incremental update or a rebuild (with the reason)."),
+    h("p", {}, "Every commit of the session, on every branch, with the figures of its indexes and how each index got there: a build, an incremental update or a rebuild (with the reason). A triple and the annotation that is kept with it count as one."),
     h("div", { class: "box" }, chart(timeline), h("div", { class: "legend" }, h("span", { class: "unsat" }, h("i"), "unsatisfiable classes"), h("span", { class: "violations" }, h("i"), "SHACL violations"))),
-    h("div", { class: "box scroll" }, table("Commits", ["#", "Version", "Branch", "Commit", "Triples", "Corresp.", "±", "Unsat.", "Violations", "Warnings", "Reasoner", "Validator", "Alignment query", ""], timeline.map((t, i) => ({
+    h("div", { class: "box scroll" }, table("Commits", ["#", "Version", "Branch", "Commit", "Triples kept", "Corresp.", "±", "Unsat.", "Violations", "Warnings", "Reasoner", "Validator", "Alignment query", ""], timeline.map((t, i) => ({
       class: t.version === S.version ? "current" : null,
       cells: [
         String(i + 1), t.version, t.branch, t.message, fmt(t.triples), fmt(t.correspondences), `+${fmt(t.added)} −${fmt(t.removed)}`, fmt(t.unsatisfiable), fmt(t.violations), fmt(t.warnings),
@@ -1020,9 +1091,9 @@ function renderHistory(panel) {
       h("h3", {}, "Triple changes between two versions"),
       h("div", { class: "row" },
         h("label", { for: "diff-old" }, "From "),
-        h("select", { id: "diff-old" }, studio.order.map((v) => h("option", { value: v, selected: v === (diff?.old ?? viewed().parentVersion ?? studio.order[0]) }, `${v} · ${studio.record(v).message}`))),
+        choice("diff-old", versions, diff?.old ?? viewed().parentVersion),
         h("label", { for: "diff-new" }, " to "),
-        h("select", { id: "diff-new" }, studio.order.map((v) => h("option", { value: v, selected: v === (diff?.new ?? S.version) }, `${v} · ${studio.record(v).message}`))),
+        choice("diff-new", versions, diff?.new ?? S.version),
         button("Compare", () => act(() => {
           const old = $("diff-old").value;
           const now = $("diff-new").value;
@@ -1031,10 +1102,14 @@ function renderHistory(panel) {
         }), { id: "diff" }),
       ),
       diff
-        ? h("div", { class: "scroll" }, table(`${plural(diff.changes.length, "change")} from ${diff.old} to ${diff.new}`, ["Change", "Subject", "Predicate", "Object", "Annotations"], diff.changes.slice(0, 1000).map((c) => [
-          chip(c.kind, c.kind), term(c.triple[0]), h("span", { class: "mono" }, curie(c.triple[1], studio.prefixes)), term(c.triple[2]),
-          c.kind === "annotated" ? [record({ attrs: c.before }), " → ", record({ attrs: c.after })] : record(c.after ?? c.before ? { attrs: c.after ?? c.before } : null),
-        ])))
+        ? h("div", { class: "scroll" }, table(`${plural(diff.changes.length, "change")} from ${diff.old} to ${diff.new}`, ["Change", "Subject", "Predicate", "Object", "Annotations"], diff.changes.slice(0, 1000).map((c) => {
+          const [subject, predicate, object] = c.triple;
+          const version = c.kind === "removed" ? diff.old : diff.new;
+          return [
+            chip(c.kind, c.kind), term(subject, version), h("span", { class: "mono" }, curie(predicate, studio.prefixes)), term(object, version),
+            c.kind === "annotated" ? [record({ attrs: c.before }), " → ", record({ attrs: c.after })] : record(c.after ?? c.before ? { attrs: c.after ?? c.before } : null),
+          ];
+        })))
         : null,
     ),
   );
@@ -1082,14 +1157,25 @@ function refocus(panel, { id, list, place, marked, scrolled }) {
   if (same && marked) same.setSelectionRange(...marked);
 }
 
+/** Draws a part of the page. If it cannot be drawn, it says why in its place, and the other parts are not
+ * concerned: a version is there, whatever becomes of one of its figures. */
+function draw(paint, failed) {
+  try {
+    paint();
+  } catch (e) {
+    console.error(e);
+    failed(`This cannot be shown: ${describeError(e)}`);
+  }
+}
+
 function render() {
   if (!studio) return;
   if (!studio.versions.has(S.version)) S.version = studio.branches.get(S.branch);
   renderBar();
-  renderKpis();
+  draw(renderKpis, (why) => $("kpis").replaceChildren(h("div", {}, h("dt", {}, "Key figures"), h("dd", {}, "–", h("small", {}, why)))));
   const panel = $(S.view);
   const focused = focusIn(panel);
-  RENDER[S.view](panel);
+  draw(() => RENDER[S.view](panel), (why) => panel.replaceChildren(h("h2", { tabindex: "-1" }, $(`tab-${S.view}`).textContent), h("p", {}, why)));
   watchFrames(panel);
   if (focused) refocus(panel, focused);
 }

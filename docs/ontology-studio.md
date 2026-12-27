@@ -20,18 +20,21 @@ engine when you open it.
 | View | What it shows | Engine operations |
 |---|---|---|
 | Sources | the clinic's classification and the registry's, their figures and class trees; the case reports and the shapes | `rdf_parse`, `rdf_commit`, `content`, `query` |
-| Alignment | the aligner's candidates with their confidence and evidence (the matcher), scored against the reference; the correspondences a version holds; accepting or rejecting one is a commit on the selected branch | `ontology_align`, `ontology_evaluate`, `commit`, `standing_query` |
+| Alignment | the aligner's candidates with their confidence and evidence (the matcher), scored against the reference; the correspondences a version holds, between classes or properties, with what their annotations say; accepting or rejecting one is a commit on the selected branch | `ontology_align`, `ontology_evaluate`, `commit`, `standing_query` |
 | Reasoning | the unsatisfiable classes and inconsistencies of the viewed version with their derivations; how the reasoner reached the version (build, incremental update or rebuild, with its counters and time); a comparison with a fresh reasoner | `index` (`reasoner`), `index_at`, `index_read`, `explain`, `ontology_rules` |
 | Repair | the correspondences to remove so that no class is unsatisfiable, with the conflicts and their derivations; applying it is a commit | `ontology_repair`, `commit` |
 | Validation | the SHACL report of the viewed version, kept current by `index_at`, with the update's counters; the report graph as Turtle | `index` (`shacl`), `index_at`, `index_read`, `shacl_report`, `rdf_serialize` |
 | Curators | Alice's and Bob's branches with their scenario, a three-way merge and its conflict view, the semantic conflict the reasoner finds after the merge, and undo | `commit`, `merge`, `revert`, `diff` |
 | Query | SPARQL queries and updates, Cypher (and a watched Cypher query that follows the branch as a standing query), Datalog with explanations | `sparql_query`, `sparql_update`, `query`, `index` (`standing_query`, `datalog`), `standing_changes`, `explain` |
-| Export | the viewed version as Turtle, TriG, N-Triples or N-Quads, with the correspondences' provenance as RDF 1.2 annotations and, optionally, the entailments marked `attr:inferred`; how many of both the written graph has, counted in the graph and so alike for every format | `rdf_serialize`, `ontology_materialize`, `query`, `sparql_query` |
-| History | every commit of every branch with its figures and how each index reached it, a chart, and the triple-level difference between two versions | `diff` and the indexes above |
+| Export | the viewed version as Turtle, TriG, N-Triples or N-Quads, with the correspondences' provenance as RDF 1.2 annotations and, optionally, the entailments marked `attr:inferred`; how many triples the text has and how many the version keeps, how many annotations tell a provenance and how many triples are marked, the same for every format | `rdf_serialize`, `ontology_materialize`, `query`, `sparql_query` |
+| History | every commit of every branch with its figures (a triple and the annotation that is kept with it count as one) and how each index reached it, a chart, and the triple-level difference between two versions | `diff` and the indexes above |
 
 The views read the version chosen in the bar at the top; actions commit on the head of the
-selected branch and then show the new version. Version IDs (`1:25`) count every snapshot of the
-lineage, including the scratch versions a repair creates, so they are not consecutive.
+selected branch and then show the new version. What somebody decides on is what they saw. So if the
+head says something else by then, about a correspondence that is accepted or rejected in an older
+version or about a conflict, or if a repair was computed for another version, nothing is written, and the
+page says where to look. Version IDs (`1:25`) count every snapshot of the lineage, including
+the scratch versions a repair creates, so they are not consecutive.
 
 ## The data
 
@@ -93,11 +96,12 @@ seeds 1–3 too), never against numbers copied from a run.
   registry codes, typos ("Renal glomeurlus", "Artery, pumlonary"), British spellings of words it
   cannot pair ("Leukaemia") and synonyms the other side lacks ("Cranium", "Gluten enteropathy").
 - **Integration and reasoning.** Integrating the registry through every candidate, without
-  repair, gives 5,204 triples. The reasoner finds exactly six unsatisfiable classes, the two
-  sides of each error, and explains each: for *Tuberculosis*, the registry's
-  `rd:R11914 rdfs:subClassOf rd:R12194` (TB under viral infection), the correspondence
-  *Tuberculosis = TB* and the disjointness of viral and bacterial infections. Its inconsistencies
-  are the invalid dates of the case reports (30 February), which are no values of `xsd:date`.
+  repair, gives a version of 5,204 triples. (An export writes 6,392: the annotation that a version keeps
+  with each of the 297 correspondences is four triples in RDF.) The reasoner finds exactly six
+  unsatisfiable classes, the two sides of each error, and explains each: for *Tuberculosis*, the
+  registry's `rd:R11914 rdfs:subClassOf rd:R12194` (TB under viral infection), the correspondence
+  *Tuberculosis = TB* and the disjointness of viral and bacterial infections. Its inconsistencies are the
+  invalid dates of the case reports (30 February), which are no values of `xsd:date`.
 - **Repair.** The exact repair removes three correspondences of confidence 0.9 (a loss of 2.7,
   optimal, after 20 reasoner updates): the false positive, and two correct correspondences that
   the registry's errors make incoherent. Committing it leaves the ontology coherent, and the
@@ -149,6 +153,20 @@ query's change feed (`standing_changes`) gives each commit's added and removed c
 A version enters the history, and becomes the head of its branch, when all three have followed it;
 if one of them fails, the version is released with everything made for it, and nothing has changed.
 
+**Correspondences.** A correspondence is an axiom, `owl:equivalentClass` or `owl:equivalentProperty`. A
+pair of IRIs can have both, and then it is two correspondences: each has a row, a place in the score and
+a button of its own. What the annotations of an axiom say can be any RDF term, any number of times: a
+matcher `"manual"@en`, an IRI for its provenance, two curators. The edge of the axiom holds one annotation
+made of literals, which the standing query returns. Everything else is triples of a reifier, and
+the studio reads them beside it, so a value is shown wherever the version keeps it. The score
+compares the entities and the kind, and no annotation. The repair weighs an axiom by the highest
+number from 0 to 1 among its confidences, takes one without such a number for certain, and says how many
+these are. Rejecting a correspondence removes the axiom with its annotations. Only what a reifier says
+that has a name, or is about other triples too, stays, for that does not depend on whether the triple
+holds. A term goes with its last triple, because a version with bare terms could not be written as RDF.
+Accepting a correspondence that a version holds puts the curator's word in the place of the former
+confidence, matcher and provenance, and leaves other annotations as they are.
+
 **Repair on the current version.** `ontology_repair` takes two ontologies and an alignment. The
 studio passes the viewed version without its correspondences (a scratch commit that removes their
 axioms, never recorded and released at once), an empty ontology, and the correspondences the
@@ -156,12 +174,36 @@ standing query lists, so that the repair sees the curators' fixes. Classes that 
 make unsatisfiable without any correspondence are `preexisting`, and no removal changes them.
 
 **Merges and undo.** `merge` is the engine's three-way merge; a conflict leaves both branches
-unchanged and returns the conflicts. To resolve them, the side that gives way commits the other
-side's value of each conflicting triple (its annotations, or its absence), and the merge runs
-again. Undo is `revert`, which undoes a commit of the branch's history or one that came in
-through a merge (a merge commit records the version it merged): a new commit that applies the
-inverse of the commit's own change with the three-way rule. The Undo box offers exactly those
-commits, found by following the recorded parents and merged versions from the branch's head.
+unchanged and returns the conflicts. The page shows what each side says about such a triple, also the
+annotations that are triples of a reifier, which merge without a conflict. To resolve the conflicts, the
+side that gives way commits the other side's value of each conflicting triple (its annotations, or its
+absence), and the merge runs again. The conflicts are ones between the two versions that were merged.
+When a branch moves on before they are resolved, the new version can say more about the same triple,
+which such a commit would remove although nobody has seen it. So `resolve` takes the conflicts with their
+versions and refuses them once a head is another one, and the page asks to merge again: that shows what
+the new version says, and a choice stays with a conflict that is the same. A conflict about a term that
+one side has given up and the other one uses has no sides to choose from; one of the branches has to
+change.
+
+A merge without a conflict can still make classes unsatisfiable. The page compares the reasoner of the
+merge with those of the two versions that were merged. Of a class that neither of them had wrong, it can
+say that axioms from both meet in it: more triples only ever entail more, and every triple of the merge
+comes from one of the two versions, so each derivation needs some that the one lacks and some that the
+other lacks. A class that one of them had wrong was so before, the page says where, and no undoing of the
+merge would help. Which case it is depends on the order in which somebody works: before the repair, both
+sides have unsatisfiable classes of their own. The curators' steps go through in any such order, too. A
+step does what is left to do on its branch, which can have started after the other curator's fix was
+merged.
+
+Undo is `revert`, which undoes a commit of the branch's history or one that came in through a merge (a
+merge commit records the version it merged): a new commit that applies the inverse of the commit's own
+change with the three-way rule. The Undo box offers exactly those commits, found by following the
+recorded parents and merged versions from the branch's head.
+
+For the engine a node is there until somebody removes it, so a merge or an undo can leave a term without
+triples: two patients were born in the same year, two curators each remove one of the statements, and
+neither has removed the last one. RDF has no such terms, and neither that version nor a later one could be
+exported. The studio lets them go in the same commit, so that undoing it brings back all of it.
 
 **Pluggable queries.** The Query view lists its languages in `QUERY_BACKENDS`: each has examples
 and a `run(cg, snapshot, text, params)` that returns `{columns, rows}`. Cypher uses `query` with
@@ -182,6 +224,14 @@ Cypher or Datalog is read as a literal only if the version has that node, becaus
 text like any other, also with an escape that N-Triples does not have. *Exact values* shows the same rows
 in full: canonical N-Triples terms (`UNDEF` for an unbound variable) for SPARQL, JSON for the others.
 
+**Names.** The page calls a resource by its `skos:prefLabel`, its `rdfs:label` or the ID of a case, in
+English if there are several, and by its compact IRI if there is none. A name belongs to a version, like
+everything that a commit can change. So an answer has the names of the version that it was asked on, a
+derivation or a repair those of its version, and a difference those of the old version for what is gone and
+of the new one for the rest; only the class trees of the *Sources* view stay with the documents. Few
+commits touch a name. A version takes the map of the last version before it that has one, therefore, and
+reads again only the resources whose labels differ between the two.
+
 A watched Cypher query is one more standing query, which every later commit on the branch moves. It
 can fail on new data, for example by a division by zero. A reader does not hold up the writers:
 the commit stands and is shown, the watch ends at the last version it could follow, and the page
@@ -190,9 +240,16 @@ says where and why. Nothing else ends it: how its rows are shown is not a matter
 **The figures of an export.** An annotation is a statement about a triple: RDF 1.2 makes it through a
 reifier, a resource that `rdf:reifies` the triple in the same graph. A version keeps most annotations as
 attributes of the triple's edge, and as triples those that an edge cannot hold (a second value, a reifier
-with a name). SPARQL sees both as reifiers, as the written text has them, so the studio counts with
-SPARQL: the statements with `attr:provenance`, and the triples that `attr:inferred true` is said of, each
-once. The same properties of a resource that reifies nothing are ordinary triples and change neither.
+with a name). So there are two numbers of triples, and each has its name. The *triples kept* by a version
+are its edges: the history, the reasoner and the differences between versions count a triple once,
+whatever its edge says about it. The *triples written* are those of the text, a line of N-Triples for
+each, and `SELECT (COUNT(*) AS ?n) { ?s ?p ?o }` finds as many in a version without named graphs, because
+SPARQL sees all annotations as reifiers. The other figures are counted with SPARQL as well: the
+statements with `attr:provenance`, and the triples that `attr:inferred true` is said of, each once. Both
+need a reifier of a triple. `rdf:reifies` can lead to an IRI or a literal, and any resource can have the
+two properties; those are ordinary triples and change neither figure. The file that *Download* saves has
+the media type of its format, `text/turtle`, `application/trig`, `application/n-triples` or
+`application/n-quads`.
 
 **Handles.** JavaScript does not collect what the engine holds. Versions and their three indexes
 live as long as the page. Everything else is released when it is done with, after an error too: the
@@ -235,14 +292,17 @@ explanations open with buttons that report their state (`aria-expanded`); the cl
 an alert. The page keeps the site's colours in light and dark mode, and focus is visible on every
 control. An action draws its view anew, and the focus stays with the control that was used, or goes to
 what takes its place: the next row of a list, the next step of a curator, or else the heading of
-the view. Every control has an ID for that. The fields above a long list only fill the list, so
-the caret and an unfinished input method stay too. On a phone every view fits the screen: the pickers
-are no wider than their line, explanations wrap, and a wide table scrolls sideways in a frame of its
-own instead of taking the page along. Such a frame is a stop for Tab, named after its table, where
-the arrow keys scroll it, unless the table has controls that Tab reaches anyway. The headless check
-walks the tabs with the keyboard, uses the controls of every view and looks where the focus is, looks
-for anything wider than a screen of 320, 360 and 390 pixels, and audits every view for unnamed
-buttons, unlabelled fields, duplicate IDs and unnamed images.
+the view. Every control has an ID for that. What somebody has entered or chosen stays as well, also when
+they come back from another view: a query and its parameters until another example or language is chosen,
+even if one of them is empty, and the lists that an action reads later, such as the branches of a merge
+or the commit to undo. The fields above a long list only fill the list, so the caret and an unfinished
+input method stay too. On a phone every view fits the screen: the pickers are no wider than their line,
+explanations wrap, and a wide table scrolls sideways in a frame of its own instead of taking the page
+along. Such a frame is a stop for Tab, named after its table, where the arrow keys scroll it, unless the
+table has controls that Tab reaches anyway. The headless check walks the tabs with the keyboard, uses the
+controls of every view and looks where the focus is, looks for anything wider than a screen of 320, 360
+and 390 pixels, and audits every view for unnamed buttons, unlabelled fields, duplicate IDs and unnamed
+images.
 
 ## Tests
 
@@ -250,9 +310,9 @@ buttons, unlabelled fields, duplicate IDs and unnamed images.
 |---|---|
 | `tests/scripts/test_ontology_studio_data.py` | the generator: the same seed gives the same bytes; the committed bundle is its output; SplitMix64's reference values; the manifest's hashes, reference pairs, errata, injected case errors and scenario against the generated documents (quick profile) |
 | `tests/python/test_ontology_studio.py` | the bundle read by the installed package: the errata make exactly their classes unsatisfiable, the exact repair removes exactly their correspondences, the validator finds exactly the injected errors once the alignment connects the registry, the curators' scenario (one conflict, one semantic conflict, coherent after the undo, incremental equal to fresh), SPARQL equal to SHACL; seeds 1–3 keep the story (dist profile) |
-| `tests/wasm/ontology_studio.mjs` | the application logic under Node.js with the real module: the pipeline, the candidates' scores as a set comparison, derivations, validation before and after the integration, repair, accepting and rejecting, merges, resolution, the semantic conflict, undo of a merged commit with `revert` (equal to its inverse change applied by hand; a commit the branch does not contain is neither offered nor accepted) with every index equal to a fresh one, SHACL, Datalog and SPARQL agreeing, SPARQL variables of any name, bound or not, SPARQL updates, query parameters as exact as literals, answers that keep the type of a number, literals with one text that stay apart, texts that only begin like literals, in answers and in a watched query, the escapes of a literal as the engine writes them, a watched query and its end by an error, a failure of every engine call after a commit and in the middle of answers, comparisons and exports (nothing may stay behind), lossless exports and their figures against the documents read back (run by `tests/wasm/smoke.mjs` and so by the CI job `wasm`) |
+| `tests/wasm/ontology_studio.mjs` | the application logic under Node.js with the real module: the pipeline, the candidates' scores as a set comparison, derivations, validation before and after the integration, repair, accepting and rejecting, a class and a property axiom on one pair, annotations of any kind and number, whether an edge holds them or triples do, terms that go with their last triple, also in merges and undos (random histories against sets of triples), merges, resolution, what a merge made unsatisfiable and what was so before, against fresh reasoners on its two versions, conflicts, repairs and decisions that are refused with nothing written once a branch has moved on, the semantic conflict, undo of a merged commit with `revert` (equal to its inverse change applied by hand; a commit the branch does not contain is neither offered nor accepted) with every index equal to a fresh one, SHACL, Datalog and SPARQL agreeing, SPARQL variables of any name, bound or not, SPARQL updates, query parameters as exact as literals, answers that keep the type of a number, literals with one text that stay apart, texts that only begin like literals, in answers and in a watched query, the escapes of a literal as the engine writes them, a watched query and its end by an error, names that belong to a version, against its content, a failure of every engine call after a commit and in the middle of answers, comparisons and exports (nothing may stay behind), lossless exports, and their figures against the lines of the text and the documents read back, with reifiers of triples, IRIs and literals in every graph (run by `tests/wasm/smoke.mjs` and so by the CI job `wasm`) |
 | `tests/site/test_build_site.py` | the site build ships the page, its data and the engine it loads, with no external resource, and refuses a stale bundle |
-| `tests/site/ontology_studio_browser.mjs` | the built site in a headless Chromium-family browser: the pipeline, keyboard navigation of the tabs, the repair, the curators' scenario with its conflicts, SPARQL, the export and the history through the page's own controls, what the page shows when an action fails, the focus after every control, and every view on the width of a phone; no request leaves the local server, none fails, no script error; accessible names (before every deployment, or by hand with a browser installed) |
+| `tests/site/ontology_studio_browser.mjs` | the built site in a headless Chromium-family browser: the pipeline, keyboard navigation of the tabs, the repair, the curators' scenario with its conflicts, also after a branch has moved on or without the repair, correspondences with annotations of any kind, two of them on one pair, SPARQL, the names of a resource before and after a commit renames it, the export with its figures and the type of its files, and the history through the page's own controls, what the page shows when an action fails or a part of it cannot be drawn, the focus after every control, and what was entered or chosen before, and every view on the width of a phone; no request leaves the local server, none fails, no script error; accessible names (before every deployment, or by hand with a browser installed) |
 
 ## Run it
 
