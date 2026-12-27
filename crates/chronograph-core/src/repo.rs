@@ -674,16 +674,21 @@ fn create_temp(path: &Path) -> io::Result<(PathBuf, fs::File)> {
     }
 }
 
-/// Whether an I/O error means "try again shortly" (Windows reports files being deleted or held
-/// by another process as permission errors or sharing violations).
+/// Whether an I/O error means "try again shortly". Windows reports files being deleted or held by
+/// another process as permission errors or sharing violations. macOS reports an invalid argument for
+/// what is created in a directory that is being removed; a moment later, that is not there.
 fn transient(e: &io::Error) -> bool {
     const ERROR_SHARING_VIOLATION: i32 = 32;
-    cfg!(windows)
-        && (e.kind() == io::ErrorKind::PermissionDenied
-            || e.raw_os_error() == Some(ERROR_SHARING_VIOLATION))
+    const EINVAL: i32 = 22;
+    if cfg!(windows) {
+        e.kind() == io::ErrorKind::PermissionDenied
+            || e.raw_os_error() == Some(ERROR_SHARING_VIOLATION)
+    } else {
+        cfg!(target_vendor = "apple") && e.raw_os_error() == Some(EINVAL)
+    }
 }
 
-/// Repeats `f` briefly while the platform reports a transient sharing violation.
+/// Repeats `f` briefly while the platform reports a [`transient`] error.
 fn retrying<T>(mut f: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     let mut attempts = 0;
     loop {
