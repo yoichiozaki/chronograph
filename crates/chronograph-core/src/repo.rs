@@ -689,14 +689,28 @@ fn transient(e: &io::Error) -> bool {
     }
 }
 
-/// Repeats `f` briefly while the platform reports a [`transient`] error.
-fn retrying<T>(mut f: impl FnMut() -> io::Result<T>) -> io::Result<T> {
-    let mut attempts = 0;
+/// Repeats `f`, which works on the file or directory at `path`, while the platform reports a
+/// [`transient`] error: for as long as a deletion can take, or briefly if there is nothing at `path`.
+///
+/// Windows deletes in two steps, and nobody can open what is being deleted between them. A writer that
+/// loses the processor there keeps everybody out until it goes on, which takes seconds on a busy
+/// machine. Where nothing is there, however, the access is denied for good.
+fn retrying<T>(path: &Path, mut f: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    const DELETION: Duration = Duration::from_secs(10);
+    let (mut begun, mut for_nothing) = (None, 0);
     loop {
         cancel::check();
         match f() {
-            Err(e) if transient(&e) && attempts < 200 => {
-                attempts += 1;
+            Err(e) if transient(&e) => {
+                let begun: Instant = *begun.get_or_insert_with(Instant::now);
+                // Something in a directory that is being deleted is not "not found" but denied, too.
+                let there = fs::symlink_metadata(path);
+                if there.is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+                    for_nothing += 1;
+                }
+                if for_nothing > 200 || begun.elapsed() >= DELETION {
+                    return Err(e);
+                }
                 std::thread::sleep(Duration::from_millis(5));
             }
             other => return other,
@@ -705,7 +719,7 @@ fn retrying<T>(mut f: impl FnMut() -> io::Result<T>) -> io::Result<T> {
 }
 
 fn read_retrying(path: &Path) -> io::Result<Vec<u8>> {
-    retrying(|| fs::read(path))
+    retrying(path, || fs::read(path))
 }
 
 /// Writes `data` to `path` atomically: temporary file, sync, rename (retried briefly when the
@@ -751,7 +765,7 @@ fn write_atomic(
             let _ = fs::remove_file(&tmp);
             return Err(e);
         }
-        let renamed = retrying(|| {
+        let renamed = retrying(&tmp, || {
             if keep_existing && path.exists() {
                 return Ok(false);
             }
@@ -823,7 +837,7 @@ impl RefFile {
                 id: metadata.modified()?,
             }))
         };
-        let read = retrying(|| match read() {
+        let read = retrying(path, || match read() {
             // Absent, below a ref (a file where a directory would be), or a directory: it holds the
             // refs nested below the name, which is not a ref itself.
             Err(e)
@@ -870,7 +884,7 @@ fn swap_case(name: &str) -> String {
 
 /// The first bytes of an object: enough for [`links_in`].
 fn read_header(path: &Path) -> io::Result<Vec<u8>> {
-    retrying(|| {
+    retrying(path, || {
         let mut header = Vec::with_capacity(HEADER_BYTES + ID_BYTES);
         let mut file = fs::File::open(path)?.take(HEADER_BYTES as u64);
         file.read_to_end(&mut header)?;
@@ -940,12 +954,12 @@ fn try_create_dirs(dir: &Path) -> std::result::Result<(), (&Path, io::Error)> {
 fn create_dir(dir: &Path) -> io::Result<()> {
     #[cfg(test)]
     tests::look("dirs");
-    match retrying(|| fs::create_dir(dir)) {
+    match retrying(dir, || fs::create_dir(dir)) {
         Ok(()) => {}
         // Created by another writer at the same moment: sync its entry all the same.
         Err(e)
             if e.kind() == io::ErrorKind::AlreadyExists
-                && retrying(|| fs::metadata(dir))?.is_dir() => {}
+                && retrying(dir, || fs::metadata(dir))?.is_dir() => {}
         Err(e) => return Err(e),
     }
     #[cfg(test)]
@@ -958,7 +972,7 @@ fn create_dir(dir: &Path) -> io::Result<()> {
 /// The names in directory `dir`, and whether each one is a directory or a link to one (what is
 /// stored there belongs to the repository, too). What disappears meanwhile is left out.
 fn read_entries(dir: &Path) -> io::Result<Vec<(OsString, bool)>> {
-    retrying(|| {
+    retrying(dir, || {
         let mut entries = Vec::new();
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
@@ -1026,7 +1040,7 @@ fn clear_dirs(dir: &Path, name: &str) -> io::Result<Option<Held>> {
         if held.is_some() {
             return Ok(held);
         }
-        match retrying(|| remove_empty_dir(dir)) {
+        match retrying(dir, || remove_empty_dir(dir)) {
             // Another writer has put something in it.
             Err(e) if e.kind() == io::ErrorKind::DirectoryNotEmpty && attempts < 100 => {
                 attempts += 1;
@@ -1108,7 +1122,7 @@ impl Drop for LockFile {
         // Left behind, it would keep out every writer until somebody deletes it by hand. So nothing
         // stops this either.
         let _finish = Aside::new();
-        let _ = retrying(|| fs::remove_file(&self.0));
+        let _ = retrying(&self.0, || fs::remove_file(&self.0));
     }
 }
 
@@ -2102,7 +2116,7 @@ impl Repository {
                 })
             }
             None => {
-                match retrying(|| fs::remove_file(&path)) {
+                match retrying(&path, || fs::remove_file(&path)) {
                     Ok(()) => {
                         #[cfg(test)]
                         tests::observe(tests::Event::Removed(path.clone()));
@@ -3604,6 +3618,61 @@ mod tests {
         read_for_a_while(&refs.join("main"));
         repo.update_ref("main", None, Some(id)).unwrap();
         assert_eq!(repo.refs().unwrap(), []);
+    }
+
+    /// Windows deletes in two steps, and nobody can open what is being deleted between them. A
+    /// writer can lose the processor there for seconds.
+    #[cfg(windows)]
+    #[test]
+    fn deletions_that_take_seconds_are_waited_for() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const DELETE: u32 = 0x0001_0000;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+        let tmp = TempDir::new("slow-deletions");
+        let repo = Repository::init(tmp.0.join("r")).unwrap();
+        let id = repo.store(&Graph::directed().commit("root")).unwrap();
+        let refs = repo.path().join("refs");
+        fs::create_dir(refs.join("a")).unwrap();
+        repo.update_ref("b", Some(id), None).unwrap();
+        // Deleted, but not gone before the last handle is closed.
+        let being_deleted = ["a", "b"].map(|name| {
+            let open = |access, flags| {
+                let mut options = OpenOptions::new();
+                options.access_mode(access);
+                options.custom_flags(FILE_FLAG_BACKUP_SEMANTICS | flags);
+                options.open(refs.join(name)).unwrap()
+            };
+            let last = open(0, 0);
+            drop(open(DELETE, FILE_FLAG_DELETE_ON_CLOSE));
+            last
+        });
+        assert!(transient(&fs::read_dir(refs.join("a")).unwrap_err()));
+        assert!(transient(&fs::File::open(refs.join("b")).unwrap_err()));
+        std::thread::scope(|s| {
+            // The directory is in the way of a ref with another spelling.
+            let made = s.spawn(|| repo.update_ref("A", Some(id), None));
+            let found = s.spawn(|| repo.get_ref("b"));
+            std::thread::sleep(Duration::from_secs(2));
+            drop(being_deleted);
+            made.join().unwrap().unwrap();
+            assert_eq!(found.join().unwrap().unwrap(), None);
+        });
+        assert_eq!(repo.refs().unwrap(), [("A".to_string(), id)]);
+    }
+
+    /// Where nothing is being deleted, the access is denied for good, and the caller is told soon.
+    #[cfg(windows)]
+    #[test]
+    fn nobody_waits_long_for_a_right_that_is_missing() {
+        let tmp = TempDir::new("no-right");
+        let mut attempts = 0;
+        let denied = retrying(&tmp.0.join("nothing"), || {
+            attempts += 1;
+            Err::<(), _>(io::ErrorKind::PermissionDenied.into())
+        });
+        assert_eq!(denied.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert!(attempts <= 201, "{attempts}");
     }
 
     /// The time of a ref file tells it from others where numbers do not.

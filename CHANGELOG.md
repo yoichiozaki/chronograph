@@ -886,7 +886,9 @@ Versioned knowledge graphs, live queries and exact optimization
   new ref is called a lock file or a temporary file, with its name, and no longer a nested ref, and
   a server names the lock file, too (#542).
   On Windows, a program that reads a lock file at the wrong moment (a virus scanner, say) no longer
-  makes it stay behind, which kept out every writer until somebody deleted it.
+  makes it stay behind, which kept out every writer until somebody deleted it. Nor does an operation
+  fail there with "Access is denied" because another writer was interrupted for more than a second
+  while it deleted a file or directory, as happens on a busy machine (#612).
 - **SPARQL texts cannot overflow the stack** ([docs](docs/sparql.md#queries)): queries and updates
   that nest more than 128 levels are a `QuerySyntaxError` with the position instead of the end of
   the process, and long chains (`1 + 1 + ...`, thousands of `OPTIONAL` blocks) cost no stack.

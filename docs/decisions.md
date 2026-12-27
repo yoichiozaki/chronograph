@@ -2968,6 +2968,13 @@ order.
        error tells these cases, and the writer starts again; a look at the directory afterwards
        would be about another moment. Earlier versions do not look for locks, so this is also how
        one gets along with them.
+     - **An interrupted deletion is waited for (#612).** Windows deletes in two steps: a file or directory is
+       marked, and it is gone when the handle that marked it is closed. In between everybody else is told that
+       the access is denied. Operations were repeated for about a second, but a writer that loses the
+       processor between the two steps keeps the others out for longer: 2.7 seconds beside 40 busy threads
+       on one processor, and longer than a second on a CI machine. Now they go on for up to 10 seconds, the
+       time they wait for a lock, as long as there is something of that name. Where nothing is there, the
+       caller may not create it, and says so after a second as before.
      - **A lock left behind stops the names around it.** `a.lock` keeps `a/b` from being created
        until somebody deletes it, which the error asks for. Rejected: ignoring it once there are
        other refs below `a` (one more rule, for a lock that can hardly come into being then), and

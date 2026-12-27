@@ -2387,8 +2387,8 @@ MUTATIONS = [
     Mutation(
         "an operation that is stopped while it lets go of a lock leaves the lock behind",
         REPO,
-        "        let _finish = Aside::new();\n        let _ = retrying(|| fs::remove_file(&self.0));\n",
-        "        let _ = retrying(|| fs::remove_file(&self.0));\n",
+        "        let _finish = Aside::new();\n        let _ = retrying(&self.0, || fs::remove_file(&self.0));\n",
+        "        let _ = retrying(&self.0, || fs::remove_file(&self.0));\n",
         "repo::gc::tests::a_cancelled_operation_leaves_a_whole_repository",
         target="lib",
     ),

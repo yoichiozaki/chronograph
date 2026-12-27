@@ -1071,7 +1071,9 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
   deleted by hand. Creating a ref also waits for the locks of refs that cannot exist beside it:
   those above and below it (`a` and `a/b`), and those whose names differ only in letter case. So of
   several writers that start together one creates its ref, and the others are told why they cannot.
-  The error names the lock file, for a server too. Reading refs and objects takes no lock.
+  The error names the lock file, for a server too. Reading refs and objects takes no lock. Windows lets
+  nobody open what another writer is deleting at that moment, though, so readers and writers wait until
+  it is gone, for at most 10 seconds (`RepositoryError` then).
 - `publish(name, snapshot, *, base, implied_nodes=False)` stores the snapshot and moves the ref from
   `base` (the commit the snapshot was built from) to it. If another writer moved the ref first, the
   writer's own commits are replayed on the new tip (by the three-way rule of `rebase`) and the update

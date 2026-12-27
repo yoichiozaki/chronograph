@@ -135,7 +135,9 @@ fn observe(_moved: bool, _path: &Path) {
 
 /// When the file at `path` was last changed, and its size; `None` if there is none.
 fn time_and_size(path: &Path) -> Result<Option<(SystemTime, u64)>> {
-    match retrying(|| fs::metadata(path).and_then(|m| Ok((m.modified()?, m.len())))) {
+    match retrying(path, || {
+        fs::metadata(path).and_then(|m| Ok((m.modified()?, m.len())))
+    }) {
         Ok(found) => Ok(Some(found)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(io_error(path, e)),
@@ -339,7 +341,7 @@ impl Repository {
         for id in trash {
             step("gc: delete");
             let path = self.trash_path(id);
-            match retrying(|| fs::remove_file(&path)) {
+            match retrying(&path, || fs::remove_file(&path)) {
                 Ok(()) => {
                     observe(false, &path);
                     dirs.insert(parent_dir(&path).to_path_buf());
@@ -389,7 +391,7 @@ impl Repository {
         for &id in garbage {
             step("gc: discard");
             let (from, to) = (self.object_path(id), self.trash_path(id));
-            match retrying(|| fs::rename(&from, &to)) {
+            match retrying(&from, || fs::rename(&from, &to)) {
                 Ok(()) => {
                     observe(true, &to);
                     dirs.insert(parent_dir(&to).to_path_buf());
@@ -451,7 +453,7 @@ impl Repository {
                     left.push((path, state, since));
                     continue;
                 }
-                match retrying(|| delete_unfinished(&path)) {
+                match retrying(&path, || delete_unfinished(&path)) {
                     Ok(()) => deleted += 1,
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                     Err(e) => return Err(io_error(&path, e)),
@@ -1046,13 +1048,13 @@ mod tests {
             let (moved, deleted) = std::thread::scope(|s| {
                 let rename = s.spawn(|| {
                     start.wait();
-                    retrying(|| fs::rename(&from, &to)).is_ok()
+                    retrying(&from, || fs::rename(&from, &to)).is_ok()
                 });
                 start.wait();
                 for _ in 0..(k % 50) * 20 {
                     std::hint::spin_loop();
                 }
-                let deleted = retrying(|| delete_unfinished(&from)).is_ok();
+                let deleted = retrying(&from, || delete_unfinished(&from)).is_ok();
                 (rename.join().unwrap(), deleted)
             });
             assert!(moved != deleted, "round {k}: {moved} {deleted}");
