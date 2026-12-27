@@ -208,7 +208,7 @@ fn local_and_global_consistency<'py>(
 // ---------------------------------------------------------------------------------------------
 // Walks
 
-/// PageRank with personalization (NetworkX's ``pagerank`` semantics), ``{node: score}``.
+/// PageRank with personalization (the semantics of ``networkx.pagerank``), ``{node: score}``.
 #[pyfunction]
 #[pyo3(signature = (
     snapshot,

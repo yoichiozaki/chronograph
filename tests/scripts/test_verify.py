@@ -4,7 +4,9 @@ defective ones, and the evidence fingerprint must change with every input."""
 
 from __future__ import annotations
 
+import base64
 import contextlib
+import functools
 import hashlib
 import io
 import json
@@ -14,10 +16,12 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import tomllib
 import types
 import unittest
+import warnings
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -71,6 +75,47 @@ class Execute(unittest.TestCase):
         self.assertEqual(
             verify.execute([sys.executable, "-c", "print(1); exit(3)"], REAL_ROOT, dict(os.environ), 60), ("1\n", 3)
         )
+
+    def left_behind(self, child: str, limit: float) -> tuple[str, int | None, float]:
+        """The result of a command that starts `child` and ends without waiting for it, and the seconds it took."""
+        script = f"import subprocess, sys\nsubprocess.Popen([sys.executable, '-c', {child!r}])\n"
+        start = time.monotonic()
+        output, code = verify.execute([sys.executable, "-c", script], REAL_ROOT, dict(os.environ), limit)
+        return output, code, time.monotonic() - start
+
+    def test_a_timeout_holds_for_what_the_command_leaves_behind(self) -> None:
+        # The command is gone, but another process has its output: a test that hangs after `cargo test` crashed.
+        child = "import time; print('early', flush=True); time.sleep(40); print('late', flush=True)"
+        output, code, seconds = self.left_behind(child, 5)
+        self.assertLess(seconds, 30)
+        self.assertIsNone(code)
+        ended = "the command had ended (exit code 0), a process that it left behind had not"
+        # It is really gone, or the output would say that it may still run.
+        self.assertEqual(output, f"early\n\n[verify] TIMEOUT after 5s: {ended}")
+        # Within the limit its output belongs to the command.
+        late = "import sys, time; time.sleep(1); sys.stdout.buffer.write(b'\\xc3\\xa9 \\xff\\r\\n')"
+        self.assertEqual(self.left_behind(late, 60)[:2], ("\u00e9 \ufffd\n", 0))
+
+    def test_a_process_that_cannot_be_ended_does_not_hold_up_the_result(self) -> None:
+        tree = verify.process_tree
+
+        @contextlib.contextmanager
+        def immortal(*args: Any, **options: Any) -> Any:
+            with tree(*args, **options) as (proc, _):
+                yield proc, lambda: None
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(verify, "process_tree", immortal),
+            mock.patch.object(verify, "ENDING", 1),
+        ):
+            # It ends with the directory.
+            wait = f"while pathlib.Path({tmp!r}).exists():\n    time.sleep(0.05)\n"
+            output, code, seconds = self.left_behind(f"import pathlib, time\nprint('early', flush=True)\n{wait}", 5)
+        self.assertLess(seconds, 30)
+        self.assertIsNone(code)
+        self.assertTrue(output.startswith("early\n\n[verify] TIMEOUT after 5s: the command had ended"), output)
+        self.assertTrue(output.endswith("could not be ended within 1s and may still run"), output)
 
 
 class CargoEvidence(unittest.TestCase):
@@ -301,13 +346,59 @@ class InstalledArtifacts(unittest.TestCase):
             )
 
 
+class RepositoryFiles(unittest.TestCase):
+    """The files that belong into the packages are those of the repository, not all that lie in its directories."""
+
+    def test_git_says_which_files_these_are(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(verify, "ROOT", Path(tmp)):
+            files = {
+                "pyproject.toml": "[project]\n",
+                "python/pkg/__init__.py": "x = 1\n",
+                "python/pkg/data/\u00e9.txt": "text\n",
+                "python/pkgs.py": "",
+                "LICENSE-MIT": "MIT\n",
+            }
+            stray = {"python/pkg/scratch.py": "y = 2\n", "python/pkg/__pycache__/x.pyc": ""}
+            for name, text in (files | stray).items():
+                (Path(tmp) / name).parent.mkdir(parents=True, exist_ok=True)
+                (Path(tmp) / name).write_text(text, encoding="utf-8", newline="\n")
+            for command in (["init", "-q"], ["-c", "core.autocrlf=false", "add", *files]):
+                subprocess.run(["git", "-C", tmp, *command], check=True, capture_output=True)
+            package = {"python/pkg/__init__.py": b"x = 1\n", "python/pkg/data/\u00e9.txt": b"text\n"}
+            self.assertEqual(verify.repository_files("python/pkg"), package)
+            self.assertEqual(verify.repository_files("python/pkg", "LICENSE-MIT"), {**package, "LICENSE-MIT": b"MIT\n"})
+            # A source archive has no list of its files: all count but what the builds and the tests leave.
+            with mock.patch.object(verify.shutil, "which", return_value=None):
+                self.assertEqual(
+                    verify.repository_files("python/pkg"), {**package, "python/pkg/scratch.py": b"y = 2\n"}
+                )
+
+    def test_the_package_has_what_it_imports(self) -> None:
+        files = verify.repository_files("python/chronograph")
+        self.assertIn("python/chronograph/py.typed", files)
+        for name, text in files.items():
+            for module in re.findall(rb"^from \.(\w+) import|^from chronograph\.(\w+) import", text, re.MULTILINE):
+                found = f"python/chronograph/{b''.join(module).decode()}.py"
+                self.assertTrue({found, f"{found}i"} & files.keys(), f"{name}: {found}")
+
+
+def record(files: dict[str, bytes], path: str) -> bytes:
+    """The RECORD of a wheel with these files, itself at `path`."""
+    rows = [
+        f"{name},sha256={base64.urlsafe_b64encode(hashlib.sha256(data).digest()).decode().rstrip('=')},{len(data)}"
+        for name, data in files.items()
+    ]
+    return "\n".join([*rows, f"{path},,"]).encode()
+
+
 class ArtifactMetadata(unittest.TestCase):
-    """The wheel and the source distribution pass with the headers that maturin writes for this
-    project, and fail, naming the header, with any other, repeated or missing one."""
+    """The wheel and the source distribution pass with the headers that maturin writes for this project and the files
+    of a small repository, and fail, naming the header or the file, with any other, repeated or missing one."""
 
     def setUp(self) -> None:
         project = tomllib.loads((REAL_ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
         self.release = f"chronograph_vg-{project['version']}"
+        self.info = f"{self.release}.dist-info"
         self.metadata = [
             "Metadata-Version: 2.4",
             "Name: chronograph-vg",
@@ -321,6 +412,26 @@ class ArtifactMetadata(unittest.TestCase):
             "Description-Content-Type: text/markdown; charset=UTF-8; variant=GFM",
             *(f"Project-URL: {label}, {url}" for label, url in project["urls"].items()),
         ]
+        package = ("__init__.py", "_arrow.py", "_native.pyi", "py.typed", "sub/__init__.py")
+        core = ("Cargo.toml", "src/lib.rs", "tests/tck.rs", "tests/data/tck/LICENSE", "tests/data/tck/Match1.feature")
+        top = ("pyproject.toml", "Cargo.lock", "Cargo.toml", "python/README.md")
+        self.repository = {
+            name: f"{name}\n".encode()
+            for name in (
+                *(f"python/chronograph/{name}" for name in package),
+                *(f"crates/chronograph-core/{name}" for name in core),
+                "crates/chronograph-python/src/lib.rs",
+                *top,
+                *verify.LICENSE_FILES,
+            )
+        }
+        patcher = mock.patch.object(verify, "repository_files", self.at)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def at(self, *places: str) -> dict[str, bytes]:
+        below = tuple(f"{place}/" for place in places)
+        return {name: x for name, x in self.repository.items() if name in places or name.startswith(below)}
 
     def wheel(
         self,
@@ -328,27 +439,37 @@ class ArtifactMetadata(unittest.TestCase):
         tags: tuple[str, ...] = ("cp311-abi3-win_amd64",),
         name: str = "cp311-abi3-win_amd64",
         family: str = "abi3",
+        module: str = "_native.pyd",
         info: str | None = None,
         description: str | None = None,
-        extra: tuple[str, ...] = (),
+        changed: dict[str, bytes | None] | None = None,
+        twice: tuple[str, ...] = (),
     ) -> str | None:
-        """The problems that check_wheel finds, None for a wheel that passes. The description says
-        everything that the headers must say: only headers count."""
-        info = info or f"{self.release}.dist-info"
+        """The problems that check_wheel finds, None for a wheel that passes. The description says everything that the
+        headers must say: only headers count. RECORD has the files as `changed` leaves them, unless it is there."""
+        info = info or self.info
+        headers = "\n".join(self.metadata if metadata is None else metadata)
+        body = "\n".join(self.metadata) if description is None else description
+        wheel = ["Wheel-Version: 1.0", "Generator: maturin (1.16.0)", "Root-Is-Purelib: false"]
+        files: dict[str, bytes | None] = {
+            **{name.removeprefix("python/"): x for name, x in self.at("python/chronograph").items()},
+            f"chronograph/{module}": b"machine code",
+            f"{info}/METADATA": f"{headers}\n\n{body}\n".encode(),
+            f"{info}/WHEEL": "\n".join([*wheel, *(f"Tag: {tag}" for tag in tags), ""]).encode(),
+            **{f"{info}/licenses/{name}": x for name, x in self.at(*verify.LICENSE_FILES).items()},
+            f"{info}/sboms/chronograph-python.cyclonedx.json": b"{}",
+        }
+        files |= changed or {}
+        written = {name: x for name, x in files.items() if x is not None}
+        if f"{info}/RECORD" not in files:
+            written[f"{info}/RECORD"] = record(written, f"{info}/RECORD")
+        self.files = written
         file = io.BytesIO()
         file.name = f"{self.release}-{name}.whl"
-        with zipfile.ZipFile(file, "w") as z:
-            for module in ("__init__.py", "__main__.py", "_errors.py", "_interop.py", "_native.pyi", "py.typed"):
-                z.writestr(f"chronograph/{module}", "")
-            for file_name in ("chronograph/_native.pyd", *extra):
-                z.writestr(file_name, "")
-            headers = "\n".join(self.metadata if metadata is None else metadata)
-            body = "\n".join(self.metadata) if description is None else description
-            z.writestr(f"{info}/METADATA", f"{headers}\n\n{body}\n")
-            wheel = ["Wheel-Version: 1.0", "Generator: maturin (1.16.0)", "Root-Is-Purelib: false"]
-            z.writestr(f"{info}/WHEEL", "\n".join([*wheel, *(f"Tag: {tag}" for tag in tags)]) + "\n")
-            for license_file in verify.LICENSE_FILES:
-                z.writestr(f"{info}/licenses/{license_file}", "")
+        with zipfile.ZipFile(file, "w") as z, warnings.catch_warnings():
+            warnings.filterwarnings("ignore", "Duplicate name")
+            for file_name in (*written, *twice):
+                z.writestr(file_name, written[file_name])
         return self.problems(verify.check_wheel(file, family))  # type: ignore[arg-type]
 
     def problems(self, result: tuple[bool, str]) -> str | None:
@@ -385,9 +506,8 @@ class ArtifactMetadata(unittest.TestCase):
         both = ("cp315-abi3-win_amd64", "cp315-abi3t-win_amd64")
         self.assertIsNone(self.wheel(tags=both, name=abi3t, family="abi3t"))
         self.assertIsNone(self.wheel(tags=both[::-1], name=abi3t, family="abi3t"))
-        self.assertIsNone(self.wheel(tags=("cp314-cp314t-win_amd64",), name="cp314-cp314t-win_amd64", family="cp314t"))
         expanded = tuple(f"cp311-abi3-{platform}" for platform in manylinux.split("-")[2].split("."))
-        self.assertIsNone(self.wheel(tags=expanded, name=manylinux))
+        self.assertIsNone(self.wheel(tags=expanded, name=manylinux, module="_native.abi3.so"))
         for tags, name, family in (
             (("cp312-cp312-win32",), "cp311-abi3-win_amd64", "abi3"),
             (("cp311-abi3-win32",), "cp311-abi3-win_amd64", "abi3"),
@@ -400,7 +520,58 @@ class ArtifactMetadata(unittest.TestCase):
         ):
             with self.subTest(tags=tags, name=name):
                 self.assertIn("WHEEL: Tag is", self.wheel(tags=tags, name=name, family=family) or "")
-        self.assertIn("file name", self.wheel(tags=both, name=abi3t) or "")
+
+    def test_the_file_name_has_one_reading(self) -> None:
+        self.assertIn("file name", self.wheel(tags=("cp315-abi3-win32",), name="cp315-abi3-win32") or "")
+        for name in (
+            "cp311-abi3-cp312-cp312-win32",  # tags after the tags, those of another interpreter
+            "cp312-cp312-cp311-abi3-win_amd64",
+            "cp311-abi3-win_amd64-win_amd64",
+            "1-cp311-abi3-win_amd64",  # a build number
+            "cp311-abi3-any",  # no platform of native code
+            "cp311-abi3-win_amd64.any",
+            "cp311-abi3-win_amd64.",
+            "cp311-abi3-",
+            "cp311-abi3",
+            "py3-none-any",
+        ):
+            with self.subTest(name):
+                # WHEEL agrees with the last three parts, whatever they are.
+                tag = "-".join(name.split("-")[-3:])
+                self.assertRegex(
+                    self.wheel(tags=(tag,), name=name) or "", f"^PROBLEMS: file name .*-{name}.whl is not "
+                )
+
+    def test_the_extension_module_is_one_for_the_tags(self) -> None:
+        modules = {
+            "cp311-abi3-win_amd64": "_native.pyd",
+            "cp311-abi3-linux_x86_64": "_native.abi3.so",
+            "cp311-abi3-macosx_11_0_arm64": "_native.abi3.so",
+            "cp314-cp314t-win_amd64": "_native.cp314t-win_amd64.pyd",
+            "cp314-cp314t-linux_aarch64": "_native.cpython-314t-aarch64-linux-gnu.so",
+            "cp314-cp314t-macosx_11_0_arm64": "_native.cpython-314t-darwin.so",
+            "cp315-abi3.abi3t-win_amd64": "_native.pyd",
+            "cp315-abi3.abi3t-manylinux_2_28_x86_64": "_native.abi3t-x86_64-linux-gnu.so",
+            "cp315-abi3.abi3t-macosx_11_0_arm64": "_native.abi3t-darwin.so",
+        }
+        for name, own in modules.items():
+            python, abi, platform = name.split("-")
+            wheel = functools.partial(
+                self.wheel,
+                tags=tuple(f"{python}-{part}-{platform}" for part in abi.split(".")),
+                name=name,
+                family={"cp311": "abi3", "cp314": "cp314t", "cp315": "abi3t"}[python],
+            )
+            self.assertIsNone(wheel(module=own), name)
+            for other in {*modules.values(), "_native.dll"} - {own}:
+                system = [x in other for x in ("linux", "darwin", ".pyd")]
+                if other.split("-")[0] == own.split("-")[0] and system[2] == own.endswith(".pyd"):
+                    continue  # the names of Linux and macOS differ in what follows only
+                with self.subTest(name, module=other):
+                    problem = f"PROBLEMS: missing the extension module .*; unexpected chronograph/{re.escape(other)}$"
+                    self.assertRegex(wheel(module=other) or "", problem)
+                    second = wheel(module=own, changed={f"chronograph/{other}": b"machine code"})
+                    self.assertEqual(second, f"PROBLEMS: unexpected chronograph/{other}")
 
     def test_another_release_is_named(self) -> None:
         problems = self.wheel(info="chronograph_vg-0.4.0.dist-info") or ""
@@ -431,44 +602,85 @@ class ArtifactMetadata(unittest.TestCase):
                 self.assertEqual(self.sdist(description=page + link), f"PROBLEMS: PKG-INFO: {problem}")
         self.assertEqual(self.wheel(description=""), "PROBLEMS: METADATA: no description")
 
-    def test_a_wheel_installs_nothing_next_to_the_package(self) -> None:
-        for stray in ("README.md", "tests/test_api.py", "chronograph.pth"):
-            with self.subTest(stray):
-                self.assertEqual(self.wheel(extra=(stray,)), f"PROBLEMS: unexpected file {stray}")
+    def test_a_wheel_has_exactly_the_files_of_the_package(self) -> None:
+        self.assertIsNone(self.wheel())
+        names = list(self.files)
+        self.assertEqual(len(names), len(self.at("python/chronograph")) + 1 + 3 + len(verify.LICENSE_FILES) + 1)
+        for name in names:
+            with self.subTest(missing=name):
+                what = "the extension module" if name == "chronograph/_native.pyd" else name
+                self.assertIn(f"missing {what}", self.wheel(changed={name: None}) or "")
+                self.assertEqual(self.wheel(twice=(name,)), f"PROBLEMS: {name} occurs 2 times")
+        for name in (
+            "chronograph/spare.py",
+            "chronograph/sub/spare.py",
+            "chronograph/__pycache__/__init__.cpython-313.pyc",
+            "chronograph/_native.pyd.bak",
+            f"{self.info}/entry_points.txt",
+            f"{self.info}/licenses/LICENSE",
+            f"{self.release}.data/scripts/chronograph",
+            "chronograph_vg.libs/other.dll",
+            # These would lie among the modules of other projects.
+            "README.md",
+            "tests/test_api.py",
+            "chronograph.pth",
+        ):
+            with self.subTest(unexpected=name):
+                self.assertEqual(self.wheel(changed={name: b""}), f"PROBLEMS: unexpected {name}")
+        # What an earlier build left has the right names.
+        for name in ("chronograph/_arrow.py", "chronograph/py.typed", f"{self.info}/licenses/LICENSE-MIT"):
+            with self.subTest(stale=name):
+                problem = f"PROBLEMS: {name} is not that of the repository"
+                self.assertEqual(self.wheel(changed={name: b"old\n"}), problem)
+
+    def test_the_record_lists_every_file_with_its_digest(self) -> None:
+        self.assertIsNone(self.wheel())
+        path = f"{self.info}/RECORD"
+        files = {name: x for name, x in self.files.items() if name != path}
+        module = "chronograph/_arrow.py"
+        for name, listed in (
+            (module, {n: x for n, x in files.items() if n != module}),
+            (module, {**files, module: b"other\n"}),
+            ("chronograph/spare.py", {**files, "chronograph/spare.py": b""}),
+        ):
+            with self.subTest(name, size=len(listed)):
+                problem = f"PROBLEMS: RECORD is wrong about {name}"
+                self.assertEqual(self.wheel(changed={path: record(listed, path)}), problem)
 
     def sdist(
         self,
         metadata: list[str] | None = None,
         top: str | None = None,
-        without: str = "",
         description: str = "A page\n",
+        changed: dict[str, bytes | None] | None = None,
     ) -> str | None:
-        """The problems that check_sdist finds in an archive with a file of each required name, and
-        with others of the same names further down."""
-        core = {"src/lib.rs", "tests/tck.rs", "tests/data/tck/LICENSE", "tests/data/tck/Match1.feature"}
-        files = ["pyproject.toml", "Cargo.lock", "Cargo.toml", "python/README.md", *verify.LICENSE_FILES]
-        files += ["crates/chronograph-python/src/lib.rs", *(f"crates/chronograph-core/{file}" for file in core)]
-        modules = ("__init__.py", "_errors.py", "_interop.py", "_native.pyi", "py.typed")
-        files += [f"python/chronograph/{module}" for module in modules]
-        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(verify, "core_files", return_value=core):
+        """The problems that check_sdist finds in an archive with the files of the repository, but those `changed`."""
+        text = "\n".join(self.metadata if metadata is None else metadata) + f"\n\n{description}"
+        # maturin writes the manifest of the workspace anew.
+        files = {**self.repository, "Cargo.toml": b"[workspace]\n", "PKG-INFO": text.encode(), **(changed or {})}
+        with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / f"{self.release}.tar.gz"
             with tarfile.open(path, "w:gz") as t:
-                text = "\n".join(self.metadata if metadata is None else metadata) + f"\n\n{description}"
-                nested = [f"crates/chronograph-core/{file}" for file in files]
-                for name in ["PKG-INFO", *(file for file in files if file != without), *nested]:
-                    member = tarfile.TarInfo(f"{top or self.release}/{name}")
-                    data = text.encode() if name == "PKG-INFO" else b""
-                    member.size = len(data)
-                    t.addfile(member, io.BytesIO(data))
+                for name, data in files.items():
+                    if data is not None:
+                        member = tarfile.TarInfo(f"{top or self.release}/{name}")
+                        member.size = len(data)
+                        t.addfile(member, io.BytesIO(data))
             return self.problems(verify.check_sdist(path))
 
-    def test_a_file_of_the_same_name_further_down_does_not_count(self) -> None:
+    def test_a_source_distribution_has_exactly_the_files_of_the_repository(self) -> None:
         self.assertIsNone(self.sdist())
-        # A test of the core crate cannot run without its fixtures.
-        fixture = "crates/chronograph-core/tests/data/tck/Match1.feature"
-        for name in ("python/README.md", "LICENSE-MIT", "Cargo.toml", fixture):
-            with self.subTest(name):
-                self.assertEqual(self.sdist(without=name), f"PROBLEMS: missing {name}")
+        for name in (*self.repository, "PKG-INFO"):
+            with self.subTest(missing=name):
+                # A file of the same name further down does not count.
+                nested = {f"crates/chronograph-core/tests/{name}": b""}
+                self.assertIn(f"missing {name}", self.sdist(changed={name: None, **nested}) or "")
+                if name not in ("Cargo.toml", "PKG-INFO"):
+                    problem = f"PROBLEMS: {name} is not that of the repository"
+                    self.assertEqual(self.sdist(changed={name: b"old\n"}), problem)
+        for name in ("STATUS.md", "target/x", "python/chronograph/spare.py", "crates/chronograph-core/notes.txt"):
+            with self.subTest(unexpected=name):
+                self.assertEqual(self.sdist(changed={name: b""}), f"PROBLEMS: unexpected {name}")
 
 
 class OneVersion(unittest.TestCase):
@@ -520,44 +732,60 @@ class PackedCrate(unittest.TestCase):
     """The crate that cargo packs is complete and declares what the project does, and its tests, those
     of the vendored suites included, run from the archive."""
 
-    CORE = frozenset(
-        {"Cargo.toml", "README.md", "LICENSE-MIT", "src/lib.rs", "tests/tck.rs", "tests/data/tck/a.feature"}
+    PAGE = b"[a](https://e.org/)\n"
+    CORE = types.MappingProxyType(
+        {
+            "Cargo.toml": b"[package]\nname.workspace = true\n",
+            "README.md": PAGE,
+            "LICENSE-MIT": b"MIT\n",
+            "src/lib.rs": b"",
+            "tests/tck.rs": b"fn opencypher_tck() {}\n",
+            "tests/data/tck/a.feature": b"Feature: a\n",
+        }
     )
 
     def crate(
         self,
-        files: set[str],
+        changed: dict[str, bytes | None] | None = None,
         license_: str = "MIT OR Apache-2.0",
         readme: str = '"README.md"',
-        page: str = "[a](https://e.org/)\n",
+        page: bytes = PAGE,
     ) -> str:
-        """The first line that check_crate reports for an archive with these files."""
+        """The first line that check_crate reports for an archive with the files of the crate, but those `changed`."""
         release = f"chronograph-core-{verify.project_version()}"
         manifest = f'[package]\nname = "chronograph-core"\nlicense = "{license_}"\nreadme = {readme}\n'
-        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(verify, "core_files", return_value=set(self.CORE)):
+        made = {"Cargo.toml": manifest.encode(), "Cargo.toml.orig": b"", "Cargo.lock": b"", ".cargo_vcs_info.json": b""}
+        files = {**self.CORE, **made, "README.md": page, **(changed or {})}
+        source = {f"{verify.CORE}/{name}": x for name, x in {**self.CORE, "README.md": page}.items()}
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(verify, "repository_files", lambda *places: source if places == (verify.CORE,) else {}),
+        ):
             path = Path(tmp) / f"{release}.crate"
             with tarfile.open(path, "w:gz") as t:
-                for name in sorted(files):
-                    data = {"Cargo.toml": manifest, "README.md": page}.get(name, "").encode()
-                    member = tarfile.TarInfo(f"{release}/{name}")
-                    member.size = len(data)
-                    t.addfile(member, io.BytesIO(data))
+                for name, data in files.items():
+                    if data is not None:
+                        member = tarfile.TarInfo(f"{release}/{name}")
+                        member.size = len(data)
+                        t.addfile(member, io.BytesIO(data))
             ok, details = verify.check_crate(path)
         self.assertEqual(ok, not details.startswith("PROBLEMS: "))
         return details.splitlines()[0]
 
     def test_the_archive_holds_the_whole_directory(self) -> None:
-        complete = {*self.CORE, *verify.CARGO_FILES}
-        self.assertRegex(self.crate(complete), r"^9 files, ")
-        self.assertEqual(self.crate(complete - {"LICENSE-MIT"}), "PROBLEMS: not packed: LICENSE-MIT")
+        self.assertRegex(self.crate(), r"^9 files, ")
+        # Without a commit to note.
+        self.assertRegex(self.crate({".cargo_vcs_info.json": None}), r"^8 files, ")
+        self.assertEqual(self.crate({"LICENSE-MIT": None}), "PROBLEMS: missing LICENSE-MIT")
         # The crate as it was: a test without the files that it reads.
         fixture = "tests/data/tck/a.feature"
-        self.assertEqual(self.crate(complete - {fixture}), f"PROBLEMS: not packed: {fixture}")
-        self.assertEqual(self.crate(complete - {"Cargo.lock"}), "PROBLEMS: not packed: Cargo.lock")
-        self.assertEqual(self.crate({*complete, "notes.txt"}), "PROBLEMS: unexpected notes.txt")
-        self.assertIn("license is 'GPL-3.0-only'", self.crate(complete, license_="GPL-3.0-only"))
-        self.assertIn("readme is False", self.crate(complete, readme="false"))
-        relative = self.crate(complete, page="[a](docs/a.md)\n")
+        self.assertEqual(self.crate({fixture: None}), f"PROBLEMS: missing {fixture}")
+        self.assertEqual(self.crate({fixture: b"Feature: b\n"}), f"PROBLEMS: {fixture} is not that of the repository")
+        self.assertEqual(self.crate({"Cargo.lock": None}), "PROBLEMS: missing Cargo.lock")
+        self.assertEqual(self.crate({"notes.txt": b""}), "PROBLEMS: unexpected notes.txt")
+        self.assertIn("license is 'GPL-3.0-only'", self.crate(license_="GPL-3.0-only"))
+        self.assertIn("readme is False", self.crate(readme="false"))
+        relative = self.crate(page=b"[a](docs/a.md)\n")
         self.assertEqual(relative, "PROBLEMS: README.md: relative link docs/a.md")
 
     def test_the_conformance_tests_must_be_among_those_that_ran(self) -> None:
@@ -742,6 +970,76 @@ class RunnerGate(unittest.TestCase):
     def test_failures_stay_failures(self) -> None:
         output = "Ran 2 tests in 0.1s\n\nFAILED (failures=1)\n"
         self.assertEqual(self.run_step(output, parse=verify.unittest_counts).status, "FAIL")
+
+    def summary(self) -> dict[str, Any]:
+        text = (self.runner.out_dir / "summary.json").read_text(encoding="utf-8")
+        return json.loads(text)  # type: ignore[no-any-return]
+
+    def test_a_step_that_hangs_is_an_error_and_the_run_goes_on(self) -> None:
+        self.assertEqual(self.runner.limit, verify.STEP_LIMIT)
+        self.runner.limit = 5
+        hanging = "import time; print('test a ... ok', flush=True); time.sleep(600)"
+        late = threading.Event()
+        self.addCleanup(late.set)
+        with contextlib.redirect_stdout(io.StringIO()):
+            step = self.runner.run("hangs", [sys.executable, "-c", hanging], parse=verify.cargo_test_counts)
+            self.runner.limit = 1
+            self.assertFalse(self.runner.check("hangs as well", lambda: (late.wait(600), "too late")))
+            self.runner.limit = 60
+            self.assertEqual(self.run_step(CARGO_OK, parse=verify.cargo_test_counts).status, "PASS")
+            self.assertEqual(self.runner.finish(), 1)
+        self.assertEqual((step.status, step.exit_code), ("ERROR", None))
+        log = (verify.ROOT / step.log).read_text(encoding="utf-8")
+        self.assertEqual(log, "test a ... ok\n\n[verify] TIMEOUT after 5s")
+        summary = self.summary()
+        self.assertEqual([s["status"] for s in summary["steps"]], ["ERROR", "ERROR", "PASS"])
+        self.assertEqual(summary["steps"][1]["note"], "TIMEOUT after 1s")
+        self.assertEqual(summary["failed_mandatory"], ["hangs: ERROR", "hangs as well: ERROR"])
+        self.assertEqual(summary["result"], "FAIL")
+
+    def test_the_evidence_is_there_before_the_run_ends(self) -> None:
+        # Somebody may end the run from outside, as a CI job at its limit.
+        self.assertEqual((self.summary()["result"], self.summary()["steps"]), ("UNFINISHED", []))
+        self.run_step("")
+        look = (
+            "import json, pathlib, time\n"
+            f"out = pathlib.Path({str(self.runner.out_dir)!r})\n"
+            "print('so far', flush=True)\n"
+            "while (out / '01-looks.log').read_text() == '':\n    time.sleep(0.05)\n"
+            "summary = json.loads((out / 'summary.json').read_text())\n"
+            "print((out / '01-looks.log').read_text().strip(), summary['result'], len(summary['steps']))\n"
+        )
+        with contextlib.redirect_stdout(io.StringIO()):
+            step = self.runner.run("looks", [sys.executable, "-c", look], timeout=60)
+            self.assertEqual(self.runner.finish(), 0)
+        log = (verify.ROOT / step.log).read_text(encoding="utf-8")
+        self.assertEqual(log, "so far\nso far UNFINISHED 1\n")
+        self.assertEqual((self.summary()["result"], len(self.summary()["steps"])), ("PASS", 2))
+
+    def test_a_run_that_is_ended_leaves_no_process_behind(self) -> None:
+        # Its command would go on without anybody who watches the time limit.
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            beat = Path(tmp) / "beat"
+            work = f"import pathlib, time\nwhile True:\n    pathlib.Path({str(beat)!r}).touch()\n    time.sleep(0.05)\n"
+            command = f"import subprocess, sys\nsubprocess.run([sys.executable, '-c', {work!r}])\n"
+            script = (
+                f"import os, pathlib, sys\nsys.path.insert(0, {str(REAL_ROOT / 'scripts')!r})\nimport verify\n"
+                f"verify.ROOT = pathlib.Path({tmp!r})\nverify.EVIDENCE_ROOT = verify.ROOT / 'evidence'\n"
+                "verify.toolchain_environment = lambda: (dict(os.environ), 'fixture')\n"
+                f"verify.profile_quick = lambda r: r.run('works', [sys.executable, '-c', {command!r}])\n"
+                "verify.main(['--profile', 'quick'])\n"
+            )
+            run = subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            deadline = time.monotonic() + 60
+            while not beat.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertTrue(beat.exists())
+            run.terminate()
+            self.assertNotEqual(run.wait(60), 0)
+            time.sleep(0.5)
+            beat.unlink()
+            time.sleep(1.5)
+            self.assertFalse(beat.exists())
 
 
 class SiteTests(unittest.TestCase):

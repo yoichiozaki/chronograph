@@ -1,6 +1,8 @@
 # Decision log
 
-Short record of reversible decisions and their tradeoffs. Newest last.
+Short record of reversible decisions and their tradeoffs. Newest last. An entry keeps its number, by
+which other pages refer to it; after a merge, `python scripts/decisions.py --sort` puts the entries in
+order.
 
 1. **Names.** Python import name is `chronograph` (mandated). PyPI `chronograph` (1.0.1, 2021) and
    crates.io `chronograph` (0.1.2, 2025) belong to unrelated projects (checked 2026-12-20), so the
@@ -698,7 +700,7 @@ Short record of reversible decisions and their tradeoffs. Newest last.
     up to 15% slower until the evaluator's hot path was kept small), and the fixed cost per query
     grew by about 0.5 µs.
     Costs: a statement that reads the graph builds the workspace's dense adjacency (one pass),
-    and without indexes `MERGE` scans the graph for every row. Extensions beyond openCypher, all
+    and without indexes `MERGE` scans the graph for every row (decision 98 added them). Extensions beyond openCypher, all
     documented: `WHERE` after a `WITH` that neither aggregates nor uses `DISTINCT` may read the
     variables before the projection, like `ORDER BY`; the grouping rules of `RETURN` apply to
     `WITH`.
@@ -2020,6 +2022,42 @@ Short record of reversible decisions and their tradeoffs. Newest last.
       copy the graph); a deadline in the options of single functions (Datalog, SPARQL and others have limits
       of work instead, which do not depend on the speed of the machine); `extern "C-unwind"` handlers that
       leave a call from inside of a signal.
+109. **Evidence says how it was made, and a check comes to its end (second review of 0.5: #486, #487,
+    #499–#501, #505, #506, #513, #514, #519, #520, #525, #526, #530).** The checks that decision 89 had
+    added looked at less than they claimed, and one of them could wait forever.
+    - **A time limit holds for everything that comes from a command**, also for what it leaves behind. On
+      Windows a job object has all of these processes, because a command starts suspended until it is in
+      there; elsewhere a process group has them. The job also ends them when somebody ends the script itself;
+      the group does not, so there the script answers to the signal. A process can leave its group, so the wait
+      for the output after the limit has an end as well, and the result says that something may still run.
+      Rejected: `taskkill /T` (it looks for the children of a process that may be gone), and the output in a
+      file (a command would count as done while its children still write).
+    - **Every step has a limit, not only those where somebody thought of one**: half an hour, an hour for the
+      two that take 18 minutes, five minutes for a mutant, which may loop by its nature. The jobs of CI
+      have several times that, and a test compares the two. A mutant that is ended is not caught, because
+      nobody knows what its run would have shown. Logs and summaries are written on the way, for a run
+      that is ended from outside.
+    - **A package holds what git tracks, byte for byte, and what the build is known to add.** A list of
+      required files had been forgotten when a module was added. Rejected: whatever lies in the source
+      directory (maturin packs a stray file there, and the check would find it right), and the names alone (an
+      earlier build has the same). The fingerprint of the evidence stays a list of inputs, as it covers
+      changes that are not committed.
+    - **What is measured is read from what was checked.** The evaluation of the ontology matcher takes the
+      documents from the bytes whose digest its report names. Rejected: a cache under the digest of its source
+      and the version of the converter; reading everything again takes four seconds.
+    - **A report is compared with its headline**: threads, environment, build of the library, graphs, profile
+      and seed of the library benchmark. What older runs did not record is not held against them.
+    - **The API reference is read from the sources and compared with the installed package**, names, kinds and
+      defaults of all parameters. So the site needs no build of the extension, and a construct that the
+      generator does not know cannot show a wrong call for long.
+    - **A name of another library has its module in front**, in signatures and in the text (`rdflib.Graph`). A
+      bare name leads to the entry of this package.
+    - **The decision log stays a list with written numbers.** The site shows them and links the references;
+      GitHub needs the entries in order. Rejected: a heading for each decision and links with anchors in
+      the sources, which change the lines that every open branch appends to or refers from.
+    - **Checks of what the last merge puts right are expected failures until then.** They fail the suite once
+      they succeed, so the mark cannot be forgotten after the work, only with it. Rejected: tests that fail
+      in every branch until the last one is merged, among which other failures would go unnoticed.
 101. **A merge starts from what both sides contain, and commits decide where that is not one version
     (issue #462).** `merge` started from the lowest common ancestor in the tree of parents (decision
     23), also when the two versions had been merged before. What `ours` had undone since came back

@@ -2000,6 +2000,12 @@ MUTATIONS = [
 
 CAMPAIGN_MUTANT = 1  # skipped decrease propagation
 
+# Time limits, in seconds. A mutant may loop forever by nature, and a part of the controls must get past several of them
+# within its job. In CI a mutant takes half a minute, nearly all of it to compile, and none took longer than 63 s; the
+# slowest baseline took 96 s.
+MUTANT_LIMIT = 5 * 60
+LIMIT = 10 * 60
+
 
 def copy_sources(dest: Path) -> None:
     for name in ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml"):
@@ -2012,6 +2018,14 @@ def copy_sources(dest: Path) -> None:
 
 def failed(output: str, test: str) -> bool:
     return f"test {test} ... FAILED" in output
+
+
+def verdict(step: verify.StepResult, output: str, test: str) -> tuple[bool, str]:
+    """Whether the run of a mutant shows that its test catches it: the test must fail. A run that was ended at its time
+    limit shows nothing, whatever it printed until then."""
+    if step.status == "ERROR":
+        return False, f"ended after {step.seconds}s without a result log={step.log}"
+    return step.status == "FAIL" and failed(output, test), f"exit={step.exit_code} log={step.log}"
 
 
 def selected(shard: str = "1/1", match: str = "") -> list[int]:
@@ -2028,6 +2042,7 @@ def selected(shard: str = "1/1", match: str = "") -> list[int]:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    verify.end_by_exception()
     parser = argparse.ArgumentParser(description="Deliberate defects that one named test each must catch.")
     parser.add_argument("--shard", default="1/1", metavar="K/N", help="only part K of N (default: %(default)s)")
     parser.add_argument("--match", default="", metavar="TEXT", help="only names, files and tests that contain TEXT")
@@ -2039,7 +2054,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not chosen:
         parser.error("no mutation is selected")
     env, note = verify.toolchain_environment()
-    runner = verify.Runner("mutation-controls", env, note)
+    runner = verify.Runner("mutation-controls", env, note, limit=LIMIT)
     tmp = Path(tempfile.mkdtemp(prefix="chronograph mutants "))
     try:
         return run_mutants(runner, env, tmp, chosen)
@@ -2079,10 +2094,10 @@ def run_mutants(runner: verify.Runner, env: dict[str, str], tmp: Path, chosen: S
                 cwd=tmp,
                 env=env,
                 mandatory=False,
+                timeout=MUTANT_LIMIT,
             )
             log = (ROOT / step.log).read_text(encoding="utf-8") if step.log else ""
-            caught = step.status == "FAIL" and failed(log, m.test)
-            runner.check(f"caught by {m.test}", lambda c=caught, s=step: (c, f"exit={s.exit_code} log={s.log}"))
+            caught = runner.check(f"caught by {m.test}", lambda s=step, out=log, test=m.test: verdict(s, out, test))
             results.append({"mutation": m.name, "file": m.file, "test": m.test, "caught": caught, "log": step.log})
             if i == CAMPAIGN_MUTANT:
                 camp = runner.run(
@@ -2109,8 +2124,9 @@ def run_mutants(runner: verify.Runner, env: dict[str, str], tmp: Path, chosen: S
                 reg_log = (ROOT / reg.log).read_text(encoding="utf-8") if reg.log else ""
                 runner.check(
                     "both promoted reductions fail on the mutant",
-                    lambda log=reg_log: (
-                        failed(log, "regression_reduction_propagation_directed")
+                    lambda log=reg_log, status=reg.status: (
+                        status == "FAIL"
+                        and failed(log, "regression_reduction_propagation_directed")
                         and failed(log, "regression_reduction_propagation_undirected"),
                         "see log",
                     ),
