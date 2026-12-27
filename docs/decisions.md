@@ -2724,17 +2724,18 @@ order.
        about the axiom, as SPARQL reads it, whether the page shows it or not (#624). Rejected: comparing only
        what would go (whoever decides would not learn that somebody has made a claim about the axiom since).
      - **A resolution is one step, and a side is all of a triple (#626, #628).** It takes up to two commits and a
-       merge. When the second commit failed, for example because a triple came back whose terms had gone, the
-       first one stood, and the same conflict could not be resolved any more. All three versions are made with
-       their indexes now before the first one is published. What gives way takes over the part of the
-       difference between the two versions that is about the conflicting triples and their own annotations
-       (`apply_diff`, so terms come and go here as well). Annotations that an edge cannot hold used to stay,
-       whichever side was kept: a correspondence had the words of both curators if one of them had named a
-       source by its IRI, and one word if the source was a text. The table shows for each version what belongs
-       to its side and, below that, what merges by itself. It called a side "absent" and left it at that, even
-       if a reifier with a name said there why the triple had been withdrawn. Rejected: undoing the first commit when the
-       second one fails (the history would have it, and the watched query would have seen it); letting such
-       annotations stay (what a choice means would depend on where a version keeps them).
+       merge. When the second commit failed, for example because a triple came back whose terms had gone,
+       the first one stood, and the same conflict could not be resolved any more. All three versions are
+       made with their indexes now before the first one is published. What gives way takes over the part of
+       the difference between the two versions that is about the conflicting triples and their own
+       annotations (`apply_diff`, so terms come and go here as well). Annotations that an edge cannot hold
+       used to stay, whichever side was kept: a correspondence had the words of both curators if one of them
+       had named a source by its IRI, and one word if the source was a text. The table shows for each
+       version what belongs to its side and, below that, what merges by itself. It called a side "absent"
+       and left it at that, even if a reifier with a name said there why the triple had been withdrawn.
+       Rejected: undoing the first commit when the second one fails (the history would have it, and the
+       watched query would have seen it); letting such annotations stay (what a choice means would depend on
+       where a version keeps them).
      - **The Studio's objects say what the graph says.** A correspondence was a pair with a text for its
        matcher. The graph has axioms, two of them on a pair now and then, and annotations of any terms. A
        matcher in English stopped the whole page, and a second annotation or an IRI hid the confidence, so
@@ -2789,6 +2790,14 @@ order.
        than the one that was read about a moment before. Choices that only an action reads are kept by the
        ID of their field; the text of a query is its own even when it is empty, and an example is put there
        only when one is chosen.
+     - **A list has what its label says, or says what is missing (#662, #668, #672).** The pairs that the aligner
+       missed were shown without those that the version holds, a difference between versions was cut after
+       1,000 changes, and the box for an undo had a list of its own of the kinds of commits that it offers,
+       without the undos. The first and the last one show what the model has now: the reference without the
+       proposals, and every commit that `revert` accepts. That includes those of the pipeline, so the box
+       suggests the last commit and not the first one. A difference is still cut, because it can have many
+       thousands of rows; its caption says so, and a button shows the rest. Rejected: an undo that spares the
+       pipeline (one more rule, for something that a second click takes back).
      - **How a value is shown decides nothing.** The page looks up whether a text is a node before it reads
        it as RDF, and its reader takes everything that is no literal for a text. A standing query ends when
        the engine cannot follow, and for no other reason. Names that come from a query are looked up

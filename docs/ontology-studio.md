@@ -20,11 +20,11 @@ engine when you open it.
 | View | What it shows | Engine operations |
 |---|---|---|
 | Sources | the clinic's classification and the registry's, their figures and class trees; the case reports and the shapes | `rdf_parse`, `rdf_commit`, `content`, `query` |
-| Alignment | the aligner's candidates with their confidence and evidence (the matcher), scored against the reference; the correspondences a version holds, between classes or properties, with what their annotations say; accepting or rejecting one is a commit on the selected branch | `ontology_align`, `ontology_evaluate`, `commit`, `standing_query` |
+| Alignment | the aligner's candidates with their confidence and evidence (the matcher), scored against the reference; the correspondences a version holds, between classes or properties, with what their annotations say; accepting or rejecting one is a commit on the selected branch | `ontology_align`, `ontology_evaluate`, `standing_query`, `sparql_query`, `sparql_update` |
 | Reasoning | the unsatisfiable classes and inconsistencies of the viewed version with their derivations; how the reasoner reached the version (build, incremental update or rebuild, with its counters and time); a comparison with a fresh reasoner | `index` (`reasoner`), `index_at`, `index_read`, `explain`, `ontology_rules` |
-| Repair | the correspondences to remove so that no class is unsatisfiable, with the conflicts and their derivations; applying it is a commit | `ontology_repair`, `commit` |
+| Repair | the correspondences to remove so that no class is unsatisfiable, with the conflicts and their derivations; applying it is a commit | `ontology_repair`, `commit`, `sparql_update` |
 | Validation | the SHACL report of the viewed version, kept current by `index_at`, with the update's counters; the report graph as Turtle | `index` (`shacl`), `index_at`, `index_read`, `shacl_report`, `rdf_serialize` |
-| Curators | Alice's and Bob's branches with their scenario, a three-way merge and its conflict view, the semantic conflict the reasoner finds after the merge, and undo | `commit`, `merge`, `revert`, `diff` |
+| Curators | Alice's and Bob's branches with their scenario, a three-way merge and its conflict view, the semantic conflict the reasoner finds after the merge, and undo | `sparql_update`, `merge`, `merge_bases`, `sparql_query`, `diff`, `apply_diff`, `revert` |
 | Query | SPARQL queries and updates, Cypher (and a watched Cypher query that follows the branch as a standing query), Datalog with explanations | `sparql_query`, `sparql_update`, `query`, `index` (`standing_query`, `datalog`), `standing_changes`, `explain` |
 | Export | the viewed version as Turtle, TriG, N-Triples or N-Quads, with the correspondences' provenance as RDF 1.2 annotations and, optionally, the entailments marked `attr:inferred`; how many triples the text has and how many the version keeps, how many annotations tell a provenance and how many triples are marked, the same for every format | `rdf_serialize`, `ontology_materialize`, `query`, `sparql_query` |
 | History | every commit of every branch with its figures (a triple and the annotation that is kept with it count as one) and how each index reached it, a chart, and the triple-level difference between two versions, its first 1,000 changes until somebody asks for all | `diff` and the indexes above |
@@ -159,16 +159,17 @@ if one of them fails, the version is released with everything made for it, and n
 **Correspondences.** A correspondence is an axiom, `owl:equivalentClass` or `owl:equivalentProperty`. A
 pair of IRIs can have both, and then it is two correspondences: each has a row, a place in the score and
 a button of its own. The table has the aligner's candidates, what the version holds and the rest of the
-reference. What the aligner *missed* follows from the reference and its last run alone, so these pairs are as
-many as its score says, whether the version holds them or not. What the annotations of an axiom say can be any RDF term, any number of times: a
-matcher `"manual"@en`, an IRI for its provenance, two curators. The edge of the axiom holds one annotation
-made of literals, which the standing query returns. Everything else is triples of a reifier, and
-the studio reads them beside it, so a value is shown wherever the version keeps it. The score
-compares the entities and the kind, and no annotation. The repair weighs an axiom by the highest
-number from 0 to 1 among its confidences, takes one without such a number for certain, and says how many
-these are. What a literal is worth is a question to the engine, in SPARQL, which knows the texts and the values
-of every datatype and compares decimals exactly: `0.75` and `"7.5E-1"^^xsd:float` are numbers, and
-`"0.01"^^xsd:integer` is none.
+reference. What the aligner *missed* follows from the reference and its last run alone, so these pairs are
+as many as its score says, whether the version holds them or not.
+
+What the annotations of an axiom say can be any RDF term, any number of times: a matcher `"manual"@en`, an
+IRI for its provenance, two curators. The edge of the axiom holds one annotation made of literals, which the
+standing query returns. Everything else is triples of a reifier, and the studio reads them beside it, so a
+value is shown wherever the version keeps it. The score compares the entities and the kind, and no
+annotation. The repair weighs an axiom by the highest number from 0 to 1 among its confidences, takes one
+without such a number for certain, and says how many these are. What a literal is worth is a question to the
+engine, in SPARQL, which knows the texts and the values of every datatype and compares decimals exactly:
+`0.75` and `"7.5E-1"^^xsd:float` are numbers, and `"0.01"^^xsd:integer` is none.
 
 **Decisions.** Accepting, rejecting, applying a repair and the steps of the scenario are SPARQL updates, so
 the version that they make is what a reader would make of its text: a term comes with its first triple and
@@ -191,16 +192,17 @@ make unsatisfiable without any correspondence are `preexisting`, and no removal 
 unchanged and returns the conflicts. A side of a conflict is a triple with its own annotations (as for a
 decision, wherever a version keeps them), or its absence. What others say about the triple merges by itself,
 whichever side is kept. The page shows both for the base and for each side, one below the other, also where
-the triple is absent: somebody can have withdrawn it and said why. To resolve the conflicts, the side that gives way commits what the other side has,
-and the merge runs again. All of these versions are made before the first of them becomes the head of a
-branch. If one cannot be made, nothing has changed, and the same conflicts can be resolved later. They are
-conflicts between the two versions that were merged.
-When a branch moves on before they are resolved, the new version can say more about the same triple,
-which such a commit would remove although nobody has seen it. So `resolve` takes the conflicts with their
-versions and refuses them once a head is another one, and the page asks to merge again: that shows what
-the new version says, and a choice stays with a conflict that is the same. Every conflict is about a
-triple, so there are always two sides to choose from. That one side has given up a term which the other
-one uses is none.
+the triple is absent: somebody can have withdrawn it and said why.
+
+To resolve the conflicts, the side that gives way commits what the other side has, and the merge runs
+again. All of these versions are made before the first of them becomes the head of a branch. If one cannot
+be made, nothing has changed, and the same conflicts can be resolved later. They are conflicts between the
+two versions that were merged. When a branch moves on before they are resolved, the new version can say
+more about the same triple, which such a commit would remove although nobody has seen it. So `resolve`
+takes the conflicts with their versions and refuses them once a head is another one, and the page asks to
+merge again: that shows what the new version says, and a choice stays with a conflict that is the same.
+Every conflict is about a triple, so there are always two sides to choose from. That one side has given up
+a term which the other one uses is none.
 
 A merge without a conflict can still make classes unsatisfiable. The page compares the reasoner of the
 merge with those of the two versions that were merged. Of a class that neither of them had wrong, it can
@@ -341,9 +343,9 @@ images.
 |---|---|
 | `tests/scripts/test_ontology_studio_data.py` | the generator: the same seed gives the same bytes; the committed bundle is its output; SplitMix64's reference values; the manifest's hashes, reference pairs, errata, injected case errors and scenario against the generated documents (quick profile) |
 | `tests/python/test_ontology_studio.py` | the bundle read by the installed package: the errata make exactly their classes unsatisfiable, the exact repair removes exactly their correspondences, the validator finds exactly the injected errors once the alignment connects the registry, the curators' scenario (one conflict, one semantic conflict, coherent after the undo, incremental equal to fresh), SPARQL equal to SHACL; seeds 1–3 keep the story (dist profile) |
-| `tests/wasm/ontology_studio.mjs` | the application logic under Node.js with the real module: the pipeline, the candidates' scores as a set comparison, derivations, validation before and after the integration, repair, accepting and rejecting, a class and a property axiom on one pair, annotations of any kind and number, whether an edge holds them or triples do, terms that go with their last triple and come with the first one, also in merges and undos (random histories against sets of triples), merges, resolution, what a merge made unsatisfiable and what was so before, against fresh reasoners on its two versions, conflicts, repairs and decisions that are refused with nothing written once a branch has moved on, the semantic conflict, undo of a merged commit with `revert` (equal to its inverse change applied by hand; a commit the branch does not contain is neither offered nor accepted) with every index equal to a fresh one, SHACL, Datalog and SPARQL agreeing, SPARQL variables of any name, bound or not, SPARQL updates, query parameters as exact as literals, answers that keep the type of a number, literals with one text that stay apart, texts that only begin like literals, in answers and in a watched query, the escapes of a literal as the engine writes them, a watched query and its end by an error, names that belong to a version, against its content, a failure of every engine call after a commit and in the middle of answers, comparisons and exports (nothing may stay behind), lossless exports, and their figures against the lines of the text and the documents read back, with reifiers of triples, IRIs and literals in every graph (run by `tests/wasm/smoke.mjs` and so by the CI job `wasm`) |
+| `tests/wasm/ontology_studio.mjs` | the application logic under Node.js with the real module: the pipeline, the candidates' scores as a set comparison, derivations, validation before and after the integration, what the aligner missed at several thresholds, repair, accepting and rejecting, a class and a property axiom on one pair, annotations of any kind and number, whether an edge holds them or triples do, confidences by the rules of their datatypes, what a curator's word replaces and what goes with an axiom (a model on the lines of the text, for 14 states of the annotations), thousands of annotations rejected in about the time of writing them, terms that go with their last triple and come with the first one, also in merges and undos (random histories against sets of triples), merges, resolutions (every pair of different states of a triple on two branches, in the default graph and a named one, and one with every engine call failing in turn), what a merge made unsatisfiable and what was so before, against fresh reasoners on its two versions, conflicts, repairs and decisions that are refused with nothing written once a branch has moved on or anything has been said about a correspondence since, the semantic conflict, undo of a merged commit with `revert` (equal to its inverse change applied by hand; a commit the branch does not contain is neither offered nor accepted) and of an undo, with every index equal to a fresh one, SHACL, Datalog and SPARQL agreeing, also on diagnoses that are a root or a chapter themselves, the examples about curators against the text, SPARQL variables of any name, bound or not, SPARQL updates, query parameters as exact as literals, answers that keep the type of a number, literals with one text that stay apart, texts that only begin like literals, in answers and in a watched query, the escapes of a literal as the engine writes them, a watched query and its end by an error, names that belong to a version, against its content, a failure of every engine call after a commit and in the middle of answers, comparisons and exports (nothing may stay behind), lossless exports and what a merge does to their digest, and their figures against the lines of the text and the documents read back, with reifiers of triples, IRIs and literals in every graph (run by `tests/wasm/smoke.mjs` and so by the CI job `wasm`) |
 | `tests/site/test_build_site.py` | the site build ships the page, its data and the engine it loads, with no external resource, and refuses a stale bundle |
-| `tests/site/ontology_studio_browser.mjs` | the built site in a headless Chromium-family browser: the pipeline, keyboard navigation of the tabs, the repair, the curators' scenario with its conflicts, also after a branch has moved on or without the repair, correspondences with annotations of any kind, two of them on one pair, SPARQL, the names of a resource before and after a commit renames it, the export with its figures and the type of its files, and the history through the page's own controls, what the page shows when an action fails or a part of it cannot be drawn, the focus after every control, and what was entered or chosen before, and every view on the width of a phone; no request leaves the local server, none fails, no script error; accessible names (before every deployment, or by hand with a browser installed) |
+| `tests/site/ontology_studio_browser.mjs` | the built site in a headless Chromium-family browser: the pipeline, keyboard navigation of the tabs, the repair, the curators' scenario with its conflicts, also after a branch has moved on or without the repair, and what a version says about a triple that it lacks, correspondences with annotations of any kind, two of them on one pair, those that the aligner missed, SPARQL, the names of a resource before and after a commit renames it, the export with its figures and the type of its files, the history with a difference that is cut and then shown as a whole, and an undo that is undone, through the page's own controls, what the page shows when an action fails or a part of it cannot be drawn, the focus after every control, and what was entered or chosen before, and every view on the width of a phone; no request leaves the local server, none fails, no script error; accessible names (before every deployment, or by hand with a browser installed) |
 
 ## Run it
 

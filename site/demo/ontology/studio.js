@@ -544,11 +544,11 @@ const inGraph = (graph, pattern) => (graph === null ? pattern : `GRAPH ${exactTe
 const ownReifiers = (where, graph = null) => {
   const about = (triple) => inGraph(graph, `?r <${REIFIES}> ${triple}`);
   const elsewhere = graph === null ? "GRAPH ?graph { ?r ?x ?y }" : `{ ?r ?x ?y } UNION { GRAPH ?graph { ?r ?x ?y } FILTER(?graph != ${exactText(graph, true)}) }`;
-  // The terms with a blank node in them are looked through once, and not for every reifier.
-  const mentions = ["<<( ?r ?y ?z )>>", "<<( ?z ?y ?r )>>"].map((term) => everyGraph(`?a ?b ${term}`));
+  // Both ends of every triple that is a term: they are looked through once, and not for every reifier.
+  const inTerms = `${everyGraph("?a ?b <<( ?m ?y ?n )>>")} VALUES ?end { 0 1 } BIND(IF(?end = 0, ?m, ?n) AS ?r)`;
   return `{ SELECT DISTINCT ?r { ${where} ${about(`<<( ${ANY} )>>`)}
     FILTER(isBlank(?r) && NOT EXISTS { ${about("?t")} FILTER(!sameTerm(?t, <<( ${ANY} )>>)) } && NOT EXISTS { ${elsewhere} } && NOT EXISTS { ${everyGraph("?a ?b ?r")} })
-    MINUS { ${mentions.join(" UNION ")} } } }`;
+    MINUS { ${inTerms} } } }`;
 };
 
 /** The operations of SPARQL that delete triples, as far as a version has them, with their own annotations. */
@@ -740,6 +740,7 @@ export class Studio {
     return recs.at(-1);
   }
 
+  /** Makes a new version (a child of `parent`) the head of its branch, or releases it if an index cannot follow. */
   adopt(summary, parent, extra) {
     return this.publish(this.prepare(summary, parent, extra));
   }
@@ -797,9 +798,9 @@ export class Studio {
   // ------------------------------------------------------------ the alignment
 
   /** The correspondences a `version` holds, a row for every axiom, with all values that the graph gives for
-   * its `confidence`, `matcher` and `provenance`, and how `sure` that makes it. The rows of the standing query say what the edge of an
-   * axiom holds: one annotation, of literals. An IRI, a second value, a second annotation or a reifier
-   * with a name are triples, which are read beside it. */
+   * its `confidence`, `matcher` and `provenance`, and how `sure` that makes it. The rows of the standing
+   * query say what the edge of an axiom holds: one annotation, of literals. An IRI, a second value, a second
+   * annotation or a reifier with a name are triples, which are read beside it. */
   alignmentOf(version) {
     const { snapshot, alignment } = this.record(version);
     const { columns, rows } = this.cg.call("index_read", { index: alignment.index });
@@ -817,10 +818,10 @@ export class Studio {
     return this.weigh([...held.values()]);
   }
 
-  /** Says of rows how `sure` their correspondences are: the highest number from 0 to 1 among the confidences, or null
-   * if there is none. Integers and doubles in canonical form are numbers already. What another literal is worth
-   * depends on its datatype, and the engine knows that: "0.01" is no xsd:integer, 0 is no xsd:positiveInteger,
-   * and a decimal just above 1 is not 1. */
+  /** Says of rows how `sure` their correspondences are: the highest number from 0 to 1 among the confidences, or
+   * null if there is none. Integers and doubles in canonical form are numbers already. What another literal is
+   * worth depends on its datatype, and the engine knows that: "0.01" is no xsd:integer, 0 is no
+   * xsd:positiveInteger, and a decimal just above 1 is not 1. */
   weigh(rows) {
     const term = (x) => (x?.["@type"] === undefined ? null : termOfBinding({ type: "literal", value: x["@value"], datatype: x["@type"] }));
     const terms = new Set(rows.flatMap((row) => row.confidence.map(term)).filter((id) => id !== null));
