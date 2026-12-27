@@ -997,7 +997,8 @@ impl LockFile {
 
 impl Drop for LockFile {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        // Left behind, it would keep out every writer until somebody deletes it by hand.
+        let _ = retrying(|| fs::remove_file(&self.0));
     }
 }
 
@@ -1930,7 +1931,7 @@ impl Repository {
                 written
             }
             None => {
-                match fs::remove_file(&path) {
+                match retrying(|| fs::remove_file(&path)) {
                     Ok(()) => {
                         #[cfg(test)]
                         tests::observe(tests::Event::Removed(path.clone()));
@@ -3304,6 +3305,40 @@ mod tests {
         }
         // Before and after each of the two directories is created, and before the lock file is.
         assert_eq!(steps.get(), 5);
+    }
+
+    /// On Windows, a program that reads a file can keep others from deleting it meanwhile.
+    #[cfg(windows)]
+    #[test]
+    fn locks_and_refs_are_deleted_although_somebody_reads_them() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        const FILE_SHARE_WRITE: u32 = 2;
+        let read_for_a_while = |path: &Path| {
+            let mut options = OpenOptions::new();
+            options.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
+            let file = options.read(true).open(path).unwrap();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(100));
+                drop(file);
+            });
+        };
+        let tmp = TempDir::new("read-meanwhile");
+        let repo = Repository::init(tmp.0.join("r")).unwrap();
+        let id = repo.store(&Graph::directed().commit("root")).unwrap();
+        let refs = repo.path().join("refs");
+        let lock = refs.join("main.lock");
+        let held = lock.clone();
+        let hook = move |at: &str| {
+            if at == "ref: locked" {
+                read_for_a_while(&held);
+            }
+        };
+        interleaved(hook, || repo.update_ref("main", Some(id), None)).unwrap();
+        assert!(!lock.exists());
+        read_for_a_while(&refs.join("main"));
+        repo.update_ref("main", None, Some(id)).unwrap();
+        assert_eq!(repo.refs().unwrap(), []);
     }
 
     /// The time of a ref file tells it from others where numbers do not.

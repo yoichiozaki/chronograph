@@ -811,6 +811,8 @@ Versioned knowledge graphs, live queries and exact optimization
   a ref that cannot exist beside one of the server's (`a/b` beside `a`) says so, as with a local
   repository, where it reported `HTTP 500`. Creating a nested ref no longer fails with a file-system
   error when another writer deletes the last other ref in one of its directories at that moment.
+  On Windows, a program that reads a lock file at the wrong moment (a virus scanner, say) no longer
+  makes it stay behind, which kept out every writer until somebody deleted it.
 
 ### Fixed
 
