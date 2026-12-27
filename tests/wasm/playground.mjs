@@ -384,6 +384,71 @@ check("every algorithm runs with the arguments that the page proposes, and its r
   }
   cg.release([...new Set(samples.map((s) => s.snapshot))]);
 });
+check("the selected nodes are the arguments, one node twice wherever the engine takes it", () => {
+  const edges = [["a", "b", 2], ["b", "c", 3], ["c", "a", 4], ["c", "d", 1], ["b", "b", 1]];
+  const samples = [graph(false, [..."abcd"], edges), graph(true, [..."abcd"], edges)];
+  /** Whether the engine runs it, an error that names what is wrong with the arguments, or neither (the graph is of the wrong kind). */
+  const answer = (rec, name, args) => {
+    try {
+      const result = cg.run(rec.snapshot, name, args);
+      if (result?.snapshot !== undefined) cg.release([result.snapshot]);
+      return true;
+    } catch (e) {
+      return /^(InvalidValueError|RequestError)$/.test(e.name) ? e.message : null;
+    }
+  };
+  const fill = (rec, name, selected, optional = true) => template(name, { ids: [..."abcd"], selected, snapshot: rec.snapshot, optional });
+  /** The arguments with "b" in the place of "d", as one node in every list or map of nodes. */
+  const doubled = (x, key) => {
+    if (x === "d") return "b";
+    if (Array.isArray(x)) return key === "pair" ? x.map((v) => doubled(v)) : x.some(Array.isArray) ? x.map((v) => doubled(v, "pair")) : [...new Set(x.map((v) => doubled(v)))];
+    if (x === null || typeof x !== "object") return x;
+    return Object.fromEntries(Object.entries(x).map(([k, v]) => [k === "d" ? "b" : k, doubled(v)]));
+  };
+  const refused = new Set();
+  for (const name of cg.version().algorithms) {
+    for (const rec of samples) {
+      const [two, one] = [fill(rec, name, ["b", "d"]), fill(rec, name, ["b", "b"])];
+      if (JSON.stringify(two) === JSON.stringify(fill(rec, name, ["b"])) && !JSON.stringify(two).includes('"d"')) continue; // it takes one node at most
+      const same = doubled(two);
+      const verdict = answer(rec, name, same);
+      if (verdict === true) assert.deepEqual(one, same, name);
+      else if (verdict && /must differ|no node cut between adjacent/.test(verdict)) {
+        refused.add(name);
+        assert.ok(!/must differ/.test(answer(rec, name, one)) && JSON.stringify(one).includes('"b"'), `${name} ${JSON.stringify(one)}`);
+      }
+    }
+  }
+  assert.deepEqual([...refused].sort(), ["edge_connectivity", "maximum_flow", "maximum_flow_value", "minimum_cut", "minimum_edge_cut", "minimum_node_cut", "multicommodity_flow", "node_connectivity"]);
+  // Every argument that names nodes gets the selected ones. Which there are says the engine, on a graph
+  // that the algorithm is made for: with all edges, without a cycle, a ring of arcs, or a line.
+  const [ends, first] = [["target", "sink", "t"], ["source", "root", "node", "n", "u", "s", "v", "start_with"]];
+  const every = [["a", "b", 1], ["a", "c", 1], ["a", "d", 1], ["b", "c", 1], ["b", "d", 1], ["c", "d", 1]];
+  samples.push(graph(false, [..."abcd"], every), graph(true, [..."abcd"], every), graph(true, [..."abcd"], [["a", "b", 1], ["b", "c", 1], ["c", "d", 1], ["d", "a", 1]]), graph(false, [..."abcd"], every.filter(([u, v]) => v.charCodeAt() - u.charCodeAt() === 1)));
+  const named = new Set();
+  for (const name of cg.version().algorithms) {
+    const rec = samples.find((sample) => answer(sample, name, fill(sample, name, ["b", "d"])) === true);
+    assert.ok(rec, `${name} runs on none of the samples`);
+    const filled = fill(rec, name, ["b", "d"]);
+    for (const [key, value] of [...first.map((k) => [k, "b"]), ...ends.map((k) => [k, "d"]), ...["nodes", "sources", "start", "centers", "terminals"].map((k) => [k, ["b", "d"]]), ["pairs", [["b", "d"]]]]) {
+      if (/unknown field/.test(answer(rec, name, { ...filled, [key]: value }))) continue;
+      // These have such a name, but are the kind of a degree and a point in time.
+      if (name === "average_neighbor_degree" || (key === "start" && /^earliest|temporal/.test(name))) continue;
+      assert.deepEqual(filled[key], key === "v" && "u" in filled ? "d" : value, `${name} ${key}`);
+      named.add(name);
+    }
+  }
+  assert.ok(named.size > 40, [...named].join());
+  // What is not selected is proposed only where it is needed.
+  const [{ snapshot }] = samples;
+  const propose = (name, selected, optional) => template(name, { ids: [..."abcd"], selected, snapshot, optional });
+  assert.deepEqual(propose("shortest_path", ["d"], true), { source: "d", target: "c" });
+  assert.deepEqual(propose("shortest_path", ["b"]), { source: "b", target: "d" });
+  assert.deepEqual([propose("subgraph", ["c"]), propose("subgraph", [])], [{ nodes: ["c"] }, { nodes: ["a", "d"] }]);
+  assert.deepEqual([propose("eccentricity", ["c"]), propose("eccentricity", ["c"], true), propose("eccentricity", [], true)], [{}, { v: "c" }, {}]);
+  assert.deepEqual([propose("steiner_tree", ["d", "a"]), propose("steiner_tree", ["b"])], [{ terminals: ["d", "a"] }, { terminals: ["b", "d", "c"] }]);
+  cg.release(samples.map((s) => s.snapshot));
+});
 check("a cycle is drawn with the edge that closes it, a path without one", () => {
   const ring = [["a", "b", 1], ["b", "c", 1], ["c", "a", 1]];
   const all = ['["a","b"]', '["b","c"]', '["c","a"]'];

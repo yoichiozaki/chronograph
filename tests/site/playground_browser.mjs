@@ -383,6 +383,36 @@ async function places({ evaluate, check, emulate, mouse }) {
   await emulate({});
 }
 
+/** "Use selection" asks about the nodes that are selected, and about no others without a word. */
+async function useSelection({ evaluate, check, key }) {
+  await evaluate(`act.open("loop.cgs", [..."abc"].map((id) => ({ op: "add_node", id })).concat([["a", "a"], ["a", "b"], ["b", "a"], ["b", "c"]].map(([u, v]) => ({ op: "add_edge", u, v, weight: 1 }))))`);
+  await evaluate(`act.use = (name) => { $("#algorithm").value = name; $("#algorithm").dispatchEvent(new Event("change", { bubbles: true })); const proposed = $("#algorithm-args").value; $("#fill-args").click(); const { value } = $("#algorithm-args"); $("#run-algorithm").click(); return [proposed, value, $("#algorithm-result").innerText, $("#algorithm-error").textContent, $("#status").textContent]; }`);
+  const focus = () => evaluate(`all("#canvas .node").find((n) => n.dataset.id === "a").focus()`);
+  await focus();
+  await key("Enter");
+  const lone = await evaluate(`act.use("shortest_path").slice(1, 4)`);
+  await focus();
+  await key("Enter", { shift: true });
+  const heading = await evaluate(`$("#inspector h3").textContent`);
+  const loop = await evaluate(`act.use("shortest_path").slice(1, 4)`);
+  check("a loop is selected as both ends of a path, one node as its start", heading === "Edge a → a" && same(lone, ['{"source": "a", "target": "c"}', '["a", "b", "c"]', ""]) && same(loop, ['{"source": "a", "target": "a"}', '["a"]', ""]), JSON.stringify([heading, lone, loop]));
+  const flow = await evaluate(`act.use("maximum_flow_value")`);
+  check("where two different nodes are needed the page says that it proposes one", same(flow.slice(1), ['{"source": "a", "sink": "c"}', "1", "", "maximum_flow_value needs two different nodes, so the page proposes the second one."]), JSON.stringify(flow));
+  const pick = (a, b) => evaluate(`(() => { $("#inspect-node").value = ${JSON.stringify(a)}; $("#inspect-second").value = ${JSON.stringify(b)}; $("#inspect-node").dispatchEvent(new Event("change")); })()`);
+  await pick("b", "a");
+  const cut = await evaluate(`act.use("minimum_edge_cut").slice(0, 3)`);
+  check("arguments that can be left out are filled in as well when the user asks for it", same(cut, ["{}", '{"s": "b", "t": "a"}', '[["b", "a"]]']), JSON.stringify(cut));
+  // The selection stays when a version is viewed that lacks one of its nodes.
+  await evaluate(`act.submit("#form-node", "add", { node: "new", attrs: "" }); act.commit()`);
+  await pick("new", "a");
+  await evaluate(`all("#graph-log .commit").at(-1).dispatchEvent(new MouseEvent("click"))`);
+  const [proposed, taken, , missing] = await evaluate(`act.use("shortest_path")`);
+  check("a selected node that the version lacks is not replaced by another", same([proposed, taken, missing], ['{"source": "a", "target": "c"}', '{"source": "new", "target": "a"}', 'NodeNotFoundError: node "new" not found']), JSON.stringify([proposed, taken, missing]));
+  await evaluate(`$("#clear-highlight").click()`);
+  const none = await evaluate(`act.use("shortest_path")`);
+  check("without a selection the page says whose arguments they are", none[1] === '{"source": "a", "target": "c"}' && none[4] === "No node is selected, so the arguments are what the page proposes.", JSON.stringify(none));
+}
+
 await browserChecks(page, async (t) => {
   const { evaluate, until, check } = t;
   const engine = await load(readFileSync(join(site, "playground", "chronograph.wasm")));
@@ -840,6 +870,9 @@ await browserChecks(page, async (t) => {
   check("a search against the arcs marks the arcs that it follows", same([against.edges, against.links], ['["b","a"] ["c","b"]', ""]), JSON.stringify(against));
   const likely = await evaluate(`(() => { act.sample("rail"); $("#algorithm").value = "jaccard_coefficient"; $("#algorithm-args").value = "{}"; $("#run-algorithm").click(); return [all("#canvas .link").length, all("#canvas .link text").every((e) => Number(e.textContent) > 0), all("#canvas .edge.marked").length, all("#legend > span").map((e) => e.textContent)]; })()`);
   check("of the scores for pairs without an edge the best are drawn", same(likely, [10, true, 0, ["jaccard_coefficient: the best 10 of 299 pairs", "no edge of the graph"]]), JSON.stringify(likely));
+
+  // --- The selected nodes as arguments.
+  await useSelection(t);
 
   // --- Flows: complete arguments, and marks for what every commodity uses.
   const flow = (args) => evaluate(`(() => {

@@ -1,7 +1,7 @@
 // Chronograph Playground: a versioned-graph editor running the real engine (WebAssembly).
 // Everything here talks to the engine through chronograph.js; see docs/wasm.md for the protocol.
 
-import { emptyMarks, FEATURED, nodeValues, pathEdges, template, visualize } from "./algorithms.js";
+import { emptyMarks, FEATURED, needsAnother, nodeValues, pathEdges, template, visualize } from "./algorithms.js";
 import { ChronographError, load } from "./chronograph.js";
 import { ARROW, edgeShape, freeAngle, freePlace, loopShape } from "./drawing.js";
 import { changeOf, describeEdit, freeKey, noEdge, replay } from "./staging.js";
@@ -1436,13 +1436,17 @@ function runQuery() {
 
 // ---------------------------------------------------------------- algorithms
 
-/** Fills in the arguments that the page proposes for the chosen algorithm: from the selected nodes,
- * as far as the viewed version has them. */
-function proposeArguments() {
+/** Fills in the arguments that the page proposes for the chosen algorithm. They name the selected nodes,
+ * unless the viewed version lacks one of them. "Use selection" (`asked`) takes those nodes in any case,
+ * and also for arguments that can be left out: the engine says what it cannot find. */
+function proposeArguments(asked) {
   const rec = viewed();
+  const name = $("algorithm").value;
   const ids = content(rec).nodes.map((n) => n.id);
-  const selected = S.selected.filter((id) => ids.includes(id));
-  $("algorithm-args").value = formatValue(template($("algorithm").value, { ids, selected, snapshot: rec.snapshot }));
+  const selected = asked || S.selected.every((id) => ids.includes(id)) ? S.selected : [];
+  $("algorithm-args").value = formatValue(template(name, { ids, selected, snapshot: rec.snapshot, optional: asked }));
+  if (needsAnother(name, selected)) setStatus(`${name} needs two different nodes, so the page proposes the second one.`);
+  else if (asked && selected.length === 0) setStatus("No node is selected, so the arguments are what the page proposes.");
 }
 
 function runAlgorithm() {
@@ -1824,8 +1828,8 @@ function setup(version) {
     h("optgroup", { label: "Featured" }, FEATURED.filter((a) => version.algorithms.includes(a)).map((a) => h("option", { value: a }, a))),
     h("optgroup", { label: `All ${version.algorithms.length} algorithms` }, rest.map((a) => h("option", { value: a }, a))),
   );
-  algorithms.addEventListener("change", proposeArguments);
-  $("fill-args").addEventListener("click", proposeArguments);
+  algorithms.addEventListener("change", () => proposeArguments(false));
+  $("fill-args").addEventListener("click", () => proposeArguments(true));
   $("run-algorithm").addEventListener("click", runAlgorithm);
   $("index-kind").addEventListener("change", showIndexFields);
   showIndexFields(); // a browser may restore the choice when the page is loaded again
@@ -1849,7 +1853,7 @@ async function main() {
     engine.classList.add("ready");
     setup(version);
     loadSample("rail");
-    proposeArguments();
+    proposeArguments(false);
     window.chronograph = cg; // for exploration from the developer console
   } catch (e) {
     engine.textContent = `engine failed to load: ${e.message}`;

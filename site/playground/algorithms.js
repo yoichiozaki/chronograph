@@ -35,11 +35,23 @@ export function emptyMarks(version = null) {
   };
 }
 
-/** Arguments for the algorithm `name` on a graph with the nodes `ids`: complete, with the
- * `selected` nodes where it takes nodes, otherwise the first and the last one. */
-export function template(name, { ids, selected = [], snapshot }) {
+/** Algorithms that refuse the same node as both ends. All others have an answer for it, such as the path
+ * of one node. */
+const TWO_NODES = new Set(["maximum_flow", "maximum_flow_value", "minimum_cut", "multicommodity_flow", "edge_connectivity", "node_connectivity", "minimum_edge_cut", "minimum_node_cut"]);
+
+/** Whether the algorithm cannot take the selected nodes as its ends, because they are one node. */
+export const needsAnother = (name, selected) => TWO_NODES.has(name) && selected.length > 1 && selected[0] === selected[1];
+
+/** Arguments for the algorithm `name` on a graph with the nodes `ids`: all that it needs, and with
+ * `optional` also those that only name nodes to begin with, to go between or to look at. They hold the
+ * `selected` nodes and no other: one node twice as both ends, and as many as there are where it takes
+ * any number. For what is not selected the page proposes the first and the last node. */
+export function template(name, { ids, selected = [], snapshot, optional = false }) {
   const a = selected[0] ?? ids[0] ?? "a";
-  const b = [...selected, ...ids.slice().reverse()].find((id) => id !== a) ?? "b";
+  const other = ids.slice().reverse().find((id) => id !== a) ?? "b";
+  const b = selected.length < 2 || needsAnother(name, selected) ? other : selected[1];
+  const nodes = selected.length ? [...new Set(selected)] : [a];
+  const chosen = optional && selected.length > 0;
   switch (name) {
     case "shortest_path": case "shortest_path_length": case "all_shortest_paths": case "bidirectional_dijkstra": case "has_path":
     case "dijkstra_path": case "dijkstra_path_length": case "bellman_ford_path":
@@ -49,24 +61,36 @@ export function template(name, { ids, selected = [], snapshot }) {
     case "bfs": case "dfs": case "bfs_edges": return { source: a };
     case "descendants": case "ancestors": return { node: a };
     case "dominator_tree": return { root: a };
-    case "bfs_layers": return { sources: [a] };
+    case "bfs_layers": return { sources: nodes };
     case "maximum_flow": case "maximum_flow_value": case "minimum_cut": return { source: a, sink: b };
     case "multicommodity_flow": return { commodities: [[a, b]] };
-    case "voronoi_cells": return { centers: [a, b] };
-    case "steiner_tree": return { terminals: [...new Set([a, b, ids[Math.floor(ids.length / 2)] ?? a])] };
+    case "voronoi_cells": return { centers: selected.length > 1 ? nodes : [a, b] };
+    case "steiner_tree": return { terminals: selected.length > 1 ? nodes : [...new Set([a, b, ids[Math.floor(ids.length / 2)] ?? a])] };
     case "common_neighbors": return { u: a, v: b };
     case "k_clique_communities": case "k_truss": return { k: 3 };
     case "modularity": return { communities: [ids] };
-    case "random_walks": return { walk_length: 6, seed: 1 };
+    case "random_walks": return { walk_length: 6, seed: 1, ...(chosen ? { start: nodes } : {}) };
     case "is_isomorphic": return { other: snapshot };
     case "earliest_arrival_times": return { source: a, start: 0 };
     case "earliest_arrival_path": return { source: a, target: b, start: 0 };
     case "shortest_temporal_distances": return { source: a };
-    case "subgraph": return { nodes: [...new Set([a, b])] };
+    case "subgraph": return { nodes: selected.length ? nodes : [...new Set([a, b])] };
     case "ego_graph": return { n: a, radius: 1 };
-    case "personalized_pagerank": return { personalization: { [a]: 1 } };
+    case "personalized_pagerank": return { personalization: Object.fromEntries(nodes.map((id) => [id, 1])) };
+    case "number_of_spanning_trees": return { root: a };
     case "spring_layout": return { seed: 1 };
     case "leiden_communities": return { metric: "modularity" };
+    case "edge_connectivity": case "node_connectivity": case "minimum_edge_cut": case "minimum_node_cut":
+      return chosen ? { s: a, t: b } : {};
+    case "jaccard_coefficient": case "adamic_adar_index": case "resource_allocation_index": case "preferential_attachment":
+      return chosen ? { pairs: [[a, b]] } : {};
+    case "dfs_preorder_nodes": case "find_cycle": case "eulerian_circuit": case "eulerian_path": case "greedy_tsp":
+      return chosen ? { source: a } : {};
+    case "cycle_basis": return chosen ? { root: a } : {};
+    case "eccentricity": return chosen ? { v: a } : {};
+    case "dominating_set": return chosen ? { start_with: a } : {};
+    case "maximal_independent_set": case "constraint": case "traveling_salesman_problem":
+      return chosen ? { nodes } : {};
     default: return {};
   }
 }
