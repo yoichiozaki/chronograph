@@ -2089,6 +2089,34 @@ fn commits_to_other_graphs_change_nothing() {
 }
 
 #[test]
+fn a_new_literal_is_not_compared_with_every_node() {
+    let node = |i: usize| id(&format!(":i{i}"));
+    let mut g = Graph::new_multi(true);
+    for i in 0..500 {
+        put(&mut g, &node(i), RDF_TYPE, &id(":C"));
+        put(
+            &mut g,
+            &node(i),
+            &id(":age"),
+            &id(&format!("\"{}\"^^xsd:integer", i % 90)),
+        );
+    }
+    let r = Reasoner::build_with(
+        &g.commit("ages"),
+        Profile::OwlRl,
+        DatalogOptions::new().with_policy(UpdatePolicy::Dynamic),
+    )
+    .unwrap();
+    put(&mut g, &node(0), &id(":age"), &id("\"100\"^^xsd:integer"));
+    let older = g.commit("another age");
+    let r = r.at(&older).unwrap();
+    assert_eq!(r.stats().mode, UpdateMode::Incremental, "{:?}", r.stats());
+    assert!(r.stats().work < 200, "{:?}", r.stats());
+    let entailed = r.triples();
+    assert_eq!(entailed, reason(&older, Profile::OwlRl).triples());
+}
+
+#[test]
 fn an_ontology_may_double_in_an_update_but_not_fall_apart() {
     // A binary tree of classes, every one with a member.
     let grow = |g: &mut Graph, classes: std::ops::Range<usize>| {

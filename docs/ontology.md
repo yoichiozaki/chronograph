@@ -336,6 +336,7 @@ of other relations show how list and class-level rules got there:
 | `pairhead`, `lafter`, `chainhead`, `chain`, `inthead`, `inall`, `keymatch` | lists | how pairwise rules, property chains, intersections and keys walk their lists |
 | `literal`, `illtyped` | `(x, v)`, `(x, d)` | the literal `x` has the data value of the literal `v` (its canonical form in the primitive datatype); the lexical form of `x` is none of its datatype `d` |
 | `datatype`, `typed` | `(d,)` | a datatype whose value space is known; one for which the closure holds the types of literals |
+| `denotes` | `(y, v)` | the node `y`, which is no literal, is the same as one with the data value `v` |
 | `class` | `(c,)` | a named class |
 | `ptype`, `pval`, `pall` | `(c, d)`, `(c, p, y)`, `(c, l)` | the fresh instance of `c` is a member of `d`, has the value `y` for `p`, is a member of every class from list cell `l` on |
 | `unsat` | `(c,)` | `c` is unsatisfiable |
