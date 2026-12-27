@@ -116,6 +116,16 @@ pub(crate) fn live_nodes_fit(live: usize, more: usize) -> bool {
     live.checked_add(more).is_some_and(|n| n <= MAX_LIVE_NODES)
 }
 
+/// The items of a batch, which the caller may compute one by one.
+fn collected<T>(items: impl IntoIterator<Item = T>) -> Vec<T> {
+    let items = items.into_iter();
+    if !cancel::watched() {
+        return items.collect();
+    }
+    let ticker = Ticker::new();
+    items.inspect(|_| ticker.tick()).collect()
+}
+
 /// Per-node storage. `inc` is unused (always empty) for undirected graphs. A vacant slot of the
 /// node trie holds the marker of [`Bucket::vacant`] in `out`: the buckets leave no spare value
 /// for an `Option` tag, which would add 8 bytes to every slot.
@@ -1141,7 +1151,7 @@ impl Graph {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
-        let owned: Vec<S> = ids.into_iter().collect();
+        let owned: Vec<S> = collected(ids);
         // Every ID is converted once, before the symbol table is locked (a conversion may read
         // snapshots of this lineage), and that one result is validated and interned.
         let ticker = Ticker::new();
@@ -1218,7 +1228,7 @@ impl Graph {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
-        let owned: Vec<S> = ids.into_iter().collect();
+        let owned: Vec<S> = collected(ids);
         let ids: Vec<&str> = owned.iter().map(AsRef::as_ref).collect();
         let known = self.lineage.symbols.lookup_many(&ids);
         let mut handles = Vec::with_capacity(ids.len());
@@ -1298,7 +1308,7 @@ impl Graph {
         S: AsRef<str>,
     {
         self.require_simple()?;
-        let owned: Vec<(S, S)> = edges.into_iter().collect();
+        let owned: Vec<(S, S)> = collected(edges);
         let edges: Vec<(&str, &str)> = owned
             .iter()
             .map(|(u, v)| (u.as_ref(), v.as_ref()))
@@ -1328,7 +1338,7 @@ impl Graph {
         S: AsRef<str>,
     {
         self.require_simple()?;
-        let owned: Vec<(S, S, u64)> = edges.into_iter().collect();
+        let owned: Vec<(S, S, u64)> = collected(edges);
         let edges: Vec<(&str, &str)> = owned
             .iter()
             .map(|(u, v, _)| (u.as_ref(), v.as_ref()))
@@ -1430,7 +1440,7 @@ impl Graph {
         S: AsRef<str>,
     {
         self.require_simple()?;
-        let owned: Vec<(S, S, u64)> = edges.into_iter().collect();
+        let owned: Vec<(S, S, u64)> = collected(edges);
         let ticker = Ticker::new();
         // Endpoints are converted once, before the symbol table is locked.
         let edges: Vec<(&str, &str, u64)> = owned
@@ -1752,7 +1762,7 @@ impl Graph {
         S: AsRef<str>,
         K: AsRef<str>,
     {
-        let items: Vec<(S, K, Value)> = items.into_iter().collect();
+        let items: Vec<(S, K, Value)> = collected(items);
         self.edit(|g| g.put_node_attrs(&items))
     }
 
@@ -1813,7 +1823,7 @@ impl Graph {
         S: AsRef<str>,
         K: AsRef<str>,
     {
-        let items: Vec<(S, K)> = items.into_iter().collect();
+        let items: Vec<(S, K)> = collected(items);
         self.edit(|g| g.drop_attrs_of_nodes(&items))
     }
 
@@ -1884,7 +1894,7 @@ impl Graph {
         K: AsRef<str>,
     {
         self.require_simple()?;
-        let items: Vec<(S, S, K, Value)> = items.into_iter().collect();
+        let items: Vec<(S, S, K, Value)> = collected(items);
         self.edit(|g| g.put_edge_attrs(&items))
     }
 
@@ -1964,7 +1974,7 @@ impl Graph {
         K: AsRef<str>,
     {
         self.require_simple()?;
-        let items: Vec<(S, S, K)> = items.into_iter().collect();
+        let items: Vec<(S, S, K)> = collected(items);
         self.edit(|g| g.drop_attrs_of_edges(&items))
     }
 
