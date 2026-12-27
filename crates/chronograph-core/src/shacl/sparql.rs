@@ -536,20 +536,19 @@ fn bound_message(value: &Arc<str>) -> Result<Option<Arc<str>>> {
 }
 
 impl Eval<'_, '_> {
-    /// The results of a query for `focus`, whose value nodes are `values`; with `first`, at least
-    /// one if there are any. After an error, which [`Eval::error`] keeps, there are none.
+    /// The results of a query for `focus`, whose value nodes are `values`. After an error, which
+    /// [`Eval::error`] keeps, there are none.
     pub(crate) fn query(
         &mut self,
         c: &SparqlConstraint,
         shape: &Shape,
         focus: &Arc<str>,
         values: &[Arc<str>],
-        first: bool,
     ) -> Vec<ValidationResult> {
         if self.error.is_some() {
             return Vec::new();
         }
-        let results = self.try_query(c, shape, focus, values, first);
+        let results = self.try_query(c, shape, focus, values);
         results.unwrap_or_else(|e| {
             self.error = Some(e);
             Vec::new()
@@ -562,7 +561,6 @@ impl Eval<'_, '_> {
         shape: &Shape,
         focus: &Arc<str>,
         values: &[Arc<str>],
-        first: bool,
     ) -> Result<Vec<ValidationResult>> {
         let runner = match &mut self.runner {
             Some(r) => r,
@@ -594,9 +592,6 @@ impl Eval<'_, '_> {
                         marked: None,
                     };
                     out.push(result(c, shape, focus, &solution)?);
-                    if first {
-                        break;
-                    }
                 }
             }
         } else if let Answer::Solutions(names, mut rows) = runner.run(&c.query, &given)? {

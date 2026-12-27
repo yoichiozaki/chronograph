@@ -2415,6 +2415,13 @@ order.
       as `xsd:dateTime` and as `xsd:dateTimeStamp` is one, also inside a triple term. The plan still
       chose between these two (#560), so in the queries of shapes the node IDs decide in the end, for
       `MIN` and `MAX` as well. Rejected: doing so in all queries, whose `ORDER BY` promises to be stable.
+    - **A failure is no violation (#556).** A check for `sh:not` or `sh:node` ended with the first result,
+      and which one that is followed from the labels of blank nodes. So the same shapes passed a node or
+      signalled the `?failure` of a query. Any query can fail, by its `?failure` or by an edge that is no
+      triple, and which shapes lead to one is known when they are compiled. Checks of these shapes run to
+      the end. The others still end with the first result, and constraints come in the order of the stable
+      labels of decision 64, so that labels decide about nothing, not even which edges are read. Rejected:
+      running every check to the end (the alternatives of `sh:or` and `sh:xone` fail most of the time).
     - **Mistakes are found when the shapes are compiled.** All that the Recommendation forbids in a query
       is an error then, with the name of the shape, used or not, and so is a parameter whose value its
       declaration does not allow. pyshacl looks for most of it with regular expressions, when a constraint

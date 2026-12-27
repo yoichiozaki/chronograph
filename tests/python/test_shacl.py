@@ -435,6 +435,19 @@ class ShaclApiTests(unittest.TestCase):
             cg.InvalidValueError, "the validation failed: for the focus node http://example.org/a"
         ):
             v.at(g.commit())
+        # A nested shape has failed already when the query signals its failure, or not yet: the names of
+        # the constraints do not matter.
+        for name in ("a", "z"):
+            nested = shacl.Shapes(
+                PREFIXES
+                + f"""ex:Gate sh:targetNode ex:a ; sh:not ex:Inner . ex:Inner sh:sparql _:{name} , _:fail .
+                _:{name} sh:select "SELECT $this WHERE {{}}" .
+                _:fail sh:select "SELECT $this ?failure {{ $this <{EX}bad> ?failure }}" ."""
+            )
+            v = shacl.validator(rdf.parse(f"<{EX}a> <{EX}bad> false .", "turtle"), nested, policy="dynamic")
+            self.assertTrue(v.conforms)
+            with self.assertRaisesRegex(cg.InvalidValueError, "the query of _:fail .* has true as its"):
+                shacl.validator(rdf.parse(f"<{EX}a> <{EX}bad> true .", "turtle"), nested)
         for select, why in (
             ("SELECT $this { $this ex:p }", "is not valid"),
             ("SELECT $this { $this foo:p ?o }", "foo"),

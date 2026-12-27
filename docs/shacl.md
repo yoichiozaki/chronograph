@@ -230,13 +230,16 @@ assert checked.mode == "incremental" and checked.stats["affected_focus_nodes"] =
   shape), `?path` the path if it is an IRI, and `?message` the message. Otherwise the messages are those
   of the constraint or the validator, else those of the component, else those of the shape. In all of
   them `{?name}` and `{$name}` stand for the values of the solution and of the parameters. `?failure`
-  with the value true is no result but an error of the validation, `InvalidValueError`.
+  with the value true is no result but an error of the validation, `InvalidValueError`, also in a shape
+  that is only checked for another one (`sh:not`, `sh:or`, `sh:node`, ...). Such a check ends with the
+  first violation unless there are queries: then all of them run.
 - **Components.** If a component has one parameter, each value that a shape gives it is a constraint.
   With several parameters a shape has at most one value for each, and all together are one constraint.
   The declaration of a parameter is a property shape, whose constraints (`sh:nodeKind` above) hold for
   these values. `sh:nodeValidator` and `sh:propertyValidator` have `SELECT` queries for one kind of
   shape, and `sh:validator` has an `ASK` query for the kind without one. If there are several
-  validators for a kind, the first one by node ID counts; without any the constraint is ignored, as the
+  validators for a kind, the first one by node ID counts (blank nodes come in an order that depends on
+  what they say and not on their labels); without any the constraint is ignored, as the
   Recommendation says. A shape needs something that makes it one ([above](#shapes-graphs)); a parameter
   of a component does not.
 - **Results depend on the data alone.** `NOW`, `RAND`, `UUID`, `STRUUID` and `BNODE` are errors. Where
@@ -362,7 +365,8 @@ Validators read the snapshot's persistent adjacency directly, so no version need
 own. Validating a snapshot that is not a directed multigraph raises `GraphKindError`, and a parallel
 edge that the shapes read and that is [no triple](rdf.md#the-mapping) raises `InvalidValueError`: one with
 the predicate of a path or of a target at a node that leads to a result, or any edge from a node with a
-closed shape. `at` fails on the versions on which a new validation fails.
+closed shape. (What a check for another shape does not read, because it has found a violation, is no
+error.) `at` fails on the versions on which a new validation fails.
 
 Results are `ValidationResult` named tuples whose terms are node IDs (an IRI, `_:label`, or a
 literal in canonical N-Triples, see [terms](rdf.md#terms-and-values)):

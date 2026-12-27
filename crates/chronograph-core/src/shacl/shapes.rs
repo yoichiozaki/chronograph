@@ -9,11 +9,15 @@ use super::eval::Eval;
 use super::path::{self, Automaton, Path, Step, read_list};
 use super::sparql::{self, Component, SparqlConstraint};
 use super::vocab::*;
+use crate::cancel;
 use crate::error::{Error, Result};
 use crate::graph::{Graph, Snapshot};
 use crate::rdf::blank::{Labels, Shared, add_labels};
+use crate::rdf::dataset::{quad_has_blank, stable_labels};
 use crate::rdf::xsd;
-use crate::rdf::{Graphs, RDF_DIR_LANG_STRING, RDF_LANG_STRING, RDF_TYPE, TermRef};
+use crate::rdf::{
+    Graphs, Iri, Quad, RDF_DIR_LANG_STRING, RDF_LANG_STRING, RDF_TYPE, Term, TermRef,
+};
 use crate::regex::Regex;
 use crate::sparql::prebound;
 
@@ -21,12 +25,15 @@ use crate::sparql::prebound;
 /// object, `(subject, object)` by predicate.
 type Pairs = HashMap<Arc<str>, Vec<(Arc<str>, Arc<str>)>>;
 
-/// The triples of the shapes graph, indexed both ways.
+/// The triples of the shapes graph, indexed both ways. Terms come in the order of their node IDs, and the
+/// blank nodes of shapes in the order of `stable`, so that no order depends on how they are called.
 #[derive(Default)]
 pub(crate) struct Triples {
     out: Pairs,
     inc: Pairs,
     by_predicate: Pairs,
+    /// Labels for the blank nodes of shapes that follow from what the graph says about them.
+    stable: HashMap<Arc<str>, Arc<str>>,
 }
 
 impl Triples {
@@ -43,16 +50,66 @@ impl Triples {
                 .push((p.clone(), s.clone()));
             t.by_predicate.entry(p).or_default().push((s, o));
         }
-        for v in t
-            .out
-            .values_mut()
-            .chain(t.inc.values_mut())
-            .chain(t.by_predicate.values_mut())
-        {
+        for v in t.lists() {
             v.sort();
             v.dedup();
         }
+        let stable = t.stable_labels();
+        if !stable.is_empty() {
+            for v in t.lists() {
+                v.sort_by(|(a, b), (c, d)| {
+                    place(a, &stable)
+                        .cmp(&place(c, &stable))
+                        .then_with(|| place(b, &stable).cmp(&place(d, &stable)))
+                });
+            }
+            t.stable = stable;
+        }
         t
+    }
+
+    fn lists(&mut self) -> impl Iterator<Item = &mut Vec<(Arc<str>, Arc<str>)>> {
+        let both = self.out.values_mut().chain(self.inc.values_mut());
+        both.chain(self.by_predicate.values_mut())
+    }
+
+    /// Stable labels for the blank nodes that the shapes lead to (those of other data can be many), as
+    /// [`stable_labels`] gives them to a document. None if they are too much alike to be told apart in a
+    /// reasonable time.
+    fn stable_labels(&self) -> HashMap<Arc<str>, Arc<str>> {
+        let of_shapes =
+            |triples: &&Vec<(Arc<str>, _)>| triples.iter().any(|(p, _)| p.starts_with(super::SH));
+        let described = self.out.iter().filter(|(_, triples)| of_shapes(triples));
+        let mut queue: Vec<&Arc<str>> = described.map(|(s, _)| s).collect();
+        let mut seen: HashSet<&Arc<str>> = HashSet::new();
+        let mut quads: Vec<Quad> = Vec::new();
+        while let Some(s) = queue.pop() {
+            if !seen.insert(s) {
+                continue;
+            }
+            for (p, o) in self.triples_of(s) {
+                cancel::poll();
+                if o.starts_with("_:") {
+                    queue.push(o);
+                }
+                let terms = (Term::from_node_id(s), Iri::new(p), Term::from_node_id(o));
+                if let (Ok(s), Ok(p), Ok(o)) = terms
+                    && let Ok(quad) = Quad::new(s, p, o, None)
+                    && quad_has_blank(&quad)
+                {
+                    quads.push(quad);
+                }
+            }
+        }
+        cancel::sort(&mut quads);
+        stable_labels(&quads.iter().collect::<Vec<_>>(), None).unwrap_or_default()
+    }
+
+    /// These terms in order.
+    fn sorted(&self, terms: BTreeSet<Arc<str>>) -> Vec<Arc<str>> {
+        let mut out: Vec<Arc<str>> = terms.into_iter().collect();
+        out.sort_by(|a, b| place(a, &self.stable).cmp(&place(b, &self.stable)));
+        out
     }
 
     /// The triples with subject `s` as `(predicate, object)`, sorted.
@@ -114,6 +171,17 @@ impl Triples {
             .iter()
             .flat_map(|c| self.subjects(RDF_TYPE, c))
             .collect()
+    }
+}
+
+/// Where a term is in the order of [`Triples`].
+fn place<'a>(
+    id: &'a str,
+    stable: &'a HashMap<Arc<str>, Arc<str>>,
+) -> (&'a str, Option<&'a Arc<str>>, &'a str) {
+    match id.strip_prefix("_:") {
+        Some(label) => ("_:", stable.get(label), label),
+        None => (id, None, ""),
     }
 }
 
@@ -199,6 +267,24 @@ pub(crate) enum Constraint {
     Sparql(Arc<SparqlConstraint>),
 }
 
+impl Constraint {
+    /// The shapes that it refers to.
+    fn references(&self) -> impl Iterator<Item = ShapeId> + '_ {
+        let (one, more): (_, &[ShapeId]) = match self {
+            Constraint::Not(t) | Constraint::Node(t) | Constraint::Property(t) => (Some(*t), &[]),
+            Constraint::And(ts) | Constraint::Or(ts) | Constraint::Xone(ts) => (None, ts),
+            Constraint::QualifiedMin {
+                shape, siblings, ..
+            }
+            | Constraint::QualifiedMax {
+                shape, siblings, ..
+            } => (Some(*shape), siblings),
+            _ => (None, &[]),
+        };
+        one.into_iter().chain(more.iter().copied())
+    }
+}
+
 /// A compiled shape.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Shape {
@@ -218,6 +304,9 @@ pub(crate) struct Shape {
     pub(crate) value: u32,
     /// The cycle of shapes that refer to each other and to themselves, if it is on one.
     pub(crate) cycle: Option<u32>,
+    /// Whether a query checks it or a shape that it leads to. Any query can fail, by its `?failure` or
+    /// by what it reads.
+    pub(crate) can_fail: bool,
 }
 
 /// What evaluating a shape reads at a node in a state of the access automaton, besides the
@@ -581,6 +670,23 @@ fn way(
     Ok(out)
 }
 
+/// Finds the shapes with [`Shape::can_fail`]. As they are [`in_order`], those of a cycle, which lead to
+/// each other, come one after the other.
+fn find_failures(shapes: &mut [Shape]) {
+    let mut start = 0;
+    while let Some(first) = shapes.get(start) {
+        let cycle = |s: &&Shape| first.cycle.is_some() && s.cycle == first.cycle;
+        let end = start + shapes[start..].iter().take_while(cycle).count().max(1);
+        let mut constraints = shapes[start..end].iter().flat_map(|s| &s.constraints);
+        let any = constraints.any(|c| {
+            matches!(c, Constraint::Sparql(_))
+                || c.references().any(|t| shapes[t as usize].can_fail)
+        });
+        shapes[start..end].iter_mut().for_each(|s| s.can_fail = any);
+        start = end;
+    }
+}
+
 struct Compiler<'g> {
     g: &'g Triples,
     kinds: &'g Kinds,
@@ -628,6 +734,9 @@ impl<'g> Compiler<'g> {
         for shape in nodes {
             let shape = c.compile(shape)?;
             c.shapes.push(shape);
+        }
+        if !checking {
+            find_failures(&mut c.shapes);
         }
         Ok(c)
     }
@@ -746,6 +855,7 @@ impl<'g> Compiler<'g> {
             start,
             value,
             cycle: *cycle,
+            can_fail: false,
         };
         // Every node conforms to a deactivated shape, but its parameters are checked.
         if !deactivated || self.checking {
@@ -980,7 +1090,7 @@ impl<'g> Compiler<'g> {
             return Ok(());
         };
         let mut sibling_ids = Vec::new();
-        for s in &siblings(self.g, node) {
+        for s in &self.g.sorted(siblings(self.g, node)) {
             sibling_ids.push(self.refer(node, QUALIFIED_VALUE_SHAPE, s, value)?);
         }
         let shape = self.refer(node, QUALIFIED_VALUE_SHAPE, &shape, value)?;

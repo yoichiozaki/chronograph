@@ -384,8 +384,9 @@ impl<'c, 'd> Eval<'c, 'd> {
         }
     }
 
-    /// Validates `focus` against shape `s`, appending results to `out`; with `first`, stops at
-    /// the first result. Returns whether there was a result.
+    /// Validates `focus` against shape `s`, appending results to `out`. Returns whether there was a
+    /// result. With `first` nobody needs the others, so it stops at the first one, unless a query can
+    /// still signal a failure: that is an error whatever the results are.
     ///
     /// Shapes nest, and so do these calls. What does not lead to other shapes is done elsewhere
     /// ([`Eval::check`], [`fail`]), so that a level takes little of the stack.
@@ -404,6 +405,8 @@ impl<'c, 'd> Eval<'c, 'd> {
         let values = self.value_nodes(shape, focus);
         crate::cancel::poll_by(1 + values.len() * shape.constraints.len());
         let start = out.len();
+        let stop = first && !shape.can_fail;
+        let mut failed = false;
         for constraint in &shape.constraints {
             match constraint {
                 Constraint::Property(t) => {
@@ -413,12 +416,12 @@ impl<'c, 'd> Eval<'c, 'd> {
                             self.pending.push((*t, v.clone()));
                             continue;
                         }
-                        let failed = if recursive {
+                        failed |= if recursive {
                             !self.conforms(*t, v)
                         } else {
                             self.run(*t, v, out, first)
                         };
-                        if failed && first {
+                        if failed && stop {
                             return true;
                         }
                     }
@@ -431,7 +434,7 @@ impl<'c, 'd> Eval<'c, 'd> {
                     for v in &values {
                         if let Some(component) = self.fails(constraint, v) {
                             fail(shape, focus, Some(v), component, out);
-                            if first {
+                            if stop {
                                 return true;
                             }
                         }
@@ -449,9 +452,14 @@ impl<'c, 'd> Eval<'c, 'd> {
                 } => {
                     let mut n = 0u64;
                     for v in &values {
-                        if self.conforms(*t, v) && siblings.iter().all(|s| !self.conforms(*s, v)) {
-                            n += 1;
+                        let mut counts = self.conforms(*t, v);
+                        for s in siblings {
+                            if !counts && !shape.can_fail {
+                                break;
+                            }
+                            counts &= !self.conforms(*s, v);
                         }
+                        n += u64::from(counts);
                     }
                     let (ok, component) = match constraint {
                         Constraint::QualifiedMin { .. } => {
@@ -463,13 +471,13 @@ impl<'c, 'd> Eval<'c, 'd> {
                         fail(shape, focus, None, component, out);
                     }
                 }
-                _ => self.check(constraint, shape, focus, &values, out, first),
+                _ => self.check(constraint, shape, focus, &values, out, stop),
             }
-            if first && out.len() > start {
+            if stop && out.len() > start {
                 return true;
             }
         }
-        out.len() > start
+        failed || out.len() > start
     }
 
     /// The component that `v` fails if `constraint` combines other shapes and `v` does not conform.
@@ -681,7 +689,7 @@ impl<'c, 'd> Eval<'c, 'd> {
                     }
                 }
             }
-            Constraint::Sparql(c) => out.extend(self.query(c, shape, focus, values, first)),
+            Constraint::Sparql(c) => out.extend(self.query(c, shape, focus, values)),
             Constraint::Not(_)
             | Constraint::And(_)
             | Constraint::Or(_)

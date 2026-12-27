@@ -2,6 +2,7 @@
 //! fresh validation of every version, and targeted cases for paths, targets, the class
 //! hierarchy, policies, budgets, statistics, sharing, named graphs, reports and errors.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use chronograph_core::datalog::DatalogOptions;
@@ -3165,6 +3166,8 @@ fn recursive_property_shapes_report_a_node_once() {
 enum Part {
     /// A property shape with a count.
     Min(char, usize),
+    /// A query: some value.
+    Query(char),
     /// A property shape with `sh:node`: every value conforms.
     All(char, usize),
     /// A property shape with `sh:qualifiedMinCount 1`: some value conforms.
@@ -3196,6 +3199,7 @@ fn greatest_solution(
                 for x in 0..nodes {
                     let holds = |part: &Part| match *part {
                         Part::Min(p, n) => values(x, p).len() >= n,
+                        Part::Query(p) => !values(x, p).is_empty(),
                         Part::All(p, t) => values(x, p).iter().all(|&y| before[t][y]),
                         Part::Some(p, t) => values(x, p).iter().any(|&y| before[t][y]),
                         Part::Node(t) => before[t][x],
@@ -3229,8 +3233,9 @@ fn recursive_shapes_have_their_greatest_solution() {
             for _ in 0..1 + rng.below(3) {
                 let p = ['p', 'q'][rng.below(2)];
                 let (t, u) = (rng.below(below), rng.below(below));
-                parts.push(match rng.below(8) {
+                parts.push(match rng.below(9) {
                     0 | 1 => Part::Min(p, 1 + rng.below(2)),
+                    8 => Part::Query(p),
                     2 | 3 => Part::All(p, t),
                     4 => Part::Some(p, t),
                     5 => Part::Node(t),
@@ -3252,6 +3257,9 @@ fn recursive_shapes_have_their_greatest_solution() {
             for part in parts {
                 let constraint = match part {
                     Part::Min(p, n) => format!("sh:property [ sh:path ex:{p} ; sh:minCount {n} ]"),
+                    Part::Query(p) => format!(
+                        "sh:sparql [ sh:select \"SELECT $this {{ FILTER NOT EXISTS {{ $this <{EX}{p}> ?o }} }}\" ]"
+                    ),
                     Part::All(p, t) => format!("sh:property [ sh:path ex:{p} ; sh:node ex:S{t} ]"),
                     Part::Some(p, t) => format!(
                         "sh:property [ sh:path ex:{p} ; sh:qualifiedMinCount 1 ; sh:qualifiedValueShape ex:S{t} ]"
@@ -3309,6 +3317,332 @@ fn recursive_shapes_have_their_greatest_solution() {
         failed > 5000 && incremental > 500 && recursive > 100,
         "{failed}, {incremental}, {recursive}"
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Failures in nested shapes.
+
+/// A constraint of a shape that is made at random, with the constraints of the shapes in it.
+#[derive(Clone, Debug)]
+enum Check {
+    /// A value of this predicate.
+    Has(char),
+    /// The same, checked by a query.
+    Query(char),
+    /// A query that signals a failure for nodes with `ex:f` and has no result.
+    Fails,
+    Not(Vec<Check>),
+    Node(Vec<Check>),
+    And([Vec<Check>; 2]),
+    Or([Vec<Check>; 2]),
+    Xone([Vec<Check>; 2]),
+    /// Every value of this predicate conforms.
+    All(char, Vec<Check>),
+    /// Some value conforms and, with the flag, to none of the sibling shapes.
+    Some(char, Vec<Check>, bool),
+}
+
+fn random_checks(rng: &mut Rng, depth: usize, queries: bool) -> Vec<Check> {
+    let one = |rng: &mut Rng| {
+        let p = ['p', 'q'][rng.below(2)];
+        let kind = if depth == 0 { 0 } else { rng.below(11) };
+        let inner = |rng: &mut Rng| random_checks(rng, depth - 1, queries);
+        match kind {
+            0..=3 => match if queries { rng.below(6) } else { 0 } {
+                0 | 1 => Check::Has(p),
+                2..=4 => Check::Query(p),
+                _ => Check::Fails,
+            },
+            4 | 5 => Check::Not(inner(rng)),
+            6 => Check::Node(inner(rng)),
+            7 => Check::And([inner(rng), inner(rng)]),
+            8 => Check::Or([inner(rng), inner(rng)]),
+            9 => Check::Xone([inner(rng), inner(rng)]),
+            _ => Check::All(p, inner(rng)),
+        }
+    };
+    let mut checks: Vec<Check> = (0..1 + rng.below(3)).map(|_| one(rng)).collect();
+    if depth > 0 && rng.below(6) == 0 {
+        // Siblings, for one property and for both.
+        checks.extend(['p', 'q', 'p'].map(|p| {
+            let inner = random_checks(rng, depth - 1, queries);
+            Check::Some(p, inner, rng.below(3) > 0)
+        }));
+    }
+    checks
+}
+
+/// Whether the node `x` conforms to a shape with these constraints, and whether checking everything
+/// that the shape leads to signals a failure.
+fn check_all(checks: &[Check], x: usize, data: &BTreeSet<(usize, char, usize)>) -> (bool, bool) {
+    let values = |p: char| {
+        let of_x = data.iter().filter(move |(s, q, _)| (*s, *q) == (x, p));
+        of_x.map(|(_, _, o)| *o)
+    };
+    let failed = Cell::new(false);
+    let conforms = |checks: &[Check], x: usize| {
+        let (conforms, fails) = check_all(checks, x, data);
+        failed.set(failed.get() || fails);
+        conforms
+    };
+    let mut all = true;
+    for (i, check) in checks.iter().enumerate() {
+        all &= match check {
+            Check::Has(p) | Check::Query(p) => values(*p).next().is_some(),
+            Check::Fails => {
+                failed.set(failed.get() || values('f').next().is_some());
+                continue;
+            }
+            Check::Not(inner) => !conforms(inner, x),
+            Check::Node(inner) => conforms(inner, x),
+            Check::And(two) => two.each_ref().map(|c| conforms(c, x)) == [true, true],
+            Check::Or(two) => two.each_ref().map(|c| conforms(c, x)) != [false, false],
+            Check::Xone([a, b]) => conforms(a, x) != conforms(b, x),
+            Check::All(p, inner) => values(*p).filter(|&y| !conforms(inner, y)).count() == 0,
+            Check::Some(p, inner, disjoint) => {
+                let siblings = checks
+                    .iter()
+                    .enumerate()
+                    .filter(|(j, _)| *j != i && *disjoint);
+                let siblings: Vec<&Vec<Check>> = siblings
+                    .filter_map(|(_, c)| match c {
+                        Check::Some(_, inner, _) => Some(inner),
+                        _ => None,
+                    })
+                    .collect();
+                let counts = |y: &usize| {
+                    let others = siblings.iter().filter(|s| conforms(s, *y)).count();
+                    conforms(inner, *y) && others == 0
+                };
+                values(*p).filter(counts).count() > 0
+            }
+        };
+    }
+    (all, failed.get())
+}
+
+/// Writes a shape with these constraints. Its shapes and queries are blank nodes with labels in a
+/// random order. Returns the one of the shape.
+fn write_checks(checks: &[Check], rng: &mut Rng, out: &mut String) -> String {
+    let new = |rng: &mut Rng, out: &String| format!("_:l{}x{}", rng.below(1 << 20), out.len());
+    let label = new(rng, out);
+    for check in checks {
+        let own = new(rng, out);
+        // What `own` is, if it is something, and the constraint.
+        let (is, constraint) = match check {
+            Check::Has(p) => (format!("sh:path ex:{p} ; sh:minCount 1"), "sh:property"),
+            Check::Query(p) => (
+                format!(
+                    "sh:select \"SELECT $this {{ FILTER NOT EXISTS {{ $this <{EX}{p}> ?o }} }}\""
+                ),
+                "sh:sparql",
+            ),
+            Check::Fails => (
+                format!("sh:select \"SELECT $this (true AS ?failure) {{ $this <{EX}f> ?o }}\""),
+                "sh:sparql",
+            ),
+            Check::Not(inner) | Check::Node(inner) => {
+                let inner = write_checks(inner, rng, out);
+                let p = if matches!(check, Check::Not(_)) {
+                    "not"
+                } else {
+                    "node"
+                };
+                out.push_str(&format!("{label} sh:{p} {inner} . "));
+                continue;
+            }
+            Check::And(two) | Check::Or(two) | Check::Xone(two) => {
+                let [a, b] = two.each_ref().map(|inner| write_checks(inner, rng, out));
+                let p = match check {
+                    Check::And(_) => "and",
+                    Check::Or(_) => "or",
+                    _ => "xone",
+                };
+                out.push_str(&format!("{label} sh:{p} ( {a} {b} ) . "));
+                continue;
+            }
+            Check::All(p, inner) => {
+                let inner = write_checks(inner, rng, out);
+                (format!("sh:path ex:{p} ; sh:node {inner}"), "sh:property")
+            }
+            Check::Some(p, inner, disjoint) => {
+                let inner = write_checks(inner, rng, out);
+                let is = format!(
+                    "sh:path ex:{p} ; sh:qualifiedMinCount 1 ; sh:qualifiedValueShape {inner} ;
+                       sh:qualifiedValueShapesDisjoint {disjoint}"
+                );
+                (is, "sh:property")
+            }
+        };
+        out.push_str(&format!("{own} {is} . {label} {constraint} {own} . "));
+    }
+    label
+}
+
+/// Follows random shapes, each with two sets of names for its blank nodes, through random versions of
+/// five nodes. Calls `check` with the shape, the data and what the validations of the version say.
+fn follow_checks(
+    seed: u64,
+    predicates: &[char],
+    objects: &[String],
+    mut check: impl FnMut(&[Check], &BTreeSet<(usize, char, usize)>, [Result<Validator, Error>; 4]),
+) {
+    let mut rng = Rng(seed);
+    for _ in 0..200 {
+        let queries = predicates.contains(&'f');
+        let checks = random_checks(&mut rng, 3, queries);
+        let shapes = [0, 1].map(|_| {
+            let mut ttl = String::new();
+            let label = write_checks(&checks, &mut rng, &mut ttl);
+            let nodes = "ex:n0 , ex:n1 , ex:n2 , ex:n3 , ex:n4";
+            shapes(&format!(
+                "{ttl} ex:S sh:targetNode {nodes} ; sh:node {label} ."
+            ))
+        });
+        let mut data: BTreeSet<(usize, char, usize)> = BTreeSet::new();
+        let mut g = Graph::new_multi(true);
+        let build = |s: &Snapshot, i: usize| {
+            Validator::build_with(s, &shapes[i], UpdatePolicy::Dynamic, None)
+        };
+        let empty = g.commit("");
+        let mut last = [0, 1].map(|i| build(&empty, i).unwrap());
+        for _ in 0..8 {
+            for _ in 0..1 + rng.below(3) {
+                let p = predicates[rng.below(predicates.len())];
+                let edge = (rng.below(5), p, rng.below(objects.len()));
+                if !data.remove(&edge) {
+                    data.insert(edge);
+                }
+                toggle(
+                    &mut g,
+                    [
+                        &ex(&format!("n{}", edge.0)),
+                        &objects[edge.2],
+                        &ex(&p.to_string()),
+                    ],
+                );
+            }
+            let now = g.commit("");
+            let moved = [0, 1].map(|i| last[i].at(&now));
+            for (last, moved) in last.iter_mut().zip(&moved) {
+                if let Ok(moved) = moved {
+                    *last = moved.clone();
+                }
+            }
+            let [a, b] = moved;
+            check(&checks, &data, [a, b, build(&now, 0), build(&now, 1)]);
+        }
+    }
+}
+
+#[test]
+fn a_failure_is_an_error_wherever_a_shape_leads_to_it() {
+    let nodes: Vec<String> = (0..5).map(|i| ex(&format!("n{i}"))).collect();
+    let mut counts = [0; 3];
+    let predicates = ['p', 'q', 'p', 'q', 'p', 'q', 'f'];
+    follow_checks(0x0556, &predicates, &nodes, |checks, data, found| {
+        let expected: Vec<(bool, bool)> = (0..5).map(|x| check_all(checks, x, data)).collect();
+        let failed = expected.iter().any(|(_, failed)| *failed);
+        for v in found {
+            match v {
+                Ok(v) => {
+                    let conforms = nodes.iter().map(|n| (v.results_for(n).is_empty(), false));
+                    assert_eq!(
+                        conforms.collect::<Vec<_>>(),
+                        expected,
+                        "{checks:?}\n{data:?}"
+                    );
+                    counts[usize::from(v.mode() == UpdateMode::Incremental)] += 1;
+                }
+                Err(e) => {
+                    let why = e.to_string();
+                    assert!(why.contains("true as its ?failure"), "{why}");
+                    assert!(failed, "{checks:?}\n{data:?}");
+                    counts[2] += 1;
+                }
+            }
+        }
+    });
+    assert!(counts.iter().all(|n| *n > 500), "{counts:?}");
+}
+
+#[test]
+fn a_nested_check_that_has_failed_goes_on_to_the_queries() {
+    // Constraints for ex:a and its next node ex:b that do not hold, before and after the query in the
+    // order of their names.
+    let inner = [
+        "sh:nodeKind sh:Literal",
+        "sh:sparql _:a . _:a sh:select \"SELECT $this {}\"",
+        "sh:sparql _:z . _:z sh:select \"SELECT $this {}\"",
+        "sh:property _:a . _:a sh:path ex:none ; sh:minCount 1",
+        "sh:property _:z . _:z sh:path ex:none ; sh:minCount 1",
+    ];
+    let outer = [
+        "ex:S sh:not ex:Inner .",
+        "ex:S sh:not [ sh:node ex:Inner ] .",
+        "ex:S sh:or ( [ sh:nodeKind sh:IRI ] ex:Inner ) .",
+        "ex:S sh:xone ( ex:Inner [ sh:nodeKind sh:IRI ] ) .",
+        "ex:S sh:not [ sh:and ( ex:Inner ex:Inner ) ] .",
+        "ex:S sh:not [ sh:property [ sh:path [ sh:zeroOrOnePath ex:next ] ; sh:node ex:Inner ] ] .",
+        "ex:S sh:property [ sh:path ex:next ; sh:qualifiedMaxCount 0 ; sh:qualifiedValueShape ex:Inner ] .",
+        // A sibling shape, for a value that nothing else checks against it and that does not count.
+        "ex:S sh:property ex:One , ex:Two .
+         ex:One sh:path ex:next ; sh:qualifiedMinCount 0 ; sh:qualifiedValueShapesDisjoint true ;
+           sh:qualifiedValueShape [ sh:nodeKind sh:Literal ] .
+         ex:Two sh:path ex:none ; sh:qualifiedMinCount 0 ; sh:qualifiedValueShape ex:Inner .",
+        // On a cycle, where ex:Round fails before ex:Inner is found.
+        "ex:S sh:not ex:Round . ex:Round sh:nodeKind sh:Literal ; sh:property [ sh:path ex:next ;
+           sh:node ex:Back ] . ex:Back sh:node ex:Inner ; sh:property [ sh:path ex:next ; sh:node ex:Round ] .",
+    ];
+    for (outer, inner) in outer.iter().flat_map(|o| inner.iter().map(move |i| (o, i))) {
+        let shapes = shapes(&format!(
+            "ex:S sh:targetNode ex:a . {outer} ex:Inner {inner} . ex:Inner sh:sparql _:m .
+             _:m sh:select \"SELECT $this ?failure {{ $this <{EX}bad> ?failure }}\" ."
+        ));
+        let mut g = Graph::new_multi(true);
+        load(&mut g, "ex:a ex:next ex:b . ex:b ex:next ex:a .");
+        let v = Validator::build_with(&g.commit(""), &shapes, UpdatePolicy::Dynamic, None).unwrap();
+        assert!(v.conforms(), "{outer} {inner}");
+        load(
+            &mut g,
+            "ex:a ex:next ex:b . ex:b ex:next ex:a . ex:a ex:bad false . ex:b ex:bad false .",
+        );
+        let next = v.at(&g.commit("")).unwrap();
+        assert_eq!(
+            (next.mode(), next.conforms()),
+            (UpdateMode::Incremental, true)
+        );
+        load(
+            &mut g,
+            "ex:a ex:next ex:b . ex:b ex:next ex:a . ex:a ex:bad true . ex:b ex:bad true .",
+        );
+        let bad = g.commit("");
+        for failed in [next.at(&bad), Validator::build(&bad, &shapes)] {
+            let why = failed.unwrap_err().to_string();
+            assert!(
+                why.contains("true as its ?failure"),
+                "{outer} {inner}: {why}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_names_of_blank_nodes_in_shapes_decide_about_nothing() {
+    // The last two objects are no terms, so edges to them are an error where a check reads them.
+    let mut objects: Vec<String> = (0..5).map(|i| ex(&format!("n{i}"))).collect();
+    objects.extend(["bad id".into(), "\"1".into()]);
+    let mut counts = [0; 2];
+    follow_checks(0x0557, &['p', 'q'], &objects, |checks, data, found| {
+        let found = found.map(|v| v.map(|v| (summary(&v), v.stats().work, v.mode())));
+        let [a, b, fresh_a, fresh_b] = found;
+        assert_eq!(a, b, "{checks:?}\n{data:?}");
+        assert_eq!(fresh_a, fresh_b, "{checks:?}\n{data:?}");
+        let rows = |found: Result<(_, _, _), Error>| found.map(|(rows, _, _)| rows);
+        counts[usize::from(a.is_ok())] += 1;
+        assert_eq!(rows(a), rows(fresh_a), "{checks:?}\n{data:?}");
+    });
+    assert!(counts.iter().all(|n| *n > 300), "{counts:?}");
 }
 
 // ---------------------------------------------------------------------------------------------

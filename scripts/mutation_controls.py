@@ -1568,9 +1568,25 @@ MUTATIONS = [
     Mutation(
         "sh:qualifiedValueShapesDisjoint counts values that conform to a sibling shape",
         SHACL_EVAL,
-        "siblings.iter().all(|s| !self.conforms(*s, v))",
-        "siblings.iter().all(|s| s == s || !self.conforms(*s, v))",
+        "counts &= !self.conforms(*s, v);",
+        "let _ = self.conforms(*s, v);",
         "shacl_qualified_disjoint_values_exclude_sibling_shapes",
+    ),
+    Mutation(
+        "a check of a nested shape ends before a query that signals a failure",
+        SHACL_EVAL,
+        "let stop = first && !shape.can_fail;",
+        "let stop = first;",
+        "a_nested_check_that_has_failed_goes_on_to_the_queries",
+        target="shacl",
+    ),
+    Mutation(
+        "the labels of blank nodes in the shapes graph decide which constraint comes first",
+        SHACL_SHAPES,
+        "        if !stable.is_empty() {",
+        "        if false && !stable.is_empty() {",
+        "the_names_of_blank_nodes_in_shapes_decide_about_nothing",
+        target="shacl",
     ),
     Mutation(
         "SHACL shapes that no target leads to are not checked",
