@@ -260,8 +260,12 @@ await browserChecks(page, async (t) => {
   check("its rounds build one project at a time", (await text("#clock")) === "Round 1" && (await built()) === 1 && (await evaluate(`document.querySelectorAll("#map .lane.chosen:not(.hit)").length`)) > 0);
 
   // What the page says about the plan is what the report proves: the one of the site, and reports that
-  // other parameters make (without a search, with one that stops).
-  const claims = () => evaluate(`({ verdict: document.getElementById("verdict").textContent, search: [...document.querySelectorAll("#exact tbody tr")].map((row) => [3, 5].map((i) => row.children[i].textContent)) })`);
+  // other parameters make (without a search, with one that stops, without a stratum floor).
+  const claims = () => evaluate(`({ verdict: document.getElementById("verdict").textContent, search: [...document.querySelectorAll("#exact tbody tr")].map((row) => [3, 5].map((i) => row.children[i].textContent)), sample: document.querySelector("#panel p").textContent.replace(/\\s+/g, " ") })`);
+  const annual = async () => {
+    await press("#tab-annual");
+    return (await text("#panel p")).replace(/\s+/g, " ");
+  };
   const given = async (change) => {
     const undo = await t.before(`const get = window.fetch; window.fetch = async (...request) => {
       const response = await get(...request);
@@ -282,6 +286,13 @@ await browserChecks(page, async (t) => {
   check("without a search it does not", skipped.verdict === `At ¥${last.budget}B nobody has looked for a better portfolio than the greedy one. The greedy portfolio saves at least 89.7% of what the best one does.` && skipped.search.every((row) => row.join() === "≤ 10.3%,no search: bound"), JSON.stringify(skipped));
   const halted = await given(`({ plan, meta }) => { meta.params.exact_limit = 40; Object.assign(plan.exact.at(-1), { nodes: 40, proved: false, gap: 0.15 }); }`);
   check("nor after a search that stopped", halted.verdict.startsWith(`At ¥${last.budget}B the search stopped after 40 plans`) && /There may be a better one\. .* at least 85\.0% of what the best one does\.$/.test(halted.verdict) && !optimal.test(halted.verdict) && halted.search.at(-1).join() === "≤ 15.0%,search stopped: bound", JSON.stringify(halted));
+  const partial = await given(`(report) => { for (const part of [report.plan, report.annual]) Object.assign(part.sample, { events: 30, covered_strata: 28, coverage: 0.63444, size: 30, floor: 0, by_kind: { earthquake: 12, snow: 6, typhoon: 12 } }); }`);
+  const samples = [own.sample, partial.sample, await annual()];
+  await load("annual");
+  samples.push(await annual());
+  const whole = /in every stratum, so rare places and strong earthquakes are represented/;
+  const part = /Only 28 of the strata have any: they stand for 63\.4% of the events that the generator draws\. .* the sample has no flood\./;
+  check("a sample that leaves strata out is not said to stand for all of them", samples.map((x) => [whole.test(x), part.test(x)].join()).join(" ") === "true,false false,true false,true true,false", JSON.stringify(samples));
 
   // One of something is not called several.
   const trunk = (i) => ["road", "fixed", "sea"].includes(report.geo.lanes[i].kind);

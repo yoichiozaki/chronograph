@@ -325,6 +325,25 @@ test("only a search that has ended calls a portfolio the best one", () => {
   assert.match(claims.searchText([ended, same]), /finds the lowest EAL on the planning sample\.\s/);
 });
 
+test("a sample stands for the strata that it has events of", () => {
+  // `plan.sample` of the same reports, with --plan-floor 0 and 1.
+  const partial = { events: 30, strata: 299, covered_strata: 28, coverage: 0.63444, size: 30, floor: 0, by_kind: { earthquake: 12, snow: 6, typhoon: 12 } };
+  const whole = { events: 301, strata: 299, covered_strata: 299, coverage: 1, size: 30, floor: 1, by_kind: { earthquake: 111, flood: 137, snow: 41, typhoon: 12 } };
+  assert.deepEqual([partial, whole].map(claims.isComplete), [false, true]);
+  assert.equal(
+    words(claims.sampleText(partial)),
+    "30 events in proportion to the 299 strata of the event generator. Only 28 of the strata have any: they stand for 63.4% of the events that the generator draws. The EAL leaves out what the others cost, which are the rarest ones; the sample has no flood.",
+  );
+  assert.equal(
+    claims.sampleText(whole),
+    "301 events: 30 in proportion to the 299 strata of the event generator, plus enough for at least 1 in every stratum, so rare places and strong earthquakes are represented and weighted by how often they happen.",
+  );
+  // Without a floor, a large sample covers all strata as well, and a small one may lack several hazards.
+  assert.match(claims.sampleText({ ...whole, events: 90_000, size: 90_000, floor: 0 }), /^90,000 events in proportion to the 299 strata of the event generator, none of which is empty, so rare places/);
+  assert.match(words(claims.sampleText({ ...partial, events: 1, size: 1, covered_strata: 1, by_kind: { typhoon: 1 } })), /^1 event in .*; the sample has no earthquake and no snowfall and no flood\.$/);
+  assert.match(words(claims.sampleText({ ...partial, by_kind: whole.by_kind })), /which are the rarest ones\.$/);
+});
+
 if (process.argv[2]) {
   const real = JSON.parse(readFileSync(process.argv[2], "utf8"));
   const column = Object.fromEntries(real.events.columns.map((name, i) => [name, i]));
@@ -386,7 +405,7 @@ if (process.argv[2]) {
   });
 
   test("what the page says about the plan is what the report proves", () => {
-    const { exact, baseline } = real.plan;
+    const { exact, sample, baseline } = real.plan;
     for (const row of exact) {
       const text = claims.verdict(row, (ids) => ids.join(" · "));
       assert.equal(/ is the best one\.$|the best portfolio is /.test(text), row.proved, text);
@@ -394,6 +413,7 @@ if (process.argv[2]) {
       if (row.proved && best > 0) assert.ok(Math.abs(row.gap - (1 - greedy / best)) < 2e-4, `¥${row.budget}B: ${row.gap}`);
     }
     assert.ok(exact.length > 0);
+    assert.equal(claims.isComplete(sample), sample.coverage === 1);
   });
 
   test("the page has something to show for every scenario", () => {

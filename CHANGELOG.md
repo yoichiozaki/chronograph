@@ -659,7 +659,8 @@ Versioned knowledge graphs, live queries and exact optimization
   positive finite number are usage errors, and `Params` refuses them too; they made reports of plans
   that nobody could build, or tracebacks (#393). The *Plan* view calls a portfolio the best one only
   where the search has proved it; after a search that stopped, or without one (`--exact-limit 0`), it
-  gives a bound (#490). Its tables scroll in frames of their own on a phone,
+  gives a bound (#490). It says for which share of the hazards a sample stands that leaves strata out
+  (`--plan-floor 0`), where it promised all of them (#509). Its tables scroll in frames of their own on a phone,
   where they widened the page or stuck out of their boxes, and the labels of the time axis no longer
   run into each other there (#383).
 - **Constellation.** Every version that the page counts as open can be opened. Several changes can fall

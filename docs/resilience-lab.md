@@ -117,7 +117,9 @@ many as needed for at least 4 in every stratum (1,351 events), so the rare place
 earthquakes are always there. Each event is weighted by what its stratum stands for — its
 probability divided by the stratum's sample size, or, per year, its annual rate — which makes
 every weighted total an unbiased estimate; the standard error follows from the spread within the
-strata.
+strata. Without a floor, a sample can leave strata empty, the rarest ones, and its totals leave out
+what these cost; the report says how many strata have events and which share of the generator's
+events they stand for, and the page repeats it beside the figures.
 
 **Annual frequencies** (illustrative). Every hazard kind has an annual rate per area: earthquakes
 of magnitude 6.0 and more per source zone (from 0.2 a year at Noto to 2.5 off Tohoku) and, for the
@@ -469,8 +471,8 @@ python scripts/resilience_data.py   # the site's copy, with provenance: build/si
 Options: `--seed`, `--density` (delivery points: a positive finite scale, with 5 to 90 of them in
 every prefecture), `--events`, `--quarter-events`,
 `--plan-events` (events of each stratified sample in proportion to the strata), `--plan-floor`
-(events per stratum at least; 0 lets strata stay empty, and the report states the share of the
-generator they cover), `--budget` (billion yen; 0 builds nothing), `--check-every` (recompute every
+(events per stratum at least; 0 lets strata stay empty, and the report and the page state the share of
+the generator that the others cover), `--budget` (billion yen; 0 builds nothing), `--check-every` (recompute every
 k-th evaluation; 1 checks all of them), `--exact-limit` (plans the branch-and-bound search may
 evaluate per budget; 0 skips it, and a search that hits the limit reports an upper bound of the greedy
 gap instead of a proof), `--replay-years` (simulated years from which the shown ones are picked) and
@@ -517,8 +519,8 @@ node tests/site/resilience_lab_browser.mjs build/site                          #
 - **Illustrative frequencies.** The annual rates are invented; events are independent. Within an
   area the events follow the generator, typhoons have one national rate, and the annual magnitude
   law only reweights the sampled magnitudes (truncated at each zone's maximum).
-- **Sampling error.** Stratification guarantees that every stratum is represented, not that the
-  rarest damage is: a project that helps in one sampled event has a standard error as large as
+- **Sampling error.** Stratification with a floor (`--plan-floor`) guarantees that every stratum is
+  represented, not that the rarest damage is: a project that helps in one sampled event has a standard error as large as
   its gain, and losses rarer than the sample's rarest event do not appear (the return levels stop
   growing). The exact search is optimal for the planning sample, not for the hazard model itself;
   the independent sample shows how the portfolio fares outside it.

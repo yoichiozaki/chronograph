@@ -994,8 +994,8 @@ import * as T from "./timeline.js";
       <div class="box">
         <h2>What does a year of hazards cost?</h2>
         <p class="muted small">Expected annual loss (EAL): the demand left unserved while an event's damage is repaired, in pallet-days, times how often such events happen.
-          The frequencies are <b>illustrative</b> annual rates per hazard and region (below), not a hazard assessment. Estimated on a stratified sample of ${fmt(smp.events)} events
-          (all ${fmt(smp.strata)} strata of the event generator, at least ${fmt(smp.floor)} events each), independent of the sample the planner used.</p>
+          The frequencies are <b>illustrative</b> annual rates per hazard and region (below), not a hazard assessment.
+          Estimated on a stratified sample, independent of the one that the planner used, of ${claims.sampleText(smp)}</p>
         <div class="stats">
           ${stat(`${fmt(B.eal)} ± ${fmt(B.eal_se)}`, "EAL now", "pallet-days per year ± standard error")}
           ${stat(`${fmt(F.eal)} ± ${fmt(F.eal_se)}`, "EAL with the plan", `${signed(reduction * 100, 0)}%`)}
@@ -1369,8 +1369,7 @@ import * as T from "./timeline.js";
       <div class="box">
         <h2>Where should ¥${fmt(P.budget)} billion go?</h2>
         <p class="muted small">Each project is a branch of the current network. The planner minimises the expected annual loss (EAL, lost pallet-days per year with the
-          illustrative rates of the Annual tab) on a stratified sample of ${fmt(smp.events)} events: ${fmt(smp.size)} in proportion to the ${fmt(smp.strata)} strata of the event generator,
-          plus enough for at least ${fmt(smp.floor)} in every stratum, so rare places and strong earthquakes are always represented and weighted by how often they happen.
+          illustrative rates of the Annual tab) on a stratified sample of ${claims.sampleText(smp)}
           Every round three-way merges each remaining project into the plan (<code>merge</code>), evaluates the merged version and keeps the best EAL reduction per billion yen.
           Mutually exclusive alternatives change the same lanes, so their merge conflicts. Press play to watch the plan grow round by round.</p>
         <div class="budget" role="img" aria-label="Budget spent">${budget}</div>
@@ -1400,7 +1399,7 @@ import * as T from "./timeline.js";
       <div class="box"><h3>Greedy rounds</h3><ol class="steps">${steps}</ol></div>
       <div class="box">
         <h3>Candidate projects on their own</h3>
-        <p class="muted small">Gain = EAL reduction in pallet-days per year ± its standard error, from the events of the planning sample in which the project helps (rare ones included);
+        <p class="muted small">Gain = EAL reduction in pallet-days per year ± its standard error, from the events of the planning sample in which the project helps${claims.isComplete(smp) ? " (rare ones included)" : ""};
           states = event checkpoints at which the project crossed the cut and was evaluated. Hover a row to see the project on the map, or click it to keep it there.</p>
         <div class="wide"><table><thead><tr><th>Project</th><th class="num">¥B</th><th class="num">Gain</th><th class="num">per ¥B</th><th class="num">Events</th><th class="num">States</th><th></th></tr></thead><tbody>
           ${projects.map((p) => `<tr class="clickable${S.project === p.id ? " active" : ""}" data-project="${p.id}" title="${esc(p.note)}"><td><button type="button" class="link" aria-pressed="${S.project === p.id}">${esc(p.name)}</button></td><td class="num">${fmt(p.cost)}</td><td class="num">${fmt(p.gain)} <span class="muted">± ${fmt(p.gain_se)}</span></td><td class="num">${fmt(p.gain_per_billion_yen, 1)}</td><td class="num">${fmt(p.events_with_gain)}</td><td class="num">${fmt(p.evaluated)}</td><td>${label(p.id)}</td></tr>`).join("")}
@@ -1653,7 +1652,7 @@ uv build --wheel --out-dir dist                  # builds the Rust extension
 uv venv .venv &amp;&amp; uv pip install --python .venv dist/chronograph_vg-*.whl
 PYTHONPATH=examples .venv/bin/python -m resilience_lab --out report.json
 PYTHONPATH=examples .venv/bin/python -m resilience_lab --help   # seed, events, budget, …</code></pre>
-        <p class="muted small">Parameters of this report: seed ${esc(M.params.seed)}, ${fmt(M.params.events)} events, ${fmt(M.params.quarter_events)} per quarter, stratified samples of ${fmt(M.params.plan_events)} events plus at least ${fmt(M.params.plan_floor)} per stratum (${fmt(P.sample.events)} events each), budget ¥${fmt(P.budget)}B, every ${fmt(M.params.check_every)}th evaluation recomputed.</p></div>`;
+        <p class="muted small">Parameters of this report: seed ${esc(M.params.seed)}, ${fmt(M.params.events)} events, ${fmt(M.params.quarter_events)} per quarter, stratified samples of ${fmt(M.params.plan_events)} events${M.params.plan_floor ? ` plus at least ${fmt(M.params.plan_floor)} per stratum` : ""} (${fmt(P.sample.events)} events each), budget ¥${fmt(P.budget)}B, every ${fmt(M.params.check_every)}th evaluation recomputed.</p></div>`;
     map.reset();
     map.legend([
       ["var(--edge)", "expressway"],
