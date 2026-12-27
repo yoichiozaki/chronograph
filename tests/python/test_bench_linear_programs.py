@@ -6,9 +6,11 @@ import contextlib
 import importlib.util
 import io
 import json
+import random
 import sys
 import tempfile
 import unittest
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -84,12 +86,31 @@ class LinearProgramBenchmark(unittest.TestCase):
         self.assertEqual(list(report), ["version", "python", "machine", "single"])
         self.assertEqual([r["grid"] for r in report["single"]], [20])
 
+    def test_a_bound_is_not_below_what_was_measured(self) -> None:
+        # The report said "at most 5.1e-08" of the first one.
+        for difference, digits in ((5.139930470132725e-08, "5.2e-8"), (8.563884198303101e-16, "8.6e-16"), (0.0, "0")):
+            self.assertEqual(benchmark().bound(difference), f"{digits} times max(1, |optimum|)")
+        rng = random.Random(596)
+        for _ in range(1000):
+            difference = rng.random() * 10.0 ** rng.randint(-18, 0)
+            self.assertGreaterEqual(float(benchmark().bound(difference).split()[0]), difference)
+
     @unittest.skipUnless(importlib.util.find_spec("scipy"), "scipy is not installed")
     def test_the_agreement_has_as_many_programs_as_were_asked_for(self) -> None:
         code, _ = self.run_main("--parts", "agreement", "--agreement", "2")
         self.assertEqual(code, 0)
         agreement = json.loads(self.out.read_text(encoding="utf-8"))["agreement"]
         self.assertEqual((agreement["programs"], sum(agreement["statuses"].values())), (2, 2))
+
+    @unittest.skipUnless(importlib.util.find_spec("scipy"), "scipy is not installed")
+    def test_the_difference_is_absolute_for_a_small_optimum_and_relative_for_a_large_one(self) -> None:
+        script = benchmark()
+        for optimum, theirs, difference in ((Fraction(1, 2), 0.5 + 1e-8, 1e-8), (400, 400 + 4e-6, 1e-8)):
+            program = script.Program("one variable", [1], [], [(optimum, None)])
+            result = program.exact()
+            self.assertEqual(result.objective, optimum)
+            self.assertAlmostEqual(program.compare(result, mock.Mock(status=0, fun=theirs)), difference, delta=1e-13)
+            self.assertAlmostEqual(program.compare(result, program.highs()()), 0, delta=1e-15)
 
 
 if __name__ == "__main__":

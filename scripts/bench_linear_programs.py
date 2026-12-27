@@ -17,11 +17,15 @@ versions can be compared on the same data. Every generator starts from a fixed s
 - **Scenarios**: one program and many variants of it that differ in one number or in all right-hand
   sides, each solved from scratch and from the basis of the original. Medians.
 - **Agreement**: random programs of several kinds, whose status and optimum HiGHS has to confirm.
+
+How far two optima differ is ``|exact - HiGHS| / max(1, |exact|)``: relative to a large optimum, absolute for a
+small one. The bounds in the output are rounded up; the JSON has the numbers as ``difference``.
 """
 
 from __future__ import annotations
 
 import argparse
+import decimal
 import json
 import math
 import platform
@@ -87,8 +91,9 @@ class Program:
         return lambda: linprog(costs, A_ub=a_ub, b_ub=b_ub, A_eq=a_eq, b_eq=b_eq, bounds=bounds, method="highs")
 
     def compare(self, result: alg.LinearProgramResult, highs: Any) -> float | None:
-        """The relative difference of the optima, 0 without one; ``None`` if HiGHS has no answer or another
-        one than the certificate of the result proves; :class:`AssertionError` if it proves nothing."""
+        """The difference of the optima divided by ``max(1, |optimum|)``, 0 without one; ``None`` if HiGHS has no
+        answer or another one than the certificate of the result proves; :class:`AssertionError` if it proves
+        nothing."""
         status = {0: "optimal", 2: "infeasible", 3: "unbounded"}.get(highs.status)
         if status == result.status:
             if result.objective is None:
@@ -245,6 +250,13 @@ def table(columns: list[str], rows: list[list[str]]) -> None:
     print(flush=True)
 
 
+def bound(difference: float) -> str:
+    """What a difference of optima is at most, with two digits: never less than the number itself."""
+    up = decimal.Context(prec=2, rounding=decimal.ROUND_CEILING)
+    digits = f"{up.create_decimal_from_float(difference):.1e}" if difference else "0"
+    return f"{digits} times max(1, |optimum|)"
+
+
 def show(ms: float) -> str:
     return f"{ms / 1e3:.2f} s" if ms >= 1e3 else f"{ms:.0f} ms" if ms >= 100 else f"{ms:.1f} ms"
 
@@ -291,6 +303,7 @@ def programs(quick: bool, repeat: int) -> list[dict[str, Any]]:
             for r in records
         ],
     )
+    print(f"HiGHS has the same optima, up to {bound(max(r['difference'] for r in records))}.\n")
     return records
 
 
@@ -437,7 +450,7 @@ def agreement(count: int) -> dict[str, Any]:
     print(
         f"{count:,} random programs ({', '.join(f'{n:,} {s}' for s, n in sorted(seen.items()))}): HiGHS confirms the "
         f"status and the optimum of all but {record['refuted']}, where the certificate proves another answer than "
-        f"its own or it has none; the largest relative difference is {record['difference']:.1e}. "
+        f"its own or it has none; the optima that it confirms differ by at most {bound(record['difference'])}. "
         f"{record['corrected']} needed the exact simplex, with {record['exact_pivots']:,} pivots in all.\n"
     )
     return record

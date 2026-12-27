@@ -3137,14 +3137,16 @@ costs.
   solved 206 times as fast as before.
 - **The basis of the floating-point simplex was always optimal.** No program needed an exact pivot,
   so the exact part was the solution of two systems by lifting and the check of the certificate.
-  HiGHS agreed with every optimum (relative difference at most 9e-16).
+  HiGHS agreed with every optimum (relative difference at most 8.6e-16).
 
 **Agreement with HiGHS.** 5,000 random programs of up to 120 variables and constraints: integers,
 tenths, coefficients of 0.001 to 4,000, and networks with coefficients of ±1, with variables and
 constraints of every kind (1,582 optimal, 838 infeasible, 2,580 unbounded). HiGHS confirmed the
-status and the optimum of 4,927 (relative difference at most 5e-08). For the other 73 it gave none
-or another answer than the certificate, which the script then checks from the definitions, in
-Python's fractions. 1 program needed the exact simplex, with 9 pivots.
+status and the optimum of 4,927. Its optima differ from the exact ones by at most 5.2e-8 times
+max(1, |optimum|): relative to a large optimum, absolute for a small one. The largest difference is
+5.14e-8, for the optimum 0.509 of program 4137; none of the others is above 2.2e-8. For the other 73
+programs HiGHS gave none or another answer than the certificate, which the script then checks from the
+definitions, in Python's fractions. 1 program needed the exact simplex, with 9 pivots.
 
 **Multicommodity flows.** Square grids with capacities 5–30, random commodities whose demands are
 1–6, and unit costs 1–9 for `"min_cost"`. The larger grids were not measured before.
