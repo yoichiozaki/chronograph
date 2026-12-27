@@ -279,6 +279,69 @@ await browserChecks(page, async (t) => {
   check("and says that the watch ended there, and why", (await alert()).includes(`failed on version ${after.head}`) && /division by zero/.test(await alert()) && (await evaluate(`document.getElementById("watch-ended").textContent.includes("division by zero")`)), await alert());
   await update("DELETE DATA { <urn:new> <urn:p> <urn:y> . }");
   check("the next edit goes through", (await place()).commits === after.commits + 1 && (await alert()) === "", await alert());
+
+  // What the annotations of a correspondence say can be any term, and every view takes it.
+  const clinic = "http://clinic.example/onto#", registry = "http://registry.example/rd/", attr = "https://yoichiozaki.github.io/chronograph/attr#";
+  const size = () => evaluate(`document.querySelector("#kpis div:nth-child(3) dd").firstChild.textContent`);
+  const search = async (text) => {
+    await show("alignment");
+    await fill("align-text", text);
+    return cells("#alignment .scroll");
+  };
+  const correspondences = parseInt(await size(), 10);
+  await show("query");
+  await update(`PREFIX attr: <${attr}> INSERT DATA { <${clinic}New> <http://www.w3.org/2002/07/owl#equivalentClass> <${registry}New> {| attr:matcher "manual"@en ; attr:confidence "high" ; attr:provenance <urn:person:dora>, "erin" |} }`);
+  check("a correspondence counts whatever its annotations say", (await size()) === `${correspondences + 1} correspondences` && (await alert()) === "", `${correspondences} ${await size()} ${await alert()}`);
+  const drawn = [];
+  for (const view of views) {
+    await show(view);
+    drawn.push(await evaluate(`document.querySelector("#${view} h2")?.nextElementSibling?.textContent.startsWith("This cannot be shown") === false`));
+  }
+  check("every view shows the version", drawn.every(Boolean), drawn.join());
+  const [annotated, ...more] = await search(`${clinic}New`);
+  check("a row shows the terms as they are", JSON.stringify([annotated, more]) === JSON.stringify([["clinic:New", "rd:New", "class", '"high"', '"manual"@en', "no", "erin, <urn:person:dora>", "Reject"], []]), JSON.stringify([annotated, more]));
+  await show("repair");
+  await click("compute-repair");
+  check("the repair says which correspondences it takes for certain", (await evaluate(`document.getElementById("repair").textContent.includes("1 correspondence of this version has no confidence from 0 to 1")`)) && (await alert()) === "", await alert());
+  await show("export");
+  await click("run-export");
+  check("the export has them, too", await evaluate(`['attr:matcher "manual"@en', 'attr:confidence "high"', "<urn:person:dora>", '"erin"'].every((said) => document.getElementById("export-text").value.includes(said))`), await alert());
+  await search(`${clinic}New`);
+  await evaluate(`document.querySelector("#alignment [data-list=pairs]").focus()`);
+  await key(" ");
+  check("rejecting it takes it away with all of that", (await size()) === `${correspondences} correspondences` && (await search(`${clinic}New`)).length === 0 && (await evaluate(`studio.query("sparql", studio.head("main").version, "SELECT ?s { { ?s ?p <urn:person:dora> } UNION { ?s ?p '''manual'''@en } }").rows.length`)) === 0, `${await size()} ${await alert()}`);
+  await show("export");
+  await click("run-export");
+  check("and the version can be exported", / characters in /.test(await status()) && (await alert()) === "", await alert());
+
+  // A pair of one IRI each can be equivalent as classes and as properties.
+  await show("query");
+  await update(`INSERT DATA { <${clinic}Tuberculosis> <http://www.w3.org/2002/07/owl#equivalentProperty> <${registry}R11914> }`);
+  const kinds = async () => (await search(`${clinic}Tuberculosis`)).map((r) => `${r[2]} ${r[7]}`).join(", ");
+  const pairIds = () => evaluate(`[...document.querySelectorAll("#alignment [data-list=pairs]")].map((e) => e.id)`);
+  const kindsSeen = [[await kinds(), await size()]];
+  check("each of the two has a row and a button of its own", new Set(await pairIds()).size === 2, (await pairIds()).join());
+  for (const id of await pairIds()) {
+    await click(id);
+    kindsSeen.push([await kinds(), await size(), await alert()]);
+  }
+  check("rejecting removes the axiom of the row", JSON.stringify(kindsSeen) === JSON.stringify([["class Reject, property Reject", `${correspondences + 1} correspondences`], ["class Accept, property Reject", `${correspondences} correspondences`, ""], ["class Accept", `${correspondences - 1} correspondences`, ""]]), JSON.stringify(kindsSeen));
+  await fill("align-text", "");
+  await show("curators");
+  await choose("undo-version", await evaluate(`studio.order.at(-2)`));
+  await click("undo");
+  check("undoing brings the axiom back with its provenance", (await size()) === `${correspondences} correspondences` && (await alert()) === "", `${await size()} ${await alert()}`);
+
+  // A figure that cannot be computed is no reason to show nothing.
+  await evaluate(`{ window.evaluated = studio.evaluate; window.complained = console.error; console.error = () => {}; studio.evaluate = () => { throw new Error("no score"); }; }`);
+  await show("history");
+  const without = await evaluate(`[document.getElementById("kpis").textContent, document.querySelectorAll("#history tbody tr").length === studio.order.length]`);
+  await show("alignment");
+  without.push(await evaluate(`document.getElementById("alignment").textContent`));
+  await evaluate(`{ studio.evaluate = window.evaluated; console.error = window.complained; }`);
+  await show("alignment");
+  check("a part that cannot be drawn says so, and the others are there", without[0].includes("This cannot be shown: no score") && without[1] && without[2].startsWith("AlignmentThis cannot be shown: no score"), JSON.stringify(without));
+
   // Of several commits in one go, those before a failure stand and are shown.
   await show("curators");
   await evaluate(`studio.m.scenario.alice.push(...["y", "z"].map((o) => ({ message: "a step more", add: [["urn:new", "urn:p", "urn:" + o]] })), { message: "a step that fails", remove: [["urn:no", "urn:p", "urn:no"]] }); location.hash = "#sources"`);

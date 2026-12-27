@@ -2463,6 +2463,15 @@ order.
       something else. Rejected: merging again without a word when a branch has moved (whoever has read the
       choices once would not read them again); refusing every action while an older version is on display
       (what has not changed since can be decided there).
+    - **The Studio's objects say what the graph says.** A correspondence was a pair with a text for its
+      matcher. The graph has axioms, two of them on a pair now and then, and annotations of any terms. A
+      matcher in English stopped the whole page, and a second annotation or an IRI hid the confidence, so
+      that a repair took a doubtful axiom for certain. A row is an axiom now, with all values of what the
+      studio reads, and the engine gets only what it compares or weighs. The standing query gives what the
+      edges hold, and another query what is in triples; it costs 0.4 ms on a version without any.
+      Rejected: reading the alignment with SPARQL alone, which sees both alike (3 ms for every version, and
+      nothing left that follows it); the literals' texts in place of the terms (`"1"@en` is no
+      confidence); refusing such annotations (they are RDF like any other).
     - **How a value is shown decides nothing.** The page looks up whether a text is a node before it reads
       it as RDF, and its reader takes everything that is no literal for a text. A standing query ends when
       the engine cannot follow, and for no other reason. Names that come from a query are looked up

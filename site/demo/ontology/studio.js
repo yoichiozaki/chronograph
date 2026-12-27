@@ -26,20 +26,22 @@ export const PREF_LABEL = `${SKOS}prefLabel`;
 export const EQUIVALENT_CLASS = `${OWL}equivalentClass`;
 export const EQUIVALENT_PROPERTY = `${OWL}equivalentProperty`;
 export const CASE = "http://cases.example/ns#";
-const XSD_STRING = "http://www.w3.org/2001/XMLSchema#string";
+const XSD = "http://www.w3.org/2001/XMLSchema#";
+const XSD_STRING = `${XSD}string`;
+const REIFIES = `${RDF}reifies`;
 const SYNONYMS = new Set([`${SKOS}altLabel`, "http://www.geneontology.org/formats/oboInOwl#hasExactSynonym"]);
 
 /** The standing query that lists the alignment a version holds: every equivalence from a clinic
- * entity to a registry entity, with the provenance its annotation records. */
+ * entity to a registry entity, one between classes and one between properties apart, with the provenance
+ * its annotation records. */
 export const ALIGNMENT_QUERY = `MATCH (a)-[r]->(b)
 WHERE id(a) STARTS WITH $clinic AND id(b) STARTS WITH $registry
-  AND (r[$eqc] IS NOT NULL OR r[$eqp] IS NOT NULL)
-RETURN id(a) AS source, id(b) AS target,
-  CASE WHEN r[$eqc] IS NOT NULL THEN 'class' ELSE 'property' END AS kind,
-  coalesce(r[$eqc], r[$eqp]).attrs.confidence AS confidence,
-  coalesce(r[$eqc], r[$eqp]).attrs.matcher AS matcher,
-  coalesce(r[$eqc], r[$eqp]).attrs.provenance AS provenance
-ORDER BY source, target`;
+UNWIND [['class', r[$eqc]], ['property', r[$eqp]]] AS axiom
+WITH id(a) AS source, id(b) AS target, axiom[0] AS kind, axiom[1] AS edge
+WHERE edge IS NOT NULL
+RETURN source, target, kind, edge.attrs.confidence AS confidence,
+  edge.attrs.matcher AS matcher, edge.attrs.provenance AS provenance
+ORDER BY source, target, kind`;
 
 /** Counts the triples of a snapshot that holds RDF: every parallel edge is one triple. */
 export const TRIPLE_COUNT = "MATCH ()-[r]->() RETURN sum(size(keys(r))) AS triples";
@@ -64,14 +66,23 @@ export function timed(fn, now = clock) {
   return [result, now() - t0];
 }
 
-const plain = (x) => (x instanceof Float64 ? x.value : typeof x === "bigint" ? Number(x) : x);
+const NUMBERS = new Set(["decimal", "integer", "float", "double", "long", "int", "short", "byte", "unsignedLong", "unsignedInt", "unsignedShort", "unsignedByte", "nonNegativeInteger", "positiveInteger", "nonPositiveInteger", "negativeInteger"].map((name) => XSD + name));
 
-/** A number from an attribute value: a number, a Float64, or an RDF value object
- * (`{"@value": "0.75", "@type": ...}`, as a non-canonical literal comes back). */
+/** The number that a value of an attribute is: a number, a Float64, or an RDF value object of a numeric
+ * datatype (`{"@value": "0.75", "@type": ...}`, as a non-canonical literal comes back). NaN for anything
+ * else: `true`, `"1"` and `"1"@en` are no numbers in RDF. */
 export function numeric(x) {
-  const v = plain(x);
-  if (v !== null && typeof v === "object" && "@value" in v) return Number(v["@value"]);
-  return Number(v);
+  if (x instanceof Float64) return x.value;
+  if (typeof x === "number" || typeof x === "bigint") return Number(x);
+  const { "@value": text, "@type": datatype } = x ?? {};
+  return NUMBERS.has(datatype) && /^\s*[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?\s*$/.test(text) ? Number(text) : NaN;
+}
+
+/** How sure a correspondence is, by the values of its confidence: the highest number from 0 to 1 among
+ * them, or null if there is none. Its annotations can be anything that RDF can say. */
+export function confidenceOf(values) {
+  const sure = values.map(numeric).filter((x) => x >= 0 && x <= 1);
+  return sure.length ? Math.max(...sure) : null;
 }
 
 // ---------------------------------------------------------------- terms
@@ -111,6 +122,33 @@ export function parseLiteral(id) {
   if (datatype) return { value, language: null, direction: null, datatype };
   const [, language, direction = null] = /^@([A-Za-z]+(?:-[A-Za-z0-9]+)*)(?:--(ltr|rtl))?$/.exec(rest) ?? [];
   return language ? { value, language, direction, datatype: `${RDF}${direction ? "dirLangString" : "langString"}` } : null;
+}
+
+/** The canonical text of an `xsd:double`: `9.0E-1`. */
+function canonicalDouble(x) {
+  if (!Number.isFinite(x)) return Number.isNaN(x) ? "NaN" : x > 0 ? "INF" : "-INF";
+  const [digits, exponent] = (Object.is(x, -0) ? "-0e0" : x.toExponential()).split("e");
+  return `${digits.includes(".") ? digits : `${digits}.0`}E${Number(exponent)}`;
+}
+
+/** The value by which an edge would hold a term in its annotation (docs/rdf.md, "The mapping"), given its
+ * node ID: strings, and booleans, 64-bit integers and doubles in canonical form, are values of their own,
+ * other literals are value objects. What no edge can hold, an IRI for example, is `{"@id": ...}`. So a
+ * value is the same wherever a version keeps it. */
+export function valueOfTerm(id) {
+  const lit = parseLiteral(id);
+  if (!lit) return { "@id": id };
+  const { value, language, direction, datatype } = lit;
+  if (language) return { ...(direction && { "@direction": direction }), "@language": language, "@value": value };
+  if (datatype === XSD_STRING) return value;
+  if (datatype === `${XSD}boolean` && (value === "true" || value === "false")) return value === "true";
+  if (datatype === `${XSD}integer` && /^(0|-?[1-9]\d*)$/.test(value) && BigInt.asIntN(64, BigInt(value)) === BigInt(value)) return Number.isSafeInteger(Number(value)) ? Number(value) : BigInt(value);
+  if (datatype === `${XSD}double`) {
+    const x = { INF: Infinity, "-INF": -Infinity }[value] ?? Number(value);
+    // The wrapper has objects for the floats that a plain number would turn into integers.
+    if (canonicalDouble(x) === value) return Number.isInteger(x) && !Object.is(x, -0) ? float(x) : x;
+  }
+  return { "@type": datatype, "@value": value };
 }
 
 /** What tells a literal from others with the same text, as RDF writes it: `@en`, `@ar--rtl`,
@@ -192,12 +230,12 @@ const cypherExamples = (m) => [
   {
     title: "Correspondences a curator wrote",
     text: `MATCH (a)-[r]->(b)
-WHERE r[$eqc] IS NOT NULL AND r[$eqc].attrs.provenance IS NOT NULL
-  AND r[$eqc].attrs.provenance <> 'aligner'
-RETURN id(a) AS clinic, id(b) AS registry, r[$eqc].attrs.provenance AS curator,
-  r[$eqc].attrs.confidence AS confidence
-ORDER BY clinic`,
-    params: { eqc: EQUIVALENT_CLASS },
+UNWIND $axioms AS axiom
+WITH id(a) AS clinic, id(b) AS registry, r[axiom].attrs AS said
+WHERE said.provenance IS NOT NULL AND said.provenance <> 'aligner'
+RETURN clinic, registry, said.provenance AS curator, said.confidence AS confidence
+ORDER BY clinic, registry`,
+    params: { axioms: [EQUIVALENT_CLASS, EQUIVALENT_PROPERTY] },
   },
   {
     title: "Most frequent diagnosis codes",
@@ -333,7 +371,7 @@ export function termOfBinding(b) {
   }
   const text = b.value.replace(ESCAPED, (c) => LETTERS.get(c) ?? `\\u${c.charCodeAt(0).toString(16).toUpperCase().padStart(4, "0")}`);
   if (b["xml:lang"]) return `"${text}"@${b["xml:lang"]}${b["its:dir"] ? `--${b["its:dir"]}` : ""}`;
-  if (b.datatype && b.datatype !== "http://www.w3.org/2001/XMLSchema#string") return `"${text}"^^<${b.datatype}>`;
+  if (b.datatype && b.datatype !== XSD_STRING) return `"${text}"^^<${b.datatype}>`;
   return `"${text}"`;
 }
 
@@ -436,20 +474,17 @@ export const MAIN = "main";
 /** The page shows this many rows of an answer. */
 export const SHOWN = 500;
 
-/** A correspondence as the engine takes it (`ontology_evaluate`, `ontology_repair`). */
-function correspondence(row) {
-  return {
-    source: row.source,
-    target: row.target,
-    relation: "=",
-    kind: row.kind ?? "class",
-    confidence: numeric(row.confidence ?? 1),
-    matcher: row.matcher ?? "manual",
-  };
-}
+/** A row of `alignmentOf` as the engine takes it (`ontology_evaluate`, `ontology_repair`): what it is about,
+ * and its weight. An axiom that nobody has given a confidence from 0 to 1 counts as certain. */
+const correspondence = ({ source, target, kind, confidence }) => ({ source, target, relation: "=", kind, confidence: confidenceOf(confidence) ?? 1 });
 
-const keyOf = (c) => `${c.source} ${c.target}`;
+/** What a correspondence is: two entities can be equivalent as classes and, by another axiom, as
+ * properties. */
+const keyOf = (c) => `${c.kind} ${c.source} ${c.target}`;
 const axiom = (c) => (c.kind === "property" ? EQUIVALENT_PROPERTY : EQUIVALENT_CLASS);
+const removed = (u, key, v) => ({ op: "remove_parallel_edge", u, v, key });
+/** What the studio reads of the annotations of a correspondence, and writes with a curator's. */
+const SAID = ["confidence", "matcher", "provenance"];
 
 export class Studio {
   /** `bundle` is the manifest (`bundle.json`) plus `texts`, the four documents by name. */
@@ -467,7 +502,7 @@ export class Studio {
     this.ontologyOf = new Map();
     this.sources = {};
     this.candidates = [];
-    this.reference = this.m.reference.map((r) => ({ ...r, confidence: 1, matcher: "reference" }));
+    this.reference = this.m.reference;
     this.referenceKeys = new Set(this.reference.map(keyOf));
     /** The answer on display in the Query view (`ask`). */
     this.result = null;
@@ -646,20 +681,55 @@ export class Studio {
     return this.versions.get(version);
   }
 
-  /** Commits `edits` on the head of `branch` and moves the indexes along. */
+  /** Commits `edits` on the head of `branch` and moves the indexes along. RDF has no terms but those of its
+   * triples, and a graph with others could not be exported: a term goes with its last triple. */
   commit(branch, edits, message, extra = {}) {
     const parent = this.head(branch);
-    const summary = this.cg.call("commit", { parent: parent.snapshot, edits, message });
+    const summary = this.cg.call("commit", { parent: parent.snapshot, edits: [...edits, ...this.leftover(parent, edits)], message });
     return this.adopt(summary, parent, { branch, kind: "curation", ...extra });
+  }
+
+  /** The edits that remove the terms of which `edits` take the last triple. */
+  leftover(parent, edits) {
+    const ends = (op) => edits.filter((e) => e.op === op).flatMap(({ u, v }) => [...new Set([u, v])]);
+    const lost = ends("remove_parallel_edge");
+    const written = new Set(ends("add_parallel_edge"));
+    const ids = [...new Set(lost)].filter((id) => !written.has(id));
+    if (!ids.length) return [];
+    const { rows } = this.cg.query(parent.snapshot, "MATCH (n)-[r]-() WHERE id(n) IN $ids RETURN id(n), sum(size(keys(r)))", { ids });
+    return rows.filter(([id, triples]) => numeric(triples) === lost.filter((x) => x === id).length).map(([id]) => ({ op: "remove_node", id }));
   }
 
   // ------------------------------------------------------------ the alignment
 
-  /** The correspondences a version holds: the rows of its standing query. */
+  /** The correspondences a version holds, a row for every axiom, with all values that the graph gives for
+   * its `confidence`, `matcher` and `provenance`. The rows of the standing query say what the edge of an
+   * axiom holds: one annotation, of literals. An IRI, a second value, a second annotation or a reifier
+   * with a name are triples, which are read beside it. */
   alignmentOf(version) {
-    const rec = this.record(version);
-    const { columns, rows } = this.cg.call("index_read", { index: rec.alignment.index });
-    return rows.map((row) => Object.fromEntries(columns.map((c, i) => [c, plain(row[i])])));
+    const { snapshot, alignment } = this.record(version);
+    const { columns, rows } = this.cg.call("index_read", { index: alignment.index });
+    const held = new Map();
+    for (const values of rows) {
+      const { source, target, kind, ...said } = Object.fromEntries(columns.map((c, i) => [c, values[i]]));
+      const row = { source, target, kind };
+      for (const name of SAID) row[name] = said[name] === null ? [] : [said[name]];
+      held.set(`<<( <${source}> <${axiom(row)}> <${target}> )>>`, row);
+    }
+    for (const [triple, , property, value] of this.statements(snapshot, `<<( <${this.m.ontologies.clinic.namespace}`)) {
+      const name = SAID.find((x) => property === ATTR + x);
+      if (name && held.has(triple)) held.get(triple)[name].push(valueOfTerm(value));
+    }
+    return [...held.values()];
+  }
+
+  /** What reifiers say in triples of their own about the triples whose terms begin with `about`:
+   * `[triple, reifier, property, value]`, `rdf:reifies` included. */
+  statements(snapshot, about) {
+    const query = `MATCH (r)-[e]->(t) WHERE id(t) STARTS WITH $about AND e[$reifies] IS NOT NULL
+MATCH (r)-[f]->(v) UNWIND keys(f) AS property
+RETURN id(t) AS triple, id(r) AS reifier, property, id(v) AS value ORDER BY triple, property, value, reifier`;
+    return this.cg.query(snapshot, query, { about, reifies: REIFIES }).rows;
   }
 
   /** Precision, recall and F1 of a version's alignment against the reference. */
@@ -672,26 +742,19 @@ export class Studio {
     return this.referenceKeys.has(keyOf(c));
   }
 
-  /** The candidates with their state in `version` (`held`: the correspondence's row when the
-   * version holds its axiom), whether the reference has them, and the reference pairs that
-   * neither the aligner nor a curator found. */
+  /** The correspondences that the aligner proposes, those that the version holds (`held` is their row of
+   * `alignmentOf`, else null) and those that only the reference has (`missed`). A row says what the version
+   * says about the correspondence, or if it does not hold it, what the aligner says. */
   candidateTable(version) {
     const held = new Map(this.alignmentOf(version).map((r) => [keyOf(r), r]));
-    const seen = new Set();
-    const rows = this.candidates.map((c) => {
-      seen.add(keyOf(c));
-      return { ...c, origin: "aligner", reference: this.inReference(c), held: held.get(keyOf(c)) ?? null };
-    });
-    for (const r of held.values()) {
-      if (seen.has(keyOf(r))) continue;
-      seen.add(keyOf(r));
-      rows.push({ ...correspondence(r), origin: r.provenance ?? "curator", reference: this.inReference(r), held: r });
+    const proposed = this.candidates.map(({ source, target, kind, confidence, matcher }) => ({ source, target, kind, confidence: [confidence], matcher: [matcher] }));
+    const missed = this.reference.map(({ source, target, kind }) => ({ source, target, kind, confidence: [], matcher: [], missed: true }));
+    const rows = new Map();
+    for (const c of [...proposed, ...held.values(), ...missed]) {
+      const key = keyOf(c);
+      if (!rows.has(key)) rows.set(key, { missed: false, ...c, ...held.get(key), held: held.get(key) ?? null, reference: this.inReference(c) });
     }
-    for (const r of this.reference) {
-      if (seen.has(keyOf(r))) continue;
-      rows.push({ ...r, confidence: null, matcher: null, origin: "missed", reference: true, held: null });
-    }
-    return rows;
+    return [...rows.values()];
   }
 
   /** The parallel edge `key` from `u` to `v` at the head of `branch`, `{ weight, attrs }` with the types of
@@ -702,17 +765,39 @@ export class Studio {
     return rows[0]?.[0] ?? null;
   }
 
-  /** The edit that writes correspondence `c` as an axiom on `branch`, with `curator`'s provenance. What else
-   * the branch says about the axiom stays. */
-  correspondenceEdit(c, curator, branch) {
+  /** The triples at the head of `branch` in which blank nodes speak about the axiom of `c` and about no other
+   * triple, `[u, key, v]`. Like those that its edge holds, they are the annotations of the axiom. Whatever
+   * has a name, or is about other triples too, stands for itself. */
+  annotations(c, branch) {
+    const { snapshot } = this.head(branch);
+    const reifiers = new Map();
+    for (const [, reifier, property, value] of this.statements(snapshot, `<<( <${c.source}> <${axiom(c)}> <${c.target}> )>>`)) {
+      if (reifier.startsWith("_:")) reifiers.set(reifier, [...(reifiers.get(reifier) ?? []), [reifier, property, value]]);
+    }
+    if (!reifiers.size) return [];
+    const mentioned = new Set(this.cg.query(snapshot, "MATCH ()-->(r) WHERE id(r) IN $ids RETURN DISTINCT id(r)", { ids: [...reifiers.keys()] }).rows.flat());
+    // The key of a triple in a named graph has the name of the graph, after a space.
+    const own = ([r, triples]) => !mentioned.has(r) && triples.filter(([, key]) => key === REIFIES).length === 1 && !triples.some(([, key]) => key.includes(" "));
+    return [...reifiers].filter(own).flatMap(([, triples]) => triples);
+  }
+
+  /** The edits that write correspondence `c` as an axiom on `branch`, with `curator`'s word for it in place
+   * of what its annotations said. What else they say stays. */
+  written(c, curator, branch) {
     const held = this.edge(branch, c.source, c.target, axiom(c));
-    const attrs = {
-      ...held?.attrs,
-      confidence: float(numeric(c.confidence ?? 1)),
-      matcher: curator === "aligner" ? c.matcher : "curator",
-      provenance: curator,
-    };
-    return { op: held ? "set_parallel_edge" : "add_parallel_edge", u: c.source, v: c.target, key: axiom(c), weight: 1, attrs };
+    const attrs = { ...held?.attrs, confidence: float(c.confidence), matcher: "curator", provenance: curator };
+    const old = this.annotations(c, branch).filter(([, property]) => SAID.some((x) => property === ATTR + x));
+    return [{ op: held ? "set_parallel_edge" : "add_parallel_edge", u: c.source, v: c.target, key: axiom(c), weight: 1, attrs }, ...old.map((triple) => removed(...triple))];
+  }
+
+  /** The edits that remove the axiom of `c` from `branch` with its annotations. */
+  taken(c, branch) {
+    return [removed(c.source, axiom(c), c.target), ...this.annotations(c, branch).map((triple) => removed(...triple))];
+  }
+
+  /** What the history calls a correspondence. */
+  title(c) {
+    return `${this.name(c.source)} = ${this.name(c.target)}${c.kind === "property" ? " (as properties)" : ""}`;
   }
 
   /** Whoever decides on a row of `candidateTable` has seen what a version says about the correspondence, and
@@ -723,21 +808,19 @@ export class Studio {
     const rec = this.head(branch);
     const now = this.alignmentOf(rec.version).find((r) => keyOf(r) === keyOf(c)) ?? null;
     if (formatValue(now) === formatValue(c.held)) return;
-    throw new Error(`${branch} has changed ${this.name(c.source)} = ${this.name(c.target)} since the version on display: look at its head ${rec.version} and decide there`);
+    throw new Error(`${branch} has changed ${this.title(c)} since the version on display: look at its head ${rec.version} and decide there`);
   }
 
   /** Accepts a correspondence on `branch`: writes its axiom with the curator's provenance. */
   accept(c, branch = MAIN, curator = "curator", confidence = 1) {
     this.decidable(c, branch);
-    const edit = this.correspondenceEdit({ ...c, confidence }, curator, branch);
-    return this.commit(branch, [edit], `Accept ${this.name(c.source)} = ${this.name(c.target)}`, { curator });
+    return this.commit(branch, this.written({ ...c, confidence }, curator, branch), `Accept ${this.title(c)}`, { curator });
   }
 
   /** Rejects a correspondence on `branch`: removes its axiom. */
   reject(c, branch = MAIN, curator = "curator") {
     this.decidable(c, branch);
-    const edit = { op: "remove_parallel_edge", u: c.source, v: c.target, key: axiom(c) };
-    return this.commit(branch, [edit], `Reject ${this.name(c.source)} = ${this.name(c.target)}`, { curator });
+    return this.commit(branch, this.taken(c, branch), `Reject ${this.title(c)}`, { curator });
   }
 
   // ------------------------------------------------------------ reasoning
@@ -793,16 +876,19 @@ export class Studio {
    * reasons over the rest with each correspondence read as its axiom. */
   computeRepair(version, method = "auto") {
     const rec = this.record(version);
-    const alignment = this.alignmentOf(version).map(correspondence);
-    const edits = alignment.map((c) => ({ op: "remove_parallel_edge", u: c.source, v: c.target, key: axiom(c) }));
+    const held = this.alignmentOf(version);
+    const edits = held.map((c) => removed(c.source, axiom(c), c.target));
     const scratch = this.cg.call("commit", { parent: rec.snapshot, edits, message: "scratch", digest: false });
     try {
       const [result, ms] = timed(
-        () => this.cg.call("ontology_repair", { a: scratch.snapshot, b: this.empty.snapshot, alignment, method }),
+        () => this.cg.call("ontology_repair", { a: scratch.snapshot, b: this.empty.snapshot, alignment: held.map(correspondence), method }),
         this.now,
       );
       this.timings.push({ step: "repair", ms });
-      return { ...result, ms, version };
+      // Its numbers are those of the engine's list, which is in another order.
+      const rows = new Map(held.map((c) => [keyOf(c), c]));
+      const unsure = held.filter((c) => confidenceOf(c.confidence) === null).length;
+      return { ...result, alignment: result.alignment.map((c) => rows.get(keyOf(c))), unsure, ms, version };
     } finally {
       this.cg.release([scratch.snapshot]);
     }
@@ -813,10 +899,7 @@ export class Studio {
   applyRepair(repair, branch = MAIN) {
     const head = this.head(branch);
     if (head.version !== repair.version) throw new Error(`the repair is one of version ${repair.version}, and ${branch} is at ${head.version}: compute the repair of that version`);
-    const edits = repair.removed.map(({ index }) => {
-      const c = repair.alignment[index];
-      return { op: "remove_parallel_edge", u: c.source, v: c.target, key: axiom(c) };
-    });
+    const edits = repair.removed.flatMap(({ index }) => this.taken(repair.alignment[index], branch));
     const what = repair.removed.length === 1 ? "1 correspondence" : `${repair.removed.length} correspondences`;
     return this.commit(branch, edits, `Repair: remove ${what} (${repair.method})`, { kind: "repair" });
   }
@@ -855,7 +938,7 @@ export class Studio {
   stepEdits(step, branch) {
     const head = this.head(branch);
     const edits = [];
-    for (const [s, p, o] of step.remove ?? []) edits.push({ op: "remove_parallel_edge", u: s, v: o, key: p });
+    for (const triple of step.remove ?? []) edits.push(removed(...triple));
     const known = new Set(this.cg.content(head.snapshot).nodes.map((n) => n.id));
     for (const [s, p, o] of step.add ?? []) {
       for (const n of [s, o]) {
@@ -865,7 +948,7 @@ export class Studio {
       }
       edits.push({ op: "add_parallel_edge", u: s, v: o, key: p, weight: 1 });
     }
-    for (const c of step.accept ?? []) edits.push(this.correspondenceEdit(c, c.curator, branch));
+    for (const c of step.accept ?? []) edits.push(...this.written(c, c.curator, branch));
     return edits;
   }
 
@@ -938,7 +1021,7 @@ export class Studio {
     const kept = (side) => conflicts.filter((_, i) => choices[i] === side);
     /** Sets the elements to the values of `side` on the branch that gives way; null stands for absent. */
     const edits = (side, branch) => kept(side).map(({ edge: [u, v], key, [side]: value }) => {
-      if (value === null) return { op: "remove_parallel_edge", u, v, key };
+      if (value === null) return removed(u, key, v);
       const op = this.edge(branch, u, v, key) === null ? "add_parallel_edge" : "set_parallel_edge";
       return { op, u, v, key, weight: value.weight, attrs: value.attrs };
     });

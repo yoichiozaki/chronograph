@@ -13,6 +13,7 @@ import { load } from "../../site/playground/chronograph.js";
 import {
   ALIGNMENT_QUERY,
   ATTR,
+  confidenceOf,
   curie,
   EQUIVALENT_CLASS,
   engineSupports,
@@ -27,6 +28,7 @@ import {
   SUBCLASS,
   termOfBinding,
   TRIPLE_COUNT,
+  valueOfTerm,
   vocabulary,
 } from "../../site/demo/ontology/studio.js";
 
@@ -158,7 +160,7 @@ check("the integrated version holds every candidate, and the standing query list
     sorted(rows.map((r) => `${r.source} ${r.target}`)),
     sorted(studio.candidates.map((c) => `${c.source} ${c.target}`)),
   );
-  assert.ok(rows.every((r) => r.provenance === "aligner"));
+  assert.ok(rows.every((r) => r.provenance.join() === "aligner" && r.confidence.length === 1 && r.matcher.length === 1));
   const rec = studio.record(integrated);
   assert.equal(rec.feed.added.length, studio.candidates.length);
   assert.deepEqual(rec.feed.removed, []);
@@ -217,7 +219,7 @@ check("the exact repair removes one correspondence per error, the least confiden
     sorted(removed.map((c) => `${c.source} ${c.target}`)),
     sorted(m.errata.map((e) => `${e.classes[0]} ${e.classes[1]}`)),
   );
-  const millionths = removed.reduce((sum, c) => sum + Math.round(c.confidence * 1e6), 0);
+  const millionths = removed.reduce((sum, c) => sum + Math.round(confidenceOf(c.confidence) * 1e6), 0);
   assert.equal(repair.loss_millionths, millionths);
   assert.deepEqual(sorted(repair.unsatisfiable), errataClasses);
   assert.deepEqual(repair.preexisting, []);
@@ -239,15 +241,15 @@ check("rejecting and accepting a correspondence are commits that the indexes fol
   assert.deepEqual(rejected.feed.removed.map((r) => r.slice(0, 2)), [[c.source, c.target]]);
   const accepted = studio.accept(c, "main", "carol");
   const row = studio.alignmentOf(accepted.version).find((r) => r.source === c.source && r.target === c.target);
-  assert.deepEqual([row.provenance, row.matcher, row.confidence], ["carol", "curator", 1]);
+  assert.deepEqual([row.provenance, row.matcher, confidenceOf(row.confidence)], [["carol"], ["curator"], 1]);
   for (const rec of [rejected, accepted]) {
     assert.equal(rec.reasoner.mode, "incremental");
     assert.equal(rec.validator.mode, "incremental");
     assert.equal(rec.alignment.mode, "incremental");
   }
   const table = studio.candidateTable(accepted.version);
-  assert.equal(table.find((x) => x.source === c.source && x.target === c.target).held.provenance, "carol");
-  assert.ok(table.some((x) => x.origin === "missed"), "reference pairs the aligner missed are listed");
+  assert.deepEqual(table.find((x) => x.source === c.source && x.target === c.target).held.provenance, ["carol"]);
+  assert.ok(table.some((x) => x.missed), "reference pairs the aligner missed are listed");
   const diff = studio.diff(rejected.version, accepted.version);
   assert.deepEqual(diff.map((d) => [d.kind, d.triple]), [["added", [c.source, EQUIVALENT_CLASS, c.target]]]);
   assert.equal(diff[0].after.provenance, "carol");
@@ -280,7 +282,7 @@ check("resolving keeps one side, and the reasoner finds the semantic conflict th
   assert.ok(out.record);
   const tb = errata("tuberculosis").classes;
   const row = studio.alignmentOf(out.record.version).find((r) => r.source === tb[0] && r.target === tb[1]);
-  assert.equal(row.provenance, "alice");
+  assert.deepEqual(row.provenance, ["alice"]);
   // Alice's axiom (every pneumonia is infectious) and Bob's disjointness meet in the merge.
   const disjoint = m.scenario.bob.flatMap((s) => s.add ?? []).find((t) => t[1].endsWith("#disjointWith"));
   const clinicTwin = studio.alignmentOf(out.record.version).find((r) => r.target === disjoint[0]).source;
@@ -331,6 +333,176 @@ check("undoing the merged commit restores coherence, and every index stayed exac
   assert.equal(timeline.length, studio.order.length);
   assert.ok(timeline.some((t) => t.kind === "merge") && timeline.some((t) => t.kind === "resolve") && timeline.some((t) => t.kind === "undo"));
   assert.ok(timeline.every((t) => ["build", "incremental", "rebuild"].includes(t.reasoner.mode)));
+});
+
+const XSD = "http://www.w3.org/2001/XMLSchema#";
+const EQUIVALENT_PROPERTY = "http://www.w3.org/2002/07/owl#equivalentProperty";
+const [TB, REGISTRY_TB] = errata("tuberculosis").classes;
+const PREFIXES = `PREFIX attr: <${ATTR}> PREFIX rdf: <${RDF}> PREFIX xsd: <${XSD}> PREFIX owl: <http://www.w3.org/2002/07/owl#>\n`;
+/** What a version says about the triple `<a> <property> <b>`, asked by SPARQL: `[reifier, property, value]`. */
+const statements = (own, version, a, property, b) => own.query("sparql", version, `${PREFIXES}SELECT ?r ?p ?o { ?r rdf:reifies <<( <${a}> <${property}> <${b}> )>> ; ?p ?o } ORDER BY ?r ?p ?o`).rows;
+/** Whether the text that is written for a version has the content of the version. */
+const readsBack = (own, version) => {
+  const back = cg.call("rdf_parse", { data: own.exportText(version, "nquads").data, format: "nquads" });
+  cg.release([back.snapshot]);
+  return back.digest === cg.call("info", { snapshot: own.record(version).snapshot }).digest;
+};
+
+check("a value is the same whether an edge holds it or a triple", () => {
+  const doubles = ["0.0E0", "-0.0E0", "1.0E0", "9.0E-1", "2.5E-1", "1.0E21", "1.0E-7", "1.2345678901234567E-300", "5.0E-324", "1.7976931348623157E308", "INF", "-INF", "NaN", "0.9", "9.0e-1", "09.0E-1", "+1.0E0", "1E0", "x", ""];
+  const integers = ["0", "-1", "9007199254740991", "9007199254740992", "9223372036854775807", "-9223372036854775808", "9223372036854775808", "-0", "+1", "01", " 1", ""];
+  const terms = [
+    '"text"', '""', '"a\\"b\\\\\\n"', '"x"@en', '"x"@ar--rtl', '"x"^^<urn:t>',
+    ...["true", "false", "1", "TRUE"].map((text) => `"${text}"^^<${XSD}boolean>`),
+    ...doubles.map((text) => `"${text}"^^<${XSD}double>`),
+    ...integers.map((text) => `"${text}"^^<${XSD}integer>`),
+    ...["0.5", "1"].map((text) => `"${text}"^^<${XSD}decimal>`),
+  ];
+  const { snapshot } = cg.call("rdf_parse", { format: "turtle", data: terms.map((term, i) => `<urn:s${i}> <urn:p> <urn:o> {| <urn:said> ${term} |} .`).join("\n") });
+  const { rows } = cg.call("query", { snapshot, query: "MATCH (s)-[r]->() RETURN id(s) AS s, r['urn:p'].attrs['urn:said'] AS value", typed: true });
+  const held = new Map(rows);
+  assert.deepEqual(terms.map((term) => exactText(valueOfTerm(term))), terms.map((_, i) => exactText(held.get(`urn:s${i}`))));
+  assert.deepEqual(terms.map((term) => typeof valueOfTerm(term)), terms.map((_, i) => typeof held.get(`urn:s${i}`)));
+  cg.release([snapshot]);
+});
+
+check("the annotations of a correspondence can be any terms, and any number of them", () => {
+  const own = new Studio(cg, bundle).run();
+  const typed = (value, type) => ({ "@type": XSD + type, "@value": value });
+  // Terms, the values that stand for them, and how sure a correspondence is that has them for its confidence.
+  const cases = [
+    ['"manual"', ["manual"], null],
+    ['"manual"@en', [{ "@language": "en", "@value": "manual" }], null],
+    ['"يدوي"@ar--rtl', [{ "@direction": "rtl", "@language": "ar", "@value": "يدوي" }], null],
+    ['""', [""], null],
+    ['"0.5"', ["0.5"], null],
+    ['"2026-12-27"^^xsd:date', [typed("2026-12-27", "date")], null],
+    ['"0.5"^^<urn:code>', [{ "@type": "urn:code", "@value": "0.5" }], null],
+    ["true", [true], null],
+    ["0", [0], 0],
+    ["1", [1], 1],
+    ["7", [7], null],
+    ["9007199254740993", [9007199254740993n], null],
+    ["-0.5", [typed("-0.5", "decimal")], null],
+    ["0.75", [typed("0.75", "decimal")], 0.75],
+    ["2.5E-1", [0.25], 0.25],
+    ['"0.50"^^xsd:float', [typed("0.50", "float")], 0.5],
+    ['"many"^^xsd:decimal', [typed("many", "decimal")], null],
+    ['"INF"^^xsd:double', [Infinity], null],
+    ['"NaN"^^xsd:double', [NaN], null],
+    ["<urn:person:dora>", [{ "@id": "urn:person:dora" }], null],
+    ['"a", "b"@en, <urn:c>', ["a", { "@language": "en", "@value": "b" }, { "@id": "urn:c" }], null],
+    ['0.25, "high", 0.5', [typed("0.25", "decimal"), typed("0.5", "decimal"), "high"], 0.5],
+  ];
+  const [clinic, registry] = [m.ontologies.clinic.namespace, m.ontologies.registry.namespace];
+  const before = own.evaluate(own.head().version);
+  const { version, alignment } = own.update("sparql", "main", `${PREFIXES}INSERT DATA { ${cases.map(([terms], i) => `<${clinic}New${i}> owl:equivalentClass <${registry}New${i}> {| attr:confidence ${terms} ; attr:matcher ${terms} ; attr:provenance ${terms} |} .`).join("\n")} }`);
+  assert.equal(alignment.rows, studio.candidates.length + cases.length);
+  const held = new Map(own.alignmentOf(version).map((r) => [r.source, r]));
+  const texts = (values) => values.map((x) => exactText(x));
+  const exported = own.exportText(version, "ntriples").data;
+  for (const [i, [terms, values, sure]] of cases.entries()) {
+    const row = held.get(`${clinic}New${i}`);
+    for (const name of ["confidence", "matcher", "provenance"]) assert.deepEqual(sorted(texts(row[name])), sorted(texts(values)), `${name} ${terms}`);
+    assert.equal(confidenceOf(row.confidence), sure, terms);
+  }
+  assert.ok(exported.includes('<https://yoichiozaki.github.io/chronograph/attr#matcher> "manual"@en .'));
+  assert.ok(readsBack(own, version));
+  // They are no matter for the score, and the repair weighs those that say how sure they are.
+  assert.deepEqual(own.evaluate(version), { ...own.evaluate(version), true_positives: before.true_positives, false_positives: before.false_positives + cases.length, false_negatives: before.false_negatives });
+  const repair = own.computeRepair(version);
+  assert.equal(repair.unsure, cases.filter(([, , sure]) => sure === null).length);
+  assert.equal(repair.alignment.length, held.size);
+  for (const [i, row] of repair.alignment.entries()) assert.deepEqual([row, repair.kept.includes(i)], [held.get(row.source), !repair.removed.some(({ index }) => index === i)]);
+  assert.equal(own.candidateTable(version).filter((r) => r.held && !r.reference).length, before.false_positives + cases.length);
+});
+
+check("what else is said about a correspondence hides nothing, and goes with it", () => {
+  const own = new Studio(cg, bundle).run();
+  const start = own.head().version;
+  const usual = own.computeRepair(start);
+  const row = (version) => own.alignmentOf(version).find((r) => r.source === TB);
+  const about = () => statements(own, own.head().version, TB, EQUIVALENT_CLASS, REGISTRY_TB);
+  const axiom = `<${TB}> owl:equivalentClass <${REGISTRY_TB}>`;
+  const insert = (body) => own.update("sparql", "main", `${PREFIXES}INSERT DATA { ${body} }`).version;
+  // A second annotation, a reifier with a name, and a blank node that is about another triple as well: the edge
+  // of the axiom holds none of them, nor what it held before.
+  const second = insert(`${axiom} {| attr:provenance "dora" ; attr:note "checked"@en |}`);
+  assert.deepEqual([row(second).provenance, row(second).matcher, confidenceOf(row(second).confidence)], [["aligner", "dora"], ["synonym"], 0.9]);
+  const repair = own.computeRepair(second);
+  assert.deepEqual([repair.loss_millionths, repair.removed, repair.unsure], [usual.loss_millionths, usual.removed, 0]);
+  assert.ok(about().length > 5);
+  // The axiom goes, and its annotations with it, whatever the version keeps them in.
+  const rejected = own.reject(row(second));
+  assert.deepEqual([row(rejected.version), about()], [undefined, []]);
+  assert.equal(own.exportText(rejected.version).provenance, rejected.alignment.rows);
+  assert.ok(readsBack(own, rejected.version));
+  const named = insert(`${axiom} ~ <urn:claim> {| attr:provenance "erin" |} . _:both rdf:reifies <<( ${axiom} )>>, <<( <urn:s> <urn:p> <urn:o> )>> ; attr:provenance "fred"`);
+  assert.deepEqual([row(named).provenance, own.alignmentOf(named).length], [["erin", "fred"], studio.candidates.length]);
+  own.accept(row(named), "main", "carol", 0.8);
+  assert.deepEqual([row(own.head().version).provenance, confidenceOf(row(own.head().version).confidence)], [["carol", "erin", "fred"], 0.8]);
+  own.reject(row(own.head().version));
+  assert.deepEqual(about().filter(([, property]) => property === `${ATTR}provenance`).map(([, , who]) => who).sort(), ['"erin"', '"fred"']);
+  assert.ok(readsBack(own, own.head().version));
+  // A repair takes the annotations along as well.
+  const repaired = own.undo(rejected.version);
+  assert.deepEqual(row(repaired.version).provenance.slice(0, 2), ["aligner", "dora"]);
+  own.applyRepair(own.computeRepair(repaired.version));
+  assert.deepEqual([row(own.head().version), about().filter(([, , who]) => ['"aligner"', '"dora"'].includes(who))], [undefined, []]);
+  assert.ok(readsBack(own, own.head().version));
+});
+
+check("a term goes with its last triple", () => {
+  const own = new Studio(cg, bundle).run();
+  const [clinic, registry] = [m.ontologies.clinic.namespace, m.ontologies.registry.namespace];
+  const { digest } = own.head();
+  const added = own.update("sparql", "main", `${PREFIXES}INSERT DATA { <${clinic}New> owl:equivalentClass <${registry}New> {| attr:matcher "manual"@en, "b" |} }`);
+  const rejected = own.reject(own.alignmentOf(added.version).find((r) => r.source === `${clinic}New`));
+  assert.equal(rejected.digest, digest, "as if it had never been there");
+  assert.ok(readsBack(own, rejected.version));
+  // The ends of the triples that go, one of them its own neighbor, in a step of a scenario.
+  own.commit("main", own.stepEdits({ add: [["urn:a", "urn:p", "urn:a"], ["urn:b", "urn:p", "urn:c"], ["urn:c", "urn:p", "urn:d"]] }, "main"), "add");
+  own.commit("main", own.stepEdits({ remove: [["urn:a", "urn:p", "urn:a"], ["urn:b", "urn:p", "urn:c"]], add: [["urn:b", "urn:q", "urn:d"]] }, "main"), "change");
+  assert.deepEqual(cg.query(own.head().snapshot, "MATCH (n) WHERE id(n) STARTS WITH 'urn:' RETURN id(n) ORDER BY id(n)").rows.flat(), ["urn:b", "urn:c", "urn:d"]);
+  assert.ok(readsBack(own, own.head().version));
+});
+
+check("a pair that is equivalent as classes and as properties is two correspondences", () => {
+  const own = new Studio(cg, bundle).run();
+  const count = ({ true_positives: tp, false_positives: fp, false_negatives: fn }) => [tp, fp, fn];
+  const alone = own.head();
+  const score = count(own.evaluate(alone.version));
+  const both = own.update("sparql", "main", `${PREFIXES}INSERT DATA { <${TB}> owl:equivalentProperty <${REGISTRY_TB}> {| attr:provenance "dora" ; attr:confidence 0.4 |} }`);
+  assert.deepEqual([both.alignment.rows, both.feed.added.map((r) => r.slice(0, 3)), both.feed.removed], [alone.alignment.rows + 1, [[TB, REGISTRY_TB, "property"]], []]);
+  assert.deepEqual(count(own.evaluate(both.version)), [score[0], score[1] + 1, score[2]], "the reference has the classes only");
+  assert.ok(own.computeRepair(both.version).alignment.some((c) => c.kind === "property" && c.source === TB));
+  const pair = (version) => own.candidateTable(version).filter((r) => r.source === TB && r.target === REGISTRY_TB);
+  assert.deepEqual(pair(both.version).map((r) => [r.kind, r.held.provenance, r.reference]), [["class", ["aligner"], true], ["property", ["dora"], false]]);
+  // Rejecting takes the axiom of the row, in either order.
+  for (const order of [["class", "property"], ["property", "class"]]) {
+    const branch = order.join("-");
+    own.branch(branch, both.version);
+    const left = new Set(order);
+    for (const kind of order) {
+      const rec = own.reject(pair(own.head(branch).version).find((r) => r.kind === kind), branch);
+      left.delete(kind);
+      const held = (k) => own.query("sparql", rec.version, `${PREFIXES}ASK { <${TB}> owl:equivalent${k === "class" ? "Class" : "Property"} <${REGISTRY_TB}> }`).rows[0][0];
+      assert.deepEqual([held("class"), held("property")], [left.has("class"), left.has("property")]);
+      assert.deepEqual(pair(rec.version).filter((r) => r.held).map((r) => r.kind), [...left]);
+      assert.deepEqual([rec.alignment.rows, rec.alignment.mode, rec.message.endsWith("(as properties)")], [alone.alignment.rows - 1 + left.size, "incremental", kind === "property"]);
+      assert.deepEqual(count(own.evaluate(rec.version)), [score[0] - !left.has("class"), score[1] + left.has("property"), score[2] + !left.has("class")]);
+      assert.equal(own.exportText(rec.version, "ntriples").data.split("\n").filter((line) => line.startsWith(`<${TB}> `) && line.includes("equivalent")).length, left.size);
+      assert.ok(readsBack(own, rec.version));
+    }
+  }
+  // The same for accepting: the axiom is one of the row's kind.
+  const { source, target } = m.reference.find((r) => r.kind === "property");
+  const row = () => own.candidateTable(own.head().version).find((r) => r.kind === "property" && r.source === source && r.target === target);
+  assert.equal(count(own.evaluate(own.reject(row()).version))[0], score[0] - 1);
+  const accepted = own.accept(row(), "main", "carol");
+  assert.deepEqual(statements(own, accepted.version, source, EQUIVALENT_PROPERTY, target).filter(([, p]) => p === `${ATTR}provenance`).map(([, , who]) => who), ['"carol"']);
+  assert.deepEqual(statements(own, accepted.version, source, EQUIVALENT_CLASS, target), []);
+  assert.equal(count(own.evaluate(accepted.version))[0], score[0]);
 });
 
 check("SHACL and Datalog agree on the diagnoses that lead to no disease", () => {
@@ -458,8 +630,8 @@ check("SPARQL: JSON bindings become node IDs, and three engines agree on the unc
   // Annotations are reifier triples to SPARQL: count the correspondences by provenance.
   const counts = new Map(studio.query("sparql", v, byCurator.text).rows.map(([who, n]) => [parseLiteral(who).value, Number(parseLiteral(n).value)]));
   const held = studio.alignmentOf(v);
-  for (const who of new Set(held.map((r) => r.provenance))) {
-    assert.equal(counts.get(who), held.filter((r) => r.provenance === who).length, who);
+  for (const who of new Set(held.flatMap((r) => r.provenance))) {
+    assert.equal(counts.get(who), held.filter((r) => r.provenance.includes(who)).length, who);
   }
   assert.throws(() => studio.query("sparql", v, "SELECT ?x WHERE { ?x"), (e) => e.name === "QuerySyntaxError");
 });
@@ -577,7 +749,7 @@ check("a conflict is resolved between the versions that it was found between, or
   for (const choices of [[], ["ours", "ours"], ["mine"], [undefined]]) refused(own, () => own.resolve(tried.at(-1), choices), /needs a choice/);
   const { record } = own.resolve(tried.at(-1), ["theirs"]);
   assert.deepEqual([own.head("main"), signed("main"), signed("bob")], [record, ['"bob 2"'], ['"bob 2"']]);
-  assert.deepEqual(own.alignmentOf(record.version).filter((r) => r.source === a).map((r) => [r.provenance, r.confidence]), [["bob", 0.95]]);
+  assert.deepEqual(own.alignmentOf(record.version).filter((r) => r.source === a).map((r) => [r.provenance, r.confidence]), [[["bob"], [0.95]]]);
 
   // Beside one about a triple, a conflict about a term that one side has given up and the other one uses:
   // that has no sides, and neither of the two commits is made.
@@ -604,7 +776,7 @@ check("a repair and a decision about a correspondence are ones about a version, 
   const signed = own.accept(first, "main", "carol", 0.7);
   refused(own, () => own.applyRepair(repair), /the repair is one of version .*, and main is at .*/);
   refused(own, () => own.reject(row(version, first)), /has changed .* since the version on display/);
-  assert.equal(row(signed.version, first).held.provenance, "carol");
+  assert.deepEqual(row(signed.version, first).held.provenance, ["carol"]);
   // What has not changed since can be decided there, and what has changed at the head.
   own.reject(row(version, second));
   own.reject(row(own.head().version, first));

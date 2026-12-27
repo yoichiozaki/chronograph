@@ -6,7 +6,7 @@
 import { ChronographError, Float64, load } from "../../playground/chronograph.js";
 import { formatValue } from "../../playground/values.js";
 import { FRAMES, watchFrames } from "../frames.js";
-import { curie, EQUIVALENT_CLASS, exactText, literalTag, MAIN, numeric, parseLiteral, parseParams, SH, SHOWN, Studio } from "./studio.js";
+import { confidenceOf, curie, EQUIVALENT_CLASS, EQUIVALENT_PROPERTY, exactText, literalTag, MAIN, parseLiteral, parseParams, SH, SHOWN, Studio } from "./studio.js";
 
 const $ = (id) => document.getElementById(id);
 const VIEWS = ["sources", "alignment", "reasoning", "repair", "validation", "curators", "query", "export", "history"];
@@ -182,7 +182,7 @@ function download(id, name, text, type = "text/plain") {
 
 function factText(step) {
   const f = step.fact;
-  const corr = step.relation === "triple" && f[1] === EQUIVALENT_CLASS && studio.ontologyName(f[0]) && studio.ontologyName(f[2]);
+  const corr = step.relation === "triple" && [EQUIVALENT_CLASS, EQUIVALENT_PROPERTY].includes(f[1]) && studio.ontologyName(f[0]) && studio.ontologyName(f[2]);
   switch (step.relation) {
     case "triple":
       return h("span", { class: corr ? "corr" : null }, term(f[0]), " ", h("span", { class: "mono" }, curie(f[1], studio.prefixes)), " ", term(f[2]));
@@ -387,38 +387,37 @@ function renderAlignment(panel) {
   const f = S.alignment;
   const passes = (r) => {
     if (f.filter === "held" && !r.held) return false;
-    if (f.filter === "absent" && (r.held || r.origin === "missed")) return false;
+    if (f.filter === "absent" && (r.held || r.missed)) return false;
     if (f.filter === "wrong" && r.reference) return false;
-    if (f.filter === "missed" && r.origin !== "missed") return false;
-    if (f.filter === "curated" && !(r.held && r.held.provenance !== "aligner")) return false;
+    if (f.filter === "missed" && !r.missed) return false;
+    if (f.filter === "curated" && (!r.held || (r.held.provenance.length && r.held.provenance.every((who) => who === "aligner")))) return false;
     const text = f.text.trim().toLowerCase();
     return !text || [r.source, r.target, studio.name(r.source), studio.name(r.target)].some((x) => x.toLowerCase().includes(text));
   };
   const head = studio.head(S.branch);
   const where = head.version === rec.version ? S.branch : `${S.branch} (head ${head.version})`;
-  const source = (provenance) => (provenance === null ? "held" : typeof provenance === "string" ? provenance : annotation(provenance));
   const row = (r) => {
-    const label = `${studio.name(r.source)} = ${studio.name(r.target)}`;
     const [verb, method] = r.held ? ["Reject", "reject"] : ["Accept", "accept"];
-    const confidence = r.confidence === null ? "–" : h("div", { class: "bar-cell" }, h("i", { style: `width:${Math.round(numeric(r.confidence) * 100)}%` }), h("span", {}, fmt(numeric(r.confidence), 3)));
+    const sure = confidenceOf(r.confidence);
     return {
       class: r.held ? "held" : null,
       cells: [
         term(r.source),
         term(r.target),
-        confidence,
-        r.matcher ?? (r.origin === "missed" ? "not found" : r.origin),
+        r.kind,
+        sure === null ? confidence(r) : h("div", { class: "bar-cell" }, h("i", { style: `width:${Math.round(sure * 100)}%` }), h("span", {}, confidence(r))),
+        said(r.matcher, r.missed ? "not found" : "–"),
         r.reference ? chip("yes", "yes") : chip("no", "no"),
-        r.held ? source(r.held.provenance) : "–",
+        r.held ? said(r.held.provenance, "held") : "–",
         button(verb, () => act(() => committed(studio[method](r, S.branch, curatorOf(S.branch)))), {
-          id: `pair-${curie(r.source, studio.prefixes)}=${curie(r.target, studio.prefixes)}`, "data-list": "pairs", "aria-label": `${verb} ${label} on ${S.branch}`,
+          id: `pair-${r.kind}-${curie(r.source, studio.prefixes)}=${curie(r.target, studio.prefixes)}`, "data-list": "pairs", "aria-label": `${verb} ${studio.title(r)} on ${S.branch}`,
         }),
       ],
     };
   };
   const list = longList(rows, passes, (visible) => table(
     `Commits go to ${where} as ${curatorOf(S.branch)}`,
-    ["Clinic", "Registry", "Confidence", "Evidence", "Reference", `Held by ${rec.version}`, "Action"],
+    ["Clinic", "Registry", "Kind", "Confidence", "Evidence", "Reference", `Held by ${rec.version}`, "Action"],
     visible.map(row),
   ));
   const thresholdId = "align-threshold";
@@ -565,8 +564,9 @@ function renderRepair(panel) {
         h("div", { class: "stats" }, stat(result.method, "method"), stat(result.optimal ? "yes" : "no", "optimal"), stat(fmt(result.loss, 3), "confidence lost"), stat(fmt(result.removed.length), "removed"), stat(fmt(result.conflicts.length), "conflicts"), stat(fmt(result.unsatisfiable.length), "classes it fixes"), stat(fmt(result.preexisting.length), "unsatisfiable anyway"), stat(fmt(result.updates), "reasoner updates"), stat(ms(result.ms), "time")),
         result.reason ? h("p", { class: "small muted" }, result.reason) : null,
         removed.length
-          ? wide(table("Correspondences to remove", ["Clinic", "Registry", "Confidence", "Evidence", "Reference", "Resolves"], removed.map(({ c, conflicts }) => [term(c.source), term(c.target), fmt(c.confidence, 3), c.matcher, studio.inReference(c) ? chip("yes", "yes") : chip("no", "no"), conflicts.map((k) => `#${k + 1}`).join(" ")]), [2]))
+          ? wide(table("Correspondences to remove", ["Clinic", "Registry", "Kind", "Confidence", "Evidence", "Reference", "Resolves"], removed.map(({ c, conflicts }) => [term(c.source), term(c.target), c.kind, confidence(c), said(c.matcher), studio.inReference(c) ? chip("yes", "yes") : chip("no", "no"), conflicts.map((k) => `#${k + 1}`).join(" ")]), [3]))
           : h("p", { class: "muted" }, "Nothing to remove: the alignment makes no class unsatisfiable."),
+        result.unsure ? h("p", { class: "small muted" }, `${plural(result.unsure, "correspondence")} of this version ${result.unsure === 1 ? "has" : "have"} no confidence from 0 to 1. The repair takes such an axiom for certain.`) : null,
         removed.length
           ? button(`Apply: commit the removals on ${S.branch}`, () => act(() => {
             const out = studio.applyRepair(result, S.branch);
@@ -587,7 +587,7 @@ function renderRepair(panel) {
           h("h3", {}, "Conflicts"),
           h("ol", {}, result.conflicts.map((k, i) => h("li", { id: `conflict-${i}` },
             term(k.class), " becomes unsatisfiable with ",
-            k.correspondences.map((j, n) => [n ? " and " : "", term(result.alignment[j].source), " = ", term(result.alignment[j].target), ` (${fmt(result.alignment[j].confidence, 3)})`]),
+            k.correspondences.map((j) => result.alignment[j]).map((c, n) => [n ? " and " : "", term(c.source), " = ", term(c.target), " (", c.kind === "property" ? "properties, " : "", confidence(c), ")"]),
             h("details", {}, h("summary", {}, "Derivation"), derivation(k.explanation)),
           ))),
         ),
@@ -737,11 +737,23 @@ function renderCurators(panel) {
 }
 
 /** The value of an annotation: strings in quotes, floats with a decimal point, other literals (value
- * objects) with their language or datatype. */
+ * objects) with their language or datatype, resources by their names. */
 function annotation(x) {
-  if (x === null || typeof x !== "object" || !("@value" in x)) return formatValue(x);
-  return literal({ value: x["@value"], language: x["@language"], direction: x["@direction"], datatype: x["@type"] });
+  if (x !== null && typeof x === "object") {
+    if ("@id" in x) return term(x["@id"]);
+    if ("@value" in x) return literal({ value: x["@value"], language: x["@language"], direction: x["@direction"], datatype: x["@type"] });
+  }
+  return formatValue(x);
 }
+
+const listed = (values, show, none) => (values.length ? values.map((x, i) => [i ? ", " : "", show(x)]) : none);
+/** Who or what the annotations of a correspondence name, strings without quotes. */
+const said = (values, none = "–") => listed(values, (x) => (typeof x === "string" && x ? x : annotation(x)), none);
+/** How sure a correspondence is: a number from 0 to 1, or what is said if that is none. */
+const confidence = (c) => {
+  const sure = confidenceOf(c.confidence);
+  return sure === null ? listed(c.confidence, annotation, "–") : fmt(sure, 3);
+};
 
 function record(value) {
   if (value === null) return h("span", { class: "muted" }, "absent");
@@ -1099,14 +1111,25 @@ function refocus(panel, { id, list, place, marked, scrolled }) {
   if (same && marked) same.setSelectionRange(...marked);
 }
 
+/** Draws a part of the page. If it cannot be drawn, it says why in its place, and the other parts are not
+ * concerned: a version is there, whatever becomes of one of its figures. */
+function draw(paint, failed) {
+  try {
+    paint();
+  } catch (e) {
+    console.error(e);
+    failed(`This cannot be shown: ${describeError(e)}`);
+  }
+}
+
 function render() {
   if (!studio) return;
   if (!studio.versions.has(S.version)) S.version = studio.branches.get(S.branch);
   renderBar();
-  renderKpis();
+  draw(renderKpis, (why) => $("kpis").replaceChildren(h("div", {}, h("dt", {}, "Key figures"), h("dd", {}, "–", h("small", {}, why)))));
   const panel = $(S.view);
   const focused = focusIn(panel);
-  RENDER[S.view](panel);
+  draw(() => RENDER[S.view](panel), (why) => panel.replaceChildren(h("h2", { tabindex: "-1" }, $(`tab-${S.view}`).textContent), h("p", {}, why)));
   watchFrames(panel);
   if (focused) refocus(panel, focused);
 }
