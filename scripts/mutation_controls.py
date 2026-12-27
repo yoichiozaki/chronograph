@@ -1962,7 +1962,7 @@ MUTATIONS = [
         "a query over several graphs misses the triples of the default graph",
         SPARQL_STORE,
         "GraphSel::Union(_) => sel.admits(split_key(key).1),",
-        "GraphSel::Union(_) => info.named && sel.admits(split_key(key).1),",
+        "GraphSel::Union(_) => self.named && sel.admits(split_key(key).1),",
         "queries_read_selected_graphs_as_one_graph",
         target="shacl",
     ),
