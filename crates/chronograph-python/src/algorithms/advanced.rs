@@ -8,50 +8,34 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyString};
 
 use super::{Out, ToPy, ids, one_or_many, refs};
-use crate::cancel::{self, Compute};
+use crate::cancel::{Compute, Objects, entries};
 use crate::{IntoPyResult, PySnapshot, arg, check_id};
 
-/// The items of any mapping (a `dict` or an object with `items()`), in its order; None for another
-/// object. An exception that `items()` raises comes through.
-pub(super) fn items<'py>(obj: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, PyAny>>> {
-    match obj.cast::<PyDict>() {
-        Ok(d) => Ok(Some(d.items().into_any())),
-        Err(_) => obj.getattr_opt("items")?.map(|f| f.call0()).transpose(),
-    }
-}
-
-/// `(key, value)` pairs of any mapping (see [`items`]).
-pub(super) fn mapping_pairs<'py>(
+/// What `read` makes of the key and the value of each entry of any mapping, in its order (see
+/// [`entries`]), with a [`crate::cancel::check`] now and then.
+pub(super) fn mapping<'py, T>(
     obj: &Bound<'py, PyAny>,
     what: &str,
-) -> PyResult<Vec<(Bound<'py, PyAny>, Bound<'py, PyAny>)>> {
-    let pairs =
-        items(obj)?.ok_or_else(|| PyTypeError::new_err(format!("{what} must be a mapping")))?;
-    cancel::items(&pairs)?
-        .map(|item| {
-            let item = item?;
-            Ok((item.get_item(0)?, item.get_item(1)?))
+    mut read: impl FnMut(&Bound<'py, PyAny>, Bound<'py, PyAny>) -> PyResult<T>,
+) -> PyResult<Vec<T>> {
+    let entries =
+        entries(obj)?.ok_or_else(|| PyTypeError::new_err(format!("{what} must be a mapping")))?;
+    let objects = Objects::default();
+    entries
+        .map(|entry| {
+            objects.next(obj.py())?;
+            let (key, value) = entry?;
+            read(&key, value)
         })
-        .collect()
-}
-
-/// `(node, value)` pairs of a mapping keyed by node ID.
-fn mapping_items<'py>(
-    obj: &Bound<'py, PyAny>,
-    what: &str,
-) -> PyResult<Vec<(String, Bound<'py, PyAny>)>> {
-    mapping_pairs(obj, what)?
-        .into_iter()
-        .map(|(k, v)| Ok((check_id(&k, what)?, v)))
         .collect()
 }
 
 /// `(node, float)` pairs of a mapping keyed by node ID.
 fn float_items(obj: &Bound<'_, PyAny>, what: &str) -> PyResult<Vec<(String, f64)>> {
-    mapping_items(obj, what)?
-        .into_iter()
-        .map(|(k, v)| Ok((k, arg::read(&v, &format_args!("a value in {what}"))?)))
-        .collect()
+    mapping(obj, what, |k, v| {
+        let node = check_id(k, what)?;
+        Ok((node, arg::read(&v, &format_args!("a value in {what}"))?))
+    })
 }
 
 fn pair_refs<T: Copy>(v: &[(String, T)]) -> Vec<(&str, T)> {
@@ -138,11 +122,10 @@ fn classify<'py>(
     labels: &Bound<'py, PyAny>,
     run: impl FnOnce(&[(&str, &str)]) -> core::Result<alg::NodeMap<std::sync::Arc<str>>> + Send,
 ) -> Out<'py> {
-    let items = mapping_items(labels, "labels")?;
     let keys = PyDict::new(py);
     let mut objects: Vec<Bound<'py, PyAny>> = Vec::new();
-    let mut pairs: Vec<(String, String)> = Vec::with_capacity(items.len());
-    for (node, label) in items {
+    let pairs: Vec<(String, String)> = mapping(labels, "labels", |node, label| {
+        let node = check_id(node, "labels")?;
         let key = match keys.get_item(&label)? {
             Some(k) => k.extract::<usize>()?,
             None => {
@@ -151,8 +134,8 @@ fn classify<'py>(
                 objects.len() - 1
             }
         };
-        pairs.push((node, key.to_string()));
-    }
+        Ok((node, key.to_string()))
+    })?;
     let result = py
         .compute(move || {
             let pairs: Vec<(&str, &str)> = pairs
@@ -704,10 +687,9 @@ fn max_weight_clique<'py>(
     let g = snapshot.inner.clone();
     let weights: Option<Vec<(String, u64)>> = weights
         .map(|w| {
-            mapping_items(w, "weights")?
-                .into_iter()
-                .map(|(k, v)| Ok((k, crate::check_weight(&v)?)))
-                .collect::<PyResult<Vec<_>>>()
+            mapping(w, "weights", |k, v| {
+                Ok((check_id(k, "weights")?, crate::check_weight(&v)?))
+            })
         })
         .transpose()?;
     py.compute(move || {
@@ -1009,11 +991,10 @@ fn multipartite_layout<'py>(
     let g = snapshot.inner.clone();
     let center = center.unwrap_or((0.0, 0.0));
     let horizontal = align_horizontal(align)?;
-    let mut layers: Vec<(i64, Vec<String>)> = Vec::new();
-    for (key, members) in mapping_pairs(subset_key, "subset_key")? {
-        let layer: i64 = arg::read(&key, &"a layer of subset_key")?;
-        layers.push((layer, ids(&members, "layer")?));
-    }
+    let layers: Vec<(i64, Vec<String>)> = mapping(subset_key, "subset_key", |key, members| {
+        let layer = arg::read(key, &"a layer of subset_key")?;
+        Ok((layer, ids(&members, "layer")?))
+    })?;
     py.compute(move || {
         let layers: Vec<(i64, Vec<&str>)> = layers.iter().map(|(k, v)| (*k, refs(v))).collect();
         alg::multipartite_layout(&g, &layers, horizontal, scale, center)

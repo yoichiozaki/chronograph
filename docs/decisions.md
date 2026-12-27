@@ -2566,7 +2566,7 @@ order.
      - **A benchmark reports the sizes of its data**, not those that were asked for, and makes only what the
        chosen ways need, so that wheels without the others can be measured.
 106. **An argument means what Python says it means, and an object says at once what it cannot do
-     (#502–#504, #523, #524, #587, #588).** The one reader for numbers (decision 88) had rules of its own:
+     (#502–#504, #523, #524, #587, #588, #639).** The one reader for numbers (decision 88) had rules of its own:
      it looked for `__index__` in the object, where Python asks the type, and it took exceptions of the
      caller's methods for its own. Native objects that no pickle can bring back were written with two of
      the six protocols.
@@ -2604,6 +2604,12 @@ order.
        attribute or a fact becomes a part of a graph, where 1 and 1.0 differ, so that its type has to be
        plain. Rejected: taking NumPy's integers there as well (its floats and booleans would follow, and
        `from_networkx` already converts all three where they come from data).
+     - **What is made while it is read is read at once (#639).** Decision 88 says so for the items of an
+       iterable, but a mapping had to make all its entries first. One that makes them in one object gave
+       every variable of a linear program the last coefficient, and so it was for attributes, parameters of
+       queries, demands and scores. One function hands out the entries of every mapping now. It copies a
+       `dict` first, which a conversion can change. Rejected: copies of the values (nobody can copy an object
+       that stands for a number without asking it).
      - **The tests list what there is.** Every parameter of the API reference gets numbers of subclasses and
        objects whose methods raise, and every class of the package is copied, and pickled with each
        protocol. A class that no test knows is a failure. Three of the five defects had been within reach

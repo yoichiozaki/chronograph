@@ -156,6 +156,63 @@ def overriding(base: type[N], called: list[str], *inherited: str) -> type[N]:
     return cast(type[N], type(f"Own{base.__name__.title()}", (base,), {name: method(name) for name in names}))
 
 
+class Number:
+    """Stands for a number that can become another one."""
+
+    value: Any = 0
+
+    def __index__(self) -> int:
+        return cast(int, self.value)
+
+    def __str__(self) -> str:
+        return str(self.value)
+
+
+class Reusing:
+    """Makes its values as they are asked for, all in the same objects: one that stands for the numbers, and
+    one more like this for the containers. Attributes and parameters need plain numbers."""
+
+    def __init__(self, content: Any, numbers: bool) -> None:
+        self.content, self.numbers = content, numbers
+        self.number = Number()
+        self.within: dict[type, Any] = {}
+
+    def __len__(self) -> int:
+        return len(self.content)
+
+    def __iter__(self) -> Iterator[Any]:
+        return iter(self.content) if type(self.content) is dict else (self[i] for i in range(len(self.content)))
+
+    def __getitem__(self, key: Any) -> Any:
+        value = self.content[key]
+        if type(value) in REUSED:
+            container = self.within.get(type(value)) or self.within.setdefault(
+                type(value), reusing(value, self.numbers)
+            )
+            container.content = value
+            return container
+        if type(value) is int and self.numbers:
+            self.number.value = value
+            return self.number
+        return value
+
+
+class ReusingMapping(Reusing, Mapping[Any, Any]):
+    pass
+
+
+class ReusingSequence(Reusing, Sequence[Any]):
+    pass
+
+
+REUSED: dict[type, type[Reusing]] = {dict: ReusingMapping, list: ReusingSequence}
+
+
+def reusing(content: Any, numbers: bool = False) -> Any:
+    """A mapping or a sequence with the content of a dict or a list."""
+    return REUSED[type(content)](content, numbers)
+
+
 class Imposter:
     """An object with the methods that a duck would need."""
 
@@ -684,6 +741,145 @@ class Arguments(unittest.TestCase):
         self.assertEqual(found.keys(), arguments.keys())
         self.assertGreater(found.total(), 1500)
 
+    def test_a_container_may_make_its_values_in_one_object(self) -> None:
+        """Whatever reads a mapping or a sequence converts each value before it asks for the next one.
+        The oracle is the answer for a dict or a list that has them all."""
+        s, u = cg.from_edges([("a", "b", 1), ("b", "c", 2), ("c", "a", 3)]), generators.path_graph(3)
+        path = cg.from_edges([("a", "b"), ("b", "c")])
+        multigraph = cg.from_edges([("a", "b", 1)], multigraph=True)
+        lists = cg.datalog(cg.from_edges([("a", "b", 1, {"x": [1], "y": [2]})]), LISTS)
+
+        def edited(start: cg.Snapshot, change: Callable[[cg.Graph], object]) -> list[object]:
+            graph = start.branch()
+            change(graph)
+            after = graph.commit()
+            return [
+                after.nodes(data=True),
+                after.parallel_edges(data=True) if after.multigraph else after.edges(data=True),
+            ]
+
+        def personalized(name: str) -> Callable[[Any], object]:
+            return lambda x: algorithms.personalized_pagerank(path, **{name: x}, max_iter=2, tol=9)
+
+        attrs = {"x": [1, {"y": [2], "z": [3]}, {"y": [4]}], "y": [[5], [6]], "z": {"x": [7], "y": [8]}}
+        numbers = {"a": 1, "b": 3, "c": 7}
+        cases: dict[tuple[str, str], tuple[Callable[[Any], object], Any]] = {
+            ("Graph.add_node", "attrs"): (lambda x: edited(s, lambda g: g.add_node("n", x)), attrs),
+            ("Graph.add_edge", "attrs"): (lambda x: edited(s, lambda g: g.add_edge("a", "c", 1, x)), attrs),
+            ("Graph.set_node_attr", "value"): (lambda x: edited(s, lambda g: g.set_node_attr("a", "k", x)), attrs),
+            ("Graph.set_edge_attr", "value"): (lambda x: edited(s, lambda g: g.set_edge_attr("a", "b", "k", x)), attrs),
+            ("Graph.update_node_attrs", "attrs"): (lambda x: edited(s, lambda g: g.update_node_attrs("a", x)), attrs),
+            ("Graph.update_edge_attrs", "attrs"): (
+                lambda x: edited(s, lambda g: g.update_edge_attrs("a", "b", x)),
+                attrs,
+            ),
+            ("Graph.set_node_attributes", "values"): (
+                lambda x: edited(s, lambda g: g.set_node_attributes(x)),
+                {"a": attrs, "b": {"x": [9]}},
+            ),
+            ("Graph.set_edge_attributes", "values"): (
+                lambda x: edited(s, lambda g: g.set_edge_attributes(x)),
+                {("a", "b"): attrs, ("b", "c"): {"x": [9]}},
+            ),
+            ("Graph.add_parallel_edge", "attrs"): (
+                lambda x: edited(multigraph, lambda g: g.add_parallel_edge("a", "b", 1, x)),
+                attrs,
+            ),
+            ("Graph.add_parallel_edges", "edges"): (
+                lambda x: edited(multigraph, lambda g: g.add_parallel_edges([("a", "b", None, 1, x)])),
+                attrs,
+            ),
+            ("Graph.set_parallel_edge", "attrs"): (
+                lambda x: edited(multigraph, lambda g: g.set_parallel_edge("a", "b", "0", attrs=x)),
+                attrs,
+            ),
+            ("Diff", "node_attr_changes"): (
+                lambda x: cg.Diff(node_attr_changes=[("a", "k", x, x)]).node_attr_changes,
+                attrs,
+            ),
+            ("Diff", "edge_attr_changes"): (
+                lambda x: cg.Diff(edge_attr_changes=[("a", "b", "k", x, x)]).edge_attr_changes,
+                attrs,
+            ),
+            ("from_edges", "edges"): (lambda x: cg.from_edges([("a", "b", 1, x)]).edges(data=True), attrs),
+            ("local_index", "function"): (lambda x: cg.local_index(s, lambda *_: x).values(), attrs),
+            ("query", "params"): (lambda x: cg.query(s, "RETURN $x, $y, $z", x).rows, attrs),
+            ("execute", "params"): (lambda x: cg.execute(s.branch(), "RETURN $x, $y, $z", x).rows, attrs),
+            ("standing_query", "params"): (lambda x: cg.standing_query(s, "RETURN $x, $y, $z", x).params, attrs),
+            ("Datalog.contains", "fact"): (lambda x: lists.contains("r", x), [[1], [2]]),
+            ("Datalog.explain", "fact"): (lambda x: lists.explain("r", x), [[1], [2]]),
+            ("algorithms.LinearProgram", "constraints"): (
+                lambda x: algorithms.LinearProgram([1, 1], [(x, "<=", 2)]).constraint(0),
+                {0: 1, 1: 2},
+            ),
+            ("algorithms.LinearProgram.add_constraint", "coefficients"): (
+                lambda x: (lp := algorithms.LinearProgram([1, 1])).constraint(lp.add_constraint(x, "<=", 2)),
+                {0: 1, 1: 2},
+            ),
+            ("algorithms.linear_program", "constraints"): (
+                lambda x: algorithms.linear_program([1, 1], [(x, "<=", 2)], maximize=True).objective,
+                {0: 1, 1: 2},
+            ),
+            ("algorithms.linear_sum_assignment", "cost"): (algorithms.linear_sum_assignment, [[1, 2, 3], [3, 2, 0]]),
+            ("algorithms.is_proper_coloring", "coloring"): (
+                lambda x: algorithms.is_proper_coloring(u, x),
+                {"0": 0, "1": 1, "2": 2},
+            ),
+            ("algorithms.min_cost_flow", "demand"): (
+                lambda x: algorithms.min_cost_flow(s, x),
+                {"a": -1, "b": 0, "c": 1},
+            ),
+            ("algorithms.min_cost_flow", "capacity"): (
+                lambda x: algorithms.min_cost_flow(s, {"a": -1, "b": 1}, x),
+                {("a", "b"): 1, ("b", "c"): 0},
+            ),
+            ("algorithms.multipartite_layout", "subset_key"): (
+                lambda x: algorithms.multipartite_layout(u, x),
+                {0: ["0"], 1: ["1", "2"]},
+            ),
+            ("algorithms.numeric_assortativity_coefficient", "values"): (
+                lambda x: algorithms.numeric_assortativity_coefficient(s, x),
+                numbers,
+            ),
+            **{
+                ("algorithms.personalized_pagerank", name): (personalized(name), numbers)
+                for name in ("personalization", "nstart", "dangling")
+            },
+            ("algorithms.sweep_cut", "scores"): (lambda x: algorithms.sweep_cut(u, x), {"0": 1, "1": 3, "2": 7}),
+            ("algorithms.weisfeiler_lehman_graph_hash", "node_labels"): (
+                lambda x: algorithms.weisfeiler_lehman_graph_hash(u, node_labels=x),
+                {"0": 0, "1": 1, "2": 2},
+            ),
+            ("algorithms.weisfeiler_lehman_subgraph_hashes", "node_labels"): (
+                lambda x: algorithms.weisfeiler_lehman_subgraph_hashes(u, node_labels=x),
+                {"0": 0, "1": 1, "2": 2},
+            ),
+        }
+        for (label, parameter), (call, content) in cases.items():
+            made = reusing(content, numbers=label.startswith("algorithms."))
+            with self.subTest(label, parameter=parameter):
+                expected = call(content)
+                self.assertEqual(call(made), expected)
+                # What stands for the numbers and containers has changed by now, and nothing else has.
+                self.assertEqual(call(content), expected)
+        # The others hold nothing that can change: names, plain integers, and labels, which the results hold.
+        there = {
+            (call.label, parameter.name)
+            for call in calls()
+            for parameter in call.parameters
+            if any(name in written_out(parameter.annotation) for name in ("Mapping[", "Sequence["))
+        }
+        fixed = {(f"rdf.{f}", "prefixes") for f in ("compact", "expand", "serialize")}
+        fixed |= {(f"ontology.{f}", "alignment") for f in ("integrate", "repair")}
+        fixed |= {("ontology.evaluate", "found"), ("ontology.evaluate", "reference")}
+        fixed |= {("sparql.Triples.serialize", "prefixes"), ("sparql.query", "params")}
+        fixed |= {("algorithms.relabel_nodes", "mapping"), ("algorithms.max_weight_clique", "weights")}
+        fixed |= {
+            (f"algorithms.{f}", "labels")
+            for f in ("attribute_assortativity_coefficient", "harmonic_function", "local_and_global_consistency")
+        }
+        self.assertEqual({*cases}, there - fixed)
+
     def test_a_subclass_of_int_or_float_stands_for_what_it_stores(self) -> None:
         """Nothing reads a number through a method that a subclass overrides, except ``__float__`` of an
         int where Python asks for it, too."""
@@ -760,6 +956,8 @@ class Arguments(unittest.TestCase):
         self.assertLessEqual({"save", "to_networkx", "query", "execute", "rdf.serialize", "ontology.repair"}, found)
 
 
+LISTS = 'r(X, Y) :- eattr(U, V, "x", X), eattr(U, V, "y", Y).'
+"""A Datalog program whose facts hold the lists of a snapshot."""
 RESULTS = {"ExecuteResult", "RepositoryServer"}
 """The classes that the sweeps leave out: a QueryResult, and a server that would have to run."""
 SIGNED = {("", name) for name in ("timestamp", "start", "end", "demand", "subset_key")}

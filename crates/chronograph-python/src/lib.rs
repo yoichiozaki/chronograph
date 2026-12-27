@@ -719,16 +719,15 @@ fn node_attr_items(
     objects: &Objects,
 ) -> PyResult<(Vec<NodeAttrItem>, Option<PyErr>)> {
     let mut out = Vec::new();
-    for entry in attrs::mapping_items(values)?.iter() {
+    for entry in attrs::elements(values)? {
         objects.next(values.py())?;
-        let converted = (|| {
-            let (node, attrs) = entry.extract::<(Bound<'_, PyAny>, Bound<'_, PyAny>)>()?;
+        let converted = entry.and_then(|(node, attrs)| {
             let node = check_id(&node, "node id")?;
             let mut items = Vec::new();
             let result = attrs::extract_attrs_into(&attrs, objects, &mut items);
             out.extend(items.into_iter().map(|(k, v)| (node.clone(), k, v)));
             result
-        })();
+        });
         if let Err(e) = converted {
             return Ok((out, Some(e)));
         }
@@ -743,16 +742,15 @@ fn edge_attr_items(
     objects: &Objects,
 ) -> PyResult<(Vec<EdgeAttrItem>, Option<PyErr>)> {
     let mut out = Vec::new();
-    for entry in attrs::mapping_items(values)?.iter() {
+    for entry in attrs::elements(values)? {
         objects.next(values.py())?;
-        let converted = (|| {
-            let (edge, attrs) = entry.extract::<(Bound<'_, PyAny>, Bound<'_, PyAny>)>()?;
+        let converted = entry.and_then(|(edge, attrs)| {
             let (u, v) = extract_pair(&edge)?;
             let mut items = Vec::new();
             let result = attrs::extract_attrs_into(&attrs, objects, &mut items);
             out.extend(items.into_iter().map(|(k, x)| (u.clone(), v.clone(), k, x)));
             result
-        })();
+        });
         if let Err(e) = converted {
             return Ok((out, Some(e)));
         }

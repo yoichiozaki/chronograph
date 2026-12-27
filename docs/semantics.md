@@ -1385,6 +1385,10 @@ program](linear-programming.md) may also be what Python takes for an int, alone 
 `int` or `float` is the number it stores; methods such as `__int__` or `__lt__` that the subclass
 overrides are not asked.
 
+The items of an iterable and the entries of a mapping are read one by one: each is converted, with
+everything in it, before the next one is asked for. So a generator, a sequence or a mapping of your own
+may make them all in one list, dict or number. A `dict` counts as it is when its reading begins.
+
 | Situation | Rust `Error` | Python |
 |---|---|---|
 | Non-`str` ID, `bool` or another type where a number is expected (`weight=True`, `seed="7"`), another type where a `bool` or a name is expected (`attributes="false"`, `weight=3` in `to_networkx`), wrong tuple shape | (type system) | `TypeError` (built-in) |

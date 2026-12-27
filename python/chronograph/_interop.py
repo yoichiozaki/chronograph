@@ -100,7 +100,8 @@ def _captured(value: Any, level: int) -> Any:
     """``value``, an attribute value nested ``level`` containers deep, as the native conversion
     reads it now: mappings become new dicts (``dict`` contents as stored, other mappings through
     ``items()``) and sequences new tuples (read by iteration), as the conversion reads them, so
-    that later changes to ``value`` do not affect the copy. Scalars and tuples of scalars, which
+    that later changes to ``value`` do not affect the copy. What a mapping or sequence makes when it
+    is asked for it is copied before the next is asked for. Scalars and tuples of scalars, which
     cannot change, and the objects that the conversion rejects whatever their contents (other
     types and values nested deeper than it reads) stay as they are."""
     if level > _MAX_DEPTH + 1:
@@ -115,14 +116,12 @@ def _captured(value: Any, level: int) -> Any:
         return value
     elif isinstance(value, dict):
         entries = dict.copy(value)
-    elif isinstance(value, (list, tuple)):
-        entries = tuple(value)
     elif isinstance(value, (bytes, bytearray, memoryview)):
         return value
     elif isinstance(value, Mapping):
-        entries = dict(value.items())
+        return {key: _captured(item, level + 1) for key, item in value.items()}
     elif isinstance(value, Sequence):
-        entries = tuple(value)
+        return tuple([_captured(item, level + 1) for item in value])
     else:
         return value
     if type(entries) is dict:

@@ -12,8 +12,9 @@ use std::fmt::Display;
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyBool, PyFloat, PyInt, PyTuple, PyType};
+use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyString, PyTuple, PyType};
 
+use crate::cancel::items;
 use crate::{exc, type_name};
 
 /// What a numeric argument holds: numbers, optional ones, pairs and sequences of them.
@@ -157,10 +158,17 @@ impl<T: Number> Number for (T, T) {
 }
 
 impl<T: Number> Number for Vec<T> {
+    /// Each item is read before the next one is asked for: a sequence can make them in one object.
     fn read(obj: &Bound<'_, PyAny>, name: &dyn Display) -> PyResult<Self> {
-        obj.extract::<Vec<Bound<'_, PyAny>>>()?
-            .iter()
-            .map(|x| T::read(x, &format_args!("an item of {name}")))
+        // As ``PySequence_Check`` tells a sequence. For ``collections.abc``, NumPy's arrays are none.
+        let sequence = !obj.is_instance_of::<PyDict>()
+            && !obj.is_instance_of::<PyString>()
+            && definer(obj, "__getitem__")?.is_some();
+        if !sequence {
+            return Err(wrong_type(obj, name, "a sequence"));
+        }
+        items(obj)?
+            .map(|x| T::read(&x?, &format_args!("an item of {name}")))
             .collect()
     }
 }

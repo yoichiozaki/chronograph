@@ -17,7 +17,7 @@ use pyo3::types::{
     PySequence, PyString, PyTuple,
 };
 
-use crate::cancel::Objects;
+use crate::cancel::{Entries, Objects, entries};
 use crate::{exc, type_name};
 
 /// Converts a Python object to an attribute value (see the module documentation). `objects` counts
@@ -52,8 +52,8 @@ pub(crate) fn to_value(
     if let Ok(s) = obj.cast::<PyString>() {
         return Ok(core::Value::Str(Arc::from(s.to_str()?)));
     }
-    if let Ok(d) = obj.cast::<PyDict>() {
-        return map_value(d.items(), depth, objects);
+    if obj.is_instance_of::<PyDict>() {
+        return map_value(obj, depth, objects);
     }
     if obj.is_instance_of::<PyList>() || obj.is_instance_of::<PyTuple>() {
         return list_value(obj, depth, objects);
@@ -62,8 +62,8 @@ pub(crate) fn to_value(
         || obj.is_instance_of::<PyByteArray>()
         || obj.is_instance_of::<PyMemoryView>();
     if !bytes_like {
-        if let Ok(m) = obj.cast::<PyMapping>() {
-            return map_value(m.items()?, depth, objects);
+        if obj.cast::<PyMapping>().is_ok() {
+            return map_value(obj, depth, objects);
         }
         if obj.cast::<PySequence>().is_ok() {
             return list_value(obj, depth, objects);
@@ -85,11 +85,11 @@ fn list_value(obj: &Bound<'_, PyAny>, depth: usize, objects: &Objects) -> PyResu
     Ok(core::Value::List(values.into()))
 }
 
-fn map_value(items: Bound<'_, PyList>, depth: usize, objects: &Objects) -> PyResult<core::Value> {
+fn map_value(obj: &Bound<'_, PyAny>, depth: usize, objects: &Objects) -> PyResult<core::Value> {
     let mut map = core::Attrs::new();
-    for item in items.iter() {
-        objects.next(items.py())?;
-        let (k, v) = item.extract::<(Bound<'_, PyAny>, Bound<'_, PyAny>)>()?;
+    for entry in entries_of(obj, "a value must be a mapping")? {
+        objects.next(obj.py())?;
+        let (k, v) = entry?;
         map.insert(Arc::from(check_key(&k)?), to_value(&v, depth + 1, objects)?);
     }
     Ok(core::Value::Map(Arc::new(map)))
@@ -109,18 +109,11 @@ pub(crate) fn check_key(obj: &Bound<'_, PyAny>) -> PyResult<String> {
 /// Attribute items extracted from a mapping, in iteration order.
 pub(crate) type AttrItems = Vec<(String, core::Value)>;
 
-/// The `(key, value)` items of a `dict` or any other `Mapping`; TypeError for other objects.
-fn items_of<'py>(obj: &Bound<'py, PyAny>, expected: &str) -> PyResult<Bound<'py, PyList>> {
-    if let Ok(d) = obj.cast::<PyDict>() {
-        Ok(d.items())
-    } else if let Ok(m) = obj.cast::<PyMapping>() {
-        m.items()
-    } else {
-        Err(PyTypeError::new_err(format!(
-            "{expected}, not {}",
-            type_name(obj)
-        )))
-    }
+/// The entries of a `dict` or any other `Mapping` (see [`entries`]); TypeError for other objects.
+pub(crate) fn entries_of<'py>(obj: &Bound<'py, PyAny>, expected: &str) -> PyResult<Entries<'py>> {
+    let mapping = obj.is_instance_of::<PyDict>() || obj.cast::<PyMapping>().is_ok();
+    let entries = if mapping { entries(obj)? } else { None };
+    entries.ok_or_else(|| PyTypeError::new_err(format!("{expected}, not {}", type_name(obj))))
 }
 
 /// The items of a mapping of attribute keys to values (a `dict` or any `Mapping`).
@@ -137,19 +130,17 @@ pub(crate) fn extract_attrs_into(
     objects: &Objects,
     out: &mut AttrItems,
 ) -> PyResult<()> {
-    let items = items_of(obj, "attributes must be a mapping of str keys to values")?;
-    out.reserve(items.len());
-    for item in items.iter() {
+    for entry in entries_of(obj, "attributes must be a mapping of str keys to values")? {
         objects.next(obj.py())?;
-        let (k, v) = item.extract::<(Bound<'_, PyAny>, Bound<'_, PyAny>)>()?;
+        let (k, v) = entry?;
         out.push((check_key(&k)?, to_value(&v, 0, objects)?));
     }
     Ok(())
 }
 
-/// The `(element, attributes)` items of a mapping ``{element: {key: value}}``.
-pub(crate) fn mapping_items<'py>(obj: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyList>> {
-    items_of(obj, "expected a mapping of elements to attribute mappings")
+/// The `(element, attributes)` entries of a mapping ``{element: {key: value}}``.
+pub(crate) fn elements<'py>(obj: &Bound<'py, PyAny>) -> PyResult<Entries<'py>> {
+    entries_of(obj, "expected a mapping of elements to attribute mappings")
 }
 
 /// Converts an attribute value to a new Python object, with a [`crate::cancel::check`] now and then.
