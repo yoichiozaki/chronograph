@@ -82,14 +82,17 @@ The baseline stays as it is, and so does every other version. The
 - **Queries**: a subset of [openCypher](https://yoichiozaki.github.io/chronograph/docs/query.html) with
   updates, [standing queries](https://yoichiozaki.github.io/chronograph/docs/standing-queries.html),
   [Datalog](https://yoichiozaki.github.io/chronograph/docs/datalog.html) and
-  [SPARQL 1.1](https://yoichiozaki.github.io/chronograph/docs/sparql.html).
+  [SPARQL](https://yoichiozaki.github.io/chronograph/docs/sparql.html) (1.1, with the triple terms of 1.2).
 - **Knowledge graphs**: [RDF 1.2](https://yoichiozaki.github.io/chronograph/docs/rdf.html),
   [RDFS and OWL 2 RL reasoning, ontology alignment and repair](https://yoichiozaki.github.io/chronograph/docs/ontology.html)
   and [SHACL](https://yoichiozaki.github.io/chronograph/docs/shacl.html) validation.
 - **[More than 300 algorithms](https://yoichiozaki.github.io/chronograph/docs/library.html)** in the
-  spirit of NetworkX, conversions from and to NetworkX, and exact
+  spirit of NetworkX, and exact
   [linear programming](https://yoichiozaki.github.io/chronograph/docs/linear-programming.html) with
   verified certificates.
+- **Conversions** from and to NetworkX, rdflib and
+  [data frames](https://yoichiozaki.github.io/chronograph/docs/semantics.html#arrow-tables)
+  (PyArrow, Polars, pandas, DuckDB).
 - **Python**: type stubs, exceptions that are also the built-in ones, the GIL released during native work,
   and workspaces that threads can share.
 
