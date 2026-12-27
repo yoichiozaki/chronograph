@@ -1,6 +1,6 @@
 # Constellation: a network that never holds still
 
-[![The page: a globe with satellites and the fastest routes from Tokyo, a counter at 52,100 versions per second, and a timeline of the last five minutes](../site/demo/constellation/preview.jpg)](https://yoichiozaki.github.io/chronograph/demo/constellation/)
+[![The page: a globe with satellites and the fastest routes from Tokyo, a counter at 50,700 versions per second, and a timeline of the last five minutes](../site/demo/constellation/preview.jpg)](https://yoichiozaki.github.io/chronograph/demo/constellation/)
 
 [Constellation](https://yoichiozaki.github.io/chronograph/demo/constellation/) runs a satellite
 network live in the browser: 4,408 satellites over 120 cities, 11,234 links at the start. A

@@ -12,7 +12,7 @@ a query, equals a fresh computation on the same version. The path itself may be
 where there are several, and PageRank stays within its error bound. No answer depends on hash order or
 threads.
 
-[![Constellation in a browser: a globe with satellites and the fastest routes from Tokyo, a counter at 52,100 versions per second, and a timeline of the last five minutes](https://yoichiozaki.github.io/chronograph/demo/constellation/preview.jpg)](https://yoichiozaki.github.io/chronograph/demo/constellation/)
+[![Constellation in a browser: a globe with satellites and the fastest routes from Tokyo, a counter at 50,700 versions per second, and a timeline of the last five minutes](https://yoichiozaki.github.io/chronograph/demo/constellation/preview.jpg)](https://yoichiozaki.github.io/chronograph/demo/constellation/)
 
 [Constellation](https://yoichiozaki.github.io/chronograph/demo/constellation/), above, runs in your
 browser: every link that appears between its satellites, disappears or changes its latency is a version of

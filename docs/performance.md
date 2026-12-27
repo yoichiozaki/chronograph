@@ -149,6 +149,11 @@ independent oracle (0 mismatches).
    sooner (0.65 → 0.95×). The [0.4.0 index runs](#040-index-runs) also measure the new spanning
    forest and dominator trees.
 
+11. **0.5, against 0.4.0 in the same night.** Shortest paths and connectivity take what they took
+   (geometric means 0.98–1.01 for B and C, where method A drifted by 0.97). Of the analytics indexes,
+   updates take 0.87 (maximum flow) to 1.18 times as long (triangles) and fresh builds 0.99 to 1.12 times;
+   the speedups changed by −20% to +11%, and one doubled. See [0.5 against 0.4.0](#05-against-040).
+
 All predeclared tests pass on smoke, standard (every run) and the reduced target runs. The first
 standard run of 0.1 (`standard-20261220`) exposed the slow recomputation path; the fix is described
 in [decision 16](decisions.md) and the before/after tables below keep both comparisons.
@@ -2255,6 +2260,46 @@ tree, so the update rebuilds before any search: 0.99–1.03×), and dominator-tr
 scenarios: 0.80×). On `cfg` dominator updates were 15.2× (insertions) and 4.42× (deletions) faster
 than fresh builds.
 
+### 0.5 against 0.4.0
+
+A check that the work on 0.5 has not made the indexes slower: 0.4.0 (commit `58a0011`) and 0.5 (commit
+`f04804bf`) ran one after the other in the same night, on the performance cores and without other builds. Every
+result was verified. All ratios are 0.5 over 0.4.0, geometric means over workload × cohort cells, so
+below 1 is faster.
+
+Shortest paths and connectivity, runs `standard-20261228-04` and `standard-20261228-05` (`scripts/bench.py --profile
+standard --families stream --reps 2 --warmup 0 --generator gen-v2`), median branch→probe time. Method A does not
+use the library, so its ratio shows how much the machine drifted:
+
+| kind | cells | A: copy | B: fresh index on a branch | C: index moved to the branch |
+|---|---:|---:|---:|---:|
+| shortest paths | 30 | 0.97 (0.87–1.03) | 0.98 (0.92–1.02) | 0.98 (0.86–1.08) |
+| connectivity | 10 | 0.97 (0.90–1.01) | 0.98 (0.87–1.03) | 1.01 (0.87–1.06) |
+
+The analytics indexes, runs `indexes-standard-20261227-04` and `indexes-standard-20261228-05v2`
+(`scripts/bench_indexes.py --profile standard --reps 3 --generator gen-v2`):
+
+| index | cells | fresh build (B) | update (C) | updates of single cells |
+|---|---:|---:|---:|---|
+| strong components | 10 | 1.04 | 1.16 | 1.02 (`components` insert) to 1.28 (`chain` delete: 12.2 → 15.6 µs) |
+| triangles | 10 | 1.09 | 1.18 | 1.07 (`components` insert) to 1.34 (`chain` insert: 41.9 → 56.1 µs) |
+| core numbers | 10 | 0.99 | 1.02 | 0.96 (`components` insert) to 1.10 (`ring` insert: 112 → 123 µs) |
+| maximum flow | 10 | 1.02 | 0.87 | 0.40 (`ring` delete: 28.1 → 11.1 µs) to 1.28 (`hub` insert: 12.1 → 15.4 µs) |
+| spanning forest | 10 | 1.12 | 1.04 | 0.96 (`ring` delete) to 1.13 (`hub` insert: 72.5 → 82.2 µs) |
+| dominator trees | 12 | 1.04 | 1.00 | 0.91 (`chain` insert) to 1.09 (`cfg` delete: 1,458 → 1,584 µs) |
+
+- The speedups stay what they were: B/C changed by −20% to +11% in all cells but one, `grid` deletions of
+  the maximum flow, where it doubled (2,746× → 5,573×).
+- Seven of the ten updates of strong components and the four small insertions into a flow take 2 to 6 µs
+  more than before, those of triangles 4 to 19 µs. New in every update of these indexes are a sort of its
+  changes by their IDs, so that branches which somebody has dropped long ago no longer decide what it does
+  ([decision 110](decisions.md)), and the polls that let a call be [stopped](#cancellation-05). The two were
+  not measured apart. Fresh builds have them, too.
+- Deletions from a flow take half the time or less on `ring`, `grid` and `chain`, because an update shares
+  every part of the cut's source side in which nothing changes.
+- One cell changed its mode, not its time: deletions on `components` start from a flow of 0, which is solved
+  from zero and now called a rebuild (100% → 4% incremental, 0.99× → 1.02×).
+
 ## Algorithm library against NetworkX (0.3)
 
 Run `library-standard-20261221` (`scripts/bench_library.py --profile standard`). Every case runs a
@@ -3370,66 +3415,60 @@ the curation commits stayed incremental and that the merge finds the semantic co
 timed step it compares the reasoner, the validator and the standing query of each of the 7 versions that
 the timed steps made with fresh ones (those of the table, where it has one): every entailed and every
 inferred triple, the unsatisfiable classes, the inconsistencies and every field of every validation result
-as sets, and the standing query as a table, its columns and its rows in their order. On the day of the
-figures below it compared less: the numbers of triples and of results of the integrated version, and the
-reasoner after the curation commits. A run with all 21 comparisons on 2026-12-26 found no difference, nor
-did one on 2026-12-27 that compares the order too. The browser column is the page's own timing table
+as sets, and the standing query as a table, its columns and its rows in their order. None of these 21
+comparisons per run found a difference. The browser column is the page's own timing table
 (`window.studio.timings`) from three runs of `tests/site/ontology_studio_browser.mjs` in headless Chrome
-159 on the built site. Windows 11, Intel Core i7-12700K, Node.js 26.15.1, Rust 1.100.1, 2026-12-23; other
-builds were running on the machine, so the times are indicative. The raw output is under the ignored
-`build/bench-ontology-studio/`.
+159 on the built site. Windows 11, performance cores of an Intel Core i7-12700K, Node.js 26.15.1, Rust
+1.100.1, 2026-12-27, commit f04804bf. The raw output is under the ignored `build/bench-ontology-studio/`.
 
 | Step | Node.js median | Range | Chrome median (3 runs) |
 |---|---:|---:|---:|
-| engine: compile and instantiate (Chrome: with the fetch) | 7.74 ms | 7.41–8.89 ms | 62.4 ms |
-| load: parse both ontologies, the shapes and the case reports | 26.2 ms | 24.8–28.1 ms | 47.0 ms |
-| reason: build on the clinic's ontology | 53.9 ms | 52.8–57.3 ms | 70.4 ms |
-| align | 27.9 ms | 27.3–29.0 ms | 41.6 ms |
-| integrate (without repair) | 161.6 ms | 158.2–165.5 ms | 180.2 ms |
-| reason: follow the integration (`index_at`, rebuilt then; see below) | 175.0 ms | 173.5–178.7 ms | 180.2 ms |
-| validate: follow the integration (`index_at`, rebuilds) | 6.87 ms | 6.65–7.53 ms | 7.8 ms |
-| reason: fresh build on the integrated version | 143.8 ms | 142.8–148.8 ms | |
-| validate: fresh validation of the integrated version | 4.91 ms | 4.65–5.22 ms | |
-| repair (exact, on the integrated version) | 207.2 ms | 205.1–209.1 ms | |
-| commit the repair: reasoner update | 22.6 ms | 21.7–23.5 ms | |
-| commit the repair: validator update | 0.33 ms | 0.29–0.37 ms | |
-| curation commit: reasoner update (mean of a reject and an accept) | 18.2 ms | 18.1–18.8 ms | |
-| curation commit: validator update | 0.06 ms | 0.06–0.06 ms | |
-| curation commit: alignment standing query update | 0.09 ms | 0.08–0.10 ms | |
-| reason: fresh build after the curation commit | 143.7 ms | 141.6–144.4 ms | |
-| merge alice into main (with the index updates) | 27.7 ms | 27.0–28.2 ms | |
-| resolve the conflict and merge bob (with the index updates) | 53.4 ms | 52.1–68.8 ms | |
-| SPARQL: the uncoded diagnoses (a property path) | 4.72 ms | 4.53–5.17 ms | |
-| export: Turtle with provenance | 9.10 ms | 8.85–9.70 ms | |
-| export: Turtle with the entailments | 149.7 ms | 143.7–164.4 ms | |
-| the page, from navigation to ready | | | 974 ms (931–1,222) |
+| engine: compile and instantiate (Chrome: with the fetch) | 10.7 ms | 9.92–11.9 ms | 87.0 ms |
+| load: parse both ontologies, the shapes and the case reports | 17.0 ms | 16.0–19.0 ms | 43.4 ms |
+| reason: build on the clinic's ontology | 51.1 ms | 49.7–51.4 ms | 67.8 ms |
+| align | 31.0 ms | 29.6–31.9 ms | 46.8 ms |
+| integrate (without repair) | 167.1 ms | 161.5–170.0 ms | 190.8 ms |
+| reason: follow the integration (`index_at`) | 116.4 ms | 115.0–123.9 ms | 124.3 ms |
+| validate: follow the integration (`index_at`, rebuilds) | 8.32 ms | 8.14–8.67 ms | 10.3 ms |
+| reason: fresh build on the integrated version | 131.8 ms | 128.7–135.3 ms | |
+| validate: fresh validation of the integrated version | 6.00 ms | 5.92–6.32 ms | |
+| repair (exact, on the integrated version) | 236.5 ms | 228.8–241.3 ms | |
+| commit the repair: reasoner update | 4.50 ms | 4.44–4.70 ms | |
+| commit the repair: validator update | 0.34 ms | 0.32–0.35 ms | |
+| curation commit: reasoner update (mean of a reject and an accept) | 0.41 ms | 0.38–0.43 ms | |
+| curation commit: validator update | 0.04 ms | 0.04–0.05 ms | |
+| curation commit: alignment standing query update | 0.10 ms | 0.10–0.11 ms | |
+| reason: fresh build after the curation commit | 130.4 ms | 129.5–133.2 ms | |
+| merge alice into main (with the index updates) | 9.36 ms | 8.86–9.68 ms | |
+| resolve the conflict and merge bob (with the index updates) | 16.3 ms | 15.6–17.0 ms | |
+| SPARQL: the uncoded diagnoses (a property path) | 3.36 ms | 3.21–3.65 ms | |
+| export: Turtle with provenance | 9.94 ms | 9.41–10.5 ms | |
+| export: Turtle with the entailments | 198.7 ms | 194.9–210.7 ms | |
+| the page, from navigation to ready | | | 1,124 ms (1,103–1,337) |
 
-- The page is ready about a second after navigation, and the engine's share of that (load,
-  align, integrate, reason and validate, about 0.53 s in Chrome) is roughly half; the rest is
+- The page is ready about 1.1 seconds after navigation, and the engine's share of that (load,
+  align, integrate, reason and validate, about 0.49 s in Chrome) is a bit less than half; the rest is
   fetching the module and the data and rendering.
 - After the integration, every commit moves the three indexes incrementally: a curation commit
-  updates the reasoner in 18 ms against 144 ms for a fresh build (7.9 times faster), the validator
-  in 0.06 ms against 4.9 ms, and the alignment's standing query in 0.09 ms.
-- Nearly all of these 18 ms went into the answer of `index_at`: it has the numbers of entailed and
-  inferred triples, and every one of them was listed to be counted. A reasoner keeps the numbers now. On
-  2026-12-27, with other builds running, the script gave 18.9 ms before this change and 0.46 ms after it
-  for a curation commit, 23.4 and 4.3 ms for the repair, and 165 and 149 ms for the fresh build on the
-  integrated version. On larger data it matters more: after ten new triples in 360,000 entailed ones
-  (60,000 people with a class, a name and somebody they know, RDFS), `index_at` took 544 ms and takes
-  0.37 ms.
-- The adverse case is the integration itself (1,881 changed facts). On the day of the table, the update
-  of the reasoner exceeded its work budget and rebuilt, which took 22% longer than a fresh build (175
-  against 144 ms). Since an update [estimates its losses](#when-an-update-gives-up-05), it goes through. On
-  2026-12-27 the module of commit c56cb556 and that of this change ran in turn under Node.js, four times
-  with 7 repetitions each and beside other work on the machine. The medians were 188–206 ms before and
-  143–167 ms after, 1.18–1.24 and 0.90–1.02 times a fresh build in the same run. The validator still
-  rebuilds, because the search for the focus nodes that the integration reaches takes more than half a
-  validation (7.1–7.9 ms before and 7.2–7.6 ms after, against 4.7–5.1 ms for a fresh one), and so does
-  the alignment's standing query.
-- The exact repair costs about one and a half fresh reasoners: it builds one on the version's
+  updates the reasoner in 0.41 ms against 130 ms for a fresh build (320 times faster), the validator
+  in 0.04 ms against 6.0 ms, and the alignment's standing query in 0.10 ms.
+- That commit took the reasoner 18 ms on 2026-12-23, nearly all of it for the answer of `index_at`: it has
+  the numbers of entailed and inferred triples, and every one of them was listed to be counted. A
+  reasoner keeps the numbers now. On larger data it matters more: after ten new triples in 360,000
+  entailed ones (60,000 people with a class, a name and somebody they know, RDFS), `index_at` took
+  544 ms and takes 0.37 ms.
+- The largest change is the integration itself (1,881 changed facts), and the reasoner follows it in 0.88
+  of the time of a fresh build. On 2026-12-23 the update exceeded its work budget and rebuilt, which took
+  22% longer than a fresh build; since then an update [estimates its losses](#when-an-update-gives-up-05).
+  The validator rebuilds, because the search for the focus nodes that the integration reaches takes
+  more than half a validation (8.3 ms in all, against 6.0 ms for a fresh one), and so does the
+  alignment's standing query.
+- The exact repair costs about 1.8 fresh reasoners: it builds one on the version's
   ontologies and then makes 20 incremental updates while it minimizes the conflicts.
-- WebAssembly in Chrome took 1.0–1.8 times as long as in Node.js for the same steps (one thread
-  in both).
+- An export with the entailments counts what it wrote in the graph, for every format alike. That is the
+  first SPARQL query on the new version and about 50 ms of the 199.
+- WebAssembly in Chrome took 1.1–1.5 times as long as in Node.js for the same steps (one thread
+  in both), and 2.6 times for loading the documents.
 
 ## A version per event (0.5)
 
@@ -3537,34 +3576,29 @@ link from another node, that is with two triples. Before anything is timed, all 
 must give the same content digest or equal Arrow tables, with the same names, types and order of the
 columns. Medians and ranges of 5 repetitions in
 changing order, in one process on the performance cores, with the garbage collector off inside the
-timed calls. Windows 11, Intel Core i7-12700K, CPython 3.13.2, PyArrow 26.0.1, rdflib 7.6.0,
-2026-12-27; other builds took about three quarters of the processor time, so the times are
-indicative. The raw output is under the ignored `build/bench/`.
+timed calls. Windows 11, Intel Core i7-12700K, CPython 3.13.17, PyArrow 26.0.1, rdflib 7.6.0,
+2026-12-27, commit f04804bf. The raw output is under the ignored `build/bench/`.
 
 | Task | Way | ms (range) | Compared with the first |
 |---|---|---:|---:|
-| edges in | `from_arrow(table)` | 856 (695–1,089) |  |
-|  | `from_edges` with the rows of the table | 2,271 (2,036–2,681) | 2.7× |
-|  | `from_edges` with a list of tuples | 1,892 (1,726–2,636) | 2.2× |
-| edges in, 3 attributes | `from_arrow(table)` | 3,034 (2,677–4,313) |  |
-|  | `from_edges` with the rows of the table | 7,598 (7,046–8,531) | 2.5× |
-|  | `from_edges` with a list of tuples | 6,039 (5,339–6,423) | 2.0× |
-| parallel edges in, 3 attributes | `from_arrow(table)` | 3,359 (2,883–4,186) |  |
-|  | `from_edges` with the rows of the table | 6,734 (6,591–7,009) | 2.0× |
-|  | `from_edges` with a list of tuples | 5,122 (4,420–6,229) | 1.5× |
-| edges out | `to_arrow(snapshot)` | 249 (214–286) |  |
-|  | a table of the rows of `edges()` | 569 (527–632) | 2.3× |
-| edges out, 3 attributes | `to_arrow(snapshot)` | 1,040 (954–1,123) |  |
-|  | a table of the rows of `edges()` | 1,832 (1,742–1,998) | 1.8× |
-| triples in | `rdf.from_rdflib(graph)` | 1,375 (1,310–1,401) |  |
-|  | `rdf.parse` of the N-Triples that rdflib writes | 1,697 (1,611–1,839) | 1.2× |
-| triples out | `rdf.to_rdflib(snapshot)` | 1,822 (1,692–1,920) |  |
-|  | rdflib parsing `rdf.serialize(snapshot)` | 3,714 (3,512–3,913) | 2.0× |
+| edges in | `from_arrow(table)` | 435 (373–469) |  |
+|  | `from_edges` with the rows of the table | 1,319 (1,265–1,330) | 3.0× |
+|  | `from_edges` with a list of tuples | 1,060 (1,016–1,248) | 2.4× |
+| edges in, 3 attributes | `from_arrow(table)` | 2,133 (1,955–2,251) |  |
+|  | `from_edges` with the rows of the table | 5,121 (4,892–5,371) | 2.4× |
+|  | `from_edges` with a list of tuples | 4,304 (4,090–4,538) | 2.0× |
+| parallel edges in, 3 attributes | `from_arrow(table)` | 2,213 (2,071–2,260) |  |
+|  | `from_edges` with the rows of the table | 4,380 (4,248–4,591) | 2.0× |
+|  | `from_edges` with a list of tuples | 3,470 (3,367–3,508) | 1.6× |
+| edges out | `to_arrow(snapshot)` | 174 (166–196) |  |
+|  | a table of the rows of `edges()` | 411 (395–431) | 2.4× |
+| edges out, 3 attributes | `to_arrow(snapshot)` | 761 (741–779) |  |
+|  | a table of the rows of `edges()` | 1,440 (1,417–1,484) | 1.9× |
+| triples in | `rdf.from_rdflib(graph)` | 660 (630–720) |  |
+|  | `rdf.parse` of the N-Triples that rdflib writes | 907 (864–1,355) | 1.4× |
+| triples out | `rdf.to_rdflib(snapshot)` | 1,663 (1,493–1,880) |  |
+|  | rdflib parsing `rdf.serialize(snapshot)` | 3,700 (3,405–3,787) | 2.2× |
 
-- The tables of the rows of `edges()` were measured without a schema, so PyArrow inferred `int64` for the
-  weights, and the attributes came in another order than from `to_arrow`. The script now gives them the
-  schema of `to_arrow`. That takes no longer: 666 ms against 650 ms, and with three attributes 2,202 ms
-  against 2,200 ms (medians of 9 repetitions in turns, on a busier machine than for the table).
 - A table saves the objects of its rows and their conversion. What is left is the graph itself, which
   all ways build alike: the more of it there is per row, the smaller the difference.
 - The attributes of a batch are now set with one lookup per edge ([decision 94](decisions.md)), for

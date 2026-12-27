@@ -266,24 +266,20 @@ three steps, with the page updated between them, and takes about a second.
 Median times on the bundled data, measured with `node scripts/bench_ontology_studio.mjs` (7
 repetitions after a warm-up, a fresh module instance each, Node.js 26.15.1) and in the page itself
 (`window.studio.timings`, three runs of the headless check in Chrome 159), on Windows 11 x86-64
-(i7-12700K). Other builds ran on the machine at the same time, so the numbers are indicative;
-[performance](performance.md#ontology-studio-05) has the full table and the method.
+(i7-12700K), 2026-12-27; [performance](performance.md#ontology-studio-05) has the full table and the method.
 
 | Step | Node.js | Chrome |
 |---|---:|---:|
-| load: parse both ontologies, the shapes and the case reports | 26 ms | 47 ms |
-| align | 28 ms | 42 ms |
-| integrate (without repair) | 162 ms | 180 ms |
-| reason over the integrated version (`index_at`, a rebuild at that time) | 175 ms | 180 ms |
-| the page, from navigation to ready (fetches included) | — | 974 ms |
-| a curation commit: reasoner / validator / alignment query update | 0.5 / 0.06 / 0.09 ms | — |
+| load: parse both ontologies, the shapes and the case reports | 17 ms | 43 ms |
+| align | 31 ms | 47 ms |
+| integrate (without repair) | 167 ms | 191 ms |
+| reason over the integrated version (`index_at`) | 116 ms | 124 ms |
+| the page, from navigation to ready (fetches included) | — | 1,124 ms |
+| a curation commit: reasoner / validator / alignment query update | 0.41 / 0.04 / 0.10 ms | — |
 
-A fresh reasoner on the integrated version takes 144 ms, against 0.5 ms for the incremental update of a
-curation commit (measured again after [a change](performance.md#ontology-studio-05) that brought it down
-from 18 ms); a fresh validation takes 4.9 ms, against 0.06 ms for the update.
-Moving the reasoner onto the integration itself took longer than a fresh build when these times
-were taken (175 against 144 ms), because the update gave up and rebuilt. It goes through now, in
-about the time of a fresh build (0.90 to 1.02 times).
+A fresh reasoner on the integrated version takes 132 ms, against 0.41 ms for the incremental update of a
+curation commit; a fresh validation takes 6.0 ms, against 0.04 ms for the update. Moving the reasoner onto
+the integration itself, 1,881 changed facts, takes 0.88 of the time of a fresh build.
 
 ## Accessibility
 

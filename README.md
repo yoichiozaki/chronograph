@@ -11,7 +11,7 @@ repositories, Cypher queries and updates, RDF 1.2 and SPARQL, ontology alignment
 programming, 300+ algorithms, data frames in and out, a WebAssembly build with a browser playground
 and GPU kernels round it out. A Rust core with Python bindings; no service, credentials or network needed.
 
-[![Constellation in a browser: a globe with satellites and the fastest routes from Tokyo, a counter at 52,100 versions per second, and a timeline of the last five minutes](site/demo/constellation/preview.jpg)](https://yoichiozaki.github.io/chronograph/demo/constellation/)
+[![Constellation in a browser: a globe with satellites and the fastest routes from Tokyo, a counter at 50,700 versions per second, and a timeline of the last five minutes](site/demo/constellation/preview.jpg)](https://yoichiozaki.github.io/chronograph/demo/constellation/)
 
 **A graph that never holds still, [live in your browser](https://yoichiozaki.github.io/chronograph/demo/constellation/):**
 4,408 satellites fly over 120 cities. Every link that appears, disappears or changes its latency is
@@ -243,7 +243,9 @@ cycles of `components`, 0.99× for zero flows and 0.95× on `chain`, where every
 rebuilds ([performance](docs/performance.md#040-index-runs)); the new spanning-forest and
 dominator-tree indexes were 12.8–498× and 4.4–705× faster than fresh builds except on path-shaped
 forests (0.63–1.45×), on deletions under shallow dominator trees, which rebuild (0.99–1.03×), and on
-insertions that make whole components reachable (0.80×). The 0.4 [GPU kernels](docs/gpu.md) ran 2.6–17× faster than the CPU
+insertions that make whole components reachable (0.80×). Measured beside 0.4.0 in the same night, 0.5 takes as
+long for shortest paths and connectivity (geometric means 0.98–1.01) and keeps the speedups of the
+other indexes within −20% and +11% ([check](docs/performance.md#05-against-040)). The 0.4 [GPU kernels](docs/gpu.md) ran 2.6–17× faster than the CPU
 functions on a 1,000,000-node, 5,000,000-arc graph (GTX 1650 against one i7-12700K core, every
 run checked against the CPU) and 0.98–2.3× on a 20,000-node graph.
 
