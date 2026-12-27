@@ -71,7 +71,10 @@ Versioned knowledge graphs, live queries and exact optimization
   `datalog` operations.
 - **Ontology toolkit** ([ontologies](docs/ontology.md); [decision 68](docs/decisions.md)):
   `chronograph.ontology` reasons over RDF snapshots with RDFS and the OWL 2 RL/RDF rules
-  (tables 4–7 and 9; the datatype rules are excluded), shipped as built-in Datalog programs.
+  (tables 4–9), shipped as built-in Datalog programs. Literals stand for their data values: `1`,
+  `"01"^^xsd:int` and `1.0` are the same, cardinalities may have any lexical form, and literals that
+  their datatype or a range excludes are inconsistencies
+  ([decision 99](docs/decisions.md)).
   `reasoner(snapshot, profile, *, graph=…, policy=…)` returns a `Reasoner` over the default graph,
   a named graph or a union of graphs, with the entailed triples,
   `is_subclass`, `subsumptions`, `equivalent_classes`, `unsatisfiable_classes` (a fresh
@@ -91,28 +94,32 @@ Versioned knowledge graphs, live queries and exact optimization
   mutation controls; the `ontology_bench` example measures reasoning updates,
   alignment quality and repairs.
 - **SHACL validation kept current across versions** ([SHACL](docs/shacl.md);
-  [decision 69](docs/decisions.md)): `chronograph.shacl` validates the RDF a snapshot holds
-  against a SHACL Core shapes graph (W3C Recommendation, 2017): every target kind (subclasses
-  and implicit class targets included), node and property shapes with every path form, every
-  Core constraint component, severities, messages and `sh:deactivated`.
+  [decisions 69 and 99](docs/decisions.md)): `chronograph.shacl` validates the RDF a snapshot holds
+  against a SHACL shapes graph (W3C Recommendation, 2017). Of SHACL Core that is every target kind
+  (subclasses and implicit class targets included), node and property shapes with every path form,
+  every constraint component, severities, messages and `sh:deactivated`. Of SHACL-SPARQL it is
+  constraints that are queries (`sh:sparql`) and constraint components of one's own with `SELECT` and
+  `ASK` validators, on the library's SPARQL engine, with values in the messages. Shapes may refer to
+  themselves where no negation is on the way back.
   `shacl.validator(data, shapes, *, policy="conservative", graph=None)` returns a `Validator`
   (`conforms`, `results`, `results_for`, `report()`, `at`, `with_policy`, `mode`, `stats`).
   `graph` selects the data graph, and that of `shacl.Shapes` the shapes graph: the default graph, a
   named graph or a union, so ontology, shapes and data can share one versioned dataset.
   `at(target)` equals a fresh validation and validates again only the (shape, focus node) pairs
   whose targets or reads the commits' changes touch, found by a backward search along the
-  shapes' paths; class-hierarchy changes that matter and updates over their work budget rebuild
-  with a reason, and results live in a persistent tree shared between versions. `sh:pattern`
+  shapes' paths and the patterns of their queries; class-hierarchy changes that matter and updates
+  over their work budget rebuild with a reason, and results live in a persistent tree shared between
+  versions. `sh:pattern`
   uses the new std-only `chronograph_core::regex`: XML Schema / XPath regular expressions (flags
   `s`, `m`, `i`, `x`, `q`, Unicode 18.0 categories and blocks, `fn:replace`) matched in linear
   time. Rust: `chronograph_core::shacl` (`Shapes`, `Validator`, `ValidationResult`,
   `ValidationReport`, `ShaclStats`, `Path`, `validate`) and `chronograph_core::regex` (`Regex`,
   `Match`); WebAssembly: the `shacl` index kind and the `shacl_validate` and `shacl_report`
-  operations. The 98 SHACL Core tests of the W3C test suite are vendored with their license and
-  all pass; pyshacl, pinned in `requirements-test.txt`, is the Python tests' oracle; the
+  operations. The SHACL tests of the W3C test suite are vendored with their license: all 98 of SHACL
+  Core pass, and 22 of the 23 of SHACL-SPARQL (the other one needs the optional `$shapesGraph`).
+  pyshacl, pinned in `requirements-test.txt`, is the Python tests' oracle; the
   `shacl_updates` example measures fresh against incremental validation on 131,364 triples. The
-  Unicode tables come with the Unicode License v3 notice in THIRD-PARTY-NOTICES.txt. Eleven
-  mutation controls.
+  Unicode tables come with the Unicode License v3 notice in THIRD-PARTY-NOTICES.txt.
 - **Statements that change a workspace, and the full read pipeline of the query language**
   ([query language](docs/query.md#changing-a-workspace); [decision 66](docs/decisions.md)).
   `cg.execute(graph, text, params=None)` runs `CREATE`, `MERGE` (with `ON CREATE SET` and
@@ -700,9 +707,12 @@ Versioned knowledge graphs, live queries and exact optimization
   of a lane no longer drop the focus (#418), and rows of tables that only a click could choose have a
   link or a button. A negative `--budget` and a `--density` that is not a
   positive finite number are usage errors, and `Params` refuses them too; they made reports of plans
-  that nobody could build, or tracebacks (#393). Its tables scroll in frames of their own on a phone,
-  where they widened the page or stuck out of their boxes, and the labels of the time axis no longer
-  run into each other there (#383).
+  that nobody could build, or tracebacks (#393). The *Plan* view calls a portfolio the best one only
+  where the search has proved it; after a search that stopped, or without one (`--exact-limit 0`), it
+  gives a bound (#490). It says for which share of the hazards a sample stands that leaves strata out
+  (`--plan-floor 0`), where it promised all of them (#509). Its tables scroll in frames of their own on a
+  phone, where they widened the page or stuck out of their boxes, and the labels of the time axis no
+  longer run into each other there (#383).
 - **Constellation.** Every version that the page counts as open can be opened. Several changes can fall
   into one microsecond, and a moment stands only for the last of them: of the 102,568 versions of the
   first minute, 2,881 could not be reached. Versions now have numbers, to type or to step through with

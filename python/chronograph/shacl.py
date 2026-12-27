@@ -1,8 +1,9 @@
-"""SHACL Core validation of RDF snapshots, kept current as the data changes.
+"""SHACL validation of RDF snapshots, kept current as the data changes.
 
 :class:`Shapes` compiles a shapes graph (SHACL Core, W3C Recommendation 2017: every target
 kind, node and property shapes with every path form, all Core constraint components,
-severities, messages and ``sh:deactivated``). :func:`validator` validates a snapshot that
+severities, messages and ``sh:deactivated``; and SHACL-SPARQL: constraints and constraint
+components that are SPARQL queries). :func:`validator` validates a snapshot that
 holds RDF (see :mod:`chronograph.rdf`), or everything that a reasoner entails from one (see
 :mod:`chronograph.ontology`), and returns a :class:`Validator`, an index that follows
 versions with :meth:`Validator.at`: only the focus nodes whose results a change can affect are
@@ -73,9 +74,11 @@ class ValidationResult(NamedTuple):
     path: str | None
     """``sh:resultPath``: the predicate IRI of a predicate path, any other path in SPARQL property
     path syntax with full IRIs (``^<http://ex/p>``, ``<http://ex/p>/<http://ex/q>``), the predicate
-    of a triple that ``sh:closed`` does not allow, or ``None``."""
+    of a triple that ``sh:closed`` does not allow, the IRI that a SPARQL query has as its ``?path``,
+    or ``None``."""
     value: str | None
-    """``sh:value``: the value node that caused the result, if any."""
+    """``sh:value``: the value node that caused the result, or the ``?value`` of a SPARQL query, if
+    any."""
     source_shape: str
     """``sh:sourceShape``."""
     constraint_component: str
@@ -83,7 +86,11 @@ class ValidationResult(NamedTuple):
     severity: str
     """``sh:resultSeverity``: :data:`VIOLATION` unless the shape says otherwise."""
     messages: tuple[str, ...]
-    """``sh:resultMessage``: the shape's ``sh:message`` literals."""
+    """``sh:resultMessage``: the shape's ``sh:message`` literals, or the message that a SPARQL query,
+    its constraint or its constraint component has for the result."""
+    source_constraint: str | None = None
+    """``sh:sourceConstraint``: the SPARQL-based constraint, a value of ``sh:sparql``; ``None`` for
+    other constraints."""
 
 
 @dataclass(frozen=True)
@@ -125,7 +132,9 @@ class Shapes:
 
     Every shape of the graph is checked, whether or not a target leads to it:
     :class:`~chronograph.InvalidValueError` for a shapes graph that is not well-formed (with the
-    reason: an ill-formed parameter, list or path, recursive shapes, an invalid ``sh:pattern``),
+    reason: an ill-formed parameter, list or path, shapes that are recursive through a negation such
+    as ``sh:not``, an invalid ``sh:pattern``, a SPARQL query that is not valid or that SHACL does not
+    allow),
     :class:`~chronograph.RdfSyntaxError` for a malformed document."""
 
     __slots__ = ("_native",)
@@ -173,8 +182,10 @@ class Shapes:
         return f"Shapes(shapes={self.shape_count}, targeted={len(self.targeted_shapes)})"
 
 
-def _results(rows: list[tuple[str, str | None, str | None, str, str, str, list[str]]]) -> list[ValidationResult]:
-    return [ValidationResult(f, p, v, s, c, sev, tuple(m)) for f, p, v, s, c, sev, m in rows]
+def _results(
+    rows: list[tuple[str, str | None, str | None, str, str, str, list[str], str | None]],
+) -> list[ValidationResult]:
+    return [ValidationResult(f, p, v, s, c, sev, tuple(m), q) for f, p, v, s, c, sev, m, q in rows]
 
 
 class Validator:
@@ -198,8 +209,8 @@ class Validator:
 
     @property
     def results(self) -> list[ValidationResult]:
-        """Every result, sorted by focus node, source shape, component, path, value, severity and
-        messages (a new list on every access)."""
+        """Every result, sorted by focus node, source shape, component, path, value, severity,
+        messages and source constraint (a new list on every access)."""
         return _results(self._native.results())
 
     @property
@@ -341,8 +352,8 @@ def validator(
 
     :class:`~chronograph.GraphKindError` unless ``data`` is a directed multigraph,
     :class:`~chronograph.InvalidValueError` for an unknown policy, a ``graph`` that is neither an
-    IRI nor a blank node, no graph at all, a ``graph`` with a reasoner, or an ill-formed shapes
-    graph."""
+    IRI nor a blank node, no graph at all, a ``graph`` with a reasoner, an ill-formed shapes
+    graph, or a SPARQL query that reports a failure."""
     if not isinstance(shapes, Shapes):
         shapes = Shapes(shapes)
     if isinstance(data, Reasoner):

@@ -91,6 +91,7 @@ fn result_json(r: &ValidationResult) -> Json {
                     .collect(),
             ),
         ),
+        ("source_constraint", opt(r.source_constraint())),
     ])
 }
 
@@ -258,7 +259,7 @@ mod tests {
         let read = ok(&mut s, r#"{"op":"index_read","index":2}"#);
         assert_eq!(
             read.to_text(),
-            r#"{"conforms":false,"results":[{"focus_node":"http://ex/a","path":"http://ex/name","value":null,"source_shape":"_:g0","constraint_component":"http://www.w3.org/ns/shacl#MinCountConstraintComponent","severity":"http://www.w3.org/ns/shacl#Violation","messages":["\"a name\"@en"]}]}"#
+            r#"{"conforms":false,"results":[{"focus_node":"http://ex/a","path":"http://ex/name","value":null,"source_shape":"_:g0","constraint_component":"http://www.w3.org/ns/shacl#MinCountConstraintComponent","severity":"http://www.w3.org/ns/shacl#Violation","messages":["\"a name\"@en"],"source_constraint":null}]}"#
         );
         let none = ok(
             &mut s,

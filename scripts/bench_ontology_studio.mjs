@@ -18,7 +18,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { load } from "../site/playground/chronograph.js";
 import { ALIGNMENT_QUERY, Studio } from "../site/demo/ontology/studio.js";
-import { COUNT, PATH, measured, readOptions, runScript, writeReport } from "./demo_bench.mjs";
+import { COUNT, PATH, measured, median, readOptions, runScript, writeReport } from "./demo_bench.mjs";
 
 const OPTIONS = {
   repetitions: [COUNT, 7],
@@ -28,8 +28,10 @@ const OPTIONS = {
 const data = new URL("../site/demo/ontology/data/", import.meta.url);
 const bundle = await Studio.readBundle((name) => readFile(new URL(name, data), "utf8"));
 
-/** What an index answers, a list per question. Two answers are equal if they have the same items, in any
- * order. */
+/** What an index answers, a list per question. Two answers of the reasoner or the validator are equal if
+ * they have the same items, in any order. The standing query is a table: its columns say what the values
+ * of a row mean, and its ORDER BY puts every row in one place. */
+const ORDERED = "alignment";
 const ANSWERS = {
   reasoner: (cg, index) => ({
     "entailed triples": cg.call("index_read", { index, query: "triples" }).triples,
@@ -51,7 +53,8 @@ const ANSWERS = {
 function compare(cg, what, kind, maintained, fresh) {
   const [ours, theirs] = [maintained, fresh].map((index) => ANSWERS[kind](cg, index));
   for (const question of Object.keys(ours)) {
-    const [a, b] = [ours, theirs].map((answers) => answers[question].map((item) => JSON.stringify(item)).sort());
+    const [a, b] = [ours, theirs].map((answers) => answers[question].map((item) => JSON.stringify(item)));
+    if (kind !== ORDERED) for (const items of [a, b]) items.sort();
     const at = a.findIndex((text, i) => text !== b[i]);
     if (a.length !== b.length || at >= 0) {
       throw new Error(`${what}: the ${kind} that followed and a fresh one differ in their ${question}: ${a.length} and ${b.length}, first ${a[at]} and ${b[at]}`);
@@ -149,11 +152,6 @@ export function measure(cg, now) {
   const done = run(cg, now);
   return { figures: done.figures, compared: verify(cg, done) };
 }
-
-const median = (xs) => {
-  const s = [...xs].sort((a, b) => a - b);
-  return s.length % 2 ? s[(s.length - 1) / 2] : (s[s.length / 2 - 1] + s[s.length / 2]) / 2;
-};
 
 /** The script with the arguments `argv`; `once` is what a repetition does with a new engine. */
 export async function main(argv, once = measure) {

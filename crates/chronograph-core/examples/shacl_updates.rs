@@ -20,6 +20,9 @@
 //! node) pairs revalidated, `results` the results gained or lost, `copied` the result-map
 //! nodes an incremental update wrote (`-` if no update stayed incremental), `work` the
 //! dynamic update's work units (with the rebuild, if it fell back to one).
+//!
+//! The same changes are then timed with rules of the same kind that are SPARQL queries
+//! (`sh:sparql`, and a constraint component with an `ASK` query for the emails).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::{Duration, Instant};
@@ -74,6 +77,38 @@ ex:OrganizationShape a sh:NodeShape ;
   sh:targetClass ex:Organization ;
   sh:property [ sh:path ex:name ; sh:minCount 1 ; sh:maxCount 1 ] ;
   sh:property [ sh:path [ sh:inversePath ex:worksFor ] ; sh:minCount 1 ] .
+"#;
+
+const QUERIES: &str = r#"
+@prefix sh: <http://www.w3.org/ns/shacl#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+@prefix ex: <http://example.org/> .
+
+ex:queries sh:declare [ sh:prefix "ex" ; sh:namespace "http://example.org/"^^xsd:anyURI ] .
+
+ex:PersonShape a sh:NodeShape ;
+  sh:targetClass ex:Person ;
+  sh:sparql [ sh:prefixes ex:queries ; sh:select
+    "SELECT $this (COUNT(?name) AS ?value) { OPTIONAL { $this ex:name ?name } } GROUP BY $this HAVING (COUNT(?name) != 1)" ] ;
+  sh:sparql [ sh:prefixes ex:queries ; sh:select
+    "SELECT $this ?value { $this ex:age ?value FILTER (?value < 0 || ?value > 130) }" ] ;
+  sh:sparql [ sh:prefixes ex:queries ; sh:select
+    "SELECT $this ?value { $this ex:knows ?value FILTER NOT EXISTS { ?value ex:email ?email } }" ] ;
+  sh:property [ sh:path ex:email ; ex:matches "^[a-z0-9.]+@[a-z0-9]+(\\.[a-z0-9]+)+$" ] .
+
+ex:EmployeeShape a sh:NodeShape ;
+  sh:targetClass ex:Employee ;
+  sh:sparql [ sh:prefixes ex:queries ; sh:select
+    "SELECT $this { FILTER NOT EXISTS { $this ex:worksFor/ex:name ?name } }" ] .
+
+ex:OrganizationShape a sh:NodeShape ;
+  sh:targetClass ex:Organization ;
+  sh:sparql [ sh:prefixes ex:queries ; sh:select
+    "SELECT $this { FILTER NOT EXISTS { $this ex:name ?name . ?employee ex:worksFor $this } }" ] .
+
+ex:MatchesComponent a sh:ConstraintComponent ;
+  sh:parameter [ sh:path ex:matches ; sh:datatype xsd:string ] ;
+  sh:validator [ a sh:SPARQLAskValidator ; sh:ask "ASK { FILTER REGEX(STR($value), $matches) }" ] .
 "#;
 
 type Triple = (String, String, String);
@@ -390,14 +425,25 @@ fn main() {
     let (people, orgs) = if quick { (2_000, 10) } else { (20_000, 50) };
     let t = Instant::now();
     let base = Base::new(people, orgs);
-    let load = t.elapsed();
-    let shapes = Shapes::parse(SHAPES, Format::Turtle, None).unwrap();
+    println!(
+        "{} triples ({} nodes), loaded in {:.0} ms",
+        base.triples.len(),
+        base.snapshot.node_count(),
+        ms(t.elapsed()),
+    );
+    for (title, shapes) in [("SHACL Core", SHAPES), ("SPARQL queries", QUERIES)] {
+        println!("{title}:");
+        let shapes = Shapes::parse(shapes, Format::Turtle, None).unwrap();
+        run(&base, &shapes, scenarios);
+    }
+}
+
+fn run(base: &Base, shapes: &Shapes, scenarios: usize) {
     let mut builds = Vec::new();
     let mut validators = None;
     for _ in 0..3 {
         let t = Instant::now();
-        let v =
-            Validator::build_with(&base.snapshot, &shapes, UpdatePolicy::Dynamic, None).unwrap();
+        let v = Validator::build_with(&base.snapshot, shapes, UpdatePolicy::Dynamic, None).unwrap();
         builds.push(t.elapsed());
         validators = Some(v);
     }
@@ -405,10 +451,7 @@ fn main() {
     let conservative = dynamic.with_policy(UpdatePolicy::Conservative);
     let validators = [&dynamic, &conservative];
     println!(
-        "{} triples ({} nodes), loaded in {:.0} ms; {} focus nodes, {} results; fresh validation {:.1} ms (median of 3), work {}",
-        base.triples.len(),
-        base.snapshot.node_count(),
-        ms(load),
+        "  {} focus nodes, {} results; fresh validation {:.1} ms (median of 3), work {}",
         dynamic.focus_node_count(),
         dynamic.result_count(),
         ms(median(builds)),
@@ -435,7 +478,7 @@ fn main() {
             let mut row = Row::new();
             for _ in 0..scenarios {
                 let target = base.batch(insert, size, &mut rng, &mut fresh);
-                row.measure(&validators, &target, &shapes);
+                row.measure(&validators, &target, shapes);
             }
             let verb = if insert { "insert" } else { "delete" };
             row.print(&format!("{verb} {size}"));
@@ -444,15 +487,15 @@ fn main() {
     let mut row = Row::new();
     for k in 0..scenarios {
         let name = (org(k), ex("name"), string(&format!("Organization {k}")));
-        row.measure(&validators, &base.edit(&[], &[name]), &shapes);
+        row.measure(&validators, &base.edit(&[], &[name]), shapes);
     }
     row.print("organization name");
     let mut row = Row::new();
     let email = (person(0), ex("email"), string("person0@example.org"));
-    row.measure(&validators, &base.edit(&[], &[email]), &shapes);
+    row.measure(&validators, &base.edit(&[], &[email]), shapes);
     row.print("person 0's email");
     let mut row = Row::new();
     let axiom = (ex("Employee"), SUBCLASS_OF.to_string(), ex("Person"));
-    row.measure(&validators, &base.edit(&[], &[axiom]), &shapes);
+    row.measure(&validators, &base.edit(&[], &[axiom]), shapes);
     row.print("subclass axiom");
 }

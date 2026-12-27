@@ -106,6 +106,9 @@ pub(crate) enum Func {
     Upper,
     ToString,
     ToInt,
+    /// See [`LITERAL_FUNCS`].
+    DataValue,
+    IllTyped,
 }
 
 /// Built-in tests (body literals that hold or not).
@@ -114,6 +117,8 @@ pub(crate) enum TestFn {
     StartsWith,
     EndsWith,
     Contains,
+    /// See [`LITERAL_TESTS`].
+    InDatatype,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -140,13 +145,16 @@ const TESTS: [(&str, TestFn); 3] = [
     ("contains", TestFn::Contains),
 ];
 
-fn func(name: &str) -> Option<(Func, usize, bool)> {
-    FUNCS.iter().find(|f| f.0 == name).map(|f| (f.1, f.2, f.3))
-}
+/// Functions of the node IDs of RDF literals for the rule sets of this crate ([`parse_rules`]): the
+/// data value of a literal, and the datatype whose lexical space does not have it. A program of a
+/// user may give these names to relations of its own.
+const LITERAL_FUNCS: [(&str, Func, usize, bool); 2] = [
+    ("data_value", Func::DataValue, 1, false),
+    ("ill_typed", Func::IllTyped, 1, false),
+];
 
-fn test_fn(name: &str) -> Option<TestFn> {
-    TESTS.iter().find(|t| t.0 == name).map(|t| t.1)
-}
+/// The same for tests: whether a data value is one of a datatype.
+const LITERAL_TESTS: [(&str, TestFn); 1] = [("in_datatype", TestFn::InDatatype)];
 
 fn agg_fn(name: &str) -> Option<AggFn> {
     Some(match name {
@@ -156,19 +164,6 @@ fn agg_fn(name: &str) -> Option<AggFn> {
         "max" => AggFn::Max,
         _ => return None,
     })
-}
-
-/// Why a lowercase name cannot name a relation, if it cannot.
-fn reserved(name: &str) -> Option<&'static str> {
-    if matches!(name, "not" | "true" | "false") {
-        Some("a keyword")
-    } else if func(name).is_some() {
-        Some("a built-in function")
-    } else if test_fn(name).is_some() {
-        Some("a built-in test")
-    } else {
-        None
-    }
 }
 
 /// Prefixes every program starts with (a `@prefix` directive may redefine them).
@@ -446,10 +441,21 @@ struct Parser {
     /// Levels of nesting around the current token (see [`Parser::nested`]).
     depth: usize,
     in_aggregate: bool,
+    /// Whether the program may use [`LITERAL_FUNCS`] and [`LITERAL_TESTS`].
+    literals: bool,
 }
 
 /// Parses a program (see the [module documentation](super)).
 pub(crate) fn parse(src: &str) -> Result<ProgramAst> {
+    parse_with(src, false)
+}
+
+/// Parses a rule set of this crate, which may use [`LITERAL_FUNCS`] and [`LITERAL_TESTS`] as well.
+pub(crate) fn parse_rules(src: &str) -> Result<ProgramAst> {
+    parse_with(src, true)
+}
+
+fn parse_with(src: &str, literals: bool) -> Result<ProgramAst> {
     let toks = Lexer::tokens(src)?;
     let prefixes = DEFAULT_PREFIXES
         .iter()
@@ -461,6 +467,7 @@ pub(crate) fn parse(src: &str) -> Result<ProgramAst> {
         prefixes,
         depth: 0,
         in_aggregate: false,
+        literals,
     };
     let mut clauses = Vec::new();
     while *p.peek() != Tok::End {
@@ -474,6 +481,31 @@ pub(crate) fn parse(src: &str) -> Result<ProgramAst> {
 }
 
 impl Parser {
+    fn func(&self, name: &str) -> Option<(Func, usize, bool)> {
+        let literal = LITERAL_FUNCS.iter().filter(|_| self.literals);
+        let found = FUNCS.iter().chain(literal).find(|f| f.0 == name)?;
+        Some((found.1, found.2, found.3))
+    }
+
+    fn test_fn(&self, name: &str) -> Option<TestFn> {
+        let literal = LITERAL_TESTS.iter().filter(|_| self.literals);
+        let found = TESTS.iter().chain(literal).find(|t| t.0 == name)?;
+        Some(found.1)
+    }
+
+    /// Why a lowercase name cannot name a relation, if it cannot.
+    fn reserved(&self, name: &str) -> Option<&'static str> {
+        if matches!(name, "not" | "true" | "false") {
+            Some("a keyword")
+        } else if self.func(name).is_some() {
+            Some("a built-in function")
+        } else if self.test_fn(name).is_some() {
+            Some("a built-in test")
+        } else {
+            None
+        }
+    }
+
     fn peek(&self) -> &Tok {
         &self.toks[self.i].0
     }
@@ -610,7 +642,7 @@ impl Parser {
             }
             _ => return Err(syntax_error("expected a relation name", pos)),
         };
-        if let Some(what) = reserved(&name) {
+        if let Some(what) = self.reserved(&name) {
             return Err(syntax_error(
                 format!("{name:?} is {what} and cannot name a relation"),
                 pos,
@@ -692,17 +724,17 @@ impl Parser {
         if negated {
             self.next();
             if let Tok::Lower(name) = self.peek().clone()
-                && let Some(test) = test_fn(&name)
+                && let Some(test) = self.test_fn(&name)
             {
                 return self.test(test, true, pos);
             }
             return Ok(LitAst::Neg(self.atom()?));
         }
         if let Tok::Lower(name) = self.peek().clone() {
-            if let Some(test) = test_fn(&name) {
+            if let Some(test) = self.test_fn(&name) {
                 return self.test(test, false, pos);
             }
-            if func(&name).is_none() && name != "true" && name != "false" {
+            if self.func(&name).is_none() && name != "true" && name != "false" {
                 return Ok(LitAst::Atom(self.atom()?));
             }
         }
@@ -859,7 +891,7 @@ impl Parser {
             }
             Tok::Wild => Err(syntax_error("'_' cannot appear in an expression", pos)),
             Tok::Lower(name) => {
-                let Some((f, arity, variadic)) = func(&name) else {
+                let Some((f, arity, variadic)) = self.func(&name) else {
                     return Err(syntax_error(
                         format!(
                             "unknown function {name:?} (relations cannot appear in expressions)"

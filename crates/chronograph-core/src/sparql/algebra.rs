@@ -1023,6 +1023,21 @@ impl<'s> Translator<'s> {
         Ok(op)
     }
 
+    /// Treats the query to compile like the pattern of an `EXISTS`: its variables may have values
+    /// from outside.
+    pub(crate) fn open(&mut self) {
+        self.exists.push(Vec::new());
+    }
+
+    /// After [`Translator::open`] and the query: the slots of those of `vars` that it has, and
+    /// [`Exists::same`].
+    pub(crate) fn opened(&mut self, vars: &[Var]) -> (Columns, Vec<(Slot, Slot)>) {
+        let mut same = self.exists.pop().expect("an open query");
+        same.reverse();
+        let slot = |v: &Var| self.scopes[0].get(v).map(|&s| (v.clone(), s));
+        (vars.iter().filter_map(slot).collect(), same)
+    }
+
     /// Relates the variables of a subquery to those around it for the enclosing `EXISTS`, which
     /// replaces "every occurrence of a variable v in pattern by μ(v)" (section 18.6): also of
     /// those the subquery does not project.
@@ -1205,7 +1220,7 @@ pub(crate) fn scope_vars_group(g: &Group) -> Vec<Var> {
 }
 
 /// Compiles a query with translator `t` (which may hold an initial solution).
-pub(crate) fn compile_with(mut t: Translator<'_>, q: &ast::Query) -> Result<Plan> {
+pub(crate) fn compile_with(t: &mut Translator<'_>, q: &ast::Query) -> Result<Plan> {
     let (mut op, columns) = t.query(q)?;
     let output = match &q.form {
         Form::Select { .. } => Output::Select(columns.clone()),
@@ -1235,6 +1250,6 @@ pub(crate) fn compile_with(mut t: Translator<'_>, q: &ast::Query) -> Result<Plan
         op,
         slots: t.names.len(),
         output,
-        refused: t.refused,
+        refused: t.refused.take(),
     })
 }

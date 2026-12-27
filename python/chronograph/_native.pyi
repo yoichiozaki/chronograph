@@ -1441,7 +1441,7 @@ class _ShaclStats(TypedDict):
     work: int
     copied_blocks: int
 
-_ShaclResult = tuple[str, str | None, str | None, str, str, str, list[str]]
+_ShaclResult = tuple[str, str | None, str | None, str, str, str, list[str], str | None]
 
 @final
 class _ShaclShapes:

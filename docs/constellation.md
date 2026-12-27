@@ -57,12 +57,14 @@ can compute tomorrow's tables today and switch to them in time. Failures, weathe
 and they are the reason to follow a graph change by change.
 
 In its third mode the page computes a table from scratch at every multiple of 15 seconds of the network's
-time and uses it until the next one. What it is worth in between follows from its routes and the
-changes since: which links of them are gone, and how long the others take now. That is a matter of the
-version alone. So the counter, the routes, the globe and the timeline say the same about a moment,
-whether one watched it, goes back to it, or chooses the mode only then, and a branch goes on with the
-table that is in use where it begins. The exact table follows underneath all the while; back in the
-first mode, nothing is missing.
+time. The table comes into use with the next change, 0.6 ms later on average, and is replaced by the next
+one in the same way. So a version that lasts from before such a moment until after it keeps the table
+that it had: a table belongs to versions, not to the clock. What it is worth follows from its routes and
+the changes since: which links of them are gone, and how long the others take now. That is a matter of
+the version alone. So the counter, the routes, the globe and the timeline say the same about a version,
+whether one watched it, goes back to its moment, asks for its number, or chooses the mode only then, and
+a branch goes on with the table that is in use where it begins. The exact table follows underneath all
+the while; back in the first mode, nothing is missing.
 
 ## How many satellites can fail
 
@@ -153,13 +155,22 @@ storm.remove_node("s2")
 assert cg.sssp(storm.commit(), "Tokyo").distance_to("London") == 2_420 + 4 * 6_600 + 3_100
 ```
 
+- **One owner of the state.** Only the network in the worker knows what is on display: the line, the
+  version, the city that the routes start from, the target, the mode. The page sends numbered commands
+  and does not wait for them. The worker carries them out in their order and judges them by the state
+  that it finds, because the page may have shown an older one when somebody clicked: a target is a
+  city, not a place in the list, and a step goes on from where the step before it led. Every frame
+  tells the whole state and the number of the last command in it, and the controls follow a frame that
+  knows of all commands. What is chosen while the engine loads waits for it.
 - **Bounded memory.** A snapshot keeps the changes of all commits before it. Every seven and a half
   seconds of network time the worker starts a new history from the same content
   ([`without_history`](semantics.md#endless-histories-without_history)) and keeps the last version of
   the finished stretch. From those, every version in between can be opened. What is older than the
   table that was in use five minutes ago is freed, and memory stops growing.
 - **Rewinding** is [`as_of`](semantics.md#timestamps-and-time-travel) on the stretch that contains
-  the moment, and a new index for the version it returns.
+  the moment, and a new index for the version it returns. When the clock stands still, the newest version
+  gets one, too: of two equally fast routes, the index that followed the changes may have kept the other,
+  and a version should look the same whenever one comes back to it.
 - **Single versions.** The model computes times to the microsecond, and changes share one now and then:
   the 102,568 versions of the first minute have 99,687 different times. A moment stands for the last
   version of its microsecond. So the versions are numbered, from the launch, version 0, on, and the
@@ -167,7 +178,11 @@ assert cg.sssp(storm.commit(), "Tokyo").distance_to("London") == 2_420 + 4 * 6_6
   To open version *n*, it asks for the moment of that version and goes back from there with
   [`parent`](wasm.md#operations), one change at a time, until it is at *n*. What the page says about the
   version is its [`diff`](wasm.md#operations) from its parent. A branch starts from a version, too: if
-  others follow in its microsecond, the branch makes their changes next.
+  others follow in its microsecond, the branch makes their changes next. It begins when that version was
+  made, not at the moment that the clock shows, so it is the same however one got there, and its own
+  versions are numbered on from there. How many can be opened, and which numbers, is said of the line on
+  display; a number that this line does not have, or has no longer, opens nothing, and the page says
+  which ones there are.
 - **Branches.** A what-if forks the version on display. Both lines then take the same events, except
   those of lost satellites, and `paths_changes` compares their tables.
 - **When the machine cannot keep up**, the clock slows down; no event is ever skipped.
@@ -216,8 +231,11 @@ More figures and the method: [performance](performance.md#a-version-per-event-05
   first second, and those that share a microsecond, with the event of their number; the routes with a
   separate Dijkstra; the recorded latencies with that Dijkstra, version by version; a table that is
   refreshed now and then, watched and looked up later, with one from scratch for the links of its
-  refresh whose ways are followed through the links of the moment; the memory after 400,000 versions
-  with its bound; and the measured time of a table from scratch with that of a simulated machine.
+  refresh whose ways are followed through the links of the moment; the versions around every refresh, and
+  the branches from them, by each way that leads there, which must all show the same; the memory after
+  400,000 versions with its bound; and the measured time of a table from scratch with that of a simulated
+  machine. It runs the worker, too, and sends it hundreds of random commands without waiting for its
+  frames: they must agree with a model of what the commands mean.
 - [`tests/python/test_constellation.py`](../tests/python/test_constellation.py) does the same for the
   Python example. Both check
   [`constellation_parity.json`](../tests/site/constellation_parity.json): the SHA-256 of the first
@@ -225,9 +243,10 @@ More figures and the method: [performance](performance.md#a-version-per-event-05
 - [`tests/site/constellation_browser.mjs`](../tests/site/constellation_browser.mjs) (before every
   deployment) runs the page in a headless browser: that it starts by itself and commits thousands of
   versions per second, the three modes, rewinding, in the third mode too, single versions with the
-  field, the buttons, the keys and the cells, the storm, the keyboard, small screens, reduced motion, a
-  machine without a graphics card, a browser without WebGL, and that it asks no other server for
-  anything.
+  field, the buttons, the keys and the cells, how many there are on each line and what a number without
+  a version leads to, the storm, the keyboard, small screens, reduced motion, what is chosen while the
+  engine loads, quick clicks and keys with a slow worker, a machine without a graphics card, a browser
+  without WebGL, and that it asks no other server for anything.
 
 Coastlines and cities come from [Natural Earth](https://www.naturalearthdata.com) (public domain)
 through [`scripts/earth_data.py`](../scripts/earth_data.py), which pins the source files by digest.

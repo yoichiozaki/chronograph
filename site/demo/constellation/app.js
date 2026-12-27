@@ -46,7 +46,17 @@ const nameOf = (city) => earth.cities[city][0];
 const planeWith = (satellite) => net.planeOf.flatMap((plane, i) => (plane === net.planeOf[satellite] ? [i] : []));
 
 const worker = new Worker(new URL("worker.js", import.meta.url), { type: "module" });
-const send = (type, fields = {}) => worker.postMessage({ type, ...fields });
+/** Commands are numbered. The worker decides what they mean in its state, which can be newer than the one
+ * on display, and every frame names the last command in it. */
+let asked = 0;
+/** What the page says instead of the version on display if the last command named one that there is not. */
+let refused = null;
+function send(type, fields = {}) {
+  refused = null;
+  worker.postMessage({ type, n: ++asked, ...fields });
+}
+/** Whether the page shows what the last command has led to. */
+const settled = () => frame.done === asked;
 const strip = new Strip($("strip"));
 const cells = new Cells($("cells"));
 /** The width of the cell of a version in CSS pixels: more for fingers. */
@@ -71,6 +81,7 @@ worker.onmessage = ({ data }) => {
   if (data.type === "error") return broken(data.message);
   data.arrived = performance.now();
   frame = data;
+  data.answers.forEach(hear);
   if (data.curves) [curves, activity] = [data.curves, data.activity];
   if (globe) {
     if (data.table) {
@@ -87,16 +98,15 @@ worker.onerror = (event) => broken(event.message || "the worker did not start");
 function broken(message) {
   app.dataset.state = "broken";
   $("notice").textContent = `The engine stopped (${message}). Reload the page to start again.`;
+  for (const control of app.querySelectorAll("button, select, input")) control.disabled = true;
 }
+
+/** What can only be done to a network that is there. Source, speed and mode can be chosen before. */
+const NEEDS_NETWORK = ["play", "storm", "first-hop", "back", "forth", "version"];
 
 function begin() {
   app.dataset.state = "running";
-  $("play").disabled = false;
-  send("visible", { visible: !document.hidden });
-  // A reload may have kept what was chosen before.
-  send("speed", { speed: Number($("speed").value) });
-  const { value } = document.querySelector("input[name=mode]:checked");
-  if (value !== "follow") send("mode", { mode: value });
+  for (const id of NEEDS_NETWORK) $(id).disabled = false;
   const wait = still.matches;
   play(!wait);
   if (!globe) $("notice").textContent = "This browser offers no WebGL 2, so the globe is not drawn. The network runs all the same.";
@@ -105,34 +115,53 @@ function begin() {
 
 const say = (text) => ($("say").textContent = text);
 
+/** What the worker answers to command `n`, in a frame that knows of it. */
+function hear({ n, gone, target, missing }) {
+  if (missing === undefined) {
+    say(gone === null ? `No route leads to ${nameOf(target)}, so no satellite is taken out.` : `Satellite ${net.ids[gone]} is gone, on a branch.`);
+  } else if (n === asked) {
+    const { first, last } = frame;
+    const those = first === last ? `only ${number.format(last)}` : `${number.format(first)} to ${number.format(last)}`;
+    refused = `There is no version ${number.format(missing)}${frame.shown ? " on the branch" : ""}: ${those} can be opened.`;
+    unspoken = 0;
+    say(refused);
+  }
+}
+
 // --- Commands
 
-let since = 0;
 function play(on) {
+  send("play", { playing: on });
+  showPlaying(on);
+}
+/** The button shows at once what was asked for, and the pictures follow it. */
+let since = 0;
+function showPlaying(on) {
   if (on && !playing) since = performance.now();
   playing = on;
-  send("play", { playing: on });
   $("play").setAttribute("aria-label", on ? "Pause" : "Play");
   $("play").querySelector("path").setAttribute("d", on ? PAUSE : PLAY);
   if (on && globe) $("notice").textContent = "";
 }
 
-function seek(time) {
+/** To a moment, `{ time }`, or `by` microseconds further. */
+function seek(where) {
   play(false);
-  send("seek", { time });
+  send("seek", where);
 }
 
-/** Shows a single version by its number, or the one `by` numbers further. What made it is read out. */
-let unspoken = null;
+/** Shows a single version by its number, or the one `by` numbers further. What made it is read out once
+ * this command, `unspoken`, has been carried out. */
+let unspoken = 0;
 function open(version) {
   play(false);
-  unspoken = frame?.version;
   send("open", { version });
+  unspoken = asked;
 }
 function step(by) {
   play(false);
-  unspoken = frame?.version;
   send("step", { by });
+  unspoken = asked;
 }
 
 function lose(losses, text) {
@@ -156,7 +185,6 @@ function storm() {
 
 function setSource(city) {
   send("source", { source: city });
-  $("source").value = city;
   hideCard();
 }
 
@@ -175,8 +203,8 @@ $("source").onchange = (event) => setSource(Number(event.target.value));
 for (const input of all("input[name=mode]")) input.onchange = () => send("mode", { mode: input.value });
 $("storm").onclick = storm;
 $("first-hop").onclick = () => {
-  const route = frame?.routes.find((r) => r.city === frame.target);
-  if (route?.path.length > 2) lose([{ after: 0, satellite: route.path[1] }], `Satellite ${net.ids[route.path[1]]} is gone, on a branch.`);
+  send("cut");
+  hideCard();
 };
 $("discard").onclick = () => {
   send("discard");
@@ -380,7 +408,7 @@ addEventListener("keydown", (event) => event.key === "Escape" && hideCard());
 {
   const canvas = $("strip");
   let dragging = false;
-  const move = (event) => frame && seek(strip.time(event.clientX - canvas.getBoundingClientRect().left));
+  const move = (event) => frame && seek({ time: strip.time(event.clientX - canvas.getBoundingClientRect().left) });
   canvas.addEventListener("pointerdown", (event) => {
     canvas.setPointerCapture(event.pointerId);
     dragging = true;
@@ -391,11 +419,11 @@ addEventListener("keydown", (event) => event.key === "Escape" && hideCard());
   canvas.addEventListener("keydown", (event) => {
     if (!frame) return;
     const by = { ArrowLeft: -1, ArrowRight: 1, ArrowDown: -1, ArrowUp: 1, PageDown: -15, PageUp: 15 }[event.key];
-    if (by) seek(frame.time + by * SECOND);
+    if (by) seek({ by: by * SECOND });
     else if (event.key === ",") step(-1);
     else if (event.key === ".") step(1);
-    else if (event.key === "Home") seek(0);
-    else if (event.key === "End") seek(Number.MAX_SAFE_INTEGER);
+    else if (event.key === "Home") seek({ time: 0 });
+    else if (event.key === "End") seek({ time: Number.MAX_SAFE_INTEGER });
     else if (event.key === " " || event.key === "Enter") play(!playing);
     else return;
     event.preventDefault();
@@ -411,10 +439,11 @@ let typing = false;
   $("forth").onclick = () => step(1);
   const field = $("version");
   field.oninput = () => (typing = true);
-  field.onblur = () => (typing = false);
+  // Then the field shows the version on display again, also if it was left empty.
+  field.onblur = () => ([typing, dirty] = [false, true]);
   field.onchange = () => {
-    typing = false;
     if (field.value !== "") open(Number(field.value));
+    [typing, dirty] = [false, true];
   };
   const canvas = $("cells");
   const under = (event) => cells.at(event.clientX - canvas.getBoundingClientRect().left);
@@ -490,16 +519,29 @@ function drawTable() {
   }
 }
 
+/** Once a command has been carried out, the controls show what the worker made of it. Later they are left
+ * alone: somebody may have opened a list and be about to choose. */
+let confirmed = 0;
+function drawControls() {
+  if (!settled() || confirmed === asked) return;
+  confirmed = asked;
+  if (playing !== frame.playing) showPlaying(frame.playing);
+  $("source").value = frame.source;
+  $("speed").value = frame.speed;
+  document.querySelector(`input[name=mode][value="${frame.mode}"]`).checked = true;
+}
+
 function drawNumbers() {
   const { stats, lines, mode, shown: line } = frame;
   app.dataset.shown = line;
+  drawControls();
   if (playing && frame.live) {
     const round = frame.rate > 5000 ? 100 : 10;
     write($("rate"), number.format(Math.round(frame.rate / round) * round));
     write($("rate-unit"), `versions per second, ${mode === "refresh" ? "with routes up to 15 seconds old" : "each with exact routes"}`);
   } else {
     write($("rate"), number.format(frame.kept));
-    write($("rate-unit"), "versions can be opened, by time or by number");
+    write($("rate-unit"), `versions can be opened${line ? " on the branch" : ""}, by time or by number${frame.first ? ` from ${number.format(frame.first)} on` : ""}`);
   }
   // The same on the stage, where the panel is not beside it.
   write($("pulse"), $("rate").textContent);
@@ -559,11 +601,18 @@ function drawVersion() {
   const { version, first, last, change } = frame;
   const field = $("version");
   [field.min, field.max] = [first, last];
-  if (!typing && !(frame.playing && document.activeElement === field)) field.value = version;
+  if (!typing && settled() && !(frame.playing && document.activeElement === field)) field.value = version;
   write($("newest"), number.format(last));
   // Not `disabled`, which would take the focus away at the ends.
   $("back").setAttribute("aria-disabled", version <= first);
   $("forth").setAttribute("aria-disabled", version >= last);
+  const speak = unspoken > 0 && frame.done >= unspoken;
+  if (speak) unspoken = 0;
+  $("change").classList.toggle("wrong", refused !== null);
+  if (refused !== null) {
+    write($("change"), refused);
+    return;
+  }
   if (!change) {
     write($("change"), "Pause to go from one version to the next.");
     return;
@@ -572,10 +621,7 @@ function drawVersion() {
   const what = describe(change);
   const when = kind === null ? "" : ` at ${clockText(time, 6)}${of > 1 ? `, ${place} of ${of} in this microsecond` : ""}`;
   write($("change"), strong(what), when);
-  if (unspoken !== null && unspoken !== version) {
-    say(`Version ${number.format(version)}: ${what}${when}`);
-    unspoken = null;
-  }
+  if (speak) say(`Version ${number.format(version)}: ${what}${when}`);
 }
 
 function describe({ kind, a, b, before, after, links }) {
@@ -657,14 +703,18 @@ function draw(now) {
     drawNumbers();
     written = now;
   }
-  send("drawn");
+  worker.postMessage({ type: "drawn" });
 }
 requestAnimationFrame(draw);
 
+// A reload may have kept what was chosen before.
 send("start", {
   cities: earth.cities,
-  source: cityNamed(START.source),
   targets: START.targets.map(cityNamed),
   seconds: WINDOW,
   engine: "../../playground/chronograph.wasm",
+  source: Number($("source").value),
+  mode: document.querySelector("input[name=mode]:checked").value,
+  speed: Number($("speed").value),
+  visible: !document.hidden,
 });

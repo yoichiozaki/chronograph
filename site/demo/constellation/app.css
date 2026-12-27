@@ -125,9 +125,11 @@ fieldset.mode { min-width: 0; margin-inline: 0; margin-bottom: 0; padding: 0; bo
 .versions button { flex: none; width: 1.7rem; height: 1.7rem; padding: 0 0 .15rem; border: 1px solid #2b3a55; border-radius: 7px; background: #131d30; color: var(--text); font: inherit; font-size: 1.1rem; line-height: 1; cursor: pointer; }
 .versions button:hover:not([aria-disabled="true"]) { border-color: var(--accent); }
 .versions button[aria-disabled="true"] { opacity: .45; cursor: default; }
+:is(.row, .versions) :is(button, input):disabled { opacity: .45; cursor: default; }
 .versions input { width: 6.4rem; padding: .12rem .3rem; border: 1px solid #2b3a55; border-radius: 6px; background: #111a2b; color: var(--text); font: inherit; text-align: right; }
 #change { flex: 1 1 15rem; min-width: 0; min-height: 2.5em; margin: 0 0 0 .5rem; font-size: .76rem; line-height: 1.25; white-space: normal; align-content: center; }
 #change b { display: block; color: #c3cddd; font-weight: 600; }
+#change.wrong { color: var(--bad); }
 #cells { flex: 1 1 17rem; min-width: 0; height: 28px; }
 .foot { max-width: 78rem; margin-top: 1.2rem; }
 .foot p { margin: 0; }

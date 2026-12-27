@@ -25,6 +25,7 @@ import sys
 import tempfile
 import unittest
 from collections import Counter
+from collections.abc import Sequence
 from fractions import Fraction
 from pathlib import Path
 from typing import Any, Literal
@@ -211,6 +212,53 @@ class ResilienceLab(unittest.TestCase):
         self.assertEqual(report["network"]["delivery_points"], 5 * len(geography.PREFECTURES))
         crowded, _ = network.generate(density=1e308)
         self.assertEqual(len(crowded.points), 90 * len(geography.PREFECTURES))
+
+    def test_a_search_that_does_not_end_reports_bounds(self) -> None:
+        # The same plans without a search, with one that stops and with one that ends. What the first two
+        # say must hold for the best portfolio, which only the last one knows.
+        small = lab.Params(density=0.1, events=1, plan_events=30, plan_floor=1, replay_years=1, replay_per_kind=0)
+        found: list[tuple[float, float, bool]] = []  # what the greedy portfolio saves, the bound, if it ended
+        search = planning.Planner.best
+
+        def best(
+            self: planning.Planner,
+            base: planning.Plan,
+            candidates: Sequence[planning.Candidate],
+            budget: int,
+            everything: planning.Plan,
+            incumbent: planning.Plan,
+            limit: int,
+        ) -> tuple[planning.Plan, float, int, bool]:
+            out = search(self, base, candidates, budget, everything, incumbent, limit)
+            found.append((base.value - incumbent.value, out[1], out[3]))
+            return out
+
+        with mock.patch.object(planning.Planner, "best", best):
+            none, stopped, ended = (lab.run(dataclasses.replace(small, exact_limit=n))["plan"] for n in (0, 40, 3000))
+        self.assertTrue(all(row["proved"] for row in ended["exact"]))
+        for row in none["exact"]:
+            self.assertEqual((row["proved"], row["nodes"], row["best"]), (False, 0, row["greedy"]))
+        # Rounded figures are still bounds of the exact ones.
+        for row, (saved, bound, over) in zip([*stopped["exact"], *ended["exact"]], found, strict=True):
+            self.assertEqual(row["proved"], over)
+            if not over:
+                self.assertGreaterEqual(row["bound"], bound)
+                self.assertGreaterEqual(row["gap"], 1 - saved / bound)
+        for plan in (none, stopped):
+            self.assertEqual(plan["baseline"]["eal"], ended["baseline"]["eal"])
+            for row, best_row in zip(plan["exact"], ended["exact"], strict=True):
+                self.assertEqual(row["greedy"], best_row["greedy"])
+                if row["proved"]:
+                    self.assertEqual(row, best_row)
+                    continue
+                self.assertGreaterEqual(row["best"]["eal"], best_row["best"]["eal"])
+                self.assertGreaterEqual(row["bound"], best_row["bound"])
+                self.assertGreaterEqual(row["gap"], best_row["gap"])
+        # This one stopped after it had seen a better portfolio than the greedy one, and before the best.
+        last, best_last = stopped["exact"][-1], ended["exact"][-1]
+        self.assertEqual((last["proved"], last["nodes"]), (False, 40))
+        self.assertLess(last["best"]["eal"], last["greedy"]["eal"])
+        self.assertGreater(last["best"]["eal"], best_last["best"]["eal"])
 
     def test_reported_sample_sizes_are_the_ones_used(self) -> None:
         # The quarterly sample is capped at the whole sample for Python callers too, and the report

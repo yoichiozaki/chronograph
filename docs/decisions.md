@@ -772,7 +772,7 @@ Short record of reversible decisions and their tradeoffs. Newest last.
       reasoner by construction, and `explain` is Datalog's derivation with the specification's
       rule names. The datatype rules (table 8) are excluded, as the issue allowed: they need
       every OWL 2 value space inside the rules and add a triple per literal, so cardinalities are
-      matched by their canonical literals. Rejected: a dedicated forward-chaining engine (a
+      matched by their canonical literals (they are covered since decision 99). Rejected: a dedicated forward-chaining engine (a
       second maintenance algorithm to verify), and writing entailments into the snapshot
       (versions would mix asserted and inferred triples; `materialize` makes that an explicit,
       marked commit).
@@ -842,8 +842,8 @@ Short record of reversible decisions and their tradeoffs. Newest last.
     focus node, shape, component, path, value, severity and messages; the report graph is
     returned as a snapshot.
     - **Choices where SHACL leaves room.** Recursive shapes are rejected, with the cycle in the
-      error, rather than adopting one of the proposed semantics for them. SHACL-SPARQL is
-      ignored. Range and pair comparisons use the SPARQL operator mapping of the shared
+      error, rather than adopting one of the proposed semantics for them, and SHACL-SPARQL is
+      ignored (decision 99 changed both). Range and pair comparisons use the SPARQL operator mapping of the shared
       `rdf::xsd` value space, and an incomparable pair fails (pyshacl compares IRIs as text).
       `sh:datatype` checks lexical forms for the XSD datatypes `rdf::xsd` knows and accepts other
       datatypes by IRI. Boolean parameters are on only for the lexical form `true` (W3C test
@@ -2259,3 +2259,104 @@ Short record of reversible decisions and their tradeoffs. Newest last.
        objects whose methods raise, and every class of the package is copied, and pickled with each
        protocol. A class that no test knows is a failure. Three of the five defects had been within reach
        of tests that stopped early: at one method of a subclass, at `__index__`, at one protocol.
+99. **The reasoner compares literals by value, constraints may be queries, and shapes may be recursive
+    where no negation is on the cycle (0.5, #269).** Two items of the list of missing features: the
+    datatype rules of OWL 2 RL (table 8), and what SHACL has beyond its core.
+    - **Identity, not equality.** "The same value" is what OWL 2 defines: `xsd:decimal`, `xsd:float` and
+      `xsd:double` are disjoint, `0.0` and `-0.0` differ, and so do times that name one instant in two
+      time zones. `=` of SPARQL and the comparisons of SHACL say otherwise, and stay as they are. With
+      them `dt-eq` would derive `owl:sameAs` between things that OWL 2 calls different.
+    - **What a reader can see is derived.** To the letter every literal has a type for each of a dozen
+      datatypes, and each pair of literals with different values is a triple. Those triples have literals
+      as subjects, so they are no RDF and no result has them. The program derives the types only for
+      datatypes about which the graph says something, and compares two values where the graph says that
+      they are the same. A test runs the rules to the letter next to ours. Rejected: the letter
+      (quadratic in the literals), and rewriting literals to a canonical form when they are read (an
+      explanation could not name the literal of the document). When two different literals become the
+      same, the letter reports each datatype that one of them has through the other. We report the pair.
+    - **Datatypes that `rdf::xsd` does not know** are left alone: no value, no type, no inconsistency.
+      Rejected: taking their lexical forms as values, which would make `"0a"` and `"0A"` of
+      `xsd:hexBinary` different.
+    - **Values of variables without a rewritten query.** SHACL-SPARQL defines pre-binding by inserting a
+      table of values into each group, which means a new plan for every focus node. The engine already
+      evaluates `EXISTS` with the values of the solution around it, and that gives the same answers with
+      one plan for a version. The exception is a path of length zero from a term that is not in the
+      graph; there the table is inserted. Random queries are evaluated in both ways. Rejected: joining the
+      solutions for all nodes at once (the subqueries and aggregates of real shapes are per node).
+    - **What a query may depend on is found by an analysis, not recorded.** Every triple pattern that is
+      connected to a variable with a value becomes a path of the access automaton of decision 69, so the
+      backward search finds the focus nodes for a changed triple. A pattern without a connection concerns
+      every focus node. `OPTIONAL` may rely only on what comes before it, since a value that later
+      patterns reject can still take the place of an unbound one. Rejected: validating all focus nodes
+      after any change that a query can read (a price would concern every order), and recording the reads
+      of each evaluation (memory for everything read, as in decision 69).
+    - **The answer depends on the solutions alone.** The order in which the engine finds solutions follows
+      from sizes that also change with triples that no pattern matches. A `LIMIT` or a `SAMPLE` would then
+      change without a reason that the analysis could see. So ties are broken by the terms, and
+      aggregates that depend on the order get sorted solutions. `NOW`, `RAND`, `UUID`, `STRUUID` and
+      `BNODE` are errors for the same reason.
+    - **Mistakes are found when the shapes are compiled.** All that the Recommendation forbids in a query
+      is an error then, with the name of the shape, used or not, and so is a parameter whose value its
+      declaration does not allow. pyshacl looks for most of it with regular expressions, when a constraint
+      runs. `$shapesGraph` and `$currentShape` are optional in the Recommendation and not supported: the
+      shapes graph is compiled and gone. Queries see the data graph only, without named graphs.
+    - **Recursion: the greatest solution, without negation.** SHACL leaves recursive shapes undefined.
+      Without a negative reference on the cycle there is a largest set of conforming nodes, which is also
+      what the supported models of Corman, Reutter and Savković (2018) allow for a target, and what ShEx
+      defines: a node fails for a reason that can be shown. Negation between cycles is fine, as in
+      stratified Datalog. Rejected: the least solution (friends who know each other would fail, for no
+      reason that a report can name), the stable or three-valued models for cycles with negation (some
+      nodes would conform and not, or neither, which a report cannot say), and refusing all recursion
+      (shapes for lists, trees and networks are recursive by nature, and most of them negate nothing).
+      The refusal that is left names the parameter and the way around the cycle.
+    - **Recursion is solved with a queue.** All pairs of shape and node on a cycle are assumed to conform,
+      a pair that fails sends those that relied on it back, and pairs that were read last go first, so a
+      node with many values waits for all of them. Ways may be long without a deep stack. In the automaton
+      a cycle of shapes is a cycle, which paths with `*` had already.
+    - **Oracles.** owlrl knows neither the values of literals nor `"0"^^xsd:double` as a valid literal, so
+      a model of the value spaces in Python gives it the triples of table 8, and it derives the rest.
+      pyshacl reports equal solutions of a query once and stops a recursion after a few rounds, so
+      results are compared as sets there, and recursion with a model of its definition. Of the W3C's 23
+      tests of SHACL-SPARQL 22 pass; the other one needs `$shapesGraph` and must fail.
+108. **A page has one place for each fact, and says what that place says (0.5, second review of the
+    demos).** Decision 91 gave the parts of a page one source where they contradicted each other. The
+    second review found the same defect one step further out: between the page and its worker, between
+    the ways that lead to one version, and between a sentence and the report that it describes.
+    - **The network in Constellation's worker is the only owner of the state.** The page had a copy, and
+      what a click meant depended on which of the two had changed last. Commands are numbered now, carried
+      out in their order and judged by the state that they find; a frame tells the whole state and the
+      last command in it. A command says what is wanted (a city, a step), not where it stood on the
+      screen. Rejected: waiting for the answer to each command (a key held down would be as slow as the
+      slowest frame); correcting the page's copy where a finding showed it wrong (three places, and
+      the next control would be the fourth).
+    - **A version has one state, however one gets to it.** A table that is due at a multiple of 15
+      seconds comes into use with the next change, so it belongs to versions like everything else that the
+      page says about them. A branch begins when its version was made. Rejected: the clock as part of the
+      state (one version would then have two tables, and its number would not say which); a refresh as a
+      version of its own (the numbers would depend on the mode). The costs: a table comes 0.6 ms late on
+      average, and in a network where nothing changes any more it would never come.
+    - **What stands still is computed from scratch.** The index that follows the changes gives a shortest
+      route, and of two equally fast ones it can keep another than a new index takes. While the network
+      moves nobody can tell; but a version that was the newest one when the clock stopped had one route
+      then and the other when somebody came back to it. So it gets a new index at rest, like the versions
+      of the past.
+    - **The Studio counts statements, not properties.** An annotation is what a reifier of a triple says.
+      The model keeps most of them as attributes of an edge and some as triples, so a query over either
+      part miscounts, and one over names takes ordinary data for annotations. SPARQL has one view of both,
+      which is the view of the exported text. Rejected: counting in the text (once per format), and
+      knowing in the page how the engine divides them. The price is an export with entailments that takes
+      about 50 ms longer, for the first SPARQL query on that version.
+    - **How a value is shown decides nothing.** The page looks up whether a text is a node before it reads
+      it as RDF, and its reader takes everything that is no literal for a text. A standing query ends when
+      the engine cannot follow, and for no other reason. Names that come from a query are looked up
+      among the own properties of a row, because every object inherits `constructor`.
+    - **A sentence about a report says what the report proves.** The Lab's page was written for the report
+      on the site, and other parameters made its sentences false: a search that was skipped or stopped, a
+      sample without a floor, a single year. The sentences that depend on parameters are functions of the
+      report in a module of their own, `claims.js`, which Node.js checks for every case without a page.
+      What is only bounded is called a bound and is rounded up. Rejected: sentences in the report (it is
+      data for other programs too); refusing the parameters (a run without the search is the quick one).
+    - **A benchmark compares what is promised.** A standing query with `ORDER BY` promises an order, so it
+      is compared as a table, while reasoners and validators promise sets. Both demo benchmarks take the
+      median from one function. The published figures stay as they were measured, with a note on what the
+      old median was.

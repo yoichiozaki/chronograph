@@ -394,7 +394,15 @@ struct Compiler {
 /// Compiles a program: parses it, resolves relations, checks safety and stratification, and
 /// plans every rule.
 pub(crate) fn compile(text: &str) -> Result<Program> {
-    let ast = syntax::parse(text)?;
+    compile_ast(text, &syntax::parse(text)?)
+}
+
+/// [`compile`] for a rule set of this crate, which may use the functions of [`syntax::parse_rules`].
+pub(crate) fn compile_rules(text: &str) -> Result<Program> {
+    compile_ast(text, &syntax::parse_rules(text)?)
+}
+
+fn compile_ast(text: &str, ast: &syntax::ProgramAst) -> Result<Program> {
     let mut c = Compiler {
         consts: Vec::new(),
         const_ids: BTreeMap::new(),

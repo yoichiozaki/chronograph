@@ -2764,6 +2764,33 @@ issue #356: a rebuild used to count the results that stay as well.)
   axiom `ex:Employee rdfs:subClassOf ex:Person` changes the class target of every employee, so
   the update rebuilds at once with the reason; the attempt costs nothing measurable (1.0×).
 
+**Constraints that are SPARQL queries.** The example then takes the same changes with rules of the same
+kind as [queries](shacl.md#constraints-that-are-sparql-queries): five `SELECT` queries (one groups and
+counts, three have a `FILTER NOT EXISTS`) and a constraint component whose `ASK` query matches the
+emails. They find the same 1,107 results on the base version. Both halves were run three times, on the
+same machine on 2026-12-27 while others built on it (`build/shacl-bench-queries1.txt` to `3.txt`). The
+table has the medians of the three runs under the dynamic policy, the ratio of those for the queries,
+and their work, which was the same in every run:
+
+| Change | SHACL Core: fresh ms | Update ms | Queries: fresh ms | Update ms | Ratio | Affected | Results | Work |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| insert 1 | 278.9 | 0.061 | 503.4 | 0.137 | 3,674× | 1 | 0 | 37 |
+| insert 10 | 263.3 | 0.258 | 544.8 | 0.504 | 1,081× | 20 | 4 | 484 |
+| insert 100 | 276.3 | 2.242 | 571.2 | 3.662 | 156× | 196 | 48 | 4,897 |
+| delete 1 | 272.2 | 0.092 | 469.5 | 0.163 | 2,880× | 2 | 1 | 54 |
+| delete 10 | 262.1 | 0.340 | 451.3 | 0.425 | 1,062× | 19 | 5 | 418 |
+| delete 100 | 286.7 | 2.529 | 439.0 | 2.808 | 156× | 177 | 50 | 3,896 |
+| an organization's name | 292.0 | 0.825 | 482.9 | 0.816 | 592× | 137 | 136 | 2,518 |
+| person 0's email | 343.5 | 86.525 | 476.8 | 122.626 | 3.9× | 5,003 | 5,002 | 174,280 |
+| the subclass axiom | 212.2 | 256.207 (rebuild) | 440.1 | 340.520 (rebuild) | 1.3× | – | 369 | 329,809 |
+
+- A query costs up to about twice as much as the constraint of SHACL Core that says the same, fresh and
+  in an update, and the updates concern the same nodes: the triples that a query can read lead back to
+  the focus nodes in the same way as those of a path. (The deletions concern fewer nodes because no query
+  asks for the class of an acquaintance, as `sh:class` does.)
+- One plan of a query serves all focus nodes of a version. An update plans the queries that it runs
+  again.
+
 ## Query engine (0.5)
 
 The query engine was rebuilt for [statements that change a workspace](query.md#changing-a-workspace)
@@ -3129,13 +3156,14 @@ module instance, and times every step around its engine calls with `performance.
 the curation commits stayed incremental and that the merge finds the semantic conflict. After the last
 timed step it compares the reasoner, the validator and the standing query of each of the 7 versions that
 the timed steps made with fresh ones (those of the table, where it has one): every entailed and every
-inferred triple, the unsatisfiable classes, the inconsistencies, every field of every validation result
-and every row. On the day of the figures below it compared less: the numbers of triples and of results of
-the integrated version, and the reasoner after the curation commits. A run with all 21 comparisons on
-2026-12-26 found no difference. The browser column is the page's own timing table (`window.studio.timings`) from three runs of
-`tests/site/ontology_studio_browser.mjs` in headless Chrome 159 on the built site. Windows 11,
-Intel Core i7-12700K, Node.js 26.15.1, Rust 1.100.1, 2026-12-23; other builds were running on the
-machine, so the times are indicative. The raw output is under the ignored
+inferred triple, the unsatisfiable classes, the inconsistencies and every field of every validation result
+as sets, and the standing query as a table, its columns and its rows in their order. On the day of the
+figures below it compared less: the numbers of triples and of results of the integrated version, and the
+reasoner after the curation commits. A run with all 21 comparisons on 2026-12-26 found no difference, nor
+did one on 2026-12-27 that compares the order too. The browser column is the page's own timing table
+(`window.studio.timings`) from three runs of `tests/site/ontology_studio_browser.mjs` in headless Chrome
+159 on the built site. Windows 11, Intel Core i7-12700K, Node.js 26.15.1, Rust 1.100.1, 2026-12-23; other
+builds were running on the machine, so the times are indicative. The raw output is under the ignored
 `build/bench-ontology-studio/`.
 
 | Step | Node.js median | Range | Chrome median (3 runs) |
@@ -3219,6 +3247,9 @@ below it compared fewer: those of the `advance` rows and the network's newest on
   was busy with other builds, which allows comparisons only. In three runs, each with both programs
   in turn in one process (30 times 10 s of network time and 240 moments of the past for each), the
   medians per version were 1 to 4% higher and those of opening a version 22 to 28% lower.
+- The two medians of 60 are the upper one of the two values in the middle: that is what the script took
+  then. Now it takes the mean of the two, like the benchmark of the Ontology Studio. In five runs on a
+  busy machine, on 2026-12-27, that made them 0.001 to 0.23 ms lower.
 - One request for a list of commits takes a quarter of the time that three requests per commit take.
 - In Python, `examples/constellation.py --seconds 60` took 5.3 µs per version, and the same loop in
   Rust 3.1 µs, of which the edit takes 1.2, the commit 0.3 and the index 1.6 (346 µs from scratch).
@@ -3361,7 +3392,7 @@ cargo run --release --locked -p chronograph-core --example datalog_updates      
 cargo run --release --locked -p chronograph-core --example query_lookups             # add -- --quick for 2,000 nodes, -- --large for 200,000
 # Standing queries: fresh queries vs StandingQuery::at for batches of 1, 10 and 100 edits:
 cargo run --release --locked -p chronograph-core --example standing_queries          # add -- --quick for 2,000 nodes
-# SHACL: fresh validation vs at() on 131,364 generated triples (both policies):
+# SHACL: fresh validation vs at() on 131,364 generated triples (both policies; SHACL Core, then queries):
 cargo run --release --locked -p chronograph-core --example shacl_updates             # add -- --quick for 13,148 triples
 # Ontologies: reasoning updates, alignment quality and repairs on generated ontologies:
 cargo run --release --locked -p chronograph-core --example ontology_bench            # add -- --quick for the small sizes

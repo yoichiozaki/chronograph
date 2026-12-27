@@ -4,12 +4,17 @@
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
+use super::data::{Asserted, Data};
+use super::eval::Eval;
 use super::path::{self, Automaton, Path, Step, read_list};
+use super::sparql::{self, Component, SparqlConstraint};
 use super::vocab::*;
 use crate::error::{Error, Result};
+use crate::graph::{Graph, Snapshot};
 use crate::rdf::xsd;
-use crate::rdf::{RDF_DIR_LANG_STRING, RDF_LANG_STRING, RDF_TYPE, TermRef};
+use crate::rdf::{Graphs, RDF_DIR_LANG_STRING, RDF_LANG_STRING, RDF_TYPE, TermRef};
 use crate::regex::Regex;
+use crate::sparql::prebound;
 
 /// Pairs of node IDs by node ID: `(predicate, object)` by subject, `(predicate, subject)` by
 /// object, `(subject, object)` by predicate.
@@ -78,8 +83,25 @@ impl Triples {
         self.by_predicate.get(p).map_or(&[], Vec::as_slice)
     }
 
+    /// The triples as a graph of their own.
+    fn snapshot(&self) -> Result<Snapshot> {
+        let mut g = Graph::new_multi(true);
+        let none = std::iter::empty::<(&str, crate::Value)>;
+        for (s, triples) in &self.out {
+            for (p, o) in triples {
+                for node in [s, o] {
+                    if !g.has_node(node) {
+                        g.add_node(node)?;
+                    }
+                }
+                g.add_parallel_edge(s, o, Some(p), 1, none())?;
+            }
+        }
+        Ok(g.commit(""))
+    }
+
     /// The SHACL instances of `class` (`rdf:type/rdfs:subClassOf*`).
-    fn instances(&self, class: &str) -> BTreeSet<Arc<str>> {
+    pub(crate) fn instances(&self, class: &str) -> BTreeSet<Arc<str>> {
         let mut classes: HashSet<Arc<str>> = HashSet::new();
         let mut queue: VecDeque<Arc<str>> = VecDeque::from([Arc::from(class)]);
         while let Some(c) = queue.pop_front() {
@@ -173,6 +195,7 @@ pub(crate) enum Constraint {
     Closed(BTreeSet<Arc<str>>),
     HasValue(Arc<str>),
     In(Vec<Arc<str>>),
+    Sparql(Arc<SparqlConstraint>),
 }
 
 /// A compiled shape.
@@ -187,8 +210,13 @@ pub(crate) struct Shape {
     pub(crate) constraints: Vec<Constraint>,
     /// The state of the access automaton at the focus node.
     pub(crate) entry: u32,
+    /// The state at the focus node from which transitions follow the path alone, and not the
+    /// queries as well.
+    pub(crate) start: u32,
     /// The state at the value nodes (`entry` for node shapes).
     pub(crate) value: u32,
+    /// The cycle of shapes that refer to each other and to themselves, if it is on one.
+    pub(crate) cycle: Option<u32>,
 }
 
 /// What evaluating a shape reads at a node in a state of the access automaton, besides the
@@ -197,11 +225,19 @@ pub(crate) struct Shape {
 pub(crate) struct Reads {
     /// The `rdf:type` objects (`sh:class`).
     pub(crate) types: bool,
-    /// Every triple of the node as subject (`sh:closed`).
+    /// Every triple of the node as subject (`sh:closed`, queries).
     pub(crate) all_out: bool,
+    /// Every triple of the node as object (queries).
+    pub(crate) all_in: bool,
     /// The objects with these predicates (property pair constraints).
     pub(crate) out: Vec<Arc<str>>,
+    /// Triples of other nodes (queries).
+    pub(crate) anywhere: Vec<Pattern>,
 }
+
+/// The subject, predicate and object of the triples that a query reads wherever they are (`None`:
+/// any).
+pub(crate) type Pattern = [Option<Arc<str>>; 3];
 
 /// A compiled shapes graph.
 pub(crate) struct Compiled {
@@ -215,9 +251,9 @@ pub(crate) struct Compiled {
     pub(crate) reads: Vec<Reads>,
     /// Classes whose SHACL instances matter: class targets and `sh:class` values.
     pub(crate) classes: Vec<Arc<str>>,
-    /// Whether some shape is closed (it reads every predicate).
+    /// Whether some shape reads triples of every predicate (closed shapes and some queries).
     pub(crate) closed: bool,
-    /// Predicates the shapes read (paths, property pairs, targets, and `rdf:type` and
+    /// Predicates the shapes read (paths, property pairs, targets, queries, and `rdf:type` and
     /// `rdfs:subClassOf` when classes matter).
     pub(crate) predicates: BTreeSet<Arc<str>>,
 }
@@ -235,15 +271,22 @@ fn invalid(node: &str, why: impl std::fmt::Display) -> Error {
     ))
 }
 
-fn literal_parts(id: &str) -> Option<(String, String)> {
+/// The lexical form and the datatype of a literal.
+pub(crate) fn literal_parts(id: &str) -> Option<(String, String)> {
     match TermRef::parse(id).ok()? {
         TermRef::Literal(l) => Some((l.lexical.into_owned(), l.datatype.to_string())),
         _ => None,
     }
 }
 
-fn is_resource(id: &str) -> bool {
+pub(crate) fn is_resource(id: &str) -> bool {
     !id.starts_with('"') && !id.starts_with("<<(")
+}
+
+/// Whether a term can be a message: a string or a language-tagged string.
+pub(crate) fn text(id: &str) -> bool {
+    let types = [xsd::STRING, RDF_LANG_STRING, RDF_DIR_LANG_STRING];
+    literal_parts(id).is_some_and(|(_, datatype)| types.contains(&&*datatype))
 }
 
 /// A non-negative `xsd:integer` parameter (values beyond `u64` saturate: no count reaches them).
@@ -309,24 +352,48 @@ struct Kinds {
 /// Deepest nesting of shapes that refer to each other.
 const MAX_LEVELS: usize = 256;
 
+/// A shape that another one refers to.
+struct Reference {
+    shape: Arc<str>,
+    parameter: &'static str,
+    /// Whether a node can fail the other shape because it conforms to this one.
+    negative: bool,
+}
+
 /// The shapes that validating `node` leads to: those its parameters refer to and, for
 /// `sh:qualifiedValueShapesDisjoint`, their siblings. A deactivated shape leads to none, because
 /// every node conforms to it. (Values that are no shapes are left to [`Compiler::refer`].)
-fn references(g: &Triples, node: &Arc<str>) -> Result<Vec<Arc<str>>> {
+fn references(g: &Triples, node: &Arc<str>) -> Result<Vec<Reference>> {
     if g.objects(node, DEACTIVATED).iter().any(|v| &**v == TRUE) {
         return Ok(Vec::new());
     }
     let mut out = Vec::new();
-    for p in [NOT, NODE, PROPERTY, QUALIFIED_VALUE_SHAPE] {
-        out.extend(g.objects(node, p));
+    let mut add = |shapes: Vec<Arc<str>>, parameter: &'static str, negative: bool| {
+        let shapes = shapes.into_iter().filter(|s| is_resource(s));
+        out.extend(shapes.map(|shape| Reference {
+            shape,
+            parameter,
+            negative,
+        }));
+    };
+    for p in [NODE, PROPERTY, NOT] {
+        add(g.objects(node, p), p, p == NOT);
     }
     for p in [AND, OR, XONE] {
         for list in g.objects(node, p) {
-            out.extend(read_list(g, &list).map_err(|e| invalid(node, e))?);
+            let members = read_list(g, &list).map_err(|e| invalid(node, e))?;
+            add(members, p, p == XONE);
         }
     }
-    out.extend(siblings(g, node));
-    out.retain(|s| is_resource(s));
+    let counted = !g.objects(node, QUALIFIED_MAX_COUNT).is_empty();
+    let parameter = if counted {
+        QUALIFIED_MAX_COUNT
+    } else {
+        QUALIFIED_VALUE_SHAPE
+    };
+    add(g.objects(node, QUALIFIED_VALUE_SHAPE), parameter, counted);
+    let siblings = siblings(g, node).into_iter().collect();
+    add(siblings, QUALIFIED_VALUE_SHAPES_DISJOINT, true);
     Ok(out)
 }
 
@@ -349,79 +416,166 @@ fn siblings(g: &Triples, node: &Arc<str>) -> BTreeSet<Arc<str>> {
     out
 }
 
-/// The shapes that validating `roots` leads to, each after the shapes it refers to. Fails if a
-/// shape refers to itself or nests too deep.
-fn in_order(g: &Triples, roots: &BTreeSet<Arc<str>>) -> Result<Vec<Arc<str>>> {
+/// A shape and, if it refers to itself, the number of its cycle: the shapes that refer to each other
+/// share one.
+struct Ordered {
+    node: Arc<str>,
+    cycle: Option<u32>,
+}
+
+/// The shapes that validating `roots` leads to, each after the shapes it refers to, except those of
+/// its own cycle. Fails if a cycle has a negative reference or if shapes nest too deep.
+fn in_order(g: &Triples, roots: &BTreeSet<Arc<str>>) -> Result<Vec<Ordered>> {
+    // The strongly connected components, by Tarjan's algorithm.
     struct Visit {
         node: Arc<str>,
-        references: std::vec::IntoIter<Arc<str>>,
-        /// Levels of the shapes it refers to, as far as they are known.
+        references: std::vec::IntoIter<Reference>,
+        index: usize,
+        /// The first shape on the way here that it leads back to.
+        low: usize,
+        /// Levels of the cycles that it refers to, as far as they are known.
         below: usize,
     }
-    let visit = |node: &Arc<str>| -> Result<Visit> {
+    let mut out: Vec<Ordered> = Vec::new();
+    let mut cycles = 0;
+    let mut levels: HashMap<Arc<str>, usize> = HashMap::new();
+    let mut indexes: HashMap<Arc<str>, usize> = HashMap::new();
+    // The shapes that are not in a finished component yet, in the order of their visits.
+    let mut open: Vec<Arc<str>> = Vec::new();
+    let visit = |node: &Arc<str>, open: &mut Vec<Arc<str>>| -> Result<Visit> {
+        let index = open.len();
+        open.push(node.clone());
         Ok(Visit {
             node: node.clone(),
             references: references(g, node)?.into_iter(),
+            index,
+            low: index,
             below: 0,
         })
     };
-    let mut out = Vec::new();
-    let mut levels: HashMap<Arc<str>, usize> = HashMap::new();
-    let mut open: HashSet<Arc<str>> = HashSet::new();
     for root in roots {
         if levels.contains_key(root) {
             continue;
         }
-        open.insert(root.clone());
-        let mut stack = vec![visit(root)?];
+        indexes.insert(root.clone(), open.len());
+        let mut stack = vec![visit(root, &mut open)?];
         while let Some(top) = stack.last_mut() {
             if let Some(next) = top.references.next() {
-                if let Some(&l) = levels.get(&next) {
-                    top.below = top.below.max(l);
-                } else if open.insert(next.clone()) {
-                    stack.push(visit(&next)?);
+                if let Some(&level) = levels.get(&next.shape) {
+                    top.below = top.below.max(level);
+                } else if let Some(&index) = indexes.get(&next.shape) {
+                    top.low = top.low.min(index);
                 } else {
-                    let cycle: Vec<&str> = stack
-                        .iter()
-                        .map(|v| &*v.node)
-                        .skip_while(|n| **n != *next)
-                        .chain([&*next])
-                        .collect();
-                    return Err(Error::InvalidArgument(format!(
-                        "the shapes graph is recursive ({}); SHACL leaves the validation of \
-                         recursive shapes undefined, and Chronograph does not support it",
-                        cycle.join(" -> ")
-                    )));
+                    indexes.insert(next.shape.clone(), open.len());
+                    stack.push(visit(&next.shape, &mut open)?);
                 }
                 continue;
             }
             let done = stack.pop().expect("the shape just visited");
-            let level = done.below + 1;
-            if level > MAX_LEVELS {
-                return Err(invalid(
-                    &done.node,
-                    format!("shapes nest more than {MAX_LEVELS} levels deep"),
-                ));
+            let mut below = done.below;
+            if done.low == done.index {
+                let members = open.split_off(done.index);
+                below += 1;
+                if below > MAX_LEVELS {
+                    return Err(invalid(
+                        &done.node,
+                        format!("shapes nest more than {MAX_LEVELS} levels deep"),
+                    ));
+                }
+                let recursive = check_cycle(g, &members)?;
+                let cycle = recursive.then_some(cycles);
+                cycles += u32::from(recursive);
+                for node in members {
+                    levels.insert(node.clone(), below);
+                    out.push(Ordered { node, cycle });
+                }
             }
             if let Some(parent) = stack.last_mut() {
-                parent.below = parent.below.max(level);
+                if done.low < done.index {
+                    parent.low = parent.low.min(done.low);
+                }
+                parent.below = parent.below.max(below);
             }
-            open.remove(&done.node);
-            levels.insert(done.node.clone(), level);
-            out.push(done.node);
         }
     }
+    Ok(out)
+}
+
+/// Whether the shapes `members`, which lead to each other, refer to themselves; an error if one of
+/// these references is negative.
+///
+/// SHACL leaves the validation of recursive shapes undefined. A cycle without a negative reference
+/// has a greatest solution: the largest set of nodes for each shape such that each of them meets the
+/// constraints, given that these nodes conform. So a node fails for a reason that can be shown, and
+/// not because its failure is assumed (ShEx defines the same). With a negative reference, that a
+/// node conforms can follow from its not conforming, and proposals differ in what that means.
+fn check_cycle(g: &Triples, members: &[Arc<str>]) -> Result<bool> {
+    let inside: HashSet<&Arc<str>> = members.iter().collect();
+    let mut recursive = false;
+    for from in members {
+        for r in references(g, from)? {
+            if !inside.contains(&r.shape) {
+                continue;
+            }
+            recursive = true;
+            if r.negative {
+                let mut cycle = vec![&**from];
+                let back = way(g, &inside, &r.shape, from)?;
+                cycle.extend(back.iter().map(|n| &**n));
+                return Err(Error::InvalidArgument(format!(
+                    "the shapes graph is recursive through <{}> ({}): whether a node conforms would \
+                     depend on nodes that do not. SHACL leaves the validation of recursive shapes \
+                     undefined, and Chronograph supports it without sh:not, sh:xone, \
+                     sh:qualifiedMaxCount and sh:qualifiedValueShapesDisjoint on the cycle",
+                    r.parameter,
+                    cycle.join(" -> ")
+                )));
+            }
+        }
+    }
+    Ok(recursive)
+}
+
+/// The shortest way of references from `from` to `to`, both included, among the shapes `inside`.
+fn way(
+    g: &Triples,
+    inside: &HashSet<&Arc<str>>,
+    from: &Arc<str>,
+    to: &Arc<str>,
+) -> Result<Vec<Arc<str>>> {
+    let mut before: HashMap<Arc<str>, Arc<str>> = HashMap::new();
+    let mut queue = VecDeque::from([from.clone()]);
+    let mut seen = HashSet::from([from.clone()]);
+    while let Some(node) = queue.pop_front() {
+        if node == *to {
+            break;
+        }
+        for r in references(g, &node)? {
+            if inside.contains(&r.shape) && seen.insert(r.shape.clone()) {
+                before.insert(r.shape.clone(), node.clone());
+                queue.push_back(r.shape);
+            }
+        }
+    }
+    let mut out = vec![to.clone()];
+    while let Some(node) = before.get(out.last().expect("the end")) {
+        out.push(node.clone());
+    }
+    out.reverse();
     Ok(out)
 }
 
 struct Compiler<'g> {
     g: &'g Triples,
     kinds: &'g Kinds,
+    components: &'g [Component],
     /// Whether the shapes are only checked. Then the parameters of deactivated shapes count as
     /// well, and references are not followed, so that nothing else of the result has a meaning.
     checking: bool,
     shapes: Vec<Shape>,
     ids: HashMap<Arc<str>, ShapeId>,
+    /// [`Shape::entry`] of every shape, also of those that are not compiled yet.
+    entries: Vec<u32>,
     access: Automaton,
     reads: Vec<Reads>,
     classes: BTreeSet<Arc<str>>,
@@ -430,21 +584,33 @@ struct Compiler<'g> {
 
 impl<'g> Compiler<'g> {
     /// Compiles `nodes`, which are [`in_order`], or only checks them.
-    fn run(g: &'g Triples, kinds: &'g Kinds, nodes: &[Arc<str>], checking: bool) -> Result<Self> {
+    fn run(
+        g: &'g Triples,
+        kinds: &'g Kinds,
+        components: &'g [Component],
+        nodes: &[Ordered],
+        checking: bool,
+    ) -> Result<Self> {
         let mut c = Compiler {
             g,
             kinds,
+            components,
             checking,
             shapes: Vec::with_capacity(nodes.len()),
             ids: HashMap::with_capacity(nodes.len()),
+            entries: Vec::with_capacity(nodes.len()),
             access: Automaton::default(),
             reads: Vec::new(),
             classes: BTreeSet::new(),
             closed: false,
         };
-        for node in nodes {
-            let shape = c.compile(node)?;
-            c.ids.insert(node.clone(), c.shapes.len() as ShapeId);
+        for (id, shape) in nodes.iter().enumerate() {
+            c.ids.insert(shape.node.clone(), id as ShapeId);
+            let entry = c.state();
+            c.entries.push(entry);
+        }
+        for shape in nodes {
+            let shape = c.compile(shape)?;
             c.shapes.push(shape);
         }
         Ok(c)
@@ -508,7 +674,8 @@ impl<'g> Compiler<'g> {
         Ok(())
     }
 
-    fn compile(&mut self, node: &Arc<str>) -> Result<Shape> {
+    /// Compiles the next shape.
+    fn compile(&mut self, Ordered { node, cycle }: &Ordered) -> Result<Shape> {
         let g = self.g;
         self.check_kind(node)?;
         let deactivated = match self.one(node, DEACTIVATED)? {
@@ -528,8 +695,7 @@ impl<'g> Compiler<'g> {
         };
         let mut messages = Vec::new();
         for m in g.objects(node, MESSAGE) {
-            let text = [xsd::STRING, RDF_LANG_STRING, RDF_DIR_LANG_STRING];
-            if !literal_parts(&m).is_some_and(|(_, datatype)| text.contains(&&*datatype)) {
+            if !text(&m) {
                 return Err(invalid(
                     node,
                     format!("its sh:message {m} is neither a string nor a language-tagged string"),
@@ -542,15 +708,16 @@ impl<'g> Compiler<'g> {
             None => None,
         };
         let targets = targets(g, node)?;
-        let entry = self.state();
-        let value = match &path {
-            Some(p) => {
-                let v = self.state();
-                self.access.path(p, false, entry, v);
-                v
+        let entry = self.entries[self.shapes.len()];
+        let (mut start, mut value) = (entry, entry);
+        if let Some(p) = &path {
+            if self.has_queries(node) {
+                start = self.state();
+                self.access.edge(entry, Step::Eps, start);
             }
-            None => entry,
-        };
+            value = self.state();
+            self.access.path(p, false, start, value);
+        }
         let mut shape = Shape {
             node: node.clone(),
             path,
@@ -560,13 +727,44 @@ impl<'g> Compiler<'g> {
             messages: messages.into(),
             constraints: Vec::new(),
             entry,
+            start,
             value,
+            cycle: *cycle,
         };
         // Every node conforms to a deactivated shape, but its parameters are checked.
         if !deactivated || self.checking {
             shape.constraints = self.constraints(node, entry, value)?;
+            self.queries(&mut shape)?;
         }
         Ok(shape)
+    }
+
+    /// Whether queries check the shape `node`.
+    fn has_queries(&self, node: &str) -> bool {
+        !self.g.objects(node, SPARQL).is_empty()
+            || self.components.iter().any(|c| c.applies(self.g, node))
+    }
+
+    /// The constraints of `sh:sparql` and of the components that the shapes graph defines.
+    fn queries(&mut self, shape: &mut Shape) -> Result<()> {
+        let mut found = Vec::new();
+        let path = shape.path.as_deref();
+        for node in self.g.objects(&shape.node, SPARQL) {
+            found.extend(sparql::constraint(self.g, &shape.node, &node, path)?);
+        }
+        for c in self.components {
+            found.extend(c.constraints(self.g, &shape.node, path)?);
+        }
+        for c in found {
+            let (query, origins) = c.origins(shape.entry, shape.value);
+            let mut reads = QueryReads {
+                compiler: self,
+                state: shape.entry,
+            };
+            query.reads(origins, &mut reads);
+            shape.constraints.push(Constraint::Sparql(Arc::new(c)));
+        }
+        Ok(())
     }
 
     /// The shape `value` that `node` refers to with `param`; nodes in state `from` are checked
@@ -601,8 +799,7 @@ impl<'g> Compiler<'g> {
             return Ok(ShapeId::MAX);
         }
         let id = self.ids[value];
-        let entry = self.shapes[id as usize].entry;
-        self.access.edge(from, Step::Eps, entry);
+        self.access.edge(from, Step::Eps, self.entries[id as usize]);
         Ok(id)
     }
 
@@ -789,6 +986,42 @@ impl<'g> Compiler<'g> {
     }
 }
 
+/// Puts what a query reads into the access automaton.
+struct QueryReads<'c, 'g> {
+    compiler: &'c mut Compiler<'g>,
+    /// The state of the focus nodes that the query is for.
+    state: u32,
+}
+
+impl prebound::Reads for QueryReads<'_, '_> {
+    fn follow(&mut self, from: u32, path: &Path, inverse: bool) -> u32 {
+        let to = self.compiler.state();
+        self.compiler.access.path(path, inverse, from, to);
+        to
+    }
+
+    fn merge(&mut self, states: &[u32]) -> u32 {
+        let to = self.compiler.state();
+        for &from in states {
+            self.compiler.access.edge(from, Step::Eps, to);
+        }
+        to
+    }
+
+    fn around(&mut self, state: u32) {
+        self.compiler.closed = true;
+        let reads = self.compiler.reads_at(state);
+        reads.all_out = true;
+        reads.all_in = true;
+    }
+
+    fn anywhere(&mut self, s: Option<&str>, p: Option<&str>, o: Option<&str>) {
+        self.compiler.closed |= p.is_none();
+        let pattern = [s, p, o].map(|t| t.map(Arc::from));
+        self.compiler.reads_at(self.state).anywhere.push(pattern);
+    }
+}
+
 fn targets(g: &Triples, node: &Arc<str>) -> Result<Targets> {
     let mut t = Targets {
         nodes: g.objects(node, TARGET_NODE),
@@ -837,6 +1070,58 @@ fn shape_nodes(g: &Triples) -> Result<BTreeSet<Arc<str>>> {
     Ok(out)
 }
 
+/// Checks the values that the shapes `shapes` give the parameters of components: "shapes that do not
+/// conform with the constraints declared for the parameters are ill-formed" (section 6.2.1). A
+/// declaration is a property shape, which the shapes graph is validated against.
+fn check_parameters(
+    g: &Triples,
+    kinds: &Kinds,
+    components: &[Component],
+    shapes: &BTreeSet<Arc<str>>,
+) -> Result<()> {
+    let declared = components.iter().flat_map(|c| &c.parameters);
+    let nodes: BTreeSet<Arc<str>> = declared.map(|p| p.node.clone()).collect();
+    let c = Compiler::run(g, kinds, components, &in_order(g, &nodes)?, false)?;
+    if c.shapes.iter().all(|s| s.constraints.is_empty()) {
+        return Ok(());
+    }
+    let ids = c.ids;
+    let compiled = Compiled {
+        shapes: c.shapes,
+        roots: Vec::new(),
+        access: c.access,
+        reads: c.reads,
+        classes: Vec::new(),
+        closed: c.closed,
+        predicates: BTreeSet::new(),
+    };
+    let snapshot = g.snapshot()?;
+    let graphs = Graphs::default();
+    let mut ev = Eval::new(&compiled, Data::Asserted(Asserted::new(&snapshot, &graphs)));
+    for shape in shapes {
+        for component in components.iter().filter(|c| c.applies(g, shape)) {
+            for p in &component.parameters {
+                let results = ev.validate(ids[&p.node], shape);
+                if let Some(e) = ev.error.take() {
+                    return Err(e);
+                }
+                if let Some(r) = results.first() {
+                    let value = r.value().unwrap_or("(its values)");
+                    return Err(invalid(
+                        shape,
+                        format!(
+                            "the value {value} of <{}> breaks a constraint of the parameter                              ({})",
+                            p.path,
+                            r.constraint_component()
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Compiles the shapes graph `g`.
 pub(crate) fn compile(g: &Triples) -> Result<Compiled> {
     let kinds = Kinds {
@@ -854,14 +1139,16 @@ pub(crate) fn compile(g: &Triples) -> Result<Compiled> {
         ));
     }
     // Every shape is checked, also a definition that no target leads to (yet).
-    Compiler::run(g, &kinds, &in_order(g, &shapes)?, true)?;
+    let components = sparql::components(g)?;
+    Compiler::run(g, &kinds, &components, &in_order(g, &shapes)?, true)?;
+    check_parameters(g, &kinds, &components, &shapes)?;
     // Only what the targets lead to is compiled for validation: the rest must not add to the
     // predicates and classes whose changes matter.
     let mut targeted = implicit.clone();
     for p in TARGETS {
         targeted.extend(g.with_predicate(p).iter().map(|(s, _)| s.clone()));
     }
-    let mut c = Compiler::run(g, &kinds, &in_order(g, &targeted)?, false)?;
+    let mut c = Compiler::run(g, &kinds, &components, &in_order(g, &targeted)?, false)?;
     let mut roots = Vec::new();
     for node in &targeted {
         let id = c.ids[node];
@@ -886,6 +1173,7 @@ pub(crate) fn compile(g: &Triples) -> Result<Compiled> {
     }
     for r in &c.reads {
         predicates.extend(r.out.iter().cloned());
+        predicates.extend(r.anywhere.iter().filter_map(|[_, p, _]| p.clone()));
     }
     for &r in &roots {
         let t = &c.shapes[r as usize].targets;
