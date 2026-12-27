@@ -1107,6 +1107,37 @@ fn literals_of_equal_value_are_the_same() {
     assert!(r.triples().iter().all(|(_, _, o)| *o != decimal));
 }
 
+#[test]
+fn literals_with_the_datatype_of_plain_literals_have_their_values() {
+    let s = snapshot(
+        &[
+            (":one", "rdf:type", "owl:FunctionalProperty"),
+            (":of", "rdf:type", "owl:InverseFunctionalProperty"),
+            (":number", "rdfs:range", "xsd:integer"),
+            (":a", ":one", "\"hello\""),
+            (":a", ":one", "\"hello@\"^^rdf:PlainLiteral"),
+            (":b", ":one", "\"bye\""),
+            (":b", ":one", "\"bye@en\"^^rdf:PlainLiteral"),
+            (":c", ":of", "\"thanks\"@en"),
+            (":d", ":of", "\"thanks@EN\"^^rdf:PlainLiteral"),
+            (":e", ":number", "\"1@\"^^rdf:PlainLiteral"),
+            (":f", ":p", "\"no sign\"^^rdf:PlainLiteral"),
+        ],
+        &[],
+    );
+    let r = reason(&s, Profile::OwlRl);
+    assert!(holds(&r, (":c", "owl:sameAs", ":d")));
+    let clash = |rule, a: &str, b: &str| Inconsistency::new(rule, vec![id(a), id(b)]);
+    let plain = |lexical: &str| format!("\"{lexical}\"^^rdf:PlainLiteral");
+    let expected = [
+        clash("dt-not-type", &plain("1@"), "xsd:integer"),
+        clash("dt-not-type", &plain("no sign"), "rdf:PlainLiteral"),
+        clash("eq-diff1", "\"bye\"", &plain("bye@en")),
+        clash("eq-diff1", &plain("bye@en"), "\"bye\""),
+    ];
+    assert_eq!(r.inconsistencies(), expected);
+}
+
 /// Table 8 to the letter: every type of every literal, and a triple for every pair of literals with
 /// different values. `None` for an ontology whose contradictions make most terms the same, which
 /// entails nearly every triple.

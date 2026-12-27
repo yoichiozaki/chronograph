@@ -2385,7 +2385,9 @@ order.
       same, the letter reports each datatype that one of them has through the other. We report the pair.
     - **Datatypes that `rdf::xsd` does not know** are left alone: no value, no type, no inconsistency.
       Rejected: taking their lexical forms as values, which would make `"0a"` and `"0A"` of
-      `xsd:hexBinary` different.
+      `xsd:hexBinary` different. The one exception is `rdf:PlainLiteral` (#608): its values are those of
+      the literals with and without a language tag, which the reasoner knows. For `chronograph.rdf`,
+      SPARQL and SHACL it is a datatype like any other that they do not know.
     - **Values of variables without a rewritten query.** SHACL-SPARQL defines pre-binding by inserting a
       table of values into each group, which means a new plan for every focus node. The engine already
       evaluates `EXISTS` with the values of the solution around it, and that gives the same answers with

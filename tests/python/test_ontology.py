@@ -239,9 +239,12 @@ LITERALS = [
     literal("2024-01-01T00:00:00", DATE_TIME),
     literal("1"),
     '"1"@en',
+    *(literal(x, RDF + "PlainLiteral") for x in ("1@", "1@en", "1@EN", "1")),
     literal("1", XSD + "token"),
 ]
-ILL_TYPED = {literal("x", XSD + "integer"): XSD + "integer", literal("300", XSD + "unsignedByte"): XSD + "unsignedByte"}
+ILL_TYPED = {
+    literal(x, d): d for x, d in (("x", XSD + "integer"), ("300", XSD + "unsignedByte"), ("1", RDF + "PlainLiteral"))
+}
 CARDINALITIES = [literal(x, XSD + d) for x, d in (("+1", "int"), ("1.0", "decimal"), ("00", "integer"), ("2", "byte"))]
 
 
@@ -315,6 +318,11 @@ def data_value(lexical: str, datatype: str, language: str | None = None) -> Valu
     chronograph.rdf does not support."""
     if language:
         return "langString", (lexical, language)
+    if datatype == RDF + "PlainLiteral":
+        text, at, tag = lexical.rpartition("@")
+        if not tag:
+            return ("string", text) if at else None
+        return ("langString", (text, tag.lower())) if at and re.fullmatch(r"[A-Za-z]{2,3}", tag) else None
     name = datatype.removeprefix(XSD)
     if name == "string":
         return name, lexical

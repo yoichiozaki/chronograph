@@ -9,7 +9,7 @@
 
 use std::borrow::Cow;
 
-use crate::rdf::{LiteralRef, RDF_DIR_LANG_STRING, RDF_LANG_STRING, TermRef, xsd};
+use crate::rdf::{Literal, LiteralRef, RDF_DIR_LANG_STRING, RDF_LANG_STRING, Term, TermRef, xsd};
 
 const RDFS_LITERAL: &str = "http://www.w3.org/2000/01/rdf-schema#Literal";
 const PLAIN_LITERAL: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#PlainLiteral";
@@ -36,15 +36,29 @@ fn primitive(datatype: &str) -> Option<&str> {
     }
 }
 
+/// The value of a lexical form of `rdf:PlainLiteral`: the text before the last `@`, with the language
+/// tag after it or, if nothing follows, as a string. `None` for a text that is no such form.
+fn plain_literal(lexical: &str) -> Option<Literal> {
+    let (text, tag) = lexical.rsplit_once('@')?;
+    if tag.is_empty() {
+        return Some(Literal::string(text));
+    }
+    Literal::lang(text, tag).ok()
+}
+
 /// The data value of a literal, named by its canonical literal in the primitive datatype: two
 /// literals have the same value exactly if this is the same node ID. `None` for a term that is no
-/// literal, an ill-typed literal and a literal of a datatype that [`xsd`] does not support.
+/// literal, an ill-typed literal and a literal of a datatype whose values are not known.
 pub(crate) fn data_value(id: &str) -> Option<Cow<'_, str>> {
     let l = literal(id)?;
     // A string is its own canonical literal. A string with a language tag is the pair of both, and
     // node IDs have the tag in lower case.
     if l.datatype == xsd::STRING || l.language.is_some() {
         return Some(Cow::Borrowed(id));
+    }
+    if l.datatype == PLAIN_LITERAL {
+        let value = Term::Literal(plain_literal(&l.lexical)?);
+        return Some(value.to_node_id().into());
     }
     let value = xsd::parse(&l.lexical, l.datatype)?.ok()?;
     let datatype = primitive(l.datatype)?;
@@ -54,9 +68,11 @@ pub(crate) fn data_value(id: &str) -> Option<Cow<'_, str>> {
 /// The datatype of a literal whose lexical form is not in its lexical space.
 pub(crate) fn ill_typed(id: &str) -> Option<&str> {
     let l = literal(id)?;
-    xsd::parse(&l.lexical, l.datatype)?
-        .is_err()
-        .then_some(l.datatype)
+    let fits = match l.datatype {
+        PLAIN_LITERAL => plain_literal(&l.lexical).is_some(),
+        datatype => xsd::parse(&l.lexical, datatype)?.is_ok(),
+    };
+    (!fits).then_some(l.datatype)
 }
 
 /// Whether the value space of `datatype` has the value that [`data_value`] calls `value`; `None` if
@@ -164,6 +180,31 @@ mod tests {
         }
         for fine in ["\"a\"", "\"a\"@en", "\"x\"^^<http://ex/dt>", "http://ex/a"] {
             assert_eq!(ill_typed(fine), None, "{fine}");
+        }
+    }
+
+    /// The tables of section 3 of "rdf:PlainLiteral: A Datatype for RDF Plain Literals".
+    #[test]
+    fn plain_literals_have_a_language_tag_in_their_lexical_form() {
+        let plain = |lexical: &str| format!("\"{lexical}\"^^<{PLAIN_LITERAL}>");
+        for (lexical, value) in [
+            ("Family Guy@en", "\"Family Guy\"@en"),
+            ("Family Guy@EN", "\"Family Guy\"@en"),
+            ("Family Guy@FOX@en", "\"Family Guy@FOX\"@en"),
+            ("Family Guy@", "\"Family Guy\""),
+            ("Family Guy@FOX@", "\"Family Guy@FOX\""),
+            ("@", "\"\""),
+            ("a\\n\\\"b\\\"@de-AT", "\"a\\n\\\"b\\\"\"@de-at"),
+        ] {
+            let id = plain(lexical);
+            assert_eq!(data_value(&id).as_deref(), Some(value), "{id}");
+            assert_eq!(data_value(value).as_deref(), Some(value), "{id}");
+            assert_eq!(ill_typed(&id), None, "{id}");
+        }
+        for lexical in ["Family Guy", "Family Guy@12", "", "a@en b", "a@en--ltr"] {
+            let id = plain(lexical);
+            assert_eq!(ill_typed(&id), Some(PLAIN_LITERAL), "{id}");
+            assert_eq!(data_value(&id), None, "{id}");
         }
     }
 

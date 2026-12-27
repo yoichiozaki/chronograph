@@ -312,11 +312,14 @@ assert r.inconsistencies() == [
 
 The reasoner knows the value spaces of the datatypes that [`chronograph.rdf`](rdf.md) supports: the
 numeric types, `xsd:string`, `xsd:boolean`, `xsd:dateTime`, `xsd:dateTimeStamp` and `xsd:date`,
-strings with a language tag, `rdf:PlainLiteral` and `rdfs:Literal`. It concludes nothing about a
-literal of another datatype (`xsd:anyURI`, `xsd:token`, `rdf:XMLLiteral`, one of your own), which
-stays an individual of its own. What the rules say about a literal as a subject is no RDF, so
-`triples()` leaves it out, and the closure holds the types of literals only where a rule can read
-them. When a contradiction makes two different literals the same, everything follows about both;
+strings with a language tag, `rdf:PlainLiteral` and `rdfs:Literal`. A literal that is written with
+the datatype `rdf:PlainLiteral` has its [language in the lexical
+form](https://www.w3.org/TR/rdf-plain-literal/): `"hello@en"^^rdf:PlainLiteral` is `"hello"@en`,
+`"hello@"^^rdf:PlainLiteral` is `"hello"`, and a form without `@` is ill-typed. The reasoner concludes
+nothing about a literal of another datatype (`xsd:anyURI`, `xsd:token`, `rdf:XMLLiteral`, one of your
+own), which stays an individual of its own. What the rules say about a literal as a subject is no
+RDF, so `triples()` leaves it out, and the closure holds the types of literals only where a rule can
+read them. When a contradiction makes two different literals the same, everything follows about both;
 the reasoner lists the pairs and not each datatype that one of them has only through the other.
 The RDFS profile compares literals by their node IDs.
 
