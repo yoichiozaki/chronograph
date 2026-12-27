@@ -51,7 +51,7 @@ import threading
 import time
 import zipfile
 from collections import Counter
-from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO, Any
@@ -355,43 +355,55 @@ def joined(thread: threading.Thread, limit: Limit) -> bool:
     return not thread.is_alive()
 
 
+def printed(pieces: Iterable[bytes]) -> str:
+    """What a command has printed, from the pieces that came through a pipe."""
+    return io.TextIOWrapper(io.BytesIO(b"".join(pieces)), encoding="utf-8", errors="replace").read()
+
+
 def execute(
     argv: list[str],
     cwd: Path,
     env: dict[str, str],
     timeout: float | Limit,
     log: Path | None = None,
-    stderr: int | IO[bytes] = subprocess.STDOUT,
+    errors: list[bytes] | None = None,
 ) -> tuple[str, int | None]:
-    """The output of a command and its exit code; after a timeout what it printed until then, and None.
+    """The output of a command and its exit code; after a timeout what it printed until then, and None. Its errors are
+    part of the output, or go into the list `errors` as they come.
 
-    A command is at its end when nobody writes its output any more, so the limit holds for the processes that it
-    leaves behind as well. They are ended with it. If one of them stays, the result does not wait for it: it says so
-    and has the output until then. The file `log` gets the output as it comes, in case somebody ends this process."""
+    A command is at its end when nobody can write its output or its errors any more, so the limit holds for the
+    processes that it leaves behind as well, whichever of the two they have. They are ended with it. If one of them
+    stays, the result does not wait for it: it says so and has the output until then. The file `log` gets the output as
+    it comes, in case somebody ends this process."""
     limit = timeout if isinstance(timeout, Limit) else Limit(timeout)
-    options = {"cwd": cwd, "env": env, "stdout": subprocess.PIPE, "stderr": stderr, "bufsize": 0}
+    apart = subprocess.STDOUT if errors is None else subprocess.PIPE
+    options = {"cwd": cwd, "env": env, "stdout": subprocess.PIPE, "stderr": apart, "bufsize": 0}
     with process_tree(argv, **options) as (proc, end):
-        pipe, pieces, note = proc.stdout, [], ""
+        pieces: list[bytes] = []
+        note = ""
 
-        def read() -> None:
+        def read(pipe: IO[bytes], pieces: list[bytes], log: Path | None) -> None:
             with pipe, open(log or os.devnull, "wb", buffering=0) as file:
                 while piece := pipe.read(1 << 16):
                     pieces.append(piece)
                     file.write(piece)
 
-        # Popen.communicate() would keep on Windows what it has read as long as the pipe is open.
-        reader = threading.Thread(target=read, daemon=True)
-        reader.start()
+        # Popen.communicate() would keep on Windows what it has read as long as the pipe is open. Each pipe has its
+        # own reader, because a command that has filled one of them waits before it writes to the other one.
+        streams = [(proc.stdout, pieces, log)] + ([] if errors is None else [(proc.stderr, errors, None)])
+        readers = [threading.Thread(target=read, args=stream, daemon=True) for stream in streams]
         try:
-            if not joined(reader, limit):
+            for reader in readers:
+                reader.start()
+            if not all(joined(reader, limit) for reader in readers):
                 raise subprocess.TimeoutExpired(argv, limit.seconds)
             proc.wait(max(0.0, limit.left()))
             code: int | None = proc.returncode
         except BaseException as e:
             for _ in range(10 * ENDING):
                 end()  # more than once, because one of them may just have been starting another one
-                reader.join(0.1)
-                if not reader.is_alive():
+                pause = Limit(0.1)
+                if all(joined(reader, pause) for reader in readers):
                     break
             with contextlib.suppress(subprocess.TimeoutExpired):
                 proc.wait(ENDING)
@@ -400,10 +412,9 @@ def execute(
             code, note = None, f"\n[verify] TIMEOUT after {limit.seconds}s"
             if proc.returncode not in (None, KILLED):
                 note += f": the command had ended (exit code {proc.returncode}), a process that it left behind had not"
-            if reader.is_alive():
+            if any(reader.is_alive() for reader in readers):
                 note += f"\n[verify] a process of the command could not be ended within {ENDING}s and may still run"
-    output = io.TextIOWrapper(io.BytesIO(b"".join(pieces)), encoding="utf-8", errors="replace").read()
-    return output + note, code
+    return printed(pieces) + note, code
 
 
 # The time limit of the check that runs in a thread, for its commands.
@@ -426,16 +437,14 @@ def capture(
     try:
         if limit.left() <= 0:
             raise TimeoutError(f"no time is left for {shlex.join(args)}")
-        with tempfile.TemporaryFile() as errors:
-            output, code = execute([exe, *args[1:]], cwd, env, limit, stderr=errors)
-            errors.seek(0)
-            said = errors.read().decode(errors="replace").replace("\r\n", "\n")
+        errors: list[bytes] = []
+        output, code = execute([exe, *args[1:]], cwd, env, limit, errors=errors)
         if code is None:
-            limit.ended = f"{shlex.join(args)}\n{said}{output}"
+            limit.ended = f"{shlex.join(args)}\n{printed(errors)}{output}"
             raise TimeoutError(limit.ended)
     finally:
         limit.busy = False
-    return subprocess.CompletedProcess(args, code, output, said)
+    return subprocess.CompletedProcess(args, code, output, printed(errors))
 
 
 def new_directory(parent: Path, name: str) -> Path:

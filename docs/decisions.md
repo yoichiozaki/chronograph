@@ -2845,7 +2845,7 @@ order.
        them two policies (the guide offers the example as the page's measurement).
 109. **Evidence says how it was made, and a check comes to its end (second review of 0.5: #486, #487,
      #499–#501, #505, #506, #513, #514, #519, #520, #525, #526, #530; third: #577, #581–#584, #595, #596,
-     #602).** The checks that decision 89 had
+     #602; fourth: #640–#642).** The checks that decision 89 had
      added looked at less than they claimed, and one of them could wait forever.
      - **A time limit holds for everything that comes from a command**, also for what it leaves behind. On
        Windows a job object has all of these processes, because a command starts suspended until it is in
@@ -2853,7 +2853,11 @@ order.
        the group does not, so there the script answers to the signal. A process can leave its group, so the wait
        for the output after the limit has an end as well, and the result says that something may still run.
        Rejected: `taskkill /T` (it looks for the children of a process that may be gone), and the output in a
-       file (a command would count as done while its children still write).
+       file (a command would count as done while its children still write). The errors of the commands inside
+       a check were in a file all the same, so a check passed while a process that had nothing but them went
+       on (#641). They have a pipe of their own now, and a command is over when both are closed. Rejected:
+       waiting until no process of a command is left (a compiler may start a service for the next builds,
+       which has neither, and every step would take its whole limit).
      - **Every step has a limit, not only those where somebody thought of one**: half an hour, an hour for the
        two that take 18 minutes, five minutes for a mutant, which may loop by its nature. The jobs of CI
        have several times that, and a test compares the two. A mutant that is ended is not caught, because
