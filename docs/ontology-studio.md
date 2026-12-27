@@ -224,8 +224,8 @@ English if there are several, and by its compact IRI if there is none. A name be
 everything that a commit can change. So an answer has the names of the version that it was asked on, a
 derivation or a repair those of its version, and a difference those of the old version for what is gone and
 of the new one for the rest; only the class trees of the *Sources* view stay with the documents. Few
-commits touch a name. A version takes the map of its parent, therefore, and reads again only the
-resources whose labels differ between the two.
+commits touch a name. A version takes the map of the last version before it that has one, therefore, and
+reads again only the resources whose labels differ between the two.
 
 A watched Cypher query is one more standing query, which every later commit on the branch moves. It
 can fail on new data, for example by a division by zero. A reader does not hold up the writers:

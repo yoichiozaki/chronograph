@@ -2482,10 +2482,10 @@ order.
     - **A name belongs to a version.** The page had one map of labels, from the documents that it starts
       with, so a renamed class kept its old name everywhere, beside the new label in the same row. Every
       name is asked for with its version now. The first version takes a query over all labels, 2.4 ms;
-      the next ones take the map of their parent, corrected where the difference between the two touches a
-      label, which takes 0.01 ms to find out. Rejected: a fourth index that follows every version
-      (each commit would pay for names that no view may ask for); a query for each name (some views show
-      a thousand).
+      the next ones take the map of the last version before them that has one, corrected where the
+      difference between the two touches a label, which takes 0.01 ms to find out. Rejected: a fourth
+      index that follows every version (each commit would pay for names that no view may ask for); a
+      query for each name (some views show a thousand).
     - **A field stands where somebody has put it.** A view is drawn anew after every action, and its lists
       went back to their first entry: a merge of Alice's branch where Bob's was chosen, another commit undone
       than the one that was read about a moment before. Choices that only an action reads are kept by the

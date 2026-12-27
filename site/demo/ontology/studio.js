@@ -1334,19 +1334,21 @@ RETURN id(t) AS triple, id(r) AS reifier, property, id(v) AS value ORDER BY trip
   }
 
   /** The names that a version gives its resources, by their IDs. Few commits touch a name. So a version takes
-   * the names of its parent, if they have been asked for, and only those anew that the commit concerns. */
+   * those of the last version before it that has been asked for them, and reads only those anew that the
+   * commits between the two concern. */
   names(version) {
     const rec = this.record(version);
-    const parent = this.record(rec.parentVersion);
-    rec.names ??= parent?.names ? this.renamed(parent, rec) : this.readNames(rec.snapshot);
+    let known = rec;
+    while (known && !known.names) known = this.record(known.parentVersion);
+    rec.names ??= known ? this.renamed(known, rec) : this.readNames(rec.snapshot);
     return rec.names;
   }
 
-  renamed(parent, rec) {
-    const { edge_attr_changes: changes } = this.cg.diff(parent.snapshot, rec.snapshot);
+  renamed(known, rec) {
+    const { edge_attr_changes: changes } = this.cg.diff(known.snapshot, rec.snapshot);
     const touched = [...new Set(changes.filter(([, , key]) => NAMED_BY.includes(key)).map(([id]) => id))];
-    if (!touched.length) return parent.names;
-    const names = new Map(parent.names);
+    if (!touched.length) return known.names;
+    const names = new Map(known.names);
     for (const id of touched) names.delete(id);
     for (const [id, name] of this.readNames(rec.snapshot, touched)) names.set(id, name);
     return names;

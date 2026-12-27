@@ -1159,15 +1159,16 @@ check("a version has names of its own", () => {
   assert.deepEqual([called(TB), called("urn:other")], ["White plague", "Other"]);
   own.undo(own.head("alice").version);
   assert.deepEqual([called(TB), called("urn:other")], ["clinic:Tuberculosis", "Other"]);
-  // Most versions share the names of their parents, in every one they are what its content says, and the way
-  // to a version does not matter.
+  // Most versions share the names of the versions before them, in every one they are what its content says,
+  // and the way to a version does not matter.
   const fresh = new Map(own.order.map((v) => [v, own.readNames(own.record(v).snapshot)]));
   for (const version of own.order) {
     assert.deepEqual([...own.names(version)].sort(([a], [b]) => (a < b ? -1 : 1)), expected(version), version);
     assert.deepEqual(new Map(own.names(version)), fresh.get(version));
   }
-  const quiet = own.accept(own.candidates[0], "main", "carol");
-  assert.equal(own.names(quiet.version), own.names(quiet.parentVersion));
+  const { parentVersion } = own.accept(own.candidates[0], "main", "carol");
+  change("INSERT DATA { <urn:a> <urn:p> <urn:b> }");
+  assert.equal(own.names(change("DELETE DATA { <urn:a> <urn:p> <urn:b> }")), own.names(parentVersion));
   // What the sources view shows is the ontology as it was read.
   assert.equal(own.sourceStats("clinic").vocab.labels.get(TB), "Tuberculosis");
 });
