@@ -487,5 +487,10 @@ assert rdf.parse(exported, "turtle").content_digest() == curated.content_digest(
   is an ordinary axiom to it.
 - **Conflict resolution** chooses a side for a triple as a whole, with its own annotations: what both sides
   have said cannot be combined in the page.
+- **A merge or an undo can keep an annotation that somebody has taken away.** The first annotation of a triple
+  is in its edge, and a second one moves both into triples. If an update on one branch deletes the first one
+  while another branch adds a second, the merge has both, without a conflict. And once there is a second one,
+  undoing the commit that annotated the triple first changes nothing. The engine compares edges and triples
+  one by one and does not see that the same annotation is in another place.
 - **Session only.** Versions live in the tab: reloading the page starts again from the bundle.
   The engine's [repositories](semantics.md#repositories) are not available in WebAssembly.
