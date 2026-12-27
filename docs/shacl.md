@@ -636,6 +636,13 @@ patterns and texts.
   (`ex:limits ex:latest ?max`) or from a connected variable where you can. `work` counts neither this pass
   nor the one that writes the entailments of a [reasoner](#validating-what-an-ontology-entails) down for
   queries.
+- Shapes compiled from a snapshot remember which version it is, because blank nodes may be
+  [shared](#the-data-graph) with it. So they keep the history before it (what its commits changed, not
+  the content) as long as they live. After a cut with
+  [`without_history()`](semantics.md#endless-histories-without_history) compile them from the new root to
+  let go of it; that is also the version whose blank nodes the later ones share. If a constraint names a
+  blank node, an update past a merge reads the IDs of all nodes, unless the target contains the version
+  of the shapes.
 - Recursive shapes cost an evaluation for every shape and node that the focus node leads to, and
   another one when an assumption about it turns out wrong. They use a queue, not the stack, so ways may
   be long.
