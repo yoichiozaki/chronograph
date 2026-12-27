@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use super::frozen::Frozen;
-use super::{NodeMap, require_undirected, to_groups, to_ids, to_map};
+use super::{NodeMap, check_dense, require_undirected, to_groups, to_ids, to_map};
 use crate::cancel::{Large, Ticker};
 use crate::error::Result;
 use crate::graph::Snapshot;
@@ -290,9 +290,10 @@ pub(crate) struct Bits {
 }
 
 impl Bits {
-    pub(crate) fn from_adj(adj: &[Vec<usize>]) -> Self {
+    pub(crate) fn from_adj(adj: &[Vec<usize>]) -> Result<Self> {
         let n = adj.len();
         let words = n.div_ceil(64).max(1);
+        check_dense(n, words, size_of::<u64>())?;
         let mut rows = vec![0u64; n * words];
         let ticker = Ticker::new();
         for (v, list) in adj.iter().enumerate() {
@@ -301,7 +302,7 @@ impl Bits {
                 rows[v * words + u / 64] |= 1 << (u % 64);
             }
         }
-        Bits { words, rows }
+        Ok(Bits { words, rows })
     }
 
     pub(crate) fn row(&self, v: usize) -> &[u64] {
@@ -317,13 +318,13 @@ fn first_one(set: &[u64]) -> Option<usize> {
 }
 
 /// Maximum clique by branch and bound with greedy coloring bounds (Tomita–Seki MCQ).
-pub(crate) fn max_clique_of(adj: &[Vec<usize>]) -> Vec<usize> {
+pub(crate) fn max_clique_of(adj: &[Vec<usize>]) -> Result<Vec<usize>> {
     let ticker = Ticker::new();
     let n = adj.len();
     if n == 0 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    let bits = Bits::from_adj(adj);
+    let bits = Bits::from_adj(adj)?;
     let words = bits.words;
     // Initial order: by decreasing degree (ties by index) helps the coloring bound.
     let mut best: Vec<usize> = Vec::new();
@@ -400,7 +401,7 @@ pub(crate) fn max_clique_of(adj: &[Vec<usize>]) -> Vec<usize> {
         });
     }
     best.sort_unstable();
-    best
+    Ok(best)
 }
 
 /// One maximum clique of an undirected graph (exact branch and bound; exponential in the worst
@@ -408,12 +409,12 @@ pub(crate) fn max_clique_of(adj: &[Vec<usize>]) -> Vec<usize> {
 pub fn max_clique(snapshot: &Snapshot) -> Result<Vec<Arc<str>>> {
     let g = snapshot.frozen();
     require_undirected(&g)?;
-    Ok(to_ids(&g, max_clique_of(&simple_adj(&g))))
+    Ok(to_ids(&g, max_clique_of(&simple_adj(&g))?))
 }
 
 /// Size of the largest clique (the clique number).
 pub fn clique_number(snapshot: &Snapshot) -> Result<usize> {
     let g = snapshot.frozen();
     require_undirected(&g)?;
-    Ok(max_clique_of(&simple_adj(&g)).len())
+    Ok(max_clique_of(&simple_adj(&g))?.len())
 }

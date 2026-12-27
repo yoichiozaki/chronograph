@@ -18,7 +18,7 @@ use crate::adjacency::BucketOp;
 pub(crate) use crate::adjacency::{Adj, Bucket, Neighbors, bucket_find};
 use crate::algorithms::frozen::{Frozen, Rows};
 use crate::attrs::{Attrs, Value, check_value, empty_attrs};
-use crate::cancel::{self, Aside, Large, Ticker};
+use crate::cancel::{self, Large, Ticker};
 use crate::error::{AttrTarget, Error, Result};
 use crate::lookup::{self, Kind, Lookups};
 use crate::once::Once;
@@ -876,6 +876,7 @@ impl Graph {
         claims: bool,
         f: impl FnOnce(&mut Graph) -> Result<T>,
     ) -> Result<T> {
+        self.look_before();
         let transaction = Transaction::begin(self, claims);
         let out = f(transaction.graph);
         if out.is_ok() {
@@ -887,9 +888,23 @@ impl Graph {
     /// Runs the edit `f`. Once it has begun it finishes, whatever is cancelled meanwhile, except in a
     /// transaction, which undoes it, and in a [`Graph::draft`].
     pub(crate) fn edit<T>(&mut self, f: impl FnOnce(&mut Graph) -> T) -> T {
-        cancel::poll();
-        let _finish = (!self.stoppable).then(Aside::new);
-        f(self)
+        self.look_before();
+        if self.stoppable {
+            f(self)
+        } else {
+            cancel::shield(|| f(self))
+        }
+    }
+
+    /// Looks at the tokens before an edit or a commit, which finishes then: none begins after a
+    /// cancellation. Whoever would undo it anyway only looks now and then.
+    #[inline]
+    fn look_before(&self) {
+        if self.stoppable {
+            cancel::poll();
+        } else {
+            cancel::check();
+        }
     }
 
     /// This workspace, for a computation that builds a new version in it. Only that version may leave
@@ -1435,7 +1450,7 @@ impl Graph {
 
     /// Adds an edge. Errors: missing endpoint (`NodeNotFound`), existing edge (`EdgeExists`).
     pub fn add_edge(&mut self, u: &str, v: &str, weight: u64) -> Result<()> {
-        cancel::poll();
+        self.look_before();
         self.require_simple()?;
         let (hu, hv) = (self.resolve(u)?, self.resolve(v)?);
         let names = self.lineage.symbols.view();
@@ -1656,7 +1671,7 @@ impl Graph {
 
     /// Removes an existing edge and its attributes.
     pub fn remove_edge(&mut self, u: &str, v: &str) -> Result<()> {
-        cancel::poll();
+        self.look_before();
         self.require_simple()?;
         let (hu, hv) = (self.resolve(u)?, self.resolve(v)?);
         let names = self.lineage.symbols.view();
@@ -1674,7 +1689,7 @@ impl Graph {
 
     /// Changes the weight of an existing edge (one logical change, even if repeated).
     pub fn set_weight(&mut self, u: &str, v: &str, weight: u64) -> Result<()> {
-        cancel::poll();
+        self.look_before();
         self.require_simple()?;
         let (hu, hv) = (self.resolve(u)?, self.resolve(v)?);
         let names = self.lineage.symbols.view();
@@ -2136,7 +2151,7 @@ impl Graph {
     }
 
     fn seal(&mut self, message: &str, timestamp: Option<i64>, after: Option<u64>) -> Snapshot {
-        cancel::poll();
+        self.look_before();
         let delta = self.pending.take().map(Pending::into_delta);
         debug_assert!(
             self.is_projection(delta.as_ref()),

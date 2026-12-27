@@ -12,7 +12,7 @@ use core::ontology::{
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 
-use crate::cancel::{Compute, list};
+use crate::cancel::{self, Compute, list};
 use crate::datalog::datalog_stats;
 use crate::rdf::{GraphNames, graph_names, graphs_arg};
 use crate::{IntoPyResult, PySnapshot, arg, cannot_pickle, exc, parse_policy, to_py_err};
@@ -299,10 +299,11 @@ fn invalid(message: String) -> PyErr {
     exc::InvalidValueError::new_err((message,))
 }
 
-fn alignment_arg(items: Vec<CorrespondenceArg>) -> PyResult<Vec<Correspondence>> {
-    items
-        .into_iter()
-        .map(|(source, target, relation, confidence, kind, matcher)| {
+fn alignment_arg(items: &Bound<'_, PyAny>) -> PyResult<Vec<Correspondence>> {
+    cancel::items(items)?
+        .map(|item| {
+            let (source, target, relation, confidence, kind, matcher): CorrespondenceArg =
+                item?.extract()?;
             let relation = Relation::from_name(&relation).ok_or_else(|| {
                 invalid(format!("a relation is '=', '<' or '>', not '{relation}'"))
             })?;
@@ -339,10 +340,12 @@ fn _ontology_align(
 /// `(precision, recall, f1, true positives, false positives, false negatives)`.
 #[pyfunction]
 fn _ontology_evaluate(
-    found: Vec<CorrespondenceArg>,
-    reference: Vec<CorrespondenceArg>,
+    py: Python<'_>,
+    found: &Bound<'_, PyAny>,
+    reference: &Bound<'_, PyAny>,
 ) -> PyResult<(f64, f64, f64, usize, usize, usize)> {
-    let e = evaluate(&alignment_arg(found)?, &alignment_arg(reference)?);
+    let (found, reference) = (alignment_arg(found)?, alignment_arg(reference)?);
+    let e = py.compute(move || evaluate(&found, &reference))?;
     Ok((
         e.precision,
         e.recall,
@@ -421,7 +424,7 @@ fn _ontology_repair(
     py: Python<'_>,
     a: PyRef<'_, PySnapshot>,
     b: PyRef<'_, PySnapshot>,
-    alignment: Vec<CorrespondenceArg>,
+    alignment: &Bound<'_, PyAny>,
     method: &str,
     profile: &str,
     #[pyo3(from_py_with = arg::exact_limit)] exact_limit: usize,
@@ -452,7 +455,7 @@ fn _ontology_integrate<'py>(
     py: Python<'py>,
     a: PyRef<'_, PySnapshot>,
     b: PyRef<'_, PySnapshot>,
-    alignment: Vec<CorrespondenceArg>,
+    alignment: &Bound<'_, PyAny>,
     repair: bool,
     method: &str,
     profile: &str,

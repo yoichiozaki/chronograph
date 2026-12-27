@@ -22,10 +22,9 @@ tzdata==2026.6; python_version == "3.13"
 # rdflib is the independent RDF oracle of tests/python/test_rdf.py (graph isomorphism) and the
 # SPARQL oracle of tests/python/test_sparql.py (its SPARQL engine). It and
 # its only dependency, pyparsing, are pure Python (any CPython >= 3.9, GIL or free-threaded), so
-# one pin serves every interpreter; pyparsing is pinned below its newest release (3.3.4), which
-# is within the 7-day cooldown.
+# one pin serves every interpreter.
 rdflib==7.6.0
-pyparsing==3.3.3
+pyparsing==3.3.4
 # owlrl is the independent OWL 2 RL and RDFS oracle of tests/python/test_ontology.py (published
 # 2026-07-08, outside the cooldown; it needs rdflib >= 7.6.0, pinned above). It is pure Python, so
 # one pin serves every interpreter, free-threaded ones included; pyshacl depends on it too.
@@ -38,5 +37,5 @@ html5rdf==1.2.1
 packaging==26.4
 prettytable==3.19.0
 wcwidth==0.9.6
-importlib-metadata==9.1.0; python_version < "3.12"
+importlib-metadata==10.2.0; python_version < "3.12"
 zipp==4.1.2; python_version < "3.12"

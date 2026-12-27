@@ -1813,6 +1813,12 @@ order.
     - **The arguments of an edit belong to the edit.** Reading them looks for Ctrl+C, which ends an
       iterator without an end, but not for tokens. Otherwise the 17th item decided whether an edit was
       refused.
+    - **An edit asks once, and for certain (#651).** Loops look at the token at every n-th step, and an
+      edit has no steps. So a closure in Rust that makes one edit after the other could make some more
+      after it was cancelled. An edit and a commit read the clock now before they begin, unless they are
+      a part of something that polls itself.
+    - **Short lookups just answer (#652).** To ask whether to stop costs a microsecond, more than the
+      neighbors of most nodes. So lookups ask only if they find more than 10,000 items.
     - **A block refers to the block whose token it was given.** A copy of the list was twice as long at
       every level, and it kept the time limits of blocks that had been left since.
     - **Code of the program is called in one place,** which also converts and releases what it returns:
@@ -2988,6 +2994,13 @@ order.
        through. Where only the computation tells the size, as for `transitive_closure`, memory is reserved
        in a way that can fail. Both raise `LimitExceededError`, and so does a generator whose graph no
        version holds.
+     - **A table that grows with the square of the input is asked for before the work starts (#680).** Rust
+       ends the process when an allocation fails, and a layout of 150,000 nodes needs 180 GB. Functions
+       with a dense matrix, and scores for all pairs without an edge, now ask for all that they keep at a
+       time and raise `LimitExceededError`. Distances of all pairs ask for the least that the result holds,
+       an entry for every two nodes that reach each other. What a `cutoff` or a search will find cannot be
+       told beforehand. Rejected: a largest number of nodes (it depends on the machine); allocations that
+       can fail everywhere (those of Python's objects cannot).
 111. **A ref is read, asked for its name, and read again (issues #537, #541, #542).** Decision 85 made ref
      names exact. But a reader asked how a file is spelled after it had read it, and took "no other
      spelling found" for proof that the file system tells case apart. When somebody deleted the file
@@ -3043,7 +3056,9 @@ order.
      - **One commit ID is not a list of them.** For Python and its type checkers a `str` is an
        iterable of `str`, so `gc(keep_commits=commit_id)` is an error only because `gc` says so. An
        empty text used to keep nothing. `Graph.add_nodes("abc")` still adds three nodes, as in
-       NetworkX, because there the characters are IDs.
+       NetworkX, because there the characters are IDs. Nor is `None` an empty list (#665): it is what
+       `get_ref` returns for a ref that is missing, and with it `gc` deleted what the caller wanted to
+       keep. Where a signature says `()`, only leaving the argument out means that.
      - Rejected for reading: finding out once whether the file system ignores case (directories of
        one file system can differ, and links lead to others); opening ref files on Windows so that
        nobody can delete them meanwhile (many readers would hold up a writer); taking the lock of
@@ -3080,6 +3095,8 @@ order.
        several, each element is decided alone, and a node can come without its edges (in 5 of 958 merges
        of random histories). With the option the change set names the nodes that come and go with
        everything in it that is no conflict, so it equals the difference between `ours` and the merge.
+       An edge is not gone as long as one of its attributes is in conflict or was added meanwhile, so
+       its ends are not listed either (#623).
      - **A merge knows the nodes that it has decided about.** A merge used to have no change of its own
        (decision 101), and later merges rest on that. Now it can take a node that no commit has removed.
        It keeps a list of these nodes, and later merges take it for a commit that has changed them. So

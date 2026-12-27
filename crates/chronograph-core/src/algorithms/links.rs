@@ -8,24 +8,36 @@
 use std::sync::Arc;
 
 use super::frozen::Frozen;
+use super::operators::complement_edges;
 use super::portable::ln;
 use super::search::INF;
-use super::{NodeMap, check_probability, require_undirected, to_ids, to_map};
+use super::{NodeMap, check_memory, check_probability, require_undirected, square, to_ids, to_map};
+use crate::cancel;
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 
 /// A scored pair `(u, v, score)`.
 pub type ScoredPair = (Arc<str>, Arc<str>, f64);
 
-/// Resolves the pairs to score: the given ones, or all non-adjacent pairs `u < v`.
-fn pairs_of(g: &Frozen, pairs: Option<&[(&str, &str)]>) -> Result<Vec<(usize, usize)>> {
+/// Resolves the pairs to score: the given ones, or all non-adjacent pairs `u < v`, for each of which
+/// the caller needs `bytes` more.
+fn pairs_of(
+    g: &Frozen,
+    pairs: Option<&[(&str, &str)]>,
+    bytes: usize,
+) -> Result<Vec<(usize, usize)>> {
     match pairs {
         Some(p) => p
             .iter()
             .map(|(u, v)| Ok((g.index(u)?, g.index(v)?)))
             .collect(),
         None => {
-            let mut out = Vec::new();
+            let count = complement_edges(g);
+            check_memory(
+                count * (size_of::<(usize, usize)>() + bytes) as u128,
+                format_args!("a score for each of the {count} pairs without an edge"),
+            )?;
+            let mut out = Vec::with_capacity(count as usize);
             for u in 0..g.n() {
                 for v in u + 1..g.n() {
                     if !g.has_edge(u, v) {
@@ -66,10 +78,11 @@ fn score_pairs(
 ) -> Result<Vec<ScoredPair>> {
     let g = snapshot.frozen();
     require_undirected(&g)?;
-    Ok(pairs_of(&g, pairs)?
+    let pairs = pairs_of(&g, pairs, size_of::<ScoredPair>())?;
+    let scored = pairs
         .into_iter()
-        .map(|(u, v)| (g.id(u), g.id(v), score(&g, u, v)))
-        .collect())
+        .map(|(u, v)| (g.id(u), g.id(v), score(&g, u, v)));
+    Ok(cancel::collect(scored))
 }
 
 /// Common neighbors of `u` and `v` (excluding `u` and `v`), sorted. Undirected graphs only.
@@ -149,7 +162,8 @@ pub fn common_neighbor_centrality(
     check_probability("alpha", alpha)?;
     let g = snapshot.frozen();
     require_undirected(&g)?;
-    let pairs = pairs_of(&g, pairs)?;
+    let more = size_of::<u128>() + size_of::<usize>() + size_of::<ScoredPair>();
+    let pairs = pairs_of(&g, pairs, more)?;
     if pairs.iter().any(|&(u, v)| u == v) {
         return Err(Error::InvalidArgument(
             "the CCPA score of a node with itself is undefined".into(),
@@ -199,17 +213,16 @@ pub fn common_neighbor_centrality(
             }
         }
     }
-    let mut out = Vec::with_capacity(pairs.len());
-    for (&(u, v), &d) in pairs.iter().zip(&dist_of) {
+    let scored = pairs.iter().zip(&dist_of).map(|(&(u, v), &d)| {
         let cn = common_list(&g, u, v).len() as f64;
         let score = if d == INF {
             alpha * cn
         } else {
             alpha * cn + (1.0 - alpha) * n / d as f64
         };
-        out.push((g.id(u), g.id(v), score));
-    }
-    Ok(out)
+        (g.id(u), g.id(v), score)
+    });
+    Ok(cancel::collect(scored))
 }
 
 /// SimRank similarity of every pair of nodes (Jeh and Widom): `s(u, u) = 1` and
@@ -246,7 +259,7 @@ pub fn simrank_similarity(
                 .collect()
         })
         .collect();
-    let mut sim = vec![0.0f64; n * n];
+    let mut sim = square(n, 0.0f64, 3)?;
     for v in 0..n {
         sim[v * n + v] = 1.0;
     }

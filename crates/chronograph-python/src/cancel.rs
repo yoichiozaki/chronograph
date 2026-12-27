@@ -260,6 +260,10 @@ pub(crate) trait Compute {
     /// the exception says why.
     fn compute<T: Send>(self, f: impl FnOnce() -> T + Send) -> PyResult<T>;
 
+    /// [`Compute::compute`] for a lookup that finds `count` items. Few of them are read in less time than
+    /// it takes to ask whether to stop, so they are just read.
+    fn look_up<T: Send>(self, count: usize, f: impl FnOnce() -> T + Send) -> PyResult<T>;
+
     /// [`Compute::compute`] for a computation that needs the interpreter because it often calls Python
     /// code (see [`program`]).
     fn compute_attached<T>(self, f: impl FnOnce() -> T) -> PyResult<T>;
@@ -274,6 +278,14 @@ impl Compute for Python<'_> {
         }
         self.detach(|| cancel::run_while(&tokens, PAUSE, move || !main || ask(), f))
             .map_err(reason)
+    }
+
+    fn look_up<T: Send>(self, count: usize, f: impl FnOnce() -> T + Send) -> PyResult<T> {
+        if count > 10_000 {
+            self.compute(f)
+        } else {
+            Ok(f())
+        }
     }
 
     fn compute_attached<T>(self, f: impl FnOnce() -> T) -> PyResult<T> {

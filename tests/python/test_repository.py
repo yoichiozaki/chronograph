@@ -860,10 +860,16 @@ class Transactions(RepoTest):
         self.assertEqual(repo.get_ref("main"), tx.snapshot.commit_id)
         self.assertEqual((tx.snapshot.message, tx.snapshot.timestamp), ("create", 5))
         self.assertIn("committed", repr(tx))
-        # Nothing changed: nothing is written.
+        # No edit: nothing is written.
         with repo.transaction("main") as g:
             self.assertTrue(g.has_edge("b", "a"))
         self.assertEqual(len(repo.log(repo.get_ref("main") or "")), 1)
+        # An edit counts, although it changes nothing.
+        with repo.transaction("main", timestamp=5) as g:
+            g.set_edge_attr("a", "b", "kind", "road")
+            self.assertTrue(g.uncommitted)
+        self.assertEqual(len(repo.log(repo.get_ref("main") or "")), 2)
+        self.assertEqual(repo.checkout("main").content_digest(), tx.snapshot.content_digest())
         # An exception aborts without writing.
         aborted = repo.transaction("main", message="aborted")
         with self.assertRaises(KeyError), aborted as g:
@@ -1653,8 +1659,9 @@ class GarbageCollection(RepoTest):
         for arguments, error in cases:
             with self.subTest(arguments), self.assertRaises(error):
                 repo.gc(**{"min_age_seconds": 0, **arguments})
-        # One ID is not taken apart, and an empty text (of a variable that is not set, say) is an error.
-        for one in (other, other.encode(), "", b""):
+        # One ID is not taken apart, and an empty text (of a variable that is not set, say) is an error,
+        # as is what a lookup of a missing ref returns.
+        for one in (other, other.encode(), "", b"", repo.get_ref("missing")):
             given: dict[str, Any] = {"min_age_seconds": 0, "keep_commits": one}
             message = f"keep_commits must be an iterable of commit IDs, not {type(one).__name__}$"
             with self.subTest(one), self.assertRaisesRegex(TypeError, message):

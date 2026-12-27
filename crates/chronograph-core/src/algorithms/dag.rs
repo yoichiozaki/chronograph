@@ -213,7 +213,7 @@ pub fn transitive_closure(snapshot: &Snapshot, reflexive: Option<bool>) -> Resul
     let g = snapshot.frozen();
     require_directed(&g)?;
     let n = g.n();
-    let mut edges = Vec::new();
+    let mut edges = Large::new(Vec::new());
     let mut seen = vec![usize::MAX; n];
     let mut queue = Vec::new();
     for v in 0..n {

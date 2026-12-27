@@ -6,7 +6,7 @@ use super::components::weak_components;
 use super::determinant::{Arcs, arborescences};
 use super::frozen::{Frozen, NONE};
 use super::search::{INF, search};
-use super::{require_directed, require_nodes, require_undirected};
+use super::{require_directed, require_nodes, require_undirected, square};
 use crate::cancel::{self, Ticker};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
@@ -145,8 +145,9 @@ pub fn number_of_spanning_trees(
     // edge.
     let m = n - 1;
     let index = |v: usize| if v < r { v } else { v - 1 };
+    // The estimate has a matrix of numbers twice as large at the same time.
     let mut arcs = Arcs {
-        into: vec![0; m * m],
+        into: square(m, 0, 3)?,
         from_root: vec![0; m],
     };
     for (u, v, w) in g.edge_list() {

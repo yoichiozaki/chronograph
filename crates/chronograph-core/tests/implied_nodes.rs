@@ -313,6 +313,88 @@ fn nodes_that_stand_alone_stay_as_they_are() {
     }
 }
 
+/// What is in conflict does not count for the nodes that `merge_changes` lists: without it, exactly
+/// those come and go.
+#[test]
+fn conflicts_do_not_count_for_the_nodes_that_come_and_go() {
+    /// Six edges with their attributes, and the attributes of three nodes (0: not there).
+    type Dice = [[i64; 6]; 3];
+    let ends = ["a>a", "a>b", "a>c", "b>b", "b>c", "c>c"];
+    let words = |[edges, on_edges, on_nodes]: Dice, multi: bool| {
+        let mut words = Vec::new();
+        for (i, uv) in ends.into_iter().enumerate().filter(|(i, _)| edges[*i] > 0) {
+            words.push(format!("{uv}:{}", edges[i]));
+            if on_edges[i] > 0 && !multi {
+                words.push(format!("{uv}.k:{}", on_edges[i]));
+            }
+        }
+        let nodes = ["a", "b", "c"].into_iter().zip(on_nodes);
+        words.extend(
+            nodes
+                .filter(|(_, n)| *n > 0)
+                .map(|(v, n)| format!("{v}.k:{n}")),
+        );
+        words.join(" ")
+    };
+    let mut rng = Rng::new(623);
+    let mut seen = BTreeMap::new();
+    for case in 0..4_000 {
+        let (directed, multi) = (case % 2 == 0, case % 3 == 0);
+        let mut roll = |dice: Dice, often: u64| {
+            let mut value = |old| match rng.below(often) {
+                0 => rng.below(3) as i64,
+                _ => old,
+            };
+            dice.map(|row| row.map(&mut value))
+        };
+        let base = roll(Dice::default(), 1);
+        let [base, ours, theirs] = [base, roll(base, 3), roll(base, 3)].map(|d| words(d, multi));
+        let start = commit(&root(directed, multi), &base);
+        let [a, b] = [&ours, &theirs].map(|words| commit(&start, words));
+        let all = merge_changes_with(&a, &b, Nodes::Implied).unwrap();
+        let Err(conflicts) = applied(apply(&a, &all)) else {
+            continue;
+        };
+        let mut rest = GraphDiff {
+            added_nodes: Vec::new(),
+            removed_nodes: Vec::new(),
+            ..all.clone()
+        };
+        for conflict in &conflicts {
+            let (kind, edge) = match conflict {
+                Conflict::Edge { u, v, .. } => ("edge", Some((u, v))),
+                Conflict::AttributesInUse { u, v: Some(v), .. } => ("in use", Some((u, v))),
+                Conflict::MissingAttributeTarget { u, v: Some(v), .. } => ("no edge", Some((u, v))),
+                Conflict::Attribute { u, v: Some(v), .. } => ("on an edge", Some((u, v))),
+                Conflict::Attribute {
+                    u, v: None, key, ..
+                } => {
+                    let same = |c: &(Arc<str>, Arc<str>, _, _)| **u == *c.0 && **key == *c.1;
+                    rest.node_attr_changes.retain(|c| !same(c));
+                    ("on a node", None)
+                }
+                about_a_node => panic!("{about_a_node}"),
+            };
+            *seen.entry((multi, kind)).or_insert(0) += 1;
+            if let Some((u, v)) = edge {
+                let other = |a: &Arc<str>, b: &Arc<str>| (&**a, &**b) != (&**u, &**v);
+                rest.added_edges.retain(|c| other(&c.0, &c.1));
+                rest.removed_edges.retain(|c| other(&c.0, &c.1));
+                rest.weight_changes.retain(|c| other(&c.0, &c.1));
+                rest.edge_attr_changes.retain(|c| other(&c.0, &c.1));
+            }
+        }
+        let made = diff(&a, &apply(&a, &rest).unwrap()).unwrap();
+        assert_eq!(
+            [&all.added_nodes, &all.removed_nodes],
+            [&made.added_nodes, &made.removed_nodes],
+            "{base} | {ours} | {theirs} ({directed} {multi}): {conflicts:?}"
+        );
+    }
+    let simple = seen.iter().filter(|((multi, _), n)| !multi && **n > 50);
+    assert_eq!(simple.count(), 5, "{seen:?}");
+}
+
 /// A merge does not say that its nodes follow from their edges. Whoever makes it again finds that out,
 /// in the process that has made it and after a load, also if nobody asks for it.
 #[test]

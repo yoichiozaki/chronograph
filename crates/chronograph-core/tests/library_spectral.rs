@@ -7,11 +7,18 @@ mod common;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use chronograph_core::algorithms::generators::path_graph;
 use chronograph_core::algorithms::{
-    NodeMap, algebraic_connectivity, communicability, communicability_betweenness_centrality,
-    effective_graph_resistance, estrada_index, fiedler_vector, kemeny_constant, laplacian_spectrum,
-    resistance_distance, spectral_layout, spectral_ordering, subgraph_centrality,
+    NodeMap, TspMethod, adamic_adar_index, adjacency_spectrum, algebraic_connectivity,
+    all_pairs_bellman_ford_path_length, all_pairs_dijkstra_path_length, all_pairs_shortest_path,
+    all_pairs_shortest_path_length, christofides, common_neighbor_centrality, communicability,
+    communicability_betweenness_centrality, effective_graph_resistance, estrada_index,
+    fiedler_vector, floyd_warshall, greedy_tsp, harmonic_function, johnson, kamada_kawai_layout,
+    kemeny_constant, laplacian_spectrum, local_and_global_consistency, maximum_independent_set,
+    non_edges, number_of_spanning_trees, resistance_distance, simrank_similarity, spectral_layout,
+    spectral_ordering, spring_layout, subgraph_centrality, traveling_salesman_problem,
 };
+use chronograph_core::cancel::{self, CancelToken};
 use chronograph_core::{Error, Graph, Rational, Snapshot};
 
 use common::Rng;
@@ -888,5 +895,100 @@ fn subgraph_centrality_is_the_diagonal_of_the_exponential() {
         }
         let trace: f64 = (0..n).map(|i| want[i][i]).sum();
         assert_close(estrada_index(&s).unwrap(), trace, 1e-12);
+    }
+}
+
+/// A dense matrix for 300,000 nodes takes 720 GB, and results for all of their pairs more. An
+/// allocation that fails ends the process, so these functions ask before they start.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "macOS promises memory that it does not have"
+)]
+fn matrices_beyond_memory_are_size_errors() {
+    type Call = fn(&Snapshot) -> Result<(), Error>;
+    const AT: (f64, f64) = (0.0, 0.0);
+    let calls: [(&str, Call); 27] = [
+        ("distances", |s| floyd_warshall(s, true).map(drop)),
+        ("adjacency", |s| adjacency_spectrum(s, false).map(drop)),
+        ("Laplacian", |s| {
+            laplacian_spectrum(s, false, false).map(drop)
+        }),
+        ("Fiedler", |s| fiedler_vector(s, false, true).map(drop)),
+        ("ordering", |s| spectral_ordering(s, false, true).map(drop)),
+        ("subgraphs", |s| subgraph_centrality(s).map(drop)),
+        ("Estrada", |s| estrada_index(s).map(drop)),
+        ("communicability", |s| communicability(s).map(drop)),
+        ("betweenness", |s| {
+            communicability_betweenness_centrality(s).map(drop)
+        }),
+        ("resistance", |s| {
+            resistance_distance(s, "0", "1", true).map(drop)
+        }),
+        ("resistances", |s| {
+            effective_graph_resistance(s, true).map(drop)
+        }),
+        ("Kemeny", |s| kemeny_constant(s, true).map(drop)),
+        ("trees", |s| {
+            number_of_spanning_trees(s, None, true).map(drop)
+        }),
+        ("similarity", |s| {
+            simrank_similarity(s, 0.9, 5, 1e-4, true).map(drop)
+        }),
+        ("springs", |s| {
+            spring_layout(s, None, 5, 1e-4, true, 1.0, AT, 0).map(drop)
+        }),
+        ("stress", |s| {
+            kamada_kawai_layout(s, 5, true, 1.0, AT).map(drop)
+        }),
+        ("eigenvectors", |s| {
+            spectral_layout(s, true, 1.0, AT).map(drop)
+        }),
+        ("tour", |s| {
+            traveling_salesman_problem(s, None, true, TspMethod::Greedy, true, 0).map(drop)
+        }),
+        ("independent set", |s| maximum_independent_set(s).map(drop)),
+        ("all distances", |s| {
+            all_pairs_shortest_path_length(s, true, None).map(drop)
+        }),
+        ("all paths", |s| {
+            all_pairs_shortest_path(s, true, None).map(drop)
+        }),
+        ("all costs", |s| {
+            all_pairs_dijkstra_path_length(s, "cost", None).map(drop)
+        }),
+        ("all costs of any sign", |s| {
+            all_pairs_bellman_ford_path_length(s, "cost").map(drop)
+        }),
+        ("Johnson", |s| johnson(s, "cost").map(drop)),
+        ("pairs", |s| non_edges(s).map(drop)),
+        ("scores", |s| adamic_adar_index(s, None).map(drop)),
+        ("central scores", |s| {
+            common_neighbor_centrality(s, None, 0.5).map(drop)
+        }),
+    ];
+    let path = path_graph(300_000, false).unwrap();
+    // Should an allocation be granted after all, this does not run for days.
+    let limited = |call: &dyn Fn() -> Result<(), Error>| -> Result<(), Error> {
+        let token = CancelToken::with_timeout(std::time::Duration::from_secs(60));
+        cancel::run(&token, call)?
+    };
+    for (name, call) in calls {
+        let error = limited(&|| call(&path)).unwrap_err();
+        assert!(matches!(error, Error::LimitExceeded(_)), "{name}: {error}");
+    }
+    // A class for every node.
+    let nodes = path.nodes();
+    let labels: Vec<(&str, &str)> = nodes.iter().map(|id| (&**id, &**id)).collect();
+    let classes: [&dyn Fn() -> Result<(), Error>; 2] = [
+        &|| harmonic_function(&path, &labels, 1, true).map(drop),
+        &|| local_and_global_consistency(&path, &labels, 0.5, 1, true).map(drop),
+    ];
+    for classify in classes {
+        assert!(matches!(limited(classify), Err(Error::LimitExceeded(_))));
+    }
+    // A graph that is not complete has no such tour, however large it is.
+    for tour in [christofides(&path, true), greedy_tsp(&path, None, true)] {
+        assert!(matches!(tour, Err(Error::InvalidArgument(_))));
     }
 }

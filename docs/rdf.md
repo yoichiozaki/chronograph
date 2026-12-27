@@ -309,9 +309,36 @@ with tempfile.TemporaryDirectory() as tmp:
     assert len(rdf.triples(repo.checkout("cases"))) == 2
 ```
 
-The label of a blank node [describes it](#the-mapping). An import or an update that changes what is said
-about a blank node gives it another label, so two branches that both do that have two blank nodes in the
-merge, each with what its branch says. Give an IRI to what several branches edit.
+A merge knows a blank node by its label, and the label [describes the node](#the-mapping):
+
+- An import or an update that changes what is said about a blank node gives it another label. So two
+  branches that change it in different ways have two blank nodes in the merge, each with what its branch
+  says.
+- Blank nodes about which the same is said have the same label. So two branches that each add such a node
+  have one in the merge, because a merge takes equal changes for one. Updates one after the other,
+  `append_into` and [`ontology.integrate`](ontology.md#integration) keep the two apart.
+
+`implied_nodes` makes no difference to either. Give an IRI to what several branches edit, and to things
+that are two although nothing tells them apart.
+
+```python
+from chronograph import ontology
+
+def confirm(version, case, name=""):
+    work = version.branch()
+    sparql.update(work, f"PREFIX : <{EX}> INSERT DATA {{ [] a :Patient {name} . {case} :state :confirmed }}")
+    return work.commit()
+
+def patients(version):
+    return len(sparql.query(version, f"SELECT ?who {{ ?who a <{EX}Patient> }}").rows)
+
+start = rdf.parse("", "nt")
+one, other = confirm(start, ":a"), confirm(start, ":b")
+assert patients(cg.merge(one, other, implied_nodes=True)) == 1  # the same is said about both
+assert patients(confirm(one, ":b")) == patients(ontology.integrate(one, other, []).snapshot) == 2
+one, other = confirm(start, ":a", '; :name "Ann"'), confirm(start, ":b", '; :name "Ben"')
+assert patients(cg.merge(one, other, implied_nodes=True)) == 2
+```
 
 ## Formats
 

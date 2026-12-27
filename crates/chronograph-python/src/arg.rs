@@ -1,4 +1,4 @@
-//! Numeric arguments. PyO3 reads an int into a fixed-width type, or a number into a float, with a
+//! Numeric arguments, and iterable ones that may be left out ([`Items`]). PyO3 reads an int into a fixed-width type, or a number into a float, with a
 //! plain ``OverflowError`` for a value out of range, and takes ``True`` for 1. Here a value out of
 //! range is a ``LimitExceededError`` and a value of another type a ``TypeError``, and both name the
 //! argument. An exception that ``__index__`` or ``__float__`` of a caller's class raises is neither: it
@@ -15,6 +15,27 @@ use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyBool, PyFloat, PyInt, PyTuple, PyType};
 
 use crate::{exc, type_name};
+
+/// An iterable argument with ``()`` for its default. ``None`` is not another way to leave it out: it is
+/// what a lookup without a result returns, and as wrong as any other object that is no iterable.
+pub(crate) struct Items<'py>(Option<Bound<'py, PyAny>>);
+
+impl<'py> Items<'py> {
+    pub(crate) const LEFT_OUT: Self = Self(None);
+
+    /// The argument, unless it was left out.
+    pub(crate) fn given(&self) -> Option<&Bound<'py, PyAny>> {
+        self.0.as_ref()
+    }
+}
+
+impl<'py> FromPyObject<'_, 'py> for Items<'py> {
+    type Error = PyErr;
+
+    fn extract(obj: Borrowed<'_, 'py, PyAny>) -> PyResult<Self> {
+        Ok(Self(Some(obj.to_owned())))
+    }
+}
 
 /// What a numeric argument holds: numbers, optional ones, pairs and sequences of them.
 pub(crate) trait Number: Sized {

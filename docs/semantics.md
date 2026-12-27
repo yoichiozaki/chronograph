@@ -540,7 +540,8 @@ this holds:
   commit gives that of its parent.
 - `merge_changes(ours, theirs)` equals `diff(ours, merge(ours, theirs))`, and `apply_diff` of it on a
   branch of `ours` gives the merge or its conflicts, with the option in all three. What is in conflict
-  does not count for the nodes that it lists.
+  does not count for the nodes that it lists, nor does an edge that is to go although one of its
+  attributes is in conflict or was added meanwhile.
 
 Nodes that stand alone can make a difference between the two orders of a merge. One that `ours` has
 stays, and one that `theirs` has kept without its last edge goes with that edge.
@@ -1100,9 +1101,10 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
   from the tip, which is committed and published on a normal exit. If the ref does not exist, that is a
   new graph, directed unless `directed=False` and a multigraph if `multigraph=True`; otherwise the two
   must match the tip when they are given (`InvalidValueError`). Nothing is written if
-  nothing changed or if the block raises; for a ref that does not exist, a block that neither edits
-  nor commits creates nothing (no ref, no object, and `snapshot` stays `None`), while a block that
-  commits explicitly, even an empty graph, creates the ref.
+  the block raises or makes no edit. An edit counts although it changes nothing, such as setting an
+  attribute to the value that it has: then the ref gets another commit with the same content. For a ref
+  that does not exist, a block that neither edits nor commits creates nothing (no ref, no object, and
+  `snapshot` stays `None`), while a block that commits explicitly, even an empty graph, creates the ref.
 - `publish` and `update` retry up to 1000 times when they keep losing races, then raise the last
   `RefConflictError`. Every ref update is atomic and linearizable; any number of threads, handles
   and processes may use one repository at once.
@@ -1418,6 +1420,7 @@ overrides are not asked.
 | Approximate PageRank that needs more than 2³² pushes | `LimitExceeded(message)` | `LimitExceededError` (`OverflowError`) |
 | Conflicting change set or merge | `MergeConflict(conflicts)` | `MergeConflictError` (`ValueError`; `.conflicts`) |
 | Merge of branches that merged each other about 100 times and both changed one element each time, without a conflict | `LimitExceeded(message)` | `LimitExceededError` (`OverflowError`) |
+| Library function with a dense matrix that there is no memory for | `LimitExceeded(message)` | `LimitExceededError` (`OverflowError`) |
 | Change sets that do not compose (`Diff.then`) | `IncompatibleDiffs` | `InvalidValueError` (`ValueError`) |
 | Commit that does not apply during `rebase` or `amend` | `ReplayConflict { version, conflicts }` | `ReplayConflictError` (`MergeConflictError`; `.version_id`, `.conflicts`) |
 | Path that is not a repository, file-system failure, unreachable remote, wrong token | `Io { path, message }` | `RepositoryError` (`OSError`) |

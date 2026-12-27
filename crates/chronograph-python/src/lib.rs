@@ -38,6 +38,7 @@ mod spanning;
 mod sparql;
 mod standing;
 
+use arg::Items;
 use attrs::{Slot, Target, attrs_to_dict, check_key, extract_attrs, option_to_py, to_value};
 use cancel::{Compute, Objects, dict, list};
 
@@ -1395,10 +1396,15 @@ impl PySnapshot {
         data: bool,
     ) -> PyResult<Bound<'py, PyList>> {
         let edges = match (u, v) {
-            (None, None) => self.inner.parallel_edges().py()?,
+            (None, None) => py.compute(|| self.inner.parallel_edges()).py()?,
             (Some(u), Some(v)) => {
                 let (u, v) = (check_id(u, "u")?, check_id(v, "v")?);
-                self.inner.parallel_edges_between(&u, &v).py()?
+                let count = self
+                    .inner
+                    .edge_attrs(&u, &v)
+                    .map_or(0, |records| records.len());
+                py.look_up(count, || self.inner.parallel_edges_between(&u, &v))
+                    .py()?
             }
             _ => {
                 return Err(PyTypeError::new_err("pass both u and v, or neither"));
@@ -1436,12 +1442,13 @@ impl PySnapshot {
         key: &Bound<'_, PyAny>,
     ) -> PyResult<Vec<ParallelChange<'py>>> {
         let (u, v, key) = (check_id(u, "u")?, check_id(v, "v")?, multi::key(key)?);
-        self.inner
-            .parallel_edge_history(&u, &v, &key)
-            .py()?
-            .into_iter()
-            .map(|(id, a, b)| Ok((id.to_string(), multi::state(py, &a)?, multi::state(py, &b)?)))
-            .collect()
+        let history = py.compute(|| self.inner.parallel_edge_history(&u, &v, &key));
+        let objects = Objects::default();
+        let change = |(id, a, b): (core::VersionId, _, _)| {
+            objects.next(py)?;
+            Ok((id.to_string(), multi::state(py, &a)?, multi::state(py, &b)?))
+        };
+        history.py()?.into_iter().map(change).collect()
     }
 
     /// Content-addressed ID of this version and its whole history (64 hex digits), which for a
@@ -1699,7 +1706,9 @@ impl PySnapshot {
         py: Python<'py>,
         u: &Bound<'_, PyAny>,
     ) -> PyResult<Bound<'py, PyList>> {
-        let n = self.inner.neighbors(&check_id(u, "u")?).py()?;
+        let u = check_id(u, "u")?;
+        let count = self.inner.out_degree(&u).py()?;
+        let n = py.look_up(count, || self.inner.neighbors(&u)).py()?;
         list(py, n.iter().map(|(v, w)| (&**v, *w)))
     }
 
@@ -1709,7 +1718,9 @@ impl PySnapshot {
         py: Python<'py>,
         u: &Bound<'_, PyAny>,
     ) -> PyResult<Bound<'py, PyList>> {
-        let n = self.inner.predecessors(&check_id(u, "u")?).py()?;
+        let u = check_id(u, "u")?;
+        let count = self.inner.in_degree(&u).py()?;
+        let n = py.look_up(count, || self.inner.predecessors(&u)).py()?;
         list(py, n.iter().map(|(v, w)| (&**v, *w)))
     }
 
@@ -2377,20 +2388,20 @@ impl PyDiff {
     /// of the content (duplicates, conflicts) happens when it is applied.
     #[new]
     #[pyo3(
-        signature = (added_nodes = None, removed_nodes = None, added_edges = None, removed_edges = None, weight_changes = None, node_attr_changes = None, edge_attr_changes = None),
+        signature = (added_nodes = Items::LEFT_OUT, removed_nodes = Items::LEFT_OUT, added_edges = Items::LEFT_OUT, removed_edges = Items::LEFT_OUT, weight_changes = Items::LEFT_OUT, node_attr_changes = Items::LEFT_OUT, edge_attr_changes = Items::LEFT_OUT),
         text_signature = "(added_nodes=(), removed_nodes=(), added_edges=(), removed_edges=(), weight_changes=(), node_attr_changes=(), edge_attr_changes=())"
     )]
     fn new(
-        added_nodes: Option<&Bound<'_, PyAny>>,
-        removed_nodes: Option<&Bound<'_, PyAny>>,
-        added_edges: Option<&Bound<'_, PyAny>>,
-        removed_edges: Option<&Bound<'_, PyAny>>,
-        weight_changes: Option<&Bound<'_, PyAny>>,
-        node_attr_changes: Option<&Bound<'_, PyAny>>,
-        edge_attr_changes: Option<&Bound<'_, PyAny>>,
+        added_nodes: Items<'_>,
+        removed_nodes: Items<'_>,
+        added_edges: Items<'_>,
+        removed_edges: Items<'_>,
+        weight_changes: Items<'_>,
+        node_attr_changes: Items<'_>,
+        edge_attr_changes: Items<'_>,
     ) -> PyResult<Self> {
         let mut changes = Vec::new();
-        if let Some(items) = weight_changes {
+        if let Some(items) = weight_changes.given() {
             for item in cancel::items(items)? {
                 let item = item?;
                 check_arity(
@@ -2407,13 +2418,13 @@ impl PyDiff {
             }
         }
         Ok(PyDiff::from(core::GraphDiff {
-            added_nodes: extract_names(added_nodes)?,
-            removed_nodes: extract_names(removed_nodes)?,
-            added_edges: extract_weighted(added_edges)?,
-            removed_edges: extract_weighted(removed_edges)?,
+            added_nodes: extract_names(added_nodes.given())?,
+            removed_nodes: extract_names(removed_nodes.given())?,
+            added_edges: extract_weighted(added_edges.given())?,
+            removed_edges: extract_weighted(removed_edges.given())?,
             weight_changes: changes,
-            node_attr_changes: extract_node_attr_changes(node_attr_changes)?,
-            edge_attr_changes: extract_edge_attr_changes(edge_attr_changes)?,
+            node_attr_changes: extract_node_attr_changes(node_attr_changes.given())?,
+            edge_attr_changes: extract_edge_attr_changes(edge_attr_changes.given())?,
         }))
     }
 
@@ -2668,8 +2679,14 @@ fn merge_bases(
 /// is an ancestor of the other). It knows parents only; ``merge_bases`` follows merges, too.
 /// LineageError for unrelated lineages.
 #[pyfunction]
-fn common_ancestor(a: PyRef<'_, PySnapshot>, b: PyRef<'_, PySnapshot>) -> PyResult<String> {
-    Ok(core::common_ancestor(&a.inner, &b.inner).py()?.to_string())
+fn common_ancestor(
+    py: Python<'_>,
+    a: PyRef<'_, PySnapshot>,
+    b: PyRef<'_, PySnapshot>,
+) -> PyResult<String> {
+    let (a, b) = (a.inner.clone(), b.inner.clone());
+    let found = py.compute(move || core::common_ancestor(&a, &b)).py()?;
+    Ok(found.to_string())
 }
 
 /// Replays the commits of ``snapshot`` that ``onto`` does not contain on top of ``onto``, oldest

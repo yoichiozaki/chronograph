@@ -458,8 +458,8 @@ infallible!(
     /// Nodes with a self-loop, sorted.
     nodes_with_selfloops
 );
-infallible!(
-    /// Pairs of distinct non-adjacent nodes.
+plain!(
+    /// Pairs of distinct non-adjacent nodes. LimitExceededError if there is no memory for so many.
     non_edges
 );
 

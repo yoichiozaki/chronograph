@@ -55,6 +55,7 @@ def long_calls() -> dict[str, Call]:
     dense = generators.gnp_random_graph(300, 0.5, seed=1)
     clique = generators.complete_graph(150)
     sparse = random_graph(20_000, 80_000)
+    medium = random_graph(8_000, 32_000)  # its distances fit into any memory
     small = random_graph(3_000, 12_000)
     arcs = random_graph(20_000, 80_000, directed=True)
     chain = generators.path_graph(5_000, directed=True)
@@ -78,7 +79,7 @@ def long_calls() -> dict[str, Call]:
     return {
         "centrality": lambda: alg.betweenness_centrality(path),
         "all pairs": lambda: alg.global_efficiency(sparse),
-        "shortest paths to rows of Python objects": lambda: alg.all_pairs_shortest_path_length(sparse),
+        "shortest paths to rows of Python objects": lambda: alg.all_pairs_shortest_path_length(medium),
         "cliques": lambda: alg.find_cliques(dense),
         "colors": lambda: alg.chromatic_number(dense),
         "cycles": lambda: alg.simple_cycles(clique),
@@ -271,6 +272,72 @@ class Timeouts(unittest.TestCase):
             self.assertEqual(g.node_count, expected)
             counts.add(expected)
         self.assertIn(3, counts)
+
+    def test_calls_that_only_read_can_be_stopped(self) -> None:
+        many = 20_000  # lookups that find little just answer
+        star = generators.star_graph(many)
+        g = cg.Graph(directed=True, multigraph=True)
+        g.add_nodes(["a", "b"])
+        g.add_parallel_edges([("a", "b", f"k{i}", 1, None) for i in range(many)])
+        first = g.commit()
+        g.set_parallel_edge("a", "b", "k1", weight=2)
+        second = g.commit()
+        program = alg.LinearProgram([1] * many, [([1] * many, "<=", 1)])
+        no_values = """
+            @prefix sh: <http://www.w3.org/ns/shacl#> .
+            [] a sh:NodeShape ; sh:targetNode <x:a> ; sh:property [ sh:path <x:p> ; sh:nodeKind sh:IRI ] .
+        """
+        values = "".join(f'<x:a> <x:p> "{i}" .\n' for i in range(many))
+        validator = shacl.validator(rdf.parse(values, "nt"), shacl.Shapes(no_values))
+        found = [ontology.Correspondence("x:a", "x:b")]
+        calls: dict[str, Call] = {
+            "neighbors": lambda: star.neighbors("0"),
+            "predecessors": lambda: star.predecessors("0"),
+            "parallel edges": lambda: second.parallel_edges(),
+            "parallel edges of a pair": lambda: second.parallel_edges("a", "b"),
+            "history of a parallel edge": lambda: second.parallel_edge_history("a", "b", "k1"),
+            "common ancestor": lambda: cg.common_ancestor(first, second),
+            "constraint": lambda: program.constraint(0),
+            "results for a node": lambda: validator.results_for("x:a"),
+            "alignment": lambda: ontology.evaluate(found, found),
+        }
+        for name, call in calls.items():
+            with self.subTest(name):
+                call()
+                with self.assertRaises(cg.ComputationTimeoutError), cg.cancellation(timeout=0):
+                    call()
+
+    def test_an_alignment_is_not_read_when_it_is_too_late(self) -> None:
+        pair, taken = ontology.generate_pair(seed=1, classes=5), 0
+
+        def correspondences() -> Iterator[ontology.Correspondence]:
+            nonlocal taken
+            for _ in range(2_000_000):
+                taken += 1
+                yield ontology.Correspondence("x:a", "x:b")
+
+        for use in (ontology.repair, ontology.integrate):
+            for limit, most in ((0.0, 1), (0.05, 1_900_000)):
+                with self.subTest(use=use.__name__, limit=limit):
+                    begin, taken = time.monotonic(), 0
+                    with self.assertRaises(cg.ComputationTimeoutError), cg.cancellation(timeout=limit):
+                        use(pair.a, pair.b, correspondences())
+                    self.assertLess(time.monotonic() - begin, limit + SOON)
+                    self.assertLessEqual(taken, most)
+
+    def test_no_server_starts_or_waits_when_it_is_too_late(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = cg.Repository.init(tmp)
+            with self.assertRaises(cg.ComputationTimeoutError), cg.cancellation(timeout=0):
+                repo.serve()
+            with repo.serve() as server:
+                for timeout in (0.0, 1.0, None):
+                    late = self.assertRaises(cg.ComputationTimeoutError)
+                    with self.subTest(timeout), late, cg.cancellation(timeout=0):
+                        server.wait(timeout)
+            with self.assertRaises(cg.ComputationTimeoutError), cg.cancellation(timeout=0):
+                server.wait()
+            self.assertTrue(server.wait())
 
     def test_edits_and_commits_finish(self) -> None:
         token = cg.CancellationToken()

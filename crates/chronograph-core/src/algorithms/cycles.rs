@@ -7,8 +7,8 @@ use std::collections::BinaryHeap;
 use std::sync::Arc;
 
 use super::frozen::{Frozen, NONE};
-use super::{Edge, Path, require_nodes, require_undirected, to_ids};
-use crate::cancel::{Large, poll_by};
+use super::{Edge, Path, check_dense, require_nodes, require_undirected, to_ids};
+use crate::cancel::{self, Large, poll_by};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 
@@ -556,15 +556,15 @@ pub fn minimum_cycle_basis(snapshot: &Snapshot, weighted: bool) -> Result<Vec<Ve
             }
         }
     }
-    let mut orth: Vec<Vec<u64>> = (0..m)
-        .filter(|&e| !in_tree[e])
-        .map(|e| {
-            g.tick_by(1 + words / 32);
-            let mut v = vec![0u64; words];
-            v[e / 64] |= 1 << (e % 64);
-            v
-        })
-        .collect();
+    let chords: Vec<usize> = (0..m).filter(|&e| !in_tree[e]).collect();
+    check_dense(chords.len(), words, size_of::<u64>())?;
+    let witnesses = chords.iter().map(|&e| {
+        g.tick_by(1 + words / 32);
+        let mut v = vec![0u64; words];
+        v[e / 64] |= 1 << (e % 64);
+        v
+    });
+    let mut orth: Large<Vec<Vec<u64>>> = Large::new(cancel::collect(witnesses));
     let bit = |v: &[u64], e: usize| v[e / 64] >> (e % 64) & 1 == 1;
     let wt = |e: usize| if weighted { u128::from(edges[e].2) } else { 1 };
     let mut basis: Vec<(u128, Vec<usize>)> = Vec::new();
@@ -631,7 +631,7 @@ pub fn minimum_cycle_basis(snapshot: &Snapshot, weighted: bool) -> Result<Vec<Ve
         for &e in &cycle_edges {
             cycle_vec[e / 64] |= 1 << (e % 64);
         }
-        for o in &mut orth {
+        for o in orth.iter_mut() {
             g.tick_by(1 + words / 32);
             let odd = o
                 .iter()

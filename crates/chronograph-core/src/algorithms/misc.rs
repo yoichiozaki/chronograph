@@ -6,7 +6,7 @@ use super::components::weak_components;
 use super::fixed::{Exact, Scale, with_exact};
 use super::portable::{ln, times_pow2};
 use super::spectral::nonnegative_expm;
-use super::{NodeMap, Nodes, require_directed, require_undirected, to_ids, to_map};
+use super::{NodeMap, Nodes, require_directed, require_undirected, square, to_ids, to_map};
 use crate::cancel::{Ticker, poll_by};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
@@ -158,7 +158,8 @@ pub fn communicability_betweenness_centrality(snapshot: &Snapshot) -> Result<Nod
         for (i, &v) in comp.iter().enumerate() {
             local[v] = i;
         }
-        let mut a = vec![0.0f64; k * k];
+        // With this one, two exponentials and what the second is made of.
+        let mut a = square(k, 0.0f64, 5)?;
         for (i, &v) in comp.iter().enumerate() {
             for &u in g.out(v) {
                 a[i * k + local[u as usize]] = 1.0;
