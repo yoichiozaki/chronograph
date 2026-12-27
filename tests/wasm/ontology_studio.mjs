@@ -254,6 +254,26 @@ check("rejecting and accepting a correspondence are commits that the indexes fol
   assert.equal(diff[0].after.provenance, "carol");
 });
 
+check("the aligner misses what the reference has and it does not propose, whatever a version holds", () => {
+  const own = new Studio(cg, bundle).run();
+  const pair = (c) => `${c.kind} ${c.source} ${c.target}`;
+  const missed = (version) => sorted(own.candidateTable(version).filter((r) => r.missed).map(pair));
+  const [clinic, start] = [own.order[0], own.head().version];
+  for (const options of [{}, { threshold: 1 }, { threshold: 0.95 }, { structural: false }]) {
+    const proposed = new Set(own.align(options).map(pair));
+    const expected = sorted(m.reference.map(pair).filter((key) => !proposed.has(key)));
+    assert.equal(expected.length, own.candidateEvaluation.false_negatives);
+    // A version without any correspondence, one that holds everything that the first run proposed, and curated ones.
+    const lacking = own.candidateTable(start).find((r) => r.missed && !r.held);
+    const versions = [clinic, start, own.accept(lacking, "main", "carol").version];
+    const held = own.candidateTable(own.head().version).find((r) => r.missed && r.held && pair(r) !== pair(lacking));
+    assert.equal(held !== undefined, Object.keys(options).length > 0, "what the first run has found, others miss");
+    if (held) versions.push(own.reject(held).version);
+    versions.push(own.reject(own.candidateTable(own.head().version).find((r) => pair(r) === pair(lacking))).version);
+    for (const version of versions) assert.deepEqual(missed(version), expected, `${JSON.stringify(options)} at ${version}`);
+  }
+});
+
 let conflicted;
 check("two curators' branches merge with one structural conflict", () => {
   for (const who of m.scenario.branches) {

@@ -579,4 +579,19 @@ await browserChecks(page, async (t) => {
   await click("resolve");
   const notes = await evaluate(`studio.query("sparql", studio.head("main").version, "SELECT ?r ?p ?o { ?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( <urn:x> <urn:p> <urn:y> )>> ; ?p ?o FILTER(!isTRIPLE(?o)) } ORDER BY ?o").rows.map(([r, ...rest]) => [r.startsWith("_:") ? "own" : r, ...rest].join(" ")).join()`);
   check("it is there after the merge, and the annotation is that of the side that was kept", notes === 'own urn:source "alice",urn:person urn:note "on main"' && (await evaluate(`studio.holds(studio.head("main").version, ["urn:x", "urn:p", "urn:y"])`)) && (await alert()) === "", `${notes} ${await status()} ${await alert()}`);
+
+  // The pairs that the aligner missed are those of the reference that it does not propose, whatever a version holds.
+  await show("alignment");
+  await choose("branch", "main");
+  await choose("align-filter", "missed");
+  const missing = () => evaluate(`[document.querySelectorAll("#alignment [data-list=pairs]").length, studio.candidateEvaluation.false_negatives, document.querySelectorAll("#alignment .scroll tr.held").length]`);
+  const misses = [await missing()];
+  await evaluate(`(() => { const e = document.getElementById("align-threshold"); e.value = "1"; e.dispatchEvent(new Event("change", { bubbles: true })); })()`);
+  await click("run-align");
+  misses.push(await missing());
+  await click(await evaluate(`document.querySelector("#alignment tr:not(.held) [data-list=pairs]").id`));
+  misses.push(await missing());
+  await click(await evaluate(`document.querySelector("#alignment tr.held [data-list=pairs]").id`));
+  misses.push(await missing());
+  check("the pairs that the aligner missed are as many as its score says, before and after a decision", misses.every(([shown, counted]) => shown === counted) && misses[1][0] > misses[0][0] && misses[1][2] > 0 && misses[2][2] === misses[1][2] + 1 && misses[3][2] === misses[1][2] && (await alert()) === "", `${JSON.stringify(misses)} ${await alert()}`);
 });

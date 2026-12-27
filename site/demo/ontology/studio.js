@@ -860,16 +860,18 @@ RETURN id(t) AS triple, id(r) AS reifier, property, id(v) AS value ORDER BY trip
   }
 
   /** The correspondences that the aligner proposes, those that the `version` holds (`held` is their row of
-   * `alignmentOf`, else null) and those that only the reference has (`missed`). A row says what the version
-   * says about the correspondence, or if it does not hold it, what the aligner says. */
+   * `alignmentOf`, else null) and those of the reference. A row says what the version says about the
+   * correspondence, or if it does not hold it, what the aligner says. The aligner has `missed` what the
+   * reference has and it does not propose, whether the version holds it or not. */
   candidateTable(version) {
     const held = new Map(this.alignmentOf(version).map((r) => [keyOf(r), r]));
     const proposed = this.candidates.map(({ source, target, kind, confidence, matcher }) => ({ source, target, kind, confidence: [confidence], matcher: [matcher], sure: confidence }));
-    const missed = this.reference.map(({ source, target, kind }) => ({ source, target, kind, confidence: [], matcher: [], sure: null, missed: true }));
+    const wanted = this.reference.map(({ source, target, kind }) => ({ source, target, kind, confidence: [], matcher: [], sure: null }));
+    const found = new Set(proposed.map(keyOf));
     const rows = new Map();
-    for (const c of [...proposed, ...held.values(), ...missed]) {
-      const key = keyOf(c);
-      if (!rows.has(key)) rows.set(key, { missed: false, ...c, ...held.get(key), version, held: held.get(key) ?? null, reference: this.inReference(c) });
+    for (const c of [...proposed, ...held.values(), ...wanted]) {
+      const [key, reference] = [keyOf(c), this.inReference(c)];
+      if (!rows.has(key)) rows.set(key, { ...c, ...held.get(key), version, held: held.get(key) ?? null, reference, missed: reference && !found.has(key) });
     }
     return [...rows.values()];
   }

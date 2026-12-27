@@ -156,7 +156,9 @@ if one of them fails, the version is released with everything made for it, and n
 
 **Correspondences.** A correspondence is an axiom, `owl:equivalentClass` or `owl:equivalentProperty`. A
 pair of IRIs can have both, and then it is two correspondences: each has a row, a place in the score and
-a button of its own. What the annotations of an axiom say can be any RDF term, any number of times: a
+a button of its own. The table has the aligner's candidates, what the version holds and the rest of the
+reference. What the aligner *missed* follows from the reference and its last run alone, so these pairs are as
+many as its score says, whether the version holds them or not. What the annotations of an axiom say can be any RDF term, any number of times: a
 matcher `"manual"@en`, an IRI for its provenance, two curators. The edge of the axiom holds one annotation
 made of literals, which the standing query returns. Everything else is triples of a reifier, and
 the studio reads them beside it, so a value is shown wherever the version keeps it. The score
