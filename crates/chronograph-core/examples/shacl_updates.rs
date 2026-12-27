@@ -297,12 +297,12 @@ impl Base {
 
 fn median(mut xs: Vec<Duration>) -> Duration {
     xs.sort();
-    xs[xs.len() / 2]
+    (xs[(xs.len() - 1) / 2] + xs[xs.len() / 2]) / 2
 }
 
 fn median_u64(mut xs: Vec<u64>) -> u64 {
     xs.sort_unstable();
-    xs[xs.len() / 2]
+    (xs[(xs.len() - 1) / 2] + xs[xs.len() / 2]) / 2
 }
 
 fn ms(d: Duration) -> f64 {

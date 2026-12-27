@@ -301,6 +301,12 @@ fn ns(t: Instant) -> u64 {
     t.elapsed().as_nanos() as u64
 }
 
+/// The median of `xs`, which for an even number of them is the mean of the two in the middle.
+fn median(mut xs: Vec<f64>) -> f64 {
+    xs.sort_by(f64::total_cmp);
+    (xs[(xs.len() - 1) / 2] + xs[xs.len() / 2]) / 2.0
+}
+
 /// Names for the base graph and pre-resolved edit names (generated outside timed blocks).
 struct Named {
     nodes: Vec<String>,
@@ -1128,6 +1134,13 @@ mod tests {
 
     fn args(list: &[&str]) -> Result<Args, String> {
         parse_args(list.iter().map(|s| s.to_string()))
+    }
+
+    #[test]
+    fn the_median_of_an_even_number_of_times_is_between_two() {
+        assert_eq!(median(vec![9.0, 1.0, 4.0]), 4.0);
+        assert_eq!(median(vec![9.0, 1.0, 4.0, 2.0]), 3.0);
+        assert_eq!(median(vec![7.0]), 7.0);
     }
 
     #[test]

@@ -15,6 +15,8 @@ use chronograph_core::rdf::{self, Term};
 use chronograph_core::sparql::{self, QueryOptions, QueryResult, UpdateOptions};
 use serde_json::{Value, json};
 
+use crate::median;
+
 const PROLOGUE: &str = "PREFIX ex: <http://example.org/> PREFIX e: <http://example.org/entity/> \
                         PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> ";
 
@@ -141,11 +143,6 @@ const UPDATES: &[(&str, &str, &str)] = &[
 
 fn seconds(t: Instant) -> f64 {
     t.elapsed().as_secs_f64()
-}
-
-fn median(mut xs: Vec<f64>) -> f64 {
-    xs.sort_by(f64::total_cmp);
-    xs[xs.len() / 2]
 }
 
 /// The size of a result: rows, `1`/`0` for `ASK`, triples; a single `COUNT` is its value.

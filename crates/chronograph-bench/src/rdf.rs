@@ -31,7 +31,7 @@ use chronograph_core::rdf::{
 use chronograph_core::{Graph, Snapshot};
 use serde_json::{Value, json};
 
-use crate::memory;
+use crate::{median, memory};
 
 const EX: &str = "http://example.org/";
 
@@ -110,11 +110,6 @@ pub fn dataset(entities: usize) -> Dataset {
 
 fn seconds(t: Instant) -> f64 {
     t.elapsed().as_secs_f64()
-}
-
-fn median(mut xs: Vec<f64>) -> f64 {
-    xs.sort_by(f64::total_cmp);
-    xs[xs.len() / 2]
 }
 
 /// Times `reps` runs of `build`, whose results must equal `expected`.
