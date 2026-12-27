@@ -2113,6 +2113,11 @@ order.
       changes files is a command of its own, such as the installation for the coverage run. Rejected: a
       process for every check (they use what the script has read), and a list of the running processes for the main
       thread to end (the other thread could start the next one in between).
+    - **No two runs share a directory** (#582), of evidence, of kept artifacts or of a benchmark that names itself.
+      The time in a name is not enough: two runs of the same second wrote one summary and the same logs, and the
+      result of one stood in the evidence of the other. A run takes its name by making the directory, and a name
+      that is taken gets a number. Rejected: a random part or the process ID in every name, which people type and
+      sort. An explicit `--run-id` of a benchmark is written anew, as before.
     - **A package holds what git tracks, byte for byte, and what the build is known to add.** A list of
       required files had been forgotten when a module was added. Rejected: whatever lies in the source
       directory (maturin packs a stray file there, and the check would find it right), and the names alone (an

@@ -1,21 +1,26 @@
-"""Self-tests of the argument checks of scripts/bench.py, scripts/bench_indexes.py and
-scripts/bench_interop.py: settings that cannot produce a measured result are refused before anything
-is built or run."""
+"""Self-tests of scripts/bench.py, scripts/bench_indexes.py and scripts/bench_interop.py: settings that
+cannot produce a measured result are refused before anything is built or run, and no two runs share a
+directory."""
 
 from __future__ import annotations
 
 import contextlib
+import datetime
 import io
+import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import ModuleType
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 import bench
 import bench_indexes
 import bench_interop
+import bench_library
+import bench_python
 
 
 class Arguments(unittest.TestCase):
@@ -74,6 +79,35 @@ class Arguments(unittest.TestCase):
         ways["another"] = lambda: [2, 1]
         times = bench_interop.measure(case, 3)
         self.assertEqual({name: len(ns) for name, ns in times.items()}, {"one": 3, "another": 3})
+
+
+class Directories(unittest.TestCase):
+    def test_runs_of_the_same_second_have_directories_of_their_own(self) -> None:
+        second = datetime.datetime(2026, 12, 27, 0, 0, 58, tzinfo=datetime.UTC)
+        nothing = subprocess.CompletedProcess([], 0, "", "")
+        drivers: list[tuple[ModuleType, list[str], str]] = [
+            (bench, ["--profile", "smoke"], "smoke-20261227T000058Z"),
+            (bench_indexes, ["--profile", "smoke"], "indexes-smoke-20261227T000058Z"),
+            (bench_library, [], "library-smoke-20261227T000058Z"),
+            (bench_python, ["--driver"], "python-smoke-20261227T000058Z"),
+        ]
+        for script, argv, name in drivers:
+            with (
+                self.subTest(script.__name__),
+                tempfile.TemporaryDirectory() as tmp,
+                mock.patch.object(script, "ROOT", Path(tmp)),
+                mock.patch.object(script._dt, "datetime", mock.Mock(now=mock.Mock(return_value=second))),
+                # Nothing is built, and the first process that measures fails.
+                mock.patch("subprocess.run", return_value=nothing),
+                mock.patch.object(bench, "measure", return_value=(1, 0.0, None, "", "")),
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                runs = Path(tmp) / "build" / "bench"
+                for extra in ([], [], ["--run-id", "mine"], ["--run-id", "mine"]):
+                    with contextlib.suppress(FileNotFoundError):  # what the process did not write
+                        script.main([*argv, *extra])
+                self.assertEqual({path.name for path in runs.iterdir()}, {name, f"{name}-2", "mine"})
 
 
 def pilot(method: str = "A", workload: str = "ring", peak: int = 1_000, per: float = 100.0, requested: int = 100):

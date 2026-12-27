@@ -15,11 +15,12 @@ Profiles
          from the unpacked archive, an external Cargo consumer), SHA-256 sums.
   bench  benchmark smoke + standard profiles (optional target) via scripts/bench.py.
 
-Every profile writes build/evidence/<profile>-<UTC timestamp>/summary.json and exits nonzero
-if a mandatory step fails, errors, cannot run, or exits 0 without the evidence it must produce
-(INCOMPLETE: no recognized test summary, no executed test, an unexplained skip, a wrong contract
-total, missing campaign counters). A step that hangs is ended at its time limit with all its
-processes (ERROR), and the next one runs. Only the Python standard library is used.
+Every profile writes build/evidence/<profile>-<UTC timestamp>/summary.json (with a number at the
+end if another run has the same second) and exits nonzero if a mandatory step fails, errors,
+cannot run, or exits 0 without the evidence it must produce (INCOMPLETE: no recognized test
+summary, no executed test, an unexplained skip, a wrong contract total, missing campaign
+counters). A step that hangs is ended at its time limit with all its processes (ERROR), and the
+next one runs. Only the Python standard library is used.
 """
 
 from __future__ import annotations
@@ -437,6 +438,20 @@ def capture(
     return subprocess.CompletedProcess(args, code, output, said)
 
 
+def new_directory(parent: Path, name: str) -> Path:
+    """Makes a directory that no other run has: a name that is taken gets a number. The time in a name is not enough,
+    for two runs can start in the same second."""
+    parent.mkdir(parents=True, exist_ok=True)
+    path, number = parent / name, 1
+    while True:
+        try:
+            path.mkdir()
+            return path
+        except FileExistsError:
+            number += 1
+            path = parent / f"{name}-{number}"
+
+
 class Runner:
     """Runs the steps of a profile, each within a time limit (`limit` seconds unless the step has its own): one that
     hangs is an ERROR, and the next one runs. The evidence is written as it comes about, so that it is there even if
@@ -448,8 +463,7 @@ class Runner:
         self.env = env
         self.toolchain_note = toolchain_note
         self.limit = limit
-        self.out_dir = EVIDENCE_ROOT / f"{profile}-{stamp}"
-        self.out_dir.mkdir(parents=True, exist_ok=True)
+        self.out_dir = new_directory(EVIDENCE_ROOT, f"{profile}-{stamp}")
         self.results: list[StepResult] = []
         self.extra: dict[str, object] = {}
         self._write_summary("UNFINISHED")
@@ -1521,6 +1535,19 @@ def stubtest(r: Runner, py: Path, cwd: Path, label: str) -> None:
     )
 
 
+def keep_artifacts(r: Runner, artifacts: Sequence[Path]) -> None:
+    """Copies what a run has built and checked to build/dist, into a directory with the name of the run: files of the
+    same names from another build must not come between them and their sums."""
+    keep = new_directory(ROOT / "build" / "dist", r.out_dir.name)
+    sums = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in artifacts}
+    for p in artifacts:
+        shutil.copy2(p, keep / p.name)
+    for place in (r.out_dir, keep):
+        (place / "SHA256SUMS").write_text("".join(f"{h}  {n}\n" for n, h in sums.items()), encoding="utf-8")
+    r.extra["artifacts"] = {p.name: {"sha256": sums[p.name], "bytes": p.stat().st_size} for p in artifacts}
+    r.extra["artifacts_kept"] = keep.relative_to(ROOT).as_posix()
+
+
 def profile_dist(r: Runner, pythons: Sequence[str]) -> None:
     tmp = Path(tempfile.mkdtemp(prefix="chronograph dist "))
     try:
@@ -1555,15 +1582,7 @@ def _profile_dist(r: Runner, pythons: Sequence[str], tmp: Path) -> None:
         return
     sdist = sdists[0]
     r.check("sdist contents", lambda: check_sdist(sdist))
-    artifacts = [*wheels.values(), sdist]
-    sums = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in artifacts}
-    (r.out_dir / "SHA256SUMS").write_text("".join(f"{h}  {n}\n" for n, h in sums.items()), encoding="utf-8")
-    r.extra["artifacts"] = {p.name: {"sha256": sums[p.name], "bytes": p.stat().st_size} for p in artifacts}
-    keep = ROOT / "build" / "dist"
-    keep.mkdir(parents=True, exist_ok=True)
-    for p in artifacts:
-        shutil.copy2(p, keep / p.name)
-    (keep / "SHA256SUMS").write_text("".join(f"{h}  {n}\n" for n, h in sums.items()), encoding="utf-8")
+    keep_artifacts(r, [*wheels.values(), sdist])
 
     outside = tmp / "outside checkout"
     outside.mkdir()

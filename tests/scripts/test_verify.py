@@ -7,6 +7,7 @@ from __future__ import annotations
 import ast
 import base64
 import contextlib
+import datetime
 import functools
 import hashlib
 import io
@@ -25,6 +26,7 @@ import unittest
 import venv
 import warnings
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -54,6 +56,14 @@ def campaign_line(kind: str, histories: int) -> str:
         f"[campaign] {kind}_version_tree_histories: seed=20261220 histories_run={histories} edits=10 "
         "failing_edits=1 commits=5 sssp_incremental=1\n"
     )
+
+
+class Frozen(datetime.datetime):
+    """A clock that stands still, for runs that start in the same second."""
+
+    @classmethod
+    def now(cls, tz: datetime.tzinfo | None = None) -> Frozen:
+        return cls(2026, 12, 27, 0, 0, 58, tzinfo=tz)
 
 
 def check(evidence: verify.Evidence, output: str, parse: object = verify.cargo_test_counts) -> str | None:
@@ -1110,6 +1120,35 @@ class RunnerGate(unittest.TestCase):
                 self.assertNotEqual(run.wait(60), 0)
                 time.sleep(0.5)
                 self.assert_gone(beat)
+
+    def test_runs_of_the_same_second_share_nothing(self) -> None:
+        def start(name: str) -> verify.Runner:
+            return verify.Runner("dist", dict(os.environ), name)
+
+        with mock.patch.object(verify._dt, "datetime", Frozen):
+            runs = [start("A"), start("B")]
+            with ThreadPoolExecutor(8) as pool:
+                more = list(pool.map(start, map(str, range(24))))
+        self.assertEqual([r.out_dir.name for r in runs], ["dist-20261227T000058Z", "dist-20261227T000058Z-2"])
+        self.assertEqual(len({r.out_dir for r in [*runs, *more]}), 26)
+        wheel = verify.ROOT / "a.whl"
+        with contextlib.redirect_stdout(io.StringIO()):
+            for runner, good in zip(runs, (False, True), strict=True):
+                runner.check("inner", lambda ok=good: (ok, "okay" if ok else "not okay"))
+                wheel.write_text(runner.toolchain_note, encoding="utf-8")
+                verify.keep_artifacts(runner, [wheel])
+                runner.finish()
+        for runner, status, log in zip(runs, ("FAIL", "PASS"), ("not okay", "okay"), strict=True):
+            summary = json.loads((runner.out_dir / "summary.json").read_text(encoding="utf-8"))
+            self.assertEqual((summary["result"], summary["toolchain"]), (status, runner.toolchain_note))
+            self.assertEqual((verify.ROOT / summary["steps"][0]["log"]).read_text(encoding="utf-8"), log)
+            # The files that were kept are those of the run and of their sums.
+            kept = verify.ROOT / summary["artifacts_kept"]
+            content = (kept / "a.whl").read_bytes()
+            self.assertEqual(content, runner.toolchain_note.encode())
+            line = f"{hashlib.sha256(content).hexdigest()}  a.whl\n"
+            for place in (kept, runner.out_dir):
+                self.assertEqual((place / "SHA256SUMS").read_text(encoding="utf-8"), line)
 
     def test_the_instrumented_extension_is_installed_with_the_package(self) -> None:
         package, library = verify.ROOT / "python" / "chronograph", verify.ROOT / "built module"

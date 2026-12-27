@@ -36,6 +36,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import verify
+
 ROOT = Path(__file__).resolve().parents[1]
 
 #: The ways of the cases with tables, in and out, and of those with triples.
@@ -252,13 +255,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--triples", type=int, default=200_000, help="triples of the rdflib graph (0: none)")
     parser.add_argument("--reps", type=int, default=5)
     parser.add_argument("--only", help="only the ways whose names contain this text")
-    parser.add_argument("--run-id", default=_dt.datetime.now().strftime("interop-%Y%m%d-%H%M%S"))
+    parser.add_argument("--run-id", help="name of the directory (default: a new one with the time)")
     args = parser.parse_args(argv)
+    started = _dt.datetime.now().strftime("interop-%Y%m%d-%H%M%S")
     if args.reps < 1:
         parser.error("--reps must be at least 1")
     if args.edges < 0 or args.triples < 0 or args.edges + args.triples == 0:
         parser.error("--edges and --triples must not be negative, and not both 0")
-    if Path(args.run_id).name != args.run_id or args.run_id in ("", ".", ".."):
+    if args.run_id is not None and (Path(args.run_id).name != args.run_id or args.run_id in ("", ".", "..")):
         parser.error("--run-id must be a name without a path")
     ways = TABLES_IN | TABLES_OUT | TRIPLES_IN | TRIPLES_OUT
     chosen = {way for way in ways if args.only is None or args.only in way}
@@ -281,7 +285,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         "machine": machine,
         "ns": results,
     }
-    out = ROOT / "build" / "bench" / args.run_id
+    runs = ROOT / "build" / "bench"
+    out = runs / args.run_id if args.run_id else verify.new_directory(runs, started)
     out.mkdir(parents=True, exist_ok=True)
     (out / "results.json").write_text(json.dumps(document, indent=1) + "\n", encoding="utf-8")
     (out / "summary.md").write_text(summary(results), encoding="utf-8")

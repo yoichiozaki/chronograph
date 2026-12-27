@@ -35,6 +35,9 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import verify
+
 ROOT = Path(__file__).resolve().parents[1]
 METHODS = ("B", "C", "D")
 RELEASED = (
@@ -262,8 +265,9 @@ def child(args: argparse.Namespace) -> int:
 
 def driver(args: argparse.Namespace) -> int:
     exe = ROOT / "target" / "release" / ("chronograph-bench.exe" if os.name == "nt" else "chronograph-bench")
-    run_id = args.run_id or f"python-{args.profile}-{_dt.datetime.now(_dt.UTC).strftime('%Y%m%dT%H%M%SZ')}"
-    out = ROOT / "build" / "bench" / run_id
+    runs, stamp = ROOT / "build" / "bench", _dt.datetime.now(_dt.UTC).strftime("%Y%m%dT%H%M%SZ")
+    out = runs / args.run_id if args.run_id else verify.new_directory(runs, f"python-{args.profile}-{stamp}")
+    run_id = args.run_id or out.name
     if (out / "raw").is_dir() and any((out / "raw").iterdir()):
         print(f"error: {out / 'raw'} already holds raw data; choose another --run-id", file=sys.stderr)
         return 2

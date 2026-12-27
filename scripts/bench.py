@@ -316,8 +316,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         print("benchmark build failed", file=sys.stderr)
         return 1
     exe = ROOT / "target" / "release" / ("chronograph-bench.exe" if os.name == "nt" else "chronograph-bench")
-    run_id = args.run_id or f"{args.profile}-{_dt.datetime.now(_dt.UTC).strftime('%Y%m%dT%H%M%SZ')}"
-    out_dir = ROOT / "build" / "bench" / run_id
+    runs, stamp = ROOT / "build" / "bench", _dt.datetime.now(_dt.UTC).strftime("%Y%m%dT%H%M%SZ")
+    out_dir = runs / args.run_id if args.run_id else verify.new_directory(runs, f"{args.profile}-{stamp}")
+    run_id = args.run_id or out_dir.name
     raw = out_dir / "raw"
     raw.mkdir(parents=True, exist_ok=True)
     verify_mode = args.verify or ("sample" if args.profile == "target" else "all")
