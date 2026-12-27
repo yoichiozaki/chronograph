@@ -1392,6 +1392,11 @@ program](linear-programming.md) may also be what Python takes for an int, alone 
 `int` or `float` is the number it stores; methods such as `__int__` or `__lt__` that the subclass
 overrides are not asked.
 
+An instance of a subclass of `str` is likewise its characters, whatever its class says about equality,
+hashes or formatting. A constant of a class that inherits from `str` and `Enum`, an `rdflib.URIRef`
+and the plain text name the same node, also in `PageRankResult.score`, in the `column` of a result
+and as the keys of a mapping, and what is returned is always a plain `str`.
+
 The items of an iterable and the entries of a mapping are read one by one: each is converted, with
 everything in it, before the next one is asked for. So a generator, a sequence or a mapping of your own
 may make them all in one list, dict or number. A `dict` counts as it is when its reading begins.

@@ -117,6 +117,20 @@ def _plain(value: Any, level: int = 0) -> Any:
 _SCALARS = frozenset({str, int, float, bool, type(None)})
 
 
+class _Name(str):
+    """A key that a mapping gave, for a dict that the native conversion reads, which compares characters and
+    refuses an attribute that comes twice. As a key it equals itself alone: a dict would ask the class of
+    the keys whether they are equal, and keep one of them."""
+
+    __slots__ = ()
+    __eq__ = object.__eq__
+    __hash__ = object.__hash__
+
+
+def _name(key: Any) -> Any:
+    return _Name(str.__str__(key)) if isinstance(key, str) else key
+
+
 def _captured(value: Any, level: int) -> Any:
     """``value``, an attribute value nested ``level`` containers deep, as the native conversion
     reads it now: mappings become new dicts (``dict`` contents as stored, other mappings through
@@ -141,7 +155,7 @@ def _captured(value: Any, level: int) -> Any:
     elif isinstance(value, (bytes, bytearray, memoryview)):
         return value
     elif isinstance(value, Mapping):
-        return {key: _captured(item, level + 1) for key, item in value.items()}
+        return {_name(key): _captured(item, level + 1) for key, item in value.items()}
     elif isinstance(value, Sequence):
         return tuple([_captured(item, level + 1) for item in value])
     else:
@@ -175,6 +189,7 @@ def _imported_attrs(data: Mapping[Any, Any], skip: str | None) -> dict[str, Any]
     """The attributes to copy from a NetworkX data dict: every entry except those with a ``None``
     value and the weight attribute ``skip`` (``None``: there is none)."""
     out: dict[str, Any] = {}
+    distinct = isinstance(data, dict)
     for key, value in data.items():
         if value is None:
             continue
@@ -182,7 +197,7 @@ def _imported_attrs(data: Mapping[Any, Any], skip: str | None) -> dict[str, Any]
             raise TypeError(f"attribute keys must be str, not {type(key).__name__}")
         if key == skip:
             continue
-        out[key] = _plain(value)
+        out[key if distinct else _name(key)] = _plain(value)
     return out
 
 

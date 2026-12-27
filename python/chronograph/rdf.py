@@ -295,14 +295,15 @@ def append_into(
     _rdf_append_into(graph, data, fmt, base, work_limit)
 
 
-def _entries(name: str, mapping: Mapping[str, _V] | None) -> dict[str, _V]:
-    """The entries of the optional argument ``name``. Only ``None`` stands for no entries: the
-    truth value of a mapping can mean anything, or raise."""
+def _entries(name: str, mapping: Mapping[str, _V] | None) -> Iterable[tuple[str, _V]]:
+    """The entries of the optional argument ``name``, for a native function, which compares the names by their
+    characters. Only ``None`` stands for no entries: the truth value of a mapping can mean anything, or
+    raise."""
     if mapping is None:
-        return {}
+        return ()
     if not isinstance(mapping, Mapping):
         raise TypeError(f"{name} must be a mapping, not {type(mapping).__name__}")
-    return dict(mapping)
+    return [*dict.items(mapping)] if isinstance(mapping, dict) else mapping.items()
 
 
 def serialize(snapshot: Snapshot, format: Format | str = "turtle", *, prefixes: Mapping[str, str] | None = None) -> str:
@@ -316,7 +317,7 @@ def serialize(snapshot: Snapshot, format: Format | str = "turtle", *, prefixes: 
     subjects, attribute values without a literal form) and for named graphs in N-Triples or
     Turtle; :class:`~chronograph.GraphKindError` unless the snapshot is a directed multigraph.
     """
-    return _rdf_serialize(snapshot, format, list(_entries("prefixes", prefixes).items()))
+    return _rdf_serialize(snapshot, format, [*_entries("prefixes", prefixes)])
 
 
 def _default_graph(dataset: Any) -> Any:
@@ -449,7 +450,7 @@ def edge_key(predicate: str, graph: str | None = None) -> str:
     """The key of the parallel edge that stores a triple with ``predicate`` in the default
     graph, or in the named graph with node ID ``graph``. For example
     ``snapshot.parallel_edge(s, o, rdf.edge_key(p))[1]`` are the triple's annotations."""
-    iri(predicate)
+    predicate, graph = iri(predicate), _interop._exact_id(graph)
     _check_graph(graph)
     return predicate if graph is None else f"{predicate} {graph}"
 
@@ -459,7 +460,7 @@ def term(node_id: str) -> Term:
     is an absolute IRI, ``_:label`` or the canonical N-Triples form of a literal or a triple
     term (so every term has exactly one node ID)."""
     kind, val, datatype, language, direction, subject, predicate, obj = _rdf_term(node_id)
-    return Term(node_id, kind, val, datatype, language, direction, subject, predicate, obj)
+    return Term(_interop._exact_id(node_id), kind, val, datatype, language, direction, subject, predicate, obj)
 
 
 def iri(value: str) -> str:
@@ -650,11 +651,11 @@ def compare(a: str, b: str) -> Literal[-1, 0, 1] | None:
 def expand(curie: str, prefixes: Mapping[str, str] | None = None) -> str:
     """The IRI of the prefixed name ``prefix:local``, using :data:`PREFIXES` extended by
     ``prefixes``. The local part is appended as it is."""
-    return _rdf_expand(curie, list({**PREFIXES, **_entries("prefixes", prefixes)}.items()))
+    return _rdf_expand(curie, [*PREFIXES.items(), *_entries("prefixes", prefixes)])
 
 
 def compact(iri: str, prefixes: Mapping[str, str] | None = None) -> str | None:
     """The prefixed name of an IRI (the longest matching namespace of :data:`PREFIXES`
     extended by ``prefixes``), or ``None`` if no namespace gives a local name that needs no
     escapes."""
-    return _rdf_compact(iri, list({**PREFIXES, **_entries("prefixes", prefixes)}.items()))
+    return _rdf_compact(iri, [*PREFIXES.items(), *_entries("prefixes", prefixes)])

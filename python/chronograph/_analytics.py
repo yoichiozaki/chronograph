@@ -11,6 +11,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 
 from chronograph._errors import NodeNotFoundError
+from chronograph._interop import _text
 from chronograph._native import Snapshot, _label_propagation, _pagerank
 
 __all__ = ["LabelPropagationResult", "PageRankResult", "label_propagation", "pagerank"]
@@ -30,8 +31,7 @@ class PageRankResult:
     def score(self, node: str) -> float:
         """Score of ``node`` (:class:`~chronograph.NodeNotFoundError`, a ``KeyError``, if it is not in
         the analysed snapshot)."""
-        if not isinstance(node, str):
-            raise TypeError(f"node must be a str, not {type(node).__name__}")
+        node = _text("node", node)
         if node not in self.scores:
             raise NodeNotFoundError(node)
         return self.scores[node]

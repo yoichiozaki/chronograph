@@ -36,6 +36,7 @@ from types import EllipsisType
 from typing import Literal, NamedTuple, NoReturn, TypeAlias
 
 from chronograph._errors import InvalidValueError
+from chronograph._interop import _exact_id
 from chronograph._native import (
     Snapshot,
     _ontology_align,
@@ -419,21 +420,22 @@ class Correspondence(NamedTuple):
         ``skos:broadMatch`` and ``skos:narrowMatch`` (``"skos"``).
         :class:`~chronograph.InvalidValueError` for another vocabulary, relation or kind, and unless
         ``source`` and ``target`` are absolute IRIs."""
+        vocabulary, relation, kind = map(_exact_id, (vocabulary, self.relation, self.kind))
         if vocabulary not in ("owl", "skos"):
             raise InvalidValueError(f"a vocabulary is 'owl' or 'skos', not {vocabulary!r}")
-        if self.relation not in ("=", "<", ">"):
-            raise InvalidValueError(f"a relation is '=', '<' or '>', not {self.relation!r}")
-        if self.kind not in ("class", "property"):
-            raise InvalidValueError(f"a kind is 'class' or 'property', not {self.kind!r}")
+        if relation not in ("=", "<", ">"):
+            raise InvalidValueError(f"a relation is '=', '<' or '>', not {relation!r}")
+        if kind not in ("class", "property"):
+            raise InvalidValueError(f"a kind is 'class' or 'property', not {kind!r}")
         source, target = _iri(self.source), _iri(self.target)
-        cls = self.kind == "class"
+        cls = kind == "class"
         if vocabulary == "skos":
-            p = {"=": "exactMatch", "<": "broadMatch", ">": "narrowMatch"}[self.relation]
+            p = {"=": "exactMatch", "<": "broadMatch", ">": "narrowMatch"}[relation]
             return Triple(source, SKOS + p, target)
-        if self.relation == "=":
+        if relation == "=":
             return Triple(source, OWL + ("equivalentClass" if cls else "equivalentProperty"), target)
         sub = RDFS + ("subClassOf" if cls else "subPropertyOf")
-        if self.relation == "<":
+        if relation == "<":
             return Triple(source, sub, target)
         return Triple(target, sub, source)
 

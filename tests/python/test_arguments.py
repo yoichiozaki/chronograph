@@ -14,6 +14,7 @@ import contextlib
 import dataclasses
 import datetime
 import decimal
+import enum
 import fractions
 import importlib
 import itertools
@@ -27,6 +28,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType
 from typing import Any, Literal, TypeVar, cast
+from unittest import mock
 
 import chronograph as cg
 from chronograph import algorithms, generators, ontology, rdf, shacl, sparql
@@ -156,6 +158,42 @@ def overriding(base: type[N], called: list[str], *inherited: str) -> type[N]:
     return cast(type[N], type(f"Own{base.__name__.title()}", (base,), {name: method(name) for name in names}))
 
 
+def noting(called: list[str]) -> type[str]:
+    """A subclass of ``str`` whose methods note their name in ``called``. It is equal to nothing and prints
+    as another text, as the texts of other packages do that have a class."""
+
+    def method(name: str, result: object = None) -> Callable[..., object]:
+        def run(self: str, *args: Any) -> object:
+            called.append(name)
+            return getattr(str, name)(self, *args) if result is None else result
+
+        return run
+
+    kept = {"__new__", "__init__", "__init_subclass__", "__subclasshook__", "__class__", "__dir__", "__doc__"}
+    kept |= {"__getattribute__", "__setattr__", "__delattr__", "__sizeof__", "__repr__", "maketrans"}
+    kept |= {"__reduce__", "__reduce_ex__", "__getnewargs__", "__getstate__"}
+    methods = {name: method(name) for name in dir(str) if name not in kept and callable(getattr(str, name))}
+    methods |= {"__eq__": method("__eq__", False), "__ne__": method("__ne__", True)}
+    methods |= {name: method(name, "another text") for name in ("__str__", "__format__", "lower")}
+    return type("OwnStr", (str,), methods)
+
+
+def parts(x: object) -> Iterator[object]:
+    """``x`` and everything in it, if it is an exception, a record or a container."""
+    yield x
+    inner: Iterator[object] = iter(())
+    if isinstance(x, BaseException):
+        inner = iter(x.args)
+    elif dataclasses.is_dataclass(x):
+        inner = iter(vars(x).values())
+    elif isinstance(x, dict):
+        inner = itertools.chain(x, x.values())
+    elif isinstance(x, (list, tuple, set)):
+        inner = iter(x)
+    for item in inner:
+        yield from parts(item)
+
+
 class ForObjects:
     """A descriptor with a method for the objects of a class and none for the class itself."""
 
@@ -272,6 +310,8 @@ class Arguments(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.directory = Path(directory.name)
         self.numbers = itertools.count()
+        self.own: type[str] | None = None
+        """A class that, as a wrong value, stands for the right one as an object of this class."""
         self.snapshot = s = cg.from_edges([("a", "b", 1), ("b", "a", 1)])
         self.workspace = s.branch()
         # An object of every class whose methods are called or that is an argument.
@@ -350,7 +390,7 @@ class Arguments(unittest.TestCase):
         else:
             name = node.attr if isinstance(node, ast.Attribute) else ast.unparse(node)
             if name == leaf:
-                yield wrong
+                yield self.own(SIMPLE[name]) if self.own and wrong is self.own else wrong
             elif name in VALUES:
                 if not leaf:
                     yield 1
@@ -372,6 +412,8 @@ class Arguments(unittest.TestCase):
         if name == "Literal":
             if not leaf:
                 yield ast.literal_eval(items[0])
+            elif self.own and wrong is self.own and isinstance(text := ast.literal_eval(items[0]), str):
+                yield self.own(text)
         elif name == "Callable":
             if not leaf:
                 result = self.make(items[-1])
@@ -995,6 +1037,153 @@ class Arguments(unittest.TestCase):
                 with self.subTest(name, number=number):
                     self.assertEqual(outcome(read, own_int(number)), outcome(read, number))
         self.assertEqual(called, [])
+
+    def test_a_subclass_of_str_stands_for_its_characters(self) -> None:
+        """No text is read, compared or looked up by a method of its class, nor given back. ``rdflib``, for
+        example, has classes for IRIs and variables that are not equal to a ``str``."""
+        called: list[str] = []
+        self.own = own = noting(called)
+        found = set()
+        for text in ("a", "http://ex/a"):
+            with mock.patch.dict(SIMPLE, str=text):
+                for call in calls():
+                    if call.owner in RESULTS or call.owner == "RemoteRepository":
+                        continue
+                    for parameter, run in self.wrong("str", [own], call):
+                        if parameter.name in ("path", "host"):  # Python reads the one, the network the other
+                            continue
+                        found.add((call.label, parameter.name))
+                        called.clear()
+                        result: object
+                        try:
+                            result = run()
+                        except Exception as exc:
+                            result = exc
+                        with self.subTest(call.label, parameter=parameter.name, text=text):
+                            self.assertEqual(called, [])
+                            self.assertFalse(any(isinstance(part, own) for part in parts(result)), result)
+        self.assertGreater(len(found), 400)
+
+    def test_a_name_finds_what_its_characters_name(self) -> None:
+        """The oracle is the plain text, for classes of texts with rules of their own: letters of either case
+        are equal, or only texts of the same class are, or the text is a constant with another ``str()``."""
+
+        class Folded(str):
+            def __eq__(self, other: object) -> bool:
+                return isinstance(other, str) and self.casefold() == other.casefold()
+
+            def __hash__(self) -> int:
+                return hash(self.casefold())
+
+        class Identifier(str):
+            def __eq__(self, other: object) -> bool:
+                return type(other) is Identifier and str.__eq__(self, other)
+
+            def __hash__(self) -> int:
+                return ~str.__hash__(self)
+
+        def constant(text: str) -> str:
+            return cast(str, cast(Any, enum.Enum("Constant", {"MEMBER": text}, type=str)).MEMBER)
+
+        kinds: list[Callable[[str], str]] = [Folded, Identifier, constant]
+        if rdflib is not None:
+            kinds += [rdflib.URIRef, rdflib.Variable]
+        s, returning = cg.from_edges([("a", "A"), ("A", "A")]), "RETURN 1 AS a, 2 AS A"
+        zoo = rdf.parse("<http://ex/a> <http://ex/p> <http://ex/A> .", "ntriples")
+        select, construct = "SELECT (1 AS ?a) (2 AS ?A) {}", "CONSTRUCT WHERE { ?s ?p ?o }"
+        triples = sparql.query(zoo, construct)
+        assert isinstance(triples, sparql.Triples)
+        readers: dict[str, Callable[[str], object]] = {
+            "a score": lambda x: cg.pagerank(s).score(x),
+            "a column": lambda x: cg.query(s, returning).column(x),
+            "a column of a statement": lambda x: cg.execute(s.branch(), returning).column(x),
+            "a column of a standing query": lambda x: cg.standing_query(s, returning).result.column(x),
+            "a variable": lambda x: cast(Any, sparql.query(zoo, select)).column(x),
+            "a predicate": rdf.edge_key,
+            "a graph": lambda x: rdf.edge_key("http://ex/p", x),
+            "a term": rdf.term,
+            "an entity": lambda x: ontology.Correspondence(x, "http://ex/b").triple(),
+            "a relation": lambda x: ontology.Correspondence("http://ex/a", "http://ex/b", cast(Any, x)).triple(),
+            "a kind": lambda x: ontology.Correspondence("http://ex/a", "http://ex/b", kind=cast(Any, x)).triple(),
+            "a vocabulary": lambda x: ontology.Correspondence("http://ex/a", "http://ex/b").triple(cast(Any, x)),
+            "a format": triples.serialize,
+            "a predicate to write": lambda x: sparql.Triples((rdf.Triple("_:b", x, x),)).serialize("nt"),
+            "a node": s.neighbors,
+        }
+
+        def outcome(call: Callable[[Any], object], *args: Any) -> tuple[object, ...]:
+            try:
+                result = call(*args)
+            except Exception as exc:
+                return type(exc), exc.args, str(exc)
+            return result, repr(result)
+
+        texts = ["a", "A", "b", "http://ex/a", "http://ex/A", "=", "class", "CLASS", "skos", "SKOS", "nt", "NT"]
+        for name, read in readers.items():
+            self.assertGreater(len({outcome(read, text)[-1] for text in texts}), 1, name)
+            for text, kind in itertools.product(texts, kinds):
+                with self.subTest(name, text=text, kind=getattr(kind, "__name__", kind)):
+                    self.assertEqual(outcome(read, kind(text)), outcome(read, text))
+
+        class Pairs(Mapping[Any, Any]):
+            """A mapping that has its keys apart, whatever their class says about them."""
+
+            def __init__(self, *pairs: tuple[Any, Any]) -> None:
+                self.pairs = pairs
+
+            def __len__(self) -> int:
+                return len(self.pairs)
+
+            def __iter__(self) -> Iterator[Any]:
+                return (key for key, _ in self.pairs)
+
+            def __getitem__(self, key: Any) -> Any:
+                for own, value in self.pairs:
+                    if own is key:
+                        return value
+                raise KeyError(key)
+
+        def imported(data: Mapping[Any, Any]) -> object:
+            graph = nx.DiGraph([("a", "b")])
+            graph._adj["a"]["b"] = data
+            return cg.from_networkx(graph, attributes=True).edges(data=True)
+
+        def edited(data: Mapping[Any, Any]) -> object:
+            graph = cg.from_edges([], nodes=["a", "b"]).branch()
+            graph.add_edge("a", "b", 1, data)
+            return graph.commit().edges(data=True)
+
+        iris = {"a": "http://ex/1#", "A": "http://ex/2#", "RDF": "http://ex/3#"}
+        mappings: list[tuple[str, Callable[[Any], object], dict[str, Any]]] = [
+            ("expand a", lambda x: rdf.expand("a:x", x), iris),
+            ("expand rdf", lambda x: rdf.expand("rdf:type", x), iris),
+            ("compact", lambda x: [rdf.compact(iri + "x", x) for iri in iris.values()], iris),
+            ("serialize", lambda x: rdf.serialize(zoo, prefixes=x), {"a": "http://ex/", "A": "http://ex/A"}),
+            ("query", lambda x: list(cast(Any, sparql.query(zoo, "SELECT ?a ?A {}", x))), {"a": 1, "A": 2}),
+            ("add_edge", edited, {"k": 1, "K": {"k": 1, "K": 2}}),
+            ("from_edges", lambda x: cg.from_edges([("a", "b", 1, x)]).edges(data=True), {"k": 1, "K": 2}),
+            ("within", lambda x: cg.from_edges([("a", "b", 1, {"x": [x]})]).edges(data=True), {"k": 1, "K": 2}),
+        ]
+        if nx is not None:
+            mappings.append(("from_networkx", imported, {"k": 1, "K": 2}))
+        for name, read, content in mappings:
+            for kind in kinds:
+                with self.subTest(name, kind=getattr(kind, "__name__", kind)):
+                    self.assertEqual(read(Pairs(*((kind(k), v) for k, v in content.items()))), read(content))
+        # A name that comes twice is no less an error than in a direct edit.
+        twice = Pairs((Folded("k"), 1), ("k", 2), (Folded("k"), 3))
+        for name, read, _ in mappings:
+            if name in ("add_edge", "from_edges", "from_networkx"):
+                with self.subTest(name), self.assertRaises(cg.DuplicateAttributeError):
+                    read(twice)
+        with self.assertRaisesRegex(cg.InvalidValueError, "is bound twice"):
+            sparql.query(zoo, "ASK {}", twice)
+        # The names of a result can come from elsewhere, too.
+        for kind in kinds:
+            result = sparql.Solutions((kind("a"), kind("A")), (("http://ex/1", "http://ex/2"),))
+            with self.subTest("elsewhere", kind=getattr(kind, "__name__", kind)):
+                self.assertEqual([dict(row.items()) for row in result], [{"a": "http://ex/1", "A": "http://ex/2"}])
+                self.assertEqual((result.column("a"), result.column("A")), (["http://ex/1"], ["http://ex/2"]))
 
     def test_numbers_at_the_limits_are_taken(self) -> None:
         s = self.snapshot

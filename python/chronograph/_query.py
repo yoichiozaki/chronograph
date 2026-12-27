@@ -9,6 +9,7 @@ from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 
 from chronograph._errors import InvalidValueError, NotFoundError, _ExactPickle
+from chronograph._interop import _exact_id, _text
 from chronograph._native import Snapshot, _query
 from chronograph._types import AttrInput, AttrValue
 
@@ -17,11 +18,10 @@ __all__ = ["QueryResult", "query"]
 
 def _index(names: tuple[str, ...], name: str, kind: str) -> int:
     """The position of ``name`` among the ``names`` of the columns of a result."""
-    if not isinstance(name, str):
-        raise TypeError(f"the name of a {kind} must be a str, not {type(name).__name__}")
-    if name not in names:
-        raise NotFoundError(f"no {kind} {name!r} among {list(names)}")
-    return names.index(name)
+    name, known = _text(f"the name of a {kind}", name), [*map(_exact_id, names)]
+    if name not in known:
+        raise NotFoundError(f"no {kind} {name!r} among {known}")
+    return known.index(name)
 
 
 @dataclass(frozen=True)
@@ -38,8 +38,9 @@ class QueryResult(_ExactPickle):
         return len(self.rows)
 
     def __iter__(self) -> Iterator[dict[str, AttrValue | None]]:
+        columns = [*map(_exact_id, self.columns)]
         for row in self.rows:
-            yield dict(zip(self.columns, row, strict=True))
+            yield dict(zip(columns, row, strict=True))
 
     def column(self, name: str) -> list[AttrValue | None]:
         """Every value of column ``name`` (:class:`~chronograph.NotFoundError`, a ``KeyError``, if

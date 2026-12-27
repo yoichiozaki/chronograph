@@ -2577,7 +2577,7 @@ order.
      - **A benchmark reports the sizes of its data**, not those that were asked for, and makes only what the
        chosen ways need, so that wheels without the others can be measured.
 106. **An argument means what Python says it means, and an object says at once what it cannot do
-     (#502–#504, #523, #524, #587, #588, #637, #639, #648, #649).** The one reader for numbers (decision 88) had rules of its own:
+     (#502–#504, #523, #524, #587, #588, #637, #639, #647–#649, #677).** The one reader for numbers (decision 88) had rules of its own:
      it looked for `__index__` in the object, where Python asks the type, and it took exceptions of the
      caller's methods for its own. Native objects that no pickle can bring back were written with two of
      the six protocols.
@@ -2604,6 +2604,13 @@ order.
      - **Two places where a subclass is asked.** A `float` parameter asks an int for a `__float__` of its
        own, as the functions of `math` do. A `datetime` is asked for its `isoformat()`, where
        `pandas.Timestamp` has its nanoseconds.
+     - **A name is its characters (#647).** All native functions and the importers read it that way, but
+       what Python looked up itself followed the class of the text. A class that ignores case got the score
+       of another node, `rdflib`'s names, which equal no `str`, found nothing, and an edge key with the name of
+       a graph was formatted: `Vocabulary.KNOWS` for a constant of an `Enum`. Now such a name becomes a
+       plain `str` first. Entries of a mapping go to the native function one by one, where they went through a
+       new dict that asked the keys whether they are equal. The test calls every function of the
+       API reference with a text whose methods all make a note.
      - **`dumps` is the last chance to complain.** Whatever cannot be loaded again raises its `TypeError`
        there, with every protocol. Each native class has the method, so that the source shows it.
        Rejected: adding it to all classes when the module is imported, where nobody would look for it.
@@ -2629,7 +2636,7 @@ order.
        attribute or a fact becomes a part of a graph, where 1 and 1.0 differ, so that its type has to be
        plain. Rejected: taking NumPy's integers there as well (its floats and booleans would follow, and
        `from_networkx` already converts all three where they come from data).
-     - **What is made while it is read is read at once (#639).** Decision 88 says so for the items of an
+     - **What is made while it is read is read at once (#639, #677).** Decision 88 says so for the items of an
        iterable, but a mapping had to make all its entries first. One that makes them in one object gave
        every variable of a linear program the last coefficient, and so it was for attributes, parameters of
        queries, demands and scores. One function hands out the entries of every mapping now. It copies a
