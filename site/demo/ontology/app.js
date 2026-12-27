@@ -770,10 +770,11 @@ const confidence = (c, version) => {
   return sure === null ? listed(c.confidence, (x) => annotation(x, version), "–") : fmt(sure, 3);
 };
 
-function record(value) {
+/** What a parallel edge holds, and what triples say `beside` it in a version. */
+function record(value, beside = [], version = undefined) {
   if (value === null) return h("span", { class: "muted" }, "absent");
-  const attrs = value.attrs ?? {};
-  return h("span", { class: "small" }, Object.keys(attrs).length ? Object.entries(attrs).map(([k, x], i) => [i ? "; " : "", `${k} `, annotation(x)]) : "no annotations");
+  const all = [...Object.entries(value.attrs ?? {}), ...beside];
+  return h("span", { class: "small" }, all.length ? all.map(([k, x], i) => [i ? "; " : "", `${k} `, annotation(x, version)]) : "no annotations");
 }
 
 /** Shows what came of a merge: the new version, or its conflicts, each with the choice that was made for
@@ -798,13 +799,14 @@ function conflictView(merge) {
   }
   const stuck = conflicts.filter((c) => !Studio.canChoose(c)).length;
   const named = (id) => term(id, ours.version, theirs.version);
+  const side = (value, { version }, c) => h("td", {}, record(value ?? null, studio.beside(version, c.edge, c.key), version));
   const row = (c, i) => h("tr", {},
     h("td", {}, named(c.edge[0]), " ", h("span", { class: "mono" }, curie(c.key, studio.prefixes)), " ", named(c.edge[1])),
     h("td", {}, record(c.base ?? null)),
-    h("td", {}, record(c.ours ?? null)),
-    h("td", {}, record(c.theirs ?? null)),
+    side(c.ours, ours, c),
+    side(c.theirs, theirs, c),
     h("td", {}, h("fieldset", { class: "row" }, h("legend", { class: "sr" }, `Conflict ${i + 1}`),
-      ["ours", "theirs"].map((side) => h("label", {}, h("input", { type: "radio", name: `keep-${i}`, id: `keep-${i}-${side}`, value: side, checked: choices[i] === side, onchange: () => { choices[i] = side; } }), ` ${side === "ours" ? into : from}`)))),
+      ["ours", "theirs"].map((x) => h("label", {}, h("input", { type: "radio", name: `keep-${i}`, id: `keep-${i}-${x}`, value: x, checked: choices[i] === x, onchange: () => { choices[i] = x; } }), ` ${x === "ours" ? into : from}`)))),
   );
   return h(
     "div",
@@ -837,7 +839,7 @@ function mergeResult(rec) {
     arisen.length
       ? [
         h("p", {}, inputs.some((input) => input.unsatisfiable.length)
-          ? `No conflict shows it, but ${classes(arisen.length)} that both ${ours} and ${theirs} could satisfy ${arisen.length === 1 ? "is" : "are"} unsatisfiable now:`
+          ? `No conflict shows it, but ${classes(arisen.length)} ${arisen.length === 1 ? "is unsatisfiable now that was" : "are unsatisfiable now that were"} satisfiable in both ${ours} and ${theirs}:`
           : `No conflict shows it, but the merged ontology has ${plural(arisen.length, "unsatisfiable class", "unsatisfiable classes")}, and both ${ours} and ${theirs} were coherent:`),
         list(arisen),
         h("p", { class: "small" }, "The explanation shows the axioms from both that meet. Undo one of them below."),

@@ -750,6 +750,14 @@ check("a conflict is resolved between the versions that it was found between, or
   }
   // Every conflict wants a choice, of one of the two sides.
   for (const choices of [[], ["ours", "ours"], ["mine"], [undefined]]) refused(own, () => own.resolve(tried.at(-1), choices), /needs a choice/);
+  // What an edge cannot hold is no part of the conflict, but whoever chooses can see it.
+  own.update("sparql", "bob", `PREFIX rdf: <${RDF}> INSERT { ?r <${ATTR}source> <urn:report> } WHERE { ${about} }`);
+  const beside = own.merge("main", "bob");
+  const [{ edge, key, theirs }] = beside.conflicts;
+  assert.deepEqual([theirs.attrs, sorted(own.beside(beside.theirs.version, edge, key).map(([name, value]) => `${name} ${exactText(value)}`))], [{}, sorted(["confidence 0.95", 'matcher "curator"', 'note "bob 2"', 'provenance "bob"', 'source {"@id": "urn:report"}'])]);
+  assert.deepEqual(own.beside(beside.ours.version, edge, key), []);
+  own.undo(own.head("bob").version, "bob");
+  tried.push(own.merge("main", "bob"));
   const { record } = own.resolve(tried.at(-1), ["theirs"]);
   assert.deepEqual([own.head("main"), signed("main"), signed("bob")], [record, ['"bob 2"'], ['"bob 2"']]);
   assert.deepEqual(own.alignmentOf(record.version).filter((r) => r.source === a).map((r) => [r.provenance, r.confidence]), [[["bob"], [0.95]]]);

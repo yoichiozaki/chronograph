@@ -33,9 +33,8 @@ const XSD_STRING = `${XSD}string`;
 const REIFIES = `${RDF}reifies`;
 const SYNONYMS = new Set([`${SKOS}altLabel`, "http://www.geneontology.org/formats/oboInOwl#hasExactSynonym"]);
 
-/** The standing query that lists the alignment a version holds: every equivalence from a clinic
- * entity to a registry entity, one between classes and one between properties apart, with the provenance
- * its annotation records. */
+/** The standing query that lists the alignment a version holds: a row for every axiom that makes a clinic
+ * entity equivalent to a registry entity, as classes or as properties, with what its annotation says. */
 export const ALIGNMENT_QUERY = `MATCH (a)-[r]->(b)
 WHERE id(a) STARTS WITH $clinic AND id(b) STARTS WITH $registry
 UNWIND [['class', r[$eqc]], ['property', r[$eqp]]] AS axiom
@@ -49,12 +48,11 @@ ORDER BY source, target, kind`;
  * is part of its triple here, as it is for the indexes, the history and the differences of versions. */
 export const TRIPLE_COUNT = "MATCH ()-[r]->() RETURN sum(size(keys(r))) AS triples";
 
-/** Count what a text says that is written for a snapshot, in all of its graphs. In a text, an annotation is
- * triples of its own, those of a reifier, whatever the snapshot keeps them in, and SPARQL sees a snapshot
- * just so: all `triples`, the statements about the `provenance` of a triple, and the triples that are
- * `marked` as inferred, each once per graph. The last two are about triples only if they are statements of
- * something that reifies a triple in the same graph: `rdf:reifies` can lead to anything, and anything can
- * have the same properties. */
+/** Count what the text of a snapshot says, in all of its graphs: its `triples`, the statements about the
+ * `provenance` of a triple, and the triples that are `marked` as inferred, each once per graph. In a text an
+ * annotation is triples of its own, those of a reifier, and SPARQL sees a snapshot just so, whatever keeps
+ * them there. For the last two, only what reifies a triple in the same graph counts: `rdf:reifies` can lead
+ * to anything, and anything can have the same properties. */
 const everyGraph = (pattern) => `{ ${pattern} } UNION { GRAPH ?graph { ${pattern} } }`;
 const REIFIER = `?r <${REIFIES}> ?triple FILTER(isTRIPLE(?triple))`;
 export const TEXT_COUNTS = {
@@ -179,6 +177,9 @@ export function exactText(value, rdf = false) {
   if (value === null) return "UNDEF";
   return /^(?:"|_:|<<)/.test(value) ? value : `<${value}>`;
 }
+
+/** The node ID of a triple as a term, for a parallel edge `key` from `u` to `v`. */
+const tripleTerm = (u, key, v) => `<<( ${exactText(u, true)} <${key}> ${exactText(v, true)} )>>`;
 
 /** A compact name for an IRI (`clinic:Lung`; the longest matching namespace wins), the IRI in
  * angle brackets otherwise; literals, blank nodes and triple terms are returned unchanged. */
@@ -515,7 +516,6 @@ export class Studio {
     this.versions = new Map();
     this.order = [];
     this.branches = new Map();
-
     this.sources = {};
     this.candidates = [];
     this.reference = this.m.reference;
@@ -726,7 +726,7 @@ export class Studio {
       const { source, target, kind, ...said } = Object.fromEntries(columns.map((c, i) => [c, values[i]]));
       const row = { source, target, kind };
       for (const name of SAID) row[name] = said[name] === null ? [] : [said[name]];
-      held.set(`<<( <${source}> <${axiom(row)}> <${target}> )>>`, row);
+      held.set(tripleTerm(source, axiom(row), target), row);
     }
     for (const [triple, , property, value] of this.statements(snapshot, `<<( <${this.m.ontologies.clinic.namespace}`)) {
       const name = SAID.find((x) => property === ATTR + x);
@@ -742,6 +742,13 @@ export class Studio {
 MATCH (r)-[f]->(v) UNWIND keys(f) AS property
 RETURN id(t) AS triple, id(r) AS reifier, property, id(v) AS value ORDER BY triple, property, value, reifier`;
     return this.cg.query(snapshot, query, { about, reifies: REIFIES }).rows;
+  }
+
+  /** What triples say in a version about the triple of a parallel edge, beside the annotation that the edge
+   * holds: `[name, value]`, named as the edge names its attributes. */
+  beside(version, [u, v], key) {
+    const about = this.statements(this.record(version).snapshot, tripleTerm(u, key, v)).filter(([, , property]) => property !== REIFIES);
+    return about.map(([, , property, value]) => [property.startsWith(ATTR) ? property.slice(ATTR.length) : property, valueOfTerm(value)]);
   }
 
   /** Precision, recall and F1 of a version's alignment against the reference. */
@@ -783,7 +790,7 @@ RETURN id(t) AS triple, id(r) AS reifier, property, id(v) AS value ORDER BY trip
   annotations(c, branch) {
     const { snapshot } = this.head(branch);
     const reifiers = new Map();
-    for (const [, reifier, property, value] of this.statements(snapshot, `<<( <${c.source}> <${axiom(c)}> <${c.target}> )>>`)) {
+    for (const [, reifier, property, value] of this.statements(snapshot, tripleTerm(c.source, axiom(c), c.target))) {
       if (reifier.startsWith("_:")) reifiers.set(reifier, [...(reifiers.get(reifier) ?? []), [reifier, property, value]]);
     }
     if (!reifiers.size) return [];
@@ -1038,7 +1045,6 @@ RETURN id(t) AS triple, id(r) AS reifier, property, id(v) AS value ORDER BY trip
     return kind === "attribute" && Array.isArray(edge) && typeof key === "string";
   }
 
-
   /** Resolves the conflicts of a merge (what `merge` returned) with a choice for each, whose side is kept:
    * `"ours"` or `"theirs"`. One commit on each side that gives way sets the elements to the other side's
    * values, then the merge runs again. Those values are what the two versions held when the merge was
@@ -1051,16 +1057,18 @@ RETURN id(t) AS triple, id(r) AS reifier, property, id(v) AS value ORDER BY trip
     if (choices.length !== conflicts.length || !choices.every((side) => side === "ours" || side === "theirs")) throw new Error("every conflict needs a choice, ours or theirs");
     const stuck = conflicts.find((c) => !Studio.canChoose(c));
     if (stuck) throw new Error(`this cannot be resolved by choosing a side: ${stuck.message}`);
-    const kept = (side) => conflicts.filter((_, i) => choices[i] === side);
-    /** Sets the elements to the values of `side` on the branch that gives way; null stands for absent. */
-    const edits = (side, branch) => kept(side).map(({ edge: [u, v], key, [side]: value }) => {
-      if (value === null) return removed(u, key, v);
-      const op = this.edge(branch, u, v, key) === null ? "add_parallel_edge" : "set_parallel_edge";
-      return { op, u, v, key, weight: value.weight, attrs: value.attrs };
-    });
-    const describe = (side) => kept(side).map((c) => this.describeConflict(merge, c)).join("; ");
-    if (kept("ours").length) this.commit(from, edits("ours", from), `Resolve: keep ${into}'s ${describe("ours")}`, { kind: "resolve" });
-    if (kept("theirs").length) this.commit(into, edits("theirs", into), `Resolve: take ${from}'s ${describe("theirs")}`, { kind: "resolve" });
+    /** The commit that sets the elements to the values of `side` on the branch that gives way. */
+    const giveWay = (side, branch, verdict) => {
+      const kept = conflicts.filter((_, i) => choices[i] === side);
+      const edits = kept.map(({ edge: [u, v], key, [side]: value }) => {
+        if (value === null) return removed(u, key, v); // it is absent there
+        const op = this.edge(branch, u, v, key) === null ? "add_parallel_edge" : "set_parallel_edge";
+        return { op, u, v, key, weight: value.weight, attrs: value.attrs };
+      });
+      return { branch, edits, message: `Resolve: ${verdict} ${kept.map((c) => this.describeConflict(merge, c)).join("; ")}` };
+    };
+    const commits = [giveWay("ours", from, `keep ${into}'s`), giveWay("theirs", into, `take ${from}'s`)];
+    for (const { branch, edits, message } of commits) if (edits.length) this.commit(branch, edits, message, { kind: "resolve" });
     return this.merge(into, from);
   }
 

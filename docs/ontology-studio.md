@@ -174,14 +174,16 @@ standing query lists, so that the repair sees the curators' fixes. Classes that 
 make unsatisfiable without any correspondence are `preexisting`, and no removal changes them.
 
 **Merges and undo.** `merge` is the engine's three-way merge; a conflict leaves both branches
-unchanged and returns the conflicts. To resolve them, the side that gives way commits the other
-side's value of each conflicting triple (its annotations, or its absence), and the merge runs
-again. The conflicts are ones between the two versions that were merged. When a branch moves on before
-they are resolved, the new version can say more about the same triple, which such a commit would remove
-although nobody has seen it. So `resolve` takes the conflicts with their versions and refuses them once
-a head is another one, and the page asks to merge again: that shows what the new version says, and a
-choice stays with a conflict that is the same. A conflict about a term that one side has given up and the
-other one uses has no sides to choose from; one of the branches has to change.
+unchanged and returns the conflicts. The page shows what each side says about such a triple, also the
+annotations that are triples of a reifier, which merge without a conflict. To resolve the conflicts, the
+side that gives way commits the other side's value of each conflicting triple (its annotations, or its
+absence), and the merge runs again. The conflicts are ones between the two versions that were merged.
+When a branch moves on before they are resolved, the new version can say more about the same triple,
+which such a commit would remove although nobody has seen it. So `resolve` takes the conflicts with their
+versions and refuses them once a head is another one, and the page asks to merge again: that shows what
+the new version says, and a choice stays with a conflict that is the same. A conflict about a term that
+one side has given up and the other one uses has no sides to choose from; one of the branches has to
+change.
 
 A merge without a conflict can still make classes unsatisfiable. The page compares the reasoner of the
 merge with those of the two versions that were merged. Of a class that neither of them had wrong, it can

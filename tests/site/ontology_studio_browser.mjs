@@ -538,4 +538,16 @@ await browserChecks(page, async (t) => {
   await click("step-bob-0");
   await click("steps-bob");
   check("a curator who starts from a merge can do every step", (await evaluate(`studio.pendingSteps("bob").length`)) === 0 && (await alert()) === "", await alert());
+  // An edge cannot hold an annotation with an IRI. It is shown beside a conflict all the same.
+  await click("steps-alice");
+  await choose("branch", "bob");
+  await show("query");
+  await update(`INSERT { ?r <${attr}source> <urn:report> } WHERE { ?r <${attr}provenance> "bob" ; <${attr}confidence> ?c FILTER(?c < 1) }`);
+  await show("curators");
+  for (const from of ["alice", "bob"]) {
+    await choose("merge-from", from);
+    await choose("merge-into", "main");
+    await click("merge");
+  }
+  check("a conflict shows what the versions say in triples, too", JSON.stringify((await conflict()).sides) === JSON.stringify(['confidence 1.0; matcher "curator"; provenance "alice"', 'confidence 0.95; matcher "curator"; provenance "bob"; source <urn:report>']), JSON.stringify(await conflict()));
 });
