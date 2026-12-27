@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { pathEdges, template, visualize } from "../../site/playground/algorithms.js";
 import { decode, encode, float, Float64, load } from "../../site/playground/chronograph.js";
-import { ARROW, edgeShape, freeAngle, loopShape } from "../../site/playground/drawing.js";
+import { APART, ARROW, edgeShape, freeAngle, freePlace, loopShape } from "../../site/playground/drawing.js";
 import { changeOf, describeEdit, freeKey, replay } from "../../site/playground/staging.js";
 import { compareValues, edgeKey, fieldText, formatCell, formatId, formatNumber, formatPretty, formatValue, parseInteger, parseJson, parseWeight, readText, sameValue, toNumber, truncate } from "../../site/playground/values.js";
 
@@ -259,6 +259,27 @@ check("a field names every string, and shows each in a form that can be entered"
   assert.ok(all.every((text) => readText(fieldText(text)) === text));
   assert.equal(new Set(all.map(fieldText)).size, new Set(all).size);
   for (const bad of ['"', '"a', '"a" ', '"x"@en', '"a\nb"']) assert.throws(() => readText(bad, "Key"), (e) => e.message.startsWith("Key: ") && readText(e.message.match(/write (".*") for/)[1]) === bad);
+});
+check("a new node gets a free place, as close as there is one", () => {
+  const start = { x: 100, y: -40 };
+  assert.deepEqual(freePlace(start, []), start);
+  assert.deepEqual(freePlace(start, [{ x: 171, y: -40 }, { x: 100, y: 1 }]), start);
+  const apart = (p, q) => Math.hypot((p.x - q.x) / APART.x, (p.y - q.y) / APART.y);
+  const next = random(3);
+  for (const others of [0, 40]) {
+    const taken = Array.from({ length: others }, () => ({ x: start.x + next(600) - 300, y: start.y + next(600) - 300 }));
+    for (let i = 0; i < 60; i++) {
+      const p = freePlace(start, taken);
+      assert.ok(taken.every((q) => apart(p, q) >= 1));
+      // Nothing closer to the start was free, but for the gaps between the points that are tried.
+      for (let far = 0; far < Math.hypot(p.x - start.x, p.y - start.y) - 25; far += 10) {
+        const ring = Array.from({ length: 36 }, (_, j) => ({ x: start.x + far * Math.cos(j / 5.73), y: start.y + far * Math.sin(j / 5.73) }));
+        assert.ok(ring.every((q) => taken.some((o) => apart(q, o) < 1.3)), `${i} at ${far}`);
+      }
+      taken.push(p);
+    }
+  }
+  assert.ok(Number.isFinite(freePlace(start, [{ x: NaN, y: 0 }]).x), "a node without a place hides nothing");
 });
 check("opposite arcs and loops are drawn apart from each other and from the nodes", () => {
   const distance = (p, q) => Math.hypot(p.x - q.x, p.y - q.y);

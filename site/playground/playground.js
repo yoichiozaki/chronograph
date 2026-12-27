@@ -3,7 +3,7 @@
 
 import { emptyMarks, FEATURED, nodeValues, pathEdges, template, visualize } from "./algorithms.js";
 import { ChronographError, load } from "./chronograph.js";
-import { ARROW, edgeShape, freeAngle, loopShape } from "./drawing.js";
+import { ARROW, edgeShape, freeAngle, freePlace, loopShape } from "./drawing.js";
 import { changeOf, describeEdit, freeKey, noEdge, replay } from "./staging.js";
 import { compareValues, edgeKey, fieldText, formatCell, formatNumber, formatPretty, formatValue, isMap, parseInteger, parseJson, parseWeight, readText, toNumber, truncate } from "./values.js";
 
@@ -268,7 +268,7 @@ function replaceSession(build) {
   let result;
   try {
     result = build();
-    viewVersion(S.branches.get(S.branch));
+    S.view = { version: S.branches.get(S.branch) };
     relayout(false);
     refreshAll();
   } catch (e) {
@@ -340,18 +340,32 @@ function collectDerived(keep) {
 }
 
 function viewVersion(version) {
+  const { derived, home } = S.view ?? {};
+  // A derived graph keeps its places only if this is the branch that starts from it.
+  if (home && S.byHandle.get(derived.snapshot) !== version) Object.assign(S, home);
   S.view = { version };
   S.compare = null;
   collectDerived(null);
   refreshView();
 }
 
+/** Shows a derived graph. It has places and a view of its own: `home` is what they were before. */
 function viewDerived(summary, title) {
-  S.view = { derived: summary, title };
+  const { positions, transform } = S;
+  S.view = { derived: summary, title, home: S.view.home ?? { positions, transform } };
+  S.positions = new Map(positions);
   S.compare = null;
   S.marks = emptyMarks();
   collectDerived(summary.snapshot);
+  relayout(false);
   refreshView();
+}
+
+/** Draws what is viewed, also if it has nodes that have not been drawn before. */
+function draw() {
+  const placed = placeNewNodes(model());
+  render();
+  reveal(placed);
 }
 
 function refreshView() {
@@ -360,9 +374,7 @@ function refreshView() {
   // The live index draws its overlay whenever its own version is viewed (and nothing newer was
   // computed on that version); other versions show no marks of another version.
   if (S.index && S.index.version === rec.version && S.marks.version !== rec.version) S.marks = indexMarks();
-  const placed = placeNewNodes(content(rec));
-  render();
-  if (placed && S.positions.size > placed) fit();
+  draw();
   renderTitle();
   renderBanner();
   renderLog();
@@ -675,11 +687,8 @@ function setPending(pending) {
   if (pending.length === S.pending.length) return; // there was nothing to discard
   touch();
   S.pending = pending;
-  const { nodes, pairs } = staged();
-  const placed = placeNewNodes({ nodes: [...nodes.keys()].map((id) => ({ id })), edges: [...pairs.values()].filter((pair) => pair.edges.size > 0) });
   renderPending();
-  render();
-  if (placed && S.positions.size > placed) fit();
+  draw();
 }
 
 function unstage(edit) {
@@ -817,27 +826,40 @@ function centroid(ids) {
   return n ? { x: x / n, y: y / n } : null;
 }
 
-/** Positions nodes seen for the first time near their neighbors; returns how many were placed. */
-function placeNewNodes(data) {
-  let placed = 0;
-  const neighbors = new Map();
-  for (const e of data.edges) {
-    neighbors.set(e.u, [...(neighbors.get(e.u) ?? []), e.v]);
-    neighbors.set(e.v, [...(neighbors.get(e.v) ?? []), e.u]);
+/** Gives nodes that are drawn for the first time a free place among their neighbours, or without any
+ * in the middle of what the user sees. Returns their IDs. */
+function placeNewNodes({ nodes, edges }) {
+  const neighbors = new Map([...nodes.keys()].filter((id) => !S.positions.has(id)).map((id) => [id, []]));
+  if (neighbors.size === 0) return [];
+  for (const { u, v } of edges.values()) {
+    neighbors.get(u)?.push(v);
+    neighbors.get(v)?.push(u);
   }
-  for (const n of data.nodes) {
-    if (S.positions.has(n.id)) continue;
-    const c = centroid(neighbors.get(n.id) ?? []);
-    const angle = Math.random() * Math.PI * 2;
-    S.positions.set(n.id, c ? { x: c.x + 40 * Math.cos(angle), y: c.y + 40 * Math.sin(angle) } : { x: 260 * Math.cos(angle), y: 260 * Math.sin(angle) });
-    placed++;
-  }
-  return placed;
+  const { x, y, k } = S.transform;
+  const { clientWidth, clientHeight } = $("canvas");
+  const middle = { x: (clientWidth / 2 - x) / k, y: (clientHeight / 2 - y) / k };
+  for (const [id, others] of neighbors) S.positions.set(id, freePlace(centroid(others) ?? middle, [...S.positions.values()]));
+  return [...neighbors.keys()];
+}
+
+/** Shows the whole graph if one of these nodes is drawn outside the canvas. */
+function reveal(ids) {
+  const { x, y, k } = S.transform;
+  const { clientWidth, clientHeight } = $("canvas");
+  const outside = (at, size) => at < 15 || at > size - 15;
+  const hidden = ids.filter((id) => elements.nodes.has(id)).map((id) => S.positions.get(id));
+  if (hidden.some((p) => outside(p.x * k + x, clientWidth) || outside(p.y * k + y, clientHeight))) fit();
 }
 
 function relayout(animate = true) {
   const rec = viewed();
-  if (!rec || rec.nodes === 0) return;
+  if (!rec) return;
+  if (rec.nodes === 0) {
+    // Nothing to lay out, but the view may be that of another graph.
+    render();
+    fit();
+    return;
+  }
   let layout;
   try {
     layout = cg.run(rec.snapshot, rec.nodes <= 60 ? "kamada_kawai_layout" : "spring_layout", rec.nodes <= 60 ? { weighted: false } : { seed: 1, iterations: 120 });
@@ -1068,21 +1090,19 @@ function renderLegend(marks, least, most) {
 
 function fit() {
   const canvas = $("canvas");
-  const ids = [...elements.nodes.keys()];
-  if (!ids.length) {
+  const places = [...elements.nodes.keys()].map((id) => S.positions.get(id)).filter(Boolean);
+  if (!places.length) {
     S.transform = { x: canvas.clientWidth / 2, y: canvas.clientHeight / 2, k: 1 };
     render();
     return;
   }
   let minX = Infinity; let minY = Infinity; let maxX = -Infinity; let maxY = -Infinity;
-  for (const id of ids) {
-    const p = S.positions.get(id);
-    if (!p) continue;
+  for (const p of places) {
     minX = Math.min(minX, p.x); minY = Math.min(minY, p.y); maxX = Math.max(maxX, p.x); maxY = Math.max(maxY, p.y);
   }
   const w = canvas.clientWidth || 800;
   const hgt = canvas.clientHeight || 600;
-  const pad = 60;
+  const pad = Math.min(60, w / 4, hgt / 4); // a low canvas needs room for more than the margins
   const k = Math.min(2, Math.min((w - 2 * pad) / Math.max(1, maxX - minX), (hgt - 2 * pad) / Math.max(1, maxY - minY)));
   S.transform = { k, x: w / 2 - ((minX + maxX) / 2) * k, y: hgt / 2 - ((minY + maxY) / 2) * k };
   render();
@@ -1443,7 +1463,6 @@ function runAlgorithm() {
           return setStatus("That graph was released; run the algorithm again to view it.", true);
         }
         viewDerived(result, name);
-        relayout(false);
       };
       out.push(h("p", {}, `Built a new graph: ${result.nodes} nodes, ${edgeCount(result)}.`),
         h("button", { type: "button", class: "primary", onclick: view }, "View it"));

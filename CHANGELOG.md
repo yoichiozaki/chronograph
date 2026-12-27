@@ -762,6 +762,9 @@ Versioned knowledge graphs, live queries and exact optimization
   `multicommodity_flow` gets complete arguments, and the edges that each commodity uses are marked
   with its amounts (#389).
   A cycle is drawn with the edge that closes it, which is all there is of a loop (#517).
+  New nodes appear in the middle of what the user sees, one beside the other. The first one was
+  outside of the canvas on a phone, a very low canvas shrank the graph to a point, and a look at a
+  graph that an algorithm had built moved the nodes of the former one (#565).
 - **Interactive demo.** Versions and shortest paths can be chosen from the keyboard, in the graph or
   from a list, and the page says which version and path it shows (#388).
 - The error for single-edge edits of a multigraph had a line break and spaces in the middle.

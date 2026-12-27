@@ -308,6 +308,81 @@ async function goingOn({ evaluate, check }) {
   check("but it is opened after a look around, or if there was nothing to discard", same([looked, idle], [["opened", false, ""], ["opened", false, ""]]), JSON.stringify([looked, idle]));
 }
 
+/** New nodes appear where the user looks, however small the canvas is and whatever it showed before. */
+async function places({ evaluate, check, emulate, mouse }) {
+  /** What is drawn: how many dots are inside the canvas, the boxes of the dots and of the names, the view. */
+  const look = () => evaluate(`(() => {
+    const c = $("#canvas").getBoundingClientRect();
+    const box = (e) => { const b = e.getBoundingClientRect(); return [b.left - c.left, b.top - c.top, b.right - c.left, b.bottom - c.top].map(Math.round); };
+    const nodes = all("#world .node");
+    const dots = nodes.map((n) => box(n.querySelector(".dot")));
+    return { nodes: nodes.length, inside: dots.filter(([l, t, r, b]) => l >= 0 && t >= 0 && r <= c.width && b <= c.height).length, dots, names: nodes.map((n) => box(n.querySelector("text"))), size: [c.width, c.height].map(Math.round), view: $("#world").getAttribute("transform") };
+  })()`);
+  const add = (node) => evaluate(`act.submit("#form-node", "add", { node: "${node}", attrs: "" })`);
+  const shows = ({ nodes, inside }, n) => nodes === n && inside === n;
+  await emulate({ size: [320, 480] });
+  for (const [label, before] of [["on an empty canvas", ""], ["after a graph that was zoomed in", `act.sample("rail"); for (let i = 0; i < 6; i++) $("#zoom-in").click();`]]) {
+    await evaluate(before);
+    await evaluate(`act.sample("empty")`);
+    await add("only");
+    const staged = await look();
+    await evaluate("act.commit()");
+    const committed = await look();
+    check(`the first node is visible at once and stays where it is, ${label}`, shows(staged, 1) && same(staged, committed), JSON.stringify([staged, committed]));
+  }
+  for (const node of ["two", "three", "four", "five"]) await add(node);
+  const five = await look();
+  const apart = ([a, b, c, d], [e, f, g, i]) => c <= e || g <= a || d <= f || i <= b;
+  const boxes = [...five.dots, ...five.names];
+  check("the next ones are beside it, none on another or on its name", shows(five, 5) && boxes.every((b, i) => boxes.every((c, j) => i === j || apart(b, c))), JSON.stringify(five));
+
+  await emulate({ size: [1440, 900] });
+  await evaluate(`act.sample("rail"); for (let i = 0; i < 4; i++) $("#zoom-in").click()`);
+  const zoomed = await look();
+  await add("new");
+  const beside = await look();
+  check("a new node does not take the user's view away", zoomed.inside < zoomed.nodes && beside.view === zoomed.view && beside.inside === zoomed.inside + 1, JSON.stringify([zoomed.view, beside.view, zoomed.inside, beside.inside]));
+  const [x, y] = await evaluate(`(() => { const c = $("#canvas").getBoundingClientRect(); return [c.left + 25, c.top + 25]; })()`);
+  await mouse("mousePressed", x, y, { clickCount: 1 });
+  await mouse("mouseReleased", x, y, { clickCount: 1 });
+  await mouse("mousePressed", x, y, { clickCount: 2 });
+  await mouse("mouseReleased", x, y, { clickCount: 2 });
+  const clicked = await look();
+  const [l, t, r, b] = clicked.dots.at(-1);
+  check("a double-click puts one where it was", clicked.nodes === beside.nodes + 1 && clicked.view === beside.view && Math.hypot((l + r) / 2 - 25, (t + b) / 2 - 25) < 3, JSON.stringify([clicked.dots.at(-1), clicked.view]));
+
+  // A graph that an algorithm builds has places and a view of its own.
+  const press = (text) => evaluate(`all("#algorithm-result button, #banner button").find((b) => b.textContent === "${text}").click()`);
+  const derive = async () => {
+    await evaluate(`$("#algorithm").value = "subgraph"; $("#algorithm-args").value = '{"nodes": ["0", "1", "2"]}'; $("#run-algorithm").click()`);
+    await press("View it");
+  };
+  await evaluate(`act.sample("scalefree")`);
+  const home = await look();
+  await derive();
+  const derived = await look();
+  await press("Back to branch head");
+  const back = await look();
+  check("the graph is where it was after a look at one that is derived from it", shows(home, 80) && shows(derived, 3) && same(home, back), JSON.stringify([derived.view, home.view, back.view, back.inside]));
+  await derive();
+  await add("staged");
+  await press("Back to branch head");
+  const staged = await look();
+  check("so is a node that was staged meanwhile, in the middle", shows(staged, 81) && same(staged.dots.slice(0, 80), home.dots), JSON.stringify([staged.view, staged.dots.at(-1)]));
+  await evaluate(`$("#form-commit [name=discard]").click()`);
+  await derive();
+  await press("Start a branch from it");
+  check("a branch that starts from the derived graph looks like it", same(await look(), derived), JSON.stringify([derived, await look()]));
+  for (const size of [[320, 256], [320, 180], [341, 160]]) {
+    await emulate({ size });
+    await evaluate(`act.sample("rail")`);
+    const low = await look();
+    const extent = (i) => Math.max(...low.dots.map((d) => d[i + 2])) - Math.min(...low.dots.map((d) => d[i]));
+    check(`the graph fills a canvas of ${low.size.join(" by ")} pixels, and is not mirrored`, shows(low, 26) && extent(1) > low.size[1] / 3 && / scale\(0\.\d+\)/.test(low.view), JSON.stringify([low.view, extent(0), extent(1)]));
+  }
+  await emulate({});
+}
+
 await browserChecks(page, async (t) => {
   const { evaluate, until, check } = t;
   const engine = await load(readFileSync(join(site, "playground", "chronograph.wasm")));
@@ -629,6 +704,9 @@ await browserChecks(page, async (t) => {
   check("and no label is broken in the middle of a word", broken.length === 0, JSON.stringify(broken));
   await t.emulate({});
   await evaluate(`$("#tab-edit").click()`);
+
+  // --- New nodes, on canvases of all sizes.
+  await places(t);
 
   // --- Opposite arcs and loops: each has a stroke and a weight of its own, and can be picked.
   await evaluate(`(() => {

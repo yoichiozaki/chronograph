@@ -1,7 +1,7 @@
-// Where the Playground draws an edge and its weight: a straight line between two nodes, an arc
-// where another edge leads the opposite way, and a loop outside the node where both ends are
-// one. No DOM access, so tests/wasm/playground.mjs checks it. Coordinates are those of SVG (y grows
-// downwards); a node is `{ x, y, r }`.
+// Where the Playground puts a new node, and where it draws an edge and its weight: a straight line
+// between two nodes, an arc where another edge leads the opposite way, and a loop outside the node
+// where both ends are one. No DOM access, so tests/wasm/playground.mjs checks it. Coordinates are
+// those of SVG (y grows downwards); a node is `{ x, y, r }`.
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
@@ -18,6 +18,21 @@ const REACH = 46;
 
 const at = (p, angle, distance) => ({ x: p.x + distance * Math.cos(angle), y: p.y + distance * Math.sin(angle) });
 const toward = (from, to, distance) => at(from, Math.atan2(to.y - from.y, to.x - from.x), distance);
+
+/** How far apart two nodes have to be, so that neither hides the other or its name, which stands to
+ * the right of it. */
+export const APART = { x: 70, y: 40 };
+
+/** A free place for a node close to `start`: the first point on a spiral from there that keeps its
+ * distance from all points in `taken`. */
+export function freePlace(start, taken) {
+  const close = (p) => taken.some((q) => Math.hypot((p.x - q.x) / APART.x, (p.y - q.y) / APART.y) < 1);
+  for (let i = 0; ; i++) {
+    // Steps of the golden angle lead in every direction evenly.
+    const p = at(start, i * 2.39996, 20 * Math.sqrt(i));
+    if (!close(p)) return p;
+  }
+}
 
 /** The place of a text 5 away from the point `p` in the direction `angle`: to the side of it the
  * text starts or ends there; above and below, where |cos| is less than `level`, it is centred. */
