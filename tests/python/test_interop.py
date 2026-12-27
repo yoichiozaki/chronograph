@@ -93,8 +93,8 @@ class EdgeLists(unittest.TestCase):
         read = [0]
 
         class Recording:
-            def __init__(self, **options: bool) -> None:
-                self.graph = cg.Graph(**options)
+            def __init__(self, directed: bool, multigraph: bool) -> None:
+                self.graph = cg.Graph(directed=directed, multigraph=multigraph)
 
             def __getattr__(self, name: str) -> Any:
                 method = getattr(self.graph, name)
@@ -114,7 +114,7 @@ class EdgeLists(unittest.TestCase):
         def run(**options: Any) -> tuple[cg.Snapshot, dict[str, list[tuple[int, int | None]]]]:
             calls.clear()
             read[0] = 0
-            with mock.patch.object(_interop, "Graph", Recording), mock.patch.object(_interop, "_CHUNK", 2):
+            with mock.patch.object(_interop, "_draft", Recording), mock.patch.object(_interop, "_CHUNK", 2):
                 snapshot = cg.from_edges(**options)
             seen: dict[str, list[tuple[int, int | None]]] = {}
             for name, when, size in calls:

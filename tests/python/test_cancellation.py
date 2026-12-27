@@ -654,11 +654,12 @@ class Signals(unittest.TestCase):
             """
             version = generators.path_graph(2_000)
             g = version.branch()
-            answers = []
+            answers, busy = [], False
 
             def handler(number, frame):
-                begin = time.perf_counter()
-                # The version that the computation reads, a block of its own, the graph in use.
+                if not busy:
+                    return  # it comes between two calls
+                # A version, a block of its own, the graph in use.
                 answers.append(len(alg.connected_components(version)))
                 with cg.cancellation(timeout=0):
                     try:
@@ -673,6 +674,8 @@ class Signals(unittest.TestCase):
             signal.signal(signal.SIGINT, handler)
 
             def during(call):
+                "The result of `call`, with Ctrl+C every 0.1 seconds."
+                global busy
                 stop = threading.Event()
 
                 def press():
@@ -681,21 +684,27 @@ class Signals(unittest.TestCase):
 
                 presser = threading.Thread(target=press)
                 presser.start()
+                busy = True
                 try:
                     return call()
                 finally:
+                    busy = False
                     stop.set()
                     presser.join()
 
-            expected = alg.betweenness_centrality(version)
-            seen = []
+            # The calls get longer until one is still running when a signal comes.
+            nodes = 2_000
             while not answers:
-                seen.append(during(lambda: alg.betweenness_centrality(generators.path_graph(2_000))))
-            assert all(scores == expected for scores in seen)
+                nodes *= 2
+                longer = generators.path_graph(nodes)
+                scores = during(lambda: alg.betweenness_centrality(longer))
+            assert scores == alg.betweenness_centrality(longer)
             assert answers[:3] == [1, "timed out", 2_000], answers
             answers.clear()
+            rows, text = 100_000, "UNWIND range(1, $rows) AS i WITH max(i) AS last MATCH (a) SET a.x = last"
             while True not in answers:
-                assert during(lambda: cg.execute(g, "MATCH (a), (b) WHERE a = b SET a.x = 1")).rows == ()
+                rows *= 2
+                assert during(lambda: cg.execute(g, text, {"rows": rows})).rows == ()
             assert set(answers) <= {1, "timed out", True, 2_000}, answers
             print(len(g))
 
