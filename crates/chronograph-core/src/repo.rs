@@ -68,7 +68,7 @@ use crate::codec::{Reader, invalid, put_bytes, put_value, put_varint, unzigzag, 
 use crate::diff::{GraphDiff, commit_diff};
 use crate::error::{Error, Result};
 use crate::graph::{Graph, Merging, Snapshot};
-use crate::merge::merge_with;
+use crate::merge::{Nodes, make_merge};
 use crate::rewrite::{replay, replay_commit};
 use crate::sha256::{Sha256, hex};
 use crate::version::{
@@ -489,12 +489,16 @@ fn remake(
 ) -> Result<Snapshot> {
     let commit = |w: &mut Graph| w.commit_again(&object.message, object.timestamp, after);
     // Only for a merge that comes out the same is it known how its content came about, which makes
-    // later merges cheaper (`VersionMeta::explained`). The object need not have been made like that.
-    if let (Some(parent), Some(merged)) = (&parent, &merged)
-        && let Ok(version) = merge_with(parent, None, merged, commit)
-        && version.commit_id() == id
-    {
-        return Ok(version);
+    // later merges cheaper (`VersionMeta::explained`). The object need not have been made like that,
+    // and it does not say whether nodes followed from their edges then.
+    if let (Some(parent), Some(merged)) = (&parent, &merged) {
+        for nodes in [Nodes::Explicit, Nodes::Implied] {
+            if let Ok(version) = make_merge(parent, None, merged, nodes, commit)
+                && version.commit_id() == id
+            {
+                return Ok(version);
+            }
+        }
     }
     let version = match (object.payload, parent) {
         (Payload::Root(content), _) => {
@@ -510,10 +514,7 @@ fn remake(
             let mut w = parent.branch();
             w.apply_diff(&changes)
                 .map_err(|e| invalid(format!("commit {id} does not apply to its parent: {e}")))?;
-            w.merging = merged.map(|merged| Merging {
-                version: merged.inner.meta.clone(),
-                explained: false,
-            });
+            w.merging = merged.as_ref().map(Merging::unexplained);
             commit(&mut w).map_err(|e| {
                 // A stored history that cannot be replayed is corrupted, not a bad argument.
                 let why = match e {
@@ -2183,6 +2184,19 @@ impl Repository {
         snapshot: &Snapshot,
         base: Option<CommitId>,
     ) -> Result<Snapshot> {
+        self.publish_with(name, snapshot, base, Nodes::Explicit)
+    }
+
+    /// [`Repository::publish`], and `nodes` tells whether nodes are implied by their edges when the
+    /// commits are replayed ([`crate::rebase_with`]). Always say so for versions that hold RDF: then
+    /// the commits of two writers conflict only if they give one triple different annotations.
+    pub fn publish_with(
+        &self,
+        name: &str,
+        snapshot: &Snapshot,
+        base: Option<CommitId>,
+        nodes: Nodes,
+    ) -> Result<Snapshot> {
         let mut snap = snapshot.clone();
         let mut expected = base;
         let mut last = None;
@@ -2198,7 +2212,7 @@ impl Repository {
                     // Every attempt starts from `snapshot`: the last replay holds commits of a
                     // tip that its writer may have withdrawn since.
                     snap = match &tip {
-                        Some((_, theirs)) => match self.replay_on(theirs, snapshot, base) {
+                        Some((_, theirs)) => match self.replay_on(theirs, snapshot, base, nodes) {
                             // Something that `snapshot` merged is gone: stored again above.
                             Err(e @ Error::CommitNotFound(_)) => {
                                 last = Some(e);
@@ -2232,6 +2246,7 @@ impl Repository {
         theirs: &Snapshot,
         snapshot: &Snapshot,
         base: Option<CommitId>,
+        nodes: Nodes,
     ) -> Result<Snapshot> {
         let (mine, tip) = (snapshot.meta(), theirs.meta());
         let shared = newest_held(mine, tip).ok_or(Error::UnrelatedLineage)?;
@@ -2249,7 +2264,7 @@ impl Repository {
         }
         own.reverse();
         // `snapshot` may belong to another lineage: merges are made with the versions of `theirs`.
-        replay(snapshot, &own, theirs, |version| {
+        replay(snapshot, &own, theirs, nodes, |version| {
             let id = known_id(version);
             let (snapshot, version) = self.version(id)?;
             match lowest_common_ancestor(tip, &version) {
@@ -2601,7 +2616,7 @@ fn shortened(tip: &Snapshot, cut: &Arc<VersionMeta>) -> Result<Snapshot> {
         let on = parent.expect("a version that descends from `cut` has a parent that does");
         // The content stays, although a merge can have another base in the new history. Then it is a
         // commit with these changes that records the merge (see `VersionMeta::explained`).
-        last = replay_commit(tip, version, &on, merged.as_ref())?;
+        last = replay_commit(tip, version, &on, merged.as_ref(), Nodes::Explicit)?;
         bases.add(version.seq, &last);
     }
     Ok(last)
