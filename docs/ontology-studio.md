@@ -162,11 +162,17 @@ made of literals, which the standing query returns. Everything else is triples o
 the studio reads them beside it, so a value is shown wherever the version keeps it. The score
 compares the entities and the kind, and no annotation. The repair weighs an axiom by the highest
 number from 0 to 1 among its confidences, takes one without such a number for certain, and says how many
-these are. Rejecting a correspondence removes the axiom with its annotations. Only what a reifier says
-that has a name, or is about other triples too, stays, for that does not depend on whether the triple
-holds. A term goes with its last triple, because a version with bare terms could not be written as RDF.
-Accepting a correspondence that a version holds puts the curator's word in the place of the former
-confidence, matcher and provenance, and leaves other annotations as they are.
+these are.
+
+**Decisions.** Accepting, rejecting, applying a repair and the steps of the scenario are SPARQL updates, so
+the version that they make is what a reader would make of its text: a term comes with its first triple and
+goes with its last one, and an edge holds an annotation only if it can and there is no other. Rejecting a
+correspondence removes the axiom with its own annotations, wherever the version keeps them: those of blank
+nodes that are about this triple alone. What a reifier says that has a name, is about other triples too, or
+is mentioned elsewhere, stays, for that does not depend on whether the triple holds. Accepting puts the
+curator's word in the place of the former confidence, matcher and provenance. If one of the axiom's own
+annotations had them, the word stands there, and what else that annotation says stays beside it. If none had
+them, or several, the word is an annotation of its own.
 
 **Repair on the current version.** `ontology_repair` takes two ontologies and an alignment. The
 studio passes the viewed version without its correspondences (a scratch commit that removes their
@@ -253,6 +259,15 @@ need a reifier of a triple. `rdf:reifies` can lead to an IRI or a literal, and a
 two properties; those are ordinary triples and change neither figure. The file that *Download* saves has
 the media type of its format, `text/turtle`, `application/trig`, `application/n-triples` or
 `application/n-quads`.
+
+**Reading an export back** gives the same triples and annotations in every format. A content digest also tells
+where a version keeps them, in edges or in triples and under which labels, as [the mapping](rdf.md#the-mapping)
+has it. What documents, updates and the decisions above make is kept as a reader keeps it, so the digest is
+that of the version. There are two exceptions. A merge or an undo puts together what its versions keep. If two
+of them have annotated one triple, the result can have one annotation in the edge and others in triples, where
+a reader has all of them in triples; the next update that concerns what is said about the triple puts that in
+order. And a text with entailments says more than the version: what is inferred about a blank node, for
+example, is a part of its description, from which a reader derives its label.
 
 **Handles.** JavaScript does not collect what the engine holds. Versions and their three indexes
 live as long as the page. Everything else is released when it is done with, after an error too: the

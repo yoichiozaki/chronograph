@@ -1010,7 +1010,7 @@ function renderExport(panel) {
   fill(
     panel,
     h("h2", { tabindex: "-1" }, "Export"),
-    h("p", {}, "Write the viewed version as RDF. Every correspondence keeps its confidence, matcher and provenance as RDF 1.2 annotations; with the reasoner's entailments, each inferred triple is marked attr:inferred. Reading the export back gives the same content digest."),
+    h("p", {}, "Write the viewed version as RDF. Every correspondence keeps its confidence, matcher and provenance as RDF 1.2 annotations; with the reasoner's entailments, each inferred triple is marked attr:inferred. Reading the export back gives the same triples and annotations. Without entailments, their content digest is that of the version, unless a merge or an undo has brought together what two versions say about one triple."),
     h("p", { class: "small muted" }, "A version keeps an annotation with its triple, and the history counts the two as one. In RDF an annotation is triples of its own, one for the triple that it is about and one for each thing that it says, so a text has more triples."),
     h(
       "div",

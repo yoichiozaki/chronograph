@@ -178,8 +178,11 @@ export function exactText(value, rdf = false) {
   return /^(?:"|_:|<<)/.test(value) ? value : `<${value}>`;
 }
 
-/** The node ID of a triple as a term, for a parallel edge `key` from `u` to `v`. */
-const tripleTerm = (u, key, v) => `<<( ${exactText(u, true)} <${key}> ${exactText(v, true)} )>>`;
+/** A triple `[subject, predicate, object]` of node IDs as SPARQL writes it. */
+const spo = ([s, p, o]) => `${exactText(s, true)} <${p}> ${exactText(o, true)}`;
+
+/** The node ID of a triple as a term. */
+const tripleTerm = (triple) => `<<( ${spo(triple)} )>>`;
 
 /** A compact name for an IRI (`clinic:Lung`; the longest matching namespace wins), the IRI in
  * angle brackets otherwise; literals, blank nodes and triple terms are returned unchanged. */
@@ -500,9 +503,29 @@ const correspondence = ({ source, target, kind, confidence }) => ({ source, targ
  * properties. */
 const keyOf = (c) => `${c.kind} ${c.source} ${c.target}`;
 const axiom = (c) => (c.kind === "property" ? EQUIVALENT_PROPERTY : EQUIVALENT_CLASS);
+const tripleOf = (c) => [c.source, axiom(c), c.target];
 const removed = (u, key, v) => ({ op: "remove_parallel_edge", u, v, key });
 /** What the studio reads of the annotations of a correspondence, and writes with a curator's. */
 const SAID = ["confidence", "matcher", "provenance"];
+const WORD = SAID.map((name) => `<${ATTR}${name}>`);
+
+/** A group of SPARQL that finds the triple's own reifiers `?r`: blank nodes that are about the triple `term`
+ * and nothing else, and that nothing mentions. What they say is the annotation of the triple, whether its edge
+ * can hold it (docs/rdf.md, "The mapping") or not, and goes with it. A reifier with a name, or one that is
+ * about other triples too, stands for itself. The triples `where` bind what is a variable in the term. */
+const ownReifiers = (term, where = "") => {
+  const mentions = ["?r", "<<( ?r ?y ?z )>>", "<<( ?z ?y ?r )>>"].map((object) => everyGraph(`?a ?b ${object}`));
+  return `{ SELECT DISTINCT ?r { ${where} ?r <${REIFIES}> ${term} FILTER(isBlank(?r)
+    && NOT EXISTS { ?r <${REIFIES}> ?t FILTER(!sameTerm(?t, ${term})) }
+    && NOT EXISTS { GRAPH ?graph { ?r ?x ?y } } && NOT EXISTS { ${mentions.join(" UNION ")} }) } }`;
+};
+
+/** The operations of SPARQL that delete triples, as far as a version has them, with their own annotations. */
+function removing(triples) {
+  if (!triples.length) return [];
+  const own = ownReifiers("<<( ?s ?q ?v )>>", `VALUES (?s ?q ?v) { ${triples.map((x) => `(${spo(x)})`).join(" ")} } ?s ?q ?v .`);
+  return [`DELETE { ?r ?p ?o } WHERE { ${own} ?r ?p ?o }`, `DELETE DATA { ${triples.map(spo).join(" . ")} }`];
+}
 /** For merges and undos: what two sides have done with triples counts, and a term comes and goes with its
  * triples. For the engine a node is there until somebody removes it, unless it is told so. */
 const OF_TRIPLES = { implied_nodes: true };
@@ -696,6 +719,35 @@ export class Studio {
     return this.versions.get(version);
   }
 
+  /** Commits a change on the head of `branch`: triples to `remove`, with their own annotations, triples to
+   * `add`, and correspondences to `accept`, with the word of their `curator`. What is so already stays as it is.
+   * The change is a SPARQL update, so the version is what a reader makes of its text: a term comes with its
+   * first triple and goes with its last one, an edge holds an annotation if it can and there is no other, and
+   * the label of a blank node follows from what is said about it. */
+  change(branch, { remove = [], add = [], accept = [] }, message, extra = {}) {
+    const parent = this.head(branch);
+    const adding = add.length ? [`INSERT DATA { ${add.map(spo).join(" . ")} }`] : [];
+    const operations = [...removing(remove), ...adding, ...accept.flatMap((c) => this.accepting(c, parent.version))];
+    const summary = this.cg.call("sparql_update", { parent: parent.snapshot, update: operations.join(" ;\n"), message });
+    return this.adopt(summary, parent, { branch, kind: "curation", ...extra });
+  }
+
+  /** The operations of SPARQL that write correspondence `c` as an axiom of a version, with its curator's word in
+   * the place of the former confidence, matcher and provenance. If one annotation had them, the word stands
+   * there, beside whatever else it says. If none had them, or several, it is an annotation of its own, and one
+   * that has nothing left to say goes. */
+  accepting(c, version) {
+    const [triple, term] = [spo(tripleOf(c)), tripleTerm(tripleOf(c))];
+    const values = [`"${canonicalDouble(Number(c.confidence))}"^^<${XSD}double>`, ...["curator", c.curator].map((value) => termOfBinding({ type: "literal", value }))];
+    const word = WORD.map((property, i) => `${property} ${values[i]}`).join(" ; ");
+    const statements = `${ownReifiers(term)} ?r ?p ?o`;
+    const isWord = `?p IN (${WORD.join(", ")})`;
+    const authors = this.query("sparql", version, `SELECT DISTINCT ?r { ${statements} FILTER(${isWord}) }`).rows;
+    if (authors.length === 1) return [`DELETE { ?r ?p ?o } INSERT { ?r ${word} } WHERE { ${statements} FILTER(${isWord}) }`, `INSERT DATA { ${triple} }`];
+    const silent = `?p = <${REIFIES}> && NOT EXISTS { ?r ?q ?v FILTER(?q NOT IN (${[...WORD, `<${REIFIES}>`].join(", ")})) }`;
+    return [`DELETE { ?r ?p ?o } WHERE { ${statements} FILTER(${isWord} || (${silent})) }`, `INSERT DATA { ${triple} {| ${word} |} }`];
+  }
+
   /** Commits `edits` on the head of `branch` and moves the indexes along. RDF has no terms but those of its
    * triples, and a graph with others could not be exported: a term goes with its last triple. */
   commit(branch, edits, message, extra = {}) {
@@ -729,7 +781,7 @@ export class Studio {
       const { source, target, kind, ...said } = Object.fromEntries(columns.map((c, i) => [c, values[i]]));
       const row = { source, target, kind, version };
       for (const name of SAID) row[name] = said[name] === null ? [] : [said[name]];
-      held.set(tripleTerm(source, axiom(row), target), row);
+      held.set(tripleTerm(tripleOf(row)), row);
     }
     for (const [triple, , property, value] of this.statements(snapshot, `<<( <${this.m.ontologies.clinic.namespace}`)) {
       const name = SAID.find((x) => property === ATTR + x);
@@ -750,7 +802,7 @@ RETURN id(t) AS triple, id(r) AS reifier, property, id(v) AS value ORDER BY trip
   /** What triples say in a version about the triple of a parallel edge, beside the annotation that the edge
    * holds: `[name, value]`, named as the edge names its attributes. */
   beside(version, [u, v], key) {
-    const about = this.statements(this.record(version).snapshot, tripleTerm(u, key, v)).filter(([, , property]) => property !== REIFIES);
+    const about = this.statements(this.record(version).snapshot, tripleTerm([u, key, v])).filter(([, , property]) => property !== REIFIES);
     return about.map(([, , property, value]) => [property.startsWith(ATTR) ? property.slice(ATTR.length) : property, valueOfTerm(value)]);
   }
 
@@ -758,8 +810,8 @@ RETURN id(t) AS triple, id(r) AS reifier, property, id(v) AS value ORDER BY trip
    * reifiers, `[reifier, property, value]`. SPARQL reads the annotation that the edge holds like the others. */
   said(version, [u, v], key) {
     const ask = (text) => this.query("sparql", version, text).rows;
-    const [[holds]] = ask(`ASK { ${[u, key, v].map((id) => exactText(id, true)).join(" ")} }`);
-    return [holds, ask(`SELECT ?r ?p ?o { ?r <${REIFIES}> ${tripleTerm(u, key, v)} ; ?p ?o } ORDER BY ?r ?p ?o`)];
+    const [[holds]] = ask(`ASK { ${spo([u, key, v])} }`);
+    return [holds, ask(`SELECT ?r ?p ?o { ?r <${REIFIES}> ${tripleTerm([u, key, v])} ; ?p ?o } ORDER BY ?r ?p ?o`)];
   }
 
   /** Precision, recall and F1 of a version's alignment against the reference. */
@@ -795,36 +847,6 @@ RETURN id(t) AS triple, id(r) AS reifier, property, id(v) AS value ORDER BY trip
     return rows[0]?.[0] ?? null;
   }
 
-  /** The triples at the head of `branch` in which blank nodes speak about the axiom of `c` and about no other
-   * triple, `[u, key, v]`. Like those that its edge holds, they are the annotations of the axiom. Whatever
-   * has a name, or is about other triples too, stands for itself. */
-  annotations(c, branch) {
-    const { snapshot } = this.head(branch);
-    const reifiers = new Map();
-    for (const [, reifier, property, value] of this.statements(snapshot, tripleTerm(c.source, axiom(c), c.target))) {
-      if (reifier.startsWith("_:")) reifiers.set(reifier, [...(reifiers.get(reifier) ?? []), [reifier, property, value]]);
-    }
-    if (!reifiers.size) return [];
-    const mentioned = new Set(this.cg.query(snapshot, "MATCH ()-->(r) WHERE id(r) IN $ids RETURN DISTINCT id(r)", { ids: [...reifiers.keys()] }).rows.flat());
-    // The key of a triple in a named graph has the name of the graph, after a space.
-    const own = ([r, triples]) => !mentioned.has(r) && triples.filter(([, key]) => key === REIFIES).length === 1 && !triples.some(([, key]) => key.includes(" "));
-    return [...reifiers].filter(own).flatMap(([, triples]) => triples);
-  }
-
-  /** The edits that write correspondence `c` as an axiom on `branch`, with `curator`'s word for it in place
-   * of what its annotations said. What else they say stays. */
-  written(c, curator, branch) {
-    const held = this.edge(branch, c.source, c.target, axiom(c));
-    const attrs = { ...held?.attrs, confidence: float(c.confidence), matcher: "curator", provenance: curator };
-    const old = this.annotations(c, branch).filter(([, property]) => SAID.some((x) => property === ATTR + x));
-    return [{ op: held ? "set_parallel_edge" : "add_parallel_edge", u: c.source, v: c.target, key: axiom(c), weight: 1, attrs }, ...old.map((triple) => removed(...triple))];
-  }
-
-  /** The edits that remove the axiom of `c` from `branch` with its annotations. */
-  taken(c, branch) {
-    return [removed(c.source, axiom(c), c.target), ...this.annotations(c, branch).map((triple) => removed(...triple))];
-  }
-
   /** What a version calls a correspondence. */
   title(c, version) {
     return `${this.name(c.source, version)} = ${this.name(c.target, version)}${c.kind === "property" ? " (as properties)" : ""}`;
@@ -844,13 +866,15 @@ RETURN id(t) AS triple, id(r) AS reifier, property, id(v) AS value ORDER BY trip
   /** Accepts a correspondence on `branch`: writes its axiom with the curator's provenance. */
   accept(c, branch = MAIN, curator = "curator", confidence = 1) {
     this.decidable(c, branch);
-    return this.commit(branch, this.written({ ...c, confidence }, curator, branch), `Accept ${this.title(c, this.branches.get(branch))}`, { curator });
+    return this.change(branch, { accept: [{ ...c, curator, confidence }] }, `Accept ${this.title(c, this.branches.get(branch))}`, { curator });
   }
 
-  /** Rejects a correspondence on `branch`: removes its axiom. */
+  /** Rejects a correspondence on `branch`: removes its axiom with its annotations. */
   reject(c, branch = MAIN, curator = "curator") {
     this.decidable(c, branch);
-    return this.commit(branch, this.taken(c, branch), `Reject ${this.title(c, this.branches.get(branch))}`, { curator });
+    const { version } = this.head(branch);
+    if (!this.said(version, [c.source, c.target], axiom(c))[0]) throw new Error(`${branch} does not hold ${this.title(c, version)}`);
+    return this.change(branch, { remove: [tripleOf(c)] }, `Reject ${this.title(c, version)}`, { curator });
   }
 
   // ------------------------------------------------------------ reasoning
@@ -907,7 +931,7 @@ RETURN id(t) AS triple, id(r) AS reifier, property, id(v) AS value ORDER BY trip
   computeRepair(version, method = "auto") {
     const rec = this.record(version);
     const held = this.alignmentOf(version);
-    const edits = held.map((c) => removed(c.source, axiom(c), c.target));
+    const edits = held.map((c) => removed(...tripleOf(c)));
     const scratch = this.cg.call("commit", { parent: rec.snapshot, edits, message: "scratch", digest: false });
     try {
       const [result, ms] = timed(
@@ -929,9 +953,9 @@ RETURN id(t) AS triple, id(r) AS reifier, property, id(v) AS value ORDER BY trip
   applyRepair(repair, branch = MAIN) {
     const head = this.head(branch);
     if (head.version !== repair.version) throw new Error(`the repair is one of version ${repair.version}, and ${branch} is at ${head.version}: compute the repair of that version`);
-    const edits = repair.removed.flatMap(({ index }) => this.taken(repair.alignment[index], branch));
+    const remove = repair.removed.map(({ index }) => tripleOf(repair.alignment[index]));
     const what = repair.removed.length === 1 ? "1 correspondence" : `${repair.removed.length} correspondences`;
-    return this.commit(branch, edits, `Repair: remove ${what} (${repair.method})`, { kind: "repair" });
+    return this.change(branch, { remove }, `Repair: remove ${what} (${repair.method})`, { kind: "repair" });
   }
 
   // ------------------------------------------------------------ validation
@@ -963,33 +987,15 @@ RETURN id(t) AS triple, id(r) AS reifier, property, id(v) AS value ORDER BY trip
 
   // ------------------------------------------------------------ curators and merges
 
-  /** Turns a scenario step (triples to remove and to add, correspondences to accept) into edits
-   * on the head of `branch`: what is left to do there, for the branch can have started from a version
-   * into which another curator has brought the same change. */
-  stepEdits(step, branch) {
-    const head = this.head(branch);
-    const there = ([s, p, o]) => this.edge(branch, s, o, p) !== null;
-    const edits = (step.remove ?? []).filter(there).map((triple) => removed(...triple));
-    const known = new Set(this.cg.content(head.snapshot).nodes.map((n) => n.id));
-    for (const [s, p, o] of (step.add ?? []).filter((triple) => !there(triple))) {
-      for (const n of [s, o]) {
-        if (known.has(n)) continue;
-        edits.push({ op: "add_node", id: n });
-        known.add(n);
-      }
-      edits.push({ op: "add_parallel_edge", u: s, v: o, key: p, weight: 1 });
-    }
-    for (const c of step.accept ?? []) edits.push(...this.written(c, c.curator, branch));
-    return edits;
-  }
-
-  /** Commits step `index` of a curator's scenario on their branch (started at main's head). */
+  /** Commits step `index` of a curator's scenario on their branch (started at main's head): what is left to do
+   * there, for the branch can have started from a version into which another curator has brought the same
+   * change. */
   applyStep(curator, index) {
     const step = this.m.scenario[curator][index];
     const starts = !this.branches.has(curator);
     if (starts) this.branch(curator);
     try {
-      return this.commit(curator, this.stepEdits(step, curator), `${curator}: ${step.message}`, {
+      return this.change(curator, step, `${curator}: ${step.message}`, {
         curator,
         scenario: { curator, index },
       });

@@ -2742,6 +2742,18 @@ order.
        merge recorded a version that nobody had made. Rejected: a commit that tidies up after the merge
        (undoing the merge would be refused then, because its triple comes back and the term does not);
        leaving such terms out of the text (it would not have the content of the version).
+     - **What the Studio writes is an update like any other (#625).** Its decisions were edits of nodes and edges,
+       and it did for itself what the engine does for every update: bring the terms of new triples, take those
+       along that have none left, and keep an annotation in an edge or in triples. It missed cases of each. An
+       accepted axiom could have the curator's word in its edge and another annotation in triples, which is
+       not what a reader makes of the text, so the promise of the export view did not hold. Accepting,
+       rejecting, a repair and the steps of the scenario are SPARQL updates now, and all that the page knows
+       is what belongs to a triple: what blank nodes say that are about it alone. A decision takes 6 ms for
+       that; the digest that every commit computes takes 8. A merge puts together what two versions keep, so
+       the page says what its promise covers. Rejected: labels and folding in the page (a label is a hash of
+       the canonical form of all that is said about a blank node); writing and reading the whole text at every
+       commit (it would also change what the decision is not about); a second commit that puts a merge in
+       order (undoing the merge would be refused then).
      - **A name belongs to a version.** The page had one map of labels, from the documents that it starts
        with, so a renamed class kept its old name everywhere, beside the new label in the same row. Every
        name is asked for with its version now. The first version takes a query over all labels, 2.4 ms;

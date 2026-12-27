@@ -341,12 +341,14 @@ const [TB, REGISTRY_TB] = errata("tuberculosis").classes;
 const PREFIXES = `PREFIX attr: <${ATTR}> PREFIX rdf: <${RDF}> PREFIX xsd: <${XSD}> PREFIX owl: <http://www.w3.org/2002/07/owl#>\n`;
 /** What a version says about the triple `<a> <property> <b>`, asked by SPARQL: `[reifier, property, value]`. */
 const statements = (own, version, a, property, b) => own.query("sparql", version, `${PREFIXES}SELECT ?r ?p ?o { ?r rdf:reifies <<( <${a}> <${property}> <${b}> )>> ; ?p ?o } ORDER BY ?r ?p ?o`).rows;
-/** Whether the text that is written for a version has the content of the version. */
-const readsBack = (own, version) => {
-  const back = cg.call("rdf_parse", { data: own.exportText(version, "nquads").data, format: "nquads" });
-  cg.release([back.snapshot]);
-  return back.digest === cg.call("info", { snapshot: own.record(version).snapshot }).digest;
-};
+/** Whether the texts that are written for a version have the content of the version. */
+const readsBack = (own, version, formats = ["nquads"]) =>
+  formats.every((format) => {
+    const back = cg.call("rdf_parse", { data: own.exportText(version, format).data, format });
+    cg.release([back.snapshot]);
+    return back.digest === cg.call("info", { snapshot: own.record(version).snapshot }).digest;
+  });
+const FORMATS = ["turtle", "trig", "ntriples", "nquads"];
 
 check("a value is the same whether an edge holds it or a triple", () => {
   const doubles = ["0.0E0", "-0.0E0", "1.0E0", "9.0E-1", "2.5E-1", "1.0E21", "1.0E-7", "1.2345678901234567E-300", "5.0E-324", "1.7976931348623157E308", "INF", "-INF", "NaN", "0.9", "9.0e-1", "09.0E-1", "+1.0E0", "1E0", "x", ""];
@@ -452,7 +454,73 @@ check("what else is said about a correspondence hides nothing, and goes with it"
   assert.ok(readsBack(own, own.head().version));
 });
 
-check("a term goes with its last triple", () => {
+check("a curator's word takes the place of the former one, and the version is what a reader makes of its text", () => {
+  const own = new Studio(cg, bundle).run();
+  const start = own.head().version;
+  const [axiom, term] = [`<${TB}> <${EQUIVALENT_CLASS}> <${REGISTRY_TB}>`, `<<( <${TB}> <${EQUIVALENT_CLASS}> <${REGISTRY_TB}> )>>`];
+  const about = `?r rdf:reifies ${term}`;
+  /** The annotations of the axiom by the lines of the text: what each reifier says, and whether it is the axiom's
+   * own, a blank node that no other line mentions and that reifies nothing else. */
+  const annotations = (version) => {
+    const lines = own.exportText(version, "ntriples").data.trimEnd().split("\n");
+    const reifies = `<${RDF}reifies> `;
+    const reifiers = lines.filter((line) => line.endsWith(` ${reifies}${term} .`)).map((line) => line.split(" ")[0]);
+    return reifiers.map((r) => {
+      const says = lines.filter((line) => line.startsWith(`${r} `)).map((line) => line.slice(r.length + 1, -2));
+      const mentioned = lines.some((line) => !line.startsWith(`${r} `) && line.includes(`${r} `));
+      return { own: r.startsWith("_:") && !mentioned && says.filter((x) => x.startsWith(reifies)).length === 1, says: says.filter((x) => x !== reifies + term) };
+    });
+  };
+  const same = (one, other, message) => assert.deepEqual(...[one, other].map((list) => sorted(list.map((says) => sorted(says).join("; ")))), message);
+  const isWord = (x) => ["confidence", "matcher", "provenance"].some((name) => x.startsWith(`<${ATTR}${name}> `));
+  const word = [`<${ATTR}confidence> "8.0E-1"^^<${XSD}double>`, `<${ATTR}matcher> "curator"`, `<${ATTR}provenance> "carol"`];
+  /** What the annotations are after somebody has accepted the correspondence. */
+  const accepted = (before) => {
+    const authors = before.filter((x) => x.own && x.says.some(isWord));
+    const rest = (x) => (authors.includes(x) ? x.says.filter((y) => !isWord(y)) : x.says);
+    if (authors.length === 1) return before.map((x) => (authors[0] === x ? [...rest(x), ...word] : x.says));
+    return [...before.filter((x) => !authors.includes(x) || rest(x).length).map(rest), word];
+  };
+  const cases = {
+    "the word of the aligner": "INSERT DATA {}",
+    "a second annotation": `INSERT DATA { ${axiom} {| attr:reviewReason "retained" |} }`,
+    "a note beside the word": `INSERT { ?r attr:note "seen"@en } WHERE { ${about} }`,
+    "an IRI beside the word": `INSERT { ?r attr:provenance <urn:person:dora> } WHERE { ${about} }`,
+    "a second author who says more": `INSERT DATA { ${axiom} {| attr:provenance "dora" ; attr:note "checked"@en |} }`,
+    "a second author who does not": `INSERT DATA { ${axiom} {| attr:provenance "dora" |} }`,
+    "two authors with notes of their own": `INSERT { ?r attr:note "one" . [] rdf:reifies ${term} ; attr:confidence 0.25 ; attr:note "two" } WHERE { ${about} }`,
+    "the same word twice": `INSERT DATA { ${axiom} {| attr:confidence 9.0E-1 ; attr:matcher "synonym" ; attr:provenance "aligner" |} }`,
+    "a note and no word": `DELETE { ?r ?p ?o } INSERT { ?r attr:note "only" } WHERE { ${about} ; ?p ?o FILTER(?p != rdf:reifies) }`,
+    "no annotation": `DELETE { ?r ?p ?o } WHERE { ${about} ; ?p ?o }`,
+    "an annotation without the axiom": `DELETE DATA { ${axiom} }`,
+    "nothing at all": `DELETE { ${axiom} . ?r ?p ?o } WHERE { ${about} ; ?p ?o }`,
+    "reifiers that stand for themselves": `INSERT DATA { ${axiom} ~ <urn:claim> {| attr:provenance "erin" |} . _:both rdf:reifies ${term}, <<( <urn:s> <urn:p> <urn:o> )>> ; attr:provenance "fred" . _:cited rdf:reifies ${term} ; attr:provenance "gil" . <urn:doc> <urn:cites> _:cited }`,
+    "a statement about the annotation": `INSERT { << ?r attr:provenance ?who >> attr:note "by hand" } WHERE { ${about} ; attr:provenance ?who }`,
+  };
+  const row = (version) => own.candidateTable(version).find((r) => r.source === TB && r.kind === "class");
+  for (const [branch, text] of Object.entries(cases)) {
+    own.branch(branch, start);
+    const before = own.update("sparql", branch, PREFIXES + text).version;
+    const { version, triples } = own.accept(row(before), branch, "carol", 0.8);
+    same(annotations(version).map((x) => x.says), accepted(annotations(before)), branch);
+    assert.ok(readsBack(own, version, FORMATS), branch);
+    assert.equal(triples, cg.content(own.record(version).snapshot).parallel.length);
+    assert.deepEqual([row(version).held.provenance.includes("carol"), row(version).held.confidence.map(Number).includes(0.8)], [true, true]);
+    // A rejection takes the axiom's own annotations along, and no others.
+    const rejected = own.reject(row(version), branch).version;
+    same(annotations(rejected).map((x) => x.says), annotations(version).filter((x) => !x.own).map((x) => x.says), branch);
+    assert.deepEqual([row(rejected).held, readsBack(own, rejected)], [null, true], branch);
+  }
+  assert.ok(Object.keys(cases).some((branch) => annotations(own.head(branch).version).length === 3), "some reifiers stay");
+  // The curators' steps are changes like these.
+  own.update("sparql", "main", PREFIXES + cases["a second annotation"]);
+  for (const { index } of own.pendingSteps("alice")) assert.ok(readsBack(own, own.applyStep("alice", index).version, FORMATS));
+  assert.deepEqual(row(own.head("alice").version).held.provenance, ["alice"]);
+  own.applyRepair(own.computeRepair(own.head().version));
+  assert.ok(readsBack(own, own.head().version, FORMATS));
+});
+
+check("a term comes with its first triple and goes with its last one", () => {
   const own = new Studio(cg, bundle).run();
   const [clinic, registry] = [m.ontologies.clinic.namespace, m.ontologies.registry.namespace];
   const { digest } = own.head();
@@ -461,10 +529,19 @@ check("a term goes with its last triple", () => {
   assert.equal(rejected.digest, digest, "as if it had never been there");
   assert.ok(readsBack(own, rejected.version));
   // The ends of the triples that go, one of them its own neighbor, in a step of a scenario.
-  own.commit("main", own.stepEdits({ add: [["urn:a", "urn:p", "urn:a"], ["urn:b", "urn:p", "urn:c"], ["urn:c", "urn:p", "urn:d"]] }, "main"), "add");
-  own.commit("main", own.stepEdits({ remove: [["urn:a", "urn:p", "urn:a"], ["urn:b", "urn:p", "urn:c"]], add: [["urn:b", "urn:q", "urn:d"]] }, "main"), "change");
+  own.change("main", { add: [["urn:a", "urn:p", "urn:a"], ["urn:b", "urn:p", "urn:c"], ["urn:c", "urn:p", "urn:d"]] }, "add");
+  own.change("main", { remove: [["urn:a", "urn:p", "urn:a"], ["urn:b", "urn:p", "urn:c"]], add: [["urn:b", "urn:q", "urn:d"]] }, "change");
   assert.deepEqual(cg.query(own.head().snapshot, "MATCH (n) WHERE id(n) STARTS WITH 'urn:' RETURN id(n) ORDER BY id(n)").rows.flat(), ["urn:b", "urn:c", "urn:d"]);
   assert.ok(readsBack(own, own.head().version));
+  // Whoever accepts a correspondence brings back an entity of which every triple has been deleted.
+  const { source, target } = own.candidates.find((c) => own.inReference(c));
+  const gone = own.update("sparql", "main", [source, target].flatMap((id) => [`DELETE WHERE { <${id}> ?p ?o }`, `DELETE WHERE { ?s ?p <${id}> }`]).join(" ; "));
+  const ends = (version) => cg.query(own.record(version).snapshot, "MATCH (n) WHERE id(n) IN $ids RETURN id(n) ORDER BY id(n)", { ids: [source, target] }).rows.flat();
+  assert.deepEqual(ends(gone.version), []);
+  const back = own.accept(own.candidateTable(gone.version).find((r) => r.source === source && r.target === target), "main", "carol");
+  assert.deepEqual([ends(back.version), readsBack(own, back.version, FORMATS)], [sorted([source, target]), true]);
+  const again = own.reject(own.alignmentOf(back.version).find((r) => r.source === source));
+  assert.deepEqual([ends(again.version), readsBack(own, again.version, FORMATS)], [[], true]);
 });
 
 check("a pair that is equivalent as classes and as properties is two correspondences", () => {
@@ -1106,6 +1183,18 @@ check("exports keep the provenance and read back to the same content", () => {
   assert.equal(closed.kept, head.triples + head.reasoner.inferred);
   assert.match(closed.data, /attr:inferred true/);
   assert.match(studio.reportTurtle(head.version), /sh:conforms false/);
+  // A merge puts together what two versions keep, here an annotation in an edge and two in triples. Its text
+  // says all of that, a reader keeps all three in triples, and so does the next update that concerns them.
+  const own = new Studio(cg, bundle).run();
+  const annotate = (branch, ...notes) => own.update("sparql", branch, `INSERT DATA { <urn:s> <urn:p> <urn:o> ${notes.map((note) => `{| <urn:note> "${note}" |}`).join(" ")} }`).version;
+  annotate("main");
+  own.branch("alice");
+  for (const version of [annotate("main", "one"), annotate("alice", "two", "three")]) assert.ok(readsBack(own, version, FORMATS));
+  const { version } = own.merge("main", "alice").record;
+  const canonical = (fields) => cg.call("rdf_canonicalize", fields).data;
+  for (const format of FORMATS) assert.equal(canonical({ data: own.exportText(version, format).data, format }), canonical({ snapshot: own.record(version).snapshot }), format);
+  assert.equal(readsBack(own, version), false);
+  assert.ok(readsBack(own, annotate("main", "four"), FORMATS));
 });
 
 check("the figures of an export are those of its text in every format", () => {
