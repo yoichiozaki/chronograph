@@ -643,7 +643,8 @@ Versioned knowledge graphs, live queries and exact optimization
 - **Python: mappings that make their values when they are asked for them.** Each value of attributes, query
   parameters, sparse rows of a linear program and the arguments of algorithms is converted before the next
   one is asked for. A mapping that made all of them in one object gave every key the last value, and so
-  a linear program another optimum (#639).
+  a linear program another optimum (#639). Sequences of your own in the attributes of `from_edges` had
+  that defect, too (#677), and for a list that contains itself twice the import never ended.
 - `examples/constellation.py` runs for any number of `--seconds`. From 130 on it ended with
   `StopIteration`, because it no longer had the version it goes back to at the end (#385).
 - The tests of the command-line server pass in UTF-8 mode on a Windows with another code page: they

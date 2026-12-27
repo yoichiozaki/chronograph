@@ -68,6 +68,11 @@ def _repeated(exc: EdgeExistsError) -> DuplicateEdgeError:
     return DuplicateEdgeError(message, exc.edge)
 
 
+def _too_deep() -> InvalidValueError:
+    """What the native conversion raises, too."""
+    return InvalidValueError(f"invalid argument: attribute values may nest at most {_MAX_DEPTH} levels deep")
+
+
 def _plain(value: Any, level: int = 0) -> Any:
     """Converts NumPy scalars and arrays (common in NetworkX graphs built from pandas) to
     built-in values, recursively inside lists, tuples and dicts. ``level`` counts the containers
@@ -84,7 +89,7 @@ def _plain(value: Any, level: int = 0) -> Any:
             return _plain(converted, level)
         return converted
     if isinstance(value, (list, tuple, dict)) and level >= _MAX_DEPTH:
-        raise InvalidValueError(f"invalid argument: attribute values may nest at most {_MAX_DEPTH} levels deep")
+        raise _too_deep()
     if isinstance(value, (list, tuple)):
         return [_plain(item, level + 1) for item in value]
     if isinstance(value, dict):
@@ -102,10 +107,11 @@ def _captured(value: Any, level: int) -> Any:
     ``items()``) and sequences new tuples (read by iteration), as the conversion reads them, so
     that later changes to ``value`` do not affect the copy. What a mapping or sequence makes when it
     is asked for it is copied before the next is asked for. Scalars and tuples of scalars, which
-    cannot change, and the objects that the conversion rejects whatever their contents (other
-    types and values nested deeper than it reads) stay as they are."""
+    cannot change, and objects of the types that the conversion rejects stay as they are. The first
+    value that is nested deeper than it reads raises its ``InvalidValueError``: a list can contain itself
+    many times, and to copy all of that would never end."""
     if level > _MAX_DEPTH + 1:
-        return value
+        raise _too_deep()
     kind = type(value)
     entries: dict[Any, Any] | tuple[Any, ...]
     if kind is dict:
