@@ -318,7 +318,8 @@ def query(
     (``CONSTRUCT``, ``DESCRIBE``). :class:`~chronograph.QuerySyntaxError` (with ``.position``,
     a character index) for malformed or invalid queries, :class:`~chronograph.GraphKindError`
     for a snapshot that is not a directed multigraph, :class:`~chronograph.InvalidValueError`
-    for unsupported features (``SERVICE``) and data that is not RDF.
+    for unsupported features (``SERVICE``) and where a pattern reads a parallel edge that is no
+    triple or attributes that are no annotation, whatever the query returns.
     """
     bindings = [_param(k, v) for k, v in rdf._entries("params", params).items()]
     if isinstance(now, datetime.datetime):
@@ -376,8 +377,8 @@ def update(
     refused (it would fetch a document) unless ``SILENT``. The triples of the workspace stay under
     the RDF mapping: blank nodes get the labels loading the resulting dataset would give, and
     annotations fold into edge attributes where they can. Everything that RDF does not see stays as
-    it is: weights, attributes of nodes, nodes without triples and edges whose key is not a
-    predicate IRI; a blank node with such data, or connected to one that has some, keeps its label.
+    it is: weights, attributes of nodes, nodes without triples and edges that are no triples; a
+    blank node with such data, or connected to one that has some, keeps its label.
     Options and errors as for :func:`query`."""
     if isinstance(now, datetime.datetime):
         now = now.isoformat()

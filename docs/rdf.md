@@ -143,6 +143,38 @@ whose object already nests 64 levels of triple terms (the reifier would need one
 graphs in N-Triples or Turtle.
 Nothing is ever dropped silently.
 
+**Snapshots that hold more.** A workspace can hold other data beside its triples, and only the writers
+above mind all of it. Whatever only reads triples looks at the parallel edges that it asks for, by graph,
+subject, predicate and object: the patterns and paths of [SPARQL](sparql.md) queries and updates, the paths
+and targets of [SHACL](shacl.md) shapes, and, for whole graphs, a shapes graph, a
+[reasoner](ontology.md#reasoning) and `rdf.triples(s, graph)`. `rdf.quads(s)` asks for every graph and
+`rdf.graphs(s)` for the named ones. The same rule holds for all of them:
+
+- An edge that fits and is no triple is an `InvalidValueError`: its key is not a predicate IRI, its subject
+  is a literal, a triple term or no term, its object is no term, or the name of its graph is neither an IRI
+  nor a blank node. It is not counted as a triple, and not left out without a word either.
+- An edge that does not fit does not matter, and nor do weights, attributes of nodes and nodes without
+  triples.
+- The attributes of an edge are the triples of a reifier for SPARQL. If RDF cannot represent them (a list,
+  or attributes of an edge that is no triple), a pattern that fits one of these triples is an error.
+
+```python
+from chronograph import sparql
+
+g = cg.Graph(directed=True, multigraph=True)
+g.add_nodes([EX + "flu", EX + "virus", "note 7"])
+g.add_parallel_edge(EX + "flu", EX + "virus", 5, key=EX + "causedBy")
+g.add_parallel_edge("note 7", EX + "flu", key="mentions")  # an edge of another kind
+mixed = g.commit("triples and more")
+assert len(sparql.query(mixed, f"SELECT * {{ ?s <{EX}causedBy> ?o }}")) == 1
+for read in (rdf.triples, lambda s: sparql.query(s, "SELECT (COUNT(*) AS ?n) { ?s ?p ?o }")):
+    try:
+        read(mixed)
+        raise AssertionError("not reached")
+    except cg.InvalidValueError as error:
+        assert "'mentions'" in str(error) or '"mentions"' in str(error)
+```
+
 **Blank nodes.** Blank node labels are local to a document, so the parser replaces them with
 **stable labels**: blank nodes that share a triple form a component, each component is
 canonicalized with RDFC-1.0, and its nodes are labelled `b` followed by 32 hexadecimal digits of

@@ -189,7 +189,10 @@ hold is empty, and `at` follows what later versions put into it; a string that c
 (a literal, an IRI with a space) and a selection without any graph raise `InvalidValueError`.
 Annotations that the mapping folds into edge attributes are not triples of the data graph.
 Validators read the snapshot's persistent adjacency directly, so no version needs an index of its
-own. Validating a snapshot that is not a directed multigraph raises `GraphKindError`.
+own. Validating a snapshot that is not a directed multigraph raises `GraphKindError`, and a parallel
+edge that the shapes read and that is [no triple](rdf.md#the-mapping) raises `InvalidValueError`: one with
+the predicate of a path or of a target at a node that leads to a result, or any edge from a node with a
+closed shape. `at` fails on the versions on which a new validation fails.
 
 Results are `ValidationResult` named tuples whose terms are node IDs (an IRI, `_:label`, or a
 literal in canonical N-Triples, see [terms](rdf.md#terms-and-values)):

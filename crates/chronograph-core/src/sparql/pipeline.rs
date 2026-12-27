@@ -1,7 +1,8 @@
 //! Evaluation on demand. A [`Cursor`] gives the solutions of an operator one after the other, as
 //! many as it is asked for, and computes no others, so whoever stops asking (`LIMIT`, `ASK`,
 //! `EXISTS`) stops everything below. Only grouping and sorting need all solutions of their operand
-//! first, `MINUS` those of its right side, and a path between two variables all nodes of the graph.
+//! first, `MINUS` those of its right side, and a path between two variables the nodes that it can start
+//! from.
 //!
 //! An operator asks its operand for as many solutions as it still has to give, if one solution there
 //! makes one here at most: a filter that is to give ten needs ten or more. A step of a group asks for
@@ -26,6 +27,7 @@ use super::algebra::{Atom, CExpr, Op, PTerm, Slot, Step, stateful};
 use super::eval::{Bound, Eval, Row};
 use super::paths::Walk;
 use super::store::{GraphSel, Index, Scan, Tid, UNBOUND};
+use crate::rdf::mapping::graph_name;
 
 /// The solutions of an operator, one after the other.
 pub(crate) struct Cursor<'q> {
@@ -322,7 +324,7 @@ impl<'q> Graphs<'q> {
         let end = out.len().saturating_add(want);
         while out.len() < end {
             let Some(current) = &mut self.current else {
-                let Some(name) = self.next_graph(ev) else {
+                let Some(name) = self.next_graph(ev)? else {
                     break;
                 };
                 self.current = Some(InGraph {
@@ -358,19 +360,23 @@ impl<'q> Graphs<'q> {
         Ok(())
     }
 
-    /// The name of the next graph of the dataset.
-    fn next_graph(&mut self, ev: &Eval<'_>) -> Option<Arc<str>> {
+    /// The name of the next graph of the dataset. An error if it can be none.
+    fn next_graph(&mut self, ev: &Eval<'_>) -> Result<Option<Arc<str>>> {
         let graphs = &self.index.graphs;
         let named = ev.dataset.named.as_ref();
         loop {
             self.done += 1;
-            let name = match &self.only {
-                None => graphs.get(self.done - 1)?,
-                Some(only) if self.done == 1 => &graphs[graphs.binary_search(only).ok()?],
-                Some(_) => return None,
+            let next = match &self.only {
+                None => Some(self.done - 1),
+                Some(only) if self.done == 1 => graphs.binary_search(only).ok(),
+                Some(_) => None,
+            };
+            let Some(name) = next.and_then(|i| graphs.get(i)) else {
+                return Ok(None);
             };
             if named.is_none_or(|named| named.contains(name)) {
-                return Some(name.clone());
+                graph_name(name)?;
+                return Ok(Some(name.clone()));
             }
         }
     }
@@ -1018,6 +1024,9 @@ mod tests {
             ("ASK { :n0 :next+ :n5 }", 1, 5),
             ("SELECT * { :n7 (:next|^:next)* ?x } LIMIT 4", 4, 4),
             ("SELECT * { :hub !:next ?x } LIMIT 4", 0, 0),
+            // Between two variables they read which nodes have a first step, here a class or a link.
+            ("ASK { ?x a+ ?y }", 1, N + 1),
+            ("ASK { ?x (a?/:next)+ ?y }", 1, 2 * N + 3),
             // One quad for every solution of the pattern, and one for each `EXISTS`.
             (
                 "SELECT * { ?a a :C FILTER EXISTS { ?a :next+ ?x } }",

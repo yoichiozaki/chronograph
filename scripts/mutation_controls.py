@@ -1332,8 +1332,8 @@ MUTATIONS = [
     Mutation(
         "SHACL ignores new objects of sh:targetObjectsOf predicates",
         SHACL_API,
-        "if t.objects_of.contains(&ch.p) {",
-        "if false && t.objects_of.contains(&ch.p) {",
+        "let object = t.objects_of.contains(&ch.p);",
+        "let object = false && t.objects_of.contains(&ch.p);",
         "shacl_target_objects_of_follow_their_predicate",
     ),
     Mutation(
@@ -1511,6 +1511,38 @@ MUTATIONS = [
         target="lib",
     ),
     Mutation(
+        "a SPARQL pattern takes an edge whose ends are no terms for a triple",
+        SPARQL_STORE,
+        "        if fits {\n            return Ok(());",
+        "        if true || fits {\n            return Ok(());",
+        "a_pattern_is_an_error_if_something_fits_that_is_no_triple",
+        target="sparql",
+    ),
+    Mutation(
+        "a SPARQL pattern leaves out attributes that are no annotation",
+        SPARQL_STORE,
+        "            let label = a.label.as_ref().map_err(Clone::clone)?;",
+        "            let Ok(label) = a.label.as_ref() else {\n                continue;\n            };",
+        "a_pattern_is_an_error_if_something_fits_that_is_no_triple",
+        target="sparql",
+    ),
+    Mutation(
+        "an updated SHACL validator accepts an edge that is no triple, on which a new one fails",
+        SHACL_API,
+        "        if let Err(e) = new.data.check() {",
+        "        if let (true, Err(e)) = (false, new.data.check()) {",
+        "validations_and_reasoners_fail_on_the_versions_on_which_new_ones_fail",
+        target="shacl",
+    ),
+    Mutation(
+        "a moved reasoner accepts an edge that is no triple, on which a new one fails",
+        ONTOLOGY_REASONER,
+        "        check_graphs(target, &self.shared.graphs, Some(self.snapshot()))?;\n",
+        "",
+        "validations_and_reasoners_fail_on_the_versions_on_which_new_ones_fail",
+        target="shacl",
+    ),
+    Mutation(
         "a validator of entailments ignores the triples that are not entailed any more",
         SHACL_API,
         "        .changed_triples(new)?\n        .into_iter()\n",
@@ -1601,11 +1633,8 @@ MUTATIONS = [
     Mutation(
         "a reasoner moved to another version keeps the entailments of its source",
         ONTOLOGY_REASONER,
-        "            index: self.index.at(target)?,",
-        "            index: {\n"
-        "                self.index.at(target)?;\n"
-        "                self.index.clone()\n"
-        "            },",
+        "        let index = self.index.at(target)?;",
+        "        self.index.at(target)?;\n        let index = self.index.clone();",
         "ontology::tests::incremental_reasoning_equals_fresh_reasoning_on_random_histories",
         target="lib",
     ),

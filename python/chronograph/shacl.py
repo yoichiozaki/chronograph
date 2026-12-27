@@ -341,8 +341,8 @@ def validator(
 
     :class:`~chronograph.GraphKindError` unless ``data`` is a directed multigraph,
     :class:`~chronograph.InvalidValueError` for an unknown policy, a ``graph`` that is neither an
-    IRI nor a blank node, no graph at all, a ``graph`` with a reasoner, or an ill-formed shapes
-    graph."""
+    IRI nor a blank node, no graph at all, a ``graph`` with a reasoner, an ill-formed shapes
+    graph, or a parallel edge that the shapes read and that is no triple."""
     if not isinstance(shapes, Shapes):
         shapes = Shapes(shapes)
     if isinstance(data, Reasoner):

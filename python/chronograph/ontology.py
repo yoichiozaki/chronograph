@@ -374,8 +374,8 @@ def reasoner(
 
     :class:`~chronograph.GraphKindError` unless the snapshot is a directed multigraph,
     :class:`~chronograph.InvalidValueError` for an unknown profile or policy, a ``graph`` that is
-    neither an IRI nor a blank node, or no graph at all,
-    :class:`~chronograph.LimitExceededError` past the limits."""
+    neither an IRI nor a blank node, no graph at all, or a parallel edge in its graphs that is no
+    triple, :class:`~chronograph.LimitExceededError` past the limits."""
     graphs = _graph_names(graph)
     return Reasoner(_ontology_reasoner(snapshot, profile, policy, max_facts, max_work, graphs))
 

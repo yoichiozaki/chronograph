@@ -1974,3 +1974,29 @@ Short record of reversible decisions and their tradeoffs. Newest last.
       a single pattern, but not a join or a filter, where nobody knows how many inputs one answer takes);
       blocks of a fixed size (they read more than the answer needs, and an `EXISTS` runs once for each
       solution); keeping the best `n` for `ORDER BY ... LIMIT n` (everything is read all the same).
+103. **What SPARQL does with data that is not RDF (0.5, #468, #476, #478).** A second review found places
+    where the engine did not keep its own rules.
+    - **Whoever reads triples minds what fits, and nothing else (#476, #478).** A workspace can hold edges
+      that are no triples. `SELECT ?s` failed at one, while `ASK`, `COUNT(*)` and `SELECT ?o` took it for a
+      triple. Attributes that are no annotation made patterns fail that had nothing to do with them, also
+      in other graphs. Now everybody asks for edges by graph, subject, predicate and object. An edge that
+      fits and is no triple is an error for every form of query and update, whatever it returns, and for
+      SHACL, the reasoner and `rdf.triples`. An edge that does not fit is not looked at. Attributes are the
+      triples of a reifier here, whether they can be one or not, so a pattern that asks for their
+      properties is told that they are none. The one exception is an answer that is there before: an `ASK`
+      does not go on to look for errors.
+    - **Rejected:** leaving such edges out without a word (a predicate with a typing error would make
+      answers incomplete, and nobody would know), and checking the whole snapshot first (nobody could ask
+      a workspace that holds other data beside its triples, and a `LIMIT 1` would cost a pass over all
+      edges of every version).
+    - **A path starts where its first step fits.** `?a :p+ ?b` went through all nodes of the graph, and so
+      through all of its edges. It reads those of `:p` first. Only `:p*` and `:p?` need every node, for the
+      paths of length zero.
+    - **Following a version fails where a new index does.** A validator or a reasoner that moves to a
+      version with such an edge reads the same edges as a new one, or it is made anew.
+    - **`RdfView` shows edges as they are.** It is the tool of the others, and of whoever wants to see such
+      an edge; `RdfQuad::check` says what is wrong with it.
+    - **Copies are counted by the blank nodes that are there (#468).** The copies of a structure have
+      numbers, and an update must know which are taken. It asked for the first blank node of each copy. That
+      one can be a reifier, which is folded into attributes and no node, so the update left a gap, and the
+      labels were not those of loading the result. Any blank node of a copy tells now.

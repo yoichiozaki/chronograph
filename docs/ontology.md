@@ -210,7 +210,8 @@ assert [message for _, message in fixed.history()] == [
 max_facts=10_000_000, max_work=1_000_000_000)` returns an immutable, thread-safe `Reasoner` over
 the default graph of a snapshot that holds RDF (a directed multigraph, as
 [`rdf.parse`](rdf.md#the-mapping) makes it), or over the graphs that `graph`
-[selects](#named-graphs). `profile` is `"rdfs"` or `"owl-rl"`; `policy`, `max_facts` and
+[selects](#named-graphs). A parallel edge in them that is [no triple](rdf.md#the-mapping) raises
+`InvalidValueError`. `profile` is `"rdfs"` or `"owl-rl"`; `policy`, `max_facts` and
 `max_work` are those of [`cg.datalog`](datalog.md). The rule sets are Datalog programs over the
 triples of these graphs, and the reasoner is a [Datalog](datalog.md) index:
 

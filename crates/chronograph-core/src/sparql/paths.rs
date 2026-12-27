@@ -31,7 +31,7 @@ impl<'q> Walk<'q> {
         let (from, forward, starts) = match (start, end) {
             (Some(x), _) => (Some(x), true, Vec::new()),
             (None, Some(y)) => (Some(y), false, Vec::new()),
-            (None, None) => (None, true, ev.store.graph_nodes(&ev.graph)?),
+            (None, None) => (None, true, ev.starts(path)?),
         };
         // A path from a term or to one matches the term to itself, whether it is in the graph or
         // not; a path between two variables does so for the nodes of the graph (section 18.4),
@@ -60,7 +60,7 @@ impl<'q> Walk<'q> {
     }
 }
 
-/// A path from one node, or from every node of the graph.
+/// A path from one node, or from every node of the graph that has one.
 pub(super) struct Nodes<'q> {
     path: &'q PathOp,
     /// Whether the node is the start of the path or its end.
@@ -233,7 +233,57 @@ impl Links<'_> {
     }
 }
 
+/// Finds the triples that can be the first step of a path: their predicates (`None` for any), each with
+/// whether the step goes from the subject to the object. Says whether every path has a step.
+fn first_steps(path: &PathOp, forward: bool, out: &mut Vec<(Option<Tid>, bool)>) -> bool {
+    match path {
+        PathOp::Link(p) => {
+            out.push((Some(*p), forward));
+            true
+        }
+        PathOp::Inverse(p) => first_steps(p, !forward, out),
+        // Items without a step can come before the one that has the first.
+        PathOp::Seq(items) if forward => items.iter().any(|p| first_steps(p, forward, out)),
+        PathOp::Seq(items) => items.iter().rev().any(|p| first_steps(p, forward, out)),
+        PathOp::Alt(items) => {
+            let mut always = true;
+            for p in items {
+                always &= first_steps(p, forward, out);
+            }
+            always
+        }
+        PathOp::OneOrMore(p) => first_steps(p, forward, out),
+        PathOp::ZeroOrMore(p) | PathOp::ZeroOrOne(p) => {
+            first_steps(p, forward, out);
+            false
+        }
+        PathOp::Negated(..) => {
+            out.extend([(None, forward), (None, !forward)]);
+            true
+        }
+    }
+}
+
 impl Eval<'_> {
+    /// The nodes of the active graph from which there can be a path, in node ID order. Only the triples
+    /// that can be a first step tell, unless a path of length zero leads from every node to itself.
+    fn starts(&mut self, path: &PathOp) -> Result<Vec<Tid>> {
+        let mut steps = Vec::new();
+        if !first_steps(path, true, &mut steps) {
+            steps = vec![(None, true), (None, false)];
+        }
+        steps.sort_unstable();
+        steps.dedup();
+        let mut found = HashSet::new();
+        for of_p in steps.chunk_by(|a, b| a.0 == b.0) {
+            let mut scan = self.store.scan([None, of_p[0].0, None], &self.graph);
+            while let Some([s, _, o]) = scan.next(self.store)? {
+                found.extend(of_p.iter().map(|&(_, forward)| if forward { s } else { o }));
+            }
+        }
+        Ok(self.store.in_id_order(found))
+    }
+
     /// Whether `t` is a subject or an object of the active graph.
     fn in_graph(&mut self, t: Tid) -> Result<bool> {
         Ok(self.store.in_graph(t, &self.graph)?)

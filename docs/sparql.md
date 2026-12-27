@@ -92,15 +92,20 @@ the query takes precedence). `max_solutions` bounds the solutions any step of th
 may produce: `LimitExceededError` beyond it, instead of a runaway join that exhausts the memory. A
 step that [stops early](#stopping-early) does not produce the others.
 
-Errors: `QuerySyntaxError` with `.position` (a character index into `text`) for malformed
-queries and for invalid ones: a grouped query whose `SELECT` or `HAVING` names a variable that is
-neither grouped nor aggregated (`HAVING` does not see the names `SELECT` assigns), `AS ?x` where
-`?x` is already in scope, a variable listed twice in `VALUES`, a blank node label used in two
-basic graph patterns, ...; `GraphKindError` for a snapshot that is not a directed multigraph;
-`InvalidValueError` for unsupported features (below), whatever the data is, and where a pattern reads
-data that is not RDF: an edge whose key is not a predicate IRI, a node ID that is not a term, an
-attribute that no literal can stand for. Weights, attributes of nodes and nodes without triples are not RDF either, but no
-pattern can ask for them: a query does not see them, and `rdf.serialize` refuses such a snapshot.
+Errors: `QuerySyntaxError` with `.position` (a character index into `text`) for malformed queries and for
+invalid ones: a grouped query whose `SELECT` or `HAVING` names a variable that is neither grouped nor
+aggregated (`HAVING` does not see the names `SELECT` assigns), `AS ?x` where `?x` is already in scope, a
+variable listed twice in `VALUES`, a blank node label used in two basic graph patterns, ...;
+`GraphKindError` for a snapshot that is not a directed multigraph; `InvalidValueError` for unsupported
+features (below), whatever the data is, and where a pattern reads [data that is not
+RDF](rdf.md#the-mapping): an edge that fits the pattern, but whose key is not a predicate IRI, whose subject
+is a literal or whose ends are no terms, or an attribute that no literal can stand for. It does not depend
+on what the query returns: `ASK`, `COUNT(*)`, `SELECT` of the other end and the `WHERE` of an update fail
+like `SELECT *`, unless they [stop](#stopping-early) before they come to such an edge. Edges that do not fit
+do not matter. (`?a :next* ?b` asks for every edge of the graph, because every node has a path of length
+zero to itself, and `?a :next+ ?b` for those of `:next`.) Weights, attributes of nodes and nodes without
+triples are not RDF either, but no pattern can ask for them: a query does not see them, and `rdf.serialize`
+refuses such a snapshot.
 
 No text can exhaust the stack. Groups, subqueries, brackets in expressions and paths, argument
 lists, collections, blank node property lists, reified triples and annotations nest at most 128
@@ -353,8 +358,9 @@ node create a new one for each solution, with a label that nothing in the worksp
 inside a triple term or as the name of a graph.
 
 An update changes what it says and nothing else. A workspace can hold more than RDF sees, and all of
-that stays as it is: weights, attributes of nodes, nodes without triples, and edges whose key is not
-a predicate IRI. In particular:
+that stays as it is: weights, attributes of nodes, nodes without triples, and edges that are no triples.
+(`CLEAR`, `DROP`, `COPY`, `MOVE` and `ADD` read all edges of a graph, so such an edge in it is an error, as
+for the pattern `?s ?p ?o`.) In particular:
 
 - a triple keeps its weight as long as no update deletes it; a new triple is a parallel edge of
   weight 1;
@@ -496,11 +502,11 @@ assert len(sparql.query(chain, first + " LIMIT 5", max_solutions=5)) == 5  # no 
 assert sparql.query(chain, first + " LIMIT 5").rows == sparql.query(chain, first).rows[:5]
 ```
 
-Some answers need everything first: `ORDER BY`, `GROUP BY` and aggregates, the right side of a `MINUS`, a
-path between two variables (it starts from every node of the graph), and a predicate in a merge of several
-`FROM` graphs (its triples are sorted). A query with `RAND`, `UUID`, `STRUUID` or `BNODE` is evaluated
-completely as well, because their values depend on the order of the calls, except for subqueries without
-them.
+Some answers need everything first: `ORDER BY`, `GROUP BY` and aggregates, the right side of a `MINUS`,
+where a path between two variables can start (`?a :next+ ?b` at every subject of `:next`, and `?a :next* ?b`
+at every node of the graph), and a predicate in a merge of several `FROM` graphs (its triples are sorted). A
+query with `RAND`, `UUID`, `STRUUID` or `BNODE` is evaluated completely as well, because their values depend
+on the order of the calls, except for subqueries without them.
 
 ### Measurements
 

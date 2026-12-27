@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use chronograph_core::datalog::DatalogOptions;
 use chronograph_core::ontology::{Profile, Reasoner};
-use chronograph_core::rdf::{self, Dataset, Format, Graphs, ParseOptions, Quad};
+use chronograph_core::rdf::{self, Dataset, Format, Graphs, ParseOptions, Quad, RdfView};
 use chronograph_core::shacl::{Path, Shapes, ValidationResult, Validator};
 use chronograph_core::{Error, Graph, Snapshot, UpdateMode, UpdatePolicy, Value};
 
@@ -1693,4 +1693,179 @@ fn shapes_compile_from_snapshots_and_datasets_alike() {
         .map(|s| std::sync::Arc::from(ex(s)))
         .to_vec()
     );
+}
+
+/// What a validation reads, one shape for each way to read.
+const READERS: &str = "
+ex:Subjects sh:targetSubjectsOf ex:p ; sh:property [ sh:path ex:q ; sh:maxCount 1 ] .
+ex:Path sh:targetNode ex:a ; sh:property [ sh:path ( ex:r [ sh:inversePath ex:s ] ) ; sh:maxCount 1 ] .
+ex:Class sh:targetClass ex:T ; sh:nodeKind sh:IRI .
+ex:Closed sh:targetNode ex:c ; sh:closed true ; sh:ignoredProperties ( ex:p ex:q ex:r ex:s rdf:type ) .
+";
+
+/// Makes the parallel edge if it is not there, or removes it.
+fn toggle(g: &mut Graph, [s, o, key]: [&str; 3]) {
+    if g.remove_parallel_edge(s, o, key).is_ok() {
+        return;
+    }
+    for id in [s, o] {
+        if !g.has_node(id) {
+            g.add_node(id).unwrap();
+        }
+    }
+    let none = Vec::<(&str, Value)>::new();
+    g.add_parallel_edge(s, o, Some(key), 1, none).unwrap();
+}
+
+#[test]
+fn a_validation_fails_where_it_reads_an_edge_that_is_no_triple() {
+    let shapes = shapes(READERS);
+    let [a, b, c, class] = ["a", "b", "c", "T"].map(ex);
+    let [p, q, r, s] = ["p", "q", "r", "s"].map(ex);
+    let kind = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
+    let under = "http://www.w3.org/2000/01/rdf-schema#subClassOf";
+    let (bad, one) = ("bad id", "\"1\"");
+    let other_graph = format!("{p} {EX}g");
+    // An edge that is no triple, and whether the validation of the default graph reads it.
+    let cases: [([&str; 3], bool); 18] = [
+        ([bad, &b, &p], true),
+        ([one, &b, &p], true),
+        ([&b, bad, &p], true),
+        ([bad, &b, &other_graph], false),
+        ([bad, &class, kind], true),
+        ([one, &class, kind], true),
+        ([bad, &class, under], true),
+        ([&b, bad, kind], false),
+        // Of the node `ex:a`, and of no other one.
+        ([&a, bad, &r], true),
+        ([&b, bad, &r], false),
+        ([bad, &a, &r], false),
+        ([&a, bad, &q], false),
+        // Of `ex:b`, to which `ex:a ex:r ex:b` leads, backwards.
+        ([bad, &b, &s], true),
+        ([&b, bad, &s], false),
+        // Every edge from `ex:c`.
+        ([&c, &b, "knows"], true),
+        ([&c, bad, &s], true),
+        ([&b, &c, "knows"], false),
+        ([&a, &b, "knows"], false),
+    ];
+    let mut g = Graph::new_multi(true);
+    toggle(&mut g, [&a, &b, &r]);
+    let start = g.commit("triples");
+    let build = |s: &Snapshot| Validator::build_with(s, &shapes, UpdatePolicy::Dynamic, None);
+    let v = build(&start).unwrap();
+    for (edge, read) in cases {
+        let mut g = start.branch();
+        toggle(&mut g, edge);
+        let with = g.commit("no triple");
+        assert_eq!(build(&with).is_err(), read, "{edge:?}");
+        assert_eq!(v.at(&with).is_err(), read, "{edge:?}");
+    }
+    // A path is followed back from a change to its focus nodes, and nobody asks whose edges it meets.
+    let mut g = start.branch();
+    toggle(&mut g, [bad, &b, &r]);
+    let unread = build(&g.commit("no focus node")).unwrap();
+    toggle(&mut g, [&c, &b, &s]);
+    let next = unread.at(&g.commit("a change after it")).unwrap();
+    assert_eq!(next.stats().mode, UpdateMode::Incremental);
+    check_equal_to_fresh(&next, "after an edge that nobody reads");
+}
+
+/// Follows versions with random edges, some of them no triples, with a validator and a reasoner. Counts
+/// the versions on which each of them succeeds and fails.
+fn follow_versions(mut seed: u64, steps: usize) -> [[usize; 2]; 2] {
+    let shapes = shapes(READERS);
+    let mut below = |n: usize| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        (seed >> 33) as usize % n
+    };
+    let nodes = ["a", "b", "c", "T"].map(ex);
+    let predicates = [
+        ex("p"),
+        ex("q"),
+        ex("r"),
+        ex("s"),
+        "http://www.w3.org/1999/02/22-rdf-syntax-ns#type".into(),
+        "http://www.w3.org/2000/01/rdf-schema#subClassOf".into(),
+    ];
+    let mut g = Graph::new_multi(true);
+    let start = g.commit("empty");
+    let options = DatalogOptions::new().with_policy(UpdatePolicy::Dynamic);
+    let (mut v, mut r) = (
+        Validator::build_with(&start, &shapes, UpdatePolicy::Dynamic, None).unwrap(),
+        Reasoner::build_with(&start, Profile::Rdfs, options).unwrap(),
+    );
+    let mut no_triples: Vec<[String; 3]> = Vec::new();
+    let mut counts = [[0; 2]; 2];
+    for step in 0..steps {
+        let mut edge = [
+            nodes[below(4)].clone(),
+            nodes[below(4)].clone(),
+            predicates[below(6)].clone(),
+        ];
+        if below(12) == 0 {
+            let i = below(3);
+            edge[i] = ["bad id", "\"1", "knows"][i].into();
+            if below(3) == 0 {
+                edge[0] = "\"1\"".into();
+            }
+            no_triples.push(edge.clone());
+        }
+        toggle(&mut g, edge.each_ref().map(|s| &**s));
+        if below(6) == 0 {
+            // They go again.
+            for edge in no_triples.drain(..) {
+                // (One that was drawn twice is gone already.)
+                let _ = g.remove_parallel_edge(&edge[0], &edge[1], &edge[2]);
+            }
+        }
+        let now = g.commit("step");
+        let fresh = Validator::build_with(&now, &shapes, UpdatePolicy::Dynamic, None);
+        match (v.at(&now), fresh) {
+            (Ok(next), Ok(_)) => {
+                check_equal_to_fresh(&next, &format!("step {step}"));
+                next.report().to_dataset().unwrap();
+                v = next;
+                counts[0][0] += 1;
+            }
+            (Err(a), Err(b)) => {
+                assert_eq!(a, b, "step {step}");
+                counts[0][1] += 1;
+            }
+            (a, b) => panic!("step {step}: {a:?}, but a new one: {b:?}"),
+        }
+        let fresh = Reasoner::build_with(&now, Profile::Rdfs, options);
+        // It reads every edge of its graph.
+        let quads = RdfView::new(&now).unwrap().quads();
+        assert_eq!(
+            fresh.is_ok(),
+            quads.iter().all(|q| q.check().is_ok()),
+            "step {step}"
+        );
+        match (r.at(&now), fresh) {
+            (Ok(next), Ok(fresh)) => {
+                assert_eq!(next.triples(), fresh.triples(), "step {step}");
+                r = next;
+                counts[1][0] += 1;
+            }
+            (Err(a), Err(b)) => {
+                assert_eq!(a, b, "step {step}");
+                counts[1][1] += 1;
+            }
+            (a, b) => panic!("step {step}: {a:?}, but a new one: {b:?}"),
+        }
+    }
+    counts
+}
+
+#[test]
+fn validations_and_reasoners_fail_on_the_versions_on_which_new_ones_fail() {
+    let mut sum = [0; 4];
+    for seed in 0..4 {
+        let counts = follow_versions(seed, 150);
+        let all = counts.iter().flatten();
+        sum.iter_mut().zip(all).for_each(|(sum, n)| *sum += n);
+    }
+    assert!(sum.iter().all(|&n| n > 30), "{sum:?}");
 }

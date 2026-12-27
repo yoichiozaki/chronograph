@@ -100,6 +100,7 @@ __all__ = [
     "_rdf_double",
     "_rdf_expand",
     "_rdf_from_terms",
+    "_rdf_graphs",
     "_rdf_iri",
     "_rdf_literal",
     "_rdf_load_into",
@@ -1348,7 +1349,10 @@ def _rdf_canonicalize(
     hash: str = "sha256",
     work_limit: int | None = None,
 ) -> str: ...
-def _rdf_quads(snapshot: Snapshot) -> list[tuple[str, str, str, str | None]]: ...
+def _rdf_graphs(snapshot: Snapshot) -> list[str]: ...
+def _rdf_quads(
+    snapshot: Snapshot, graphs: list[str | None] | None = None
+) -> list[tuple[str, str, str, str | None]]: ...
 def _rdf_from_terms(
     quads: Iterable[tuple[object, ...]],
     classes: tuple[type[str], type[str], type[str]],
