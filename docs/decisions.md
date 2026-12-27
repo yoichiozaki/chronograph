@@ -2524,6 +2524,11 @@ order.
       would help. A spread of zero that two or more events show is still ± 0. Rejected: pooling strata with
       single events (an upper bound at best, and the reader would have to know which); an error of the other
       strata alone (too small, and it would not say so).
+    - **The version that somebody has chosen stays until he chooses another (#574).** To show a line went by
+      the clock, and the clock stands for the last version of its microsecond. So a click on the line that
+      was on display already, or dropping the branch beside it, moved on from version 18,239 to 18,240.
+      Showing a line again does nothing now. Another line keeps the version, too, if both have it, for it is
+      the same one there; only if not, the clock decides. A new branch still begins with its own version.
 110. **Indexes go by IDs and sizes, and limits are exact (second 0.5 review of the core engine, #532,
     #534, #538–#540).** The corrections of the first review had stopped short: two of the indexes worked
     in the order of the IDs, sums were exact if no cost had a fraction, and the sizes of products left

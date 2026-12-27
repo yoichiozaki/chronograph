@@ -177,7 +177,9 @@ assert cg.sssp(storm.commit(), "Tokyo").distance_to("London") == 2_420 + 4 * 6_6
   worker writes down in 11 bytes what made each of them: when, which link, and its latency since then.
   To open version *n*, it asks for the moment of that version and goes back from there with
   [`parent`](wasm.md#operations), one change at a time, until it is at *n*. What the page says about the
-  version is its [`diff`](wasm.md#operations) from its parent. A branch starts from a version, too: if
+  version is its [`diff`](wasm.md#operations) from its parent. A version that somebody has chosen stays on
+  display until another one is chosen, also when the branch beside it goes, and on the other line if that
+  one has it as well. A branch starts from a version, too: if
   others follow in its microsecond, the branch makes their changes next. It begins when that version was
   made, not at the moment that the clock shows, so it is the same however one got there, and its own
   versions are numbered on from there. How many can be opened, and which numbers, is said of the line on

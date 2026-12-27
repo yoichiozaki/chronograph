@@ -505,6 +505,87 @@ await check("a branch goes on from any single version, with the changes that fol
   assert.deepEqual(cg.call("handles"), { snapshots: 0, indexes: 0 });
 });
 
+await check("a version that was chosen stays until another one is, whatever happens to the lines", () => {
+  const network = start({ window: 40 * SECOND });
+  run(network, 11);
+  const { main } = network;
+  /** What the page shows, and where the next step leads. */
+  const shown = () => {
+    const out = [network.shown, network.version, network.clock, network.live, network.change(), network.routes()];
+    network.step(1);
+    out.push(network.version);
+    network.step(-1);
+    return JSON.stringify(out);
+  };
+  // The versions 18,238 to 18,240 share a microsecond, so the clock alone stands for the last one.
+  network.open(18_239);
+  const chosen = shown();
+  assert.equal(JSON.parse(chosen)[1], 18_239);
+  network.lose([{ after: 0, satellite: 4000 }]);
+  assert.deepEqual([network.shown, network.version, network.branch.common], [1, 18_239, 18_239]);
+  run(network, 0.5);
+  // Back to that version of the network as it is, which is selected already.
+  network.show(0);
+  network.open(18_239);
+  assert.equal(shown(), chosen);
+  network.show(0);
+  assert.equal(shown(), chosen, "after a click on the line on display");
+  // Both lines have it, so it stays when they change. The loss is the branch's alone: there the clock decides.
+  network.show(1);
+  assert.deepEqual([network.shown, network.version, network.clock], [1, 18_239, main.timeOf(18_239)]);
+  network.show(0);
+  assert.equal(shown(), chosen, "after a look at the branch");
+  network.show(1);
+  network.open(18_241);
+  assert.equal(network.change().kind, FAILS);
+  network.show(0);
+  assert.deepEqual([network.version, network.clock], [18_240, main.timeOf(18_239) + 1]);
+  // A line that does not exist changes nothing. Without the branch the version is the same, whichever line was on
+  // display; and a moment that the network has not reached yet is its newest one.
+  network.show(2);
+  network.open(18_239);
+  network.discard();
+  assert.equal(shown(), chosen, "without the branch");
+  network.lose([{ after: 0, satellite: 4000 }]);
+  run(network, 0.5);
+  network.open(18_239);
+  network.discard();
+  assert.equal(shown(), chosen, "without the branch that was on display");
+  network.discard();
+  assert.equal(shown(), chosen, "without a branch to drop");
+  // While nobody has chosen a version, the clock goes on being what counts, on both lines.
+  network.seek(main.timeOf(18_239));
+  network.lose([{ after: 0, satellite: 4000 }]);
+  run(network, 0.5);
+  const { clock } = network;
+  network.show(0);
+  assert.deepEqual([network.clock, network.version], [clock, main.versionAt(clock)]);
+  // Whoever asks for the number that the clock has led to has chosen it, too: the branch, in which a satellite is
+  // lost a microsecond after that version was made, keeps it.
+  network.show(0);
+  network.open(18_240);
+  network.lose([{ after: 0, satellite: 4000 }]);
+  run(network, 0.5);
+  network.show(0);
+  const later = main.timeOf(18_240) + 1;
+  assert.ok(main.timeOf(18_241) > later);
+  for (const [ask, version] of [[false, 18_241], [true, 18_240]]) {
+    network.show(0);
+    network.seek(later);
+    if (ask) assert.ok(network.open(18_240));
+    assert.deepEqual([network.version, network.clock], [18_240, later]);
+    network.show(1);
+    assert.equal(network.version, version, ask ? "asked for" : "by the clock");
+  }
+  // A new branch from a branch replaces it, although the same line stays on display.
+  network.show(1);
+  network.open(18_100);
+  network.lose([{ after: 0, satellite: 4001 }]);
+  assert.deepEqual([network.shown, network.version, network.live, network.branch.common], [1, 18_100, true, 18_100]);
+  network.close();
+  assert.deepEqual(cg.call("handles"), { snapshots: 0, indexes: 0 });
+});
+
 await check("the count and the numbers are those of the line on display", () => {
   const network = start({ window: 2 * SECOND });
   const counts = () => {
