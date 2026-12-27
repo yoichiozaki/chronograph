@@ -617,6 +617,8 @@ Versioned knowledge graphs, live queries and exact optimization
 - **Python: an instance of a subclass of `int`** is the number it stores. Weights and the values of an
   A* heuristic were read through methods that a subclass can override. `max_iterations` of `pagerank`
   and `label_propagation` takes NumPy's integers, as the other parameters do (#502).
+- **Python: NumPy's integers** are bounds of the temporal functions and estimates of an A* heuristic,
+  too (#588).
 - **Python: exceptions of your own mappings.** What `items()` of a mapping of node labels or weights
   raises comes through, where the functions of the algorithm library said that the argument is no
   mapping. A `center` with another number of items than two is a `TypeError`, as documented (#523).

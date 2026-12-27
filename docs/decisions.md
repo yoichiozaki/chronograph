@@ -2364,6 +2364,12 @@ order.
      - **Records copy, but do not pickle.** `DatalogChanges`, `CommitInfo` and `GcReport` never change, so a
        copy is the object itself. Pickles would need a second way to make them, from parts that nothing
        has checked, and the lists and dicts that they return pickle already.
+     - **What a call says about itself is read like a parameter (#588).** The key of a sparse row, a bound in
+       time and the estimate of a heuristic took `int` objects only, while the position of the same variable
+       in `set_cost` could be NumPy's. They choose something, as a size or a seed does. A weight, an
+       attribute or a fact becomes a part of a graph, where 1 and 1.0 differ, so that its type has to be
+       plain. Rejected: taking NumPy's integers there as well (its floats and booleans would follow, and
+       `from_networkx` already converts all three where they come from data).
      - **The tests list what there is.** Every parameter of the API reference gets numbers of subclasses and
        objects whose methods raise, and every class of the package is copied, and pickled with each
        protocol. A class that no test knows is a failure. Three of the five defects had been within reach

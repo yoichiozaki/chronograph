@@ -251,9 +251,20 @@ class ShortestPaths(OracleCase):
                 log.append(v)
                 return table[v]
 
+            def of_numpy(v: str, target: str, plain: Callable[[str, str], int] = heuristic) -> Any:
+                class Index:  # stands for an int, as NumPy's integers do
+                    def __index__(self) -> int:
+                        return estimated
+
+                estimated = plain(v, target)
+                return Index()
+
             for v in ("n00", "n05"):
                 calls.clear()
-                path = alg.astar_path(s, v, "n11", heuristic)
+                path = alg.astar_path(s, v, "n11", of_numpy)
+                asked = calls.copy()
+                calls.clear()
+                self.assertEqual((alg.astar_path(s, v, "n11", heuristic), calls), (path, asked))
                 if path is None:
                     self.assertNotIn(v, rest)
                 else:
