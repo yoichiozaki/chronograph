@@ -326,7 +326,7 @@ async function goingOn({ evaluate, check }) {
 }
 
 /** New nodes appear where the user looks, however small the canvas is and whatever it showed before. */
-async function places({ evaluate, check, emulate, mouse }) {
+async function places({ evaluate, check, emulate, mouse, key }) {
   /** What is drawn: how many dots are inside the canvas, the boxes of the dots and of the names, the view. */
   const look = () => evaluate(`(() => {
     const c = $("#canvas").getBoundingClientRect();
@@ -430,9 +430,15 @@ async function places({ evaluate, check, emulate, mouse }) {
     $("#zoom-in").click();
     const zoomed = view();
     await settled();
-    return { moved: round.filter((p, i) => p !== calm[0][i]).length, last: JSON.stringify(last) === JSON.stringify(calm), dragged, zoomed: view() === zoomed, there: where().filter((p, i) => p !== calm[0][i]).length };
+    const kept = view() === zoomed;
+
+    await circle(); await settled();
+    $("#relayout").click(); await wait(100);
+    $("#zoom-in").click(); $("#fit").click();
+    await settled();
+    return { moved: round.filter((p, i) => p !== calm[0][i]).length, last: JSON.stringify(last) === JSON.stringify(calm), dragged, zoomed: kept, fitted: JSON.stringify([where(), view()]) === JSON.stringify(calm) };
   })()`);
-  check("a node that is dragged and a view that is zoomed while a layout moves the nodes stay, and the last of two layouts wins", moving.moved > 20 && moving.last && same(moving.dragged, [true, 1]) && moving.zoomed && moving.there === 0, JSON.stringify(moving));
+  check("a node that is dragged and a view that is zoomed while a layout moves the nodes stay, and the last of two layouts wins", moving.moved > 20 && moving.last && same(moving.dragged, [true, 1]) && moving.zoomed && moving.fitted, JSON.stringify(moving));
   for (const size of [[320, 256], [320, 180], [341, 160]]) {
     await emulate({ size });
     await evaluate(`act.sample("rail")`);
@@ -451,6 +457,103 @@ async function places({ evaluate, check, emulate, mouse }) {
   await evaluate(`$("#zoom-in").click()`);
   const own = [await look(), await sized(390, 740)];
   check("a graph that is shown as a whole stays so in a window of another size, and a view of the user's own is left alone", whole.every((w) => shows(w, 26)) && whole[0].view !== whole[1].view && own[0].view === own[1].view, JSON.stringify([...whole, ...own].map(({ view, inside }) => [view, inside])));
+
+  // Whether a view shows the whole graph is a fact about that view, wherever the user has been since.
+  const run = (name, args = "{}") => evaluate(`$("#algorithm").value = "${name}"; $("#algorithm-args").value = ${JSON.stringify(args)}; $("#run-algorithm").click()`);
+  const away = async () => {
+    await run("line_graph"); // none of its nodes is one of the graph
+    await press("View it");
+  };
+  const views = (list) => JSON.stringify(list.map(({ view, nodes, inside, size }) => [view, nodes, inside, size]));
+  await sized(1440, 900);
+  await evaluate(`act.sample("rail")`);
+  const first = await look();
+  await away();
+  await press("Back to branch head");
+  const after = [await look(), await sized(390, 740)];
+  await away();
+  await sized(1440, 900);
+  await add("staged");
+  await press("Back to branch head");
+  const during = [await look(), await sized(390, 740), await sized(1440, 900)];
+  await evaluate(`$("#form-commit [name=discard]").click()`);
+  check("so it is after a look at a derived graph, whether the window changes its size after that or meanwhile", same(after[0], first) && shows(after[1], 26) && during.every((d) => shows(d, 27)) && same(during[0].dots.slice(0, 26), first.dots), views([first, ...after, ...during]));
+  const middle = during[0].dots.at(-1);
+  check("and a node that was staged meanwhile is in the middle of the view as it is now", Math.hypot((middle[0] + middle[2] - first.size[0]) / 2, (middle[1] + middle[3] - first.size[1]) / 2) < 120, JSON.stringify([middle, first.size]));
+  await evaluate(`$("#zoom-in").click()`);
+  const mine = await look();
+  await away();
+  await sized(390, 740);
+  await press("Back to branch head");
+  check("but a view of the user's own is the same one afterwards", (await look()).view === mine.view && !shows(await look(), 26), views([mine, await look()]));
+
+  await sized(1440, 900);
+  await evaluate(`act.sample("scalefree")`);
+  await derive();
+  await press("Start a branch from it");
+  await evaluate(`$("#branch").value = "main"; $("#branch").dispatchEvent(new Event("change"))`);
+  check("nor is a part of the graph outside after a branch that starts from the derived one", shows(await look(), 80), views([await look()]));
+
+  // The keyboard goes through all nodes without moving a view that has them all, however low the canvas is.
+  for (const size of [[1440, 900], [320, 256], [341, 160]]) {
+    await sized(...size);
+    await evaluate(`act.sample("rail"); all("#canvas .node")[0].focus()`);
+    const seen = [await look()];
+    for (let i = 0; i < 25; i++) {
+      await key("ArrowRight");
+      seen.push(await look());
+    }
+    const last = await evaluate(`document.activeElement.dataset.id`);
+    const other = await sized(390, 740);
+    check(`the arrow keys leave the view of the whole graph alone in a canvas of ${seen[0].size.join(" by ")} pixels`, last === "Toyohashi" && shows(seen[0], 26) && seen.every((s) => same(s, seen[0])) && shows(other, 26), views([...seen.slice(0, 3), other]));
+  }
+  // A pointer trembles when it clicks; only one that goes further moves the view.
+  const corner = () => evaluate(`(() => { const c = $("#canvas").getBoundingClientRect(); return [c.left + 12, c.top + 12]; })()`);
+  const drag = async ([x, y], [dx, dy]) => {
+    await mouse("mousePressed", x, y);
+    await mouse("mouseMoved", x + dx, y + dy, { buttons: 1 });
+    await mouse("mouseReleased", x + dx, y + dy);
+    return look();
+  };
+  await sized(1440, 900);
+  await evaluate(`act.sample("rail")`);
+  const still = [await look(), await drag(await corner(), [1, 2])];
+  await mouse("mouseWheel", ...(await corner()), { button: "none", clickCount: 0, deltaX: 40, deltaY: 0 });
+  still.push(await look(), await sized(390, 740));
+  await sized(1440, 900);
+  const panned = [await drag(await corner(), [30, 40]), await sized(390, 740)];
+  check("a click that trembles and a wheel that turns sideways move nothing, dragging the background does", same(still[0], still[1]) && same(still[0], still[2]) && shows(still[3], 26) && panned[0].view !== still[0].view && panned[0].view === panned[1].view, views([...still, ...panned]));
+  await sized(1440, 900);
+  await evaluate(`act.sample("rail")`);
+  const [i, left, top] = await evaluate(`all("#canvas .node").map((n, i) => { const b = n.querySelector(".dot").getBoundingClientRect(); return [i, b.x + b.width / 2, b.y + b.height / 2]; }).sort((p, q) => p[1] - q[1])[0]`);
+  const [edge] = await corner();
+  const steps = [await look()];
+  const arrive = async () => {
+    await evaluate(`all("#canvas .node")[${i ? i - 1 : i + 1}].focus()`);
+    await key(i ? "ArrowRight" : "ArrowLeft");
+    steps.push(await look());
+  };
+  steps.push(await drag([left, top], [90, 0]));
+  await arrive();
+  steps.push(await drag([left + 90, top], [edge - 80 - left - 90, 0]));
+  await arrive();
+  check("a node that was dragged out of the view of the whole graph is back in it when the keyboard gets there, one that is still in it moves nothing", steps.map((s) => s.inside).join() === "26,26,26,25,26" && steps.slice(1, 4).every((s) => s.view === steps[0].view) && steps[4].view !== steps[0].view, views(steps));
+
+  await sized(1440, 900);
+  await evaluate(`act.sample("rail")`);
+  const short = await evaluate(`(async () => {
+    const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+    const state = () => JSON.stringify([$("#world").getAttribute("transform"), all("#canvas .node").map((n) => n.getAttribute("transform"))].flat().map((x) => x.replace(/\\d+\\.\\d+/g, (n) => Number(n).toFixed(1))));
+    const run = (name) => { $("#algorithm").value = name; $("#algorithm-args").value = "{}"; $("#run-algorithm").click(); };
+    const calm = state();
+    run("circular_layout"); await wait(800);
+    const round = state();
+    run("complement"); $("#relayout").click(); await wait(100);
+    $("#algorithm-result button").click(); await wait(800);
+    $("#banner button").click();
+    return [round !== calm, state() === calm];
+  })()`);
+  check("a layout that is still moving the nodes when a derived graph is viewed has come to its end afterwards", same(short, [true, true]), JSON.stringify(short));
   await emulate({});
 }
 

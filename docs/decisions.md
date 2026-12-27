@@ -2681,6 +2681,15 @@ order.
        to the user, who may drag one or zoom meanwhile. Rejected: random places (some were outside, some
        on top of each other), and showing the whole graph after every node (the user's own view would be
        gone).
+     - **Whether a view shows the whole graph is a fact about that view** (fourth review, #630). The page
+       had compared the view with the last one that it had fitted. A look at a derived graph, an arrow key
+       and a click that trembled by a pixel all made another view, so the graph no longer followed the size
+       of the window, and in a narrow one 15 of 26 nodes were outside. The view says now for which canvas it
+       shows the whole graph, wherever the user has been in between, and only moving or zooming it ends
+       that. The page fits such a view again when the canvas has another size, when a part of what it draws
+       would be outside, such as after another branch is checked out, and when the keyboard gets to a node
+       that was dragged out. Rejected: fitting it with every change (the picture would jump although
+       nothing is hidden).
 108. **A page has one place for each fact, and says what that place says (0.5, second and third review
      of the demos).** Decision 91 gave the parts of a page one source where they contradicted each other. The
      second review found the same defect one step further out: between the page and its worker, between

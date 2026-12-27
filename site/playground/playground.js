@@ -39,7 +39,7 @@ const S = {
   resultDerived: null, // the operator result the algorithm panel shows (kept until the next run)
   index: null, // the live index: { index, version, branch, kind, source, marks }, marks until they are cleared
   order: 0,
-  transform: { x: 0, y: 0, k: 1 },
+  transform: { x: 0, y: 0, k: 1 }, // the view; if it shows the whole graph, `fits` is the size of the canvas that it does so in
 };
 
 // ---------------------------------------------------------------- helpers
@@ -368,6 +368,7 @@ function viewVersion(version) {
 
 /** Shows a derived graph. It has places and a view of its own: `home` is what they were before. */
 function viewDerived(summary, title) {
+  motion?.finish(); // or the nodes would be left on their way
   const { positions, transform } = S;
   S.view = { derived: summary, title, home: S.view.home ?? { positions, transform } };
   S.positions = new Map(positions);
@@ -377,11 +378,13 @@ function viewDerived(summary, title) {
   refreshView();
 }
 
-/** Draws what is viewed, also if it has nodes that have not been drawn before. */
+/** Draws what is viewed, also if it has nodes that have not been drawn before. A view of the whole
+ * graph is one of all that is drawn now, in the canvas as it is now. */
 function draw() {
+  refit();
   const placed = placeNewNodes(model());
   render();
-  reveal(placed);
+  reveal(S.transform.fits ? [...elements.nodes.keys()] : placed);
 }
 
 function refreshView() {
@@ -857,7 +860,6 @@ function relayout(animate = true) {
   if (!rec) return;
   if (rec.nodes === 0) {
     // Nothing to lay out, but the view may be that of another graph.
-    render();
     fit();
     return;
   }
@@ -871,7 +873,7 @@ function relayout(animate = true) {
   applyLayout(layout, animate);
 }
 
-let motion = null; // the layout that is being applied: { view }, the view as the page has left it
+let motion = null; // the layout that is being applied; `moved` if the user has moved the view since
 
 /** Moves the nodes to the places of a layout and shows the whole graph. What the user does meanwhile
  * comes later, so a node that is dragged stays there, and so does a view that is moved or zoomed. */
@@ -881,7 +883,6 @@ function applyLayout(pairs, animate = true) {
   const target = new Map(pairs.map(([id, [x, y]]) => [id, { x: x * scale, y: y * scale }]));
   if (!animate) {
     for (const [id, p] of target) S.positions.set(id, p);
-    render();
     fit();
     return;
   }
@@ -889,7 +890,7 @@ function applyLayout(pairs, animate = true) {
   const start = new Map(positions);
   const last = new Map(positions); // where the steps have put the nodes
   const t0 = performance.now();
-  const mine = { view: S.transform };
+  const mine = { moved: false, finish: () => step(Infinity) };
   motion = mine;
   const step = (now) => {
     if (motion !== mine || S.positions !== positions) return; // another layout or another graph has come
@@ -904,7 +905,7 @@ function applyLayout(pairs, animate = true) {
     }
     render();
     if (t < 1) return requestAnimationFrame(step);
-    if (S.transform === mine.view) fit();
+    if (!mine.moved) fit();
     motion = null;
   };
   requestAnimationFrame(step);
@@ -1112,13 +1113,14 @@ function renderLegend(marks, least, most, dotted) {
   box.replaceChildren(...items);
 }
 
-let fitted = null; // the view that `fit` has made, as long as the user has not moved or zoomed it
-
+/** Shows the whole graph. The page keeps it that way (see draw and refit) until the user moves or
+ * zooms the view (see moveView). */
 function fit() {
   const canvas = $("canvas");
-  const places = [...elements.nodes.keys()].map((id) => S.positions.get(id)).filter(Boolean);
+  const fits = { width: canvas.clientWidth, height: canvas.clientHeight };
+  const places = [...model().nodes.keys()].map((id) => S.positions.get(id)).filter(Boolean);
   if (!places.length) {
-    fitted = S.transform = { x: canvas.clientWidth / 2, y: canvas.clientHeight / 2, k: 1 };
+    S.transform = { x: fits.width / 2, y: fits.height / 2, k: 1, fits };
     render();
     return;
   }
@@ -1126,37 +1128,49 @@ function fit() {
   for (const p of places) {
     minX = Math.min(minX, p.x); minY = Math.min(minY, p.y); maxX = Math.max(maxX, p.x); maxY = Math.max(maxY, p.y);
   }
-  const w = canvas.clientWidth || 800;
-  const hgt = canvas.clientHeight || 600;
+  const w = fits.width || 800;
+  const hgt = fits.height || 600;
   const pad = Math.min(60, w / 4, hgt / 4); // a low canvas needs room for more than the margins
   const k = Math.min(2, Math.min((w - 2 * pad) / Math.max(1, maxX - minX), (hgt - 2 * pad) / Math.max(1, maxY - minY)));
-  fitted = S.transform = { k, x: w / 2 - ((minX + maxX) / 2) * k, y: hgt / 2 - ((minY + maxY) / 2) * k };
-  if (motion) motion.view = S.transform;
+  S.transform = { k, x: w / 2 - ((minX + maxX) / 2) * k, y: hgt / 2 - ((minY + maxY) / 2) * k, fits };
+  if (motion) motion.moved = false;
   render();
 }
 
-function applyTransform() {
-  $("world")?.setAttribute("transform", `translate(${S.transform.x},${S.transform.y}) scale(${S.transform.k})`);
+/** Shows the whole graph again, if the view did in a canvas that had another size. */
+function refit() {
+  const { fits } = S.transform;
+  const { clientWidth, clientHeight } = $("canvas");
+  if (fits && (fits.width !== clientWidth || fits.height !== clientHeight)) fit();
+}
+
+/** Moves or zooms the view as the user wants it. From then on it is the user's own. */
+function moveView(x, y, k) {
+  S.transform = { x, y, k };
+  if (motion) motion.moved = true;
+  $("world")?.setAttribute("transform", `translate(${x},${y}) scale(${k})`);
 }
 
 /** Zooms by `factor` around a point of the canvas, its middle by default. */
 function zoom(factor, px = $("canvas").clientWidth / 2, py = $("canvas").clientHeight / 2) {
   const { x, y, k } = S.transform;
   const nk = Math.min(6, Math.max(0.1, k * factor));
-  S.transform = { k: nk, x: px - ((px - x) / k) * nk, y: py - ((py - y) / k) * nk };
-  applyTransform();
+  if (nk !== k) moveView(px - ((px - x) / k) * nk, py - ((py - y) / k) * nk, nk);
 }
 
-/** Puts the focus on a node, and the node into view if it is outside the canvas. */
+/** Puts the focus on a node, and the node into view if it is outside the canvas. A view of the whole
+ * graph lacks only what was dragged out of it, and shows the whole again. */
 function focusNode(id) {
   const p = S.positions.get(id);
-  const { x, y, k } = S.transform;
+  const { x, y, k, fits } = S.transform;
   const { clientWidth: w, clientHeight: hgt } = $("canvas");
   const pad = 30;
-  const inside = (at, size) => Math.max(pad, Math.min(size - pad, at));
-  const [sx, sy] = [p.x * k + x, p.y * k + y];
-  S.transform = { k, x: x + inside(sx, w) - sx, y: y + inside(sy, hgt) - sy };
-  applyTransform();
+  const into = (at, size) => Math.max(pad, Math.min(size - pad, at)) - at;
+  const [dx, dy] = [into(p.x * k + x, w), into(p.y * k + y, hgt)];
+  if (dx || dy) {
+    if (fits) fit();
+    else moveView(x + dx, y + dy, k);
+  }
   elements.nodes.get(id).g.focus({ preventScroll: true });
 }
 
@@ -1183,7 +1197,7 @@ function setupCanvas() {
     if (node) {
       drag = { kind: "node", id: node.dataset.id, start, moved: false, shift: event.shiftKey };
     } else {
-      drag = { kind: "pan", edge: edge?.dataset.edge, start, moved: false, origin: { ...S.transform } };
+      drag = { kind: "pan", edge: edge?.dataset.edge, start, moved: false, origin: S.transform };
       canvas.classList.add("panning");
     }
   });
@@ -1192,10 +1206,9 @@ function setupCanvas() {
     const dx = event.clientX - drag.start.x;
     const dy = event.clientY - drag.start.y;
     if (Math.hypot(dx, dy) > 4) drag.moved = true;
-    if (drag.kind === "pan") {
-      S.transform = { ...drag.origin, x: drag.origin.x + dx, y: drag.origin.y + dy };
-      applyTransform();
-    } else if (drag.moved) {
+    if (!drag.moved) return; // a click whose pointer trembles
+    if (drag.kind === "pan") moveView(drag.origin.x + dx, drag.origin.y + dy, drag.origin.k);
+    else {
       S.positions.set(drag.id, worldPoint(event));
       updatePositions();
     }
@@ -1910,8 +1923,7 @@ function setup(version) {
   setupCanvas();
   setupPickers();
   window.addEventListener("resize", () => renderLog());
-  // A graph that is shown as a whole stays so in a canvas of another size.
-  new ResizeObserver(() => { if (S.transform === fitted) fit(); }).observe($("canvas"));
+  new ResizeObserver(refit).observe($("canvas"));
 }
 
 async function main() {
