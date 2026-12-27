@@ -223,7 +223,7 @@ A fresh reasoner on the integrated version takes 144 ms, so the incremental upda
 commit is about 8 times faster; a fresh validation takes 4.9 ms, against 0.06 ms for the update.
 Moving the reasoner onto the integration itself took longer than a fresh build when these times
 were taken (175 against 144 ms), because the update gave up and rebuilt. It goes through now, in
-0.80 to 0.95 times the time of a fresh build.
+about the time of a fresh build (0.90 to 1.02 times).
 
 ## Accessibility
 

@@ -2836,8 +2836,12 @@ and all updates that a rule gave up although they were faster than a fresh evalu
   updates that are followed rebuilt, for example after the deletion of one arc in *pairs* (642 ms instead
   of 9.5) and of 100 triples in *rdfs* (275 ms instead of 63). A validator that had grown from nothing to
   8,000 people followed 1,000 new names in 8.7 ms, where it had rebuilt in 27 (best of three runs with
-  three to five repetitions each). In the comparisons of this section indexes did not learn yet. All 1,290
-  updates of the last one were run again since they do, and took the same way with the same work.
+  three to five repetitions each).
+- **What came after the comparison.** Indexes did not learn in it yet, and what an update [reads in
+  vain](datalog.md#when-an-update-gives-up) had no bound. All 1,290 updates were run again with both, on an
+  engine whose OWL 2 RL rules had grown. 1,286 took the same way with the same work, and the other four, of
+  *owl-rl*, rebuild as before. The bound stopped none of them. Batches of 1 to 30 changes take as long as
+  without both (264 updates of eight programs, 6 rounds in turn: 1.00 times).
 - **Small batches cost what they did.** Batches of 1 and 3 on seven programs (105 updates, 8 rounds of both
   engines in turn) took 0.98 times as long as before by their best times and 1.01 times by the medians of the
   rounds. For 1 to 10 deletions on eleven recursive programs (99 updates, 4 rounds) it was 0.99 and 1.00.
@@ -3390,10 +3394,10 @@ builds were running on the machine, so the times are indicative. The raw output 
   of the reasoner exceeded its work budget and rebuilt, which took 22% longer than a fresh build (175
   against 144 ms). Since an update [estimates its losses](#when-an-update-gives-up-05), it goes through. On
   2026-12-27 the module of commit c56cb556 and that of this change ran in turn under Node.js, four times
-  with 7 repetitions each and beside other work on the machine. The medians were 189–219 ms before and
-  149–172 ms after, 1.15–1.23 and 0.80–0.95 times a fresh build in the same run. The validator still
+  with 7 repetitions each and beside other work on the machine. The medians were 188–206 ms before and
+  143–167 ms after, 1.18–1.24 and 0.90–1.02 times a fresh build in the same run. The validator still
   rebuilds, because the search for the focus nodes that the integration reaches takes more than half a
-  validation (6.9–8.6 ms before and 7.3–11.6 ms after, against 4.7–7.1 ms for a fresh one), and so does
+  validation (7.1–7.9 ms before and 7.2–7.6 ms after, against 4.7–5.1 ms for a fresh one), and so does
   the alignment's standing query.
 - The exact repair costs about one and a half fresh reasoners: it builds one on the version's
   ontologies and then makes 20 incremental updates while it minimizes the conflicts.
