@@ -21,6 +21,7 @@ fn classes(g: &Frozen, labels: &[(&str, &str)]) -> Result<Classes> {
     let mut names: Vec<Arc<str>> = Vec::new();
     let mut class = vec![None; g.n()];
     for v in 0..g.n() {
+        g.tick_by(1 + names.len() / 32);
         if let Some(label) = given[v] {
             let c = match names.iter().position(|x| &**x == label) {
                 Some(c) => c,
@@ -66,6 +67,7 @@ fn propagate(
     for _ in 0..max_iter {
         let next: Vec<Vec<f64>> = (0..n)
             .map(|v| {
+                g.tick_by(1 + (1 + p[v].len()) * k / 32);
                 let mut row = base[v].clone();
                 for &(u, x) in &p[v] {
                     for c in 0..k {
@@ -80,6 +82,7 @@ fn propagate(
     to_map(
         g,
         (0..n).map(|v| {
+            g.tick_by(k / 64);
             let mut best = 0;
             for c in 1..k {
                 if f[v][c] > f[v][best] {
@@ -110,6 +113,7 @@ pub fn harmonic_function(
         .iter()
         .enumerate()
         .map(|(v, row)| {
+            g.tick();
             if class[v].is_some() {
                 return Vec::new();
             }
@@ -121,6 +125,7 @@ pub fn harmonic_function(
     let base: Vec<Vec<f64>> = class
         .iter()
         .map(|c| {
+            g.tick_by(1 + k / 64);
             let mut row = vec![0.0; k];
             if let Some(c) = c {
                 row[*c] = 1.0;
@@ -159,6 +164,7 @@ pub fn local_and_global_consistency(
         .iter()
         .enumerate()
         .map(|(v, row)| {
+            g.tick();
             row.iter()
                 .map(|&(u, x)| (u, alpha * scale[v] * x * scale[u]))
                 .collect()
@@ -167,6 +173,7 @@ pub fn local_and_global_consistency(
     let base: Vec<Vec<f64>> = class
         .iter()
         .map(|c| {
+            g.tick_by(1 + k / 64);
             let mut row = vec![0.0; k];
             if let Some(c) = c {
                 row[*c] = 1.0 - alpha;

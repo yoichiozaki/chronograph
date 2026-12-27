@@ -13,6 +13,7 @@ use super::iri;
 use super::mapping::{graph_name, split_key};
 use super::term::{RDF, Term, is_blank_node_label};
 use super::xsd;
+use crate::cancel::Ticker;
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 use crate::symbols::{Handle, NamesView};
@@ -186,7 +187,9 @@ pub(crate) fn check_graphs(
 ) -> Result<()> {
     let (state, names) = (snapshot.state(), snapshot.names());
     let (mut ends, mut refused) = (Ends::default(), Refused::default());
+    let ticker = Ticker::new();
     let mut look = |s: Handle, o: Handle, key: &str| {
+        ticker.tick();
         let predicate = graphs.predicate_of(key);
         if predicate.is_some_and(|p| !iri::is_absolute(p) || !ends.fit(&names, s, o)) {
             refused.add(&names, s, o, key);
@@ -208,6 +211,7 @@ pub(crate) fn check_graphs(
         state.nodes.for_each(|h, _| {
             let h = h as Handle;
             for a in state.out(h) {
+                ticker.tick();
                 for key in state
                     .edge_attr_map((h, a.node))
                     .into_iter()

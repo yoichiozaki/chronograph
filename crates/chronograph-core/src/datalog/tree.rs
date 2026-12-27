@@ -8,9 +8,14 @@
 //! tree (a fresh evaluation) is updated in place and versions share every untouched node.
 //! Removals rebalance underfull nodes by borrowing from or merging with a sibling, so the tree
 //! stays balanced along any history of edits.
+//!
+//! What goes through many nodes polls for a cancellation ([`crate::cancel`]); lookups and edits of
+//! single entries do not.
 
 use std::cmp::Ordering;
 use std::sync::Arc;
+
+use crate::cancel::{self, Ticker};
 
 /// Key words per leaf (a leaf of binary tuples holds 64 entries).
 const LEAF_WORDS: usize = 128;
@@ -294,6 +299,9 @@ fn scan_rec<V>(
     match node {
         Node::Leaf { keys, vals } => {
             let start = prefix_start(keys, vals.len(), ar, prefix);
+            if start == 0 {
+                cancel::poll(); // Most likely the scan comes from the leaf before this one.
+            }
             for (i, val) in vals.iter().enumerate().skip(start) {
                 let k = key_at(keys, ar, i);
                 if &k[..p] != prefix {
@@ -396,7 +404,9 @@ impl<V: Clone> Tree<V> {
         let mut level: Vec<(Vec<u32>, Arc<Node<V>>)> = Vec::with_capacity(leaves);
         let mut values = vals.into_iter();
         let mut start = 0;
+        let ticker = Ticker::new();
         for i in 0..leaves {
+            ticker.tick();
             let end = n * (i + 1) / leaves;
             let leaf_keys = keys[start * arity..end * arity].to_vec();
             let leaf_vals: Vec<V> = values.by_ref().take(end - start).collect();
@@ -566,7 +576,9 @@ impl<V: Clone> Tree<V> {
             root.map(|root| Part::Node(root, height))
                 .collect::<Vec<_>>()
         });
+        let ticker = Ticker::new();
         loop {
+            ticker.tick();
             // Whether the next part of the old and of the new tree is due.
             let (x, y) = match (old.last(), new.last()) {
                 (None, None) => return,

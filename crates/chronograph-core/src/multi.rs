@@ -48,6 +48,7 @@ use std::sync::Arc;
 
 use crate::attrs::{Attrs, Value, check_value, empty_attrs};
 use crate::bulk::Content;
+use crate::cancel::{self, Ticker};
 use crate::diff::GraphDiff;
 use crate::error::{Error, Result};
 use crate::graph::{Graph, Snapshot, edge_target};
@@ -306,7 +307,9 @@ where
 /// edge, every attribute of an edge is a record, and the edge's weight is the smallest parallel
 /// weight.
 pub(crate) fn check_projection(content: &Content) -> Result<()> {
+    let ticker = Ticker::new();
     for e in &content.edges {
+        ticker.tick();
         let ends = || {
             let id = |position: u32| &content.nodes[position as usize];
             format!("({:?}, {:?})", id(e.u), id(e.v))
@@ -354,10 +357,10 @@ impl Graph {
 
     /// Runs `f` all-or-nothing with the projected edges of a multigraph unlocked.
     pub(crate) fn unlocked<T>(&mut self, f: impl FnOnce(&mut Graph) -> Result<T>) -> Result<T> {
-        let was = std::mem::replace(&mut self.unlocked, true);
-        let out = self.transaction(f);
-        self.unlocked = was;
-        out
+        self.transaction(|g| {
+            g.unlocked = true;
+            f(g)
+        })
     }
 
     /// The records of the parallel edges between `u` and `v` (`NodeNotFound` for a missing
@@ -451,6 +454,7 @@ impl Graph {
         A: IntoIterator<Item = (K, Value)>,
         K: AsRef<str>,
     {
+        let ticker = Ticker::new();
         self.require_multi()?;
         let (owned, rest): (Vec<_>, Vec<_>) = edges
             .into_iter()
@@ -468,6 +472,7 @@ impl Graph {
         let mut plain = Plain::new(rest.len());
         let mut automatic = String::new();
         for (i, (key, weight, attrs)) in rest.into_iter().enumerate() {
+            ticker.tick();
             let (u, v) = (ends[2 * i], ends[2 * i + 1]);
             let end = |j: usize| {
                 known[j]
@@ -508,7 +513,7 @@ impl Graph {
                 pair.add(keys[i].clone(), value);
             }
         }
-        self.apply_pairs(batch.pairs, &names);
+        self.edit(|g| g.apply_pairs(batch.pairs, &names));
         Ok(keys)
     }
 
@@ -524,9 +529,11 @@ impl Graph {
         let ends = edges.iter().flat_map(|(u, v, ..)| [u, v]);
         let ends: Vec<&str> = ends.map(AsRef::as_ref).collect();
         self.transaction(|g| {
+            let ticker = Ticker::new();
             let known = g.lineage.symbols.lookup_many(&ends);
             let there = |h: &Option<Handle>| h.is_some_and(|h| g.state.contains(h));
             let missing = ends.iter().zip(&known).filter(|(_, h)| !there(h));
+            let missing = missing.inspect(|_| ticker.tick());
             let missing: BTreeSet<&str> = missing.map(|(id, _)| *id).collect();
             g.add_nodes(missing)?;
             let handles = g.lineage.symbols.lookup_many(&ends);
@@ -534,6 +541,7 @@ impl Graph {
             let names = g.names_view();
             let mut batch = Batch::new(edges.len());
             for (i, (_, _, key, record)) in edges.iter().enumerate() {
+                ticker.tick();
                 let pair = batch.pair(g, &names, (handle(2 * i), handle(2 * i + 1)));
                 if !pair.has(key) {
                     pair.least = pair.least.min(weight_of(record));
@@ -599,9 +607,11 @@ impl Graph {
     /// a cheaper parallel edge lowers; the others keep their weight, which already is the
     /// smallest), then every pair's records, each owner's attribute bucket once.
     fn apply_pairs(&mut self, mut pairs: Vec<PairPlan>, names: &NamesView) {
+        let ticker = Ticker::new();
         let mut new_edges: Vec<(Handle, Handle, u64)> = Vec::new();
         let mut cheaper: Vec<(Handle, Handle, u64)> = Vec::new();
         for p in &pairs {
+            ticker.tick();
             match p.before {
                 None => new_edges.push((p.ends.0, p.ends.1, p.least)),
                 Some((w, _)) if p.least < w => {
@@ -613,10 +623,11 @@ impl Graph {
         }
         self.reweigh_all(&cheaper);
         self.insert_edges(&new_edges, names);
-        pairs.sort_unstable_by_key(|p| p.edge);
+        cancel::sort_by(&mut pairs, |a, b| a.edge.cmp(&b.edge));
         for owner in pairs.chunk_by_mut(|a, b| a.edge.0 == b.edge.0) {
             let mut maps = Vec::with_capacity(owner.len());
             for p in &mut *owner {
+                ticker.tick();
                 let added = match p.shared.take() {
                     Some(shared) => shared,
                     None => Arc::new(std::mem::take(&mut p.added)),
@@ -698,6 +709,7 @@ impl Graph {
     /// from this workspace's parallel edges after the record changes. Edge changes in `changes`
     /// must accompany record changes of the same pair.
     pub(crate) fn plan_multi(&self, changes: &GraphDiff) -> Result<GraphDiff> {
+        let ticker = Ticker::new();
         let directed = self.is_directed();
         let pair = |u: &Arc<str>, v: &Arc<str>| {
             if directed || u <= v {
@@ -709,6 +721,7 @@ impl Graph {
         type RecordChanges<'a> = Vec<(&'a Arc<str>, &'a Option<Value>)>;
         let mut pairs: BTreeMap<(Arc<str>, Arc<str>), RecordChanges<'_>> = BTreeMap::new();
         for (u, v, k, before, after) in &changes.edge_attr_changes {
+            ticker.tick();
             for value in [before, after].into_iter().flatten() {
                 if decode_record(value).is_none() {
                     return Err(Error::InvalidArgument(format!(
@@ -727,6 +740,7 @@ impl Graph {
             .chain(changes.removed_edges.iter().map(|(u, v, _)| (u, v)))
             .chain(changes.weight_changes.iter().map(|(u, v, ..)| (u, v)));
         for (u, v) in edges {
+            ticker.tick();
             if !listed.insert(pair(u, v)) {
                 return Err(Error::DuplicateEdge(u.to_string(), v.to_string()));
             }
@@ -745,6 +759,7 @@ impl Graph {
             ..GraphDiff::default()
         };
         for ((u, v), records) in pairs {
+            ticker.tick();
             let connected = self.has_node(&u) && self.has_node(&v) && self.has_edge(&u, &v);
             let mut weights: BTreeMap<Arc<str>, u64> = BTreeMap::new();
             let now = if connected {
@@ -776,6 +791,7 @@ impl Graph {
 
 /// The parallel edges stored in `records` (the attributes of the projected edge `(u, v)`).
 fn expand(u: &str, v: &str, directed: bool, records: &Attrs) -> Vec<ParallelEdge> {
+    let ticker = Ticker::new();
     let (u, v): (Arc<str>, Arc<str>) = if directed || u <= v {
         (u.into(), v.into())
     } else {
@@ -784,6 +800,7 @@ fn expand(u: &str, v: &str, directed: bool, records: &Attrs) -> Vec<ParallelEdge
     records
         .iter()
         .filter_map(|(key, value)| {
+            ticker.tick();
             let (weight, attrs) = decode_record(value)?;
             Some(ParallelEdge {
                 u: u.clone(),

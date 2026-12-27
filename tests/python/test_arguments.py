@@ -222,6 +222,7 @@ class Arguments(unittest.TestCase):
             "Inconsistency": ontology.Inconsistency("rule", ("http://ex/a",)),
             "LinearProgram": algorithms.LinearProgram([1, 1], [([1, 1], ">=", 1)]),
             "LinearProgramBasis": algorithms.LinearProgramBasis("B", ""),
+            "CancellationToken": cg.CancellationToken(),
         }
 
     def make(self, annotation: ast.expr) -> Any:

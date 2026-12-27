@@ -598,6 +598,7 @@ impl Runner {
         let rows = solutions.rest(&mut ev).map_err(unbox)?;
         let value = |t: Tid| t.is_bound().then(|| ev.store.id_arc(t));
         let solutions = rows.iter().map(|row| {
+            ev.store.tick();
             let terms = columns.iter().map(|(_, s)| value(ev.lookup(row, *s)));
             terms.collect()
         });

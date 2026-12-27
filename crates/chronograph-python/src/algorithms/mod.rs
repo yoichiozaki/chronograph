@@ -12,6 +12,7 @@ use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyString, PyTuple};
 
+use crate::cancel::{Objects, items};
 use crate::{PySnapshot, check_id, extract_pair};
 
 mod advanced;
@@ -58,8 +59,9 @@ scalar_to_py!(bool, u8, u32, u64, u128, usize, i64, i128, f64);
 
 impl<T: ToPy> ToPy for Vec<T> {
     fn to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let list = PyList::empty(py);
+        let (list, objects) = (PyList::empty(py), Objects::default());
         for x in self {
+            objects.next(py)?;
             list.append(x.to_py(py)?)?;
         }
         Ok(list.into_any())
@@ -90,8 +92,9 @@ impl<A: ToPy, B: ToPy, C: ToPy> ToPy for (A, B, C) {
 
 impl<K: ToPy, V: ToPy> ToPy for BTreeMap<K, V> {
     fn to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let d = PyDict::new(py);
+        let (d, objects) = (PyDict::new(py), Objects::default());
         for (k, v) in self {
+            objects.next(py)?;
             d.set_item(k.to_py(py)?, v.to_py(py)?)?;
         }
         Ok(d.into_any())
@@ -107,7 +110,7 @@ pub(crate) fn ids(obj: &Bound<'_, PyAny>, what: &str) -> PyResult<Vec<String>> {
             "{what} must be an iterable of node IDs, not a str"
         )));
     }
-    obj.try_iter()?.map(|item| check_id(&item?, what)).collect()
+    items(obj)?.map(|item| check_id(&item?, what)).collect()
 }
 
 /// One node ID or an iterable of node IDs.
@@ -134,7 +137,7 @@ pub(crate) fn pairs(obj: &Bound<'_, PyAny>) -> PyResult<Vec<(String, String)>> {
             "pairs must be an iterable of (u, v) pairs, not a str",
         ));
     }
-    obj.try_iter()?.map(|item| extract_pair(&item?)).collect()
+    items(obj)?.map(|item| extract_pair(&item?)).collect()
 }
 
 pub(crate) fn pair_refs(v: &[(String, String)]) -> Vec<(&str, &str)> {
@@ -160,7 +163,7 @@ pub(crate) fn groups(obj: &Bound<'_, PyAny>, what: &str) -> PyResult<Vec<Vec<Str
             "{what} must be an iterable of node collections, not a str"
         )));
     }
-    obj.try_iter()?.map(|group| ids(&group?, what)).collect()
+    items(obj)?.map(|group| ids(&group?, what)).collect()
 }
 
 pub(crate) fn group_refs(v: &[Vec<String>]) -> Vec<Vec<&str>> {

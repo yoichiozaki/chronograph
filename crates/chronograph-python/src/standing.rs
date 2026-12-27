@@ -7,6 +7,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 
 use crate::attrs::value_to_py;
+use crate::cancel::{Compute, Objects};
 use crate::{PySnapshot, cannot_pickle, parse_policy, query};
 
 fn stats<'py>(py: Python<'py>, s: &StandingStats) -> PyResult<Bound<'py, PyDict>> {
@@ -30,11 +31,9 @@ fn stats<'py>(py: Python<'py>, s: &StandingStats) -> PyResult<Bound<'py, PyDict>
 type Changes<'py> = (String, Bound<'py, PyList>, Bound<'py, PyList>);
 
 fn changes<'py>(py: Python<'py>, c: &QueryChanges) -> PyResult<Changes<'py>> {
-    Ok((
-        c.version_id.to_string(),
-        query::rows(py, &c.added)?,
-        query::rows(py, &c.removed)?,
-    ))
+    let objects = Objects::default();
+    let rows = |rows| query::rows(py, rows, &|| objects.next(py));
+    Ok((c.version_id.to_string(), rows(&c.added)?, rows(&c.removed)?))
 }
 
 /// A query maintained across versions (wrapped by ``chronograph.StandingQuery``).
@@ -60,13 +59,15 @@ impl PyStandingQuery {
     /// them because no value is a list or a dict.
     fn rows<'py>(&self, py: Python<'py>) -> PyResult<(Bound<'py, PyList>, bool)> {
         let me = self.inner.clone();
-        let result = py.detach(move || me.result());
+        let result = py.compute(move || me.result())?;
         let containers = result
             .rows
             .iter()
             .flatten()
             .any(|v| matches!(v, core::Value::List(_) | core::Value::Map(_)));
-        Ok((query::rows(py, &result.rows)?, !containers))
+        let objects = Objects::default();
+        let rows = query::rows(py, &result.rows, &|| objects.next(py))?;
+        Ok((rows, !containers))
     }
 
     /// Number of rows of the result.
@@ -132,7 +133,7 @@ impl PyStandingQuery {
     /// The standing query for a descendant snapshot (or the same version).
     fn at(&self, py: Python<'_>, target: PyRef<'_, PySnapshot>) -> PyResult<PyStandingQuery> {
         let (me, snap) = (self.inner.clone(), target.inner.clone());
-        py.detach(move || me.at(&snap))
+        py.compute(move || me.at(&snap))?
             .map(|inner| PyStandingQuery { inner })
             .map_err(|e| query::error(self.inner.text(), e))
     }
@@ -144,7 +145,9 @@ impl PyStandingQuery {
         other: PyRef<'_, PyStandingQuery>,
     ) -> PyResult<Changes<'py>> {
         let (a, b) = (self.inner.clone(), other.inner.clone());
-        let c = py.detach(move || a.changes(&b)).map_err(crate::to_py_err)?;
+        let c = py
+            .compute(move || a.changes(&b))?
+            .map_err(crate::to_py_err)?;
         changes(py, &c)
     }
 
@@ -157,7 +160,7 @@ impl PyStandingQuery {
         let me = self.inner.clone();
         let snaps: Vec<core::Snapshot> = versions.iter().map(|s| s.inner.clone()).collect();
         let line = py
-            .detach(move || me.timeline(&snaps))
+            .compute(move || me.timeline(&snaps))?
             .map_err(|e| query::error(self.inner.text(), e))?;
         line.iter().map(|c| changes(py, c)).collect()
     }
@@ -195,7 +198,7 @@ fn _standing_query(
     let values = query::params(params)?;
     let options = StandingOptions::new().with_policy(parse_policy(policy)?);
     let (snap, owned) = (snapshot.inner.clone(), text.to_owned());
-    py.detach(move || StandingQuery::build_with(&snap, &owned, &values, options))
+    py.compute(move || StandingQuery::build_with(&snap, &owned, &values, options))?
         .map(|inner| PyStandingQuery { inner })
         .map_err(|e| query::error(text, e))
 }

@@ -3,6 +3,8 @@
 //! A small, dependency-free implementation of the standard hash; the unit tests check it
 //! against the FIPS 180-4 / NIST example vectors.
 
+use crate::cancel;
+
 const K: [u32; 64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
     0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
@@ -24,6 +26,8 @@ pub(crate) struct Sha256 {
     block: [u8; 64],
     filled: usize,
     length: u64,
+    /// Counts the blocks, for a look at the token after every sixteenth.
+    blocks: u8,
 }
 
 impl Sha256 {
@@ -33,6 +37,7 @@ impl Sha256 {
             block: [0; 64],
             filled: 0,
             length: 0,
+            blocks: 0,
         }
     }
 
@@ -44,6 +49,10 @@ impl Sha256 {
             self.filled += take;
             data = &data[take..];
             if self.filled == 64 {
+                self.blocks = self.blocks.wrapping_add(1);
+                if self.blocks.is_multiple_of(16) {
+                    cancel::poll_by(16);
+                }
                 compress(&mut self.state, &self.block);
                 self.filled = 0;
             }

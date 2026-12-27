@@ -45,6 +45,7 @@ from chronograph._types import (
 __all__ = [
     "SNAPSHOT_FORMAT_VERSION",
     "_RDF_ATTRIBUTE_NAMESPACE",
+    "CancellationToken",
     "CommitInfo",
     "Components",
     "CoreNumbers",
@@ -80,6 +81,7 @@ __all__ = [
     "_arrow_add_nodes",
     "_arrow_arguments",
     "_arrow_tables",
+    "_draft",
     "_exact_arithmetic",
     "_execute",
     "_float_from_bits",
@@ -177,6 +179,7 @@ __all__ = [
     "bipartite_vertex_cover",
     "boundary_expansion",
     "bridges",
+    "cancellation",
     "cartesian_product",
     "caveman_graph",
     "center",
@@ -1162,6 +1165,31 @@ class Transaction:
     ) -> bool: ...
 
 @final
+class CancellationToken:
+    """A switch that stops native calls, by hand or when its time is up (see
+    :class:`cancellation`)."""
+
+    def __new__(cls, timeout: float | None = None) -> Self: ...
+    def cancel(self) -> None: ...
+    @property
+    def cancelled(self) -> bool: ...
+    @property
+    def timed_out(self) -> bool: ...
+
+@final
+class cancellation:
+    """A block whose native calls can be stopped."""
+
+    def __new__(cls, token: CancellationToken | None = None, *, timeout: float | None = None) -> Self: ...
+    def __enter__(self) -> CancellationToken: ...
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: types.TracebackType | None,
+    ) -> None: ...
+
+@final
 class PageRankIndex:
     """Dynamic PageRank of one version; `at(target)` updates it incrementally."""
 
@@ -1255,6 +1283,7 @@ def _pagerank(
     snapshot: Snapshot, damping: float, max_iterations: int, tolerance: float
 ) -> tuple[list[tuple[str, float]], int, bool]: ...
 def _label_propagation(snapshot: Snapshot, max_iterations: int) -> tuple[list[tuple[str, str]], int, bool]: ...
+def _draft(directed: bool, multigraph: bool) -> Graph: ...
 def _snapshot_from_bytes(data: Buffer) -> Snapshot: ...
 def _float_from_bits(bits: int) -> float: ...
 def _open_repository(path: str | os.PathLike[str], lock_timeout: float) -> Repository: ...

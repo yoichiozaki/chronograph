@@ -9,14 +9,16 @@ use std::time::{Duration, Instant};
 
 use chronograph_core as core;
 use core::Remote;
+use core::cancel::shield;
 use pyo3::exceptions::{PyRuntimeError, PyTypeError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict, PyString};
+use pyo3::types::{PyBytes, PyDict, PyList, PyString};
 
+use crate::cancel::{self, Compute, list};
 use crate::{IntoPyResult, PyGraph, PySnapshot, arg, cannot_pickle, to_py_err, type_name};
 
 fn parse_id(id: &str) -> PyResult<core::CommitId> {
-    id.parse().py()
+    id.parse::<core::CommitId>().py()
 }
 
 fn parse_opt(id: Option<&str>) -> PyResult<Option<core::CommitId>> {
@@ -24,7 +26,7 @@ fn parse_opt(id: Option<&str>) -> PyResult<Option<core::CommitId>> {
 }
 
 /// A finite number of seconds >= 0 (> 0 if `positive`).
-fn seconds(what: &str, seconds: f64, positive: bool) -> PyResult<Duration> {
+pub(crate) fn seconds(what: &str, seconds: f64, positive: bool) -> PyResult<Duration> {
     Duration::try_from_secs_f64(seconds)
         .ok()
         .filter(|d| !(positive && d.is_zero()))
@@ -50,10 +52,10 @@ fn with_remote<T: Send>(
 ) -> PyResult<T> {
     if let Ok(local) = remote.cast::<PyRepository>() {
         let repo = &local.get().inner;
-        py.detach(move || op(repo)).py()
+        py.compute(move || op(repo)).py()
     } else if let Ok(http) = remote.cast::<PyRemoteRepository>() {
         let repo = &http.get().inner;
-        py.detach(move || op(repo)).py()
+        py.compute(move || op(repo)).py()
     } else {
         Err(PyTypeError::new_err(format!(
             "remote must be a Repository or a RemoteRepository, not {}",
@@ -207,7 +209,7 @@ impl PyRepository {
     fn open_at(py: Python<'_>, path: PathBuf, timeout: f64, create: bool) -> PyResult<Self> {
         let duration = lock_timeout(timeout)?;
         let inner = py
-            .detach(move || {
+            .compute(move || {
                 if create {
                     core::Repository::init(path)
                 } else {
@@ -225,7 +227,7 @@ impl PyRepository {
     /// The version that ref `name` points to, if there is such a ref.
     fn tip(&self, py: Python<'_>, name: &str) -> PyResult<Option<core::Snapshot>> {
         let repo = &self.inner;
-        py.detach(|| match repo.checkout(name) {
+        py.compute(|| match repo.checkout(name) {
             Err(core::Error::RefNotFound(_)) => Ok(None),
             tip => tip.map(Some),
         })
@@ -294,7 +296,7 @@ impl PyRepository {
             return Ok(false);
         };
         let repo = &self.inner;
-        Ok(py.detach(move || repo.contains(id)))
+        py.compute(move || repo.contains(id))
     }
 
     /// Stores every commit of ``snapshot``'s history that is not stored yet, with those of the
@@ -303,7 +305,7 @@ impl PyRepository {
     /// from now.
     fn store(&self, py: Python<'_>, snapshot: PyRef<'_, PySnapshot>) -> PyResult<String> {
         let (repo, snap) = (&self.inner, snapshot.inner.clone());
-        Ok(py.detach(move || repo.store(&snap)).py()?.to_string())
+        Ok(py.compute(move || repo.store(&snap)).py()?.to_string())
     }
 
     /// The version ``commit_id`` as a Snapshot. Every commit object read is verified against its
@@ -315,26 +317,24 @@ impl PyRepository {
     /// its ``version_id`` to ``revert``.
     fn load(&self, py: Python<'_>, commit_id: &str) -> PyResult<PySnapshot> {
         let (repo, id) = (&self.inner, parse_id(commit_id)?);
-        let inner = py.detach(move || repo.load(id)).py()?;
+        let inner = py.compute(move || repo.load(id)).py()?;
         Ok(PySnapshot { inner })
     }
 
     /// The commits of ``commit_id``'s history, oldest first: every commit once and after those it
     /// builds on. For a merge that is the history of its parent, then what the merge brought in,
     /// then the merge.
-    fn log(&self, py: Python<'_>, commit_id: &str) -> PyResult<Vec<PyCommitInfo>> {
+    fn log<'py>(&self, py: Python<'py>, commit_id: &str) -> PyResult<Bound<'py, PyList>> {
         let (repo, id) = (&self.inner, parse_id(commit_id)?);
-        let commits = py.detach(move || repo.log(id)).py()?;
-        Ok(commits
-            .into_iter()
-            .map(|c| PyCommitInfo {
-                commit_id: c.id.to_string(),
-                parent: c.parent.map(|p| p.to_string()),
-                merged: c.merged.map(|m| m.to_string()),
-                message: c.message,
-                timestamp: c.timestamp,
-            })
-            .collect())
+        let commits = py.compute(move || repo.log(id)).py()?;
+        let info = |c: core::CommitInfo| PyCommitInfo {
+            commit_id: c.id.to_string(),
+            parent: c.parent.map(|p| p.to_string()),
+            merged: c.merged.map(|m| m.to_string()),
+            message: c.message,
+            timestamp: c.timestamp,
+        };
+        list(py, commits.into_iter().map(info))
     }
 
     /// Whether the history of commit ``descendant`` holds commit ``ancestor``: whether they are
@@ -343,13 +343,13 @@ impl PyRepository {
     fn is_ancestor(&self, py: Python<'_>, ancestor: &str, descendant: &str) -> PyResult<bool> {
         let (a, d) = (parse_id(ancestor)?, parse_id(descendant)?);
         let repo = &self.inner;
-        py.detach(move || repo.is_ancestor(a, d)).py()
+        py.compute(move || repo.is_ancestor(a, d)).py()
     }
 
     /// ``{ref name: commit ID}`` for every ref, sorted by name.
     fn refs<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let repo = &self.inner;
-        let refs = py.detach(move || repo.refs()).py()?;
+        let refs = py.compute(move || repo.refs()).py()?;
         let out = PyDict::new(py);
         for (name, id) in refs {
             out.set_item(name, id.to_string())?;
@@ -363,7 +363,7 @@ impl PyRepository {
     fn get_ref(&self, py: Python<'_>, name: &str) -> PyResult<Option<String>> {
         let repo = &self.inner;
         Ok(py
-            .detach(move || repo.get_ref(name))
+            .compute(move || repo.get_ref(name))
             .py()?
             .map(|id| id.to_string()))
     }
@@ -386,13 +386,14 @@ impl PyRepository {
     ) -> PyResult<()> {
         let (new, expected) = (parse_opt(commit_id)?, parse_opt(expected)?);
         let repo = &self.inner;
-        py.detach(move || repo.update_ref(name, new, expected)).py()
+        py.compute(move || repo.update_ref(name, new, expected))
+            .py()
     }
 
     /// The version ref ``name`` points to (RefNotFoundError if there is none).
     fn checkout(&self, py: Python<'_>, name: &str) -> PyResult<PySnapshot> {
         let repo = &self.inner;
-        let inner = py.detach(move || repo.checkout(name)).py()?;
+        let inner = py.compute(move || repo.checkout(name)).py()?;
         Ok(PySnapshot { inner })
     }
 
@@ -415,7 +416,7 @@ impl PyRepository {
         base: Option<&str>,
     ) -> PyResult<PySnapshot> {
         let (base, snap, repo) = (parse_opt(base)?, snapshot.inner.clone(), &self.inner);
-        let inner = py.detach(move || repo.publish(name, &snap, base)).py()?;
+        let inner = py.compute(move || repo.publish(name, &snap, base)).py()?;
         Ok(PySnapshot { inner })
     }
 
@@ -428,21 +429,20 @@ impl PyRepository {
     /// neither descends from the tip nor has merged it. Returns the published version.
     fn update(&self, py: Python<'_>, name: &str, edit: Py<PyAny>) -> PyResult<PySnapshot> {
         let repo = &self.inner;
-        let result = py.detach(|| {
-            repo.update(name, |tip| {
-                Python::attach(|py| {
-                    let arg = tip.map(|t| PySnapshot { inner: t.clone() });
-                    let out = edit.bind(py).call1((arg,)).map_err(UpdateFailure::Python)?;
-                    match out.cast::<PySnapshot>() {
-                        Ok(snap) => Ok(snap.get().inner.clone()),
-                        Err(_) => Err(UpdateFailure::Python(PyTypeError::new_err(format!(
-                            "the update function must return a Snapshot, not {}",
-                            type_name(&out)
-                        )))),
-                    }
-                })
+        let edit = |tip: Option<&core::Snapshot>| {
+            Python::attach(|py| {
+                let arg = tip.map(|t| PySnapshot { inner: t.clone() });
+                let out = edit.bind(py).call1((arg,)).map_err(UpdateFailure::Python)?;
+                match out.cast::<PySnapshot>() {
+                    Ok(snap) => Ok(snap.get().inner.clone()),
+                    Err(_) => Err(UpdateFailure::Python(PyTypeError::new_err(format!(
+                        "the update function must return a Snapshot, not {}",
+                        type_name(&out)
+                    )))),
+                }
             })
-        });
+        };
+        let result = py.compute(|| repo.update(name, |tip| shield(|| edit(tip))))?;
         match result {
             Ok(inner) => Ok(PySnapshot { inner }),
             Err(UpdateFailure::Core(e)) => Err(to_py_err(e)),
@@ -508,7 +508,7 @@ impl PyRepository {
     /// refs where they were. The moves are atomic one by one, not together.
     fn clone_to(&self, py: Python<'_>, path: PathBuf) -> PyResult<PyRepository> {
         let repo = &self.inner;
-        let inner = py.detach(move || repo.clone_to(path)).py()?;
+        let inner = py.compute(move || repo.clone_to(path)).py()?;
         Ok(PyRepository {
             inner,
             lock_timeout: self.lock_timeout,
@@ -623,7 +623,7 @@ impl PyRepository {
             .with_min_age(seconds("min_age_seconds", min_age_seconds, false)?)
             .with_dry_run(dry_run);
         let repo = &self.inner;
-        let inner = py.detach(move || repo.gc(&options)).py()?;
+        let inner = py.compute(move || repo.gc(&options)).py()?;
         Ok(PyGcReport { inner })
     }
 
@@ -652,7 +652,7 @@ impl PyRepository {
         #[pyo3(from_py_with = arg::keep_last)] keep_last: usize,
     ) -> PyResult<PySnapshot> {
         let repo = &self.inner;
-        let inner = py.detach(move || repo.compact_ref(name, keep_last)).py()?;
+        let inner = py.compute(move || repo.compact_ref(name, keep_last)).py()?;
         Ok(PySnapshot { inner })
     }
 
@@ -745,7 +745,7 @@ impl PyRemoteRepository {
     /// ``{ref name: commit ID}`` for every ref of the remote repository, sorted by name.
     fn refs<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let remote = &self.inner;
-        let refs = py.detach(move || remote.remote_refs()).py()?;
+        let refs = py.compute(move || remote.remote_refs()).py()?;
         let out = PyDict::new(py);
         for (name, id) in refs {
             out.set_item(name, id.to_string())?;
@@ -757,7 +757,7 @@ impl PyRemoteRepository {
     fn get_ref(&self, py: Python<'_>, name: &str) -> PyResult<Option<String>> {
         let remote = &self.inner;
         Ok(py
-            .detach(move || remote.remote_ref(name))
+            .compute(move || remote.remote_ref(name))
             .py()?
             .map(|id| id.to_string()))
     }
@@ -848,7 +848,8 @@ impl PyRepositoryServer {
     /// connections are closed and not waited for), and waits up to ``timeout`` seconds for the
     /// requests being executed to complete, with their replies, ref updates and lock files.
     /// Returns whether they all completed in time. A server stopped already (by ``stop()``,
-    /// which does not wait) returns True at once.
+    /// which does not wait) returns True at once. Ctrl+C ends the wait and leaves the server
+    /// stopped.
     #[pyo3(signature = (timeout = 30.0))]
     fn drain(
         &self,
@@ -856,15 +857,16 @@ impl PyRepositoryServer {
         #[pyo3(from_py_with = arg::timeout)] timeout: f64,
     ) -> PyResult<bool> {
         let timeout = seconds("timeout", timeout, false)?;
+        cancel::check(py)?;
         let server = self
             .server
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
-        Ok(match server {
-            Some(server) => py.detach(move || server.drain(timeout)),
-            None => true,
-        })
+        match server {
+            Some(server) => py.compute(move || server.drain(timeout)),
+            None => Ok(true),
+        }
     }
 
     /// Blocks until the server is stopped (by another thread), or for at most ``timeout``
@@ -895,7 +897,7 @@ impl PyRepositoryServer {
                 None => Duration::from_millis(50),
             };
             py.detach(move || std::thread::sleep(pause));
-            py.check_signals()?;
+            cancel::check(py)?;
         }
     }
 
@@ -1014,10 +1016,8 @@ impl PyTransaction {
         }
         let repo = &self.repo.get().inner;
         let (name, message, timestamp) = (&self.name, &self.message, self.timestamp);
-        let mut guard = graph.get().lock(py)?;
-        let workspace: &mut core::Graph = &mut guard;
-        let published = py
-            .detach(move || -> core::Result<Option<core::Snapshot>> {
+        let publish = |workspace: &mut core::Graph| {
+            py.compute(move || -> core::Result<Option<core::Snapshot>> {
                 // A new ref whose block neither edited nor committed: nothing to publish.
                 if base.is_none()
                     && workspace.parent_id().is_none()
@@ -1039,8 +1039,9 @@ impl PyTransaction {
                         .map(Some),
                 }
             })
-            .py()?;
-        self.state = TxState::Committed(published);
+            .py()
+        };
+        self.state = TxState::Committed(graph.get().taken(py, publish)?);
         Ok(false)
     }
 

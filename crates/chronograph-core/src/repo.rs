@@ -63,6 +63,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::attrs::Value;
+use crate::cancel::{self, Aside, poll};
 use crate::codec::{Reader, invalid, put_bytes, put_value, put_varint, unzigzag, zigzag};
 use crate::diff::{GraphDiff, commit_diff};
 use crate::error::{Error, Result};
@@ -237,6 +238,7 @@ fn newest_held<'a>(a: &'a VersionMeta, b: &VersionMeta) -> Option<&'a VersionMet
         while let Some(version) = next
             && visited.insert(version.seq)
         {
+            poll();
             // Equal commits have equally many ancestors.
             if let Some(back) = a.depth.checked_sub(version.depth) {
                 let back = back as usize;
@@ -308,12 +310,14 @@ fn encode_changes(out: &mut Vec<u8>, d: &GraphDiff) {
     for nodes in [&d.added_nodes, &d.removed_nodes] {
         put_varint(out, nodes.len() as u64);
         for n in nodes {
+            poll();
             put_bytes(out, n.as_bytes());
         }
     }
     for edges in [&d.added_edges, &d.removed_edges] {
         put_varint(out, edges.len() as u64);
         for (u, v, w) in edges {
+            poll();
             put_bytes(out, u.as_bytes());
             put_bytes(out, v.as_bytes());
             put_varint(out, *w);
@@ -321,6 +325,7 @@ fn encode_changes(out: &mut Vec<u8>, d: &GraphDiff) {
     }
     put_varint(out, d.weight_changes.len() as u64);
     for (u, v, a, b) in &d.weight_changes {
+        poll();
         put_bytes(out, u.as_bytes());
         put_bytes(out, v.as_bytes());
         put_varint(out, *a);
@@ -328,6 +333,7 @@ fn encode_changes(out: &mut Vec<u8>, d: &GraphDiff) {
     }
     put_varint(out, d.node_attr_changes.len() as u64);
     for (n, k, a, b) in &d.node_attr_changes {
+        poll();
         put_bytes(out, n.as_bytes());
         put_bytes(out, k.as_bytes());
         put_option(out, a);
@@ -335,6 +341,7 @@ fn encode_changes(out: &mut Vec<u8>, d: &GraphDiff) {
     }
     put_varint(out, d.edge_attr_changes.len() as u64);
     for (u, v, k, a, b) in &d.edge_attr_changes {
+        poll();
         put_bytes(out, u.as_bytes());
         put_bytes(out, v.as_bytes());
         put_bytes(out, k.as_bytes());
@@ -344,6 +351,7 @@ fn encode_changes(out: &mut Vec<u8>, d: &GraphDiff) {
 }
 
 fn name(r: &mut Reader<'_>, what: &str) -> Result<Arc<str>> {
+    poll();
     Ok(Arc::from(r.text(what)?))
 }
 
@@ -679,6 +687,7 @@ fn transient(e: &io::Error) -> bool {
 fn retrying<T>(mut f: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     let mut attempts = 0;
     loop {
+        cancel::check();
         match f() {
             Err(e) if transient(&e) && attempts < 200 => {
                 attempts += 1;
@@ -710,6 +719,7 @@ fn write_atomic(
     keep_existing: bool,
     ready: impl Fn() -> Result<()>,
 ) -> Result<bool> {
+    let _finish = Aside::new();
     let dir = parent_dir(path);
     let mut restarts = 0;
     loop {
@@ -1069,6 +1079,7 @@ impl LockFile {
                     if start.elapsed() >= timeout {
                         return Err(Error::Locked(path.display().to_string()));
                     }
+                    cancel::check();
                     std::thread::sleep(pause);
                     pause = (pause * 2).min(Duration::from_millis(20));
                 }
@@ -1088,7 +1099,9 @@ impl LockFile {
 
 impl Drop for LockFile {
     fn drop(&mut self) {
-        // Left behind, it would keep out every writer until somebody deletes it by hand.
+        // Left behind, it would keep out every writer until somebody deletes it by hand. So nothing
+        // stops this either.
+        let _finish = Aside::new();
         let _ = retrying(|| fs::remove_file(&self.0));
     }
 }
@@ -1408,6 +1421,7 @@ impl Repository {
     /// commits), what follows on it is left out, `load` rebuilds it on the remembered one, and
     /// `None` is returned (unless the tip's commit is remembered).
     fn remember(&self, snapshot: &Snapshot) -> Option<Remembered> {
+        let _finish = Aside::new();
         let tip = &snapshot.inner.meta;
         let mut loaded = self.loaded();
         let new = contained_until(tip, |v| loaded.contains_key(&known_id(v)));
@@ -1473,6 +1487,7 @@ impl Repository {
             return Ok(self.touch(id).unwrap_or(true));
         }
         for meta in missing.into_iter().rev() {
+            cancel::check();
             let object = encode_object(snapshot, meta);
             match self.write_object(known_id(meta), known_links(meta), &object) {
                 Err(Error::CommitNotFound(_)) => return Ok(false),
@@ -1547,6 +1562,7 @@ impl Repository {
         let mut known: HashMap<CommitId, Remembered> = HashMap::new();
         let mut forgotten = false;
         let order = {
+            let _aside = Aside::new(); // Nothing stops this while it holds the lock.
             let loaded = self.loaded();
             let links = |c| {
                 if let Some(version) = loaded.get(&c) {
@@ -1968,6 +1984,7 @@ impl Repository {
                 Err(Error::Locked(_)) if begun.elapsed() < self.lock_timeout => {
                     use std::hash::BuildHasher;
                     let random = std::hash::RandomState::new().hash_one(name);
+                    cancel::check();
                     std::thread::sleep(Duration::from_micros(random % pause));
                     pause = (pause * 2).min(20_000);
                 }
@@ -2031,6 +2048,7 @@ impl Repository {
         };
         #[cfg(test)]
         tests::step("ref: locked");
+        let _finish = Aside::new();
         let actual = self.get_ref(name)?;
         let refused = if actual != expected {
             Some(conflict(actual))
@@ -2509,6 +2527,8 @@ impl Repository {
             }
         }
         check_new_refs(&new)?;
+        // Once the refs begin to move, they all do.
+        let _finish = Aside::new();
         for (name, id) in &refs {
             copying(remote, self, *id, true, || {
                 Repository::fast_forward(self, name, *id)
@@ -2623,6 +2643,7 @@ fn oldest_first(
     let mut visited: HashMap<CommitId, bool> = HashMap::new();
     let mut stack: Vec<CommitId> = starts.iter().rev().copied().collect();
     while let Some(&c) = stack.last() {
+        poll();
         if let Some(done) = visited.get_mut(&c) {
             stack.pop();
             if !std::mem::replace(done, true) {
@@ -2788,6 +2809,7 @@ fn transfer_at_most<A: Remote + ?Sized, B: Remote + ?Sized>(
         let stored: HashSet<CommitId> = present.filter(|p| p.1).map(|p| p.0).collect();
         let mut next = VecDeque::from(starts);
         while let Some(c) = next.pop_front() {
+            poll();
             match links.get(&c) {
                 _ if !matches!(found.get(&c), None | Some(Found::Linked)) => {}
                 _ if stored.contains(&c) => {
@@ -2835,6 +2857,7 @@ fn transfer_at_most<A: Remote + ?Sized, B: Remote + ?Sized>(
         }
         let mut batch = Vec::with_capacity(objects.len());
         for (bytes, &c) in objects.into_iter().zip(wanted) {
+            poll();
             let links = verify_object(c, &bytes)?;
             if found.get(&c) != Some(&Found::Missing(links)) {
                 return Err(invalid(format!(

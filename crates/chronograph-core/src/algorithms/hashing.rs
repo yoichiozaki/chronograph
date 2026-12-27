@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use super::frozen::Frozen;
 use super::{NodeMap, to_map};
+use crate::cancel::Ticker;
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 
@@ -76,6 +77,7 @@ fn compress(h: &mut [u64; 8], block: &[u8; 128], t: u128, last: bool) {
 /// Unkeyed BLAKE2b of `data` with a `size`-byte digest (`1..=64`): the full 64-byte state,
 /// whose first `size` bytes are the digest.
 fn blake2b_state(data: &[u8], size: usize) -> [u8; 64] {
+    let ticker = Ticker::new();
     let mut h = IV;
     h[0] ^= 0x0101_0000 ^ size as u64;
     let full = if data.is_empty() {
@@ -84,6 +86,7 @@ fn blake2b_state(data: &[u8], size: usize) -> [u8; 64] {
         (data.len() - 1) / 128
     };
     for (i, block) in data[..full * 128].as_chunks::<128>().0.iter().enumerate() {
+        ticker.tick();
         compress(&mut h, block, ((i + 1) * 128) as u128, false);
     }
     let rest = &data[full * 128..];
@@ -131,6 +134,7 @@ fn initial(
             .ids
             .iter()
             .map(|id| {
+                g.tick();
                 map.get(&**id)
                     .cloned()
                     .ok_or_else(|| Error::InvalidArgument(format!("node {id:?} has no label")))
@@ -212,13 +216,16 @@ pub fn weisfeiler_lehman_graph_hash(
         labels = step(&g, &labels, weighted, digest_size);
         let mut counter: BTreeMap<&str, usize> = BTreeMap::new();
         for l in &labels {
+            g.tick();
             *counter.entry(l.as_str()).or_insert(0) += 1;
         }
-        counts.extend(counter.into_iter().map(|(l, c)| (l.to_string(), c)));
+        let counter = counter.into_iter().inspect(|_| g.tick());
+        counts.extend(counter.map(|(l, c)| (l.to_string(), c)));
     }
     // Python's repr of the tuple of (label, count) pairs.
     let items: Vec<String> = counts
         .iter()
+        .inspect(|_| g.tick())
         .map(|(l, c)| format!("('{l}', {c})"))
         .collect();
     let text = match items.len() {
@@ -256,6 +263,7 @@ pub fn weisfeiler_lehman_subgraph_hashes(
     for _ in 0..rounds {
         labels = step(&g, &labels, weighted, digest_size);
         for (v, l) in labels.iter().enumerate() {
+            g.tick();
             hashes[v].push(l.clone());
         }
     }

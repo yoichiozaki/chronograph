@@ -5,6 +5,7 @@ use super::cliques::{max_clique_of, simple_adj};
 use super::frozen::Frozen;
 use super::rng::Rng;
 use super::{NodeMap, require_undirected, to_map};
+use crate::cancel::Ticker;
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 
@@ -14,7 +15,9 @@ fn greedy(adj: &[Vec<usize>], order: &[usize]) -> Vec<usize> {
     let n = adj.len();
     let mut color = vec![usize::MAX; n];
     let mut seen = vec![usize::MAX; n + 1];
+    let ticker = Ticker::new();
     for (step, &v) in order.iter().enumerate() {
+        ticker.tick_by(1 + adj[v].len() / 64);
         for &u in &adj[v] {
             if color[u] != usize::MAX && color[u] <= n {
                 seen[color[u]] = step;
@@ -29,6 +32,7 @@ fn bfs_or_dfs_order(adj: &[Vec<usize>], dfs: bool) -> Vec<usize> {
     let n = adj.len();
     let mut seen = vec![false; n];
     let mut order = Vec::with_capacity(n);
+    let ticker = Ticker::new();
     for s in 0..n {
         if seen[s] {
             continue;
@@ -38,6 +42,7 @@ fn bfs_or_dfs_order(adj: &[Vec<usize>], dfs: bool) -> Vec<usize> {
         if dfs {
             let mut stack: Vec<(usize, usize)> = vec![(s, 0)];
             while let Some(&(v, pos)) = stack.last() {
+                ticker.tick();
                 if pos == adj[v].len() {
                     stack.pop();
                     continue;
@@ -55,6 +60,7 @@ fn bfs_or_dfs_order(adj: &[Vec<usize>], dfs: bool) -> Vec<usize> {
         } else {
             let mut head = order.len() - 1;
             while head < order.len() {
+                ticker.tick();
                 let v = order[head];
                 head += 1;
                 for &u in &adj[v] {
@@ -76,6 +82,7 @@ fn smallest_last(adj: &[Vec<usize>]) -> Vec<usize> {
 }
 
 fn independent_set_order(adj: &[Vec<usize>]) -> Vec<usize> {
+    let ticker = Ticker::new();
     let n = adj.len();
     let mut remaining = vec![true; n];
     let mut left = n;
@@ -86,9 +93,12 @@ fn independent_set_order(adj: &[Vec<usize>]) -> Vec<usize> {
         let mut available = remaining.clone();
         let mut set = Vec::new();
         loop {
-            let pick = (0..n)
-                .filter(|&v| available[v])
-                .min_by_key(|&v| (adj[v].iter().filter(|&&u| available[u]).count(), v));
+            ticker.tick_by(n / 32);
+            let free = |v: usize| {
+                ticker.tick();
+                (adj[v].iter().filter(|&&u| available[u]).count(), v)
+            };
+            let pick = (0..n).filter(|&v| available[v]).min_by_key(|&v| free(v));
             let Some(v) = pick else { break };
             set.push(v);
             available[v] = false;
@@ -106,6 +116,7 @@ fn independent_set_order(adj: &[Vec<usize>]) -> Vec<usize> {
 }
 
 fn dsatur_order(adj: &[Vec<usize>], deg: &[usize]) -> Vec<usize> {
+    let ticker = Ticker::new();
     // NetworkX's saturation_largest_first: first the node of largest degree, then repeatedly
     // the uncolored node with the most distinct neighbor colors, ties by degree then ID.
     let n = adj.len();
@@ -113,6 +124,7 @@ fn dsatur_order(adj: &[Vec<usize>], deg: &[usize]) -> Vec<usize> {
     let mut sat: Vec<std::collections::BTreeSet<usize>> = vec![Default::default(); n];
     let mut order = Vec::with_capacity(n);
     for step in 0..n {
+        ticker.tick_by(1 + n / 16);
         let v = if step == 0 {
             (0..n)
                 .max_by_key(|&v| (deg[v], std::cmp::Reverse(v)))
@@ -212,6 +224,7 @@ pub fn optimal_coloring(snapshot: &Snapshot) -> Result<NodeMap<usize>> {
 }
 
 fn exact_coloring(g: &Frozen) -> (usize, Vec<usize>) {
+    let ticker = Ticker::new();
     let adj = simple_adj(g);
     let n = adj.len();
     if n == 0 {
@@ -232,6 +245,7 @@ fn exact_coloring(g: &Frozen) -> (usize, Vec<usize>) {
     }
     let pick = |color: &[usize]| -> Option<usize> {
         (0..n).filter(|&v| color[v] == usize::MAX).max_by_key(|&v| {
+            ticker.tick();
             let mut seen: Vec<usize> = adj[v]
                 .iter()
                 .filter(|&&u| color[u] != usize::MAX)
@@ -249,6 +263,7 @@ fn exact_coloring(g: &Frozen) -> (usize, Vec<usize>) {
         stack.push((v, 0, clique.len()));
     }
     'search: while let Some(frame) = stack.last_mut() {
+        ticker.tick();
         let (v, before) = (frame.0, frame.2);
         color[v] = usize::MAX;
         // Colors below `before` reuse a color; `before` opens a new one, allowed only while the

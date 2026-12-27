@@ -3,6 +3,7 @@
 
 use super::components::tarjan;
 use super::{Edge, require_directed, to_edge};
+use crate::cancel::{self, Ticker};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 
@@ -62,6 +63,7 @@ pub fn feedback_arc_set(snapshot: &Snapshot, weighted: bool, exact: bool) -> Res
             position[i] = p;
         }
         for i in 0..k {
+            g.tick();
             for &(j, _) in &out[i] {
                 if position[i] > position[j] {
                     arcs.push(to_edge(&g, members[i], members[j]));
@@ -69,14 +71,16 @@ pub fn feedback_arc_set(snapshot: &Snapshot, weighted: bool, exact: bool) -> Res
             }
         }
     }
-    arcs.sort();
+    cancel::sort(&mut arcs);
     Ok(arcs)
 }
 
 /// The Eades–Lin–Smyth ordering of one component.
 fn els_order(out: &[Vec<(usize, i128)>], k: usize) -> Vec<usize> {
+    let ticker = Ticker::new();
     let mut inc: Vec<Vec<(usize, i128)>> = vec![Vec::new(); k];
     for (i, list) in out.iter().enumerate() {
+        ticker.tick_by(1 + list.len() / 4);
         for &(j, x) in list {
             inc[j].push((i, x));
         }
@@ -86,6 +90,7 @@ fn els_order(out: &[Vec<(usize, i128)>], k: usize) -> Vec<usize> {
     let mut indeg: Vec<usize> = inc.iter().map(Vec::len).collect();
     let mut delta: Vec<i128> = (0..k)
         .map(|i| {
+            ticker.tick();
             out[i].iter().map(|&(_, x)| x).sum::<i128>()
                 - inc[i].iter().map(|&(_, x)| x).sum::<i128>()
         })
@@ -97,6 +102,7 @@ fn els_order(out: &[Vec<(usize, i128)>], k: usize) -> Vec<usize> {
                   outdeg: &mut Vec<usize>,
                   indeg: &mut Vec<usize>,
                   delta: &mut Vec<i128>| {
+        ticker.tick_by(1 + (out[v].len() + inc[v].len()) / 32);
         alive[v] = false;
         for &(j, x) in &out[v] {
             if alive[j] {
@@ -114,6 +120,7 @@ fn els_order(out: &[Vec<(usize, i128)>], k: usize) -> Vec<usize> {
     while left > 0 {
         let mut progressed = true;
         while progressed {
+            ticker.tick_by(1 + k / 32);
             progressed = false;
             for v in 0..k {
                 if alive[v] && outdeg[v] == 0 {
@@ -150,6 +157,7 @@ fn els_order(out: &[Vec<(usize, i128)>], k: usize) -> Vec<usize> {
 
 /// An ordering of one component with the least total backward weight.
 fn exact_order(out: &[Vec<(usize, i128)>], k: usize) -> Result<Vec<usize>> {
+    let ticker = Ticker::new();
     if k > 20 {
         return Err(Error::InvalidArgument(format!(
             "the exact feedback arc set supports components of at most 20 nodes, got {k}"
@@ -167,6 +175,7 @@ fn exact_order(out: &[Vec<(usize, i128)>], k: usize) -> Result<Vec<usize>> {
             if s & (1 << v) != 0 {
                 continue;
             }
+            ticker.tick();
             // Arcs from v to nodes placed before it point backward.
             let back: i128 = out[v]
                 .iter()

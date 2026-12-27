@@ -15,6 +15,7 @@ use super::syntax::{BinOp, Clause, ClauseKind, Dir, Expr, NodePat, Pattern, Remo
 use super::value::{Slots, V, equal, err, labels};
 use super::view::GraphView;
 use crate::attrs::{Attrs, Value, check_value};
+use crate::cancel::{Large, Ticker, poll};
 use crate::error::{Error, Result};
 use crate::lookup::Kind;
 
@@ -804,13 +805,16 @@ impl Changes {
 
     /// Applies the changes: property values first, then labels added, then labels removed.
     fn apply(self, store: &mut Store) -> Result<()> {
+        let ticker = Ticker::new();
         let mut by_elem: BTreeMap<Elem, Vec<PropWrite>> = BTreeMap::new();
         for ((e, k), v) in self.props {
+            ticker.tick();
             by_elem.entry(e).or_default().push((k, v));
         }
         let mut nodes: BTreeMap<u32, Attrs> = BTreeMap::new();
         let node_attrs = |store: &Store, n: u32| store.node_attrs(n).cloned().unwrap_or_default();
         for (e, writes) in by_elem {
+            ticker.tick();
             match e {
                 Elem::Node(n) => {
                     let attrs = nodes.entry(n).or_insert_with(|| node_attrs(store, n));
@@ -843,14 +847,17 @@ impl Changes {
             }
         }
         for (n, added) in self.add {
+            ticker.tick();
             let attrs = nodes.entry(n).or_insert_with(|| node_attrs(store, n));
             store.counters.labels_added += add_labels(attrs, &added, store.id(n))?;
         }
         for (n, removed) in self.remove {
+            ticker.tick();
             let attrs = nodes.entry(n).or_insert_with(|| node_attrs(store, n));
             store.counters.labels_removed += remove_labels(attrs, &removed);
         }
         for (n, attrs) in nodes {
+            ticker.tick();
             store.set_node_attrs(n, attrs);
         }
         Ok(())
@@ -940,11 +947,13 @@ fn element(v: V, clause: &str) -> Result<Option<Elem>> {
 
 /// Applies `items` to `rows` at once (one `SET` clause, `ON CREATE SET` or `ON MATCH SET`).
 fn set_rows(store: &mut Store, at: Within<'_>, items: &[SetPlan<'_>], rows: &[Row]) -> Result<()> {
+    let ticker = Ticker::new();
     if items.is_empty() {
         return Ok(());
     }
     let mut changes = Changes::default();
     for row in rows {
+        ticker.tick();
         let scope = Scope::new(row, at.slots());
         for item in items {
             changes.record_set(&at.cx(store), &scope, item)?;
@@ -1084,8 +1093,10 @@ fn forget(v: &mut V, store: &Store, since: u64) {
 
 /// [`forget`] for the values of `rows`, if there were deletions.
 fn forget_in_rows(rows: &mut [Row], store: &Store, since: u64) {
+    let ticker = Ticker::new();
     if store.deletions() > since {
         for v in rows.iter_mut().flatten().flatten() {
+            ticker.tick();
             forget(v, store, since);
         }
     }
@@ -1121,8 +1132,10 @@ fn apply(
     params: &BTreeMap<String, Value>,
     plan: &Plan<'_>,
     op: &WriteOp<'_>,
-    mut rows: Vec<Row>,
+    rows: Vec<Row>,
 ) -> Result<Vec<Row>> {
+    let ticker = Ticker::new();
+    let mut rows = Large::new(rows);
     let at = Within {
         program,
         params,
@@ -1131,8 +1144,9 @@ fn apply(
     };
     match op {
         WriteOp::Create { patterns, .. } => {
-            for row in &mut rows {
+            for row in rows.iter_mut() {
                 for p in patterns {
+                    ticker.tick();
                     create_row(store, at, p, row, false)?;
                 }
             }
@@ -1143,7 +1157,10 @@ fn apply(
             on_create,
             on_match,
             ..
-        } => return merge_rows(store, at, matcher, pattern, on_create, on_match, rows),
+        } => {
+            let rows = rows.into_inner();
+            return merge_rows(store, at, matcher, pattern, on_create, on_match, rows);
+        }
         WriteOp::Set { items, .. } => set_rows(store, at, items, &rows)?,
         WriteOp::Remove { items, .. } => remove_from_rows(store, at, items, &rows)?,
         WriteOp::Delete {
@@ -1157,7 +1174,7 @@ fn apply(
             ..
         } => foreach_rows(store, at, list, (reads, *element, body), &mut rows)?,
     }
-    Ok(rows)
+    Ok(rows.into_inner())
 }
 
 /// `MERGE`, row by row, in order: each row sees what the rows before it created.
@@ -1173,8 +1190,9 @@ fn merge_rows(
     if store.multigraph() && !pattern.rels.is_empty() {
         return Err(Error::RequiresSimpleGraph);
     }
-    let mut out = Vec::with_capacity(rows.len());
-    for mut row in rows {
+    let mut out = Large::new(Vec::with_capacity(rows.len()));
+    let mut rows = Large::new(rows.into_iter());
+    for mut row in rows.by_ref() {
         let mut found: Vec<Row> = Vec::new();
         {
             let cx = at.cx(store);
@@ -1192,7 +1210,7 @@ fn merge_rows(
             out.extend(found);
         }
     }
-    Ok(out)
+    Ok(out.into_inner())
 }
 
 fn remove_from_rows(
@@ -1201,8 +1219,10 @@ fn remove_from_rows(
     items: &[RemovePlan<'_>],
     rows: &[Row],
 ) -> Result<()> {
+    let ticker = Ticker::new();
     let mut changes = Changes::default();
     for row in rows {
+        ticker.tick();
         let scope = Scope::new(row, at.slots());
         for item in items {
             changes.record_removal(&at.cx(store), &scope, item)?;
@@ -1218,9 +1238,11 @@ fn delete_rows(
     targets: &[&Expr],
     rows: &mut [Row],
 ) -> Result<()> {
+    let ticker = Ticker::new();
     let before = store.deletions();
     let (mut nodes, mut edges) = (BTreeSet::new(), BTreeSet::new());
     for row in &*rows {
+        ticker.tick();
         let scope = Scope::new(row, at.slots());
         for t in targets {
             let value = at.cx(store).eval(t, &scope, None)?;
@@ -1228,6 +1250,7 @@ fn delete_rows(
         }
     }
     for &n in &nodes {
+        ticker.tick();
         for e in store.incident(n) {
             if detach {
                 edges.insert(e);
@@ -1241,11 +1264,13 @@ fn delete_rows(
         }
     }
     for e in edges {
+        ticker.tick();
         if store.edge_alive(e) {
             store.delete_edge(e);
         }
     }
     for n in nodes {
+        ticker.tick();
         if store.node_alive(n) {
             store.delete_node(n);
         }
@@ -1284,6 +1309,7 @@ fn foreach_rows(
         let evaluated = store.deletions();
         let mut current = evaluated;
         for mut item in items {
+            poll();
             if store.deletions() > evaluated {
                 forget(&mut item, store, evaluated);
             }
@@ -1320,7 +1346,7 @@ pub(crate) fn run(
     program: &Program<'_>,
     params: &BTreeMap<String, Value>,
 ) -> Result<Vec<Vec<V>>> {
-    let mut results = Vec::new();
+    let mut results = Large::new(Vec::new());
     for part in &program.parts {
         let mut rows = vec![super::exec::unit_row(part)];
         let mut start = 0;
@@ -1339,7 +1365,7 @@ pub(crate) fn run(
             start = end + 1;
         }
     }
-    Ok(results)
+    Ok(results.into_inner())
 }
 
 /// Whether the clauses of `plan` (and of the `FOREACH` bodies in it) merge relationships, which

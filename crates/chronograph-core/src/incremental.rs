@@ -48,6 +48,7 @@ use std::sync::Arc;
 
 use crate::algorithms::portable::ln;
 use crate::attrs::{Value, check_value};
+use crate::cancel::{self, Ticker};
 use crate::diff::{GraphDiff, ValueChange, changed_values, diff};
 use crate::error::{Error, Result};
 use crate::graph::{Neighbors, Snapshot};
@@ -381,12 +382,14 @@ impl<'s> Push<'s> {
     /// Recomputes the sums and the residual of every node from the scores (`O(n + m)`), which
     /// resets the rounding bounds to those of this computation.
     fn recompute(&mut self, all: &[Handle]) {
+        let ticker = Ticker::new();
         let snapshot = self.snapshot;
         let state = snapshot.state();
         let d = self.d;
         let n = all.len() as f64;
         let (mut mass, mut dangling) = (Sum::default(), Sum::default());
         for &h in all {
+            ticker.tick();
             let xh = Self::get(&self.est.x, h);
             mass.add(xh);
             if state.out(h).is_empty() {
@@ -399,6 +402,7 @@ impl<'s> Push<'s> {
         let mut drift = 0.0;
         let mut inflow: HashMap<Handle, f64> = HashMap::with_capacity(all.len());
         for &u in all {
+            ticker.tick();
             let out = state.out(u);
             if out.is_empty() {
                 continue;
@@ -415,6 +419,7 @@ impl<'s> Push<'s> {
         let (mut residual, mut absolute) = (Sum::default(), Sum::default());
         let mut r = PVec::new();
         for &h in all {
+            ticker.tick();
             let into = inflow.get(&h).copied().unwrap_or(0.0);
             let (partial, first) = two_sum(level, into);
             let (value, second) = two_sum(partial, -Self::get(&self.est.x, h));
@@ -446,6 +451,7 @@ impl<'s> Push<'s> {
         strictness: f64,
         limit: u64,
     ) -> std::result::Result<bool, Stop> {
+        let ticker = Ticker::new();
         let snapshot = self.snapshot;
         let state = snapshot.state();
         let d = self.d;
@@ -469,6 +475,7 @@ impl<'s> Push<'s> {
             // Pushes never increase Σ|r| (each removes |r_v| and spreads at most d·|r_v|).
             let mut epoch_start = (self.pushes, self.est.absolute.value());
             while let Some(h) = queue.pop_front() {
+                ticker.tick();
                 queued.remove(&h);
                 let rv = Self::get(&self.est.r, h);
                 if rv.abs() <= eps {
@@ -588,6 +595,7 @@ impl PageRankIndex {
     /// `damping` in `[0, 1)`. `InvalidArgument` for other parameters (`tolerance > 0`);
     /// `NoConvergence` if the certificate cannot reach the tolerance within the work limit.
     pub fn build(snapshot: &Snapshot, damping: f64, tolerance: f64) -> Result<PageRankIndex> {
+        let ticker = Ticker::new();
         if !(damping.is_finite() && (0.0..1.0).contains(&damping)) {
             return Err(Error::InvalidArgument(format!(
                 "damping must lie in [0, 1) for a PageRank index, got {damping}"
@@ -620,6 +628,7 @@ impl PageRankIndex {
         };
         let start = 1.0 / n as f64;
         for &h in &all {
+            ticker.tick();
             push.est.x.set(h as usize, Some(start), &mut push.copies);
         }
         push.recompute(&all);
@@ -677,6 +686,7 @@ impl PageRankIndex {
         changes: &GraphDiff,
         target: &Snapshot,
     ) -> std::result::Result<PageRankIndex, (Stop, u64)> {
+        let ticker = Ticker::new();
         let (old, new) = (&self.snapshot, target);
         let d = self.damping;
         let n = old.node_count() as f64;
@@ -739,6 +749,7 @@ impl PageRankIndex {
         // A row u gives d·x_u/out to each out-neighbor, or spreads x_u evenly if dangling.
         let mut sparse: HashMap<Handle, f64> = HashMap::new();
         for &u in &rows {
+            ticker.tick();
             let xu = Push::get(&push.est.x, u);
             for (state, sign) in [(os, -1.0), (ns, 1.0)] {
                 if !state.contains(u) {
@@ -787,6 +798,7 @@ impl PageRankIndex {
         let mut seeds: Vec<(Handle, f64)> = sparse.into_iter().collect();
         seeds.sort_unstable_by(|a, b| by_id(&a.0, &b.0));
         for (h, delta) in seeds {
+            ticker.tick();
             if ns.contains(h) {
                 push.add_residual(h, delta);
                 queue.push(h);
@@ -910,6 +922,7 @@ impl std::fmt::Debug for LocalIndex {
 
 /// Nodes within `radius` hops of `seeds` in `snapshot`, ignoring direction.
 fn ball(snapshot: &Snapshot, seeds: &[Handle], radius: usize, out: &mut HashSet<Handle>) {
+    let ticker = Ticker::new();
     let state = snapshot.state();
     let directed = snapshot.is_directed();
     let mut frontier: Vec<Handle> = seeds
@@ -927,6 +940,7 @@ fn ball(snapshot: &Snapshot, seeds: &[Handle], radius: usize, out: &mut HashSet<
         }
         let mut next = Vec::new();
         for &h in &frontier {
+            ticker.tick();
             let around = state.out(h).iter().chain(if directed {
                 state.inc(h)
             } else {
@@ -966,6 +980,7 @@ impl LocalIndex {
         let mut copies = CopyStats::default();
         let all = snapshot.sorted_handles(&names);
         for &h in &all {
+            cancel::check(); // `f` may take any time.
             let v = storable::<E>(f(snapshot, names.get(h))?)?;
             values.set(h as usize, Some(v), &mut copies);
         }
@@ -1021,6 +1036,7 @@ impl LocalIndex {
         let mut copies = CopyStats::default();
         let (mut recomputed, mut removed) = (0, 0);
         for h in ordered {
+            cancel::check();
             if new.state().contains(h) {
                 let v = storable::<E>(f(new, names.get(h))?)?;
                 values.set(h as usize, Some(v), &mut copies);

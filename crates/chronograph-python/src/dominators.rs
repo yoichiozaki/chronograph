@@ -4,6 +4,7 @@ use chronograph_core as core;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
+use crate::cancel::{Compute, dict};
 use crate::{IntoPyResult, PySnapshot, cannot_pickle, changes_to_dict, check_id, parse_policy};
 
 fn dominator_stats<'py>(py: Python<'py>, s: &core::DominatorStats) -> PyResult<Bound<'py, PyDict>> {
@@ -101,12 +102,8 @@ impl PyDominators {
     /// root, in ID order: the result of dominator_tree() on this version.
     fn tree<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let me = self.inner.clone();
-        let pairs = py.detach(move || me.tree());
-        let d = PyDict::new(py);
-        for (n, idom) in &pairs {
-            d.set_item(&**n, &**idom)?;
-        }
-        Ok(d)
+        let pairs = py.compute(move || me.tree())?;
+        dict(py, pairs.iter().map(|(n, idom)| (&**n, &**idom)))
     }
 
     /// The same index with another update policy for future at() calls. O(1).
@@ -121,7 +118,7 @@ impl PyDominators {
     /// recomputed). SourceMissingError if the root was removed.
     fn at(&self, py: Python<'_>, target: PyRef<'_, PySnapshot>) -> PyResult<PyDominators> {
         let (me, snap) = (self.inner.clone(), target.inner.clone());
-        let inner = py.detach(move || me.at(&snap)).py()?;
+        let inner = py.compute(move || me.at(&snap)).py()?;
         Ok(PyDominators { inner })
     }
 
@@ -134,7 +131,7 @@ impl PyDominators {
         other: PyRef<'_, PyDominators>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let (a, b) = (self.inner.clone(), other.inner.clone());
-        let changes = py.detach(move || a.diff(&b)).py()?;
+        let changes = py.compute(move || a.diff(&b)).py()?;
         changes_to_dict(py, changes, |idom| idom.map(|d| d.to_string()))
     }
 
@@ -178,7 +175,7 @@ pub(crate) fn dominators(
     let (snap, r) = (snapshot.inner.clone(), check_id(root, "root")?);
     let policy = parse_policy(policy)?;
     let inner = py
-        .detach(move || core::Dominators::build_with(&snap, &r, policy))
+        .compute(move || core::Dominators::build_with(&snap, &r, policy))
         .py()?;
     Ok(PyDominators { inner })
 }

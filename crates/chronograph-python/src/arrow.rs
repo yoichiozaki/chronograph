@@ -14,6 +14,7 @@ use pyo3::buffer::PyBuffer;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 
+use crate::cancel::Compute;
 use crate::{PyGraph, PySnapshot, Weight, cannot_pickle, exc, quoted, to_py_err};
 
 fn malformed(what: &str) -> PyErr {
@@ -584,6 +585,13 @@ impl Refusal {
     }
 }
 
+/// Every loop over rows calls it for each of them, so that it can be stopped.
+fn tick(row: usize) {
+    if row.is_multiple_of(64) {
+        core::cancel::poll();
+    }
+}
+
 /// Reads the rows of a batch in order, up to the first that cannot be read.
 fn read_rows<'a, T>(
     parts: &'a [Rows],
@@ -592,6 +600,7 @@ fn read_rows<'a, T>(
     let mut out = Vec::with_capacity(parts.iter().map(|p| p.len).sum());
     for part in parts {
         for i in 0..part.len {
+            tick(i);
             match read(part, i) {
                 Ok(row) => out.push(row),
                 Err(cause) => {
@@ -730,10 +739,11 @@ fn _arrow_add_nodes(
     parts: Vec<PyRows<'_>>,
 ) -> PyResult<()> {
     let parts = Rows::read(parts, names.len())?;
-    let mut guard = graph.lock(py)?;
-    let g: &mut core::Graph = &mut guard;
-    py.detach(|| add_nodes(g, &parts, &names))
-        .map_err(|r| r.error("nodes", first, &names))
+    graph.taken(py, |g| {
+        graph
+            .edit(py, || add_nodes(g, &parts, &names))?
+            .map_err(|r| r.error("nodes", first, &names))
+    })
 }
 
 /// Adds a batch of rows of the edge table to the workspace that `from_arrow` fills (see
@@ -748,10 +758,11 @@ fn _arrow_add_edges(
     default_weight: Weight,
 ) -> PyResult<()> {
     let parts = Rows::read(parts, names.len())?;
-    let mut guard = graph.lock(py)?;
-    let g: &mut core::Graph = &mut guard;
-    py.detach(|| add_edges(g, &parts, &names, default_weight.0))
-        .map_err(|r| r.error("edges", first, &names))
+    graph.taken(py, |g| {
+        graph
+            .edit(py, || add_edges(g, &parts, &names, default_weight.0))?
+            .map_err(|r| r.error("edges", first, &names))
+    })
 }
 
 // --- writing ----------------------------------------------------------------------------------
@@ -1095,7 +1106,8 @@ fn columns<T>(
 ) -> core::Result<Vec<Chunks>> {
     let mut kinds: BTreeMap<Arc<str>, Kind> = BTreeMap::new();
     let mut values = 0u128;
-    for row in rows {
+    for (i, row) in rows.iter().enumerate() {
+        tick(i);
         for (name, value) in attrs_of(row) {
             values += filled(value) as u128;
             field(&mut kinds, name).include(value).map_err(|e| {
@@ -1126,7 +1138,8 @@ fn columns<T>(
         .into_iter()
         .map(|(name, kind)| (name.clone(), Chunks::new(&name, kind, limit)))
         .collect();
-    for row in rows {
+    for (i, row) in rows.iter().enumerate() {
+        tick(i);
         fill(row, &mut fixed)?;
         let mut attrs = attrs_of(row).iter().peekable();
         for (name, chunks) in &mut attributes {
@@ -1209,7 +1222,7 @@ fn _arrow_tables(
     let s = snapshot.inner.clone();
     let limit = limit.min(i32::MAX as usize);
     let (edges, nodes) = py
-        .detach(move || tables(&s, &names, limit))
+        .compute(move || tables(&s, &names, limit))?
         .map_err(to_py_err)?;
     let table = |columns: Vec<Chunks>| -> PyResult<Vec<PyChunks>> {
         columns.into_iter().map(|c| c.into_py(py)).collect()

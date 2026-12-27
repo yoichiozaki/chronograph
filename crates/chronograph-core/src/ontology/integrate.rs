@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use crate::attrs::{Attrs, Value};
+use crate::cancel;
 use crate::error::{Error, Result};
 use crate::graph::{Graph, Snapshot};
 use crate::multi::record;
@@ -49,8 +50,10 @@ fn quads_to_add(a: &Snapshot, b: &Snapshot, part: Part) -> Result<Records> {
 fn records(s: &Snapshot, part: Part, new: impl Fn(&str) -> Arc<str>) -> Result<Records> {
     let mut quads = RdfView::new(s)?.quads();
     quads.retain(|q| part == Part::All || q.graph().is_none());
-    quads.iter().try_for_each(RdfQuad::check)?;
+    let mut each = quads.iter().inspect(|_| cancel::poll());
+    each.try_for_each(RdfQuad::check)?;
     let quads = quads.into_iter().map(|q| {
+        cancel::poll();
         let key = edge_key(q.predicate(), q.graph().map(&new).as_deref());
         let rec = match q.annotations().is_empty() {
             true => plain_record(),
@@ -68,7 +71,7 @@ fn records(s: &Snapshot, part: Part, new: impl Fn(&str) -> Arc<str>) -> Result<R
 pub(crate) fn union(a: &Snapshot, b: &Snapshot) -> Result<Snapshot> {
     let mut items = records(a, Part::Default, |id| id.into())?;
     items.extend(quads_to_add(a, b, Part::Default)?);
-    let mut g = Graph::new_multi(true);
+    let mut g = Graph::new_multi(true).draft();
     g.add_records(&items)?;
     Ok(g.commit("ontologies"))
 }
@@ -339,7 +342,8 @@ fn taxonomy(r: &Reasoner, a: &Snapshot, b: &Snapshot) -> Result<(Snapshot, Integ
         .filter(|c| c != OWL_THING && c != OWL_NOTHING)
         .collect();
     let known: BTreeSet<&str> = classes.iter().map(String::as_str).collect();
-    let source: BTreeMap<&str, [bool; 2]> = known.iter().map(|&c| (c, sources.of(c))).collect();
+    let listed = known.iter().inspect(|_| cancel::poll_by(4));
+    let source: BTreeMap<&str, [bool; 2]> = listed.map(|&c| (c, sources.of(c))).collect();
     // Groups of equivalent classes, by their smallest member.
     let mut group: BTreeMap<String, String> =
         classes.iter().map(|c| (c.clone(), c.clone())).collect();
@@ -357,6 +361,7 @@ fn taxonomy(r: &Reasoner, a: &Snapshot, b: &Snapshot) -> Result<(Snapshot, Integ
     let mut supers: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut cross = 0usize;
     for (x, y) in r.subsumptions() {
+        cancel::poll();
         let (Some(gx), Some(gy)) = (group.get(&x), group.get(&y)) else {
             continue;
         };
@@ -373,9 +378,10 @@ fn taxonomy(r: &Reasoner, a: &Snapshot, b: &Snapshot) -> Result<(Snapshot, Integ
     for (c, root) in &group {
         members.entry(root.clone()).or_default().push(c.clone());
     }
-    let mut t = Graph::directed();
+    let mut t = Graph::directed().draft();
     let mut merged = 0usize;
     for (root, list) in &members {
+        cancel::poll_by(4);
         let [in_a, in_b] = [0, 1].map(|i| list.iter().any(|c| source[c.as_str()][i]));
         merged += usize::from(in_a && in_b);
         let mut sides = Vec::new();
@@ -402,6 +408,7 @@ fn taxonomy(r: &Reasoner, a: &Snapshot, b: &Snapshot) -> Result<(Snapshot, Integ
         for u in ups {
             let indirect = ups
                 .iter()
+                .inspect(|_| cancel::poll())
                 .any(|v| v != u && supers.get(v).is_some_and(|s| s.contains(u)));
             if !indirect {
                 edges.push((g.as_str(), u.as_str(), 1));

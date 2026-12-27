@@ -56,6 +56,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use crate::cancel;
 use crate::error::{Error, Result};
 use crate::graph::{Graph, Snapshot};
 use crate::symbols::Handle;
@@ -159,7 +160,7 @@ pub use trees::*;
 pub use tsp::*;
 pub use walks::*;
 
-use frozen::{Frozen, HandleIndex};
+use frozen::{Frozen, HandleIndex, Rows};
 
 /// Values keyed by node ID, iterated in UTF-8 byte order of the IDs.
 pub type NodeMap<T> = BTreeMap<Arc<str>, T>;
@@ -211,13 +212,13 @@ pub type RealEdge = (Arc<str>, Arc<str>, f64);
 /// ```
 #[derive(Clone, Debug)]
 pub struct CompressedAdjacency {
-    inner: Arc<Frozen>,
+    inner: Arc<Rows>,
 }
 
 /// The compressed adjacency of `snapshot` (see [`CompressedAdjacency`]).
 pub fn compressed_adjacency(snapshot: &Snapshot) -> CompressedAdjacency {
     CompressedAdjacency {
-        inner: snapshot.frozen(),
+        inner: snapshot.frozen().rows().clone(),
     }
 }
 
@@ -326,7 +327,16 @@ pub(crate) fn to_ids(g: &Frozen, nodes: impl IntoIterator<Item = usize>) -> Vec<
     nodes.into_iter().map(|v| g.id(v)).collect()
 }
 
-pub(crate) fn to_map<T>(g: &Frozen, values: impl IntoIterator<Item = (usize, T)>) -> NodeMap<T> {
+/// Values by node ID; of several for a node, the last one.
+pub(crate) fn to_map<T: Send + 'static>(
+    g: &Frozen,
+    values: impl IntoIterator<Item = (usize, T)>,
+) -> NodeMap<T> {
+    let mut values = cancel::collect(values.into_iter().inspect(|_| g.tick()));
+    // The indexes are in the order of the IDs, and it takes less time to compare them.
+    if !values.is_sorted_by_key(|&(v, _)| v) {
+        cancel::stable_sort_by(&mut values, |a, b| a.0.cmp(&b.0));
+    }
     values.into_iter().map(|(v, x)| (g.id(v), x)).collect()
 }
 
@@ -344,11 +354,12 @@ pub(crate) fn to_groups(g: &Frozen, groups: Vec<Vec<usize>>) -> Vec<Vec<Arc<str>
     let mut groups: Vec<Vec<usize>> = groups
         .into_iter()
         .map(|mut c| {
-            c.sort_unstable();
+            g.tick();
+            cancel::sort(&mut c);
             c
         })
         .collect();
-    groups.sort_unstable();
+    cancel::sort(&mut groups);
     groups.into_iter().map(|c| to_ids(g, c)).collect()
 }
 
@@ -360,9 +371,9 @@ pub(crate) fn new_snapshot(
     edges: &[(Arc<str>, Arc<str>, u64)],
     message: &str,
 ) -> Result<Snapshot> {
-    let mut graph = Graph::new(directed);
-    graph.add_nodes(nodes.iter().map(|n| &**n))?;
-    graph.add_edges(edges.iter().map(|(u, v, w)| (&**u, &**v, *w)))?;
+    let mut graph = Graph::new(directed).draft();
+    graph.add_nodes(nodes)?;
+    graph.add_edges(edges.iter().map(|(u, v, w)| (u, v, *w)))?;
     Ok(graph.commit(message))
 }
 
@@ -384,6 +395,7 @@ pub(crate) fn for_each_attributed_edge(
     }
     let index = HandleIndex::new(&g.handles, g.edges, state.bound);
     for (owner, bucket) in state.edge_attrs.iter() {
+        g.tick();
         let Some(bucket) = bucket else { continue };
         // The bucket owner is the tail of a directed edge.
         let u = index.get(owner as Handle) as usize;
@@ -407,6 +419,7 @@ pub(crate) fn for_each_parallel_edge(
         let Some(bucket) = bucket else { continue };
         let u = index.get(owner as Handle) as usize;
         for (other, records) in bucket.iter() {
+            g.tick();
             let v = index.get(*other) as usize;
             for record in records.values() {
                 if let Some((weight, attrs)) = crate::multi::decode_record(record) {

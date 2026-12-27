@@ -14,6 +14,7 @@ use super::update::{WEIGHT, stored, weight_of};
 use super::value::{Slots, V, equal, err, has_label};
 use super::view::GraphView;
 use crate::attrs::{Attrs, Value};
+use crate::cancel::Ticker;
 use crate::error::Result;
 use crate::lookup::{Kind, Nodes};
 
@@ -142,6 +143,7 @@ struct Search<'c, 'a, 'q, G> {
     slots: &'c Slots,
     /// The edges bound so far (relationship uniqueness): `O(1)` to test, add and remove.
     used: HashSet<(u32, u32)>,
+    ticker: Ticker,
 }
 
 /// Binds `slot` to `value` in `row`, or checks it against an earlier binding: `None` if that
@@ -167,6 +169,7 @@ impl<'c, 'a, 'q, G: GraphView> Matcher<'c, 'a, 'q, G> {
                 plan,
                 slots,
                 used: HashSet::new(),
+                ticker: Ticker::new(),
             },
             frames: Vec::new(),
             started: false,
@@ -251,6 +254,7 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
             // Ends the statement, which starts over on another view.
             return Err(err("too much was read by handles"));
         }
+        self.ticker.tick_by(neighbors.len() / 8);
         Ok(neighbors.into_iter())
     }
 
@@ -284,6 +288,7 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
             } => (Some(*rel), *rel_slot, *node, *node_slot),
         };
         loop {
+            self.ticker.tick();
             // The next node to try, and the edge to it (those of a trail are used already).
             let (next, edge) = match (&mut frame.candidates, rel) {
                 (Candidates::Node(n), _) => (n.take(), None),
@@ -344,6 +349,7 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
             return Ok(t.end);
         }
         loop {
+            self.ticker.tick();
             if let Some(end) = t.end.take() {
                 // Go on from the end of the trail, or give up its last edge if it is as long as
                 // it may be.

@@ -12,6 +12,7 @@ use std::sync::Arc;
 use super::frozen::Frozen;
 use super::rng::Rng;
 use super::{new_snapshot, require_directed, require_undirected};
+use crate::cancel::{self, Ticker};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 
@@ -31,6 +32,7 @@ impl Swappable {
         let mut nbrs = vec![Vec::new(); n];
         let mut edges = HashMap::new();
         for (u, v, w) in g.edge_list() {
+            g.tick();
             nbrs[u].push(v);
             if !g.directed && u != v {
                 nbrs[v].push(u);
@@ -104,7 +106,9 @@ impl Swappable {
         let mut seen = vec![false; self.nbrs.len()];
         let mut stack = vec![a];
         seen[a] = true;
+        let ticker = Ticker::new();
         while let Some(x) = stack.pop() {
+            ticker.tick_by(1 + self.nbrs[x].len() / 64);
             if x == b {
                 return true;
             }
@@ -124,7 +128,9 @@ impl Swappable {
             let mut stack = vec![0];
             seen[0] = true;
             let mut count = 1;
+            let ticker = Ticker::new();
             while let Some(x) = stack.pop() {
+                ticker.tick_by(1 + self.nbrs[x].len() / 64);
                 for &y in &self.nbrs[x] {
                     if !seen[y] {
                         seen[y] = true;
@@ -139,7 +145,7 @@ impl Swappable {
 
     fn snapshot(&self, g: &Frozen, what: &str) -> Result<Snapshot> {
         let mut list: Vec<(&(usize, usize), &u64)> = self.edges.iter().collect();
-        list.sort_unstable();
+        cancel::sort(&mut list);
         let edges: Vec<(Arc<str>, Arc<str>, u64)> = list
             .into_iter()
             .map(|(&(u, v), &w)| (g.id(u), g.id(v), w))

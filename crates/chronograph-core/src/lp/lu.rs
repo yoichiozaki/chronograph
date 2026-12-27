@@ -22,6 +22,7 @@
 //! many, a pass over all pivots takes its place.
 
 use super::num::Field;
+use crate::cancel::Ticker;
 
 pub(crate) const NONE: u32 = u32::MAX;
 
@@ -897,7 +898,9 @@ impl<'f, T: Field> Elimination<'f, T> {
         // Where a row is in the current eta, and the last column in which it was found there.
         let mut in_eta = vec![NONE; m];
         let mut met = vec![NONE; m];
+        let ticker = Ticker::new();
         while let Some((r, c)) = find_pivot(&active, &rows, &cols_by, &rows_by) {
+            ticker.tick();
             cols_by.unlink(c, active.len(c as usize));
             rows_by.unlink(r, rows.len(r as usize));
             let inverse = active
@@ -920,6 +923,7 @@ impl<'f, T: Field> Elimination<'f, T> {
                     continue;
                 }
                 let o = other as usize;
+                ticker.tick_by(active.len(o) + eta.len());
                 cols_by.unlink(other, active.len(o));
                 let u = active
                     .remove_index(o, r)

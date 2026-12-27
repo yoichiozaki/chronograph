@@ -8,7 +8,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use super::syntax::Dir;
-use crate::algorithms::frozen::Frozen;
+use crate::algorithms::frozen::{Frozen, Rows};
 use crate::attrs::Attrs;
 use crate::graph::{Graph, GraphState, Snapshot};
 use crate::lookup::{Index, Kind};
@@ -81,7 +81,7 @@ pub(crate) struct StateView {
 
 enum Way {
     /// Node `i` is the `i`-th ID.
-    Dense(Arc<Frozen>),
+    Dense(Frozen),
     /// A node is its handle.
     Handles(Handles),
 }
@@ -126,7 +126,7 @@ impl StateView {
         let state = g.with_lookups(kinds);
         let lineage = g.lineage.clone();
         let way = if dense {
-            Way::Dense(Arc::new(Frozen::build_state(&state, &lineage)))
+            Way::Dense(Frozen::from(Arc::new(Rows::build_state(&state, &lineage))))
         } else {
             Way::handles(&state, &lineage, Self::limit(&state))
         };

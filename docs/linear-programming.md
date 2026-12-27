@@ -331,9 +331,9 @@ because its costs are edge attributes.
 - `LimitExceededError` for the number of a variable or constraint that is negative or beyond 64
   bits.
 
-Both functions and `LinearProgram.solve` release the GIL while they work. Threads may share a
-`LinearProgram`: its calls are serialized, and a solve works on the program as it was when it was
-called.
+Both functions and `LinearProgram.solve` release the GIL while they work, and a program that takes too
+long can be [stopped](python-api.md#stopping-long-calls). Threads may share a `LinearProgram`: its calls
+are serialized, and a solve works on the program as it was when it was called.
 
 ## Rust and WebAssembly
 

@@ -44,6 +44,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use crate::attrs::Value;
+use crate::cancel;
 use crate::diff::{compose, compose_all};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
@@ -154,6 +155,7 @@ impl<'a> CommitChanges<'a> {
         let mut nodes: Vec<AttrChange<'a>> = delta
             .node_attrs()
             .iter()
+            .inspect(|_| cancel::poll())
             .map(|c| AttrChange {
                 u: names.get(c.node),
                 v: None,
@@ -162,10 +164,11 @@ impl<'a> CommitChanges<'a> {
                 after: c.after.clone(),
             })
             .collect();
-        nodes.sort_unstable_by(|x, y| (x.u, &x.key).cmp(&(y.u, &y.key)));
+        cancel::sort_by(&mut nodes, |x, y| (x.u, &x.key).cmp(&(y.u, &y.key)));
         let mut edges: Vec<AttrChange<'a>> = delta
             .edge_attrs()
             .iter()
+            .inspect(|_| cancel::poll())
             .map(|c| {
                 let (u, v) = (names.get(c.u), names.get(c.v));
                 let (u, v) = if directed || u <= v { (u, v) } else { (v, u) };
@@ -178,7 +181,9 @@ impl<'a> CommitChanges<'a> {
                 }
             })
             .collect();
-        edges.sort_unstable_by(|x, y| (x.u, x.v, &x.key).cmp(&(y.u, y.v, &y.key)));
+        cancel::sort_by(&mut edges, |x, y| {
+            (x.u, x.v, &x.key).cmp(&(y.u, y.v, &y.key))
+        });
         nodes.into_iter().chain(edges)
     }
 }
@@ -226,6 +231,7 @@ impl DeltaPath<'_> {
         compose(&self.steps)
             .0
             .into_iter()
+            .inspect(|_| cancel::poll())
             .filter(|(_, (b, a))| b != a)
             .map(|(h, (before, after))| NodeChange {
                 id: self.names.get(h),
@@ -240,6 +246,7 @@ impl DeltaPath<'_> {
         compose(&self.steps)
             .1
             .into_iter()
+            .inspect(|_| cancel::poll())
             .filter(|(_, (b, a))| b != a)
             .map(|((u, v), (before, after))| EdgeChange {
                 u: self.names.get(u),
@@ -276,7 +283,7 @@ impl DeltaPath<'_> {
                 before,
                 after,
             });
-        nodes.chain(edges).collect()
+        nodes.chain(edges).inspect(|_| cancel::poll()).collect()
     }
 }
 

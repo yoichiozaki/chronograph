@@ -13,6 +13,7 @@ use super::term::{
     RDF_REIFIES, RDF_REST, RDF_TYPE, Term, Triple,
 };
 use super::xsd;
+use crate::cancel;
 use crate::error::Result;
 
 /// Characters a reserved-character escape (`PN_LOCAL_ESC`) may produce.
@@ -107,6 +108,7 @@ where
             match self.lx.peek() {
                 Some(b' ' | b'\t' | b'\r' | b'\n') => self.lx.pos += 1,
                 Some(b'#') => {
+                    cancel::poll();
                     while !matches!(self.lx.peek(), None | Some(b'\r' | b'\n')) {
                         self.lx.pos += 1;
                     }
@@ -134,6 +136,7 @@ where
     }
 
     fn emit(&mut self, subject: Term, predicate: Iri, object: Term) -> Result<()> {
+        cancel::poll();
         let quad = Quad {
             subject,
             predicate,

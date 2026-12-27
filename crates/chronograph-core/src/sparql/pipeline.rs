@@ -28,6 +28,7 @@ use super::algebra::{Atom, CExpr, Op, PTerm, Slot, Step, stateful};
 use super::eval::{Bound, Eval, Row};
 use super::paths::Walk;
 use super::store::{GraphSel, Index, Scan, Tid, UNBOUND};
+use crate::cancel::{Large, Ticker};
 use crate::rdf::mapping::graph_name;
 
 /// The solutions of an operator, one after the other.
@@ -41,7 +42,7 @@ enum State<'q> {
     /// Nobody has asked yet.
     New(&'q Op),
     /// The solutions are known.
-    Known(std::vec::IntoIter<Row>),
+    Known(Large<std::vec::IntoIter<Row>>),
     Table(&'q [Slot], std::slice::Iter<'q, Vec<Tid>>),
     Pattern(Box<Pattern<'q>>),
     Steps(Box<Steps<'q>>),
@@ -72,7 +73,7 @@ impl<'q> Cursor<'q> {
         let start = out.len();
         match &mut self.state {
             State::New(_) => unreachable!("it has another state now"),
-            State::Known(rows) => out.extend(rows.take(want)),
+            State::Known(rows) => out.extend(rows.by_ref().take(want)),
             State::Table(slots, rows) => table(slots, rows, want, out, ev),
             State::Pattern(pattern) => pattern.fill(want, out, ev)?,
             State::Steps(steps) => steps.fill(want, out, ev)?,
@@ -109,9 +110,9 @@ impl<'q> Cursor<'q> {
 
     /// The solutions that are left.
     pub(crate) fn rest(&mut self, ev: &mut Eval<'_>) -> Result<Vec<Row>> {
-        let mut out = Vec::new();
+        let mut out = Large::new(Vec::new());
         self.fill(usize::MAX, &mut out, ev)?;
-        Ok(out)
+        Ok(out.into_inner())
     }
 }
 
@@ -135,6 +136,7 @@ fn fill_from(
         }
         let mut kept = start;
         for i in start..out.len() {
+            ev.store.tick();
             if keep(&mut out[i], ev)? {
                 out.swap(kept, i);
                 kept += 1;
@@ -194,7 +196,7 @@ impl<'q> State<'q> {
     }
 
     fn known(rows: Vec<Row>) -> State<'q> {
-        State::Known(rows.into_iter())
+        State::Known(Large::new(rows.into_iter()))
     }
 }
 
@@ -215,6 +217,7 @@ fn table(
     ev: &Eval<'_>,
 ) {
     let row = |values: &Vec<Tid>| {
+        ev.store.tick();
         let mut row = ev.unit();
         for (&s, &t) in slots.iter().zip(values) {
             // Under an EXISTS substitution, rows must agree with it.
@@ -366,6 +369,7 @@ impl<'q> Graphs<'q> {
         let graphs = &self.index.graphs;
         let named = ev.dataset.named.as_ref();
         loop {
+            ev.store.tick();
             self.done += 1;
             let next = match &self.only {
                 None => Some(self.done - 1),
@@ -410,6 +414,7 @@ impl<'q> Steps<'q> {
     fn fill(&mut self, want: usize, out: &mut Vec<Row>, ev: &mut Eval<'_>) -> Result<()> {
         let end = out.len().saturating_add(want);
         while out.len() < end {
+            ev.store.tick();
             if self.busy == self.stages.len() {
                 self.stages[self.busy - 1].fill(end - out.len(), out, ev)?;
                 if out.len() < end {
@@ -446,12 +451,13 @@ fn step_by_step(first: &Op, steps: &[Step], ev: &mut Eval<'_>) -> Result<Vec<Row
             ev.eval(b)?;
         }
         let mut stage = Stage::new(step);
-        let mut out = Vec::new();
-        for row in rows {
+        let mut out = Large::new(Vec::new());
+        for row in Large::new(rows.into_iter()).by_ref() {
+            ev.store.tick();
             stage.start(row, ev)?;
             stage.fill(usize::MAX, &mut out, ev)?;
         }
-        rows = out;
+        rows = out.into_inner();
     }
     Ok(rows)
 }
@@ -580,6 +586,7 @@ impl<'q> Stage<'q> {
             if let Some(f) = f {
                 let mut kept = start;
                 for i in start..out.len() {
+                    ev.store.tick();
                     if ev.ebv_of(f, &mut out[i])? {
                         out.swap(kept, i);
                         kept += 1;
@@ -636,10 +643,10 @@ fn merge(a: &Row, b: &Row) -> Row {
 struct Kept<'q> {
     /// Where the solutions come from, until all are read.
     source: Option<Cursor<'q>>,
-    rows: Vec<Row>,
+    rows: Large<Vec<Row>>,
     /// How many of them the first left solution has met.
     met: usize,
-    groups: Vec<Group>,
+    groups: Large<Vec<Group>>,
     /// Whether a left solution has nothing to do with rows that share no variable with it (`MINUS`).
     must_share: bool,
     /// Where left solutions find their rows, for the last few sets of variables that they bind, and which
@@ -705,15 +712,17 @@ impl Group {
             }
             shared.clear();
         }
-        let mut first: HashMap<Vec<Tid>, usize> = HashMap::new();
+        let ticker = Ticker::new();
+        let mut first: Large<HashMap<Vec<Tid>, usize>> = Large::new(HashMap::new());
         let mut after = vec![NONE; self.rows.len()];
         for (rank, &row) in self.rows.iter().enumerate().rev() {
+            ticker.tick();
             let key = shared.iter().map(|&s| rows[row][s]).collect();
             after[rank] = first.insert(key, rank).unwrap_or(NONE);
         }
         self.indexes.push(ByValues {
             slots: shared,
-            first,
+            first: first.into_inner(),
             after,
         });
         self.indexes.len() - 1
@@ -724,9 +733,9 @@ impl<'q> Kept<'q> {
     fn new(op: &'q Op, must_share: bool) -> Kept<'q> {
         Kept {
             source: Some(Cursor::new(op)),
-            rows: Vec::new(),
+            rows: Large::new(Vec::new()),
             met: 0,
-            groups: Vec::new(),
+            groups: Large::new(Vec::new()),
             must_share,
             choices: Vec::new(),
             choice: 0,
@@ -793,6 +802,7 @@ impl<'q> Kept<'q> {
             }
         }
         self.met += 1;
+        ev.store.tick();
         ev.store.compared += 1;
         Ok(Some(self.met - 1))
     }
@@ -805,13 +815,14 @@ impl<'q> Kept<'q> {
         if after != NONE {
             self.open.push(Reverse((group.rows[after], place, after)));
         }
+        ev.store.tick();
         ev.store.compared += 1;
         Some(row)
     }
 
     fn read_all(&mut self, ev: &mut Eval<'_>) -> Result<()> {
         if let Some(mut source) = self.source.take() {
-            self.rows = source.rest(ev)?;
+            self.rows = Large::new(source.rest(ev)?);
             self.group();
         }
         Ok(())
@@ -821,7 +832,9 @@ impl<'q> Kept<'q> {
     fn group(&mut self) {
         let mut known: HashMap<Vec<bool>, usize> = HashMap::new();
         let mut last = 0;
+        let ticker = Ticker::new();
         for (i, row) in self.rows.iter().enumerate() {
+            ticker.tick();
             let fits = |group: &Group| binds_exactly(row, &group.binds);
             if !self.groups.get(last).is_some_and(fits) {
                 let binds: Vec<bool> = row.iter().map(|t| t.is_bound()).collect();

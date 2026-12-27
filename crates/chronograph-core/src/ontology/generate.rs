@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::algorithms::rng::Rng;
 use crate::attrs::Value;
+use crate::cancel;
 use crate::error::{Error, Result};
 use crate::graph::{Graph, Snapshot};
 use crate::rdf::{Literal, Term};
@@ -266,6 +267,7 @@ impl Builder {
     }
 
     fn triple(&mut self, s: &str, p: &str, o: &str) -> Result<()> {
+        cancel::poll_by(16);
         self.node(s)?;
         self.node(o)?;
         if self
@@ -318,6 +320,7 @@ pub fn generate_pair(seed: u64, options: &PairOptions) -> Result<SyntheticPair> 
     for i in 0..n {
         let parent = (i >= roots).then(|| rng.below(i as u64) as usize);
         let tokens = loop {
+            cancel::poll();
             let mut t = match parent {
                 Some(p) if rng.unit() < 0.6 => {
                     let head = classes[p].tokens.last().expect("labels have words").clone();
@@ -354,6 +357,7 @@ pub fn generate_pair(seed: u64, options: &PairOptions) -> Result<SyntheticPair> 
     for kids in children.values() {
         for (x, &a) in kids.iter().enumerate() {
             for &b in &kids[x + 1..] {
+                cancel::poll();
                 if rng.unit() < options.disjointness {
                     disjoint.push((a, b));
                 }
@@ -469,6 +473,7 @@ pub fn generate_pair(seed: u64, options: &PairOptions) -> Result<SyntheticPair> 
         b.triple(&id, RDF_TYPE, &owl_class)?;
         // Distractors with labels A does not use.
         let tokens = loop {
+            cancel::poll();
             let t: Vec<String> = (0..1 + rng.below(2))
                 .map(|_| vocab.pick(&mut rng).to_string())
                 .collect();

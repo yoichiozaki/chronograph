@@ -1,0 +1,487 @@
+//! Computations that are stopped at every single one of their polls.
+
+use std::collections::BTreeMap;
+use std::fmt::Debug;
+use std::sync::mpsc::{Sender, channel};
+use std::thread::ThreadId;
+
+use super::{Large, collect, poll, run_until};
+use crate::rdf::{self, Format, ParseOptions, RdfView};
+use crate::{
+    Attrs, Components, ConnectivityOptions, CoreNumbers, Datalog, Dominators, Graph, GraphDiff,
+    MaxFlow, PageRankIndex, ShortestPaths, Snapshot, SpanningForest, SsspOptions, StandingQuery,
+    StrongComponents, Triangles, UpdatePolicy, Value, algorithms, diff, execute, merge, query,
+    rebase, sparql,
+};
+
+/// Calls `attempt` with the numbers of the polls, from 0 on, as long as it says that this one has
+/// stopped something. Returns how many did. (After the first ones, not every number is tried.)
+fn at_every_poll(mut attempt: impl FnMut(usize) -> bool) -> usize {
+    let (mut n, mut stopped) = (0, 0);
+    while attempt(n) {
+        stopped += 1;
+        n += 1 + n / 40;
+    }
+    stopped
+}
+
+/// What a version holds and what it changed, without anything that differs between two lineages.
+fn content(s: &Snapshot) -> (Vec<u8>, GraphDiff) {
+    (s.to_bytes(), diff(&s.parent().unwrap(), s).unwrap())
+}
+
+#[test]
+fn what_a_stopped_computation_has_collected_is_released_elsewhere() {
+    /// Says on which thread it is dropped.
+    struct Item(Sender<ThreadId>);
+    impl Drop for Item {
+        fn drop(&mut self) {
+            self.0.send(std::thread::current().id()).unwrap();
+        }
+    }
+    let here = std::thread::current().id();
+    let (dropped, threads) = channel();
+    let items = || {
+        let item = |_| {
+            poll();
+            Item(dropped.clone())
+        };
+        (0..10).map(item)
+    };
+    // Stopped at the sixth item, and at the end while something else holds the items.
+    assert!(run_until(5, || collect(items())).is_none());
+    assert!((0..5).all(|_| threads.recv().unwrap() != here));
+    let hold = || {
+        let mut held = Large::new(BTreeMap::new());
+        held.insert(1, items().collect::<Vec<_>>());
+        poll();
+    };
+    assert!(run_until(10, hold).is_none());
+    assert!((0..10).all(|_| threads.recv().unwrap() != here));
+    // One that ends releases everything itself.
+    assert_eq!(run_until(100, || collect(items()).len()), Some(10));
+    drop(Large::new(items().collect::<Vec<_>>()));
+    assert!(threads.try_iter().take(20).all(|thread| thread == here));
+    assert!(threads.try_recv().is_err());
+}
+
+struct Edit {
+    name: &'static str,
+    /// Whether a cancellation can stop it once it has begun.
+    stops: bool,
+    /// Whether the lineage forgets the IDs that it has brought.
+    forgets: bool,
+    run: Box<dyn Fn(&mut Graph)>,
+}
+
+/// An edit that finishes once it has begun.
+fn finishes(name: &'static str, run: impl Fn(&mut Graph) + 'static) -> Edit {
+    let run = Box::new(run);
+    Edit {
+        name,
+        stops: false,
+        forgets: true,
+        run,
+    }
+}
+
+/// An edit that can be stopped, and is undone then.
+fn stops(name: &'static str, run: impl Fn(&mut Graph) + 'static) -> Edit {
+    let run = Box::new(run);
+    Edit {
+        name,
+        stops: true,
+        forgets: true,
+        run,
+    }
+}
+
+/// Stops every edit at each of its polls, on a workspace of `base` with the changes of `pending`:
+/// the workspace is as before then, and so is the lineage.
+fn each_happens_or_not(base: &Snapshot, pending: fn(&mut Graph), edits: &[Edit]) {
+    let commit = |g: &mut Graph| content(&g.commit("changed"));
+    let alone = |edit: &dyn Fn(&mut Graph)| {
+        let mut g = Snapshot::from_bytes(&base.to_bytes()).unwrap().branch();
+        pending(&mut g);
+        edit(&mut g);
+        commit(&mut g)
+    };
+    let before = alone(&|_| {});
+    for Edit {
+        name,
+        stops,
+        forgets,
+        run,
+    } in edits
+    {
+        let after = alone(run);
+        assert!(before != after, "{name} changes nothing");
+        let stopped = at_every_poll(|n| {
+            let mut g = base.branch();
+            pending(&mut g);
+            let ids = g.lineage.symbols.len();
+            let (copies, dirty) = (g.storage_stats(), g.has_uncommitted_edits());
+            let stopped = run_until(n, || run(&mut g)).is_none();
+            if stopped {
+                assert!(
+                    !forgets || g.lineage.symbols.len() == ids,
+                    "{name} at poll {n}"
+                );
+                assert_eq!(
+                    (g.storage_stats(), g.has_uncommitted_edits()),
+                    (copies, dirty)
+                );
+                assert!(g.claims.is_none() && !g.unlocked);
+            }
+            let expected = if stopped { &before } else { &after };
+            assert!(commit(&mut g) == *expected, "{name} at poll {n}");
+            stopped
+        });
+        // (One that finishes may still be stopped before it begins.)
+        assert!(!stops || stopped > 9, "{name} was stopped {stopped} times");
+    }
+}
+
+/// A graph of 40 nodes, whose handles are not in the order of their IDs, with attributes.
+fn items(directed: bool) -> Snapshot {
+    let mut g = Graph::new(directed);
+    let id = |i: usize| format!("n{:02}", i * 17 % 40);
+    g.add_nodes((0..40).map(id).collect::<Vec<_>>()).unwrap();
+    let pairs = (0..40).flat_map(|i| [(i, (i * 7 + 3) % 40), (i, (i * 3 + 11) % 40)]);
+    let mut edges = BTreeMap::new();
+    for (k, (u, v)) in pairs.enumerate() {
+        let (u, v) = if directed {
+            (u, v)
+        } else {
+            (u.min(v), u.max(v))
+        };
+        edges.insert((u, v), 1 + k as u64 % 5);
+    }
+    g.add_edges(edges.into_iter().map(|((u, v), w)| (id(u), id(v), w)))
+        .unwrap();
+    for (key, factor) in [("rank", 1), ("number", 6)] {
+        let value = |i: usize| Value::Int(i as i64 % (7 * factor));
+        g.set_node_attrs((0..40).map(|i| (id(i), key, value(i))))
+            .unwrap();
+    }
+    g.commit("items")
+}
+
+/// Uncommitted changes that overlap with those of the edits.
+fn some_changes(g: &mut Graph) {
+    g.add_node("pending").unwrap();
+    g.set_node_attr("n03", "rank", 9i64).unwrap();
+    g.remove_node("n21").unwrap();
+    if g.lineage.multi {
+        g.add_parallel_edge("n05", "pending", Some("k"), 2, Attrs::new())
+            .unwrap();
+    } else {
+        g.add_edge("n05", "pending", 4).unwrap();
+        g.set_edge_attr("n05", "pending", "since", 1i64).unwrap();
+    }
+}
+
+#[test]
+fn an_edit_or_a_statement_happens_as_a_whole_or_not_at_all() {
+    fn new(prefix: &str) -> Vec<String> {
+        (0..90)
+            .map(|i| format!("{prefix}{:02}", i * 7 % 90))
+            .collect()
+    }
+    /// The nodes from before that are still there.
+    fn old(count: usize) -> impl Iterator<Item = String> {
+        (0..count).filter(|i| *i != 21).map(|i| format!("n{i:02}"))
+    }
+    let statement = |name: &'static str, text: &'static str| {
+        stops(name, move |g| {
+            drop(execute(g, text, &BTreeMap::new()).unwrap())
+        })
+    };
+    let edits = [
+        finishes("add_nodes", |g| g.add_nodes(new("x")).unwrap()),
+        finishes("add_edges", |g| {
+            let tails = old(40).filter(|n| n != "n05");
+            g.add_edges(tails.map(|n| (n, "pending".into(), 3)))
+                .unwrap();
+        }),
+        finishes("remove_nodes", |g| g.remove_nodes(old(30)).unwrap()),
+        finishes("set_node_attrs", |g| {
+            g.set_node_attrs(old(40).map(|n| (n, "seen", Value::Bool(true))))
+                .unwrap();
+        }),
+        finishes("remove_node_attrs", |g| {
+            g.remove_node_attrs(old(40).map(|n| (n, "rank"))).unwrap();
+        }),
+        stops("apply_diff", |g| {
+            let name = |n: &String| n.as_str().into();
+            g.apply_diff(&GraphDiff {
+                added_nodes: new("y").iter().map(name).collect(),
+                added_edges: new("y")
+                    .iter()
+                    .map(|n| (name(n), "n01".into(), 2))
+                    .collect(),
+                node_attr_changes: vec![("n02".into(), "new".into(), None, Some(Value::Int(1)))],
+                ..GraphDiff::default()
+            })
+            .unwrap();
+        }),
+        statement(
+            "create",
+            "MATCH (a)-->(b) WHERE a.rank < b.rank
+             CREATE (:Pair {name: id(a) + id(b), sum: a.rank + b.rank})-[:OF {n: 1}]->(a)",
+        ),
+        statement(
+            "set, remove and delete",
+            "MATCH (a)-[r]->(b) SET a.near = a.number, r.seen = true REMOVE b.rank
+             WITH a WHERE a.near < 9 DETACH DELETE a",
+        ),
+        statement(
+            "merge",
+            "UNWIND range(0, 60) AS i MERGE (n:M {name: 'm' + toString(i % 50)}) SET n.i = i % 50",
+        ),
+    ];
+    each_happens_or_not(&items(true), some_changes, &edits);
+}
+
+#[test]
+fn parallel_edges_and_triples_change_as_a_whole_or_not_at_all() {
+    let mut g = Graph::new_multi(true);
+    g.add_nodes((0..30).map(|i| format!("n{i:02}")).collect::<Vec<_>>())
+        .unwrap();
+    let edges = |key: &'static str, factor: usize| {
+        let ends = move |i: usize| (format!("n{i:02}"), format!("n{:02}", (i * factor + 2) % 30));
+        (0..30)
+            .filter(move |i| *i != 21 && (i * factor + 2) % 30 != 21)
+            .map(move |i| {
+                let (u, v) = ends(i);
+                (u, v, Some(key), 1, [("a", Value::Int(i as i64))])
+            })
+    };
+    g.add_parallel_edges(edges("k", 7)).unwrap();
+    let base = g.commit("parallel");
+    let edits = [finishes("add_parallel_edges", move |g| {
+        g.add_parallel_edges(edges("l", 7).chain(edges("m", 11)))
+            .unwrap();
+    })];
+    each_happens_or_not(&base, some_changes, &edits);
+
+    fn text(version: usize) -> String {
+        let statements = |i: usize| {
+            let (o, b) = (i * version % 17, i % 5);
+            format!(
+                "<urn:s{i}> <urn:p> <urn:o{o}> ; <urn:q> _:b{b} , \"{i}\" {{| <urn:by> {version} |}} .
+                 _:b{b} <urn:r> <urn:o{i}> .\n"
+            )
+        };
+        (0..40).map(statements).collect()
+    }
+    let load = |version: usize| {
+        let text = text(version);
+        move |g: &mut Graph| {
+            rdf::load_into(g, &text, Format::Turtle, &ParseOptions::default()).unwrap()
+        }
+    };
+    let mut g = Graph::new_multi(true);
+    let empty = g.commit("empty");
+    load(3)(&mut g);
+    let base = g.commit("triples");
+    let more = text(5);
+    let edits = [
+        stops("load_into", load(4)),
+        stops("append_into", move |g| {
+            rdf::append_into(g, &more, Format::Turtle, &ParseOptions::default()).unwrap()
+        }),
+        stops("update", |g| {
+            let text = "INSERT { ?o <urn:back> ?s . ?s <urn:n> ?n }
+                        WHERE { ?s <urn:p> ?o BIND(STR(?s) AS ?n) } ;
+                        DELETE { ?s <urn:q> ?b } WHERE { ?s <urn:q> ?b ; <urn:p> <urn:o3> }";
+            sparql::update(g, text, &sparql::UpdateOptions::default()).unwrap();
+        }),
+    ];
+    let pending = |g: &mut Graph| {
+        let key = Some("urn:pending");
+        g.add_parallel_edge("urn:s1", "urn:o1", key, 1, Attrs::new())
+            .unwrap();
+    };
+    each_happens_or_not(&base, pending, &edits);
+    // An empty workspace takes a document at once, and does not note which IDs are new.
+    let edits = [Edit {
+        forgets: false,
+        ..stops("load_into", load(3))
+    }];
+    each_happens_or_not(&empty, |_| {}, &edits);
+}
+
+/// Stops `read` at each of its polls and then lets it finish, on something that `make` makes anew
+/// each time: the result is that of a call that nothing disturbs.
+fn read_again<T, R: PartialEq + Debug>(name: &str, make: impl Fn() -> T, read: impl Fn(&T) -> R) {
+    let expected = read(&make());
+    let stopped = at_every_poll(|n| {
+        let subject = make();
+        let stopped = run_until(n, || read(&subject)).is_none();
+        assert!(read(&subject) == expected, "{name} after poll {n}");
+        stopped
+    });
+    assert!(stopped > 0, "{name} never polls");
+}
+
+#[test]
+fn what_is_kept_for_later_is_right_after_a_computation_was_stopped() {
+    let base = items(true);
+    let copy = || Snapshot::from_bytes(&base.to_bytes()).unwrap();
+    let params = BTreeMap::new();
+    read_again("content digest", copy, |s| s.content_digest());
+    read_again("commit ID", copy, |s| s.commit_id());
+    read_again("dense adjacency", copy, algorithms::in_degree_centrality);
+    // Lookups by attribute keep their indexes with the version and with the lineage.
+    let text = "MATCH (n {rank: 3}) RETURN n ORDER BY id(n)";
+    let next = || {
+        let s = copy();
+        query(&s, text, &params).unwrap();
+        let mut g = s.branch();
+        g.set_node_attrs((0..20).map(|i| (format!("n{i:02}"), "rank", Value::Int(3))))
+            .unwrap();
+        (s, g.commit("next"))
+    };
+    read_again("lookup", next, |(_, s)| query(s, text, &params).unwrap());
+    let triples = || {
+        let line = |i: usize| format!("<urn:s{i}> <urn:p> <urn:s{}> .\n", i * 7 % 30);
+        let text: String = (0..30).map(line).collect();
+        rdf::parse(&text, Format::NTriples, &ParseOptions::default(), "").unwrap()
+    };
+    read_again("SPARQL index", triples, |s| {
+        let text = "SELECT ?a ?c { ?a <urn:p>+ ?c } ORDER BY ?a ?c";
+        let result = sparql::query(s, text, &sparql::QueryOptions::default());
+        format!("{:?}", result.unwrap())
+    });
+    let view = || RdfView::new(&triples()).unwrap();
+    read_again("predicate index", view, |v| {
+        v.quads_with_predicate("urn:p").to_vec()
+    });
+    // New versions of a lineage.
+    let two = || {
+        let s = copy();
+        let (mut ours, mut theirs) = (s.branch(), s.branch());
+        ours.add_nodes(["o1", "o2"]).unwrap();
+        ours.set_node_attr("n01", "rank", 100i64).unwrap();
+        theirs.add_nodes(["t1", "t2"]).unwrap();
+        theirs.add_edge("t1", "n01", 7).unwrap();
+        theirs.commit("one");
+        theirs.set_node_attr("n02", "rank", 100i64).unwrap();
+        (ours.commit("ours"), theirs.commit("two"))
+    };
+    read_again("merge", two, |(a, b)| content(&merge(a, b, "").unwrap()));
+    read_again("rebase", two, |(a, b)| content(&rebase(b, a).unwrap()));
+}
+
+/// Stops the step of an index from one version to the next at each of its polls.
+fn moves_on<I, R: PartialEq + Debug>(
+    name: &str,
+    directed: bool,
+    build: impl Fn(&Snapshot, UpdatePolicy) -> crate::Result<I>,
+    at: impl Fn(&I, &Snapshot) -> crate::Result<I>,
+    result: impl Fn(&I) -> R,
+) {
+    let s = items(directed);
+    let edges = s.edges();
+    let some = |step: usize| {
+        edges
+            .iter()
+            .step_by(step)
+            .map(|(u, v, _)| (u.clone(), v.clone()))
+    };
+    let mut g = s.branch();
+    g.set_weights(some(5).map(|(u, v)| (u, v, 9))).unwrap();
+    g.remove_edges(some(9)).unwrap();
+    g.add_node("new").unwrap();
+    g.add_edges([("n04", "new", 1), ("new", "n30", 2)]).unwrap();
+    g.set_node_attr("n07", "rank", 3i64).unwrap();
+    let next = g.commit("next");
+    for policy in [UpdatePolicy::Conservative, UpdatePolicy::Dynamic] {
+        let index = build(&s, policy).unwrap();
+        let fresh = build(&next, policy).unwrap();
+        read_again(name, || (), |()| result(&at(&index, &next).unwrap()));
+        assert!(
+            result(&at(&index, &next).unwrap()) == result(&fresh),
+            "{name}"
+        );
+        read_again(name, || (), |()| result(&build(&next, policy).unwrap()));
+    }
+}
+
+#[test]
+fn an_index_moves_on_after_its_step_was_stopped() {
+    let sssp = |s: &Snapshot, policy| {
+        ShortestPaths::build_with(s, "n00", SsspOptions::new().with_policy(policy))
+    };
+    let shortest = |i: &ShortestPaths| (i.distances(), i.tree());
+    moves_on("shortest paths", true, sssp, ShortestPaths::at, shortest);
+    let connected = |s: &Snapshot, policy| {
+        Components::build_with(s, ConnectivityOptions::new().with_policy(policy))
+    };
+    moves_on(
+        "components",
+        false,
+        connected,
+        Components::at,
+        Components::components,
+    );
+    let strong = StrongComponents::components;
+    moves_on(
+        "strong components",
+        true,
+        StrongComponents::build_with,
+        StrongComponents::at,
+        strong,
+    );
+    let cores = CoreNumbers::core_numbers;
+    moves_on(
+        "core numbers",
+        false,
+        CoreNumbers::build_with,
+        CoreNumbers::at,
+        cores,
+    );
+    let dominators = |s: &Snapshot, policy| Dominators::build_with(s, "n00", policy);
+    moves_on(
+        "dominators",
+        true,
+        dominators,
+        Dominators::at,
+        Dominators::tree,
+    );
+    let forest = |i: &SpanningForest| i.edges();
+    moves_on(
+        "forest",
+        false,
+        SpanningForest::build_with,
+        SpanningForest::at,
+        forest,
+    );
+    let counts = |i: &Triangles| i.triangles("n05").unwrap();
+    moves_on(
+        "triangles",
+        false,
+        Triangles::build_with,
+        Triangles::at,
+        counts,
+    );
+    let flow = |s: &Snapshot, policy| MaxFlow::build_with(s, "n00", "n30", policy);
+    moves_on("flow", true, flow, MaxFlow::at, MaxFlow::value);
+    let ranks = |s: &Snapshot, _| PageRankIndex::build(s, 0.85, 1e-6);
+    let nodes = |i: &PageRankIndex| i.scores().len();
+    moves_on("PageRank", true, ranks, PageRankIndex::at, nodes);
+    let rules = "reach(X, Y) :- edge(X, Y). reach(X, Z) :- reach(X, Y), edge(Y, Z).";
+    let datalog = |s: &Snapshot, _| Datalog::build(s, rules);
+    let reach = |i: &Datalog| i.relation("reach").unwrap();
+    moves_on("Datalog", true, datalog, Datalog::at, reach);
+    let text = "MATCH (a)-->(b) RETURN a.rank AS rank, count(b) ORDER BY rank";
+    let standing = |s: &Snapshot, _| StandingQuery::build(s, text, &BTreeMap::new());
+    moves_on(
+        "standing query",
+        true,
+        standing,
+        StandingQuery::at,
+        StandingQuery::result,
+    );
+}

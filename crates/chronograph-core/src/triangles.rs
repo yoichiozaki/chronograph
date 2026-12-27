@@ -25,6 +25,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
+use crate::cancel::Ticker;
 use crate::diff::{ValueChange, changed_values, compose};
 use crate::error::{Error, Result};
 use crate::graph::{GraphState, Snapshot};
@@ -180,6 +181,7 @@ impl Triangles {
     }
 
     fn full(snapshot: &Snapshot, policy: UpdatePolicy, mut stats: TriangleStats) -> Result<Self> {
+        let ticker = Ticker::new();
         let state = snapshot.state();
         let n = state.bound;
         let ranks = snapshot.node_ranks();
@@ -192,6 +194,7 @@ impl Triangles {
         let mut start = Vec::with_capacity(n + 1);
         let mut forward: Vec<Handle> = Vec::with_capacity(state.edge_count);
         for h in 0..n as Handle {
+            ticker.tick();
             start.push(forward.len());
             let adj = state.out(h);
             stats.scanned_edges += adj.len() as u64;
@@ -210,6 +213,7 @@ impl Triangles {
                 stamp[v as usize] = u;
             }
             for &v in fwd(u) {
+                ticker.tick();
                 let next = fwd(v);
                 stats.scanned_edges += next.len() as u64;
                 for &x in next {
@@ -323,7 +327,9 @@ impl Triangles {
         // Removals against the previous version minus the removals already processed.
         let old = me.state();
         let mut gone: HashSet<(Handle, Handle)> = HashSet::new();
+        let ticker = Ticker::new();
         for &(u, v) in &removed {
+            ticker.tick();
             if u == v {
                 continue;
             }
@@ -346,6 +352,7 @@ impl Triangles {
         let proper = inserted.iter().filter(|(u, v)| u != v);
         let mut pending: HashSet<_> = proper.map(|&(u, v)| key(u, v)).collect();
         for &(u, v) in &inserted {
+            ticker.tick();
             if u == v {
                 continue;
             }

@@ -7,9 +7,14 @@
 //! when they are shared with another version (`Arc::make_mut`), so a uniquely owned map is
 //! updated in place and versions share every untouched node. Keys and values should be cheap to
 //! clone (handles or `Arc`s): a copied leaf clones its entries.
+//!
+//! Iterating and building a whole map polls for a cancellation ([`crate::cancel`]) at every leaf;
+//! updates never do.
 
 use std::cmp::Ordering;
 use std::sync::Arc;
+
+use crate::cancel::Ticker;
 
 /// Entries per leaf and children per inner node.
 const MAX: usize = 32;
@@ -231,12 +236,14 @@ impl<K: Clone, V: Clone> PMap<K, V> {
     /// Builds a map from entries whose keys are strictly increasing. `O(n)`: nodes are filled
     /// evenly to between half and all of their capacity.
     pub(crate) fn from_sorted(entries: Vec<(K, V)>) -> Self {
+        let ticker = Ticker::new();
         if entries.is_empty() {
             return PMap::new();
         }
         let mut level: Vec<Arc<Node<K, V>>> = Vec::new();
         let mut firsts: Vec<K> = Vec::new();
         for chunk in even_chunks(entries) {
+            ticker.tick();
             firsts.push(chunk[0].0.clone());
             level.push(Arc::new(Node::Leaf(chunk)));
         }
@@ -379,17 +386,18 @@ impl<K: Clone, V: Clone> PMap<K, V> {
     /// find).
     pub(crate) fn iter_from(&self, mut skip: usize) -> Iter<'_, K, V> {
         let mut stack = Vec::new();
+        let ticker = Ticker::new();
         let Some(mut node) = self.root.as_deref() else {
-            return Iter { stack };
+            return Iter { stack, ticker };
         };
         if skip >= node.len() {
-            return Iter { stack };
+            return Iter { stack, ticker };
         }
         loop {
             match node {
                 Node::Leaf(_) => {
                     stack.push((node, skip));
-                    return Iter { stack };
+                    return Iter { stack, ticker };
                 }
                 Node::Inner(inner) => {
                     let mut i = 0;
@@ -514,6 +522,7 @@ pub(crate) struct Iter<'a, K, V> {
     /// Nodes on the path to the next entry, each with the next entry (leaf) or child (inner)
     /// to visit.
     stack: Vec<(&'a Node<K, V>, usize)>,
+    ticker: Ticker,
 }
 
 impl<'a, K, V> Iterator for Iter<'a, K, V> {
@@ -541,6 +550,7 @@ impl<'a, K, V> Iterator for Iter<'a, K, V> {
                         self.stack.push((n, 1));
                         n = &inner.kids[0];
                     }
+                    self.ticker.tick();
                     self.stack.push((n, 0));
                 }
             }

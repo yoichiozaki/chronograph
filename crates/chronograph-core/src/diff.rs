@@ -11,6 +11,7 @@ use std::hash::Hash;
 use std::sync::Arc;
 
 use crate::attrs::{Attrs, Value};
+use crate::cancel::{self, Ticker};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 use crate::pvec::{PVec, Slot};
@@ -426,15 +427,18 @@ pub(crate) fn compose_all(path: &[&VersionMeta]) -> Composed {
 }
 
 fn compose_parts(path: &[&VersionMeta], attributes: bool) -> Composed {
+    let ticker = Ticker::new();
     let mut out = Composed::default();
     for meta in path {
         for c in meta.delta.nodes.iter() {
+            ticker.tick();
             out.nodes
                 .entry(c.node)
                 .and_modify(|e| e.1 = c.after)
                 .or_insert((c.before, c.after));
         }
         for c in meta.delta.edges.iter() {
+            ticker.tick();
             out.edges
                 .entry((c.u, c.v))
                 .and_modify(|e| e.1 = c.after)
@@ -444,6 +448,7 @@ fn compose_parts(path: &[&VersionMeta], attributes: bool) -> Composed {
             continue;
         }
         for c in meta.delta.node_attrs().iter() {
+            ticker.tick();
             match out.node_attrs.get_mut(&(c.node, c.key.clone())) {
                 Some(e) => e.1 = c.after.clone(),
                 None => {
@@ -453,6 +458,7 @@ fn compose_parts(path: &[&VersionMeta], attributes: bool) -> Composed {
             }
         }
         for c in meta.delta.edge_attrs().iter() {
+            ticker.tick();
             let key = ((c.u, c.v), c.key.clone());
             match out.edge_attrs.get_mut(&key) {
                 Some(e) => e.1 = c.after.clone(),
@@ -476,14 +482,17 @@ where
     K: Clone + Eq + Hash,
     V: Clone + PartialEq,
 {
+    let ticker = Ticker::new();
     let mut out = Vec::new();
     for (k, (base, after_old)) in old {
+        ticker.tick();
         let at_new = new.get(k).map_or(base, |e| &e.1);
         if after_old != at_new {
             out.push((k.clone(), after_old.clone(), at_new.clone()));
         }
     }
     for (k, (base, after_new)) in new {
+        ticker.tick();
         if !old.contains_key(k) && base != after_new {
             out.push((k.clone(), base.clone(), after_new.clone()));
         }
@@ -555,6 +564,7 @@ pub fn diff(old: &Snapshot, new: &Snapshot) -> Result<GraphDiff> {
 /// # Ok::<(), chronograph_core::Error>(())
 /// ```
 pub fn diff_by_content(old: &Snapshot, new: &Snapshot) -> Result<GraphDiff> {
+    let ticker = Ticker::new();
     if old.is_directed() != new.is_directed() {
         return Err(Error::DirectednessMismatch);
     }
@@ -569,6 +579,7 @@ pub fn diff_by_content(old: &Snapshot, new: &Snapshot) -> Result<GraphDiff> {
     let (a, b) = (old.nodes(), new.nodes());
     let (mut i, mut j) = (0, 0);
     while i < a.len() || j < b.len() {
+        ticker.tick();
         match (a.get(i), b.get(j)) {
             (Some(x), Some(y)) if x == y => {
                 i += 1;
@@ -592,6 +603,7 @@ pub fn diff_by_content(old: &Snapshot, new: &Snapshot) -> Result<GraphDiff> {
     let (a, b) = (old.edges(), new.edges());
     let (mut i, mut j) = (0, 0);
     while i < a.len() || j < b.len() {
+        ticker.tick();
         let key = |e: &(Arc<str>, Arc<str>, u64)| (e.0.clone(), e.1.clone());
         match (a.get(i), b.get(j)) {
             (Some(x), Some(y)) if key(x) == key(y) => {
@@ -622,6 +634,7 @@ pub fn diff_by_content(old: &Snapshot, new: &Snapshot) -> Result<GraphDiff> {
         let empty = Attrs::new();
         let (mut i, mut j) = (0, 0);
         while i < a.len() || j < b.len() {
+            ticker.tick();
             let (node, before, after) = match (a.get(i), b.get(j)) {
                 (Some(x), Some(y)) if x.0 == y.0 => {
                     i += 1;
@@ -649,6 +662,7 @@ pub fn diff_by_content(old: &Snapshot, new: &Snapshot) -> Result<GraphDiff> {
         let (a, b) = (old.edges_with_attrs(), new.edges_with_attrs());
         let (mut i, mut j) = (0, 0);
         while i < a.len() || j < b.len() {
+            ticker.tick();
             let key = |e: &crate::graph::AttributedEdge| (e.0.clone(), e.1.clone());
             let (edge, before, after) = match (a.get(i), b.get(j)) {
                 (Some(x), Some(y)) if key(x) == key(y) => {
@@ -781,6 +795,7 @@ pub(crate) struct Nets {
 
 /// Builds a sorted [`GraphDiff`] from net per-key changes.
 pub(crate) fn assemble(snapshot: &Snapshot, nets: Nets) -> GraphDiff {
+    let ticker = Ticker::new();
     let names = snapshot.names();
     let directed = snapshot.is_directed();
     let mut d = GraphDiff::default();
@@ -796,6 +811,7 @@ pub(crate) fn assemble(snapshot: &Snapshot, nets: Nets) -> GraphDiff {
         if !directed && a > b { (b, a) } else { (a, b) }
     };
     for ((u, v), was, is) in nets.edges {
+        ticker.tick();
         let (a, b) = ordered(u, v);
         match (was, is) {
             (None, Some(w)) => d.added_edges.push((a, b, w)),
@@ -808,21 +824,27 @@ pub(crate) fn assemble(snapshot: &Snapshot, nets: Nets) -> GraphDiff {
         d.node_attr_changes.push((names.arc(h), key, was, is));
     }
     for (((u, v), key), was, is) in nets.edge_attrs {
+        ticker.tick();
         let (a, b) = ordered(u, v);
         d.edge_attr_changes.push((a, b, key, was, is));
     }
-    d.added_nodes.sort_unstable();
-    d.removed_nodes.sort_unstable();
-    d.removed_edges
-        .sort_unstable_by(|x, y| (&*x.0, &*x.1).cmp(&(&*y.0, &*y.1)));
-    d.added_edges
-        .sort_unstable_by(|x, y| (&*x.0, &*x.1).cmp(&(&*y.0, &*y.1)));
-    d.weight_changes
-        .sort_unstable_by(|x, y| (&*x.0, &*x.1).cmp(&(&*y.0, &*y.1)));
-    d.node_attr_changes
-        .sort_unstable_by(|x, y| (&*x.0, &*x.1).cmp(&(&*y.0, &*y.1)));
-    d.edge_attr_changes
-        .sort_unstable_by(|x, y| (&*x.0, &*x.1, &*x.2).cmp(&(&*y.0, &*y.1, &*y.2)));
+    cancel::sort(&mut d.added_nodes);
+    cancel::sort(&mut d.removed_nodes);
+    cancel::sort_by(&mut d.removed_edges, |x, y| {
+        (&*x.0, &*x.1).cmp(&(&*y.0, &*y.1))
+    });
+    cancel::sort_by(&mut d.added_edges, |x, y| {
+        (&*x.0, &*x.1).cmp(&(&*y.0, &*y.1))
+    });
+    cancel::sort_by(&mut d.weight_changes, |x, y| {
+        (&*x.0, &*x.1).cmp(&(&*y.0, &*y.1))
+    });
+    cancel::sort_by(&mut d.node_attr_changes, |x, y| {
+        (&*x.0, &*x.1).cmp(&(&*y.0, &*y.1))
+    });
+    cancel::sort_by(&mut d.edge_attr_changes, |x, y| {
+        (&*x.0, &*x.1, &*x.2).cmp(&(&*y.0, &*y.1, &*y.2))
+    });
     d
 }
 

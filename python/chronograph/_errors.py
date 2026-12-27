@@ -14,6 +14,9 @@ against the built-ins keeps working:
 * :class:`RepositoryError` (an :class:`OSError`): a repository operation failed in the file
   system or on the network; :class:`RepositoryLockedError` (also a :class:`TimeoutError`) when
   another writer's lock was held too long.
+* :class:`ComputationCancelledError` (a :class:`RuntimeError`): a :class:`~chronograph.cancellation`
+  stopped the call; :class:`ComputationTimeoutError` (also a :class:`TimeoutError`) when its time was
+  up.
 
 Arguments of the wrong type raise the built-in :class:`TypeError`. A failed operation never
 changes any graph, snapshot or index.
@@ -35,6 +38,8 @@ __all__ = [
     "AttributeNotFoundError",
     "ChronographError",
     "CommitNotFoundError",
+    "ComputationCancelledError",
+    "ComputationTimeoutError",
     "Conflict",
     "ConvergenceError",
     "DuplicateAttributeError",
@@ -486,6 +491,25 @@ class LimitExceededError(ChronographError, OverflowError):
     argument cannot hold (a negative size or seed, a timestamp outside 64 bits), a distance or
     component size beyond the supported range, too many distinct node IDs in one lineage, or work
     beyond a limit such as ``max_facts``."""
+
+
+class ComputationCancelledError(ChronographError, RuntimeError):
+    """A native call was stopped by a :class:`~chronograph.cancellation` around it, or not started
+    because that was cancelled already. There is no partial result, and nothing has changed."""
+
+    def __str__(self) -> str:
+        return str(self.args[0]) if self.args else ""
+
+    @property
+    def timed_out(self) -> bool:
+        """Whether the time was up (:class:`ComputationTimeoutError`); otherwise somebody called
+        :meth:`~chronograph.CancellationToken.cancel`."""
+        return isinstance(self, ComputationTimeoutError)
+
+
+class ComputationTimeoutError(ComputationCancelledError, TimeoutError):
+    """A native call was stopped because the ``timeout`` of a :class:`~chronograph.cancellation` or
+    :class:`~chronograph.CancellationToken` was over."""
 
 
 class NotConnectedError(InvalidValueError):

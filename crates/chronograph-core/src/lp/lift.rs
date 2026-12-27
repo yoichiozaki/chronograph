@@ -23,6 +23,7 @@ use super::lu::{Column, Factor, SparseVec};
 use super::num::Field;
 use super::{BasisState, LpBasis, Outcome};
 use crate::bigint::{BigInt, ratio_to_f64};
+use crate::cancel::{Ticker, poll_by};
 use crate::rational::{Fractions, Rational};
 
 /// The largest prime below `2^62`.
@@ -206,8 +207,10 @@ impl<'a> Lifting<'a> {
     fn new(form: &'a Form<Rational>, basis: &'a LpBasis) -> Option<Self> {
         let m = form.sizes()[1];
         let (rows, values) = form.entries();
+        let ticker = Ticker::new();
         let mut scale = vec![BigInt::one(); m];
         for (&i, a) in rows.iter().zip(values) {
+            ticker.tick();
             if !a.is_integer() {
                 let s = &mut scale[i as usize];
                 *s = std::mem::take(s).lcm(a.denom());
@@ -216,7 +219,10 @@ impl<'a> Lifting<'a> {
         let value: Vec<BigInt> = rows
             .iter()
             .zip(values)
-            .map(|(&i, a)| a.times(&scale[i as usize]).into_owned())
+            .map(|(&i, a)| {
+                ticker.tick();
+                a.times(&scale[i as usize]).into_owned()
+            })
             .collect();
         let states = basis.variables.iter().chain(&basis.constraints);
         let head: Vec<Var> = variables(form.sizes())
@@ -272,6 +278,7 @@ impl<'a> Lifting<'a> {
         for v in lifting.head.iter().filter(|v| v.side() == 0) {
             let mut sum = BigInt::one();
             for (i, a) in lifting.column(v.index()) {
+                ticker.tick();
                 sum = &sum + &a.abs();
                 sums[i] = &sums[i] + &a.abs();
             }
@@ -329,6 +336,7 @@ impl<'a> Lifting<'a> {
         let mut next_attempt = 2 + (longest / 62) as usize;
         let mut work = SparseVec::<Residue>::new(m);
         loop {
+            poll_by(m);
             work.clear();
             for (i, r) in (0u32..).zip(&rest) {
                 let r = C::residue(r);
@@ -383,7 +391,9 @@ impl<'a> Lifting<'a> {
         let mut denominator = BigInt::one();
         // The numerators for the denominator as it was then.
         let mut parts: Vec<(BigInt, BigInt)> = Vec::with_capacity(m);
+        let ticker = Ticker::new();
         for r in 0..m {
+            ticker.tick_by(digits.len());
             let mut x = number(digits, r);
             if !denominator.is_one() {
                 x = symmetric(&(&x * &denominator), &modulus);
@@ -496,6 +506,7 @@ impl<'a> Lifting<'a> {
 
     /// `y a_j` times the denominator of `y`, a solution of a transposed system.
     fn price(&self, y: &Fractions, j: usize) -> BigInt {
+        poll_by(self.form.column_range(j).len());
         self.column(j)
             .filter(|(i, _)| !y.numerators[*i].is_zero())
             .fold(BigInt::zero(), |s, (i, a)| &s + &(&y.numerators[i] * a))

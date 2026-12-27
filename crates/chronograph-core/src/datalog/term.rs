@@ -7,6 +7,7 @@ use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use crate::attrs::{Attrs, Value};
+use crate::cancel;
 use crate::pvec::{CopyStats, PVec};
 
 use super::tree::Tree;
@@ -592,6 +593,7 @@ impl Dict {
     /// Drops the terms `ids`, in ascending order, and frees their IDs.
     fn drop_terms(&mut self, ids: Vec<Id>, copies: &mut u64) {
         for id in ids.into_iter().rev() {
+            cancel::poll();
             let mut cs = CopyStats::default();
             let term = self.terms.set(id as usize, None, &mut cs);
             *copies += cs.copied + cs.created;

@@ -7,6 +7,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use super::class::CharSet;
+use crate::cancel::Ticker;
 
 /// Most positions that a matcher holds, which are 16 MiB: those of its threads, and those of matches that
 /// a better one may still void.
@@ -143,6 +144,7 @@ pub(super) struct Matcher<'p> {
     stack: Vec<Frame>,
     /// The positions captured by the thread that is followed.
     captures: Vec<usize>,
+    ticker: Ticker,
 }
 
 impl<'p> Matcher<'p> {
@@ -172,6 +174,7 @@ impl<'p> Matcher<'p> {
             step: 0,
             stack: Vec::new(),
             captures: vec![NONE; width],
+            ticker: Ticker::new(),
         })
     }
 
@@ -308,6 +311,7 @@ impl<'p> Matcher<'p> {
         #[cfg(test)]
         count::READ.set(count::READ.get() + 1);
         std::mem::swap(&mut self.now, &mut self.next);
+        self.ticker.tick_by(1 + self.now.at.len());
         self.begin_step();
         for i in 0..self.now.at.len() {
             if !self.program.reads(self.now.at[i], c) {

@@ -215,7 +215,7 @@ pub fn edge_boundary(snapshot: &Snapshot, s: &[&str], t: Option<&[&str]>) -> Res
             }
         }
     }
-    out.sort();
+    crate::cancel::sort(&mut out);
     Ok(out)
 }
 

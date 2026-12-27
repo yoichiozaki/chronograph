@@ -50,6 +50,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::attrs::{Attrs, Value};
+use crate::cancel::{Ticker, poll, poll_by};
 use crate::codec::put_value;
 use crate::diff::{Composed, GraphDiff, Nets, assemble, compose_all, net_changes, resolve_sides};
 use crate::error::{Error, Result};
@@ -272,8 +273,11 @@ impl Incoming {
     /// The same without the changes that `ours` has already.
     pub(crate) fn beyond(mut self, ours: &Snapshot) -> Self {
         fn retain<K: Kind>(ours: &Snapshot, nets: &mut Vec<Net<K>>) {
-            let names = ours.names();
-            nets.retain(|(key, _, after)| K::value(ours, &names, key) != *after);
+            let (names, ticker) = (ours.names(), Ticker::new());
+            nets.retain(|(key, _, after)| {
+                ticker.tick();
+                K::value(ours, &names, key) != *after
+            });
         }
         retain::<Nodes>(ours, &mut self.nets.nodes);
         retain::<NodeAttrs>(ours, &mut self.nets.node_attrs);
@@ -363,12 +367,15 @@ pub(crate) fn incoming(
 fn projected(ours: &Snapshot, records: &[Net<EdgeAttrs>]) -> Vec<Net<Weights>> {
     type Parallel<'k> = HashMap<&'k str, [Option<u64>; 2]>;
     let weight = |record: &Value| decode_record(record).map(|(weight, _)| weight);
+    let ticker = Ticker::new();
     let mut pairs: HashMap<(Handle, Handle), Parallel<'_>> = HashMap::new();
     for ((pair, key), before, after) in records {
+        ticker.tick();
         let weights = [before, after].map(|record| record.as_ref().and_then(weight));
         pairs.entry(*pair).or_default().insert(key, weights);
     }
     let edges = pairs.into_iter().map(|(pair, changed)| {
+        ticker.tick_by(1 + changed.len());
         let now: Option<&Arc<Attrs>> = ours.state().edge_attr_map(pair);
         let others = now.into_iter().flat_map(|records| records.iter());
         let others = others.filter(|(key, _)| !changed.contains_key(&***key));
@@ -400,6 +407,7 @@ impl Changed {
                 self.anything |= !version.explained;
                 continue;
             }
+            poll_by(1 + version.delta.nodes.len() + version.delta.edges.len());
             self.nodes.extend(Nodes::keys(&version.delta));
             self.edges.extend(Weights::keys(&version.delta));
             self.node_attrs.extend(NodeAttrs::keys(&version.delta));
@@ -490,6 +498,7 @@ struct View<'a> {
 impl View<'_> {
     fn value<K: Kind>(&mut self, names: &NamesView, key: &K::Key) -> K::Value {
         loop {
+            poll();
             let [to_snapshot, to_version] = &mut self.ways;
             if let Some((_, after)) = K::composed(to_version).get(key) {
                 return after.clone();
@@ -517,8 +526,10 @@ fn carried<K: Kind>(
     to: &VersionMeta,
     key: &K::Key,
 ) -> K::Value {
+    let ticker = Ticker::new();
     let (mut x, mut y, mut value) = (from, to, value.clone());
     while !std::ptr::eq(x, y) {
+        ticker.tick();
         let of_from = x.is_later_than(y);
         let newer = if of_from { &mut x } else { &mut y };
         match K::change(&newer.delta, key) {
@@ -638,8 +649,10 @@ impl<'a> ByElement<'a> {
         let lacking = lacking.flat_map(|(pair, side)| K::among(&self.pairs[pair].changed[*side]));
         let theirs = K::among(&self.sides.changed[THEIRS]).iter();
         let keys: HashSet<&K::Key> = theirs.chain(lacking).collect();
+        let ticker = Ticker::new();
         let value = |snapshot, key| K::value(snapshot, &self.names, key);
         let values = keys.into_iter().map(|key| {
+            ticker.tick();
             let (now, after) = (value(self.ours, key), value(self.theirs, key));
             (key.clone(), now, after)
         });
@@ -651,6 +664,7 @@ impl<'a> ByElement<'a> {
     fn settle<K: Kind>(&mut self) -> Result<Vec<Net<K>>> {
         let mut changes = Vec::new();
         for (key, now, after) in self.differing::<K>() {
+            poll();
             if let Some(base) = self.base_of_change::<K>(&key, &now, &after)? {
                 changes.push((key, base, after));
             }

@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use crate::attrs::{Attrs, Value};
+use crate::cancel::{self, Ticker};
 use crate::diff::compose_all;
 use crate::graph::Snapshot;
 use crate::multi::decode_record;
@@ -256,10 +257,13 @@ pub(crate) fn all_facts(s: &Snapshot, used: Used, f: &mut dyn FnMut(&mut Vec<Fac
     let names = s.names();
     let state = s.state();
     let mut out = Vec::new();
+    let ticker = Ticker::new();
     for h in s.sorted_handles(&names) {
+        ticker.tick();
         node_facts(s, h, used, &mut out);
         if used.any(&EDGE_RELATIONS) {
             for a in state.out(h).iter() {
+                ticker.tick();
                 if s.is_directed() || names.get(h) <= names.get(a.node) {
                     edge_facts(s, &names, (h, a.node), Some(a.weight()), used, &mut out);
                 }
@@ -287,7 +291,7 @@ fn resolve(facts: Vec<Fact>, names: &NamesView) -> Vec<TermFact> {
             (b, terms)
         })
         .collect();
-    out.sort();
+    cancel::stable_sort_by(&mut out, Ord::cmp);
     out.dedup();
     out
 }
@@ -327,10 +331,12 @@ pub(crate) fn changes(
     }
     let (mut before, mut after) = (Vec::new(), Vec::new());
     for &h in &nodes {
+        cancel::poll();
         node_facts(old, h, used, &mut before);
         node_facts(new, h, used, &mut after);
     }
     for &k in &edges {
+        cancel::poll();
         edge_facts(old, &names, k, None, used, &mut before);
         edge_facts(new, &names, k, None, used, &mut after);
     }
@@ -338,11 +344,13 @@ pub(crate) fn changes(
     let (before, after) = (resolve(before, &names), resolve(after, &names));
     let deleted = before
         .iter()
+        .inspect(|_| cancel::poll())
         .filter(|f| after.binary_search(f).is_err())
         .cloned()
         .collect();
     let inserted = after
         .iter()
+        .inspect(|_| cancel::poll())
         .filter(|f| before.binary_search(f).is_err())
         .cloned()
         .collect();
@@ -481,6 +489,7 @@ fn deletion(
         return Some(format!("label {:?} of node {node:?} removed", &*label));
     }
     let loses = |c: &&EdgeAttrChange| {
+        cancel::poll();
         c.before.as_ref().is_some_and(|before| {
             used.has(Builtin::EAttr) || (multi && record_loses(c, before, used, held))
         })

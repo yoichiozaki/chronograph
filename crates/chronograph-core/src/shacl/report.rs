@@ -79,6 +79,7 @@ fn term(id: &str) -> Result<Term> {
 fn labels(results: &[ValidationResult]) -> [Labels; 2] {
     let [mut data, mut shapes] = [Labels::new(), Labels::new()];
     for r in results {
+        crate::cancel::poll_by(4);
         add_labels(&r.focus_node, &mut data);
         add_labels(&r.source_shape, &mut shapes);
         if let Some(c) = &r.source_constraint {
@@ -143,6 +144,7 @@ pub(crate) fn quads(
         Term::Literal(Literal::typed(value, xsd::BOOLEAN)?),
     );
     for r in results {
+        crate::cancel::poll_by(16);
         let node = w.blank("result");
         w.add(&report, RESULT, node.clone());
         w.add(&node, RDF_TYPE, Term::iri(VALIDATION_RESULT)?);

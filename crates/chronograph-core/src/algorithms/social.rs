@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use super::frozen::Frozen;
 use super::{NodeMap, require_directed, to_map};
+use crate::cancel::poll_by;
 use crate::error::Result;
 use crate::graph::Snapshot;
 
@@ -64,6 +65,7 @@ pub fn triadic_census(snapshot: &Snapshot) -> Result<NodeMap<u128>> {
                 continue;
             }
             // The union of both neighborhoods, without u and v.
+            g.tick_by(1 + (nbrs[v].len() + nbrs[u].len()) / 16);
             let mut union: Vec<usize> = Vec::new();
             let pair = u as u64 * n as u64 + v as u64;
             for &w in nbrs[v].iter().chain(&nbrs[u]) {
@@ -159,6 +161,7 @@ impl Ties {
     }
 
     fn local_constraint(&self, u: usize, v: usize) -> f64 {
+        poll_by(1 + self.nbrs[u].len());
         let indirect: f64 = self.nbrs[u]
             .iter()
             .map(|&(w, _)| self.share(u, w as usize) * self.share(w as usize, v))
@@ -244,6 +247,7 @@ pub fn effective_size(
             } else {
                 nbrs.iter()
                     .map(|&(u, _)| {
+                        g.tick_by(1 + nbrs.len());
                         let redundancy: f64 = nbrs
                             .iter()
                             .map(|&(w, _)| {

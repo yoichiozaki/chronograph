@@ -258,12 +258,14 @@ pub fn simrank_similarity(
         for a in 0..n {
             let row = &sim[a * n..(a + 1) * n];
             for v in 0..n {
+                g.tick_by(1 + shares[v].len() / 64);
                 tmp[a * n + v] = shares[v].iter().map(|&(b, s)| s * row[b]).sum();
             }
         }
         // next[u][v] = C * sum over a in I(u) of share(a) * tmp[a][v]
         for u in 0..n {
             for v in 0..n {
+                g.tick_by(1 + shares[u].len() / 16);
                 next[u * n + v] = if u == v {
                     1.0
                 } else {

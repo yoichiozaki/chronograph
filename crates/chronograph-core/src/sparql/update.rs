@@ -17,6 +17,7 @@ use super::change::{change, new_label};
 use super::eval::{Dataset, Eval, Random, Row, Settings};
 use super::store::{GraphSel, Store};
 use super::unbox;
+use crate::cancel::{self, Large};
 use crate::error::{Error, Result};
 use crate::graph::Graph;
 use crate::rdf::mapping::{graph_name, require_rdf_graph};
@@ -182,9 +183,12 @@ fn effect(
                 deleted = quads_of(store, &[selection(to)])?;
             }
             let graph = to.as_ref().map(|name| Term::Iri(name.clone()));
-            inserted.extend(source.iter().map(|q| Quad {
-                graph: graph.clone(),
-                ..q.clone()
+            inserted.extend(source.iter().map(|q| {
+                store.tick();
+                Quad {
+                    graph: graph.clone(),
+                    ..q.clone()
+                }
             }));
             if *kind == TransferKind::Move {
                 deleted.extend(source);
@@ -270,7 +274,7 @@ fn modify(
     };
     let Names { blanks, random } = names;
     let mut ev = Eval::new(store, slots, dataset, settings.clone(), random);
-    let rows = ev.solutions(&op).rest(&mut ev).map_err(unbox)?;
+    let rows = Large::new(ev.solutions(&op).rest(&mut ev).map_err(unbox)?);
     let deleted = instantiate(&mut ev, &rows, &del, with, blanks, false)?;
     let inserted = instantiate(&mut ev, &rows, &ins, with, blanks, true)?;
     Ok((deleted, inserted))
@@ -283,6 +287,7 @@ fn ground_quads(quads: &[QuadPattern], fresh: &mut u64) -> Result<Vec<Quad>> {
     let mut out = Vec::with_capacity(quads.len());
     let mut seen: HashSet<Quad> = HashSet::with_capacity(quads.len());
     for q in quads {
+        cancel::poll();
         let (Some(s), Some(p), Some(o)) = (
             term(&q.triple.subject),
             term(&q.triple.predicate),
@@ -349,9 +354,10 @@ fn instantiate(
     fresh: &mut u64,
     blanks_allowed: bool,
 ) -> Result<Vec<Quad>> {
-    let mut out = Vec::new();
-    let mut seen: HashSet<Quad> = HashSet::new();
+    let mut out = Large::new(Vec::new());
+    let mut seen: Large<HashSet<Quad>> = Large::new(HashSet::new());
     for row in rows {
+        ev.store.tick();
         let mut blanks: HashMap<Arc<str>, Term> = HashMap::new();
         let mut blank = |_: &mut Eval<'_>, b: &Arc<str>| {
             blanks_allowed.then(|| self::blank(&mut blanks, b, fresh))
@@ -375,7 +381,7 @@ fn instantiate(
             }
         }
     }
-    Ok(out)
+    Ok(out.into_inner())
 }
 
 /// The quads of some graphs, with the triples that attributes stand for, as `rdf::serialize`

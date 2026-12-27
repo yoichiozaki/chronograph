@@ -317,6 +317,15 @@ Versioned knowledge graphs, live queries and exact optimization
   `compact_ref(name, *, keep_last=0)` shortens the history of a ref to a root and its last commits,
   which get new commit IDs, so that a collection can delete the older ones. Rust: `Repository::gc`
   with `GcOptions` and `GcReport`, and `Repository::compact_ref`.
+- **Long calls can be stopped** ([how](docs/python-api.md#stopping-long-calls);
+  [guarantees](docs/semantics.md#cancellation); [decision 92](docs/decisions.md);
+  [#411](https://github.com/yoichiozaki/chronograph/issues/411)): Ctrl+C ends a native call in the main
+  thread after a fraction of a second, whatever it computes. `with cg.cancellation(timeout=...)`, or a
+  `CancellationToken` that another thread cancels, stops the calls in a block with a
+  `ComputationTimeoutError` (also a `TimeoutError`) or a `ComputationCancelledError`. There is no partial
+  result, and nothing has changed: a statement that was stopped is undone, and a repository is whole.
+  Rust: `chronograph_core::cancel` (`CancelToken`, `run`, `run_while`, `shield`, `poll`) and
+  `Error::Cancelled`.
 - **Verification in 0.5**: 64 new mutation controls (116 in all), each caught by a named test, and
   a check in the quick profile that every one of them still applies to the sources; a time limit for every
   step, which ends all its processes and keeps its output;

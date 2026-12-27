@@ -122,6 +122,7 @@ impl Sha384 {
             self.filled += take;
             data = &data[take..];
             if self.filled == 128 {
+                crate::cancel::poll_by(4);
                 compress(&mut self.state, &self.block);
                 self.filled = 0;
             }

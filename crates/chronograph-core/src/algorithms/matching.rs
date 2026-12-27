@@ -10,6 +10,7 @@ use std::collections::BTreeSet;
 
 use super::frozen::Frozen;
 use super::{Edge, require_undirected, to_edge};
+use crate::cancel::Ticker;
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 
@@ -38,6 +39,7 @@ struct Blossoms {
     dualvar: Vec<i128>,
     allowedge: Vec<bool>,
     queue: Vec<usize>,
+    ticker: Ticker,
 }
 
 impl Blossoms {
@@ -52,8 +54,10 @@ impl Blossoms {
                 }
             })
             .collect();
+        let ticker = Ticker::new();
         let mut neighbend = vec![Vec::new(); n];
         for (k, &(i, j, _)) in edges.iter().enumerate() {
+            ticker.tick();
             neighbend[i].push(2 * k + 1);
             neighbend[j].push(2 * k);
         }
@@ -80,6 +84,7 @@ impl Blossoms {
             dualvar,
             allowedge: vec![false; m],
             queue: Vec::new(),
+            ticker,
             edges,
         }
     }
@@ -99,6 +104,7 @@ impl Blossoms {
                 stack.extend(self.blossomchilds[t].iter().rev());
             }
         }
+        self.ticker.tick_by(1 + out.len() / 16);
         out
     }
 
@@ -198,6 +204,7 @@ impl Blossoms {
             self.inblossom[leaf] = b;
         }
         let mut bestedgeto = vec![NIL; 2 * self.n];
+        self.ticker.tick_by(1 + self.n / 16);
         for &bv in &path {
             let lists: Vec<Vec<usize>> = match self.blossombestedges[bv].take() {
                 Some(list) => vec![list],
@@ -208,6 +215,7 @@ impl Blossoms {
                     .collect(),
             };
             for list in lists {
+                self.ticker.tick_by(1 + list.len() / 16);
                 for k in list {
                     let (mut i, mut j, _) = self.edges[k];
                     if self.inblossom[j] == b {
@@ -333,6 +341,7 @@ impl Blossoms {
             }
             let childs = self.blossomchilds[b].clone();
             let endps = self.blossomendps[b].clone();
+            self.ticker.tick_by(1 + childs.len() / 4);
             let len = childs.len() as isize;
             let at = |j: isize| -> usize { ((j % len + len) % len) as usize };
             let Some(i) = childs.iter().position(|&c| c == t) else {
@@ -402,6 +411,7 @@ impl Blossoms {
             return;
         }
         for _ in 0..n {
+            self.ticker.tick_by(1 + n / 8 + self.allowedge.len() / 256);
             self.label.iter_mut().for_each(|x| *x = 0);
             self.bestedge.iter_mut().for_each(|x| *x = NIL);
             for b in n..2 * n {
@@ -418,7 +428,9 @@ impl Blossoms {
             loop {
                 while !augmented {
                     let Some(v) = self.queue.pop() else { break };
+                    self.ticker.tick();
                     for idx in 0..self.neighbend[v].len() {
+                        self.ticker.tick();
                         let p = self.neighbend[v][idx];
                         let k = p / 2;
                         let w = self.endpoint[p];
@@ -463,6 +475,7 @@ impl Blossoms {
                 if augmented {
                     break;
                 }
+                self.ticker.tick_by(1 + n / 8);
                 // Dual adjustment: the four kinds of delta (Galil).
                 let mut deltatype = 0u8;
                 let mut delta: i128 = 0;

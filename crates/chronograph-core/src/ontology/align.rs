@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::sync::Arc;
 
+use crate::cancel;
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 use crate::rdf::{RDF_FIRST, RDF_NIL, RDF_REST, RdfQuad, RdfView, TermRef, iri};
@@ -532,7 +533,8 @@ fn list_members<'q>(cells: &HashMap<&'q str, Cell<'q>>, head: &'q str) -> Vec<&'
 /// no triple.
 pub(crate) fn entities(snapshot: &Snapshot) -> Result<(Entities, Entities)> {
     let quads = RdfView::new(snapshot)?.graph(None);
-    quads.iter().try_for_each(RdfQuad::check)?;
+    let mut each = quads.iter().inspect(|_| cancel::poll());
+    each.try_for_each(RdfQuad::check)?;
     let owl_class = format!("{OWL}Class");
     let rdfs_class = format!("{RDFS_NS}Class");
     let property_types = [
@@ -548,7 +550,8 @@ pub(crate) fn entities(snapshot: &Snapshot) -> Result<(Entities, Entities)> {
     let mut classes = Entities::default();
     let mut props = Entities::default();
     let usable = |id: &str| is_iri(id) && !builtin(id);
-    for q in &quads {
+    let all = || quads.iter().inspect(|_| cancel::poll());
+    for q in all() {
         let (s, p, o) = (q.subject(), q.predicate(), q.object());
         let (sa, oa): (Arc<str>, Arc<str>) = (s.into(), o.into());
         if p == RDF_TYPE && usable(s) {
@@ -575,14 +578,14 @@ pub(crate) fn entities(snapshot: &Snapshot) -> Result<(Entities, Entities)> {
     }
     let set_axioms = [format!("{OWL}unionOf"), format!("{OWL}intersectionOf")];
     let mut cells: HashMap<&str, Cell<'_>> = HashMap::new();
-    for q in &quads {
+    for q in all() {
         if q.predicate() == RDF_FIRST {
             cells.entry(q.subject()).or_default().0.push(q.object());
         } else if q.predicate() == RDF_REST {
             cells.entry(q.subject()).or_default().1.push(q.object());
         }
     }
-    for q in &quads {
+    for q in all() {
         if set_axioms.iter().any(|a| a == q.predicate()) {
             let members = list_members(&cells, q.object());
             if !members.is_empty() {
@@ -611,12 +614,12 @@ pub(crate) fn entities(snapshot: &Snapshot) -> Result<(Entities, Entities)> {
     // its own, which holds its text.
     let literal_form = format!("{SKOS_XL}literalForm");
     let mut texts: HashMap<&str, Vec<&str>> = HashMap::new();
-    for q in &quads {
+    for q in all() {
         if q.predicate() == RDFS_LABEL || q.predicate() == literal_form {
             texts.entry(q.subject()).or_default().push(q.object());
         }
     }
-    for q in &quads {
+    for q in all() {
         let (s, p, o) = (q.subject(), q.predicate(), q.object());
         let synonym = if label_props.iter().any(|x| x == p) {
             false
@@ -636,7 +639,7 @@ pub(crate) fn entities(snapshot: &Snapshot) -> Result<(Entities, Entities)> {
             }
         }
     }
-    for q in &quads {
+    for q in all() {
         let (s, p, o) = (q.subject(), q.predicate(), q.object());
         if p == RDFS_SUBCLASS_OF
             && let (Some(&x), Some(&y)) = (classes.index.get(s), classes.index.get(o))
@@ -653,6 +656,7 @@ pub(crate) fn entities(snapshot: &Snapshot) -> Result<(Entities, Entities)> {
     }
     for side in [&mut classes, &mut props] {
         for i in 0..side.iris.len() {
+            cancel::poll();
             if side.names[i].iter().all(|n| n.synonym)
                 && let Some(name) = Name::new(local_name(&side.iris[i]), false)
             {
@@ -672,6 +676,7 @@ fn token_weights(a: &Entities, b: &Entities) -> HashMap<String, f64> {
     let mut df: HashMap<String, usize> = HashMap::new();
     for side in [a, b] {
         for names in &side.names {
+            cancel::poll();
             let tokens: BTreeSet<&String> = names.iter().flat_map(|n| &n.tokens).collect();
             for t in tokens {
                 *df.entry(t.clone()).or_default() += 1;
@@ -749,6 +754,7 @@ fn compare(x: &[Name], y: &[Name], w: &HashMap<String, f64>) -> Lexical {
     let mut out = Lexical::default();
     for a in x {
         for b in y {
+            cancel::poll_by(16);
             if a.normalized == b.normalized {
                 let e = if a.synonym || b.synonym { 0.9 } else { 1.0 };
                 out.exact = out.exact.max(e);
@@ -774,6 +780,7 @@ fn lexical_candidates(a: &Entities, b: &Entities) -> BTreeSet<(usize, usize)> {
         let mut grams = BTreeSet::new();
         let mut tokens = BTreeSet::new();
         for n in names {
+            cancel::poll_by(16);
             grams.extend(trigrams(&n.normalized));
             tokens.extend(n.tokens.iter().map(String::as_str));
         }
@@ -790,17 +797,20 @@ fn lexical_candidates(a: &Entities, b: &Entities) -> BTreeSet<(usize, usize)> {
         let mut grams = BTreeSet::new();
         let mut tokens = BTreeSet::new();
         for n in names {
+            cancel::poll_by(16);
             grams.extend(trigrams(&n.normalized));
             tokens.extend(n.tokens.iter().map(String::as_str));
         }
         for t in tokens {
             for &j in by_token.get(t).map_or(&[][..], Vec::as_slice) {
+                cancel::poll();
                 out.insert((i, j));
             }
         }
         let mut shared: BTreeMap<usize, usize> = BTreeMap::new();
         for g in &grams {
             for &j in by_gram.get(g).map_or(&[][..], Vec::as_slice) {
+                cancel::poll();
                 *shared.entry(j).or_default() += 1;
             }
         }
@@ -826,6 +836,7 @@ fn anchors(cands: &BTreeMap<(usize, usize), Candidate>, min: f64) -> BTreeSet<(u
     let mut best_a: BTreeMap<usize, (f64, usize)> = BTreeMap::new();
     let mut best_b: BTreeMap<usize, (f64, usize)> = BTreeMap::new();
     for (&(i, j), c) in cands {
+        cancel::poll();
         let s = c.lexical.score();
         if s < min {
             continue;
@@ -865,6 +876,7 @@ fn flood(a: &Entities, b: &Entities, cands: &mut BTreeMap<(usize, usize), Candid
             let coefficient = 1.0 / (xs.len() * ys.len()) as f64;
             for &x in xs {
                 for &y in ys {
+                    cancel::poll();
                     if let Some(&m) = index.get(&(x, y)) {
                         edges[k].push((m, coefficient));
                     }
@@ -878,6 +890,7 @@ fn flood(a: &Entities, b: &Entities, cands: &mut BTreeMap<(usize, usize), Candid
         let base: Vec<f64> = sigma0.iter().zip(&sigma).map(|(x, y)| x + y).collect();
         let mut next = base.clone();
         for (k, out) in edges.iter().enumerate() {
+            cancel::poll_by(1 + out.len() / 8);
             for &(m, c) in out {
                 next[m] += c * base[k];
             }
@@ -922,6 +935,7 @@ fn agreement(
     let mut agreeing = 0usize;
     for &x in &xs {
         for &y in &ys {
+            cancel::poll();
             if anchors.contains(&(x, y)) {
                 agreeing += 1;
             }
@@ -962,7 +976,7 @@ fn select(
     kind: EntityKind,
 ) -> Vec<Correspondence> {
     let mut sorted = scored;
-    sorted.sort_by(|x, y| {
+    cancel::stable_sort_by(&mut sorted, |x, y| {
         y.1.total_cmp(&x.1)
             .then_with(|| a.iris[x.0.0].cmp(&a.iris[y.0.0]))
             .then_with(|| b.iris[x.0.1].cmp(&b.iris[y.0.1]))
@@ -1016,6 +1030,7 @@ fn match_side(
                 for &(x, y) in &anchor_set {
                     for i in a.neighbours(x) {
                         for j in b.neighbours(y) {
+                            cancel::poll();
                             cands.entry((i, j)).or_insert_with(|| Candidate {
                                 lexical: compare(&a.names[i], &b.names[j], &weights),
                                 ..Candidate::default()
@@ -1025,12 +1040,14 @@ fn match_side(
                 }
                 flood(a, b, &mut cands);
                 for (&(i, j), c) in cands.iter_mut() {
+                    cancel::poll();
                     c.agreement = agreement(a, b, &anchor_set, i, j);
                 }
             }
             EntityKind::Property => {
                 if let Some(classes) = class_anchors {
                     for (&(i, j), c) in cands.iter_mut() {
+                        cancel::poll();
                         let agree = agreement(a, b, classes, i, j);
                         c.agreement = agree;
                         c.flooding = agree;
@@ -1084,6 +1101,7 @@ fn containment(
             for j in 0..right.iris.len() {
                 for x in &left.names[i] {
                     for y in &right.names[j] {
+                        cancel::poll_by(4);
                         if let Some(s) = contains(x, y)
                             && best.is_none_or(|(bs, bj)| {
                                 s > bs || (s == bs && right.iris[j] < right.iris[bj])

@@ -6,6 +6,7 @@ use chronograph_core::algorithms as alg;
 use pyo3::prelude::*;
 
 use super::{Out, ToPy, ids, refs};
+use crate::cancel::Compute;
 use crate::{IntoPyResult, PySnapshot, arg, check_id};
 
 macro_rules! pair_binding {
@@ -26,7 +27,7 @@ macro_rules! pair_binding {
                 check_id(target, "target")?,
                 weight.to_owned(),
             );
-            py.detach(move || alg::$name(&g, &s, &t, &w)).py()?.to_py(py)
+            py.compute(move || alg::$name(&g, &s, &t, &w)).py()?.to_py(py)
         }
     };
 }
@@ -65,7 +66,7 @@ macro_rules! source_cutoff_binding {
             #[pyo3(from_py_with = arg::cutoff)] cutoff: Option<f64>,
         ) -> Out<'py> {
             let (g, s, w) = (snapshot.inner.clone(), check_id(source, "source")?, weight.to_owned());
-            py.detach(move || alg::$name(&g, &s, &w, cutoff)).py()?.to_py(py)
+            py.compute(move || alg::$name(&g, &s, &w, cutoff)).py()?.to_py(py)
         }
     };
 }
@@ -93,7 +94,7 @@ macro_rules! source_binding {
             weight: &str,
         ) -> Out<'py> {
             let (g, s, w) = (snapshot.inner.clone(), check_id(source, "source")?, weight.to_owned());
-            py.detach(move || alg::$name(&g, &s, &w)).py()?.to_py(py)
+            py.compute(move || alg::$name(&g, &s, &w)).py()?.to_py(py)
         }
     };
 }
@@ -120,7 +121,7 @@ macro_rules! graph_binding {
         #[pyo3(signature = (snapshot, *, weight = "weight"))]
         fn $name<'py>(py: Python<'py>, snapshot: PyRef<'_, PySnapshot>, weight: &str) -> Out<'py> {
             let (g, w) = (snapshot.inner.clone(), weight.to_owned());
-            py.detach(move || alg::$name(&g, &w)).py()?.to_py(py)
+            py.compute(move || alg::$name(&g, &w)).py()?.to_py(py)
         }
     };
 }
@@ -162,7 +163,7 @@ fn all_pairs_dijkstra_path_length<'py>(
     #[pyo3(from_py_with = arg::cutoff)] cutoff: Option<f64>,
 ) -> Out<'py> {
     let (g, w) = (snapshot.inner.clone(), weight.to_owned());
-    py.detach(move || alg::all_pairs_dijkstra_path_length(&g, &w, cutoff))
+    py.compute(move || alg::all_pairs_dijkstra_path_length(&g, &w, cutoff))
         .py()?
         .to_py(py)
 }
@@ -183,7 +184,7 @@ fn multi_source_dijkstra_path_length<'py>(
         ids(sources, "sources")?,
         weight.to_owned(),
     );
-    py.detach(move || alg::multi_source_dijkstra_path_length(&g, &refs(&s), &w, cutoff))
+    py.compute(move || alg::multi_source_dijkstra_path_length(&g, &refs(&s), &w, cutoff))
         .py()?
         .to_py(py)
 }

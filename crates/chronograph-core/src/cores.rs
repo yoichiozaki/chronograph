@@ -50,6 +50,7 @@ use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::Arc;
 
+use crate::cancel::Ticker;
 use crate::diff::{ValueChange, changed_values, compose};
 use crate::error::{Error, Result};
 use crate::graph::{GraphState, Snapshot};
@@ -225,6 +226,7 @@ struct Cx<'a> {
     raised: u32,
     stats: CoreStats,
     budget: u64,
+    ticker: Ticker,
 }
 
 impl Cx<'_> {
@@ -293,6 +295,7 @@ impl Cx<'_> {
 
     /// `Err` if `work` more units would exceed the budget.
     fn reserve(&self, work: u64) -> Step<()> {
+        self.ticker.tick();
         if self.stats.scanned_edges + self.stats.relabeled_nodes + work > self.budget {
             Err(Abort::Budget)
         } else {
@@ -773,7 +776,9 @@ fn decompose(snapshot: &Snapshot, scanned: &mut u64) -> (Vec<Option<Entry>>, Vec
     let n = state.bound;
     let mut degree = vec![0u32; n];
     let present = snapshot.nodes_by_id();
+    let ticker = Ticker::new();
     for &h in &present {
+        ticker.tick();
         let adj = state.out(h);
         *scanned += adj.len() as u64;
         degree[h as usize] = adj.iter().filter(|a| a.node != h).count() as u32;
@@ -793,6 +798,7 @@ fn decompose(snapshot: &Snapshot, scanned: &mut u64) -> (Vec<Option<Entry>>, Vec
     let mut levels: Vec<Option<Level>> = Vec::new();
     let (mut k, mut d) = (0u32, 0usize);
     for _ in 0..present.len() {
+        ticker.tick();
         let h = loop {
             match buckets[d].pop() {
                 Some(h) if !done[h as usize] && degree[h as usize] as usize == d => break h,
@@ -964,6 +970,7 @@ impl CoreNumbers {
             raised: 0,
             stats,
             budget: budget(state.node_count() + 2 * state.edge_count, 4096),
+            ticker: Ticker::new(),
         };
         if let Err(abort) = cx.apply(
             me.state(),
@@ -1227,6 +1234,7 @@ mod tests {
             raised: 0,
             stats: CoreStats::new(UpdateMode::Incremental),
             budget,
+            ticker: Ticker::new(),
         }
     }
 

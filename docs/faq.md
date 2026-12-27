@@ -212,6 +212,11 @@ each call is atomic. Snapshots, indexes and diffs are immutable and safe to shar
 editing, give each thread its own `branch()` and combine the results with `merge`. Long native
 work runs with the interpreter detached; free-threaded CPython (3.14t, 3.15t) is supported.
 
+**How do I stop a call that takes too long?** Ctrl+C stops it in the main thread. Give calls a time
+limit with `with cg.cancellation(timeout=10.0):`, or a token that another thread can cancel. Either
+way there is no partial result, and nothing has changed
+([stopping long calls](python-api.md#stopping-long-calls)).
+
 **Large imports are slow or use a lot of memory.** Use `add_nodes` / `add_edges` (or
 `from_edges`) with an iterable instead of one call per edge (one native call per batch). Each batch
 is materialized in memory before it is applied atomically, so pass bounded chunks (for example

@@ -2,13 +2,15 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use crate::attrs::{Attrs, Value};
+use crate::cancel::{self, Ticker};
 use crate::datalog::{Comparison, Datalog, DatalogOptions, DatalogStats, Facts, StepKind, Term};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 use crate::multi::record;
+use crate::once::Once;
 use crate::rdf::check::check_graphs;
 use crate::rdf::mapping::edge_key;
 use crate::rdf::{Graphs, RdfView};
@@ -197,7 +199,7 @@ pub struct Reasoner {
     index: Datalog,
     shared: Arc<Shared>,
     /// Number of the facts `t` that are no RDF triples, once somebody has asked for the counts.
-    pub(super) generalized: Arc<OnceLock<u64>>,
+    pub(super) generalized: Arc<Once<u64>>,
 }
 
 impl fmt::Debug for Reasoner {
@@ -332,9 +334,11 @@ impl Reasoner {
         if let Some(before) = self.generalized.get()
             && next.mode() == UpdateMode::Incremental
         {
+            let ticker = Ticker::new();
             let (mut gone, mut new) = (0, 0);
             let mut compared = self.compared(&next)?;
             compared.relation(self.triple_relation(), |dict, ids, is_new| {
+                ticker.tick();
                 if !is_rdf_fact([ids[0], ids[1]].map(|id| dict.term(id))) {
                     *if is_new { &mut new } else { &mut gone } += 1;
                 }
@@ -412,8 +416,10 @@ impl Reasoner {
         let facts = |name: &str| self.index.count(name).unwrap_or(0) as u64;
         let generalized = self.generalized.get_or_init(|| {
             let triples = self.triple_facts();
+            let ticker = Ticker::new();
             let mut n = 0;
             triples.scan(&[0, 1, 2], &[], |fact| {
+                ticker.tick();
                 n += u64::from(!is_rdf_fact([fact[0], fact[1]].map(|id| triples.term(id))));
             });
             n
@@ -438,14 +444,18 @@ impl Reasoner {
     /// non-IRI predicates) are not reported.
     pub fn triples(&self) -> Vec<(String, String, String)> {
         let facts = self.relation("t");
-        facts.iter().filter_map(|f| rdf_triple(f)).collect()
+        let facts = facts.iter().inspect(|_| cancel::poll());
+        facts.filter_map(|f| rdf_triple(f)).collect()
     }
 
     /// The entailed RDF triples that none of the graphs it reads asserts, sorted.
     pub fn inferred(&self) -> Vec<(String, String, String)> {
         let view = RdfView::new(self.snapshot()).expect("checked when built");
         let mut triples = self.triples();
-        triples.retain(|t| !self.asserts(&view, t));
+        triples.retain(|t| {
+            cancel::poll_by(4);
+            !self.asserts(&view, t)
+        });
         triples
     }
 
@@ -485,6 +495,7 @@ impl Reasoner {
         let classes: BTreeSet<String> = self.classes().into_iter().collect();
         self.relation("ptype")
             .iter()
+            .inspect(|_| cancel::poll())
             .map(|f| strings(f))
             .filter(|f| f[0] == c && classes.contains(&f[1]))
             .map(|mut f| f.remove(1))
@@ -496,6 +507,7 @@ impl Reasoner {
         let classes: BTreeSet<String> = self.classes().into_iter().collect();
         self.relation("ptype")
             .iter()
+            .inspect(|_| cancel::poll())
             .map(|f| strings(f))
             .filter(|f| f[0] != f[1] && classes.contains(&f[1]))
             .map(|mut f| {
@@ -514,6 +526,7 @@ impl Reasoner {
         let pairs: BTreeSet<(String, String)> = self.subsumptions().into_iter().collect();
         let mut equivalents: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
         for (a, b) in &pairs {
+            cancel::poll();
             if pairs.contains(&(b.clone(), a.clone())) {
                 equivalents.entry(a).or_default().push(b);
             }
@@ -587,9 +600,9 @@ impl Reasoner {
             });
         }
         for side in &mut sides {
-            side.triples.sort_unstable();
-            side.unsatisfiable_classes.sort_unstable();
-            side.inconsistencies.sort_unstable();
+            cancel::sort(&mut side.triples);
+            cancel::sort(&mut side.unsatisfiable_classes);
+            cancel::sort(&mut side.inconsistencies);
         }
         let [removed, added] = sides;
         Ok(EntailmentChanges {
@@ -758,6 +771,7 @@ impl Reasoner {
         // Millions of triples share a few predicates.
         let mut keys: HashMap<&str, Arc<str>> = HashMap::new();
         let edges = inferred.iter().map(|(s, p, o)| {
+            cancel::poll();
             let key = keys.entry(p).or_insert_with(|| edge_key(p, graph).into());
             (s, o, key.clone(), marked.clone())
         });

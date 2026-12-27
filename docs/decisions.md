@@ -1981,6 +1981,52 @@ order.
       a single pattern, but not a join or a filter, where nobody knows how many inputs one answer takes);
       blocks of a fixed size (they read more than the answer needs, and an `EXISTS` runs once for each
       solution); keeping the best `n` for `ORDER BY ... LIMIT n` (everything is read all the same).
+92. **A call can be stopped anywhere, and nothing shows that it was (0.5, #411).** Ctrl+C had to wait for
+    the end of a native call, and a server had no way to give one up. Hundreds of functions, most of which
+    cannot fail, would have needed a parameter and an error path for it.
+    - **The stack is unwound.** The loops of the library call `cancel::poll`. When the call has to stop, that
+      unwinds with a private payload up to `cancel::run`, like the queries of rust-analyzer. So no
+      signature changes, a function that cannot fail still cannot, and a partial result has no way out.
+      There is no panic message, and a `catch_unwind` in between only delays the end until the next poll.
+    - **A poll has to cost next to nothing.** A thread-local variable is slow to reach on some platforms
+      (25 ns on Windows with GNU tools), so a counter of the whole process says whether any call runs under
+      a token, and a loop counts its polls in a variable of its own. A look at the token comes after up to
+      1,024 of them, and sooner when the last ones were more than 4 ms apart: steps can become a thousand
+      times longer within one computation. The counting makes the library 2 to 3 % slower; two innermost
+      loops that polled through the thread-local variable were 8 and 10 % slower.
+    - **What was collected is released elsewhere.** A query that has made a hundred million rows needs
+      a second and more to release them, which counts for whoever waits for its end. The unwinding hands
+      the large collections to a thread of their own. (In the usual case the call releases them itself, so
+      that its memory is free when it returns.)
+    - **Whatever is half-written is thrown away or finished.** `Graph::transaction` restores the
+      workspace and takes back its new IDs in a destructor, not only for errors. Batches are made
+      on a draft or run without looking at the token. What a version computes once and keeps is a cell
+      that the next one fills if the first one was stopped. Nobody polls with a lock in hand: the
+      question to the program around may need the interpreter, which another thread can hold while it
+      waits for that lock. Tests stop a statement, an index update, a pull and other operations at every
+      single poll, one after the other, and compare what is left with an operation that was not
+      stopped.
+    - **Edits and commits finish, and statements are undone.** An edit has nothing to compute that is
+      worth giving up, so it only looks before it begins, which ends a loop of edits. (Importers are
+      stopped in the middle of a batch: nobody else has the workspace that they fill.) A statement can
+      compute for hours, and has the transaction that errors need anyway. Operations of a repository can
+      wait for a slow server or a lock, so they stop as well, but only between files: whatever a broken
+      connection can leave behind is allowed, and nothing else.
+    - **Python looks for signals itself.** The main thread attaches to the interpreter every 50 ms of a
+      computation and lets it run the handlers. What they raise stops the call and is raised by it. No
+      thread watches from outside, and calls in other threads never attach.
+    - **A block belongs to a context, and ends for everybody.** The innermost `cancellation` is in a
+      context variable, so asyncio tasks do not get in each other's way and `asyncio.to_thread` just
+      works. A task can outlive the block that it was started in and keeps its context, but a block that
+      has been left does not count any more. Neither does its time: nobody waits for that result.
+    - **The workspace of a Python `Graph` moves to the call that uses it.** The lock is held for moments
+      only, so a second thread can be interrupted while it waits, and a signal handler that needs the same
+      graph gets an error instead of waiting for itself.
+    - Rejected: a `cancel` parameter for every function; a result with what was computed so far (an
+      approximation has functions of its own, with stated errors); a helper process for each call (it would
+      copy the graph); a deadline in the options of single functions (Datalog, SPARQL and others have limits
+      of work instead, which do not depend on the speed of the machine); `extern "C-unwind"` handlers that
+      leave a call from inside of a signal.
 100. **A version is written in one pass, and an update gives up when its losses will cost more than an
     evaluation (0.5, #269).** Both were a way of working that is right for one edit and wrong for very many.
     - **Content is sorted, then written once.** A document, a snapshot file and an import of a multigraph

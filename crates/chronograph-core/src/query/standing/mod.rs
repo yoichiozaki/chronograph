@@ -76,6 +76,7 @@ use super::exec::{self, Layout, Program, ProjectOp, Row};
 use super::syntax::{self, Statement};
 use super::value::V;
 use crate::attrs::{Attrs, Value};
+use crate::cancel::{Large, Ticker};
 use crate::error::{Error, Result};
 use crate::graph::{GraphState, Snapshot};
 use crate::order::end_ids;
@@ -393,7 +394,7 @@ fn maintained(query: &Compiled, snapshot: &Snapshot) -> std::result::Result<(Sta
         let mut states: Vec<StageState> = Vec::with_capacity(stages.len());
         let mut before: Option<&Ctx> = None;
         for (stage, ctx) in stages {
-            let mut found = Vec::new();
+            let mut found = Large::new(Vec::new());
             let mut emit = |key: MatchKey, row: &Row| {
                 found.push((key, row.clone()));
                 Ok(())
@@ -410,7 +411,7 @@ fn maintained(query: &Compiled, snapshot: &Snapshot) -> std::result::Result<(Sta
                 }
                 _ => search.all(None, &mut emit)?,
             }
-            let body = Body::build(ctx, &cx, found)?;
+            let body = Body::build(ctx, &cx, found.into_inner())?;
             states.push(StageState { anchors, body });
             before = Some(ctx);
         }
@@ -439,11 +440,15 @@ fn maintained(query: &Compiled, snapshot: &Snapshot) -> std::result::Result<(Sta
 
 /// The rows of a fresh query on `snapshot`, as values.
 fn fresh(query: &Compiled, snapshot: &Snapshot) -> Result<Vec<Values>> {
+    let ticker = Ticker::new();
     let result = exec::run(snapshot, &query.stmt, &query.params)?;
     Ok(result
         .rows
         .iter()
-        .map(|row| row.iter().map(V::from_value).collect())
+        .map(|row| {
+            ticker.tick();
+            row.iter().map(V::from_value).collect()
+        })
         .collect())
 }
 
@@ -537,6 +542,7 @@ fn degrees(s: &GraphState, h: u32) -> (usize, usize) {
 /// The elements that the commits on `path` touched and whose state, as far as the query reads
 /// it, differs between `old` and `new`.
 fn changed(old: &Snapshot, new: &Snapshot, path: &[&VersionMeta], reads: &Reads) -> Changed {
+    let ticker = Ticker::new();
     let mut nodes = HashSet::new();
     let mut edges = HashSet::new();
     for meta in path {
@@ -562,16 +568,18 @@ fn changed(old: &Snapshot, new: &Snapshot, path: &[&VersionMeta], reads: &Reads)
     }
     let (a, b) = (old.state(), new.state());
     let names = new.names();
-    let nodes = nodes
-        .into_iter()
-        .filter(|&h| match (a.contains(h), b.contains(h)) {
+    let nodes = nodes.into_iter().filter(|&h| {
+        ticker.tick();
+        match (a.contains(h), b.contains(h)) {
             (true, true) => {
                 attrs_differ(a.node_attr_map(h), b.node_attr_map(h), &reads.node_keys)
                     || (reads.degrees && degrees(a, h) != degrees(b, h))
             }
             (x, y) => x != y,
-        });
+        }
+    });
     let edges = edges.into_iter().filter(|&(u, v)| {
+        ticker.tick();
         match (a.edge_weight(u, v, &names), b.edge_weight(u, v, &names)) {
             (Some(x), Some(y)) => {
                 (reads.weights && x != y)
@@ -1063,10 +1071,15 @@ fn touches(v: &V, changed: &Changed, view: &HandleView<'_>) -> bool {
 
 /// The rows of a result.
 fn page_rows(data: &Data) -> Vec<Values> {
+    let ticker = Ticker::new();
     match data {
         Data::Maintained(state) => {
             let rows = state.pages().flat_map(|page| page.rows());
-            rows.map(|(_, values)| values.clone()).collect()
+            let rows = rows.map(|(_, values)| {
+                ticker.tick();
+                values.clone()
+            });
+            rows.collect()
         }
         Data::Recomputed { rows, .. } => rows.clone(),
     }

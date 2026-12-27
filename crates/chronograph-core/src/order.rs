@@ -14,6 +14,7 @@
 use std::cmp::Ordering;
 use std::sync::Arc;
 
+use crate::cancel;
 use crate::graph::Snapshot;
 use crate::symbols::{Handle, NamesView};
 
@@ -67,12 +68,14 @@ impl IdOrder {
     }
 
     pub(crate) fn sort(&self, nodes: &mut [Handle]) {
-        nodes.sort_unstable_by(|&a, &b| self.cmp(a, b));
+        cancel::sort_by(nodes, |&a, &b| self.cmp(a, b));
     }
 
     /// Sorts arcs by their tails, then by their heads.
     pub(crate) fn sort_arcs(&self, arcs: &mut [(Handle, Handle)]) {
-        arcs.sort_unstable_by(|x, y| self.cmp(x.0, y.0).then_with(|| self.cmp(x.1, y.1)));
+        cancel::sort_by(arcs, |x, y| {
+            self.cmp(x.0, y.0).then_with(|| self.cmp(x.1, y.1))
+        });
     }
 
     /// Sorts the edges of a graph like [`Snapshot::edges`]: undirected ones are turned to begin

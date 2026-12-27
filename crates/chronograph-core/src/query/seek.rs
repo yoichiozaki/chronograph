@@ -26,6 +26,7 @@ use super::update::WEIGHT;
 use super::value::{Slots, V, cmp_values, same_type};
 use super::view::GraphView;
 use crate::attrs::Value;
+use crate::cancel::{self, Ticker};
 use crate::lookup::{Index, Kind, Nodes};
 
 /// What a check compares.
@@ -454,6 +455,7 @@ fn narrow<'a, G: GraphView>(
     row: &Row,
     slots: &Slots,
 ) -> Option<Narrowed<'a>> {
+    let ticker = Ticker::new();
     let view = cx.view;
     let mut best: Option<Narrowed<'a>> = None;
     let mut take = |found: Narrowed<'a>| {
@@ -481,12 +483,15 @@ fn narrow<'a, G: GraphView>(
         };
         match &l.subject {
             Subject::Id => {
-                let id = |v: &V| match v {
-                    V::Str(id) => view.find(id),
-                    _ => None,
+                let id = |v: &V| {
+                    ticker.tick();
+                    match v {
+                        V::Str(id) => view.find(id),
+                        _ => None,
+                    }
                 };
                 let mut nodes: Vec<u32> = items.iter().filter_map(id).collect();
-                nodes.sort_unstable_by(|&a, &b| view.node_order(a, b));
+                cancel::sort_by(&mut nodes, |&a, &b| view.node_order(a, b));
                 nodes.dedup();
                 take(Narrowed::Nodes(nodes));
             }
@@ -495,9 +500,13 @@ fn narrow<'a, G: GraphView>(
                     continue;
                 };
                 if l.op == BinOp::In {
+                    let run = |x| {
+                        ticker.tick();
+                        run_of(index, BinOp::Eq, x)
+                    };
                     let mut runs: Vec<Range<usize>> = items
                         .iter()
-                        .filter_map(|x| run_of(index, BinOp::Eq, x))
+                        .filter_map(run)
                         .filter(|run| !run.is_empty())
                         .collect();
                     // Equal values have the same run.
@@ -551,6 +560,7 @@ fn collected<'a, G: GraphView>(
     nodes: usize,
     wanted: Option<usize>,
 ) -> Option<Found<'a>> {
+    let ticker = Ticker::new();
     let runs = match found {
         Narrowed::Nodes(nodes) => return Some(Found::Nodes(nodes)),
         Narrowed::Runs(runs) => runs,
@@ -566,9 +576,10 @@ fn collected<'a, G: GraphView>(
     }
     let mut out = Vec::with_capacity(k);
     for run in &runs.runs {
+        ticker.tick();
         out.extend(runs.index.nodes(run.clone()).map(|e| view.indexed(e)));
     }
-    out.sort_unstable_by(|&a, &b| view.node_order(a, b));
+    cancel::sort_by(&mut out, |&a, &b| view.node_order(a, b));
     Some(Found::Nodes(out))
 }
 
@@ -658,7 +669,7 @@ impl<'q> Access<'q> {
         for rel in via.rels.iter().rev() {
             reached = sources(view, rel, reached, &mut left)?;
         }
-        reached.sort_unstable_by(|&a, &b| view.node_order(a, b));
+        cancel::sort_by(&mut reached, |&a, &b| view.node_order(a, b));
         Some(reached)
     }
 
@@ -694,6 +705,7 @@ fn sources<G: GraphView>(
     ends: Vec<u32>,
     left: &mut usize,
 ) -> Option<Vec<u32>> {
+    let ticker = Ticker::new();
     let dir = match rel.dir {
         Dir::Out => Dir::In,
         Dir::In => Dir::Out,
@@ -713,6 +725,7 @@ fn sources<G: GraphView>(
         hops += 1;
         let mut next = Vec::new();
         for v in level {
+            ticker.tick();
             let degree = match dir {
                 Dir::Out => view.out_degree(v),
                 Dir::In => view.in_degree(v),

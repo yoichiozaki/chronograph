@@ -12,6 +12,7 @@ use super::frozen::Frozen;
 use super::search::{INF, search};
 use super::{NodeMap, not_connected, require_nodes, require_undirected, to_ids, to_map};
 use crate::bigint::BigInt;
+use crate::cancel::Ticker;
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 
@@ -277,6 +278,7 @@ fn efficiency_sum(off: &[usize], to: &[u32]) -> f64 {
     let mut total = 0.0;
     let mut dist = vec![u32::MAX; n];
     let mut queue: Vec<u32> = Vec::with_capacity(n);
+    let ticker = Ticker::new();
     for s in 0..n {
         dist.iter_mut().for_each(|d| *d = u32::MAX);
         dist[s] = 0;
@@ -284,6 +286,7 @@ fn efficiency_sum(off: &[usize], to: &[u32]) -> f64 {
         queue.push(s as u32);
         let mut head = 0;
         while head < queue.len() {
+            ticker.tick();
             let x = queue[head] as usize;
             head += 1;
             for &y in &to[off[x]..off[x + 1]] {

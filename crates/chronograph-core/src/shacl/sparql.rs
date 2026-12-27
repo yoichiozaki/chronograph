@@ -10,6 +10,7 @@ use super::eval::{Eval, kind, literal};
 use super::path::Path;
 use super::shapes::{KIND_IRI, KIND_LITERAL, Shape, Triples, is_resource, literal_parts, text};
 use super::vocab::*;
+use crate::cancel::poll;
 use crate::error::{Error, Result};
 use crate::rdf::blank::{Labels, Shared, add_labels};
 use crate::rdf::dataset::relabel_id;
@@ -626,6 +627,7 @@ impl Eval<'_, '_> {
         } else if let Answer::Solutions(names, mut rows) = runner.run(&c.query, &given)? {
             let value = names.iter().position(|n| &**n == "value");
             for row in &mut rows {
+                poll();
                 let mut marked = None;
                 if !guests.own.is_empty() {
                     let value = value.and_then(|i| row[i].as_ref());

@@ -4,12 +4,16 @@
 //! Node `i` is the `i`-th identifier in UTF-8 byte order and every adjacency list is sorted by
 //! neighbor index, which is the neighbor's ID order. Iterating indices in ascending order
 //! therefore reproduces the crate's determinism policy (ties are broken by ID) without
-//! comparing strings. The view is built once per snapshot, in `O(n log n + m)` (see
+//! comparing strings. The rows are built once per snapshot, in `O(n log n + m)` (see
 //! [`HandleIndex`] for versions that use few of their handles), and cached in the snapshot (see
-//! [`crate::Snapshot`]).
+//! [`crate::Snapshot`]). A computation reads them through a [`Frozen`] of its own, which polls for a
+//! cancellation ([`crate::cancel`]) at every adjacency list that is read. Only a loop that does
+//! very little with each list reads the [`Rows`] themselves, and polls with a [`Ticker`].
 
+use std::ops::Deref;
 use std::sync::Arc;
 
+use crate::cancel::Ticker;
 use crate::error::{Error, Result};
 use crate::graph::{GraphState, Snapshot};
 use crate::symbols::Handle;
@@ -66,9 +70,9 @@ impl HandleIndex {
     }
 }
 
-/// Compressed sparse rows of one snapshot (see the module documentation).
+/// Compressed sparse rows of one snapshot (see the module documentation). Reading them is no poll.
 #[derive(Debug)]
-pub(crate) struct Frozen {
+pub(crate) struct Rows {
     pub(crate) directed: bool,
     pub(crate) ids: Vec<Arc<str>>,
     /// Lineage handle of each node index.
@@ -85,25 +89,60 @@ pub(crate) struct Frozen {
     numbers: HandleIndex,
 }
 
-type Rows = (Vec<usize>, Vec<u32>, Vec<u64>);
+/// The rows of one snapshot as a computation reads them on one thread: every list that it reads is
+/// a poll.
+#[derive(Debug)]
+pub(crate) struct Frozen {
+    rows: Arc<Rows>,
+    ticker: Ticker,
+}
 
-impl Frozen {
-    pub(crate) fn build(snapshot: &Snapshot) -> Frozen {
-        Frozen::build_state(snapshot.state(), &snapshot.inner.lineage)
+impl From<Arc<Rows>> for Frozen {
+    fn from(rows: Arc<Rows>) -> Frozen {
+        Frozen {
+            rows,
+            ticker: Ticker::new(),
+        }
+    }
+}
+
+impl Clone for Frozen {
+    fn clone(&self) -> Frozen {
+        Frozen::from(self.rows.clone())
+    }
+}
+
+impl Deref for Frozen {
+    type Target = Rows;
+
+    #[inline]
+    fn deref(&self) -> &Rows {
+        &self.rows
+    }
+}
+
+/// Offsets, neighbors and weights of one direction.
+type Direction = (Vec<usize>, Vec<u32>, Vec<u64>);
+
+impl Rows {
+    pub(crate) fn build(snapshot: &Snapshot) -> Rows {
+        Rows::build_state(snapshot.state(), &snapshot.inner.lineage)
     }
 
-    /// The dense view of `state`, which may be the working state of a workspace of `lineage`.
-    pub(crate) fn build_state(state: &GraphState, lineage: &Lineage) -> Frozen {
+    /// The dense rows of `state`, which may be the working state of a workspace of `lineage`.
+    pub(crate) fn build_state(state: &GraphState, lineage: &Lineage) -> Rows {
         let directed = lineage.directed;
         let names = lineage.symbols.view();
         let order = state.sorted_nodes(&lineage.symbols, &names);
         let index = HandleIndex::new(&order, state.edge_count, state.bound);
-        let rows = |incoming: bool| -> Rows {
+        let ticker = Ticker::new();
+        let rows = |incoming: bool| -> Direction {
             let mut off = Vec::with_capacity(order.len() + 1);
             let mut to = Vec::new();
             let mut w = Vec::new();
             off.push(0);
             for &h in &order {
+                ticker.tick();
                 let bucket = if incoming { state.inc(h) } else { state.out(h) };
                 for a in bucket {
                     // Buckets are sorted by neighbor ID, so the indices come out ascending.
@@ -120,7 +159,7 @@ impl Frozen {
         } else {
             (Vec::new(), Vec::new(), Vec::new())
         };
-        Frozen {
+        Rows {
             directed,
             ids: order.iter().map(|&h| names.arc(h)).collect(),
             handles: order,
@@ -152,7 +191,7 @@ impl Frozen {
         (&self.out_off, &self.out_to)
     }
 
-    /// Offset of `v`'s first entry in [`Frozen::out_csr`].
+    /// Offset of `v`'s first entry in [`Rows::out_csr`].
     #[inline]
     pub(crate) fn out_start(&self, v: usize) -> usize {
         self.out_off[v]
@@ -188,19 +227,33 @@ impl Frozen {
         }
     }
 
+    /// Index of a node ID (`NodeNotFound` if absent). `O(log n)`.
+    pub(crate) fn index(&self, id: &str) -> Result<usize> {
+        self.find(id).ok_or_else(|| Error::NodeNotFound(id.into()))
+    }
+
+    pub(crate) fn find(&self, id: &str) -> Option<usize> {
+        self.ids.binary_search_by(|x| (**x).cmp(id)).ok()
+    }
+
+    #[inline]
+    pub(crate) fn id(&self, v: usize) -> Arc<str> {
+        self.ids[v].clone()
+    }
+
     /// Out-neighbors (incident nodes if undirected), ascending; a self-loop lists the node once.
     #[inline]
     pub(crate) fn out(&self, v: usize) -> &[u32] {
         &self.out_to[self.out_off[v]..self.out_off[v + 1]]
     }
 
-    /// Weights parallel to [`Frozen::out`].
+    /// Weights parallel to [`Rows::out`].
     #[inline]
     pub(crate) fn out_w(&self, v: usize) -> &[u64] {
         &self.out_w[self.out_off[v]..self.out_off[v + 1]]
     }
 
-    /// In-neighbors of a directed graph; the same as [`Frozen::out`] if undirected.
+    /// In-neighbors of a directed graph; the same as [`Rows::out`] if undirected.
     #[inline]
     pub(crate) fn inc(&self, v: usize) -> &[u32] {
         if self.directed {
@@ -210,7 +263,7 @@ impl Frozen {
         }
     }
 
-    /// Weights parallel to [`Frozen::inc`].
+    /// Weights parallel to [`Rows::inc`].
     #[inline]
     pub(crate) fn inc_w(&self, v: usize) -> &[u64] {
         if self.directed {
@@ -244,25 +297,6 @@ impl Frozen {
     #[inline]
     pub(crate) fn has_self_loop(&self, v: usize) -> bool {
         self.has_edge(v, v)
-    }
-
-    /// Index of a node ID (`NodeNotFound` if absent). `O(log n)`.
-    pub(crate) fn index(&self, id: &str) -> Result<usize> {
-        self.find(id).ok_or_else(|| Error::NodeNotFound(id.into()))
-    }
-
-    pub(crate) fn find(&self, id: &str) -> Option<usize> {
-        self.ids.binary_search_by(|x| (**x).cmp(id)).ok()
-    }
-
-    /// Indexes of several IDs, in input order (`NodeNotFound` for the first missing one).
-    pub(crate) fn indexes<S: AsRef<str>>(&self, ids: &[S]) -> Result<Vec<usize>> {
-        ids.iter().map(|id| self.index(id.as_ref())).collect()
-    }
-
-    #[inline]
-    pub(crate) fn id(&self, v: usize) -> Arc<str> {
-        self.ids[v].clone()
     }
 
     /// Undirected neighbors: out- and in-neighbors merged, ascending, without duplicates.
@@ -309,6 +343,79 @@ impl Frozen {
             self.out(v).len() + usize::from(self.has_self_loop(v))
         }
     }
+}
+
+/// The methods of [`Rows`] that computations and their results are made of, with a poll (more than
+/// one for a long list).
+impl Frozen {
+    pub(crate) fn rows(&self) -> &Arc<Rows> {
+        &self.rows
+    }
+
+    /// A poll for a step that reads no list.
+    #[inline(always)]
+    pub(crate) fn tick(&self) {
+        self.ticker.tick();
+    }
+
+    /// As many polls as `steps`, for a step that takes as long as so many small ones.
+    #[inline(always)]
+    pub(crate) fn tick_by(&self, steps: usize) {
+        self.ticker.tick_by(steps);
+    }
+
+    pub(crate) fn find(&self, id: &str) -> Option<usize> {
+        self.ticker.tick();
+        self.rows.find(id)
+    }
+
+    pub(crate) fn index(&self, id: &str) -> Result<usize> {
+        self.ticker.tick();
+        self.rows.index(id)
+    }
+
+    /// Indexes of several IDs, in input order (`NodeNotFound` for the first missing one).
+    pub(crate) fn indexes<S: AsRef<str>>(&self, ids: &[S]) -> Result<Vec<usize>> {
+        ids.iter().map(|id| self.index(id.as_ref())).collect()
+    }
+
+    #[inline]
+    pub(crate) fn id(&self, v: usize) -> Arc<str> {
+        self.ticker.tick();
+        self.rows.id(v)
+    }
+
+    #[inline]
+    pub(crate) fn degree(&self, v: usize) -> usize {
+        self.ticker.tick();
+        self.rows.degree(v)
+    }
+
+    #[inline(always)]
+    fn read(&self, entries: usize) {
+        self.ticker.tick_by(1 + entries / 256);
+    }
+
+    #[inline]
+    pub(crate) fn out(&self, v: usize) -> &[u32] {
+        let list = self.rows.out(v);
+        self.read(list.len());
+        list
+    }
+
+    #[inline]
+    pub(crate) fn inc(&self, v: usize) -> &[u32] {
+        let list = self.rows.inc(v);
+        self.read(list.len());
+        list
+    }
+
+    #[inline]
+    pub(crate) fn adj(&self, v: usize, reverse: bool) -> (&[u32], &[u64]) {
+        let lists = self.rows.adj(v, reverse);
+        self.read(lists.0.len());
+        lists
+    }
 
     /// Logical edges `(u, v, w)` in index order; undirected edges once with `u <= v`.
     pub(crate) fn edge_list(&self) -> Vec<(usize, usize, u64)> {
@@ -321,5 +428,22 @@ impl Frozen {
             }
         }
         out
+    }
+
+    pub(crate) fn weight(&self, u: usize, v: usize) -> Option<u64> {
+        self.ticker.tick();
+        self.rows.weight(u, v)
+    }
+
+    #[inline]
+    pub(crate) fn has_edge(&self, u: usize, v: usize) -> bool {
+        self.ticker.tick();
+        self.rows.has_edge(u, v)
+    }
+
+    pub(crate) fn both(&self, v: usize) -> Vec<u32> {
+        let list = self.rows.both(v);
+        self.read(list.len());
+        list
     }
 }

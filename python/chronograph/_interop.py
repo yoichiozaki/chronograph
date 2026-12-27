@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, TypeVar, cast, runtime_checkable
 
 from chronograph._errors import DuplicateEdgeError, DuplicateNodeError, EdgeExistsError, InvalidValueError
-from chronograph._native import Graph, Snapshot
+from chronograph._native import Graph, Snapshot, _draft
 
 __all__ = ["from_edges", "from_networkx", "load", "save", "to_networkx"]
 
@@ -231,7 +231,7 @@ def from_edges(
 
         snap = cg.from_edges([("a", "b", 2), ("b", "c")], directed=False, message="import")
     """
-    graph = Graph(directed=directed, multigraph=multigraph)
+    graph = _draft(directed, multigraph)
     message = _message(message)
     size = _CHUNK
     known: set[str] = set()
@@ -340,7 +340,7 @@ def from_networkx(
             raise DuplicateNodeError(f"node_id maps both {seen[cid]!r} and {node!r} to {cid!r}", cid)
         seen[cid] = node
         ids[node] = cid
-    snapshot_graph = Graph(directed=graph.is_directed(), multigraph=graph.is_multigraph())
+    snapshot_graph = _draft(graph.is_directed(), graph.is_multigraph())
     snapshot_graph.add_nodes(ids.values())
     if graph.is_multigraph():
         if attributes:

@@ -7,14 +7,17 @@ use std::collections::BTreeMap;
 
 use super::components::weak_components;
 use super::require_undirected;
+use crate::cancel::Ticker;
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 
 /// Bridges of a multigraph on nodes `0..n` (edge indexes), by Tarjan's lowlink with edge ids,
 /// so parallel edges are never bridges.
 fn bridges(n: usize, edges: &[(usize, usize)]) -> Vec<bool> {
+    let ticker = Ticker::new();
     let mut adj: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n];
     for (i, &(u, v)) in edges.iter().enumerate() {
+        ticker.tick();
         adj[u].push((v, i));
         adj[v].push((u, i));
     }
@@ -32,6 +35,7 @@ fn bridges(n: usize, edges: &[(usize, usize)]) -> Vec<bool> {
         low[root] = time;
         time += 1;
         while let Some(&mut (v, parent, ref mut pos)) = stack.last_mut() {
+            ticker.tick();
             if *pos < adj[v].len() {
                 let (u, e) = adj[v][*pos];
                 *pos += 1;
@@ -62,8 +66,10 @@ fn bridges(n: usize, edges: &[(usize, usize)]) -> Vec<bool> {
 
 /// Relabels the endpoints of `edges` to `0..k` in order of first appearance; returns `k`.
 fn compact(edges: &mut [(usize, usize)]) -> usize {
+    let ticker = Ticker::new();
     let mut map: BTreeMap<usize, usize> = BTreeMap::new();
     for e in edges.iter_mut() {
+        ticker.tick();
         let next = map.len();
         let u = *map.entry(e.0).or_insert(next);
         let next = map.len();
@@ -76,11 +82,13 @@ fn compact(edges: &mut [(usize, usize)]) -> usize {
 /// The Tutte polynomial `T(x, y)` of an undirected multigraph given by its edges, as
 /// `{(i, j): coefficient of x^i y^j}`.
 fn tutte_of(edges: Vec<(usize, usize)>) -> BTreeMap<(u32, u32), u128> {
+    let ticker = Ticker::new();
     let mut result: BTreeMap<(u32, u32), u128> = BTreeMap::new();
     // Each state (edges, a, b) stands for x^a y^b T(graph).
     type State = (Vec<(usize, usize)>, u32, u32);
     let mut stack: Vec<State> = vec![(edges, 0, 0)];
     while let Some((mut edges, mut a, mut b)) = stack.pop() {
+        ticker.tick_by(1 + edges.len());
         let before = edges.len();
         edges.retain(|&(u, v)| u != v);
         b += (before - edges.len()) as u32;
@@ -133,9 +141,11 @@ fn tutte_of(edges: Vec<(usize, usize)>) -> BTreeMap<(u32, u32), u128> {
 /// The edges of every block (biconnected component) of a multigraph on nodes `0..n`, each
 /// loop in a block of its own (iterative Tarjan with an edge stack).
 fn blocks(n: usize, edges: &[(usize, usize)]) -> Vec<Vec<(usize, usize)>> {
+    let ticker = Ticker::new();
     let mut out = Vec::new();
     let mut adj: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n];
     for (i, &(u, v)) in edges.iter().enumerate() {
+        ticker.tick();
         if u == v {
             out.push(vec![(u, v)]);
         } else {
@@ -157,6 +167,7 @@ fn blocks(n: usize, edges: &[(usize, usize)]) -> Vec<Vec<(usize, usize)>> {
         // (node, edge from its parent, next adjacency position)
         let mut stack: Vec<(usize, usize, usize)> = vec![(root, usize::MAX, 0)];
         while let Some(&mut (v, parent, ref mut pos)) = stack.last_mut() {
+            ticker.tick();
             if *pos < adj[v].len() {
                 let (u, e) = adj[v][*pos];
                 *pos += 1;
@@ -201,10 +212,12 @@ fn multiply(
     b: &BTreeMap<(u32, u32), u128>,
     what: &'static str,
 ) -> Result<BTreeMap<(u32, u32), u128>> {
+    let ticker = Ticker::new();
     let overflow = || Error::Overflow(what);
     let mut out: BTreeMap<(u32, u32), u128> = BTreeMap::new();
     for (&(i, j), &c) in a {
         for (&(k, l), &d) in b {
+            ticker.tick();
             let term = c.checked_mul(d).ok_or_else(overflow)?;
             let entry = out.entry((i + k, j + l)).or_insert(0);
             *entry = entry.checked_add(term).ok_or_else(overflow)?;

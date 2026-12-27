@@ -52,6 +52,11 @@ println!("{} self-loops ({:?})", next.state(), next.mode());
 - `Index::at` rejects other lineages (`UnrelatedLineage`) and non-descendants (`NotDescendant`) and
   returns a cheap clone for the same version. `Index` is generic: no dynamic dispatch.
 - `State: Send + Sync + 'static`. Indexes are cheap to clone and can be shared across threads.
+- Users can [cancel](semantics.md#cancellation) `build` and `advance` like the built-in indexes: the
+  visitors and queries of the library look at the token, and loops of your own that run for more
+  than a few milliseconds call `chronograph_core::cancel::poll()` once per step. It then unwinds the
+  stack: destructors run, and the previous index stays as it is. Do not poll while a lock is held or
+  while something that outlives the call is half-written.
 
 ## Read interface
 

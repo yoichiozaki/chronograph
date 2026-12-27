@@ -1,15 +1,17 @@
 //! Triple-level read access to a snapshot that holds RDF.
 
 use std::collections::{BTreeSet, HashMap};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use super::check::check_edge;
 use super::mapping::{edge_key, require_rdf_graph, split_key};
 use super::term::Term;
 use crate::attrs::{Attrs, empty_attrs};
+use crate::cancel;
 use crate::error::Result;
 use crate::graph::Snapshot;
 use crate::multi::decode_record;
+use crate::once::Once;
 use crate::symbols::Handle;
 
 /// One quad of a snapshot that holds RDF: node IDs of the subject and the object, the
@@ -100,7 +102,7 @@ impl RdfQuad {
 #[derive(Debug)]
 pub struct RdfView {
     snapshot: Snapshot,
-    by_predicate: OnceLock<HashMap<Arc<str>, Vec<RdfQuad>>>,
+    by_predicate: Once<HashMap<Arc<str>, Vec<RdfQuad>>>,
 }
 
 impl RdfView {
@@ -109,7 +111,7 @@ impl RdfView {
         require_rdf_graph(snapshot.is_directed(), snapshot.is_multigraph())?;
         Ok(RdfView {
             snapshot: snapshot.clone(),
-            by_predicate: OnceLock::new(),
+            by_predicate: Once::default(),
         })
     }
 
@@ -127,6 +129,7 @@ impl RdfView {
             .unwrap_or_else(empty_attrs);
         let (subject, object) = (names.arc(h), names.arc(v));
         for (key, rec) in records.iter() {
+            cancel::poll();
             let attrs = decode_record(rec).map_or_else(empty_attrs, |(_, a)| a);
             out.push(RdfQuad {
                 subject: subject.clone(),
@@ -197,6 +200,7 @@ impl RdfView {
         let index = self.by_predicate.get_or_init(|| {
             let mut index: HashMap<Arc<str>, Vec<RdfQuad>> = HashMap::new();
             for q in self.quads() {
+                cancel::poll();
                 index.entry(q.predicate().into()).or_default().push(q);
             }
             index

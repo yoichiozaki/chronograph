@@ -10,8 +10,9 @@ use core::rdf::{
     ParseOptions, Prefixes, Quad, RdfQuad, RdfView, Term, TermRef, Triple,
 };
 use pyo3::prelude::*;
-use pyo3::types::{PyString, PyTuple};
+use pyo3::types::{PyList, PyString, PyTuple};
 
+use crate::cancel::{Compute, items, list};
 use crate::{PyGraph, PySnapshot, arg, buffer_bytes, to_py_err};
 
 mod exc {
@@ -89,7 +90,7 @@ fn _rdf_parse(
     let (text, format) = (text_arg(py, data)?, format_arg(format)?);
     let (options, message) = (options(base, work_limit), message.to_owned());
     let inner = py
-        .detach(move || rdf::parse(&text, format, &options, &message))
+        .compute(move || rdf::parse(&text, format, &options, &message))?
         .map_err(rdf_err)?;
     Ok(PySnapshot { inner })
 }
@@ -105,9 +106,10 @@ fn import_into(
 ) -> PyResult<()> {
     let py = data.py();
     let (text, format) = (text_arg(py, data)?, format_arg(format)?);
-    let mut guard = graph.lock(py)?;
-    let g: &mut core::Graph = &mut guard;
-    py.detach(move || import(g, &text, format, &options))
+    graph
+        .taken(py, |g| {
+            py.compute(move || import(g, &text, format, &options))
+        })?
         .map_err(rdf_err)
 }
 
@@ -149,7 +151,7 @@ fn _rdf_serialize(
         format_arg(format)?,
         prefixes_arg(prefixes)?,
     );
-    py.detach(move || rdf::serialize(&s, format, &prefixes))
+    py.compute(move || rdf::serialize(&s, format, &prefixes))?
         .map_err(rdf_err)
 }
 
@@ -172,17 +174,17 @@ fn _rdf_canonicalize(
     if let Ok(s) = source.cast::<PySnapshot>() {
         let s = s.get().inner.clone();
         return py
-            .detach(move || rdf::canonicalize(&s, &options).map(|c| c.nquads().to_owned()))
+            .compute(move || rdf::canonicalize(&s, &options).map(|c| c.nquads().to_owned()))?
             .map_err(rdf_err);
     }
     let format =
         format_arg(format.ok_or_else(|| invalid("format is required for RDF text".into()))?)?;
     let text = text_arg(py, source)?;
-    py.detach(move || {
+    py.compute(move || {
         rdf::parse_dataset(&text, format, base.as_deref())?
             .canonicalize(&options)
             .map(|c| c.nquads().to_owned())
-    })
+    })?
     .map_err(rdf_err)
 }
 
@@ -191,14 +193,14 @@ type QuadTuple = (String, String, String, Option<String>);
 /// The quads of a document in document order, with the document's blank node labels.
 #[pyfunction]
 #[pyo3(signature = (data, format, base=None))]
-fn _rdf_parse_quads(
-    py: Python<'_>,
+fn _rdf_parse_quads<'py>(
+    py: Python<'py>,
     data: &Bound<'_, PyAny>,
     format: &str,
     base: Option<String>,
-) -> PyResult<Vec<QuadTuple>> {
+) -> PyResult<Bound<'py, PyList>> {
     let (text, format) = (text_arg(py, data)?, format_arg(format)?);
-    py.detach(move || {
+    let quads = py.compute(move || {
         let mut out = Vec::new();
         rdf::parse_quads(&text, format, base.as_deref(), |q| {
             out.push((
@@ -210,24 +212,25 @@ fn _rdf_parse_quads(
             Ok(())
         })
         .map(|()| out)
-    })
-    .map_err(rdf_err)
+    })?;
+    list(py, quads.map_err(rdf_err)?)
 }
 
 /// The quads of the graphs in `graphs`, or of all.
 #[pyfunction]
 #[pyo3(signature = (snapshot, graphs=None))]
-fn _rdf_quads(
-    py: Python<'_>,
+fn _rdf_quads<'py>(
+    py: Python<'py>,
     snapshot: PyRef<'_, PySnapshot>,
     graphs: Option<GraphNames>,
-) -> PyResult<Vec<QuadTuple>> {
+) -> PyResult<Bound<'py, PyList>> {
     let s = snapshot.inner.clone();
     let graphs = graphs.as_ref().map(graphs_arg).transpose()?;
-    py.detach(move || -> core::Result<Vec<QuadTuple>> {
+    let quads = py.compute(move || -> core::Result<Vec<QuadTuple>> {
         let mut quads = RdfView::new(&s)?.quads();
         quads.retain(|q| graphs.as_ref().is_none_or(|g| g.contains(q.graph())));
         let tuple = |q: &RdfQuad| {
+            core::cancel::poll();
             q.check()?;
             Ok((
                 q.subject().to_owned(),
@@ -237,21 +240,22 @@ fn _rdf_quads(
             ))
         };
         quads.iter().map(tuple).collect()
-    })
-    .map_err(rdf_err)
+    })?;
+    list(py, quads.map_err(rdf_err)?)
 }
 
 /// The names of the graphs, sorted.
 #[pyfunction]
 fn _rdf_graphs(py: Python<'_>, snapshot: PyRef<'_, PySnapshot>) -> PyResult<Vec<String>> {
     let s = snapshot.inner.clone();
-    py.detach(move || {
+    py.compute(move || {
         let mut quads = RdfView::new(&s)?.quads();
         quads.retain(|q| q.graph().is_some());
-        quads.iter().try_for_each(RdfQuad::check)?;
+        let mut each = quads.iter().inspect(|_| core::cancel::poll());
+        each.try_for_each(RdfQuad::check)?;
         let names: BTreeSet<&str> = quads.iter().filter_map(RdfQuad::graph).collect();
         Ok(names.into_iter().map(str::to_owned).collect())
-    })
+    })?
     .map_err(rdf_err)
 }
 
@@ -365,7 +369,7 @@ fn _rdf_from_terms(
         blanks: HashMap::new(),
     };
     let mut read: Vec<Quad> = Vec::new();
-    for quad in quads.try_iter()? {
+    for quad in items(quads)? {
         let quad = quad?.cast_into::<PyTuple>()?;
         read.push(match reader.quad(&quad) {
             Ok(quad) => quad,
@@ -377,7 +381,7 @@ fn _rdf_from_terms(
     }
     let message = message.to_owned();
     let inner = py
-        .detach(move || rdf::from_dataset(&Dataset::from_quads(read), work_limit, &message))
+        .compute(move || rdf::from_dataset(&Dataset::from_quads(read), work_limit, &message))?
         .map_err(rdf_err)?;
     Ok(PySnapshot { inner })
 }
@@ -438,12 +442,13 @@ fn plain_terms(s: &core::Snapshot) -> core::Result<(Vec<PlainTerm>, Vec<PlainQua
 
 /// See [`plain_terms`].
 #[pyfunction]
-fn _rdf_to_terms(
-    py: Python<'_>,
+fn _rdf_to_terms<'py>(
+    py: Python<'py>,
     snapshot: PyRef<'_, PySnapshot>,
-) -> PyResult<(Vec<PlainTerm>, Vec<PlainQuad>)> {
+) -> PyResult<(Bound<'py, PyList>, Bound<'py, PyList>)> {
     let s = snapshot.inner.clone();
-    py.detach(move || plain_terms(&s)).map_err(rdf_err)
+    let (terms, quads) = py.compute(move || plain_terms(&s))?.map_err(rdf_err)?;
+    Ok((list(py, terms)?, list(py, quads)?))
 }
 
 /// `(kind, value, datatype, language, direction, subject, predicate, object)`.

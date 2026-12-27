@@ -7,6 +7,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyString, PyTuple};
 
 use crate::attrs::{attrs_to_dict, extract_attrs};
+use crate::cancel::Objects;
 use crate::{check_arities, check_id, check_weight, type_name};
 
 /// A parallel edge key: any `str` (the empty string included).
@@ -74,11 +75,12 @@ pub(crate) fn edge_list<'py>(
     edges: &[core::ParallelEdge],
     data: bool,
 ) -> PyResult<Bound<'py, PyList>> {
-    let items = edges
-        .iter()
-        .map(|e| edge_tuple(py, e, data))
-        .collect::<PyResult<Vec<_>>>()?;
-    PyList::new(py, items)
+    let (out, objects) = (PyList::empty(py), Objects::default());
+    for e in edges {
+        objects.next(py)?;
+        out.append(edge_tuple(py, e, data)?)?;
+    }
+    Ok(out)
 }
 
 /// A parallel edge's state as `(weight, attrs)`, None while it does not exist.

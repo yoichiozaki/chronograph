@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 
+use crate::cancel;
 use crate::datalog::DatalogOptions;
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
@@ -227,6 +228,7 @@ impl Session {
     fn extend(&mut self, from: &Reasoner, add: &[usize]) -> Result<Reasoner> {
         let mut g = from.snapshot().branch();
         for &i in add {
+            cancel::poll_by(8);
             let (s, p, o) = &self.triples[i];
             if !self.owner.contains_key(&self.triples[i]) {
                 continue;
@@ -351,6 +353,7 @@ fn min_hitting_set(
             if *self.nodes > self.max_nodes {
                 return false;
             }
+            cancel::poll_by(1 + self.conflicts.len());
             let unhit: Vec<&Vec<usize>> = self
                 .conflicts
                 .iter()

@@ -6,16 +6,18 @@
 
 use std::sync::Arc;
 
-use super::frozen::{Frozen, NONE};
+use super::frozen::{Frozen, NONE, Rows};
 use super::{
     Edge, Nodes, require_directed, require_nodes, require_undirected, to_edge, to_groups, to_ids,
 };
+use crate::cancel::{self, Ticker};
 use crate::error::Result;
 use crate::graph::Snapshot;
 
 /// Components of the underlying undirected graph, members sorted, ordered by smallest member.
-pub(crate) fn weak_components(g: &Frozen) -> Vec<Vec<usize>> {
+pub(crate) fn weak_components(g: &Rows) -> Vec<Vec<usize>> {
     let n = g.n();
+    let ticker = Ticker::new();
     let mut seen = vec![false; n];
     let mut out = Vec::new();
     let mut queue = Vec::new();
@@ -28,14 +30,17 @@ pub(crate) fn weak_components(g: &Frozen) -> Vec<Vec<usize>> {
         queue.push(s);
         let mut head = 0;
         while head < queue.len() {
+            ticker.tick();
             let x = queue[head];
             head += 1;
             let ins: &[u32] = if g.directed { g.inc(x) } else { &[] };
-            for &y in g.out(x).iter().chain(ins) {
-                let y = y as usize;
-                if !seen[y] {
-                    seen[y] = true;
-                    queue.push(y);
+            for ends in [g.out(x), ins] {
+                for &y in ends {
+                    let y = y as usize;
+                    if !seen[y] {
+                        seen[y] = true;
+                        queue.push(y);
+                    }
                 }
             }
         }
@@ -49,8 +54,9 @@ pub(crate) fn weak_components(g: &Frozen) -> Vec<Vec<usize>> {
 /// Strongly connected components (connected components if undirected) by an iterative Tarjan
 /// search, in reverse topological order of the condensation (sink components first); members
 /// sorted.
-pub(crate) fn tarjan(g: &Frozen) -> Vec<Vec<usize>> {
+pub(crate) fn tarjan(g: &Rows) -> Vec<Vec<usize>> {
     let n = g.n();
+    let ticker = Ticker::new();
     let mut index = vec![NONE; n];
     let mut low = vec![0u32; n];
     let mut on_stack = vec![false; n];
@@ -69,6 +75,7 @@ pub(crate) fn tarjan(g: &Frozen) -> Vec<Vec<usize>> {
         on_stack[s] = true;
         call.push((s, 0));
         while let Some(&(v, pos)) = call.last() {
+            ticker.tick();
             let nbrs = g.out(v);
             if pos < nbrs.len() {
                 if let Some(top) = call.last_mut() {
@@ -187,7 +194,7 @@ pub fn condensation(snapshot: &Snapshot) -> Result<Condensation> {
     let g = snapshot.frozen();
     require_directed(&g)?;
     let mut comps = tarjan(&g);
-    comps.sort_unstable();
+    cancel::sort(&mut comps);
     let label = labels(g.n(), &comps);
     let mut edges: Vec<(usize, usize)> = Vec::new();
     for u in 0..g.n() {
@@ -198,7 +205,7 @@ pub fn condensation(snapshot: &Snapshot) -> Result<Condensation> {
             }
         }
     }
-    edges.sort_unstable();
+    cancel::sort(&mut edges);
     edges.dedup();
     let members = comps.into_iter().map(|c| to_ids(&g, c)).collect();
     Ok((members, edges))
@@ -347,11 +354,11 @@ pub fn biconnected_component_edges(snapshot: &Snapshot) -> Result<Vec<Vec<Edge>>
                 .into_iter()
                 .map(|(u, v)| (u.min(v), u.max(v)))
                 .collect();
-            e.sort_unstable();
+            cancel::sort(&mut e);
             e
         })
         .collect();
-    comps.sort_unstable();
+    cancel::sort(&mut comps);
     Ok(comps
         .into_iter()
         .map(|c| c.into_iter().map(|(u, v)| to_edge(&g, u, v)).collect())

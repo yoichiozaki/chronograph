@@ -10,6 +10,7 @@
 
 use std::sync::Arc;
 
+use crate::cancel::poll;
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 use crate::version::{VersionId, VersionMeta};
@@ -58,6 +59,7 @@ impl Snapshot {
         }
         let mut cur = &self.inner.meta;
         loop {
+            poll();
             if cur.id() == version {
                 return Ok(cur);
             }
@@ -96,6 +98,7 @@ impl Snapshot {
     pub fn as_of(&self, time: i64) -> Option<Snapshot> {
         let mut cur: &Arc<VersionMeta> = &self.inner.meta;
         loop {
+            poll();
             if cur.time().is_none_or(|t| t <= time) {
                 return Some(self.rewind(cur));
             }
@@ -109,6 +112,7 @@ impl Snapshot {
         let mut out = Vec::with_capacity(self.inner.meta.depth as usize + 1);
         let mut cur = Some(&*self.inner.meta);
         while let Some(meta) = cur {
+            poll();
             out.push((meta.id(), meta.timestamp(), &*meta.message));
             cur = meta.parent.as_deref();
         }

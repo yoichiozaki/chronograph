@@ -228,6 +228,7 @@ pub fn spring_layout(
     for _ in 0..iterations {
         let mut moves = vec![(0.0f64, 0.0f64); n];
         for i in 0..n {
+            g.tick_by(1 + n / 16);
             let (mut fx, mut fy) = (0.0, 0.0);
             for j in 0..n {
                 if i == j {
@@ -323,6 +324,7 @@ pub fn kamada_kawai_layout(
     let stress = |p: &[Point]| -> f64 {
         let mut s = 0.0;
         for i in 0..n {
+            g.tick_by(1 + n / 16);
             for j in i + 1..n {
                 let e =
                     ((p[i].0 - p[j].0).powi(2) + (p[i].1 - p[j].1).powi(2)).sqrt() - d[i * n + j];
@@ -339,6 +341,7 @@ pub fn kamada_kawai_layout(
             if wsum[i] == 0.0 {
                 continue;
             }
+            g.tick_by(1 + n / 16);
             let (mut x, mut y) = (0.0, 0.0);
             for j in 0..n {
                 if i == j || w(i, j) == 0.0 {

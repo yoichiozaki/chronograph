@@ -88,6 +88,7 @@ mod update;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use crate::cancel::Large;
 use crate::error::{Error, Result};
 use crate::graph::{Graph, Snapshot};
 use crate::rdf::mapping::require_rdf_graph;
@@ -291,9 +292,10 @@ fn run_query(
     let mut solutions = ev.solutions(&plan.op);
     Ok(match &plan.output {
         Output::Select(columns) => {
-            let solutions = solutions.rest(&mut ev).map_err(unbox)?;
-            let mut rows = Vec::with_capacity(solutions.len());
-            for row in solutions {
+            let mut solutions = Large::new(solutions.rest(&mut ev).map_err(unbox)?.into_iter());
+            let mut rows = Large::new(Vec::with_capacity(solutions.len()));
+            for row in solutions.by_ref() {
+                ev.store.tick();
                 let mut r = Vec::with_capacity(columns.len());
                 for (_, s) in columns {
                     let t = row[*s];
@@ -307,16 +309,16 @@ fn run_query(
             }
             QueryResult::Solutions(Solutions {
                 variables: columns.iter().map(|(n, _)| n.to_string()).collect(),
-                rows,
+                rows: rows.into_inner(),
             })
         }
         Output::Ask => QueryResult::Boolean(solutions.any(&mut ev).map_err(unbox)?),
         Output::Construct(template) => {
-            let rows = solutions.rest(&mut ev).map_err(unbox)?;
+            let rows = Large::new(solutions.rest(&mut ev).map_err(unbox)?);
             QueryResult::Graph(construct(&mut ev, &rows, template)?)
         }
         Output::Describe(targets) => {
-            let rows = solutions.rest(&mut ev).map_err(unbox)?;
+            let rows = Large::new(solutions.rest(&mut ev).map_err(unbox)?);
             QueryResult::Graph(describe(&mut ev, &rows, targets)?)
         }
     })
@@ -338,9 +340,10 @@ fn construct(
     rows: &[Row],
     template: &[algebra::TTriple],
 ) -> Result<Vec<Triple>> {
-    let mut out = Vec::new();
-    let mut seen: HashSet<Triple> = HashSet::new();
+    let mut out = Large::new(Vec::new());
+    let mut seen: Large<HashSet<Triple>> = Large::new(HashSet::new());
     for row in rows {
+        ev.store.tick();
         let mut blanks: HashMap<Arc<str>, Term> = HashMap::new();
         let mut blank = |ev: &mut Eval<'_>, label: &Arc<str>| {
             let term = blanks.entry(label.clone());
@@ -362,7 +365,7 @@ fn construct(
             }
         }
     }
-    Ok(out)
+    Ok(out.into_inner())
 }
 
 /// Concise bounded descriptions: the triples of each resource in the default graph, and those
@@ -380,6 +383,7 @@ fn describe(ev: &mut Eval<'_>, rows: &[Row], targets: &[TPos]) -> Result<Vec<Tri
             }
             TPos::Var(s) => {
                 for row in rows {
+                    ev.store.tick();
                     let v = row[*s];
                     if v.is_bound() && listed.insert(v) {
                         resources.push(v);

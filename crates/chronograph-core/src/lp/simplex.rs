@@ -33,6 +33,7 @@ use super::lu::{Column, Entries, Factor, Lists, SparseVec};
 use super::num::Num;
 use super::{BasisState as State, LpBasis};
 use crate::algorithms::rng::Rng;
+use crate::cancel;
 use crate::rational::Rational;
 
 /// Consecutive degenerate pivots after which pricing switches to Bland's rule.
@@ -657,6 +658,12 @@ impl<T: Num> Simplex<T> {
         self.wrong_weights = 0;
     }
 
+    /// Polls once for each variable, which is less than what a pivot looks at.
+    fn poll(&self) {
+        let [n, m] = self.form.sizes();
+        cancel::poll_by(n + m);
+    }
+
     /// Counts a pivot, and decides the rule of the next one.
     fn count_pivot(&mut self, degenerate: bool) {
         self.fresh = false;
@@ -678,6 +685,7 @@ impl<T: Num> Simplex<T> {
     fn primal(&mut self, limit: Option<u64>) -> End {
         self.start_method();
         loop {
+            self.poll();
             if limit.is_some_and(|l| self.work.pivots >= l) {
                 return End::Stopped;
             }
@@ -1010,6 +1018,7 @@ impl<T: Num> Simplex<T> {
     fn dual(&mut self, limit: Option<u64>) -> End {
         self.start_method();
         loop {
+            self.poll();
             if limit.is_some_and(|l| self.work.pivots >= l) {
                 return End::Stopped;
             }

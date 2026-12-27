@@ -20,6 +20,7 @@ use std::sync::{Arc, Weak};
 
 use super::dataset::{for_each_blank_in_id, labels_apart};
 use super::mapping::split_key;
+use crate::cancel::Ticker;
 use crate::graph::Snapshot;
 use crate::symbols::Handle;
 use crate::version::{
@@ -161,8 +162,10 @@ fn labels_where(
     edge: impl Fn(&Edge) -> bool,
 ) -> Labels {
     let (state, names) = (s.state(), s.names());
+    let ticker = Ticker::new();
     let mut labels = Labels::new();
     state.nodes.for_each(|h, _| {
+        ticker.tick();
         let h = h as Handle;
         let id = names.get(h);
         if (id.starts_with("_:") || id.starts_with("<<(")) && node(h) {
@@ -172,6 +175,7 @@ fn labels_where(
     state.edge_attrs.for_each(|u, bucket| {
         for (v, records) in bucket.iter().flat_map(|b| b.iter()) {
             for key in records.keys() {
+                ticker.tick();
                 if let Some(graph) = blank_graph(key)
                     && edge(&((u as Handle, *v), key.clone()))
                 {
@@ -205,13 +209,16 @@ fn labels_of(version: &VersionMeta, near: &Snapshot) -> Labels {
     // What the commits change, and whether `version` has it.
     let mut nodes: HashMap<Handle, bool> = HashMap::new();
     let mut edges: HashMap<Edge, bool> = HashMap::new();
+    let ticker = Ticker::new();
     let undone = from.iter().rev().map(|m| (&m.delta, false));
     let made = to.iter().map(|m| (&m.delta, true));
     for (delta, made) in undone.chain(made) {
         for c in delta.nodes.iter() {
+            ticker.tick();
             nodes.insert(c.node, if made { c.after } else { c.before });
         }
         for c in delta.edge_attrs() {
+            ticker.tick();
             if blank_graph(&c.key).is_some() {
                 let record = if made { &c.after } else { &c.before };
                 edges.insert(((c.u, c.v), c.key.clone()), record.is_some());
@@ -225,9 +232,11 @@ fn labels_of(version: &VersionMeta, near: &Snapshot) -> Labels {
     );
     let names = near.names();
     for (h, _) in nodes.iter().filter(|(_, there)| **there) {
+        ticker.tick();
         add_labels(names.get(*h), &mut labels);
     }
     for ((_, key), _) in edges.iter().filter(|(_, there)| **there) {
+        ticker.tick();
         add_labels(blank_graph(key).unwrap_or_default(), &mut labels);
     }
     labels

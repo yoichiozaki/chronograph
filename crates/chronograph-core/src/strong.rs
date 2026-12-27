@@ -90,6 +90,7 @@ use std::fmt;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::{Arc, OnceLock};
 
+use crate::cancel::Ticker;
 use crate::connectivity::{Reach, meet};
 use crate::diff::{ValueChange, compose};
 use crate::dsu::{SetSlot, find, name_sets, renamed, smallest};
@@ -535,6 +536,7 @@ fn scan<M: Marks>(
     let mut out = Vec::new();
     // Call frames: (node, position of the next neighbor to visit).
     let mut frames: Vec<(Handle, usize)> = Vec::new();
+    let ticker = Ticker::new();
     for root in roots {
         if marks.get(root).is_some() {
             continue;
@@ -544,6 +546,7 @@ fn scan<M: Marks>(
         stack.push(root);
         frames.push((root, 0));
         while let Some(&mut (v, ref mut pos)) = frames.last_mut() {
+            ticker.tick();
             if let Some(a) = state.out(v).get(*pos) {
                 *pos += 1;
                 *scanned += 1;
@@ -648,10 +651,12 @@ struct Cx<'a> {
     search_budget: u64,
     /// What the searches of one *wide* inserted arc may scan (see [`Cx::insertion_order`]).
     wide_budget: u64,
+    ticker: Ticker,
 }
 
 impl Cx<'_> {
     fn find(&mut self, h: Handle) -> Handle {
+        self.ticker.tick();
         find(&self.dsu, h, &mut self.stats.find_steps)
     }
 
@@ -1505,6 +1510,7 @@ impl StrongComponents {
                 .collect(),
             search_budget: budget(size / 4, 1024),
             wide_budget: budget(size / 64, 1024),
+            ticker: Ticker::new(),
         };
         if let Some(reason) = cx.remove(&ops)? {
             return Ok(self.rebuild(target, cx.stats, reason));
@@ -1608,8 +1614,10 @@ impl StrongComponents {
         let state = snap.state();
         let mut seen = HashSet::from([hu]);
         let mut stack = vec![hu];
+        let ticker = Ticker::new();
         while let Some(z) = stack.pop() {
             for a in state.out(z) {
+                ticker.tick();
                 let w = a.node;
                 if !seen.insert(w) {
                     continue;
@@ -1638,7 +1646,9 @@ impl StrongComponents {
     pub fn components(&self) -> Vec<Vec<Arc<str>>> {
         let names = self.inner.snapshot.names();
         let mut groups: HashMap<Handle, Vec<Arc<str>>> = HashMap::new();
+        let ticker = Ticker::new();
         for (h, _) in self.inner.dsu.iter() {
+            ticker.tick();
             let root = find(&self.inner.dsu, h as Handle, &mut 0);
             groups.entry(root).or_default().push(names.arc(h as Handle));
         }

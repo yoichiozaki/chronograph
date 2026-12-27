@@ -30,6 +30,7 @@ use std::ops::Range;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use crate::attrs::{Attrs, Value};
+use crate::cancel::{self, Ticker};
 use crate::graph::GraphState;
 use crate::pmap::{Iter, PMap};
 use crate::query::{cmp_values, node_labels, value_prefix};
@@ -284,6 +285,7 @@ impl Content<'_> {
     /// The index of `kind`, built in one pass and a sort. `O(n log n)` for the `n` nodes that
     /// have attributes.
     fn build(&self, kind: &Kind, lineage: &Lineage) -> Index {
+        let ticker = Ticker::new();
         #[cfg(test)]
         probes::count(&probes::BUILT);
         let mut entries: Vec<(u64, Entry)> = Vec::new();
@@ -293,12 +295,14 @@ impl Content<'_> {
             }
         };
         for (h, attrs) in self.state.node_attrs.iter() {
+            ticker.tick();
             let node = h as Handle;
             if !self.before.0.contains_key(&node) {
                 add(node, kind.values(|key| attrs.as_deref()?.get(key)));
             }
         }
         for &node in self.before.0.keys() {
+            ticker.tick();
             add(node, self.values(kind, node));
         }
         let names = lineage.symbols.view();
@@ -309,7 +313,9 @@ impl Content<'_> {
             _ => names.get(x).cmp(names.get(y)),
         };
         // Most comparisons end at the prefixes, which are in the order of their values.
-        entries.sort_unstable_by(|(p, a), (q, b)| p.cmp(q).then_with(|| compare(a, b, &nodes)));
+        cancel::sort_by(&mut entries, |(p, a), (q, b)| {
+            p.cmp(q).then_with(|| compare(a, b, &nodes))
+        });
         let entries = entries.into_iter().map(|(_, e)| (e, ())).collect();
         Index {
             tree: PMap::from_sorted(entries),
@@ -319,6 +325,7 @@ impl Content<'_> {
     /// Moves `index` here from the older version that had the values `older`. `O(c log n)` for
     /// `c` nodes in `older`.
     fn advance(&self, mut index: Index, kind: &Kind, older: &Before, names: &NamesView) -> Index {
+        let ticker = Ticker::new();
         if older.0.is_empty() {
             return index;
         }
@@ -326,6 +333,7 @@ impl Content<'_> {
         probes::count(&probes::ADVANCED);
         let nodes = |a: u32, b: u32| names.get(a).cmp(names.get(b));
         for &node in older.0.keys() {
+            ticker.tick();
             let new = self.values(kind, node);
             let old = kind.values(|key| match older.get(node, key) {
                 Some(value) => value,
@@ -433,6 +441,7 @@ impl Recent {
     /// values that it differs in. `None` without one, or if it is `limit` changes away or more
     /// (a commit counts as one, too).
     fn nearest(&self, kind: &Kind, version: &VersionMeta, limit: usize) -> Option<(Index, Before)> {
+        let ticker = Ticker::new();
         let mut path: Vec<&VersionMeta> = Vec::new();
         let index = {
             let mut all = lock(&self.0);
@@ -478,6 +487,7 @@ impl Recent {
                 .iter()
                 .filter(|c| kind.reads(&c.key))
             {
+                ticker.tick();
                 before.note(c.node, &c.key, &c.before);
             }
         }

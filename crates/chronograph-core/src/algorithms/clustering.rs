@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 use super::frozen::Frozen;
 use super::portable::cbrt;
 use super::{NodeMap, require_undirected, to_map};
+use crate::cancel::Ticker;
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 
@@ -46,8 +47,10 @@ fn common(a: &[u32], b: &[u32]) -> usize {
 fn for_each_triangle(adj: &[Vec<u32>], mut f: impl FnMut(usize, usize, usize)) {
     let n = adj.len();
     let rank = |v: usize| (adj[v].len(), v);
+    let ticker = Ticker::new();
     let forward: Vec<Vec<u32>> = (0..n)
         .map(|v| {
+            ticker.tick_by(1 + adj[v].len() / 16);
             adj[v]
                 .iter()
                 .copied()
@@ -57,10 +60,12 @@ fn for_each_triangle(adj: &[Vec<u32>], mut f: impl FnMut(usize, usize, usize)) {
         .collect();
     let mut mark = vec![false; n];
     for a in 0..n {
+        ticker.tick();
         for &b in &forward[a] {
             mark[b as usize] = true;
         }
         for &b in &forward[a] {
+            ticker.tick();
             for &c in &forward[b as usize] {
                 if mark[c as usize] {
                     f(a, b as usize, c as usize);
@@ -176,6 +181,7 @@ fn directed_clustering(g: &Frozen, weighted: bool) -> Vec<f64> {
                 // (succ_i ∩ succ_j) for every in- or out-neighbor j, with multiplicity.
                 let mut t = 0usize;
                 for &j in pred[i].iter().chain(&succ[i]) {
+                    g.tick_by(1 + (pred[i].len() + succ[i].len()) / 16);
                     let j = j as usize;
                     t += common(&pred[i], &pred[j])
                         + common(&pred[i], &succ[j])
@@ -204,9 +210,11 @@ fn weighted_directed_triangles(
     succ: &[Vec<u32>],
     w: &dyn Fn(usize, usize) -> f64,
 ) -> f64 {
+    let ticker = Ticker::new();
     let has = |list: &[u32], x: usize| list.binary_search(&(x as u32)).is_ok();
     let mut t = 0.0;
     for &j in &pred[i] {
+        ticker.tick_by(1 + pred[i].len() + succ[i].len());
         let j = j as usize;
         for &k in &pred[i] {
             let k = k as usize;
@@ -228,6 +236,7 @@ fn weighted_directed_triangles(
         }
     }
     for &j in &succ[i] {
+        ticker.tick_by(1 + pred[i].len() + succ[i].len());
         let j = j as usize;
         for &k in &pred[i] {
             let k = k as usize;
@@ -303,6 +312,7 @@ pub fn square_clustering(snapshot: &Snapshot) -> Result<NodeMap<f64>> {
         let uw_count = nv.len() as i64 * dm1;
         let (mut triangles, mut squares) = (0i64, 0i64);
         for &u in nv {
+            g.tick_by(1 + nv.len() / 32);
             let nu = &adj[u as usize];
             uw_degrees += nu.len() as i64 * dm1;
             let p2 = common(nu, nv) as i64;
@@ -323,6 +333,7 @@ pub fn square_clustering(snapshot: &Snapshot) -> Result<NodeMap<f64>> {
             }
         }
         for &x in &two_hop {
+            g.tick_by(1 + nv.len() / 32);
             let p2 = common(nv, &adj[x as usize]) as i64;
             squares += p2 * (p2 - 1);
         }
@@ -355,6 +366,7 @@ pub fn generalized_degree(snapshot: &Snapshot) -> Result<NodeMap<BTreeMap<usize,
         (0..g.n()).map(|v| {
             let mut counts = BTreeMap::new();
             for &u in &adj[v] {
+                g.tick_by(1 + adj[v].len() / 32);
                 *counts.entry(common(&adj[v], &adj[u as usize])).or_insert(0) += 1;
             }
             (v, counts)
@@ -427,7 +439,11 @@ pub fn average_neighbor_degree(
         (DegreeKind::Both, DegreeKind::Both)
     };
     let n = g.n();
-    let tdeg: Vec<f64> = (0..n).map(|v| degree_of(&g, v, tgt, false)).collect();
+    let degree = |v| {
+        g.tick();
+        degree_of(&g, v, tgt, false)
+    };
+    let tdeg: Vec<f64> = (0..n).map(degree).collect();
     let values = (0..n).map(|v| {
         let d = degree_of(&g, v, src, weighted);
         if d == 0.0 {
@@ -535,6 +551,7 @@ pub fn average_degree_connectivity(
             .iter()
             .zip(ws)
             .map(|(&u, &w)| {
+                g.tick();
                 let d = degree_of(&g, u as usize, tgt, false);
                 if weighted { w as f64 * d } else { d }
             })

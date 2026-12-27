@@ -24,6 +24,7 @@ use super::generators::{edges_fit, nodes, nodes_product, nodes_sum, room};
 use super::search::{INF, search};
 use super::{new_snapshot, require_directed, require_undirected};
 use crate::attrs::Attrs;
+use crate::cancel::{self, Large, Ticker, poll};
 use crate::error::{Error, Result};
 use crate::graph::{Graph, Snapshot};
 use crate::symbols::Handle;
@@ -51,7 +52,10 @@ impl Attributes {
         let nodes = g
             .handles
             .iter()
-            .map(|&h| state.node_attr_map(h).cloned())
+            .map(|&h| {
+                g.tick();
+                state.node_attr_map(h).cloned()
+            })
             .collect();
         let mut edges = HashMap::new();
         if !snapshot.is_multigraph() && state.edge_attrs.len() > 0 {
@@ -60,6 +64,7 @@ impl Attributes {
                 let Some(bucket) = bucket else { continue };
                 let u = index.get(owner as Handle) as usize;
                 for (other, attrs) in bucket.iter() {
+                    g.tick();
                     let v = index.get(*other) as usize;
                     edges.insert(Attributes::key(g.directed, u, v), attrs.clone());
                 }
@@ -77,10 +82,12 @@ impl Attributes {
     }
 
     fn node(&self, v: usize) -> Option<Arc<Attrs>> {
+        poll();
         self.nodes[v].clone()
     }
 
     fn edge(&self, u: usize, v: usize) -> Option<Arc<Attrs>> {
+        poll();
         self.edges
             .get(&Attributes::key(self.directed, u, v))
             .cloned()
@@ -108,7 +115,7 @@ fn attributed_snapshot(
     edges: &[AttrEdge],
     message: &str,
 ) -> Result<Snapshot> {
-    let mut graph = Graph::new(directed);
+    let mut graph = Graph::new(directed).draft();
     graph.add_nodes(nodes.iter().map(|(v, _)| &**v))?;
     graph.add_edges(edges.iter().map(|(u, v, w, _)| (&**u, &**v, *w)))?;
     graph.set_node_attrs(nodes.iter().flat_map(|(v, attrs)| {
@@ -257,6 +264,7 @@ pub fn to_undirected(snapshot: &Snapshot, reciprocal: bool) -> Result<Snapshot> 
     require_directed(&g)?;
     let mut merged: BTreeMap<(usize, usize), (u64, u8)> = BTreeMap::new();
     for (u, v, w) in g.edge_list() {
+        g.tick();
         let key = (u.min(v), u.max(v));
         let e = merged.entry(key).or_insert((w, 0));
         e.0 = e.0.min(w);
@@ -297,10 +305,11 @@ fn same_kind(a: &Frozen, b: &Frozen) -> Result<()> {
 }
 
 fn edge_map(g: &Frozen) -> BTreeMap<(Arc<str>, Arc<str>), u64> {
-    g.edge_list()
-        .into_iter()
-        .map(|(u, v, w)| ((g.id(u), g.id(v)), w))
-        .collect()
+    let entry = |(u, v, w)| {
+        g.tick();
+        ((g.id(u), g.id(v)), w)
+    };
+    g.edge_list().into_iter().map(entry).collect()
 }
 
 fn key(directed: bool, u: &Arc<str>, v: &Arc<str>) -> (Arc<str>, Arc<str>) {
@@ -314,9 +323,14 @@ fn key(directed: bool, u: &Arc<str>, v: &Arc<str>) -> (Arc<str>, Arc<str>) {
 /// Union of graphs with disjoint node sets (`InvalidArgument` if they share a node), with
 /// their attributes.
 pub fn union(a: &Snapshot, b: &Snapshot) -> Result<Snapshot> {
+    let ticker = Ticker::new();
     let (ga, gb) = (a.frozen(), b.frozen());
     same_kind(&ga, &gb)?;
-    if let Some(v) = gb.ids.iter().find(|v| ga.find(v).is_some()) {
+    let shared = |v: &&Arc<str>| {
+        ticker.tick();
+        ga.find(v).is_some()
+    };
+    if let Some(v) = gb.ids.iter().find(shared) {
         return Err(Error::InvalidArgument(format!(
             "the node sets are not disjoint ({v:?} is in both); use compose or disjoint_union"
         )));
@@ -334,7 +348,10 @@ pub fn disjoint_union(a: &Snapshot, b: &Snapshot) -> Result<Snapshot> {
     let mut edges: Vec<AttrEdge> = Vec::new();
     for (prefix, s, g) in [("0-", a, &ga), ("1-", b, &gb)] {
         let attrs = Attributes::of(s, g);
-        let name = |v: usize| -> Arc<str> { format!("{prefix}{}", g.ids[v]).into() };
+        let name = |v: usize| -> Arc<str> {
+            g.tick();
+            format!("{prefix}{}", g.ids[v]).into()
+        };
         nodes.extend((0..g.n()).map(|v| (name(v), attrs.node(v))));
         edges.extend(
             g.edge_list()
@@ -380,6 +397,7 @@ pub fn compose(a: &Snapshot, b: &Snapshot) -> Result<Snapshot> {
 /// Intersection: the nodes of both and the edges present in both (with `a`'s weights),
 /// without attributes (as NetworkX's `intersection`).
 pub fn intersection(a: &Snapshot, b: &Snapshot) -> Result<Snapshot> {
+    let ticker = Ticker::new();
     let (ga, gb) = (a.frozen(), b.frozen());
     same_kind(&ga, &gb)?;
     let ids: Vec<Arc<str>> = ga
@@ -391,6 +409,7 @@ pub fn intersection(a: &Snapshot, b: &Snapshot) -> Result<Snapshot> {
     let other = edge_map(&gb);
     let edges: Edges = edge_map(&ga)
         .into_iter()
+        .inspect(|_| ticker.tick())
         .filter(|((u, v), _)| other.contains_key(&key(ga.directed, u, v)))
         .map(|((u, v), w)| (u, v, w))
         .collect();
@@ -399,11 +418,13 @@ pub fn intersection(a: &Snapshot, b: &Snapshot) -> Result<Snapshot> {
 
 /// Difference: the nodes of `a` and its edges that are not edges of `b`.
 pub fn difference(a: &Snapshot, b: &Snapshot) -> Result<Snapshot> {
+    let ticker = Ticker::new();
     let (ga, gb) = (a.frozen(), b.frozen());
     same_kind(&ga, &gb)?;
     let other = edge_map(&gb);
     let edges: Edges = edge_map(&ga)
         .into_iter()
+        .inspect(|_| ticker.tick())
         .filter(|((u, v), _)| !other.contains_key(&key(ga.directed, u, v)))
         .map(|((u, v), w)| (u, v, w))
         .collect();
@@ -412,17 +433,20 @@ pub fn difference(a: &Snapshot, b: &Snapshot) -> Result<Snapshot> {
 
 /// Symmetric difference: the nodes of both and the edges in exactly one of them.
 pub fn symmetric_difference(a: &Snapshot, b: &Snapshot) -> Result<Snapshot> {
+    let ticker = Ticker::new();
     let (ga, gb) = (a.frozen(), b.frozen());
     same_kind(&ga, &gb)?;
     let (ea, eb) = (edge_map(&ga), edge_map(&gb));
     let nodes: BTreeSet<Arc<str>> = ga.ids.iter().chain(&gb.ids).cloned().collect();
     let mut edges: Edges = ea
         .iter()
+        .inspect(|_| ticker.tick())
         .filter(|(k, _)| !eb.contains_key(k))
         .map(|((u, v), &w)| (u.clone(), v.clone(), w))
         .collect();
     edges.extend(
         eb.iter()
+            .inspect(|_| ticker.tick())
             .filter(|(k, _)| !ea.contains_key(k))
             .map(|((u, v), &w)| (u.clone(), v.clone(), w)),
     );
@@ -443,21 +467,26 @@ pub fn line_graph(snapshot: &Snapshot, separator: &str) -> Result<Snapshot> {
     let list = g.edge_list();
     let ids: Vec<Arc<str>> = list
         .iter()
-        .map(|&(u, v, _)| pair_id(&g.ids[u], &g.ids[v], separator))
+        .map(|&(u, v, _)| {
+            g.tick();
+            pair_id(&g.ids[u], &g.ids[v], separator)
+        })
         .collect();
     let mut at: HashMap<usize, Vec<usize>> = HashMap::new();
     for (i, &(u, v, _)) in list.iter().enumerate() {
+        g.tick();
         at.entry(u).or_default().push(i);
         if !g.directed && u != v {
             at.entry(v).or_default().push(i);
         }
     }
-    let mut set = BTreeSet::new();
+    let mut pairs = room(line_graph_edges(&g), "edge count")?;
     if g.directed {
         for (i, &(_, v, _)) in list.iter().enumerate() {
             if let Some(next) = at.get(&v) {
                 for &j in next {
-                    set.insert((i, j));
+                    g.tick();
+                    pairs.push((i, j));
                 }
             }
         }
@@ -465,16 +494,20 @@ pub fn line_graph(snapshot: &Snapshot, separator: &str) -> Result<Snapshot> {
         for list in at.values() {
             for (x, &i) in list.iter().enumerate() {
                 for &j in &list[x + 1..] {
-                    set.insert((i.min(j), i.max(j)));
+                    g.tick();
+                    pairs.push((i.min(j), i.max(j)));
                 }
             }
         }
     }
-    let edges: Edges = set
+    cancel::sort(&mut pairs);
+    pairs.dedup();
+    let edges = pairs
         .into_iter()
+        .inspect(|_| g.tick())
         .filter(|&(i, j)| i != j || g.directed)
-        .map(|(i, j)| (ids[i].clone(), ids[j].clone(), 1))
-        .collect();
+        .map(|(i, j)| (ids[i].clone(), ids[j].clone(), 1));
+    let edges = Large::new(cancel::collect(edges));
     new_snapshot(g.directed, &ids, &edges, "line graph")
 }
 
@@ -569,6 +602,7 @@ fn product_edges(a: &Frozen, b: &Frozen, kind: Product) -> u128 {
 }
 
 fn product(a: &Snapshot, b: &Snapshot, kind: Product, separator: &str) -> Result<Snapshot> {
+    let ticker = Ticker::new();
     let (ga, gb) = (a.frozen(), b.frozen());
     same_kind(&ga, &gb)?;
     let directed = ga.directed;
@@ -579,10 +613,14 @@ fn product(a: &Snapshot, b: &Snapshot, kind: Product, separator: &str) -> Result
     // Node `(x, y)` is number `x * nb + y`.
     let id = |x: usize, y: usize| x * nb + y;
     for x in &ga.ids {
-        ids.extend(gb.ids.iter().map(|y| pair_id(x, y, separator)));
+        ids.extend(gb.ids.iter().map(|y| {
+            ticker.tick();
+            pair_id(x, y, separator)
+        }));
     }
     let mut edges: BTreeSet<(usize, usize)> = BTreeSet::new();
     let mut add = |u: usize, v: usize| {
+        ticker.tick();
         edges.insert(if directed || u <= v { (u, v) } else { (v, u) });
     };
     let arcs = |g: &Frozen| -> Vec<(usize, usize)> {
@@ -684,6 +722,7 @@ pub fn contracted_nodes(
     let map = |x: usize| if x == b { a } else { x };
     let mut edges: BTreeMap<(usize, usize), u64> = BTreeMap::new();
     for (x, y, w) in g.edge_list() {
+        g.tick();
         let (p, q) = (map(x), map(y));
         if p == q && !self_loops && (x != y) {
             continue;
@@ -733,6 +772,7 @@ pub fn quotient_graph(
     }
     let mut edges: BTreeMap<(usize, usize), u64> = BTreeMap::new();
     for (u, v, w) in g.edge_list() {
+        g.tick();
         let (p, q) = (block[u], block[v]);
         if p == q {
             continue;
@@ -758,6 +798,7 @@ pub fn relabel_nodes(snapshot: &Snapshot, mapping: &HashMap<String, String>) -> 
     let names: Vec<Arc<str>> = g
         .ids
         .iter()
+        .inspect(|_| g.tick())
         .map(|id| match mapping.get(&**id) {
             Some(new) => Arc::from(new.as_str()),
             None => id.clone(),
@@ -765,6 +806,7 @@ pub fn relabel_nodes(snapshot: &Snapshot, mapping: &HashMap<String, String>) -> 
         .collect();
     let mut seen = BTreeSet::new();
     for n in &names {
+        g.tick();
         if !seen.insert(n.clone()) {
             return Err(Error::InvalidArgument(format!(
                 "the relabeling maps two nodes to {n:?}"

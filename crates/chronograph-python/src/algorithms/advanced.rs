@@ -8,6 +8,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyString};
 
 use super::{Out, ToPy, ids, one_or_many, refs};
+use crate::cancel::{self, Compute};
 use crate::{IntoPyResult, PySnapshot, arg, check_id};
 
 /// The items of any mapping (a `dict` or an object with `items()`), in its order; None for another
@@ -24,9 +25,9 @@ pub(super) fn mapping_pairs<'py>(
     obj: &Bound<'py, PyAny>,
     what: &str,
 ) -> PyResult<Vec<(Bound<'py, PyAny>, Bound<'py, PyAny>)>> {
-    items(obj)?
-        .ok_or_else(|| PyTypeError::new_err(format!("{what} must be a mapping")))?
-        .try_iter()?
+    let pairs =
+        items(obj)?.ok_or_else(|| PyTypeError::new_err(format!("{what} must be a mapping")))?;
+    cancel::items(&pairs)?
         .map(|item| {
             let item = item?;
             Ok((item.get_item(0)?, item.get_item(1)?))
@@ -75,7 +76,7 @@ fn optional_nodes(obj: Option<&Bound<'_, PyAny>>, what: &str) -> PyResult<Option
 #[pyfunction]
 fn triadic_census<'py>(py: Python<'py>, snapshot: PyRef<'_, PySnapshot>) -> Out<'py> {
     let g = snapshot.inner.clone();
-    py.detach(move || alg::triadic_census(&g)).py()?.to_py(py)
+    py.compute(move || alg::triadic_census(&g)).py()?.to_py(py)
 }
 
 /// Burt's local constraint of ``u`` on ``v``.
@@ -90,7 +91,7 @@ fn local_constraint<'py>(
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
     let (u, v) = (check_id(u, "u")?, check_id(v, "v")?);
-    py.detach(move || alg::local_constraint(&g, &u, &v, weighted))
+    py.compute(move || alg::local_constraint(&g, &u, &v, weighted))
         .py()?
         .to_py(py)
 }
@@ -108,7 +109,7 @@ macro_rules! per_node {
         ) -> Out<'py> {
             let g = snapshot.inner.clone();
             let nodes = optional_nodes(nodes, "nodes")?;
-            py.detach(move || {
+            py.compute(move || {
                 let nodes = nodes.as_deref().map(refs);
                 alg::$name(&g, nodes.as_deref(), weighted)
             })
@@ -153,7 +154,7 @@ fn classify<'py>(
         pairs.push((node, key.to_string()));
     }
     let result = py
-        .detach(move || {
+        .compute(move || {
             let pairs: Vec<(&str, &str)> = pairs
                 .iter()
                 .map(|(a, b)| (a.as_str(), b.as_str()))
@@ -236,7 +237,7 @@ fn personalized_pagerank<'py>(
     let personalization = optional_floats(personalization, "personalization")?;
     let nstart = optional_floats(nstart, "nstart")?;
     let dangling = optional_floats(dangling, "dangling")?;
-    py.detach(move || {
+    py.compute(move || {
         let personalization = personalization.as_deref().map(pair_refs);
         let nstart = nstart.as_deref().map(pair_refs);
         let dangling = dangling.as_deref().map(pair_refs);
@@ -269,7 +270,7 @@ fn random_walks<'py>(
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
     let start = optional_nodes(start, "start")?;
-    py.detach(move || {
+    py.compute(move || {
         let start = start.as_deref().map(refs);
         alg::random_walks(
             &g,
@@ -311,7 +312,7 @@ fn node2vec_walks<'py>(
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
     let start = optional_nodes(start, "start")?;
-    py.detach(move || {
+    py.compute(move || {
         let start = start.as_deref().map(refs);
         alg::node2vec_walks(
             &g,
@@ -343,7 +344,7 @@ fn approximate_personalized_pagerank<'py>(
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
     let seeds = one_or_many(seeds, "seeds")?;
-    py.detach(move || {
+    py.compute(move || {
         alg::approximate_personalized_pagerank(&g, &refs(&seeds), alpha, epsilon, weighted)
     })
     .py()?
@@ -361,7 +362,7 @@ fn sweep_cut<'py>(
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
     let scores = float_items(scores, "scores")?;
-    py.detach(move || alg::sweep_cut(&g, &pair_refs(&scores), weighted))
+    py.compute(move || alg::sweep_cut(&g, &pair_refs(&scores), weighted))
         .py()?
         .to_py(py)
 }
@@ -380,7 +381,7 @@ fn pagerank_nibble<'py>(
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
     let seeds = one_or_many(seeds, "seeds")?;
-    py.detach(move || alg::pagerank_nibble(&g, &refs(&seeds), alpha, epsilon, weighted))
+    py.compute(move || alg::pagerank_nibble(&g, &refs(&seeds), alpha, epsilon, weighted))
         .py()?
         .to_py(py)
 }
@@ -394,7 +395,7 @@ macro_rules! plain {
         #[pyfunction]
         fn $name<'py>(py: Python<'py>, snapshot: PyRef<'_, PySnapshot>) -> Out<'py> {
             let g = snapshot.inner.clone();
-            py.detach(move || alg::$name(&g)).py()?.to_py(py)
+            py.compute(move || alg::$name(&g)).py()?.to_py(py)
         }
     };
 }
@@ -448,7 +449,9 @@ plain!(
 #[pyfunction]
 fn complete_to_chordal_graph<'py>(py: Python<'py>, snapshot: PyRef<'_, PySnapshot>) -> Out<'py> {
     let g = snapshot.inner.clone();
-    let (h, alpha) = py.detach(move || alg::complete_to_chordal_graph(&g)).py()?;
+    let (h, alpha) = py
+        .compute(move || alg::complete_to_chordal_graph(&g))
+        .py()?;
     let h = Bound::new(py, super::snapshot_result(h))?.into_any();
     Ok(pyo3::types::PyTuple::new(py, [h, alpha.to_py(py)?])?.into_any())
 }
@@ -467,7 +470,7 @@ fn path_weight<'py>(
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
     let path = ids(path, "path")?;
-    py.detach(move || alg::path_weight(&g, &refs(&path), weighted))
+    py.compute(move || alg::path_weight(&g, &refs(&path), weighted))
         .py()?
         .to_py(py)
 }
@@ -491,7 +494,7 @@ fn traveling_salesman_problem<'py>(
         None if g.is_directed() => alg::TspMethod::TwoOpt,
         None => alg::TspMethod::Christofides,
     };
-    py.detach(move || {
+    py.compute(move || {
         let nodes = nodes.as_deref().map(refs);
         alg::traveling_salesman_problem(&g, nodes.as_deref(), cycle, method, weighted, seed)
     })
@@ -504,7 +507,7 @@ fn traveling_salesman_problem<'py>(
 #[pyo3(signature = (snapshot, *, weighted = true))]
 fn christofides<'py>(py: Python<'py>, snapshot: PyRef<'_, PySnapshot>, weighted: bool) -> Out<'py> {
     let g = snapshot.inner.clone();
-    py.detach(move || alg::christofides(&g, weighted))
+    py.compute(move || alg::christofides(&g, weighted))
         .py()?
         .to_py(py)
 }
@@ -520,7 +523,7 @@ fn greedy_tsp<'py>(
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
     let source = source.map(|s| check_id(s, "source")).transpose()?;
-    py.detach(move || alg::greedy_tsp(&g, source.as_deref(), weighted))
+    py.compute(move || alg::greedy_tsp(&g, source.as_deref(), weighted))
         .py()?
         .to_py(py)
 }
@@ -538,7 +541,7 @@ fn feedback_arc_set<'py>(
     exact: bool,
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
-    py.detach(move || alg::feedback_arc_set(&g, weighted, exact))
+    py.compute(move || alg::feedback_arc_set(&g, weighted, exact))
         .py()?
         .to_py(py)
 }
@@ -555,7 +558,7 @@ fn double_edge_swap(
 ) -> PyResult<PySnapshot> {
     let g = snapshot.inner.clone();
     Ok(super::snapshot_result(
-        py.detach(move || alg::double_edge_swap(&g, nswap, max_tries, seed))
+        py.compute(move || alg::double_edge_swap(&g, nswap, max_tries, seed))
             .py()?,
     ))
 }
@@ -571,7 +574,7 @@ fn connected_double_edge_swap<'py>(
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
     let (s, kept) = py
-        .detach(move || alg::connected_double_edge_swap(&g, nswap, seed))
+        .compute(move || alg::connected_double_edge_swap(&g, nswap, seed))
         .py()?;
     let s = Bound::new(py, super::snapshot_result(s))?.into_any();
     Ok(pyo3::types::PyTuple::new(py, [s, kept.to_py(py)?])?.into_any())
@@ -589,7 +592,7 @@ fn directed_edge_swap(
 ) -> PyResult<PySnapshot> {
     let g = snapshot.inner.clone();
     Ok(super::snapshot_result(
-        py.detach(move || alg::directed_edge_swap(&g, nswap, max_tries, seed))
+        py.compute(move || alg::directed_edge_swap(&g, nswap, max_tries, seed))
             .py()?,
     ))
 }
@@ -606,7 +609,7 @@ fn random_reference(
 ) -> PyResult<PySnapshot> {
     let g = snapshot.inner.clone();
     Ok(super::snapshot_result(
-        py.detach(move || alg::random_reference(&g, niter, connectivity, seed))
+        py.compute(move || alg::random_reference(&g, niter, connectivity, seed))
             .py()?,
     ))
 }
@@ -623,7 +626,7 @@ fn lattice_reference(
 ) -> PyResult<PySnapshot> {
     let g = snapshot.inner.clone();
     Ok(super::snapshot_result(
-        py.detach(move || alg::lattice_reference(&g, niter, connectivity, seed))
+        py.compute(move || alg::lattice_reference(&g, niter, connectivity, seed))
             .py()?,
     ))
 }
@@ -639,7 +642,7 @@ fn sigma<'py>(
     #[pyo3(from_py_with = arg::seed)] seed: u64,
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
-    py.detach(move || alg::sigma(&g, niter, nrand, seed))
+    py.compute(move || alg::sigma(&g, niter, nrand, seed))
         .py()?
         .to_py(py)
 }
@@ -655,7 +658,7 @@ fn omega<'py>(
     #[pyo3(from_py_with = arg::seed)] seed: u64,
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
-    py.detach(move || alg::omega(&g, niter, nrand, seed))
+    py.compute(move || alg::omega(&g, niter, nrand, seed))
         .py()?
         .to_py(py)
 }
@@ -685,7 +688,7 @@ fn markov_blanket<'py>(
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
     let node = check_id(node, "node")?;
-    py.detach(move || alg::markov_blanket(&g, &node))
+    py.compute(move || alg::markov_blanket(&g, &node))
         .py()?
         .to_py(py)
 }
@@ -707,7 +710,7 @@ fn max_weight_clique<'py>(
                 .collect::<PyResult<Vec<_>>>()
         })
         .transpose()?;
-    py.detach(move || {
+    py.compute(move || {
         let weights = weights.as_deref().map(pair_refs);
         alg::max_weight_clique(&g, weights.as_deref())
     })
@@ -724,7 +727,7 @@ fn linear_sum_assignment<'py>(
     #[pyo3(from_py_with = arg::cost)] cost: Vec<Vec<f64>>,
     maximize: bool,
 ) -> Out<'py> {
-    py.detach(move || alg::linear_sum_assignment(&cost, maximize))
+    py.compute(move || alg::linear_sum_assignment(&cost, maximize))
         .py()?
         .to_py(py)
 }
@@ -741,7 +744,7 @@ fn neighborhood_function<'py>(
     #[pyo3(from_py_with = arg::max_distance)] max_distance: Option<usize>,
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
-    py.detach(move || alg::neighborhood_function(&g, exact, log2m, seed, max_distance))
+    py.compute(move || alg::neighborhood_function(&g, exact, log2m, seed, max_distance))
         .py()?
         .to_py(py)
 }
@@ -758,7 +761,7 @@ fn effective_diameter<'py>(
     #[pyo3(from_py_with = arg::seed)] seed: u64,
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
-    py.detach(move || alg::effective_diameter(&g, alpha, exact, log2m, seed))
+    py.compute(move || alg::effective_diameter(&g, alpha, exact, log2m, seed))
         .py()?
         .to_py(py)
 }
@@ -788,7 +791,7 @@ fn leiden_communities<'py>(
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
     let metric = metric.to_owned();
-    py.detach(move || {
+    py.compute(move || {
         alg::leiden_communities(&g, resolution, &metric, theta, max_level, seed, weighted)
     })
     .py()?
@@ -813,7 +816,7 @@ fn check_planarity<'py>(
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
     let result = py
-        .detach(move || alg::check_planarity(&g, counterexample))
+        .compute(move || alg::check_planarity(&g, counterexample))
         .py()?;
     let (flag, data) = match result {
         alg::Planarity::Planar(embedding) => (true, embedding.to_py(py)?),
@@ -849,7 +852,7 @@ fn circular_layout<'py>(
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
     let center = center.unwrap_or((0.0, 0.0));
-    py.detach(move || alg::circular_layout(&g, scale, center))
+    py.compute(move || alg::circular_layout(&g, scale, center))
         .py()?
         .to_py(py)
 }
@@ -868,7 +871,7 @@ fn shell_layout<'py>(
     let g = snapshot.inner.clone();
     let center = center.unwrap_or((0.0, 0.0));
     let shells = nlist.map(|n| super::groups(n, "nlist")).transpose()?;
-    py.detach(move || {
+    py.compute(move || {
         let shells = shells.as_deref().map(super::group_refs);
         alg::shell_layout(&g, shells.as_deref(), scale, center, rotate)
     })
@@ -887,7 +890,7 @@ fn random_layout<'py>(
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
     let center = center.unwrap_or((0.0, 0.0));
-    py.detach(move || alg::random_layout(&g, center, seed))
+    py.compute(move || alg::random_layout(&g, center, seed))
         .py()?
         .to_py(py)
 }
@@ -919,7 +922,7 @@ fn spring_layout<'py>(
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
     let center = center.unwrap_or((0.0, 0.0));
-    py.detach(move || {
+    py.compute(move || {
         alg::spring_layout(&g, k, iterations, threshold, weighted, scale, center, seed)
     })
     .py()?
@@ -939,7 +942,7 @@ fn kamada_kawai_layout<'py>(
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
     let center = center.unwrap_or((0.0, 0.0));
-    py.detach(move || alg::kamada_kawai_layout(&g, iterations, weighted, scale, center))
+    py.compute(move || alg::kamada_kawai_layout(&g, iterations, weighted, scale, center))
         .py()?
         .to_py(py)
 }
@@ -956,7 +959,7 @@ fn spectral_layout<'py>(
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
     let center = center.unwrap_or((0.0, 0.0));
-    py.detach(move || alg::spectral_layout(&g, weighted, scale, center))
+    py.compute(move || alg::spectral_layout(&g, weighted, scale, center))
         .py()?
         .to_py(py)
 }
@@ -985,7 +988,7 @@ fn bipartite_layout<'py>(
     let center = center.unwrap_or((0.0, 0.0));
     let nodes = ids(nodes, "nodes")?;
     let horizontal = align_horizontal(align)?;
-    py.detach(move || {
+    py.compute(move || {
         alg::bipartite_layout(&g, &refs(&nodes), horizontal, scale, center, aspect_ratio)
     })
     .py()?
@@ -1011,7 +1014,7 @@ fn multipartite_layout<'py>(
         let layer: i64 = arg::read(&key, &"a layer of subset_key")?;
         layers.push((layer, ids(&members, "layer")?));
     }
-    py.detach(move || {
+    py.compute(move || {
         let layers: Vec<(i64, Vec<&str>)> = layers.iter().map(|(k, v)| (*k, refs(v))).collect();
         alg::multipartite_layout(&g, &layers, horizontal, scale, center)
     })
@@ -1032,7 +1035,7 @@ fn spiral_layout<'py>(
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
     let center = center.unwrap_or((0.0, 0.0));
-    py.detach(move || alg::spiral_layout(&g, scale, center, resolution, equidistant))
+    py.compute(move || alg::spiral_layout(&g, scale, center, resolution, equidistant))
         .py()?
         .to_py(py)
 }

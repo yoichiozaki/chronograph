@@ -19,6 +19,7 @@ use super::xsd;
 use crate::algorithms::frozen::{HandleIndex, NONE};
 use crate::attrs::{Attrs, Value};
 use crate::bulk::{Content, Edge, text_order};
+use crate::cancel;
 use crate::error::{Error, Result};
 use crate::graph::{Graph, GraphState, Snapshot};
 use crate::multi::{decode_record, record};
@@ -234,6 +235,7 @@ struct Folds {
 fn fold(quads: &Labelled<'_>, keep: impl Fn(&Term, &Quad) -> bool) -> Folds {
     let mut elsewhere: HashSet<Arc<str>> = HashSet::new();
     for q in &quads.blank {
+        cancel::poll();
         mark_blanks(&q.object, &mut elsewhere);
         if let Some(g) = &q.graph {
             mark_blanks(g, &mut elsewhere);
@@ -243,6 +245,7 @@ fn fold(quads: &Labelled<'_>, keep: impl Fn(&Term, &Quad) -> bool) -> Folds {
     let mut candidates: HashMap<usize, Vec<(Range<usize>, Attrs, bool)>> = HashMap::new();
     let mut next = quads.ground.len();
     for rows in quads.blank.chunk_by(|a, b| a.subject == b.subject) {
+        cancel::poll_by(1 + rows.len());
         let at = next..next + rows.len();
         next = at.end;
         if let Term::BlankNode(b) = &rows[0].subject
@@ -403,6 +406,7 @@ pub(crate) fn content_unless(quads: &Labelled<'_>, keep: impl Fn(&Term, &Quad) -
     let mut rows: Vec<(u32, u32, u32, u32)> = Vec::with_capacity(quads.ground.len());
     let mut subject: Option<(&Term, u32)> = None;
     for (i, q) in quads.iter().enumerate() {
+        cancel::poll();
         if removed.next_if_eq(&i).is_some() {
             continue;
         }
@@ -442,7 +446,7 @@ pub(crate) fn content_unless(quads: &Labelled<'_>, keep: impl Fn(&Term, &Quad) -
     for n in of.values_mut() {
         *n = place[*n as usize];
     }
-    rows.sort_unstable();
+    cancel::sort(&mut rows);
     // Most pairs have one triple without annotation. Those with the same key share one map.
     let mut plain: Vec<Option<Arc<Attrs>>> = vec![None; keys.names.len()];
     let entry = |row: &(u32, u32, u32, u32)| {
@@ -450,6 +454,7 @@ pub(crate) fn content_unless(quads: &Labelled<'_>, keep: impl Fn(&Term, &Quad) -
         (key.clone(), record.clone())
     };
     let edges = rows.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)).map(|pair| {
+        cancel::poll_by(pair.len());
         let attrs = match pair {
             [row] if row.3 == 0 => plain[row.2 as usize]
                 .get_or_insert_with(|| Arc::new(Attrs::from([entry(row)])))
@@ -493,8 +498,10 @@ pub(crate) fn replace_content(g: &mut Graph, target: &Content) -> Result<()> {
     let state = g.state.clone();
     let mut current: Vec<Handle> = state.nodes.iter().map(|(h, _)| h as Handle).collect();
     match state.ranks(&g.lineage.symbols, true) {
-        Some(ranks) => current.sort_unstable_by_key(|&h| ranks[h as usize]),
-        None => current.sort_unstable_by(|&a, &b| names.get(a).cmp(names.get(b))),
+        Some(ranks) => cancel::sort_by(&mut current, |&a, &b| {
+            ranks[a as usize].cmp(&ranks[b as usize])
+        }),
+        None => cancel::sort_by(&mut current, |&a, &b| names.get(a).cmp(names.get(b))),
     }
     // The position in the target of every current node.
     let mut place = vec![NONE; current.len()];
@@ -503,6 +510,7 @@ pub(crate) fn replace_content(g: &mut Graph, target: &Content) -> Result<()> {
     let mut added_nodes: Vec<u32> = Vec::new();
     let mut rest = (0..).zip(&target.nodes).peekable();
     for (place, &h) in place.iter_mut().zip(&current) {
+        cancel::poll();
         let id = names.get(h);
         while let Some((i, _)) = rest.next_if(|n| **n.1 < *id) {
             added_nodes.push(i);
@@ -527,11 +535,13 @@ pub(crate) fn replace_content(g: &mut Graph, target: &Content) -> Result<()> {
         if u == NONE {
             continue;
         }
+        cancel::poll();
         let id = names.get(h);
         if let Some(attrs) = state.node_attr_map(h) {
             node_attrs.extend(attrs.keys().map(|k| (id, k.clone())));
         }
         for a in state.out(h) {
+            cancel::poll();
             let v = place[index.get(a.node) as usize];
             if v == NONE {
                 continue;
@@ -603,9 +613,10 @@ fn unfold_quads(state: &GraphState, names: &NamesView) -> Result<Vec<Quad>> {
     let mut terms: HashMap<Handle, Term> = HashMap::with_capacity(state.node_count());
     let mut handles: Vec<Handle> = Vec::with_capacity(state.node_count());
     state.nodes.for_each(|h, _| handles.push(h as Handle));
-    handles.sort_unstable_by(|&a, &b| names.get(a).cmp(names.get(b)));
+    cancel::sort_by(&mut handles, |&a, &b| names.get(a).cmp(names.get(b)));
     let mut labels: HashSet<Arc<str>> = HashSet::new();
     for &h in &handles {
+        cancel::poll_by(4);
         let id = names.get(h);
         let term = Term::from_node_id(id).map_err(|e| {
             invalid(format!(
@@ -642,6 +653,7 @@ fn unfold_quads(state: &GraphState, names: &NamesView) -> Result<Vec<Quad>> {
                 .cloned()
                 .unwrap_or_default();
             for (key, rec) in records.iter() {
+                cancel::poll_by(4);
                 let Some((weight, attrs)) = decode_record(rec) else {
                     return Err(invalid(format!(
                         "edge ({u:?}, {v:?}) has an invalid record {key:?}"
@@ -691,6 +703,7 @@ fn unfold_quads(state: &GraphState, names: &NamesView) -> Result<Vec<Quad>> {
         }
     }
     for (quad, attrs) in annotated {
+        cancel::poll_by(16);
         let (label, triples) =
             reifier(&quad, &attrs, |label| labels.contains(label)).map_err(invalid)?;
         let subject = Term::blank_unchecked(label.clone());

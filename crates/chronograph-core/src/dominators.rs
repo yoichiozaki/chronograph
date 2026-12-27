@@ -60,6 +60,7 @@ use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
+use crate::cancel::Ticker;
 use crate::diff::{ValueChange, changed_values, compose};
 use crate::error::{Error, Result};
 use crate::graph::{GraphState, Neighbors, Snapshot};
@@ -292,7 +293,9 @@ fn lengauer_tarjan(
     let mut parent: Vec<u32> = vec![0, 0];
     numbers.set(root, 1);
     let mut frames: Vec<(Handle, u32, usize)> = vec![(root, 1, 0)];
+    let ticker = Ticker::new();
     while let Some(&mut (v, nv, ref mut pos)) = frames.last_mut() {
+        ticker.tick();
         if let Some(a) = flow.out(v).get(*pos) {
             if *scanned >= limit {
                 return None;
@@ -321,6 +324,7 @@ fn lengauer_tarjan(
     let mut next = vec![0u32; n + 1];
     let mut path = Vec::new();
     for w in (2..=n).rev() {
+        ticker.tick();
         let h = vertex[w];
         let inc = flow.inc(h);
         if inc.len() as u64 > limit - *scanned {
@@ -540,11 +544,13 @@ struct Update<'a> {
     /// Whether the half-of-the-tree rule for removals applies (tests lift it, and the budget,
     /// to exercise the incremental paths on small graphs).
     limited: bool,
+    ticker: Ticker,
 }
 
 impl Update<'_> {
     /// Reserves `units` of work. What does not fit in the budget is not done, so not charged.
     fn charge(&mut self, units: u64) -> std::result::Result<(), OverBudget> {
+        self.ticker.tick();
         if units > self.budget - self.work {
             return Err(OverBudget);
         }
@@ -1107,6 +1113,7 @@ impl Dominators {
                 u64::MAX
             },
             limited,
+            ticker: Ticker::new(),
         };
         for &arc in &inserted {
             cx.pending.insert(arc);
@@ -1456,6 +1463,7 @@ mod tests {
                 work: 0,
                 budget: u64::MAX,
                 limited: false,
+                ticker: Ticker::new(),
             };
             let found = cx.search(x, y).unwrap_or_else(|_| unreachable!());
             assert_eq!(found, expected, "seed {seed}: arc {u} -> {v}");

@@ -93,8 +93,8 @@ class EdgeLists(unittest.TestCase):
         read = [0]
 
         class Recording:
-            def __init__(self, **options: bool) -> None:
-                self.graph = cg.Graph(**options)
+            def __init__(self, directed: bool, multigraph: bool) -> None:
+                self.graph = cg.Graph(directed=directed, multigraph=multigraph)
 
             def __getattr__(self, name: str) -> Any:
                 method = getattr(self.graph, name)
@@ -114,7 +114,7 @@ class EdgeLists(unittest.TestCase):
         def run(**options: Any) -> tuple[cg.Snapshot, dict[str, list[tuple[int, int | None]]]]:
             calls.clear()
             read[0] = 0
-            with mock.patch.object(_interop, "Graph", Recording), mock.patch.object(_interop, "_CHUNK", 2):
+            with mock.patch.object(_interop, "_draft", Recording), mock.patch.object(_interop, "_CHUNK", 2):
                 snapshot = cg.from_edges(**options)
             seen: dict[str, list[tuple[int, int | None]]] = {}
             for name, when, size in calls:
@@ -288,6 +288,16 @@ class NetworkX(unittest.TestCase):
                 self.assertEqual(back.is_directed(), directed)
                 self.assertEqual(set(back.nodes), set(g.nodes))
                 self.assertEqual(canonical(back), canonical(g))
+
+    def test_an_import_can_be_stopped(self) -> None:
+        token = cg.CancellationToken()
+
+        def name(node: int) -> str:
+            token.cancel()
+            return str(node)
+
+        with self.assertRaises(cg.ComputationCancelledError), cg.cancellation(token):
+            cg.from_networkx(nx.path_graph(3), node_id=name)
 
     def test_options_and_rejections(self) -> None:
         g = nx.Graph()

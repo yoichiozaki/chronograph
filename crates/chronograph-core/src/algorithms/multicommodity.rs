@@ -30,6 +30,7 @@ use super::frozen::Frozen;
 use super::parallel::map_items;
 use crate::attrs::Value;
 use crate::bigint::BigInt;
+use crate::cancel::{Ticker, poll_by};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 use crate::lp::form::{Form, Var};
@@ -224,6 +225,7 @@ impl Network {
         let mut ends = Vec::new();
         let mut cap = Vec::new();
         for u in 0..n {
+            g.tick();
             for e in offsets[u]..offsets[u + 1] {
                 let v = targets[e] as usize;
                 if u == v || weights[e] == 0 || (!g.directed && v < u) {
@@ -237,6 +239,7 @@ impl Network {
         if !g.directed {
             for u in 0..n {
                 for e in offsets[u]..offsets[u + 1] {
+                    g.tick();
                     let v = targets[e] as usize;
                     if v < u && weights[e] != 0 {
                         let row = &targets[offsets[v]..offsets[v + 1]];
@@ -249,6 +252,7 @@ impl Network {
         let mut start = vec![0];
         let (mut from, mut to, mut edge) = (Vec::new(), Vec::new(), Vec::new());
         for u in 0..n {
+            g.tick();
             for e in offsets[u]..offsets[u + 1] {
                 if entry_edge[e] != u32::MAX {
                     from.push(u as u32);
@@ -511,7 +515,9 @@ impl<L: Length> Tree<L> {
         };
         label[source] = Some(start.clone());
         heap.push(Reverse((start, source as u32)));
+        let ticker = Ticker::new();
         while open > 0 {
+            ticker.tick();
             let Some(Reverse((at, x))) = heap.pop() else {
                 break;
             };
@@ -552,6 +558,7 @@ impl<L: Length> Tree<L> {
             arcs.push(a);
             a = self.via[net.from[a as usize] as usize];
         }
+        poll_by(arcs.len());
         arcs.reverse();
         arcs
     }
@@ -745,9 +752,9 @@ impl<'p, 'a> Master<'p, 'a> {
     /// that is just used up. The prices so come near the duals of the whole problem and the paths near
     /// those of an optimal flow, which saves most of the rounds of the master problem.
     fn first_paths(&mut self) {
-        let p = self.p;
+        let (p, net) = (self.p, &self.p.net);
         let max_total = p.objective == FlowObjective::MaxTotal;
-        let edges = p.net.ends.len();
+        let edges = net.ends.len();
         let mut price = vec![0.0; edges];
         let mut len = self.float.cost.clone();
         // What an edge usually costs, and the part of the demands that a concurrent flow can hope for.
@@ -766,7 +773,7 @@ impl<'p, 'a> Master<'p, 'a> {
             let mut enough = p.objective != FlowObjective::MaxConcurrent;
             for batch in origins.chunks(batch) {
                 let trees = p.for_origins(batch, |origin| {
-                    Tree::search(&p.net, origin.source, &origin.sinks, &len)
+                    Tree::search(net, origin.source, &origin.sinks, &len)
                 });
                 for (origin, tree) in batch.iter().zip(&trees) {
                     for (&commodity, &t) in origin.commodities.iter().zip(&origin.sinks) {
@@ -777,7 +784,7 @@ impl<'p, 'a> Master<'p, 'a> {
                             enough = false; // It costs more than it is worth.
                             continue;
                         }
-                        let arcs = tree.path(&p.net, t);
+                        let arcs = tree.path(net, t);
                         let path = PathColumn { commodity, arcs };
                         let room = self.edges(&path).map(|e| self.float.capacity[e]);
                         let room = room.fold(f64::INFINITY, f64::min);
@@ -883,6 +890,7 @@ impl<'p, 'a> Master<'p, 'a> {
             }
         }
         for path in &self.paths {
+            poll_by(1 + path.arcs.len());
             let (cost, entries) = self.column(path, numbers, phase);
             form.add_column(cost, Some(zero.clone()), None, entries);
         }
@@ -951,16 +959,16 @@ impl<'p, 'a> Master<'p, 'a> {
     /// Searches a shortest path of every commodity under `len` per edge and adds those that are
     /// shorter than the commodity's `limit`. Returns how many were new.
     fn price<L: Length>(&mut self, len: &[L], limit: &[L]) -> usize {
-        let p = self.p;
+        let (p, net) = (self.p, &self.p.net);
         let found = p.for_origins(&self.origins, |origin| {
-            let tree = Tree::search(&p.net, origin.source, &origin.sinks, len);
+            let tree = Tree::search(net, origin.source, &origin.sinks, len);
             let sinks = origin.commodities.iter().zip(&origin.sinks);
             sinks
                 .filter(|&(&k, &t)| {
                     let length = tree.length(t);
                     length.is_some_and(|l| l.order(&limit[k]) == Ordering::Less)
                 })
-                .map(|(&k, &t)| (k, tree.path(&p.net, t)))
+                .map(|(&k, &t)| (k, tree.path(net, t)))
                 .collect::<Vec<_>>()
         });
         let mut new = 0;
@@ -1211,6 +1219,7 @@ fn infeasible(master: &Master<'_, '_>, y: &[Rational]) -> MulticommodityFlow {
 }
 
 fn optimal(master: &Master<'_, '_>, x: &[Rational], y: &[Rational]) -> MulticommodityFlow {
+    let ticker = Ticker::new();
     let p = master.p;
     let k = p.commodities.len();
     let mut routed = vec![Rational::zero(); k];
@@ -1223,6 +1232,7 @@ fn optimal(master: &Master<'_, '_>, x: &[Rational], y: &[Rational]) -> Multicomm
         }
         routed[path.commodity] = &routed[path.commodity] + f;
         for &a in &path.arcs {
+            ticker.tick();
             let (from, to) = (p.net.from[a as usize], p.net.to[a as usize]);
             let entry = arcs[path.commodity]
                 .entry((from, to))
@@ -1313,9 +1323,9 @@ fn dual_bound(p: &Problem<'_>, len: &[Rational], potentials: &[Rational]) -> Rat
 /// edge (`None`: not connected).
 fn distances(p: &Problem<'_>, len: &[BigInt]) -> Vec<Option<BigInt>> {
     fn search<L: Length>(p: &Problem<'_>, len: &[L]) -> Vec<Option<L>> {
-        let origins = p.origins(|_| true);
+        let (origins, net) = (p.origins(|_| true), &p.net);
         let found = p.for_origins(&origins, |origin| {
-            let tree = Tree::search(&p.net, origin.source, &origin.sinks, len);
+            let tree = Tree::search(net, origin.source, &origin.sinks, len);
             let lengths = origin.sinks.iter().map(|&t| tree.length(t).cloned());
             lengths.collect::<Vec<_>>()
         });

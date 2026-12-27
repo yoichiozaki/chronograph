@@ -102,6 +102,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
+use crate::cancel;
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 use crate::rdf::Graphs;
@@ -561,8 +562,8 @@ impl Datalog {
                 sides[usize::from(is_new)].push(terms.collect::<Vec<Term>>());
             });
             let [mut gone, mut new] = sides;
-            gone.sort_unstable();
-            new.sort_unstable();
+            cancel::sort(&mut gone);
+            cancel::sort(&mut new);
             let name: Arc<str> = name.as_str().into();
             removed.insert(name.clone(), gone);
             added.insert(name, new);
@@ -696,7 +697,7 @@ impl Datalog {
             );
             true
         });
-        out.sort();
+        cancel::stable_sort_by(&mut out, Ord::cmp);
         Ok(out)
     }
 

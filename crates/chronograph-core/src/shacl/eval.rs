@@ -337,6 +337,7 @@ impl<'c, 'd> Eval<'c, 'd> {
         // Recursive property shapes can lead back to a node, so each is reported once for it.
         let mut seen: HashSet<Pair> = HashSet::from([(s, focus.clone())]);
         while let Some(pair) = self.pending.pop() {
+            crate::cancel::poll();
             if seen.insert(pair.clone()) {
                 self.run(pair.0, &pair.1, &mut out, false);
             }
@@ -404,6 +405,7 @@ impl<'c, 'd> Eval<'c, 'd> {
             return false;
         }
         let values = self.value_nodes(shape, focus);
+        crate::cancel::poll_by(1 + values.len() * shape.constraints.len());
         let start = out.len();
         for constraint in &shape.constraints {
             match constraint {
@@ -648,6 +650,7 @@ impl<'c, 'd> Eval<'c, 'd> {
                 let others = self.data.objects(focus, p, &mut self.work);
                 for v in values {
                     for o in &others {
+                        crate::cancel::poll();
                         if !compare_nodes(v, o).is_some_and(|ord| accept.contains(&ord)) {
                             emit!(Some(v), component);
                         }

@@ -7,6 +7,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyFloat, PyInt};
 
 use super::{Out, ToPy, snapshot_result};
+use crate::cancel::Compute;
 use crate::{IntoPyResult, PySnapshot, arg, check_id, type_name};
 
 /// A time bound: an int (64-bit) or a float.
@@ -45,7 +46,7 @@ fn earliest_arrival_times<'py>(
     let (g, s) = (snapshot.inner.clone(), check_id(source, "source")?);
     let (start, end) = (instant(start, "start")?, opt_instant(end, "end")?);
     let (time, duration) = (time.to_owned(), duration.to_owned());
-    py.detach(move || alg::earliest_arrival_times(&g, &s, &start, end.as_ref(), &time, &duration))
+    py.compute(move || alg::earliest_arrival_times(&g, &s, &start, end.as_ref(), &time, &duration))
         .py()?
         .to_py(py)
 }
@@ -69,7 +70,7 @@ fn earliest_arrival_path<'py>(
     let (s, t) = (check_id(source, "source")?, check_id(target, "target")?);
     let (start, end) = (instant(start, "start")?, opt_instant(end, "end")?);
     let (time, duration) = (time.to_owned(), duration.to_owned());
-    py.detach(move || {
+    py.compute(move || {
         alg::earliest_arrival_path(&g, &s, &t, &start, end.as_ref(), &time, &duration)
     })
     .py()?
@@ -93,7 +94,7 @@ fn latest_departure_times<'py>(
     let (g, t) = (snapshot.inner.clone(), check_id(target, "target")?);
     let (end, start) = (instant(end, "end")?, opt_instant(start, "start")?);
     let (time, duration) = (time.to_owned(), duration.to_owned());
-    py.detach(move || alg::latest_departure_times(&g, &t, &end, start.as_ref(), &time, &duration))
+    py.compute(move || alg::latest_departure_times(&g, &t, &end, start.as_ref(), &time, &duration))
         .py()?
         .to_py(py)
 }
@@ -114,7 +115,7 @@ fn fastest_temporal_durations<'py>(
     let (g, s) = (snapshot.inner.clone(), check_id(source, "source")?);
     let (start, end) = (opt_instant(start, "start")?, opt_instant(end, "end")?);
     let (time, duration) = (time.to_owned(), duration.to_owned());
-    py.detach(move || {
+    py.compute(move || {
         alg::fastest_temporal_durations(&g, &s, start.as_ref(), end.as_ref(), &time, &duration)
     })
     .py()?
@@ -139,7 +140,7 @@ fn shortest_temporal_distances<'py>(
     let (g, s) = (snapshot.inner.clone(), check_id(source, "source")?);
     let (start, end) = (opt_instant(start, "start")?, opt_instant(end, "end")?);
     let (time, duration) = (time.to_owned(), duration.to_owned());
-    py.detach(move || {
+    py.compute(move || {
         alg::shortest_temporal_distances(
             &g,
             &s,
@@ -172,7 +173,7 @@ fn time_window(
     let (start, end) = (instant(start, "start")?, instant(end, "end")?);
     let (time, duration) = (time.to_owned(), duration.to_owned());
     let inner = py
-        .detach(move || alg::time_window(&g, &start, &end, &time, &duration))
+        .compute(move || alg::time_window(&g, &start, &end, &time, &duration))
         .py()?;
     Ok(snapshot_result(inner))
 }

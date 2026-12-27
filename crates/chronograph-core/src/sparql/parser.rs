@@ -12,6 +12,7 @@ use std::collections::{HashMap, HashSet};
 
 use super::Boxed as Result;
 use super::ast::*;
+use crate::cancel;
 use crate::error::{self, Error};
 use crate::rdf::iri::{self, is_pn_chars, is_pn_chars_base, is_pn_chars_u};
 use crate::rdf::{self, xsd};
@@ -306,6 +307,7 @@ impl<'a> Parser<'a> {
 
     /// Reads the next token into `self.tok`.
     fn advance(&mut self) -> Result<()> {
+        cancel::poll();
         self.skip_ws();
         self.start = self.pos;
         self.tok = self.scan()?;

@@ -189,6 +189,7 @@ pub(crate) fn search(
         }
     }
     while let Some((x, q)) = queue.pop_front() {
+        crate::cancel::poll();
         found.steps += 1;
         *work += 1;
         if let Some(roots) = ix.roots.get(&q) {

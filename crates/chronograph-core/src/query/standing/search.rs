@@ -48,6 +48,7 @@ use super::shape::{Instr, NodeStep, Place, RelStep, Stage};
 use super::state::Untouched;
 use super::view::HandleView;
 use crate::attrs::Attrs;
+use crate::cancel;
 use crate::error::Error;
 use crate::graph::Snapshot;
 use crate::order::IdOrder;
@@ -364,6 +365,7 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
 
     #[inline]
     fn tick(&mut self) -> Res<()> {
+        cancel::poll();
         self.work.done += 1;
         if self.work.done > self.work.budget {
             return Err(Stop::Budget);

@@ -223,6 +223,7 @@ class Pickling(unittest.TestCase):
             *(algorithms.LinearProgram([1, 2], [([1, 1], ">=", 3)]), algorithms.LinearProgramBasis("BL", "L")),
             *(repository, *repository.log(s.commit_id), repository.gc(dry_run=True), server),
             *(repository.transaction("main"), cg.RemoteRepository("http://127.0.0.1:1/", token="secret", timeout=5)),
+            *(cg.CancellationToken(), cg.cancellation(timeout=1.5)),
             *(cg.pagerank(s), cg.label_propagation(s), cg.query(s, "MATCH (n) RETURN n"), executed, executed.counters),
             *(conflict.exception.conflicts[0], *([cg.to_arrow(s)] if pa is not None else [])),
             *(ontology.integrate(a, b, [x]), ontology.evaluate([x], [y]), ontology.generate_pair(classes=3), x),
@@ -240,6 +241,7 @@ class Pickling(unittest.TestCase):
         """The classes whose objects nothing can make again."""
         return {type(index) for index in self.indexes()} | {
             *(cg.Graph, cg.DatalogChanges, cg.CommitInfo, cg.GcReport, cg.RepositoryServer, cg.Transaction),
+            *(cg.CancellationToken, cg.cancellation),
             *(algorithms.LinearProgram, algorithms.LinearProgramResult, algorithms.MulticommodityFlowResult),
             shacl.Shapes,
             *(c for c in classes() if c.__module__ == "chronograph._native"),
@@ -269,7 +271,7 @@ class Pickling(unittest.TestCase):
             return copy.deepcopy({"scenario": [obj]})["scenario"][0]
 
         copiers: list[Callable[[Any], Any]] = [copy.copy, copy.deepcopy, contained]
-        handles = {cg.Graph, cg.RepositoryServer, cg.Transaction}
+        handles = {cg.Graph, cg.RepositoryServer, cg.Transaction, cg.CancellationToken, cg.cancellation}
         immutable = {cg.Snapshot, cg.Diff, algorithms.LinearProgramBasis}
         themselves = self.unpicklable() - handles - {algorithms.LinearProgram} | immutable
         for obj in self.objects():

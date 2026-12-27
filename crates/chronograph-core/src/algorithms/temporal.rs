@@ -29,6 +29,7 @@ use std::sync::Arc;
 use super::frozen::{Frozen, NONE};
 use super::{NodeMap, for_each_attributed_edge, to_map};
 use crate::attrs::{Attrs, Value};
+use crate::cancel::{self, Ticker};
 use crate::error::{Error, Result};
 use crate::graph::{Graph, Snapshot};
 use crate::multi::{decode_record, record};
@@ -161,6 +162,7 @@ fn raw_contacts(
         };
         let zero = Value::Int(0);
         for (t, len) in times.into_iter().zip(lens) {
+            g.tick();
             let t_float = number_kind(t, false).ok_or_else(|| {
                 Error::InvalidArgument(format!(
                     "{}: contact times in {time:?} must be finite numbers, got {t}",
@@ -197,8 +199,10 @@ fn raw_contacts(
 
 /// Contacts in time order (ties by tail, head and arrival).
 fn contacts<T: Instant>(raw: &[RawContact]) -> Result<Vec<Contact<T>>> {
+    let ticker = Ticker::new();
     let mut out = Vec::with_capacity(raw.len());
     for r in raw {
+        ticker.tick();
         let (t, len) = (T::of(&r.t), T::of(&r.len));
         out.push(Contact {
             t,
@@ -208,7 +212,7 @@ fn contacts<T: Instant>(raw: &[RawContact]) -> Result<Vec<Contact<T>>> {
             v: r.v,
         });
     }
-    out.sort_by(|a, b| {
+    cancel::stable_sort_by(&mut out, |a: &Contact<T>, b| {
         a.t.partial_cmp(&b.t)
             .expect("times are finite")
             .then((a.u, a.v).cmp(&(b.u, b.v)))
@@ -273,6 +277,8 @@ fn settle<T: Instant>(
     key: impl Fn(&Contact<T>) -> usize,
     mut relax: impl FnMut(usize) -> Result<Option<usize>>,
 ) -> Result<()> {
+    let ticker = Ticker::new();
+    ticker.tick_by(1 + group.len() / 8);
     if !group.iter().any(|c| c.arrive == c.t) {
         for k in 0..group.len() {
             relax(k)?;
@@ -281,7 +287,7 @@ fn settle<T: Instant>(
     }
     let mut by_key: Vec<(usize, usize)> =
         group.iter().enumerate().map(|(k, c)| (key(c), k)).collect();
-    by_key.sort_unstable();
+    cancel::sort(&mut by_key);
     let mut queued = vec![1usize; group.len()];
     let mut heap: BinaryHeap<Reverse<(usize, usize)>> = BinaryHeap::new();
     // Queues the contacts of `node` for the pass that would next reach them from `at`; the
@@ -302,6 +308,7 @@ fn settle<T: Instant>(
         }
     }
     while let Some(Reverse((pass, k))) = heap.pop() {
+        ticker.tick();
         if let Some(node) = relax(k)? {
             schedule(node, pass, k, &mut heap);
         }
@@ -583,6 +590,7 @@ pub fn earliest_arrival_path(
             let mut steps = Vec::new();
             let mut v = y;
             while v != x {
+                g.tick();
                 let contact = c[last[v] as usize];
                 steps.push((g.id(contact.u), g.id(contact.v), contact.t.value()));
                 v = contact.u;
@@ -726,6 +734,7 @@ pub fn time_window(
     time: &str,
     duration: &str,
 ) -> Result<Snapshot> {
+    let ticker = Ticker::new();
     bound_kind(Some(start), "start")?;
     bound_kind(Some(end), "end")?;
     // Validates every contact like the path functions do.
@@ -770,9 +779,11 @@ pub fn time_window(
     let mut edges = Vec::new();
     let mut attrs = Vec::new();
     for (u, v, weight, all) in snapshot.edges_with_attrs() {
+        ticker.tick();
         if snapshot.is_multigraph() {
             let mut least = None::<u64>;
             for (key, value) in all.iter() {
+                ticker.tick();
                 let Some((weight, all)) = decode_record(value) else {
                     continue;
                 };
@@ -793,9 +804,9 @@ pub fn time_window(
     }
     let nodes = snapshot.nodes_with_attrs();
     let mut out = if snapshot.is_multigraph() {
-        Graph::new_multi(snapshot.is_directed())
+        Graph::new_multi(snapshot.is_directed()).draft()
     } else {
-        Graph::new(snapshot.is_directed())
+        Graph::new(snapshot.is_directed()).draft()
     };
     out.unlocked(|g| {
         g.add_nodes(nodes.iter().map(|(id, _)| id))?;

@@ -34,6 +34,7 @@ use super::search::{Res, Stop};
 use super::shape::{Agg, argument};
 use super::view::HandleView;
 use crate::attrs::Value;
+use crate::cancel::{self, Large, Ticker, poll};
 use crate::pmap::PMap;
 use crate::symbols::NamesView;
 
@@ -354,13 +355,15 @@ pub(crate) fn rows(a: &[V], b: &[V]) -> Ordering {
 /// The multiset difference from `old` to `new`: the rows of `new` that `old` lacks and the rows
 /// of `old` that `new` lacks, each list in the order of [`rows`].
 pub(crate) fn difference(old: &[Values], new: &[Values]) -> (Vec<Values>, Vec<Values>) {
+    let ticker = Ticker::new();
     let mut a: Vec<&Values> = old.iter().collect();
     let mut b: Vec<&Values> = new.iter().collect();
-    a.sort_by(|x, y| rows(x, y));
-    b.sort_by(|x, y| rows(x, y));
+    cancel::stable_sort_by(&mut a, |x, y| rows(x, y));
+    cancel::stable_sort_by(&mut b, |x, y| rows(x, y));
     let (mut added, mut removed) = (Vec::new(), Vec::new());
     let (mut i, mut j) = (0, 0);
     while i < a.len() || j < b.len() {
+        ticker.tick();
         let o = match (a.get(i), b.get(j)) {
             (Some(x), Some(y)) => rows(x, y),
             (Some(_), None) => Ordering::Less,
@@ -386,6 +389,7 @@ pub(crate) fn difference(old: &[Values], new: &[Values]) -> (Vec<Values>, Vec<Va
 
 /// A value as a query returns it: nodes as IDs, edges as `[u, v]` lists.
 pub(crate) fn output(v: &V, names: &NamesView) -> Value {
+    poll();
     match v {
         V::Null => Value::Null,
         V::Bool(b) => Value::Bool(*b),
@@ -428,19 +432,23 @@ impl Body {
         cx: &Cx<'_, HandleView<'_>>,
         found: Vec<(MatchKey, Row)>,
     ) -> Res<Body> {
+        let ticker = Ticker::new();
         if !ctx.grouped {
-            let mut entries = Vec::with_capacity(found.len());
-            for (key, row) in found {
+            let mut entries = Large::new(Vec::with_capacity(found.len()));
+            for (key, row) in Large::new(found.into_iter()).by_ref() {
+                ticker.tick();
                 entries.push(ctx.plain(cx, key, &row)?);
             }
-            entries.sort_by(|a, b| ctx.order.rows(&a.0, &b.0));
+            cancel::stable_sort_by(&mut entries, |a, b| ctx.order.rows(&a.0, &b.0));
             return Ok(Body {
-                out: PMap::from_sorted(entries),
+                out: PMap::from_sorted(entries.into_inner()),
                 groups: None,
             });
         }
-        let mut groups: BTreeMap<Key, (Values, Vec<(MatchKey, Row)>)> = BTreeMap::new();
-        for (key, row) in found {
+        type Groups = BTreeMap<Key, (Values, Vec<(MatchKey, Row)>)>;
+        let mut groups: Large<Groups> = Large::new(BTreeMap::new());
+        for (key, row) in Large::new(found.into_iter()).by_ref() {
+            ticker.tick();
             let values = ctx.group_key(cx, &row)?;
             groups
                 .entry(Key(values.to_vec()))
@@ -453,10 +461,11 @@ impl Body {
         }
         let mut out = Vec::with_capacity(groups.len());
         let mut all = Vec::with_capacity(groups.len());
-        for (_, (values, mut members)) in groups {
-            members.sort_by(|a, b| ctx.order.matches(&a.0, &b.0));
+        for (_, (values, mut members)) in groups.into_inner() {
+            cancel::stable_sort_by(&mut members, |a, b| ctx.order.matches(&a.0, &b.0));
             let mut counts = vec![Count::default(); ctx.aggs.len()];
             for (_, row) in &members {
+                ticker.tick();
                 ctx.count(&mut counts, &ctx.arguments(cx, row), 1);
             }
             let mut group = Group {
@@ -471,7 +480,7 @@ impl Body {
             out.push((at, row));
             all.push((values, Arc::new(group)));
         }
-        out.sort_by(|a, b| ctx.order.rows(&a.0, &b.0));
+        cancel::stable_sort_by(&mut out, |a, b| ctx.order.rows(&a.0, &b.0));
         Ok(Body {
             out: PMap::from_sorted(out),
             groups: Some(PMap::from_sorted(all)),
@@ -488,11 +497,13 @@ impl Body {
         lost: Vec<(MatchKey, Row)>,
         gained: Vec<(MatchKey, Row)>,
     ) -> Res<(Body, Moves)> {
+        let ticker = Ticker::new();
         let mut body = self.clone();
         let mut moves = Moves::default();
         let out_cmp = |a: &OutKey, b: &OutKey| ctx.order.rows(a, b);
         let Some(groups) = body.groups.as_mut() else {
             for (key, row) in lost {
+                ticker.tick();
                 let at = ctx.plain_key(old, key, &row)?;
                 let entry = body
                     .out
@@ -501,6 +512,7 @@ impl Body {
                 moves.removed.push(entry);
             }
             for (key, row) in gained {
+                ticker.tick();
                 let (at, values) = ctx.plain(new, key, &row)?;
                 body.out
                     .insert(at.clone(), values.clone(), &out_cmp, &mut moves.copies);
@@ -516,6 +528,7 @@ impl Body {
         );
         let mut touched: BTreeMap<Key, Touched> = BTreeMap::new();
         for (key, row) in lost {
+            ticker.tick();
             let values = ctx.group_key(old, &row)?;
             let args = ctx.arguments(old, &row);
             touched
@@ -525,6 +538,7 @@ impl Body {
                 .push((key, args));
         }
         for (key, row) in gained {
+            ticker.tick();
             let values = ctx.group_key(new, &row)?;
             touched
                 .entry(Key(values.to_vec()))
@@ -548,6 +562,7 @@ impl Body {
                 },
             };
             for (key, args) in removed {
+                ticker.tick();
                 group
                     .members
                     .remove(&key, &match_cmp, &mut moves.copies)
@@ -555,6 +570,7 @@ impl Body {
                 ctx.count(&mut group.counts, &args, -1);
             }
             for (key, row) in added {
+                ticker.tick();
                 ctx.count(&mut group.counts, &ctx.arguments(new, &row), 1);
                 group
                     .members
@@ -570,6 +586,7 @@ impl Body {
             updated.push((values, group));
         }
         for (values, mut group) in updated {
+            ticker.tick();
             if group.members.len() == 0 && !ctx.global {
                 groups
                     .remove(&values, &group_cmp, &mut moves.copies)
@@ -655,8 +672,10 @@ impl<'b> Page<'b> {
 
     /// The rows that the query goes on with.
     pub(crate) fn entries(&self) -> Res<Vec<Entry>> {
+        let ticker = Ticker::new();
         let mut out = Vec::new();
         for (at, values) in self.rows() {
+            ticker.tick();
             if self.passes(values)? {
                 out.push((Arc::new(at.clone()), values.clone()));
             }
@@ -753,7 +772,9 @@ impl Delta {
     /// Drops the rows that are the same on both sides, unless one has a value that is not `clean`:
     /// what follows would come to the same result for them.
     fn cancel(&mut self, clean: &impl Fn(&V) -> bool) {
+        let ticker = Ticker::new();
         let same = |a: &Entry, b: &Entry| {
+            ticker.tick();
             same_place(&a.0, &b.0) && rows(&a.1, &b.1).is_eq() && a.1.iter().all(clean)
         };
         let gained: HashMap<&MatchKey, &Entry> = self.gained.iter().map(|e| (&e.0.at, e)).collect();
@@ -800,11 +821,13 @@ fn anchor_order(order: &Order, a: &Anchor, b: &Anchor) -> Ordering {
 
 /// The anchors of the rows `entries`, whose order is `order`, at `columns`.
 pub(crate) fn anchors(columns: &[usize], entries: &[Entry], order: &Order) -> Anchors {
+    let ticker = Ticker::new();
     let mut all: Vec<(Anchor, Values)> = Vec::new();
     for entry in entries {
+        ticker.tick();
         all.extend(anchors_of(columns, entry).map(|a| (a, entry.1.clone())));
     }
-    all.sort_by(|a, b| anchor_order(order, &a.0, &b.0));
+    cancel::stable_sort_by(&mut all, |a, b| anchor_order(order, &a.0, &b.0));
     PMap::from_sorted(all)
 }
 
@@ -816,13 +839,16 @@ pub(crate) fn move_anchors(
     order: &Order,
     copies: &mut u64,
 ) -> Res<()> {
+    let ticker = Ticker::new();
     let cmp = |a: &Anchor, b: &Anchor| anchor_order(order, a, b);
     for entry in &delta.lost {
+        ticker.tick();
         for a in anchors_of(columns, entry) {
             anchors.remove(&a, &cmp, copies).ok_or_else(inconsistent)?;
         }
     }
     for entry in &delta.gained {
+        ticker.tick();
         for a in anchors_of(columns, entry) {
             anchors.insert(a, entry.1.clone(), &cmp, copies);
         }
@@ -854,9 +880,11 @@ impl<'i> Untouched<'i> {
         columns: &[Option<u32>],
         visit: &mut dyn FnMut(Arc<OutKey>, Values) -> Res<()>,
     ) -> Res<()> {
+        let ticker = Ticker::new();
         let mut given = columns.iter().enumerate();
         let Some(place) = given.find_map(|(c, node)| node.map(|node| (c, node))) else {
             for (at, values) in self.page.rows() {
+                ticker.tick();
                 if !self.gained.contains(&at.at) && self.page.passes(values)? {
                     visit(Arc::new(at.clone()), values.clone())?;
                 }
@@ -869,6 +897,7 @@ impl<'i> Untouched<'i> {
             if of(a) != place {
                 break;
             }
+            ticker.tick();
             let mut fits = columns.iter().zip(values.iter());
             let fits =
                 fits.all(|(node, v)| node.is_none_or(|n| matches!(v, V::Node(x) if *x == n)));

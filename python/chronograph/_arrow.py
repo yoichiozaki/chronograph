@@ -15,13 +15,13 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 from chronograph import _interop
 from chronograph._errors import InvalidValueError
 from chronograph._native import (
-    Graph,
     Snapshot,
     _arrow_add_edges,
     _arrow_add_nodes,
     _arrow_arguments,
     _arrow_tables,
     _ArrowColumn,
+    _draft,
 )
 from chronograph._types import ArrowStream
 
@@ -433,7 +433,7 @@ def from_arrow(
     text, text_or_none = _interop._text, _interop._text_or_none
     source, target, id = text("source", source), text("target", target), text("id", id)
     weight, key = text_or_none("weight", weight), text_or_none("key", key)
-    graph = Graph(directed=directed, multigraph=multigraph)
+    graph = _draft(directed, multigraph)
     message = _interop._message(message)
     default_weight, timestamp = _arrow_arguments(default_weight, timestamp)
     if not multigraph and key not in (None, "key"):

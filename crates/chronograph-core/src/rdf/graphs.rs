@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use super::mapping::{graph_name, split_key};
 use crate::attrs::Attrs;
+use crate::cancel::poll;
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 use crate::symbols::Handle;
@@ -145,6 +146,7 @@ impl<'a> Held<'a> {
         }
         let mut removed: HashMap<(Handle, Handle), BTreeSet<Arc<str>>> = HashMap::new();
         for c in meta.delta.edge_attrs() {
+            poll();
             let Some(p) = self.graphs.predicate_of(&c.key) else {
                 continue;
             };
@@ -156,6 +158,7 @@ impl<'a> Held<'a> {
             }
         }
         for (&ends, predicates) in &mut removed {
+            poll();
             predicates.retain(|p| self.has(ends, p));
         }
         self.kept = removed;

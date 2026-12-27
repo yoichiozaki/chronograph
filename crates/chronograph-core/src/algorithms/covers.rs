@@ -52,6 +52,7 @@ pub fn maximal_independent_set(
         for &u in g.out(v) {
             blocked[u as usize] = true;
         }
+        g.tick_by(available.len() / 64);
         available.retain(|&u| !blocked[u]);
     }
     Ok(to_ids(&g, (0..n).filter(|&v| chosen[v])))
@@ -71,6 +72,7 @@ pub fn maximum_independent_set(snapshot: &Snapshot) -> Result<Vec<Arc<str>>> {
     }
     let mut comp: Vec<Vec<usize>> = vec![Vec::new(); allowed.len()];
     for (i, &v) in allowed.iter().enumerate() {
+        g.tick_by(1 + n / 16);
         let mut adjacent = vec![false; n];
         for &u in &adj[v] {
             adjacent[u] = true;

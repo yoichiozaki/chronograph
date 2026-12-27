@@ -14,6 +14,7 @@ use super::value::{
 use super::view::GraphView;
 use crate::algorithms::portable;
 use crate::attrs::Value;
+use crate::cancel::{Ticker, poll_by};
 use crate::error::Result;
 use std::cmp::Ordering;
 
@@ -285,7 +286,9 @@ impl<'a, G: GraphView> Cx<'a, G> {
 
     #[inline(never)]
     fn var(&self, name: &str, scope: &Scope<'_>) -> Result<V> {
-        scope.value(name).cloned()
+        let value = scope.value(name)?;
+        poll_by(value.polls());
+        Ok(value.clone())
     }
 
     #[inline(never)]
@@ -558,6 +561,7 @@ impl<'a, G: GraphView> Cx<'a, G> {
     /// A list comprehension (`e` is one).
     #[inline(never)]
     fn comprehension(&self, e: &Expr, scope: &Scope<'_>, group: Group<'_>) -> Result<V> {
+        let ticker = Ticker::new();
         let Expr::ListComp {
             var,
             list,
@@ -572,6 +576,7 @@ impl<'a, G: GraphView> Cx<'a, G> {
         };
         let mut out = Vec::with_capacity(items.len());
         for item in items {
+            ticker.tick();
             let local = Local {
                 name: var,
                 value: item,
@@ -597,6 +602,7 @@ impl<'a, G: GraphView> Cx<'a, G> {
     /// A quantifier (`e` is one).
     #[inline(never)]
     fn quantified(&self, e: &Expr, scope: &Scope<'_>, group: Group<'_>) -> Result<V> {
+        let ticker = Ticker::new();
         let Expr::Quantified {
             kind,
             var,
@@ -611,6 +617,7 @@ impl<'a, G: GraphView> Cx<'a, G> {
         };
         let (mut trues, mut falses, mut unknown) = (0usize, 0usize, false);
         for item in items {
+            ticker.tick();
             let local = Local {
                 name: var,
                 value: item,
@@ -708,11 +715,12 @@ impl<'a, G: GraphView> Cx<'a, G> {
             if count > 10_000_000 {
                 return Err(err("range() would produce more than 10,000,000 values"));
             }
-            return Ok(V::List(
-                (0..count)
-                    .map(|k| V::Int((start as i128 + k * step as i128) as i64))
-                    .collect(),
-            ));
+            let ticker = Ticker::new();
+            let value = |k| {
+                ticker.tick();
+                V::Int((start as i128 + k * step as i128) as i64)
+            };
+            return Ok(V::List((0..count).map(value).collect()));
         }
         arity(1)?;
         let x = &args[0];
@@ -922,6 +930,7 @@ impl<'a, G: GraphView> Cx<'a, G> {
         else {
             unreachable!("called for calls")
         };
+        let ticker = Ticker::new();
         let Some(Members { rows, known }) = group else {
             return Err(misplaced_aggregate(name));
         };
@@ -942,6 +951,7 @@ impl<'a, G: GraphView> Cx<'a, G> {
         }
         let mut values = Vec::with_capacity(rows.len());
         for row in *rows {
+            ticker.tick();
             // The rows before the projection, without its columns: one of the same name does not
             // hide a variable here, as it does in the rest of an ORDER BY.
             let inner = Scope {
@@ -960,9 +970,13 @@ impl<'a, G: GraphView> Cx<'a, G> {
     /// The aggregate `name` of `values`, none of which is null.
     #[inline(never)]
     fn aggregated(&self, name: &str, distinct: bool, mut values: Vec<V>) -> Result<V> {
+        let ticker = Ticker::new();
         if distinct {
             let mut seen = BTreeSet::new();
-            values.retain(|v| seen.insert(Key(vec![v.clone()])));
+            values.retain(|v| {
+                ticker.tick();
+                seen.insert(Key(vec![v.clone()]))
+            });
         }
         Ok(match name {
             "count" => V::Int(values.len() as i64),

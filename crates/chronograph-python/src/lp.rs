@@ -17,10 +17,9 @@ use pyo3::IntoPyObjectExt;
 use pyo3::exceptions::{PyRuntimeError, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::sync::{MutexExt, PyOnceLock};
-use pyo3::types::{
-    PyBool, PyBytes, PyDict, PyFloat, PyInt, PyIterator, PyList, PyMapping, PyString, PyTuple,
-};
+use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyMapping, PyString, PyTuple};
 
+use crate::cancel::{Compute, Objects, items};
 use crate::{
     IntoPyResult, PySnapshot, arg, cannot_pickle, check_id, exc, py_bool, quoted, type_name,
 };
@@ -140,9 +139,13 @@ impl<'py> Fractions<'py> {
     }
 
     fn tuple(&self, values: &[Rational]) -> PyResult<Py<PyTuple>> {
+        let objects = Objects::default();
         let items = values
             .iter()
-            .map(|v| self.one(v))
+            .map(|v| {
+                objects.next(self.py)?;
+                self.one(v)
+            })
             .collect::<PyResult<Vec<_>>>()?;
         Ok(PyTuple::new(self.py, items)?.unbind())
     }
@@ -151,8 +154,9 @@ impl<'py> Fractions<'py> {
         &self,
         edges: &[(std::sync::Arc<str>, std::sync::Arc<str>, Rational)],
     ) -> PyResult<Bound<'py, PyDict>> {
-        let d = PyDict::new(self.py);
+        let (d, objects) = (PyDict::new(self.py), Objects::default());
         for (u, v, x) in edges {
+            objects.next(self.py)?;
             d.set_item((&**u, &**v), self.one(x)?)?;
         }
         Ok(d)
@@ -181,13 +185,16 @@ fn shown(py: Python<'_>, value: Option<&Py<PyAny>>) -> PyResult<String> {
 
 /// The iterator of an iterable argument. Convert each item before asking for the next one: a
 /// generator may yield one list or dict again and again, with other contents.
-fn iterate<'py>(obj: &Bound<'py, PyAny>, what: &str) -> PyResult<Bound<'py, PyIterator>> {
+fn iterate<'py>(
+    obj: &Bound<'py, PyAny>,
+    what: &str,
+) -> PyResult<impl Iterator<Item = PyResult<Bound<'py, PyAny>>> + use<'py>> {
     if obj.is_instance_of::<PyString>() {
         return Err(PyTypeError::new_err(format!(
             "{what} must be an iterable, not a str"
         )));
     }
-    obj.try_iter()
+    items(obj)
 }
 
 fn read_relation(obj: &Bound<'_, PyAny>, row: usize) -> PyResult<Relation> {
@@ -448,7 +455,8 @@ fn read_coefficients(
 ) -> PyResult<Vec<(usize, Rational)>> {
     let mut entries: Vec<(usize, Rational)> = Vec::new();
     if let Ok(map) = coefs.cast::<PyMapping>() {
-        for item in map.items()?.iter() {
+        for item in items(map.items()?.as_any())? {
+            let item = item?;
             let (key, value) = (item.get_item(0)?, item.get_item(1)?);
             if key.is_instance_of::<PyBool>() || !key.is_instance_of::<PyInt>() {
                 return Err(PyTypeError::new_err(format!(
@@ -557,7 +565,7 @@ fn solve(
     let options = LpOptions::new().with_float_guidance(float_guidance);
     let basis = basis.map(|b| b.inner.clone());
     let solution = py
-        .detach(move || match basis {
+        .compute(move || match basis {
             Some(basis) => lp.solve_from(&basis, options),
             None => lp.solve_with(options),
         })
@@ -1018,7 +1026,7 @@ pub(crate) fn multicommodity_flow(
     }
     let snap = snapshot.inner.clone();
     let result = py
-        .detach(move || solve_flow(&snap, &list, objective))
+        .compute(move || solve_flow(&snap, &list, objective))
         .py()?;
     flow_result(py, &result)
 }

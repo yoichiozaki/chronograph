@@ -82,10 +82,12 @@ use std::net::{
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use crate::cancel;
 use crate::error::{Error, Result};
 use crate::repo::{
     BATCH_BYTES, CommitId, Links, MAX_BATCH, MERGE_FORMAT, Remote, Repository, check_ref_name,
@@ -134,6 +136,8 @@ const FORMAT_HEADER: &str = "Chronograph-Object-Format";
 /// Attempts of a request that the server turned away as busy, or whose connection broke before
 /// the response was complete, with doubling pauses from 50 ms.
 const RETRY_ATTEMPTS: u32 = 5;
+/// How long a thread that a token may stop waits for something without a look at it.
+const PAUSE: Duration = Duration::from_millis(20);
 
 fn io_err(target: &str, e: io::Error) -> Error {
     Error::Io {
@@ -201,6 +205,10 @@ fn same_secret(a: &[u8; 32], b: &[u8; 32]) -> bool {
 /// let a peer that moves one byte at a time keep its partner busy without end. So a waiting time
 /// is granted for all of them together, and every [`MIN_RATE`] bytes moved earn a second of it
 /// back: moving `n` bytes takes at most the waiting time and `n / MIN_RATE` seconds.
+///
+/// On a thread that a token may stop ([`crate::cancel`]), it asks the socket again and again
+/// instead of blocking: a timeout in the middle of a wait could leave a Windows socket in an
+/// undefined state.
 struct Paced<'a> {
     stream: &'a TcpStream,
     /// The waiting time granted, which what is left never exceeds.
@@ -242,6 +250,29 @@ impl<'a> Paced<'a> {
         }
     }
 
+    /// Calls `f`, which reads from the socket or writes to it, until the socket is ready for that.
+    fn when_ready(&self, mut f: impl FnMut() -> io::Result<usize>) -> io::Result<usize> {
+        self.stream.set_nonblocking(true)?;
+        let begin = Instant::now();
+        let outcome = loop {
+            match f() {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                done => break done,
+            }
+            let left = match self.left() {
+                Ok(left) => left,
+                Err(e) => break Err(e),
+            };
+            cancel::check();
+            // A tenth of the wait at most is due to these pauses.
+            let pause = (begin.elapsed() / 10).max(Duration::from_micros(50));
+            thread::sleep(pause.min(PAUSE).min(left));
+        };
+        self.stream.set_nonblocking(false)?;
+        outcome
+    }
+
     fn moved(&mut self, bytes: usize) {
         if self.earns {
             let earned = Duration::from_secs(bytes as u64) / MIN_RATE;
@@ -271,7 +302,8 @@ fn in_time(result: io::Result<usize>) -> io::Result<usize> {
 }
 
 /// macOS refuses options (`EINVAL`) for a connection that the other side has reset. The read or write
-/// that they are for would have said so.
+/// that they are for would have said so. (`set_nonblocking` sets no such option and works in every
+/// state.)
 fn unless_reset(option: io::Result<()>) -> io::Result<()> {
     option.map_err(|e| match e.kind() {
         io::ErrorKind::InvalidInput => io::ErrorKind::ConnectionReset.into(),
@@ -281,9 +313,14 @@ fn unless_reset(option: io::Result<()>) -> io::Result<()> {
 
 impl Read for Paced<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        unless_reset(self.stream.set_read_timeout(Some(self.left()?)))?;
+        let left = self.left()?;
         let mut stream = self.stream;
-        let bytes = in_time(stream.read(buf))?;
+        let bytes = if cancel::watched() {
+            self.when_ready(|| stream.read(buf))?
+        } else {
+            unless_reset(stream.set_read_timeout(Some(left)))?;
+            in_time(stream.read(buf))?
+        };
         self.moved(bytes);
         Ok(bytes)
     }
@@ -292,11 +329,16 @@ impl Read for Paced<'_> {
 impl Write for Paced<'_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let left = self.left()?;
-        unless_reset(self.stream.set_write_timeout(Some(left)))?;
         // Not more at once than the slowest peer allowed takes in the time left.
         let most = left.as_secs().clamp(1, 64) as usize * MIN_RATE as usize;
+        let buf = &buf[..buf.len().min(most)];
         let mut stream = self.stream;
-        let bytes = in_time(stream.write(&buf[..buf.len().min(most)]))?;
+        let bytes = if cancel::watched() {
+            self.when_ready(|| stream.write(buf))?
+        } else {
+            unless_reset(stream.set_write_timeout(Some(left)))?;
+            in_time(stream.write(buf))?
+        };
         self.moved(bytes);
         Ok(bytes)
     }
@@ -456,6 +498,7 @@ fn readable_within(stream: &TcpStream, wait: Duration) -> io::Result<bool> {
                 if start.elapsed() >= wait {
                     break Ok(false);
                 }
+                cancel::check();
                 thread::sleep(Duration::from_millis(2));
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
@@ -584,22 +627,30 @@ impl RemoteRepository {
     }
 
     fn connect(&self) -> Result<TcpStream> {
-        let url = self.url();
-        let addrs = (self.host.as_str(), self.port)
-            .to_socket_addrs()
-            .map_err(|e| io_err(&url, e))?;
-        let mut last = io::Error::new(io::ErrorKind::NotFound, "the host has no address");
-        for addr in addrs {
-            match TcpStream::connect_timeout(&addr, self.timeout) {
-                Ok(stream) => {
-                    // (Without it, requests only take longer.)
-                    let _ = stream.set_nodelay(true);
-                    return Ok(stream);
+        let (host, port, timeout) = (self.host.clone(), self.port, self.timeout);
+        let attempt = move || connect(&host, port, timeout);
+        let stream = if cancel::watched() {
+            // Nothing can interrupt an attempt. So another thread makes it, which is left to itself
+            // if this one has to stop, and ends with the attempt.
+            let (sender, receiver) = mpsc::channel();
+            let spawned = thread::Builder::new()
+                .name("chronograph-connect".into())
+                .spawn(move || sender.send(attempt()));
+            spawned.and_then(|_| {
+                loop {
+                    match receiver.recv_timeout(PAUSE) {
+                        Ok(stream) => break stream,
+                        Err(RecvTimeoutError::Timeout) => cancel::check(),
+                        Err(RecvTimeoutError::Disconnected) => {
+                            break Err(io::Error::other("the attempt to connect panicked"));
+                        }
+                    }
                 }
-                Err(e) => last = e,
-            }
-        }
-        Err(io_err(&url, last))
+            })
+        } else {
+            attempt()
+        };
+        stream.map_err(|e| io_err(&self.url(), e))
     }
 
     /// Sends one request and returns the status and body (of at most `limit` bytes if the request
@@ -617,7 +668,7 @@ impl RemoteRepository {
                 Err(Failure::Broken(_)) if !last => {}
                 Err(Failure::Broken(e) | Failure::Final(e)) => return Err(e),
             }
-            thread::sleep(pause);
+            cancel::sleep(pause);
             pause *= 2;
             attempt += 1;
         }
@@ -880,6 +931,22 @@ impl RemoteRepository {
         text.and_then(parse)
             .ok_or_else(|| self.unexpected("malformed history listing"))
     }
+}
+
+/// A connection to the first address of `host` that accepts one, each within `timeout`.
+fn connect(host: &str, port: u16, timeout: Duration) -> io::Result<TcpStream> {
+    let mut last = io::Error::new(io::ErrorKind::NotFound, "the host has no address");
+    for addr in (host, port).to_socket_addrs()? {
+        match TcpStream::connect_timeout(&addr, timeout) {
+            Ok(stream) => {
+                // (Without it, requests only take longer.)
+                let _ = stream.set_nodelay(true);
+                return Ok(stream);
+            }
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
 }
 
 fn parse_id(text: &[u8], source: &str) -> Result<CommitId> {
@@ -1346,7 +1413,8 @@ impl RepositoryServer {
     /// executed yet (nothing was done for them, and clients retry; idle connections are closed
     /// where the platform allows, and are not waited for), and waits up to `timeout` for the
     /// requests being executed to complete, their replies, ref updates and the release of their
-    /// lock files included. Returns whether they all completed in time.
+    /// lock files included. Returns whether they all completed in time. If the wait is cancelled
+    /// ([`crate::cancel`]), the server is stopped all the same.
     pub fn drain(mut self, timeout: Duration) -> bool {
         self.shutdown();
         let deadline = Instant::now().checked_add(timeout);
@@ -1360,24 +1428,16 @@ impl RepositoryServer {
             }
         }
         while c.open.values().any(|&(_, executing)| executing) {
-            c = match deadline {
-                Some(deadline) => {
-                    let left = deadline.saturating_duration_since(Instant::now());
-                    if left.is_zero() {
-                        return false;
-                    }
-                    self.shared
-                        .ended
-                        .wait_timeout(c, left)
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .0
-                }
-                None => self
-                    .shared
-                    .ended
-                    .wait(c)
-                    .unwrap_or_else(PoisonError::into_inner),
-            };
+            let left = deadline.map_or(PAUSE, |deadline| {
+                deadline.saturating_duration_since(Instant::now())
+            });
+            if left.is_zero() {
+                return false;
+            }
+            // (The lock is released meanwhile, and for the look at the tokens.)
+            drop(self.shared.ended.wait_timeout(c, left.min(PAUSE)));
+            cancel::check();
+            c = self.shared.connections();
         }
         true
     }
@@ -1936,6 +1996,7 @@ fn execute(action: Action, body: &[u8], repo: &Repository) -> Result<Reply> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cancel::CancelToken;
 
     #[test]
     fn a_reset_that_an_option_reports_is_worth_another_attempt() {
@@ -2067,6 +2128,61 @@ mod tests {
         assert!(begun.elapsed() < Duration::from_secs(20));
         drop(deaf);
         server.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// On a thread that a token may stop, the client waits in another way (see [`Paced`]).
+    #[test]
+    fn a_cancelled_client_does_not_wait_for_its_server() {
+        let dir = std::env::temp_dir().join(format!("chronograph-soon-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // The results are those that it has otherwise, also where all buffers are full.
+        let mut g = crate::Graph::directed();
+        g.add_node(&"x".repeat(8 << 20)).unwrap();
+        let big = g.commit("big");
+        let local = Repository::init(dir.join("local")).unwrap();
+        local.publish("main", &big, None).unwrap();
+        let origin = Repository::init(dir.join("origin")).unwrap();
+        let server = RepositoryServer::start(origin, "127.0.0.1:0", None).unwrap();
+        let remote = RemoteRepository::new(&server.url()).unwrap();
+        let copy = cancel::run(&CancelToken::new(), || {
+            local.push(&remote, "main")?;
+            let missing = remote.remote_ref("other")?;
+            assert_eq!(missing, None);
+            Repository::clone_from(&remote, dir.join("copy"))?.checkout("main")
+        });
+        assert_eq!(copy.unwrap().unwrap().to_bytes(), big.to_bytes());
+
+        let soon = |f: &mut dyn FnMut()| {
+            let (begun, token) = (Instant::now(), Duration::from_millis(50));
+            let stopped = cancel::run(&CancelToken::with_timeout(token), f);
+            assert_eq!(stopped, Err(Error::Cancelled { timed_out: true }));
+            assert!(begun.elapsed() < Duration::from_secs(5));
+        };
+        // A server that is busy with a request while it is asked to end.
+        let busy = (None, true);
+        server.shared.connections().open.insert(u64::MAX, busy);
+        let (address, mut server) = (server.local_addr(), Some(server));
+        soon(&mut || assert!(server.take().unwrap().drain(Duration::MAX)));
+        assert!(TcpListener::bind(address).is_ok());
+        // One that takes the connection and nothing else.
+        let deaf = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", deaf.local_addr().unwrap());
+        let remote = RemoteRepository::new(&url).unwrap();
+        soon(&mut || drop(remote.remote_refs()));
+        for size in [EXPECT_THRESHOLD - 100, EXPECT_THRESHOLD] {
+            let upload = [(CommitId::from_digest([0; 32]), vec![0; size])];
+            soon(&mut || drop(remote.remote_write(&upload)));
+        }
+        // One that stops in the middle of its answer.
+        let talking = thread::spawn(move || {
+            let mut clients = std::iter::repeat_with(|| deaf.accept().unwrap());
+            let (mut client, _) = clients.nth(3).unwrap(); // (The others are gone.)
+            let _ = client.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nabc");
+            let _ = io::copy(&mut client, &mut io::sink());
+        });
+        soon(&mut || drop(remote.remote_refs()));
+        talking.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

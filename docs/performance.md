@@ -3550,6 +3550,38 @@ indicative. The raw output is under the ignored `build/bench/`.
   0.47 of 1.6 s, half of it in rdflib's own iteration.
 - `to_rdflib` spends most of its time in rdflib, which stores one triple after the other.
 
+## Cancellation (0.5)
+
+`scripts/bench_cancellation.py` calls every function of `chronograph.algorithms`, and functions of the
+other engines, under [`cancellation(timeout=...)`](python-api.md#stopping-long-calls) and measures how
+long after the end of that time the exception comes. The graphs are random ones (undirected, directed
+and acyclic, with four edges per node), a path, a tree, a grid, a complete bipartite graph, a dense
+graph and a tournament, from 100,000 nodes down to 1,000 until a function is done in time. (Functions
+whose memory grows with the square of the nodes start at 1,000.) A second run lets the functions work
+for 3 seconds on random graphs of 200,000 nodes. Windows 11, Intel Core i7-12700K, CPython 3.13,
+2026-12-27; other builds ran at the same time. The raw output is under the ignored `build/bench/`.
+
+| Milliseconds after the time was up | Timeouts of 50 and 200 ms | Timeout of 3 s |
+|---|---:|---:|
+| calls that were stopped (functions) | 2,758 (215) | 79 (58) |
+| median | 0.7 | 7.0 |
+| 95 % | 15.4 | 215 |
+| 99 % | 36.8 | 527 |
+| latest | 121 | 851 |
+
+- With Ctrl+C, up to 50 ms come on top: that often a call in the main thread looks for signals.
+- After 3 seconds, the latest calls were those of `ontology.reasoner` (851 ms), `datalog` (436 ms) and
+  one that was reading millions of arguments (331 ms). Between the looks there is no such gap; what
+  takes time is to release what was made or converted until then, and it depends on what else the
+  machine does: nine more calls each, stopped after 0.25 to 5 seconds, were 6 to 230 ms, 3 to 53 ms and
+  22 to 425 ms late.
+- What the polls cost was measured with the wheel of the commit before and that of this change in turns:
+  the 22 functions of `scripts/bench_library.py` without NetworkX, on the performance cores, 12 rounds
+  of 9 repetitions with one thread and 9 rounds with all. By the geometric mean, a function takes 2.0 %
+  longer with one thread and 2.2 % with all threads. (The wheel of the commit before differed from
+  itself by -1.1 % and +0.3 % in the same rounds.) The most is 7 %, for `connected_components`, which
+  takes 1.1 ms.
+
 ## Reproduce
 
 ```bash
@@ -3609,6 +3641,9 @@ python scripts/bench_linear_programs.py --large --repeat 9 --out build/linear-pr
 target/release/chronograph-bench rdf --entities 200000 --rep 3 --out build/rdf-bench.json
 # Arrow tables against tuples, rdflib graphs against text (installed wheel, pyarrow and rdflib in the same environment):
 python scripts/bench_interop.py --edges 1000000 --triples 200000 --reps 5
+# How soon stopped calls end, for all functions and after three seconds of work (installed wheel):
+python scripts/bench_cancellation.py
+python scripts/bench_cancellation.py --kinds undirected directed --nodes 200000 --timeouts 3
 # SPARQL queries and updates on the same 1,090,000 triples as one snapshot:
 target/release/chronograph-bench sparql --entities 200000 --rep 5 --out build/sparql-bench.json
 # Ontology Studio: the page's pipeline and steps with the WebAssembly module (--profile wasm), then in a browser:
