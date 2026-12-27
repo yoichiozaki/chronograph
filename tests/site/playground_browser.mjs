@@ -277,28 +277,45 @@ async function staging({ evaluate, check }, { engine, saved }) {
 }
 
 /** While a file is read the user goes on with the graph at hand: whatever they do to it, to its
- * branches or to the staged edits is work that the file must not replace. Looking around is not. */
+ * branches or to the staged edits is work that the file must not replace, and so is what they do with
+ * a form, whether or not its fields can be read. Looking around is not. */
 async function goingOn({ evaluate, check }) {
   const during = (before, does) => evaluate(`(async () => {
     act.sample("rail");
     ${before}
     const staged = () => all("#pending li").map((e) => e.firstChild.textContent).join();
+    const now = () => JSON.stringify([$("#view-title").textContent, all("#canvas .node").length, staged(), all("form input").map((e) => (e.type === "radio" ? e.checked : e.value))]);
     const file = act.slow("late.cgs");
     ${does}
-    const [title, pending] = [$("#view-title").textContent, staged()];
+    const then = now();
     await file.finish();
-    return [$("#status").textContent.replace(/^late\\.cgs was not opened.*$/, "kept").replace(/^Opened late\\.cgs.*$/, "opened"), $("#view-title").textContent === title && staged() === pending, staged()];
+    const out = [$("#status").textContent.replace(/^late\\.cgs was not opened.*$/, "kept").replace(/^Opened late\\.cgs.*$/, "opened"), now() === then, staged()];
+    for (const form of all("form")) form.reset();
+    return out;
   })()`);
   const two = `for (const node of ["one", "two"]) act.submit("#form-node", "add", { node, attrs: "" });`;
   const wrong = `act.submit("#form-node", "remove", { node: "nowhere" });`;
+  const both = "+ node one,+ node two";
   for (const [what, before, does, left] of [
     ["one of two staged edits is unstaged", two, `$("#pending button").click();`, "+ node two"],
     ["all of them are discarded", two, `$("#form-commit [name=discard]").click();`, ""],
     ["a commit is refused", wrong, `act.commit();`, "− node nowhere"],
-    ["an edit is refused", `act.sample("timetable"); ${two}`, `act.submit("#form-edge", "remove", { u: "Tokyo", v: "Osaka", key: "ship" });`, "+ node one,+ node two"],
-    ["a branch is made", two, `act.submit("#form-branch", "", { name: "side" });`, "+ node one,+ node two"],
+    ["an edit is refused", `act.sample("timetable"); ${two}`, `act.submit("#form-edge", "remove", { u: "Tokyo", v: "Osaka", key: "ship" });`, both],
+    ["a branch is made", two, `act.submit("#form-branch", "", { name: "side" });`, both],
     ["a branch is merged", "", `$("#merge").click();`, ""],
     ["a commit is reverted", "", `$("#revert").click();`, ""],
+    ["a word of the message is written", two, `const { message } = $("#form-commit").elements; message.value = "my"; message.dispatchEvent(new Event("input", { bubbles: true }));`, both],
+    // The page refuses the first ones before it stages or commits anything, and the browser those without
+    // a name. All was written before the file was chosen, so what counts is the button.
+    ...[
+      ["a timestamp that is no integer", "#form-commit", "commit", { message: "mine", timestamp: "1.25" }],
+      ["a weight below zero", "#form-edge", "set", { u: "Tokyo", v: "Omiya", weight: "-1" }],
+      ["attributes that are no JSON", "#form-node", "add", { node: "three", attrs: "[" }],
+      ["a value that is no JSON", "#form-attr", "set", { kind: "node", node: "Tokyo", key: "kind", value: "hub" }],
+      ["half a JSON string for an ID", "#form-node", "remove", { node: '"Tokyo' }],
+      ["no ID for a node", "#form-node", "add", { node: "" }],
+      ["no name for a branch", "#form-branch", "", {}],
+    ].map(([what, form, button, values]) => [`${what} is sent`, `${two} act.submit("${form}", "${button}", ${JSON.stringify(values)});`, `act.submit("${form}", "${button}");`, both]),
   ]) {
     const got = await during(before, does);
     check(`a file being read replaces nothing after ${what}`, same(got, ["kept", true, left]), JSON.stringify(got));

@@ -2652,9 +2652,13 @@ order.
        number wants to compare).
      - **Whoever changes a graph goes on with it**, and whoever tries to: staging, unstaging, commits,
        branches, merges and reverts count, also when the engine refuses them, and a file that is still
-       being read does not replace the graph then. Looking around does not count, be it at versions or
+       being read does not replace the graph then. A form counts as soon as it is used, before anything is
+       read from it (fourth review, #629). The page refuses a timestamp that is no integer, and the
+       browser a name that is missing, so neither got as far as an edit, and the file took the staged edits
+       while their owner corrected the field. Looking around does not count, be it at versions or
        with queries and algorithms. Rejected: counting that too (a file that takes a minute would hardly
-       ever open), and counting only what succeeded (a refused commit is work as well).
+       ever open), counting only what succeeded (a refused commit is work as well), and a note in every
+       place that reads a field (for a missing name no code of the page runs).
      - **Marks have an owner.** The last run and the live index each have their own, for one version, and
        what is cleared comes back only with something new: a run, a new index, or a commit that the index
        has followed. Rejected: marks of the index that are made whenever its version is viewed, which

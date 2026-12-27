@@ -322,7 +322,8 @@ function loadSample(key) {
 
 /** Notes that the user goes on with the current graph, so that a file still being read must not
  * replace it: whoever stages, unstages, commits, branches, merges or reverts does, also if the engine
- * refuses it. Looking around (other versions, queries, algorithms) does not count. */
+ * refuses it, and so does whoever uses one of the forms (see setupForms), also if it cannot be read.
+ * Looking around (other versions, queries, algorithms) does not count. */
 function touch() {
   if (opening) opening.changed = true;
 }
@@ -1767,6 +1768,11 @@ function parallelEdit(form, which, u, v) {
 }
 
 function setupForms() {
+  // Every form is there to change the graph, so its use counts before a field is read. A form without a
+  // name that it needs is never sent: the browser stops it, and says "invalid" to the field alone.
+  for (const form of document.querySelectorAll("form")) {
+    for (const type of ["input", "invalid", "submit"]) form.addEventListener(type, touch, true);
+  }
   for (const input of document.querySelectorAll("input[data-exact]")) keepLineBreaks(input);
   for (const name of ["weight", "attrs"]) live[name] = liveField(field($("form-edge"), name));
   for (const name of ["u", "v", "key"]) field($("form-edge"), name).addEventListener("input", renderEdgeForm);
