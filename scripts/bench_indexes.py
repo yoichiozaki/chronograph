@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import datetime as _dt
 import json
+import math
 import os
 import platform
 import statistics
@@ -302,6 +303,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         ap.error("--reps must be at least 1 and --warmup at least 0")
     if args.scenarios is not None and args.scenarios < 1:
         ap.error("--scenarios must be at least 1")
+    if not 0 < args.timeout < math.inf:
+        ap.error(f"--timeout must be positive and finite, not {args.timeout}")
     indexes = bench.selection(ap, "--indexes", args.indexes, INDEXES)
     workloads = bench.selection(ap, "--workloads", args.workloads, WORKLOADS)
     pairs = slots(indexes, workloads)

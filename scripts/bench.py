@@ -20,6 +20,7 @@ import argparse
 import dataclasses
 import datetime as _dt
 import json
+import math
 import os
 import platform
 import subprocess
@@ -254,8 +255,8 @@ def check_counts(ap: argparse.ArgumentParser, args: argparse.Namespace) -> None:
         ap.error(f"--scenarios must be at least 1, not {args.scenarios}")
     if not 0 < args.memory_share <= 1:
         ap.error(f"--memory-share must be in (0, 1], not {args.memory_share}")
-    if args.timeout <= 0:
-        ap.error(f"--timeout must be positive, not {args.timeout}")
+    if not 0 < args.timeout < math.inf:
+        ap.error(f"--timeout must be positive and finite, not {args.timeout}")
 
 
 def main(argv: Sequence[str] | None = None) -> int:

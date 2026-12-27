@@ -2130,7 +2130,10 @@ order.
       documents from the bytes whose digest its report names. Rejected: a cache under the digest of its source
       and the version of the converter; reading everything again takes four seconds.
     - **A report is compared with its headline**: threads, environment, build of the library, graphs, profile
-      and seed of the library benchmark. What older runs did not record is not held against them.
+      and seed of the library benchmark. What older runs did not record is not held against them. And there is no
+      report of nothing (#577): settings that measure nothing are refused before the run, misspelled parts among
+      them, and an earlier report stays until everything that was asked for has been measured. The benchmark of
+      the cancellation accepted timeouts that the library refuses, and reported that every call was in time.
     - **The API reference is read from the sources and compared with the installed package**, names, kinds and
       defaults of all parameters. So the site needs no build of the extension, and a construct that the
       generator does not know cannot show a wrong call for long.

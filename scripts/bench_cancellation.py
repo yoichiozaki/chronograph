@@ -19,6 +19,7 @@ import datetime as _dt
 import gc
 import inspect
 import json
+import math
 import platform
 import random
 import statistics
@@ -258,11 +259,27 @@ def summary(results: Sequence[Measurement], config: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def size(text: str) -> int:
+    """A number of nodes. A random graph with four edges per node needs nine of them."""
+    nodes = int(text)
+    if nodes < 9:
+        raise argparse.ArgumentTypeError(f"must be at least 9, not {nodes}")
+    return nodes
+
+
+def seconds(text: str) -> float:
+    """A timeout. The library refuses others, so every call would fail at once, and nothing would be measured."""
+    timeout = float(text)
+    if not 0 <= timeout < math.inf:
+        raise argparse.ArgumentTypeError(f"must be finite and not negative, not {text}")
+    return timeout
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="How soon native calls stop when their time is up.")
     parser.add_argument("--kinds", nargs="*", choices=KINDS, default=KINDS, help="graphs for the algorithm library")
-    parser.add_argument("--nodes", nargs="+", type=int, default=[100_000, 10_000, 1_000], metavar="N")
-    parser.add_argument("--timeouts", nargs="+", type=float, default=[0.05, 0.2], metavar="SECONDS")
+    parser.add_argument("--nodes", nargs="+", type=size, default=[100_000, 10_000, 1_000], metavar="N")
+    parser.add_argument("--timeouts", nargs="+", type=seconds, default=[0.05, 0.2], metavar="SECONDS")
     parser.add_argument("--match", default="", metavar="TEXT", help="only calls whose name contains TEXT")
     parser.add_argument("--run-id", help="name of the directory (default: a new one with the time)")
     args = parser.parse_args(argv)

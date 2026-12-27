@@ -443,32 +443,53 @@ def agreement(count: int) -> dict[str, Any]:
     return record
 
 
-def main() -> int:
+PARTS = ("programs", "flows", "single", "scenarios", "agreement")
+
+
+def chosen_parts(text: str) -> list[str]:
+    """The parts in a list with commas. A misspelled one would be a run that measures less than it was asked for."""
+    names = text.split(",")
+    if not set(names) <= set(PARTS) or len(set(names)) < len(names):
+        raise argparse.ArgumentTypeError(f"must list distinct parts among {','.join(PARTS)}, not {text!r}")
+    return names
+
+
+def positive(text: str) -> int:
+    number = int(text)
+    if number < 1:
+        raise argparse.ArgumentTypeError(f"must be at least 1, not {number}")
+    return number
+
+
+def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=(__doc__ or "").split("\n")[0])
-    parser.add_argument("--quick", action="store_true", help="only the small instances")
-    parser.add_argument("--large", action="store_true", help="also flows that take up to a minute")
-    parser.add_argument("--parts", default="programs,flows,single,scenarios,agreement")
-    parser.add_argument("--agreement", type=int, default=5000, metavar="N", help="programs to compare with HiGHS")
-    parser.add_argument("--repeat", type=int, default=3, help="programs and flows: solves of which the fastest counts")
-    parser.add_argument("--out", type=Path, help="write the raw numbers as JSON")
-    args = parser.parse_args()
-    parts = args.parts.split(",")
+    size = parser.add_mutually_exclusive_group()
+    size.add_argument("--quick", action="store_true", help="only the small instances")
+    size.add_argument("--large", action="store_true", help="also flows that take up to a minute")
+    parser.add_argument("--parts", type=chosen_parts, default=list(PARTS), metavar="PART,...", help=", ".join(PARTS))
+    parser.add_argument("--agreement", type=positive, default=5000, metavar="N", help="programs to compare with HiGHS")
+    parser.add_argument("--repeat", type=positive, default=3, help="solves of which the fastest counts")
+    parser.add_argument("--out", type=Path, help="write the raw numbers as JSON, once everything is measured")
+    args = parser.parse_args(argv)
     record: dict[str, Any] = {
         "version": cg.__version__,
         "python": platform.python_version(),
         "machine": f"{platform.system()} {platform.release()}, {platform.processor()}",
     }
     print(f"chronograph {record['version']}, Python {record['python']}, {record['machine']}\n")
-    if "programs" in parts:
-        record["programs"] = programs(args.quick, args.repeat)
-    if "flows" in parts:
-        record["flows"] = flows(args.quick, args.large, args.repeat)
-    if "single" in parts:
-        record["single"] = single(args.quick, args.repeat)
-    if "scenarios" in parts:
-        record["scenarios"] = scenarios(args.quick)
-    if "agreement" in parts:
-        record["agreement"] = agreement(args.agreement)
+    measure: dict[str, Callable[[], Any]] = {
+        "programs": lambda: programs(args.quick, args.repeat),
+        "flows": lambda: flows(args.quick, args.large, args.repeat),
+        "single": lambda: single(args.quick, args.repeat),
+        "scenarios": lambda: scenarios(args.quick),
+        "agreement": lambda: agreement(args.agreement),
+    }
+    found = {part: measure[part]() for part in PARTS if part in args.parts}
+    # A part is empty if this version of the library lacks what it needs.
+    record |= {part: result for part, result in found.items() if result}
+    if not any(found.values()):
+        print("error: nothing was measured", file=sys.stderr)
+        return 1
     if args.out:
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(json.dumps(record, indent=1, ensure_ascii=False), encoding="utf-8")

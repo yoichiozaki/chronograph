@@ -1,6 +1,6 @@
-"""Self-tests of scripts/bench.py, scripts/bench_indexes.py and scripts/bench_interop.py: settings that
-cannot produce a measured result are refused before anything is built or run, and no two runs share a
-directory."""
+"""Self-tests of scripts/bench.py, scripts/bench_indexes.py, scripts/bench_interop.py and
+scripts/bench_cancellation.py: settings that cannot produce a measured result are refused before anything is
+built or run, and no two runs share a directory."""
 
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 import bench
+import bench_cancellation
 import bench_indexes
 import bench_interop
 import bench_library
@@ -40,6 +41,8 @@ class Arguments(unittest.TestCase):
             (["--warmup", "-1"], "--warmup cannot be negative"),
             (["--scenarios", "0"], "--scenarios must be at least 1"),
             (["--memory-share", "0"], "--memory-share must be in (0, 1]"),
+            (["--timeout", "0"], "--timeout must be positive"),
+            (["--timeout", "nan"], "--timeout must be positive"),
             (["--workloads", ""], "--workloads must list distinct values"),
             (["--workloads", "ring,ring"], "--workloads must list distinct values"),
             (["--kinds", "sssp,flow"], "--kinds must list distinct values"),
@@ -52,6 +55,8 @@ class Arguments(unittest.TestCase):
             (["--reps", "0"], "--reps must be at least 1"),
             (["--warmup", "-2"], "--warmup at least 0"),
             (["--scenarios", "0"], "--scenarios must be at least 1"),
+            (["--timeout", "0"], "--timeout must be positive"),
+            (["--timeout", "-3"], "--timeout must be positive"),
             (["--indexes", ""], "--indexes must list distinct values"),
             (["--workloads", "torus"], "--workloads must list distinct values"),
             (["--indexes", "scc,flow", "--workloads", "cfg"], "leave nothing to measure"),
@@ -67,6 +72,19 @@ class Arguments(unittest.TestCase):
             (["--run-id", "../elsewhere"], "--run-id must be a name without a path"),
         ):
             self.assertRejected(bench_interop.main, argv, fragment)
+
+    def test_stopped_calls_without_a_time_or_a_graph_are_refused(self) -> None:
+        # The library refuses these timeouts, so the report said that every call was done in time.
+        for argv, fragment in (
+            (["--timeouts", "-1"], "--timeouts: must be finite and not negative, not -1"),
+            (["--timeouts", "0.1", "nan"], "--timeouts: must be finite and not negative, not nan"),
+            (["--timeouts", "inf"], "--timeouts: must be finite and not negative, not inf"),
+            (["--timeouts"], "--timeouts: expected at least one argument"),
+            (["--nodes", "0"], "--nodes: must be at least 9, not 0"),
+            (["--nodes", "1000", "8"], "--nodes: must be at least 9, not 8"),
+            (["--kinds", "cube"], "--kinds: invalid choice: 'cube'"),
+        ):
+            self.assertRejected(bench_cancellation.main, argv, fragment)
 
     def test_a_conversion_with_another_result_ends_the_run(self) -> None:
         ways = {"one": lambda: [1, 2], "another": lambda: [2, 2]}
