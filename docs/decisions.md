@@ -2455,6 +2455,13 @@ order.
       which is the view of the exported text. Rejected: counting in the text (once per format), and
       knowing in the page how the engine divides them. The price is an export with entailments that takes
       about 50 ms longer, for the first SPARQL query on that version.
+    - **Two numbers of triples have two names.** The export said how many triples the version keeps, 5,204,
+      beside a text of 6,392. Its number is that of the text now, *triples written*, and the other one
+      stands beside it as *triples kept*, which is also the name of the column in the history. Rejected: the
+      number of the text everywhere (the reasoner counts what is kept, 5,204 asserted and 12,268 inferred
+      triples, and a difference between versions shows an annotated triple as one change); counting the
+      annotations apart (a version keeps some of them as triples, which would then be missing from its
+      own count).
     - **A decision is about the version that was on display.** The third review lost a curator's note: the
       Studio resolved a conflict that was found between two versions on the branches, one of which had
       moved on, and wrote the old values over the new ones. A conflict goes with its two versions now, a

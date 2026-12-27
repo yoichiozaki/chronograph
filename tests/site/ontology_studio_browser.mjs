@@ -381,17 +381,41 @@ await browserChecks(page, async (t) => {
   await click("run-export");
   check("the export carries the provenance", (await evaluate(`document.getElementById("export-text").value.includes('attr:provenance "alice"')`)) === true, await status());
   const figure = (label) => evaluate(`[...document.querySelectorAll("#export .stat")].find((s) => s.textContent.endsWith(${JSON.stringify(label)}))?.firstChild.textContent ?? ""`);
+  // What a click on Download would save: the link is not followed, or the browser would put files into
+  // somebody's directory.
+  await evaluate(`{
+    window.saved = [];
+    const make = URL.createObjectURL;
+    URL.createObjectURL = (blob) => (window.saved.push({ blob }), make.call(URL, blob));
+    HTMLAnchorElement.prototype.click = function () { Object.assign(window.saved.at(-1), { name: this.download }); };
+  }`);
+  const saved = () => evaluate(`(async () => { const { blob, name } = window.saved.at(-1); const text = await blob.text(); return { name, type: blob.type, characters: text.length, lines: text.trimEnd().split("\\n").length }; })()`);
   const figures = {};
+  const files = [];
+  const counted = [];
   for (const inferred of [false, true]) {
     await evaluate(`document.getElementById("export-inferred").checked = ${inferred}`);
     for (const format of ["turtle", "trig", "ntriples", "nquads"]) {
       await evaluate(`document.getElementById("export-format").value = "${format}"`);
       await click("run-export");
-      (figures[inferred] ??= new Set()).add(`${await figure("provenance annotations")} ${await figure("triples marked inferred")}`);
+      (figures[inferred] ??= new Set()).add((await Promise.all(["triples written", inferred ? "triples kept, with the entailments" : "triples kept by the version", "provenance annotations", "triples marked inferred"].map(figure))).join(" "));
+      await click("save-export");
+      const file = await saved();
+      files.push(`${file.name.replace(/^studio-\d+-\d+/, "")} ${file.type}`);
+      if (format.startsWith("n")) counted.push([await figure("triples written"), file.lines.toLocaleString("en-US")]);
+      const text = await status();
+      if (!text.startsWith(`${await figure("triples written")} triples written, ${file.characters.toLocaleString("en-US")} characters in `)) counted.push([text, file.characters]);
     }
   }
-  const expected = await evaluate(`(() => { const { version, reasoner } = studio.record(document.getElementById("version").value); const n = studio.alignmentOf(version).length.toLocaleString("en-US"); return [n + " 0", n + " " + reasoner.inferred.toLocaleString("en-US")]; })()`);
-  check("every format shows the same annotations", JSON.stringify([...figures.false, ...figures.true]) === JSON.stringify(expected), JSON.stringify([[...figures.false], [...figures.true], expected]));
+  const expected = await evaluate(`(() => {
+    const { version, triples, reasoner } = studio.record(document.getElementById("version").value);
+    const held = studio.alignmentOf(version).length;
+    return [[triples + 4 * held, triples, held, 0], [triples + 4 * held + 3 * reasoner.inferred, triples + reasoner.inferred, held, reasoner.inferred]].map((row) => row.map((n) => n.toLocaleString("en-US")).join(" "));
+  })()`);
+  check("every format shows the same figures", JSON.stringify([...figures.false, ...figures.true]) === JSON.stringify(expected), JSON.stringify([[...figures.false], [...figures.true], expected]));
+  check("an export has as many triples as it says, a line for each", counted.length === 4 && counted.every(([said, lines]) => said === lines), JSON.stringify(counted));
+  const types = [".ttl text/turtle", ".trig application/trig", ".nt application/n-triples", ".nq application/n-quads"].map((file) => `${file};charset=utf-8`);
+  check("a file has the ending and the media type of its format", JSON.stringify(files) === JSON.stringify([...types, ...types.map((file) => `-closure${file}`)]), files.join(", "));
   await show("history");
   const rows = await evaluate(`document.querySelectorAll("#history table tbody tr").length`);
   check("the history lists every version", rows === (await evaluate(`window.studio.order.length`)), String(rows));

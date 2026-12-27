@@ -26,8 +26,8 @@ engine when you open it.
 | Validation | the SHACL report of the viewed version, kept current by `index_at`, with the update's counters; the report graph as Turtle | `index` (`shacl`), `index_at`, `index_read`, `shacl_report`, `rdf_serialize` |
 | Curators | Alice's and Bob's branches with their scenario, a three-way merge and its conflict view, the semantic conflict the reasoner finds after the merge, and undo | `commit`, `merge`, `revert`, `diff` |
 | Query | SPARQL queries and updates, Cypher (and a watched Cypher query that follows the branch as a standing query), Datalog with explanations | `sparql_query`, `sparql_update`, `query`, `index` (`standing_query`, `datalog`), `standing_changes`, `explain` |
-| Export | the viewed version as Turtle, TriG, N-Triples or N-Quads, with the correspondences' provenance as RDF 1.2 annotations and, optionally, the entailments marked `attr:inferred`; how many of both the written graph has, counted in the graph and so alike for every format | `rdf_serialize`, `ontology_materialize`, `query`, `sparql_query` |
-| History | every commit of every branch with its figures and how each index reached it, a chart, and the triple-level difference between two versions | `diff` and the indexes above |
+| Export | the viewed version as Turtle, TriG, N-Triples or N-Quads, with the correspondences' provenance as RDF 1.2 annotations and, optionally, the entailments marked `attr:inferred`; how many triples the text has and how many the version keeps, how many annotations tell a provenance and how many triples are marked, the same for every format | `rdf_serialize`, `ontology_materialize`, `query`, `sparql_query` |
+| History | every commit of every branch with its figures (a triple and the annotation that is kept with it count as one) and how each index reached it, a chart, and the triple-level difference between two versions | `diff` and the indexes above |
 
 The views read the version chosen in the bar at the top; actions commit on the head of the
 selected branch and then show the new version. What somebody decides on is what they saw. So if the
@@ -96,7 +96,9 @@ seeds 1–3 too), never against numbers copied from a run.
   registry codes, typos ("Renal glomeurlus", "Artery, pumlonary"), British spellings of words it
   cannot pair ("Leukaemia") and synonyms the other side lacks ("Cranium", "Gluten enteropathy").
 - **Integration and reasoning.** Integrating the registry through every candidate, without
-  repair, gives 5,204 triples. The reasoner finds exactly six unsatisfiable classes, the two
+  repair, gives a version of 5,204 triples. (An export writes 6,392: the annotation that a version keeps
+  with each of the 297 correspondences is four triples in RDF.) The reasoner finds exactly six
+  unsatisfiable classes, the two
   sides of each error, and explains each: for *Tuberculosis*, the registry's
   `rd:R11914 rdfs:subClassOf rd:R12194` (TB under viral infection), the correspondence
   *Tuberculosis = TB* and the disjointness of viral and bacterial infections. Its inconsistencies
@@ -213,9 +215,16 @@ says where and why. Nothing else ends it: how its rows are shown is not a matter
 **The figures of an export.** An annotation is a statement about a triple: RDF 1.2 makes it through a
 reifier, a resource that `rdf:reifies` the triple in the same graph. A version keeps most annotations as
 attributes of the triple's edge, and as triples those that an edge cannot hold (a second value, a reifier
-with a name). SPARQL sees both as reifiers, as the written text has them, so the studio counts with
-SPARQL: the statements with `attr:provenance`, and the triples that `attr:inferred true` is said of, each
-once. The same properties of a resource that reifies nothing are ordinary triples and change neither.
+with a name). So there are two numbers of triples, and each has its name. The *triples kept* by a version
+are its edges: the history, the reasoner and the differences between versions count a triple once,
+whatever its edge says about it. The *triples written* are those of the text, a line of N-Triples for
+each, and `SELECT (COUNT(*) AS ?n) { ?s ?p ?o }` finds as many in a version without named graphs, because
+SPARQL sees all annotations as reifiers. The other figures are counted with SPARQL as well: the
+statements with `attr:provenance`, and the triples that `attr:inferred true` is said of, each once. Both
+need a reifier of a triple. `rdf:reifies` can lead to an IRI or a literal, and any resource can have the
+two properties; those are ordinary triples and change neither figure. The file that *Download* saves has
+the media type of its format, `text/turtle`, `application/trig`, `application/n-triples` or
+`application/n-quads`.
 
 **Handles.** JavaScript does not collect what the engine holds. Versions and their three indexes
 live as long as the page. Everything else is released when it is done with, after an error too: the
@@ -273,9 +282,9 @@ buttons, unlabelled fields, duplicate IDs and unnamed images.
 |---|---|
 | `tests/scripts/test_ontology_studio_data.py` | the generator: the same seed gives the same bytes; the committed bundle is its output; SplitMix64's reference values; the manifest's hashes, reference pairs, errata, injected case errors and scenario against the generated documents (quick profile) |
 | `tests/python/test_ontology_studio.py` | the bundle read by the installed package: the errata make exactly their classes unsatisfiable, the exact repair removes exactly their correspondences, the validator finds exactly the injected errors once the alignment connects the registry, the curators' scenario (one conflict, one semantic conflict, coherent after the undo, incremental equal to fresh), SPARQL equal to SHACL; seeds 1–3 keep the story (dist profile) |
-| `tests/wasm/ontology_studio.mjs` | the application logic under Node.js with the real module: the pipeline, the candidates' scores as a set comparison, derivations, validation before and after the integration, repair, accepting and rejecting, a class and a property axiom on one pair, annotations of any kind and number, whether an edge holds them or triples do, terms that go with their last triple, merges, resolution, conflicts, repairs and decisions that are refused with nothing written once a branch has moved on, the semantic conflict, undo of a merged commit with `revert` (equal to its inverse change applied by hand; a commit the branch does not contain is neither offered nor accepted) with every index equal to a fresh one, SHACL, Datalog and SPARQL agreeing, SPARQL variables of any name, bound or not, SPARQL updates, query parameters as exact as literals, answers that keep the type of a number, literals with one text that stay apart, texts that only begin like literals, in answers and in a watched query, the escapes of a literal as the engine writes them, a watched query and its end by an error, a failure of every engine call after a commit and in the middle of answers, comparisons and exports (nothing may stay behind), lossless exports and their figures against the documents read back (run by `tests/wasm/smoke.mjs` and so by the CI job `wasm`) |
+| `tests/wasm/ontology_studio.mjs` | the application logic under Node.js with the real module: the pipeline, the candidates' scores as a set comparison, derivations, validation before and after the integration, repair, accepting and rejecting, a class and a property axiom on one pair, annotations of any kind and number, whether an edge holds them or triples do, terms that go with their last triple, merges, resolution, conflicts, repairs and decisions that are refused with nothing written once a branch has moved on, the semantic conflict, undo of a merged commit with `revert` (equal to its inverse change applied by hand; a commit the branch does not contain is neither offered nor accepted) with every index equal to a fresh one, SHACL, Datalog and SPARQL agreeing, SPARQL variables of any name, bound or not, SPARQL updates, query parameters as exact as literals, answers that keep the type of a number, literals with one text that stay apart, texts that only begin like literals, in answers and in a watched query, the escapes of a literal as the engine writes them, a watched query and its end by an error, a failure of every engine call after a commit and in the middle of answers, comparisons and exports (nothing may stay behind), lossless exports, and their figures against the lines of the text and the documents read back, with reifiers of triples, IRIs and literals in every graph (run by `tests/wasm/smoke.mjs` and so by the CI job `wasm`) |
 | `tests/site/test_build_site.py` | the site build ships the page, its data and the engine it loads, with no external resource, and refuses a stale bundle |
-| `tests/site/ontology_studio_browser.mjs` | the built site in a headless Chromium-family browser: the pipeline, keyboard navigation of the tabs, the repair, the curators' scenario with its conflicts, also after a branch has moved on, correspondences with annotations of any kind, two of them on one pair, SPARQL, the export and the history through the page's own controls, what the page shows when an action fails or a part of it cannot be drawn, the focus after every control, and every view on the width of a phone; no request leaves the local server, none fails, no script error; accessible names (before every deployment, or by hand with a browser installed) |
+| `tests/site/ontology_studio_browser.mjs` | the built site in a headless Chromium-family browser: the pipeline, keyboard navigation of the tabs, the repair, the curators' scenario with its conflicts, also after a branch has moved on, correspondences with annotations of any kind, two of them on one pair, SPARQL, the export with its figures and the type of its files, and the history through the page's own controls, what the page shows when an action fails or a part of it cannot be drawn, the focus after every control, and every view on the width of a phone; no request leaves the local server, none fails, no script error; accessible names (before every deployment, or by hand with a browser installed) |
 
 ## Run it
 

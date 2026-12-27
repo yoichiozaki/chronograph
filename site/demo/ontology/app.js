@@ -6,7 +6,7 @@
 import { ChronographError, Float64, load } from "../../playground/chronograph.js";
 import { formatValue } from "../../playground/values.js";
 import { FRAMES, watchFrames } from "../frames.js";
-import { confidenceOf, curie, EQUIVALENT_CLASS, EQUIVALENT_PROPERTY, exactText, literalTag, MAIN, parseLiteral, parseParams, SH, SHOWN, Studio } from "./studio.js";
+import { confidenceOf, curie, EQUIVALENT_CLASS, EQUIVALENT_PROPERTY, exactText, FORMATS, literalTag, MAIN, parseLiteral, parseParams, SH, SHOWN, Studio } from "./studio.js";
 
 const $ = (id) => document.getElementById(id);
 const VIEWS = ["sources", "alignment", "reasoning", "repair", "validation", "curators", "query", "export", "history"];
@@ -967,31 +967,32 @@ function watchFeed(w) {
 function renderExport(panel) {
   const rec = viewed();
   const out = S.exported;
-  const ext = { turtle: "ttl", trig: "trig", ntriples: "nt", nquads: "nq" };
+  const format = FORMATS.find((f) => f.id === out?.format);
 
   fill(
     panel,
     h("h2", { tabindex: "-1" }, "Export"),
     h("p", {}, "Write the viewed version as RDF. Every correspondence keeps its confidence, matcher and provenance as RDF 1.2 annotations; with the reasoner's entailments, each inferred triple is marked attr:inferred. Reading the export back gives the same content digest."),
+    h("p", { class: "small muted" }, "A version keeps an annotation with its triple, and the history counts the two as one. In RDF an annotation is triples of its own, one for the triple that it is about and one for each thing that it says, so a text has more triples."),
     h(
       "div",
       { class: "box row" },
       h("label", { for: "export-format" }, "Format "),
-      h("select", { id: "export-format" }, [["turtle", "Turtle"], ["trig", "TriG"], ["ntriples", "N-Triples"], ["nquads", "N-Quads"]].map(([v, l]) => h("option", { value: v, selected: (out?.format ?? "turtle") === v }, l))),
+      h("select", { id: "export-format" }, FORMATS.map((f) => h("option", { value: f.id, selected: (format ?? FORMATS[0]) === f }, f.name))),
       h("label", {}, h("input", { type: "checkbox", id: "export-inferred", checked: out?.inferred ?? false }), " with the reasoner's entailments"),
       button(`Export version ${rec.version}`, () => act(() => {
         const result = studio.exportText(rec.version, $("export-format").value, $("export-inferred").checked);
         S.exported = { ...result, version: rec.version };
-        return `${fmt(result.triples)} triples, ${fmt(result.data.length)} characters in ${ms(result.ms)}.`;
+        return `${plural(result.triples, "triple")} written, ${fmt(result.data.length)} characters in ${ms(result.ms)}.`;
       }), { class: "act primary", id: "run-export" }),
     ),
     out
       ? h(
         "div",
         { class: "box" },
-        h("h3", {}, `Version ${out.version} as ${out.format}${out.inferred ? " with entailments" : ""}`),
-        h("div", { class: "stats" }, stat(fmt(out.triples), "triples"), stat(fmt(out.data.length), "characters"), stat(fmt(out.provenance), "provenance annotations"), stat(fmt(out.marked), "triples marked inferred"), stat(ms(out.ms), "time")),
-        download("save-export", `studio-${out.version.replace(":", "-")}${out.inferred ? "-closure" : ""}.${ext[out.format]}`, out.data, out.format === "turtle" ? "text/turtle" : "application/n-quads"),
+        h("h3", {}, `Version ${out.version} as ${format.name}${out.inferred ? " with entailments" : ""}`),
+        h("div", { class: "stats" }, stat(fmt(out.triples), "triples written"), stat(fmt(out.kept), out.inferred ? "triples kept, with the entailments" : "triples kept by the version"), stat(fmt(out.data.length), "characters"), stat(fmt(out.provenance), "provenance annotations"), stat(fmt(out.marked), "triples marked inferred"), stat(ms(out.ms), "time")),
+        download("save-export", `studio-${out.version.replace(":", "-")}${out.inferred ? "-closure" : ""}.${format.ending}`, out.data, format.type),
         h("label", { for: "export-text", class: "sr" }, "Exported text"),
         h("textarea", { id: "export-text", rows: "18", readonly: true, spellcheck: "false" }, out.data.length > 400000 ? `${out.data.slice(0, 400000)}\n… (download for the rest)` : out.data),
       )
@@ -1031,9 +1032,9 @@ function renderHistory(panel) {
   const diff = S.diff;
   panel.replaceChildren(
     h("h2", { tabindex: "-1" }, "History"),
-    h("p", {}, "Every commit of the session, on every branch, with the figures of its indexes and how each index got there: a build, an incremental update or a rebuild (with the reason)."),
+    h("p", {}, "Every commit of the session, on every branch, with the figures of its indexes and how each index got there: a build, an incremental update or a rebuild (with the reason). A triple and the annotation that is kept with it count as one."),
     h("div", { class: "box" }, chart(timeline), h("div", { class: "legend" }, h("span", { class: "unsat" }, h("i"), "unsatisfiable classes"), h("span", { class: "violations" }, h("i"), "SHACL violations"))),
-    h("div", { class: "box scroll" }, table("Commits", ["#", "Version", "Branch", "Commit", "Triples", "Corresp.", "±", "Unsat.", "Violations", "Warnings", "Reasoner", "Validator", "Alignment query", ""], timeline.map((t, i) => ({
+    h("div", { class: "box scroll" }, table("Commits", ["#", "Version", "Branch", "Commit", "Triples kept", "Corresp.", "±", "Unsat.", "Violations", "Warnings", "Reasoner", "Validator", "Alignment query", ""], timeline.map((t, i) => ({
       class: t.version === S.version ? "current" : null,
       cells: [
         String(i + 1), t.version, t.branch, t.message, fmt(t.triples), fmt(t.correspondences), `+${fmt(t.added)} −${fmt(t.removed)}`, fmt(t.unsatisfiable), fmt(t.violations), fmt(t.warnings),

@@ -43,19 +43,31 @@ RETURN source, target, kind, edge.attrs.confidence AS confidence,
   edge.attrs.matcher AS matcher, edge.attrs.provenance AS provenance
 ORDER BY source, target, kind`;
 
-/** Counts the triples of a snapshot that holds RDF: every parallel edge is one triple. */
+/** Counts the triples that a snapshot keeps: every parallel edge is one. The annotation that an edge holds
+ * is part of its triple here, as it is for the indexes, the history and the differences of versions. */
 export const TRIPLE_COUNT = "MATCH ()-[r]->() RETURN sum(size(keys(r))) AS triples";
 
-/** Count what a snapshot says about its triples: the statements about where one comes from, and the
- * triples that are marked as inferred, each once per graph. Such a statement is made by a reifier of
- * the triple in the same graph; the same property of anything else is a triple like any other. The
- * snapshot keeps some of them as attributes of the triple's edge and the rest as triples, and SPARQL
- * sees both as the exported text has them. */
+/** Count what a text says that is written for a snapshot, in all of its graphs. In a text, an annotation is
+ * triples of its own, those of a reifier, whatever the snapshot keeps them in, and SPARQL sees a snapshot
+ * just so: all `triples`, the statements about the `provenance` of a triple, and the triples that are
+ * `marked` as inferred, each once per graph. The last two are about triples only if they are statements of
+ * something that reifies a triple in the same graph: `rdf:reifies` can lead to anything, and anything can
+ * have the same properties. */
 const everyGraph = (pattern) => `{ ${pattern} } UNION { GRAPH ?graph { ${pattern} } }`;
-export const ANNOTATION_COUNTS = {
-  provenance: `SELECT (COUNT(*) AS ?n) { ${everyGraph(`?r <${ATTR}provenance> ?from FILTER EXISTS { ?r <${RDF}reifies> ?triple }`)} }`,
-  marked: `SELECT (COUNT(*) AS ?n) { SELECT DISTINCT ?graph ?triple { ${everyGraph(`?r <${ATTR}inferred> true ; <${RDF}reifies> ?triple`)} } }`,
+const REIFIER = `?r <${REIFIES}> ?triple FILTER(isTRIPLE(?triple))`;
+export const TEXT_COUNTS = {
+  triples: `SELECT (COUNT(*) AS ?n) { ${everyGraph("?s ?p ?o")} }`,
+  provenance: `SELECT (COUNT(*) AS ?n) { ${everyGraph(`?r <${ATTR}provenance> ?from FILTER EXISTS { ${REIFIER} }`)} }`,
+  marked: `SELECT (COUNT(*) AS ?n) { SELECT DISTINCT ?graph ?triple { ${everyGraph(`?r <${ATTR}inferred> true . ${REIFIER}`)} } }`,
 };
+
+/** The formats of an export: their names, the ending of a file and its media type. */
+export const FORMATS = [
+  { id: "turtle", name: "Turtle", ending: "ttl", type: "text/turtle" },
+  { id: "trig", name: "TriG", ending: "trig", type: "application/trig" },
+  { id: "ntriples", name: "N-Triples", ending: "nt", type: "application/n-triples" },
+  { id: "nquads", name: "N-Quads", ending: "nq", type: "application/n-quads" },
+];
 
 const clock = () => globalThis.performance.now();
 
@@ -312,10 +324,12 @@ SELECT ?case ?code WHERE {
 } ORDER BY ?case ?code`,
   },
   {
-    title: "Correspondences by curator (annotations as reifier triples)",
+    title: "Correspondences by curator (what reifiers say about their triples)",
     text: `${sparqlPrefixes(m)}
 SELECT ?curator (COUNT(*) AS ?correspondences) WHERE {
-  ?r rdf:reifies ?t ; attr:provenance ?curator .
+  VALUES ?equivalent { owl:equivalentClass owl:equivalentProperty }
+  ?clinic ?equivalent ?registry .
+  ?r rdf:reifies <<( ?clinic ?equivalent ?registry )>> ; attr:provenance ?curator .
 } GROUP BY ?curator ORDER BY DESC(?correspondences) ?curator`,
   },
   {
@@ -1173,9 +1187,9 @@ RETURN id(t) AS triple, id(r) AS reifier, property, id(v) AS value ORDER BY trip
 
   // ------------------------------------------------------------ export
 
-  /** A version as RDF text, optionally with the reasoner's entailments, marked `attr:inferred`. The
-   * counts are those of the graph that is written, whatever the format calls things: its `triples`,
-   * the annotations that tell the `provenance` of one, and the triples `marked` as inferred. */
+  /** A version as RDF text, optionally with the reasoner's entailments, marked `attr:inferred`. The counts
+   * are those of the text in any format (`TEXT_COUNTS`); `kept` is how many triples the version counts,
+   * with the entailments if they are written. */
   exportText(version, format = "turtle", inferred = false) {
     const rec = this.record(version);
     let made = null;
@@ -1184,9 +1198,10 @@ RETURN id(t) AS triple, id(r) AS reifier, property, id(v) AS value ORDER BY trip
         if (inferred) made = this.cg.call("ontology_materialize", { index: rec.reasoner.index, message: "materialize" });
         return this.cg.call("rdf_serialize", { snapshot: (made ?? rec).snapshot, format, prefixes: this.prefixes }).data;
       }, this.now);
-      const triples = made ? numeric(this.cg.query(made.snapshot, TRIPLE_COUNT).rows[0][0]) : rec.triples;
+      const kept = made ? numeric(this.cg.query(made.snapshot, TRIPLE_COUNT).rows[0][0]) : rec.triples;
       const count = (query) => Number(this.cg.call("sparql_query", { snapshot: (made ?? rec).snapshot, query }).results.bindings[0].n.value);
-      return { data, ms, triples, provenance: count(ANNOTATION_COUNTS.provenance), marked: count(ANNOTATION_COUNTS.marked), format, inferred };
+      const { triples, provenance, marked } = TEXT_COUNTS;
+      return { data, ms, triples: count(triples), kept, provenance: count(provenance), marked: count(marked), format, inferred };
     } finally {
       if (made) this.cg.release([made.snapshot]);
     }
