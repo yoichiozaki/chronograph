@@ -702,12 +702,14 @@ fn read_retrying(path: &Path) -> io::Result<Vec<u8>> {
 /// `ready` checks what the new file relies on. It runs once the temporary file exists, which
 /// tells a garbage collection to wait for this writer (see [`gc`]). A collection that has waited
 /// long enough removes the temporary file; then the rename fails and everything starts again.
+///
+/// Returns `false`, and leaves everything as it is, if there is a directory at `path`.
 fn write_atomic(
     path: &Path,
     data: &[u8],
     keep_existing: bool,
     ready: impl Fn() -> Result<()>,
-) -> Result<()> {
+) -> Result<bool> {
     let dir = parent_dir(path);
     let mut restarts = 0;
     loop {
@@ -737,7 +739,11 @@ fn write_atomic(
             if keep_existing && path.exists() {
                 return Ok(false);
             }
-            fs::rename(&tmp, path).map(|()| true)
+            match fs::rename(&tmp, path) {
+                // Windows only says that the access is denied, as it does for other reasons.
+                Err(_) if path.is_dir() => Err(io::ErrorKind::IsADirectory.into()),
+                renamed => renamed.map(|()| true),
+            }
         });
         match renamed {
             Ok(true) => {
@@ -754,13 +760,16 @@ fn write_atomic(
             }
             Err(e) => {
                 let _ = fs::remove_file(&tmp);
-                return Err(io_error(path, e));
+                return match e.kind() {
+                    io::ErrorKind::IsADirectory => Ok(false),
+                    _ => Err(io_error(path, e)),
+                };
             }
         }
     }
     #[cfg(test)]
     tests::step("write: done");
-    sync_dir(dir)
+    sync_dir(dir).map(|()| true)
 }
 
 /// A ref file as it was read. Writers replace or delete such a file, but never change it.
@@ -898,26 +907,17 @@ fn try_sync_dir(dir: &Path) -> io::Result<()> {
 
 /// Creates directory `dir` and its missing ancestors, syncing the parent of every directory it
 /// creates (see [`sync_dir`]), so that each new directory is durable before anything is written
-/// into it. Starts again if another writer removes one of them meanwhile
-/// ([`Repository::prune_ref_dirs`]).
+/// into it.
 fn create_dirs(dir: &Path) -> Result<()> {
-    let mut attempts = 0;
-    loop {
-        let is_there = |dir: &Path| dir.as_os_str().is_empty() || dir.is_dir();
-        let missing: Vec<&Path> = dir.ancestors().take_while(|d| !is_there(d)).collect();
-        let mut from_above = missing.iter().rev();
-        match from_above.try_for_each(|d| create_dir(d).map_err(|e| (*d, e))) {
-            // Unless the whole path does not exist, the one above was there a moment ago.
-            Err((_, e))
-                if e.kind() == io::ErrorKind::NotFound
-                    && missing.last().is_some_and(|d| d.parent().is_some())
-                    && attempts < 100 =>
-            {
-                attempts += 1;
-            }
-            done => return done.map_err(|(d, e)| io_error(d, e)),
-        }
-    }
+    try_create_dirs(dir).map_err(|(at, e)| io_error(at, e))
+}
+
+/// [`create_dirs`] for callers that act on the kind of the error.
+fn try_create_dirs(dir: &Path) -> std::result::Result<(), (&Path, io::Error)> {
+    let is_there = |dir: &Path| dir.as_os_str().is_empty() || dir.is_dir();
+    let missing: Vec<&Path> = dir.ancestors().take_while(|d| !is_there(d)).collect();
+    let mut from_above = missing.into_iter().rev();
+    from_above.try_for_each(|d| create_dir(d).map_err(|e| (d, e)))
 }
 
 /// Creates directory `dir` and syncs the one it is in; `NotFound` if either is not there (any more).
@@ -974,27 +974,56 @@ fn entries_in(dir: &Path) -> io::Result<Vec<(OsString, bool)>> {
     }
 }
 
-/// Removes directory `dir` and its subdirectories if none of them holds a file; otherwise keeps
-/// every directory that holds one and returns a file, which is a lock file only if all of them are.
-fn remove_empty_dirs(dir: &Path) -> io::Result<Option<PathBuf>> {
-    let mut lock = None;
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let held = if entry.file_type()?.is_dir() {
-            remove_empty_dirs(&entry.path())?
-        } else {
-            Some(entry.path())
-        };
-        if held.as_deref().is_some_and(is_lock) {
-            lock = held;
-        } else if held.is_some() {
+/// What keeps a directory of refs from being removed, the most telling first.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum Held {
+    Ref,
+    /// The lock file of a writer that is at work, or has left it behind.
+    Lock(PathBuf),
+    /// Something else: the temporary file of a writer that was interrupted, say.
+    Other(PathBuf),
+}
+
+/// Removes directory `dir`, where the refs below `name` are, with all directories in it if none of
+/// them holds a file. Otherwise keeps those that hold one, and returns what it is.
+fn clear_dirs(dir: &Path, name: &str) -> io::Result<Option<Held>> {
+    let mut attempts = 0;
+    loop {
+        let mut held = None;
+        for (entry, is_dir) in entries_in(dir)? {
+            let path = dir.join(&entry);
+            let name = format!("{name}/{}", entry.to_string_lossy());
+            let found = if is_dir {
+                clear_dirs(&path, &name)?
+            } else if is_lock(&path) {
+                Some(Held::Lock(path))
+            } else if check_ref_name(&name).is_ok() {
+                Some(Held::Ref)
+            } else {
+                Some(Held::Other(path))
+            };
+            if found == Some(Held::Ref) {
+                return Ok(found);
+            }
+            held = held.into_iter().chain(found).min();
+        }
+        if held.is_some() {
             return Ok(held);
         }
+        match retrying(|| remove_empty_dir(dir)) {
+            // Another writer has put something in it.
+            Err(e) if e.kind() == io::ErrorKind::DirectoryNotEmpty && attempts < 100 => {
+                attempts += 1;
+            }
+            // Another writer has removed it.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            // A link stays. Otherwise this is a file now.
+            Err(e) if e.kind() == io::ErrorKind::NotADirectory => {
+                return Ok(dir.is_dir().then(|| Held::Other(dir.to_path_buf())));
+            }
+            removed => return removed.map(|()| None),
+        }
     }
-    if lock.is_none() {
-        remove_empty_dir(dir)?;
-    }
-    Ok(lock)
 }
 
 /// Removes directory `dir` if it is empty. A link to a directory stays: Windows would remove the
@@ -1007,6 +1036,13 @@ fn remove_empty_dir(dir: &Path) -> io::Result<()> {
         ));
     }
     fs::remove_dir(dir)
+}
+
+/// What the file or directory at `path` is called below `dir`, with `/` on every platform.
+pub(crate) fn name_below(dir: &Path, path: &Path) -> Option<String> {
+    let parts = path.strip_prefix(dir).ok()?.iter();
+    let parts: Vec<_> = parts.map(|part| part.to_string_lossy()).collect();
+    Some(parts.join("/"))
 }
 
 /// Whether this is the name of a lock file.
@@ -1036,7 +1072,14 @@ impl LockFile {
                     std::thread::sleep(pause);
                     pause = (pause * 2).min(Duration::from_millis(20));
                 }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    return Ok(None);
+                }
                 Err(e) => return Err(io_error(&path, e)),
             }
         }
@@ -1341,9 +1384,13 @@ impl Repository {
         bytes: &[u8],
         keep_existing: bool,
     ) -> Result<()> {
-        write_atomic(path, bytes, keep_existing, || {
+        let written = write_atomic(path, bytes, keep_existing, || {
             links.iter().try_for_each(|link| self.require(link))
-        })
+        })?;
+        match written {
+            true => Ok(()),
+            false => Err(io_error(path, io::ErrorKind::IsADirectory.into())),
+        }
     }
 
     fn loaded(&self) -> MutexGuard<'_, HashMap<CommitId, Remembered>> {
@@ -1733,7 +1780,8 @@ impl Repository {
     /// Checks that ref `name` can be created: no ref, and no directory of refs, may have the same
     /// name in other letters' case, because many file systems take the two for one file. The rule
     /// is the same on every file system, so that a repository can be copied to any other
-    /// (`InvalidArgument`). Nor can a ref be nested below another (`Io`).
+    /// (`InvalidArgument`). Nor can a ref be nested below another (`Io`). `Locked` if there is no
+    /// such ref, but somebody holds the lock of one and may be about to create it.
     fn check_new_ref(&self, name: &str) -> Result<()> {
         match self.obstacle(name)? {
             None => Ok(()),
@@ -1746,26 +1794,10 @@ impl Repository {
         }
     }
 
-    /// Checks that nobody holds the lock of a ref with another spelling of `name` or of the
-    /// directories in it (`Locked`). Where the file system tells case apart, such a writer has
-    /// another lock than the one that creates `name`, and it keeps it until its ref is there.
-    fn check_other_locks(&self, name: &str) -> Result<()> {
-        let mut dir = self.root.join("refs");
-        for part in name.split('/') {
-            for (found, _) in entries_in(&dir).map_err(|e| io_error(&dir, e))? {
-                let other = found.to_str().and_then(|found| found.strip_suffix(".lock"));
-                if other.is_some_and(|other| other != part && other.eq_ignore_ascii_case(part)) {
-                    return Err(Error::Locked(dir.join(found).display().to_string()));
-                }
-            }
-            dir.push(part);
-        }
-        Ok(())
-    }
-
-    /// What keeps ref `name` from being created, if anything does. An empty directory left behind
-    /// is no obstacle and is removed.
-    pub(crate) fn obstacle(&self, name: &str) -> Result<Option<Obstacle>> {
+    /// What keeps ref `name` from being created, if anything does: a ref rather than a lock, and
+    /// that rather than something else. Empty directories left behind are no obstacle and are
+    /// removed.
+    fn obstacle(&self, name: &str) -> Result<Option<Obstacle>> {
         let refuse = |why: String| {
             let why = format!("ref {name:?} cannot be created: {why}");
             Ok(Some(Obstacle::Name(why)))
@@ -1777,41 +1809,83 @@ impl Repository {
             return refuse("names ending with \".lock\" are lock files".into());
         }
         let nested = |path: PathBuf, while_what: String| {
-            let message = format!("ref {name:?} cannot be created while {while_what}");
+            let message = format!("{REFUSED}{name:?} cannot be created while {while_what}");
             Ok(Some(Obstacle::Nested(path, message)))
         };
-        let mut path = self.root.join("refs");
+        let refs = self.root.join("refs");
+        let left = |file: PathBuf| {
+            let called = name_below(&refs, &file).unwrap_or_default();
+            let why = match called.ends_with(".tmp") {
+                true => " (an interrupted writer left it behind; a garbage collection deletes it)",
+                false => "",
+            };
+            nested(file, format!("{called:?} exists{why}"))
+        };
+        let mut held = None;
+        let mut dir = refs.clone();
         let mut above = String::new();
-        for part in name.split('/') {
-            for (found, _) in entries_in(&path).map_err(|e| io_error(&path, e))? {
-                if found != part && found.eq_ignore_ascii_case(part) {
-                    match remove_empty_dirs(&path.join(&found)) {
-                        Ok(None) => {}
-                        Ok(Some(lock)) if is_lock(&lock) => return Ok(Some(Obstacle::Lock(lock))),
-                        _ if !path.join(&found).exists() => {}
-                        _ => {
-                            return refuse(format!(
-                                "\"{above}{}\" exists, and names that differ only in letter case \
-                                 are the same file on many systems",
-                                found.to_string_lossy()
-                            ));
-                        }
-                    }
+        let mut parts = name.split('/').peekable();
+        while let Some(part) = parts.next() {
+            let is_last = parts.peek().is_none();
+            // Everything that concerns this part of the name, under its real name: a file can open
+            // under others.
+            let mut entries = entries_in(&dir).map_err(|e| io_error(&dir, e))?;
+            entries.retain(|(found, _)| {
+                let found = found.to_string_lossy();
+                let found = found.strip_suffix(".lock").unwrap_or(&found);
+                found.eq_ignore_ascii_case(part)
+            });
+            entries.sort();
+            let mut goes_on = false;
+            for (found, is_dir) in entries {
+                let path = dir.join(&found);
+                let found = found.to_string_lossy();
+                let is_same = found == part;
+                let in_the_way = if let Some(locked) = found.strip_suffix(".lock") {
+                    // The lock of the whole name is the one that its writer takes itself.
+                    (locked != part || !is_last).then_some(Held::Lock(path))
+                } else if is_same && is_dir != is_last {
+                    // The directory that the ref goes into, or the ref itself.
+                    goes_on = is_dir;
+                    None
+                } else if is_dir {
+                    clear_dirs(&path, &format!("{above}{found}")).map_err(|e| io_error(&path, e))?
+                } else if path.is_file() {
+                    Some(Held::Ref)
+                } else {
+                    // Gone, or a link that leads nowhere.
+                    let is_there = fs::symlink_metadata(&path).is_ok();
+                    is_there.then_some(Held::Other(path))
+                };
+                if in_the_way != Some(Held::Ref) {
+                    held = held.into_iter().chain(in_the_way).min();
+                    continue;
                 }
+                let path = dir.join(&*found);
+                let found = format!("{above}{found}");
+                return if !is_same {
+                    refuse(format!(
+                        "{found:?} exists, and names that differ only in letter case are the same \
+                         file on many systems"
+                    ))
+                } else if is_last {
+                    nested(path, "refs nested below it exist".into())
+                } else {
+                    nested(path, format!("ref {found:?} exists"))
+                };
             }
-            path.push(part);
+            if !goes_on {
+                break;
+            }
+            dir.push(part);
             above.push_str(part);
-            if above != name {
-                if path.is_file() {
-                    return nested(path, format!("ref {above:?} exists"));
-                }
-                above.push('/');
-            }
+            above.push('/');
         }
-        if path.is_dir() && !matches!(remove_empty_dirs(&path), Ok(None)) && path.is_dir() {
-            return nested(path, "refs nested below it exist".into());
+        match held {
+            Some(Held::Lock(lock)) => Ok(Some(Obstacle::Lock(lock))),
+            Some(Held::Other(file)) => left(file),
+            _ => Ok(None),
         }
-        Ok(None)
     }
 
     /// Every ref and the commit it points to, sorted by name.
@@ -1820,9 +1894,20 @@ impl Repository {
         // The directories still to be read, and what the names of the refs in them begin with.
         let mut dirs = vec![(self.root.join("refs"), String::new())];
         while let Some((dir, above)) = dirs.pop() {
+            #[cfg(test)]
+            tests::look("listing");
             let entries = match read_entries(&dir) {
-                // Removed meanwhile with the last ref in it (see `prune_ref_dirs`).
-                Err(e) if e.kind() == io::ErrorKind::NotFound && !above.is_empty() => continue,
+                // Removed meanwhile with the last ref in it (see `prune_ref_dirs`), and perhaps a
+                // ref has its name now.
+                Err(e)
+                    if !above.is_empty()
+                        && matches!(
+                            e.kind(),
+                            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                        ) =>
+                {
+                    continue;
+                }
                 other => other.map_err(|e| io_error(&dir, e))?,
             };
             for (entry, is_dir) in entries {
@@ -1862,8 +1947,8 @@ impl Repository {
     ///
     /// Many file systems ignore the case of names, so on every one of them a ref cannot be
     /// created beside a ref or a directory of refs whose name differs from its own only in case
-    /// (`InvalidArgument`). While another writer holds the lock of such a ref, this waits as it does
-    /// for the lock of `name`.
+    /// (`InvalidArgument`). Creating a ref waits for whoever holds the lock of a ref that cannot
+    /// exist beside it, for one reason or the other, as it does for the lock of `name`.
     pub fn update_ref(
         &self,
         name: &str,
@@ -1871,11 +1956,14 @@ impl Repository {
         expected: Option<CommitId>,
     ) -> Result<()> {
         let begun = Instant::now();
-        let mut pause = 1000;
+        let (mut pause, mut disturbed) = (1000, 0);
         loop {
             let patience = self.lock_timeout.saturating_sub(begun.elapsed());
             match self.try_update_ref(name, new, expected, patience) {
-                // Two writers that create other spellings of a name have given way to each other.
+                Ok(Attempt::Done) => return Ok(()),
+                Ok(Attempt::Disturbed(_)) if disturbed < 100 => disturbed += 1,
+                Ok(Attempt::Disturbed(e)) => return Err(e),
+                // Two writers that create refs that exclude each other have given way to each other.
                 // Pauses of random length let one of them go first.
                 Err(Error::Locked(_)) if begun.elapsed() < self.lock_timeout => {
                     use std::hash::BuildHasher;
@@ -1883,84 +1971,84 @@ impl Repository {
                     std::thread::sleep(Duration::from_micros(random % pause));
                     pause = (pause * 2).min(20_000);
                 }
-                done => return done,
+                Err(e) => return Err(e),
             }
         }
     }
 
     /// [`Repository::update_ref`], waiting for the ref's own lock as long as `patience` lasts. If
-    /// another writer may be about to create a ref with another spelling of a name that this one
-    /// creates, it gives up its lock and fails at once (`Locked`).
+    /// somebody holds the lock of a ref that cannot exist beside the one that this creates, it gives
+    /// up its lock and fails at once (`Locked`), so that no two writers wait for each other.
     fn try_update_ref(
         &self,
         name: &str,
         new: Option<CommitId>,
         expected: Option<CommitId>,
         patience: Duration,
-    ) -> Result<()> {
+    ) -> Result<Attempt> {
         let path = self.ref_path(name)?;
         if let Some(id) = new
             && !self.contains(id)
         {
             return Err(Error::CommitNotFound(id.to_string()));
         }
-        if new.is_some() && expected.is_none() && self.get_ref(name)?.is_none() {
-            // Before a directory is created for it; the check that counts is under the lock.
-            self.check_new_ref(name)?;
-        }
+        let conflict = |actual: Option<CommitId>| Error::RefConflict {
+            name: name.into(),
+            expected: expected.map(|c| c.to_string()),
+            actual: actual.map(|c| c.to_string()),
+        };
         let dir = path.parent().expect("refs live in a directory");
-        if (new.is_none() || expected.is_some()) && !dir.is_dir() {
-            // Without its directory the ref does not exist: nothing to lock, move or delete.
-            return match expected {
-                None => Ok(()),
-                Some(e) => Err(Error::RefConflict {
-                    name: name.into(),
-                    expected: Some(e.to_string()),
-                    actual: None,
-                }),
-            };
+        let creates = new.is_some() && expected.is_none();
+        if creates {
+            if self.get_ref(name)?.is_none() {
+                // Before a directory is created, which would be in the way of a ref of that name;
+                // the check that counts is under the lock.
+                self.check_new_ref(name)?;
+            }
+            if let Err((at, e)) = try_create_dirs(dir) {
+                return match e.kind() {
+                    // Another writer has removed a directory with the last ref in it, or has
+                    // created a ref in its place.
+                    io::ErrorKind::NotFound
+                    | io::ErrorKind::AlreadyExists
+                    | io::ErrorKind::NotADirectory => Ok(Attempt::Disturbed(io_error(at, e))),
+                    _ => Err(io_error(at, e)),
+                };
+            }
+            #[cfg(test)]
+            tests::look("dirs");
         }
         let mut lock = path.clone().into_os_string();
         lock.push(".lock");
-        let lock = PathBuf::from(lock);
-        let mut attempts = 0;
-        let held = loop {
-            create_dirs(dir)?;
-            #[cfg(test)]
-            tests::look("dirs");
-            match LockFile::acquire(lock.clone(), patience)? {
-                Some(held) => break held,
-                // A writer removed the (empty) directory meanwhile: create it again.
-                None if attempts < 100 => attempts += 1,
-                None => return Err(io_error(dir, io::ErrorKind::NotFound.into())),
-            }
+        let Some(held) = LockFile::acquire(PathBuf::from(lock), patience)? else {
+            let gone = || io_error(dir, io::ErrorKind::NotFound.into());
+            return match expected {
+                _ if creates => Ok(Attempt::Disturbed(gone())),
+                // Without its directory the ref does not exist: nothing to move or delete.
+                None => Ok(Attempt::Done),
+                Some(_) => Err(conflict(None)),
+            };
         };
         #[cfg(test)]
         tests::step("ref: locked");
         let actual = self.get_ref(name)?;
-        if actual != expected {
-            return Err(Error::RefConflict {
-                name: name.into(),
-                expected: expected.map(|c| c.to_string()),
-                actual: actual.map(|c| c.to_string()),
-            });
-        }
-        if actual.is_none() {
-            // Nothing to delete (`path` may be the directory of other refs, which stay), or a
-            // name that cannot be created. Whoever no longer holds the lock of another spelling has
-            // its ref in place, so look for locks first.
-            let refused = match new {
-                Some(_) => self
-                    .check_other_locks(name)
-                    .and_then(|()| self.check_new_ref(name))
-                    .err(),
-                None => None,
-            };
-            if new.is_none() || refused.is_some() {
+        let refused = if actual != expected {
+            Some(conflict(actual))
+        } else if creates {
+            // Every other writer has left its lock before it looks, too, so one of the two sees the
+            // other. A lock that is gone at the first look has given way to its ref at the second.
+            let look = || self.check_new_ref(name);
+            look().and_then(|()| look()).err()
+        } else {
+            None
+        };
+        if refused.is_some() || new.is_none() && actual.is_none() {
+            if actual.is_none() {
+                // `path` may be the directory of other refs, which stay.
                 drop(held);
                 self.prune_ref_dirs(dir);
-                return refused.map_or(Ok(()), Err);
             }
+            return refused.map_or(Ok(Attempt::Done), Err);
         }
         if let Some(old) = actual
             && new != actual
@@ -1974,11 +2062,18 @@ impl Repository {
             Some(id) => {
                 let content = format!("{id}\n");
                 let written = write_atomic(&path, content.as_bytes(), false, || self.require(id));
-                if written.is_err() && actual.is_none() {
+                if creates && !matches!(written, Ok(true)) {
                     drop(held);
                     self.prune_ref_dirs(dir);
                 }
-                written
+                Ok(match written? {
+                    true => Attempt::Done,
+                    // Somebody is about to create a ref below this one, and will see the lock.
+                    false => {
+                        let is_dir = io::ErrorKind::IsADirectory;
+                        Attempt::Disturbed(io_error(&path, is_dir.into()))
+                    }
+                })
             }
             None => {
                 match retrying(|| fs::remove_file(&path)) {
@@ -1992,7 +2087,7 @@ impl Repository {
                 }
                 drop(held);
                 self.prune_ref_dirs(dir);
-                Ok(())
+                Ok(Attempt::Done)
             }
         }
     }
@@ -2423,14 +2518,34 @@ impl Repository {
     }
 }
 
+/// How an attempt to update a ref ends if nothing speaks against it.
+enum Attempt {
+    Done,
+    /// Another writer has created or removed something on the way, which has led to this error.
+    Disturbed(Error),
+}
+
 /// What keeps a ref from being created (see [`Repository::obstacle`]), and how that is said.
-pub(crate) enum Obstacle {
+enum Obstacle {
     /// Its name, which not every file system can tell from another.
     Name(String),
-    /// Another ref at this path, or refs in the directory there: `a` and `a/b` cannot both exist.
+    /// Another ref at this path, refs in the directory there (`a` and `a/b` cannot both exist), or
+    /// a file that is neither a ref nor a lock and keeps such a directory from being removed.
     Nested(PathBuf, String),
-    /// The lock file of a writer that may be about to create a ref with another spelling.
+    /// The lock file of a writer that may be about to create a ref that excludes this one.
     Lock(PathBuf),
+}
+
+/// How the message of [`Obstacle::Nested`] begins.
+const REFUSED: &str = "ref ";
+
+/// Why a ref cannot be created beside what there is, if `error` says that. A server passes it on to
+/// its clients, which may not know paths and errors of its file system.
+pub(crate) fn refusal(error: &Error) -> Option<&str> {
+    match error {
+        Error::Io { message, .. } if message.starts_with(REFUSED) => Some(message),
+        _ => None,
+    }
 }
 
 /// `tip` as the last version of a history that begins at `cut`, one of its ancestors (see
@@ -3248,13 +3363,14 @@ mod tests {
             (refs("main", "MAIN"), &["main", "MAIN"][..]),
             (refs("team/x", "Team/x"), &["team/x", "Team/x", "team/X"]),
             (refs("team/x", "team/X"), &["team/x", "team/X"]),
+            (refs("team/x", "team"), &["team/x", "team"]),
             (
                 [None, Some(("x.lock", "")), Some(("x.lock", "1\n")), None],
                 &["x.LOCK"],
             ),
         ] {
             for begin in states.into_iter().skip(1) {
-                for (at, end) in (0..4).flat_map(|at| states.map(|end| (at, end))) {
+                for (at, end) in (0..6).flat_map(|at| states.map(|end| (at, end))) {
                     check(names, begin, &[(at, end)], false);
                 }
             }
@@ -3283,8 +3399,8 @@ mod tests {
         }
     }
 
-    /// While one writer creates a ref, another one cannot create it with another spelling, also
-    /// where the two have different lock files.
+    /// While one writer creates a ref, another one waits that would create one that excludes it: the
+    /// same with another spelling, or one above or below it. The two have different lock files.
     #[test]
     fn a_ref_is_not_created_beside_one_that_is_being_created() {
         let tmp = TempDir::new("spellings");
@@ -3297,6 +3413,10 @@ mod tests {
             ("Team/x", "team/y"),
             ("a", "A/b"),
             ("A/b", "a"),
+            ("a", "a/b"),
+            ("a/b", "a"),
+            ("a", "a/b/c"),
+            ("a/b/c", "a"),
         ]
         .into_iter()
         .enumerate()
@@ -3339,7 +3459,7 @@ mod tests {
                 count.set(0);
                 let hook = move |step: &str| {
                     if step == "dirs" {
-                        if count.get() == at && remove_empty_dirs(&dir).is_ok() && again {
+                        if count.get() == at && clear_dirs(&dir, "p").is_ok() && again {
                             fs::create_dir_all(dir.join("q")).unwrap();
                         }
                         count.set(count.get() + 1);
@@ -3356,6 +3476,53 @@ mod tests {
         }
         // Before and after each of the two directories is created, and before the lock file is.
         assert_eq!(steps.get(), 5);
+    }
+
+    /// Somebody who does not look for locks, as earlier versions do not, puts a directory in the
+    /// place of a ref that is being created, or a ref in it, or a ref in the place of its directory.
+    #[test]
+    fn a_ref_is_created_or_refused_whatever_comes_into_its_way() {
+        let tmp = TempDir::new("way");
+        let repo = Repository::init(tmp.0.join("r")).unwrap();
+        let id = repo.store(&Graph::directed().commit("root")).unwrap();
+        let refs = repo.path().join("refs");
+        for (name, other, is_ref) in [("a", "a/q", false), ("a", "a/q", true), ("a/b", "a", true)] {
+            let (steps, mut at, mut refused) = (Rc::new(Cell::new(0)), 0, 0);
+            while at <= steps.get() {
+                let (count, path) = (steps.clone(), refs.join(other));
+                count.set(0);
+                let hook = move |_: &str| {
+                    if count.get() == at {
+                        // Not possible any more once the ref or its directory is there.
+                        let dir = if is_ref { parent_dir(&path) } else { &path };
+                        let _ = fs::create_dir_all(dir);
+                        if is_ref {
+                            let _ = fs::write(&path, format!("{id}\n"));
+                        }
+                    }
+                    count.set(count.get() + 1);
+                };
+                LOOKS.set(true);
+                let made = interleaved(hook, || repo.update_ref(name, Some(id), None));
+                LOOKS.set(false);
+                let there: Vec<String> = repo.refs().unwrap().into_iter().map(|r| r.0).collect();
+                if let Err(e) = &made {
+                    assert!(
+                        is_ref && refusal(e).is_some(),
+                        "{name}, {other}, {at}: {e:?}"
+                    );
+                    refused += 1;
+                }
+                let wanted = if made.is_ok() { name } else { other };
+                assert_eq!(there, [wanted], "{name}, {other}, {at}");
+                repo.update_ref(wanted, None, Some(id)).unwrap();
+                at += 1;
+            }
+            assert!(
+                at > 5 && (refused > 0) == is_ref,
+                "{name}, {other}: {refused} of {at}"
+            );
+        }
     }
 
     /// On Windows, a program that reads a file can keep others from deleting it meanwhile.

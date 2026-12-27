@@ -872,6 +872,10 @@ Versioned knowledge graphs, live queries and exact optimization
   a ref that cannot exist beside one of the server's (`a/b` beside `a`) says so, as with a local
   repository, where it reported `HTTP 500`. Creating a nested ref no longer fails with a file-system
   error when another writer deletes the last other ref in one of its directories at that moment.
+  Writers that create `a` and `a/b` at the same moment no longer get such an error either: one of
+  them creates its ref, and the other one is told that it exists. What a crash leaves in the way of a
+  new ref is called a lock file or a temporary file, with its name, and no longer a nested ref, and
+  a server names the lock file, too (#542).
   On Windows, a program that reads a lock file at the wrong moment (a virus scanner, say) no longer
   makes it stay behind, which kept out every writer until somebody deleted it.
 
