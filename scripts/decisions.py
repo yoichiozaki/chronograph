@@ -5,14 +5,21 @@ An entry keeps its number: other pages, the changelog and comments in the source
 written (scripts/build_site.py). GitHub counts the items of a list itself, so there the numbers are
 right only if the entries stand in their order without a gap, or if a list starts anew after one.
 tests/scripts/test_documents.py checks all of this.
+
+    python scripts/decisions.py          # what is wrong with the numbers of the log
+    python scripts/decisions.py --sort   # puts the entries in order (branches append theirs side by side)
 """
 
 from __future__ import annotations
 
+import argparse
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+from pathlib import Path
 
 LOG = "docs/decisions.md"
+# What starts a new list where a number is missing.
+BREAK = "\n<!-- -->\n\n"
 ENTRY = re.compile(r"^(\d+)\. ", re.MULTILINE)
 REFERENCE = re.compile(r"\b[Dd]ecisions?\s+\d+(?:(?:\s*[,\u2013-]|\s+and|\s+to)\s*\d+)*\b")
 
@@ -48,12 +55,30 @@ def problems(log: str, texts: Mapping[str, str]) -> list[str]:
         if number <= last:
             found.append(f"decision {number} stands after decision {last}")
         elif number != shown:
-            found.append(f"GitHub shows decision {number} as {shown}: a line like <!-- --> before it starts a new list")
+            found.append(
+                f"GitHub shows decision {number} as {shown}: a line like {BREAK.strip()} before it starts a new list"
+            )
         last = max(last, number)
     known = {number for number, _ in own}
     for name, text in texts.items():
         found += [f"{name}: decision {number} has no entry" for number in sorted(set(referred(text)) - known)]
     return found
+
+
+def ordered(log: str) -> str:
+    """The log with its entries in the order of their numbers, and with a new list after every gap."""
+    head, *found = re.split(r"^(?=\d+\. )", log, flags=re.MULTILINE)
+    texts = {}
+    for entry in found:
+        number = int(entry.partition(".")[0])
+        if number in texts:
+            raise ValueError(f"two decisions have the number {number}")
+        texts[number] = entry.removesuffix(BREAK).rstrip("\n") + "\n"
+    out, last = head, 0
+    for number in sorted(texts):
+        out += ("" if number == last + 1 or not last else BREAK) + texts[number]
+        last = number
+    return out
 
 
 def linked(reference: str, address: str, known: set[int]) -> str:
@@ -64,3 +89,21 @@ def linked(reference: str, address: str, known: set[int]) -> str:
         if i % 2 and number and int(number[0]) in known:
             parts[i] = f'<a href="{address}#decision-{int(number[0])}">{part}</a>'
     return "".join(parts)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--sort", action="store_true", help="write the log with its entries in order")
+    args = parser.parse_args(argv)
+    file = Path(__file__).resolve().parents[1] / LOG
+    log = file.read_text(encoding="utf-8")
+    if args.sort:
+        log = ordered(log)
+        file.write_text(log, encoding="utf-8", newline="\n")
+    found = problems(log, {LOG: log})
+    print("\n".join(found) or f"{len(entries(log))} decisions, each with the number that GitHub shows")
+    return 1 if found else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,7 +1,8 @@
 # Decision log
 
 Short record of reversible decisions and their tradeoffs. Newest last. An entry keeps its number, by
-which other pages refer to it.
+which other pages refer to it; after a merge, `python scripts/decisions.py --sort` puts the entries in
+order.
 
 1. **Names.** Python import name is `chronograph` (mandated). PyPI `chronograph` (1.0.1, 2021) and
    crates.io `chronograph` (0.1.2, 2025) belong to unrelated projects (checked 2026-12-20), so the

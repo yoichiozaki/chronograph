@@ -90,6 +90,28 @@ class Decisions(unittest.TestCase):
         lost = ["page: decision 13 has no entry", "page: decision 14 has no entry"]
         self.assertEqual(decisions.problems(log, {"page": "decisions 12\u201314, and again decision 14"}), lost)
 
+    def test_the_entries_can_be_put_in_order(self) -> None:
+        one, two, five, six = (
+            "1. **One.** a\n",
+            "2. **Two.** b\n    1. c\n\n    d\n",
+            "5. **Five.** e\n",
+            "6. **Six.** f\n",
+        )
+        right = f"# Log\n\nText.\n\n{one}{two}\n<!-- -->\n\n{five}{six}"
+        self.assertEqual(decisions.problems(right, {}), [])
+        for log in (right, f"# Log\n\nText.\n\n{one}{six}{two}{five}", f"# Log\n\nText.\n\n{five}\n{six}{two}\n{one}"):
+            self.assertEqual(decisions.ordered(log), right)
+        with self.assertRaisesRegex(ValueError, "two decisions have the number 5"):
+            decisions.ordered(right + five)
+        # Nothing of the real log is lost, and the site shows the same entries.
+        log = page(decisions.LOG)
+        after = decisions.ordered(log)
+        self.assertEqual(
+            [number for number, _ in decisions.entries(after)], sorted(n for n, _ in decisions.entries(log))
+        )
+        self.assertEqual(sorted(after.replace("<!-- -->", "").split()), sorted(log.replace("<!-- -->", "").split()))
+        self.assertEqual(decisions.problems(after, {}), [])
+
     @pending
     def test_every_entry_is_found_by_its_number(self) -> None:
         pages = [*verify.markdown_pages(), *ROOT.glob("crates/*/src/**/*.rs"), *ROOT.glob("crates/*/tests/*.rs")]
