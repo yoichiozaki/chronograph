@@ -37,13 +37,16 @@ function pairs(flat) {
   return out;
 }
 
+// The states name the damaged lanes and sites that the map draws. It draws no last-mile lanes; `left` tells
+// whether anything is still to be repaired, those included.
+
 /** The network without damage: every lane's goods and nothing missing. The lab makes no report of networks
  * that fall short while they are intact. */
 export function intactState(report, network) {
   return {
     day: 0, unserved: 0, cutOff: 0, lost: 0, short: new Map(),
     goods: applyGoods(new Int32Array(report.geo.lanes.length), report.replay.intact[network]),
-    failed: new Set(), degraded: new Set(), outages: new Set(), isolated: new Set(),
+    failed: new Set(), degraded: new Set(), outages: new Set(), isolated: new Set(), left: false,
   };
 }
 
@@ -67,6 +70,7 @@ export function trackStates(report, rows, network) {
       return {
         day: s.day, unserved: s.unserved, cutOff: s.cut_off, goods, short: pairs(s.short),
         failed: new Set(s.failed), degraded: new Set(s.degraded), outages: new Set(s.outages), isolated: new Set(s.isolated),
+        left: s.failed.length + s.degraded.length + s.outages.length + s.local_failed + s.local_degraded > 0,
       };
     }),
   );
@@ -85,8 +89,8 @@ export function courseStates(report, position, network) {
   const degraded = [...back(e.degraded, c.degraded_until), ...(plan ? pairs(c.plan_degraded) : [])];
   const outages = back(e.outages, c.outages_until);
   const isolated = back(e.isolated_points, plan ? c.isolated_until_after : c.isolated_until).filter(([, k]) => k > 0);
-  const unserved = plan ? c.unserved_after : c.unserved;
-  const steps = new Set([0, days.indexOf(plan ? c.done_after : c.done), ...[...failed, ...degraded, ...outages, ...isolated].map(([, k]) => k)]);
+  const unserved = plan ? c.unserved_after : c.unserved, done = plan ? c.done_after : c.done;
+  const steps = new Set([0, days.indexOf(done), ...[...failed, ...degraded, ...outages, ...isolated].map(([, k]) => k)]);
   for (let k = 1; k <= unserved.length; k++) if ((unserved[k] ?? 0) !== unserved[k - 1]) steps.add(k);
   const left = (elements, k) => new Set(elements.filter(([, until]) => until > k).map(([x]) => x));
   return withLosses(
@@ -95,7 +99,7 @@ export function courseStates(report, position, network) {
       return {
         day: days[k], unserved: unserved[k] ?? 0, goods: null, short: null,
         cutOff: [...cut].reduce((sum, i) => sum + report.geo.sites[i][5], 0),
-        failed: left(failed, k), degraded: left(degraded, k), outages: left(outages, k), isolated: cut,
+        failed: left(failed, k), degraded: left(degraded, k), outages: left(outages, k), isolated: cut, left: days[k] < done,
       };
     }),
   );
@@ -375,9 +379,10 @@ export function repairText(report, before, after) {
   if (back("outages")) parts.push(`${plural(back("outages"), "site")} reopened`);
   const repairs = parts.length ? `${parts.join(", ")}. ` : "Local repairs. ";
   if (after.unserved) return `${repairs}Still ${missing(report, after)}`;
-  const left = after.failed.size + after.degraded.size + after.outages.size;
-  if (before.unserved) return `${repairs}Everything arrives again${left ? "; repairs go on" : ""}.`;
-  return repairs + (left ? "Every delivery arrives; repairs go on." : "Everything is repaired.");
+  const local = !(after.failed.size + after.degraded.size + after.outages.size);
+  const more = after.left ? `; ${local ? "local " : ""}repairs go on` : "";
+  if (before.unserved) return `${repairs}Everything arrives again${more}.`;
+  return repairs + (more ? `Every delivery arrives${more}.` : "Everything is repaired.");
 }
 
 /** One sentence for what the map shows at a position. */

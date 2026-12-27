@@ -47,6 +47,7 @@ const report = {
       [12, "snow", "Snow", 0.6, CIRCLE, 0, [], [1], [], [], 0, 2, 0, 0],
       [13, "flood", "Rain", 0.2, CIRCLE, 0, [], [], [], [], 0, 0, 0, 0],
       [14, "typhoon", "Swell", 0.3, BAND, 0, [], [], [], [], 0, 0, 0, 0],
+      [15, "flood", "Drizzle", 0.4, CIRCLE, 0, [0], [], [], [], 2, 0, 0, 0],
     ],
   },
   quarters: [
@@ -86,6 +87,7 @@ const report = {
       ["", "1", "", "", "", 1, 3, [], [], [], [2, 2]],
       ["", "", "", "", "", 0, 0, [], [], [], []],
       ["", "", "", "", "", 0, 3, [], [], [2, 2], []],
+      ["2", "", "", "", "", 14, 7, [], [], [], []],
     ],
     quarters: [[0, 80, 1, -80], [0, 100, 1, -100]],
     rounds: [[0, 100, 1, -100], [0, 40, 1, -40, 2, -60]],
@@ -271,6 +273,21 @@ test("captions tell what happened, for the network on the map", () => {
   assert.equal(told(quake, "now", day(quake, 0)), "1 slowed, 1 site down. 100 pallets a day do not arrive.");
   assert.equal(told(quake, "now", day(quake, 7)), "1 site reopened. Everything arrives again.");
   assert.equal(told(T.eventTimeline(report, 3), "now", 99), "No trunk or depot lane is hit. Every delivery still arrives.");
+});
+
+test("everything is repaired once the last-mile lanes are, which the map does not draw", () => {
+  // The drizzle cuts a trunk lane for 3 days and two last-mile lanes for 14, with the plan for 7.
+  const drizzle = T.eventTimeline(report, 5);
+  const told = T.NETWORKS.map((n) => T.chapters(report, drizzle, n).slice(1).map((c) => `${c.title}: ${c.text}`));
+  assert.deepEqual(told, [
+    ["Day 3: 1 lane repaired. Every delivery arrives; local repairs go on.", "Day 7: No change on this network.", "Day 14: Local repairs. Everything is repaired."],
+    ["Day 3: 1 lane repaired. Every delivery arrives; local repairs go on.", "Day 7: Local repairs. Everything is repaired.", "Day 14: No change on this network."],
+  ]);
+  // The same from the states of a replay with goods, which count the last-mile lanes, also where goods were short.
+  const state = (short, failed, local) => T.trackStates(report, [[0, short, 0, [], short ? [1, short] : [], failed, [], [], [], local, 0]], "now")[0];
+  assert.equal(T.repairText(report, state(9, [0], 1), state(0, [], 1)), "1 lane repaired. Everything arrives again; local repairs go on.");
+  assert.equal(T.repairText(report, state(9, [0, 1], 0), state(0, [1], 0)), "1 lane repaired. Everything arrives again; repairs go on.");
+  assert.equal(T.repairText(report, state(9, [0], 0), state(0, [], 0)), "1 lane repaired. Everything arrives again.");
 });
 
 test("chapters list the days of an event and the events of a year", () => {
@@ -537,6 +554,18 @@ if (process.argv[2]) {
     });
     assert.equal(compared, 2 * Object.keys(real.replay.events).length);
     assert.ok(compared > 0 || !ofSite);
+  });
+
+  test("no event is said to be repaired before its last repair", () => {
+    const done = ["done", "done_after"].map((name) => real.replay.course_columns.indexOf(name));
+    rows.forEach((row, position) => {
+      const timeline = T.eventTimeline(real, position);
+      T.NETWORKS.forEach((network, i) => {
+        const last = real.replay.courses[position][done[i]];
+        for (const s of timeline.tracks[network]) assert.equal(s.left, s.day < last, `${row[column.label]}, ${network}, day ${s.day}`);
+        for (const c of T.chapters(real, timeline, network)) assert.ok(c.day >= last || !c.text.includes("Everything is repaired."), `${row[column.label]}, ${network}, day ${c.day}: ${c.text}`);
+      });
+    });
   });
 
   test("no replay lets goods use a broken lane", () => {

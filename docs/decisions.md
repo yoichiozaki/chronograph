@@ -1778,6 +1778,12 @@ order.
       day 0 without damage. Rejected: goods on the network that was spared (the sentences about a replay
       would depend on the network on display); hiding the goods of failed lanes in the drawing (all others
       would still be those of an intact network).
+    - **Everything is repaired when the last lane is (#674).** The map draws trunk and depot lanes, and
+      those of the last mile are repaired unseen. The captions took a map without damage for the end of all
+      repairs, 425 times in the shipped report and up to 23 days too early, and told of another repair
+      afterwards. A state knows now whether anything is left to repair, and until then the caption says
+      that local repairs go on. Rejected: drawing the last mile (two lanes for each of 1,282 delivery
+      points); speaking of visible lanes only (whoever watches wants to know whether it is over).
 92. **A call can be stopped anywhere, and nothing shows that it was (0.5, #411).** Ctrl+C had to wait for
     the end of a native call, and a server had no way to give one up. Hundreds of functions, most of which
     cannot fail, would have needed a parameter and an error path for it.
