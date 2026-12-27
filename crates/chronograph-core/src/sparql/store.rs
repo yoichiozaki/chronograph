@@ -724,7 +724,8 @@ impl Store {
         }
         let admitted = match sel {
             GraphSel::Default => !info.named,
-            _ => info.named && sel.admits(split_key(key).1),
+            GraphSel::Named(_) => info.named && sel.admits(split_key(key).1),
+            GraphSel::Union(_) => sel.admits(split_key(key).1),
         };
         if admitted && p.is_none() && info.pred == UNBOUND {
             return Err(Error::InvalidArgument(format!(
@@ -1341,11 +1342,10 @@ impl Keys {
                 }
                 None => Arc::default(),
             };
-            if let Some(predicate) = self.only {
-                self.predicate = predicate;
-            } else if let Some(predicate) = store.predicate_in(key, sel, None)? {
-                self.predicate = predicate;
-            }
+            self.predicate = match self.only {
+                Some(predicate) => predicate,
+                None => (store.predicate_in(key, sel, None)?).expect("a key of these graphs"),
+            };
             let index = &self.index;
             self.triples = self.pairs.len();
             if keys.iter().any(|k| index.no_triples.contains(k)) {

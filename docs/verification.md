@@ -502,6 +502,7 @@ ten. A mutant that is ended at its limit is not caught, whatever its test had pr
 | a query's path of length zero does not read whether the node is in the graph | `updates_validate_what_a_query_connects_to_a_change` (`tests/shacl.rs`) |
 | `OPTIONAL` in a query relies on variables that only later patterns bind | `updates_find_the_dependencies_that_do_not_follow_a_path` (`tests/shacl.rs`) |
 | `LIMIT` and `SAMPLE` in a query take solutions in the order in which the engine finds them | `updates_find_the_dependencies_that_do_not_follow_a_path` (`tests/shacl.rs`) |
+| a query over several graphs misses the triples of the default graph | `queries_read_selected_graphs_as_one_graph` (`tests/shacl.rs`) |
 | a path of length zero does not lead from a given term that the graph does not have to itself | `sparql::prebound::tests::one_plan_for_all_nodes_gives_what_values_insertion_gives` (core unit) |
 | regular expressions let `$` match before a final newline (Perl rather than XPath) | `regex::tests::multi_line_anchors_follow_xpath` (core unit) |
 | case-insensitive character ranges miss the case variants of their characters | `regex::tests::case_insensitivity_follows_case_variants` (core unit) |
