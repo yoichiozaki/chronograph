@@ -12,6 +12,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 import chronograph as cg
+from chronograph.typing import AttrInput
 
 
 def base() -> cg.Snapshot:
@@ -241,7 +242,7 @@ class ImpliedNodes(unittest.TestCase):
         self.assertEqual(cg.merge_changes(ours, theirs, implied_nodes=True), cg.diff(ours, merged))
 
     def test_a_change_set_need_not_name_its_nodes(self) -> None:
-        record = {"attrs": {}, "weight": 1}
+        record: dict[str, AttrInput] = {"attrs": {}, "weight": 1}
         for g, change in (
             (cg.Graph(), cg.Diff(added_edges=[("x", "y", 1)])),
             (cg.Graph(directed=True, multigraph=True), cg.Diff(edge_attr_changes=[("x", "y", "key", None, record)])),
