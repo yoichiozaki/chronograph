@@ -176,8 +176,49 @@ class Runs(unittest.TestCase):
         for process in ("default", "single"):
             del doc[process]["selection"], doc[process]["profile"], doc[process]["seed"]
             del doc[process]["env"]["chronograph_native"], doc[process]["graphs"]["ba"]["content"]
+            (self.out / f"{process}.json").write_text(json.dumps(doc[process]), encoding="utf-8")
+        del doc["meta"]["sums"]
         (self.out / "results.json").write_text(json.dumps(doc), encoding="utf-8")
+        (self.out / "SHA256SUMS").unlink()
+        code, errors = self.run_main("--report", str(self.out))
+        self.assertEqual(code, 0)
+        self.assertIn("has no SHA256SUMS, so nobody can tell whether its files were changed", errors)
+        # What each process of theirs wrote is in a file of its own.
+        doc["default"]["view_build"]["cold_ms"] = 0.5
+        (self.out / "results.json").write_text(json.dumps(doc), encoding="utf-8")
+        code, errors = self.run_main("--report", str(self.out))
+        self.assertEqual(code, 1)
+        self.assertIn("results.json does not have the results of default.json", errors)
+
+    def test_a_report_is_made_from_what_the_run_wrote(self) -> None:
+        self.assertEqual(self.run_main("--run-id", "run")[0], 0)
         self.assertEqual(self.run_main("--report", str(self.out))[0], 0)
+        results, sums = self.out / "results.json", self.out / "SHA256SUMS"
+        kept = {path: path.read_bytes() for path in (results, sums, self.out / "summary.md")}
+
+        def refused(reason: str) -> None:
+            code, errors = self.run_main("--report", str(self.out))
+            self.assertEqual(code, 1)
+            self.assertIn(reason, errors)
+            self.assertEqual((self.out / "summary.md").read_bytes(), kept[self.out / "summary.md"])
+
+        # All of these are possible, so nothing but the digest can tell.
+        for old, new in (
+            ("1000000", "1000001"),
+            ('"equal"', '"equal weight (3)"'),
+            ("0" * 40, "1" * 40),
+            ("0.1", "0.2"),
+        ):
+            with self.subTest(new):
+                changed = kept[results].decode().replace(old, new, 1).encode()
+                self.assertNotEqual(changed, kept[results])
+                results.write_bytes(changed)
+                refused("results.json is not as the run wrote it")
+        results.write_bytes(kept[results])
+        sums.write_bytes(b"")
+        refused("results.json is not as the run wrote it")
+        sums.unlink()
+        refused("SHA256SUMS is missing")
 
     def test_incomplete_and_unequal_results_are_not_reported(self) -> None:
         self.assertEqual(self.run_main("--run-id", "run")[0], 0)
@@ -191,6 +232,7 @@ class Runs(unittest.TestCase):
 
         empty = {process: {**doc, "cases": [], "selection": []} for process, doc in complete.items()}
         many, one = "CHRONOGRAPH_NUM_THREADS=None, not 1", "CHRONOGRAPH_NUM_THREADS=1, not None"
+        no_view, no_time = "did not time the adjacency view of the graph ba", "no positive times of the adjacency view"
         for name, docs, reason in (
             ("nothing measured", empty, "measured no case"),
             ("no rows of one process", broken("single", lambda d: d["cases"].clear()), "measured no case"),
@@ -237,6 +279,12 @@ class Runs(unittest.TestCase):
                 "profile standard, not smoke",
             ),
             ("another seed", broken("default", lambda d: d.update(seed=1)), "seed 1, not 20261221"),
+            ("an impossible graph", broken("single", lambda d: d["graphs"]["grid"].update(m=-1)), "the graph grid as"),
+            ("a view of another graph", broken("default", lambda d: d["view_build"].update(graph="grid")), no_view),
+            ("no view", broken("single", lambda d: d.pop("view_build")), no_view),
+            ("less than no time", broken("default", lambda d: d["view_build"].update(cold_ms=-7)), no_time),
+            ("a view in no time", broken("single", lambda d: d["view_build"].update(warm_ms=0)), no_time),
+            ("a view without a time", broken("default", lambda d: d["view_build"].update(warm_ms=NAN)), no_time),
         ):
             with self.subTest(name):
                 self.docs = docs
@@ -253,6 +301,8 @@ class Runs(unittest.TestCase):
                 self.assertIn(reason, errors)
                 self.assertEqual((self.out / "summary.md").read_bytes(), before["summary.md"])
                 (self.out / "results.json").write_bytes(before["results.json"])
+                # The files of the processes are those of the refused run now, and the report does not need them.
+                self.assertEqual(self.run_main("--report", str(self.out))[0], 0)
 
     def test_every_part_of_a_selection_must_name_a_case(self) -> None:
         def nothing() -> None: ...

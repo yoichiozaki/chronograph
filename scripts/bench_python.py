@@ -10,10 +10,11 @@ scenarios per cohort keep a copy of their distances (taken outside timing) for t
 
 The report (written by the driver, or again with ``--report``) refuses to compare anything
 unless every expected process (each method in every warm-up and measured repetition) exists and
-succeeded, read the run's plan, ran the declared number of scenarios per cohort and verified its
-first ``--verify-limit`` scenarios on every vertex without a mismatch, and no other process's
-files are in the run directory. Its matched table pairs the methods by (cohort, repetition,
-scenario).
+succeeded, read the run's plan, ran the declared number of scenarios per cohort in times that are
+possible and verified its first ``--verify-limit`` scenarios on every vertex without a mismatch, all
+with the same versions, and no other process's files are in the run directory. The driver writes the
+SHA-256 sums of its files at the end, and the report refuses a run whose files have changed since. Its
+matched table pairs the methods by (cohort, repetition, scenario).
 
     python scripts/bench_python.py --driver --profile smoke --methods B,C,D --reps 5
 """
@@ -40,6 +41,10 @@ import verify
 
 ROOT = Path(__file__).resolve().parents[1]
 METHODS = ("B", "C", "D")
+# How each method can have come to its index.
+MODES = {"B": ("build",), "C": ("incremental", "rebuild"), "D": (None,)}
+# The parts of branch→probe. What passes between two of them belongs to the whole only.
+PARTS = ("branch_ns", "edit_ns", "commit_ns", "index_ns", "probe_ns")
 RELEASED = (
     "Result lifetime: every scenario's index, snapshot and writer (B, C) or graph copy and distance "
     "dictionary (D) are destroyed in its timed drop phase; only the verified scenarios keep a copy of "
@@ -310,6 +315,7 @@ def driver(args: argparse.Namespace) -> int:
         "verify_limit": args.verify_limit,
         "plan_sha256": hashlib.sha256(plan.read_bytes()).hexdigest(),
         "started_utc": _dt.datetime.now(_dt.UTC).isoformat(),
+        "sums": verify.SUMS,
     }
     failures = 0
     for rep in range(args.warmup + args.reps):
@@ -353,8 +359,27 @@ def driver(args: argparse.Namespace) -> int:
     manifest["process_failures"] = failures
     manifest["finished_utc"] = _dt.datetime.now(_dt.UTC).isoformat()
     (out / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    verify.write_sums(out, evidence(out))
     valid = report(out)
     return 0 if failures == 0 and valid else 1
+
+
+def evidence(out: Path) -> list[Path]:
+    """The files of a run that its report is made from."""
+    return [out / "manifest.json", out / "plan.json", *sorted((out / "raw").glob("*.json"))]
+
+
+def possible(method: str, record: dict[str, Any]) -> bool:
+    """Whether a record can come from a measurement: no time is negative, the parts of branch→probe do not take
+    longer than the whole, and the index was made in a way that the method has."""
+    total, parts = record.get("branch_to_probe_ns"), [record[part] for part in PARTS if part in record]
+    return (
+        verify.whole(total, 1)
+        and "index_ns" in record
+        and all(map(verify.whole, parts))
+        and sum(parts) <= total
+        and record.get("mode") in MODES[method]
+    )
 
 
 def expected_processes(manifest: dict[str, Any]) -> dict[str, tuple[str, int]]:
@@ -365,10 +390,11 @@ def expected_processes(manifest: dict[str, Any]) -> dict[str, tuple[str, int]]:
 
 def load_run(out: Path) -> tuple[dict[str, Any], dict[tuple[str, int], dict[str, Any]], list[str]]:
     """The manifest, every expected process's result keyed by (method, repetition), and every
-    reason the run cannot be reported (missing, failed, stale or foreign processes, other plans,
-    scenario counts or limits than declared, mismatches or missing verification)."""
+    reason the run cannot be reported (files that were changed, missing, failed, stale or foreign
+    processes, other plans, versions, scenario counts or limits than declared, impossible times,
+    mismatches or missing verification)."""
     manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
-    problems: list[str] = []
+    problems = verify.sum_problems(out, evidence(out), manifest.get("sums"))
     methods, reps, warmup = manifest.get("methods"), manifest.get("reps"), manifest.get("warmup")
     if not isinstance(reps, int) or reps < 1:
         problems.append(f"{reps!r} measured repetitions: nothing was measured")
@@ -393,6 +419,13 @@ def load_run(out: Path) -> tuple[dict[str, Any], dict[tuple[str, int], dict[str,
     cohorts = sorted(c for c in manifest["cohorts"].split(",") if c)
     if sorted(plan["cohorts"]) != cohorts:
         problems.append(f"plan cohorts {sorted(plan['cohorts'])} instead of {cohorts}")
+    for key, want in (
+        ("profile", manifest["profile"]),
+        ("workload", manifest["workload"]),
+        ("generator", manifest.get("generator", "gen-v1")),
+    ):
+        if str(plan.get(key, want)).split("/")[0] != want:
+            problems.append(f"plan of {key} {plan[key]!r} instead of {want!r}")
     vertices = plan["vertices"]
     policy = manifest.get("policy") or "conservative"
     limits = manifest.get("limit_by_method") or {}
@@ -429,6 +462,9 @@ def load_run(out: Path) -> tuple[dict[str, Any], dict[tuple[str, int], dict[str,
             diffs.append("measured another plan")
         if doc.get("mismatches") != 0:
             diffs.append(f"{doc.get('mismatches')!r} mismatches against NetworkX")
+        for key in ("ingest_ns", "first_index_ns"):
+            if not verify.whole(doc.get(key), 1):
+                diffs.append(f"{key} {doc.get(key)!r}")
         names = sorted(c["cohort"] for c in doc.get("cohorts", []))
         if names != cohorts:
             diffs.append(f"cohorts {names}")
@@ -443,6 +479,8 @@ def load_run(out: Path) -> tuple[dict[str, Any], dict[tuple[str, int], dict[str,
             )
             if unverified:
                 diffs.append(f"cohort {c['cohort']}: {unverified} of the first {prefix} scenarios not verified")
+            if odd := sum(not possible(method, r) for r in c["records"]):
+                diffs.append(f"cohort {c['cohort']}: {odd} scenarios with impossible times or modes")
         released = doc.get("released_per_scenario") is True
         lifetimes.add(released)
         if released:
@@ -454,6 +492,10 @@ def load_run(out: Path) -> tuple[dict[str, Any], dict[tuple[str, int], dict[str,
         if diffs:
             problems.append(f"{tag}: {'; '.join(diffs)}")
         docs[(method, rep)] = doc
+    for key, want in (("python", manifest["python"]), ("chronograph", None), ("networkx", None)):
+        versions = {doc.get(key, want) for doc in docs.values()} | ({want} if want else set())
+        if len(versions) > 1:
+            problems.append(f"processes with different versions of {key}: {sorted(map(str, versions))}")
     if len(lifetimes) > 1:
         problems.append(
             "raw data of two harness versions: some processes released each scenario's result in its drop "

@@ -494,7 +494,9 @@ Versioned knowledge graphs, live queries and exact optimization
   metadata and compatibility tags with what the project declares, header by header. Refreshing a
   vendored W3C test suite replaces it as a whole or not at all.
 - **Benchmarks no longer report what they did not measure**: `scripts/bench_library.py` refuses an
-  `--only` that names no case, and runs in which a process misses a case or a repetition.
+  `--only` that names no case, and runs in which a process misses a case or a repetition. A run ends with
+  the SHA-256 sums of its raw data, and the reports (`bench_report.py`, and `--report` of the others) refuse
+  files that have changed since, and times, sizes and counts that are impossible or contradict each other.
   `chronograph-bench storage --edits 1` applies one edit in the `mixed` cohort, not two, and the
   command refuses settings that measure nothing (`--scenarios 0`) or something else than was asked for
   (another method, cohorts of the other kind, flags that it ignores). The benchmarks of the demos refuse

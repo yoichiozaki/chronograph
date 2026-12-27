@@ -8,9 +8,11 @@ scenario branches the base version, applies the scenario's edits, then times ``b
 first; outside the timed blocks every C result is compared with the B result (any difference
 exits non-zero and is recorded as a failure). The control-flow workload ``cfg`` is measured for
 the dominator index (``dom``) only. Raw JSON, a manifest and ``summary.json`` /
-``summary.md`` are written under ``build/bench/<run-id>/``. The summary reports speedups only
-when every process of the run (warm-ups included) succeeded, verified every incremental result
-and measured its slot; otherwise it lists the problems instead (``--report`` re-renders it).
+``summary.md`` are written under ``build/bench/<run-id>/``, with the SHA-256 sums of the first two.
+The summary reports speedups only when every process of the run (warm-ups included) succeeded,
+verified every incremental result, measured its slot on the same graph as the other repetitions and
+did the same counted work, and when all files are as the run wrote them; otherwise it lists the
+problems instead (``--report`` re-renders it).
 
 POSIX:       python3 scripts/bench_indexes.py --profile smoke --reps 1 --warmup 0
 PowerShell:  python scripts\\bench_indexes.py --profile standard
@@ -42,6 +44,8 @@ WORKLOADS = (*bench.WORKLOADS, "cfg")
 COHORTS = ("insert", "delete")
 # Workloads measured for some indexes only: the control-flow graph is the dominator index's.
 ONLY = {"cfg": ("dom",)}
+# What a document says of its graph and its plan.
+GRAPH = ("directed", "vertices", "edges", "requested_edges", "edits_per_scenario")
 
 
 def slots(indexes: Sequence[str], workloads: Sequence[str]) -> list[tuple[str, str]]:
@@ -142,10 +146,26 @@ def expected_processes(manifest: dict) -> dict[str, tuple[int, str, str]]:
     }
 
 
+def work_of(record: dict) -> dict:
+    """What a scenario did, without the times: the same in every repetition."""
+    return {key: value for key, value in record.items() if key not in ("b_ns", "c_ns")}
+
+
+def possible(record: dict) -> bool:
+    """Whether a record can come from a measurement: both times are positive, no count is negative, and there is a
+    reason exactly for a rebuild."""
+    counts = [value for key, value in work_of(record).items() if key not in ("mode", "reason", "c_counters")]
+    return (
+        all(verify.whole(record.get(key), 1) for key in ("b_ns", "c_ns"))
+        and all(map(verify.whole, counts))
+        and record.get("mode") == ("rebuild" if record.get("reason") else "incremental")
+    )
+
+
 def run_problems(manifest: dict, docs: dict[str, dict]) -> list[str]:
     """Why a run cannot be summarized: a failed, missing, foreign or unverified process (warm-ups
-    included), a document that did not measure its slot, or cohorts without the same scenarios in
-    every repetition."""
+    included), a document that did not measure its slot, numbers that no process can have measured, or
+    another graph, other scenarios or other work than in the other repetitions."""
     reps, warmup = manifest.get("reps"), manifest.get("warmup")
     if not isinstance(reps, int) or reps < 1 or not isinstance(warmup, int) or warmup < 0:
         return [f"{reps!r} measured repetitions after {warmup!r} warm-ups: nothing was measured"]
@@ -159,6 +179,8 @@ def run_problems(manifest: dict, docs: dict[str, dict]) -> list[str]:
     generator = manifest.get("generator")
     override = manifest.get("scenario_override")
     scenarios: dict[str, set[int]] = defaultdict(set)
+    graphs: dict[tuple[str, str], dict] = {}
+    work: dict[tuple[str, str, str, int], dict] = {}
     for tag, (rep, index, workload) in expected.items():
         doc = docs.get(tag)
         if doc is None:
@@ -180,6 +202,11 @@ def run_problems(manifest: dict, docs: dict[str, dict]) -> list[str]:
             diffs.append(f"generator {doc.get('generator')!r} instead of {generator!r}")
         if doc.get("verified") is not True:
             diffs.append("incremental results not verified against the fresh build")
+        graph = {key: doc.get(key) for key in GRAPH}
+        if not all(verify.whole(graph[key], 1) for key in ("vertices", "edges", "edits_per_scenario")):
+            diffs.append(f"an impossible graph {graph}")
+        if graphs.setdefault((index, workload), graph) != graph:
+            diffs.append(f"the graph {graph} instead of {graphs[index, workload]} in another repetition")
         cohorts = sorted(c["cohort"] for c in doc.get("cohorts", []))
         if cohorts != sorted(COHORTS):
             diffs.append(f"cohorts {cohorts}")
@@ -188,6 +215,13 @@ def run_problems(manifest: dict, docs: dict[str, dict]) -> list[str]:
             scenarios[f"{index}/{workload}/{c['cohort']}"].add(count)
             if count == 0 or (override and count != override):
                 diffs.append(f"cohort {c['cohort']}: {count} scenarios")
+            if odd := sum(not possible(r) for r in c["records"]):
+                diffs.append(f"cohort {c['cohort']}: {odd} scenarios with impossible numbers")
+            other = 0
+            for i, done in enumerate(map(work_of, c["records"])):
+                other += work.setdefault((index, workload, c["cohort"], i), done) != done
+            if other:
+                diffs.append(f"cohort {c['cohort']}: {other} scenarios with other work than in another repetition")
         if diffs:
             problems.append(f"{tag}: {'; '.join(diffs)}")
     for key, counts in sorted(scenarios.items()):
@@ -210,13 +244,15 @@ def invalid_markdown(manifest: dict, problems: list[str]) -> str:
 
 def report(out_dir: Path) -> bool:
     """Writes summary.json and summary.md of a run directory; False (and a summary that only
-    lists the problems) unless every process of the run succeeded and verified its results."""
+    lists the problems) unless its files are as the run wrote them and every process of the run
+    succeeded and verified its results."""
     manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
-    docs = {
-        p.name.removesuffix(".json"): json.loads(p.read_text(encoding="utf-8"))
-        for p in (out_dir / "raw").glob("*.json")
-    }
-    problems = run_problems(manifest, docs)
+    raw = sorted((out_dir / "raw").glob("*.json"))
+    docs = {}
+    problems = verify.sum_problems(out_dir, [out_dir / "manifest.json", *raw], manifest.get("sums"))
+    if not problems:
+        docs = {p.name.removesuffix(".json"): json.loads(p.read_text(encoding="utf-8")) for p in raw}
+        problems = run_problems(manifest, docs)
     if problems:
         summary: dict = {"manifest": manifest, "valid": False, "problems": problems}
         text = invalid_markdown(manifest, problems)
@@ -224,7 +260,7 @@ def report(out_dir: Path) -> bool:
         # In process order (repetition, index, workload), as the run measured them.
         measured = [docs[tag] for tag, (rep, _, _) in expected_processes(manifest).items() if rep >= manifest["warmup"]]
         summary = {"manifest": manifest, "valid": True, "rows": summarize(measured)}
-        text = markdown(summary["rows"], manifest)
+        text = markdown(summary["rows"], {**manifest, "graph": graph_description(measured)})
     (out_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     (out_dir / "summary.md").write_text(text, encoding="utf-8")
     return not problems
@@ -359,6 +395,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "rustc": subprocess.run(["rustc", "-vV"], env=env, capture_output=True, text=True, check=False).stdout,
         "fingerprint": verify.source_fingerprint(),
         "command": [sys.executable, *sys.argv],
+        "sums": verify.SUMS,
     }
     docs = []
     failures = []
@@ -402,6 +439,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     manifest["finished_utc"] = _dt.datetime.now(_dt.UTC).isoformat()
     manifest["failures"] = failures
     (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    verify.write_sums(out_dir, [out_dir / "manifest.json", *sorted(raw.glob("*.json"))])
     ok = report(out_dir)
     print(f"summary: {out_dir / 'summary.md'} ({len(failures)} failed processes; {'valid' if ok else 'NOT VALID'})")
     return 0 if ok else 1

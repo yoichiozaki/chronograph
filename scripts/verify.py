@@ -54,7 +54,7 @@ from collections import Counter
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import IO, Any
+from typing import IO, Any, TypeGuard
 
 ROOT = Path(__file__).resolve().parents[1]
 EVIDENCE_ROOT = ROOT / "build" / "evidence"
@@ -459,6 +459,40 @@ def new_directory(parent: Path, name: str) -> Path:
         except FileExistsError:
             number += 1
             path = parent / f"{name}-{number}"
+
+
+# The digests of a run's files, as `sha256sum` writes and checks them.
+SUMS = "SHA256SUMS"
+
+
+def sums_of(directory: Path, files: Iterable[Path]) -> dict[str, str]:
+    """The digests of files below a directory, by their names in it."""
+    return {p.relative_to(directory).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest() for p in files}
+
+
+def write_sums(directory: Path, files: Iterable[Path]) -> None:
+    """Writes down the digests of the files of a run, once it has written them all."""
+    lines = [f"{digest}  {name}\n" for name, digest in sums_of(directory, files).items()]
+    (directory / SUMS).write_text("".join(lines), encoding="utf-8", newline="\n")
+
+
+def sum_problems(directory: Path, files: Iterable[Path], promised: object) -> list[str]:
+    """Which of the files that a report is to read are not as the run wrote them. ``promised`` is what the run itself
+    says about its digests: one of an older version has none, which is worth a note but no problem."""
+    if not (directory / SUMS).is_file():
+        if promised:
+            return [f"{SUMS} is missing: the run did not come to its end, or somebody has removed the file"]
+        print(f"note: {directory} has no {SUMS}, so nobody can tell whether its files were changed", file=sys.stderr)
+        return []
+    lines = (directory / SUMS).read_text(encoding="utf-8").splitlines()
+    written = {name: digest for digest, _, name in (line.partition("  ") for line in lines)}
+    found = sums_of(directory, (file for file in files if file.is_file()))
+    return [f"{name} is not as the run wrote it ({SUMS})" for name in found if written.get(name) != found[name]]
+
+
+def whole(value: object, least: int = 0) -> TypeGuard[int]:
+    """Whether a value from the files of a run is a whole number, and not below ``least``."""
+    return isinstance(value, int) and not isinstance(value, bool) and value >= least
 
 
 class Runner:

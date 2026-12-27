@@ -3,7 +3,9 @@
 All numbers on this page were measured on the hardware named in each run header and generated from
 saved raw data by `scripts/bench_report.py` (Rust harness), `scripts/bench_python.py --report`
 (Python end to end) and `scripts/bench_library.py --report` (algorithm library); nothing is
-extrapolated. If a section says "not run", there is no measurement behind it.
+extrapolated. If a section says "not run", there is no measurement behind it. Since 2026-12-28 these
+benchmarks and that of the indexes end with the SHA-256 sums of their raw data, and a report refuses files
+that have changed since. The runs quoted here are older and have no sums.
 
 ## Questions
 
@@ -183,7 +185,11 @@ ranges show them.
   (`scenario_digest`); for the schema-1 runs quoted on this page the report compares each
   scenario's edit and commit counts and the oracle's view of it (improved and changed distances,
   component counts) across all documents. `--compare` refuses runs that differ in seeds, flags,
-  machine, generator or plans.
+  machine, generator or plans. A run ends with the SHA-256 sums of its manifest and raw data
+  (`SHA256SUMS`), and a report refuses a file that has another one. It also refuses, in runs without
+  sums as well, times, sizes and counts that no process can have measured, and raw data that contradict
+  themselves: branch→probe is the sum of its phases, the affected fraction the share of the changed
+  distances, and the bytes per retained sibling a share of the bytes that all of them held.
 - **Generator** (seed 20261220): five workloads — `ring` (ring + random
   shortcuts), `grid` (directed grid + local arcs), `components` (ten components; the source reaches
   10%), `hub` (hub ring with spokes and spoke–spoke arcs) and `chain` (weighted chain whose extra
@@ -1650,8 +1656,8 @@ for path witnesses. On the standard profile NetworkX runs only the first 10 scen
 matched comparison uses exactly those scenarios for all three methods, paired by repetition and
 scenario (each run's report prints it). The report refuses any comparison unless every expected
 process (warm-ups included) exists and succeeded, measured the run's plan with the declared
-scenario limits and verified its first scenarios without a mismatch, and no stale process files
-are present; the three runs quoted below pass these checks.
+scenario limits, the same versions and possible times, and verified its first scenarios without a
+mismatch, and no stale process files are present; the three runs quoted below pass these checks.
 
 | Profile | Cohort | B (fresh index) | C (incremental) | D (NetworkX) | D/B | D/C |
 |---|---|---|---|---|---|---|
@@ -1972,11 +1978,12 @@ partition, per-node triangle counts, core numbers, flow value and minimal cut) a
 aborts the process: all 180 processes of the three runs (36,000 scenarios, warm-ups included)
 finished without one. `scripts/bench_indexes.py` writes the speedup table only when every process
 of a run, warm-ups included, succeeded, verified its results and measured its slot (index,
-workload, repetition, seed, generator, the same scenarios in every repetition); otherwise its
-summary lists the problems and no speedups (`--report` re-checks a run directory; the two quoted
-runs pass). Speedup = sum of B / sum of C over the cohort's 100 scenarios in one
-process, median (min–max) over the 5 repetitions; B and C columns are per-scenario percentiles
-pooled over the repetitions; *incremental* is the share of scenarios C completed without a rebuild.
+workload, repetition, seed, generator) in possible times, with the same graph, scenarios and counted
+work in every repetition; otherwise its summary lists the problems and no speedups (`--report`
+re-checks a run directory: the two quoted runs pass, the superseded one whose updates depended on hash
+order does not). Speedup = sum of B / sum of C over the cohort's 100 scenarios in one process, median
+(min–max) over the 5 repetitions; B and C columns are per-scenario percentiles pooled over the
+repetitions; *incremental* is the share of scenarios C completed without a rebuild.
 
 | index | workload | cohort | speedup B/C | B p50 (µs) | C p50 (µs) | C p95 (µs) | incremental |
 |---|---|---|---:|---:|---:|---:|---:|
@@ -2318,7 +2325,8 @@ a matching uses graph edges that share no endpoint, and groups (components, comm
 are compared with their multiplicities and never list a member twice; only then are weights or
 groups compared. A mismatch aborts the run, and the chronograph results of
 the default and the single-thread process must be identical, for the same nonempty set of cases with
-every repetition; otherwise no report is written. NetworkX runs its default code paths:
+every repetition, and both must have timed the adjacency view of the same graph; otherwise no report is
+written. NetworkX runs its default code paths:
 `pagerank` uses SciPy, everything else in the table is pure Python. The compressed adjacency view
 of every snapshot is built before timing; its one-time cost is the last line. The run below was
 checked by the earlier version of these comparisons, whose tolerance check could miss a NaN score

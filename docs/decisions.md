@@ -2898,6 +2898,16 @@ order.
        a float first took a small difference with it, so three programs, one of which differs, got the bound 0.
        A number that was measured, and rounded to the nearest digit, is not called a bound: the largest L1
        difference of the GPU kernels had an *at most* before it.
+     - **A report prints what the run wrote** (#642). The report of the library benchmark checked the times of the
+       cases and not those of the adjacency view, which stand below them, so an edited file could give a negative
+       time or the name of another graph. Every number that a report takes from a file has to be possible now,
+       and to agree with what else the raw data say. This cannot find a number that somebody has made up well, so
+       a run ends with the SHA-256 sums of its files, and a report refuses a file that has another one. The
+       run says that it has sums, so that they cannot go missing unnoticed. Older runs have none; their reports
+       come with a note. The work of the index updates is called deterministic, so it has to be the same in every
+       repetition. One old run fails that; its updates depended on hash order, and it had been superseded for that
+       reason. Rejected: signatures (who makes evidence up on purpose has the key as well; this is about edits
+       and mix-ups), and digests in the manifest alone (it is printed, too, and would have none itself).
      - **The API reference is read from the sources and compared with the installed package**, names, kinds and
        defaults of all parameters. So the site needs no build of the extension, and a construct that the
        generator does not know cannot show a wrong call for long.

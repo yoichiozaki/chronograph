@@ -15,10 +15,12 @@ cost is measured separately, on fresh snapshots.
 
 The driver runs the cases in a child process with the default thread cap and, for chronograph
 only, in a second child with ``CHRONOGRAPH_NUM_THREADS=1``; it checks that each child ran with its
-number of threads, and both with the same build of the library in the same environment, and that they
-got identical chronograph results of the same cases on the same graphs, and writes ``results.json``
-and ``summary.md`` under ``build/bench/<run-id>/``; a run that measured nothing, or not the same on
-both sides, fails and writes neither. NetworkX runs its default code paths (``pagerank`` uses SciPy when
+number of threads, and both with the same build of the library in the same environment, that they
+got identical chronograph results of the same cases on the same graphs, and that every time in the
+report was measured, and writes ``results.json``, its SHA-256 sum and ``summary.md`` under
+``build/bench/<run-id>/``; a run that measured nothing, or not the same on both sides, fails and
+writes none of them. ``--report`` checks the same, and that nobody has changed the results since.
+NetworkX runs its default code paths (``pagerank`` uses SciPy when
 installed); install ``networkx`` (and ``scipy``) next to the wheel being measured.
 
     python scripts/bench_library.py --profile smoke
@@ -443,6 +445,10 @@ def build_cases(sizes: dict[str, int], seed: int) -> tuple[list[Case], dict[str,
     return cases, info
 
 
+#: The graph whose adjacency view view_build() times.
+VIEW_GRAPH = "ba"
+
+
 def view_build(sizes: dict[str, int], seed: int, reps: int) -> dict[str, Any]:
     """First library call on fresh snapshots (builds the view) against later calls."""
     from chronograph import algorithms as alg
@@ -455,7 +461,7 @@ def view_build(sizes: dict[str, int], seed: int, reps: int) -> dict[str, Any]:
         cold.append(timed(functools.partial(alg.number_of_selfloops, snap)))
         warm.append(timed(functools.partial(alg.number_of_selfloops, snap)))
     return {
-        "graph": "ba",
+        "graph": VIEW_GRAPH,
         "cold_ms": statistics.median(cold) / 1e6,
         "warm_ms": statistics.median(warm) / 1e6,
     }
@@ -539,8 +545,8 @@ def problems(default: dict[str, Any], single: dict[str, Any], meta: dict[str, An
     """Why the results of the two processes are not what the report says (nothing if they are). Each
     must have run with its number of threads and, as far as it recorded that, with the profile and the
     seed of ``meta``. Both must have the same environment and hold the same cases on the same graphs, at
-    least one and each once, with every repetition of every side, and chronograph's results must not
-    depend on the thread count."""
+    least one and each once, with every repetition of every side, and the times of the adjacency view of
+    the same graph, and chronograph's results must not depend on the thread count."""
     found = []
     for process, doc, sides, threads in (
         ("the process with default threads", default, ("ours_ns", "theirs_ns"), None),
@@ -559,6 +565,14 @@ def problems(default: dict[str, Any], single: dict[str, Any], meta: dict[str, An
         # Older runs did not record what they had selected.
         if names != doc.get("selection", names):
             found.append(f"{process} measured {names} of the selected {doc['selection']}")
+        for name, graph in doc["graphs"].items():
+            if not all(verify.whole(graph.get(size), 1) for size in ("n", "m")):
+                found.append(f"{process} describes the graph {name} as {graph}")
+        view = doc.get("view_build") or {}
+        if view.get("graph") != VIEW_GRAPH or VIEW_GRAPH not in doc["graphs"]:
+            found.append(f"{process} did not time the adjacency view of the graph {VIEW_GRAPH}: {view}")
+        elif not all(finite_real(view.get(key)) and view[key] > 0 for key in ("cold_ms", "warm_ms")):
+            found.append(f"{process} has no positive times of the adjacency view: {view}")
         for row in doc["cases"]:
             if row["graph"] not in doc["graphs"]:
                 found.append(f"{row['name']}: {process} does not describe its graph {row['graph']}")
@@ -676,25 +690,33 @@ def driver(args: argparse.Namespace) -> int:
             "threads": os.cpu_count(),
         },
         "identical_across_threads": True,
+        "sums": verify.SUMS,
     }
     doc = {"meta": meta, **docs}
-    if refused(doc):
+    if refused(problems(**docs, meta=meta)):
         return 1
     (out / "results.json").write_text(json.dumps(doc, indent=1), encoding="utf-8")
+    verify.write_sums(out, [out / "results.json"])
     return report(out)
 
 
-def refused(doc: dict[str, Any]) -> bool:
-    """Whether the results of a run cannot be reported; prints the reasons."""
-    found = problems(doc["default"], doc["single"], doc["meta"])
+def refused(found: list[str]) -> bool:
+    """Whether there are reasons not to report the results of a run; prints them."""
     for problem in found:
         print(f"[bench_library] {problem}", file=sys.stderr)
     return bool(found)
 
 
 def report(out: Path) -> int:
-    doc = json.loads((out / "results.json").read_text(encoding="utf-8"))
-    if refused(doc):
+    results = out / "results.json"
+    doc = json.loads(results.read_text(encoding="utf-8"))
+    changed = verify.sum_problems(out, [results], doc["meta"].get("sums"))
+    for process in () if (out / verify.SUMS).is_file() else ("default", "single"):
+        # An older run has no digest, but what each process wrote is still in a file of its own.
+        file = out / f"{process}.json"
+        if file.is_file() and json.loads(file.read_text(encoding="utf-8")) != doc[process]:
+            changed.append(f"results.json does not have the results of {file.name}")
+    if refused(changed + problems(doc["default"], doc["single"], doc["meta"])):
         return 1
     text = summary(doc)
     (out / "summary.md").write_text(text, encoding="utf-8")

@@ -1,16 +1,18 @@
 """Self-tests of scripts/bench.py, scripts/bench_indexes.py, scripts/bench_interop.py and
 scripts/bench_cancellation.py: settings that cannot produce a measured result are refused before anything is
-built or run, and no two runs share a directory."""
+built or run, no two runs share a directory, and a report is made from the files that the run has written."""
 
 from __future__ import annotations
 
 import contextlib
 import datetime
 import io
+import json
 import subprocess
 import sys
 import tempfile
 import unittest
+from collections.abc import Sequence
 from pathlib import Path
 from types import ModuleType
 from unittest import mock
@@ -22,6 +24,10 @@ import bench_indexes
 import bench_interop
 import bench_library
 import bench_python
+import bench_report
+from test_bench_indexes import index_doc
+from test_bench_python import PythonRun
+from test_bench_report import Run
 
 
 class Arguments(unittest.TestCase):
@@ -126,6 +132,63 @@ class Directories(unittest.TestCase):
                     with contextlib.suppress(FileNotFoundError):  # what the process did not write
                         script.main([*argv, *extra])
                 self.assertEqual({path.name for path in runs.iterdir()}, {name, f"{name}-2", "mine"})
+
+
+class Evidence(unittest.TestCase):
+    """The drivers, with processes that have measured the synthetic runs of the other tests."""
+
+    def measure(self, argv: Sequence[str], timeout: float) -> tuple[int, float, int, str, str]:
+        """What a process of the Rust harness prints."""
+        given = dict(zip(argv[2::2], argv[3::2], strict=True))
+        profile, workload, rep = given["--profile"], given["--workload"], int(given.get("--rep", 0))
+        if argv[1] == "indexes":
+            doc = index_doc(given["--index"], workload, 30, rep)
+        else:
+            kind, family, method = given["--kind"], given["--family"], given["--method"]
+            doc = Run.doc(profile, kind, family, method, rep, given["--verify"], vertices=10, scenarios=3, schema=2)
+        return 0, 0.1, 1 << 20, json.dumps(doc), ""
+
+    def run_process(self, argv: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
+        """The builds do nothing; the processes of the Python benchmark write the plan and print their results."""
+        run, printed = PythonRun(), ""
+        if "export" in argv:
+            Path(argv[-1]).write_bytes(run.plan_bytes)
+        elif "--method" in argv:
+            printed = json.dumps(run.docs[f"{argv[argv.index('--method') + 1]}-rep0"])
+        return subprocess.CompletedProcess(argv, 0, printed, "")
+
+    def test_a_report_refuses_every_file_that_was_changed(self) -> None:
+        few = ["--profile", "smoke", "--reps", "2", "--warmup", "1", "--run-id", "run"]
+        again: list[tuple[ModuleType, list[str], ModuleType, list[str]]] = [
+            (bench, [*few, "--kinds", "sssp", "--workloads", "ring"], bench_report, []),
+            (bench_indexes, [*few, "--indexes", "cores", "--workloads", "ring"], bench_indexes, ["--report"]),
+            (bench_python, [*few, "--driver", "--nx-limit", "2", "--verify-limit", "1"], bench_python, ["--report"]),
+        ]
+        for script, argv, reporter, option in again:
+            with (
+                self.subTest(script.__name__),
+                tempfile.TemporaryDirectory() as tmp,
+                mock.patch.object(script, "ROOT", Path(tmp)),
+                mock.patch.object(bench, "measure", self.measure),
+                mock.patch("subprocess.run", self.run_process),
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(io.StringIO()) as errors,
+            ):
+                self.assertEqual(script.main(argv), 0, errors.getvalue())
+                out = Path(tmp) / "build" / "bench" / "run"
+                report = [*option, str(out)]
+                self.assertEqual(reporter.main(report), 0, errors.getvalue())
+                evidence = [out / "manifest.json", *sorted((out / "raw").iterdir())]
+                self.assertGreater(len(evidence), 3)
+                for path in evidence:
+                    # The same content, so that only the digest can tell.
+                    written = path.read_bytes()
+                    path.write_bytes(written + b"\n")
+                    self.assertEqual(reporter.main(report), 1, path.name)
+                    path.write_bytes(written)
+                self.assertEqual(reporter.main(report), 0, errors.getvalue())
+                (out / "SHA256SUMS").unlink()
+                self.assertEqual(reporter.main(report), 1)
 
 
 def pilot(method: str = "A", workload: str = "ring", peak: int = 1_000, per: float = 100.0, requested: int = 100):
