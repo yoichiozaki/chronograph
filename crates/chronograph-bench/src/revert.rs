@@ -28,12 +28,7 @@ use std::time::Instant;
 use chronograph_core::{Graph, Snapshot, diff, merge, revert};
 use serde_json::{Value, json};
 
-use crate::memory;
-
-fn median(mut xs: Vec<f64>) -> f64 {
-    xs.sort_by(f64::total_cmp);
-    xs[xs.len() / 2]
-}
+use crate::{median, memory};
 
 /// Median microseconds of `reps` runs of `f`.
 fn micros<T>(reps: usize, mut f: impl FnMut() -> T) -> f64 {

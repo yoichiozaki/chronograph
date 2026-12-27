@@ -2459,7 +2459,7 @@ values fit it, a 7-clique and a collection of 1,000 do not.
 snapshot (`chronograph-bench sparql`, `crates/chronograph-bench/src/sparql.rs`): 200,000
 entities, 1,090,000 triples, 442,077 nodes and 1,060,000 parallel edges (100 classes; an entity
 links to one entity and is related to another; one in ten has an address, one link in twenty an
-annotation). Building the snapshot took 3.43 s. The first query that reads a predicate alone,
+annotation). Building the snapshot took 3.43 s (it was not [one pass](#rdf-interchange-05) yet). The first query that reads a predicate alone,
 `SELECT (COUNT(*) AS ?n) { ?e ex:value ?v }`, took 0.182 s, of which building the snapshot's index
 of edge keys is most: the same query took 0.012 s afterwards. Then every query ran five times on
 the warm snapshot, and every update five times on a fresh branch of it. Intel Core i7-12700K,
@@ -2547,31 +2547,31 @@ ratio is the fresh time divided by the update time; *changed* is the number of f
 lost; *overdeleted* (facts deleted before rederivation) and *copied* (tree nodes copied or
 allocated) describe the updates that stayed incremental; *work* is the update's work units,
 including the rebuild when it fell back to one. Windows 11, Intel Core i7-12700K, release build,
-2026-12-22; other builds were running on the machine, so the times are indicative.
+2026-12-27; other builds were running on the machine, so the times are indicative.
 
-Transitive closure, 2,000 nodes, 3,817 arcs, 1,622,240 facts; fresh build 1,471.5 ms, 4,710,579
+Transitive closure, 2,000 nodes, 3,817 arcs, 1,622,240 facts; fresh build 2,267.9 ms, 4,710,579
 work units:
 
 | Batch | Fresh ms | Update ms | Ratio | Incremental | Changed | Overdeleted | Copied | Work |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| insert 1 | 1,512.7 | 0.052 | 28,979× | 5/5 | 6 | 0 | 26 | 18 |
-| insert 10 | 1,506.3 | 9.886 | 152× | 5/5 | 2,188 | 0 | 4,231 | 14,440 |
-| insert 100 | 1,635.1 | 91.788 | 17.8× | 5/5 | 26,889 | 0 | 23,929 | 157,184 |
-| delete 1 | 1,484.3 | 5.152 | 288× | 5/5 | 11 | 558 | 941 | 10,481 |
-| delete 10 | 1,662.5 | 63.490 | 26.2× | 4/5 | 2,219 | 9,789 | 10,701 | 143,410 |
-| delete 100 | 1,484.9 | 2,712.5 | 0.5× | 1/5 | 35,015 | 156,415 | 61,699 | 6,878,580 |
+| insert 1 | 2,286.2 | 0.088 | 25,833× | 5/5 | 6 | 0 | 31 | 18 |
+| insert 10 | 2,313.7 | 15.010 | 154× | 5/5 | 2,188 | 0 | 4,463 | 14,440 |
+| insert 100 | 2,348.5 | 123.1 | 19.1× | 5/5 | 26,889 | 0 | 24,188 | 157,184 |
+| delete 1 | 2,261.0 | 7.777 | 291× | 5/5 | 11 | 558 | 947 | 10,481 |
+| delete 10 | 2,261.8 | 100.3 | 22.5× | 4/5 | 2,219 | 9,789 | 10,967 | 143,410 |
+| delete 100 | 2,217.5 | 3,044.5 | 0.7× | 2/5 | 35,015 | 257,971 | 72,292 | 5,643,303 |
 
-Same generation, 6,000 nodes, 5,999 arcs, 125,582 facts; fresh build 83.6 ms, 398,010 work
+Same generation, 6,000 nodes, 5,999 arcs, 125,582 facts; fresh build 143.1 ms, 398,010 work
 units:
 
 | Batch | Fresh ms | Update ms | Ratio | Incremental | Changed | Overdeleted | Copied | Work |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| insert 1 | 82.6 | 0.354 | 234× | 5/5 | 286 | 0 | 141 | 864 |
-| insert 10 | 84.9 | 3.821 | 22.2× | 5/5 | 3,952 | 0 | 1,407 | 12,168 |
-| insert 100 | 942.0 | 1,000.2 | 0.9× | 0/5 | 1,135,872 | – | – | 4,065,762 |
-| delete 1 | 100.2 | 0.161 | 624× | 5/5 | 46 | 46 | 60 | 266 |
-| delete 10 | 77.5 | 35.508 | 2.2× | 4/5 | 14,114 | 14,114 | 2,335 | 125,752 |
-| delete 100 | 46.2 | 115.2 | 0.4× | 0/5 | 56,074 | – | – | 428,350 |
+| insert 1 | 142.3 | 0.619 | 230× | 5/5 | 286 | 0 | 166 | 864 |
+| insert 10 | 141.9 | 6.592 | 21.5× | 5/5 | 3,952 | 0 | 1,631 | 12,168 |
+| insert 100 | 1,579.9 | 1,736.2 | 0.9× | 5/5 | 1,135,872 | 0 | 62,695 | 3,470,769 |
+| delete 1 | 141.6 | 0.256 | 552× | 5/5 | 46 | 46 | 84 | 266 |
+| delete 10 | 124.0 | 59.859 | 2.1× | 4/5 | 14,114 | 14,114 | 2,689 | 125,752 |
+| delete 100 | 77.2 | 135.7 | 0.6× | 0/5 | 56,074 | – | – | 326,077 |
 
 - Small batches are two to four orders of magnitude cheaper than a fresh evaluation, deletions
   included: a deleted fact is rechecked in rank order and kept when a derivation from lower
@@ -2583,19 +2583,16 @@ units:
   `build/datalog-bench-quick.txt`, from `cargo run --release -p chronograph-core --example
   datalog_updates -- --quick`).
 - The adverse cases are batches that change a large part of the result. Inserting 100 arcs into
-  the tree multiplies the same-generation relation by ten, so the update exhausts its budget
-  and rebuilds a result much larger than the base (0.9×). Deleting 100 arcs of the closure makes
-  most facts lose their shortest derivations, which deletes and rederives far more facts than
-  change (the one scenario that stayed incremental overdeleted 156,415 facts; the median net
-  change was 35,015), and
-  deleting 100 arcs of the tree removes 45% of the same-generation facts. These updates stop
-  when their work reaches the budget, half the work of the base's evaluation, and rebuild: they
-  run at 0.4–0.5 times the speed of a fresh evaluation of their target. In the quick run, a
-  budget of the full work of the base's evaluation made the two deletion cases 0.3 and 0.1 times
-  as fast as a fresh evaluation, against 0.5 and 0.3 with half of it
-  (`build/datalog-bench-quick-full-budget.txt`).
+  the tree multiplies the same-generation relation by ten. The update goes on, since a fresh
+  evaluation derives the new facts as well, and takes a little longer (0.9×). Deleting 100 arcs of the
+  closure makes most facts lose their shortest derivations, which deletes and rederives far more
+  facts than change, and deleting 100 arcs of the tree removes 45% of the same-generation facts.
+  Most of these updates [give up](#when-an-update-gives-up-05) after a part of that and rebuild. They
+  ran at 0.7 and 0.6 times the speed of a fresh evaluation of their target in both of two runs. With half
+  the work of the base's evaluation as a budget, as updates had it before, it was 0.5 to 0.6 and 0.4
+  times (two runs, in turn with these).
 - Updates copy the tree nodes on the paths of the facts they write (changed, overdeleted and
-  rederived facts), from 26 nodes for one inserted arc of the closure to 61,699 when deleting 100
+  rederived facts), from 31 nodes for one inserted arc of the closure to 72,292 when deleting 100
   arcs rewrote much of it; every other node stays shared with the base version, and sibling
   branches never copy each other's nodes.
 
@@ -2609,8 +2606,8 @@ machine, so the times are indicative.
 
 **Reasoning.** A random ontology of 2,000 named classes (each under a random earlier class), a
 disjointness axiom for every tenth class, 200 object properties with domains and ranges, and
-10,000 individuals with one type and one link each: 24,798 asserted triples. For batches of 1,
-10 and 100 random edits (insertions of type assertions and subclass links, half each, or
+10,000 individuals with one type and one link each: 24,798 asserted triples. For batches of 1 to
+1,000 random edits (insertions of type assertions and subclass links, half each, or
 deletions of asserted ones), each on 5 sibling branches of the base version, the example times
 `Reasoner::at` from the base reasoner (dynamic policy) and a fresh `Reasoner::build_with` on the
 same target, and checks outside the timed sections that both give the same triples,
@@ -2618,38 +2615,45 @@ unsatisfiable classes and inconsistencies. Medians over the 5 scenarios; the rat
 time divided by the update time; *changed* is the number of entailed triples gained or lost;
 *work* is the update's work units, including the rebuild when it fell back to one.
 
-RDFS: a fresh reasoner took 811.1 ms (median of 3) for 251,574 triples (226,776 inferred) and
-2,187,406 work units; `materialize` took 794.5 ms.
+RDFS (2026-12-27, like the next table): a fresh reasoner took 1,249.1 ms (median of 3) for 251,574
+triples (226,776 inferred) and 2,187,406 work units; `materialize` took 1,043.6 ms.
 
 | Batch | Fresh ms | Update ms | Ratio | Incremental | Changed | Work |
 |---|---:|---:|---:|---:|---:|---:|
-| insert 1 | 776.9 | 0.103 | 7,565× | 5/5 | 4 | 43 |
-| insert 10 | 781.3 | 5.486 | 142× | 5/5 | 1,210 | 11,088 |
-| insert 100 | 937.1 | 66.354 | 14.1× | 5/5 | 13,618 | 169,399 |
-| delete 1 | 806.2 | 0.614 | 1,314× | 5/5 | 8 | 3,019 |
-| delete 10 | 821.7 | 17.713 | 46.4× | 5/5 | 153 | 123,692 |
-| delete 100 | 791.2 | 986.4 | 0.8× | 0/5 | 7,489 | 3,157,149 |
+| insert 1 | 1,306.7 | 0.156 | 8,376× | 5/5 | 4 | 43 |
+| insert 10 | 1,271.2 | 9.007 | 141× | 5/5 | 1,210 | 11,088 |
+| insert 100 | 1,323.0 | 108.2 | 12.2× | 5/5 | 13,618 | 169,399 |
+| insert 1,000 | 2,844.6 | 1,459.7 | 1.9× | 5/5 | 171,460 | 2,709,750 |
+| delete 1 | 1,283.5 | 0.701 | 1,831× | 5/5 | 6 | 1,885 |
+| delete 10 | 1,341.0 | 49.387 | 27.2× | 5/5 | 377 | 233,755 |
+| delete 100 | 1,172.4 | 579.0 | 2.0× | 5/5 | 4,933 | 3,006,260 |
+| delete 1,000 | 748.2 | 938.6 | 0.8× | 0/5 | 58,269 | 1,586,573 |
 
-OWL 2 RL: a fresh reasoner took 2,229.9 ms for 273,192 triples (248,394 inferred), 298
+OWL 2 RL: a fresh reasoner took 3,696.1 ms for 273,192 triples (248,394 inferred), 298
 unsatisfiable classes and 5,322 inconsistencies (random disjointness axioms against a random
-taxonomy and random types) and 4,382,244 work units; `materialize` took 905.2 ms.
+taxonomy and random types) and 4,382,244 work units; `materialize` took 1,185.2 ms.
 
 | Batch | Fresh ms | Update ms | Ratio | Incremental | Changed | Work |
 |---|---:|---:|---:|---:|---:|---:|
-| insert 1 | 2,256.5 | 0.240 | 9,410× | 5/5 | 4 | 68 |
-| insert 10 | 2,443.9 | 18.856 | 130× | 5/5 | 1,232 | 20,654 |
-| insert 100 | 2,566.7 | 207.230 | 12.4× | 5/5 | 13,863 | 282,502 |
-| delete 1 | 2,434.8 | 2.034 | 1,197× | 5/5 | 8 | 6,784 |
-| delete 10 | 2,241.3 | 30.334 | 73.9× | 5/5 | 153 | 196,107 |
-| delete 100 | 2,152.2 | 2,507.5 | 0.9× | 0/5 | 7,653 | 6,388,042 |
+| insert 1 | 3,931.0 | 0.408 | 9,642× | 5/5 | 4 | 68 |
+| insert 10 | 3,825.9 | 31.390 | 122× | 5/5 | 1,232 | 20,654 |
+| insert 100 | 4,279.8 | 338.5 | 12.6× | 5/5 | 13,863 | 282,502 |
+| insert 1,000 | 8,227.0 | 5,386.9 | 1.5× | 5/5 | 174,575 | 4,121,240 |
+| delete 1 | 3,839.9 | 1.921 | 1,999× | 5/5 | 6 | 4,260 |
+| delete 10 | 3,350.4 | 95.612 | 35.0× | 5/5 | 385 | 445,274 |
+| delete 100 | 3,888.7 | 1,556.6 | 2.5× | 5/5 | 5,029 | 5,507,682 |
+| delete 1,000 | 2,792.5 | 2,938.2 | 1.0× | 0/5 | 59,339 | 3,572,492 |
 
 - Single edits are three to four orders of magnitude cheaper than a fresh reasoner, deletions
   included. Inserted subclass links change the most: a link under a class high in the
   taxonomy types every individual below it again, hence 1,210 changed triples for 10 edits.
-- The adverse case is 100 deletions, which removes subclass links that hold up much of the
-  closure: the updates stop when their work reaches the budget (half the work of the base's
-  evaluation, as for [Datalog](#incremental-datalog-05)) and rebuild, at 0.8–0.9 times the
-  speed of a fresh reasoner.
+- Large batches pay off unless they undo much of the closure. 1,000 insertions change 171,460 and 174,575
+  triples and run at 1.9 to 2.1 (RDFS) and 1.5 to 1.8 times (OWL 2 RL) the speed of a fresh reasoner in two
+  runs; 100 deletions, among them subclass links that hold up much of the closure, at 2.0 to 2.2 and 2.5 to
+  2.6 times. After 1,000 deletions the updates [give up](#when-an-update-gives-up-05) and rebuild, at 0.8 and
+  0.9 to 1.0 times. While updates had half the work of the last full evaluation as a budget, all three rebuilt
+  after they had spent it: at 0.7 to 0.8 times the speed after the insertions, 0.8 to 0.9 after the 100
+  deletions and 0.6 to 0.8 after the 1,000 (two runs, in turn with these).
 
 **Alignment.** `generate_pair` pairs of 60 classes for the 20 seeds 100–119 (the matchers were
 tuned on seeds 0–4), at four levels of label noise with the other options at their defaults,
@@ -2724,8 +2728,8 @@ age in range and acquaintances that are people with an email (`sh:class`, `sh:no
 work for exactly one organization that has a name (a sequence path); organizations need a name
 and an employee (an inverse path). Every fortieth email is malformed, every fiftieth person has
 no name and every fourth person knows person 0, so the base version has 1,107 results over 26,717
-focus nodes; a fresh validation takes 176.4 ms (median of 3) and 1,119,497 work units. For
-batches of 1, 10 and 100 random triple insertions (acquaintances, second emails, names and ages,
+focus nodes; a fresh validation takes 210.4 ms (median of 3) and 1,119,497 work units. For
+batches of 1 to 10,000 random triple insertions (acquaintances, second emails, names and ages,
 new people) or deletions (any triple but the subclass axiom), each applied to 5 sibling branches
 of the base version, and for three single-triple deletions that reach further, the example times
 `Validator::at` from the base validator under the dynamic and the conservative policy and a fresh
@@ -2734,36 +2738,219 @@ updates give the fresh validation's results. Medians over the scenarios; the rat
 time divided by the dynamic update's time; *affected* counts the (shape, focus node) pairs
 validated again, *results* the results gained or lost, *copied* the result-tree nodes the update
 wrote and *work* the dynamic update's work units. Windows 11, Intel Core i7-12700K, release
-build, 2026-12-23, raw output in `build/shacl-bench.txt`; other builds were running on the
-machine, so the times are indicative. (The *results* of the rebuild were counted again after
-issue #356: a rebuild used to count the results that stay as well.)
+build, 2026-12-27; other builds were running on the machine, so the times are indicative.
 
 | Change | Fresh ms | Update ms (dynamic) | Ratio | Incremental | Conservative ms | Affected | Results | Copied | Work |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| insert 1 | 187.7 | 0.034 | 5,571× | 5/5 | 0.010 (5/5 incremental) | 1 | 0 | 0 | 88 |
-| insert 10 | 197.0 | 0.204 | 968× | 5/5 | 0.106 (5/5) | 20 | 4 | 5 | 1,030 |
-| insert 100 | 202.8 | 1.745 | 116× | 5/5 | 1.340 (5/5) | 196 | 48 | 30 | 10,071 |
-| delete 1 | 183.6 | 0.049 | 3,716× | 5/5 | 188.6 (rebuilds) | 2 | 2 | 2 | 171 |
-| delete 10 | 182.4 | 0.243 | 752× | 5/5 | 171.5 (rebuilds) | 21 | 10 | 9 | 1,191 |
-| delete 100 | 167.7 | 1.643 | 102× | 5/5 | 169.1 (rebuilds) | 205 | 89 | 45 | 10,305 |
-| an organization's name | 175.7 | 0.508 | 346× | 5/5 | 164.9 (rebuilds) | 137 | 136 | 7 | 4,758 |
-| person 0's email | 169.9 | 49.533 | 3.4× | 1/1 | 171.3 (rebuilds) | 5,003 | 5,002 | 229 | 380,982 |
-| the subclass axiom | 125.6 | 121.904 (rebuild) | 1.0× | 0/1 | 120.5 (rebuilds) | – | 12,535 | – | 844,454 |
+| insert 1 | 216.2 | 0.049 | 4,431× | 5/5 | 0.015 (5/5) | 1 | 0 | 0 | 88 |
+| insert 10 | 210.8 | 0.249 | 848× | 5/5 | 0.181 (5/5) | 20 | 4 | 5 | 1,030 |
+| insert 100 | 210.3 | 1.929 | 109× | 5/5 | 1.889 (5/5) | 196 | 48 | 30 | 10,071 |
+| insert 1,000 | 214.3 | 19.507 | 11.0× | 5/5 | 19.281 (5/5) | 1,956 | 451 | 63 | 94,275 |
+| insert 10,000 | 241.3 | 167.634 | 1.4× | 5/5 | 164.190 (5/5) | 16,956 | 4,595 | 207 | 726,534 |
+| delete 1 | 207.7 | 0.051 | 4,072× | 5/5 | 206.5 (rebuilds) | 1 | 0 | 0 | 72 |
+| delete 10 | 206.3 | 0.374 | 552× | 5/5 | 206.0 (rebuilds) | 23 | 12 | 11 | 1,346 |
+| delete 100 | 205.2 | 2.507 | 81.8× | 5/5 | 205.4 (rebuilds) | 230 | 104 | 47 | 11,169 |
+| delete 1,000 | 206.8 | 21.062 | 9.8× | 5/5 | 207.9 (rebuilds) | 2,061 | 860 | 61 | 98,299 |
+| delete 10,000 | 189.0 | 154.230 | 1.2× | 5/5 | 209.4 (rebuilds) | 17,082 | 8,650 | 301 | 681,953 |
+| an organization's name | 205.1 | 0.699 | 293× | 5/5 | 204.9 (rebuilds) | 137 | 136 | 7 | 4,758 |
+| person 0's email | 208.2 | 66.945 | 3.1× | 1/1 | 208.7 (rebuilds) | 5,003 | 5,002 | 229 | 380,982 |
+| the subclass axiom | 152.0 | 159.160 (rebuild) | 1.0× | 0/1 | 163.7 (rebuilds) | – | 12,535 | – | 844,454 |
 
 - Small changes cost what they touch: one triple is validated again from the one or two focus
   nodes that read it, three to four orders of magnitude faster than a fresh validation, and a
   batch of 100 validates about two hundred (shape, focus node) pairs again, a hundred times
-  faster.
+  faster. Batches of 10,000 changes, one for every 13 triples, reach two thirds of the focus nodes and are
+  still 1.3 to 1.4 times (insertions) and 1.0 to 1.4 times (deletions) as fast in five runs. While
+  validating the affected focus nodes [had a budget](#when-an-update-gives-up-05), they ran at 0.6 to 0.7
+  times the speed (two runs, in turn with two of these).
 - The conservative policy rebuilds on every deletion of a triple the shapes read, which here is
   any triple, so its deletions cost a fresh validation; insertions are incremental under both
   policies.
 - Removing an organization's name reaches its employees through the sequence path
   `( ex:worksFor ex:name )`: the organization and its employees make 137 pairs. Removing the
   email of person 0, whom about 5,000 people know, makes each of them fail
-  `sh:node ex:ContactShape`: 5,003 pairs validated again, 3.4 times faster than a fresh
-  validation and within the budget (half the work of the last full validation). Removing the
-  axiom `ex:Employee rdfs:subClassOf ex:Person` changes the class target of every employee, so
-  the update rebuilds at once with the reason; the attempt costs nothing measurable (1.0×).
+  `sh:node ex:ContactShape`: 5,003 pairs validated again, 3.0 to 3.1 times faster than a fresh
+  validation. Removing the axiom `ex:Employee rdfs:subClassOf ex:Person` changes the class target of
+  every employee, so the update rebuilds at once with the reason; the attempt costs nothing measurable
+  (1.0 to 1.1×).
+
+## When an update gives up (0.5)
+
+An update of a Datalog index, and so of a reasoner, stopped when its work reached half the work of the
+last full evaluation. It now [estimates what the losses of the new version will still
+cost](datalog.md#when-an-update-gives-up), and stops when that is more than a full evaluation
+([decision 100](decisions.md), #269).
+
+**Both rules in turn.** The engine of commit 83022604 and that of this change ran as they are, and with a
+switch, patched into a copy, that keeps updates from stopping: twenty programs, batches of 1 to 10,000
+random insertions, deletions or half of each (at most two thirds of the arcs), and three versions for each
+batch. The base index followed every version (dynamic policy); the update that never stops and a fresh
+evaluation gave the times to beat. The engines took turns (before, after, after, before) with two
+repetitions each time. A time is the best of an engine's four, a ratio has both of its times from the same
+engine, and all three ways gave the same facts. Intel Core i7-12700K, Windows 11, release builds without
+LTO, 2026-12-27; five programs ran at the same time, beside other work on the machine. The harness and its
+raw output are under the ignored `build/grid/`.
+
+**Graphs that the rule was not made for.** The rule and its weights are the best of more than two hundred
+variants that were simulated on the first ten programs, with other graphs and batches. A choice looks
+better where it was made: the loss that the next table gives was 1.07 there. So a first comparison had new
+graphs and five more programs (*pairs* to *loads*), and found a mistake. In *pairs*, whose facts have many
+derivations, batches with 3 to 10 deletions rebuilt, although the update would have been 2.5 to 5.3 times
+as fast. The rule was changed for that. The numbers here are of graphs and batches that were drawn after
+the change, and the last five programs were written after it.
+
+The 602 updates that take at least a tenth of a fresh evaluation if they never stop, against the better of
+the two ways (geometric means of the ratios, 1.00 would be the right choice every time without any cost),
+and all updates that a rule gave up although they were faster than a fresh evaluation:
+
+| Programs | Updates | Loss before | Loss after | Given up although faster |
+|---|---:|---:|---:|---:|
+| the ten of the choice, other graphs | 299 | 1.36 | 1.09 | 41 → 2 |
+| the five of the first comparison, other graphs | 150 | 1.65 | 1.14 | 19 → 3 |
+| five that were written after the change | 153 | 1.53 | 1.16 | 26 → 3 |
+| all twenty | 602 | 1.47 | 1.12 | 86 → 8 |
+
+- **Insertions are followed.** 43 of the 86 updates that the old rule gave up although they were faster only
+  inserted, and a fresh evaluation has the work for what is new as well. None of the 8 that are left did. Of
+  these, 4 would have been faster by more than a tenth: they would have run at 1.2 to 1.9 times the speed
+  of a fresh evaluation, and ran at 0.65 to 0.88 times.
+- **Deletions that undo most of a result are given up earlier.** The attempt before a rebuild cost 0.14
+  evaluations of the base in the median, and 0.68 before.
+- **Not every update gained.** Of the 602, 257 are faster than before by more than a tenth, and 28 are slower
+  by more than a tenth. The worst are two of the three mixed batches of 300 on *bounded*: the old rule
+  followed them at 1.5 and 1.6 times the speed, and the new one gives up and reaches 0.83. Insertions that
+  multiply a relation, as in *sg/tree*, are followed at 0.8 to 0.9 times the speed, where the old rule
+  rebuilt soon and reached 0.97: a new fact costs an update somewhat more than a fresh evaluation.
+- **What no estimate avoids.** An update has to see some of its losses before it knows. Half of the arcs of the
+  DAG hold up all but 2% of its closure. Without them a fresh evaluation takes 5 ms and `at` 50 ms, a tenth of
+  the evaluation of the base (it took 0.4 s before). Without recursion the changed facts themselves are most of
+  the work: batches of 10,000 on *hops*, *triangles* and *aggregates*, a seventh to four ninths of the arcs,
+  run at 0.5 to 1.0 times the speed.
+- **Larger relations** behave alike. For 32 batches of deletions on a closure of 1.6 million facts, on 123,460
+  same-generation facts and on the RDFS closure of 2,000 classes, the loss fell from 1.68 to 1.19.
+- **Indexes that began empty** decide alike. All of the above starts from an index that was built on its
+  version. Seven others followed a graph from nothing in batches of 20 arcs. Of 47 batches of 1 to 1,000
+  deletions on the grown versions, 44 went the way that they went from an index built there, and three
+  another one (the ranks of the facts differ, since they follow the order in which the facts came). This
+  takes what indexes [learn from their growth](datalog.md#when-an-update-gives-up). Without it, 9 of the
+  updates that are followed rebuilt, for example after the deletion of one arc in *pairs* (642 ms instead
+  of 9.5) and of 100 triples in *rdfs* (275 ms instead of 63). A validator that had grown from nothing to
+  8,000 people followed 1,000 new names in 8.7 ms, where it had rebuilt in 27 (best of three runs with
+  three to five repetitions each).
+- **What came after the comparison.** Indexes did not learn in it yet, and what an update [reads in
+  vain](datalog.md#when-an-update-gives-up) had no bound. All 1,290 updates were run again with both, on an
+  engine whose OWL 2 RL rules had grown. 1,286 took the same way with the same work, and the other four, of
+  *owl-rl*, rebuild as before. The bound stopped none of them. Batches of 1 to 30 changes take as long as
+  without both (264 updates of eight programs, 6 rounds in turn: 1.00 times).
+- **Small batches cost what they did.** Batches of 1 and 3 on seven programs (105 updates, 8 rounds of both
+  engines in turn) took 0.98 times as long as before by their best times and 1.01 times by the medians of the
+  rounds. For 1 to 10 deletions on eleven recursive programs (99 updates, 4 rounds) it was 0.99 and 1.00.
+  Single programs differed by up to a quarter in either direction, and not the same way in another run.
+
+| Program | On | Facts | Fresh evaluation |
+|---|---|---:|---:|
+| tc/dag | transitive closure; 1,000 nodes with 2 arcs each to one of the next 12 | 407,592 | 516 ms |
+| tc/tree | transitive closure; a tree of 12,000 nodes, each below a random earlier one | 103,612 | 106 ms |
+| tc/cyclic | transitive closure; 300 nodes, 900 random arcs | 80,943 | 113 ms |
+| sg/tree | same generation; a tree of 4,000 nodes, each below one of the 40 before it | 76,140 | 85 ms |
+| reach | the nodes reachable from one; 40,000 nodes, 80,000 random arcs | 31,988 | 83 ms |
+| rdfs | the reasoner's RDFS rules; 500 classes, 4,000 individuals | 76,140 | 261 ms |
+| owl-rl | the reasoner's OWL 2 RL rules; the same ontology | 84,517 | 963 ms |
+| hops | paths of two arcs; 12,000 nodes, 48,000 random arcs | 192,378 | 79 ms |
+| triangles | triangles; 900 nodes, 22,500 random arcs | 15,303 | 117 ms |
+| aggregates | degrees, hubs by degree, and their neighbors that are none; 12,000 nodes, 72,000 random arcs | 60,389 | 66 ms |
+| pairs | transitive closure by pairs of paths; 250 nodes with 2 arcs each to one of the next 12 | 23,334 | 331 ms |
+| parity | paths of an odd and of an even length, by mutual recursion; 500 nodes, arcs as before | 186,247 | 206 ms |
+| roots | the nodes reachable from those that no arc enters; 4,000 nodes, 4,000 random arcs | 31,165 | 32 ms |
+| squares | cycles of four arcs; 500 nodes, 6,000 random arcs | 19,518 | 154 ms |
+| loads | arcs between nodes with a large sum of weights; 8,000 nodes, 48,000 random arcs | 36,415 | 69 ms |
+| bounded | paths of up to five arcs with their length; 3,000 nodes, 6,000 random arcs | 178,485 | 215 ms |
+| mutual | pairs of nodes that reach each other, over a closure; 300 nodes, 600 random arcs | 89,732 | 88 ms |
+| filtered | a closure over the arcs of nodes with at most two; 2,000 nodes, 3,000 random arcs | 15,470 | 12 ms |
+| cocited | pairs of nodes with a common predecessor; 6,000 nodes, 48,000 random arcs | 190,869 | 139 ms |
+| connected | connected components as pairs of nodes; 600 nodes, 450 random arcs | 128,886 | 176 ms |
+
+How many times as fast as a fresh evaluation `at` was, before → after, and in brackets the update that never
+stops (medians of the three versions; – where it had taken more than five times as long as a fresh
+evaluation on a smaller batch, and was not tried):
+
+| Program | Batch | 10 | 30 | 100 | 300 | 1,000 | 3,000 | 10,000 |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| tc/dag | insert | 89 → 87 (89) | 30 → 30 (30) | 12 → 12 (12) | 5.9 → 5.7 (5.9) | 0.77 → 2.6 (2.7) |  |  |
+| tc/dag | delete | 1.7 → 1.8 (1.8) | 0.54 → 0.67 (0.46) | 0.54 → 0.80 (0.31) | 0.49 → 0.91 (0.18) | 0.01 → 0.11 (–) |  |  |
+| tc/dag | mixed | 44 → 42 (44) | 0.57 → 1.1 (1.1) | 0.55 → 0.67 (0.55) | 0.55 → 0.85 (0.25) | 0.54 → 0.92 (0.19) |  |  |
+| tc/tree | insert | 49 → 52 (51) | 61 → 62 (63) | 16 → 16 (18) | 6.6 → 6.4 (6.8) | 2.4 → 2.3 (2.3) | 0.78 → 1.2 (1.2) |  |
+| tc/tree | delete | 72 → 52 (55) | 35 → 33 (34) | 8.1 → 7.9 (7.9) | 1.3 → 1.3 (1.4) | 0.36 → 0.88 (0.48) | 0.21 → 0.72 (0.12) |  |
+| tc/tree | mixed | 68 → 61 (61) | 60 → 65 (59) | 9.2 → 9.9 (8.6) | 3.6 → 3.5 (3.4) | 1.0 → 0.74 (1.0) | 0.44 → 0.84 (0.43) |  |
+| tc/cyclic | insert | 70 → 70 (72) | 28 → 30 (31) | 8.2 → 7.9 (8.0) | 3.9 → 4.0 (3.9) |  |  |  |
+| tc/cyclic | delete | 3.7 → 3.6 (3.8) | 0.59 → 1.2 (1.2) | 0.54 → 0.92 (0.40) | 0.41 → 0.91 (0.16) |  |  |  |
+| tc/cyclic | mixed | 7.5 → 7.9 (7.9) | 2.1 → 2.1 (2.1) | 0.60 → 0.82 (0.70) | 0.57 → 0.92 (0.35) |  |  |  |
+| sg/tree | insert | 0.77 → 1.7 (1.7) | 6.2 → 6.2 (6.1) | 0.96 → 0.87 (0.89) | 0.98 → 0.85 (0.83) | 0.97 → 0.81 (0.79) |  |  |
+| sg/tree | delete | 5.2 → 5.6 (5.1) | 1.7 → 1.6 (1.7) | 0.41 → 0.60 (0.39) | 0.22 → 0.60 (0.07) | 0.10 → 0.42 (–) |  |  |
+| sg/tree | mixed | 18 → 18 (18) | 4.2 → 4.1 (4.1) | 0.72 → 0.79 (0.77) | 0.66 → 0.88 (0.41) | 0.61 → 0.92 (0.24) |  |  |
+| reach | insert | 1138 → 1076 (1244) | 276 → 264 (422) | 97 → 96 (127) | 37 → 37 (38) | 14 → 13 (12) | 5.2 → 5.3 (5.2) | 2.0 → 2.0 (2.0) |
+| reach | delete | 360 → 394 (530) | 47 → 42 (45) | 34 → 33 (34) | 13 → 12 (12) | 2.8 → 2.8 (2.8) | 1.2 → 1.2 (1.2) | 0.41 → 0.86 (0.39) |
+| reach | mixed | 719 → 692 (923) | 138 → 130 (160) | 56 → 53 (59) | 22 → 21 (21) | 4.1 → 4.1 (4.2) | 2.1 → 2.0 (2.1) | 0.45 → 0.66 (0.48) |
+| rdfs | insert | 47 → 46 (45) | 19 → 18 (19) | 6.0 → 6.1 (6.3) | 0.75 → 2.1 (2.1) | 0.92 → 1.2 (1.2) |  |  |
+| rdfs | delete | 31 → 30 (30) | 8.4 → 8.9 (8.7) | 0.76 → 2.1 (2.1) | 0.70 → 0.89 (0.44) | 0.49 → 0.94 (0.16) |  |  |
+| rdfs | mixed | 88 → 89 (90) | 12 → 12 (12) | 0.78 → 2.2 (2.1) | 0.82 → 1.1 (1.1) | 0.87 → 0.92 (0.56) |  |  |
+| owl-rl | insert | 40 → 37 (40) | 17 → 15 (17) | 5.2 → 4.4 (4.9) | 0.79 → 1.4 (1.4) |  |  |  |
+| owl-rl | delete | 40 → 42 (43) | 10 → 9.9 (10) | 0.81 → 2.6 (2.6) | 0.77 → 0.89 (0.61) |  |  |  |
+| owl-rl | mixed | 106 → 102 (105) | 13 → 13 (13) | 0.82 → 2.6 (2.7) | 0.85 → 1.2 (1.2) |  |  |  |
+| hops | insert | 344 → 312 (468) | 117 → 115 (136) | 36 → 37 (38) | 15 → 16 (15) | 5.7 → 5.8 (5.7) | 2.4 → 2.4 (2.4) | 0.94 → 0.95 (0.94) |
+| hops | delete | 417 → 427 (580) | 151 → 151 (192) | 48 → 48 (50) | 19 → 18 (19) | 6.3 → 6.2 (6.5) | 2.2 → 2.2 (2.2) | 0.55 → 0.88 (0.57) |
+| hops | mixed | 345 → 395 (454) | 132 → 122 (153) | 41 → 41 (42) | 16 → 16 (16) | 5.8 → 5.7 (5.6) | 2.1 → 2.3 (2.2) | 0.70 → 0.73 (0.73) |
+| triangles | insert | 456 → 485 (567) | 155 → 169 (176) | 50 → 50 (51) | 18 → 18 (18) | 6.0 → 6.0 (6.0) | 2.4 → 2.4 (2.4) | 0.75 → 1.0 (1.0) |
+| triangles | delete | 557 → 538 (624) | 166 → 177 (190) | 53 → 54 (54) | 19 → 18 (19) | 5.6 → 5.7 (5.6) | 1.7 → 1.7 (1.7) | 0.32 → 0.50 (0.26) |
+| triangles | mixed | 486 → 511 (596) | 155 → 158 (176) | 51 → 49 (50) | 18 → 18 (17) | 6.1 → 5.8 (6.0) | 2.0 → 2.0 (2.0) | 0.58 → 0.75 (0.63) |
+| aggregates | insert | 382 → 412 (475) | 142 → 126 (170) | 44 → 43 (44) | 16 → 16 (17) | 6.0 → 6.0 (6.0) | 2.4 → 2.3 (2.3) | 0.98 → 0.93 (0.93) |
+| aggregates | delete | 435 → 474 (629) | 147 → 145 (173) | 47 → 48 (51) | 18 → 17 (18) | 6.2 → 6.0 (6.0) | 2.4 → 2.3 (2.3) | 0.79 → 0.87 (0.77) |
+| aggregates | mixed | 377 → 346 (512) | 140 → 133 (164) | 42 → 46 (46) | 16 → 17 (17) | 5.8 → 5.8 (5.8) | 2.4 → 2.4 (2.3) | 0.90 → 0.94 (0.91) |
+| pairs | insert | 50 → 47 (48) | 14 → 14 (14) | 6.0 → 6.0 (5.9) | 0.80 → 3.5 (3.4) |  |  |  |
+| pairs | delete | 0.68 → 1.6 (1.9) | 0.62 → 0.93 (1.0) | 0.36 → 0.96 (0.16) | 0.00 → 0.07 (0.00) |  |  |  |
+| pairs | mixed | 3.2 → 3.2 (3.2) | 0.70 → 2.0 (2.0) | 0.63 → 0.97 (0.77) | 0.54 → 0.98 (0.25) |  |  |  |
+| parity | insert | 38 → 38 (42) | 19 → 19 (18) | 5.1 → 5.2 (5.2) | 3.1 → 3.0 (3.1) |  |  |  |
+| parity | delete | 5.9 → 6.1 (6.0) | 0.54 → 0.92 (0.94) | 0.55 → 0.92 (0.30) | 0.25 → 0.76 (0.06) |  |  |  |
+| parity | mixed | 9.4 → 8.1 (8.3) | 2.9 → 2.8 (2.9) | 0.63 → 0.52 (0.52) | 0.55 → 0.93 (0.31) |  |  |  |
+| roots | insert | 17 → 15 (15) | 7.6 → 7.8 (7.8) | 2.0 → 1.9 (2.0) | 0.83 → 1.0 (1.0) | 0.97 → 0.97 (0.85) |  |  |
+| roots | delete | 24 → 23 (23) | 3.0 → 3.0 (3.0) | 0.80 → 0.59 (0.82) | 0.31 → 0.71 (0.22) | 0.18 → 0.60 (0.07) |  |  |
+| roots | mixed | 14 → 14 (14) | 4.4 → 5.3 (5.8) | 1.4 → 1.3 (1.3) | 0.47 → 0.66 (0.54) | 0.51 → 0.85 (0.28) |  |  |
+| squares | insert | 117 → 113 (115) | 40 → 42 (42) | 13 → 14 (14) | 4.8 → 4.9 (4.9) | 0.76 → 1.7 (1.8) | 0.83 → 0.86 (0.88) |  |
+| squares | delete | 128 → 122 (128) | 44 → 44 (45) | 13 → 13 (12) | 4.3 → 4.3 (4.3) | 0.52 → 0.92 (0.95) | 0.18 → 0.48 (0.11) |  |
+| squares | mixed | 121 → 118 (122) | 39 → 43 (42) | 13 → 14 (14) | 4.4 → 4.6 (4.5) | 0.65 → 1.4 (1.4) | 0.66 → 0.89 (0.48) |  |
+| loads | insert | 204 → 213 (249) | 68 → 65 (71) | 22 → 23 (24) | 8.5 → 8.8 (8.8) | 2.9 → 3.0 (3.0) | 1.2 → 1.2 (1.2) |  |
+| loads | delete | 247 → 253 (312) | 79 → 81 (88) | 27 → 25 (26) | 9.7 → 10 (9.9) | 3.3 → 3.2 (3.3) | 1.2 → 1.3 (1.2) |  |
+| loads | mixed | 227 → 244 (282) | 75 → 81 (82) | 24 → 25 (24) | 8.9 → 8.8 (8.9) | 3.0 → 3.1 (3.1) | 1.3 → 1.3 (1.2) |  |
+| bounded | insert | 59 → 63 (61) | 22 → 22 (23) | 7.2 → 6.9 (7.1) | 2.9 → 3.1 (3.1) | 0.75 → 1.3 (1.4) | 0.95 → 0.91 (0.91) |  |
+| bounded | delete | 26 → 26 (28) | 12 → 11 (12) | 2.9 → 2.9 (2.9) | 0.53 → 0.85 (0.97) | 0.39 → 0.76 (0.21) | 0.12 → 0.35 (0.02) |  |
+| bounded | mixed | 46 → 49 (49) | 15 → 15 (15) | 4.4 → 4.5 (4.3) | 1.6 → 0.83 (1.7) | 0.58 → 0.87 (0.53) | 0.60 → 0.86 (0.25) |  |
+| mutual | insert | 18 → 18 (19) | 6.7 → 6.6 (7.2) | 2.5 → 2.8 (2.8) | 0.72 → 1.5 (1.5) |  |  |  |
+| mutual | delete | 1.9 → 1.8 (1.8) | 0.50 → 0.85 (0.84) | 0.35 → 0.88 (0.22) | 0.02 → 0.31 (0.01) |  |  |  |
+| mutual | mixed | 3.7 → 3.8 (3.7) | 2.0 → 2.0 (2.2) | 0.51 → 0.86 (0.56) | 0.54 → 0.92 (0.30) |  |  |  |
+| filtered | insert | 24 → 21 (23) | 0.84 → 1.7 (1.8) | 0.77 → 1.1 (1.1) | 0.68 → 0.56 (0.59) | 0.54 → 0.59 (0.22) |  |  |
+| filtered | delete | 19 → 20 (17) | 3.4 → 3.4 (3.3) | 0.77 → 1.4 (1.5) | 0.67 → 0.77 (0.37) | 0.45 → 0.56 (0.16) |  |  |
+| filtered | mixed | 11 → 11 (12) | 5.0 → 3.6 (3.4) | 0.72 → 1.4 (1.3) | 0.69 → 0.76 (0.57) | 0.56 → 0.62 (0.23) |  |  |
+| cocited | insert | 533 → 500 (682) | 180 → 187 (204) | 61 → 61 (63) | 24 → 25 (24) | 9.4 → 9.2 (9.2) | 3.7 → 3.8 (3.9) |  |
+| cocited | delete | 782 → 745 (989) | 237 → 246 (329) | 81 → 80 (85) | 29 → 29 (30) | 10 → 10 (10) | 3.4 → 3.3 (3.4) |  |
+| cocited | mixed | 609 → 570 (671) | 208 → 202 (235) | 66 → 68 (69) | 26 → 26 (26) | 9.5 → 9.5 (9.4) | 3.5 → 3.4 (3.4) |  |
+| connected | insert | 12 → 12 (12) | 5.2 → 5.0 (5.0) | 0.74 → 1.8 (1.8) |  |  |  |  |
+| connected | delete | 0.93 → 0.96 (0.13) | 0.84 → 0.89 (0.04) | 0.34 → 0.58 (–) |  |  |  |  |
+| connected | mixed | 0.95 → 0.96 (0.43) | 0.93 → 0.96 (0.07) | 0.88 → 0.94 (–) |  |  |  |  |
+
+**Validators.** A [validator](shacl.md) had the same budget: when validating the affected focus nodes had taken
+half the work of a full validation, it stopped and validated all of them. Now only the search for them has a
+budget. How many times as fast as a fresh validation `at` was, before → after, on 8,000 people, generated as in
+the [section above](#shacl-validation-05) (52,567 triples and 10,697 focus nodes; a fresh validation of the base
+takes 77 ms; both engines in turn as before, three repetitions each time; nothing was fitted here):
+
+| Batch | 100 | 1,000 | 3,000 | 10,000 | 30,000 |
+|---|---:|---:|---:|---:|---:|
+| insert | 49 → 52 | 4.7 → 4.3 | 0.66 → 1.9 | 0.62 → 0.85 | 0.56 → 0.61 |
+| delete | 43 → 42 | 4.2 → 4.1 | 0.63 → 1.3 | 0.49 → 0.66 | 0.20 → 0.19 |
+| mixed | 43 → 44 | 4.4 → 4.4 | 0.64 → 1.7 | 0.57 → 0.76 | 0.37 → 0.41 |
+
+What is left of the loss is the price of the difference: an update has to find the changed triples, and the
+focus nodes that they reach, before it can validate those.
 
 **Constraints that are SPARQL queries.** The example then takes the same changes with rules of the same
 kind as [queries](shacl.md#constraints-that-are-sparql-queries): five `SELECT` queries (one groups and
@@ -2791,6 +2978,11 @@ and their work, which was the same in every run:
   asks for the class of an acquaintance, as `sh:class` does.)
 - One plan of a query serves all focus nodes of a version. An update plans the queries that it runs
   again.
+- Larger batches were measured later on the same day, in three runs of both halves. With the queries, 1,000
+  insertions were followed at 12 to 14 times the speed of a fresh validation and 10,000 at 1.5 to 1.7
+  times, and as many deletions at 15 to 18 and at 1.6 to 1.9 times. The batches of 10,000 do 0.8 to 0.9
+  times the work of a full validation, so they go through only since [validating has no
+  budget](#when-an-update-gives-up-05).
 
 ## Query engine (0.5)
 
@@ -3174,7 +3366,7 @@ builds were running on the machine, so the times are indicative. The raw output 
 | reason: build on the clinic's ontology | 53.9 ms | 52.8–57.3 ms | 70.4 ms |
 | align | 27.9 ms | 27.3–29.0 ms | 41.6 ms |
 | integrate (without repair) | 161.6 ms | 158.2–165.5 ms | 180.2 ms |
-| reason: follow the integration (`index_at`, rebuilds) | 175.0 ms | 173.5–178.7 ms | 180.2 ms |
+| reason: follow the integration (`index_at`, rebuilt then; see below) | 175.0 ms | 173.5–178.7 ms | 180.2 ms |
 | validate: follow the integration (`index_at`, rebuilds) | 6.87 ms | 6.65–7.53 ms | 7.8 ms |
 | reason: fresh build on the integrated version | 143.8 ms | 142.8–148.8 ms | |
 | validate: fresh validation of the integrated version | 4.91 ms | 4.65–5.22 ms | |
@@ -3198,9 +3390,15 @@ builds were running on the machine, so the times are indicative. The raw output 
 - After the integration, every commit moves the three indexes incrementally: a curation commit
   updates the reasoner in 18 ms against 144 ms for a fresh build (7.9 times faster), the validator
   in 0.06 ms against 4.9 ms, and the alignment's standing query in 0.09 ms.
-- The adverse case: moving the reasoner onto the integration itself (1,881 changed facts) exceeds
-  the update's work budget, so it rebuilds, and the attempt costs 22% more than a fresh build
-  (175 against 144 ms). The validator's move rebuilds for the same reason (6.9 against 4.9 ms).
+- The adverse case is the integration itself (1,881 changed facts). On the day of the table, the update
+  of the reasoner exceeded its work budget and rebuilt, which took 22% longer than a fresh build (175
+  against 144 ms). Since an update [estimates its losses](#when-an-update-gives-up-05), it goes through. On
+  2026-12-27 the module of commit c56cb556 and that of this change ran in turn under Node.js, four times
+  with 7 repetitions each and beside other work on the machine. The medians were 188–206 ms before and
+  143–167 ms after, 1.18–1.24 and 0.90–1.02 times a fresh build in the same run. The validator still
+  rebuilds, because the search for the focus nodes that the integration reaches takes more than half a
+  validation (7.1–7.9 ms before and 7.2–7.6 ms after, against 4.7–5.1 ms for a fresh one), and so does
+  the alignment's standing query.
 - The exact repair costs about one and a half fresh reasoners: it builds one on the version's
   ontologies and then makes 20 incremental updates while it minimizes the conflicts.
 - WebAssembly in Chrome took 1.0–1.8 times as long as in Node.js for the same steps (one thread
@@ -3345,6 +3543,38 @@ indicative. The raw output is under the ignored `build/bench/`.
   0.47 of 1.6 s, half of it in rdflib's own iteration.
 - `to_rdflib` spends most of its time in rdflib, which stores one triple after the other.
 
+## Cancellation (0.5)
+
+`scripts/bench_cancellation.py` calls every function of `chronograph.algorithms`, and functions of the
+other engines, under [`cancellation(timeout=...)`](python-api.md#stopping-long-calls) and measures how
+long after the end of that time the exception comes. The graphs are random ones (undirected, directed
+and acyclic, with four edges per node), a path, a tree, a grid, a complete bipartite graph, a dense
+graph and a tournament, from 100,000 nodes down to 1,000 until a function is done in time. (Functions
+whose memory grows with the square of the nodes start at 1,000.) A second run lets the functions work
+for 3 seconds on random graphs of 200,000 nodes. Windows 11, Intel Core i7-12700K, CPython 3.13,
+2026-12-27; other builds ran at the same time. The raw output is under the ignored `build/bench/`.
+
+| Milliseconds after the time was up | Timeouts of 50 and 200 ms | Timeout of 3 s |
+|---|---:|---:|
+| calls that were stopped (functions) | 2,758 (215) | 79 (58) |
+| median | 0.7 | 7.0 |
+| 95 % | 15.4 | 215 |
+| 99 % | 36.8 | 527 |
+| latest | 121 | 851 |
+
+- With Ctrl+C, up to 50 ms come on top: that often a call in the main thread looks for signals.
+- After 3 seconds, the latest calls were those of `ontology.reasoner` (851 ms), `datalog` (436 ms) and
+  one that was reading millions of arguments (331 ms). Between the looks there is no such gap; what
+  takes time is to release what was made or converted until then, and it depends on what else the
+  machine does: nine more calls each, stopped after 0.25 to 5 seconds, were 6 to 230 ms, 3 to 53 ms and
+  22 to 425 ms late.
+- What the polls cost was measured with the wheel of the commit before and that of this change in turns:
+  the 22 functions of `scripts/bench_library.py` without NetworkX, on the performance cores, 12 rounds
+  of 9 repetitions with one thread and 9 rounds with all. By the geometric mean, a function takes 2.0 %
+  longer with one thread and 2.2 % with all threads. (The wheel of the commit before differed from
+  itself by -1.1 % and +0.3 % in the same rounds.) The most is 7 %, for `connected_components`, which
+  takes 1.1 ms.
+
 ## Reproduce
 
 ```bash
@@ -3393,7 +3623,7 @@ cargo run --release --locked -p chronograph-core --example datalog_updates      
 cargo run --release --locked -p chronograph-core --example query_lookups             # add -- --quick for 2,000 nodes, -- --large for 200,000
 # Standing queries: fresh queries vs StandingQuery::at for batches of 1, 10 and 100 edits:
 cargo run --release --locked -p chronograph-core --example standing_queries          # add -- --quick for 2,000 nodes
-# SHACL: fresh validation vs at() on 131,364 generated triples (both policies; SHACL Core, then queries):
+# SHACL: fresh validation vs at() for batches of 1 to 10,000 changes on 131,364 generated triples (SHACL Core), then with queries:
 cargo run --release --locked -p chronograph-core --example shacl_updates             # add -- --quick for 13,148 triples
 # Ontologies: reasoning updates, alignment quality and repairs on generated ontologies:
 cargo run --release --locked -p chronograph-core --example ontology_bench            # add -- --quick for the small sizes
@@ -3404,6 +3634,9 @@ python scripts/bench_linear_programs.py --large --repeat 9 --out build/linear-pr
 target/release/chronograph-bench rdf --entities 200000 --rep 3 --out build/rdf-bench.json
 # Arrow tables against tuples, rdflib graphs against text (installed wheel, pyarrow and rdflib in the same environment):
 python scripts/bench_interop.py --edges 1000000 --triples 200000 --reps 5
+# How soon stopped calls end, for all functions and after three seconds of work (installed wheel):
+python scripts/bench_cancellation.py
+python scripts/bench_cancellation.py --kinds undirected directed --nodes 200000 --timeouts 3
 # SPARQL queries and updates on the same 1,090,000 triples as one snapshot:
 target/release/chronograph-bench sparql --entities 200000 --rep 5 --out build/sparql-bench.json
 # Ontology Studio: the page's pipeline and steps with the WebAssembly module (--profile wasm), then in a browser:

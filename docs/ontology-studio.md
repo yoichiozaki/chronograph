@@ -141,9 +141,10 @@ candidate on top. The reasoner (OWL 2 RL, dynamic policy), the SHACL validator (
 and a standing Cypher query that lists the correspondences with their annotations are built once,
 on the root. Every later version is a child of an earlier one, so `index_at` moves all three from
 the parent: an incremental update, or a rebuild whose reason is recorded when the update would
-exceed its work budget (the case reports do for the validator, and the integration of the whole
-registry for all three). Every later commit of the bundled scenario — the repair, curation, merges,
-resolutions, undo and SPARQL updates — is an incremental update of all three. The standing
+take longer than a new index. In the bundled scenario that happens once: the integration of the
+whole registry reaches so much of the data that the searches of the validator and of the alignment's
+query exceed their work budgets. The reasoner follows it, and all three follow the case reports and
+every later commit: the repair, curation, merges, resolutions, undo and SPARQL updates. The standing
 query's change feed (`standing_changes`) gives each commit's added and removed correspondences.
 A version enters the history, and becomes the head of its branch, when all three have followed it;
 if one of them fails, the version is released with everything made for it, and nothing has changed.
@@ -214,15 +215,15 @@ repetitions after a warm-up, a fresh module instance each, Node.js 26.15.1) and 
 | load: parse both ontologies, the shapes and the case reports | 26 ms | 47 ms |
 | align | 28 ms | 42 ms |
 | integrate (without repair) | 162 ms | 180 ms |
-| reason over the integrated version (`index_at`, a rebuild) | 175 ms | 180 ms |
+| reason over the integrated version (`index_at`, a rebuild at that time) | 175 ms | 180 ms |
 | the page, from navigation to ready (fetches included) | — | 974 ms |
 | a curation commit: reasoner / validator / alignment query update | 18 / 0.06 / 0.09 ms | — |
 
 A fresh reasoner on the integrated version takes 144 ms, so the incremental update of a curation
 commit is about 8 times faster; a fresh validation takes 4.9 ms, against 0.06 ms for the update.
-Moving the reasoner onto the integration itself is slower than a fresh build (175 against
-144 ms): the update gives up when it exceeds its work budget and then rebuilds, which is the
-documented price of the budget.
+Moving the reasoner onto the integration itself took longer than a fresh build when these times
+were taken (175 against 144 ms), because the update gave up and rebuilt. It goes through now, in
+about the time of a fresh build (0.90 to 1.02 times).
 
 ## Accessibility
 

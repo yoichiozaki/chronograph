@@ -337,6 +337,7 @@ of other relations show how list and class-level rules got there:
 | `pairhead`, `lafter`, `chainhead`, `chain`, `inthead`, `inall`, `keymatch` | lists | how pairwise rules, property chains, intersections and keys walk their lists |
 | `literal`, `illtyped` | `(x, v)`, `(x, d)` | the literal `x` has the data value of the literal `v` (its canonical form in the primitive datatype); the lexical form of `x` is none of its datatype `d` |
 | `datatype`, `typed` | `(d,)` | a datatype whose value space is known; one for which the closure holds the types of literals |
+| `denotes` | `(y, v)` | the node `y`, which is no literal, is the same as one with the data value `v` |
 | `class` | `(c,)` | a named class |
 | `ptype`, `pval`, `pall` | `(c, d)`, `(c, p, y)`, `(c, l)` | the fresh instance of `c` is a member of `d`, has the value `y` for `p`, is a member of every class from list cell `l` on |
 | `unsat` | `(c,)` | `c` is unsatisfiable |
@@ -356,7 +357,9 @@ materializing them.
 **Versions.** `at(target)` moves the reasoner to a descendant version through
 [incremental Datalog maintenance](datalog.md#incremental-maintenance): the `"conservative"`
 policy maintains insertions and rebuilds after deletions (with the reason in `stats`), the
-`"dynamic"` policy maintains both. The result always equals a fresh reasoner on the target;
+`"dynamic"` policy maintains both, and rebuilds when the entailments that go are expected to cost
+more than a fresh reasoner ([when an update gives up](datalog.md#when-an-update-gives-up)). The result
+always equals a fresh reasoner on the target;
 [performance](performance.md#ontology-reasoning-alignment-and-repair-05) has measurements.
 
 **Changes.** `changes(other)` says what a change of the ontology or the data means: an

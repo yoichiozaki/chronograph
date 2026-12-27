@@ -457,7 +457,7 @@ pub struct ShaclStats {
     pub search_steps: u64,
     /// Work units: adjacency entries (or facts of a reasoner) examined by validation and searches,
     /// plus search steps; for queries every evaluation and every triple that a pattern matched until
-    /// the answer was known. Budgets count these.
+    /// the answer was known.
     pub work: u64,
     /// Storage nodes of the result map an update copied or allocated; every other node is
     /// shared with the previous version. 0 for builds and rebuilds.
@@ -818,8 +818,8 @@ fn first_removal(
     })
 }
 
-/// Updates rebuild once their work exceeds half the work of the last full validation, or this
-/// much.
+/// Updates rebuild once the search for the focus nodes to validate takes more than half the work of a
+/// full validation, or this much.
 const MIN_BUDGET: u64 = 4096;
 
 #[derive(Clone)]
@@ -829,8 +829,9 @@ struct Inner {
     policy: UpdatePolicy,
     store: Store,
     stats: ShaclStats,
-    /// Work of the last full validation in this index's history (the update budget is half).
-    fresh_work: u64,
+    /// The work of the last full validation in this index's history, and the focus nodes it
+    /// validated, with those that updates added to it.
+    full: (u64, u64),
     sorted: Once<Arc<[ValidationResult]>>,
 }
 
@@ -907,6 +908,7 @@ impl Validator {
         stats.validated_focus_nodes = store.focus_count;
         stats.inserted_results = store.result_count;
         stats.work = work;
+        let full = (work, store.focus_count);
         Ok(Validator {
             inner: Arc::new(Inner {
                 shapes: shapes.clone(),
@@ -914,7 +916,7 @@ impl Validator {
                 policy,
                 store,
                 stats,
-                fresh_work: work,
+                full,
                 sorted: Once::default(),
             }),
         })
@@ -925,7 +927,7 @@ impl Validator {
         source: Source,
         store: Store,
         stats: ShaclStats,
-        fresh_work: u64,
+        full: (u64, u64),
     ) -> Validator {
         let inner = &self.inner;
         Validator {
@@ -935,7 +937,7 @@ impl Validator {
                 policy: inner.policy,
                 store,
                 stats,
-                fresh_work,
+                full,
                 sorted: Once::default(),
             }),
         }
@@ -949,7 +951,8 @@ impl Validator {
         (stats.inserted_results, stats.removed_results) = store.churn(&self.inner.store).counts();
         stats.work += work;
         stats.copied_blocks = 0;
-        Ok(self.derive(target, store, stats, work))
+        let full = (work, store.focus_count);
+        Ok(self.derive(target, store, stats, full))
     }
 
     /// The validation of `target`: the same version (a clone) or a strict descendant in the
@@ -963,8 +966,10 @@ impl Validator {
     ///
     /// An update validates again the (shape, focus node) pairs whose targets or reads a
     /// changed triple touches, in either version. It rebuilds with the reason when
-    /// `rdfs:subClassOf` changes alter the subclasses of a class the shapes use, or when its
-    /// work exceeds half the work of the last full validation (at least 4,096 units).
+    /// `rdfs:subClassOf` changes alter the subclasses of a class the shapes use, or when the
+    /// search for those pairs takes more than half the work of a full validation of this version
+    /// (at least 4,096 units). Validating the pairs is no reason to stop, however many they are:
+    /// a full validation does that as well.
     ///
     /// A validator of a reasoner's entailments moves its reasoner with [`Reasoner::at`] and
     /// follows it as [`Validator::at_reasoner`] says.
@@ -1050,13 +1055,6 @@ impl Validator {
                 }
             }
         }
-        let budget = (inner.fresh_work / 2).max(MIN_BUDGET);
-        let over_budget = || {
-            format!(
-                "the update's work exceeded its budget of {budget} units (half the work of the \
-                 last full validation, at least {MIN_BUDGET})"
-            )
-        };
         // Candidates: focus nodes whose membership in a target may change, and those whose
         // validation reads a changed triple in either version. Searching the target version
         // finds the latter: the first changed triple on a focus node's walk to a changed
@@ -1098,16 +1096,23 @@ impl Validator {
             let nodes = new.focus_nodes(c.roots[i]);
             found.pairs.extend(nodes.into_iter().map(|f| (i, f)));
         }
+        // A full validation of this version, by what the last one took for each focus node.
+        let (mut work, mut focus) = inner.full;
+        let full =
+            u128::from(work) * u128::from(inner.store.focus_count) / u128::from(focus.max(1));
+        let budget = u64::try_from(full / 2).unwrap_or(u64::MAX).max(MIN_BUDGET);
         let mut search = 0;
-        let limit = budget.saturating_sub(old.work + new.work);
         // (The search also comes to edges that no validation reads.)
-        if !deps::search(ix, &target.data(), &seeds, &mut found, &mut search, limit) {
+        let done = deps::search(ix, &target.data(), &seeds, &mut found, &mut search, budget);
+        stats.search_steps = found.steps;
+        if !done {
             stats.work = search + old.work + new.work;
-            stats.search_steps = found.steps;
-            let reason = over_budget();
+            let reason = format!(
+                "the search for affected focus nodes exceeded its work budget of {budget} units \
+                 (half a full validation, at least {MIN_BUDGET})"
+            );
             return self.rebuild(target, stats, reason);
         }
-        stats.search_steps = found.steps;
         stats.affected_focus_nodes = found.pairs.len() as u64;
         let mut store = inner.store.clone();
         let mut churn = Churn::default();
@@ -1116,6 +1121,7 @@ impl Validator {
             let root = c.roots[*i];
             let was = old.is_focus(root, f);
             let is = new.is_focus(root, f);
+            let before = new.work;
             let mut results = if is {
                 stats.validated_focus_nodes += 1;
                 new.validate(root, f)
@@ -1130,10 +1136,11 @@ impl Validator {
                 store.set(*i, f, results, &mut copies);
             }
             store.focus_count = store.focus_count - u64::from(was) + u64::from(is);
-            stats.work = search + old.work + new.work;
-            if stats.work > budget {
-                let reason = over_budget();
-                return self.rebuild(target, stats, reason);
+            // A focus node more, for which a full validation would have done the same. So a validator
+            // that began without any learns what they take. Only if there are more than have been
+            // validated so far, or nodes that come and go would count every time.
+            if is && !was && store.focus_count > focus {
+                (work, focus) = (work + new.work - before, focus + 1);
             }
         }
         if let Err(e) = new.data.check() {
@@ -1143,7 +1150,7 @@ impl Validator {
         (stats.inserted_results, stats.removed_results) = churn.counts();
         stats.work = search + old.work + new.work;
         stats.copied_blocks = copies;
-        Ok(self.derive(target, store, stats, inner.fresh_work))
+        Ok(self.derive(target, store, stats, (work, focus)))
     }
 
     /// The results that appeared (`added`) and disappeared (`removed`) from this version to

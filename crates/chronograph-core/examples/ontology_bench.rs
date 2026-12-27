@@ -4,14 +4,14 @@
 //! * **Reasoning.** A random ontology: a taxonomy of named classes (each under a random earlier
 //!   class), a disjointness axiom for every tenth class, object properties with domains and
 //!   ranges, and individuals with one type and one link each. Both profiles are built three
-//!   times (median). For batches of 1, 10 and 100 random edits (insertions of type assertions
-//!   and subclass links, or deletions of asserted ones), each on 5 sibling branches of the base
-//!   version (3 with `--quick`), it times `Reasoner::at` from the base reasoner (dynamic policy)
-//!   and a fresh `Reasoner::build_with` on the same target, and checks outside the timed
-//!   sections that both give the same triples, unsatisfiable classes and inconsistencies.
-//!   Medians over the scenarios; the ratio is fresh time divided by update time; `changed` is
-//!   the number of entailed triples gained or lost; `work` counts the update's work units (with
-//!   the rebuild, if it fell back to one).
+//!   times (median). For batches of 1 to 1,000 random edits (insertions of type assertions and
+//!   subclass links, or deletions of asserted ones; at most an eighth of the triples), each on 5
+//!   sibling branches of the base version (3 with `--quick`), it times `Reasoner::at` from the
+//!   base reasoner (dynamic policy) and a fresh `Reasoner::build_with` on the same target, and
+//!   checks outside the timed sections that both give the same triples, unsatisfiable classes and
+//!   inconsistencies. Medians over the scenarios; the ratio is fresh time divided by update time;
+//!   `changed` is the number of entailed triples gained or lost; `work` counts the update's work
+//!   units (with the rebuild, if it fell back to one).
 //! * **Alignment.** `generate_pair` pairs of 60 classes for the seeds 100–119 (100–104 with
 //!   `--quick`; the matchers were tuned on seeds 0–4) at label noise 0, 0.2, 0.4 and 0.6, aligned
 //!   with and without the structural matchers: mean precision, recall and F1 against the
@@ -186,12 +186,12 @@ fn changed<T: Ord>(a: &[T], b: &[T]) -> u64 {
 
 fn median(mut xs: Vec<Duration>) -> Duration {
     xs.sort();
-    xs[xs.len() / 2]
+    (xs[(xs.len() - 1) / 2] + xs[xs.len() / 2]) / 2
 }
 
 fn median_u64(mut xs: Vec<u64>) -> u64 {
     xs.sort_unstable();
-    xs[xs.len() / 2]
+    (xs[(xs.len() - 1) / 2] + xs[xs.len() / 2]) / 2
 }
 
 fn ms(d: Duration) -> f64 {
@@ -200,12 +200,10 @@ fn ms(d: Duration) -> f64 {
 
 fn reasoning(sizes: &Sizes, scenarios: usize) {
     let base = ontology(sizes, 7);
+    let triples = base.parallel_edges().unwrap().len();
     println!(
         "## Reasoning: {} classes, {} properties, {} individuals, {} asserted triples",
-        sizes.classes,
-        sizes.properties,
-        sizes.individuals,
-        base.parallel_edges().unwrap().len()
+        sizes.classes, sizes.properties, sizes.individuals, triples
     );
     for profile in [Profile::Rdfs, Profile::OwlRl] {
         let options = DatalogOptions::new().with_policy(UpdatePolicy::Dynamic);
@@ -243,7 +241,10 @@ fn reasoning(sizes: &Sizes, scenarios: usize) {
         );
         let mut rng = Rng(42);
         for insert in [true, false] {
-            for size in [1, 10, 100] {
+            for size in [1, 10, 100, 1_000] {
+                if size > triples / 8 {
+                    continue;
+                }
                 let (mut fresh, mut update) = (Vec::new(), Vec::new());
                 let (mut changes, mut work) = (Vec::new(), Vec::new());
                 let mut incremental = 0;

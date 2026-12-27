@@ -780,13 +780,16 @@ const OWL_RULES: &[Rule] = &[
         "literals with the same data value are the same",
     ),
     // There are always two different literals, so eq-ref holds for the predicate in every graph.
+    // `denotes(Y, V)`: `Y` is no literal, but the same as one with the value `V`. There are few of
+    // these. Without a relation of its own, a new literal would be compared with every owl:sameAs.
     rule(
         "dt-diff",
         Datatypes,
         &[
             "t(owl:differentFrom, owl:sameAs, owl:differentFrom).",
-            "t(Y, owl:differentFrom, Z) :- t(X, owl:sameAs, Y), literal(X, V), !starts_with(Y, \"\\\"\"), literal(Z, W), V != W.",
-            "t(Z, owl:differentFrom, Y) :- t(X, owl:sameAs, Y), literal(X, V), !starts_with(Y, \"\\\"\"), literal(Z, W), V != W.",
+            "denotes(Y, V) :- t(X, owl:sameAs, Y), literal(X, V), !starts_with(Y, \"\\\"\").",
+            "t(Y, owl:differentFrom, Z) :- denotes(Y, V), literal(Z, W), V != W.",
+            "t(Z, owl:differentFrom, Y) :- denotes(Y, V), literal(Z, W), V != W.",
         ],
         "literals with different data values are different (between two literals, eq-diff1 compares \
          the values)",
