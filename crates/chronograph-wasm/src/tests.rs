@@ -219,6 +219,43 @@ fn versions_branch_diff_and_merge() {
 }
 
 #[test]
+fn a_branch_merged_again_starts_from_the_version_merged() {
+    let mut s = Session::new();
+    let base = create(&mut s, false, &EDGES);
+    let weigh = |s: &mut Session, on: i128, weight: u64| {
+        let edit = format!(r#"{{"op":"set_weight","u":"a","v":"b","weight":{weight}}}"#);
+        ok(
+            s,
+            &format!(r#"{{"op":"commit","parent":{on},"edits":[{edit}]}}"#),
+        )
+    };
+    let first = weigh(&mut s, base, 5);
+    let second = handle(&weigh(&mut s, handle(&first), 6));
+    let on = format!(r#""ours":{base},"theirs":{}"#, handle(&first));
+    let merged = handle(&ok(&mut s, &format!(r#"{{"op":"merge",{on}}}"#)));
+
+    let bases = format!(r#"{{"op":"merge_bases","a":{merged},"b":{second}}}"#);
+    assert_eq!(
+        ok(&mut s, &bases),
+        Json::Arr(vec![first.at("version").clone()])
+    );
+    let on = format!(r#""ours":{merged},"theirs":{second}"#);
+    let changes = ok(&mut s, &format!(r#"{{"op":"merge_changes",{on}}}"#));
+    assert_eq!(changes.at("weight_changes").to_text(), r#"[["a","b",5,6]]"#);
+    let again = handle(&ok(&mut s, &format!(r#"{{"op":"merge",{on}}}"#)));
+    let difference = format!(r#"{{"op":"diff","old":{merged},"new":{again}}}"#);
+    assert_eq!(ok(&mut s, &difference), changes);
+
+    let other = create(&mut s, false, &EDGES);
+    for op in [
+        format!(r#"{{"op":"merge_bases","a":{base},"b":{other}}}"#),
+        format!(r#"{{"op":"merge_changes","ours":{base},"theirs":{other}}}"#),
+    ] {
+        assert_eq!(name(&err(&mut s, &op)), "LineageError");
+    }
+}
+
+#[test]
 fn conflicts_are_reported_and_nothing_is_registered() {
     let mut s = Session::new();
     let base = create(&mut s, true, &DAG);

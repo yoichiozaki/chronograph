@@ -1715,9 +1715,33 @@ MUTATIONS = [
     Mutation(
         "a merge does not record the version it merged (merged-in commits cannot be reverted)",
         MERGE,
-        "    g.merging = Some(theirs.inner.meta.clone());\n    Ok(g.commit(message))",
-        "    Ok(g.commit(message))",
+        "    g.merging = Some(merging);\n    let merged = commit(&mut g)?;",
+        "    let merged = commit(&mut g)?;",
         "revert_undoes_a_merged_commit_against_its_own_parent",
+    ),
+    Mutation(
+        "a merge starts from the common ancestor in the tree of parents (what was undone comes back)",
+        "crates/chronograph-core/src/version.rs",
+        "        if newer.merged.is_some() {\n            return None;",
+        "        if false && newer.merged.is_some() {\n            return None;",
+        "a_branch_merged_again_brings_only_what_is_new",
+        target="merge",
+    ),
+    Mutation(
+        "a merge of branches that merged each other takes one of its bases for all elements",
+        "crates/chronograph-core/src/merge_base.rs",
+        "        [base] => {\n            if let Some(path) = descendant_path(base, other) {",
+        "        [base, ..] => {\n            if let Some(path) = descendant_path(base, other) {",
+        "branches_that_merged_each_other_start_from_the_latest_change",
+        target="merge",
+    ),
+    Mutation(
+        "a merge that something else has made counts as one without changes of its own",
+        "crates/chronograph-core/src/merge_base.rs",
+        "                self.anything |= !version.explained;",
+        "                self.anything |= false && !version.explained;",
+        "merge_base::tests::a_merge_made_in_another_way_keeps_its_content",
+        target="lib",
     ),
     Mutation(
         "an index of any version moves to a history started from another one",
@@ -1738,8 +1762,9 @@ MUTATIONS = [
     Mutation(
         "a new history keeps the old one alive (memory of an endless stream grows)",
         GRAPH,
-        "            merged: None,\n            continues: old.meta.successor(),\n",
-        "            merged: Some(old.meta.clone()),\n            continues: old.meta.successor(),\n",
+        "            merged: None,\n            explained: false,\n            continues: old.meta.successor(),\n",
+        "            merged: Some(old.meta.clone()),\n            explained: false,\n"
+        "            continues: old.meta.successor(),\n",
         "tests::a_version_without_history_shares_the_graph_and_releases_the_past",
         target="lib",
     ),

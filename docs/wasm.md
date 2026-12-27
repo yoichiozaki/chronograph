@@ -48,9 +48,10 @@ frame or a Node.js context made), without `op`; anything else (`null`, an array,
 `TypeError`, and the engine never sees the request.
 Shorthands: `version()`, `create({...})` (the options
 are sent as they are, so a misspelled one is a `RequestError` like in `call`), `commit(parent,
-edits, message, timestamp)`, `merge(ours, theirs, message, timestamp)`, `diff(old, new)`,
-`content(snapshot)`, `history(snapshot)`, `query(snapshot, text, params)`, `execute(parent, text,
-params, message, timestamp)`, `run(snapshot, algorithm, args)` and `release(snapshots, indexes)`.
+edits, message, timestamp)`, `merge(ours, theirs, message, timestamp)`, `mergeChanges(ours, theirs)`,
+`diff(old, new)`, `content(snapshot)`, `history(snapshot)`, `query(snapshot, text, params)`,
+`execute(parent, text, params, message, timestamp)`, `run(snapshot, algorithm, args)` and
+`release(snapshots, indexes)`.
 `memoryBytes` is the size of the module's memory.
 In Node.js:
 `load(await readFile("chronograph_wasm.wasm"))`.
@@ -173,7 +174,7 @@ digest, as the content is the same.
 | `without_history` | `snapshot` | the same content as the root of a new history, in constant time ([semantics](semantics.md#endless-histories-without_history)): bounds the memory of an endless stream |
 | `apply_diff` | `snapshot`, `diff`, `message`, `timestamp` | `diff` applied with the three-way rule |
 | `merge` | `ours`, `theirs`, `message` ("merge"), `timestamp` | three-way merge commit |
-| `rebase` | `snapshot`, `onto` | `snapshot`'s commits replayed onto `onto` |
+| `rebase` | `snapshot`, `onto` | `snapshot`'s commits that `onto` does not contain, replayed onto `onto` |
 | `amend` | `snapshot`, `version`, `diff`, `message` ("amend") | history corrected at `version` |
 | `revert` | `snapshot`, `version`, `message` ("revert") | commit undoing `version`, a commit of the snapshot's history or one that a merge brought in (`LineageError` otherwise) |
 | `ancestor` | `snapshot`, `version` | that version of the history |
@@ -188,7 +189,9 @@ digest, as the content is the same.
 | `edge_attr_history` | `snapshot`, `u`, `v`, `key`, `typed` (false) | the same for an edge |
 | `parallel_edge_history` | `snapshot`, `u`, `v`, `key`, `typed` (false) | `[{version, before, after}]` `{weight, attrs}` of one parallel edge of a multigraph (`null` = absent) |
 | `diff`, `diff_by_content` | `old`, `new` | change set (below) |
-| `common_ancestor` | `a`, `b` | version ID |
+| `merge_changes` | `ours`, `theirs` | what `merge` changes in `ours`, or cannot decide ([semantics](semantics.md#changes-and-merges)), as a change set (below) |
+| `merge_bases` | `a`, `b` | the IDs of the versions that a merge of the two starts from, newest first: one, unless branches have merged each other |
+| `common_ancestor` | `a`, `b` | version ID, from the parents alone |
 | `is_ancestor` | `a`, `b` | whether `a` is an ancestor of (or equal to) `b` |
 | `query` | `snapshot`, `query`, `params` ({}), `typed` (false) | `{columns, rows}` ([query language](query.md)) |
 | `execute` | `parent`, `query`, `params` ({}), `edits` ([]), `message` (""), `timestamp`, `typed` (false) | child snapshot of `parent` with the `edits` and then the statement applied ([changing a workspace](query.md#changing-a-workspace)): the summary plus `columns`, `rows` and `counters` (`{nodes_created, nodes_deleted, edges_created, edges_deleted, properties_set, labels_added, labels_removed}`); nothing is registered when it fails |

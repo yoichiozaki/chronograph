@@ -212,7 +212,7 @@ assert cg.diff_by_content(relabeled, base).is_empty                       # the 
 the same graph kind, even across lineages: it sorts their node IDs and merges the sorted node,
 edge and attribute lists, in `O(n log n + m)` plus the size of the attributes it compares.
 
-## Merging: `merge`, `apply_diff`, `diff_since_common_ancestor`
+## Merging: `merge`, `merge_changes`, `merge_bases`, `apply_diff`
 
 ```python
 left = base.branch()
@@ -234,7 +234,20 @@ except cg.MergeConflictError as exc:
 picked = base.branch()
 picked.apply_diff(cg.diff(base, fast))          # cherry-pick the new link
 assert picked.commit("picked").weight("Tokyo", "Fukuoka") == 6
+
+right.add_edge("Kyoto", "Fukuoka", 3)           # the branch goes on, and is merged again
+further = right.commit("extension to Fukuoka")
+changes = cg.merge_changes(merged, further)     # what the merge would change
+assert changes.added_edges == [("Kyoto", "Fukuoka", 3)] and len(changes) == 1
+assert cg.diff(merged, cg.merge(merged, further)) == changes
+assert cg.merge_bases(merged, further) == [further.parent_id]     # merged before
+assert cg.common_ancestor(merged, further) == base.version_id     # knows parents only
 ```
+
+A merge starts from the version that both sides contain, merges included: `merge_bases` names it, or
+several where branches have merged each other. `merge_changes` returns the change set of a merge
+without making it, conflicts included ([semantics](semantics.md#changes-and-merges)).
+`diff_since_common_ancestor(ours, theirs)` is the diff from the `common_ancestor` to `theirs`.
 
 `Conflict.kind` is `"edge"` (both sides changed the edge differently: `base`, `ours`, `theirs`
 weights, `None` = absent), `"node_in_use"` (the change removes `node` but other `edges` still use
@@ -326,10 +339,10 @@ with_kobe = cg.merge(closure, kobe, "merge the hotfix")
 assert not cg.revert(with_kobe, kobe.version_id).has_node("Kobe")                 # came in by merge
 ```
 
-`rebase(snapshot, onto)` replays commits on another base; a commit that does not apply raises
-`ReplayConflictError` with its `version_id` and `conflicts`. `revert(snapshot, version_id,
-message="revert")` undoes a commit of `snapshot`'s history or one that a merge brought into it (the
-merge commit records the version it merged, also in a
+`rebase(snapshot, onto)` replays the commits that `onto` does not contain on top of it; one that
+does not apply raises `ReplayConflictError` with its `version_id` and `conflicts`.
+`revert(snapshot, version_id, message="revert")` undoes a commit of `snapshot`'s history or one that
+a merge brought into it (the merge commit records the version it merged, also in a
 [repository](#repositories-durable-shared-histories)); any other commit raises `LineageError`
 ([corrections](semantics.md#corrections-rebase-amend-and-revert)).
 

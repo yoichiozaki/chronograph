@@ -192,8 +192,8 @@ Versioned knowledge graphs, live queries and exact optimization
   `snapshot` contains: itself, an ancestor, or a commit in the history of a version merged into it
   or into one of its ancestors, recursively. It applies the inverse of the commit's own changes,
   `diff(commit, parent)`, with the three-way rule, as for an ancestor; finding the commit visits
-  each contained version newer than it once. `rebase` and `amend` replay merge commits with their
-  records. The Ontology Studio's undo is now plain `revert` and offers exactly the commits it
+  each contained version newer than it once. `rebase` and `amend` keep the records of merge
+  commits. The Ontology Studio's undo is now plain `revert` and offers exactly the commits it
   accepts. A property test on random histories with merges checks `revert` against
   `apply_diff(diff(commit, parent))`; two mutation controls; `chronograph-bench revert` measures the
   cost ([performance](docs/performance.md#revert-of-merged-commits-05)).
@@ -338,6 +338,17 @@ Versioned knowledge graphs, live queries and exact optimization
   is another one than in 0.4**, and 0.4 cannot read such merges: update every program that shares a
   repository. All other commits keep their IDs, and merges that 0.4 stored load as the ordinary
   commits they were. Rust: `CommitInfo` is `#[non_exhaustive]`.
+- **A merge starts from what was merged before** ([semantics](docs/semantics.md#changes-and-merges);
+  [decision 101](docs/decisions.md); [#462](https://github.com/yoichiozaki/chronograph/issues/462)).
+  Merging a branch again started from the common ancestor in the tree of parents: what `ours` had
+  undone since came back, and a change that one side alone had made since was a conflict. Now the
+  base is the version that both sides contain, merged versions included. Where branches have merged
+  each other there are several, and every node, weight and attribute has a base of its own. Versions
+  without a merge in between merge as before. New are `merge_changes(ours, theirs)`, which shows what
+  a merge changes before it is made, and `merge_bases(a, b)` (Python, Rust and WebAssembly).
+  `common_ancestor` and `diff_since_common_ancestor` follow the parents, as they did. `rebase` leaves
+  out the commits that the new base has got through a merge, and `rebase`, `amend` and `publish`
+  make merges again instead of replaying their changes.
 - **SPARQL stops when it has its answer** (#269): solutions are computed as they are asked for, so `LIMIT`,
   `ASK` and `EXISTS` read what they need and not everything that matches ([Stopping
   early](docs/sparql.md#stopping-early); [decision 95](docs/decisions.md)). `LIMIT 10` of a chain of
