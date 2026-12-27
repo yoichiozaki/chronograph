@@ -1184,6 +1184,52 @@ fn a_change_takes_the_same_work_at_a_hub() {
     assert_eq!(steps[0], steps[1]);
 }
 
+/// A merge that is not explained has nothing that says how its nodes came about. When it is made again,
+/// the rule is the one that gives the same, and the ordinary one if both do.
+#[test]
+fn a_merge_that_is_not_explained_is_made_again_with_the_rule_that_gives_the_same() {
+    /// A commit that gives `on` these edges (`a>b`) and their ends, and says that it merges `theirs`.
+    fn commit(on: &Snapshot, edges: &str, theirs: Option<&Snapshot>) -> Snapshot {
+        let mut w = on.branch();
+        w.remove_nodes(on.nodes()).unwrap();
+        for (u, v) in edges.split(' ').map(|edge| edge.split_once('>').unwrap()) {
+            let new = [u, v].into_iter().filter(|n| !w.has_node(n));
+            w.add_nodes(new.collect::<Vec<_>>()).unwrap();
+            w.add_edge(u, v, 1).unwrap();
+        }
+        w.merging = theirs.map(Merging::unexplained);
+        w.commit(edges)
+    }
+    let base = commit(&Graph::directed().commit("empty"), "a>b a>x b>x", None);
+    let check =
+        |ours: &str, theirs: &str, merged: &str, onto: &str, expected: [(&str, &str); 2]| {
+            let [ours, theirs, onto] = [ours, theirs, onto].map(|edges| commit(&base, edges, None));
+            let merged = commit(&ours, merged, Some(&theirs));
+            assert!(!merged.meta().explained);
+            for (nodes, (edges, alone)) in
+                [Nodes::Explicit, Nodes::Implied].into_iter().zip(expected)
+            {
+                let moved = rebase_with(&merged, &onto, nodes).unwrap();
+                let mut expected = commit(&base, edges, None).branch();
+                expected.add_nodes(alone.split_terminator(' ')).unwrap();
+                assert_eq!(content(&moved), content(&expected.commit("")), "{nodes:?}");
+            }
+        };
+    // Each side has taken another one of the last two edges of x, and so the merge has taken x. That does
+    // not come out if x is an entity of its own. On another version x has a third edge, and stays.
+    let both = [("a>b x>y", ""); 2];
+    check("a>b b>x", "a>b a>x", "a>b", "a>b a>x b>x x>y", both);
+    // Here x keeps an edge, whatever the rule. Where it has lost that one, it depends on the rule.
+    let either = [("a>b b>c", "x"), ("a>b b>c", "")];
+    check(
+        "a>b a>x b>x b>c",
+        "a>b a>x",
+        "a>b a>x b>c",
+        "a>b b>x",
+        either,
+    );
+}
+
 /// A repository can hold a merge that something else has made. Its content stays, whatever a merge of
 /// the two versions would give.
 #[test]
