@@ -792,7 +792,8 @@ stable as well. Two versions of one lineage are one ontology that was edited, so
   semantics, so the taxonomy keeps the two ontologies apart. SKOS does not tell classes from
   properties either: when two IRIs denote both a class and a property, their two correspondences
   are one SKOS triple. It is written once if both have the same confidence and matcher; otherwise
-  `integrate` raises `InvalidValueError` rather than drop the evidence of one.
+  `integrate` raises `InvalidValueError` rather than drop the evidence of one, unless the repair
+  removes the other.
 - `taxonomy`: a simple directed graph with a node per group of equivalent named classes (its
   smallest IRI; attributes `members` and `ontologies`, `["a"]`, `["b"]` or `["a", "b"]`) and an
   edge to each direct superclass group: the transitive reduction of the entailed subsumptions

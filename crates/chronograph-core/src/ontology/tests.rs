@@ -3259,6 +3259,35 @@ fn correspondences_that_share_a_triple_keep_their_evidence() {
 }
 
 #[test]
+fn a_repair_decides_which_correspondences_share_a_triple() {
+    // X is a class below B, which is disjoint from A, and a property as well.
+    let a = snapshot(
+        &[
+            (":A", "rdf:type", "owl:Class"),
+            (":A", "rdf:type", "owl:ObjectProperty"),
+            (":A", "owl:disjointWith", ":B"),
+        ],
+        &[],
+    );
+    let b = snapshot(
+        &[
+            (":X", "rdfs:subClassOf", ":B"),
+            (":X", "rdf:type", "owl:ObjectProperty"),
+        ],
+        &[],
+    );
+    let mut property = eq(":A", ":X", 0.9);
+    property.kind = EntityKind::Property;
+    let given = [eq(":A", ":X", 0.5), property.clone()];
+    let skos = IntegrateOptions::new().with_vocabulary(Vocabulary::Skos);
+    let out = integrate(&a, &b, &given, &skos).unwrap();
+    assert_eq!(out.correspondences, std::slice::from_ref(&property));
+    assert_eq!((out.report.removed, out.report.written), (1, 1));
+    let e = integrate(&a, &b, &given, &skos.with_repair(false)).unwrap_err();
+    assert!(e.to_string().contains("different evidence"), "{e}");
+}
+
+#[test]
 fn correspondences_relate_absolute_iris() {
     use crate::Error;
     let (a, b) = (classes(&[":A"], &[], &[]), classes(&[":B"], &[], &[]));

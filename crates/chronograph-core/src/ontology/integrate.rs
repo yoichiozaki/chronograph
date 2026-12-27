@@ -211,7 +211,8 @@ pub struct Integration {
 ///
 /// A triple holds the evidence of one correspondence. SKOS does not tell classes from
 /// properties, so a pair of IRIs that denote both (punning) can have two correspondences with
-/// the same SKOS triple: `InvalidArgument` if their confidences or matchers differ. Also
+/// the same SKOS triple: `InvalidArgument` if their confidences or matchers differ and the repair
+/// removes neither. Also
 /// `InvalidArgument` for the alignments that [`repair`] rejects, for a parallel edge of `b` or of
 /// the default graph of `a` that is no triple ([`RdfQuad::check`]), and `LimitExceeded` when
 /// reasoning exceeds the limits of the repair options.
@@ -229,24 +230,6 @@ pub fn integrate(
     let mut items = quads_to_add(a, b, Part::All)?;
     let asserted =
         |(s, p, o): &TripleIds| view_a.contains(s, p, o, None) || view_b.contains(s, p, o, None);
-    // A triple records the evidence of one correspondence, so two may share it only if they
-    // have the same evidence.
-    let mut evidence: BTreeMap<TripleIds, &Correspondence> = BTreeMap::new();
-    for c in &alignment {
-        let t = c.checked_triple(options.vocabulary);
-        if asserted(&t) {
-            continue;
-        }
-        let first = evidence.entry(t).or_insert(c);
-        if (first.confidence, &first.matcher) != (c.confidence, &c.matcher) {
-            return Err(Error::InvalidArgument(format!(
-                "a class and a property correspondence with different evidence are the same \
-                 triple in the vocabulary {:?} ({first} and {c}): keep one of them, or write \
-                 them as OWL axioms",
-                options.vocabulary.as_str()
-            )));
-        }
-    }
     let repaired = if options.repair {
         Some(repair(a, b, &alignment, &options.repair_options)?)
     } else {
@@ -257,16 +240,27 @@ pub fn integrate(
         None => alignment.clone(),
     };
     let mut already = 0usize;
-    let mut written: BTreeSet<TripleIds> = BTreeSet::new();
+    // A triple records the evidence of one correspondence, so two may share it only if they
+    // have the same evidence.
+    let mut written: BTreeMap<TripleIds, &Correspondence> = BTreeMap::new();
     for c in &kept {
         let t = c.checked_triple(options.vocabulary);
         if asserted(&t) {
             already += 1;
             continue;
         }
-        if !written.insert(t.clone()) {
+        if let Some(first) = written.get(&t) {
+            if (first.confidence, &first.matcher) != (c.confidence, &c.matcher) {
+                return Err(Error::InvalidArgument(format!(
+                    "a class and a property correspondence with different evidence are the same \
+                     triple in the vocabulary {:?} ({first} and {c}): keep one of them, or \
+                     write them as OWL axioms",
+                    options.vocabulary.as_str()
+                )));
+            }
             continue;
         }
+        written.insert(t.clone(), c);
         let (s, p, o) = t;
         let attrs: Attrs = [
             (Arc::<str>::from("confidence"), Value::Float(c.confidence)),
