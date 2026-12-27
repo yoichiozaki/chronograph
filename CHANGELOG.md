@@ -778,6 +778,8 @@ Versioned knowledge graphs, live queries and exact optimization
   A query or algorithm that fails no longer stands beside the answer, the time and the marks of the
   one before, and an answer says which question it is about once the fields ask for another. Another
   graph starts without the errors, arguments and names that belonged to the last one (#569).
+  A graph that is shown as a whole stays so when the window changes its size, and a table of the
+  largest values no longer begins with NaN.
 - **Interactive demo.** Versions and shortest paths can be chosen from the keyboard, in the graph or
   from a list, and the page says which version and path it shows (#388).
 - The error for single-edge edits of a multigraph had a line break and spaces in the middle.

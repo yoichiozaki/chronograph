@@ -174,10 +174,13 @@ export function toNumber(value) {
  * JavaScript, while subtracting them would need a lossy conversion. */
 export function compareValues(a, b) {
   const [x, y] = [plain(a), plain(b)];
-  const nanX = typeof x === "number" && Number.isNaN(x);
-  const nanY = typeof y === "number" && Number.isNaN(y);
-  if (nanX || nanY) return nanX - nanY;
+  if (Number.isNaN(x) || Number.isNaN(y)) return Number.isNaN(x) - Number.isNaN(y);
   return x < y ? -1 : x > y ? 1 : 0;
+}
+
+/** The order of a table that begins with the largest value. NaN is last there, too. */
+export function largestFirst(a, b) {
+  return Number.isNaN(plain(a)) || Number.isNaN(plain(b)) ? compareValues(a, b) : compareValues(b, a);
 }
 
 /** Short display text for a numeric result: integers (number or BigInt) with every digit,

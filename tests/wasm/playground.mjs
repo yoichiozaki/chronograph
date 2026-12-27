@@ -9,7 +9,7 @@ import { pathEdges, template, visualize } from "../../site/playground/algorithms
 import { decode, encode, float, Float64, load } from "../../site/playground/chronograph.js";
 import { APART, ARROW, edgeShape, freeAngle, freePlace, loopShape } from "../../site/playground/drawing.js";
 import { changeOf, describeEdit, freeKey, replay } from "../../site/playground/staging.js";
-import { compareValues, edgeKey, fieldText, formatCell, formatId, formatNumber, formatPretty, formatValue, parseInteger, parseJson, parseWeight, readText, sameValue, toNumber, truncate } from "../../site/playground/values.js";
+import { compareValues, edgeKey, fieldText, formatCell, formatId, formatNumber, formatPretty, formatValue, largestFirst, parseInteger, parseJson, parseWeight, readText, sameValue, toNumber, truncate } from "../../site/playground/values.js";
 
 const path = process.argv[2] ?? "target/wasm32-unknown-unknown/wasm/chronograph_wasm.wasm";
 const cg = await load(await readFile(path));
@@ -191,6 +191,8 @@ check("exact distances label, sort and scale without rounding", () => {
   const values = [9007199254740993n, 2.5, NaN, 9007199254740992, 2n * u64, float(3), 9007199254740994n, -1];
   assert.deepEqual([...values].sort(compareValues).map(formatNumber),
     ["-1", "2.5000", "3", "9007199254740992", "9007199254740993", "9007199254740994", (2n * u64).toString(), "NaN"]);
+  assert.deepEqual([...values].sort(largestFirst).map(formatNumber),
+    [(2n * u64).toString(), "9007199254740994", "9007199254740993", "9007199254740992", "3", "2.5000", "-1", "NaN"], "no table of the largest values begins with NaN");
   assert.equal(compareValues(9007199254740993n, 9007199254740992), 1);
   assert.equal(compareValues(9007199254740992n, 9007199254740992), 0);
   assert.equal(toNumber(float(2)), 2);

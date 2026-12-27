@@ -423,6 +423,17 @@ async function places({ evaluate, check, emulate, mouse }) {
     const extent = (i) => Math.max(...low.dots.map((d) => d[i + 2])) - Math.min(...low.dots.map((d) => d[i]));
     check(`the graph fills a canvas of ${low.size.join(" by ")} pixels, and is not mirrored`, shows(low, 26) && extent(1) > low.size[1] / 3 && / scale\(0\.\d+\)/.test(low.view), JSON.stringify([low.view, extent(0), extent(1)]));
   }
+  const sized = async (...size) => {
+    await emulate({ size });
+    await evaluate(`new Promise((done) => requestAnimationFrame(() => setTimeout(done, 50)))`);
+    return look();
+  };
+  await sized(1440, 900);
+  await evaluate(`act.sample("rail")`);
+  const whole = [await sized(390, 740), await sized(1440, 900)];
+  await evaluate(`$("#zoom-in").click()`);
+  const own = [await look(), await sized(390, 740)];
+  check("a graph that is shown as a whole stays so in a window of another size, and a view of the user's own is left alone", whole.every((w) => shows(w, 26)) && whole[0].view !== whole[1].view && own[0].view === own[1].view, JSON.stringify([...whole, ...own].map(({ view, inside }) => [view, inside])));
   await emulate({});
 }
 

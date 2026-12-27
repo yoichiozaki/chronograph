@@ -4,7 +4,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { compareValues, edgeKey, fieldText, formatNumber, formatRational, formatValue } from "./values.js";
+import { edgeKey, fieldText, formatNumber, formatRational, formatValue, largestFirst } from "./values.js";
 
 /** The algorithms listed first. */
 export const FEATURED = [
@@ -172,7 +172,7 @@ export function visualize(name, result, args, { ids, directed, version }) {
     return marks;
   }
   if (LINK_SCORES.test(name) && isEdgeList(result, ids)) {
-    const best = [...result].sort((p, q) => compareValues(q[2], p[2])).slice(0, MOST_LINKS);
+    const best = [...result].sort((p, q) => largestFirst(p[2], q[2])).slice(0, MOST_LINKS);
     for (const [u, v, score] of best) marks.links.set(edgeKey(u, v, directed), formatNumber(score));
     if (best.length < result.length) marks.label = `${name}: the best ${best.length} of ${result.length} pairs`;
     return marks;

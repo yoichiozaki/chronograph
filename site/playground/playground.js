@@ -5,7 +5,7 @@ import { emptyMarks, FEATURED, needsAnother, nodeValues, pathEdges, template, vi
 import { ChronographError, load } from "./chronograph.js";
 import { ARROW, edgeShape, freeAngle, freePlace, loopShape } from "./drawing.js";
 import { changeOf, describeEdit, freeKey, noEdge, replay } from "./staging.js";
-import { compareValues, edgeKey, fieldText, formatCell, formatNumber, formatPretty, formatValue, isMap, parseInteger, parseJson, parseWeight, readText, toNumber, truncate } from "./values.js";
+import { compareValues, edgeKey, fieldText, formatCell, formatNumber, formatPretty, formatValue, isMap, largestFirst, parseInteger, parseJson, parseWeight, readText, toNumber, truncate } from "./values.js";
 
 const $ = (id) => document.getElementById(id);
 const NS = "http://www.w3.org/2000/svg";
@@ -1111,11 +1111,13 @@ function renderLegend(marks, least, most, dotted) {
   box.replaceChildren(...items);
 }
 
+let fitted = null; // the view that `fit` has made, as long as the user has not moved or zoomed it
+
 function fit() {
   const canvas = $("canvas");
   const places = [...elements.nodes.keys()].map((id) => S.positions.get(id)).filter(Boolean);
   if (!places.length) {
-    S.transform = { x: canvas.clientWidth / 2, y: canvas.clientHeight / 2, k: 1 };
+    fitted = S.transform = { x: canvas.clientWidth / 2, y: canvas.clientHeight / 2, k: 1 };
     render();
     return;
   }
@@ -1127,7 +1129,7 @@ function fit() {
   const hgt = canvas.clientHeight || 600;
   const pad = Math.min(60, w / 4, hgt / 4); // a low canvas needs room for more than the margins
   const k = Math.min(2, Math.min((w - 2 * pad) / Math.max(1, maxX - minX), (hgt - 2 * pad) / Math.max(1, maxY - minY)));
-  S.transform = { k, x: w / 2 - ((minX + maxX) / 2) * k, y: hgt / 2 - ((minY + maxY) / 2) * k };
+  fitted = S.transform = { k, x: w / 2 - ((minX + maxX) / 2) * k, y: hgt / 2 - ((minY + maxY) / 2) * k };
   if (motion) motion.view = S.transform;
   render();
 }
@@ -1551,7 +1553,7 @@ function runAlgorithm() {
     const out = [];
     const values = nodeValues(result, ids);
     if (values) {
-      const pairs = [...values].sort((p, q) => compareValues(q[1], p[1])).slice(0, 15);
+      const pairs = [...values].sort((p, q) => largestFirst(p[1], q[1])).slice(0, 15);
       out.push(h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, "node"), h("th", {}, "value"))), h("tbody", {}, pairs.map(([id, v]) => h("tr", {}, h("td", {}, fieldText(id)), h("td", {}, fmt(v)))))));
     }
     out.push(h("pre", {}, truncate(formatPretty(result), 4000)));
@@ -1902,6 +1904,8 @@ function setup(version) {
   setupCanvas();
   setupPickers();
   window.addEventListener("resize", () => renderLog());
+  // A graph that is shown as a whole stays so in a canvas of another size.
+  new ResizeObserver(() => { if (S.transform === fitted) fit(); }).observe($("canvas"));
 }
 
 async function main() {
