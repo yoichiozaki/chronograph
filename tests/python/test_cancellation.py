@@ -66,7 +66,11 @@ def long_calls() -> dict[str, Call]:
             sh:property [ sh:path [ sh:oneOrMorePath rdfs:subClassOf ] ; sh:nodeKind sh:IRI ] .
         """
     )
-    rows = [([(i * j) % 97 + 1 for j in range(120)], "<=", 1000 + i) for i in range(120)]
+    rng = random.Random(4)
+    plants, shops = range(100), range(1_000)
+    supply = [({1_000 * i + j: 1 for j in shops}, "<=", 55) for i in plants]
+    demand = [({1_000 * i + j: 1 for i in plants}, ">=", rng.randint(1, 9)) for j in shops]
+    prices = [rng.randint(1, 40) for _ in range(100_000)]
     return {
         "centrality": lambda: alg.betweenness_centrality(path),
         "all pairs": lambda: alg.global_efficiency(sparse),
@@ -95,7 +99,7 @@ def long_calls() -> dict[str, Call]:
         "Datalog": lambda: cg.datalog(chain, reach, max_facts=10**9, max_work=10**12),
         "reasoner": lambda: ontology.reasoner(classes, "rdfs"),
         "SHACL": lambda: shacl.validator(classes, shapes),
-        "linear program": lambda: alg.linear_program([1] * 120, rows, maximize=True, float_guidance=False),
+        "linear program": lambda: alg.linear_program(prices, supply + demand, float_guidance=False),
         "RDF document": lambda: [rdf.parse(triples(50_000), "turtle") for _ in range(100)],
         "changes": lambda: [cg.diff_by_content(arcs, random_graph(20_000, 80_000, directed=True)) for _ in range(100)],
     }
@@ -166,7 +170,7 @@ class Timeouts(unittest.TestCase):
             lambda s: cg.sssp(s, "0").distances(),
             lambda s: cg.pagerank(s).scores,
             lambda s: cg.query(s, "MATCH (a)-[e]-(b) WHERE e.weight > 90 RETURN a, b ORDER BY a, b").rows,
-            lambda s: cg.datalog(alg.ego_graph(alg.to_directed(s), "0", 1), reach).facts("reach"),
+            lambda s: cg.datalog(alg.ego_graph(alg.to_directed(s), "0", 1), reach).relation("reach"),
             lambda s: s.to_bytes(),
         ]
         expected = [f(random_graph(400, 1_600)) for f in functions]
