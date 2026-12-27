@@ -1385,7 +1385,8 @@ Short record of reversible decisions and their tradeoffs. Newest last.
       of a thread or of WebAssembly. A counter in the recursive parser came first, and a debug build
       still overflowed 1 MiB at 128 levels.
     - **A replacement pays for the groups it uses.** The matcher finds all matches in one pass and
-      carries only the positions that the replacement names, at most 16 MiB of them. Positions of all
+      carries only the positions that the replacement names, at most 16 MiB of them (since decision 103
+      also those of matches that are not certain yet). Positions of all
       groups for every instruction, the usual way for such an engine, let 48 KB of pattern ask for
       37 GB. Rejected: a limit on the number of groups (it would refuse harmless patterns).
     - **The text of the Recommendation decides about `$01`.** It takes all digits after the `$` as one
@@ -1974,8 +1975,8 @@ Short record of reversible decisions and their tradeoffs. Newest last.
       a single pattern, but not a join or a filter, where nobody knows how many inputs one answer takes);
       blocks of a fixed size (they read more than the answer needs, and an `EXISTS` runs once for each
       solution); keeping the best `n` for `ORDER BY ... LIMIT n` (everything is read all the same).
-103. **SPARQL: data that is not RDF, results and limits (0.5, #468, #476, #478, #479, #481, #533).** A
-    second review found places where the engine did not keep its own rules.
+103. **SPARQL: data that is not RDF, results and limits (0.5, #468, #476, #478, #479, #481, #482,
+    #533).** A second review found places where the engine did not keep its own rules.
     - **Whoever reads triples minds what fits, and nothing else (#476, #478).** A workspace can hold edges
       that are no triples. `SELECT ?s` failed at one, while `ASK`, `COUNT(*)` and `SELECT ?o` took it for a
       triple. Attributes that are no annotation made patterns fail that had nothing to do with them, also
@@ -2016,3 +2017,11 @@ Short record of reversible decisions and their tradeoffs. Newest last.
       stays. A group has eight indexes at most, because each takes about as much memory as its solutions;
       after that, one over a part of the variables finds candidates, which are compared as before.
       Rejected: an index over each variable alone. Two common values can be a rare pair.
+    - **A match that waits keeps its groups only as long as there is room (#482).** `a.*z|a` finds every
+      `a`, but a `z` at the end would void them all, so they wait with the positions of their groups. The
+      limit of 16 MiB counted the threads of the matcher only. Now it counts these positions too. If they do
+      not fit, the matcher goes on after the last certain match with the start and the end of each, and
+      reads a match again for its groups when it is certain. It knows the end then: the first thread by
+      priority that finds a match there is the right one, so nothing behind it is read, and all of this is
+      at most three times the text. Rejected: an error (the pattern is harmless, and whether it fails would
+      depend on the text), and always reading twice (few texts need it).

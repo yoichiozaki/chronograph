@@ -289,11 +289,13 @@ both sides share.
 `\p{Nd}`, `\i`, `\c`, class subtraction `[a-z-[aeiou]]`) with the XPath anchors `^` and `$`,
 reluctant quantifiers and non-capturing groups; the flags are `s`, `m`, `i` and `x`, and `q`
 (the pattern is a plain string). The text may be any string literal, and `REPLACE` keeps its
-language tag. Matching takes time linear in the length of the text, also for `REPLACE`
-(which finds all matches in one pass), so no pattern can make a query hang. A pattern whose groups
-or class subtractions nest more than 128 levels deep, or that has more than 100,000 instructions
-once its counted repetitions are expanded, is invalid; so is a replacement that uses so many groups
-of so large a pattern that their positions would take more than 16 MiB.
+language tag. Matching takes time linear in the length of the text, also for `REPLACE` (which does not
+read the rest of the text again after each match), so no pattern can make a query hang. A pattern whose
+groups or class subtractions nest more than 128 levels deep, or that has more than 100,000 instructions
+once its counted repetitions are expanded, is invalid; so is a replacement that uses so many groups of so
+large a pattern that their positions would take more than 16 MiB. Matches can have to wait for the rest of
+the text: for `a.*z|a` each `a` is one, unless a `z` follows. Their groups count towards the 16 MiB, and
+where that is not enough, `REPLACE` keeps 16 bytes for each and reads it again for its groups.
 
 In a replacement, `$N` is what group `N` matched and `$0` the whole match, and `\$` and `\\` are a
 literal `$` and `\`. As the Recommendation defines it, `N` is "the decimal number formed by taking

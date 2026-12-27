@@ -3,7 +3,8 @@
 //!
 //! Matching takes time linear in the length of the input (Thompson's construction run by a
 //! Pike VM; no backtracking), so a pattern can never make validation or a query hang. That holds
-//! for [`Regex::replace`] too, which finds all matches in one pass.
+//! for [`Regex::replace`] too, which goes on where a match ends and does not read the rest of the text
+//! again after each.
 //!
 //! # Syntax
 //!
@@ -77,7 +78,7 @@ use std::ops::Range;
 use crate::error::{Error, Result};
 
 use parse::Flags;
-use vm::{Matcher, Program};
+use vm::{MAX_POSITIONS, Matcher, Program};
 
 /// The Unicode version of the general categories and blocks (`\p{...}`, `\d`, `\w`).
 pub const UNICODE_VERSION: &str = unicode::VERSION;
@@ -188,7 +189,7 @@ impl Regex {
 
     /// Whether the pattern matches somewhere in `text` (`fn:matches`).
     pub fn is_match(&self, text: &str) -> bool {
-        self.matcher(&[]).run(text, 0, false, |_| {})
+        self.matcher(&[]).first(text, 0, |_| {})
     }
 
     /// The leftmost match in `text`, if any.
@@ -198,7 +199,7 @@ impl Regex {
 
     fn find_at<'t>(&self, text: &'t str, from: usize) -> Option<Match<'t>> {
         let mut found = None;
-        self.matcher(&[0]).run(text, from, false, |positions| {
+        self.matcher(&[0]).first(text, from, |positions| {
             found = Some(Match {
                 text,
                 start: positions[0],
@@ -227,7 +228,17 @@ impl Regex {
     /// matches the empty string (it would match everywhere), if the replacement has a `$`
     /// without a digit or a lone `\`, or if it uses so many groups of so large a pattern that
     /// their positions would take more than 16 MiB.
+    ///
+    /// Matches can wait: `a.*z|a` finds every `a`, but a `z` at the end of the text would make one match
+    /// of all. If their groups and what the search itself needs would take more than 16 MiB, it keeps
+    /// only where they start and end (16 bytes for each), and finds the groups of a match when it is
+    /// certain, by reading it again.
     pub fn replace(&self, text: &str, replacement: &str) -> Result<String> {
+        self.replace_within(text, replacement, MAX_POSITIONS)
+    }
+
+    /// [`Regex::replace`] with `limit` positions for the search and the groups of the matches that wait.
+    fn replace_within(&self, text: &str, replacement: &str, limit: usize) -> Result<String> {
         if self.is_match("") {
             return Err(invalid(format!(
                 "the regular expression {:?} matches the empty string, so it cannot replace \
@@ -251,26 +262,47 @@ impl Regex {
                 self.size()
             ))
         })?;
-        let mut out = String::with_capacity(text.len());
-        let mut copied = 0;
-        matcher.run(text, 0, true, |positions| {
-            out.push_str(&text[copied..positions[0]]);
-            for piece in &template.pieces {
-                match piece {
-                    Piece::Text(s) => out.push_str(s),
-                    // The positions of a group that did not take part are not in the text.
-                    Piece::Group(i) => {
-                        out.push_str(
-                            text.get(positions[2 * i]..positions[2 * i + 1])
-                                .unwrap_or(""),
-                        );
-                    }
+        let mut result = Replaced {
+            text,
+            pieces: &template.pieces,
+            out: String::with_capacity(text.len()),
+            copied: 0,
+        };
+        if !matcher.all(text, 0, limit, |positions| result.add(positions)) {
+            let mut extents = self.matcher(&[0]);
+            extents.all(text, result.copied, usize::MAX, |extent| {
+                result.add(matcher.groups(text, extent[0], extent[1]));
+            });
+        }
+        result.out.push_str(&text[result.copied..]);
+        Ok(result.out)
+    }
+}
+
+/// A text of which the matches are replaced one after the other.
+struct Replaced<'a> {
+    text: &'a str,
+    pieces: &'a [Piece],
+    out: String,
+    /// How much of the text `out` has.
+    copied: usize,
+}
+
+impl Replaced<'_> {
+    /// Adds the text up to the next match and what replaces this, given the positions of the groups.
+    fn add(&mut self, positions: &[usize]) {
+        self.out.push_str(&self.text[self.copied..positions[0]]);
+        for piece in self.pieces {
+            self.out.push_str(match piece {
+                Piece::Text(s) => s,
+                // The positions of a group that did not take part are not in the text.
+                Piece::Group(i) => {
+                    let group = positions[2 * i]..positions[2 * i + 1];
+                    self.text.get(group).unwrap_or("")
                 }
-            }
-            copied = positions[1];
-        });
-        out.push_str(&text[copied..]);
-        Ok(out)
+            });
+        }
+        self.copied = positions[1];
     }
 }
 

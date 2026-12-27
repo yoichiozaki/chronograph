@@ -505,8 +505,8 @@ Versioned knowledge graphs, live queries and exact optimization
   overflowed the stack and ended the process; more than 128 levels are a syntax error now, and
   nothing in the engine recurses. Repeating an empty group (`(?:(?:){1000}){1000}`) took time for
   every repetition. `REPLACE` requested 37 GB for a pattern of 48 KB with 12,000 groups, for every
-  match; it now keeps the positions of the groups that the replacement uses, and finds all matches
-  in one pass (`a.*b|a` read the rest of the text again after each). `(\w{1000}){99}` took 700 MB for
+  match; it now keeps the positions of the groups that the replacement uses, 16 MiB at most, and does
+  not read the rest of the text again after each match (`a.*b|a` did). `(\w{1000}){99}` took 700 MB for
   copies of one character class. Errors in a pattern with the `x` flag name the right character: the
   position did not count the white space before it.
 - **RDF round trips.** Every document that Turtle and TriG serialization writes can be read again: a

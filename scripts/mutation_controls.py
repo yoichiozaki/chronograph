@@ -1602,9 +1602,17 @@ MUTATIONS = [
     Mutation(
         "a replacement keeps the matches that a better one voids",
         REGEX_VM,
-        "                    open = rank - certain;\n                    captured.truncate(open * width);\n",
-        "                    let _ = rank;\n",
+        "                open = rank - certain;\n                captured.truncate(open * width);\n",
+        "                let _ = rank;\n",
         "regex::tests::replacing_in_one_pass_equals_a_search_after_every_match",
+        target="lib",
+    ),
+    Mutation(
+        "a replacement keeps the groups of every match that a better one may void",
+        REGEX_VM,
+        "            if room.is_some_and(|room| captured.len() > room) {",
+        "            if false && room.is_some_and(|room| captured.len() > room) {",
+        "regex::tests::matches_that_wait_take_little_memory_and_time",
         target="lib",
     ),
     Mutation(

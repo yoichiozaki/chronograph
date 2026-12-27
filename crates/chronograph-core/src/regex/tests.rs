@@ -359,6 +359,61 @@ fn hostile_patterns_take_little_time_and_memory() {
     assert!(start.elapsed() < std::time::Duration::from_secs(20));
 }
 
+/// The result of `run`, the most positions that matchers held for it, and how many characters they read.
+fn counted<T>(run: impl FnOnce() -> T) -> (T, usize, usize) {
+    use super::vm::count;
+    count::PEAK.set(0);
+    count::READ.set(0);
+    let result = run();
+    (result, count::PEAK.get(), count::READ.get())
+}
+
+#[test]
+fn matches_that_wait_take_little_memory_and_time() {
+    let (n, k) = (20_000, 64);
+    let groups = "()".repeat(k);
+    let references: String = (1..=k + 2).map(|g| format!("${g}")).collect();
+    let a = "a".repeat(n);
+    let each = "<a>".repeat(n);
+    // The matches of single characters wait for a `z` as far as `.*` reads. All positions of their groups
+    // would be more than a matcher may hold.
+    assert!(n * 2 * (k + 1) > super::MAX_POSITIONS);
+    for (text, pattern, expected, waits) in [
+        (a.clone(), format!("()(a){groups}"), each.clone(), false),
+        (a.clone(), format!("a.*(z)|(a){groups}"), each.clone(), true),
+        (
+            format!("{a}z"),
+            format!("a.*(z)|(a){groups}"),
+            "<z>".into(),
+            true,
+        ),
+        (
+            format!("{a}\n{a}z{a}"),
+            format!("a.*(z)|(a){groups}"),
+            format!("{each}\n<z>{each}"),
+            true,
+        ),
+    ] {
+        let regex = Regex::new(&pattern, "").unwrap();
+        let replacement = format!("<{references}>");
+        let (result, held, read) = counted(|| regex.replace(&text, &replacement).unwrap());
+        assert!(result == expected, "{pattern}: {} characters", result.len());
+        // Two positions for each match that waits, and those of the search; or none waits.
+        let most = if waits {
+            super::MAX_POSITIONS + 2 * n
+        } else {
+            0
+        };
+        assert!(held <= most + 1_000, "{held} positions for {pattern}");
+        // Once until it gives up, once for the extents, and once for the groups.
+        let times = if waits { 3 } else { 1 };
+        assert!(
+            read <= times * text.len(),
+            "{read} characters for {pattern}"
+        );
+    }
+}
+
 #[test]
 fn finds_are_leftmost_first() {
     let re = Regex::new("a|ab", "").unwrap();
@@ -682,7 +737,7 @@ fn replaced_one_by_one(
 fn random_patterns_agree_with_a_backtracking_model() {
     use model::*;
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
-    let (mut checked, mut replaced) = (0, 0);
+    let (mut checked, mut replaced, mut again) = (0, 0, 0);
     for _ in 0..3000 {
         let mut groups = 0;
         let re = generate(&mut rng, 4, &mut groups, false);
@@ -703,18 +758,39 @@ fn random_patterns_agree_with_a_backtracking_model() {
             if !compiled.is_match("") {
                 // Every match, with its groups.
                 let template: String = (1..=groups).map(|g| format!("<${g}>")).collect();
-                assert_eq!(
-                    compiled.replace(&text, &template).unwrap(),
-                    replaced_one_by_one(&text, |from| find(&re, groups, &text, from)),
-                    "replace {pattern:?} in {text:?}"
-                );
+                let expected = replaced_one_by_one(&text, |from| find(&re, groups, &text, from));
+                again += usize::from(replaced_with_any_room(
+                    &compiled, &text, &template, &expected, &mut rng,
+                ));
                 replaced += 1;
             }
             checked += 1;
         }
     }
     assert_eq!(checked, 24_000);
-    assert!(replaced > 10_000, "{replaced}");
+    assert!(replaced > 10_000 && again > 1_000, "{replaced} {again}");
+}
+
+/// Checks a replacement with much room for matches that wait, with none, and with some. Returns whether
+/// it depends on the room how often the text is read.
+fn replaced_with_any_room(
+    regex: &Regex,
+    text: &str,
+    template: &str,
+    expected: &str,
+    rng: &mut model::Rng,
+) -> bool {
+    let some = rng.below(4 * (regex.size() * (regex.group_count() + 1)) as u64);
+    let [most, ..] = [super::MAX_POSITIONS, 0, some as usize].map(|limit| {
+        let (result, _, read) = counted(|| regex.replace_within(text, template, limit).unwrap());
+        let pattern = regex.pattern();
+        assert_eq!(
+            result, expected,
+            "replace {pattern:?} in {text:?} with {limit}"
+        );
+        read
+    });
+    counted(|| regex.replace_within(text, template, 0)).2 > most
 }
 
 #[test]
@@ -722,7 +798,7 @@ fn replacing_in_one_pass_equals_a_search_after_every_match() {
     // Also where the model does not follow: loops whose body can match the empty string, and
     // line anchors.
     let mut rng = model::Rng(0xD1B5_4A32_D192_ED03);
-    let mut replaced = 0;
+    let (mut replaced, mut again) = (0, 0);
     for _ in 0..3000 {
         let mut groups = 0;
         let re = model::generate(&mut rng, 4, &mut groups, true);
@@ -740,20 +816,19 @@ fn replacing_in_one_pass_equals_a_search_after_every_match() {
                 let mut found = None;
                 super::Matcher::new(&compiled.program, &captured)
                     .unwrap()
-                    .run(&text, from, false, |p| {
+                    .first(&text, from, |p| {
                         let span =
                             |g: usize| (p[2 * g] <= text.len()).then(|| (p[2 * g], p[2 * g + 1]));
                         found = Some((span(0).unwrap(), (0..=groups).map(span).collect()));
                     });
                 found
             };
-            assert_eq!(
-                compiled.replace(&text, &template).unwrap(),
-                replaced_one_by_one(&text, next),
-                "replace {pattern:?} in {text:?}"
-            );
+            let expected = replaced_one_by_one(&text, next);
+            again += usize::from(replaced_with_any_room(
+                &compiled, &text, &template, &expected, &mut rng,
+            ));
             replaced += 1;
         }
     }
-    assert!(replaced > 10_000, "{replaced}");
+    assert!(replaced > 10_000 && again > 1_000, "{replaced} {again}");
 }
