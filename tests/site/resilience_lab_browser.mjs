@@ -133,6 +133,21 @@ await browserChecks(page, async (t) => {
   check("the list marks the event", worst.marked === worst.i, JSON.stringify(worst));
   await evaluate(`window.lab.player.seek(1e9)`);
   check("the year loses what the report says", (await live("now.lost")) === fmt(year.lost[0]) && (await live("plan.lost")) === fmt(year.lost[1]));
+  // While the next event strikes, the losses of the ones before stand still; they do not go back.
+  const lostBy = (rows, day) => rows.reduce((sum, [from, unserved], i) => sum + unserved * Math.max(0, Math.min(day, rows[i + 1]?.[0] ?? day) - from), 0);
+  const moved = [];
+  for (const y of report.replay.years) {
+    await press(`[data-scenario="${y.id}"]`);
+    const shown = await evaluate(`(() => {
+      const { player } = window.lab, lost = (clock) => (player.seek(clock), ["now", "plan"].map((n) => document.querySelector('[data-live="' + n + '.lost"]').textContent).join(" "));
+      return player.timeline.segments.filter((s) => s.type === "strike").map((s) => [s.start, s.start + s.seconds / 2, s.start + s.seconds].map(lost));
+    })()`);
+    [...new Set(y.events.map((e) => e[0]))].forEach((day, i) => {
+      const lost = [y.now, y.plan].map((rows) => fmt(lostBy(rows, day))).join(" ");
+      if (shown[i].some((x) => x !== lost)) moved.push(`${y.id}, day ${day}: ${shown[i].join(", then ")} instead of ${lost}`);
+    });
+  }
+  check("what is lost so far stands still while an event strikes", moved.length === 0, moved.join("; "));
 
   // Any event can be replayed, with or without computed goods.
   const local = report.events.rows.find((row) => !report.replay.events[row[column.id]] && row[column.failed].length > 1 && row[column.isolated] > 0);

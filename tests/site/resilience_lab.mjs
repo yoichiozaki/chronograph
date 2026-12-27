@@ -105,6 +105,22 @@ const report = {
 const sorted = (set) => [...set].sort((a, b) => a - b);
 const at = (timeline, clock) => T.position(timeline, clock);
 const near = (actual, expected, label) => assert.ok(Math.abs(actual - expected) < 1e-6, `${label ?? ""} ${actual} is not ${expected}`);
+/** What the rows of a year or an event in the report say is lost until a day: each day counts with the
+ * demand that goes undelivered on it. */
+const lostBy = (rows, day) => rows.reduce((sum, [from, unserved], i) => sum + unserved * Math.max(0, Math.min(day, rows[i + 1]?.[0] ?? day) - from), 0);
+/** Plays a whole year in small steps, strikes included, and compares what is lost so far with its rows. */
+function assertLosses(timeline, year) {
+  for (const network of T.NETWORKS) {
+    let most = 0;
+    for (let i = 0; i <= 4000; i++) {
+      const where = at(timeline, (timeline.seconds * i) / 4000);
+      const lost = T.lostUntil(timeline, network, where);
+      near(lost, lostBy(year[network], where.day), `${year.id}, ${network}, day ${where.day}:`);
+      assert.ok(lost >= most - 1e-6, `${year.id}, ${network}: from ${most} back to ${lost} on day ${where.day}`);
+      most = Math.max(most, lost);
+    }
+  }
+}
 
 test("states add up the goods that changed and the pallet-days lost so far", () => {
   const states = T.trackStates(report, report.replay.events[10].now, "now");
@@ -175,6 +191,16 @@ test("a year waits at its strikes and joins events of one day", () => {
   for (const day of [0, 4.5, 9, 10, 11, 200, 363, 366.5, 370]) near(at(timeline, T.clockAt(timeline, day / 370)).day, day);
   near(T.lostUntil(timeline, "now", at(timeline, timeline.seconds)), 300);
   assert.throws(() => T.yearTimeline(report, "lucky"), /no year lucky/);
+});
+
+test("what is lost so far grows day by day, and waits while an event strikes", () => {
+  // The flurry comes a day after the storm: 100 pallets have been short for one day, 40 with the plan.
+  const timeline = T.yearTimeline(report, "typical");
+  const flurry = timeline.segments.filter((s) => s.type === "strike")[1];
+  const lost = (clock) => T.NETWORKS.map((n) => Math.round(T.lostUntil(timeline, n, at(timeline, clock))));
+  assert.deepEqual([9.5, 10.5].map((day) => lost(T.clockOfDay(timeline, day))), [[50, 20], [150, 60]]);
+  for (const share of [0, 0.5, 0.999, 1]) assert.deepEqual(lost(flurry.start + share * flurry.seconds), [100, 40], `${share} of the strike`);
+  assertLosses(timeline, report.replay.years[0]);
 });
 
 test("stepping visits every change in order, both ways", () => {
@@ -414,6 +440,7 @@ if (process.argv[2]) {
       const timeline = T.yearTimeline(real, y.id);
       const end = at(timeline, timeline.seconds);
       T.NETWORKS.forEach((network, i) => near(T.lostUntil(timeline, network, end), y.lost[i], y.id));
+      assertLosses(timeline, y);
       for (const clock of T.stops(timeline)) {
         const where = at(timeline, clock);
         assert.ok(T.stateAt(timeline, "plan", where).unserved <= T.stateAt(timeline, "now", where).unserved);

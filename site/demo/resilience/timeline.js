@@ -272,10 +272,11 @@ export function stateAt(timeline, network, where) {
 /** Whether the network came into its current state just now, as playback goes. */
 export const isNews = (timeline, state, where) => where.clock - clockOfDay(timeline, state.day) < NEWS_SECONDS;
 
-/** Pallet-days lost until a position. */
+/** Pallet-days lost until a position. While an event strikes, the state before it is still the one that
+ * counts, up to the day of the strike. */
 export function lostUntil(timeline, network, where) {
   const s = stateAt(timeline, network, where);
-  return s.lost + (where.day == null || where.strike ? 0 : s.unserved * (where.day - s.day));
+  return s.lost + (where.day == null ? 0 : s.unserved * (where.day - s.day));
 }
 
 /** The undelivered demand of a network over the axis: steps [from, to, value]. */

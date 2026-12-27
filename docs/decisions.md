@@ -2427,8 +2427,8 @@ order.
       pyshacl reports equal solutions of a query once and stops a recursion after a few rounds, so
       results are compared as sets there, and recursion with a model of its definition. Of the W3C's 23
       tests of SHACL-SPARQL 22 pass; the other one needs `$shapesGraph` and must fail.
-108. **A page has one place for each fact, and says what that place says (0.5, second review of the
-    demos).** Decision 91 gave the parts of a page one source where they contradicted each other. The
+108. **A page has one place for each fact, and says what that place says (0.5, second and third review
+    of the demos).** Decision 91 gave the parts of a page one source where they contradicted each other. The
     second review found the same defect one step further out: between the page and its worker, between
     the ways that lead to one version, and between a sentence and the report that it describes.
     - **The network in Constellation's worker is the only owner of the state.** The page had a copy, and
@@ -2469,6 +2469,14 @@ order.
       is compared as a table, while reasoners and validators promise sets. Both demo benchmarks take the
       median from one function. The published figures stay as they were measured, with a note on what the
       old median was.
+
+    The third review found figures that were right at another moment, for another year, or for a network
+    that the lab did not have.
+
+    - **An animation has no time of its own (#570).** While an event strikes, the Lab's map still shows the
+      state before it, and the counter of lost pallet-days took that state without the days that it had
+      lasted: 4,643 became 1,526 for the length of a strike. The day of the strike counts for every figure
+      now, whatever the picture is doing; the counter stands still and never runs back.
 110. **Indexes go by IDs and sizes, and limits are exact (second 0.5 review of the core engine, #532,
     #534, #538–#540).** The corrections of the first review had stopped short: two of the indexes worked
     in the order of the IDs, sums were exact if no cost had a fraction, and the sizes of products left

@@ -69,7 +69,8 @@ goods back. Dots are the goods on their way, more and bigger ones for more palle
 
 The page only plays back what the report contains. The choreography within a strike is its own:
 the model applies an event as one commit, while the page breaks the lanes in the order in which
-the event's footprint reaches them, and the speed of the dots means nothing.
+the event's footprint reaches them, and the speed of the dots means nothing. No time passes during a
+strike, so the pallet-days lost so far stand still until it is over.
 
 ## The model
 
