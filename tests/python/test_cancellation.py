@@ -18,8 +18,9 @@ import textwrap
 import threading
 import time
 import unittest
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator, Iterator
 from pathlib import Path
+from typing import Literal
 
 import chronograph as cg
 from chronograph import algorithms as alg
@@ -68,8 +69,9 @@ def long_calls() -> dict[str, Call]:
     )
     rng = random.Random(4)
     plants, shops = range(100), range(1_000)
-    supply = [({1_000 * i + j: 1 for j in shops}, "<=", 55) for i in plants]
-    demand = [({1_000 * i + j: 1 for i in plants}, ">=", rng.randint(1, 9)) for j in shops]
+    limits: list[tuple[dict[int, int], Literal["<=", ">="], int]]
+    limits = [({1_000 * i + j: 1 for j in shops}, "<=", 55) for i in plants]
+    limits += [({1_000 * i + j: 1 for i in plants}, ">=", rng.randint(1, 9)) for j in shops]
     prices = [rng.randint(1, 40) for _ in range(100_000)]
     return {
         "centrality": lambda: alg.betweenness_centrality(path),
@@ -99,7 +101,7 @@ def long_calls() -> dict[str, Call]:
         "Datalog": lambda: cg.datalog(chain, reach, max_facts=10**9, max_work=10**12),
         "reasoner": lambda: ontology.reasoner(classes, "rdfs"),
         "SHACL": lambda: shacl.validator(classes, shapes),
-        "linear program": lambda: alg.linear_program(prices, supply + demand, float_guidance=False),
+        "linear program": lambda: alg.linear_program(prices, limits, float_guidance=False),
         "RDF document": lambda: [rdf.parse(triples(50_000), "turtle") for _ in range(100)],
         "changes": lambda: [cg.diff_by_content(arcs, random_graph(20_000, 80_000, directed=True)) for _ in range(100)],
     }
@@ -438,7 +440,7 @@ class Blocks(unittest.TestCase):
         self.assertEqual(asyncio.run(main()), [self.short()] * 2)
 
     def test_generators_can_leave_their_blocks_in_another_order(self) -> None:
-        def rows() -> Iterator[cg.CancellationToken]:
+        def rows() -> Generator[cg.CancellationToken, None, None]:
             with cg.cancellation() as token:
                 yield token
 
