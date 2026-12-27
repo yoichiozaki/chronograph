@@ -2058,6 +2058,20 @@ order.
       connected part (`denotes`), and the search of any program ends when it has read as much as a full
       evaluation without a result. No update of the comparison comes to that. Rejected: a budget for all
       work again, and an estimate from the first changes, which may be the unusual ones.
+    - **The bounds hold within one change (#555).** An update looked at them after each changed fact. One
+      new arc at a hub with 1,024 arcs of each of two kinds was joined with every pair of them first: a
+      million units, where a full evaluation takes 8,205. Now the counters hold what an update may still
+      do, and the innermost loop compares the work with the point up to which there is nothing to decide,
+      where it compared it with `max_work` before. That costs nothing that can be measured. It also covers
+      what nobody had looked at: the search for another derivation of a fact in doubt, deriving deleted
+      facts again, the rounds of a recursive relation, and the groups of an aggregate that are counted
+      again, each of which a single fact could make just as long. The losses keep their estimates between two
+      changes and may take a sixteenth of a full evaluation more within one, so that all 1,290 updates of
+      the comparison take the same way with the same work for the same reason. A few derivations do not
+      tell what one takes, so none is granted more than eight times what the evaluation took for a fact.
+      Rejected: a look at every 64th fact in doubt (47 updates that rebuild would do so with at most 0.4%
+      less work, and the published figures would not hold to the unit any more), and a look at every n-th
+      unit of work (it saves nothing, as the comparison was there).
     - **What it loses is estimated while it goes on**, from counters that the update keeps anyway: how many
       facts have lost a derivation and what the checked ones have cost, and, once a sixteenth of a full
       evaluation has been spent, how many others each checked one has put in doubt. The rest is compared

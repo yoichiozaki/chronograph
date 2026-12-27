@@ -2841,7 +2841,11 @@ and all updates that a rule gave up although they were faster than a fresh evalu
   vain](datalog.md#when-an-update-gives-up) had no bound. All 1,290 updates were run again with both, on an
   engine whose OWL 2 RL rules had grown. 1,286 took the same way with the same work, and the other four, of
   *owl-rl*, rebuild as before. The bound stopped none of them. Batches of 1 to 30 changes take as long as
-  without both (264 updates of eight programs, 6 rounds in turn: 1.00 times).
+  without both (264 updates of eight programs, 6 rounds in turn: 1.00 times). Since then the bounds hold
+  [within one change](datalog.md#when-an-update-gives-up), too (#555). That changed neither the way nor the
+  work nor the reason of any of the 1,290 updates. In cycles of the processor, both engines in turn, fresh
+  evaluations take 1.00 times as long (nine programs, 10 rounds), and so do updates of 1 to 300 changes (340
+  updates of ten programs, 8 rounds).
 - **Small batches cost what they did.** Batches of 1 and 3 on seven programs (105 updates, 8 rounds of both
   engines in turn) took 0.98 times as long as before by their best times and 1.01 times by the medians of the
   rounds. For 1 to 10 deletions on eleven recursive programs (99 updates, 4 rounds) it was 0.99 and 1.00.

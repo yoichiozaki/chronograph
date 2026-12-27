@@ -2753,6 +2753,167 @@ fn an_update_stops_when_it_reads_a_relation_for_every_change_in_vain() {
     assert!(next.stats().work < 1_000, "{:?}", next.stats());
 }
 
+/// A hub with `n` arcs of weight 2 and as many of weight 3, to `x000`... and `y000`..., and an arc of
+/// weight 1. The first `matching` of the latter nodes have an arc of weight 5 to where that begins.
+fn hub(n: usize, matching: usize) -> Graph {
+    let mut g = Graph::directed();
+    g.add_nodes(["hub", "a", "b", "c"]).unwrap();
+    g.add_edges([("a", "b", 1), ("c", "b", 5), ("hub", "c", 8)])
+        .unwrap();
+    for (kind, weight) in [("x", 2), ("y", 3)] {
+        let nodes: Vec<String> = (0..n).map(|i| format!("{kind}{i:03}")).collect();
+        g.add_nodes(nodes.iter().map(String::as_str)).unwrap();
+        g.add_edges(nodes.iter().map(|v| ("hub", v.as_str(), weight)))
+            .unwrap();
+    }
+    g.add_edges((0..matching).map(|i| (format!("y{i:03}"), "a".to_string(), 5)))
+        .unwrap();
+    g
+}
+
+/// The version of `g`, one with an arc more, and one without it again.
+fn with_and_without(g: &mut Graph, arc: (&str, &str, u64)) -> [Snapshot; 3] {
+    let before = g.commit("before");
+    g.add_edge(arc.0, arc.1, arc.2).unwrap();
+    let with = g.commit("with");
+    g.remove_edge(arc.0, arc.1).unwrap();
+    [before, with, g.commit("without")]
+}
+
+/// The pairs at a hub with an arc of weight 4 whose second node has an arc of weight 5 to `A`. A full
+/// evaluation begins with the arc of weight 1 and comes to the few nodes that match. An update begins
+/// with the arc of weight 4 and joins all arcs of weight 2 with all of weight 3.
+const PAIRS_AT_HUBS: &str =
+    "edge(A, B, 1), edge(H, X, 2), edge(H, Y, 3), edge(H, _, 4), edge(Y, A, 5)";
+
+#[test]
+fn one_changed_fact_takes_an_update_no_further_than_an_evaluation() {
+    let check = |program: &str, from: &Snapshot, to: &Snapshot| {
+        let d = dynamic(from, program);
+        let (next, fresh) = moved(&d, to);
+        let st = next.stats();
+        assert_eq!(st.mode, UpdateMode::Rebuild, "{program}: {st:?}");
+        // To join the arcs of the hub in pairs takes a million units, an evaluation some thousands.
+        let evaluations = d.stats().work + fresh.stats().work;
+        assert!(st.work < 3 * evaluations, "{program}: {st:?}");
+    };
+    let out = format!("out(X, Y) :- {PAIRS_AT_HUBS}.");
+    let recursive = format!("{out}  out(X, Y) :- out(Y, X).");
+    let aggregate = format!("n(C) :- C = count : {{ {PAIRS_AT_HUBS} }}.");
+    let [before, with, without] = with_and_without(&mut hub(1_000, 0), ("hub", "a", 4));
+    for program in [&out, &recursive, &aggregate] {
+        check(program, &before, &with);
+        check(program, &with, &without);
+    }
+    // The hub loses its derivation, and the search for another one is that join.
+    let in_doubt = "p(H) :- edge(H, _, 4).  p(X) :- p(Y), edge(Y, X, 7).
+         p(H) :- edge(A, _, 1), edge(H, X, 2), edge(H, Y, 3), edge(Y, A, 5).";
+    check(in_doubt, &with, &without);
+    // In an evaluation, `on` comes first, and each fact of `q` joins with nothing. An update joins `on`
+    // with all of `p` and `q`.
+    let rounds = "s(H) :- edge(H, _, 8).  s(H) :- r(H, H).  t(H) :- s(H).
+         p(H, X) :- s(H), edge(H, X, 2).  q(H, Y) :- t(H), edge(H, Y, 3).
+         on(H) :- edge(H, _, 4).  on(H) :- r(H, H).
+         r(X, Y) :- on(H), p(H, X), q(H, Y), edge(Y, _).";
+    check(rounds, &before, &with);
+    check(rounds, &with, &without);
+    // The few pairs that match do not make up for the others.
+    for matching in [1, 10] {
+        let [before, with, without] = with_and_without(&mut hub(1_000, matching), ("hub", "a", 4));
+        check(&out, &before, &with);
+        check(&out, &with, &without);
+    }
+    // One match changes the number of every `Y`, and counting for one reads all arcs of weight 2.
+    let groups = "k(Y, C) :- edge(_, Y, 3),
+             C = count : { edge(H, X, 2), edge(X, _, 9), edge(H, Y, 3) }.";
+    let mut g = hub(1_000, 0);
+    g.add_edge("x000", "c", 9).unwrap();
+    let [before, with, without] = with_and_without(&mut g, ("x001", "c", 9));
+    check(groups, &before, &with);
+    check(groups, &with, &without);
+    // The facts of `q` are as old as the one of `p`, so they do not keep it. They may derive it again,
+    // but only if some `X` has an arc of weight 5, and that is asked for each pair.
+    let again = "p(H, K) :- pedge(H, _, K, 4).  q(X) :- pedge(_, X, _, 2).
+         p(H, K) :- pedge(H, Y, _, 3), pedge(X, _, _, 5), q(X), pedge(H, X, K, 2).
+         q(X) :- p(X, _), pedge(X, _, _, 6).";
+    let simple = hub(1_000, 0).commit("simple");
+    let mut g = Graph::new_multi(true);
+    g.add_nodes(simple.nodes().iter().map(|v| &**v)).unwrap();
+    let none = || Vec::<(&str, Value)>::new();
+    for (u, v, w) in simple.edges() {
+        g.add_parallel_edge(&u, &v, Some("k"), w, none()).unwrap();
+    }
+    g.add_parallel_edge("hub", "a", Some("k"), 4, none())
+        .unwrap();
+    let with = g.commit("with");
+    g.remove_parallel_edge("hub", "a", "k").unwrap();
+    check(again, &with, &g.commit("without"));
+}
+
+#[test]
+fn one_changed_fact_that_gives_many_is_followed() {
+    // A quarter of the pairs match.
+    let [before, with, _] = with_and_without(&mut hub(200, 50), ("hub", "a", 4));
+    let program = format!("out(X, Y) :- {PAIRS_AT_HUBS}.");
+    let d = dynamic(&before, &program);
+    let (next, _) = moved(&d, &with);
+    let st = next.stats();
+    assert_eq!(
+        (st.mode, st.inserted_facts),
+        (UpdateMode::Incremental, 10_000)
+    );
+    assert!(st.work > 5 * d.stats().work, "{st:?}");
+}
+
+#[test]
+fn facts_in_doubt_may_take_more_than_a_search_in_vain() {
+    // Twenty nodes lose their way from the root. To see that, each of three rules reads the 500 arcs to
+    // each of them from nodes that are not reached either. That is one and a half times the work of an
+    // evaluation, but reading along arcs is the cheap part of it.
+    let mut g = Graph::directed();
+    g.add_nodes(["root", "way", "new", "end"]).unwrap();
+    let name = |kind: &'static str| move |i: usize| format!("{kind}{i:03}");
+    g.add_nodes((0..20).map(name("lost"))).unwrap();
+    g.add_nodes((0..500).map(name("other"))).unwrap();
+    g.add_edges([("root", "way", 1), ("new", "end", 1)])
+        .unwrap();
+    for lost in (0..20).map(name("lost")) {
+        g.add_edge("way", &lost, 1).unwrap();
+        g.add_edges((0..500).map(|i| (name("other")(i), lost.clone(), 1)))
+            .unwrap();
+    }
+    let program = "r(\"root\").  r(Y) :- r(X), edge(X, Y).
+         r(Y) :- r(X), edge(X, Y), X != \"a\".  r(Y) :- r(X), edge(X, Y), X != \"b\".";
+    let d = dynamic(&g.commit("before"), program);
+    g.remove_edge("root", "way").unwrap();
+    g.add_edge("root", "new", 1).unwrap();
+    let (next, _) = moved(&d, &g.commit("another way"));
+    let st = next.stats();
+    assert_eq!(
+        (st.mode, st.deleted_facts, st.inserted_facts),
+        (UpdateMode::Incremental, 21, 2),
+        "{st:?}"
+    );
+    assert!(
+        2 * st.work > 2 * d.stats().work + d.stats().work / 2,
+        "{st:?}"
+    );
+}
+
+#[test]
+fn one_changed_fact_that_takes_most_away_is_not_followed_to_the_end() {
+    let [_, with, without] = with_and_without(&mut hub(200, 100), ("hub", "a", 4));
+    let out = format!("out(X, Y) :- {PAIRS_AT_HUBS}.");
+    for program in [&out, &format!("{out}  out(X, Y) :- out(Y, X).")] {
+        let (next, fresh) = moved(&dynamic(&with, program), &without);
+        let st = next.stats();
+        assert_eq!(st.mode, UpdateMode::Rebuild, "{st:?}");
+        // Of the 20,000 derivations through that arc.
+        let undone = st.derivations - fresh.stats().derivations;
+        assert!(undone < 10_000, "{program}: {st:?}");
+    }
+}
+
 #[test]
 fn changes_that_cost_more_than_a_full_evaluation_rebuild_at_once() {
     let check = |d: &Datalog, s: &Snapshot, why: &str| {

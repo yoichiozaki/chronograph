@@ -444,8 +444,9 @@ impl Datalog {
     /// because of what the target loses: before it starts, by the number of changed snapshot facts;
     /// while it goes on, by the derivations undone so far, which tell how many will follow and what
     /// they will cost. What the target derives anew is no reason to stop, since a full evaluation
-    /// derives it as well. Costs are estimated from counters, not from clocks, so the same versions
-    /// always take the same way. An update whose work exceeds `max_work` rebuilds too.
+    /// derives it as well, but to have read as much as one without a result is, be it for a single
+    /// changed fact. Costs are estimated from counters, not from clocks, so the same versions always
+    /// take the same way. An update whose work exceeds `max_work` rebuilds too.
     pub fn at(&self, target: &Snapshot) -> Result<Self> {
         let inner = &self.inner;
         let me = &inner.snapshot;
