@@ -19,7 +19,7 @@ use super::eval::{Eval, Row};
 use super::hash::{Hash, hex_digest};
 use super::numeric::{Dec, Num, Op as NumOp, f64_to_dec, is_numeric_type};
 use super::pipeline::Cursor;
-use super::store::{Store, Tid, triple_id, triple_parts};
+use super::store::{Store, Tid, nesting, triple_id, triple_parts};
 use crate::error::Error;
 use crate::rdf::{
     BaseDirection, Literal, MAX_NESTING, RDF_DIR_LANG_STRING, RDF_LANG_STRING, Term,
@@ -761,7 +761,18 @@ impl Eval<'_> {
     pub(crate) fn order_cmp(&self, a: Option<Tid>, b: Option<Tid>) -> Ordering {
         let ka = a.map(|t| self.sort_key(t));
         let kb = b.map(|t| self.sort_key(t));
-        compare_keys(ka.as_ref(), kb.as_ref())
+        compare_keys(ka.as_ref(), kb.as_ref()).then_with(|| self.exact_cmp(&[a], &[b]))
+    }
+
+    /// The order of values that are equal otherwise, if there is one ([`Settings::exact_order`]).
+    ///
+    /// [`Settings::exact_order`]: super::eval::Settings::exact_order
+    pub(super) fn exact_cmp(&self, a: &[Option<Tid>], b: &[Option<Tid>]) -> Ordering {
+        if !self.settings.exact_order {
+            return Ordering::Equal;
+        }
+        let id = |t: &Option<Tid>| t.map(|t| self.store.id(t));
+        a.iter().map(id).cmp(b.iter().map(id))
     }
 
     pub(crate) fn add_values(&self, a: &Val, b: &Val) -> Er<Val> {
@@ -816,14 +827,8 @@ impl Eval<'_> {
             other => node_id(other).expect("a computed value"),
         };
         let [s, p, o] = [id(&parts[0]), id(&parts[1]), id(&parts[2])];
-        let mut levels = 0;
-        let mut inner = &*o;
-        while let Some([_, _, o]) = triple_parts(inner) {
-            levels += 1;
-            inner = o;
-        }
         match triple_id([&s, &p, &o]) {
-            Some(_) if levels >= MAX_NESTING => Err(Fail::Hard(Box::new(too_deep()))),
+            Some(_) if nesting(&o) >= MAX_NESTING => Err(Fail::Hard(Box::new(too_deep()))),
             Some(id) => Ok(Val::Triple(id)),
             None => bad(),
         }

@@ -2,6 +2,7 @@
 //! fresh validation of every version, and targeted cases for paths, targets, the class
 //! hierarchy, policies, budgets, statistics, sharing, named graphs, reports and errors.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use chronograph_core::datalog::DatalogOptions;
@@ -2257,6 +2258,18 @@ fn updates_validate_what_a_query_connects_to_a_change() {
 fn updates_find_the_dependencies_that_do_not_follow_a_path() {
     let one = "\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>";
     let two = "\"2\"^^<http://www.w3.org/2001/XMLSchema#integer>";
+    // The same time for ORDER BY, but two terms.
+    let day = "\"2026-01-01T00:00:00Z\"^^<http://www.w3.org/2001/XMLSchema#dateTime>";
+    let stamp = "\"2026-01-01T00:00:00Z\"^^<http://www.w3.org/2001/XMLSchema#dateTimeStamp>";
+    let [day_term, stamp_term] =
+        [day, stamp].map(|t| format!("<<( ex:s ex:t <<( ex:s ex:t {t} )>> )>>"));
+    let in_ids = |t: &str| t.replace("ex:s", "<ex:s>").replace("ex:t", "<ex:t>");
+    let [day_id, stamp_id] = [&day_term, &stamp_term].map(|t| in_ids(t));
+    let days = format!(
+        "ex:a ex:p ex:u , ex:v . ex:u ex:q {stamp} . ex:v ex:q {day} . ex:fixed ex:r {day} , {stamp} ."
+    );
+    let day_terms = days.replace(day, &day_term).replace(stamp, &stamp_term);
+    let unrelated = "ex:a ex:unrelated ex:z .";
     for (query, data, added, before, after) in [
         // A path of length zero leads from a node of the graph to itself. ex:a becomes one.
         (
@@ -2270,6 +2283,21 @@ fn updates_find_the_dependencies_that_do_not_follow_a_path() {
             "SELECT $this { ?x (ex:p|ex:q)? $this }",
             "ex:b ex:p ex:c .",
             "ex:c ex:r ex:a .",
+            vec![],
+            vec!["ex:a"],
+        ),
+        // The steps of a sequence meet in variables, whatever is at its ends.
+        (
+            "SELECT $this { $this ex:p?/ex:q? ex:a }",
+            "ex:b ex:p ex:c .",
+            "ex:a ex:other 1 .",
+            vec![],
+            vec!["ex:a"],
+        ),
+        (
+            "SELECT $this { ex:d ex:p?/ex:q*/ex:r? ex:d }",
+            "ex:b ex:p ex:c .",
+            "ex:c ex:other ex:d .",
             vec![],
             vec!["ex:a"],
         ),
@@ -2330,6 +2358,43 @@ fn updates_find_the_dependencies_that_do_not_follow_a_path() {
             vec![one],
             vec![one],
         ),
+        // Terms that are equal for ORDER BY are told apart as well.
+        (
+            "SELECT $this ?value { $this ex:p ?x . ?x ex:q ?value . ex:fixed ex:r ?value } LIMIT 1",
+            &days,
+            unrelated,
+            vec![day],
+            vec![day],
+        ),
+        (
+            "SELECT $this ?value { $this ex:p ?x . ?x ex:q ?value . ex:fixed ex:r ?value }
+               ORDER BY DESC(?value) LIMIT 1",
+            &day_terms,
+            unrelated,
+            vec![&day_id],
+            vec![&day_id],
+        ),
+        (
+            "SELECT $this (SAMPLE(?v) AS ?value) { $this ex:p [ ex:q ?v ] . ex:fixed ex:r ?v } GROUP BY $this",
+            &days,
+            unrelated,
+            vec![day],
+            vec![day],
+        ),
+        (
+            "SELECT $this (MIN(?v) AS ?value) { $this ex:p ?x . ?x ex:q ?v . ex:fixed ex:r ?v } GROUP BY $this",
+            &days,
+            unrelated,
+            vec![day],
+            vec![day],
+        ),
+        (
+            "SELECT $this (MAX(?v) AS ?value) { $this ex:p ?x . ?x ex:q ?v . ex:fixed ex:r ?v } GROUP BY $this",
+            &day_terms,
+            unrelated,
+            vec![&stamp_id],
+            vec![&stamp_id],
+        ),
     ] {
         let s = shapes(&format!(
             "{VOC} ex:S sh:targetNode ex:a ; sh:sparql [ sh:prefixes ex:voc ; sh:select \"\"\"{query}\"\"\" ] ."
@@ -2341,18 +2406,178 @@ fn updates_find_the_dependencies_that_do_not_follow_a_path() {
             let of = |r: &ValidationResult| r.value().unwrap().replace(EX, "ex:");
             v.results().iter().map(of).collect()
         };
+        let strings = |of: &[&str]| -> Vec<String> { of.iter().map(|s| s.to_string()).collect() };
         assert_eq!(values(&v), before, "{query}");
         load(&mut g, &format!("{data} {added}"));
         let v = v.at(&g.commit("")).unwrap();
-        assert_eq!(
-            (v.mode(), values(&v)),
-            (
-                UpdateMode::Incremental,
-                after.iter().map(|s| s.to_string()).collect()
-            ),
-            "{query}"
-        );
+        assert_eq!((v.mode(), values(&v)), (UpdateMode::Incremental, strings(&after)), "{query}");
         check_equal_to_fresh(&v, query);
+        load(&mut g, data);
+        let v = v.at(&g.commit("")).unwrap();
+        assert_eq!((v.mode(), values(&v)), (UpdateMode::Incremental, strings(&before)), "{query}");
+        check_equal_to_fresh(&v, query);
+    }
+}
+
+/// A triple term of so many levels.
+fn nested(levels: usize) -> String {
+    (0..levels).fold("ex:o".into(), |o, _| format!("<<( ex:s ex:p {o} )>>"))
+}
+
+/// A query can fail on an edge that no solution needs, for example in a branch of a `UNION` that joins
+/// nothing. Whatever it says about a new version, an update says as well.
+#[test]
+fn updates_fail_where_a_query_of_a_new_validation_does() {
+    // Each of them reads `ex:q` without the value that ?x has beside it, and puts one or two triple
+    // terms around what it finds.
+    let one = "?x ex:q ?o . BIND(TRIPLE(?x, ex:t, ?o) AS ?t)";
+    let two = "?x ex:q ?o . BIND(TRIPLE(?x, ex:t, ?o) AS ?t) BIND(<<( ex:s ex:t ?t )>> AS ?u)";
+    let around = [
+        "{ PART } UNION { ?x ex:other ?o } $this ex:r ?x",
+        "{ ?x ex:other ?o } UNION { PART } $this ex:r ?x",
+        "$this ex:r ?x { ?x ex:other ?o } UNION { PART }",
+        "$this ex:r ?x OPTIONAL { { PART } UNION { ?x ex:other ?o } }",
+        "$this ex:r ?x { SELECT $this ?x { PART } }",
+        "$this ex:r ?w FILTER NOT EXISTS { { PART } UNION { ?x ex:other ?o } ?w ex:r ?x }",
+    ];
+    // A step that may be empty asks for the nodes of the graph, which any edge can tell.
+    let empty = "?x ex:q? ?o";
+    for (part, levels) in [(one, 64), (two, 63), (empty, 65)] {
+        for query in around.map(|q| q.replace("PART", part)) {
+            let s = shapes(&format!(
+                "{VOC} ex:S sh:targetNode ex:a ; sh:sparql [ sh:prefixes ex:voc ; sh:select \"SELECT $this {{ {query} }}\" ] ."
+            ));
+            let mut g = Graph::new_multi(true);
+            load(&mut g, "ex:a ex:r ex:x .");
+            let start = g.commit("");
+            let deep = |levels: usize| {
+                let mut g = start.branch();
+                load(
+                    &mut g,
+                    &format!("ex:a ex:r ex:x . ex:y ex:q {} .", nested(levels)),
+                );
+                g.commit("a deep term")
+            };
+            let bad = |p: &str| {
+                let mut g = start.branch();
+                toggle(&mut g, [&ex("y"), "bad", &ex(p)]);
+                g.commit("an edge that is no triple")
+            };
+            for policy in [UpdatePolicy::Dynamic, UpdatePolicy::Conservative] {
+                let build = |s2: &Snapshot| Validator::build_with(s2, &s, policy, None);
+                let v = build(&start).unwrap();
+                let fails = if part == empty {
+                    bad("s")
+                } else {
+                    deep(levels)
+                };
+                for version in [fails, bad("q")] {
+                    let expected = build(&version).unwrap_err();
+                    assert_eq!(v.at(&version).unwrap_err(), expected, "{query}");
+                }
+                // One level less, and an edge that no query asks for.
+                let fine = if part == empty { None } else { Some(bad("s")) };
+                for version in fine.into_iter().chain([deep(levels - 1)]) {
+                    let next = v.at(&version).unwrap();
+                    assert_eq!(next.mode(), UpdateMode::Incremental, "{query}");
+                    check_equal_to_fresh(&next, &query);
+                }
+            }
+            if part == empty {
+                continue;
+            }
+            // The entailments of a graph with such a term.
+            let options = DatalogOptions::new().with_policy(UpdatePolicy::Dynamic);
+            let entail = |s2: &Snapshot| {
+                let r = Reasoner::build_with(s2, Profile::Rdfs, options).unwrap();
+                Validator::from_reasoner(&r, &s, UpdatePolicy::Dynamic)
+            };
+            let version = deep(levels);
+            let expected = entail(&version).unwrap_err();
+            assert_eq!(
+                entail(&start).unwrap().at(&version).unwrap_err(),
+                expected,
+                "{query}"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_edge_that_a_query_may_fail_on_stays_a_reason_to_validate_everything() {
+    // The two patterns are matched from the end with fewer edges, whatever their predicates are. From
+    // ex:c the query comes to the edge that is no triple.
+    let s = shapes(&format!(
+        "{VOC} ex:S sh:targetNode ex:a ; sh:sparql [ sh:prefixes ex:voc ; sh:select
+           \"SELECT $this {{ $this ex:p ?x . ?x ex:q ex:c }}\" ] ."
+    ));
+    let build = |s2: &Snapshot| Validator::build_with(s2, &s, UpdatePolicy::Dynamic, None);
+    let mut g = Graph::new_multi(true);
+    load(&mut g, "ex:a ex:p ex:x , ex:y . ex:x ex:q ex:c .");
+    toggle(&mut g, ["bad", &ex("c"), &ex("q")]);
+    let v = build(&g.commit("not read")).unwrap();
+    assert_eq!(v.result_count(), 1);
+    let add = |g: &mut Graph, s: &str| toggle(g, [&ex(s), &ex("z"), &ex("other")]);
+    add(&mut g, "b");
+    let same = v.at(&g.commit("another node")).unwrap();
+    let reason = same.stats().reason.clone().unwrap();
+    assert!(
+        reason.starts_with("a query can fail wherever it is evaluated: 1 of the edges"),
+        "{reason}"
+    );
+    check_equal_to_fresh(&same, "with an edge that is no triple");
+    add(&mut g, "a");
+    let other_way = g.commit("more edges from ex:a");
+    let expected = build(&other_way).unwrap_err();
+    assert_eq!(same.at(&other_way).unwrap_err(), expected);
+    // Once the edge is gone nothing can fail, and updates look at the changes alone again.
+    toggle(&mut g, ["bad", &ex("c"), &ex("q")]);
+    let good = same.at(&g.commit("RDF alone")).unwrap();
+    assert_eq!(
+        (good.mode(), good.result_count()),
+        (UpdateMode::Incremental, 1)
+    );
+    check_equal_to_fresh(&good, "without the edge");
+    add(&mut g, "x");
+    let next = good.at(&g.commit("another node")).unwrap();
+    assert_eq!(next.mode(), UpdateMode::Incremental);
+}
+
+/// With a constant or a parameter at the limit of nesting, a query fails on data without such a term.
+#[test]
+fn a_query_with_a_term_at_the_limit_of_nesting_may_fail_on_any_data() {
+    let arm = |term: &str| {
+        format!(
+            "{{ ?x ex:q ?o . BIND(TRIPLE(?x, ex:t, {term}) AS ?t) }} UNION {{ ?x ex:other ?o }} $this ex:r ?x"
+        )
+    };
+    for levels in [63, 64] {
+        let deep = nested(levels);
+        let constant = format!(
+            "ex:S sh:targetNode ex:a ; sh:sparql [ sh:prefixes ex:voc ; sh:select \"SELECT $this {{ {} }}\" ] .",
+            arm(&deep)
+        );
+        let parameter = format!(
+            "ex:S sh:targetNode ex:a ; ex:term {deep} . ex:Of a sh:ConstraintComponent ;
+               sh:parameter [ sh:path ex:term ] ; sh:nodeValidator [ a sh:SPARQLSelectValidator ;
+                 sh:prefixes ex:voc ; sh:select \"SELECT $this {{ {} }}\" ] .",
+            arm("$term")
+        );
+        for shape in [constant, parameter] {
+            let shapes = shapes(&format!("{VOC} {shape}"));
+            let mut g = Graph::new_multi(true);
+            load(&mut g, "ex:a ex:r ex:x .");
+            let v = Validator::build_with(&g.commit(""), &shapes, UpdatePolicy::Dynamic, None);
+            load(&mut g, "ex:a ex:r ex:x . ex:y ex:q 1 .");
+            let next = g.commit("");
+            let moved = v.unwrap().at(&next);
+            if levels == 64 {
+                let fresh = Validator::build(&next, &shapes).unwrap_err();
+                assert_eq!(moved.unwrap_err(), fresh);
+            } else {
+                assert_eq!(moved.unwrap().mode(), UpdateMode::Incremental);
+            }
+        }
     }
 }
 
@@ -3189,6 +3414,8 @@ fn recursive_property_shapes_report_a_node_once() {
 enum Part {
     /// A property shape with a count.
     Min(char, usize),
+    /// A query: some value.
+    Query(char),
     /// A property shape with `sh:node`: every value conforms.
     All(char, usize),
     /// A property shape with `sh:qualifiedMinCount 1`: some value conforms.
@@ -3220,6 +3447,7 @@ fn greatest_solution(
                 for x in 0..nodes {
                     let holds = |part: &Part| match *part {
                         Part::Min(p, n) => values(x, p).len() >= n,
+                        Part::Query(p) => !values(x, p).is_empty(),
                         Part::All(p, t) => values(x, p).iter().all(|&y| before[t][y]),
                         Part::Some(p, t) => values(x, p).iter().any(|&y| before[t][y]),
                         Part::Node(t) => before[t][x],
@@ -3253,8 +3481,9 @@ fn recursive_shapes_have_their_greatest_solution() {
             for _ in 0..1 + rng.below(3) {
                 let p = ['p', 'q'][rng.below(2)];
                 let (t, u) = (rng.below(below), rng.below(below));
-                parts.push(match rng.below(8) {
+                parts.push(match rng.below(9) {
                     0 | 1 => Part::Min(p, 1 + rng.below(2)),
+                    8 => Part::Query(p),
                     2 | 3 => Part::All(p, t),
                     4 => Part::Some(p, t),
                     5 => Part::Node(t),
@@ -3276,6 +3505,9 @@ fn recursive_shapes_have_their_greatest_solution() {
             for part in parts {
                 let constraint = match part {
                     Part::Min(p, n) => format!("sh:property [ sh:path ex:{p} ; sh:minCount {n} ]"),
+                    Part::Query(p) => format!(
+                        "sh:sparql [ sh:select \"SELECT $this {{ FILTER NOT EXISTS {{ $this <{EX}{p}> ?o }} }}\" ]"
+                    ),
                     Part::All(p, t) => format!("sh:property [ sh:path ex:{p} ; sh:node ex:S{t} ]"),
                     Part::Some(p, t) => format!(
                         "sh:property [ sh:path ex:{p} ; sh:qualifiedMinCount 1 ; sh:qualifiedValueShape ex:S{t} ]"
@@ -3336,6 +3568,332 @@ fn recursive_shapes_have_their_greatest_solution() {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Failures in nested shapes.
+
+/// A constraint of a shape that is made at random, with the constraints of the shapes in it.
+#[derive(Clone, Debug)]
+enum Check {
+    /// A value of this predicate.
+    Has(char),
+    /// The same, checked by a query.
+    Query(char),
+    /// A query that signals a failure for nodes with `ex:f` and has no result.
+    Fails,
+    Not(Vec<Check>),
+    Node(Vec<Check>),
+    And([Vec<Check>; 2]),
+    Or([Vec<Check>; 2]),
+    Xone([Vec<Check>; 2]),
+    /// Every value of this predicate conforms.
+    All(char, Vec<Check>),
+    /// Some value conforms and, with the flag, to none of the sibling shapes.
+    Some(char, Vec<Check>, bool),
+}
+
+fn random_checks(rng: &mut Rng, depth: usize, queries: bool) -> Vec<Check> {
+    let one = |rng: &mut Rng| {
+        let p = ['p', 'q'][rng.below(2)];
+        let kind = if depth == 0 { 0 } else { rng.below(11) };
+        let inner = |rng: &mut Rng| random_checks(rng, depth - 1, queries);
+        match kind {
+            0..=3 => match if queries { rng.below(6) } else { 0 } {
+                0 | 1 => Check::Has(p),
+                2..=4 => Check::Query(p),
+                _ => Check::Fails,
+            },
+            4 | 5 => Check::Not(inner(rng)),
+            6 => Check::Node(inner(rng)),
+            7 => Check::And([inner(rng), inner(rng)]),
+            8 => Check::Or([inner(rng), inner(rng)]),
+            9 => Check::Xone([inner(rng), inner(rng)]),
+            _ => Check::All(p, inner(rng)),
+        }
+    };
+    let mut checks: Vec<Check> = (0..1 + rng.below(3)).map(|_| one(rng)).collect();
+    if depth > 0 && rng.below(6) == 0 {
+        // Siblings, for one property and for both.
+        checks.extend(['p', 'q', 'p'].map(|p| {
+            let inner = random_checks(rng, depth - 1, queries);
+            Check::Some(p, inner, rng.below(3) > 0)
+        }));
+    }
+    checks
+}
+
+/// Whether the node `x` conforms to a shape with these constraints, and whether checking everything
+/// that the shape leads to signals a failure.
+fn check_all(checks: &[Check], x: usize, data: &BTreeSet<(usize, char, usize)>) -> (bool, bool) {
+    let values = |p: char| {
+        let of_x = data.iter().filter(move |(s, q, _)| (*s, *q) == (x, p));
+        of_x.map(|(_, _, o)| *o)
+    };
+    let failed = Cell::new(false);
+    let conforms = |checks: &[Check], x: usize| {
+        let (conforms, fails) = check_all(checks, x, data);
+        failed.set(failed.get() || fails);
+        conforms
+    };
+    let mut all = true;
+    for (i, check) in checks.iter().enumerate() {
+        all &= match check {
+            Check::Has(p) | Check::Query(p) => values(*p).next().is_some(),
+            Check::Fails => {
+                failed.set(failed.get() || values('f').next().is_some());
+                continue;
+            }
+            Check::Not(inner) => !conforms(inner, x),
+            Check::Node(inner) => conforms(inner, x),
+            Check::And(two) => two.each_ref().map(|c| conforms(c, x)) == [true, true],
+            Check::Or(two) => two.each_ref().map(|c| conforms(c, x)) != [false, false],
+            Check::Xone([a, b]) => conforms(a, x) != conforms(b, x),
+            Check::All(p, inner) => values(*p).filter(|&y| !conforms(inner, y)).count() == 0,
+            Check::Some(p, inner, disjoint) => {
+                let siblings = checks
+                    .iter()
+                    .enumerate()
+                    .filter(|(j, _)| *j != i && *disjoint);
+                let siblings: Vec<&Vec<Check>> = siblings
+                    .filter_map(|(_, c)| match c {
+                        Check::Some(_, inner, _) => Some(inner),
+                        _ => None,
+                    })
+                    .collect();
+                let counts = |y: &usize| {
+                    let others = siblings.iter().filter(|s| conforms(s, *y)).count();
+                    conforms(inner, *y) && others == 0
+                };
+                values(*p).filter(counts).count() > 0
+            }
+        };
+    }
+    (all, failed.get())
+}
+
+/// Writes a shape with these constraints. Its shapes and queries are blank nodes with labels in a
+/// random order. Returns the one of the shape.
+fn write_checks(checks: &[Check], rng: &mut Rng, out: &mut String) -> String {
+    let new = |rng: &mut Rng, out: &String| format!("_:l{}x{}", rng.below(1 << 20), out.len());
+    let label = new(rng, out);
+    for check in checks {
+        let own = new(rng, out);
+        // What `own` is, if it is something, and the constraint.
+        let (is, constraint) = match check {
+            Check::Has(p) => (format!("sh:path ex:{p} ; sh:minCount 1"), "sh:property"),
+            Check::Query(p) => (
+                format!(
+                    "sh:select \"SELECT $this {{ FILTER NOT EXISTS {{ $this <{EX}{p}> ?o }} }}\""
+                ),
+                "sh:sparql",
+            ),
+            Check::Fails => (
+                format!("sh:select \"SELECT $this (true AS ?failure) {{ $this <{EX}f> ?o }}\""),
+                "sh:sparql",
+            ),
+            Check::Not(inner) | Check::Node(inner) => {
+                let inner = write_checks(inner, rng, out);
+                let p = if matches!(check, Check::Not(_)) {
+                    "not"
+                } else {
+                    "node"
+                };
+                out.push_str(&format!("{label} sh:{p} {inner} . "));
+                continue;
+            }
+            Check::And(two) | Check::Or(two) | Check::Xone(two) => {
+                let [a, b] = two.each_ref().map(|inner| write_checks(inner, rng, out));
+                let p = match check {
+                    Check::And(_) => "and",
+                    Check::Or(_) => "or",
+                    _ => "xone",
+                };
+                out.push_str(&format!("{label} sh:{p} ( {a} {b} ) . "));
+                continue;
+            }
+            Check::All(p, inner) => {
+                let inner = write_checks(inner, rng, out);
+                (format!("sh:path ex:{p} ; sh:node {inner}"), "sh:property")
+            }
+            Check::Some(p, inner, disjoint) => {
+                let inner = write_checks(inner, rng, out);
+                let is = format!(
+                    "sh:path ex:{p} ; sh:qualifiedMinCount 1 ; sh:qualifiedValueShape {inner} ;
+                       sh:qualifiedValueShapesDisjoint {disjoint}"
+                );
+                (is, "sh:property")
+            }
+        };
+        out.push_str(&format!("{own} {is} . {label} {constraint} {own} . "));
+    }
+    label
+}
+
+/// Follows random shapes, each with two sets of names for its blank nodes, through random versions of
+/// five nodes. Calls `check` with the shape, the data and what the validations of the version say.
+fn follow_checks(
+    seed: u64,
+    predicates: &[char],
+    objects: &[String],
+    mut check: impl FnMut(&[Check], &BTreeSet<(usize, char, usize)>, [Result<Validator, Error>; 4]),
+) {
+    let mut rng = Rng(seed);
+    for _ in 0..200 {
+        let queries = predicates.contains(&'f');
+        let checks = random_checks(&mut rng, 3, queries);
+        let shapes = [0, 1].map(|_| {
+            let mut ttl = String::new();
+            let label = write_checks(&checks, &mut rng, &mut ttl);
+            let nodes = "ex:n0 , ex:n1 , ex:n2 , ex:n3 , ex:n4";
+            shapes(&format!(
+                "{ttl} ex:S sh:targetNode {nodes} ; sh:node {label} ."
+            ))
+        });
+        let mut data: BTreeSet<(usize, char, usize)> = BTreeSet::new();
+        let mut g = Graph::new_multi(true);
+        let build = |s: &Snapshot, i: usize| {
+            Validator::build_with(s, &shapes[i], UpdatePolicy::Dynamic, None)
+        };
+        let empty = g.commit("");
+        let mut last = [0, 1].map(|i| build(&empty, i).unwrap());
+        for _ in 0..8 {
+            for _ in 0..1 + rng.below(3) {
+                let p = predicates[rng.below(predicates.len())];
+                let edge = (rng.below(5), p, rng.below(objects.len()));
+                if !data.remove(&edge) {
+                    data.insert(edge);
+                }
+                toggle(
+                    &mut g,
+                    [
+                        &ex(&format!("n{}", edge.0)),
+                        &objects[edge.2],
+                        &ex(&p.to_string()),
+                    ],
+                );
+            }
+            let now = g.commit("");
+            let moved = [0, 1].map(|i| last[i].at(&now));
+            for (last, moved) in last.iter_mut().zip(&moved) {
+                if let Ok(moved) = moved {
+                    *last = moved.clone();
+                }
+            }
+            let [a, b] = moved;
+            check(&checks, &data, [a, b, build(&now, 0), build(&now, 1)]);
+        }
+    }
+}
+
+#[test]
+fn a_failure_is_an_error_wherever_a_shape_leads_to_it() {
+    let nodes: Vec<String> = (0..5).map(|i| ex(&format!("n{i}"))).collect();
+    let mut counts = [0; 3];
+    let predicates = ['p', 'q', 'p', 'q', 'p', 'q', 'f'];
+    follow_checks(0x0556, &predicates, &nodes, |checks, data, found| {
+        let expected: Vec<(bool, bool)> = (0..5).map(|x| check_all(checks, x, data)).collect();
+        let failed = expected.iter().any(|(_, failed)| *failed);
+        for v in found {
+            match v {
+                Ok(v) => {
+                    let conforms = nodes.iter().map(|n| (v.results_for(n).is_empty(), false));
+                    assert_eq!(
+                        conforms.collect::<Vec<_>>(),
+                        expected,
+                        "{checks:?}\n{data:?}"
+                    );
+                    counts[usize::from(v.mode() == UpdateMode::Incremental)] += 1;
+                }
+                Err(e) => {
+                    let why = e.to_string();
+                    assert!(why.contains("true as its ?failure"), "{why}");
+                    assert!(failed, "{checks:?}\n{data:?}");
+                    counts[2] += 1;
+                }
+            }
+        }
+    });
+    assert!(counts.iter().all(|n| *n > 500), "{counts:?}");
+}
+
+#[test]
+fn a_nested_check_that_has_failed_goes_on_to_the_queries() {
+    // Constraints for ex:a and its next node ex:b that do not hold, before and after the query in the
+    // order of their names.
+    let inner = [
+        "sh:nodeKind sh:Literal",
+        "sh:sparql _:a . _:a sh:select \"SELECT $this {}\"",
+        "sh:sparql _:z . _:z sh:select \"SELECT $this {}\"",
+        "sh:property _:a . _:a sh:path ex:none ; sh:minCount 1",
+        "sh:property _:z . _:z sh:path ex:none ; sh:minCount 1",
+    ];
+    let outer = [
+        "ex:S sh:not ex:Inner .",
+        "ex:S sh:not [ sh:node ex:Inner ] .",
+        "ex:S sh:or ( [ sh:nodeKind sh:IRI ] ex:Inner ) .",
+        "ex:S sh:xone ( ex:Inner [ sh:nodeKind sh:IRI ] ) .",
+        "ex:S sh:not [ sh:and ( ex:Inner ex:Inner ) ] .",
+        "ex:S sh:not [ sh:property [ sh:path [ sh:zeroOrOnePath ex:next ] ; sh:node ex:Inner ] ] .",
+        "ex:S sh:property [ sh:path ex:next ; sh:qualifiedMaxCount 0 ; sh:qualifiedValueShape ex:Inner ] .",
+        // A sibling shape, for a value that nothing else checks against it and that does not count.
+        "ex:S sh:property ex:One , ex:Two .
+         ex:One sh:path ex:next ; sh:qualifiedMinCount 0 ; sh:qualifiedValueShapesDisjoint true ;
+           sh:qualifiedValueShape [ sh:nodeKind sh:Literal ] .
+         ex:Two sh:path ex:none ; sh:qualifiedMinCount 0 ; sh:qualifiedValueShape ex:Inner .",
+        // On a cycle, where ex:Round fails before ex:Inner is found.
+        "ex:S sh:not ex:Round . ex:Round sh:nodeKind sh:Literal ; sh:property [ sh:path ex:next ;
+           sh:node ex:Back ] . ex:Back sh:node ex:Inner ; sh:property [ sh:path ex:next ; sh:node ex:Round ] .",
+    ];
+    for (outer, inner) in outer.iter().flat_map(|o| inner.iter().map(move |i| (o, i))) {
+        let shapes = shapes(&format!(
+            "ex:S sh:targetNode ex:a . {outer} ex:Inner {inner} . ex:Inner sh:sparql _:m .
+             _:m sh:select \"SELECT $this ?failure {{ $this <{EX}bad> ?failure }}\" ."
+        ));
+        let mut g = Graph::new_multi(true);
+        load(&mut g, "ex:a ex:next ex:b . ex:b ex:next ex:a .");
+        let v = Validator::build_with(&g.commit(""), &shapes, UpdatePolicy::Dynamic, None).unwrap();
+        assert!(v.conforms(), "{outer} {inner}");
+        load(
+            &mut g,
+            "ex:a ex:next ex:b . ex:b ex:next ex:a . ex:a ex:bad false . ex:b ex:bad false .",
+        );
+        let next = v.at(&g.commit("")).unwrap();
+        assert_eq!(
+            (next.mode(), next.conforms()),
+            (UpdateMode::Incremental, true)
+        );
+        load(
+            &mut g,
+            "ex:a ex:next ex:b . ex:b ex:next ex:a . ex:a ex:bad true . ex:b ex:bad true .",
+        );
+        let bad = g.commit("");
+        for failed in [next.at(&bad), Validator::build(&bad, &shapes)] {
+            let why = failed.unwrap_err().to_string();
+            assert!(
+                why.contains("true as its ?failure"),
+                "{outer} {inner}: {why}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_names_of_blank_nodes_in_shapes_decide_about_nothing() {
+    // The last two objects are no terms, so edges to them are an error where a check reads them.
+    let mut objects: Vec<String> = (0..5).map(|i| ex(&format!("n{i}"))).collect();
+    objects.extend(["bad id".into(), "\"1".into()]);
+    let mut counts = [0; 2];
+    follow_checks(0x0557, &['p', 'q'], &objects, |checks, data, found| {
+        let found = found.map(|v| v.map(|v| (summary(&v), v.stats().work, v.mode())));
+        let [a, b, fresh_a, fresh_b] = found;
+        assert_eq!(a, b, "{checks:?}\n{data:?}");
+        assert_eq!(fresh_a, fresh_b, "{checks:?}\n{data:?}");
+        let rows = |found: Result<(_, _, _), Error>| found.map(|(rows, _, _)| rows);
+        counts[usize::from(a.is_ok())] += 1;
+        assert_eq!(rows(a), rows(fresh_a), "{checks:?}\n{data:?}");
+    });
+    assert!(counts.iter().all(|n| *n > 300), "{counts:?}");
+}
+
+// ---------------------------------------------------------------------------------------------
 // The blank nodes of the shapes graph and those of the data.
 
 /// Toggles the triples of a document. Its blank nodes keep the labels that they have there.
@@ -3363,6 +3921,9 @@ const COMPARE: &str = r#"
     ex:HasParameter sh:path ex:has . ex:SelectHas a sh:SPARQLSelectValidator ;
         sh:message "no {$has}" ;
         sh:select "SELECT $this ($has AS ?value) { FILTER NOT EXISTS { $this $PATH $has } }" .
+    ex:Says a sh:ConstraintComponent ; sh:parameter ex:SaysParameter ; sh:validator ex:AskSays .
+    ex:SaysParameter sh:path ex:says . ex:AskSays a sh:SPARQLAskValidator ;
+        sh:ask "PREFIX ex: <http://example.org/> ASK { $this ex:p <<( ex:c ex:q <<( $says ex:q ex:b )>> )>> }" .
 "#;
 
 #[test]
@@ -3370,7 +3931,7 @@ fn a_blank_node_of_the_shapes_graph_is_one_of_the_data_only_if_they_share_it() {
     const TERM: &str = "<<( ex:c ex:q <<( _:n ex:q ex:b )>> )>>";
     // A value of `ex:p`, a constraint for it, and the results where `_:n` is one node and where it
     // is two.
-    let cases: [(&str, &str, &[&str], &[&str]); 9] = [
+    let cases: [(&str, &str, &[&str], &[&str]); 11] = [
         ("_:n", "sh:hasValue _:n", &[], &["a <p> - HasValue - -"]),
         ("_:n", "sh:in ( ex:c _:n )", &[], &["a <p> _:n In - -"]),
         (
@@ -3395,12 +3956,25 @@ fn a_blank_node_of_the_shapes_graph_is_one_of_the_data_only_if_they_share_it() {
             &[],
             &[],
         ),
-        // The label that `_:n` has in queries where the data does not share it.
+        // Inside a term, where no node of the graph shows its label.
+        (
+            TERM,
+            "ex:says _:n",
+            &[],
+            &["a <p> <<( <c> <q> <<( _:n <q> <b> )>> )>> Says - -"],
+        ),
+        // The last label of all: no name that `_:n` gets in queries can be one of the data.
         (
             "_:\u{effff}n",
             "ex:is _:n",
             &["a <p> _:\u{effff}n Is - -"],
             &["a <p> _:\u{effff}n Is - -"],
+        ),
+        (
+            "<<( ex:c ex:q <<( _:\u{effff}n ex:q ex:b )>> )>>",
+            "ex:says _:n",
+            &["a <p> <<( <c> <q> <<( _:\u{effff}n <q> <b> )>> )>> Says - -"],
+            &["a <p> <<( <c> <q> <<( _:\u{effff}n <q> <b> )>> )>> Says - -"],
         ),
     ];
     for (value, constraint, shared, apart) in cases {
@@ -3450,6 +4024,31 @@ fn a_blank_node_of_the_shapes_graph_is_one_of_the_data_only_if_they_share_it() {
     }
 }
 
+/// A label that the data has only inside a triple term is one of its labels all the same, and a node of
+/// its own changes no triple.
+#[test]
+fn a_node_without_triples_does_not_change_which_blank_nodes_are_of_the_data() {
+    let label = "_:\u{effff}n";
+    let shapes = shapes(&format!(
+        "{COMPARE} ex:S sh:targetNode ex:a ; sh:path ex:p ; ex:says _:n ; ex:has _:n ."
+    ));
+    let mut g = Graph::new_multi(true);
+    toggle_all(
+        &mut g,
+        &format!("ex:a ex:p <<( ex:c ex:q <<( {label} ex:q ex:b )>> )>> ."),
+    );
+    let first = g.commit("");
+    g.add_node(label).unwrap();
+    let last = g.commit("");
+    for policy in [UpdatePolicy::Dynamic, UpdatePolicy::Conservative] {
+        let v = Validator::build_with(&first, &shapes, policy, None).unwrap();
+        assert_eq!(v.result_count(), 2);
+        let next = v.at(&last).unwrap();
+        assert_eq!(next.mode(), UpdateMode::Incremental);
+        check_equal_to_fresh(&next, "a node without triples");
+    }
+}
+
 #[test]
 fn changes_are_between_validations_against_the_same_blank_nodes() {
     let shape = "ex:S sh:targetNode ex:a ; sh:path ex:p ; sh:hasValue _:n .";
@@ -3476,14 +4075,13 @@ fn reports_keep_the_blank_nodes_of_the_shapes_graph_and_of_the_data_apart() {
                sh:select \"SELECT $this (TRIPLE($this, <urn:q>, $both) AS ?value) {{}}\" ."
         )
     };
-    let data = "_:n ex:p _:nx1 .";
     let objects = |v: &Validator, p: &str| -> BTreeSet<String> {
         let report = v.report().to_dataset().unwrap();
         let quads = report.quads().iter();
         let quads = quads.filter(|q| q.predicate().as_str() == sh(p));
         quads.map(|q| q.object().to_node_id()).collect()
     };
-    let check = |data: &Snapshot, shapes: Shapes, one: bool| {
+    let check = |focus: &str, data: &Snapshot, shapes: Shapes, one: bool| {
         let v = Validator::build(data, &shapes).unwrap();
         assert_eq!(v.result_count(), 3);
         let [node, shape] = ["focusNode", "sourceShape"].map(|p| {
@@ -3491,7 +4089,7 @@ fn reports_keep_the_blank_nodes_of_the_shapes_graph_and_of_the_data_apart() {
             assert_eq!(found.len(), 1, "{found:?}");
             found.into_iter().next().unwrap()
         });
-        assert_eq!(node, "_:n");
+        assert_eq!(node, focus);
         assert_eq!(node == shape, one, "{shape}");
         let term = format!("<<( {node} <urn:q> {shape} )>>");
         assert_eq!(objects(&v, "value"), BTreeSet::from([shape, term]));
@@ -3501,23 +4099,27 @@ fn reports_keep_the_blank_nodes_of_the_shapes_graph_and_of_the_data_apart() {
         let values: Vec<&str> = results.iter().filter_map(|r| r.value()).collect();
         assert_eq!(values.len(), 2);
         assert!(
-            values.contains(&name) && values.contains(&&*format!("<<( _:n <urn:q> {name} )>>"))
+            values.contains(&name) && values.contains(&&*format!("<<( {focus} <urn:q> {name} )>>"))
         );
         // As a graph of its own the report has stable labels.
         v.report().to_snapshot("").unwrap();
     };
-    for label in ["_:n", "_:other", "_:nx1"] {
-        let shape = shape(label);
-        check(&labelled(data), shapes(&shape), false);
-        check(
-            &labelled(data),
-            Shapes::from_snapshot(&labelled(&shape)).unwrap(),
-            false,
-        );
+    for focus in ["_:n", "_:\u{effff}n"] {
+        let data = labelled(&format!("{focus} ex:p _:nx1 ."));
+        for label in ["_:n", "_:other", "_:nx1"] {
+            let shape = shape(label);
+            check(focus, &data, shapes(&shape), false);
+            let snapshot = Shapes::from_snapshot(&labelled(&shape)).unwrap();
+            check(focus, &data, snapshot, false);
+        }
     }
-    let one = labelled(&format!("{data} ex:shapes {{ {} }}", shape("_:n")));
+    let one = labelled(&format!(
+        "_:n ex:p _:nx1 . ex:shapes {{ {} }}",
+        shape("_:n")
+    ));
     let graph = Graphs::named(&ex("shapes")).unwrap();
     check(
+        "_:n",
         &one,
         Shapes::from_snapshot_graphs(&one, &graph).unwrap(),
         true,

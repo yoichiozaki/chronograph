@@ -160,6 +160,9 @@ const RELATIONS: &[&str] = &[
     "datatype",
     "typed",
     "denotes",
+    "about",
+    "paired",
+    "clash",
 ];
 
 fn relation_name(name: &str) -> &'static str {

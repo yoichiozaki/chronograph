@@ -2,21 +2,22 @@
 //! constraint components that are defined by queries (section 6).
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 use super::ValidationResult;
 use super::eval::{Eval, kind, literal};
+use super::hazards::Hazards;
 use super::path::Path;
 use super::shapes::{KIND_IRI, KIND_LITERAL, Shape, Triples, is_resource, literal_parts, text};
 use super::vocab::*;
 use crate::cancel::poll;
 use crate::error::{Error, Result};
-use crate::rdf::blank::{Labels, Shared, add_labels};
-use crate::rdf::dataset::relabel_id;
+use crate::rdf::blank::Shared;
 use crate::rdf::iri::{check_absolute, is_pn_chars, is_pn_chars_u, is_prefix_name};
 use crate::rdf::{Literal, Term, xsd};
-use crate::sparql::prebound::{Answer, Kind, Origin, Prebound, Runner};
+use crate::sparql::prebound::{Answer, Kind, Origin, Prebound};
+use crate::sparql::store::with_labels;
 
 /// A constraint that a query checks.
 #[derive(Clone, Debug, PartialEq)]
@@ -44,6 +45,11 @@ impl SparqlConstraint {
         let parameters = self.parameters.iter();
         origins.extend(parameters.map(|(p, v)| (p.clone(), Origin::Term(v.clone()))));
         (&self.query, origins)
+    }
+
+    /// Adds what can make the query fail.
+    pub(crate) fn add_hazards(&self, all: &mut Hazards) {
+        all.add(&self.query, self.terms());
     }
 
     /// The terms of the shapes graph that the query gets.
@@ -438,49 +444,21 @@ pub(crate) fn components(g: &Triples) -> Result<Vec<Component>> {
 
 // ----- validation -----
 
-/// Begins the labels of blank nodes that are not of the data but of the shapes graph. It is the last
-/// character that a label can begin with, so these are the last ones in every order.
-pub(crate) const MARK: char = '\u{EFFFF}';
+/// Begins the labels that blank nodes of the shapes graph have in queries if they are none of the data.
+/// (An evaluation knows terms by their node IDs alone.) No label of RDF has this character, so the data
+/// has no such node, inside a triple term either, and these are the last ones in every order.
+pub(crate) const MARK: char = char::MAX;
 
-/// Blank nodes of the shapes graph in the values that queries get. An evaluation knows terms by their
-/// node IDs alone, so one that is no blank node of the data has a label there that none of these has.
-#[derive(Default)]
-pub(crate) struct Guests {
-    /// By the label in the shapes graph.
-    labels: HashMap<Arc<str>, Arc<str>>,
-    /// The labels in the shapes graph, and these after [`MARK`].
-    own: HashMap<Arc<str>, Arc<str>>,
-    marked: HashMap<Arc<str>, Arc<str>>,
+/// The node ID for queries of the term `id` of the shapes graph; `None` if it is the same.
+fn marked(id: &str, shared: &Shared) -> Option<Arc<str>> {
+    let mut mark = |label: &str| (!shared.has(label)).then(|| format!("{MARK}{label}"));
+    with_labels(id, &mut mark).map(Arc::from)
 }
 
-impl Guests {
-    /// The node ID for queries of the term `id` of the shapes graph.
-    fn enter(&mut self, id: &Arc<str>, shared: &Shared, runner: &Runner) -> Arc<str> {
-        if shared.has_term(id) {
-            return id.clone();
-        }
-        let mut labels = Labels::new();
-        add_labels(id, &mut labels);
-        for label in labels {
-            if shared.has(&label) || self.labels.contains_key(&label) {
-                continue;
-            }
-            let marked = format!("{MARK}{label}");
-            let mut new = marked.clone();
-            while runner.knows(&format!("_:{new}")) {
-                new.insert(0, MARK);
-            }
-            let new: Arc<str> = new.into();
-            self.own.insert(new.clone(), label.clone());
-            self.marked.insert(new.clone(), marked.into());
-            self.labels.insert(label, new);
-        }
-        relabelled(id, &self.labels).unwrap_or_else(|| id.clone())
-    }
-}
-
-fn relabelled(id: &str, new: &HashMap<Arc<str>, Arc<str>>) -> Option<Arc<str>> {
-    relabel_id(id, new).map(Arc::from)
+/// The inverse of [`marked`].
+fn unmarked(id: &str) -> Option<Arc<str>> {
+    let mut own = |label: &str| label.strip_prefix(MARK).map(str::to_string);
+    with_labels(id, &mut own).map(Arc::from)
 }
 
 /// A solution, as the rules for results see it: the values by name.
@@ -564,20 +542,19 @@ fn bound_message(value: &Arc<str>) -> Result<Option<Arc<str>>> {
 }
 
 impl Eval<'_, '_> {
-    /// The results of a query for `focus`, whose value nodes are `values`; with `first`, at least
-    /// one if there are any. After an error, which [`Eval::error`] keeps, there are none.
+    /// The results of a query for `focus`, whose value nodes are `values`. After an error, which
+    /// [`Eval::error`] keeps, there are none.
     pub(crate) fn query(
         &mut self,
         c: &SparqlConstraint,
         shape: &Shape,
         focus: &Arc<str>,
         values: &[Arc<str>],
-        first: bool,
     ) -> Vec<ValidationResult> {
         if self.error.is_some() {
             return Vec::new();
         }
-        let results = self.try_query(c, shape, focus, values, first);
+        let results = self.try_query(c, shape, focus, values);
         results.unwrap_or_else(|e| {
             self.error = Some(e);
             Vec::new()
@@ -590,7 +567,6 @@ impl Eval<'_, '_> {
         shape: &Shape,
         focus: &Arc<str>,
         values: &[Arc<str>],
-        first: bool,
     ) -> Result<Vec<ValidationResult>> {
         let runner = match &mut self.runner {
             Some(r) => r,
@@ -599,11 +575,14 @@ impl Eval<'_, '_> {
         let before = runner.work();
         let this: Arc<str> = "this".into();
         let mut out = Vec::new();
-        let guests = &mut self.guests;
-        let parameters = c.parameters.iter();
-        let mut given: Vec<_> = parameters
-            .map(|(name, v)| (name.clone(), guests.enter(v, self.shared, runner)))
-            .collect();
+        let mut given = c.parameters.clone();
+        let mut any_marked = false;
+        for (_, v) in &mut given {
+            if let Some(new) = marked(v, self.shared) {
+                *v = new;
+                any_marked = true;
+            }
+        }
         given.push((this.clone(), focus.clone()));
         if c.kind == Kind::Ask {
             let names = [this, Arc::from("value")];
@@ -619,9 +598,6 @@ impl Eval<'_, '_> {
                         marked: None,
                     };
                     out.push(result(c, shape, focus, &solution)?);
-                    if first {
-                        break;
-                    }
                 }
             }
         } else if let Answer::Solutions(names, mut rows) = runner.run(&c.query, &given)? {
@@ -629,11 +605,15 @@ impl Eval<'_, '_> {
             for row in &mut rows {
                 poll();
                 let mut marked = None;
-                if !guests.own.is_empty() {
-                    let value = value.and_then(|i| row[i].as_ref());
-                    marked = value.and_then(|v| relabelled(v, &guests.marked));
-                    for v in row.iter_mut().flatten() {
-                        *v = relabelled(v, &guests.own).unwrap_or_else(|| v.clone());
+                if any_marked {
+                    for (i, v) in row.iter_mut().enumerate() {
+                        let Some(own) = v.as_ref().and_then(|v| unmarked(v)) else {
+                            continue;
+                        };
+                        let before = v.replace(own);
+                        if Some(i) == value {
+                            marked = before;
+                        }
                     }
                 }
                 let solution = Solution {

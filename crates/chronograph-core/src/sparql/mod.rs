@@ -172,6 +172,7 @@ fn settings(
         base: base.clone(),
         max_solutions: max,
         update: false,
+        exact_order: false,
     })
 }
 

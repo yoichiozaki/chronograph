@@ -1107,6 +1107,37 @@ fn literals_of_equal_value_are_the_same() {
     assert!(r.triples().iter().all(|(_, _, o)| *o != decimal));
 }
 
+#[test]
+fn literals_with_the_datatype_of_plain_literals_have_their_values() {
+    let s = snapshot(
+        &[
+            (":one", "rdf:type", "owl:FunctionalProperty"),
+            (":of", "rdf:type", "owl:InverseFunctionalProperty"),
+            (":number", "rdfs:range", "xsd:integer"),
+            (":a", ":one", "\"hello\""),
+            (":a", ":one", "\"hello@\"^^rdf:PlainLiteral"),
+            (":b", ":one", "\"bye\""),
+            (":b", ":one", "\"bye@en\"^^rdf:PlainLiteral"),
+            (":c", ":of", "\"thanks\"@en"),
+            (":d", ":of", "\"thanks@EN\"^^rdf:PlainLiteral"),
+            (":e", ":number", "\"1@\"^^rdf:PlainLiteral"),
+            (":f", ":p", "\"no sign\"^^rdf:PlainLiteral"),
+        ],
+        &[],
+    );
+    let r = reason(&s, Profile::OwlRl);
+    assert!(holds(&r, (":c", "owl:sameAs", ":d")));
+    let clash = |rule, a: &str, b: &str| Inconsistency::new(rule, vec![id(a), id(b)]);
+    let plain = |lexical: &str| format!("\"{lexical}\"^^rdf:PlainLiteral");
+    let expected = [
+        clash("dt-not-type", &plain("1@"), "xsd:integer"),
+        clash("dt-not-type", &plain("no sign"), "rdf:PlainLiteral"),
+        clash("eq-diff1", "\"bye\"", &plain("bye@en")),
+        clash("eq-diff1", &plain("bye@en"), "\"bye\""),
+    ];
+    assert_eq!(r.inconsistencies(), expected);
+}
+
 /// Table 8 to the letter: every type of every literal, and a triple for every pair of literals with
 /// different values. `None` for an ontology whose contradictions make most terms the same, which
 /// entails nearly every triple.
@@ -1125,14 +1156,81 @@ fn to_the_letter(s: &Snapshot) -> Option<Datalog> {
     }
 }
 
+/// The reasoner has the triples and the inconsistencies of the rules to the letter. Once two different
+/// literals are the same, everything follows about them; what the letter then says about one of them
+/// and a datatype, or about two with one value, is not listed. Returns how often that was so.
+fn assert_like_the_letter(r: &Reasoner, letter: &Datalog, what: &str) -> usize {
+    let facts = |index: &Datalog, name: &str| -> BTreeSet<Vec<String>> {
+        let facts = index.relation(name).unwrap();
+        facts.iter().map(|f| strings(f)).collect()
+    };
+    let rdf = |f: &Vec<String>| is_iri(&f[1]) && (is_iri(&f[0]) || f[0].starts_with("_:"));
+    let letters: BTreeSet<_> = facts(letter, "t").into_iter().filter(rdf).collect();
+    let ours = r.triples().into_iter().map(|(s, p, o)| vec![s, p, o]);
+    let ours: BTreeSet<_> = ours.collect();
+    let missing: Vec<_> = letters.difference(&ours).collect();
+    assert!(
+        missing.is_empty() && ours.len() == letters.len(),
+        "{what}: {missing:?}"
+    );
+    for name in ["class", "ptype", "pval", "unsat"] {
+        assert_eq!(
+            facts(r.datalog(), name),
+            facts(letter, name),
+            "{what}: {name}"
+        );
+    }
+    let (found, all) = (
+        facts(r.datalog(), "inconsistent"),
+        facts(letter, "inconsistent"),
+    );
+    assert!(found.is_subset(&all), "{what}");
+    let values = facts(letter, "literal");
+    let values: BTreeMap<_, _> = values.iter().map(|f| (&f[0], &f[1])).collect();
+    for extra in all.difference(&found) {
+        let literal = &extra[1];
+        let other = match &*extra[0] {
+            "dt-not-type" => literal,
+            "eq-diff1" => &extra[2],
+            "prp-pdw" => &extra[4],
+            _ => panic!("{what}: {extra:?}"),
+        };
+        // (A literal of an unknown datatype has no value.)
+        let [value, other] = [literal, other].map(|x| values.get(x));
+        assert!(
+            value == other || value.is_none() || other.is_none(),
+            "{what}: {extra:?}"
+        );
+        let known = found.iter().any(|f| {
+            let same = [literal, &id("owl:sameAs"), &f[1]].map(|t| Term::from(t.as_str()));
+            f[0] == "eq-diff1" && f[1].starts_with('"') && letter.contains("t", &same).unwrap()
+        });
+        assert!(known && literal.starts_with('"'), "{what}: {extra:?}");
+    }
+    all.len() - found.len()
+}
+
 #[test]
 fn what_is_left_out_of_the_datatype_rules_makes_no_difference() {
     let (mut compared, mut smaller, mut clashes, mut repeated) = (0, 0, 0, 0);
-    for seed in 0..60 {
-        // A functional property with two values, often different literals.
+    let mut uses = 0;
+    for seed in 0..80 {
         let mut g = random_ontology(500 + seed, 25).branch();
         let mut rng = Rng::new(seed);
-        put(&mut g, &id(":p0"), RDF_TYPE, &id("owl:FunctionalProperty"));
+        if seed % 2 == 0 {
+            // A functional property with two values, often different literals.
+            put(&mut g, &id(":p0"), RDF_TYPE, &id("owl:FunctionalProperty"));
+        } else {
+            // A chain from a property with values, and more triples of this kind.
+            let second = [":p1", "owl:differentFrom"][usize::from(seed % 4 == 1)];
+            add_list(&mut g, "_:chain", &[":p0", second]);
+            put(&mut g, &id(":p2"), &id("owl:propertyChainAxiom"), "_:chain");
+        }
+        for _ in 0..rng.below(4) {
+            let (s, p, o) = random_use(&mut rng);
+            uses += usize::from(s == "owl:differentFrom" || o == "owl:differentFrom");
+            put(&mut g, &id(&s), &id(&p), &id(&o));
+        }
         for _ in 0..2 {
             let value = LITERALS[rng.below(LITERALS.len() as u64) as usize];
             put(&mut g, &id(":i0"), &id(":p0"), &id(value));
@@ -1143,48 +1241,13 @@ fn what_is_left_out_of_the_datatype_rules_makes_no_difference() {
         };
         compared += 1;
         let r = reason(&s, Profile::OwlRl);
-        let facts = |name: &str| -> Vec<Vec<String>> {
-            let facts = letter.relation(name).unwrap();
-            facts.iter().map(|f| strings(f)).collect()
-        };
-        let mut triples = facts("t");
         smaller += usize::from(r.fact_count() < letter.fact_count());
-        triples.retain(|f| is_iri(&f[1]) && (is_iri(&f[0]) || f[0].starts_with("_:")));
-        let ours = r.triples().into_iter().map(|(s, p, o)| vec![s, p, o]);
-        let (ours, letters): (BTreeSet<_>, BTreeSet<_>) =
-            (ours.collect(), triples.into_iter().collect());
-        let missing: Vec<_> = letters.difference(&ours).collect();
-        assert!(
-            missing.is_empty() && ours.len() == letters.len(),
-            "seed {seed}: {missing:?}"
-        );
-        for name in ["class", "ptype", "pval", "unsat"] {
-            let ours = r.datalog().relation(name).unwrap();
-            assert_eq!(ours, letter.relation(name).unwrap(), "seed {seed}: {name}");
-        }
-        // Every inconsistency is found. Once two different literals are the same, everything
-        // follows about them; that is not listed again for each datatype.
-        let found: BTreeSet<Vec<String>> = {
-            let facts = r.datalog().relation("inconsistent").unwrap();
-            facts.iter().map(|f| strings(f)).collect()
-        };
-        clashes += found.len();
-        let all: BTreeSet<Vec<String>> = facts("inconsistent").into_iter().collect();
-        assert!(found.is_subset(&all), "seed {seed}");
-        for extra in all.difference(&found) {
-            repeated += 1;
-            let (rule, literal) = (&extra[0], &extra[1]);
-            assert!(["dt-not-type", "eq-diff1"].contains(&&**rule), "{extra:?}");
-            let known = found.iter().any(|f| {
-                let same = [literal, &id("owl:sameAs"), &f[1]].map(|t| Term::from(t.as_str()));
-                f[0] == "eq-diff1" && f[1].starts_with('"') && letter.contains("t", &same).unwrap()
-            });
-            assert!(known && literal.starts_with('"'), "seed {seed}: {extra:?}");
-        }
+        repeated += assert_like_the_letter(&r, &letter, &format!("seed {seed}"));
+        clashes += r.inconsistencies().len();
     }
-    let counts = [compared, smaller, clashes, repeated];
+    let counts = [compared, smaller, clashes, repeated, uses];
     assert!(
-        compared > 40 && counts.iter().all(|n| *n > 20),
+        compared > 60 && counts.iter().all(|n| *n > 20),
         "{counts:?}"
     );
 }
@@ -1240,6 +1303,196 @@ fn triples_about_rdf_type_read_the_types_of_literals() {
         let letters: BTreeSet<Vec<String>> = facts.iter().map(|f| strings(f)).filter(rdf).collect();
         let ours = r.triples().into_iter().map(|(s, p, o)| vec![s, p, o]);
         assert_eq!(ours.collect::<BTreeSet<_>>(), letters, "{axioms:?}");
+    }
+}
+
+/// That two literals differ is no RDF either, but axioms can use `owl:differentFrom` like any other
+/// property.
+#[test]
+fn axioms_about_different_from_read_the_pairs_of_literals() {
+    type Triple = (&'static str, &'static str, &'static str);
+    const DIFFERENT: &str = "owl:differentFrom";
+    const TWO: &str = "\"2\"^^xsd:integer";
+    const CHAIN: Triple = (":unlike", "owl:propertyChainAxiom", "_:chain");
+    // Two values of a property that has one: they are the same, and they differ.
+    const CLASH: [Triple; 2] = [
+        (":p", "rdf:type", "owl:FunctionalProperty"),
+        (":s", ":p", TWO),
+    ];
+    let some = |more: &[Triple]| {
+        let some = [
+            (":S", "owl:onProperty", ":p"),
+            (":S", "owl:someValuesFrom", ":D"),
+        ];
+        [&some, more].concat()
+    };
+    // Every integer has the value 2 for :q.
+    let two = |more: Triple| {
+        let two = [
+            ("xsd:integer", "rdfs:subClassOf", ":R"),
+            (":R", "owl:onProperty", ":q"),
+            (":R", "owl:hasValue", TWO),
+        ];
+        [&two[..], &[more]].concat()
+    };
+    let unlike = Ok((":s", ":unlike", TWO));
+    let member = Ok((":s", "rdf:type", ":S"));
+    // Axioms, the second member of the chain, and what they say about :s, whose value is 1, or the rule
+    // that they contradict.
+    let cases: Vec<(Vec<Triple>, &str, Result<Triple, &str>)> = vec![
+        (vec![CHAIN], DIFFERENT, unlike),
+        (
+            vec![CHAIN, (DIFFERENT, "rdfs:subPropertyOf", ":q")],
+            ":q",
+            unlike,
+        ),
+        (
+            vec![CHAIN, (DIFFERENT, "owl:equivalentProperty", ":q")],
+            ":q",
+            unlike,
+        ),
+        (
+            vec![CHAIN, (":q", "owl:equivalentProperty", DIFFERENT)],
+            ":q",
+            unlike,
+        ),
+        (
+            vec![CHAIN, (":q", "owl:inverseOf", DIFFERENT)],
+            ":q",
+            unlike,
+        ),
+        (
+            vec![CHAIN, (DIFFERENT, "owl:inverseOf", ":q")],
+            ":q",
+            unlike,
+        ),
+        (vec![CHAIN, (":q", "owl:sameAs", DIFFERENT)], ":q", unlike),
+        (
+            some(&[
+                (":D", "owl:onProperty", DIFFERENT),
+                (":D", "owl:hasValue", TWO),
+            ]),
+            "",
+            member,
+        ),
+        (some(&[(DIFFERENT, "rdfs:domain", ":D")]), "", member),
+        (some(&[(DIFFERENT, "rdfs:range", ":D")]), "", member),
+        // One text differs from both numbers, so the numbers are one.
+        (
+            vec![(DIFFERENT, "rdf:type", "owl:FunctionalProperty")],
+            "",
+            Ok((":s", ":p", TWO)),
+        ),
+        (
+            vec![(DIFFERENT, "rdf:type", "owl:InverseFunctionalProperty")],
+            "",
+            Ok((":s", ":p", TWO)),
+        ),
+        (
+            vec![(DIFFERENT, "rdf:type", "owl:AsymmetricProperty")],
+            "",
+            Err("prp-asyp"),
+        ),
+        (
+            vec![(DIFFERENT, "rdf:type", "owl:TransitiveProperty")],
+            "",
+            Err("eq-diff1"),
+        ),
+        (
+            [
+                &CLASH[..],
+                &[(DIFFERENT, "rdf:type", "owl:IrreflexiveProperty")],
+            ]
+            .concat(),
+            "",
+            Err("prp-irp"),
+        ),
+        (
+            [
+                &CLASH[..],
+                &[(DIFFERENT, "owl:propertyDisjointWith", "owl:sameAs")],
+            ]
+            .concat(),
+            "",
+            Err("prp-pdw"),
+        ),
+        (
+            [
+                &CLASH[..],
+                &[("owl:sameAs", "owl:propertyDisjointWith", DIFFERENT)],
+            ]
+            .concat(),
+            "",
+            Err("prp-pdw"),
+        ),
+        (
+            two((":q", "owl:propertyDisjointWith", DIFFERENT)),
+            "",
+            Err("prp-pdw"),
+        ),
+        (
+            two((DIFFERENT, "owl:propertyDisjointWith", ":q")),
+            "",
+            Err("prp-pdw"),
+        ),
+        (
+            vec![(DIFFERENT, "owl:propertyDisjointWith", DIFFERENT)],
+            "",
+            Err("prp-pdw"),
+        ),
+        (
+            vec![
+                ("_:not", "owl:sourceIndividual", TWO),
+                ("_:not", "owl:assertionProperty", DIFFERENT),
+                ("_:not", "owl:targetValue", "\"text\""),
+            ],
+            "",
+            Err("prp-npa2"),
+        ),
+    ];
+    for (axioms, second, expected) in cases {
+        let mut triples = axioms.clone();
+        triples.extend([
+            (":s", ":p", "\"1\"^^xsd:integer"),
+            (":same", ":p", "\"01.0\"^^xsd:decimal"),
+            (":t", ":p", TWO),
+            (":u", ":p2", "\"text\""),
+        ]);
+        let chain: &[&str] = &[":p", second];
+        let lists = [("_:chain", chain)];
+        let s = snapshot(&triples, &lists[..usize::from(!second.is_empty())]);
+        let what = format!("{axioms:?}");
+        let r = reason(&s, Profile::OwlRl);
+        let steps = match expected {
+            Ok((s, p, o)) => r.explain(&id(s), &id(p), &id(o)),
+            Err(rule) => {
+                let found = r.inconsistencies();
+                let i = found.iter().find(|i| i.rule == rule).expect(&what);
+                r.explain_inconsistency(i)
+            }
+        };
+        check_explanation(&r, &steps.unwrap().expect(&what));
+        assert_like_the_letter(&r, &to_the_letter(&s).unwrap(), &what);
+        // The pairs come and go with the axioms that use them.
+        let options = DatalogOptions::new().with_policy(UpdatePolicy::Dynamic);
+        let mut follower = Reasoner::build_with(&s, Profile::OwlRl, options).unwrap();
+        let mut tip = s;
+        for back in [false, true] {
+            for (s, p, o) in &axioms {
+                let [s, p, o] = [*s, *p, *o].map(id);
+                let mut g = tip.branch();
+                if back {
+                    assert!(put(&mut g, &s, &p, &o));
+                } else {
+                    g.remove_parallel_edge(&s, &o, &p).unwrap();
+                }
+                tip = g.commit("step");
+                follower = follower.at(&tip).unwrap();
+                assert_eq!(follower.mode(), UpdateMode::Incremental);
+                let fresh = reason(&tip, Profile::OwlRl);
+                assert_same(&follower, &fresh, &format!("{what}: {s} {p} {o} {back}"));
+            }
+        }
     }
 }
 
@@ -1744,6 +1997,45 @@ fn random_triple(rng: &mut Rng) -> (String, String, String) {
         },
     };
     (id(&s), id(&pr), id(&o))
+}
+
+/// A triple that uses a property with triples about literals like any other property.
+fn random_use(rng: &mut Rng) -> (String, String, String) {
+    let special = [
+        "owl:differentFrom",
+        "owl:differentFrom",
+        "owl:sameAs",
+        "rdf:type",
+    ];
+    let special = special[rng.below(4) as usize].to_string();
+    let (p, c) = (format!(":p{}", rng.below(4)), format!(":C{}", rng.below(3)));
+    let (l, r) = (format!(":l{}", rng.below(3)), format!(":r{}", rng.below(3)));
+    let (first, chain) = (
+        "rdf:first".to_string(),
+        "owl:propertyChainAxiom".to_string(),
+    );
+    match rng.below(10) {
+        0 => (l, first, special),
+        1 => (l, first, p),
+        2 => (p, chain, l),
+        3 => (special, "rdfs:subPropertyOf".into(), p),
+        4 => (p, "owl:inverseOf".into(), special),
+        5 => (r, "owl:onProperty".into(), special),
+        6 => (special, "rdfs:domain".into(), c),
+        7 => (special, "rdfs:range".into(), c),
+        8 => {
+            let other = [&p, "owl:sameAs"][rng.below(2) as usize].to_string();
+            let mut pair = [special, other];
+            pair.rotate_left(rng.below(2) as usize);
+            let [a, b] = pair;
+            (a, "owl:propertyDisjointWith".into(), b)
+        }
+        _ => {
+            let kinds = ["Functional", "Asymmetric", "Transitive", "Irreflexive"];
+            let kind = kinds[rng.below(4) as usize];
+            (special, "rdf:type".into(), format!("owl:{kind}Property"))
+        }
+    }
 }
 
 /// Literals of a few values, some with several forms, and the datatypes of their values.

@@ -26,7 +26,7 @@ from collections.abc import Iterable
 from typing import cast
 
 import chronograph as cg
-from chronograph import ontology, rdf, shacl
+from chronograph import ontology, rdf, shacl, sparql
 
 try:
     import pyshacl
@@ -435,6 +435,19 @@ class ShaclApiTests(unittest.TestCase):
             cg.InvalidValueError, "the validation failed: for the focus node http://example.org/a"
         ):
             v.at(g.commit())
+        # A nested shape has failed already when the query signals its failure, or not yet: the names of
+        # the constraints do not matter.
+        for name in ("a", "z"):
+            nested = shacl.Shapes(
+                PREFIXES
+                + f"""ex:Gate sh:targetNode ex:a ; sh:not ex:Inner . ex:Inner sh:sparql _:{name} , _:fail .
+                _:{name} sh:select "SELECT $this WHERE {{}}" .
+                _:fail sh:select "SELECT $this ?failure {{ $this <{EX}bad> ?failure }}" ."""
+            )
+            v = shacl.validator(rdf.parse(f"<{EX}a> <{EX}bad> false .", "turtle"), nested, policy="dynamic")
+            self.assertTrue(v.conforms)
+            with self.assertRaisesRegex(cg.InvalidValueError, "the query of _:fail .* has true as its"):
+                shacl.validator(rdf.parse(f"<{EX}a> <{EX}bad> true .", "turtle"), nested)
         for select, why in (
             ("SELECT $this { $this ex:p }", "is not valid"),
             ("SELECT $this { $this foo:p ?o }", "foo"),
@@ -444,6 +457,39 @@ class ShaclApiTests(unittest.TestCase):
         ):
             with self.subTest(select), self.assertRaisesRegex(cg.InvalidValueError, f"shape {EX}S.*{why}"):
                 shacl.Shapes(shapes(select))
+
+    def test_reports_keep_the_nodes_of_values_apart(self) -> None:
+        # A value with a blank node of the data and one of the shapes graph. The label of the first one
+        # begins with the last character that a label can have.
+        node = rdf.blank("\U000effffg")
+        term = rdf.triple_term(node, EX + "p", EX + "o")
+        g = cg.Graph(directed=True, multigraph=True)
+        g.add_nodes([node, term, EX + "T"])
+        g.add_parallel_edge(node, EX + "T", 1, key=RDF_TYPE)
+        g.add_parallel_edge(node, term, 1, key=EX + "has")
+        data = g.commit()
+        for shape, parameter in (("_:g", "_:n"), ("ex:Shape", "_:g"), ("_:g", "_:g")):
+            shapes = shacl.Shapes(
+                PREFIXES
+                + f"""ex:Of a sh:ConstraintComponent ; sh:parameter [ sh:path ex:param ] ;
+                    sh:nodeValidator [ a sh:SPARQLSelectValidator ; sh:select \'\'\'
+                        SELECT $this ?value {{ $this <{EX}has> ?term
+                            BIND(TRIPLE(SUBJECT(?term), <{EX}q>, $param) AS ?value) }}\'\'\' ] .
+                {shape} a sh:NodeShape ; sh:targetClass ex:T ; ex:param {parameter} ."""
+            )
+            validator = shacl.validator(data, shapes)
+            (result,) = validator.results
+            self.assertEqual(result.focus_node, node)
+            (row,) = sparql.query(
+                validator.report(),
+                f"""PREFIX sh: <{shacl.SH}>
+                SELECT (SUBJECT(?value) = ?focus AS ?subject_is_focus) (OBJECT(?value) = ?focus AS ?object_is_focus)
+                       (OBJECT(?value) = ?shape AS ?object_is_shape) (?focus = ?shape AS ?one)
+                {{ ?r sh:focusNode ?focus ; sh:value ?value ; sh:sourceShape ?shape }}""",
+            )
+            same = {name: rdf.value(value) for name, value in row.items()}
+            expected = {"subject_is_focus": True, "object_is_shape": shape == parameter}
+            self.assertEqual(same, {**expected, "object_is_focus": False, "one": False}, (shape, parameter))
 
     def test_policies_lineages_and_errors(self) -> None:
         g = cg.Graph(directed=True, multigraph=True)
@@ -700,6 +746,36 @@ class ShaclIncrementalTests(unittest.TestCase):
                     listed += len(changes.added) + len(changes.removed)
         modes["listed"] = listed
         return modes
+
+    def test_updates_fail_where_a_query_of_a_new_validation_fails(self) -> None:
+        # Nothing connects the new triple to the focus node, but the branch that reads it is evaluated on
+        # its own.
+        branches = ["{ ?x ex:q ?o . BIND(TRIPLE(?x, ex:a, ?o) AS ?t) }", "{ ?x ex:other ?o }"]
+        deep = EX + "o"
+        for _ in range(64):
+            deep = rdf.triple_term(EX + "u", EX + "p", deep)
+        start = rdf.parse(f"<{EX}a> <{EX}r> <{EX}x> .", "turtle")
+        for order in (branches, branches[::-1]):
+            shapes = shacl.Shapes(
+                PREFIXES
+                + f"""ex:S sh:targetNode ex:a ; sh:sparql [ sh:select \"\"\"PREFIX ex: <{EX}>
+                    SELECT $this {{ {" UNION ".join(order)} $this ex:r ?x }}\"\"\" ] ."""
+            )
+            for value, error in ((deep, cg.LimitExceededError), ("bad", cg.InvalidValueError), (EX + "o", None)):
+                g = start.branch()
+                g.add_nodes([EX + "y", value])
+                g.add_parallel_edge(EX + "y", value, 1, key=EX + "q")
+                version = g.commit()
+                validator = shacl.validator(start, shapes)
+                for old in (validator, validator.with_policy("dynamic")):
+                    if error is None:
+                        moved = old.at(version)
+                        self.assertEqual((moved.mode, moved.conforms), ("incremental", True))
+                        continue
+                    with self.assertRaises(error):
+                        shacl.validator(version, shapes)
+                    with self.assertRaises(error):
+                        old.at(version)
 
     def test_recursive_shapes_have_their_greatest_solution(self) -> None:
         shapes = shacl.Shapes(

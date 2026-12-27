@@ -159,6 +159,7 @@
 mod data;
 mod deps;
 mod eval;
+mod hazards;
 mod path;
 mod report;
 mod shapes;
@@ -768,14 +769,8 @@ struct Change {
     gone: bool,
 }
 
-/// The triples of the data graph added or removed from `old` to `new` (net), sorted. Only the
-/// edges the commits touched are compared.
-fn changed_triples(
-    old: &Snapshot,
-    new: &Snapshot,
-    path: &[&VersionMeta],
-    graphs: &Graphs,
-) -> Vec<Change> {
+/// The nodes between which the commits of a path change parallel edges.
+fn changed_edges(path: &[&VersionMeta]) -> BTreeSet<(Handle, Handle)> {
     let composed = compose_all(path);
     let mut edges: BTreeSet<(Handle, Handle)> = BTreeSet::new();
     for (k, (b, a)) in &composed.edges {
@@ -788,10 +783,21 @@ fn changed_triples(
             edges.insert(*k);
         }
     }
+    edges
+}
+
+/// The triples of the data graph added or removed from `old` to `new` (net), sorted. Only the
+/// edges the commits touched are compared.
+fn changed_triples(
+    old: &Snapshot,
+    new: &Snapshot,
+    edges: &BTreeSet<(Handle, Handle)>,
+    graphs: &Graphs,
+) -> Vec<Change> {
     let names = new.names();
     let (before, after) = (Asserted::new(old, graphs), Asserted::new(new, graphs));
     let mut out = Vec::new();
-    for (u, v) in edges {
+    for &(u, v) in edges {
         cancel::poll();
         let was = before.predicates_between(u, v);
         let is = after.predicates_between(u, v);
@@ -881,6 +887,9 @@ struct Inner {
     /// The work of the last full validation in this index's history, and the focus nodes it
     /// validated, with those that updates added to it.
     full: (u64, u64),
+    /// How many [`hazards`] the data graph has for the queries: counted for the first update and then
+    /// from the changes.
+    hazards: Once<u64>,
     sorted: Once<Arc<[ValidationResult]>>,
     /// The labels that stand for two blank nodes in the results, one of the data and one of the
     /// shapes graph (computed on first use and kept).
@@ -969,6 +978,7 @@ impl Validator {
                 store,
                 stats,
                 full,
+                hazards: Once::default(),
                 sorted: Once::default(),
                 apart: Once::default(),
             }),
@@ -991,6 +1001,7 @@ impl Validator {
                 store,
                 stats,
                 full,
+                hazards: Once::default(),
                 sorted: Once::default(),
                 apart: Once::default(),
             }),
@@ -1022,10 +1033,11 @@ impl Validator {
     /// An update validates again the (shape, focus node) pairs whose targets or reads a
     /// changed triple touches, in either version. It rebuilds with the reason when
     /// `rdfs:subClassOf` changes alter the subclasses of a class the shapes use, when a merge or
-    /// another branch changes which blank nodes of the constraints the data shares, or when the
-    /// search for those pairs takes more than half the work of a full validation of this version
-    /// (at least 4,096 units). Validating the pairs is no reason to stop, however many they are:
-    /// a full validation does that as well.
+    /// another branch changes which blank nodes of the constraints the data shares, when a query can
+    /// fail on the data (it may read an edge that is no triple, or make a triple term that is nested
+    /// too deep), or when the search for those pairs takes more than half the work of a full
+    /// validation of this version (at least 4,096 units). Validating the pairs is no reason to stop,
+    /// however many they are: a full validation does that as well.
     ///
     /// A validator of a reasoner's entailments moves its reasoner with [`Reasoner::at`] and
     /// follows it as [`Validator::at_reasoner`] says.
@@ -1053,7 +1065,7 @@ impl Validator {
     fn follow(&self, target: Source) -> Result<Validator> {
         let inner = &self.inner;
         inner.source.check_same(&target)?;
-        let (me, to) = (inner.source.snapshot(), target.snapshot());
+        let (me, to) = (inner.source.snapshot(), &target.snapshot().clone());
         if me.same_version(to) {
             return Ok(match target {
                 Source::Asserted(..) => self.clone(),
@@ -1070,18 +1082,42 @@ impl Validator {
             from: me.version_id().to_string(),
             to: to.version_id().to_string(),
         })?;
+        let edges = changed_edges(&path);
+        let hazards = inner.shapes.inner.compiled.hazards.as_ref().map(|queries| {
+            let graphs = target.graphs();
+            let before = *inner.hazards.get_or_init(|| queries.count(me, graphs));
+            queries.follow(before, [me, to], &edges, graphs)
+        });
+        let next = self.follow_path(target, &path, &edges, hazards)?;
+        if let Some(hazards) = hazards {
+            next.inner.hazards.get_or_init(|| hazards);
+        }
+        Ok(next)
+    }
+
+    /// [`Validator::follow`] along `path`, which changes `edges`, to a version with so many `hazards` if
+    /// there are queries.
+    fn follow_path(
+        &self,
+        target: Source,
+        path: &[&VersionMeta],
+        edges: &BTreeSet<(Handle, Handle)>,
+        hazards: Option<u64>,
+    ) -> Result<Validator> {
+        let inner = &self.inner;
+        let (me, to) = (inner.source.snapshot(), target.snapshot());
         let c = &inner.shapes.inner.compiled;
         let ix = &inner.shapes.inner.index;
         let mut stats = ShaclStats::new(UpdateMode::Incremental);
         stats.version_steps = path.len() as u64;
         let changes = match (&inner.source, &target) {
             (Source::Entailed(a), Source::Entailed(b)) => changed_entailments(a, b)?,
-            _ => changed_triples(me, to, &path, target.graphs()),
+            _ => changed_triples(me, to, edges, target.graphs()),
         };
         stats.changed_triples = changes.len() as u64;
         if inner.policy == UpdatePolicy::Conservative {
             let reason = match &target {
-                Source::Asserted(_, graphs) => first_removal(c, me, to, &path, graphs),
+                Source::Asserted(_, graphs) => first_removal(c, me, to, path, graphs),
                 Source::Entailed(_) => {
                     let gone = changes
                         .iter()
@@ -1095,7 +1131,7 @@ impl Validator {
             }
         }
         let shared = &inner.store.shared;
-        let still = |o: &Origin| o.holds_after(shared, me, &path);
+        let still = |o: &Origin| o.holds_after(shared, me, path);
         let compared = &inner.shapes.inner.compared;
         if !compared.is_empty()
             && !inner.shapes.inner.origin.as_ref().is_none_or(still)
@@ -1103,6 +1139,9 @@ impl Validator {
         {
             let reason = "the data has other blank nodes of the shapes graph than before".into();
             return self.rebuild(target, stats, reason);
+        }
+        if let (Some(queries), Some(n @ 1..)) = (&c.hazards, hazards) {
+            return self.rebuild(target, stats, queries.reason(n));
         }
         // Entailed types are closed under `rdfs:subClassOf`: a node is an instance of the classes
         // that it has as types, and of no others.

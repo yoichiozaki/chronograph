@@ -230,18 +230,23 @@ assert checked.mode == "incremental" and checked.stats["affected_focus_nodes"] =
   shape), `?path` the path if it is an IRI, and `?message` the message. Otherwise the messages are those
   of the constraint or the validator, else those of the component, else those of the shape. In all of
   them `{?name}` and `{$name}` stand for the values of the solution and of the parameters. `?failure`
-  with the value true is no result but an error of the validation, `InvalidValueError`.
+  with the value true is no result but an error of the validation, `InvalidValueError`, also in a shape
+  that is only checked for another one (`sh:not`, `sh:or`, `sh:node`, ...). Such a check ends with the
+  first violation unless there are queries: then all of them run.
 - **Components.** If a component has one parameter, each value that a shape gives it is a constraint.
   With several parameters a shape has at most one value for each, and all together are one constraint.
   The declaration of a parameter is a property shape, whose constraints (`sh:nodeKind` above) hold for
   these values. `sh:nodeValidator` and `sh:propertyValidator` have `SELECT` queries for one kind of
   shape, and `sh:validator` has an `ASK` query for the kind without one. If there are several
-  validators for a kind, the first one by node ID counts; without any the constraint is ignored, as the
+  validators for a kind, the first one by node ID counts (blank nodes come in an order that depends on
+  what they say and not on their labels); without any the constraint is ignored, as the
   Recommendation says. A shape needs something that makes it one ([above](#shapes-graphs)); a parameter
   of a component does not.
 - **Results depend on the data alone.** `NOW`, `RAND`, `UUID`, `STRUUID` and `BNODE` are errors. Where
   the order of solutions decides about a result (`LIMIT`, `OFFSET`, `SAMPLE`, `GROUP_CONCAT`, sums of
   floating-point numbers), solutions that `ORDER BY` leaves tied are taken in the order of their terms.
+  There no two terms are equal: the same time as an `xsd:dateTime` and as an `xsd:dateTimeStamp` has the
+  first of its node IDs, for `MIN` and `MAX` too. (Other queries leave such solutions as they were found.)
 - **What is an error.** The Recommendation does not allow `MINUS`, `VALUES`, `SERVICE`, `AS` with a
   variable that has a value already, and subqueries that do not return all of these variables. Queries
   read the data graph, so `FROM` is not allowed either. `$PATH` can be the predicate of a triple pattern
@@ -360,7 +365,8 @@ Validators read the snapshot's persistent adjacency directly, so no version need
 own. Validating a snapshot that is not a directed multigraph raises `GraphKindError`, and a parallel
 edge that the shapes read and that is [no triple](rdf.md#the-mapping) raises `InvalidValueError`: one with
 the predicate of a path or of a target at a node that leads to a result, or any edge from a node with a
-closed shape. `at` fails on the versions on which a new validation fails.
+closed shape. (What a check for another shape does not read, because it has found a violation, is no
+error.) `at` fails on the versions on which a new validation fails.
 
 Results are `ValidationResult` named tuples whose terms are node IDs (an IRI, `_:label`, or a
 literal in canonical N-Triples, see [terms](rdf.md#terms-and-values)):
@@ -452,8 +458,13 @@ connected to `$this`, `$value` or another variable with a value, directly or thr
 other patterns that have to match with it, continues the automaton like the path of a shape:
 `$this ex:line/ex:price ?price` concerns the orders that lead to a changed price. That works through
 `OPTIONAL`, `UNION`, subqueries and `EXISTS`, and for a variable in the place of a predicate, which
-reads every triple of the node. A pattern without such a connection, such as `?limit ex:maximum ?max`
-beside `$this ex:total ?total`, can matter to every focus node, so a change of a triple that matches it
+reads every triple of the node. So does a path that may have length zero, such as `$this ex:partOf* ?x`:
+it leads from a node of the graph to itself, and any triple can make `$this` one. Next to a constant, only
+a sequence of such steps does, as in `$this ex:partOf*/ex:sameAs? ex:plant`: a constant matches itself
+wherever it is, but the steps meet in variables.
+
+A pattern without a connection to a variable with a value, such as `?limit ex:maximum ?max` beside
+`$this ex:total ?total`, can matter to every focus node, so a change of a triple that matches it
 (by its predicate and its constants) concerns all focus nodes of the shapes that lead to the query. A
 variable inside a triple term is no connection either: `?r rdf:reifies <<( $this ex:p ?o )>>` concerns
 all of them when a reifier changes. Connect patterns where you can. Nothing is assumed about the results
@@ -488,7 +499,16 @@ change can reach an unbounded number of focus nodes:
   have length zero.
   `"dynamic"` maintains insertions and removals alike;
 - a merge on the way, or a move to another branch, changes which blank nodes of the constants in the
-  shapes the data [shares](#the-data-graph).
+  shapes the data [shares](#the-data-graph);
+- a query can fail on the data graph. That is so if an edge that it may read, by its predicate, is [no
+  triple](rdf.md#the-mapping), or if the triple terms that its expressions make can exceed the limit of 64
+  levels because the data has a term that is nested nearly as deep. Whether the query comes to such an edge
+  depends on more than its solutions (a branch of a `UNION` is evaluated whether anything joins it or not,
+  and the order of patterns follows from the sizes of the data), so every version that has one is
+  validated from scratch, and `at` fails where a new validation does. For queries that say no predicate
+  (`$this ?p ?o`, a path that may be empty), any other edge in the data graph is one of these; in a named
+  graph it does no harm. The first update of a validator with queries looks at every edge of its version
+  once, and the later ones follow the changes.
 
 ```python
 c = shacl.validator(v1, shapes)                 # conservative

@@ -1,8 +1,5 @@
 //! The validation report as an RDF graph (`sh:ValidationReport`).
 
-use std::collections::HashMap;
-use std::sync::Arc;
-
 use super::ValidationResult;
 use super::path::Path;
 use super::sparql::MARK;
@@ -11,6 +8,7 @@ use crate::error::Result;
 use crate::rdf::blank::{Labels, add_labels};
 use crate::rdf::dataset::{labels_apart, relabel_id};
 use crate::rdf::{Dataset, Iri, Literal, Quad, RDF_FIRST, RDF_NIL, RDF_REST, RDF_TYPE, Term, xsd};
+use crate::sparql::store::with_labels;
 
 struct Writer {
     quads: Vec<Quad>,
@@ -85,15 +83,18 @@ fn labels(results: &[ValidationResult]) -> [Labels; 2] {
         if let Some(c) = &r.source_constraint {
             add_labels(c, &mut shapes);
         }
-        let mut both = Labels::new();
-        if let Some(v) = r.marked.as_ref().or(r.value.as_ref()) {
-            add_labels(v, &mut both);
-        }
-        for label in both {
-            match label.strip_prefix(MARK) {
-                Some(own) if r.marked.is_some() => shapes.insert(own.into()),
-                _ => data.insert(label),
-            };
+        match (&r.marked, &r.value) {
+            (Some(v), _) => {
+                with_labels(v, &mut |label| {
+                    match label.strip_prefix(MARK) {
+                        Some(own) => shapes.insert(own.into()),
+                        None => data.insert(label.into()),
+                    };
+                    None
+                });
+            }
+            (None, Some(v)) => add_labels(v, &mut data),
+            (None, None) => {}
         }
     }
     [data, shapes]
@@ -123,13 +124,10 @@ pub(crate) fn quads(
         Some(id) => term(&id),
         None => term(id),
     };
-    let marked: HashMap<Arc<str>, Arc<str>> = shapes
-        .iter()
-        .map(|label| {
-            let marked = format!("{MARK}{label}").into();
-            (marked, new.get(label).unwrap_or(label).clone())
-        })
-        .collect();
+    let mut unmarked = |label: &str| {
+        let own = label.strip_prefix(MARK)?;
+        Some(new.get(own).map_or(own, |label| label).to_string())
+    };
     let mut w = Writer {
         quads: Vec::new(),
         used,
@@ -153,7 +151,8 @@ pub(crate) fn quads(
             let t = w.path(path)?;
             w.add(&node, RESULT_PATH, t);
         }
-        let own = r.marked.as_ref().and_then(|v| relabel_id(v, &marked));
+        let marked = r.marked.as_ref();
+        let own = marked.and_then(|v| with_labels(v, &mut unmarked));
         if let Some(v) = own.as_deref().or(r.value.as_deref()) {
             w.add(&node, VALUE, term(v)?);
         }
@@ -181,6 +180,8 @@ pub(crate) fn dataset(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
     use crate::error::Error;
 

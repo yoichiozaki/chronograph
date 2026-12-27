@@ -105,9 +105,32 @@ pub(crate) fn triple_parts(id: &str) -> Option<[&str; 3]> {
     Some([s.get(node_id(s))?, p, o.get(node_id(o))?])
 }
 
+/// How many levels of triple terms the term with this node ID has (as [`Term::nesting`]).
+pub(crate) fn nesting(mut id: &str) -> usize {
+    let mut levels = 0;
+    while let Some([_, _, o]) = triple_parts(id) {
+        levels += 1;
+        id = o;
+    }
+    levels
+}
+
+/// The node ID of a term in which the blank nodes have the labels that `new` gives them; `None` if it
+/// gives none. Nothing asks whether the labels are valid ones.
+pub(crate) fn with_labels(id: &str, new: &mut dyn FnMut(&str) -> Option<String>) -> Option<String> {
+    if let Some(label) = id.strip_prefix("_:") {
+        return new(label).map(|label| format!("_:{label}"));
+    }
+    let [s, p, o] = triple_parts(id)?;
+    match (with_labels(s, new), with_labels(o, new)) {
+        (None, None) => None,
+        (a, b) => triple_id([a.as_deref().unwrap_or(s), p, b.as_deref().unwrap_or(o)]),
+    }
+}
+
 /// The term with a node ID that an evaluation has. Its blank nodes may be new ones, which an update
-/// labels in a way that no data can.
-fn term_of(id: &str) -> Result<Term> {
+/// labels in a way that no data can, or those of a shapes graph, which have such labels as well.
+pub(super) fn term_of(id: &str) -> Result<Term> {
     if let Some(label) = id.strip_prefix("_:") {
         return Ok(Term::blank_unchecked(label.into()));
     }

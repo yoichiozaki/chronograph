@@ -2513,15 +2513,31 @@ order.
       (quadratic in the literals), and rewriting literals to a canonical form when they are read (an
       explanation could not name the literal of the document). When two different literals become the
       same, the letter reports each datatype that one of them has through the other. We report the pair.
+      Which literals differ is also seen by axioms that use `owl:differentFrom` like any other property:
+      a chain through it ends in triples that are RDF, and they were missing (#545). So the pairs are
+      derived when an axiom gives this property to a rule that reads any property. Four kinds of axioms
+      do not need them, and may stand in any ontology (the one of OWL itself has the first two): a domain
+      and a range concern every literal, since each differs from some other, and for irreflexivity and
+      disjointness with `owl:sameAs` the values are compared. Rejected: deriving the pairs whenever the
+      graph mentions the property (a label would cost the square of the literals), and only those that a
+      chain meets (what it derives is quadratic all the same).
     - **Datatypes that `rdf::xsd` does not know** are left alone: no value, no type, no inconsistency.
       Rejected: taking their lexical forms as values, which would make `"0a"` and `"0A"` of
-      `xsd:hexBinary` different.
+      `xsd:hexBinary` different. The one exception is `rdf:PlainLiteral` (#608): its values are those of
+      the literals with and without a language tag, which the reasoner knows. For `chronograph.rdf`,
+      SPARQL and SHACL it is a datatype like any other that they do not know.
     - **Values of variables without a rewritten query.** SHACL-SPARQL defines pre-binding by inserting a
       table of values into each group, which means a new plan for every focus node. The engine already
       evaluates `EXISTS` with the values of the solution around it, and that gives the same answers with
       one plan for a version. The exception is a path of length zero from a term that is not in the
       graph; there the table is inserted. Random queries are evaluated in both ways. Rejected: joining the
       solutions for all nodes at once (the subqueries and aggregates of real shapes are per node).
+    - **A path asks for a node where two variables meet, also hidden ones (#551).** A term matches itself
+      along an empty path, and a variable only the nodes of the graph. A sequence is a join over variables
+      that nobody has written, so `$this :p?/:q? :a` asks whether `:a` is in the graph although a constant
+      is at its end, and `:a :p?/:q?/:r? :a` does so without any variable. Where a path asks, the table is
+      inserted for a value that the graph does not have, and every triple with this term is one that the
+      query reads, whatever its predicate. Looking at the two written ends had missed both.
     - **What a query may depend on is found by an analysis, not recorded.** Every triple pattern that is
       connected to a variable with a value becomes a path of the access automaton of decision 69, so the
       backward search finds the focus nodes for a changed triple. A pattern without a connection concerns
@@ -2529,11 +2545,31 @@ order.
       patterns reject can still take the place of an unbound one. Rejected: validating all focus nodes
       after any change that a query can read (a price would concern every order), and recording the reads
       of each evaluation (memory for everything read, as in decision 69).
+    - **An error of a query is an answer, but not one that the analysis can follow (#550).** It tells which
+      triples can matter for the solutions. A plan reads more: each branch of a `UNION` on its own, and what
+      comes first by the numbers of neighbors. So one edge that is no triple, or one term at the limit of
+      nesting, made new validations fail on versions that an update had accepted. Errors have no other
+      sources, and data on which a query can fail are rare: so their number is counted, it follows the
+      changes, and while it is not zero every version is validated from scratch, with the reason. The first
+      update pays for a pass over the edges of the old version. Rejected: following what plans read (each
+      choice of the planner would have to be repeated in the analysis), evaluating sub-plans without errors
+      and raising them only for solutions that join (`BIND` and filters would have to carry them), and the
+      pass when a validator is built (most are never moved).
     - **The answer depends on the solutions alone.** The order in which the engine finds solutions follows
       from sizes that also change with triples that no pattern matches. A `LIMIT` or a `SAMPLE` would then
       change without a reason that the analysis could see. So ties are broken by the terms, and
       aggregates that depend on the order get sorted solutions. `NOW`, `RAND`, `UUID`, `STRUUID` and
-      `BNODE` are errors for the same reason.
+      `BNODE` are errors for the same reason. The order of terms is that of `ORDER BY`, for which a time
+      as `xsd:dateTime` and as `xsd:dateTimeStamp` is one, also inside a triple term. The plan still
+      chose between these two (#560), so in the queries of shapes the node IDs decide in the end, for
+      `MIN` and `MAX` as well. Rejected: doing so in all queries, whose `ORDER BY` promises to be stable.
+    - **A failure is no violation (#556).** A check for `sh:not` or `sh:node` ended with the first result,
+      and which one that is followed from the labels of blank nodes. So the same shapes passed a node or
+      signalled the `?failure` of a query. Any query can fail, by its `?failure` or by an edge that is no
+      triple, and which shapes lead to one is known when they are compiled. Checks of these shapes run to
+      the end. The others still end with the first result, and constraints come in the order of the stable
+      labels of decision 64, so that labels decide about nothing, not even which edges are read. Rejected:
+      running every check to the end (the alternatives of `sh:or` and `sh:xone` fail most of the time).
     - **Mistakes are found when the shapes are compiled.** All that the Recommendation forbids in a query
       is an error then, with the name of the shape, used or not, and so is a parameter whose value its
       declaration does not allow. pyshacl looks for most of it with regular expressions, when a constraint
@@ -2919,10 +2955,12 @@ order.
       where shapes and data are graphs of one dataset). The price is that shapes from a snapshot keep its
       history.
     - **Queries see a stand-in.** SPARQL compares node IDs, so a parameter that the data does not share
-      enters a query under a label that no node of the data has. It begins with U+EFFFF, the last
-      character that a label can begin with, so that it is the last one in every order. Whether a label is
-      free is asked of the nodes alone. The labels inside triple terms are in an index that costs a pass
-      over the data, which an update must not pay for.
+      enters a query under a label that no data has. It begins with U+10FFFF, which no label of RDF
+      contains, and it is the last one in every order. So nobody has to ask whether a label is free.
+      Before that it began with U+EFFFF, the last character that a label can have, and only the nodes
+      were asked: a label inside a triple term of the data could be the same (#546), and the report of a
+      result with both nodes made them one. Rejected: asking for the labels inside triple terms as well.
+      They are in an index that costs a pass over the data, which an update must not pay for.
     - **Unions lose a triple with the last graph that has it (#480).** The conservative policy rebuilt when
       an edge went whose triple another selected graph still had. It follows the commits of a path and
       asks after each what the graphs have. Rejected: the net change alone (a triple that goes and comes

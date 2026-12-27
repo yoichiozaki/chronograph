@@ -122,6 +122,7 @@ SHACL_SHAPES = "crates/chronograph-core/src/shacl/shapes.rs"
 SHACL_DEPS = "crates/chronograph-core/src/shacl/deps.rs"
 SHACL_EVAL = "crates/chronograph-core/src/shacl/eval.rs"
 SHACL_QUERIES = "crates/chronograph-core/src/shacl/sparql.rs"
+SHACL_HAZARDS = "crates/chronograph-core/src/shacl/hazards.rs"
 SPARQL_PARSER = "crates/chronograph-core/src/sparql/parser.rs"
 SPARQL_ALGEBRA = "crates/chronograph-core/src/sparql/algebra.rs"
 SPARQL_EVAL = "crates/chronograph-core/src/sparql/eval.rs"
@@ -1570,8 +1571,8 @@ MUTATIONS = [
     Mutation(
         "the conservative SHACL policy maintains removals without reporting a rebuild",
         SHACL_API,
-        "first_removal(c, me, to, &path, graphs)",
-        "first_removal(c, me, to, &path, graphs).filter(|_| false)",
+        "first_removal(c, me, to, path, graphs)",
+        "first_removal(c, me, to, path, graphs).filter(|_| false)",
         "shacl_conservative_policy_rebuilds_after_a_removal",
     ),
     Mutation(
@@ -1593,9 +1594,25 @@ MUTATIONS = [
     Mutation(
         "sh:qualifiedValueShapesDisjoint counts values that conform to a sibling shape",
         SHACL_EVAL,
-        "siblings.iter().all(|s| !self.conforms(*s, v))",
-        "siblings.iter().all(|s| s == s || !self.conforms(*s, v))",
+        "counts &= !self.conforms(*s, v);",
+        "let _ = self.conforms(*s, v);",
         "shacl_qualified_disjoint_values_exclude_sibling_shapes",
+    ),
+    Mutation(
+        "a check of a nested shape ends before a query that signals a failure",
+        SHACL_EVAL,
+        "let stop = first && !shape.can_fail;",
+        "let stop = first;",
+        "a_nested_check_that_has_failed_goes_on_to_the_queries",
+        target="shacl",
+    ),
+    Mutation(
+        "the labels of blank nodes in the shapes graph decide which constraint comes first",
+        SHACL_SHAPES,
+        "        if !stable.is_empty() {",
+        "        if false && !stable.is_empty() {",
+        "the_names_of_blank_nodes_in_shapes_decide_about_nothing",
+        target="shacl",
     ),
     Mutation(
         "SHACL shapes that no target leads to are not checked",
@@ -1616,8 +1633,16 @@ MUTATIONS = [
     Mutation(
         "a query takes a parameter for the blank node of the data that has its label",
         SHACL_QUERIES,
-        "        if shared.has_term(id) {\n",
-        "        if shared.has_term(id) || self.labels.is_empty() {\n",
+        "(!shared.has(label)).then(",
+        "(false && !shared.has(label)).then(",
+        "a_blank_node_of_the_shapes_graph_is_one_of_the_data_only_if_they_share_it",
+        target="shacl",
+    ),
+    Mutation(
+        "a query names a blank node of the shapes graph as a triple term of the data can name another one",
+        SHACL_QUERIES,
+        "pub(crate) const MARK: char = char::MAX;",
+        "pub(crate) const MARK: char = '\\u{EFFFF}';",
         "a_blank_node_of_the_shapes_graph_is_one_of_the_data_only_if_they_share_it",
         target="shacl",
     ),
@@ -1680,9 +1705,33 @@ MUTATIONS = [
     Mutation(
         "a query's path of length zero does not read whether the node is in the graph",
         SPARQL_PREBOUND,
-        "                End::At(q, true) => self.reads.around(*q),\n",
-        "",
+        "(_, End::At(q, true)) => self.reads.around(*q),\n",
+        "(_, End::At(q, true)) => {\n                let _ = q;\n            }\n",
         "updates_validate_what_a_query_connects_to_a_change",
+        target="shacl",
+    ),
+    Mutation(
+        "a sequence of steps that may be empty matches a constant that the graph does not have",
+        SPARQL_PREBOUND,
+        "asks_for_node(p, start && i == 0, end && i + 1 == items.len())",
+        "asks_for_node(p, start, end)",
+        "sparql::prebound::tests::paths_with_steps_that_may_be_empty_ask_whether_their_ends_are_in_the_graph",
+        target="lib",
+    ),
+    Mutation(
+        "an update skips the focus nodes for which a query of a new validation would fail",
+        SHACL_API,
+        "Some(n @ 1..)) = (&c.hazards, hazards) {",
+        "Some(n @ u64::MAX..)) = (&c.hazards, hazards) {",
+        "updates_fail_where_a_query_of_a_new_validation_does",
+        target="shacl",
+    ),
+    Mutation(
+        "a triple term near the limit of nesting is no reason to evaluate the queries again",
+        SHACL_HAZARDS,
+        "|| self.levels < MAX_NESTING &&",
+        "|| false && self.levels < MAX_NESTING &&",
+        "updates_fail_where_a_query_of_a_new_validation_does",
         target="shacl",
     ),
     Mutation(
@@ -1698,6 +1747,14 @@ MUTATIONS = [
         SPARQL_PREBOUND,
         "                settle_order(q);\n",
         "                let _ = q;\n",
+        "updates_find_the_dependencies_that_do_not_follow_a_path",
+        target="shacl",
+    ),
+    Mutation(
+        "a query of a shape takes the first of two terms that are equal for ORDER BY as the engine finds them",
+        SPARQL_PREBOUND,
+        "            exact_order: true,\n",
+        "",
         "updates_find_the_dependencies_that_do_not_follow_a_path",
         target="shacl",
     ),
@@ -2053,6 +2110,14 @@ MUTATIONS = [
         '            "typed(D) :- datatype(D), t(_, P, rdf:type), P != owl:sameAs.",\n',
         "",
         "ontology::tests::triples_about_rdf_type_read_the_types_of_literals",
+        target="lib",
+    ),
+    Mutation(
+        "a property chain through owl:differentFrom does not read which literals differ",
+        ONTOLOGY_RULES,
+        '            "paired(owl:differentFrom) :- about(_, rdf:first, owl:differentFrom).",\n',
+        "",
+        "ontology::tests::axioms_about_different_from_read_the_pairs_of_literals",
         target="lib",
     ),
     Mutation(
