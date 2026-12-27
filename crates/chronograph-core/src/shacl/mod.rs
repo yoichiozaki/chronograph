@@ -855,7 +855,7 @@ fn first_removal(
                 return None;
             }
             let p = graphs.predicate_of(&ch.key)?;
-            (c.reads_predicate(p) && !held.has((ch.u, ch.v), p))
+            (c.reads_predicate(p) && !held.keep((ch.u, ch.v), p))
                 .then(|| (names.get(ch.u), p, names.get(ch.v)))
         });
         let (s, p, o) = removed.min()?;

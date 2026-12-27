@@ -356,7 +356,7 @@ fn record_loses(c: &EdgeAttrChange, before: &Value, used: Used, held: Option<&He
     };
     let triple = || {
         let predicate = used.predicate(&c.key);
-        predicate.is_some_and(|p| !held.is_some_and(|held| held.has((c.u, c.v), &p)))
+        predicate.is_some_and(|p| !held.is_some_and(|held| held.keep((c.u, c.v), &p)))
     };
     match c.after.as_ref().and_then(decode_record) {
         None => {

@@ -1,6 +1,7 @@
 //! Selections of the graphs of a dataset.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ops::Bound;
 use std::sync::Arc;
 
 use super::mapping::{graph_name, split_key};
@@ -120,6 +121,9 @@ pub(crate) struct Held<'a> {
     old: &'a Snapshot,
     /// The parallel edges that the commits have made or removed so far, and whether they are there.
     now: HashMap<(Handle, Handle), BTreeMap<Arc<str>, bool>>,
+    /// The triples of the edges that the last commit removed, as far as another edge has them: their
+    /// predicates by the ends.
+    kept: HashMap<(Handle, Handle), BTreeSet<Arc<str>>>,
 }
 
 impl<'a> Held<'a> {
@@ -128,42 +132,59 @@ impl<'a> Held<'a> {
             graphs,
             old,
             now: HashMap::new(),
+            kept: HashMap::new(),
         }
-    }
-
-    fn is_union(&self) -> bool {
-        self.graphs.iter().nth(1).is_some()
     }
 
     /// Follows a commit.
     pub(crate) fn follow(&mut self, meta: &VersionMeta) {
-        if !self.is_union() {
+        self.kept.clear();
+        let is_union = self.graphs.iter().nth(1).is_some();
+        if !is_union {
             return;
         }
+        let mut removed: HashMap<(Handle, Handle), BTreeSet<Arc<str>>> = HashMap::new();
         for c in meta.delta.edge_attrs() {
-            if self.graphs.predicate_of(&c.key).is_some() {
-                let edges = self.now.entry((c.u, c.v)).or_default();
-                edges.insert(c.key.clone(), c.after.is_some());
+            let Some(p) = self.graphs.predicate_of(&c.key) else {
+                continue;
+            };
+            let (ends, there) = ((c.u, c.v), c.after.is_some());
+            let edges = self.now.entry(ends).or_default();
+            edges.insert(c.key.clone(), there);
+            if !there {
+                removed.entry(ends).or_default().insert(p.into());
             }
         }
+        for (&ends, predicates) in &mut removed {
+            predicates.retain(|p| self.has(ends, p));
+        }
+        self.kept = removed;
     }
 
-    /// Whether the graphs have the triple of a parallel edge that the last commit removed, whose
-    /// predicate is `p`, all the same.
-    pub(crate) fn has(&self, ends: (Handle, Handle), p: &str) -> bool {
-        if !self.is_union() {
-            return false;
-        }
+    /// Whether one of the graphs has the triple with the predicate `p` between these nodes now.
+    fn has(&self, ends: (Handle, Handle), p: &str) -> bool {
+        // The keys of a predicate are it, alone or with a space and a graph, so they stand together.
+        let after = format!("{p}!");
+        let keys = (Bound::Included(p), Bound::Excluded(&*after));
         let of_p = |key: &str| self.graphs.predicate_of(key) == Some(p);
         let now = self.now.get(&ends);
-        if now.is_some_and(|now| now.iter().any(|(key, there)| *there && of_p(key))) {
+        let mut touched = now.into_iter().flat_map(|now| now.range::<str, _>(keys));
+        if touched.any(|(key, there)| *there && of_p(key)) {
             return true;
         }
         let state = self.old.state();
         let before = (state.contains(ends.0) && state.contains(ends.1))
             .then(|| state.edge_attr_map(ends))
             .flatten();
-        let untouched = |key: &str| now.is_none_or(|now| !now.contains_key(key));
-        before.is_some_and(|edges| edges.keys().any(|key| of_p(key) && untouched(key)))
+        let mut before = before
+            .into_iter()
+            .flat_map(|edges| edges.range::<str, _>(keys));
+        before.any(|(key, _)| of_p(key) && now.is_none_or(|now| !now.contains_key(key)))
+    }
+
+    /// Whether the graphs have the triple of a parallel edge that the last commit removed, whose
+    /// predicate is `p`, all the same.
+    pub(crate) fn keep(&self, ends: (Handle, Handle), p: &str) -> bool {
+        self.kept.get(&ends).is_some_and(|kept| kept.contains(p))
     }
 }
