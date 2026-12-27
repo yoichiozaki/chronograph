@@ -1974,3 +1974,39 @@ Short record of reversible decisions and their tradeoffs. Newest last.
       a single pattern, but not a join or a filter, where nobody knows how many inputs one answer takes);
       blocks of a fixed size (they read more than the answer needs, and an `EXISTS` runs once for each
       solution); keeping the best `n` for `ORDER BY ... LIMIT n` (everything is read all the same).
+111. **A ref is read, asked for its name, and read again (issues #537, #541).** Decision 85 made ref
+     names exact. But a reader asked how a file is spelled after it had read it, and took "no other
+     spelling found" for proof that the file system tells case apart. When somebody deleted the file
+     in between, `MAIN` held the commit of `main`, and the lock file of `foo` was a corrupted ref.
+     - **An answer counts only for the file that was read.** So the file is read again after the
+       question, and if it is not the same one, the look starts again. Readers need no lock for
+       that, which they could not take without the right to write. On POSIX, device and inode number
+       are proof, because the first file stays open and no other one gets its number. The standard
+       library tells no such number on Windows; there the content and the time of the file decide,
+       and writers set that time from the precise clock, since the file system's own stands still
+       for milliseconds. For files of earlier versions one gap is left: two changes of the spelling
+       within one look and one tick of that clock, with the same commit at both ends.
+     - **Only what the file system affirms is proof.** Windows and macOS tell the real name of a
+       file. They are asked with the other spelling, because Linux only repeats the question, and
+       what they say counts below `refs` only: behind a link it is the name of another directory.
+       "Not found" is proof only on POSIX, where the file was there all the time. In all other cases
+       the directories are read.
+     - **`refs` looks at refs in groups**, and reads their directories once for each group. Asking
+       for every ref alone made it quadratic where nobody tells real names: 4 seconds instead of 0.3
+       for 2,000 refs behind a link. The groups are small on POSIX, where their files are open
+       meanwhile.
+     - **Writers that create two spellings of a name give way to each other.** Where file names tell
+       case apart, `main` and `MAIN` have different locks, and two writers that started together
+       created both. Now each one creates its lock first and then looks, for locks before refs. So
+       at least one of them sees the other, and starts again after a pause of random length.
+       Rejected: one lock file for all spellings (for a ref `MAIN`, an earlier version would hold
+       another lock than this one, and a move could be lost), and one for all creations (a writer
+       that crashed would stop them all).
+     - **One commit ID is not a list of them.** For Python and its type checkers a `str` is an
+       iterable of `str`, so `gc(keep_commits=commit_id)` is an error only because `gc` says so. An
+       empty text used to keep nothing. `Graph.add_nodes("abc")` still adds three nodes, as in
+       NetworkX, because there the characters are IDs.
+     - Rejected for reading: finding out once whether the file system ignores case (directories of
+       one file system can differ, and links lead to others); opening ref files on Windows so that
+       nobody can delete them meanwhile (many readers would hold up a writer); taking the lock of
+       the ref; and writing the name into the file (a format that earlier versions cannot read).
