@@ -355,7 +355,8 @@ and Operators 3.1 (`fn:matches`, `fn:replace`), which SPARQL's `REGEX` and `REPL
 
 - branches, groups, non-capturing groups `(?:...)`, the quantifiers `? * + {n} {n,} {n,m}` (at
   most 1,000 repetitions) and their reluctant forms (`*?`), `.`, and the anchors `^` and `$`;
-- character classes with ranges, negation and subtraction (`[a-z-[aeiou]]`), the escapes of XML
+- character classes with ranges, negation and subtraction (`[a-z-[aeiou]]`), where a hyphen that is
+  part of neither is a character (`[a-]`, `[a-k-z]`) and `[^]` is an error, the escapes of XML
   Schema (`\d`, `\w`, `\s`, `\i`, `\c` and their complements), and the Unicode 18.0 general
   categories (`\p{Lu}`) and blocks (`\p{IsBasicLatin}`), generated from the Unicode Character
   Database by `scripts/gen_unicode_tables.py`;

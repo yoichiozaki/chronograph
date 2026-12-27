@@ -193,6 +193,147 @@ fn xml_schema_classes() {
     assert!(matches("a]", "^a[\\]]$", ""));
 }
 
+/// What character class expressions mean, from the grammar of XML Schema 1.1 Part 2 (appendix G.4.1) and
+/// the rules in its text.
+mod classes {
+    pub(super) const TOKENS: [&str; 8] = ["a", "c", "-", "^", "[", "]", "\\d", "\\-"];
+    /// Characters to look for, `b` and `B` between others.
+    pub(super) const CHARS: [char; 9] = ['a', 'b', 'c', 'B', '-', '^', '[', ']', '7'];
+
+    type Members = [bool; CHARS.len()];
+
+    fn members(has: impl Fn(char) -> bool) -> Members {
+        CHARS.map(has)
+    }
+
+    fn joined(mut a: Members, b: Members, both: impl Fn(bool, bool) -> bool) -> Members {
+        a.iter_mut().zip(b).for_each(|(x, y)| *x = both(*x, y));
+        a
+    }
+
+    /// `singleChar`: an escaped character, or one other than `\`, `[` and `]`.
+    fn single(token: &str) -> Option<char> {
+        match token {
+            "[" | "]" | "\\d" => None,
+            _ => token.chars().last(),
+        }
+    }
+
+    /// `charClassExpr ::= '[' charGroup ']'`, in every way in which the tokens are one.
+    pub(super) fn expression(tokens: &[&str]) -> Vec<Members> {
+        let ["[", group @ .., "]"] = tokens else {
+            return Vec::new();
+        };
+        // "If the first character in a charGroup is '^', this is taken as indicating that the
+        // charGroup starts with a negCharGroup."
+        let negative = group.first() == Some(&"^");
+        let start = 1 + usize::from(negative);
+        // "A '-' character is recognized as a subtraction operator if it is immediately followed by a
+        // '['": a '[' is nowhere else.
+        let operator = group.windows(2).position(|pair| pair == ["-", "["]);
+        let (end, subtracted) = match operator {
+            None => (tokens.len() - 1, vec![members(|_| false)]),
+            Some(i) => (1 + i, expression(&group[i + 1..])),
+        };
+        let mut found = Vec::new();
+        for positive in parts(tokens, start, end) {
+            let base = positive.map(|x| x != negative);
+            found.extend(subtracted.iter().map(|s| joined(base, *s, |x, y| x && !y)));
+        }
+        found
+    }
+
+    /// `posCharGroup ::= ( charGroupPart )+` from one token to another.
+    fn parts(tokens: &[&str], start: usize, end: usize) -> Vec<Members> {
+        let mut found = Vec::new();
+        for (next, part) in part(tokens, start) {
+            if next == end {
+                found.push(part);
+            } else if next < end {
+                let others = parts(tokens, next, end).into_iter();
+                found.extend(others.map(|o| joined(part, o, |x, y| x || y)));
+            }
+        }
+        found
+    }
+
+    /// `charGroupPart ::= singleChar | charRange | charClassEsc`, each with where it ends.
+    fn part(tokens: &[&str], i: usize) -> Vec<(usize, Members)> {
+        if tokens[i] == "\\d" {
+            return vec![(i + 1, members(|c| c == '7'))];
+        }
+        let Some(c) = single(tokens[i]) else {
+            return Vec::new();
+        };
+        let mut found = vec![(i + 1, members(|x| x == c))];
+        if tokens.get(i + 1) == Some(&"-") {
+            // "If a charGroupPart starts with a singleChar and this is immediately followed by a hyphen,
+            // then the following rules apply."
+            let after = &tokens[i + 2..];
+            let itself = matches!(after, ["[", ..] | ["]", ..] | ["-", "[", ..]);
+            // "Otherwise, the hyphen must be immediately followed by some singleChar other than a hyphen."
+            if !itself {
+                found.clear();
+                if let Some(end) = after.first().filter(|t| **t != "-").and_then(|t| single(t)) {
+                    found.push((i + 3, members(|x| (c..=end).contains(&x))));
+                }
+            }
+        }
+        // "It is an error if either of the two singleChars in a charRange is a SingleCharNoEsc comprising
+        // an unescaped hyphen." And we take a range that ends before it starts for a mistake.
+        found.retain(|(next, _)| {
+            *next == i + 1
+                || (tokens[i] != "-" && single(tokens[i + 2]).is_some_and(|end| c <= end))
+        });
+        found
+    }
+}
+
+#[test]
+fn hyphens_and_carets_in_classes_follow_xml_schema() {
+    // The examples of the specification: `[a-k-z]` is no mistake, `[^]` and `[--z]` are.
+    assert!(matches("a-kz", "^[a-k-z]+$", "") && !matches("m", "[a-k-z]", ""));
+    assert!(matches("-", "^[--]$", "") && matches("^", "^[^a]$", "") && !matches("^", "[^^]", ""));
+    // Every class of up to five tokens.
+    let (mut valid, mut invalid) = (0, 0);
+    let mut lists: Vec<Vec<&str>> = vec![Vec::new()];
+    for _ in 0..5 {
+        let longer = |list: &Vec<&'static str>| {
+            let list = list.clone();
+            classes::TOKENS.map(move |t| [&list[..], &[t]].concat())
+        };
+        lists = lists.iter().flat_map(longer).collect();
+        for list in &lists {
+            let tokens = [&["["], &list[..], &["]"]].concat();
+            // Not a class and something behind it.
+            let mut open = 0;
+            let closed = tokens.iter().position(|t| {
+                open += i32::from(*t == "[") - i32::from(*t == "]");
+                open == 0
+            });
+            if closed.is_some_and(|i| i + 1 < tokens.len()) {
+                continue;
+            }
+            let class = tokens.concat();
+            let meanings = classes::expression(&tokens);
+            assert!(
+                meanings.len() < 2,
+                "the rules do not tell what {class} means"
+            );
+            match (Regex::new(&format!("^{class}$"), ""), meanings.first()) {
+                (Ok(regex), Some(members)) => {
+                    let got = classes::CHARS.map(|c| regex.is_match(c.encode_utf8(&mut [0; 4])));
+                    assert_eq!(got, *members, "{class}");
+                    valid += 1;
+                }
+                (Err(_), None) => invalid += 1,
+                (got, expected) => panic!("{class}: {got:?}, not {expected:?}"),
+            }
+        }
+    }
+    assert!(valid > 5_000 && invalid > 5_000, "{valid} {invalid}");
+}
+
 #[test]
 fn invalid_patterns_are_rejected_with_positions() {
     for (pattern, flags, needle) in [
@@ -209,7 +350,12 @@ fn invalid_patterns_are_rejected_with_positions() {
         ("(?=a)", "", "non-capturing"),
         ("[a", "", "unterminated"),
         ("[]", "", "empty character class"),
-        ("[a-c-e]", "", "'-' must be escaped"),
+        ("[^]", "", "empty character class"),
+        ("[--z]", "", "'-' must be escaped as the start of a range"),
+        ("[a--z]", "", "'-' must be escaped as the end of a range"),
+        ("[a--]", "", "'-' must be escaped as the end of a range"),
+        ("[a-\\d]", "", "must end with a single character"),
+        ("[-[a]]", "", "needs a group before it"),
         ("[z-a]", "", "out of order"),
         ("[a[b]]", "", "'[' must be escaped"),
         ("\\p{Foo}", "", "unknown character property"),
@@ -238,6 +384,9 @@ fn errors_name_a_character_of_the_pattern_as_written() {
         ("( a  ▸", "x", "unbalanced '('"),
         (" ▸[ a", "x", "unterminated character class"),
         (" [ é ▸z-a]", "x", "out of order"),
+        ("a [^▸]", "x", "empty character class"),
+        ("[a-c▸--z]", "", "as the start of a range"),
+        ("[a-▸-]", "", "as the end of a range"),
         ("a ▸{ 2 , 1 }", "x", "below its minimum"),
         ("a { ▸1001 }", "x", "at most 1000"),
         ("( a ) ▸\\ 1", "x", "back-references"),

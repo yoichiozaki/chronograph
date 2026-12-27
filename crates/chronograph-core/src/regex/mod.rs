@@ -15,8 +15,10 @@
 //! * quantifiers `?`, `*`, `+`, `{n}`, `{n,}`, `{n,m}` (at most 1,000 repetitions), each
 //!   reluctant with a trailing `?` (`*?`, `{2,5}?`);
 //! * `.` (any character but `\n` and `\r`), `^` and `$` anchors;
-//! * character classes `[a-z]`, `[^0-9]`, subtractions `[a-z-[aeiou]]`; a `-` is literal at the
-//!   start or the end of a class;
+//! * character classes `[a-z]`, `[^0-9]`, subtractions `[a-z-[aeiou]]`; a `-` that is neither part of
+//!   a range nor the operator of a subtraction is a character (`[-a]`, `[a-]`, `[a-k-z]`), and so is a
+//!   `^` that is not the first one, but a range cannot start or end with a `-` that is not escaped
+//!   (`[--z]`), and `[^]` is empty;
 //! * escapes `\n \r \t \\ \| \. \- \^ \$ \? \* \+ \( \) \{ \} \[ \]`, the multi-character
 //!   escapes `\s \S \i \I \c \C \d \D \w \W` of XML Schema (`\d` is `\p{Nd}`, `\w` everything
 //!   but punctuation, separators and other characters, `\i` and `\c` the XML 1.0 name start

@@ -1586,8 +1586,8 @@ MUTATIONS = [
     Mutation(
         "case-insensitive character ranges miss the case variants of their characters",
         REGEX_PARSE,
-        "                range.with_case_variants()",
-        "                range",
+        "            range.with_case_variants()",
+        "            range",
         "regex::tests::case_insensitivity_follows_case_variants",
         target="lib",
     ),

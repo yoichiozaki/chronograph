@@ -1976,7 +1976,7 @@ Short record of reversible decisions and their tradeoffs. Newest last.
       blocks of a fixed size (they read more than the answer needs, and an `EXISTS` runs once for each
       solution); keeping the best `n` for `ORDER BY ... LIMIT n` (everything is read all the same).
 103. **SPARQL: data that is not RDF, results and limits (0.5, #468, #476, #478, #479, #481, #482,
-    #484, #485, #533).** A second review found places where the engine did not keep its own rules.
+    #484, #485, #533, #536).** A second review found places where the engine did not keep its own rules.
     - **Whoever reads triples minds what fits, and nothing else (#476, #478).** A workspace can hold edges
       that are no triples. `SELECT ?s` failed at one, while `ASK`, `COUNT(*)` and `SELECT ?o` took it for a
       triple. Attributes that are no annotation made patterns fail that had nothing to do with them, also
@@ -2033,3 +2033,9 @@ Short record of reversible decisions and their tradeoffs. Newest last.
     - **A graph has no results format (#485).** `sparql_query` checked how `format` is spelt, but gave
       triples or a snapshot for `CONSTRUCT` and `DESCRIBE` before it looked at it. It asks the library for
       the document first, which refuses a graph, as it refuses the answer of an `ASK` for CSV.
+    - **Hyphens in character classes as XML Schema 1.1 has them (#536).** `[^]` was a class with a `^`. The
+      grammar allows that, but the text of appendix G.4.1 excludes it, so it is an error now. `[--]` stays
+      valid, against the report: a hyphen before the `]` is a character, and only a range that starts or
+      ends with a bare hyphen is excluded (`[--z]`). The same rules give a meaning to classes that we
+      refused, such as `[a-k-z]` (their own example), `[\d-a]` and `[a--[b]]`. The test derives every class
+      of up to five tokens from the grammar.
