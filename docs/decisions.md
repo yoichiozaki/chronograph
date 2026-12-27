@@ -2844,7 +2844,7 @@ order.
        list of 241 counts, and the guide's table is compared with what the example prints. Rejected: calling
        them two policies (the guide offers the example as the page's measurement).
 
-     The fourth review found that two of these rules did not hold everywhere.
+     The fourth review found that some of these rules did not hold everywhere.
 
      - **What an old table says does not depend on who looks (#645).** The example computed a table when
        somebody looked at the very moment at which it was due, and put it to use at a later look. After a
@@ -2866,6 +2866,13 @@ order.
        is whole (the next reader would have to ask again). The other way to lose the rest of a storm was to
        take out a satellite that it had reached before the click: nothing changes then, because nothing is
        left to lose.
+     - **The launch is a version, too (#676).** The page counted the changes that are kept, and called them
+       the versions that can be opened. The launch has the number 0 and can be opened like the others. So
+       the count was one too low until the launch was too old, and a page that waits for somebody to press
+       play offered 0 versions while it showed one. It counts the numbers that can be opened now. The
+       versions made so far have the launch among them as well, or more could be opened than there were.
+       Rejected: a note "besides the launch" (the count stands in three places, one of which has no room for
+       it).
 109. **Evidence says how it was made, and a check comes to its end (second review of 0.5: #486, #487,
      #499–#501, #505, #506, #513, #514, #519, #520, #525, #526, #530; third: #577, #581–#584, #595, #596,
      #602).** The checks that decision 89 had

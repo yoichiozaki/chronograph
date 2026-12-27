@@ -189,8 +189,8 @@ assert cg.sssp(storm.commit(), "Tokyo").distance_to("London") == 2_420 + 4 * 6_6
   others follow in its microsecond, the branch makes their changes next. It begins when that version was
   made, not at the moment that the clock shows, so it is the same however one got there, and its own
   versions are numbered on from there. How many can be opened, and which numbers, is said of the line on
-  display; a number that this line does not have, or has no longer, opens nothing, and the page says
-  which ones there are.
+  display, and the launch counts for as long as it is kept; a number that this line does not have, or has
+  no longer, opens nothing, and the page says which ones there are.
 - **Branches.** A what-if forks the version on display. Both lines then take the same events, except
   those of lost satellites, and `paths_changes` compares their tables: five times per second while the
   network runs, and for the very versions on display when it stands still. It is a comparison of the exact

@@ -539,6 +539,7 @@ function drawControls() {
 
 function drawNumbers() {
   const { stats, lines, mode, shown: line } = frame;
+  const versions = frame.kept === 1 ? "version" : "versions";
   app.dataset.shown = line;
   drawControls();
   if (playing && frame.live) {
@@ -547,11 +548,11 @@ function drawNumbers() {
     write($("rate-unit"), `versions per second, ${mode === "refresh" ? "with routes up to 15 seconds old" : "each with exact routes"}`);
   } else {
     write($("rate"), number.format(frame.kept));
-    write($("rate-unit"), `versions can be opened${line ? " on the branch" : ""}, by time or by number${frame.first ? ` from ${number.format(frame.first)} on` : ""}`);
+    write($("rate-unit"), `${versions} can be opened${line ? " on the branch" : ""}, by time or by number${frame.first ? ` from ${number.format(frame.first)} on` : ""}`);
   }
   // The same on the stage, where the panel is not beside it.
   write($("pulse"), $("rate").textContent);
-  write($("pulse-unit"), playing && frame.live ? "versions per second" : "versions to open");
+  write($("pulse-unit"), playing && frame.live ? "versions per second" : `${versions} to open`);
   write($("per-version"), stats.perVersion ? micro(stats.perVersion) : "–");
   write($("from-scratch"), stats.fromScratch ? micro(stats.fromScratch) : "–");
   write($("versions"), number.format(frame.versions));

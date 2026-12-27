@@ -359,7 +359,7 @@ await check("every version that is counted opens by its number, also when severa
   run(network, 1);
   const { main } = network;
   const early = events.filter((e) => e.time <= SECOND).length;
-  assert.deepEqual([main.first, main.last, network.kept, network.live], [0, early, early, true]);
+  assert.deepEqual([main.first, main.last, network.kept, network.live], [0, early, early + 1, true]);
   assert.ok(new Set(events.slice(0, early).map((e) => e.time)).size < early - 40, "moments alone do not tell them apart");
   for (let n = 0; n <= early; n++) {
     const snapshot = main.open(n);
@@ -594,10 +594,12 @@ await check("the count and the numbers are those of the line on display", () => 
   const network = start({ window: 2 * SECOND });
   const counts = () => {
     const { first, last } = network.line;
-    assert.equal(network.kept, last - Math.max(first, 1) + 1);
     assert.deepEqual([first - 1, first, last, last + 1].map((n) => network.open(n)), [false, true, true, false]);
+    assert.equal(network.kept, last - first + 1);
     return network.kept;
   };
+  // The launch is a version that can be opened, from the start and as long as it is kept.
+  assert.deepEqual([counts(), network.versions], [1, 1]);
   run(network, 1);
   const all = counts();
   assert.equal(all, network.versions);
@@ -605,7 +607,7 @@ await check("the count and the numbers are those of the line on display", () => 
   network.open(100);
   network.lose([{ after: 0, satellite: 0 }]);
   run(network, 0.01);
-  assert.equal(counts(), 100 + network.branch.versions);
+  assert.equal(counts(), 101 + network.branch.versions);
   assert.ok(network.kept < all / 10);
   network.show(0);
   assert.equal(counts(), all);
@@ -834,7 +836,7 @@ await check("any commands in any order leave a network that agrees with itself",
     assert.ok(frame.routes.every(({ latency, path, broken }) => (latency === null) === (path.length === 0) && (broken === null || latency === null)));
     const line = frame.lines[frame.shown];
     assert.ok(frame.first <= frame.version && frame.version <= frame.last && line.oldest <= frame.time && frame.time <= line.time);
-    assert.equal(frame.kept, frame.last - Math.max(frame.first, 1) + 1);
+    assert.equal(frame.kept, frame.last - frame.first + 1);
     assert.ok(frame.done > previous && frame.curves.every(({ times, values }) => times.length === values.length));
     previous = frame.done;
   }

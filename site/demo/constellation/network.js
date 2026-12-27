@@ -494,7 +494,8 @@ export class Network {
     this.flashes = [];
     /** Links that appear or disappear per second of network time on the main line. */
     this.activity = new Map();
-    this.versions = 0;
+    /** How many versions have been made on all lines, the launch included. */
+    this.versions = 1;
     this.stats = { perVersion: 0, fromScratch: 0, checks: 0, wrong: 0 };
     this.fresh = [];
     const edits = net.ids.map((id) => ({ op: "add_node", id }));
@@ -520,11 +521,11 @@ export class Network {
   get live() {
     return this.version === this.line.last;
   }
-  /** How many versions of the line on display can be opened, besides the launch: those with the numbers
-   * from its `first` to its `last`. */
+  /** How many versions of the line on display can be opened: those with the numbers from its `first` to its
+   * `last`. The launch is one of them, as version 0. */
   get kept() {
     const { first, last } = this.line;
-    return last - Math.max(first, 1) + 1;
+    return last - first + 1;
   }
 
   /** The city that the routes start from: new tables, and latencies recorded anew. */

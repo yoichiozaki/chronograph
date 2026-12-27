@@ -217,6 +217,8 @@ await browserChecks(
     await until(`document.querySelectorAll("#routes tr").length === 8`, "the first version");
     await t.sleep(800);
     check("with reduced motion it waits", (await evaluate(text("clock"))) === "0:00.0" && (await evaluate(text("notice"))) === "Press play to set it in motion.");
+    const counted = await evaluate(`["rate", "rate-unit", "pulse", "pulse-unit", "versions", "kept", "newest"].map((id) => document.getElementById(id).textContent).join("; ")`);
+    check("the launch is a version that can be opened", counted === "1; version can be opened, by time or by number; 1; version to open; 1; 1; 0" && (await evaluate(text("change"))) === "The launch", counted);
     await evaluate(click("#play"));
     await until(`${text("clock")} !== "0:00.0" && ${text("notice")} === ""`, "the start");
     check("and starts when asked", true);
@@ -275,13 +277,13 @@ await browserChecks(
       return evaluate(`(() => { const f = document.getElementById("version"); return { count: ${text("rate")}, unit: ${text("rate-unit")}, kept: ${text("kept")}, newest: ${text("newest")}, min: f.min, max: f.max }; })()`);
     };
     const [asItIs, onBranch] = [await numbers(0), await numbers(1)];
-    const fits = ({ count, kept, newest, min, max }) => min === "0" && count === Number(max).toLocaleString("en-US") && kept === count && newest === count;
+    const fits = ({ count, kept, newest, min, max }) => min === "0" && count === (Number(max) + 1).toLocaleString("en-US") && kept === count && newest === Number(max).toLocaleString("en-US");
     check("the count is that of the line on display", fits(asItIs) && fits(onBranch) && Number(onBranch.max) < Number(asItIs.max) && asItIs.unit === "versions can be opened, by time or by number" && onBranch.unit === "versions can be opened on the branch, by time or by number", JSON.stringify([asItIs, onBranch]));
     const before = await display();
     await evaluate(`(() => { const f = document.getElementById("version"); f.focus(); f.select(); })()`);
     await t.text(asItIs.max);
     await t.key("Enter");
-    const none = `There is no version ${asItIs.count} on the branch: 0 to ${onBranch.count} can be opened.`;
+    const none = `There is no version ${asItIs.newest} on the branch: 0 to ${onBranch.newest} can be opened.`;
     await until(`${text("change")} === ${JSON.stringify(none)}`, "the answer").catch(() => {});
     const refused = await display();
     check("a number that the line does not have opens nothing, and the page says so", refused.change === none && refused.said === none && refused.version === before.version && refused.clock === before.clock, JSON.stringify([before, refused]));
