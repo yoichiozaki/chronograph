@@ -7,9 +7,8 @@ use chronograph_core as core;
 use core::algorithms as alg;
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
 
-use super::advanced::mapping_pairs;
+use super::advanced::{items, mapping_pairs};
 use super::{Out, ToPy, group_refs, groups, ids, pair_refs, pairs, refs, snapshot_result};
 use crate::{IntoPyResult, PySnapshot, arg, check_id};
 
@@ -731,12 +730,8 @@ fn relabel_nodes(
             map.insert(id.to_string(), check_id(&new, "new label")?);
         }
     } else {
-        let items = match mapping.cast::<PyDict>() {
-            Ok(d) => d.items().into_any(),
-            Err(_) => mapping
-                .call_method0("items")
-                .map_err(|_| PyTypeError::new_err("mapping must be a mapping or a callable"))?,
-        };
+        let items = items(mapping)?
+            .ok_or_else(|| PyTypeError::new_err("mapping must be a mapping or a callable"))?;
         for item in items.try_iter()? {
             let item = item?;
             let old = check_id(&item.get_item(0)?, "old label")?;

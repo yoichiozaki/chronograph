@@ -9,7 +9,7 @@ use pyo3::types::{PyDict, PyString};
 
 use crate::ontology::PyReasoner;
 use crate::rdf::{GraphNames, graph_names, graphs_arg};
-use crate::{IntoPyResult, PySnapshot, buffer_bytes, parse_policy, to_py_err};
+use crate::{IntoPyResult, PySnapshot, buffer_bytes, cannot_pickle, parse_policy, to_py_err};
 
 mod exc {
     pyo3::import_exception!(chronograph._errors, RdfSyntaxError);
@@ -51,6 +51,10 @@ impl PyShapes {
             .iter()
             .map(|s| s.to_string())
             .collect()
+    }
+
+    fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<()> {
+        Err(cannot_pickle(slf))
     }
 }
 
@@ -268,6 +272,10 @@ impl PyValidator {
         Ok(PyValidator {
             inner: self.inner.with_policy(parse_policy(policy)?),
         })
+    }
+
+    fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<()> {
+        Err(cannot_pickle(slf))
     }
 }
 

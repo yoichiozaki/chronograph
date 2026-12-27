@@ -2186,3 +2186,32 @@ Short record of reversible decisions and their tradeoffs. Newest last.
       `to_rdflib`. Rejected: another name for it in rdflib, which nobody has given.
     - **A benchmark reports the sizes of its data**, not those that were asked for, and makes only what the
       chosen ways need, so that wheels without the others can be measured.
+106. **An argument means what Python says it means, and an object says at once what it cannot do
+     (#502–#504, #523, #524).** The one reader for numbers (decision 88) had rules of its own: it looked for
+     `__index__` in the object, where Python asks the type, and it took exceptions of the caller's methods
+     for its own. Native objects that no pickle can bring back were written with two of the six protocols.
+     - **Python decides which int an object stands for.** `operator.index` does, by the rules that every
+       other function follows. It also makes a plain int of an instance of a subclass, without a call of
+       the subclass. Weights, facts, coefficients and RDF literals start from there as well: they were
+       read through `<`, `>>`, `abs()` or `int()`, which a subclass can redefine, PyO3's conversion to 128
+       bits included. Rejected: PyO3's own lookup of special methods (private) and the C function
+       (`unsafe`).
+     - **An error belongs to whoever runs.** The class of an exception does not tell whether the number was
+       too large or the caller's method failed. So the reader finds out first whose method will convert
+       the object, and only the conversion of a plain int can mean "out of range". The price is a plain
+       `OverflowError` for `Fraction(10**400)`, whose `__float__` raises it. Rejected: a look at the
+       traceback (methods written in C, such as NumPy's, leave none) and a second call to see who fails
+       (it may have effects).
+     - **Two places where a subclass is asked.** A `float` parameter asks an int for a `__float__` of its
+       own, as the functions of `math` do. A `datetime` is asked for its `isoformat()`, where
+       `pandas.Timestamp` has its nanoseconds.
+     - **`dumps` is the last chance to complain.** Whatever cannot be loaded again raises its `TypeError`
+       there, with every protocol. Each native class has the method, so that the source shows it.
+       Rejected: adding it to all classes when the module is imported, where nobody would look for it.
+     - **Records copy, but do not pickle.** `DatalogChanges`, `CommitInfo` and `GcReport` never change, so a
+       copy is the object itself. Pickles would need a second way to make them, from parts that nothing
+       has checked, and the lists and dicts that they return pickle already.
+     - **The tests list what there is.** Every parameter of the API reference gets numbers of subclasses and
+       objects whose methods raise, and every class of the package is copied, and pickled with each
+       protocol. A class that no test knows is a failure. Three of the five defects had been within reach
+       of tests that stopped early: at one method of a subclass, at `__index__`, at one protocol.

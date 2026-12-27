@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import datetime
 import decimal
+import operator
 import os
 import pathlib
 import re
@@ -467,18 +468,20 @@ def blank(label: str) -> str:
 
 
 def _integer_text(value: int) -> str:
-    """The decimal digits of an ``int`` of any size (also of a subclass with its own ``str``)."""
-    if value.bit_length() <= 2048:
-        return int.__repr__(value)
+    """The decimal digits of an ``int`` of any size, or of the number that an instance of a subclass
+    stores, whatever methods the subclass has."""
+    number = operator.index(value)
+    if number.bit_length() <= 2048:
+        return str(number)
     # Halves of the digits, then halves of those, down to groups of 600 of them.
-    parts = [abs(int(value))]
+    parts = [abs(number)]
     bases = [10**600]
     while bases[-1] <= parts[0]:
         bases.append(bases[-1] ** 2)
     for base in reversed(bases):
         parts = [half for part in parts for half in divmod(part, base)]
-    digits = "".join(int.__repr__(part).rjust(600, "0") for part in parts).lstrip("0")
-    return "-" + digits if value < 0 else digits
+    digits = "".join(str(part).rjust(600, "0") for part in parts).lstrip("0")
+    return "-" + digits if number < 0 else digits
 
 
 def _integer(text: str) -> int:
@@ -520,6 +523,7 @@ def literal(
     elif isinstance(value, float):
         lexical, datatype = _rdf_double(value), XSD + "double"
     elif isinstance(value, decimal.Decimal):
+        value = decimal.Decimal(value)  # what an instance of a subclass stores
         if not value.is_finite():
             raise InvalidValueError(f"xsd:decimal has no value {value}")
         lexical, datatype = format(value, "f"), XSD + "decimal"

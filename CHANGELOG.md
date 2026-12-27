@@ -583,10 +583,20 @@ Versioned knowledge graphs, live queries and exact optimization
   object, as for the other immutable objects. `x in reasoner` is `False` for anything but a triple
   of node IDs, calling `Reasoner` or `Validator` directly and pickling them are `TypeError`s that
   name the public class, and `ontology.SKOS` is exported (#350).
+- **Python: pickles that nobody can read.** `pickle.dumps` of an index, a `CommitInfo`, a server or a
+  transaction succeeded with the protocols 0 and 1, and only loading the pickle failed. It is a
+  `TypeError` with every protocol now (#504). `copy.copy` and `copy.deepcopy` take a `CommitInfo`,
+  which is immutable and its own copy (#524).
 - **Python: numbers out of range.** Every numeric argument that its native type cannot hold is a
   `LimitExceededError` that names the argument, in the library, the generators, `datalog`, RDF,
   SPARQL, the ontology toolkit and `Repository.transaction` as in `commit`; most were a plain
   `OverflowError`. `True` and `False` are no numbers: `TypeError` (#384).
+- **Python: an instance of a subclass of `int`** is the number it stores. Weights and the values of an
+  A* heuristic were read through methods that a subclass can override. `max_iterations` of `pagerank`
+  and `label_propagation` takes NumPy's integers, as the other parameters do (#502).
+- **Python: exceptions of your own mappings.** What `items()` of a mapping of node labels or weights
+  raises comes through, where the functions of the algorithm library said that the argument is no
+  mapping. A `center` with another number of items than two is a `TypeError`, as documented (#523).
 - **Python: results and alignments.** `Correspondence.triple` turned an unknown relation such as
   `"=="` into an inverted subclass axiom; it is an `InvalidValueError` now, like an unknown kind or
   vocabulary and a confidence that is no finite number. `column()`, `value()` and `score()` of

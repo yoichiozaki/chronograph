@@ -314,6 +314,16 @@ fn type_name(obj: &Bound<'_, PyAny>) -> String {
         .unwrap_or_else(|_| "?".into())
 }
 
+/// What `__reduce__` raises for an object that nothing can make again from its pickle. Every such class
+/// needs the method: without it, pickle protocols 0 and 1 write the name of the class and nothing else,
+/// and only loading fails.
+fn cannot_pickle<T>(obj: &Bound<'_, T>) -> PyErr {
+    match obj.as_any().get_type().fully_qualified_name() {
+        Ok(name) => PyTypeError::new_err(format!("cannot pickle '{name}' object")),
+        Err(e) => e,
+    }
+}
+
 fn check_weight(obj: &Bound<'_, PyAny>) -> PyResult<u64> {
     if obj.is_instance_of::<PyBool>() || !obj.is_instance_of::<PyInt>() {
         return Err(PyTypeError::new_err(format!(
@@ -321,22 +331,23 @@ fn check_weight(obj: &Bound<'_, PyAny>) -> PyResult<u64> {
             type_name(obj)
         )));
     }
-    if obj.lt(0)? {
-        // The value itself only while it is small: formatting a huge int can fail (Python limits
-        // int-to-str conversions) and would not help.
-        let got = obj
-            .extract::<i64>()
-            .map_or_else(|_| "an int below -2**63".to_owned(), |w| w.to_string());
-        return Err(exc::InvalidWeightError::new_err((format!(
-            "weight must be nonnegative, got {got}"
-        ),)));
+    let int = arg::index(obj)?;
+    if let Ok(weight) = int.extract::<u64>() {
+        return Ok(weight);
     }
-    if obj.gt(u64::MAX)? {
+    if !int.lt(0)? {
         return Err(exc::LimitExceededError::new_err((
             "weight must be at most 2**64 - 1",
         )));
     }
-    obj.extract::<u64>()
+    // The value itself only while it is small: formatting a huge int can fail (Python limits
+    // int-to-str conversions) and would not help.
+    let got = int
+        .extract::<i64>()
+        .map_or_else(|_| "an int below -2**63".to_owned(), |w| w.to_string());
+    Err(exc::InvalidWeightError::new_err((format!(
+        "weight must be nonnegative, got {got}"
+    ),)))
 }
 
 fn check_id(obj: &Bound<'_, PyAny>, what: &str) -> PyResult<String> {
@@ -1128,6 +1139,10 @@ impl PyGraph {
         Ok(self.lock(py)?.has_node(&id))
     }
 
+    fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<()> {
+        Err(cannot_pickle(slf))
+    }
+
     fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
         let g = self.lock(py)?;
         Ok(format!(
@@ -1850,6 +1865,10 @@ impl PyPaths {
         changes_to_dict(py, changes, |distance| distance)
     }
 
+    fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<()> {
+        Err(cannot_pickle(slf))
+    }
+
     fn __copy__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
         slf
     }
@@ -1989,6 +2008,10 @@ impl PyComponents {
         let (a, b) = (self.inner.clone(), other.inner.clone());
         let changes = py.detach(move || a.diff(&b)).py()?;
         changes_to_dict(py, changes, |name| name.to_string())
+    }
+
+    fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<()> {
+        Err(cannot_pickle(slf))
     }
 
     fn __copy__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
@@ -2875,6 +2898,10 @@ impl PyStrongComponents {
         changes_to_dict(py, changes, |name| name.to_string())
     }
 
+    fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<()> {
+        Err(cannot_pickle(slf))
+    }
+
     fn __copy__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
         slf
     }
@@ -3027,6 +3054,10 @@ impl PyTriangles {
         let (a, b) = (self.inner.clone(), other.inner.clone());
         let changes = py.detach(move || a.diff(&b)).py()?;
         changes_to_dict(py, changes, |count| count)
+    }
+
+    fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<()> {
+        Err(cannot_pickle(slf))
     }
 
     fn __copy__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
@@ -3183,6 +3214,10 @@ impl PyCoreNumbers {
         changes_to_dict(py, changes, |core| core)
     }
 
+    fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<()> {
+        Err(cannot_pickle(slf))
+    }
+
     fn __copy__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
         slf
     }
@@ -3337,6 +3372,10 @@ impl PyMaxFlow {
         let (a, b) = (self.inner.clone(), other.inner.clone());
         let changes = py.detach(move || a.diff(&b)).py()?;
         changes_to_dict(py, changes, |side| side)
+    }
+
+    fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<()> {
+        Err(cannot_pickle(slf))
     }
 
     fn __copy__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
