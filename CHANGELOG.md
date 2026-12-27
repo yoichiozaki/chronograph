@@ -720,7 +720,9 @@ Versioned knowledge graphs, live queries and exact optimization
   the events, not of the demand (#607). The greedy planner and the lazy one are compared by what each
   evaluated after the projects on their own, which only one of the two numbers had left out (#603), and
   the diagram of the portfolio counts the merges that the greedy planner tried, not those of the whole
-  run (#604). Samples with a single event in a stratum have no standard error, in the report (`null`) and
+  run (#604). A loss that comes exactly once in a return period is the loss of that period: rounding had
+  put its rate below the threshold, and one report gave 875 pallet-days for two years instead of 3,072
+  (#670). Samples with a single event in a stratum have no standard error, in the report (`null`) and
   on the page, where it was ±0 (#606). The *Engine* view gives the whole command that makes the report
   again, with every digit of the seed, which was rounded beyond 2^53 (#605); `--top-events` is a new option.
 - **Constellation.** Every version that the page counts as open can be opened. Several changes can fall

@@ -993,6 +993,62 @@ class StratifiedSampling(unittest.TestCase):
         typhoon = next(e for e in fx.hazards.sample(5, 1) if e.kind != "earthquake")
         self.assertEqual(sampling.magnitude_ratio(typhoon), 1.0)
 
+    def test_a_rate_that_is_a_threshold_by_definition_reaches_it(self) -> None:
+        # But for earthquakes, a stratum's annual rate is a fraction of decimals: the rate of its area, shared by the
+        # prefectures (floods by population) and by the places in each. Sums of these are compared with
+        # 1 / years here without rounding, on random samples in which they are often equal.
+        # The run that got it wrong: two of its events come 0.25 times a year each and lose 3,072 pallet-days or more.
+        quick = lab.Params(seed=5, density=0.03, events=1, plan_events=12, plan_floor=0, exact_limit=0, budget=0)
+        report = lab.run(dataclasses.replace(quick, replay_years=1, replay_per_kind=0))
+        self.assertEqual(report["annual"]["before"]["return_levels"]["2"], 3072)
+        table = sampling.strata()
+        areas: dict[tuple[str, str], list[str]] = {}
+        for s in table.values():
+            if s.kind != "earthquake":
+                areas.setdefault((s.kind, s.area), []).append(s.key)
+
+        def exact(key: str) -> Fraction:
+            s = table[key]
+            rate, keys = Fraction(str(sampling.RATES[s.kind, s.area])), areas[s.kind, s.area]
+            if s.kind == "typhoon":
+                return rate / len(keys)
+            pref = key.split("/")[1]
+            places = Counter(k.split("/")[1] for k in keys)
+            people = {p: Fraction(str(geography.BY_NAME[p].population)) if s.kind == "flood" else 1 for p in places}
+            return rate * people[pref] / sum(people.values()) / places[pref]
+
+        rng = random.Random(670)
+        fx, equal = small(), 0
+        wrong: list[tuple[Any, ...]] = []
+        for _ in range(400):
+            area = rng.choice(list(areas))
+            keys = sorted(rng.sample(areas[area], rng.randint(1, len(areas[area]))))
+            with no_realization():
+                sample = sampling.stratified(fx.hazards, table, dict.fromkeys(keys, rng.choice((1, 2, 3, 4, 5, 10))), 1)
+            values = [float(rng.choice((0, rng.randrange(1, 9), rng.randrange(1, 10**5)))) for _ in sample.events]
+            curve = sampling.exceedance(sample.annual_weights(), values)
+            rates = {
+                x: sum(
+                    exact(e.stratum) / sample.counts[e.stratum]
+                    for e, y in zip(sample.events, values, strict=True)
+                    if y >= x
+                )
+                for x in sorted({y for y in values if y > 0}, reverse=True)
+            }
+            for years in (*lab.RETURN_PERIODS, 3, 7, 30, 365):
+                level = next((x for x, r in rates.items() if r >= Fraction(1, years)), 0.0)
+                equal += Fraction(1, years) in rates.values()
+                if (found := sampling.return_level(curve, years)) != level:
+                    wrong.append((area, years, found, level))
+            if curve != [(x, float(f"{float(r):.12g}")) for x, r in rates.items()]:
+                wrong.append((area, 0, curve, rates))
+        self.assertEqual(sorted(wrong, key=lambda x: x[1], reverse=True)[:3], [])
+        self.assertGreater(equal, 50)
+        # The rounding is far finer than any difference that a rate can have.
+        for change, reached in ((0.0, True), (1e-9, True), (-1e-9, False)):
+            near = sampling.exceedance([0.25, 0.25 + change, 0.5], [3072.0, 3180.0, 875.0])
+            self.assertEqual(sampling.return_level(near, 2), 3072.0 if reached else 875.0)
+
     def test_allocation_and_rates_reject_bad_input(self) -> None:
         table = sampling.strata()
         with self.assertRaises(ValueError):

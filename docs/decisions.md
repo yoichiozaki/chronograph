@@ -1801,6 +1801,14 @@ order.
       out before they compared. That function belongs to the lab now, `comparable`, and the guide names it.
       Rejected: IDs of the report's own (the page shows those of the engine); a new count for each run (the
       number belongs to the process, which may hold other graphs).
+    - **A rate has the digits that it is right to (#670).** The weight of an event is a rounded product,
+      and a rate is a sum of weights. Two typhoons that each come once in four years came
+      0.49999999999999994 times a year, which is less than once in two years, so the two-year loss was the
+      next one in the list. Of 117 sums that are a threshold by definition, 54 missed it. Rates have 12
+      digits now, on both sides of the comparison: more than the model can tell apart, and fewer than the
+      rounding reaches. A test compares them with exact fractions. Rejected: fractions in the lab (the
+      weights of earthquakes are irrational, so a rounding would be left); a tolerance in the comparison
+      only (the report's curve would keep the 0.49999999999999994, and whoever reads it the mistake).
 92. **A call can be stopped anywhere, and nothing shows that it was (0.5, #411).** Ctrl+C had to wait for
     the end of a native call, and a server had no way to give one up. Hundreds of functions, most of which
     cannot fail, would have needed a parameter and an error path for it.

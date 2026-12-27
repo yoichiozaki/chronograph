@@ -250,25 +250,31 @@ def standard_error(sample: Sample, weights: Sequence[float], values: Sequence[fl
     return math.sqrt(variance)
 
 
+def _rate(x: float) -> float:
+    """A rate to 12 significant digits. The weights are rounded products, right to about 15: two
+    typhoons that come 0.25 times a year each add up to 0.49999999999999994, and are one in two
+    years all the same."""
+    return float(f"{x:.12g}")
+
+
 def exceedance(weights: Sequence[float], values: Sequence[float]) -> list[tuple[float, float]]:
     """The annual exceedance curve: ``(x, rate of events whose value exceeds or equals x)`` at
-    every distinct positive value, largest first."""
+    every distinct positive value, largest first. The rates have 12 significant digits, so that one
+    which is ``1 / years`` by definition is no smaller."""
     pairs = sorted(((y, w) for w, y in zip(weights, values, strict=True) if y > 0), reverse=True)
     out: list[tuple[float, float]] = []
-    running = 0.0
-    for i, (y, w) in enumerate(pairs):
-        running += w
+    for i, (y, _) in enumerate(pairs):
         if i + 1 == len(pairs) or pairs[i + 1][0] != y:
-            out.append((y, running))
+            out.append((y, _rate(math.fsum(w for _, w in pairs[: i + 1]))))
     return out
 
 
 def return_level(curve: list[tuple[float, float]], years: float) -> float:
     """The value exceeded on average once in ``years`` according to ``curve`` (largest first):
     the largest value whose exceedance rate reaches ``1 / years`` (0 if none)."""
-    target = 1 / years
+    target = _rate(1 / years)
     for value, rate in curve:
-        if rate >= target:
+        if _rate(rate) >= target:
             return value
     return 0.0
 
