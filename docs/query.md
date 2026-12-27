@@ -377,6 +377,19 @@ order.
   too); one that gives a property two different values (`{x: 1, x: 2}`); and one with a list `labels`
   that lacks a label of the pattern. For a part of a key that may be missing, write
   `coalesce(row.unit, '')`.
+- What a pattern of `MERGE` asks for must also stay as it is when the pattern is created. A
+  property may depend on the properties, labels, types and weights of other elements, also of a
+  node that the pattern names before it (`MERGE (a:A {k: 1})-[:OF {k: a.k}]->(:B)`), since creating
+  something leaves these alone. But it changes how nodes are connected:
+  `MERGE (a:A)-[:R {d: out_degree(a)}]->(:B)` would ask for 0, create the relationship, and ask for
+  1 the next time. So a property that uses `degree`, `in_degree`, `out_degree`, a pattern predicate
+  or an `EXISTS` subquery is an error before the statement runs, whatever the graph. Compute the
+  value before the clause if the statement does not change it, as in
+  `MATCH (h:Hub) WITH h, degree(h) AS d MERGE (:Report {hub: id(h), roads: d})`, or set it
+  afterwards: `MERGE (a:A)-[r:R]->(:B) ON CREATE SET r.d = out_degree(a)`. A `SET` may change what
+  the pattern asked for, `ON CREATE SET` too:
+  `MERGE (j:Job {state: 'new'}) ON CREATE SET j.state = 'taken'` creates a job for every row and
+  every time, because it never finds a new one.
 - `SET` is atomic: every item is evaluated for every row on the graph before the clause, then
   all changes apply at once, so `SET a.x = b.x, b.x = a.x` swaps. Two different values for one
   property of one element are an error, the same value twice is not. Setting a property to

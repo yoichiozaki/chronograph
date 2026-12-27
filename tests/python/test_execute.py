@@ -71,6 +71,7 @@ class Writes(unittest.TestCase):
             ("CREATE (a:Temp) SET a.x = 1 / 0", cg.InvalidValueError),
             ("CREATE (a:Temp", cg.QuerySyntaxError),
             ("MERGE (n:Temp {x: null})", cg.InvalidValueError),
+            ("MERGE (a:Temp)-[r:R {d: outDegree(a)}]->(b:Temp) RETURN id(a), r.d", cg.InvalidValueError),
         ]
         for text, error in failing:
             with self.subTest(text=text), self.assertRaises(error):

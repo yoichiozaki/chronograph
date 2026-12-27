@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use super::analysis::mentioned;
+use super::analysis::{connections_in, mentioned};
 use super::eval::{Cx, Scope};
 use super::exec::{Layout, Names, Op, Plan, Planner, Program, Row, Segment};
 use super::matcher::{ClausePlan, Matcher, Step};
@@ -301,6 +301,27 @@ pub(crate) fn plan_write<'q>(
     }
 }
 
+/// Refuses a pattern of `MERGE` with a property that asks how nodes are connected. Creating a
+/// pattern changes nothing else that an expression reads, but this it can change, for the same row
+/// or one before it, and then the pattern does not match what it created.
+fn refuse_connections(pattern: &Pattern) -> Result<()> {
+    let ends = pattern.steps.iter().map(|(_, node)| &node.props);
+    let rels = pattern.steps.iter().map(|(rel, _)| &rel.props);
+    let props = std::iter::once(&pattern.start.props)
+        .chain(ends)
+        .chain(rels);
+    for (key, e) in props.flatten() {
+        if let Some(what) = connections_in(e) {
+            return Err(err(format!(
+                "MERGE: the property `{key}` of the pattern uses `{what}`, which creating the \
+                 pattern can change, so MERGE might not find what it created: compute the value \
+                 before, in a WITH, or set it with ON CREATE SET"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn plan_merge<'q>(
     planner: &mut Planner<'q, '_>,
     plan: &mut Plan<'q>,
@@ -332,6 +353,7 @@ fn plan_merge<'q>(
     // clause where it has no match; both bind the same slots.
     let bound = rows.width();
     let created = plan_create(planner, plan, seg, pattern, "MERGE", false)?;
+    refuse_connections(pattern)?;
     let rows = &plan.layouts[layout];
     let slot = |v: &Option<String>| v.as_ref().map(|v| rows.slots[v]);
     let mut steps = vec![Step::Start {

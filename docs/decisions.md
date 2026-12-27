@@ -2285,7 +2285,7 @@ order.
       per variable. Several solutions can be optimal, and the engine returns other ones of them than
       before.
 102. **`MERGE` creates only what it finds again, and the engine has no names of its own (0.5, #465,
-     #473, #474, #477).** A second review of the query language found a lookup that took a list with a
+     #473, #474, #477, #548).** A second review of the query language found a lookup that took a list with a
      node in it for a value without an order, a standing query that hid a column behind a name that it had
      made up, a `MERGE` that created the same node for every row, and a `DELETE` that refused a target
      for what the target leaves out.
@@ -2297,6 +2297,18 @@ order.
        too. Rejected: an equality for `MERGE` alone in which null is null (it would find what a `MATCH` with
        the same map does not), and creating such an element once per statement (the next one would create
        it again).
+     - **`MERGE` does not ask how nodes are connected.** All else that a property of the pattern can read,
+       the properties, labels, types and weights of other elements, stays as it is when something is
+       created, so the same row asks for the same again. A degree and the answer of a subquery do not:
+       `{d: out_degree(a)}` asks for 0, creates the relationship, and asks for 1 from then on. A statement
+       with such a property is refused when it is planned. Rejected: comparing the pattern with what each
+       row created. Whether a statement is valid would depend on the data, and the comparison would miss
+       what a later row or clause changes (of two nodes that each record the degree of the other, the
+       second changes what the first asked for). Rejected, too: refusing every reference to an element
+       that the pattern creates, as Neo4j does since Cypher 25. Its properties are harmless, and the degree
+       of a node that was there before changes as well. The rule also refuses a degree that the creation at
+       hand leaves alone, as in a pattern of one node: a `WITH` before the clause computes it. What
+       `ON CREATE SET` changes is not checked: there the statement asks for the change.
      - **A range over lists looks at every list.** A comparison of two lists is decided by their first items
        that differ, and is null where these have no order, while the index, like `ORDER BY`, puts all values
        in one. So the lists below another one are no run of the index. That they are lists is all that is

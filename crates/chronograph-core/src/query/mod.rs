@@ -89,7 +89,9 @@
 //!   matches of a row, `ON CREATE SET` to what the row created, each atomically. Where `MERGE`
 //!   would create what its pattern cannot match, it is an error: a property that is null or NaN or
 //!   holds one of them (they equal nothing, not even themselves), one with two different values, or a
-//!   list `labels` without a label of the pattern.
+//!   list `labels` without a label of the pattern. A property of the pattern that uses a degree
+//!   function, a pattern or `EXISTS` is an error whatever the graph, because creating the pattern
+//!   can change its value; compute it before the clause or set it with `ON CREATE SET`.
 //! * `SET` (`x.key = v`, `x = map`, `x += map`, `n:Label`) is atomic: every item is evaluated
 //!   for every row on the graph before the clause, then all changes apply at once, so
 //!   `SET a.x = b.x, b.x = a.x` swaps. Two different values for the same property are an error

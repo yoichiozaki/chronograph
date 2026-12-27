@@ -17,7 +17,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::ops::Range;
 
-use super::analysis::free_vars;
+use super::analysis::{DEGREES, free_vars};
 use super::eval::{Cx, Scope};
 use super::exec::{Row, Segment};
 use super::matcher::{Condition, Step, type_fits};
@@ -301,7 +301,7 @@ impl Planner<'_> {
             }
             Expr::Call { name, args, .. } => match (name.as_str(), &args[..]) {
                 ("id", [x]) => matches!(kind(x)?, "node" | "relationship").then_some(Sure::Any),
-                ("labels" | "degree" | "in_degree" | "out_degree", [x]) => {
+                (name, [x]) if name == "labels" || DEGREES.contains(&name) => {
                     (kind(x)? == "node").then_some(Sure::Any)
                 }
                 ("type" | "startnode" | "endnode", [x]) => {

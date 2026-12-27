@@ -51,6 +51,10 @@ pub(crate) const FUNCTIONS: [&str; 35] = [
     "trim",
 ];
 
+/// Those of [`FUNCTIONS`] that count the relationships of a node.
+pub(crate) const DEGREES: [&str; 5] =
+    ["degree", "out_degree", "outdegree", "in_degree", "indegree"];
+
 pub(crate) fn is_aggregate(name: &str) -> bool {
     AGGREGATES.contains(&name)
 }
@@ -135,6 +139,17 @@ pub(crate) fn no_aggregates(e: &Expr) -> Result<()> {
     match aggregate_in(e) {
         None => Ok(()),
         Some(name) => Err(misplaced_aggregate(name)),
+    }
+}
+
+/// The first thing in `e` that depends on how the nodes of the graph are connected, or on which
+/// there are: a degree function, or `EXISTS` for a subquery or pattern. All else that an expression
+/// can read is in the row or belongs to an element in it.
+pub(crate) fn connections_in(e: &Expr) -> Option<&str> {
+    match e {
+        Expr::Exists(_) => Some("EXISTS"),
+        Expr::Call { name, .. } if DEGREES.contains(&name.as_str()) => Some(name),
+        other => children(other).into_iter().find_map(connections_in),
     }
 }
 

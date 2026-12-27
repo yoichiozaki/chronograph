@@ -748,6 +748,11 @@ fn lookups_try_only_what_they_find() {
         ("MATCH (a:Common)-->(b {x: 7}) RETURN a", (1, 2)),
         ("MATCH (b {x: 7}) MATCH (a)-->(b) RETURN a", (1, 3)),
         ("MATCH (b {x: 7}), (a)-->(b) RETURN a", (1, 3)),
+        // A check before it that no node fails with an error leaves the lookup alone.
+        (
+            "MATCH (a) WHERE outDegree(a) = 1 AND a.x = 7 RETURN a",
+            (1, 1),
+        ),
         // The operand comes from the row.
         ("UNWIND [7, 8, 9] AS x MATCH (a {x: x}) RETURN a", (3, 3)),
         (
