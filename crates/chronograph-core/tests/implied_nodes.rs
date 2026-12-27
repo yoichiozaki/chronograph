@@ -170,7 +170,7 @@ fn root(directed: bool, multi: bool) -> Snapshot {
 }
 
 /// Applies what leads from `base` to `theirs` to `ours`, with everything that can.
-fn every_way(empty: &Snapshot, words: [&str; 3]) -> [(&'static str, Result<Snapshot>); 7] {
+fn every_way(empty: &Snapshot, words: [&str; 3]) -> [(&'static str, Result<Snapshot>); 8] {
     let [base, ours, theirs] = words;
     let start = commit(empty, base);
     let [a, b] = [ours, theirs].map(|words| commit(&start, words));
@@ -178,10 +178,14 @@ fn every_way(empty: &Snapshot, words: [&str; 3]) -> [(&'static str, Result<Snaps
     let undone = commit(&commit(empty, theirs), base);
     let implied = Nodes::Implied;
     let all = merge_changes_with(&a, &b, implied).unwrap();
-    let correction = change(&start, &a);
+    let [correction, incoming] = [&a, &b].map(|v| change(&start, v));
     [
         ("merge", merge_with(&a, &b, "", None, implied)),
-        ("apply_diff", apply(&a, &change(&start, &b))),
+        ("apply_diff", apply(&a, &incoming)),
+        (
+            "amend the last version",
+            amend_with(&a, a.version_id(), &incoming, "", implied),
+        ),
         ("merge_changes", apply(&a, &all)),
         ("rebase", rebase_with(&b, &a, implied)),
         (
