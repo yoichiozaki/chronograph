@@ -11,7 +11,9 @@ use super::frozen::Frozen;
 use super::portable::exp;
 use super::rng::Rng;
 use super::search::{INF, search};
-use super::{Path, not_connected, require_directed, require_undirected, to_ids};
+use super::{
+    Path, check_dense, not_connected, require_directed, require_undirected, square, to_ids,
+};
 use crate::cancel::Ticker;
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
@@ -465,6 +467,8 @@ pub fn traveling_salesman_problem(
     if k <= 1 {
         return Ok(to_ids(&g, chosen));
     }
+    // A distance and a predecessor for every source and node, and the matrix below.
+    check_dense(k, g.n(), 2 * size_of::<u128>() + size_of::<u32>())?;
     let trees: Vec<_> = chosen
         .iter()
         .map(|&s| search(&g, &[s], weighted, false, None, None))
@@ -518,8 +522,14 @@ pub fn traveling_salesman_problem(
 /// distinct nodes is joined, in both directions if directed; self-loops are ignored).
 fn complete_matrix(g: &Frozen, weighted: bool) -> Result<Dist> {
     let k = g.n();
-    let mut d = vec![0u128; k * k];
+    let loops = (0..k).filter(|&v| g.has_self_loop(v)).count();
+    let pairs = k as u64 * (k as u64 - 1) / if g.directed { 1 } else { 2 };
+    if (g.edges - loops) as u64 != pairs {
+        return Err(Error::InvalidArgument("the graph must be complete".into()));
+    }
+    let mut d = square(k, 0u128, 1)?;
     for u in 0..k {
+        g.tick_by(1 + k / 8);
         for v in 0..k {
             if u == v {
                 continue;
