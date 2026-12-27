@@ -10,7 +10,7 @@ use super::frozen::{Frozen, NONE, Rows};
 use super::{
     Edge, Nodes, require_directed, require_nodes, require_undirected, to_edge, to_groups, to_ids,
 };
-use crate::cancel::Ticker;
+use crate::cancel::{self, Ticker};
 use crate::error::Result;
 use crate::graph::Snapshot;
 
@@ -194,7 +194,7 @@ pub fn condensation(snapshot: &Snapshot) -> Result<Condensation> {
     let g = snapshot.frozen();
     require_directed(&g)?;
     let mut comps = tarjan(&g);
-    comps.sort_unstable();
+    cancel::sort(&mut comps);
     let label = labels(g.n(), &comps);
     let mut edges: Vec<(usize, usize)> = Vec::new();
     for u in 0..g.n() {
@@ -205,7 +205,7 @@ pub fn condensation(snapshot: &Snapshot) -> Result<Condensation> {
             }
         }
     }
-    edges.sort_unstable();
+    cancel::sort(&mut edges);
     edges.dedup();
     let members = comps.into_iter().map(|c| to_ids(&g, c)).collect();
     Ok((members, edges))
@@ -354,11 +354,11 @@ pub fn biconnected_component_edges(snapshot: &Snapshot) -> Result<Vec<Vec<Edge>>
                 .into_iter()
                 .map(|(u, v)| (u.min(v), u.max(v)))
                 .collect();
-            e.sort_unstable();
+            cancel::sort(&mut e);
             e
         })
         .collect();
-    comps.sort_unstable();
+    cancel::sort(&mut comps);
     Ok(comps
         .into_iter()
         .map(|c| c.into_iter().map(|(u, v)| to_edge(&g, u, v)).collect())

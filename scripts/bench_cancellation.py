@@ -34,13 +34,15 @@ ROOT = Path(__file__).resolve().parents[1]
 KINDS = ("undirected", "directed", "acyclic", "path", "tree", "bipartite", "grid", "dense", "tournament")
 
 QUADRATIC = frozenset(
-    """adjacency_spectrum algebraic_connectivity christofides chromatic_number chromatic_polynomial clique_number
-    communicability communicability_betweenness_centrality complement effective_graph_resistance estrada_index
-    fiedler_vector floyd_warshall greedy_tsp kamada_kawai_layout kemeny_constant laplacian_spectrum max_clique
-    max_weight_clique maximum_independent_set minimum_cycle_basis minimum_vertex_cover minimum_weight_full_matching
-    non_edges number_of_spanning_trees optimal_coloring resistance_distance simrank_similarity spectral_layout
-    spectral_ordering spring_layout stoer_wagner subgraph_centrality transitive_closure traveling_salesman_problem
-    treewidth_min_fill_in cartesian_product lexicographic_product power strong_product tensor_product""".split()  # noqa: SIM905
+    """adamic_adar_index adjacency_spectrum algebraic_connectivity christofides chromatic_number chromatic_polynomial
+    clique_number common_neighbor_centrality communicability communicability_betweenness_centrality complement
+    effective_graph_resistance estrada_index fiedler_vector floyd_warshall greedy_tsp jaccard_coefficient
+    kamada_kawai_layout kemeny_constant laplacian_spectrum max_clique max_weight_clique maximum_independent_set
+    minimum_cycle_basis minimum_vertex_cover minimum_weight_full_matching non_edges number_of_spanning_trees
+    optimal_coloring preferential_attachment resistance_distance resource_allocation_index simrank_similarity
+    spectral_layout spectral_ordering spring_layout stoer_wagner subgraph_centrality transitive_closure
+    traveling_salesman_problem treewidth_min_fill_in cartesian_product lexicographic_product power strong_product
+    tensor_product""".split()  # noqa: SIM905
 )
 """Functions whose memory grows with the square of the nodes, or faster: only for smaller graphs."""
 

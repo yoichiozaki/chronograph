@@ -15,7 +15,7 @@ use super::syntax::{BinOp, Clause, ClauseKind, Dir, Expr, NodePat, Pattern, Remo
 use super::value::{Slots, V, err, labels};
 use super::view::GraphView;
 use crate::attrs::{Attrs, Value, check_value};
-use crate::cancel::{Ticker, poll};
+use crate::cancel::{Large, Ticker, poll};
 use crate::error::{Error, Result};
 use crate::lookup::Kind;
 
@@ -1072,9 +1072,10 @@ fn apply(
     params: &BTreeMap<String, Value>,
     plan: &Plan<'_>,
     op: &WriteOp<'_>,
-    mut rows: Vec<Row>,
+    rows: Vec<Row>,
 ) -> Result<Vec<Row>> {
     let ticker = Ticker::new();
+    let mut rows = Large::new(rows);
     let at = Within {
         program,
         params,
@@ -1083,7 +1084,7 @@ fn apply(
     };
     match op {
         WriteOp::Create { patterns, .. } => {
-            for row in &mut rows {
+            for row in rows.iter_mut() {
                 for p in patterns {
                     ticker.tick();
                     create_row(store, at, p, row, false)?;
@@ -1096,7 +1097,10 @@ fn apply(
             on_create,
             on_match,
             ..
-        } => return merge_rows(store, at, matcher, pattern, on_create, on_match, rows),
+        } => {
+            let rows = rows.into_inner();
+            return merge_rows(store, at, matcher, pattern, on_create, on_match, rows);
+        }
         WriteOp::Set { items, .. } => set_rows(store, at, items, &rows)?,
         WriteOp::Remove { items, .. } => remove_from_rows(store, at, items, &rows)?,
         WriteOp::Delete {
@@ -1110,7 +1114,7 @@ fn apply(
             ..
         } => foreach_rows(store, at, list, (reads, *element, body), &mut rows)?,
     }
-    Ok(rows)
+    Ok(rows.into_inner())
 }
 
 /// `MERGE`, row by row, in order: each row sees what the rows before it created.
@@ -1126,8 +1130,9 @@ fn merge_rows(
     if store.multigraph() && !pattern.rels.is_empty() {
         return Err(Error::RequiresSimpleGraph);
     }
-    let mut out = Vec::with_capacity(rows.len());
-    for mut row in rows {
+    let mut out = Large::new(Vec::with_capacity(rows.len()));
+    let mut rows = Large::new(rows.into_iter());
+    for mut row in rows.by_ref() {
         let mut found: Vec<Row> = Vec::new();
         {
             let cx = at.cx(store);
@@ -1145,7 +1150,7 @@ fn merge_rows(
             out.extend(found);
         }
     }
-    Ok(out)
+    Ok(out.into_inner())
 }
 
 fn remove_from_rows(
@@ -1281,7 +1286,7 @@ pub(crate) fn run(
     program: &Program<'_>,
     params: &BTreeMap<String, Value>,
 ) -> Result<Vec<Vec<V>>> {
-    let mut results = Vec::new();
+    let mut results = Large::new(Vec::new());
     for part in &program.parts {
         let mut rows = vec![super::exec::unit_row(part)];
         let mut start = 0;
@@ -1300,7 +1305,7 @@ pub(crate) fn run(
             start = end + 1;
         }
     }
-    Ok(results)
+    Ok(results.into_inner())
 }
 
 /// Whether the clauses of `plan` (and of the `FOREACH` bodies in it) merge relationships, which

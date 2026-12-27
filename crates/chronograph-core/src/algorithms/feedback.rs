@@ -80,6 +80,7 @@ fn els_order(out: &[Vec<(usize, i128)>], k: usize) -> Vec<usize> {
     let ticker = Ticker::new();
     let mut inc: Vec<Vec<(usize, i128)>> = vec![Vec::new(); k];
     for (i, list) in out.iter().enumerate() {
+        ticker.tick_by(1 + list.len() / 4);
         for &(j, x) in list {
             inc[j].push((i, x));
         }
@@ -89,6 +90,7 @@ fn els_order(out: &[Vec<(usize, i128)>], k: usize) -> Vec<usize> {
     let mut indeg: Vec<usize> = inc.iter().map(Vec::len).collect();
     let mut delta: Vec<i128> = (0..k)
         .map(|i| {
+            ticker.tick();
             out[i].iter().map(|&(_, x)| x).sum::<i128>()
                 - inc[i].iter().map(|&(_, x)| x).sum::<i128>()
         })

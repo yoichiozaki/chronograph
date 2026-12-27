@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use super::frozen::{Frozen, NONE};
 use super::{Edge, Path, new_snapshot, require_directed, to_ids};
-use crate::cancel::Ticker;
+use crate::cancel::{Large, Ticker};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 
@@ -128,7 +128,7 @@ pub fn all_topological_sorts(
     // The unplaced nodes whose predecessors are all placed.
     let mut ready: BTreeSet<usize> = (0..n).filter(|&v| indeg[v] == 0).collect();
     let mut order: Vec<usize> = Vec::with_capacity(n);
-    let mut out = Vec::new();
+    let mut out = Large::new(Vec::new());
     // The smallest node to try next after `order`.
     let mut from = 0;
     while out.len() < limit {
@@ -160,7 +160,7 @@ pub fn all_topological_sorts(
             break;
         }
     }
-    Ok(out)
+    Ok(out.into_inner())
 }
 
 fn longest(g: &Frozen, order: &[usize], weighted: bool) -> (u128, Vec<usize>) {

@@ -199,6 +199,7 @@ fn edmonds(n: usize, root: usize, arcs: &[(usize, usize, i128)]) -> Option<Vec<u
         ticker.tick_by(1 + (cur_arcs.len() + size) / 32);
         let mut sel = vec![usize::MAX; size];
         for (i, &(u, v, c, _)) in cur_arcs.iter().enumerate() {
+            ticker.tick();
             if u == v || v == root {
                 continue;
             }

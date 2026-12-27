@@ -113,6 +113,7 @@ pub fn harmonic_function(
         .iter()
         .enumerate()
         .map(|(v, row)| {
+            g.tick();
             if class[v].is_some() {
                 return Vec::new();
             }
@@ -124,6 +125,7 @@ pub fn harmonic_function(
     let base: Vec<Vec<f64>> = class
         .iter()
         .map(|c| {
+            g.tick_by(1 + k / 64);
             let mut row = vec![0.0; k];
             if let Some(c) = c {
                 row[*c] = 1.0;
@@ -162,6 +164,7 @@ pub fn local_and_global_consistency(
         .iter()
         .enumerate()
         .map(|(v, row)| {
+            g.tick();
             row.iter()
                 .map(|&(u, x)| (u, alpha * scale[v] * x * scale[u]))
                 .collect()
@@ -170,6 +173,7 @@ pub fn local_and_global_consistency(
     let base: Vec<Vec<f64>> = class
         .iter()
         .map(|c| {
+            g.tick_by(1 + k / 64);
             let mut row = vec![0.0; k];
             if let Some(c) = c {
                 row[*c] = 1.0 - alpha;

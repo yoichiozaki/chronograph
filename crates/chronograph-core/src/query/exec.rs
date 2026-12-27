@@ -27,7 +27,7 @@ use super::update::WriteOp;
 use super::value::{Key, Slots, V, err, truth};
 use super::view::{GraphView, StateView};
 use crate::attrs::{Attrs, Value};
-use crate::cancel::{self, Ticker};
+use crate::cancel::{self, Large, Ticker};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 use crate::lookup::Kind;
@@ -987,7 +987,7 @@ struct Stream<'s, 'a, 'q, G> {
     /// Per operator from `start`, for projections: rows still to skip, and rows taken so far.
     pages: Vec<(usize, usize)>,
     /// Rows that reached `end`.
-    out: Vec<Row>,
+    out: Large<Vec<Row>>,
     /// The values of a streamed final `RETURN`.
     results: &'s mut Vec<Vec<V>>,
     /// Stop at the first row that reaches the end of the plan (for `EXISTS`).
@@ -1201,7 +1201,7 @@ pub(crate) fn run_reads<G: GraphView>(
             start,
             end,
             pages,
-            out: Vec::new(),
+            out: Large::new(Vec::new()),
             results,
             first_only,
             ticker: Ticker::new(),
@@ -1216,7 +1216,7 @@ pub(crate) fn run_reads<G: GraphView>(
         }
         let reached = stream.out;
         if end == plan.ops.len() {
-            return Ok((end, reached));
+            return Ok((end, reached.into_inner()));
         }
         match &plan.ops[end] {
             Op::Project(p) => {
@@ -1233,7 +1233,7 @@ pub(crate) fn run_reads<G: GraphView>(
                     }
                 }
             }
-            Op::Write(_) => return Ok((end, reached)),
+            Op::Write(_) => return Ok((end, reached.into_inner())),
             Op::Match(_) | Op::Unwind(_) => unreachable!("only blocking operators end a stream"),
         }
     }
@@ -1248,7 +1248,7 @@ fn finish_projection<G: GraphView>(
     cx: &Cx<'_, G>,
     plan: &Plan<'_>,
     p: &ProjectOp,
-    rows: Vec<Row>,
+    rows: Large<Vec<Row>>,
 ) -> Result<Vec<Vec<V>>> {
     let ticker = Ticker::new();
     let layout = &plan.layouts[p.layout];
@@ -1259,11 +1259,11 @@ fn finish_projection<G: GraphView>(
         rows: &rows,
         unbound: vec![None; layout.width()],
     };
-    let mut projected = if p.aggregating {
+    let mut projected = Large::new(if p.aggregating {
         projection.groups()?
     } else {
         projection.each()?
-    };
+    });
     if p.distinct {
         let mut seen = BTreeSet::new();
         projected.retain(|(values, _)| {
@@ -1272,10 +1272,11 @@ fn finish_projection<G: GraphView>(
         });
     }
     if !p.order.is_empty() {
-        projected = projection.sorted(projected)?;
+        projected = Large::new(projection.sorted(projected)?);
     }
     let (skip, limit) = p.page;
     let page = projected
+        .into_inner()
         .into_iter()
         .skip(skip)
         .take(limit.unwrap_or(usize::MAX));
@@ -1300,7 +1301,7 @@ impl<G: GraphView> Projection<'_, '_, G> {
     #[inline(never)]
     fn each(&self) -> Result<Projected> {
         let ticker = Ticker::new();
-        let mut out = Vec::with_capacity(self.rows.len());
+        let mut out = Large::new(Vec::with_capacity(self.rows.len()));
         for (r, row) in self.rows.iter().enumerate() {
             ticker.tick();
             let mut values = Vec::with_capacity(self.p.items.len());
@@ -1310,7 +1311,7 @@ impl<G: GraphView> Projection<'_, '_, G> {
             }
             out.push((values, vec![r]));
         }
-        Ok(out)
+        Ok(out.into_inner())
     }
 
     /// The items of every group: the rows with the same values of the items without aggregates,
@@ -1361,11 +1362,12 @@ impl<G: GraphView> Projection<'_, '_, G> {
     }
 
     #[inline(never)]
-    fn sorted(&self, projected: Projected) -> Result<Projected> {
+    fn sorted(&self, projected: Large<Projected>) -> Result<Projected> {
         let ticker = Ticker::new();
-        let mut keyed = Vec::with_capacity(projected.len());
+        let mut keyed = Large::new(Vec::with_capacity(projected.len()));
         let mut columns = HashMap::new();
-        for (values, sources) in projected {
+        let mut projected = Large::new(projected.into_inner().into_iter());
+        for (values, sources) in projected.by_ref() {
             ticker.tick();
             name_columns(&self.p.items, &values, &mut columns);
             let group: Vec<&Row> = sources.iter().map(|&r| &self.rows[r]).collect();
@@ -1390,7 +1392,8 @@ impl<G: GraphView> Projection<'_, '_, G> {
             }
             Ordering::Equal
         });
-        Ok(keyed.into_iter().map(|(_, row)| row).collect())
+        let keyed = keyed.into_inner().into_iter();
+        Ok(keyed.map(|(_, row)| row).collect())
     }
 
     /// The rows for which `filter` is true.
@@ -1489,16 +1492,16 @@ fn read(
         params,
         program: Some(program),
     };
-    let mut results = Vec::new();
+    let mut results = Large::new(Vec::new());
     for part in &program.parts {
         run_reads(&cx, part, 0, vec![unit_row(part)], &mut results, false)?;
     }
-    let rows = combine(program, results);
+    let rows = Large::new(combine(program, results.into_inner()));
     let row = |values: &Vec<V>| {
         ticker.tick();
         values.iter().map(|v| cx.to_value(v)).collect()
     };
-    Ok(rows.iter().map(row).collect())
+    Ok(cancel::collect(rows.iter().map(row)))
 }
 
 #[cfg(test)]

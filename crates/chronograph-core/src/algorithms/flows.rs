@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use super::frozen::Frozen;
 use super::{Edge, FlowEdge, Halves, require_nodes, require_undirected, to_edge, to_ids};
-use crate::cancel::Ticker;
+use crate::cancel::{self, Ticker};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 
@@ -208,7 +208,7 @@ pub fn maximum_flow(
             flows.push((g.id(v), g.id(u), reverse_initial - back));
         }
     }
-    flows.sort();
+    cancel::sort(&mut flows);
     Ok((value, flows))
 }
 
@@ -333,7 +333,7 @@ pub fn minimum_edge_cut(
         }
     };
     let mut edges: Vec<Edge> = cut.into_iter().map(|(u, v)| to_edge(&g, u, v)).collect();
-    edges.sort();
+    cancel::sort(&mut edges);
     Ok(edges)
 }
 

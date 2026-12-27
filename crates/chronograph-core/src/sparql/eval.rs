@@ -23,7 +23,7 @@ use super::ast::{AggFunc, DatasetClause};
 use super::expr::{Fail, Val, too_deep};
 use super::pipeline::Cursor;
 use super::store::{GraphSel, Store, Tid, UNBOUND};
-use crate::cancel;
+use crate::cancel::{self, Large};
 use crate::error::Error;
 use crate::rdf::{self, Iri, Literal, Term, Triple};
 
@@ -462,10 +462,11 @@ impl<'a> Eval<'a> {
 
     pub(super) fn group(
         &mut self,
-        mut rows: Vec<Row>,
+        rows: Vec<Row>,
         keys: &[Slot],
         aggs: &[(Slot, Agg)],
     ) -> Result<Vec<Row>> {
+        let mut rows = Large::new(rows);
         let mut groups: Vec<(Vec<Tid>, Vec<usize>)> = Vec::new();
         if keys.is_empty() {
             groups.push((Vec::new(), (0..rows.len()).collect()));
@@ -601,8 +602,8 @@ impl<'a> Eval<'a> {
     // ----- ordering -----
 
     pub(super) fn order(&mut self, rows: Vec<Row>, conds: &[(CExpr, bool)]) -> Result<Vec<Row>> {
-        let mut keyed: Vec<(Vec<Option<Tid>>, Row)> = Vec::with_capacity(rows.len());
-        for mut row in rows {
+        let mut keyed = Large::new(Vec::with_capacity(rows.len()));
+        for mut row in Large::new(rows.into_iter()).by_ref() {
             self.store.tick();
             let mut key = Vec::with_capacity(conds.len());
             for (e, _) in conds {
@@ -611,7 +612,7 @@ impl<'a> Eval<'a> {
             keyed.push((key, row));
         }
         let mut sort_keys: HashMap<Tid, super::expr::SortKey> = HashMap::new();
-        for (key, _) in &keyed {
+        for (key, _) in keyed.iter() {
             self.store.tick();
             for t in key.iter().flatten() {
                 if !sort_keys.contains_key(t) {
@@ -631,6 +632,6 @@ impl<'a> Eval<'a> {
             }
             Ordering::Equal
         });
-        Ok(keyed.into_iter().map(|(_, r)| r).collect())
+        Ok(keyed.into_inner().into_iter().map(|(_, r)| r).collect())
     }
 }

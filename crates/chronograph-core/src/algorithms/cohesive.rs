@@ -338,8 +338,10 @@ pub fn truss_numbers(snapshot: &Snapshot) -> Result<EdgeMap<usize>> {
 /// Edges of the k-truss: the maximal subgraph whose edges each lie in at least `k - 2`
 /// triangles of it (`k >= 2`), sorted. Undirected graphs without self-loops.
 pub fn k_truss(snapshot: &Snapshot, k: usize) -> Result<Vec<Edge>> {
+    let ticker = Ticker::new();
     Ok(truss_numbers(snapshot)?
         .into_iter()
+        .inspect(|_| ticker.tick())
         .filter(|&(_, t)| t >= k)
         .map(|(e, _)| e)
         .collect())

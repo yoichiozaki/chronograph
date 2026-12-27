@@ -1772,9 +1772,9 @@ MUTATIONS = [
     Mutation(
         "a statement that was stopped leaves its changes in the workspace",
         GRAPH,
-        "        let g = &mut *self.graph;\n        g.state = before.state;\n",
+        "        let g = &mut *self.graph;\n        // What the transaction has made",
         "        let g = &mut *self.graph;\n        if std::thread::panicking() {\n            return;\n"
-        "        }\n        g.state = before.state;\n",
+        "        }\n        // What the transaction has made",
         "cancel::tests::an_edit_or_a_statement_happens_as_a_whole_or_not_at_all",
         target="lib",
     ),

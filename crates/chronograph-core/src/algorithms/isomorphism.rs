@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use super::frozen::{Frozen, NONE};
 use super::{NodeMap, to_map};
-use crate::cancel;
+use crate::cancel::{self, Large};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 
@@ -618,14 +618,13 @@ fn degree_signature(g: &Frozen) -> Vec<(usize, usize, bool)> {
 }
 
 fn mappings(a: &Frozen, b: &Frozen, mode: Mode, weighted: bool, limit: usize) -> Vec<Vec<usize>> {
-    let mut out = Vec::new();
     if limit == 0 {
-        return out;
+        return Vec::new();
     }
     if mode == Mode::Isomorphism
         && (a.n() != b.n() || a.edges != b.edges || degree_signature(a) != degree_signature(b))
     {
-        return out;
+        return Vec::new();
     }
     let mut m = Matcher::new(a, b, mode, weighted);
     if mode == Mode::Isomorphism {
@@ -634,14 +633,15 @@ fn mappings(a: &Frozen, b: &Frozen, mode: Mode, weighted: bool, limit: usize) ->
         ca.sort_unstable();
         cb.sort_unstable();
         if ca != cb {
-            return out;
+            return Vec::new();
         }
     }
+    let mut out = Large::new(Vec::new());
     m.search(|map| {
         out.push(map.to_vec());
         out.len() < limit
     });
-    out
+    out.into_inner()
 }
 
 fn to_mapping(a: &Frozen, b: &Frozen, map: &[usize]) -> NodeMap<Arc<str>> {
@@ -679,16 +679,11 @@ pub fn all_isomorphisms(
 ) -> Result<Vec<NodeMap<Arc<str>>>> {
     let (ga, gb) = (a.frozen(), b.frozen());
     same_kind(&ga, &gb)?;
-    Ok(mappings(
-        &ga,
-        &gb,
-        Mode::Isomorphism,
-        weighted,
-        limit.unwrap_or(usize::MAX),
-    )
-    .iter()
-    .map(|m| to_mapping(&ga, &gb, m))
-    .collect())
+    let limit = limit.unwrap_or(usize::MAX);
+    let found = Large::new(mappings(&ga, &gb, Mode::Isomorphism, weighted, limit));
+    Ok(cancel::collect(
+        found.iter().map(|m| to_mapping(&ga, &gb, m)),
+    ))
 }
 
 /// Embeddings of `pattern` into `host` as `{pattern node: host node}`, at most `limit`:
@@ -708,12 +703,11 @@ pub fn subgraph_isomorphisms(
     } else {
         Mode::Monomorphism
     };
-    Ok(
-        mappings(&gp, &gh, mode, weighted, limit.unwrap_or(usize::MAX))
-            .iter()
-            .map(|m| to_mapping(&gp, &gh, m))
-            .collect(),
-    )
+    let limit = limit.unwrap_or(usize::MAX);
+    let found = Large::new(mappings(&gp, &gh, mode, weighted, limit));
+    Ok(cancel::collect(
+        found.iter().map(|m| to_mapping(&gp, &gh, m)),
+    ))
 }
 
 /// Whether `pattern` embeds into `host` (see [`subgraph_isomorphisms`]).

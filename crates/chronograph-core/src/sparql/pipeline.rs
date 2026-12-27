@@ -26,6 +26,7 @@ use super::algebra::{Atom, CExpr, Op, PTerm, Slot, Step, stateful};
 use super::eval::{Bound, Eval, Row};
 use super::paths::Walk;
 use super::store::{GraphSel, Index, Scan, Tid, UNBOUND};
+use crate::cancel::Large;
 
 /// The solutions of an operator, one after the other.
 pub(crate) struct Cursor<'q> {
@@ -38,7 +39,7 @@ enum State<'q> {
     /// Nobody has asked yet.
     New(&'q Op),
     /// The solutions are known.
-    Known(std::vec::IntoIter<Row>),
+    Known(Large<std::vec::IntoIter<Row>>),
     Table(&'q [Slot], std::slice::Iter<'q, Vec<Tid>>),
     Pattern(Box<Pattern<'q>>),
     Steps(Box<Steps<'q>>),
@@ -69,7 +70,7 @@ impl<'q> Cursor<'q> {
         let start = out.len();
         match &mut self.state {
             State::New(_) => unreachable!("it has another state now"),
-            State::Known(rows) => out.extend(rows.take(want)),
+            State::Known(rows) => out.extend(rows.by_ref().take(want)),
             State::Table(slots, rows) => table(slots, rows, want, out, ev),
             State::Pattern(pattern) => pattern.fill(want, out, ev)?,
             State::Steps(steps) => steps.fill(want, out, ev)?,
@@ -106,9 +107,9 @@ impl<'q> Cursor<'q> {
 
     /// The solutions that are left.
     pub(crate) fn rest(&mut self, ev: &mut Eval<'_>) -> Result<Vec<Row>> {
-        let mut out = Vec::new();
+        let mut out = Large::new(Vec::new());
         self.fill(usize::MAX, &mut out, ev)?;
-        Ok(out)
+        Ok(out.into_inner())
     }
 }
 
@@ -192,7 +193,7 @@ impl<'q> State<'q> {
     }
 
     fn known(rows: Vec<Row>) -> State<'q> {
-        State::Known(rows.into_iter())
+        State::Known(Large::new(rows.into_iter()))
     }
 }
 
@@ -443,13 +444,13 @@ fn step_by_step(first: &Op, steps: &[Step], ev: &mut Eval<'_>) -> Result<Vec<Row
             ev.eval(b)?;
         }
         let mut stage = Stage::new(step);
-        let mut out = Vec::new();
-        for row in rows {
+        let mut out = Large::new(Vec::new());
+        for row in Large::new(rows.into_iter()).by_ref() {
             ev.store.tick();
             stage.start(row, ev)?;
             stage.fill(usize::MAX, &mut out, ev)?;
         }
-        rows = out;
+        rows = out.into_inner();
     }
     Ok(rows)
 }
@@ -634,7 +635,7 @@ fn merge(a: &Row, b: &Row) -> Option<Row> {
 struct Kept<'q> {
     /// Where the solutions come from, until all are read.
     source: Option<Cursor<'q>>,
-    rows: Vec<Row>,
+    rows: Large<Vec<Row>>,
     /// The variables that the index is about: all of `rows` bind them, and so has every left
     /// solution that has looked something up.
     keys: Option<Vec<Slot>>,
@@ -652,7 +653,7 @@ impl<'q> Kept<'q> {
     fn new(op: &'q Op) -> Kept<'q> {
         Kept {
             source: Some(Cursor::new(op)),
-            rows: Vec::new(),
+            rows: Large::new(Vec::new()),
             keys: None,
             first: HashMap::new(),
             after: Vec::new(),
@@ -716,7 +717,7 @@ impl<'q> Kept<'q> {
 
     fn read_all(&mut self, ev: &mut Eval<'_>) -> Result<()> {
         if let Some(mut source) = self.source.take() {
-            self.rows = source.rest(ev)?;
+            self.rows = Large::new(source.rest(ev)?);
         }
         Ok(())
     }

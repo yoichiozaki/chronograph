@@ -2,8 +2,10 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Debug;
+use std::sync::mpsc::{Sender, channel};
+use std::thread::ThreadId;
 
-use super::run_until;
+use super::{Large, collect, poll, run_until};
 use crate::rdf::{self, Format, ParseOptions, RdfView};
 use crate::{
     Attrs, Components, ConnectivityOptions, CoreNumbers, Datalog, Dominators, Graph, GraphDiff,
@@ -26,6 +28,41 @@ fn at_every_poll(mut attempt: impl FnMut(usize) -> bool) -> usize {
 /// What a version holds and what it changed, without anything that differs between two lineages.
 fn content(s: &Snapshot) -> (Vec<u8>, GraphDiff) {
     (s.to_bytes(), diff(&s.parent().unwrap(), s).unwrap())
+}
+
+#[test]
+fn what_a_stopped_computation_has_collected_is_released_elsewhere() {
+    /// Says on which thread it is dropped.
+    struct Item(Sender<ThreadId>);
+    impl Drop for Item {
+        fn drop(&mut self) {
+            self.0.send(std::thread::current().id()).unwrap();
+        }
+    }
+    let here = std::thread::current().id();
+    let (dropped, threads) = channel();
+    let items = || {
+        let item = |_| {
+            poll();
+            Item(dropped.clone())
+        };
+        (0..10).map(item)
+    };
+    // Stopped at the sixth item, and at the end while something else holds the items.
+    assert!(run_until(5, || collect(items())).is_none());
+    assert!((0..5).all(|_| threads.recv().unwrap() != here));
+    let hold = || {
+        let mut held = Large::new(BTreeMap::new());
+        held.insert(1, items().collect::<Vec<_>>());
+        poll();
+    };
+    assert!(run_until(10, hold).is_none());
+    assert!((0..10).all(|_| threads.recv().unwrap() != here));
+    // One that ends releases everything itself.
+    assert_eq!(run_until(100, || collect(items()).len()), Some(10));
+    drop(Large::new(items().collect::<Vec<_>>()));
+    assert!(threads.try_iter().take(20).all(|thread| thread == here));
+    assert!(threads.try_recv().is_err());
 }
 
 struct Edit {

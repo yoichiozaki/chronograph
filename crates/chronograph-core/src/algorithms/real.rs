@@ -34,6 +34,7 @@ use super::{
     require_undirected, to_map,
 };
 use crate::attrs::Value;
+use crate::cancel::{self, Large};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 
@@ -725,14 +726,12 @@ pub fn all_pairs_dijkstra_path_length(
     let g = snapshot.frozen();
     let costs = Costs::of(snapshot, &g, weight)?;
     require_nonnegative(&g, &costs, weight)?;
-    (0..g.n())
-        .map(|s| {
-            Ok((
-                g.id(s),
-                dijkstra(&g, &costs, &[s], cutoff, None).lengths(&g)?,
-            ))
-        })
-        .collect()
+    let mut out = Large::new(NodeMap::new());
+    for s in 0..g.n() {
+        let tree = dijkstra(&g, &costs, &[s], cutoff, None);
+        out.insert(g.id(s), tree.lengths(&g)?);
+    }
+    Ok(out.into_inner())
 }
 
 /// A cheapest path `source → target` under costs that may be negative (Bellman–Ford), `None`
@@ -796,12 +795,12 @@ pub fn all_pairs_bellman_ford_path_length(
 ) -> Result<NodeMap<NodeMap<f64>>> {
     let g = snapshot.frozen();
     let costs = Costs::of(snapshot, &g, weight)?;
-    let mut out = NodeMap::new();
+    let mut out = Large::new(NodeMap::new());
     for s in 0..g.n() {
         let tree = bellman_ford(&g, &costs, &[s]).map_err(|cycle| negative_cycle(&g, cycle))?;
         out.insert(g.id(s), tree.lengths(&g)?);
     }
-    Ok(out)
+    Ok(out.into_inner())
 }
 
 /// Whether the graph has a cycle of negative total cost anywhere (Bellman–Ford from every
@@ -895,7 +894,7 @@ fn spanning(snapshot: &Snapshot, weight: &str, maximum: bool) -> Result<Vec<Real
             }
         }
     }
-    edges.sort_by(|a, b| {
+    cancel::sort_by(&mut edges, |a, b| {
         // By value, so 0.0 and -0.0 tie.
         let (x, y) = if maximum { (b.2, a.2) } else { (a.2, b.2) };
         x.partial_cmp(&y)
@@ -912,13 +911,14 @@ fn spanning(snapshot: &Snapshot, weight: &str, maximum: bool) -> Result<Vec<Real
     }
     let mut chosen = Vec::new();
     for (u, v, c) in edges {
+        g.tick();
         let (a, b) = (find(&mut parent, u), find(&mut parent, v));
         if a != b {
             parent[a.max(b)] = a.min(b);
             chosen.push((u, v, c.float));
         }
     }
-    chosen.sort_by_key(|&(u, v, _)| (u, v));
+    cancel::sort_by(&mut chosen, |a, b| (a.0, a.1).cmp(&(b.0, b.1)));
     Ok(chosen
         .into_iter()
         .map(|(u, v, c)| (g.id(u), g.id(v), c))

@@ -18,7 +18,7 @@ use crate::adjacency::BucketOp;
 pub(crate) use crate::adjacency::{Adj, Bucket, Neighbors, bucket_find};
 use crate::algorithms::frozen::{Frozen, Rows};
 use crate::attrs::{Attrs, Value, check_value, empty_attrs};
-use crate::cancel::{self, Aside, Ticker};
+use crate::cancel::{self, Aside, Large, Ticker};
 use crate::error::{AttrTarget, Error, Result};
 use crate::lookup::{self, Kind, Lookups};
 use crate::once::Once;
@@ -638,9 +638,12 @@ impl Drop for Transaction<'_> {
             return;
         };
         let g = &mut *self.graph;
-        g.state = before.state;
+        // What the transaction has made can be large, and is nobody else's.
+        drop(Large::new((
+            std::mem::replace(&mut g.state, before.state),
+            std::mem::replace(&mut g.pending, before.pending),
+        )));
         g.parent = before.parent;
-        g.pending = before.pending;
         g.dirty = before.dirty;
         g.storage = before.storage;
         g.unlocked = before.unlocked;
@@ -1132,7 +1135,9 @@ impl Graph {
         let owned: Vec<S> = ids.into_iter().collect();
         // Every ID is converted once, before the symbol table is locked (a conversion may read
         // snapshots of this lineage), and that one result is validated and interned.
-        let ids: Vec<&str> = owned.iter().map(AsRef::as_ref).collect();
+        let ticker = Ticker::new();
+        let ids = owned.iter().inspect(|_| ticker.tick()).map(AsRef::as_ref);
+        let ids: Vec<&str> = ids.collect();
         self.edit(|g| g.insert_nodes(&ids))
     }
 
@@ -1417,9 +1422,11 @@ impl Graph {
     {
         self.require_simple()?;
         let owned: Vec<(S, S, u64)> = edges.into_iter().collect();
+        let ticker = Ticker::new();
         // Endpoints are converted once, before the symbol table is locked.
         let edges: Vec<(&str, &str, u64)> = owned
             .iter()
+            .inspect(|_| ticker.tick())
             .map(|(u, v, w)| (u.as_ref(), v.as_ref(), *w))
             .collect();
         self.edit(|g| g.insert_named_edges(&edges))

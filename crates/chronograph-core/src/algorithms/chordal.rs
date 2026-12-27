@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use super::frozen::Frozen;
 use super::{NodeMap, Nodes, new_snapshot, require_undirected, to_groups, to_ids, to_map};
-use crate::cancel::{Ticker, poll_by};
+use crate::cancel::{Large, Ticker, poll_by};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 
@@ -221,10 +221,8 @@ fn decompose(
 ) -> TreeDecomposition {
     let ticker = Ticker::new();
     let n = g.n();
-    let mut graph: Vec<BTreeSet<usize>> = simple(g)
-        .into_iter()
-        .map(|l| l.into_iter().collect())
-        .collect();
+    let sets = simple(g).into_iter().map(|l| l.into_iter().collect());
+    let mut graph: Large<Vec<BTreeSet<usize>>> = Large::new(sets.collect());
     let mut alive = vec![true; n];
     let mut left = n;
     let mut stack: Vec<(usize, BTreeSet<usize>)> = Vec::new();

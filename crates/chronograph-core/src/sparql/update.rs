@@ -17,7 +17,7 @@ use super::change::{change, new_label};
 use super::eval::{Dataset, Eval, Random, Row, Settings};
 use super::store::{GraphSel, Store};
 use super::unbox;
-use crate::cancel;
+use crate::cancel::{self, Large};
 use crate::error::{Error, Result};
 use crate::graph::Graph;
 use crate::rdf::mapping::require_rdf_graph;
@@ -274,7 +274,7 @@ fn modify(
     };
     let Names { blanks, random } = names;
     let mut ev = Eval::new(store, slots, dataset, settings.clone(), random);
-    let rows = ev.solutions(&op).rest(&mut ev).map_err(unbox)?;
+    let rows = Large::new(ev.solutions(&op).rest(&mut ev).map_err(unbox)?);
     let deleted = instantiate(&mut ev, &rows, &del, with, blanks, false)?;
     let inserted = instantiate(&mut ev, &rows, &ins, with, blanks, true)?;
     Ok((deleted, inserted))
@@ -354,8 +354,8 @@ fn instantiate(
     fresh: &mut u64,
     blanks_allowed: bool,
 ) -> Result<Vec<Quad>> {
-    let mut out = Vec::new();
-    let mut seen: HashSet<Quad> = HashSet::new();
+    let mut out = Large::new(Vec::new());
+    let mut seen: Large<HashSet<Quad>> = Large::new(HashSet::new());
     for row in rows {
         ev.store.tick();
         let mut blanks: HashMap<Arc<str>, Term> = HashMap::new();
@@ -381,7 +381,7 @@ fn instantiate(
             }
         }
     }
-    Ok(out)
+    Ok(out.into_inner())
 }
 
 /// The quads of some graphs, with the triples that attributes stand for, as `rdf::serialize`

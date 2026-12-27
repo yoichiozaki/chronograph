@@ -268,6 +268,17 @@ impl Drop for Aside {
     }
 }
 
+/// Releases something large. If that is because the computation that made it has been stopped,
+/// another thread does it, because it can take nearly as long as the computation did, and whoever
+/// has stopped that is waiting.
+pub(super) fn release<T: Send + 'static>(large: T) {
+    if std::thread::panicking() {
+        let thread = std::thread::Builder::new().name("chronograph-release".into());
+        // (Without another thread it is released here.)
+        drop(thread.spawn(move || drop(large)));
+    }
+}
+
 /// The tokens of a thread, for the threads that help it.
 pub(crate) struct Inherited(Vec<CancelToken>);
 

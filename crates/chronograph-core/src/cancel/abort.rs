@@ -49,6 +49,10 @@ impl Aside {
     }
 }
 
+pub(super) fn release<T: Send + 'static>(large: T) {
+    drop(large);
+}
+
 pub(crate) struct Inherited;
 
 pub(crate) fn inherit() -> Inherited {

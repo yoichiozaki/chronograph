@@ -24,7 +24,7 @@ use super::generators::{edges_fit, nodes, nodes_product, nodes_sum, room};
 use super::search::{INF, search};
 use super::{new_snapshot, require_directed, require_undirected};
 use crate::attrs::Attrs;
-use crate::cancel::{Ticker, poll};
+use crate::cancel::{self, Large, Ticker, poll};
 use crate::error::{Error, Result};
 use crate::graph::{Graph, Snapshot};
 use crate::symbols::Handle;
@@ -348,7 +348,10 @@ pub fn disjoint_union(a: &Snapshot, b: &Snapshot) -> Result<Snapshot> {
     let mut edges: Vec<AttrEdge> = Vec::new();
     for (prefix, s, g) in [("0-", a, &ga), ("1-", b, &gb)] {
         let attrs = Attributes::of(s, g);
-        let name = |v: usize| -> Arc<str> { format!("{prefix}{}", g.ids[v]).into() };
+        let name = |v: usize| -> Arc<str> {
+            g.tick();
+            format!("{prefix}{}", g.ids[v]).into()
+        };
         nodes.extend((0..g.n()).map(|v| (name(v), attrs.node(v))));
         edges.extend(
             g.edge_list()
@@ -464,7 +467,10 @@ pub fn line_graph(snapshot: &Snapshot, separator: &str) -> Result<Snapshot> {
     let list = g.edge_list();
     let ids: Vec<Arc<str>> = list
         .iter()
-        .map(|&(u, v, _)| pair_id(&g.ids[u], &g.ids[v], separator))
+        .map(|&(u, v, _)| {
+            g.tick();
+            pair_id(&g.ids[u], &g.ids[v], separator)
+        })
         .collect();
     let mut at: HashMap<usize, Vec<usize>> = HashMap::new();
     for (i, &(u, v, _)) in list.iter().enumerate() {
@@ -474,13 +480,13 @@ pub fn line_graph(snapshot: &Snapshot, separator: &str) -> Result<Snapshot> {
             at.entry(v).or_default().push(i);
         }
     }
-    let mut set = BTreeSet::new();
+    let mut pairs = room(line_graph_edges(&g), "edge count")?;
     if g.directed {
         for (i, &(_, v, _)) in list.iter().enumerate() {
             if let Some(next) = at.get(&v) {
                 for &j in next {
                     g.tick();
-                    set.insert((i, j));
+                    pairs.push((i, j));
                 }
             }
         }
@@ -489,16 +495,19 @@ pub fn line_graph(snapshot: &Snapshot, separator: &str) -> Result<Snapshot> {
             for (x, &i) in list.iter().enumerate() {
                 for &j in &list[x + 1..] {
                     g.tick();
-                    set.insert((i.min(j), i.max(j)));
+                    pairs.push((i.min(j), i.max(j)));
                 }
             }
         }
     }
-    let edges: Edges = set
+    cancel::sort(&mut pairs);
+    pairs.dedup();
+    let edges = pairs
         .into_iter()
+        .inspect(|_| g.tick())
         .filter(|&(i, j)| i != j || g.directed)
-        .map(|(i, j)| (ids[i].clone(), ids[j].clone(), 1))
-        .collect();
+        .map(|(i, j)| (ids[i].clone(), ids[j].clone(), 1));
+    let edges = Large::new(cancel::collect(edges));
     new_snapshot(g.directed, &ids, &edges, "line graph")
 }
 
@@ -778,6 +787,7 @@ pub fn relabel_nodes(snapshot: &Snapshot, mapping: &HashMap<String, String>) -> 
     let names: Vec<Arc<str>> = g
         .ids
         .iter()
+        .inspect(|_| g.tick())
         .map(|id| match mapping.get(&**id) {
             Some(new) => Arc::from(new.as_str()),
             None => id.clone(),

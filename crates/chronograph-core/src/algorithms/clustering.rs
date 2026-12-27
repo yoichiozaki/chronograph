@@ -47,8 +47,10 @@ fn common(a: &[u32], b: &[u32]) -> usize {
 fn for_each_triangle(adj: &[Vec<u32>], mut f: impl FnMut(usize, usize, usize)) {
     let n = adj.len();
     let rank = |v: usize| (adj[v].len(), v);
+    let ticker = Ticker::new();
     let forward: Vec<Vec<u32>> = (0..n)
         .map(|v| {
+            ticker.tick_by(1 + adj[v].len() / 16);
             adj[v]
                 .iter()
                 .copied()
@@ -57,8 +59,8 @@ fn for_each_triangle(adj: &[Vec<u32>], mut f: impl FnMut(usize, usize, usize)) {
         })
         .collect();
     let mut mark = vec![false; n];
-    let ticker = Ticker::new();
     for a in 0..n {
+        ticker.tick();
         for &b in &forward[a] {
             mark[b as usize] = true;
         }

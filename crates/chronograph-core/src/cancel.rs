@@ -35,13 +35,14 @@
 //! stop between two files or in a wait, never in the middle of a file or of moving a ref.
 //!
 //! **How soon.** The loops of the library look at the token now and then, usually several times
-//! per millisecond. A step that cannot be divided, such as the allocation or release of much
-//! memory, comes on top.
+//! per millisecond. A step that cannot be divided, such as the allocation of much memory, comes on
+//! top. What a stopped computation has collected can take as long to release as it took to make, so
+//! a thread of its own does that.
 //!
 //! **Threads.** A token holds for the thread that calls `run` and for the threads that the library
 //! starts to help it, all of which have ended when `run` returns. (One that is connecting to a server
-//! ends with that attempt.) A thread that the closure itself starts needs a `run` of its own, with a
-//! clone of the token.
+//! ends with that attempt, and one that releases memory when it is done.) A thread that the closure
+//! itself starts needs a `run` of its own, with a clone of the token.
 //!
 //! **How it works.** Loops call [`poll`], which costs next to nothing. When the computation has to
 //! stop, `poll` unwinds the stack up to `run` like a panic, but without a message and without the
@@ -52,6 +53,7 @@
 
 use std::cmp::Ordering;
 use std::fmt;
+use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering as Memory};
 use std::time::{Duration, Instant};
@@ -81,6 +83,53 @@ pub(crate) fn sleep(time: Duration) {
         std::thread::sleep(left.min(PAUSE));
         check();
     }
+}
+
+/// Something that a computation fills and that can grow very large. If the computation is stopped,
+/// another thread releases it: this can take nearly as long as filling it, and somebody waits for
+/// the end of the call.
+#[derive(Debug)]
+pub(crate) struct Large<T: Send + 'static>(Option<T>);
+
+impl<T: Send + 'static> Large<T> {
+    const TAKEN: &'static str = "only `into_inner` takes it";
+
+    pub(crate) fn new(value: T) -> Large<T> {
+        Large(Some(value))
+    }
+
+    pub(crate) fn into_inner(mut self) -> T {
+        self.0.take().expect(Self::TAKEN)
+    }
+}
+
+impl<T: Send + 'static> Deref for Large<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        self.0.as_ref().expect(Self::TAKEN)
+    }
+}
+
+impl<T: Send + 'static> DerefMut for Large<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        self.0.as_mut().expect(Self::TAKEN)
+    }
+}
+
+impl<T: Send + 'static> Drop for Large<T> {
+    fn drop(&mut self) {
+        if let Some(value) = self.0.take() {
+            watch::release(value);
+        }
+    }
+}
+
+/// `items.collect()` as something [`Large`].
+pub(crate) fn collect<T: Send + 'static>(items: impl Iterator<Item = T>) -> Vec<T> {
+    let mut all = Large::new(Vec::new());
+    all.extend(items);
+    all.into_inner()
 }
 
 /// `items.sort_unstable()` with polls.

@@ -11,6 +11,7 @@ use super::rng::Rng;
 use super::{
     NodeMap, Nodes, Path, check_positive, check_probability, require_undirected, to_ids, to_map,
 };
+use crate::cancel::{self, Large};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 
@@ -208,7 +209,7 @@ fn starts(g: &Frozen, start: Option<&[&str]>) -> Result<Vec<usize>> {
 
 /// Room for `starts * walks_per_node` walks: `Overflow` if that count or its allocation is
 /// not possible, before any walk is drawn.
-fn walk_buffer(starts: usize, walks_per_node: usize) -> Result<Vec<Path>> {
+fn walk_buffer(starts: usize, walks_per_node: usize) -> Result<Large<Vec<Path>>> {
     let count = starts
         .checked_mul(walks_per_node)
         .ok_or(Error::Overflow("walk count"))?;
@@ -216,7 +217,7 @@ fn walk_buffer(starts: usize, walks_per_node: usize) -> Result<Vec<Path>> {
     walks
         .try_reserve_exact(count)
         .map_err(|_| Error::Overflow("walk count"))?;
-    Ok(walks)
+    Ok(Large::new(walks))
 }
 
 /// Random walks (DeepWalk): `walks_per_node` rounds, each starting one walk at every node of
@@ -236,7 +237,7 @@ pub fn random_walks(
     let sources = starts(&g, start)?;
     let mut walks = walk_buffer(sources.len(), walks_per_node)?;
     if sources.is_empty() {
-        return Ok(walks);
+        return Ok(walks.into_inner());
     }
     let sampler = Sampler::new(&g, weighted);
     let mut rng = Rng::new(seed);
@@ -256,7 +257,7 @@ pub fn random_walks(
             walks.push(to_ids(&g, walk));
         }
     }
-    Ok(walks)
+    Ok(walks.into_inner())
 }
 
 /// node2vec walks (Grover and Leskovec): like [`random_walks`], but after the first step a walk
@@ -280,7 +281,7 @@ pub fn node2vec_walks(
     let sources = starts(&g, start)?;
     let mut walks = walk_buffer(sources.len(), walks_per_node)?;
     if sources.is_empty() {
-        return Ok(walks);
+        return Ok(walks.into_inner());
     }
     let sampler = Sampler::new(&g, weighted);
     let mut rng = Rng::new(seed);
@@ -348,7 +349,7 @@ pub fn node2vec_walks(
             walks.push(to_ids(&g, walk));
         }
     }
-    Ok(walks)
+    Ok(walks.into_inner())
 }
 
 /// Degrees for the lazy walk of [`approximate_personalized_pagerank`]: weighted (or edge)
@@ -560,7 +561,9 @@ pub fn sweep_cut(
         score[g.index(node)?] = value;
     }
     let mut order: Vec<usize> = (0..g.n()).filter(|&v| score[v] > 0.0).collect();
-    order.sort_by(|&a, &b| score[b].total_cmp(&score[a]).then(a.cmp(&b)));
+    cancel::sort_by(&mut order, |&a, &b| {
+        score[b].total_cmp(&score[a]).then(a.cmp(&b))
+    });
     sweep(&g, &order, weighted)
         .map(|(phi, nodes)| (phi, to_ids(&g, nodes)))
         .ok_or_else(|| {
@@ -586,7 +589,9 @@ pub fn pagerank_nibble(
         .filter(|&v| p[v] > 0.0 && degree[v] > 0.0)
         .collect();
     let key = |v: usize| p[v] / degree[v];
-    order.sort_by(|&a, &b| key(b).total_cmp(&key(a)).then(a.cmp(&b)));
+    cancel::sort_by(&mut order, |&a, &b| {
+        key(b).total_cmp(&key(a)).then(a.cmp(&b))
+    });
     sweep(&g, &order, weighted)
         .map(|(phi, nodes)| (phi, to_ids(&g, nodes)))
         .ok_or_else(|| {

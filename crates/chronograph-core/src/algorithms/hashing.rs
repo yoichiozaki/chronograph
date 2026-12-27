@@ -134,6 +134,7 @@ fn initial(
             .ids
             .iter()
             .map(|id| {
+                g.tick();
                 map.get(&**id)
                     .cloned()
                     .ok_or_else(|| Error::InvalidArgument(format!("node {id:?} has no label")))
@@ -218,11 +219,13 @@ pub fn weisfeiler_lehman_graph_hash(
             g.tick();
             *counter.entry(l.as_str()).or_insert(0) += 1;
         }
-        counts.extend(counter.into_iter().map(|(l, c)| (l.to_string(), c)));
+        let counter = counter.into_iter().inspect(|_| g.tick());
+        counts.extend(counter.map(|(l, c)| (l.to_string(), c)));
     }
     // Python's repr of the tuple of (label, count) pairs.
     let items: Vec<String> = counts
         .iter()
+        .inspect(|_| g.tick())
         .map(|(l, c)| format!("('{l}', {c})"))
         .collect();
     let text = match items.len() {
@@ -260,6 +263,7 @@ pub fn weisfeiler_lehman_subgraph_hashes(
     for _ in 0..rounds {
         labels = step(&g, &labels, weighted, digest_size);
         for (v, l) in labels.iter().enumerate() {
+            g.tick();
             hashes[v].push(l.clone());
         }
     }

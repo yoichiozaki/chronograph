@@ -236,11 +236,6 @@ impl Rows {
         self.ids.binary_search_by(|x| (**x).cmp(id)).ok()
     }
 
-    /// Indexes of several IDs, in input order (`NodeNotFound` for the first missing one).
-    pub(crate) fn indexes<S: AsRef<str>>(&self, ids: &[S]) -> Result<Vec<usize>> {
-        ids.iter().map(|id| self.index(id.as_ref())).collect()
-    }
-
     #[inline]
     pub(crate) fn id(&self, v: usize) -> Arc<str> {
         self.ids[v].clone()
@@ -350,7 +345,8 @@ impl Rows {
     }
 }
 
-/// The methods of [`Rows`] that read lists, with a poll (more than one for a long list).
+/// The methods of [`Rows`] that computations and their results are made of, with a poll (more than
+/// one for a long list).
 impl Frozen {
     pub(crate) fn rows(&self) -> &Arc<Rows> {
         &self.rows
@@ -366,6 +362,33 @@ impl Frozen {
     #[inline(always)]
     pub(crate) fn tick_by(&self, steps: usize) {
         self.ticker.tick_by(steps);
+    }
+
+    pub(crate) fn find(&self, id: &str) -> Option<usize> {
+        self.ticker.tick();
+        self.rows.find(id)
+    }
+
+    pub(crate) fn index(&self, id: &str) -> Result<usize> {
+        self.ticker.tick();
+        self.rows.index(id)
+    }
+
+    /// Indexes of several IDs, in input order (`NodeNotFound` for the first missing one).
+    pub(crate) fn indexes<S: AsRef<str>>(&self, ids: &[S]) -> Result<Vec<usize>> {
+        ids.iter().map(|id| self.index(id.as_ref())).collect()
+    }
+
+    #[inline]
+    pub(crate) fn id(&self, v: usize) -> Arc<str> {
+        self.ticker.tick();
+        self.rows.id(v)
+    }
+
+    #[inline]
+    pub(crate) fn degree(&self, v: usize) -> usize {
+        self.ticker.tick();
+        self.rows.degree(v)
     }
 
     #[inline(always)]

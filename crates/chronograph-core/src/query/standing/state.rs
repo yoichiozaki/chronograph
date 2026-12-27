@@ -34,7 +34,7 @@ use super::search::{Res, Stop};
 use super::shape::{Agg, argument};
 use super::view::HandleView;
 use crate::attrs::Value;
-use crate::cancel::{self, Ticker, poll};
+use crate::cancel::{self, Large, Ticker, poll};
 use crate::pmap::PMap;
 use crate::symbols::NamesView;
 
@@ -528,19 +528,20 @@ impl Body {
     ) -> Res<Body> {
         let ticker = Ticker::new();
         if !ctx.grouped {
-            let mut entries = Vec::with_capacity(found.len());
-            for (key, row) in found {
+            let mut entries = Large::new(Vec::with_capacity(found.len()));
+            for (key, row) in Large::new(found.into_iter()).by_ref() {
                 ticker.tick();
                 entries.push(ctx.plain(cx, key, &row)?);
             }
             cancel::stable_sort_by(&mut entries, |a, b| ctx.order.rows(&a.0, &b.0));
             return Ok(Body {
-                out: PMap::from_sorted(entries),
+                out: PMap::from_sorted(entries.into_inner()),
                 groups: None,
             });
         }
-        let mut groups: BTreeMap<Key, (Values, Vec<(MatchKey, Row)>)> = BTreeMap::new();
-        for (key, row) in found {
+        type Groups = BTreeMap<Key, (Values, Vec<(MatchKey, Row)>)>;
+        let mut groups: Large<Groups> = Large::new(BTreeMap::new());
+        for (key, row) in Large::new(found.into_iter()).by_ref() {
             ticker.tick();
             let values = ctx.group_key(cx, &row)?;
             groups
@@ -554,7 +555,7 @@ impl Body {
         }
         let mut out = Vec::with_capacity(groups.len());
         let mut all = Vec::with_capacity(groups.len());
-        for (_, (values, mut members)) in groups {
+        for (_, (values, mut members)) in groups.into_inner() {
             cancel::stable_sort_by(&mut members, |a, b| ctx.order.matches(&a.0, &b.0));
             let mut counts = vec![Count::default(); ctx.aggs.len()];
             for (_, row) in &members {

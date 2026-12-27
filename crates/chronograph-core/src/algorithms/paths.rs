@@ -12,7 +12,7 @@ use std::collections::{BTreeSet, BinaryHeap, HashSet, VecDeque};
 use super::frozen::{Frozen, NONE};
 use super::search::{INF, search, step};
 use super::{NodeMap, Nodes, Path, to_ids, to_map};
-use crate::cancel;
+use crate::cancel::{self, Large};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 
@@ -525,7 +525,7 @@ pub fn all_shortest_paths(
     // ran (`blocked` marks that path). A witness still avoids the current path if no node added
     // to the path since, other than in `blocked`, has a smaller depth: `trust` holds, per frame,
     // the smallest depth of such a node up to it.
-    let mut out: Vec<Vec<usize>> = Vec::new();
+    let mut out: Large<Vec<Vec<usize>>> = Large::new(Vec::new());
     let mut on_path = vec![false; n];
     let mut search = 0usize;
     let (mut reached, mut depth, mut blocked) = (vec![0usize; n], vec![0usize; n], vec![0usize; n]);

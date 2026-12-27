@@ -1986,6 +1986,10 @@ Short record of reversible decisions and their tradeoffs. Newest last.
       and a loop counts its polls in a variable of its own. A look at the token comes after up to 1,024 of
       them, and sooner when the last ones were more than 4 ms apart: steps can become a thousand times
       longer within one computation.
+    - **What was collected is released elsewhere.** A query that has made a hundred million rows needs
+      a second and more to release them, which counts for whoever waits for its end. The unwinding hands
+      the large collections to a thread of their own. (In the usual case the call releases them itself, so
+      that its memory is free when it returns.)
     - **Whatever is half-written is thrown away or finished.** `Graph::transaction` restores the
       workspace and takes back its new IDs in a destructor, not only for errors. Batches are made
       on a draft or run without looking at the token. What a version computes once and keeps is a cell

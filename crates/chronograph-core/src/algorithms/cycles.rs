@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use super::frozen::{Frozen, NONE};
 use super::{Edge, Path, require_nodes, require_undirected, to_ids};
-use crate::cancel::poll_by;
+use crate::cancel::{Large, poll_by};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 
@@ -208,7 +208,7 @@ pub fn simple_cycles(
     let g = snapshot.frozen();
     let n = g.n();
     let limit = limit.unwrap_or(usize::MAX);
-    let mut found: Vec<Vec<usize>> = Vec::new();
+    let mut found = Large::new(Vec::new());
     if length_bound == Some(0) || limit == 0 {
         return Vec::new();
     }
@@ -293,6 +293,7 @@ pub fn simple_cycles(
         }
     }
     let mut cycles: Vec<Vec<usize>> = found
+        .into_inner()
         .into_iter()
         .map(|c| canonical(c, g.directed))
         .collect();
@@ -454,9 +455,9 @@ pub fn cycle_basis(snapshot: &Snapshot, root: Option<&str>) -> Result<Vec<Vec<Ar
     let n = g.n();
     let mut root = root.map(|r| g.index(r)).transpose()?;
     let mut done = vec![false; n];
-    let mut cycles: Vec<Vec<usize>> = Vec::new();
+    let mut cycles = Large::new(Vec::new());
     let mut remaining = n;
-    let mut used: Vec<Option<Vec<usize>>> = vec![None; n];
+    let mut used: Large<Vec<Option<Vec<usize>>>> = Large::new(vec![None; n]);
     let mut pred = vec![usize::MAX; n];
     while remaining > 0 {
         let r = match root.take() {
@@ -504,7 +505,8 @@ pub fn cycle_basis(snapshot: &Snapshot, root: Option<&str>) -> Result<Vec<Vec<Ar
             }
         }
     }
-    Ok(cycles.into_iter().map(|c| to_ids(&g, c)).collect())
+    let cycles = cycles.into_inner().into_iter();
+    Ok(cycles.map(|c| to_ids(&g, c)).collect())
 }
 
 /// Edge index of every adjacency entry of an undirected graph and the logical edge list.
@@ -885,16 +887,16 @@ pub fn all_simple_paths(
         }
     }
     let cutoff = cutoff.unwrap_or(n.saturating_sub(1));
-    let mut out = Vec::new();
     if target_list.is_empty() {
-        return Ok(out);
+        return Ok(Vec::new());
     }
+    let mut out = Large::new(Vec::new());
     if is_target[s] {
         out.push(vec![g.id(s)]);
     }
     let mut visited_targets = usize::from(is_target[s]);
     if cutoff == 0 || visited_targets == target_list.len() {
-        return Ok(out);
+        return Ok(out.into_inner());
     }
     let mut on_path = vec![false; n];
     let mut path = vec![s];
@@ -956,7 +958,7 @@ pub fn all_simple_paths(
             frames.push((start, start));
         }
     }
-    Ok(out)
+    Ok(out.into_inner())
 }
 
 /// The reachability checks of [`all_simple_paths`], with marks stamped per search.

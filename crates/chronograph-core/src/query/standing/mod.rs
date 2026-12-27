@@ -76,7 +76,7 @@ use super::exec::{self, Layout, Program, ProjectOp, Row};
 use super::syntax::{self, Statement};
 use super::value::V;
 use crate::attrs::{Attrs, Value};
-use crate::cancel::Ticker;
+use crate::cancel::{Large, Ticker};
 use crate::error::{Error, Result};
 use crate::graph::{GraphState, Snapshot};
 use crate::sssp::{UpdateMode, UpdatePolicy};
@@ -393,7 +393,7 @@ fn maintained(query: &Compiled, snapshot: &Snapshot) -> std::result::Result<(Sta
         let mut states: Vec<StageState> = Vec::with_capacity(stages.len());
         let mut before: Option<&Ctx> = None;
         for (stage, ctx) in stages {
-            let mut found = Vec::new();
+            let mut found = Large::new(Vec::new());
             let mut emit = |key: MatchKey, row: &Row| {
                 found.push((key, row.clone()));
                 Ok(())
@@ -410,7 +410,7 @@ fn maintained(query: &Compiled, snapshot: &Snapshot) -> std::result::Result<(Sta
                 }
                 _ => search.all(None, &mut emit)?,
             }
-            let body = Body::build(ctx, &cx, found)?;
+            let body = Body::build(ctx, &cx, found.into_inner())?;
             states.push(StageState { anchors, body });
             before = Some(ctx);
         }

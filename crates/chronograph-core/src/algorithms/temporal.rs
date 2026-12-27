@@ -287,7 +287,7 @@ fn settle<T: Instant>(
     }
     let mut by_key: Vec<(usize, usize)> =
         group.iter().enumerate().map(|(k, c)| (key(c), k)).collect();
-    by_key.sort_unstable();
+    cancel::sort(&mut by_key);
     let mut queued = vec![1usize; group.len()];
     let mut heap: BinaryHeap<Reverse<(usize, usize)>> = BinaryHeap::new();
     // Queues the contacts of `node` for the pass that would next reach them from `at`; the

@@ -54,8 +54,10 @@ impl Blossoms {
                 }
             })
             .collect();
+        let ticker = Ticker::new();
         let mut neighbend = vec![Vec::new(); n];
         for (k, &(i, j, _)) in edges.iter().enumerate() {
+            ticker.tick();
             neighbend[i].push(2 * k + 1);
             neighbend[j].push(2 * k);
         }
@@ -82,7 +84,7 @@ impl Blossoms {
             dualvar,
             allowedge: vec![false; m],
             queue: Vec::new(),
-            ticker: Ticker::new(),
+            ticker,
             edges,
         }
     }

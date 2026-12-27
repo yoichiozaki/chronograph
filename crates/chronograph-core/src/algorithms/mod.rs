@@ -324,19 +324,20 @@ pub(crate) fn not_connected(g: &Frozen) -> Error {
 }
 
 pub(crate) fn to_ids(g: &Frozen, nodes: impl IntoIterator<Item = usize>) -> Vec<Arc<str>> {
-    let id = |v| {
-        g.tick();
-        g.id(v)
-    };
-    nodes.into_iter().map(id).collect()
+    nodes.into_iter().map(|v| g.id(v)).collect()
 }
 
-pub(crate) fn to_map<T>(g: &Frozen, values: impl IntoIterator<Item = (usize, T)>) -> NodeMap<T> {
-    let entry = |(v, x)| {
-        g.tick();
-        (g.id(v), x)
-    };
-    values.into_iter().map(entry).collect()
+/// Values by node ID; of several for a node, the last one.
+pub(crate) fn to_map<T: Send + 'static>(
+    g: &Frozen,
+    values: impl IntoIterator<Item = (usize, T)>,
+) -> NodeMap<T> {
+    let mut values = cancel::collect(values.into_iter().inspect(|_| g.tick()));
+    // The indexes are in the order of the IDs, and it takes less time to compare them.
+    if !values.is_sorted_by_key(|&(v, _)| v) {
+        cancel::stable_sort_by(&mut values, |a, b| a.0.cmp(&b.0));
+    }
+    values.into_iter().map(|(v, x)| (g.id(v), x)).collect()
 }
 
 /// `(u, v)` in IDs, with `u <= v` for undirected graphs.

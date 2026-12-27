@@ -450,6 +450,7 @@ pub fn neighborhood_function(
     let salt = splitmix(seed);
     let mut counters: Vec<Hll> = (0..n)
         .map(|v| {
+            g.tick_by(1 + (1 << log2m) / 256);
             let mut c = Hll::new(log2m);
             c.add(splitmix(v as u64 ^ salt));
             c

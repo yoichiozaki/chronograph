@@ -14,8 +14,10 @@ use crate::graph::Snapshot;
 /// Bridges of a multigraph on nodes `0..n` (edge indexes), by Tarjan's lowlink with edge ids,
 /// so parallel edges are never bridges.
 fn bridges(n: usize, edges: &[(usize, usize)]) -> Vec<bool> {
+    let ticker = Ticker::new();
     let mut adj: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n];
     for (i, &(u, v)) in edges.iter().enumerate() {
+        ticker.tick();
         adj[u].push((v, i));
         adj[v].push((u, i));
     }
@@ -33,6 +35,7 @@ fn bridges(n: usize, edges: &[(usize, usize)]) -> Vec<bool> {
         low[root] = time;
         time += 1;
         while let Some(&mut (v, parent, ref mut pos)) = stack.last_mut() {
+            ticker.tick();
             if *pos < adj[v].len() {
                 let (u, e) = adj[v][*pos];
                 *pos += 1;
@@ -63,8 +66,10 @@ fn bridges(n: usize, edges: &[(usize, usize)]) -> Vec<bool> {
 
 /// Relabels the endpoints of `edges` to `0..k` in order of first appearance; returns `k`.
 fn compact(edges: &mut [(usize, usize)]) -> usize {
+    let ticker = Ticker::new();
     let mut map: BTreeMap<usize, usize> = BTreeMap::new();
     for e in edges.iter_mut() {
+        ticker.tick();
         let next = map.len();
         let u = *map.entry(e.0).or_insert(next);
         let next = map.len();
@@ -136,9 +141,11 @@ fn tutte_of(edges: Vec<(usize, usize)>) -> BTreeMap<(u32, u32), u128> {
 /// The edges of every block (biconnected component) of a multigraph on nodes `0..n`, each
 /// loop in a block of its own (iterative Tarjan with an edge stack).
 fn blocks(n: usize, edges: &[(usize, usize)]) -> Vec<Vec<(usize, usize)>> {
+    let ticker = Ticker::new();
     let mut out = Vec::new();
     let mut adj: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n];
     for (i, &(u, v)) in edges.iter().enumerate() {
+        ticker.tick();
         if u == v {
             out.push(vec![(u, v)]);
         } else {
@@ -160,6 +167,7 @@ fn blocks(n: usize, edges: &[(usize, usize)]) -> Vec<Vec<(usize, usize)>> {
         // (node, edge from its parent, next adjacency position)
         let mut stack: Vec<(usize, usize, usize)> = vec![(root, usize::MAX, 0)];
         while let Some(&mut (v, parent, ref mut pos)) = stack.last_mut() {
+            ticker.tick();
             if *pos < adj[v].len() {
                 let (u, e) = adj[v][*pos];
                 *pos += 1;

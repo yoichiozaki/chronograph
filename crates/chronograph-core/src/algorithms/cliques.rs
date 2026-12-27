@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use super::frozen::Frozen;
 use super::{NodeMap, require_undirected, to_groups, to_ids, to_map};
-use crate::cancel::{Ticker, poll_by};
+use crate::cancel::{Large, Ticker, poll_by};
 use crate::error::Result;
 use crate::graph::Snapshot;
 
@@ -243,7 +243,7 @@ pub(crate) fn maximal_cliques_of(adj: &[Vec<usize>]) -> Vec<Vec<usize>> {
     for (i, &v) in order.iter().enumerate() {
         pos[v] = i;
     }
-    let mut out = Vec::new();
+    let mut out = Large::new(Vec::new());
     for &v in &order {
         ticker.tick();
         let p: Vec<usize> = adj[v]
@@ -258,7 +258,7 @@ pub(crate) fn maximal_cliques_of(adj: &[Vec<usize>]) -> Vec<Vec<usize>> {
             .collect();
         bron_kerbosch(adj, &mut vec![v], p, x, &mut out);
     }
-    out
+    out.into_inner()
 }
 
 /// Every maximal clique of an undirected graph, each sorted, sorted by members. Isolated nodes

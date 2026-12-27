@@ -261,19 +261,18 @@ impl Level {
 
     /// Weighted degrees (an undirected self-loop counts twice).
     fn degrees(&self) -> (Vec<f64>, Vec<f64>) {
-        let n = self.n();
+        let ticker = Ticker::new();
+        let sums = |side: &[BTreeMap<usize, f64>], loops: f64| -> Vec<f64> {
+            let sum = |(row, x): (&BTreeMap<usize, f64>, &f64)| {
+                ticker.tick_by(1 + row.len() / 16);
+                row.values().sum::<f64>() + loops * x
+            };
+            side.iter().zip(&self.selfloop).map(sum).collect()
+        };
         if self.directed {
-            let outd = (0..n)
-                .map(|v| self.out[v].values().sum::<f64>() + self.selfloop[v])
-                .collect();
-            let ind = (0..n)
-                .map(|v| self.inn[v].values().sum::<f64>() + self.selfloop[v])
-                .collect();
-            (outd, ind)
+            (sums(&self.out, 1.0), sums(&self.inn, 1.0))
         } else {
-            let d: Vec<f64> = (0..n)
-                .map(|v| self.out[v].values().sum::<f64>() + 2.0 * self.selfloop[v])
-                .collect();
+            let d = sums(&self.out, 2.0);
             (d.clone(), d)
         }
     }
@@ -641,7 +640,8 @@ pub fn label_propagation_communities(snapshot: &Snapshot) -> Result<Groups> {
     require_undirected(&g)?;
     let n = g.n();
     let coloring = super::coloring::greedy_color(snapshot, "largest_first", 0)?;
-    let color: Vec<usize> = g.ids.iter().map(|id| coloring[id]).collect();
+    let color = g.ids.iter().inspect(|_| g.tick()).map(|id| coloring[id]);
+    let color: Vec<usize> = color.collect();
     // Color classes in order of first appearance in the largest-first order.
     let mut order: Vec<usize> = (0..n).collect();
     order.sort_by_key(|&v| std::cmp::Reverse(g.degree(v)));

@@ -1320,10 +1320,14 @@ an [extension](extension.md), call `cancel::poll`.
   cannot know whether the server moved the ref: ask the remote.
 - **How soon.** The loops of the library look at the token several times per millisecond, and a call
   in the main thread of Python looks for signals every 50 milliseconds. What cannot be divided comes
-  on top: allocating or releasing much memory, and one call of a function that you passed.
+  on top: allocating much memory, releasing the Python objects of an unfinished result, and one call
+  of a function that you passed. The rows, paths or facts that a stopped computation has collected can
+  take as long to release as they took to make, so a thread of its own does that, and their memory is
+  free a little later.
 - **Threads.** A token holds for the thread that runs under it and for the threads that help this
   one, which have all ended when the call returns. (One that is connecting to a server ends with that
-  attempt.) Other threads need a `run` (in Python, a block) of their own with the same token.
+  attempt, and one that releases memory when it is done.) Other threads need a `run` (in Python, a
+  block) of their own with the same token.
 - **Cost.** A loop that polls reads one variable as long as nothing runs under a token in the whole
   process, and counts to the next look otherwise. Neither can be measured in the
   [benchmarks](performance.md).
