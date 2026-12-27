@@ -44,16 +44,16 @@ ORDER BY source, target`;
 /** Counts the triples of a snapshot that holds RDF: every parallel edge is one triple. */
 export const TRIPLE_COUNT = "MATCH ()-[r]->() RETURN sum(size(keys(r))) AS triples";
 
-/** Counts the annotations of a snapshot that tell where a triple comes from: its provenance, and that
- * it was inferred. An annotation is an attribute of its triple's edge or, where that cannot hold
- * it, a triple of its own, in any graph (a key is the predicate, then a space and the graph if it
- * is a named one). */
-export const ANNOTATION_COUNT = `MATCH ()-[r]->(o) UNWIND keys(r) AS key
-WITH key + ' ' AS key, id(o) AS object, r[key].attrs AS attrs
-RETURN count(attrs.provenance) + count(CASE WHEN key STARTS WITH $provenance THEN 1 END) AS provenance,
-  count(CASE WHEN attrs.inferred = true THEN 1 END)
-    + count(CASE WHEN key STARTS WITH $inferred AND object = $true THEN 1 END) AS inferred`;
-const ANNOTATIONS = { provenance: `${ATTR}provenance `, inferred: `${ATTR}inferred `, true: '"true"^^<http://www.w3.org/2001/XMLSchema#boolean>' };
+/** Count what a snapshot says about its triples: the statements about where one comes from, and the
+ * triples that are marked as inferred, each once per graph. Such a statement is made by a reifier of
+ * the triple in the same graph; the same property of anything else is a triple like any other. The
+ * snapshot keeps some of them as attributes of the triple's edge and the rest as triples, and SPARQL
+ * sees both as the exported text has them. */
+const everyGraph = (pattern) => `{ ${pattern} } UNION { GRAPH ?graph { ${pattern} } }`;
+export const ANNOTATION_COUNTS = {
+  provenance: `SELECT (COUNT(*) AS ?n) { ${everyGraph(`?r <${ATTR}provenance> ?from FILTER EXISTS { ?r <${RDF}reifies> ?triple }`)} }`,
+  marked: `SELECT (COUNT(*) AS ?n) { SELECT DISTINCT ?graph ?triple { ${everyGraph(`?r <${ATTR}inferred> true ; <${RDF}reifies> ?triple`)} } }`,
+};
 
 const clock = () => globalThis.performance.now();
 
@@ -1072,7 +1072,7 @@ export class Studio {
 
   /** A version as RDF text, optionally with the reasoner's entailments, marked `attr:inferred`. The
    * counts are those of the graph that is written, whatever the format calls things: its `triples`,
-   * those with a `provenance` annotation, and those `marked` as inferred. */
+   * the annotations that tell the `provenance` of one, and the triples `marked` as inferred. */
   exportText(version, format = "turtle", inferred = false) {
     const rec = this.record(version);
     let made = null;
@@ -1082,8 +1082,8 @@ export class Studio {
         return this.cg.call("rdf_serialize", { snapshot: (made ?? rec).snapshot, format, prefixes: this.prefixes }).data;
       }, this.now);
       const triples = made ? numeric(this.cg.query(made.snapshot, TRIPLE_COUNT).rows[0][0]) : rec.triples;
-      const [provenance, marked] = this.cg.query((made ?? rec).snapshot, ANNOTATION_COUNT, ANNOTATIONS).rows[0].map(numeric);
-      return { data, ms, triples, provenance, marked, format, inferred };
+      const count = (query) => Number(this.cg.call("sparql_query", { snapshot: (made ?? rec).snapshot, query }).results.bindings[0].n.value);
+      return { data, ms, triples, provenance: count(ANNOTATION_COUNTS.provenance), marked: count(ANNOTATION_COUNTS.marked), format, inferred };
     } finally {
       if (made) this.cg.release([made.snapshot]);
     }

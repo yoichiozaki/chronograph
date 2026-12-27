@@ -22,6 +22,7 @@ import {
   parseLiteral,
   parseParams,
   QUERY_BACKENDS,
+  RDF,
   Studio,
   SUBCLASS,
   termOfBinding,
@@ -675,30 +676,60 @@ check("exports keep the provenance and read back to the same content", () => {
 });
 
 check("an export counts its annotations alike in every format, as reading it back does", () => {
-  // Annotations that no edge can hold as attributes: two values, a reifier with a name, another graph.
-  const version = studio.update("sparql", "main", `PREFIX attr: <${ATTR}>
-    INSERT DATA { <urn:r> attr:provenance "x", "y" ; attr:inferred true, false . <urn:s> <urn:p> attr:provenance .
-      GRAPH <urn:g> { <urn:r> attr:provenance "z" ; attr:inferred true } }`).version;
-  // The oracle reads the second column of the canonical N-Quads: subjects have no spaces.
+  // The oracle reads the canonical N-Quads. An annotation is a statement of a reifier in the graph in
+  // which it reifies a triple.
+  const quad = /^(\S+) <([^>]*)> (<<\( .* \)>>|"(?:[^"\\]|\\.)*"(?:@\S+|\^\^<[^>]*>)?|<[^>]*>|_:\S+)(?: (\S+))? \.$/;
   const count = (data, format) => {
     const back = cg.call("rdf_parse", { data, format });
-    const lines = cg.call("rdf_serialize", { snapshot: back.snapshot, format: "nquads" }).data.split("\n").map((l) => l.split(" "));
+    const quads = cg.call("rdf_serialize", { snapshot: back.snapshot, format: "nquads" }).data.trimEnd().split("\n").map((line) => quad.exec(line).slice(1));
     cg.release([back.snapshot]);
-    const having = (name, object = "") => lines.filter((l) => l[1] === `<${ATTR}${name}>` && l[2].startsWith(object)).length;
-    return [having("provenance"), having("inferred", '"true"')];
+    const reified = new Map();
+    for (const [s, p, o, graph] of quads) if (p === `${RDF}reifies`) reified.set(`${s} ${graph}`, [...(reified.get(`${s} ${graph}`) ?? []), o]);
+    const about = (name) => quads.filter(([s, p, , graph]) => p === ATTR + name && reified.has(`${s} ${graph}`));
+    const marked = about("inferred").filter(([, , o]) => o === '"true"^^<http://www.w3.org/2001/XMLSchema#boolean>');
+    return [about("provenance").length, new Set(marked.flatMap(([s, , , graph]) => reified.get(`${s} ${graph}`).map((triple) => `${triple} ${graph}`))).size];
   };
+  const every = ["turtle", "trig", "ntriples", "nquads"];
+  const figures = (v, formats, inferred = false) => {
+    const outs = formats.map((format) => studio.exportText(v, format, inferred));
+    for (const out of outs) assert.deepEqual([out.provenance, out.marked], count(out.data, out.format), `${v} as ${out.format}`);
+    for (const out of outs) assert.deepEqual([out.triples, out.provenance, out.marked], [outs[0].triples, outs[0].provenance, outs[0].marked]);
+    return [outs[0].triples, outs[0].provenance, outs[0].marked];
+  };
+  const { reasoner } = studio.record(integrated);
   const held = studio.alignmentOf(integrated).length;
-  for (const [v, formats] of [[integrated, ["turtle", "trig", "ntriples", "nquads"]], [version, ["trig", "nquads"]]]) {
-    for (const inferred of [false, true]) {
-      const outs = formats.map((format) => studio.exportText(v, format, inferred));
-      for (const out of outs) assert.deepEqual([out.provenance, out.marked], count(out.data, out.format), `${v} as ${out.format}`);
-      const [{ provenance, marked }] = outs;
-      if (v === integrated) assert.deepEqual([provenance, marked], [held, inferred ? studio.record(v).reasoner.inferred : 0]);
-      else assert.ok(provenance === studio.alignmentOf(v).length + 3 && marked === (inferred ? studio.record(v).reasoner.inferred : 0) + 2, `${provenance} and ${marked}`);
-      assert.ok(outs.every((out) => out.triples === outs[0].triples));
-    }
-  }
-  studio.undo(version);
+  assert.deepEqual(figures(integrated, every).slice(1), [held, 0]);
+  assert.deepEqual(figures(integrated, every, true).slice(1), [held, reasoner.inferred]);
+
+  const update = (body) => studio.update("sparql", "main", `PREFIX attr: <${ATTR}> PREFIX rdf: <${RDF}> INSERT DATA { ${body} }`).version;
+  const before = figures(main().version, every);
+  const versions = [];
+  /** What an update adds to the three figures. */
+  const adds = (body, formats = every) => {
+    versions.push(update(body));
+    const now = figures(versions.at(-1), formats);
+    return now.map((x, i) => x - before[i]);
+  };
+  const undo = () => studio.undo(versions.pop());
+  // The properties are ordinary ones of anything that reifies no triple, or none in this graph.
+  assert.deepEqual(adds('<urn:normal> attr:provenance "xx" ; attr:inferred true'), [2, 0, 0]);
+  undo();
+  assert.deepEqual(adds("<urn:s> <urn:p> attr:provenance, attr:inferred"), [2, 0, 0]);
+  undo();
+  // A triple with annotations: the edge holds them, or cannot (two values, a reifier with a name).
+  assert.deepEqual(adds('<urn:s> <urn:p> <urn:o> {| attr:provenance "x" ; attr:inferred true |}'), [1, 1, 1]);
+  assert.deepEqual(adds('<urn:s> <urn:p> <urn:o> ~ <urn:r> {| attr:provenance "y", "z" ; attr:inferred true, false |}').slice(1), [3, 1], "the triple is still one");
+  undo();
+  undo();
+  // One statement about two triples, which nobody has to assert.
+  assert.deepEqual(adds('<urn:r> rdf:reifies <<( <urn:a> <urn:b> <urn:c> )>>, <<( <urn:a> <urn:b> "d e" )>> ; attr:provenance "x" ; attr:inferred true').slice(1), [1, 2]);
+  // Graphs have annotations of their own.
+  const named = ["trig", "nquads"];
+  assert.deepEqual(adds('GRAPH <urn:g> { <urn:r> attr:provenance "x" ; attr:inferred true }', named).slice(1), [1, 2], "it reifies nothing there");
+  assert.deepEqual(adds('GRAPH <urn:g> { <urn:s> <urn:p> <urn:o> {| attr:provenance "x" ; attr:inferred true |} . <urn:r> rdf:reifies <<( <urn:a> <urn:b> <urn:c> )>> }', named).slice(1), [3, 4]);
+  assert.deepEqual(figures(versions.at(-1), named, true).slice(1), [before[1] + 3, studio.record(versions.at(-1)).reasoner.inferred + 4]);
+  while (versions.length) undo();
+  assert.deepEqual(figures(main().version, every), before);
 });
 
 check("the figures of the sources agree with independent counts", () => {

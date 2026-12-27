@@ -26,7 +26,7 @@ engine when you open it.
 | Validation | the SHACL report of the viewed version, kept current by `index_at`, with the update's counters; the report graph as Turtle | `index` (`shacl`), `index_at`, `index_read`, `shacl_report`, `rdf_serialize` |
 | Curators | Alice's and Bob's branches with their scenario, a three-way merge and its conflict view, the semantic conflict the reasoner finds after the merge, and undo | `commit`, `merge`, `revert`, `diff` |
 | Query | SPARQL queries and updates, Cypher (and a watched Cypher query that follows the branch as a standing query), Datalog with explanations | `sparql_query`, `sparql_update`, `query`, `index` (`standing_query`, `datalog`), `standing_changes`, `explain` |
-| Export | the viewed version as Turtle, TriG, N-Triples or N-Quads, with the correspondences' provenance as RDF 1.2 annotations and, optionally, the entailments marked `attr:inferred`; how many of both the written graph has, counted in the graph and so alike for every format | `rdf_serialize`, `ontology_materialize`, `query` |
+| Export | the viewed version as Turtle, TriG, N-Triples or N-Quads, with the correspondences' provenance as RDF 1.2 annotations and, optionally, the entailments marked `attr:inferred`; how many of both the written graph has, counted in the graph and so alike for every format | `rdf_serialize`, `ontology_materialize`, `query`, `sparql_query` |
 | History | every commit of every branch with its figures and how each index reached it, a chart, and the triple-level difference between two versions | `diff` and the indexes above |
 
 The views read the version chosen in the bar at the top; actions commit on the head of the
@@ -186,6 +186,13 @@ A watched Cypher query is one more standing query, which every later commit on t
 can fail on new data, for example by a division by zero. A reader does not hold up the writers:
 the commit stands and is shown, the watch ends at the last version it could follow, and the page
 says where and why. Nothing else ends it: how its rows are shown is not a matter of the watch.
+
+**The figures of an export.** An annotation is a statement about a triple: RDF 1.2 makes it through a
+reifier, a resource that `rdf:reifies` the triple in the same graph. A version keeps most annotations as
+attributes of the triple's edge, and as triples those that an edge cannot hold (a second value, a reifier
+with a name). SPARQL sees both as reifiers, as the written text has them, so the studio counts with
+SPARQL: the statements with `attr:provenance`, and the triples that `attr:inferred true` is said of, each
+once. The same properties of a resource that reifies nothing are ordinary triples and change neither.
 
 **Handles.** JavaScript does not collect what the engine holds. Versions and their three indexes
 live as long as the page. Everything else is released when it is done with, after an error too: the
