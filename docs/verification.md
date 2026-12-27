@@ -105,8 +105,8 @@ one extension module whose name fits the tags, `LICENSE-MIT`, `LICENSE-APACHE` a
 `THIRD-PARTY-NOTICES.txt` under `.dist-info/licenses/` and the records of the build. `RECORD` lists each of
 them once with its digest and size, in rows of exactly three fields. The check refuses what uv or pip
 refuse, such as a size that is no number, records that are not UTF-8, bytes around the archive, or a
-compression method that only some installers know. The sdist holds the package, the two crates that the extension is built from, the
-manifests and the same three license files. A missing file fails the check, and so does any other one: a stray
+compression method that only some installers know. The sdist holds the package, the two crates that the
+extension is built from, the manifests and the same three license files. A missing file fails the check, and so does any other one: a stray
 module in the source directory, a second extension module or a file that an earlier build left. The headers
 are parsed and compared whole: the file name can be read in one way only and names the tags of the family for a
 platform of native code, the `Tag` headers name the same, and name, version,
@@ -128,9 +128,8 @@ The archive must hold every file that git tracks in the crate's directory, as it
 readme, both license files, and the vendored test suites, each with its license. The crate's whole test suite then runs from
 the unpacked archive, outside the checkout, with the four conformance tests (the openCypher TCK and the
 W3C suites for RDF, SHACL and SPARQL) among those that pass, and an external Cargo project and the Rust
-example of the README build against the archive. The wheels and the
-source distribution are kept in `build/dist/<name of the run>/` with their SHA-256 sums, which the
-evidence has as well.
+example of the README build against the archive. The wheels and the source distribution are kept in
+`build/dist/<name of the run>/` with their SHA-256 sums, which the evidence has as well.
 
 **bench** — the smoke and standard benchmark profiles (`scripts/bench.py`) and their reports
 (`scripts/bench_report.py`); `--with-target` adds the stretch profile when resources allow.

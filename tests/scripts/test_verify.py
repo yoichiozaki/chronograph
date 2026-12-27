@@ -994,6 +994,29 @@ class Fingerprint(unittest.TestCase):
         data = b"".join(name.encode() + b"\0" + INPUTS[name].encode() + b"\0" for name in names)
         self.assertEqual(verify.source_fingerprint(root)["sha256"], hashlib.sha256(data).hexdigest())
 
+    def test_what_git_does_not_say_is_unknown(self) -> None:
+        def said(root: Path) -> tuple[object, object]:
+            info = verify.source_fingerprint(root)
+            return info["git_head"], info["git_dirty_entries"]
+
+        root = self.checkout()
+        (root / ".git").write_text("gitdir: nowhere\n", encoding="utf-8")
+        self.assertEqual(said(root), (None, None))
+        (root / ".git").unlink()
+
+        def git(*query: str) -> str:
+            command = ["git", "-C", str(root), "-c", "user.name=x", "-c", "user.email=x@example.org", *query]
+            return subprocess.run(command, check=True, capture_output=True, text=True).stdout
+
+        git("init", "-q")
+        entries = len(git("status", "--porcelain").splitlines())
+        self.assertGreater(entries, 10)
+        self.assertEqual(said(root), (None, entries))  # a branch without a commit
+        git("commit", "-q", "--allow-empty", "-m", "first")
+        self.assertEqual(said(root), (git("rev-parse", "HEAD").strip(), entries))
+        with mock.patch.object(verify, "capture", side_effect=TimeoutError):
+            self.assertEqual(said(root), (None, None))
+
     def test_every_file_of_the_repository_is_covered_or_known_to_be_unread(self) -> None:
         listed = subprocess.run(["git", "ls-files", "-z"], cwd=REAL_ROOT, capture_output=True, check=True).stdout
         tracked = {name for name in listed.decode().split("\0") if name and (REAL_ROOT / name).is_file()}

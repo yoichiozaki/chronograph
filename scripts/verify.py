@@ -714,11 +714,14 @@ def source_fingerprint(root: Path = ROOT) -> dict[str, object]:
     info: dict[str, object] = {"sha256": digest.hexdigest(), "files": len(files)}
     git = shutil.which("git")
     if git and (root / ".git").exists():
-        info |= {"git_head": None, "git_dirty_entries": None}  # what stays if git hangs
+        info |= {"git_head": None, "git_dirty_entries": None}  # what stays if git fails or hangs
         with contextlib.suppress(TimeoutError):
-            info["git_head"] = capture([git, "rev-parse", "HEAD"], cwd=root).stdout.strip() or None
-            dirty = capture([git, "status", "--porcelain"], cwd=root).stdout.splitlines()
-            info["git_dirty_entries"] = len([line for line in dirty if line.strip()])
+            head = capture([git, "rev-parse", "HEAD"], cwd=root)
+            if head.returncode == 0:
+                info["git_head"] = head.stdout.strip()
+            status = capture([git, "status", "--porcelain"], cwd=root)
+            if status.returncode == 0:
+                info["git_dirty_entries"] = len(status.stdout.splitlines())
     return info
 
 

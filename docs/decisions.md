@@ -2093,7 +2093,8 @@ order.
       nodes had taken half the work of a full validation (decision 69), and validated all of them then.
       Finding them can cost more than it saves. Validating them cannot, as a full validation does that too.
 109. **Evidence says how it was made, and a check comes to its end (second review of 0.5: #486, #487,
-    #499–#501, #505, #506, #513, #514, #519, #520, #525, #526, #530).** The checks that decision 89 had
+    #499–#501, #505, #506, #513, #514, #519, #520, #525, #526, #530; third: #577, #581–#584, #595, #596,
+    #602).** The checks that decision 89 had
     added looked at less than they claimed, and one of them could wait forever.
     - **A time limit holds for everything that comes from a command**, also for what it leaves behind. On
       Windows a job object has all of these processes, because a command starts suspended until it is in
