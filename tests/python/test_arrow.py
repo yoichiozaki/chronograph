@@ -1394,7 +1394,9 @@ class Pandas(unittest.TestCase):
             rng = random.Random(seed)
             rows, labels = rng.randrange(4), rng.sample(names, rng.choice([1, 1, 2, 3]))
             columns: dict[Any, list[Any]] = {"id": [f"n{i}" for i in range(rows)]}
-            columns.update((name, [7] * rows) for name in rng.sample(["x", "y", "row"], rng.randrange(3)))
+            columns.update(
+                (name, [7] * rows) for name in rng.sample(["x", "y", "row", 2, ("a", "b")], rng.randrange(3))
+            )
             levels = [entries(rng, name, rows) for name in labels]
             index: Any
             if len(labels) == 1 and rng.random() < 0.3:
@@ -1404,19 +1406,21 @@ class Pandas(unittest.TestCase):
             else:
                 index = pd.MultiIndex.from_arrays(levels, names=labels)
             frame = pd.DataFrame(columns, index=index, dtype=None if rows else object)
-            named = [(str(name), level) for name, level in zip(labels, levels, strict=True) if name is not None]
+            named = [(name, level) for name, level in zip(labels, levels, strict=True) if name is not None]
             edges = pd.DataFrame({"source": [], "target": []}, dtype=object)
             with self.subTest(seed=seed, labels=labels, columns=list(columns)):
                 if {name for name, _ in named} & set(columns):
                     refused += 1
-                    message = r"^the nodes have two columns '(x|row)', one of which is the index \(rename it, or "
+                    message = (
+                        r"^the nodes have two columns ('x'|'row'|2|\('a', 'b'\)), one of which is the index \(rename"
+                    )
                     with self.assertRaisesRegex(cg.InvalidValueError, message):
                         cg.from_arrow(edges, frame)
                     continue
                 read += 1
                 cells = [*columns.items(), *named]
                 expected = [
-                    (f"n{i}", {name: column[i] for name, column in cells[1:] if column[i] is not None})
+                    (f"n{i}", {str(name): column[i] for name, column in cells[1:] if column[i] is not None})
                     for i in range(rows)
                 ]
                 self.assertEqual(typed(cg.from_arrow(edges, frame).nodes(data=True)), typed(expected))
