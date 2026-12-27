@@ -1,15 +1,19 @@
 """The main-line history (quarters) and the candidate investment projects.
 
 Quarters are commits on the main line of both layers: what changed in the network between
-reporting dates. Projects are independent branches of the current network; the planner combines
-them with three-way merges, so two projects that change the same lane in different ways conflict
-(the tunnel can be widened to four lanes *or* to six, not both).
+reporting dates. While it is intact, the network serves all demand in every one of them, so
+whatever goes undelivered is the loss of an event (:func:`history`). Projects are independent
+branches of the current network; the planner combines them with three-way merges, so two projects
+that change the same lane in different ways conflict (the tunnel can be widened to four lanes *or*
+to six, not both).
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+
+import chronograph as cg
 
 from .geography import distance_km
 from .network import SINK, SRC, Counters, LinkKey, Network, Registry, Site, Version, Workspace, hub, key
@@ -120,14 +124,33 @@ QUARTERS: tuple[Quarter, ...] = (
 
 
 def history(net: Network, counters: Counters) -> list[tuple[Quarter | None, Version, list[LinkKey]]]:
-    """The root and one commit per quarter, each with the lanes it touched."""
+    """The root and one commit per quarter, each with the lanes it touched.
+
+    Nobody closes a depot before its customers can be served another way: where the changes of a
+    quarter would leave the intact network short, the lanes of its minimum cut grow by what is
+    missing, until all demand is served. The quarter's note says so. In networks with few delivery
+    points, each with much demand, some quarters need that; with the default parameters none does."""
     out: list[tuple[Quarter | None, Version, list[LinkKey]]] = [(None, net.root, [])]
-    current = net.root
+    current, flow = net.root, cg.max_flow(net.root.cap, SRC, SINK, policy="dynamic")
     for q in QUARTERS:
-        ws = current.branch(counters)
-        touched = q.edit(ws, net)
-        current = ws.commit(f"{q.label}: {q.note}")
-        out.append((q, current, touched))
+        wider: dict[LinkKey, int] = {}
+        while True:
+            ws = current.branch(counters)
+            touched = q.edit(ws, net)
+            ws.set_lanes([(u, v, capacity, None) for (u, v), capacity in sorted(wider.items())])
+            lanes = "1 lane" if len(wider) == 1 else f"{len(wider)} lanes"
+            done = replace(q, note=f"{q.note}; {lanes} widened to serve everyone") if wider else q
+            version = ws.commit(f"{q.label}: {done.note}")
+            moved = flow.at(version.cap)
+            missing = sum(version.demand().values()) - moved.value
+            if not missing:
+                break
+            cut = {key(u, v) for u, v, _ in moved.cut_edges() if u != SRC and v != SINK}
+            if not cut:
+                raise ValueError(f"{q.label}: the plants make {missing} pallets a day less than is ordered")
+            wider.update({k: version.capacity(*k) + missing for k in cut})
+        current, flow = version, moved
+        out.append((done, current, [*touched, *sorted(wider.keys() - set(touched))]))
     return out
 
 

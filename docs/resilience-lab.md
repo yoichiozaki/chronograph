@@ -69,7 +69,8 @@ goods back. Dots are the goods on their way, more and bigger ones for more palle
 
 The page only plays back what the report contains. The choreography within a strike is its own:
 the model applies an event as one commit, while the page breaks the lanes in the order in which
-the event's footprint reaches them, and the speed of the dots means nothing.
+the event's footprint reaches them, and the speed of the dots means nothing. No time passes during a
+strike, so the pallet-days lost so far stand still until it is over.
 
 ## The model
 
@@ -80,7 +81,9 @@ proportion to population, and each links to its two nearest facilities. Trunk la
 neighbouring prefectures: expressways, tunnels and bridges (the only fixed link of a strait) and
 sea routes. Ten plants supply 115% of total demand (62,986 pallets per day). Trunk capacities grow
 with the population of both ends and are scaled to the smallest power of 1.25 that serves all
-demand, plus 25% headroom; a sea route carries half of an expressway.
+demand, plus 25% headroom; a sea route carries half of an expressway. While it is intact, the network
+serves all demand in every version, so whatever goes undelivered is the loss of an event; a run that
+finds it otherwise ends with an error.
 
 **Two layers in lockstep.** Chronograph stores one weight per edge, so every version of the
 network is a pair of snapshots committed together:
@@ -117,9 +120,11 @@ many as needed for at least 4 in every stratum (1,351 events), so the rare place
 earthquakes are always there. Each event is weighted by what its stratum stands for — its
 probability divided by the stratum's sample size, or, per year, its annual rate — which makes
 every weighted total an unbiased estimate; the standard error follows from the spread within the
-strata. Without a floor, a sample can leave strata empty, the rarest ones, and its totals leave out
-what these cost; the report says how many strata have events and which share of the generator's
-events they stand for, and the page repeats it beside the figures.
+strata. One event in a stratum shows no spread, so a sample with such a stratum has no standard
+error: it is `null` in the report, and the page calls it unknown. A floor of 2 or more avoids that.
+Without a floor, a sample can leave strata empty, the rarest ones, and its totals leave out what
+these cost; the report says how many strata have events and which share of the generator's events
+they stand for, and the page repeats it beside the figures.
 
 **Annual frequencies** (illustrative). Every hazard kind has an annual rate per area: earthquakes
 of magnitude 6.0 and more per source zone (from 0.2 a year at Noto to 2.5 off Tohoku) and, for the
@@ -152,7 +157,8 @@ September, earthquakes on any day); the season only says when an event comes, th
 there are. The network is then followed day by day. On a given day it is the intact version
 without whatever any event so far has broken and nobody has repaired, so the damage of different
 events overlaps: an element hit twice comes back with its later repair, and a lane slowed twice
-keeps the worse factors. Every day on which that changes is a commit on one chain with the day as
+keeps the worse factors. A year can therefore lose less or more in its replay than its events lose one
+by one; the page then names both amounts, and the rank with the sum that was ranked. Every day on which that changes is a commit on one chain with the day as
 its timestamp. The change set is the `diff` between the two days, applied with `apply_diff`; the
 flow and path indexes follow with `at()`, and the network of any day is `as_of(day)`. The same is
 done for single events: 63 with their goods (the 40 worst of all and the 15 worst of each hazard, by
@@ -193,7 +199,11 @@ bottlenecks in series) keeps its shortfall unattributed.
 **History and projects** ([`plans.py`](../examples/resilience_lab/plans.py)). Seven quarterly
 commits on the main line (2025 Q2 to 2026 Q4) and 17 projects, each a branch of the latest
 version: new lanes, widened lanes, local stock points (new production arcs) and plant expansions.
-Two pairs are mutually exclusive because they change the same lanes differently.
+Two pairs are mutually exclusive because they change the same lanes differently. With other seeds and
+a small `--density`, some quarters would leave customers short before anything has happened: a depot
+closes, and the feeders of the next one are too thin for the points that move there. Such a quarter also
+widens the lanes in the way, those of the minimum cut, by what is missing, in the same commit, and its
+note says so. The default parameters need none of that.
 
 **Planner** ([`planning.py`](../examples/resilience_lab/planning.py),
 [`lab.py`](../examples/resilience_lab/lab.py)). The planner minimises the EAL on a stratified
@@ -418,8 +428,10 @@ the other way.
   ferry, the large Okinawa stock point, the Ariake ferry, the second Kagoshima–Naha vessel, the
   6-lane widening and the Shikoku distribution centre (¥148 billion, EAL 10,100): the greedy
   portfolio reaches 89.8% of the best reduction (gap 10.2%). The search evaluated 73 plans at the
-  full budget. The lazy greedy chose the greedy portfolio after 10 evaluations of merged plans
-  instead of 79.
+  full budget. The lazy greedy chose the greedy portfolio, too. Both start from the 17 projects
+  evaluated on their own; from there it evaluated 10 merged plans, and the greedy planner 62. (These are
+  plans, not time: the planner remembers the figures of every set of projects, and the lazy greedy comes
+  second.)
 - **Product families.** The intact network serves every family in full, but in 37 of the 41
   reference events the families leave more demand unserved than one commodity: 6,277 pallets per
   day on average against 5,441, and up to 5,389 more (8.6% of demand) in the M6.7 earthquake near
@@ -446,7 +458,7 @@ times and rebuilt twice; 449 derived states were rebuilt from scratch and matche
 The product families took 47 s: 84 exact multicommodity flows (2 per reference event and 2 for the
 intact network), a median of 0.56 s and at most 0.97 s each. With the solver as it is now they take
 about half as long ([performance](performance.md#exact-linear-programs-and-multicommodity-flows-05)).
-A median master problem holds 31,191 paths and 6,805 rows, and one pricing round is enough. The
+A median master problem holds 31,191.5 paths and 6,805 rows, and one pricing round is enough. The
 floating-point basis was optimal in exact arithmetic in all 84 flows, so the exact simplex never
 pivoted.
 
@@ -470,34 +482,37 @@ PYTHONPATH=examples .venv/bin/python -m resilience_lab --events 300 --plan-floor
 python scripts/resilience_data.py   # the site's copy, with provenance: build/site/demo/resilience/data.json
 ```
 
-Options: `--seed`, `--density` (delivery points: a positive finite scale, with 5 to 90 of them in
-every prefecture), `--events`, `--quarter-events`,
-`--plan-events` (events of each stratified sample in proportion to the strata), `--plan-floor`
-(events per stratum at least; 0 lets strata stay empty, and the report and the page state the share of
-the generator that the others cover), `--budget` (billion yen; 0 builds nothing), `--check-every`
-(recompute every k-th evaluation; 1 checks all of them), `--exact-limit` (plans the branch-and-bound
-search may evaluate per budget; 0 skips it, and a search that hits the limit reports an upper bound of
-the greedy gap instead of a proof), `--replay-years` (simulated years from which the shown ones are
-picked) and `--replay-per-kind` (events of each hazard replayed with their goods, besides the 40 worst of
-all; events without a loss are not among them). A value out of range is a usage error that names the
-option, and nothing is run or written; `Params` refuses the same values with a `ValueError`. The report
-is a JSON document with the sections `meta`, `geo`, `network`, `quarters`, `risk`, `events` (one compact
-row per event, plus index statistics and the recovery of the worst events), `annual`, `plan`, `families`
-(the product families of the reference events), `replay` (the states of the replayed years and events
-with their goods, and the course of every event) and `engine`; it is deterministic for given parameters
-except for the timings. The full run takes just under two minutes, almost half of it for the product
-families and a quarter for the replays.
+Options: `--seed` (an integer of any size), `--density` (delivery points: a positive finite scale, with 5
+to 90 of them in every prefecture), `--events`, `--quarter-events`, `--plan-events` (events of each
+stratified sample in proportion to the strata), `--plan-floor` (events per stratum at least; 0 lets
+strata stay empty, and the report and the page state the share of the generator that the others cover; a
+stratum with a single event leaves the standard errors unknown), `--budget` (billion yen; 0 builds
+nothing), `--check-every` (recompute every k-th evaluation; 1 checks all of them), `--top-events` (the
+worst events of all, reported in detail and replayed with their goods), `--exact-limit` (plans the
+branch-and-bound search may evaluate per budget; 0 skips it, and a search that hits the limit reports an
+upper bound of the greedy gap instead of a proof), `--replay-years` (simulated years from which the shown
+ones are picked) and `--replay-per-kind` (events of each hazard replayed with their goods, besides those;
+events without a loss are not among them). A value out of range is a usage error that names the option,
+and nothing is run or written; `Params` refuses the same values with a `ValueError`. The *Engine* view of
+the page gives the command with all of them. The report is a JSON document with the sections `meta`,
+`geo`, `network`, `quarters`, `risk`, `events` (one compact row per event, plus index statistics and the
+recovery of the worst events), `annual`, `plan`, `families` (the product families of the reference
+events), `replay` (the states of the replayed years and events with their goods, and the course of every
+event) and `engine`; it is deterministic for given parameters except for the timings. The full run takes
+just under two minutes, almost half of it for the product families and a quarter for the replays.
 
 The page is plain JavaScript without dependencies ([`site/demo/resilience`](../site/demo/resilience/)):
-`timeline.js` turns the report into timelines, states and captions, `claims.js` says in words what the
-report proves, whatever its parameters, `player.js` moves the time, the goods and the hazards, `app.js`
-draws the map and the panels, and `../frames.js` keeps wide tables in frames. To look at a report of your
-own, put it next to the page as `data.json` and serve the site. The tests:
+`report.js` reads the report with every digit of its integers, `timeline.js` turns it into timelines,
+states and captions, `claims.js` says in words what the report proves, whatever its parameters,
+`player.js` moves the time, the goods and the hazards, `app.js` draws the map and the panels, and
+`../frames.js` keeps wide tables in frames. To look at a report of your own, put it next to the page as
+`data.json` and serve the site. The tests:
 
 ```bash
 node tests/site/resilience_lab.mjs                                             # the playback logic
 node tests/site/resilience_lab.mjs build/site/demo/resilience/data.json        # every event and year of a report, too
 node tests/site/resilience_lab_browser.mjs build/site                          # the built page in a local Chrome or Edge
+python tests/site/lab_reports.py                                               # small reports in build/lab, for both
 ```
 
 ## Limitations

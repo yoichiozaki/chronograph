@@ -156,7 +156,8 @@ class Site(unittest.TestCase):
         self.assertEqual(set(pages), {"build", "deploy"})
         checks = {f"node tests/site/{p.name} build/site" for p in (ROOT / "tests" / "site").glob("*_browser.mjs")}
         self.assertGreaterEqual(len(checks), 3)
-        self.assertLessEqual(checks, commands(pages["build"]))
+        # Some take more than the site.
+        self.assertLessEqual(checks, {" ".join(c.split()[:3]) for c in commands(pages["build"])})
         # Code of a pull request runs without the rights that a deployment has.
         self.assertNotRegex(pages["build"], r"permissions:|environment:|if: github.event_name == 'pull_request'")
         self.assertIn("    if: github.event_name != 'pull_request'\n", pages["deploy"])

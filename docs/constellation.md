@@ -39,18 +39,19 @@ real network, a scheduler reassigns satellites to user terminals
 [every 15 seconds](https://arxiv.org/abs/2307.00402).
 
 What does a route table lose if it is computed at intervals and used until the next one? The page's
-third mode shows it, and the Python example measures it. Over one minute of network time, from
-Tokyo to the other 119 cities, sampled four times per second:
+third mode shows it, and the Python example measures it, by the same rule (below). Over one minute of
+network time, from Tokyo to the other 119 cities, sampled four times per second:
 
 | Table refreshed every | Cities cut off, on average | Cities on a longer way than necessary |
 |---|---|---|
 | change | 0 | 0 |
-| 1 s | 0.8% | 0.9% |
-| 5 s | 3.8% | 4.8% |
-| 15 s | 13.3% | 11.3% |
-| 60 s | 44.1% | 11.9% |
+| 1 s | 1.3% | 1.8% |
+| 5 s | 4.2% | 6.0% |
+| 15 s | 13.6% | 12.0% |
+| 60 s | 44.4% | 11.9% |
 
-A city is cut off when a link on its route has disappeared since the table was computed.
+A city is cut off when a link on its route has disappeared since the table was computed. A sample at the
+moment at which a table is due still finds the one before.
 
 This is what staleness costs when the changes are not known in advance. The orbits are: an operator
 can compute tomorrow's tables today and switch to them in time. Failures, weather and load are not,
@@ -177,14 +178,18 @@ assert cg.sssp(storm.commit(), "Tokyo").distance_to("London") == 2_420 + 4 * 6_6
   worker writes down in 11 bytes what made each of them: when, which link, and its latency since then.
   To open version *n*, it asks for the moment of that version and goes back from there with
   [`parent`](wasm.md#operations), one change at a time, until it is at *n*. What the page says about the
-  version is its [`diff`](wasm.md#operations) from its parent. A branch starts from a version, too: if
+  version is its [`diff`](wasm.md#operations) from its parent. A version that somebody has chosen stays on
+  display until another one is chosen, also when the branch beside it goes, and on the other line if that
+  one has it as well. A branch starts from a version, too: if
   others follow in its microsecond, the branch makes their changes next. It begins when that version was
   made, not at the moment that the clock shows, so it is the same however one got there, and its own
   versions are numbered on from there. How many can be opened, and which numbers, is said of the line on
   display; a number that this line does not have, or has no longer, opens nothing, and the page says
   which ones there are.
 - **Branches.** A what-if forks the version on display. Both lines then take the same events, except
-  those of lost satellites, and `paths_changes` compares their tables.
+  those of lost satellites, and `paths_changes` compares their tables: five times per second while the
+  network runs, and for the very versions on display when it stands still. It is a comparison of the exact
+  tables from one city, so it is made again after every command, and in the third mode there is none.
 - **When the machine cannot keep up**, the clock slows down; no event is ever skipped.
 - **Without a graphics card** the processor draws the globe, on the cores that the engine needs. The
   page then draws fewer pixels and spends 30% of the time on it at most. Browsers do not always say
@@ -224,29 +229,35 @@ More figures and the method: [performance](performance.md#a-version-per-event-05
 
 ## Tests
 
-- [`tests/site/constellation.mjs`](../tests/site/constellation.mjs) (CI and Pages) drives the network
-  on the WebAssembly engine without a browser. It compares the visible satellites with the definition
-  of 25 degrees; the events with the closed form of the network; every link of many versions (new,
-  old, on branches and on branches of branches) with a replay of the events; every version of the
-  first second, and those that share a microsecond, with the event of their number; the routes with a
-  separate Dijkstra; the recorded latencies with that Dijkstra, version by version; a table that is
-  refreshed now and then, watched and looked up later, with one from scratch for the links of its
-  refresh whose ways are followed through the links of the moment; the versions around every refresh, and
-  the branches from them, by each way that leads there, which must all show the same; the memory after
-  400,000 versions with its bound; and the measured time of a table from scratch with that of a simulated
-  machine. It runs the worker, too, and sends it hundreds of random commands without waiting for its
-  frames: they must agree with a model of what the commands mean.
+- [`tests/site/constellation.mjs`](../tests/site/constellation.mjs) (CI and Pages) drives the
+  network on the WebAssembly engine without a browser. It compares the visible satellites with the
+  definition of 25 degrees; the events with the closed form of the network; every link of many
+  versions (new, old, on branches and on branches of branches) with a replay of the events; every
+  version of the first second, and those that share a microsecond, with the event of their number;
+  the routes with a separate Dijkstra; the recorded latencies with that Dijkstra, version by
+  version; a table that is refreshed now and then, watched and looked up later, with one from
+  scratch for the links of its refresh whose ways are followed through the links of the moment; the
+  versions around every refresh, and the branches from them, by each way that leads there, which
+  must all show the same; a version that was chosen with itself, after the lines beside it have
+  changed; the memory after 400,000 versions with its bound; and the measured time of a table from
+  scratch with that of a simulated machine. It runs the worker, too, and sends it hundreds of random
+  commands without waiting for its frames: they must agree with a model of what the commands mean.
+  What a frame says about the cities that a failure moves away must be what a Dijkstra on the links
+  with and without the satellite gives, from every city that the routes start from.
 - [`tests/python/test_constellation.py`](../tests/python/test_constellation.py) does the same for the
   Python example. Both check
   [`constellation_parity.json`](../tests/site/constellation_parity.json): the SHA-256 of the first
-  3,407 events, and the content digests of the graphs before and after them.
+  3,407 events, the content digests of the graphs before and after them, and how many cities a table of
+  15 seconds cuts off at each of the 241 samples of the minute above. The percentages of that table are
+  those that the example prints.
 - [`tests/site/constellation_browser.mjs`](../tests/site/constellation_browser.mjs) (before every
   deployment) runs the page in a headless browser: that it starts by itself and commits thousands of
   versions per second, the three modes, rewinding, in the third mode too, single versions with the
-  field, the buttons, the keys and the cells, how many there are on each line and what a number without
-  a version leads to, the storm, the keyboard, small screens, reduced motion, what is chosen while the
-  engine loads, quick clicks and keys with a slow worker, a machine without a graphics card, a browser
-  without WebGL, and that it asks no other server for anything.
+  field, the buttons, the keys and the cells, how many there are on each line and what a number
+  without a version leads to, that a chosen version stays, what the failures mean from another city,
+  the card of a city in another version, the storm, the keyboard, small screens, reduced motion,
+  what is chosen while the engine loads, quick clicks and keys with a slow worker, a machine without
+  a graphics card, a browser without WebGL, and that it asks no other server for anything.
 
 Coastlines and cities come from [Natural Earth](https://www.naturalearthdata.com) (public domain)
 through [`scripts/earth_data.py`](../scripts/earth_data.py), which pins the source files by digest.

@@ -147,12 +147,19 @@ def summarize(outcomes: list[Outcome], demand: int) -> dict[str, Any]:
     }
 
 
+def _error(sample: sampling.Sample, weights: list[float], values: list[float]) -> float | None:
+    """The standard error of an estimate for the report, ``None`` where the sample does not tell it."""
+    error = sampling.standard_error(sample, weights, values)
+    return None if error is None else round(error, 1)
+
+
 def annual_summary(sample: sampling.Sample, weights: list[float], plan: Plan) -> dict[str, Any]:
     """Annual figures of ``plan`` on a stratified sample with annual ``weights``: the expected
-    annual loss (EAL, lost pallet-days per year) and its standard error, the events per year with a
-    loss, the EAL by hazard kind and region and by checkpoint span, the exceedance curve (lost
-    pallet-days of one event against the rate of events per year that lose at least as much,
-    largest first) and the losses of the standard return periods."""
+    annual loss (EAL, lost pallet-days per year) and its standard error (``None`` if a stratum has a
+    single event), the events per year with a loss, the EAL by hazard kind and region and by
+    checkpoint span, the exceedance curve (lost pallet-days of one event against the rate of events
+    per year that lose at least as much, largest first) and the losses of the standard return
+    periods."""
     lost = [float(plan.lost(i)) for i in range(len(sample.events))]
     curve = sampling.exceedance(weights, lost)
     by_step = [0.0] * len(SPANS)
@@ -163,7 +170,7 @@ def annual_summary(sample: sampling.Sample, weights: list[float], plan: Plan) ->
     thinned = curve[::step] + ([curve[-1]] if curve and (len(curve) - 1) % step else [])
     return {
         "eal": round(sampling.total(weights, lost), 1),
-        "eal_se": round(sampling.standard_error(sample, weights, lost), 1),
+        "eal_se": _error(sample, weights, lost),
         "loss_events_per_year": round(math.fsum(w for w, x in zip(weights, lost, strict=True) if x > 0), 3),
         "by_area": {k: round(v, 1) for k, v in sampling.by_area(sample.events, sample.table, weights, lost).items()},
         "by_step": [round(x, 1) for x in by_step],
@@ -229,6 +236,14 @@ def _conflicts(exc: cg.MergeConflictError) -> list[dict[str, Any]]:
     return [seen[k] for k in sorted(seen)]
 
 
+def check_intact(network: Analyzer) -> Analyzer:
+    """``network``, if it serves all demand while nothing is damaged (``AssertionError`` otherwise):
+    whatever the report calls a loss is the loss of an event."""
+    if network.kpi.unserved:
+        raise AssertionError(f"{network.version.label}: undamaged, {network.kpi.unserved} pallets a day do not arrive")
+    return network
+
+
 def _stats(mode: str, stats: dict[str, object], keys: tuple[str, ...]) -> dict[str, object]:
     out: dict[str, object] = {"mode": mode, "reason": stats.get("reason")}
     out.update({k: stats[k] for k in keys if k in stats})
@@ -289,9 +304,9 @@ class Lab:
 
         # Quarter by quarter: the indexes advance incrementally along the main line.
         t = time.perf_counter()
-        analyzers: list[Analyzer] = [Analyzer(net.root, self.prefecture)]
+        analyzers: list[Analyzer] = [check_intact(Analyzer(net.root, self.prefecture))]
         for _, version, _ in quarters[1:]:
-            analyzers.append(analyzers[-1].advance(version, tel))
+            analyzers.append(check_intact(analyzers[-1].advance(version, tel)))
         quarter_reports = []
         for i, (quarter, version, touched) in enumerate(quarters):
             outcomes = self._assess(analyzers[i], events[: p.quarter_events])
@@ -342,7 +357,7 @@ class Lab:
         project_kpis = {c.project.id: now.advance(c.version, tel).kpi for c in cands}
         self._stage("standalone project evaluation", t)
         t = time.perf_counter()
-        plan, steps, greedy_trials = planner.greedy(base, cands, p.budget)
+        plan, steps, (first_round, later_rounds) = planner.greedy(base, cands, p.budget)
         self._stage("portfolio: greedy with merges", t)
         t = time.perf_counter()
         lazy, lazy_trials = planner.lazy_greedy(base, cands, p.budget, standalone)
@@ -377,7 +392,7 @@ class Lab:
         assert vafter is not None
         self._stage("annual figures (independent sample)", t)
         t = time.perf_counter()
-        final_analyzer = now.advance(plan.version, tel)
+        final_analyzer = check_intact(now.advance(plan.version, tel))
         final = self._assess(final_analyzer, events, check=True)
         main_after = main_planner.evaluate(main_base, portfolio, portfolio.version).plan
         assert main_after is not None
@@ -475,7 +490,7 @@ class Lab:
                 "baseline": {
                     "kpi": now.kpi.as_dict(),
                     "eal": round(base.value, 1),
-                    "eal_se": round(sampling.standard_error(plan_sample, weights, self._lost(base, plan_sample)), 1),
+                    "eal_se": _error(plan_sample, weights, self._lost(base, plan_sample)),
                     "expected_unserved": round(self._per_event_unserved(plan_sample, base), 2),
                 },
                 "projects": [
@@ -489,7 +504,9 @@ class Lab:
                 "spent": plan.cost,
                 "eal_after": round(plan.value, 1),
                 "final_version_id": plan.version.cap.version_id,
-                "greedy_trials": greedy_trials,
+                "greedy_trials": first_round + later_rounds,
+                # Candidates evaluated alone, and those that each planner evaluated on plans with projects.
+                "trials": {"standalone": len(cands), "greedy": later_rounds, "lazy": lazy_trials},
                 "lazy": {
                     "portfolio": list(lazy.projects),
                     "spent": lazy.cost,
@@ -652,8 +669,8 @@ class Lab:
 
         order = sorted(cands, key=lambda c: (-ratio(c), c.project.id))
         rows = []
-        budgets = sorted({max(1, round(self.p.budget * f)) for f in (0.25, 0.5, 0.75)} - {self.p.budget})
-        for budget in [*budgets, self.p.budget]:
+        parts = {max(1, round(self.p.budget * f)) for f in (0.25, 0.5, 0.75)}
+        for budget in [*sorted(b for b in parts if b < self.p.budget), self.p.budget]:
             heuristic = greedy if budget == self.p.budget else planner.greedy(base, cands, budget)[0]
             if self.p.exact_limit:
                 best, bound, nodes, proved = planner.best(base, order, budget, strongest, heuristic, self.p.exact_limit)
@@ -688,6 +705,7 @@ class Lab:
             "events": len(sample.events),
             "strata": len(sample.table),
             "covered_strata": len(covered),
+            "single_strata": sum(n == 1 for n in sample.counts.values()),
             "coverage": round(math.fsum(s.prob for s in covered), 6),
             "size": self.p.plan_events,
             "floor": self.p.plan_floor,
@@ -728,7 +746,7 @@ class Lab:
             "version_id": c.version.cap.version_id,
             "kpi": kpi.as_dict(),
             "gain": round(gain, 1),
-            "gain_se": round(sampling.standard_error(sample, weights, gains), 1),
+            "gain_se": _error(sample, weights, gains),
             "gain_per_billion_yen": round(gain / c.project.cost, 3),
             "events_with_gain": sum(1 for g in gains if g > 0),
             "evaluated": trial.evaluated,
@@ -883,6 +901,10 @@ class Lab:
         def short(result: FamilyFlow) -> dict[str, float]:
             return {k: _num(family_demand[k] - v) for k, v in result.per_family.items()}
 
+        def median(counter: str) -> float:
+            """Over all solves; it can lie halfway between two counts."""
+            return _num(statistics.median(s.stats[counter] for s in solves))
+
         intact, intact_after = run(now.version), run(after.version)
         rows = []
         for i in self._picks(events, main):
@@ -943,9 +965,9 @@ class Lab:
                 "seconds_median": round(_percentile(seconds, 0.5), 3) if seconds else 0.0,
                 "seconds_max": round(seconds[-1], 3) if seconds else 0.0,
                 "commodities": len(model.commodities(now.version.cap)),
-                "columns_median": int(_percentile(sorted(s.stats["columns"] for s in solves), 0.5)),
-                "rows_median": int(_percentile(sorted(s.stats["rows"] for s in solves), 0.5)),
-                "rounds_median": int(_percentile(sorted(s.stats["rounds"] for s in solves), 0.5)),
+                "columns_median": median("columns"),
+                "rows_median": median("rows"),
+                "rounds_median": median("rounds"),
                 "float_pivots": sum(s.stats["float_pivots"] for s in solves),
                 "exact_pivots": sum(s.stats["exact_pivots"] for s in solves),
                 "float_basis_exact": sum(1 for s in solves if s.stats["exact_pivots"] == 0),

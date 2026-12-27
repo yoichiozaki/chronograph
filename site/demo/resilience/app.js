@@ -4,6 +4,7 @@
 import { watchFrames } from "../frames.js";
 import * as claims from "./claims.js";
 import { Player } from "./player.js";
+import { readReport } from "./report.js";
 import * as T from "./timeline.js";
 
 (() => {
@@ -27,7 +28,9 @@ import * as T from "./timeline.js";
   const fmt = (n, d = 0) =>
     n == null || Number.isNaN(n)
       ? "–"
-      : Number(n).toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d });
+      : (typeof n === "bigint" ? n : Number(n)).toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d });
+  /** With a decimal only if it has one: a median can lie halfway between two counts. */
+  const fmt1 = (n) => fmt(n, n % 1 ? 1 : 0);
   const pct = (x, d = 1) => (x == null ? "–" : `${(x * 100).toFixed(d)}%`);
   const signed = (x, d = 0) => `${x > 0 ? "+" : x < 0 ? "−" : "±"}${fmt(Math.abs(x), d)}`;
   /** The relative change of a value: ±0% if there was nothing that could change. */
@@ -72,9 +75,9 @@ import * as T from "./timeline.js";
     fetch("data.json", { cache: "no-cache" })
       .then((r) => {
         if (!r.ok) throw new Error(`data.json: HTTP ${r.status}`);
-        return r.json();
+        return r.text();
       })
-      .then(init)
+      .then((text) => init(readReport(text)))
       .catch((err) => {
         panel.innerHTML = `<div class="box"><h2>Could not load the report</h2><p>${esc(err.message)}</p>
           <p class="muted small">Generate it with <code>python scripts/resilience_data.py</code>.</p></div>`;
@@ -190,9 +193,9 @@ import * as T from "./timeline.js";
       `<b>${fmt(n.delivery_points)}</b> delivery points`,
       `<b>${fmt(n.lanes)}</b> lanes`,
       `<b>${fmt(n.demand)}</b> pallets a day`,
-      `<b>${fmt(D.risk.events)}</b> simulated disasters`,
+      `<b>${fmt(D.risk.events)}</b> simulated ${D.risk.events === 1 ? "disaster" : "disasters"}`,
       `<b>${fmt(a.before.eal)} → ${fmt(a.after.eal)}</b> pallet-days lost a year with the plan`,
-      `<b>${fmt(D.engine.snapshots)}</b> network versions`,
+      `<b>${fmt(D.engine.snapshots)}</b> snapshots`,
       "synthetic data: only the geography is real",
     ].map((x) => `<li>${x}</li>`).join("");
   }
@@ -629,29 +632,37 @@ import * as T from "./timeline.js";
     return out;
   }
 
-  // Share of events whose loss exceeds x, on a log x axis.
-  function exceedance(series, demand) {
+  /** The place of a chart or a table of losses if there are none. */
+  const none = (text) => `<p class="small">${text}</p>`;
+  const twoNetworks = (text) => `<p class="legend-inline small"><span style="color:var(--accent)">━</span> current network · <span style="color:var(--add)">━</span> with the portfolio — ${text}</p>`;
+
+  // Share of events whose loss exceeds x, on a log x axis of at least one decade.
+  function exceedance(series) {
     const W = 440, H = 170, L = 38, B = 30, T = 8;
     const xmax = Math.max(...series.flatMap((s) => s.values));
-    const lx = (v) => L + (Math.log10(Math.max(v, 1)) / Math.log10(xmax)) * (W - L - 8);
+    if (!(xmax > 0)) return none("No event of the main sample costs a delivery.");
+    const decades = Math.max(1, Math.log10(xmax));
+    const lx = (v) => L + (Math.log10(Math.max(v, 1)) / decades) * (W - L - 8);
     const ymax = Math.max(...series.map((s) => s.values.filter((v) => v > 0).length / s.values.length));
     const ly = (p) => T + (1 - p / ymax) * (H - T - B);
+    // Enough digits that one event of many is not 0%.
+    const digits = Math.max(0, Math.ceil(-Math.log10(ymax)) - 1);
     let out = `<svg class="chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="Loss exceedance curve">`;
     out += `<line class="axis" x1="${L}" x2="${W - 8}" y1="${H - B}" y2="${H - B}"/><line class="axis" x1="${L}" x2="${L}" y1="${T}" y2="${H - B}"/>`;
-    for (let e = 0; 10 ** e <= xmax; e++) {
+    for (let e = 0; 10 ** e <= Math.max(10, xmax); e++) {
       out += `<text x="${lx(10 ** e)}" y="${H - B + 13}" text-anchor="middle">${fmt(10 ** e)}</text>`;
     }
-    for (const p of [0, ymax / 2, ymax]) out += `<text x="${L - 4}" y="${ly(p) + 3}" text-anchor="end">${pct(p, 0)}</text>`;
-    out += `<text x="${(L + W) / 2}" y="${H - 2}" text-anchor="middle">unserved pallets/day (log scale) — share of ${fmt(demand)} total</text>`;
+    for (const p of [0, ymax / 2, ymax]) out += `<text x="${L - 4}" y="${ly(p) + 3}" text-anchor="end">${pct(p, p && digits)}</text>`;
+    out += `<text x="${(L + W) / 2}" y="${H - 2}" text-anchor="middle">unserved pallets/day (log scale) — share of events that lose more (${fmt(series[0].values.length)} in all)</text>`;
     for (const s of series) {
       const v = s.values.filter((x) => x > 0).sort((a, b) => a - b);
       const N = s.values.length;
+      if (!v.length) continue;
       let d = `M${lx(1)},${ly(v.length / N)}`;
       v.forEach((x, i) => (d += ` H${lx(x)} V${ly((v.length - i - 1) / N)}`));
       out += `<path class="line ${s.cls || ""}" d="${d}"><title>${esc(s.name)}</title></path>`;
     }
-    out += `</svg>`;
-    return out;
+    return `${out}</svg>${twoNetworks("share of events whose loss exceeds a value")}`;
   }
 
   function laneLinks(keys) {
@@ -852,7 +863,7 @@ import * as T from "./timeline.js";
     }));
     Y.edges.forEach((e, i) => (out += `<text x="${6 + i * bw}" y="${H + 13}" text-anchor="${i ? "middle" : "start"}">${short(e)}</text>`));
     for (const y of D.replay.years) {
-      const i = Y.edges.findLastIndex((e) => e <= y.lost[0]);
+      const i = Y.edges.findLastIndex((e) => e <= y.added_up[0]); // what the bars count
       out += `<text class="val" x="${6 + i * bw + bw / 4}" y="${H - (Y.histogram[0][i] / max) * (H - 26) - 5}" text-anchor="middle">${esc((YEAR_NAME[y.id] ?? y.id).split(" ")[0])}</text>`;
     }
     out += `<text x="${W / 2}" y="${H + B - 2}" text-anchor="middle">pallet-days lost in a year (bin edges) — number of simulated years</text></svg>`;
@@ -864,25 +875,26 @@ import * as T from "./timeline.js";
   // ------------------------------------------------------------------ Risk
 
   function renderRisk() {
-    const R = D.risk, demand = D.network.demand, st = R.structure, cutInfo = R.criticality;
-    const crit = lanes.filter((l) => l.critical[1] > 0).sort((a, b) => b.critical[1] - a.critical[1]);
+    const R = D.risk, demand = D.network.demand, st = R.structure;
+    // Expected values are rounded: those of rare events can be 0.
+    const crit = lanes.filter((l) => l.critical[0] > 0).sort((a, b) => b.critical[1] - a.critical[1] || b.critical[0] - a.critical[0]);
     const top = crit.slice(0, 12);
-    const maxC = top.length ? top[0].critical[1] : 1;
+    const maxC = top[0]?.critical[1] || 1;
     const iso = Object.entries(R.isolation_by_pref).sort((a, b) => b[1] - a[1]).slice(0, 10);
-    const maxIso = iso.length ? iso[0][1] : 1;
+    const maxIso = iso[0]?.[1] || 1;
     const depots = st.articulation_points.filter((s) => s.startsWith("depot:"));
     const cores = Object.entries(st.hub_cores).filter(([, k]) => k === st.degeneracy).map(([h]) => siteName(h));
     panel.innerHTML = `
       <div class="box">
         <h2>How much demand does a disaster cut off?</h2>
-        <p class="muted small">${fmt(R.events)} equally likely events applied to the current network (${esc(D.quarters.at(-1).label)}).
+        <p class="muted small">${T.plural(R.events, "equally likely event")} applied to the current network (${esc(D.quarters.at(-1).label)}).
           Unserved demand is the shortfall of the maximum flow from the plants to the delivery points, in pallets per day, on the day of the event;
           lost pallet-days add it up over the event's recovery (see the Annual tab for frequencies).</p>
         <div class="stats">
-          ${stat(fmt(R.expected_unserved, 1), "expected unserved", pct(R.expected_unserved / demand, 2))}
+          ${stat(fmt(R.expected_unserved, 1), "expected unserved", `${pct(R.expected_unserved / demand, 2)} of demand`)}
           ${stat(fmt(R.p95_unserved), "95th percentile")}
           ${stat(fmt(R.p99_unserved), "99th percentile")}
-          ${stat(fmt(R.max_unserved), "worst event", pct(R.max_unserved / demand, 1))}
+          ${stat(fmt(R.max_unserved), "worst event", `${pct(R.max_unserved / demand, 1)} of demand`)}
           ${stat(pct(R.share_with_loss, 1), "events with any loss")}
           ${stat(fmt(R.expected_isolated, 1), "expected cut off", "no route at all")}
           ${stat(fmt(R.expected_lost), "expected lost pallet-days", "per event, until repaired")}
@@ -892,18 +904,17 @@ import * as T from "./timeline.js";
       <div class="box">
         <h3>Critical lanes</h3>
         <p class="muted small">Lanes in <em>every</em> minimum cut when an event leaves capacity short (cut-off demand excluded): the minimal cut (closest to the plants) and the maximal one (closest to the customers, found on a reversed copy of the capacity layer) both contain them, so more capacity on any of them delivers more.
-          The shortfall is split evenly over them. ${cutInfo.shortfall_events === cutInfo.unique ? `The minimum cut was unique in all ${fmt(cutInfo.shortfall_events)} events with a shortfall.` : `The minimum cut was unique in ${fmt(cutInfo.unique)} of ${fmt(cutInfo.shortfall_events)} events with a shortfall.`}
-          ${cutInfo.unattributed ? `${fmt(cutInfo.unattributed, 2)} pallets/day per event stay unattributed: no lane lies in every minimum cut of those events (production rather than lane capacity was short, or bottlenecks lay in series).` : ""} Click a lane for its history.</p>
-        <div class="wide"><table><thead><tr><th>Lane</th><th class="num">Capacity</th><th class="num">Events</th><th>Expected shortfall</th></tr></thead><tbody>
+          The shortfall is split evenly over them. ${claims.cutsText(R.criticality)}${top.length ? " Click a lane for its history." : ""}</p>
+        ${top.length ? `<div class="wide"><table><thead><tr><th>Lane</th><th class="num">Capacity</th><th class="num">Events</th><th>Expected shortfall</th></tr></thead><tbody>
         ${top.map((l) => `<tr class="clickable" data-lane="${l.i}"><td>${laneLinks([[l.u, l.v]])} <span class="muted small">${esc(kindLabel(l.kind))}</span></td>
           <td class="num">${fmt(l.capacity)}</td><td class="num">${fmt(l.critical[0])}</td>
           <td class="bar-cell"><i style="width:${(l.critical[1] / maxC) * 100}%"></i><span>${fmt(l.critical[1], 2)}</span></td></tr>`).join("")}
-        </tbody></table></div>
+        </tbody></table></div>` : R.criticality.shortfall_events ? none("No trunk or depot lane is one of them.") : ""}
       </div>
       <div class="box">
         <h3>Where customers get cut off</h3>
         <p class="muted small">Expected demand per event with no route from any plant, by prefecture (the map's bubbles).</p>
-        <div class="wide"><table><tbody>${iso.map(([p, v]) => `<tr><td>${esc(p)}</td><td class="bar-cell"><i style="width:${(v / maxIso) * 100}%"></i><span>${fmt(v, 1)}</span></td></tr>`).join("")}</tbody></table></div>
+        ${iso.length ? `<div class="wide"><table><tbody>${iso.map(([p, v]) => `<tr><td>${esc(p)}</td><td class="bar-cell"><i style="width:${(v / maxIso) * 100}%"></i><span>${fmt(v, 1)}</span></td></tr>`).join("")}</tbody></table></div>` : none("No event of the main sample cuts a customer off.")}
       </div>
       <div class="box">
         <h3>Single points of failure</h3>
@@ -942,7 +953,7 @@ import * as T from "./timeline.js";
     const W = 440, H = 190, L = 50, B = 34, T = 8, R = 10;
     const pts = series.map((s) => s.curve.map(([x, rate]) => [1 / rate, x]).reverse());
     const all = pts.flat();
-    if (!all.length) return `<p class="small">No event of the sample costs a delivery.</p>`;
+    if (!all.length) return none("No event of the sample costs a delivery.");
     const tmin = Math.min(...all.map((p) => p[0])), tmax = Math.max(...all.map((p) => p[0]));
     const ymax = Math.max(...all.map((p) => p[1])), ymin = Math.max(1, Math.min(...all.map((p) => p[1])));
     const lt0 = Math.floor(Math.log10(tmin)), lt1 = Math.ceil(Math.log10(tmax));
@@ -960,11 +971,12 @@ import * as T from "./timeline.js";
       for (let i = 1; i < p.length; i++) d += ` H${sx(p[i][0])} V${sy(p[i][1])}`;
       out += `<path class="line ${series[j].cls || ""}" d="${d}"><title>${esc(series[j].name)}</title></path>`;
     });
-    return out + `</svg>`;
+    return `${out}</svg>${twoNetworks("an event losing at least this much happens once in so many years on average")}`;
   }
 
   // Rows of two bars (before and after) with a label; values share one scale.
   function pairBars(rows, unit) {
+    if (!rows.length) return none("No event of the sample costs a delivery.");
     const max = Math.max(1e-9, ...rows.flatMap((r) => [r.before, r.after]));
     return `<div class="wide"><table><thead><tr><th>${esc(unit)}</th><th class="num">now</th><th class="num">with the plan</th><th class="bars"><span class="sr">bars</span></th></tr></thead><tbody>
       ${rows.map((r) => `<tr><td>${r.label}</td><td class="num">${fmt(r.before)}</td><td class="num">${fmt(r.after)}</td>
@@ -999,13 +1011,12 @@ import * as T from "./timeline.js";
           The frequencies are <b>illustrative</b> annual rates per hazard and region (below), not a hazard assessment.
           Estimated on a stratified sample, independent of the one that the planner used, of ${claims.sampleText(smp)}</p>
         <div class="stats">
-          ${stat(`${fmt(B.eal)} ± ${fmt(B.eal_se)}`, "EAL now", "pallet-days per year ± standard error")}
-          ${stat(`${fmt(F.eal)} ± ${fmt(F.eal_se)}`, "EAL with the plan", change(B.eal, F.eal))}
+          ${stat(claims.estimate(B.eal, B.eal_se), "EAL now", `pallet-days per year${B.eal_se == null ? ", standard error unknown" : " ± standard error"}`)}
+          ${stat(claims.estimate(F.eal, F.eal_se), "EAL with the plan", change(B.eal, F.eal))}
           ${stat(fmt(B.loss_events_per_year, 1), "events per year with a loss", `of ${fmt(smp.events_per_year, 1)} modelled`)}
           ${stat(`${fmt(B.return_levels["100"])} → ${fmt(F.return_levels["100"])}`, "100-year loss", "pallet-days, one event")}
         </div>
         ${returnChart([{ name: "current network", curve: B.curve, cls: "" }, { name: "with the portfolio", curve: F.curve, cls: "after" }])}
-        <p class="legend-inline small"><span style="color:var(--accent)">━</span> current network · <span style="color:var(--add)">━</span> with the portfolio — an event losing at least this much happens once in so many years on average</p>
       </div>
       <div class="box">
         <h3>Return levels</h3>
@@ -1206,7 +1217,7 @@ import * as T from "./timeline.js";
         · <button class="mini" id="zoom-event">Zoom to the event</button>${eventTimeline(id).goods ? "" : `
         · its replay shows lanes, sites and cut-off customers; ${claims.goodsText(Object.keys(D.replay.events).length, D.meta.params)}`}</p>
       <div class="stats">
-        ${stat(fmt(e.unserved), "unserved pallets/day", pct(e.unserved / N.demand, 2))}
+        ${stat(fmt(e.unserved), "unserved pallets/day", `${pct(e.unserved / N.demand, 2)} of demand`)}
         ${stat(fmt(e.isolated), "cut off from every plant")}
         ${stat(fmt(Math.max(0, shortfall)), "short of capacity")}
         ${stat(`${fmt(e.lead, 1)} min`, "mean lead time", `${signed(e.lead - base.lead_mean, 1)} min`)}
@@ -1329,14 +1340,14 @@ import * as T from "./timeline.js";
   // ------------------------------------------------------------------ Plan
 
   function renderPlan() {
-    const P = D.plan, demand = D.network.demand;
+    const P = D.plan;
     const byId = new Map(P.projects.map((p) => [p.id, p]));
     const status = new Map();
     for (const s of P.steps) status.set(s.project, s.result);
     const chosen = new Set(P.portfolio);
     const colors = ["var(--add)", "color-mix(in srgb, var(--add) 70%, var(--accent))", "color-mix(in srgb, var(--add) 45%, var(--accent))", "color-mix(in srgb, var(--add) 25%, var(--accent))", "var(--accent)", "var(--proposed)"];
     const budget = P.portfolio
-      .map((id, i) => `<i style="width:${(byId.get(id).cost / P.budget) * 100}%;background:${colors[i % colors.length]}" title="${esc(byId.get(id).name)}: ¥${byId.get(id).cost}B"></i>`)
+      .map((id, i) => `<i style="width:${(byId.get(id).cost / Number(P.budget)) * 100}%;background:${colors[i % colors.length]}" title="${esc(byId.get(id).name)}: ¥${byId.get(id).cost}B"></i>`)
       .join("");
     const before = P.risk_before, after = P.risk_after;
     const steps = P.steps
@@ -1384,27 +1395,25 @@ import * as T from "./timeline.js";
           ${stat(`${fmt(before.p99_unserved)} → ${fmt(after.p99_unserved)}`, "99th percentile")}
           ${stat(`${pct(before.share_with_loss, 0)} → ${pct(after.share_with_loss, 0)}`, "events with loss")}
         </div>
-        <p class="muted small">Per-event figures over the ${fmt(before.events)} events of the main sample, none of which the planner used; the annual ones on a second stratified sample of ${fmt(A.sample.events)} events.</p>
-        ${exceedance([{ name: "current network", values: events.map((e) => e.unserved), cls: "" }, { name: "with the portfolio", values: events.map((e) => e.after), cls: "after" }], demand)}
-        <p class="legend-inline small"><span style="color:var(--accent)">━</span> current network · <span style="color:var(--add)">━</span> with the portfolio — share of events whose loss exceeds a value</p>
+        <p class="muted small">Per-event figures over the ${T.plural(before.events, "event")} of the main sample, none of which the planner used; the annual ones on a second stratified sample of ${fmt(A.sample.events)} events.</p>
+        ${exceedance([{ name: "current network", values: events.map((e) => e.unserved), cls: "" }, { name: "with the portfolio", values: events.map((e) => e.after), cls: "after" }])}
       </div>
       <div class="box">
         <h3>How good is the greedy portfolio?</h3>
         <p class="muted small">${claims.searchText(X)}</p>
         <div class="wide"><table id="exact"><thead><tr><th class="num">Budget</th><th class="num">Greedy EAL</th><th class="num">Lowest EAL found</th><th class="num">Greedy gap</th><th class="num">Plans evaluated</th><th>Search</th></tr></thead><tbody>${exactRows}</tbody></table></div>
         <p class="small" id="verdict">${claims.verdict(full, names)}</p>
-        <p class="small">The lazy greedy (CELF), which re-evaluates a project only when its gain from an earlier round could still lead, evaluated ${fmt(P.lazy.trials)} merged plans after the standalone ones instead of ${fmt(P.greedy_trials)}, and ${P.lazy.same ? "chose the same portfolio" : `chose ${names(P.lazy.portfolio)} (EAL ${fmt(P.lazy.eal)})`}.
-          Its shortcut is exact only if a project never gains more once others are built, which projects that complement each other violate.</p>
+        <p class="small" id="lazy">${claims.lazyText(P, names)}</p>
         <p class="muted small">Screening: a project can only help at a checkpoint where one of its lanes crosses the plan's minimum cut, so ${fmt(screen.screened)} event checkpoints were skipped and ${fmt(screen.evaluated)} evaluated,
           each as a branch of the plan's own state there; ${fmt(screen.checked)} of them were rebuilt from scratch and compared.</p>
       </div>
       <div class="box"><h3>Greedy rounds</h3><ol class="steps">${steps}</ol></div>
       <div class="box">
         <h3>Candidate projects on their own</h3>
-        <p class="muted small">Gain = EAL reduction in pallet-days per year ± its standard error, from the events of the planning sample in which the project helps${claims.isComplete(smp) ? " (rare ones included)" : ""};
+        <p class="muted small">Gain = EAL reduction in pallet-days per year${smp.single_strata ? "" : " ± its standard error"}, from the events of the planning sample in which the project helps${claims.isComplete(smp) ? " (rare ones included)" : ""};
           states = event checkpoints at which the project crossed the cut and was evaluated. Hover a row to see the project on the map, or click it to keep it there.</p>
         <div class="wide"><table><thead><tr><th>Project</th><th class="num">¥B</th><th class="num">Gain</th><th class="num">per ¥B</th><th class="num">Events</th><th class="num">States</th><th></th></tr></thead><tbody>
-          ${projects.map((p) => `<tr class="clickable${S.project === p.id ? " active" : ""}" data-project="${p.id}" title="${esc(p.note)}"><td><button type="button" class="link" aria-pressed="${S.project === p.id}">${esc(p.name)}</button></td><td class="num">${fmt(p.cost)}</td><td class="num">${fmt(p.gain)} <span class="muted">± ${fmt(p.gain_se)}</span></td><td class="num">${fmt(p.gain_per_billion_yen, 1)}</td><td class="num">${fmt(p.events_with_gain)}</td><td class="num">${fmt(p.evaluated)}</td><td>${label(p.id)}</td></tr>`).join("")}
+          ${projects.map((p) => `<tr class="clickable${S.project === p.id ? " active" : ""}" data-project="${p.id}" title="${esc(p.note)}"><td><button type="button" class="link" aria-pressed="${S.project === p.id}">${esc(p.name)}</button></td><td class="num">${fmt(p.cost)}</td><td class="num">${fmt(p.gain)}${p.gain_se == null ? "" : ` <span class="muted">± ${fmt(p.gain_se)}</span>`}</td><td class="num">${fmt(p.gain_per_billion_yen, 1)}</td><td class="num">${fmt(p.events_with_gain)}</td><td class="num">${fmt(p.evaluated)}</td><td>${label(p.id)}</td></tr>`).join("")}
         </tbody></table></div>
       </div>`;
     for (const tr of panel.querySelectorAll("tr[data-project]")) {
@@ -1489,7 +1498,7 @@ import * as T from "./timeline.js";
   function familyBars(rows) {
     const max = Math.max(1e-9, ...rows.flatMap((r) => [r.single, r.multi]));
     return `<div class="wide"><table><thead><tr><th>Event</th><th class="num">one commodity</th><th class="num">families</th><th class="num">gap</th><th class="bars"><span class="sr">bars</span></th></tr></thead><tbody>
-      ${rows.map((r) => `<tr class="clickable" data-event="${r.id}"><td><a href="#events/${r.id}">${r.label}</a></td><td class="num">${fmt(r.single)}</td><td class="num">${fmt(r.multi, r.multi % 1 ? 1 : 0)}</td>
+      ${rows.map((r) => `<tr class="clickable" data-event="${r.id}"><td><a href="#events/${r.id}">${r.label}</a></td><td class="num">${fmt(r.single)}</td><td class="num">${fmt1(r.multi)}</td>
         <td class="num">${r.multi > r.single ? signed(r.multi - r.single, (r.multi - r.single) % 1 ? 1 : 0) : "="}</td>
         <td class="pair" aria-hidden="true"><i style="width:${(r.single / max) * 100}%"></i><i class="multi" style="width:${(r.multi / max) * 100}%"></i></td></tr>`).join("")}
     </tbody></table></div>`;
@@ -1526,7 +1535,7 @@ import * as T from "./timeline.js";
         <div class="stats">
           ${stat(fmt(s.events), "reference events", "the worst ones and the worst of each kind")}
           ${stat(`${fmt(s.mean_single, 1)} → ${fmt(s.mean_multi, 1)}`, "mean unserved", "one commodity → families, pallets/day")}
-          ${stat(`${fmt(s.worse)} / ${fmt(s.events)}`, "events worse under families", `up to ${fmt(s.max_gap, s.max_gap % 1 ? 1 : 0)} pallets/day more (${pct(s.max_gap / demand, 1)} of demand)`)}
+          ${stat(`${fmt(s.worse)} / ${fmt(s.events)}`, "events worse under families", `up to ${fmt1(s.max_gap)} pallets/day more (${pct(s.max_gap / demand, 1)} of demand)`)}
           ${stat(`${fmt(s.mean_single_after, 1)} → ${fmt(s.mean_multi_after, 1)}`, "with the plan", `${T.plural(s.worse_after, "event")} still worse`)}
         </div>
       </div>
@@ -1539,7 +1548,7 @@ import * as T from "./timeline.js";
         <h3>Which family falls short</h3>
         <p class="muted small">The events with the largest gaps, by family (unserved pallets/day under families).</p>
         <div class="wide"><table><thead><tr><th>Event</th>${F.families.map((f) => `<th class="num">${esc(f.name)}</th>`).join("")}<th class="num">one commodity</th></tr></thead><tbody>
-        ${gapRows.map((r) => `<tr class="clickable" data-event="${r.id}"><td><a href="#events/${r.id}">${label(r.id)}</a></td>${F.families.map((f) => `<td class="num">${fmt(r.families[f.id], r.families[f.id] % 1 ? 1 : 0)}</td>`).join("")}<td class="num">${fmt(r.single)}</td></tr>`).join("") || `<tr><td colspan="${F.families.length + 2}" class="muted">No event is worse under families.</td></tr>`}
+        ${gapRows.map((r) => `<tr class="clickable" data-event="${r.id}"><td><a href="#events/${r.id}">${label(r.id)}</a></td>${F.families.map((f) => `<td class="num">${fmt1(r.families[f.id])}</td>`).join("")}<td class="num">${fmt(r.single)}</td></tr>`).join("") || `<tr><td colspan="${F.families.length + 2}" class="muted">No event is worse under families.</td></tr>`}
         </tbody></table></div>
       </div>
       <div class="box">
@@ -1559,7 +1568,7 @@ import * as T from "./timeline.js";
       <div class="box">
         <h3>Solver</h3>
         <p class="small muted">${fmt(sol.solves)} exact multicommodity flows of ${fmt(sol.commodities)} commodities (family × delivery point) each: median ${fmt(sol.seconds_median, 2)} s
-          (${fmt(sol.seconds_total, 1)} s in all, at most ${fmt(sol.seconds_max, 2)} s), ${fmt(sol.rounds_median)} pricing rounds, ${fmt(sol.columns_median)} paths and ${fmt(sol.rows_median)} rows in the master problem (medians).
+          (${fmt(sol.seconds_total, 1)} s in all, at most ${fmt(sol.seconds_max, 2)} s), ${fmt1(sol.rounds_median)} pricing ${sol.rounds_median === 1 ? "round" : "rounds"}, ${fmt1(sol.columns_median)} paths and ${fmt1(sol.rows_median)} rows in the master problem (medians).
           The floating-point simplex found an exactly optimal basis in ${fmt(sol.float_basis_exact)} of ${fmt(sol.solves)} solves (${fmt(sol.exact_pivots)} exact pivots in all); every result's value equals the bound its certificate proves.</p>
       </div>`;
     for (const tr of panel.querySelectorAll("tr[data-event]")) tr.addEventListener("click", () => go("events", Number(tr.dataset.event)));
@@ -1584,7 +1593,7 @@ import * as T from "./timeline.js";
   // ------------------------------------------------------------------ Engine
 
   function renderEngine() {
-    const E = D.engine, M = D.meta, P = D.plan;
+    const E = D.engine, M = D.meta;
     const parts = E.parts_us_median;
     const partName = { max_flow: "max flow (capacity layer)", sssp: "shortest paths (time layer)", connectivity: "fragments (derived; scratch: connectivity index)", kpi: "KPI update", total: "total per evaluation" };
     const rec = E.recovery, chainModes = rec.modes, frag = E.fragments, played = D.replay.work;
@@ -1601,6 +1610,8 @@ import * as T from "./timeline.js";
       })
       .join("");
     const stages = Object.entries(M.stages);
+    const options = claims.optionsText(M.params);
+    const lines = options.flatMap((_, i) => (i % 3 ? [] : [`  ${esc(options.slice(i, i + 3).join(" "))}`]));
     const smax = Math.max(...stages.map(([, s]) => s));
     panel.innerHTML = `
       <div class="box">
@@ -1609,7 +1620,7 @@ import * as T from "./timeline.js";
         <div class="stats">
           ${stat(fmt(E.snapshots), "snapshots committed")}
           ${stat(fmt(E.evaluations), "event evaluations")}
-          ${stat(fmt(E.merges), "three-way merges", `${fmt(E.conflicts)} conflicts`)}
+          ${stat(fmt(E.merges), "successful three-way merges", T.plural(E.conflicts, "conflict"))}
           ${stat(fmt(E.cache_hits), "digest cache hits")}
           ${stat(`${fmt(E.checked)} / ${fmt(E.checked)}`, "recomputed and equal")}
           ${stat(`${fmt(M.seconds, 1)} s`, "whole pipeline")}
@@ -1652,9 +1663,9 @@ import * as T from "./timeline.js";
         <pre><code>git clone https://github.com/yoichiozaki/chronograph &amp;&amp; cd chronograph
 uv build --wheel --out-dir dist                  # builds the Rust extension
 uv venv .venv &amp;&amp; uv pip install --python .venv dist/chronograph_vg-*.whl
-PYTHONPATH=examples .venv/bin/python -m resilience_lab --out report.json
-PYTHONPATH=examples .venv/bin/python -m resilience_lab --help   # seed, events, budget, …</code></pre>
-        <p class="muted small">Parameters of this report: seed ${esc(M.params.seed)}, ${fmt(M.params.events)} events, ${fmt(M.params.quarter_events)} per quarter, stratified samples of ${fmt(M.params.plan_events)} events${M.params.plan_floor ? ` plus at least ${fmt(M.params.plan_floor)} per stratum` : ""} (${fmt(P.sample.events)} events each), budget ¥${fmt(P.budget)}B, every ${fmt(M.params.check_every)}th evaluation recomputed.</p></div>`;
+PYTHONPATH=examples .venv/bin/python -m resilience_lab --out report.json \\
+${lines.join(" \\\n")}</code></pre>
+        <p class="muted small">These are the parameters of this report: the command makes it again, with other timings. <code>--help</code> says what they mean.</p></div>`;
     map.reset();
     map.legend([
       ["var(--edge)", "expressway"],
@@ -1676,7 +1687,7 @@ PYTHONPATH=examples .venv/bin/python -m resilience_lab --help   # seed, events, 
       s += `<circle class="node" cx="${x}" cy="${y0}" r="7"><title>${esc(Q[i].label)} · ${esc(Q[i].version_id)}</title></circle>`;
       s += `<text class="muted" x="${x}" y="${y0 + 22}" text-anchor="middle">${esc(Q[i].label.replace(/^20/, "’"))}</text>`;
     }
-    s += `<text class="muted" x="${xq(0) - 8}" y="${y0 - 36}">${fmt(M.quarter_events)} event branches per quarter (${fmt(M.events)} on the latest)</text>`;
+    s += `<text class="muted" x="${xq(0) - 8}" y="${y0 - 36}">${T.plural(M.quarter_events, "event branch", "event branches")} per quarter (${fmt(M.events)} on the latest)</text>`;
     const last = xq(Q.length - 1);
     const projects = P.projects.length;
     const py = 150, px0 = 40, pdx = (W - 80) / (projects - 1);
@@ -1686,9 +1697,9 @@ PYTHONPATH=examples .venv/bin/python -m resilience_lab --help   # seed, events, 
       s += `<circle class="node proj" cx="${x}" cy="${py}" r="5"><title>${esc(P.projects[i].name)} · ${esc(P.projects[i].version_id)}</title></circle>`;
     }
     s += `<text class="muted" x="${px0 - 10}" y="${py + 22}">${fmt(projects)} project branches; their event states branch from the plan's own</text>`;
-    const my = 215, merged = P.steps.filter((x) => x.result === "merged"), conflicts = P.steps.filter((x) => x.result === "conflict");
-    const mx0 = 40, mdx = Math.min(80, (W - 140) / Math.max(1, merged.length));
-    s += `<text class="muted" x="${mx0 - 10}" y="${my - 16}">portfolio: ${fmt(D.engine.merges)} three-way merges tried, ${fmt(merged.length)} kept, ${fmt(conflicts.length)} conflicts</text>`;
+    const my = 215, merged = P.steps.filter((x) => x.result === "merged");
+    const mx0 = 54, mdx = Math.min(80, (W - 140) / Math.max(1, merged.length)); // room for half a name on the left
+    s += `<text class="muted" x="${px0 - 10}" y="${my - 16}">${claims.mergesText(P)}</text>`;
     merged.forEach((m, i) => {
       const x = mx0 + i * mdx;
       if (i) s += `<line class="edge" x1="${x - mdx + 7}" y1="${my}" x2="${x - 7}" y2="${my}"/>`;

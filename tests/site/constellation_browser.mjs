@@ -141,6 +141,38 @@ await browserChecks(
     await evaluate(click("#first-hop"));
     await until(`${text("branch-note")}.startsWith("1 of 4,408 satellites is gone.")`, "a lost satellite");
     check("a single satellite can be taken out", true);
+    // What that means is told for the city that the routes start from, at rest too, and not where old tables are
+    // in use.
+    await until(`/ further away| cut off|No route has become longer/.test(${text("branch-note")})`, "what the lost satellite means");
+    await evaluate(click("#play"));
+    await until(`${text("pace")} === "paused"`, "the pause");
+    const start = await evaluate(`document.querySelector("[data-source]").textContent`);
+    const meanings = [];
+    for (const [name, mode] of [[start, "follow"], ["Tokyo", "follow"], ["Sydney", "follow"], [start, "refresh"], [start, "follow"]]) {
+      await evaluate(`(() => { const s = document.getElementById("source"); s.value = [...s.options].find((o) => o.text === "${name}").value; s.dispatchEvent(new Event("change")); })()`);
+      await evaluate(click(`input[value="${mode}"]`));
+      await until(`document.querySelector("[data-source]").textContent === "${name}" && ${text("mode-note")}.startsWith("${mode === "follow" ? "Every change moves" : "Until the next refresh"}")`, `${name} in the mode ${mode}`);
+      await t.sleep(300);
+      meanings.push((await evaluate(text("branch-note"))).replace("1 of 4,408 satellites is gone. ", ""));
+    }
+    // So does the card of a city, for as long as it is open: click on one that has a label, and go back in time.
+    const place = await evaluate(`(() => {
+      const label = [...document.querySelectorAll("#labels span:not(.source)")].find((e) => e.style.visibility === "visible"), [x, y] = label.style.transform.match(/-?[\\d.]+/g).map(Number), stage = document.getElementById("globe").getBoundingClientRect();
+      return { name: label.querySelector("b").textContent, x: stage.left + x - 9, y: stage.top + y + 11 };
+    })()`);
+    for (const type of ["mousePressed", "mouseReleased"]) await t.mouse(type, place.x, place.y);
+    const card = () => evaluate(`({ open: !document.getElementById("card").hidden, title: document.querySelector("#card h3")?.textContent, note: document.querySelector("#card p")?.textContent, row: [...document.querySelectorAll("#routes tr")].find((r) => r.firstChild.textContent === ${JSON.stringify(place.name)})?.children[1].textContent })`);
+    const cards = [await card()];
+    await evaluate(`document.getElementById("strip").focus()`);
+    for (const back of ["PageDown", "PageDown", "End"]) {
+      await t.key(back);
+      await t.sleep(400);
+      cards.push(await card());
+    }
+    const same = ({ open, title, note, row }) => open && title === place.name && (row === "cut off" ? note === "Cut off." : note === `${row} from ${start}.`);
+    check("the card of a city tells of the version on display", cards.every(same) && new Set(cards.map((c) => c.note)).size > 1 && cards[3].note === cards[0].note, JSON.stringify([place, cards]));
+    await t.key("Escape");
+    check("what it means belongs to the city and the mode on display", meanings[0] !== "" && meanings[0] === meanings[4] && meanings[3] === "" && new Set(meanings.slice(0, 3)).size > 1, JSON.stringify([start, meanings]));
 
     // The keyboard: the timeline, the globe.
     await evaluate(`document.getElementById("strip").focus()`);
@@ -259,8 +291,19 @@ await browserChecks(
     await evaluate(`(() => { const f = document.getElementById("version"); f.value = ""; f.dispatchEvent(new Event("change")); })()`);
     await t.sleep(200);
     check("a field that is left empty shows the version again", (await display()).version === String(Number(before.version) - 1), (await display()).version);
+    // The version that was chosen stays when its line is selected once more, and when the branch goes.
+    await evaluate(click('[data-line="0"]'));
+    await until(`document.getElementById("app").dataset.shown === "0"`, "the network as it is");
+    await evaluate(`(() => { const f = document.getElementById("version"); f.value = "18239"; f.dispatchEvent(new Event("change")); })()`);
+    const own = await shows(18239, "2 of 3 in this microsecond", "version 18,239 of the network as it is");
+    const stayed = [];
+    for (const selector of ['[data-line="0"]', '[data-line="1"]', '[data-line="0"]', "#discard"]) {
+      await evaluate(click(selector));
+      await t.sleep(300);
+      stayed.push(await display());
+    }
+    check("a chosen version stays when its line is selected again, and without the branch", stayed.every(({ version, change, clock }) => version === "18239" && change === own.change && clock === own.clock) && (await evaluate(`document.getElementById("branch-row").hidden`)), JSON.stringify([own, ...stayed]));
     // At the ends the buttons do nothing, and keep the focus.
-    await evaluate(click("#discard"));
     await evaluate(`(() => { const f = document.getElementById("version"); f.value = "0"; f.dispatchEvent(new Event("change")); document.getElementById("back").focus(); })()`);
     await shows(0, "The launch", "the launch");
     await t.key(" ");

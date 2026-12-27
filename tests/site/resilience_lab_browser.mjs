@@ -1,10 +1,11 @@
 // Headless browser check of the Resilience Lab's playback on the built site (see browser.mjs).
 //
-//   node tests/site/resilience_lab_browser.mjs [site directory, default build/site]
+//   node tests/site/resilience_lab_browser.mjs [site directory, default build/site] [report.json ...]
 //
 // It watches the first replay play by itself, then works the time axis with the keyboard, the mouse,
 // a finger and the page's own buttons in every view that has one. What the map and the panel show is compared
-// with the report. The playback logic has tests of its own (resilience_lab.mjs).
+// with the report. The playback logic has tests of its own (resilience_lab.mjs). Further reports, made with
+// other parameters, are loaded in place of the site's: every view must have numbers for them, too.
 
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -133,6 +134,21 @@ await browserChecks(page, async (t) => {
   check("the list marks the event", worst.marked === worst.i, JSON.stringify(worst));
   await evaluate(`window.lab.player.seek(1e9)`);
   check("the year loses what the report says", (await live("now.lost")) === fmt(year.lost[0]) && (await live("plan.lost")) === fmt(year.lost[1]));
+  // While the next event strikes, the losses of the ones before stand still; they do not go back.
+  const lostBy = (rows, day) => rows.reduce((sum, [from, unserved], i) => sum + unserved * Math.max(0, Math.min(day, rows[i + 1]?.[0] ?? day) - from), 0);
+  const moved = [];
+  for (const y of report.replay.years) {
+    await press(`[data-scenario="${y.id}"]`);
+    const shown = await evaluate(`(() => {
+      const { player } = window.lab, lost = (clock) => (player.seek(clock), ["now", "plan"].map((n) => document.querySelector('[data-live="' + n + '.lost"]').textContent).join(" "));
+      return player.timeline.segments.filter((s) => s.type === "strike").map((s) => [s.start, s.start + s.seconds / 2, s.start + s.seconds].map(lost));
+    })()`);
+    [...new Set(y.events.map((e) => e[0]))].forEach((day, i) => {
+      const lost = [y.now, y.plan].map((rows) => fmt(lostBy(rows, day))).join(" ");
+      if (shown[i].some((x) => x !== lost)) moved.push(`${y.id}, day ${day}: ${shown[i].join(", then ")} instead of ${lost}`);
+    });
+  }
+  check("what is lost so far stands still while an event strikes", moved.length === 0, moved.join("; "));
 
   // Any event can be replayed, with or without computed goods.
   const local = report.events.rows.find((row) => !report.replay.events[row[column.id]] && row[column.failed].length > 1 && row[column.isolated] > 0);
@@ -295,6 +311,15 @@ await browserChecks(page, async (t) => {
   const last = report.plan.exact.at(-1);
   const own = await given("() => {}");
   check("the plan calls a portfolio the best one if that is proved", optimal.test(own.verdict) === last.proved && own.search.every(([gap, how], i) => report.plan.exact[i].proved === (how === "optimal") && report.plan.exact[i].proved === !gap.startsWith("≤")), JSON.stringify(own));
+  const { standalone, greedy, lazy } = report.plan.trials;
+  check("both planners are counted from the projects on their own", (await text("#lazy")).startsWith(`Both planners start from the ${standalone} projects evaluated on their own. From there the greedy one evaluated ${greedy} merged plans.`) && (await text("#lazy")).includes(`, evaluated ${lazy} and chose`) && standalone + greedy === report.plan.greedy_trials, await text("#lazy"));
+  // The axes of the exceedance curve: pallets, and a share of the events, not of the demand.
+  const losses = report.events.rows.map((row) => row[column.unserved]), hurt = losses.filter((n) => n > 0).length / losses.length;
+  const axes = await evaluate(`[...document.querySelectorAll('svg[aria-label="Loss exceedance curve"] text')].map((e) => e.textContent)`);
+  check("the exceedance curve says that it counts events", axes.at(-1) === `unserved pallets/day (log scale) — share of events that lose more (${fmt(losses.length)} in all)` && axes.at(-2) === `${(100 * hurt).toFixed(0)}%` && losses.length !== report.network.demand && !axes.join().includes(fmt(report.network.demand)), JSON.stringify(axes));
+  await press("#tab-risk");
+  const cards = await evaluate(`[...document.querySelectorAll("#panel .stat")].map((e) => e.textContent).filter((x) => /(expected unserved|worst event)/.test(x))`);
+  check("and the cards that their percentages are shares of the demand", cards.join() === [[report.risk.expected_unserved, 1, "expected unserved", 2], [report.risk.max_unserved, 0, "worst event", 1]].map(([n, d, label, digits]) => `${n.toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d })}${label} · ${((100 * n) / report.network.demand).toFixed(digits)}% of demand`).join(), JSON.stringify(cards));
   const skipped = await given(`({ plan, meta }) => { meta.params.exact_limit = 0; for (const row of plan.exact) Object.assign(row, { best: row.greedy, nodes: 0, proved: false, gap: 0.1021 }); }`);
   check("without a search it does not", skipped.verdict === `At ¥${last.budget}B nobody has looked for a better portfolio than the greedy one. The greedy portfolio saves at least 89.7% of what the best one does.` && skipped.search.every((row) => row.join() === "≤ 10.3%,no search: bound"), JSON.stringify(skipped));
   const halted = await given(`({ plan, meta }) => { meta.params.exact_limit = 40; Object.assign(plan.exact.at(-1), { nodes: 40, proved: false, gap: 0.15 }); }`);
@@ -314,10 +339,79 @@ await browserChecks(page, async (t) => {
     quiet.push(await evaluate(`({ curves: document.querySelectorAll("#panel path.line").length, text: document.getElementById("panel").textContent })`));
   }
   check("a sample without losses has no curve", quiet.map((x) => x.curves).join() === "1,0" && quiet[0].text.includes("−100%") && quiet[1].text.includes("±0%") && quiet[1].text.includes("No event of the sample costs a delivery."), JSON.stringify(quiet).slice(0, 900));
+  // The main sample can be as quiet, or miss a single pallet on one day, which rounds to nothing in the
+  // figures per event. Nothing divides by a loss that is not there, in any view.
+  const VIEWS = ["replay", "events", "risk", "annual", "history", "plan", "families", "engine"];
+  const views = async () => {
+    const seen = { odd: [] };
+    for (const tab of VIEWS) {
+      await press(`#tab-${tab}`);
+      seen[tab] = (await text("#panel")).replace(/\s+/g, " ");
+      const odd = await evaluate(`[document.querySelector("#panel").textContent, ...[...document.querySelectorAll("#panel *, #map *, #strip *")].flatMap((e) => [...e.attributes].map((a) => a.name + "=" + a.value))].filter((x) => /NaN|Infinity|undefined/.test(x)).map((x) => x.slice(0, 60))`);
+      seen.odd.push(...odd.map((x) => `${tab}: ${x}`));
+      if (tab === "plan") seen.chart = await evaluate(`(() => { const svg = document.querySelector('svg[aria-label="Loss exceedance curve"]'); return svg && { texts: [...svg.querySelectorAll("text")].slice(0, -1).map((e) => e.textContent), lines: [...svg.querySelectorAll("path")].map((e) => e.getAttribute("d")) }; })()`);
+    }
+    return seen;
+  };
+  const costing = (before, after) => `({ events, geo, risk }) => {
+    const at = Object.fromEntries(events.columns.map((name, i) => [name, i]));
+    events.rows.forEach((row, i) => {
+      for (const name of ["unserved", "unserved_after", "isolated", "lost", "lost_after", "short_days"]) row[at[name]] = 0;
+      if (!i) for (const [name, n] of [["unserved", ${before}], ["lost", ${before}], ["unserved_after", ${after}], ["lost_after", ${after}]]) row[at[name]] = n;
+    });
+    geo.lanes.forEach((lane, i) => (lane.critical = [i ? 0 : ${before}, 0]));
+    Object.assign(risk, { max_unserved: ${before}, isolation_by_pref: ${before} ? { Okinawa: 0 } : {} });
+    Object.assign(risk.criticality, { shortfall_events: ${before}, unique: ${before}, unattributed: 0 });
+  }`;
+  const [nothing, today, always] = [[0, 0], [1, 0], [1, 1]].map(([before, after]) => costing(before, after));
+  await given(nothing);
+  const without = await views();
+  check("a main sample without losses has no curve, and every view says what there is not", !without.odd.length && !without.chart && without.plan.includes("No event of the main sample costs a delivery.") && !without.plan.includes("share of events whose loss exceeds") && ["No event of the main sample leaves capacity short.", "No event of the main sample cuts a customer off."].every((x) => without.risk.includes(x)) && !/Expected shortfall|Click a lane/.test(without.risk), JSON.stringify([without.odd, without.chart, without.risk]));
+  const least = [];
+  for (const change of [today, always]) {
+    await given(change);
+    least.push(await views());
+  }
+  check("one pallet in one event is a curve with numbers", least.every((x) => !x.odd.length && x.risk.includes("The minimum cut was unique in the only event with a shortfall.")) && least.map((x) => x.chart?.lines.length).join() === "1,2" && least[0].chart.texts.join() === "1,10,0%,0.025%,0.050%", JSON.stringify(least.map((x) => [x.odd, x.chart])));
+  await given(`({ annual, replay }) => { for (const side of ["before", "after"]) Object.assign(annual[side], { eal: 0, eal_se: 0, curve: [] }); replay.simulated.years = 1; }`);
   await press("#tab-replay");
   await press(`[data-scenario="disaster"]`);
   const alone = (await text("#panel")).replace(/\s+/g, " ");
+  // Years are ranked by what their events lose one by one. Damage that overlaps loses another amount in the
+  // replay, and the rank, like the place in the chart, belongs to the former.
+  await given(`({ replay }) => {
+    const y = replay.years.find((x) => x.id === "disaster"), place = replay.simulated.percentiles.find(([q]) => q === y.percentile);
+    y.added_up = [150_000, 25_000];
+    place[1] = 150_000;
+  }`);
+  await press("#tab-replay");
+  await press(`[data-scenario="disaster"]`);
+  await evaluate(`window.lab.player.seek(1e9)`);
+  const placed = (await text("#panel .muted.small")).replace(/\s+/g, " ");
+  const bins = await evaluate(`(() => {
+    const chart = document.querySelector('svg[aria-label^="Simulated years by"]'), middle = (e) => Number(e.getAttribute("x")) + Number(e.getAttribute("width")) / 2;
+    const bars = [...chart.querySelectorAll("rect:not(.after)")].map((e) => [middle(e), e.textContent.match(/years lose ([\\d,]+)/)[1]]);
+    return Object.fromEntries([...chart.querySelectorAll("text.val")].map((e) => [e.textContent, bars.find(([x]) => Math.abs(x - Number(e.getAttribute("x"))) < 3)?.[1]]));
+  })()`);
+  check("a year is ranked by the sum of its events, beside what they lose together", placed.includes(`Counted one by one, its events lose 150,000 pallet-days on today's network. At most one in 100 of the ${fmt(report.replay.simulated.years)} simulated years loses more.`) && placed.includes(`Until the last repair it costs ${fmt(year.lost[0])} pallet-days on today's network and ${fmt(year.lost[1])} with the plan`) && (await live("now.lost")) === fmt(year.lost[0]) && bins.Disaster === "100,000", JSON.stringify([placed, bins]));
   check("a single year is not compared with others", alone.includes("It is the only year that was simulated.") && alone.includes("1 simulated year: ") && !/simulated years lose|Half of the years/.test(alone), alone.slice(0, 900));
+
+  // The engine's counters are of the whole run, those of the diagram of the greedy planner alone.
+  await press("#tab-engine");
+  const { steps } = report.plan, ended = (result) => steps.filter((s) => s.result === result).length;
+  const counters = await evaluate(`[...document.querySelectorAll("#panel .stat, .vgraph text")].map((e) => e.textContent).filter((x) => x.includes("three-way merge"))`);
+  check("merges are counted for the run or for the planner, not mixed", counters.join("; ") === `${fmt(report.engine.merges)}successful three-way merges · ${fmt(report.engine.conflicts)} conflicts; greedy planner: ${fmt(report.plan.greedy_trials + ended("conflict") + ended("over budget"))} three-way merges tried, ${ended("merged")} kept, ${ended("conflict")} conflicts`, JSON.stringify(counters));
+
+  // Medians of the solver's work can lie halfway between two counts.
+  const work = async () => {
+    await press("#tab-families");
+    return (await text("#panel")).replace(/\s+/g, " ").match(/s max\), (.*?) in the master problem|, ([\d.,]+ pricing rounds?, .*?) in the master problem/)?.slice(1).find(Boolean);
+  };
+  const { solver } = report.families, medians = [await work()];
+  await given(`({ families }) => Object.assign(families.solver, { rounds_median: 1.5, columns_median: 5964.5, rows_median: 1513.5 })`);
+  medians.push(await work());
+  const decimal = (n) => n.toLocaleString("en-US", { minimumFractionDigits: n % 1 ? 1 : 0, maximumFractionDigits: 1 });
+  check("a median between two counts keeps its half", medians.join("; ") === `${decimal(solver.rounds_median)} pricing ${solver.rounds_median === 1 ? "round" : "rounds"}, ${decimal(solver.columns_median)} paths and ${decimal(solver.rows_median)} rows; 1.5 pricing rounds, 5,964.5 paths and 1,513.5 rows`, JSON.stringify(medians));
 
   // One of something is not called several.
   const trunk = (i) => ["road", "fixed", "sea"].includes(report.geo.lanes[i].kind);
@@ -394,4 +488,39 @@ await browserChecks(page, async (t) => {
   const touched = (await player("clock")) / (await player("timeline.seconds"));
   await t.touch("touchEnd");
   check("a finger drags the playhead without scrolling the page", Math.abs(touched - 0.76) < 0.03 && (await evaluate("scrollY")) === axis.top && !(await player("playing")), String(touched));
+
+  // Reports with other parameters: whatever the network and its events are, every view has numbers, the
+  // years begin with everything delivered, and the counters end with the losses of the report.
+  for (const file of process.argv.slice(3)) {
+    const raw = readFileSync(file, "utf8"), other = JSON.parse(raw);
+    const undo = await t.before(`const get = window.fetch; window.fetch = (...request) => (String(request[0]).endsWith("data.json") ? Promise.resolve(new Response(${JSON.stringify(raw)})) : get(...request));`);
+    await load("replay");
+    await undo();
+    const { odd } = await views(), wrong = [];
+    await press("#tab-replay");
+    for (const y of other.replay.years) {
+      await press(`[data-scenario="${y.id}"]`);
+      const shown = [];
+      for (const clock of ["0", "1e9"]) {
+        await evaluate(`window.lab.player.seek(${clock})`);
+        for (const name of ["unserved", "lost"]) shown.push(await live(`now.${name}`), await live(`plan.${name}`));
+      }
+      const expected = ["0", "0", "0", "0", "0", "0", ...y.lost.map((n) => fmt(n))];
+      const cost = `it costs ${fmt(y.lost[0])} pallet-days on today's network and ${fmt(y.lost[1])} with the plan`;
+      if (shown.join() !== expected.join() || !(await text("#panel p")).includes(cost)) wrong.push(`${y.id}: ${shown.join(" ")}`);
+    }
+    // An estimate has a standard error if the sample tells it, and the page says why if not.
+    await press("#tab-annual");
+    const { before: annual, sample } = other.annual, [now] = await evaluate(`[...document.querySelectorAll("#panel .stat")].map((e) => e.textContent)`);
+    const error = annual.eal_se == null ? `${fmt(annual.eal)}EAL now · pallet-days per year, standard error unknown` : `${fmt(annual.eal)} ± ${fmt(annual.eal_se)}EAL now · pallet-days per year ± standard error`;
+    if (now !== error || (await text("#panel p")).includes("standard errors are unknown") !== sample.single_strata > 0) wrong.push(now);
+    // Whoever takes the command from the page gets the same report: it has every parameter with all its digits,
+    // as they are in the file.
+    const given = raw.match(/"params":\{(.*?)\}/)[1].split(",").map((pair) => pair.split(":"));
+    const { seed, budget } = Object.fromEntries(given.map(([name, digits]) => [JSON.parse(name), digits]));
+    const told = [await text("#provenance"), (await press("#tab-engine"), await text("#panel pre")), (await press("#tab-plan"), await text("#panel h2"))];
+    const options = given.map(([name, digits]) => `--${JSON.parse(name).replaceAll("_", "-")} ${digits}`);
+    if (!told[0].includes(`(seed ${seed}, `) || !options.every((option) => `${told[1].replace(/\s+/g, " ")} `.includes(` ${option} `)) || told[2] !== `Where should ¥${BigInt(budget).toLocaleString("en-US")} billion go?`) wrong.push(`${options}: ${told}`);
+    check(`${file}: numbers in every view, and the losses of the report`, odd.length + wrong.length === 0, JSON.stringify([odd.slice(0, 5), wrong]));
+  }
 });

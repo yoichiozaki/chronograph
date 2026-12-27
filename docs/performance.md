@@ -3227,7 +3227,7 @@ last one starts from the basis of the original.
 defaults) are 84 flows of 3,846 commodities each on the network of 1,424 nodes and 6,866 arcs. They
 took 62 s before and take 33 s, a median of 0.74 s and 0.39 s each, on the same busy machine (53 s
 and 50 s before on a quieter one, in runs of 90 s and 88 s in all). The median master problem had 9
-rounds, 12,811 paths and 5,361 rows, and has 1 round, 31,191 paths and 6,805 rows. The totals and
+rounds, 12,811 paths and 5,361 rows, and has 1 round, 31,191.5 paths and 6,805 rows. The totals and
 the lanes that the certificates price are the same; in 33 of the 41 events another split of the
 undelivered demand among the families is returned, which is as good. The rest of the pipeline took
 37.6 s and 37.7 s. On the lab's small test network (397 nodes, 1,741 arcs, 765 commodities), column

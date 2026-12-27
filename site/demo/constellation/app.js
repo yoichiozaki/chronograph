@@ -360,6 +360,15 @@ if (globe) {
   });
 }
 
+/** The city or satellite that the card tells of, `null` while it is closed. */
+let about = null;
+/** How far that is from the source, in the version on display. */
+function distanceOf(node) {
+  const latency = globe.latency(node);
+  const away = latency === null ? "cut off" : `${ms(latency)} ms from ${nameOf(frame.source)}`;
+  if (node < net.satellites) return `${net.shells[net.shellOf[node]].altitude} km up, ${away}.`;
+  return node - net.satellites === frame.source ? "The routes start here." : `${away[0].toUpperCase()}${away.slice(1)}.`;
+}
 /** Opens a card for the city or satellite under the pointer. */
 function choose(event) {
   if (!frame) return;
@@ -369,21 +378,16 @@ function choose(event) {
   if (node === null) return hideCard();
   const row = Object.assign(document.createElement("div"), { className: "row" });
   const button = (text, onclick) => row.append(Object.assign(document.createElement("button"), { type: "button", textContent: text, onclick }));
-  const latency = globe.latency(node);
-  const away = latency === null ? "cut off" : `${ms(latency)} ms from ${nameOf(frame.source)}`;
   let title;
-  let note;
   if (node >= net.satellites) {
     const city = node - net.satellites;
     title = nameOf(city);
-    note = city === frame.source ? "The routes start here." : `${away[0].toUpperCase()}${away.slice(1)}.`;
     if (city !== frame.source) {
       button("Show its route", () => setTarget(city));
       button("Start the routes here", () => setSource(city));
     }
   } else {
     title = `Satellite ${net.ids[node]}`;
-    note = `${net.shells[net.shellOf[node]].altitude} km up, ${away}.`;
     const plane = planeWith(node);
     button("Take it out", () => lose([{ after: 0, satellite: node }], `Satellite ${net.ids[node]} is gone, on a branch.`));
     button(`Take out its orbit (${plane.length})`, () => lose(plane.map((satellite) => ({ after: 0, satellite })), "The orbit is empty, on a branch."));
@@ -391,15 +395,17 @@ function choose(event) {
   const card = $("card");
   card.replaceChildren(
     Object.assign(document.createElement("h3"), { textContent: title }),
-    Object.assign(document.createElement("p"), { textContent: note }),
+    Object.assign(document.createElement("p"), { textContent: distanceOf(node) }),
     ...(row.children.length ? [row] : []),
   );
   card.hidden = false;
+  about = node;
   card.style.left = `${Math.max(8, Math.min(stage.width - card.offsetWidth - 8, x + 14))}px`;
   card.style.top = `${Math.max(8, Math.min(stage.height - card.offsetHeight - 8, y - 20))}px`;
 }
 function hideCard() {
   $("card").hidden = true;
+  about = null;
 }
 addEventListener("keydown", (event) => event.key === "Escape" && hideCard());
 
@@ -579,6 +585,7 @@ function drawNumbers() {
 
   for (const element of all("[data-source]")) write(element, nameOf(frame.source));
   for (const element of all("[data-target]")) write(element, nameOf(frame.target));
+  if (about !== null) write($("card").querySelector("p"), distanceOf(about));
   $("branch-row").hidden = lines.length < 2;
   for (const button of all("[data-line]")) button.setAttribute("aria-pressed", Number(button.dataset.line) === line);
   drawBranch();

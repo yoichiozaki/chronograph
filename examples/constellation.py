@@ -281,24 +281,37 @@ def fingerprint(net: Constellation, steps: int) -> dict[str, object]:
 
 
 class OldTable:
-    """A route table that is computed every `period` seconds and used until the next time."""
+    """A route table that is computed every `period` seconds and used until the next time. Tables belong
+    to versions, as on the page of the demo: a version that lasts from before the moment at which one is due
+    until after it keeps the table that it had, and the new one comes into use with the next change."""
 
     def __init__(self, period: int) -> None:
         self.period = period
+        self.due = 0  # µs, when `newest` was computed
+        self.newest: dict[str, str] = {}
         self.next: dict[str, str] = {}
-        self.cut = self.longer = self.asked = 0
+        self.cuts: list[int] = []  # how many cities were cut off, at every look
+        self.longer = self.asked = 0
+
+    @property
+    def cut(self) -> int:
+        return sum(self.cuts)
 
     def look(self, seconds: float, now: cg.Snapshot, routes: cg.Paths, cities: Sequence[City]) -> None:
-        """Follows the old routes of all cities through the network of this moment."""
+        """Follows the old routes of all cities through the network of this moment, `now`, the version that
+        the last change made."""
         if seconds % self.period == 0:
-            self.next = routes.tree()
+            self.due, self.newest = round(seconds * 1_000_000), cg.sssp(now, routes.source).tree()
+        if (now.timestamp or 0) >= self.due:
+            self.next = self.newest
+        self.cuts.append(0)
         for city in cities:
             node, latency = city.name, 0
             while node != routes.source and node in self.next and now.has_edge(node, self.next[node]):
                 latency += now.weight(node, self.next[node])
                 node = self.next[node]
             self.asked += 1
-            self.cut += node != routes.source
+            self.cuts[-1] += node != routes.source
             self.longer += node == routes.source and latency != routes.distance_to(city.name)
 
 

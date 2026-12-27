@@ -1,16 +1,18 @@
-// Tests of the Resilience Lab's playback logic (site/demo/resilience/timeline.js) and of what its page says
-// about a report (claims.js), without a browser:
+// Tests of the Resilience Lab's playback logic (site/demo/resilience/timeline.js), of how its page reads a
+// report (report.js) and of what it says about one (claims.js), without a browser:
 //
 //   node tests/site/resilience_lab.mjs [data.json]
 //
 // The first tests use a small report written out below (two prefectures, three lanes), so every
 // expected figure can be worked out by hand. With the path of a real report the rest follow every
-// event and year of it: CI runs the first part, the Pages workflow both, before deploying.
+// event and year of it, whatever its parameters: CI runs the first part, the Pages workflow both, before
+// deploying, with the report of the site and with some of small networks.
 
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import * as claims from "../../site/demo/resilience/claims.js";
+import { readReport } from "../../site/demo/resilience/report.js";
 import * as T from "../../site/demo/resilience/timeline.js";
 
 const STATE = ["day", "unserved", "cut_off", "flow", "short", "failed", "degraded", "outages", "isolated", "local_failed", "local_degraded"];
@@ -88,6 +90,7 @@ const report = {
     years: [
       {
         id: "typical",
+        added_up: [300, 120],
         lost: [300, 120],
         events: [
           [9, "typhoon", "Storm", 0.8, BAND, 300, 120, 12],
@@ -105,6 +108,22 @@ const report = {
 const sorted = (set) => [...set].sort((a, b) => a - b);
 const at = (timeline, clock) => T.position(timeline, clock);
 const near = (actual, expected, label) => assert.ok(Math.abs(actual - expected) < 1e-6, `${label ?? ""} ${actual} is not ${expected}`);
+/** What the rows of a year or an event in the report say is lost until a day: each day counts with the
+ * demand that goes undelivered on it. */
+const lostBy = (rows, day) => rows.reduce((sum, [from, unserved], i) => sum + unserved * Math.max(0, Math.min(day, rows[i + 1]?.[0] ?? day) - from), 0);
+/** Plays a whole year in small steps, strikes included, and compares what is lost so far with its rows. */
+function assertLosses(timeline, year) {
+  for (const network of T.NETWORKS) {
+    let most = 0;
+    for (let i = 0; i <= 4000; i++) {
+      const where = at(timeline, (timeline.seconds * i) / 4000);
+      const lost = T.lostUntil(timeline, network, where);
+      near(lost, lostBy(year[network], where.day), `${year.id}, ${network}, day ${where.day}:`);
+      assert.ok(lost >= most - 1e-6, `${year.id}, ${network}: from ${most} back to ${lost} on day ${where.day}`);
+      most = Math.max(most, lost);
+    }
+  }
+}
 
 test("states add up the goods that changed and the pallet-days lost so far", () => {
   const states = T.trackStates(report, report.replay.events[10].now, "now");
@@ -175,6 +194,16 @@ test("a year waits at its strikes and joins events of one day", () => {
   for (const day of [0, 4.5, 9, 10, 11, 200, 363, 366.5, 370]) near(at(timeline, T.clockAt(timeline, day / 370)).day, day);
   near(T.lostUntil(timeline, "now", at(timeline, timeline.seconds)), 300);
   assert.throws(() => T.yearTimeline(report, "lucky"), /no year lucky/);
+});
+
+test("what is lost so far grows day by day, and waits while an event strikes", () => {
+  // The flurry comes a day after the storm: 100 pallets have been short for one day, 40 with the plan.
+  const timeline = T.yearTimeline(report, "typical");
+  const flurry = timeline.segments.filter((s) => s.type === "strike")[1];
+  const lost = (clock) => T.NETWORKS.map((n) => Math.round(T.lostUntil(timeline, n, at(timeline, clock))));
+  assert.deepEqual([9.5, 10.5].map((day) => lost(T.clockOfDay(timeline, day))), [[50, 20], [150, 60]]);
+  for (const share of [0, 0.5, 0.999, 1]) assert.deepEqual(lost(flurry.start + share * flurry.seconds), [100, 40], `${share} of the strike`);
+  assertLosses(timeline, report.replay.years[0]);
 });
 
 test("stepping visits every change in order, both ways", () => {
@@ -285,6 +314,21 @@ test("more goods make more and bigger dots, and a slowed lane carries them slowe
   assert.deepEqual(T.dotPositions(0, few, 1, 1), []);
 });
 
+test("a report keeps every digit of its integers, and nothing else changes", () => {
+  // The seed of the review, the last numbers on both sides of 2^53, and digits that are no integers.
+  const text = '{"params":{"seed":9007199254740993,"budget":[-9007199254740993,9007199254740991,18446744073709551616]},"x":[0.30000000000000004,1e+300,-0.0,5.0,12345678901234567.0],"label":"M6 \\"9007199254740993\\" \\\\"}';
+  const read = readReport(text);
+  assert.deepEqual(read, {
+    params: { seed: 9007199254740993n, budget: [-9007199254740993n, 9007199254740991, 18446744073709551616n] },
+    x: [0.1 + 0.2, 1e300, -0, 5, 12345678901234567],
+    label: 'M6 "9007199254740993" \\',
+  });
+  assert.equal(`${read.params.seed}`, "9007199254740993");
+  assert.deepEqual(readReport(JSON.stringify(report)), JSON.parse(JSON.stringify(report)));
+  // Beside such a budget, amounts are written as beside a small one.
+  assert.match(claims.verdict({ budget: read.params.seed, greedy: { portfolio: [], spent: 0, eal: 1 }, best: { portfolio: [], spent: 0, eal: 1 }, gap: 0, nodes: 1, proved: true }, () => ""), /^At ¥9,007,199,254,740,993B the greedy/);
+});
+
 /** A page's sentence without its markup. */
 const words = (html) => html.replace(/<[^>]*>/g, "").replace(/\s+/g, " ");
 
@@ -325,6 +369,29 @@ test("only a search that has ended calls a portfolio the best one", () => {
   assert.match(claims.searchText([ended, same]), /finds the lowest EAL on the planning sample\.\s/);
 });
 
+test("the greedy planner's merges are those it asked for, not those of the whole run", () => {
+  // `plan` of the site's report (6 rounds, 2 conflicts and 8 projects over budget), and of one without a budget, in
+  // which the run made 32 merges.
+  const steps = (merged, conflict, over) => [["merged", merged], ["conflict", conflict], ["over budget", over]].flatMap(([result, n]) => Array.from({ length: n }, () => ({ result })));
+  assert.equal(claims.mergesText({ greedy_trials: 79, steps: steps(6, 2, 8) }), "greedy planner: 89 three-way merges tried, 6 kept, 2 conflicts");
+  assert.equal(claims.mergesText({ greedy_trials: 0, steps: steps(0, 0, 17) }), "greedy planner: 17 three-way merges tried, 0 kept, 0 conflicts");
+  assert.equal(claims.mergesText({ greedy_trials: 0, steps: steps(0, 1, 0) }), "greedy planner: 1 three-way merge tried, 0 kept, 1 conflict");
+});
+
+test("both planners are counted from the projects on their own", () => {
+  // `plan` of the site's report (whose greedy planner evaluated 79 candidates, 17 of them alone), of one in which
+  // the lazy greedy finds another portfolio, and of one without a budget.
+  const names = (ids) => ids.join(" · ");
+  const says = (trials, lazy) => words(claims.lazyText({ trials, lazy }, names)).split(" Its shortcut ")[0];
+  const same = { same: true, portfolio: ["ring"], eal: 10916.1 };
+  assert.equal(
+    says({ standalone: 17, greedy: 62, lazy: 10 }, same),
+    "Both planners start from the 17 projects evaluated on their own. From there the greedy one evaluated 62 merged plans. The lazy greedy (CELF), which re-evaluates a project only when its gain from an earlier round could still lead, evaluated 10 and chose the same portfolio.",
+  );
+  assert.match(says({ standalone: 17, greedy: 1, lazy: 1 }, { ...same, same: false }), /evaluated 1 merged plan\. .* evaluated 1 and chose ring \(EAL 10,916\)\.$/);
+  assert.equal(says({ standalone: 17, greedy: 0, lazy: 0 }, same), "Both planners start from the 17 projects evaluated on their own. Neither the greedy one nor the lazy greedy (CELF) had a merged plan to evaluate after that; the latter chose the same portfolio.");
+});
+
 test("a sample stands for the strata that it has events of", () => {
   // `plan.sample` of the same reports, with --plan-floor 0 and 1.
   const partial = { events: 30, strata: 299, covered_strata: 28, coverage: 0.63444, size: 30, floor: 0, by_kind: { earthquake: 12, snow: 6, typhoon: 12 } };
@@ -344,16 +411,52 @@ test("a sample stands for the strata that it has events of", () => {
   assert.match(words(claims.sampleText({ ...partial, by_kind: whole.by_kind })), /which are the rarest ones\.$/);
 });
 
+test("an error is given if the sample tells it, and a stratum with one event does not", () => {
+  // The strata with a single event in the samples of --plan-events 30, with --plan-floor 0 and 1.
+  const why = (n) => `${n} of the strata ${n === 1 ? "has" : "have"} a single event, which says nothing about how others would differ, so the standard errors are unknown; they take 2 events or more in every stratum (--plan-floor 2).`;
+  const partial = { events: 30, strata: 299, covered_strata: 28, single_strata: 26, coverage: 0.63444, size: 30, floor: 0, by_kind: { earthquake: 12, snow: 6, typhoon: 12 } };
+  const whole = { events: 301, strata: 299, covered_strata: 299, single_strata: 297, coverage: 1, size: 30, floor: 1, by_kind: { earthquake: 111, flood: 137, snow: 41, typhoon: 12 } };
+  assert.ok(words(claims.sampleText(partial)).endsWith(`the sample has no flood. ${why(26)}`));
+  assert.ok(words(claims.sampleText(whole)).endsWith(`weighted by how often they happen. ${why(297)}`));
+  assert.ok(words(claims.sampleText({ ...whole, single_strata: 1 })).endsWith(why(1)));
+  assert.doesNotMatch(claims.sampleText({ ...whole, events: 802, size: 400, floor: 2, single_strata: 0 }), /unknown/);
+  // A measured zero is one, an unknown error is none.
+  assert.deepEqual([[24915.3, 5158.9], [0, 0], [29541.1, null]].map((x) => claims.estimate(...x)), ["24,915 ± 5,159", "0 ± 0", "29,541"]);
+});
+
 test("a year stands where it is among the simulated ones, however many there are", () => {
-  const places = [0.5, 0.9, 0.99].map((percentile) => claims.yearText({ percentile }, { years: 10_000 }));
+  const same = { added_up: [11381, 6705], lost: [11381, 6705] };
+  const places = [0.5, 0.9, 0.99].map((percentile) => claims.yearText({ percentile, ...same }, { years: 10_000 }));
   assert.deepEqual(places, [["half", "lose"], ["one in 10", "loses"], ["one in 100", "loses"]].map(([part, lose]) => `At most ${part} of the 10,000 simulated years ${lose} more.`));
-  assert.equal(claims.yearText({ percentile: 0.99 }, { years: 1 }), "It is the only year that was simulated.");
+  assert.equal(claims.yearText({ percentile: 0.99, ...same }, { years: 1 }), "It is the only year that was simulated.");
+  // The worst year of --seed 3 --density 0.1 --events 1 --plan-events 100 --plan-floor 0 --replay-years 500: 5 years
+  // add up to more than 101,237, but 8 to more than the 99,655 that its events lose together.
+  const overlapping = { percentile: 0.99, added_up: [101237, 97271], lost: [99655, 95689] };
+  assert.equal(
+    claims.yearText(overlapping, { years: 500 }),
+    "Counted one by one, its events lose 101,237 pallet-days on today's network. At most one in 100 of the 500 simulated years loses more. In the replay they strike on their days and their damage overlaps, so together they lose another amount.",
+  );
+  assert.match(claims.yearText(overlapping, { years: 1 }), /lose 101,237 pallet-days on today's network\. It is the only year that was simulated\. In the replay/);
   // `replay.simulated` of --replay-years 20: 9 years lose more than the typical one, none more than the worst.
   const simulated = { years: 20, events_per_year: 4.45, mean: [1677.3, 905.9], percentiles: [[0.1, 0, 0], [0.5, 480, 0], [0.99, 3994, 2013]] };
-  const average = "events arrive at the annual rates (4.5 a year). The average year loses 1,677 pallet-days, 906 with the plan, an estimate of the expected annual loss (1,877 and 1,007).";
+  const average = "events arrive at the annual rates (4.5 a year), and their losses add up. The average year loses 1,677 pallet-days, 906 with the plan, an estimate of the expected annual loss (1,877 and 1,007).";
   assert.equal(claims.yearsText(simulated, [1877, 1007]), `20 simulated years: ${average} Half of the years lose at most 480; the worst ones raise the average.`);
   assert.equal(claims.yearsText({ ...simulated, mean: [480, 480] }, [500, 500]).split(". ").at(-1), "Half of the years lose at most 480.");
   assert.equal(claims.yearsText({ ...simulated, years: 1 }, [1877, 1007]), `1 simulated year: ${average}`);
+});
+
+test("the command that makes a report again has all of its parameters", () => {
+  assert.deepEqual(claims.optionsText({ seed: 9007199254740993n, density: 0.03, quarter_events: 1, plan_floor: 0 }), ["--seed 9007199254740993", "--density 0.03", "--quarter-events 1", "--plan-floor 0"]);
+  assert.deepEqual(claims.optionsText({ density: 1e-300 }), ["--density 1e-300"]);
+});
+
+test("cuts are unique only where there are any", () => {
+  // `risk.criticality` of the report of the site, of --seed 0 and of --seed 1 with one event each, and one with two kinds.
+  const says = (short, unique, unattributed) => claims.cutsText({ shortfall_events: short, unique, unattributed });
+  assert.equal(says(303, 303, 0), "The minimum cut was unique in all 303 events with a shortfall.");
+  assert.equal(says(1, 1, 0), "The minimum cut was unique in the only event with a shortfall.");
+  assert.equal(says(0, 0, 0), "No event of the main sample leaves capacity short.");
+  assert.match(says(1303, 1290, 2.778), /^The minimum cut was unique in 1,290 of 1,303 events with a shortfall\. 2\.78 pallets\/day per event stay unattributed: no lane lies in every minimum cut/);
 });
 
 test("the goods are those of events that are among the worst of all or of their hazard", () => {
@@ -365,9 +468,19 @@ test("the goods are those of events that are among the worst of all or of their 
 });
 
 if (process.argv[2]) {
-  const real = JSON.parse(readFileSync(process.argv[2], "utf8"));
+  const real = readReport(readFileSync(process.argv[2], "utf8"));
   const column = Object.fromEntries(real.events.columns.map((name, i) => [name, i]));
   const rows = real.events.rows;
+  /** The report that scripts/resilience_data.py makes for the site has events for every scenario. */
+  const ofSite = Boolean(real.provenance);
+
+  test("whatever is lost is the loss of an event: undamaged networks deliver everything", () => {
+    assert.deepEqual([real.network, ...real.quarters].map(({ kpi }) => [kpi.unserved, kpi.served]), [real.network, ...real.quarters].map(({ kpi }) => [0, kpi.demand]));
+    for (const y of real.replay.years) {
+      const timeline = T.yearTimeline(real, y.id);
+      for (const network of T.NETWORKS) assert.equal(T.stateAt(timeline, network, at(timeline, timeline.seconds)).unserved, 0, y.id);
+    }
+  });
 
   test("every event of the report replays to its figures", () => {
     let compared = 0;
@@ -394,7 +507,7 @@ if (process.argv[2]) {
       });
     });
     assert.equal(compared, 2 * Object.keys(real.replay.events).length);
-    assert.ok(compared > 0);
+    assert.ok(compared > 0 || !ofSite);
   });
 
   test("goods never use a broken lane, and what is short is what is missing", () => {
@@ -414,6 +527,7 @@ if (process.argv[2]) {
       const timeline = T.yearTimeline(real, y.id);
       const end = at(timeline, timeline.seconds);
       T.NETWORKS.forEach((network, i) => near(T.lostUntil(timeline, network, end), y.lost[i], y.id));
+      assertLosses(timeline, y);
       for (const clock of T.stops(timeline)) {
         const where = at(timeline, clock);
         assert.ok(T.stateAt(timeline, "plan", where).unserved <= T.stateAt(timeline, "now", where).unserved);
@@ -434,8 +548,13 @@ if (process.argv[2]) {
 
   test("the shown years are where the page says among the simulated ones", () => {
     const { years, percentiles } = real.replay.simulated;
-    for (const y of real.replay.years) assert.equal(y.added_up[0], percentiles.find(([q]) => q === y.percentile)[1], y.id);
-    assert.match(claims.yearText(real.replay.years.at(-1), { years }), /^At most one in 100 of the [\d,]+ simulated years loses more\.$|only year/);
+    for (const y of real.replay.years) {
+      assert.equal(y.added_up[0], percentiles.find(([q]) => q === y.percentile)[1], y.id);
+      // The rank stands behind the figure that is ranked, or behind none if the replay has the same.
+      const text = claims.yearText(y, { years });
+      assert.match(text, /At most (half|one in \d+) of the [\d,]+ simulated years loses? more\.|only year/);
+      assert.equal(text.startsWith(`Counted one by one, its events lose ${y.added_up[0].toLocaleString("en-US")} pallet-days`), y.added_up[0] !== y.lost[0], text);
+    }
   });
 
   test("what the page says about the plan is what the report proves", () => {
@@ -450,8 +569,17 @@ if (process.argv[2]) {
     assert.equal(claims.isComplete(sample), sample.coverage === 1);
   });
 
+  test("an estimate has a standard error unless a stratum has a single event", () => {
+    const { plan, annual } = real;
+    const errors = [[plan.sample, plan.baseline.eal_se], ...plan.projects.map((p) => [plan.sample, p.gain_se]), ...[annual.before, annual.after].map((a) => [annual.sample, a.eal_se])];
+    for (const [sample, error] of errors) assert.equal(error === null, sample.single_strata > 0);
+    assert.equal(plan.sample.single_strata > 0, /standard errors are unknown/.test(claims.sampleText(plan.sample)));
+    assert.ok(!ofSite || plan.sample.single_strata === 0);
+  });
+
   test("the page has something to show for every scenario", () => {
-    assert.deepEqual(real.replay.featured.map((id) => rows.find((r) => r[column.id] === id)[column.kind]), ["typhoon", "earthquake", "flood", "snow"]);
+    const hazards = ["typhoon", "earthquake", "flood", "snow"].filter((kind) => ofSite || rows.some((r) => r[column.kind] === kind && r[column.unserved]));
+    assert.deepEqual(real.replay.featured.map((id) => rows.find((r) => r[column.id] === id)[column.kind]), hazards);
     assert.ok(real.replay.featured.every((id) => real.replay.events[String(id)]));
     assert.equal(T.quarterTimeline(real).steps.length, real.quarters.length);
     const rounds = T.roundTimeline(real);

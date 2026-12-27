@@ -2547,8 +2547,8 @@ order.
       pyshacl reports equal solutions of a query once and stops a recursion after a few rounds, so
       results are compared as sets there, and recursion with a model of its definition. Of the W3C's 23
       tests of SHACL-SPARQL 22 pass; the other one needs `$shapesGraph` and must fail.
-108. **A page has one place for each fact, and says what that place says (0.5, second review of the
-    demos).** Decision 91 gave the parts of a page one source where they contradicted each other. The
+108. **A page has one place for each fact, and says what that place says (0.5, second and third review
+    of the demos).** Decision 91 gave the parts of a page one source where they contradicted each other. The
     second review found the same defect one step further out: between the page and its worker, between
     the ways that lead to one version, and between a sentence and the report that it describes.
     - **The network in Constellation's worker is the only owner of the state.** The page had a copy, and
@@ -2637,6 +2637,81 @@ order.
       is compared as a table, while reasoners and validators promise sets. Both demo benchmarks take the
       median from one function. The published figures stay as they were measured, with a note on what the
       old median was.
+
+    The third review found figures that were right for another moment, another year or another network than
+    the one on display, or that counted something else than their labels said.
+
+    - **An animation has no time of its own (#570).** While an event strikes, the Lab's map still shows the
+      state before it, and the counter of lost pallet-days took that state without the days that it had
+      lasted: 4,643 became 1,526 for the length of a strike. The day of the strike counts for every figure
+      now, whatever the picture is doing; the counter stands still and never runs back.
+    - **Where nothing is lost, the page says so (#593).** The charts were made for a report with losses. In
+      one without, the exceedance curve was drawn from divisions by zero, two tables were empty, and a
+      minimum cut was unique "in all 0 events". A chart or a table of losses that has none is a sentence
+      now, and a scale has a length however small the largest loss is. The browser test goes through every
+      view of such reports, and of one with a single lost pallet, and looks for values that are no numbers.
+    - **A percentage says of what (#607).** The exceedance curve gives a share of the events and was
+      labelled with the total demand. It names the events now, and the cards that give a share of the
+      demand say that.
+    - **The report rounds nothing away that the page would show (#572).** The median of an even number of
+      flows can lie halfway between two counts, and it lost that half on its way into the report: 31,191
+      paths instead of 31,191.5 on the site. The page decides how much of a number it writes, and writes a
+      half where there is one.
+    - **A rank stands beside the figure that was ranked (#573).** The simulated years are ranked by the sum
+      of what their events lose one by one, and a year shown on the map loses what its events do together:
+      in one report 99,655 pallet-days, which 8 of 500 years exceed, where the sentence promised one in 100
+      at most. The rank is given with the sum, the place in the chart follows it, and the replay's amount
+      stands on its own. Rejected: ranking by the replayed loss (every one of 10,000 years would have to be
+      followed day by day).
+    - **An intact network serves its customers (#571).** The Lab calls every pallet that does not arrive the
+      loss of an event: in the risk, the annual loss, the replays and the captions. The generator kept that
+      promise for its first version only. In small networks the depot that closes or the ferry that retires
+      left customers short before anything had happened, 341 pallets a day in one of them, which the page
+      began without and then counted to the last day of the year, and the report to the last repair. A
+      quarter widens the lanes in the way now and says so, and a run that still finds an undamaged network
+      short ends with an error. Rejected: carrying the shortfall through report and page (each figure would
+      need a second one, of what the event adds); a scale of the trunk lanes that suits every version (it
+      does not help a depot's feeders, and the first version would change for the sake of a later one);
+      refusing such seeds (small networks are the quick ones). The page's tests take small reports, too.
+    - **Two counts that are compared count the same thing (#603).** The lazy greedy evaluated 10 merged plans
+      "after the standalone ones instead of 79" of the greedy planner, whose number had the 17 standalone ones
+      in it. The report gives both from the same start now, 10 and 62, beside the total.
+    - **Counters of the run and of a planner do not mix (#604).** The diagram of the portfolio called the 154
+      successful merges of the whole run the ones that the greedy planner had tried, and gave that planner's
+      conflicts beside them. All its numbers are the planner's now (89 tried, 6 kept, 2 conflicts, the rest
+      evaluated and passed over, or over the budget); the run's counters say that they are of the run.
+    - **A parameter is shown as it was given (#605).** Beside "run it yourself", a seed beyond 2^53 stood
+      rounded, and the rounded one makes another network. The page reads such integers as BigInt, as the
+      WebAssembly wrapper does. Rejected: a second field with the seed as text (the next large parameter
+      would need one, too, and reports that exist would stay wrong); the source text that `JSON.parse` hands
+      to its callback in newer browsers (older ones would go on rounding without a word). The view gives the
+      whole command now: with the density missing among the parameters, no digit would have helped.
+    - **An error that cannot be estimated is unknown, not zero (#606).** The spread within the strata gives
+      the standard error, and a stratum with one event has none to show. Such strata were left out of the
+      sum, so a sample with one event in each had an annual loss of 29,541 ± 0; another gave 25,315 for the
+      same network. The estimator returns nothing then, the report `null`, and the page says why and what
+      would help. A spread of zero that two or more events show is still ± 0. Rejected: pooling strata with
+      single events (an upper bound at best, and the reader would have to know which); an error of the other
+      strata alone (too small, and it would not say so).
+    - **The version that somebody has chosen stays until he chooses another (#574).** Showing a line went
+      by the clock, and the clock stands for the last version of its microsecond. So a click on the line
+      that was on display already, or dropping the branch beside it, moved on from version 18,239 to
+      18,240. Showing a line again does nothing now. Another line keeps the version, too, if both have
+      it, for it is the same one there; only if not, the clock decides. A new branch still begins with
+      its own version.
+    - **A comparison belongs to the tables that it compares (#575).** What the failures mean for the
+      cities was computed five times per second and kept. After a pause it was of a moment before; after
+      another city or mode was chosen, it was of routes that nobody saw any more. At rest it is computed
+      for the frame that it goes into. While the network runs it may be 200 ms old (in a storm it takes
+      two of them), and any command makes it void, whatever the command does: a list of those that matter
+      would be one more thing to keep complete. The card of a city, whose latency stayed that of the
+      click, follows as well.
+    - **The example follows the rule of the page (#590).** "A version has one state" had changed the page and
+      not the Python example, which went on replacing a table at the very moment it was due, so at 15, 30, 45
+      and 60 seconds the two told of different routes in the same version. The percentages of the guide are
+      by the page's rule now, 13.6% instead of 13.3% for a table of 15 seconds. Both languages check the same
+      list of 241 counts, and the guide's table is compared with what the example prints. Rejected: calling
+      them two policies (the guide offers the example as the page's measurement).
 110. **Indexes go by IDs and sizes, and limits are exact (second 0.5 review of the core engine, #532,
     #534, #538–#540).** The corrections of the first review had stopped short: two of the indexes worked
     in the order of the IDs, sums were exact if no cost had a fraction, and the sizes of products left

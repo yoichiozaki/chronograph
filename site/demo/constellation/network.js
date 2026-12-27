@@ -670,14 +670,16 @@ export class Network {
   }
 
   /** Shows a version by its number and returns whether there is one, among those that the line on
-   * display still keeps. If not, nothing changes, and neither if it is on display already. */
+   * display still keeps. If not, nothing changes. If it is on display already, it is chosen now, and the clock
+   * stays. */
   open(version) {
     const { line } = this;
     if (!Number.isInteger(version) || version < line.first || version > line.last) return false;
-    if (version === this.version) return true;
+    if (version !== this.version) {
+      this.clock = line.timeOf(version);
+      this.look();
+    }
     this.chosen = version;
-    this.clock = line.timeOf(version);
-    this.look();
     return true;
   }
 
@@ -687,9 +689,15 @@ export class Network {
     this.open(Math.max(line.first, Math.min(line.last, version + by)));
   }
 
-  /** Shows line `i`: 0 the network as it is, 1 the branch. */
+  /** Shows line `i`: 0 the network as it is, 1 the branch. A version that was chosen by its number stays if
+   * the other line has it as well; otherwise the clock tells which one of that line it is. */
   show(i) {
-    if (this.lines[i] === undefined) return;
+    if (this.lines[i] === undefined || i === this.shown) return;
+    const { chosen } = this;
+    this.turn(i);
+    if (chosen !== null && chosen <= this.branch.common) this.open(chosen);
+  }
+  turn(i) {
     this.shown = i;
     this.seek(this.clock);
   }
@@ -703,14 +711,13 @@ export class Network {
     const branch = line.fork(version, losses.filter((l) => !gone.has(l.satellite)));
     if (this.lines.length > 1) this.lines.pop().close();
     this.lines.push(branch);
-    this.show(1);
+    this.turn(1);
   }
 
   /** Back to the network as it is, without the branch. */
   discard() {
-    this.look();
-    if (this.lines.length > 1) this.lines.pop().close();
     this.show(0);
+    if (this.lines.length > 1) this.lines.pop().close();
   }
 
   /** Closes what was opened for the display. */

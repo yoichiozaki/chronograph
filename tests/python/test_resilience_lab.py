@@ -165,7 +165,7 @@ class ResilienceLab(unittest.TestCase):
                 refused(option, bad, "must be at least 1")
                 with self.assertRaisesRegex(ValueError, f"^{name} must be at least 1"):
                     lab.Params(**{name: int(bad)})
-        for option in ("--plan-floor", "--exact-limit", "--budget", "--replay-per-kind"):
+        for option in ("--plan-floor", "--exact-limit", "--budget", "--top-events", "--replay-per-kind"):
             name = option.removeprefix("--").replace("-", "_")
             refused(option, "-1", "must be at least 0")
             with self.assertRaisesRegex(ValueError, f"^{name} must be at least 0"):
@@ -176,8 +176,6 @@ class ResilienceLab(unittest.TestCase):
                 lab.Params(density=float(bad))
             with self.assertRaisesRegex(ValueError, "^density must be a positive finite number"):
                 network.generate(density=float(bad))
-        with self.assertRaisesRegex(ValueError, "^top_events must be at least 0"):
-            lab.Params(top_events=-1)
         for name in ("budget", "events"):
             wrong: dict[str, Any] = {name: math.nan}
             with self.assertRaisesRegex(ValueError, f"^{name} must be an integer"):
@@ -206,12 +204,29 @@ class ResilienceLab(unittest.TestCase):
         plan = report["plan"]
         self.assertEqual((plan["sample"]["events"], plan["budget"], plan["spent"], plan["portfolio"]), (1, 0, 0, []))
         self.assertEqual(plan["risk_after"], plan["risk_before"])
-        self.assertTrue(all(row["best"]["spent"] <= row["budget"] for row in plan["exact"]))
+        self.assertEqual([(row["budget"], row["best"]["spent"]) for row in plan["exact"]], [(0, 0)])
         self.assertTrue(all(not row["proved"] and row["nodes"] == 0 for row in plan["exact"]))
         self.assertEqual({y["year"] for y in report["replay"]["years"]}, {0})
         self.assertEqual(report["network"]["delivery_points"], 5 * len(geography.PREFECTURES))
         crowded, _ = network.generate(density=1e308)
         self.assertEqual(len(crowded.points), 90 * len(geography.PREFECTURES))
+
+    def test_the_command_line_has_every_parameter(self) -> None:
+        # The page gives the options with which a report is made again.
+        from resilience_lab.__main__ import main
+
+        params = lab.Params(2**53 + 1, 0.03, 3, 2, 5, 1, 7, 4, 1, 0, 6, 2)
+        given = [getattr(params, f.name) for f in dataclasses.fields(params)]
+        self.assertFalse(any(x == f.default for x, f in zip(given, dataclasses.fields(params), strict=True)))
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            out = Path(tmp) / "report.json"
+            options = [f"--{name.replace('_', '-')}={x}" for name, x in dataclasses.asdict(params).items()]
+            self.assertEqual(main([*options, "--out", str(out)]), 0)
+            report = json.loads(out.read_text(encoding="utf-8"))
+        self.assertEqual(lab.Params(**report["meta"]["params"]), params)
+        self.assertEqual(comparable(report), comparable(lab.run(params)))
+        # Parts of a budget that is this small are the same, or none.
+        self.assertEqual([row["budget"] for row in report["plan"]["exact"]], [2, 4, 5, 7])
 
     def test_a_search_that_does_not_end_reports_bounds(self) -> None:
         # The same plans without a search, with one that stops and with one that ends. What the first two
@@ -259,6 +274,63 @@ class ResilienceLab(unittest.TestCase):
         self.assertEqual((last["proved"], last["nodes"]), (False, 40))
         self.assertLess(last["best"]["eal"], last["greedy"]["eal"])
         self.assertGreater(last["best"]["eal"], best_last["best"]["eal"])
+
+    def test_both_planners_are_counted_from_the_projects_on_their_own(self) -> None:
+        # Counted from outside, by whether the plan that a candidate is evaluated on has projects; and the
+        # merges that a search asks for, new ones and remembered ones.
+        planner = planning.Planner
+        seen: Counter[bool | str] = Counter()
+        found: dict[str, Counter[bool | str]] = {}
+
+        def watched(name: str) -> Any:
+            """The first call of a search in a run is the one with the whole budget."""
+            search = getattr(planner, name)
+
+            def run(self: planning.Planner, *args: Any) -> Any:
+                seen.clear()
+                out = search(self, *args)
+                found.setdefault(name, Counter(seen))
+                return out
+
+            return mock.patch.object(planner, name, run)
+
+        evaluate, merge = planner.evaluate, planner.merge
+
+        def merged_into(self: planning.Planner, plan: planning.Plan, cand: planning.Candidate) -> Any:
+            out = merge(self, plan, cand)
+            seen["merges"] += 1
+            seen["conflicts"] += not isinstance(out, network.Version)
+            return out
+
+        def counted(
+            self: planning.Planner, plan: planning.Plan, cand: planning.Candidate, merged: network.Version
+        ) -> planning.Trial:
+            seen[bool(plan.projects)] += 1
+            return evaluate(self, plan, cand, merged)
+
+        params = lab.Params(density=0.1, events=1, plan_events=30, plan_floor=0, exact_limit=0, replay_years=1)
+        for budget in (150, 20, 0):
+            found.clear()
+            with (
+                self.subTest(budget=budget),
+                mock.patch.object(planner, "evaluate", counted),
+                mock.patch.object(planner, "merge", merged_into),
+                watched("greedy"),
+                watched("lazy_greedy"),
+            ):
+                plan = lab.run(dataclasses.replace(params, budget=budget, replay_per_kind=0))["plan"]
+                greedy, lazy = found["greedy"], found["lazy_greedy"]
+                # In the first round, only projects within the budget compete.
+                self.assertEqual(greedy[False], sum(p.cost <= budget for p in plans.PROJECTS))
+                self.assertEqual(plan["greedy_trials"], greedy[False] + greedy[True])
+                self.assertEqual(plan["lazy"]["trials"], lazy[True])
+                counts = {"standalone": len(plans.PROJECTS), "greedy": greedy[True], "lazy": lazy[True]}
+                self.assertEqual(plan["trials"], counts)
+                self.assertEqual((lazy[False], greedy[True] > 0), (0, budget > 0))
+                # The page adds the merges up from the evaluated candidates and the steps that ended without one.
+                ended = Counter(step["result"] for step in plan["steps"])
+                self.assertEqual(greedy["merges"], plan["greedy_trials"] + ended["conflict"] + ended["over budget"])
+                self.assertEqual((greedy["conflicts"], len(plan["portfolio"])), (ended["conflict"], ended["merged"]))
 
     def test_reported_sample_sizes_are_the_ones_used(self) -> None:
         # The quarterly sample is capped at the whole sample for Python callers too, and the report
@@ -397,6 +469,26 @@ class ResilienceLab(unittest.TestCase):
         self.assertEqual(sum(f["production"] for f in fam["families"]), sum(r["geo"]["production"].values()))
         self.assertLessEqual(solver["float_basis_exact"], solver["solves"])
 
+    def test_solver_medians_keep_their_halves(self) -> None:
+        # Four flows (the intact network and one event, each on both networks) whose two middle counters
+        # have an odd sum.
+        counters = {"columns": [10, 20, 13, 14], "rows": [3, 9, 5, 4], "rounds": [1, 2, 1, 2]}
+        evaluate, solved = families.FamilyModel.evaluate, itertools.count()
+
+        def counted(
+            self: families.FamilyModel, version: network.Version, commits: network.Counters
+        ) -> families.FamilyFlow:
+            i = next(solved)
+            result = evaluate(self, version, commits)
+            return dataclasses.replace(result, stats={**result.stats, **{k: v[i] for k, v in counters.items()}})
+
+        params = lab.Params(density=0.03, events=1, plan_events=1, plan_floor=0, exact_limit=0, budget=0, top_events=0)
+        with mock.patch.object(families.FamilyModel, "evaluate", counted):
+            report = lab.run(dataclasses.replace(params, replay_years=1, replay_per_kind=0))
+        solver = report["families"]["solver"]
+        self.assertEqual(solver["solves"], 4)
+        self.assertEqual({k: solver[f"{k}_median"] for k in counters}, {"columns": 13.5, "rows": 4.5, "rounds": 1.5})
+
     def test_replay_report_is_consistent(self) -> None:
         r, p = self.report, self.report["replay"]
         lanes, sites = r["geo"]["lanes"], r["geo"]["sites"]
@@ -498,6 +590,86 @@ class ResilienceLab(unittest.TestCase):
         self.assertTrue(both.has_lane("hub:Kanagawa", "hub:Saitama"))
         self.assertTrue(both.has_lane("hub:Kumamoto", "hub:Nagasaki"))
         self.assertFalse(current.has_lane("hub:Kanagawa", "hub:Saitama"))
+
+    def test_intact_networks_serve_everyone_in_every_quarter(self) -> None:
+        # A small network has few points with much demand each. Two quarters left some of them short: the
+        # ferry that retires (seed 1) and the depot whose points move to another one (seed 0).
+        widened: Counter[str] = Counter()
+        for seed, density in [*((seed, 0.03) for seed in range(12)), (3, 0.1), (7, 0.1), (5, 0.01), (7, 1.0)]:
+            net, counters = network.generate(seed, density=density)
+            steps = plans.history(net, counters)
+            self.assertEqual([q and q.label for q, _, _ in steps], [None, *(q.label for q in plans.QUARTERS)])
+            for (_, base, _), (quarter, version, touched), plain in zip(steps, steps[1:], plans.QUARTERS, strict=False):
+                with self.subTest(seed=seed, density=density, quarter=plain.label):
+                    assert quarter is not None
+                    demand = version.demand()
+                    self.assertEqual(replay.route(version).unserved, 0)
+                    # The same without help: its own changes on the version before.
+                    ws = base.branch(counters)
+                    lanes = plain.edit(ws, net)
+                    alone = ws.commit("alone")
+                    served = cg.max_flow(alone.cap, network.SRC, network.SINK).value
+                    if served == sum(demand.values()):
+                        self.assertEqual((quarter, touched), (plain, lanes))
+                        self.assertEqual(version.cap.content_digest(), alone.cap.content_digest())
+                        continue
+                    widened[plain.label] += 1
+                    change = cg.diff(alone.cap, version.cap)
+                    self.assertEqual((change.added_edges, change.removed_edges, change.added_nodes), ([], [], []))
+                    self.assertTrue(all(after > before for _, _, before, after in change.weight_changes))
+                    wider = {network.key(u, v) for u, v, _, _ in change.weight_changes}
+                    self.assertTrue(wider <= set(touched) and set(lanes) <= set(touched))
+                    self.assertEqual(quarter.note, f"{plain.note}; {len(wider)} lanes widened to serve everyone")
+                    self.assertEqual(version.time.content_digest(), alone.time.content_digest())
+        self.assertEqual(sorted(widened), ["2025 Q3", "2026 Q2"])
+
+        # Lanes cannot help where the plants make too little.
+        def twice(ws: network.Workspace, net: network.Network) -> list[network.LinkKey]:
+            for point, demand in ws.base.demand().items():
+                ws.set_demand(point, 2 * demand)
+            return []
+
+        with (
+            mock.patch.object(plans, "QUARTERS", (plans.Quarter("2027 Q1", "Twice the demand", twice),)),
+            self.assertRaisesRegex(ValueError, r"^2027 Q1: the plants make \d+ pallets a day less than is ordered$"),
+        ):
+            plans.history(*network.generate(7, density=0.03))
+
+    def test_every_loss_is_the_loss_of_an_event(self) -> None:
+        # Seed 0 and one event: undamaged, the network used to leave 341 pallets a day undelivered. Every year
+        # lost them on top until its last repair, and on the page until its last day.
+        params = lab.Params(density=0.03, seed=0, events=1, plan_events=60, plan_floor=0, exact_limit=0)
+        small = dataclasses.replace(params, replay_years=500, replay_per_kind=0)
+        r = lab.run(small)
+        kpis = [r["network"]["kpi"], *(q["kpi"] for q in r["quarters"])]
+        self.assertEqual({(k["unserved"], k["served"]) for k in kpis}, {(0, k["demand"]) for k in kpis})
+        self.assertIn("lanes widened to serve everyone", r["quarters"][5]["note"])
+        self.assertIn(["capacity"], [row[:1] for row in r["quarters"][5]["changes"]["rows"]])
+        column = {c: i for i, c in enumerate(r["replay"]["state_columns"])}
+        ends = []
+        for year in r["replay"]["years"]:
+            for name, lost in zip(("now", "plan"), year["lost"], strict=True):
+                rows = [(row[column["day"]], row[column["unserved"]]) for row in year[name]]
+                ends.append(rows[-1][0])
+                last = max(replay.YEAR, rows[-1][0])
+                self.assertEqual(rows[-1][1], 0)
+                self.assertEqual(sum(u * (b - a) for (a, u), (b, _) in itertools.pairwise([*rows, (last, 0)])), lost)
+        self.assertLess(min(ends), replay.YEAR)
+
+        # A network that falls short all the same is refused, not reported.
+        def unaided(net: network.Network, counters: network.Counters) -> lab.History:
+            out: lab.History = [(None, net.root, [])]
+            for quarter in plans.QUARTERS:
+                ws = out[-1][1].branch(counters)
+                touched = quarter.edit(ws, net)
+                out.append((quarter, ws.commit(quarter.label), touched))
+            return out
+
+        with (
+            mock.patch.object(lab, "history", unaided),
+            self.assertRaisesRegex(AssertionError, "^2026 Q2: undamaged, 341 pallets a day do not arrive$"),
+        ):
+            lab.run(small)
 
     def test_okinawa_only_receives(self) -> None:
         net, _ = network.generate(7)
@@ -766,11 +938,39 @@ class StratifiedSampling(unittest.TestCase):
             weights = sample.weights()
             expected[0] += sampling.total(weights, ys)
             expected[1] += sampling.total(sample.annual_weights(), ys)
-            expected[2] += sampling.standard_error(sample, weights, ys) ** 2
+            error = sampling.standard_error(sample, weights, ys)
+            assert error is not None
+            expected[2] += error**2
         n = len(pairs) ** len(keys)
         self.assertAlmostEqual(expected[0] / n, per_event, delta=1e-9 * per_event)
         self.assertAlmostEqual(expected[1] / n, per_year, delta=1e-9 * per_year)
         self.assertAlmostEqual(expected[2] / n, variance, delta=1e-9 * variance)
+
+    def test_a_single_event_does_not_tell_its_error(self) -> None:
+        fx = small()
+        table = sampling.strata()
+        keys = ["typhoon/0-0-1", "earthquake/Tokyo inland/M7", "flood/Tokyo/Tokyo"]
+        for counts, known in (([1, 1, 1], False), ([4, 1, 2], False), ([2, 2, 2], True), ([1, 0, 0], False)):
+            with self.subTest(counts=counts), no_realization():
+                per = {k: n for k, n in zip(keys, counts, strict=True) if n}
+                sample = sampling.stratified(fx.hazards, table, per, 5)
+                weights = sample.weights()
+                rising = [float(i) for i in range(len(sample.events))]
+                error = sampling.standard_error(sample, weights, rising)
+                self.assertEqual(error is not None and error > 0, known)
+                # Equal values in every stratum are a measured spread of nothing, if there are two of them.
+                flat = sampling.standard_error(sample, weights, [7.0] * len(sample.events))
+                self.assertEqual(flat, 0.0 if known else None)
+        # The report has no error where there is none, and says in how many strata one event is all there is.
+        params = lab.Params(density=0.05, events=1, plan_events=1, exact_limit=0, budget=0, replay_years=1)
+        for floor in (1, 2):
+            r = lab.run(dataclasses.replace(params, plan_floor=floor, replay_per_kind=0))
+            errors = [r["plan"]["baseline"]["eal_se"], *(p["gain_se"] for p in r["plan"]["projects"])]
+            errors += [r["annual"][side]["eal_se"] for side in ("before", "after")]
+            singles = [r[part]["sample"]["single_strata"] for part in ("plan", "annual")]
+            self.assertEqual([e is None for e in errors], [floor == 1] * len(errors))
+            self.assertEqual(singles, [len(table) if floor == 1 else 0] * 2)
+            self.assertTrue(floor == 1 or r["annual"]["before"]["eal_se"] > 0)
 
     def test_the_annual_magnitude_weights_have_mean_one(self) -> None:
         # The ratio of two truncated exponential densities averages 1 under the generator's law:

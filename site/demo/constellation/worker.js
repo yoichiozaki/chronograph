@@ -19,7 +19,8 @@ const REST = 7;
 /** The whole route table is sent at most this often, and the curves too, in ms. */
 const TABLE = 90;
 const CURVES = 40;
-/** The branch is compared with the network as it is, and all tables with new ones, this often. */
+/** While the network runs, the branch is compared with the network as it is, and all tables with new ones,
+ * this often. */
 const COMPARE = 200;
 const CHECK = 1000;
 /** While the network stands still, the page gets this many versions before and after the one on
@@ -40,7 +41,8 @@ let ready = true;
 const sent = { table: 0, curves: 0, compare: 0, check: 0, versions: 0, time: 0, rate: 0 };
 let changed = true;
 let last = performance.now();
-let comparison = null;
+/** What `compared` found last, `undefined` if that does not count any more. */
+let comparison;
 
 const now = () => performance.now();
 const { port1: wake, port2: bell } = new MessageChannel();
@@ -75,18 +77,23 @@ function round() {
   last = time;
   const working = network.playing && visible;
   if (working) network.tick(elapsed, ROUND);
-  if (working && network.live) {
-    if (time - sent.check > CHECK) {
-      network.check();
-      sent.check = time;
-    }
-    if (time - sent.compare > COMPARE) {
-      comparison = network.compare();
-      sent.compare = time;
-    }
+  if (working && network.live && time - sent.check > CHECK) {
+    network.check();
+    sent.check = time;
   }
   if (ready && (working || changed) && visible) frame();
   if (working) next(now() - time < ROUND / 2 ? REST : 0);
+}
+
+/** What the failures on the branch mean for the cities at the newest versions, or `null`. At rest that is
+ * computed for the very versions in the frame. While the network runs it may be COMPARE old, but not older than
+ * the last command: whatever that was, it can have changed the source, the mode or the branch. */
+function compared(time) {
+  if (network.branch === null || !network.live) return null;
+  if (comparison === undefined || !network.playing || time - sent.compare > COMPARE) {
+    [comparison, sent.compare] = [network.compare(), time];
+  }
+  return comparison;
 }
 
 function frame() {
@@ -121,7 +128,7 @@ function frame() {
     memory: cg.memoryBytes,
     stats: { ...network.stats },
     opened: network.view?.opened ?? null,
-    comparison: network.branch !== null && network.live ? comparison : null,
+    comparison: compared(time),
   };
   if (!network.playing) [message.change, message.around] = [network.change(), network.around(AROUND)];
   const transfer = [];
@@ -199,7 +206,6 @@ const commands = {
     network.show(line);
   },
   lose({ losses }) {
-    comparison = null;
     network.lose(losses);
   },
   /** Takes out the first satellite on the way to the target and goes on. */
@@ -236,7 +242,7 @@ onmessage = async ({ data }) => {
     const answer = data.type === "start" ? undefined : commands[data.type](data);
     if (answer) answers.push({ n: data.n, ...answer });
     // What was drawn is no command: it has no number and changes nothing.
-    if (data.n !== undefined) [done, changed] = [data.n, true];
+    if (data.n !== undefined) [done, changed, comparison] = [data.n, true, undefined];
     next();
   } catch (error) {
     fail(error);

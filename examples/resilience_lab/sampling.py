@@ -232,19 +232,21 @@ def total(weights: Sequence[float], values: Sequence[float]) -> float:
     return math.fsum(w * y for w, y in zip(weights, values, strict=True))
 
 
-def standard_error(sample: Sample, weights: Sequence[float], values: Sequence[float]) -> float:
+def standard_error(sample: Sample, weights: Sequence[float], values: Sequence[float]) -> float | None:
     """Standard error of :func:`total` for a stratified sample with independent draws: the square
     root of the sum over strata of ``n_h * s_h**2`` for the weighted values ``w * y`` of each
-    stratum (``s_h**2`` their sample variance; strata with one event contribute nothing)."""
+    stratum (``s_h**2`` their sample variance). ``None`` if a stratum has a single event: one value
+    says nothing about how far others would lie from it."""
     groups: dict[str, list[float]] = defaultdict(list)
     for e, w, y in zip(sample.events, weights, values, strict=True):
         groups[e.stratum].append(w * y)
     variance = 0.0
     for xs in groups.values():
         n = len(xs)
-        if n > 1:
-            mean = math.fsum(xs) / n
-            variance += n * math.fsum((x - mean) ** 2 for x in xs) / (n - 1)
+        if n == 1:
+            return None
+        mean = math.fsum(xs) / n
+        variance += n * math.fsum((x - mean) ** 2 for x in xs) / (n - 1)
     return math.sqrt(variance)
 
 
