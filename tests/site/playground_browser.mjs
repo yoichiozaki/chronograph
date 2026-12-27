@@ -276,6 +276,38 @@ async function staging({ evaluate, check }, { engine, saved }) {
   check("staging, unstaging, commits, reverts, merges and checkouts in any order agree with the engine", !wrong && ["add", "remove", "weight", "set", "unset", "attrs", "unstage", "commit", "refusal", "revert", "merge", "conflict", "checkout", "marked"].every((kind) => counts[kind] >= 3), JSON.stringify(wrong ?? counts));
 }
 
+/** While a file is read the user goes on with the graph at hand: whatever they do to it, to its
+ * branches or to the staged edits is work that the file must not replace. Looking around is not. */
+async function goingOn({ evaluate, check }) {
+  const during = (before, does) => evaluate(`(async () => {
+    act.sample("rail");
+    ${before}
+    const staged = () => all("#pending li").map((e) => e.firstChild.textContent).join();
+    const file = act.slow("late.cgs");
+    ${does}
+    const [title, pending] = [$("#view-title").textContent, staged()];
+    await file.finish();
+    return [$("#status").textContent.replace(/^late\\.cgs was not opened.*$/, "kept").replace(/^Opened late\\.cgs.*$/, "opened"), $("#view-title").textContent === title && staged() === pending, staged()];
+  })()`);
+  const two = `for (const node of ["one", "two"]) act.submit("#form-node", "add", { node, attrs: "" });`;
+  const wrong = `act.submit("#form-node", "remove", { node: "nowhere" });`;
+  for (const [what, before, does, left] of [
+    ["one of two staged edits is unstaged", two, `$("#pending button").click();`, "+ node two"],
+    ["all of them are discarded", two, `$("#form-commit [name=discard]").click();`, ""],
+    ["a commit is refused", wrong, `act.commit();`, "− node nowhere"],
+    ["an edit is refused", `act.sample("timetable"); ${two}`, `act.submit("#form-edge", "remove", { u: "Tokyo", v: "Osaka", key: "ship" });`, "+ node one,+ node two"],
+    ["a branch is made", two, `act.submit("#form-branch", "", { name: "side" });`, "+ node one,+ node two"],
+    ["a branch is merged", "", `$("#merge").click();`, ""],
+    ["a commit is reverted", "", `$("#revert").click();`, ""],
+  ]) {
+    const got = await during(before, does);
+    check(`a file being read replaces nothing after ${what}`, same(got, ["kept", true, left]), JSON.stringify(got));
+  }
+  const looked = await during(two, `act.query("MATCH (n) RETURN n"); $("#run-algorithm").click(); $("#build-index").click(); $("#relayout").click(); $("#branch").value = "maglev"; $("#branch").dispatchEvent(new Event("change")); all("#graph-log .commit").at(-1).dispatchEvent(new MouseEvent("click")); $("#form-commit [name=discard]").focus();`);
+  const idle = await during("", `$("#form-commit [name=discard]").click();`);
+  check("but it is opened after a look around, or if there was nothing to discard", same([looked, idle], [["opened", false, ""], ["opened", false, ""]]), JSON.stringify([looked, idle]));
+}
+
 await browserChecks(page, async (t) => {
   const { evaluate, until, check } = t;
   const engine = await load(readFileSync(join(site, "playground", "chronograph.wasm")));
@@ -417,6 +449,7 @@ await browserChecks(page, async (t) => {
     return act.state();
   })()`);
   check("work on the current graph while a file is read is kept, and the page says so", edited[2] === "kept" && edited[0].startsWith("later.cgs was not opened"), JSON.stringify(edited));
+  await goingOn(t);
 
   // --- The live index goes on after a mistake in its replacement.
   await evaluate(`act.sample("rail")`);

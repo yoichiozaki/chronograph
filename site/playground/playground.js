@@ -304,8 +304,9 @@ function loadSample(key) {
   }
 }
 
-/** Notes that the user works on the current graph, so that a file still being read must not
- * replace it. */
+/** Notes that the user goes on with the current graph, so that a file still being read must not
+ * replace it: whoever stages, unstages, commits, branches, merges or reverts does, also if the engine
+ * refuses it. Looking around (other versions, queries, algorithms) does not count. */
 function touch() {
   if (opening) opening.changed = true;
 }
@@ -562,6 +563,7 @@ function ensureVersion(version) {
  * buttons come here. A derived graph (an operator result) starts a new lineage, so it is first
  * remembered as the branch's root commit. */
 function newBranch() {
+  touch();
   const input = field($("form-branch"), "name");
   const name = input.value.trim() || `branch-${S.branchOrder.length}`;
   if (S.branches.has(name)) return setStatus(`A branch named “${name}” already exists.`, true);
@@ -579,7 +581,6 @@ function newBranch() {
     }
   }
   if (!S.commits.has(version)) return setStatus("There is no viewed version to branch from.", true);
-  touch();
   branchAt(name, version);
   input.value = "";
   S.branch = name;
@@ -591,11 +592,11 @@ function newBranch() {
 function mergeBranch() {
   const other = $("merge-from").value;
   if (!other || !S.branches.has(other)) return setStatus("Create another branch first.", true);
+  touch();
   const ours = head();
   const theirs = head(other);
   try {
     const rec = remember(cg.merge(ours.snapshot, theirs.snapshot, `Merge ${other} into ${S.branch}`), { mergeOf: theirs.version });
-    touch();
     S.branches.set(S.branch, rec.version);
     const note = advanceIndex(rec);
     viewVersion(rec.version);
@@ -607,9 +608,9 @@ function mergeBranch() {
 
 function revertViewed() {
   if (S.view.derived) return;
+  touch();
   try {
     const rec = remember(cg.call("revert", { snapshot: head().snapshot, version: S.view.version, message: `Revert “${S.commits.get(S.view.version).message}”` }));
-    touch();
     S.branches.set(S.branch, rec.version);
     const note = advanceIndex(rec);
     viewVersion(rec.version);
@@ -662,14 +663,17 @@ function staged() {
 
 /** Stages an edit. One that cannot be applied after those before it is an error. */
 function stage(edit) {
+  touch();
   const pending = [...S.pending, edit];
   const { problem } = replay(head(), content(head()), pending).steps.at(-1);
   if (problem) throw new Error(problem);
-  touch();
   setPending(pending);
 }
 
+/** Puts a longer or a shorter list of staged edits in the place of the present one. */
 function setPending(pending) {
+  if (pending.length === S.pending.length) return; // there was nothing to discard
+  touch();
   S.pending = pending;
   const { nodes, pairs } = staged();
   const placed = placeNewNodes({ nodes: [...nodes.keys()].map((id) => ({ id })), edges: [...pairs.values()].filter((pair) => pair.edges.size > 0) });
@@ -765,6 +769,7 @@ function pickEdge(key) {
 }
 
 function commitPending(message, timestamp) {
+  touch();
   const { steps } = staged();
   let rec;
   try {
@@ -779,7 +784,6 @@ function commitPending(message, timestamp) {
     setStatus(`Nothing was committed. ${describe(e)}`, true);
     return false;
   }
-  touch();
   S.branches.set(S.branch, rec.version);
   S.pending = [];
   // The commit exists from here on: a failure below is a display problem, not a lost commit.
@@ -1611,7 +1615,7 @@ async function importFile(file) {
   if (opening !== request) return;
   opening = null;
   if (failure) return setStatus(`Cannot read ${file.name}: ${failure.name}: ${failure.message}. The previous graph is unchanged.`, true);
-  if (request.changed) return setStatus(`${file.name} was not opened, because this graph changed while it was being read. Open it again to replace this graph.`, true);
+  if (request.changed) return setStatus(`${file.name} was not opened, because you went on with this graph while it was being read. Open it again to replace this graph.`, true);
   try {
     let binary = "";
     for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
