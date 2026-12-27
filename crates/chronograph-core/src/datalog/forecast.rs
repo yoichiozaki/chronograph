@@ -4,7 +4,8 @@
 //! stop. What it loses costs only the update something: it goes through the derivations that go,
 //! where a full evaluation goes through those that stay. So an update gives up as soon as the losses
 //! still to come are expected to cost more than a full evaluation. It also gives up if it reads as much
-//! as one without finding anything.
+//! as one without finding anything. The losses are weighed between two changes; the [`Allowance`] holds
+//! within one, too.
 //!
 //! Costs are counted, not timed, so the decision depends on the versions alone. A cost is a number of
 //! work units ([`Counters::work`]) and a weight for every fact that enters or leaves a persistent
@@ -28,6 +29,9 @@ const SAMPLE: u64 = 64;
 /// The facts that are not in doubt yet are expected once the losses have cost one part in `EVIDENCE` of
 /// a full evaluation.
 const EVIDENCE: u64 = 16;
+/// Losses are weighed between two changes. One that weighs a lot by itself takes them at most one part
+/// in `SLACK` of a full evaluation, or of the facts, beyond the point where they end the update.
+const SLACK: u64 = 16;
 /// The least cost of a full evaluation: no update gives up for less, however small the version is.
 const FLOOR: u64 = 4096;
 
@@ -121,43 +125,111 @@ impl Forecast {
     }
 }
 
-/// The search for the derivations that changed premises give or take. It starts with the premise, and a
-/// full evaluation joins in an order of its own. Where that finds at once that nothing joins, an update
-/// may read a whole relation for every change.
-pub(crate) struct Search {
-    /// The cost of a full evaluation of the version that the update starts from, and of a derivation
-    /// in the last one.
-    full: u64,
-    derivation: u64,
+/// What an update may do before it gives up. [`Counters`] holds the work to it from one tuple to the
+/// next, so a single fact that joins with everything does not take an update further than many do.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Allowance {
+    /// The search has done what was counted since these counters.
     work: u64,
-    found: u64,
+    derivations: u64,
+    /// It may do so much, and `each` more for every derivation that it finds.
+    units: u64,
+    each: u64,
+    /// The work at which the losses end the update, whatever it finds, and what they are.
+    most: u64,
+    losses: Lost,
 }
 
-impl Search {
-    pub(crate) fn new(forecast: Forecast) -> Search {
-        let last = forecast.full;
-        Search {
-            full: forecast.after(0, 0),
-            derivation: (last.cost / last.derivations.max(1)).max(1),
+#[derive(Clone, Copy, Debug)]
+enum Lost {
+    /// The changed premises of a relation with the present one, and all of them; the work that was
+    /// not theirs.
+    Premises { done: u64, changes: u64, other: u64 },
+    /// The facts of a recursive stratum that have lost a derivation, and all of them.
+    Facts { known: u64, all: u64 },
+}
+
+impl Default for Allowance {
+    /// No end, as for a full evaluation.
+    fn default() -> Allowance {
+        Allowance {
             work: 0,
-            found: 0,
+            derivations: 0,
+            units: u64::MAX,
+            each: 0,
+            most: u64::MAX,
+            losses: Lost::Facts { known: 0, all: 0 },
+        }
+    }
+}
+
+impl Allowance {
+    /// For the search for the derivations that changed facts give or take, from now on. It starts with
+    /// the changed fact, and a full evaluation joins in an order of its own. Where that finds at once
+    /// that nothing joins, an update may read a whole relation for every change, or join two of them
+    /// for one. So it may read as much as a full evaluation in vain. A derivation may take twice as long
+    /// as there: with programs whose rules are connected it was up to 1.8 times.
+    pub(crate) fn search(forecast: Forecast, c: &Counters) -> Allowance {
+        let last = forecast.full;
+        // Few derivations do not tell what one takes: most of the cost is that of reading the facts.
+        let found = last.derivations.max(last.facts / 4).max(1);
+        Allowance {
+            work: c.work,
+            derivations: c.derivations,
+            units: forecast.after(0, 0),
+            each: 2 * (last.cost / found).max(1),
+            ..Allowance::default()
         }
     }
 
-    /// Counts a changed premise that took `work` units and gave `found` derivations, and stops the
-    /// update once the search has read as much as a full evaluation in vain. A derivation may take
-    /// twice as long as there: with programs whose rules are connected it was up to 1.8 times.
-    pub(crate) fn go_on(&mut self, work: u64, found: u64) -> R<()> {
-        self.work += work;
-        self.found += found;
-        if self.work > self.full + 2 * self.derivation * self.found {
-            return Err(Stop::Rebuild(format!(
-                "the search from the changed facts read more than a full evaluation in vain ({} units \
-                 of work for {} derivations)",
-                self.work, self.found
-            )));
+    /// This allowance without what was counted since `start`, for which there was another one.
+    pub(crate) fn without(self, start: &Counters, c: &Counters) -> Allowance {
+        Allowance {
+            work: self.work + (c.work - start.work),
+            derivations: self.derivations + (c.derivations - start.derivations),
+            ..self
         }
-        Ok(())
+    }
+
+    /// The work up to which there is nothing to decide, even without another derivation. The update
+    /// stops if it has done more.
+    pub(crate) fn until(&self, c: &Counters) -> R<u64> {
+        let found = c.derivations - self.derivations;
+        let more = self.each.saturating_mul(found);
+        let search = self.work.saturating_add(self.units).saturating_add(more);
+        if c.work <= search.min(self.most) {
+            return Ok(search.min(self.most));
+        }
+        Err(Stop::Rebuild(if c.work > search {
+            format!(
+                "the search from the changed facts read more than a full evaluation in vain ({} units \
+                 of work for {found} derivations)",
+                c.work - self.work
+            )
+        } else {
+            self.losses.reason(c.work)
+        }))
+    }
+}
+
+impl Lost {
+    /// Why an update stops when the losses have come so far with `work` units in all.
+    fn reason(self, work: u64) -> String {
+        match self {
+            Lost::Premises {
+                done,
+                changes,
+                other,
+            } => format!(
+                "undoing derivations is expected to cost more than a full evaluation ({done} of \
+                 {changes} changed premises took {} units of work)",
+                work - other
+            ),
+            Lost::Facts { known, all } => format!(
+                "deleting facts of a recursive relation is expected to cost more than a full \
+                 evaluation ({known} of its {all} facts have lost a derivation so far)"
+            ),
+        }
     }
 }
 
@@ -186,20 +258,43 @@ impl Losses {
     /// Counts a changed premise that took `lost` units of work for derivations lost, and stops the
     /// update if those of the rest are expected to take more than a full evaluation. The derivations
     /// lost took that much work when they were made, too, so a full evaluation has it no more.
-    pub(crate) fn go_on(&mut self, lost: u64) -> R<()> {
+    pub(crate) fn go_on(&mut self, lost: u64, c: &Counters) -> R<()> {
         self.done += 1;
         self.work += lost;
         // The changes are in order, so the first ones may be unlike the others. Another eighth of
         // them is supposed to lose nothing.
         let all = mul_div(self.work, self.changes, self.done + self.changes / 8);
         if all.saturating_sub(self.work) > self.full.saturating_sub(all).max(FLOOR) {
-            return Err(Stop::Rebuild(format!(
-                "undoing derivations is expected to cost more than a full evaluation ({} of {} \
-                 changed premises took {} units of work)",
-                self.done, self.changes, self.work
-            )));
+            return Err(Stop::Rebuild(self.lost(self.done, c).reason(c.work)));
         }
         Ok(())
+    }
+
+    /// `search`, and what the next premise may take if it takes derivations away: with more, `go_on`
+    /// will stop the update, whatever else the premise takes. If nothing is expected to come after it,
+    /// that is `search` alone.
+    pub(crate) fn allowance(&self, search: Allowance, c: &Counters) -> Allowance {
+        let seen = self.done + 1 + self.changes / 8;
+        let rest = self.changes.saturating_sub(seen);
+        if rest == 0 {
+            return search;
+        }
+        // `go_on` solved for the work, with 2 and 1 for what it rounds down.
+        let by_full = mul_div(self.full + 2, seen, self.changes + rest);
+        let by_floor = mul_div(FLOOR + 1, seen, rest);
+        Allowance {
+            most: (c.work - self.work + self.full / SLACK).saturating_add(by_full.max(by_floor)),
+            losses: self.lost(self.done + 1, c),
+            ..search
+        }
+    }
+
+    fn lost(&self, done: u64, c: &Counters) -> Lost {
+        Lost::Premises {
+            done,
+            changes: self.changes,
+            other: c.work - self.work,
+        }
     }
 }
 
@@ -225,8 +320,9 @@ impl Deletions {
     }
 
     /// Stops the update if checking the `doubted` facts and those that will follow is expected to
-    /// cost more than a full evaluation, now that `checked` facts are decided.
-    pub(crate) fn go_on(&mut self, checked: u64, doubted: u64, c: &Counters) -> R<()> {
+    /// cost more than a full evaluation, now that `checked` facts are decided. Otherwise, what the
+    /// next one may take.
+    pub(crate) fn go_on(&mut self, checked: u64, doubted: u64, c: &Counters) -> R<Allowance> {
         if checked == 0 {
             (self.first, self.before) = (doubted, *c);
         }
@@ -256,13 +352,38 @@ impl Deletions {
         let left = self.forecast.after(mul_div(all, deleted + SAMPLE, seen), 0);
         // Whatever is expected, no more than the cost of a full evaluation is spent on losses.
         if rest > left || spent > whole {
-            return Err(Stop::Rebuild(format!(
-                "deleting facts of a recursive relation is expected to cost more than a full \
-                 evaluation ({known} of its {} facts have lost a derivation so far)",
-                self.facts
-            )));
+            return Err(Stop::Rebuild(self.lost(known).reason(c.work)));
         }
-        Ok(())
+        let most = whole + whole / SLACK - DELETED * deleted;
+        Ok(self.allowance(known, self.before.work + 2 * most))
+    }
+
+    /// Whether so many facts are in doubt before the first is checked that `go_on` will stop the update.
+    /// Looks at one in `SLACK` of the facts only.
+    pub(crate) fn hopeless(&self, doubted: u64) -> bool {
+        doubted.is_multiple_of(self.facts / SLACK + 1)
+            && DOUBTED * doubted > self.forecast.after(doubted, 0)
+    }
+
+    /// What it may take to derive deleted facts again: as much as a full evaluation once more, now that
+    /// `checked` facts are decided.
+    pub(crate) fn rederivation(&self, checked: u64, c: &Counters) -> Allowance {
+        self.allowance(checked, c.work + 2 * self.forecast.after(0, 0))
+    }
+
+    fn allowance(&self, known: u64, most: u64) -> Allowance {
+        Allowance {
+            most,
+            losses: self.lost(known),
+            ..Allowance::default()
+        }
+    }
+
+    fn lost(&self, known: u64) -> Lost {
+        Lost::Facts {
+            known,
+            all: self.facts,
+        }
     }
 }
 

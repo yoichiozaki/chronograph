@@ -17,7 +17,7 @@ use super::compile::{
     StratumKind,
 };
 use super::edb::{self, Cell, TermFact};
-use super::forecast::{Deletions, Forecast, Losses, Search, Sizes};
+use super::forecast::{Allowance, Deletions, Forecast, Losses, Sizes};
 use super::syntax::{AggFn, BinOp, CmpOp, Func, TestFn};
 use super::term::{Dict, Full, Id, Term, UNDEFINED};
 use super::tree::Tree;
@@ -190,6 +190,17 @@ pub(crate) struct Counters {
     pub(crate) overdeleted: u64,
     pub(crate) rederived: u64,
     pub(crate) copies: u64,
+    /// What an update may do before it gives up, and the work up to which `charge` need not look.
+    allowance: Allowance,
+    clear: u64,
+}
+
+impl Counters {
+    /// From now on, `allowance` holds.
+    fn allow(&mut self, allowance: Allowance) {
+        self.allowance = allowance;
+        self.clear = 0;
+    }
 }
 
 /// Why an evaluation stopped early.
@@ -238,16 +249,27 @@ fn charge(c: &mut Counters, limits: Limits, n: u64) -> R<()> {
     if c.work / POLL > before {
         cancel::poll_by(POLL.max(n) as usize);
     }
-    if c.work <= limits.max_work {
+    if c.work <= c.clear {
         return Ok(());
     }
+    look(c, limits)
+}
+
+/// The part of `charge` that is seldom needed: whether the evaluation may go on, and up to which work
+/// that is clear.
+#[cold]
+fn look(c: &mut Counters, limits: Limits) -> R<()> {
     let max_work = limits.max_work;
-    Err(match limits.forecast {
-        Some(_) => Stop::Rebuild(format!("the update's work exceeded max_work ({max_work})")),
-        None => Stop::Fail(Error::LimitExceeded(format!(
-            "the Datalog evaluation exceeded its work limit (max_work = {max_work})"
-        ))),
-    })
+    if c.work > max_work {
+        return Err(match limits.forecast {
+            Some(_) => Stop::Rebuild(format!("the update's work exceeded max_work ({max_work})")),
+            None => Stop::Fail(Error::LimitExceeded(format!(
+                "the Datalog evaluation exceeded its work limit (max_work = {max_work})"
+            ))),
+        });
+    }
+    c.clear = c.allowance.until(c)?.min(max_work);
+    Ok(())
 }
 
 fn limit_facts(limits: Limits, count: u64) -> R<()> {
@@ -1130,19 +1152,19 @@ pub(crate) fn update(
             chg[r].push((ids, 1));
         }
     }
-    let mut search = Search::new(env.limits.forecast.expect("an update has a forecast"));
+    let forecast = env.limits.forecast.expect("an update has a forecast");
+    env.c.allow(Allowance::search(forecast, env.c));
     let mut done = 0u64;
     for stratum in &prog.strata {
         let touched = stratum.reads.iter().any(|r| !chg[*r].is_empty());
         if touched {
-            let (new, chg, search) = (&mut new, &mut chg, &mut search);
             match stratum.kind {
                 StratumKind::Static => {}
-                StratumKind::Count => update_count(env, old, new, chg, search, stratum)?,
+                StratumKind::Count => update_count(env, old, &mut new, &mut chg, stratum)?,
                 StratumKind::Recursive => {
-                    update_recursive(env, old, new, chg, search, stratum, done)?
+                    update_recursive(env, old, &mut new, &mut chg, stratum, done)?
                 }
-                StratumKind::Aggregate(a) => update_aggregate(env, old, new, chg, search, a)?,
+                StratumKind::Aggregate(a) => update_aggregate(env, old, &mut new, &mut chg, a)?,
             }
         }
         done += stratum_size(&new, stratum);
@@ -1170,7 +1192,6 @@ fn update_count(
     old: &Store,
     new: &mut Store,
     chg: &mut Changes,
-    search: &mut Search,
     stratum: &Stratum,
 ) -> R<()> {
     let prog = env.prog;
@@ -1192,13 +1213,22 @@ fn update_count(
         }
         let forecast = ctx.limits.forecast.expect("an update has a forecast");
         let mut losses = Losses::new(forecast, changed.iter().map(|x| x.2.len() as u64).sum());
+        let search = ctx.c.allowance;
         for (rule, i, entries) in &changed {
             let plan = rule.deltas[*i].as_ref().expect("planned");
             ctx.split = Split::At(*i);
             let mut b = vec![0; rule.nvars];
             for (vals, sign) in entries {
                 ctx.ticker.tick();
-                let (before, known) = (ctx.c.work, ctx.c.derivations);
+                let lost = *sign < 0;
+                // (For the last one it is that of the search in any case.)
+                let allowance = if lost {
+                    losses.allowance(search, ctx.c)
+                } else {
+                    search
+                };
+                ctx.c.allow(allowance);
+                let before = ctx.c.work;
                 if bind(&plan.bind, vals, &mut b) {
                     ctx.run(&plan.steps, 0, &mut b, &mut |_, b| {
                         *delta.entry(head_tuple(&rule.head_args, b)).or_default() +=
@@ -1206,8 +1236,7 @@ fn update_count(
                         Ok(true)
                     })?;
                 }
-                losses.go_on(if *sign < 0 { ctx.c.work - before } else { 0 })?;
-                search.go_on(ctx.c.work - before, ctx.c.derivations - known)?;
+                losses.go_on(if lost { ctx.c.work - before } else { 0 }, ctx.c)?;
             }
         }
     }
@@ -1251,7 +1280,6 @@ fn update_recursive(
     old: &Store,
     new: &mut Store,
     chg: &mut Changes,
-    search: &mut Search,
     stratum: &Stratum,
     done: u64,
 ) -> R<()> {
@@ -1283,15 +1311,13 @@ fn update_recursive(
                     if *sign > 0 || !bind(&plan.bind, vals, &mut b) {
                         continue;
                     }
-                    let (before, known) = (ctx.c.work, ctx.c.derivations);
                     ctx.run(&plan.steps, 0, &mut b, &mut |_, b| {
                         let h = head_tuple(&rule.head_args, b);
                         if let Some(rank) = rank_of(rule.head, &h) {
                             queue.insert((rank, rule.head, h));
                         }
-                        Ok(true)
+                        Ok(!deletions.hopeless(queue.len() as u64))
                     })?;
-                    search.go_on(ctx.c.work - before, ctx.c.derivations - known)?;
                     deletions.go_on(0, queue.len() as u64, ctx.c)?;
                 }
             }
@@ -1305,9 +1331,12 @@ fn update_recursive(
     let mut decided: BTreeSet<(RelId, Vec<Id>)> = BTreeSet::new();
     let mut gone: Fresh = BTreeMap::new();
     let ticker = Ticker::new();
+    // The losses have allowances of their own.
+    let (search, start) = (env.c.allowance, *env.c);
     while let Some((rank, r, h)) = queue.pop_first() {
         ticker.tick();
-        deletions.go_on(decided.len() as u64, queue.len() as u64 + 1, env.c)?;
+        let allowance = deletions.go_on(decided.len() as u64, queue.len() as u64 + 1, env.c)?;
+        env.c.allow(allowance);
         if !decided.insert((r, h.clone())) {
             continue;
         }
@@ -1358,6 +1387,8 @@ fn update_recursive(
     }
     // 2. Rederivation: one step from what remains. 3. Facts gained through lower literals.
     let mut fresh: Fresh = BTreeMap::new();
+    env.c
+        .allow(deletions.rederivation(decided.len() as u64, env.c));
     {
         let Store { dict, rels, .. } = &mut *new;
         let rels: &[Rel] = rels;
@@ -1386,6 +1417,7 @@ fn update_recursive(
                 }
             }
         }
+        ctx.c.allow(search.without(&start, ctx.c));
         for &ri in &stratum.rules {
             let rule = &prog.rules[ri];
             for (i, lit) in rule.lits.iter().enumerate() {
@@ -1402,7 +1434,6 @@ fn update_recursive(
                         continue;
                     }
                     let fresh = &mut fresh;
-                    let (before, known) = (ctx.c.work, ctx.c.derivations);
                     ctx.run(&plan.steps, 0, &mut b, &mut |_, b| {
                         let h = head_tuple(&rule.head_args, b);
                         if !rels[rule.head].facts.contains(&h) {
@@ -1410,7 +1441,6 @@ fn update_recursive(
                         }
                         Ok(true)
                     })?;
-                    search.go_on(ctx.c.work - before, ctx.c.derivations - known)?;
                 }
             }
         }
@@ -1476,7 +1506,6 @@ fn update_aggregate(
     old: &Store,
     new: &mut Store,
     chg: &mut Changes,
-    search: &mut Search,
     a: usize,
 ) -> R<()> {
     let prog = env.prog;
@@ -1500,12 +1529,10 @@ fn update_aggregate(
                 if !bind(&plan.bind, vals, &mut b) {
                     continue;
                 }
-                let (before, known) = (ctx.c.work, ctx.c.derivations);
                 ctx.run(&plan.steps, 0, &mut b, &mut |_, b| {
                     affected.insert(agg.key.iter().map(|v| b[*v as usize]).collect());
                     Ok(true)
                 })?;
-                search.go_on(ctx.c.work - before, ctx.c.derivations - known)?;
             }
         }
         ctx.split = Split::New;

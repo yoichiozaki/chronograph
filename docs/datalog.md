@@ -286,10 +286,16 @@ What an update reads in vain is bounded, too. It starts a rule with the changed 
 evaluation joins in an order of its own. In `pair(Y, Z) :- edge(X, Y, 1), edge(X, _, 2), edge(Z, _, 3)`
 the last arc shares no variable with the others. If no node has arcs of weight 1 and 2, a full
 evaluation reads the arcs of weight 1 once and is done, but an update reads all of them for every new
-arc of weight 3. It rebuilds once this search has read as much as a full evaluation without a
-result (for each derivation that it finds, twice of what one takes in a full evaluation is granted). A
-relation for the connected part keeps such updates small: `start(Y) :- edge(X, Y, 1), edge(X, _, 2)` and
+arc of weight 3. It rebuilds once it has read as much as a full evaluation without a result (for each
+derivation that it finds, twice of what one takes in a full evaluation is granted). A relation for the
+connected part keeps such updates small: `start(Y) :- edge(X, Y, 1), edge(X, _, 2)` and
 `pair(Y, Z) :- start(Y), edge(Z, _, 3)`.
+
+These bounds hold from one fact that is read to the next, not only between two changes. One new arc at a
+hub, which a rule joins with every pair of its neighbors, ends an update at the same point as a thousand
+arcs that are joined with a few facts each. The losses are estimated between two changes, or two facts in
+doubt. If one of these takes the losses a sixteenth of a full evaluation further than they may go, the
+update ends within it. Deriving again what was deleted too much may take another full evaluation.
 
 The other side of the comparison is the last full evaluation in the index's history, scaled to the
 number of facts that the version before the update has, less those that are expected to go. Updates
