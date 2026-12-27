@@ -319,6 +319,15 @@ class WalkTests(unittest.TestCase):
             exact = lazy_ppr(s, [node], alpha, False)
             for v in s.nodes():
                 self.assertAlmostEqual(got.get(v, 0.0), exact[v], places=9)
+        # The smallest float is an epsilon like any other: residuals as small once circulated for
+        # as many pushes as the weights allowed.
+        for weight in (1, 1000, 10**18):
+            chain = cg.from_edges([("a", "b", 1), ("b", "c", weight)], directed=False)
+            for alpha in (0.15, 0.01):
+                got = alg.approximate_personalized_pagerank(chain, "a", alpha=alpha, epsilon=5e-324, weighted=True)
+                exact = lazy_ppr(chain, ["a"], alpha, True)
+                for v in chain.nodes():
+                    self.assertAlmostEqual(got[v], exact[v], places=9)
 
     def test_sweep_cut_is_the_best_prefix(self) -> None:
         rng = random.Random(2)
