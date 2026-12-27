@@ -4,7 +4,7 @@ use chronograph_core as core;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 
-use crate::{IntoPyResult, PySnapshot, check_id, edges_to_list, parse_policy};
+use crate::{IntoPyResult, PySnapshot, cannot_pickle, check_id, edges_to_list, parse_policy};
 
 fn forest_stats<'py>(
     py: Python<'py>,
@@ -123,6 +123,10 @@ impl PySpanningForest {
             d.set_item((&*u, &*v), (old, new))?;
         }
         Ok(d)
+    }
+
+    fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<()> {
+        Err(cannot_pickle(slf))
     }
 
     fn __copy__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {

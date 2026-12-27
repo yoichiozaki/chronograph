@@ -7,7 +7,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 
 use crate::attrs::value_to_py;
-use crate::{PySnapshot, parse_policy, query};
+use crate::{PySnapshot, cannot_pickle, parse_policy, query};
 
 fn stats<'py>(py: Python<'py>, s: &StandingStats) -> PyResult<Bound<'py, PyDict>> {
     let d = PyDict::new(py);
@@ -167,6 +167,10 @@ impl PyStandingQuery {
         Ok(PyStandingQuery {
             inner: self.inner.with_policy(parse_policy(policy)?),
         })
+    }
+
+    fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<()> {
+        Err(cannot_pickle(slf))
     }
 
     fn __copy__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {

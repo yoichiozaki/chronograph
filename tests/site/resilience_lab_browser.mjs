@@ -144,6 +144,19 @@ await browserChecks(page, async (t) => {
   await press(`[data-event="${typhoon}"]`);
   await until(`window.lab.player.playing && window.lab.player.timeline.id === ${typhoon}`, "the chosen event to play");
   check("choosing an event plays it", (await evaluate(`location.hash`)) === `#events/${typhoon}`);
+  // They are those of the worst events of all and of every hazard. So a severe event can be without them
+  // while a milder one has them, and the page says why.
+  const ranked = report.events.rows.filter((row) => row[column.unserved]).sort((a, b) => b[column.unserved] - a[column.unserved] || a[column.id] - b[column.id]);
+  const routed = Object.keys(report.replay.events).length;
+  const severe = ranked.slice(0, routed).find((row) => !report.replay.events[row[column.id]]);
+  const milder = ranked.slice(routed).find((row) => report.replay.events[row[column.id]]);
+  const notes = [];
+  for (const row of [severe, milder]) {
+    await load(`events/${row[column.id]}`);
+    notes.push((await text("#event-detail p")).replace(/\s+/g, " "));
+  }
+  const { top_events: top, replay_per_kind: each } = report.meta.params;
+  check("an event without goods says which events have them", notes[0].includes(`the goods were computed for ${routed} events only: those with a loss among the ${top} worst of all and the ${each} worst of each hazard`) && !notes[1].includes("goods"), JSON.stringify(notes));
 
   // The list of events is one stop for Tab; within it the arrow keys move, and the focus, the
   // selection, the details and the address stay together.
@@ -258,6 +271,53 @@ await browserChecks(page, async (t) => {
   await key("Home");
   await key("ArrowRight");
   check("its rounds build one project at a time", (await text("#clock")) === "Round 1" && (await built()) === 1 && (await evaluate(`document.querySelectorAll("#map .lane.chosen:not(.hit)").length`)) > 0);
+
+  // What the page says about the plan is what the report proves: the one of the site, and reports that
+  // other parameters make (without a search, with one that stops, without a stratum floor).
+  const claims = () => evaluate(`({ verdict: document.getElementById("verdict").textContent, search: [...document.querySelectorAll("#exact tbody tr")].map((row) => [3, 5].map((i) => row.children[i].textContent)), sample: document.querySelector("#panel p").textContent.replace(/\\s+/g, " ") })`);
+  const annual = async () => {
+    await press("#tab-annual");
+    return (await text("#panel p")).replace(/\s+/g, " ");
+  };
+  const given = async (change) => {
+    const undo = await t.before(`const get = window.fetch; window.fetch = async (...request) => {
+      const response = await get(...request);
+      if (!String(request[0]).endsWith("data.json")) return response;
+      const report = await response.json();
+      (${change})(report);
+      return new Response(JSON.stringify(report));
+    };`);
+    await load("plan");
+    await undo();
+    return claims();
+  };
+  const optimal = /the greedy portfolio is the best one|the best portfolio is/;
+  const last = report.plan.exact.at(-1);
+  const own = await given("() => {}");
+  check("the plan calls a portfolio the best one if that is proved", optimal.test(own.verdict) === last.proved && own.search.every(([gap, how], i) => report.plan.exact[i].proved === (how === "optimal") && report.plan.exact[i].proved === !gap.startsWith("≤")), JSON.stringify(own));
+  const skipped = await given(`({ plan, meta }) => { meta.params.exact_limit = 0; for (const row of plan.exact) Object.assign(row, { best: row.greedy, nodes: 0, proved: false, gap: 0.1021 }); }`);
+  check("without a search it does not", skipped.verdict === `At ¥${last.budget}B nobody has looked for a better portfolio than the greedy one. The greedy portfolio saves at least 89.7% of what the best one does.` && skipped.search.every((row) => row.join() === "≤ 10.3%,no search: bound"), JSON.stringify(skipped));
+  const halted = await given(`({ plan, meta }) => { meta.params.exact_limit = 40; Object.assign(plan.exact.at(-1), { nodes: 40, proved: false, gap: 0.15 }); }`);
+  check("nor after a search that stopped", halted.verdict.startsWith(`At ¥${last.budget}B the search stopped after 40 plans`) && /There may be a better one\. .* at least 85\.0% of what the best one does\.$/.test(halted.verdict) && !optimal.test(halted.verdict) && halted.search.at(-1).join() === "≤ 15.0%,search stopped: bound", JSON.stringify(halted));
+  const partial = await given(`(report) => { for (const part of [report.plan, report.annual]) Object.assign(part.sample, { events: 30, covered_strata: 28, coverage: 0.63444, size: 30, floor: 0, by_kind: { earthquake: 12, snow: 6, typhoon: 12 } }); }`);
+  const samples = [own.sample, partial.sample, await annual()];
+  await load("annual");
+  samples.push(await annual());
+  const whole = /in every stratum, so rare places and strong earthquakes are represented/;
+  const part = /Only 28 of the strata have any: they stand for 63\.4% of the events that the generator draws\. .* the sample has no flood\./;
+  check("a sample that leaves strata out is not said to stand for all of them", samples.map((x) => [whole.test(x), part.test(x)].join()).join(" ") === "true,false false,true false,true true,false", JSON.stringify(samples));
+  // A sample in which no event costs anything, or none with the plan, and a single simulated year.
+  const quiet = [];
+  for (const sides of [["after"], ["before", "after"]]) {
+    await given(`({ annual, replay }) => { for (const side of ${JSON.stringify(sides)}) Object.assign(annual[side], { eal: 0, eal_se: 0, curve: [] }); replay.simulated.years = 1; }`);
+    await press("#tab-annual");
+    quiet.push(await evaluate(`({ curves: document.querySelectorAll("#panel path.line").length, text: document.getElementById("panel").textContent })`));
+  }
+  check("a sample without losses has no curve", quiet.map((x) => x.curves).join() === "1,0" && quiet[0].text.includes("−100%") && quiet[1].text.includes("±0%") && quiet[1].text.includes("No event of the sample costs a delivery."), JSON.stringify(quiet).slice(0, 900));
+  await press("#tab-replay");
+  await press(`[data-scenario="disaster"]`);
+  const alone = (await text("#panel")).replace(/\s+/g, " ");
+  check("a single year is not compared with others", alone.includes("It is the only year that was simulated.") && alone.includes("1 simulated year: ") && !/simulated years lose|Half of the years/.test(alone), alone.slice(0, 900));
 
   // One of something is not called several.
   const trunk = (i) => ["road", "fixed", "sea"].includes(report.geo.lanes[i].kind);

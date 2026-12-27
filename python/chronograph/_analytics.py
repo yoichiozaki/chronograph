@@ -7,6 +7,7 @@ same content in another lineage or process gives bit-identical scores. Edge weig
 
 from __future__ import annotations
 
+import operator
 from collections import defaultdict
 from dataclasses import dataclass
 
@@ -17,12 +18,13 @@ __all__ = ["LabelPropagationResult", "PageRankResult", "label_propagation", "pag
 
 
 def _iterations(max_iterations: int) -> int:
-    """``max_iterations`` checked as the native functions read it (an unsigned 32-bit count)."""
-    if not isinstance(max_iterations, int) or isinstance(max_iterations, bool):
+    """``max_iterations`` as the native functions read numbers (an unsigned 32-bit count)."""
+    if isinstance(max_iterations, bool) or not hasattr(type(max_iterations), "__index__"):
         raise TypeError(f"max_iterations must be an int, not {type(max_iterations).__name__}")
-    if not 0 <= max_iterations <= 2**32 - 1:
+    iterations = operator.index(max_iterations)
+    if not 0 <= iterations <= 2**32 - 1:
         raise InvalidValueError("max_iterations must lie in 0..=2**32 - 1")
-    return max_iterations
+    return iterations
 
 
 @dataclass(frozen=True)

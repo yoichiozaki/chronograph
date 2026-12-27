@@ -29,6 +29,7 @@ See ``docs/ontology.md`` for the rule sets, the workflow and the guarantees.
 from __future__ import annotations
 
 import math
+import operator
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from types import EllipsisType
@@ -366,11 +367,11 @@ def reasoner(
     max_work: int = 1_000_000_000,
 ) -> Reasoner:
     """The entailments of a snapshot that holds RDF under ``profile``: ``"owl-rl"`` (the OWL 2
-    RL/RDF rules without the datatype rules) or ``"rdfs"`` (RDFS entailment without datatype
-    entailment and axiomatic triples). It reads the default graph, the named graph whose node ID
-    is ``graph``, or several graphs as one (``None`` for the default graph), for example an
-    ontology together with the data of another graph. ``policy``, ``max_facts`` and ``max_work``
-    are those of :func:`chronograph.datalog`.
+    RL/RDF rules, for which literals of the same data value are the same) or ``"rdfs"`` (RDFS
+    entailment without datatype entailment and axiomatic triples). It reads the default graph, the
+    named graph whose node ID is ``graph``, or several graphs as one (``None`` for the default
+    graph), for example an ontology together with the data of another graph. ``policy``,
+    ``max_facts`` and ``max_work`` are those of :func:`chronograph.datalog`.
 
     :class:`~chronograph.GraphKindError` unless the snapshot is a directed multigraph,
     :class:`~chronograph.InvalidValueError` for an unknown profile or policy, a ``graph`` that is
@@ -452,10 +453,15 @@ def _raw(alignment: Iterable[Correspondence | Sequence[object]]) -> list[_RawCor
             raise TypeError("a correspondence relates two IRIs (str)")
         if isinstance(c.confidence, bool) or not isinstance(c.confidence, int | float):
             raise TypeError(f"a confidence is a float, not {type(c.confidence).__name__}")
-        try:
-            confidence = float(c.confidence)
-        except OverflowError:  # an int beyond the floats
-            confidence = math.inf if c.confidence > 0 else -math.inf
+        # The number that is stored, whatever a subclass of int or float overrides.
+        if isinstance(c.confidence, float):
+            confidence = float.__float__(c.confidence)
+        else:
+            number = operator.index(c.confidence)
+            try:
+                confidence = float(number)
+            except OverflowError:  # beyond the floats
+                confidence = math.inf if number > 0 else -math.inf
         if not math.isfinite(confidence):
             raise InvalidValueError(f"a confidence is in [0, 1], not {confidence}")
         if not isinstance(c.relation, str) or not isinstance(c.kind, str) or not isinstance(c.matcher, str):

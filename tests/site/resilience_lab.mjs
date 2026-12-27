@@ -1,4 +1,5 @@
-// Tests of the Resilience Lab's playback logic (site/demo/resilience/timeline.js), without a browser:
+// Tests of the Resilience Lab's playback logic (site/demo/resilience/timeline.js) and of what its page says
+// about a report (claims.js), without a browser:
 //
 //   node tests/site/resilience_lab.mjs [data.json]
 //
@@ -9,6 +10,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import * as claims from "../../site/demo/resilience/claims.js";
 import * as T from "../../site/demo/resilience/timeline.js";
 
 const STATE = ["day", "unserved", "cut_off", "flow", "short", "failed", "degraded", "outages", "isolated", "local_failed", "local_degraded"];
@@ -283,6 +285,85 @@ test("more goods make more and bigger dots, and a slowed lane carries them slowe
   assert.deepEqual(T.dotPositions(0, few, 1, 1), []);
 });
 
+/** A page's sentence without its markup. */
+const words = (html) => html.replace(/<[^>]*>/g, "").replace(/\s+/g, " ");
+
+test("only a search that has ended calls a portfolio the best one", () => {
+  // Rows of `plan.exact` from examples/resilience_lab, --density 0.1 --events 4 --plan-events 30: the same
+  // plans without a search, with one that stopped and with one that ended; and with --plan-floor 1, a
+  // search that stopped after it had seen a better portfolio, which a longer one improves again.
+  const greedy = { portfolio: ["ring", "ferry", "centre"], spent: 57, eal: 3202 };
+  const best = { portfolio: ["ring", "tomei", "naha", "centre-l", "ferry"], spent: 117, eal: 2914 };
+  const row = { budget: 150, greedy, bound: 32518.9, gap: 0.0089 };
+  const skipped = { ...row, best: greedy, nodes: 0, proved: false };
+  const stopped = { ...row, best: greedy, nodes: 4, proved: false };
+  const improved = { budget: 150, greedy: { ...greedy, spent: 112, eal: 10270.7 }, best: { ...best, spent: 146, eal: 9557.5 }, bound: 11205.7, nodes: 40, proved: false, gap: 0.0783 };
+  const ended = { ...row, best, nodes: 9, proved: true };
+  const same = { ...row, best: { ...greedy, portfolio: ["ferry", "centre", "ring"] }, nodes: 1, proved: true, gap: 0 };
+  const says = (r) => words(claims.verdict(r, (ids) => ids.join(" · ")));
+  assert.equal(says(skipped), "At ¥150B nobody has looked for a better portfolio than the greedy one. The greedy portfolio saves at least 99.1% of what the best one does.");
+  assert.equal(says(stopped), "At ¥150B the search stopped after 4 plans, none of them better than the greedy portfolio. There may be a better one. The greedy portfolio saves at least 99.1% of what the best one does.");
+  assert.equal(
+    says(improved),
+    "At ¥150B the search stopped after 40 plans. The best that it saw is ring · tomei · naha · centre-l · ferry (¥146B, EAL 9,558), against the greedy ring · ferry · centre (¥112B, EAL 10,271). There may be a better one. The greedy portfolio saves at least 92.1% of what the best one does.",
+  );
+  assert.equal(says(ended), "At ¥150B the best portfolio is ring · tomei · naha · centre-l · ferry (¥117B, EAL 2,914), against the greedy ring · ferry · centre (¥57B, EAL 3,202).");
+  assert.equal(says(same), "At ¥150B the greedy portfolio is the best one.");
+  // A gap that is not proved is a bound, and stays one when it is written in tenths of a percent.
+  assert.deepEqual([skipped, stopped, improved, ended].map(claims.searchResult), [
+    { gap: "≤ 0.9%", end: "no search: bound" },
+    { gap: "≤ 0.9%", end: "search stopped: bound" },
+    { gap: "≤ 7.9%", end: "search stopped: bound" },
+    { gap: "0.9%", end: "optimal" },
+  ]);
+  for (const [gap, shown] of [[0, "0.0"], [0.0001, "0.1"], [0.001, "0.1"], [0.009, "0.9"], [0.0091, "1.0"], [0.07, "7.0"], [1, "100.0"]]) {
+    assert.equal(claims.searchResult({ gap, nodes: 1, proved: false }).gap, `≤ ${shown}%`);
+  }
+  // How it was done: without a search, with some that stopped, with all of them ended.
+  assert.match(claims.searchText([skipped, skipped]), /This report was made without it/);
+  assert.match(claims.searchText([ended, improved]), /if it comes to its end\. Where it stopped/);
+  assert.match(claims.searchText([ended, same]), /finds the lowest EAL on the planning sample\.\s/);
+});
+
+test("a sample stands for the strata that it has events of", () => {
+  // `plan.sample` of the same reports, with --plan-floor 0 and 1.
+  const partial = { events: 30, strata: 299, covered_strata: 28, coverage: 0.63444, size: 30, floor: 0, by_kind: { earthquake: 12, snow: 6, typhoon: 12 } };
+  const whole = { events: 301, strata: 299, covered_strata: 299, coverage: 1, size: 30, floor: 1, by_kind: { earthquake: 111, flood: 137, snow: 41, typhoon: 12 } };
+  assert.deepEqual([partial, whole].map(claims.isComplete), [false, true]);
+  assert.equal(
+    words(claims.sampleText(partial)),
+    "30 events in proportion to the 299 strata of the event generator. Only 28 of the strata have any: they stand for 63.4% of the events that the generator draws. The EAL leaves out what the others cost, which are the rarest ones; the sample has no flood.",
+  );
+  assert.equal(
+    claims.sampleText(whole),
+    "301 events: 30 in proportion to the 299 strata of the event generator, plus enough for at least 1 in every stratum, so rare places and strong earthquakes are represented and weighted by how often they happen.",
+  );
+  // Without a floor, a large sample covers all strata as well, and a small one may lack several hazards.
+  assert.match(claims.sampleText({ ...whole, events: 90_000, size: 90_000, floor: 0 }), /^90,000 events in proportion to the 299 strata of the event generator, none of which is empty, so rare places/);
+  assert.match(words(claims.sampleText({ ...partial, events: 1, size: 1, covered_strata: 1, by_kind: { typhoon: 1 } })), /^1 event in .*; the sample has no earthquake and no snowfall and no flood\.$/);
+  assert.match(words(claims.sampleText({ ...partial, by_kind: whole.by_kind })), /which are the rarest ones\.$/);
+});
+
+test("a year stands where it is among the simulated ones, however many there are", () => {
+  const places = [0.5, 0.9, 0.99].map((percentile) => claims.yearText({ percentile }, { years: 10_000 }));
+  assert.deepEqual(places, [["half", "lose"], ["one in 10", "loses"], ["one in 100", "loses"]].map(([part, lose]) => `At most ${part} of the 10,000 simulated years ${lose} more.`));
+  assert.equal(claims.yearText({ percentile: 0.99 }, { years: 1 }), "It is the only year that was simulated.");
+  // `replay.simulated` of --replay-years 20: 9 years lose more than the typical one, none more than the worst.
+  const simulated = { years: 20, events_per_year: 4.45, mean: [1677.3, 905.9], percentiles: [[0.1, 0, 0], [0.5, 480, 0], [0.99, 3994, 2013]] };
+  const average = "events arrive at the annual rates (4.5 a year). The average year loses 1,677 pallet-days, 906 with the plan, an estimate of the expected annual loss (1,877 and 1,007).";
+  assert.equal(claims.yearsText(simulated, [1877, 1007]), `20 simulated years: ${average} Half of the years lose at most 480; the worst ones raise the average.`);
+  assert.equal(claims.yearsText({ ...simulated, mean: [480, 480] }, [500, 500]).split(". ").at(-1), "Half of the years lose at most 480.");
+  assert.equal(claims.yearsText({ ...simulated, years: 1 }, [1877, 1007]), `1 simulated year: ${average}`);
+});
+
+test("the goods are those of events that are among the worst of all or of their hazard", () => {
+  const text = (count, worst, each) => claims.goodsText(count, { top_events: worst, replay_per_kind: each });
+  assert.equal(text(63, 40, 15), "the goods were computed for 63 events only: those with a loss among the 40 worst of all and the 15 worst of each hazard, by the demand that is unserved on the day");
+  assert.equal(text(1, 40, 0), "the goods were computed for 1 event only: those with a loss among the 40 worst of all, by the demand that is unserved on the day");
+  assert.match(text(4, 0, 1), /among the worst of each hazard, by/);
+  assert.equal(text(0, 40, 15), "the goods of single events were not computed");
+});
+
 if (process.argv[2]) {
   const real = JSON.parse(readFileSync(process.argv[2], "utf8"));
   const column = Object.fromEntries(real.events.columns.map((name, i) => [name, i]));
@@ -341,6 +422,32 @@ if (process.argv[2]) {
       assert.ok(timeline.seconds > 30 && timeline.seconds < 120, `${timeline.seconds} s`);
     }
     assert.equal(real.replay.years.length, 3);
+  });
+
+  test("the goods are there for the events that the page names", () => {
+    const { top_events: worst, replay_per_kind: each } = real.meta.params;
+    const ranked = rows.filter((row) => row[column.unserved]).sort((a, b) => b[column.unserved] - a[column.unserved] || a[column.id] - b[column.id]);
+    const place = (row, among) => among.indexOf(row);
+    const chosen = ranked.filter((row) => place(row, ranked) < worst || place(row, ranked.filter((r) => r[column.kind] === row[column.kind])) < each);
+    assert.deepEqual(sorted(chosen.map((row) => String(row[column.id]))), sorted(Object.keys(real.replay.events)));
+  });
+
+  test("the shown years are where the page says among the simulated ones", () => {
+    const { years, percentiles } = real.replay.simulated;
+    for (const y of real.replay.years) assert.equal(y.added_up[0], percentiles.find(([q]) => q === y.percentile)[1], y.id);
+    assert.match(claims.yearText(real.replay.years.at(-1), { years }), /^At most one in 100 of the [\d,]+ simulated years loses more\.$|only year/);
+  });
+
+  test("what the page says about the plan is what the report proves", () => {
+    const { exact, sample, baseline } = real.plan;
+    for (const row of exact) {
+      const text = claims.verdict(row, (ids) => ids.join(" · "));
+      assert.equal(/ is the best one\.$|the best portfolio is /.test(text), row.proved, text);
+      const [greedy, best] = [row.greedy, row.best].map(({ eal }) => baseline.eal - eal);
+      if (row.proved && best > 0) assert.ok(Math.abs(row.gap - (1 - greedy / best)) < 2e-4, `¥${row.budget}B: ${row.gap}`);
+    }
+    assert.ok(exact.length > 0);
+    assert.equal(claims.isComplete(sample), sample.coverage === 1);
   });
 
   test("the page has something to show for every scenario", () => {

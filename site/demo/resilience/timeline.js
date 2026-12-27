@@ -145,8 +145,8 @@ export function yearTimeline(report, id) {
 }
 
 /** One main event: the intact network, the strike, then the recovery until the last repair.
- * `goods` tells whether the report knows the goods all along: it does for the worst events, and
- * for those that damage nothing, which leave the goods as they were. */
+ * `goods` tells whether the report knows the goods all along: it does for the worst events of all and
+ * of every hazard, and for those that damage nothing, which leave the goods as they were. */
 export function eventTimeline(report, position) {
   const e = named(report.events.columns, report.events.rows[position]);
   const full = report.replay.events[String(e.id)];

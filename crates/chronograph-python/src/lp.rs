@@ -21,14 +21,18 @@ use pyo3::types::{
     PyBool, PyBytes, PyDict, PyFloat, PyInt, PyIterator, PyList, PyMapping, PyString, PyTuple,
 };
 
-use crate::{IntoPyResult, PySnapshot, arg, check_id, exc, py_bool, quoted, type_name};
+use crate::{
+    IntoPyResult, PySnapshot, arg, cannot_pickle, check_id, exc, py_bool, quoted, type_name,
+};
 
+/// The number that `obj`, an ``int`` or an instance of a subclass, stores.
 fn int_to_big(obj: &Bound<'_, PyAny>) -> PyResult<BigInt> {
-    if let Ok(v) = obj.extract::<i64>() {
+    let int = arg::index(obj)?;
+    if let Ok(v) = int.extract::<i64>() {
         return Ok(BigInt::from(v));
     }
-    let negative = obj.lt(0)?;
-    let magnitude = obj.call_method0("__abs__")?;
+    let negative = int.lt(0)?;
+    let magnitude = int.call_method0("__abs__")?;
     let bits: u64 = magnitude.call_method0("bit_length")?.extract()?;
     let bytes = magnitude.call_method1("to_bytes", (bits.div_ceil(8), "little"))?;
     Ok(BigInt::from_le_bytes(
@@ -65,11 +69,15 @@ fn rational(obj: &Bound<'_, PyAny>, what: &str) -> PyResult<Rational> {
             exc::InvalidValueError::new_err((format!("{what} must be finite, got {x}"),))
         });
     }
-    match (obj.getattr("numerator"), obj.getattr("denominator")) {
-        (Ok(num), Ok(den)) if num.is_instance_of::<PyInt>() && den.is_instance_of::<PyInt>() => {
-            return Rational::new(int_to_big(&num)?, int_to_big(&den)?).py();
-        }
-        _ => {}
+    let ratio = (
+        obj.getattr_opt("numerator")?,
+        obj.getattr_opt("denominator")?,
+    );
+    if let (Some(num), Some(den)) = ratio
+        && num.is_instance_of::<PyInt>()
+        && den.is_instance_of::<PyInt>()
+    {
+        return Rational::new(int_to_big(&num)?, int_to_big(&den)?).py();
     }
     Err(PyTypeError::new_err(format!(
         "{what} must be an int, a float or a fractions.Fraction, not {}",
@@ -394,6 +402,10 @@ impl PyLinearProgramResult {
     #[getter]
     fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         lp_stats(py, &self.solution.stats())
+    }
+
+    fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<()> {
+        Err(cannot_pickle(slf))
     }
 
     fn __copy__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
@@ -798,6 +810,10 @@ impl PyLinearProgram {
         })
     }
 
+    fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<()> {
+        Err(cannot_pickle(slf))
+    }
+
     fn __copy__(&self, py: Python<'_>) -> PyResult<Self> {
         self.copy(py)
     }
@@ -906,6 +922,10 @@ impl PyMulticommodityFlowResult {
     #[getter]
     fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         flow_stats(py, &self.stats)
+    }
+
+    fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<()> {
+        Err(cannot_pickle(slf))
     }
 
     fn __copy__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {

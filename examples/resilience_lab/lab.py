@@ -172,6 +172,11 @@ def annual_summary(sample: sampling.Sample, weights: list[float], plan: Plan) ->
     }
 
 
+def _round_up(x: float, digits: int) -> float:
+    scale = 10.0**digits
+    return math.ceil(x * scale) / scale
+
+
 def _footprint(fp: Footprint) -> list[Any]:
     out: list[Any] = [fp.shape, round(fp.lat, 3), round(fp.lon, 3), round(fp.radius_km, 1)]
     if fp.shape == "band":
@@ -636,7 +641,10 @@ class Lab:
         greedy: Plan,
     ) -> list[dict[str, Any]]:
         """Greedy and branch-and-bound portfolios for a quarter, half, three quarters and all of
-        the budget (the last greedy is the planner's)."""
+        the budget (the last greedy is the planner's). A search that finished has ``proved`` its
+        ``best`` portfolio the best one, and ``gap`` is the part of its savings that the greedy one
+        misses. Otherwise ``best`` is the best portfolio seen, the greedy one if nothing was searched
+        (``nodes`` is 0), and ``bound`` and ``gap`` are upper bounds."""
 
         def ratio(c: Candidate) -> float:
             trial = standalone[c.project.id]
@@ -652,6 +660,9 @@ class Lab:
             else:
                 best, bound, nodes, proved = heuristic, base.value - strongest.value, 0, False
             reached = base.value - heuristic.value
+            gap = 1 - reached / bound if bound > 0 else 0.0
+            # An upper bound that is rounded to the nearest number may not be one any more.
+            rounded = round if proved else _round_up
             rows.append(
                 {
                     "budget": budget,
@@ -661,10 +672,10 @@ class Lab:
                         "eal": round(heuristic.value, 1),
                     },
                     "best": {"portfolio": list(best.projects), "spent": best.cost, "eal": round(best.value, 1)},
-                    "bound": round(bound, 1),
+                    "bound": rounded(bound, 1),
                     "nodes": nodes,
                     "proved": proved,
-                    "gap": round(1 - reached / bound, 4) if bound > 0 else 0.0,
+                    "gap": rounded(gap, 4),
                 }
             )
         return rows

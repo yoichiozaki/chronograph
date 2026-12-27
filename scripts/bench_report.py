@@ -823,7 +823,7 @@ def markdown(manifest: dict[str, Any], a: dict[str, Any], hyps: list[dict[str, A
 
 KERNEL_NOTE = (
     "Same generator, seeds, profile, harness flags and machine; only the library changed (see "
-    "`docs/decisions.md`, item 16)."
+    "[decision 16](decisions.md))."
 )
 # What a before/after comparison holds fixed (the note above claims it): the profile, seeds and
 # harness flags of the manifest and the machine (processor, architecture, logical CPUs). The OS

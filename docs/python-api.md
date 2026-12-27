@@ -826,7 +826,7 @@ assert rdf.parse(rdf.serialize(flu, "nquads"), "nquads").content_digest() == flu
 | `rdf.load_into(graph, source, format=None, *, base=None, work_limit=None)` | Replace a directed multigraph workspace's content with a document, changing only what differs (one commit = the triple-level change). |
 | `rdf.append_into(graph, source, format=None, *, base=None, work_limit=None)` | Add a document to a directed multigraph workspace: the RDF merge, in which the document's blank nodes are new ones whatever their labels. All or nothing. |
 | `rdf.serialize(snapshot, format="turtle", *, prefixes=None)` | The document a snapshot holds: canonical N-Triples / N-Quads, or Turtle / TriG with `prefixes` (prefix → namespace) added to `rdf.PREFIXES`. |
-| `rdf.from_rdflib(graph, *, message="", work_limit=None)`, `rdf.to_rdflib(snapshot, *, dataset=False)` | The snapshot of an rdflib `Graph` or `Dataset`, as `parse` makes it of the same RDF; an rdflib `Graph`, or with `dataset=True` a `Dataset` with the named graphs, of what a snapshot holds ([details](rdf.md#rdflib-graphs)). |
+| `rdf.from_rdflib(graph, *, message="", work_limit=None)`, `rdf.to_rdflib(snapshot, *, dataset=False)` | The snapshot of an `rdflib.Graph` or `rdflib.Dataset`, as `parse` makes it of the same RDF; an `rdflib.Graph`, or with `dataset=True` an `rdflib.Dataset` with the named graphs, of what a snapshot holds ([details](rdf.md#rdflib-graphs)). |
 | `rdf.canonicalize(source, format=None, *, base=None, hash="sha256", work_limit=None)` | RDFC-1.0 canonical N-Quads of a snapshot or a document. |
 | `rdf.triples(snapshot, graph=None)`, `rdf.quads(snapshot)`, `rdf.graphs(snapshot)`, `rdf.edge_key(predicate, graph=None)` | Triples of the default or a named graph; all quads; named graph names; the key of a triple's parallel edge. |
 | `rdf.term(node_id)`, `rdf.iri(value)`, `rdf.blank(label)`, `rdf.literal(value, datatype=None, *, language=None, direction=None)`, `rdf.triple_term(subject, predicate, object)` | Decode a node ID into a `Term` (`kind`, `value`, `datatype`, `language`, `direction`, `subject`, `predicate`, `object`); build node IDs (`literal` also takes `bool`, `int`, `float`, `Decimal`, `date` and `datetime`). |
@@ -835,8 +835,9 @@ assert rdf.parse(rdf.serialize(flu, "nquads"), "nquads").content_digest() == flu
 
 ## Validation: `chronograph.shacl`
 
-`chronograph.shacl` validates the RDF of a snapshot against a [SHACL](shacl.md) Core shapes graph
-and keeps the results current as an index that follows versions like the others:
+`chronograph.shacl` validates the RDF of a snapshot against a [SHACL](shacl.md) shapes graph, whose
+constraints may be SPARQL queries, and keeps the results current as an index that follows versions like
+the others:
 
 ```python
 from chronograph import shacl
@@ -854,9 +855,9 @@ assert any(t.object == shacl.SH + "ValidationReport" for t in rdf.triples(check.
 
 | Member | Description |
 |---|---|
-| `shacl.Shapes(source, format=None, *, base=None, graph=None)` | A compiled shapes graph from a document (text, UTF-8 bytes or a path; Turtle by default) or a snapshot holding RDF (`InvalidValueError` for an ill-formed or recursive shapes graph); `.shape_count`, `.targeted_shapes`. |
+| `shacl.Shapes(source, format=None, *, base=None, graph=None)` | A compiled shapes graph from a document (text, UTF-8 bytes or a path; Turtle by default) or a snapshot holding RDF (`InvalidValueError` for an ill-formed shapes graph, also one with a query that cannot be used or a [recursion through a negation](shacl.md#recursive-shapes)); `.shape_count`, `.targeted_shapes`. |
 | `shacl.validator(data, shapes, *, policy="conservative", graph=None)` | Validate the default graph of `data`, or the graphs that `graph` selects, against `Shapes` or a shapes snapshot; `data` can also be an `ontology.Reasoner`, whose [entailments](shacl.md#validating-what-an-ontology-entails) are validated. |
-| `Validator.conforms`, `.results`, `.result_count`, `.results_for(node)`, `.focus_node_count` | Whether there is no result; the sorted `ValidationResult(focus_node, path, value, source_shape, constraint_component, severity, messages)` tuples; their number; those of one focus node; the (shape, focus node) pairs validated. |
+| `Validator.conforms`, `.results`, `.result_count`, `.results_for(node)`, `.focus_node_count` | Whether there is no result; the sorted `ValidationResult(focus_node, path, value, source_shape, constraint_component, severity, messages, source_constraint)` tuples; their number; those of one focus node; the (shape, focus node) pairs validated. |
 | `Validator.report()` | The report graph (`sh:ValidationReport`) as the root snapshot of a new lineage. |
 | `Validator.changes(other)` | The results that appear and disappear from this version to `other`'s (`IndexMismatchError` for other shapes or another data graph): `ValidationChanges` (frozen dataclass) with `version_id`, `added` and `removed`. |
 | `Validator.at(target)`, `.with_policy(policy)`, `.mode`, `.policy`, `.stats`, `.version_id`, `.snapshot`, `.shapes`, `.graph`, `.reasoner` | As for the other indexes (a validator of entailments moves its `reasoner` along, or takes the moved one as `target`); `stats` adds `changed_triples`, `affected_focus_nodes`, `validated_focus_nodes`, `inserted_results`, `removed_results`, `search_steps` and `work`. |

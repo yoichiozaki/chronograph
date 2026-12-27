@@ -1,10 +1,11 @@
-//! SHACL Core validation (W3C Recommendation, 20 July 2017) of the RDF a snapshot holds, kept
+//! SHACL validation (W3C Recommendation, 20 July 2017) of the RDF a snapshot holds, kept
 //! current as the data changes.
 //!
 //! [`Shapes`] compiles a shapes graph: its targets (`sh:targetNode`, `sh:targetClass` with
 //! subclasses, `sh:targetSubjectsOf`, `sh:targetObjectsOf` and implicit class targets), node
 //! and property shapes with every path form, every constraint component of SHACL Core,
-//! severities, messages and `sh:deactivated`. [`Validator`] validates a snapshot (the data graph
+//! severities, messages and `sh:deactivated`, and SHACL-SPARQL: constraints that are queries
+//! (`sh:sparql`) and constraint components defined by queries. [`Validator`] validates a snapshot (the data graph
 //! is its default graph, or a selection of its graphs) and follows versions with
 //! [`Validator::at`]: only the focus nodes whose results a change can affect are validated again,
 //! found by searching the shapes' paths backwards from the changed triples; the results always
@@ -108,13 +109,52 @@
 //! # Ok::<(), chronograph_core::Error>(())
 //! ```
 //!
+//! # Queries
+//!
+//! The queries of a shapes graph run on [`crate::sparql`], with the focus node as `$this`, a value
+//! node as `$value` in `ASK` queries, the path of a property shape as `$PATH` and the parameters of a
+//! constraint component as variables. They read the data graph as their default graph. An update
+//! validates again the focus nodes that the patterns of a query connect to a changed triple:
+//!
+//! ```
+//! use chronograph_core::rdf::{self, Format, ParseOptions};
+//! use chronograph_core::shacl::{Shapes, Validator};
+//! use chronograph_core::{Graph, UpdatePolicy};
+//!
+//! let shapes = Shapes::parse(r#"
+//!     @prefix sh: <http://www.w3.org/ns/shacl#> .
+//!     @prefix ex: <http://example.org/> .
+//!     ex:Meeting sh:targetSubjectsOf ex:room ; sh:sparql [
+//!         sh:message "{$this} and {?value} need one room at the same time." ;
+//!         sh:select """PREFIX ex: <http://example.org/>
+//!             SELECT $this ?value { $this ex:room ?r ; ex:at ?t . ?value ex:room ?r ; ex:at ?t
+//!                                   FILTER ($this != ?value) }""" ] .
+//! "#, Format::Turtle, None)?;
+//! let doc = "PREFIX ex: <http://example.org/>
+//!     ex:a ex:room ex:R1 ; ex:at 9 . ex:b ex:room ex:R1 ; ex:at 10 . ex:c ex:room ex:R2 ; ex:at 9 .";
+//! let mut g = Graph::new_multi(true);
+//! rdf::load_into(&mut g, doc, Format::Turtle, &ParseOptions::default())?;
+//! let v = Validator::build_with(&g.commit("plan"), &shapes, UpdatePolicy::Dynamic, None)?;
+//! assert!(v.conforms());
+//! rdf::load_into(&mut g, &doc.replace("10", "9"), Format::Turtle, &ParseOptions::default())?;
+//! let v = v.at(&g.commit("b is earlier"))?;
+//! assert_eq!(v.results()[1].value(), Some("http://example.org/a"));
+//! assert_eq!(v.stats().validated_focus_nodes, 2); // a and b, not c
+//! # Ok::<(), chronograph_core::Error>(())
+//! ```
+//!
+//! What the Recommendation does not allow in such a query is an error of the shapes graph, and so
+//! are `$shapesGraph` and `$currentShape`, which are optional, and functions with other results for the
+//! same data (`NOW`, `RAND`, `UUID`, `STRUUID`, `BNODE`).
+//!
 //! # Limits
 //!
-//! Recursive shapes (a shape that refers to itself through `sh:node`, `sh:property`, `sh:not`,
-//! `sh:and`, `sh:or`, `sh:xone` or `sh:qualifiedValueShape`) are rejected, with or without a
-//! target: SHACL leaves their semantics undefined. SHACL-SPARQL constraints are ignored.
-//! `sh:datatype` checks the lexical forms of the datatypes [`crate::rdf::xsd`] supports; literals
-//! of other datatypes are taken as well-formed. `sh:pattern` uses [`crate::regex`].
+//! SHACL leaves the validation of recursive shapes undefined. Here a shape that refers to itself has
+//! its greatest solution: a node conforms unless something shows that it does not. On a cycle
+//! through `sh:not`, `sh:xone`, `sh:qualifiedMaxCount` or `sh:qualifiedValueShapesDisjoint` that is
+//! no definition, and such shapes are rejected, with or without a target. `sh:datatype` checks the
+//! lexical forms of the datatypes [`crate::rdf::xsd`] supports; literals of other datatypes are taken
+//! as well-formed. `sh:pattern` uses [`crate::regex`].
 
 mod data;
 mod deps;
@@ -122,8 +162,10 @@ mod eval;
 mod path;
 mod report;
 mod shapes;
+mod sparql;
 mod vocab;
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::fmt;
@@ -253,14 +295,15 @@ impl Shapes {
 }
 
 /// One validation result (`sh:ValidationResult`). Results sort by focus node, source shape,
-/// constraint component, path, value, severity and messages.
+/// constraint component, path, value, severity, messages and source constraint.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ValidationResult {
     focus_node: Arc<str>,
     path: Option<Arc<Path>>,
     value: Option<Arc<str>>,
     source_shape: Arc<str>,
-    component: &'static str,
+    component: Cow<'static, str>,
+    source_constraint: Option<Arc<str>>,
     severity: Arc<str>,
     messages: Arc<[Arc<str>]>,
 }
@@ -271,8 +314,8 @@ impl ValidationResult {
         &self.focus_node
     }
 
-    /// `sh:resultPath`: the path of a property shape, or the predicate of a triple that
-    /// `sh:closed` does not allow; `None` otherwise.
+    /// `sh:resultPath`: the path of a property shape, the predicate of a triple that `sh:closed`
+    /// does not allow, or the IRI that a SPARQL query has as its `?path`; `None` otherwise.
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
     }
@@ -289,7 +332,13 @@ impl ValidationResult {
 
     /// `sh:sourceConstraintComponent`: the IRI of the constraint component.
     pub fn constraint_component(&self) -> &str {
-        self.component
+        &self.component
+    }
+
+    /// `sh:sourceConstraint`: the node ID of the SPARQL-based constraint, a value of `sh:sparql`;
+    /// `None` for results of other constraints.
+    pub fn source_constraint(&self) -> Option<&str> {
+        self.source_constraint.as_deref()
     }
 
     /// `sh:resultSeverity`: the IRI of the shape's severity (`sh:Violation` by default).
@@ -297,7 +346,8 @@ impl ValidationResult {
         &self.severity
     }
 
-    /// `sh:resultMessage`: the node IDs of the shape's `sh:message` literals.
+    /// `sh:resultMessage`: the node IDs of the shape's `sh:message` literals, or of the message that
+    /// a SPARQL query, its constraint or its constraint component has for the result.
     pub fn messages(&self) -> &[Arc<str>] {
         &self.messages
     }
@@ -308,20 +358,22 @@ impl Ord for ValidationResult {
         (
             &self.focus_node,
             &self.source_shape,
-            self.component,
+            &self.component,
             &self.path,
             &self.value,
             &self.severity,
             &self.messages,
+            &self.source_constraint,
         )
             .cmp(&(
                 &other.focus_node,
                 &other.source_shape,
-                other.component,
+                &other.component,
                 &other.path,
                 &other.value,
                 &other.severity,
                 &other.messages,
+                &other.source_constraint,
             ))
     }
 }
@@ -404,7 +456,8 @@ pub struct ShaclStats {
     /// (node, state) pairs visited by the dependency searches.
     pub search_steps: u64,
     /// Work units: adjacency entries (or facts of a reasoner) examined by validation and searches,
-    /// plus search steps.
+    /// plus search steps; for queries every evaluation and every triple that a pattern matched until
+    /// the answer was known.
     pub work: u64,
     /// Storage nodes of the result map an update copied or allocated; every other node is
     /// shared with the previous version. 0 for builds and rebuilds.
@@ -625,6 +678,9 @@ fn fresh(shapes: &Shapes, source: &Source) -> Result<(Store, u64)> {
         for f in ev.focus_nodes(root) {
             focus_count += 1;
             let mut results = ev.validate(root, &f);
+            if let Some(e) = ev.error.take() {
+                return Err(e);
+            }
             if !results.is_empty() {
                 results.sort();
                 result_count += results.len() as u64;
@@ -738,7 +794,7 @@ fn removal(s: &str, p: &str, o: &str, how: &str, version: VersionId) -> String {
 }
 
 /// The first commit on the way that removes a triple the shapes read (the conservative policy
-/// rebuilds after such removals), described for the rebuild reason.
+/// rebuilds after such removals) and the smallest such triple, described for the rebuild reason.
 fn first_removal(
     c: &Compiled,
     target: &Snapshot,
@@ -746,21 +802,18 @@ fn first_removal(
     graphs: &Graphs,
 ) -> Option<String> {
     let names = target.names();
-    for meta in path {
-        for ch in meta.delta.edge_attrs().iter() {
+    path.iter().find_map(|meta| {
+        let removed = meta.delta.edge_attrs().iter().filter_map(|ch| {
             if ch.before.is_none() || ch.after.is_some() {
-                continue;
+                return None;
             }
-            let Some(p) = graphs.predicate_of(&ch.key) else {
-                continue;
-            };
-            if c.reads_predicate(p) {
-                let (s, o) = (names.get(ch.u), names.get(ch.v));
-                return Some(removal(s, p, o, "removed", meta.id()));
-            }
-        }
-    }
-    None
+            let p = graphs.predicate_of(&ch.key)?;
+            c.reads_predicate(p)
+                .then(|| (names.get(ch.u), p, names.get(ch.v)))
+        });
+        let (s, p, o) = removed.min()?;
+        Some(removal(s, p, o, "removed", meta.id()))
+    })
 }
 
 /// Updates rebuild once the search for the focus nodes to validate takes more than half the work of a
@@ -903,8 +956,8 @@ impl Validator {
     /// same lineage (`UnrelatedLineage` / `NotDescendant` otherwise; the index is unchanged).
     ///
     /// * `Conservative` (default): incremental unless a commit on the way removes a triple
-    ///   the shapes read (any triple if a shape is closed) from a graph of the data graph; then
-    ///   a rebuild with the reason.
+    ///   the shapes read (any triple if a shape is closed or a query reads every predicate) from a
+    ///   graph of the data graph; then a rebuild with the reason.
     /// * `Dynamic`: insertions and removals are incremental (net changes between the versions).
     ///
     /// An update validates again the (shape, focus node) pairs whose targets or reads a
@@ -1005,6 +1058,7 @@ impl Validator {
         // triples (see `deps`).
         let mut found = deps::Found::default();
         let mut seeds = Vec::new();
+        let mut everywhere: BTreeSet<usize> = BTreeSet::new();
         for ch in &changes {
             // Whether the change can make `s` an instance of one of the classes, or stop it.
             let types = |classes: &[Arc<str>]| {
@@ -1015,6 +1069,7 @@ impl Validator {
                     }
             };
             ix.seeds(&ch.s, &ch.p, &ch.o, types(&c.classes), &mut seeds);
+            everywhere.extend(ix.roots_reading(&ch.s, &ch.p, &ch.o));
             for (i, &root) in c.roots.iter().enumerate() {
                 let t = &c.shapes[root as usize].targets;
                 if types(&t.classes) || t.subjects_of.contains(&ch.p) {
@@ -1024,6 +1079,11 @@ impl Validator {
                     found.pairs.insert((i, ch.o.clone()));
                 }
             }
+        }
+        // A query may read a changed triple from every focus node.
+        for i in everywhere {
+            let nodes = new.focus_nodes(c.roots[i]);
+            found.pairs.extend(nodes.into_iter().map(|f| (i, f)));
         }
         // A full validation of this version, by what the last one took for each focus node.
         let (mut work, mut focus) = inner.full;
@@ -1056,6 +1116,9 @@ impl Validator {
             } else {
                 Vec::new()
             };
+            if let Some(e) = new.error.take() {
+                return Err(e);
+            }
             results.sort();
             if churn.add(inner.store.get(*i, f).map_or(&[], |r| r), &results) {
                 store.set(*i, f, results, &mut copies);

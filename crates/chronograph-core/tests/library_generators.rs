@@ -2,10 +2,10 @@
 //! degenerate sizes.
 
 use chronograph_core::algorithms::generators::{
-    balanced_tree, barbell_graph, caveman_graph, complete_bipartite_graph, complete_graph,
-    complete_multipartite_graph, cycle_graph, empty_graph, full_rary_tree, gnm_random_graph,
-    gnp_random_graph, grid_2d_graph, havel_hakimi_graph, hypercube_graph, ladder_graph,
-    lollipop_graph, newman_watts_strogatz_graph, path_graph, planted_partition_graph,
+    balanced_tree, barbell_graph, binomial_tree, caveman_graph, complete_bipartite_graph,
+    complete_graph, complete_multipartite_graph, cycle_graph, empty_graph, full_rary_tree,
+    gnm_random_graph, gnp_random_graph, grid_2d_graph, havel_hakimi_graph, hypercube_graph,
+    ladder_graph, lollipop_graph, newman_watts_strogatz_graph, path_graph, planted_partition_graph,
     powerlaw_cluster_graph, random_geometric_graph, random_labeled_tree, random_regular_graph,
     random_tournament, star_graph, stochastic_block_model, turan_graph, watts_strogatz_graph,
 };
@@ -182,6 +182,16 @@ fn impossible_sizes_raise_size_errors() {
         ("regular", random_regular_graph(2, beyond, 0)),
         ("tournament", random_tournament(beyond, 0)),
         ("tree", random_labeled_tree(beyond, 0)),
+        ("tree", full_rary_tree(2, beyond)),
+        ("tree", balanced_tree(2, 31)),
+        ("tree", balanced_tree(2, big)),
+        ("tree", balanced_tree(1, beyond - 1)),
+        ("tree", balanced_tree(1, big)),
+        ("tree", balanced_tree(big, 1)),
+        ("tree", binomial_tree(32)),
+        ("tree", binomial_tree(big)),
+        ("hypercube", hypercube_graph(32)),
+        ("hypercube", hypercube_graph(big)),
         ("cluster", powerlaw_cluster_graph(beyond, 1, 0.5, 0)),
         ("small world", watts_strogatz_graph(beyond, 0, 0.5, 0)),
         (
@@ -227,11 +237,12 @@ fn impossible_sizes_raise_size_errors() {
         havel_hakimi_graph(&[big, big]),
         Err(Error::InvalidArgument(_))
     ));
-    assert!(matches!(
-        balanced_tree(2, 40),
-        Err(Error::InvalidArgument(_))
-    ));
-    // Ordinary sizes still work.
+    // Ordinary sizes still work, also where `r^(h + 1)` needs more than 32 bits.
+    assert_eq!(balanced_tree(70_000, 1).unwrap().node_count(), 70_001);
+    assert_eq!(balanced_tree(3, 4).unwrap().edge_count(), 3 + 9 + 27 + 81);
+    let (tree, cube) = (binomial_tree(5).unwrap(), hypercube_graph(5).unwrap());
+    assert_eq!((tree.node_count(), tree.edge_count()), (32, 31));
+    assert_eq!((cube.node_count(), cube.edge_count()), (32, 80));
     assert_eq!(complete_bipartite_graph(2, 3).unwrap().edge_count(), 6);
     assert_eq!(star_graph(4).unwrap().node_count(), 5);
     assert_eq!(random_tournament(6, 1).unwrap().edge_count(), 15);

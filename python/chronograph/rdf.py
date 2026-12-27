@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import datetime
 import decimal
+import operator
 import os
 import pathlib
 import re
@@ -328,9 +329,9 @@ def _dataset_quads(dataset: Any) -> Iterator[tuple[Any, ...]]:
 
 
 def from_rdflib(graph: rdflib.Graph, *, message: str = "", work_limit: int | None = None) -> Snapshot:
-    """The snapshot of an rdflib ``Graph``, whose triples become the default graph, or of a
-    ``Dataset`` with its named graphs: the root of a new lineage, committed with ``message``. It
-    has the content that :func:`parse` gives for the same RDF as text, so blank nodes get labels
+    """The snapshot of an ``rdflib.Graph``, whose triples become the default graph, or of an
+    ``rdflib.Dataset`` with its named graphs: the root of a new lineage, committed with ``message``.
+    It has the content that :func:`parse` gives for the same RDF as text, so blank nodes get labels
     that depend on what is said about them, not those of rdflib. Prefixes are not kept, nor are
     named graphs without triples.
 
@@ -351,10 +352,10 @@ def to_rdflib(snapshot: Snapshot, *, dataset: Literal[True]) -> rdflib.Dataset: 
 @overload
 def to_rdflib(snapshot: Snapshot, *, dataset: bool) -> rdflib.Graph: ...
 def to_rdflib(snapshot: Snapshot, *, dataset: bool = False) -> rdflib.Graph:
-    """The RDF a snapshot holds as a new rdflib ``Graph`` or, with ``dataset=True``, as a ``Dataset``
-    with the named graphs: the triples that :func:`serialize` writes, added in sorted order, with
-    the labels of the blank nodes and the lexical forms of the literals as they are. Requires
-    ``rdflib``.
+    """The RDF a snapshot holds as a new ``rdflib.Graph`` or, with ``dataset=True``, as an
+    ``rdflib.Dataset`` with the named graphs: the triples that :func:`serialize` writes, added in
+    sorted order, with the labels of the blank nodes and the lexical forms of the literals as they
+    are. Requires ``rdflib``.
 
     :class:`~chronograph.InvalidValueError` for a snapshot that is not RDF (see
     :func:`serialize`), for named graphs without ``dataset=True``, and for what rdflib cannot
@@ -467,18 +468,20 @@ def blank(label: str) -> str:
 
 
 def _integer_text(value: int) -> str:
-    """The decimal digits of an ``int`` of any size (also of a subclass with its own ``str``)."""
-    if value.bit_length() <= 2048:
-        return int.__repr__(value)
+    """The decimal digits of an ``int`` of any size, or of the number that an instance of a subclass
+    stores, whatever methods the subclass has."""
+    number = operator.index(value)
+    if number.bit_length() <= 2048:
+        return str(number)
     # Halves of the digits, then halves of those, down to groups of 600 of them.
-    parts = [abs(int(value))]
+    parts = [abs(number)]
     bases = [10**600]
     while bases[-1] <= parts[0]:
         bases.append(bases[-1] ** 2)
     for base in reversed(bases):
         parts = [half for part in parts for half in divmod(part, base)]
-    digits = "".join(int.__repr__(part).rjust(600, "0") for part in parts).lstrip("0")
-    return "-" + digits if value < 0 else digits
+    digits = "".join(str(part).rjust(600, "0") for part in parts).lstrip("0")
+    return "-" + digits if number < 0 else digits
 
 
 def _integer(text: str) -> int:
@@ -520,6 +523,7 @@ def literal(
     elif isinstance(value, float):
         lexical, datatype = _rdf_double(value), XSD + "double"
     elif isinstance(value, decimal.Decimal):
+        value = decimal.Decimal(value)  # what an instance of a subclass stores
         if not value.is_finite():
             raise InvalidValueError(f"xsd:decimal has no value {value}")
         lexical, datatype = format(value, "f"), XSD + "decimal"

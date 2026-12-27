@@ -380,10 +380,9 @@ fn walk_rows(g: &Frozen, weighted: bool) -> (Vec<Vec<(usize, f64)>>, Vec<f64>) {
 /// only; `alpha` in `(0, 1]` with `1 - alpha` rounding below 1, `epsilon > 0`.
 ///
 /// Work: at most `1 / (epsilon * alpha)` pushes, and on a small graph about
-/// `n ln(1 / epsilon) / alpha`; [`Error::NoConvergence`] if rounding stalls them beyond twice
-/// the smaller number. A call that needs more than `2^32` pushes is an
-/// [`Error::LimitExceeded`], before the first one if the least number, about
-/// `ln(1 / (epsilon * sum of degrees)) / alpha`, is already larger.
+/// `n ln(1 / epsilon) / alpha`. A call that needs more than `2^32` pushes is an
+/// [`Error::LimitExceeded`], before the first one if the least number is already larger: about
+/// `ln(1 / (epsilon * volume)) / alpha`, for the sum of the degrees in the component of a seed.
 pub fn approximate_personalized_pagerank(
     snapshot: &Snapshot,
     seeds: &[&str],
@@ -393,7 +392,7 @@ pub fn approximate_personalized_pagerank(
 ) -> Result<NodeMap<f64>> {
     let g = snapshot.frozen();
     require_undirected(&g)?;
-    let p = appr(&g, seeds, alpha, epsilon, weighted)?;
+    let (p, _) = appr(&g, seeds, alpha, epsilon, weighted)?;
     Ok(to_map(
         &g,
         p.into_iter().enumerate().filter(|&(_, x)| x > 0.0),
@@ -403,7 +402,56 @@ pub fn approximate_personalized_pagerank(
 /// The most pushes of one call, a minute of work or more.
 const MAX_PUSHES: u64 = 1 << 32;
 
-fn appr(g: &Frozen, seeds: &[&str], alpha: f64, epsilon: f64, weighted: bool) -> Result<Vec<f64>> {
+/// `2^1000`, the unit in which the push method keeps residuals, thresholds and scores. The
+/// smallest `epsilon` is a subnormal float, and a residual as small has too few digits to be
+/// shared out without changing the sum of the residuals: they could circulate forever.
+const UNIT: f64 = f64::from_bits(((1023 + 1000) as u64) << 52);
+
+/// A number of pushes that no call can do without. A push at `u` moves the share `alpha` of its
+/// residual into the estimate, so k pushes in a component leave at least `(1 - alpha)^k` of the
+/// residuals there, and in the end their sum is below `epsilon` times the volume of the component.
+fn least_pushes(
+    rows: &[Vec<(usize, f64)>],
+    degree: &[f64],
+    start: &[usize],
+    alpha: f64,
+    epsilon: f64,
+) -> f64 {
+    let mut seeds = vec![0usize; rows.len()];
+    for &s in start {
+        seeds[s] += 1;
+    }
+    let mut seen = vec![false; rows.len()];
+    let mut least = 0.0;
+    for &s in start {
+        if degree[s] == 0.0 || std::mem::replace(&mut seen[s], true) {
+            continue;
+        }
+        let (mut inside, mut volume) = (0, 0.0);
+        let mut stack = vec![s];
+        while let Some(u) = stack.pop() {
+            inside += seeds[u];
+            volume += degree[u];
+            for &(v, w) in &rows[u] {
+                if w > 0.0 && !std::mem::replace(&mut seen[v], true) {
+                    stack.push(v);
+                }
+            }
+        }
+        let share = inside as f64 / start.len() as f64;
+        least += ((ln(share) - ln(epsilon * volume)) / -ln_1p(-alpha)).max(0.0);
+    }
+    least
+}
+
+/// The scores and the number of pushes that they took.
+fn appr(
+    g: &Frozen,
+    seeds: &[&str],
+    alpha: f64,
+    epsilon: f64,
+    weighted: bool,
+) -> Result<(Vec<f64>, u64)> {
     // Each push moves the share `alpha` of a residual into the estimate, which needs
     // `1 - alpha < 1` in floating point; otherwise a residual can be pushed forever.
     if !(alpha > 0.0 && alpha <= 1.0 && 1.0 - alpha < 1.0) {
@@ -417,11 +465,21 @@ fn appr(g: &Frozen, seeds: &[&str], alpha: f64, epsilon: f64, weighted: bool) ->
         return Err(Error::InvalidArgument("seeds must not be empty".into()));
     }
     let (rows, degree) = walk_rows(g, weighted);
+    let refused = || {
+        Error::LimitExceeded(format!(
+            "the push method needs more than {MAX_PUSHES} pushes for alpha = {alpha:e} and \
+             epsilon = {epsilon:e}"
+        ))
+    };
+    if least_pushes(&rows, &degree, &start, alpha, epsilon) > MAX_PUSHES as f64 {
+        return Err(refused());
+    }
+    let epsilon = (epsilon * UNIT).min(f64::MAX);
     let n = g.n();
     let mut p = vec![0.0; n];
     let mut r = vec![0.0; n];
     for &s in &start {
-        r[s] += 1.0 / start.len() as f64;
+        r[s] += UNIT / start.len() as f64;
     }
     let mut queued = vec![false; n];
     let mut queue = VecDeque::new();
@@ -431,32 +489,7 @@ fn appr(g: &Frozen, seeds: &[&str], alpha: f64, epsilon: f64, weighted: bool) ->
             queue.push_back(v);
         }
     }
-    let refused = || {
-        Error::LimitExceeded(format!(
-            "the push method needs more than {MAX_PUSHES} pushes for alpha = {alpha:e} and \
-             epsilon = {epsilon:e}"
-        ))
-    };
-    // A push at `u` moves the share `alpha` of its residual, at least `alpha * epsilon * d(u)`,
-    // into the estimate. So k pushes leave at least `(1 - alpha)^k` of the sum of the residuals,
-    // and in the end the sum is below `epsilon * volume`.
-    let volume: f64 = degree.iter().sum();
-    let sum: f64 = (0..n).filter(|&v| degree[v] > 0.0).map(|v| r[v]).sum();
-    let least = ((ln(sum) - ln(epsilon * volume)) / -ln_1p(-alpha)).max(0.0);
-    if least > MAX_PUSHES as f64 {
-        return Err(refused());
-    }
-    // In exact arithmetic the sum cannot take more than `1 / (alpha * epsilon * min d)` pushes.
-    // Nor can it take more than `least + 1` rounds of at most n pushes to fall to twice
-    // `epsilon * volume`, because a round pushes all residuals but those below their threshold,
-    // and `2 volume / (alpha * min d)` pushes from there. Twice as many mean that rounding has
-    // stalled them.
-    let smallest = degree.iter().filter(|&&d| d > 0.0);
-    let smallest = smallest.fold(f64::INFINITY, |min, &d| min.min(d));
-    let rounds = n as f64 * (least + 1.0) + 2.0 * volume / (alpha * smallest);
-    let most = rounds.min(1.0 / (alpha * epsilon * smallest));
-    let budget = (2.0 * most + 2.0 * n as f64 + 16.0).min(MAX_PUSHES as f64) as u64;
-    let mut pushes = 0u64;
+    let mut pushes = 0;
     while let Some(u) = queue.pop_front() {
         queued[u] = false;
         let ru = r[u];
@@ -470,11 +503,8 @@ fn appr(g: &Frozen, seeds: &[&str], alpha: f64, epsilon: f64, weighted: bool) ->
             continue;
         }
         pushes += 1;
-        if pushes > budget {
-            return Err(match u32::try_from(budget) {
-                Ok(budget) => Error::NoConvergence(budget),
-                Err(_) => refused(),
-            });
+        if pushes > MAX_PUSHES {
+            return Err(refused());
         }
         p[u] += alpha * ru;
         r[u] = (1.0 - alpha) * ru / 2.0;
@@ -489,7 +519,8 @@ fn appr(g: &Frozen, seeds: &[&str], alpha: f64, epsilon: f64, weighted: bool) ->
             }
         }
     }
-    Ok(p)
+    p.iter_mut().for_each(|x| *x /= UNIT);
+    Ok((p, pushes))
 }
 
 /// The best prefix of `order` by conductance (volume with self-loops counted twice, as
@@ -578,7 +609,7 @@ pub fn pagerank_nibble(
 ) -> Result<(f64, Nodes)> {
     let g = snapshot.frozen();
     require_undirected(&g)?;
-    let p = appr(&g, seeds, alpha, epsilon, weighted)?;
+    let (p, _) = appr(&g, seeds, alpha, epsilon, weighted)?;
     let (_, degree) = walk_rows(&g, weighted);
     let mut order: Vec<usize> = (0..g.n())
         .filter(|&v| p[v] > 0.0 && degree[v] > 0.0)
@@ -829,10 +860,81 @@ mod tests {
         assert!(p["x"] > 0.0);
     }
 
+    /// The unit of the residuals keeps the smallest `epsilon` away from the subnormal floats, whose
+    /// rounding once kept the pushes going without end.
+    #[test]
+    fn the_smallest_epsilon_takes_no_more_pushes_than_it_needs() {
+        for w in [1, 1000, 1_000_000_000_000_000_000] {
+            let s = snapshot(false, &[], &[("a", "b", 1), ("b", "c", w)]);
+            let g = s.frozen();
+            let (rows, degree) = walk_rows(&g, true);
+            for alpha in [0.15, 1e-2] {
+                // The scores by their defining equation, iterated until the start is forgotten.
+                let mut scores = vec![0.0; 3];
+                for _ in 0..(40.0 / alpha) as usize {
+                    let mut next: Vec<f64> =
+                        scores.iter().map(|x| (1.0 - alpha) * x / 2.0).collect();
+                    next[0] += alpha;
+                    for (u, x) in scores.iter().enumerate() {
+                        for &(v, w) in &rows[u] {
+                            next[v] += (1.0 - alpha) * x * w / (2.0 * degree[u]);
+                        }
+                    }
+                    scores = next;
+                }
+                for epsilon in [5e-324, 1e-320, 1e-310, 1e-300] {
+                    let (p, pushes) = appr(&g, &["a"], alpha, epsilon, true).unwrap();
+                    for (p, want) in p.iter().zip(&scores) {
+                        assert!(
+                            (p - want).abs() < 1e-12,
+                            "{w} {alpha} {epsilon:e}: {p} {want}"
+                        );
+                    }
+                    let most = 3.0 * (1.0 - ln(epsilon)) / alpha;
+                    assert!((pushes as f64) < most, "{w} {alpha} {epsilon:e}: {pushes}");
+                }
+                let nibble = |epsilon| pagerank_nibble(&s, &["a"], alpha, epsilon, true).unwrap();
+                assert_eq!(nibble(5e-324), nibble(1e-30));
+            }
+        }
+    }
+
     /// A budget of `1 / (alpha * epsilon)` pushes can be infinite, and a call that needs as many
     /// must fail at once. On a small graph a tiny `epsilon` takes few pushes.
     #[test]
     fn pushes_that_would_take_forever_are_refused() {
+        // What refuses a call is a number of pushes that it needs, on any graph.
+        let mut rng = Rng::new(538);
+        for _ in 0..300 {
+            let names: Vec<String> = (0..2 + rng.below(6)).map(|i| i.to_string()).collect();
+            let mut edges = Vec::new();
+            for (i, u) in names.iter().enumerate() {
+                for v in &names[i..] {
+                    if rng.below(3) == 0 {
+                        let w = [0, 1, 2, 1 << 30][rng.below(4) as usize];
+                        edges.push((u.as_str(), v.as_str(), w));
+                    }
+                }
+            }
+            let nodes: Vec<&str> = names.iter().map(String::as_str).collect();
+            let s = snapshot(false, &nodes, &edges);
+            let g = s.frozen();
+            let (rows, degree) = walk_rows(&g, true);
+            let seeds = &nodes[..1 + rng.below(2) as usize];
+            let alpha = [0.9, 0.15, 0.01][rng.below(3) as usize];
+            let epsilon = [0.5, 1e-3, 1e-12, 1e-200][rng.below(4) as usize];
+            let (_, pushes) = appr(&g, seeds, alpha, epsilon, true).unwrap();
+            let start = g.indexes(seeds).unwrap();
+            let least = least_pushes(&rows, &degree, &start, alpha, epsilon);
+            assert!(least <= pushes as f64 + 1e-9, "{least} {pushes}");
+        }
+        // The rest of the graph makes no residual smaller.
+        let s = snapshot(false, &[], &[("a", "b", 1), ("c", "d", 1 << 60)]);
+        let g = s.frozen();
+        let (rows, degree) = walk_rows(&g, true);
+        assert!(least_pushes(&rows, &degree, &[0], 1e-12, 1e-6) > MAX_PUSHES as f64);
+        let result = approximate_personalized_pagerank(&s, &["a"], 1e-12, 1e-6, true);
+        assert!(matches!(result, Err(Error::LimitExceeded(_))));
         let s = snapshot(false, &["lone"], &[("a", "b", 1)]);
         for (alpha, epsilon) in [
             (1e-12, 1e-305),
@@ -848,7 +950,7 @@ mod tests {
             }
         }
         for alpha in [0.15, 1e-3, 1.0] {
-            for epsilon in [1e-17, 1e-305] {
+            for epsilon in [1e-17, 1e-305, 5e-324] {
                 // The lazy walk forgets its start in one step.
                 let p = approximate_personalized_pagerank(&s, &["a"], alpha, epsilon, false);
                 let p = p.unwrap();
@@ -857,11 +959,6 @@ mod tests {
                 assert!((b - (1.0 - alpha) / 2.0).abs() < 1e-12, "{p:?}");
             }
         }
-        // Residuals of two and one units of the smallest float: rounding never lowers their sum.
-        assert!(matches!(
-            approximate_personalized_pagerank(&s, &["a"], 1e-3, 5e-324, false),
-            Err(Error::NoConvergence(_))
-        ));
         // Nothing to push: the walk never leaves an isolated node.
         let p = approximate_personalized_pagerank(&s, &["lone"], 1e-12, 1e-305, false).unwrap();
         assert_eq!(p["lone"], 1.0);

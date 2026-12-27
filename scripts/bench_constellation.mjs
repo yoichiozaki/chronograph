@@ -20,7 +20,7 @@ import { readFile } from "node:fs/promises";
 import { load } from "../site/playground/chronograph.js";
 import { APPEARS, CHANGES, Constellation, Cursor, DISAPPEARS, PRECISION, STEP } from "../site/demo/constellation/orbits.js";
 import { Network } from "../site/demo/constellation/network.js";
-import { COUNT, PATH, SECONDS, measured, readOptions, runScript, writeReport } from "./demo_bench.mjs";
+import { COUNT, PATH, SECONDS, measured, median, readOptions, runScript, writeReport } from "./demo_bench.mjs";
 
 /** What a repetition does; the times are those of the network. */
 export const WORK = {
@@ -48,7 +48,6 @@ const OPS = { [APPEARS]: "add_edge", [CHANGES]: "set_weight" };
 const earth = JSON.parse(await readFile(new URL("../site/demo/constellation/earth.json", import.meta.url), "utf8"));
 const net = new Constellation(earth.cities);
 const numbers = new Map(net.ids.map((id, i) => [id, i]));
-const median = (values) => [...values].sort((x, y) => x - y)[values.length >> 1];
 /** The number of a city's node. */
 const node = (name) => numbers.get(name);
 const city = (name) => node(name) - net.satellites;

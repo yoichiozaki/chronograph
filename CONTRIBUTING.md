@@ -34,7 +34,8 @@ that script after changing `Cargo.lock`.
 5. Python API changes: update `python/chronograph/_native.pyi` (the dist profile runs
    `mypy.stubtest` and `mypy --strict` over the tests and examples). The API reference on the
    documentation site is made from the stubs and the doc comments of the bindings
-   (`scripts/api_reference.py`), so every public function needs both.
+   (`scripts/api_reference.py`), so every public function needs both. A bare name in code font leads to
+   the entry of that name; names of other packages have their module in front (`rdflib.Graph`).
 6. Update `CHANGELOG.md` and, if behaviour or evidence changes, `STATUS.md`.
 
 A quick local loop for the Python package (`--reinstall --no-cache`: uv would otherwise install

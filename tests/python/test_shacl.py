@@ -3,11 +3,12 @@
 pyshacl is the independent oracle: random data graphs validated against shapes that use every
 SHACL Core component must give the same multiset of results (focus node, path, value, source
 shape, component, severity) and the same ``conforms``, and the change feed between two of them the
-difference of pyshacl's reports. Random version histories check that a validator moved with ``at``
-(both policies, from the root and from the previous version) always equals a fresh validation, and
-that the feed between any two versions is the difference of their results. A validator of a
-reasoner's entailments is compared with pyshacl on owlrl's closure, and with a validation of the
-snapshot that has the entailments written down.
+difference of pyshacl's reports. For SHACL-SPARQL, where pyshacl reports equal solutions once and
+some results without their value, the sets are compared. Random version histories check that a
+validator moved with ``at`` (both policies, from the root and from the previous version) always
+equals a fresh validation, and that the feed between any two versions is the difference of their
+results. A validator of a reasoner's entailments is compared with pyshacl on owlrl's closure, and
+with a validation of the snapshot that has the entailments written down.
 """
 
 from __future__ import annotations
@@ -96,6 +97,63 @@ ex:Off a sh:NodeShape ; sh:targetClass ex:Person ; sh:deactivated true ;
 """
 )
 
+# Constraints and components that are SPARQL queries, over the same data.
+SPARQL_SHAPES = (
+    PREFIXES
+    + r"""
+ex:voc sh:declare [ sh:prefix "ex" ; sh:namespace "http://example.org/"^^xsd:anyURI ] .
+ex:Query sh:prefixes ex:voc .
+
+ex:People a sh:NodeShape ; sh:targetClass ex:Person ; sh:sparql ex:SameName , ex:NoEmail , ex:Popular ,
+    ex:Likes , ex:Late , ex:OwnAncestor , ex:Minor , ex:Unknown ;
+  ex:mustHave ex:name ; sh:property ex:English , ex:NamesOfOthers , ex:Lengths , ex:Known , ex:Colleague .
+ex:SameName sh:prefixes ex:voc ; sh:message "{?value} is also the name of {?other}" ; sh:select '''
+    SELECT DISTINCT $this (ex:name AS ?path) ?value ?other
+    WHERE { $this ex:name ?value . ?other ex:name ?value . FILTER(?other != $this) }''' .
+ex:NoEmail sh:prefixes ex:voc ; sh:select '''
+    SELECT $this WHERE { $this a ex:Person . OPTIONAL { $this ex:email ?mail } FILTER(!BOUND(?mail)) }''' .
+ex:Popular sh:prefixes ex:voc ; sh:select '''
+    SELECT $this (COUNT(?x) AS ?value) WHERE { ?x ex:knows $this } GROUP BY $this HAVING(COUNT(?x) > 1)''' .
+ex:Likes sh:prefixes ex:voc ; sh:select '''
+    SELECT DISTINCT $this ?value
+    WHERE { { $this ex:likes ?value } UNION { ?value ex:likes $this }
+      FILTER NOT EXISTS { $this ex:friend ?value } }''' .
+ex:Late sh:prefixes ex:voc ; sh:select '''
+    SELECT $this ?value WHERE { { SELECT $this (MAX(?n) AS ?value) { $this ex:start|ex:end ?n } GROUP BY $this }
+      FILTER(?value > 1) }''' .
+ex:OwnAncestor sh:prefixes ex:voc ; sh:select "SELECT $this WHERE { $this ex:parent+ $this }" .
+ex:Minor sh:prefixes ex:voc ; sh:select '''
+    SELECT $this ?value WHERE { $this ex:age ?age . BIND(IF(?age < 18, "minor", "adult") AS ?value)
+      FILTER(?value = "minor") }''' .
+ex:Unknown sh:prefixes ex:voc ; sh:deactivated true ; sh:select "SELECT $this WHERE { $this ?p ?o }" .
+
+ex:English sh:path ex:label ; ex:lang "en" ; sh:severity sh:Warning .
+ex:NamesOfOthers sh:path ( ex:knows ex:name ) ; sh:sparql [ sh:prefixes ex:voc ; sh:select '''
+    SELECT DISTINCT $this ?value
+    WHERE { $this $PATH ?value . FILTER NOT EXISTS { $this ex:friend/ex:name ?value } }''' ] .
+ex:Lengths sh:path ex:name ; ex:shortest 3 ; ex:longest 5 .
+ex:Known sh:path [ sh:inversePath ex:knows ] ; ex:shortest 22 .
+ex:Colleague sh:path ex:friend ; sh:node ex:Works .
+ex:Works a sh:NodeShape ; sh:sparql [ sh:prefixes ex:voc ;
+    sh:select "SELECT $this WHERE { FILTER NOT EXISTS { $this ex:worksFor ?company } }" ] .
+ex:Tagged a sh:NodeShape ; sh:targetNode ex:p0 , "lit" , ex:absent ; ex:shortest 20 ; ex:mustHave ex:tag ;
+  sh:not ex:Works .
+
+ex:Lang a sh:ConstraintComponent ; sh:parameter [ sh:path ex:lang ; sh:datatype xsd:string ; sh:minLength 2 ] ;
+  sh:propertyValidator [ a sh:SPARQLSelectValidator ; sh:select '''
+    SELECT DISTINCT $this ?value
+    WHERE { $this $PATH ?value . FILTER(!isLiteral(?value) || !langMatches(lang(?value), $lang)) }''' ] .
+ex:Length a sh:ConstraintComponent ;
+  sh:parameter [ sh:path ex:shortest ; sh:datatype xsd:integer ] , [ sh:path ex:longest ; sh:optional true ] ;
+  sh:validator [ a sh:SPARQLAskValidator ; sh:ask '''
+    ASK { FILTER(!isBlank($value) && STRLEN(STR($value)) >= $shortest
+                 && (!BOUND($longest) || STRLEN(STR($value)) <= $longest)) }''' ] .
+ex:Must a sh:ConstraintComponent ; sh:parameter [ sh:path ex:mustHave ; sh:nodeKind sh:IRI ] ;
+  sh:nodeValidator [ a sh:SPARQLSelectValidator ;
+    sh:select "SELECT $this ($mustHave AS ?path) WHERE { FILTER NOT EXISTS { $this $mustHave ?o } }" ] .
+"""
+)
+
 INTEGER = "<http://www.w3.org/2001/XMLSchema#integer>"
 
 # Shapes graphs that are well-formed or not, one named graph each (the Rust tests compare them with
@@ -109,6 +167,45 @@ PYSHACL_ACCEPTS = {
     "beyond/flags-unknown",  # not a flag of SPARQL's REGEX
     "beyond/NodeShape-path-maxCount-subclass",  # an instance of a subclass of sh:NodeShape
     "beyond/path-non-recursive-in-a-list",
+    # It looks at a constraint component when a shape uses it, at a query when it runs it, and there
+    # only for the restrictions of appendix A, by regular expressions.
+    "beyond/ConstraintComponent",
+    "beyond/SPARQLConstraint-deactivated-and-ill-formed",
+    "beyond/SPARQLConstraint-deactivated-maxCount",
+    "beyond/SPARQLConstraint-select-datatype",
+    "beyond/SPARQLSelectValidator-PATH-position",
+    "beyond/SPARQLSelectValidator-select-count",
+    "beyond/ask-count",
+    "beyond/ask-datatype",
+    "beyond/ask-sparql",
+    "beyond/labelTemplate-datatype",
+    "beyond/nodeValidator-class",
+    "beyond/parameter-name-VARNAME",
+    "beyond/parameter-name-not-in",
+    "beyond/parameter-name-unique",
+    "beyond/pre-binding-limitations-parameter",
+    "beyond/pre-binding-limitations-value",
+    "beyond/propertyValidator-class",
+    "beyond/validator-class",
+    "beyond/PATH-position-filter",
+    "beyond/PATH-position-object",
+    "beyond/pre-binding-deterministic",
+    "beyond/prefix-datatype",
+    "beyond/prefixes-duplicates",
+    "beyond/prefixes-nodeKind",
+    "beyond/select-query-this",
+    "beyond/select-query-this-star",
+    "beyond/select-query-valid-ask",
+    "beyond/select-query-valid-from",
+    # It supports the optional variable.
+    "beyond/pre-binding-limitations-currentShape",
+}
+# Those that pyshacl rejects although they are well-formed.
+PYSHACL_REJECTS = {
+    "well-formed/PATH-position",  # ?PATHS is another variable
+    "well-formed/components",  # a component without a validator is ignored
+    "well-formed/pre-binding-limitations",  # MINUS, VALUES and SERVICE in a string
+    "well-formed/sparql-constraints",  # the empty prefix
 }
 
 
@@ -300,6 +397,54 @@ class ShaclApiTests(unittest.TestCase):
         self.assertEqual(v2.changes(v1), shacl.ValidationChanges(v1.version_id, (r,), tuple(v2.results)))
         self.assertEqual(v2.changes(v2), shacl.ValidationChanges(v2.version_id, (), ()))
 
+    def test_queries_report_values_messages_and_failures(self) -> None:
+        def shapes(select: str) -> str:
+            return (
+                PREFIXES
+                + f"""ex:voc sh:declare [ sh:prefix "ex" ; sh:namespace "{EX}"^^xsd:anyURI ] .
+                ex:S sh:targetSubjectsOf ex:p ; sh:sparql ex:Q .
+                ex:Q sh:prefixes ex:voc ; sh:message "{{$this}} has {{?value}}"@en ; sh:select "{select}" ."""
+            )
+
+        g = cg.Graph(directed=True, multigraph=True)
+        rdf.load_into(g, f"<{EX}a> <{EX}p> 1 , 2 .", "turtle")
+        v = shacl.validator(
+            g.commit(), shacl.Shapes(shapes("SELECT $this ?value { $this ex:p ?value FILTER(?value > 1) }"))
+        )
+        (r,) = v.results
+        self.assertEqual(
+            r,
+            shacl.ValidationResult(
+                focus_node=EX + "a",
+                path=None,
+                value=f'"2"^^{INTEGER}',
+                source_shape=EX + "S",
+                constraint_component=shacl.SH + "SPARQLConstraintComponent",
+                severity=shacl.VIOLATION,
+                messages=(f'"{EX}a has 2"@en',),
+                source_constraint=EX + "Q",
+            ),
+        )
+        report = [(p, o) for _, p, o in rdf.triples(v.report())]
+        self.assertIn((shacl.SH + "sourceConstraint", EX + "Q"), report)
+        failing = shacl.Shapes(shapes("SELECT $this (?value > 2 AS ?failure) { $this ex:p ?value }"))
+        v = shacl.validator(v.snapshot, failing, policy="dynamic")
+        self.assertEqual(v.result_count, 2)
+        rdf.load_into(g, f"<{EX}a> <{EX}p> 1 , 2 , 3 .", "turtle")
+        with self.assertRaisesRegex(
+            cg.InvalidValueError, "the validation failed: for the focus node http://example.org/a"
+        ):
+            v.at(g.commit())
+        for select, why in (
+            ("SELECT $this { $this ex:p }", "is not valid"),
+            ("SELECT $this { $this foo:p ?o }", "foo"),
+            ("SELECT ?value { $this ex:p ?value }", r"does not select \$this"),
+            ("SELECT $this { $this ex:p ?o MINUS { $this ex:q ?o } }", "MINUS"),
+            ("SELECT $this { $this ex:p ?o FILTER(?o < NOW()) }", "NOW"),
+        ):
+            with self.subTest(select), self.assertRaisesRegex(cg.InvalidValueError, f"shape {EX}S.*{why}"):
+                shacl.Shapes(shapes(select))
+
     def test_policies_lineages_and_errors(self) -> None:
         g = cg.Graph(directed=True, multigraph=True)
         rdf.load_into(g, PREFIXES + 'ex:a a ex:Person ; ex:name "Ann" .', "turtle")
@@ -336,7 +481,7 @@ class ShaclApiTests(unittest.TestCase):
         # With or without a target, and beside a shape that has one.
         for target in ("", "ex:A sh:targetNode ex:x .", "ex:B sh:targetNode ex:x ; sh:nodeKind sh:IRI ."):
             for wrong, message in [
-                ("ex:A sh:node ex:A .", "recursive .http://example.org/A -> "),
+                ("ex:A sh:not ex:A .", "recursive through .*#not> .http://example.org/A -> "),
                 ('ex:A sh:pattern "a{2" .', "shape http://example.org/A: invalid regular expression"),
                 ('ex:A sh:path ex:p ; sh:minCount "wrong" .', "shape http://example.org/A: .* integer"),
             ]:
@@ -450,7 +595,13 @@ class ShaclApiTests(unittest.TestCase):
 
 class ShaclIncrementalTests(unittest.TestCase):
     def test_random_histories_equal_fresh_validation(self) -> None:
-        shapes = shacl.Shapes(SHAPES)
+        for name, text, incremental, listed in (("core", SHAPES, 80, 250), ("sparql", SPARQL_SHAPES, 40, 100)):
+            with self.subTest(name):
+                counts = self.follow(shacl.Shapes(text))
+                self.assertGreater(counts["incremental"], incremental, counts)
+                self.assertGreater(counts["listed"], listed, counts)
+
+    def follow(self, shapes: shacl.Shapes) -> collections.Counter[str]:
         rnd = random.Random(20261222)
         others = random.Random(20261227)
         listed = 0
@@ -485,8 +636,56 @@ class ShaclIncrementalTests(unittest.TestCase):
                 for old, new in pairs:
                     changes = assert_changes(self, others.choice(old), others.choice(new))
                     listed += len(changes.added) + len(changes.removed)
-        self.assertGreater(modes["incremental"], 80, modes)
-        self.assertGreater(listed, 250)
+        modes["listed"] = listed
+        return modes
+
+    def test_recursive_shapes_have_their_greatest_solution(self) -> None:
+        shapes = shacl.Shapes(
+            PREFIXES
+            + """
+            ex:Known sh:property [ sh:path ex:name ; sh:minCount 1 ] , [ sh:path ex:p ; sh:node ex:Linked ] .
+            ex:Linked sh:or ( ex:Known
+              [ sh:property [ sh:path ex:q ; sh:qualifiedMinCount 1 ; sh:qualifiedValueShape ex:Linked ] ] ) .
+            ex:A sh:targetSubjectsOf ex:is ; sh:node ex:Known .
+            ex:B sh:targetSubjectsOf ex:is ; sh:not ex:Linked .
+            """
+        )
+        rnd = random.Random(269)
+        nodes = range(8)
+        failed = moved = 0
+        for case in range(25):
+            named: set[int] = set(rnd.sample(nodes, 4))
+            edges: set[tuple[int, str, int]] = set()
+            g = cg.Graph(directed=True, multigraph=True)
+            v = shacl.validator(g.commit(), shapes, policy="dynamic")
+            for step in range(6):
+                for _ in range(12 if step == 0 else 2):
+                    edges ^= {(rnd.choice(nodes), rnd.choice("pq"), rnd.choice(nodes))}
+                named ^= {rnd.choice(nodes)}
+                doc = [f"<{EX}n{n}> <{EX}is> <{EX}node> ." for n in nodes]
+                doc += [f'<{EX}n{n}> <{EX}name> "n" .' for n in sorted(named)]
+                doc += [f"<{EX}n{s}> <{EX}{p}> <{EX}n{o}> ." for s, p, o in sorted(edges)]
+                rdf.load_into(g, "\n".join(doc) + "\n", "ntriples")
+                v = v.at(g.commit())
+                moved += v.mode == "incremental"
+                # All nodes conform until something shows that one does not.
+                values = {(n, p): {o for s, q, o in edges if (s, q) == (n, p)} for n in nodes for p in "pq"}
+                known, linked = set(nodes), set(nodes)
+                while True:
+                    kept = (
+                        {n for n in nodes if n in named and values[n, "p"] <= linked},
+                        {n for n in nodes if n in known or values[n, "q"] & linked},
+                    )
+                    if kept == (known, linked):
+                        break
+                    known, linked = kept
+                expected = {(EX + "A", f"{EX}n{n}") for n in set(nodes) - known}
+                expected |= {(EX + "B", f"{EX}n{n}") for n in linked}
+                self.assertEqual({(r.source_shape, r.focus_node) for r in v.results}, expected, f"{case}, {step}")
+                assert_fresh(self, v, f"case {case}, step {step}")
+                failed += len(set(nodes) - linked)
+        self.assertGreater(failed, 200)
+        self.assertGreater(moved, 100)
 
 
 class EntailmentTests(unittest.TestCase):
@@ -681,10 +880,12 @@ class PyshaclOracleTests(unittest.TestCase):
                 theirs = not isinstance(outcome, Exception)
             except Exception:
                 theirs = False
-            self.assertEqual(theirs, accepted or name in PYSHACL_ACCEPTS, name)
+            differs = name in (PYSHACL_REJECTS if accepted else PYSHACL_ACCEPTS)
+            self.assertEqual(theirs, accepted != differs, name)
             counts[name.split("/")[0], theirs] += 1
-        self.assertEqual(sum(counts.values()), 114)
+        self.assertEqual(sum(counts.values()), 182)
         self.assertEqual((counts["ill-formed", True], counts["beyond", True]), (0, len(PYSHACL_ACCEPTS)))
+        self.assertEqual(counts["well-formed", False], len(PYSHACL_REJECTS))
 
     def test_pyshacl_agrees_on_random_data(self) -> None:
         assert rdflib is not None
@@ -768,6 +969,33 @@ class PyshaclOracleTests(unittest.TestCase):
                     self.assertEqual(rows_of(changes.removed), before - after)
                     listed += len(changes.added) + len(changes.removed)
         self.assertGreater(listed, 300)
+
+    def test_pyshacl_agrees_on_queries(self) -> None:
+        assert rdflib is not None
+        logging.getLogger("rdflib").setLevel(logging.CRITICAL)  # ill-typed literals on purpose
+        shapes_graph = rdflib.Graph()
+        shapes_graph.parse(data=SPARQL_SHAPES, format="turtle")
+        shapes = shacl.Shapes(SPARQL_SHAPES)
+        rnd = random.Random(23)
+        found: collections.Counter[str] = collections.Counter()
+
+        def comparable(rows: collections.Counter[Row]) -> set[Row]:
+            # An ASK validator reports value nodes, which pyshacl leaves out for property shapes.
+            return {
+                (f, p, None if c == EX + "Length" and p is not None else v, s, c, sev) for f, p, v, s, c, sev in rows
+            }
+
+        for i in range(40):
+            data = "\n".join(random_triples(rnd)) + "\n"
+            v = shacl.validator(rdf.parse(data, "ntriples"), shapes)
+            conforms, expected = self.oracle(data, shapes_graph)
+            self.assertEqual(comparable(ours(v)), comparable(expected), f"graph {i}:\n{data}")
+            self.assertEqual(v.conforms, conforms, f"graph {i}")
+            found.update(r.source_constraint or r.constraint_component for r in v.results)
+        # Every query finds something, most of them often: 7 constraints with a name and one without,
+        # 3 components, and 2 shapes that refer to one with a query.
+        self.assertEqual(len(found), 13, found)
+        self.assertGreater(sum(found.values()), 900)
 
 
 if __name__ == "__main__":

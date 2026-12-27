@@ -380,8 +380,8 @@ fn build_annotations(
 pub(crate) enum GraphSel {
     /// The store's default graph.
     Default,
-    /// The merge of these named graphs (`FROM` clauses), as node IDs in order. Its blank nodes
-    /// are those of the graphs unless [`Store::merge`] says otherwise.
+    /// The merge of these graphs, named ones (`FROM` clauses) as node IDs in order and the default
+    /// graph as `""`. Its blank nodes are those of the graphs unless [`Store::merge`] says otherwise.
     Union(Arc<[Arc<str>]>),
     /// One named graph, by node ID.
     Named(Arc<str>),
@@ -392,7 +392,10 @@ impl GraphSel {
         match (self, graph) {
             (GraphSel::Default, None) => true,
             (GraphSel::Named(g), Some(x)) => **g == *x,
-            (GraphSel::Union(gs), Some(x)) => gs.binary_search_by(|g| (**g).cmp(x)).is_ok(),
+            (GraphSel::Union(gs), x) => {
+                let x = x.unwrap_or("");
+                gs.binary_search_by(|g| (**g).cmp(x)).is_ok()
+            }
             _ => false,
         }
     }
@@ -400,6 +403,14 @@ impl GraphSel {
     fn is_union(&self) -> bool {
         matches!(self, GraphSel::Union(gs) if gs.len() > 1)
     }
+}
+
+/// The key of the edges with the predicate `pred` in a graph of a [`GraphSel::Union`].
+fn key_in(pred: &str, graph: &str) -> Arc<str> {
+    if graph.is_empty() {
+        return pred.into();
+    }
+    format!("{pred} {graph}").into()
 }
 
 /// What an edge key says.
@@ -441,6 +452,8 @@ pub(crate) struct Store {
     recent: Vec<(usize, KeyInfo)>,
     /// The merge that `GraphSel::Union` stands for, if it renames blank nodes.
     merge: Option<Merge>,
+    /// Whether the annotations of triples are data as well.
+    annotated: bool,
     /// Work counter: quads produced by pattern matching (for limits and stats).
     pub(crate) matched: u64,
 }
@@ -473,8 +486,14 @@ impl Store {
             keys: HashMap::new(),
             recent: Vec::new(),
             merge: None,
+            annotated: true,
             matched: 0,
         }
+    }
+
+    /// Makes the data the triples of the edges alone.
+    pub(crate) fn leave_out_annotations(&mut self) {
+        self.annotated = false;
     }
 
     /// The index of the data, built on first use (and kept with the snapshot).
@@ -653,7 +672,7 @@ impl Store {
         let edges: usize = match sel {
             GraphSel::Default => count(pred),
             GraphSel::Named(g) => count(&format!("{pred} {g}")),
-            GraphSel::Union(gs) => gs.iter().map(|g| count(&format!("{pred} {g}"))).sum(),
+            GraphSel::Union(gs) => gs.iter().map(|g| count(&key_in(pred, g))).sum(),
         };
         let annotations = index.annotations.as_ref().ok();
         let annotations =
@@ -825,7 +844,7 @@ impl Store {
     /// The other part of a scan: the annotation triples that can match.
     fn annotation_triples(&self, [s, p, o]: [Option<Tid>; 3]) -> Result<Part> {
         // Reifiers are never nodes, and annotation objects are literals or triple terms.
-        if s.is_some_and(|s| s.handle().is_some()) {
+        if !self.annotated || s.is_some_and(|s| s.handle().is_some()) {
             return Ok(Part::End);
         }
         if let Some(o) = o {
@@ -1190,14 +1209,14 @@ impl Keys {
         let keys: Vec<Arc<str>> = match (p.map(|p| store.id_arc(p)), sel) {
             (Some(pred), GraphSel::Default) => vec![pred],
             (Some(pred), GraphSel::Named(g)) => vec![format!("{pred} {g}").into()],
-            (Some(pred), GraphSel::Union(gs)) => {
-                gs.iter().map(|g| format!("{pred} {g}").into()).collect()
-            }
+            (Some(pred), GraphSel::Union(gs)) => gs.iter().map(|g| key_in(&pred, g)).collect(),
             (None, GraphSel::Default) => of_graph(None).collect(),
             (None, GraphSel::Named(g)) => of_graph(Some(g.clone())).collect(),
             (None, GraphSel::Union(gs)) => {
-                let mut keys: Vec<Arc<str>> =
-                    gs.iter().flat_map(|g| of_graph(Some(g.clone()))).collect();
+                let mut keys: Vec<Arc<str>> = gs
+                    .iter()
+                    .flat_map(|g| of_graph((!g.is_empty()).then(|| g.clone())))
+                    .collect();
                 keys.sort_unstable();
                 keys.dedup();
                 keys

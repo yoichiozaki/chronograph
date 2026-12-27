@@ -4,9 +4,11 @@
 use std::sync::Arc;
 
 use crate::datalog::Facts;
+use crate::error::Result;
 use crate::graph::Snapshot;
 use crate::ontology::{Reasoner, is_rdf};
 use crate::rdf::Graphs;
+use crate::sparql::prebound::Runner;
 use crate::symbols::{Handle, NamesView};
 
 /// A data graph. `work` counters count the adjacency entries or facts examined.
@@ -28,6 +30,20 @@ macro_rules! read {
 }
 
 impl Data<'_> {
+    /// The same data for SPARQL queries. Their engine reads snapshots, so entailments are written into
+    /// one of its own first.
+    pub(crate) fn runner(&self) -> Result<Runner> {
+        match self {
+            Data::Asserted(d) => Ok(Runner::new(d.snapshot, d.graphs)),
+            Data::Entailed(d) => {
+                let graphs = d.reasoner.graphs();
+                let into = graphs.iter().next().flatten();
+                let written = d.reasoner.materialize_into(into, "")?;
+                Ok(Runner::new(&written, graphs))
+            }
+        }
+    }
+
     /// The objects of the triples `(s, p, ?)`, sorted by node ID.
     pub(crate) fn objects(&self, s: &str, p: &str, work: &mut u64) -> Vec<Arc<str>> {
         read!(self, objects(s, p, work))
@@ -65,6 +81,7 @@ impl Data<'_> {
 /// Every node has the superclasses of its classes as types, because each profile has a rule for it
 /// (`rdfs9`, `cax-sco`).
 pub(crate) struct Entailed<'a> {
+    reasoner: &'a Reasoner,
     facts: Facts<'a>,
 }
 
@@ -75,7 +92,7 @@ const POS: [usize; 3] = [1, 2, 0];
 impl<'a> Entailed<'a> {
     pub(crate) fn new(reasoner: &'a Reasoner) -> Self {
         let facts = reasoner.triple_facts();
-        Entailed { facts }
+        Entailed { reasoner, facts }
     }
 
     /// Calls `f` for every fact that begins with `prefix` in the column order `order`, with its other

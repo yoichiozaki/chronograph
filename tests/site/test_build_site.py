@@ -24,6 +24,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 import build_site
+import decisions
 import third_party_notices
 import verify
 
@@ -31,6 +32,27 @@ ROOT = build_site.ROOT
 
 # A WebAssembly header, then bytes no real build produces.
 ENGINE = b"\0asm\x01\0\0\0 stand-in engine"
+
+# What rustdoc writes on Windows for a source file two directories below its crate (shortened): the head, with the
+# script that loads the fonts, source code that looks like a path, and the page of an item that links to it.
+SOURCE_PAGE = "src/chronograph_core/query/standing/keys.rs.html"
+SOURCE_CODE = r'let a = &quot;..\../static.files/&quot;; // &lt;a href="..\../x"&gt;'
+UP = r"../../..\../"
+WINDOWS_RUSTDOC = {
+    SOURCE_PAGE: (
+        '<!DOCTYPE html><html><head><script>if(window.location.protocol!=="file:")document.head.insertAdjacentHTML('
+        '"beforeend","A.ttf.woff2,B.woff2".split(",").map(f=>`<link rel="preload" as="font" type="font/woff2"'
+        f'href="{UP}static.files/${{f}}">`).join(""))</script><link rel="stylesheet" href="{UP}static.files/a.css">'
+        f'<meta name="rustdoc-vars" data-root-path="{UP}" data-static-root-path="{UP}static.files/">'
+        f'<script defer src="{UP}src-files.js"></script></head><body><pre class="rust"><code>'
+        f'<a href="#7" id="7">7</a>{SOURCE_CODE}</code></pre></body></html>'
+    ),
+    "chronograph_core/struct.Keys.html": (
+        rf'<html><head></head><body><img src="{build_site.SITE}/assets/icon.svg">'
+        r'<a class="src" href="../src/chronograph_core/query\standing/keys.rs.html#7">Source</a></body></html>'
+    ),
+    **dict.fromkeys(("static.files/A.ttf.woff2", "static.files/B.woff2", "static.files/a.css", "src-files.js"), "x"),
+}
 
 
 class SiteBuild(unittest.TestCase):
@@ -160,11 +182,11 @@ class SiteBuild(unittest.TestCase):
             if not ref.startswith("https://github.com/"):
                 self.assertTrue((lab / ref).resolve().is_file(), ref)
         imported = {"app.js"}
-        for module in ("app.js", "player.js", "timeline.js"):
+        for module in ("app.js", "claims.js", "player.js", "timeline.js"):
             text = (lab / module).read_text(encoding="utf-8")
             imported.update(re.findall(r'from "\./([^"]+)"', text))
             self.assertNotRegex(text, r'(import|fetch)\s*\(?\s*["\']https?:')
-        self.assertEqual(imported, {"app.js", "player.js", "timeline.js"})
+        self.assertEqual(imported, {"app.js", "claims.js", "player.js", "timeline.js"})
 
     def test_constellation_ships_with_everything_it_loads(self) -> None:
         engine = self.tmp / "chronograph_wasm.wasm"
@@ -265,6 +287,9 @@ class Pages(unittest.TestCase):
         for page in ("chronograph_core/index.html", "chronograph_core/algorithms/index.html", "help.html"):
             (tmp / "doc" / page).parent.mkdir(parents=True, exist_ok=True)
             (tmp / "doc" / page).write_text(f"<html><head></head><body>{icon}</body></html>", encoding="utf-8")
+        for page, text in WINDOWS_RUSTDOC.items():
+            (tmp / "doc" / page).parent.mkdir(parents=True, exist_ok=True)
+            (tmp / "doc" / page).write_text(text, encoding="utf-8")
         with (
             mock.patch.object(build_site, "ENGINE", engine),
             mock.patch.object(build_site, "RUSTDOC", tmp / "doc"),
@@ -297,7 +322,7 @@ class Pages(unittest.TestCase):
         self.assertGreater(len(self.pages), 40)
         for page in self.pages:
             for target, fragment in self.links(page):
-                # The stand-in for the Rust API has three pages.
+                # The stand-in for the Rust API has few pages.
                 if target.startswith("rustdoc/") and target not in self.pages:
                     continue
                 with self.subTest(page=page, target=target, fragment=fragment):
@@ -373,12 +398,99 @@ class Pages(unittest.TestCase):
         for name in re.findall(r"^\| `(\w+)`", (ROOT / "docs" / "library.md").read_text(encoding="utf-8"), re.M):
             self.assertRegex(library, rf'href="../docs/reference/algorithms.html#algorithms.{name}"')
 
+    def test_a_decision_is_found_by_its_number(self) -> None:
+        log = (ROOT / "docs" / "decisions.md").read_text(encoding="utf-8")
+        page = self.pages["docs/decisions.html"]
+        written = re.findall(r"^(\d+)\. \*\*(.+?)\*\*", log, re.MULTILINE | re.DOTALL)
+        shown = re.findall(r'<li id="decision-(\d+)" value="(\d+)">\s*(?:<p>)?<strong>(.*?)</strong>', page, re.DOTALL)
+
+        def letters(title: str) -> str:
+            return re.sub(r"\W", "", html.unescape(re.sub(r"<[^>]*>", "", title)))
+
+        titles = [(number, value, letters(title)) for number, value, title in shown]
+        self.assertEqual(titles, [(number, number, letters(title)) for number, title in written])
+        self.assertGreater(len(shown), 90)
+        # Every number that a page refers to is a link to it, once the entry is there.
+        links = 0
+        for name, text in self.pages.items():
+            for number, words in re.findall(r'<a href="[^"]*#decision-(\d+)">([^<]*)</a>', text):
+                self.assertRegex(words, rf"^(?:[Dd]ecisions?\s+)?{number}$", name)
+                links += 1
+            rest = re.sub(r"<a\b.*?</a>|<[^>]*>", " ", text, flags=re.DOTALL)
+            left = set(decisions.referred(rest)) & {int(number) for number, _ in written}
+            self.assertEqual(left, set(), name)
+        self.assertGreater(links, 100)
+        entries = json.loads((self.out / "assets" / "search.json").read_text(encoding="utf-8"))
+        found = [heading for url, _, heading, _ in entries if re.match(r"docs/decisions\.html#decision-\d", url)]
+        self.assertEqual([heading.partition(".")[0] for heading in found], [number for number, _ in written])
+
+    def test_a_gap_in_the_decisions_moves_no_number(self) -> None:
+        log = (
+            "# Log\n\n1. **One.** Refined by decision 7.\n    - a\n\n        1. b\n        2. c\n"
+            "7. **Seven.** x\n\n    y\n3. **Three.** decisions 1 and 7, not decision 4\n"
+        )
+        with tempfile.TemporaryDirectory(dir=ROOT / "build") as tmp:
+            root = Path(tmp).resolve()
+            for name, text in {
+                "pyproject.toml": '[project]\nversion = "1"\n',
+                "docs/decisions.md": log,
+                "docs/faq.md": "# FAQ\n\n[decisions 1, 3](decisions.md), [decision 4](decisions.md), `decision 3`\n",
+            }.items():
+                (root / name).parent.mkdir(exist_ok=True)
+                (root / name).write_text(text, encoding="utf-8")
+            with mock.patch.object(build_site, "ROOT", root):
+                for source in ("docs/decisions.md", "docs/faq.md"):
+                    build_site.render(source, root / "out", [])
+            page = (root / "out" / "docs" / "decisions.html").read_text(encoding="utf-8")
+            guide = (root / "out" / "docs" / "faq.html").read_text(encoding="utf-8")
+        self.assertEqual(
+            re.findall(r'<li id="decision-(\d+)" value="(\d+)">', page), [("1", "1"), ("7", "7"), ("3", "3")]
+        )
+        self.assertEqual(page.count("<li>"), page.count("<li><a") + 3)  # the list within an entry is as it was
+        self.assertIn('Refined by <a href="#decision-7">decision 7</a>.', page)
+        both = '<a href="#decision-1">decisions 1</a> and <a href="#decision-7">7</a>, not decision 4'
+        self.assertIn(both, page)
+        self.assertIn(
+            '<a href="../docs/decisions.html#decision-1">decisions 1</a>, <a href="../docs/decisions.html#decision-3">3'
+            '</a>, <a href="../docs/decisions.html">decision 4</a>, <code>decision 3</code>',
+            guide,
+        )
+
+    def test_names_of_other_libraries_do_not_lead_here(self) -> None:
+        # "an rdflib `Graph`" led to the Graph of this package: such names need their module in front.
+        name = re.compile(
+            r"\b(?:rdflib|NetworkX|PyArrow|Polars|pandas|SciPy|NumPy|owlrl|pyshacl)(?:'s|&#x27;s)?\s+"
+            r'<a [^>]*href="[^"]*"[^>]*><code>[\w.]+',
+            re.IGNORECASE,
+        )
+        found = {page: names for page, text in self.pages.items() if (names := name.findall(text))}
+        self.assertEqual(found, {})
+        self.assertIn("rdflib.Graph", self.pages["docs/reference/rdf.html"])
+
     def test_the_rust_api_uses_the_icon_of_this_site(self) -> None:
         for page, text in self.pages.items():
             if page.startswith("rustdoc/chronograph_core/") or page == "rustdoc/help.html":
                 up = "../" * page.count("/")
                 self.assertIn(f'<img src="{up}assets/icon.svg">', text)
         self.assertIn('href="chronograph_core/index.html"', self.pages["rustdoc/index.html"])
+
+    def test_the_paths_of_the_rust_api_lead_to_files_on_every_system(self) -> None:
+        name = f"rustdoc/{SOURCE_PAGE}"
+        head, _, body = self.pages[name].partition("</head>")
+        fonts = re.search(r'"beforeend","([^"]+)"', head)
+        assert fonts is not None
+        paths = re.findall(r'(?:href|src|data-root-path|data-static-root-path)="([^"]+)"', head)
+        self.assertEqual(len(paths), 5)
+        for path in paths:
+            # As JavaScript reads the template: a backslash would be gone.
+            for font in fonts[1].split(",") if "${f}" in path else [""]:
+                target = posixpath.normpath(posixpath.join(posixpath.dirname(name), path.replace("${f}", font)))
+                with self.subTest(path=path, font=font):
+                    self.assertNotIn("\\", path)
+                    self.assertTrue(target == "rustdoc" or target.startswith("rustdoc/"), target)
+                    self.assertTrue((self.out / target).exists(), target)
+        self.assertIn(f"</a>{SOURCE_CODE}</code>", body)
+        self.assertIn((name, "7"), self.links("rustdoc/chronograph_core/struct.Keys.html"))
 
     def test_the_pages_share_one_header(self) -> None:
         for page, text in self.pages.items():

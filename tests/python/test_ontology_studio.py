@@ -25,6 +25,7 @@ DATA = ROOT / "site" / "demo" / "ontology" / "data"
 SH = shacl.SH
 DIAGNOSIS = "http://cases.example/ns#diagnosis"
 SOURCE = "http://cases.example/ns#source"
+ONSET = "http://cases.example/ns#onset"
 EQ = rdf.OWL + "equivalentClass"
 
 
@@ -80,6 +81,9 @@ def check_story(test: unittest.TestCase, b: Bundle) -> None:
     test.assertGreater(scores.recall, 0.9)
     r = ontology.reasoner(b.integrated.snapshot)
     test.assertEqual(r.unsatisfiable_classes(), b.errata)
+    invalid = {e["focus"] for e in b.m["data_errors"] if e["kind"] == "invalid_date"}
+    dates = {o for s, p, o in rdf.triples(b.cases) if s in invalid and p == ONSET}
+    test.assertEqual(r.inconsistencies(), [("dt-not-type", (d, rdf.XSD + "date")) for d in sorted(dates)])
     fix = ontology.repair(b.clinic, b.registry, b.found)
     test.assertEqual((fix.method, fix.optimal), ("exact", True))
     removed = sorted((x.correspondence.source, x.correspondence.target) for x in fix.removed)

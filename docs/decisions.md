@@ -1,6 +1,8 @@
 # Decision log
 
-Short record of reversible decisions and their tradeoffs. Newest last.
+Short record of reversible decisions and their tradeoffs. Newest last. An entry keeps its number, by
+which other pages refer to it; after a merge, `python scripts/decisions.py --sort` puts the entries in
+order.
 
 1. **Names.** Python import name is `chronograph` (mandated). PyPI `chronograph` (1.0.1, 2021) and
    crates.io `chronograph` (0.1.2, 2025) belong to unrelated projects (checked 2026-12-20), so the
@@ -699,7 +701,7 @@ Short record of reversible decisions and their tradeoffs. Newest last.
     up to 15% slower until the evaluator's hot path was kept small), and the fixed cost per query
     grew by about 0.5 µs.
     Costs: a statement that reads the graph builds the workspace's dense adjacency (one pass),
-    and without indexes `MERGE` scans the graph for every row. Extensions beyond openCypher, all
+    and without indexes `MERGE` scans the graph for every row (decision 98 added them). Extensions beyond openCypher, all
     documented: `WHERE` after a `WITH` that neither aggregates nor uses `DISTINCT` may read the
     variables before the projection, like `ORDER BY`; the grouping rules of `RETURN` apply to
     `WITH`.
@@ -773,7 +775,7 @@ Short record of reversible decisions and their tradeoffs. Newest last.
       reasoner by construction, and `explain` is Datalog's derivation with the specification's
       rule names. The datatype rules (table 8) are excluded, as the issue allowed: they need
       every OWL 2 value space inside the rules and add a triple per literal, so cardinalities are
-      matched by their canonical literals. Rejected: a dedicated forward-chaining engine (a
+      matched by their canonical literals (they are covered since decision 99). Rejected: a dedicated forward-chaining engine (a
       second maintenance algorithm to verify), and writing entailments into the snapshot
       (versions would mix asserted and inferred triples; `materialize` makes that an explicit,
       marked commit).
@@ -843,8 +845,8 @@ Short record of reversible decisions and their tradeoffs. Newest last.
     focus node, shape, component, path, value, severity and messages; the report graph is
     returned as a snapshot.
     - **Choices where SHACL leaves room.** Recursive shapes are rejected, with the cycle in the
-      error, rather than adopting one of the proposed semantics for them. SHACL-SPARQL is
-      ignored. Range and pair comparisons use the SPARQL operator mapping of the shared
+      error, rather than adopting one of the proposed semantics for them, and SHACL-SPARQL is
+      ignored (decision 99 changed both). Range and pair comparisons use the SPARQL operator mapping of the shared
       `rdf::xsd` value space, and an incomparable pair fails (pyshacl compares IRIs as text).
       `sh:datatype` checks lexical forms for the XSD datatypes `rdf::xsd` knows and accepts other
       datatypes by IRI. Boolean parameters are on only for the lexical form `true` (W3C test
@@ -1058,7 +1060,8 @@ Short record of reversible decisions and their tradeoffs. Newest last.
       change feed is each commit's alignment diff. The case reports exceed the validator's work
       budget and the integration of the whole registry exceeds the budgets of all three, so they
       rebuild there, with the reason shown; every later commit of the bundled scenario updated
-      all three incrementally. Rejected: fresh indexes per version (the point of the demo is
+      all three incrementally. (Since decision 100 the validator follows the case reports, and the
+      reasoner the integration.) Rejected: fresh indexes per version (the point of the demo is
       that they are not needed) and computing the alignment in JavaScript from the triples (the
       standing query keeps it exact and incremental).
     - **Repair on the current version.** `ontology_repair` takes two ontologies, so the studio
@@ -2034,6 +2037,42 @@ Short record of reversible decisions and their tradeoffs. Newest last.
     - **A validator has a budget for its search only.** It used to stop when validating the affected focus
       nodes had taken half the work of a full validation (decision 69), and validated all of them then.
       Finding them can cost more than it saves. Validating them cannot, as a full validation does that too.
+109. **Evidence says how it was made, and a check comes to its end (second review of 0.5: #486, #487,
+    #499–#501, #505, #506, #513, #514, #519, #520, #525, #526, #530).** The checks that decision 89 had
+    added looked at less than they claimed, and one of them could wait forever.
+    - **A time limit holds for everything that comes from a command**, also for what it leaves behind. On
+      Windows a job object has all of these processes, because a command starts suspended until it is in
+      there; elsewhere a process group has them. The job also ends them when somebody ends the script itself;
+      the group does not, so there the script answers to the signal. A process can leave its group, so the wait
+      for the output after the limit has an end as well, and the result says that something may still run.
+      Rejected: `taskkill /T` (it looks for the children of a process that may be gone), and the output in a
+      file (a command would count as done while its children still write).
+    - **Every step has a limit, not only those where somebody thought of one**: half an hour, an hour for the
+      two that take 18 minutes, five minutes for a mutant, which may loop by its nature. The jobs of CI
+      have several times that, and a test compares the two. A mutant that is ended is not caught, because
+      nobody knows what its run would have shown. Logs and summaries are written on the way, for a run
+      that is ended from outside.
+    - **A package holds what git tracks, byte for byte, and what the build is known to add.** A list of
+      required files had been forgotten when a module was added. Rejected: whatever lies in the source
+      directory (maturin packs a stray file there, and the check would find it right), and the names alone (an
+      earlier build has the same). The fingerprint of the evidence stays a list of inputs, as it covers
+      changes that are not committed.
+    - **What is measured is read from what was checked.** The evaluation of the ontology matcher takes the
+      documents from the bytes whose digest its report names. Rejected: a cache under the digest of its source
+      and the version of the converter; reading everything again takes four seconds.
+    - **A report is compared with its headline**: threads, environment, build of the library, graphs, profile
+      and seed of the library benchmark. What older runs did not record is not held against them.
+    - **The API reference is read from the sources and compared with the installed package**, names, kinds and
+      defaults of all parameters. So the site needs no build of the extension, and a construct that the
+      generator does not know cannot show a wrong call for long.
+    - **A name of another library has its module in front**, in signatures and in the text (`rdflib.Graph`). A
+      bare name leads to the entry of this package.
+    - **The decision log stays a list with written numbers.** The site shows them and links the references;
+      GitHub needs the entries in order. Rejected: a heading for each decision and links with anchors in
+      the sources, which change the lines that every open branch appends to or refers from.
+    - **Checks of what the last merge puts right are expected failures until then.** They fail the suite once
+      they succeed, so the mark cannot be forgotten after the work, only with it. Rejected: tests that fail
+      in every branch until the last one is merged, among which other failures would go unnoticed.
 101. **A merge starts from what both sides contain, and commits decide where that is not one version
     (issue #462).** `merge` started from the lowest common ancestor in the tree of parents (decision
     23), also when the two versions had been merged before. What `ours` had undone since came back
@@ -2245,3 +2284,171 @@ Short record of reversible decisions and their tradeoffs. Newest last.
       `to_rdflib`. Rejected: another name for it in rdflib, which nobody has given.
     - **A benchmark reports the sizes of its data**, not those that were asked for, and makes only what the
       chosen ways need, so that wheels without the others can be measured.
+106. **An argument means what Python says it means, and an object says at once what it cannot do
+     (#502–#504, #523, #524).** The one reader for numbers (decision 88) had rules of its own: it looked for
+     `__index__` in the object, where Python asks the type, and it took exceptions of the caller's methods
+     for its own. Native objects that no pickle can bring back were written with two of the six protocols.
+     - **Python decides which int an object stands for.** `operator.index` does, by the rules that every
+       other function follows. It also makes a plain int of an instance of a subclass, without a call of
+       the subclass. Weights, facts, coefficients and RDF literals start from there as well: they were
+       read through `<`, `>>`, `abs()` or `int()`, which a subclass can redefine, PyO3's conversion to 128
+       bits included. Rejected: PyO3's own lookup of special methods (private) and the C function
+       (`unsafe`).
+     - **An error belongs to whoever runs.** The class of an exception does not tell whether the number was
+       too large or the caller's method failed. So the reader finds out first whose method will convert
+       the object, and only the conversion of a plain int can mean "out of range". The price is a plain
+       `OverflowError` for `Fraction(10**400)`, whose `__float__` raises it. Rejected: a look at the
+       traceback (methods written in C, such as NumPy's, leave none) and a second call to see who fails
+       (it may have effects).
+     - **Two places where a subclass is asked.** A `float` parameter asks an int for a `__float__` of its
+       own, as the functions of `math` do. A `datetime` is asked for its `isoformat()`, where
+       `pandas.Timestamp` has its nanoseconds.
+     - **`dumps` is the last chance to complain.** Whatever cannot be loaded again raises its `TypeError`
+       there, with every protocol. Each native class has the method, so that the source shows it.
+       Rejected: adding it to all classes when the module is imported, where nobody would look for it.
+     - **Records copy, but do not pickle.** `DatalogChanges`, `CommitInfo` and `GcReport` never change, so a
+       copy is the object itself. Pickles would need a second way to make them, from parts that nothing
+       has checked, and the lists and dicts that they return pickle already.
+     - **The tests list what there is.** Every parameter of the API reference gets numbers of subclasses and
+       objects whose methods raise, and every class of the package is copied, and pickled with each
+       protocol. A class that no test knows is a failure. Three of the five defects had been within reach
+       of tests that stopped early: at one method of a subclass, at `__index__`, at one protocol.
+99. **The reasoner compares literals by value, constraints may be queries, and shapes may be recursive
+    where no negation is on the cycle (0.5, #269).** Two items of the list of missing features: the
+    datatype rules of OWL 2 RL (table 8), and what SHACL has beyond its core.
+    - **Identity, not equality.** "The same value" is what OWL 2 defines: `xsd:decimal`, `xsd:float` and
+      `xsd:double` are disjoint, `0.0` and `-0.0` differ, and so do times that name one instant in two
+      time zones. `=` of SPARQL and the comparisons of SHACL say otherwise, and stay as they are. With
+      them `dt-eq` would derive `owl:sameAs` between things that OWL 2 calls different.
+    - **What a reader can see is derived.** To the letter every literal has a type for each of a dozen
+      datatypes, and each pair of literals with different values is a triple. Those triples have literals
+      as subjects, so they are no RDF and no result has them. The program derives the types only for
+      datatypes about which the graph says something, and compares two values where the graph says that
+      they are the same. A test runs the rules to the letter next to ours. Rejected: the letter
+      (quadratic in the literals), and rewriting literals to a canonical form when they are read (an
+      explanation could not name the literal of the document). When two different literals become the
+      same, the letter reports each datatype that one of them has through the other. We report the pair.
+    - **Datatypes that `rdf::xsd` does not know** are left alone: no value, no type, no inconsistency.
+      Rejected: taking their lexical forms as values, which would make `"0a"` and `"0A"` of
+      `xsd:hexBinary` different.
+    - **Values of variables without a rewritten query.** SHACL-SPARQL defines pre-binding by inserting a
+      table of values into each group, which means a new plan for every focus node. The engine already
+      evaluates `EXISTS` with the values of the solution around it, and that gives the same answers with
+      one plan for a version. The exception is a path of length zero from a term that is not in the
+      graph; there the table is inserted. Random queries are evaluated in both ways. Rejected: joining the
+      solutions for all nodes at once (the subqueries and aggregates of real shapes are per node).
+    - **What a query may depend on is found by an analysis, not recorded.** Every triple pattern that is
+      connected to a variable with a value becomes a path of the access automaton of decision 69, so the
+      backward search finds the focus nodes for a changed triple. A pattern without a connection concerns
+      every focus node. `OPTIONAL` may rely only on what comes before it, since a value that later
+      patterns reject can still take the place of an unbound one. Rejected: validating all focus nodes
+      after any change that a query can read (a price would concern every order), and recording the reads
+      of each evaluation (memory for everything read, as in decision 69).
+    - **The answer depends on the solutions alone.** The order in which the engine finds solutions follows
+      from sizes that also change with triples that no pattern matches. A `LIMIT` or a `SAMPLE` would then
+      change without a reason that the analysis could see. So ties are broken by the terms, and
+      aggregates that depend on the order get sorted solutions. `NOW`, `RAND`, `UUID`, `STRUUID` and
+      `BNODE` are errors for the same reason.
+    - **Mistakes are found when the shapes are compiled.** All that the Recommendation forbids in a query
+      is an error then, with the name of the shape, used or not, and so is a parameter whose value its
+      declaration does not allow. pyshacl looks for most of it with regular expressions, when a constraint
+      runs. `$shapesGraph` and `$currentShape` are optional in the Recommendation and not supported: the
+      shapes graph is compiled and gone. Queries see the data graph only, without named graphs.
+    - **Recursion: the greatest solution, without negation.** SHACL leaves recursive shapes undefined.
+      Without a negative reference on the cycle there is a largest set of conforming nodes, which is also
+      what the supported models of Corman, Reutter and Savković (2018) allow for a target, and what ShEx
+      defines: a node fails for a reason that can be shown. Negation between cycles is fine, as in
+      stratified Datalog. Rejected: the least solution (friends who know each other would fail, for no
+      reason that a report can name), the stable or three-valued models for cycles with negation (some
+      nodes would conform and not, or neither, which a report cannot say), and refusing all recursion
+      (shapes for lists, trees and networks are recursive by nature, and most of them negate nothing).
+      The refusal that is left names the parameter and the way around the cycle.
+    - **Recursion is solved with a queue.** All pairs of shape and node on a cycle are assumed to conform,
+      a pair that fails sends those that relied on it back, and pairs that were read last go first, so a
+      node with many values waits for all of them. Ways may be long without a deep stack. In the automaton
+      a cycle of shapes is a cycle, which paths with `*` had already.
+    - **Oracles.** owlrl knows neither the values of literals nor `"0"^^xsd:double` as a valid literal, so
+      a model of the value spaces in Python gives it the triples of table 8, and it derives the rest.
+      pyshacl reports equal solutions of a query once and stops a recursion after a few rounds, so
+      results are compared as sets there, and recursion with a model of its definition. Of the W3C's 23
+      tests of SHACL-SPARQL 22 pass; the other one needs `$shapesGraph` and must fail.
+108. **A page has one place for each fact, and says what that place says (0.5, second review of the
+    demos).** Decision 91 gave the parts of a page one source where they contradicted each other. The
+    second review found the same defect one step further out: between the page and its worker, between
+    the ways that lead to one version, and between a sentence and the report that it describes.
+    - **The network in Constellation's worker is the only owner of the state.** The page had a copy, and
+      what a click meant depended on which of the two had changed last. Commands are numbered now, carried
+      out in their order and judged by the state that they find; a frame tells the whole state and the
+      last command in it. A command says what is wanted (a city, a step), not where it stood on the
+      screen. Rejected: waiting for the answer to each command (a key held down would be as slow as the
+      slowest frame); correcting the page's copy where a finding showed it wrong (three places, and
+      the next control would be the fourth).
+    - **A version has one state, however one gets to it.** A table that is due at a multiple of 15
+      seconds comes into use with the next change, so it belongs to versions like everything else that the
+      page says about them. A branch begins when its version was made. Rejected: the clock as part of the
+      state (one version would then have two tables, and its number would not say which); a refresh as a
+      version of its own (the numbers would depend on the mode). The costs: a table comes 0.6 ms late on
+      average, and in a network where nothing changes any more it would never come.
+    - **What stands still is computed from scratch.** The index that follows the changes gives a shortest
+      route, and of two equally fast ones it can keep another than a new index takes. While the network
+      moves nobody can tell; but a version that was the newest one when the clock stopped had one route
+      then and the other when somebody came back to it. So it gets a new index at rest, like the versions
+      of the past.
+    - **The Studio counts statements, not properties.** An annotation is what a reifier of a triple says.
+      The model keeps most of them as attributes of an edge and some as triples, so a query over either
+      part miscounts, and one over names takes ordinary data for annotations. SPARQL has one view of both,
+      which is the view of the exported text. Rejected: counting in the text (once per format), and
+      knowing in the page how the engine divides them. The price is an export with entailments that takes
+      about 50 ms longer, for the first SPARQL query on that version.
+    - **How a value is shown decides nothing.** The page looks up whether a text is a node before it reads
+      it as RDF, and its reader takes everything that is no literal for a text. A standing query ends when
+      the engine cannot follow, and for no other reason. Names that come from a query are looked up
+      among the own properties of a row, because every object inherits `constructor`.
+    - **A sentence about a report says what the report proves.** The Lab's page was written for the report
+      on the site, and other parameters made its sentences false: a search that was skipped or stopped, a
+      sample without a floor, a single year. The sentences that depend on parameters are functions of the
+      report in a module of their own, `claims.js`, which Node.js checks for every case without a page.
+      What is only bounded is called a bound and is rounded up. Rejected: sentences in the report (it is
+      data for other programs too); refusing the parameters (a run without the search is the quick one).
+    - **A benchmark compares what is promised.** A standing query with `ORDER BY` promises an order, so it
+      is compared as a table, while reasoners and validators promise sets. Both demo benchmarks take the
+      median from one function. The published figures stay as they were measured, with a note on what the
+      old median was.
+110. **Indexes go by IDs and sizes, and limits are exact (second 0.5 review of the core engine, #532,
+    #534, #538–#540).** The corrections of the first review had stopped short: two of the indexes worked
+    in the order of the IDs, sums were exact if no cost had a fraction, and the sizes of products left
+    out what loops add.
+    - **No handle decides what an index does (#532).** A handle is the place at which the lineage first
+      saw an ID, so it depends on branches that are long dropped. Builds now start from the nodes,
+      updates take their changes, and searches break ties, in the order of the IDs, and a budget grows
+      with the nodes and edges of the version instead of its largest handle. A test follows every kind of
+      index along random histories on two lineages that differ in dropped branches only, with budgets
+      small enough to run out, and compares modes, reasons, counters and results. The price is a sort of
+      the changes, and a table of ID ranks for the first build of a lineage that has none (strong
+      components of 200,000 nodes and a million arcs: 264 ms instead of 185 ms, once). Rejected: new
+      handles for small branches (see decision 84); calling the counters approximate (they also decide
+      between an update and a rebuild, which differ in seconds).
+    - **The storage still follows handles.** They are the indexes of the persistent vectors, so which nodes
+      share a block (`copied_blocks`), and how many writes pay for a dense array as long as the largest
+      handle (`densified`), depends on them. Neither changes a result or a decision to rebuild.
+    - **A repair may cost what the search can cost (#532).** Repairing the certificate of a strong
+      component reads the list of one end of the removed arc, a search from the other end perhaps two
+      entries. A repair therefore reads at most 64 entries more than the shorter of the two lists has.
+      Before, it could take half of what was left of the budget, so an update that removed arcs at
+      several hubs ran out of it and rebuilt. Rejected: no repair at hubs (the component would lose its
+      certificate, and every later removal would need a search).
+    - **Small residuals are scaled, not watched (#538).** Near the smallest float a push rounds as much
+      into the residuals as it takes out, so the push method went round in circles. Residuals, thresholds
+      and scores are kept times 2¹⁰⁰⁰, and the smallest `epsilon` takes the pushes that the method needs
+      in exact arithmetic. Rejected: an error when the residuals stop shrinking (there is a right result);
+      a smallest `epsilon` (it would depend on the weights).
+    - **The graph decides how Dijkstra adds real costs, not the search (#540).** It adds exactly if the
+      largest whole cost times the number of nodes exceeds 2⁵³, whatever other costs there are; below
+      that, float sums of whole numbers are exact. All functions therefore compare the same paths in the
+      same way. Rejected: exact sums along the paths that a float search found (it can find a wrong path
+      or cross a cutoff); exact sums for every graph (slower where they change nothing).
+    - **A size check counts exactly, or the memory is asked (#534, #539).** The edges of a product follow
+      from the degrees and loops of its factors, so the check has no margin that a loop could slip
+      through. Where only the computation tells the size, as for `transitive_closure`, memory is reserved
+      in a way that can fail. Both raise `LimitExceededError`, and so does a generator whose graph no
+      version holds.

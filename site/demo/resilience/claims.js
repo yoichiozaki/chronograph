@@ -1,0 +1,85 @@
+// What a report of the Resilience Lab proves, in words. A report can come from any parameters: its sample
+// can leave strata out, its search can have stopped or never have run, it can have simulated a single
+// year, and it has the goods of a few events only. The page says no more than that. No DOM here, so
+// tests/site/resilience_lab.mjs checks the sentences under Node.js. They are HTML; the names of projects
+// are given escaped.
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+import { plural } from "./timeline.js";
+
+const number = (x, digits = 0) => x.toLocaleString("en-US", { minimumFractionDigits: digits, maximumFractionDigits: digits });
+const percent = (x) => `${(100 * x).toFixed(1)}%`;
+/** A bound in tenths of a percent: rounded up, or it would not be one. */
+const above = (x) => Math.ceil(1000 * x - 1e-9) / 1000;
+const HAZARDS = { earthquake: "earthquake", typhoon: "typhoon", snow: "snowfall", flood: "flood" };
+
+/** Whether every stratum has events in a sample, so that its weighted figures stand for all hazards. */
+export const isComplete = ({ strata, covered_strata: covered }) => covered === strata;
+
+/** What a stratified sample consists of, and what it stands for. */
+export function sampleText(sample) {
+  const { events, strata, covered_strata: covered, coverage, size, floor, by_kind: kinds } = sample;
+  const generator = `in proportion to the ${number(strata)} strata of the event generator`;
+  if (isComplete(sample)) {
+    const all = floor ? `: ${number(size)} ${generator}, plus enough for at least ${number(floor)} in every stratum` : ` ${generator}, none of which is empty`;
+    return `${plural(events, "event")}${all}, so rare places and strong earthquakes are represented and weighted by how often they happen.`;
+  }
+  const absent = Object.keys(HAZARDS).filter((kind) => !kinds[kind]).map((kind) => `no ${HAZARDS[kind]}`);
+  const [have, stand] = covered === 1 ? ["has", "it stands"] : ["have", "they stand"];
+  return `${plural(events, "event")} ${generator}. <b>Only ${number(covered)} of the strata ${have} any</b>: ${stand} for ${percent(coverage)} of the events that the generator draws. The EAL leaves out what the others cost, which are the rarest ones${absent.length ? `; the sample has ${absent.join(" and ")}` : ""}.`;
+}
+
+/** Where a replayed year stands among the simulated ones: they are ranked by what their events cost. */
+export function yearText({ percentile }, { years }) {
+  if (years === 1) return "It is the only year that was simulated.";
+  const part = Math.round(1 / (1 - percentile));
+  const more = part === 2 ? ["half", "lose"] : [`one in ${number(part)}`, "loses"];
+  return `At most ${more[0]} of the ${number(years)} simulated years ${more[1]} more.`;
+}
+
+/** What the simulated years say about an average one, beside the expected annual losses that the sample
+ * gives for the two networks, `eal`. */
+export function yearsText({ years, events_per_year: rate, mean, percentiles }, eal) {
+  const [, median] = percentiles.find(([q]) => q === 0.5);
+  const average = `${plural(years, "simulated year")}: events arrive at the annual rates (${number(rate, 1)} a year). The average year loses ${number(mean[0])} pallet-days, ${number(mean[1])} with the plan, an estimate of the expected annual loss (${number(eal[0])} and ${number(eal[1])}).`;
+  return years === 1 ? average : `${average} Half of the years lose at most ${number(median)}${mean[0] > median ? "; the worst ones raise the average" : ""}.`;
+}
+
+/** Which single events have their goods in a report, `count` of them: `worst` of all and `each` of every
+ * hazard at most, for an event without a loss is none of them. */
+export function goodsText(count, { top_events: worst, replay_per_kind: each }) {
+  if (!count) return "the goods of single events were not computed";
+  const chosen = [[worst, "of all"], [each, "of each hazard"]].filter(([n]) => n).map(([n, of]) => `the ${n === 1 ? "" : `${number(n)} `}worst ${of}`);
+  return `the goods were computed for ${plural(count, "event")} only: those with a loss among ${chosen.join(" and ")}, by the demand that is unserved on the day`;
+}
+
+/** What the exact search says about the greedy portfolio at one budget (a row of `plan.exact`): `gap`, the
+ * part of the best portfolio's savings that it misses, or a bound of that, and how the search ended. */
+export function searchResult({ gap, nodes, proved }) {
+  if (proved) return { gap: percent(gap), end: "optimal" };
+  return { gap: `≤ ${percent(above(gap))}`, end: nodes ? "search stopped: bound" : "no search: bound" };
+}
+
+/** How the best portfolios of a report were looked for. */
+export function searchText(rows) {
+  if (rows.every(({ proved, nodes }) => !proved && !nodes)) {
+    return "A branch-and-bound search over every portfolio within the budget can find the lowest EAL on the planning sample. This report was made without it and has only a bound: no portfolio saves more than all projects together.";
+  }
+  const stops = rows.some(({ proved }) => !proved);
+  return `A branch-and-bound search over every portfolio within the budget (conflicting pairs excluded by their merges) finds the lowest EAL on the planning sample${stops ? ", if it comes to its end. Where it stopped at its limit, the table has the best plan that it saw, and a bound" : ""}.
+    Its bound adds the capacity each project brings across the plan's minimum cuts, capped by what all projects together save: a cut's capacity bounds the flow, whatever else is built.`;
+}
+
+/** What a row of the search means for the greedy portfolio. `names` writes a list of project IDs. */
+export function verdict({ budget, greedy, best, gap, nodes, proved }, names) {
+  const at = `At ¥${number(budget)}B`;
+  const plan = ({ portfolio, spent, eal }) => `<b>${names(portfolio)}</b> (¥${number(spent)}B, EAL ${number(eal)})`;
+  const same = best.portfolio.length === greedy.portfolio.length && best.portfolio.every((id) => greedy.portfolio.includes(id));
+  if (proved) return same ? `${at} the greedy portfolio is the best one.` : `${at} the best portfolio is ${plan(best)}, against the greedy ${plan(greedy)}.`;
+  const share = `The greedy portfolio saves at least ${percent(1 - above(gap))} of what the best one does.`;
+  if (!nodes) return `${at} nobody has looked for a better portfolio than the greedy one. ${share}`;
+  const stopped = `${at} the search stopped after ${plural(nodes, "plan")}`;
+  if (same) return `${stopped}, none of them better than the greedy portfolio. There may be a better one. ${share}`;
+  return `${stopped}. The best that it saw is ${plan(best)}, against the greedy ${plan(greedy)}. There may be a better one. ${share}`;
+}

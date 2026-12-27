@@ -9,19 +9,24 @@ their arguments from the annotations, so that everything the package exports is 
 from __future__ import annotations
 
 import ast
+import collections
 import contextlib
 import dataclasses
 import datetime
 import decimal
+import fractions
 import importlib
 import itertools
+import math
+import operator
 import tempfile
 import unittest
-from collections.abc import Callable, Iterator
+import warnings
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType
-from typing import Any, Literal, cast
+from typing import Any, Literal, TypeVar, cast
 
 import chronograph as cg
 from chronograph import algorithms, generators, ontology, rdf, shacl, sparql
@@ -31,6 +36,9 @@ try:
     import networkx as nx
 except ImportError:  # pragma: no cover - depends on the environment
     nx = None
+np: Any = None
+with contextlib.suppress(ImportError):  # depends on the environment
+    np = importlib.import_module("numpy")
 try:
     import pyarrow as pa
 except ImportError:  # pragma: no cover - depends on the environment
@@ -109,11 +117,11 @@ def calls() -> Iterator[Call]:
             ):
                 continue
             shown = getattr(module(page.name), entry.name)
-            # Dataclasses keep what they are given, and the constructors of the classes that wrap
-            # a native object are for the package only.
-            if entry.kind == "function" or (entry.kind == "class" and not dataclasses.is_dataclass(shown)):
+            # Dataclasses and named tuples keep what they are given.
+            record = dataclasses.is_dataclass(shown) or hasattr(shown, "_fields")
+            if entry.kind == "function" or (entry.kind == "class" and not record):
                 for signature in entry.signatures:
-                    if "(" in signature and "native: _" not in signature:
+                    if "(" in signature:
                         yield Call(prefix + entry.name, page.name, None, parameters(signature))
             if entry.kind == "class":
                 for member in entry.members:
@@ -121,6 +129,31 @@ def calls() -> Iterator[Call]:
                         for signature in member.signatures:
                             label = f"{prefix}{entry.name}.{member.name}"
                             yield Call(label, page.name, entry.name, parameters(signature))
+
+
+N = TypeVar("N")
+
+
+def overriding(base: type[N], called: list[str], *inherited: str) -> type[N]:
+    """A subclass of a class of numbers with methods of its own, which note their name in ``called``,
+    but not for those that are ``inherited``."""
+    kept = {
+        *inherited,
+        *("__new__", "__init__", "__init_subclass__", "__subclasshook__", "__class__", "__dir__", "__doc__"),
+        *("__getattribute__", "__setattr__", "__delattr__", "__sizeof__", "__getformat__"),
+        *("__hash__", "__eq__", "__reduce__", "__reduce_ex__", "__getnewargs__", "__getstate__"),
+        *("from_bytes", "fromhex", "from_number", "from_float"),
+    }
+
+    def method(name: str) -> Callable[..., object]:
+        def run(*args: object, **kwargs: object) -> object:
+            called.append(name)
+            raise AssertionError(f"{name} of a subclass of {base.__name__}")
+
+        return run
+
+    names = [name for name in dir(base) if name not in kept and callable(getattr(base, name))]
+    return cast(type[N], type(f"Own{base.__name__.title()}", (base,), {name: method(name) for name in names}))
 
 
 class Imposter:
@@ -224,13 +257,13 @@ class Arguments(unittest.TestCase):
                 yield rdflib.Graph()
         else:
             name = node.attr if isinstance(node, ast.Attribute) else ast.unparse(node)
-            if name in VALUES:
+            if name == leaf:
+                yield wrong
+            elif name in VALUES:
                 if not leaf:
                     yield 1
             elif name in ALIASES:
                 yield from self.values(ALIASES[name], leaf, wrong)
-            elif name == leaf:
-                yield wrong
             elif not leaf:
                 yield self.objects[name] if name in self.objects else SIMPLE[name]
 
@@ -238,6 +271,12 @@ class Arguments(unittest.TestCase):
         """:meth:`values` of a generic type."""
         name = ast.unparse(node.value).rpartition(".")[2]
         items = node.slice.elts if isinstance(node.slice, ast.Tuple) else [node.slice]
+        if ast.unparse(node.value) == "nx.Graph":  # not the Graph of this package
+            if not leaf:
+                yield nx.Graph([("a", "b")])
+            return
+        if name == leaf:
+            yield wrong
         if name == "Literal":
             if not leaf:
                 yield ast.literal_eval(items[0])
@@ -265,9 +304,6 @@ class Arguments(unittest.TestCase):
             return  # an edge as a list, which a tuple stands for as well
         elif name in ("Iterable", "Sequence", "list", "tuple", "Iterator"):
             yield from ([item] for item in self.values(items[0], leaf, wrong))
-        elif ast.unparse(node.value) == "nx.Graph":
-            if not leaf:
-                yield nx.Graph([("a", "b")])
         else:
             raise NotImplementedError(ast.unparse(node))
 
@@ -444,37 +480,251 @@ class Arguments(unittest.TestCase):
                 call()
             self.assertEqual(str(wrong.exception), message)
 
-    def test_objects_that_stand_for_an_int_are_read_as_one(self) -> None:
+    def test_objects_that_stand_for_an_int_are_read_as_python_reads_them(self) -> None:
+        """``operator.index`` is the oracle: ``__index__`` is a method of the type, not of the object."""
+
         class Index:
             def __init__(self, value: Any) -> None:
                 self.value = value
 
             def __index__(self) -> int:
-                if isinstance(self.value, Exception):
+                if isinstance(self.value, BaseException):
                     raise self.value
                 return cast(int, self.value)
 
-        calls: list[Callable[[Any], cg.Snapshot]] = [
-            generators.path_graph,  # 64 bits
-            lambda radius: algorithms.ego_graph(self.snapshot, "a", radius=radius),  # 128 bits
-        ]
-        for i, call in enumerate(calls):
-            self.assertEqual(call(Index(2)).node_count, 2)
-            for value in (-1, 2**128, -(2**200)):
-                limit = self.assertRaisesRegex(cg.LimitExceededError, " must be in 0")
-                with self.subTest(call=i, bits=value.bit_length()), limit:
-                    call(Index(value))
-            for wrong in ("2", 2.0, None, TypeError("an array of two")):
+        class Bare:
+            pass
+
+        class Proxy:
+            def __getattr__(self, name: str) -> object:
+                return getattr(3, name)
+
+        class Meta(type):
+            def __index__(cls) -> int:
+                return 4
+
+        class Class(metaclass=Meta):
+            def __index__(self) -> int:
+                return 5
+
+        shadowed, on_the_object = Index(2), Bare()
+        shadowed.__index__ = lambda: 7  # type: ignore[method-assign]
+        on_the_object.__index__ = lambda: 3  # type: ignore[attr-defined]
+        own_int = overriding(int, [])
+        path = generators.path_graph(20)
+        # Each returns the number that it is given.
+        calls: dict[str, Callable[[Any], int | None]] = {
+            "64 bits": lambda n: generators.path_graph(n).node_count,
+            "64 signed bits": lambda timestamp: self.snapshot.branch().commit(timestamp=timestamp).timestamp,
+            "128 bits": lambda radius: algorithms.ego_graph(path, "0", radius=radius).node_count - 1,
+            "Python": lambda n: cg.pagerank(path, max_iterations=n, tolerance=0.0).iterations,
+        }
+        ints: list[Any] = [Index(2), shadowed, Class, Class(), own_int(6), Index(own_int(8)), Index(True)]
+        if np is not None:
+            ints.append(np.int64(9))
+        others: list[object] = [on_the_object, Proxy(), Index, "2", 2.0, object()]
+        for name, call in calls.items():
+            for x in ints:
+                # Python itself deprecates an ``__index__`` that returns a bool or another subclass.
+                with self.subTest(name, x=type(x).__name__), warnings.catch_warnings():
+                    warnings.simplefilter("ignore", DeprecationWarning)
+                    self.assertEqual(call(x), operator.index(x))
+            for x in others:
+                with self.subTest(name, x=type(x).__name__):
+                    self.assertRaises(TypeError, operator.index, x)
+                    with self.assertRaisesRegex(TypeError, f" must be an int, not {type(x).__name__}$"):
+                        call(x)
+            for value in (2**128, -(2**200), 10**5000):
                 with (
-                    self.subTest(call=i, wrong=wrong),
-                    self.assertRaisesRegex(TypeError, " must be an int, not Index$"),
+                    self.subTest(name, bits=value.bit_length()),
+                    self.assertRaisesRegex(
+                        cg.InvalidValueError if name == "Python" else cg.LimitExceededError, " must (be|lie) in "
+                    ),
                 ):
-                    call(Index(wrong))
-            # Its own exceptions are not about the range, whatever their class.
-            for own in (LookupError("own"), ValueError("own"), OverflowError("own")):
-                with self.subTest(call=i, own=own), self.assertRaises(type(own)) as caught:
+                    call(Index(value))
+            for wrong in ("2", 2.0, None):
+                with self.subTest(name, returned=wrong):
+                    with self.assertRaises(TypeError) as expected:
+                        operator.index(Index(wrong))
+                    with self.assertRaises(TypeError) as caught:
+                        call(Index(wrong))
+                    self.assertEqual(str(caught.exception), str(expected.exception))
+            # Its own exceptions are about neither the type nor the range, whatever their class.
+            for own in (LookupError("own"), ValueError("own"), OverflowError("own"), TypeError("own")):
+                with self.subTest(name, own=own), self.assertRaises(type(own)) as raised:
                     call(Index(own))
-                self.assertIs(caught.exception, own)
+                self.assertIs(raised.exception, own)
+                self.assertEqual(raised.exception.args, ("own",))
+
+    def test_objects_that_stand_for_a_float_are_read_as_python_reads_them(self) -> None:
+        """``math.fsum`` is the oracle: ``__float__`` of the type, or else ``__index__``."""
+
+        class Index:
+            def __init__(self, value: Any) -> None:
+                self.value = value
+
+            def __index__(self) -> int:
+                if isinstance(self.value, BaseException):
+                    raise self.value
+                return cast(int, self.value)
+
+        class Float:
+            def __init__(self, value: Any) -> None:
+                self.value = value
+
+            def __float__(self) -> float:
+                if isinstance(self.value, BaseException):
+                    raise self.value
+                return cast(float, self.value)
+
+            def __index__(self) -> int:
+                raise AssertionError("__float__ comes first")
+
+        class Rate(int):
+            def __float__(self) -> float:
+                return int(self) / 100
+
+        class Bare:
+            pass
+
+        shadowed, on_the_object = Float(0.25), Bare()
+        shadowed.__float__ = lambda: 7.0  # type: ignore[method-assign]
+        on_the_object.__float__ = lambda: 3.0  # type: ignore[attr-defined]
+        called: list[str] = []
+        own_int, own_float = overriding(int, called, "__float__"), overriding(float, called)
+        single = generators.path_graph(1)
+
+        def read(x: Any) -> float:
+            return algorithms.circular_layout(single, center=(x, 0.0))["0"][0]
+
+        numbers: list[Any] = [Float(0.1), shadowed, Rate(3), Index(3), Index(own_int(4)), own_int(5), own_float(0.6)]
+        numbers += [7, 0.1, -(10**300), 2**53 + 1, fractions.Fraction(1, 3), decimal.Decimal("0.1")]
+        if np is not None:
+            numbers += [np.float32(0.1), np.float64(0.1), np.int64(3), np.array(0.5)]
+        for x in numbers:
+            with self.subTest(x=type(x).__name__), warnings.catch_warnings():
+                warnings.simplefilter("ignore", DeprecationWarning)  # an __index__ that returns a subclass
+                self.assertEqual(read(x), math.fsum((x,)))
+        self.assertEqual(called, [])
+        for other in (on_the_object, Float, "2", 1j, None, [1.0], object()):
+            message = f"^an item of center must be a number, not {type(other).__name__}$"
+            with self.subTest(x=type(other).__name__), self.assertRaisesRegex(TypeError, message):
+                read(other)
+        for large in (10**400, -(10**400), own_int(10**400), Index(10**400), Index(-(10**5000))):
+            message = "^an item of center must be in the range of a float$"
+            with self.subTest(x=type(large).__name__), self.assertRaisesRegex(cg.LimitExceededError, message):
+                read(large)
+        # What the type of the object says about it is not replaced.
+        wrong: list[Any] = [Float("2"), Float(2), Float(None), Index("2"), Index(2.0), fractions.Fraction(10**400)]
+        for x in wrong:
+            with self.subTest(x=type(x).__name__, value=type(getattr(x, "value", None)).__name__):
+                with self.assertRaises((TypeError, OverflowError)) as expected:
+                    math.fsum((x,))
+                with self.assertRaises(type(expected.exception)) as caught:
+                    read(x)
+                self.assertEqual(str(caught.exception), str(expected.exception))
+        for shape, got in ((1.0, "float"), ([1.0, 2.0], "list"), ((1.0,), "one of 1"), ((1, 2, 3), "one of 3")):
+            message = f"^center must be a tuple of two numbers, not {got}$"
+            with self.subTest(got), self.assertRaisesRegex(TypeError, message):
+                algorithms.circular_layout(single, center=shape)  # type: ignore[arg-type]
+
+    def test_exceptions_of_the_callers_code_come_through(self) -> None:
+        """Whatever a method of an argument raises is what the caller gets, whatever its class: that a
+        number is out of range or no number is for the package to say, not for the argument."""
+        raised: list[Exception] = []
+        found: collections.Counter[str] = collections.Counter()
+        kinds: list[type[Exception]] = [LookupError, OverflowError, TypeError, ValueError]
+        for kind in kinds:
+
+            def fail(*_: object, kind: type[Exception] = kind, **__: object) -> object:
+                raised.append(kind("own"))
+                raise raised[-1]
+
+            def raising(*methods: str, base: type = object) -> Any:
+                return type("Raising", (base,), dict.fromkeys(methods, fail))()
+
+            container = ("__getitem__", "__iter__", "__len__")
+            # Python itself replaces a TypeError of two methods: pathlib since 3.12, dict since 3.14.
+            replaced = kind is TypeError
+            arguments: dict[str, list[Any]] = {
+                "int": [raising("__index__")],
+                "float": [raising("__float__"), raising("__index__")],
+                "ExactNumber": [type("Raising", (), {"numerator": property(fail)})()],
+                "Mapping": [raising(*container, "items", "keys", base=Mapping)],
+                "Iterable": [raising("__iter__")],
+                "Sequence": [raising(*container, base=Sequence)],
+                "Callable": [raising("__call__")],
+                "Hashable": [] if replaced else [raising("__hash__")],
+                "PathLike": [] if replaced else [raising("__fspath__")],
+            }
+            for call in calls():
+                if call.owner in RESULTS:
+                    continue
+                for leaf, values in arguments.items():
+                    for parameter, run in self.wrong(leaf, values, call):
+                        raised.clear()
+                        caught: Exception | None = None
+                        try:
+                            run()
+                        except Exception as exc:
+                            caught = exc
+                        if raised:
+                            found[leaf] += 1
+                            with self.subTest(call.label, parameter=parameter.name, leaf=leaf, kind=kind):
+                                self.assertIn(caught, raised)
+        self.assertEqual(found.keys(), arguments.keys())
+        self.assertGreater(found.total(), 1500)
+
+    def test_a_subclass_of_int_or_float_stands_for_what_it_stores(self) -> None:
+        """Nothing reads a number through a method that a subclass overrides, except ``__float__`` of an
+        int where Python asks for it, too."""
+        called: list[str] = []
+        own_int, own_float = overriding(int, called, "__float__"), overriding(float, called)
+        own_decimal = overriding(decimal.Decimal, called)
+        any_numbers = [own_int(1), own_int(-(10**700)), own_float(0.5), own_decimal("0.5")]
+        numbers: dict[str, list[object]] = {
+            "int": [own_int(1), own_int(2**64), own_int(-1), own_int(2**200)],
+            "float": [own_float(0.5), own_int(1), own_int(10**400)],
+            **{union: any_numbers for union in VALUES},
+        }
+        found: dict[str, int] = dict.fromkeys(numbers, 0)
+        for call in calls():
+            if call.owner in RESULTS:
+                continue
+            for leaf, values in numbers.items():
+                for parameter, run in self.wrong(leaf, values, call):
+                    found[leaf] += 1
+                    called.clear()
+                    with self.subTest(call.label, parameter=parameter.name), contextlib.suppress(Exception):
+                        run()
+                    with self.subTest(call.label, parameter=parameter.name):
+                        self.assertEqual(called, [])
+        self.assertGreater(min(found.values()), 0, found)
+
+        def outcome(call: Callable[[Any], object], x: object) -> object:
+            try:
+                return call(x)
+            except cg.ChronographError as exc:
+                return type(exc), str(exc)
+
+        s, undirected = self.snapshot, cg.from_edges([("a", "b", 1)], directed=False)
+        rules = cg.datalog(cg.from_edges([("a", "b", 2)]), "r(W) :- edge(X, Y, W).")
+        readers: dict[str, Callable[[Any], object]] = {
+            "weight": lambda x: cg.from_edges([("a", "b", x)]).weight("a", "b"),
+            "clique weight": lambda x: algorithms.max_weight_clique(undirected, {"a": x, "b": 1}),
+            "heuristic": lambda x: algorithms.astar_path_length(s, "a", "b", lambda *_: x),
+            "demand": lambda x: algorithms.min_cost_flow(s, {"a": -1, "b": x}),
+            "cutoff": lambda x: algorithms.single_source_shortest_path_length(s, "a", cutoff=x),
+            "fact": lambda x: rules.contains("r", (x,)),
+            "objective": lambda x: algorithms.linear_program([x], bounds=(1, 1)).objective,
+            "variable": lambda x: algorithms.linear_program([1, 2, 3], [({x: 1}, ">=", 1)]).objective,
+            "attribute": lambda x: cg.from_edges([("a", "b", 1, {"k": x})]).edge_attr("a", "b", "k"),
+        }
+        for name, read in readers.items():
+            for number in (0, 1, 2, -1, 2**63, 2**64 - 1, 2**64, -(2**63) - 1, 2**127, 2**128 - 1, 2**128, -(2**200)):
+                with self.subTest(name, number=number):
+                    self.assertEqual(outcome(read, own_int(number)), outcome(read, number))
+        self.assertEqual(called, [])
 
     def test_numbers_at_the_limits_are_taken(self) -> None:
         s = self.snapshot

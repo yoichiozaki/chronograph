@@ -282,7 +282,8 @@ assert rdf.compact(EX + "flu", {"ex": EX}) == "ex:flu"
 (the exact value of an `xsd:float` or `xsd:double`), `datetime.date` or `datetime.datetime`, and
 raises `InvalidValueError` for ill-typed literals, other datatypes and values Python cannot hold
 exactly. Integers cross in both directions whatever Python's limit for the digits of
-`int`–`str` conversions (4,300 by default).
+`int`–`str` conversions (4,300 by default). In `rdf.literal` and SPARQL parameters, an instance of a
+subclass of `int`, `float` or `Decimal` is the number it stores.
 
 `rdf.compare` follows the XPath/SPARQL operator mapping: numbers are promoted and
 compared by value, strings by code point, `false < true`, dates and times on the time line, where
@@ -373,7 +374,7 @@ The Python tests use [rdflib](https://rdflib.readthedocs.io/) as an independent 
 isomorphism with the expected results of every RDF 1.1 Turtle and TriG evaluation test, with
 rdflib's reading of the N-Triples syntax tests, and of randomized graphs written by either
 library or converted without text. Randomized datasets round-trip through snapshots in every format (a property test),
-random and corrupted input never panics, and ten [mutation controls](verification.md) cover
+random and corrupted input never panics, and [mutation controls](verification.md#mutation-controls) cover
 RDFC-1.0, stable labels, annotation folding, imports, escaping, language tags, IRI resolution and
 time zones.
 

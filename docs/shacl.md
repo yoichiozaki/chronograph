@@ -2,9 +2,11 @@
 
 `chronograph.shacl` (Rust `chronograph_core::shacl`) validates the RDF a snapshot holds against
 a [SHACL](https://www.w3.org/TR/shacl/) shapes graph (Shapes Constraint Language, W3C
-Recommendation, 20 July 2017) and keeps the validation current as the data changes: a data-quality
-gate for versioned knowledge graphs. `shacl.validator(data, shapes, *, policy="conservative",
-graph=None)` returns an immutable `Validator` index. Like the other
+Recommendation, 20 July 2017), whose constraints may be
+[SPARQL queries](#constraints-that-are-sparql-queries), and keeps the validation current as the data
+changes: a data-quality gate for versioned knowledge graphs.
+`shacl.validator(data, shapes, *, policy="conservative", graph=None)` returns an immutable `Validator`
+index. Like the other
 [incremental indexes](semantics.md#advancing-an-index-attarget-and-update-policies), its
 `at(target)` moves it to a descendant version: only the focus nodes whose results the commits'
 changes can affect are validated again, found by following the shapes' paths backwards from the
@@ -124,11 +126,8 @@ decide:
 
 These rules hold for every shape: also for one that no target leads to, and for a deactivated one.
 
-**Recursive shapes** — a shape that refers to itself through `sh:node`, `sh:property`, `sh:not`,
-`sh:and`, `sh:or`, `sh:xone` or `sh:qualifiedValueShape` — are rejected the same way, targeted or
-not, because SHACL leaves their meaning undefined. A deactivated shape ends such a cycle: every
-node conforms to it, whatever it refers to. SHACL-SPARQL (`sh:sparql`, SPARQL-based components) and SHACL
-Advanced Features are not implemented: their triples are ignored.
+SHACL Advanced Features (targets that are queries, rules, functions), SHACL JavaScript Extensions
+and what the drafts of SHACL 1.2 add are not implemented: their triples are ignored.
 
 Points where the Recommendation leaves room, or where implementations differ:
 
@@ -150,7 +149,155 @@ Points where the Recommendation leaves room, or where implementations differ:
   conforming when validating the value against them gives no result of any severity; their own
   results are not reported (no `sh:detail`), only the one of the component that used them.
 - **Triple terms** (RDF 1.2) are values like any other, but no `sh:nodeKind` matches them.
-- A shape's `sh:message` values are copied as they are (SHACL Core has no message templates).
+- A shape's `sh:message` values are copied as they are; only the results of queries have
+  [messages with values in them](#constraints-that-are-sparql-queries).
+
+## Constraints that are SPARQL queries
+
+SHACL-SPARQL, the second part of the Recommendation (sections 5 and 6), is implemented on the
+library's own [SPARQL engine](sparql.md). A value of `sh:sparql` is a constraint of one shape: a
+`SELECT` query whose solutions are the violations. A *constraint component* makes a kind of constraint
+with parameters of its own, to be used like those of SHACL Core:
+
+```python
+order_shapes = shacl.Shapes("""
+@prefix sh: <http://www.w3.org/ns/shacl#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+@prefix ex: <http://example.org/> .
+
+ex:queries sh:declare [ sh:prefix "ex" ; sh:namespace "http://example.org/"^^xsd:anyURI ] .
+
+ex:OrderShape sh:targetClass ex:Order ;
+    sh:sparql [
+        sh:message "The total is {?total}, but the lines add up to {?sum}." ;
+        sh:prefixes ex:queries ;
+        sh:select '''
+            SELECT $this ?total ?sum WHERE {
+                $this ex:total ?total .
+                { SELECT $this (SUM(?price) AS ?sum) { $this ex:line/ex:price ?price } GROUP BY $this }
+                FILTER (?total != ?sum)
+            }''' ;
+    ] ;
+    sh:property ex:CurrencyShape .
+ex:CurrencyShape sh:path ex:currency ; ex:noInstanceOf ex:Retired .
+
+ex:NoInstanceOfComponent a sh:ConstraintComponent ;
+    sh:parameter [ sh:path ex:noInstanceOf ; sh:nodeKind sh:IRI ] ;
+    sh:validator [
+        a sh:SPARQLAskValidator ;
+        sh:message "{$value} is {$noInstanceOf}." ;
+        sh:ask "ASK { FILTER NOT EXISTS { $value a $noInstanceOf } }" ;
+    ] .
+""")
+orders = """
+@prefix ex: <http://example.org/> .
+ex:o1 a ex:Order ; ex:currency ex:EUR ; ex:total 30 ; ex:line [ ex:price 10 ] , [ ex:price 20 ] .
+ex:o2 a ex:Order ; ex:currency ex:DEM ; ex:total 12 ; ex:line [ ex:price 5 ] .
+ex:DEM a ex:Retired .
+"""
+g = cg.Graph(directed=True, multigraph=True)
+rdf.load_into(g, orders, "turtle")
+checked = shacl.validator(g.commit("orders"), order_shapes, policy="dynamic")
+retired, wrong = checked.results
+assert (retired.focus_node, retired.value) == (EX + "o2", EX + "DEM")
+assert retired.constraint_component == EX + "NoInstanceOfComponent"
+assert retired.messages == ('"http://example.org/DEM is http://example.org/Retired."',)
+assert wrong.constraint_component == shacl.SH + "SPARQLConstraintComponent"
+assert wrong.messages == ('"The total is 12, but the lines add up to 5."',)
+
+# The second order gets its missing line. Only that order is validated again.
+orders = orders.replace("[ ex:price 5 ]", "[ ex:price 5 ] , [ ex:price 7 ]")
+rdf.load_into(g, orders, "turtle")
+checked = checked.at(g.commit("a missing line"))
+assert checked.results == [retired]
+assert checked.mode == "incremental" and checked.stats["affected_focus_nodes"] == 1
+```
+
+- **Variables with values.** `$this` is the focus node, and in the query of a property shape `$PATH`
+  is the path of the shape, wherever it is the predicate of a triple pattern. An `ASK` query runs for
+  every value node, which is `$value`, and says whether it conforms. The parameters of a component
+  are variables with the local names of their predicates; an optional one without a value has none.
+  These variables keep their values in the whole query, inside `EXISTS` and subqueries too.
+- **Prefixes** are those that `sh:prefixes` leads to in the shapes graph, through `owl:imports` as
+  well (`sh:declare` with `sh:prefix` and `sh:namespace`), and those that the query itself declares.
+- **What a query sees** is the [data graph](#the-data-graph) as its default graph. There are no named
+  graphs, so `GRAPH` finds nothing, whatever `graph` selects. Triple terms, `<< ... >>` and `{| ... |}`
+  match the triples of reifiers that the data graph has, such as those of a reifier with an IRI, and not
+  annotations that are [stored as edge attributes](rdf.md#the-mapping).
+- **Results.** Every value node for which an `ASK` query is false gives a result with this value, and
+  every solution of a `SELECT` query gives one, equal ones too. A solution can say more about its result:
+  `?value` is the value (without it that is the focus node for a node shape, and nothing for a property
+  shape), `?path` the path if it is an IRI, and `?message` the message. Otherwise the messages are those
+  of the constraint or the validator, else those of the component, else those of the shape. In all of
+  them `{?name}` and `{$name}` stand for the values of the solution and of the parameters. `?failure`
+  with the value true is no result but an error of the validation, `InvalidValueError`.
+- **Components.** If a component has one parameter, each value that a shape gives it is a constraint.
+  With several parameters a shape has at most one value for each, and all together are one constraint.
+  The declaration of a parameter is a property shape, whose constraints (`sh:nodeKind` above) hold for
+  these values. `sh:nodeValidator` and `sh:propertyValidator` have `SELECT` queries for one kind of
+  shape, and `sh:validator` has an `ASK` query for the kind without one. If there are several
+  validators for a kind, the first one by node ID counts; without any the constraint is ignored, as the
+  Recommendation says. A shape needs something that makes it one ([above](#shapes-graphs)); a parameter
+  of a component does not.
+- **Results depend on the data alone.** `NOW`, `RAND`, `UUID`, `STRUUID` and `BNODE` are errors. Where
+  the order of solutions decides about a result (`LIMIT`, `OFFSET`, `SAMPLE`, `GROUP_CONCAT`, sums of
+  floating-point numbers), solutions that `ORDER BY` leaves tied are taken in the order of their terms.
+- **What is an error.** The Recommendation does not allow `MINUS`, `VALUES`, `SERVICE`, `AS` with a
+  variable that has a value already, and subqueries that do not return all of these variables. Queries
+  read the data graph, so `FROM` is not allowed either. `$PATH` can be the predicate of a triple pattern
+  and nothing else, not even the predicate of a triple term. The optional variables `$shapesGraph` and
+  `$currentShape` are not supported. All of this, a query that is not valid, a prefix without a
+  declaration and values that break the declaration of a parameter are reported when the shapes are
+  compiled, with the name of the shape or component.
+
+## Recursive shapes
+
+A shape is recursive if it refers to itself, directly or through others. SHACL leaves the validation
+of such shapes undefined and lets every implementation decide. Here the shapes of a cycle have their
+**greatest solution**: a node conforms unless something shows that it does not. So this shape says
+that everybody whom Alice knows, over any number of steps, has an email address, and people who know
+each other do no harm:
+
+```python
+circle = shacl.Shapes("""
+@prefix sh: <http://www.w3.org/ns/shacl#> .
+@prefix ex: <http://example.org/> .
+ex:Reachable sh:targetNode ex:alice ;
+    sh:property [ sh:path ex:email ; sh:minCount 1 ] ;
+    sh:property [ sh:path ex:knows ; sh:node ex:Reachable ] .
+""")
+people = """
+@prefix ex: <http://example.org/> .
+ex:alice ex:email "alice@example.org" ; ex:knows ex:bob .
+ex:bob ex:email "bob@example.org" ; ex:knows ex:alice , ex:carol .
+"""
+g = cg.Graph(directed=True, multigraph=True)
+rdf.load_into(g, people, "turtle")
+reached = shacl.validator(g.commit("Carol has no address"), circle, policy="dynamic")
+assert [(r.focus_node, r.value) for r in reached.results] == [(EX + "alice", EX + "bob")]
+rdf.load_into(g, people + 'ex:carol ex:email "carol@example.org" .', "turtle")
+assert reached.at(g.commit("Carol has one")).conforms
+
+try:
+    shacl.Shapes("""
+        @prefix sh: <http://www.w3.org/ns/shacl#> .
+        @prefix ex: <http://example.org/> .
+        ex:Wins sh:property [ sh:path ex:move ; sh:qualifiedMinCount 1 ; sh:qualifiedValueShape ex:Loses ] .
+        ex:Loses sh:not ex:Wins .
+    """)
+except cg.InvalidValueError as error:
+    why = str(error)
+assert "recursive through <http://www.w3.org/ns/shacl#not> (http://example.org/Loses -> " in why
+```
+
+- **Negation ends it.** On a cycle through `sh:not`, `sh:xone`, `sh:qualifiedMaxCount` or
+  `sh:qualifiedValueShapesDisjoint` a node could conform because it does not. The proposals for a
+  meaning of such cycles differ, and under each of them some nodes have no answer or several. They are
+  an error that names the parameter and the shapes on the cycle. Shapes outside the cycle may negate
+  its shapes, and the cycle may negate shapes that do not lead back to it.
+- **Results** are those of shapes without recursion. A property shape that leads back to itself through
+  `sh:property` reports every node on its way, each of them once for a focus node.
+- A deactivated shape ends a cycle: every node conforms to it, whatever it refers to.
 
 ## The data graph
 
@@ -187,7 +334,8 @@ assert check.conforms and check.mode == "incremental"
 Commits that change other graphs do not touch the validation. A graph that the snapshot does not
 hold is empty, and `at` follows what later versions put into it; a string that cannot name a graph
 (a literal, an IRI with a space) and a selection without any graph raise `InvalidValueError`.
-Annotations that the mapping folds into edge attributes are not triples of the data graph.
+Annotations that the mapping folds into edge attributes are not triples of the data graph, for queries
+either.
 Validators read the snapshot's persistent adjacency directly, so no version needs an index of its
 own. Validating a snapshot that is not a directed multigraph raises `GraphKindError`.
 
@@ -197,15 +345,16 @@ literal in canonical N-Triples, see [terms](rdf.md#terms-and-values)):
 | Field | Meaning |
 |---|---|
 | `focus_node` | `sh:focusNode` |
-| `path` | `sh:resultPath`: the predicate IRI of a predicate path, any other path in SPARQL property path syntax with full IRIs (`^<http://ex/p>`, `(<http://ex/p>/<http://ex/q>)*`), the predicate of a triple that `sh:closed` does not allow, or `None` |
-| `value` | `sh:value`: the value node that caused the result, or `None` (cardinality and other results about all the values) |
+| `path` | `sh:resultPath`: the predicate IRI of a predicate path, any other path in SPARQL property path syntax with full IRIs (`^<http://ex/p>`, `(<http://ex/p>/<http://ex/q>)*`), the predicate of a triple that `sh:closed` does not allow, the `?path` of a query, or `None` |
+| `value` | `sh:value`: the value node that caused the result, the `?value` of a query, or `None` (cardinality and other results about all the values) |
 | `source_shape` | `sh:sourceShape` |
-| `constraint_component` | `sh:sourceConstraintComponent`, such as `sh:MinCountConstraintComponent` (full IRIs) |
+| `constraint_component` | `sh:sourceConstraintComponent`, such as `sh:MinCountConstraintComponent` (full IRIs), or the component that the shapes graph defines |
 | `severity` | `sh:resultSeverity`: `shacl.VIOLATION`, `shacl.WARNING`, `shacl.INFO` or any IRI the shape gives |
-| `messages` | `sh:resultMessage`: the shape's `sh:message` literals |
+| `messages` | `sh:resultMessage`: the shape's `sh:message` literals, or the [message of a query](#constraints-that-are-sparql-queries) |
+| `source_constraint` | `sh:sourceConstraint`: the value of `sh:sparql` that the result comes from, `None` for other constraints |
 
-`results` are sorted by focus node, source shape, component, path, value, severity and messages,
-and `results_for(node)` returns those of one focus node. `conforms` is true when there is no
+`results` are sorted by focus node, source shape, component, path, value, severity, messages and
+source constraint, and `results_for(node)` returns those of one focus node. `conforms` is true when there is no
 result of any severity. `report()` returns the report graph (`sh:ValidationReport` with
 `sh:conforms` and one `sh:ValidationResult` per result, paths written as SHACL paths) as the
 root snapshot of a new lineage, to serialize with `rdf.serialize`.
@@ -255,6 +404,9 @@ assert moved.results == shacl.validator(moved.reasoner.materialize(), shapes).re
   validator says what it does with their changes: `"conservative"` rebuilds when a triple that the
   shapes read is not entailed any more. A change of the class hierarchy needs no rebuild here, because
   the types that nodes gain or lose by it are among the changed triples.
+- **Queries** of a shapes graph read the entailments as well. The SPARQL engine reads snapshots, so an
+  update or a validation that has to run a query writes the entailed triples of its version into one
+  first, for itself alone. That costs a pass over all of them, however small the change is.
 - **Closed shapes** (`sh:closed`) see every entailment: under OWL 2 RL that includes
   `x owl:sameAs x` for every node, which `sh:ignoredProperties` can allow.
 - The reasoner has the graphs that it was made for, so `validator` takes no `graph` with it, and
@@ -269,7 +421,19 @@ paths of the shapes it refers to, the `rdf:type` triples (and the class hierarch
 shapes builds one automaton over all of them: its transitions are the forward and inverse steps of
 the paths (with the links from a value to the shapes that check it), and every state records what
 the validation reads at a node in that state (`rdf:type`, every outgoing triple, or those of a
-predicate).
+predicate). Recursive shapes are cycles of the automaton.
+
+**Queries** read the triples that can match their patterns, before or after a change. A pattern that is
+connected to `$this`, `$value` or another variable with a value, directly or through the variables of
+other patterns that have to match with it, continues the automaton like the path of a shape:
+`$this ex:line/ex:price ?price` concerns the orders that lead to a changed price. That works through
+`OPTIONAL`, `UNION`, subqueries and `EXISTS`, and for a variable in the place of a predicate, which
+reads every triple of the node. A pattern without such a connection, such as `?limit ex:maximum ?max`
+beside `$this ex:total ?total`, can matter to every focus node, so a change of a triple that matches it
+(by its predicate and its constants) concerns all focus nodes of the shapes that lead to the query. A
+variable inside a triple term is no connection either: `?r rdf:reifies <<( $this ex:p ?o )>>` concerns
+all of them when a reifier changes. Connect patterns where you can. Nothing is assumed about the results
+of a query: an affected focus node is validated again as a whole.
 
 `at(target)` computes the triples added and removed between the two versions (the net change of
 every commit on the way, in the data graph) and finds the **candidates**: the (shape, focus node)
@@ -294,7 +458,9 @@ change can reach an unbounded number of focus nodes:
   budgets](semantics.md#work-budgets)). The candidates that it finds are validated however many they
   are, since a full validation validates them as well;
 - under the `"conservative"` policy (the default), a commit on the way removes a triple whose
-  predicate the shapes read (any triple if a shape is closed) from a graph of the data graph.
+  predicate the shapes read from a graph of the data graph. That is any triple if a shape is closed, or
+  if a query has a variable in the place of a predicate, a negated property set, or a path that may
+  have length zero.
   `"dynamic"` maintains insertions and removals alike.
 
 ```python
@@ -318,7 +484,7 @@ assert c.with_policy("dynamic").at(v2.snapshot).mode == "incremental"
 | `validated_focus_nodes` | (shape, focus node) pairs validated: the candidates that are focus nodes in the target, or every pair for a build |
 | `inserted_results`, `removed_results` | results the version has and the previous one had not, and the reverse, as multisets: a result that stays counts in neither, whether the version was updated or rebuilt (every result for a build) |
 | `search_steps` | (node, state) pairs the dependency searches visited |
-| `work` | work units: adjacency entries (or facts of the reasoner) the validation and the searches examined, plus search steps |
+| `work` | work units: adjacency entries (or facts of the reasoner) the validation and the searches examined, plus search steps; for queries every evaluation and every triple that a pattern matched until the answer was known |
 | `copied_blocks` | tree nodes the update copied or allocated (0 for builds and rebuilds) |
 
 ### New and resolved violations
@@ -374,35 +540,51 @@ written (also with the `x` flag, which ignores its white space).
 
 ## Conformance and verification
 
-The SHACL Core tests of the W3C [data-shapes test suite](https://w3c.github.io/data-shapes/data-shapes-test-suite/)
+The SHACL Core and SHACL-SPARQL tests of the W3C [data-shapes test suite](https://w3c.github.io/data-shapes/data-shapes-test-suite/)
 are vendored under `crates/chronograph-core/tests/data/shacl` with their license
-(`LICENSE.md`; `scripts/vendor_w3c_shacl.py` fetches them) and **all 98 pass, none excluded**:
-`core/complex` 2, `core/misc` 5, `core/node` 32, `core/path` 13, `core/property` 38,
-`core/targets` 7 and `core/validation-reports` 1. The numbers are pinned and were counted
-independently with rdflib. Each report graph is compared with the expected one by isomorphism
-after the filtering the suite prescribes, messages included; every test is also validated
-incrementally, from an empty version of the data to the full data and back, and must give the
-same results. These are an unmodified subset of the W3C suite, run for software development: they
-are not a claim of conformance.
+(`LICENSE.md`; `scripts/vendor_w3c_shacl.py` fetches them). **All 98 of SHACL Core pass, none
+excluded**: `core/complex` 2, `core/misc` 5, `core/node` 32, `core/path` 13, `core/property` 38,
+`core/targets` 7 and `core/validation-reports` 1. **Of the 23 of SHACL-SPARQL 22 pass**
+(`sparql/component` 4, among them a proposed one that no manifest lists, `sparql/node` 4,
+`sparql/pre-binding` 14 and `sparql/property` 1). The other one, `pre-binding/shapesGraph-001`, needs the
+optional variable `$shapesGraph`; it must end in an error, as the Recommendation asks of an
+implementation without it, and does. The numbers are pinned and were counted independently with
+rdflib. Each report graph is compared with the expected one by isomorphism after the filtering the
+suite prescribes, messages included; every test is also validated incrementally, from an empty version
+of the data to the full data and back, and must give the same results. These are an unmodified subset
+of the W3C suite, run for software development: they are not a claim of conformance.
 
 [pyshacl](https://github.com/RDFLib/pySHACL) 0.40.2, a pinned test dependency
 (`requirements-test.txt`), is an independent oracle: on 60 random data graphs validated against a
 shapes graph that uses every Core component, the 2,553 results agree as multisets of (focus node,
-path, value, source shape, component, severity), and so does `conforms`. The syntax rules have a
-file of shapes graphs of their own, 9 well-formed and 105 not, at least one per rule
-(`tests/data/shapes_graphs.trig`): the compiler, the W3C's shapes graph for shapes graphs and
-pyshacl must agree on each, except on the listed rules that the other two do not check. The
-comparisons with pyshacl are skipped without it; `scripts/verify.py` installs it. Randomized version histories — 24 histories of
+path, value, source shape, component, severity), and so does `conforms`. On 40 further graphs and a
+shapes graph with 8 constraints and 3 components that are queries, the 926 results agree as sets
+(pyshacl reports equal solutions once, and leaves out the value where an `ASK` query rejects a value of
+a property shape). The syntax rules have a file of shapes graphs of their own, 13 well-formed and 169
+not, at least one per rule (`tests/data/shapes_graphs.trig`): the compiler, the W3C's shapes graph for
+shapes graphs and pyshacl must agree on each, except on the listed rules that the other two do not
+check. The comparisons with pyshacl are skipped without it; `scripts/verify.py` installs it.
+
+The Recommendation defines variables with values by inserting a table of the values into every group of
+the query. Queries here run with one plan for all focus nodes instead, so 800 random queries, half of
+them with triple terms, are evaluated both ways for 10 to 14 nodes each. For recursive shapes there is
+no oracle to ask (pyshacl stops after a few rounds of a shape, whatever the nodes, and takes the rest
+for valid): 150 random sets of shapes are compared with a model of the definition, which starts with all
+nodes and strikes out what fails until nothing does.
+
+Randomized version histories are checked against a fresh validation of every version: 24 histories of
 30 branching versions in Rust, each version validated from its parent under both policies and
-from the root of its history, and 72 versions in Python — are checked against a fresh validation
-of every version, and fourteen [mutation controls](verification.md#mutation-controls) cover the
-dependency search (inverse steps, nested shapes), target and class-hierarchy changes, the
-conservative policy, sibling versions, the counters of a rebuild, unused shapes, qualified value
-shapes, entailments that go or are no RDF, and the regular-expression engine. Selections of graphs are checked against snapshots that
-hold the same triples in their default graph, version by version under both policies. Validators of
-entailments are checked at every version of random histories of data and axioms, under both profiles and
-policies, against the snapshot that has the entailments written down, and in Python against pyshacl on
-the closure that owlrl computes (`inference="rdfs"` and `"owlrl"`).
+from the root of its history; 600 random queries and 210 sets of recursive shapes over 5 to 8 versions
+each; and 294 versions in Python, 72 of them with queries and 150 with recursive shapes.
+[Mutation controls](verification.md#mutation-controls) cover the dependency search (inverse steps,
+nested shapes, queries), recursive shapes, parameters of components, target and class-hierarchy
+changes, the conservative policy, sibling versions, the counters of a rebuild, unused shapes, qualified
+value shapes, entailments that go or are no RDF, and the regular-expression engine. Selections of
+graphs are checked against snapshots that hold the same triples in their default graph, version by
+version under both policies. Validators of entailments are checked at every version of random histories
+of data and axioms, under both profiles and policies, against the snapshot that has the entailments
+written down (with a query among the shapes), and in Python against pyshacl on the closure that owlrl
+computes (`inference="rdfs"` and `"owlrl"`).
 The regular-expression engine is also checked against a backtracking reference matcher on random
 patterns and texts.
 
@@ -413,10 +595,23 @@ patterns and texts.
   the validation of the candidates: tiny for a change that few focus nodes depend on, and as
   large as the number of focus nodes that read the changed triples — a node that thousands of
   others refer to, or a class whose hierarchy changes.
-- Recursive shapes are rejected, and so are shapes nested more than 256 levels deep and paths
+- A query costs an evaluation for every focus node, or for every value node if it is an `ASK` query. In
+  the [measurements](performance.md#shacl-validation-05) that is up to about twice the time of a
+  constraint of SHACL Core that says the same, fresh and in an update. A change that matches a pattern
+  without a [connection](#incremental-validation) to the focus nodes costs as much as a fresh validation.
+- A pattern of a query that is found by its predicate alone, such as `?limits ex:latest ?max`, needs the
+  [index of the snapshot](sparql.md#queries), which is a pass over its triples. So
+  an update that runs the query costs that pass, however small the change is. Start from a term
+  (`ex:limits ex:latest ?max`) or from a connected variable where you can. `work` counts neither this pass
+  nor the one that writes the entailments of a [reasoner](#validating-what-an-ontology-entails) down for
+  queries.
+- Recursive shapes cost an evaluation for every shape and node that the focus node leads to, and
+  another one when an assumption about it turns out wrong. They use a queue, not the stack, so ways may
+  be long.
+- Shapes nested more than 256 levels deep are rejected (a cycle counts as one level), and so are paths
   nested more than 64 levels deep or of more than 10,000 steps (nodes that a path uses twice count
-  twice); SHACL-SPARQL is not implemented, and `sh:datatype` checks the lexical forms of the XSD
-  datatypes the RDF module knows (see above).
+  twice). `sh:datatype` checks the lexical forms of the XSD datatypes the RDF module knows (see
+  above).
 - On 131,364 triples (20,000 people and 50 organizations against four shapes with classes,
   patterns, ranges, a sequence and an inverse path), a fresh validation took 176 ms; inserting or
   deleting one random triple took 0.03–0.05 ms and a batch of 100 about 1.7 ms, while removing
@@ -432,7 +627,7 @@ The [WebAssembly protocol](wasm.md) has an index kind and three operations:
 |---|---|---|
 | `index` with `kind: "shacl"` | `snapshot` and `graph`, or `reasoner` (an index, whose entailments are validated); `shapes` (a snapshot) or `shapes_data` with `shapes_format` ("turtle") and `shapes_base`; `shapes_graph`, `policy` ("conservative") | `{index, kind, version, mode, policy, conforms, results, focus_nodes, graph, profile, stats}` (`results` is the number of results, `profile` that of the reasoner or `null`) |
 | `index_at` | `index`, and `snapshot` or, for a validator of entailments, `reasoner` | the summary of the moved index |
-| `index_read` | `index`, `node` (optional) | `{conforms, results: [{focus_node, path, value, source_shape, constraint_component, severity, messages}]}`, sorted; the results of the focus node `node` only if given |
+| `index_read` | `index`, `node` (optional) | `{conforms, results: [{focus_node, path, value, source_shape, constraint_component, severity, messages, source_constraint}]}`, sorted; the results of the focus node `node` only if given |
 | `shacl_changes` | `index`, `other`: two versions of one validation | `{version, added: [results], removed: [results]}` |
 | `shacl_validate` | `data` (a snapshot) and `graph`, or `reasoner`; `shapes` or `shapes_data`, `shapes_format`, `shapes_base`, `shapes_graph` | `{conforms, results}`: a one-shot validation |
 | `shacl_report` | `index` | the report graph as a new snapshot (serialize it with `rdf_serialize`) |

@@ -69,8 +69,10 @@ GRAPH = "crates/chronograph-core/src/graph.rs"
 BULK = "crates/chronograph-core/src/bulk.rs"
 ADJACENCY = "crates/chronograph-core/src/adjacency.rs"
 SYMBOLS = "crates/chronograph-core/src/symbols.rs"
+ORDER = "crates/chronograph-core/src/order.rs"
 DIFF = "crates/chronograph-core/src/diff.rs"
 REAL = "crates/chronograph-core/src/algorithms/real.rs"
+OPERATORS = "crates/chronograph-core/src/algorithms/operators.rs"
 TEMPORAL = "crates/chronograph-core/src/algorithms/temporal.rs"
 REPO = "crates/chronograph-core/src/repo.rs"
 GC = "crates/chronograph-core/src/repo/gc.rs"
@@ -125,10 +127,12 @@ SPARQL_STORE = "crates/chronograph-core/src/sparql/store.rs"
 SPARQL_CHANGE = "crates/chronograph-core/src/sparql/change.rs"
 SPARQL_PLACES = "crates/chronograph-core/src/sparql/places.rs"
 SHACL_DATA = "crates/chronograph-core/src/shacl/data.rs"
+SPARQL_PREBOUND = "crates/chronograph-core/src/sparql/prebound.rs"
 REGEX_VM = "crates/chronograph-core/src/regex/vm.rs"
 REGEX_PARSE = "crates/chronograph-core/src/regex/parse.rs"
 ONTOLOGY_RULES = "crates/chronograph-core/src/ontology/rules.rs"
 ONTOLOGY_REASONER = "crates/chronograph-core/src/ontology/reasoner.rs"
+ONTOLOGY_DATATYPES = "crates/chronograph-core/src/ontology/datatypes.rs"
 ONTOLOGY_ALIGN = "crates/chronograph-core/src/ontology/align.rs"
 ONTOLOGY_REPAIR = "crates/chronograph-core/src/ontology/repair.rs"
 ONTOLOGY_INTEGRATE = "crates/chronograph-core/src/ontology/integrate.rs"
@@ -271,7 +275,10 @@ MUTATIONS = [
     Mutation(
         "removal inside a strong component trusted without a bypass",
         STRONG,
-        "                Reach::Disconnected => {\n                    recompute.insert(root);\n                }",
+        "                Reach::Disconnected => {\n"
+        "                    hit.insert(root);\n"
+        "                    recompute.push(root);\n"
+        "                }",
         "                Reach::Disconnected => self.stats.verified_removals += 1,",
         "strong_components_split_when_a_cycle_is_cut",
     ),
@@ -366,6 +373,23 @@ MUTATIONS = [
         "                if !g.directed && u != v {\n                    out.set(",
         "                if false && !g.directed && u != v {\n                    out.set(",
         "undirected_costs_apply_in_both_directions",
+    ),
+    Mutation(
+        "one fractional cost makes Dijkstra compare rounded sums of large whole numbers",
+        REAL,
+        "        out.large_integers = largest * g.n() as f64 > WHOLE_FLOATS as f64;\n",
+        "        out.large_integers = largest * g.n() as f64 > WHOLE_FLOATS as f64\n"
+        "            && out.float.iter().all(|c| c.trunc() == *c);\n",
+        "dijkstra_adds_large_integers_exactly_beside_fractions",
+        target="real_weights",
+    ),
+    Mutation(
+        "the size check of a graph product ignores what self-loops add",
+        OPERATORS,
+        "    let (la, lb) = (a.edges as u128 - ea, b.edges as u128 - eb);\n",
+        "    let (la, lb) = (0, 0);\n",
+        "algorithms::operators::tests::sizes_are_known_in_advance",
+        target="lib",
     ),
     Mutation(
         "contacts of one instant are scanned once (no same-instant chains)",
@@ -868,6 +892,38 @@ MUTATIONS = [
         "only_sources_and_sinks_move_without_a_search",
     ),
     Mutation(
+        "a certificate repair reads the whole list of a hub",
+        STRONG,
+        "        for a in adj.iter().take(reads.min(half)) {",
+        "        for a in adj.iter().take(half) {",
+        "repairs_at_many_hubs_leave_the_budget_alone",
+        target="strong_components",
+    ),
+    Mutation(
+        "strong components are searched from the nodes in the order of their handles",
+        STRONG,
+        "            snapshot.nodes_by_id(),\n",
+        "            state.nodes.iter().map(|(h, _)| h as Handle),\n",
+        "tests::indexes_do_the_same_work_whatever_discarded_branches_interned",
+        target="lib",
+    ),
+    Mutation(
+        "indexes process changes in the order of their handles",
+        ORDER,
+        "            Some(ranks) => ranks[a as usize].cmp(&ranks[b as usize]),",
+        "            Some(_) => a.cmp(&b),",
+        "tests::indexes_do_the_same_work_whatever_discarded_branches_interned",
+        target="lib",
+    ),
+    Mutation(
+        "a work budget grows with the handles that discarded branches took",
+        CORES,
+        "            budget: budget(state.node_count() + 2 * state.edge_count, 4096),",
+        "            budget: budget(state.bound + 2 * state.edge_count, 4096),",
+        "tests::indexes_do_the_same_work_whatever_discarded_branches_interned",
+        target="lib",
+    ),
+    Mutation(
         "a zero flow continued as an incremental update once the sink is reachable",
         FLOW,
         "                Reuse::Sink if zero => {",
@@ -1073,10 +1129,18 @@ MUTATIONS = [
     Mutation(
         "the conservative Datalog policy takes a label for deleted that the other label attribute still provides",
         DATALOG_EDB,
-        "                .find(|l| !after.contains(l))",
-        "                .find(|_| after.len() < usize::MAX)",
+        "before.into_iter().find(|l| !after.contains(l))?;",
+        "before.into_iter().find(|_| after.len() < usize::MAX)?;",
         "conservative_rebuilds_follow_the_facts_that_commits_delete",
         target="datalog",
+    ),
+    Mutation(
+        "a Datalog build numbers the values of an undirected edge at its smaller handle",
+        DATALOG_EDB,
+        "                if s.is_directed() || names.get(h) <= names.get(a.node) {",
+        "                if s.is_directed() || h <= a.node {",
+        "tests::declarative_indexes_do_the_same_work_whatever_discarded_branches_interned",
+        target="lib",
     ),
     Mutation(
         "Datalog results cached by version depth (shared sibling state)",
@@ -1362,8 +1426,8 @@ MUTATIONS = [
     Mutation(
         "the conservative standing-query policy maintains removals without reporting a rebuild",
         STANDING_API,
-        "first_removal(&path, &target.names(), &query.reads)",
-        "first_removal(&path, &target.names(), &query.reads).filter(|_| false)",
+        "first_removal(&path, target, &query.reads)",
+        "first_removal(&path, target, &query.reads).filter(|_| false)",
         "standing_conservative_policy_rebuilds_after_a_removal",
     ),
     Mutation(
@@ -1452,7 +1516,7 @@ MUTATIONS = [
     Mutation(
         "SHACL shapes that no target leads to are not checked",
         SHACL_SHAPES,
-        "    Compiler::run(g, &kinds, &in_order(g, &shapes)?, true)?;\n",
+        "    Compiler::run(g, &kinds, &components, &in_order(g, &shapes)?, true)?;\n",
         "",
         "unused_definitions_are_checked_but_change_no_validation",
         target="shacl",
@@ -1464,6 +1528,70 @@ MUTATIONS = [
         "= (store.result_count, self.inner.store.result_count);",
         "counters_report_only_the_results_that_changed",
         target="shacl",
+    ),
+    Mutation(
+        "the values of a component's parameters are not checked against their declarations",
+        SHACL_SHAPES,
+        "    check_parameters(g, &kinds, &components, &shapes)?;\n",
+        "",
+        "shapes_graphs_follow_the_syntax_rules_of_the_recommendation",
+        target="shacl",
+    ),
+    Mutation(
+        "a cycle of shapes through sh:xone counts as one without negation",
+        SHACL_SHAPES,
+        "add(members, p, p == XONE);",
+        "add(members, p, false);",
+        "ill_formed_shapes_graphs_are_rejected",
+        target="shacl",
+    ),
+    Mutation(
+        "a recursive shape keeps what an assumption that turned out wrong has decided",
+        SHACL_EVAL,
+        "            if self.pairs[reader].1 {\n                self.queue.insert(reader);\n            }\n",
+        "            let _ = reader;\n",
+        "recursive_shapes_have_their_greatest_solution",
+        target="shacl",
+    ),
+    Mutation(
+        "a pattern of a query that nothing connects to the focus node is not read",
+        SPARQL_PREBOUND,
+        "        for t in open {\n            self.unconnected(t);\n        }\n",
+        "        let _ = open;\n",
+        "updates_validate_what_a_query_connects_to_a_change",
+        target="shacl",
+    ),
+    Mutation(
+        "a query's path of length zero does not read whether the node is in the graph",
+        SPARQL_PREBOUND,
+        "                End::At(q, true) => self.reads.around(*q),\n",
+        "",
+        "updates_validate_what_a_query_connects_to_a_change",
+        target="shacl",
+    ),
+    Mutation(
+        "OPTIONAL in a query relies on variables that only later patterns bind",
+        SPARQL_PREBOUND,
+        "                    let left = restrict(&places, &vars);\n",
+        "                    let left = places.clone();\n",
+        "updates_find_the_dependencies_that_do_not_follow_a_path",
+        target="shacl",
+    ),
+    Mutation(
+        "LIMIT and SAMPLE in a query take solutions in the order in which the engine finds them",
+        SPARQL_PREBOUND,
+        "                settle_order(q);\n",
+        "                let _ = q;\n",
+        "updates_find_the_dependencies_that_do_not_follow_a_path",
+        target="shacl",
+    ),
+    Mutation(
+        "a path of length zero does not lead from a given term that the graph does not have to itself",
+        SPARQL_PREBOUND,
+        "                    return self.run_inserted(q, values);\n",
+        "",
+        "sparql::prebound::tests::one_plan_for_all_nodes_gives_what_values_insertion_gives",
+        target="lib",
     ),
     Mutation(
         "a SPARQL text may nest deeper than the stack is sure to hold",
@@ -1663,7 +1791,24 @@ MUTATIONS = [
         ONTOLOGY_REASONER,
         '!s.starts_with(\'"\') && !s.starts_with("<<(") && is_iri(p)',
         '!s.starts_with("<<(") && is_iri(p)',
-        "ontology::tests::datatype_rules_and_axiomatic_triples_are_excluded",
+        "ontology::tests::what_is_left_out_of_the_datatype_rules_makes_no_difference",
+        target="lib",
+    ),
+    Mutation(
+        "the types of literals are not derived where a triple about rdf:type reads them",
+        ONTOLOGY_RULES,
+        '            "typed(D) :- datatype(D), t(rdf:type, P, _), P != owl:sameAs.",\n'
+        '            "typed(D) :- datatype(D), t(_, P, rdf:type), P != owl:sameAs.",\n',
+        "",
+        "ontology::tests::triples_about_rdf_type_read_the_types_of_literals",
+        target="lib",
+    ),
+    Mutation(
+        "the zeros of a floating-point type are one value, as for SPARQL",
+        ONTOLOGY_DATATYPES,
+        "value.canonical()).into())",
+        'value.canonical().replace("-0.0E0", "0.0E0")).into())',
+        "ontology::datatypes::tests::values_are_identical_not_equal",
         target="lib",
     ),
     Mutation(
@@ -1856,6 +2001,12 @@ MUTATIONS = [
 
 CAMPAIGN_MUTANT = 1  # skipped decrease propagation
 
+# Time limits, in seconds. A mutant may loop forever by nature, and a part of the controls must get past several of them
+# within its job. In CI a mutant takes half a minute, nearly all of it to compile, and none took longer than 63 s; the
+# slowest baseline took 96 s.
+MUTANT_LIMIT = 5 * 60
+LIMIT = 10 * 60
+
 
 def copy_sources(dest: Path) -> None:
     for name in ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml"):
@@ -1868,6 +2019,14 @@ def copy_sources(dest: Path) -> None:
 
 def failed(output: str, test: str) -> bool:
     return f"test {test} ... FAILED" in output
+
+
+def verdict(step: verify.StepResult, output: str, test: str) -> tuple[bool, str]:
+    """Whether the run of a mutant shows that its test catches it: the test must fail. A run that was ended at its time
+    limit shows nothing, whatever it printed until then."""
+    if step.status == "ERROR":
+        return False, f"ended after {step.seconds}s without a result log={step.log}"
+    return step.status == "FAIL" and failed(output, test), f"exit={step.exit_code} log={step.log}"
 
 
 def selected(shard: str = "1/1", match: str = "") -> list[int]:
@@ -1884,6 +2043,7 @@ def selected(shard: str = "1/1", match: str = "") -> list[int]:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    verify.end_by_exception()
     parser = argparse.ArgumentParser(description="Deliberate defects that one named test each must catch.")
     parser.add_argument("--shard", default="1/1", metavar="K/N", help="only part K of N (default: %(default)s)")
     parser.add_argument("--match", default="", metavar="TEXT", help="only names, files and tests that contain TEXT")
@@ -1895,7 +2055,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not chosen:
         parser.error("no mutation is selected")
     env, note = verify.toolchain_environment()
-    runner = verify.Runner("mutation-controls", env, note)
+    runner = verify.Runner("mutation-controls", env, note, limit=LIMIT)
     tmp = Path(tempfile.mkdtemp(prefix="chronograph mutants "))
     try:
         return run_mutants(runner, env, tmp, chosen)
@@ -1935,10 +2095,10 @@ def run_mutants(runner: verify.Runner, env: dict[str, str], tmp: Path, chosen: S
                 cwd=tmp,
                 env=env,
                 mandatory=False,
+                timeout=MUTANT_LIMIT,
             )
             log = (ROOT / step.log).read_text(encoding="utf-8") if step.log else ""
-            caught = step.status == "FAIL" and failed(log, m.test)
-            runner.check(f"caught by {m.test}", lambda c=caught, s=step: (c, f"exit={s.exit_code} log={s.log}"))
+            caught = runner.check(f"caught by {m.test}", lambda s=step, out=log, test=m.test: verdict(s, out, test))
             results.append({"mutation": m.name, "file": m.file, "test": m.test, "caught": caught, "log": step.log})
             if i == CAMPAIGN_MUTANT:
                 camp = runner.run(
@@ -1965,8 +2125,9 @@ def run_mutants(runner: verify.Runner, env: dict[str, str], tmp: Path, chosen: S
                 reg_log = (ROOT / reg.log).read_text(encoding="utf-8") if reg.log else ""
                 runner.check(
                     "both promoted reductions fail on the mutant",
-                    lambda log=reg_log: (
-                        failed(log, "regression_reduction_propagation_directed")
+                    lambda log=reg_log, status=reg.status: (
+                        status == "FAIL"
+                        and failed(log, "regression_reduction_propagation_directed")
                         and failed(log, "regression_reduction_propagation_undirected"),
                         "see log",
                     ),

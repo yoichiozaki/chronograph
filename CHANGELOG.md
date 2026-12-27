@@ -73,7 +73,10 @@ Versioned knowledge graphs, live queries and exact optimization
   `datalog` operations.
 - **Ontology toolkit** ([ontologies](docs/ontology.md); [decision 68](docs/decisions.md)):
   `chronograph.ontology` reasons over RDF snapshots with RDFS and the OWL 2 RL/RDF rules
-  (tables 4–7 and 9; the datatype rules are excluded), shipped as built-in Datalog programs.
+  (tables 4–9), shipped as built-in Datalog programs. Literals stand for their data values: `1`,
+  `"01"^^xsd:int` and `1.0` are the same, cardinalities may have any lexical form, and literals that
+  their datatype or a range excludes are inconsistencies
+  ([decision 99](docs/decisions.md)).
   `reasoner(snapshot, profile, *, graph=…, policy=…)` returns a `Reasoner` over the default graph,
   a named graph or a union of graphs, with the entailed triples,
   `is_subclass`, `subsumptions`, `equivalent_classes`, `unsatisfiable_classes` (a fresh
@@ -89,32 +92,37 @@ Versioned knowledge graphs, live queries and exact optimization
   two ontologies on a branch, with each correspondence's confidence, matcher and provenance as
   edge attributes (RDF 1.2 annotations on export), a taxonomy view and a report. Rust:
   `chronograph_core::ontology`; WebAssembly: the `reasoner` index kind and the `ontology_*`
-  operations. owlrl 7.6.2, pinned in `requirements-test.txt`, is the Python tests' oracle; twelve
+  operations. owlrl 7.6.2, pinned in `requirements-test.txt`, is the Python tests' oracle;
   mutation controls; the `ontology_bench` example measures reasoning updates,
   alignment quality and repairs.
 - **SHACL validation kept current across versions** ([SHACL](docs/shacl.md);
-  [decision 69](docs/decisions.md)): `chronograph.shacl` validates the RDF a snapshot holds
-  against a SHACL Core shapes graph (W3C Recommendation, 2017): every target kind (subclasses
-  and implicit class targets included), node and property shapes with every path form, every
-  Core constraint component, severities, messages and `sh:deactivated`.
+  [decisions 69 and 99](docs/decisions.md)): `chronograph.shacl` validates the RDF a snapshot holds
+  against a SHACL shapes graph (W3C Recommendation, 2017). Of SHACL Core that is every target kind
+  (subclasses and implicit class targets included), node and property shapes with every path form,
+  every constraint component, severities, messages and `sh:deactivated`. Of SHACL-SPARQL it is
+  constraints that are queries (`sh:sparql`) and constraint components of one's own with `SELECT` and
+  `ASK` validators, on the library's SPARQL engine, with values in the messages. Shapes may refer to
+  themselves where no negation is on the way back.
   `shacl.validator(data, shapes, *, policy="conservative", graph=None)` returns a `Validator`
   (`conforms`, `results`, `results_for`, `report()`, `at`, `with_policy`, `mode`, `stats`).
   `graph` selects the data graph, and that of `shacl.Shapes` the shapes graph: the default graph, a
   named graph or a union, so ontology, shapes and data can share one versioned dataset.
   `at(target)` equals a fresh validation and validates again only the (shape, focus node) pairs
   whose targets or reads the commits' changes touch, found by a backward search along the
-  shapes' paths; class-hierarchy changes that matter and searches over their work budget rebuild
-  with a reason, and results live in a persistent tree shared between versions. `sh:pattern`
+  shapes' paths and the patterns of their queries; class-hierarchy changes that matter and searches
+  over their work budget rebuild with a reason, and results live in a persistent tree shared between
+  versions. `sh:pattern`
   uses the new std-only `chronograph_core::regex`: XML Schema / XPath regular expressions (flags
   `s`, `m`, `i`, `x`, `q`, Unicode 18.0 categories and blocks, `fn:replace`) matched in linear
   time. Rust: `chronograph_core::shacl` (`Shapes`, `Validator`, `ValidationResult`,
   `ValidationReport`, `ShaclStats`, `Path`, `validate`) and `chronograph_core::regex` (`Regex`,
   `Match`); WebAssembly: the `shacl` index kind and the `shacl_validate` and `shacl_report`
-  operations. The 98 SHACL Core tests of the W3C test suite are vendored with their license and
-  all pass; pyshacl, pinned in `requirements-test.txt`, is the Python tests' oracle; the
+  operations. The SHACL tests of the W3C test suite are vendored with their license: all 98 of SHACL
+  Core pass, and 22 of the 23 of SHACL-SPARQL (the other one needs the optional `$shapesGraph`).
+  pyshacl, pinned in `requirements-test.txt`, is the Python tests' oracle; the
   `shacl_updates` example measures fresh against incremental validation on 131,364 triples. The
-  Unicode tables come with the Unicode License v3 notice in THIRD-PARTY-NOTICES.txt. Eleven
-  mutation controls.
+  Unicode tables come with the Unicode License v3 notice in THIRD-PARTY-NOTICES.txt.
+  Mutation controls.
 - **Statements that change a workspace, and the full read pipeline of the query language**
   ([query language](docs/query.md#changing-a-workspace); [decision 66](docs/decisions.md)).
   `cg.execute(graph, text, params=None)` runs `CREATE`, `MERGE` (with `ON CREATE SET` and
@@ -142,10 +150,11 @@ Versioned knowledge graphs, live queries and exact optimization
   comprehensions, slices, the quantifiers `all` / `any` / `none` / `single`, label tests
   `n:Label`, pattern predicates and `EXISTS { MATCH ... }` subqueries. `query` stays read-only:
   the writing clauses are a `QuerySyntaxError` that points to `execute`.
-- Conformance evidence: a vendored subset of the openCypher TCK (Apache-2.0, run by
-  `cargo test -p chronograph-core --test tck`) passes 535 of its 637 scenarios and lists the 102
-  others with reasons; a scenario that expects an error passes only with that error, in the phase
-  the TCK names. A reference interpreter on map models checks random statements.
+- Conformance evidence: a vendored subset of the openCypher TCK (Apache-2.0,
+  `crates/chronograph-core/tests/data/tck`, run by `cargo test -p chronograph-core --test tck`) passes
+  535 of its 637 scenarios and lists the 102 others with reasons; a scenario that expects an error
+  passes only with that error, in the phase the TCK names. A reference interpreter on map models checks
+  random statements.
 - **Standing queries** ([standing queries](docs/standing-queries.md);
   [decision 71](docs/decisions.md)): `cg.standing_query(snapshot, text, params=None, *,
   policy="conservative")` evaluates a query once and returns a `StandingQuery` (`result`,
@@ -166,7 +175,7 @@ Versioned knowledge graphs, live queries and exact optimization
   indexes. Rust: `chronograph_core::query::standing` (`StandingQuery`, `StandingOptions`,
   `StandingStats`, `QueryChanges`, `standing_query`, re-exported at the crate root); WebAssembly:
   the `index` kind `standing_query` and the `standing_changes` and `standing_timeline`
-  operations. 19 mutation controls for the delta rules and change feeds.
+  operations. Mutation controls for the delta rules and change feeds.
 - **Ontology Studio** ([docs](docs/ontology-studio.md); [decision 72](docs/decisions.md); #267):
   a second showcase application, next to the Resilience Lab, that integrates two ontologies end
   to end in the browser on the WebAssembly build
@@ -197,7 +206,7 @@ Versioned knowledge graphs, live queries and exact optimization
   each contained version newer than it once. `rebase` and `amend` keep the records of merge
   commits. The Ontology Studio's undo is now plain `revert` and offers exactly the commits it
   accepts. A property test on random histories with merges checks `revert` against
-  `apply_diff(diff(commit, parent))`; two mutation controls; `chronograph-bench revert` measures the
+  `apply_diff(diff(commit, parent))`; mutation controls; `chronograph-bench revert` measures the
   cost ([performance](docs/performance.md#revert-of-merged-commits-05)).
 - **The Resilience Lab plays its simulation along a time axis**
   ([docs](docs/resilience-lab.md#watching-it); [decision 74](docs/decisions.md);
@@ -272,7 +281,6 @@ Versioned knowledge graphs, live queries and exact optimization
   triples that follow from `owl:equivalentClass`, `rdfs:domain`, `owl:inverseOf` and the other
   constructs of its profile. The results equal a validation of the materialized snapshot, which is not
   made, and `at` revalidates the focus nodes that the changed entailments concern (#452).
-  524 vendored W3C tests of SPARQL 1.1 pass now, those of the CSV format included.
 - **Batches of parallel edges** ([semantics](docs/semantics.md#multigraphs)):
   `Graph.add_parallel_edges(edges)` (Rust `Graph::add_parallel_edges`) adds `(u, v, key, weight,
   attrs)` items to a multigraph atomically and returns their keys in input order, with the
@@ -310,7 +318,8 @@ Versioned knowledge graphs, live queries and exact optimization
   which get new commit IDs, so that a collection can delete the older ones. Rust: `Repository::gc`
   with `GcOptions` and `GcReport`, and `Repository::compact_ref`.
 - **Verification in 0.5**: 64 new mutation controls (116 in all), each caught by a named test, and
-  a check in the quick profile that every one of them still applies to the sources;
+  a check in the quick profile that every one of them still applies to the sources; a time limit for every
+  step, which ends all its processes and keeps its output;
   the W3C RDF, RDFC-1.0, SHACL and SPARQL test suites and an openCypher TCK subset vendored with
   their notices; rdflib, owlrl, pyshacl and SciPy (HiGHS) as pinned test-only oracles.
 - WebAssembly: `content`, `query` and `execute` take `"typed": true`, with which integral floats come
@@ -412,7 +421,7 @@ Versioned knowledge graphs, live queries and exact optimization
   portfolio, the lab solves the exact multicommodity flow next to the single-commodity flow. The
   page's new Families tab compares the two, shows which family falls short, and lists the lanes
   that the certificates price.
-- Six mutation controls for the solver and the arithmetic.
+- Mutation controls for the solver and the arithmetic.
 
 ### Changed
 
@@ -513,8 +522,11 @@ Versioned knowledge graphs, live queries and exact optimization
   `all_topological_sorts` with a `limit`, `power` with a small `k`, and `complete_multipartite_graph`
   and `turan_graph` with few edges.
 - **Sizes**: graph products, `line_graph` and `complement` raise `LimitExceededError` for a result that
-  a version or the memory cannot hold, instead of filling the memory. The generators admit
-  `2**32 - 2` nodes, as many as a version holds, and no longer one more.
+  a version or the memory cannot hold, instead of filling the memory, and `transitive_closure` and
+  `bipartite_projected_graph` raise it when their result outgrows the memory, instead of ending the
+  process. The generators admit `2**32 - 2` nodes, as many as a version holds, and no longer one
+  more. `balanced_tree`, `binomial_tree` and `hypercube_graph` raise the same error for more, not
+  `InvalidValueError`, and the last two are no longer limited to `2**20` nodes (#534).
 - **Layouts** return finite coordinates up to the largest finite `scale` and raise `InvalidValueError`
   for a `scale`, `center`, `rotate` or `aspect_ratio` that is not finite (they returned `NaN`).
 
@@ -585,10 +597,20 @@ Versioned knowledge graphs, live queries and exact optimization
   object, as for the other immutable objects. `x in reasoner` is `False` for anything but a triple
   of node IDs, calling `Reasoner` or `Validator` directly and pickling them are `TypeError`s that
   name the public class, and `ontology.SKOS` is exported (#350).
+- **Python: pickles that nobody can read.** `pickle.dumps` of an index, a `CommitInfo`, a server or a
+  transaction succeeded with the protocols 0 and 1, and only loading the pickle failed. It is a
+  `TypeError` with every protocol now (#504). `copy.copy` and `copy.deepcopy` take a `CommitInfo`,
+  which is immutable and its own copy (#524).
 - **Python: numbers out of range.** Every numeric argument that its native type cannot hold is a
   `LimitExceededError` that names the argument, in the library, the generators, `datalog`, RDF,
   SPARQL, the ontology toolkit and `Repository.transaction` as in `commit`; most were a plain
   `OverflowError`. `True` and `False` are no numbers: `TypeError` (#384).
+- **Python: an instance of a subclass of `int`** is the number it stores. Weights and the values of an
+  A* heuristic were read through methods that a subclass can override. `max_iterations` of `pagerank`
+  and `label_propagation` takes NumPy's integers, as the other parameters do (#502).
+- **Python: exceptions of your own mappings.** What `items()` of a mapping of node labels or weights
+  raises comes through, where the functions of the algorithm library said that the argument is no
+  mapping. A `center` with another number of items than two is a `TypeError`, as documented (#523).
 - **Python: results and alignments.** `Correspondence.triple` turned an unknown relation such as
   `"=="` into an inverted subclass axiom; it is an `InvalidValueError` now, like an unknown kind or
   vocabulary and a confidence that is no finite number. `column()`, `value()` and `score()` of
@@ -634,8 +656,8 @@ Versioned knowledge graphs, live queries and exact optimization
     estimate for large weights was off by a factor of up to 2,048 on a tree of four nodes (#284).
   - `kemeny_constant` stays finite and accurate for walks that seldom leave a node or a group of
     nodes; it became infinite (#285).
-  - Integer costs in edge attributes are exact beyond `2**53`, in negative cycles, shortest paths,
-    spanning forests and the choice of a parallel edge (#287).
+  - Integer costs in edge attributes are exact beyond `2**53`, also beside fractional ones, in
+    negative cycles, shortest paths, spanning forests and the choice of a parallel edge (#287).
   - `laplacian_spectrum`, `algebraic_connectivity`, `fiedler_vector`, `spectral_ordering` and
     `spectral_layout` keep light edges next to heavy ones: every eigenvalue has a small relative
     error, and the zeros are exact. A unit edge between two heavy pairs could give a connectivity
@@ -657,7 +679,8 @@ Versioned knowledge graphs, live queries and exact optimization
 - A search of `k_shortest_paths` reads zero-weight edges once, not once per node of the path
   (#289).
 - `approximate_personalized_pagerank` and `pagerank_nibble` raise `LimitExceededError` for an
-  `alpha` and `epsilon` that need more than `2**32` pushes; they never returned (#454).
+  `alpha` and `epsilon` that need more than `2**32` pushes, and take no more pushes for the smallest
+  `epsilon` than they need; they never returned (#454).
 - Documentation: what the bound of A* assumes, and why an estimate that is only admissible can take
   exponential time (#283).
 - Documentation: the bounds of the algorithms on binary heaps, and `Error::NotInHistory` in the
@@ -683,9 +706,12 @@ Versioned knowledge graphs, live queries and exact optimization
   of a lane no longer drop the focus (#418), and rows of tables that only a click could choose have a
   link or a button. A negative `--budget` and a `--density` that is not a
   positive finite number are usage errors, and `Params` refuses them too; they made reports of plans
-  that nobody could build, or tracebacks (#393). Its tables scroll in frames of their own on a phone,
-  where they widened the page or stuck out of their boxes, and the labels of the time axis no longer
-  run into each other there (#383).
+  that nobody could build, or tracebacks (#393). The *Plan* view calls a portfolio the best one only
+  where the search has proved it; after a search that stopped, or without one (`--exact-limit 0`), it
+  gives a bound (#490). It says for which share of the hazards a sample stands that leaves strata out
+  (`--plan-floor 0`), where it promised all of them (#509). Its tables scroll in frames of their own on a
+  phone, where they widened the page or stuck out of their boxes, and the labels of the time axis no
+  longer run into each other there (#383).
 - **Constellation.** Every version that the page counts as open can be opened. Several changes can fall
   into one microsecond, and a moment stands only for the last of them: of the 102,568 versions of the
   first minute, 2,881 could not be reached. Versions now have numbers, to type or to step through with
@@ -739,8 +765,12 @@ Versioned knowledge graphs, live queries and exact optimization
   later index updates ([semantics](docs/semantics.md#memory-retention); #294, #370).
 - Dynamic `connectivity` and `strong_components` updates search for another way around a removed
   edge from its cheaper end. For an edge between a hub and a leaf they could read the whole list of
-  the hub, and then rebuild, where two entries are enough; whether they did depended on the order
-  in which other branches had interned the two (#295).
+  the hub, and then rebuild, where two entries are enough (#295).
+- What other branches of a lineage did, dropped ones included, no longer changes how an index is
+  updated. All incremental indexes could process changes in another order, do other work or rebuild
+  instead, because their work budgets grew with the IDs that any branch had added and ties went by
+  the order of those additions. Both follow the version now: its nodes and edges, and the order of
+  the IDs, which also decides which of several changes the reason for a rebuild names (#532).
 - `MaxFlow` says when it solved from zero. An update from a flow of 0 that also removed a node or
   an edge or lowered a capacity did the work of a fresh build and reported `incremental`, and so did
   one whose removals cut the whole flow. Both report a rebuild with a reason now. Removals and

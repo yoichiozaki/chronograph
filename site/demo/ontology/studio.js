@@ -44,16 +44,16 @@ ORDER BY source, target`;
 /** Counts the triples of a snapshot that holds RDF: every parallel edge is one triple. */
 export const TRIPLE_COUNT = "MATCH ()-[r]->() RETURN sum(size(keys(r))) AS triples";
 
-/** Counts the annotations of a snapshot that tell where a triple comes from: its provenance, and that
- * it was inferred. An annotation is an attribute of its triple's edge or, where that cannot hold
- * it, a triple of its own, in any graph (a key is the predicate, then a space and the graph if it
- * is a named one). */
-export const ANNOTATION_COUNT = `MATCH ()-[r]->(o) UNWIND keys(r) AS key
-WITH key + ' ' AS key, id(o) AS object, r[key].attrs AS attrs
-RETURN count(attrs.provenance) + count(CASE WHEN key STARTS WITH $provenance THEN 1 END) AS provenance,
-  count(CASE WHEN attrs.inferred = true THEN 1 END)
-    + count(CASE WHEN key STARTS WITH $inferred AND object = $true THEN 1 END) AS inferred`;
-const ANNOTATIONS = { provenance: `${ATTR}provenance `, inferred: `${ATTR}inferred `, true: '"true"^^<http://www.w3.org/2001/XMLSchema#boolean>' };
+/** Count what a snapshot says about its triples: the statements about where one comes from, and the
+ * triples that are marked as inferred, each once per graph. Such a statement is made by a reifier of
+ * the triple in the same graph; the same property of anything else is a triple like any other. The
+ * snapshot keeps some of them as attributes of the triple's edge and the rest as triples, and SPARQL
+ * sees both as the exported text has them. */
+const everyGraph = (pattern) => `{ ${pattern} } UNION { GRAPH ?graph { ${pattern} } }`;
+export const ANNOTATION_COUNTS = {
+  provenance: `SELECT (COUNT(*) AS ?n) { ${everyGraph(`?r <${ATTR}provenance> ?from FILTER EXISTS { ?r <${RDF}reifies> ?triple }`)} }`,
+  marked: `SELECT (COUNT(*) AS ?n) { SELECT DISTINCT ?graph ?triple { ${everyGraph(`?r <${ATTR}inferred> true ; <${RDF}reifies> ?triple`)} } }`,
+};
 
 const clock = () => globalThis.performance.now();
 
@@ -76,38 +76,41 @@ export function numeric(x) {
 
 // ---------------------------------------------------------------- terms
 
+const ESCAPES = new Map([["t", "\t"], ["b", "\b"], ["n", "\n"], ["r", "\r"], ["f", "\f"], ['"', '"'], ["'", "'"], ["\\", "\\"]]);
+
+/** The character whose code is written in `count` hexadecimal digits, or undefined: a text can have
+ * anything after `\u`, and half of a surrogate pair is no character. */
+function character(digits, count) {
+  const code = digits.length === count && /^[0-9A-Fa-f]+$/.test(digits) ? Number.parseInt(digits, 16) : Infinity;
+  return code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff) ? undefined : String.fromCodePoint(code);
+}
+
 /** Decodes a literal node ID (canonical N-Triples: `"text"`, `"text"@lang`, `"text"@lang--dir`,
- * `"text"^^<datatype>`) into `{value, language, direction, datatype}`, or null for IRIs, blank nodes
- * and triple terms. */
+ * `"text"^^<datatype>`) into `{value, language, direction, datatype}`, or null for anything else: IRIs,
+ * blank nodes, triple terms, and texts of a query that only begin like a literal. Never throws. */
 export function parseLiteral(id) {
   if (typeof id !== "string" || !id.startsWith('"')) return null;
   let value = "";
   let i = 1;
-  for (; i < id.length; i++) {
-    const ch = id[i];
-    if (ch === '"') break;
-    if (ch !== "\\") {
-      value += ch;
+  for (; id[i] !== '"'; i++) {
+    if (i >= id.length || id[i] === "\n" || id[i] === "\r") return null;
+    if (id[i] !== "\\") {
+      value += id[i];
       continue;
     }
-    const e = id[++i];
-    if (e === "u" || e === "U") {
-      const n = e === "u" ? 4 : 8;
-      value += String.fromCodePoint(Number.parseInt(id.slice(i + 1, i + 1 + n), 16));
-      i += n;
-    } else {
-      value += { t: "\t", b: "\b", n: "\n", r: "\r", f: "\f", '"': '"', "'": "'", "\\": "\\" }[e] ?? e;
-    }
+    const letter = id[++i];
+    const digits = letter === "u" ? 4 : letter === "U" ? 8 : 0;
+    const char = digits ? character(id.slice(i + 1, i + 1 + digits), digits) : ESCAPES.get(letter);
+    if (char === undefined) return null;
+    value += char;
+    i += digits;
   }
-  if (i >= id.length) return null;
   const rest = id.slice(i + 1);
-  if (rest.startsWith("@")) {
-    const [language, direction = null] = rest.slice(1).split("--");
-    return { value, language, direction, datatype: `${RDF}${direction ? "dirLangString" : "langString"}` };
-  }
-  const plain = { value, language: null, direction: null };
-  if (rest.startsWith("^^<") && rest.endsWith(">")) return { ...plain, datatype: rest.slice(3, -1) };
-  return rest === "" ? { ...plain, datatype: XSD_STRING } : null;
+  if (rest === "") return { value, language: null, direction: null, datatype: XSD_STRING };
+  const [, datatype] = /^\^\^<([^\0- <>"{}|^`\\]+)>$/.exec(rest) ?? [];
+  if (datatype) return { value, language: null, direction: null, datatype };
+  const [, language, direction = null] = /^@([A-Za-z]+(?:-[A-Za-z0-9]+)*)(?:--(ltr|rtl))?$/.exec(rest) ?? [];
+  return language ? { value, language, direction, datatype: `${RDF}${direction ? "dirLangString" : "langString"}` } : null;
 }
 
 /** What tells a literal from others with the same text, as RDF writes it: `@en`, `@ar--rtl`,
@@ -310,6 +313,10 @@ WHERE {
   },
 ];
 
+/** What canonical N-Triples escapes in a literal, and the characters among these that have a letter. */
+const ESCAPED = /[\0-\x1f"\\\x7f\ufffe\uffff]/g;
+const LETTERS = new Map([...ESCAPES].filter(([letter]) => letter !== "'").map(([letter, c]) => [c, `\\${letter}`]));
+
 /** The node ID of an RDF term of the SPARQL 1.1 Query Results JSON Format, so that every view
  * shows SPARQL results like the others (a literal's node ID is its canonical N-Triples form). */
 export function termOfBinding(b) {
@@ -324,7 +331,7 @@ export function termOfBinding(b) {
     };
     return `<<( ${term(subject)} ${term(predicate)} ${term(object)} )>>`;
   }
-  const text = b.value.replace(/[\\"\n\r]/g, (c) => ({ "\\": "\\\\", '"': '\\"', "\n": "\\n", "\r": "\\r" })[c]);
+  const text = b.value.replace(ESCAPED, (c) => LETTERS.get(c) ?? `\\u${c.charCodeAt(0).toString(16).toUpperCase().padStart(4, "0")}`);
   if (b["xml:lang"]) return `"${text}"@${b["xml:lang"]}${b["its:dir"] ? `--${b["its:dir"]}` : ""}`;
   if (b.datatype && b.datatype !== "http://www.w3.org/2001/XMLSchema#string") return `"${text}"^^<${b.datatype}>`;
   return `"${text}"`;
@@ -369,7 +376,8 @@ export const QUERY_BACKENDS = [
     available: () => true,
     examples: cypherExamples,
     run(cg, snapshot, text, params = {}) {
-      return cg.query(snapshot, text, params);
+      // Typed: the float 1.0 is no integer, and both would be the number 1 of JavaScript.
+      return cg.call("query", { snapshot, query: text, params, typed: true });
     },
   },
   {
@@ -411,7 +419,10 @@ export const QUERY_BACKENDS = [
       if (typeof out.boolean === "boolean") return { columns: ["ASK"], rows: [[out.boolean]] };
       if (Array.isArray(out.triples)) return { columns: ["subject", "predicate", "object"], rows: out.triples };
       const vars = out.head?.vars ?? [];
-      return { columns: vars, rows: (out.results?.bindings ?? []).map((row) => vars.map((v) => termOfBinding(row[v]))) };
+      // A solution has no member for a variable that it leaves unbound, but every object inherits a
+      // few, and a query can call its variables `constructor` or `toString`.
+      const value = (solution, name) => (Object.hasOwn(solution, name) ? termOfBinding(solution[name]) : null);
+      return { columns: vars, rows: (out.results?.bindings ?? []).map((solution) => vars.map((name) => value(solution, name))) };
     },
     update(cg, parent, text, message) {
       return cg.call("sparql_update", { parent, update: text, message });
@@ -981,9 +992,9 @@ export class Studio {
   /** The strings among the values of `rows` that are RDF literals. A string of Cypher or Datalog can be
    * any text, also one in quotes: it is a literal if the version has that node. */
   literalsIn(rows, snapshot, rdf = false) {
-    const found = new Set(rows.flat().filter((x) => parseLiteral(x) !== null));
-    if (rdf || !found.size) return found;
-    return new Set(this.cg.query(snapshot, "MATCH (n) WHERE id(n) IN $ids RETURN id(n)", { ids: [...found] }).rows.flat());
+    let quoted = [...new Set(rows.flat().filter((x) => typeof x === "string" && x.startsWith('"')))];
+    if (!rdf && quoted.length) quoted = this.cg.query(snapshot, "MATCH (n) WHERE id(n) IN $ids RETURN id(n)", { ids: quoted }).rows.flat();
+    return new Set(quoted.filter((id) => parseLiteral(id) !== null));
   }
 
   /** Lets go of the answer that `ask` kept. */
@@ -1027,19 +1038,25 @@ export class Studio {
   follow(rec) {
     const w = this.watch;
     let moved = null;
+    let ms;
+    let changes;
     try {
-      const [index, ms] = timed(() => this.cg.call("index_at", { index: w.index.index, snapshot: rec.snapshot }), this.now);
-      moved = index;
-      const changes = this.cg.call("standing_changes", { index: w.index.index, other: moved.index });
-      // A row that is gone may name a node that is gone too.
-      const literals = new Set([...this.literalsIn(changes.added, rec.snapshot), ...this.literalsIn(changes.removed, this.record(w.version).snapshot)]);
-      w.feed.push({ version: rec.version, message: rec.message, mode: moved.mode, stats: moved.stats, ms, ...changes, literals });
+      [moved, ms] = timed(() => this.cg.call("index_at", { index: w.index.index, snapshot: rec.snapshot }), this.now);
+      changes = this.cg.call("standing_changes", { index: w.index.index, other: moved.index });
     } catch (error) {
       if (moved) this.cg.release([], [moved.index]);
       this.stopWatch();
       this.stopped = { ...w, at: rec.version, error };
       return;
     }
+    // The watch has moved, and nothing that is only for the display can end it now: rows whose literals
+    // cannot be told are shown as text.
+    let literals = [];
+    try {
+      // A row that is gone may name a node that is gone too.
+      literals = [...this.literalsIn(changes.added, rec.snapshot), ...this.literalsIn(changes.removed, this.record(w.version).snapshot)];
+    } catch {}
+    w.feed.push({ version: rec.version, message: rec.message, mode: moved.mode, stats: moved.stats, ms, ...changes, literals: new Set(literals) });
     this.cg.release([], [w.index.index]);
     w.index = moved;
     w.version = rec.version;
@@ -1055,7 +1072,7 @@ export class Studio {
 
   /** A version as RDF text, optionally with the reasoner's entailments, marked `attr:inferred`. The
    * counts are those of the graph that is written, whatever the format calls things: its `triples`,
-   * those with a `provenance` annotation, and those `marked` as inferred. */
+   * the annotations that tell the `provenance` of one, and the triples `marked` as inferred. */
   exportText(version, format = "turtle", inferred = false) {
     const rec = this.record(version);
     let made = null;
@@ -1065,8 +1082,8 @@ export class Studio {
         return this.cg.call("rdf_serialize", { snapshot: (made ?? rec).snapshot, format, prefixes: this.prefixes }).data;
       }, this.now);
       const triples = made ? numeric(this.cg.query(made.snapshot, TRIPLE_COUNT).rows[0][0]) : rec.triples;
-      const [provenance, marked] = this.cg.query((made ?? rec).snapshot, ANNOTATION_COUNT, ANNOTATIONS).rows[0].map(numeric);
-      return { data, ms, triples, provenance, marked, format, inferred };
+      const count = (query) => Number(this.cg.call("sparql_query", { snapshot: (made ?? rec).snapshot, query }).results.bindings[0].n.value);
+      return { data, ms, triples, provenance: count(ANNOTATION_COUNTS.provenance), marked: count(ANNOTATION_COUNTS.marked), format, inferred };
     } finally {
       if (made) this.cg.release([made.snapshot]);
     }

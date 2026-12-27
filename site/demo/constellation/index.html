@@ -46,8 +46,8 @@
     <h2>What if satellites fail?</h2>
     <p id="branch-note">They fail on a branch. The network as it is goes on beside it.</p>
     <div class="row">
-      <button type="button" id="storm">Start a solar storm</button>
-      <button type="button" id="first-hop">Cut the first hop to <span data-target>London</span></button>
+      <button type="button" id="storm" disabled>Start a solar storm</button>
+      <button type="button" id="first-hop" disabled>Cut the first hop to <span data-target>London</span></button>
     </div>
     <div class="row" id="branch-row" hidden>
       <div class="switch" role="group" aria-label="Line on display">
@@ -106,10 +106,10 @@
       <canvas id="strip" tabindex="0" role="slider" aria-label="Moment on display" aria-describedby="keys" aria-valuemin="0" aria-valuemax="0" aria-valuenow="0"></canvas>
       <p class="sr" id="keys">The arrow keys go by a second, Page Up and Page Down by 15 seconds, comma and period by one version.</p>
       <div class="versions" role="group" aria-label="Single versions">
-        <button type="button" id="back" aria-label="Previous version" title="Previous version (key , on the timeline)">‹</button>
-        <label>version <input type="number" id="version" min="0" max="0" step="1" value="0"></label>
+        <button type="button" id="back" disabled aria-label="Previous version" title="Previous version (key , on the timeline)">‹</button>
+        <label>version <input type="number" id="version" min="0" max="0" step="1" value="0" disabled></label>
         <span>of <span id="newest">0</span></span>
-        <button type="button" id="forth" aria-label="Next version" title="Next version (key . on the timeline)">›</button>
+        <button type="button" id="forth" disabled aria-label="Next version" title="Next version (key . on the timeline)">›</button>
         <p id="change"></p>
         <canvas id="cells" aria-hidden="true"></canvas>
       </div>

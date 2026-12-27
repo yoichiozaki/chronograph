@@ -1255,7 +1255,7 @@ class Pandas(unittest.TestCase):
         frame = pd.DataFrame({"source": ["a"], "target": ["b"]})
         for column, message in (
             ([1j], "Unsupported numpy type"),
-            ([2**70], "too big"),
+            ([2**70], "too (big|large)"),  # the size of a C long depends on the system
             ([object()], "Could not convert"),
         ):
             with (

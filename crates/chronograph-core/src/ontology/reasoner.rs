@@ -15,7 +15,7 @@ use crate::sssp::{UpdateMode, UpdatePolicy};
 use crate::version::VersionId;
 
 use super::repair::TripleIds;
-use super::rules::{self, ASSERTED, RuleInfo};
+use super::rules::{self, ASSERTED, LITERAL, RuleInfo};
 use super::{OWL_NOTHING, Profile, is_iri};
 
 /// The attribute that [`Reasoner::materialize`] puts on inferred triples (`true`), written as
@@ -74,7 +74,8 @@ pub struct EntailmentChanges {
 pub enum ExplanationKind {
     /// A triple of the snapshot.
     Asserted,
-    /// A fact of the rule set itself (`prp-ap`, `cls-thing`, `cls-nothing1`).
+    /// A fact of the rule set itself (`prp-ap`, `cls-thing`, `cls-nothing1`, `dt-type1`) or about
+    /// the value of a literal.
     Axiom,
     /// Derived by a rule from the steps of its premises.
     Inferred,
@@ -135,6 +136,10 @@ const RELATIONS: &[&str] = &[
     "keymatch",
     "inthead",
     "inall",
+    "literal",
+    "illtyped",
+    "datatype",
+    "typed",
 ];
 
 fn relation_name(name: &str) -> &'static str {
@@ -185,7 +190,7 @@ impl fmt::Debug for Reasoner {
     }
 }
 
-fn strings(t: &[Term]) -> Vec<String> {
+pub(super) fn strings(t: &[Term]) -> Vec<String> {
     t.iter()
         .map(|x| match x {
             Term::Str(s) => s.to_string(),
@@ -318,7 +323,8 @@ impl Reasoner {
         rules::rule_table(self.shared.profile)
     }
 
-    /// The Datalog index that holds the entailments.
+    /// The Datalog index that holds the entailments. The program of the OWL 2 RL profile uses
+    /// functions for the values of literals that other programs do not have.
     pub fn datalog(&self) -> &Datalog {
         &self.index
     }
@@ -562,12 +568,24 @@ impl Reasoner {
     }
 
     fn convert(&self, raw: Vec<crate::datalog::Step>) -> Explanation {
-        // Asserted triples are `t` facts derived from the snapshot relation `triple`: one step.
+        // Asserted triples are `t` facts derived from the snapshot relation `triple`: one step. So
+        // the steps of `triple` are left out, except those that another rule reads itself. What a
+        // literal means does not depend on a triple.
         let rules = &self.shared.clause_rules;
+        let mut read = vec![false; raw.len()];
+        for s in &raw {
+            if let StepKind::Rule {
+                clause, premises, ..
+            } = &s.kind
+                && ![ASSERTED, LITERAL].contains(&rules[*clause])
+            {
+                premises.iter().for_each(|p| read[*p] = true);
+            }
+        }
         let mut keep = Vec::with_capacity(raw.len());
         let mut index = vec![usize::MAX; raw.len()];
         for (i, s) in raw.iter().enumerate() {
-            if matches!(s.kind, StepKind::Snapshot) {
+            if matches!(s.kind, StepKind::Snapshot) && !read[i] {
                 continue;
             }
             index[i] = keep.len();
@@ -582,6 +600,9 @@ impl Reasoner {
                     }
                     StepKind::Rule { clause, .. } if rules[*clause] == ASSERTED => {
                         (None, ExplanationKind::Asserted, Vec::new())
+                    }
+                    StepKind::Rule { clause, .. } if rules[*clause] == LITERAL => {
+                        (Some(LITERAL), ExplanationKind::Axiom, Vec::new())
                     }
                     StepKind::Rule {
                         clause, premises, ..

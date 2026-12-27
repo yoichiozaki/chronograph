@@ -115,6 +115,39 @@ class Controls(unittest.TestCase):
         self.assertEqual(sorted(chosen), list(range(len(mutation_controls.MUTATIONS))))
 
 
+class Limits(unittest.TestCase):
+    """A step that hangs ends as an error long before its job, whose other steps, summary and artifact go on."""
+
+    def minutes(self, text: str, indent: int) -> int:
+        limit = re.search(rf"^ {{{indent}}}timeout-minutes: (\d+)$", text, re.MULTILINE)
+        assert limit, f"no limit in\n{text}"
+        return int(limit[1])
+
+    def test_a_job_outlives_the_steps_that_hang(self) -> None:
+        found = set()
+        for workflow in ("ci.yml", "macos.yml"):
+            for name, job in jobs(workflow).items():
+                # GitHub gives a job without a limit six hours.
+                limit = 60 * self.minutes(job, 4)
+                with self.subTest(job=name):
+                    if "scripts/mutation_controls.py" in job:
+                        found.add("controls")
+                        self.assertGreaterEqual(limit, 8 * mutation_controls.LIMIT)
+                        self.assertGreaterEqual(limit, 16 * mutation_controls.MUTANT_LIMIT)
+                    for profile in re.findall(r"scripts/verify\.py --profile (\w+)", job):
+                        found.add(profile)
+                        self.assertGreaterEqual(limit, 4 * verify.STEP_LIMIT)
+                        self.assertGreaterEqual(limit, 2 * verify.LONG_STEP_LIMIT)
+                    # What runs outside the profiles and takes long has a limit of its own.
+                    for step in re.findall(
+                        r"^      - name: Release-mode test suite\n(?:        .*\n)+", job, re.MULTILINE
+                    ):
+                        found.add("release")
+                        self.assertLessEqual(2 * 60 * self.minutes(step, 8), limit)
+        self.assertEqual(found, {"controls", "quick", "full", "dist", "release"})
+        self.minutes(jobs("pages.yml")["build"], 4)
+
+
 class Site(unittest.TestCase):
     def test_pull_requests_check_the_site_and_do_not_deploy_it(self) -> None:
         workflow = (ROOT / ".github" / "workflows" / "pages.yml").read_text(encoding="utf-8")

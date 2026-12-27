@@ -1,15 +1,16 @@
 # W3C SHACL test suite (vendored subset)
 
-This directory holds an unmodified subset of the W3C SHACL test suite: the SHACL Core tests. It is
-used only by tests: `crates/chronograph-core/tests/shacl_w3c.rs`. Nothing in it is compiled into
-Chronograph or shipped in a wheel.
+This directory holds an unmodified subset of the W3C SHACL test suite: the SHACL Core and the
+SHACL-SPARQL tests. It is used only by tests: `crates/chronograph-core/tests/shacl_w3c.rs`. Nothing
+in it is compiled into Chronograph or shipped in a wheel.
 
 | Directory | Source | Commit |
 |---|---|---|
-| `core` | `data-shapes-test-suite/tests/core` of <https://github.com/w3c/data-shapes> | `6ff5dfced2e0172cc2c7a3f57bde8b0120d579db` (2026-12-22) |
+| `core` | `data-shapes-test-suite/tests/core` of <https://github.com/w3c/data-shapes> | `81ce3541fe862689146945a6b65abb50f60f2b00` (2026-12-23) |
+| `sparql` | `data-shapes-test-suite/tests/sparql` of <https://github.com/w3c/data-shapes> | the same |
 
-`scripts/vendor_w3c_shacl.py` copied the directory byte for byte (`.gitattributes` keeps the line
-endings). Nothing was changed. The SHACL-SPARQL tests (`tests/sparql`) are not included.
+`scripts/vendor_w3c_shacl.py` copied the directories byte for byte (`.gitattributes` keeps the line
+endings). Nothing was changed.
 
 ## License
 
