@@ -39,18 +39,19 @@ real network, a scheduler reassigns satellites to user terminals
 [every 15 seconds](https://arxiv.org/abs/2307.00402).
 
 What does a route table lose if it is computed at intervals and used until the next one? The page's
-third mode shows it, and the Python example measures it. Over one minute of network time, from
-Tokyo to the other 119 cities, sampled four times per second:
+third mode shows it, and the Python example measures it, by the same rule (below). Over one minute of
+network time, from Tokyo to the other 119 cities, sampled four times per second:
 
 | Table refreshed every | Cities cut off, on average | Cities on a longer way than necessary |
 |---|---|---|
 | change | 0 | 0 |
-| 1 s | 0.8% | 0.9% |
-| 5 s | 3.8% | 4.8% |
-| 15 s | 13.3% | 11.3% |
-| 60 s | 44.1% | 11.9% |
+| 1 s | 1.3% | 1.8% |
+| 5 s | 4.2% | 6.0% |
+| 15 s | 13.6% | 12.0% |
+| 60 s | 44.4% | 11.9% |
 
-A city is cut off when a link on its route has disappeared since the table was computed.
+A city is cut off when a link on its route has disappeared since the table was computed. A sample at the
+moment at which a table is due still finds the one before.
 
 This is what staleness costs when the changes are not known in advance. The orbits are: an operator
 can compute tomorrow's tables today and switch to them in time. Failures, weather and load are not,
@@ -243,7 +244,9 @@ More figures and the method: [performance](performance.md#a-version-per-event-05
 - [`tests/python/test_constellation.py`](../tests/python/test_constellation.py) does the same for the
   Python example. Both check
   [`constellation_parity.json`](../tests/site/constellation_parity.json): the SHA-256 of the first
-  3,407 events, and the content digests of the graphs before and after them.
+  3,407 events, the content digests of the graphs before and after them, and how many cities a table of
+  15 seconds cuts off at each of the 241 samples of the minute above. The percentages of that table are
+  those that the example prints.
 - [`tests/site/constellation_browser.mjs`](../tests/site/constellation_browser.mjs) (before every
   deployment) runs the page in a headless browser: that it starts by itself and commits thousands of
   versions per second, the three modes, rewinding, in the third mode too, single versions with the

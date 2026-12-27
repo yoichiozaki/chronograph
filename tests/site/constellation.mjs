@@ -1025,6 +1025,21 @@ await check("a table that is only refreshed now and then is worth the same, watc
   assert.deepEqual(cg.call("handles"), { snapshots: 0, indexes: 0 });
 });
 
+await check("an old table cuts off as many cities as in examples/constellation.py, at every quarter of a minute's seconds", () => {
+  const { source, period, cut } = parity.old_table;
+  assert.equal(period * SECOND, REFRESH);
+  const network = start({ mode: "refresh", source: city(source), window: 90 * SECOND });
+  run(network, (cut.length - 1) / 4);
+  const seen = cut.map((_, i) => {
+    network.seek(i * 250_000);
+    return network.outage().cut;
+  });
+  assert.deepEqual(seen, cut);
+  // Where a table is due, the last version before still has the old one.
+  assert.deepEqual([15, 30, 45, 60].map((seconds) => cut[4 * seconds]), [32, 28, 12, 20]);
+  network.close();
+});
+
 await check("the oldest version that is kept shows the table that was in use then", () => {
   const [network, late] = [start({ mode: "refresh", window: 20 * SECOND }), start({ window: 20 * SECOND })];
   // It is made after 44 seconds, just before a table is due, and just after.

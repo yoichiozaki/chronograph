@@ -1,7 +1,8 @@
 """Tests of the Constellation example (``examples/constellation.py``) against the installed package:
 the geometry against its definitions, the event stream against the closed form of the network, the
 routes against a Dijkstra written here, and both against what the page computes in JavaScript
-(``tests/site/constellation.mjs`` checks the same fixture)."""
+(``tests/site/constellation.mjs`` checks the same fixture, ``constellation_parity.json``: what
+``--fingerprint 8`` prints, and the cities that a table of 15 s cuts off in a minute)."""
 
 from __future__ import annotations
 
@@ -10,9 +11,11 @@ import heapq
 import io
 import json
 import math
+import re
 import sys
 import unittest
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 import chronograph as cg
@@ -47,9 +50,53 @@ class ConstellationExample(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.net = model.Constellation(model.load_cities())
 
+    def fixture(self) -> dict[str, Any]:
+        parity = ROOT / "tests" / "site" / "constellation_parity.json"
+        content: dict[str, Any] = json.loads(parity.read_text(encoding="utf-8"))
+        return content
+
     def test_the_page_computes_the_same_network(self) -> None:
-        fixture = json.loads((ROOT / "tests" / "site" / "constellation_parity.json").read_text(encoding="utf-8"))
+        fixture = self.fixture()
+        del fixture["old_table"]
         self.assertEqual(model.fingerprint(self.net, fixture["steps"]), fixture)
+
+    def test_old_tables_are_worth_what_the_page_and_the_guide_say(self) -> None:
+        tables: list[model.OldTable] = []
+
+        class Kept(model.OldTable):
+            def __init__(self, period: int) -> None:
+                super().__init__(period)
+                tables.append(self)
+
+        out = io.StringIO()
+        with mock.patch.object(model, "OldTable", Kept), contextlib.redirect_stdout(out):
+            self.assertEqual(model.main(["--seconds", "60", "--source", "Tokyo"]), 0)
+        expected = self.fixture()["old_table"]
+        (table,) = [t for t in tables if t.period == expected["period"]]
+        self.assertEqual(table.cuts, expected["cut"])
+        self.assertEqual(table.asked, len(table.cuts) * (len(self.net.cities) - 1))
+        printed = re.findall(r"^ +(\d+) s +([\d.]+) % +([\d.]+) %$", out.getvalue(), re.MULTILINE)
+        guide = (ROOT / "docs" / "constellation.md").read_text(encoding="utf-8")
+        self.assertEqual(printed, re.findall(r"^\| (\d+) s \| ([\d.]+)% \| ([\d.]+)% \|$", guide, re.MULTILINE))
+
+    def test_a_version_keeps_its_table_when_the_next_one_is_due(self) -> None:
+        # Version 25,587 was made 286 µs before the table of 15 s is due and is still there then. The next
+        # version is the first that uses it, as on the page.
+        stream = self.net.events()
+        events = [event for _ in range(61) for event in next(stream)]
+        others = [c for c in self.net.cities if c.name != "Tokyo"]
+        now = model.launch(self.net)
+        graph, routes = now.branch(), cg.sssp(now, "Tokyo", policy="dynamic")
+        table = model.OldTable(15)
+        table.look(0, now, routes, others)
+        for event in events[:25_587]:
+            now = model.apply(graph, event)
+        table.look(15, now, routes.at(now), others)
+        self.assertEqual((now.depth, now.timestamp, table.cuts), (25_587, 14_999_714, [0, 32]))
+        now = model.apply(graph, events[25_587])
+        assert now.timestamp is not None and now.timestamp > 15_000_000
+        table.look(now.timestamp / 1e6, now, routes.at(now), others)
+        self.assertEqual((now.depth, table.cuts), (25_588, [0, 32, 0]))
 
     def test_cities_see_the_satellites_above_25_degrees(self) -> None:
         positions = self.net.positions(1234.5)
@@ -96,19 +143,31 @@ class ConstellationExample(unittest.TestCase):
         self.assertEqual((table.cut, table.longer, table.asked), (0, 0, 2))
         work = graph.branch()
         work.set_weight("A", "s", 8)
-        slower = work.commit()
+        slower = work.commit(timestamp=1_000_000)
         work.set_weight("t", "B", 1)
-        shorter = work.commit()
+        shorter = work.commit(timestamp=2_000_000)
         work.remove_edge("s", "B")
-        gone = work.commit()
+        gone = work.commit(timestamp=3_000_000)
         table.look(1, slower, cg.sssp(slower, "A"), cities[1:])
         self.assertEqual((table.cut, table.longer), (0, 0))
         table.look(2, shorter, cg.sssp(shorter, "A"), cities[1:])
         self.assertEqual((table.cut, table.longer), (0, 2))
         table.look(3, gone, cg.sssp(gone, "A"), cities[1:])
         self.assertEqual((table.cut, table.longer), (2, 2))
+        # The next table is due after 60 seconds. The version of then keeps the old one, the next has the new.
         table.look(60, gone, cg.sssp(gone, "A"), cities[1:])
-        self.assertEqual((table.cut, table.longer, table.asked), (2, 2, 10))
+        self.assertEqual((table.cuts, table.longer, table.asked), ([0, 0, 0, 2, 2], 2, 10))
+        work.set_weight("A", "t", 6)
+        nearer = work.commit(timestamp=60_000_001)
+        table.look(60.25, nearer, cg.sssp(nearer, "A"), cities[1:])
+        self.assertEqual((table.cuts[-1], table.longer), (0, 2))
+        # A version that is made in the very microsecond in which a table is due has that one.
+        work.set_weight("A", "t", 9)
+        work.add_nodes(["u"])
+        work.add_edges([("A", "u", 1), ("u", "B", 1)])
+        prompt = work.commit(timestamp=120_000_000)
+        table.look(120, prompt, cg.sssp(prompt, "A"), cities[1:])
+        self.assertEqual((table.cuts[-1], table.longer), (0, 2))
 
     def test_the_storms_start_from_the_middle_of_a_run_of_any_length(self) -> None:
         """However many histories a run goes through (one per step here, instead of one per 10 s), the

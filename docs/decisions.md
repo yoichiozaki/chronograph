@@ -2535,6 +2535,12 @@ order.
       the frame that it goes into. While the network runs it may be 200 ms old (a storm makes it cost two),
       and any command makes it void, whatever the command does: a list of those that matter would be one more
       thing to keep complete. The card of a city, whose latency stayed that of the click, follows as well.
+    - **The example follows the rule of the page (#590).** "A version has one state" had changed the page and
+      not the Python example, which went on replacing a table at the very moment it was due, so at 15, 30, 45
+      and 60 seconds the two told of different routes in the same version. The percentages of the guide are
+      by the page's rule now, 13.6% instead of 13.3% for a table of 15 seconds. Both languages check the same
+      list of 241 counts, and the guide's table is compared with what the example prints. Rejected: calling
+      them two policies (the guide offers the example as the page's measurement).
 110. **Indexes go by IDs and sizes, and limits are exact (second 0.5 review of the core engine, #532,
     #534, #538–#540).** The corrections of the first review had stopped short: two of the indexes worked
     in the order of the IDs, sums were exact if no cost had a fraction, and the sizes of products left
