@@ -28,6 +28,8 @@ import * as T from "./timeline.js";
     n == null || Number.isNaN(n)
       ? "–"
       : Number(n).toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d });
+  /** With a decimal only if it has one: a median can lie halfway between two counts. */
+  const fmt1 = (n) => fmt(n, n % 1 ? 1 : 0);
   const pct = (x, d = 1) => (x == null ? "–" : `${(x * 100).toFixed(d)}%`);
   const signed = (x, d = 0) => `${x > 0 ? "+" : x < 0 ? "−" : "±"}${fmt(Math.abs(x), d)}`;
   /** The relative change of a value: ±0% if there was nothing that could change. */
@@ -1496,7 +1498,7 @@ import * as T from "./timeline.js";
   function familyBars(rows) {
     const max = Math.max(1e-9, ...rows.flatMap((r) => [r.single, r.multi]));
     return `<div class="wide"><table><thead><tr><th>Event</th><th class="num">one commodity</th><th class="num">families</th><th class="num">gap</th><th class="bars"><span class="sr">bars</span></th></tr></thead><tbody>
-      ${rows.map((r) => `<tr class="clickable" data-event="${r.id}"><td><a href="#events/${r.id}">${r.label}</a></td><td class="num">${fmt(r.single)}</td><td class="num">${fmt(r.multi, r.multi % 1 ? 1 : 0)}</td>
+      ${rows.map((r) => `<tr class="clickable" data-event="${r.id}"><td><a href="#events/${r.id}">${r.label}</a></td><td class="num">${fmt(r.single)}</td><td class="num">${fmt1(r.multi)}</td>
         <td class="num">${r.multi > r.single ? signed(r.multi - r.single, (r.multi - r.single) % 1 ? 1 : 0) : "="}</td>
         <td class="pair" aria-hidden="true"><i style="width:${(r.single / max) * 100}%"></i><i class="multi" style="width:${(r.multi / max) * 100}%"></i></td></tr>`).join("")}
     </tbody></table></div>`;
@@ -1533,7 +1535,7 @@ import * as T from "./timeline.js";
         <div class="stats">
           ${stat(fmt(s.events), "reference events", "the worst ones and the worst of each kind")}
           ${stat(`${fmt(s.mean_single, 1)} → ${fmt(s.mean_multi, 1)}`, "mean unserved", "one commodity → families, pallets/day")}
-          ${stat(`${fmt(s.worse)} / ${fmt(s.events)}`, "events worse under families", `up to ${fmt(s.max_gap, s.max_gap % 1 ? 1 : 0)} pallets/day more (${pct(s.max_gap / demand, 1)} of demand)`)}
+          ${stat(`${fmt(s.worse)} / ${fmt(s.events)}`, "events worse under families", `up to ${fmt1(s.max_gap)} pallets/day more (${pct(s.max_gap / demand, 1)} of demand)`)}
           ${stat(`${fmt(s.mean_single_after, 1)} → ${fmt(s.mean_multi_after, 1)}`, "with the plan", `${T.plural(s.worse_after, "event")} still worse`)}
         </div>
       </div>
@@ -1546,7 +1548,7 @@ import * as T from "./timeline.js";
         <h3>Which family falls short</h3>
         <p class="muted small">The events with the largest gaps, by family (unserved pallets/day under families).</p>
         <div class="wide"><table><thead><tr><th>Event</th>${F.families.map((f) => `<th class="num">${esc(f.name)}</th>`).join("")}<th class="num">one commodity</th></tr></thead><tbody>
-        ${gapRows.map((r) => `<tr class="clickable" data-event="${r.id}"><td><a href="#events/${r.id}">${label(r.id)}</a></td>${F.families.map((f) => `<td class="num">${fmt(r.families[f.id], r.families[f.id] % 1 ? 1 : 0)}</td>`).join("")}<td class="num">${fmt(r.single)}</td></tr>`).join("") || `<tr><td colspan="${F.families.length + 2}" class="muted">No event is worse under families.</td></tr>`}
+        ${gapRows.map((r) => `<tr class="clickable" data-event="${r.id}"><td><a href="#events/${r.id}">${label(r.id)}</a></td>${F.families.map((f) => `<td class="num">${fmt1(r.families[f.id])}</td>`).join("")}<td class="num">${fmt(r.single)}</td></tr>`).join("") || `<tr><td colspan="${F.families.length + 2}" class="muted">No event is worse under families.</td></tr>`}
         </tbody></table></div>
       </div>
       <div class="box">
@@ -1566,7 +1568,7 @@ import * as T from "./timeline.js";
       <div class="box">
         <h3>Solver</h3>
         <p class="small muted">${fmt(sol.solves)} exact multicommodity flows of ${fmt(sol.commodities)} commodities (family × delivery point) each: median ${fmt(sol.seconds_median, 2)} s
-          (${fmt(sol.seconds_total, 1)} s in all, at most ${fmt(sol.seconds_max, 2)} s), ${fmt(sol.rounds_median)} pricing rounds, ${fmt(sol.columns_median)} paths and ${fmt(sol.rows_median)} rows in the master problem (medians).
+          (${fmt(sol.seconds_total, 1)} s in all, at most ${fmt(sol.seconds_max, 2)} s), ${fmt1(sol.rounds_median)} pricing ${sol.rounds_median === 1 ? "round" : "rounds"}, ${fmt1(sol.columns_median)} paths and ${fmt1(sol.rows_median)} rows in the master problem (medians).
           The floating-point simplex found an exactly optimal basis in ${fmt(sol.float_basis_exact)} of ${fmt(sol.solves)} solves (${fmt(sol.exact_pivots)} exact pivots in all); every result's value equals the bound its certificate proves.</p>
       </div>`;
     for (const tr of panel.querySelectorAll("tr[data-event]")) tr.addEventListener("click", () => go("events", Number(tr.dataset.event)));

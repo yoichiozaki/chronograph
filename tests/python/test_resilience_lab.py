@@ -397,6 +397,26 @@ class ResilienceLab(unittest.TestCase):
         self.assertEqual(sum(f["production"] for f in fam["families"]), sum(r["geo"]["production"].values()))
         self.assertLessEqual(solver["float_basis_exact"], solver["solves"])
 
+    def test_solver_medians_keep_their_halves(self) -> None:
+        # Four flows (the intact network and one event, each on both networks) whose two middle counters
+        # have an odd sum.
+        counters = {"columns": [10, 20, 13, 14], "rows": [3, 9, 5, 4], "rounds": [1, 2, 1, 2]}
+        evaluate, solved = families.FamilyModel.evaluate, itertools.count()
+
+        def counted(
+            self: families.FamilyModel, version: network.Version, commits: network.Counters
+        ) -> families.FamilyFlow:
+            i = next(solved)
+            result = evaluate(self, version, commits)
+            return dataclasses.replace(result, stats={**result.stats, **{k: v[i] for k, v in counters.items()}})
+
+        params = lab.Params(density=0.03, events=1, plan_events=1, plan_floor=0, exact_limit=0, budget=0, top_events=0)
+        with mock.patch.object(families.FamilyModel, "evaluate", counted):
+            report = lab.run(dataclasses.replace(params, replay_years=1, replay_per_kind=0))
+        solver = report["families"]["solver"]
+        self.assertEqual(solver["solves"], 4)
+        self.assertEqual({k: solver[f"{k}_median"] for k in counters}, {"columns": 13.5, "rows": 4.5, "rounds": 1.5})
+
     def test_replay_report_is_consistent(self) -> None:
         r, p = self.report, self.report["replay"]
         lanes, sites = r["geo"]["lanes"], r["geo"]["sites"]

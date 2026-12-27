@@ -376,6 +376,17 @@ await browserChecks(page, async (t) => {
   const alone = (await text("#panel")).replace(/\s+/g, " ");
   check("a single year is not compared with others", alone.includes("It is the only year that was simulated.") && alone.includes("1 simulated year: ") && !/simulated years lose|Half of the years/.test(alone), alone.slice(0, 900));
 
+  // Medians of the solver's work can lie halfway between two counts.
+  const work = async () => {
+    await press("#tab-families");
+    return (await text("#panel")).replace(/\s+/g, " ").match(/s max\), (.*?) in the master problem|, ([\d.,]+ pricing rounds?, .*?) in the master problem/)?.slice(1).find(Boolean);
+  };
+  const { solver } = report.families, medians = [await work()];
+  await given(`({ families }) => Object.assign(families.solver, { rounds_median: 1.5, columns_median: 5964.5, rows_median: 1513.5 })`);
+  medians.push(await work());
+  const decimal = (n) => n.toLocaleString("en-US", { minimumFractionDigits: n % 1 ? 1 : 0, maximumFractionDigits: 1 });
+  check("a median between two counts keeps its half", medians.join("; ") === `${decimal(solver.rounds_median)} pricing ${solver.rounds_median === 1 ? "round" : "rounds"}, ${decimal(solver.columns_median)} paths and ${decimal(solver.rows_median)} rows; 1.5 pricing rounds, 5,964.5 paths and 1,513.5 rows`, JSON.stringify(medians));
+
   // One of something is not called several.
   const trunk = (i) => ["road", "fixed", "sea"].includes(report.geo.lanes[i].kind);
   const single = report.events.rows.find((row) => row[column.failed].filter(trunk).length === 1);

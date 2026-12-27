@@ -883,6 +883,10 @@ class Lab:
         def short(result: FamilyFlow) -> dict[str, float]:
             return {k: _num(family_demand[k] - v) for k, v in result.per_family.items()}
 
+        def median(counter: str) -> float:
+            """Over all solves; it can lie halfway between two counts."""
+            return _num(statistics.median(s.stats[counter] for s in solves))
+
         intact, intact_after = run(now.version), run(after.version)
         rows = []
         for i in self._picks(events, main):
@@ -943,9 +947,9 @@ class Lab:
                 "seconds_median": round(_percentile(seconds, 0.5), 3) if seconds else 0.0,
                 "seconds_max": round(seconds[-1], 3) if seconds else 0.0,
                 "commodities": len(model.commodities(now.version.cap)),
-                "columns_median": int(_percentile(sorted(s.stats["columns"] for s in solves), 0.5)),
-                "rows_median": int(_percentile(sorted(s.stats["rows"] for s in solves), 0.5)),
-                "rounds_median": int(_percentile(sorted(s.stats["rounds"] for s in solves), 0.5)),
+                "columns_median": median("columns"),
+                "rows_median": median("rows"),
+                "rounds_median": median("rounds"),
                 "float_pivots": sum(s.stats["float_pivots"] for s in solves),
                 "exact_pivots": sum(s.stats["exact_pivots"] for s in solves),
                 "float_basis_exact": sum(1 for s in solves if s.stats["exact_pivots"] == 0),
