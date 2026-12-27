@@ -262,8 +262,8 @@ impl Repository {
         let lock = if options.dry_run {
             None
         } else {
-            let path = self.root.join("gc.lock");
-            Some(LockFile::acquire(path, self.lock_timeout)?)
+            let lock = LockFile::acquire(self.root.join("gc.lock"), self.lock_timeout)?;
+            Some(lock.ok_or_else(|| io_error(&self.root, io::ErrorKind::NotFound.into()))?)
         };
         // By the clock of the file system, which also sets the times of new objects.
         let now = match &lock {

@@ -162,10 +162,10 @@ objects/ab/cdef….trash      the same object while a garbage collection decides
                             delete it
 refs/<name>                 a ref: its commit ID in hex and a newline (nested names are
                             subdirectories, for example refs/feature/x; a directory is
-                            removed with the last ref nested in it, and an empty one left
-                            behind is not a ref; writers create no file or directory whose
-                            name differs from an existing one only in case, and readers
-                            compare names exactly)
+                            removed with the last ref nested in it, so a writer may have to
+                            create it again, and an empty one left behind is not a ref;
+                            writers create no file or directory whose name differs from an
+                            existing one only in case, and readers compare names exactly)
 refs/<name>.lock            exists only while a writer updates the ref
 gc.lock                     exists only while a garbage collection runs
 ```

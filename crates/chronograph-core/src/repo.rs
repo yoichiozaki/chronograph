@@ -835,41 +835,60 @@ fn absolute(path: &Path) -> Result<PathBuf> {
 /// reported as done before it would survive a crash. Elsewhere (Windows) the standard library
 /// cannot sync a directory, and the file system's metadata journal is relied upon.
 fn sync_dir(dir: &Path) -> Result<()> {
+    try_sync_dir(dir).map_err(|e| io_error(dir, e))
+}
+
+/// [`sync_dir`] for callers that act on the kind of the error.
+fn try_sync_dir(dir: &Path) -> io::Result<()> {
     #[cfg(test)]
     tests::observe_sync(dir)?;
     if cfg!(unix) {
-        fs::File::open(dir)
-            .and_then(|d| d.sync_all())
-            .map_err(|e| io_error(dir, e))?;
+        fs::File::open(dir)?.sync_all()?;
     }
     Ok(())
 }
 
 /// Creates directory `dir` and its missing ancestors, syncing the parent of every directory it
 /// creates (see [`sync_dir`]), so that each new directory is durable before anything is written
-/// into it.
+/// into it. Starts again if another writer removes one of them meanwhile
+/// ([`Repository::prune_ref_dirs`]).
 fn create_dirs(dir: &Path) -> Result<()> {
-    let mut missing = Vec::new();
-    let mut cur = dir;
-    while !cur.as_os_str().is_empty() && !cur.is_dir() {
-        missing.push(cur);
-        match cur.parent() {
-            Some(parent) => cur = parent,
-            None => break,
+    let mut attempts = 0;
+    loop {
+        let is_there = |dir: &Path| dir.as_os_str().is_empty() || dir.is_dir();
+        let missing: Vec<&Path> = dir.ancestors().take_while(|d| !is_there(d)).collect();
+        let mut from_above = missing.iter().rev();
+        match from_above.try_for_each(|d| create_dir(d).map_err(|e| (*d, e))) {
+            // Unless the whole path does not exist, the one above was there a moment ago.
+            Err((_, e))
+                if e.kind() == io::ErrorKind::NotFound
+                    && missing.last().is_some_and(|d| d.parent().is_some())
+                    && attempts < 100 =>
+            {
+                attempts += 1;
+            }
+            done => return done.map_err(|(d, e)| io_error(d, e)),
         }
     }
-    for d in missing.into_iter().rev() {
-        match fs::create_dir(d) {
-            Ok(()) => {}
-            // Created by another writer at the same moment: sync its entry all the same.
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && d.is_dir() => {}
-            Err(e) => return Err(io_error(d, e)),
-        }
-        #[cfg(test)]
-        tests::observe(tests::Event::Created(d.to_path_buf()));
-        sync_dir(parent_dir(d))?;
+}
+
+/// Creates directory `dir` and syncs the one it is in; `NotFound` if either is not there (any more).
+fn create_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    tests::look("dirs");
+    match retrying(|| fs::create_dir(dir)) {
+        Ok(()) => {}
+        // Created by another writer at the same moment: sync its entry all the same.
+        Err(e)
+            if e.kind() == io::ErrorKind::AlreadyExists
+                && retrying(|| fs::metadata(dir))?.is_dir() => {}
+        Err(e) => return Err(e),
     }
-    Ok(())
+    #[cfg(test)]
+    tests::observe(tests::Event::Created(dir.to_path_buf()));
+    #[cfg(test)]
+    tests::look("dirs");
+    try_sync_dir(parent_dir(dir))
 }
 
 /// The names in directory `dir`, and whether each one is a directory or a link to one (what is
@@ -951,14 +970,16 @@ fn is_lock(path: &Path) -> bool {
 struct LockFile(PathBuf);
 
 impl LockFile {
-    fn acquire(path: PathBuf, timeout: Duration) -> Result<LockFile> {
+    /// Creates the lock file `path`, waiting for others that hold it (`Locked` after `timeout`).
+    /// `None` if there is no directory to create it in.
+    fn acquire(path: PathBuf, timeout: Duration) -> Result<Option<LockFile>> {
         let start = Instant::now();
         let mut pause = Duration::from_millis(1);
         loop {
             match OpenOptions::new().write(true).create_new(true).open(&path) {
                 Ok(mut f) => {
                     let _ = writeln!(f, "{}", std::process::id());
-                    return Ok(LockFile(path));
+                    return Ok(Some(LockFile(path)));
                 }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists || transient(&e) => {
                     if start.elapsed() >= timeout {
@@ -967,6 +988,7 @@ impl LockFile {
                     std::thread::sleep(pause);
                     pause = (pause * 2).min(Duration::from_millis(20));
                 }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
                 Err(e) => return Err(io_error(&path, e)),
             }
         }
@@ -1853,10 +1875,13 @@ impl Repository {
         let mut attempts = 0;
         let held = loop {
             create_dirs(dir)?;
-            match LockFile::acquire(lock.clone(), patience) {
+            #[cfg(test)]
+            tests::look("dirs");
+            match LockFile::acquire(lock.clone(), patience)? {
+                Some(held) => break held,
                 // A writer removed the (empty) directory meanwhile: create it again.
-                Err(Error::Io { .. }) if !dir.is_dir() && attempts < 100 => attempts += 1,
-                other => break other?,
+                None if attempts < 100 => attempts += 1,
+                None => return Err(io_error(dir, io::ErrorKind::NotFound.into())),
             }
         };
         #[cfg(test)]
@@ -2895,9 +2920,9 @@ mod tests {
     }
 
     /// Records a directory sync, or fails it if the test asked for that.
-    pub(super) fn observe_sync(dir: &Path) -> Result<()> {
+    pub(super) fn observe_sync(dir: &Path) -> io::Result<()> {
         if FAIL_SYNC.with(|f| f.borrow().as_deref() == Some(dir)) {
-            return Err(io_error(dir, io::Error::other("injected sync failure")));
+            return Err(io::Error::other("injected sync failure"));
         }
         observe(Event::Synced(dir.to_path_buf()));
         Ok(())
@@ -3244,6 +3269,41 @@ mod tests {
             let late = repo.update_ref(other, Some(id), None);
             assert!(late.is_err(), "{one}, {other}");
         }
+    }
+
+    /// Another writer that deletes the last ref in a directory removes it, although somebody is
+    /// about to create a ref there.
+    #[test]
+    fn a_ref_is_created_whoever_removes_its_directories() {
+        let tmp = TempDir::new("dirs");
+        let repo = Repository::init(tmp.0.join("r")).unwrap();
+        let id = repo.store(&Graph::directed().commit("root")).unwrap();
+        let steps = Rc::new(Cell::new(0));
+        let mut at = 0;
+        while at <= steps.get() {
+            // Yet another one may create them again.
+            for again in [false, true] {
+                let (dir, count) = (repo.path().join("refs").join("p"), steps.clone());
+                count.set(0);
+                let hook = move |step: &str| {
+                    if step == "dirs" {
+                        if count.get() == at && remove_empty_dirs(&dir).is_ok() && again {
+                            fs::create_dir_all(dir.join("q")).unwrap();
+                        }
+                        count.set(count.get() + 1);
+                    }
+                };
+                LOOKS.set(true);
+                let made = interleaved(hook, || repo.update_ref("p/q/c", Some(id), None));
+                LOOKS.set(false);
+                assert!(made.is_ok(), "{at} {again}: {made:?}");
+                assert_eq!(repo.refs().unwrap(), [("p/q/c".to_string(), id)]);
+                repo.update_ref("p/q/c", None, Some(id)).unwrap();
+            }
+            at += 1;
+        }
+        // Before and after each of the two directories is created, and before the lock file is.
+        assert_eq!(steps.get(), 5);
     }
 
     /// The time of a ref file tells it from others where numbers do not.

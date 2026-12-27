@@ -1368,7 +1368,7 @@ fn parent_and_nested_refs_race_without_spurious_failures() {
     let repo = Repository::init(&path).unwrap();
     let a = repo.store(&history(10, 1)[0]).unwrap();
     let rounds = 150;
-    let workers: Vec<_> = ["p", "p/c", "p/d/e"]
+    let workers: Vec<_> = ["p", "p/c", "p/d/e", "q/c/e", "q/d/e"]
         .into_iter()
         .map(|name| {
             let path = path.clone();
@@ -1381,8 +1381,9 @@ fn parent_and_nested_refs_race_without_spurious_failures() {
                             created += 1;
                             repo.update_ref(name, None, Some(a)).unwrap();
                         }
-                        // The parent or a nested ref exists at that moment.
-                        Err(Error::Io { .. }) => {}
+                        // The parent or a nested ref exists at that moment. Nothing is in the way
+                        // of the others, whichever directories are removed with a last ref.
+                        Err(Error::Io { .. }) if name.starts_with('p') => {}
                         Err(e) => panic!("{name}: {e}"),
                     }
                 }

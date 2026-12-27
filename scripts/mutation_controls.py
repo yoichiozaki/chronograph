@@ -697,6 +697,14 @@ MUTATIONS = [
         target="repository",
     ),
     Mutation(
+        "a ref is not created if another writer removes one of its directories meanwhile",
+        REPO,
+        "                    && missing.last().is_some_and(|d| d.parent().is_some())\n",
+        "                    && missing.is_empty()\n",
+        "repo::tests::a_ref_is_created_whoever_removes_its_directories",
+        target="lib",
+    ),
+    Mutation(
         "two writers create refs whose names differ only in letter case at the same moment",
         REPO,
         "                    .check_other_locks(name)\n                    .and_then(|()| self.check_new_ref(name))\n",
