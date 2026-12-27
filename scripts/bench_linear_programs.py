@@ -17,11 +17,15 @@ versions can be compared on the same data. Every generator starts from a fixed s
 - **Scenarios**: one program and many variants of it that differ in one number or in all right-hand
   sides, each solved from scratch and from the basis of the original. Medians.
 - **Agreement**: random programs of several kinds, whose status and optimum HiGHS has to confirm.
+
+How far two optima differ is ``|exact - HiGHS| / max(1, |exact|)``: relative to a large optimum, absolute for a
+small one. The bounds in the output are rounded up; the JSON has the numbers as ``difference``.
 """
 
 from __future__ import annotations
 
 import argparse
+import decimal
 import json
 import math
 import platform
@@ -87,8 +91,9 @@ class Program:
         return lambda: linprog(costs, A_ub=a_ub, b_ub=b_ub, A_eq=a_eq, b_eq=b_eq, bounds=bounds, method="highs")
 
     def compare(self, result: alg.LinearProgramResult, highs: Any) -> float | None:
-        """The relative difference of the optima, 0 without one; ``None`` if HiGHS has no answer or another
-        one than the certificate of the result proves; :class:`AssertionError` if it proves nothing."""
+        """The difference of the optima divided by ``max(1, |optimum|)``, 0 without one; ``None`` if HiGHS has no
+        answer or another one than the certificate of the result proves; :class:`AssertionError` if it proves
+        nothing."""
         status = {0: "optimal", 2: "infeasible", 3: "unbounded"}.get(highs.status)
         if status == result.status:
             if result.objective is None:
@@ -245,6 +250,13 @@ def table(columns: list[str], rows: list[list[str]]) -> None:
     print(flush=True)
 
 
+def bound(difference: float) -> str:
+    """What a difference of optima is at most, with two digits: never less than the number itself."""
+    up = decimal.Context(prec=2, rounding=decimal.ROUND_CEILING)
+    digits = f"{up.create_decimal_from_float(difference):.1e}" if difference else "0"
+    return f"{digits} times max(1, |optimum|)"
+
+
 def show(ms: float) -> str:
     return f"{ms / 1e3:.2f} s" if ms >= 1e3 else f"{ms:.0f} ms" if ms >= 100 else f"{ms:.1f} ms"
 
@@ -291,6 +303,7 @@ def programs(quick: bool, repeat: int) -> list[dict[str, Any]]:
             for r in records
         ],
     )
+    print(f"HiGHS has the same optima, up to {bound(max(r['difference'] for r in records))}.\n")
     return records
 
 
@@ -437,38 +450,59 @@ def agreement(count: int) -> dict[str, Any]:
     print(
         f"{count:,} random programs ({', '.join(f'{n:,} {s}' for s, n in sorted(seen.items()))}): HiGHS confirms the "
         f"status and the optimum of all but {record['refuted']}, where the certificate proves another answer than "
-        f"its own or it has none; the largest relative difference is {record['difference']:.1e}. "
+        f"its own or it has none; the optima that it confirms differ by at most {bound(record['difference'])}. "
         f"{record['corrected']} needed the exact simplex, with {record['exact_pivots']:,} pivots in all.\n"
     )
     return record
 
 
-def main() -> int:
+PARTS = ("programs", "flows", "single", "scenarios", "agreement")
+
+
+def chosen_parts(text: str) -> list[str]:
+    """The parts in a list with commas. A misspelled one would be a run that measures less than it was asked for."""
+    names = text.split(",")
+    if not set(names) <= set(PARTS) or len(set(names)) < len(names):
+        raise argparse.ArgumentTypeError(f"must list distinct parts among {','.join(PARTS)}, not {text!r}")
+    return names
+
+
+def positive(text: str) -> int:
+    number = int(text)
+    if number < 1:
+        raise argparse.ArgumentTypeError(f"must be at least 1, not {number}")
+    return number
+
+
+def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=(__doc__ or "").split("\n")[0])
-    parser.add_argument("--quick", action="store_true", help="only the small instances")
-    parser.add_argument("--large", action="store_true", help="also flows that take up to a minute")
-    parser.add_argument("--parts", default="programs,flows,single,scenarios,agreement")
-    parser.add_argument("--agreement", type=int, default=5000, metavar="N", help="programs to compare with HiGHS")
-    parser.add_argument("--repeat", type=int, default=3, help="programs and flows: solves of which the fastest counts")
-    parser.add_argument("--out", type=Path, help="write the raw numbers as JSON")
-    args = parser.parse_args()
-    parts = args.parts.split(",")
+    size = parser.add_mutually_exclusive_group()
+    size.add_argument("--quick", action="store_true", help="only the small instances")
+    size.add_argument("--large", action="store_true", help="also flows that take up to a minute")
+    parser.add_argument("--parts", type=chosen_parts, default=list(PARTS), metavar="PART,...", help=", ".join(PARTS))
+    parser.add_argument("--agreement", type=positive, default=5000, metavar="N", help="programs to compare with HiGHS")
+    parser.add_argument("--repeat", type=positive, default=3, help="solves of which the fastest counts")
+    parser.add_argument("--out", type=Path, help="write the raw numbers as JSON, once everything is measured")
+    args = parser.parse_args(argv)
     record: dict[str, Any] = {
         "version": cg.__version__,
         "python": platform.python_version(),
         "machine": f"{platform.system()} {platform.release()}, {platform.processor()}",
     }
     print(f"chronograph {record['version']}, Python {record['python']}, {record['machine']}\n")
-    if "programs" in parts:
-        record["programs"] = programs(args.quick, args.repeat)
-    if "flows" in parts:
-        record["flows"] = flows(args.quick, args.large, args.repeat)
-    if "single" in parts:
-        record["single"] = single(args.quick, args.repeat)
-    if "scenarios" in parts:
-        record["scenarios"] = scenarios(args.quick)
-    if "agreement" in parts:
-        record["agreement"] = agreement(args.agreement)
+    measure: dict[str, Callable[[], Any]] = {
+        "programs": lambda: programs(args.quick, args.repeat),
+        "flows": lambda: flows(args.quick, args.large, args.repeat),
+        "single": lambda: single(args.quick, args.repeat),
+        "scenarios": lambda: scenarios(args.quick),
+        "agreement": lambda: agreement(args.agreement),
+    }
+    found = {part: measure[part]() for part in PARTS if part in args.parts}
+    # A part is empty if this version of the library lacks what it needs.
+    record |= {part: result for part, result in found.items() if result}
+    if not any(found.values()):
+        print("error: nothing was measured", file=sys.stderr)
+        return 1
     if args.out:
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(json.dumps(record, indent=1, ensure_ascii=False), encoding="utf-8")

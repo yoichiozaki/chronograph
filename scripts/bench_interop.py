@@ -2,12 +2,13 @@
 """Benchmark of the conversions: Arrow tables against Python tuples, and rdflib graphs against text.
 
 Every case is one task with several ways to do it. The data is made before anything is timed. First
-each way runs once, untimed, and all must give the same: snapshots with one content digest, tables
-with equal columns or graphs of rdflib with equal triples, as many as there were; another result
-aborts the run. Then ``--reps`` repetitions of each are timed with ``time.perf_counter_ns``, in an order
-that changes from one repetition to the next, with the garbage collector off inside the timed calls.
-``results.json``, with the rows or triples of every case, and ``summary.md`` are written under
-``build/bench/<run-id>/``.
+each way runs once, untimed, and all must give the same, as many rows or triples as there were:
+snapshots with one content digest, Arrow tables that are equal, the names, types and order of their
+columns included, or graphs of rdflib with one content digest, which leaves out only the labels of
+blank nodes. Another result aborts the run. Then ``--reps`` repetitions of each are timed with
+``time.perf_counter_ns``, in an order that changes from one repetition to the next, with the garbage
+collector off inside the timed calls. ``results.json``, with the rows or triples of every case, and
+``summary.md`` are written under ``build/bench/<run-id>/``.
 
 Install ``pyarrow`` (for the tables) and ``rdflib`` next to the wheel to be measured. ``--only`` makes no
 data and calls no function that the chosen ways do not need, so an older wheel can lack the others:
@@ -36,6 +37,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import verify
+
 ROOT = Path(__file__).resolve().parents[1]
 
 #: The ways of the cases with tables, in and out, and of those with triples.
@@ -60,13 +64,15 @@ TRIPLES_OUT = {
 
 @dataclass
 class Case:
-    """A task: how many rows or triples it converts, the ways to do it by name, and what of their
-    results must be equal: how many rows or triples these have, and their content."""
+    """A task: how many rows or triples it converts, the ways to do it by name, what of their
+    results must be equal (how many rows or triples these have, and their content), and how many of the
+    triples have a blank node."""
 
     name: str
     size: int
     ways: dict[str, Callable[[], Any]]
     result: Callable[[Any], tuple[int, object]]
+    blank: int | None = None
 
 
 def edge_table(edges: int) -> Any:
@@ -100,6 +106,7 @@ def edge_cases(edges: int, chosen: Set[str]) -> Iterator[Case]:
     if not edges or not chosen & (TABLES_IN | TABLES_OUT):
         return
     import chronograph as cg
+    import pyarrow as pa
 
     whole = edge_table(edges)
     plain = whole.select(["source", "target", "weight"])
@@ -130,30 +137,30 @@ def edge_cases(edges: int, chosen: Set[str]) -> Iterator[Case]:
         yield Case(name, table.num_rows, picked(ways, chosen), imported)
         del tuples, ways
 
-    def table_of(edges: Sequence[tuple[Any, ...]], names: Sequence[str]) -> Any:
-        import pyarrow as pa
+    def table_of(edges: Sequence[tuple[Any, ...]], schema: Any) -> Any:
+        columns = [[e[i] for e in edges] for i in range(3)]
+        columns += [[e[3][name] for e in edges] for name in schema.names[3:]]
+        return pa.table(columns, schema=schema)
 
-        columns = {name: [e[i] for e in edges] for i, name in enumerate(["source", "target", "weight"])}
-        columns.update((name, [e[3][name] for e in edges]) for name in names)
-        return pa.table(columns)
-
-    def exported(table: Any) -> tuple[int, object]:
-        names = [name for name in ["source", "target", "weight", *attributes] if name in table.column_names]
-        return table.num_rows, [table[name].to_pylist() for name in names]
-
-    outputs = (("edges out", plain, []), ("edges out, 3 attributes", whole, attributes))
+    outputs = (("edges out", plain, []), ("edges out, 3 attributes", whole, sorted(attributes)))
     for name, table, names in outputs if chosen & TABLES_OUT else ():
         snapshot = cg.from_edges(rows(table))
+        # What `to_arrow` promises: unsigned weights, and the attributes sorted by name.
+        fields = [("source", pa.string()), ("target", pa.string()), ("weight", pa.uint64())]
+        schema = pa.schema([*fields, *((name, table.schema.field(name).type) for name in names)])
         ways = {
             TO_ARROW: lambda s=snapshot: cg.to_arrow(s).edges,
-            TO_ROWS: lambda s=snapshot, n=names: table_of(s.edges(data=bool(n)), n),
+            TO_ROWS: lambda s=snapshot, d=bool(names), schema=schema: table_of(s.edges(data=d), schema),
         }
-        yield Case(name, table.num_rows, picked(ways, chosen), exported)
+        # Tables are equal if their schemas and all values are.
+        yield Case(name, table.num_rows, picked(ways, chosen), lambda table: (table.num_rows, table))
         del snapshot, ways
 
 
 def triple_graph(triples: int) -> Any:
-    """An rdflib ``Graph`` of random triples, a tenth of them with a blank node that has a number."""
+    """An rdflib ``Graph`` of random triples. A tenth of the steps make a new blank node and two triples with it, its
+    number and a link from a person; the others make one triple without any. So about two triples in eleven have a
+    blank node."""
     import rdflib
 
     rng = random.Random(444)
@@ -182,6 +189,7 @@ def rdf_cases(triples: int, chosen: Set[str]) -> Iterator[Case]:
     from chronograph import rdf
 
     graph = triple_graph(triples)
+    blank = sum(any(isinstance(term, rdflib.BNode) for term in triple) for triple in graph)
 
     def read(graph: Any) -> Any:
         return rdf.parse(graph.serialize(format="nt"), "nt")
@@ -191,16 +199,15 @@ def rdf_cases(triples: int, chosen: Set[str]) -> Iterator[Case]:
             FROM_RDFLIB: lambda: rdf.from_rdflib(graph),
             FROM_TEXT: lambda: read(graph),
         }
-        yield Case(
-            "triples in", len(graph), picked(ways, chosen), lambda s: (s.parallel_edge_count, s.content_digest())
-        )
+        chosen_ways = picked(ways, chosen)
+        yield Case("triples in", len(graph), chosen_ways, lambda s: (s.parallel_edge_count, s.content_digest()), blank)
     if chosen & TRIPLES_OUT:
         snapshot = read(graph)
         ways = {
             TO_RDFLIB: lambda: rdf.to_rdflib(snapshot),
             TO_TEXT: lambda: rdflib.Graph().parse(data=rdf.serialize(snapshot, "nt"), format="nt"),
         }
-        yield Case("triples out", len(graph), picked(ways, chosen), lambda g: (len(g), read(g).content_digest()))
+        yield Case("triples out", len(graph), picked(ways, chosen), lambda g: (len(g), read(g).content_digest()), blank)
 
 
 def timed(way: Callable[[], Any]) -> int:
@@ -252,21 +259,24 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--triples", type=int, default=200_000, help="triples of the rdflib graph (0: none)")
     parser.add_argument("--reps", type=int, default=5)
     parser.add_argument("--only", help="only the ways whose names contain this text")
-    parser.add_argument("--run-id", default=_dt.datetime.now().strftime("interop-%Y%m%d-%H%M%S"))
+    parser.add_argument("--run-id", help="name of the directory (default: a new one with the time)")
     args = parser.parse_args(argv)
+    started = _dt.datetime.now().strftime("interop-%Y%m%d-%H%M%S")
     if args.reps < 1:
         parser.error("--reps must be at least 1")
     if args.edges < 0 or args.triples < 0 or args.edges + args.triples == 0:
         parser.error("--edges and --triples must not be negative, and not both 0")
-    if Path(args.run_id).name != args.run_id or args.run_id in ("", ".", ".."):
+    if args.run_id is not None and (Path(args.run_id).name != args.run_id or args.run_id in ("", ".", "..")):
         parser.error("--run-id must be a name without a path")
     ways = TABLES_IN | TABLES_OUT | TRIPLES_IN | TRIPLES_OUT
     chosen = {way for way in ways if args.only is None or args.only in way}
     if not chosen:
         parser.error(f"--only {args.only}: no way has this in its name")
-    results, sizes = {}, {}
+    results, sizes, blank = {}, {}, {}
     for case in itertools.chain(edge_cases(args.edges, chosen), rdf_cases(args.triples, chosen)):
         results[case.name], sizes[case.name] = measure(case, args.reps), case.size
+        if case.blank is not None:
+            blank[case.name] = case.blank
         print(summary({case.name: results[case.name]}).split("\n", 2)[2], end="", flush=True)
     if not results:
         parser.error(f"--only {args.only}: nothing of the chosen sizes is done that way")
@@ -275,13 +285,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     machine = {"platform": platform.platform(), "processor": platform.processor(), "logical_processors": os.cpu_count()}
     document = {
         "sizes": sizes,
+        "triples_with_blank_nodes": blank,
         "reps": args.reps,
         "python": sys.version,
         "versions": versions,
         "machine": machine,
         "ns": results,
     }
-    out = ROOT / "build" / "bench" / args.run_id
+    runs = ROOT / "build" / "bench"
+    out = runs / args.run_id if args.run_id else verify.new_directory(runs, started)
     out.mkdir(parents=True, exist_ok=True)
     (out / "results.json").write_text(json.dumps(document, indent=1) + "\n", encoding="utf-8")
     (out / "summary.md").write_text(summary(results), encoding="utf-8")

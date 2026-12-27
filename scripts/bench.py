@@ -20,6 +20,7 @@ import argparse
 import dataclasses
 import datetime as _dt
 import json
+import math
 import os
 import platform
 import subprocess
@@ -254,8 +255,8 @@ def check_counts(ap: argparse.ArgumentParser, args: argparse.Namespace) -> None:
         ap.error(f"--scenarios must be at least 1, not {args.scenarios}")
     if not 0 < args.memory_share <= 1:
         ap.error(f"--memory-share must be in (0, 1], not {args.memory_share}")
-    if args.timeout <= 0:
-        ap.error(f"--timeout must be positive, not {args.timeout}")
+    if not 0 < args.timeout < math.inf:
+        ap.error(f"--timeout must be positive and finite, not {args.timeout}")
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -316,8 +317,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         print("benchmark build failed", file=sys.stderr)
         return 1
     exe = ROOT / "target" / "release" / ("chronograph-bench.exe" if os.name == "nt" else "chronograph-bench")
-    run_id = args.run_id or f"{args.profile}-{_dt.datetime.now(_dt.UTC).strftime('%Y%m%dT%H%M%SZ')}"
-    out_dir = ROOT / "build" / "bench" / run_id
+    runs, stamp = ROOT / "build" / "bench", _dt.datetime.now(_dt.UTC).strftime("%Y%m%dT%H%M%SZ")
+    out_dir = runs / args.run_id if args.run_id else verify.new_directory(runs, f"{args.profile}-{stamp}")
+    run_id = args.run_id or out_dir.name
     raw = out_dir / "raw"
     raw.mkdir(parents=True, exist_ok=True)
     verify_mode = args.verify or ("sample" if args.profile == "target" else "all")

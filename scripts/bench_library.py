@@ -49,6 +49,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import verify
+
 ROOT = Path(__file__).resolve().parents[1]
 
 PROFILES: dict[str, dict[str, int]] = {
@@ -637,9 +640,10 @@ def summary(doc: dict[str, Any]) -> str:
 
 
 def driver(args: argparse.Namespace) -> int:
-    run_id = args.run_id or f"library-{args.profile}-{_dt.datetime.now(_dt.UTC):%Y%m%dT%H%M%SZ}"
-    out = ROOT / "build" / "bench" / run_id
+    runs, name = ROOT / "build" / "bench", f"library-{args.profile}-{_dt.datetime.now(_dt.UTC):%Y%m%dT%H%M%SZ}"
+    out = runs / args.run_id if args.run_id else verify.new_directory(runs, name)
     out.mkdir(parents=True, exist_ok=True)
+    run_id = args.run_id or out.name
     docs = {}
     for label, threads, with_nx in (("default", None, True), ("single", "1", False)):
         env = dict(os.environ)

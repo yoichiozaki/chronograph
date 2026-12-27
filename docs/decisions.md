@@ -2107,7 +2107,8 @@ order.
       nodes had taken half the work of a full validation (decision 69), and validated all of them then.
       Finding them can cost more than it saves. Validating them cannot, as a full validation does that too.
 109. **Evidence says how it was made, and a check comes to its end (second review of 0.5: #486, #487,
-    #499–#501, #505, #506, #513, #514, #519, #520, #525, #526, #530).** The checks that decision 89 had
+    #499–#501, #505, #506, #513, #514, #519, #520, #525, #526, #530; third: #577, #581–#584, #595, #596,
+    #602).** The checks that decision 89 had
     added looked at less than they claimed, and one of them could wait forever.
     - **A time limit holds for everything that comes from a command**, also for what it leaves behind. On
       Windows a job object has all of these processes, because a command starts suspended until it is in
@@ -2121,16 +2122,37 @@ order.
       have several times that, and a test compares the two. A mutant that is ended is not caught, because
       nobody knows what its run would have shown. Logs and summaries are written on the way, for a run
       that is ended from outside.
+    - **A check inside the script only computes and asks** (#581). It is a thread, and nobody can end a thread:
+      at the limit the run went on, and so did the command that the thread waited for. All commands of the script now
+      go through one function, which gives them what is left of the time of the check, and ends them. What
+      changes files is a command of its own, such as the installation for the coverage run. Rejected: a
+      process for every check (they use what the script has read), and a list of the running processes for the main
+      thread to end (the other thread could start the next one in between).
+    - **No two runs share a directory** (#582), of evidence, of kept artifacts or of a benchmark that names itself.
+      The time in a name is not enough: two runs of the same second wrote one summary and the same logs, and the
+      result of one stood in the evidence of the other. A run takes its name by making the directory, and a name
+      that is taken gets a number. Rejected: a random part or the process ID in every name, which people type and
+      sort. An explicit `--run-id` of a benchmark is written anew, as before.
     - **A package holds what git tracks, byte for byte, and what the build is known to add.** A list of
       required files had been forgotten when a module was added. Rejected: whatever lies in the source
       directory (maturin packs a stray file there, and the check would find it right), and the names alone (an
       earlier build has the same). The fingerprint of the evidence stays a list of inputs, as it covers
-      changes that are not committed.
+      changes that are not committed. **What an installer refuses, the check refuses** (#595), and says why
+      instead of failing with an exception. `RECORD` was read as pairs of name and digest, so a row that uv cannot
+      read passed. The rules come from a comparison with uv and pip on 43 altered wheels; they are written down
+      in the script, because the check runs without either.
     - **What is measured is read from what was checked.** The evaluation of the ontology matcher takes the
       documents from the bytes whose digest its report names. Rejected: a cache under the digest of its source
       and the version of the converter; reading everything again takes four seconds.
     - **A report is compared with its headline**: threads, environment, build of the library, graphs, profile
-      and seed of the library benchmark. What older runs did not record is not held against them.
+      and seed of the library benchmark. What older runs did not record is not held against them. And there is no
+      report of nothing (#577): settings that measure nothing are refused before the run, misspelled parts among
+      them, and an earlier report stays until everything that was asked for has been measured. The benchmark of
+      the cancellation accepted timeouts that the library refuses, and reported that every call was in time.
+      What a benchmark calls equal is equal as its own library sees it, Arrow tables with their schema (#583): the
+      two ways to export edges were compared after a conversion to lists, which hid other types and another
+      order. A bound in a report is rounded up and has its definition with it (#596): the largest difference from HiGHS
+      was called relative, although it is divided by max(1, |optimum|), and was above the published bound.
     - **The API reference is read from the sources and compared with the installed package**, names, kinds and
       defaults of all parameters. So the site needs no build of the extension, and a construct that the
       generator does not know cannot show a wrong call for long.

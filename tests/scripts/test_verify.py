@@ -4,8 +4,10 @@ defective ones, and the evidence fingerprint must change with every input."""
 
 from __future__ import annotations
 
+import ast
 import base64
 import contextlib
+import datetime
 import functools
 import hashlib
 import io
@@ -21,8 +23,10 @@ import time
 import tomllib
 import types
 import unittest
+import venv
 import warnings
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -52,6 +56,14 @@ def campaign_line(kind: str, histories: int) -> str:
         f"[campaign] {kind}_version_tree_histories: seed=20261220 histories_run={histories} edits=10 "
         "failing_edits=1 commits=5 sssp_incremental=1\n"
     )
+
+
+class Frozen(datetime.datetime):
+    """A clock that stands still, for runs that start in the same second."""
+
+    @classmethod
+    def now(cls, tz: datetime.tzinfo | None = None) -> Frozen:
+        return cls(2026, 12, 27, 0, 0, 58, tzinfo=tz)
 
 
 def check(evidence: verify.Evidence, output: str, parse: object = verify.cargo_test_counts) -> str | None:
@@ -116,6 +128,32 @@ class Execute(unittest.TestCase):
         self.assertIsNone(code)
         self.assertTrue(output.startswith("early\n\n[verify] TIMEOUT after 5s: the command had ended"), output)
         self.assertTrue(output.endswith("could not be ended within 1s and may still run"), output)
+
+    def test_a_command_of_the_script_itself_has_a_limit_too(self) -> None:
+        script = "import sys; print('\u00e9'); print('a warning', file=sys.stderr); sys.exit(3)"
+        done = verify.capture([sys.executable, "-I", "-X", "utf8", "-c", script])
+        self.assertEqual((done.stdout, done.stderr, done.returncode), ("\u00e9\n", "a warning\n", 3))
+        hanging = "import sys, time; print('locked', file=sys.stderr, flush=True); time.sleep(600)"
+        with (
+            mock.patch.object(verify, "COMMAND_LIMIT", 3),
+            self.assertRaisesRegex(TimeoutError, r"(?s)time\.sleep\(600\).*\nlocked\n.*TIMEOUT after 3s"),
+        ):
+            verify.capture([sys.executable, "-c", hanging])
+
+    def test_no_command_starts_without_a_limit(self) -> None:
+        for name in ("verify.py", "mutation_controls.py"):
+            tree = ast.parse((REAL_ROOT / "scripts" / name).read_text(encoding="utf-8"))
+            starting = {
+                function.name
+                for function in ast.walk(tree)
+                if isinstance(function, ast.FunctionDef)
+                for node in ast.walk(function)
+                if isinstance(node, ast.Call)
+                and re.match(
+                    r"subprocess\.(?!CompletedProcess|TimeoutExpired)|os\.(system|popen)", ast.unparse(node.func)
+                )
+            }
+            self.assertEqual(starting, {"process_tree"} if name == "verify.py" else set())
 
 
 class CargoEvidence(unittest.TestCase):
@@ -196,14 +234,10 @@ class UnittestEvidence(unittest.TestCase):
         self.assertEqual(verify.skip_reasons(output), ["it's optional"])
 
     def test_gil_skips_depend_on_the_interpreter_build(self) -> None:
-        py = Path(sys.executable)
-        gil = "no GIL to release" if verify.free_threaded(py) else "free-threaded CPython only"
-        other = "free-threaded CPython only" if gil == "no GIL to release" else "no GIL to release"
-        allowed = verify.python_suite_skips(py, numpy=True)
-        self.assertEqual(allowed, frozenset({gil}))
-        self.assertNotIn(other, allowed)
-        self.assertIn("numpy is not installed", verify.python_suite_skips(py))
-        self.assertIn("scipy is not installed", verify.python_suite_skips(py))
+        self.assertEqual(verify.python_suite_skips("3.13", numpy=True), {"free-threaded CPython only"})
+        self.assertEqual(verify.python_suite_skips("3.14t", numpy=True), {"no GIL to release"})
+        self.assertIn("numpy is not installed", verify.python_suite_skips("3.12"))
+        self.assertIn("scipy is not installed", verify.python_suite_skips("3.12"))
 
 
 class TestRequirements(unittest.TestCase):
@@ -234,8 +268,7 @@ class TestRequirements(unittest.TestCase):
                     with self.subTest(version, package=package):
                         self.assertEqual(row[column] == "required", package.lower() in installed)
             skips = {reason for row in self.rows for reason in re.findall(r"`([^`]+)`", row[column])}
-            with mock.patch.object(verify, "free_threaded", return_value=version.endswith("t")):
-                allowed = verify.python_suite_skips(Path("python"), numpy=version == verify.NUMPY_PYTHON)
+            allowed = verify.python_suite_skips(version, numpy=version == verify.NUMPY_PYTHON)
             self.assertEqual(skips, allowed, version)
 
     def test_the_python_tests_skip_for_no_other_reason(self) -> None:
@@ -289,8 +322,8 @@ class Interpreters(unittest.TestCase):
 
     def test_the_venv_interpreter_must_match_the_request(self) -> None:
         py = Path(sys.executable)
-        here = f"{sys.version_info.major}.{sys.version_info.minor}"
-        built = here + ("t" if verify.free_threaded(py) else "")
+        built = verify.this_python()
+        here = built.removesuffix("t")
         self.assertTrue(verify.check_interpreter(py, built)[0])
         wrong_build = here if built.endswith("t") else here + "t"
         ok, note = verify.check_interpreter(py, wrong_build)
@@ -444,6 +477,8 @@ class ArtifactMetadata(unittest.TestCase):
         description: str | None = None,
         changed: dict[str, bytes | None] | None = None,
         twice: tuple[str, ...] = (),
+        compression: int = zipfile.ZIP_DEFLATED,
+        around: tuple[bytes, bytes] = (b"", b""),
     ) -> str | None:
         """The problems that check_wheel finds, None for a wheel that passes. The description says everything that the
         headers must say: only headers count. RECORD has the files as `changed` leaves them, unless it is there."""
@@ -465,12 +500,14 @@ class ArtifactMetadata(unittest.TestCase):
             written[f"{info}/RECORD"] = record(written, f"{info}/RECORD")
         self.files = written
         file = io.BytesIO()
-        file.name = f"{self.release}-{name}.whl"
-        with zipfile.ZipFile(file, "w") as z, warnings.catch_warnings():
+        with zipfile.ZipFile(file, "w", compression) as z, warnings.catch_warnings():
             warnings.filterwarnings("ignore", "Duplicate name")
             for file_name in (*written, *twice):
                 z.writestr(file_name, written[file_name])
-        return self.problems(verify.check_wheel(file, family))  # type: ignore[arg-type]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / f"{self.release}-{name}.whl"
+            path.write_bytes(around[0] + file.getvalue() + around[1])
+            return self.problems(verify.check_wheel(path, family))
 
     def problems(self, result: tuple[bool, str]) -> str | None:
         ok, details = result
@@ -638,14 +675,75 @@ class ArtifactMetadata(unittest.TestCase):
         path = f"{self.info}/RECORD"
         files = {name: x for name, x in self.files.items() if name != path}
         module = "chronograph/_arrow.py"
-        for name, listed in (
-            (module, {n: x for n, x in files.items() if n != module}),
-            (module, {**files, module: b"other\n"}),
-            ("chronograph/spare.py", {**files, "chronograph/spare.py": b""}),
+        for problem, listed in (
+            (f"RECORD does not list {module}", {n: x for n, x in files.items() if n != module}),
+            (f"RECORD is wrong about {module}: sha256=", {**files, module: b"python/chronograph/_arrow.pi\n"}),
+            ("RECORD lists 'chronograph/spare.py', which is not there", {**files, "chronograph/spare.py": b""}),
         ):
-            with self.subTest(name, size=len(listed)):
-                problem = f"PROBLEMS: RECORD is wrong about {name}"
-                self.assertEqual(self.wheel(changed={path: record(listed, path)}), problem)
+            with self.subTest(problem):
+                found = self.wheel(changed={path: record(listed, path)}) or ""
+                self.assertTrue(found.startswith(f"PROBLEMS: {problem}"), found)
+                self.assertNotIn(";", found)
+
+    def test_a_record_that_an_installer_may_refuse_is_a_problem(self) -> None:
+        # What uv 0.14 and pip 26.3 make of these was tried out: uv refuses the rows that are not of three fields,
+        # the sizes that are no numbers and what is not UTF-8.
+        self.assertIsNone(self.wheel())
+        path, module = f"{self.info}/RECORD", "chronograph/_arrow.py"
+        good, files = self.files[path].decode(), {name: x for name, x in self.files.items() if name != path}
+        digest = verify.record_digest(self.files[module])
+        row, size = next(line for line in good.splitlines() if line.startswith(module)), len(self.files[module])
+        end = len(good.splitlines()) + 1
+        self.assertEqual(row, f"{module},{digest},{size}")
+        wrong = f"RECORD is wrong about {module}: "
+        for name, text, problem in (
+            ("two fields", good.replace(row, f"{module},{digest}"), "RECORD: row 2 has 2 fields, not 3: "),
+            ("four fields", good.replace(row, f"{row},x"), "RECORD: row 2 has 4 fields, not 3: "),
+            ("one field", good.replace(row, module), "RECORD: row 2 has 1 fields, not 3: "),
+            ("a blank row", good.replace(row, f"{row}\n"), "RECORD: row 3 has 0 fields, not 3: []"),
+            ("a blank row at the end", f"{good}\n\n", f"RECORD: row {end} has 0 fields, not 3: []"),
+            ("the same row twice", good.replace(row, f"{row}\n{row}"), f"RECORD lists {module} 2 times"),
+            ("two sizes", good.replace(row, f"{row}\n{row}0"), f"RECORD lists {module} 2 times; {wrong}"),
+            (
+                "another size",
+                good.replace(row, f"{module},{digest},0"),
+                f"{wrong}{digest},0 instead of {digest},{size}",
+            ),
+            ("no size", good.replace(row, f"{module},{digest},"), f"{wrong}{digest}, instead of {digest},{size}"),
+            ("no number", good.replace(row, f"{module},{digest},many"), f"{wrong}{digest},many instead of "),
+            ("no digest", good.replace(row, f"{module},,{size}"), f"{wrong},{size} instead of "),
+            (
+                "itself with a size",
+                good.replace(f"{path},,", f"{path},,1"),
+                f"RECORD is wrong about {path}: ,1 instead of ,",
+            ),
+            ("itself left out", good.replace(f"{path},,", ""), f"RECORD does not list {path}"),
+            ("an open quote", good.replace(row, f'"{row}'), "RECORD cannot be read: unexpected end of data"),
+            ("nothing", "", "RECORD does not list "),
+            ("not UTF-8", None, "RECORD cannot be read: 'utf-8' codec can't decode byte 0xff"),
+        ):
+            with self.subTest(name):
+                data = (
+                    good.replace(module, "\udcff").encode(errors="surrogateescape") if text is None else text.encode()
+                )
+                found = self.wheel(changed={path: data}) or ""
+                self.assertTrue(found.startswith(f"PROBLEMS: {problem}"), found)
+        # A name that needs quotes is one all the same.
+        odd = 'chronograph/a "b",c.py'
+        quoted = record({**files, odd: b""}, path).decode().replace(odd, '"chronograph/a ""b"",c.py"')
+        self.assertEqual(self.wheel(changed={odd: b"", path: quoted.encode()}), f"PROBLEMS: unexpected {odd}")
+
+    def test_an_archive_that_an_installer_may_refuse_is_a_problem(self) -> None:
+        # uv refuses all of these; zipfile, and pip with it, puts up with the first two.
+        for around in ((b"junk", b""), (b"", b"junk")):
+            self.assertEqual(self.wheel(around=around), "PROBLEMS: bytes before or after the archive")
+        method = "PROBLEMS: compression methods [12], which not every installer knows"
+        self.assertEqual(self.wheel(compression=zipfile.ZIP_BZIP2), method)
+        self.assertIsNone(self.wheel(compression=zipfile.ZIP_STORED))
+        for name in ("METADATA", "WHEEL"):
+            self.assertIsNone(self.wheel())
+            data = self.files[f"{self.info}/{name}"] + b"\xff\n"
+            self.assertEqual(self.wheel(changed={f"{self.info}/{name}": data}), f"PROBLEMS: {name} is not UTF-8")
 
     def sdist(
         self,
@@ -896,6 +994,29 @@ class Fingerprint(unittest.TestCase):
         data = b"".join(name.encode() + b"\0" + INPUTS[name].encode() + b"\0" for name in names)
         self.assertEqual(verify.source_fingerprint(root)["sha256"], hashlib.sha256(data).hexdigest())
 
+    def test_what_git_does_not_say_is_unknown(self) -> None:
+        def said(root: Path) -> tuple[object, object]:
+            info = verify.source_fingerprint(root)
+            return info["git_head"], info["git_dirty_entries"]
+
+        root = self.checkout()
+        (root / ".git").write_text("gitdir: nowhere\n", encoding="utf-8")
+        self.assertEqual(said(root), (None, None))
+        (root / ".git").unlink()
+
+        def git(*query: str) -> str:
+            command = ["git", "-C", str(root), "-c", "user.name=x", "-c", "user.email=x@example.org", *query]
+            return subprocess.run(command, check=True, capture_output=True, text=True).stdout
+
+        git("init", "-q")
+        entries = len(git("status", "--porcelain").splitlines())
+        self.assertGreater(entries, 10)
+        self.assertEqual(said(root), (None, entries))  # a branch without a commit
+        git("commit", "-q", "--allow-empty", "-m", "first")
+        self.assertEqual(said(root), (git("rev-parse", "HEAD").strip(), entries))
+        with mock.patch.object(verify, "capture", side_effect=TimeoutError):
+            self.assertEqual(said(root), (None, None))
+
     def test_every_file_of_the_repository_is_covered_or_known_to_be_unread(self) -> None:
         listed = subprocess.run(["git", "ls-files", "-z"], cwd=REAL_ROOT, capture_output=True, check=True).stdout
         tracked = {name for name in listed.decode().split("\0") if name and (REAL_ROOT / name).is_file()}
@@ -1016,30 +1137,132 @@ class RunnerGate(unittest.TestCase):
         self.assertEqual(log, "so far\nso far UNFINISHED 1\n")
         self.assertEqual((self.summary()["result"], len(self.summary()["steps"])), ("PASS", 2))
 
+    def works(self, beat: Path) -> list[str]:
+        """A command that starts another one, which shows by the file `beat` that it is alive."""
+        work = (
+            "import pathlib, time\nprint('so far', flush=True)\n"
+            f"while True:\n    pathlib.Path({str(beat)!r}).touch()\n    time.sleep(0.05)\n"
+        )
+        return [sys.executable, "-c", f"import subprocess, sys\nsubprocess.run([sys.executable, '-c', {work!r}])\n"]
+
+    def assert_gone(self, beat: Path) -> None:
+        """The command had begun, and nothing of it is left."""
+        beat.unlink()
+        time.sleep(1)
+        self.assertFalse(beat.exists())
+
+    def test_a_check_that_hangs_leaves_no_command_behind(self) -> None:
+        beat = verify.ROOT / "beat"
+
+        def stubborn() -> tuple[bool, str]:
+            # It goes on after its command was ended, and could start others for ever.
+            while True:
+                with contextlib.suppress(TimeoutError):
+                    verify.capture(self.works(beat))
+                if release.wait(0.05):
+                    return True, "all is well"
+
+        release = threading.Event()
+        self.addCleanup(release.set)
+        self.runner.limit = 3
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertFalse(self.runner.check("hangs", stubborn))
+            self.assert_gone(beat)
+            self.assertTrue(self.runner.check("next", lambda: (verify.capture([sys.executable, "-V"]).stdout > "", "")))
+        step = self.runner.results[0]
+        self.assertEqual((step.status, step.mandatory), ("ERROR", True))
+        log = (verify.ROOT / step.log).read_text(encoding="utf-8")
+        self.assertRegex(log, r"(?s)^TIMEOUT after 3s: \S.*\nso far\n")
+
+    def test_a_check_that_puts_up_with_the_end_of_its_command_has_no_result(self) -> None:
+        def content() -> tuple[bool, str]:
+            with contextlib.suppress(TimeoutError):
+                verify.capture([sys.executable, "-c", "import time; time.sleep(600)"])
+            return True, "all is well"
+
+        self.runner.limit = 1
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertFalse(self.runner.check("content", content))
+        self.assertEqual(self.runner.results[0].status, "ERROR")
+
     def test_a_run_that_is_ended_leaves_no_process_behind(self) -> None:
         # Its command would go on without anybody who watches the time limit.
-        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
-            beat = Path(tmp) / "beat"
-            work = f"import pathlib, time\nwhile True:\n    pathlib.Path({str(beat)!r}).touch()\n    time.sleep(0.05)\n"
-            command = f"import subprocess, sys\nsubprocess.run([sys.executable, '-c', {work!r}])\n"
-            script = (
-                f"import os, pathlib, sys\nsys.path.insert(0, {str(REAL_ROOT / 'scripts')!r})\nimport verify\n"
-                f"verify.ROOT = pathlib.Path({tmp!r})\nverify.EVIDENCE_ROOT = verify.ROOT / 'evidence'\n"
-                "verify.toolchain_environment = lambda: (dict(os.environ), 'fixture')\n"
-                f"verify.profile_quick = lambda r: r.run('works', [sys.executable, '-c', {command!r}])\n"
-                "verify.main(['--profile', 'quick'])\n"
-            )
-            run = subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            deadline = time.monotonic() + 60
-            while not beat.exists() and time.monotonic() < deadline:
-                time.sleep(0.05)
-            self.assertTrue(beat.exists())
-            run.terminate()
-            self.assertNotEqual(run.wait(60), 0)
-            time.sleep(0.5)
-            beat.unlink()
-            time.sleep(1.5)
-            self.assertFalse(beat.exists())
+        for how in ("r.run('works', command)", "r.check('works', lambda: (verify.capture(command).stdout == '', ''))"):
+            with self.subTest(how), tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+                beat = Path(tmp) / "beat"
+                script = (
+                    f"import os, pathlib, sys\nsys.path.insert(0, {str(REAL_ROOT / 'scripts')!r})\nimport verify\n"
+                    f"verify.ROOT = pathlib.Path({tmp!r})\nverify.EVIDENCE_ROOT = verify.ROOT / 'evidence'\n"
+                    "verify.toolchain_environment = lambda: (dict(os.environ), 'fixture')\n"
+                    f"command = {self.works(beat)!r}\n"
+                    f"verify.profile_quick = lambda r: {how}\n"
+                    "verify.main(['--profile', 'quick'])\n"
+                )
+                quiet = subprocess.DEVNULL
+                run = subprocess.Popen([sys.executable, "-c", script], stdout=quiet, stderr=quiet)
+                deadline = time.monotonic() + 60
+                while not beat.exists() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertTrue(beat.exists())
+                run.terminate()
+                self.assertNotEqual(run.wait(60), 0)
+                time.sleep(0.5)
+                self.assert_gone(beat)
+
+    def test_runs_of_the_same_second_share_nothing(self) -> None:
+        def start(name: str) -> verify.Runner:
+            return verify.Runner("dist", dict(os.environ), name)
+
+        with mock.patch.object(verify._dt, "datetime", Frozen):
+            runs = [start("A"), start("B")]
+            with ThreadPoolExecutor(8) as pool:
+                more = list(pool.map(start, map(str, range(24))))
+        self.assertEqual([r.out_dir.name for r in runs], ["dist-20261227T000058Z", "dist-20261227T000058Z-2"])
+        self.assertEqual(len({r.out_dir for r in [*runs, *more]}), 26)
+        wheel = verify.ROOT / "a.whl"
+        with contextlib.redirect_stdout(io.StringIO()):
+            for runner, good in zip(runs, (False, True), strict=True):
+                runner.check("inner", lambda ok=good: (ok, "okay" if ok else "not okay"))
+                wheel.write_text(runner.toolchain_note, encoding="utf-8")
+                verify.keep_artifacts(runner, [wheel])
+                runner.finish()
+        for runner, status, log in zip(runs, ("FAIL", "PASS"), ("not okay", "okay"), strict=True):
+            summary = json.loads((runner.out_dir / "summary.json").read_text(encoding="utf-8"))
+            self.assertEqual((summary["result"], summary["toolchain"]), (status, runner.toolchain_note))
+            self.assertEqual((verify.ROOT / summary["steps"][0]["log"]).read_text(encoding="utf-8"), log)
+            # The files that were kept are those of the run and of their sums.
+            kept = verify.ROOT / summary["artifacts_kept"]
+            content = (kept / "a.whl").read_bytes()
+            self.assertEqual(content, runner.toolchain_note.encode())
+            line = f"{hashlib.sha256(content).hexdigest()}  a.whl\n"
+            for place in (kept, runner.out_dir):
+                self.assertEqual((place / "SHA256SUMS").read_text(encoding="utf-8"), line)
+
+    def test_the_instrumented_extension_is_installed_with_the_package(self) -> None:
+        package, library = verify.ROOT / "python" / "chronograph", verify.ROOT / "built module"
+        (package / "__pycache__").mkdir(parents=True)
+        (package / "__pycache__" / "x.pyc").touch()
+        (package / "__init__.py").write_text("__version__ = '1.2'\n", encoding="utf-8")
+        library.write_bytes(b"machine code")
+        venv.create(verify.ROOT / "venv")
+        py = verify.venv_python(verify.ROOT / "venv")
+        with contextlib.redirect_stdout(io.StringIO()):
+            for expected in (True, False):  # the second time the package is there, and the step says so
+                done = verify.install_instrumented(self.runner, py, library, verify.ROOT, self.runner.env)
+                self.assertEqual(
+                    done, expected, (verify.ROOT / self.runner.results[-1].log).read_text(encoding="utf-8")
+                )
+        look = (
+            "import chronograph, importlib.metadata, pathlib\n"
+            "print(importlib.metadata.version('chronograph-vg'), chronograph.__version__)\n"
+            "for file in sorted(pathlib.Path(chronograph.__file__).parent.iterdir()):\n"
+            "    print(file.stem, file.read_bytes() if file.is_file() else '')\n"
+        )
+        native = "_native" if os.name == "nt" else "_native.abi3"
+        self.assertEqual(
+            verify.capture([py, "-I", "-B", "-c", look]).stdout.replace("__pycache__ \n", ""),
+            f"1.2 1.2\n__init__ {(package / '__init__.py').read_bytes()!r}\n{native} b'machine code'\n",
+        )
 
 
 class SiteTests(unittest.TestCase):
@@ -1116,7 +1339,7 @@ class DependencyChecks(unittest.TestCase):
 
     def inventory(self) -> tuple[bool, str, list[dict[str, Any]]]:
         runner = types.SimpleNamespace(env={}, out_dir=self.root)
-        with mock.patch.object(verify.subprocess, "run", side_effect=self.metadata):
+        with mock.patch.object(verify, "capture", side_effect=self.metadata):
             ok, note = verify.license_inventory(runner, self.workspaces)  # type: ignore[arg-type]
         return ok, note, json.loads((self.root / "licenses-cargo.json").read_text(encoding="utf-8"))
 

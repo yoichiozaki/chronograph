@@ -21,9 +21,9 @@ import unittest
 import warnings
 from collections.abc import Callable
 from typing import Any
-from unittest import mock
 
 import chronograph as cg
+from _modules import replaced_modules
 from chronograph import ontology, rdf, shacl, sparql
 from test_arguments import overriding
 
@@ -643,7 +643,7 @@ class WithoutRdflib(unittest.TestCase):
     def test_errors(self) -> None:
         s = rdf.parse("", "nt")
         workspace: Any = s.branch()
-        with mock.patch.dict(sys.modules, {"rdflib": None}):  # importing it fails
+        with replaced_modules({"rdflib": None}):  # importing it fails
             with self.assertRaisesRegex(ImportError, r"^to_rdflib requires rdflib \(pip install rdflib\)$"):
                 rdf.to_rdflib(s)
             with self.assertRaisesRegex(TypeError, "^snapshot must be a Snapshot, not Graph"):

@@ -15,11 +15,12 @@ Profiles
          from the unpacked archive, an external Cargo consumer), SHA-256 sums.
   bench  benchmark smoke + standard profiles (optional target) via scripts/bench.py.
 
-Every profile writes build/evidence/<profile>-<UTC timestamp>/summary.json and exits nonzero
-if a mandatory step fails, errors, cannot run, or exits 0 without the evidence it must produce
-(INCOMPLETE: no recognized test summary, no executed test, an unexplained skip, a wrong contract
-total, missing campaign counters). A step that hangs is ended at its time limit with all its
-processes (ERROR), and the next one runs. Only the Python standard library is used.
+Every profile writes build/evidence/<profile>-<UTC timestamp>/summary.json (with a number at the
+end if another run has the same second) and exits nonzero if a mandatory step fails, errors,
+cannot run, or exits 0 without the evidence it must produce (INCOMPLETE: no recognized test
+summary, no executed test, an unexplained skip, a wrong contract total, missing campaign
+counters). A step that hangs is ended at its time limit with all its processes (ERROR), and the
+next one runs. Only the Python standard library is used.
 """
 
 from __future__ import annotations
@@ -35,6 +36,7 @@ import hashlib
 import io
 import itertools
 import json
+import math
 import os
 import platform
 import re
@@ -52,7 +54,7 @@ from collections import Counter
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 ROOT = Path(__file__).resolve().parents[1]
 EVIDENCE_ROOT = ROOT / "build" / "evidence"
@@ -240,6 +242,8 @@ Evidence = CargoTests | UnitTests
 # long ones 18; tests/scripts/test_ci_matrix.py compares the limits with those of the jobs.
 STEP_LIMIT = 30 * 60
 LONG_STEP_LIMIT = 60 * 60
+# For a command that the script needs itself, outside of every step (capture()).
+COMMAND_LIMIT = 5 * 60
 # How long the processes of a command may take to end once they are told to.
 ENDING = 10
 # The exit code of a command that was ended.
@@ -329,26 +333,45 @@ def end_by_exception() -> None:
             signal.signal(getattr(signal, name), end)
 
 
-def joined(thread: threading.Thread, timeout: float) -> bool:
+class Limit:
+    """A time limit that has begun. A check shares one with its commands (Runner.check(), capture())."""
+
+    def __init__(self, seconds: float) -> None:
+        self.seconds = seconds
+        self.end = time.monotonic() + seconds
+        # Whether a command of the check runs, and the one that was ended at the limit, with its output.
+        self.busy = False
+        self.ended = ""
+
+    def left(self) -> float:
+        return self.end - time.monotonic()
+
+
+def joined(thread: threading.Thread, limit: Limit) -> bool:
     """Waits for the end of a thread and returns whether it came in time. The wait has pieces, because on Windows
-    nobody hears Ctrl+C in one."""
-    deadline = time.monotonic() + timeout
-    while thread.is_alive() and (left := deadline - time.monotonic()) > 0:
+    nobody hears Ctrl+C in one, and because somebody can take the rest of the time away."""
+    while thread.is_alive() and (left := limit.left()) > 0:
         thread.join(min(left, 1.0))
     return not thread.is_alive()
 
 
 def execute(
-    argv: list[str], cwd: Path, env: dict[str, str], timeout: float, log: Path | None = None
+    argv: list[str],
+    cwd: Path,
+    env: dict[str, str],
+    timeout: float | Limit,
+    log: Path | None = None,
+    stderr: int | IO[bytes] = subprocess.STDOUT,
 ) -> tuple[str, int | None]:
     """The output of a command and its exit code; after a timeout what it printed until then, and None.
 
     A command is at its end when nobody writes its output any more, so the limit holds for the processes that it
     leaves behind as well. They are ended with it. If one of them stays, the result does not wait for it: it says so
     and has the output until then. The file `log` gets the output as it comes, in case somebody ends this process."""
-    options = {"cwd": cwd, "env": env, "stdout": subprocess.PIPE, "stderr": subprocess.STDOUT, "bufsize": 0}
+    limit = timeout if isinstance(timeout, Limit) else Limit(timeout)
+    options = {"cwd": cwd, "env": env, "stdout": subprocess.PIPE, "stderr": stderr, "bufsize": 0}
     with process_tree(argv, **options) as (proc, end):
-        pipe, pieces, start, note = proc.stdout, [], time.monotonic(), ""
+        pipe, pieces, note = proc.stdout, [], ""
 
         def read() -> None:
             with pipe, open(log or os.devnull, "wb", buffering=0) as file:
@@ -360,9 +383,9 @@ def execute(
         reader = threading.Thread(target=read, daemon=True)
         reader.start()
         try:
-            if not joined(reader, timeout):
-                raise subprocess.TimeoutExpired(argv, timeout)
-            proc.wait(max(0.0, start + timeout - time.monotonic()))
+            if not joined(reader, limit):
+                raise subprocess.TimeoutExpired(argv, limit.seconds)
+            proc.wait(max(0.0, limit.left()))
             code: int | None = proc.returncode
         except BaseException as e:
             for _ in range(10 * ENDING):
@@ -374,13 +397,59 @@ def execute(
                 proc.wait(ENDING)
             if not isinstance(e, subprocess.TimeoutExpired):
                 raise
-            code, note = None, f"\n[verify] TIMEOUT after {timeout}s"
+            code, note = None, f"\n[verify] TIMEOUT after {limit.seconds}s"
             if proc.returncode not in (None, KILLED):
                 note += f": the command had ended (exit code {proc.returncode}), a process that it left behind had not"
             if reader.is_alive():
                 note += f"\n[verify] a process of the command could not be ended within {ENDING}s and may still run"
     output = io.TextIOWrapper(io.BytesIO(b"".join(pieces)), encoding="utf-8", errors="replace").read()
     return output + note, code
+
+
+# The time limit of the check that runs in a thread, for its commands.
+CHECK = threading.local()
+
+
+def capture(
+    argv: Sequence[object], *, cwd: Path = ROOT, env: dict[str, str] | None = None
+) -> subprocess.CompletedProcess[str]:
+    """The result of a short command that the script needs itself, with its output and its errors apart. All such
+    commands run here, because a thread cannot end the one that it waits for: within a check a command has the time
+    that is left of the check, otherwise COMMAND_LIMIT. At the limit it is ended with all its processes, and that is a
+    TimeoutError. So is the start of a command when no time is left."""
+    args = [str(a) for a in argv]
+    env = os.environ.copy() if env is None else env
+    exe = shutil.which(args[0], path=env.get("PATH")) or args[0]
+    limit: Limit = getattr(CHECK, "limit", None) or Limit(COMMAND_LIMIT)
+    # Before the look at the time: Runner.check() takes the time away and then waits as long as this is set.
+    limit.busy = True
+    try:
+        if limit.left() <= 0:
+            raise TimeoutError(f"no time is left for {shlex.join(args)}")
+        with tempfile.TemporaryFile() as errors:
+            output, code = execute([exe, *args[1:]], cwd, env, limit, stderr=errors)
+            errors.seek(0)
+            said = errors.read().decode(errors="replace").replace("\r\n", "\n")
+        if code is None:
+            limit.ended = f"{shlex.join(args)}\n{said}{output}"
+            raise TimeoutError(limit.ended)
+    finally:
+        limit.busy = False
+    return subprocess.CompletedProcess(args, code, output, said)
+
+
+def new_directory(parent: Path, name: str) -> Path:
+    """Makes a directory that no other run has: a name that is taken gets a number. The time in a name is not enough,
+    for two runs can start in the same second."""
+    parent.mkdir(parents=True, exist_ok=True)
+    path, number = parent / name, 1
+    while True:
+        try:
+            path.mkdir()
+            return path
+        except FileExistsError:
+            number += 1
+            path = parent / f"{name}-{number}"
 
 
 class Runner:
@@ -394,8 +463,7 @@ class Runner:
         self.env = env
         self.toolchain_note = toolchain_note
         self.limit = limit
-        self.out_dir = EVIDENCE_ROOT / f"{profile}-{stamp}"
-        self.out_dir.mkdir(parents=True, exist_ok=True)
+        self.out_dir = new_directory(EVIDENCE_ROOT, f"{profile}-{stamp}")
         self.results: list[StepResult] = []
         self.extra: dict[str, object] = {}
         self._write_summary("UNFINISHED")
@@ -467,12 +535,16 @@ class Runner:
         return result
 
     def check(self, name: str, fn: Callable[[], tuple[bool, str]], *, mandatory: bool = True) -> bool:
-        """Records an in-process check; `fn` returns (ok, details). At the time limit the run goes on without it."""
+        """Records an in-process check; `fn` returns (ok, details). At the time limit its command is ended, and it
+        cannot start another one (capture()). A thread cannot be ended: the run goes on without it. So a check
+        computes, and what changes anything is a step of its own (run())."""
         print(f"[verify] {name}", flush=True)
         start = time.perf_counter()
+        limit = Limit(self.limit)
         outcome: list[tuple[str, str]] = []
 
         def work() -> None:
+            CHECK.limit = limit
             try:
                 ok, details = fn()
                 outcome.append(("PASS" if ok else "FAIL", details))
@@ -481,8 +553,17 @@ class Runner:
 
         worker = threading.Thread(target=work, daemon=True)
         worker.start()
-        done = joined(worker, self.limit)
-        status, details = outcome[0] if done else ("ERROR", f"TIMEOUT after {self.limit}s")
+        try:
+            done = joined(worker, limit)
+        finally:
+            # Also when somebody ends the run, whose command would go on elsewhere than on Windows.
+            limit.end = -math.inf
+            while limit.busy:
+                worker.join(0.1)
+        if done and not limit.ended:
+            status, details = outcome[0]
+        else:
+            status, details = "ERROR", f"TIMEOUT after {limit.seconds}s{limit.ended and ': ' + limit.ended}"
         log_path = self._log_path(name)
         log_path.write_text(details, encoding="utf-8")
         self._record(
@@ -633,10 +714,14 @@ def source_fingerprint(root: Path = ROOT) -> dict[str, object]:
     info: dict[str, object] = {"sha256": digest.hexdigest(), "files": len(files)}
     git = shutil.which("git")
     if git and (root / ".git").exists():
-        head = subprocess.run([git, "rev-parse", "HEAD"], cwd=root, capture_output=True, text=True, check=False)
-        dirty = subprocess.run([git, "status", "--porcelain"], cwd=root, capture_output=True, text=True, check=False)
-        info["git_head"] = head.stdout.strip() or None
-        info["git_dirty_entries"] = len([line for line in dirty.stdout.splitlines() if line.strip()])
+        info |= {"git_head": None, "git_dirty_entries": None}  # what stays if git fails or hangs
+        with contextlib.suppress(TimeoutError):
+            head = capture([git, "rev-parse", "HEAD"], cwd=root)
+            if head.returncode == 0:
+                info["git_head"] = head.stdout.strip()
+            status = capture([git, "status", "--porcelain"], cwd=root)
+            if status.returncode == 0:
+                info["git_dirty_entries"] = len(status.stdout.splitlines())
     return info
 
 
@@ -646,22 +731,9 @@ def msvc_linker_available() -> bool:
     )
     if not vswhere.exists():
         return False
-    proc = subprocess.run(
-        [
-            str(vswhere),
-            "-latest",
-            "-products",
-            "*",
-            "-requires",
-            "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
-            "-property",
-            "installationPath",
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    return bool(proc.stdout.strip())
+    tools = "Microsoft.VisualStudio.Component.VC.Tools.x86.x64"
+    query = ["-latest", "-products", "*", "-requires", tools, "-property", "installationPath"]
+    return bool(capture([vswhere, *query]).stdout.strip())
 
 
 def find_mingw_bin() -> Path | None:
@@ -1148,8 +1220,9 @@ def repository_files(*places: str) -> dict[str, bytes]:
     names = fingerprint_files(ROOT)
     git = shutil.which("git")
     if git and (ROOT / ".git").exists():
-        command = [git, "ls-files", "-z", "--", *places]
-        names = subprocess.run(command, cwd=ROOT, capture_output=True, check=True).stdout.decode().split("\0")
+        listed = capture([git, "ls-files", "-z", "--", *places], cwd=ROOT)
+        listed.check_returncode()
+        names = listed.stdout.split("\0")
     below = tuple(f"{place}/" for place in places)
     return {name: (ROOT / name).read_bytes() for name in names if name in places or name.startswith(below)}
 
@@ -1177,18 +1250,49 @@ def record_digest(data: bytes) -> str:
     return "sha256=" + base64.urlsafe_b64encode(hashlib.sha256(data).digest()).decode().rstrip("=")
 
 
+def check_record(record: bytes, path: str, files: Mapping[str, bytes]) -> list[str]:
+    """What is wrong with the RECORD at ``path`` in a wheel with these ``files``: a row of three fields must list each
+    of them once, by name, digest and size, and the file itself without the last two. Installers refuse a wheel for a
+    row that they cannot read, and PyPI refuses one with files that are not listed."""
+    try:
+        rows = list(csv.reader(io.StringIO(record.decode(), newline=""), strict=True))
+    except (UnicodeDecodeError, csv.Error) as e:
+        return [f"RECORD cannot be read: {e}"]
+    problems = [
+        f"RECORD: row {n} has {len(row)} fields, not 3: {row}" for n, row in enumerate(rows, 1) if len(row) != 3
+    ]
+    times = Counter(row[0] for row in rows if row)
+    problems += [f"RECORD lists {name} {n} times" for name, n in sorted(times.items()) if n > 1]
+    problems += [f"RECORD does not list {name}" for name in sorted(files.keys() - times.keys())]
+    problems += [f"RECORD lists {name!r}, which is not there" for name in sorted(times.keys() - files.keys())]
+    expected = {name: [name, record_digest(x), str(len(x))] for name, x in files.items()} | {path: [path, "", ""]}
+    return problems + [
+        f"RECORD is wrong about {row[0]}: {','.join(row[1:])} instead of {','.join(expected[row[0]][1:])}"
+        for row in rows
+        if len(row) == 3 and row[0] in files and row != expected[row[0]]
+    ]
+
+
 def check_wheel(wheel: Path, family: str = "abi3") -> tuple[bool, str]:
     """Whether a wheel is what the project declares: the file name of its family, the same tags in WHEEL, the metadata,
     a description that stands alone, and exactly the files of the Python package, one extension module for these tags,
-    the license files and the records of the build, with their digests in RECORD."""
+    the license files and the records of the build, with their digests and sizes in RECORD."""
     release = release_name()
-    with zipfile.ZipFile(wheel) as z:
-        found = [(entry.filename, z.read(entry)) for entry in z.infolist()]
+    data = wheel.read_bytes()
+    with zipfile.ZipFile(io.BytesIO(data)) as z:
+        entries = z.infolist()
+        found = [(entry.filename, z.read(entry)) for entry in entries]
     files = dict(found)
     infos = sorted({name.split("/")[0] for name in files if ".dist-info/" in name})
     info = infos[0] if infos else ""
-    text = {name: files.get(f"{info}/{name}", b"").decode() for name in ("METADATA", "WHEEL", "RECORD")}
-    problems = []
+    records = {name: files.get(f"{info}/{name}", b"") for name in ("METADATA", "WHEEL", "RECORD")}
+    text = {name: x.decode(errors="replace") for name, x in records.items()}
+    problems = [f"{name} is not UTF-8" for name in ("METADATA", "WHEEL") if text[name].encode() != records[name]]
+    # uv refuses a wheel for either. The first file must be at the start, and the end record (22 bytes) at the end.
+    if min((entry.header_offset for entry in entries), default=0) > 0 or data[-22:-18] != b"PK\5\6":
+        problems.append("bytes before or after the archive")
+    if other := sorted({entry.compress_type for entry in entries} - {zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED}):
+        problems.append(f"compression methods {other}, which not every installer knows")
     python, abi = wheel_tags(family)
     name = WHEEL_NAME.fullmatch(wheel.name)
     if name is None or name.groups()[:3] != (release, python, abi):
@@ -1211,10 +1315,8 @@ def check_wheel(wheel: Path, family: str = "abi3") -> tuple[bool, str]:
     source |= {f"{info}/licenses/{name}": x for name, x in repository_files(*LICENSE_FILES).items()}
     made = (*modules[:1], *(f"{info}/{name}" for name in ("METADATA", "WHEEL", "RECORD", SBOM)))
     problems += check_files(found, source, made)
-    # Installers copy what RECORD lists, and PyPI refuses a wheel with other files.
-    listed = {tuple(row[:2]) for row in csv.reader(text["RECORD"].splitlines())}
-    written = {(name, "" if name == f"{info}/RECORD" else record_digest(x)) for name, x in files.items()}
-    problems += [f"RECORD is wrong about {name}" for name in sorted({row[0] for row in listed ^ written})]
+    if f"{info}/RECORD" in files:
+        problems += check_record(records["RECORD"], f"{info}/RECORD", files)
     details = "files:\n  " + "\n  ".join(files) + "\n" + "\n".join(f"{n}:\n{t}" for n, t in text.items())
     return (not problems, ("PROBLEMS: " + "; ".join(problems) + "\n" if problems else "") + details)
 
@@ -1336,24 +1438,20 @@ def install_test_requirements(r: Runner, py: Path, label: str) -> bool:
     )
 
 
-def python_suite_skips(py: Path, *, numpy: bool = False) -> frozenset[str]:
-    """Skip reasons the Python suite may report under interpreter `py`: a missing package of
-    ONE_PYTHON (unless ``numpy`` requires them), the GIL checks of test_threads.py, which run only
-    on free-threaded builds, and the GIL-release check of test_repository.py, which has no GIL to
+def python_suite_skips(version: str, *, numpy: bool = False) -> frozenset[str]:
+    """Skip reasons the Python suite may report under CPython `version` ("3.13", "3.14t", ...): a missing
+    package of ONE_PYTHON (unless ``numpy`` requires them), the GIL checks of test_threads.py, which run
+    only on free-threaded builds, and the GIL-release check of test_repository.py, which has no GIL to
     observe there."""
     allowed = set() if numpy else {f"{package.lower()} is not installed" for package in ONE_PYTHON}
-    allowed.add("no GIL to release" if free_threaded(py) else "free-threaded CPython only")
+    allowed.add("no GIL to release" if version.endswith("t") else "free-threaded CPython only")
     return frozenset(allowed)
 
 
-def free_threaded(py: Path) -> bool:
-    probe = subprocess.run(
-        [py, "-I", "-c", "import sysconfig; print(sysconfig.get_config_var('Py_GIL_DISABLED'))"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    return probe.stdout.strip() == "1"
+def this_python() -> str:
+    """The version of the interpreter that runs this script, as in PYTHONS."""
+    free_threaded = sysconfig.get_config_var("Py_GIL_DISABLED")
+    return f"{sys.version_info.major}.{sys.version_info.minor}{'t' if free_threaded else ''}"
 
 
 def uv_python_request(version: str) -> str:
@@ -1369,17 +1467,14 @@ def uv_python_request(version: str) -> str:
 def check_interpreter(py: Path, version: str) -> tuple[bool, str]:
     """Whether venv interpreter `py` is the CPython build `version` names (minor version, and
     free-threaded exactly when the request ends in `t`)."""
-    probe = subprocess.run(
+    probe = capture(
         [
             py,
             "-I",
             "-c",
             "import sys, sysconfig; v = sys.version_info; "
             "print(f\"{v.major}.{v.minor}{'t' if sysconfig.get_config_var('Py_GIL_DISABLED') else ''}\")",
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
+        ]
     )
     found = probe.stdout.strip()
     expected = ".".join(version.rstrip("t").split(".")[:2]) + ("t" if version.endswith("t") else "")
@@ -1416,12 +1511,8 @@ def sdist_package_files(sdist: Path) -> dict[str, bytes]:
 
 def check_installed(py: Path, expected: dict[str, bytes]) -> tuple[bool, str]:
     """Whether interpreter `py` has every file of `expected` installed byte for byte."""
-    probe = subprocess.run(
-        [py, "-I", "-c", "import sysconfig; print(sysconfig.get_paths()['platlib'])"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    # UTF-8 also for a path that the locale's encoding cannot hold.
+    probe = capture([py, "-I", "-X", "utf8", "-c", "import sysconfig; print(sysconfig.get_paths()['platlib'])"])
     return compare_installed(Path(probe.stdout.strip()) if probe.stdout.strip() else None, expected)
 
 
@@ -1434,11 +1525,11 @@ def compare_installed(site: Path | None, expected: dict[str, bytes]) -> tuple[bo
     return True, f"{len(expected)} installed files equal the artifact's"
 
 
-def python_tests(r: Runner, py: Path, cwd: Path, label: str, *, numpy: bool = False) -> None:
-    """Runs every tests/python module against the installed package; NetworkX must be present
-    (CHRONOGRAPH_REQUIRE_NETWORKX=1 turns a missing oracle into a failure instead of a skip), and
-    with ``numpy`` the packages of ONE_PYTHON too (CHRONOGRAPH_REQUIRE_NUMPY, _SCIPY and _ARROW).
-    Verbose output names every skip, so that only the known platform skips can pass."""
+def python_tests(r: Runner, py: Path, version: str, cwd: Path, label: str, *, numpy: bool = False) -> None:
+    """Runs every tests/python module against the package installed for `py`, which is CPython `version`;
+    NetworkX must be present (CHRONOGRAPH_REQUIRE_NETWORKX=1 turns a missing oracle into a failure
+    instead of a skip), and with ``numpy`` the packages of ONE_PYTHON too (CHRONOGRAPH_REQUIRE_NUMPY,
+    _SCIPY and _ARROW). Verbose output names every skip, so that only the known platform skips can pass."""
     env = dict(r.env, CHRONOGRAPH_REQUIRE_NETWORKX="1")
     if numpy:
         env["CHRONOGRAPH_REQUIRE_NUMPY"] = "1"
@@ -1451,7 +1542,7 @@ def python_tests(r: Runner, py: Path, cwd: Path, label: str, *, numpy: bool = Fa
         cwd=cwd,
         env=env,
         parse=unittest_counts,
-        evidence=UnitTests(allowed_skips=python_suite_skips(py, numpy=numpy)),
+        evidence=UnitTests(allowed_skips=python_suite_skips(version, numpy=numpy)),
     )
 
 
@@ -1474,6 +1565,19 @@ def stubtest(r: Runner, py: Path, cwd: Path, label: str) -> None:
         ],
         cwd=cwd,
     )
+
+
+def keep_artifacts(r: Runner, artifacts: Sequence[Path]) -> None:
+    """Copies what a run has built and checked to build/dist, into a directory with the name of the run: files of the
+    same names from another build must not come between them and their sums."""
+    keep = new_directory(ROOT / "build" / "dist", r.out_dir.name)
+    sums = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in artifacts}
+    for p in artifacts:
+        shutil.copy2(p, keep / p.name)
+    for place in (r.out_dir, keep):
+        (place / "SHA256SUMS").write_text("".join(f"{h}  {n}\n" for n, h in sums.items()), encoding="utf-8")
+    r.extra["artifacts"] = {p.name: {"sha256": sums[p.name], "bytes": p.stat().st_size} for p in artifacts}
+    r.extra["artifacts_kept"] = keep.relative_to(ROOT).as_posix()
 
 
 def profile_dist(r: Runner, pythons: Sequence[str]) -> None:
@@ -1510,15 +1614,7 @@ def _profile_dist(r: Runner, pythons: Sequence[str], tmp: Path) -> None:
         return
     sdist = sdists[0]
     r.check("sdist contents", lambda: check_sdist(sdist))
-    artifacts = [*wheels.values(), sdist]
-    sums = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in artifacts}
-    (r.out_dir / "SHA256SUMS").write_text("".join(f"{h}  {n}\n" for n, h in sums.items()), encoding="utf-8")
-    r.extra["artifacts"] = {p.name: {"sha256": sums[p.name], "bytes": p.stat().st_size} for p in artifacts}
-    keep = ROOT / "build" / "dist"
-    keep.mkdir(parents=True, exist_ok=True)
-    for p in artifacts:
-        shutil.copy2(p, keep / p.name)
-    (keep / "SHA256SUMS").write_text("".join(f"{h}  {n}\n" for n, h in sums.items()), encoding="utf-8")
+    keep_artifacts(r, [*wheels.values(), sdist])
 
     outside = tmp / "outside checkout"
     outside.mkdir()
@@ -1526,11 +1622,13 @@ def _profile_dist(r: Runner, pythons: Sequence[str], tmp: Path) -> None:
     typed_target = None
     for version in pythons:
         request = uv_python_request(version)
-        find = subprocess.run(["uv", "python", "find", request], capture_output=True, text=True, check=False)
-        if find.returncode != 0:
-            r.skip(
-                f"CPython {version}", f"interpreter not available locally ({find.stderr.strip()[:120]})", mandatory=True
-            )
+        try:
+            find = capture([uv, "python", "find", request], env=r.env)
+            absent = find.stderr.strip() if find.returncode else None
+        except TimeoutError as e:
+            absent = f"uv hangs: {e}"
+        if absent is not None:
+            r.skip(f"CPython {version}", f"interpreter not available locally ({absent[:120]})", mandatory=True)
             continue
         wheel = wheels.get(wheel_family(version))
         if wheel is None:
@@ -1559,7 +1657,7 @@ def _profile_dist(r: Runner, pythons: Sequence[str], tmp: Path) -> None:
         for ex in ("what_if.py", "quickstart.py", "typed_consumer.py"):
             r.run(f"[{version}] example {ex}", [py, "-I", ROOT / "examples" / ex], cwd=outside)
         if install_test_requirements(r, py, f"[{version}] "):
-            python_tests(r, py, outside, f"[{version}] ", numpy=version == NUMPY_PYTHON)
+            python_tests(r, py, version, outside, f"[{version}] ", numpy=version == NUMPY_PYTHON)
         stubtest(r, py, outside, f"[{version}] ")
         typed_target = py
     tools = tool_python(r)
@@ -1729,9 +1827,7 @@ NOT_CORE = "chronograph-ext-example|chronograph-python"
 def coverage_env(r: Runner) -> dict[str, str]:
     """`r.env` plus the variables `cargo llvm-cov show-env` sets for instrumented builds."""
     for flag in ("--sh", "--export-prefix"):
-        proc = subprocess.run(
-            ["cargo", "llvm-cov", "show-env", flag], cwd=ROOT, env=r.env, capture_output=True, text=True, check=False
-        )
+        proc = capture(["cargo", "llvm-cov", "show-env", flag], cwd=ROOT, env=r.env)
         if proc.returncode == 0:
             break
     else:
@@ -1744,6 +1840,37 @@ def coverage_env(r: Runner) -> dict[str, str]:
     if "CARGO_LLVM_COV_TARGET_DIR" in env:
         env["CARGO_TARGET_DIR"] = env["CARGO_LLVM_COV_TARGET_DIR"]
     return env
+
+
+INSTALL_INSTRUMENTED = """
+import importlib, os, shutil, sys, sysconfig
+from pathlib import Path
+
+package, library = map(Path, sys.argv[1:])
+site = Path(sysconfig.get_paths()["purelib"])
+shutil.copytree(package, site / "chronograph", ignore=shutil.ignore_patterns("__pycache__"))
+module = site / "chronograph" / ("_native.pyd" if os.name == "nt" else "_native.abi3.so")
+shutil.copy2(library, module)
+# This proves that the instrumented module loads. The tests compare the version with the metadata of the
+# distribution, which the installation of a wheel would have written.
+importlib.invalidate_caches()
+version = importlib.import_module("chronograph").__version__
+info = site / f"chronograph_vg-{version}.dist-info"
+info.mkdir()
+metadata = f"Metadata-Version: 2.4\\nName: chronograph-vg\\nVersion: {version}\\n"
+for name, text in (("METADATA", metadata), ("INSTALLER", "verify.py\\n"), ("RECORD", "")):
+    (info / name).write_text(text, encoding="utf-8")
+print(f"{library} -> {module}; chronograph-vg {version}")
+"""
+
+
+def install_instrumented(r: Runner, py: Path, library: Path, tmp: Path, env: dict[str, str]) -> bool:
+    """Installs the Python package of the checkout with an extension module that cargo built into the environment of
+    `py`. This changes files, so it is a command, which can be ended, and not a check."""
+    script = tmp / "install.py"
+    script.write_text(INSTALL_INSTRUMENTED, encoding="utf-8")
+    name = "coverage: install the package with the instrumented extension"
+    return r.run(name, [py, "-I", script, ROOT / "python" / "chronograph", library], env=env).status == "PASS"
 
 
 def coverage_pass(r: Runner, cov_json: Path) -> bool:
@@ -1797,37 +1924,7 @@ def coverage_pass(r: Runner, cov_json: Path) -> bool:
             return False
         if not install_test_requirements(r, py, "coverage: "):
             return False
-
-        def install() -> tuple[bool, str]:
-            purelib = subprocess.run(
-                [py, "-c", "import sysconfig; print(sysconfig.get_paths()['purelib'])"],
-                capture_output=True,
-                text=True,
-                check=True,
-            ).stdout.strip()
-            package = Path(purelib) / "chronograph"
-            shutil.copytree(ROOT / "python" / "chronograph", package, ignore=shutil.ignore_patterns("__pycache__"))
-            module = package / ("_native.pyd" if os.name == "nt" else "_native.abi3.so")
-            shutil.copy2(library, module)
-            # Importing proves the instrumented module loads; the tests compare the version with
-            # the distribution metadata a wheel install would have written.
-            version = subprocess.run(
-                [py, "-I", "-c", "import chronograph; print(chronograph.__version__)"],
-                capture_output=True,
-                text=True,
-                check=True,
-                env=env,
-            ).stdout.strip()
-            info = Path(purelib) / f"chronograph_vg-{version}.dist-info"
-            info.mkdir()
-            (info / "METADATA").write_text(
-                f"Metadata-Version: 2.4\nName: chronograph-vg\nVersion: {version}\n", encoding="utf-8"
-            )
-            (info / "INSTALLER").write_text("verify.py\n", encoding="utf-8")
-            (info / "RECORD").write_text("", encoding="utf-8")
-            return True, f"{library} -> {module}; chronograph-vg {version}"
-
-        if not r.check("coverage: install the package with the instrumented extension", install):
+        if not install_instrumented(r, py, library, tmp, env):
             return False
         outside = tmp / "outside"
         outside.mkdir()
@@ -1837,7 +1934,7 @@ def coverage_pass(r: Runner, cov_json: Path) -> bool:
             cwd=outside,
             env=dict(env, CHRONOGRAPH_REQUIRE_NETWORKX="1"),
             parse=unittest_counts,
-            evidence=UnitTests(allowed_skips=python_suite_skips(py)),
+            evidence=UnitTests(allowed_skips=python_suite_skips(this_python())),
             timeout=LONG_STEP_LIMIT,
         )
         if python.status != "PASS":
@@ -1971,14 +2068,8 @@ def license_inventory(r: Runner, workspaces: Sequence[tuple[str, Path]] = CARGO_
     found: dict[tuple[str, str, str], set[str]] = {}
     counts = []
     for workspace, manifest in workspaces:
-        proc = subprocess.run(
-            ["cargo", "metadata", "--format-version", "1", "--locked", "--manifest-path", str(manifest)],
-            cwd=ROOT,
-            env=r.env,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        query = ["cargo", "metadata", "--format-version", "1", "--locked", "--manifest-path", manifest]
+        proc = capture(query, cwd=ROOT, env=r.env)
         if proc.returncode != 0:
             problems.append(f"{workspace} workspace: cargo metadata failed\n{proc.stderr.strip()}")
             continue
@@ -2019,9 +2110,7 @@ def _ffi_pass(r: Runner, tmp: Path) -> None:
     # Build for the interpreter of the venv below: without `--python`, uv may pick another
     # installed CPython (for example 3.15, or a free-threaded build) and produce a wheel the venv
     # cannot install.
-    version = uv_python_request(
-        f"{sys.version_info.major}.{sys.version_info.minor}{'t' if sysconfig.get_config_var('Py_GIL_DISABLED') else ''}"
-    )
+    version = uv_python_request(this_python())
     build = ["uv", "build", "--wheel", "--python", version, "--out-dir", tmp / "dist"]
     if r.run("FFI: build wheel (isolated)", build).status != "PASS":
         return
@@ -2041,7 +2130,7 @@ def _ffi_pass(r: Runner, tmp: Path) -> None:
         evidence=UnitTests(total=ACCEPTANCE_TESTS),
     )
     if install_test_requirements(r, py, "FFI: "):
-        python_tests(r, py, outside, "FFI: ")
+        python_tests(r, py, this_python(), outside, "FFI: ")
 
 
 def profile_full(r: Runner, controls: bool = True) -> None:

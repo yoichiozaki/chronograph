@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import os
 import random
-import sys
 import unittest
 from collections.abc import Iterator
 from types import MappingProxyType
@@ -18,6 +17,7 @@ from typing import Any
 from unittest import mock
 
 import chronograph as cg
+from _modules import replaced_modules
 from chronograph import _interop
 
 try:
@@ -220,7 +220,7 @@ class EdgeLists(unittest.TestCase):
         self.assertEqual((s.edge_count, s.node_count, s.message), (2, 4, "import"))
 
     def test_objects_of_other_types_are_named_with_or_without_networkx(self) -> None:
-        with mock.patch.dict(sys.modules, {"networkx": None}):  # importing it fails
+        with replaced_modules({"networkx": None}):  # importing it fails
             with self.assertRaisesRegex(TypeError, r"^snapshot must be a Snapshot, not Graph \(commit\(\) "):
                 cg.to_networkx(cg.Graph())  # type: ignore[arg-type]
             for wrong in (3, None, cg.diff(s := cg.from_edges([("a", "b")]), s)):

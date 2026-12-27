@@ -3141,14 +3141,16 @@ costs.
   solved 206 times as fast as before.
 - **The basis of the floating-point simplex was always optimal.** No program needed an exact pivot,
   so the exact part was the solution of two systems by lifting and the check of the certificate.
-  HiGHS agreed with every optimum (relative difference at most 9e-16).
+  HiGHS agreed with every optimum (relative difference at most 8.6e-16).
 
 **Agreement with HiGHS.** 5,000 random programs of up to 120 variables and constraints: integers,
 tenths, coefficients of 0.001 to 4,000, and networks with coefficients of ±1, with variables and
 constraints of every kind (1,582 optimal, 838 infeasible, 2,580 unbounded). HiGHS confirmed the
-status and the optimum of 4,927 (relative difference at most 5e-08). For the other 73 it gave none
-or another answer than the certificate, which the script then checks from the definitions, in
-Python's fractions. 1 program needed the exact simplex, with 9 pivots.
+status and the optimum of 4,927. Its optima differ from the exact ones by at most 5.2e-8 times
+max(1, |optimum|): relative to a large optimum, absolute for a small one. The largest difference is
+5.14e-8, for the optimum 0.509 of program 4137; none of the others is above 2.2e-8. For the other 73
+programs HiGHS gave none or another answer than the certificate, which the script then checks from the
+definitions, in Python's fractions. 1 program needed the exact simplex, with 9 pivots.
 
 **Multicommodity flows.** Square grids with capacities 5–30, random commodities whose demands are
 1–6, and unit costs 1–9 for `"min_cost"`. The larger grids were not measured before.
@@ -3516,8 +3518,10 @@ between 100,000 nodes in a PyArrow table with `source`, `target` and `weight`, o
 once with three more columns (one of three strings, an integer and a float), which become
 attributes. *The rows of the table* are tuples of what `to_pylist()` gives for each column, made
 within the measured time; *a list of tuples* exists before. The triples are an rdflib `Graph` of
-200,000 random ones, a tenth of them with blank nodes. Before anything is timed, all ways of a task
-must give the same content digest or the same columns. Medians and ranges of 5 repetitions in
+200,000 random ones. 35,922 of them (18%) have a blank node: there are 17,961, each with its number and a
+link from another node, that is with two triples. Before anything is timed, all ways of a task
+must give the same content digest or equal Arrow tables, with the same names, types and order of the
+columns. Medians and ranges of 5 repetitions in
 changing order, in one process on the performance cores, with the garbage collector off inside the
 timed calls. Windows 11, Intel Core i7-12700K, CPython 3.13.2, PyArrow 26.0.1, rdflib 7.6.0,
 2026-12-27; other builds took about three quarters of the processor time, so the times are
@@ -3543,6 +3547,10 @@ indicative. The raw output is under the ignored `build/bench/`.
 | triples out | `rdf.to_rdflib(snapshot)` | 1,822 (1,692–1,920) |  |
 |  | rdflib parsing `rdf.serialize(snapshot)` | 3,714 (3,512–3,913) | 2.0× |
 
+- The tables of the rows of `edges()` were measured without a schema, so PyArrow inferred `int64` for the
+  weights, and the attributes came in another order than from `to_arrow`. The script now gives them the
+  schema of `to_arrow`. That takes no longer: 666 ms against 650 ms, and with three attributes 2,202 ms
+  against 2,200 ms (medians of 9 repetitions in turns, on a busier machine than for the table).
 - A table saves the objects of its rows and their conversion. What is left is the graph itself, which
   all ways build alike: the more of it there is per row, the smaller the difference.
 - The attributes of a batch are now set with one lookup per edge ([decision 94](decisions.md)), for

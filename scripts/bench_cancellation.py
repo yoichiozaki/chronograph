@@ -19,6 +19,7 @@ import datetime as _dt
 import gc
 import inspect
 import json
+import math
 import platform
 import random
 import statistics
@@ -28,6 +29,9 @@ from collections.abc import Callable, Iterator, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import verify
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -255,19 +259,35 @@ def summary(results: Sequence[Measurement], config: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def size(text: str) -> int:
+    """A number of nodes. A random graph with four edges per node needs nine of them."""
+    nodes = int(text)
+    if nodes < 9:
+        raise argparse.ArgumentTypeError(f"must be at least 9, not {nodes}")
+    return nodes
+
+
+def seconds(text: str) -> float:
+    """A timeout. The library refuses others, so every call would fail at once, and nothing would be measured."""
+    timeout = float(text)
+    if not 0 <= timeout < math.inf:
+        raise argparse.ArgumentTypeError(f"must be finite and not negative, not {text}")
+    return timeout
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="How soon native calls stop when their time is up.")
     parser.add_argument("--kinds", nargs="*", choices=KINDS, default=KINDS, help="graphs for the algorithm library")
-    parser.add_argument("--nodes", nargs="+", type=int, default=[100_000, 10_000, 1_000], metavar="N")
-    parser.add_argument("--timeouts", nargs="+", type=float, default=[0.05, 0.2], metavar="SECONDS")
+    parser.add_argument("--nodes", nargs="+", type=size, default=[100_000, 10_000, 1_000], metavar="N")
+    parser.add_argument("--timeouts", nargs="+", type=seconds, default=[0.05, 0.2], metavar="SECONDS")
     parser.add_argument("--match", default="", metavar="TEXT", help="only calls whose name contains TEXT")
-    parser.add_argument("--run-id", default="cancellation-" + _dt.datetime.now(_dt.UTC).strftime("%Y%m%d-%H%M%S"))
+    parser.add_argument("--run-id", help="name of the directory (default: a new one with the time)")
     args = parser.parse_args(argv)
+    started = _dt.datetime.now(_dt.UTC).strftime("cancellation-%Y%m%d-%H%M%S")
 
     import chronograph as cg
 
     config = {
-        "run_id": args.run_id,
         "version": cg.__version__,
         "python": platform.python_version(),
         "platform": platform.platform(),
@@ -277,9 +297,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     results = run(args.kinds, args.nodes, args.timeouts, args.match)
     if not results:
         parser.error(f"no call has a name with {args.match!r}")
-    text = summary(results, config)
-    folder = ROOT / "build" / "bench" / args.run_id
+    runs = ROOT / "build" / "bench"
+    folder = runs / args.run_id if args.run_id else verify.new_directory(runs, started)
     folder.mkdir(parents=True, exist_ok=True)
+    config = {"run_id": folder.name, **config}
+    text = summary(results, config)
     document = config | {"results": [asdict(m) for m in results]}
     (folder / "results.json").write_text(json.dumps(document, indent=1) + "\n", encoding="utf-8")
     (folder / "summary.md").write_text(text, encoding="utf-8")

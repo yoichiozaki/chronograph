@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import datetime as _dt
 import json
+import math
 import os
 import platform
 import statistics
@@ -302,6 +303,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         ap.error("--reps must be at least 1 and --warmup at least 0")
     if args.scenarios is not None and args.scenarios < 1:
         ap.error("--scenarios must be at least 1")
+    if not 0 < args.timeout < math.inf:
+        ap.error(f"--timeout must be positive and finite, not {args.timeout}")
     indexes = bench.selection(ap, "--indexes", args.indexes, INDEXES)
     workloads = bench.selection(ap, "--workloads", args.workloads, WORKLOADS)
     pairs = slots(indexes, workloads)
@@ -328,9 +331,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         print("benchmark build failed", file=sys.stderr)
         return 1
     exe = ROOT / "target" / "release" / ("chronograph-bench.exe" if os.name == "nt" else "chronograph-bench")
-    stamp = _dt.datetime.now(_dt.UTC).strftime("%Y%m%dT%H%M%SZ")
-    run_id = args.run_id or f"indexes-{args.profile}-{stamp}"
-    out_dir = ROOT / "build" / "bench" / run_id
+    runs, stamp = ROOT / "build" / "bench", _dt.datetime.now(_dt.UTC).strftime("%Y%m%dT%H%M%SZ")
+    out_dir = runs / args.run_id if args.run_id else verify.new_directory(runs, f"indexes-{args.profile}-{stamp}")
+    run_id = args.run_id or out_dir.name
     raw = out_dir / "raw"
     raw.mkdir(parents=True, exist_ok=True)
     manifest = {
