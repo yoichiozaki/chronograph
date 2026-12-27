@@ -1487,8 +1487,8 @@ MUTATIONS = [
     Mutation(
         "the conservative SHACL policy maintains removals without reporting a rebuild",
         SHACL_API,
-        "first_removal(c, to, &path, graphs)",
-        "first_removal(c, to, &path, graphs).filter(|_| false)",
+        "first_removal(c, me, to, &path, graphs)",
+        "first_removal(c, me, to, &path, graphs).filter(|_| false)",
         "shacl_conservative_policy_rebuilds_after_a_removal",
     ),
     Mutation(
