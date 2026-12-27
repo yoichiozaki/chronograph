@@ -187,23 +187,21 @@ def annual_summary(sample: sampling.Sample, weights: list[float], plan: Plan) ->
     annual loss (EAL, lost pallet-days per year) and its standard error (``None`` if a stratum has a
     single event), the events per year with a loss, the EAL by hazard kind and region and by
     checkpoint span, the exceedance curve (lost pallet-days of one event against the rate of events
-    per year that lose at least as much, largest first) and the losses of the standard return
-    periods."""
+    per year that lose at least as much, largest first, with every loss of the sample) and the losses of
+    the standard return periods, which are those of the curve."""
     lost = [float(plan.lost(i)) for i in range(len(sample.events))]
     curve = sampling.exceedance(weights, lost)
     by_step = [0.0] * len(SPANS)
     for i, row in plan.losses.items():
         for k, u in enumerate(row):
             by_step[k] += weights[i] * u * SPANS[k]
-    step = max(1, len(curve) // 160)
-    thinned = curve[::step] + ([curve[-1]] if curve and (len(curve) - 1) % step else [])
     return {
         "eal": round(sampling.total(weights, lost), 1),
         "eal_se": _error(sample, weights, lost),
         "loss_events_per_year": round(math.fsum(w for w, x in zip(weights, lost, strict=True) if x > 0), 3),
         "by_area": {k: round(v, 1) for k, v in sampling.by_area(sample.events, sample.table, weights, lost).items()},
         "by_step": [round(x, 1) for x in by_step],
-        "curve": [[int(x), round(r, 5)] for x, r in thinned],
+        "curve": [[int(x), r] for x, r in curve],
         "return_levels": {str(t): int(sampling.return_level(curve, t)) for t in RETURN_PERIODS},
     }
 

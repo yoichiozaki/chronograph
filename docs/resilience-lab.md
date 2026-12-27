@@ -184,11 +184,13 @@ with no path from any plant; *lead time* is the demand-weighted distance from th
 2,000 equally likely events (expected value, percentiles, worst case, share of events with any
 loss). The *expected annual loss* (EAL) is the annual-weighted total of the lost pallet-days of a
 stratified sample, with its standard error; the *exceedance curve* gives, for every loss, the rate
-of events a year that lose at least as much, and a *return level* is the largest loss that events reach
-at least once in so many years on average. Rates are sums of rounded weights and count with 12 digits:
-two typhoons that each come once in four years are one in two years. The number of *fragments* after an event is derived from `Paths.diff`: every
-node a plant still reaches is in the fragment of `SRC`, so the others are the components of the
-nodes the event cut off, labelled in time proportional to the part cut off.
+of events a year that lose at least as much, and a *return level* is the largest loss that events
+reach at least once in so many years on average. Rates are sums of rounded weights and count with 12
+digits: two typhoons that each come once in four years are one in two years. The report has every
+step of the curve, so the chart on the page and the table of return levels below it tell the same
+losses. The number of *fragments* after an event is derived from `Paths.diff`: every node a plant
+still reaches is in the fragment of `SRC`, so the others are the components of the nodes the event
+cut off, labelled in time proportional to the part cut off.
 
 **Critical lanes** ([`cuts.py`](../examples/resilience_lab/cuts.py)). A maximum flow can have many
 minimum cuts; they lie between the *minimal* one (the nodes the source reaches in the residual

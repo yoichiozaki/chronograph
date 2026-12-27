@@ -34,6 +34,32 @@ await browserChecks(page, async (t) => {
       for (let i = 3; i < d.length; i += 4) if (d[i]) (ink += 1), (hash = (hash * 31 + i + d[i]) | 0);
       return { hash, ink };
     })()`);
+  /** For every return period of the Annual view: the losses of the table, and those that the chart above it draws,
+   * read from its lines and its axes. Each line is a step up at every loss, so the last one up to the period counts. */
+  const returns = () =>
+    evaluate(`(() => {
+      const chart = document.querySelector('svg[aria-label^="Lost pallet-days against the return period"]');
+      const number = (e) => parseFloat(e.textContent.replaceAll(",", ""));
+      const scale = (anchor, name, shift) => {
+        const ticks = [...chart.querySelectorAll(\`text[text-anchor="\${anchor}"]\`)].filter((e) => number(e) > 0);
+        const [[x0, v0], [x1, v1]] = [ticks[0], ticks.at(-1)].map((e) => [e.getAttribute(name) - shift, Math.log10(number(e))]);
+        return { place: (v) => x0 + ((Math.log10(v) - v0) / (v1 - v0)) * (x1 - x0), value: (x) => 10 ** (v0 + ((x - x0) / (x1 - x0)) * (v1 - v0)) };
+      };
+      const drawn = (line, period) => {
+        let x = 0, loss = 0;
+        for (const [, to, at] of line?.getAttribute("d").matchAll(/([MHV])([^MHV]+)/g) ?? []) {
+          const [first, last] = [at.split(",").at(0), at.split(",").at(-1)].map(Number);
+          if (to !== "V") x = first;
+          if (to !== "H" && x <= scale("middle", "x", 0).place(period) + 1e-6) loss = Math.round(scale("end", "y", 3).value(last));
+        }
+        return loss;
+      };
+      const table = [...document.querySelectorAll("#panel table")].find((e) => e.querySelector("th").textContent === "Return period");
+      return [...table.querySelectorAll("tbody tr")].map((row) => {
+        const [period, ...told] = [...row.cells].map(number);
+        return { period, told, drawn: [":not(.after)", ".after"].map((line) => drawn(chart?.querySelector("path.line" + line), period)) };
+      });
+    })()`);
   const load = async (hash, options = {}) => {
     await t.emulate(options);
     await t.open(`${PATH}?${encodeURIComponent(hash)}-${t.requests.length}#${hash}`);
@@ -331,6 +357,8 @@ await browserChecks(page, async (t) => {
   const whole = /in every stratum, so rare places and strong earthquakes are represented/;
   const part = /Only 28 of the strata have any: they stand for 63\.4% of the events that the generator draws\. .* the sample has no flood\./;
   check("a sample that leaves strata out is not said to stand for all of them", samples.map((x) => [whole.test(x), part.test(x)].join()).join(" ") === "true,false false,true false,true true,false", JSON.stringify(samples));
+  const levels = await returns();
+  check("the chart of the annual losses draws those of the table", levels.map((x) => x.period).join() === Object.keys(report.annual.before.return_levels).join() && levels.every((x) => x.told.join() === x.drawn.join() && x.told[0] > x.told[1]), JSON.stringify(levels));
   // A sample in which no event costs anything, or none with the plan, and a single simulated year.
   const quiet = [];
   for (const sides of [["after"], ["before", "after"]]) {
@@ -548,6 +576,8 @@ await browserChecks(page, async (t) => {
     const { before: annual, sample } = other.annual, [now] = await evaluate(`[...document.querySelectorAll("#panel .stat")].map((e) => e.textContent)`);
     const error = annual.eal_se == null ? `${fmt(annual.eal)}EAL now · pallet-days per year, standard error unknown` : `${fmt(annual.eal)} ± ${fmt(annual.eal_se)}EAL now · pallet-days per year ± standard error`;
     if (now !== error || (await text("#panel p")).includes("standard errors are unknown") !== sample.single_strata > 0) wrong.push(now);
+    // The chart draws the losses of the table at every return period.
+    wrong.push(...(await returns()).filter((x) => x.told.join() !== x.drawn.join()).map((x) => JSON.stringify(x)));
     // Whoever takes the command from the page gets the same report: it has every parameter with all its digits,
     // as they are in the file.
     const given = raw.match(/"params":\{(.*?)\}/)[1].split(",").map((pair) => pair.split(":"));

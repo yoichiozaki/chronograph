@@ -1809,6 +1809,13 @@ order.
       rounding reaches. A test compares them with exact fractions. Rejected: fractions in the lab (the
       weights of earthquakes are irrational, so a rounding would be left); a tolerance in the comparison
       only (the report's curve would keep the 0.49999999999999994, and whoever reads it the mistake).
+    - **The chart has every step that the table knows (#669).** The report kept every second point of the
+      exceedance curve, with five decimals, and the page drew steps between them: a 100-year loss of
+      215,987 pallet-days above a table that says 249,494, and 41,035 instead of 47,850 with the plan. It
+      keeps all of them now, 347 and 322, with the digits of their rates, and is 1% larger for it. The
+      browser check reads the loss of every return period from the line that is drawn. Rejected: keeping
+      the steps around the periods of the table only (between them the chart would be as wrong, and nobody
+      would notice); calling the chart approximate (it shows a few hundred numbers).
 92. **A call can be stopped anywhere, and nothing shows that it was (0.5, #411).** Ctrl+C had to wait for
     the end of a native call, and a server had no way to give one up. Hundreds of functions, most of which
     cannot fail, would have needed a parameter and an error path for it.

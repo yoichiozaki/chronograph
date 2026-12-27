@@ -1049,6 +1049,25 @@ class StratifiedSampling(unittest.TestCase):
             near = sampling.exceedance([0.25, 0.25 + change, 0.5], [3072.0, 3180.0, 875.0])
             self.assertEqual(sampling.return_level(near, 2), 3072.0 if reached else 875.0)
 
+    def test_the_curve_of_a_report_tells_its_return_levels(self) -> None:
+        # The page draws the curve as steps beside the return levels. A step that is left out or a rate that is
+        # rounded away (the second time, those of a sample that is a million times as large) moves the others.
+        fx, rng = small(), random.Random(669)
+        with no_realization():
+            sample = sampling.stratified(fx.hazards, sampling.strata(), dict.fromkeys(sampling.strata(), 3), 1)
+        rest = [0] * (planning.STEPS - 1)
+        losses = {i: [int(10 ** rng.uniform(0, 5)), *rest] for i in range(len(sample.events)) if rng.random() < 0.9}
+        plan = planning.Plan(fx.current, (), 0, losses, {}, 0.0)
+        for scale in (1.0, 1e-6):
+            with self.subTest(scale=scale):
+                a = lab.annual_summary(sample, [w * scale for w in sample.annual_weights()], plan)
+                self.assertEqual([x for x, _ in a["curve"]], sorted({plan.lost(i) for i in losses}, reverse=True))
+                self.assertGreater(len(a["curve"]), 500)
+                self.assertGreater(a["curve"][0][1], 0)
+                for years, level in a["return_levels"].items():
+                    drawn = next((x for x, rate in a["curve"] if rate >= 1 / int(years)), 0)
+                    self.assertEqual(drawn, level, f"{years} years")
+
     def test_allocation_and_rates_reject_bad_input(self) -> None:
         table = sampling.strata()
         with self.assertRaises(ValueError):

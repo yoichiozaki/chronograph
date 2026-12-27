@@ -722,9 +722,11 @@ Versioned knowledge graphs, live queries and exact optimization
   the diagram of the portfolio counts the merges that the greedy planner tried, not those of the whole
   run (#604). A loss that comes exactly once in a return period is the loss of that period: rounding had
   put its rate below the threshold, and one report gave 875 pallet-days for two years instead of 3,072
-  (#670). Samples with a single event in a stratum have no standard error, in the report (`null`) and
-  on the page, where it was ±0 (#606). The *Engine* view gives the whole command that makes the report
-  again, with every digit of the seed, which was rounded beyond 2^53 (#605); `--top-events` is a new option.
+  (#670). The chart of the *Annual* view draws every step of its curve; it had half of them, and its
+  100-year losses were 14% below those of the table under it (#669). Samples with a single event in a
+  stratum have no standard error, in the report (`null`) and on the page, where it was ±0 (#606). The
+  *Engine* view gives the whole command that makes the report again, with every digit of the seed, which
+  was rounded beyond 2^53 (#605); `--top-events` is a new option.
 - **Constellation.** Every version that the page counts as open can be opened. Several changes can fall
   into one microsecond, and a moment stands only for the last of them: of the 102,568 versions of the
   first minute, 2,881 could not be reached. Versions now have numbers, to type or to step through with
