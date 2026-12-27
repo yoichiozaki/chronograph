@@ -1,7 +1,7 @@
 //! The SPARQL operations of the protocol (see `docs/wasm.md`): `sparql_query` and
 //! `sparql_update`.
 
-use chronograph_core::rdf::Term;
+use chronograph_core::rdf::{Term, Triple};
 use chronograph_core::sparql::{self, QueryOptions, QueryResult, UpdateOptions};
 use chronograph_core::{Error, Snapshot};
 
@@ -68,42 +68,39 @@ pub(crate) fn query(s: &Snapshot, a: &Args, error: ErrorOf<'_>) -> Result<Output
     }
     let message = a.str_or("message", "")?;
     let result = sparql::query(s, text, &options).map_err(|e| error(text, e))?;
-    Ok(match &result {
-        QueryResult::Graph(_) if as_snapshot => Output::Snapshot(result.to_snapshot(message)?),
-        QueryResult::Graph(triples) => Output::Value(json::obj([(
-            "triples",
-            Json::Arr(
-                triples
-                    .iter()
-                    .map(|t| {
-                        Json::Arr(vec![
-                            Json::Str(t.subject().to_node_id()),
-                            Json::Str(t.predicate().as_str().to_owned()),
-                            Json::Str(t.object().to_node_id()),
-                        ])
-                    })
-                    .collect(),
-            ),
-        )])),
-        _ if as_snapshot => {
-            return Err(ApiError::request(format!(
-                "{}: only CONSTRUCT and DESCRIBE results are graphs",
-                a.field("graph")
-            )));
+    if as_snapshot && !matches!(result, QueryResult::Graph(_)) {
+        return Err(ApiError::request(format!(
+            "{}: only CONSTRUCT and DESCRIBE results are graphs",
+            a.field("graph")
+        )));
+    }
+    // (A graph has no results format, and neither CSV nor TSV has the answer of an `ASK`.)
+    let document = match format {
+        "csv" => result.to_csv()?,
+        "tsv" => result.to_tsv()?,
+        "xml" => result.to_xml()?,
+        _ => {
+            return Ok(match &result {
+                QueryResult::Graph(_) if as_snapshot => {
+                    Output::Snapshot(result.to_snapshot(message)?)
+                }
+                QueryResult::Graph(triples) => Output::Value(json::obj([(
+                    "triples",
+                    Json::Arr(triples.iter().map(node_ids).collect()),
+                )])),
+                _ => Output::Value(Json::Written(result.to_json()?)),
+            });
         }
-        _ if format != "json" => Output::Value(json::obj([(
-            "text",
-            Json::Str(match format {
-                "csv" => result.to_csv()?,
-                "tsv" => result.to_tsv()?,
-                _ => result.to_xml()?,
-            }),
-        )])),
-        _ => Output::Value(
-            json::parse(&result.to_json()?)
-                .map_err(|e| ApiError::request(format!("results JSON: {e}")))?,
-        ),
-    })
+    };
+    Ok(Output::Value(json::obj([("text", Json::Str(document))])))
+}
+
+fn node_ids(t: &Triple) -> Json {
+    Json::Arr(vec![
+        Json::Str(t.subject().to_node_id()),
+        Json::Str(t.predicate().as_str().to_owned()),
+        Json::Str(t.object().to_node_id()),
+    ])
 }
 
 /// What `sparql_update` committed: the child snapshot, whether it has its parent's content, and
@@ -244,6 +241,18 @@ mod tests {
         );
         assert_eq!(text(snapshot.at("message")), "inverse");
         assert_eq!(int(snapshot.at("edges")), 2);
+        // A graph has none of the formats, whatever it is to become.
+        for query in [construct, r#""query":"DESCRIBE <http://ex/a>""#] {
+            for format in ["csv", "tsv", "xml"] {
+                for graph in ["triples", "snapshot"] {
+                    let request = format!(
+                        r#"{{"op":"sparql_query","snapshot":{h},{query},"format":"{format}","graph":"{graph}"}}"#
+                    );
+                    let e = err(&mut s, &request);
+                    assert_eq!(text(e.at("name")), "InvalidValueError", "{request}");
+                }
+            }
+        }
         let now = ok(
             &mut s,
             &format!(
@@ -252,6 +261,37 @@ mod tests {
         );
         assert!(now.to_text().contains(r#""value":"2026""#), "{now:?}");
         assert_eq!(s.live_handles(), (2, 0));
+    }
+
+    #[test]
+    fn results_may_nest_deeper_than_requests() {
+        let mut s = Session::new();
+        // Each level is two objects in the results format, and RDF has up to 64.
+        for depth in [1, 61, 62, 64] {
+            let (open, close) = ("<<( <urn:x> <urn:y> ".repeat(depth), " )>>".repeat(depth));
+            let data = format!("<urn:a> <urn:p> {open}<urn:z>{close} .");
+            let request = format!(r#"{{"op":"rdf_parse","data":"{data}","format":"nt"}}"#);
+            let h = int(ok(&mut s, &request).at("snapshot"));
+            let request = format!(
+                r#"{{"op":"sparql_query","snapshot":{h},"query":"SELECT ?o {{ ?s ?p ?o }}"}}"#
+            );
+            let uri = |i: &str| format!(r#"{{"type":"uri","value":"urn:{i}"}}"#);
+            let term = (0..depth).fold(uri("z"), |object, _| {
+                let (subject, predicate) = (uri("x"), uri("y"));
+                format!(
+                    r#"{{"type":"triple","value":{{"subject":{subject},"predicate":{predicate},"object":{object}}}}}"#
+                )
+            });
+            assert_eq!(
+                s.handle(&request),
+                format!(
+                    r#"{{"ok":{{"head":{{"vars":["o"]}},"results":{{"bindings":[{{"o":{term}}}]}}}}}}"#
+                )
+            );
+        }
+        // A request may not.
+        let deep = format!("{}1{}", "[".repeat(129), "]".repeat(129));
+        assert!(text(err(&mut s, &deep).at("message")).contains("nesting deeper than 128 levels"));
     }
 
     #[test]
@@ -348,6 +388,13 @@ mod tests {
             ),
         );
         assert_eq!(text(e.at("name")), "RequestError");
+        let e = err(
+            &mut s,
+            &format!(
+                r#"{{"op":"sparql_query","snapshot":{h},"query":"SELECT * {{}}","params":{{"x\ty":"urn:v"}},"format":"tsv"}}"#
+            ),
+        );
+        assert_eq!(text(e.at("name")), "InvalidValueError");
         let simple = ok(
             &mut s,
             r#"{"op":"create","edits":[{"op":"add_node","id":"http://a"}]}"#,

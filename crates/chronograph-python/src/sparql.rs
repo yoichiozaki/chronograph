@@ -3,7 +3,7 @@
 
 use chronograph_core as core;
 use core::rdf::{Term, Triple};
-use core::sparql::{self, QueryOptions, QueryResult, UpdateOptions};
+use core::sparql::{self, QueryOptions, QueryResult, Solutions, UpdateOptions};
 use pyo3::prelude::*;
 use pyo3::types::{PyList, PyTuple};
 
@@ -108,6 +108,46 @@ fn _sparql_query<'py>(
     }
 }
 
+fn written(result: core::Result<QueryResult>, format: &str) -> core::Result<String> {
+    let result = result?;
+    match format {
+        "json" => result.to_json(),
+        "csv" => result.to_csv(),
+        "tsv" => result.to_tsv(),
+        "xml" => result.to_xml(),
+        _ => Err(core::Error::InvalidArgument(format!(
+            "{format:?} is no results format"
+        ))),
+    }
+}
+
+/// Writes solutions, whose rows are node IDs (``None`` for unbound), in the results format ``json``,
+/// ``csv``, ``tsv`` or ``xml``.
+#[pyfunction]
+fn _sparql_solutions(
+    py: Python<'_>,
+    variables: Vec<String>,
+    rows: Vec<Vec<Option<String>>>,
+    format: &str,
+) -> PyResult<String> {
+    py.detach(|| {
+        let term = |id: Option<String>| id.map(|id| Term::from_node_id(&id)).transpose();
+        let rows: core::Result<_> = rows
+            .into_iter()
+            .map(|row| row.into_iter().map(term).collect())
+            .collect();
+        let solutions = rows.and_then(|rows| Solutions::new(variables, rows));
+        written(solutions.map(QueryResult::Solutions), format)
+    })
+    .map_err(to_py_err)
+}
+
+/// Writes the answer of an ``ASK`` query in the results format ``json`` or ``xml``.
+#[pyfunction]
+fn _sparql_boolean(value: bool, format: &str) -> PyResult<String> {
+    written(Ok(QueryResult::Boolean(value)), format).map_err(to_py_err)
+}
+
 /// Runs an update request on the workspace ``graph`` (see ``chronograph.sparql.update``) and
 /// returns ``(operations, deleted, inserted)``. On error the workspace is unchanged.
 #[pyfunction]
@@ -141,5 +181,7 @@ fn _sparql_update(
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(_sparql_query, m)?)?;
     m.add_function(wrap_pyfunction!(_sparql_update, m)?)?;
+    m.add_function(wrap_pyfunction!(_sparql_solutions, m)?)?;
+    m.add_function(wrap_pyfunction!(_sparql_boolean, m)?)?;
     Ok(())
 }

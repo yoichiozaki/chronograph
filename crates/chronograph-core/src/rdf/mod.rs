@@ -32,6 +32,12 @@
 //! that are not predicate IRIs, literals or triple terms as subjects, and attribute values
 //! without a literal form (lists, maps other than value objects, NaN payloads).
 //!
+//! Whatever only reads triples ([`crate::sparql`], [`crate::shacl`], [`crate::ontology::Reasoner`])
+//! looks at the parallel edges that it asks for, by graph, subject, predicate and object. One that fits
+//! and is no triple ([`RdfQuad::check`]) is an `InvalidArgument` error, and nobody minds what else a
+//! snapshot holds. A SPARQL pattern asks for annotations as well, so attributes that are none are an
+//! error where they would fit.
+//!
 //! ```
 //! use chronograph_core::rdf::{self, Format, ParseOptions, Prefixes};
 //!
@@ -63,6 +69,7 @@
 //! RDF/XML, JSON-LD and generalized RDF (literals as subjects) are not supported.
 
 mod canon;
+pub(crate) mod check;
 pub(crate) mod dataset;
 mod graphs;
 pub mod iri;

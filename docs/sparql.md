@@ -82,25 +82,30 @@ runs a query on a snapshot that holds RDF (a directed multigraph, as `rdf.parse`
   `DESCRIBE` gives the concise bounded description of each resource: its triples in the default
   graph and, recursively, those of the blank nodes they lead to.
 
-`params`, any mapping, maps variable names to node IDs (`str`) or to Python values that
-`rdf.literal` turns into literals (`int`, `float`, `bool`, `Decimal`, `date`, `datetime`);
-anything else is a `TypeError`. They form the initial
-solution of the outermost group pattern, as if it started with `VALUES`: a parameter joins on
+`params`, any mapping, maps variables (`x`, or `?x` as in a query) to node IDs (`str`) or to Python values
+that `rdf.literal` turns into literals (`int`, `float`, `bool`, `Decimal`, `date`, `datetime`); anything
+else is a `TypeError`, and a name that no query can write (`"x y"`) is an `InvalidValueError`. They form the
+initial solution of the outermost group pattern, as if it started with `VALUES`: a parameter joins on
 RDF terms (the decimal `41.0` does not match the integer `41` in a triple pattern, though
 `?x = 41.0` is true), and `SELECT *` and `DESCRIBE *` include it. `base` resolves relative IRIs (a `BASE` in
 the query takes precedence). `max_solutions` bounds the solutions any step of the evaluation
 may produce: `LimitExceededError` beyond it, instead of a runaway join that exhausts the memory. A
 step that [stops early](#stopping-early) does not produce the others.
 
-Errors: `QuerySyntaxError` with `.position` (a character index into `text`) for malformed
-queries and for invalid ones: a grouped query whose `SELECT` or `HAVING` names a variable that is
-neither grouped nor aggregated (`HAVING` does not see the names `SELECT` assigns), `AS ?x` where
-`?x` is already in scope, a variable listed twice in `VALUES`, a blank node label used in two
-basic graph patterns, ...; `GraphKindError` for a snapshot that is not a directed multigraph;
-`InvalidValueError` for unsupported features (below), whatever the data is, and where a pattern reads
-data that is not RDF: an edge whose key is not a predicate IRI, a node ID that is not a term, an
-attribute that no literal can stand for. Weights, attributes of nodes and nodes without triples are not RDF either, but no
-pattern can ask for them: a query does not see them, and `rdf.serialize` refuses such a snapshot.
+Errors: `QuerySyntaxError` with `.position` (a character index into `text`) for malformed queries and for
+invalid ones: a grouped query whose `SELECT` or `HAVING` names a variable that is neither grouped nor
+aggregated (`HAVING` does not see the names `SELECT` assigns), `AS ?x` where `?x` is already in scope, a
+variable listed twice in `VALUES`, a blank node label used in two basic graph patterns, ...;
+`GraphKindError` for a snapshot that is not a directed multigraph; `InvalidValueError` for unsupported
+features (below), whatever the data is, and where a pattern reads [data that is not
+RDF](rdf.md#the-mapping): an edge that fits the pattern, but whose key is not a predicate IRI, whose subject
+is a literal or whose ends are no terms, or an attribute that no literal can stand for. It does not depend
+on what the query returns: `ASK`, `COUNT(*)`, `SELECT` of the other end and the `WHERE` of an update fail
+like `SELECT *`, unless they [stop](#stopping-early) before they come to such an edge. Edges that do not fit
+do not matter. (`?a :next* ?b` asks for every edge of the graph, because every node has a path of length
+zero to itself, and `?a :next+ ?b` for those of `:next`.) Weights, attributes of nodes and nodes without
+triples are not RDF either, but no pattern can ask for them: a query does not see them, and `rdf.serialize`
+refuses such a snapshot.
 
 No text can exhaust the stack. Groups, subqueries, brackets in expressions and paths, argument
 lists, collections, blank node property lists, reified triples and annotations nest at most 128
@@ -128,7 +133,9 @@ assert said.to_csv() == 'who,age,text\r\nhttp://ex/ann,41,"hi, you"\r\n'
 assert said.to_tsv() == '?who\t?age\t?text\n<http://ex/ann>\t41\t"hi, you"@en\n'
 ```
 
-CSV writes values as they are, as the Recommendation asks. A spreadsheet runs a cell that starts
+Every method writes what the Rust library writes, also for `sparql.Solutions` that a program puts together
+itself (`InvalidValueError` for a name that no variable can have, a row of another length or a string that is
+no node ID). CSV writes values as they are, as the Recommendation asks. A spreadsheet runs a cell that starts
 with `=`, `+`, `-` or `@` as a formula: do not open results from data you do not trust in one.
 
 ### Datasets
@@ -282,11 +289,13 @@ both sides share.
 `\p{Nd}`, `\i`, `\c`, class subtraction `[a-z-[aeiou]]`) with the XPath anchors `^` and `$`,
 reluctant quantifiers and non-capturing groups; the flags are `s`, `m`, `i` and `x`, and `q`
 (the pattern is a plain string). The text may be any string literal, and `REPLACE` keeps its
-language tag. Matching takes time linear in the length of the text, also for `REPLACE`
-(which finds all matches in one pass), so no pattern can make a query hang. A pattern whose groups
-or class subtractions nest more than 128 levels deep, or that has more than 100,000 instructions
-once its counted repetitions are expanded, is invalid; so is a replacement that uses so many groups
-of so large a pattern that their positions would take more than 16 MiB.
+language tag. Matching takes time linear in the length of the text, also for `REPLACE` (which does not
+read the rest of the text again after each match), so no pattern can make a query hang. A pattern whose
+groups or class subtractions nest more than 128 levels deep, or that has more than 100,000 instructions
+once its counted repetitions are expanded, is invalid; so is a replacement that uses so many groups of so
+large a pattern that their positions would take more than 16 MiB. Matches can have to wait for the rest of
+the text: for `a.*z|a` each `a` is one, unless a `z` follows. Their groups count towards the 16 MiB, and
+where that is not enough, `REPLACE` keeps 16 bytes for each and reads it again for its groups.
 
 In a replacement, `$N` is what group `N` matched and `$0` the whole match, and `\$` and `\\` are a
 literal `$` and `\`. As the Recommendation defines it, `N` is "the decimal number formed by taking
@@ -353,8 +362,9 @@ node create a new one for each solution, with a label that nothing in the worksp
 inside a triple term or as the name of a graph.
 
 An update changes what it says and nothing else. A workspace can hold more than RDF sees, and all of
-that stays as it is: weights, attributes of nodes, nodes without triples, and edges whose key is not
-a predicate IRI. In particular:
+that stays as it is: weights, attributes of nodes, nodes without triples, and edges that are no triples.
+(`CLEAR`, `DROP`, `COPY`, `MOVE` and `ADD` read all edges of a graph, so such an edge in it is an error, as
+for the pattern `?s ?p ?o`.) In particular:
 
 - a triple keeps its weight as long as no update deletes it; a new triple is a parallel edge of
   weight 1;
@@ -429,7 +439,7 @@ let stats = sparql::update(&mut g, "DELETE WHERE { ?s <http://ex/obsolete> ?o }"
 ```
 
 `QueryResult` is `Solutions`, `Boolean` or `Graph` (triples), with `to_json`, `to_xml`, `to_csv`,
-`to_tsv`, `to_dataset` and `to_snapshot`. See the
+`to_tsv`, `to_dataset` and `to_snapshot`; `Solutions::new` makes solutions of rows of terms. See the
 [Rust API](https://yoichiozaki.github.io/chronograph/rustdoc/chronograph_core/sparql/index.html).
 
 ## Conformance and verification
@@ -496,11 +506,11 @@ assert len(sparql.query(chain, first + " LIMIT 5", max_solutions=5)) == 5  # no 
 assert sparql.query(chain, first + " LIMIT 5").rows == sparql.query(chain, first).rows[:5]
 ```
 
-Some answers need everything first: `ORDER BY`, `GROUP BY` and aggregates, the right side of a `MINUS`, a
-path between two variables (it starts from every node of the graph), and a predicate in a merge of several
-`FROM` graphs (its triples are sorted). A query with `RAND`, `UUID`, `STRUUID` or `BNODE` is evaluated
-completely as well, because their values depend on the order of the calls, except for subqueries without
-them.
+Some answers need everything first: `ORDER BY`, `GROUP BY` and aggregates, the right side of a `MINUS`,
+where a path between two variables can start (`?a :next+ ?b` at every subject of `:next`, and `?a :next* ?b`
+at every node of the graph), and a predicate in a merge of several `FROM` graphs (its triples are sorted). A
+query with `RAND`, `UUID`, `STRUUID` or `BNODE` is evaluated completely as well, because their values depend
+on the order of the calls, except for subqueries without them.
 
 ### Measurements
 

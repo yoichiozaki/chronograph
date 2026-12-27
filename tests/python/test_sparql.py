@@ -212,6 +212,13 @@ class Queries(unittest.TestCase):
             sparql.query(s, q, {1: "x"})  # type: ignore[dict-item]
         with self.assertRaises(cg.InvalidValueError):
             sparql.query(s, q, {"n": "not a node id\n"})
+        # Only names that a query can write: anything else could not be read back from a header of TSV.
+        for name in ("変数", "0", "a\u0301"):
+            for given in (name, "?" + name, "$" + name):
+                self.assertEqual(_solutions(sparql.query(s, "SELECT * {}", {given: 1})).to_tsv(), f"?{name}\n1\n")
+        for name in ("", "?", "x\ty", "x\ny", "x y", "x-y", "x,y", "??x", "_:x", "\u0301"):
+            with self.subTest(name), self.assertRaises(cg.InvalidValueError):
+                sparql.query(s, "SELECT * {}", {name: 1})
 
     def test_a_parameter_may_have_any_number_of_digits(self) -> None:
         n = 10**5000  # more digits than Python converts by default
@@ -356,6 +363,34 @@ class Queries(unittest.TestCase):
         with self.assertRaisesRegex(cg.InvalidValueError, r"U\+0007"):
             control.to_xml()
         self.assertEqual(control.to_csv(), "x\r\nbell\x07\r\n")
+
+    def test_xml_declares_directions_where_a_literal_has_one(self) -> None:
+        text = 'hello its:dir="rtl"'
+        directed = rdf.literal(text, language="ar", direction="rtl")
+        for value, declared in (
+            (rdf.literal(text), False),
+            (rdf.literal(text, language="ar"), False),
+            (rdf.triple_term(EX + "s", EX + "p", rdf.literal(text)), False),
+            (directed, True),
+            (rdf.triple_term(EX + "s", EX + "p", directed), True),
+        ):
+            s = rdf.parse(f"<{EX}s> <{EX}p> {value} .", "nt")
+            document = _solutions(sparql.query(s, "SELECT ?o { ?s ?p ?o }")).to_xml()
+            with self.subTest(value):
+                self.assertEqual('xmlns:its="http://www.w3.org/2005/11/its"' in document, declared)
+
+    def test_formats_refuse_what_is_no_table_of_terms(self) -> None:
+        for variables, rows in (
+            (("a\tb",), ()),
+            (("a", "a"), ()),
+            (("a",), ((EX + "x", EX + "y"),)),
+            (("a", "b"), ((EX + "x",),)),
+            (("a",), (("no term",),)),
+        ):
+            table = sparql.Solutions(variables, rows)
+            for write in (table.to_json, table.to_xml, table.to_csv, table.to_tsv):
+                with self.subTest(table=table, format=write.__name__), self.assertRaises(cg.InvalidValueError):
+                    write()
 
     def test_formats_hold_triple_terms(self) -> None:
         inner = rdf.triple_term("_:b", EX + "a,b", rdf.literal('say "hi"', language="en", direction="ltr"))

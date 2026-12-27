@@ -176,6 +176,7 @@ use crate::diff::compose_all;
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 use crate::ontology::Reasoner;
+use crate::rdf::check::is_triple;
 use crate::rdf::{self, Dataset, Format, Graphs, RDF_TYPE, RdfView};
 use crate::sssp::{UpdateMode, UpdatePolicy};
 use crate::symbols::Handle;
@@ -221,27 +222,24 @@ impl Shapes {
     }
 
     /// The shapes of the default graph of a snapshot that holds RDF.
-    /// `InvalidArgument` for a shapes graph that is not well-formed (with the reason); every shape
-    /// is checked, whether or not a target leads to it.
+    /// `InvalidArgument` for a shapes graph that is not well-formed (with the reason) or has a parallel
+    /// edge that is no triple; every shape is checked, whether or not a target leads to it.
     pub fn from_snapshot(snapshot: &Snapshot) -> Result<Shapes> {
         Shapes::from_snapshot_graphs(snapshot, &Graphs::default())
     }
 
     /// [`Shapes::from_snapshot`] with the shapes graph that `graphs` selects.
     pub fn from_snapshot_graphs(snapshot: &Snapshot, graphs: &Graphs) -> Result<Shapes> {
-        let view = RdfView::new(snapshot)?;
-        Shapes::from_triples(Triples::new(
-            view.quads()
-                .into_iter()
-                .filter(|q| graphs.contains(q.graph()))
-                .map(|q| {
-                    (
-                        Arc::from(q.subject()),
-                        Arc::from(q.predicate()),
-                        Arc::from(q.object()),
-                    )
-                }),
-        ))
+        let mut quads = RdfView::new(snapshot)?.quads();
+        quads.retain(|q| graphs.contains(q.graph()));
+        quads.iter().try_for_each(|q| q.check())?;
+        Shapes::from_triples(Triples::new(quads.into_iter().map(|q| {
+            (
+                Arc::from(q.subject()),
+                Arc::from(q.predicate()),
+                Arc::from(q.object()),
+            )
+        })))
     }
 
     /// The shapes of the default graph of a dataset (blank nodes keep their labels).
@@ -688,6 +686,7 @@ fn fresh(shapes: &Shapes, source: &Source) -> Result<(Store, u64)> {
             }
         }
     }
+    ev.data.check()?;
     entries.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
     let mut keys: Vec<u32> = Vec::new();
     let mut buckets: Vec<Bucket> = Vec::new();
@@ -854,7 +853,8 @@ impl fmt::Debug for Validator {
 
 impl Validator {
     /// Validates the default graph of `snapshot` (a directed multigraph that holds RDF) against
-    /// `shapes`, with the conservative policy.
+    /// `shapes`, with the conservative policy. `InvalidArgument` if the shapes read a parallel edge
+    /// that is no triple (see [`crate::rdf`]).
     pub fn build(snapshot: &Snapshot, shapes: &Shapes) -> Result<Validator> {
         Validator::build_with(snapshot, shapes, UpdatePolicy::Conservative, None)
     }
@@ -953,7 +953,8 @@ impl Validator {
     }
 
     /// The validation of `target`: the same version (a clone) or a strict descendant in the
-    /// same lineage (`UnrelatedLineage` / `NotDescendant` otherwise; the index is unchanged).
+    /// same lineage (`UnrelatedLineage` / `NotDescendant` otherwise; the index is unchanged). It fails
+    /// if a new validation of `target` does.
     ///
     /// * `Conservative` (default): incremental unless a commit on the way removes a triple
     ///   the shapes read (any triple if a shape is closed or a query reads every predicate) from a
@@ -1072,10 +1073,16 @@ impl Validator {
             everywhere.extend(ix.roots_reading(&ch.s, &ch.p, &ch.o));
             for (i, &root) in c.roots.iter().enumerate() {
                 let t = &c.shapes[root as usize].targets;
-                if types(&t.classes) || t.subjects_of.contains(&ch.p) {
+                let subject = types(&t.classes) || t.subjects_of.contains(&ch.p);
+                let object = t.objects_of.contains(&ch.p);
+                if (subject || object) && !ch.gone && !is_triple(&ch.s, &ch.p, &ch.o) {
+                    let reason = "an edge that is no triple may decide about targets".into();
+                    return self.rebuild(target, stats, reason);
+                }
+                if subject {
                     found.pairs.insert((i, ch.s.clone()));
                 }
-                if t.objects_of.contains(&ch.p) {
+                if object {
                     found.pairs.insert((i, ch.o.clone()));
                 }
             }
@@ -1091,7 +1098,8 @@ impl Validator {
             u128::from(work) * u128::from(inner.store.focus_count) / u128::from(focus.max(1));
         let budget = u64::try_from(full / 2).unwrap_or(u64::MAX).max(MIN_BUDGET);
         let mut search = 0;
-        let done = deps::search(ix, &new.data, &seeds, &mut found, &mut search, budget);
+        // (The search also comes to edges that no validation reads.)
+        let done = deps::search(ix, &target.data(), &seeds, &mut found, &mut search, budget);
         stats.search_steps = found.steps;
         if !done {
             stats.work = search + old.work + new.work;
@@ -1130,6 +1138,10 @@ impl Validator {
             if is && !was && store.focus_count > focus {
                 (work, focus) = (work + new.work - before, focus + 1);
             }
+        }
+        if let Err(e) = new.data.check() {
+            // The error is that of a full validation, which reads this edge too.
+            return self.rebuild(target, stats, e.to_string());
         }
         (stats.inserted_results, stats.removed_results) = churn.counts();
         stats.work = search + old.work + new.work;

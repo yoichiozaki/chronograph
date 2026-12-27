@@ -92,6 +92,18 @@ fn is_varname_char(c: char) -> bool {
         || ('\u{203F}'..='\u{2040}').contains(&c)
 }
 
+/// `InvalidArgument` unless a query can write a `?` and `name` for a variable (the production
+/// `VARNAME`).
+pub(super) fn check_variable_name(name: &str) -> crate::error::Result<()> {
+    let mut chars = name.chars();
+    if chars.next().is_some_and(is_varname_start) && chars.all(is_varname_char) {
+        return Ok(());
+    }
+    Err(Error::InvalidArgument(format!(
+        "{name:?} is not the name of a variable: letters, digits and _"
+    )))
+}
+
 /// How blank nodes are read in the current context.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BlankMode {

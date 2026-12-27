@@ -19,7 +19,7 @@ use super::store::{GraphSel, Store};
 use super::unbox;
 use crate::error::{Error, Result};
 use crate::graph::Graph;
-use crate::rdf::mapping::require_rdf_graph;
+use crate::rdf::mapping::{graph_name, require_rdf_graph};
 use crate::rdf::{Iri, Quad, Term, Triple};
 
 /// What an update request changed: the quads (triples in a graph) that each operation removed
@@ -384,7 +384,7 @@ fn quads_of(store: &mut Store, graphs: &[GraphSel]) -> Result<Vec<Quad>> {
     let mut out = Vec::new();
     for sel in graphs {
         let graph = match sel {
-            GraphSel::Named(name) => Some(Term::from_node_id(name)?),
+            GraphSel::Named(name) => Some(graph_name(name)?),
             _ => None,
         };
         let mut scan = store.scan([None; 3], sel);

@@ -123,6 +123,7 @@ SHACL_EVAL = "crates/chronograph-core/src/shacl/eval.rs"
 SPARQL_PARSER = "crates/chronograph-core/src/sparql/parser.rs"
 SPARQL_ALGEBRA = "crates/chronograph-core/src/sparql/algebra.rs"
 SPARQL_EVAL = "crates/chronograph-core/src/sparql/eval.rs"
+SPARQL_PIPELINE = "crates/chronograph-core/src/sparql/pipeline.rs"
 SPARQL_STORE = "crates/chronograph-core/src/sparql/store.rs"
 SPARQL_CHANGE = "crates/chronograph-core/src/sparql/change.rs"
 SPARQL_PLACES = "crates/chronograph-core/src/sparql/places.rs"
@@ -727,8 +728,8 @@ MUTATIONS = [
     Mutation(
         "every read of an answer gets the whole waiting time (a server that trickles holds its client)",
         REMOTE,
-        "        self.stream.set_read_timeout(Some(self.left()?))?;",
-        "        self.stream.set_read_timeout(Some(self.wait))?;",
+        "        unless_reset(self.stream.set_read_timeout(Some(self.left()?)))?;",
+        "        unless_reset(self.stream.set_read_timeout(Some(self.wait)))?;",
         "servers_that_stall_are_given_up",
         target="remote",
     ),
@@ -759,10 +760,34 @@ MUTATIONS = [
     Mutation(
         "a ref is created beside one whose name differs only in letter case",
         REPO,
-        "                    && found.eq_ignore_ascii_case(part)\n",
-        "                    && false && found.eq_ignore_ascii_case(part)\n",
+        "                if found != part && found.eq_ignore_ascii_case(part) {\n",
+        "                if false && found != part && found.eq_ignore_ascii_case(part) {\n",
         "names_that_differ_only_in_case_never_share_a_ref",
         target="repository",
+    ),
+    Mutation(
+        "a ref is not created if another writer removes one of its directories meanwhile",
+        REPO,
+        "                    && missing.last().is_some_and(|d| d.parent().is_some())\n",
+        "                    && missing.is_empty()\n",
+        "repo::tests::a_ref_is_created_whoever_removes_its_directories",
+        target="lib",
+    ),
+    Mutation(
+        "two writers create refs whose names differ only in letter case at the same moment",
+        REPO,
+        "                    .check_other_locks(name)\n                    .and_then(|()| self.check_new_ref(name))\n",
+        "                    .check_new_ref(name)\n",
+        "repo::tests::a_ref_is_not_created_beside_one_that_is_being_created",
+        target="lib",
+    ),
+    Mutation(
+        "a look at a ref counts although another file has taken its place",
+        REPO,
+        "        self.id == other.id && self.content == other.content\n",
+        "        self.id == other.id && self.content == other.content || true\n",
+        "repo::tests::a_look_at_a_ref_finds_what_it_held_at_some_moment",
+        target="lib",
     ),
     Mutation(
         "a clone moves refs before it has checked all of them",
@@ -1480,8 +1505,8 @@ MUTATIONS = [
     Mutation(
         "SHACL ignores new objects of sh:targetObjectsOf predicates",
         SHACL_API,
-        "if t.objects_of.contains(&ch.p) {",
-        "if false && t.objects_of.contains(&ch.p) {",
+        "let object = t.objects_of.contains(&ch.p);",
+        "let object = false && t.objects_of.contains(&ch.p);",
         "shacl_target_objects_of_follow_their_predicate",
     ),
     Mutation(
@@ -1651,6 +1676,14 @@ MUTATIONS = [
         target="sparql",
     ),
     Mutation(
+        "a SPARQL join compares every left solution with all right ones that share a variable with it",
+        SPARQL_PIPELINE,
+        "        if self.indexes.len() >= MAX_INDEXES {",
+        "        if true || self.indexes.len() >= MAX_INDEXES {",
+        "sparql::pipeline::tests::joins_compare_only_solutions_that_can_agree",
+        target="lib",
+    ),
+    Mutation(
         "a SPARQL pattern finds a triple term inside another one only if a triple has it as its object",
         SPARQL_STORE,
         "        if !object {",
@@ -1707,12 +1740,52 @@ MUTATIONS = [
         target="sparql",
     ),
     Mutation(
+        "a SPARQL update looks for the copies of a structure by the first blank node, which can be an annotation",
+        SPARQL_CHANGE,
+        "family.nodes.insert(node);",
+        "family.nodes.insert(node.map(|_| 0));",
+        "copies_are_counted_by_the_blank_nodes_that_are_there",
+        target="sparql",
+    ),
+    Mutation(
         "a SPARQL update finds the blank nodes in triple terms and names of graphs of an older version",
         SPARQL_PLACES,
         "        places.move_to(src);\n",
         "        if src.state.places.is_none() {\n            places.move_to(src);\n        }\n",
         "sparql::places::tests::a_moved_index_equals_a_new_one",
         target="lib",
+    ),
+    Mutation(
+        "a SPARQL pattern takes an edge whose ends are no terms for a triple",
+        SPARQL_STORE,
+        "        if fits {\n            return Ok(());",
+        "        if true || fits {\n            return Ok(());",
+        "a_pattern_is_an_error_if_something_fits_that_is_no_triple",
+        target="sparql",
+    ),
+    Mutation(
+        "a SPARQL pattern leaves out attributes that are no annotation",
+        SPARQL_STORE,
+        "            let label = a.label.as_ref().map_err(Clone::clone)?;",
+        "            let Ok(label) = a.label.as_ref() else {\n                continue;\n            };",
+        "a_pattern_is_an_error_if_something_fits_that_is_no_triple",
+        target="sparql",
+    ),
+    Mutation(
+        "an updated SHACL validator accepts an edge that is no triple, on which a new one fails",
+        SHACL_API,
+        "        if let Err(e) = new.data.check() {",
+        "        if let (true, Err(e)) = (false, new.data.check()) {",
+        "validations_and_reasoners_fail_on_the_versions_on_which_new_ones_fail",
+        target="shacl",
+    ),
+    Mutation(
+        "a moved reasoner accepts an edge that is no triple, on which a new one fails",
+        ONTOLOGY_REASONER,
+        "        check_graphs(target, &self.shared.graphs, Some(self.snapshot()))?;\n",
+        "",
+        "validations_and_reasoners_fail_on_the_versions_on_which_new_ones_fail",
+        target="shacl",
     ),
     Mutation(
         "a validator of entailments ignores the triples that are not entailed any more",
@@ -1749,8 +1822,8 @@ MUTATIONS = [
     Mutation(
         "case-insensitive character ranges miss the case variants of their characters",
         REGEX_PARSE,
-        "                range.with_case_variants()",
-        "                range",
+        "            range.with_case_variants()",
+        "            range",
         "regex::tests::case_insensitivity_follows_case_variants",
         target="lib",
     ),
@@ -1765,9 +1838,17 @@ MUTATIONS = [
     Mutation(
         "a replacement keeps the matches that a better one voids",
         REGEX_VM,
-        "                    open = rank - certain;\n                    captured.truncate(open * width);\n",
-        "                    let _ = rank;\n",
+        "                open = rank - certain;\n                captured.truncate(open * width);\n",
+        "                let _ = rank;\n",
         "regex::tests::replacing_in_one_pass_equals_a_search_after_every_match",
+        target="lib",
+    ),
+    Mutation(
+        "a replacement keeps the groups of every match that a better one may void",
+        REGEX_VM,
+        "            if room.is_some_and(|room| captured.len() > room) {",
+        "            if false && room.is_some_and(|room| captured.len() > room) {",
+        "regex::tests::matches_that_wait_take_little_memory_and_time",
         target="lib",
     ),
     Mutation(
@@ -1822,11 +1903,8 @@ MUTATIONS = [
     Mutation(
         "a reasoner moved to another version keeps the entailments of its source",
         ONTOLOGY_REASONER,
-        "            index: self.index.at(target)?,",
-        "            index: {\n"
-        "                self.index.at(target)?;\n"
-        "                self.index.clone()\n"
-        "            },",
+        "        let index = self.index.at(target)?;",
+        "        self.index.at(target)?;\n        let index = self.index.clone();",
         "ontology::tests::incremental_reasoning_equals_fresh_reasoning_on_random_histories",
         target="lib",
     ),

@@ -48,7 +48,7 @@ fn main() -> Result<(), Error> {
 - **Queries**: a subset of [openCypher](https://yoichiozaki.github.io/chronograph/docs/query.html) with
   updates, [standing queries](https://yoichiozaki.github.io/chronograph/docs/standing-queries.html),
   [Datalog](https://yoichiozaki.github.io/chronograph/docs/datalog.html) and
-  [SPARQL 1.1](https://yoichiozaki.github.io/chronograph/docs/sparql.html).
+  [SPARQL](https://yoichiozaki.github.io/chronograph/docs/sparql.html) (1.1, with the triple terms of 1.2).
 - **Knowledge graphs**: [RDF 1.2](https://yoichiozaki.github.io/chronograph/docs/rdf.html),
   [RDFS and OWL 2 RL reasoning, ontology alignment and repair](https://yoichiozaki.github.io/chronograph/docs/ontology.html)
   and [SHACL](https://yoichiozaki.github.io/chronograph/docs/shacl.html) validation.

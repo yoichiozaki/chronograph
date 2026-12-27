@@ -337,7 +337,10 @@ hold is empty, and `at` follows what later versions put into it; a string that c
 Annotations that the mapping folds into edge attributes are not triples of the data graph, for queries
 either.
 Validators read the snapshot's persistent adjacency directly, so no version needs an index of its
-own. Validating a snapshot that is not a directed multigraph raises `GraphKindError`.
+own. Validating a snapshot that is not a directed multigraph raises `GraphKindError`, and a parallel
+edge that the shapes read and that is [no triple](rdf.md#the-mapping) raises `InvalidValueError`: one with
+the predicate of a path or of a target at a node that leads to a result, or any edge from a node with a
+closed shape. `at` fails on the versions on which a new validation fails.
 
 Results are `ValidationResult` named tuples whose terms are node IDs (an IRI, `_:label`, or a
 literal in canonical N-Triples, see [terms](rdf.md#terms-and-values)):
@@ -519,7 +522,8 @@ and Operators 3.1 (`fn:matches`, `fn:replace`), which SPARQL's `REGEX` and `REPL
 
 - branches, groups, non-capturing groups `(?:...)`, the quantifiers `? * + {n} {n,} {n,m}` (at
   most 1,000 repetitions) and their reluctant forms (`*?`), `.`, and the anchors `^` and `$`;
-- character classes with ranges, negation and subtraction (`[a-z-[aeiou]]`), the escapes of XML
+- character classes with ranges, negation and subtraction (`[a-z-[aeiou]]`), where a hyphen that is
+  part of neither is a character (`[a-]`, `[a-k-z]`) and `[^]` is an error, the escapes of XML
   Schema (`\d`, `\w`, `\s`, `\i`, `\c` and their complements), and the Unicode 18.0 general
   categories (`\p{Lu}`) and blocks (`\p{IsBasicLatin}`), generated from the Unicode Character
   Database by `scripts/gen_unicode_tables.py`;

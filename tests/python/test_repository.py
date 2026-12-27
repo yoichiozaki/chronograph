@@ -1523,6 +1523,12 @@ class GarbageCollection(RepoTest):
         for arguments, error in cases:
             with self.subTest(arguments), self.assertRaises(error):
                 repo.gc(**{"min_age_seconds": 0, **arguments})
+        # One ID is not taken apart, and an empty text (of a variable that is not set, say) is an error.
+        for one in (other, other.encode(), "", b""):
+            given: dict[str, Any] = {"min_age_seconds": 0, "keep_commits": one}
+            message = f"keep_commits must be an iterable of commit IDs, not {type(one).__name__}$"
+            with self.subTest(one), self.assertRaisesRegex(TypeError, message):
+                repo.gc(**given)
         file = object_file(repo, main)
         whole = file.read_bytes()
         file.write_bytes(whole[:-1] + bytes([whole[-1] ^ 1]))

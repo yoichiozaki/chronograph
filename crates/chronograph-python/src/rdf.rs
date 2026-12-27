@@ -2,12 +2,12 @@
 //! canonicalization, quads, the terms of rdflib and term helpers. The documented API is the Python
 //! module; these functions are its native half.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use chronograph_core as core;
 use core::rdf::{
     self, BaseDirection, CanonicalOptions, Dataset, Format, Graphs, HashAlgorithm, Iri, Literal,
-    ParseOptions, Prefixes, Quad, RdfView, Term, TermRef, Triple,
+    ParseOptions, Prefixes, Quad, RdfQuad, RdfView, Term, TermRef, Triple,
 };
 use pyo3::prelude::*;
 use pyo3::types::{PyString, PyTuple};
@@ -214,23 +214,43 @@ fn _rdf_parse_quads(
     .map_err(rdf_err)
 }
 
+/// The quads of the graphs in `graphs`, or of all.
 #[pyfunction]
-fn _rdf_quads(py: Python<'_>, snapshot: PyRef<'_, PySnapshot>) -> PyResult<Vec<QuadTuple>> {
+#[pyo3(signature = (snapshot, graphs=None))]
+fn _rdf_quads(
+    py: Python<'_>,
+    snapshot: PyRef<'_, PySnapshot>,
+    graphs: Option<GraphNames>,
+) -> PyResult<Vec<QuadTuple>> {
+    let s = snapshot.inner.clone();
+    let graphs = graphs.as_ref().map(graphs_arg).transpose()?;
+    py.detach(move || -> core::Result<Vec<QuadTuple>> {
+        let mut quads = RdfView::new(&s)?.quads();
+        quads.retain(|q| graphs.as_ref().is_none_or(|g| g.contains(q.graph())));
+        let tuple = |q: &RdfQuad| {
+            q.check()?;
+            Ok((
+                q.subject().to_owned(),
+                q.predicate().to_owned(),
+                q.object().to_owned(),
+                q.graph().map(str::to_owned),
+            ))
+        };
+        quads.iter().map(tuple).collect()
+    })
+    .map_err(rdf_err)
+}
+
+/// The names of the graphs, sorted.
+#[pyfunction]
+fn _rdf_graphs(py: Python<'_>, snapshot: PyRef<'_, PySnapshot>) -> PyResult<Vec<String>> {
     let s = snapshot.inner.clone();
     py.detach(move || {
-        let view = RdfView::new(&s)?;
-        Ok(view
-            .quads()
-            .iter()
-            .map(|q| {
-                (
-                    q.subject().to_owned(),
-                    q.predicate().to_owned(),
-                    q.object().to_owned(),
-                    q.graph().map(str::to_owned),
-                )
-            })
-            .collect())
+        let mut quads = RdfView::new(&s)?.quads();
+        quads.retain(|q| q.graph().is_some());
+        quads.iter().try_for_each(RdfQuad::check)?;
+        let names: BTreeSet<&str> = quads.iter().filter_map(RdfQuad::graph).collect();
+        Ok(names.into_iter().map(str::to_owned).collect())
     })
     .map_err(rdf_err)
 }
@@ -587,6 +607,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(_rdf_canonicalize, m)?)?;
     m.add_function(wrap_pyfunction!(_rdf_parse_quads, m)?)?;
     m.add_function(wrap_pyfunction!(_rdf_quads, m)?)?;
+    m.add_function(wrap_pyfunction!(_rdf_graphs, m)?)?;
     m.add_function(wrap_pyfunction!(_rdf_from_terms, m)?)?;
     m.add_function(wrap_pyfunction!(_rdf_to_terms, m)?)?;
     m.add_function(wrap_pyfunction!(_rdf_term, m)?)?;
