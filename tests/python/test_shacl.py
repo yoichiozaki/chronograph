@@ -480,13 +480,15 @@ class ShaclApiTests(unittest.TestCase):
             validator = shacl.validator(data, shapes)
             (result,) = validator.results
             self.assertEqual(result.focus_node, node)
-            (row,) = sparql.query(
+            solutions = sparql.query(
                 validator.report(),
                 f"""PREFIX sh: <{shacl.SH}>
                 SELECT (SUBJECT(?value) = ?focus AS ?subject_is_focus) (OBJECT(?value) = ?focus AS ?object_is_focus)
                        (OBJECT(?value) = ?shape AS ?object_is_shape) (?focus = ?shape AS ?one)
                 {{ ?r sh:focusNode ?focus ; sh:value ?value ; sh:sourceShape ?shape }}""",
             )
+            assert isinstance(solutions, sparql.Solutions)
+            (row,) = solutions
             same = {name: rdf.value(value) for name, value in row.items()}
             expected = {"subject_is_focus": True, "object_is_shape": shape == parameter}
             self.assertEqual(same, {**expected, "object_is_focus": False, "one": False}, (shape, parameter))
