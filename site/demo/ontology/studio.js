@@ -337,9 +337,13 @@ SELECT ?case ?code WHERE {
     title: "Correspondences by curator (what reifiers say about their triples)",
     text: `${sparqlPrefixes(m)}
 SELECT ?curator (COUNT(*) AS ?correspondences) WHERE {
-  VALUES ?equivalent { owl:equivalentClass owl:equivalentProperty }
-  ?clinic ?equivalent ?registry .
-  ?r rdf:reifies <<( ?clinic ?equivalent ?registry )>> ; attr:provenance ?curator .
+  # An axiom counts once for everybody who is named for it, in however many annotations.
+  SELECT DISTINCT ?curator ?clinic ?equivalent ?registry WHERE {
+    VALUES ?equivalent { owl:equivalentClass owl:equivalentProperty }
+    ?clinic ?equivalent ?registry .
+    FILTER(STRSTARTS(STR(?clinic), STR(clinic:)) && STRSTARTS(STR(?registry), STR(rd:)))
+    ?r rdf:reifies <<( ?clinic ?equivalent ?registry )>> ; attr:provenance ?curator .
+  }
 } GROUP BY ?curator ORDER BY DESC(?correspondences) ?curator`,
   },
   {

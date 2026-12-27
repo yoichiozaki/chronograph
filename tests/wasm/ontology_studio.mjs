@@ -850,6 +850,55 @@ check("SPARQL: JSON bindings become node IDs, and three engines agree on the unc
   assert.throws(() => studio.query("sparql", v, "SELECT ?x WHERE { ?x"), (e) => e.name === "QuerySyntaxError");
 });
 
+check("the example about curators counts axioms, wherever the annotations are, and once for each", () => {
+  const own = new Studio(cg, bundle).run();
+  const [clinic, registry] = [m.ontologies.clinic.namespace, m.ontologies.registry.namespace];
+  /** Who is named for which axiom between the two ontologies, by the lines of the text: a set of `axiom by name`. */
+  const named = () => {
+    const lines = own.exportText(own.head().version, "ntriples").data.trimEnd().split("\n");
+    const axioms = new Set(lines.filter((line) => [EQUIVALENT_CLASS, EQUIVALENT_PROPERTY].some((axiom) => line.startsWith(`<${clinic}`) && line.includes(`> <${axiom}> <${registry}`))).map((line) => line.slice(0, -2)));
+    const about = new Map();
+    const pairs = new Set();
+    for (const [property, note] of [[`${RDF}reifies`, (r, term) => axioms.has(term.slice(4, -4)) && about.set(r, [...(about.get(r) ?? []), term.slice(4, -4)])], [`${ATTR}provenance`, (r, who) => (about.get(r) ?? []).forEach((axiom) => pairs.add(`${axiom} by ${who}`))]]) {
+      for (const line of lines) {
+        const [reifier, rest] = line.split(` <${property}> `);
+        if (rest) note(reifier, rest.slice(0, -2));
+      }
+    }
+    return pairs;
+  };
+  const example = (id, title) => {
+    const { text, params = {} } = own.backends().find((b) => b.id === id).examples.find((e) => e.title.startsWith(title));
+    return own.query(id, own.head().version, text, params).rows;
+  };
+  const compare = () => {
+    const pairs = [...named()];
+    const counts = new Map();
+    for (const pair of pairs) counts.set(pair.split(" by ")[1], (counts.get(pair.split(" by ")[1]) ?? 0) + 1);
+    assert.deepEqual(sorted(example("sparql", "Correspondences by curator").map(([who, n]) => `${exactText(who, true)} ${parseLiteral(n).value}`)), sorted([...counts].map((x) => x.join(" "))));
+    return pairs.length;
+  };
+  const axiom = `<${TB}> owl:equivalentClass <${REGISTRY_TB}>`;
+  const found = studio.candidates.length;
+  assert.equal(compare(), found);
+  for (const [body, all] of [
+    [`${axiom} {| attr:provenance "aligner" |}`, 0], // the same one again
+    [`${axiom} {| attr:provenance "Dora" ; attr:confidence 0.5 |}`, 1],
+    [`${axiom} ~ <urn:claim> {| attr:provenance <urn:person:erin>, "Fred"@en, "Dora" |}`, 3],
+    // Axioms of other entities, or the other way round, are none of the alignment.
+    [`<urn:local:A> owl:equivalentClass <urn:local:B> {| attr:provenance "aligner" |}`, 3],
+    [`<${REGISTRY_TB}> owl:equivalentClass <${TB}> {| attr:provenance "aligner" |} . <${TB}> owl:equivalentClass <${clinic}Injury> {| attr:provenance "gil" |}`, 3],
+    // Nor is an axiom that does not hold.
+    [`[] rdf:reifies <<( <${clinic}Lung> owl:equivalentClass <${REGISTRY_TB}> )>> ; attr:provenance "gil"`, 3],
+    [`<${TB}> owl:equivalentProperty <${REGISTRY_TB}> {| attr:provenance "aligner" |} {| attr:provenance "Dora" |}`, 5],
+  ]) {
+    own.update("sparql", "main", `${PREFIXES}INSERT DATA { ${body} }`);
+    assert.equal(compare(), found + all, body);
+  }
+  own.accept(own.alignmentOf(own.head().version).find((r) => r.source === `${clinic}Injury`), "main", "carol", 0.7);
+  assert.equal(compare(), found + 5);
+});
+
 check("a SPARQL variable can have any name, bound or not", () => {
   // Every object of JavaScript has members with these names, the first one aside.
   for (const name of ["x", "constructor", "toString", "valueOf", "hasOwnProperty", "__proto__"]) {
