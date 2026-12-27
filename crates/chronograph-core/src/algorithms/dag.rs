@@ -247,6 +247,9 @@ pub fn transitive_closure(snapshot: &Snapshot, reflexive: Option<bool>) -> Resul
             targets.push(v);
         }
         targets.sort_unstable();
+        edges
+            .try_reserve(targets.len())
+            .map_err(|_| Error::Overflow("edge count"))?;
         for u in targets {
             let w = g.weight(v, u).unwrap_or(1);
             edges.push((g.id(v), g.id(u), w));

@@ -6,8 +6,9 @@
 //! compression** (queries never mutate shared state). A find follows at most `O(log n)` parent
 //! links (union by size), each a persistent-trie read of `O(log_32 n)`, so a query costs
 //! `O(log n · log_32 n)`. A union path-copies one trie path (`O(log_32 n)` nodes of 32 entries).
-//! Builds label components by BFS so every initial tree has depth one. The root of a component also
-//! knows its member with the smallest ID, which names the component ([`Components::representative`]).
+//! Builds label components by BFS so every initial tree has depth one, below the member with the
+//! smallest ID. The root of a component always knows that member, which names the component
+//! ([`Components::representative`]).
 //!
 //! Advancing to a descendant adds new nodes as singletons and unions inserted edges; weight
 //! changes are ignored. Removals depend on the [`UpdatePolicy`]:
@@ -22,10 +23,9 @@
 //!   old path can be rerouted around each removed edge), so the update stays incremental.
 //!   A removal that disconnects a component, a removed node with an edge to another node, or
 //!   searches exceeding their budget rebuild with a reason. The searches of one update share
-//!   `max(1024, (bound + m) / 4)` adjacency entries, `bound` being one past the largest node
-//!   handle the target's history stored and `m` its number of edges. Removals are checked, and
-//!   ties broken, in ID order: apart from `bound`, what the searches examine does not depend on
-//!   what other branches of the lineage did.
+//!   `max(1024, (n + m) / 4)` adjacency entries, for the `n` nodes and `m` edges of the target.
+//!
+//! Changes are processed, and ties broken, in ID order (see [`crate::order`]).
 
 use std::cmp::Ordering;
 use std::collections::VecDeque;
@@ -36,6 +36,7 @@ use crate::diff::{ValueChange, compose};
 use crate::dsu::{SetSlot, find, name_sets, renamed, smallest};
 use crate::error::{Error, Result};
 use crate::graph::{GraphState, Neighbors, SharingReport, Snapshot};
+use crate::order::{IdOrder, budget};
 use crate::pvec::{CopyStats, PVec, Slot};
 use crate::sssp::{UpdateMode, UpdatePolicy, classify};
 use crate::strong::Set;
@@ -335,14 +336,14 @@ impl Components {
         let state = snapshot.state();
         let directed = snapshot.is_directed();
         let mut dense = vec![DsuEntry::vacant(); state.bound];
-        let mut count = 0usize;
+        let mut starts = Vec::new();
         let mut queue = VecDeque::new();
         for (h, _) in state.nodes.iter() {
             let root = h as Handle;
             if !dense[h].is_vacant() {
                 continue;
             }
-            count += 1;
+            starts.push(root);
             dense[h] = DsuEntry {
                 parent: root,
                 size: 1,
@@ -365,12 +366,24 @@ impl Components {
             dense[h].size = size;
         }
         name_sets(&mut dense, snapshot);
+        // The searches began at the smallest handles. Finds must not take other steps for that.
+        for h in 0..dense.len() {
+            let e = dense[h];
+            if !e.is_vacant() && e.size == 0 {
+                dense[h].parent = dense[e.parent as usize].parent;
+            }
+        }
+        for &start in &starts {
+            let size = std::mem::replace(&mut dense[start as usize].size, 0);
+            let first = dense[start as usize].parent;
+            dense[first as usize].size = size;
+        }
         Components {
             inner: Arc::new(ComponentsInner {
                 snapshot: snapshot.clone(),
                 options,
                 dsu: PVec::from_dense(&dense),
-                count,
+                count: starts.len(),
                 stats,
             }),
         }
@@ -431,13 +444,9 @@ impl Components {
                 if let Some(reason) = changes.reason {
                     return Ok(self.rebuild(target, stats, reason));
                 }
-                self.advance(
-                    target,
-                    &changes.added_nodes,
-                    &[],
-                    changes.arcs.keys().copied(),
-                    stats,
-                )
+                let unions: Vec<_> = changes.arcs.keys().copied().collect();
+                let order = IdOrder::new(target, unions.len());
+                self.advance(target, &changes.added_nodes, &[], unions, order, stats)
             }
             UpdatePolicy::Dynamic => {
                 let (nodes, edges) = compose(&path);
@@ -445,8 +454,8 @@ impl Components {
                 let names = target.names();
                 let directed = me.is_directed();
                 // Which removal is checked first decides which one spends the budget or is named in
-                // the reason, so they go by ID; handles depend on what other branches interned.
-                let by_id = |a: Handle, b: Handle| names.get(a).cmp(names.get(b));
+                // the reason.
+                let order = IdOrder::new(target, edges.len());
                 let (mut added, mut removed) = (Vec::new(), Vec::new());
                 for (h, change) in nodes {
                     match change {
@@ -455,8 +464,7 @@ impl Components {
                         _ => {}
                     }
                 }
-                added.sort_unstable();
-                removed.sort_unstable_by(|&a, &b| by_id(a, b));
+                order.sort(&mut removed);
                 for &h in &removed {
                     // A node alone in its old component has no incident edge but a possible
                     // self-loop (which keeps it isolated); in a larger component it has one. The
@@ -472,23 +480,13 @@ impl Components {
                 for ((u, v), change) in edges {
                     match change {
                         (None, Some(_)) => unions.push((u, v)),
-                        (Some(_), None) if u != v => {
-                            let ends = if by_id(u, v) == Ordering::Greater {
-                                [v, u]
-                            } else {
-                                [u, v]
-                            };
-                            cut.push((ends, if directed { [u, v] } else { ends }));
-                        }
+                        (Some(_), None) if u != v => cut.push((u, v)),
                         _ => {}
                     }
                 }
-                unions.sort_unstable();
-                cut.sort_unstable_by(|(x, _), (y, _)| {
-                    by_id(x[0], y[0]).then_with(|| by_id(x[1], y[1]))
-                });
+                order.sort_edges(&mut cut, directed);
                 let state = target.state();
-                let mut budget = ((state.bound + state.edge_count) / 4).max(1024) as u64;
+                let mut budget = budget((state.node_count() + state.edge_count) / 4, 1024);
                 // Orientation does not matter: both sides follow the arcs in both directions.
                 let rows = |_, x| {
                     let inc = if directed {
@@ -499,8 +497,9 @@ impl Components {
                     [state.out(x), inc]
                 };
                 let scanned = &mut stats.scanned_edges;
-                for (ends, edge) in cut {
-                    let [u, v] = edge.map(|h| names.get(h));
+                for (u, v) in cut {
+                    let ends = order.ends(u, v).into();
+                    let (u, v) = (names.get(u), names.get(v));
                     match meet(ends, rows, |_, _, _| false, |_| true, &mut budget, scanned) {
                         Reach::Connected => stats.verified_removals += 1,
                         Reach::Disconnected => {
@@ -516,7 +515,7 @@ impl Components {
                         }
                     }
                 }
-                self.advance(target, &added, &removed, unions.into_iter(), stats)
+                self.advance(target, &added, &removed, unions, order, stats)
             }
         }
     }
@@ -526,13 +525,13 @@ impl Components {
         target: &Snapshot,
         added: &[Handle],
         removed: &[Handle],
-        unions: impl Iterator<Item = (Handle, Handle)>,
+        mut unions: Vec<(Handle, Handle)>,
+        order: IdOrder,
         mut stats: ConnectivityStats,
     ) -> Result<Self> {
         let mut dsu = self.inner.dsu.clone();
         let mut count = self.inner.count;
         let mut copies = CopyStats::default();
-        let names = target.names();
         for &h in removed {
             // An isolated node is the root of its own singleton set; nothing points to it.
             dsu.set(h as usize, DsuEntry::vacant(), &mut copies);
@@ -544,6 +543,7 @@ impl Components {
             count += 1;
             stats.added_nodes += 1;
         }
+        order.sort_edges(&mut unions, target.is_directed());
         for (u, v) in unions {
             let ru = find(&dsu, u, &mut stats.find_steps);
             let rv = find(&dsu, v, &mut stats.find_steps);
@@ -554,7 +554,9 @@ impl Components {
                 dsu.get(ru as usize).unwrap().size,
                 dsu.get(rv as usize).unwrap().size,
             );
-            let (big, small) = if su > sv || (su == sv && ru < rv) {
+            let (a, b) = (smallest(&dsu, ru), smallest(&dsu, rv));
+            let by_id = order.cmp(a, b);
+            let (big, small) = if sv.cmp(&su).then(by_id) == Ordering::Less {
                 (ru, rv)
             } else {
                 (rv, ru)
@@ -562,8 +564,7 @@ impl Components {
             let merged = su
                 .checked_add(sv)
                 .ok_or(Error::Overflow("component size"))?;
-            let (a, b) = (smallest(&dsu, ru), smallest(&dsu, rv));
-            let first = if names.get(a) < names.get(b) { a } else { b };
+            let first = if by_id == Ordering::Less { a } else { b };
             dsu.set(
                 small as usize,
                 DsuEntry {

@@ -826,9 +826,9 @@ assert rdf.parse(rdf.serialize(flu, "nquads"), "nquads").content_digest() == flu
 | `rdf.load_into(graph, source, format=None, *, base=None, work_limit=None)` | Replace a directed multigraph workspace's content with a document, changing only what differs (one commit = the triple-level change). |
 | `rdf.append_into(graph, source, format=None, *, base=None, work_limit=None)` | Add a document to a directed multigraph workspace: the RDF merge, in which the document's blank nodes are new ones whatever their labels. All or nothing. |
 | `rdf.serialize(snapshot, format="turtle", *, prefixes=None)` | The document a snapshot holds: canonical N-Triples / N-Quads, or Turtle / TriG with `prefixes` (prefix → namespace) added to `rdf.PREFIXES`. |
-| `rdf.from_rdflib(graph, *, message="", work_limit=None)`, `rdf.to_rdflib(snapshot, *, dataset=False)` | The snapshot of an rdflib `Graph` or `Dataset`, as `parse` makes it of the same RDF; an rdflib `Graph`, or with `dataset=True` a `Dataset` with the named graphs, of what a snapshot holds ([details](rdf.md#rdflib-graphs)). |
+| `rdf.from_rdflib(graph, *, message="", work_limit=None)`, `rdf.to_rdflib(snapshot, *, dataset=False)` | The snapshot of an `rdflib.Graph` or `rdflib.Dataset`, as `parse` makes it of the same RDF; an `rdflib.Graph`, or with `dataset=True` an `rdflib.Dataset` with the named graphs, of what a snapshot holds ([details](rdf.md#rdflib-graphs)). |
 | `rdf.canonicalize(source, format=None, *, base=None, hash="sha256", work_limit=None)` | RDFC-1.0 canonical N-Quads of a snapshot or a document. |
-| `rdf.triples(snapshot, graph=None)`, `rdf.quads(snapshot)`, `rdf.graphs(snapshot)`, `rdf.edge_key(predicate, graph=None)` | Triples of the default or a named graph; all quads; named graph names; the key of a triple's parallel edge. |
+| `rdf.triples(snapshot, graph=None)`, `rdf.quads(snapshot)`, `rdf.graphs(snapshot)`, `rdf.edge_key(predicate, graph=None)` | Triples of the default or a named graph; all quads; named graph names (`InvalidValueError` if a parallel edge that they read is [no triple](rdf.md#the-mapping)); the key of a triple's parallel edge. |
 | `rdf.term(node_id)`, `rdf.iri(value)`, `rdf.blank(label)`, `rdf.literal(value, datatype=None, *, language=None, direction=None)`, `rdf.triple_term(subject, predicate, object)` | Decode a node ID into a `Term` (`kind`, `value`, `datatype`, `language`, `direction`, `subject`, `predicate`, `object`); build node IDs (`literal` also takes `bool`, `int`, `float`, `Decimal`, `date` and `datetime`). |
 | `rdf.value(node_id)`, `rdf.is_well_formed(node_id)`, `rdf.compare(a, b)` | The Python value of a literal; whether its lexical form is valid for its datatype; XPath/SPARQL value order (`-1`, `0`, `1` or `None`). |
 | `rdf.expand(curie, prefixes=None)`, `rdf.compact(iri, prefixes=None)` | CURIEs with `rdf.PREFIXES` (`rdf`, `rdfs`, `xsd`, `owl`, `attr`) and `prefixes`. |
@@ -907,9 +907,10 @@ assert sparql.query(work.commit("typed"), "ASK { ?x a <http://ex/Pathogen> }") i
 |---|---|
 | `sparql.query(snapshot, text, params=None, *, base=None, now=None, seed=0, max_solutions=None)` | Run a query: `Solutions` (`SELECT`), `bool` (`ASK`) or `Triples` (`CONSTRUCT`, `DESCRIBE`). `params` binds variables to node IDs or Python values; `now` is `NOW()`, `seed` drives `RAND()` and UUIDs, `max_solutions` bounds intermediate results (`LimitExceededError`). |
 | `sparql.update(graph, text, *, base=None, now=None, seed=0, max_solutions=None)` | Apply an update request to a workspace, all or nothing: an `UpdateResult(operations, deleted, inserted)`. |
-| `Solutions.variables`, `.rows`, `.column(variable)`, `.value()`, `.to_json()`, iteration | Projected variables; rows of node IDs (`None` when unbound); one column (`NotFoundError` for another name); the only value (`InvalidValueError` unless there is one row and one variable); the JSON results format; one dict per row. |
+| `Solutions.variables`, `.rows`, `.column(variable)`, `.value()`, iteration | Projected variables; rows of node IDs (`None` when unbound); one column (`NotFoundError` for another name); the only value (`InvalidValueError` unless there is one row and one variable); one dict per row. |
+| `Solutions.to_json()`, `.to_xml()`, `.to_csv()`, `.to_tsv()` | The document in one of the [results formats](sparql.md#results-formats). `InvalidValueError` from `to_xml` for control characters, which XML 1.0 cannot write. |
 | `Triples.triples`, `.to_snapshot(message="")`, `.serialize(format="turtle", *, prefixes=None)` | `rdf.Triple`s of node IDs; the root snapshot of a new lineage holding them; an RDF document. |
-| `sparql.to_json(result)` | A `SELECT` or `ASK` result in the SPARQL 1.1 Query Results JSON Format. |
+| `sparql.to_json(result)`, `sparql.to_xml(result)` | A `SELECT` or `ASK` result in the SPARQL 1.1 Query Results JSON Format or the SPARQL Query Results XML Format. |
 
 ## Repositories: durable, shared histories
 

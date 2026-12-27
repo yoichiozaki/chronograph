@@ -2,8 +2,11 @@
 
 Versioned graphs for "what if" questions, without dependencies. Build a weighted graph, freeze
 immutable versions, branch from any of them in constant time, compare and merge them, and keep
-indexes up to date from version to version. Every incremental result equals a fresh computation on
-the same version, and no result depends on hash order or threads.
+indexes up to date from version to version. Every exact incremental result, such as a distance, a
+component or a flow value, equals a fresh computation on the same version. The path itself may be
+[another one of the same cost](https://yoichiozaki.github.io/chronograph/docs/semantics.html#advancing-an-index-attarget-and-update-policies)
+where there are several, and PageRank stays within its error bound. No result depends on hash order or
+threads.
 
 ```rust
 use chronograph_core::{Error, Graph, ShortestPaths, UpdateMode, diff, merge};
@@ -45,7 +48,7 @@ fn main() -> Result<(), Error> {
 - **Queries**: a subset of [openCypher](https://yoichiozaki.github.io/chronograph/docs/query.html) with
   updates, [standing queries](https://yoichiozaki.github.io/chronograph/docs/standing-queries.html),
   [Datalog](https://yoichiozaki.github.io/chronograph/docs/datalog.html) and
-  [SPARQL 1.1](https://yoichiozaki.github.io/chronograph/docs/sparql.html).
+  [SPARQL](https://yoichiozaki.github.io/chronograph/docs/sparql.html) (1.1, with the triple terms of 1.2).
 - **Knowledge graphs**: [RDF 1.2](https://yoichiozaki.github.io/chronograph/docs/rdf.html),
   [RDFS and OWL 2 RL reasoning, ontology alignment and repair](https://yoichiozaki.github.io/chronograph/docs/ontology.html)
   and [SHACL](https://yoichiozaki.github.io/chronograph/docs/shacl.html) validation.

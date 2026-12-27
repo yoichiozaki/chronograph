@@ -46,6 +46,7 @@ from chronograph._native import (
     _rdf_double,
     _rdf_expand,
     _rdf_from_terms,
+    _rdf_graphs,
     _rdf_iri,
     _rdf_literal,
     _rdf_load_into,
@@ -329,9 +330,9 @@ def _dataset_quads(dataset: Any) -> Iterator[tuple[Any, ...]]:
 
 
 def from_rdflib(graph: rdflib.Graph, *, message: str = "", work_limit: int | None = None) -> Snapshot:
-    """The snapshot of an rdflib ``Graph``, whose triples become the default graph, or of a
-    ``Dataset`` with its named graphs: the root of a new lineage, committed with ``message``. It
-    has the content that :func:`parse` gives for the same RDF as text, so blank nodes get labels
+    """The snapshot of an ``rdflib.Graph``, whose triples become the default graph, or of an
+    ``rdflib.Dataset`` with its named graphs: the root of a new lineage, committed with ``message``.
+    It has the content that :func:`parse` gives for the same RDF as text, so blank nodes get labels
     that depend on what is said about them, not those of rdflib. Prefixes are not kept, nor are
     named graphs without triples.
 
@@ -352,10 +353,10 @@ def to_rdflib(snapshot: Snapshot, *, dataset: Literal[True]) -> rdflib.Dataset: 
 @overload
 def to_rdflib(snapshot: Snapshot, *, dataset: bool) -> rdflib.Graph: ...
 def to_rdflib(snapshot: Snapshot, *, dataset: bool = False) -> rdflib.Graph:
-    """The RDF a snapshot holds as a new rdflib ``Graph`` or, with ``dataset=True``, as a ``Dataset``
-    with the named graphs: the triples that :func:`serialize` writes, added in sorted order, with
-    the labels of the blank nodes and the lexical forms of the literals as they are. Requires
-    ``rdflib``.
+    """The RDF a snapshot holds as a new ``rdflib.Graph`` or, with ``dataset=True``, as an
+    ``rdflib.Dataset`` with the named graphs: the triples that :func:`serialize` writes, added in
+    sorted order, with the labels of the blank nodes and the lexical forms of the literals as they
+    are. Requires ``rdflib``.
 
     :class:`~chronograph.InvalidValueError` for a snapshot that is not RDF (see
     :func:`serialize`), for named graphs without ``dataset=True``, and for what rdflib cannot
@@ -417,23 +418,26 @@ def canonicalize(
 
 
 def quads(snapshot: Snapshot) -> list[Quad]:
-    """Every quad of a snapshot that holds RDF, sorted by subject, object and edge key. The
-    parallel edges are read as they are (:func:`serialize` checks that they are RDF);
-    :class:`~chronograph.GraphKindError` unless the snapshot is a directed multigraph."""
+    """Every quad of a snapshot that holds RDF, sorted by subject, object and edge key.
+    :class:`~chronograph.GraphKindError` unless the snapshot is a directed multigraph, and
+    :class:`~chronograph.InvalidValueError` if one of its parallel edges is no triple. Weights,
+    attributes and nodes without triples, which only :func:`serialize` refuses, do not matter."""
     return [Quad(*q) for q in _rdf_quads(snapshot)]
 
 
 def triples(snapshot: Snapshot, graph: str | None = None) -> list[Triple]:
     """The triples of the default graph, or of the named graph with node ID ``graph``, sorted
     like :func:`quads`. :class:`~chronograph.InvalidValueError` for a ``graph`` that cannot name
-    one: it must be an IRI or a blank node."""
+    one (it must be an IRI or a blank node), and if a parallel edge of that graph is no triple."""
     _check_graph(graph)
-    return [Triple(s, p, o) for s, p, o, g in _rdf_quads(snapshot) if g == graph]
+    return [Triple(s, p, o) for s, p, o, _ in _rdf_quads(snapshot, [graph])]
 
 
 def graphs(snapshot: Snapshot) -> list[str]:
-    """The node IDs of the named graphs that hold at least one triple, sorted."""
-    return sorted({g for _, _, _, g in _rdf_quads(snapshot) if g is not None})
+    """The node IDs of the named graphs that hold at least one triple, sorted.
+    :class:`~chronograph.InvalidValueError` if a parallel edge whose key names a graph is no
+    triple."""
+    return _rdf_graphs(snapshot)
 
 
 def edge_key(predicate: str, graph: str | None = None) -> str:

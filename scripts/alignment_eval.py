@@ -3,10 +3,13 @@
 
     python scripts/alignment_eval.py [--data build/oaei] [--out build/alignment-eval.json]
 
-Needs the installed library, and rdflib to read RDF/XML. The data are downloaded once from
-https://oaei.ontologymatching.org/ into the data directory and checked against their SHA-256; they
-are not part of this repository, because they come without a license to redistribute them. (The
-organizers of the conference track ask to be told about uses outside the OAEI.)
+Needs the installed library, and rdflib to read RDF/XML. The archives are downloaded once from
+https://oaei.ontologymatching.org/ into the data directory. Every run checks them against their
+SHA-256 and reads the documents from the bytes that it has checked: nothing else in the directory
+takes part. The report names the archives, the libraries, and each pair with the content digests of
+its graphs. The data are not part of this repository, because they come without a license to
+redistribute them. (The organizers of the conference track ask to be told about uses outside the
+OAEI.)
 
 - **Anatomy**: the Adult Mouse Anatomy (2,744 classes) against the human anatomy of the NCI
   Thesaurus (3,304 classes), with a reference of 1,516 equivalences.
@@ -22,7 +25,9 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import json
+import platform
 import statistics
 import sys
 import time
@@ -69,64 +74,62 @@ class Task:
     reference: Pairs
 
 
-def fetch(directory: Path) -> None:
-    """Downloads and unpacks the archives that are not there yet."""
-    directory.mkdir(parents=True, exist_ok=True)
-    for name, (url, digest) in ARCHIVES.items():
-        file = directory / name
-        if not file.exists():
-            print(f"downloading {url}", file=sys.stderr)
-            with urllib.request.urlopen(url, timeout=120) as response:
-                file.write_bytes(response.read())
-        found = hashlib.sha256(file.read_bytes()).hexdigest()
-        if found != digest:
-            raise SystemExit(f"error: {file} has SHA-256 {found}, expected {digest}: the data changed")
-        with zipfile.ZipFile(file) as archive:
-            for member in archive.namelist():
-                if member.endswith((".owl", ".rdf")) and "__MACOSX" not in member:
-                    target = directory / file.stem / Path(member).name
-                    if not target.exists():
-                        target.parent.mkdir(exist_ok=True)
-                        target.write_bytes(archive.read(member))
+def documents(directory: Path, name: str) -> dict[str, bytes]:
+    """The RDF documents of an archive by file name, read from the bytes whose digest was checked. An archive that is
+    not in the directory is downloaded, and stored if it is the expected one."""
+    url, digest = ARCHIVES[name]
+    file = directory / name
+    stored = file.exists()
+    if stored:
+        data = file.read_bytes()
+    else:
+        print(f"downloading {url}", file=sys.stderr)
+        with urllib.request.urlopen(url, timeout=120) as response:
+            data = response.read()
+    found = hashlib.sha256(data).hexdigest()
+    if found != digest:
+        raise SystemExit(f"error: {file if stored else url} has SHA-256 {found}, expected {digest}: the data changed")
+    if not stored:
+        directory.mkdir(parents=True, exist_ok=True)
+        part = file.with_suffix(".part")
+        part.write_bytes(data)
+        part.replace(file)
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        members = [m for m in archive.namelist() if m.endswith((".owl", ".rdf")) and "__MACOSX" not in m]
+        return {Path(member).name: archive.read(member) for member in sorted(members)}
 
 
-def load(file: Path) -> cg.Snapshot:
-    """An RDF/XML document as a snapshot, by way of N-Triples."""
-    triples = file.with_suffix(".nt")
-    if not triples.exists():
-        graph = rdflib.Graph()
-        graph.parse(file, format="xml")
-        triples.write_text(graph.serialize(format="nt"), encoding="utf-8")
-    return rdf.parse(triples.read_text(encoding="utf-8"), "ntriples")
+def load(document: bytes) -> cg.Snapshot:
+    """An RDF/XML document as a snapshot."""
+    graph = rdflib.Graph()
+    graph.parse(data=document, format="xml", publicID=SITE)
+    return rdf.from_rdflib(graph)
 
 
-def read_reference(file: Path) -> Pairs:
+def read_reference(document: bytes) -> Pairs:
     """The equivalences of a document in the Alignment API's format."""
     out = set()
-    for cell in ET.parse(file).getroot().iter():
+    for cell in ET.fromstring(document).iter():
         if cell.tag.endswith("}Cell"):
             parts = {x.tag.rpartition("}")[2]: x for x in cell}
             if (parts["relation"].text or "").strip() == "=":
                 one, two = parts["entity1"].get(RESOURCE), parts["entity2"].get(RESOURCE)
                 if one is None or two is None:
-                    raise ValueError(f"{file.name} has a cell without two entities")
+                    raise ValueError("a cell without two entities")
                 out.add((one, two))
     return out
 
 
 def tasks(directory: Path) -> dict[str, list[Task]]:
-    anatomy = directory / "anatomy"
-    conference = {f.stem.lower(): load(f) for f in sorted((directory / "conference").glob("*.owl"))}
+    """The pairs of both tracks: those that the archives have a reference for."""
+    anatomy, conference, references = (documents(directory, name) for name in ARCHIVES)
+    ontologies = {Path(name).stem.lower(): load(document) for name, document in conference.items()}
     small = []
-    for file in sorted((directory / "conference-reference").glob("*.rdf")):
-        one, two = file.stem.lower().split("-")
-        small.append(Task(file.stem, conference[one], conference[two], read_reference(file)))
-    large = Task(
-        "mouse-human",
-        load(anatomy / "mouse.owl"),
-        load(anatomy / "human.owl"),
-        read_reference(anatomy / "reference.rdf"),
-    )
+    for name, document in references.items():
+        one, two = Path(name).stem.lower().split("-")
+        small.append(Task(Path(name).stem, ontologies[one], ontologies[two], read_reference(document)))
+    mouse, human = load(anatomy["mouse.owl"]), load(anatomy["human.owl"])
+    large = Task("mouse-human", mouse, human, read_reference(anatomy["reference.rdf"]))
     return {"Anatomy": [large], "Conference": small}
 
 
@@ -183,15 +186,15 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--data", type=Path, default=ROOT / "build" / "oaei")
     ap.add_argument("--out", type=Path, default=ROOT / "build" / "alignment-eval.json")
     args = ap.parse_args(argv)
-    fetch(args.data)
     report: dict[str, Any] = {
-        "version": cg.__version__,
+        "versions": {"chronograph": cg.__version__, "rdflib": rdflib.__version__, "python": platform.python_version()},
         "archives": {n: d for n, (_, d) in ARCHIVES.items()},
         "tracks": {},
     }
     for track, some in tasks(args.data).items():
         rows = evaluate(some)
-        report["tracks"][track] = rows
+        pairs = [{"name": t.name, "content": [t.a.content_digest(), t.b.content_digest()]} for t in some]
+        report["tracks"][track] = {"pairs": pairs, "scores": rows}
         print(
             f"\n{track} ({len(some)} pair{'s' if len(some) > 1 else ''}, {rows[0]['reference']:,} in the reference)\n"
         )

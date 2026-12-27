@@ -1547,6 +1547,463 @@ fn options_bindings_seed_and_now() {
 }
 
 #[test]
+fn parameters_have_the_names_that_variables_can_have() {
+    // The production VARNAME: ranges of characters, those from `later` on only after the first character.
+    let ranges = [
+        ('0', '9'),
+        ('A', 'Z'),
+        ('_', '_'),
+        ('a', 'z'),
+        ('\u{C0}', '\u{D6}'),
+        ('\u{D8}', '\u{F6}'),
+        ('\u{F8}', '\u{2FF}'),
+        ('\u{370}', '\u{37D}'),
+        ('\u{37F}', '\u{1FFF}'),
+        ('\u{200C}', '\u{200D}'),
+        ('\u{2070}', '\u{218F}'),
+        ('\u{2C00}', '\u{2FEF}'),
+        ('\u{3001}', '\u{D7FF}'),
+        ('\u{F900}', '\u{FDCF}'),
+        ('\u{FDF0}', '\u{FFFD}'),
+        ('\u{10000}', '\u{EFFFF}'),
+        ('\u{B7}', '\u{B7}'),
+        ('\u{300}', '\u{36F}'),
+        ('\u{203F}', '\u{2040}'),
+    ];
+    let later = 16;
+    let is_name = |name: &str| {
+        let is_in =
+            |c: char, ranges: &[(char, char)]| ranges.iter().any(|&(a, b)| (a..=b).contains(&c));
+        name.starts_with(|c| is_in(c, &ranges[..later])) && name.chars().all(|c| is_in(c, &ranges))
+    };
+    let beside = |c: char, step: i32| char::from_u32((c as i32 + step) as u32);
+    let ends = ranges
+        .iter()
+        .flat_map(|&(a, b)| [Some(a), Some(b), beside(a, -1), beside(b, 1)]);
+    let others = "\0\t\n\r ?$-.:,;\"'<>(){}[]#%&/\\|".chars();
+    let s = parse("", Format::NTriples);
+    let (mut valid, mut invalid) = (0, 0);
+    for given in ends.flatten().chain(others).flat_map(|c| {
+        [
+            format!("{c}"),
+            format!("{c}y"),
+            format!("x{c}"),
+            format!("x{c}y"),
+        ]
+    }) {
+        // `?x` and `$x` are ways to write `x`.
+        let name = given.strip_prefix(['?', '$']).unwrap_or(&given);
+        let options = QueryOptions {
+            bindings: vec![(given.clone(), Term::iri("urn:value").unwrap())],
+            ..Default::default()
+        };
+        match sparql::query(&s, "SELECT * {}", &options) {
+            Ok(r) => {
+                assert!(is_name(name), "{given:?}");
+                let r = r.solutions().unwrap();
+                assert_eq!(r.variables(), [name]);
+                assert_eq!(r.to_tsv(), format!("?{name}\n<urn:value>\n"));
+                valid += 1;
+            }
+            Err(Error::InvalidArgument(_)) => {
+                assert!(!is_name(name), "{given:?}");
+                invalid += 1;
+            }
+            Err(e) => panic!("{given:?}: {e}"),
+        }
+        // The text of a query agrees.
+        let text = format!("SELECT ?{name} {{}}");
+        let read = sparql::query(&s, &text, &QueryOptions::default());
+        let one = |r: QueryResult| r.solutions().unwrap().variables() == [name];
+        assert_eq!(read.is_ok_and(one), is_name(name), "{text:?}");
+    }
+    assert!(valid > 100 && invalid > 100, "{valid} {invalid}");
+}
+
+/// A parallel edge as the tests make it: its ends, the two parts of its key, and its attributes.
+struct Raw {
+    s: &'static str,
+    o: &'static str,
+    predicate: &'static str,
+    graph: Option<&'static str>,
+    attrs: Vec<(&'static str, Value)>,
+}
+
+const ATTR: &str = "https://yoichiozaki.github.io/chronograph/attr#";
+
+/// Node IDs of terms, and strings that are none.
+const TERMS: [&str; 6] = [
+    "urn:a",
+    "urn:b",
+    "_:x",
+    "\"1\"",
+    "\"2\"@en",
+    "<<( <urn:a> <urn:p> \"1\" )>>",
+];
+const NO_TERMS: [&str; 6] = [
+    "bad id",
+    "bad",
+    "_:",
+    "\"1",
+    "\"2\"@EN",
+    "<<( <urn:a> <p> \"1\" )>>",
+];
+
+impl Raw {
+    fn random(rng: &mut Rng) -> Raw {
+        let wrong = |rng: &mut Rng| rng.below(80) == 0;
+        let node = |rng: &mut Rng, wrong: bool, of: usize| match wrong {
+            true => rng.pick(&NO_TERMS),
+            false => TERMS[rng.below(of)],
+        };
+        let (bad_s, bad_o) = (wrong(rng), wrong(rng));
+        let subjects = if wrong(rng) { TERMS.len() } else { 3 };
+        let tags = Value::from(vec![Value::Int(1)]);
+        let attrs: Vec<(&str, Value)> = match rng.below(60) {
+            0..4 => vec![("source", "x".into())],
+            4..7 => vec![("source", "y".into()), ("urn:q", 1.into())],
+            7 => vec![("tags", tags)],
+            8 => vec![("source", "x".into()), ("tags", tags)],
+            9 => vec![(REIFIES_IRI, "x".into())],
+            _ => Vec::new(),
+        };
+        Raw {
+            s: node(rng, bad_s, subjects),
+            o: node(rng, bad_o, TERMS.len()),
+            predicate: if wrong(rng) {
+                "knows"
+            } else {
+                rng.pick(&["urn:p", "urn:q"])
+            },
+            graph: match rng.below(100) {
+                0 => Some("bad"),
+                1 => Some("\"g\""),
+                2..27 => Some("urn:g"),
+                27..35 => Some("_:x"),
+                _ => None,
+            },
+            attrs,
+        }
+    }
+
+    fn key(&self) -> String {
+        match self.graph {
+            Some(g) => format!("{} {g}", self.predicate),
+            None => self.predicate.to_string(),
+        }
+    }
+
+    fn names_a_graph(graph: &str) -> bool {
+        !NO_TERMS.contains(&graph) && !graph.starts_with(['"', '<'])
+    }
+
+    fn is_triple(&self) -> bool {
+        let resource = |id: &str| !NO_TERMS.contains(&id) && !id.starts_with(['"', '<']);
+        resource(self.s)
+            && !NO_TERMS.contains(&self.o)
+            && self.predicate != "knows"
+            && self.graph.is_none_or(Raw::names_a_graph)
+    }
+
+    /// What a pattern can find in it, each with whether it is a triple: the edge, and what its attributes
+    /// are as an annotation. (`None`: no term is there. The reifier is `_:r`.)
+    fn triples(&self) -> Vec<([Option<String>; 3], bool)> {
+        let some = |s: &str| Some(s.to_string());
+        let mut out = vec![(
+            [some(self.s), some(self.predicate), some(self.o)],
+            self.is_triple(),
+        )];
+        if self.attrs.is_empty() {
+            return out;
+        }
+        let value = |v: &Value| match v {
+            Value::Str(s) => Some(format!("\"{s}\"")),
+            Value::Int(i) => Some(format!("\"{i}\"^^<{XSD_INTEGER}>")),
+            _ => None,
+        };
+        let annotation = self.is_triple()
+            && self
+                .attrs
+                .iter()
+                .all(|(k, v)| *k != REIFIES_IRI && value(v).is_some());
+        let term = |id: &str| match id.starts_with(['_', '"', '<']) {
+            true => id.to_string(),
+            false => format!("<{id}>"),
+        };
+        let reified = self.is_triple().then(|| {
+            let [s, p, o] = [self.s, self.predicate, self.o].map(term);
+            format!("<<( {s} {p} {o} )>>")
+        });
+        out.push(([some("_:r"), some(REIFIES_IRI), reified], annotation));
+        for (k, v) in &self.attrs {
+            let p = if k.contains(':') {
+                k.to_string()
+            } else {
+                format!("{ATTR}{k}")
+            };
+            out.push(([some("_:r"), Some(p), value(v)], annotation));
+        }
+        out
+    }
+}
+
+const REIFIES_IRI: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies";
+const XSD_INTEGER: &str = "http://www.w3.org/2001/XMLSchema#integer";
+
+#[test]
+fn a_pattern_is_an_error_if_something_fits_that_is_no_triple() {
+    let mut rng = Rng(7);
+    let (mut errors, mut solutions, mut stopped) = (0, 0, 0);
+    for round in 0..2_000 {
+        let raw: Vec<Raw> = (0..1 + rng.below(20))
+            .map(|_| Raw::random(&mut rng))
+            .collect();
+        let mut g = Graph::new_multi(true);
+        let mut edges: BTreeMap<(&str, &str, String), &Raw> = BTreeMap::new();
+        for e in &raw {
+            for n in [e.s, e.o] {
+                if !g.has_node(n) {
+                    g.add_node(n).unwrap();
+                }
+            }
+            // Weights and attributes of nodes concern nobody.
+            let weight = [0, 1, 1, 7][rng.below(4)];
+            if edges.insert((e.s, e.o, e.key()), e).is_none() {
+                g.add_parallel_edge(e.s, e.o, Some(&e.key()), weight, e.attrs.clone())
+                    .unwrap();
+            } else {
+                g.set_parallel_edge(e.s, e.o, &e.key(), weight, e.attrs.clone())
+                    .unwrap();
+            }
+            g.set_node_attr(e.s, "rank", 1).unwrap();
+        }
+        let s = g.commit("mixed");
+        let attr = |k: &str| format!("<{ATTR}{k}>");
+        let pattern = [
+            rng.pick(&["?s", "?s", "<urn:a>", "<urn:b>"]).to_string(),
+            [
+                "?p".to_string(),
+                "?p".to_string(),
+                "<urn:p>".to_string(),
+                "<urn:q>".to_string(),
+                REIFIES.to_string(),
+                attr("source"),
+                attr("tags"),
+            ][rng.below(7)]
+            .clone(),
+            rng.pick(&["?o", "?o", "?o", "<urn:b>", "\"1\"", "\"x\"", TERMS[5]])
+                .to_string(),
+        ];
+        let graph = rng.pick(&["", "", "<urn:g>", "?g"]);
+        let id = |t: &str| match t.starts_with("<<") {
+            true => t.to_string(),
+            false => t.trim_matches(['<', '>']).to_string(),
+        };
+        // What fits, and whether all of it is RDF.
+        let (mut rows, mut rdf_only) = (Vec::new(), true);
+        for e in edges.values() {
+            let there = match graph {
+                "" => e.graph.is_none(),
+                "?g" => {
+                    rdf_only &= e.graph.is_none_or(Raw::names_a_graph);
+                    e.graph.is_some_and(Raw::names_a_graph)
+                }
+                g => e.graph == Some(&g[1..g.len() - 1]),
+            };
+            for (triple, is_triple) in e.triples() {
+                let mut both = pattern.iter().zip(&triple);
+                if !there || !both.all(|(t, x)| t.starts_with('?') || x.as_ref() == Some(&id(t))) {
+                    continue;
+                }
+                rdf_only &= is_triple;
+                if is_triple {
+                    let bound = pattern
+                        .iter()
+                        .zip(triple)
+                        .filter(|(t, _)| t.starts_with('?'));
+                    let mut row: Vec<String> = bound.map(|(_, x)| x.unwrap()).collect();
+                    row.extend((graph == "?g").then(|| e.graph.unwrap().to_string()));
+                    rows.push(row);
+                }
+            }
+        }
+        rows.sort();
+        let text = pattern.join(" ");
+        let text = match graph {
+            "" => text,
+            g => format!("GRAPH {g} {{ {text} }}"),
+        };
+        let shown = || {
+            let edges: Vec<_> = edges.iter().map(|(id, e)| (id, &e.attrs)).collect();
+            format!("round {round}: {text}\n{edges:#?}\n{rows:?}")
+        };
+        let run = |q: &str| sparql::query(&s, q, &QueryOptions::default());
+        let not_rdf = |e: Error| {
+            assert!(matches!(e, Error::InvalidArgument(_)), "{e}: {}", shown());
+            assert!(!rdf_only, "{e}: {}", shown());
+        };
+        // Everything is read for the solutions, whichever variables are asked for, and to count them.
+        for projection in ["*", "?s", "?o", "(COUNT(*) AS ?n)", "(SAMPLE(?p) AS ?n)"] {
+            match run(&format!("SELECT {projection} {{ {text} }}")) {
+                Err(e) => not_rdf(e),
+                Ok(r) => {
+                    assert!(rdf_only, "{projection}: {}", shown());
+                    let r = r.solutions().unwrap();
+                    if projection == "*" {
+                        let id = |t: &Option<Term>| t.as_ref().unwrap().to_node_id();
+                        let id = |t| {
+                            Some(id(t)).map(|t| {
+                                if t.starts_with("_:r") {
+                                    "_:r".into()
+                                } else {
+                                    t
+                                }
+                            })
+                        };
+                        let mut got: Vec<Vec<String>> = r
+                            .rows()
+                            .iter()
+                            .map(|r| r.iter().filter_map(id).collect())
+                            .collect();
+                        // (The name of the graph is the first variable of the text.)
+                        if graph == "?g" {
+                            got.iter_mut().for_each(|r| r.rotate_left(1));
+                        }
+                        got.sort();
+                        assert_eq!(got, rows, "{}", shown());
+                        solutions += rows.len();
+                    } else if projection.starts_with("(COUNT") {
+                        let n = r.get(0, "n").unwrap().to_node_id();
+                        assert_eq!(
+                            n,
+                            format!("\"{}\"^^<{XSD_INTEGER}>", rows.len()),
+                            "{}",
+                            shown()
+                        );
+                    }
+                }
+            }
+        }
+        // `true` needs one solution. Whatever comes after it does not matter.
+        for ask in [
+            format!("ASK {{ {text} }}"),
+            format!("ASK {{ FILTER EXISTS {{ {text} }} }}"),
+        ] {
+            match run(&ask) {
+                Err(e) => not_rdf(e),
+                Ok(r) => {
+                    assert_eq!(r.boolean(), Some(!rows.is_empty()), "{}", shown());
+                    assert!(rdf_only || !rows.is_empty(), "{}", shown());
+                    stopped += usize::from(!rdf_only);
+                }
+            }
+        }
+        // Nor does an update change anything where its pattern reads something else.
+        let mut w = s.branch();
+        let insert = format!("INSERT {{ <urn:new> <urn:p> 1 }} WHERE {{ {text} }}");
+        match sparql::update(&mut w, &insert, &UpdateOptions::default()) {
+            Err(e) => {
+                not_rdf(e);
+                assert!(!w.has_uncommitted_edits());
+                errors += 1;
+            }
+            Ok(stats) => {
+                assert!(rdf_only, "{}", shown());
+                assert_eq!(stats.inserted, usize::from(!rows.is_empty()), "{}", shown());
+            }
+        }
+    }
+    assert!(
+        errors > 150 && solutions > 800 && stopped > 80,
+        "{errors} {solutions} {stopped}"
+    );
+}
+
+#[test]
+fn whatever_reads_an_edge_that_is_no_triple_fails() {
+    // An edge, and which of the operations below read it.
+    let cases: [(&str, [&str; 3], &str); 7] = [
+        (
+            "a subject that is no term",
+            ["bad id", "urn:b", "urn:p"],
+            "acdef  ijk ",
+        ),
+        (
+            "a literal as the subject",
+            ["\"1\"", "urn:b", "urn:p"],
+            "acdef  ijk ",
+        ),
+        (
+            "a triple term as the subject",
+            [TERMS[5], "urn:b", "urn:p"],
+            "acdef  ijk ",
+        ),
+        (
+            "an object that is no term",
+            ["urn:a", "bad id", "urn:p"],
+            "abc ef hijk ",
+        ),
+        (
+            "a key that is no predicate",
+            ["urn:a", "urn:b", "knows"],
+            "ab  e  hijk ",
+        ),
+        (
+            "a name that no graph has",
+            ["urn:a", "urn:b", "urn:p bad"],
+            "      g  jkl",
+        ),
+        (
+            "a literal as the name",
+            ["urn:a", "urn:b", "urn:p \"1\""],
+            "      g  jkl",
+        ),
+    ];
+    let operations = [
+        ("a", "SELECT * { ?s ?p ?o }"),
+        ("b", "SELECT * { <urn:a> ?p ?o }"),
+        ("c", "SELECT ?x { ?s <urn:p>/<urn:p> ?x }"),
+        ("d", "SELECT * { ?s <urn:q>*/<urn:p> <urn:b> }"),
+        ("e", "SELECT * { ?s <urn:q>* ?o }"),
+        ("f", "ASK { ?s ^<urn:p>+ ?o FILTER(false) }"),
+        ("g", "SELECT ?g { GRAPH ?g {} }"),
+        ("h", "DESCRIBE <urn:a>"),
+        ("i", "CLEAR DEFAULT"),
+        ("j", "CLEAR ALL"),
+        ("k", "MOVE DEFAULT TO <urn:g> ; DROP NAMED"),
+        ("l", "DROP NAMED"),
+    ];
+    for (what, [s, o, key], readers) in cases {
+        let mut g = Graph::new_multi(true);
+        for n in BTreeSet::from([s, o]) {
+            g.add_node(n).unwrap();
+        }
+        g.add_parallel_edge(s, o, Some(key), 1, Vec::<(&str, Value)>::new())
+            .unwrap();
+        let v = g.commit(what);
+        for (name, text) in operations {
+            let result = if text.contains(['?', '{']) || text.starts_with("DESCRIBE") {
+                sparql::query(&v, text, &QueryOptions::default()).map(drop)
+            } else {
+                let mut w = v.branch();
+                let result = sparql::update(&mut w, text, &UpdateOptions::default());
+                assert_eq!(
+                    w.commit("").content_digest(),
+                    v.content_digest(),
+                    "{what}: {text}"
+                );
+                result.map(drop)
+            };
+            match result {
+                Err(Error::InvalidArgument(_)) if readers.contains(name) => {}
+                Ok(()) if !readers.contains(name) => {}
+                other => panic!("{what}: {text}: {other:?}"),
+            }
+        }
+    }
+}
+
+#[test]
 fn errors_name_their_cause() {
     let s = parse(
         "<http://example.org/a> <http://example.org/p> \"x\" .",
@@ -3526,6 +3983,41 @@ const PATTERNS: &[(&str, &[Template], &[Template])] = &[
     ),
 ];
 
+/// Triples about `c`, one of them with an annotation, and the graph that they are in. If `c`, `d` and `r`
+/// are blank nodes, `r` is no node of a snapshot, and `c` is the object, the subject, the name of the
+/// graph or inside a triple term. A dataset can have any number of these structures, all alike.
+fn annotated(shape: usize, [c, d, r]: [&str; 3]) -> (String, Vec<String>) {
+    let (annotated, more) = [
+        (format!("<urn:a> <urn:p> {c}"), None),
+        (
+            format!("{c} <urn:p> \"1\""),
+            Some(format!("<urn:b> <urn:q> {c}")),
+        ),
+        (format!("{c} <urn:p> {d}"), Some(format!("{d} <urn:q> {c}"))),
+        ("<urn:a> <urn:p> <urn:b>".to_string(), None),
+        (format!("<urn:a> <urn:q> <<( <urn:b> <urn:p> {c} )>>"), None),
+    ][shape]
+        .clone();
+    let reifier = [
+        format!("{r} {REIFIES} <<( {annotated} )>>"),
+        format!("{r} <urn:q> \"note\""),
+    ];
+    let triples = [annotated].into_iter().chain(more).chain(reifier);
+    let graph = if shape == 3 { c } else { "" };
+    (graph.to_string(), triples.collect())
+}
+
+/// How many shapes [`annotated`] knows.
+const ANNOTATED: usize = 5;
+
+/// The structure number `i` of such a shape as a document.
+fn annotated_document(shape: usize, i: usize) -> String {
+    let names = ["c", "d", "r"].map(|n| format!("_:{n}{i}"));
+    let (graph, triples) = annotated(shape, [&names[0], &names[1], &names[2]]);
+    let lines = triples.iter().map(|t| format!("{t} {graph} .\n"));
+    lines.collect()
+}
+
 /// A dataset with blank nodes in every position, reifiers, and structures that are alike.
 fn random_document(rng: &mut Rng) -> String {
     let node = |rng: &mut Rng| {
@@ -3551,14 +4043,15 @@ fn random_document(rng: &mut Rng) -> String {
             }
         }
     }
-    let shape = rng.below(8);
+    let shape = rng.below(8 + ANNOTATED);
     for i in 0..1 + rng.below(4) {
         doc += &match shape {
             0 => format!("_:c{i} <urn:p> \"1\" .\n"),
             1 => format!("_:c{i} <urn:p> _:d{i} .\n"),
             2 => format!("<urn:a> <urn:p> <urn:b> _:c{i} .\n"),
             3 => format!("_:c{i} <urn:p> _:d{i} .\n_:d{i} <urn:p> _:c{i} .\n"),
-            _ => String::new(),
+            4..8 => String::new(),
+            _ => annotated_document(shape - 8, i),
         };
     }
     doc
@@ -3714,7 +4207,9 @@ impl Held {
         }
         for e in s.parallel_edges().unwrap() {
             let id = [e.u.to_string(), e.v.to_string(), e.key.to_string()];
-            let triple = e.key.contains(':');
+            let triple = e.key.contains(':')
+                && Term::from_node_id(&e.u).is_ok_and(|t| t.is_resource())
+                && Term::from_node_id(&e.v).is_ok();
             let annotated = !e.attrs.values().any(|v| matches!(v, Value::List(_)));
             if e.weight != 1 {
                 held.weights.insert(id.clone(), e.weight);
@@ -3792,6 +4287,18 @@ fn add_other_data(rng: &mut Rng, g: &mut Graph, foreign: bool) {
             // (Unless there is one already.)
             let _ = g.add_parallel_edge(n, id, Some("knows"), 3, attrs);
         }
+    }
+    if foreign && rng.below(6) == 0 && !nodes.is_empty() {
+        // The key of a triple, but not its ends.
+        let n = &*nodes[rng.below(nodes.len())];
+        let (s, o) = [("bad id", n), (n, "bad id"), ("\"text\"", n)][rng.below(3)];
+        for id in [s, o] {
+            if !g.has_node(id) {
+                g.add_node(id).unwrap();
+            }
+        }
+        let attrs: &[(&str, Value)] = &[("since", Value::Int(1))];
+        let _ = g.add_parallel_edge(s, o, Some("urn:p"), 1, attrs[rng.below(2)..].to_vec());
     }
 }
 
@@ -3910,6 +4417,59 @@ fn check_random_updates(seed: u64, steps: usize, mixed: bool) -> usize {
         }
     }
     changes
+}
+
+#[test]
+fn copies_are_counted_by_the_blank_nodes_that_are_there() {
+    // A copy lacks the blank node that is the attributes of a triple. Which canonical number that one
+    // has depends on the structure.
+    let mut hidden = BTreeSet::new();
+    for shape in 0..ANNOTATED {
+        let doc: String = (0..5).map(|i| annotated_document(shape, i)).collect();
+        let s = parse(&doc, Format::NQuads);
+        let mut g = s.branch();
+        let same_as_loading = |g: &mut Graph, what: &str| {
+            let after = g.commit(what);
+            let dataset = rdf::to_dataset(&after).unwrap();
+            let loaded = parse(&dataset.to_nquads(), Format::NQuads);
+            assert_eq!(after.nodes(), loaded.nodes(), "shape {shape}: {what}");
+            assert_eq!(after.content_digest(), loaded.content_digest(), "{what}");
+            dataset.len()
+        };
+        let size = same_as_loading(&mut g, "five copies");
+        let edges = s.parallel_edges().unwrap();
+        let ids: String = edges
+            .iter()
+            .map(|e| format!("{} {} {} ", e.u, e.v, e.key))
+            .collect();
+        hidden.extend((0..2).filter(|n| !ids.contains(&format!("_{n} "))));
+
+        let (graph, triples) = annotated(shape, ["?c", "?d", "?r"]);
+        let all = triples.join(" . ");
+        let all = match &*graph {
+            "" => all,
+            graph => format!("GRAPH {graph} {{ {all} }}"),
+        };
+        // The first copy, one in the middle, and the last one.
+        for (left, at) in [(4, 0), (3, 2), (2, 2)] {
+            let one = format!("{{ SELECT ?c {{ {all} }} ORDER BY ?c OFFSET {at} LIMIT 1 }}");
+            for text in [
+                format!("INSERT {{ ?c <urn:more> 1 }} WHERE {{ {one} }}"),
+                "DELETE WHERE { ?c <urn:more> 1 }".to_string(),
+                format!("DELETE {{ {all} }} WHERE {{ {one} {all} }}"),
+            ] {
+                let stats = sparql::update(&mut g, &text, &UpdateOptions::default()).unwrap();
+                assert!(stats.deleted + stats.inserted > 0, "shape {shape}: {text}");
+                same_as_loading(&mut g, &text);
+            }
+            assert_eq!(same_as_loading(&mut g, "one copy less"), size / 5 * left);
+        }
+        // One more goes to the end of those that are left.
+        let (one_more, options) = (annotated_document(shape, 0), ParseOptions::default());
+        rdf::append_into(&mut g, &one_more, Format::NQuads, &options).unwrap();
+        assert_eq!(same_as_loading(&mut g, "one copy more"), size / 5 * 3);
+    }
+    assert_eq!(hidden, BTreeSet::from([0, 1]));
 }
 
 #[test]

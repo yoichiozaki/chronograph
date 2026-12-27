@@ -103,6 +103,7 @@ __all__ = [
     "_rdf_double",
     "_rdf_expand",
     "_rdf_from_terms",
+    "_rdf_graphs",
     "_rdf_iri",
     "_rdf_literal",
     "_rdf_load_into",
@@ -118,7 +119,9 @@ __all__ = [
     "_shacl_validator",
     "_shacl_validator_of_reasoner",
     "_snapshot_from_bytes",
+    "_sparql_boolean",
     "_sparql_query",
+    "_sparql_solutions",
     "_sparql_update",
     "_standing_query",
     "_static_triangles",
@@ -1362,7 +1365,10 @@ def _rdf_canonicalize(
     hash: str = "sha256",
     work_limit: int | None = None,
 ) -> str: ...
-def _rdf_quads(snapshot: Snapshot) -> list[tuple[str, str, str, str | None]]: ...
+def _rdf_graphs(snapshot: Snapshot) -> list[str]: ...
+def _rdf_quads(
+    snapshot: Snapshot, graphs: list[str | None] | None = None
+) -> list[tuple[str, str, str, str | None]]: ...
 def _rdf_from_terms(
     quads: Iterable[tuple[object, ...]],
     classes: tuple[type[str], type[str], type[str]],
@@ -1585,6 +1591,8 @@ def _sparql_query(
     seed: int = 0,
     max_solutions: int | None = None,
 ) -> tuple[Literal["select", "ask", "graph"], Any, Any]: ...
+def _sparql_boolean(value: bool, format: str) -> str: ...
+def _sparql_solutions(variables: Sequence[str], rows: Sequence[Sequence[str | None]], format: str) -> str: ...
 def _sparql_update(
     graph: Graph,
     text: str,

@@ -1191,21 +1191,26 @@ fn names_that_differ_only_in_case_never_share_a_ref() {
     ));
 }
 
+/// Creates directory `dir`, in which file names tell case apart if they can.
+fn tell_case_apart(dir: &Path) {
+    std::fs::create_dir_all(dir).unwrap();
+    if cfg!(windows) {
+        // An empty directory of NTFS can be told to.
+        let _ = std::process::Command::new("fsutil")
+            .args(["file", "setCaseSensitiveInfo"])
+            .arg(dir)
+            .arg("enable")
+            .output();
+    }
+}
+
 /// Where a file system tells case apart, earlier versions could create refs whose names differ only in
 /// case: they stay separate refs that can be read, moved and deleted.
 #[test]
 fn refs_that_differ_only_in_case_stay_usable_where_they_exist() {
     let tmp = TempDir::new("both-cases");
     let refs = tmp.path("r").join("refs");
-    if cfg!(windows) {
-        // An empty directory of NTFS can be told to tell case apart.
-        std::fs::create_dir_all(&refs).unwrap();
-        let _ = std::process::Command::new("fsutil")
-            .args(["file", "setCaseSensitiveInfo"])
-            .arg(&refs)
-            .arg("enable")
-            .output();
-    }
+    tell_case_apart(&refs);
     let repo = Repository::init(tmp.path("r")).unwrap();
     let versions = history(14, 3);
     let ids: Vec<CommitId> = versions.iter().map(|s| repo.store(s).unwrap()).collect();
@@ -1249,6 +1254,113 @@ fn refs_that_differ_only_in_case_stay_usable_where_they_exist() {
     assert_eq!(copy.refs().unwrap(), []);
 }
 
+/// Writers that create a ref at the same moment under different spellings: one of them does.
+#[test]
+fn one_spelling_of_a_ref_is_created_at_a_time() {
+    let tmp = TempDir::new("case-create");
+    let refs = tmp.path("r").join("refs");
+    tell_case_apart(&refs);
+    let repo = Repository::init(tmp.path("r")).unwrap();
+    let id = repo.store(&history(23, 1)[0]).unwrap();
+    for names in [
+        ["main", "MAIN", "Main"],
+        ["team/x", "team/X", "Team/x"],
+        ["a", "A/b", "A/c"],
+    ] {
+        for round in 0..20 {
+            let barrier = std::sync::Barrier::new(names.len());
+            let create = |name| {
+                barrier.wait();
+                repo.update_ref(name, Some(id), None)
+            };
+            let results = std::thread::scope(|s| {
+                let writers = names.map(|name| s.spawn(move || create(name)));
+                writers.map(|writer| writer.join().unwrap())
+            });
+            let refs = repo.refs().unwrap();
+            let created: Vec<&str> = refs.iter().map(|(name, _)| name.as_str()).collect();
+            // `A/b` and `A/c` differ in more than case.
+            let one = created.len() == 1 || created == ["A/b", "A/c"];
+            assert!(one, "{round}: {created:?} {results:?}");
+            for (name, result) in names.iter().zip(&results) {
+                let done = result.is_ok() == created.contains(name);
+                let done = done && !matches!(result, Err(Error::Locked(_)));
+                assert!(done, "{round}: {created:?} {results:?}");
+            }
+            for (name, _) in refs {
+                repo.update_ref(&name, None, Some(id)).unwrap();
+            }
+        }
+    }
+}
+
+/// A link is spelled as it is here, whatever the directory is called that it leads to.
+#[test]
+fn names_behind_a_link_are_exact() {
+    let tmp = TempDir::new("case-link");
+    let repo = Repository::init(tmp.path("r")).unwrap();
+    let id = repo.store(&history(20, 1)[0]).unwrap();
+    std::fs::create_dir(tmp.path("team")).unwrap();
+    link(&tmp.path("team"), &repo.path().join("refs").join("Team"));
+    repo.update_ref("Team/x", Some(id), None).unwrap();
+    assert_eq!(repo.refs().unwrap(), [("Team/x".to_string(), id)]);
+    for name in ["Team/x", "team/x", "Team/X", "TEAM/X"] {
+        let held = (name == "Team/x").then_some(id);
+        assert_eq!(repo.get_ref(name).unwrap(), held, "{name}");
+    }
+}
+
+/// Where the file system ignores case, a file opens under every spelling of its name, and it can be
+/// gone when somebody asks how it is spelled.
+#[test]
+fn names_are_exact_while_refs_come_and_go() {
+    let tmp = TempDir::new("case-race");
+    let repo = Repository::init(tmp.path("r")).unwrap();
+    let ids = [&history(21, 1)[0], &history(22, 1)[0]].map(|s| repo.store(s).unwrap());
+    let names = ["main", "MAIN"];
+    let done = AtomicBool::new(false);
+    let watch = |look: &dyn Fn()| {
+        while !done.load(Ordering::Relaxed) {
+            look();
+        }
+    };
+    let (repo, watch) = (&repo, &watch);
+    std::thread::scope(|s| {
+        let finish = Finish(&done);
+        for (name, id) in names.into_iter().zip(ids) {
+            s.spawn(move || {
+                watch(&|| {
+                    let found = repo.get_ref(name).unwrap();
+                    assert!(found.is_none_or(|found| found == id), "{name}: {found:?}");
+                    match repo.checkout(name) {
+                        Ok(version) => assert_eq!(version.commit_id(), id, "{name}"),
+                        Err(Error::RefNotFound(_)) => {}
+                        Err(e) => panic!("{name}: {e}"),
+                    }
+                });
+            });
+        }
+        s.spawn(move || {
+            watch(&|| {
+                for (name, id) in repo.refs().unwrap() {
+                    let one = names.iter().position(|n| *n == name);
+                    assert_eq!(id, one.map_or(id, |one| ids[one]), "{name}");
+                }
+            });
+        });
+        // The lock file of `foo` is no ref either.
+        s.spawn(move || watch(&|| assert_eq!(repo.get_ref("foo.LOCK").unwrap(), None)));
+        for _ in 0..60 {
+            for (name, id) in names.into_iter().zip(ids) {
+                repo.update_ref(name, Some(id), None).unwrap();
+                count(repo, "foo");
+                repo.update_ref(name, None, Some(id)).unwrap();
+            }
+        }
+        drop(finish);
+    });
+}
+
 #[test]
 fn parent_and_nested_refs_race_without_spurious_failures() {
     let tmp = TempDir::new("nested-race");
@@ -1256,7 +1368,7 @@ fn parent_and_nested_refs_race_without_spurious_failures() {
     let repo = Repository::init(&path).unwrap();
     let a = repo.store(&history(10, 1)[0]).unwrap();
     let rounds = 150;
-    let workers: Vec<_> = ["p", "p/c", "p/d/e"]
+    let workers: Vec<_> = ["p", "p/c", "p/d/e", "q/c/e", "q/d/e"]
         .into_iter()
         .map(|name| {
             let path = path.clone();
@@ -1269,8 +1381,9 @@ fn parent_and_nested_refs_race_without_spurious_failures() {
                             created += 1;
                             repo.update_ref(name, None, Some(a)).unwrap();
                         }
-                        // The parent or a nested ref exists at that moment.
-                        Err(Error::Io { .. }) => {}
+                        // The parent or a nested ref exists at that moment. Nothing is in the way
+                        // of the others, whichever directories are removed with a last ref.
+                        Err(Error::Io { .. }) if name.starts_with('p') => {}
                         Err(e) => panic!("{name}: {e}"),
                     }
                 }
@@ -1591,23 +1704,25 @@ fn one_garbage_collection_runs_at_a_time() {
     assert!(!lock.exists());
 }
 
+/// Makes `at` a link to directory `to`.
+fn link(to: &Path, at: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(to, at).unwrap();
+    #[cfg(windows)]
+    assert!(
+        std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .args([at, to])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+}
+
 /// Refs and objects may live in a directory that the repository only links to.
 #[test]
 fn garbage_collection_sees_what_is_behind_a_link() {
-    let link = |to: &Path, at: &Path| {
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(to, at).unwrap();
-        #[cfg(windows)]
-        assert!(
-            std::process::Command::new("cmd")
-                .args(["/c", "mklink", "/J"])
-                .args([at, to])
-                .output()
-                .unwrap()
-                .status
-                .success()
-        );
-    };
     let tmp = TempDir::new("gc-link");
     let repo = Repository::init(tmp.path("r")).unwrap();
     let (_, trial) = main_and_trial(&repo);

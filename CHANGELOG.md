@@ -90,7 +90,7 @@ Versioned knowledge graphs, live queries and exact optimization
   two ontologies on a branch, with each correspondence's confidence, matcher and provenance as
   edge attributes (RDF 1.2 annotations on export), a taxonomy view and a report. Rust:
   `chronograph_core::ontology`; WebAssembly: the `reasoner` index kind and the `ontology_*`
-  operations. owlrl 7.6.2, pinned in `requirements-test.txt`, is the Python tests' oracle; twelve
+  operations. owlrl 7.6.2, pinned in `requirements-test.txt`, is the Python tests' oracle;
   mutation controls; the `ontology_bench` example measures reasoning updates,
   alignment quality and repairs.
 - **SHACL validation kept current across versions** ([SHACL](docs/shacl.md);
@@ -120,6 +120,7 @@ Versioned knowledge graphs, live queries and exact optimization
   pyshacl, pinned in `requirements-test.txt`, is the Python tests' oracle; the
   `shacl_updates` example measures fresh against incremental validation on 131,364 triples. The
   Unicode tables come with the Unicode License v3 notice in THIRD-PARTY-NOTICES.txt.
+  Mutation controls.
 - **Statements that change a workspace, and the full read pipeline of the query language**
   ([query language](docs/query.md#changing-a-workspace); [decision 66](docs/decisions.md)).
   `cg.execute(graph, text, params=None)` runs `CREATE`, `MERGE` (with `ON CREATE SET` and
@@ -147,10 +148,11 @@ Versioned knowledge graphs, live queries and exact optimization
   comprehensions, slices, the quantifiers `all` / `any` / `none` / `single`, label tests
   `n:Label`, pattern predicates and `EXISTS { MATCH ... }` subqueries. `query` stays read-only:
   the writing clauses are a `QuerySyntaxError` that points to `execute`.
-- Conformance evidence: a vendored subset of the openCypher TCK (Apache-2.0, run by
-  `cargo test -p chronograph-core --test tck`) passes 535 of its 637 scenarios and lists the 102
-  others with reasons; a scenario that expects an error passes only with that error, in the phase
-  the TCK names. A reference interpreter on map models checks random statements.
+- Conformance evidence: a vendored subset of the openCypher TCK (Apache-2.0,
+  `crates/chronograph-core/tests/data/tck`, run by `cargo test -p chronograph-core --test tck`) passes
+  535 of its 637 scenarios and lists the 102 others with reasons; a scenario that expects an error
+  passes only with that error, in the phase the TCK names. A reference interpreter on map models checks
+  random statements.
 - **Standing queries** ([standing queries](docs/standing-queries.md);
   [decision 71](docs/decisions.md)): `cg.standing_query(snapshot, text, params=None, *,
   policy="conservative")` evaluates a query once and returns a `StandingQuery` (`result`,
@@ -171,7 +173,7 @@ Versioned knowledge graphs, live queries and exact optimization
   indexes. Rust: `chronograph_core::query::standing` (`StandingQuery`, `StandingOptions`,
   `StandingStats`, `QueryChanges`, `standing_query`, re-exported at the crate root); WebAssembly:
   the `index` kind `standing_query` and the `standing_changes` and `standing_timeline`
-  operations. 19 mutation controls for the delta rules and change feeds.
+  operations. Mutation controls for the delta rules and change feeds.
 - **Ontology Studio** ([docs](docs/ontology-studio.md); [decision 72](docs/decisions.md); #267):
   a second showcase application, next to the Resilience Lab, that integrates two ontologies end
   to end in the browser on the WebAssembly build
@@ -202,7 +204,7 @@ Versioned knowledge graphs, live queries and exact optimization
   each contained version newer than it once. `rebase` and `amend` keep the records of merge
   commits. The Ontology Studio's undo is now plain `revert` and offers exactly the commits it
   accepts. A property test on random histories with merges checks `revert` against
-  `apply_diff(diff(commit, parent))`; two mutation controls; `chronograph-bench revert` measures the
+  `apply_diff(diff(commit, parent))`; mutation controls; `chronograph-bench revert` measures the
   cost ([performance](docs/performance.md#revert-of-merged-commits-05)).
 - **The Resilience Lab plays its simulation along a time axis**
   ([docs](docs/resilience-lab.md#watching-it); [decision 74](docs/decisions.md);
@@ -277,7 +279,6 @@ Versioned knowledge graphs, live queries and exact optimization
   triples that follow from `owl:equivalentClass`, `rdfs:domain`, `owl:inverseOf` and the other
   constructs of its profile. The results equal a validation of the materialized snapshot, which is not
   made, and `at` revalidates the focus nodes that the changed entailments concern (#452).
-  524 vendored W3C tests of SPARQL 1.1 pass now, those of the CSV format included.
 - **Batches of parallel edges** ([semantics](docs/semantics.md#multigraphs)):
   `Graph.add_parallel_edges(edges)` (Rust `Graph::add_parallel_edges`) adds `(u, v, key, weight,
   attrs)` items to a multigraph atomically and returns their keys in input order, with the
@@ -315,7 +316,8 @@ Versioned knowledge graphs, live queries and exact optimization
   which get new commit IDs, so that a collection can delete the older ones. Rust: `Repository::gc`
   with `GcOptions` and `GcReport`, and `Repository::compact_ref`.
 - **Verification in 0.5**: 64 new mutation controls (116 in all), each caught by a named test, and
-  a check in the quick profile that every one of them still applies to the sources;
+  a check in the quick profile that every one of them still applies to the sources; a time limit for every
+  step, which ends all its processes and keeps its output;
   the W3C RDF, RDFC-1.0, SHACL and SPARQL test suites and an openCypher TCK subset vendored with
   their notices; rdflib, owlrl, pyshacl and SciPy (HiGHS) as pinned test-only oracles.
 - WebAssembly: `content`, `query` and `execute` take `"typed": true`, with which integral floats come
@@ -417,7 +419,7 @@ Versioned knowledge graphs, live queries and exact optimization
   portfolio, the lab solves the exact multicommodity flow next to the single-commodity flow. The
   page's new Families tab compares the two, shows which family falls short, and lists the lanes
   that the certificates price.
-- Six mutation controls for the solver and the arithmetic.
+- Mutation controls for the solver and the arithmetic.
 
 ### Changed
 
@@ -518,8 +520,11 @@ Versioned knowledge graphs, live queries and exact optimization
   `all_topological_sorts` with a `limit`, `power` with a small `k`, and `complete_multipartite_graph`
   and `turan_graph` with few edges.
 - **Sizes**: graph products, `line_graph` and `complement` raise `LimitExceededError` for a result that
-  a version or the memory cannot hold, instead of filling the memory. The generators admit
-  `2**32 - 2` nodes, as many as a version holds, and no longer one more.
+  a version or the memory cannot hold, instead of filling the memory, and `transitive_closure` and
+  `bipartite_projected_graph` raise it when their result outgrows the memory, instead of ending the
+  process. The generators admit `2**32 - 2` nodes, as many as a version holds, and no longer one
+  more. `balanced_tree`, `binomial_tree` and `hypercube_graph` raise the same error for more, not
+  `InvalidValueError`, and the last two are no longer limited to `2**20` nodes (#534).
 - **Layouts** return finite coordinates up to the largest finite `scale` and raise `InvalidValueError`
   for a `scale`, `center`, `rotate` or `aspect_ratio` that is not finite (they returned `NaN`).
 
@@ -530,8 +535,8 @@ Versioned knowledge graphs, live queries and exact optimization
   overflowed the stack and ended the process; more than 128 levels are a syntax error now, and
   nothing in the engine recurses. Repeating an empty group (`(?:(?:){1000}){1000}`) took time for
   every repetition. `REPLACE` requested 37 GB for a pattern of 48 KB with 12,000 groups, for every
-  match; it now keeps the positions of the groups that the replacement uses, and finds all matches
-  in one pass (`a.*b|a` read the rest of the text again after each). `(\w{1000}){99}` took 700 MB for
+  match; it now keeps the positions of the groups that the replacement uses, 16 MiB at most, and does
+  not read the rest of the text again after each match (`a.*b|a` did). `(\w{1000}){99}` took 700 MB for
   copies of one character class. Errors in a pattern with the `x` flag name the right character: the
   position did not count the white space before it.
 - **RDF round trips.** Every document that Turtle and TriG serialization writes can be read again: a
@@ -649,8 +654,8 @@ Versioned knowledge graphs, live queries and exact optimization
     estimate for large weights was off by a factor of up to 2,048 on a tree of four nodes (#284).
   - `kemeny_constant` stays finite and accurate for walks that seldom leave a node or a group of
     nodes; it became infinite (#285).
-  - Integer costs in edge attributes are exact beyond `2**53`, in negative cycles, shortest paths,
-    spanning forests and the choice of a parallel edge (#287).
+  - Integer costs in edge attributes are exact beyond `2**53`, also beside fractional ones, in
+    negative cycles, shortest paths, spanning forests and the choice of a parallel edge (#287).
   - `laplacian_spectrum`, `algebraic_connectivity`, `fiedler_vector`, `spectral_ordering` and
     `spectral_layout` keep light edges next to heavy ones: every eigenvalue has a small relative
     error, and the zeros are exact. A unit edge between two heavy pairs could give a connectivity
@@ -672,7 +677,8 @@ Versioned knowledge graphs, live queries and exact optimization
 - A search of `k_shortest_paths` reads zero-weight edges once, not once per node of the path
   (#289).
 - `approximate_personalized_pagerank` and `pagerank_nibble` raise `LimitExceededError` for an
-  `alpha` and `epsilon` that need more than `2**32` pushes; they never returned (#454).
+  `alpha` and `epsilon` that need more than `2**32` pushes, and take no more pushes for the smallest
+  `epsilon` than they need; they never returned (#454).
 - Documentation: what the bound of A* assumes, and why an estimate that is only admissible can take
   exponential time (#283).
 - Documentation: the bounds of the algorithms on binary heaps, and `Error::NotInHistory` in the
@@ -757,8 +763,12 @@ Versioned knowledge graphs, live queries and exact optimization
   later index updates ([semantics](docs/semantics.md#memory-retention); #294, #370).
 - Dynamic `connectivity` and `strong_components` updates search for another way around a removed
   edge from its cheaper end. For an edge between a hub and a leaf they could read the whole list of
-  the hub, and then rebuild, where two entries are enough; whether they did depended on the order
-  in which other branches had interned the two (#295).
+  the hub, and then rebuild, where two entries are enough (#295).
+- What other branches of a lineage did, dropped ones included, no longer changes how an index is
+  updated. All incremental indexes could process changes in another order, do other work or rebuild
+  instead, because their work budgets grew with the IDs that any branch had added and ties went by
+  the order of those additions. Both follow the version now: its nodes and edges, and the order of
+  the IDs, which also decides which of several changes the reason for a rebuild names (#532).
 - `MaxFlow` says when it solved from zero. An update from a flow of 0 that also removed a node or
   an edge or lowered a capacity did the work of a fresh build and reported `incremental`, and so did
   one whose removals cut the whole flow. Both report a rebuild with a reason now. Removals and
@@ -858,7 +868,10 @@ Versioned knowledge graphs, live queries and exact optimization
   without a token on an address that other machines can reach, unless `--allow-no-token` is given;
   the documentation says that pickles of a `RemoteRepository` contain its token (#442). A `push` of
   a ref that cannot exist beside one of the server's (`a/b` beside `a`) says so, as with a local
-  repository, where it reported `HTTP 500`.
+  repository, where it reported `HTTP 500`. Creating a nested ref no longer fails with a file-system
+  error when another writer deletes the last other ref in one of its directories at that moment.
+  On Windows, a program that reads a lock file at the wrong moment (a virus scanner, say) no longer
+  makes it stay behind, which kept out every writer until somebody deleted it.
 
 ### Fixed
 

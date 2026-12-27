@@ -595,9 +595,7 @@ of guessing between weak and strong connectivity.
   has read less, so removing an edge at a hub is no dearer than at its other end), and a removed
   node does if it was isolated in the previous version (no edge to another node; a self-loop does
   not count). A removal that disconnects a component, a removed node with an edge to another node,
-  or searches that exceed their [work budget](#work-budgets) rebuild with a reason. Removals are
-  checked in ID order, so apart from `bound` in the budget neither the work nor the reason depends
-  on which IDs other branches of the lineage interned first.
+  or searches that exceed their [work budget](#work-budgets) rebuild with a reason.
 
 ### Analytics indexes
 
@@ -625,17 +623,16 @@ fresh build's and are not exposed.
   an in-tree of its arcs rooted at one member. Removing an arc inside it that is in neither tree
   changes nothing; a removed tree arc is replaced by another arc of the component into (or out
   of) the same node from a node closer to the root, a local repair (`stats["tree_repairs"]`).
-  Only when no such arc exists, and in components without a certificate (those merged by
-  insertions, or whose certificate needed this fallback before), a bounded bidirectional search
-  looks for a bypass, always on the side that has read less, and the component is recomputed
-  locally if none exists. The index rebuilds
+  Only when it finds no such arc (at a hub it does not read the whole list), and in components
+  without a certificate (those merged by insertions, or whose certificate needed this fallback
+  before), a bounded bidirectional search looks for a bypass, always on the side that has read
+  less, and the component is recomputed locally if none exists. The index rebuilds
   with a reason when the ordered searches of inserted arcs or the repairs and bypass searches of
   one update exceed their [work budget](#work-budgets), when the recomputed components hold more
-  than half of the target version's nodes (live nodes, whatever IDs other branches or removed
-  nodes left behind), or when a component's label interval is exhausted. Inserted arcs whose
-  label interval spans at least a quarter of the topological order are processed first, each with
-  a smaller budget, so that an update whose cycles run through much of the graph rebuilds after
-  little work.
+  than half of the target version's nodes, or when a component's label interval is exhausted.
+  Inserted arcs whose label interval spans at least a quarter of the topological order are
+  processed first, each with a smaller budget, so that an update whose cycles run through much of
+  the graph rebuilds after little work.
 - **`Triangles`** (undirected graphs): `triangle_count`, `triangles(node)`, `node_triangles()`,
   `clustering(node)` = `2t / (d (d - 1))` with `d` the number of neighbors other than the node
   itself (`0.0` when `d < 2`), `average_clustering()` (mean over all nodes, `0.0` without nodes)
@@ -760,22 +757,20 @@ fresh build's and are not exposed.
 
 Bounded searches and scans count adjacency entries: every edge has two, one in the list of each
 endpoint if undirected, one in the tail's outgoing and one in the head's incoming list if directed.
-The budgets are computed from the target version: `m` is its number of edges and `bound` is one
-past the largest node handle its history ever stored, that is its node count plus the handles
-below it that are not in use (removed nodes, or IDs that other branches of the lineage interned
-first). One update rebuilds with a reason as soon as its work would exceed:
+The budgets are computed from the target version, `n` being its number of nodes and `m` its number
+of edges. One update rebuilds with a reason as soon as its work would exceed:
 
 | Index | Work | Budget |
 |---|---|---|
-| `Components` (dynamic) | entries examined by all reconnection searches | `max(1024, ⌊(bound + m) / 4⌋)` |
-| `StrongComponents` | entries examined by the ordered searches of inserted arcs (including the checks for a source or sink end); separately, by the certificate repairs and bypass searches of removed arcs | `max(1024, ⌊(bound + m) / 4⌋)` each |
-| `StrongComponents` (one inserted arc whose label interval spans at least a quarter of the labels in use) | entries examined by that arc's ordered searches | `max(1024, ⌊(bound + m) / 64⌋)`, within the budget above |
-| `Triangles` | entries scanned | `max(4096, 2 (bound + 2m))` |
-| `CoreNumbers` | entries scanned plus k-order positions reassigned | `max(4096, bound + 2m)` |
-| `MaxFlow` (dynamic repairs) | entries examined by the rerouting searches | `max(4096, 4 (bound + 2m))` |
-| `MaxFlow` (previous flow 0) | entries examined by the search from the new residual arcs leaving the old source side | `max(4096, ⌊s · m / (2n)⌋)`: an eighth of a level search over the old source side (`s` nodes; `n`: the target's node count) |
-| `SpanningForest` | entries read by the cut rule plus parent links read or rewritten by path searches and re-rootings | `max(4096, bound + 2m)` |
-| `Dominators` | entries examined (depth-based searches, searches for newly reachable nodes, subtree enumerations and local Lengauer–Tarjan runs) plus nodes written | `max(4096, ⌊(bound + 2m) / 4⌋)` |
+| `Components` (dynamic) | entries examined by all reconnection searches | `max(1024, ⌊(n + m) / 4⌋)` |
+| `StrongComponents` | entries examined by the ordered searches of inserted arcs (including the checks for a source or sink end); separately, by the certificate repairs and bypass searches of removed arcs | `max(1024, ⌊(n + m) / 4⌋)` each |
+| `StrongComponents` (one inserted arc whose label interval spans at least a quarter of the labels in use) | entries examined by that arc's ordered searches | `max(1024, ⌊(n + m) / 64⌋)`, within the budget above |
+| `Triangles` | entries scanned | `max(4096, 2 (n + 2m))` |
+| `CoreNumbers` | entries scanned plus k-order positions reassigned | `max(4096, n + 2m)` |
+| `MaxFlow` (dynamic repairs) | entries examined by the rerouting searches | `max(4096, 4 (n + 2m))` |
+| `MaxFlow` (previous flow 0) | entries examined by the search from the new residual arcs leaving the old source side | `max(4096, ⌊s · m / (2n)⌋)`: an eighth of a level search over the old source side (`s` nodes) |
+| `SpanningForest` | entries read by the cut rule plus parent links read or rewritten by path searches and re-rootings | `max(4096, n + 2m)` |
+| `Dominators` | entries examined (depth-based searches, searches for newly reachable nodes, subtree enumerations and local Lengauer–Tarjan runs) plus nodes written | `max(4096, ⌊(n + 2m) / 4⌋)` |
 | `Datalog` | work units: tuples read by scans, probes of negated atoms and aggregate groups, facts written | `max(4096, ⌊w / 2⌋)`, at most `max_work`, with `w` the work of the last full evaluation (build or rebuild) in the index's history rather than a measure of the target |
 | `StandingQuery` | candidate nodes and edges examined by the delta queries in both versions (prefix searches and the query's own search), plus seeds | `max(4096, w)`, with `w` the work of the last full evaluation in the standing query's history |
 | `shacl.Validator` | work units: adjacency entries (or facts of a reasoner) examined by the validations and the dependency searches, plus search steps | `max(4096, ⌊w / 2⌋)`, with `w` the work of the last full validation (build or rebuild) in the validator's history |
@@ -876,6 +871,15 @@ graphs in the test suite); when an update falls back to a rebuild, they count th
 abandoned incremental attempt as well as the rebuild's. Entries that an attempt left unread because
 they did not fit in its work budget are not counted.
 
+How an index was made, the reason and the counters follow from the versions that it went through.
+They do not depend on what other branches of the lineage did, dropped ones included: changes are
+processed, and ties broken, in the order of the IDs, and budgets grow with the nodes and edges of
+the version. A reason that names a change names the first one that the update could not follow. If
+every commit is checked (conservative policy), that is a change of the earliest such commit, a
+removed node before an edge, and then the smallest ID. The version IDs in a reason are those of the
+lineage, which numbers its commits over all branches. Two other entries describe the storage, which
+keeps nodes in the order in which the lineage first saw their IDs: `copied_blocks` and `densified`.
+
 | Key | Meaning |
 |---|---|
 | `mode`, `reason` | How the index was produced; the rebuild reason or `None`. |
@@ -887,7 +891,7 @@ they did not fit in its work budget are not counted.
 | `seed_checks` | Changed arcs examined as improvement seeds (SSSP). |
 | `heap_pushes`, `heap_pops` | Priority-queue operations; pops include stale entries (SSSP). |
 | `copied_blocks` | Persistent-trie nodes (labels, union-find entries, certificates and boundary lists, per-node counts, the k-order and its table of levels, flows, cut sets, forest links, dominator-tree entries) newly allocated by an incremental update: copies of shared nodes and new nodes, a grown root included; every other block is shared with the previous index. 0 for builds and rebuilds. For a densified SSSP update: the label-trie nodes of its result (working copies made before the switch to the dense array are dropped and not counted). |
-| `invalidated_labels`, `densified` | SSSP, dynamic policy: labels invalidated by removed or more expensive arcs. SSSP, both policies: whether the update reached `max(256, bound / 16)` label writes (repeated writes of a label included) and finished on a dense working array in the loop of a fresh build. It is still an incremental update (it starts from the previous labels and settles only the labels that improve or were invalidated), and results are identical either way. |
+| `invalidated_labels`, `densified` | SSSP, dynamic policy: labels invalidated by removed or more expensive arcs. SSSP, both policies: whether the update reached `max(256, bound / 16)` label writes (repeated writes of a label included; `bound` is the length of a dense array, a slot for every ID that the lineage knew when the version's history got its newest one) and finished on such an array in the loop of a fresh build. It is still an incremental update (it starts from the previous labels and settles only the labels that improve or were invalidated), and results are identical either way. |
 | `added_nodes`, `removed_nodes`, `verified_removals`, `unions`, `find_steps` | Connectivity: singleton components added and removed, removed edges verified to keep their endpoints connected, successful unions, parent links followed. |
 | `ordered_insertions`, `searched_insertions`, `merged_components`, `relabelled_components`, `recomputed_components` | Strong components: inserted arcs that respected the topological order, and those against it (reordered by searches, or by moving a source or sink end), components absorbed by cycles, components whose topological label moved, components recomputed after removals (also `added_nodes`, `removed_nodes`, `verified_removals` — removed arcs shown to keep their component strongly connected, by its certificate or a bypass search —, `tree_repairs` — removed certificate-tree arcs replaced by another arc, one per tree —, `find_steps`). |
 | `inserted_edges`, `removed_edges`, `changed_triangles`, `changed_nodes` | Triangles: edges processed, triangles created or destroyed, nodes whose count changed. |
@@ -991,7 +995,9 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
   (`commit_id=None`, `expected=None`) is a no-op, also when the name is a prefix of nested refs,
   which stay. Waiting longer than `lock_timeout` seconds (default 10) for another writer raises
   `RepositoryLockedError` (also a `TimeoutError`); a lock file left by a crashed process must be
-  deleted by hand. Reading refs and objects takes no lock.
+  deleted by hand. Creating a ref also waits for writers that hold the lock of a name that differs
+  from its own only in letter case, so only one of them comes into being. Reading refs and objects
+  takes no lock.
 - `publish(name, snapshot, *, base)` stores the snapshot and moves the ref from `base` (the commit
   the snapshot was built from) to it. If another writer moved the ref first, the writer's own
   commits are replayed on the new tip (by the three-way rule of `rebase`) and the update is retried:
@@ -1070,14 +1076,14 @@ histories that `compact_ref` has shortened stay stored until `gc` runs.
   many `temporary_files` were deleted. With `dry_run=True` it changes nothing and reports what it
   would delete. The same from a shell:
   `python -m chronograph gc PATH [--min-age SECONDS] [--keep COMMIT] [--dry-run] [--json]`.
-- **What stays.** The histories of all refs and of `keep_commits` stay, with all that was merged
-  into them, and so does every commit younger than `min_age_seconds`, with its history. The age of a
-  commit counts from when it was last stored or fetched (also when it was there already), or from
-  when a ref let go of it. It protects commits that are held by their IDs alone: between `store` and
-  `update_ref`, between `fetch` and the merge of what it brought, during an upload, or while
-  somebody reads on in the history of a ref that has moved. Choose a minimum age longer than such
-  pauses. With `0`, a commit that no ref reaches can be gone at any moment; it can be stored again
-  and has the same ID.
+- **What stays.** The histories of all refs and of `keep_commits` (an iterable of commit IDs; one ID
+  alone raises `TypeError`) stay, with all that was merged into them, and so does every commit
+  younger than `min_age_seconds`, with its history. The age of a commit counts from when it was last
+  stored or fetched (also when it was there already), or from when a ref let go of it. It protects
+  commits that are held by their IDs alone: between `store` and `update_ref`, between `fetch` and
+  the merge of what it brought, during an upload, or while somebody reads on in the history of a ref
+  that has moved. Choose a minimum age longer than such pauses. With `0`, a commit that no ref
+  reaches can be gone at any moment; it can be stored again and has the same ID.
 - **Others can read and write during a collection**, in all threads and processes and with any
   minimum age. A commit that a ref reaches is never missing, and `publish`, `update`, transactions,
   `push`, `pull` and clones store again what is deleted before their ref points at it (a hundred

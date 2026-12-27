@@ -6,8 +6,11 @@ gives headings no anchors, so every link here is absolute; scripts/verify.py che
 Versioned graphs for "what if" questions, as a typed Python package on a Rust core. Build a weighted
 graph, freeze immutable versions, branch from any of them in constant time, compare and merge them, and
 keep answers up to date from version to version: shortest paths, components, flows, rules, ontology
-reasoning, standing queries. Every exact incremental answer equals a fresh computation on the same
-version, and no answer depends on hash order or threads.
+reasoning, standing queries. Every exact incremental answer, such as a distance, a component or the rows of
+a query, equals a fresh computation on the same version. The path itself may be
+[another one of the same cost](https://yoichiozaki.github.io/chronograph/docs/semantics.html#advancing-an-index-attarget-and-update-policies)
+where there are several, and PageRank stays within its error bound. No answer depends on hash order or
+threads.
 
 [![Constellation in a browser: a globe with satellites and the fastest routes from Tokyo, a counter at 52,100 versions per second, and a timeline of the last five minutes](https://yoichiozaki.github.io/chronograph/demo/constellation/preview.jpg)](https://yoichiozaki.github.io/chronograph/demo/constellation/)
 
@@ -79,14 +82,17 @@ The baseline stays as it is, and so does every other version. The
 - **Queries**: a subset of [openCypher](https://yoichiozaki.github.io/chronograph/docs/query.html) with
   updates, [standing queries](https://yoichiozaki.github.io/chronograph/docs/standing-queries.html),
   [Datalog](https://yoichiozaki.github.io/chronograph/docs/datalog.html) and
-  [SPARQL 1.1](https://yoichiozaki.github.io/chronograph/docs/sparql.html).
+  [SPARQL](https://yoichiozaki.github.io/chronograph/docs/sparql.html) (1.1, with the triple terms of 1.2).
 - **Knowledge graphs**: [RDF 1.2](https://yoichiozaki.github.io/chronograph/docs/rdf.html),
   [RDFS and OWL 2 RL reasoning, ontology alignment and repair](https://yoichiozaki.github.io/chronograph/docs/ontology.html)
   and [SHACL](https://yoichiozaki.github.io/chronograph/docs/shacl.html) validation.
 - **[More than 300 algorithms](https://yoichiozaki.github.io/chronograph/docs/library.html)** in the
-  spirit of NetworkX, conversions from and to NetworkX, and exact
+  spirit of NetworkX, and exact
   [linear programming](https://yoichiozaki.github.io/chronograph/docs/linear-programming.html) with
   verified certificates.
+- **Conversions** from and to NetworkX, rdflib and
+  [data frames](https://yoichiozaki.github.io/chronograph/docs/semantics.html#arrow-tables)
+  (PyArrow, Polars, pandas, DuckDB).
 - **Python**: type stubs, exceptions that are also the built-in ones, the GIL released during native work,
   and workspaces that threads can share.
 

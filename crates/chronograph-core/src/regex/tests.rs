@@ -193,6 +193,147 @@ fn xml_schema_classes() {
     assert!(matches("a]", "^a[\\]]$", ""));
 }
 
+/// What character class expressions mean, from the grammar of XML Schema 1.1 Part 2 (appendix G.4.1) and
+/// the rules in its text.
+mod classes {
+    pub(super) const TOKENS: [&str; 8] = ["a", "c", "-", "^", "[", "]", "\\d", "\\-"];
+    /// Characters to look for, `b` and `B` between others.
+    pub(super) const CHARS: [char; 9] = ['a', 'b', 'c', 'B', '-', '^', '[', ']', '7'];
+
+    type Members = [bool; CHARS.len()];
+
+    fn members(has: impl Fn(char) -> bool) -> Members {
+        CHARS.map(has)
+    }
+
+    fn joined(mut a: Members, b: Members, both: impl Fn(bool, bool) -> bool) -> Members {
+        a.iter_mut().zip(b).for_each(|(x, y)| *x = both(*x, y));
+        a
+    }
+
+    /// `singleChar`: an escaped character, or one other than `\`, `[` and `]`.
+    fn single(token: &str) -> Option<char> {
+        match token {
+            "[" | "]" | "\\d" => None,
+            _ => token.chars().last(),
+        }
+    }
+
+    /// `charClassExpr ::= '[' charGroup ']'`, in every way in which the tokens are one.
+    pub(super) fn expression(tokens: &[&str]) -> Vec<Members> {
+        let ["[", group @ .., "]"] = tokens else {
+            return Vec::new();
+        };
+        // "If the first character in a charGroup is '^', this is taken as indicating that the
+        // charGroup starts with a negCharGroup."
+        let negative = group.first() == Some(&"^");
+        let start = 1 + usize::from(negative);
+        // "A '-' character is recognized as a subtraction operator if it is immediately followed by a
+        // '['": a '[' is nowhere else.
+        let operator = group.windows(2).position(|pair| pair == ["-", "["]);
+        let (end, subtracted) = match operator {
+            None => (tokens.len() - 1, vec![members(|_| false)]),
+            Some(i) => (1 + i, expression(&group[i + 1..])),
+        };
+        let mut found = Vec::new();
+        for positive in parts(tokens, start, end) {
+            let base = positive.map(|x| x != negative);
+            found.extend(subtracted.iter().map(|s| joined(base, *s, |x, y| x && !y)));
+        }
+        found
+    }
+
+    /// `posCharGroup ::= ( charGroupPart )+` from one token to another.
+    fn parts(tokens: &[&str], start: usize, end: usize) -> Vec<Members> {
+        let mut found = Vec::new();
+        for (next, part) in part(tokens, start) {
+            if next == end {
+                found.push(part);
+            } else if next < end {
+                let others = parts(tokens, next, end).into_iter();
+                found.extend(others.map(|o| joined(part, o, |x, y| x || y)));
+            }
+        }
+        found
+    }
+
+    /// `charGroupPart ::= singleChar | charRange | charClassEsc`, each with where it ends.
+    fn part(tokens: &[&str], i: usize) -> Vec<(usize, Members)> {
+        if tokens[i] == "\\d" {
+            return vec![(i + 1, members(|c| c == '7'))];
+        }
+        let Some(c) = single(tokens[i]) else {
+            return Vec::new();
+        };
+        let mut found = vec![(i + 1, members(|x| x == c))];
+        if tokens.get(i + 1) == Some(&"-") {
+            // "If a charGroupPart starts with a singleChar and this is immediately followed by a hyphen,
+            // then the following rules apply."
+            let after = &tokens[i + 2..];
+            let itself = matches!(after, ["[", ..] | ["]", ..] | ["-", "[", ..]);
+            // "Otherwise, the hyphen must be immediately followed by some singleChar other than a hyphen."
+            if !itself {
+                found.clear();
+                if let Some(end) = after.first().filter(|t| **t != "-").and_then(|t| single(t)) {
+                    found.push((i + 3, members(|x| (c..=end).contains(&x))));
+                }
+            }
+        }
+        // "It is an error if either of the two singleChars in a charRange is a SingleCharNoEsc comprising
+        // an unescaped hyphen." And we take a range that ends before it starts for a mistake.
+        found.retain(|(next, _)| {
+            *next == i + 1
+                || (tokens[i] != "-" && single(tokens[i + 2]).is_some_and(|end| c <= end))
+        });
+        found
+    }
+}
+
+#[test]
+fn hyphens_and_carets_in_classes_follow_xml_schema() {
+    // The examples of the specification: `[a-k-z]` is no mistake, `[^]` and `[--z]` are.
+    assert!(matches("a-kz", "^[a-k-z]+$", "") && !matches("m", "[a-k-z]", ""));
+    assert!(matches("-", "^[--]$", "") && matches("^", "^[^a]$", "") && !matches("^", "[^^]", ""));
+    // Every class of up to five tokens.
+    let (mut valid, mut invalid) = (0, 0);
+    let mut lists: Vec<Vec<&str>> = vec![Vec::new()];
+    for _ in 0..5 {
+        let longer = |list: &Vec<&'static str>| {
+            let list = list.clone();
+            classes::TOKENS.map(move |t| [&list[..], &[t]].concat())
+        };
+        lists = lists.iter().flat_map(longer).collect();
+        for list in &lists {
+            let tokens = [&["["], &list[..], &["]"]].concat();
+            // Not a class and something behind it.
+            let mut open = 0;
+            let closed = tokens.iter().position(|t| {
+                open += i32::from(*t == "[") - i32::from(*t == "]");
+                open == 0
+            });
+            if closed.is_some_and(|i| i + 1 < tokens.len()) {
+                continue;
+            }
+            let class = tokens.concat();
+            let meanings = classes::expression(&tokens);
+            assert!(
+                meanings.len() < 2,
+                "the rules do not tell what {class} means"
+            );
+            match (Regex::new(&format!("^{class}$"), ""), meanings.first()) {
+                (Ok(regex), Some(members)) => {
+                    let got = classes::CHARS.map(|c| regex.is_match(c.encode_utf8(&mut [0; 4])));
+                    assert_eq!(got, *members, "{class}");
+                    valid += 1;
+                }
+                (Err(_), None) => invalid += 1,
+                (got, expected) => panic!("{class}: {got:?}, not {expected:?}"),
+            }
+        }
+    }
+    assert!(valid > 5_000 && invalid > 5_000, "{valid} {invalid}");
+}
+
 #[test]
 fn invalid_patterns_are_rejected_with_positions() {
     for (pattern, flags, needle) in [
@@ -209,7 +350,12 @@ fn invalid_patterns_are_rejected_with_positions() {
         ("(?=a)", "", "non-capturing"),
         ("[a", "", "unterminated"),
         ("[]", "", "empty character class"),
-        ("[a-c-e]", "", "'-' must be escaped"),
+        ("[^]", "", "empty character class"),
+        ("[--z]", "", "'-' must be escaped as the start of a range"),
+        ("[a--z]", "", "'-' must be escaped as the end of a range"),
+        ("[a--]", "", "'-' must be escaped as the end of a range"),
+        ("[a-\\d]", "", "must end with a single character"),
+        ("[-[a]]", "", "needs a group before it"),
         ("[z-a]", "", "out of order"),
         ("[a[b]]", "", "'[' must be escaped"),
         ("\\p{Foo}", "", "unknown character property"),
@@ -238,6 +384,9 @@ fn errors_name_a_character_of_the_pattern_as_written() {
         ("( a  ▸", "x", "unbalanced '('"),
         (" ▸[ a", "x", "unterminated character class"),
         (" [ é ▸z-a]", "x", "out of order"),
+        ("a [^▸]", "x", "empty character class"),
+        ("[a-c▸--z]", "", "as the start of a range"),
+        ("[a-▸-]", "", "as the end of a range"),
         ("a ▸{ 2 , 1 }", "x", "below its minimum"),
         ("a { ▸1001 }", "x", "at most 1000"),
         ("( a ) ▸\\ 1", "x", "back-references"),
@@ -357,6 +506,61 @@ fn hostile_patterns_take_little_time_and_memory() {
         "y".repeat(20_000)
     );
     assert!(start.elapsed() < std::time::Duration::from_secs(20));
+}
+
+/// The result of `run`, the most positions that matchers held for it, and how many characters they read.
+fn counted<T>(run: impl FnOnce() -> T) -> (T, usize, usize) {
+    use super::vm::count;
+    count::PEAK.set(0);
+    count::READ.set(0);
+    let result = run();
+    (result, count::PEAK.get(), count::READ.get())
+}
+
+#[test]
+fn matches_that_wait_take_little_memory_and_time() {
+    let (n, k) = (20_000, 64);
+    let groups = "()".repeat(k);
+    let references: String = (1..=k + 2).map(|g| format!("${g}")).collect();
+    let a = "a".repeat(n);
+    let each = "<a>".repeat(n);
+    // The matches of single characters wait for a `z` as far as `.*` reads. All positions of their groups
+    // would be more than a matcher may hold.
+    assert!(n * 2 * (k + 1) > super::MAX_POSITIONS);
+    for (text, pattern, expected, waits) in [
+        (a.clone(), format!("()(a){groups}"), each.clone(), false),
+        (a.clone(), format!("a.*(z)|(a){groups}"), each.clone(), true),
+        (
+            format!("{a}z"),
+            format!("a.*(z)|(a){groups}"),
+            "<z>".into(),
+            true,
+        ),
+        (
+            format!("{a}\n{a}z{a}"),
+            format!("a.*(z)|(a){groups}"),
+            format!("{each}\n<z>{each}"),
+            true,
+        ),
+    ] {
+        let regex = Regex::new(&pattern, "").unwrap();
+        let replacement = format!("<{references}>");
+        let (result, held, read) = counted(|| regex.replace(&text, &replacement).unwrap());
+        assert!(result == expected, "{pattern}: {} characters", result.len());
+        // Two positions for each match that waits, and those of the search; or none waits.
+        let most = if waits {
+            super::MAX_POSITIONS + 2 * n
+        } else {
+            0
+        };
+        assert!(held <= most + 1_000, "{held} positions for {pattern}");
+        // Once until it gives up, once for the extents, and once for the groups.
+        let times = if waits { 3 } else { 1 };
+        assert!(
+            read <= times * text.len(),
+            "{read} characters for {pattern}"
+        );
+    }
 }
 
 #[test]
@@ -682,7 +886,7 @@ fn replaced_one_by_one(
 fn random_patterns_agree_with_a_backtracking_model() {
     use model::*;
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
-    let (mut checked, mut replaced) = (0, 0);
+    let (mut checked, mut replaced, mut again) = (0, 0, 0);
     for _ in 0..3000 {
         let mut groups = 0;
         let re = generate(&mut rng, 4, &mut groups, false);
@@ -703,18 +907,39 @@ fn random_patterns_agree_with_a_backtracking_model() {
             if !compiled.is_match("") {
                 // Every match, with its groups.
                 let template: String = (1..=groups).map(|g| format!("<${g}>")).collect();
-                assert_eq!(
-                    compiled.replace(&text, &template).unwrap(),
-                    replaced_one_by_one(&text, |from| find(&re, groups, &text, from)),
-                    "replace {pattern:?} in {text:?}"
-                );
+                let expected = replaced_one_by_one(&text, |from| find(&re, groups, &text, from));
+                again += usize::from(replaced_with_any_room(
+                    &compiled, &text, &template, &expected, &mut rng,
+                ));
                 replaced += 1;
             }
             checked += 1;
         }
     }
     assert_eq!(checked, 24_000);
-    assert!(replaced > 10_000, "{replaced}");
+    assert!(replaced > 10_000 && again > 1_000, "{replaced} {again}");
+}
+
+/// Checks a replacement with much room for matches that wait, with none, and with some. Returns whether
+/// it depends on the room how often the text is read.
+fn replaced_with_any_room(
+    regex: &Regex,
+    text: &str,
+    template: &str,
+    expected: &str,
+    rng: &mut model::Rng,
+) -> bool {
+    let some = rng.below(4 * (regex.size() * (regex.group_count() + 1)) as u64);
+    let [most, ..] = [super::MAX_POSITIONS, 0, some as usize].map(|limit| {
+        let (result, _, read) = counted(|| regex.replace_within(text, template, limit).unwrap());
+        let pattern = regex.pattern();
+        assert_eq!(
+            result, expected,
+            "replace {pattern:?} in {text:?} with {limit}"
+        );
+        read
+    });
+    counted(|| regex.replace_within(text, template, 0)).2 > most
 }
 
 #[test]
@@ -722,7 +947,7 @@ fn replacing_in_one_pass_equals_a_search_after_every_match() {
     // Also where the model does not follow: loops whose body can match the empty string, and
     // line anchors.
     let mut rng = model::Rng(0xD1B5_4A32_D192_ED03);
-    let mut replaced = 0;
+    let (mut replaced, mut again) = (0, 0);
     for _ in 0..3000 {
         let mut groups = 0;
         let re = model::generate(&mut rng, 4, &mut groups, true);
@@ -740,20 +965,19 @@ fn replacing_in_one_pass_equals_a_search_after_every_match() {
                 let mut found = None;
                 super::Matcher::new(&compiled.program, &captured)
                     .unwrap()
-                    .run(&text, from, false, |p| {
+                    .first(&text, from, |p| {
                         let span =
                             |g: usize| (p[2 * g] <= text.len()).then(|| (p[2 * g], p[2 * g + 1]));
                         found = Some((span(0).unwrap(), (0..=groups).map(span).collect()));
                     });
                 found
             };
-            assert_eq!(
-                compiled.replace(&text, &template).unwrap(),
-                replaced_one_by_one(&text, next),
-                "replace {pattern:?} in {text:?}"
-            );
+            let expected = replaced_one_by_one(&text, next);
+            again += usize::from(replaced_with_any_room(
+                &compiled, &text, &template, &expected, &mut rng,
+            ));
             replaced += 1;
         }
     }
-    assert!(replaced > 10_000, "{replaced}");
+    assert!(replaced > 10_000 && again > 1_000, "{replaced} {again}");
 }

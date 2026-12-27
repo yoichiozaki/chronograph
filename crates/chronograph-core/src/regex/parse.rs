@@ -522,7 +522,7 @@ impl Parser {
     fn class_group(&mut self) -> Result<(CharSet, bool), SyntaxError> {
         let open = self.pos;
         self.pos += 1;
-        let negated = self.peek() == Some('^') && self.peek_at(1) != Some(']') && self.eat('^');
+        let negated = self.eat('^');
         let mut members = Union::default();
         let mut first = true;
         let subtraction = loop {
@@ -540,10 +540,13 @@ impl Parser {
                     break true;
                 }
                 '[' => return Err(self.error("'[' must be escaped inside a character class")),
+                ']' if negated => {
+                    return Err(self.error("empty character class (a '^' at its start negates it)"));
+                }
                 ']' => return Err(self.error("empty character class")),
                 _ => {}
             }
-            let item = self.class_item(first)?;
+            let item = self.class_item()?;
             self.count_ranges(&item)?;
             members.add(&item);
             first = false;
@@ -554,61 +557,60 @@ impl Parser {
     }
 
     /// One range, character or escape of a character class.
-    fn class_item(&mut self, first: bool) -> Result<Arc<CharSet>, SyntaxError> {
+    ///
+    /// What a '-' means follows from its neighbours (XML Schema 1.1 Part 2, G.4.1). Before a '[' it is the
+    /// operator of a subtraction, which ends the members. After a character it makes a range with the next
+    /// one, unless a ']' or the operator follows. Everywhere else it is a character.
+    fn class_item(&mut self) -> Result<Arc<CharSet>, SyntaxError> {
         let start = self.pos;
-        let lo = match self.peek().expect("an item") {
-            '\\' => match self.escape(true)? {
-                Escaped::Set(s) => return Ok(s),
-                Escaped::Char(c) => c,
-            },
-            '-' => {
-                self.pos += 1;
-                // A '-' is a literal at the start or the end of a group.
-                if first || self.peek() == Some(']') {
-                    return Ok(literal('-', self.flags).into());
-                }
-                return Err((
-                    "'-' must be escaped inside a character class unless it starts or ends it"
-                        .into(),
-                    start,
-                ));
-            }
-            c => {
-                self.pos += 1;
-                c
-            }
+        let lo = match self.class_char()? {
+            Escaped::Set(s) => return Ok(s),
+            Escaped::Char(c) => c,
         };
-        if self.peek() == Some('-') && !matches!(self.peek_at(1), Some(']') | Some('[') | None) {
-            self.pos += 1;
-            let hi = match self.peek().expect("a range end") {
-                '\\' => match self.escape(true)? {
-                    Escaped::Char(c) => c,
-                    Escaped::Set(_) => {
-                        return Err((
-                            "a range must end with a single character, not a class escape".into(),
-                            start,
-                        ));
-                    }
-                },
-                c @ ('-' | '[') => {
-                    return Err(self.error(format!("{c:?} must be escaped as the end of a range")));
-                }
-                c => {
-                    self.pos += 1;
-                    c
-                }
+        let is_range = self.peek() == Some('-')
+            && match self.peek_at(1) {
+                Some('-') => self.peek_at(2) != Some('['),
+                next => !matches!(next, Some('[' | ']') | None),
             };
-            if hi < lo {
-                return Err((format!("range {lo:?}-{hi:?} is out of order"), start));
-            }
-            let range = CharSet::range(lo as u32, hi as u32);
-            return Ok(Arc::new(if self.flags.case_insensitive {
-                range.with_case_variants()
-            } else {
-                range
-            }));
+        if !is_range {
+            return Ok(literal(lo, self.flags).into());
         }
-        Ok(literal(lo, self.flags).into())
+        let bare = |at: usize, end: &str| {
+            let message = format!("'-' must be escaped as the {end} of a range");
+            Err((message, at))
+        };
+        if self.pos == start + 1 && lo == '-' {
+            return bare(start, "start");
+        }
+        self.pos += 1;
+        if self.peek() == Some('-') {
+            return bare(self.pos, "end");
+        }
+        let Escaped::Char(hi) = self.class_char()? else {
+            return Err((
+                "a range must end with a single character, not a class escape".into(),
+                start,
+            ));
+        };
+        if hi < lo {
+            return Err((format!("range {lo:?}-{hi:?} is out of order"), start));
+        }
+        let range = CharSet::range(lo as u32, hi as u32);
+        Ok(Arc::new(if self.flags.case_insensitive {
+            range.with_case_variants()
+        } else {
+            range
+        }))
+    }
+
+    /// The next character of a character class, or an escape.
+    fn class_char(&mut self) -> Result<Escaped, SyntaxError> {
+        let c = self.peek().expect("a character");
+        if c == '\\' {
+            return self.escape(true);
+        }
+        self.pos += 1;
+        Ok(Escaped::Char(c))
     }
 }
 

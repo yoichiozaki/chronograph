@@ -705,6 +705,15 @@ fn unfold_quads(state: &GraphState, names: &NamesView) -> Result<Vec<Quad>> {
     Ok(quads)
 }
 
+/// The predicates and objects of the triples that attributes would be if they were an annotation.
+/// `None` stands for a value that no literal can be.
+pub(crate) fn attribute_triples(attrs: &Attrs) -> impl Iterator<Item = (String, Option<Term>)> {
+    attrs.iter().map(|(key, value)| {
+        let predicate = key_to_iri(key).unwrap_or_else(|_| key.to_string());
+        (predicate, value_to_literal(value).ok().map(Term::Literal))
+    })
+}
+
 /// The label of a reifier, and the predicates and objects of its triples, `rdf:reifies` first.
 pub(crate) type Reifier = (Arc<str>, Vec<(Iri, Term)>);
 

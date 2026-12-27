@@ -269,9 +269,18 @@ fn in_time(result: io::Result<usize>) -> io::Result<usize> {
     })
 }
 
+/// macOS refuses options (`EINVAL`) for a connection that the other side has reset. The read or write
+/// that they are for would have said so.
+fn unless_reset(option: io::Result<()>) -> io::Result<()> {
+    option.map_err(|e| match e.kind() {
+        io::ErrorKind::InvalidInput => io::ErrorKind::ConnectionReset.into(),
+        _ => e,
+    })
+}
+
 impl Read for Paced<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.stream.set_read_timeout(Some(self.left()?))?;
+        unless_reset(self.stream.set_read_timeout(Some(self.left()?)))?;
         let mut stream = self.stream;
         let bytes = in_time(stream.read(buf))?;
         self.moved(bytes);
@@ -282,7 +291,7 @@ impl Read for Paced<'_> {
 impl Write for Paced<'_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let left = self.left()?;
-        self.stream.set_write_timeout(Some(left))?;
+        unless_reset(self.stream.set_write_timeout(Some(left)))?;
         // Not more at once than the slowest peer allowed takes in the time left.
         let most = left.as_secs().clamp(1, 64) as usize * MIN_RATE as usize;
         let mut stream = self.stream;
@@ -582,7 +591,8 @@ impl RemoteRepository {
         for addr in addrs {
             match TcpStream::connect_timeout(&addr, self.timeout) {
                 Ok(stream) => {
-                    stream.set_nodelay(true).map_err(|e| io_err(&url, e))?;
+                    // (Without it, requests only take longer.)
+                    let _ = stream.set_nodelay(true);
                     return Ok(stream);
                 }
                 Err(e) => last = e,
@@ -1914,6 +1924,16 @@ fn execute(action: Action, body: &[u8], repo: &Repository) -> Result<Reply> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reset_that_an_option_reports_is_worth_another_attempt() {
+        let failure =
+            |kind: io::ErrorKind| Failure::io("host", unless_reset(Err(kind.into())).unwrap_err());
+        let reset = failure(io::ErrorKind::InvalidInput);
+        assert!(matches!(reset, Failure::Broken(_)));
+        let other = failure(io::ErrorKind::PermissionDenied);
+        assert!(matches!(other, Failure::Final(_)));
+    }
 
     #[test]
     fn urls_parse_strictly() {

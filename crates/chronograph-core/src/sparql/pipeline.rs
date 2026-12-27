@@ -1,7 +1,8 @@
 //! Evaluation on demand. A [`Cursor`] gives the solutions of an operator one after the other, as
 //! many as it is asked for, and computes no others, so whoever stops asking (`LIMIT`, `ASK`,
 //! `EXISTS`) stops everything below. Only grouping and sorting need all solutions of their operand
-//! first, `MINUS` those of its right side, and a path between two variables all nodes of the graph.
+//! first, `MINUS` those of its right side, and a path between two variables the nodes that it can start
+//! from.
 //!
 //! An operator asks its operand for as many solutions as it still has to give, if one solution there
 //! makes one here at most: a filter that is to give ten needs ten or more. A step of a group asks for
@@ -18,7 +19,8 @@
 //! What a query repeats without nesting (the steps of a group, the atoms of a pattern, the branches
 //! of a union) is run by loops. Only nesting recurses.
 
-use std::collections::{HashMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::sync::Arc;
 
 use super::Boxed as Result;
@@ -26,6 +28,7 @@ use super::algebra::{Atom, CExpr, Op, PTerm, Slot, Step, stateful};
 use super::eval::{Bound, Eval, Row};
 use super::paths::Walk;
 use super::store::{GraphSel, Index, Scan, Tid, UNBOUND};
+use crate::rdf::mapping::graph_name;
 
 /// The solutions of an operator, one after the other.
 pub(crate) struct Cursor<'q> {
@@ -322,7 +325,7 @@ impl<'q> Graphs<'q> {
         let end = out.len().saturating_add(want);
         while out.len() < end {
             let Some(current) = &mut self.current else {
-                let Some(name) = self.next_graph(ev) else {
+                let Some(name) = self.next_graph(ev)? else {
                     break;
                 };
                 self.current = Some(InGraph {
@@ -358,19 +361,23 @@ impl<'q> Graphs<'q> {
         Ok(())
     }
 
-    /// The name of the next graph of the dataset.
-    fn next_graph(&mut self, ev: &Eval<'_>) -> Option<Arc<str>> {
+    /// The name of the next graph of the dataset. An error if it can be none.
+    fn next_graph(&mut self, ev: &Eval<'_>) -> Result<Option<Arc<str>>> {
         let graphs = &self.index.graphs;
         let named = ev.dataset.named.as_ref();
         loop {
             self.done += 1;
-            let name = match &self.only {
-                None => graphs.get(self.done - 1)?,
-                Some(only) if self.done == 1 => &graphs[graphs.binary_search(only).ok()?],
-                Some(_) => return None,
+            let next = match &self.only {
+                None => Some(self.done - 1),
+                Some(only) if self.done == 1 => graphs.binary_search(only).ok(),
+                Some(_) => None,
+            };
+            let Some(name) = next.and_then(|i| graphs.get(i)) else {
+                return Ok(None);
             };
             if named.is_none_or(|named| named.contains(name)) {
-                return Some(name.clone());
+                graph_name(name)?;
+                return Ok(Some(name.clone()));
             }
         }
     }
@@ -493,7 +500,10 @@ impl<'q> Stage<'q> {
                 };
                 match pattern {
                     Some(atoms) => Right::Pattern(Box::new(Pattern::new(atoms))),
-                    None => Right::Kept(Box::new(Kept::new(b))),
+                    None => {
+                        let must_share = matches!(self.step, Step::Minus(_));
+                        Right::Kept(Box::new(Kept::new(b, must_share)))
+                    }
                 }
             });
             match right {
@@ -521,7 +531,7 @@ impl<'q> Stage<'q> {
         match self.step {
             Step::Join(_) => self.joined(want, out, ev)?,
             Step::LeftJoin(_, f) => self.optional(f.as_ref(), want, out, ev)?,
-            Step::Minus(_) => out.extend(self.not_removed()),
+            Step::Minus(_) => out.extend(self.not_removed(ev)),
             Step::Extend(items) => {
                 if let Some(row) = self.left.take() {
                     out.extend(ev.extend(row, items)?);
@@ -541,7 +551,9 @@ impl<'q> Stage<'q> {
                 while out.len() < end
                     && let Some(i) = kept.next(end - out.len(), ev)?
                 {
-                    out.extend(merge(left, &kept.rows[i]));
+                    if agree(left, &kept.rows[i]) {
+                        out.push(merge(left, &kept.rows[i]));
+                    }
                 }
             }
             _ => {}
@@ -581,20 +593,13 @@ impl<'q> Stage<'q> {
     }
 
     /// `left`, unless a right solution agrees with it and binds one of its variables.
-    fn not_removed(&mut self) -> Option<Row> {
+    fn not_removed(&mut self, ev: &mut Eval<'_>) -> Option<Row> {
         let left = self.left.take()?;
         let Some(Right::Kept(kept)) = &mut self.right else {
             unreachable!("the right side of MINUS is kept");
         };
-        while let Some(i) = kept.next_known() {
-            let mut shared = false;
-            let mut both = left.iter().zip(kept.rows[i].iter());
-            let agrees = both.all(|(a, b)| {
-                let bound = a.is_bound() && b.is_bound();
-                shared |= bound;
-                !bound || a == b
-            });
-            if agrees && shared {
+        while let Some(i) = kept.next_known(ev) {
+            if agree(&left, &kept.rows[i]) {
                 return None;
             }
         }
@@ -608,47 +613,125 @@ fn binds_variable(row: &Row, atoms: &[Atom]) -> bool {
     atoms.iter().any(|a| a.terms().any(|t| bound(&t)))
 }
 
-/// The union of two solutions that agree, `None` if they do not.
-fn merge(a: &Row, b: &Row) -> Option<Row> {
+/// Whether two solutions have the same value for every variable that both bind.
+fn agree(a: &Row, b: &Row) -> bool {
+    let mut both = a.iter().zip(b.iter());
+    both.all(|(x, y)| x == y || !x.is_bound() || !y.is_bound())
+}
+
+/// The union of two solutions that agree.
+fn merge(a: &Row, b: &Row) -> Row {
     let mut out = a.renewed();
     for (x, y) in out.iter_mut().zip(b.iter()) {
         if !x.is_bound() {
             *x = *y;
-        } else if y.is_bound() && x != y {
-            return None;
         }
     }
-    Some(out)
+    out
 }
 
-/// The solutions on the right side of a join. The first left solution reads them as they come; from
-/// then on they are kept with an index.
+/// The solutions on the right side of a join or a `MINUS`. The first left solution of a join reads them
+/// as they come. From then on they are in groups by the variables that they bind. With a left solution all
+/// rows of a group share the same variables, and an index by these finds the ones that agree with it.
 struct Kept<'q> {
     /// Where the solutions come from, until all are read.
     source: Option<Cursor<'q>>,
     rows: Vec<Row>,
-    /// The variables that the index is about: all of `rows` bind them, and so has every left
-    /// solution that has looked something up.
-    keys: Option<Vec<Slot>>,
-    /// The first row with these values, and the one after every row with the same values.
+    /// How many of them the first left solution has met.
+    met: usize,
+    groups: Vec<Group>,
+    /// Whether a left solution has nothing to do with rows that share no variable with it (`MINUS`).
+    must_share: bool,
+    /// Where left solutions find their rows, for the last few sets of variables that they bind, and which
+    /// of these the current one has.
+    choices: Vec<Choice>,
+    choice: usize,
+    /// The rows that the current left solution meets next, one of each index that has some: its position,
+    /// the place of the index in the choice and its rank in the group.
+    open: BinaryHeap<Reverse<(usize, usize, usize)>>,
+    /// The values to look up.
+    key: Vec<Tid>,
+}
+
+/// The groups that matter to a left solution that binds these variables, each with the index to use.
+struct Choice {
+    binds: Vec<bool>,
+    indexes: Vec<(usize, usize)>,
+}
+
+/// The rows that bind the same variables.
+struct Group {
+    binds: Vec<bool>,
+    /// Their positions, in order.
+    rows: Vec<usize>,
+    indexes: Vec<ByValues>,
+}
+
+/// The rows of a group by their values for some of its variables.
+struct ByValues {
+    slots: Vec<Slot>,
+    /// The first row with these values, and the one after every row with the same values, as ranks in the
+    /// group.
     first: HashMap<Vec<Tid>, usize>,
     after: Vec<usize>,
-    /// The row that comes next for the current left solution.
-    at: usize,
 }
 
 /// No row.
 const NONE: usize = usize::MAX;
 
+/// The most indexes of a group. Each one takes about as much memory as its rows.
+const MAX_INDEXES: usize = 8;
+
+const MAX_CHOICES: usize = 16;
+
+/// Whether these are the variables that a solution binds.
+fn binds_exactly(row: &Row, binds: &[bool]) -> bool {
+    let mut both = row.iter().zip(binds);
+    both.all(|(t, &bound)| t.is_bound() == bound)
+}
+
+impl Group {
+    /// The position of an index that finds the rows of the group with some values for `shared`, perhaps
+    /// among others that have only a part of these values.
+    fn index(&mut self, mut shared: Vec<Slot>, rows: &[Row]) -> usize {
+        if let Some(i) = self.indexes.iter().position(|x| x.slots == shared) {
+            return i;
+        }
+        if self.indexes.len() >= MAX_INDEXES {
+            let usable = |x: &ByValues| x.slots.iter().all(|s| shared.contains(s));
+            let known = (0..self.indexes.len()).filter(|&i| usable(&self.indexes[i]));
+            if let Some(i) = known.max_by_key(|&i| self.indexes[i].slots.len()) {
+                return i;
+            }
+            shared.clear();
+        }
+        let mut first: HashMap<Vec<Tid>, usize> = HashMap::new();
+        let mut after = vec![NONE; self.rows.len()];
+        for (rank, &row) in self.rows.iter().enumerate().rev() {
+            let key = shared.iter().map(|&s| rows[row][s]).collect();
+            after[rank] = first.insert(key, rank).unwrap_or(NONE);
+        }
+        self.indexes.push(ByValues {
+            slots: shared,
+            first,
+            after,
+        });
+        self.indexes.len() - 1
+    }
+}
+
 impl<'q> Kept<'q> {
-    fn new(op: &'q Op) -> Kept<'q> {
+    fn new(op: &'q Op, must_share: bool) -> Kept<'q> {
         Kept {
             source: Some(Cursor::new(op)),
             rows: Vec::new(),
-            keys: None,
-            first: HashMap::new(),
-            after: Vec::new(),
-            at: 0,
+            met: 0,
+            groups: Vec::new(),
+            must_share,
+            choices: Vec::new(),
+            choice: 0,
+            open: BinaryHeap::new(),
+            key: Vec::new(),
         }
     }
 
@@ -657,55 +740,102 @@ impl<'q> Kept<'q> {
         if self.source.is_some() {
             return;
         }
-        let missing = |keys: &Vec<Slot>| keys.iter().any(|&s| !left[s].is_bound());
-        if self.keys.as_ref().is_none_or(missing) {
-            // A key loses its variables one by one, so this happens once for each at most.
-            let mut keys = self.keys.take().unwrap_or_else(|| {
-                let certain = |s: &Slot| self.rows.iter().all(|r| r[*s].is_bound());
-                (0..left.len()).filter(certain).collect()
-            });
-            keys.retain(|&s| left[s].is_bound());
-            self.first.clear();
-            self.after = vec![NONE; self.rows.len()];
-            for (i, row) in self.rows.iter().enumerate().rev() {
-                let key = keys.iter().map(|&s| row[s]).collect();
-                self.after[i] = self.first.insert(key, i).unwrap_or(NONE);
-            }
-            self.keys = Some(keys);
+        let fits = |choice: &Choice| binds_exactly(left, &choice.binds);
+        if !self.choices.get(self.choice).is_some_and(fits) {
+            self.choice = match self.choices.iter().position(fits) {
+                Some(known) => known,
+                None => self.choose(left),
+            };
         }
-        let keys = self.keys.iter().flatten();
-        let key: Vec<Tid> = keys.map(|&s| left[s]).collect();
-        self.at = self.first.get(&key).copied().unwrap_or(NONE);
+        self.open.clear();
+        let indexes = &self.choices[self.choice].indexes;
+        for (place, &(group, index)) in indexes.iter().enumerate() {
+            let group = &self.groups[group];
+            let index = &group.indexes[index];
+            self.key.clear();
+            self.key.extend(index.slots.iter().map(|&s| left[s]));
+            if let Some(&rank) = index.first.get(&self.key[..]) {
+                self.open.push(Reverse((group.rows[rank], place, rank)));
+            }
+        }
+    }
+
+    /// Chooses the indexes for left solutions that bind the same variables as this one.
+    fn choose(&mut self, left: &Row) -> usize {
+        let binds: Vec<bool> = left.iter().map(|t| t.is_bound()).collect();
+        let mut indexes = Vec::new();
+        for (i, group) in self.groups.iter_mut().enumerate() {
+            let shared = (0..binds.len()).filter(|&s| binds[s] && group.binds[s]);
+            let shared: Vec<Slot> = shared.collect();
+            if !shared.is_empty() || !self.must_share {
+                indexes.push((i, group.index(shared, &self.rows)));
+            }
+        }
+        if self.choices.len() == MAX_CHOICES {
+            self.choices.clear();
+        }
+        self.choices.push(Choice { binds, indexes });
+        self.choices.len() - 1
     }
 
     /// The position of the next row that can agree with the current left solution, which is asked for
     /// `want` solutions.
     fn next(&mut self, want: usize, ev: &mut Eval<'_>) -> Result<Option<usize>> {
         let Some(source) = &mut self.source else {
-            return Ok(self.next_known());
+            return Ok(self.next_known(ev));
         };
-        if self.at == self.rows.len() {
+        if self.met == self.rows.len() {
             source.fill(want.min(BATCH), &mut self.rows, ev)?;
-            if self.at == self.rows.len() {
+            if self.met == self.rows.len() {
                 self.source = None;
+                self.group();
                 return Ok(None);
             }
         }
-        self.at += 1;
-        Ok(Some(self.at - 1))
+        self.met += 1;
+        ev.store.compared += 1;
+        Ok(Some(self.met - 1))
     }
 
-    fn next_known(&mut self) -> Option<usize> {
-        let i = self.at;
-        self.at = *self.after.get(i)?;
-        Some(i)
+    fn next_known(&mut self, ev: &mut Eval<'_>) -> Option<usize> {
+        let Reverse((row, place, rank)) = self.open.pop()?;
+        let (group, index) = self.choices[self.choice].indexes[place];
+        let group = &self.groups[group];
+        let after = group.indexes[index].after[rank];
+        if after != NONE {
+            self.open.push(Reverse((group.rows[after], place, after)));
+        }
+        ev.store.compared += 1;
+        Some(row)
     }
 
     fn read_all(&mut self, ev: &mut Eval<'_>) -> Result<()> {
         if let Some(mut source) = self.source.take() {
             self.rows = source.rest(ev)?;
+            self.group();
         }
         Ok(())
+    }
+
+    /// Puts the rows into groups.
+    fn group(&mut self) {
+        let mut known: HashMap<Vec<bool>, usize> = HashMap::new();
+        let mut last = 0;
+        for (i, row) in self.rows.iter().enumerate() {
+            let fits = |group: &Group| binds_exactly(row, &group.binds);
+            if !self.groups.get(last).is_some_and(fits) {
+                let binds: Vec<bool> = row.iter().map(|t| t.is_bound()).collect();
+                last = *known.entry(binds.clone()).or_insert(self.groups.len());
+                if last == self.groups.len() {
+                    self.groups.push(Group {
+                        binds,
+                        rows: Vec::new(),
+                        indexes: Vec::new(),
+                    });
+                }
+            }
+            self.groups[last].rows.push(i);
+        }
     }
 }
 
@@ -953,17 +1083,24 @@ mod tests {
         rdf::parse(&doc, Format::TriG, &ParseOptions::default(), "").unwrap()
     }
 
-    /// The size of the answer (1 for `true`), and how many quads were read for it.
-    fn work(s: &Snapshot, query: &str) -> (usize, u64) {
+    /// The answer, how many quads were read for it, and how many pairs of solutions were compared.
+    fn run(s: &Snapshot, query: &str) -> (QueryResult, u64, u64) {
         let q = parser::parse_query(&format!("PREFIX : <urn:> {query}"), None).unwrap();
         let mut store = Store::of_snapshot(s);
         let settings = settings(&None, &None, 0, None).unwrap();
-        let size = match run_query(&mut store, &q, &[], settings).unwrap() {
+        let result = run_query(&mut store, &q, &[], settings).unwrap();
+        (result, store.matched, store.compared)
+    }
+
+    /// The size of the answer (1 for `true`), and how many quads were read for it.
+    fn work(s: &Snapshot, query: &str) -> (usize, u64) {
+        let (result, matched, _) = run(s, query);
+        let size = match result {
             QueryResult::Solutions(s) => s.len(),
             QueryResult::Boolean(b) => usize::from(b),
             QueryResult::Graph(g) => g.len(),
         };
-        (size, store.matched)
+        (size, matched)
     }
 
     #[test]
@@ -1018,6 +1155,9 @@ mod tests {
             ("ASK { :n0 :next+ :n5 }", 1, 5),
             ("SELECT * { :n7 (:next|^:next)* ?x } LIMIT 4", 4, 4),
             ("SELECT * { :hub !:next ?x } LIMIT 4", 0, 0),
+            // Between two variables they read which nodes have a first step, here a class or a link.
+            ("ASK { ?x a+ ?y }", 1, N + 1),
+            ("ASK { ?x (a?/:next)+ ?y }", 1, 2 * N + 3),
             // One quad for every solution of the pattern, and one for each `EXISTS`.
             (
                 "SELECT * { ?a a :C FILTER EXISTS { ?a :next+ ?x } }",
@@ -1082,43 +1222,145 @@ mod tests {
         }
     }
 
+    /// `VALUES` for the variables `?v0`, `?v1`, ... with `<urn:i>` for a number and `UNDEF` for 0.
+    fn table(rows: &[Vec<usize>]) -> String {
+        let term = |&k: &usize| match k {
+            0 => "UNDEF".to_string(),
+            k => format!("<urn:{k}>"),
+        };
+        let row =
+            |r: &Vec<usize>| format!("({})", r.iter().map(term).collect::<Vec<_>>().join(" "));
+        let names: String = (0..rows[0].len()).map(|v| format!("?v{v} ")).collect();
+        let rows: String = rows.iter().map(row).collect();
+        format!("VALUES ({names}) {{ {rows} }}")
+    }
+
+    fn empty() -> Snapshot {
+        rdf::parse("", Format::Turtle, &ParseOptions::default(), "").unwrap()
+    }
+
     #[test]
-    fn a_join_finds_what_agrees_whatever_the_left_solutions_bind() {
-        // The variables that all left solutions bind become fewer from one to the next. Every pair
-        // of a left and a right row is compared by the definition.
-        let term = |i: usize| ["<urn:a>", "<urn:b>", "UNDEF"][i % 3];
-        let rows = |n: usize, step: usize| -> Vec<[usize; 3]> {
-            (0..n)
-                .map(|i| [i * step, i * step / 3, i * step / 9].map(|k| k % 3))
-                .collect()
+    fn joins_compare_only_solutions_that_can_agree() {
+        // Rows of three variables. Every second one of the right side has a partner on the left.
+        let n = 500;
+        let rows = |row: &dyn Fn(usize) -> [usize; 3], step: usize| -> Vec<Vec<usize>> {
+            (1..=n).map(|i| row(i * step).to_vec()).collect()
         };
-        let (left, right) = (rows(27, 1), rows(27, 5));
-        let table = |rows: &[[usize; 3]]| {
-            let row = |r: &[usize; 3]| format!("({})", r.map(term).join(" "));
-            let rows: String = rows.iter().map(row).collect();
-            format!("VALUES (?x ?y ?z) {{ {rows} }}")
-        };
-        let agree = |a: &[usize; 3], b: &[usize; 3]| {
-            a.iter().zip(b).all(|(a, b)| a == b || *a == 2 || *b == 2)
-        };
-        let shares =
-            |a: &[usize; 3], b: &[usize; 3]| a.iter().zip(b).any(|(a, b)| *a != 2 && *b != 2);
-        let s = rdf::parse("", Format::Turtle, &ParseOptions::default(), "").unwrap();
-        let pairs = left.iter().flat_map(|a| right.iter().map(move |b| (a, b)));
-        let joined = pairs.filter(|(a, b)| agree(a, b)).count();
-        let alone = |a: &&[usize; 3]| !right.iter().any(|b| agree(a, b));
-        let stays = |a: &&[usize; 3]| !right.iter().any(|b| agree(a, b) && shares(a, b));
-        for (keyword, size) in [
-            ("", joined),
-            ("OPTIONAL", joined + left.iter().filter(alone).count()),
-            ("MINUS", left.iter().filter(stays).count()),
+        let x = |i: usize| [i, 0, 0];
+        let y = |i: usize| [0, i, 0];
+        let xy = |i: usize| [i, i, 0];
+        let both = |a: Vec<Vec<usize>>, b: Vec<Vec<usize>>| [a, b].concat();
+        let (some, all, none) = (n / 2, n as u64, 0);
+        for (keyword, left, right, size, compared) in [
+            // Without a variable in common no pair matters to MINUS.
+            ("MINUS", rows(&x, 1), rows(&y, 1), n, none),
+            ("MINUS", rows(&x, 1), rows(&x, 2), n - some, all / 2),
+            ("MINUS", rows(&xy, 1), rows(&x, 2), n - some, all / 2),
+            // Some rows on the right have it, and others do not.
+            (
+                "MINUS",
+                rows(&x, 1),
+                both(rows(&y, 1), rows(&x, 2)),
+                n - some,
+                all / 2,
+            ),
+            // The same on the left.
+            (
+                "MINUS",
+                both(rows(&x, 1), rows(&y, 1)),
+                rows(&y, 2),
+                2 * n - some,
+                all / 2,
+            ),
+            (
+                "MINUS",
+                both(rows(&x, 1), rows(&y, 1)),
+                rows(&xy, 2),
+                2 * (n - some),
+                all,
+            ),
+            // The first left solution of a join meets all rows of the right side.
+            ("", rows(&xy, 1), rows(&x, 2), some, all + all / 2),
+            (
+                "OPTIONAL",
+                rows(&x, 1),
+                both(rows(&xy, 2), rows(&x, 1)),
+                n + some,
+                3 * all + all / 2 - 1,
+            ),
         ] {
             let query = format!(
                 "SELECT * {{ {} {keyword} {{ {} }} }}",
                 table(&left),
                 table(&right)
             );
-            assert_eq!(work(&s, &query), (size, 0), "{keyword}");
+            let (result, _, pairs) = run(&empty(), &query);
+            let found = result.solutions().unwrap().len();
+            assert_eq!(
+                (found, pairs),
+                (size, compared),
+                "{keyword} {:?} {:?}",
+                left[n - 1],
+                right[n - 1]
+            );
         }
+    }
+
+    #[test]
+    fn joins_follow_their_definitions_in_order() {
+        let mut state = 481u64;
+        let mut below = |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as usize
+        };
+        let mut removed = 0;
+        for round in 0..60 {
+            // With five variables a side can have 32 sets of bound ones, more than there are indexes.
+            let (width, values) = (1 + below(5), 1 + below(3));
+            let mut rows = |n: usize| -> Vec<Vec<usize>> {
+                let row = |_| (0..width).map(|_| below(values + 1)).collect();
+                (0..n).map(row).collect()
+            };
+            let (left, right) = (rows(1 + round), rows(80 - round));
+            let agree =
+                |a: &[usize], b: &[usize]| a.iter().zip(b).all(|(x, y)| x == y || x * y == 0);
+            let share = |a: &[usize], b: &[usize]| a.iter().zip(b).any(|(x, y)| x * y != 0);
+            let mut expected: [Vec<Vec<usize>>; 3] = Default::default();
+            for a in &left {
+                let partners = right.iter().filter(|b| agree(a, b));
+                let merged = partners.map(|b| a.iter().zip(b).map(|(x, y)| *x.max(y)).collect());
+                let merged: Vec<Vec<usize>> = merged.collect();
+                expected[0].extend(merged.clone());
+                expected[1].extend(if merged.is_empty() {
+                    vec![a.clone()]
+                } else {
+                    merged
+                });
+                if right.iter().any(|b| agree(a, b) && share(a, b)) {
+                    removed += 1;
+                } else {
+                    expected[2].push(a.clone());
+                }
+            }
+            for (keyword, expected) in ["", "OPTIONAL", "MINUS"].iter().zip(expected) {
+                let query = format!(
+                    "SELECT * {{ {} {keyword} {{ {} }} }}",
+                    table(&left),
+                    table(&right)
+                );
+                let (result, ..) = run(&empty(), &query);
+                let value = |t: &Option<rdf::Term>| match t {
+                    None => 0,
+                    Some(t) => t.to_node_id()["urn:".len()..].parse().unwrap(),
+                };
+                let solutions = result.solutions().unwrap().rows().iter();
+                let got: Vec<Vec<usize>> =
+                    solutions.map(|r| r.iter().map(value).collect()).collect();
+                assert_eq!(got, expected, "{query}");
+            }
+        }
+        assert!(removed > 200, "{removed}");
     }
 }

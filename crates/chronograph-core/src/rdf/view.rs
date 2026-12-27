@@ -3,6 +3,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, OnceLock};
 
+use super::check::check_edge;
 use super::mapping::{edge_key, require_rdf_graph, split_key};
 use super::term::Term;
 use crate::attrs::{Attrs, empty_attrs};
@@ -14,6 +15,9 @@ use crate::symbols::Handle;
 /// One quad of a snapshot that holds RDF: node IDs of the subject and the object, the
 /// predicate, the graph name's node ID (`None` for the default graph) and the annotation
 /// attributes of the triple. Cloning is cheap (shared strings).
+///
+/// A snapshot can hold parallel edges that are no triples, and a view gives them like the others;
+/// [`RdfQuad::check`] tells.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RdfQuad {
     subject: Arc<str>,
@@ -51,6 +55,13 @@ impl RdfQuad {
     /// The annotation attributes (empty if the triple has none).
     pub fn annotations(&self) -> &Arc<Attrs> {
         &self.attrs
+    }
+
+    /// `InvalidArgument` with the reason unless the parallel edge is a quad of RDF: its key is a
+    /// predicate IRI, alone or with a space and the name of a graph, its subject an IRI or a blank
+    /// node, and its object a term.
+    pub fn check(&self) -> Result<()> {
+        check_edge(&self.subject, &self.object, &self.key)
     }
 
     /// The subject, the predicate and the object as terms (the node IDs decoded).
