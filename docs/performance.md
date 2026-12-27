@@ -2390,7 +2390,7 @@ arcs, with the graph already on the device:
 | BFS levels | 198.7 | 30.1 | 6.6× |
 | shortest paths | 885.2 | 51.5 | 17.2× |
 | weak components | 147.0 | 56.3 | 2.6× |
-| PageRank, 30 iterations | 968.3 | 156.1 | 6.2× (`f32`, L1 difference at most 3.11e-7) |
+| PageRank, 30 iterations | 968.3 | 156.1 | 6.2× (`f32`, largest L1 difference 3.11e-7) |
 
 Copying the adjacency to the device each time ("one-shot") took 35.1 / 78.9 / 106.0 / 176.4 ms.
 On 20,000 nodes and 100,000 arcs the GPU gained little (0.98–2.3×): every round reads one word
@@ -3199,7 +3199,7 @@ costs.
   solved 206 times as fast as before.
 - **The basis of the floating-point simplex was always optimal.** No program needed an exact pivot,
   so the exact part was the solution of two systems by lifting and the check of the certificate.
-  HiGHS agreed with every optimum (relative difference at most 8.6e-16).
+  HiGHS agreed with every optimum (relative difference at most 8.4e-16).
 
 **Agreement with HiGHS.** 5,000 random programs of up to 120 variables and constraints: integers,
 tenths, coefficients of 0.001 to 4,000, and networks with coefficients of ±1, with variables and
@@ -3208,7 +3208,10 @@ status and the optimum of 4,927. Its optima differ from the exact ones by at mos
 max(1, |optimum|): relative to a large optimum, absolute for a small one. The largest difference is
 5.14e-8, for the optimum 0.509 of program 4137; none of the others is above 2.2e-8. For the other 73
 programs HiGHS gave none or another answer than the certificate, which the script then checks from the
-definitions, in Python's fractions. 1 program needed the exact simplex, with 9 pivots.
+definitions, in Python's fractions. 1 program needed the exact simplex, with 9 pivots. The two bounds, here
+and for the programs above, are those of a second run (2026-12-28, commit ae9f7de4, the same pivots), which
+subtracts the float of HiGHS from the exact optimum. The first run had rounded the optimum to a float before
+that and so missed 262 of the 730 differences; its bound for the programs above was 8.6e-16.
 
 **Multicommodity flows.** Square grids with capacities 5–30, random commodities whose demands are
 1–6, and unit costs 1–9 for `"min_cost"`. The larger grids were not measured before.

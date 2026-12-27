@@ -2893,7 +2893,11 @@ order.
        What a benchmark calls equal is equal as its own library sees it, Arrow tables with their schema (#583): the
        two ways to export edges were compared after a conversion to lists, which hid other types and another
        order. A bound in a report is rounded up and has its definition with it (#596): the largest difference from HiGHS
-       was called relative, although it is divided by max(1, |optimum|), and was above the published bound.
+       was called relative, although it is divided by max(1, |optimum|), and was above the published bound. It
+       is computed from the exact optimum as well, and rounded once, at the end (#640): an optimum that became
+       a float first took a small difference with it, so three programs, one of which differs, got the bound 0.
+       A number that was measured, and rounded to the nearest digit, is not called a bound: the largest L1
+       difference of the GPU kernels had an *at most* before it.
      - **The API reference is read from the sources and compared with the installed package**, names, kinds and
        defaults of all parameters. So the site needs no build of the extension, and a construct that the
        generator does not know cannot show a wrong call for long.

@@ -96,7 +96,7 @@ compressed adjacency (176.4 ms to build once for the large graph, shared with th
 | BFS levels | 198.7 | 30.1 | 35.1 | 6.6× | equal |
 | shortest paths | 885.2 | 51.5 | 78.9 | 17.2× | equal |
 | weak components | 147.0 | 56.3 | 106.0 | 2.6× | equal |
-| PageRank, 30 iterations | 968.3 | 156.1 | 176.4 | 6.2× | L1 difference at most 3.11e-7 |
+| PageRank, 30 iterations | 968.3 | 156.1 | 176.4 | 6.2× | largest L1 difference 3.11e-7 |
 
 20,000 nodes, 100,000 arcs:
 
@@ -105,7 +105,7 @@ compressed adjacency (176.4 ms to build once for the large graph, shared with th
 | BFS levels | 1.3 | 1.4 | 1.4 | 0.98× | equal |
 | shortest paths | 3.6 | 2.3 | 2.6 | 1.6× | equal |
 | weak components | 1.0 | 0.8 | 1.3 | 1.2× | equal |
-| PageRank, 30 iterations | 6.5 | 2.8 | 3.9 | 2.3× | L1 difference at most 2.64e-7 |
+| PageRank, 30 iterations | 6.5 | 2.8 | 3.9 | 2.3× | largest L1 difference 2.64e-7 |
 
 Every round ends with a one-word read-back (to test convergence), which costs about a
 millisecond on this machine: small graphs gain little, large ones more. The CPU numbers include
