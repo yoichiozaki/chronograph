@@ -2,5 +2,5 @@
 # Versions were chosen to be older than the local 7-day package cooldown.
 maturin==1.16.0
 ruff==0.17.7
-mypy==2.4.1
+mypy==2.5.0
 markdown==3.11.4
