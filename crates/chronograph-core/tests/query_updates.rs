@@ -827,6 +827,148 @@ fn merge_creates_only_what_it_finds_again() {
     }
 }
 
+/// What a pattern of MERGE asks for must not change when the pattern is created, or the next row and
+/// the next statement create it again. Of all that an expression can read, only the connections of
+/// the nodes do: MERGE refuses to ask for them, whatever the graph and the rows are.
+#[test]
+fn merge_asks_for_nothing_that_it_changes() {
+    // What reads the node or relationship `x`, and what the error names if it is refused.
+    let of_node = [
+        ("x.k", ""),
+        ("x['k']", ""),
+        ("properties(x).k", ""),
+        ("coalesce(x.none, 0)", ""),
+        ("size(keys(x))", ""),
+        ("labels(x)", ""),
+        ("x:A", ""),
+        ("id(x)", ""),
+        ("exists(x.k)", ""),
+        ("[y IN [x] WHERE y.k = 1 | y.k]", ""),
+        ("degree(x)", "degree"),
+        ("in_degree(x)", "in_degree"),
+        ("inDegree(x)", "indegree"),
+        ("out_degree(x)", "out_degree"),
+        ("outDegree(x)", "outdegree"),
+        ("[y IN [x] | 1 + degree(y)]", "degree"),
+        ("CASE WHEN x.k = 1 THEN 1 ELSE degree(x) END", "degree"),
+        ("EXISTS { MATCH (x)-->() }", "EXISTS"),
+        ("EXISTS { (x)--() }", "EXISTS"),
+        ("NOT EXISTS { MATCH (y:N) RETURN y }", "EXISTS"),
+        ("exists((x)-->())", "EXISTS"),
+        ("size([y IN [x] WHERE (y)--()])", "EXISTS"),
+    ];
+    let of_relationship = [
+        ("x.k", ""),
+        ("properties(x).k", ""),
+        ("size(keys(x))", ""),
+        ("type(x)", ""),
+        ("weight(x)", ""),
+        ("id(x)", ""),
+        ("[startNode(x).k, endNode(x).k]", ""),
+        ("degree(startNode(x))", "degree"),
+    ];
+    // Where `x` comes from, the pattern around the value `?`, and what creating it once counts.
+    let with_node = [
+        ("MATCH (x:H) ", "(:N {v: ?})", (1, 0)),
+        ("MATCH (x:H) ", "(x)-[:T {v: ?}]->(:N)", (1, 1)),
+        ("MATCH (x:H) ", "(x)<-[:T]-(:N {v: ?})", (1, 1)),
+        ("MATCH (x:H) ", "(:M {v: ?})-[:T {v: ?}]->(:N)", (2, 1)),
+        ("", "(x:A {k: 1})-[:T {v: ?}]->(:N)", (2, 1)),
+        ("", "(x:A {k: 1})-[:T]->(:N {v: ?})", (2, 1)),
+        (
+            "",
+            "(:M)-[:T]->(x:A {k: 1})<-[:U {v: ?}]-(:N {v: ?})",
+            (3, 2),
+        ),
+    ];
+    let with_relationship = [
+        ("MATCH (:H)-[x:E]->(:P) ", "(:N {v: ?})", (1, 0)),
+        (
+            "MATCH (h:H)-[x:E]->(:P) ",
+            "(h)-[:T {v: ?}]->(:N {v: ?})",
+            (1, 1),
+        ),
+        (
+            "",
+            "(:M {k: 1})-[x:R {k: 1, weight: 3}]->(:A {k: 2})-[:T {v: ?}]->(:N)",
+            (3, 2),
+        ),
+    ];
+    let unchanged = |base: &Snapshot, g: &mut Graph, text: &str| {
+        let changes = diff(base, &g.commit("")).unwrap();
+        assert_eq!(changes.added_nodes, ["pending".into()], "{text}");
+        assert_eq!(changes.len(), 1, "{text}: {changes:?}");
+    };
+    let check = |base: &Snapshot, value: (&str, &str), place: (&str, &str, (u64, u64))| {
+        let ((value, refused), (before, pattern, created)) = (value, place);
+        let pattern = pattern.replace('?', value);
+        let merge = format!("{before}MERGE {pattern}");
+        if refused.is_empty() {
+            // Two equal rows, the clause a second time, and then the statement a second time.
+            let text = format!("UNWIND [1, 2] AS row {merge} WITH count(*) AS rows {merge}");
+            let mut g = base.branch();
+            let c = x(&mut g, &text).counters;
+            assert_eq!((c.nodes_created, c.edges_created), created, "{text}");
+            let again = x(&mut g, &text).counters;
+            assert_eq!(again, UpdateCounters::default(), "{text}");
+            return;
+        }
+        for text in [
+            merge.clone(),
+            format!("UNWIND [1, 2] AS row {merge}"),
+            format!("UNWIND [] AS row {merge}"),
+            format!("CREATE (:Z) WITH 1 AS one {merge}"),
+            format!("{before}FOREACH (row IN [1, 2] | MERGE {pattern})"),
+        ] {
+            let mut g = base.branch();
+            g.add_node("pending").unwrap();
+            let result = execute(&mut g, &text, &BTreeMap::new());
+            let what = format!("the property `v` of the pattern uses `{refused}`");
+            assert!(
+                matches!(&result, Err(Error::InvalidArgument(m)) if m.contains(&what)),
+                "{text}: {result:?}"
+            );
+            unchanged(base, &mut g, &text);
+        }
+    };
+    for mut g in [Graph::directed(), Graph::undirected()] {
+        let two = "CREATE (:H {k: 1})-[:E {k: 1, weight: 2}]->(:P {k: 2})";
+        x(&mut g, two);
+        let base = g.commit("base");
+        for value in of_node {
+            for place in with_node {
+                check(&base, value, place);
+            }
+        }
+        for value in of_relationship {
+            for place in with_relationship {
+                check(&base, value, place);
+            }
+        }
+        // What the error proposes: a value from before the clause, or one that is set afterwards.
+        let before = "MATCH (h:H) WITH h, degree(h) AS d MERGE (:S {of: id(h), d: d})";
+        let after = "MERGE (a:A)-[r:R]->(:B) ON CREATE SET r.d = degree(a)";
+        for (text, created) in [(before, (1, 0)), (after, (2, 1))] {
+            let c = x(&mut g, text).counters;
+            assert_eq!((c.nodes_created, c.edges_created), created, "{text}");
+            let again = x(&mut g, text).counters;
+            assert_eq!(again, UpdateCounters::default(), "{text}");
+        }
+        let read = "MATCH (s:S), (:A)-[r:R]->(:B) RETURN s.d, r.d";
+        assert_eq!(rows(&q(&g.commit(""), read)), [[i(1), i(1)]]);
+        // A statement may itself change what the pattern asked for.
+        let text = "UNWIND [1, 2] AS row MERGE (n:N {k: 1}) ON CREATE SET n.k = 2";
+        assert_eq!(x(&mut g, text).counters.nodes_created, 2);
+        // The nodes are created first: none can have a value from a relationship of the pattern.
+        let text = "MERGE (:M)-[x:R {k: 1}]->(:N {v: x.k})";
+        let mut g = base.branch();
+        g.add_node("pending").unwrap();
+        let e = execute(&mut g, text, &BTreeMap::new()).unwrap_err();
+        assert!(e.to_string().contains("`x` is used before"), "{e}");
+        unchanged(&base, &mut g, text);
+    }
+}
+
 /// `x = map` also sets the properties that the map leaves out, to null: whether that conflicts
 /// with another item, or another row, does not depend on what the element has.
 #[test]

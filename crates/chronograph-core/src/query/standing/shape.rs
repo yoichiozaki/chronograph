@@ -5,7 +5,7 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use super::super::analysis::{children, is_aggregate};
+use super::super::analysis::{DEGREES, children, is_aggregate};
 use super::super::exec::{Layout, MatchOp, Op, Plan, Program, ProjectOp, UnwindOp};
 use super::super::matcher::{Condition, Step};
 use super::super::seek::Access;
@@ -173,9 +173,7 @@ impl Reads {
                     self.edge_keys = Keys::All;
                 }
                 "weight" => self.weights = true,
-                "degree" | "out_degree" | "outdegree" | "in_degree" | "indegree" => {
-                    self.degrees = true;
-                }
+                name if DEGREES.contains(&name) => self.degrees = true,
                 _ => {}
             },
             _ => {}

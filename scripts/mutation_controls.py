@@ -529,6 +529,14 @@ MUTATIONS = [
         target="query_updates",
     ),
     Mutation(
+        "MERGE asks for the degree of a node, which its own creation changes",
+        QUERY_UPDATE,
+        "    refuse_connections(pattern)?;",
+        "    let _ = refuse_connections;",
+        "merge_asks_for_nothing_that_it_changes",
+        target="query_updates",
+    ),
+    Mutation(
         "DELETE refuses a part of a list for what the rest of the list holds",
         QUERY_UPDATE,
         "            Part | Whole => Whole,",
