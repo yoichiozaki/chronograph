@@ -2950,9 +2950,10 @@ order.
      - **A table that grows with the square of the input is asked for before the work starts (#680).** Rust
        ends the process when an allocation fails, and a layout of 150,000 nodes needs 180 GB. Functions
        with a dense matrix, and scores for all pairs without an edge, now ask for all that they keep at a
-       time and raise `LimitExceededError`. Results that grow with the work, such as all distances in a graph
-       of unknown parts, cannot tell beforehand. Rejected: a largest number of nodes (it depends on the
-       machine); allocations that can fail everywhere (the Python objects of a result cannot).
+       time and raise `LimitExceededError`. Distances of all pairs ask for the least that the result holds,
+       an entry for every two nodes that reach each other. What a `cutoff` or a search will find cannot be
+       told beforehand. Rejected: a largest number of nodes (it depends on the machine); allocations that
+       can fail everywhere (those of Python's objects cannot).
 111. **A ref is read, asked for its name, and read again (issues #537, #541, #542).** Decision 85 made ref
      names exact. But a reader asked how a file is spelled after it had read it, and took "no other
      spelling found" for proof that the file system tells case apart. When somebody deleted the file

@@ -55,6 +55,7 @@ def long_calls() -> dict[str, Call]:
     dense = generators.gnp_random_graph(300, 0.5, seed=1)
     clique = generators.complete_graph(150)
     sparse = random_graph(20_000, 80_000)
+    medium = random_graph(8_000, 32_000)  # its distances fit into any memory
     small = random_graph(3_000, 12_000)
     arcs = random_graph(20_000, 80_000, directed=True)
     chain = generators.path_graph(5_000, directed=True)
@@ -78,7 +79,7 @@ def long_calls() -> dict[str, Call]:
     return {
         "centrality": lambda: alg.betweenness_centrality(path),
         "all pairs": lambda: alg.global_efficiency(sparse),
-        "shortest paths to rows of Python objects": lambda: alg.all_pairs_shortest_path_length(sparse),
+        "shortest paths to rows of Python objects": lambda: alg.all_pairs_shortest_path_length(medium),
         "cliques": lambda: alg.find_cliques(dense),
         "colors": lambda: alg.chromatic_number(dense),
         "cycles": lambda: alg.simple_cycles(clique),

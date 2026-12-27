@@ -8,7 +8,8 @@ use std::sync::Arc;
 
 use super::frozen::{Frozen, NONE, Rows};
 use super::{
-    Edge, Nodes, require_directed, require_nodes, require_undirected, to_edge, to_groups, to_ids,
+    Edge, Nodes, check_memory, require_directed, require_nodes, require_undirected, to_edge,
+    to_groups, to_ids,
 };
 use crate::cancel::{self, Ticker};
 use crate::error::Result;
@@ -49,6 +50,16 @@ pub(crate) fn weak_components(g: &Rows) -> Vec<Vec<usize>> {
         out.push(members);
     }
     out
+}
+
+/// `LimitExceeded` unless there is memory for a `T` for every two nodes that reach each other, which
+/// is the least that a result for all pairs holds.
+pub(super) fn check_pairs<T>(g: &Frozen) -> Result<()> {
+    let pairs: u128 = tarjan(g).iter().map(|c| (c.len() as u128).pow(2)).sum();
+    check_memory(
+        pairs * size_of::<(Arc<str>, T)>() as u128,
+        format_args!("a result for {pairs} pairs of nodes"),
+    )
 }
 
 /// Strongly connected components (connected components if undirected) by an iterative Tarjan

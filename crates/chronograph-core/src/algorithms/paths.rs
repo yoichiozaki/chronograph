@@ -9,6 +9,7 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, BinaryHeap, HashSet, VecDeque};
 
+use super::components::check_pairs;
 use super::frozen::{Frozen, NONE};
 use super::search::{INF, search, step};
 use super::{NodeMap, Nodes, Path, square, to_ids, to_map};
@@ -372,6 +373,9 @@ pub fn all_pairs_shortest_path_length(
     cutoff: Option<u128>,
 ) -> Result<NodeMap<NodeMap<u128>>> {
     let g = snapshot.frozen();
+    if cutoff.is_none() {
+        check_pairs::<u128>(&g)?;
+    }
     Ok(to_map(
         &g,
         (0..g.n()).map(|s| {
@@ -395,6 +399,9 @@ pub fn all_pairs_shortest_path(
     cutoff: Option<u128>,
 ) -> Result<NodeMap<NodeMap<Path>>> {
     let g = snapshot.frozen();
+    if cutoff.is_none() {
+        check_pairs::<Path>(&g)?;
+    }
     Ok(to_map(
         &g,
         (0..g.n()).map(|s| {

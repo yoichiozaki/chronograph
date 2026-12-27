@@ -74,7 +74,8 @@ assert width >= alg.clique_number(club) - 1
   for it: the [spectral measures](#spectral-measures), communicability and what is made of it,
   resistances and Kemeny's constant, `floyd_warshall`, `simrank_similarity`, tours,
   `number_of_spanning_trees`, `minimum_cycle_basis`, `maximum_independent_set`, and the spring,
-  Kamada–Kawai and spectral layouts. So do `non_edges` and link prediction scores for all pairs.
+  Kamada–Kawai and spectral layouts. So do `non_edges`, link prediction scores for all pairs, and
+  distances and paths between all pairs without a `cutoff`.
 - **Versions.** Every function computes on one snapshot. To follow versions, use the incremental
   indexes: `sssp`, `connectivity`, `strong_components`, `triangles`, `core_numbers`, `max_flow`,
   `spanning_forest` (the forest of `minimum_spanning_forest`), `dominators` and, for any node-local

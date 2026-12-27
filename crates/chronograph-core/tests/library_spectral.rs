@@ -10,9 +10,10 @@ use std::sync::Arc;
 use chronograph_core::algorithms::generators::path_graph;
 use chronograph_core::algorithms::{
     NodeMap, TspMethod, adamic_adar_index, adjacency_spectrum, algebraic_connectivity,
-    christofides, common_neighbor_centrality, communicability,
+    all_pairs_bellman_ford_path_length, all_pairs_dijkstra_path_length, all_pairs_shortest_path,
+    all_pairs_shortest_path_length, christofides, common_neighbor_centrality, communicability,
     communicability_betweenness_centrality, effective_graph_resistance, estrada_index,
-    fiedler_vector, floyd_warshall, greedy_tsp, harmonic_function, kamada_kawai_layout,
+    fiedler_vector, floyd_warshall, greedy_tsp, harmonic_function, johnson, kamada_kawai_layout,
     kemeny_constant, laplacian_spectrum, local_and_global_consistency, maximum_independent_set,
     non_edges, number_of_spanning_trees, resistance_distance, simrank_similarity, spectral_layout,
     spectral_ordering, spring_layout, subgraph_centrality, traveling_salesman_problem,
@@ -897,8 +898,8 @@ fn subgraph_centrality_is_the_diagonal_of_the_exponential() {
     }
 }
 
-/// A dense matrix for 300,000 nodes takes 720 GB, and scores for all of their pairs more. An allocation
-/// that fails ends the process, so these functions ask before they start.
+/// A dense matrix for 300,000 nodes takes 720 GB, and results for all of their pairs more. An
+/// allocation that fails ends the process, so these functions ask before they start.
 #[test]
 #[cfg_attr(
     target_os = "macos",
@@ -907,7 +908,7 @@ fn subgraph_centrality_is_the_diagonal_of_the_exponential() {
 fn matrices_beyond_memory_are_size_errors() {
     type Call = fn(&Snapshot) -> Result<(), Error>;
     const AT: (f64, f64) = (0.0, 0.0);
-    let calls: [(&str, Call); 22] = [
+    let calls: [(&str, Call); 27] = [
         ("distances", |s| floyd_warshall(s, true).map(drop)),
         ("adjacency", |s| adjacency_spectrum(s, false).map(drop)),
         ("Laplacian", |s| {
@@ -947,6 +948,19 @@ fn matrices_beyond_memory_are_size_errors() {
             traveling_salesman_problem(s, None, true, TspMethod::Greedy, true, 0).map(drop)
         }),
         ("independent set", |s| maximum_independent_set(s).map(drop)),
+        ("all distances", |s| {
+            all_pairs_shortest_path_length(s, true, None).map(drop)
+        }),
+        ("all paths", |s| {
+            all_pairs_shortest_path(s, true, None).map(drop)
+        }),
+        ("all costs", |s| {
+            all_pairs_dijkstra_path_length(s, "cost", None).map(drop)
+        }),
+        ("all costs of any sign", |s| {
+            all_pairs_bellman_ford_path_length(s, "cost").map(drop)
+        }),
+        ("Johnson", |s| johnson(s, "cost").map(drop)),
         ("pairs", |s| non_edges(s).map(drop)),
         ("scores", |s| adamic_adar_index(s, None).map(drop)),
         ("central scores", |s| {

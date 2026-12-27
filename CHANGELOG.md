@@ -535,7 +535,7 @@ Versioned knowledge graphs, live queries and exact optimization
   more. `balanced_tree`, `binomial_tree` and `hypercube_graph` raise the same error for more, not
   `InvalidValueError`, and the last two are no longer limited to `2**20` nodes (#534).
   Functions with a dense matrix (layouts, spectra, communicability, resistances, tours and others),
-  `non_edges` and link prediction scores for all pairs raise it, too, if there is no memory for that.
+  `non_edges`, and scores and distances of all pairs raise it, too, if there is no memory for that.
   They ended the process, for example `spring_layout` of 150,000 nodes (#680). `non_edges` returns a
   `Result` in Rust.
 - **Layouts** return finite coordinates up to the largest finite `scale` and raise `InvalidValueError`
