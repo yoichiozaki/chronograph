@@ -99,10 +99,7 @@ pub(crate) fn query(s: &Snapshot, a: &Args, error: ErrorOf<'_>) -> Result<Output
                 _ => result.to_xml()?,
             }),
         )])),
-        _ => Output::Value(
-            json::parse(&result.to_json()?)
-                .map_err(|e| ApiError::request(format!("results JSON: {e}")))?,
-        ),
+        _ => Output::Value(Json::Written(result.to_json()?)),
     })
 }
 
@@ -252,6 +249,37 @@ mod tests {
         );
         assert!(now.to_text().contains(r#""value":"2026""#), "{now:?}");
         assert_eq!(s.live_handles(), (2, 0));
+    }
+
+    #[test]
+    fn results_may_nest_deeper_than_requests() {
+        let mut s = Session::new();
+        // Each level is two objects in the results format, and RDF has up to 64.
+        for depth in [1, 61, 62, 64] {
+            let (open, close) = ("<<( <urn:x> <urn:y> ".repeat(depth), " )>>".repeat(depth));
+            let data = format!("<urn:a> <urn:p> {open}<urn:z>{close} .");
+            let request = format!(r#"{{"op":"rdf_parse","data":"{data}","format":"nt"}}"#);
+            let h = int(ok(&mut s, &request).at("snapshot"));
+            let request = format!(
+                r#"{{"op":"sparql_query","snapshot":{h},"query":"SELECT ?o {{ ?s ?p ?o }}"}}"#
+            );
+            let uri = |i: &str| format!(r#"{{"type":"uri","value":"urn:{i}"}}"#);
+            let term = (0..depth).fold(uri("z"), |object, _| {
+                let (subject, predicate) = (uri("x"), uri("y"));
+                format!(
+                    r#"{{"type":"triple","value":{{"subject":{subject},"predicate":{predicate},"object":{object}}}}}"#
+                )
+            });
+            assert_eq!(
+                s.handle(&request),
+                format!(
+                    r#"{{"ok":{{"head":{{"vars":["o"]}},"results":{{"bindings":[{{"o":{term}}}]}}}}}}"#
+                )
+            );
+        }
+        // A request may not.
+        let deep = format!("{}1{}", "[".repeat(129), "]".repeat(129));
+        assert!(text(err(&mut s, &deep).at("message")).contains("nesting deeper than 128 levels"));
     }
 
     #[test]

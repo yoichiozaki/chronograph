@@ -464,6 +464,7 @@ pub(crate) fn read_value(j: &Json, what: &str) -> Result<Value, ApiError> {
             }
             None => Value::Map(Arc::new(read_map(entries, what)?)),
         },
+        Json::Written(_) => unreachable!("only a response has one"),
     })
 }
 

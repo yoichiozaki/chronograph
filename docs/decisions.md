@@ -1976,7 +1976,7 @@ Short record of reversible decisions and their tradeoffs. Newest last.
       blocks of a fixed size (they read more than the answer needs, and an `EXISTS` runs once for each
       solution); keeping the best `n` for `ORDER BY ... LIMIT n` (everything is read all the same).
 103. **SPARQL: data that is not RDF, results and limits (0.5, #468, #476, #478, #479, #481, #482,
-    #533).** A second review found places where the engine did not keep its own rules.
+    #484, #533).** A second review found places where the engine did not keep its own rules.
     - **Whoever reads triples minds what fits, and nothing else (#476, #478).** A workspace can hold edges
       that are no triples. `SELECT ?s` failed at one, while `ASK`, `COUNT(*)` and `SELECT ?o` took it for a
       triple. Attributes that are no annotation made patterns fail that had nothing to do with them, also
@@ -2025,3 +2025,8 @@ Short record of reversible decisions and their tradeoffs. Newest last.
       priority that finds a match there is the right one, so nothing behind it is read, and all of this is
       at most three times the text. Rejected: an error (the pattern is harmless, and whether it fails would
       depend on the text), and always reading twice (few texts need it).
+    - **An answer may nest deeper than a request (#484).** The WebAssembly session read the results
+      document of the library again with its own parser, whose limit of 128 levels is meant for requests.
+      One level of a triple term is two of JSON, so legal data with 62 to 64 levels made the answer an
+      error. The document goes into the response as the library writes it. Rejected: a higher limit there,
+      because the text would still be taken apart and put together again for nothing.

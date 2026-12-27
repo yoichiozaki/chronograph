@@ -628,7 +628,10 @@ check("SPARQL matches inside triple terms and annotations", () => {
   assert.deepEqual(rows(nested(64)), []);
   assert.throws(() => rows(nested(65)), (e) => e.name === "QuerySyntaxError" && e.message.includes("64 levels"));
   cg.release([snapshot, checked.snapshot]);
-});
+  // A result can nest deeper than a request may: every level is two objects.
+  for (const depth of [61, 62, 64]) {
+    const deep = `<urn:a> <urn:p> ${"<<( <urn:x> <urn:y> ".repeat(depth)}"z"${" )>>".repeat(depth)} .`;
+    const { snapshot: s } = cg.call("rdf_parse", { format: "nt", data: deep });
 
 check("SHACL indexes follow RDF versions", () => {
   const shapes = '@prefix sh: <http://www.w3.org/ns/shacl#> . @prefix ex: <http://ex/> . ' +
