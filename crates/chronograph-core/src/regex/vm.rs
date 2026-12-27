@@ -9,9 +9,9 @@ use std::sync::Arc;
 use super::class::CharSet;
 use crate::cancel::Ticker;
 
-/// Most positions that the threads of a matcher may hold: two for every group it captures and
-/// every instruction that reads a character.
-pub(super) const MAX_POSITIONS: usize = 1 << 20;
+/// Most positions that a matcher holds, which are 16 MiB: those of its threads, and those of matches that
+/// a better one may still void.
+pub(super) const MAX_POSITIONS: usize = 1 << 21;
 
 /// The position of a group that did not take part in a match.
 const NONE: usize = usize::MAX;
@@ -144,14 +144,16 @@ pub(super) struct Matcher<'p> {
     stack: Vec<Frame>,
     /// The positions captured by the thread that is followed.
     captures: Vec<usize>,
+    ticker: Ticker,
 }
 
 impl<'p> Matcher<'p> {
     /// A matcher that captures `groups` (0 is the whole match), or `None` if that could take more
-    /// than [`MAX_POSITIONS`].
+    /// than [`MAX_POSITIONS`]: two for every group and every instruction that reads a character, for
+    /// the threads at one position and for those at the next.
     pub(super) fn new(program: &'p Program, groups: &[usize]) -> Option<Matcher<'p>> {
         let width = 2 * groups.len();
-        if program.readers.saturating_mul(width) > MAX_POSITIONS {
+        if program.readers.saturating_mul(2 * width) > MAX_POSITIONS {
             return None;
         }
         let mut places = Vec::new();
@@ -172,27 +174,57 @@ impl<'p> Matcher<'p> {
             step: 0,
             stack: Vec::new(),
             captures: vec![NONE; width],
+            ticker: Ticker::new(),
         })
     }
 
-    /// Finds the leftmost match at or after byte `from` of `text`, or with `all` every match, each
-    /// one after the end of the one before (only for an expression that does not match the empty
-    /// string). Calls `found` with the start and the end of every captured group, in the order
-    /// given to [`Matcher::new`] (`usize::MAX` for one that did not take part). Returns whether
-    /// there is a match.
-    ///
-    /// With `all`, the search for the next match starts as soon as one is found, although a
-    /// thread of a higher priority may still find a better match and void both. The new search
-    /// has a lower priority than those threads and leaves out what one of them does already at the
-    /// same position: if that leads to a match, the new search is void, and if not, it would have
-    /// found nothing there either. (It misses nothing that the matching thread left unvisited: an
-    /// instruction on the way to the end of a match is never on the way of a search that starts
-    /// there, or the expression would match the empty string.)
-    pub(super) fn run(
+    /// Finds the leftmost match at or after byte `from` of `text` and calls `found` with the start and
+    /// the end of every captured group, in the order given to [`Matcher::new`] (`usize::MAX` for one that
+    /// did not take part). Returns whether there is a match.
+    pub(super) fn first(
         &mut self,
         text: &str,
         from: usize,
-        all: bool,
+        mut found: impl FnMut(&[usize]),
+    ) -> bool {
+        let mut any = false;
+        self.run(text, from, None, |positions| {
+            any = true;
+            found(positions);
+        });
+        any
+    }
+
+    /// Finds every match at or after byte `from` of `text`, each one after the end of the one before, and
+    /// calls `found` as [`Matcher::first`] does. The expression must not match the empty string.
+    ///
+    /// The search for the next match starts as soon as one is found, although a thread of a higher
+    /// priority may still find a better match and void both. The new search has a lower priority than
+    /// those threads and leaves out what one of them does already at the same position: if that leads to
+    /// a match, the new search is void, and if not, it would have found nothing there either. (It misses
+    /// nothing that the matching thread left unvisited: an instruction on the way to the end of a match is
+    /// never on the way of a search that starts there, or the expression would match the empty string.)
+    ///
+    /// The matches that can still be void wait with their positions. If these and those of the threads
+    /// are more than `limit`, the run gives up and returns `false`. `found` has had the matches before.
+    pub(super) fn all(
+        &mut self,
+        text: &str,
+        from: usize,
+        limit: usize,
+        found: impl FnMut(&[usize]),
+    ) -> bool {
+        let threads = self.program.readers * 2 * self.width;
+        self.run(text, from, Some(limit.saturating_sub(threads)), found)
+    }
+
+    /// Finds one match, or all with `room` for the positions of those that can still be void. `false` if
+    /// there is not enough.
+    fn run(
+        &mut self,
+        text: &str,
+        from: usize,
+        room: Option<usize>,
         mut found: impl FnMut(&[usize]),
     ) -> bool {
         let width = self.width;
@@ -208,53 +240,97 @@ impl<'p> Matcher<'p> {
         };
         let mut at = from;
         let mut rest = text[from..].chars();
-        let ticker = Ticker::new();
+        #[cfg(test)]
+        let held = count::Held::new();
         self.begin_step();
         loop {
-            ticker.tick();
-            if all || open == 0 {
+            if room.is_some() || open == 0 {
                 self.captures.fill(NONE);
                 if self.follow(0, certain + open, at, text) {
                     captured.extend(&self.captures);
                     open += 1;
                 }
             }
-            std::mem::swap(&mut self.now, &mut self.next);
+            #[cfg(test)]
+            held.set(self.held() + captured.len());
             // Nothing can void a match that no thread is before.
-            let ahead = self.now.rank.first().map_or(open, |rank| rank - certain);
+            let ahead = self.next.rank.first().map_or(open, |rank| rank - certain);
             for _ in 0..ahead {
                 report(&mut captured);
-                if !all {
+                if room.is_none() {
                     return true;
                 }
             }
             certain += ahead;
             open -= ahead;
+            if room.is_some_and(|room| captured.len() > room) {
+                return false;
+            }
             let Some(c) = rest.next() else { break };
             at += c.len_utf8();
-            self.begin_step();
-            for i in 0..self.now.at.len() {
-                ticker.tick();
-                if !self.program.reads(self.now.at[i], c) {
-                    continue;
-                }
-                self.captures
-                    .copy_from_slice(&self.now.captures[i * width..(i + 1) * width]);
-                let rank = self.now.rank[i];
-                if self.follow(self.now.at[i] + 1, rank, at, text) {
-                    // The threads after this one are cut off, and their matches are void.
-                    open = rank - certain;
-                    captured.truncate(open * width);
-                    captured.extend(&self.captures);
-                    open += 1;
-                    break;
-                }
+            if let Some(rank) = self.read(c, at, text) {
+                // The matches of the threads that this one cut off are void.
+                open = rank - certain;
+                captured.truncate(open * width);
+                captured.extend(&self.captures);
+                open += 1;
             }
         }
         for _ in 0..open {
             report(&mut captured);
         }
-        certain + open > 0
+        true
+    }
+
+    /// The positions of the captured groups in the match from `start` to `end` that another run of the
+    /// program has found.
+    ///
+    /// A match belongs to the first thread, by priority, of those that start there and find one at all.
+    /// So the first that finds one at `end` is this thread, and what comes after `end` need not be read.
+    pub(super) fn groups(&mut self, text: &str, start: usize, end: usize) -> &[usize] {
+        #[cfg(test)]
+        let held = count::Held::new();
+        self.begin_step();
+        self.captures.fill(NONE);
+        self.follow(0, 0, start, text);
+        let mut at = start;
+        let mut found = false;
+        for c in text[start..end].chars() {
+            at += c.len_utf8();
+            found = self.read(c, at, text).is_some();
+            #[cfg(test)]
+            held.set(self.held());
+        }
+        assert!(found, "another run has found this match");
+        &self.captures
+    }
+
+    /// Lets the threads read `c`, which ends at byte `at`. If one of them finds a match, those after it,
+    /// which have a lower priority, are cut off. Returns its rank then; its positions are in `captures`.
+    fn read(&mut self, c: char, at: usize, text: &str) -> Option<usize> {
+        #[cfg(test)]
+        count::READ.set(count::READ.get() + 1);
+        std::mem::swap(&mut self.now, &mut self.next);
+        self.ticker.tick_by(1 + self.now.at.len());
+        self.begin_step();
+        for i in 0..self.now.at.len() {
+            if !self.program.reads(self.now.at[i], c) {
+                continue;
+            }
+            let captures = i * self.width..(i + 1) * self.width;
+            self.captures.copy_from_slice(&self.now.captures[captures]);
+            let rank = self.now.rank[i];
+            if self.follow(self.now.at[i] + 1, rank, at, text) {
+                return Some(rank);
+            }
+        }
+        None
+    }
+
+    /// How many positions the threads hold.
+    #[cfg(test)]
+    fn held(&self) -> usize {
+        self.now.captures.len() + self.next.captures.len()
     }
 
     fn begin_step(&mut self) {
@@ -313,5 +389,40 @@ impl<'p> Matcher<'p> {
             }
         }
         false
+    }
+}
+
+/// What the matchers of a test do.
+#[cfg(test)]
+pub(super) mod count {
+    use std::cell::Cell;
+
+    thread_local! {
+        /// Positions that they hold, and the most that they held at once.
+        static HELD: Cell<usize> = const { Cell::new(0) };
+        pub(crate) static PEAK: Cell<usize> = const { Cell::new(0) };
+        /// Characters that they have read.
+        pub(crate) static READ: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// A run, with the positions that others held when it began.
+    pub(super) struct Held(usize);
+
+    impl Held {
+        pub(super) fn new() -> Held {
+            Held(HELD.get())
+        }
+
+        /// The run holds this many now.
+        pub(super) fn set(&self, positions: usize) {
+            HELD.set(self.0 + positions);
+            PEAK.set(PEAK.get().max(HELD.get()));
+        }
+    }
+
+    impl Drop for Held {
+        fn drop(&mut self) {
+            HELD.set(self.0);
+        }
     }
 }

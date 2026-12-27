@@ -1,6 +1,9 @@
 //! Query results: solutions as typed rows of RDF terms, booleans and graphs, and the SPARQL 1.1
 //! Query Results JSON Format (the other formats are in `formats`).
 
+use std::collections::HashSet;
+
+use super::parser::check_variable_name;
 use crate::cancel;
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
@@ -15,6 +18,29 @@ pub struct Solutions {
 }
 
 impl Solutions {
+    /// Solutions from elsewhere, for example to write them in a results format. `InvalidArgument` for a
+    /// name that no variable can have or that comes twice, and for a row that does not have one value for
+    /// each variable.
+    pub fn new(variables: Vec<String>, rows: Vec<Vec<Option<Term>>>) -> Result<Solutions> {
+        let mut names = HashSet::new();
+        for v in &variables {
+            check_variable_name(v)?;
+            if !names.insert(v) {
+                return Err(Error::InvalidArgument(format!(
+                    "the variable ?{v} is there twice"
+                )));
+            }
+        }
+        if let Some(row) = rows.iter().find(|row| row.len() != variables.len()) {
+            return Err(Error::InvalidArgument(format!(
+                "a row has {} values for {} variables",
+                row.len(),
+                variables.len()
+            )));
+        }
+        Ok(Solutions { variables, rows })
+    }
+
     /// The variables, in the order of the `SELECT` clause.
     pub fn variables(&self) -> &[String] {
         &self.variables

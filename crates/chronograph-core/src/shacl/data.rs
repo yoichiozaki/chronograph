@@ -1,14 +1,18 @@
 //! Triple access to the data graph of a validation: the triples of a snapshot's graphs, or what a
 //! reasoner entails from them.
 
+use std::cell::RefCell;
 use std::sync::Arc;
 
+use crate::attrs::Attrs;
 use crate::cancel;
 use crate::datalog::Facts;
 use crate::error::Result;
 use crate::graph::Snapshot;
 use crate::ontology::{Reasoner, is_rdf};
 use crate::rdf::Graphs;
+use crate::rdf::check::{Ends, Refused};
+use crate::rdf::iri;
 use crate::sparql::prebound::Runner;
 use crate::symbols::{Handle, NamesView};
 
@@ -42,6 +46,15 @@ impl Data<'_> {
                 let written = d.reasoner.materialize_into(into, "")?;
                 Ok(Runner::new(&written, graphs))
             }
+        }
+    }
+
+    /// `InvalidArgument` if an edge was read that is no triple ([`crate::rdf::check`]). (A reasoner has
+    /// checked those that it reads.)
+    pub(crate) fn check(&self) -> Result<()> {
+        match self {
+            Data::Asserted(d) => d.refused.borrow().check(),
+            Data::Entailed(_) => Ok(()),
         }
     }
 
@@ -165,6 +178,8 @@ pub(crate) struct Asserted<'a> {
     snapshot: &'a Snapshot,
     names: NamesView,
     graphs: &'a Graphs,
+    ends: RefCell<Ends>,
+    refused: RefCell<Refused>,
 }
 
 impl<'a> Asserted<'a> {
@@ -173,7 +188,25 @@ impl<'a> Asserted<'a> {
             snapshot,
             names: snapshot.names(),
             graphs,
+            ends: RefCell::default(),
+            refused: RefCell::default(),
         }
+    }
+
+    /// Whether the edge from `s` to `o` has a triple with the predicate `p`. One that fits and is no
+    /// triple is left out, and [`Data::check`] tells.
+    fn holds(&self, s: Handle, p: &str, o: Handle, records: Option<&Arc<Attrs>>) -> bool {
+        let Some(records) = records.filter(|r| self.graphs.hold(r, p)) else {
+            return false;
+        };
+        let fits = self.ends.borrow_mut().fit(&self.names, s, o);
+        if !fits {
+            let of_p = |key: &&Arc<str>| self.graphs.predicate_of(key) == Some(p);
+            for key in records.keys().filter(of_p) {
+                self.refused.borrow_mut().add(&self.names, s, o, key);
+            }
+        }
+        fits
     }
 
     fn objects(&self, s: &str, p: &str, work: &mut u64) -> Vec<Arc<str>> {
@@ -185,9 +218,7 @@ impl<'a> Asserted<'a> {
         for a in state.out(h) {
             cancel::poll();
             *work += 1;
-            if let Some(records) = state.edge_attr_map((h, a.node))
-                && self.graphs.hold(records, p)
-            {
+            if self.holds(h, p, a.node, state.edge_attr_map((h, a.node))) {
                 out.push(self.names.arc(a.node));
             }
         }
@@ -203,9 +234,7 @@ impl<'a> Asserted<'a> {
         for a in state.inc(h) {
             cancel::poll();
             *work += 1;
-            if let Some(records) = state.edge_attr_map((a.node, h))
-                && self.graphs.hold(records, p)
-            {
+            if self.holds(a.node, p, h, state.edge_attr_map((a.node, h))) {
                 out.push(self.names.arc(a.node));
             }
         }
@@ -223,8 +252,13 @@ impl<'a> Asserted<'a> {
             *work += 1;
             if let Some(records) = state.edge_attr_map((h, a.node)) {
                 for key in records.keys() {
-                    if let Some(p) = self.graphs.predicate_of(key) {
+                    let Some(p) = self.graphs.predicate_of(key) else {
+                        continue;
+                    };
+                    if iri::is_absolute(p) && self.ends.borrow_mut().fit(&self.names, h, a.node) {
                         out.push((Arc::from(p), self.names.arc(a.node)));
+                    } else {
+                        self.refused.borrow_mut().add(&self.names, h, a.node, key);
                     }
                 }
             }
@@ -243,9 +277,7 @@ impl<'a> Asserted<'a> {
             for a in state.out(h) {
                 cancel::poll();
                 *work += 1;
-                if let Some(records) = state.edge_attr_map((h, a.node))
-                    && self.graphs.hold(records, p)
-                {
+                if self.holds(h, p, a.node, state.edge_attr_map((h, a.node))) {
                     out.push((self.names.arc(h), self.names.arc(a.node)));
                 }
             }

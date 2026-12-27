@@ -162,10 +162,10 @@ objects/ab/cdef….trash      the same object while a garbage collection decides
                             delete it
 refs/<name>                 a ref: its commit ID in hex and a newline (nested names are
                             subdirectories, for example refs/feature/x; a directory is
-                            removed with the last ref nested in it, and an empty one left
-                            behind is not a ref; writers create no file or directory whose
-                            name differs from an existing one only in case, and readers
-                            compare names exactly)
+                            removed with the last ref nested in it, so a writer may have to
+                            create it again, and an empty one left behind is not a ref;
+                            writers create no file or directory whose name differs from an
+                            existing one only in case, and readers compare names exactly)
 refs/<name>.lock            exists only while a writer updates the ref
 gc.lock                     exists only while a garbage collection runs
 ```
@@ -176,6 +176,21 @@ a counter; a writer that finds a name taken tries another and never touches a fi
 create), synced and renamed into place; on POSIX the directory is then synced, as is the parent
 of every directory created and the directory of a deleted ref. Object files never change once
 written; a writer that finds an object already present keeps it.
+
+Where the file system ignores case, the file of a ref opens under every spelling of its name. A
+reader therefore reads the file, asks how its name is spelled, and reads it again. The answer counts
+only if this is still the same file; otherwise the reader starts again, because others may have
+deleted the ref in between and created one with another spelling. On POSIX, device and inode number
+tell files apart, and the reader keeps the first file open, so that no other one gets its number.
+Elsewhere the content and the time of the last change do, and for that a writer sets the time of a
+new ref file from the precise clock of the system.
+
+Where file names tell case apart, refs whose names differ only in case have different locks. So that
+no two of them are created at the same moment, a writer that creates a ref looks, while it holds its
+lock, first for locks and then for refs, and directories of refs, with other spellings of the name or
+of the directories in it. If it finds a ref, the name is refused. If there is only a lock, another
+writer may be about to create such a ref: the writer gives up its own lock and starts again after a
+short pause of random length, until its lock timeout has passed.
 
 A **garbage collection** (`Repository.gc`) deletes objects while others read and write, and needs
 no lock from them. Holding `gc.lock`, it renames the objects that no ref reaches from `cdef…` to

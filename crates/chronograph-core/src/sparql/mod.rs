@@ -117,8 +117,9 @@ fn unbox(e: Box<Error>) -> Error {
 pub struct QueryOptions {
     /// The base IRI of relative IRIs (before any `BASE` of the query) and of `IRI()`.
     pub base: Option<String>,
-    /// Variables (without `?`) bound before evaluation: the initial solution of the outermost
-    /// group pattern, as if it started with `VALUES`.
+    /// Variables (with or without `?`) bound before evaluation: the initial solution of the outermost
+    /// group pattern, as if it started with `VALUES`. `InvalidArgument` for a name that no query can
+    /// write.
     pub bindings: Vec<(String, Term)>,
     /// The value of `NOW()`: the lexical form of an `xsd:dateTime`. Chronograph never reads a
     /// clock, so `NOW()` without it is an error.
@@ -177,8 +178,8 @@ fn settings(
 /// Runs a SPARQL query on a snapshot that holds RDF (a directed multigraph, see
 /// [`crate::rdf`]). Errors: `QuerySyntax` (with the byte offset) for malformed or invalid
 /// queries, `RequiresDirected` / `RequiresMultigraph` for other snapshots, `InvalidArgument`
-/// for unsupported features and data that is not RDF, `LimitExceeded` beyond
-/// [`QueryOptions::max_solutions`].
+/// for unsupported features and where a pattern reads data that is not RDF (see [`crate::rdf`]),
+/// `LimitExceeded` beyond [`QueryOptions::max_solutions`].
 pub fn query(snapshot: &Snapshot, text: &str, options: &QueryOptions) -> Result<QueryResult> {
     require_rdf_graph(snapshot.is_directed(), snapshot.is_multigraph())?;
     let q = parser::parse_query(text, options.base.as_deref())?;
@@ -193,11 +194,7 @@ fn run_parsed(snapshot: &Snapshot, q: &ast::Query, options: &QueryOptions) -> Re
     let mut names = HashSet::with_capacity(options.bindings.len());
     for (name, term) in &options.bindings {
         let name = name.strip_prefix(['?', '$']).unwrap_or(name);
-        if name.is_empty() || name.starts_with("_:") {
-            return Err(Error::InvalidArgument(format!(
-                "{name:?} is not a variable name"
-            )));
-        }
+        parser::check_variable_name(name)?;
         if !names.insert(name) {
             return Err(Error::InvalidArgument(format!("?{name} is bound twice")));
         }
@@ -433,8 +430,8 @@ fn describe(ev: &mut Eval<'_>, rows: &[Row], targets: &[TPos]) -> Result<Vec<Tri
 /// The triples of the workspace stay under the mapping of [`crate::rdf`]: blank nodes have the
 /// labels that loading the resulting dataset would give, and reifiers fold into annotations.
 /// Everything that RDF does not see stays as it is: weights, attributes of nodes, nodes without
-/// triples and edges whose key is no predicate. A blank node with such data, or connected to one
-/// that has some, keeps its label.
+/// triples and edges that are no triples. A blank node with such data, or connected to one that has
+/// some, keeps its label.
 pub fn update(graph: &mut Graph, text: &str, options: &UpdateOptions) -> Result<UpdateStats> {
     require_rdf_graph(graph.is_directed(), graph.is_multigraph())?;
     Update::parse(text, options.base.as_deref())?.run(graph, options)
