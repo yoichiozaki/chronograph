@@ -3320,6 +3320,87 @@ fn exists_gives_its_solution_to_subqueries() {
     }
 }
 
+/// `EXISTS` puts the values of a solution in place of its variables, also in triple terms. A path of
+/// length zero tells: it leads from every term to itself, but from a variable only in the graph.
+#[test]
+fn exists_puts_its_values_into_triple_terms() {
+    let patterns = [
+        "<<( :a :p ?v )>> :next? ?x",
+        "<<( :a :p ?v )>> :next* ?x",
+        "?x :next? <<( :a :p ?v )>>",
+        "?x :next* <<( :a :p ?v )>>",
+        "<<( :a :p ?v )>> ^:next? ?x",
+        "<<( :a :p ?v )>> :next?/:next* ?x",
+        "?x :next?/:next? <<( :a :p ?v )>>",
+        "<<( :a :p ?v )>> (:next?|:p) ?x",
+        "<<( :a :p ?v )>> (:p|:next*) ?x",
+        "<<( :a :p ?v )>> :next+ ?x",
+        // Another variable of the term has no value from outside, and one that has comes twice.
+        "<<( :a ?w ?v )>> :next? ?x",
+        "<<( ?v :p ?v )>> :next? ?x",
+        "<<( :a :p <<( :a :p ?v )>> )>> :next? ?x",
+        "?x :next* <<( :a :p <<( ?v :p <<( :a :p ?v )>> )>> )>>",
+        // Between two of them, and beside other patterns that the term is in.
+        "<<( :a :p ?v )>> :next? <<( :a :p :b )>>",
+        "<<( :a :p ?v )>> :next? <<( :a :p ?v )>>",
+        "?r :says <<( :a :p ?v )>> . <<( :a :p ?v )>> :next? ?x",
+        "?r :says <<( :a :p ?v )>> OPTIONAL { <<( :a :p ?v )>> :next? ?x } FILTER(BOUND(?x))",
+        // In groups, subqueries and other `EXISTS`.
+        "{ <<( :a :p ?v )>> :next? ?x } UNION { ?x :none :none }",
+        "GRAPH :g { <<( :a :p ?v )>> :next? ?x }",
+        "{ SELECT ?x { <<( :a :p ?v )>> :next? ?x } }",
+        "{ SELECT ?x { { SELECT * { ?x :next? <<( :a :p ?v )>> } } } LIMIT 1 }",
+        "FILTER EXISTS { <<( :a :p ?v )>> :next? ?x }",
+        "FILTER NOT EXISTS { ?x :next* <<( :a :p ?v )>> }",
+        "?q :p ?z FILTER EXISTS { <<( ?q :p ?v )>> :next? ?x }",
+        "?x :p ?z MINUS { <<( :a :p ?v )>> :next? ?y }",
+        // A value from inside is one of a variable: the last pattern is joined to it.
+        "VALUES ?z { :b } <<( :a :p ?z )>> :next? ?x . :a :p ?v",
+        "?y :p ?v BIND(?v AS ?z) <<( :a :p ?z )>> :next? ?x",
+    ];
+    // The term is nowhere, or in the graph as an object or a part of one.
+    let data = [
+        ":a :p :b . :g { :a :p :b }",
+        ":a :p :b ; :says <<( :a :p :b )>> . :g { :a :says <<( :a :p :b )>> }",
+        ":a :p :b , :c . :c :says <<( :a :p <<( :a :p :b )>> )>> ; :next <<( :a :p :c )>> .",
+        ":b :next :c .",
+    ];
+    let values = [":b", ":c", "1", "<<( :a :p :b )>>"];
+    let (mut yes, mut no, mut joined) = (0, 0, 0);
+    for doc in data {
+        let s = parse(&format!("PREFIX : <{EX}> {doc}"), Format::TriG);
+        let ask = |text: &str| {
+            let q = format!("PREFIX : <{EX}> ASK {{ {text} }}");
+            let r = sparql::query(&s, &q, &QueryOptions::default());
+            r.unwrap_or_else(|e| panic!("{e}: {q}")).boolean().unwrap()
+        };
+        for pattern in patterns {
+            for value in values {
+                let written = pattern.replace("?v", value);
+                let expected = ask(&written);
+                for (not, expected) in [("", expected), ("NOT ", !expected)] {
+                    let exists = format!("FILTER {not}EXISTS {{ {pattern} }}");
+                    for outside in ["VALUES ?v { @ }", "BIND(@ AS ?v)"] {
+                        let q = format!("{} {exists}", outside.replace('@', value));
+                        assert_eq!(ask(&q), expected, "{q}: {doc}");
+                    }
+                }
+                if expected {
+                    yes += 1
+                } else {
+                    no += 1
+                }
+                // A join is no substitution: the term must be in the graph.
+                if !pattern.contains(['{', '+']) {
+                    let q = format!("VALUES ?v {{ {value} }} {pattern}");
+                    joined += usize::from(expected && !ask(&q));
+                }
+            }
+        }
+    }
+    assert!(yes > 150 && no > 100 && joined > 30, "{yes} {no} {joined}");
+}
+
 #[test]
 fn a_named_grouping_expression_is_assigned_before_grouping() {
     let s = parse("", Format::Turtle);

@@ -2571,8 +2571,8 @@ order.
        nobody can delete them meanwhile (many readers would hold up a writer); taking the lock of
        the ref; and writing the name into the file (a format that earlier versions cannot read).
 103. **SPARQL: data that is not RDF, results and limits (0.5, #468, #476, #478, #479, #481, #482,
-    #484, #485, #533, #536, #547, #549).** Two reviews found places where the engine did not keep its own
-    rules.
+    #484, #485, #533, #536, #547, #549, #552).** Two reviews found places where the engine did not keep its
+    own rules.
     - **Whoever reads triples minds what fits, and nothing else (#476, #478).** A workspace can hold edges
       that are no triples. `SELECT ?s` failed at one, while `ASK`, `COUNT(*)` and `SELECT ?o` took it for a
       triple. Attributes that are no annotation made patterns fail that had nothing to do with them, also
@@ -2595,6 +2595,14 @@ order.
     - **A path starts where its first step fits.** `?a :p+ ?b` went through all nodes of the graph, and so
       through all of its edges. It reads those of `:p` first. Only `:p*` and `:p?` need every node, for the
       paths of length zero.
+    - **`EXISTS` makes a constant of a triple term (#552).** A path of length zero leads from a constant to
+      itself, and from a variable only if the graph has the node. The hidden variable of a triple term
+      (decision 95) stayed one although the solution at hand gave all of its parts a value, so
+      `EXISTS { <<( :a :p ?o )>> :next? ?x }` was false where the pattern with the value written into it is
+      true. `EXISTS` now puts the triple terms at the ends of paths together before it looks at its pattern,
+      those inside others first. In other places it makes no difference, so they are left to the pattern.
+      The pre-bound variables of a SHACL query are no such case: they get their values as if `VALUES` gave
+      them, and a join makes no constants.
     - **Following a version fails where a new index does.** A validator or a reasoner that moves to a
       version with such an edge reads the same edges as a new one, or it is made anew.
     - **`RdfView` shows edges as they are.** It is the tool of the others, and of whoever wants to see such

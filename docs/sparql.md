@@ -277,9 +277,10 @@ ill-typed datatype cannot be compared (an error, so the `FILTER` rejects the sol
 expressions follow the specification: a `FILTER` that raises one rejects the solution, `BIND`
 leaves the variable unbound, `&&` and `||` use the three-valued logic of section 17.2, and
 `COALESCE` and `IF` absorb them as specified. `EXISTS` puts the values of the solution at hand in
-place of its variables in the whole pattern (section 18.6), also in subqueries and whether they
-project the variable or not; for a `MINUS` in the pattern they are constants, not variables that
-both sides share.
+place of its variables in the whole pattern (section 18.6), also in triple terms and in subqueries,
+whether they project the variable or not; for a `MINUS` in the pattern they are constants, not variables
+that both sides share, and for a path of length zero as well (`<<( :a :p ?o )>> :next? ?x` leads from the
+term to itself, whether the graph has it or not).
 
 ### Regular expressions
 

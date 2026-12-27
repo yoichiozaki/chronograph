@@ -12,7 +12,7 @@ use std::cmp::Ordering;
 use std::sync::Arc;
 
 use super::Boxed as Result;
-use super::algebra::{CExpr, Exists};
+use super::algebra::{CExpr, Exists, PTerm};
 use super::ast::{ArithOp, Builtin, CmpOp};
 use super::change::new_label;
 use super::eval::{Eval, Row};
@@ -607,6 +607,17 @@ impl Eval<'_> {
         }
         for &(outer, inner) in &e.same {
             merged[inner] = merged[outer];
+        }
+        for &(slot, parts, object) in &e.terms {
+            let parts = parts.map(|part| match part {
+                PTerm::Const(t) => t,
+                PTerm::Var(s) => merged[s],
+            });
+            if parts.iter().all(|t| t.is_bound())
+                && let Some(term) = self.store.triple(parts, object).map_err(Box::new)?
+            {
+                merged[slot] = term;
+            }
         }
         let subst = std::mem::replace(&mut self.subst, merged);
         let eager = std::mem::replace(&mut self.eager, e.stateful);

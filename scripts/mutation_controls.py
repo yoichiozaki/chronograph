@@ -1719,6 +1719,14 @@ MUTATIONS = [
         target="sparql",
     ),
     Mutation(
+        "a triple term at the end of a path stays a variable although EXISTS gives all of its parts a value",
+        SPARQL_ALGEBRA,
+        "            && ts.iter().any(has_term_at_path)\n",
+        "            && ts.iter().take(0).any(has_term_at_path)\n",
+        "exists_puts_its_values_into_triple_terms",
+        target="sparql",
+    ),
+    Mutation(
         "a SPARQL query computes all solutions although LIMIT, ASK or EXISTS needs a part of them",
         SPARQL_EVAL,
         "        self.eager = stateful(op);",

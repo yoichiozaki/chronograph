@@ -483,6 +483,7 @@ ten. A mutant that is ended at its limit is not caught, whatever its test had pr
 | the first SPARQL query on a snapshot joins in another order than the next one | `the_order_of_solutions_does_not_depend_on_earlier_queries` (`tests/sparql.rs`) |
 | graphs of `FROM` share their blank nodes (a union instead of the RDF merge) | `a_merge_does_not_share_blank_nodes` (`tests/sparql.rs`) |
 | a subquery in `EXISTS` does not see the solution at hand | `exists_gives_its_solution_to_subqueries` (`tests/sparql.rs`) |
+| a triple term at the end of a path stays a variable although `EXISTS` gives all of its parts a value | `exists_puts_its_values_into_triple_terms` (`tests/sparql.rs`) |
 | a SPARQL query computes all solutions although `LIMIT`, `ASK` or `EXISTS` needs a part of them | `sparql::pipeline::tests::nothing_is_read_that_the_answer_does_not_need` (core unit) |
 | a SPARQL query checks all parallel edges between two nodes before it gives the first | `what_comes_after_the_answer_can_be_anything` (`tests/sparql.rs`) |
 | a SPARQL path between two given nodes reads every triple of the first one | `a_limit_reads_the_edges_that_its_answers_need` (`tests/sparql.rs`) |
