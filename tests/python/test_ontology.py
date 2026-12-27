@@ -285,7 +285,30 @@ def generate_literals(seed: int) -> set[Triple3]:
         t.add((rnd.choice(ranges), RDFS + "subClassOf", EX + "C0"))
     if rnd.random() < 0.15:
         t.add((individual(), OWL + rnd.choice(["sameAs", "differentFrom"]), rnd.choice(LITERALS)))
+    if rnd.random() < 0.4:
+        t |= uses_of_different_from(rnd, data)
     return t
+
+
+def uses_of_different_from(rnd: random.Random, data: list[str]) -> set[Triple3]:
+    """Axioms that read owl:differentFrom like any other property, also between literals."""
+    different = OWL + "differentFrom"
+    how = rnd.choice(["itself", "subPropertyOf", "inverseOf", "hasValue", "domain", "range"])
+    if how in ("itself", "subPropertyOf", "inverseOf"):
+        # :unlike relates an individual to every literal that is not a value of the property.
+        cells = [EX + "cell0", EX + "cell1", RDF + "nil"]
+        members = [rnd.choice(data), different if how == "itself" else EX + "other"]
+        t = {(EX + "unlike", OWL + "propertyChainAxiom", cells[0])}
+        for k, member in enumerate(members):
+            t |= {(cells[k], RDF + "first", member), (cells[k], RDF + "rest", cells[k + 1])}
+        if how != "itself":
+            t.add((different, (RDFS if how == "subPropertyOf" else OWL) + how, EX + "other"))
+        return t
+    # :Unlike are the individuals with a literal that differs from one, or from any.
+    t = {(EX + "Unlike", OWL + "onProperty", rnd.choice(data)), (EX + "Unlike", OWL + "someValuesFrom", EX + "Other")}
+    if how == "hasValue":
+        return t | {(EX + "Other", OWL + "onProperty", different), (EX + "Other", OWL + how, rnd.choice(LITERALS))}
+    return t | {(different, RDFS + how, EX + "Other")}
 
 
 # The datatypes of OWL 2 RL (OWL 2 Profiles §4.2.1) and the three more that chronograph.rdf supports.
@@ -702,12 +725,13 @@ class AgainstOwlrl(unittest.TestCase):
         self.assertEqual({x for x, _ in found - wrong}, {"0", "-0", "INF", "NaN", "2024-02-29T24:00:00Z"})
 
     def test_literals_of_one_value_are_the_same_for_every_rule(self) -> None:
-        inconsistent = literals_clash = 0
+        inconsistent = literals_clash = unlike = 0
         for seed in range(80):
             t = generate_literals(seed)
             closure, errors = owlrl_graph(ntriples(t), "owl-rl")
             r = ours(ntriples(t), "owl-rl")
             self.assertEqual(set(r.triples()), rdf_triples(closure), seed)
+            unlike += any(p == EX + "unlike" or (p, o) == (TYPE, EX + "Unlike") for _, p, o in r.triples())
             same, differ = (set(closure.subject_objects(rdflib.URIRef(OWL + p))) for p in ("sameAs", "differentFrom"))
             theirs = {m for m in owlrl_inconsistencies(errors) if m[0] != "eq-diff1"}
             theirs |= {("eq-diff1", frozenset(map(term, pair))) for pair in same & differ}
@@ -729,6 +753,7 @@ class AgainstOwlrl(unittest.TestCase):
             inconsistent += bool(mine)
         self.assertTrue(20 < inconsistent < 75, inconsistent)
         self.assertGreater(literals_clash, 3)
+        self.assertGreater(unlike, 10)
 
     def fresh_individuals(self, t: set[Triple3], classes: list[str]) -> dict[str, tuple[set[str], bool]]:
         """owlrl's types of a fresh instance of each class, and whether it clashes, from one

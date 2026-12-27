@@ -319,7 +319,11 @@ form](https://www.w3.org/TR/rdf-plain-literal/): `"hello@en"^^rdf:PlainLiteral` 
 nothing about a literal of another datatype (`xsd:anyURI`, `xsd:token`, `rdf:XMLLiteral`, one of your
 own), which stays an individual of its own. What the rules say about a literal as a subject is no
 RDF, so `triples()` leaves it out, and the closure holds the types of literals only where a rule can
-read them. When a contradiction makes two different literals the same, everything follows about both;
+read them. The same goes for the pairs of literals that differ: they are in the closure when an axiom
+uses `owl:differentFrom` like any other property, in a property chain or a restriction, as a
+subproperty or an inverse. There is a pair for every two literals of the graph with different values,
+so the facts of such an ontology grow with the square of their number, up to `max_facts`.
+When a contradiction makes two different literals the same, everything follows about both;
 the reasoner lists the pairs and not each datatype that one of them has only through the other.
 The RDFS profile compares literals by their node IDs.
 
@@ -341,6 +345,8 @@ of other relations show how list and class-level rules got there:
 | `literal`, `illtyped` | `(x, v)`, `(x, d)` | the literal `x` has the data value of the literal `v` (its canonical form in the primitive datatype); the lexical form of `x` is none of its datatype `d` |
 | `datatype`, `typed` | `(d,)` | a datatype whose value space is known; one for which the closure holds the types of literals |
 | `denotes` | `(y, v)` | the node `y`, which is no literal, is the same as one with the data value `v` |
+| `about`, `paired` | `(s, p, o)`, `(p,)` | a triple with `owl:differentFrom` as its subject or object; the property for which the closure holds the pairs of literals (`owl:differentFrom`) |
+| `clash` | `(x, y)` | two literals with different data values that are the same |
 | `class` | `(c,)` | a named class |
 | `ptype`, `pval`, `pall` | `(c, d)`, `(c, p, y)`, `(c, l)` | the fresh instance of `c` is a member of `d`, has the value `y` for `p`, is a member of every class from list cell `l` on |
 | `unsat` | `(c,)` | `c` is unsatisfiable |
@@ -542,7 +548,7 @@ The rules use the value spaces of [`chronograph.rdf`](rdf.md) (see "Literals" ab
 | `dt-type1` | covered | the datatypes of OWL 2 RL, xsd:date, rdf:langString and rdf:dirLangString are datatypes |
 | `dt-type2` | covered | a literal is a value of every datatype whose value space contains its data value (derived where a rule can read it) |
 | `dt-eq` | covered | literals with the same data value are the same |
-| `dt-diff` | covered | literals with different data values are different (between two literals, eq-diff1 compares the values) |
+| `dt-diff` | covered | literals with different data values are different (between two literals, derived where an axiom uses owl:differentFrom; eq-diff1, prp-irp and prp-pdw compare the values) |
 | `dt-not-type` | covered | a literal typed with a datatype whose value space does not contain its data value, or whose lexical form its own datatype does not have: (lt, dt) |
 
 ### OWL 2 RL, table 9: schema vocabulary

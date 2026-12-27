@@ -11,7 +11,8 @@
 //! The datatype rules of table 8 speak about all literals and all pairs of them. The program holds
 //! what they entail about the literals of the graph, without the triples that only say something
 //! about a literal as a subject and that no other rule reads: such triples are no RDF and never
-//! reported, and there would be one for every pair of literals.
+//! reported, and there would be one for every pair of literals. Where an ontology gives such a rule
+//! something to read, the triples are derived.
 
 use super::Profile;
 
@@ -326,7 +327,8 @@ const OWL_RULES: &[Rule] = &[
         Equality,
         &[
             "inconsistent(\"eq-diff1\", X, Y, \"\", \"\") :- t(X, owl:sameAs, Y), t(X, owl:differentFrom, Y).",
-            "inconsistent(\"eq-diff1\", X, Y, \"\", \"\") :- t(X, owl:sameAs, Y), literal(X, V), literal(Y, W), V != W.",
+            "clash(X, Y) :- t(X, owl:sameAs, Y), literal(X, V), literal(Y, W), V != W.",
+            "inconsistent(\"eq-diff1\", X, Y, \"\", \"\") :- clash(X, Y).",
         ],
         "owl:sameAs and owl:differentFrom, or two literals with different values (dt-diff): (x, y)",
     ),
@@ -396,6 +398,7 @@ const OWL_RULES: &[Rule] = &[
         Properties,
         &[
             "inconsistent(\"prp-irp\", X, P, \"\", \"\") :- t(P, rdf:type, owl:IrreflexiveProperty), t(X, P, X).",
+            "inconsistent(\"prp-irp\", X, owl:differentFrom, \"\", \"\") :- about(owl:differentFrom, rdf:type, owl:IrreflexiveProperty), clash(X, _).",
         ],
         "irreflexive properties: (x, p)",
     ),
@@ -453,6 +456,8 @@ const OWL_RULES: &[Rule] = &[
         Properties,
         &[
             "inconsistent(\"prp-pdw\", X, P1, P2, Y) :- t(P1, owl:propertyDisjointWith, P2), t(X, P1, Y), t(X, P2, Y).",
+            "inconsistent(\"prp-pdw\", X, owl:differentFrom, owl:sameAs, Y) :- about(owl:differentFrom, owl:propertyDisjointWith, owl:sameAs), clash(X, Y).",
+            "inconsistent(\"prp-pdw\", X, owl:sameAs, owl:differentFrom, Y) :- about(owl:sameAs, owl:propertyDisjointWith, owl:differentFrom), clash(X, Y).",
         ],
         "disjoint properties: (x, p1, p2, y)",
     ),
@@ -779,9 +784,15 @@ const OWL_RULES: &[Rule] = &[
         &["t(X, owl:sameAs, Y) :- literal(X, V), literal(Y, V), X != Y."],
         "literals with the same data value are the same",
     ),
-    // There are always two different literals, so eq-ref holds for the predicate in every graph.
+    // There are always two different literals, so eq-ref holds for the predicate in every graph, and
+    // each literal is in its domain and its range.
     // `denotes(Y, V)`: `Y` is no literal, but the same as one with the value `V`. There are few of
     // these. Without a relation of its own, a new literal would be compared with every owl:sameAs.
+    // `about`: the triples about the property, which are few, so that the rules after them do not have
+    // to look at all others. `paired(P)`: some rule can read which literals are different, because an
+    // axiom gives owl:differentFrom to a rule for any property. What such a rule reads about the same
+    // property under another name, eq-rep-s and eq-rep-o say about this one. That the property is
+    // irreflexive or excludes owl:sameAs may stand in any ontology: prp-irp and prp-pdw read `clash`.
     rule(
         "dt-diff",
         Datatypes,
@@ -790,9 +801,26 @@ const OWL_RULES: &[Rule] = &[
             "denotes(Y, V) :- t(X, owl:sameAs, Y), literal(X, V), !starts_with(Y, \"\\\"\").",
             "t(Y, owl:differentFrom, Z) :- denotes(Y, V), literal(Z, W), V != W.",
             "t(Z, owl:differentFrom, Y) :- denotes(Y, V), literal(Z, W), V != W.",
+            "about(owl:differentFrom, P, O) :- t(owl:differentFrom, P, O).",
+            "about(S, P, owl:differentFrom) :- t(S, P, owl:differentFrom).",
+            "t(X, rdf:type, C) :- about(owl:differentFrom, rdfs:domain, C), literal(X, _).",
+            "t(X, rdf:type, C) :- about(owl:differentFrom, rdfs:range, C), literal(X, _).",
+            "paired(owl:differentFrom) :- about(owl:differentFrom, rdfs:subPropertyOf, P), P != owl:differentFrom.",
+            "paired(owl:differentFrom) :- about(owl:differentFrom, owl:inverseOf, P), P != owl:differentFrom.",
+            "paired(owl:differentFrom) :- about(P, owl:inverseOf, owl:differentFrom), P != owl:differentFrom.",
+            "paired(owl:differentFrom) :- about(owl:differentFrom, owl:propertyDisjointWith, P), P != owl:sameAs.",
+            "paired(owl:differentFrom) :- about(P, owl:propertyDisjointWith, owl:differentFrom), P != owl:sameAs.",
+            "paired(owl:differentFrom) :- about(owl:differentFrom, rdf:type, owl:FunctionalProperty).",
+            "paired(owl:differentFrom) :- about(owl:differentFrom, rdf:type, owl:InverseFunctionalProperty).",
+            "paired(owl:differentFrom) :- about(owl:differentFrom, rdf:type, owl:AsymmetricProperty).",
+            "paired(owl:differentFrom) :- about(owl:differentFrom, rdf:type, owl:TransitiveProperty).",
+            "paired(owl:differentFrom) :- about(_, rdf:first, owl:differentFrom).",
+            "paired(owl:differentFrom) :- about(_, owl:onProperty, owl:differentFrom).",
+            "paired(owl:differentFrom) :- about(_, owl:assertionProperty, owl:differentFrom).",
+            "t(X, owl:differentFrom, Y) :- paired(owl:differentFrom), literal(X, V), literal(Y, W), V != W.",
         ],
-        "literals with different data values are different (between two literals, eq-diff1 compares \
-         the values)",
+        "literals with different data values are different (between two literals, derived where an \
+         axiom uses owl:differentFrom; eq-diff1, prp-irp and prp-pdw compare the values)",
     ),
     rule(
         "dt-not-type",

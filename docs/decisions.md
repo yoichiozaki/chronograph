@@ -2383,6 +2383,14 @@ order.
       (quadratic in the literals), and rewriting literals to a canonical form when they are read (an
       explanation could not name the literal of the document). When two different literals become the
       same, the letter reports each datatype that one of them has through the other. We report the pair.
+      Which literals differ is also seen by axioms that use `owl:differentFrom` like any other property:
+      a chain through it ends in triples that are RDF, and they were missing (#545). So the pairs are
+      derived when an axiom gives this property to a rule that reads any property. Four kinds of axioms
+      do not need them, and may stand in any ontology (the one of OWL itself has the first two): a domain
+      and a range concern every literal, since each differs from some other, and for irreflexivity and
+      disjointness with `owl:sameAs` the values are compared. Rejected: deriving the pairs whenever the
+      graph mentions the property (a label would cost the square of the literals), and only those that a
+      chain meets (what it derives is quadratic all the same).
     - **Datatypes that `rdf::xsd` does not know** are left alone: no value, no type, no inconsistency.
       Rejected: taking their lexical forms as values, which would make `"0a"` and `"0A"` of
       `xsd:hexBinary` different. The one exception is `rdf:PlainLiteral` (#608): its values are those of

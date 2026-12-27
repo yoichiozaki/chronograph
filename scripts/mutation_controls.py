@@ -2024,6 +2024,14 @@ MUTATIONS = [
         target="lib",
     ),
     Mutation(
+        "a property chain through owl:differentFrom does not read which literals differ",
+        ONTOLOGY_RULES,
+        '            "paired(owl:differentFrom) :- about(_, rdf:first, owl:differentFrom).",\n',
+        "",
+        "ontology::tests::axioms_about_different_from_read_the_pairs_of_literals",
+        target="lib",
+    ),
+    Mutation(
         "the zeros of a floating-point type are one value, as for SPARQL",
         ONTOLOGY_DATATYPES,
         "value.canonical()).into())",
