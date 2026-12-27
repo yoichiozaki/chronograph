@@ -118,6 +118,7 @@ SHACL_EVAL = "crates/chronograph-core/src/shacl/eval.rs"
 SPARQL_PARSER = "crates/chronograph-core/src/sparql/parser.rs"
 SPARQL_ALGEBRA = "crates/chronograph-core/src/sparql/algebra.rs"
 SPARQL_EVAL = "crates/chronograph-core/src/sparql/eval.rs"
+SPARQL_PIPELINE = "crates/chronograph-core/src/sparql/pipeline.rs"
 SPARQL_STORE = "crates/chronograph-core/src/sparql/store.rs"
 SPARQL_CHANGE = "crates/chronograph-core/src/sparql/change.rs"
 SPARQL_PLACES = "crates/chronograph-core/src/sparql/places.rs"
@@ -1437,6 +1438,14 @@ MUTATIONS = [
         "        self.eager = false && stateful(op);",
         "the_order_of_solutions_is_the_one_of_evaluating_step_by_step",
         target="sparql",
+    ),
+    Mutation(
+        "a SPARQL join compares every left solution with all right ones that share a variable with it",
+        SPARQL_PIPELINE,
+        "        if self.indexes.len() >= MAX_INDEXES {",
+        "        if true || self.indexes.len() >= MAX_INDEXES {",
+        "sparql::pipeline::tests::joins_compare_only_solutions_that_can_agree",
+        target="lib",
     ),
     Mutation(
         "a SPARQL pattern finds a triple term inside another one only if a triple has it as its object",

@@ -1962,7 +1962,7 @@ Short record of reversible decisions and their tradeoffs. Newest last.
       joins is read as the first left solution goes through it, then kept with an index over the variables
       that every left solution has bound so far. A left solution that lacks one of them makes the index
       anew without it, which can happen once per variable. The former index was over the variables that
-      all left solutions bind, but that takes all of them to know.
+      all left solutions bind, but that takes all of them to know. (Decision 103 has another index.)
     - **Functions with a state see the order of the tables.** `RAND`, `UUID`, `STRUUID` and `BNODE` give
       values by the order of the calls. An operator that holds one still reads everything before it goes on.
       Rejected: calling them as solutions come, which would change the results of queries that have nothing
@@ -1974,8 +1974,8 @@ Short record of reversible decisions and their tradeoffs. Newest last.
       a single pattern, but not a join or a filter, where nobody knows how many inputs one answer takes);
       blocks of a fixed size (they read more than the answer needs, and an `EXISTS` runs once for each
       solution); keeping the best `n` for `ORDER BY ... LIMIT n` (everything is read all the same).
-103. **SPARQL: data that is not RDF, results and limits (0.5, #468, #476, #478, #479, #533).** A second review
-    found places where the engine did not keep its own rules.
+103. **SPARQL: data that is not RDF, results and limits (0.5, #468, #476, #478, #479, #481, #533).** A
+    second review found places where the engine did not keep its own rules.
     - **Whoever reads triples minds what fits, and nothing else (#476, #478).** A workspace can hold edges
       that are no triples. `SELECT ?s` failed at one, while `ASK`, `COUNT(*)` and `SELECT ?o` took it for a
       triple. Attributes that are no annotation made patterns fail that had nothing to do with them, also
@@ -2007,3 +2007,12 @@ Short record of reversible decisions and their tradeoffs. Newest last.
       searched the finished document for an attribute to see whether a literal has a base direction, and
       found it in the text of a literal. Python hands its table to the Rust writers now, which takes a
       quarter of the time. Anybody can make such a table, so `Solutions::new` checks it first.
+    - **Joins look up the variables that both solutions bind (#481).** The right side had one index, over
+      the variables that all of its solutions and all left ones bind. Where there is no such variable,
+      `MINUS` compared every pair, even if the sides have nothing in common and nothing can be removed. The
+      right solutions are in groups by the variables that they bind now. A left solution shares the same
+      variables with all of a group. If there are none, `MINUS` skips the group. Otherwise an index over
+      these finds the partners. What several groups give is merged by position, so the order of solutions
+      stays. A group has eight indexes at most, because each takes about as much memory as its solutions;
+      after that, one over a part of the variables finds candidates, which are compared as before.
+      Rejected: an index over each variable alone. Two common values can be a rare pair.

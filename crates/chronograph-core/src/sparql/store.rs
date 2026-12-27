@@ -523,6 +523,8 @@ pub(crate) struct Store {
     merge: Option<Merge>,
     /// Work counter: quads produced by pattern matching (for limits and stats).
     pub(crate) matched: u64,
+    /// Work counter: pairs of solutions that joins and `MINUS` compared.
+    pub(crate) compared: u64,
 }
 
 impl std::fmt::Debug for Store {
@@ -555,6 +557,7 @@ impl Store {
             ends: Ends::default(),
             merge: None,
             matched: 0,
+            compared: 0,
         }
     }
 
