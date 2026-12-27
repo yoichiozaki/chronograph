@@ -2526,6 +2526,81 @@ fn queries_read_the_data_graph_and_nothing_else() {
     assert_eq!(subjects(&[None, Some(&g), Some(&h)]), ["a", "c", "e"]);
 }
 
+/// However a pattern reads triples, it finds those of a selection of graphs as if they stood in one,
+/// asserted or entailed.
+#[test]
+fn queries_read_selected_graphs_as_one_graph() {
+    let ways = [
+        "$this (?p AS ?path) ?value { $this ?p ?value }",
+        "$this (?p AS ?path) ?value { ?value ?p $this }",
+        "$this (?p AS ?path) (?o AS ?value) { ?s ?p ?o }",
+        "$this ?value { $this ex:p ?value }",
+        "$this ?value { ?value ex:p $this }",
+        "$this ?value { ?s ex:p ?value }",
+        "$this (?p AS ?path) { $this ?p ex:c }",
+        "$this { $this ex:q ex:c }",
+        "$this ?value { $this ex:p+ ?value }",
+        "$this ?value { $this a ?value }",
+    ];
+    let queries: String = ways
+        .iter()
+        .enumerate()
+        .map(|(i, q)| format!("ex:Q{i} sh:prefixes ex:voc ; sh:select \"SELECT {q}\" .\n"))
+        .collect();
+    let all = (0..ways.len()).map(|i| format!("ex:Q{i}"));
+    let all = all.collect::<Vec<_>>().join(" , ");
+    let shapes = shapes(&format!(
+        "{VOC} ex:S sh:targetNode ex:a , ex:b , ex:c ; sh:sparql {all} .\n{queries}"
+    ));
+    let nodes = ["a", "b", "c", "d"].map(ex);
+    let predicates = [ex("p"), ex("q"), ex("z"), rdf::RDF_TYPE.to_string()];
+    let names = [None, Some(ex("g1")), Some(ex("g2"))];
+    let selections: [&[usize]; 5] = [&[0], &[1], &[0, 1], &[1, 2], &[0, 1, 2]];
+    let mut rng = Rng(0x05E1_EC7E_D061_A9A5);
+    let mut results = 0;
+    for case in 0..40 {
+        let mut model: [BTreeSet<Triple>; 3] = Default::default();
+        for _ in 0..12 {
+            let [s, o] = [(); 2].map(|_| nodes[rng.below(4)].clone());
+            model[rng.below(3)].insert((s, predicates[rng.below(4)].clone(), o));
+        }
+        // Classes, so that something follows.
+        let sub = "http://www.w3.org/2000/01/rdf-schema#subClassOf".to_string();
+        model[case % 3].insert((ex("c"), sub, ex("d")));
+        let quads: String = model
+            .iter()
+            .zip(&names)
+            .map(|(triples, name)| match name {
+                None => ntriples(triples),
+                Some(g) => ntriples(triples).replace(" .\n", &format!(" <{g}> .\n")),
+            })
+            .collect();
+        let data = rdf::parse(&quads, Format::NQuads, &ParseOptions::default(), "").unwrap();
+        for graphs in selections {
+            let union = graphs.iter().flat_map(|&i| model[i].clone()).collect();
+            let one = commit(&Graph::new_multi(true).commit(""), &union, "");
+            let graphs = Graphs::union(graphs.iter().map(|&i| names[i].as_deref())).unwrap();
+            let reasoner = |s: &Snapshot, graphs: &Graphs| {
+                let r = Reasoner::build_on(s, graphs, Profile::Rdfs, DatalogOptions::new());
+                Validator::from_reasoner(&r.unwrap(), &shapes, UpdatePolicy::Dynamic).unwrap()
+            };
+            let default = Graphs::default();
+            for (found, expected) in [
+                (
+                    Validator::build_on(&data, &graphs, &shapes, UpdatePolicy::Dynamic).unwrap(),
+                    Validator::build(&one, &shapes).unwrap(),
+                ),
+                (reasoner(&data, &graphs), reasoner(&one, &default)),
+            ] {
+                let what = format!("case {case}, {graphs:?}\n{quads}");
+                assert_eq!(found.results(), expected.results(), "{what}");
+                results += found.result_count();
+            }
+        }
+    }
+    assert!(results > 10_000, "{results}");
+}
+
 /// The queries of a validation of entailments see what follows from all graphs of the reasoner, and
 /// neither the other graphs nor the marks that writing entailments down leaves.
 #[test]

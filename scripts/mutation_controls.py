@@ -728,8 +728,8 @@ MUTATIONS = [
     Mutation(
         "every read of an answer gets the whole waiting time (a server that trickles holds its client)",
         REMOTE,
-        "        self.stream.set_read_timeout(Some(self.left()?))?;",
-        "        self.stream.set_read_timeout(Some(self.wait))?;",
+        "        unless_reset(self.stream.set_read_timeout(Some(self.left()?)))?;",
+        "        unless_reset(self.stream.set_read_timeout(Some(self.wait)))?;",
         "servers_that_stall_are_given_up",
         target="remote",
     ),
@@ -1809,6 +1809,14 @@ MUTATIONS = [
         "true => classes.contains(&ch.o),",
         "true => !classes.is_empty(),",
         "updates_of_entailed_validations_follow_the_changed_entailments",
+        target="shacl",
+    ),
+    Mutation(
+        "a query over several graphs misses the triples of the default graph",
+        SPARQL_STORE,
+        "GraphSel::Union(_) => sel.admits(split_key(key).1),",
+        "GraphSel::Union(_) => info.named && sel.admits(split_key(key).1),",
+        "queries_read_selected_graphs_as_one_graph",
         target="shacl",
     ),
     Mutation(

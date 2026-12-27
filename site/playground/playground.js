@@ -671,8 +671,11 @@ function stage(edit) {
 
 function setPending(pending) {
   S.pending = pending;
+  const { nodes, pairs } = staged();
+  const placed = placeNewNodes({ nodes: [...nodes.keys()].map((id) => ({ id })), edges: [...pairs.values()].filter((pair) => pair.edges.size > 0) });
   renderPending();
   render();
+  if (placed && S.positions.size > placed) fit();
 }
 
 function unstage(edit) {
