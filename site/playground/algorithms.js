@@ -31,7 +31,6 @@ export function emptyMarks(version = null) {
     arrows: new Set(), // directed edges that something flows along, also in an undirected graph
     label: "",
     layout: null, // positions to move the nodes to, as the layout algorithms return them
-    ofIndex: false, // drawn by the live index
   };
 }
 

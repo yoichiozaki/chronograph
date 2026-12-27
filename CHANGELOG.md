@@ -769,6 +769,7 @@ Versioned knowledge graphs, live queries and exact optimization
   a result names without an edge, such as distant dominators and likely links, are dotted lines (#566).
   "Use selection" takes the selected nodes as they are: the ends of a loop as well, and also for
   arguments that can be left out, such as the two sides of a cut (#567).
+  "Clear marks" clears those of the live index too, until it has followed the next commit (#568).
 - **Interactive demo.** Versions and shortest paths can be chosen from the keyboard, in the graph or
   from a list, and the page says which version and path it shows (#388).
 - The error for single-edge edits of a multigraph had a line break and spaces in the middle.

@@ -31,12 +31,12 @@ const S = {
   positions: new Map(),
   selected: [], // a node, or the two ends of an edge (the same node twice for a loop)
   cursor: null, // the node where the Tab key enters the graph
-  marks: emptyMarks(),
+  marks: emptyMarks(), // of the last query or algorithm
   cache: new Map(), // snapshot handle -> content
   diffs: new Map(), // "old->new" -> diff
   derived: new Set(), // handles of operator results not kept as branches
   resultDerived: null, // the operator result the algorithm panel shows (kept until the next run)
-  index: null,
+  index: null, // the live index: { index, version, branch, kind, source, marks }, marks until they are cleared
   order: 0,
   transform: { x: 0, y: 0, k: 1 },
 };
@@ -92,6 +92,9 @@ const fill = (form, name, text) => { field(form, name).value = fieldText(text); 
 const head = (branch = S.branch) => S.commits.get(S.branches.get(branch));
 const viewed = () => (S.view?.derived ? S.view.derived : S.commits.get(S.view?.version));
 const isHeadView = () => !S.view?.derived && S.view?.version === S.branches.get(S.branch);
+/** What is drawn over a version: the marks of the last run if it was on that version, or else those of
+ * the live index if it is at that version. */
+const marksOn = (version) => [S.marks, S.index?.marks].find((marks) => marks?.version === version) ?? emptyMarks(version);
 
 function remember(summary, extra = {}) {
   const rec = { ...summary, branch: S.branch, mergeOf: null, order: S.order++, ...extra };
@@ -355,7 +358,6 @@ function viewDerived(summary, title) {
   S.view = { derived: summary, title, home: S.view.home ?? { positions, transform } };
   S.positions = new Map(positions);
   S.compare = null;
-  S.marks = emptyMarks();
   collectDerived(summary.snapshot);
   relayout(false);
   refreshView();
@@ -371,9 +373,6 @@ function draw() {
 function refreshView() {
   const rec = viewed();
   if (!rec) return;
-  // The live index draws its overlay whenever its own version is viewed (and nothing newer was
-  // computed on that version); other versions show no marks of another version.
-  if (S.index && S.index.version === rec.version && S.marks.version !== rec.version) S.marks = indexMarks();
   draw();
   renderTitle();
   renderBanner();
@@ -860,6 +859,7 @@ function relayout(animate = true) {
     fit();
     return;
   }
+  if (S.marks.layout) S.marks = emptyMarks(S.marks.version); // the canvas has another layout now
   let layout;
   try {
     layout = cg.run(rec.snapshot, rec.nodes <= 60 ? "kamada_kawai_layout" : "spring_layout", rec.nodes <= 60 ? { weighted: false } : { seed: 1, iterations: 120 });
@@ -945,8 +945,7 @@ function render() {
   const rec = viewed();
   if (!rec) return;
   const m = model();
-  // Marks computed on another version (before a checkout, a scrub or a commit) are not drawn.
-  const marks = S.marks.version === rec.version ? S.marks : emptyMarks(rec.version);
+  const marks = marksOn(rec.version);
   const values = marks.values;
   // Exact extremes for the legend; approximate numbers only place values on the color and radius
   // scale (distinct 64-bit values may share a color, never a label).
@@ -1513,12 +1512,6 @@ function logIndex(label, info) {
     info.error_bound !== undefined ? h("div", { class: "stats" }, `L1 error bound ${info.error_bound.toExponential(2)}`) : null));
 }
 
-function indexOverlay() {
-  if (!S.index) return;
-  S.marks = indexMarks();
-  render();
-}
-
 /** What the live index maintains, in words. */
 function indexName({ kind, source }) {
   if (kind === "shortest_paths") return `shortest paths from ${fieldText(source)}`;
@@ -1533,7 +1526,6 @@ function renderIndexState() {
 function indexMarks() {
   const data = cg.call("index_read", { index: S.index.index });
   const marks = emptyMarks(S.index.version);
-  marks.ofIndex = true;
   if (S.index.kind === "shortest_paths") {
     const directed = S.commits.get(S.index.version)?.directed ?? viewed().directed;
     marks.values = new Map(data.distances);
@@ -1581,11 +1573,12 @@ function buildIndex() {
   }
   dropIndex();
   S.index = { ...info, kind, source, branch: S.branch };
+  S.index.marks = indexMarks();
+  S.marks = emptyMarks(); // the index is newer than the last run
   if (kind === "shortest_paths") $("index-source").value = fieldText(source);
   logIndex(`${indexName(S.index)}, built on “${rec.message}”`, info);
   renderIndexState();
   viewVersion(rec.version);
-  indexOverlay();
   setStatus(`Index built on the head of “${S.branch}”. Commit, merge or revert on this branch to watch it update.`);
 }
 
@@ -1597,6 +1590,7 @@ function advanceIndex(rec) {
     const info = cg.call("index_at", { index: S.index.index, snapshot: rec.snapshot });
     cg.release([], [S.index.index]);
     S.index = { ...S.index, ...info };
+    S.index.marks = indexMarks();
     logIndex(rec.message || "(no message)", info);
     return "";
   } catch (e) {
@@ -1613,7 +1607,6 @@ function advanceIndex(rec) {
 function dropIndex() {
   if (S.index) cg.release([], [S.index.index]);
   S.index = null;
-  if (S.marks.ofIndex) S.marks = emptyMarks();
   renderIndexState();
 }
 
@@ -1814,7 +1807,13 @@ function setup(version) {
   $("zoom-in").addEventListener("click", () => zoom(1.25));
   $("zoom-out").addEventListener("click", () => zoom(0.8));
   $("fit").addEventListener("click", fit);
-  $("clear-highlight").addEventListener("click", () => { S.marks = emptyMarks(); S.compare = null; S.selected = []; refreshView(); });
+  $("clear-highlight").addEventListener("click", () => {
+    S.marks = emptyMarks();
+    if (S.index) S.index.marks = null; // it draws again when it has followed the next commit
+    S.compare = null;
+    S.selected = [];
+    refreshView();
+  });
   $("show-weights").addEventListener("change", render);
   $("show-labels").addEventListener("change", render);
   $("query-examples").replaceChildren(...QUERIES.map(([title], i) => h("option", { value: i }, title)));

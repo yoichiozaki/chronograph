@@ -413,6 +413,45 @@ async function useSelection({ evaluate, check, key }) {
   check("without a selection the page says whose arguments they are", none[1] === '{"source": "a", "target": "c"}' && none[4] === "No node is selected, so the arguments are what the page proposes.", JSON.stringify(none));
 }
 
+/** Marks belong to a run or to the live index, and to one version. What is cleared stays away. */
+async function marks({ evaluate, check }) {
+  await evaluate(`act.sample("rail"); $("#tab-index").click()`);
+  await evaluate(`act.marks = () => [$("#legend").textContent.replace(/(\\(index\\)|^shortest_path).*/, "$1"), all("#canvas .edge.marked, #canvas .edge.path, #canvas .node .value").length > 0]`);
+  await evaluate(`act.look = (which) => { const rows = all("#graph-log .commit"); const row = which === "head" ? rows.find((r) => r.getAttribute("aria-label").includes("head of main")) : rows.at(-1); row.dispatchEvent(new MouseEvent("click")); }`);
+  const nothing = ["Marks from queries, algorithms, diffs and indexes appear here.", false];
+  const ofIndex = ["distance from Tokyo (index)", true];
+  const cleared = await evaluate(`(() => {
+    $("#index-source").value = "Tokyo"; $("#build-index").click();
+    const steps = [act.marks()];
+    $("#clear-highlight").click();
+    steps.push(act.marks());
+    act.look("oldest"); act.look("head");
+    steps.push(act.marks());
+    act.submit("#form-node", "add", { node: "Haneda", attrs: "" });
+    steps.push(act.marks()[1], act.handles().indexes, $("#index-state").textContent.replace(/, at .*/, ""));
+    act.commit();
+    steps.push(act.marks(), $("#index-log").children.length);
+    return steps;
+  })()`);
+  check("marks of the live index that are cleared stay away until it follows a commit", same(cleared, [ofIndex, nothing, nothing, false, 1, "Following “main”: shortest paths from Tokyo", ofIndex, 2]), JSON.stringify(cleared));
+  const both = await evaluate(`(() => {
+    const steps = [];
+    act.look("oldest");
+    $("#algorithm").value = "shortest_path"; $("#algorithm-args").value = '{"source": "Tokyo", "target": "Nagoya"}'; $("#run-algorithm").click();
+    steps.push(act.marks());
+    act.look("head"); steps.push(act.marks());
+    act.look("oldest"); steps.push(act.marks());
+    $("#clear-highlight").click(); steps.push(act.marks());
+    act.look("head"); steps.push(act.marks());
+    $("#drop-index").click();
+    return steps;
+  })()`);
+  check("a look at the version of the index leaves the marks of a run on another one alone", same(both, [["shortest_path", true], ofIndex, ["shortest_path", true], nothing, nothing]), JSON.stringify(both));
+  const layout = await evaluate(`(async () => { $("#algorithm").value = "circular_layout"; $("#algorithm-args").value = "{}"; $("#run-algorithm").click(); const says = $("#legend").textContent; await new Promise((r) => setTimeout(r, 700)); $("#relayout").click(); await new Promise((r) => setTimeout(r, 700)); return [says, $("#legend").textContent]; })()`);
+  check("the legend names a layout only as long as the canvas has it", same(layout, ["circular_layout applied to the canvas", nothing[0]]), JSON.stringify(layout));
+  await evaluate(`$("#tab-edit").click()`);
+}
+
 await browserChecks(page, async (t) => {
   const { evaluate, until, check } = t;
   const engine = await load(readFileSync(join(site, "playground", "chronograph.wasm")));
@@ -592,6 +631,8 @@ await browserChecks(page, async (t) => {
   await evaluate(`$("#index-source").value = "Hakata"; $("#build-index").click(); $("#tab-edit").click()`);
   const stopped = await evaluate(`(() => { act.submit("#form-node", "remove", { node: "Hakata" }); const text = act.commit(); return [text, act.handles().indexes, $("#index-state").textContent, $("#legend").textContent]; })()`);
   check("an index that cannot follow stops, and the page says why", stopped[0].startsWith("Committed") && stopped[0].includes("stopped: SourceMissingError") && stopped[1] === 0 && stopped[2].startsWith("No index") && !stopped[3].includes("(index)"), JSON.stringify(stopped));
+
+  await marks(t);
 
   // --- The tools are tabs: one stop of the Tab key, the arrow keys between them, named panels.
   await evaluate(`act.sample("rail")`);
