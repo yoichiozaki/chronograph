@@ -2258,8 +2258,9 @@ order.
     - **A new node gets a free place where the user looks**: beside its neighbours, or else in the middle
       of the view, at a distance at which neither it nor its name covers another. The view stays unless
       the node would be outside of it. A graph that an algorithm has built has places and a view of its
-      own, so the way back leads to the former ones. Rejected: random places (some were outside, some on
-      top of each other), and showing the whole graph after every node (the user's own view would be
+      own, so the way back leads to the former ones. A layout that is still moving the nodes gives way
+      to the user, who may drag one or zoom meanwhile. Rejected: random places (some were outside, some
+      on top of each other), and showing the whole graph after every node (the user's own view would be
       gone).
 96. **Exact programs at the speed of floating point, solved again from a basis (#459, #269).** Decision
     67 left a plain simplex behind, which took minutes for a concurrent flow on a 30 × 30 grid, and a

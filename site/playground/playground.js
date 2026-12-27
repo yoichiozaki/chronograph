@@ -870,7 +870,12 @@ function relayout(animate = true) {
   applyLayout(layout, animate);
 }
 
+let motion = null; // the layout that is being applied: { view }, the view as the page has left it
+
+/** Moves the nodes to the places of a layout and shows the whole graph. What the user does meanwhile
+ * comes later, so a node that is dragged stays there, and so does a view that is moved or zoomed. */
 function applyLayout(pairs, animate = true) {
+  motion = null;
   const scale = 300 * Math.max(1, Math.sqrt(pairs.length / 30));
   const target = new Map(pairs.map(([id, [x, y]]) => [id, { x: x * scale, y: y * scale }]));
   if (!animate) {
@@ -879,20 +884,27 @@ function applyLayout(pairs, animate = true) {
     fit();
     return;
   }
-  const start = new Map([...target.keys()].map((id) => [id, { ...(S.positions.get(id) ?? target.get(id)) }]));
-  const t0 = performance.now();
   const { positions } = S;
+  const start = new Map(positions);
+  const last = new Map(positions); // where the steps have put the nodes
+  const t0 = performance.now();
+  const mine = { view: S.transform };
+  motion = mine;
   const step = (now) => {
-    if (S.positions !== positions) return; // another graph has taken the place of this one
+    if (motion !== mine || S.positions !== positions) return; // another layout or another graph has come
     const t = Math.min(1, (now - t0) / 500);
     const ease = t * (2 - t);
     for (const [id, p] of target) {
-      const s = start.get(id);
-      S.positions.set(id, { x: s.x + (p.x - s.x) * ease, y: s.y + (p.y - s.y) * ease });
+      if (positions.get(id) !== last.get(id)) continue;
+      const s = start.get(id) ?? p;
+      const place = { x: s.x + (p.x - s.x) * ease, y: s.y + (p.y - s.y) * ease };
+      positions.set(id, place);
+      last.set(id, place);
     }
     render();
-    if (t < 1) requestAnimationFrame(step);
-    else fit();
+    if (t < 1) return requestAnimationFrame(step);
+    if (S.transform === mine.view) fit();
+    motion = null;
   };
   requestAnimationFrame(step);
 }
@@ -1116,6 +1128,7 @@ function fit() {
   const pad = Math.min(60, w / 4, hgt / 4); // a low canvas needs room for more than the margins
   const k = Math.min(2, Math.min((w - 2 * pad) / Math.max(1, maxX - minX), (hgt - 2 * pad) / Math.max(1, maxY - minY)));
   S.transform = { k, x: w / 2 - ((minX + maxX) / 2) * k, y: hgt / 2 - ((minY + maxY) / 2) * k };
+  if (motion) motion.view = S.transform;
   render();
 }
 

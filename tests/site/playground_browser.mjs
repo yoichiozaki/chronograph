@@ -373,6 +373,49 @@ async function places({ evaluate, check, emulate, mouse }) {
   await derive();
   await press("Start a branch from it");
   check("a branch that starts from the derived graph looks like it", same(await look(), derived), JSON.stringify([derived, await look()]));
+
+  // A layout moves the nodes for half a second. What happens meanwhile comes later.
+  await evaluate(`act.sample("rail")`);
+  const moving = await evaluate(`(async () => {
+    const canvas = $("#canvas");
+    const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+    const node = (id) => all("#canvas .node").find((n) => n.dataset.id === id);
+    const where = () => all("#canvas .node").map((n) => n.getAttribute("transform").replace(/\\d+\\.\\d+/g, (x) => Math.round(x)));
+    const view = () => $("#world").getAttribute("transform");
+    const settled = async () => {
+      for (let before, now = ""; before !== now; now = JSON.stringify([where(), view()])) {
+        before = now;
+        for (let i = 0; i < 5; i++) await new Promise(requestAnimationFrame);
+        await wait(50);
+      }
+    };
+    const circle = async () => { $("#algorithm").value = "circular_layout"; $("#algorithm-args").value = "{}"; $("#run-algorithm").click(); };
+    await circle(); await settled();
+    const round = where();
+    $("#relayout").click(); await settled();
+    const calm = [where(), view()];
+    await circle(); $("#relayout").click(); await settled();
+    const last = [where(), view()];
+
+    await circle(); await settled();
+    $("#relayout").click(); await wait(150);
+    canvas.setPointerCapture = () => {}; // which there is only for a real pointer
+    const dot = node("Tokyo").querySelector(".dot").getBoundingClientRect();
+    const fire = (type, on, d) => on.dispatchEvent(new PointerEvent(type, { bubbles: true, pointerId: 1, clientX: dot.left + d, clientY: dot.top + d }));
+    fire("pointerdown", node("Tokyo").querySelector(".dot"), 0); fire("pointermove", canvas, 70); fire("pointerup", canvas, 70);
+    delete canvas.setPointerCapture;
+    const dropped = node("Tokyo").getAttribute("transform");
+    await settled();
+    const dragged = [node("Tokyo").getAttribute("transform") === dropped, where().filter((p, i) => p !== calm[0][i]).length];
+
+    await circle(); await settled();
+    $("#relayout").click(); await wait(150);
+    $("#zoom-in").click();
+    const zoomed = view();
+    await settled();
+    return { moved: round.filter((p, i) => p !== calm[0][i]).length, last: JSON.stringify(last) === JSON.stringify(calm), dragged, zoomed: view() === zoomed, there: where().filter((p, i) => p !== calm[0][i]).length };
+  })()`);
+  check("a node that is dragged and a view that is zoomed while a layout moves the nodes stay, and the last of two layouts wins", moving.moved > 20 && moving.last && same(moving.dragged, [true, 1]) && moving.zoomed && moving.there === 0, JSON.stringify(moving));
   for (const size of [[320, 256], [320, 180], [341, 160]]) {
     await emulate({ size });
     await evaluate(`act.sample("rail")`);
