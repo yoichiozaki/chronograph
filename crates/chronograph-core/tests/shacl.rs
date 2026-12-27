@@ -2404,6 +2404,15 @@ fn queries_read_what_a_reasoner_entails_from_its_graphs() {
         );
         check_equal_to_materialized(&v, data);
     }
+    // The entailment that bob is a person joins an edge that weighs less than a triple.
+    let (bob, person) = (ex("bob"), ex("Person"));
+    let none = Vec::<(&str, Value)>::new();
+    let mut g = v.snapshot().branch();
+    g.add_parallel_edge(&bob, &person, Some("urn:route urn:costs"), 0, none)
+        .unwrap();
+    let reasoner = v.reasoner().unwrap().at(&g.commit("a route")).unwrap();
+    let v = Validator::from_reasoner(&reasoner, &shapes, UpdatePolicy::Dynamic).unwrap();
+    assert_eq!(untitled(&v), ["bob logic"]);
 }
 
 #[test]

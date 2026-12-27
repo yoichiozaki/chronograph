@@ -1,13 +1,13 @@
 //! The reasoner: a Datalog index of a profile's rules over the RDF view of a snapshot.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::sync::Arc;
 
 use crate::attrs::{Attrs, Value};
 use crate::datalog::{Comparison, Datalog, DatalogOptions, DatalogStats, Facts, StepKind, Term};
 use crate::error::{Error, Result};
-use crate::graph::{Graph, Snapshot};
+use crate::graph::Snapshot;
 use crate::multi::record;
 use crate::rdf::mapping::edge_key;
 use crate::rdf::{Graphs, RdfView};
@@ -683,49 +683,18 @@ impl Reasoner {
     /// the triples it has. `InvalidArgument` for a name that is no IRI and no blank node.
     pub fn materialize_into(&self, graph: Option<&str>, message: &str) -> Result<Snapshot> {
         Graphs::union([graph])?;
-        let view = RdfView::new(self.snapshot())?;
-        let mut inferred = self.inferred();
-        inferred.retain(|(s, p, o)| !view.contains(s, p, o, graph));
+        let marked = Attrs::from([(INFERRED_ATTRIBUTE.into(), Value::Bool(true))]);
+        let marked = record(1, Arc::new(marked));
+        let inferred = self.inferred();
+        // Millions of triples share a few predicates.
+        let mut keys: HashMap<&str, Arc<str>> = HashMap::new();
+        let edges = inferred.iter().map(|(s, p, o)| {
+            let key = keys.entry(p).or_insert_with(|| edge_key(p, graph).into());
+            (s, o, key.clone(), marked.clone())
+        });
+        let edges: Vec<_> = edges.collect();
         let mut g = self.snapshot().branch();
-        let marked: Arc<Attrs> = Arc::new(Attrs::from_iter([(
-            Arc::<str>::from(INFERRED_ATTRIBUTE),
-            Value::Bool(true),
-        )]));
-        let rec = record(1, marked);
-        let mut nodes: BTreeSet<&str> = BTreeSet::new();
-        for (s, _, o) in &inferred {
-            for n in [s.as_str(), o.as_str()] {
-                if !g.has_node(n) {
-                    nodes.insert(n);
-                }
-            }
-        }
-        let mut pairs: BTreeMap<(&str, &str), Vec<&str>> = BTreeMap::new();
-        for (s, p, o) in &inferred {
-            pairs.entry((s, o)).or_default().push(p);
-        }
-        let add = |g: &mut Graph| {
-            g.add_nodes(nodes.iter().copied())?;
-            let mut added: Vec<(&str, &str, u64)> = Vec::new();
-            let mut reweighed: Vec<(&str, &str, u64)> = Vec::new();
-            for &(s, o) in pairs.keys() {
-                if !g.has_edge(s, o) {
-                    added.push((s, o, 1));
-                } else if g.weight(s, o)? != 1 {
-                    reweighed.push((s, o, 1));
-                }
-            }
-            g.add_edges(added)?;
-            g.set_weights(reweighed)?;
-            let mut records: Vec<(&str, &str, Arc<str>, Value)> = Vec::new();
-            for ((s, o), ps) in &pairs {
-                for p in ps {
-                    records.push((s, o, edge_key(p, graph).into(), rec.clone()));
-                }
-            }
-            g.set_edge_attrs(records)
-        };
-        g.transaction(|g| g.unlocked(add))?;
+        g.add_records(&edges)?;
         Ok(g.commit(message))
     }
 }

@@ -2882,6 +2882,46 @@ fn integration_records_provenance_and_builds_a_taxonomy() {
     ));
 }
 
+#[test]
+fn what_is_written_keeps_the_smallest_weight_of_a_pair() {
+    let none = Vec::<(&str, Value)>::new;
+    let (a, b) = (id(":a"), id(":b"));
+    let between = |s: &Snapshot| s.parallel_edges_between(&a, &b).unwrap();
+    // `before` with one triple more, of weight 1, between the nodes `a` and `b`.
+    let check = |before: &Snapshot, after: &Snapshot, key: &str| {
+        let (old, mut new) = (between(before), between(after));
+        let least = new.iter().map(|e| e.weight).min();
+        assert_eq!(after.weight(&a, &b).ok(), least);
+        let added = new.iter().position(|e| &*e.key == key).unwrap();
+        assert_eq!(new.remove(added).weight, 1);
+        assert_eq!(new, old);
+        let read = Snapshot::from_bytes(&after.to_bytes()).unwrap();
+        assert_eq!(read.content_digest(), after.content_digest());
+    };
+    let (p, q) = (id(":p"), id(":q"));
+    let other = snapshot(&[(":a", ":q", ":b")], &[]);
+    for least in [0, 1, 5] {
+        // The triple that the new one follows from, and an edge of a graph that nobody reads.
+        for triple in [least, 1] {
+            let mut g = Graph::new_multi(true);
+            add(&mut g, ":p", "rdfs:subPropertyOf", ":q");
+            add(&mut g, ":a", ":p", ":b");
+            g.set_parallel_edge(&a, &b, &p, triple, none()).unwrap();
+            let route = Some("urn:route urn:costs");
+            g.add_parallel_edge(&a, &b, route, least, none()).unwrap();
+            let s = g.commit("");
+            let r = reason(&s, Profile::Rdfs);
+            check(&s, &r.materialize("").unwrap(), &q);
+            for graph in ["urn:costs", "urn:new"] {
+                let m = r.materialize_into(Some(graph), "").unwrap();
+                check(&s, &m, &edge_key(&q, Some(graph)));
+            }
+            let out = integrate(&s, &other, &[], &IntegrateOptions::new()).unwrap();
+            check(&s, &out.snapshot, &q);
+        }
+    }
+}
+
 /// Unions and intersections, a list in an anonymous class, and lists that name no class.
 fn set_axioms(ns: &str) -> Snapshot {
     let doc = format!(

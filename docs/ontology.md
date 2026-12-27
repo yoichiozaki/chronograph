@@ -346,7 +346,8 @@ snapshot plus every inferred triple, in the graph the reasoner reads, as a paral
 attribute `inferred: True` (`INFERRED_ATTRIBUTE` in Rust), which RDF serialization writes as the
 annotation `{| attr:inferred true |}`. Its diff from the reasoner's version is exactly
 `inferred()`. `graph=` names another graph to write to (`None` for the default graph), whose
-triples stay as they are.
+triples stay as they are. So do all other edges, and between two nodes the smallest weight of their
+[parallel edges](semantics.md#multigraphs) counts as before.
 
 **Validation.** `shacl.validator(reasoner, shapes)` validates everything that the reasoner entails
 against [SHACL shapes](shacl.md#validating-what-an-ontology-entails) and follows its versions, without

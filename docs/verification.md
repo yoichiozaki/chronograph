@@ -317,6 +317,7 @@ mutant and requires its named test to fail. `--shard 2/4` runs the second of fou
 | a serializable update compares with a re-read tip (lost update) | `update_reruns_after_a_concurrent_write` |
 | a multigraph projects the most expensive parallel edge | `projection_is_the_cheapest_parallel_edge` |
 | a batch of cheaper parallel edges leaves the projected weight as it was | `projection_is_the_cheapest_parallel_edge` |
+| an inferred or integrated triple gives its weight to a pair that has a cheaper edge | `ontology::tests::what_is_written_keeps_the_smallest_weight_of_a_pair` (core unit) |
 | multigraph change sets are applied to the projected edges directly | `multigraph_merges_recompute_the_projection` |
 | a query binds the same edge twice in one MATCH | `query_relationships_are_used_once` |
 | variable-length patterns stop at their minimum length | `query_variable_length_reaches_the_maximum` |

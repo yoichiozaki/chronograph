@@ -1928,6 +1928,73 @@ fn a_batch_of_parallel_edges_writes_each_pair_once() {
 }
 
 #[test]
+fn records_are_added_with_their_nodes_and_every_key_once() {
+    use crate::graph::work::{EDGE_ATTRS_WRITTEN as RECORDS, take};
+    let record = |weight: u64| crate::multi::record(weight, crate::attrs::empty_attrs());
+    let edge = |u, v, key: &str, weight| (u, v, Arc::from(key), record(weight));
+    for directed in [true, false] {
+        let mut g = Graph::new_multi(directed);
+        g.add_nodes(["a", "b"]).unwrap();
+        g.add_parallel_edge("a", "b", Some("k"), 4, NO_ATTRS)
+            .unwrap();
+        let base = g.commit("base");
+        let mut w = base.branch();
+        let edges = [
+            edge("a", "b", "k", 0),
+            edge("d", "a", "new", 3),
+            edge("a", "d", "new", 2),
+            edge("a", "b", "cheap", 1),
+            edge("a", "b", "cheap", 0),
+        ];
+        take(&RECORDS);
+        w.add_records(&edges).unwrap();
+        // What a pair has already stays: from before, or from an edge before in the list.
+        assert_eq!(w.weight("a", "b"), Ok(1));
+        assert_eq!(w.weight("d", "a"), Ok(3));
+        assert!(w.has_edge("a", "d"));
+        assert_eq!(take(&RECORDS), if directed { 4 } else { 3 });
+        let next = w.commit("");
+        let change = diff(&base, &next).unwrap();
+        let expected = if directed { 3 } else { 2 };
+        assert_eq!(change.edge_attr_changes.len(), expected);
+        assert_eq!(change.added_nodes, ["d".into()]);
+        // Nothing new writes nothing.
+        w.add_records(&edges).unwrap();
+        assert_eq!(take(&RECORDS), 0);
+        assert!(diff(&next, &w.commit("")).unwrap().is_empty());
+    }
+    let mut simple = Graph::directed();
+    let refused = simple.add_records(&[edge("a", "b", "k", 1)]);
+    assert_eq!(refused, Err(Error::RequiresMultigraph));
+    assert_eq!(simple.node_count(), 0);
+}
+
+#[test]
+fn a_projected_edge_with_a_wrong_weight_is_noticed() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    for first in [true, false] {
+        let mut g = Graph::new_multi(false);
+        g.add_nodes(["a", "b", "c"]).unwrap();
+        g.add_parallel_edge("b", "a", None, 3, NO_ATTRS).unwrap();
+        assert!(g.is_projection(None));
+        if !first {
+            g.commit("a version to compare with");
+        }
+        let wrong = |g: &mut Graph, edit: fn(&mut Graph) -> crate::Result<()>| {
+            g.unlocked(edit).unwrap();
+            assert!(!g.is_projection(None));
+            let commit = catch_unwind(AssertUnwindSafe(|| g.commit("wrong")));
+            assert_eq!(commit.is_err(), cfg!(debug_assertions));
+        };
+        wrong(&mut g, |g| g.set_weight("a", "b", 1));
+        // An edge that nothing stands for.
+        g.unlocked(|g| g.set_weight("a", "b", 3)).unwrap();
+        assert!(g.is_projection(None));
+        wrong(&mut g, |g| g.add_edge("a", "c", 1));
+    }
+}
+
+#[test]
 fn a_statement_that_creates_parallel_edges_writes_their_pair_once() {
     use crate::graph::work::{EDGE_ATTRS_WRITTEN as RECORDS, take};
     let mut g = Graph::new_multi(true);

@@ -403,6 +403,14 @@ MUTATIONS = [
         "projection_is_the_cheapest_parallel_edge",
     ),
     Mutation(
+        "an inferred or integrated triple gives its weight to a pair that has a cheaper edge",
+        MULTI,
+        "                Some((w, _)) if p.least < w => {",
+        "                Some((w, _)) if p.least != w => {",
+        "ontology::tests::what_is_written_keeps_the_smallest_weight_of_a_pair",
+        target="lib",
+    ),
+    Mutation(
         "multigraph change sets are applied to the projected edges directly",
         MERGE,
         "        if self.lineage.multi && !self.unlocked {",

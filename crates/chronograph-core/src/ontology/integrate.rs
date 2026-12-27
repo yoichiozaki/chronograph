@@ -1,7 +1,7 @@
 //! Integration of two ontologies through an alignment: the union of their triples plus the
 //! correspondences with their provenance, a taxonomy view and a report.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use crate::attrs::{Attrs, Value};
@@ -9,7 +9,7 @@ use crate::error::{Error, Result};
 use crate::graph::{Graph, Snapshot};
 use crate::multi::record;
 use crate::rdf::dataset::relabel_id;
-use crate::rdf::mapping::{edge_key, standardize_apart};
+use crate::rdf::mapping::{edge_key, plain_record, standardize_apart};
 use crate::rdf::{RdfQuad, RdfView};
 
 use super::align::{Correspondence, Entities, Vocabulary, entities};
@@ -22,53 +22,8 @@ use super::{OWL_NOTHING, OWL_THING};
 /// `attr:confidence`, `attr:matcher` and `attr:provenance`.
 pub const PROVENANCE_ATTRIBUTES: [&str; 3] = ["confidence", "matcher", "provenance"];
 
+/// Triples as parallel edges: `(subject, object, key, record)`.
 type Records = Vec<(Arc<str>, Arc<str>, Arc<str>, Value)>;
-
-/// Adds parallel edges `(subject, object, key, record)` to a directed multigraph, creating the
-/// nodes they need; keys already present between two nodes are left as they are.
-fn add_records(g: &mut Graph, items: Records) -> Result<usize> {
-    let mut nodes: BTreeSet<Arc<str>> = BTreeSet::new();
-    for (s, o, _, _) in &items {
-        for n in [s, o] {
-            if !g.has_node(n) {
-                nodes.insert(n.clone());
-            }
-        }
-    }
-    let mut fresh: Records = Vec::with_capacity(items.len());
-    let mut seen: HashSet<(Arc<str>, Arc<str>, Arc<str>)> = HashSet::with_capacity(items.len());
-    for item in items {
-        let (s, o, k) = (&item.0, &item.1, &item.2);
-        let exists = g.has_node(s)
-            && g.has_node(o)
-            && g.has_edge(s, o)
-            && g.edge_attrs(s, o)?.contains_key(&**k);
-        if !exists && seen.insert((s.clone(), o.clone(), k.clone())) {
-            fresh.push(item);
-        }
-    }
-    let added = fresh.len();
-    g.unlocked(|g| {
-        g.add_nodes(nodes.iter().map(|n| &**n))?;
-        let mut pairs: BTreeSet<(&str, &str)> = BTreeSet::new();
-        let mut reweighed: BTreeSet<(&str, &str)> = BTreeSet::new();
-        for (s, o, _, _) in &fresh {
-            if !g.has_edge(s, o) {
-                pairs.insert((s, o));
-            } else if g.weight(s, o)? != 1 {
-                reweighed.insert((s, o));
-            }
-        }
-        g.add_edges(pairs.iter().map(|(s, o)| (*s, *o, 1)))?;
-        g.set_weights(reweighed.iter().map(|(s, o)| (*s, *o, 1)))?;
-        g.set_edge_attrs(
-            fresh
-                .iter()
-                .map(|(s, o, k, r)| (&**s, &**o, k.clone(), r.clone())),
-        )
-    })?;
-    Ok(added)
-}
 
 /// The quads of `b` for the RDF merge with `a`, with new labels for the blank nodes of `b` that
 /// have the label of another blank node of `a` (see [`standardize_apart`]).
@@ -86,7 +41,10 @@ fn records(s: &Snapshot, new: impl Fn(&str) -> Arc<str>) -> Result<Records> {
     let quads = RdfView::new(s)?.quads().into_iter();
     let quads = quads.map(|q| {
         let key = edge_key(q.predicate(), q.graph().map(&new).as_deref());
-        let rec = record(1, q.annotations().clone());
+        let rec = match q.annotations().is_empty() {
+            true => plain_record(),
+            false => record(1, q.annotations().clone()),
+        };
         (new(q.subject()), new(q.object()), key.into(), rec)
     });
     Ok(quads.collect())
@@ -99,7 +57,7 @@ pub(crate) fn union(a: &Snapshot, b: &Snapshot) -> Result<Snapshot> {
     let mut items = records(a, |id| id.into())?;
     items.extend(quads_to_add(a, b)?);
     let mut g = Graph::new_multi(true);
-    add_records(&mut g, items)?;
+    g.add_records(&items)?;
     Ok(g.commit("ontologies"))
 }
 
@@ -306,7 +264,7 @@ pub fn integrate(
     let reasoning = &options.repair_options;
     // As a transaction: if the limits of reasoning are too tight, `a`'s lineage forgets the new IDs.
     let (snapshot, reasoner, taxonomy, mut report) = a.branch().transaction(|g| {
-        add_records(g, items)?;
+        g.add_records(&items)?;
         let snapshot = g.commit(&options.message);
         let reasoner = Reasoner::build_with(&snapshot, reasoning.profile, reasoning.datalog())?;
         let (taxonomy, report) = taxonomy(&reasoner, a, b)?;
