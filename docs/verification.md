@@ -432,7 +432,7 @@ ten. A mutant that is ended at its limit is not caught, whatever its test had pr
 | Datalog deletion keeps a fact supported by premises of its own rank | `datalog_facts_that_only_support_each_other_are_deleted` |
 | Datalog deletion does not recheck the facts derived through a deleted fact | `datalog_deletions_reach_facts_derived_through_deleted_ones` |
 | Datalog counting reads every other literal in the new version (joint changes counted twice) | `datalog_counting_counts_a_derivation_gained_twice_once` |
-| a Datalog update goes on however much of a recursive relation it undoes | `an_update_that_undoes_most_of_a_result_gives_up_early` (`tests/datalog.rs`) |
+| a Datalog update undoes a recursive relation until that has cost as much as a full evaluation | `an_update_that_undoes_most_of_a_result_gives_up_early` (`tests/datalog.rs`) |
 | a Datalog update judges a wave of deletions by the first facts in it | `facts_with_many_derivations_are_worth_checking` (`tests/datalog.rs`) |
 | a Datalog update takes the derivations that a join gains for losses | `an_update_gives_up_on_a_join_that_loses_most_derivations_not_on_one_that_gains_them` (`tests/datalog.rs`) |
 | a Datalog update reads a relation for every change that joins with nothing, without end | `an_update_stops_when_it_reads_a_relation_for_every_change_in_vain` (`tests/datalog.rs`) |

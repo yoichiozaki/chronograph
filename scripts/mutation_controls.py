@@ -1114,7 +1114,7 @@ MUTATIONS = [
         "datalog_counting_counts_a_derivation_gained_twice_once",
     ),
     Mutation(
-        "a Datalog update goes on however much of a recursive relation it undoes",
+        "a Datalog update undoes a recursive relation until that has cost as much as a full evaluation",
         DATALOG_FORECAST,
         "        if rest > left || spent > whole {",
         "        if false && rest > left {",

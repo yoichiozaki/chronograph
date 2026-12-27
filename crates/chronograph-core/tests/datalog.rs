@@ -2514,7 +2514,8 @@ fn facts_gained_are_no_reason_to_rebuild() {
 #[test]
 fn an_update_that_undoes_most_of_a_result_gives_up_early() {
     // Three cuts leave a quarter of the 79,800 facts. Deleting the others one by one takes longer
-    // than deriving that quarter, which shows after some of them.
+    // than deriving that quarter, which shows after some of them, and long before the deletions have
+    // cost as much as a full evaluation (17,280 facts and a third of the work).
     let mut g = Graph::directed();
     add_paths(&mut g, 0..1, 400);
     let d = dynamic(&g.commit("path"), TC);
@@ -2529,9 +2530,9 @@ fn an_update_that_undoes_most_of_a_result_gives_up_early() {
             && reason.contains("of its 79800 facts have lost a derivation so far"),
         "{reason}"
     );
-    assert!(s.overdeleted_facts < 79_800 / 4, "{s:?}");
+    assert!(s.overdeleted_facts < 79_800 / 6, "{s:?}");
     assert!(
-        s.work - fresh.stats().work < d.stats().work / 3,
+        s.work - fresh.stats().work < d.stats().work / 4,
         "{s:?} against {:?}",
         fresh.stats()
     );
