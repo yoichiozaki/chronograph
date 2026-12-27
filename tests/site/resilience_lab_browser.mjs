@@ -1,10 +1,11 @@
 // Headless browser check of the Resilience Lab's playback on the built site (see browser.mjs).
 //
-//   node tests/site/resilience_lab_browser.mjs [site directory, default build/site]
+//   node tests/site/resilience_lab_browser.mjs [site directory, default build/site] [report.json ...]
 //
 // It watches the first replay play by itself, then works the time axis with the keyboard, the mouse,
 // a finger and the page's own buttons in every view that has one. What the map and the panel show is compared
-// with the report. The playback logic has tests of its own (resilience_lab.mjs).
+// with the report. The playback logic has tests of its own (resilience_lab.mjs). Further reports, made with
+// other parameters, are loaded in place of the site's: every view must have numbers for them, too.
 
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -479,4 +480,27 @@ await browserChecks(page, async (t) => {
   const touched = (await player("clock")) / (await player("timeline.seconds"));
   await t.touch("touchEnd");
   check("a finger drags the playhead without scrolling the page", Math.abs(touched - 0.76) < 0.03 && (await evaluate("scrollY")) === axis.top && !(await player("playing")), String(touched));
+
+  // Reports with other parameters: whatever the network and its events are, every view has numbers, the
+  // years begin with everything delivered, and the counters end with the losses of the report.
+  for (const file of process.argv.slice(3)) {
+    const raw = readFileSync(file, "utf8"), other = JSON.parse(raw);
+    const undo = await t.before(`const get = window.fetch; window.fetch = (...request) => (String(request[0]).endsWith("data.json") ? Promise.resolve(new Response(${JSON.stringify(raw)})) : get(...request));`);
+    await load("replay");
+    await undo();
+    const { odd } = await views(), wrong = [];
+    await press("#tab-replay");
+    for (const y of other.replay.years) {
+      await press(`[data-scenario="${y.id}"]`);
+      const shown = [];
+      for (const clock of ["0", "1e9"]) {
+        await evaluate(`window.lab.player.seek(${clock})`);
+        for (const name of ["unserved", "lost"]) shown.push(await live(`now.${name}`), await live(`plan.${name}`));
+      }
+      const expected = ["0", "0", "0", "0", "0", "0", ...y.lost.map((n) => fmt(n))];
+      const cost = `it costs ${fmt(y.lost[0])} pallet-days on today's network and ${fmt(y.lost[1])} with the plan`;
+      if (shown.join() !== expected.join() || !(await text("#panel p")).includes(cost)) wrong.push(`${y.id}: ${shown.join(" ")}`);
+    }
+    check(`${file}: numbers in every view, and the losses of the report`, odd.length + wrong.length === 0, JSON.stringify([odd.slice(0, 5), wrong]));
+  }
 });

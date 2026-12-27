@@ -81,7 +81,9 @@ proportion to population, and each links to its two nearest facilities. Trunk la
 neighbouring prefectures: expressways, tunnels and bridges (the only fixed link of a strait) and
 sea routes. Ten plants supply 115% of total demand (62,986 pallets per day). Trunk capacities grow
 with the population of both ends and are scaled to the smallest power of 1.25 that serves all
-demand, plus 25% headroom; a sea route carries half of an expressway.
+demand, plus 25% headroom; a sea route carries half of an expressway. While it is intact, the network
+serves all demand in every version, so whatever goes undelivered is the loss of an event; a run that
+finds it otherwise ends with an error.
 
 **Two layers in lockstep.** Chronograph stores one weight per edge, so every version of the
 network is a pair of snapshots committed together:
@@ -195,7 +197,11 @@ bottlenecks in series) keeps its shortfall unattributed.
 **History and projects** ([`plans.py`](../examples/resilience_lab/plans.py)). Seven quarterly
 commits on the main line (2025 Q2 to 2026 Q4) and 17 projects, each a branch of the latest
 version: new lanes, widened lanes, local stock points (new production arcs) and plant expansions.
-Two pairs are mutually exclusive because they change the same lanes differently.
+Two pairs are mutually exclusive because they change the same lanes differently. With other seeds and
+a small `--density`, some quarters would leave customers short before anything has happened: a depot
+closes, and the feeders of the next one are too thin for the points that move there. Such a quarter also
+widens the lanes in the way, those of the minimum cut, by what is missing, in the same commit, and its
+note says so. The default parameters need none of that.
 
 **Planner** ([`planning.py`](../examples/resilience_lab/planning.py),
 [`lab.py`](../examples/resilience_lab/lab.py)). The planner minimises the EAL on a stratified
@@ -500,6 +506,7 @@ own, put it next to the page as `data.json` and serve the site. The tests:
 node tests/site/resilience_lab.mjs                                             # the playback logic
 node tests/site/resilience_lab.mjs build/site/demo/resilience/data.json        # every event and year of a report, too
 node tests/site/resilience_lab_browser.mjs build/site                          # the built page in a local Chrome or Edge
+python tests/site/lab_reports.py                                               # small reports in build/lab, for both
 ```
 
 ## Limitations

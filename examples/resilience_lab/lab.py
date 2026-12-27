@@ -229,6 +229,14 @@ def _conflicts(exc: cg.MergeConflictError) -> list[dict[str, Any]]:
     return [seen[k] for k in sorted(seen)]
 
 
+def check_intact(network: Analyzer) -> Analyzer:
+    """``network``, if it serves all demand while nothing is damaged (``AssertionError`` otherwise):
+    whatever the report calls a loss is the loss of an event."""
+    if network.kpi.unserved:
+        raise AssertionError(f"{network.version.label}: undamaged, {network.kpi.unserved} pallets a day do not arrive")
+    return network
+
+
 def _stats(mode: str, stats: dict[str, object], keys: tuple[str, ...]) -> dict[str, object]:
     out: dict[str, object] = {"mode": mode, "reason": stats.get("reason")}
     out.update({k: stats[k] for k in keys if k in stats})
@@ -289,9 +297,9 @@ class Lab:
 
         # Quarter by quarter: the indexes advance incrementally along the main line.
         t = time.perf_counter()
-        analyzers: list[Analyzer] = [Analyzer(net.root, self.prefecture)]
+        analyzers: list[Analyzer] = [check_intact(Analyzer(net.root, self.prefecture))]
         for _, version, _ in quarters[1:]:
-            analyzers.append(analyzers[-1].advance(version, tel))
+            analyzers.append(check_intact(analyzers[-1].advance(version, tel)))
         quarter_reports = []
         for i, (quarter, version, touched) in enumerate(quarters):
             outcomes = self._assess(analyzers[i], events[: p.quarter_events])
@@ -377,7 +385,7 @@ class Lab:
         assert vafter is not None
         self._stage("annual figures (independent sample)", t)
         t = time.perf_counter()
-        final_analyzer = now.advance(plan.version, tel)
+        final_analyzer = check_intact(now.advance(plan.version, tel))
         final = self._assess(final_analyzer, events, check=True)
         main_after = main_planner.evaluate(main_base, portfolio, portfolio.version).plan
         assert main_after is not None

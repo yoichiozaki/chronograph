@@ -2495,6 +2495,16 @@ order.
       at most. The rank is given with the sum, the place in the chart follows it, and the replay's amount
       stands on its own. Rejected: ranking by the replayed loss (every one of 10,000 years would have to be
       followed day by day).
+    - **An intact network serves its customers (#571).** The Lab calls every pallet that does not arrive the
+      loss of an event: in the risk, the annual loss, the replays and the captions. The generator kept that
+      promise for its first version only. In small networks the depot that closes or the ferry that retires
+      left customers short before anything had happened, 341 pallets a day in one of them, which the page
+      began without and then counted to the last day of the year, and the report to the last repair. A
+      quarter widens the lanes in the way now and says so, and a run that still finds an undamaged network
+      short ends with an error. Rejected: carrying the shortfall through report and page (each figure would
+      need a second one, of what the event adds); a scale of the trunk lanes that suits every version (it
+      does not help a depot's feeders, and the first version would change for the sake of a later one);
+      refusing such seeds (small networks are the quick ones). The page's tests take small reports, too.
 110. **Indexes go by IDs and sizes, and limits are exact (second 0.5 review of the core engine, #532,
     #534, #538–#540).** The corrections of the first review had stopped short: two of the indexes worked
     in the order of the IDs, sums were exact if no cost had a fraction, and the sizes of products left

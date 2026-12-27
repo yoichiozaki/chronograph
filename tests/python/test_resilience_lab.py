@@ -519,6 +519,86 @@ class ResilienceLab(unittest.TestCase):
         self.assertTrue(both.has_lane("hub:Kumamoto", "hub:Nagasaki"))
         self.assertFalse(current.has_lane("hub:Kanagawa", "hub:Saitama"))
 
+    def test_intact_networks_serve_everyone_in_every_quarter(self) -> None:
+        # A small network has few points with much demand each. Two quarters left some of them short: the
+        # ferry that retires (seed 1) and the depot whose points move to another one (seed 0).
+        widened: Counter[str] = Counter()
+        for seed, density in [*((seed, 0.03) for seed in range(12)), (3, 0.1), (7, 0.1), (5, 0.01), (7, 1.0)]:
+            net, counters = network.generate(seed, density=density)
+            steps = plans.history(net, counters)
+            self.assertEqual([q and q.label for q, _, _ in steps], [None, *(q.label for q in plans.QUARTERS)])
+            for (_, base, _), (quarter, version, touched), plain in zip(steps, steps[1:], plans.QUARTERS, strict=False):
+                with self.subTest(seed=seed, density=density, quarter=plain.label):
+                    assert quarter is not None
+                    demand = version.demand()
+                    self.assertEqual(replay.route(version).unserved, 0)
+                    # The same without help: its own changes on the version before.
+                    ws = base.branch(counters)
+                    lanes = plain.edit(ws, net)
+                    alone = ws.commit("alone")
+                    served = cg.max_flow(alone.cap, network.SRC, network.SINK).value
+                    if served == sum(demand.values()):
+                        self.assertEqual((quarter, touched), (plain, lanes))
+                        self.assertEqual(version.cap.content_digest(), alone.cap.content_digest())
+                        continue
+                    widened[plain.label] += 1
+                    change = cg.diff(alone.cap, version.cap)
+                    self.assertEqual((change.added_edges, change.removed_edges, change.added_nodes), ([], [], []))
+                    self.assertTrue(all(after > before for _, _, before, after in change.weight_changes))
+                    wider = {network.key(u, v) for u, v, _, _ in change.weight_changes}
+                    self.assertTrue(wider <= set(touched) and set(lanes) <= set(touched))
+                    self.assertEqual(quarter.note, f"{plain.note}; {len(wider)} lanes widened to serve everyone")
+                    self.assertEqual(version.time.content_digest(), alone.time.content_digest())
+        self.assertEqual(sorted(widened), ["2025 Q3", "2026 Q2"])
+
+        # Lanes cannot help where the plants make too little.
+        def twice(ws: network.Workspace, net: network.Network) -> list[network.LinkKey]:
+            for point, demand in ws.base.demand().items():
+                ws.set_demand(point, 2 * demand)
+            return []
+
+        with (
+            mock.patch.object(plans, "QUARTERS", (plans.Quarter("2027 Q1", "Twice the demand", twice),)),
+            self.assertRaisesRegex(ValueError, r"^2027 Q1: the plants make \d+ pallets a day less than is ordered$"),
+        ):
+            plans.history(*network.generate(7, density=0.03))
+
+    def test_every_loss_is_the_loss_of_an_event(self) -> None:
+        # Seed 0 and one event: undamaged, the network used to leave 341 pallets a day undelivered. Every year
+        # lost them on top until its last repair, and on the page until its last day.
+        params = lab.Params(density=0.03, seed=0, events=1, plan_events=60, plan_floor=0, exact_limit=0)
+        small = dataclasses.replace(params, replay_years=500, replay_per_kind=0)
+        r = lab.run(small)
+        kpis = [r["network"]["kpi"], *(q["kpi"] for q in r["quarters"])]
+        self.assertEqual({(k["unserved"], k["served"]) for k in kpis}, {(0, k["demand"]) for k in kpis})
+        self.assertIn("lanes widened to serve everyone", r["quarters"][5]["note"])
+        self.assertIn(["capacity"], [row[:1] for row in r["quarters"][5]["changes"]["rows"]])
+        column = {c: i for i, c in enumerate(r["replay"]["state_columns"])}
+        ends = []
+        for year in r["replay"]["years"]:
+            for name, lost in zip(("now", "plan"), year["lost"], strict=True):
+                rows = [(row[column["day"]], row[column["unserved"]]) for row in year[name]]
+                ends.append(rows[-1][0])
+                last = max(replay.YEAR, rows[-1][0])
+                self.assertEqual(rows[-1][1], 0)
+                self.assertEqual(sum(u * (b - a) for (a, u), (b, _) in itertools.pairwise([*rows, (last, 0)])), lost)
+        self.assertLess(min(ends), replay.YEAR)
+
+        # A network that falls short all the same is refused, not reported.
+        def unaided(net: network.Network, counters: network.Counters) -> lab.History:
+            out: lab.History = [(None, net.root, [])]
+            for quarter in plans.QUARTERS:
+                ws = out[-1][1].branch(counters)
+                touched = quarter.edit(ws, net)
+                out.append((quarter, ws.commit(quarter.label), touched))
+            return out
+
+        with (
+            mock.patch.object(lab, "history", unaided),
+            self.assertRaisesRegex(AssertionError, "^2026 Q2: undamaged, 341 pallets a day do not arrive$"),
+        ):
+            lab.run(small)
+
     def test_okinawa_only_receives(self) -> None:
         net, _ = network.generate(7)
         pref = network.prefecture

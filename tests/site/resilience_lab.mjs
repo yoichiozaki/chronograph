@@ -5,7 +5,8 @@
 //
 // The first tests use a small report written out below (two prefectures, three lanes), so every
 // expected figure can be worked out by hand. With the path of a real report the rest follow every
-// event and year of it: CI runs the first part, the Pages workflow both, before deploying.
+// event and year of it, whatever its parameters: CI runs the first part, the Pages workflow both, before
+// deploying, with the report of the site and with some of small networks.
 
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -413,6 +414,16 @@ if (process.argv[2]) {
   const real = JSON.parse(readFileSync(process.argv[2], "utf8"));
   const column = Object.fromEntries(real.events.columns.map((name, i) => [name, i]));
   const rows = real.events.rows;
+  /** The report that scripts/resilience_data.py makes for the site has events for every scenario. */
+  const ofSite = Boolean(real.provenance);
+
+  test("whatever is lost is the loss of an event: undamaged networks deliver everything", () => {
+    assert.deepEqual([real.network, ...real.quarters].map(({ kpi }) => [kpi.unserved, kpi.served]), [real.network, ...real.quarters].map(({ kpi }) => [0, kpi.demand]));
+    for (const y of real.replay.years) {
+      const timeline = T.yearTimeline(real, y.id);
+      for (const network of T.NETWORKS) assert.equal(T.stateAt(timeline, network, at(timeline, timeline.seconds)).unserved, 0, y.id);
+    }
+  });
 
   test("every event of the report replays to its figures", () => {
     let compared = 0;
@@ -439,7 +450,7 @@ if (process.argv[2]) {
       });
     });
     assert.equal(compared, 2 * Object.keys(real.replay.events).length);
-    assert.ok(compared > 0);
+    assert.ok(compared > 0 || !ofSite);
   });
 
   test("goods never use a broken lane, and what is short is what is missing", () => {
@@ -502,7 +513,8 @@ if (process.argv[2]) {
   });
 
   test("the page has something to show for every scenario", () => {
-    assert.deepEqual(real.replay.featured.map((id) => rows.find((r) => r[column.id] === id)[column.kind]), ["typhoon", "earthquake", "flood", "snow"]);
+    const hazards = ["typhoon", "earthquake", "flood", "snow"].filter((kind) => ofSite || rows.some((r) => r[column.kind] === kind && r[column.unserved]));
+    assert.deepEqual(real.replay.featured.map((id) => rows.find((r) => r[column.id] === id)[column.kind]), hazards);
     assert.ok(real.replay.featured.every((id) => real.replay.events[String(id)]));
     assert.equal(T.quarterTimeline(real).steps.length, real.quarters.length);
     const rounds = T.roundTimeline(real);

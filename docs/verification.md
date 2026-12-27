@@ -140,7 +140,8 @@ headless browser checks of the documentation pages (`tests/site/docs_browser.mjs
 `tests/site/resilience_lab_browser.mjs` and `tests/site/constellation_browser.mjs`, with the harness
 they share in `tests/site/browser.mjs`) need a Chrome, Edge or Chromium. The Pages workflow runs them on the site
 of every pull request and on the one it is about to deploy, with the runner's Chrome (`CHRONOGRAPH_REQUIRE_BROWSER=1`, so a missing
-browser fails instead of skipping), after the playback logic on the report it has just computed.
+browser fails instead of skipping), after the playback logic on the report it has just computed. Both take
+reports of small networks as well, which `tests/site/lab_reports.py` makes with other parameters.
 `CHRONOGRAPH_BROWSER_FLAGS` adds command-line flags of the browser: with `--disable-gpu` the
 processor draws, as on the runner, which has no graphics card. An error outside the checks counts as
 a failed check, and the browser ends with its check however that ends, also when somebody stops it.
@@ -157,7 +158,7 @@ node tests/site/docs_browser.mjs build/site              # after scripts/build_s
 node tests/site/playground_browser.mjs build/site
 node tests/site/demo_browser.mjs build/site
 node tests/site/ontology_studio_browser.mjs build/site
-node tests/site/resilience_lab_browser.mjs build/site
+node tests/site/resilience_lab_browser.mjs build/site    # and reports: ... build/lab/*.json
 node tests/site/constellation_browser.mjs build/site
 ```
 

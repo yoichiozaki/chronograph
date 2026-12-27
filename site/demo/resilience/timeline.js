@@ -37,7 +37,8 @@ function pairs(flat) {
   return out;
 }
 
-/** The network without damage: every lane's goods and nothing missing. */
+/** The network without damage: every lane's goods and nothing missing. The lab makes no report of networks
+ * that fall short while they are intact. */
 export function intactState(report, network) {
   return {
     day: 0, unserved: 0, cutOff: 0, lost: 0, short: new Map(),
