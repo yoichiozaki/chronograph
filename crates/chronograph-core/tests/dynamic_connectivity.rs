@@ -403,10 +403,10 @@ fn a_search_from_a_bridge_costs_at_most_twice_the_smaller_side() {
 #[test]
 fn removed_nodes_are_checked_in_the_union_find() {
     for weak in [false, true] {
-        // The leaves come first, so the build roots the star at the first leaf and the hub sits
+        // The first leaf has the smallest ID, so the build roots the star there and the hub sits
         // one parent link below it. Whether the removed hub had incident edges is read from
         // that link and the component size, not from the hub's 1,000 adjacency entries.
-        let leaves: Vec<String> = (0..1000).map(|i| format!("l{i:04}")).collect();
+        let leaves: Vec<String> = (0..1000).map(|i| format!("a{i:04}")).collect();
         let mut g = Graph::new(weak);
         g.add_nodes(&leaves).unwrap();
         g.add_node("hub").unwrap();

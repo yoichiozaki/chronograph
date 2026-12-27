@@ -78,6 +78,7 @@ use super::value::V;
 use crate::attrs::{Attrs, Value};
 use crate::error::{Error, Result};
 use crate::graph::{GraphState, Snapshot};
+use crate::order::end_ids;
 use crate::sssp::{UpdateMode, UpdatePolicy};
 use crate::symbols::NamesView;
 use crate::version::{VersionId, VersionMeta, descendant_path};
@@ -472,61 +473,47 @@ fn evaluate(query: &Compiled, snapshot: &Snapshot) -> Result<(Data, u64)> {
 }
 
 /// The first change on `path` that the conservative policy does not maintain: a removed node
-/// or edge, or a changed weight or attribute that the query reads.
-fn first_removal(path: &[&VersionMeta], names: &NamesView, reads: &Reads) -> Option<String> {
-    for meta in path {
+/// or edge, or a changed weight or attribute that the query reads; of several of a kind in one
+/// commit the one with the smallest IDs (see [`crate::order`]).
+fn first_removal(path: &[&VersionMeta], target: &Snapshot, reads: &Reads) -> Option<String> {
+    let names = target.names();
+    let ends = |u, v| end_ids(&names, target.is_directed(), (u, v));
+    path.iter().find_map(|meta| {
         let version = meta.id();
         let delta = &meta.delta;
-        let mut added_nodes = HashSet::new();
-        for c in delta.nodes.iter() {
-            if c.before && !c.after {
-                return Some(format!(
-                    "node {:?} removed in version {version}",
-                    names.get(c.node)
-                ));
-            }
-            if c.after {
-                added_nodes.insert(c.node);
-            }
+        let removed = delta.nodes.iter().filter(|c| c.before && !c.after);
+        if let Some(node) = removed.map(|c| names.get(c.node)).min() {
+            return Some(format!("node {node:?} removed in version {version}"));
         }
-        let mut added_edges = HashSet::new();
-        for c in delta.edges.iter() {
+        let edges = delta.edges.iter().filter_map(|c| {
             let what = match (c.before, c.after) {
                 (Some(_), None) => "removed",
                 (Some(b), Some(a)) if a != b && reads.weights => "reweighted",
-                (None, Some(_)) => {
-                    added_edges.insert((c.u, c.v));
-                    continue;
-                }
-                _ => continue,
+                _ => return None,
             };
+            Some((ends(c.u, c.v), what))
+        });
+        if let Some(((u, v), what)) = edges.min() {
+            return Some(format!("edge ({u:?}, {v:?}) {what} in version {version}"));
+        }
+        // Whatever is left in these lists was added.
+        let nodes: HashSet<_> = delta.nodes.iter().map(|c| c.node).collect();
+        let attrs = delta.node_attrs().iter();
+        let attrs = attrs.filter(|c| reads.node_keys.reads(&c.key) && !nodes.contains(&c.node));
+        if let Some((node, key)) = attrs.map(|c| (names.get(c.node), &*c.key)).min() {
             return Some(format!(
-                "edge ({:?}, {:?}) {what} in version {version}",
-                names.get(c.u),
-                names.get(c.v)
+                "attribute {key:?} of node {node:?} changed in version {version}"
             ));
         }
-        for c in delta.node_attrs().iter() {
-            if reads.node_keys.reads(&c.key) && !added_nodes.contains(&c.node) {
-                return Some(format!(
-                    "attribute {:?} of node {:?} changed in version {version}",
-                    &*c.key,
-                    names.get(c.node)
-                ));
-            }
-        }
-        for c in delta.edge_attrs().iter() {
-            if reads.edge_keys.reads(&c.key) && !added_edges.contains(&(c.u, c.v)) {
-                return Some(format!(
-                    "attribute {:?} of edge ({:?}, {:?}) changed in version {version}",
-                    &*c.key,
-                    names.get(c.u),
-                    names.get(c.v)
-                ));
-            }
-        }
-    }
-    None
+        let added = delta.edges.iter().filter(|c| c.before.is_none());
+        let edges: HashSet<_> = added.map(|c| (c.u, c.v)).collect();
+        let attrs = delta.edge_attrs().iter();
+        let attrs = attrs.filter(|c| reads.edge_keys.reads(&c.key) && !edges.contains(&(c.u, c.v)));
+        let ((u, v), key) = attrs.map(|c| (ends(c.u, c.v), &*c.key)).min()?;
+        Some(format!(
+            "attribute {key:?} of edge ({u:?}, {v:?}) changed in version {version}"
+        ))
+    })
 }
 
 /// Whether the attributes a query reads (`keys`) differ.
@@ -597,7 +584,7 @@ fn changed(old: &Snapshot, new: &Snapshot, path: &[&VersionMeta], reads: &Reads)
             (x, y) => x.is_some() != y.is_some(),
         }
     });
-    Changed::new(nodes.collect(), edges.collect())
+    Changed::new(nodes.collect(), edges.collect(), new)
 }
 
 impl StandingQuery {
@@ -697,7 +684,7 @@ impl StandingQuery {
             Data::Maintained(state) => state,
         };
         if inner.policy == UpdatePolicy::Conservative
-            && let Some(reason) = first_removal(&path, &target.names(), &query.reads)
+            && let Some(reason) = first_removal(&path, target, &query.reads)
         {
             return self.rebuild(target, stats, reason);
         }

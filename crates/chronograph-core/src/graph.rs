@@ -2787,6 +2787,15 @@ impl Snapshot {
         out
     }
 
+    /// The nodes in ID order, through the lineage's rank table where that is worth it (see
+    /// [`GraphState::ranks`]).
+    pub(crate) fn nodes_by_id(&self) -> Vec<Handle> {
+        let inner = &*self.inner;
+        inner
+            .state
+            .sorted_nodes(&inner.lineage.symbols, &self.names())
+    }
+
     pub(crate) fn sorted_handles(&self, names: &NamesView) -> Vec<Handle> {
         #[cfg(test)]
         work::add(&work::SORTED_NODE_LISTS, 1);

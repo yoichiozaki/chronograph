@@ -465,18 +465,18 @@ fn only_sources_and_sinks_move_without_a_search() {
     assert_eq!((s.searched_insertions, s.relabelled_components), (1, 2));
     assert!(moved.reaches("x", "y").unwrap());
     assert!(moved.reaches("x", "w").unwrap());
-    // The build orders p < y < q < x; something enters x, nothing leaves y.
+    // The build orders c < d < a < b; something enters b, nothing leaves d.
     let mut g = Graph::directed();
-    g.add_nodes(["q", "x", "y", "p"]).unwrap();
-    g.add_edges([("q", "x", 1), ("p", "y", 1)]).unwrap();
+    g.add_nodes(["a", "b", "c", "d"]).unwrap();
+    g.add_edges([("a", "b", 1), ("c", "d", 1)]).unwrap();
     let index = StrongComponents::build(&g.commit("")).unwrap();
-    g.add_edge("x", "y", 1).unwrap();
+    g.add_edge("b", "d", 1).unwrap();
     let moved = index.at(&g.commit("sink")).unwrap();
     let s = moved.stats();
     assert_eq!((s.searched_insertions, s.relabelled_components), (1, 2));
-    assert!(moved.reaches("x", "y").unwrap());
-    assert!(moved.reaches("q", "y").unwrap());
-    assert!(moved.reaches("p", "y").unwrap());
+    assert!(moved.reaches("b", "d").unwrap());
+    assert!(moved.reaches("a", "d").unwrap());
+    assert!(moved.reaches("c", "d").unwrap());
     // y -> p -> x: the arc x -> y closes a cycle.
     let mut g = Graph::directed();
     g.add_nodes(["y", "p", "x"]).unwrap();

@@ -3247,6 +3247,408 @@ fn densified_updates_keep_untouched_label_blocks_shared() {
     }
 }
 
+/// Two lineages with equal histories, the second of which gave its handles in another order.
+struct Lineages {
+    graphs: [Graph; 2],
+    tips: [Snapshot; 2],
+    /// Number of the next ID that no version has.
+    unused: usize,
+}
+
+impl Lineages {
+    fn new(graph: impl Fn() -> Graph) -> Self {
+        let mut graphs = [graph(), graph()];
+        let tips = graphs.each_mut().map(|g| g.commit("empty"));
+        Lineages {
+            graphs,
+            tips,
+            unused: 0,
+        }
+    }
+
+    /// Commits the same `edits` on both. What one does may depend on its random numbers and on the
+    /// content of the graph.
+    fn commit(&mut self, rng: &mut u64, edits: u64, edit: impl Fn(&mut u64, &mut Graph)) {
+        let seed = splitmix(rng);
+        self.tips = self.graphs.each_mut().map(|g| {
+            let mut rng = seed;
+            for _ in 0..edits {
+                edit(&mut rng, g);
+            }
+            g.commit("")
+        });
+        assert_eq!(self.tips[0].commit_id(), self.tips[1].commit_id());
+    }
+
+    /// A branch of both that nobody keeps. On the second one it interns `ids` in this order, and
+    /// `unused` IDs that no version has.
+    fn discard<'a>(&mut self, ids: impl IntoIterator<Item = &'a String>, unused: usize) {
+        self.tips[0].branch().commit("discarded");
+        let mut branch = self.tips[1].branch();
+        for id in ids {
+            if !branch.has_node(id) {
+                branch.add_node(id).unwrap();
+            }
+        }
+        for _ in 0..unused {
+            branch.add_node(&format!("x{}", self.unused)).unwrap();
+            self.unused += 1;
+        }
+        branch.commit("discarded");
+    }
+}
+
+/// One kind of index on both lineages.
+struct Twins {
+    name: String,
+    advance: Advance,
+}
+
+/// Moves both indexes to the last versions and compares them: how they got there, and why. The text
+/// names the step in the message of a failure.
+type Advance = Box<dyn FnMut(&Lineages, &str) -> (UpdateMode, Option<String>)>;
+
+/// Follows an index on both lineages. `report` gives how it was made, why, and as a text its
+/// answers and all counters but `copied_blocks`, which describes the storage.
+fn twins<I: 'static>(
+    name: String,
+    on: &Lineages,
+    build: impl Fn(&Snapshot) -> crate::Result<I>,
+    advance: impl Fn(&I, &Snapshot) -> crate::Result<I> + 'static,
+    report: impl Fn(&I) -> (UpdateMode, Option<String>, String) + 'static,
+) -> Twins {
+    // Reasons name versions, whose IDs begin with the number of the lineage.
+    let versions = on.tips.each_ref().map(|s| {
+        let id = s.version_id().to_string();
+        format!("version {}:", id.split(':').next().unwrap())
+    });
+    let mut pair = on.tips.each_ref().map(|s| build(s).unwrap());
+    let same = move |pair: &[I; 2], ctx: &str| {
+        let [a, b] = [0, 1].map(|i| {
+            let (mode, reason, text) = report(&pair[i]);
+            let neutral = |text: String| text.replace(&versions[i], "version ");
+            (mode, reason.map(neutral), neutral(text))
+        });
+        assert_eq!(a, b, "{ctx}");
+        (a.0, a.1)
+    };
+    same(&pair, &format!("{name}: build"));
+    let kind = name.clone();
+    let advance = move |on: &Lineages, step: &str| {
+        for (index, target) in pair.iter_mut().zip(&on.tips) {
+            *index = advance(index, target).unwrap();
+        }
+        same(&pair, &format!("{kind}: {step}"))
+    };
+    Twins {
+        name,
+        advance: Box::new(advance),
+    }
+}
+
+/// What [`twins`] compares of an index with `stats()`, and these answers.
+macro_rules! report {
+    ($($answer:ident),*) => {
+        |index| {
+            let mut stats = index.stats().clone();
+            stats.copied_blocks = 0;
+            let text = format!("{stats:?} {:?}", ($(index.$answer(),)*));
+            (stats.mode, stats.reason, text)
+        }
+    };
+}
+
+/// Every index of a graph algorithm. `root` and `sink` always exist.
+fn graph_twins(on: &Lineages, [root, sink]: [&str; 2]) -> Vec<Twins> {
+    let directed = on.tips[0].is_directed();
+    let mut out = Vec::new();
+    for policy in [UpdatePolicy::Conservative, UpdatePolicy::Dynamic] {
+        let name = |kind: &str| format!("{kind}, {policy}, directed: {directed}");
+        let weak = ConnectivityOptions::new()
+            .with_policy(policy)
+            .with_weak(directed);
+        out.push(twins(
+            name("Components"),
+            on,
+            |s| Components::build_with(s, weak),
+            Components::at,
+            report!(components),
+        ));
+        if directed {
+            out.push(twins(
+                name("StrongComponents"),
+                on,
+                |s| StrongComponents::build_with(s, policy),
+                StrongComponents::at,
+                report!(components, is_acyclic),
+            ));
+        } else {
+            out.push(twins(
+                name("Triangles"),
+                on,
+                |s| Triangles::build_with(s, policy),
+                Triangles::at,
+                report!(triangle_count),
+            ));
+            out.push(twins(
+                name("CoreNumbers"),
+                on,
+                |s| CoreNumbers::build_with(s, policy),
+                CoreNumbers::at,
+                report!(core_numbers),
+            ));
+            out.push(twins(
+                name("SpanningForest"),
+                on,
+                |s| SpanningForest::build_with(s, policy),
+                SpanningForest::at,
+                report!(edges),
+            ));
+        }
+        out.push(twins(
+            name("MaxFlow"),
+            on,
+            |s| MaxFlow::build_with(s, root, sink, policy),
+            MaxFlow::at,
+            report!(value, source_side),
+        ));
+        out.push(twins(
+            name("Dominators"),
+            on,
+            |s| Dominators::build_with(s, root, policy),
+            Dominators::at,
+            report!(reachable_count),
+        ));
+        for direction in [Direction::Forward, Direction::Reverse] {
+            let options = SsspOptions::new()
+                .with_policy(policy)
+                .with_direction(direction);
+            out.push(twins(
+                format!("{} {direction}", name("ShortestPaths")),
+                on,
+                |s| ShortestPaths::build_with(s, root, options),
+                ShortestPaths::at,
+                report!(distances, tree),
+            ));
+        }
+    }
+    out.push(twins(
+        format!("PageRankIndex, directed: {directed}"),
+        on,
+        |s| PageRankIndex::build(s, 0.85, 1e-4),
+        PageRankIndex::at,
+        |index| {
+            let answers = (index.stats(), index.scores(), index.error_bound());
+            (index.mode(), index.stats().reason, format!("{answers:?}"))
+        },
+    ));
+    let degree = |s: &Snapshot, id: &str| Ok::<_, Error>(Value::Int(s.neighbors(id)?.len() as i64));
+    out.push(twins(
+        format!("LocalIndex, directed: {directed}"),
+        on,
+        move |s| LocalIndex::build(s, 1, degree),
+        move |index, s| index.at(s, degree),
+        |index| {
+            let text = format!("{:?} {:?}", index.stats(), index.values());
+            (index.mode(), None, text)
+        },
+    ));
+    out
+}
+
+/// The numbers `0..n` in a random order.
+fn shuffled(rng: &mut u64, n: usize) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..n).collect();
+    for i in (1..n).rev() {
+        order.swap(i, (splitmix(rng) % (i as u64 + 1)) as usize);
+    }
+    order
+}
+
+/// A random edit that keeps the first two IDs.
+fn twin_edit(rng: &mut u64, g: &mut Graph, ids: &[String]) {
+    loop {
+        let [i, j] = [(); 2].map(|()| (splitmix(rng) % ids.len() as u64) as usize);
+        let (u, v, w) = (&ids[i], &ids[j], splitmix(rng) % 4);
+        let ok = match (splitmix(rng) % 8, g.has_edge(u, v)) {
+            (0, _) => i > 1 && g.has_node(u) && g.remove_node(u).is_ok(),
+            (1, _) => !g.has_node(u) && g.add_node(u).is_ok(),
+            (2 | 3, true) => g.remove_edge(u, v).is_ok(),
+            (_, true) => g.set_weight(u, v, w).is_ok(),
+            (_, false) => g.has_node(u) && g.has_node(v) && g.add_edge(u, v, w).is_ok(),
+        };
+        if ok {
+            return;
+        }
+    }
+}
+
+/// Two lineages of a random graph of some of the returned IDs, among them the first two.
+fn random_lineages(rng: &mut u64, directed: bool) -> (Lineages, Vec<String>) {
+    let n = 6 + (splitmix(rng) % 30) as usize;
+    let ids = scrambled_ids(n);
+    let order = shuffled(rng, n);
+    let mut on = Lineages::new(|| Graph::new(directed));
+    on.discard(order[..n / 2].iter().map(|&i| &ids[i]), n);
+    on.commit(rng, 1, |rng, g| {
+        for (i, id) in ids.iter().enumerate() {
+            if i < 2 || !splitmix(rng).is_multiple_of(4) {
+                g.add_node(id).unwrap();
+            }
+        }
+        for _ in 0..n as u64 + splitmix(rng) % (2 * n as u64) {
+            let [u, v] = [(); 2].map(|()| &ids[(splitmix(rng) % n as u64) as usize]);
+            if g.has_node(u) && g.has_node(v) && !g.has_edge(u, v) {
+                g.add_edge(u, v, splitmix(rng) % 4).unwrap();
+            }
+        }
+    });
+    on.discard(order.iter().map(|&i| &ids[i]), n);
+    (on, ids)
+}
+
+/// What an index decides, counts and names in its reasons follows its version and the history of
+/// that. A discarded branch that interned the IDs in another order, and more of them, changes
+/// the handles behind them and the length of every dense array, and nothing else.
+#[test]
+fn indexes_do_the_same_work_whatever_discarded_branches_interned() {
+    let mut rng = 532;
+    let mut exhausted = std::collections::BTreeSet::new();
+    for round in 0..64 {
+        // Budgets that updates of small graphs can exhaust.
+        crate::order::LEAST.set([None, Some(0), Some(8), Some(24)][round % 4]);
+        let (mut on, ids) = random_lineages(&mut rng, round % 8 < 4);
+        let mut indexes = graph_twins(&on, [&ids[0], &ids[1]]);
+        for step in 0..25 {
+            for _ in 0..1 + splitmix(&mut rng) % 2 {
+                let edits = 1 + splitmix(&mut rng) % [3, 9, 2 * ids.len() as u64][step % 3];
+                on.commit(&mut rng, edits, |rng, g| twin_edit(rng, g, &ids));
+            }
+            if step % 5 == 0 {
+                on.discard([], ids.len());
+            }
+            for index in &mut indexes {
+                let (_, reason) = (index.advance)(&on, &format!("round {round}, step {step}"));
+                let out_of_budget = ["exceeded", "more than twice the graph"];
+                if reason.is_some_and(|r| out_of_budget.iter().any(|o| r.contains(o))) {
+                    exhausted.insert(index.name.split(',').next().unwrap().to_string());
+                }
+            }
+        }
+    }
+    crate::order::LEAST.set(None);
+    // Every index that has a budget ran out of it, or the test would not compare its size.
+    let budgeted = [
+        "Components",
+        "CoreNumbers",
+        "Dominators",
+        "MaxFlow",
+        "SpanningForest",
+        "StrongComponents",
+        "Triangles",
+    ];
+    assert_eq!(Vec::from_iter(exhausted), budgeted);
+}
+
+/// The same for the indexes that hold what a program, a query, an ontology or shapes say.
+#[test]
+fn declarative_indexes_do_the_same_work_whatever_discarded_branches_interned() {
+    let mut rng = 0x532;
+    for round in 0..12 {
+        let directed = round % 2 == 0;
+        let (mut on, ids) = random_lineages(&mut rng, directed);
+        let mut indexes = Vec::new();
+        for policy in [UpdatePolicy::Conservative, UpdatePolicy::Dynamic] {
+            let program = r#"
+                reach(X, Y) :- edge(X, Y).
+                reach(X, Z) :- reach(X, Y), edge(Y, Z).
+                far(X) :- node(X), !reach("0", X).
+                heavy(X, W) :- edge(X, Y, W), W > 1, !far(Y).
+            "#;
+            let options = DatalogOptions::new().with_policy(policy);
+            indexes.push(twins(
+                format!("Datalog, {policy}, directed: {directed}"),
+                &on,
+                |s| Datalog::build_with(s, program, options),
+                Datalog::at,
+                report!(fact_count),
+            ));
+            let query = "MATCH (a)-[r]-(b)-[s]-(c)-[t]-(a) RETURN a, b, c";
+            let options = StandingOptions::new().with_policy(policy);
+            indexes.push(twins(
+                format!("StandingQuery, {policy}, directed: {directed}"),
+                &on,
+                |s| StandingQuery::build_with(s, query, &BTreeMap::new(), options),
+                StandingQuery::at,
+                report!(columns),
+            ));
+        }
+        for step in 0..12 {
+            let edits = 1 + splitmix(&mut rng) % [3, 9, 2 * ids.len() as u64][step % 3];
+            on.commit(&mut rng, edits, |rng, g| twin_edit(rng, g, &ids));
+            for index in &mut indexes {
+                (index.advance)(&on, &format!("round {round}, step {step}"));
+            }
+        }
+    }
+    // RDF: random triples over a few predicates.
+    let shapes = "@prefix sh: <http://www.w3.org/ns/shacl#> . @prefix ex: <http://ex.org/> .
+        [] a sh:NodeShape ; sh:targetSubjectsOf ex:q ; sh:property [ sh:path ex:p ; sh:maxCount 1 ] ;
+            sh:property [ sh:path ( ex:q [ sh:zeroOrMorePath ex:p ] ) ; sh:minCount 3 ] .";
+    let shapes = crate::shacl::Shapes::parse(shapes, crate::rdf::Format::Turtle, None).unwrap();
+    let keys = [
+        "http://www.w3.org/2000/01/rdf-schema#subClassOf",
+        "http://ex.org/p",
+        "http://ex.org/q",
+    ];
+    for round in 0..8 {
+        let iris = scrambled_ids(8 + (splitmix(&mut rng) % 12) as usize);
+        let iris: Vec<String> = iris.iter().map(|i| format!("http://ex.org/{i}")).collect();
+        let toggle = |rng: &mut u64, g: &mut Graph| {
+            let [i, j, k] =
+                [iris.len(), iris.len(), keys.len()].map(|n| (splitmix(rng) % n as u64) as usize);
+            let (u, v) = (&iris[i], &iris[j]);
+            for id in [u, v] {
+                if !g.has_node(id) {
+                    g.add_node(id).unwrap();
+                }
+            }
+            if !g.has_edge(u, v) || g.remove_parallel_edge(u, v, keys[k]).is_err() {
+                let none = Vec::<(&str, Value)>::new();
+                g.add_parallel_edge(u, v, Some(keys[k]), 1, none).unwrap();
+            }
+        };
+        let mut on = Lineages::new(|| Graph::new_multi(true));
+        on.discard(shuffled(&mut rng, iris.len()).iter().map(|&i| &iris[i]), 5);
+        on.commit(&mut rng, 3 * iris.len() as u64, toggle);
+        let mut indexes = Vec::new();
+        for policy in [UpdatePolicy::Conservative, UpdatePolicy::Dynamic] {
+            let options = DatalogOptions::new().with_policy(policy);
+            indexes.push(twins(
+                format!("Reasoner, {policy}"),
+                &on,
+                |s| ontology::Reasoner::build_with(s, ontology::Profile::Rdfs, options),
+                ontology::Reasoner::at,
+                report!(triples),
+            ));
+            indexes.push(twins(
+                format!("Validator, {policy}"),
+                &on,
+                |s| shacl::Validator::build_with(s, &shapes, policy, None),
+                shacl::Validator::at,
+                report!(results),
+            ));
+        }
+        for step in 0..12 {
+            let edits = 1 + splitmix(&mut rng) % [2, 6, 20][step % 3];
+            on.commit(&mut rng, edits, toggle);
+            for index in &mut indexes {
+                (index.advance)(&on, &format!("round {round}, step {step}"));
+            }
+        }
+    }
+}
+
 #[test]
 fn strong_components_keep_their_order_and_interval_invariants() {
     let mut rng = 4242;

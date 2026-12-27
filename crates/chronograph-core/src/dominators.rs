@@ -21,7 +21,8 @@
 //! at least `depth(w)`; the new immediate dominator of every affected node is `c`. The search
 //! takes affected nodes from a priority queue in decreasing depth, starting with `y`; from each
 //! it scans the nodes deeper than it (not affected, but they may lead to affected ones) and
-//! queues the reached nodes that are not deeper (affected). Scanned nodes are exactly the
+//! queues the reached nodes that are not deeper (affected), of one depth in the order in which it
+//! finds them. Scanned nodes are exactly the
 //! subtrees of the affected nodes, so an insertion costs the moved subtrees and their outgoing
 //! arcs; their depths and jump pointers are rewritten in the same pass, parents first.
 //!
@@ -49,12 +50,12 @@
 //! than half of the previous version's reachable nodes, the index rebuilds with a reason.
 //!
 //! One update rebuilds with a reason when its work (adjacency entries examined plus nodes
-//! written) exceeds `max(4096, ⌊(bound + 2m) / 4⌋)` (`bound`: one past the largest node handle
-//! the target's history stored; `m`: its edges): a unit of incremental work over persistent
-//! structures costs about three times a step of a fresh build, which examines about
-//! `bound + 2m` entries, so past a quarter of them the update would gain little. Dominator trees
-//! are unique, so every incremental result equals a fresh build on the target version.
+//! written) exceeds `max(4096, ⌊(n + 2m) / 4⌋)`: a unit of incremental work over persistent
+//! structures costs about three times a step of a fresh build, which examines about `n + 2m`
+//! entries, so past a quarter of them the update would gain little. Dominator trees are unique,
+//! so every incremental result equals a fresh build on the target version.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
@@ -62,6 +63,7 @@ use std::sync::Arc;
 use crate::diff::{ValueChange, changed_values, compose};
 use crate::error::{Error, Result};
 use crate::graph::{GraphState, Neighbors, Snapshot};
+use crate::order::{IdOrder, budget};
 use crate::pvec::{CopyStats, PVec, Slot};
 use crate::sssp::{UpdateMode, UpdatePolicy, classify};
 use crate::symbols::{Handle, NO_HANDLE};
@@ -463,9 +465,9 @@ impl fmt::Debug for Dominators {
 }
 
 /// The work an update may spend before it gives up (adjacency entries examined plus nodes
-/// written): `max(4096, ⌊(bound + 2m) / 4⌋)`, a quarter of the entries a fresh build examines.
+/// written): `max(4096, ⌊(n + 2m) / 4⌋)`, a quarter of the entries a fresh build examines.
 fn work_budget(state: &GraphState) -> u64 {
-    ((state.bound as u64 + 2 * state.edge_count as u64) / 4).max(4096)
+    budget((state.node_count() + 2 * state.edge_count) / 4, 4096)
 }
 
 /// An update's work exceeded its budget.
@@ -527,6 +529,7 @@ type Run = (Vec<Handle>, Vec<u32>, Numbers);
 struct Update<'a> {
     old: &'a DomInner,
     flow: Flow<'a>,
+    order: IdOrder,
     bound: usize,
     nodes: PVec<Node>,
     copies: CopyStats,
@@ -607,11 +610,13 @@ impl Update<'_> {
         // Nodes this shallow keep their immediate dominator and lie on no qualifying path.
         let floor = self.node(c).depth + 1;
         let mut visited = HashSet::from([y]);
-        let mut queue = BinaryHeap::from([(top.depth, y)]);
+        // The deepest node first, of several the one that was found first.
+        let mut queue = BinaryHeap::from([(top.depth, Reverse(0), y)]);
+        let mut found = 0u32;
         let mut affected = Vec::new();
         let mut moved: Vec<(u32, Handle)> = Vec::new();
         let mut stack = Vec::new();
-        while let Some((level, v)) = queue.pop() {
+        while let Some((level, _, v)) = queue.pop() {
             affected.push(v);
             stack.push((level, v));
             while let Some((depth, u)) = stack.pop() {
@@ -633,7 +638,8 @@ impl Update<'_> {
                     if n.depth > level {
                         stack.push((n.depth, z));
                     } else {
-                        queue.push((n.depth, z));
+                        found += 1;
+                        queue.push((n.depth, Reverse(found), z));
                     }
                 }
             }
@@ -725,9 +731,8 @@ impl Update<'_> {
                 self.pending.insert((u, z));
             }
         }
-        let names = self.old.snapshot.names();
         let mut ordered: Vec<(Handle, Vec<Handle>)> = heads.into_iter().collect();
-        ordered.sort_by(|a, b| names.get(a.0).cmp(names.get(b.0)));
+        ordered.sort_unstable_by(|a, b| self.order.cmp(a.0, b.0));
         for (z, tails) in ordered {
             for &u in &tails {
                 self.pending.remove((u, z));
@@ -832,7 +837,7 @@ impl Update<'_> {
                 (entry(tree, s).depth, s)
             })
             .collect();
-        roots.sort_unstable();
+        roots.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| self.order.cmp(a.1, b.1)));
         roots.dedup();
         // The root's subtree holds every reachable node: no need to enumerate it.
         if roots[0].1 == old.root && tree.len() > limit {
@@ -1071,7 +1076,6 @@ impl Dominators {
                     .filter(|&(_, (before, after))| before && !after)
                     .map(|(h, _)| h)
                     .collect();
-                removed.sort_unstable();
                 for (key, change) in edges {
                     match change {
                         (Some(_), None) => deleted.push(key),
@@ -1079,21 +1083,18 @@ impl Dominators {
                         _ => {}
                     }
                 }
-                deleted.sort_unstable();
             }
         }
         let deleted = arcs(deleted, directed);
         let mut inserted = arcs(inserted, directed);
-        // ID order, so that the counters depend only on the versions, not on handles.
-        let names = target.names();
-        inserted.sort_by(|a, b| {
-            (names.get(a.0), names.get(a.1)).cmp(&(names.get(b.0), names.get(b.1)))
-        });
+        let order = IdOrder::new(target, inserted.len());
+        order.sort_arcs(&mut inserted);
         let old = &*self.inner;
         let state = target.state();
         let mut cx = Update {
             old,
             flow: Flow::new(target),
+            order,
             bound: state.bound,
             nodes: old.nodes.clone(),
             copies: CopyStats::default(),
@@ -1446,6 +1447,7 @@ mod tests {
             let mut cx = Update {
                 old: &index.inner,
                 flow: Flow::new(&target),
+                order: IdOrder::new(&target, 0),
                 bound: target.state().bound,
                 nodes: index.inner.nodes.clone(),
                 copies: CopyStats::default(),

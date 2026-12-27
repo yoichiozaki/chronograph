@@ -712,8 +712,12 @@ Versioned knowledge graphs, live queries and exact optimization
   later index updates ([semantics](docs/semantics.md#memory-retention); #294, #370).
 - Dynamic `connectivity` and `strong_components` updates search for another way around a removed
   edge from its cheaper end. For an edge between a hub and a leaf they could read the whole list of
-  the hub, and then rebuild, where two entries are enough; whether they did depended on the order
-  in which other branches had interned the two (#295).
+  the hub, and then rebuild, where two entries are enough (#295).
+- What other branches of a lineage did, dropped ones included, no longer changes how an index is
+  updated. All incremental indexes could process changes in another order, do other work or rebuild
+  instead, because their work budgets grew with the IDs that any branch had added and ties went by
+  the order of those additions. Both follow the version now: its nodes and edges, and the order of
+  the IDs, which also decides which of several changes the reason for a rebuild names (#532).
 - `MaxFlow` says when it solved from zero. An update from a flow of 0 that also removed a node or
   an edge or lowered a capacity did the work of a fresh build and reported `incremental`, and so did
   one whose removals cut the whole flow. Both report a rebuild with a reason now. Removals and

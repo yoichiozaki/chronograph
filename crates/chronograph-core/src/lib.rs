@@ -86,6 +86,7 @@ mod merge;
 mod msf;
 pub mod multi;
 pub mod ontology;
+mod order;
 mod pmap;
 mod pvec;
 pub mod query;
