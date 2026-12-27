@@ -160,6 +160,8 @@ async function staging({ evaluate, check }, { engine, saved }) {
   const accepted = await evaluate("act.commit()");
   check("edits of an edge that is not staged any more are marked with the reason, and not committed", same(lost.why, Array(2).fill("no edge with the key 1 connects a and b")) && lost.edges.length === 1 && refused === "Nothing was committed. no edge with the key 1 connects a and b" && same(none, [["rail", 30, '{"fare": 12}']]) && accepted.startsWith("Committed") && same(await held(), [["rail", 30, '{"fare": 13}']]), JSON.stringify([lost, refused, none, accepted]));
   await evaluate(`act.sample("empty"); for (const node of ["a", "n1", "n12"]) act.submit("#form-node", "add", { node, attrs: "" }); act.submit("#form-edge", "add", { u: "a", v: "n1", weight: "7" }); act.submit("#form-edge", "set", { u: "n1", v: "n12", weight: "9" })`);
+  const places = () => evaluate(`Object.fromEntries(all("#world g[data-id]").map((g) => [g.dataset.id, g.getAttribute("transform")]))`);
+  const apart = await places();
   const missing = await evaluate("act.commit()");
   const why = (await list()).why;
   await unstage(4);
@@ -167,6 +169,8 @@ async function staging({ evaluate, check }, { engine, saved }) {
   const typed = await evaluate(`["n", "n1", "n12", "n1"].map((v) => { const f = $("#form-edge").elements; f.v.value = v; f.u.value = "a"; f.v.dispatchEvent(new Event("input", { bubbles: true })); return f.weight.value; })`);
   const written = await evaluate(`(() => { const f = $("#form-edge").elements; f.weight.value = "5"; f.weight.dispatchEvent(new Event("input", { bubbles: true })); act.submit("#form-node", "add", { node: "n2" }); f.v.value = "n12"; f.v.dispatchEvent(new Event("input", { bubbles: true })); const kept = f.weight.value; act.submit("#form-edge", "add"); act.commit(); return [kept, $("#status").textContent.slice(0, 9)]; })()`);
   const content = await saved();
+  const kept = await places();
+  check("staged nodes have places of their own, where they stay after the commit", new Set(Object.values(apart)).size === 3 && Object.keys(apart).every((id) => kept[id] === apart[id]), JSON.stringify([apart, kept]));
   check("the edit that the engine refuses has its reason in the list", missing.startsWith("Nothing was committed. EdgeNotFoundError") && why.length === 1 && missing.endsWith(why[0]), JSON.stringify([missing, why]));
   check("a name that is passed while typing leaves no weight behind, and what is written stays until it is staged", same(typed, ["9", "7", "9", "7"]) && same(written, ["5", "Committed"]) && same(content.edges.map((e) => [e.u, e.v, e.weight]), [["a", "n1", 7], ["a", "n12", 5]]), JSON.stringify([typed, written, content.edges]));
 
