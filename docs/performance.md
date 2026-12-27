@@ -3198,6 +3198,13 @@ builds were running on the machine, so the times are indicative. The raw output 
 - After the integration, every commit moves the three indexes incrementally: a curation commit
   updates the reasoner in 18 ms against 144 ms for a fresh build (7.9 times faster), the validator
   in 0.06 ms against 4.9 ms, and the alignment's standing query in 0.09 ms.
+- Nearly all of these 18 ms went into the answer of `index_at`: it has the numbers of entailed and
+  inferred triples, and every one of them was listed to be counted. A reasoner keeps the numbers now. On
+  2026-12-27, with other builds running, the script gave 18.9 ms before this change and 0.46 ms after it
+  for a curation commit, 23.4 and 4.3 ms for the repair, and 165 and 149 ms for the fresh build on the
+  integrated version. On larger data it matters more: after ten new triples in 360,000 entailed ones
+  (60,000 people with a class, a name and somebody they know, RDFS), `index_at` took 544 ms and takes
+  0.37 ms.
 - The adverse case: moving the reasoner onto the integration itself (1,881 changed facts) exceeds
   the update's work budget, so it rebuilds, and the attempt costs 22% more than a fresh build
   (175 against 144 ms). The validator's move rebuilds for the same reason (6.9 against 4.9 ms).

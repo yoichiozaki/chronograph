@@ -1814,6 +1814,24 @@ fn assert_same_facts(x: &Reasoner, y: &Reasoner, what: &str) {
         "{what}"
     );
     assert_eq!(x.inconsistencies(), y.inconsistencies(), "{what}");
+    for r in [x, y] {
+        let counts = r.counts();
+        let counted = [
+            counts.triples,
+            counts.inferred,
+            counts.classes,
+            counts.unsatisfiable_classes,
+            counts.inconsistencies,
+        ];
+        let listed = [
+            r.triples().len(),
+            r.inferred().len(),
+            r.classes().len(),
+            r.unsatisfiable_classes().len(),
+            r.inconsistencies().len(),
+        ];
+        assert_eq!(counted, listed.map(|n| n as u64), "{what}");
+    }
 }
 
 /// `changes` between two versions, both ways, lists what `triples`, `unsatisfiable_classes` and
@@ -1842,6 +1860,8 @@ fn assert_changes(a: &Reasoner, b: &Reasoner, what: &str) -> usize {
 #[test]
 fn incremental_reasoning_equals_fresh_reasoning_on_random_histories() {
     let mut updates = [0u32; 3];
+    // Updates that changed the number of facts that are no RDF triples, which they knew.
+    let mut counted = 0;
     let mut changes = 0;
     for seed in 0..10u64 {
         for profile in [Profile::Rdfs, Profile::OwlRl] {
@@ -1859,6 +1879,7 @@ fn incremental_reasoning_equals_fresh_reasoning_on_random_histories() {
             let mut dynamic = Reasoner::build_with(&root, profile, options).unwrap();
             let mut conservative = Reasoner::build(&root, profile).unwrap();
             let from_root = dynamic.clone();
+            from_root.counts();
             let mut tip = root;
             for step in 0..10 {
                 let mut g = tip.branch();
@@ -1883,6 +1904,8 @@ fn incremental_reasoning_equals_fresh_reasoning_on_random_histories() {
                 let parents = (dynamic.clone(), conservative.clone());
                 dynamic = dynamic.at(&tip).unwrap();
                 conservative = conservative.at(&tip).unwrap();
+                let known = dynamic.generalized.get();
+                counted += u32::from(known.is_some_and(|n| Some(n) != parents.0.generalized.get()));
                 let what = format!("seed {seed} {profile:?} step {step}");
                 for (old, new) in [
                     (&parents.0, &dynamic),
@@ -1909,8 +1932,8 @@ fn incremental_reasoning_equals_fresh_reasoning_on_random_histories() {
     // The histories exercise incremental updates under both policies and rebuilds.
     assert!(updates.iter().all(|&n| n > 10), "{updates:?}");
     assert!(
-        changes > 50,
-        "{changes} classes and inconsistencies changed"
+        changes > 50 && counted > 10,
+        "{changes} classes and inconsistencies changed, {counted} counts"
     );
 }
 
@@ -1934,10 +1957,22 @@ fn changes_after_one_triple_read_little_of_many_entailments() {
     let options = DatalogOptions::new().with_policy(UpdatePolicy::Dynamic);
     for profile in [Profile::Rdfs, Profile::OwlRl] {
         let r = Reasoner::build_with(&base, profile, options).unwrap();
+        let before = r.counts();
         let mut w = r.snapshot().branch();
         put(&mut w, &id(":new"), &id("rdf:type"), &id(":C100"));
+        take(&DIFF_WORK);
         let next = r.at(&w.commit("one instance")).unwrap();
         assert_eq!(next.mode(), UpdateMode::Incremental);
+        // The update has counted what it changed, so nobody has to read all triples again.
+        let read = take(&DIFF_WORK);
+        assert!(
+            0 < read && read < 2_000,
+            "read {read} of {} facts",
+            r.fact_count()
+        );
+        assert!(next.generalized.get().is_some());
+        let inferred = next.counts().inferred;
+        assert!(before.inferred < inferred && inferred == next.inferred().len() as u64);
         let mut other = r.snapshot().branch();
         other
             .remove_parallel_edge(&id(":i7"), &id(":C7"), &id("rdf:type"))

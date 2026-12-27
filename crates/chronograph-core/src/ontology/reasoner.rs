@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use crate::attrs::{Attrs, Value};
 use crate::datalog::{Comparison, Datalog, DatalogOptions, DatalogStats, Facts, StepKind, Term};
@@ -54,6 +54,22 @@ pub struct Entailments {
     pub unsatisfiable_classes: Vec<String>,
     /// Sorted: see [`Reasoner::inconsistencies`].
     pub inconsistencies: Vec<Inconsistency>,
+}
+
+/// How many entailments a reasoner has (see [`Reasoner::counts`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct EntailmentCounts {
+    /// Entailed RDF triples, asserted ones included ([`Reasoner::triples`]).
+    pub triples: u64,
+    /// Those that none of the graphs it reads asserts ([`Reasoner::inferred`]).
+    pub inferred: u64,
+    /// Named classes ([`Reasoner::classes`]).
+    pub classes: u64,
+    /// Unsatisfiable classes without `owl:Nothing` ([`Reasoner::unsatisfiable_classes`]).
+    pub unsatisfiable_classes: u64,
+    /// Violations ([`Reasoner::inconsistencies`]).
+    pub inconsistencies: u64,
 }
 
 /// The entailments that appeared and disappeared between two versions of a reasoner (see
@@ -179,6 +195,8 @@ struct Shared {
 pub struct Reasoner {
     index: Datalog,
     shared: Arc<Shared>,
+    /// Number of the facts `t` that are no RDF triples, once somebody has asked for the counts.
+    pub(super) generalized: Arc<OnceLock<u64>>,
 }
 
 impl fmt::Debug for Reasoner {
@@ -207,6 +225,11 @@ fn triple_terms(s: &str, p: &str, o: &str) -> [Term; 3] {
 /// Whether `(s, p, o)` is an RDF triple: an IRI or blank node subject and an IRI predicate.
 pub(crate) fn is_rdf(s: &str, p: &str) -> bool {
     !s.starts_with('"') && !s.starts_with("<<(") && is_iri(p)
+}
+
+/// Whether a fact `t(S, P, O)` with this subject and predicate is an RDF triple.
+fn is_rdf_fact(fact: [&Term; 2]) -> bool {
+    matches!(fact, [Term::Str(s), Term::Str(p)] if is_rdf(s, p))
 }
 
 /// The fact `t(S, P, O)` as an RDF triple, if it is one.
@@ -289,6 +312,7 @@ impl Reasoner {
                 graphs: graphs.clone(),
                 clause_rules: program.clause_rules,
             }),
+            generalized: Arc::default(),
         })
     }
 
@@ -298,10 +322,25 @@ impl Reasoner {
     pub fn at(&self, target: &Snapshot) -> Result<Self> {
         let index = self.index.at(target)?;
         check_graphs(target, &self.shared.graphs, Some(self.snapshot()))?;
-        Ok(Reasoner {
+        let next = Reasoner {
             index,
             shared: self.shared.clone(),
-        })
+            generalized: Arc::default(),
+        };
+        // An update shares most of its facts with this version, a rebuild shares none.
+        if let Some(before) = self.generalized.get()
+            && next.mode() == UpdateMode::Incremental
+        {
+            let (mut gone, mut new) = (0, 0);
+            let mut compared = self.compared(&next)?;
+            compared.relation(self.triple_relation(), |dict, ids, is_new| {
+                if !is_rdf_fact([ids[0], ids[1]].map(|id| dict.term(id))) {
+                    *if is_new { &mut new } else { &mut gone } += 1;
+                }
+            });
+            next.generalized.get_or_init(|| before + new - gone);
+        }
+        Ok(next)
     }
 
     /// The same reasoner with another update policy for future [`Reasoner::at`] calls. `O(1)`.
@@ -309,6 +348,7 @@ impl Reasoner {
         Reasoner {
             index: self.index.with_policy(policy),
             shared: self.shared.clone(),
+            generalized: self.generalized.clone(),
         }
     }
 
@@ -362,6 +402,30 @@ impl Reasoner {
     /// relations.
     pub fn fact_count(&self) -> u64 {
         self.index.fact_count()
+    }
+
+    /// The numbers of entailments: of what [`Reasoner::triples`] and the other methods list, without
+    /// the lists. The first call reads every entailed triple once. A reasoner that [`Reasoner::at`]
+    /// then makes from this one by an update knows its numbers from what has changed.
+    pub fn counts(&self) -> EntailmentCounts {
+        let facts = |name: &str| self.index.count(name).unwrap_or(0) as u64;
+        let generalized = self.generalized.get_or_init(|| {
+            let triples = self.triple_facts();
+            let mut n = 0;
+            triples.scan(&[0, 1, 2], &[], |fact| {
+                n += u64::from(!is_rdf_fact([fact[0], fact[1]].map(|id| triples.term(id))));
+            });
+            n
+        });
+        let triples = facts("t") - generalized;
+        EntailmentCounts {
+            triples,
+            // Every asserted triple is entailed.
+            inferred: triples - self.index.asserted_triples() as u64,
+            classes: facts("class"),
+            unsatisfiable_classes: facts("unsat") - u64::from(self.is_unsatisfiable(OWL_NOTHING)),
+            inconsistencies: facts("inconsistent"),
+        }
     }
 
     fn relation(&self, name: &str) -> Vec<Vec<Term>> {

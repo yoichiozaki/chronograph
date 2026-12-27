@@ -283,9 +283,13 @@ impl<'a> Facts<'a> {
         self.dict.lookup_str(s)
     }
 
+    pub(crate) fn term(&self, id: u32) -> &'a Term {
+        self.dict.term(id)
+    }
+
     /// The string that has an ID; `None` for a value of another type.
     pub(crate) fn string(&self, id: u32) -> Option<&'a Arc<str>> {
-        match self.dict.term(id) {
+        match self.term(id) {
             Term::Str(s) => Some(s),
             _ => None,
         }
@@ -577,6 +581,13 @@ impl Datalog {
             rel: &self.inner.store.rels[relation],
             info: &self.inner.program.rels[relation],
         }
+    }
+
+    /// Number of facts of `triple/3`: the distinct triples that a program with this relation reads.
+    pub(crate) fn asserted_triples(&self) -> usize {
+        let mut read = self.inner.program.builtins.iter();
+        let triples = read.find(|(b, _)| *b == compile::Builtin::Triple);
+        triples.map_or(0, |(_, rel)| self.inner.store.rels[*rel].len())
     }
 
     /// The comparison of the facts of two versions of one program in one lineage.

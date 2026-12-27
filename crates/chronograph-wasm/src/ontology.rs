@@ -69,9 +69,8 @@ pub(crate) fn build(s: &Snapshot, a: &Args) -> Result<Reasoner, ApiError> {
 
 /// The index summary of a reasoner.
 pub(crate) fn summary(handle: u64, r: &Reasoner) -> Json {
-    let st = r.stats();
+    let (st, counts) = (r.stats(), r.counts());
     let n = |x: u64| uint(u128::from(x));
-    let u = |x: usize| uint(x as u128);
     obj([
         ("index", n(handle)),
         ("kind", Json::Str("reasoner".into())),
@@ -81,11 +80,11 @@ pub(crate) fn summary(handle: u64, r: &Reasoner) -> Json {
         ("profile", Json::Str(r.profile().as_str().into())),
         ("graph", graphs_json(r.graphs())),
         ("facts", n(r.fact_count())),
-        ("triples", u(r.triples().len())),
-        ("inferred", u(r.inferred().len())),
-        ("classes", u(r.classes().len())),
-        ("unsatisfiable", u(r.unsatisfiable_classes().len())),
-        ("inconsistencies", u(r.inconsistencies().len())),
+        ("triples", n(counts.triples)),
+        ("inferred", n(counts.inferred)),
+        ("classes", n(counts.classes)),
+        ("unsatisfiable", n(counts.unsatisfiable_classes)),
+        ("inconsistencies", n(counts.inconsistencies)),
         (
             "stats",
             obj([
