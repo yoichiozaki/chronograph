@@ -1093,9 +1093,11 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
   the tip itself writes nothing), and if the ref moved meanwhile `edit` runs again on the new tip.
   Every update sees all earlier ones, so counters and checks across the whole graph are safe; with
   `publish`, two concurrent increments of the same value would agree and collapse into one.
-- `transaction(name, *, message="", timestamp=None, directed=None, implied_nodes=False)` is a context
-  manager around `publish`: the block edits a workspace branched from the tip (a new lineage if the
-  ref does not exist), which is committed and published on a normal exit. Nothing is written if
+- `transaction(name, *, message="", timestamp=None, directed=None, multigraph=None,
+  implied_nodes=False)` is a context manager around `publish`: the block edits a workspace branched
+  from the tip, which is committed and published on a normal exit. If the ref does not exist, that is a
+  new graph, directed unless `directed=False` and a multigraph if `multigraph=True`; otherwise the two
+  must match the tip when they are given (`InvalidValueError`). Nothing is written if
   nothing changed or if the block raises; for a ref that does not exist, a block that neither edits
   nor commits creates nothing (no ref, no object, and `snapshot` stays `None`), while a block that
   commits explicitly, even an empty graph, creates the ref.

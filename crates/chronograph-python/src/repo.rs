@@ -457,15 +457,17 @@ impl PyRepository {
     }
 
     /// A context manager for one change of ref ``name``: entering returns a Graph branched
-    /// from the ref's tip (a new lineage if the ref does not exist; ``directed`` defaults to
-    /// True for it, and must match the tip when given). On a normal exit the edits are
+    /// from the ref's tip. If the ref does not exist, it is a new graph, directed unless ``directed``
+    /// is False and a multigraph if ``multigraph`` is True (as for RDF); otherwise the two must match
+    /// the tip when they are given. On a normal exit the edits are
     /// committed with ``message`` and ``timestamp`` and published like ``publish`` (concurrent
     /// changes are combined, ReplayConflictError if they conflict); nothing is written if
     /// nothing changed (for a ref that does not exist: if the block neither edited the graph nor
     /// committed it), and nothing at all if the block raises. ``Transaction.snapshot`` is the
     /// published version afterwards. ``implied_nodes`` is that of ``publish``: always True for RDF.
     #[pyo3(signature = (
-        name, *, message = "", timestamp = None, directed = None, implied_nodes = false
+        name, *, message = "", timestamp = None, directed = None, multigraph = None,
+        implied_nodes = false
     ))]
     fn transaction(
         slf: &Bound<'_, Self>,
@@ -473,6 +475,7 @@ impl PyRepository {
         message: &str,
         #[pyo3(from_py_with = arg::timestamp)] timestamp: Option<i64>,
         directed: Option<bool>,
+        multigraph: Option<bool>,
         implied_nodes: bool,
     ) -> PyResult<PyTransaction> {
         Ok(PyTransaction {
@@ -481,6 +484,7 @@ impl PyRepository {
             message: message.to_owned(),
             timestamp,
             directed,
+            multigraph,
             nodes: rule(implied_nodes),
             state: TxState::Ready,
         })
@@ -963,8 +967,38 @@ pub(crate) struct PyTransaction {
     message: String,
     timestamp: Option<i64>,
     directed: Option<bool>,
+    multigraph: Option<bool>,
     nodes: core::Nodes,
     state: TxState,
+}
+
+impl PyTransaction {
+    /// `InvalidArgument` if the tip is a graph of another kind than the one asked for.
+    fn check_kind(&self, tip: &core::Snapshot) -> core::Result<()> {
+        let kinds = [
+            (
+                self.directed,
+                tip.is_directed(),
+                ["an undirected graph", "a directed graph"],
+            ),
+            (
+                self.multigraph,
+                tip.is_multigraph(),
+                ["a simple graph", "a multigraph"],
+            ),
+        ];
+        for (asked, held, names) in kinds {
+            if let Some(asked) = asked.filter(|asked| *asked != held) {
+                return Err(core::Error::InvalidArgument(format!(
+                    "ref {:?} holds {}, not {}",
+                    self.name,
+                    names[usize::from(held)],
+                    names[usize::from(asked)]
+                )));
+            }
+        }
+        Ok(())
+    }
 }
 
 #[pymethods]
@@ -978,25 +1012,11 @@ impl PyTransaction {
         let base = self.repo.get().tip(py, &self.name)?;
         let graph = match &base {
             Some(tip) => {
-                if let Some(d) = self.directed
-                    && d != tip.is_directed()
-                {
-                    return Err(to_py_err(core::Error::InvalidArgument(format!(
-                        "ref {:?} holds {} graph, not {}",
-                        self.name,
-                        if tip.is_directed() {
-                            "a directed"
-                        } else {
-                            "an undirected"
-                        },
-                        if d {
-                            "a directed one"
-                        } else {
-                            "an undirected one"
-                        },
-                    ))));
-                }
+                self.check_kind(tip).py()?;
                 tip.branch()
+            }
+            None if self.multigraph == Some(true) => {
+                core::Graph::new_multi(self.directed.unwrap_or(true))
             }
             None => core::Graph::new(self.directed.unwrap_or(true)),
         };

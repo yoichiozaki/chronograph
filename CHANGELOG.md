@@ -53,6 +53,8 @@ Versioned knowledge graphs, live queries and exact optimization
   a conflict is always about one triple, and `rdf.serialize` can write every result. Without it, a branch
   that used a term whose last triple another branch had deleted was a conflict, and a term of which each
   branch had deleted another one of the last two triples was left without any. Always pass it for RDF.
+  `Repository.transaction` starts a multigraph, which RDF needs, for a ref that does not exist yet if it
+  is told to (`multigraph=True`).
   Rust: `Nodes::Implied` for `Graph::apply_diff_with`, `merge_with`, `merge_changes_with`, `rebase_with`,
   `amend_with`, `revert_with` and `Repository::publish_with`. WebAssembly: the field `implied_nodes` of
   `apply_diff`, `merge`, `merge_changes`, `rebase`, `amend` and `revert`. The Ontology Studio uses it in

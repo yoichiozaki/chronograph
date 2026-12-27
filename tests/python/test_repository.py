@@ -880,14 +880,31 @@ class Transactions(RepoTest):
         assert inner.snapshot is not None
         self.assertEqual(inner.snapshot.message, "inside")
         self.assertEqual(repo.get_ref("main"), inner.snapshot.commit_id)
-        # A transaction is entered once; directedness must match an existing ref.
+        # A transaction is entered once; the kind of the graph must match an existing ref.
         with self.assertRaises(RuntimeError):
             tx.__enter__()
-        with self.assertRaises(cg.InvalidValueError), repo.transaction("main", directed=True):
+        directed = repo.transaction("main", directed=True)
+        with self.assertRaisesRegex(cg.InvalidValueError, "an undirected graph, not a directed graph"), directed:
+            pass
+        multigraph = repo.transaction("main", directed=False, multigraph=True)
+        with self.assertRaisesRegex(cg.InvalidValueError, "a simple graph, not a multigraph"), multigraph:
+            pass
+        with repo.transaction("main", directed=False, multigraph=False):
             pass
         with self.assertRaises(cg.InvalidValueError), repo.transaction("main", timestamp=1) as g:
             g.add_node("too-early")
         self.assertFalse(repo.checkout("main").has_node("too-early"))
+
+    def test_a_transaction_begins_and_goes_on_with_rdf(self) -> None:
+        repo = self.repo()
+        for doc in ("<urn:a> <urn:p> <urn:b> .", '<urn:a> <urn:q> <urn:b> , "c" .'):
+            change = repo.transaction("kg", multigraph=True, implied_nodes=True)
+            with change as g:
+                self.assertTrue(g.directed and g.multigraph)
+                rdf.load_into(g, doc, "turtle")
+            assert change.snapshot is not None
+            self.assertEqual(change.snapshot.content_digest(), rdf.parse(doc, "turtle").content_digest())
+        self.assertEqual(len(repo.log(repo.checkout("kg").commit_id)), 2)
 
     def test_untouched_transaction_on_a_missing_ref_writes_nothing(self) -> None:
         repo = self.repo()

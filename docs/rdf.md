@@ -295,6 +295,20 @@ except cg.InvalidValueError as error:
     assert "1980" in str(error)
 ```
 
+Several writers can keep RDF in one ref of a repository. RDF needs a multigraph, so say that for a ref
+that does not exist yet:
+
+```python
+import tempfile
+
+with tempfile.TemporaryDirectory() as tmp:
+    repo = cg.Repository.init(tmp)
+    for case in (":flu :seenIn :kobe", ":mumps :seenIn :kobe"):
+        with repo.transaction("cases", multigraph=True, implied_nodes=True) as work:
+            sparql.update(work, f"PREFIX : <{EX}> INSERT DATA {{ {case} }}")
+    assert len(rdf.triples(repo.checkout("cases"))) == 2
+```
+
 The label of a blank node [describes it](#the-mapping). An import or an update that changes what is said
 about a blank node gives it another label, so two branches that both do that have two blank nodes in the
 merge, each with what its branch says. Give an IRI to what several branches edit.

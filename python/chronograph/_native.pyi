@@ -1096,6 +1096,7 @@ class Repository:
         message: str = "",
         timestamp: int | None = None,
         directed: bool | None = None,
+        multigraph: bool | None = None,
         implied_nodes: bool = False,
     ) -> Transaction: ...
     def push(self, remote: Repository | RemoteRepository, name: str) -> str: ...
