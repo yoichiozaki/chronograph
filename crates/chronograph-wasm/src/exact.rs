@@ -6,11 +6,11 @@
 use std::sync::Arc;
 
 use chronograph_core::algorithms::{Commodity, FlowObjective, multicommodity_flow as solve_flow};
-use chronograph_core::lp::{Goal, LinearProgram, LpOptions, Relation};
+use chronograph_core::lp::{Goal, LinearProgram, LpBasis, LpOptions, Relation};
 use chronograph_core::{BigInt, Rational, Snapshot};
 
 use crate::args::Args;
-use crate::convert::{ApiError, read_float, uint};
+use crate::convert::{ApiError, dict, read_float, type_name, uint};
 use crate::json::{Json, obj};
 
 /// A rational as `"p/q"`.
@@ -72,7 +72,7 @@ fn array<'a>(j: &'a Json, what: &str) -> Result<&'a [Json], ApiError> {
         Json::Arr(items) => Ok(items),
         other => Err(ApiError::request(format!(
             "{what} must be an array, not {}",
-            other.type_name()
+            type_name(other)
         ))),
     }
 }
@@ -140,6 +140,7 @@ pub(crate) fn multicommodity_flow(s: &Snapshot, a: &Args) -> Result<Json, ApiErr
     ]))
 }
 
+/// The bounds `[lower, upper]` of a variable, `null` for no bound.
 fn bound_pair(j: &Json, what: &str) -> Result<(Option<Rational>, Option<Rational>), ApiError> {
     match array(j, what)? {
         [lo, hi] => Ok((
@@ -152,10 +153,88 @@ fn bound_pair(j: &Json, what: &str) -> Result<(Option<Rational>, Option<Rational
     }
 }
 
-/// The `linear_program` operation: `objective`, `constraints` (`[coefficients, relation,
-/// rhs]` with dense coefficient arrays or `{"index": value}` objects), `bounds`, `maximize`
-/// and `float_guidance`, as in Python.
-pub(crate) fn linear_program(a: &Args) -> Result<Json, ApiError> {
+/// The entries of an object whose keys are the positions of variables or constraints.
+fn by_position<T>(
+    a: &Args,
+    key: &str,
+    read: impl Fn(&Json, &str) -> Result<T, ApiError>,
+) -> Result<Vec<(usize, T)>, ApiError> {
+    let field = a.field(key);
+    let Some(given) = a.opt(key) else {
+        return Ok(Vec::new());
+    };
+    let Some(map) = dict(given) else {
+        return Err(ApiError::request(format!(
+            "{field} must be an object, not {}",
+            type_name(given)
+        )));
+    };
+    map.iter()
+        .map(|(at, value)| {
+            let i = at
+                .parse()
+                .map_err(|_| ApiError::request(format!("{field}: {at:?} is not a position")))?;
+            Ok((i, read(value, &format!("{field}.{at}"))?))
+        })
+        .collect()
+}
+
+type Constraint = (Vec<(usize, Rational)>, Relation, Rational);
+
+/// A constraint of a program with `n` variables: `[coefficients, relation, rhs]` with a dense
+/// coefficient array or an `{"index": value}` object.
+fn read_constraint(row: &Json, what: &str, n: usize) -> Result<Constraint, ApiError> {
+    let [coefs, relation, rhs] = array(row, what)? else {
+        return Err(ApiError::request(format!(
+            "{what} must be [coefficients, relation, rhs]"
+        )));
+    };
+    let mut entries = Vec::new();
+    match dict(coefs) {
+        Some(map) => {
+            for (key, value) in map {
+                let j: usize = key.parse().map_err(|_| {
+                    ApiError::request(format!("{what}: {key:?} is not a variable index"))
+                })?;
+                entries.push((j, read_rational(value, &format!("{what}[0].{key}"))?));
+            }
+        }
+        None => {
+            let dense = array(coefs, &format!("{what}[0]"))?;
+            if dense.len() != n {
+                return Err(ApiError::request(format!(
+                    "{what}: {} coefficients for {n} variables",
+                    dense.len()
+                )));
+            }
+            for (j, v) in dense.iter().enumerate() {
+                let x = read_rational(v, &format!("{what}[0][{j}]"))?;
+                if !x.is_zero() {
+                    entries.push((j, x));
+                }
+            }
+        }
+    }
+    let relation = match relation {
+        Json::Str(r) if r == "<=" => Relation::LessEqual,
+        Json::Str(r) if r == "==" => Relation::Equal,
+        Json::Str(r) if r == ">=" => Relation::GreaterEqual,
+        _ => {
+            return Err(ApiError::request(format!(
+                "{what}[1] must be \"<=\", \"==\" or \">=\""
+            )));
+        }
+    };
+    Ok((
+        entries,
+        relation,
+        read_rational(rhs, &format!("{what}[2]"))?,
+    ))
+}
+
+/// The program of `linear_program` and `lp_create`: `objective`, `constraints`, `bounds` and
+/// `maximize`, as in Python.
+pub(crate) fn read_program(a: &Args) -> Result<LinearProgram, ApiError> {
     let field = a.field("objective");
     let costs: Vec<Rational> = array(a.req("objective")?, &field)?
         .iter()
@@ -201,57 +280,75 @@ pub(crate) fn linear_program(a: &Args) -> Result<Json, ApiError> {
         Some(c) => array(c, &field)?,
     };
     for (i, row) in rows.iter().enumerate() {
-        let what = format!("{field}[{i}]");
-        let [coefs, relation, rhs] = array(row, &what)? else {
-            return Err(ApiError::request(format!(
-                "{what} must be [coefficients, relation, rhs]"
-            )));
-        };
-        let mut entries = Vec::new();
-        match coefs {
-            Json::Obj(map) => {
-                for (key, value) in map {
-                    let j: usize = key.parse().map_err(|_| {
-                        ApiError::request(format!("{what}: {key:?} is not a variable index"))
-                    })?;
-                    entries.push((j, read_rational(value, &format!("{what}[0].{key}"))?));
-                }
-            }
-            other => {
-                let dense = array(other, &format!("{what}[0]"))?;
-                if dense.len() != n {
-                    return Err(ApiError::request(format!(
-                        "{what}: {} coefficients for {n} variables",
-                        dense.len()
-                    )));
-                }
-                for (j, v) in dense.iter().enumerate() {
-                    let x = read_rational(v, &format!("{what}[0][{j}]"))?;
-                    if !x.is_zero() {
-                        entries.push((j, x));
-                    }
-                }
-            }
-        }
-        let relation = match relation {
-            Json::Str(r) if r == "<=" => Relation::LessEqual,
-            Json::Str(r) if r == "==" => Relation::Equal,
-            Json::Str(r) if r == ">=" => Relation::GreaterEqual,
-            _ => {
-                return Err(ApiError::request(format!(
-                    "{what}[1] must be \"<=\", \"==\" or \">=\""
-                )));
-            }
-        };
-        lp.add_constraint(
-            entries,
-            relation,
-            read_rational(rhs, &format!("{what}[2]"))?,
-        )?;
+        let (entries, relation, rhs) = read_constraint(row, &format!("{field}[{i}]"), n)?;
+        lp.add_constraint(entries, relation, rhs)?;
     }
+    Ok(lp)
+}
+
+/// The summary of a program held by the session.
+pub(crate) fn program_json(handle: u64, lp: &LinearProgram) -> Json {
+    obj([
+        ("program", uint(u128::from(handle))),
+        ("variables", uint(lp.variable_count() as u128)),
+        ("constraints", uint(lp.constraint_count() as u128)),
+    ])
+}
+
+/// `lp` with the changes of an `lp_update` request: `costs`, `bounds` and `rhs` by position, then
+/// the new variables (`[cost, lower, upper]`) and constraints.
+pub(crate) fn update_program(a: &Args, lp: &LinearProgram) -> Result<LinearProgram, ApiError> {
+    let mut lp = lp.clone();
+    for (j, c) in by_position(a, "costs", read_rational)? {
+        lp.set_cost(j, c)?;
+    }
+    for (j, (l, u)) in by_position(a, "bounds", bound_pair)? {
+        lp.set_bounds(j, l, u)?;
+    }
+    for (i, b) in by_position(a, "rhs", read_rational)? {
+        lp.set_rhs(i, b)?;
+    }
+    if let Some(variables) = a.opt("add_variables") {
+        let field = a.field("add_variables");
+        for (k, item) in array(variables, &field)?.iter().enumerate() {
+            let what = format!("{field}[{k}]");
+            let [cost, lower, upper] = array(item, &what)? else {
+                return Err(ApiError::request(format!(
+                    "{what} must be [cost, lower, upper]"
+                )));
+            };
+            lp.add_variable(
+                read_rational(cost, &format!("{what}[0]"))?,
+                optional_rational(lower, &format!("{what}[1]"))?,
+                optional_rational(upper, &format!("{what}[2]"))?,
+            )?;
+        }
+    }
+    if let Some(constraints) = a.opt("add_constraints") {
+        let field = a.field("add_constraints");
+        let n = lp.variable_count();
+        for (k, row) in array(constraints, &field)?.iter().enumerate() {
+            let (entries, relation, rhs) = read_constraint(row, &format!("{field}[{k}]"), n)?;
+            lp.add_constraint(entries, relation, rhs)?;
+        }
+    }
+    Ok(lp)
+}
+
+/// Solves `lp` with the request's `float_guidance`, from its `basis` if it has one.
+pub(crate) fn solve_program(a: &Args, lp: &LinearProgram) -> Result<Json, ApiError> {
     let options = LpOptions::new().with_float_guidance(a.bool_or("float_guidance", true)?);
-    let s = lp.solve_with(options)?;
+    let s = match a.opt("basis") {
+        None => lp.solve_with(options)?,
+        Some(basis) => {
+            let basis = Args::new(basis, a.field("basis"))?;
+            let states = LpBasis::from_codes(basis.str("variables")?, basis.str("constraints")?)?;
+            basis.finish()?;
+            lp.solve_from(&states, options)?
+        }
+    };
     let stats = s.stats();
+    let (variables, constraints) = s.basis().codes();
     Ok(obj([
         ("status", Json::Str(s.status().as_str().into())),
         ("objective", s.objective().map_or(Json::Null, rational_json)),
@@ -259,6 +356,13 @@ pub(crate) fn linear_program(a: &Args) -> Result<Json, ApiError> {
         ("duals", rationals(s.duals())),
         ("reduced_costs", rationals(s.reduced_costs())),
         ("ray", rationals(s.ray())),
+        (
+            "basis",
+            obj([
+                ("variables", Json::Str(variables)),
+                ("constraints", Json::Str(constraints)),
+            ]),
+        ),
         (
             "stats",
             obj([

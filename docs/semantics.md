@@ -966,7 +966,8 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
   lineage. `publish` and `update` compare commits, so they take either; `merge`, `rebase` and `diff`
   compare versions, so load what they combine through one handle. Loads that run at the same time
   through one handle return the same lineage. Other handles and processes build their own lineages.
-  `forget()` drops the memory.
+  `forget()` drops the memory: what is loaded afterwards need not belong together with what was
+  loaded before, or with what a load returns that was running meanwhile.
 - **Refs** are named pointers to commits: `/`-separated parts of ASCII letters, digits, `-`, `_` and
   `.`, not starting or ending with `.`, not ending with `.lock`, not a Windows device name, at most
   200 bytes. A ref and a ref nested below it (`a` and `a/b`) cannot coexist (creating one while the
@@ -1360,7 +1361,10 @@ exact rational arithmetic and return rationals (Python `Fraction`s, `"p/q"` stri
 WebAssembly). Each answer (optimal, infeasible or unbounded) comes with a certificate that has
 been checked in exact arithmetic before it is returned; a floating-point simplex only proposes
 the basis that the exact computation starts from, so it can change which of several optimal
-solutions is returned, never the status or the optimal value. Edge weights are read exactly as
+solutions is returned, never the status or the optimal value. The same holds for the basis that
+`LinearProgram.solve` and `linear_program` may be given to start from
+([scenarios](linear-programming.md#scenarios)): it is a hint, whatever program it is from, and the
+certificate is checked against the program at hand. Edge weights are read exactly as
 capacities, and results are deterministic. Like the rest of the library, both compute on one
 snapshot; there is no incremental index for them.
 

@@ -1,29 +1,43 @@
 //! Multicommodity flows: several commodities share the edge capacities of one snapshot.
 //!
 //! Path-based column generation (Ford and Fulkerson, *A suggested computation for maximal
-//! multi-commodity network flows*, 1958) on the exact linear-programming solver of
-//! [`crate::lp`]. The restricted master problem holds the paths found so far; pricing finds,
-//! for each commodity, a shortest path under the master problem's dual edge prices. Rounds price
-//! with floating-point duals while that finds paths; then the master problem is solved exactly,
-//! priced again with its exact duals (shortest paths on exact rational lengths), and the
-//! process stops only when no path of any commodity has a negative reduced cost in exact
-//! arithmetic. The final duals are the certificate: edge lengths under which every path is
-//! long enough, so the dual bound they prove equals the flow's value. Every result is checked
-//! against its certificate before it is returned.
+//! multi-commodity network flows*, 1958) on the linear-programming solver of [`crate::lp`]. The
+//! restricted master problem holds the paths found so far; pricing finds, for each commodity, a
+//! shortest path under the master problem's dual edge prices.
+//!
+//! - The first paths are the best ones that each commodity has without the others. If they do not fit
+//!   together, a few passes of the multiplicative-weights method find more, which nearly solves the
+//!   problem without a master problem.
+//! - The rounds run in floating point. The master problem keeps its basis and its factorization from
+//!   one to the next, and gets new rows and columns.
+//! - When they find no more paths, the last basis is solved exactly and priced again with its exact
+//!   duals (shortest paths on exact lengths). The process stops only when no path of any commodity
+//!   has a negative reduced cost in exact arithmetic.
+//! - Where demands have to be met in full, what the paths do not route yet has a price, until they
+//!   route everything. Where that does not come about, the amount that is not routed is minimized on
+//!   its own (phase 1). If the least one is positive, it proves that there is no such flow.
+//!
+//! The final duals are the certificate: edge lengths under which every path is long enough, so the
+//! dual bound they prove equals the flow's value. Every result is checked against its certificate
+//! before it is returned.
 
 use std::cmp::{Ordering, Reverse};
-use std::collections::{BinaryHeap, HashSet};
+use std::collections::{BTreeMap, BinaryHeap, HashSet};
 use std::sync::Arc;
 
 use super::for_each_attributed_edge;
 use super::frozen::Frozen;
+use super::parallel::map_items;
 use crate::attrs::Value;
 use crate::bigint::BigInt;
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
-use crate::lp::simplex::{Form, Hint, Phase, Simplex, State, guide};
-use crate::lp::{LpStatus, Outcome, exact_outcome};
-use crate::rational::Rational;
+use crate::lp::form::{Form, Var};
+use crate::lp::lift::Claim;
+use crate::lp::num::Num;
+use crate::lp::simplex::{End, Simplex, Work, pivot_limit};
+use crate::lp::{BasisState, LpBasis, LpStatus, Outcome, exact_outcome, prove};
+use crate::rational::{Fractions, Rational};
 
 /// One commodity of a [`multicommodity_flow`]: flow from `source` to `sink`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -80,7 +94,8 @@ impl FlowObjective {
 /// Work done by a [`multicommodity_flow`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct MulticommodityStats {
-    /// Pricing rounds (one shortest-path search per distinct source each).
+    /// Pricing rounds (one shortest-path search per distinct source each), after the passes that
+    /// find the first paths.
     pub rounds: u64,
     /// Rounds whose master problem was solved and priced in exact arithmetic.
     pub exact_rounds: u64,
@@ -193,6 +208,7 @@ impl MulticommodityFlow {
 struct Network {
     directed: bool,
     start: Vec<usize>,
+    from: Vec<u32>,
     to: Vec<u32>,
     edge: Vec<u32>,
     /// Edge endpoints (`u < v` if undirected) and capacities.
@@ -231,10 +247,11 @@ impl Network {
             }
         }
         let mut start = vec![0];
-        let (mut to, mut edge) = (Vec::new(), Vec::new());
+        let (mut from, mut to, mut edge) = (Vec::new(), Vec::new(), Vec::new());
         for u in 0..n {
             for e in offsets[u]..offsets[u + 1] {
                 if entry_edge[e] != u32::MAX {
+                    from.push(u as u32);
                     to.push(targets[e]);
                     edge.push(entry_edge[e]);
                 }
@@ -244,6 +261,7 @@ impl Network {
         Network {
             directed: g.directed,
             start,
+            from,
             to,
             edge,
             ends,
@@ -361,134 +379,251 @@ impl<'a> Problem<'a> {
     fn active(&self, k: usize) -> bool {
         self.commodities[k].2.as_ref().is_none_or(|d| !d.is_zero())
     }
+
+    /// The commodities that `takes_part` selects, by their source.
+    fn origins(&self, takes_part: impl Fn(usize) -> bool) -> Vec<Origin> {
+        let mut by_source: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for (k, c) in self.commodities.iter().enumerate() {
+            if takes_part(k) {
+                by_source.entry(c.0).or_default().push(k);
+            }
+        }
+        let origin = |(source, commodities): (usize, Vec<usize>)| Origin {
+            source,
+            sinks: commodities.iter().map(|&k| self.commodities[k].1).collect(),
+            commodities,
+        };
+        by_source.into_iter().map(origin).collect()
+    }
+
+    /// `f` of every origin, in their order.
+    fn for_origins<R: Send>(&self, origins: &[Origin], f: impl Fn(&Origin) -> R + Sync) -> Vec<R> {
+        // Underestimated on purpose: every call starts its threads anew, and on a busy machine it
+        // takes longer to wait for them than to make a few small searches.
+        let work = origins.len() * self.net.to.len() / 4;
+        map_items(origins.len(), work, || (), |(), i| f(&origins[i]))
+    }
 }
 
-/// Dijkstra keys.
-trait Key: Clone + Ord {
+/// The commodities with one source, and their sinks.
+struct Origin {
+    source: usize,
+    commodities: Vec<usize>,
+    sinks: Vec<usize>,
+}
+
+/// Path lengths.
+trait Length: Clone + Send + Sync {
     fn zero() -> Self;
     fn plus(&self, other: &Self) -> Self;
+    fn order(&self, other: &Self) -> Ordering;
 }
 
-impl Key for u128 {
+impl Length for f64 {
+    fn zero() -> Self {
+        0.0
+    }
+    fn plus(&self, other: &Self) -> Self {
+        self + other
+    }
+    fn order(&self, other: &Self) -> Ordering {
+        self.total_cmp(other)
+    }
+}
+
+impl Length for u128 {
     fn zero() -> Self {
         0
     }
     fn plus(&self, other: &Self) -> Self {
         self + other
     }
+    fn order(&self, other: &Self) -> Ordering {
+        self.cmp(other)
+    }
 }
 
-impl Key for Rational {
+impl Length for BigInt {
     fn zero() -> Self {
-        Rational::zero()
+        BigInt::zero()
     }
     fn plus(&self, other: &Self) -> Self {
         self + other
     }
+    fn order(&self, other: &Self) -> Ordering {
+        self.cmp(other)
+    }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct F(f64);
+/// What a search minimizes: the length of a path, then its number of edges. As long as the master
+/// problem prices few edges, a path has many detours of the same length, and a column that takes one
+/// without need gets in the way of others.
+#[derive(Clone)]
+struct Label<L> {
+    length: L,
+    edges: u32,
+}
 
-impl Eq for F {}
+impl<L: Length> Ord for Label<L> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        let by_length = self.length.order(&other.length);
+        by_length.then(self.edges.cmp(&other.edges))
+    }
+}
 
-impl PartialOrd for F {
+impl<L: Length> PartialOrd for Label<L> {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
 
-impl Ord for F {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.0.total_cmp(&other.0)
+impl<L: Length> PartialEq for Label<L> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
     }
 }
 
-impl Key for F {
-    fn zero() -> Self {
-        F(0.0)
-    }
-    fn plus(&self, other: &Self) -> Self {
-        F(self.0 + other.0)
-    }
+impl<L: Length> Eq for Label<L> {}
+
+/// Shortest paths from one node.
+struct Tree<L> {
+    /// The labels of the nodes reached, final for the sinks of the search.
+    label: Vec<Option<Label<L>>>,
+    /// The arc into each of them.
+    via: Vec<u32>,
 }
 
-/// Shortest distances from `s` under `len` per edge, and the arc into each reached node.
-/// Ties go to the smaller node index; a label changes only on strict improvement.
-fn dijkstra<K: Key>(net: &Network, s: usize, len: &[K]) -> (Vec<Option<K>>, Vec<u32>) {
-    let n = net.n();
-    let mut dist: Vec<Option<K>> = vec![None; n];
-    let mut via = vec![u32::MAX; n];
-    let mut done = vec![false; n];
-    let mut heap = BinaryHeap::new();
-    dist[s] = Some(K::zero());
-    heap.push(Reverse((K::zero(), s as u32)));
-    while let Some(Reverse((d, x))) = heap.pop() {
-        let x = x as usize;
-        if done[x] {
-            continue;
-        }
-        done[x] = true;
-        for a in net.start[x]..net.start[x + 1] {
-            let y = net.to[a] as usize;
-            if done[y] {
+impl<L: Length> Tree<L> {
+    /// Searches from `source` under the lengths `len` per edge until every sink has its final label.
+    /// Ties go to the smaller node index; a label changes only on strict improvement.
+    fn search(net: &Network, source: usize, sinks: &[usize], len: &[L]) -> Self {
+        let n = net.n();
+        let mut label: Vec<Option<Label<L>>> = vec![None; n];
+        let mut via = vec![u32::MAX; n];
+        let mut done = vec![false; n];
+        let mut wanted = vec![false; n];
+        sinks.iter().for_each(|&t| wanted[t] = true);
+        let mut open = wanted.iter().filter(|&&w| w).count();
+        let mut heap = BinaryHeap::new();
+        let start = Label {
+            length: L::zero(),
+            edges: 0,
+        };
+        label[source] = Some(start.clone());
+        heap.push(Reverse((start, source as u32)));
+        while open > 0 {
+            let Some(Reverse((at, x))) = heap.pop() else {
+                break;
+            };
+            let x = x as usize;
+            if std::mem::replace(&mut done[x], true) {
                 continue;
             }
-            let nd = d.plus(&len[net.edge[a] as usize]);
-            if dist[y].as_ref().is_none_or(|old| nd < *old) {
-                dist[y] = Some(nd.clone());
-                via[y] = a as u32;
-                heap.push(Reverse((nd, y as u32)));
+            open -= usize::from(wanted[x]);
+            for a in net.start[x]..net.start[x + 1] {
+                let y = net.to[a] as usize;
+                if done[y] {
+                    continue;
+                }
+                let next = Label {
+                    length: at.length.plus(&len[net.edge[a] as usize]),
+                    edges: at.edges + 1,
+                };
+                if label[y].as_ref().is_none_or(|old| next < *old) {
+                    label[y] = Some(next.clone());
+                    via[y] = a as u32;
+                    heap.push(Reverse((next, y as u32)));
+                }
             }
         }
+        Tree { label, via }
     }
-    (dist, via)
-}
 
-/// The tail of arc `a`.
-fn tail(net: &Network, a: usize) -> usize {
-    net.start.partition_point(|&s| s <= a) - 1
-}
-
-/// The arcs of the search-tree path from the search's source to `t`, in travel order.
-fn tree_path(net: &Network, via: &[u32], s: usize, t: usize) -> Vec<u32> {
-    let mut arcs = Vec::new();
-    let mut v = t;
-    while v != s {
-        let a = via[v] as usize;
-        arcs.push(a as u32);
-        v = tail(net, a);
+    /// The length of the shortest path to sink `t`, if there is one.
+    fn length(&self, t: usize) -> Option<&L> {
+        self.label[t].as_ref().map(|l| &l.length)
     }
-    arcs.reverse();
-    arcs
+
+    /// The arcs of the path to `t`, in travel order.
+    fn path(&self, net: &Network, t: usize) -> Vec<u32> {
+        let mut arcs = Vec::new();
+        let mut a = self.via[t];
+        while a != u32::MAX {
+            arcs.push(a);
+            a = self.via[net.from[a as usize] as usize];
+        }
+        arcs.reverse();
+        arcs
+    }
 }
 
-/// Exact shortest distances under rational lengths: on integers when a common denominator
-/// keeps every scaled length within 64 bits, otherwise on rationals.
-fn exact_distances(net: &Network, s: usize, len: &[Rational]) -> (Vec<Option<Rational>>, Vec<u32>) {
-    let mut lcm = BigInt::one();
-    for l in len {
-        let d = l.denom();
-        if !d.is_one() {
-            let g = lcm.gcd(d);
-            lcm = &lcm * &d.div_rem(&g).expect("nonzero").0;
+/// Integers as machine numbers, if they fit 64 bits: sums of so many as a path has edges fit 128.
+/// Negative ones, which only stand for limits that no length is below, become 0.
+fn as_words(numbers: &[BigInt]) -> Option<Vec<u128>> {
+    let word = |x: &BigInt| {
+        if x.is_negative() {
+            Some(0)
+        } else {
+            x.to_u64().map(u128::from)
+        }
+    };
+    numbers.iter().map(word).collect()
+}
+
+/// The numbers of a problem, exact or, in other units, for floating point.
+struct Numbers<T> {
+    /// Per edge.
+    capacity: Vec<T>,
+    cost: Vec<T>,
+    /// Per commodity.
+    demand: Vec<Option<T>>,
+}
+
+impl Numbers<Rational> {
+    fn new(p: &Problem<'_>) -> Self {
+        Numbers {
+            capacity: p.net.cap.iter().map(|&c| Rational::from(c)).collect(),
+            cost: p.cost.clone(),
+            demand: p.commodities.iter().map(|c| c.2.clone()).collect(),
         }
     }
-    let scaled: Option<Vec<u128>> = len
-        .iter()
-        .map(|l| {
-            let factor = lcm.div_rem(l.denom()).expect("nonzero").0;
-            (l.numer() * &factor).to_u64().map(u128::from)
-        })
-        .collect();
-    match scaled {
-        Some(ints) => {
-            let (dist, via) = dijkstra(net, s, &ints);
-            let unscale = |d: u128| Rational::new(BigInt::from(d), lcm.clone()).expect("positive");
-            (dist.into_iter().map(|d| d.map(unscale)).collect(), via)
+
+    /// The same problem with flows and costs in units that make the largest number of either kind one
+    /// that the tolerances of the floating-point simplex suit. Which paths are best is the same.
+    fn to_f64(&self) -> Numbers<f64> {
+        let flow = unit(self.capacity.iter().chain(self.demand.iter().flatten()));
+        let cost = unit(self.cost.iter());
+        let scaled = |x: &Rational, unit: &Rational| (x * unit).to_f64();
+        Numbers {
+            capacity: self.capacity.iter().map(|c| scaled(c, &flow)).collect(),
+            cost: self.cost.iter().map(|c| scaled(c, &cost)).collect(),
+            demand: (self.demand.iter())
+                .map(|d| d.as_ref().map(|d| scaled(d, &flow)))
+                .collect(),
         }
-        None => dijkstra(net, s, len),
     }
+}
+
+/// A power of two that brings the largest of the numbers between about 1 and `2^20`.
+fn unit<'a>(numbers: impl Iterator<Item = &'a Rational>) -> Rational {
+    let size = |x: &Rational| x.numer().bits() as i64 - x.denom().bits() as i64;
+    let largest = numbers.filter(|x| !x.is_zero()).map(size).max();
+    let exponent = largest.map_or(0, |bits| bits.clamp(0, 20) - bits);
+    let power = Rational::from_integer(BigInt::one().shl(exponent.unsigned_abs()));
+    if exponent < 0 {
+        power.recip().expect("a positive number")
+    } else {
+        power
+    }
+}
+
+/// What the master problem minimizes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    /// The artificial flow of a min-cost problem.
+    One,
+    /// The objective.
+    Two,
 }
 
 /// A generated path: its commodity and its arcs in travel order.
@@ -497,9 +632,22 @@ struct PathColumn {
     arcs: Vec<u32>,
 }
 
+/// Passes over the commodities that look for good first paths, after one without prices. For minimum
+/// costs there are twice as many, because the master problem takes more rounds and pivots there, and
+/// better paths save more of them.
+const PASSES: u32 = 15;
+
+/// From so many origins, and at most a sixteenth of them, the passes search under the same prices, in
+/// parallel if that pays. More would send too many commodities the same way.
+const BATCH: usize = 8;
+
 /// The column generation state.
 struct Master<'p, 'a> {
     p: &'p Problem<'a>,
+    exact: Numbers<Rational>,
+    float: Numbers<f64>,
+    /// The commodities that take part.
+    origins: Vec<Origin>,
     /// Row of each commodity constraint (`None`: no constraint).
     crow: Vec<Option<usize>>,
     /// Row of each edge some path uses, in the order rows were created.
@@ -511,7 +659,7 @@ struct Master<'p, 'a> {
     specials: usize,
     paths: Vec<PathColumn>,
     seen: HashSet<(usize, Vec<u32>)>,
-    hint: Hint,
+    basis: LpBasis,
     stats: MulticommodityStats,
 }
 
@@ -531,13 +679,16 @@ impl<'p, 'a> Master<'p, 'a> {
             FlowObjective::MaxConcurrent => 1,
             FlowObjective::MinCost(_) => k,
         };
-        let mut hint = Hint {
-            cols: Vec::new(),
-            rows: vec![State::Basic; rows],
+        let basis = LpBasis {
+            variables: vec![BasisState::Lower; specials],
+            constraints: vec![BasisState::Basic; rows],
         };
-        hint.cols.resize(specials, State::Lower);
+        let exact = Numbers::new(p);
         Master {
             p,
+            float: exact.to_f64(),
+            exact,
+            origins: p.origins(|k| p.active(k)),
             crow,
             erow: vec![None; p.net.ends.len()],
             edge_of_row: Vec::new(),
@@ -545,7 +696,7 @@ impl<'p, 'a> Master<'p, 'a> {
             specials,
             paths: Vec::new(),
             seen: HashSet::new(),
-            hint,
+            basis,
             stats: MulticommodityStats::default(),
         }
     }
@@ -554,10 +705,14 @@ impl<'p, 'a> Master<'p, 'a> {
         self.commodity_rows + self.edge_of_row.len()
     }
 
-    fn path_cost(&self, path: &PathColumn) -> Rational {
-        path.arcs.iter().fold(Rational::zero(), |s, &a| {
-            &s + &self.p.cost[self.p.net.edge[a as usize] as usize]
-        })
+    fn edges(&self, path: &PathColumn) -> impl Iterator<Item = usize> {
+        let edge = |&a: &u32| self.p.net.edge[a as usize] as usize;
+        path.arcs.iter().map(edge)
+    }
+
+    fn path_cost<T: Num>(&self, path: &PathColumn, numbers: &Numbers<T>) -> T {
+        let costs = self.edges(path).map(|e| &numbers.cost[e]);
+        costs.fold(T::zero(), |s, c| s.add(c))
     }
 
     /// Adds a path unless known; returns whether it was new.
@@ -570,210 +725,300 @@ impl<'p, 'a> Master<'p, 'a> {
             if self.erow[e].is_none() {
                 self.erow[e] = Some(self.rows());
                 self.edge_of_row.push(e as u32);
-                self.hint.rows.push(State::Basic);
+                self.basis.constraints.push(BasisState::Basic);
             }
         }
         self.paths.push(PathColumn { commodity, arcs });
-        self.hint.cols.push(State::Lower);
+        self.basis.variables.push(BasisState::Lower);
         self.stats.columns += 1;
         true
     }
 
-    /// The restricted master problem in computational form (a minimization).
-    fn form(&self, phase: Phase) -> Form<Rational> {
+    /// Finds paths to start with: for every commodity the best one that there is without the others,
+    /// and, if these do not fit the capacities together, those that it would take in turn if every use
+    /// of an edge made it dearer.
+    ///
+    /// The prices follow the multiplicative-weights method for packing problems (Plotkin, Shmoys and
+    /// Tardos 1995; Garg and Könemann 2007). In every pass, each commodity sends its demand along the
+    /// path that is cheapest at the moment, the price of an edge grows with the share of its capacity
+    /// that this takes, and between the passes all prices fall by as much as those of an edge grow
+    /// that is just used up. The prices so come near the duals of the whole problem and the paths near
+    /// those of an optimal flow, which saves most of the rounds of the master problem.
+    fn first_paths(&mut self) {
         let p = self.p;
-        let m = self.rows();
-        let one = Rational::one();
-        let mut start = vec![0];
-        let (mut index, mut value) = (Vec::new(), Vec::new());
-        let mut cost = Vec::new();
-        let (mut lower, mut upper) = (Vec::new(), Vec::new());
-        match &p.objective {
-            FlowObjective::MaxTotal => {}
-            FlowObjective::MaxConcurrent => {
-                for (k, row) in self.crow.iter().enumerate() {
-                    if let Some(r) = row {
-                        index.push(*r as u32);
-                        value.push(p.commodities[k].2.clone().expect("a demand"));
+        let max_total = p.objective == FlowObjective::MaxTotal;
+        let edges = p.net.ends.len();
+        let mut price = vec![0.0; edges];
+        let mut len = self.float.cost.clone();
+        // What an edge usually costs, and the part of the demands that a concurrent flow can hope for.
+        let (mut usual, mut part) = (1.0, 1.0);
+        let origins = std::mem::take(&mut self.origins);
+        let batch = (origins.len() / 16).clamp(1, BATCH);
+        let passes = match p.objective {
+            FlowObjective::MinCost(_) => 2 * PASSES,
+            _ => PASSES,
+        };
+        for pass in 0..=passes {
+            let known = self.paths.len();
+            let growth = 4.0 / f64::from(pass + 1);
+            let mut load = vec![0.0f64; edges];
+            // Whether every commodity gets what it can use.
+            let mut enough = p.objective != FlowObjective::MaxConcurrent;
+            for batch in origins.chunks(batch) {
+                let trees = p.for_origins(batch, |origin| {
+                    Tree::search(&p.net, origin.source, &origin.sinks, &len)
+                });
+                for (origin, tree) in batch.iter().zip(&trees) {
+                    for (&commodity, &t) in origin.commodities.iter().zip(&origin.sinks) {
+                        let Some(&length) = tree.length(t) else {
+                            continue;
+                        };
+                        if max_total && length >= 1.0 {
+                            enough = false; // It costs more than it is worth.
+                            continue;
+                        }
+                        let arcs = tree.path(&p.net, t);
+                        let path = PathColumn { commodity, arcs };
+                        let room = self.edges(&path).map(|e| self.float.capacity[e]);
+                        let room = room.fold(f64::INFINITY, f64::min);
+                        let amount = match self.float.demand[commodity] {
+                            Some(d) if d <= room || !max_total => d,
+                            _ => {
+                                enough = false;
+                                room
+                            }
+                        };
+                        for e in self.edges(&path) {
+                            let share = amount / self.float.capacity[e];
+                            load[e] += share;
+                            let dearer = price[e] * (1.0 + growth * (part * share).min(1.0));
+                            price[e] = dearer.min(1e12 * usual);
+                            len[e] = self.float.cost[e] + price[e];
+                        }
+                        self.add(commodity, path.arcs);
                     }
                 }
-                start.push(index.len());
-                cost.push(-&one);
-                lower.push(Some(Rational::zero()));
-                upper.push(None);
+            }
+            let fullest = load.iter().fold(0.0, |a: f64, &b| a.max(b));
+            let solved = enough && fullest <= 1.0 && (max_total || pass == 0);
+            if solved || self.paths.len() == known {
+                break;
+            }
+            if pass == 0 {
+                // In a maximum flow, paths cost about 1 altogether.
+                let arcs: usize = self.paths.iter().map(|path| path.arcs.len()).sum();
+                usual = match p.objective {
+                    FlowObjective::MinCost(_) => self.float.cost.iter().sum::<f64>() / edges as f64,
+                    _ => self.paths.len() as f64 / arcs as f64,
+                };
+                usual = if usual > 0.0 { usual } else { 1.0 };
+                price.fill(0.1 * usual);
+            } else {
+                price.iter_mut().for_each(|p| *p /= 1.0 + growth);
+            }
+            for (len, (cost, price)) in len.iter_mut().zip(self.float.cost.iter().zip(&price)) {
+                *len = cost + price;
+            }
+            if p.objective == FlowObjective::MaxConcurrent {
+                part = 1.0 / fullest;
+            }
+        }
+        self.origins = origins;
+    }
+
+    /// The cost and the entries of a path's column.
+    fn column<T: Num>(
+        &self,
+        path: &PathColumn,
+        numbers: &Numbers<T>,
+        phase: Phase,
+    ) -> (T, Vec<(u32, T)>) {
+        let (cost, sign) = match (&self.p.objective, phase) {
+            (FlowObjective::MaxTotal, _) => (T::one().neg(), T::one()),
+            (FlowObjective::MaxConcurrent, _) => (T::zero(), T::one().neg()),
+            (FlowObjective::MinCost(_), Phase::One) => (T::zero(), T::one()),
+            (FlowObjective::MinCost(_), Phase::Two) => (self.path_cost(path, numbers), T::one()),
+        };
+        let own = self.crow[path.commodity].map(|r| (r as u32, sign));
+        let shared = self.edges(path).map(|e| {
+            let r = self.erow[e].expect("rows exist for path edges");
+            (r as u32, T::one())
+        });
+        (cost, own.into_iter().chain(shared).collect())
+    }
+
+    /// The restricted master problem in computational form (a minimization).
+    fn form<T: Num>(&self, numbers: &Numbers<T>, phase: Phase) -> Form<T> {
+        let (zero, one) = (T::zero(), T::one());
+        let mut form = Form::new();
+        for (row, d) in self.crow.iter().zip(&numbers.demand) {
+            if row.is_some() {
+                let (lower, upper) = match self.p.objective {
+                    FlowObjective::MaxTotal => (None, d.clone()),
+                    FlowObjective::MaxConcurrent => (None, Some(zero.clone())),
+                    FlowObjective::MinCost(_) => (d.clone(), d.clone()),
+                };
+                form.add_row(lower, upper);
+            }
+        }
+        for &e in &self.edge_of_row {
+            form.add_row(None, Some(numbers.capacity[e as usize].clone()));
+        }
+        match &self.p.objective {
+            FlowObjective::MaxTotal => {}
+            FlowObjective::MaxConcurrent => {
+                let rows = self.crow.iter().zip(&numbers.demand);
+                let entries = rows.filter_map(|(row, d)| Some(((*row)? as u32, d.clone()?)));
+                form.add_column(one.neg(), Some(zero.clone()), None, entries);
             }
             FlowObjective::MinCost(_) => {
                 for row in &self.crow {
-                    if let Some(r) = row {
-                        index.push(*r as u32);
-                        value.push(one.clone());
-                    }
-                    start.push(index.len());
-                    lower.push(Some(Rational::zero()));
-                    if phase == Phase::One {
-                        cost.push(one.clone());
-                        upper.push(None);
-                    } else {
-                        cost.push(Rational::zero());
-                        upper.push(Some(Rational::zero()));
-                    }
+                    let (cost, upper) = match phase {
+                        Phase::One => (one.clone(), None),
+                        Phase::Two => (zero.clone(), Some(zero.clone())),
+                    };
+                    let entry = row.map(|r| (r as u32, one.clone()));
+                    form.add_column(cost, Some(zero.clone()), upper, entry);
                 }
             }
         }
         for path in &self.paths {
-            if let Some(r) = self.crow[path.commodity] {
-                index.push(r as u32);
-                value.push(match p.objective {
-                    FlowObjective::MaxConcurrent => -&one,
-                    _ => one.clone(),
-                });
-            }
-            for &a in &path.arcs {
-                let e = p.net.edge[a as usize] as usize;
-                index.push(self.erow[e].expect("rows exist for path edges") as u32);
-                value.push(one.clone());
-            }
-            start.push(index.len());
-            cost.push(match (&p.objective, phase) {
-                (FlowObjective::MaxTotal, _) => -&one,
-                (FlowObjective::MaxConcurrent, _) | (FlowObjective::MinCost(_), Phase::One) => {
-                    Rational::zero()
-                }
-                (FlowObjective::MinCost(_), Phase::Two) => self.path_cost(path),
-            });
-            lower.push(Some(Rational::zero()));
-            upper.push(None);
+            let (cost, entries) = self.column(path, numbers, phase);
+            form.add_column(cost, Some(zero.clone()), None, entries);
         }
-        let n = cost.len();
-        cost.extend(std::iter::repeat_n(Rational::zero(), m));
-        for (k, row) in self.crow.iter().enumerate() {
-            if row.is_some() {
-                let d = p.commodities[k].2.clone();
-                let (l, u) = match p.objective {
-                    FlowObjective::MaxTotal => (None, d),
-                    FlowObjective::MaxConcurrent => (None, Some(Rational::zero())),
-                    FlowObjective::MinCost(_) => (d.clone(), d),
-                };
-                lower.push(l);
-                upper.push(u);
+        form
+    }
+
+    /// Solves the master problem in floating point and takes over the basis, unless it means nothing.
+    fn solve_roughly(&mut self, s: &mut Simplex<f64>) -> End {
+        let before = s.work.pivots;
+        let end = s.solve(Some(pivot_limit(s.form.sizes())));
+        self.stats.float_pivots += s.work.pivots - before;
+        if end != End::Overflow {
+            self.basis = s.basis();
+        }
+        end
+    }
+
+    /// Looks for paths that take the demands of a min-cost problem all together, in floating point:
+    /// what is not routed costs more than on any path, so that the costs fall at the same time.
+    /// Returns whether the last basis routes everything. It gives up after a round that routes no more
+    /// than the one before.
+    fn routes_all(&mut self) -> bool {
+        let costs = self
+            .paths
+            .iter()
+            .map(|path| self.path_cost(path, &self.float));
+        let dearest = costs.fold(0.0, f64::max);
+        let mut form = self.form(&self.float, Phase::Two);
+        for v in (0..self.specials).map(Var::structural) {
+            form.cost[v] = if dearest > 0.0 { 10.0 * dearest } else { 1.0 };
+            form.upper[v] = None;
+        }
+        let demands = self.float.demand.iter().flatten().sum::<f64>();
+        let mut s = Simplex::new(form, Some(&self.basis));
+        let mut missing = f64::INFINITY;
+        loop {
+            let end = self.solve_roughly(&mut s);
+            let rest = s.values()[..self.specials].iter().sum::<f64>();
+            if end != End::Optimal || rest >= missing {
+                return false;
             }
-        }
-        for &e in &self.edge_of_row {
-            lower.push(None);
-            upper.push(Some(Rational::from(p.net.cap[e as usize])));
-        }
-        Form {
-            m,
-            n,
-            start,
-            index,
-            value,
-            cost,
-            lower,
-            upper,
+            if rest <= 1e-9 * demands {
+                return true;
+            }
+            missing = rest;
+            let known = (self.edge_of_row.len(), self.paths.len());
+            self.stats.rounds += 1;
+            if self.price_roughly(s.duals(), Phase::Two) == 0 {
+                return false;
+            }
+            self.extend(&mut s, known, Phase::Two);
         }
     }
 
-    /// Prices every active commodity under per-edge lengths `len` and thresholds `theta`
-    /// (a path improves when it is shorter than its commodity's threshold); adds the improving
-    /// shortest paths. Returns how many were new.
-    fn price<K: Key>(
-        &mut self,
-        len: &[K],
-        theta: &[Option<K>],
-        distances: impl Fn(&Network, usize, &[K]) -> (Vec<Option<K>>, Vec<u32>),
-    ) -> usize {
-        let p = self.p;
-        let mut sources: Vec<usize> = (0..p.commodities.len())
-            .filter(|&k| p.active(k) && theta[k].is_some())
-            .map(|k| p.commodities[k].0)
-            .collect();
-        sources.sort_unstable();
-        sources.dedup();
-        let mut added = 0;
-        for s in sources {
-            let (dist, via) = distances(&p.net, s, len);
-            for k in 0..p.commodities.len() {
-                let (ks, t, _) = &p.commodities[k];
-                if *ks != s || !p.active(k) {
-                    continue;
-                }
-                let (Some(d), Some(th)) = (&dist[*t], &theta[k]) else {
-                    continue;
-                };
-                if d < th {
-                    let arcs = tree_path(&p.net, &via, s, *t);
-                    added += usize::from(self.add(k, arcs));
-                }
-            }
+    /// Adds the rows and paths from the given ones on to the floating-point master problem.
+    fn extend(&self, s: &mut Simplex<f64>, (rows, paths): (usize, usize), phase: Phase) {
+        for &e in &self.edge_of_row[rows..] {
+            s.add_row(None, Some(self.float.capacity[e as usize]));
         }
-        added
+        for path in &self.paths[paths..] {
+            let (cost, entries) = self.column(path, &self.float, phase);
+            s.add_column(cost, Some(0.0), None, entries);
+        }
     }
 
-    /// The pricing lengths and thresholds of `phase` from duals `y` of the master problem:
-    /// lengths `base + price` per edge, thresholds per commodity (`None`: never improving).
-    fn pricing<T: Dual>(&self, y: &[T], phase: Phase) -> (Vec<T>, Vec<Option<T>>) {
+    /// Searches a shortest path of every commodity under `len` per edge and adds those that are
+    /// shorter than the commodity's `limit`. Returns how many were new.
+    fn price<L: Length>(&mut self, len: &[L], limit: &[L]) -> usize {
         let p = self.p;
-        let mut len: Vec<T> = match (&p.objective, phase) {
-            (FlowObjective::MinCost(_), Phase::Two) => p.cost.iter().map(T::of).collect(),
-            _ => vec![T::of(&Rational::zero()); p.net.ends.len()],
+        let found = p.for_origins(&self.origins, |origin| {
+            let tree = Tree::search(&p.net, origin.source, &origin.sinks, len);
+            let sinks = origin.commodities.iter().zip(&origin.sinks);
+            sinks
+                .filter(|&(&k, &t)| {
+                    let length = tree.length(t);
+                    length.is_some_and(|l| l.order(&limit[k]) == Ordering::Less)
+                })
+                .map(|(&k, &t)| (k, tree.path(&p.net, t)))
+                .collect::<Vec<_>>()
+        });
+        let mut new = 0;
+        for (k, arcs) in found.into_iter().flatten() {
+            new += usize::from(self.add(k, arcs));
+        }
+        new
+    }
+
+    /// The path lengths of `phase` that the duals `y` of the master problem ask for, and per commodity
+    /// the length below which a path improves the solution.
+    fn pricing<T: Num>(&self, y: &[T], numbers: &Numbers<T>, phase: Phase) -> (Vec<T>, Vec<T>) {
+        // The price of a `<=` row, which rounding can make negative.
+        let price = |r: usize| {
+            let z = y[r].neg();
+            if z.sign() == Ordering::Less {
+                T::zero()
+            } else {
+                z
+            }
+        };
+        let mut len = match phase {
+            Phase::One => vec![T::zero(); numbers.cost.len()],
+            Phase::Two => numbers.cost.clone(),
         };
         for (r, &e) in self.edge_of_row.iter().enumerate() {
-            let price = y[self.commodity_rows + r].price();
-            len[e as usize] = len[e as usize].plus(&price);
+            len[e as usize] = len[e as usize].add(&price(self.commodity_rows + r));
         }
-        let theta = (0..p.commodities.len())
-            .map(|k| {
-                if !p.active(k) {
-                    return None;
-                }
-                let yk = self.crow[k].map(|r| y[r].clone());
-                let one = T::of(&Rational::one());
-                Some(match p.objective {
-                    // 1 - z_k with z_k = -y_k
-                    FlowObjective::MaxTotal => match yk {
-                        Some(v) => one.plus(&v),
-                        None => one,
-                    },
-                    // z_k = -y_k
-                    FlowObjective::MaxConcurrent => yk.expect("a row").price(),
-                    FlowObjective::MinCost(_) => yk.expect("a row"),
-                })
-            })
-            .collect();
-        (len, theta)
+        let limits = self.crow.iter().map(|row| match (&self.p.objective, *row) {
+            (FlowObjective::MaxTotal, Some(r)) => T::one().sub(&price(r)),
+            (FlowObjective::MaxTotal, None) => T::one(),
+            (FlowObjective::MaxConcurrent, Some(r)) => price(r),
+            (FlowObjective::MinCost(_), Some(r)) => y[r].clone(),
+            (_, None) => T::zero(), // It does not take part.
+        });
+        let limits = limits.collect();
+        (len, limits)
     }
-}
 
-/// Dual values of the master problem, in floating point or exact.
-trait Dual: Clone {
-    fn of(r: &Rational) -> Self;
-    fn plus(&self, other: &Self) -> Self;
-    /// `-self`, the price of a `<=` row (clamped at zero for floating-point noise).
-    fn price(&self) -> Self;
-}
+    /// Prices with the duals of the floating-point master problem.
+    fn price_roughly(&mut self, y: &[f64], phase: Phase) -> usize {
+        let (len, mut limits) = self.pricing(y, &self.float, phase);
+        // Not for what is within the tolerance of the simplex method.
+        limits.iter_mut().for_each(|l| *l -= 1e-9 * (1.0 + l.abs()));
+        self.price(&len, &limits)
+    }
 
-impl Dual for f64 {
-    fn of(r: &Rational) -> Self {
-        r.to_f64()
-    }
-    fn plus(&self, other: &Self) -> Self {
-        self + other
-    }
-    fn price(&self) -> Self {
-        (-self).max(0.0)
-    }
-}
-
-impl Dual for Rational {
-    fn of(r: &Rational) -> Self {
-        r.clone()
-    }
-    fn plus(&self, other: &Self) -> Self {
-        self + other
-    }
-    fn price(&self) -> Self {
-        -self
+    /// Prices with exact duals.
+    fn price_exactly(&mut self, y: &[Rational], phase: Phase) -> usize {
+        let (len, limits) = self.pricing(y, &self.exact, phase);
+        let scaled = Fractions::new(len.iter().chain(&limits)).numerators;
+        if let Some(words) = as_words(&scaled) {
+            let (len, limits) = words.split_at(len.len());
+            self.price(len, limits)
+        } else {
+            let (len, limits) = scaled.split_at(len.len());
+            self.price(len, limits)
+        }
     }
 }
 
@@ -823,77 +1068,79 @@ const FLOAT_ROUND_LIMIT: u64 = 2000;
 
 fn solve(p: &Problem<'_>) -> Result<MulticommodityFlow> {
     let mut master = Master::new(p);
-    // Seed: a fewest-edge path per commodity.
-    let hops = vec![1u128; p.net.ends.len()];
-    let seed: Vec<Option<u128>> = vec![Some(u128::MAX); p.commodities.len()];
-    master.price(&hops, &seed, dijkstra::<u128>);
-    let phases: &[Phase] = match p.objective {
-        FlowObjective::MinCost(_) => &[Phase::One, Phase::Two],
-        _ => &[Phase::Two],
-    };
-    let mut last: Option<(Vec<Rational>, Vec<Rational>)> = None;
-    for &phase in phases {
-        let (x, y) = column_generation(&mut master, phase)?;
-        if phase == Phase::One {
-            // Phase 1 minimizes the artificial flow: positive means infeasible.
-            let artificial = x[..master.specials]
-                .iter()
-                .fold(Rational::zero(), |s, v| &s + v);
-            if artificial.is_positive() {
-                return Ok(infeasible(&master, &y));
-            }
-        }
-        last = Some((x, y));
+    master.first_paths();
+    let min_cost = matches!(p.objective, FlowObjective::MinCost(_));
+    let mut solution = None;
+    if !min_cost || master.routes_all() {
+        solution = column_generation(&mut master, Phase::Two);
     }
-    let (x, y) = last.expect("one phase ran");
+    if min_cost
+        && solution.is_none()
+        && let Some((x, y)) = column_generation(&mut master, Phase::One)
+    {
+        // Phase 1 minimizes the artificial flow: positive means infeasible.
+        if x[..master.specials].iter().any(Rational::is_positive) {
+            return Ok(infeasible(&master, &y));
+        }
+        solution = column_generation(&mut master, Phase::Two);
+    }
+    let (x, y) = solution.ok_or_else(|| {
+        Error::InvalidArgument("internal error: a restricted master problem was not optimal".into())
+    })?;
     Ok(optimal(&master, &x, &y))
 }
 
 /// Column generation for one phase until exact pricing finds no improving path; returns the
-/// exact master solution and duals (computational form).
+/// exact master solution and duals, or `None` if the paths so far do not satisfy the constraints.
 fn column_generation(
     master: &mut Master<'_, '_>,
     phase: Phase,
-) -> Result<(Vec<Rational>, Vec<Rational>)> {
+) -> Option<(Vec<Rational>, Vec<Rational>)> {
+    // The floating-point master problem, unless its numbers leave the range of `f64`.
+    let mut float = Some(Simplex::new(
+        master.form(&master.float, phase),
+        Some(&master.basis),
+    ));
     let mut float_rounds = 0;
     loop {
         master.stats.rounds += 1;
-        let form = master.form(phase);
-        if float_rounds < FLOAT_ROUND_LIMIT {
+        let known = (master.edge_of_row.len(), master.paths.len());
+        if let Some(s) = float.as_mut().filter(|_| float_rounds < FLOAT_ROUND_LIMIT) {
             float_rounds += 1;
-            let found = guide(&form, Some(&master.hint));
-            master.stats.float_pivots += found.work.pivots;
-            if let Some(basis) = found.basis {
-                master.hint = basis;
-            }
-            // Without floating-point duals the round goes on in exact arithmetic.
-            if let Some(y) = found.duals {
-                let (len, theta) = master.pricing(&y, phase);
-                let len: Vec<F> = len.into_iter().map(F).collect();
-                // Only clearly improving paths: tolerance against rounding in the duals.
-                let theta: Vec<Option<F>> = theta
-                    .into_iter()
-                    .map(|t| t.map(|t| F(t - 1e-9 * (1.0 + t.abs()))))
-                    .collect();
-                if master.price(&len, &theta, dijkstra::<F>) > 0 {
+            match master.solve_roughly(s) {
+                End::Optimal if master.price_roughly(s.duals(), phase) > 0 => {
+                    master.extend(s, known, phase);
                     continue;
                 }
+                End::Overflow => float = None,
+                _ => {}
             }
         }
         master.stats.exact_rounds += 1;
-        let mut ex = Simplex::<Rational>::new(&form, Some(&master.hint));
-        let outcome = exact_outcome(&mut ex);
-        master.stats.exact_pivots += ex.work.pivots;
-        master.hint = ex.hint();
+        let form = master.form(&master.exact, phase);
+        let mut work = Work::default();
+        let proved = prove(&form, &mut master.basis, &mut Claim::Optimal, &mut work);
+        master.stats.float_pivots += work.pivots;
+        let outcome = proved.unwrap_or_else(|| {
+            let mut exact = Simplex::new(form, Some(&master.basis));
+            let outcome = exact_outcome(&mut exact);
+            work.add(&exact.work);
+            master.stats.exact_pivots += exact.work.pivots;
+            master.basis = exact.basis();
+            outcome
+        });
+        if let Some(s) = float.as_mut().filter(|_| work.pivots > 0) {
+            s.install(&master.basis);
+        }
         let Outcome::Optimal { x, y, .. } = outcome else {
-            return Err(Error::InvalidArgument(
-                "internal error: a restricted master problem was not optimal".into(),
-            ));
+            return None;
         };
-        let (len, theta) = master.pricing(&y, phase);
-        if master.price(&len, &theta, exact_distances) == 0 {
+        if master.price_exactly(&y, phase) == 0 {
             master.stats.rows = master.rows() as u64;
-            return Ok((x, y));
+            return Some((x, y));
+        }
+        if let Some(s) = &mut float {
+            master.extend(s, known, phase);
         }
     }
 }
@@ -968,8 +1215,7 @@ fn optimal(master: &Master<'_, '_>, x: &[Rational], y: &[Rational]) -> Multicomm
     let k = p.commodities.len();
     let mut routed = vec![Rational::zero(); k];
     // Per commodity: flow per (tail, head) of the arcs used.
-    let mut arcs: Vec<std::collections::BTreeMap<(u32, u32), Rational>> =
-        vec![Default::default(); k];
+    let mut arcs: Vec<BTreeMap<(u32, u32), Rational>> = vec![BTreeMap::new(); k];
     for (i, path) in master.paths.iter().enumerate() {
         let f = &x[master.specials + i];
         if f.is_zero() {
@@ -977,7 +1223,7 @@ fn optimal(master: &Master<'_, '_>, x: &[Rational], y: &[Rational]) -> Multicomm
         }
         routed[path.commodity] = &routed[path.commodity] + f;
         for &a in &path.arcs {
-            let (from, to) = (tail(&p.net, a as usize) as u32, p.net.to[a as usize]);
+            let (from, to) = (p.net.from[a as usize], p.net.to[a as usize]);
             let entry = arcs[path.commodity]
                 .entry((from, to))
                 .or_insert_with(Rational::zero);
@@ -1014,7 +1260,7 @@ fn optimal(master: &Master<'_, '_>, x: &[Rational], y: &[Rational]) -> Multicomm
             .iter()
             .enumerate()
             .fold(Rational::zero(), |s, (i, path)| {
-                &s + &(&x[master.specials + i] * &master.path_cost(path))
+                &s + &(&x[master.specials + i] * &master.path_cost(path, &master.exact))
             }),
     };
     let len = edge_lengths(master, y);
@@ -1063,6 +1309,33 @@ fn dual_bound(p: &Problem<'_>, len: &[Rational], potentials: &[Rational]) -> Rat
     }
 }
 
+/// The shortest distance of every commodity from its source to its sink under the lengths `len` per
+/// edge (`None`: not connected).
+fn distances(p: &Problem<'_>, len: &[BigInt]) -> Vec<Option<BigInt>> {
+    fn search<L: Length>(p: &Problem<'_>, len: &[L]) -> Vec<Option<L>> {
+        let origins = p.origins(|_| true);
+        let found = p.for_origins(&origins, |origin| {
+            let tree = Tree::search(&p.net, origin.source, &origin.sinks, len);
+            let lengths = origin.sinks.iter().map(|&t| tree.length(t).cloned());
+            lengths.collect::<Vec<_>>()
+        });
+        let mut distances = vec![None; p.commodities.len()];
+        for (origin, found) in origins.iter().zip(found) {
+            for (&k, length) in origin.commodities.iter().zip(found) {
+                distances[k] = length;
+            }
+        }
+        distances
+    }
+    match as_words(len) {
+        Some(words) => {
+            let found = search(p, &words);
+            found.into_iter().map(|d| d.map(BigInt::from)).collect()
+        }
+        None => search(p, len),
+    }
+}
+
 /// Checks a result against problem `p` from scratch (see [`MulticommodityFlow::verify`]).
 fn check(p: &Problem<'_>, r: &MulticommodityFlow) -> Result<()> {
     let fail = |what: String| -> Result<()> {
@@ -1102,36 +1375,29 @@ fn check(p: &Problem<'_>, r: &MulticommodityFlow) -> Result<()> {
         }
         _ => len.clone(),
     };
-    let mut sources: Vec<usize> = p.commodities.iter().map(|c| c.0).collect();
-    sources.sort_unstable();
-    sources.dedup();
+    let one = Rational::one();
+    let numbers = priced.iter().chain(&r.potentials).chain([&one]);
+    let scaled = Fractions::new(numbers).numerators;
+    let (priced, rest) = scaled.split_at(priced.len());
+    let (potentials, one) = rest.split_at(k);
     let mut weighted = Rational::zero();
-    for s in sources {
-        let (dist, _) = exact_distances(net, s, &priced);
-        for (i, (ks, t, d)) in p.commodities.iter().enumerate() {
-            if *ks != s {
-                continue;
+    for (i, dist) in distances(p, priced).into_iter().enumerate() {
+        let (d, z) = (&p.commodities[i].2, &potentials[i]);
+        let enough = |least: &BigInt| dist.as_ref().is_none_or(|dist| dist >= least);
+        let ok = match &p.objective {
+            FlowObjective::MaxTotal => {
+                !z.is_negative() && (d.is_some() || z.is_zero()) && enough(&(&one[0] - z))
             }
-            let z = &r.potentials[i];
-            let ok = match (&p.objective, &dist[*t]) {
-                (FlowObjective::MaxTotal, dist) => {
-                    !z.is_negative()
-                        && (d.is_some() || z.is_zero())
-                        && dist.as_ref().is_none_or(|dist| dist + z >= Rational::one())
-                }
-                (FlowObjective::MaxConcurrent, dist) => {
-                    !z.is_negative() && dist.as_ref().is_none_or(|dist| *dist >= *z)
-                }
-                (FlowObjective::MinCost(_), dist) => dist.as_ref().is_none_or(|dist| *dist >= *z),
-            };
-            if !ok {
-                return fail(format!(
-                    "commodity {i}: its potential violates the dual conditions"
-                ));
-            }
-            if let Some(d) = d {
-                weighted = &weighted + &(d * z);
-            }
+            FlowObjective::MaxConcurrent => !z.is_negative() && enough(z),
+            FlowObjective::MinCost(_) => enough(z),
+        };
+        if !ok {
+            return fail(format!(
+                "commodity {i}: its potential violates the dual conditions"
+            ));
+        }
+        if let Some(d) = d {
+            weighted = &weighted + &(d * &r.potentials[i]);
         }
     }
     let bound = dual_bound(p, &len, &r.potentials);
@@ -1156,7 +1422,7 @@ fn check(p: &Problem<'_>, r: &MulticommodityFlow) -> Result<()> {
     let mut cost = Rational::zero();
     for (i, flows) in r.flows.iter().enumerate() {
         let (s, t, d) = &p.commodities[i];
-        let mut balance: std::collections::BTreeMap<usize, Rational> = Default::default();
+        let mut balance: BTreeMap<usize, Rational> = BTreeMap::new();
         for (u, v, f) in flows {
             let Some((e, _)) = edge_of(u, v) else {
                 return fail(format!(

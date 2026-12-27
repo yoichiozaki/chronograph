@@ -297,6 +297,19 @@ fn tag(entries: &[(String, Json)]) -> Option<(&str, &Json)> {
     }
 }
 
+/// What `j` is, for error messages: the tagged numbers are the numbers that they stand for.
+pub(crate) fn type_name(j: &Json) -> &'static str {
+    let Json::Obj(entries) = j else {
+        return j.type_name();
+    };
+    match tag(entries) {
+        Some(("$int", _)) => "an integer",
+        Some(("$float", _)) => "a number",
+        Some((_, held)) if !matches!(held, Json::Obj(_)) => "a $map without an object",
+        _ => "an object",
+    }
+}
+
 /// Reads an integer: a JSON integer or the `$int` tag. Floats, even integral ones, and other
 /// types are rejected so that `3.5` or `true` never becomes a weight.
 pub(crate) fn read_int(j: &Json, what: &str) -> Result<i128, ApiError> {
@@ -311,8 +324,13 @@ pub(crate) fn read_int(j: &Json, what: &str) -> Result<i128, ApiError> {
             Some(("$int", Json::Str(digits))) => Err(ApiError::request(format!(
                 "{what}: invalid $int {digits:?}"
             ))),
+            Some(("$int", held)) => Err(ApiError::request(format!(
+                "{what}: $int must hold a string, not {}",
+                type_name(held)
+            ))),
             _ => Err(ApiError::request(format!(
-                "{what} must be an integer, not an object"
+                "{what} must be an integer, not {}",
+                type_name(j)
             ))),
         },
         other => Err(ApiError::request(format!(
@@ -492,22 +510,24 @@ pub(crate) fn read_attrs(j: &Json, what: &str) -> Result<Vec<(String, Value)>, A
             .collect(),
         None => Err(ApiError::request(format!(
             "{what} must be an object, not {}",
-            j.type_name()
+            type_name(j)
         ))),
     }
 }
 
 /// The entries of an object in a dictionary position (attributes, query parameters, maps keyed
-/// by node IDs, argument objects): the object itself, or the object inside its `{"$map": {...}}`
-/// escape. Senders escape a dictionary whose only key is a tag name (the JavaScript wrapper
-/// escapes every such object), exactly as for nested maps.
+/// by node IDs, argument objects, a request and its edits): the object itself, or the object
+/// inside its `{"$map": {...}}` escape. `None` for everything else, also for a tagged number: `3n`
+/// is no more a dictionary than `3`. Senders escape a dictionary whose only key is a tag name (the
+/// JavaScript wrapper escapes every such object), exactly as for nested maps.
 pub(crate) fn dict(j: &Json) -> Option<&[(String, Json)]> {
-    match j {
-        Json::Obj(entries) => match entries.as_slice() {
-            [(key, Json::Obj(inner))] if key == "$map" => Some(inner),
-            _ => Some(entries),
-        },
-        _ => None,
+    let Json::Obj(entries) = j else {
+        return None;
+    };
+    match tag(entries) {
+        None => Some(entries),
+        Some(("$map", Json::Obj(inner))) => Some(inner),
+        Some(_) => None,
     }
 }
 
@@ -605,7 +625,7 @@ fn id(j: &Json, what: &str) -> Result<Arc<str>, ApiError> {
         Json::Str(s) => Ok(Arc::from(s.as_str())),
         other => Err(ApiError::request(format!(
             "{what}: node IDs must be strings, not {}",
-            other.type_name()
+            type_name(other)
         ))),
     }
 }
@@ -622,8 +642,11 @@ fn weight(j: &Json, what: &str) -> Result<u64, ApiError> {
 /// Reads a change set written by [`diff_json`]. Missing lists are empty; unknown keys are
 /// rejected.
 pub(crate) fn read_diff(j: &Json) -> Result<GraphDiff, ApiError> {
-    let Json::Obj(entries) = j else {
-        return Err(ApiError::request("diff must be an object"));
+    let Some(entries) = dict(j) else {
+        return Err(ApiError::request(format!(
+            "diff must be an object, not {}",
+            type_name(j)
+        )));
     };
     let mut d = GraphDiff::default();
     let list = |key: &str, items: &Json| -> Result<Vec<Json>, ApiError> {

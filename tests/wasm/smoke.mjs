@@ -15,7 +15,8 @@ import { runInNewContext } from "node:vm";
 import { Chronograph, ChronographError, decode, encode, float, Float64, load } from "../../site/playground/chronograph.js";
 
 const path = process.argv[2] ?? "target/wasm32-unknown-unknown/wasm/chronograph_wasm.wasm";
-const module = await WebAssembly.compile(await readFile(path));
+const bytes = await readFile(path);
+const module = await WebAssembly.compile(bytes);
 const { exports } = await WebAssembly.instantiate(module);
 const cg = new Chronograph({ exports });
 /** One request and its response as they cross the boundary, without the wrapper's conversions. */
@@ -139,7 +140,7 @@ check("attribute values round-trip (BigInt, NaN, -0, tag-like keys)", () => {
   assert.notEqual(asInt.digest, asFloat.digest, "Int(1) and Float(1.0) are different values");
 });
 
-check("a tag name as the only key of attrs or of a node-keyed map keeps its meaning", () => {
+check("a tag name as the only key of attrs, of params or of a node-keyed map keeps its meaning", () => {
   for (const key of ["$int", "$float", "$map"]) {
     for (const value of ["5", 5, { inner: 1 }, { [key]: "x" }]) {
       const attrs = { [key]: value };
@@ -157,6 +158,7 @@ check("a tag name as the only key of attrs or of a node-keyed map keeps its mean
     const s = cg.create({ edits: [{ op: "add_node", id: key }, { op: "add_node", id: "z" }, { op: "add_edge", u: key, v: "z", weight: 1 }, { op: "add_edge", u: "z", v: key, weight: 1 }] });
     const ppr = new Map(cg.run(s.snapshot, "personalized_pagerank", { personalization: { [key]: 1 } }));
     assert.ok(ppr.get(key) > ppr.get("z"), `${key}: ${[...ppr]}`);
+    assert.deepEqual(cg.query(s.snapshot, "RETURN 1", { [key]: "5" }).rows, [[1]]);
     cg.release([s.snapshot]);
   }
 });
@@ -878,6 +880,46 @@ check("exact rationals cross as p/q strings", () => {
   }
 });
 
+check("a linear program changes and is solved again from its basis", () => {
+  const before = cg.call("handles");
+  const { program, variables, constraints } = cg.call("lp_create", {
+    objective: [3, 2],
+    constraints: [[[1, 1], "<=", 4], [{ 0: 1, 1: 3 }, "<=", 9]],
+    bounds: [[0, 3], [0, null]],
+    maximize: true,
+  });
+  assert.deepEqual([variables, constraints], [2, 2]);
+  assert.deepEqual(cg.call("handles"), { ...before, programs: 1 });
+  const today = cg.call("lp_solve", { program });
+  assert.deepEqual([today.objective, today.basis], ["11/1", { variables: "UB", constraints: "UB" }]);
+  cg.call("lp_update", { program, rhs: { 0: 5n }, costs: { 1: float(2) } });
+  const then = cg.call("lp_solve", { program, basis: today.basis });
+  assert.deepEqual([then.objective, then.stats.float_pivots, then.stats.exact_pivots], ["13/1", 0, 0]);
+  assert.throws(() => cg.call("lp_update", { program, rhs: { 0: 1, 7: 1 } }), (e) => e.name === "InvalidValueError" && /unknown constraint 7/.test(e.message));
+  assert.deepEqual(cg.call("lp_solve", { program, basis: today.basis }), then);
+  assert.equal(cg.release([], [], [program]).released, 1);
+  assert.deepEqual(cg.call("handles"), before);
+});
+
+/** Settings that only the prototype holds. */
+class Settings extends null {
+  get directed() {
+    return false;
+  }
+  get edits() {
+    return [{ op: "add_node", id: "a" }];
+  }
+}
+/** Objects that inherit their settings: sent as own properties, nothing would be left of them. */
+const inheriting = () => [
+  Object.create(Settings.prototype),
+  Object.assign(Object.create(Settings.prototype), { message: "m" }),
+  Object.create({ directed: false }),
+  Object.create(Object.assign(Object.create(null), { directed: false })),
+  Object.create(Object.assign(Object.create(null), { directed: false, constructor: Object })),
+  runInNewContext("Object.create((class extends null { get directed() { return false; } }).prototype)"),
+];
+
 check("create() reports unknown options instead of ignoring them", () => {
   const before = cg.call("handles").snapshots;
   for (const options of [{ directd: false }, { edit: [{ op: "add_node", id: "a" }] }, { directed: false, mesage: "x" }]) {
@@ -887,15 +929,39 @@ check("create() reports unknown options instead of ignoring them", () => {
   assert.throws(() => cg.call("create", new Map([["op", "commit"]])), TypeError);
   // Options in a container that cannot hold them would otherwise be lost without a word.
   const { snapshot: s } = cg.create();
-  for (const options of [false, true, 42, 5n, "directed", null, [], [["directed", false]], Symbol("x"), () => {}, new Set(["directed"]), new Date(0), new (class { directed = false; })()]) {
+  for (const options of [false, true, 42, 5n, "directed", null, [], [["directed", false]], Symbol("x"), () => {}, new Set(["directed"]), new Date(0), new (class { directed = false; })(), ...inheriting()]) {
     assert.throws(() => cg.create(options), TypeError);
     assert.throws(() => cg.call("info", options), TypeError);
   }
   assert.throws(() => cg.create(new Map([[1, false]])), TypeError);
+  for (const text of ["[[1, false]]", "[['directed', false], ['op', 'create']]", "[['op', undefined]]"]) {
+    assert.throws(() => cg.create(runInNewContext(`new Map(${text})`)), TypeError, text);
+  }
   assert.equal(cg.call("handles").snapshots, before + 1, "a rejected create allocates nothing");
   cg.release([s]);
   const edits = [{ op: "add_node", id: "a" }];
-  for (const options of [new Map([["directed", false], ["edits", edits]]), Object.assign(Object.create(null), { directed: false, edits }), runInNewContext("({ directed: false, edits: [{ op: 'add_node', id: 'a' }] })")]) {
+  const map = new Map([["directed", false], ["edits", edits]]);
+  /** A Map that keeps its entries elsewhere, like the drafts of immutable-state libraries. */
+  class Draft extends Map {
+    has(key) {
+      return map.has(key);
+    }
+    [Symbol.iterator]() {
+      return map[Symbol.iterator]();
+    }
+  }
+  const bound = (target, key) => (typeof target[key] === "function" ? target[key].bind(target) : target[key]);
+  for (const options of [
+    map,
+    new (class Options extends Map {})(map),
+    new Draft(),
+    // Reactive state of a framework.
+    new Proxy(map, { get: bound }),
+    Object.assign(Object.create(null), { directed: false, edits }),
+    // What a frame or a context of Node.js makes has classes of its own.
+    runInNewContext("({ directed: false, edits: [{ op: 'add_node', id: 'a' }] })"),
+    runInNewContext("new Map([['directed', false], ['edits', [new Map([['op', 'add_node'], ['id', 'a']])]]])"),
+  ]) {
     const made = cg.create(options);
     assert.deepEqual([made.directed, made.nodes], [false, 1]);
     cg.release([made.snapshot]);
@@ -908,13 +974,54 @@ check("create() reports unknown options instead of ignoring them", () => {
 });
 
 check("values without an exact form are refused, not emptied", () => {
-  for (const value of [new Set([1, 2]), new Date(0), /abc/, new Uint8Array([1]), new WeakMap(), new Error("x"), Promise.resolve(1), Object(1), Object("ab"), new URL("http://a"), new (class A { x = 1; })()]) {
+  for (const value of [new Set([1, 2]), new Date(0), /abc/, new Uint8Array([1]), new WeakMap(), new Error("x"), Promise.resolve(1), Object(1), Object("ab"), new URL("http://a"), new (class A { x = 1; })(), ...inheriting()]) {
     for (const holder of [value, [value], { a: value }, { a: [{ b: value }] }, new Map([["a", value]])]) assert.throws(() => encode(holder), TypeError);
     assert.throws(() => cg.commit(base.snapshot, [{ op: "set_node_attr", id: "a", key: "k", value }]), TypeError);
   }
   for (const value of [Symbol("x"), () => {}]) assert.throws(() => encode({ a: value }), TypeError);
+  assert.throws(() => encode(Object.create({ a: 1 })), { message: "cannot encode an object that inherits from another one" });
+  assert.throws(() => encode(Object.create(Settings.prototype)), { message: "cannot encode a Settings" });
   assert.deepEqual(encode([undefined, { a: undefined, b: null }]), [null, { b: null }]);
+  assert.deepEqual(encode(Object.assign(Object.create(null), { a: { constructor: 1 }, constructor: null })), { a: { constructor: 1 }, constructor: null });
   assert.deepEqual(encode(runInNewContext("({ a: [1, { b: 2 }] })")), { a: [1, { b: 2 }] });
+  assert.deepEqual(encode(runInNewContext("[new Map([['a', new Map([['$int', 1]])]])]")), [{ a: { $map: { $int: 1 } } }]);
+});
+
+check("a number is refused where a dictionary belongs, however it is sent", () => {
+  const before = cg.call("handles");
+  for (const [x, kind] of [
+    [3, "an integer"],
+    [3n, "an integer"],
+    [2n ** 53n + 1n, "an integer"],
+    [2 ** 60, "an integer"],
+    [0.5, "a number"],
+    [-0, "a number"],
+    [Infinity, "a number"],
+    [-Infinity, "a number"],
+    [NaN, "a number"],
+    [float(1), "a number"],
+  ]) {
+    for (const [what, call] of [
+      ["edits[0]", () => cg.commit(base.snapshot, [x])],
+      ["edits[0].attrs", () => cg.commit(base.snapshot, [{ op: "add_node", id: "x", attrs: x }])],
+      ["diff", () => cg.call("apply_diff", { snapshot: base.snapshot, diff: x })],
+      ["params", () => cg.query(base.snapshot, "RETURN 1", x)],
+      ["params", () => cg.execute(base.snapshot, "CREATE (n:X {id: 'x'})", x)],
+      ["request.args", () => cg.run(base.snapshot, "pagerank", x)],
+      ["request.args.personalization", () => cg.run(base.snapshot, "personalized_pagerank", { personalization: x })],
+    ]) {
+      assert.throws(call, (e) => e.name === "RequestError" && e.message.startsWith(`${what} must be an object`) && e.message.endsWith(`, not ${kind}`), `${what}: ${String(x)}`);
+    }
+  }
+  assert.deepEqual(cg.call("handles"), before);
+});
+
+const realm = runInNewContext("({ ArrayBuffer, WebAssembly })");
+const buffer = new realm.ArrayBuffer(bytes.length);
+new Uint8Array(buffer).set(bytes);
+const loaded = await Promise.all([bytes, buffer, module, new realm.WebAssembly.Module(bytes), new Response(bytes)].map(load));
+check("the module loads from bytes, a buffer, a response and a compiled module, of any realm", () => {
+  for (const other of loaded) assert.equal(other.version().version, cg.version().version);
 });
 
 check("two different standing queries have no changes between them", () => {

@@ -1,10 +1,11 @@
 // Chronograph Playground: a versioned-graph editor running the real engine (WebAssembly).
 // Everything here talks to the engine through chronograph.js; see docs/wasm.md for the protocol.
 
-import { emptyMarks, FEATURED, nodeValues, template, visualize } from "./algorithms.js";
+import { emptyMarks, FEATURED, nodeValues, pathEdges, template, visualize } from "./algorithms.js";
 import { ChronographError, load } from "./chronograph.js";
 import { ARROW, edgeShape, freeAngle, loopShape } from "./drawing.js";
-import { compareValues, edgeKey, fieldText, formatCell, formatId, formatNumber, formatPretty, formatValue, parseInteger, parseJson, parseWeight, readText, toNumber, truncate } from "./values.js";
+import { changeOf, describeEdit, freeKey, noEdge, replay } from "./staging.js";
+import { compareValues, edgeKey, fieldText, formatCell, formatNumber, formatPretty, formatValue, isMap, parseInteger, parseJson, parseWeight, readText, toNumber, truncate } from "./values.js";
 
 const $ = (id) => document.getElementById(id);
 const NS = "http://www.w3.org/2000/svg";
@@ -15,6 +16,8 @@ let cg = null;
 /** The request to open a file that is being read, if any. A later request takes its place, and
  * once the user goes on with the current graph (`changed`) the file no longer replaces that. */
 let opening = null;
+/** The fields of the edge form that follow the edge (see liveField). */
+const live = {};
 
 const S = {
   commits: new Map(), // version -> record (summary + branch, mergeOf, order)
@@ -24,8 +27,7 @@ const S = {
   branch: "main",
   view: null, // { version } or { derived: summary, title }
   compare: null, // version diffed against the viewed one
-  pending: [],
-  failedEdit: -1,
+  pending: [], // the staged edits (see staging.js); a change makes a new list
   positions: new Map(),
   selected: [], // a node, or the two ends of an edge (the same node twice for a loop)
   cursor: null, // the node where the Tab key enters the graph
@@ -118,6 +120,13 @@ function jsonInput(text, what) {
   } catch (e) {
     throw new Error(`${what} is not valid JSON: ${e.message}`);
   }
+}
+
+/** The attributes that a field holds, or undefined if it is empty. */
+function attrsInput(text) {
+  const attrs = jsonInput(text, "Attributes");
+  if (attrs !== undefined && !isMap(attrs)) throw new Error(`Attributes must be a JSON object, not ${formatValue(attrs)}`);
+  return attrs;
 }
 
 // ---------------------------------------------------------------- samples
@@ -237,7 +246,7 @@ const SAMPLES = {
 function freshState() {
   return {
     commits: new Map(), byHandle: new Map(), branches: new Map(), branchOrder: ["main"], branch: "main", view: null,
-    compare: null, pending: [], failedEdit: -1, positions: new Map(), selected: [], cursor: null, marks: emptyMarks(), cache: new Map(),
+    compare: null, pending: [], positions: new Map(), selected: [], cursor: null, marks: emptyMarks(), cache: new Map(),
     diffs: new Map(), derived: new Set(), resultDerived: null, index: null, order: 0,
   };
 }
@@ -358,6 +367,8 @@ function refreshView() {
   renderLog();
   renderScrub();
   renderInspector();
+  // The staged edits and the edge form are about the head, which may be another one now.
+  renderPending();
   for (const id of ["query-result", "algorithm-result"]) labelStale(id, rec);
 }
 
@@ -381,7 +392,6 @@ function labelStale(id, rec) {
 
 function refreshAll() {
   renderBranches();
-  renderPending();
   refreshView();
 }
 
@@ -425,7 +435,6 @@ function renderBanner() {
 // ---------------------------------------------------------------- history panel
 
 function renderBranches() {
-  renderParallel();
   const names = S.branchOrder.filter((b) => S.branches.has(b));
   $("branch").replaceChildren(...names.map((b) => h("option", { value: b, selected: b === S.branch }, b)));
   const others = names.filter((b) => b !== S.branch);
@@ -576,7 +585,7 @@ function newBranch() {
   S.branch = name;
   viewVersion(S.branches.get(name));
   renderBranches();
-  setStatus(`Created and checked out branch “${name}”. Commits now go on top of it.`);
+  setStatus(`Created and checked out branch “${name}”. Commits now go on top of it.${misfits()}`);
 }
 
 function mergeBranch() {
@@ -590,7 +599,7 @@ function mergeBranch() {
     S.branches.set(S.branch, rec.version);
     const note = advanceIndex(rec);
     viewVersion(rec.version);
-    setStatus(`Merged “${other}” into “${S.branch}” (three-way merge).${note}`);
+    setStatus(`Merged “${other}” into “${S.branch}” (three-way merge).${note}${misfits()}`);
   } catch (e) {
     setStatus(describe(e), true);
   }
@@ -604,7 +613,7 @@ function revertViewed() {
     S.branches.set(S.branch, rec.version);
     const note = advanceIndex(rec);
     viewVersion(rec.version);
-    setStatus(`Reverted: a new commit applies the inverse of that commit's own changes.${note}`);
+    setStatus(`Reverted: a new commit applies the inverse of that commit's own changes.${note}${misfits()}`);
   } catch (e) {
     setStatus(describe(e), true);
   }
@@ -642,104 +651,127 @@ function compareWithHead() {
 
 // ---------------------------------------------------------------- staging and committing
 
+/** The staged edits applied to the head of the branch (see replay), anew whenever one of them
+ * changes. */
+let replayed = null;
+function staged() {
+  const rec = head();
+  if (replayed?.rec !== rec || replayed.pending !== S.pending) replayed = { rec, pending: S.pending, ...replay(rec, content(rec), S.pending) };
+  return replayed;
+}
+
+/** Stages an edit. One that cannot be applied after those before it is an error. */
 function stage(edit) {
+  const pending = [...S.pending, edit];
+  const { problem } = replay(head(), content(head()), pending).steps.at(-1);
+  if (problem) throw new Error(problem);
   touch();
-  S.pending.push(edit);
-  S.failedEdit = -1;
+  setPending(pending);
+}
+
+function setPending(pending) {
+  S.pending = pending;
   renderPending();
   render();
 }
 
-function describeEdit(e) {
-  const attrs = e.attrs && Object.keys(e.attrs).length ? ` ${formatValue(e.attrs)}` : "";
-  const [id, u, v, key] = [e.id, e.u, e.v, e.key].map((x) => (x === undefined ? x : formatId(x)));
-  switch (e.op) {
-    case "add_node": return `+ node ${id}${attrs}`;
-    case "remove_node": return `− node ${id}`;
-    case "add_edge": return `+ edge ${u} → ${v} (${e.weight})${attrs}`;
-    case "set_weight": return `~ weight ${u} → ${v} = ${e.weight}`;
-    case "remove_edge": return `− edge ${u} → ${v}`;
-    case "set_node_attr": return `~ node ${id}.${key} = ${formatValue(e.value)}`;
-    case "remove_node_attr": return `− node ${id}.${key}`;
-    case "set_edge_attr": return `~ edge (${u} → ${v}).${key} = ${formatValue(e.value)}`;
-    case "remove_edge_attr": return `− edge (${u} → ${v}).${key}`;
-    case "add_parallel_edge": return `+ edge ${u} → ${v} [${key ?? "next free number"}] (${e.weight})${attrs}`;
-    case "set_parallel_edge": return `~ edge ${u} → ${v} [${key}] = ${e.weight}${attrs || " {}"}`;
-    case "remove_parallel_edge": return `− edge ${u} → ${v} [${key}]`;
-    default: return formatValue(e);
-  }
+function unstage(edit) {
+  setPending(S.pending.filter((e) => e !== edit));
+  if (misfits()) setStatus(misfits().trim(), true);
+}
+
+/** What the status line adds when edits that are still staged have lost what they are about. */
+function misfits() {
+  const n = staged().steps.filter((s) => s.problem).length;
+  return n ? ` ${n} staged ${n === 1 ? "edit" : "edits"} cannot be applied any more: see the list.` : "";
 }
 
 function renderPending() {
   const list = $("pending");
   const at = [...list.querySelectorAll("button")].indexOf(document.activeElement);
-  list.replaceChildren(...S.pending.map((e, i) => h("li", { class: i === S.failedEdit ? "failed" : "" }, describeEdit(e),
-    h("button", { type: "button", title: "Unstage", "aria-label": `Unstage ${describeEdit(e)}`, onclick: () => { S.pending.splice(i, 1); S.failedEdit = -1; renderPending(); render(); } }, "✕"))));
+  const { steps } = staged();
+  list.replaceChildren(...S.pending.map((e, i) => h("li", { class: steps[i].problem ? "failed" : "" }, describeEdit(e),
+    h("button", { type: "button", title: "Unstage", "aria-label": `Unstage ${describeEdit(e)}`, onclick: () => unstage(e) }, "✕"),
+    steps[i].problem ? h("div", { class: "why" }, steps[i].problem) : null)));
   $("pending-count").textContent = String(S.pending.length);
-  renderParallel();
+  renderEdgeForm();
   // After the last edit is unstaged, the field below is the next thing to use.
   if (at >= 0) (list.querySelectorAll("button")[Math.min(at, S.pending.length - 1)] ?? field($("form-commit"), "message")).focus();
 }
 
-/** The parallel edges between `u` and `v` in the working state of the checked-out branch: those of
- * its head, changed by the staged edits; key -> { weight, attrs }. */
-function parallelEdges(u, v) {
-  const rec = head();
-  const pair = edgeKey(u, v, rec.directed);
-  const found = new Map(content(rec).parallel.filter((e) => edgeKey(e.u, e.v, rec.directed) === pair).map((e) => [e.key, e]));
-  for (const e of S.pending) {
-    if (e.op === "remove_node" && (e.id === u || e.id === v)) found.clear();
-    if (e.u === undefined || edgeKey(e.u, e.v, rec.directed) !== pair) continue;
-    if (e.op === "remove_parallel_edge") found.delete(e.key);
-    // A key left to the engine: the number of parallel edges, or the next one that is free.
-    let n = found.size;
-    while (e.key === undefined && found.has(String(n))) n += 1;
-    if (e.op === "add_parallel_edge" || e.op === "set_parallel_edge") found.set(e.key ?? String(n), { weight: e.weight, attrs: e.attrs ?? {} });
-  }
-  return found;
+/** A field of the edge form for something that the edge has. It shows what that is at the moment
+ * until the user writes something else. While the form names no edge, it has what the user wrote
+ * last. */
+function liveField(input) {
+  let own = input.value;
+  let written = false;
+  input.addEventListener("input", () => {
+    own = input.value;
+    written = true;
+  });
+  return {
+    show(text) {
+      if (!written) input.value = text ?? own;
+    },
+    /** What was written is staged now, or was meant for another edge. */
+    release(text = own) {
+      own = text;
+      written = false;
+    },
+  };
 }
 
-/** The edit that gives a parallel edge another weight or other attributes. The engine replaces
- * both, so what does not change is taken from the edge as it is. */
-function changeParallel(u, v, key, change) {
-  const edge = parallelEdges(u, v).get(key);
-  if (!edge) throw new Error(`no edge with the key ${fieldText(key)} connects ${fieldText(u)} and ${fieldText(v)}`);
-  return { op: "set_parallel_edge", u, v, key, weight: edge.weight, attrs: edge.attrs, ...change(edge) };
-}
-
-/** Shows the fields that the kind of graph has, and for a multigraph the parallel edges between
- * the two nodes of the edge form, each a button that fills in the form. */
-function renderParallel() {
+/** Shows what the names in the edge form stand for on the head with the staged edits: the weight and
+ * the attributes of the edge, and in a multigraph all parallel edges between the two nodes. */
+function renderEdgeForm() {
+  const form = $("form-edge");
   const multi = Boolean(head()?.multigraph);
   for (const part of document.querySelectorAll("[data-graph]")) part.hidden = !multi;
-  const form = $("form-edge");
   field(form, "set").textContent = multi ? "Set" : "Set weight";
-  const list = $("parallel");
-  list.replaceChildren();
-  if (!multi) return;
-  let edges;
-  try {
-    edges = parallelEdges(textOf(form, "u"), textOf(form, "v"));
-  } catch {
-    return; // half a JSON string: still being typed
-  }
-  const pick = (key, { weight, attrs }) => () => {
-    fill(form, "key", key);
-    field(form, "weight").value = String(weight);
-    field(form, "attrs").value = formatValue(attrs);
-    fill($("form-attr"), "parallel", key);
-    field(form, "weight").focus();
-  };
-  list.append(...[...edges].map(([key, edge]) => h("li", {}, h("button", { type: "button", onclick: pick(key, edge) }, fieldText(key)), ` ${edge.weight} ${formatValue(edge.attrs)}`)));
+  const [u, v, key] = ["u", "v", "key"].map((name) => {
+    try {
+      return field(form, name).value === "" ? undefined : textOf(form, name);
+    } catch {
+      return undefined; // half a JSON string: still being typed, and the name of nothing
+    }
+  });
+  const edges = u === undefined || v === undefined ? new Map() : staged().edges(u, v);
+  const edge = edges.get(multi ? key : undefined);
+  live.weight.show(edge && String(edge.weight));
+  live.attrs.show(edge && formatValue(edge.attrs));
+  $("parallel").replaceChildren(...(multi ? [...edges] : []).map(([key, { weight, attrs }]) =>
+    h("li", {}, h("button", { type: "button", onclick: () => pickEdge(key) }, fieldText(key)), ` ${weight} ${formatValue(attrs)}`)));
+}
+
+/** Shows the edge that the form names as it is, instead of what was written into the form. */
+function resetEdgeForm(attrs) {
+  live.weight.release();
+  live.attrs.release(attrs);
+  renderEdgeForm();
+}
+
+/** Names a parallel edge from the list in both forms that change edges. */
+function pickEdge(key) {
+  const [edge, attr] = [$("form-edge"), $("form-attr")];
+  fill(edge, "key", key);
+  fill(attr, "parallel", key);
+  for (const name of ["u", "v"]) field(attr, name).value = field(edge, name).value;
+  setAttrKind("edge");
+  resetEdgeForm();
+  field(edge, "weight").focus();
 }
 
 function commitPending(message, timestamp) {
-  const parent = head();
+  const { steps } = staged();
   let rec;
   try {
-    rec = remember(cg.commit(parent.snapshot, S.pending, message, timestamp));
+    const { problem } = steps.find((s) => s.problem) ?? {};
+    if (problem) throw new Error(problem);
+    rec = remember(cg.commit(head().snapshot, steps.map((s) => s.edit), message, timestamp));
   } catch (e) {
-    S.failedEdit = e instanceof ChronographError && Number.isInteger(e.details.index) ? e.details.index : -1;
+    // The engine names the edit that it refuses. It would do so again until the list or the head changes.
+    const step = e instanceof ChronographError ? steps[e.details.index] : undefined;
+    if (step) step.problem = describe(e);
     renderPending();
     setStatus(`Nothing was committed. ${describe(e)}`, true);
     return false;
@@ -747,7 +779,6 @@ function commitPending(message, timestamp) {
   touch();
   S.branches.set(S.branch, rec.version);
   S.pending = [];
-  S.failedEdit = -1;
   // The commit exists from here on: a failure below is a display problem, not a lost commit.
   try {
     renderPending();
@@ -844,12 +875,8 @@ function model() {
   const edges = new Map(data.edges.map((e) => [edgeKey(e.u, e.v, directed), { ...e, state: "", label: String(e.weight) }]));
   // A multigraph is drawn as the algorithms see it: one edge per pair, with the smallest weight.
   // Its attributes are the parallel edges by key.
-  if (rec.multigraph) {
-    for (const e of edges.values()) {
-      const { length } = Object.keys(e.attrs);
-      if (length > 1) e.label = `${e.weight} (least of ${length})`;
-    }
-  }
+  const least = (weight, count) => (count > 1 ? `${weight} (least of ${count})` : String(weight));
+  if (rec.multigraph) for (const e of edges.values()) e.label = least(e.weight, Object.keys(e.attrs).length);
   // The comparison was computed (and checked) by compareWithHead; drawing never calls the engine
   // for it, so a redraw cannot fail on it.
   const d = S.compare ? S.diffs.get(`${S.compare}->${rec.version}`) : undefined;
@@ -863,12 +890,12 @@ function model() {
     for (const [u, v] of d.edge_attr_changes) { const e = edges.get(edgeKey(u, v, directed)); if (e && !e.state) e.state = "changed"; }
   }
   if (isHeadView()) {
-    for (const e of S.pending) {
-      if (e.op === "add_node" && !nodes.has(e.id)) nodes.set(e.id, { id: e.id, attrs: e.attrs ?? {}, state: "staged" });
-      if (e.op === "add_edge" || e.op === "add_parallel_edge") {
-        const key = edgeKey(e.u, e.v, directed);
-        if (!edges.has(key)) edges.set(key, { u: e.u, v: e.v, weight: e.weight, attrs: {}, state: "staged", label: String(e.weight) });
-      }
+    const { nodes: added, pairs } = staged();
+    for (const [id, attrs] of added) if (!nodes.has(id)) nodes.set(id, { id, attrs, state: "staged" });
+    for (const [key, { u, v, edges: between }] of pairs) {
+      if (edges.has(key) || between.size === 0 || !nodes.has(u) || !nodes.has(v)) continue;
+      const [weight] = [...between.values()].map((e) => e.weight).sort(compareValues);
+      edges.set(key, { u, v, weight, attrs: {}, state: "staged", label: least(weight, between.size) });
     }
   }
   return { directed, nodes, edges };
@@ -910,8 +937,7 @@ function render() {
   };
   const groupOf = new Map();
   if (marks.groups) marks.groups.forEach((g, i) => g.forEach((id) => groupOf.set(id, i)));
-  const pathEdges = new Set();
-  for (let i = 0; i + 1 < marks.path.length; i++) pathEdges.add(edgeKey(marks.path[i], marks.path[i + 1], m.directed));
+  const onPath = pathEdges(marks.path, m.directed);
   const radius = (id) => (values && values.has(id) ? 5 + 9 * Math.sqrt(norm(values.get(id))) : 8);
   if (!m.nodes.has(S.cursor)) S.cursor = S.selected.find((id) => m.nodes.has(id)) ?? m.nodes.keys().next().value ?? null;
   // Drawing anew must not take the focus from the node that has it.
@@ -942,7 +968,7 @@ function render() {
   for (const [key, e] of m.edges) {
     const classes = ["edge"];
     if (e.state) classes.push(e.state);
-    if (pathEdges.has(key) || (!m.directed && pathEdges.has(edgeKey(e.v, e.u, false)))) classes.push("path");
+    if (onPath.has(key)) classes.push("path");
     if (marks.edges.has(key)) classes.push("marked");
     if (key === selectedEdge) classes.push("selected");
     const g = svg("g", { class: classes.join(" "), "data-edge": key }, edgeLayer);
@@ -1197,13 +1223,12 @@ function setSelection(selected) {
   if (b !== undefined) {
     fill(edge, "v", b);
     fill(attr, "v", b);
-    const e = findEdge(a, b);
-    if (e) field(edge, "weight").value = String(e.weight);
   }
   if (a !== undefined) {
     // The key and the attributes in the form were those of another edge.
-    for (const [form, name] of [[edge, "key"], [edge, "attrs"], [attr, "parallel"]]) field(form, name).value = "";
-    renderParallel();
+    field(edge, "key").value = "";
+    field(attr, "parallel").value = "";
+    resetEdgeForm("");
   }
   render();
   renderInspector();
@@ -1483,6 +1508,12 @@ function indexMarks() {
   return marks;
 }
 
+/** Shows the fields of the chosen kind of index only. */
+function showIndexFields() {
+  const kind = $("index-kind").value;
+  for (const label of document.querySelectorAll("[data-index]")) label.hidden = !label.dataset.index.split(" ").includes(kind);
+}
+
 /** Builds the chosen index on the branch head. Only a finished one replaces the one before: after
  * a typo in the source that one goes on. */
 function buildIndex() {
@@ -1490,14 +1521,18 @@ function buildIndex() {
   const rec = head();
   const kind = $("index-kind").value;
   const fields = { snapshot: rec.snapshot, kind };
-  if (kind === "components") Object.assign(fields, { policy: $("index-policy").value, weak: rec.directed });
+  if (kind === "components") fields.weak = rec.directed;
+  if (kind !== "pagerank") fields.policy = $("index-policy").value;
   let info;
   let source;
   try {
-    // An empty field names no node, so it stands for the selected or the first one.
-    const typed = $("index-source").value;
-    source = typed === "" ? S.selected[0] ?? content(rec).nodes[0]?.id ?? "" : readText(typed, "Source node");
-    if (kind === "shortest_paths") Object.assign(fields, { source, policy: $("index-policy").value });
+    // What is left in the field of another kind is not read, whether or not it is an ID.
+    if (kind === "shortest_paths") {
+      // An empty field names no node, so it stands for the selected or the first one.
+      const typed = $("index-source").value;
+      source = typed === "" ? S.selected[0] ?? content(rec).nodes[0]?.id ?? "" : readText(typed, "Source node");
+      fields.source = source;
+    }
     info = cg.call("index", fields);
   } catch (e) {
     showError("index-error", e, S.index ? `\nThe index from before is still active: ${indexName(S.index)}.` : "");
@@ -1610,22 +1645,32 @@ function keepLineBreaks(input) {
 /** The key that a field names. An empty field names none: the empty key is written `""`. */
 function parallelKey(form, name, u, v) {
   if (field(form, name).value !== "") return textOf(form, name, "Key");
-  const keys = [...parallelEdges(u, v).keys()].map(fieldText);
+  const keys = [...staged().edges(u, v).keys()].map(fieldText);
   throw new Error(`enter the key of the edge${keys.length ? `: ${keys.join(", ")}` : ""}`);
 }
 
-/** The edge form on a multigraph, whose edges change one by one. */
-function stageParallel(form, which, u, v) {
-  if (which === "remove") return stage({ op: "remove_parallel_edge", u, v, key: parallelKey(form, "key", u, v) });
+/** The edit that a button of the edge form stands for on a multigraph, whose edges change one by one.
+ * "Set" makes the edge what the form shows; what it has already is no part of the edit. */
+function parallelEdit(form, which, u, v) {
+  const edges = staged().edges(u, v);
+  const isNew = which === "add";
+  // The number for an edge without a key is settled now: the list shows what will be committed.
+  const key = isNew && field(form, "key").value === "" ? freeKey(edges) : parallelKey(form, "key", u, v);
+  if (which === "remove") return { op: "remove_parallel_edge", u, v, key };
   const weight = parseWeight(field(form, "weight").value);
-  const attrs = jsonInput(field(form, "attrs").value, "Attributes");
-  if (which === "set") return stage(changeParallel(u, v, parallelKey(form, "key", u, v), () => ({ weight, ...(attrs === undefined ? {} : { attrs }) })));
-  return stage({ op: "add_parallel_edge", u, v, key: field(form, "key").value === "" ? undefined : textOf(form, "key", "Key"), weight, attrs });
+  const attrs = attrsInput(field(form, "attrs").value);
+  if (isNew) return { op: "add_parallel_edge", u, v, key, weight, attrs };
+  const edge = edges.get(key);
+  if (!edge) throw new Error(noEdge({ u, v, key }));
+  const edit = changeOf({ u, v, key }, edge, { weight, attrs: attrs ?? edge.attrs });
+  if (!edit) throw new Error("there is nothing to set: the edge has this weight and these attributes");
+  return edit;
 }
 
 function setupForms() {
   for (const input of document.querySelectorAll("input[data-exact]")) keepLineBreaks(input);
-  for (const name of ["u", "v"]) field($("form-edge"), name).addEventListener("input", renderParallel);
+  for (const name of ["weight", "attrs"]) live[name] = liveField(field($("form-edge"), name));
+  for (const name of ["u", "v", "key"]) field($("form-edge"), name).addEventListener("input", renderEdgeForm);
   const formError = (e) => setStatus(describe(e), true);
   const button = (event) => event.submitter?.name;
   $("form-node").addEventListener("submit", (event) => {
@@ -1634,7 +1679,7 @@ function setupForms() {
     try {
       const id = textOf(f, "node", "ID");
       if (button(event) === "remove") stage({ op: "remove_node", id });
-      else stage({ op: "add_node", id, attrs: jsonInput(field(f, "attrs").value, "Attributes") });
+      else stage({ op: "add_node", id, attrs: attrsInput(field(f, "attrs").value) });
     } catch (e) { formError(e); }
   });
   $("form-edge").addEventListener("submit", (event) => {
@@ -1643,9 +1688,10 @@ function setupForms() {
     try {
       const [u, v] = [textOf(f, "u", "From"), textOf(f, "v", "To")];
       const which = button(event);
-      if (head().multigraph) stageParallel(f, which, u, v);
+      if (head().multigraph) stage(parallelEdit(f, which, u, v));
       else if (which === "remove") stage({ op: "remove_edge", u, v });
       else stage({ op: which === "set" ? "set_weight" : "add_edge", u, v, weight: parseWeight(field(f, "weight").value) });
+      if (which !== "remove") resetEdgeForm();
     } catch (e) { formError(e); }
   });
   for (const radio of $("form-attr").querySelectorAll('input[name="kind"]')) radio.addEventListener("change", () => setAttrKind(radio.value));
@@ -1661,11 +1707,8 @@ function setupForms() {
       const value = remove ? undefined : jsonInput(field(f, "value").value, "Value");
       if (!remove && value === undefined) throw new Error("enter a JSON value, for example \"blue\" or 3");
       if (edge && head().multigraph) {
-        stage(changeParallel(u, v, parallelKey(f, "parallel", u, v), ({ attrs }) => {
-          if (remove && !Object.hasOwn(attrs, key)) throw new Error(`the edge has no attribute ${fieldText(key)}`);
-          // fromEntries: a "__proto__" key is an ordinary key.
-          return { attrs: Object.fromEntries([...Object.entries(attrs).filter(([k]) => k !== key), ...(remove ? [] : [[key, value]])]) };
-        }));
+        const names = { u, v, key: parallelKey(f, "parallel", u, v), attr: key };
+        stage(remove ? { op: "remove_parallel_edge_attr", ...names } : { op: "set_parallel_edge_attr", ...names, value });
       } else if (edge) stage(remove ? { op: "remove_edge_attr", u, v, key } : { op: "set_edge_attr", u, v, key, value });
       else stage(remove ? { op: "remove_node_attr", id, key } : { op: "set_node_attr", id, key, value });
     } catch (e) { formError(e); }
@@ -1681,7 +1724,7 @@ function setupForms() {
     const message = field(f, "message");
     if (commitPending(message.value || `${S.pending.length} edit(s)`, timestamp)) message.value = "";
   });
-  field($("form-commit"), "discard").addEventListener("click", () => { S.pending = []; S.failedEdit = -1; renderPending(); render(); });
+  field($("form-commit"), "discard").addEventListener("click", () => setPending([]));
 }
 
 /** The tools: one stop of the Tab key, arrow keys, Home and End between them. */
@@ -1712,7 +1755,12 @@ function setup(version) {
   $("load-sample").addEventListener("click", () => loadSample(sample.value));
   $("export").addEventListener("click", download);
   $("import").addEventListener("change", (event) => { const f = event.target.files?.[0]; if (f) importFile(f); event.target.value = ""; });
-  $("branch").addEventListener("change", (event) => { S.branch = event.target.value; viewVersion(S.branches.get(S.branch)); renderBranches(); });
+  $("branch").addEventListener("change", (event) => {
+    S.branch = event.target.value;
+    viewVersion(S.branches.get(S.branch));
+    renderBranches();
+    if (misfits()) setStatus(misfits().trim(), true);
+  });
   $("form-branch").addEventListener("submit", (event) => { event.preventDefault(); newBranch(); });
   $("merge").addEventListener("click", mergeBranch);
   $("revert").addEventListener("click", revertViewed);
@@ -1742,6 +1790,8 @@ function setup(version) {
   algorithms.addEventListener("change", proposeArguments);
   $("fill-args").addEventListener("click", proposeArguments);
   $("run-algorithm").addEventListener("click", runAlgorithm);
+  $("index-kind").addEventListener("change", showIndexFields);
+  showIndexFields(); // a browser may restore the choice when the page is loaded again
   $("build-index").addEventListener("click", buildIndex);
   $("drop-index").addEventListener("click", () => { dropIndex(); showError("index-error", null); render(); setStatus("Index stopped."); });
   setupForms();
