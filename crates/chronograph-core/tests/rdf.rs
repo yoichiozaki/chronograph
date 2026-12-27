@@ -1175,6 +1175,53 @@ fn node_ids_decode_to_terms() {
     assert!(matches!(predicate, Term::Iri(_)));
 }
 
+#[test]
+fn a_view_contains_the_quads_that_it_lists() {
+    // A view shows the edges that are no triples as well. The key of a quad in a named graph is not that of
+    // one in the default graph whose predicate has a space.
+    let keys = ["urn:p", "urn:p urn:g", "urn:p ", "\"x\"", "", " ", "a b c"];
+    let predicates = [
+        "urn:p",
+        "\"x\"",
+        "",
+        "urn:p urn:g",
+        "urn:p ",
+        " ",
+        "a",
+        "a b",
+        "a b c",
+    ];
+    let graphs = [None, Some("urn:g"), Some(""), Some("b c"), Some("c")];
+    for key in keys {
+        let mut g = multigraph();
+        g.add_nodes(["urn:a", "urn:b"]).unwrap();
+        g.add_parallel_edge("urn:a", "urn:b", Some(key), 1, [("by", Value::from("me"))])
+            .unwrap();
+        let view = RdfView::new(&g.commit("")).unwrap();
+        let quads = view.quads();
+        let mut found = 0;
+        for (p, graph) in predicates.iter().flat_map(|p| graphs.map(|g| (*p, g))) {
+            let listed = quads
+                .iter()
+                .any(|q| (q.predicate(), q.graph()) == (p, graph));
+            let quad = ["urn:a", p, "urn:b"];
+            assert_eq!(
+                view.contains(quad[0], p, quad[2], graph),
+                listed,
+                "{key:?} {p:?} {graph:?}"
+            );
+            let attrs = view.annotations(quad[0], p, quad[2], graph);
+            assert_eq!(
+                attrs.is_some_and(|a| a.len() == 1),
+                listed,
+                "{key:?} {p:?} {graph:?}"
+            );
+            found += usize::from(listed);
+        }
+        assert_eq!(found, 1, "{key:?}");
+    }
+}
+
 // ---------------------------------------------------------------- property tests
 
 fn config(default_seed: u64) -> Config {

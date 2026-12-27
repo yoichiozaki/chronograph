@@ -125,6 +125,7 @@ SHACL_QUERIES = "crates/chronograph-core/src/shacl/sparql.rs"
 SPARQL_PARSER = "crates/chronograph-core/src/sparql/parser.rs"
 SPARQL_ALGEBRA = "crates/chronograph-core/src/sparql/algebra.rs"
 SPARQL_EVAL = "crates/chronograph-core/src/sparql/eval.rs"
+SPARQL_PATHS = "crates/chronograph-core/src/sparql/paths.rs"
 SPARQL_PIPELINE = "crates/chronograph-core/src/sparql/pipeline.rs"
 SPARQL_STORE = "crates/chronograph-core/src/sparql/store.rs"
 SPARQL_CHANGE = "crates/chronograph-core/src/sparql/change.rs"
@@ -1742,12 +1743,52 @@ MUTATIONS = [
         target="sparql",
     ),
     Mutation(
+        "a triple term at the end of a path stays a variable although EXISTS gives all of its parts a value",
+        SPARQL_ALGEBRA,
+        "            && ts.iter().any(has_term_at_path)\n",
+        "            && ts.iter().take(0).any(has_term_at_path)\n",
+        "exists_puts_its_values_into_triple_terms",
+        target="sparql",
+    ),
+    Mutation(
         "a SPARQL query computes all solutions although LIMIT, ASK or EXISTS needs a part of them",
         SPARQL_EVAL,
         "        self.eager = stateful(op);",
         "        self.eager = true || stateful(op);",
         "sparql::pipeline::tests::nothing_is_read_that_the_answer_does_not_need",
         target="lib",
+    ),
+    Mutation(
+        "a SPARQL query checks all parallel edges between two nodes before it gives the first",
+        SPARQL_STORE,
+        "            if found.is_some() && (n >= most || fits && info.pred == UNBOUND) {",
+        "            if found.is_some() && n >= most {",
+        "what_comes_after_the_answer_can_be_anything",
+        target="sparql",
+    ),
+    Mutation(
+        "a SPARQL path between two given nodes reads every triple of the first one",
+        SPARQL_PATHS,
+        "            (Some(node), target)\n        } else {",
+        "            (Some(node), target.filter(|_| false))\n        } else {",
+        "a_limit_reads_the_edges_that_its_answers_need",
+        target="sparql",
+    ),
+    Mutation(
+        "a SPARQL path gives a node again to which several ways lead",
+        SPARQL_PATHS,
+        "                None => is_closure || self.seen.insert(end),",
+        "                None => is_closure || self.seen.insert(end) || true,",
+        "a_limit_reads_the_edges_that_its_answers_need",
+        target="sparql",
+    ),
+    Mutation(
+        "a new blank node gets the label of one inside a triple term that is a parameter",
+        SPARQL_ALGEBRA,
+        "            self.store.reserve(t);\n",
+        "            let _ = t;\n",
+        "new_blank_nodes_are_none_of_those_in_parameters",
+        target="sparql",
     ),
     Mutation(
         "the functions RAND, STRUUID and BNODE are called as solutions are asked for, not step by step",
@@ -1852,6 +1893,30 @@ MUTATIONS = [
         "            let Ok(label) = a.label.as_ref() else {\n                continue;\n            };",
         "a_pattern_is_an_error_if_something_fits_that_is_no_triple",
         target="sparql",
+    ),
+    Mutation(
+        "a literal as the predicate of a SPARQL pattern finds the edge that has its text as the key",
+        RDF_MAPPING,
+        "    let is_key = iri::is_absolute(predicate) && graph.is_none_or(is_graph_name);",
+        "    let is_key = graph.is_none_or(is_graph_name);",
+        "a_term_finds_the_same_triples_wherever_it_comes_from",
+        target="sparql",
+    ),
+    Mutation(
+        "GRAPH ?g in an EXISTS that gives ?g a literal looks for a graph with that name",
+        SPARQL_PIPELINE,
+        "                Some(only) if self.done == 1 && is_graph_name(only) => {",
+        "                Some(only) if self.done == 1 && !only.is_empty() => {",
+        "a_term_finds_the_same_triples_wherever_it_comes_from",
+        target="sparql",
+    ),
+    Mutation(
+        "a union of graphs takes a key with an empty graph name for a triple of the default graph",
+        SPARQL_STORE,
+        "            GraphSel::Union(gs) => gs.contains(graph),",
+        "            GraphSel::Union(gs) => gs.contains(graph.filter(|g| !g.is_empty())),",
+        "queries_find_the_triples_of_the_selected_graphs_by_their_keys",
+        target="shacl",
     ),
     Mutation(
         "an updated SHACL validator accepts an edge that is no triple, on which a new one fails",

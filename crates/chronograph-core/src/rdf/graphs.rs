@@ -1,10 +1,9 @@
 //! Selections of the graphs of a dataset.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::ops::Bound;
 use std::sync::Arc;
 
-use super::mapping::{graph_name, split_key};
+use super::mapping::{graph_name, key_of, split_key, with_predicate};
 use crate::attrs::Attrs;
 use crate::cancel::poll;
 use crate::error::{Error, Result};
@@ -82,6 +81,27 @@ impl Graphs {
         })
     }
 
+    /// Named graphs, whose names are known to be ones. (Without any, the selection has no triple.)
+    pub(crate) fn of_names(names: BTreeSet<Arc<str>>) -> Self {
+        Graphs {
+            default: false,
+            named: names.into_iter().collect(),
+        }
+    }
+
+    /// How many graphs these are.
+    pub(crate) fn len(&self) -> usize {
+        usize::from(self.default) + self.named.len()
+    }
+
+    /// The graph at this position of [`Graphs::iter`].
+    pub(crate) fn get(&self, i: usize) -> Option<Option<&str>> {
+        match i.checked_sub(usize::from(self.default)) {
+            None => Some(None),
+            Some(i) => self.named.get(i).map(|g| Some(&**g)),
+        }
+    }
+
     /// The graphs: `None` for the default graph, if it is one of them, and then the node IDs of
     /// the named graphs, sorted.
     pub fn iter(&self) -> impl Iterator<Item = Option<&str>> + '_ {
@@ -107,10 +127,16 @@ impl Graphs {
     }
 
     /// Whether one of the parallel edges `records` between two nodes is a triple with the
-    /// predicate `p` in one of the graphs.
+    /// predicate `p`, an IRI, in one of the graphs.
     pub(crate) fn hold(&self, records: &Attrs, p: &str) -> bool {
         self.default && records.contains_key(p)
             || !self.named.is_empty() && records.keys().any(|k| self.predicate_of(k) == Some(p))
+    }
+
+    /// The keys of the edges that can be triples with the predicate `p` in these graphs, one for each
+    /// graph, and none if `p` is no predicate.
+    pub(crate) fn keys(&self, p: &str) -> impl Iterator<Item = String> {
+        self.iter().filter_map(move |graph| key_of(p, graph))
     }
 }
 
@@ -140,7 +166,7 @@ impl<'a> Held<'a> {
     /// Follows a commit.
     pub(crate) fn follow(&mut self, meta: &VersionMeta) {
         self.kept.clear();
-        let is_union = self.graphs.iter().nth(1).is_some();
+        let is_union = self.graphs.len() > 1;
         if !is_union {
             return;
         }
@@ -166,12 +192,9 @@ impl<'a> Held<'a> {
 
     /// Whether one of the graphs has the triple with the predicate `p` between these nodes now.
     fn has(&self, ends: (Handle, Handle), p: &str) -> bool {
-        // The keys of a predicate are it, alone or with a space and a graph, so they stand together.
-        let after = format!("{p}!");
-        let keys = (Bound::Included(p), Bound::Excluded(&*after));
         let of_p = |key: &str| self.graphs.predicate_of(key) == Some(p);
         let now = self.now.get(&ends);
-        let mut touched = now.into_iter().flat_map(|now| now.range::<str, _>(keys));
+        let mut touched = now.into_iter().flat_map(|now| with_predicate(now, p));
         if touched.any(|(key, there)| *there && of_p(key)) {
             return true;
         }
@@ -181,7 +204,7 @@ impl<'a> Held<'a> {
             .flatten();
         let mut before = before
             .into_iter()
-            .flat_map(|edges| edges.range::<str, _>(keys));
+            .flat_map(|edges| with_predicate(edges, p));
         before.any(|(key, _)| of_p(key) && now.is_none_or(|now| !now.contains_key(key)))
     }
 

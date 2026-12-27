@@ -220,6 +220,20 @@ class Queries(unittest.TestCase):
             with self.subTest(name), self.assertRaises(cg.InvalidValueError):
                 sparql.query(s, "SELECT * {}", {name: 1})
 
+    def test_new_blank_nodes_are_none_of_those_in_parameters(self) -> None:
+        s = _snapshot()
+        inner = rdf.triple_term(EX + "s", EX + "p", "_:sparql1")
+        for term in ("_:sparql1", inner, rdf.triple_term("_:sparql1", EX + "p", inner)):
+            # Whatever looks into the parameter first.
+            for look in ("", "BIND(SUBJECT(?t) AS ?a)", "BIND(OBJECT(?t) AS ?b) BIND(SUBJECT(?t) AS ?a)"):
+                made = sparql.query(s, f"CONSTRUCT {{ [] <{EX}says> ?t }} WHERE {{ {look} }}", {"t": term})
+                assert isinstance(made, sparql.Triples)
+                self.assertEqual(list(made), [rdf.Triple("_:sparql2", EX + "says", term)])
+            for part in ("?t", "SUBJECT(?t)", "OBJECT(?t)", "OBJECT(OBJECT(?t))"):
+                for args in (f"BNODE(), {part}", f"{part}, BNODE()"):
+                    with self.subTest(term=term, args=args):
+                        self.assertIs(sparql.query(s, f"ASK {{ FILTER(sameTerm({args})) }}", {"t": term}), False)
+
     def test_a_parameter_may_have_any_number_of_digits(self) -> None:
         n = 10**5000  # more digits than Python converts by default
         s = rdf.parse(f"<{EX}a> <{EX}size> 1{'0' * 5000} . <{EX}b> <{EX}size> -1{'0' * 5000} .", "turtle")

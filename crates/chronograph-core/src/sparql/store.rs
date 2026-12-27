@@ -16,6 +16,7 @@
 //! are none. It does not care about the others.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::ops::Bound;
 use std::sync::{Arc, OnceLock};
 
 use crate::adjacency::{Bucket, Place};
@@ -26,8 +27,10 @@ use crate::graph::{EdgeAttrBucket, Graph, GraphState, Snapshot, edge_attrs_to};
 use crate::multi::decode_record;
 use crate::once::Once;
 use crate::rdf::check::{Ends, Kind, NO_PREDICATE, check_edge, why_no_triple};
-use crate::rdf::mapping::{attribute_triples, mark_blanks, reifier, split_key};
-use crate::rdf::{Iri, Quad, RDF_REIFIES, Term, Triple};
+use crate::rdf::mapping::{
+    attribute_triples, key_of, mark_blanks, reifier, split_key, with_predicate,
+};
+use crate::rdf::{Graphs, Iri, Quad, RDF_REIFIES, Term, Triple};
 use crate::symbols::{Handle, NamesView};
 use crate::version::Lineage;
 
@@ -469,37 +472,50 @@ fn annotation(
 pub(crate) enum GraphSel {
     /// The store's default graph.
     Default,
-    /// The merge of these graphs, named ones (`FROM` clauses) as node IDs in order and the default
-    /// graph as `""`. Its blank nodes are those of the graphs unless [`Store::merge`] says otherwise.
-    Union(Arc<[Arc<str>]>),
+    /// The merge of these graphs (`FROM` clauses, or the graphs of a validation). Its blank nodes are
+    /// those of the graphs unless [`Store::merge`] says otherwise.
+    Union(Graphs),
     /// One named graph, by node ID.
     Named(Arc<str>),
 }
 
 impl GraphSel {
+    pub(crate) fn of(graphs: &Graphs) -> GraphSel {
+        let mut names = graphs.iter();
+        match (names.next(), names.next()) {
+            (Some(one), None) => GraphSel::one(one),
+            _ => GraphSel::Union(graphs.clone()),
+        }
+    }
+
+    /// The graph with this name, `None` for the default graph.
+    fn one(graph: Option<&str>) -> GraphSel {
+        graph.map_or(GraphSel::Default, |g| GraphSel::Named(g.into()))
+    }
+
+    /// Whether these graphs have the triples of the edges with this graph in their key.
     fn admits(&self, graph: Option<&str>) -> bool {
-        match (self, graph) {
-            (GraphSel::Default, None) => true,
-            (GraphSel::Named(g), Some(x)) => **g == *x,
-            (GraphSel::Union(gs), x) => {
-                let x = x.unwrap_or("");
-                gs.binary_search_by(|g| (**g).cmp(x)).is_ok()
-            }
-            _ => false,
+        match self {
+            GraphSel::Default => graph.is_none(),
+            GraphSel::Named(g) => graph == Some(g),
+            GraphSel::Union(gs) => gs.contains(graph),
         }
     }
 
     fn is_union(&self) -> bool {
         matches!(self, GraphSel::Union(gs) if gs.len() > 1)
     }
-}
 
-/// The key of the edges with the predicate `pred` in a graph of a [`GraphSel::Union`].
-fn key_in(pred: &str, graph: &str) -> Arc<str> {
-    if graph.is_empty() {
-        return pred.into();
+    /// The keys of the edges that can be triples with the predicate `p` in these graphs, one for each
+    /// graph, and none if `p` is no predicate.
+    fn keys(&self, p: &str) -> Vec<Arc<str>> {
+        let one = |graph| Vec::from_iter(key_of(p, graph).map(Arc::from));
+        match self {
+            GraphSel::Default => one(None),
+            GraphSel::Named(g) => one(Some(g)),
+            GraphSel::Union(gs) => gs.keys(p).map(Arc::from).collect(),
+        }
     }
-    format!("{pred} {graph}").into()
 }
 
 /// What an edge key says.
@@ -509,6 +525,29 @@ struct KeyInfo {
     pred: Tid,
     /// Whether the triple is in a named graph.
     named: bool,
+}
+
+impl KeyInfo {
+    /// The predicate of the key, or an error if it has none.
+    #[inline]
+    fn predicate(self, key: &str) -> Result<Tid> {
+        if self.pred == UNBOUND {
+            return Err(Error::InvalidArgument(format!(
+                "a parallel edge with the key {key:?} is read as a triple, but {NO_PREDICATE}"
+            )));
+        }
+        Ok(self.pred)
+    }
+
+    /// Whether the graphs `sel` have the triples of the edges with this key.
+    #[inline]
+    fn is_in(self, key: &str, sel: &GraphSel) -> bool {
+        match sel {
+            GraphSel::Default => !self.named,
+            GraphSel::Named(_) => self.named && sel.admits(split_key(key).1),
+            GraphSel::Union(_) => sel.admits(split_key(key).1),
+        }
+    }
 }
 
 /// The blank nodes that a merge of graphs keeps apart: "In an RDF merge, blank nodes in the
@@ -545,6 +584,8 @@ pub(crate) struct Store {
     merge: Option<Merge>,
     /// Whether the annotations of triples are data as well.
     annotated: bool,
+    /// The labels of blank nodes that come from outside (see [`Store::reserve`]).
+    reserved: HashSet<Arc<str>>,
     /// Work counter: quads produced by pattern matching (for limits and stats).
     pub(crate) matched: u64,
     /// Work counter: pairs of solutions that joins and `MINUS` compared.
@@ -582,6 +623,7 @@ impl Store {
             ends: Ends::default(),
             merge: None,
             annotated: true,
+            reserved: HashSet::new(),
             matched: 0,
             compared: 0,
             ticker: Ticker::new(),
@@ -659,6 +701,12 @@ impl Store {
         }
     }
 
+    /// Keeps the labels of the blank nodes in a term that comes from outside, such as a parameter, for
+    /// them. Inside a triple term nobody would find them until something takes it apart.
+    pub(crate) fn reserve(&mut self, t: &Term) {
+        mark_blanks(t, &mut self.reserved);
+    }
+
     /// The ID of a term known not to be a node, if it already has one.
     fn lookup_extra(&self, id: &str) -> Option<Tid> {
         self.extra_index.get(id).copied()
@@ -718,15 +766,9 @@ impl Store {
         Ok(known.then(|| self.intern_id(&id)))
     }
 
-    /// The predicate of the key of an edge; `None` if the graphs `sel` do not have its triple or if it
-    /// is not the predicate `p` that is asked for. The key must be the one that the data holds, not a
-    /// copy.
-    fn predicate_in(
-        &mut self,
-        key: &Arc<str>,
-        sel: &GraphSel,
-        p: Option<Tid>,
-    ) -> Result<Option<Tid>> {
+    /// What the key of an edge says. It must be the one that the data holds, not a copy.
+    #[inline]
+    fn key_info(&mut self, key: &Arc<str>) -> KeyInfo {
         const PLACES: usize = 64;
         if self.recent.is_empty() {
             let nothing = KeyInfo {
@@ -739,24 +781,28 @@ impl Store {
         let place = (address >> 4) % PLACES;
         let (seen, mut info) = self.recent[place];
         if seen != address {
-            info = self.key_info(key);
+            info = self.read_key(key);
             self.recent[place] = (address, info);
         }
-        let admitted = match sel {
-            GraphSel::Default => !info.named,
-            GraphSel::Named(_) => info.named && sel.admits(split_key(key).1),
-            GraphSel::Union(_) => sel.admits(split_key(key).1),
-        };
-        if admitted && p.is_none() && info.pred == UNBOUND {
-            return Err(Error::InvalidArgument(format!(
-                "a parallel edge with the key {key:?} is read as a triple, but {NO_PREDICATE}"
-            )));
-        }
-        let wanted = admitted && p.is_none_or(|p| p == info.pred);
-        Ok(wanted.then_some(info.pred))
+        info
     }
 
-    fn key_info(&mut self, key: &Arc<str>) -> KeyInfo {
+    /// The first of the keys that has the predicate `p` in the graphs `sel`.
+    #[inline]
+    fn find_key<'r>(
+        &mut self,
+        mut keys: impl Iterator<Item = &'r Arc<str>>,
+        sel: &GraphSel,
+        p: Tid,
+    ) -> Option<&'r Arc<str>> {
+        keys.find(|key| {
+            self.tick();
+            let info = self.key_info(key);
+            info.pred == p && info.is_in(key, sel)
+        })
+    }
+
+    fn read_key(&mut self, key: &Arc<str>) -> KeyInfo {
         if let Some(k) = self.keys.get(&**key) {
             return *k;
         }
@@ -795,12 +841,8 @@ impl Store {
     pub(crate) fn predicate_count(&self, p: Tid, sel: &GraphSel) -> u64 {
         let index = self.index();
         let pred = self.id(p);
-        let count = |key: &str| index.by_key.get(key).map_or(0, |pairs| pairs.len());
-        let edges: usize = match sel {
-            GraphSel::Default => count(pred),
-            GraphSel::Named(g) => count(&format!("{pred} {g}")),
-            GraphSel::Union(gs) => gs.iter().map(|g| count(&key_in(pred, g))).sum(),
-        };
+        let count = |key: &Arc<str>| index.by_key.get(key).map_or(0, |pairs| pairs.len());
+        let edges: usize = sel.keys(pred).iter().map(count).sum();
         let a = &index.annotations;
         let annotations = a
             .by_pred
@@ -826,22 +868,26 @@ impl Store {
             pattern,
             sel: sel.clone(),
             part,
-            more: Vec::new(),
+            parallel: Parallel::default(),
         }
     }
 
     /// Makes `graphs` the graphs that `GraphSel::Union` merges, in a dataset with the named
     /// graphs `named`.
-    pub(crate) fn merge(&mut self, graphs: &Arc<[Arc<str>]>, named: &BTreeSet<Arc<str>>) {
+    pub(crate) fn merge(&mut self, graphs: &Graphs, named: &BTreeSet<Arc<str>>) {
         let index = self.index();
-        let dataset: HashSet<&Arc<str>> = graphs.iter().chain(named).collect();
+        let names = named.iter().map(|g| &**g);
+        let dataset: HashSet<&str> = graphs.iter().flatten().chain(names).collect();
         let shared = index.shared_blanks(&self.src).iter().filter(|(_, list)| {
             self.tick();
-            let of_dataset = list.iter().filter(|&&g| dataset.contains(&index.graphs[g]));
+            let of_dataset = list
+                .iter()
+                .filter(|&&g| dataset.contains(&*index.graphs[g]));
             of_dataset.count() > 1
         });
         let shared: HashSet<Arc<str>> = shared.map(|(blank, _)| blank.clone()).collect();
-        let named: Vec<bool> = graphs.iter().map(|g| named.contains(g)).collect();
+        let is_named = |g: Option<&str>| g.is_some_and(|g| named.contains(g));
+        let named: Vec<bool> = graphs.iter().map(is_named).collect();
         self.merge = (named.contains(&true) || !shared.is_empty()).then(|| Merge {
             named,
             shared,
@@ -1101,10 +1147,12 @@ impl Store {
         Some(a.graph.as_deref() == graph.as_deref() && a.quads.iter().any(same))
     }
 
-    /// Whether a blank node of the data (a node, inside a triple term or the name of a graph) or
-    /// of the query has this label.
+    /// Whether a blank node of the data (a node, inside a triple term or the name of a graph), of the
+    /// query or of its parameters has this label.
     pub(crate) fn uses_label(&self, label: &str) -> bool {
-        self.find_term(&format!("_:{label}")).is_some() || self.index().hidden.contains(label)
+        self.reserved.contains(label)
+            || self.find_term(&format!("_:{label}")).is_some()
+            || self.index().hidden.contains(label)
     }
 }
 
@@ -1115,8 +1163,26 @@ pub(crate) struct Scan {
     pattern: [Option<Tid>; 3],
     sel: GraphSel,
     part: Part,
-    /// The other matches of the edge that was read last, the next one at the end.
+    parallel: Parallel,
+}
+
+/// The other matches among the parallel edges between the two nodes that a scan has come to. There can be
+/// many, and one that is no triple, so nobody reads them all to find the first.
+#[derive(Default)]
+struct Parallel {
+    /// Those that are read already, the next one at the end.
     more: Vec<[Tid; 3]>,
+    rest: Option<Box<Rest>>,
+}
+
+/// Parallel edges that are not read yet.
+struct Rest {
+    ends: [Handle; 2],
+    records: Arc<Attrs>,
+    /// The first of them.
+    key: Arc<str>,
+    /// The predicate of the match before it.
+    last: Tid,
 }
 
 /// Where a scan goes on.
@@ -1175,7 +1241,7 @@ enum Candidates {
 
 /// A merge that renames blank nodes: graph by graph, each triple once.
 struct Merged {
-    graphs: Arc<[Arc<str>]>,
+    graphs: Graphs,
     /// The graph that comes next.
     graph: usize,
     /// The triples of the graph before it.
@@ -1188,7 +1254,7 @@ impl Scan {
     #[inline]
     pub(crate) fn next(&mut self, store: &mut Store) -> Result<Option<[Tid; 3]>> {
         store.tick();
-        // The case that long scans are in. (Only the edges of nodes leave something in `more`.)
+        // The case that long scans are in. (Only the edges of nodes leave something in `parallel`.)
         if let Part::Keys(keys) = &mut self.part
             && let Some(quad) = keys.next_pair()
         {
@@ -1199,11 +1265,17 @@ impl Scan {
     }
 
     fn advance(&mut self, store: &mut Store) -> Result<Option<[Tid; 3]>> {
-        if let Some(quad) = self.more.pop() {
+        if let Some(quad) = self.parallel.more.pop() {
             store.matched += 1;
             return Ok(Some(quad));
         }
-        let (p, sel, more) = (self.pattern[1], &self.sel, &mut self.more);
+        let (p, sel, parallel) = (self.pattern[1], &self.sel, &mut self.parallel);
+        if let Some(rest) = parallel.rest.take()
+            && let Some(quad) = parallel.go_on(*rest, sel, store)?
+        {
+            store.matched += 1;
+            return Ok(Some(quad));
+        }
         loop {
             store.tick();
             let found = match &mut self.part {
@@ -1212,12 +1284,12 @@ impl Scan {
                         Some(records) => {
                             let ends = [edges.node, other.node];
                             let records = records.as_ref().and_then(|r| edge_attrs_to(r, ends[1]));
-                            records_of(ends, records, p, sel, more, store)?
+                            parallel.first(ends, records, p, sel, store)?
                         }
                         None => {
                             let ends = [other.node, edges.node];
                             let records = store.src.state.edge_attr_map(ends.into()).cloned();
-                            records_of(ends, records.as_ref(), p, sel, more, store)?
+                            parallel.first(ends, records.as_ref(), p, sel, store)?
                         }
                     },
                     None => {
@@ -1236,7 +1308,7 @@ impl Scan {
                     let ends = [*s, *o];
                     self.part = Part::Edgeless;
                     let records = store.src.state.edge_attr_map(ends.into()).cloned();
-                    records_of(ends, records.as_ref(), p, sel, more, store)?
+                    parallel.first(ends, records.as_ref(), p, sel, store)?
                 }
                 Part::Annotations(index, candidates) => {
                     let found = candidates.next(store, index, self.pattern, sel)?;
@@ -1264,38 +1336,104 @@ impl Scan {
     }
 }
 
-/// The first quad with predicate `p` in the graphs `sel` among the records of the edge between
-/// `ends`; the others go to `more`, the next one at the end. An error if they are no triples.
-fn records_of(
-    ends: [Handle; 2],
-    records: Option<&Arc<Attrs>>,
-    p: Option<Tid>,
-    sel: &GraphSel,
-    more: &mut Vec<[Tid; 3]>,
-    store: &mut Store,
-) -> Result<Option<[Tid; 3]>> {
-    let [s, o] = ends.map(Tid::node);
-    let mut found: Option<[Tid; 3]> = None;
-    let mut last = UNBOUND;
-    for key in records.into_iter().flat_map(|records| records.keys()) {
-        let Some(pred) = store.predicate_in(key, sel, p)? else {
-            continue;
+impl Parallel {
+    /// How many edges are read at once at first, and how many when that was not enough.
+    const FEW: usize = 32;
+    const MORE: usize = 256;
+
+    /// The first triple with predicate `p` in the graphs `sel` among the edges `records` between `ends`.
+    #[inline]
+    fn first(
+        &mut self,
+        ends: [Handle; 2],
+        records: Option<&Arc<Attrs>>,
+        p: Option<Tid>,
+        sel: &GraphSel,
+        store: &mut Store,
+    ) -> Result<Option<[Tid; 3]>> {
+        let Some(records) = records else {
+            return Ok(None);
         };
-        // (A merge has one triple for the keys of all of its graphs.)
-        if last == pred {
-            continue;
-        }
-        last = pred;
-        match found {
-            None => {
+        let Some(p) = p else {
+            return self.read(ends, records, records.keys(), UNBOUND, sel, store);
+        };
+        // There is no second one: a merge has one triple for the keys of all of its graphs.
+        let key = if records.len() <= Parallel::FEW {
+            store.find_key(records.keys(), sel, p)
+        } else {
+            let of_p = with_predicate(records, store.id(p));
+            store.find_key(of_p.map(|(key, _)| key), sel, p)
+        };
+        let Some(key) = key else {
+            return Ok(None);
+        };
+        store.check(ends, key)?;
+        Ok(Some([Tid::node(ends[0]), p, Tid::node(ends[1])]))
+    }
+
+    /// The first triple among the edges that were left.
+    fn go_on(&mut self, rest: Rest, sel: &GraphSel, store: &mut Store) -> Result<Option<[Tid; 3]>> {
+        let Rest {
+            ends,
+            records,
+            key,
+            last,
+        } = rest;
+        let keys =
+            (records.range::<str, _>((Bound::Included(&*key), Bound::Unbounded))).map(|r| r.0);
+        self.read(ends, &records, keys, last, sel, store)
+    }
+
+    /// Reads the edges `keys` of `records` up to the first triple in the graphs `sel` whose predicate is not
+    /// `last`, that of the match before them, and then some more. An edge that is no triple is an error if
+    /// nothing was found before it. Otherwise it is left for the next time.
+    fn read<'r>(
+        &mut self,
+        ends: [Handle; 2],
+        records: &Arc<Attrs>,
+        keys: impl Iterator<Item = &'r Arc<str>>,
+        mut last: Tid,
+        sel: &GraphSel,
+        store: &mut Store,
+    ) -> Result<Option<[Tid; 3]>> {
+        let [s, o] = ends.map(Tid::node);
+        let most = if last == UNBOUND {
+            Parallel::FEW
+        } else {
+            Parallel::MORE
+        };
+        let mut found = None;
+        for (n, key) in keys.enumerate() {
+            store.tick();
+            let info = store.key_info(key);
+            let fits = info.is_in(key, sel);
+            if found.is_some() && (n >= most || fits && info.pred == UNBOUND) {
+                self.rest = Some(Box::new(Rest {
+                    ends,
+                    records: records.clone(),
+                    key: key.clone(),
+                    last,
+                }));
+                break;
+            }
+            if !fits {
+                continue;
+            }
+            let pred = info.predicate(key)?;
+            if pred == last {
+                continue;
+            }
+            last = pred;
+            if found.is_some() {
+                self.more.push([s, pred, o]);
+            } else {
                 store.check(ends, key)?;
                 found = Some([s, pred, o]);
             }
-            Some(_) => more.push([s, pred, o]),
         }
+        self.more.reverse();
+        Ok(found)
     }
-    more.reverse();
-    Ok(found)
 }
 
 impl Keys {
@@ -1303,17 +1441,13 @@ impl Keys {
         let index = store.index();
         let of_graph =
             |g: Option<Arc<str>>| index.keys_by_graph.get(&g).into_iter().flatten().cloned();
-        let keys: Vec<Arc<str>> = match (p.map(|p| store.id_arc(p)), sel) {
-            (Some(pred), GraphSel::Default) => vec![pred],
-            (Some(pred), GraphSel::Named(g)) => vec![format!("{pred} {g}").into()],
-            (Some(pred), GraphSel::Union(gs)) => gs.iter().map(|g| key_in(&pred, g)).collect(),
+        let keys: Vec<Arc<str>> = match (p, sel) {
+            (Some(p), _) => sel.keys(store.id(p)),
             (None, GraphSel::Default) => of_graph(None).collect(),
             (None, GraphSel::Named(g)) => of_graph(Some(g.clone())).collect(),
             (None, GraphSel::Union(gs)) => {
-                let mut keys: Vec<Arc<str>> = gs
-                    .iter()
-                    .flat_map(|g| of_graph((!g.is_empty()).then(|| g.clone())))
-                    .collect();
+                let mut keys: Vec<Arc<str>> =
+                    gs.iter().flat_map(|g| of_graph(g.map(Arc::from))).collect();
                 keys.sort_unstable();
                 keys.dedup();
                 keys
@@ -1375,7 +1509,7 @@ impl Keys {
             };
             self.predicate = match self.only {
                 Some(predicate) => predicate,
-                None => (store.predicate_in(key, sel, None)?).expect("a key of these graphs"),
+                None => store.key_info(key).predicate(key)?,
             };
             let index = &self.index;
             self.triples = self.pairs.len();
@@ -1465,8 +1599,135 @@ impl Merged {
                 None => Ok(Some(None)),
             };
             if let (Some(s), Some(o)) = (source(pattern[0])?, source(pattern[2])?) {
-                self.scan = Some(store.scan([s, pattern[1], o], &GraphSel::Named(g.clone())));
+                self.scan = Some(store.scan([s, pattern[1], o], &GraphSel::one(g)));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A snapshot with parallel edges between two nodes.
+    fn parallel(keys: &BTreeSet<String>) -> Snapshot {
+        let mut g = Graph::new_multi(true);
+        g.add_nodes(["urn:a", "urn:b"]).unwrap();
+        for key in keys {
+            g.add_parallel_edge("urn:a", "urn:b", Some(key), 1, Vec::<(&str, Value)>::new())
+                .unwrap();
+        }
+        g.commit("")
+    }
+
+    /// The quads of a scan and whether it ended with an error, and how many keys it looked at for the
+    /// first quad and for all of them.
+    fn read(
+        s: &Snapshot,
+        [subject, p, o]: [Option<&str>; 3],
+        sel: &GraphSel,
+    ) -> (Vec<String>, bool, [usize; 2]) {
+        let mut store = Store::of_snapshot(s);
+        let pattern = [subject, p, o].map(|t| t.map(|t| store.intern_id(t)));
+        let mut scan = store.scan(pattern, sel);
+        let (mut quads, mut looked) = (Vec::new(), 0);
+        let failed = loop {
+            match scan.next(&mut store) {
+                Ok(Some([_, p, _])) => quads.push(store.id(p).to_string()),
+                Ok(None) => break false,
+                Err(_) => break true,
+            }
+            if quads.len() == 1 {
+                looked = store.keys.len();
+            }
+        };
+        (quads, failed, [looked, store.keys.len()])
+    }
+
+    #[test]
+    fn the_first_of_many_parallel_edges_costs_as_much_as_the_first_of_few() {
+        let keys: BTreeSet<String> = (0..5_000).map(|i| format!("urn:p{i:04}")).collect();
+        let s = parallel(&keys);
+        let (a, b) = (Some("urn:a"), Some("urn:b"));
+        for (s_o, name) in [([a, None], "out"), ([None, b], "in"), ([a, b], "both")] {
+            let [subject, o] = s_o;
+            let (quads, failed, looked) = read(&s, [subject, None, o], &GraphSel::Default);
+            assert!(!failed && quads.iter().eq(&keys), "{name}");
+            assert!(looked[0] < 50 && looked[1] == 5_000, "{name}: {looked:?}");
+            // One predicate is looked up.
+            let one = read(&s, [subject, Some("urn:p4711"), o], &GraphSel::Default);
+            assert_eq!(one.0, ["urn:p4711"], "{name}");
+            assert!(one.2[1] < 20, "{name}: {:?}", one.2);
+        }
+    }
+
+    #[test]
+    fn parallel_edges_are_read_like_a_list() {
+        let mut state = 7u64;
+        let mut below = |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as usize
+        };
+        let graphs = [
+            vec![None],
+            vec![Some("urn:g")],
+            vec![None, Some("urn:g")],
+            vec![Some("urn:g"), Some("urn:h"), Some("_:x")],
+        ];
+        let mut failures = 0;
+        for round in 0..400 {
+            // Predicates in some of the graphs, and now and then a key that is none.
+            let mut keys = BTreeSet::new();
+            for i in 0..1 + below(150) {
+                for graph in ["", " urn:g", " urn:h", " _:x"] {
+                    if below(3) == 0 {
+                        keys.insert(format!("urn:p{i:03}{graph}"));
+                    }
+                }
+            }
+            if below(2) == 0 {
+                let odd = [
+                    "urn:p05 bad",
+                    "urn:p09 ",
+                    "v",
+                    "urn:p00{",
+                    "urn:p05{",
+                    "urn:p02{ urn:g",
+                ];
+                keys.insert(odd[below(6)].to_string());
+            }
+            let s = parallel(&keys);
+            let sel = Graphs::union(graphs[below(4)].clone()).unwrap();
+            let given = (below(3) == 0).then(|| format!("urn:p{:03}", below(150)));
+            // The first edge of a predicate in one of the graphs is its triple.
+            let (mut expected, mut fails): (Vec<&str>, bool) = (Vec::new(), false);
+            for key in &keys {
+                let (p, graph) = split_key(key);
+                if !sel.contains(graph) || given.as_ref().is_some_and(|given| given != p) {
+                    continue;
+                }
+                fails = p == "v" || p.ends_with('{');
+                if fails {
+                    break;
+                }
+                if expected.last() != Some(&p) {
+                    expected.push(p);
+                }
+            }
+            for (subject, o) in [("urn:a", ""), ("", "urn:b"), ("urn:a", "urn:b")] {
+                let [subject, o] = [subject, o].map(|t| (!t.is_empty()).then_some(t));
+                let pattern = [subject, given.as_deref(), o];
+                let (quads, failed, _) = read(&s, pattern, &GraphSel::of(&sel));
+                assert_eq!(
+                    quads, expected,
+                    "round {round}: {pattern:?} {sel:?} {keys:?}"
+                );
+                assert_eq!(failed, fails, "round {round}: {pattern:?} {sel:?} {keys:?}");
+            }
+            failures += usize::from(fails);
+        }
+        assert!(failures > 20, "{failures}");
     }
 }

@@ -29,7 +29,7 @@ use super::eval::{Bound, Eval, Row};
 use super::paths::Walk;
 use super::store::{GraphSel, Index, Scan, Tid, UNBOUND};
 use crate::cancel::{Large, Ticker};
-use crate::rdf::mapping::graph_name;
+use crate::rdf::mapping::{graph_name, is_graph_name};
 
 /// The solutions of an operator, one after the other.
 pub(crate) struct Cursor<'q> {
@@ -373,7 +373,10 @@ impl<'q> Graphs<'q> {
             self.done += 1;
             let next = match &self.only {
                 None => Some(self.done - 1),
-                Some(only) if self.done == 1 => graphs.binary_search(only).ok(),
+                // (No graph has another term as its name, even if a key says so.)
+                Some(only) if self.done == 1 && is_graph_name(only) => {
+                    graphs.binary_search(only).ok()
+                }
                 Some(_) => None,
             };
             let Some(name) = next.and_then(|i| graphs.get(i)) else {
@@ -1166,11 +1169,37 @@ mod tests {
             // Paths stop at the first node that will do.
             ("ASK { :n0 :next+ ?x }", 1, 1),
             ("ASK { :n0 :next+ :n5 }", 1, 5),
-            ("SELECT * { :n7 (:next|^:next)* ?x } LIMIT 4", 4, 4),
+            ("SELECT * { :n7 (:next|^:next)* ?x } LIMIT 4", 4, 3),
             ("SELECT * { :hub !:next ?x } LIMIT 4", 0, 0),
+            // No operator in a path reads on either, neither a step with many ends nor a closure.
+            ("SELECT * { :n0 (:next+)? ?x } LIMIT 1", 1, 0),
+            ("SELECT * { :n0 (:next+)? ?x } LIMIT 3", 3, 2),
+            ("SELECT * { :n0 (:next/:next)+ ?x } LIMIT 3", 3, 6),
+            ("SELECT * { GRAPH :g { :hub :to? ?x } } LIMIT 3", 3, 2),
+            ("SELECT * { GRAPH :g { :hub :to+ ?x } } LIMIT 3", 3, 3),
+            (
+                "SELECT * { GRAPH :g { :hub (:to|:none)+ ?x } } LIMIT 3",
+                3,
+                3,
+            ),
+            (
+                "SELECT * { GRAPH :g { :hub (:to/^:to/:to)+ ?x } } LIMIT 3",
+                3,
+                5,
+            ),
+            (
+                "SELECT * { GRAPH :g { ?x (^:to|:none)+ :hub } } LIMIT 3",
+                3,
+                3,
+            ),
+            ("ASK { GRAPH :g { :hub (!:none)+ ?x } }", 1, 1),
+            // A step to a given node reads the triples between the two.
+            ("ASK { :n0 :next? :n1 }", 1, 1),
+            ("ASK { :n0 (:none|:next)? :n1 }", 1, 1),
+            ("ASK { :n0 (:next/:next)? :n2 }", 1, 2),
             // Between two variables they read which nodes have a first step, here a class or a link.
             ("ASK { ?x a+ ?y }", 1, N + 1),
-            ("ASK { ?x (a?/:next)+ ?y }", 1, 2 * N + 3),
+            ("ASK { ?x (a?/:next)+ ?y }", 1, 2 * N + 1),
             // One quad for every solution of the pattern, and one for each `EXISTS`.
             (
                 "SELECT * { ?a a :C FILTER EXISTS { ?a :next+ ?x } }",

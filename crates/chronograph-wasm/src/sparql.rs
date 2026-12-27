@@ -185,6 +185,31 @@ mod tests {
     }
 
     #[test]
+    fn new_blank_nodes_are_none_of_those_in_parameters() {
+        let mut s = Session::new();
+        let h = load(&mut s);
+        let mut run = |query: &str| {
+            let t = "<<( _:sparql1 <urn:p> <<( <urn:s> <urn:p> _:sparql1 )>> )>>";
+            let request = format!(
+                r#"{{"op":"sparql_query","snapshot":{h},"query":"{query}","params":{{"t":"{t}"}}}}"#
+            );
+            ok(&mut s, &request).to_text()
+        };
+        // Whatever looks into the parameter first.
+        for look in ["", "BIND(SUBJECT(?t) AS ?inside)"] {
+            let triples = run(&format!(
+                "CONSTRUCT {{ [] <urn:says> ?t }} WHERE {{ {look} }}"
+            ));
+            let start = r#"{"triples":[["_:sparql2","urn:says","<<( _:sparql1 "#;
+            assert!(triples.starts_with(start), "{triples}");
+        }
+        for args in ["BNODE(), SUBJECT(?t)", "SUBJECT(?t), BNODE()"] {
+            let same = run(&format!("ASK {{ FILTER(sameTerm({args})) }}"));
+            assert_eq!(same, r#"{"head":{},"boolean":false}"#);
+        }
+    }
+
+    #[test]
     fn queries_return_results_json_triples_or_snapshots() {
         let mut s = Session::new();
         let h = load(&mut s);

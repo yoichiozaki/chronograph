@@ -25,7 +25,7 @@ use super::pipeline::Cursor;
 use super::store::{GraphSel, Store, Tid, UNBOUND};
 use crate::cancel::{self, Large};
 use crate::error::Error;
-use crate::rdf::{self, Iri, Literal, Term, Triple};
+use crate::rdf::{self, Graphs, Iri, Literal, Term, Triple};
 
 /// A solution: one term (or [`UNBOUND`]) per slot.
 #[derive(Clone, Debug, Default)]
@@ -87,12 +87,8 @@ impl Dataset {
         let names = |iris: &[Iri]| -> BTreeSet<Arc<str>> {
             iris.iter().map(|i| i.as_arc().clone()).collect()
         };
-        let mut merged = names(&clause.default);
         Dataset {
-            default: match merged.pop_first() {
-                Some(one) if merged.is_empty() => GraphSel::Named(one),
-                first => GraphSel::Union(first.into_iter().chain(merged).collect()),
-            },
+            default: GraphSel::of(&Graphs::of_names(names(&clause.default))),
             named: Some(names(&clause.named)),
         }
     }

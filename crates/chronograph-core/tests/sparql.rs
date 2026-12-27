@@ -237,6 +237,72 @@ fn generated_blank_nodes_are_new() {
 }
 
 #[test]
+fn new_blank_nodes_are_none_of_those_in_parameters() {
+    // A blank node is in two graphs, so their merge has two, which get new labels.
+    let s = parse(
+        "PREFIX : <urn:> :g { _:b :p :o } :h { _:b :p :q }",
+        Format::TriG,
+    );
+    let shared = select(&s, "SELECT ?s { GRAPH ?g { ?s ?p <urn:o> } }")[0][0].clone();
+    // The labels that the engine gives to new blank nodes, at any depth of a parameter.
+    let labels = [
+        "_:sparql1".into(),
+        "_:sparql2".into(),
+        format!("{shared}-1"),
+        format!("{shared}-2"),
+    ];
+    let depths = [
+        "@",
+        "<<( @ <urn:p> <urn:o> )>>",
+        "<<( <urn:s> <urn:p> @ )>>",
+        "<<( @ <urn:p> <<( <urn:s> <urn:p> @ )>> )>>",
+        "<<( _:other <urn:p> <<( <urn:s> <urn:p> <<( <urn:s> <urn:p> @ )>> )>> )>>",
+    ];
+    for (label, depth) in labels
+        .iter()
+        .flat_map(|label| depths.map(|depth| (label, depth)))
+    {
+        let t = depth.replace('@', label);
+        let options = QueryOptions {
+            bindings: vec![("t".into(), Term::from_node_id(&t).unwrap())],
+            ..QueryOptions::default()
+        };
+        let run = |q: &str| sparql::query(&s, q, &options).unwrap_or_else(|e| panic!("{e}: {q}"));
+        // Whether something has looked into the parameter before does not matter.
+        for look in [
+            "",
+            "BIND(SUBJECT(?t) AS ?inside)",
+            "BIND(OBJECT(OBJECT(?t)) AS ?inside)",
+        ] {
+            let q =
+                format!("CONSTRUCT {{ [] <urn:says> ?t }} WHERE {{ VALUES ?i {{ 1 2 }} {look} }}");
+            let expected = format!("_:new1 <urn:says> {t} .\n_:new2 <urn:says> {t} .\n");
+            let expected = rdf::parse_dataset(&expected, Format::NQuads, None).unwrap();
+            let got = run(&q).to_dataset().unwrap();
+            assert!(
+                got.is_isomorphic(&expected, &Default::default()).unwrap(),
+                "{q}, {t}: {}",
+                got.to_nquads()
+            );
+            for new in ["BNODE()", "BNODE(\"x\")"] {
+                let q = format!("SELECT (BNODE() AS ?a) ({new} AS ?b) {{ {look} }}");
+                for row in rows_of(run(&q)) {
+                    let new: BTreeSet<_> = row.iter().flatten().collect();
+                    assert!(new.len() == 2 && !new.contains(label), "{q}, {t}: {row:?}");
+                }
+            }
+        }
+        let q = "SELECT ?s FROM <urn:g> FROM <urn:h> { ?s <urn:p> ?o }";
+        let merged = rows_of(run(q)).concat();
+        let merged: BTreeSet<_> = merged.iter().flatten().collect();
+        assert!(
+            merged.len() == 2 && !merged.contains(label),
+            "{t}: {merged:?}"
+        );
+    }
+}
+
+#[test]
 fn named_graphs_are_edge_keys() {
     let s = parse(
         "PREFIX : <http://example.org/>
@@ -1919,6 +1985,825 @@ fn a_pattern_is_an_error_if_something_fits_that_is_no_triple() {
     );
 }
 
+/// Keys of parallel edges: some of triples, and some of other edges. Terms have the text of some of the others.
+const KEYS: [&str; 6] = [
+    "urn:p",
+    "urn:q",
+    "urn:p urn:g",
+    "urn:q urn:g",
+    "urn:p urn:h",
+    "urn:p _:x",
+];
+const NO_KEYS: [&str; 10] = [
+    "knows",
+    "\"1\"",
+    "_:x",
+    TERMS[5],
+    "urn:q ",
+    "urn:p bad",
+    "urn:p \"1\"",
+    "\"1\" urn:g",
+    "_:x urn:g",
+    "",
+];
+
+/// The graphs that a pattern reads.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Reads {
+    Default,
+    /// `GRAPH <...>`, or `GRAPH ?g` inside an `EXISTS` that gives `?g` a value.
+    One(&'static str),
+    /// `GRAPH ?g`. The value, if there is one, comes from the other side of a join.
+    Each(Option<&'static str>),
+    /// The merge of the graphs of `FROM` clauses.
+    From(&'static [&'static str]),
+}
+
+/// The triples `[s, p, o, graph]` with the terms `given` among the parallel edges `[s, key, o]`, by
+/// looking at all of them, and whether each edge that a pattern with the terms `asked` fits is a triple.
+fn look_at_all_edges(
+    edges: &BTreeSet<[&'static str; 3]>,
+    given: [Option<&str>; 3],
+    asked: [Option<&str>; 3],
+    reads: Reads,
+) -> (Vec<[String; 4]>, bool) {
+    let is_iri = |id: &str| id.starts_with("urn:") && !id.contains(' ');
+    let is_name = |id: &str| is_iri(id) || id == "_:x";
+    let (mut rows, mut rdf_only) = (Vec::new(), true);
+    for &[s, key, o] in edges {
+        let (p, graph) = key
+            .split_once(' ')
+            .map_or((key, None), |(p, g)| (p, Some(g)));
+        let there = match reads {
+            Reads::Default => graph.is_none(),
+            Reads::One(name) => is_name(name) && graph == Some(name),
+            Reads::Each(_) => {
+                rdf_only &= graph.is_none_or(is_name);
+                graph.is_some_and(is_name)
+            }
+            Reads::From(names) => graph.is_some_and(|g| names.contains(&g)),
+        };
+        // The text of a term that is no predicate says nothing about a key.
+        let fits = |[s2, p2, o2]: [Option<&str>; 3]| {
+            let of_ends = s2.is_none_or(|t| t == s) && o2.is_none_or(|t| t == o);
+            of_ends && p2.is_none_or(|t| is_iri(t) && t == p)
+        };
+        rdf_only &= !(there && fits(asked)) || is_iri(p) && is_name(s);
+        if !there || !fits(given) {
+            continue;
+        }
+        let graph = match reads {
+            Reads::Each(None) => graph.unwrap(),
+            Reads::Each(Some(name)) if graph != Some(name) => continue,
+            Reads::Each(Some(name)) => name,
+            _ => "",
+        };
+        rows.push([s, p, o, graph].map(str::to_string));
+    }
+    rows.sort();
+    if let Reads::From(_) = reads {
+        rows.dedup();
+    }
+    (rows, rdf_only)
+}
+
+#[test]
+fn a_term_finds_the_same_triples_wherever_it_comes_from() {
+    let mut rng = Rng(547);
+    let (mut solutions, mut errors, mut nothing) = (0, 0, 0);
+    for round in 0..3_000 {
+        let names = ["urn:g", "urn:h", "_:x", "\"1\"", TERMS[5]];
+        let reads = match rng.below(8) {
+            0 | 1 => Reads::Default,
+            2 => Reads::One("urn:g"),
+            3 => Reads::Each(None),
+            4 => Reads::Each(Some(names[rng.below(5)])),
+            5 => Reads::From(&["urn:g"]),
+            6 => Reads::From(&["urn:g", "urn:h"]),
+            _ => Reads::From(&["urn:g", "urn:h", "urn:nothing"]),
+        };
+        // (A merge renames blank nodes that its graphs share.)
+        let blank = !matches!(reads, Reads::From(names) if names.len() > 1);
+        let mut edges: BTreeSet<[&'static str; 3]> = BTreeSet::new();
+        for _ in 0..1 + rng.below(12) {
+            let s = match rng.below(30) {
+                0 => "\"1\"",
+                n if n < 10 && blank => "_:x",
+                n => ["urn:a", "urn:b"][n % 2],
+            };
+            let key = match rng.below(12) {
+                0 => NO_KEYS[rng.below(10)],
+                _ => KEYS[rng.below(6)],
+            };
+            let o = TERMS[rng.below(6)];
+            edges.insert([s, key, if o == "_:x" && !blank { "urn:a" } else { o }]);
+        }
+        let mut g = Graph::new_multi(true);
+        for &[s, key, o] in &edges {
+            for n in [s, o] {
+                if !g.has_node(n) {
+                    g.add_node(n).unwrap();
+                }
+            }
+            g.add_parallel_edge(s, o, Some(key), 1, Vec::<(&str, Value)>::new())
+                .unwrap();
+        }
+        let s = g.commit("mixed");
+        let predicates = ["urn:p", "urn:q", "\"1\"", "_:x", TERMS[5], "urn:none"];
+        let mut given = [
+            ["urn:a", "urn:b", "_:x", "\"1\""][rng.below(4)],
+            predicates[rng.below(6)],
+            TERMS[rng.below(6)],
+        ]
+        .map(|t| (rng.below(2) == 0).then_some(t));
+        if !blank {
+            // (Nor does a merge have a blank node that a parameter names.)
+            given = given.map(|t| t.filter(|t| *t != "_:x"));
+        }
+
+        // Each term is in the pattern, in a solution before it, or a parameter.
+        let written = |t: &str| match t.starts_with(['"', '<']) {
+            true => t.to_string(),
+            false => format!("<{t}>"),
+        };
+        let mut before = String::new();
+        let mut bindings = QueryOptions::default().bindings;
+        let mut give = |rng: &mut Rng, var: &str, t: &str, constant: bool| -> String {
+            match rng.below(4) {
+                0 if constant => return written(t),
+                0 | 1 if !t.starts_with("_:") => {
+                    before += &format!("VALUES ?{var} {{ {} }} ", written(t))
+                }
+                2 if !t.starts_with("_:") => before += &format!("BIND({} AS ?{var}) ", written(t)),
+                _ => bindings.push((var.into(), Term::from_node_id(t).unwrap())),
+            }
+            format!("?{var}")
+        };
+        let mut pattern = ["s", "p", "o"].map(|var| format!("?{var}"));
+        let mut asked = given;
+        for (i, var) in ["s", "p", "o"].into_iter().enumerate() {
+            if let Some(t) = given[i] {
+                let iri = !t.starts_with(['_', '"', '<']);
+                let constant = iri || i == 2 && !t.starts_with('_');
+                pattern[i] = give(&mut rng, var, t, constant);
+                // A solution goes on in a basic graph pattern, and is joined to a `GRAPH`.
+                let of_graph = matches!(reads, Reads::One(_) | Reads::Each(_));
+                asked[i] = asked[i].filter(|_| !of_graph || !pattern[i].starts_with('?'));
+            }
+        }
+        let text = pattern.join(" ");
+        let (text, from) = match reads {
+            Reads::Default => (text, String::new()),
+            Reads::One(name) => (format!("GRAPH <{name}> {{ {text} }}"), String::new()),
+            Reads::Each(name) => {
+                if let Some(name) = name {
+                    give(&mut rng, "g", name, false);
+                }
+                (format!("GRAPH ?g {{ {text} }}"), String::new())
+            }
+            Reads::From(names) => {
+                let from = names.iter().map(|g| format!("FROM <{g}> "));
+                (text, from.collect())
+            }
+        };
+        let options = QueryOptions {
+            bindings: bindings.clone(),
+            ..QueryOptions::default()
+        };
+        let query = format!("SELECT * {from}{{ {before}{text} }}");
+        let shown = || format!("round {round}: {query}\n{bindings:?}\n{edges:#?}");
+
+        let (rows, rdf_only) = look_at_all_edges(&edges, given, asked, reads);
+        match sparql::query(&s, &query, &options) {
+            Err(e) => {
+                assert!(matches!(e, Error::InvalidArgument(_)), "{e}: {}", shown());
+                assert!(!rdf_only, "{e}: {}", shown());
+                errors += 1;
+            }
+            Ok(r) => {
+                assert!(rdf_only, "{}", shown());
+                let r = r.solutions().unwrap();
+                let mut got: Vec<[String; 4]> = (0..r.len())
+                    .map(|i| {
+                        ["s", "p", "o", "g"].map(|var| {
+                            let at = ["s", "p", "o"].iter().position(|v| *v == var);
+                            match r.get(i, var) {
+                                Some(t) => t.to_node_id(),
+                                None => at.map_or("", |at| given[at].unwrap()).to_string(),
+                            }
+                        })
+                    })
+                    .collect();
+                got.sort();
+                assert_eq!(got, rows, "{}", shown());
+                solutions += rows.len();
+                nothing += usize::from(rows.is_empty() && given[1].is_some());
+            }
+        }
+
+        // Nor does an update write anything because of an edge that is no triple.
+        if from.is_empty() && bindings.is_empty() {
+            let mut w = s.branch();
+            let insert = format!("INSERT {{ <urn:new> <urn:p> 1 }} WHERE {{ {before}{text} }}");
+            match sparql::update(&mut w, &insert, &UpdateOptions::default()) {
+                Err(e) => assert!(!rdf_only, "{insert}: {e}: {}", shown()),
+                Ok(stats) => {
+                    let written = usize::from(!rows.is_empty());
+                    assert_eq!(stats.inserted, written, "{insert}: {}", shown());
+                }
+            }
+        }
+
+        // `EXISTS` gives its terms to the pattern, the name of a graph included.
+        let reads = match reads {
+            Reads::Each(Some(name)) => Reads::One(name),
+            other => other,
+        };
+        let (rows, rdf_only) = look_at_all_edges(&edges, given, given, reads);
+        let ask = format!("ASK {from}{{ {before}FILTER EXISTS {{ {text} }} }}");
+        match sparql::query(&s, &ask, &options) {
+            Err(e) => assert!(!rdf_only, "{ask}: {e}: {}", shown()),
+            Ok(r) => {
+                assert_eq!(r.boolean(), Some(!rows.is_empty()), "{ask}: {}", shown());
+                assert!(rdf_only || !rows.is_empty(), "{ask}: {}", shown());
+            }
+        }
+    }
+    assert!(
+        solutions > 1_000 && errors > 250 && nothing > 700,
+        "{solutions} {errors} {nothing}"
+    );
+}
+
+/// A snapshot of parallel edges `[s, key, o]`, whatever they are.
+fn snapshot_of<'e>(edges: impl IntoIterator<Item = &'e [&'e str; 3]>) -> Snapshot {
+    let mut g = Graph::new_multi(true);
+    for [s, key, o] in edges {
+        for n in [s, o] {
+            if !g.has_node(n) {
+                g.add_node(n).unwrap();
+            }
+        }
+        g.add_parallel_edge(s, o, Some(key), 1, Vec::<(&str, Value)>::new())
+            .unwrap();
+    }
+    g.commit("edges")
+}
+
+/// The values of the variables in every solution, in order.
+fn rows_of(r: QueryResult) -> Vec<Vec<Option<String>>> {
+    let r = r.solutions().unwrap();
+    let row = |row: &[Option<Term>]| {
+        row.iter()
+            .map(|t| t.as_ref().map(Term::to_node_id))
+            .collect()
+    };
+    r.rows().iter().map(|r| row(r)).collect()
+}
+
+/// Every form of a pattern and of a path, with each choice of given ends, in every kind of graph: one
+/// answer comes from the first edge, and edges that are no triples come after it.
+#[test]
+fn what_comes_after_the_answer_can_be_anything() {
+    // From `:a`, to `:c` and by every predicate, a triple comes first and an edge that is none later.
+    let triples = [
+        ["urn:a", "urn:p", "urn:b"],
+        ["urn:a", "urn:p", "urn:c"],
+        ["urn:b", "urn:p", "urn:c"],
+        ["urn:a", "urn:q", "urn:c"],
+        ["urn:c", "urn:q", "urn:d"],
+    ];
+    let others = [
+        ["urn:a", "zzz", "urn:c"],
+        ["urn:a", "urn:p", "zzz"],
+        ["urn:b", "urn:p", "zzz"],
+        ["urn:c", "urn:q", "zzz"],
+        ["zzz", "urn:p", "urn:c"],
+        ["zzz", "urn:p", "urn:b"],
+        ["zzz", "urn:q", "urn:c"],
+    ];
+    // What is between the ends, whether it is asked for every edge between two given nodes (a path is done
+    // when it has come to the second one), and whether a path between two variables reads all of its first
+    // steps before it starts.
+    let forms = [
+        ("<urn:p>", false, false),
+        ("?p", true, false),
+        ("!<urn:x>", true, false),
+        ("!(<urn:x>|^<urn:y>)", true, false),
+        ("<urn:p>?", false, true),
+        ("<urn:p>*", false, true),
+        ("<urn:p>+", false, true),
+        ("(<urn:p>+)?", false, true),
+        ("(<urn:p>+)+", false, true),
+        ("(<urn:p>?)+", false, true),
+        ("(<urn:x>|<urn:p>)+", false, true),
+        ("(<urn:p>|^<urn:q>)?", false, true),
+        ("(<urn:p>/<urn:q>?)+", false, true),
+        ("(<urn:x>?/<urn:p>)?", false, true),
+        ("(<urn:p>/<urn:p>)?", false, true),
+        ("(<urn:p>/<urn:p>)+", false, true),
+        ("(<urn:p>?/<urn:q>?)*", false, true),
+        ("(!<urn:x>)?", false, true),
+        ("(!<urn:x>)+", false, true),
+        ("(^(^<urn:p>/^<urn:p>))+", false, true),
+    ];
+    // Where the edges are, and where a pattern looks for them. The blank node is in two graphs, so their
+    // merge renames it.
+    let places = [
+        ("", "", "@", None),
+        (" urn:g", "", "GRAPH <urn:g> { @ }", None),
+        (" urn:g", "", "GRAPH ?g { @ }", None),
+        (" urn:g", "FROM <urn:g>", "@", None),
+        (" urn:g", "FROM <urn:g> FROM <urn:h>", "@", None),
+        (" urn:g", "FROM <urn:g> FROM <urn:h>", "@", Some("_:x")),
+    ];
+    let (mut stopped, mut failed) = (0, 0);
+    for (graph, from, place, shared) in places {
+        let keys = ["urn:p", "urn:q", "zzz"].map(|p| format!("{p}{graph}"));
+        let in_graph = |edges: &[[&'static str; 3]]| -> Vec<[String; 3]> {
+            let key = |p: &str| keys.iter().find(|k| k.starts_with(p)).unwrap().clone();
+            let edges = edges.iter();
+            edges
+                .map(|[s, p, o]| [s.to_string(), key(p), o.to_string()])
+                .collect()
+        };
+        let blank = shared.into_iter().flat_map(|x| {
+            ["urn:r urn:g", "urn:r urn:h"].map(|key| [x, key, x].map(str::to_string))
+        });
+        let clean: Vec<[String; 3]> = in_graph(&triples).into_iter().chain(blank).collect();
+        let mixed: Vec<[String; 3]> = clean.iter().cloned().chain(in_graph(&others)).collect();
+        let [clean, mixed] = [clean, mixed].map(|edges| {
+            let edges: Vec<[&str; 3]> = edges.iter().map(|e| e.each_ref().map(|t| &**t)).collect();
+            snapshot_of(&edges)
+        });
+        for (form, between, starts_read) in forms {
+            for (s, o) in [
+                ("<urn:a>", "?o"),
+                ("?s", "<urn:c>"),
+                ("<urn:a>", "<urn:c>"),
+                ("?s", "?o"),
+            ] {
+                let pattern = place.replace('@', &format!("{s} {form} {o}"));
+                let what = format!("{from} {pattern}, {shared:?}");
+                let run = |s: &Snapshot, q: &str| sparql::query(s, q, &QueryOptions::default());
+                let all = format!("SELECT * {from} {{ {pattern} }}");
+                let expected = rows_of(run(&clean, &all).unwrap());
+                let Some(first) = expected.first() else {
+                    assert!(!s.starts_with('?') && !o.starts_with('?'), "{what}");
+                    continue;
+                };
+                // All answers need all edges that fit.
+                let given = !s.starts_with('?') && !o.starts_with('?');
+                match run(&mixed, &all) {
+                    Ok(r) => {
+                        assert!(given && !between, "{what}");
+                        assert_eq!(rows_of(r), expected, "{what}");
+                    }
+                    Err(e) => {
+                        assert!(matches!(e, Error::InvalidArgument(_)), "{what}: {e}");
+                        assert!(!given || between || form.contains('+'), "{what}: {e}");
+                        failed += 1;
+                    }
+                }
+                let one = run(&mixed, &format!("{all} LIMIT 1"));
+                let asks = [
+                    format!("ASK {from} {{ {pattern} }}"),
+                    format!("ASK {from} {{ FILTER EXISTS {{ {pattern} }} }}"),
+                    format!("ASK {from} {{ FILTER NOT EXISTS {{ {pattern} }} }}"),
+                ];
+                let asks = asks.map(|ask| run(&mixed, &ask).map(|r| r.boolean().unwrap()));
+                if starts_read && s == "?s" && o == "?o" {
+                    // (This is documented.)
+                    assert!(one.is_err() && asks.iter().all(Result::is_err), "{what}");
+                    continue;
+                }
+                match one {
+                    Ok(r) => assert_eq!(rows_of(r), std::slice::from_ref(first), "{what}"),
+                    Err(e) => panic!("{what}: {e}"),
+                }
+                assert_eq!(
+                    asks.map(|r| r.ok()),
+                    [true, true, false].map(Some),
+                    "{what}"
+                );
+                stopped += 1;
+            }
+        }
+    }
+    assert!(stopped > 350 && failed > 300, "{stopped} {failed}");
+}
+
+/// A path of a query.
+#[derive(Clone, Debug)]
+enum Steps {
+    Link(&'static str),
+    /// `!(a|^b)`, with the forward and the inverse predicates.
+    Not(Vec<&'static str>, Vec<&'static str>),
+    Inverse(Box<Steps>),
+    Sequence(Vec<Steps>),
+    Alternative(Vec<Steps>),
+    ZeroOrOne(Box<Steps>),
+    ZeroOrMore(Box<Steps>),
+    OneOrMore(Box<Steps>),
+}
+
+impl Steps {
+    /// One of the operators that an algebra keeps as a path, whatever is in it.
+    fn random(rng: &mut Rng) -> Steps {
+        let inner = |rng: &mut Rng| Box::new(Steps::inner(rng, 2));
+        match rng.below(7) {
+            0 | 1 => Steps::ZeroOrOne(inner(rng)),
+            2 | 3 => Steps::ZeroOrMore(inner(rng)),
+            4 | 5 => Steps::OneOrMore(inner(rng)),
+            _ => Steps::not(rng),
+        }
+    }
+
+    fn not(rng: &mut Rng) -> Steps {
+        let some = |rng: &mut Rng| -> Vec<&'static str> {
+            ["urn:p", "urn:q", "urn:x"]
+                .into_iter()
+                .filter(|_| rng.below(3) == 0)
+                .collect()
+        };
+        Steps::Not(some(rng), some(rng))
+    }
+
+    fn inner(rng: &mut Rng, depth: usize) -> Steps {
+        let several = |rng: &mut Rng| -> Vec<Steps> {
+            (0..2 + rng.below(2))
+                .map(|_| Steps::inner(rng, depth - 1))
+                .collect()
+        };
+        match if depth == 0 {
+            rng.below(3)
+        } else {
+            rng.below(12)
+        } {
+            0 | 1 => Steps::Link("urn:p"),
+            2 => Steps::Link("urn:q"),
+            3 => Steps::Inverse(Box::new(Steps::inner(rng, depth - 1))),
+            4..=6 => Steps::Sequence(several(rng)),
+            7 | 8 => Steps::Alternative(several(rng)),
+            9 | 10 => Steps::random(rng),
+            _ => Steps::not(rng),
+        }
+    }
+
+    fn text(&self) -> String {
+        let all = |items: &[Steps], by: &str| -> String {
+            items.iter().map(Steps::text).collect::<Vec<_>>().join(by)
+        };
+        match self {
+            Steps::Link(p) => format!("<{p}>"),
+            Steps::Not(forward, inverse) => {
+                let forward = forward.iter().map(|p| format!("<{p}>"));
+                let inverse = inverse.iter().map(|p| format!("^<{p}>"));
+                let of = forward.chain(inverse).collect::<Vec<_>>();
+                format!("!({})", of.join("|"))
+            }
+            Steps::Inverse(p) => format!("^({})", p.text()),
+            Steps::Sequence(items) => format!("({})", all(items, "/")),
+            Steps::Alternative(items) => format!("({})", all(items, "|")),
+            Steps::ZeroOrOne(p) => format!("({})?", p.text()),
+            Steps::ZeroOrMore(p) => format!("({})*", p.text()),
+            Steps::OneOrMore(p) => format!("({})+", p.text()),
+        }
+    }
+
+    fn may_be_empty(&self) -> bool {
+        match self {
+            Steps::Link(_) | Steps::Not(..) => false,
+            Steps::Inverse(p) | Steps::OneOrMore(p) => p.may_be_empty(),
+            Steps::ZeroOrOne(_) | Steps::ZeroOrMore(_) => true,
+            Steps::Sequence(items) => items.iter().all(Steps::may_be_empty),
+            Steps::Alternative(items) => items.iter().any(Steps::may_be_empty),
+        }
+    }
+}
+
+/// Why somebody stops reading.
+#[derive(Debug, PartialEq)]
+enum Stop {
+    /// There are as many answers as were asked for.
+    Enough,
+    /// The next edge that fits is no triple.
+    NoTriple,
+}
+
+type Read = Result<(), Stop>;
+
+/// The parallel edges `[s, key, o]` of the default graph. It gives what fits to a function, each edge
+/// and each node as soon as it is there, and the function says when it is enough: so it is known which
+/// edges nobody can do without.
+struct Reader(Vec<[&'static str; 3]>);
+
+type Give<'f> = &'f mut dyn FnMut(&'static str) -> Read;
+
+impl Reader {
+    /// The triples with the terms that are given. The edges of a node come in the order of the nodes at the
+    /// other end, then of the keys; if no end is given, the order of the keys comes first.
+    fn scan(&self, given: [Option<&str>; 3], f: &mut dyn FnMut([&'static str; 3]) -> Read) -> Read {
+        let fits = |e: &&[&'static str; 3]| {
+            given
+                .iter()
+                .zip(*e)
+                .all(|(given, term)| given.is_none_or(|given| given == *term))
+        };
+        let mut edges: Vec<_> = self.0.iter().filter(fits).copied().collect();
+        edges.sort_by_key(|&[s, key, o]| match given {
+            [None, _, None] => [key, s, o],
+            _ => [s, o, key],
+        });
+        let is_iri = |t: &str| t.starts_with("urn:");
+        edges.into_iter().try_for_each(|e| match e {
+            [s, p, o] if is_iri(s) && is_iri(p) && (is_iri(o) || o.starts_with('"')) => f(e),
+            _ => Err(Stop::NoTriple),
+        })
+    }
+
+    /// Whether a node is in the graph: its first edge tells.
+    fn has(&self, node: &str) -> Result<bool, Stop> {
+        for given in [[Some(node), None, None], [None, None, Some(node)]] {
+            match self.scan(given, &mut |_| Err(Stop::Enough)) {
+                Err(Stop::Enough) => return Ok(true),
+                other => other?,
+            }
+        }
+        Ok(false)
+    }
+
+    /// The nodes at the other end of a path from `node`, or those from which it leads there if it is not
+    /// `forward`; some can come again. If only `target` matters, others can be missing.
+    fn ends(
+        &self,
+        node: &'static str,
+        path: &Steps,
+        forward: bool,
+        target: Option<&'static str>,
+        f: Give<'_>,
+    ) -> Read {
+        let not = |except: &[&str], forward: bool, f: Give<'_>| {
+            let (s, o) = if forward {
+                (Some(node), target)
+            } else {
+                (target, Some(node))
+            };
+            self.scan([s, None, o], &mut |[s, p, o]| match except.contains(&p) {
+                true => Ok(()),
+                false => f(if forward { o } else { s }),
+            })
+        };
+        match path {
+            Steps::Link(p) => {
+                let (s, o) = if forward {
+                    (Some(node), target)
+                } else {
+                    (target, Some(node))
+                };
+                self.scan([s, Some(p), o], &mut |[s, _, o]| {
+                    f(if forward { o } else { s })
+                })
+            }
+            Steps::Not(ahead, back) => {
+                if !ahead.is_empty() || back.is_empty() {
+                    not(ahead, forward, f)?;
+                }
+                if !back.is_empty() {
+                    not(back, !forward, f)?;
+                }
+                Ok(())
+            }
+            Steps::Inverse(p) => self.ends(node, p, !forward, target, f),
+            Steps::Alternative(items) => items
+                .iter()
+                .try_for_each(|p| self.ends(node, p, forward, target, f)),
+            Steps::ZeroOrOne(p) => {
+                f(node)?;
+                self.ends(node, p, forward, target, f)
+            }
+            Steps::ZeroOrMore(p) | Steps::OneOrMore(p) => {
+                let mut reached = BTreeSet::new();
+                if let Steps::ZeroOrMore(_) = path {
+                    reached.insert(node);
+                    f(node)?;
+                }
+                let mut queue = std::collections::VecDeque::from([node]);
+                while let Some(from) = queue.pop_front() {
+                    self.ends(from, p, forward, None, &mut |end| {
+                        if !reached.insert(end) {
+                            return Ok(());
+                        }
+                        if end != node {
+                            queue.push_back(end);
+                        }
+                        f(end)
+                    })?;
+                }
+                Ok(())
+            }
+            Steps::Sequence(items) => {
+                let mut items: Vec<&Steps> = items.iter().collect();
+                if !forward {
+                    items.reverse();
+                }
+                let mut followed = vec![BTreeSet::new(); items.len()];
+                self.follow(node, &items, forward, target, &mut followed, &mut |end| {
+                    // A term gets nowhere if the graph does not have it.
+                    if end == node && path.may_be_empty() && !self.has(node)? {
+                        return Ok(());
+                    }
+                    f(end)
+                })
+            }
+        }
+    }
+
+    /// The items of a sequence, each from every node that those before lead to.
+    fn follow(
+        &self,
+        node: &'static str,
+        items: &[&Steps],
+        forward: bool,
+        target: Option<&'static str>,
+        followed: &mut [BTreeSet<&'static str>],
+        f: Give<'_>,
+    ) -> Read {
+        let [item, rest @ ..] = items else {
+            return f(node);
+        };
+        let (here, later) = followed.split_first_mut().unwrap();
+        let target_here = target.filter(|_| rest.is_empty());
+        self.ends(node, item, forward, target_here, &mut |end| {
+            if !rest.is_empty() && !here.insert(end) {
+                return Ok(());
+            }
+            self.follow(end, rest, forward, target, later, f)
+        })
+    }
+}
+
+#[test]
+fn a_limit_reads_the_edges_that_its_answers_need() {
+    let mut rng = Rng(544);
+    let nodes = ["urn:a", "urn:b", "urn:c", "urn:d", "\"1\""];
+    let (mut stopped, mut failed, mut whole) = (0, 0, 0);
+    for round in 0..3_000 {
+        let mut edges: BTreeSet<[&'static str; 3]> = BTreeSet::new();
+        for _ in 0..2 + rng.below(9) {
+            let odd = |rng: &mut Rng, odd: &'static str| (rng.below(12) == 0).then_some(odd);
+            edges.insert([
+                odd(&mut rng, "zzz").unwrap_or_else(|| nodes[rng.below(4)]),
+                odd(&mut rng, "aaa")
+                    .or_else(|| odd(&mut rng, "zzz"))
+                    .unwrap_or_else(|| rng.pick(&["urn:p", "urn:p", "urn:q"])),
+                odd(&mut rng, "aaa").unwrap_or_else(|| nodes[rng.below(5)]),
+            ]);
+        }
+        let s = snapshot_of(&edges);
+        let reader = Reader(edges.iter().copied().collect());
+
+        // A triple pattern, or a path from a node, to one, or between two.
+        let ends = [(); 2].map(|()| nodes[rng.below(4)]);
+        let given = match rng.below(5) {
+            0 | 1 => [Some(ends[0]), None],
+            2 | 3 => [None, Some(ends[1])],
+            _ => ends.map(Some),
+        };
+        let path = Steps::random(&mut rng);
+        let predicate = [None, Some("urn:p"), Some("urn:q")][rng.below(3)];
+        let is_path = rng.below(4) > 0;
+        // (Two variables match a node to itself only if the graph has it, and terms always do.)
+        let variable = is_path && rng.below(4) == 0;
+        let term = |t: Option<&str>, var: &str| match t {
+            Some(t) if !variable => format!("<{t}>"),
+            _ => format!("?{var}"),
+        };
+        let between = match (is_path, predicate) {
+            (true, _) => path.text(),
+            (false, Some(p)) => format!("<{p}>"),
+            (false, None) => "?p".to_string(),
+        };
+        let mut pattern = format!("{} {between} {}", term(given[0], "s"), term(given[1], "o"));
+        if variable {
+            for (var, t) in ["s", "o"].iter().zip(given) {
+                if let Some(t) = t {
+                    pattern = format!("VALUES ?{var} {{ <{t}> }} {pattern}");
+                }
+            }
+        }
+
+        // The first `most` answers, as the reader finds them.
+        let first = |most: usize| -> Option<Vec<[&'static str; 3]>> {
+            let mut out = Vec::new();
+            let mut answer = |row: [&'static str; 3]| {
+                out.push(row);
+                if out.len() == most {
+                    Err(Stop::Enough)
+                } else {
+                    Ok(())
+                }
+            };
+            let read = if !is_path {
+                reader.scan([given[0], predicate, given[1]], &mut answer)
+            } else {
+                let (from, forward) = match given {
+                    [Some(s), _] => (s, true),
+                    [None, o] => (o.unwrap(), false),
+                };
+                let target = given[1].filter(|_| forward);
+                // A negated set looks for the two directions one after the other.
+                let parts = match &path {
+                    Steps::Not(ahead, back) if !ahead.is_empty() && !back.is_empty() => vec![
+                        Steps::Not(ahead.clone(), Vec::new()),
+                        Steps::Not(Vec::new(), back.clone()),
+                    ],
+                    path => vec![path.clone()],
+                };
+                parts.iter().try_for_each(|path| {
+                    let mut seen = BTreeSet::new();
+                    let done = &mut false;
+                    let read = reader.ends(from, path, forward, target, &mut |end| {
+                        if target.is_some_and(|t| t != end) || !seen.insert(end) {
+                            return Ok(());
+                        }
+                        let itself = variable && end == from && path.may_be_empty();
+                        if !itself || reader.has(from)? {
+                            answer(if forward {
+                                [from, "", end]
+                            } else {
+                                [end, "", from]
+                            })?;
+                        }
+                        // There is one path of a kind between two nodes.
+                        *done = target.is_some() && !matches!(path, Steps::Not(..));
+                        if *done { Err(Stop::Enough) } else { Ok(()) }
+                    });
+                    if *done { Ok(()) } else { read }
+                })
+            };
+            (read != Err(Stop::NoTriple)).then_some(out)
+        };
+        let run = |tail: &str| -> Option<Vec<[String; 3]>> {
+            let q = format!("SELECT * {{ {pattern} }}{tail}");
+            let r = match sparql::query(&s, &q, &QueryOptions::default()) {
+                Err(Error::InvalidArgument(_)) => return None,
+                r => r.unwrap_or_else(|e| panic!("{e}: {q}")),
+            };
+            let r = r.solutions().unwrap();
+            let p = predicate.filter(|_| !is_path);
+            let row = |i| {
+                [("s", given[0]), ("p", p), ("o", given[1])].map(|(var, given)| {
+                    match r.get(i, var) {
+                        Some(t) => t.to_node_id(),
+                        None => given.unwrap_or("").to_string(),
+                    }
+                })
+            };
+            Some((0..r.len()).map(row).collect())
+        };
+        let shown = |k: usize| format!("round {round}, {k}: {pattern}\n{edges:#?}");
+        let mut k = 1;
+        loop {
+            let expected = first(k);
+            let expected: Option<Vec<_>> =
+                expected.map(|rows| rows.iter().map(|row| row.map(str::to_string)).collect());
+            assert_eq!(run(&format!(" LIMIT {k}")), expected, "{}", shown(k));
+            // An `ASK` and an `EXISTS` need one answer.
+            if k == 1 {
+                for ask in [
+                    format!("ASK {{ {pattern} }}"),
+                    format!("ASK {{ VALUES ?z {{ 1 }} FILTER EXISTS {{ {pattern} }} }}"),
+                ] {
+                    let r = sparql::query(&s, &ask, &QueryOptions::default());
+                    let r = r.ok().map(|r| r.boolean().unwrap());
+                    let expected = expected.as_ref().map(|rows| !rows.is_empty());
+                    assert_eq!(r, expected, "{ask}: {}", shown(k));
+                }
+            }
+            match expected {
+                None => {
+                    failed += 1;
+                    assert!(run("").is_none(), "{}", shown(k));
+                    break;
+                }
+                Some(rows) if rows.len() < k => {
+                    whole += 1;
+                    assert_eq!(run(""), Some(rows), "{}", shown(k));
+                    break;
+                }
+                // (An answer although not all of them can be read.)
+                Some(_) => stopped += usize::from(run("").is_none()),
+            }
+            k += 1;
+        }
+    }
+    assert!(
+        stopped > 300 && failed > 300 && whole > 1_000,
+        "{stopped} {failed} {whole}"
+    );
+}
+
 #[test]
 fn whatever_reads_an_edge_that_is_no_triple_fails() {
     // An edge, and which of the operations below read it.
@@ -2499,6 +3384,87 @@ fn exists_gives_its_solution_to_subqueries() {
         let expected: Vec<_> = rows.iter().filter(|r| keep(r)).cloned().collect();
         assert_eq!(select(&s, &q), expected, "{pattern}");
     }
+}
+
+/// `EXISTS` puts the values of a solution in place of its variables, also in triple terms. A path of
+/// length zero tells: it leads from every term to itself, but from a variable only in the graph.
+#[test]
+fn exists_puts_its_values_into_triple_terms() {
+    let patterns = [
+        "<<( :a :p ?v )>> :next? ?x",
+        "<<( :a :p ?v )>> :next* ?x",
+        "?x :next? <<( :a :p ?v )>>",
+        "?x :next* <<( :a :p ?v )>>",
+        "<<( :a :p ?v )>> ^:next? ?x",
+        "<<( :a :p ?v )>> :next?/:next* ?x",
+        "?x :next?/:next? <<( :a :p ?v )>>",
+        "<<( :a :p ?v )>> (:next?|:p) ?x",
+        "<<( :a :p ?v )>> (:p|:next*) ?x",
+        "<<( :a :p ?v )>> :next+ ?x",
+        // Another variable of the term has no value from outside, and one that has comes twice.
+        "<<( :a ?w ?v )>> :next? ?x",
+        "<<( ?v :p ?v )>> :next? ?x",
+        "<<( :a :p <<( :a :p ?v )>> )>> :next? ?x",
+        "?x :next* <<( :a :p <<( ?v :p <<( :a :p ?v )>> )>> )>>",
+        // Between two of them, and beside other patterns that the term is in.
+        "<<( :a :p ?v )>> :next? <<( :a :p :b )>>",
+        "<<( :a :p ?v )>> :next? <<( :a :p ?v )>>",
+        "?r :says <<( :a :p ?v )>> . <<( :a :p ?v )>> :next? ?x",
+        "?r :says <<( :a :p ?v )>> OPTIONAL { <<( :a :p ?v )>> :next? ?x } FILTER(BOUND(?x))",
+        // In groups, subqueries and other `EXISTS`.
+        "{ <<( :a :p ?v )>> :next? ?x } UNION { ?x :none :none }",
+        "GRAPH :g { <<( :a :p ?v )>> :next? ?x }",
+        "{ SELECT ?x { <<( :a :p ?v )>> :next? ?x } }",
+        "{ SELECT ?x { { SELECT * { ?x :next? <<( :a :p ?v )>> } } } LIMIT 1 }",
+        "FILTER EXISTS { <<( :a :p ?v )>> :next? ?x }",
+        "FILTER NOT EXISTS { ?x :next* <<( :a :p ?v )>> }",
+        "?q :p ?z FILTER EXISTS { <<( ?q :p ?v )>> :next? ?x }",
+        "?x :p ?z MINUS { <<( :a :p ?v )>> :next? ?y }",
+        // A value from inside is one of a variable: the last pattern is joined to it.
+        "VALUES ?z { :b } <<( :a :p ?z )>> :next? ?x . :a :p ?v",
+        "?y :p ?v BIND(?v AS ?z) <<( :a :p ?z )>> :next? ?x",
+    ];
+    // The term is nowhere, or in the graph as an object or a part of one.
+    let data = [
+        ":a :p :b . :g { :a :p :b }",
+        ":a :p :b ; :says <<( :a :p :b )>> . :g { :a :says <<( :a :p :b )>> }",
+        ":a :p :b , :c . :c :says <<( :a :p <<( :a :p :b )>> )>> ; :next <<( :a :p :c )>> .",
+        ":b :next :c .",
+    ];
+    let values = [":b", ":c", "1", "<<( :a :p :b )>>"];
+    let (mut yes, mut no, mut joined) = (0, 0, 0);
+    for doc in data {
+        let s = parse(&format!("PREFIX : <{EX}> {doc}"), Format::TriG);
+        let ask = |text: &str| {
+            let q = format!("PREFIX : <{EX}> ASK {{ {text} }}");
+            let r = sparql::query(&s, &q, &QueryOptions::default());
+            r.unwrap_or_else(|e| panic!("{e}: {q}")).boolean().unwrap()
+        };
+        for pattern in patterns {
+            for value in values {
+                let written = pattern.replace("?v", value);
+                let expected = ask(&written);
+                for (not, expected) in [("", expected), ("NOT ", !expected)] {
+                    let exists = format!("FILTER {not}EXISTS {{ {pattern} }}");
+                    for outside in ["VALUES ?v { @ }", "BIND(@ AS ?v)"] {
+                        let q = format!("{} {exists}", outside.replace('@', value));
+                        assert_eq!(ask(&q), expected, "{q}: {doc}");
+                    }
+                }
+                if expected {
+                    yes += 1
+                } else {
+                    no += 1
+                }
+                // A join is no substitution: the term must be in the graph.
+                if !pattern.contains(['{', '+']) {
+                    let q = format!("VALUES ?v {{ {value} }} {pattern}");
+                    joined += usize::from(expected && !ask(&q));
+                }
+            }
+        }
+    }
+    assert!(yes > 150 && no > 100 && joined > 30, "{yes} {no} {joined}");
 }
 
 #[test]

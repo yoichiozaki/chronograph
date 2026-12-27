@@ -1920,7 +1920,7 @@ order.
       over (it is wrong for the statements that matter, and the length of a run is already exact); a
       dataflow of operators that each keep all of their rows, as DBSP does (joins of single
       relationships keep far more than a query returns, and lose the order and the errors of `query`).
-95. **SPARQL reaches inside triple terms, and stops when it has its answer (0.5, #450, #269).** The
+95. **SPARQL reaches inside triple terms, and stops when it has its answer (0.5, #450, #269, #544, #554).** The
     RDF 1.2 terms were there, in the data and in results. What was missing is the part of SPARQL 1.2 that
     asks for them. And the engine computed all solutions of a pattern for `LIMIT 10`, `ASK` and `EXISTS`.
     - **A hidden variable for every triple term.** `?r rdf:reifies <<( ?s ?p ?o )>>` is the triple pattern
@@ -1964,6 +1964,16 @@ order.
       still have to give, because one solution there makes one here at most, and a step of a group asks for
       one. The number of quads that a query reads is therefore the same as with one call per solution, and
       tests pin it for 28 queries.
+    - **Paths and parallel edges as well (#544, #554).** The operators of a path gave their ends as whole
+      lists, so `LIMIT 1` of `:a (:p+)? ?x` followed the closure, and the first of the parallel edges between
+      two nodes came after a look at all of them. A later edge that is no triple made such a query fail.
+      Every operator of a path is a cursor now, and making one reads nothing. A sequence follows a node as
+      soon as its step before has come to it, and each node once, which gives the order of the lists. If both
+      ends are given, the last step looks for the triples between its two nodes only. Parallel edges are read
+      up to 32 at a time, then up to 256. An edge that is no triple ends such a group, and is an error when
+      somebody asks for the next one. The test is a model that hands over edge by edge until it is told to
+      stop, so it knows which edges an answer needs. Rejected: one parallel edge at a time, because finding
+      the place again costs more than reading some edges ahead.
     - **Joins decide from the first left solution.** Whether a pattern is matched for each left solution
       or once depends on whether the first one binds a variable of it, as before. The right side of other
       joins is read as the first left solution goes through it, then kept with an index over the variables
@@ -2804,7 +2814,8 @@ order.
        nobody can delete them meanwhile (many readers would hold up a writer); taking the lock of
        the ref; and writing the name into the file (a format that earlier versions cannot read).
 103. **SPARQL: data that is not RDF, results and limits (0.5, #468, #476, #478, #479, #481, #482,
-    #484, #485, #533, #536).** A second review found places where the engine did not keep its own rules.
+    #484, #485, #533, #536, #547, #549, #552, #553).** Two reviews found places where the engine did not
+    keep its own rules.
     - **Whoever reads triples minds what fits, and nothing else (#476, #478).** A workspace can hold edges
       that are no triples. `SELECT ?s` failed at one, while `ASK`, `COUNT(*)` and `SELECT ?o` took it for a
       triple. Attributes that are no annotation made patterns fail that had nothing to do with them, also
@@ -2818,9 +2829,23 @@ order.
       answers incomplete, and nobody would know), and checking the whole snapshot first (nobody could ask
       a workspace that holds other data beside its triples, and a `LIMIT 1` would cost a pass over all
       edges of every version).
+    - **One function says which key a triple has (#547, #549).** `VALUES ?p { "cost" } ?s ?p ?o` found an edge
+      whose key is the text `"cost"`: the index was asked for the node ID of the literal. The same pattern
+      from a given subject found nothing. A union of graphs had the empty string as the name of the default
+      graph, so the key `urn:q ` (with a space) was a triple of it there and nowhere else. A predicate and a
+      graph have a key now, or none if the one is no IRI or the other no name, and every plan asks for it.
+      Rejected: an error for such a predicate, because no edge fits, and the literal can come from the data.
     - **A path starts where its first step fits.** `?a :p+ ?b` went through all nodes of the graph, and so
       through all of its edges. It reads those of `:p` first. Only `:p*` and `:p?` need every node, for the
       paths of length zero.
+    - **`EXISTS` makes a constant of a triple term (#552).** A path of length zero leads from a constant to
+      itself, and from a variable only if the graph has the node. The hidden variable of a triple term
+      (decision 95) stayed one although the solution at hand gave all of its parts a value, so
+      `EXISTS { <<( :a :p ?o )>> :next? ?x }` was false where the pattern with the value written into it is
+      true. `EXISTS` now puts the triple terms at the ends of paths together before it looks at its pattern,
+      those inside others first. In other places it makes no difference, so they are left to the pattern.
+      The pre-bound variables of a SHACL query are no such case: they get their values as if `VALUES` gave
+      them, and a join makes no constants.
     - **Following a version fails where a new index does.** A validator or a reasoner that moves to a
       version with such an edge reads the same edges as a new one, or it is made anew.
     - **`RdfView` shows edges as they are.** It is the tool of the others, and of whoever wants to see such
@@ -2832,6 +2857,11 @@ order.
     - **A parameter has the name of a variable (#479).** The results show the names of parameters, and a
       line break in one made a header of two lines. The parser's rule for names decides now what a name is.
       Rejected: an escape in the header, because the format has none.
+    - **Parameters keep their blank nodes (#553).** A new blank node gets a label that nothing uses. The
+      engine asked the terms that it knew for that, and a triple term is one term: nobody saw the blank node
+      in `<<( _:sparql1 :p :o )>>`, and `CONSTRUCT { [] :says ?t }` made another `_:sparql1`, unless
+      something had taken the term apart before. The labels in parameters are taken from the start now, at
+      any depth. The text of a query cannot name blank nodes, and queries of SHACL shapes cannot make any.
     - **Results have one writer (#533).** Python had writers of its own for every format. The one for XML
       searched the finished document for an attribute to see whether a literal has a base direction, and
       found it in the text of a literal. Python hands its table to the Rust writers now, which takes a

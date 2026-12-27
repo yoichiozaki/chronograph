@@ -486,15 +486,9 @@ impl Runner {
     pub(crate) fn new(snapshot: &Snapshot, graphs: &Graphs) -> Runner {
         let mut store = Store::of_snapshot(snapshot);
         store.leave_out_annotations();
-        let mut names: Vec<Option<&str>> = graphs.iter().collect();
-        let graph = match (names.len(), names.pop().flatten()) {
-            (1, None) => GraphSel::Default,
-            (1, Some(g)) => GraphSel::Named(g.into()),
-            _ => GraphSel::Union(graphs.iter().map(|g| g.unwrap_or("").into()).collect()),
-        };
         Runner {
             store,
-            graph,
+            graph: GraphSel::of(graphs),
             prepared: HashMap::new(),
             runs: 0,
         }
@@ -1001,8 +995,8 @@ mod tests {
             }
         }
 
-        /// Patterns with a triple term: written out, reified or as an annotation, or made or taken
-        /// apart by functions.
+        /// Patterns with a triple term: written out, reified or as an annotation, made or taken apart
+        /// by functions, or at the end of a path that can have length zero.
         fn statement(&mut self) -> String {
             // Mostly free, so that they match something.
             let s = self.pick(&["$this", "$this", "?value", "?x", ":n1"]);
@@ -1015,13 +1009,18 @@ mod tests {
             let v = self.variable();
             self.names += 1;
             let n = self.names;
-            match self.rng.below(8) {
+            match self.rng.below(10) {
                 0 | 1 => format!("{x} :says <<( {s} {p} {o} )>> . "),
                 2 => format!("{x} :says <<( {v} :p <<( {s} {p} {o} )>> )>> . "),
                 3 => format!("<< {s} {p} {o} >> :r {v} . "),
                 4 => format!("<< {s} {p} {o} ~ {x} >> :r {v} . "),
                 5 => format!("{s} {p} {o} {{| :r {v} |}} . "),
                 6 => format!("BIND(TRIPLE({s}, :p, {o}) AS ?t{n}) {x} :says ?t{n} . "),
+                7 => {
+                    let path = self.pick(&["^:says?", ":r?", ":r*/^:says?"]);
+                    format!("<<( {s} {p} {o} )>> {path} {x} . ")
+                }
+                8 => format!("{x} (:says|:p)? <<( {s} :p {o} )>> . "),
                 _ => {
                     let part = self.pick(&["SUBJECT", "OBJECT"]);
                     format!("{x} :says ?t{n} . BIND({part}(?t{n}) AS ?b{n}) ?b{n} :q {v} . ")
@@ -1353,6 +1352,34 @@ mod tests {
             inserted += usize::from(!q.loose.is_empty());
         }
         (solutions, inserted)
+    }
+
+    /// Pre-bound values are joined to a pattern, so a triple term with one is still a variable, and a path
+    /// of length zero leads to it only in the graph. An `EXISTS` puts them into its pattern.
+    #[test]
+    fn a_triple_term_with_a_pre_bound_variable_is_a_constant_in_exists_only() {
+        let pattern = "<<( $this :p :n1 )>> :r? ?x";
+        let queries = [
+            format!("SELECT $this {{ {pattern} }}"),
+            format!("SELECT $this {{ FILTER EXISTS {{ {pattern} }} }}"),
+        ]
+        .map(|q| Prebound::parse(&q, &prefixes(), Kind::Select, vec!["this".into()], None));
+        let queries = queries.map(Result::unwrap);
+        for (says, expected) in [("", [0, 1]), (":n2 :says <<( :n0 :p :n1 )>> .", [1, 1])] {
+            let triples = [":n0 :p :n1 .", says].map(str::to_string);
+            let data = commit(&mut Graph::new_multi(true), &triples.into());
+            let mut runner = Runner::new(&data, &Graphs::default());
+            let values = [("this".into(), format!("{EX}n0").into())];
+            let count = |answer| match answer {
+                Answer::Solutions(_, rows) => rows.len(),
+                Answer::Boolean(_) => unreachable!("a SELECT"),
+            };
+            for (q, expected) in queries.iter().zip(expected) {
+                let ours = count(runner.run(q, &values).unwrap());
+                let letter = count(runner.run_inserted(q, &values).unwrap());
+                assert_eq!([ours, letter], [expected; 2], "{says:?}: {:?}", q.source.0);
+            }
+        }
     }
 
     #[test]

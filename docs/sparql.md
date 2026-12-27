@@ -87,8 +87,9 @@ that `rdf.literal` turns into literals (`int`, `float`, `bool`, `Decimal`, `date
 else is a `TypeError`, and a name that no query can write (`"x y"`) is an `InvalidValueError`. They form the
 initial solution of the outermost group pattern, as if it started with `VALUES`: a parameter joins on
 RDF terms (the decimal `41.0` does not match the integer `41` in a triple pattern, though
-`?x = 41.0` is true), and `SELECT *` and `DESCRIBE *` include it. `base` resolves relative IRIs (a `BASE` in
-the query takes precedence). `max_solutions` bounds the solutions any step of the evaluation
+`?x = 41.0` is true), and `SELECT *` and `DESCRIBE *` include it. A new blank node (of `BNODE()`, or of `[]`
+in a template) is none of those in a parameter, not even inside a triple term. `base` resolves relative IRIs
+(a `BASE` in the query takes precedence). `max_solutions` bounds the solutions any step of the evaluation
 may produce: `LimitExceededError` beyond it, instead of a runaway join that exhausts the memory. A
 step that [stops early](#stopping-early) does not produce the others.
 
@@ -277,9 +278,10 @@ ill-typed datatype cannot be compared (an error, so the `FILTER` rejects the sol
 expressions follow the specification: a `FILTER` that raises one rejects the solution, `BIND`
 leaves the variable unbound, `&&` and `||` use the three-valued logic of section 17.2, and
 `COALESCE` and `IF` absorb them as specified. `EXISTS` puts the values of the solution at hand in
-place of its variables in the whole pattern (section 18.6), also in subqueries and whether they
-project the variable or not; for a `MINUS` in the pattern they are constants, not variables that
-both sides share.
+place of its variables in the whole pattern (section 18.6), also in triple terms and in subqueries,
+whether they project the variable or not; for a `MINUS` in the pattern they are constants, not variables
+that both sides share, and for a path of length zero as well (`<<( :a :p ?o )>> :next? ?x` leads from the
+term to itself, whether the graph has it or not).
 
 ### Regular expressions
 
@@ -495,8 +497,10 @@ that a set of quads gives, and on graphs that hold more than RDF the same triple
 Solutions are found one after the other, and nothing is computed that nobody asks for. `LIMIT`, `ASK` and
 `EXISTS` therefore cost what their answer needs, not what the whole pattern would: `LIMIT 10` of a chain of
 joins follows ten chains, and `EXISTS` ends with the first solution. This holds for basic graph patterns,
-joins, `OPTIONAL`, `UNION`, `GRAPH`, `FILTER`, `BIND`, `DISTINCT`, subqueries and paths from or to a node, and
-it changes no order: `LIMIT 10` gives the first ten of the solutions that the query has without it.
+joins, `OPTIONAL`, `UNION`, `GRAPH`, `FILTER`, `BIND`, `DISTINCT`, subqueries and paths from or to a node,
+whatever operators are in them (`LIMIT 1` of `:n0 (:next+)? ?x` is `:n0` and follows no link). It changes no
+order: `LIMIT 10` gives the first ten of the solutions that the query has without it. An edge that is no
+triple is an error only where the evaluation comes to it.
 
 ```python
 nodes = " . ".join(f":n{i} :next :n{i + 1}" for i in range(2000))
@@ -504,6 +508,8 @@ chain = rdf.parse(f"PREFIX : <{EX}> {nodes} .", "turtle")
 first = f"PREFIX : <{EX}> SELECT ?a ?c {{ ?a :next ?b . ?b :next ?c }}"
 assert len(sparql.query(chain, first + " LIMIT 5", max_solutions=5)) == 5  # no step went further
 assert sparql.query(chain, first + " LIMIT 5").rows == sparql.query(chain, first).rows[:5]
+path = f"PREFIX : <{EX}> SELECT ?x {{ :n0 (:next+)? ?x }}"
+assert len(sparql.query(chain, path + " LIMIT 3", max_solutions=3)) == 3
 ```
 
 Some answers need everything first: `ORDER BY`, `GROUP BY` and aggregates, the right side of a `MINUS`,

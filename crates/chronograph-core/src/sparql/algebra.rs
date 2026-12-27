@@ -65,6 +65,9 @@ pub(crate) enum Atom {
     Term(Slot, [PTerm; 3], bool),
 }
 
+/// What an [`Atom::Term`] consists of.
+pub(crate) type TermParts = (Slot, [PTerm; 3], bool);
+
 impl Atom {
     /// The positions of the atom that have a value in a solution.
     pub(crate) fn terms(&self) -> impl Iterator<Item = PTerm> + use<> {
@@ -116,8 +119,20 @@ pub(crate) struct Exists {
     /// The variables of the subqueries in the pattern, each after the variable of the same name
     /// in the scope around it: the solution `EXISTS` is evaluated for gives both one value.
     pub(crate) same: Vec<(Slot, Slot)>,
+    /// The triple terms of the patterns that have one at an end of a path, as in [`Atom::Term`], each after
+    /// those inside it. If the solution gives all parts of one a value, it is a constant, and a path of
+    /// length zero leads from it to itself even if the graph does not have it.
+    pub(crate) terms: Vec<TermParts>,
     /// Whether the pattern is [`stateful`].
     pub(crate) stateful: bool,
+}
+
+/// What the solution of an `EXISTS` puts into its pattern beside the values of the variables that have the
+/// names of those outside: see [`Exists`], but `same` is in the reverse order.
+#[derive(Default)]
+struct Given {
+    same: Vec<(Slot, Slot)>,
+    terms: Vec<TermParts>,
 }
 
 /// An aggregate of a group.
@@ -323,8 +338,8 @@ pub(crate) struct Translator<'s> {
     /// The initial solution of the outermost group (query parameters) and its variables.
     initial: Option<(Op, Vec<Var>)>,
     params: Vec<Var>,
-    /// `Exists::same` of the enclosing `EXISTS`, in the reverse order.
-    exists: Vec<Vec<(Slot, Slot)>>,
+    /// Of the enclosing `EXISTS`.
+    exists: Vec<Given>,
     /// Why the query cannot run, whatever the data is: it has a `SERVICE` without `SILENT`.
     pub(crate) refused: Option<String>,
 }
@@ -347,6 +362,9 @@ impl<'s> Translator<'s> {
     pub(crate) fn set_initial(&mut self, bindings: &[(Var, Term)]) {
         if bindings.is_empty() {
             return;
+        }
+        for (_, t) in bindings {
+            self.store.reserve(t);
         }
         let values = ast::Values {
             vars: bindings.iter().map(|(v, _)| v.clone()).collect(),
@@ -598,6 +616,19 @@ impl<'s> Translator<'s> {
                 _ => None,
             }));
         }
+        let has_term_at_path = |t: &ast::TriplePattern| {
+            let is_path = matches!(&t.predicate, Pred::Path(p) if !matches!(p, Path::Iri(_)));
+            let ends = [&t.subject, &t.object];
+            is_path && ends.iter().any(|t| matches!(t, TermPat::Triple(_)))
+        };
+        if let Some(given) = self.exists.last_mut()
+            && ts.iter().any(has_term_at_path)
+        {
+            let list = terms.list.iter();
+            let flagged =
+                list.map(|&(slot, parts)| (slot, parts, objects.contains(&PTerm::Var(slot))));
+            given.terms.extend(flagged);
+        }
         let mut late = Vec::new();
         for (slot, parts) in terms.list.into_iter().rev() {
             let atom = Atom::Term(slot, parts, objects.contains(&PTerm::Var(slot)));
@@ -727,9 +758,9 @@ impl<'s> Translator<'s> {
     }
 
     fn exists(&mut self, g: &Group, negated: bool) -> Result<CExpr> {
-        self.exists.push(Vec::new());
+        self.exists.push(Given::default());
         let pattern = self.group(g);
-        let mut same = self.exists.pop().expect("pushed above");
+        let Given { mut same, terms } = self.exists.pop().expect("pushed above");
         same.reverse();
         let pattern = pattern?;
         Ok(CExpr::Exists(Box::new(Exists {
@@ -737,6 +768,7 @@ impl<'s> Translator<'s> {
             pattern,
             negated,
             same,
+            terms,
         })))
     }
 
@@ -1024,15 +1056,15 @@ impl<'s> Translator<'s> {
     }
 
     /// Treats the query to compile like the pattern of an `EXISTS`: its variables may have values
-    /// from outside.
+    /// from outside. (But its triple terms are no constants. The values come as if `VALUES` gave them.)
     pub(crate) fn open(&mut self) {
-        self.exists.push(Vec::new());
+        self.exists.push(Given::default());
     }
 
     /// After [`Translator::open`] and the query: the slots of those of `vars` that it has, and
     /// [`Exists::same`].
     pub(crate) fn opened(&mut self, vars: &[Var]) -> (Columns, Vec<(Slot, Slot)>) {
-        let mut same = self.exists.pop().expect("an open query");
+        let mut same = self.exists.pop().expect("an open query").same;
         same.reverse();
         let slot = |v: &Var| self.scopes[0].get(v).map(|&s| (v.clone(), s));
         (vars.iter().filter_map(slot).collect(), same)
@@ -1047,7 +1079,8 @@ impl<'s> Translator<'s> {
         inner.sort_unstable();
         for (s, v) in inner {
             let outer = self.slot(&v);
-            self.exists.last_mut().expect("an EXISTS").push((outer, s));
+            let given = self.exists.last_mut().expect("an EXISTS");
+            given.same.push((outer, s));
         }
     }
 
