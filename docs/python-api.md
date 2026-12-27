@@ -679,8 +679,9 @@ assert cg.from_arrow(edges, nodes, directed=False).content_digest() == network.c
 - **Columns.** The arguments name the columns that hold the ends of an edge, its weight and its key,
   and the ID of a node; every other column is an attribute. IDs and keys are strings, weights
   integers. The columns `weight` and `key` may be missing, and `weight=None` or `key=None` makes them
-  attributes. With `multigraph=True` every row is a parallel edge, with an automatic key where
-  `key` has no value; otherwise a repeated edge is a `DuplicateEdgeError`.
+  attributes. The index of a pandas data frame is a column if it has a name, as after
+  `df.groupby(["source", "target"]).sum()`. With `multigraph=True` every row is a parallel edge, with
+  an automatic key where `key` has no value; otherwise a repeated edge is a `DuplicateEdgeError`.
 - **Types.** Booleans, integers, floats, strings, lists, structs, maps with string keys and
   dictionary-encoded columns become attributes, and a null means that the attribute is not set
   ([the exact mapping](semantics.md#arrow-tables)). A column of another type, such as dates or
@@ -688,6 +689,7 @@ assert cg.from_arrow(edges, nodes, directed=False).content_digest() == network.c
   with `roads.with_columns(pl.col("day").cast(pl.String))`. IDs that are numbers are cast the same way.
 - **Errors** in a cell name the row, counted from 0, and the column: `row 17 of the edges, column
   'weight': weight must be nonnegative, got -3`. The first bad row is reported, and no snapshot is made.
+  What is wrong with an argument is noticed first, when a record batch reader still has all of its rows.
 - **Memory.** No cell becomes a Python object: the columns are copied as they are, and the import runs
   with the interpreter detached. A stream is read in batches of at most 1,000,000 rows, so the rows of
   a `RecordBatchReader` or of a DuckDB query are never in memory all at once. The

@@ -2089,3 +2089,34 @@ Short record of reversible decisions and their tradeoffs. Newest last.
        the statement runs. What an expression takes of a list is another matter: only the row shows it. Each
        random target of the test is compared with the same expression behind a `WITH`, where the check
        cannot see it.
+105. **The conversions keep names, indexes and graphs, or refuse them (0.5, #467, #470, #472, #475, #492,
+    #493, #508, #510, #522).** Those of decision 94 lost some of what they were given without an error: the
+    values of a dictionary, the end of a name, an index, the name of a graph.
+    - **What PyArrow and pandas made does not go through the interface between libraries.** In an Arrow C
+      stream, names are C strings, which end at a NUL. A PyArrow table is read as it is, and a data frame of
+      pandas becomes one, so every name stays. Others have only the stream, but most tell the names of
+      their columns, and Polars and DuckDB also those of the fields in them. One that would be cut is an
+      error. Rejected: refusing a NUL in every name (keys of attributes can have it, and the tables of
+      `to_arrow` would no longer lead back to every snapshot), and leaving this to the documentation where
+      a look at the names is enough.
+    - **pandas itself says which levels of an index have a name.** PyArrow makes up names for the levels
+      without one, notes a range in the metadata alone, and asks for the levels by numbers, which pandas
+      takes for names where a level has a number as its name. So the levels with a name are taken from the
+      index by position, and the others are not read. A level with the name of a column is an error, as
+      for pandas, also where the two are equal (`set_index("id", drop=False)`). Rejected: telling a level
+      without a name by the look of its field (a real name can look so), and every level as an attribute
+      (row numbers on every edge).
+    - **A dictionary is known again by its memory, if the buffers are all of it.** The batches of a table
+      share their dictionaries, and copying a large one for each small batch would cost more than the
+      rows. But the buffers of lists, structs and dictionaries leave out the dictionaries in them, so
+      these are read for each batch. Rejected: comparing the values (as much work as copying them).
+    - **Arguments are converted once and first.** A stream can be read once, and an object that stands
+      for an `int` need not give the same one twice. Rejected: a commit of an empty graph as the check, which
+      leaves the conversion that counts for later.
+    - **Only a `bool` is a switch.** Functions written in Python took the truth of any value, by which
+      `"false"` is true, while the native ones refuse it. A test now calls every public function with other
+      values where its signature has a `bool` or a `str`. Rejected: reading words such as `"false"`.
+    - **rdflib's name of the default graph names no other.** A graph with this IRI is an error in
+      `to_rdflib`. Rejected: another name for it in rdflib, which nobody has given.
+    - **A benchmark reports the sizes of its data**, not those that were asked for, and makes only what the
+      chosen ways need, so that wheels without the others can be measured.

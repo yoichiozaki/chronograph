@@ -1182,7 +1182,17 @@ that order. What a cell means depends on its column:
 - A field of a struct that has no value is left out of the `dict` rather than kept as `None`: tables fill
   up all fields that any row has, so the values of one row would otherwise change when another row
   brings a new field.
-- The index of a pandas data frame is a column if it has a name, and is ignored without one.
+- The index of a pandas data frame, or each level of it, is a column if it has a name, also a range. A
+  level without a name is ignored, whatever it holds, and one with the name of a column is an
+  `InvalidValueError`, like two columns with one name. A PyArrow table that was made from a data
+  frame has the columns that it shows, except those of levels without a name (`Table.from_pandas`
+  makes a column of a range only with `preserve_index=True`).
+- The names of columns and fields are taken as they are, also with a NUL in them: tables, batches and
+  readers of PyArrow and data frames of pandas are read directly. In an Arrow stream between two
+  libraries, a name ends at its first NUL. So in a data frame of Polars or a relation of DuckDB, such a
+  name of a column or of a field in it is an `InvalidValueError`. The same holds for the columns of any
+  other object that lists them in `columns` or `column_names`; without that, the cut cannot be noticed.
+  Other libraries that read a table of `to_arrow` may cut the name as well.
 - An error in a cell or row is that of the first bad row of the table; nodes are read before edges.
 
 `to_arrow` writes `string` and `uint64` columns for the names and the weights and infers one type per
@@ -1206,7 +1216,7 @@ function of `local_index`, the `edit` function of `Repository.update`) propagate
 
 | Situation | Rust `Error` | Python |
 |---|---|---|
-| Non-`str` ID, `bool` or another type where a number is expected (`weight=True`, `seed="7"`), wrong tuple shape | (type system) | `TypeError` (built-in) |
+| Non-`str` ID, `bool` or another type where a number is expected (`weight=True`, `seed="7"`), another type where a `bool` or a name is expected (`attributes="false"`, `weight=3` in `to_networkx`), wrong tuple shape | (type system) | `TypeError` (built-in) |
 | Unsupported attribute value or non-`str` attribute key | (type system) | `TypeError` (built-in) |
 | Empty node ID where a node is created or named by a change set (lookups treat `""` as an unknown ID) | `EmptyNodeId` | `InvalidNodeIdError` (`ValueError`) |
 | Negative weight | (type system: `u64`) | `InvalidWeightError` (`ValueError`) |
