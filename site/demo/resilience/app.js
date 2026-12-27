@@ -1402,8 +1402,7 @@ import * as T from "./timeline.js";
         <p class="muted small">${claims.searchText(X)}</p>
         <div class="wide"><table id="exact"><thead><tr><th class="num">Budget</th><th class="num">Greedy EAL</th><th class="num">Lowest EAL found</th><th class="num">Greedy gap</th><th class="num">Plans evaluated</th><th>Search</th></tr></thead><tbody>${exactRows}</tbody></table></div>
         <p class="small" id="verdict">${claims.verdict(full, names)}</p>
-        <p class="small">The lazy greedy (CELF), which re-evaluates a project only when its gain from an earlier round could still lead, evaluated ${fmt(P.lazy.trials)} merged plans after the standalone ones instead of ${fmt(P.greedy_trials)}, and ${P.lazy.same ? "chose the same portfolio" : `chose ${names(P.lazy.portfolio)} (EAL ${fmt(P.lazy.eal)})`}.
-          Its shortcut is exact only if a project never gains more once others are built, which projects that complement each other violate.</p>
+        <p class="small" id="lazy">${claims.lazyText(P, names)}</p>
         <p class="muted small">Screening: a project can only help at a checkpoint where one of its lanes crosses the plan's minimum cut, so ${fmt(screen.screened)} event checkpoints were skipped and ${fmt(screen.evaluated)} evaluated,
           each as a branch of the plan's own state there; ${fmt(screen.checked)} of them were rebuilt from scratch and compared.</p>
       </div>

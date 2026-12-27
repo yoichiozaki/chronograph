@@ -426,8 +426,10 @@ the other way.
   ferry, the large Okinawa stock point, the Ariake ferry, the second Kagoshima–Naha vessel, the
   6-lane widening and the Shikoku distribution centre (¥148 billion, EAL 10,100): the greedy
   portfolio reaches 89.8% of the best reduction (gap 10.2%). The search evaluated 73 plans at the
-  full budget. The lazy greedy chose the greedy portfolio after 10 evaluations of merged plans
-  instead of 79.
+  full budget. The lazy greedy chose the greedy portfolio, too. Both start from the 17 projects
+  evaluated on their own; from there it evaluated 10 merged plans, and the greedy planner 62. (These are
+  plans, not time: the planner remembers the figures of every set of projects, and the lazy greedy comes
+  second.)
 - **Product families.** The intact network serves every family in full, but in 37 of the 41
   reference events the families leave more demand unserved than one commodity: 6,277 pallets per
   day on average against 5,441, and up to 5,389 more (8.6% of demand) in the M6.7 earthquake near

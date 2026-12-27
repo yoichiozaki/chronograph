@@ -350,7 +350,7 @@ class Lab:
         project_kpis = {c.project.id: now.advance(c.version, tel).kpi for c in cands}
         self._stage("standalone project evaluation", t)
         t = time.perf_counter()
-        plan, steps, greedy_trials = planner.greedy(base, cands, p.budget)
+        plan, steps, (first_round, later_rounds) = planner.greedy(base, cands, p.budget)
         self._stage("portfolio: greedy with merges", t)
         t = time.perf_counter()
         lazy, lazy_trials = planner.lazy_greedy(base, cands, p.budget, standalone)
@@ -497,7 +497,9 @@ class Lab:
                 "spent": plan.cost,
                 "eal_after": round(plan.value, 1),
                 "final_version_id": plan.version.cap.version_id,
-                "greedy_trials": greedy_trials,
+                "greedy_trials": first_round + later_rounds,
+                # Candidates evaluated alone, and those that each planner evaluated on plans with projects.
+                "trials": {"standalone": len(cands), "greedy": later_rounds, "lazy": lazy_trials},
                 "lazy": {
                     "portfolio": list(lazy.projects),
                     "spent": lazy.cost,

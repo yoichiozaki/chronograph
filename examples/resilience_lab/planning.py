@@ -404,12 +404,13 @@ class Planner:
 
     def greedy(
         self, base: Plan, candidates: Sequence[Candidate], budget: int
-    ) -> tuple[Plan, list[dict[str, object]], int]:
+    ) -> tuple[Plan, list[dict[str, object]], tuple[int, int]]:
         """Each round merges every remaining candidate into the plan and keeps the largest EAL
         reduction per billion yen; candidates whose merge conflicts or that no longer fit the
         budget drop out; the rounds end when no candidate lowers the EAL. Returns the plan, the
-        rounds and the number of candidates evaluated."""
-        plan, steps, trials = base, [], 0
+        rounds, and how many candidates were evaluated: in the first round, where each stands
+        alone, and in the later ones (what :meth:`lazy_greedy` counts, too)."""
+        plan, steps, trials = base, [], [0, 0]
         remaining = list(candidates)
         while remaining:
             best: tuple[float, Trial] | None = None
@@ -431,7 +432,7 @@ class Planner:
                     remaining.remove(c)
                     continue
                 trial = self.evaluate(plan, c, merged)
-                trials += 1
+                trials[round_no > 1] += 1
                 assert trial.plan is not None
                 ratio = (plan.value - trial.plan.value) / c.project.cost
                 rows.append((c.project.id, round(trial.plan.value, 1), round(ratio, 3), trial.evaluated))
@@ -456,7 +457,7 @@ class Planner:
             )
             plan = trial.plan
             remaining = [c for c in remaining if c.project.id != trial.candidate.project.id]
-        return plan, steps, trials
+        return plan, steps, (trials[0], trials[1])
 
     def lazy_greedy(
         self, base: Plan, candidates: Sequence[Candidate], budget: int, standalone: dict[str, Trial]
@@ -464,7 +465,8 @@ class Planner:
         """CELF: candidates wait in a queue ordered by their last known gain per yen (at first
         their gains on ``base``, from ``standalone``); the head is re-evaluated on the current plan
         and kept if its fresh ratio still leads. Returns the plan and the number of candidates
-        evaluated beyond ``standalone``."""
+        evaluated beyond ``standalone``, which is to be compared with the later rounds of
+        :meth:`greedy`."""
         plan = base
         by_id = {c.project.id: c for c in candidates}
         fresh: dict[str, Plan] = {}

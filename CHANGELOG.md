@@ -724,7 +724,9 @@ Versioned knowledge graphs, live queries and exact optimization
   charts and tables that would show them; the curve of the *Plan* view had coordinates that were no
   numbers (#593). Its axis is a share of the events, as it says now, not of the demand (#607). With some
   seeds and a small `--density`, customers went short on the undamaged network, and every event seemed to
-  cost what was missing anyway; the quarter that would cause it widens the lanes in the way (#571).
+  cost what was missing anyway; the quarter that would cause it widens the lanes in the way (#571). The
+  greedy planner and the lazy one are compared by what each evaluated after the projects on their own; only
+  one of the two numbers had left those out (#603).
 - **Constellation.** Every version that the page counts as open can be opened. Several changes can fall
   into one microsecond, and a moment stands only for the last of them: of the 102,568 versions of the
   first minute, 2,881 could not be reached. Versions now have numbers, to type or to step through with

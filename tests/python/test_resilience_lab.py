@@ -260,6 +260,50 @@ class ResilienceLab(unittest.TestCase):
         self.assertLess(last["best"]["eal"], last["greedy"]["eal"])
         self.assertGreater(last["best"]["eal"], best_last["best"]["eal"])
 
+    def test_both_planners_are_counted_from_the_projects_on_their_own(self) -> None:
+        # Counted from outside, by whether the plan that a candidate is evaluated on has projects.
+        planner = planning.Planner
+        seen: Counter[bool] = Counter()
+        found: dict[str, Counter[bool]] = {}
+
+        def watched(name: str) -> Any:
+            """The first call of a search in a run is the one with the whole budget."""
+            search = getattr(planner, name)
+
+            def run(self: planning.Planner, *args: Any) -> Any:
+                seen.clear()
+                out = search(self, *args)
+                found.setdefault(name, Counter(seen))
+                return out
+
+            return mock.patch.object(planner, name, run)
+
+        evaluate = planner.evaluate
+
+        def counted(
+            self: planning.Planner, plan: planning.Plan, cand: planning.Candidate, merged: network.Version
+        ) -> planning.Trial:
+            seen[bool(plan.projects)] += 1
+            return evaluate(self, plan, cand, merged)
+
+        params = lab.Params(density=0.1, events=1, plan_events=30, plan_floor=0, exact_limit=0, replay_years=1)
+        for budget in (150, 20, 0):
+            found.clear()
+            with (
+                self.subTest(budget=budget),
+                mock.patch.object(planner, "evaluate", counted),
+                watched("greedy"),
+                watched("lazy_greedy"),
+            ):
+                plan = lab.run(dataclasses.replace(params, budget=budget, replay_per_kind=0))["plan"]
+                greedy, lazy = found["greedy"], found["lazy_greedy"]
+                # In the first round, only projects within the budget compete.
+                self.assertEqual(greedy[False], sum(p.cost <= budget for p in plans.PROJECTS))
+                self.assertEqual((plan["greedy_trials"], plan["lazy"]["trials"]), (greedy.total(), lazy.total()))
+                counts = {"standalone": len(plans.PROJECTS), "greedy": greedy[True], "lazy": lazy[True]}
+                self.assertEqual(plan["trials"], counts)
+                self.assertEqual((lazy[False], greedy[True] > 0), (0, budget > 0))
+
     def test_reported_sample_sizes_are_the_ones_used(self) -> None:
         # The quarterly sample is capped at the whole sample for Python callers too, and the report
         # states the counts used, not the requested ones; the stratified samples are independent of

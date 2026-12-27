@@ -2505,6 +2505,9 @@ order.
       need a second one, of what the event adds); a scale of the trunk lanes that suits every version (it
       does not help a depot's feeders, and the first version would change for the sake of a later one);
       refusing such seeds (small networks are the quick ones). The page's tests take small reports, too.
+    - **Two counts that are compared count the same thing (#603).** The lazy greedy evaluated 10 merged plans
+      "after the standalone ones instead of 79" of the greedy planner, whose number had the 17 standalone ones
+      in it. The report gives both from the same start now, 10 and 62, beside the total.
 110. **Indexes go by IDs and sizes, and limits are exact (second 0.5 review of the core engine, #532,
     #534, #538–#540).** The corrections of the first review had stopped short: two of the indexes worked
     in the order of the IDs, sums were exact if no cost had a fraction, and the sizes of products left

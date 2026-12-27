@@ -82,6 +82,17 @@ export function searchText(rows) {
     Its bound adds the capacity each project brings across the plan's minimum cuts, capped by what all projects together save: a cut's capacity bounds the flow, whatever else is built.`;
 }
 
+/** What the lazy greedy spared and found, beside the greedy planner. Both start from the projects on their
+ * own, and `trials` counts the merged plans that each evaluated from there on. */
+export function lazyText({ trials: { standalone, greedy, lazy }, lazy: { same, portfolio, eal } }, names) {
+  const found = same ? "chose the same portfolio" : `chose ${names(portfolio)} (EAL ${number(eal)})`;
+  const work = greedy + lazy
+    ? `From there the greedy one evaluated ${plural(greedy, "merged plan")}. The lazy greedy (CELF), which re-evaluates a project only when its gain from an earlier round could still lead, evaluated ${number(lazy)} and ${found}.`
+    : `Neither the greedy one nor the lazy greedy (CELF) had a merged plan to evaluate after that; the latter ${found}.`;
+  return `Both planners start from the ${plural(standalone, "project")} evaluated on their own. ${work}
+    Its shortcut is exact only if a project never gains more once others are built, which projects that complement each other violate.`;
+}
+
 /** What a row of the search means for the greedy portfolio. `names` writes a list of project IDs. */
 export function verdict({ budget, greedy, best, gap, nodes, proved }, names) {
   const at = `At ¥${number(budget)}B`;

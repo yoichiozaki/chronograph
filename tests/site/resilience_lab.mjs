@@ -353,6 +353,20 @@ test("only a search that has ended calls a portfolio the best one", () => {
   assert.match(claims.searchText([ended, same]), /finds the lowest EAL on the planning sample\.\s/);
 });
 
+test("both planners are counted from the projects on their own", () => {
+  // `plan` of the site's report (whose greedy planner evaluated 79 candidates, 17 of them alone), of one in which
+  // the lazy greedy finds another portfolio, and of one without a budget.
+  const names = (ids) => ids.join(" · ");
+  const says = (trials, lazy) => words(claims.lazyText({ trials, lazy }, names)).split(" Its shortcut ")[0];
+  const same = { same: true, portfolio: ["ring"], eal: 10916.1 };
+  assert.equal(
+    says({ standalone: 17, greedy: 62, lazy: 10 }, same),
+    "Both planners start from the 17 projects evaluated on their own. From there the greedy one evaluated 62 merged plans. The lazy greedy (CELF), which re-evaluates a project only when its gain from an earlier round could still lead, evaluated 10 and chose the same portfolio.",
+  );
+  assert.match(says({ standalone: 17, greedy: 1, lazy: 1 }, { ...same, same: false }), /evaluated 1 merged plan\. .* evaluated 1 and chose ring \(EAL 10,916\)\.$/);
+  assert.equal(says({ standalone: 17, greedy: 0, lazy: 0 }, same), "Both planners start from the 17 projects evaluated on their own. Neither the greedy one nor the lazy greedy (CELF) had a merged plan to evaluate after that; the latter chose the same portfolio.");
+});
+
 test("a sample stands for the strata that it has events of", () => {
   // `plan.sample` of the same reports, with --plan-floor 0 and 1.
   const partial = { events: 30, strata: 299, covered_strata: 28, coverage: 0.63444, size: 30, floor: 0, by_kind: { earthquake: 12, snow: 6, typhoon: 12 } };

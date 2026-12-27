@@ -311,6 +311,8 @@ await browserChecks(page, async (t) => {
   const last = report.plan.exact.at(-1);
   const own = await given("() => {}");
   check("the plan calls a portfolio the best one if that is proved", optimal.test(own.verdict) === last.proved && own.search.every(([gap, how], i) => report.plan.exact[i].proved === (how === "optimal") && report.plan.exact[i].proved === !gap.startsWith("≤")), JSON.stringify(own));
+  const { standalone, greedy, lazy } = report.plan.trials;
+  check("both planners are counted from the projects on their own", (await text("#lazy")).startsWith(`Both planners start from the ${standalone} projects evaluated on their own. From there the greedy one evaluated ${greedy} merged plans.`) && (await text("#lazy")).includes(`, evaluated ${lazy} and chose`) && standalone + greedy === report.plan.greedy_trials, await text("#lazy"));
   // The axes of the exceedance curve: pallets, and a share of the events, not of the demand.
   const losses = report.events.rows.map((row) => row[column.unserved]), hurt = losses.filter((n) => n > 0).length / losses.length;
   const axes = await evaluate(`[...document.querySelectorAll('svg[aria-label="Loss exceedance curve"] text')].map((e) => e.textContent)`);
