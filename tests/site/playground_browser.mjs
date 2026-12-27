@@ -820,6 +820,27 @@ await browserChecks(page, async (t) => {
   const [triangle, single] = [await cycle([["a", "b"], ["b", "c"], ["c", "a"]]), await cycle([["a", "a"], ["a", "b"]])];
   check("a cycle is drawn closed, and a loop as the edge that it is", same(triangle, ['[["a", "b", "c"]]', '["a","b"] ["b","c"] ["c","a"]', 3]) && same(single, ['[["a"]]', '["a","a"]', 1]), JSON.stringify([triangle, single]));
 
+  // --- Pairs of a result that are no edges have lines of their own, and mark no edge the other way.
+  const linked = async (edges, name, args) => {
+    await evaluate(`act.open("links.cgs", [..."abcde"].map((id) => ({ op: "add_node", id })).concat(${JSON.stringify(edges)}.map(([u, v]) => ({ op: "add_edge", u, v, weight: 1 }))))`);
+    return evaluate(`(() => {
+      $("#algorithm").value = ${JSON.stringify(name)};
+      $("#algorithm-args").value = ${JSON.stringify(JSON.stringify(args))};
+      $("#run-algorithm").click();
+      const links = all("#canvas .link");
+      return { edges: all("#canvas .edge.marked").map((g) => g.dataset.edge).join(" "), links: links.map((g) => g.dataset.link).join(" "), drawn: links.every((g) => { const line = g.querySelector(".line"); return line.getTotalLength() > 20 && line.getAttribute("marker-end") === "url(#arrow)" && all("#canvas .edge .line").every((e) => e.getAttribute("d") !== line.getAttribute("d")); }), legend: all("#legend > span").map((e) => e.textContent) };
+    })()`);
+  };
+  const says = "dominator_tree: from the immediate dominator of a node to the node";
+  const chain = await linked([["a", "a"], ["a", "b"], ["b", "a"], ["b", "c"]], "dominator_tree", { root: "a" });
+  check("a dominator tree is marked along the arcs, not against them", same(chain, { edges: '["a","b"] ["b","c"]', links: "", drawn: true, legend: [says] }), JSON.stringify(chain));
+  const diamond = await linked([["a", "b"], ["a", "c"], ["b", "d"], ["c", "d"], ["d", "a"], ["d", "e"], ["e", "d"]], "dominator_tree", { root: "a" });
+  check("a dominator without an arc to the node has a dotted line there, beside the arc back", same(diamond, { edges: '["a","b"] ["a","c"] ["d","e"]', links: '["a","d"]', drawn: true, legend: [says, "no edge of the graph"] }), JSON.stringify(diamond));
+  const against = await linked([["b", "a"], ["c", "b"], ["a", "c"], ["a", "b"]], "bfs_edges", { source: "a", reverse: true });
+  check("a search against the arcs marks the arcs that it follows", same([against.edges, against.links], ['["b","a"] ["c","b"]', ""]), JSON.stringify(against));
+  const likely = await evaluate(`(() => { act.sample("rail"); $("#algorithm").value = "jaccard_coefficient"; $("#algorithm-args").value = "{}"; $("#run-algorithm").click(); return [all("#canvas .link").length, all("#canvas .link text").every((e) => Number(e.textContent) > 0), all("#canvas .edge.marked").length, all("#legend > span").map((e) => e.textContent)]; })()`);
+  check("of the scores for pairs without an edge the best are drawn", same(likely, [10, true, 0, ["jaccard_coefficient: the best 10 of 299 pairs", "no edge of the graph"]]), JSON.stringify(likely));
+
   // --- Flows: complete arguments, and marks for what every commodity uses.
   const flow = (args) => evaluate(`(() => {
     const args = ${JSON.stringify(args ?? null)};

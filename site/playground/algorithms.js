@@ -4,7 +4,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { edgeKey, fieldText, formatNumber, formatRational, formatValue } from "./values.js";
+import { compareValues, edgeKey, fieldText, formatNumber, formatRational, formatValue } from "./values.js";
 
 /** The algorithms listed first. */
 export const FEATURED = [
@@ -24,6 +24,7 @@ export function emptyMarks(version = null) {
     path: [],
     values: null, // node -> number
     groups: null, // lists of nodes
+    links: new Map(), // pairs of nodes that need not have an edge -> text beside them; also edgeKeys
     edgeLabels: new Map(), // edge -> text beside its weight
     edgeGroups: new Map(), // marked edge -> number of the group whose colour it has
     parts: [], // the names of those groups
@@ -85,7 +86,11 @@ export function nodeValues(result, ids) {
 /** Results that name the nodes of a cycle once each. Tours and closed walks end with the node that
  * they begin with. */
 const CYCLES = /^(simple_cycles|cycle_basis|minimum_cycle_basis)$/;
-const EDGE_RESULTS = /^(find_cycle|eulerian_circuit|eulerian_path|bridges|max_weight_matching|min_weight_matching|maximal_matching|minimum_spanning_forest|minimum_spanning_edges|maximum_spanning_edges|minimum_spanning_arborescence|bfs_edges|dominator_tree|k_truss|minimum_edge_cut|steiner_tree|truss_numbers|edge_betweenness_centrality)$/;
+const EDGE_RESULTS = /^(find_cycle|eulerian_circuit|eulerian_path|bridges|max_weight_matching|min_weight_matching|maximal_matching|minimum_spanning_forest|minimum_spanning_edges|maximum_spanning_edges|minimum_spanning_arborescence|bfs_edges|k_truss|minimum_edge_cut|steiner_tree|truss_numbers|edge_betweenness_centrality)$/;
+
+/** Scores of pairs that have no edge (or of those in the arguments), of which the page draws the best. */
+const LINK_SCORES = /^(jaccard_coefficient|adamic_adar_index|resource_allocation_index|preferential_attachment)$/;
+const MOST_LINKS = 10;
 
 /** The edges between neighbours on the path, as edgeKey names them. */
 export const pathEdges = (path, directed) => new Set(path.slice(1).map((v, i) => edgeKey(path[i], v, directed)));
@@ -137,9 +142,23 @@ export function visualize(name, result, args, { ids, directed, version }) {
   const marks = emptyMarks(version);
   marks.label = name;
   if (name === "multicommodity_flow") return markCommodities(marks, name, result, args, directed);
+  if (name === "dominator_tree") {
+    // A pair is a node and its immediate dominator, which can be further up than the node before it.
+    for (const [node, dominator] of result) marks.links.set(edgeKey(dominator, node, directed), "");
+    marks.label = `${name}: from the immediate dominator of a node to the node`;
+    return marks;
+  }
+  if (LINK_SCORES.test(name) && isEdgeList(result, ids)) {
+    const best = [...result].sort((p, q) => compareValues(q[2], p[2])).slice(0, MOST_LINKS);
+    for (const [u, v, score] of best) marks.links.set(edgeKey(u, v, directed), formatNumber(score));
+    if (best.length < result.length) marks.label = `${name}: the best ${best.length} of ${result.length} pairs`;
+    return marks;
+  }
   const asPath = /path|tsp|christofides|traveling|hamiltonian|walk|cycle|dijkstra/.test(name);
   let r = result;
   if (EDGE_RESULTS.test(name) && isEdgeList(r, ids)) {
+    // A search against the arcs names them from their end to their start.
+    if (name === "bfs_edges" && args.reverse) r = r.map(([u, v]) => [v, u]);
     markEdges(marks, r, directed);
     return marks;
   }

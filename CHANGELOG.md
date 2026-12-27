@@ -765,6 +765,8 @@ Versioned knowledge graphs, live queries and exact optimization
   New nodes appear in the middle of what the user sees, one beside the other. The first one was
   outside of the canvas on a phone, a very low canvas shrank the graph to a point, and a look at a
   graph that an algorithm had built moved the nodes of the former one (#565).
+  `dominator_tree` marks the arcs from each dominator, where it marked those that lead back; pairs that
+  a result names without an edge, such as distant dominators and likely links, are dotted lines (#566).
 - **Interactive demo.** Versions and shortest paths can be chosen from the keyboard, in the graph or
   from a list, and the page says which version and path it shows (#388).
 - The error for single-edge edits of a multigraph had a line break and spaces in the middle.

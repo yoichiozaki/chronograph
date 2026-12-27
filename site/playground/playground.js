@@ -998,7 +998,7 @@ function render() {
     const classes = ["edge"];
     if (e.state) classes.push(e.state);
     if (onPath.has(key)) classes.push("path");
-    if (marks.edges.has(key)) classes.push("marked");
+    if (marks.edges.has(key) || marks.links.has(key)) classes.push("marked");
     if (key === selectedEdge) classes.push("selected");
     const g = svg("g", { class: classes.join(" "), "data-edge": key }, edgeLayer);
     const group = marks.edgeGroups.get(key);
@@ -1010,13 +1010,23 @@ function render() {
     if (e.state === "staged") line.setAttribute("stroke-dasharray", "5 4");
     // A line is too thin to point at.
     const hit = svg("path", { class: "hit" }, g);
-    const extra = marks.edgeLabels.get(key);
-    const text = showWeights || extra !== undefined ? svg("text", {}, g) : null;
-    if (text) text.textContent = extra !== undefined ? `${e.label} · ${extra}` : e.label;
+    const extra = marks.edgeLabels.get(key) ?? marks.links.get(key);
+    const text = showWeights || extra ? svg("text", {}, g) : null;
+    if (text) text.textContent = extra ? `${e.label} · ${extra}` : e.label;
     const title = svg("title", {}, g);
     title.textContent = `${fieldText(e.u)} ${m.directed ? "→" : "–"} ${fieldText(e.v)}: ${e.label}${Object.keys(e.attrs ?? {}).length ? `\n${formatValue(e.attrs)}` : ""}`;
     const twin = m.directed && e.u !== e.v && m.edges.has(edgeKey(e.v, e.u, true));
     elements.edges.push({ e, lines: [line, hit], text, ends, twin, around: e.u === e.v ? around.get(e.u) : null });
+  }
+  const links = [...marks.links].map(([key, label]) => [...JSON.parse(key), key, label]).filter(([u, v, key]) => !m.edges.has(key) && u !== v && m.nodes.has(u) && m.nodes.has(v));
+  for (const [u, v, key, label] of links) {
+    const g = svg("g", { class: "link", "data-link": key }, edgeLayer);
+    const line = svg("path", { class: "line" }, g);
+    if (m.directed) line.setAttribute("marker-end", "url(#arrow)");
+    const text = label ? svg("text", {}, g) : null;
+    if (text) text.textContent = label;
+    // It bends like one of two opposite edges, or it would run along the edges and nodes between its ends.
+    elements.edges.push({ e: { u, v }, lines: [line], text, ends: { end: m.directed }, twin: true, around: null });
   }
   for (const n of m.nodes.values()) {
     const classes = ["node"];
@@ -1048,7 +1058,7 @@ function render() {
   }
   updatePositions();
   if (focused) elements.nodes.get(S.cursor)?.g.focus({ preventScroll: true });
-  renderLegend(marks, least, most);
+  renderLegend(marks, least, most, links.length > 0);
 }
 
 function updatePositions() {
@@ -1069,7 +1079,7 @@ function updatePositions() {
   }
 }
 
-function renderLegend(marks, least, most) {
+function renderLegend(marks, least, most, dotted) {
   const box = $("legend");
   const items = [];
   if (S.compare) {
@@ -1083,6 +1093,7 @@ function renderLegend(marks, least, most) {
     items.push(h("span", {}, marks.label), ...marks.parts.map((part, i) => h("span", {}, h("i", { style: `background:${PALETTE[i % PALETTE.length]}` }), part)));
     if (marks.edgeGroups.size && marks.edgeGroups.size < marks.edges.size) items.push(h("span", {}, h("i", { style: "background:var(--mark)" }), "several"));
   }
+  if (dotted) items.push(h("span", {}, h("i", { class: "dotted" }), "no edge of the graph"));
   if (S.pending.length && isHeadView()) items.push(h("span", {}, h("i", { style: "border:2px dashed var(--accent)" }), `${S.pending.length} staged edit(s)`));
   if (!items.length) items.push(h("span", {}, "Marks from queries, algorithms, diffs and indexes appear here."));
   box.replaceChildren(...items);

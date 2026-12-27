@@ -353,6 +353,8 @@ check("every algorithm runs with the arguments that the page proposes, and its r
   const triangle = [["a", "b", 2], ["b", "c", 3], ["a", "c", 4], ["c", "d", 1], ["d", "e", 2]];
   const samples = [
     graph(false, [..."abcde"], triangle), graph(true, [..."abcde"], triangle),
+    // Arcs against the order of the IDs, as well as with it.
+    graph(true, [..."abcde"], [["d", "b", 2], ["b", "a", 3], ["a", "d", 4], ["b", "c", 1], ["c", "e", 2], ["e", "b", 1]]),
     graph(true, [..."abc"], [["a", "b", 2], ["b", "c", 3], ["c", "a", 4]]), graph(false, [..."abc"], [["a", "b", 2], ["b", "c", 3], ["a", "c", 4]]),
     graph(false, [..."abcd"], [["a", "b", 2], ["b", "c", 3], ["c", "d", 4]]),
     graph(true, ["a", "b"], [["a", "b", 2], ["a", "b", 3]], { multigraph: true }),
@@ -362,11 +364,15 @@ check("every algorithm runs with the arguments that the page proposes, and its r
   for (const name of algorithms) {
     let runs = 0;
     for (const rec of samples) {
-      const ids = cg.content(rec.snapshot).nodes.map((n) => n.id);
+      const { nodes, edges } = cg.content(rec.snapshot);
+      const ids = nodes.map((n) => n.id);
+      const present = new Set(edges.map((e) => edgeKey(e.u, e.v, rec.directed)));
       for (const selected of [[], ["b"], ["b", "a"], ["b", "b"]]) {
         const args = template(name, { ids, selected, snapshot: rec.snapshot });
         try {
-          drawn(rec, name, args);
+          const { edges: marked, path } = drawn(rec, name, args);
+          // What is marked as an edge is one, and points the right way.
+          for (const key of [...marked, ...pathEdges(path, rec.directed)]) assert.ok(present.has(key), `${name} marks ${key}`);
           runs += 1;
         } catch (e) {
           // Some need a tree, a graph without cycles and so on, but none misses an argument.
@@ -406,6 +412,42 @@ check("a cycle is drawn with the edge that closes it, a path without one", () =>
     assert.ok([...path].every((key) => present.has(key)), label);
     cg.release([made.snapshot]);
   }
+});
+check("pairs that need not be edges are links: dominators, by the definition of the word, and likely edges", () => {
+  const next = random(5);
+  for (let run = 0; run < 60; run++) {
+    const ids = [..."abcdefg"];
+    const arcs = new Map(Array.from({ length: 6 + next(8) }, () => [ids[next(7)], ids[next(7)]]).map(([u, v]) => [edgeKey(u, v, true), [u, v, 1]]));
+    const made = graph(true, ids, [...arcs.values()]);
+    /** The nodes that can be reached from a without passing `without`. */
+    const reached = (without) => {
+      const seen = new Set(without === "a" ? [] : ["a"]);
+      for (const x of seen) for (const [u, v] of arcs.values()) if (u === x && v !== without) seen.add(v);
+      return seen;
+    };
+    const dominators = new Map([...reached()].map((n) => [n, ids.filter((d) => d !== n && reached().has(d) && !reached(d).has(n))]));
+    // The immediate one is dominated by all others.
+    const expected = [...dominators].filter(([, list]) => list.length).map(([n, list]) => edgeKey(list.find((d) => list.every((o) => o === d || dominators.get(d).includes(o))), n, true));
+    const marks = drawn(made, "dominator_tree", { root: "a" });
+    assert.deepEqual([[...marks.links.keys()].sort(), marks.edges.size], [expected.sort(), 0], JSON.stringify([...arcs.keys()]));
+    // A search against the arcs marks arcs, one into each node that reaches the source from there.
+    const back = drawn(made, "bfs_edges", { source: "a", reverse: true });
+    assert.ok([...back.edges].every((key) => arcs.has(key)) && back.links.size === 0);
+    assert.deepEqual([...back.edges].map((key) => JSON.parse(key)[0]).sort(), cg.run(made.snapshot, "ancestors", { node: "a" }).sort());
+    cg.release([made.snapshot]);
+  }
+  const line = graph(false, [..."abcdefg"], [..."abcdef"].map((u, i) => [u, "bcdefg"[i], 1]));
+  for (const name of ["jaccard_coefficient", "adamic_adar_index", "resource_allocation_index", "preferential_attachment"]) {
+    const scores = new Map(cg.run(line.snapshot, name, {}).map(([u, v, score]) => [edgeKey(u, v, false), score]));
+    const { links, edges, label } = drawn(line, name, {});
+    const best = [...links.keys()].map((key) => scores.get(key));
+    assert.deepEqual([links.size, edges.size, label], [10, 0, `${name}: the best 10 of 15 pairs`]);
+    assert.ok(Math.min(...best) >= Math.max(...[...scores].filter(([key]) => !links.has(key)).map(([, score]) => score)), name);
+    assert.deepEqual([...links.values()], best.map(formatNumber));
+    const given = drawn(line, name, { pairs: [["c", "a"], ["a", "b"]] });
+    assert.deepEqual([[...given.links.keys()].sort(), given.label], [['["a","b"]', '["a","c"]'], name]);
+  }
+  cg.release([line.snapshot]);
 });
 check("flows mark the edges they use, their direction and the amounts of every commodity", () => {
   const line = graph(false, [..."abcd"], [["a", "b", 2], ["b", "c", 3], ["c", "d", 5]]);
