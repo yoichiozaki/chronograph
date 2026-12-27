@@ -224,7 +224,7 @@ fn searches_count_only_the_entries_they_examine() {
     assert_eq!(s.scanned_edges, 3, "{s:?}");
     // Closing a 3,000-node chain: neither end is a source or a sink (one entry each shows it),
     // and the arc spans the whole topological order, so its ordered search may examine at most
-    // max(1024, (bound + m) / 64) = 1,024 entries; it walks the chain until they are spent, and
+    // max(1024, (n + m) / 64) = 1,024 entries; it walks the chain until they are spent, and
     // the list it could not reserve is not counted.
     let names: Vec<String> = (0..3_000).map(|i| format!("c{i:04}")).collect();
     let refs: Vec<&str> = names.iter().map(String::as_str).collect();
@@ -246,35 +246,83 @@ fn searches_count_only_the_entries_they_examine() {
 #[test]
 fn bypasses_are_searched_from_the_cheaper_end() {
     // A hub with arcs to and from 3,000 leaves, one of which has arcs to and from z as well. When
-    // the hub's arc to it goes, the search reads the one arc into the leaf and the first of the
-    // two into z, which comes from the hub, instead of the hub's 3,000 arcs: they exceed the
-    // budget of (3,002 + 6,003) / 4 = 2,251 entries.
+    // the hub's arc to it goes, the search reads the one arc into the leaf and those into z up to
+    // the one from the hub, instead of the hub's 3,000 arcs: they exceed the budget of
+    // (3,002 + 6,003) / 4 = 2,251 entries.
     let leaves: Vec<String> = (1..3_000).map(|i| format!("x{i:04}")).collect();
-    // The build starts at the node that a dropped branch interned first, so either the leaf has
-    // lost its parent in the certificate, or the hub. The first attempt is to find another one:
-    // the leaf has one candidate, and the hub's list may use half of the budget.
-    for (order, repair) in [(["hub", "leaf"], 1), (["leaf", "hub"], 2_251 / 2)] {
-        let root = Graph::directed().commit("root");
-        root.branch().add_nodes(order).unwrap();
-        let mut g = root.branch();
-        g.add_nodes(["hub", "leaf", "z"]).unwrap();
-        g.add_nodes(&leaves).unwrap();
-        let spokes = leaves.iter().map(|x| ("hub", x.as_str()));
-        for (u, v) in spokes.chain([("hub", "leaf"), ("hub", "z"), ("leaf", "z")]) {
-            g.add_edges([(u, v, 1), (v, u, 1)]).unwrap();
+    // The build starts at the smallest ID, so either the leaf has lost its parent in the
+    // certificate, or the hub. The first attempt is to find another one: the leaf has one
+    // candidate, and of the hub's list a repair reads 64 entries more than the leaf has. The
+    // branch that interned the two first, and was dropped, changes nothing.
+    for (leaf, repair, search) in [("leaf", 1, 2), ("a leaf", 64 + 1, 3)] {
+        for order in [["hub", leaf], [leaf, "hub"]] {
+            let root = Graph::directed().commit("root");
+            root.branch().add_nodes(order).unwrap();
+            let mut g = root.branch();
+            g.add_nodes(["hub", leaf, "z"]).unwrap();
+            g.add_nodes(&leaves).unwrap();
+            let spokes = leaves.iter().map(|x| ("hub", x.as_str()));
+            for (u, v) in spokes.chain([("hub", leaf), ("hub", "z"), (leaf, "z")]) {
+                g.add_edges([(u, v, 1), (v, u, 1)]).unwrap();
+            }
+            let star = g.commit("star");
+            let index = StrongComponents::build_with(&star, UpdatePolicy::Dynamic).unwrap();
+            g.remove_edge("hub", leaf).unwrap();
+            let moved = index.at(&g.commit("cut")).unwrap();
+            let s = moved.stats();
+            assert_eq!(
+                (s.mode, s.verified_removals, s.tree_repairs),
+                (UpdateMode::Incremental, 1, 0),
+                "{order:?}: {s:?}"
+            );
+            assert_eq!(s.scanned_edges, repair + search, "{order:?}: {s:?}");
+            assert_eq!(moved.component_count(), 1);
         }
-        let index = StrongComponents::build_with(&g.commit("star"), UpdatePolicy::Dynamic).unwrap();
-        g.remove_edge("hub", "leaf").unwrap();
-        let moved = index.at(&g.commit("cut")).unwrap();
-        let s = moved.stats();
-        assert_eq!(
-            (s.mode, s.verified_removals, s.tree_repairs),
-            (UpdateMode::Incremental, 1, 0),
-            "{order:?}: {s:?}"
-        );
-        assert_eq!(s.scanned_edges, repair + 2, "{order:?}: {s:?}");
-        assert_eq!(moved.component_count(), 1);
     }
+}
+
+#[test]
+fn repairs_at_many_hubs_leave_the_budget_alone() {
+    // 30 hubs, each with arcs to and from 500 leaves. The arc from each hub to its first leaf
+    // goes; the last leaf leads there, too. A dropped branch interned the hubs first or the leaves.
+    // The certificates that it decided about let every hub read its whole list once and spend half
+    // of what was left of the budget, so that one order needed a rebuild.
+    let hubs: Vec<String> = (0..30).map(|h| format!("hub{h}")).collect();
+    let leaves: Vec<String> = (0..500).map(|i| format!("leaf{i:03}")).collect();
+    let mut outcomes = Vec::new();
+    for hubs_first in [true, false] {
+        let root = Graph::directed().commit("root");
+        let mut dropped = root.branch();
+        if hubs_first {
+            dropped.add_nodes(&hubs).unwrap();
+        }
+        let mut g = root.branch();
+        for (h, hub) in hubs.iter().enumerate() {
+            let leaves: Vec<String> = leaves.iter().map(|x| format!("h{h}_{x}")).collect();
+            dropped.add_nodes(&leaves).unwrap();
+            g.add_node(hub).unwrap();
+            g.add_nodes(&leaves).unwrap();
+            let spokes = leaves.iter().map(String::as_str);
+            g.add_edges(spokes.clone().map(|x| (hub.as_str(), x, 1)))
+                .unwrap();
+            g.add_edges(spokes.map(|x| (x, hub.as_str(), 1))).unwrap();
+            g.add_edge(&leaves[499], &leaves[0], 1).unwrap();
+        }
+        dropped.commit("dropped");
+        let index =
+            StrongComponents::build_with(&g.commit("stars"), UpdatePolicy::Dynamic).unwrap();
+        for (h, hub) in hubs.iter().enumerate() {
+            g.remove_edge(hub, &format!("h{h}_leaf000")).unwrap();
+        }
+        let moved = index.at(&g.commit("cut")).unwrap();
+        let mut stats = moved.stats().clone();
+        assert_eq!(stats.mode, UpdateMode::Incremental, "{stats:?}");
+        assert_eq!(moved.component_count(), 30);
+        assert!(stats.scanned_edges <= 30 * (64 + 4), "{stats:?}");
+        stats.copied_blocks = 0;
+        outcomes.push(stats);
+    }
+    assert_eq!(outcomes[0], outcomes[1]);
 }
 
 #[test]
@@ -390,7 +438,7 @@ fn wide_insertions_with_small_searches_stay_incremental() {
     // 400 chains of 100 nodes, then one chain of 4,000. The build orders each chain
     // contiguously, so an arc from the end of the first short chain to the start of the last
     // spans almost the whole topological order: its searches get the budget of wide arcs,
-    // max(1024, (bound + m) / 64) = 1,368 entries, but only walk the two chains.
+    // max(1024, (n + m) / 64) = 1,368 entries, but only walk the two chains.
     let mut g = Graph::directed();
     let mut chains: Vec<Vec<String>> = (0..400)
         .map(|c| (0..100).map(|i| format!("s{c:03}n{i:02}")).collect())

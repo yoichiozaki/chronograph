@@ -488,10 +488,12 @@ fn impossible_products_raise_size_errors() {
         complete_graph(300, false).unwrap(),
         empty_graph(300_000, false).unwrap(),
     );
-    assert_eq!(
-        lexicographic_product(&dense, &more, ",").unwrap_err(),
-        edges
-    );
+    // A self-loop joins all nodes of its copy of the second factor.
+    let names: Vec<String> = (0..300).map(|i| i.to_string()).collect();
+    let loops: Vec<(&str, &str, u64)> = names.iter().map(|v| (&**v, &**v, 1)).collect();
+    for first in [&dense, &graph(false, &loops)] {
+        assert_eq!(lexicographic_product(first, &more, ",").unwrap_err(), edges);
+    }
     // Two terabytes: nothing refuses them where the system promises memory that it does not have,
     // as macOS does.
     if Vec::<u8>::new().try_reserve_exact(1 << 40).is_err() {

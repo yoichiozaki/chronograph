@@ -148,10 +148,11 @@ along a path are added exactly and the sum becomes a float once; other costs add
 in Python. Bellman–Ford and Johnson compare path costs exactly, whatever the mixture, so a
 reachable cycle is negative exactly when its costs add up to less than zero, even where float
 sums would round the difference away (NetworkX's float comparisons miss such cycles). Dijkstra
-compares float sums, and exact ones if every cost is a whole number and a path can cost more than
-`2**53`. The spanning forests compare the costs of the edges exactly. A cost whose float sum leaves
-the `float` range raises `LimitExceededError` where it is reported; the path functions still
-return such a path.
+does so, too, if the whole numbers along a path can add up to more than `2**53`, that is if the
+largest one times the number of nodes does; otherwise it compares float sums, which hold every
+sum of whole numbers. The spanning forests compare the costs of the edges exactly. A cost whose
+float sum leaves the `float` range raises `LimitExceededError` where it is reported; the path
+functions still return such a path.
 
 | Function | Method | Cost |
 |---|---|---|
@@ -439,7 +440,7 @@ assert abs(alg.algebraic_connectivity(pairs, weighted=True) - 1) < 1e-15
 | Function | Method | Cost |
 |---|---|---|
 | `random_walks`, `node2vec_walks` | Uniform or weighted walks (DeepWalk); node2vec's `p`/`q` second-order bias, recomputed over the current node's neighbors at every step (seeded) | `O(n + m + walks · length · log Δ)`; node2vec `O(n + m + walks · length · Δ log Δ)` |
-| `approximate_personalized_pagerank` | Andersen–Chung–Lang push on the lazy walk; residual below `epsilon · d(v)`; `alpha` in `(0, 1]` with `1 - alpha` rounding below 1 (`ConvergenceError` if rounding stalls the pushes past twice the bound, `LimitExceededError` if they are more than `2**32`, at once where that is certain) | at most `1 / (epsilon · alpha)` pushes, on a small graph about `n ln(1 / epsilon) / alpha` |
+| `approximate_personalized_pagerank` | Andersen–Chung–Lang push on the lazy walk; residual below `epsilon · d(v)`; `alpha` in `(0, 1]` with `1 - alpha` rounding below 1 (`LimitExceededError` if it takes more than `2**32` pushes, at once where that is certain) | at most `1 / (epsilon · alpha)` pushes, on a small graph about `n ln(1 / epsilon) / alpha` |
 | `sweep_cut`, `pagerank_nibble` | Best-conductance prefix of a score order; PageRank-Nibble local cluster (the push above, then a sweep) | `O(Σ d(v) + k log k)` for the sweep |
 
 ## Planarity and layouts

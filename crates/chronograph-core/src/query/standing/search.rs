@@ -49,6 +49,8 @@ use super::state::Untouched;
 use super::view::HandleView;
 use crate::attrs::Attrs;
 use crate::error::Error;
+use crate::graph::Snapshot;
+use crate::order::IdOrder;
 
 /// Why a search stopped early.
 pub(crate) enum Stop {
@@ -69,27 +71,34 @@ impl From<Error> for Stop {
 pub(crate) type Res<T> = std::result::Result<T, Stop>;
 
 /// The elements whose state, as far as the query reads it, differs between the two versions of
-/// an update (sorted, so that searches run in a fixed order).
+/// an update, in ID order (see [`crate::order`]).
 #[derive(Default)]
 pub(crate) struct Changed {
     pub(crate) nodes: Vec<u32>,
-    /// Storage keys of edges (the smaller handle first if undirected).
+    /// Undirected edges begin with the smaller ID.
     pub(crate) edges: Vec<(u32, u32)>,
     node_set: HashSet<u32>,
+    /// Storage keys of the edges (the smaller handle first if undirected).
     edge_set: HashSet<(u32, u32)>,
 }
 
 impl Changed {
-    pub(crate) fn new(mut nodes: Vec<u32>, mut edges: Vec<(u32, u32)>) -> Self {
-        nodes.sort_unstable();
-        nodes.dedup();
-        edges.sort_unstable();
-        edges.dedup();
+    /// Of an update to `target`, given the storage keys of the edges.
+    pub(crate) fn new(
+        node_set: HashSet<u32>,
+        edge_set: HashSet<(u32, u32)>,
+        target: &Snapshot,
+    ) -> Self {
+        let mut nodes: Vec<u32> = node_set.iter().copied().collect();
+        let mut edges: Vec<(u32, u32)> = edge_set.iter().copied().collect();
+        let order = IdOrder::new(target, nodes.len() + edges.len());
+        order.sort(&mut nodes);
+        order.sort_edges(&mut edges, target.is_directed());
         Changed {
-            node_set: nodes.iter().copied().collect(),
-            edge_set: edges.iter().copied().collect(),
             nodes,
             edges,
+            node_set,
+            edge_set,
         }
     }
 

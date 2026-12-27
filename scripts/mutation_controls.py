@@ -68,8 +68,10 @@ DOMINATORS = "crates/chronograph-core/src/dominators.rs"
 GRAPH = "crates/chronograph-core/src/graph.rs"
 ADJACENCY = "crates/chronograph-core/src/adjacency.rs"
 SYMBOLS = "crates/chronograph-core/src/symbols.rs"
+ORDER = "crates/chronograph-core/src/order.rs"
 DIFF = "crates/chronograph-core/src/diff.rs"
 REAL = "crates/chronograph-core/src/algorithms/real.rs"
+OPERATORS = "crates/chronograph-core/src/algorithms/operators.rs"
 TEMPORAL = "crates/chronograph-core/src/algorithms/temporal.rs"
 REPO = "crates/chronograph-core/src/repo.rs"
 GC = "crates/chronograph-core/src/repo/gc.rs"
@@ -271,7 +273,10 @@ MUTATIONS = [
     Mutation(
         "removal inside a strong component trusted without a bypass",
         STRONG,
-        "                Reach::Disconnected => {\n                    recompute.insert(root);\n                }",
+        "                Reach::Disconnected => {\n"
+        "                    hit.insert(root);\n"
+        "                    recompute.push(root);\n"
+        "                }",
         "                Reach::Disconnected => self.stats.verified_removals += 1,",
         "strong_components_split_when_a_cycle_is_cut",
     ),
@@ -366,6 +371,23 @@ MUTATIONS = [
         "                if !g.directed && u != v {\n                    out.set(",
         "                if false && !g.directed && u != v {\n                    out.set(",
         "undirected_costs_apply_in_both_directions",
+    ),
+    Mutation(
+        "one fractional cost makes Dijkstra compare rounded sums of large whole numbers",
+        REAL,
+        "        out.large_integers = largest * g.n() as f64 > WHOLE_FLOATS as f64;\n",
+        "        out.large_integers = largest * g.n() as f64 > WHOLE_FLOATS as f64\n"
+        "            && out.float.iter().all(|c| c.trunc() == *c);\n",
+        "dijkstra_adds_large_integers_exactly_beside_fractions",
+        target="real_weights",
+    ),
+    Mutation(
+        "the size check of a graph product ignores what self-loops add",
+        OPERATORS,
+        "    let (la, lb) = (a.edges as u128 - ea, b.edges as u128 - eb);\n",
+        "    let (la, lb) = (0, 0);\n",
+        "algorithms::operators::tests::sizes_are_known_in_advance",
+        target="lib",
     ),
     Mutation(
         "contacts of one instant are scanned once (no same-instant chains)",
@@ -860,6 +882,38 @@ MUTATIONS = [
         "only_sources_and_sinks_move_without_a_search",
     ),
     Mutation(
+        "a certificate repair reads the whole list of a hub",
+        STRONG,
+        "        for a in adj.iter().take(reads.min(half)) {",
+        "        for a in adj.iter().take(half) {",
+        "repairs_at_many_hubs_leave_the_budget_alone",
+        target="strong_components",
+    ),
+    Mutation(
+        "strong components are searched from the nodes in the order of their handles",
+        STRONG,
+        "            snapshot.nodes_by_id(),\n",
+        "            state.nodes.iter().map(|(h, _)| h as Handle),\n",
+        "tests::indexes_do_the_same_work_whatever_discarded_branches_interned",
+        target="lib",
+    ),
+    Mutation(
+        "indexes process changes in the order of their handles",
+        ORDER,
+        "            Some(ranks) => ranks[a as usize].cmp(&ranks[b as usize]),",
+        "            Some(_) => a.cmp(&b),",
+        "tests::indexes_do_the_same_work_whatever_discarded_branches_interned",
+        target="lib",
+    ),
+    Mutation(
+        "a work budget grows with the handles that discarded branches took",
+        CORES,
+        "            budget: budget(state.node_count() + 2 * state.edge_count, 4096),",
+        "            budget: budget(state.bound + 2 * state.edge_count, 4096),",
+        "tests::indexes_do_the_same_work_whatever_discarded_branches_interned",
+        target="lib",
+    ),
+    Mutation(
         "a zero flow continued as an incremental update once the sink is reachable",
         FLOW,
         "                Reuse::Sink if zero => {",
@@ -1041,10 +1095,18 @@ MUTATIONS = [
     Mutation(
         "the conservative Datalog policy takes a label for deleted that the other label attribute still provides",
         DATALOG_EDB,
-        "                .find(|l| !after.contains(l))",
-        "                .find(|_| after.len() < usize::MAX)",
+        "before.into_iter().find(|l| !after.contains(l))?;",
+        "before.into_iter().find(|_| after.len() < usize::MAX)?;",
         "conservative_rebuilds_follow_the_facts_that_commits_delete",
         target="datalog",
+    ),
+    Mutation(
+        "a Datalog build numbers the values of an undirected edge at its smaller handle",
+        DATALOG_EDB,
+        "                if s.is_directed() || names.get(h) <= names.get(a.node) {",
+        "                if s.is_directed() || h <= a.node {",
+        "tests::declarative_indexes_do_the_same_work_whatever_discarded_branches_interned",
+        target="lib",
     ),
     Mutation(
         "Datalog results cached by version depth (shared sibling state)",
@@ -1330,8 +1392,8 @@ MUTATIONS = [
     Mutation(
         "the conservative standing-query policy maintains removals without reporting a rebuild",
         STANDING_API,
-        "first_removal(&path, &target.names(), &query.reads)",
-        "first_removal(&path, &target.names(), &query.reads).filter(|_| false)",
+        "first_removal(&path, target, &query.reads)",
+        "first_removal(&path, target, &query.reads).filter(|_| false)",
         "standing_conservative_policy_rebuilds_after_a_removal",
     ),
     Mutation(
