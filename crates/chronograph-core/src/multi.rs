@@ -52,6 +52,7 @@ use crate::cancel::{self, Ticker};
 use crate::diff::GraphDiff;
 use crate::error::{Error, Result};
 use crate::graph::{Graph, Snapshot, edge_target};
+use crate::merge::Nodes;
 use crate::symbols::{Handle, NamesView};
 use crate::version::{CommitDelta, Lineage, VersionId};
 
@@ -708,7 +709,10 @@ impl Graph {
     /// the same node and attribute changes (records are attributes), and projected edges derived
     /// from this workspace's parallel edges after the record changes. Edge changes in `changes`
     /// must accompany record changes of the same pair.
-    pub(crate) fn plan_multi(&self, changes: &GraphDiff) -> Result<GraphDiff> {
+    ///
+    /// Where `nodes` follow from the edges, a record change that is in conflict brings and takes no
+    /// edge. (Otherwise it does, so that the nodes that it needs are reported as well.)
+    pub(crate) fn plan_multi(&self, changes: &GraphDiff, nodes: Nodes) -> Result<GraphDiff> {
         let ticker = Ticker::new();
         let directed = self.is_directed();
         let pair = |u: &Arc<str>, v: &Arc<str>| {
@@ -718,7 +722,7 @@ impl Graph {
                 (v.clone(), u.clone())
             }
         };
-        type RecordChanges<'a> = Vec<(&'a Arc<str>, &'a Option<Value>)>;
+        type RecordChanges<'a> = Vec<(&'a Arc<str>, &'a Option<Value>, &'a Option<Value>)>;
         let mut pairs: BTreeMap<(Arc<str>, Arc<str>), RecordChanges<'_>> = BTreeMap::new();
         for (u, v, k, before, after) in &changes.edge_attr_changes {
             ticker.tick();
@@ -730,7 +734,10 @@ impl Graph {
                     )));
                 }
             }
-            pairs.entry(pair(u, v)).or_default().push((k, after));
+            pairs
+                .entry(pair(u, v))
+                .or_default()
+                .push((k, before, after));
         }
         let mut listed = HashSet::new();
         let edges = changes
@@ -762,17 +769,22 @@ impl Graph {
             ticker.tick();
             let connected = self.has_node(&u) && self.has_node(&v) && self.has_edge(&u, &v);
             let mut weights: BTreeMap<Arc<str>, u64> = BTreeMap::new();
-            let now = if connected {
-                for (k, value) in self.edge_attrs(&u, &v)?.iter() {
+            let (now, held) = if connected {
+                let held = self.edge_attrs(&u, &v)?;
+                for (k, value) in held.iter() {
                     if let Some((w, _)) = decode_record(value) {
                         weights.insert(k.clone(), w);
                     }
                 }
-                Some(self.weight(&u, &v)?)
+                (Some(self.weight(&u, &v)?), held)
             } else {
-                None
+                (None, empty_attrs())
             };
-            for (k, after) in records {
+            for (k, before, after) in records {
+                let ours = held.get(k);
+                if nodes == Nodes::Implied && ours != before.as_ref() && ours != after.as_ref() {
+                    continue;
+                }
                 match after.as_ref().and_then(decode_record) {
                     Some((w, _)) => weights.insert(k.clone(), w),
                     None => weights.remove(k),

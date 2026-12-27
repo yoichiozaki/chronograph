@@ -15,7 +15,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PyString};
 
 use crate::cancel::{self, Compute, list};
-use crate::{IntoPyResult, PyGraph, PySnapshot, arg, cannot_pickle, to_py_err, type_name};
+use crate::{IntoPyResult, PyGraph, PySnapshot, arg, cannot_pickle, rule, to_py_err, type_name};
 
 fn parse_id(id: &str) -> PyResult<core::CommitId> {
     id.parse::<core::CommitId>().py()
@@ -406,17 +406,23 @@ impl PyRepository {
     /// merge, are recognized by their IDs and not replayed, a merge is made again, and a snapshot
     /// that has merged the tip is published as it is. If the ref was deleted meanwhile, RefConflictError
     /// (``actual`` is None) and it stays deleted: publish with ``base=None`` to create it again.
-    /// Use ``update`` for read-modify-write. Returns the published version.
-    #[pyo3(signature = (name, snapshot, *, base))]
+    /// Use ``update`` for read-modify-write. ``implied_nodes=True`` lets nodes follow from their edges
+    /// in a replay (see ``Graph.apply_diff``). Always pass it for RDF: then two writers conflict only
+    /// if they have changed the same triple in different ways. Returns the published version.
+    #[pyo3(signature = (name, snapshot, *, base, implied_nodes = false))]
     fn publish(
         &self,
         py: Python<'_>,
         name: &str,
         snapshot: PyRef<'_, PySnapshot>,
         base: Option<&str>,
+        implied_nodes: bool,
     ) -> PyResult<PySnapshot> {
         let (base, snap, repo) = (parse_opt(base)?, snapshot.inner.clone(), &self.inner);
-        let inner = py.compute(move || repo.publish(name, &snap, base)).py()?;
+        let nodes = rule(implied_nodes);
+        let inner = py
+            .compute(move || repo.publish_with(name, &snap, base, nodes))
+            .py()?;
         Ok(PySnapshot { inner })
     }
 
@@ -457,14 +463,17 @@ impl PyRepository {
     /// changes are combined, ReplayConflictError if they conflict); nothing is written if
     /// nothing changed (for a ref that does not exist: if the block neither edited the graph nor
     /// committed it), and nothing at all if the block raises. ``Transaction.snapshot`` is the
-    /// published version afterwards.
-    #[pyo3(signature = (name, *, message = "", timestamp = None, directed = None))]
+    /// published version afterwards. ``implied_nodes`` is that of ``publish``: always True for RDF.
+    #[pyo3(signature = (
+        name, *, message = "", timestamp = None, directed = None, implied_nodes = false
+    ))]
     fn transaction(
         slf: &Bound<'_, Self>,
         name: String,
         message: &str,
         #[pyo3(from_py_with = arg::timestamp)] timestamp: Option<i64>,
         directed: Option<bool>,
+        implied_nodes: bool,
     ) -> PyResult<PyTransaction> {
         Ok(PyTransaction {
             repo: slf.clone().unbind(),
@@ -472,6 +481,7 @@ impl PyRepository {
             message: message.to_owned(),
             timestamp,
             directed,
+            nodes: rule(implied_nodes),
             state: TxState::Ready,
         })
     }
@@ -953,6 +963,7 @@ pub(crate) struct PyTransaction {
     message: String,
     timestamp: Option<i64>,
     directed: Option<bool>,
+    nodes: core::Nodes,
     state: TxState,
 }
 
@@ -1016,6 +1027,7 @@ impl PyTransaction {
         }
         let repo = &self.repo.get().inner;
         let (name, message, timestamp) = (&self.name, &self.message, self.timestamp);
+        let nodes = self.nodes;
         let publish = |workspace: &mut core::Graph| {
             py.compute(move || -> core::Result<Option<core::Snapshot>> {
                 // A new ref whose block neither edited nor committed: nothing to publish.
@@ -1034,9 +1046,10 @@ impl PyTransaction {
                 };
                 match &base {
                     Some(b) if b.version_id() == next.version_id() => Ok(Some(next)),
-                    _ => repo
-                        .publish(name, &next, base.as_ref().map(|b| b.commit_id()))
-                        .map(Some),
+                    base => {
+                        let base = base.as_ref().map(core::Snapshot::commit_id);
+                        repo.publish_with(name, &next, base, nodes).map(Some)
+                    }
                 }
             })
             .py()

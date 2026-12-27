@@ -1,18 +1,35 @@
 //! Applying change sets to workspaces, and three-way merges of versions (see
-//! [`Graph::apply_diff`] for the rules).
+//! [`Graph::apply_diff`] and [`Graph::apply_diff_with`] for the rules).
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
 use crate::attrs::{Value, check_value};
-use crate::cancel;
+use crate::cancel::{self, Ticker};
 use crate::diff::GraphDiff;
 use crate::error::{AttrTarget, Error, Result};
 use crate::graph::{Graph, Merging, Snapshot, edge_target, node_target};
 use crate::merge_base::incoming;
 use crate::rewrite::merge_again;
 use crate::version::{VersionId, VersionMeta, best_common};
+
+/// Whether nodes are entities of their own or follow from their edges, for the functions that apply
+/// changes with the three-way rule: [`Graph::apply_diff_with`], [`merge_with`],
+/// [`merge_changes_with`], [`crate::rebase_with`], [`crate::amend_with`], [`crate::revert_with`] and
+/// [`crate::Repository::publish_with`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Nodes {
+    /// Nodes are entities of their own. One is there until a change removes it, and removing a node
+    /// that the other side links to is a conflict. The functions without this parameter do that.
+    #[default]
+    Explicit,
+    /// Nodes are implied by their edges, as the terms of RDF ([`crate::rdf`]) are by their triples: an
+    /// edge brings its ends, and a node goes with its last edge. So only what the two sides have done
+    /// with edges and attributes counts, and no conflict is about a node
+    /// ([`Graph::apply_diff_with`] has the whole rule).
+    Implied,
+}
 
 /// One reason a change set cannot be applied (see [`Graph::apply_diff`] and [`merge()`]).
 ///
@@ -169,6 +186,21 @@ impl fmt::Display for Conflict {
 /// One edge entry of a change set: `(u, v, before, after)`.
 type EdgeEntry<'a> = (&'a str, &'a str, Option<u64>, Option<u64>);
 
+/// What a change set does to a workspace: batches in the order in which they apply, or the reasons
+/// not to. An entry that is in conflict is in none of the batches.
+struct Plan<'a> {
+    conflicts: Vec<Conflict>,
+    add_nodes: Vec<&'a str>,
+    remove: Vec<(&'a str, &'a str)>,
+    reweight: Vec<(&'a str, &'a str, u64)>,
+    add: Vec<(&'a str, &'a str, u64)>,
+    node_sets: Vec<(&'a str, &'a str, Value)>,
+    node_unsets: Vec<(&'a str, &'a str)>,
+    edge_sets: Vec<(&'a str, &'a str, &'a str, Value)>,
+    edge_unsets: Vec<(&'a str, &'a str, &'a str)>,
+    remove_nodes: Vec<&'a str>,
+}
+
 impl Graph {
     /// Applies a change set (usually a [`GraphDiff`] from [`crate::diff`] or [`merge_changes`]) to
     /// the working state with the usual three-way rule, key by key, where each changed node or edge
@@ -193,6 +225,8 @@ impl Graph {
     /// fails with `DuplicateNode` / `DuplicateEdge` / `DuplicateAttribute`, an empty node ID with
     /// `EmptyNodeId`.
     ///
+    /// For a graph that holds RDF, use [`Graph::apply_diff_with`] and [`Nodes::Implied`].
+    ///
     /// ```
     /// use chronograph_core::{Graph, diff};
     ///
@@ -209,11 +243,76 @@ impl Graph {
     /// # Ok::<(), chronograph_core::Error>(())
     /// ```
     pub fn apply_diff(&mut self, changes: &GraphDiff) -> Result<()> {
+        self.apply_diff_with(changes, Nodes::Explicit)
+    }
+
+    /// [`Graph::apply_diff`], and `nodes` tells whether nodes are implied by their edges. Always say
+    /// so ([`Nodes::Implied`]) for a graph that holds RDF.
+    ///
+    /// Then weights, parallel edges and attributes follow the same rule with the same conflicts, and
+    /// nodes follow from them:
+    ///
+    /// * an edge that the change adds or keeps brings its ends, and an attribute that it sets brings
+    ///   its node;
+    /// * a node that the change removes goes if it has no edge and no attribute afterwards, and stays
+    ///   otherwise;
+    /// * a node that the change does not mention goes, too, if the change takes the last edge or
+    ///   attribute that it has.
+    ///
+    /// So no conflict is about a node ([`Conflict::MissingEndpoint`], [`Conflict::NodeInUse`], and
+    /// [`Conflict::MissingAttributeTarget`] and [`Conflict::AttributesInUse`] without a `v`). A node
+    /// that stood alone before, without edges and attributes, stays unless the change removes it, and
+    /// one that the change adds is there afterwards, with or without an edge.
+    ///
+    /// ```
+    /// use chronograph_core::{Conflict, Error, Graph, Nodes, diff};
+    ///
+    /// let mut g = Graph::directed();
+    /// g.add_nodes(["a", "b", "c"])?;
+    /// g.add_edges([("a", "b", 1), ("a", "c", 1)])?;
+    /// let base = g.commit("base");
+    /// let mut other = base.branch();
+    /// other.remove_node("b")?;
+    /// let patch = diff(&base, &other.commit("nothing about b"))?;
+    ///
+    /// let mut w = base.branch();
+    /// w.add_edge("b", "c", 1)?;
+    /// w.remove_edge("a", "c")?;
+    /// let refused = w.apply_diff(&patch);
+    /// assert!(matches!(refused, Err(Error::MergeConflict(c)) if matches!(c[..], [Conflict::NodeInUse { .. }])));
+    /// w.apply_diff_with(&patch, Nodes::Implied)?;
+    /// assert_eq!(w.commit("both").edges(), [("b".into(), "c".into(), 1)]);
+    /// assert!(!w.has_node("a")); // its last edge is gone
+    /// # Ok::<(), chronograph_core::Error>(())
+    /// ```
+    pub fn apply_diff_with(&mut self, changes: &GraphDiff, nodes: Nodes) -> Result<()> {
         if self.lineage.multi && !self.unlocked {
             // Parallel edges are records; the projected edges follow from them.
-            let plan = self.plan_multi(changes)?;
-            return self.unlocked(|g| g.apply_diff(&plan));
+            let plan = self.plan_multi(changes, nodes)?;
+            return self.unlocked(|g| g.apply_diff_with(&plan, nodes));
         }
+        let plan = self.plan(changes, nodes)?;
+        if !plan.conflicts.is_empty() {
+            return Err(Error::MergeConflict(plan.conflicts));
+        }
+
+        // Apply: every batch below is valid by construction; the transaction keeps the call
+        // all-or-nothing regardless.
+        self.transaction(|g| {
+            g.add_nodes(plan.add_nodes)?;
+            g.remove_edges(plan.remove)?;
+            g.set_weights(plan.reweight)?;
+            g.add_edges(plan.add)?;
+            g.set_node_attrs(plan.node_sets)?;
+            g.remove_node_attrs(plan.node_unsets)?;
+            g.set_edge_attrs(plan.edge_sets)?;
+            g.remove_edge_attrs(plan.edge_unsets)?;
+            g.remove_nodes(plan.remove_nodes)
+        })
+    }
+
+    /// Compares a change set with the workspace, whose edges it may change ([`Graph::plan_multi`]).
+    fn plan<'a>(&self, changes: &'a GraphDiff, nodes: Nodes) -> Result<Plan<'a>> {
         let directed = self.is_directed();
         let key = |u: &str, v: &str| -> (String, String) {
             if directed || u <= v {
@@ -332,7 +431,7 @@ impl Graph {
                 conflicting.insert(key(u, v));
                 continue;
             }
-            if after.is_some() {
+            if after.is_some() && nodes == Nodes::Explicit {
                 kept.insert(key(u, v));
                 // Every distinct missing endpoint is its own conflict (a self-loop's once).
                 let ends: &[&str] = if u == v { &[u] } else { &[u, v] };
@@ -399,7 +498,7 @@ impl Graph {
                 continue;
             }
             match after {
-                Some(_) if !exists_after(n) => {
+                Some(_) if nodes == Nodes::Explicit && !exists_after(n) => {
                     conflicts.push(Conflict::MissingAttributeTarget {
                         u: n.to_string(),
                         v: None,
@@ -412,7 +511,7 @@ impl Graph {
                 Some(_) => {}
                 None => {
                     node_keys_handled.insert((n, k));
-                    if ours.is_some() && exists_after(n) {
+                    if ours.is_some() && (nodes == Nodes::Implied || exists_after(n)) {
                         node_unsets.push((n, k));
                     }
                 }
@@ -476,12 +575,26 @@ impl Graph {
             }
         }
 
-        let mut add_nodes = Vec::new();
-        let mut remove_nodes = Vec::new();
+        let mut plan = Plan {
+            conflicts,
+            add_nodes: Vec::new(),
+            remove,
+            reweight,
+            add,
+            node_sets,
+            node_unsets,
+            edge_sets,
+            edge_unsets,
+            remove_nodes: Vec::new(),
+        };
+        if nodes == Nodes::Implied {
+            self.follow_edges(changes, &mut plan);
+            return Ok(plan);
+        }
         for n in &changes.added_nodes {
             cancel::poll();
             if self.find(n).is_none() {
-                add_nodes.push(&**n);
+                plan.add_nodes.push(&**n);
             }
         }
         for n in &changes.removed_nodes {
@@ -514,39 +627,92 @@ impl Graph {
             // Incident edges and attributes the change keeps are independent reasons not to remove
             // the node; each is reported.
             if remaining.is_empty() && lost.is_empty() {
-                remove_nodes.push(&**n);
+                plan.remove_nodes.push(&**n);
             }
             if !remaining.is_empty() {
-                conflicts.push(Conflict::NodeInUse {
+                plan.conflicts.push(Conflict::NodeInUse {
                     node: n.to_string(),
                     edges: remaining.into_iter().collect(),
                 });
             }
             if !lost.is_empty() {
-                conflicts.push(Conflict::AttributesInUse {
+                plan.conflicts.push(Conflict::AttributesInUse {
                     u: n.to_string(),
                     v: None,
                     keys: lost,
                 });
             }
         }
-        if !conflicts.is_empty() {
-            return Err(Error::MergeConflict(conflicts));
-        }
+        Ok(plan)
+    }
 
-        // Apply: every batch below is valid by construction; the transaction keeps the call
-        // all-or-nothing regardless.
-        self.transaction(|g| {
-            g.add_nodes(add_nodes)?;
-            g.remove_edges(remove)?;
-            g.set_weights(reweight)?;
-            g.add_edges(add)?;
-            g.set_node_attrs(node_sets)?;
-            g.remove_node_attrs(node_unsets)?;
-            g.set_edge_attrs(edge_sets)?;
-            g.remove_edge_attrs(edge_unsets)?;
-            g.remove_nodes(remove_nodes)
-        })
+    /// The nodes that come and those that go with a change set, sorted, if they follow from its edges
+    /// and attributes. What is in conflict does not count.
+    fn implied_nodes(&self, changes: &GraphDiff) -> Result<[Vec<Arc<str>>; 2]> {
+        let records;
+        let changes = if self.lineage.multi {
+            records = self.plan_multi(changes, Nodes::Implied)?;
+            &records
+        } else {
+            changes
+        };
+        let Plan {
+            add_nodes,
+            remove_nodes,
+            ..
+        } = self.plan(changes, Nodes::Implied)?;
+        Ok([add_nodes, remove_nodes].map(|mut nodes| {
+            cancel::sort(&mut nodes);
+            nodes.into_iter().map(Arc::from).collect()
+        }))
+    }
+
+    /// Completes a plan with the nodes that come and go, where they follow from its edges and
+    /// attributes. It takes the numbers of edges and attributes that a node has and loses, so the work
+    /// does not depend on how many a node keeps.
+    fn follow_edges<'a>(&self, changes: &'a GraphDiff, plan: &mut Plan<'a>) {
+        let ticker = Ticker::new();
+        let named = |list: &'a [Arc<str>]| list.iter().map(|n| &**n);
+        // Each node once, in the order of the lists.
+        let ends = plan.add.iter().flat_map(|&(u, v, _)| [u, v]);
+        let targets = plan.node_sets.iter().map(|&(n, ..)| n);
+        let mut held: HashSet<&str> = HashSet::new();
+        let new = named(&changes.added_nodes).chain(ends).chain(targets);
+        let new = new.filter(|n| {
+            ticker.tick();
+            held.insert(n) && self.find(n).is_none()
+        });
+        plan.add_nodes = new.collect();
+
+        let mut lost: HashMap<&str, [usize; 2]> = HashMap::new();
+        for &(u, v) in &plan.remove {
+            ticker.tick();
+            lost.entry(u).or_default()[0] += 1;
+            // A directed edge from a node to itself is in both of its lists.
+            if u != v || self.is_directed() {
+                lost.entry(v).or_default()[0] += 1;
+            }
+        }
+        for &(n, _) in &plan.node_unsets {
+            ticker.tick();
+            lost.entry(n).or_default()[1] += 1;
+        }
+        let keeps_nothing = |n: &str| {
+            let has = self.find(n).map(|h| {
+                let edges = self.state.out(h).len() + self.state.inc(h).len();
+                [edges, self.state.node_attr_map(h).map_or(0, |m| m.len())]
+            });
+            !held.contains(n) && has == Some(lost.get(n).copied().unwrap_or_default())
+        };
+        let ends = plan.remove.iter().flat_map(|&(u, v)| [u, v]);
+        let targets = plan.node_unsets.iter().map(|&(n, _)| n);
+        let mut seen: HashSet<&str> = HashSet::new();
+        let gone = named(&changes.removed_nodes).chain(ends).chain(targets);
+        let gone = gone.filter(|n| {
+            ticker.tick();
+            seen.insert(n) && keeps_nothing(n)
+        });
+        plan.remove_nodes = gone.collect();
     }
 }
 
@@ -574,6 +740,8 @@ impl Graph {
 /// merged each other about 100 times and both had changed one element each time, without a conflict:
 /// then it takes too long to find its base.
 ///
+/// For versions that hold RDF, use [`merge_with`] and [`Nodes::Implied`].
+///
 /// ```
 /// use chronograph_core::{Graph, merge};
 ///
@@ -590,7 +758,7 @@ impl Graph {
 /// # Ok::<(), chronograph_core::Error>(())
 /// ```
 pub fn merge(ours: &Snapshot, theirs: &Snapshot, message: &str) -> Result<Snapshot> {
-    merge_with(ours, None, theirs, |g| Ok(g.commit(message)))
+    merge_with(ours, theirs, message, None, Nodes::Explicit)
 }
 
 /// [`merge`] with a caller-supplied timestamp for the merge commit ([`Graph::commit_at`]:
@@ -601,29 +769,83 @@ pub fn merge_at(
     message: &str,
     timestamp: i64,
 ) -> Result<Snapshot> {
-    merge_with(ours, None, theirs, |g| g.commit_at(message, timestamp))
+    merge_with(ours, theirs, message, Some(timestamp), Nodes::Explicit)
+}
+
+/// [`merge`], or [`merge_at`] if there is a `timestamp`, and `nodes` tells whether nodes are implied
+/// by their edges ([`Graph::apply_diff_with`]). Always say so for versions that hold RDF:
+///
+/// * Two versions without nodes that stand alone (that have neither edges nor attributes) give a merge
+///   without them. So the merge of two versions that [`crate::rdf::serialize`] writes can be written,
+///   too.
+/// * What the two sides have done with single triples and their annotations decides, whatever other
+///   triples have the same terms. It is a conflict only if both have given one of them different
+///   values.
+/// * The other way round, `merge_with(theirs, ours, ..)` gives the same content or the same conflicts.
+///
+/// [`crate::rebase`] and the others that make a merge again do so with the rule that it was made with,
+/// also after a [`crate::Repository`] has loaded it.
+///
+/// ```
+/// use chronograph_core::rdf::{self, Format, ParseOptions, Prefixes};
+/// use chronograph_core::sparql::{self, UpdateOptions};
+/// use chronograph_core::{Nodes, Snapshot, merge, merge_with};
+///
+/// let update = |on: &Snapshot, text: &str| -> Result<Snapshot, chronograph_core::Error> {
+///     let mut w = on.branch();
+///     sparql::update(&mut w, text, &UpdateOptions::default())?;
+///     Ok(w.commit(text))
+/// };
+/// let doc = r#"<urn:x> <urn:p> "a", "b" . <urn:y> <urn:p> "c" ."#;
+/// let base = rdf::parse(doc, Format::Turtle, &ParseOptions::default(), "base")?;
+/// let one = update(&base, r#"DELETE DATA { <urn:x> <urn:p> "a" . <urn:y> <urn:p> "c" }"#)?;
+/// let two = update(&base, r#"DELETE DATA { <urn:x> <urn:p> "b" }; INSERT DATA { <urn:y> <urn:q> "d" }"#)?;
+///
+/// assert!(merge(&one, &two, "merge").is_err()); // one has no y, and two adds a triple with it
+/// let both = merge_with(&one, &two, "merge", None, Nodes::Implied)?;
+/// let text = rdf::serialize(&both, Format::NTriples, &Prefixes::new())?;
+/// assert_eq!(text, "<urn:y> <urn:q> \"d\" .\n"); // and neither has a triple of x left
+/// # Ok::<(), chronograph_core::Error>(())
+/// ```
+pub fn merge_with(
+    ours: &Snapshot,
+    theirs: &Snapshot,
+    message: &str,
+    timestamp: Option<i64>,
+    nodes: Nodes,
+) -> Result<Snapshot> {
+    make_merge(ours, None, theirs, nodes, |g| match timestamp {
+        Some(t) => g.commit_at(message, t),
+        None => Ok(g.commit(message)),
+    })
 }
 
 /// Merges `theirs` into `ours` with a commit made by `commit`. For `also` see [`incoming`].
-pub(crate) fn merge_with(
+pub(crate) fn make_merge(
     ours: &Snapshot,
     also: Option<&Arc<VersionMeta>>,
     theirs: &Snapshot,
+    nodes: Nodes,
     commit: impl FnOnce(&mut Graph) -> Result<Snapshot>,
 ) -> Result<Snapshot> {
-    let incoming = incoming(ours, also, theirs)?;
+    let incoming = incoming(ours, also, theirs, nodes)?;
     let plain = incoming.plain;
+    let explained = incoming.explained && plain;
+    let expected = incoming.expected_nodes(ours);
+    let mut g = ours.branch();
+    g.apply_diff_with(&incoming.changes(theirs), nodes)?;
+    let own_nodes = explained.then(|| expected.others(&g.state));
     let merging = Merging {
         version: theirs.inner.meta.clone(),
-        explained: incoming.explained && plain,
+        explained,
+        own_nodes: own_nodes.unwrap_or_default(),
     };
-    let mut g = ours.branch();
-    g.apply_diff(&incoming.changes(theirs))?;
     g.merging = Some(merging);
     let merged = commit(&mut g)?;
     // The commit does not tell what `also` was. So it is the merge without it, if that is the same.
     let again = (!plain).then(|| merge_again(&merged, merged.meta(), ours, theirs));
-    Ok(again.flatten().unwrap_or(merged))
+    let again = again.flatten().map(|(again, _)| again);
+    Ok(again.unwrap_or(merged))
 }
 
 /// The versions that a [`merge()`] of `a` and `b` starts from: those that both contain and that no
@@ -688,5 +910,22 @@ pub fn merge_bases(a: &Snapshot, b: &Snapshot) -> Result<Vec<VersionId>> {
 /// # Ok::<(), chronograph_core::Error>(())
 /// ```
 pub fn merge_changes(ours: &Snapshot, theirs: &Snapshot) -> Result<GraphDiff> {
-    Ok(incoming(ours, None, theirs)?.beyond(ours).changes(theirs))
+    merge_changes_with(ours, theirs, Nodes::Explicit)
+}
+
+/// [`merge_changes`] for [`merge_with`]: what a merge changes, or cannot decide, where `nodes` tells
+/// whether nodes are implied by their edges. The nodes that it lists are those that come and go with
+/// everything else in the change set that is not in conflict. [`Graph::apply_diff_with`] of it, with
+/// the same `nodes`, on a branch of `ours` gives the content of the merge, or its conflicts.
+///
+/// Without `Nodes::Implied` here, that holds only as long as [`merge_bases`] finds one version.
+/// Otherwise the change set can add a node without its edges, because each element is decided by
+/// itself.
+pub fn merge_changes_with(ours: &Snapshot, theirs: &Snapshot, nodes: Nodes) -> Result<GraphDiff> {
+    let incoming = incoming(ours, None, theirs, nodes)?.beyond(ours);
+    let mut changes = incoming.changes(theirs);
+    if nodes == Nodes::Implied {
+        [changes.added_nodes, changes.removed_nodes] = ours.branch().implied_nodes(&changes)?;
+    }
+    Ok(changes)
 }

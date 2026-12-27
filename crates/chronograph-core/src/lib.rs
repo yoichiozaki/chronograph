@@ -12,7 +12,8 @@
 //!   [`common_ancestor`].
 //! * **Changes**: [`diff`] (net structural difference of any two versions),
 //!   [`Graph::apply_diff`] (replay a change set with three-way conflict detection), [`merge()`],
-//!   [`merge_changes`] (what a merge would change).
+//!   [`merge_changes`] (what a merge would change), and [`Nodes`] for graphs whose nodes are implied
+//!   by their edges, like those that hold RDF.
 //! * **Incremental indexes**: [`ShortestPaths`] (single source, or single target with
 //!   [`Direction::Reverse`]) and [`Components`] (undirected or weak connectivity) move to
 //!   descendant versions with `at()`. [`UpdatePolicy::Conservative`] (default) repairs
@@ -133,7 +134,9 @@ pub use extension::{
 pub use flow::{FlowStats, MaxFlow, max_flow};
 pub use graph::{AttributedEdge, Graph, SharingReport, Snapshot, StorageFootprint, StorageStats};
 pub use incremental::{LocalIndex, LocalStats, PageRankIndex, PageRankStats};
-pub use merge::{Conflict, merge, merge_at, merge_bases, merge_changes};
+pub use merge::{
+    Conflict, Nodes, merge, merge_at, merge_bases, merge_changes, merge_changes_with, merge_with,
+};
 pub use msf::{ForestChange, SpanningForest, SpanningForestStats, spanning_forest};
 pub use multi::{ParallelEdge, ParallelState};
 pub use query::{ExecuteResult, QueryResult, UpdateCounters, execute, query};
@@ -141,7 +144,7 @@ pub use query::{QueryChanges, StandingOptions, StandingQuery, StandingStats, sta
 pub use rational::Rational;
 pub use remote::{RemoteRepository, RepositoryServer, ServerOptions};
 pub use repo::{CommitId, CommitInfo, GcOptions, GcReport, Remote, Repository};
-pub use rewrite::{amend, rebase, revert};
+pub use rewrite::{amend, amend_with, rebase, rebase_with, revert, revert_with};
 #[doc(hidden)]
 pub use savepoint::Savepoint;
 pub use sssp::{

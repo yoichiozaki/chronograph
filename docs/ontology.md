@@ -160,9 +160,10 @@ bob = integrated.branch()
 bob.add_parallel_edge(ZOO + "Penguin", VET + "FlyingAnimal", key=DISJOINT)
 no_flying_penguins = bob.commit("Penguins do not fly")
 
-# The merge has no conflict as a change set, but the reasoner finds one in its meaning.
+# The merge has no conflict as a change set, but the reasoner finds one in its meaning. (In RDF, nodes
+# are implied by their edges: a term comes and goes with its triples.)
 r = ontology.reasoner(integrated, policy="dynamic")
-curated = cg.merge(birds_fly, no_flying_penguins, "merge curation")
+curated = cg.merge(birds_fly, no_flying_penguins, "merge curation", implied_nodes=True)
 r2 = r.at(curated)
 assert r2.mode == "incremental"
 assert r2.unsatisfiable_classes() == [ZOO + "Penguin"]
@@ -173,7 +174,7 @@ steps = r2.explain_inconsistency(clash)
 assert (ZOO + "pingu", TYPE, VET + "FlyingAnimal") in [s.fact for s in steps]
 
 # Reverting "Birds fly" restores coherence; the reasoner follows again.
-fixed = cg.revert(curated, birds_fly.version_id, "Not every bird flies")
+fixed = cg.revert(curated, birds_fly.version_id, "Not every bird flies", implied_nodes=True)
 r3 = r2.at(fixed)
 assert r3.mode == "incremental" and r3.unsatisfiable_classes() == [] and r3.inconsistencies() == []
 assert r3.is_subclass(VET + "Bat", ZOO + "Mammal")

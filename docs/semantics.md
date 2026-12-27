@@ -155,7 +155,8 @@ its own attributes. Multigraph-ness is fixed for the lineage like directedness.
   then recomputes the projected edges from the result. Parallel edges added, changed or removed on
   different sides therefore merge cleanly; different changes to the same parallel edge conflict
   (`"attribute"` conflicts naming the edge and key), as does a new parallel edge at a node the
-  other side removed (`"node_in_use"`). A change set whose edge changes are not accompanied by
+  other side removed (`"node_in_use"`), unless [nodes are implied by their
+  edges](#nodes-implied-by-their-edges). A change set whose edge changes are not accompanied by
   record changes of the same pair, or whose edge attributes are not records (a record's own
   attributes follow the attribute rules, so none of them is `None`), raises `InvalidValueError`.
 - **Cost.** The parallel edges of a pair are one persistent map, which an edit of the pair copies.
@@ -258,7 +259,9 @@ returns the same content as the root of a history of its own, in `O(1)` and shar
 ### Corrections: rebase, amend and revert
 
 History is append-only: corrections create new commits and leave the original versions as they
-were, so the uncorrected and the corrected history can be compared with `diff`.
+were, so the uncorrected and the corrected history can be compared with `diff`. For versions that hold
+RDF, pass `implied_nodes=True` to each of the three ([nodes implied by their
+edges](#nodes-implied-by-their-edges)).
 
 - `rebase(snapshot, onto)` replays the commits of `snapshot` that `onto` does not contain on top of
   `onto`, oldest first: those after the lowest common ancestor of the two, without the ones that
@@ -481,6 +484,71 @@ assert slower.weight("a", "b") == 2                      # to have it back, undo
     they had in common, if there is one.
 - Versions without a common ancestor, for example on both sides of a
   [cut](#endless-histories-without_history), have no base (`LineageError`).
+
+### Nodes implied by their edges
+
+So far a node is an element like any other: it is there until a change removes it, and that is a
+conflict if the other side links to it. Not every graph has such nodes. The terms of [RDF](rdf.md) are
+there as long as a triple has them. Nobody adds or removes a term, so there can be no conflict about
+one. Everything that applies the three-way rule takes `implied_nodes=True` for such graphs:
+`apply_diff`, `merge`, `merge_changes`, `rebase`, `amend`, `revert`, and `publish` and `transaction` of a
+[repository](#repositories). **Always pass it for RDF.** (In Rust, the functions with `_with` at the end
+take `Nodes::Implied`; in WebAssembly, the requests take the field `implied_nodes`.)
+
+Edges, parallel edges, weights and attributes then follow the rules above, with the same conflicts,
+and nodes follow from them:
+
+- An edge that the change adds or keeps brings its ends, and an attribute that it sets brings its
+  node.
+- A node goes with the last edge or attribute that the change takes, whether the change removes the
+  node or not. As long as it has any other, it stays, even if the change removes it.
+- A node that stands alone, with neither edges nor attributes, is still an element of its own. One
+  that was there before stays unless the change removes it, and one that the change adds is there
+  afterwards. A change set need not name any other node.
+
+So `missing_endpoint` and `node_in_use` do not occur, nor do `missing_attribute_target` and
+`attributes_in_use` for a node. (They remain for an edge of a simple graph, whose attributes need it.)
+What each side has done with edges and attributes decides, and two sides can take a node together,
+without either of them having removed it:
+
+```python
+import chronograph as cg
+
+g = cg.Graph(directed=True)
+g.add_nodes(["a", "b", "c"])
+g.add_edges([("a", "b", 1), ("a", "c", 1)])
+base = g.commit("base")
+one, two = base.branch(), base.branch()
+one.remove_node("b")          # b goes with its only edge
+two.remove_edge("a", "c")     # a has one edge left on each side, another one
+two.add_edge("b", "c", 1)
+one, two = one.commit("one"), two.commit("two")
+try:
+    cg.merge(one, two)
+except cg.MergeConflictError as error:
+    assert [(c.kind, c.node) for c in error.conflicts] == [("missing_endpoint", "b")]
+merged = cg.merge(one, two, implied_nodes=True)
+assert merged.edges() == [("b", "c", 1)] and merged.nodes() == ["b", "c"]
+```
+
+For versions in which no node stands alone, like those that `rdf.load_into` and `sparql.update` make,
+this holds:
+
+- No operation leaves a node alone, and no conflict is about a node.
+- `merge(a, b)` and `merge(b, a)` have the same content or both raise.
+- `apply_diff(diff(a, b))` on a branch of `a` gives the content of `b`, and `revert` of the newest
+  commit gives that of its parent.
+- `merge_changes(ours, theirs)` equals `diff(ours, merge(ours, theirs))`, and `apply_diff` of it on a
+  branch of `ours` gives the merge or its conflicts, with the option in all three. What is in conflict
+  does not count for the nodes that it lists.
+
+Nodes that stand alone can make a difference between the two orders of a merge. One that `ours` has
+stays, and one that `theirs` has kept without its last edge goes with that edge.
+
+`rebase`, `amend` and `publish` make merges again. A merge that comes out as it is only with implied
+nodes is made again like that, also without the option: what was no conflict does not become one
+afterwards. A repository does not need to know. When it loads a merge, it finds out what gives the same
+content, and commit IDs do not depend on the option.
 
 ## Traversals, shortest paths and structure
 
@@ -1004,31 +1072,33 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
   those above and below it (`a` and `a/b`), and those whose names differ only in letter case. So of
   several writers that start together one creates its ref, and the others are told why they cannot.
   The error names the lock file, for a server too. Reading refs and objects takes no lock.
-- `publish(name, snapshot, *, base)` stores the snapshot and moves the ref from `base` (the commit
-  the snapshot was built from) to it. If another writer moved the ref first, the writer's own
-  commits are replayed on the new tip (by the three-way rule of `rebase`) and the update is retried:
-  disjoint changes combine, identical changes agree, conflicting changes raise
-  `ReplayConflictError`, and no update is lost. Its own commits are those after `base`, from parent
-  to parent, that the tip's history does not hold; for a snapshot that does not descend from `base`
-  (a merge into the remote tip, say), those after the newest one that the tip's history holds. A
-  merge among them is made again with the same merged version, and a snapshot that has merged the
-  tip is published as it is. Commits are compared by **commit ID**: nothing that `base` or the tip
-  holds is ever replayed, so what other writers took back stays taken back, whichever version of the
-  base the snapshot was built from. A tip that shares no commit with the snapshot raises
-  `LineageError`. If the ref was **deleted**, there is no tip to replay on: `publish` raises
-  `RefConflictError` with the `base` given as `.expected` and `.actual` `None`, and the ref stays
-  deleted until someone publishes with `base=None`.
+- `publish(name, snapshot, *, base, implied_nodes=False)` stores the snapshot and moves the ref from
+  `base` (the commit the snapshot was built from) to it. If another writer moved the ref first, the
+  writer's own commits are replayed on the new tip (by the three-way rule of `rebase`) and the update
+  is retried: disjoint changes combine, identical changes agree, conflicting changes raise
+  `ReplayConflictError`, and no update is lost. For RDF, pass `implied_nodes=True`
+  ([why](#nodes-implied-by-their-edges)): then two writers conflict only where they have changed the
+  same triple in different ways. Its own commits are those after `base`, from parent to parent, that the
+  tip's history does not hold; for a snapshot that does not descend from `base` (a merge into the
+  remote tip, say), those after the newest one that the tip's history holds. A merge among them is
+  made again with the same merged version, and a snapshot that has merged the tip is published as it
+  is. Commits are compared by **commit ID**: nothing that `base` or the tip holds is ever replayed, so
+  what other writers took back stays taken back, whichever version of the base the snapshot was built
+  from. A tip that shares no commit with the snapshot raises `LineageError`. If the ref was
+  **deleted**, there is no tip to replay on: `publish` raises `RefConflictError` with the `base` given
+  as `.expected` and `.actual` `None`, and the ref stays deleted until someone publishes with
+  `base=None`.
 - `update(name, edit)` is a **serializable** read-modify-write: `edit(tip)` returns the next version
   built from the tip, by commits on it or by merging it (`None` if the ref does not exist; returning
   the tip itself writes nothing), and if the ref moved meanwhile `edit` runs again on the new tip.
   Every update sees all earlier ones, so counters and checks across the whole graph are safe; with
   `publish`, two concurrent increments of the same value would agree and collapse into one.
-- `transaction(name, *, message="", timestamp=None, directed=None)` is a context manager around
-  `publish`: the block edits a workspace branched from the tip (a new lineage if the ref does not
-  exist), which is committed and published on a normal exit. Nothing is written if nothing changed
-  or if the block raises; for a ref that does not exist, a block that neither edits nor commits
-  creates nothing (no ref, no object, and `snapshot` stays `None`), while a block that commits
-  explicitly, even an empty graph, creates the ref.
+- `transaction(name, *, message="", timestamp=None, directed=None, implied_nodes=False)` is a context
+  manager around `publish`: the block edits a workspace branched from the tip (a new lineage if the
+  ref does not exist), which is committed and published on a normal exit. Nothing is written if
+  nothing changed or if the block raises; for a ref that does not exist, a block that neither edits
+  nor commits creates nothing (no ref, no object, and `snapshot` stays `None`), while a block that
+  commits explicitly, even an empty graph, creates the ref.
 - `publish` and `update` retry up to 1000 times when they keep losing races, then raise the last
   `RefConflictError`. Every ref update is atomic and linearizable; any number of threads, handles
   and processes may use one repository at once.

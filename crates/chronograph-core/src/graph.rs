@@ -236,6 +236,12 @@ impl GraphState {
         self.entry(h).is_some()
     }
 
+    /// Whether `h` has neither edges nor attributes.
+    pub(crate) fn is_alone(&self, h: Handle) -> bool {
+        let edges = self.out(h).len() + self.inc(h).len();
+        edges == 0 && self.node_attr_map(h).is_none()
+    }
+
     /// Outgoing arcs (directed) or incident edges (undirected), sorted by neighbor ID.
     #[inline]
     pub(crate) fn out(&self, h: Handle) -> Neighbors<'_> {
@@ -670,6 +676,19 @@ pub(crate) struct Merging {
     pub(crate) version: Arc<VersionMeta>,
     /// See [`VersionMeta::explained`].
     pub(crate) explained: bool,
+    /// See [`CommitDelta::own_nodes`].
+    pub(crate) own_nodes: Vec<Handle>,
+}
+
+impl Merging {
+    /// For a merge of `version` that is not explained.
+    pub(crate) fn unexplained(version: &Snapshot) -> Merging {
+        Merging {
+            version: version.inner.meta.clone(),
+            explained: false,
+            own_nodes: Vec::new(),
+        }
+    }
 }
 
 impl fmt::Debug for Graph {
@@ -2094,12 +2113,15 @@ impl Graph {
             self.is_projection(delta.as_ref()),
             "an edge of a multigraph does not have the smallest weight of its parallel edges"
         );
-        let delta = delta.unwrap_or_default();
+        let mut delta = delta.unwrap_or_default();
         let parent = self.parent.take();
         let depth = parent.as_ref().map_or(0, |p| p.depth + 1);
         let time = timestamp.or_else(|| parent.as_ref().and_then(|p| p.time()));
         let (merged, explained) = match self.merging.take() {
-            Some(merging) => (Some(merging.version), merging.explained),
+            Some(merging) => {
+                delta = delta.with_own_nodes(merging.own_nodes);
+                (Some(merging.version), merging.explained)
+            }
             None => (None, false),
         };
         let links = [&parent, &merged].into_iter().flatten();

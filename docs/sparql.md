@@ -370,7 +370,8 @@ for the pattern `?s ?p ?o`.) In particular:
 
 - a triple keeps its weight as long as no update deletes it; a new triple is a parallel edge of
   weight 1;
-- a node goes with its last triple unless it has attributes;
+- a node goes with its last triple unless it has attributes (a merge has to be
+  [told so](rdf.md#merging-versions));
 - a blank node that has attributes, a weight on one of its triples or an edge that is no triple keeps
   its label, and so do the blank nodes connected to it. No document gives such a structure, so there
   is no label that loading would give. If it is a reifier, it stays a node;

@@ -1302,6 +1302,65 @@ fn history_rewrites_work_through_the_protocol() {
     assert_eq!(int(amended.at("nodes")), 8);
 }
 
+/// One side takes the last triple of `y` and one of the last two of `x`, the other side the other one of
+/// `x`, and it says something new about `y`. Only triples can conflict in RDF, and none does here.
+#[test]
+fn nodes_follow_from_triples_in_every_operation_that_applies_changes() {
+    let mut s = Session::new();
+    let commit = |s: &mut Session, on: Option<i128>, data: &str| {
+        let op = match on {
+            Some(parent) => format!(r#""op":"rdf_commit","parent":{parent}"#),
+            None => r#""op":"rdf_parse""#.to_string(),
+        };
+        let data = Json::Str(data.into()).to_text();
+        let made = ok(s, &format!(r#"{{{op},"data":{data},"format":"nt"}}"#));
+        (handle(&made), made.at("version").to_text())
+    };
+    let [start, ours, theirs] = [
+        "<urn:x> <urn:p> \"a\" .\n<urn:x> <urn:p> \"b\" .\n<urn:y> <urn:p> \"c\" .\n",
+        "<urn:x> <urn:p> \"b\" .\n",
+        "<urn:x> <urn:p> \"a\" .\n<urn:y> <urn:p> \"c\" .\n<urn:y> <urn:q> \"d\" .\n",
+    ];
+    let (base, version) = commit(&mut s, None, start);
+    let (a, _) = commit(&mut s, Some(base), ours);
+    let (b, _) = commit(&mut s, Some(base), theirs);
+    let diff = |s: &mut Session, old: i128, new: i128| {
+        ok(s, &format!(r#"{{"op":"diff","old":{old},"new":{new}}}"#))
+    };
+    let [correction, change] = [a, b].map(|v| diff(&mut s, base, v).to_text());
+    // The change from `theirs` to the common version, undone in `ours`.
+    let (undone, _) = commit(&mut s, None, theirs);
+    let (undone, undo) = commit(&mut s, Some(undone), start);
+    let (undone, _) = commit(&mut s, Some(undone), ours);
+
+    for op in [
+        format!(r#""op":"merge","ours":{a},"theirs":{b}"#),
+        format!(r#""op":"merge","ours":{b},"theirs":{a}"#),
+        format!(r#""op":"apply_diff","snapshot":{a},"diff":{change}"#),
+        format!(r#""op":"rebase","snapshot":{b},"onto":{a}"#),
+        format!(r#""op":"amend","snapshot":{b},"version":{version},"diff":{correction}"#),
+        format!(r#""op":"revert","snapshot":{undone},"version":{undo}"#),
+    ] {
+        let live = s.live_handles();
+        let without = err(&mut s, &format!("{{{op}}}"));
+        assert!(
+            name(&without).ends_with("ConflictError"),
+            "{op}: {without:?}"
+        );
+        let wrong = err(&mut s, &format!(r#"{{{op},"implied_nodes":1}}"#));
+        assert_eq!(name(&wrong), "RequestError");
+        assert_eq!(s.live_handles(), live);
+        let made = handle(&ok(&mut s, &format!(r#"{{{op},"implied_nodes":true}}"#)));
+        let text = format!(r#"{{"op":"rdf_serialize","snapshot":{made},"format":"nt"}}"#);
+        let left = ok(&mut s, &text).at("data").clone();
+        assert_eq!(left, Json::Str("<urn:y> <urn:q> \"d\" .\n".into()), "{op}");
+    }
+    let on = format!(r#""ours":{a},"theirs":{b},"implied_nodes":true"#);
+    let merged = handle(&ok(&mut s, &format!(r#"{{"op":"merge",{on}}}"#)));
+    let changes = ok(&mut s, &format!(r#"{{"op":"merge_changes",{on}}}"#));
+    assert_eq!(changes, diff(&mut s, a, merged));
+}
+
 #[test]
 fn malformed_requests_are_rejected_without_side_effects() {
     let mut s = Session::new();

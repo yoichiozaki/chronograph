@@ -20,6 +20,7 @@ use crate::attrs::Value;
 use crate::cancel::Ticker;
 use crate::error::{Error, Result};
 use crate::lookup::Recent;
+use crate::merge::Nodes;
 use crate::symbols::{Handle, SymbolTable};
 
 static NEXT_LINEAGE: AtomicU64 = AtomicU64::new(1);
@@ -208,16 +209,23 @@ pub(crate) struct EdgeAttrChange {
     pub(crate) after: Option<Value>,
 }
 
-/// The attribute changes of one commit: of nodes by `(node, key)`, of edges by `(u, v, key)`.
-type AttrDelta = (Box<[NodeAttrChange]>, Box<[EdgeAttrChange]>);
+/// What many commits do not have.
+#[derive(Default)]
+struct Rest {
+    /// The attribute changes of nodes by `(node, key)`, and those of edges by `(u, v, key)`.
+    node_attrs: Box<[NodeAttrChange]>,
+    edge_attrs: Box<[EdgeAttrChange]>,
+    /// See [`CommitDelta::own_nodes`].
+    own_nodes: Box<[Handle]>,
+}
 
 /// Net effect of one commit relative to its parent, sorted by key.
 #[derive(Default)]
 pub(crate) struct CommitDelta {
     pub(crate) nodes: Box<[NodeChange]>,
     pub(crate) edges: Box<[EdgeChange]>,
-    /// `None` for a commit without attribute changes.
-    attrs: Option<Box<AttrDelta>>,
+    /// `None` if it is empty.
+    rest: Option<Box<Rest>>,
 }
 
 impl CommitDelta {
@@ -228,20 +236,42 @@ impl CommitDelta {
         node_attrs: Vec<NodeAttrChange>,
         edge_attrs: Vec<EdgeAttrChange>,
     ) -> Self {
+        let any = !node_attrs.is_empty() || !edge_attrs.is_empty();
+        let rest = any.then(|| Rest {
+            node_attrs: node_attrs.into(),
+            edge_attrs: edge_attrs.into(),
+            ..Rest::default()
+        });
         CommitDelta {
             nodes: nodes.into(),
             edges: edges.into(),
-            attrs: (!node_attrs.is_empty() || !edge_attrs.is_empty())
-                .then(|| Box::new((node_attrs.into(), edge_attrs.into()))),
+            rest: rest.map(Box::new),
         }
     }
 
+    /// The delta of a merge with these [`CommitDelta::own_nodes`].
+    pub(crate) fn with_own_nodes(mut self, nodes: Vec<Handle>) -> Self {
+        if !nodes.is_empty() {
+            self.rest.get_or_insert_default().own_nodes = nodes.into();
+        }
+        self
+    }
+
     pub(crate) fn node_attrs(&self) -> &[NodeAttrChange] {
-        self.attrs.as_ref().map_or(&[], |a| &a.0)
+        self.rest.as_ref().map_or(&[], |rest| &rest.node_attrs)
     }
 
     pub(crate) fn edge_attrs(&self) -> &[EdgeAttrChange] {
-        self.attrs.as_ref().map_or(&[], |a| &a.1)
+        self.rest.as_ref().map_or(&[], |rest| &rest.edge_attrs)
+    }
+
+    /// The nodes that an explained merge ([`VersionMeta::explained`]) has changed itself, where they
+    /// follow from their edges ([`crate::Nodes::Implied`]): those that are there although no commit says
+    /// so, or are not, for example because each side has taken another one of their edges. It is not a
+    /// part of the change, and it can name nodes that the parent has like this already. Only merges that
+    /// [`crate::merge()`] would make otherwise, or refuse, have such nodes.
+    pub(crate) fn own_nodes(&self) -> &[Handle] {
+        self.rest.as_ref().map_or(&[], |rest| &rest.own_nodes)
     }
 
     /// The delta that leads back: every change from its result to what was there before.
@@ -282,10 +312,13 @@ impl CommitDelta {
 
     /// Heap bytes of the change lists (attribute keys and values excluded).
     pub(crate) fn heap_bytes(&self) -> usize {
-        let attrs = self.attrs.as_ref().map_or(0, |a| {
-            size_of_val(&**a) + size_of_val(&*a.0) + size_of_val(&*a.1)
+        let rest = self.rest.as_ref().map_or(0, |rest| {
+            size_of_val(&**rest)
+                + size_of_val(&*rest.node_attrs)
+                + size_of_val(&*rest.edge_attrs)
+                + size_of_val(&*rest.own_nodes)
         });
-        size_of_val(&*self.nodes) + size_of_val(&*self.edges) + attrs
+        size_of_val(&*self.nodes) + size_of_val(&*self.edges) + rest
     }
 }
 
@@ -336,10 +369,11 @@ pub(crate) struct VersionMeta {
     /// follow `parent` only. [`contained`] follows both to find the commits a merge brought in, and
     /// so do the base of a merge ([`best_common`]), commit IDs and repositories (see `repo`).
     pub(crate) merged: Option<Arc<VersionMeta>>,
-    /// For a merge commit, whether it has the content that [`crate::merge`] gives it, and every
-    /// difference between `parent` and `merged` comes from a commit that one of them alone contains.
-    /// Then only commits have changed anything, and none of its own is in the merge. True of almost
-    /// all merges that were made by [`crate::merge`]; a repository can hold others. See `merge_base`.
+    /// For a merge commit, whether it has the content that [`crate::merge`] or [`crate::merge_with`]
+    /// gives it, and every difference between `parent` and `merged` comes from a commit that one of
+    /// them alone contains. Then only commits have changed anything, and none of its own is in the
+    /// merge, except for [`CommitDelta::own_nodes`]. True of almost all merges that were made by these
+    /// functions; a repository can hold others. See `merge_base`.
     pub(crate) explained: bool,
     /// For a root made by [`crate::Snapshot::without_history`], the version whose content it
     /// took over ([`VersionMeta::successor`]); that version itself is not kept alive.
@@ -383,6 +417,18 @@ impl VersionMeta {
     /// if it contains `other`.
     pub(crate) fn is_later_than(&self, other: &VersionMeta) -> bool {
         (self.order, self.seq) > (other.order, other.seq)
+    }
+
+    /// For an explained merge, how its nodes came about. It is not known how a merge was made, only
+    /// what gives the same: the rule for nodes that are entities of their own, if it does.
+    pub(crate) fn made_with(&self) -> Option<Nodes> {
+        let entities = self.delta.own_nodes().is_empty();
+        let nodes = if entities {
+            Nodes::Explicit
+        } else {
+            Nodes::Implied
+        };
+        self.explained.then_some(nodes)
     }
 
     /// What a root that takes over this version's content stores in `continues`.

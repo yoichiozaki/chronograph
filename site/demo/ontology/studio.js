@@ -503,6 +503,9 @@ const axiom = (c) => (c.kind === "property" ? EQUIVALENT_PROPERTY : EQUIVALENT_C
 const removed = (u, key, v) => ({ op: "remove_parallel_edge", u, v, key });
 /** What the studio reads of the annotations of a correspondence, and writes with a curator's. */
 const SAID = ["confidence", "matcher", "provenance"];
+/** For merges and undos: what two sides have done with triples counts, and a term comes and goes with its
+ * triples. For the engine a node is there until somebody removes it, unless it is told so. */
+const OF_TRIPLES = { implied_nodes: true };
 
 export class Studio {
   /** `bundle` is the manifest (`bundle.json`) plus `texts`, the four documents by name. */
@@ -710,19 +713,6 @@ export class Studio {
     if (!ids.length) return [];
     const { rows } = this.cg.query(parent.snapshot, "MATCH (n)-[r]-() WHERE id(n) IN $ids RETURN id(n), sum(size(keys(r)))", { ids });
     return rows.filter(([id, triples]) => numeric(triples) === lost.filter((x) => x === id).length).map(([id]) => ({ op: "remove_node", id }));
-  }
-
-  /** `made`, a version that the engine has merged or reverted, or if it has terms without triples, what
-   * `without(terms)` makes in its place. For the engine a node is there until somebody removes it: each of
-   * two branches can take other triples of a term, and neither has taken the last one. */
-  tidy(made, without) {
-    let terms = null;
-    try {
-      terms = this.cg.query(made.snapshot, "MATCH (n) WHERE NOT (n)--() RETURN id(n)").rows.flat();
-      return terms.length ? without(terms) : made;
-    } finally {
-      if (terms?.length !== 0) this.cg.release([made.snapshot]);
-    }
   }
 
   // ------------------------------------------------------------ the alignment
@@ -1013,21 +1003,12 @@ RETURN id(t) AS triple, id(r) AS reifier, property, id(v) AS value ORDER BY trip
    * as `record`, or the `conflicts` between these two. They are no conflicts of the branches: `resolve`
    * takes them as long as both are where they were. */
   merge(into, from, message = `Merge ${from} into ${into}`) {
-    const { cg } = this;
     const ours = this.head(into);
     const theirs = this.head(from);
     const tried = { into, from, ours, theirs };
     let summary;
     try {
-      summary = this.tidy(cg.merge(ours.snapshot, theirs.snapshot, message), (terms) => {
-        // What `theirs` still has of these terms is gone in `ours`, so the merge is the same without it.
-        const rest = cg.call("commit", { parent: theirs.snapshot, edits: terms.map((id) => ({ op: "remove_node", id })), message: "scratch", digest: false });
-        try {
-          return cg.merge(ours.snapshot, rest.snapshot, message);
-        } finally {
-          cg.release([rest.snapshot]);
-        }
-      });
+      summary = this.cg.merge(ours.snapshot, theirs.snapshot, message, undefined, OF_TRIPLES);
     } catch (e) {
       if (e instanceof ChronographError && e.name === "MergeConflictError") return { ...tried, conflicts: e.details.conflicts };
       throw e;
@@ -1061,12 +1042,6 @@ RETURN id(t) AS triple, id(r) AS reifier, property, id(v) AS value ORDER BY trip
     return [[into, ours], [from, theirs]].filter(([branch, { version }]) => this.branches.get(branch) !== version).map(([branch]) => branch);
   }
 
-  /** Whether a conflict can be resolved by choosing a side: one about a triple can, one about a term that
-   * a side has given up and the other one uses cannot. */
-  static canChoose({ kind, edge, key }) {
-    return kind === "attribute" && Array.isArray(edge) && typeof key === "string";
-  }
-
   /** Resolves the conflicts of a merge (what `merge` returned) with a choice for each, whose side is kept:
    * `"ours"` or `"theirs"`. One commit on each side that gives way sets the elements to the other side's
    * values, then the merge runs again. Those values are what the two versions held when the merge was
@@ -1077,8 +1052,6 @@ RETURN id(t) AS triple, id(r) AS reifier, property, id(v) AS value ORDER BY trip
     const moved = this.movedSince(merge).map((branch) => `${branch} is at version ${this.branches.get(branch)}`);
     if (moved.length) throw new Error(`${moved.join(" and ")} now, and these are conflicts of ${ours.version} and ${theirs.version}: merge again to see what is in conflict`);
     if (choices.length !== conflicts.length || !choices.every((side) => side === "ours" || side === "theirs")) throw new Error("every conflict needs a choice, ours or theirs");
-    const stuck = conflicts.find((c) => !Studio.canChoose(c));
-    if (stuck) throw new Error(`this cannot be resolved by choosing a side: ${stuck.message}`);
     /** The commit that sets the elements to the values of `side` on the branch that gives way. */
     const giveWay = (side, branch, verdict) => {
       const kept = conflicts.filter((_, i) => choices[i] === side);
@@ -1122,14 +1095,9 @@ RETURN id(t) AS triple, id(r) AS reifier, property, id(v) AS value ORDER BY trip
   undo(version, branch = MAIN) {
     const target = this.record(version);
     if (!target) throw new Error(`unknown version ${version}`);
-    const { snapshot } = this.head(branch);
-    const message = `Undo: ${target.message}`;
-    const made = this.cg.call("revert", { snapshot, version, message });
-    const summary = this.tidy(made, (terms) => {
-      const diff = this.cg.diff(snapshot, made.snapshot);
-      return this.cg.call("apply_diff", { snapshot, diff: { ...diff, removed_nodes: [...diff.removed_nodes, ...terms] }, message });
-    });
-    return this.adopt(summary, this.head(branch), { branch, kind: "undo", undoes: version });
+    const head = this.head(branch);
+    const summary = this.cg.call("revert", { snapshot: head.snapshot, version, message: `Undo: ${target.message}`, ...OF_TRIPLES });
+    return this.adopt(summary, head, { branch, kind: "undo", undoes: version });
   }
 
   // ------------------------------------------------------------ queries

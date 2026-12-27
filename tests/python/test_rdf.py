@@ -902,6 +902,71 @@ class AgainstRdflib(unittest.TestCase):
             with self.subTest(seed=seed):
                 self.assert_isomorphic(ours, _normalized(merged), f"seed {seed}")
 
+    def test_versions_are_merged_as_sets_of_triples(self) -> None:
+        """The oracle is the three-way rule on Python's sets of the triples that rdflib reads."""
+
+        def triples(snapshot: cg.Snapshot) -> set[Any]:
+            read = _rdflib_graph(rdf.serialize(snapshot, "ntriples"), "nt")
+            terms = {rdf.term(node).value for node in snapshot.nodes()}
+            self.assertEqual(terms, {str(term) for s, _, o in read for term in (s, o)})
+            return set(read)
+
+        def three_way(ours: set[Any], before: set[Any], after: set[Any]) -> set[Any]:
+            return ours - (before - after) | (after - before)
+
+        def replayed(on: set[Any], tip: cg.Snapshot, base: str) -> set[Any]:
+            """``on`` with the commits after ``base`` up to ``tip``, one after the other."""
+            if tip.version_id == base:
+                return on
+            parent = tip.parent()
+            assert parent is not None
+            return three_way(replayed(on, parent, base), read[parent.version_id], read[tip.version_id])
+
+        def apply(on: cg.Snapshot, changes: cg.Diff) -> cg.Snapshot:
+            work = on.branch()
+            work.apply_diff(changes, implied_nodes=True)
+            return work.commit()
+
+        every = [
+            f"<{EX}{s}> <{EX}p> {o} ."
+            for s in ("a", "b", "c")
+            for o in (f"<{EX}a>", f"<{EX}b>", '"1"', '"2"@en', f'"3"^^<{XSD}integer>')
+        ]
+        refused = 0
+        for seed in range(80):
+            rng = random.Random(seed)
+            versions = [rdf.parse("\n".join(rng.sample(every, 5)), "ntriples")]
+            for _ in range(5):
+                work = rng.choice(versions).branch()
+                gone, new = rng.sample(every, 3), rng.sample(every, 2)
+                sparql.update(work, f"DELETE DATA {{ {' '.join(gone)} }} ; INSERT DATA {{ {' '.join(new)} }}")
+                versions.append(work.commit())
+            root, *others = versions
+            read = {v.version_id: triples(v) for v in versions}
+            for a, b in itertools.permutations(others, 2):
+                (base,) = cg.merge_bases(a, b)
+                ours, theirs = read[a.version_id], read[b.version_id]
+                expected = three_way(ours, read[base], theirs)
+                with self.subTest(seed=seed, ours=a.version_id, theirs=b.version_id):
+                    merged = cg.merge(a, b, implied_nodes=True)
+                    self.assertEqual(triples(merged), expected)
+                    self.assertEqual(triples(apply(a, cg.merge_changes(a, b, implied_nodes=True))), expected)
+                    self.assertEqual(triples(apply(a, cg.diff(a, b))), theirs)
+                    # Commits that are made again, undone or corrected.
+                    self.assertEqual(triples(cg.rebase(b, a, implied_nodes=True)), replayed(ours, b, base))
+                    self.assertEqual(triples(cg.revert(merged, merged.version_id, implied_nodes=True)), ours)
+                    parent = b.parent()
+                    assert parent is not None
+                    undone = three_way(expected, theirs, read[parent.version_id])
+                    self.assertEqual(triples(cg.revert(merged, b.version_id, implied_nodes=True)), undone)
+                    amended = cg.amend(b, root.version_id, cg.diff(root, a), implied_nodes=True)
+                    self.assertEqual(triples(amended), replayed(ours, b, root.version_id))
+                    try:
+                        triples(cg.merge(a, b))
+                    except (cg.MergeConflictError, cg.InvalidValueError):
+                        refused += 1
+        self.assertGreater(refused, 100)  # merges that the engine refuses, or rdf does, without the option
+
     def _manifest_entries(self, suite: str, kind: str) -> list[tuple[str, pathlib.Path, pathlib.Path | None]]:
         base = f"https://w3c.github.io/rdf-tests/{suite}/"
         folder = W3C / "rdf-tests" / suite

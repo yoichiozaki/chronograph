@@ -2649,9 +2649,10 @@ order.
       RDF knows no terms but those of its triples, and the writers refuse a graph with others. A rejected
       correspondence could leave its ends behind. Two branches that each took other triples of a term, such
       as the year in which two patients were born, merged without a conflict into a version that no format
-      could write, nor any version after it. The studio's edits take such terms along now. A merge that
-      leaves some is made again with the other version without them, and an undo that leaves some is
-      committed as one change that takes them, too. Rejected: a commit that tidies up after the merge
+      could write, nor any version after it. The studio's edits take such terms along now, and its merges
+      and undos say that nodes are implied by their edges (decision 112). At first the studio did that
+      itself: it made such a merge again with a version of its own, from which the terms were gone, so the
+      merge recorded a version that nobody had made. Rejected: a commit that tidies up after the merge
       (undoing the merge would be refused then, because its triple comes back and the term does not);
       leaving such terms out of the text (it would not have the content of the version).
     - **A name belongs to a version.** The page had one map of labels, from the documents that it starts
@@ -2978,3 +2979,54 @@ order.
       count them. All but one of the numbers are sizes of relations. The last one, how many facts are no
       RDF triples, is counted once and then follows the updates. Rejected: leaving the numbers out (the
       Studio shows them after every commit).
+112. **Nodes can be implied by their edges where changes are combined (0.5, #611).** RDF was said to merge
+     like any other graph, and it did not. The three-way rule decides about nodes as about edges, but a
+     term of RDF is there as long as a triple has it. When one branch deleted the last triple of a term
+     and another one used the term, that was a conflict about something that neither had changed. When each
+     of two branches deleted one of the last two triples, the merge kept the term without a triple, and
+     no format can write that version, nor any later one. `implied_nodes=True` (`Nodes::Implied` in Rust)
+     is an option of everything that applies the rule now: `apply_diff`, `merge`, `merge_changes`,
+     `rebase`, `amend`, `revert`, `publish` and `transaction`.
+     - **Edges and attributes decide, and nodes follow.** An edge that a change adds or keeps brings its
+       ends, and a node goes with the last edge that the change takes. No conflict is about a node. That is
+       the rule of an update (a node goes with its last triple unless it has attributes), with one
+       addition: an attribute holds its node as an edge does, so the node goes with its last attribute,
+       too. Otherwise the order of a merge would matter. One side takes the last edge of a node that has an
+       attribute, the other side takes the attribute: the first change leaves the node for the sake of the
+       attribute, and the second one would leave a node with nothing.
+     - **Nodes that stand alone are left alone.** The engine cannot know what they are, and nobody has asked
+       for their removal. So one that was there stays, and one that a change adds comes. The price is that
+       the two orders of a merge can differ for them: a node that `theirs` has left without edges goes, and
+       one in `ours` stays. No version that an import or an update of RDF has made has such nodes. Rejected:
+       removing them all (an operation would undo what somebody has just added), and telling the nodes that
+       a side has left without edges from those that it has put there alone (one more state of a node, for
+       graphs that do not need the option).
+     - **An option, not a guess.** A multigraph with IRIs for IDs can hold more than RDF, and a node
+       without edges can mean something in it. Rejected: looking whether the graph is RDF (one edge of
+       another kind would change what a merge does with all others, and every merge would cost a pass over
+       the graph); functions of their own in the RDF module (`publish` and `transaction` replay commits,
+       too, and would need twins); a property of the lineage (it would have to be a part of the format and
+       of every commit ID).
+     - **`merge_changes` takes it, too.** With one base, `apply_diff` finds the nodes by itself. With
+       several, each element is decided alone, and a node could come without its edges. With the option the
+       change set names the nodes that come and go with everything in it that is no conflict, so it equals
+       the difference between `ours` and the merge.
+     - **A merge knows the nodes that it has decided about.** A merge used to have no change of its own
+       (decision 101), and later merges rest on that. Now it can take a node that no commit has removed.
+       It keeps a list of these nodes, and later merges take it for a commit that has changed them. So
+       their work is the same after 400 rounds as after 40. Commits with attributes take 16 bytes more for
+       that, others nothing. A node with edges needs no base, so a search for it that takes too long is no
+       error here. Rejected: a mark that a merge has changed nodes, without saying which (every later merge
+       would compare all nodes along the parents, back to that merge).
+     - **How a merge was made is found out, not stored.** Repositories store no option, and the commit IDs
+       of one content must not differ. Whoever makes a merge again tries the ordinary rule first and then
+       this one. If only this one gives the content of the merge, it is made again with it, also when
+       nobody has asked for the option: what was no conflict must not become one, and no triple may come
+       or go. That holds in the process that made the merge as well, so a loaded history behaves like the
+       one that was stored. Rejected: a mark in memory (it would be gone after a load), and replaying such
+       a merge as the changes of an ordinary commit (what the new base has undone would come back).
+     - **How it is tested.** A model that knows sets of triples only follows random histories through every
+       function, both orders, and two writers of a repository before and after a load. A second one
+       defines merges by sets of commits, for any graph, also with nodes that stand alone, crossed merges and
+       merges with and without the option in one history. In 4,000 histories it agreed on 699,205 merges, 10,163
+       of which take or keep a node other than the rule for nodes would.

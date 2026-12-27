@@ -9,9 +9,9 @@ use super::{Large, collect, poll, run_until};
 use crate::rdf::{self, Format, ParseOptions, RdfView};
 use crate::{
     Attrs, Components, ConnectivityOptions, CoreNumbers, Datalog, Dominators, Graph, GraphDiff,
-    MaxFlow, PageRankIndex, ShortestPaths, Snapshot, SpanningForest, SsspOptions, StandingQuery,
-    StrongComponents, Triangles, UpdatePolicy, Value, algorithms, diff, execute, merge, query,
-    rebase, sparql,
+    MaxFlow, Nodes, PageRankIndex, ShortestPaths, Snapshot, SpanningForest, SsspOptions,
+    StandingQuery, StrongComponents, Triangles, UpdatePolicy, Value, algorithms, diff, execute,
+    merge, merge_with, query, rebase, sparql,
 };
 
 /// Calls `attempt` with the numbers of the polls, from 0 on, as long as it says that this one has
@@ -197,6 +197,18 @@ fn an_edit_or_a_statement_happens_as_a_whole_or_not_at_all() {
             drop(execute(g, text, &BTreeMap::new()).unwrap())
         })
     };
+    let base = items(true);
+    let mut other = base.branch();
+    other.remove_nodes(old(20).skip(10)).unwrap();
+    // It names no node: some come with their first edge, and others go with the last one.
+    let edges = GraphDiff {
+        added_edges: new("z")
+            .iter()
+            .map(|n| (n.as_str().into(), "n01".into(), 2))
+            .collect(),
+        removed_nodes: Vec::new(),
+        ..diff(&base, &other.commit("without some")).unwrap()
+    };
     let edits = [
         finishes("add_nodes", |g| g.add_nodes(new("x")).unwrap()),
         finishes("add_edges", |g| {
@@ -225,6 +237,9 @@ fn an_edit_or_a_statement_happens_as_a_whole_or_not_at_all() {
             })
             .unwrap();
         }),
+        stops("apply_diff_with", move |g| {
+            g.apply_diff_with(&edges, Nodes::Implied).unwrap();
+        }),
         statement(
             "create",
             "MATCH (a)-->(b) WHERE a.rank < b.rank
@@ -240,7 +255,7 @@ fn an_edit_or_a_statement_happens_as_a_whole_or_not_at_all() {
             "UNWIND range(0, 60) AS i MERGE (n:M {name: 'm' + toString(i % 50)}) SET n.i = i % 50",
         ),
     ];
-    each_happens_or_not(&items(true), some_changes, &edits);
+    each_happens_or_not(&base, some_changes, &edits);
 }
 
 #[test]
@@ -371,6 +386,10 @@ fn what_is_kept_for_later_is_right_after_a_computation_was_stopped() {
         (ours.commit("ours"), theirs.commit("two"))
     };
     read_again("merge", two, |(a, b)| content(&merge(a, b, "").unwrap()));
+    let implied = |(a, b): &(Snapshot, Snapshot)| {
+        content(&merge_with(a, b, "", None, Nodes::Implied).unwrap())
+    };
+    read_again("merge with implied nodes", two, implied);
     read_again("rebase", two, |(a, b)| content(&rebase(b, a).unwrap()));
 }
 

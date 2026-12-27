@@ -42,6 +42,15 @@
 //!
 //! A merge that is not explained counts as a commit that can have changed everything. Merges are
 //! seldom like that unless something else has written them to a repository.
+//!
+//! # Nodes that follow from their edges
+//!
+//! In a merge with [`crate::Nodes::Implied`], edges and attributes are decided as above, and nodes
+//! follow from them. Such a merge can take a node that no commit has removed, and keep one that a
+//! commit has removed. It counts as a commit that has changed these nodes, which it knows
+//! ([`CommitDelta::own_nodes`]), so what is said above holds for later merges as well, whether they
+//! decide about nodes or not. Only nodes that stand alone, without edges and attributes, are still
+//! decided like the other elements: nothing else tells whether they are there.
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
@@ -54,7 +63,7 @@ use crate::cancel::{Ticker, poll, poll_by};
 use crate::codec::put_value;
 use crate::diff::{Composed, GraphDiff, Nets, assemble, compose_all, net_changes, resolve_sides};
 use crate::error::{Error, Result};
-use crate::graph::{Snapshot, edge_target, node_target};
+use crate::graph::{GraphState, Snapshot, edge_target, node_target};
 use crate::multi::decode_record;
 use crate::symbols::{Handle, NamesView};
 use crate::version::{
@@ -261,9 +270,59 @@ pub(crate) struct Incoming {
     pub(crate) explained: bool,
     /// Whether it is certain that a merge of these two versions alone gives the same.
     pub(crate) plain: bool,
+    /// Where nodes follow from their edges: what would become of them if they did not.
+    apart: Option<NodesApart>,
+}
+
+/// What a merge makes of nodes if each one is decided by itself, like every other element.
+#[derive(Default)]
+struct NodesApart {
+    /// Those that change in `ours`, and whether they are there afterwards.
+    changed: HashMap<Handle, bool>,
+    /// Those whose base takes too long to find.
+    open: Vec<Handle>,
+}
+
+/// The nodes that a merge concerns, and whether each one is there if it is decided by itself (`None`:
+/// that is not known).
+#[derive(Default)]
+pub(crate) struct Expected(HashMap<Handle, Option<bool>>);
+
+impl Expected {
+    /// The nodes that a merge with the content `merged` has changed itself, sorted
+    /// ([`crate::version::CommitDelta::own_nodes`]).
+    pub(crate) fn others(self, merged: &GraphState) -> Vec<Handle> {
+        let nodes = self.0.into_iter();
+        let others = nodes.filter(|(node, there)| *there != Some(merged.contains(*node)));
+        let mut others: Vec<Handle> = others.map(|(node, _)| node).collect();
+        others.sort_unstable();
+        others
+    }
 }
 
 impl Incoming {
+    /// What is to be expected of the nodes in a merge into `ours`; nothing if they do not follow from
+    /// their edges.
+    pub(crate) fn expected_nodes(&self, ours: &Snapshot) -> Expected {
+        let Some(apart) = &self.apart else {
+            return Expected::default();
+        };
+        let ticker = Ticker::new();
+        let edges = self.nets.edges.iter().map(|(ends, ..)| ends);
+        let edges = edges.chain(self.nets.edge_attrs.iter().map(|((ends, _), ..)| ends));
+        let ends = edges.flat_map(|&(u, v)| [u, v]);
+        let nodes = ends.chain(self.nets.node_attrs.iter().map(|((node, _), ..)| *node));
+        let now = nodes.map(|node| {
+            ticker.tick();
+            (node, Some(ours.state().contains(node)))
+        });
+        let mut nodes: HashMap<Handle, Option<bool>> = now.collect();
+        let changed = apart.changed.iter();
+        nodes.extend(changed.map(|(node, after)| (*node, Some(*after))));
+        nodes.extend(apart.open.iter().map(|node| (*node, None)));
+        Expected(nodes)
+    }
+
     /// The change set that gives the merged content, or the conflicts of the merge, if it is applied
     /// to `ours` with the three-way rule. `theirs` is the version that was merged.
     pub(crate) fn changes(self, theirs: &Snapshot) -> GraphDiff {
@@ -297,27 +356,41 @@ impl Incoming {
 /// version it was made on first. The commits up to there were made again as well, so what they had
 /// seen of `theirs` counts as known.
 ///
+/// Where nodes follow from their edges (`rule`), it leaves out those of `theirs` that only come if an
+/// edge or an attribute of theirs does.
+///
 /// `UnrelatedLineage` without a common ancestor.
 pub(crate) fn incoming(
     ours: &Snapshot,
     also: Option<&Arc<VersionMeta>>,
     theirs: &Snapshot,
+    rule: crate::Nodes,
 ) -> Result<Incoming> {
     if !ours.same_lineage(theirs) {
         return Err(Error::UnrelatedLineage);
     }
     let (mine, other) = (&ours.inner.meta, &theirs.inner.meta);
+    let implied = rule == crate::Nodes::Implied;
     let since = |path: &[&VersionMeta], plain| {
         let changes = compose_all(path);
+        let nodes = net_changes(changes.nodes);
+        let apart = implied.then(|| NodesApart {
+            changed: nodes
+                .iter()
+                .map(|&(node, _, after)| (node, after))
+                .collect(),
+            ..NodesApart::default()
+        });
         Incoming {
             nets: Nets {
-                nodes: net_changes(changes.nodes),
+                nodes,
                 edges: net_changes(changes.edges),
                 node_attrs: net_changes(changes.node_attrs),
                 edge_attrs: net_changes(changes.edge_attrs),
             },
             explained: true,
             plain,
+            apart,
         }
     };
     if also.is_none()
@@ -343,7 +416,13 @@ pub(crate) fn incoming(
     }
     let one = sides.best.len() == 1;
     let mut merge = ByElement::new(ours, theirs, sides, plain);
-    let (nodes, node_attrs) = (merge.settle::<Nodes>()?, merge.settle::<NodeAttrs>()?);
+    let (nodes, apart) = if implied {
+        let (nodes, apart) = merge.settle_nodes_apart()?;
+        (nodes, Some(apart))
+    } else {
+        (merge.settle::<Nodes>()?, None)
+    };
+    let node_attrs = merge.settle::<NodeAttrs>()?;
     let edge_attrs = merge.settle::<EdgeAttrs>()?;
     let edges = if ours.is_multigraph() {
         projected(ours, &edge_attrs)
@@ -359,6 +438,7 @@ pub(crate) fn incoming(
         },
         explained: merge.explained,
         plain: also.is_none() || (plain && one),
+        apart,
     })
 }
 
@@ -405,6 +485,7 @@ impl Changed {
         for version in &commits[self.read..] {
             if version.merged.is_some() {
                 self.anything |= !version.explained;
+                self.nodes.extend(version.delta.own_nodes());
                 continue;
             }
             poll_by(1 + version.delta.nodes.len() + version.delta.edges.len());
@@ -670,6 +751,30 @@ impl<'a> ByElement<'a> {
             }
         }
         Ok(changes)
+    }
+
+    /// [`ByElement::settle`] for nodes that follow from their edges, and what it would be otherwise.
+    fn settle_nodes_apart(&mut self) -> Result<(Vec<Net<Nodes>>, NodesApart)> {
+        let (mut changes, mut apart) = (Vec::new(), NodesApart::default());
+        for (node, now, after) in self.differing::<Nodes>() {
+            poll();
+            let base = self.base_of_change::<Nodes>(&node, &now, &after);
+            let side = if now { self.ours } else { self.theirs };
+            let alone = side.state().is_alone(node);
+            match base {
+                // Its edges and attributes tell.
+                Err(Error::LimitExceeded(_)) if !alone => apart.open.push(node),
+                base => {
+                    if let Some(base) = base? {
+                        apart.changed.insert(node, after);
+                        if now || alone {
+                            changes.push((node, base, after));
+                        }
+                    }
+                }
+            }
+        }
+        Ok((changes, apart))
     }
 
     /// The base of an element that is `now` in `ours` and becomes `after` or a conflict. `None` if it

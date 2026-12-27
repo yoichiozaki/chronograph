@@ -8,9 +8,11 @@ import pickle
 import random
 import tempfile
 import unittest
+from collections.abc import Callable
 from pathlib import Path
 
 import chronograph as cg
+from chronograph.typing import AttrInput
 
 
 def base() -> cg.Snapshot:
@@ -196,6 +198,63 @@ class RepeatedMerges(unittest.TestCase):
                     call(root, stranger)
 
 
+class ImpliedNodes(unittest.TestCase):
+    def test_every_function_that_applies_changes_takes_the_option(self) -> None:
+        def commit(on: cg.Snapshot, *edges: tuple[str, str, int]) -> cg.Snapshot:
+            """A commit that gives ``on`` these edges and their ends."""
+            work = on.branch()
+            work.remove_nodes(work.commit().nodes())
+            work.add_nodes(dict.fromkeys(end for u, v, _ in edges for end in (u, v)))
+            work.add_edges(edges)
+            return work.commit()
+
+        # Each side takes another one of the last two edges of "a", and the last one of "b" is gone when
+        # theirs links to it.
+        before, after = [("a", "b", 1), ("a", "c", 1)], [("a", "b", 1), ("b", "d", 1)]
+        empty = cg.Graph(directed=True).commit()
+        base = commit(empty, *before)
+        ours, theirs = commit(base, ("a", "c", 1)), commit(base, *after)
+        undo = commit(commit(empty, *after), *before)  # the way back from theirs
+        undone = commit(undo, ("a", "c", 1))
+
+        def apply(changes: cg.Diff, **option: bool) -> cg.Snapshot:
+            work = ours.branch()
+            work.apply_diff(changes, **option)
+            return work.commit()
+
+        ways: dict[str, Callable[..., cg.Snapshot]] = {
+            "merge": lambda **option: cg.merge(ours, theirs, **option),
+            "the other way round": lambda **option: cg.merge(theirs, ours, **option),
+            "apply_diff": lambda **option: apply(cg.diff(base, theirs), **option),
+            "merge_changes": lambda **option: apply(cg.merge_changes(ours, theirs, **option), **option),
+            "rebase": lambda **option: cg.rebase(theirs, ours, **option),
+            "amend": lambda **option: cg.amend(theirs, base.version_id, cg.diff(base, ours), **option),
+            "revert": lambda **option: cg.revert(undone, undo.version_id, **option),
+        }
+        for name, way in ways.items():
+            with self.subTest(name):
+                with self.assertRaises(cg.MergeConflictError) as caught:
+                    way()
+                self.assertLessEqual({c.kind for c in caught.exception.conflicts}, {"missing_endpoint", "node_in_use"})
+                self.assertEqual(content(way(implied_nodes=True)), content(commit(empty, ("b", "d", 1))))
+        merged = cg.merge(ours, theirs, timestamp=7, implied_nodes=True)
+        self.assertEqual((merged.timestamp, merged.parent_id), (7, ours.version_id))
+        self.assertEqual(cg.merge_changes(ours, theirs, implied_nodes=True), cg.diff(ours, merged))
+
+    def test_a_change_set_need_not_name_its_nodes(self) -> None:
+        record: dict[str, AttrInput] = {"attrs": {}, "weight": 1}
+        for g, change in (
+            (cg.Graph(), cg.Diff(added_edges=[("x", "y", 1)])),
+            (cg.Graph(directed=True, multigraph=True), cg.Diff(edge_attr_changes=[("x", "y", "key", None, record)])),
+            (cg.Graph(), cg.Diff(node_attr_changes=[("x", "a", None, 1), ("y", "a", None, 2)])),
+        ):
+            with self.subTest(change=change):
+                g.apply_diff(change, implied_nodes=True)
+                self.assertEqual(g.commit().nodes(), ["x", "y"])
+                g.apply_diff(change.inverse(), implied_nodes=True)
+                self.assertEqual(g.commit().nodes(), [])
+
+
 class ChangeSets(unittest.TestCase):
     def test_constructed_diffs_apply_and_pickle(self) -> None:
         d = cg.Diff(
@@ -314,6 +373,46 @@ class RandomMerges(unittest.TestCase):
                 self.assertEqual(content(merged), expected, seed)
                 outcomes["merged"] += 1
         # Both outcomes are exercised substantially (observed: about 18% conflicts).
+        self.assertGreater(min(outcomes.values()), 60, outcomes)
+
+    def test_merges_whose_nodes_follow_from_their_edges_match_the_oracle(self) -> None:
+        outcomes = {"merged": 0, "conflict": 0, "nodes": 0}
+        pool = [f"n{i}" for i in range(4)]
+
+        def edited(rng: random.Random, g: cg.Graph) -> cg.Snapshot:
+            """A commit that adds, changes and takes a few edges, and leaves no node alone."""
+            for _ in range(rng.randint(2, 5)):
+                u, v = rng.choice(pool), rng.choice(pool)
+                g.add_nodes(n for n in {u, v} if not g.has_node(n))
+                if not g.has_edge(u, v):
+                    g.add_edge(u, v, rng.randrange(3))
+                elif rng.randrange(3):
+                    g.remove_edge(u, v)
+                else:
+                    g.set_weight(u, v, rng.randrange(3))
+            nodes, edges = content(g.commit())
+            g.remove_nodes(nodes - {end for pair in edges for end in pair})
+            return g.commit()
+
+        for seed in range(600):
+            rng = random.Random(seed)
+            b = edited(rng, cg.Graph(directed=seed % 2 == 0))
+            o, t = edited(rng, b.branch()), edited(rng, b.branch())
+            every = frozenset(pool)
+            expected = three_way(*((every, content(s)[1]) for s in (b, o, t)))
+            for pair in ((o, t), (t, o)):
+                try:
+                    merged = cg.merge(*pair, implied_nodes=True)
+                except cg.MergeConflictError as exc:
+                    self.assertIsNone(expected, (seed, exc.conflicts))
+                    self.assertEqual({c.kind for c in exc.conflicts}, {"edge"})
+                    outcomes["conflict"] += 1
+                else:
+                    assert expected is not None, seed
+                    ends = frozenset(end for pair in expected[1] for end in pair)
+                    self.assertEqual(content(merged), (ends, expected[1]), seed)
+                    outcomes["merged"] += 1
+                    outcomes["nodes"] += three_way(content(b), content(o), content(t)) != content(merged)
         self.assertGreater(min(outcomes.values()), 60, outcomes)
 
 
