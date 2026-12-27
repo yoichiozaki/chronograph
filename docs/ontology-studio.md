@@ -162,7 +162,9 @@ made of literals, which the standing query returns. Everything else is triples o
 the studio reads them beside it, so a value is shown wherever the version keeps it. The score
 compares the entities and the kind, and no annotation. The repair weighs an axiom by the highest
 number from 0 to 1 among its confidences, takes one without such a number for certain, and says how many
-these are.
+these are. What a literal is worth is a question to the engine, in SPARQL, which knows the texts and the values
+of every datatype and compares decimals exactly: `0.75` and `"7.5E-1"^^xsd:float` are numbers, and
+`"0.01"^^xsd:integer` is none.
 
 **Decisions.** Accepting, rejecting, applying a repair and the steps of the scenario are SPARQL updates, so
 the version that they make is what a reader would make of its text: a term comes with its first triple and

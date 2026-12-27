@@ -78,25 +78,6 @@ export function timed(fn, now = clock) {
   return [result, now() - t0];
 }
 
-const NUMBERS = new Set(["decimal", "integer", "float", "double", "long", "int", "short", "byte", "unsignedLong", "unsignedInt", "unsignedShort", "unsignedByte", "nonNegativeInteger", "positiveInteger", "nonPositiveInteger", "negativeInteger"].map((name) => XSD + name));
-
-/** The number that a value of an attribute is: a number, a Float64, or an RDF value object of a numeric
- * datatype (`{"@value": "0.75", "@type": ...}`, as a non-canonical literal comes back). NaN for anything
- * else: `true`, `"1"` and `"1"@en` are no numbers in RDF. */
-export function numeric(x) {
-  if (x instanceof Float64) return x.value;
-  if (typeof x === "number" || typeof x === "bigint") return Number(x);
-  const { "@value": text, "@type": datatype } = x ?? {};
-  return NUMBERS.has(datatype) && /^\s*[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?\s*$/.test(text) ? Number(text) : NaN;
-}
-
-/** How sure a correspondence is, by the values of its confidence: the highest number from 0 to 1 among
- * them, or null if there is none. Its annotations can be anything that RDF can say. */
-export function confidenceOf(values) {
-  const sure = values.map(numeric).filter((x) => x >= 0 && x <= 1);
-  return sure.length ? Math.max(...sure) : null;
-}
-
 // ---------------------------------------------------------------- terms
 
 const ESCAPES = new Map([["t", "\t"], ["b", "\b"], ["n", "\n"], ["r", "\r"], ["f", "\f"], ['"', '"'], ["'", "'"], ["\\", "\\"]]);
@@ -515,7 +496,7 @@ export const SHOWN = 500;
 
 /** A row of `alignmentOf` as the engine takes it (`ontology_evaluate`, `ontology_repair`): what it is about,
  * and its weight. An axiom that nobody has given a confidence from 0 to 1 counts as certain. */
-const correspondence = ({ source, target, kind, confidence }) => ({ source, target, relation: "=", kind, confidence: confidenceOf(confidence) ?? 1 });
+const correspondence = ({ source, target, kind, sure }) => ({ source, target, relation: "=", kind, confidence: sure ?? 1 });
 
 /** What a correspondence is: two entities can be equivalent as classes and, by another axiom, as
  * properties. */
@@ -738,7 +719,7 @@ export class Studio {
   }
 
   measure(rec) {
-    rec.triples = numeric(this.cg.query(rec.snapshot, TRIPLE_COUNT).rows[0]?.[0] ?? 0);
+    rec.triples = Number(this.cg.query(rec.snapshot, TRIPLE_COUNT).rows[0]?.[0] ?? 0);
   }
 
   head(branch = MAIN) {
@@ -790,7 +771,7 @@ export class Studio {
   // ------------------------------------------------------------ the alignment
 
   /** The correspondences a `version` holds, a row for every axiom, with all values that the graph gives for
-   * its `confidence`, `matcher` and `provenance`. The rows of the standing query say what the edge of an
+   * its `confidence`, `matcher` and `provenance`, and how `sure` that makes it. The rows of the standing query say what the edge of an
    * axiom holds: one annotation, of literals. An IRI, a second value, a second annotation or a reifier
    * with a name are triples, which are read beside it. */
   alignmentOf(version) {
@@ -807,7 +788,28 @@ export class Studio {
       const name = SAID.find((x) => property === ATTR + x);
       if (name && held.has(triple)) held.get(triple)[name].push(valueOfTerm(value));
     }
-    return [...held.values()];
+    return this.weigh([...held.values()]);
+  }
+
+  /** Says of rows how `sure` their correspondences are: the highest number from 0 to 1 among the confidences, or null
+   * if there is none. Integers and doubles in canonical form are numbers already. What another literal is worth
+   * depends on its datatype, and the engine knows that: "0.01" is no xsd:integer, 0 is no xsd:positiveInteger,
+   * and a decimal just above 1 is not 1. */
+  weigh(rows) {
+    const term = (x) => (x?.["@type"] === undefined ? null : termOfBinding({ type: "literal", value: x["@value"], datatype: x["@type"] }));
+    const terms = new Set(rows.flatMap((row) => row.confidence.map(term)).filter((id) => id !== null));
+    const worth = new Map();
+    if (terms.size) {
+      const query = `SELECT ?x (<${XSD}double>(?x) AS ?number) { VALUES ?x { ${[...terms].join(" ")} } FILTER(isNumeric(?x) && ?x >= 0 && ?x <= 1) }`;
+      const { bindings } = this.cg.call("sparql_query", { snapshot: this.empty.snapshot, query }).results;
+      for (const { x, number } of bindings) worth.set(termOfBinding(x), Number(number.value));
+    }
+    const isNumber = (x) => typeof x === "number" || typeof x === "bigint" || x instanceof Float64;
+    for (const row of rows) {
+      const numbers = row.confidence.map((x) => (isNumber(x) ? Number(x) : worth.get(term(x)))).filter((x) => x >= 0 && x <= 1);
+      row.sure = numbers.length ? numbers.reduce((a, b) => Math.max(a, b)) : null;
+    }
+    return rows;
   }
 
   /** What reifiers say in triples of their own about the triples whose terms begin with `about`:
@@ -862,8 +864,8 @@ RETURN id(t) AS triple, id(r) AS reifier, property, id(v) AS value ORDER BY trip
    * says about the correspondence, or if it does not hold it, what the aligner says. */
   candidateTable(version) {
     const held = new Map(this.alignmentOf(version).map((r) => [keyOf(r), r]));
-    const proposed = this.candidates.map(({ source, target, kind, confidence, matcher }) => ({ source, target, kind, confidence: [confidence], matcher: [matcher] }));
-    const missed = this.reference.map(({ source, target, kind }) => ({ source, target, kind, confidence: [], matcher: [], missed: true }));
+    const proposed = this.candidates.map(({ source, target, kind, confidence, matcher }) => ({ source, target, kind, confidence: [confidence], matcher: [matcher], sure: confidence }));
+    const missed = this.reference.map(({ source, target, kind }) => ({ source, target, kind, confidence: [], matcher: [], sure: null, missed: true }));
     const rows = new Map();
     for (const c of [...proposed, ...held.values(), ...missed]) {
       const key = keyOf(c);
@@ -974,7 +976,7 @@ RETURN id(t) AS triple, id(r) AS reifier, property, id(v) AS value ORDER BY trip
       this.timings.push({ step: "repair", ms });
       // Its numbers are those of the engine's list, which is in another order.
       const rows = new Map(held.map((c) => [keyOf(c), c]));
-      const unsure = held.filter((c) => confidenceOf(c.confidence) === null).length;
+      const unsure = held.filter((c) => c.sure === null).length;
       return { ...result, alignment: result.alignment.map((c) => rows.get(keyOf(c))), unsure, ms, version };
     } finally {
       this.cg.release([scratch.snapshot]);
@@ -1306,7 +1308,7 @@ RETURN id(t) AS triple, id(r) AS reifier, property, id(v) AS value ORDER BY trip
         if (inferred) made = this.cg.call("ontology_materialize", { index: rec.reasoner.index, message: "materialize" });
         return this.cg.call("rdf_serialize", { snapshot: (made ?? rec).snapshot, format, prefixes: this.prefixes }).data;
       }, this.now);
-      const kept = made ? numeric(this.cg.query(made.snapshot, TRIPLE_COUNT).rows[0][0]) : rec.triples;
+      const kept = made ? Number(this.cg.query(made.snapshot, TRIPLE_COUNT).rows[0][0]) : rec.triples;
       const count = (query) => Number(this.cg.call("sparql_query", { snapshot: (made ?? rec).snapshot, query }).results.bindings[0].n.value);
       const { triples, provenance, marked } = TEXT_COUNTS;
       return { data, ms, triples: count(triples), kept, provenance: count(provenance), marked: count(marked), format, inferred };
@@ -1361,7 +1363,7 @@ RETURN id(t) AS triple, id(r) AS reifier, property, id(v) AS value ORDER BY trip
   /** Figures of a source ontology: its triples (counted by a query) and its vocabulary. */
   sourceStats(name) {
     const vocab = this.sources[`${name}Vocabulary`];
-    const triples = numeric(this.cg.query(this.sources[name].snapshot, TRIPLE_COUNT).rows[0][0]);
+    const triples = Number(this.cg.query(this.sources[name].snapshot, TRIPLE_COUNT).rows[0][0]);
     const synonyms = [...vocab.synonyms.values()].reduce((n, xs) => n + xs.length, 0);
     const unlabeled = [...vocab.classes].filter((c) => !vocab.labels.has(c)).sort();
     return { triples, classes: vocab.classes.size, properties: vocab.properties.size, synonyms, unlabeled, vocab };
@@ -1371,7 +1373,7 @@ RETURN id(t) AS triple, id(r) AS reifier, property, id(v) AS value ORDER BY trip
   caseStats() {
     const s = this.sources.cases.snapshot;
     const typed = (cls) =>
-      numeric(
+      Number(
         this.cg.query(s, "MATCH (x)-[r]->(t) WHERE r[$type] IS NOT NULL AND id(t) = $cls RETURN count(*)", { type: TYPE, cls })
           .rows[0][0],
       );
@@ -1381,7 +1383,7 @@ RETURN id(t) AS triple, id(r) AS reifier, property, id(v) AS value ORDER BY trip
     return {
       cases: typed(`${CASE}Case`),
       patients: typed(`${CASE}Patient`),
-      bySource: bySource.map(([source, n]) => [parseLiteral(source)?.value ?? source, numeric(n)]),
+      bySource: bySource.map(([source, n]) => [parseLiteral(source)?.value ?? source, Number(n)]),
       triples: this.record(this.sources.cases.version).triples,
     };
   }

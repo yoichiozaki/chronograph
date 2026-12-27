@@ -6,7 +6,7 @@
 import { ChronographError, Float64, load } from "../../playground/chronograph.js";
 import { formatValue } from "../../playground/values.js";
 import { FRAMES, watchFrames } from "../frames.js";
-import { asAttributes, confidenceOf, curie, EQUIVALENT_CLASS, EQUIVALENT_PROPERTY, exactText, FORMATS, keyText, literalTag, MAIN, parseLiteral, parseParams, SH, SHOWN, Studio } from "./studio.js";
+import { asAttributes, curie, EQUIVALENT_CLASS, EQUIVALENT_PROPERTY, exactText, FORMATS, keyText, literalTag, MAIN, parseLiteral, parseParams, SH, SHOWN, Studio } from "./studio.js";
 
 const $ = (id) => document.getElementById(id);
 const VIEWS = ["sources", "alignment", "reasoning", "repair", "validation", "curators", "query", "export", "history"];
@@ -412,14 +412,13 @@ function renderAlignment(panel) {
   const where = head.version === rec.version ? S.branch : `${S.branch} (head ${head.version})`;
   const row = (r) => {
     const [verb, method] = r.held ? ["Reject", "reject"] : ["Accept", "accept"];
-    const sure = confidenceOf(r.confidence);
     return {
       class: r.held ? "held" : null,
       cells: [
         term(r.source, rec.version),
         term(r.target, rec.version),
         r.kind,
-        sure === null ? confidence(r, rec.version) : h("div", { class: "bar-cell" }, h("i", { style: `width:${Math.round(sure * 100)}%` }), h("span", {}, confidence(r, rec.version))),
+        r.sure === null ? confidence(r, rec.version) : h("div", { class: "bar-cell" }, h("i", { style: `width:${Math.round(r.sure * 100)}%` }), h("span", {}, confidence(r, rec.version))),
         said(r.matcher, rec.version, r.missed ? "not found" : "–"),
         r.reference ? chip("yes", "yes") : chip("no", "no"),
         r.held ? said(r.held.provenance, rec.version, "held") : "–",
@@ -765,10 +764,7 @@ const listed = (values, show, none) => (values.length ? values.map((x, i) => [i 
 /** Who or what the annotations of a correspondence name in a version, strings without quotes. */
 const said = (values, version, none = "–") => listed(values, (x) => (typeof x === "string" && x ? x : annotation(x, version)), none);
 /** How sure a correspondence is: a number from 0 to 1, or what is said if that is none. */
-const confidence = (c, version) => {
-  const sure = confidenceOf(c.confidence);
-  return sure === null ? listed(c.confidence, (x) => annotation(x, version), "–") : fmt(sure, 3);
-};
+const confidence = (c, version) => (c.sure === null ? listed(c.confidence, (x) => annotation(x, version), "–") : fmt(c.sure, 3));
 
 /** Attributes `[name, value]`, with the names of a version. */
 const attributes = (list, version) => list.map(([k, x], i) => [i ? "; " : "", `${k} `, annotation(x, version)]);

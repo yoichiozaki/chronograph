@@ -2743,7 +2743,11 @@ order.
        edges hold, and another query what is in triples; it costs 0.4 ms on a version without any.
        Rejected: reading the alignment with SPARQL alone, which sees both alike (3 ms for every version, and
        nothing left that follows it); the literals' texts in place of the terms (`"1"@en` is no
-       confidence); refusing such annotations (they are RDF like any other).
+       confidence); refusing such annotations (they are RDF like any other). The studio had a pattern of its
+       own for what is a number, one for all datatypes. By that, `"0.01"^^xsd:integer` was 0.01, and the repair
+       removed a correct correspondence for it and kept the false one (#627). The engine says now what a
+       literal is worth, with one question for all rows, and none if every confidence is an integer or a
+       double. Rejected: the texts and ranges of sixteen datatypes in the page (a second place for one fact).
      - **A term is there as long as a triple has it.** The engine keeps a node until somebody removes it,
        RDF knows no terms but those of its triples, and the writers refuse a graph with others. A rejected
        correspondence could leave its ends behind. Two branches that each took other triples of a term, such

@@ -14,13 +14,11 @@ import {
   ALIGNMENT_QUERY,
   asAttributes,
   ATTR,
-  confidenceOf,
   curie,
   EQUIVALENT_CLASS,
   engineSupports,
   exactText,
   literalTag,
-  numeric,
   parseLiteral,
   parseParams,
   QUERY_BACKENDS,
@@ -98,7 +96,6 @@ check("literals, compact IRIs and numbers decode exactly", () => {
   assert.equal(curie("http://ex/a/b", prefixes), "exa:b", "the longest namespace wins");
   assert.equal(curie("http://ex/a b", prefixes), "<http://ex/a b>");
   assert.equal(curie('"x"@en', prefixes), '"x"@en');
-  assert.equal(numeric({ "@value": "0.75", "@type": "http://www.w3.org/2001/XMLSchema#decimal" }), 0.75);
   assert.ok(engineSupports(cg, "rdf_parse"));
   assert.equal(engineSupports(cg, "no_such_operation"), false);
 });
@@ -221,7 +218,7 @@ check("the exact repair removes one correspondence per error, the least confiden
     sorted(removed.map((c) => `${c.source} ${c.target}`)),
     sorted(m.errata.map((e) => `${e.classes[0]} ${e.classes[1]}`)),
   );
-  const millionths = removed.reduce((sum, c) => sum + Math.round(confidenceOf(c.confidence) * 1e6), 0);
+  const millionths = removed.reduce((sum, c) => sum + Math.round(c.sure * 1e6), 0);
   assert.equal(repair.loss_millionths, millionths);
   assert.deepEqual(sorted(repair.unsatisfiable), errataClasses);
   assert.deepEqual(repair.preexisting, []);
@@ -243,7 +240,7 @@ check("rejecting and accepting a correspondence are commits that the indexes fol
   assert.deepEqual(rejected.feed.removed.map((r) => r.slice(0, 2)), [[c.source, c.target]]);
   const accepted = studio.accept(c, "main", "carol");
   const row = studio.alignmentOf(accepted.version).find((r) => r.source === c.source && r.target === c.target);
-  assert.deepEqual([row.provenance, row.matcher, confidenceOf(row.confidence)], [["carol"], ["curator"], 1]);
+  assert.deepEqual([row.provenance, row.matcher, row.sure], [["carol"], ["curator"], 1]);
   for (const rec of [rejected, accepted]) {
     assert.equal(rec.reasoner.mode, "incremental");
     assert.equal(rec.validator.mode, "incremental");
@@ -417,6 +414,17 @@ check("the annotations of a correspondence can be any terms, and any number of t
     ["<urn:person:dora>", [{ "@id": "urn:person:dora" }], null],
     ['"a", "b"@en, <urn:c>', ["a", { "@language": "en", "@value": "b" }, { "@id": "urn:c" }], null],
     ['0.25, "high", 0.5', [typed("0.25", "decimal"), typed("0.5", "decimal"), "high"], 0.5],
+    ['"0.9"^^xsd:integer, 0.5', [typed("0.5", "decimal"), typed("0.9", "integer")], 0.5],
+    // Texts that are none of their datatype, those beside them that are, and values that rounding would bring
+    // into the range or out of it.
+    ...[
+      ["0.01", "integer", null], ["1.0", "integer", null], ["1e0", "integer", null], ["", "integer", null], ["+1", "integer", 1], ["01", "integer", 1], ["-0", "integer", 0],
+      ["1e-2", "decimal", null], [" 0.5", "decimal", null], [".", "decimal", null], ["INF", "decimal", null], [".5", "decimal", 0.5], ["1.", "decimal", 1], ["-0.0", "decimal", 0],
+      ["1.00000000000000000001", "decimal", null], ["0.99999999999999999999", "decimal", 1], [`-0.${"0".repeat(400)}1`, "decimal", null], [`0.${"0".repeat(400)}1`, "decimal", 0],
+      ["0", "positiveInteger", null], ["1", "positiveInteger", 1], ["1", "negativeInteger", null], ["1", "nonPositiveInteger", null], ["0", "nonPositiveInteger", 0], ["-1", "nonNegativeInteger", null], ["0", "nonNegativeInteger", 0],
+      ...["long", "int", "short", "byte", "unsignedLong", "unsignedInt", "unsignedShort", "unsignedByte"].flatMap((type) => [["1", type, 1], ["0.5", type, null]]),
+      ["1e-2", "double", 0.01], ["1e", "double", null], ["0x1", "double", null], ["1e400", "double", null], ["1e-400", "double", 0], ["NaN", "float", null], ["1.0000000001", "float", 1], ["1", "boolean", null],
+    ].map(([text, type, sure]) => [`"${text}"^^xsd:${type}`, [typed(text, type)], sure]),
   ];
   const [clinic, registry] = [m.ontologies.clinic.namespace, m.ontologies.registry.namespace];
   const before = own.evaluate(own.head().version);
@@ -428,7 +436,7 @@ check("the annotations of a correspondence can be any terms, and any number of t
   for (const [i, [terms, values, sure]] of cases.entries()) {
     const row = held.get(`${clinic}New${i}`);
     for (const name of ["confidence", "matcher", "provenance"]) assert.deepEqual(sorted(texts(row[name])), sorted(texts(values)), `${name} ${terms}`);
-    assert.equal(confidenceOf(row.confidence), sure, terms);
+    assert.equal(row.sure, sure, terms);
   }
   assert.ok(exported.includes('<https://yoichiozaki.github.io/chronograph/attr#matcher> "manual"@en .'));
   assert.ok(readsBack(own, version));
@@ -439,6 +447,32 @@ check("the annotations of a correspondence can be any terms, and any number of t
   assert.equal(repair.alignment.length, held.size);
   for (const [i, row] of repair.alignment.entries()) assert.deepEqual([row, repair.kept.includes(i)], [held.get(row.source), !repair.removed.some(({ index }) => index === i)]);
   assert.equal(own.candidateTable(version).filter((r) => r.held && !r.reference).length, before.false_positives + cases.length);
+});
+
+check("a confidence that is no number of its datatype changes no repair", () => {
+  const own = new Studio(cg, bundle).run();
+  const { clinic, registry } = Object.fromEntries(Object.entries(m.ontologies).map(([name, { namespace }]) => [name, namespace]));
+  const start = own.head().version;
+  const injury = own.alignmentOf(start).find((r) => r.source === `${clinic}Injury`);
+  assert.ok(injury.target.startsWith(registry) && own.inReference(injury));
+  const repair = () => {
+    const { unsure, loss_millionths: loss, removed, alignment } = own.computeRepair(own.head().version);
+    return [unsure, loss, sorted(removed.map(({ index }) => alignment[index].source))];
+  };
+  const [, loss, removed] = repair();
+  const shock = errata("shock-homonym").classes[0];
+  assert.ok(removed.includes(shock) && !removed.includes(injury.source));
+  const about = `?r rdf:reifies <<( <${injury.source}> <${EQUIVALENT_CLASS}> <${injury.target}> )>>`;
+  const say = (literal) => own.update("sparql", "main", `${PREFIXES}DELETE { ?r attr:confidence ?c } INSERT { ?r attr:confidence ${literal} } WHERE { ${about} ; attr:confidence ?c }`);
+  // Without a number, the correspondence is certain, and the false match goes as before.
+  for (const literal of ['"0.01"^^xsd:integer', '"1e-2"^^xsd:decimal', '"0"^^xsd:positiveInteger', '" 0.01"^^xsd:decimal']) {
+    say(literal);
+    assert.deepEqual(repair(), [1, loss, removed], literal);
+  }
+  // Where it is one, it counts: now the correct correspondence is the least certain one.
+  say('"0.01"^^xsd:decimal');
+  const lost = own.alignmentOf(start).find((r) => r.source === shock).sure;
+  assert.deepEqual(repair(), [0, loss - Math.round((lost - 0.01) * 1e6), sorted([...removed.filter((source) => source !== shock), injury.source])]);
 });
 
 check("what else is said about a correspondence hides nothing, and goes with it", () => {
@@ -452,7 +486,7 @@ check("what else is said about a correspondence hides nothing, and goes with it"
   // A second annotation, a reifier with a name, and a blank node that is about another triple as well: the edge
   // of the axiom holds none of them, nor what it held before.
   const second = insert(`${axiom} {| attr:provenance "dora" ; attr:note "checked"@en |}`);
-  assert.deepEqual([row(second).provenance, row(second).matcher, confidenceOf(row(second).confidence)], [["aligner", "dora"], ["synonym"], 0.9]);
+  assert.deepEqual([row(second).provenance, row(second).matcher, row(second).sure], [["aligner", "dora"], ["synonym"], 0.9]);
   const repair = own.computeRepair(second);
   assert.deepEqual([repair.loss_millionths, repair.removed, repair.unsure], [usual.loss_millionths, usual.removed, 0]);
   assert.ok(about().length > 5);
@@ -464,7 +498,7 @@ check("what else is said about a correspondence hides nothing, and goes with it"
   const named = insert(`${axiom} ~ <urn:claim> {| attr:provenance "erin" |} . _:both rdf:reifies <<( ${axiom} )>>, <<( <urn:s> <urn:p> <urn:o> )>> ; attr:provenance "fred"`);
   assert.deepEqual([row(named).provenance, own.alignmentOf(named).length], [["erin", "fred"], studio.candidates.length]);
   own.accept(row(named), "main", "carol", 0.8);
-  assert.deepEqual([row(own.head().version).provenance, confidenceOf(row(own.head().version).confidence)], [["carol", "erin", "fred"], 0.8]);
+  assert.deepEqual([row(own.head().version).provenance, row(own.head().version).sure], [["carol", "erin", "fred"], 0.8]);
   own.reject(row(own.head().version));
   assert.deepEqual(about().filter(([, property]) => property === `${ATTR}provenance`).map(([, , who]) => who).sort(), ['"erin"', '"fred"']);
   assert.ok(readsBack(own, own.head().version));
