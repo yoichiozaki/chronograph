@@ -165,7 +165,7 @@ class ResilienceLab(unittest.TestCase):
                 refused(option, bad, "must be at least 1")
                 with self.assertRaisesRegex(ValueError, f"^{name} must be at least 1"):
                     lab.Params(**{name: int(bad)})
-        for option in ("--plan-floor", "--exact-limit", "--budget", "--replay-per-kind"):
+        for option in ("--plan-floor", "--exact-limit", "--budget", "--top-events", "--replay-per-kind"):
             name = option.removeprefix("--").replace("-", "_")
             refused(option, "-1", "must be at least 0")
             with self.assertRaisesRegex(ValueError, f"^{name} must be at least 0"):
@@ -176,8 +176,6 @@ class ResilienceLab(unittest.TestCase):
                 lab.Params(density=float(bad))
             with self.assertRaisesRegex(ValueError, "^density must be a positive finite number"):
                 network.generate(density=float(bad))
-        with self.assertRaisesRegex(ValueError, "^top_events must be at least 0"):
-            lab.Params(top_events=-1)
         for name in ("budget", "events"):
             wrong: dict[str, Any] = {name: math.nan}
             with self.assertRaisesRegex(ValueError, f"^{name} must be an integer"):
@@ -206,12 +204,29 @@ class ResilienceLab(unittest.TestCase):
         plan = report["plan"]
         self.assertEqual((plan["sample"]["events"], plan["budget"], plan["spent"], plan["portfolio"]), (1, 0, 0, []))
         self.assertEqual(plan["risk_after"], plan["risk_before"])
-        self.assertTrue(all(row["best"]["spent"] <= row["budget"] for row in plan["exact"]))
+        self.assertEqual([(row["budget"], row["best"]["spent"]) for row in plan["exact"]], [(0, 0)])
         self.assertTrue(all(not row["proved"] and row["nodes"] == 0 for row in plan["exact"]))
         self.assertEqual({y["year"] for y in report["replay"]["years"]}, {0})
         self.assertEqual(report["network"]["delivery_points"], 5 * len(geography.PREFECTURES))
         crowded, _ = network.generate(density=1e308)
         self.assertEqual(len(crowded.points), 90 * len(geography.PREFECTURES))
+
+    def test_the_command_line_has_every_parameter(self) -> None:
+        # The page gives the options with which a report is made again.
+        from resilience_lab.__main__ import main
+
+        params = lab.Params(2**53 + 1, 0.03, 3, 2, 5, 1, 7, 4, 1, 0, 6, 2)
+        given = [getattr(params, f.name) for f in dataclasses.fields(params)]
+        self.assertFalse(any(x == f.default for x, f in zip(given, dataclasses.fields(params), strict=True)))
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            out = Path(tmp) / "report.json"
+            options = [f"--{name.replace('_', '-')}={x}" for name, x in dataclasses.asdict(params).items()]
+            self.assertEqual(main([*options, "--out", str(out)]), 0)
+            report = json.loads(out.read_text(encoding="utf-8"))
+        self.assertEqual(lab.Params(**report["meta"]["params"]), params)
+        self.assertEqual(comparable(report), comparable(lab.run(params)))
+        # Parts of a budget that is this small are the same, or none.
+        self.assertEqual([row["budget"] for row in report["plan"]["exact"]], [2, 4, 5, 7])
 
     def test_a_search_that_does_not_end_reports_bounds(self) -> None:
         # The same plans without a search, with one that stops and with one that ends. What the first two

@@ -720,17 +720,18 @@ Versioned knowledge graphs, live queries and exact optimization
   gives a bound (#490). It says for which share of the hazards a sample stands that leaves strata out
   (`--plan-floor 0`), where it promised all of them (#509). Its tables scroll in frames of their own on a
   phone, where they widened the page or stuck out of their boxes, and the labels of the time axis no
-  longer run into each other there (#383). A report without losses has sentences in the places of the
-  charts and tables that would show them; the curve of the *Plan* view had coordinates that were no
-  numbers (#593). Its axis is a share of the events, as it says now, not of the demand (#607). With some
-  seeds and a small `--density`, customers went short on the undamaged network, and every event seemed to
-  cost what was missing anyway; the quarter that would cause it widens the lanes in the way (#571). The
-  greedy planner and the lazy one are compared by what each evaluated after the projects on their own; only
-  one of the two numbers had left those out (#603). The diagram of the portfolio counts the merges that the
-  greedy planner tried, not the successful ones of the whole run (#604). A seed beyond 2^53 is shown with
-  all its digits; the page rounded it, and the rounded one gives another report (#605). Samples with a
-  single event in a stratum have no standard error, in the report (`null`) and on the page, where it was ±0
-  (#606).
+  longer run into each other there (#383).
+- **Resilience Lab: every figure says what it counts, whatever the parameters** ([decision
+  108](docs/decisions.md)). With some seeds and a small `--density`, customers went short on the undamaged
+  network, and every event seemed to cost what was missing anyway; the quarter that would cause it widens
+  the lanes in the way (#571). A report without losses has sentences in the places of charts and tables;
+  the curve of the *Plan* view had coordinates that were no numbers (#593), and its axis is a share of
+  the events, not of the demand (#607). The greedy planner and the lazy one are compared by what each
+  evaluated after the projects on their own, which only one of the two numbers had left out (#603), and
+  the diagram of the portfolio counts the merges that the greedy planner tried, not those of the whole
+  run (#604). Samples with a single event in a stratum have no standard error, in the report (`null`) and
+  on the page, where it was ±0 (#606). The *Engine* view gives the whole command that makes the report
+  again, with every digit of the seed, which was rounded beyond 2^53 (#605); `--top-events` is a new option.
 - **Constellation.** Every version that the page counts as open can be opened. Several changes can fall
   into one microsecond, and a moment stands only for the last of them: of the 102,568 versions of the
   first minute, 2,881 could not be reached. Versions now have numbers, to type or to step through with

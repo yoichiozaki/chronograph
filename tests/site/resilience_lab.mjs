@@ -445,6 +445,11 @@ test("a year stands where it is among the simulated ones, however many there are
   assert.equal(claims.yearsText({ ...simulated, years: 1 }, [1877, 1007]), `1 simulated year: ${average}`);
 });
 
+test("the command that makes a report again has all of its parameters", () => {
+  assert.deepEqual(claims.optionsText({ seed: 9007199254740993n, density: 0.03, quarter_events: 1, plan_floor: 0 }), ["--seed 9007199254740993", "--density 0.03", "--quarter-events 1", "--plan-floor 0"]);
+  assert.deepEqual(claims.optionsText({ density: 1e-300 }), ["--density 1e-300"]);
+});
+
 test("cuts are unique only where there are any", () => {
   // `risk.criticality` of the report of the site, of --seed 0 and of --seed 1 with one event each, and one with two kinds.
   const says = (short, unique, unattributed) => claims.cutsText({ shortfall_events: short, unique, unattributed });

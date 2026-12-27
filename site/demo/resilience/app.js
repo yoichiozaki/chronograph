@@ -193,9 +193,9 @@ import * as T from "./timeline.js";
       `<b>${fmt(n.delivery_points)}</b> delivery points`,
       `<b>${fmt(n.lanes)}</b> lanes`,
       `<b>${fmt(n.demand)}</b> pallets a day`,
-      `<b>${fmt(D.risk.events)}</b> simulated disasters`,
+      `<b>${fmt(D.risk.events)}</b> simulated ${D.risk.events === 1 ? "disaster" : "disasters"}`,
       `<b>${fmt(a.before.eal)} → ${fmt(a.after.eal)}</b> pallet-days lost a year with the plan`,
-      `<b>${fmt(D.engine.snapshots)}</b> network versions`,
+      `<b>${fmt(D.engine.snapshots)}</b> snapshots`,
       "synthetic data: only the geography is real",
     ].map((x) => `<li>${x}</li>`).join("");
   }
@@ -1593,7 +1593,7 @@ import * as T from "./timeline.js";
   // ------------------------------------------------------------------ Engine
 
   function renderEngine() {
-    const E = D.engine, M = D.meta, P = D.plan;
+    const E = D.engine, M = D.meta;
     const parts = E.parts_us_median;
     const partName = { max_flow: "max flow (capacity layer)", sssp: "shortest paths (time layer)", connectivity: "fragments (derived; scratch: connectivity index)", kpi: "KPI update", total: "total per evaluation" };
     const rec = E.recovery, chainModes = rec.modes, frag = E.fragments, played = D.replay.work;
@@ -1610,6 +1610,8 @@ import * as T from "./timeline.js";
       })
       .join("");
     const stages = Object.entries(M.stages);
+    const options = claims.optionsText(M.params);
+    const lines = options.flatMap((_, i) => (i % 3 ? [] : [`  ${esc(options.slice(i, i + 3).join(" "))}`]));
     const smax = Math.max(...stages.map(([, s]) => s));
     panel.innerHTML = `
       <div class="box">
@@ -1661,9 +1663,9 @@ import * as T from "./timeline.js";
         <pre><code>git clone https://github.com/yoichiozaki/chronograph &amp;&amp; cd chronograph
 uv build --wheel --out-dir dist                  # builds the Rust extension
 uv venv .venv &amp;&amp; uv pip install --python .venv dist/chronograph_vg-*.whl
-PYTHONPATH=examples .venv/bin/python -m resilience_lab --out report.json
-PYTHONPATH=examples .venv/bin/python -m resilience_lab --help   # seed, events, budget, …</code></pre>
-        <p class="muted small">Parameters of this report: seed ${esc(M.params.seed)}, ${fmt(M.params.events)} events, ${fmt(M.params.quarter_events)} per quarter, stratified samples of ${fmt(M.params.plan_events)} events${M.params.plan_floor ? ` plus at least ${fmt(M.params.plan_floor)} per stratum` : ""} (${fmt(P.sample.events)} events each), budget ¥${fmt(P.budget)}B, every ${fmt(M.params.check_every)}th evaluation recomputed.</p></div>`;
+PYTHONPATH=examples .venv/bin/python -m resilience_lab --out report.json \\
+${lines.join(" \\\n")}</code></pre>
+        <p class="muted small">These are the parameters of this report: the command makes it again, with other timings. <code>--help</code> says what they mean.</p></div>`;
     map.reset();
     map.legend([
       ["var(--edge)", "expressway"],
@@ -1685,7 +1687,7 @@ PYTHONPATH=examples .venv/bin/python -m resilience_lab --help   # seed, events, 
       s += `<circle class="node" cx="${x}" cy="${y0}" r="7"><title>${esc(Q[i].label)} · ${esc(Q[i].version_id)}</title></circle>`;
       s += `<text class="muted" x="${x}" y="${y0 + 22}" text-anchor="middle">${esc(Q[i].label.replace(/^20/, "’"))}</text>`;
     }
-    s += `<text class="muted" x="${xq(0) - 8}" y="${y0 - 36}">${fmt(M.quarter_events)} event branches per quarter (${fmt(M.events)} on the latest)</text>`;
+    s += `<text class="muted" x="${xq(0) - 8}" y="${y0 - 36}">${T.plural(M.quarter_events, "event branch", "event branches")} per quarter (${fmt(M.events)} on the latest)</text>`;
     const last = xq(Q.length - 1);
     const projects = P.projects.length;
     const py = 150, px0 = 40, pdx = (W - 80) / (projects - 1);

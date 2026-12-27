@@ -69,6 +69,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     ap.add_argument("--check-every", type=positive, default=defaults.check_every, help="verify every k-th evaluation")
     ap.add_argument(
+        "--top-events",
+        type=non_negative,
+        default=defaults.top_events,
+        help="worst events reported in detail and replayed with their goods",
+    )
+    ap.add_argument(
         "--exact-limit",
         type=non_negative,
         default=defaults.exact_limit,
@@ -96,6 +102,7 @@ def main(argv: list[str] | None = None) -> int:
         plan_floor=args.plan_floor,
         budget=args.budget,
         check_every=args.check_every,
+        top_events=args.top_events,
         exact_limit=args.exact_limit,
         replay_years=args.replay_years,
         replay_per_kind=args.replay_per_kind,

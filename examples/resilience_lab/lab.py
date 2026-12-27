@@ -669,8 +669,8 @@ class Lab:
 
         order = sorted(cands, key=lambda c: (-ratio(c), c.project.id))
         rows = []
-        budgets = sorted({max(1, round(self.p.budget * f)) for f in (0.25, 0.5, 0.75)} - {self.p.budget})
-        for budget in [*budgets, self.p.budget]:
+        parts = {max(1, round(self.p.budget * f)) for f in (0.25, 0.5, 0.75)}
+        for budget in [*sorted(b for b in parts if b < self.p.budget), self.p.budget]:
             heuristic = greedy if budget == self.p.budget else planner.greedy(base, cands, budget)[0]
             if self.p.exact_limit:
                 best, bound, nodes, proved = planner.best(base, order, budget, strongest, heuristic, self.p.exact_limit)

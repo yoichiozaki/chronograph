@@ -17,6 +17,9 @@ const HAZARDS = { earthquake: "earthquake", typhoon: "typhoon", snow: "snowfall"
 /** Whether every stratum has events in a sample, so that its weighted figures stand for all hazards. */
 export const isComplete = ({ strata, covered_strata: covered }) => covered === strata;
 
+/** The options that make a report again on the command line: one for each of its parameters. */
+export const optionsText = (params) => Object.entries(params).map(([name, value]) => `--${name.replaceAll("_", "-")} ${value}`);
+
 /** An estimate with its standard error, or alone if the sample does not tell that. */
 export const estimate = (value, error) => (error == null ? number(value) : `${number(value)} ± ${number(error)}`);
 

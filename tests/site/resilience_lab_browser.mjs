@@ -514,10 +514,13 @@ await browserChecks(page, async (t) => {
     const { before: annual, sample } = other.annual, [now] = await evaluate(`[...document.querySelectorAll("#panel .stat")].map((e) => e.textContent)`);
     const error = annual.eal_se == null ? `${fmt(annual.eal)}EAL now · pallet-days per year, standard error unknown` : `${fmt(annual.eal)} ± ${fmt(annual.eal_se)}EAL now · pallet-days per year ± standard error`;
     if (now !== error || (await text("#panel p")).includes("standard errors are unknown") !== sample.single_strata > 0) wrong.push(now);
-    // Whoever types the parameters again gets the same report: all digits are there.
-    const { seed, budget } = Object.fromEntries([...raw.matchAll(/"(seed|budget)":(-?\d+)/g)].slice(0, 2).map(([, name, digits]) => [name, digits]));
-    const told = [await text("#provenance"), (await press("#tab-engine"), await text("#panel")), (await press("#tab-plan"), await text("#panel h2"))];
-    if (!told[0].includes(`(seed ${seed}, `) || !told[1].includes(`report: seed ${seed}, `) || told[2] !== `Where should ¥${BigInt(budget).toLocaleString("en-US")} billion go?`) wrong.push(`seed ${seed}, budget ${budget}: ${told.map((x) => x.slice(0, 60))}`);
+    // Whoever takes the command from the page gets the same report: it has every parameter with all its digits,
+    // as they are in the file.
+    const given = raw.match(/"params":\{(.*?)\}/)[1].split(",").map((pair) => pair.split(":"));
+    const { seed, budget } = Object.fromEntries(given.map(([name, digits]) => [JSON.parse(name), digits]));
+    const told = [await text("#provenance"), (await press("#tab-engine"), await text("#panel pre")), (await press("#tab-plan"), await text("#panel h2"))];
+    const options = given.map(([name, digits]) => `--${JSON.parse(name).replaceAll("_", "-")} ${digits}`);
+    if (!told[0].includes(`(seed ${seed}, `) || !options.every((option) => `${told[1].replace(/\s+/g, " ")} `.includes(` ${option} `)) || told[2] !== `Where should ¥${BigInt(budget).toLocaleString("en-US")} billion go?`) wrong.push(`${options}: ${told}`);
     check(`${file}: numbers in every view, and the losses of the report`, odd.length + wrong.length === 0, JSON.stringify([odd.slice(0, 5), wrong]));
   }
 });

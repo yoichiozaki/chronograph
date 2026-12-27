@@ -2516,7 +2516,8 @@ order.
       rounded, and the rounded one makes another network. The page reads such integers as BigInt, as the
       WebAssembly wrapper does. Rejected: a second field with the seed as text (the next large parameter
       would need one, too, and reports that exist would stay wrong); the source text that `JSON.parse` hands
-      to its callback in newer browsers (older ones would go on rounding without a word).
+      to its callback in newer browsers (older ones would go on rounding without a word). The view gives the
+      whole command now: with the density missing among the parameters, no digit would have helped.
     - **An error that cannot be estimated is unknown, not zero (#606).** The spread within the strata gives
       the standard error, and a stratum with one event has none to show. Such strata were left out of the
       sum, so a sample with one event in each had an annual loss of 29,541 ± 0; another gave 25,315 for the
