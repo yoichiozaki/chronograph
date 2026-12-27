@@ -726,7 +726,8 @@ Versioned knowledge graphs, live queries and exact optimization
   seeds and a small `--density`, customers went short on the undamaged network, and every event seemed to
   cost what was missing anyway; the quarter that would cause it widens the lanes in the way (#571). The
   greedy planner and the lazy one are compared by what each evaluated after the projects on their own; only
-  one of the two numbers had left those out (#603).
+  one of the two numbers had left those out (#603). The diagram of the portfolio counts the merges that the
+  greedy planner tried, not the successful ones of the whole run (#604).
 - **Constellation.** Every version that the page counts as open can be opened. Several changes can fall
   into one microsecond, and a moment stands only for the last of them: of the 102,568 versions of the
   first minute, 2,881 could not be reached. Versions now have numbers, to type or to step through with

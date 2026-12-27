@@ -396,6 +396,12 @@ await browserChecks(page, async (t) => {
   check("a year is ranked by the sum of its events, beside what they lose together", placed.includes(`Counted one by one, its events lose 150,000 pallet-days on today's network. At most one in 100 of the ${fmt(report.replay.simulated.years)} simulated years loses more.`) && placed.includes(`Until the last repair it costs ${fmt(year.lost[0])} pallet-days on today's network and ${fmt(year.lost[1])} with the plan`) && (await live("now.lost")) === fmt(year.lost[0]) && bins.Disaster === "100,000", JSON.stringify([placed, bins]));
   check("a single year is not compared with others", alone.includes("It is the only year that was simulated.") && alone.includes("1 simulated year: ") && !/simulated years lose|Half of the years/.test(alone), alone.slice(0, 900));
 
+  // The engine's counters are of the whole run, those of the diagram of the greedy planner alone.
+  await press("#tab-engine");
+  const { steps } = report.plan, ended = (result) => steps.filter((s) => s.result === result).length;
+  const counters = await evaluate(`[...document.querySelectorAll("#panel .stat, .vgraph text")].map((e) => e.textContent).filter((x) => x.includes("three-way merge"))`);
+  check("merges are counted for the run or for the planner, not mixed", counters.join("; ") === `${fmt(report.engine.merges)}successful three-way merges · ${fmt(report.engine.conflicts)} conflicts; greedy planner: ${fmt(report.plan.greedy_trials + ended("conflict") + ended("over budget"))} three-way merges tried, ${ended("merged")} kept, ${ended("conflict")} conflicts`, JSON.stringify(counters));
+
   // Medians of the solver's work can lie halfway between two counts.
   const work = async () => {
     await press("#tab-families");

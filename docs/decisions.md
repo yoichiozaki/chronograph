@@ -2508,6 +2508,10 @@ order.
     - **Two counts that are compared count the same thing (#603).** The lazy greedy evaluated 10 merged plans
       "after the standalone ones instead of 79" of the greedy planner, whose number had the 17 standalone ones
       in it. The report gives both from the same start now, 10 and 62, beside the total.
+    - **Counters of the run and of a planner do not mix (#604).** The diagram of the portfolio called the 154
+      successful merges of the whole run the ones that the greedy planner had tried, and gave that planner's
+      conflicts beside them. All its numbers are the planner's now (89 tried, 6 kept, 2 conflicts, the rest
+      evaluated and passed over, or over the budget); the run's counters say that they are of the run.
 110. **Indexes go by IDs and sizes, and limits are exact (second 0.5 review of the core engine, #532,
     #534, #538–#540).** The corrections of the first review had stopped short: two of the indexes worked
     in the order of the IDs, sums were exact if no cost had a fraction, and the sizes of products left

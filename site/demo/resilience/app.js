@@ -1617,7 +1617,7 @@ import * as T from "./timeline.js";
         <div class="stats">
           ${stat(fmt(E.snapshots), "snapshots committed")}
           ${stat(fmt(E.evaluations), "event evaluations")}
-          ${stat(fmt(E.merges), "three-way merges", `${fmt(E.conflicts)} conflicts`)}
+          ${stat(fmt(E.merges), "successful three-way merges", T.plural(E.conflicts, "conflict"))}
           ${stat(fmt(E.cache_hits), "digest cache hits")}
           ${stat(`${fmt(E.checked)} / ${fmt(E.checked)}`, "recomputed and equal")}
           ${stat(`${fmt(M.seconds, 1)} s`, "whole pipeline")}
@@ -1694,9 +1694,9 @@ PYTHONPATH=examples .venv/bin/python -m resilience_lab --help   # seed, events, 
       s += `<circle class="node proj" cx="${x}" cy="${py}" r="5"><title>${esc(P.projects[i].name)} · ${esc(P.projects[i].version_id)}</title></circle>`;
     }
     s += `<text class="muted" x="${px0 - 10}" y="${py + 22}">${fmt(projects)} project branches; their event states branch from the plan's own</text>`;
-    const my = 215, merged = P.steps.filter((x) => x.result === "merged"), conflicts = P.steps.filter((x) => x.result === "conflict");
-    const mx0 = 40, mdx = Math.min(80, (W - 140) / Math.max(1, merged.length));
-    s += `<text class="muted" x="${mx0 - 10}" y="${my - 16}">portfolio: ${fmt(D.engine.merges)} three-way merges tried, ${fmt(merged.length)} kept, ${fmt(conflicts.length)} conflicts</text>`;
+    const my = 215, merged = P.steps.filter((x) => x.result === "merged");
+    const mx0 = 54, mdx = Math.min(80, (W - 140) / Math.max(1, merged.length)); // room for half a name on the left
+    s += `<text class="muted" x="${px0 - 10}" y="${my - 16}">${claims.mergesText(P)}</text>`;
     merged.forEach((m, i) => {
       const x = mx0 + i * mdx;
       if (i) s += `<line class="edge" x1="${x - mdx + 7}" y1="${my}" x2="${x - 7}" y2="${my}"/>`;

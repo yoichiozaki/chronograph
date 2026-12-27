@@ -82,6 +82,13 @@ export function searchText(rows) {
     Its bound adds the capacity each project brings across the plan's minimum cuts, capped by what all projects together save: a cut's capacity bounds the flow, whatever else is built.`;
 }
 
+/** The merges that the greedy planner asked for. It merges every remaining project into the plan in every
+ * round; then it evaluates the version, unless the merge conflicts or the project no longer fits the budget. */
+export function mergesText({ greedy_trials: evaluated, steps }) {
+  const [kept, conflicts, costly] = ["merged", "conflict", "over budget"].map((result) => steps.filter((s) => s.result === result).length);
+  return `greedy planner: ${plural(evaluated + conflicts + costly, "three-way merge")} tried, ${number(kept)} kept, ${plural(conflicts, "conflict")}`;
+}
+
 /** What the lazy greedy spared and found, beside the greedy planner. Both start from the projects on their
  * own, and `trials` counts the merged plans that each evaluated from there on. */
 export function lazyText({ trials: { standalone, greedy, lazy }, lazy: { same, portfolio, eal } }, names) {

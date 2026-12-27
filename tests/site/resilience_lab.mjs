@@ -353,6 +353,15 @@ test("only a search that has ended calls a portfolio the best one", () => {
   assert.match(claims.searchText([ended, same]), /finds the lowest EAL on the planning sample\.\s/);
 });
 
+test("the greedy planner's merges are those it asked for, not those of the whole run", () => {
+  // `plan` of the site's report (6 rounds, 2 conflicts and 8 projects over budget), and of one without a budget, in
+  // which the run made 32 merges.
+  const steps = (merged, conflict, over) => [["merged", merged], ["conflict", conflict], ["over budget", over]].flatMap(([result, n]) => Array.from({ length: n }, () => ({ result })));
+  assert.equal(claims.mergesText({ greedy_trials: 79, steps: steps(6, 2, 8) }), "greedy planner: 89 three-way merges tried, 6 kept, 2 conflicts");
+  assert.equal(claims.mergesText({ greedy_trials: 0, steps: steps(0, 0, 17) }), "greedy planner: 17 three-way merges tried, 0 kept, 0 conflicts");
+  assert.equal(claims.mergesText({ greedy_trials: 0, steps: steps(0, 1, 0) }), "greedy planner: 1 three-way merge tried, 0 kept, 1 conflict");
+});
+
 test("both planners are counted from the projects on their own", () => {
   // `plan` of the site's report (whose greedy planner evaluated 79 candidates, 17 of them alone), of one in which
   // the lazy greedy finds another portfolio, and of one without a budget.
