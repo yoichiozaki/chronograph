@@ -925,7 +925,9 @@ keeps nodes in the order in which the lineage first saw their IDs: `copied_block
   [Diffs](#changes-and-merges), [repository handles](#repositories) and results that are plain data,
   such as `QueryResult`, pickle too. Everything else (a workspace, an index, SHACL shapes, an exact
   optimization result, a record such as `CommitInfo`) could not be loaded again, so `pickle.dumps`
-  raises a `TypeError`, whatever the protocol.
+  raises a `TypeError`, whatever the protocol. The values in a pickled diff, result or
+  [exception](#errors) keep every bit, too. (In a plain `dict` or `list`, Python's protocol 0 writes
+  every NaN as `nan`.)
 - `copy.copy` and `copy.deepcopy` of snapshots, indexes, diffs, SHACL shapes, exact optimization
   results and the records `DatalogChanges`, `CommitInfo` and `GcReport` return the same object (they
   are immutable), also inside a container.
@@ -1356,7 +1358,8 @@ overrides are not asked.
 | Error from a user algorithm | `Algorithm` | (Rust only) |
 
 `NotFoundError` (`KeyError`) and `InvalidValueError` (`ValueError`) are the common bases of the
-not-found and invalid-value classes. Exceptions pickle and keep their details in `args`.
+not-found and invalid-value classes. Exceptions pickle and keep their details in `args`. The values
+in a conflict are exact, also in a pickle: with them a change can be made again elsewhere.
 
 ## Threads
 

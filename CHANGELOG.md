@@ -610,6 +610,8 @@ Versioned knowledge graphs, live queries and exact optimization
   transaction succeeded with the protocols 0 and 1, and only loading the pickle failed. It is a
   `TypeError` with every protocol now (#504). `copy.copy` and `copy.deepcopy` take a `CommitInfo`,
   which is immutable and its own copy (#524).
+- **Python: the values of a pickled conflict** keep the sign and the payload of a NaN with protocol 0,
+  too, as those of a `Diff` do. So do all exceptions, `Conflict` and the results of queries (#587).
 - **Python: numbers out of range.** Every numeric argument that its native type cannot hold is a
   `LimitExceededError` that names the argument, in the library, the generators, `datalog`, RDF,
   SPARQL, the ontology toolkit and `Repository.transaction` as in `commit`; most were a plain

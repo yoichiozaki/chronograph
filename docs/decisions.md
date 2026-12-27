@@ -2358,9 +2358,10 @@ order.
     - **A benchmark reports the sizes of its data**, not those that were asked for, and makes only what the
       chosen ways need, so that wheels without the others can be measured.
 106. **An argument means what Python says it means, and an object says at once what it cannot do
-     (#502–#504, #523, #524).** The one reader for numbers (decision 88) had rules of its own: it looked for
-     `__index__` in the object, where Python asks the type, and it took exceptions of the caller's methods
-     for its own. Native objects that no pickle can bring back were written with two of the six protocols.
+     (#502–#504, #523, #524, #587, #588).** The one reader for numbers (decision 88) had rules of its own:
+     it looked for `__index__` in the object, where Python asks the type, and it took exceptions of the
+     caller's methods for its own. Native objects that no pickle can bring back were written with two of
+     the six protocols.
      - **Python decides which int an object stands for.** `operator.index` does, by the rules that every
        other function follows. It also makes a plain int of an instance of a subclass, without a call of
        the subclass. Weights, facts, coefficients and RDF literals start from there as well: they were
@@ -2382,6 +2383,13 @@ order.
      - **Records copy, but do not pickle.** `DatalogChanges`, `CommitInfo` and `GcReport` never change, so a
        copy is the object itself. Pickles would need a second way to make them, from parts that nothing
        has checked, and the lists and dicts that they return pickle already.
+     - **A pickle has the bits of every float (#587).** Protocol 0 writes floats as text and every NaN as
+       `nan`. A `Diff` kept their bits there and the exception that lists its conflicts did not, so the
+       starting value in it no longer fitted the version. All exceptions and all classes that hold
+       attribute values keep them now, by a stand-in that is pickled in place of a NaN. It is there for
+       protocol 0 alone: the others need none, and `copy` never sees it. Rejected: refusing protocol 0 for
+       a NaN (such pickles exist, and a conflict is worth keeping), and a binary pickle within the pickle
+       (an unpickler that admits known names only would have to admit `pickle.loads`).
      - **What a call says about itself is read like a parameter (#588).** The key of a sparse row, a bound in
        time and the estimate of a heuristic took `int` objects only, while the position of the same variable
        in `set_cost` could be NumPy's. They choose something, as a size or a seed does. A weight, an

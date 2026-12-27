@@ -352,6 +352,47 @@ class Versioning(unittest.TestCase):
                 self.assertNotIn(b"_float_from_bits", data)
                 self.assertEqual(pickle.loads(data), plain)
 
+    def test_pickled_conflicts_fit_the_versions_they_are_about(self) -> None:
+        # A conflict lists values as they are: with them the change can be made again elsewhere.
+        def nan(bits: str) -> float:
+            value: float = struct.unpack(">d", bytes.fromhex(bits))[0]
+            return value
+
+        negative, payload = nan("fff8000000000012"), nan("7ff8000000000abc")
+        values: list[Any] = [math.nan, negative, payload, [negative, {"deep": [payload, None, -0.0]}], 0.5]
+        g = cg.Graph()
+        for i, value in enumerate(values):
+            g.add_node(f"n{i}", {"k": value})
+        base = g.commit()
+        ours, theirs = base.branch(), base.branch()
+        for i, value in enumerate(values):
+            ours.set_node_attr(f"n{i}", "k", i)
+            theirs.set_node_attr(f"n{i}", "k", [value])
+        mine, other = ours.commit(), theirs.commit()
+        calls: list[Callable[[], object]] = [
+            lambda: cg.merge(mine, other),
+            lambda: ours.apply_diff(cg.diff(base, other)),
+            lambda: cg.rebase(other, mine),
+        ]
+        for call, kind in zip(calls, [cg.MergeConflictError] * 2 + [cg.ReplayConflictError], strict=True):
+            with self.assertRaises(kind) as caught:
+                call()
+            for protocol in range(pickle.HIGHEST_PROTOCOL + 1):
+                with self.subTest(kind=kind.__name__, protocol=protocol):
+                    error = pickle.loads(pickle.dumps(caught.exception, protocol))
+                    self.assertIs(type(error), kind)
+                    again = base.branch()
+                    for c in pickle.loads(pickle.dumps(error.conflicts, protocol)):
+                        again.apply_diff(cg.Diff(node_attr_changes=[(c.node, c.key, c.base, c.theirs)]))
+                    self.assertEqual(again.commit().content_digest(), other.content_digest())
+        # Without a NaN, a pickle is as it was, and a value that contains itself is no obstacle.
+        loop: list[Any] = [negative]
+        loop.append(loop)
+        self.assertNotIn(b"_float_from_bits", pickle.dumps(cg.InvalidValueError("no", [0.5, -math.inf]), 0))
+        [back] = pickle.loads(pickle.dumps(cg.InvalidValueError(loop), 0)).args
+        self.assertIs(back[1], back)
+        self.assertEqual(struct.pack(">d", back[0]).hex(), "fff8000000000012")
+
     def test_then_composes_attribute_changes(self) -> None:
         base = social()
         w = base.branch()
