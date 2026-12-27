@@ -2489,6 +2489,12 @@ order.
       flows can lie halfway between two counts, and it lost that half on its way into the report: 31,191
       paths instead of 31,191.5 on the site. The page decides how much of a number it writes, and writes a
       half where there is one.
+    - **A rank stands beside the figure that was ranked (#573).** The simulated years are ranked by the sum
+      of what their events lose one by one, and a year shown on the map loses what its events do together:
+      in one report 99,655 pallet-days, which 8 of 500 years exceed, where the sentence promised one in 100
+      at most. The rank is given with the sum, the place in the chart follows it, and the replay's amount
+      stands on its own. Rejected: ranking by the replayed loss (every one of 10,000 years would have to be
+      followed day by day).
 110. **Indexes go by IDs and sizes, and limits are exact (second 0.5 review of the core engine, #532,
     #534, #538–#540).** The corrections of the first review had stopped short: two of the indexes worked
     in the order of the IDs, sums were exact if no cost had a fraction, and the sizes of products left

@@ -30,19 +30,21 @@ export function sampleText(sample) {
   return `${plural(events, "event")} ${generator}. <b>Only ${number(covered)} of the strata ${have} any</b>: ${stand} for ${percent(coverage)} of the events that the generator draws. The EAL leaves out what the others cost, which are the rarest ones${absent.length ? `; the sample has ${absent.join(" and ")}` : ""}.`;
 }
 
-/** Where a replayed year stands among the simulated ones: they are ranked by what their events cost. */
-export function yearText({ percentile }, { years }) {
-  if (years === 1) return "It is the only year that was simulated.";
+/** Where a replayed year stands among the simulated ones. They are ranked by what their events lose one by
+ * one, `added_up`. In the replay damage overlaps, and what they lose together, `lost`, can be more or less. */
+export function yearText({ percentile, added_up: [alone], lost: [together] }, { years }) {
   const part = Math.round(1 / (1 - percentile));
   const more = part === 2 ? ["half", "lose"] : [`one in ${number(part)}`, "loses"];
-  return `At most ${more[0]} of the ${number(years)} simulated years ${more[1]} more.`;
+  const place = years === 1 ? "It is the only year that was simulated." : `At most ${more[0]} of the ${number(years)} simulated years ${more[1]} more.`;
+  if (alone === together) return place;
+  return `Counted one by one, its events lose ${number(alone)} pallet-days on today's network. ${place} In the replay they strike on their days and their damage overlaps, so together they lose another amount.`;
 }
 
-/** What the simulated years say about an average one, beside the expected annual losses that the sample
- * gives for the two networks, `eal`. */
+/** What the simulated years say about an average one, whose events are counted one by one, beside the
+ * expected annual losses that the sample gives for the two networks, `eal`. */
 export function yearsText({ years, events_per_year: rate, mean, percentiles }, eal) {
   const [, median] = percentiles.find(([q]) => q === 0.5);
-  const average = `${plural(years, "simulated year")}: events arrive at the annual rates (${number(rate, 1)} a year). The average year loses ${number(mean[0])} pallet-days, ${number(mean[1])} with the plan, an estimate of the expected annual loss (${number(eal[0])} and ${number(eal[1])}).`;
+  const average = `${plural(years, "simulated year")}: events arrive at the annual rates (${number(rate, 1)} a year), and their losses add up. The average year loses ${number(mean[0])} pallet-days, ${number(mean[1])} with the plan, an estimate of the expected annual loss (${number(eal[0])} and ${number(eal[1])}).`;
   return years === 1 ? average : `${average} Half of the years lose at most ${number(median)}${mean[0] > median ? "; the worst ones raise the average" : ""}.`;
 }
 

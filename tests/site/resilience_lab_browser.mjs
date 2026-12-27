@@ -374,6 +374,23 @@ await browserChecks(page, async (t) => {
   await press("#tab-replay");
   await press(`[data-scenario="disaster"]`);
   const alone = (await text("#panel")).replace(/\s+/g, " ");
+  // Years are ranked by what their events lose one by one. Damage that overlaps loses another amount in the
+  // replay, and the rank, like the place in the chart, belongs to the former.
+  await given(`({ replay }) => {
+    const y = replay.years.find((x) => x.id === "disaster"), place = replay.simulated.percentiles.find(([q]) => q === y.percentile);
+    y.added_up = [150_000, 25_000];
+    place[1] = 150_000;
+  }`);
+  await press("#tab-replay");
+  await press(`[data-scenario="disaster"]`);
+  await evaluate(`window.lab.player.seek(1e9)`);
+  const placed = (await text("#panel .muted.small")).replace(/\s+/g, " ");
+  const bins = await evaluate(`(() => {
+    const chart = document.querySelector('svg[aria-label^="Simulated years by"]'), middle = (e) => Number(e.getAttribute("x")) + Number(e.getAttribute("width")) / 2;
+    const bars = [...chart.querySelectorAll("rect:not(.after)")].map((e) => [middle(e), e.textContent.match(/years lose ([\\d,]+)/)[1]]);
+    return Object.fromEntries([...chart.querySelectorAll("text.val")].map((e) => [e.textContent, bars.find(([x]) => Math.abs(x - Number(e.getAttribute("x"))) < 3)?.[1]]));
+  })()`);
+  check("a year is ranked by the sum of its events, beside what they lose together", placed.includes(`Counted one by one, its events lose 150,000 pallet-days on today's network. At most one in 100 of the ${fmt(report.replay.simulated.years)} simulated years loses more.`) && placed.includes(`Until the last repair it costs ${fmt(year.lost[0])} pallet-days on today's network and ${fmt(year.lost[1])} with the plan`) && (await live("now.lost")) === fmt(year.lost[0]) && bins.Disaster === "100,000", JSON.stringify([placed, bins]));
   check("a single year is not compared with others", alone.includes("It is the only year that was simulated.") && alone.includes("1 simulated year: ") && !/simulated years lose|Half of the years/.test(alone), alone.slice(0, 900));
 
   // Medians of the solver's work can lie halfway between two counts.

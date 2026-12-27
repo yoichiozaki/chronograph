@@ -153,7 +153,8 @@ September, earthquakes on any day); the season only says when an event comes, th
 there are. The network is then followed day by day. On a given day it is the intact version
 without whatever any event so far has broken and nobody has repaired, so the damage of different
 events overlaps: an element hit twice comes back with its later repair, and a lane slowed twice
-keeps the worse factors. Every day on which that changes is a commit on one chain with the day as
+keeps the worse factors. A year can therefore lose less or more in its replay than its events lose one
+by one; the page then names both amounts, and the rank with the sum that was ranked. Every day on which that changes is a commit on one chain with the day as
 its timestamp. The change set is the `diff` between the two days, applied with `apply_diff`; the
 flow and path indexes follow with `at()`, and the network of any day is `as_of(day)`. The same is
 done for single events: 63 with their goods (the 40 worst of all and the 15 worst of each hazard, by

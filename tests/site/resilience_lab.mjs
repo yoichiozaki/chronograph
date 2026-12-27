@@ -88,6 +88,7 @@ const report = {
     years: [
       {
         id: "typical",
+        added_up: [300, 120],
         lost: [300, 120],
         events: [
           [9, "typhoon", "Storm", 0.8, BAND, 300, 120, 12],
@@ -371,12 +372,21 @@ test("a sample stands for the strata that it has events of", () => {
 });
 
 test("a year stands where it is among the simulated ones, however many there are", () => {
-  const places = [0.5, 0.9, 0.99].map((percentile) => claims.yearText({ percentile }, { years: 10_000 }));
+  const same = { added_up: [11381, 6705], lost: [11381, 6705] };
+  const places = [0.5, 0.9, 0.99].map((percentile) => claims.yearText({ percentile, ...same }, { years: 10_000 }));
   assert.deepEqual(places, [["half", "lose"], ["one in 10", "loses"], ["one in 100", "loses"]].map(([part, lose]) => `At most ${part} of the 10,000 simulated years ${lose} more.`));
-  assert.equal(claims.yearText({ percentile: 0.99 }, { years: 1 }), "It is the only year that was simulated.");
+  assert.equal(claims.yearText({ percentile: 0.99, ...same }, { years: 1 }), "It is the only year that was simulated.");
+  // The worst year of --seed 3 --density 0.1 --events 1 --plan-events 100 --plan-floor 0 --replay-years 500: 5 years
+  // add up to more than 101,237, but 8 to more than the 99,655 that its events lose together.
+  const overlapping = { percentile: 0.99, added_up: [101237, 97271], lost: [99655, 95689] };
+  assert.equal(
+    claims.yearText(overlapping, { years: 500 }),
+    "Counted one by one, its events lose 101,237 pallet-days on today's network. At most one in 100 of the 500 simulated years loses more. In the replay they strike on their days and their damage overlaps, so together they lose another amount.",
+  );
+  assert.match(claims.yearText(overlapping, { years: 1 }), /lose 101,237 pallet-days on today's network\. It is the only year that was simulated\. In the replay/);
   // `replay.simulated` of --replay-years 20: 9 years lose more than the typical one, none more than the worst.
   const simulated = { years: 20, events_per_year: 4.45, mean: [1677.3, 905.9], percentiles: [[0.1, 0, 0], [0.5, 480, 0], [0.99, 3994, 2013]] };
-  const average = "events arrive at the annual rates (4.5 a year). The average year loses 1,677 pallet-days, 906 with the plan, an estimate of the expected annual loss (1,877 and 1,007).";
+  const average = "events arrive at the annual rates (4.5 a year), and their losses add up. The average year loses 1,677 pallet-days, 906 with the plan, an estimate of the expected annual loss (1,877 and 1,007).";
   assert.equal(claims.yearsText(simulated, [1877, 1007]), `20 simulated years: ${average} Half of the years lose at most 480; the worst ones raise the average.`);
   assert.equal(claims.yearsText({ ...simulated, mean: [480, 480] }, [500, 500]).split(". ").at(-1), "Half of the years lose at most 480.");
   assert.equal(claims.yearsText({ ...simulated, years: 1 }, [1877, 1007]), `1 simulated year: ${average}`);
@@ -470,8 +480,13 @@ if (process.argv[2]) {
 
   test("the shown years are where the page says among the simulated ones", () => {
     const { years, percentiles } = real.replay.simulated;
-    for (const y of real.replay.years) assert.equal(y.added_up[0], percentiles.find(([q]) => q === y.percentile)[1], y.id);
-    assert.match(claims.yearText(real.replay.years.at(-1), { years }), /^At most one in 100 of the [\d,]+ simulated years loses more\.$|only year/);
+    for (const y of real.replay.years) {
+      assert.equal(y.added_up[0], percentiles.find(([q]) => q === y.percentile)[1], y.id);
+      // The rank stands behind the figure that is ranked, or behind none if the replay has the same.
+      const text = claims.yearText(y, { years });
+      assert.match(text, /At most (half|one in \d+) of the [\d,]+ simulated years loses? more\.|only year/);
+      assert.equal(text.startsWith(`Counted one by one, its events lose ${y.added_up[0].toLocaleString("en-US")} pallet-days`), y.added_up[0] !== y.lost[0], text);
+    }
   });
 
   test("what the page says about the plan is what the report proves", () => {

@@ -862,7 +862,7 @@ import * as T from "./timeline.js";
     }));
     Y.edges.forEach((e, i) => (out += `<text x="${6 + i * bw}" y="${H + 13}" text-anchor="${i ? "middle" : "start"}">${short(e)}</text>`));
     for (const y of D.replay.years) {
-      const i = Y.edges.findLastIndex((e) => e <= y.lost[0]);
+      const i = Y.edges.findLastIndex((e) => e <= y.added_up[0]); // what the bars count
       out += `<text class="val" x="${6 + i * bw + bw / 4}" y="${H - (Y.histogram[0][i] / max) * (H - 26) - 5}" text-anchor="middle">${esc((YEAR_NAME[y.id] ?? y.id).split(" ")[0])}</text>`;
     }
     out += `<text x="${W / 2}" y="${H + B - 2}" text-anchor="middle">pallet-days lost in a year (bin edges) — number of simulated years</text></svg>`;
