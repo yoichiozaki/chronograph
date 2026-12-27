@@ -187,6 +187,10 @@ const tripleTerm = (triple) => `<<( ${spo(triple)} )>>`;
 /** The predicate and the graph, `null` for the default graph, in the key of a parallel edge: `predicate graph`. */
 const splitKey = (key) => (key.includes(" ") ? [key.slice(0, key.indexOf(" ")), key.slice(key.indexOf(" ") + 1)] : [key, null]);
 
+/** Triples as the rows of `VALUES`, for the variables of `ANY`. */
+const rowsOf = (triples) => `VALUES (?s ?q ?v) { ${triples.map((triple) => `(${spo(triple)})`).join(" ")} }`;
+const ANY = "?s ?q ?v";
+
 /** A compact name for an IRI (`clinic:Lung`; the longest matching namespace wins), the IRI in
  * angle brackets otherwise; literals, blank nodes and triple terms are returned unchanged. */
 export function curie(iri, prefixes) {
@@ -198,6 +202,17 @@ export function curie(iri, prefixes) {
     }
   }
   return best ? `${best[0]}:${iri.slice(best[1].length)}` : `<${iri}>`;
+}
+
+/** Statements `[reifier, property, value]` as an edge has them for its attributes, `[name, value]`, without the
+ * triples that they are about. */
+export const asAttributes = (statements) =>
+  statements.filter(([, property]) => property !== REIFIES).map(([, property, value]) => [property.startsWith(ATTR) ? property.slice(ATTR.length) : property, valueOfTerm(value)]);
+
+/** The compact names of the predicate and the graph in the key of a parallel edge. */
+export function keyText(key, prefixes) {
+  const [predicate, graph] = splitKey(key);
+  return `${curie(predicate, prefixes)}${graph === null ? "" : ` in ${curie(graph, prefixes)}`}`;
 }
 
 /** The names of resources, by their IDs, from triples `[resource, property, literal]`. Of several names, the
@@ -507,6 +522,7 @@ const correspondence = ({ source, target, kind, confidence }) => ({ source, targ
 const keyOf = (c) => `${c.kind} ${c.source} ${c.target}`;
 const axiom = (c) => (c.kind === "property" ? EQUIVALENT_PROPERTY : EQUIVALENT_CLASS);
 const tripleOf = (c) => [c.source, axiom(c), c.target];
+const edgeOf = (c) => ({ edge: [c.source, c.target], key: axiom(c) });
 /** What the studio reads of the annotations of a correspondence, and writes with a curator's. */
 const SAID = ["confidence", "matcher", "provenance"];
 const WORD = SAID.map((name) => `<${ATTR}${name}>`);
@@ -514,25 +530,23 @@ const WORD = SAID.map((name) => `<${ATTR}${name}>`);
 /** SPARQL for a pattern in a graph, `null` for the default graph. */
 const inGraph = (graph, pattern) => (graph === null ? pattern : `GRAPH ${exactText(graph, true)} { ${pattern} }`);
 
-/** A group of SPARQL that finds the triple's own reifiers `?r` in a graph: blank nodes that are about the triple
- * `term` there and nothing else, and that nothing mentions. What they say is the annotation of the triple,
- * whether its edge can hold it (docs/rdf.md, "The mapping") or not, and goes with it. A reifier with a name, or
- * one that is about other triples too, stands for itself. The triples `where` bind what is a variable in the
- * term. */
-const ownReifiers = (term, { graph = null, where = "" } = {}) => {
-  const mentions = ["?r", "<<( ?r ?y ?z )>>", "<<( ?z ?y ?r )>>"].map((object) => everyGraph(`?a ?b ${object}`));
+/** A group of SPARQL that finds the own reifiers `?r` of the triples `?s ?q ?v` that `where` binds, in a graph:
+ * blank nodes that are about one of them there and nothing else, and that nothing mentions. What they say is the
+ * annotation of the triple, whether its edge can hold it (docs/rdf.md, "The mapping") or not, and goes with it.
+ * A reifier with a name, or one that is about other triples too, stands for itself. */
+const ownReifiers = (where, graph = null) => {
+  const about = (triple) => inGraph(graph, `?r <${REIFIES}> ${triple}`);
   const elsewhere = graph === null ? "GRAPH ?graph { ?r ?x ?y }" : `{ ?r ?x ?y } UNION { GRAPH ?graph { ?r ?x ?y } FILTER(?graph != ${exactText(graph, true)}) }`;
-  return `{ SELECT DISTINCT ?r { ${where} ${inGraph(graph, `?r <${REIFIES}> ${term}`)} FILTER(isBlank(?r)
-    && NOT EXISTS { ${inGraph(graph, `?r <${REIFIES}> ?t`)} FILTER(!sameTerm(?t, ${term})) }
-    && NOT EXISTS { ${elsewhere} } && NOT EXISTS { ${mentions.join(" UNION ")} }) } }`;
+  // The terms with a blank node in them are looked through once, and not for every reifier.
+  const mentions = ["<<( ?r ?y ?z )>>", "<<( ?z ?y ?r )>>"].map((term) => everyGraph(`?a ?b ${term}`));
+  return `{ SELECT DISTINCT ?r { ${where} ${about(`<<( ${ANY} )>>`)}
+    FILTER(isBlank(?r) && NOT EXISTS { ${about("?t")} FILTER(!sameTerm(?t, <<( ${ANY} )>>)) } && NOT EXISTS { ${elsewhere} } && NOT EXISTS { ${everyGraph("?a ?b ?r")} })
+    MINUS { ${mentions.join(" UNION ")} } } }`;
 };
 
 /** The operations of SPARQL that delete triples, as far as a version has them, with their own annotations. */
-function removing(triples) {
-  if (!triples.length) return [];
-  const own = ownReifiers("<<( ?s ?q ?v )>>", { where: `VALUES (?s ?q ?v) { ${triples.map((x) => `(${spo(x)})`).join(" ")} } ?s ?q ?v .` });
-  return [`DELETE { ?r ?p ?o } WHERE { ${own} ?r ?p ?o }`, `DELETE DATA { ${triples.map(spo).join(" . ")} }`];
-}
+const removing = (triples) =>
+  triples.length ? [`DELETE { ?r ?p ?o } WHERE { ${ownReifiers(`${rowsOf(triples)} ${ANY} .`)} ?r ?p ?o }`, `DELETE DATA { ${triples.map(spo).join(" . ")} }`] : [];
 
 /** For merges and undos: what two sides have done with triples counts, and a term comes and goes with its
  * triples. For the engine a node is there until somebody removes it, unless it is told so. */
@@ -761,12 +775,12 @@ export class Studio {
    * there, beside whatever else it says. If none had them, or several, it is an annotation of its own, and one
    * that has nothing left to say goes. */
   accepting(c, version) {
-    const [triple, term] = [spo(tripleOf(c)), tripleTerm(tripleOf(c))];
+    const triple = spo(tripleOf(c));
     const values = [`"${canonicalDouble(Number(c.confidence))}"^^<${XSD}double>`, ...["curator", c.curator].map((value) => termOfBinding({ type: "literal", value }))];
     const word = WORD.map((property, i) => `${property} ${values[i]}`).join(" ; ");
-    const statements = `${ownReifiers(term)} ?r ?p ?o`;
+    const statements = `${ownReifiers(rowsOf([tripleOf(c)]))} ?r ?p ?o`;
     const isWord = `?p IN (${WORD.join(", ")})`;
-    const { own } = this.said(version, [c.source, c.target], axiom(c));
+    const [{ own }] = this.said(version, [edgeOf(c)]);
     const authors = new Set(own.filter(([, property]) => WORD.includes(`<${property}>`)).map(([reifier]) => reifier));
     if (authors.size === 1) return [`DELETE { ?r ?p ?o } INSERT { ?r ${word} } WHERE { ${statements} FILTER(${isWord}) }`, `INSERT DATA { ${triple} }`];
     const silent = `?p = <${REIFIES}> && NOT EXISTS { ?r ?q ?v FILTER(?q NOT IN (${[...WORD, `<${REIFIES}>`].join(", ")})) }`;
@@ -805,29 +819,32 @@ RETURN id(t) AS triple, id(r) AS reifier, property, id(v) AS value ORDER BY trip
     return this.cg.query(snapshot, query, { about, reifies: REIFIES }).rows;
   }
 
-  /** What triples say in a version about the triple of a parallel edge, beside the annotation that the edge
-   * holds: `[name, value]`, named as the edge names its attributes. */
-  beside(version, [u, v], key) {
-    const about = this.statements(this.record(version).snapshot, tripleTerm([u, key, v])).filter(([, , property]) => property !== REIFIES);
-    return about.map(([, , property, value]) => [property.startsWith(ATTR) ? property.slice(ATTR.length) : property, valueOfTerm(value)]);
+  /** Whether a version has a triple `[subject, predicate, object]` in the default graph. */
+  holds(version, triple) {
+    return this.query("sparql", version, `ASK { ${spo(triple)} }`).rows[0][0];
   }
 
-  /** Whether a version has a triple `[subject, predicate, object]`, in the default graph or another one. */
-  holds(version, triple, graph = null) {
-    return this.query("sparql", version, `ASK { ${inGraph(graph, spo(triple))} }`).rows[0][0];
-  }
-
-  /** All that a version says about the triple of a parallel edge: whether it `holds`, its `own` annotations and
-   * what `others` say about it (see `ownReifiers`), lists of `[reifier, property, value]`. SPARQL reads the
-   * annotation that the edge holds like those in triples. */
-  said(version, [u, v], key) {
-    const [predicate, graph] = splitKey(key);
-    const triple = [u, predicate, v];
-    const statements = (reifiers) => this.query("sparql", version, `SELECT ?r ?p ?o { ${reifiers} ${inGraph(graph, "?r ?p ?o")} } ORDER BY ?r ?p ?o`).rows;
-    const own = statements(ownReifiers(tripleTerm(triple), { graph }));
-    const labels = new Set(own.map(([reifier]) => reifier));
-    const others = statements(`${inGraph(graph, `?r <${REIFIES}> ${tripleTerm(triple)}`)} .`).filter(([reifier]) => !labels.has(reifier));
-    return { holds: this.holds(version, triple, graph), own, others };
+  /** All that a version says about some triples, each given by the `edge` and the `key` of its parallel edge, as a
+   * conflict is: whether it `holds`, its `own` annotations and what `others` say about it (see `ownReifiers`),
+   * lists of `[reifier, property, value]`. SPARQL reads the annotation that an edge holds like those in triples. */
+  said(version, edges) {
+    const said = edges.map(() => ({ holds: false, own: [], others: [] }));
+    const graphs = new Map();
+    for (const [i, { edge: [u, v], key }] of edges.entries()) {
+      const [predicate, graph] = splitKey(key);
+      if (!graphs.has(graph)) graphs.set(graph, []);
+      graphs.get(graph).push([[u, predicate, v], said[i]]);
+    }
+    for (const [graph, triples] of graphs) {
+      const [rows, of] = [rowsOf(triples.map(([triple]) => triple)), new Map(triples.map(([triple, about]) => [tripleTerm(triple), about]))];
+      const ask = (variables, pattern) => this.query("sparql", version, `SELECT ${variables} { ${pattern} } ORDER BY ${variables}`).rows;
+      for (const triple of ask(ANY, `${rows} ${inGraph(graph, ANY)}`)) of.get(tripleTerm(triple)).holds = true;
+      const own = new Set(ask("?r", ownReifiers(rows, graph)).flat());
+      for (const [r, p, o, ...triple] of ask(`?r ?p ?o ${ANY}`, `${rows} ${inGraph(graph, `?r <${REIFIES}> <<( ${ANY} )>> ; ?p ?o`)}`)) {
+        of.get(tripleTerm(triple))[own.has(r) ? "own" : "others"].push([r, p, o]);
+      }
+    }
+    return said;
   }
 
   /** Precision, recall and F1 of a version's alignment against the reference. */
@@ -875,7 +892,7 @@ RETURN id(t) AS triple, id(r) AS reifier, property, id(v) AS value ORDER BY trip
   decidable(c, branch) {
     const { version } = this.head(branch);
     if (c.version === undefined || c.version === version) return;
-    const [seen, now] = [c.version, version].map((v) => formatValue(this.said(v, [c.source, c.target], axiom(c))));
+    const [seen, now] = [c.version, version].map((v) => formatValue(this.said(v, [edgeOf(c)])));
     if (seen !== now) throw new Error(`${branch} has changed ${this.title(c, version)} since the version on display: look at its head ${version} and decide there`);
   }
 
@@ -1069,6 +1086,13 @@ RETURN id(t) AS triple, id(r) AS reifier, property, id(v) AS value ORDER BY trip
     };
   }
 
+  /** The version from which two branches went their ways, `ours` and `theirs` of a merge that was tried, or null if
+   * there are several: after merges in both directions, each triple can have a base of its own. */
+  base({ ours, theirs }) {
+    const bases = this.cg.call("merge_bases", { a: ours.snapshot, b: theirs.snapshot });
+    return bases.length === 1 ? this.record(bases[0]) : null;
+  }
+
   /** The branches that have moved on since a merge of them was tried. */
   movedSince({ into, from, ours, theirs }) {
     return [[into, ours], [from, theirs]].filter(([branch, { version }]) => this.branches.get(branch) !== version).map(([branch]) => branch);
@@ -1078,11 +1102,12 @@ RETURN id(t) AS triple, id(r) AS reifier, property, id(v) AS value ORDER BY trip
    * set that brings it from the version `one` to the version `other`. */
   difference(one, other, conflicts) {
     const name = (...ids) => JSON.stringify(ids);
-    const concerned = new Set();
-    for (const { edge, key } of conflicts) {
-      const graph = key.slice(splitKey(key)[0].length); // with its space
-      concerned.add(name(...edge, key));
-      for (const { version } of [one, other]) for (const [r, property, value] of this.said(version, edge, key).own) concerned.add(name(r, value, property + graph));
+    const concerned = new Set(conflicts.map(({ edge, key }) => name(...edge, key)));
+    for (const { version } of [one, other]) {
+      for (const [i, { own }] of this.said(version, conflicts).entries()) {
+        const graph = conflicts[i].key.slice(splitKey(conflicts[i].key)[0].length); // with its space
+        for (const [r, property, value] of own) concerned.add(name(r, value, property + graph));
+      }
     }
     const { edge_attr_changes: triples, added_edges, removed_edges } = this.cg.diff(one.snapshot, other.snapshot);
     const isConcerned = ([u, v, key]) => concerned.has(name(u, v, key));
@@ -1132,7 +1157,7 @@ RETURN id(t) AS triple, id(r) AS reifier, property, id(v) AS value ORDER BY trip
   /** The triple of a conflict that `merge` found, by the names of the two versions. */
   describeConflict({ ours, theirs }, { edge: [u, v], key }) {
     const [subject, object] = [u, v].map((id) => this.name(id, ours.version, theirs.version));
-    return `${subject} ${curie(key, this.prefixes)} ${object}`;
+    return `${subject} ${keyText(key, this.prefixes)} ${object}`;
   }
 
   /** The commits `revert` undoes on the head of `branch`: those of its history and those that

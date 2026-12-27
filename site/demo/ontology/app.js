@@ -6,7 +6,7 @@
 import { ChronographError, Float64, load } from "../../playground/chronograph.js";
 import { formatValue } from "../../playground/values.js";
 import { FRAMES, watchFrames } from "../frames.js";
-import { confidenceOf, curie, EQUIVALENT_CLASS, EQUIVALENT_PROPERTY, exactText, FORMATS, literalTag, MAIN, parseLiteral, parseParams, SH, SHOWN, Studio } from "./studio.js";
+import { asAttributes, confidenceOf, curie, EQUIVALENT_CLASS, EQUIVALENT_PROPERTY, exactText, FORMATS, keyText, literalTag, MAIN, parseLiteral, parseParams, SH, SHOWN, Studio } from "./studio.js";
 
 const $ = (id) => document.getElementById(id);
 const VIEWS = ["sources", "alignment", "reasoning", "repair", "validation", "curators", "query", "export", "history"];
@@ -770,11 +770,25 @@ const confidence = (c, version) => {
   return sure === null ? listed(c.confidence, (x) => annotation(x, version), "–") : fmt(sure, 3);
 };
 
-/** What a parallel edge holds, and what triples say `beside` it in a version. */
-function record(value, beside = [], version = undefined) {
+/** Attributes `[name, value]`, with the names of a version. */
+const attributes = (list, version) => list.map(([k, x], i) => [i ? "; " : "", `${k} `, annotation(x, version)]);
+
+/** What a parallel edge holds. */
+function record(value) {
   if (value === null) return h("span", { class: "muted" }, "absent");
-  const all = [...Object.entries(value.attrs ?? {}), ...beside];
-  return h("span", { class: "small" }, all.length ? all.map(([k, x], i) => [i ? "; " : "", `${k} `, annotation(x, version)]) : "no annotations");
+  const all = Object.entries(value.attrs ?? {});
+  return h("span", { class: "small" }, all.length ? attributes(all) : "no annotations");
+}
+
+/** What a version says about the triple of a conflict (`said`): the triple with its own annotations, between which
+ * somebody chooses, and what others say beside it, which merges by itself. */
+function side({ holds, own, others }, version) {
+  const [mine, beside] = [own, others].map((statements) => attributes(asAttributes(statements), version));
+  const absent = h("span", { class: "muted" }, mine.length ? "absent, but annotated: " : "absent");
+  return [
+    h("span", { class: "small" }, holds ? null : absent, mine.length || !holds ? mine : "no annotations"),
+    beside.length ? h("div", { class: "small muted" }, "beside it: ", beside) : null,
+  ];
 }
 
 /** Shows what came of a merge: the new version, or its conflicts, each with the choice that was made for
@@ -798,19 +812,21 @@ function conflictView(merge) {
     );
   }
   const named = (id) => term(id, ours.version, theirs.version);
-  const side = (value, { version }, c) => h("td", {}, record(value ?? null, studio.beside(version, c.edge, c.key), version));
+  const base = studio.base(merge);
+  const said = [base, ours, theirs].map((rec) => rec && studio.said(rec.version, conflicts));
   const row = (c, i) => h("tr", {},
-    h("td", {}, named(c.edge[0]), " ", h("span", { class: "mono" }, curie(c.key, studio.prefixes)), " ", named(c.edge[1])),
-    h("td", {}, record(c.base ?? null)),
-    side(c.ours, ours, c),
-    side(c.theirs, theirs, c),
+    h("td", {}, named(c.edge[0]), " ", h("span", { class: "mono" }, keyText(c.key, studio.prefixes)), " ", named(c.edge[1])),
+    h("td", {}, base ? side(said[0][i], base.version) : record(c.base ?? null)),
+    h("td", {}, side(said[1][i], ours.version)),
+    h("td", {}, side(said[2][i], theirs.version)),
     h("td", {}, h("fieldset", { class: "row" }, h("legend", { class: "sr" }, `Conflict ${i + 1}`),
       ["ours", "theirs"].map((x) => h("label", {}, h("input", { type: "radio", name: `keep-${i}`, id: `keep-${i}-${x}`, value: x, checked: choices[i] === x, onchange: () => { choices[i] = x; } }), ` ${x === "ours" ? into : from}`)))),
   );
   return h(
     "div",
     {},
-    h("p", {}, `${found}. Choose a side for each: the other side gives way with a commit, and the merge runs again.`),
+    h("p", {}, `${found}. Choose a side for each: the triple with its annotations, or its absence. The other side gives way with a commit, and the merge runs again.`),
+    said.some((list) => list?.some(({ others }) => others.length)) ? h("p", { class: "small muted" }, "What stands beside a triple is said by others and merges by itself, whichever side is kept.") : null,
     wide(h("table", {},
       h("caption", {}, "Conflicts"),
       h("thead", {}, h("tr", {}, ["Element", "Base", into, from, "Keep"].map((x) => h("th", { scope: "col" }, x)))),

@@ -12,6 +12,7 @@ import { readFile } from "node:fs/promises";
 import { load } from "../../site/playground/chronograph.js";
 import {
   ALIGNMENT_QUERY,
+  asAttributes,
   ATTR,
   confidenceOf,
   curie,
@@ -857,12 +858,13 @@ check("a conflict is resolved between the versions that it was found between, or
   }
   // Every conflict wants a choice, of one of the two sides.
   for (const choices of [[], ["ours", "ours"], ["mine"], [undefined]]) refused(own, () => own.resolve(tried.at(-1), choices), /needs a choice/);
-  // What an edge cannot hold is no part of the conflict, but whoever chooses can see it.
+  // What an edge cannot hold is no part of the engine's conflict, but it belongs to its side.
   own.update("sparql", "bob", `PREFIX rdf: <${RDF}> INSERT { ?r <${ATTR}source> <urn:report> } WHERE { ${about} }`);
   const beside = own.merge("main", "bob");
-  const [{ edge, key, theirs }] = beside.conflicts;
-  assert.deepEqual([theirs.attrs, sorted(own.beside(beside.theirs.version, edge, key).map(([name, value]) => `${name} ${exactText(value)}`))], [{}, sorted(["confidence 0.95", 'matcher "curator"', 'note "bob 2"', 'provenance "bob"', 'source {"@id": "urn:report"}'])]);
-  assert.deepEqual(own.beside(beside.ours.version, edge, key), []);
+  const [{ theirs }] = beside.conflicts;
+  const [mine, others] = [beside.ours, beside.theirs].map(({ version }) => own.said(version, beside.conflicts)[0]);
+  assert.deepEqual([theirs.attrs, asAttributes(others.own).map(([name, value]) => `${name} ${exactText(value)}`)], [{}, ["confidence 0.95", 'matcher "curator"', 'note "bob 2"', 'provenance "bob"', 'source {"@id": "urn:report"}']]);
+  assert.deepEqual([asAttributes(mine.own).map(([name]) => name), mine.others, others.others], [["confidence", "matcher", "note", "provenance"], [], []]);
   own.undo(own.head("bob").version, "bob");
   tried.push(own.merge("main", "bob"));
   const { record } = own.resolve(tried.at(-1), ["theirs"]);

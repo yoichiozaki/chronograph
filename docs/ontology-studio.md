@@ -184,7 +184,8 @@ make unsatisfiable without any correspondence are `preexisting`, and no removal 
 [nodes are implied by their edges](rdf.md#merging-versions); a conflict leaves both branches
 unchanged and returns the conflicts. A side of a conflict is a triple with its own annotations (as for a
 decision, wherever a version keeps them), or its absence. What others say about the triple merges by itself,
-whichever side is kept. To resolve the conflicts, the side that gives way commits what the other side has,
+whichever side is kept. The page shows both for the base and for each side, one below the other, also where
+the triple is absent: somebody can have withdrawn it and said why. To resolve the conflicts, the side that gives way commits what the other side has,
 and the merge runs again. All of these versions are made before the first of them becomes the head of a
 branch. If one cannot be made, nothing has changed, and the same conflicts can be resolved later. They are
 conflicts between the two versions that were merged.

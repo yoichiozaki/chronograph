@@ -550,4 +550,33 @@ await browserChecks(page, async (t) => {
     await click("merge");
   }
   check("a conflict shows what the versions say in triples, too", JSON.stringify((await conflict()).sides) === JSON.stringify(['confidence 1.0; matcher "curator"; provenance "alice"', 'confidence 0.95; matcher "curator"; provenance "bob"; source <urn:report>']), JSON.stringify(await conflict()));
+  await evaluate(`document.getElementById("keep-0-ours").click()`);
+  await click("resolve");
+  check("and the side that gives way gives up all of it", (await alert()) === "" && (await evaluate(`studio.query("sparql", studio.head("main").version, "SELECT ?s { ?s <${attr}provenance> 'bob' ; <${attr}source> ?report }").rows.length`)) === 0, `${await status()} ${await alert()}`);
+
+  // A side that has withdrawn a triple still says something about it: the annotation that it left, which is part
+  // of the choice, and what a reifier with a name says, which merges whichever side is kept.
+  await t.open("demo/ontology/index.html?beside#query");
+  await until(`location.search === "?beside" && document.getElementById("status")?.textContent.startsWith("Ready")`, "the pipeline");
+  const write = async (branch, text) => {
+    await show("query");
+    await choose("branch", branch);
+    await update(text);
+    await show("curators");
+  };
+  await write("main", 'INSERT DATA { <urn:x> <urn:p> <urn:y> {| <urn:source> "base" |} . <urn:x> <urn:other> <urn:y> . <urn:z> <urn:p> <urn:y> {| <urn:note> "one" |} {| <urn:note> "two" |} }');
+  await click("step-alice-0");
+  await write("main", `DELETE WHERE { <urn:x> <urn:p> ?o } ; DELETE DATA { <urn:z> <urn:p> <urn:y> } ; INSERT DATA { <urn:person> <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( <urn:x> <urn:p> <urn:y> )>> ; <urn:note> "on main" }`);
+  await write("alice", 'DELETE { ?r <urn:source> "base" } INSERT { ?r <urn:source> "alice" } WHERE { ?r <urn:source> "base" } ; DELETE { ?r ?p ?o } WHERE { ?r <urn:note> "one" ; ?p ?o }');
+  await choose("merge-from", "alice");
+  await choose("merge-into", "main");
+  await click("merge");
+  const table = await evaluate(`[...document.querySelectorAll("#curators table")].find((e) => e.caption?.textContent === "Conflicts").innerHTML && [...[...document.querySelectorAll("#curators table")].find((e) => e.caption?.textContent === "Conflicts").tBodies[0].rows].map((row) => [...row.cells].slice(0, 4).map((cell) => cell.innerText.trim().replace(/\\n+/g, " / ")))`);
+  check("a side without the triple shows what it says about it, apart from what merges by itself", JSON.stringify(table[0]) === JSON.stringify(["<urn:x> <urn:p> <urn:y>", 'urn:source "base"', 'absent, but annotated: urn:source "base" / beside it: urn:note "on main"', 'urn:source "alice"']), JSON.stringify(table));
+  check("the base has its annotations in triples, too", JSON.stringify(table[1]) === JSON.stringify(["<urn:z> <urn:p> <urn:y>", 'urn:note "one"; urn:note "two"', 'absent, but annotated: urn:note "one"; urn:note "two"', 'urn:note "two"']), JSON.stringify(table));
+  check("the page says what merges by itself", await evaluate(`/What stands beside a triple is said by others and merges by itself/.test(document.getElementById("curators").textContent)`));
+  await evaluate(`document.querySelectorAll("#curators input[value=theirs]").forEach((e) => e.click())`);
+  await click("resolve");
+  const notes = await evaluate(`studio.query("sparql", studio.head("main").version, "SELECT ?r ?p ?o { ?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( <urn:x> <urn:p> <urn:y> )>> ; ?p ?o FILTER(!isTRIPLE(?o)) } ORDER BY ?o").rows.map(([r, ...rest]) => [r.startsWith("_:") ? "own" : r, ...rest].join(" ")).join()`);
+  check("it is there after the merge, and the annotation is that of the side that was kept", notes === 'own urn:source "alice",urn:person urn:note "on main"' && (await evaluate(`studio.holds(studio.head("main").version, ["urn:x", "urn:p", "urn:y"])`)) && (await alert()) === "", `${notes} ${await status()} ${await alert()}`);
 });

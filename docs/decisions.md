@@ -2723,14 +2723,16 @@ order.
        a rejection takes away all that is said. So a decision compares everything that the two versions say
        about the axiom, as SPARQL reads it, whether the page shows it or not (#624). Rejected: comparing only
        what would go (whoever decides would not learn that somebody has made a claim about the axiom since).
-     - **A resolution is one step, and a side is all of a triple (#626).** It takes up to two commits and a
+     - **A resolution is one step, and a side is all of a triple (#626, #628).** It takes up to two commits and a
        merge. When the second commit failed, for example because a triple came back whose terms had gone, the
        first one stood, and the same conflict could not be resolved any more. All three versions are made with
        their indexes now before the first one is published. What gives way takes over the part of the
        difference between the two versions that is about the conflicting triples and their own annotations
        (`apply_diff`, so terms come and go here as well). Annotations that an edge cannot hold used to stay,
        whichever side was kept: a correspondence had the words of both curators if one of them had named a
-       source by its IRI, and one word if the source was a text. Rejected: undoing the first commit when the
+       source by its IRI, and one word if the source was a text. The table shows for each version what belongs
+       to its side and, below that, what merges by itself. It called a side "absent" and left it at that, even
+       if a reifier with a name said there why the triple had been withdrawn. Rejected: undoing the first commit when the
        second one fails (the history would have it, and the watched query would have seen it); letting such
        annotations stay (what a choice means would depend on where a version keeps them).
      - **The Studio's objects say what the graph says.** A correspondence was a pair with a text for its
