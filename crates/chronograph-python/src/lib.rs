@@ -2948,6 +2948,14 @@ fn dominator_tree<'py>(
     dict(py, tree.iter().map(|(n, idom)| (&**n, &**idom)))
 }
 
+/// The number of iterations of an analytic of LDBC Graphalytics. Unlike other numbers, one out of range
+/// is an InvalidValueError.
+fn max_iterations(obj: &Bound<'_, PyAny>) -> PyResult<u32> {
+    arg::int(obj, &"max_iterations")?.ok_or_else(|| {
+        exc::InvalidValueError::new_err(("max_iterations must lie in 0..=2**32 - 1",))
+    })
+}
+
 /// PageRank (LDBC Graphalytics definition) as ((node, score) pairs sorted by node, iterations,
 /// converged). Wrapped by chronograph.pagerank().
 #[pyfunction]
@@ -2956,7 +2964,7 @@ fn _pagerank<'py>(
     py: Python<'py>,
     snapshot: PyRef<'_, PySnapshot>,
     #[pyo3(from_py_with = arg::damping)] damping: f64,
-    max_iterations: u32,
+    #[pyo3(from_py_with = max_iterations)] max_iterations: u32,
     #[pyo3(from_py_with = arg::tolerance)] tolerance: f64,
 ) -> PyResult<(Bound<'py, PyList>, u32, bool)> {
     let snap = snapshot.inner.clone();
@@ -2975,7 +2983,7 @@ fn _pagerank<'py>(
 fn _label_propagation<'py>(
     py: Python<'py>,
     snapshot: PyRef<'_, PySnapshot>,
-    max_iterations: u32,
+    #[pyo3(from_py_with = max_iterations)] max_iterations: u32,
 ) -> PyResult<(Bound<'py, PyList>, u32, bool)> {
     let snap = snapshot.inner.clone();
     let lp = py.compute(move || core::label_propagation(&snap, max_iterations))?;

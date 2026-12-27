@@ -156,6 +156,40 @@ def overriding(base: type[N], called: list[str], *inherited: str) -> type[N]:
     return cast(type[N], type(f"Own{base.__name__.title()}", (base,), {name: method(name) for name in names}))
 
 
+class ForObjects:
+    """A descriptor with a method for the objects of a class and none for the class itself."""
+
+    def __init__(self, result: object) -> None:
+        self.result = result
+
+    def __get__(self, obj: object, cls: type | None = None) -> Callable[[], object]:
+        if obj is None:
+            raise AttributeError("only objects have it")
+        return lambda: self.result
+
+
+def odd_classes(**methods: Any) -> list[type]:
+    """Classes with these methods, which Python finds in all of them although a look at the attributes of
+    the class does not, or finds something else."""
+
+    def closed(cls: type, name: str) -> Any:
+        if name in ("__dict__", "__mro__", *methods):
+            raise LookupError(name)
+        return type.__getattribute__(cls, name)
+
+    metaclasses: dict[str, dict[str, object]] = {
+        "Silent": {"__dict__": property(lambda cls: {})},
+        "Rootless": {"__mro__": property(lambda cls: ())},
+        "Closed": {"__getattribute__": closed},
+    }
+    slots = {name: ForObjects(method(None)) for name, method in methods.items()}
+    return [
+        *(type(name, (type,), own)(name, (), dict(methods)) for name, own in metaclasses.items()),
+        type("Slots", (), slots),
+        type("Base", (type("Slots", (), slots),), {}),
+    ]
+
+
 class Number:
     """Stands for a number that can become another one."""
 
@@ -569,13 +603,14 @@ class Arguments(unittest.TestCase):
         shadowed.__index__ = lambda: 7  # type: ignore[method-assign]
         on_the_object.__index__ = lambda: 3  # type: ignore[attr-defined]
         own_int = overriding(int, [])
-        path = generators.path_graph(20)
+        path, alternating = generators.path_graph(20), cg.from_edges([("a", "b"), ("b", "a")])
         # Each returns the number that it is given.
         calls: dict[str, Callable[[Any], int | None]] = {
             "64 bits": lambda n: generators.path_graph(n).node_count,
             "64 signed bits": lambda timestamp: self.snapshot.branch().commit(timestamp=timestamp).timestamp,
             "128 bits": lambda radius: algorithms.ego_graph(path, "0", radius=radius).node_count - 1,
-            "Python": lambda n: cg.pagerank(path, max_iterations=n, tolerance=0.0).iterations,
+            "a count": lambda n: cg.pagerank(path, max_iterations=n, tolerance=0.0).iterations,
+            "another count": lambda n: cg.label_propagation(alternating, max_iterations=n).iterations,
             "a variable": lambda j: int(algorithms.LinearProgram(range(20)).cost(j)),
             "a sparse row": lambda j: next(
                 iter(algorithms.LinearProgram([0] * 20, [({j: 1}, ">=", 0)]).constraint(0)[0])
@@ -583,13 +618,32 @@ class Arguments(unittest.TestCase):
             "a time": lambda start: cast(int, algorithms.earliest_arrival_times(path, "0", start)["0"]),
         }
         too_far = {
-            "Python": (cg.InvalidValueError, " must lie in "),
+            "a count": (cg.InvalidValueError, " must lie in "),
+            "another count": (cg.InvalidValueError, " must lie in "),
             "a sparse row": (cg.InvalidValueError, "^constraint 0: unknown variable index beyond 64 bits$"),
         }
         ints: list[Any] = [Index(2), shadowed, Class, Class(), own_int(6), Index(own_int(8)), Index(True)]
+        ints += [cls() for cls in odd_classes(__index__=lambda self: 10)]
         if np is not None:
             ints.append(np.int64(9))
-        others: list[object] = [on_the_object, Proxy(), Index, "2", 2.0, object()]
+
+        boasting = type("Boasting", (type,), {"__dict__": property(lambda cls: {"__index__": None, "__float__": None})})
+        empty = boasting("Empty", (), {})()
+
+        class Refusing(Index):
+            __index__ = None  # type: ignore[assignment]
+
+        def once(error: Exception) -> Any:
+            """An object whose method is gone when it has raised."""
+
+            class Once:
+                def __index__(self) -> int:
+                    del type(self).__index__
+                    raise error
+
+            return Once()
+
+        others: list[object] = [on_the_object, Proxy(), Index, "2", 2.0, object(), empty]
         for name, call in calls.items():
             for x in ints:
                 # Python itself deprecates an ``__index__`` that returns a bool or another subclass.
@@ -617,10 +671,16 @@ class Arguments(unittest.TestCase):
                     self.assertEqual(str(caught.exception), str(expected.exception))
             # Its own exceptions are about neither the type nor the range, whatever their class.
             for own in (LookupError("own"), ValueError("own"), OverflowError("own"), TypeError("own")):
-                with self.subTest(name, own=own), self.assertRaises(type(own)) as raised:
-                    call(Index(own))
-                self.assertIs(raised.exception, own)
-                self.assertEqual(raised.exception.args, ("own",))
+                for x in (Index(own), once(own)):
+                    with self.subTest(name, own=own, x=type(x).__name__), self.assertRaises(type(own)) as raised:
+                        call(x)
+                    self.assertIs(raised.exception, own)
+                    self.assertEqual(raised.exception.args, ("own",))
+            with self.subTest(name), self.assertRaises(TypeError) as expected:
+                operator.index(cast(Any, Refusing(1)))
+            with self.subTest(name), self.assertRaises(TypeError) as caught:
+                call(Refusing(1))
+            self.assertEqual(str(caught.exception), str(expected.exception))
 
     def test_objects_that_stand_for_a_float_are_read_as_python_reads_them(self) -> None:
         """``math.fsum`` is the oracle: ``__float__`` of the type, or else ``__index__``."""
@@ -664,6 +724,8 @@ class Arguments(unittest.TestCase):
             return algorithms.circular_layout(single, center=(x, 0.0))["0"][0]
 
         numbers: list[Any] = [Float(0.1), shadowed, Rate(3), Index(3), Index(own_int(4)), own_int(5), own_float(0.6)]
+        numbers += [cls() for cls in odd_classes(__float__=lambda self: 0.7, __index__=lambda self: 7)]
+        numbers += [cls() for cls in odd_classes(__index__=lambda self: 8)]
         numbers += [7, 0.1, -(10**300), 2**53 + 1, fractions.Fraction(1, 3), decimal.Decimal("0.1")]
         if np is not None:
             numbers += [np.float32(0.1), np.float64(0.1), np.int64(3), np.array(0.5)]
@@ -680,6 +742,9 @@ class Arguments(unittest.TestCase):
             message = "^an item of center must be in the range of a float$"
             with self.subTest(x=type(large).__name__), self.assertRaisesRegex(cg.LimitExceededError, message):
                 read(large)
+        s = cg.from_edges([("a", "b"), ("b", "b")])
+        for cls in odd_classes(__float__=lambda self: 0.5, __index__=lambda self: 0):
+            self.assertEqual(cg.pagerank(s, damping=cls()).scores, cg.pagerank(s, damping=0.5).scores)
         # What the type of the object says about it is not replaced.
         wrong: list[Any] = [Float("2"), Float(2), Float(None), Index("2"), Index(2.0), fractions.Fraction(10**400)]
         for x in wrong:

@@ -2566,7 +2566,7 @@ order.
      - **A benchmark reports the sizes of its data**, not those that were asked for, and makes only what the
        chosen ways need, so that wheels without the others can be measured.
 106. **An argument means what Python says it means, and an object says at once what it cannot do
-     (#502–#504, #523, #524, #587, #588, #639).** The one reader for numbers (decision 88) had rules of its own:
+     (#502–#504, #523, #524, #587, #588, #639, #648, #649).** The one reader for numbers (decision 88) had rules of its own:
      it looked for `__index__` in the object, where Python asks the type, and it took exceptions of the
      caller's methods for its own. Native objects that no pickle can bring back were written with two of
      the six protocols.
@@ -2582,6 +2582,14 @@ order.
        `OverflowError` for `Fraction(10**400)`, whose `__float__` raises it. Rejected: a look at the
        traceback (methods written in C, such as NumPy's, leave none) and a second call to see who fails
        (it may have effects).
+     - **A method is looked for as Python looks for it (#648, #649).** Whose method will convert an object was
+       read from attributes of its class, which a metaclass can make up: a rate whose `__float__` was hidden
+       like that became the int of its `__index__`, and PageRank gave other scores. `pagerank` and
+       `label_propagation` asked the class for `__index__`, which a descriptor can have for objects alone.
+       Now `type` itself reads the order and the namespaces of the classes, nothing is bound, and all that
+       happens before the method runs, for it can remove itself. The two functions read their number like
+       all others. Rejected: `float()` for the conversion (it reads texts, too), and the slots of the type
+       (`unsafe`).
      - **Two places where a subclass is asked.** A `float` parameter asks an int for a `__float__` of its
        own, as the functions of `math` do. A `datetime` is asked for its `isoformat()`, where
        `pandas.Timestamp` has its nanoseconds.

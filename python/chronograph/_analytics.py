@@ -7,24 +7,13 @@ same content in another lineage or process gives bit-identical scores. Edge weig
 
 from __future__ import annotations
 
-import operator
 from collections import defaultdict
 from dataclasses import dataclass
 
-from chronograph._errors import InvalidValueError, NodeNotFoundError
+from chronograph._errors import NodeNotFoundError
 from chronograph._native import Snapshot, _label_propagation, _pagerank
 
 __all__ = ["LabelPropagationResult", "PageRankResult", "label_propagation", "pagerank"]
-
-
-def _iterations(max_iterations: int) -> int:
-    """``max_iterations`` as the native functions read numbers (an unsigned 32-bit count)."""
-    if isinstance(max_iterations, bool) or not hasattr(type(max_iterations), "__index__"):
-        raise TypeError(f"max_iterations must be an int, not {type(max_iterations).__name__}")
-    iterations = operator.index(max_iterations)
-    if not 0 <= iterations <= 2**32 - 1:
-        raise InvalidValueError("max_iterations must lie in 0..=2**32 - 1")
-    return iterations
 
 
 @dataclass(frozen=True)
@@ -87,7 +76,7 @@ def pagerank(
     ``tolerance >= 0`` (both finite) and ``0 <= max_iterations < 2**32``; ``TypeError`` if
     ``damping`` or ``tolerance`` is not a real number or ``max_iterations`` not an ``int``.
     """
-    scores, iterations, converged = _pagerank(snapshot, damping, _iterations(max_iterations), tolerance)
+    scores, iterations, converged = _pagerank(snapshot, damping, max_iterations, tolerance)
     return PageRankResult(dict(scores), iterations, converged)
 
 
@@ -103,5 +92,5 @@ def label_propagation(snapshot: Snapshot, *, max_iterations: int = 10) -> LabelP
     Raises :class:`~chronograph.InvalidValueError` unless ``0 <= max_iterations < 2**32``;
     ``TypeError`` if it is not an ``int``.
     """
-    labels, iterations, converged = _label_propagation(snapshot, _iterations(max_iterations))
+    labels, iterations, converged = _label_propagation(snapshot, max_iterations)
     return LabelPropagationResult(dict(labels), iterations, converged)
