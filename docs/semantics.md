@@ -504,7 +504,7 @@ and nodes follow from them:
   node or not. As long as it has any other, it stays, even if the change removes it.
 - A node that stands alone, with neither edges nor attributes, is still an element of its own. One
   that was there before stays unless the change removes it, and one that the change adds is there
-  afterwards.
+  afterwards. A change set need not name any other node.
 
 So `missing_endpoint` and `node_in_use` do not occur, nor do `missing_attribute_target` and
 `attributes_in_use` for a node. (They remain for an edge of a simple graph, whose attributes need it.)

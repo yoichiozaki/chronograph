@@ -1,11 +1,12 @@
 //! Nodes that follow from their edges (`Nodes::Implied`), in every function that applies the
-//! three-way rule: small graphs with each combination of edges, attributes and nodes that stand
-//! alone, and random histories of RDF against a model that knows sets of triples only.
+//! three-way rule: small graphs in which one side takes what the other one uses, and random histories
+//! of RDF against a model that knows sets of triples only.
 
 mod common;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use chronograph_core::rdf::{self, Format, ParseOptions, Prefixes};
@@ -116,12 +117,14 @@ fn commit(on: &Snapshot, words: &str) -> Snapshot {
         match (v.as_deref(), k.as_deref()) {
             (None, None) => g.add_node(u),
             (None, Some(k)) => g.set_node_attr(u, k, n),
-            (Some(v), None) if g.is_multigraph() => match there {
-                true => g.set_parallel_edge(u, v, KEY, w, Attrs::new()),
-                false => g
-                    .add_parallel_edge(u, v, Some(KEY), w, Attrs::new())
-                    .map(drop),
-            },
+            (Some(v), None) if g.is_multigraph() => {
+                let none = Attrs::new();
+                if there {
+                    g.set_parallel_edge(u, v, KEY, w, none)
+                } else {
+                    g.add_parallel_edge(u, v, Some(KEY), w, none).map(drop)
+                }
+            }
             (Some(v), None) if there => g.set_weight(u, v, w),
             (Some(v), None) => g.add_edge(u, v, w),
             (Some(v), Some(k)) => g.set_edge_attr(u, v, k, n),
@@ -158,9 +161,10 @@ fn content(s: &Snapshot) -> BTreeMap<Element, i64> {
 }
 
 fn root(directed: bool, multi: bool) -> Snapshot {
-    let mut g = match multi {
-        true => Graph::new_multi(directed),
-        false => Graph::new(directed),
+    let mut g = if multi {
+        Graph::new_multi(directed)
+    } else {
+        Graph::new(directed)
     };
     g.commit("empty")
 }
@@ -279,6 +283,32 @@ fn nodes_follow_from_edges_and_attributes_in_every_function() {
     }
 }
 
+/// Nodes without edges and attributes are elements like any others: nobody takes one that no change
+/// mentions. But a change that takes the last edge of a node takes the node with it, although `theirs`
+/// has kept it.
+#[test]
+fn nodes_that_stand_alone_stay_as_they_are() {
+    let rows = [
+        ("a>b", "a>b x", "a>b y", "a>b x y"),
+        ("a>b x", "a>b:2 x", "a>b", "a>b:2"),
+        ("a>b x", "a>b", "a>b:2 x", "a>b:2"),
+        ("a>b x", "a>b", "a>b x>x", "a>b x>x"),
+        ("a>b x", "a>b x>x", "a>b", "a>b x>x"),
+        ("a>b a>x", "a>b x", "a>b:2 a>x", "a>b:2 x"),
+        ("a>b a>x", "a>b:2 a>x", "a>b x", "a>b:2"),
+    ];
+    for (directed, multi) in [(true, true), (true, false), (false, true), (false, false)] {
+        for (base, ours, theirs, both) in rows {
+            let ways = every_way(&root(directed, multi), [base, ours, theirs]);
+            // The correction of `amend` is a change, too, and `ours` is what it is meant to give.
+            for (name, result) in ways.into_iter().filter(|(name, _)| *name != "amend") {
+                let name = format!("{name}: {base} | {ours} | {theirs} ({directed} {multi})");
+                check(&name, applied(result), Ok(both));
+            }
+        }
+    }
+}
+
 /// A merge does not say that its nodes follow from their edges. Whoever makes it again finds that out,
 /// in the process that has made it and after a load, also if nobody asks for it.
 #[test]
@@ -315,7 +345,7 @@ fn a_merge_is_made_again_with_the_rule_that_made_it() {
 type Triple = [String; 4];
 /// The triples of a version, each with the number that annotates it (0: none).
 type Triples = BTreeMap<Triple, i64>;
-/// What becomes of a set of triples, or those that have two new values.
+/// The triples that come out, or those that both sides have changed in different ways.
 type Expected = std::result::Result<Triples, BTreeSet<Triple>>;
 
 /// `ours` with what leads from `before` to `after`.
@@ -332,9 +362,10 @@ fn three_way(ours: &Triples, before: &Triples, after: &Triples) -> Expected {
             None => drop(out.remove(t)),
         }
     }
-    match conflicts.is_empty() {
-        true => Ok(out),
-        false => Err(conflicts),
+    if conflicts.is_empty() {
+        Ok(out)
+    } else {
+        Err(conflicts)
     }
 }
 
@@ -372,9 +403,12 @@ fn load(on: &Snapshot, triples: &Triples, message: &str) -> Snapshot {
 
 /// The triple of a parallel edge.
 fn triple(u: &str, key: &str, v: &str) -> Triple {
-    let term = |id: &str| match id.starts_with('"') {
-        true => id.to_string(),
-        false => format!("<{id}>"),
+    let term = |id: &str| {
+        if id.starts_with('"') {
+            id.to_string()
+        } else {
+            format!("<{id}>")
+        }
     };
     let (p, g) = key
         .split_once(' ')
@@ -395,27 +429,27 @@ fn triples_of(s: &Snapshot) -> Triples {
     known.collect()
 }
 
-fn same(name: &str, result: Applied, expected: &Expected) {
-    match (result, expected) {
-        (Ok(s), Ok(triples)) => {
-            assert_eq!(&triples_of(&s), triples, "{name}");
-            // No term is left over (which could not be written), and none is missing.
-            let terms = triples.keys().flat_map(|[s, _, o, _]| [s, o]);
-            let terms: BTreeSet<&str> = terms.map(|t| t.trim_matches(['<', '>'])).collect();
-            let nodes = s.nodes();
-            assert!(nodes.iter().map(|n| &**n).eq(terms), "{name}: {nodes:?}");
-        }
-        (Err(conflicts), Err(triples)) => {
-            let known = conflicts.iter().map(|c| match c {
-                Conflict::Attribute {
-                    u, v: Some(v), key, ..
-                } => triple(u, key, v),
-                about_a_term => panic!("{name}: {about_a_term}"),
-            });
-            assert_eq!(&known.collect::<BTreeSet<_>>(), triples, "{name}");
-        }
-        (result, _) => panic!("{name}: {result:?} instead of {expected:?}"),
-    }
+fn terms(s: &Snapshot) -> BTreeSet<Arc<str>> {
+    s.nodes().into_iter().collect()
+}
+
+/// What `result` says about triples: those that it holds, or those that are in conflict. Nothing is in
+/// conflict but triples, and the nodes are the terms of the triples.
+fn in_triples(name: &str, result: Applied) -> Expected {
+    let s = result.map_err(|conflicts| -> BTreeSet<Triple> {
+        let triples = conflicts.iter().map(|c| match c {
+            Conflict::Attribute {
+                u, v: Some(v), key, ..
+            } => triple(u, key, v),
+            about_a_term => panic!("{name}: {about_a_term}"),
+        });
+        triples.collect()
+    })?;
+    let triples = triples_of(&s);
+    let ends = triples.keys().flat_map(|[s, _, o, _]| [s, o]);
+    let ends = ends.map(|t| Arc::from(t.trim_matches(['<', '>'])));
+    assert_eq!(terms(&s), ends.collect(), "{name}");
+    Ok(triples)
 }
 
 struct Version {
@@ -563,45 +597,134 @@ fn random_history(rng: &mut Rng, steps: usize) -> History {
     history
 }
 
-/// Two writers start from a common version of `a` and `b`; one publishes `a`, then the other one `b`,
-/// first with the versions as they were made and then with a copy that has only the repository.
-/// Both do what a rebase does, also without the option.
-fn check_publishing(history: &History, [a, b]: [usize; 2], base: usize) {
-    let [base, ours, theirs] = [base, a, b].map(|v| &history.0[v].snapshot);
-    for nodes in [Nodes::Implied, Nodes::Explicit] {
-        let expected = applied(rebase_with(theirs, ours, nodes)).map(|s| s.commit_id());
-        for loaded in [false, true] {
-            let (dir, mut repo) = Scratch::new();
-            let [start, first, second] = [base, ours, theirs].map(|s| repo.store(s).unwrap());
-            repo.update_ref("main", Some(start), None).unwrap();
-            repo.update_ref("main", Some(first), Some(start)).unwrap();
-            let mut theirs = theirs.clone();
-            if loaded {
-                repo = Repository::open(&dir.0).unwrap();
-                theirs = repo.load(second).unwrap();
-            }
-            let published = repo.publish_with("main", &theirs, Some(start), nodes);
-            let published = applied(published).map(|s| s.commit_id());
-            assert_eq!(published, expected, "{nodes:?}, loaded: {loaded}");
-            let expected = expected.as_ref().unwrap_or(&first);
-            assert_eq!(repo.get_ref("main").unwrap().as_ref(), Some(expected));
-        }
-    }
+/// What the random histories have met.
+#[derive(Debug, Default)]
+struct Seen {
+    merges: usize,
+    conflicts: usize,
+    /// Merges in which a term goes that no side has removed, or stays although one has.
+    followed: usize,
+    /// Rebases with a merge among the commits.
+    again: usize,
+    published: usize,
 }
 
-/// A repository that forgets the history before one of the last versions of `tip` keeps the triples
-/// of those after it, also where a merge has another base then.
-fn check_compacting(history: &History, tip: usize, keep: usize) {
-    let (_dir, repo) = Scratch::new();
-    let version = &history.0[tip].snapshot;
-    repo.publish("main", version, None).unwrap();
-    let short = repo.compact_ref("main", keep).unwrap();
-    let line = std::iter::successors(Some(tip), |&v| history.0[v].parent);
-    let known = short.timeline().into_iter().rev();
-    for ((id, ..), v) in known.zip(line) {
-        let version = short.ancestor(id).unwrap();
-        assert_eq!(triples_of(&version), history.0[v].triples);
-        nquads(&version);
+impl History {
+    fn check_merge(&self, [a, b]: [usize; 2], seen: &mut Seen) {
+        let name = format!("merge of {b} into {a}");
+        let [ours, theirs] = [a, b].map(|v| &self.0[v]);
+        let [one, two] = [ours, theirs].map(|v| &v.snapshot);
+        let merged = merge_with(one, two, "", None, Nodes::Implied);
+        let changes = merge_changes_with(one, two, Nodes::Implied).unwrap();
+        assert_eq!(
+            apply(one, &changes).map(|s| nquads(&s)),
+            merged.clone().map(|s| nquads(&s))
+        );
+        seen.merges += 1;
+        seen.conflicts += usize::from(merged.is_err());
+        let base = self.base(&ours.holds, &theirs.holds);
+        assert_eq!(base.is_some(), merge_bases(one, two).unwrap().len() == 1);
+        let expected = if let Some(base) = base.map(|v| &self.0[v]) {
+            if let Ok(s) = &merged {
+                assert_eq!(diff(one, s).as_ref(), Ok(&changes));
+                let [base, one, two] = [&base.snapshot, one, two].map(terms);
+                let by_themselves = &(&(&one & &two) | &(&one - &base)) | &(&two - &base);
+                seen.followed += usize::from(terms(s) != by_themselves);
+            }
+            three_way(&ours.triples, &base.triples, &theirs.triples)
+        } else {
+            // The unit tests know what it is. At least it is the same the other way round.
+            let other = merge_with(two, one, "", None, Nodes::Implied);
+            in_triples(&name, applied(other))
+        };
+        assert_eq!(in_triples(&name, applied(merged)), expected, "{name}");
+    }
+
+    /// The change from `a` to `b`, applied to `a` and to `c`.
+    fn check_change(&self, [a, b, c]: [usize; 3]) {
+        let [ours, theirs] = [a, b].map(|v| &self.0[v]);
+        let change = diff(&ours.snapshot, &theirs.snapshot).unwrap();
+        for on in [a, c] {
+            let name = format!("change from {a} to {b} on {on}");
+            let result = applied(apply(&self.0[on].snapshot, &change));
+            let expected = three_way(&self.0[on].triples, &ours.triples, &theirs.triples);
+            assert_eq!(in_triples(&name, result), expected, "{name}");
+        }
+    }
+
+    /// `a` rebased onto `b`; and if `a` contains `b`, `b` undone in `a`, and corrected: it becomes `c`.
+    fn check_replays(&self, [a, b, c]: [usize; 3], seen: &mut Seen) {
+        let [tip, other] = [a, b].map(|v| &self.0[v]);
+        let id = other.snapshot.version_id();
+        let path = self.path(a, b);
+        if let Some(expected) = self.replay(&path, &other.triples, &other.holds) {
+            let name = format!("rebase of {a} onto {b}");
+            let result = rebase_with(&tip.snapshot, &other.snapshot, Nodes::Implied);
+            assert_eq!(in_triples(&name, applied(result)), expected, "{name}");
+            seen.again += usize::from(path.iter().any(|v| self.0[*v].merged.is_some()));
+        }
+        if let Some(parent) = other.parent
+            && tip.holds.contains(&b)
+        {
+            let name = format!("{b} undone in {a}");
+            let result = revert_with(&tip.snapshot, id, "", Nodes::Implied);
+            let expected = three_way(&tip.triples, &other.triples, &self.0[parent].triples);
+            assert_eq!(in_triples(&name, applied(result)), expected, "{name}");
+        }
+        let mut line = std::iter::successors(Some(a), |&v| self.0[v].parent);
+        if line.any(|v| v == b)
+            && let Some(expected) = self.replay(&path, &self.0[c].triples, &other.holds)
+        {
+            let name = format!("{b} corrected in {a}");
+            let correction = diff(&other.snapshot, &self.0[c].snapshot).unwrap();
+            let result = amend_with(&tip.snapshot, id, &correction, "", Nodes::Implied);
+            assert_eq!(in_triples(&name, applied(result)), expected, "{name}");
+        }
+    }
+
+    /// Two writers start from a common version of `a` and `b`; one publishes `a`, then the other one
+    /// `b`, first as it was made and then as loaded from the repository. Both do what a rebase does, also
+    /// without the option.
+    fn check_publishing(&self, [a, b]: [usize; 2]) -> bool {
+        let [ours, theirs] = [a, b].map(|v| &self.0[v]);
+        let base = self.base(&ours.holds, &theirs.holds);
+        let Some(base) = base.filter(|v| ![a, b].contains(v)) else {
+            return false;
+        };
+        let [base, ours, theirs] = [base, a, b].map(|v| &self.0[v].snapshot);
+        for nodes in [Nodes::Implied, Nodes::Explicit] {
+            let expected = applied(rebase_with(theirs, ours, nodes)).map(|s| s.commit_id());
+            for loaded in [false, true] {
+                let (dir, mut repo) = Scratch::new();
+                let [start, first, second] = [base, ours, theirs].map(|s| repo.store(s).unwrap());
+                repo.update_ref("main", Some(start), None).unwrap();
+                repo.update_ref("main", Some(first), Some(start)).unwrap();
+                let mut theirs = theirs.clone();
+                if loaded {
+                    repo = Repository::open(&dir.0).unwrap();
+                    theirs = repo.load(second).unwrap();
+                }
+                let published = repo.publish_with("main", &theirs, Some(start), nodes);
+                let published = applied(published).map(|s| s.commit_id());
+                assert_eq!(published, expected, "{nodes:?}, loaded: {loaded}");
+                let expected = expected.as_ref().unwrap_or(&first);
+                assert_eq!(repo.get_ref("main").unwrap().as_ref(), Some(expected));
+            }
+        }
+        true
+    }
+
+    /// A repository that forgets the history before one of the last versions of `tip` keeps the triples
+    /// of those after it, also where a merge has another base then.
+    fn check_compacting(&self, tip: usize, keep: usize) {
+        let (_dir, repo) = Scratch::new();
+        repo.publish("main", &self.0[tip].snapshot, None).unwrap();
+        let short = repo.compact_ref("main", keep).unwrap();
+        let line = std::iter::successors(Some(tip), |&v| self.0[v].parent);
+        for ((id, ..), v) in short.timeline().into_iter().rev().zip(line) {
+            let kept = in_triples("compacted", Ok(short.ancestor(id).unwrap()));
+            assert_eq!(kept.as_ref(), Ok(&self.0[v].triples));
+        }
     }
 }
 
@@ -609,107 +732,24 @@ fn check_compacting(history: &History, tip: usize, keep: usize) {
 fn versions_of_rdf_are_merged_as_sets_of_triples() {
     let cases = std::env::var("CHRONOGRAPH_PROPTEST_CASES").ok();
     let cases = cases.and_then(|n| n.parse().ok()).unwrap_or(60);
-    // Merges, conflicts, terms that go or stay although no side or one has removed them, replays
-    // with a merge among them, and histories published by two writers.
-    let (mut merges, mut conflicts, mut followed, mut again, mut published) = (0, 0, 0, 0, 0);
+    let mut seen = Seen::default();
     for seed in 0..cases {
         let mut rng = Rng::new(611 + seed);
         let steps = 6 + rng.below(10) as usize;
         let history = random_history(&mut rng, steps);
-        let versions = &history.0;
-        check_compacting(&history, steps - 1, 1 + rng.below(4) as usize);
-        for a in 0..versions.len() {
-            for b in 0..versions.len() {
-                let name = |what: &str| format!("seed {seed}: {what} of {a} and {b}");
-                let [ours, theirs] = [a, b].map(|v| &versions[v]);
-                let (one, two) = (&ours.snapshot, &theirs.snapshot);
-                let base = history.base(&ours.holds, &theirs.holds);
-                assert_eq!(base.is_some(), merge_bases(one, two).unwrap().len() == 1);
-                let merged = merge_with(one, two, "", None, Nodes::Implied);
-                let all = merge_changes_with(one, two, Nodes::Implied).unwrap();
-                assert_eq!(
-                    apply(one, &all).map(|s| nquads(&s)),
-                    merged.clone().map(|s| nquads(&s))
-                );
-                merges += 1;
-                conflicts += usize::from(merged.is_err());
-                if let Some(base) = base {
-                    let expected =
-                        three_way(&ours.triples, &versions[base].triples, &theirs.triples);
-                    let result = applied(merged);
-                    if let Ok(s) = &result {
-                        let terms =
-                            |s: &Snapshot| -> BTreeSet<_> { s.nodes().into_iter().collect() };
-                        let [base, one, two] = [&versions[base].snapshot, one, two].map(terms);
-                        // What nodes would be if they had a history of their own.
-                        let kept = &(&(&one & &two) | &(&one - &base)) | &(&two - &base);
-                        followed += usize::from(kept != terms(s));
-                    }
-                    same(&name("merge"), result, &expected);
-                } else {
-                    // The order does not matter then, either.
-                    let other = applied(merge_with(two, one, "", None, Nodes::Implied));
-                    let expected = applied(merged)
-                        .map(|s| triples_of(&s))
-                        .map_err(|conflicts| {
-                            let known = conflicts.iter().map(|c| match c {
-                                Conflict::Attribute {
-                                    u, v: Some(v), key, ..
-                                } => triple(u, key, v),
-                                about_a_term => panic!("{about_a_term}"),
-                            });
-                            known.collect()
-                        });
-                    same(&name("merge"), other, &expected);
-                }
-
-                // The change from one version to another, applied to a third one, or to the first.
-                let c = rng.below(versions.len() as u64) as usize;
-                let change = diff(one, two).unwrap();
-                for on in [a, c] {
-                    let expected = three_way(&versions[on].triples, &ours.triples, &theirs.triples);
-                    let result = applied(apply(&versions[on].snapshot, &change));
-                    same(&name("change"), result, &expected);
-                }
-
-                let path = history.path(a, b);
-                if let Some(expected) = history.replay(&path, &theirs.triples, &theirs.holds) {
-                    let rebased = applied(rebase_with(one, two, Nodes::Implied));
-                    same(&name("rebase"), rebased, &expected);
-                    again += usize::from(path.iter().any(|v| versions[*v].merged.is_some()));
-                }
-                // `b` is undone in `a`, or it is corrected: it becomes `c`.
-                if let Some(parent) = theirs.parent
-                    && ours.holds.contains(&b)
-                {
-                    let before = &versions[parent].triples;
-                    let expected = three_way(&ours.triples, &theirs.triples, before);
-                    let result = revert_with(one, two.version_id(), "", Nodes::Implied);
-                    same(&name("revert"), applied(result), &expected);
-                }
-                let line = std::iter::successors(Some(a), |&v| versions[v].parent);
-                if line.into_iter().any(|v| v == b) {
-                    let correction = diff(two, &versions[c].snapshot).unwrap();
-                    let amended =
-                        amend_with(one, two.version_id(), &correction, "", Nodes::Implied);
-                    let known = &versions[b].holds;
-                    if let Some(expected) = history.replay(&path, &versions[c].triples, known) {
-                        same(&name("amend"), applied(amended), &expected);
-                    }
-                }
-                let apart = !ours.holds.contains(&b) && !theirs.holds.contains(&a);
-                if let Some(base) = base
-                    && apart
-                    && rng.below(40) == 0
-                {
-                    check_publishing(&history, [a, b], base);
-                    published += 1;
-                }
+        history.check_compacting(steps - 1, 1 + rng.below(4) as usize);
+        let pairs = (0..steps).flat_map(|a| (0..steps).map(move |b| [a, b]));
+        for [a, b] in pairs {
+            let c = rng.below(steps as u64) as usize;
+            history.check_merge([a, b], &mut seen);
+            history.check_change([a, b, c]);
+            history.check_replays([a, b, c], &mut seen);
+            if rng.below(40) == 0 && history.check_publishing([a, b]) {
+                seen.published += 1;
             }
         }
     }
-    let seen = (merges, conflicts, followed, again, published);
-    eprintln!("merges, conflicts, ...: {seen:?}");
-    assert!(conflicts > 150 && followed > 100, "{seen:?}");
-    assert!(again > 1000 && published > 20, "{seen:?}");
+    eprintln!("{seen:?}");
+    assert!(seen.conflicts > 150 && seen.followed > 100, "{seen:?}");
+    assert!(seen.again > 1000 && seen.published > 20, "{seen:?}");
 }

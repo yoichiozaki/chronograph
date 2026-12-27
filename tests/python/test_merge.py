@@ -240,6 +240,19 @@ class ImpliedNodes(unittest.TestCase):
         self.assertEqual((merged.timestamp, merged.parent_id), (7, ours.version_id))
         self.assertEqual(cg.merge_changes(ours, theirs, implied_nodes=True), cg.diff(ours, merged))
 
+    def test_a_change_set_need_not_name_its_nodes(self) -> None:
+        record = {"attrs": {}, "weight": 1}
+        for g, change in (
+            (cg.Graph(), cg.Diff(added_edges=[("x", "y", 1)])),
+            (cg.Graph(directed=True, multigraph=True), cg.Diff(edge_attr_changes=[("x", "y", "key", None, record)])),
+            (cg.Graph(), cg.Diff(node_attr_changes=[("x", "a", None, 1), ("y", "a", None, 2)])),
+        ):
+            with self.subTest(change=change):
+                g.apply_diff(change, implied_nodes=True)
+                self.assertEqual(g.commit().nodes(), ["x", "y"])
+                g.apply_diff(change.inverse(), implied_nodes=True)
+                self.assertEqual(g.commit().nodes(), [])
+
 
 class ChangeSets(unittest.TestCase):
     def test_constructed_diffs_apply_and_pickle(self) -> None:
