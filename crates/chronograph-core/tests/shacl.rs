@@ -2273,6 +2273,21 @@ fn updates_find_the_dependencies_that_do_not_follow_a_path() {
             vec![],
             vec!["ex:a"],
         ),
+        // The steps of a sequence meet in variables, whatever is at its ends.
+        (
+            "SELECT $this { $this ex:p?/ex:q? ex:a }",
+            "ex:b ex:p ex:c .",
+            "ex:a ex:other 1 .",
+            vec![],
+            vec!["ex:a"],
+        ),
+        (
+            "SELECT $this { ex:d ex:p?/ex:q*/ex:r? ex:d }",
+            "ex:b ex:p ex:c .",
+            "ex:c ex:other ex:d .",
+            vec![],
+            vec!["ex:a"],
+        ),
         // OPTIONAL finds a ?y that the pattern after it does not accept.
         (
             "SELECT $this ?value { $this ex:p ?value OPTIONAL { ?z ex:q ?y } $this ex:r ?y }",

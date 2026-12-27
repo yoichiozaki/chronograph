@@ -52,7 +52,7 @@ pub(crate) struct Prebound {
     source: (String, Option<Path>),
     query: Query,
     given: Vec<Var>,
-    /// The pre-bound variables at an end of a path that may have length zero.
+    /// The pre-bound variables whose value must be in the graph for some path of length zero.
     loose: Vec<Var>,
 }
 
@@ -191,6 +191,29 @@ fn may_be_empty(path: &ast::Path) -> bool {
         ast::Path::ZeroOrMore(_) | ast::Path::ZeroOrOne(_) => true,
         ast::Path::Sequence(items) => items.iter().all(may_be_empty),
         ast::Path::Alternative(items) => items.iter().any(may_be_empty),
+    }
+}
+
+/// Whether it matters for the empty matches of a path if the node at its ends is in the graph.
+/// Between two variables it does, since a variable stands for the nodes of the graph alone; a term
+/// matches itself wherever it is (section 18.4 of SPARQL). The steps of a sequence meet in
+/// variables that nobody has written. `start` and `end` tell whether there is a term at the ends.
+fn asks_for_node(path: &ast::Path, start: bool, end: bool) -> bool {
+    match path {
+        ast::Path::Iri(_) | ast::Path::Negated(_) => false,
+        ast::Path::Inverse(p) => asks_for_node(p, end, start),
+        ast::Path::ZeroOrMore(_) | ast::Path::ZeroOrOne(_) => !start && !end,
+        // From a term the inner path is followed to a variable.
+        ast::Path::OneOrMore(p) => {
+            may_be_empty(p) && (!start && !end || asks_for_node(p, true, false))
+        }
+        ast::Path::Sequence(items) => {
+            let mut steps = items.iter().enumerate();
+            may_be_empty(path)
+                && steps
+                    .any(|(i, p)| asks_for_node(p, start && i == 0, end && i + 1 == items.len()))
+        }
+        ast::Path::Alternative(items) => items.iter().any(|p| asks_for_node(p, start, end)),
     }
 }
 
@@ -418,8 +441,9 @@ impl Prebound {
         let mut loose: BTreeSet<Var> = BTreeSet::new();
         walk_query(&mut query, &mut |part| {
             if let Part::Group(Group::Elems(elems)) = part {
-                for t in triples(elems) {
-                    loose.extend(open_ends(t).cloned());
+                for t in triples(elems).filter(|t| asks_for_ends(t)) {
+                    let ends = [&t.subject, &t.object].into_iter();
+                    loose.extend(ends.filter_map(TermPat::var).cloned());
                 }
             }
         });
@@ -441,16 +465,10 @@ fn triples(elems: &[Elem]) -> impl Iterator<Item = &TriplePattern> {
     })
 }
 
-/// The variables that stand for nodes of the graph alone although no triple binds them: the ends of
-/// a path that may have length zero, unless a term is at the other end.
-fn open_ends(t: &TriplePattern) -> impl Iterator<Item = &Var> {
-    let empty = matches!(&t.predicate, Pred::Path(p) if may_be_empty(p));
+/// [`asks_for_node`] for a triple pattern. A pre-bound variable is a variable here.
+fn asks_for_ends(t: &TriplePattern) -> bool {
     let term = |end: &TermPat| matches!(end, TermPat::Term(_));
-    let open = empty && !term(&t.subject) && !term(&t.object);
-    let ends = [&t.subject, &t.object];
-    ends.into_iter()
-        .filter(move |_| open)
-        .filter_map(TermPat::var)
+    matches!(&t.predicate, Pred::Path(p) if asks_for_node(p, term(&t.subject), term(&t.object)))
 }
 
 // ----- evaluation -----
@@ -861,20 +879,22 @@ impl Analysis<'_> {
         }
     }
 
-    /// Whether a pre-bound term is in the graph at all can matter for a path of length zero.
+    /// Whether the term at the ends of a path of length zero is in the graph at all. Both ends have the
+    /// same one, so it is enough to ask for one of them, and a variable that a path from a pre-bound
+    /// one leads to has only nodes of the graph.
     fn lone_terms(&mut self, t: &TriplePattern, s: &End, o: &End) {
-        if open_ends(t).next().is_none() {
+        if !asks_for_ends(t) {
             return;
         }
-        for (end, pattern) in [(s, &t.subject), (o, &t.object)] {
-            match end {
-                End::At(q, true) => self.reads.around(*q),
-                End::Term(id) if pattern.var().is_some() => {
-                    self.reads.anywhere(Some(id), None, None);
-                    self.reads.anywhere(None, None, Some(id));
-                }
-                _ => {}
+        match (s, o) {
+            (End::At(q, true), _) | (_, End::At(q, true)) => self.reads.around(*q),
+            (End::At(..), _) | (_, End::At(..)) => {}
+            (End::Term(id), _) | (_, End::Term(id)) => {
+                self.reads.anywhere(Some(id), None, None);
+                self.reads.anywhere(None, None, Some(id));
             }
+            // It can be any node (see `unconnected`).
+            _ => {}
         }
     }
 
@@ -958,6 +978,7 @@ mod tests {
     use crate::algorithms::rng::Rng;
     use crate::rdf::{self, Format, ParseOptions};
     use crate::shacl::{Shapes, Validator};
+    use crate::sparql::{self, QueryOptions};
     use crate::{Graph, UpdateMode, UpdatePolicy};
 
     const EX: &str = "http://ex/";
@@ -1353,6 +1374,138 @@ mod tests {
             inserted += usize::from(!q.loose.is_empty());
         }
         (solutions, inserted)
+    }
+
+    /// A random path. Most of its steps may be empty.
+    fn random_path(rng: &mut Rng, depth: u64) -> String {
+        let choice = if depth == 0 { 0 } else { rng.below(12) };
+        let mut part = || random_path(rng, depth.saturating_sub(1));
+        match choice {
+            0 | 1 => {
+                let p = [":p", ":q", ":r", "^:p"][rng.below(4) as usize];
+                let times = ["", "?", "?", "*"][rng.below(4) as usize];
+                format!("{p}{times}")
+            }
+            2..=4 => format!("({}/{})", part(), part()),
+            5 => format!("({}/{}/{})", part(), part(), part()),
+            6 | 7 => format!("({}|{})", part(), part()),
+            8 => format!("^({})", part()),
+            9 => format!("({})?", part()),
+            10 => format!("({})*", part()),
+            _ => format!("({})+", part()),
+        }
+    }
+
+    /// A query with such a path between two ends. Every group in it begins with `%`.
+    fn along_a_path(rng: &mut Rng) -> String {
+        let depth = 1 + rng.below(2);
+        let path = random_path(rng, depth);
+        let ends = ["$this", "$this", "$k", ":n1", ":n2", "?value"];
+        let mut end = || ends[rng.below(6) as usize];
+        let t = format!("{} {path} {} .", end(), end());
+        let group = match rng.below(7) {
+            0..=3 => t,
+            4 => format!("$this :p ?x OPTIONAL {{ % {t} }}"),
+            5 => format!("{t} ?value (:p|^:q)? ?x ."),
+            _ => format!("FILTER EXISTS {{ % {t} }}"),
+        };
+        format!("SELECT $this ?value {{ % {group} }}")
+    }
+
+    #[test]
+    fn paths_with_steps_that_may_be_empty_ask_whether_their_ends_are_in_the_graph() {
+        let node = |i: u64| -> Arc<str> { format!("{EX}n{i}").into() };
+        let prefix = format!("PREFIX : <{EX}> ");
+        let (mut lonely, mut moved, mut validated, mut all) = (0, 0, 0, 0);
+        for seed in 0..600 {
+            let mut rng = Rng::new(seed);
+            let text = along_a_path(&mut rng);
+            let given: Vec<Var> = vec!["this".into(), "k".into()];
+            let plain = text.replace('%', "");
+            let q = Prebound::parse(&plain, &prefixes(), Kind::Select, given.clone(), None);
+            let q = q.unwrap_or_else(|e| panic!("{plain}: {e}"));
+            let constant = rng.below(4);
+            let shapes = format!(
+                "@prefix : <{EX}> . @prefix sh: <http://www.w3.org/ns/shacl#> .
+                 :S a sh:NodeShape ; sh:targetNode :n0, :n1, :n2, :n3 ; :k :n{constant} .
+                 :Of a sh:ConstraintComponent ; sh:parameter [ sh:path :k ] ;
+                   sh:nodeValidator [ a sh:SPARQLSelectValidator ; sh:select \"{prefix}{plain}\" ] ."
+            );
+            let shapes = Shapes::parse(&shapes, Format::Turtle, None).unwrap();
+            // Nodes come with their first triple, and some of them stay when the last one goes.
+            let mut edges: BTreeSet<[Arc<str>; 3]> = BTreeSet::new();
+            let mut g = Graph::new_multi(true);
+            let mut now = g.commit("");
+            let build = |s: &Snapshot, policy| Validator::build_with(s, &shapes, policy, None);
+            let mut ours = [UpdatePolicy::Dynamic, UpdatePolicy::Conservative]
+                .map(|policy| build(&now, policy).unwrap());
+            for step in 0..8 {
+                let mut runner = Runner::new(&now, &Graphs::default());
+                for i in 0..16 {
+                    let values = [node(i / 4), node(i % 4)];
+                    let table =
+                        format!("VALUES ($this $k) {{ (<{}> <{}>) }}", values[0], values[1]);
+                    let letter = format!("{prefix}{}", text.replace('%', &table));
+                    let letter = sparql::query(&now, &letter, &QueryOptions::default()).unwrap();
+                    let row = |r: &Vec<Option<Term>>| -> Vec<Option<Arc<str>>> {
+                        let id = |t: &Option<Term>| t.as_ref().map(|t| t.to_node_id().into());
+                        r.iter().map(id).collect()
+                    };
+                    let mut letter: Vec<_> =
+                        letter.solutions().unwrap().rows().iter().map(row).collect();
+                    let values: Vec<_> = given.iter().cloned().zip(values).collect();
+                    let Answer::Solutions(_, mut ours) = runner.run(&q, &values).unwrap() else {
+                        unreachable!("it is a SELECT query");
+                    };
+                    letter.sort();
+                    ours.sort();
+                    assert_eq!(
+                        ours, letter,
+                        "seed {seed}, step {step}, {values:?}: {plain}"
+                    );
+                    let absent = |id: &Arc<str>| !edges.iter().any(|e| e[..2].contains(id));
+                    let lone = |(v, id): &(Var, _)| q.loose.contains(v) && absent(id);
+                    lonely += usize::from(values.iter().any(lone));
+                }
+                let key = [":p", ":q", ":r", ":other"][rng.below(4) as usize].replace(':', EX);
+                let (s, o) = (node(rng.below(4)), node(rng.below(4)));
+                let edge = [s.clone(), o.clone(), Arc::from(key.as_str())];
+                if edges.remove(&edge) {
+                    g.remove_parallel_edge(&s, &o, &key).unwrap();
+                    if rng.below(2) == 0 && !edges.iter().any(|e| e[..2].contains(&s)) {
+                        g.remove_node(&s).unwrap();
+                    }
+                } else {
+                    edges.insert(edge);
+                    for id in [&s, &o] {
+                        if !g.has_node(id) {
+                            g.add_node(id).unwrap();
+                        }
+                    }
+                    let none = Vec::<(&str, crate::Value)>::new();
+                    g.add_parallel_edge(&s, &o, Some(&key), 1, none).unwrap();
+                }
+                now = g.commit("");
+                let fresh = build(&now, UpdatePolicy::Dynamic).unwrap();
+                for v in &mut ours {
+                    *v = v.at(&now).unwrap();
+                    assert_eq!(
+                        v.results(),
+                        fresh.results(),
+                        "seed {seed}, step {step}, {s} {key} {o}, {:?}: {plain}",
+                        v.stats()
+                    );
+                    if v.mode() == UpdateMode::Incremental {
+                        moved += 1;
+                        validated += v.stats().validated_focus_nodes;
+                        all += fresh.stats().validated_focus_nodes;
+                    }
+                }
+            }
+        }
+        println!("{lonely} evaluations with a table, {moved} updates, {validated} of {all} nodes");
+        assert!(lonely > 1000 && moved > 5000, "{lonely}, {moved}");
+        assert!(validated * 2 < all, "{validated} of {all}");
     }
 
     #[test]

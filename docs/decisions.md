@@ -2392,6 +2392,12 @@ order.
       one plan for a version. The exception is a path of length zero from a term that is not in the
       graph; there the table is inserted. Random queries are evaluated in both ways. Rejected: joining the
       solutions for all nodes at once (the subqueries and aggregates of real shapes are per node).
+    - **A path asks for a node where two variables meet, also hidden ones (#551).** A term matches itself
+      along an empty path, and a variable only the nodes of the graph. A sequence is a join over variables
+      that nobody has written, so `$this :p?/:q? :a` asks whether `:a` is in the graph although a constant
+      is at its end, and `:a :p?/:q?/:r? :a` does so without any variable. Where a path asks, the table is
+      inserted for a value that the graph does not have, and every triple with this term is one that the
+      query reads, whatever its predicate. Looking at the two written ends had missed both.
     - **What a query may depend on is found by an analysis, not recorded.** Every triple pattern that is
       connected to a variable with a value becomes a path of the access automaton of decision 69, so the
       backward search finds the focus nodes for a changed triple. A pattern without a connection concerns

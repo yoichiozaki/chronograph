@@ -452,8 +452,13 @@ connected to `$this`, `$value` or another variable with a value, directly or thr
 other patterns that have to match with it, continues the automaton like the path of a shape:
 `$this ex:line/ex:price ?price` concerns the orders that lead to a changed price. That works through
 `OPTIONAL`, `UNION`, subqueries and `EXISTS`, and for a variable in the place of a predicate, which
-reads every triple of the node. A pattern without such a connection, such as `?limit ex:maximum ?max`
-beside `$this ex:total ?total`, can matter to every focus node, so a change of a triple that matches it
+reads every triple of the node. So does a path that may have length zero, such as `$this ex:partOf* ?x`:
+it leads from a node of the graph to itself, and any triple can make `$this` one. Next to a constant, only
+a sequence of such steps does, as in `$this ex:partOf*/ex:sameAs? ex:plant`: a constant matches itself
+wherever it is, but the steps meet in variables.
+
+A pattern without a connection to a variable with a value, such as `?limit ex:maximum ?max` beside
+`$this ex:total ?total`, can matter to every focus node, so a change of a triple that matches it
 (by its predicate and its constants) concerns all focus nodes of the shapes that lead to the query. A
 variable inside a triple term is no connection either: `?r rdf:reifies <<( $this ex:p ?o )>>` concerns
 all of them when a reifier changes. Connect patterns where you can. Nothing is assumed about the results

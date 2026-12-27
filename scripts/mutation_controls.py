@@ -1655,10 +1655,18 @@ MUTATIONS = [
     Mutation(
         "a query's path of length zero does not read whether the node is in the graph",
         SPARQL_PREBOUND,
-        "                End::At(q, true) => self.reads.around(*q),\n",
-        "",
+        "(_, End::At(q, true)) => self.reads.around(*q),\n",
+        "(_, End::At(q, true)) => {\n                let _ = q;\n            }\n",
         "updates_validate_what_a_query_connects_to_a_change",
         target="shacl",
+    ),
+    Mutation(
+        "a sequence of steps that may be empty matches a constant that the graph does not have",
+        SPARQL_PREBOUND,
+        "asks_for_node(p, start && i == 0, end && i + 1 == items.len())",
+        "asks_for_node(p, start, end)",
+        "sparql::prebound::tests::paths_with_steps_that_may_be_empty_ask_whether_their_ends_are_in_the_graph",
+        target="lib",
     ),
     Mutation(
         "OPTIONAL in a query relies on variables that only later patterns bind",
