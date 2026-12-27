@@ -64,12 +64,26 @@ Every number is a `Fraction`. The lists are new on every access, so changing one
 result; keep one in a variable when a loop reads it. The `Fraction`s of a list are made on the first
 access, which takes some time for a program with many variables.
 
-The dual value of a constraint is the rate at which the optimal
-objective changes with its right-hand side. A `<=` row has a dual of the objective's sign when
-maximizing (nonnegative) and of the opposite sign when minimizing (nonpositive), and a `>=` row
-the reverse. A reduced cost is the variable's cost minus the duals' combination of its column:
-the rate at which the optimum changes with the variable's active bound, 0 for a variable
-strictly between its bounds.
+The dual value of a constraint is a price for its right-hand side. A `<=` row has a dual of the
+objective's sign when maximizing (nonnegative) and of the opposite sign when minimizing
+(nonpositive), and a `>=` row the reverse. A reduced cost is the variable's cost minus the duals'
+combination of its column: the price of the variable's active bound, 0 for a variable strictly
+between its bounds.
+
+After a small change of a right-hand side or an active bound, the optimum moves by the price times the
+change, as long as the same basis stays optimal. In general the price is a bound: no change makes a
+maximum grow by more than that, or a minimum fall by more. Where several restrictions meet in one
+optimal point, one of them can have the whole price although changing it alone gains nothing, and the
+rates up and down differ. So [change the program and solve it again](#scenarios) to know what a change
+is worth:
+
+```python
+two_limits = alg.LinearProgram([1], [([1], "<=", 1)], bounds=(0, 1), maximize=True)
+at_the_corner = two_limits.solve()
+assert (at_the_corner.duals, at_the_corner.reduced_costs) == ([0], [1])
+two_limits.set_bounds(0, 0, 2)           # the bound has the price 1, but the constraint holds as well
+assert two_limits.solve(basis=at_the_corner.basis).objective == at_the_corner.objective == 1
+```
 
 ### Certificates
 

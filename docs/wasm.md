@@ -125,7 +125,20 @@ only inside lists and maps, nesting at most 32 levels; integers are signed 64-bi
 
 **Results.** Node maps (centralities, distances, layouts) are arrays of `[id, value]` pairs in
 the library's ID order, which `new Map(result)` turns into a JavaScript `Map`; edge maps are
-arrays of `[u, v, value]`; tuples are arrays; node IDs are strings.
+arrays of `[u, v, value]`; tuples are arrays; node IDs are strings. Where Python returns a tuple of
+different things, or an object, the parts have names:
+
+| Algorithm | Result |
+|---|---|
+| `maximum_flow` | `{value, flows}` |
+| `minimum_cut`, `stoer_wagner` | `{value, partition}`, the partition as two arrays of nodes |
+| `multicommodity_flow` | see below |
+| `bidirectional_dijkstra` | `{length, path}`, or `null` if there is no path |
+| `pagerank` | `{scores, iterations, converged}` |
+| `hits` | `{hubs, authorities}` |
+| `label_propagation` | `{labels, communities, iterations, converged}` |
+| `voronoi_cells` | `{cells, unreachable}` |
+| `densest_subgraph` | `{density, nodes}` |
 
 **Exact rationals.** The [exact linear programs](linear-programming.md) (`linear_program`) and
 `multicommodity_flow` return rationals as strings `"p/q"` in lowest terms, always with the
