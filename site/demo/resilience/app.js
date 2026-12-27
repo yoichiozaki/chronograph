@@ -4,6 +4,7 @@
 import { watchFrames } from "../frames.js";
 import * as claims from "./claims.js";
 import { Player } from "./player.js";
+import { readReport } from "./report.js";
 import * as T from "./timeline.js";
 
 (() => {
@@ -27,7 +28,7 @@ import * as T from "./timeline.js";
   const fmt = (n, d = 0) =>
     n == null || Number.isNaN(n)
       ? "–"
-      : Number(n).toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d });
+      : (typeof n === "bigint" ? n : Number(n)).toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d });
   /** With a decimal only if it has one: a median can lie halfway between two counts. */
   const fmt1 = (n) => fmt(n, n % 1 ? 1 : 0);
   const pct = (x, d = 1) => (x == null ? "–" : `${(x * 100).toFixed(d)}%`);
@@ -74,9 +75,9 @@ import * as T from "./timeline.js";
     fetch("data.json", { cache: "no-cache" })
       .then((r) => {
         if (!r.ok) throw new Error(`data.json: HTTP ${r.status}`);
-        return r.json();
+        return r.text();
       })
-      .then(init)
+      .then((text) => init(readReport(text)))
       .catch((err) => {
         panel.innerHTML = `<div class="box"><h2>Could not load the report</h2><p>${esc(err.message)}</p>
           <p class="muted small">Generate it with <code>python scripts/resilience_data.py</code>.</p></div>`;
@@ -1346,7 +1347,7 @@ import * as T from "./timeline.js";
     const chosen = new Set(P.portfolio);
     const colors = ["var(--add)", "color-mix(in srgb, var(--add) 70%, var(--accent))", "color-mix(in srgb, var(--add) 45%, var(--accent))", "color-mix(in srgb, var(--add) 25%, var(--accent))", "var(--accent)", "var(--proposed)"];
     const budget = P.portfolio
-      .map((id, i) => `<i style="width:${(byId.get(id).cost / P.budget) * 100}%;background:${colors[i % colors.length]}" title="${esc(byId.get(id).name)}: ¥${byId.get(id).cost}B"></i>`)
+      .map((id, i) => `<i style="width:${(byId.get(id).cost / Number(P.budget)) * 100}%;background:${colors[i % colors.length]}" title="${esc(byId.get(id).name)}: ¥${byId.get(id).cost}B"></i>`)
       .join("");
     const before = P.risk_before, after = P.risk_after;
     const steps = P.steps

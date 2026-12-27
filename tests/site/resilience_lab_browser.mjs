@@ -509,6 +509,10 @@ await browserChecks(page, async (t) => {
       const cost = `it costs ${fmt(y.lost[0])} pallet-days on today's network and ${fmt(y.lost[1])} with the plan`;
       if (shown.join() !== expected.join() || !(await text("#panel p")).includes(cost)) wrong.push(`${y.id}: ${shown.join(" ")}`);
     }
+    // Whoever types the parameters again gets the same report: all digits are there.
+    const { seed, budget } = Object.fromEntries([...raw.matchAll(/"(seed|budget)":(-?\d+)/g)].slice(0, 2).map(([, name, digits]) => [name, digits]));
+    const told = [await text("#provenance"), (await press("#tab-engine"), await text("#panel")), (await press("#tab-plan"), await text("#panel h2"))];
+    if (!told[0].includes(`(seed ${seed}, `) || !told[1].includes(`report: seed ${seed}, `) || told[2] !== `Where should ¥${BigInt(budget).toLocaleString("en-US")} billion go?`) wrong.push(`seed ${seed}, budget ${budget}: ${told.map((x) => x.slice(0, 60))}`);
     check(`${file}: numbers in every view, and the losses of the report`, odd.length + wrong.length === 0, JSON.stringify([odd.slice(0, 5), wrong]));
   }
 });

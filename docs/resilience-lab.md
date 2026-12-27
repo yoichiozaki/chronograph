@@ -480,29 +480,30 @@ PYTHONPATH=examples .venv/bin/python -m resilience_lab --events 300 --plan-floor
 python scripts/resilience_data.py   # the site's copy, with provenance: build/site/demo/resilience/data.json
 ```
 
-Options: `--seed`, `--density` (delivery points: a positive finite scale, with 5 to 90 of them in
-every prefecture), `--events`, `--quarter-events`,
-`--plan-events` (events of each stratified sample in proportion to the strata), `--plan-floor`
-(events per stratum at least; 0 lets strata stay empty, and the report and the page state the share of
-the generator that the others cover), `--budget` (billion yen; 0 builds nothing), `--check-every`
-(recompute every k-th evaluation; 1 checks all of them), `--exact-limit` (plans the branch-and-bound
-search may evaluate per budget; 0 skips it, and a search that hits the limit reports an upper bound of
-the greedy gap instead of a proof), `--replay-years` (simulated years from which the shown ones are
-picked) and `--replay-per-kind` (events of each hazard replayed with their goods, besides the 40 worst of
-all; events without a loss are not among them). A value out of range is a usage error that names the
-option, and nothing is run or written; `Params` refuses the same values with a `ValueError`. The report
-is a JSON document with the sections `meta`, `geo`, `network`, `quarters`, `risk`, `events` (one compact
-row per event, plus index statistics and the recovery of the worst events), `annual`, `plan`, `families`
-(the product families of the reference events), `replay` (the states of the replayed years and events
-with their goods, and the course of every event) and `engine`; it is deterministic for given parameters
-except for the timings. The full run takes just under two minutes, almost half of it for the product
-families and a quarter for the replays.
+Options: `--seed` (an integer of any size), `--density` (delivery points: a positive finite scale, with 5
+to 90 of them in every prefecture), `--events`, `--quarter-events`, `--plan-events` (events of each
+stratified sample in proportion to the strata), `--plan-floor` (events per stratum at least; 0 lets
+strata stay empty, and the report and the page state the share of the generator that the others cover),
+`--budget` (billion yen; 0 builds nothing), `--check-every` (recompute every k-th evaluation; 1 checks
+all of them), `--exact-limit` (plans the branch-and-bound search may evaluate per budget; 0 skips it, and
+a search that hits the limit reports an upper bound of the greedy gap instead of a proof),
+`--replay-years` (simulated years from which the shown ones are picked) and `--replay-per-kind` (events
+of each hazard replayed with their goods, besides the 40 worst of all; events without a loss are not
+among them). A value out of range is a usage error that names the option, and nothing is run or written;
+`Params` refuses the same values with a `ValueError`. The report is a JSON document with the sections
+`meta`, `geo`, `network`, `quarters`, `risk`, `events` (one compact row per event, plus index statistics
+and the recovery of the worst events), `annual`, `plan`, `families` (the product families of the
+reference events), `replay` (the states of the replayed years and events with their goods, and the course
+of every event) and `engine`; it is deterministic for given parameters except for the timings. The full
+run takes just under two minutes, almost half of it for the product families and a quarter for the
+replays.
 
 The page is plain JavaScript without dependencies ([`site/demo/resilience`](../site/demo/resilience/)):
-`timeline.js` turns the report into timelines, states and captions, `claims.js` says in words what the
-report proves, whatever its parameters, `player.js` moves the time, the goods and the hazards, `app.js`
-draws the map and the panels, and `../frames.js` keeps wide tables in frames. To look at a report of your
-own, put it next to the page as `data.json` and serve the site. The tests:
+`report.js` reads the report with every digit of its integers, `timeline.js` turns it into timelines,
+states and captions, `claims.js` says in words what the report proves, whatever its parameters,
+`player.js` moves the time, the goods and the hazards, `app.js` draws the map and the panels, and
+`../frames.js` keeps wide tables in frames. To look at a report of your own, put it next to the page as
+`data.json` and serve the site. The tests:
 
 ```bash
 node tests/site/resilience_lab.mjs                                             # the playback logic

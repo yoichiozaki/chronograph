@@ -2512,6 +2512,11 @@ order.
       successful merges of the whole run the ones that the greedy planner had tried, and gave that planner's
       conflicts beside them. All its numbers are the planner's now (89 tried, 6 kept, 2 conflicts, the rest
       evaluated and passed over, or over the budget); the run's counters say that they are of the run.
+    - **A parameter is shown as it was given (#605).** Beside "run it yourself", a seed beyond 2^53 stood
+      rounded, and the rounded one makes another network. The page reads such integers as BigInt, as the
+      WebAssembly wrapper does. Rejected: a second field with the seed as text (the next large parameter
+      would need one, too, and reports that exist would stay wrong); the source text that `JSON.parse` hands
+      to its callback in newer browsers (older ones would go on rounding without a word).
 110. **Indexes go by IDs and sizes, and limits are exact (second 0.5 review of the core engine, #532,
     #534, #538–#540).** The corrections of the first review had stopped short: two of the indexes worked
     in the order of the IDs, sums were exact if no cost had a fraction, and the sizes of products left

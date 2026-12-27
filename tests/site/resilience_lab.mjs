@@ -1,5 +1,5 @@
-// Tests of the Resilience Lab's playback logic (site/demo/resilience/timeline.js) and of what its page says
-// about a report (claims.js), without a browser:
+// Tests of the Resilience Lab's playback logic (site/demo/resilience/timeline.js), of how its page reads a
+// report (report.js) and of what it says about one (claims.js), without a browser:
 //
 //   node tests/site/resilience_lab.mjs [data.json]
 //
@@ -12,6 +12,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import * as claims from "../../site/demo/resilience/claims.js";
+import { readReport } from "../../site/demo/resilience/report.js";
 import * as T from "../../site/demo/resilience/timeline.js";
 
 const STATE = ["day", "unserved", "cut_off", "flow", "short", "failed", "degraded", "outages", "isolated", "local_failed", "local_degraded"];
@@ -313,6 +314,21 @@ test("more goods make more and bigger dots, and a slowed lane carries them slowe
   assert.deepEqual(T.dotPositions(0, few, 1, 1), []);
 });
 
+test("a report keeps every digit of its integers, and nothing else changes", () => {
+  // The seed of the review, the last numbers on both sides of 2^53, and digits that are no integers.
+  const text = '{"params":{"seed":9007199254740993,"budget":[-9007199254740993,9007199254740991,18446744073709551616]},"x":[0.30000000000000004,1e+300,-0.0,5.0,12345678901234567.0],"label":"M6 \\"9007199254740993\\" \\\\"}';
+  const read = readReport(text);
+  assert.deepEqual(read, {
+    params: { seed: 9007199254740993n, budget: [-9007199254740993n, 9007199254740991, 18446744073709551616n] },
+    x: [0.1 + 0.2, 1e300, -0, 5, 12345678901234567],
+    label: 'M6 "9007199254740993" \\',
+  });
+  assert.equal(`${read.params.seed}`, "9007199254740993");
+  assert.deepEqual(readReport(JSON.stringify(report)), JSON.parse(JSON.stringify(report)));
+  // Beside such a budget, amounts are written as beside a small one.
+  assert.match(claims.verdict({ budget: read.params.seed, greedy: { portfolio: [], spent: 0, eal: 1 }, best: { portfolio: [], spent: 0, eal: 1 }, gap: 0, nodes: 1, proved: true }, () => ""), /^At ¥9,007,199,254,740,993B the greedy/);
+});
+
 /** A page's sentence without its markup. */
 const words = (html) => html.replace(/<[^>]*>/g, "").replace(/\s+/g, " ");
 
@@ -434,7 +450,7 @@ test("the goods are those of events that are among the worst of all or of their 
 });
 
 if (process.argv[2]) {
-  const real = JSON.parse(readFileSync(process.argv[2], "utf8"));
+  const real = readReport(readFileSync(process.argv[2], "utf8"));
   const column = Object.fromEntries(real.events.columns.map((name, i) => [name, i]));
   const rows = real.events.rows;
   /** The report that scripts/resilience_data.py makes for the site has events for every scenario. */

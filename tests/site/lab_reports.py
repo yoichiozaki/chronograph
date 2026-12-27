@@ -27,6 +27,8 @@ REPORTS = {
     "depot": replace(SMALL, seed=0),
     # The only event of the main sample costs nothing, and in the worst year damage overlaps.
     "quiet": replace(SMALL, seed=1),
+    # Integers that a float would round.
+    "digits": replace(SMALL, seed=2**53 + 1, budget=2**53 + 1, replay_years=1),
 }
 
 
