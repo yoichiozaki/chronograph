@@ -2748,6 +2748,11 @@ order.
        removed a correct correspondence for it and kept the false one (#627). The engine says now what a
        literal is worth, with one question for all rows, and none if every confidence is an integer or a
        double. Rejected: the texts and ranges of sixteen datatypes in the page (a second place for one fact).
+       The example queries were left behind: those in Cypher read edges alone and named no curator for an
+       axiom with two annotations, and the one in SPARQL counted annotations for axioms (#661, #664). They
+       are held against the lines of the text now. The Cypher example that names curators joins an edge with
+       the reifiers of its triple, which takes 3 ms; the one that is the standing query still reads edges
+       only and says so. Rejected: the join in the standing query, which every version would pay for.
      - **A term is there as long as a triple has it.** The engine keeps a node until somebody removes it,
        RDF knows no terms but those of its triples, and the writers refuse a graph with others. A rejected
        correspondence could leave its ends behind. Two branches that each took other triples of a term, such

@@ -850,7 +850,7 @@ check("SPARQL: JSON bindings become node IDs, and three engines agree on the unc
   assert.throws(() => studio.query("sparql", v, "SELECT ?x WHERE { ?x"), (e) => e.name === "QuerySyntaxError");
 });
 
-check("the example about curators counts axioms, wherever the annotations are, and once for each", () => {
+check("the examples about curators name them for axioms, wherever the annotations are, and once for each", () => {
   const own = new Studio(cg, bundle).run();
   const [clinic, registry] = [m.ontologies.clinic.namespace, m.ontologies.registry.namespace];
   /** Who is named for which axiom between the two ontologies, by the lines of the text: a set of `axiom by name`. */
@@ -876,27 +876,38 @@ check("the example about curators counts axioms, wherever the annotations are, a
     const counts = new Map();
     for (const pair of pairs) counts.set(pair.split(" by ")[1], (counts.get(pair.split(" by ")[1]) ?? 0) + 1);
     assert.deepEqual(sorted(example("sparql", "Correspondences by curator").map(([who, n]) => `${exactText(who, true)} ${parseLiteral(n).value}`)), sorted([...counts].map((x) => x.join(" "))));
-    return pairs.length;
+    // An edge gives the text of a name, a triple its term. Whoever gives two confidences has two rows.
+    const term = (who) => (who.startsWith('"') ? who : who.startsWith("urn:") ? `<${who}>` : `"${who}"`);
+    const curated = new Set(example("cypher", "Correspondences a curator wrote").map(([source, target, who, , axiom]) => `<${source}> <${axiom}> <${target}> by ${term(who)}`));
+    assert.deepEqual(sorted(curated), sorted(pairs.filter((pair) => !pair.endsWith(' by "aligner"'))));
+    return [pairs.length, curated.size];
   };
   const axiom = `<${TB}> owl:equivalentClass <${REGISTRY_TB}>`;
   const found = studio.candidates.length;
-  assert.equal(compare(), found);
-  for (const [body, all] of [
-    [`${axiom} {| attr:provenance "aligner" |}`, 0], // the same one again
-    [`${axiom} {| attr:provenance "Dora" ; attr:confidence 0.5 |}`, 1],
-    [`${axiom} ~ <urn:claim> {| attr:provenance <urn:person:erin>, "Fred"@en, "Dora" |}`, 3],
+  assert.deepEqual(compare(), [found, 0]);
+  for (const [body, all, curated] of [
+    [`${axiom} {| attr:provenance "aligner" |}`, 0, 0], // the same one again
+    [`${axiom} {| attr:provenance "Dora" ; attr:confidence 0.5 |}`, 1, 1],
+    [`${axiom} ~ <urn:claim> {| attr:provenance <urn:person:erin>, "Fred"@en, "Dora" |}`, 3, 3],
     // Axioms of other entities, or the other way round, are none of the alignment.
-    [`<urn:local:A> owl:equivalentClass <urn:local:B> {| attr:provenance "aligner" |}`, 3],
-    [`<${REGISTRY_TB}> owl:equivalentClass <${TB}> {| attr:provenance "aligner" |} . <${TB}> owl:equivalentClass <${clinic}Injury> {| attr:provenance "gil" |}`, 3],
+    [`<urn:local:A> owl:equivalentClass <urn:local:B> {| attr:provenance "aligner" |}`, 3, 3],
+    [`<${REGISTRY_TB}> owl:equivalentClass <${TB}> {| attr:provenance "aligner" |} . <${TB}> owl:equivalentClass <${clinic}Injury> {| attr:provenance "gil" |}`, 3, 3],
     // Nor is an axiom that does not hold.
-    [`[] rdf:reifies <<( <${clinic}Lung> owl:equivalentClass <${REGISTRY_TB}> )>> ; attr:provenance "gil"`, 3],
-    [`<${TB}> owl:equivalentProperty <${REGISTRY_TB}> {| attr:provenance "aligner" |} {| attr:provenance "Dora" |}`, 5],
+    [`[] rdf:reifies <<( <${clinic}Lung> owl:equivalentClass <${REGISTRY_TB}> )>> ; attr:provenance "gil"`, 3, 3],
+    [`<${TB}> owl:equivalentProperty <${REGISTRY_TB}> {| attr:provenance "aligner" |} {| attr:provenance "Dora" |}`, 5, 4],
   ]) {
     own.update("sparql", "main", `${PREFIXES}INSERT DATA { ${body} }`);
-    assert.equal(compare(), found + all, body);
+    assert.deepEqual(compare(), [found + all, curated], body);
   }
   own.accept(own.alignmentOf(own.head().version).find((r) => r.source === `${clinic}Injury`), "main", "carol", 0.7);
-  assert.equal(compare(), found + 5);
+  assert.deepEqual(compare(), [found + 5, 5]);
+  const said = example("cypher", "Correspondences a curator wrote");
+  assert.deepEqual(["carol", '"Dora"'].map((who) => said.filter((row) => row[2] === who).map((row) => row[3])), [[0.7], [`"0.5"^^<${XSD}decimal>`, null, null]]);
+  // The other example is the standing query, which reads the edges. It says so.
+  const [standing] = own.backends().find((b) => b.id === "cypher").examples;
+  assert.equal(standing.text, ALIGNMENT_QUERY);
+  assert.match(standing.title, /edge/);
+  assert.match(standing.text, /^\/\/ .*SPARQL/m);
 });
 
 check("a SPARQL variable can have any name, bound or not", () => {
@@ -937,7 +948,7 @@ check("a SPARQL update is one commit, and the validator re-checks only the cases
 });
 
 check("a watched query reports the rows each later commit adds and removes", () => {
-  const example = studio.backends()[0].examples[1];
+  const [example, curators] = studio.backends()[0].examples;
   studio.startWatch("main", example.text, example.params);
   const c = studio.candidates.find((x) => x.matcher === "synonym" && studio.inReference(x));
   const rec = studio.accept(c, "main", "dora", 0.8);
@@ -945,8 +956,12 @@ check("a watched query reports the rows each later commit adds and removes", () 
   assert.equal(entry.version, rec.version);
   assert.equal(entry.literals.size, 0);
   assert.equal(entry.mode, "incremental");
-  assert.deepEqual(entry.added.map((r) => r.slice(0, 3)), [[c.source, c.target, "dora"]]);
-  assert.deepEqual(entry.removed, []);
+  const row = (r) => [r[0], r[1], r[5]];
+  assert.deepEqual([entry.added.map(row), entry.removed.map(row)], [[[c.source, c.target, "dora"]], [[c.source, c.target, "aligner"]]]);
+  studio.startWatch("main", curators.text, curators.params);
+  studio.accept(c, "main", "erin", 0.8);
+  const [change] = studio.watch.feed;
+  assert.deepEqual([change.added, change.removed].map((rows) => rows.map((r) => r.slice(0, 3))), [[[c.source, c.target, "erin"]], [[c.source, c.target, "dora"]]]);
   studio.stopWatch();
 });
 

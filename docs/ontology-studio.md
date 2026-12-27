@@ -229,11 +229,15 @@ and a `run(cg, snapshot, text, params)` that returns `{columns, rows}`. Cypher u
 while its answer is on display; SPARQL is enabled when the engine has the `sparql_query` operation, reads
 its JSON results back into node IDs, and commits `sparql_update` requests on the selected branch (the
 update examples repair the malformed case IDs and the uncoded sexes, and the validator re-checks only the
-cases they touch). The SPARQL example about curators counts axioms from the clinic to the registry, as the
-alignment does, and each once for everybody who is named for it, in however many annotations. A new language
-is one more entry. The parameters of a query are a JSON object that is
+cases they touch). A new language is one more entry. The parameters of a query are a JSON object that is
 read as exactly as the literals in its text: integers keep every digit, also beyond JavaScript's 2^53,
 `1.0` is a float, and a repeated name is an error.
+
+The examples about the alignment are about axioms from the clinic to the registry. In Cypher, an annotation is
+in one of two places, the edge of its triple or triples of a reifier. The first example is the standing query
+that follows the versions; it reads the edges, and its title and text say so. *Correspondences a curator
+wrote* reads both places. SPARQL sees them alike, and its example counts an axiom once for everybody who is
+named for it, in however many annotations.
 
 The table of an answer shows resources by their labels and literals as RDF tells them apart: the text
 in quotes with its language and direction (`"Leber"@de`) or its datatype (`"2.50"^^xsd:decimal`), as in

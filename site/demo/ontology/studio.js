@@ -37,6 +37,7 @@ const SYNONYMS = new Set([`${SKOS}altLabel`, "http://www.geneontology.org/format
  * entity equivalent to a registry entity, as classes or as properties, with what its annotation says. */
 export const ALIGNMENT_QUERY = `MATCH (a)-[r]->(b)
 WHERE id(a) STARTS WITH $clinic AND id(b) STARTS WITH $registry
+// An edge holds one annotation of its triple. A second one, for example, is in triples: SPARQL sees both.
 UNWIND [['class', r[$eqc]], ['property', r[$eqp]]] AS axiom
 WITH id(a) AS source, id(b) AS target, axiom[0] AS kind, axiom[1] AS edge
 WHERE edge IS NOT NULL
@@ -244,16 +245,33 @@ function alignmentParams(m) {
 }
 
 const cypherExamples = (m) => [
-  { title: "The alignment with its provenance", text: ALIGNMENT_QUERY, params: alignmentParams(m) },
+  { title: "The alignment with the annotations that its edges hold", text: ALIGNMENT_QUERY, params: alignmentParams(m) },
   {
     title: "Correspondences a curator wrote",
     text: `MATCH (a)-[r]->(b)
+WHERE id(a) STARTS WITH $clinic AND id(b) STARTS WITH $registry
 UNWIND $axioms AS axiom
-WITH id(a) AS clinic, id(b) AS registry, r[axiom].attrs AS said
-WHERE said.provenance IS NOT NULL AND said.provenance <> 'aligner'
-RETURN clinic, registry, said.provenance AS curator, said.confidence AS confidence
-ORDER BY clinic, registry`,
-    params: { axioms: [EQUIVALENT_CLASS, EQUIVALENT_PROPERTY] },
+WITH id(a) AS clinic, id(b) AS registry, axiom, r[axiom] AS edge
+WHERE edge IS NOT NULL
+// The edge holds one annotation. Others are triples of reifiers, which lead to the triple as a term.
+OPTIONAL MATCH (reifier)-[about]->(triple)
+WHERE id(triple) = '<<( <' + clinic + '> <' + axiom + '> <' + registry + '> )>>'
+  AND about[$reifies] IS NOT NULL
+OPTIONAL MATCH (reifier)-[named]->(who) WHERE named[$provenance] IS NOT NULL
+OPTIONAL MATCH (reifier)-[rated]->(number) WHERE rated[$confidence] IS NOT NULL
+UNWIND [[edge.attrs.provenance, edge.attrs.confidence], [id(who), id(number)]] AS said
+WITH DISTINCT clinic, registry, said[0] AS curator, said[1] AS confidence, axiom
+WHERE NOT curator IN ['aligner', '"aligner"']
+RETURN clinic, registry, curator, confidence, axiom
+ORDER BY clinic, registry, axiom, curator`,
+    params: {
+      clinic: m.ontologies.clinic.namespace,
+      registry: m.ontologies.registry.namespace,
+      axioms: [EQUIVALENT_CLASS, EQUIVALENT_PROPERTY],
+      reifies: REIFIES,
+      provenance: `${ATTR}provenance`,
+      confidence: `${ATTR}confidence`,
+    },
   },
   {
     title: "Most frequent diagnosis codes",
