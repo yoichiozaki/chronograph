@@ -829,15 +829,16 @@ pub(crate) fn make_merge(
     commit: impl FnOnce(&mut Graph) -> Result<Snapshot>,
 ) -> Result<Snapshot> {
     let incoming = incoming(ours, also, theirs, nodes)?;
-    let (plain, explained) = (incoming.plain, incoming.explained);
+    let plain = incoming.plain;
+    let explained = incoming.explained && plain;
     let expected = incoming.expected_nodes(ours);
     let mut g = ours.branch();
     g.apply_diff_with(&incoming.changes(theirs), nodes)?;
-    let (explained, own_nodes) = expected.compare(&g.state, explained);
+    let own_nodes = explained.then(|| expected.others(&g.state));
     let merging = Merging {
         version: theirs.inner.meta.clone(),
-        explained: explained && plain,
-        own_nodes: if plain { own_nodes } else { Vec::new() },
+        explained,
+        own_nodes: own_nodes.unwrap_or_default(),
     };
     g.merging = Some(merging);
     let merged = commit(&mut g)?;

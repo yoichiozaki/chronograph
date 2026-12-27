@@ -218,19 +218,12 @@ impl History {
                 && !self.has_changed(&q.holds, &p.holds, x)
         });
         match self.made_with(v) {
-            Some(Nodes::Explicit) => (without_author.next().is_none(), BTreeSet::new()),
-            Some(Nodes::Implied) => {
-                let (nodes, others): (Vec<_>, Vec<_>) = without_author.partition(|x| is_node(x));
+            Some(rule) if without_author.next().is_none() => {
+                // With the ordinary rule, there are none.
                 let there = self.0[v].content.keys().filter(|x| is_node(x)).cloned();
-                let apart = self.again(v, Nodes::Implied).nodes;
-                let mut own = &there.collect() ^ &apart;
-                own.extend(nodes.into_iter().cloned());
-                match others[..] {
-                    [] => (true, own),
-                    _ => (false, BTreeSet::new()),
-                }
+                (true, &there.collect() ^ &self.again(v, rule).nodes)
             }
-            None => (false, BTreeSet::new()),
+            _ => (false, BTreeSet::new()),
         }
     }
 

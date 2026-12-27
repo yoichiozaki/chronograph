@@ -266,7 +266,7 @@ fn encoded(value: &Option<Value>) -> Vec<u8> {
 /// What a merge of one version into another applies.
 pub(crate) struct Incoming {
     nets: Nets,
-    /// Whether the merge will be [`VersionMeta::explained`] (see also [`Expected::compare`]).
+    /// Whether the merge will be [`VersionMeta::explained`].
     pub(crate) explained: bool,
     /// Whether it is certain that a merge of these two versions alone gives the same.
     pub(crate) plain: bool,
@@ -281,33 +281,22 @@ struct NodesApart {
     changed: HashMap<Handle, bool>,
     /// Those whose base takes too long to find.
     open: Vec<Handle>,
-    /// Those in which the two versions differ although no commit has changed them.
-    unexplained: Vec<Handle>,
 }
 
 /// The nodes that a merge concerns, and whether each one is there if it is decided by itself (`None`:
 /// that is not known).
 #[derive(Default)]
-pub(crate) struct Expected {
-    nodes: HashMap<Handle, Option<bool>>,
-    unexplained: Vec<Handle>,
-}
+pub(crate) struct Expected(HashMap<Handle, Option<bool>>);
 
 impl Expected {
-    /// Whether a merge with the content `merged` is explained, given that for its edges and attributes,
-    /// and the nodes that it has changed itself ([`crate::version::CommitDelta::own_nodes`]).
-    pub(crate) fn compare(self, merged: &GraphState, explained: bool) -> (bool, Vec<Handle>) {
-        let nodes = self.nodes.into_iter();
-        let own = nodes.filter(|(node, there)| *there != Some(merged.contains(*node)));
-        let mut own: Vec<Handle> = own.map(|(node, _)| node).collect();
-        if own.is_empty() || !explained {
-            // Without such nodes it is also the merge where nodes are entities of their own.
-            return (explained && self.unexplained.is_empty(), Vec::new());
-        }
-        own.extend(self.unexplained);
-        own.sort_unstable();
-        own.dedup();
-        (true, own)
+    /// The nodes that a merge with the content `merged` has changed itself, sorted
+    /// ([`crate::version::CommitDelta::own_nodes`]).
+    pub(crate) fn others(self, merged: &GraphState) -> Vec<Handle> {
+        let nodes = self.0.into_iter();
+        let others = nodes.filter(|(node, there)| *there != Some(merged.contains(*node)));
+        let mut others: Vec<Handle> = others.map(|(node, _)| node).collect();
+        others.sort_unstable();
+        others
     }
 }
 
@@ -328,17 +317,10 @@ impl Incoming {
             (node, Some(ours.state().contains(node)))
         });
         let mut nodes: HashMap<Handle, Option<bool>> = now.collect();
-        nodes.extend(
-            apart
-                .changed
-                .iter()
-                .map(|(node, after)| (*node, Some(*after))),
-        );
+        let changed = apart.changed.iter();
+        nodes.extend(changed.map(|(node, after)| (*node, Some(*after))));
         nodes.extend(apart.open.iter().map(|node| (*node, None)));
-        Expected {
-            nodes,
-            unexplained: apart.unexplained.clone(),
-        }
+        Expected(nodes)
     }
 
     /// The change set that gives the merged content, or the conflicts of the merge, if it is applied
@@ -776,11 +758,7 @@ impl<'a> ByElement<'a> {
         let (mut changes, mut apart) = (Vec::new(), NodesApart::default());
         for (node, now, after) in self.differing::<Nodes>() {
             poll();
-            let explained = std::mem::replace(&mut self.explained, true);
             let base = self.base_of_change::<Nodes>(&node, &now, &after);
-            if !std::mem::replace(&mut self.explained, explained) {
-                apart.unexplained.push(node);
-            }
             let side = if now { self.ours } else { self.theirs };
             let alone = side.state().is_alone(node);
             match base {
