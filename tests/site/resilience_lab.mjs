@@ -411,6 +411,19 @@ test("a sample stands for the strata that it has events of", () => {
   assert.match(words(claims.sampleText({ ...partial, by_kind: whole.by_kind })), /which are the rarest ones\.$/);
 });
 
+test("an error is given if the sample tells it, and a stratum with one event does not", () => {
+  // The strata with a single event in the samples of --plan-events 30, with --plan-floor 0 and 1.
+  const why = (n) => `${n} of the strata ${n === 1 ? "has" : "have"} a single event, which says nothing about how others would differ, so the standard errors are unknown; they take 2 events or more in every stratum (--plan-floor 2).`;
+  const partial = { events: 30, strata: 299, covered_strata: 28, single_strata: 26, coverage: 0.63444, size: 30, floor: 0, by_kind: { earthquake: 12, snow: 6, typhoon: 12 } };
+  const whole = { events: 301, strata: 299, covered_strata: 299, single_strata: 297, coverage: 1, size: 30, floor: 1, by_kind: { earthquake: 111, flood: 137, snow: 41, typhoon: 12 } };
+  assert.ok(words(claims.sampleText(partial)).endsWith(`the sample has no flood. ${why(26)}`));
+  assert.ok(words(claims.sampleText(whole)).endsWith(`weighted by how often they happen. ${why(297)}`));
+  assert.ok(words(claims.sampleText({ ...whole, single_strata: 1 })).endsWith(why(1)));
+  assert.doesNotMatch(claims.sampleText({ ...whole, events: 802, size: 400, floor: 2, single_strata: 0 }), /unknown/);
+  // A measured zero is one, an unknown error is none.
+  assert.deepEqual([[24915.3, 5158.9], [0, 0], [29541.1, null]].map((x) => claims.estimate(...x)), ["24,915 ± 5,159", "0 ± 0", "29,541"]);
+});
+
 test("a year stands where it is among the simulated ones, however many there are", () => {
   const same = { added_up: [11381, 6705], lost: [11381, 6705] };
   const places = [0.5, 0.9, 0.99].map((percentile) => claims.yearText({ percentile, ...same }, { years: 10_000 }));
@@ -549,6 +562,14 @@ if (process.argv[2]) {
     }
     assert.ok(exact.length > 0);
     assert.equal(claims.isComplete(sample), sample.coverage === 1);
+  });
+
+  test("an estimate has a standard error unless a stratum has a single event", () => {
+    const { plan, annual } = real;
+    const errors = [[plan.sample, plan.baseline.eal_se], ...plan.projects.map((p) => [plan.sample, p.gain_se]), ...[annual.before, annual.after].map((a) => [annual.sample, a.eal_se])];
+    for (const [sample, error] of errors) assert.equal(error === null, sample.single_strata > 0);
+    assert.equal(plan.sample.single_strata > 0, /standard errors are unknown/.test(claims.sampleText(plan.sample)));
+    assert.ok(!ofSite || plan.sample.single_strata === 0);
   });
 
   test("the page has something to show for every scenario", () => {

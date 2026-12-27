@@ -17,17 +17,26 @@ const HAZARDS = { earthquake: "earthquake", typhoon: "typhoon", snow: "snowfall"
 /** Whether every stratum has events in a sample, so that its weighted figures stand for all hazards. */
 export const isComplete = ({ strata, covered_strata: covered }) => covered === strata;
 
+/** An estimate with its standard error, or alone if the sample does not tell that. */
+export const estimate = (value, error) => (error == null ? number(value) : `${number(value)} ± ${number(error)}`);
+
+/** Why the estimates of a sample have no standard error, if they have none. */
+function spreadText({ single_strata: single }) {
+  if (!single) return "";
+  return ` ${number(single)} of the strata ${single === 1 ? "has" : "have"} a single event, which says nothing about how others would differ, so <b>the standard errors are unknown</b>; they take 2 events or more in every stratum (<code>--plan-floor 2</code>).`;
+}
+
 /** What a stratified sample consists of, and what it stands for. */
 export function sampleText(sample) {
   const { events, strata, covered_strata: covered, coverage, size, floor, by_kind: kinds } = sample;
   const generator = `in proportion to the ${number(strata)} strata of the event generator`;
   if (isComplete(sample)) {
     const all = floor ? `: ${number(size)} ${generator}, plus enough for at least ${number(floor)} in every stratum` : ` ${generator}, none of which is empty`;
-    return `${plural(events, "event")}${all}, so rare places and strong earthquakes are represented and weighted by how often they happen.`;
+    return `${plural(events, "event")}${all}, so rare places and strong earthquakes are represented and weighted by how often they happen.${spreadText(sample)}`;
   }
   const absent = Object.keys(HAZARDS).filter((kind) => !kinds[kind]).map((kind) => `no ${HAZARDS[kind]}`);
   const [have, stand] = covered === 1 ? ["has", "it stands"] : ["have", "they stand"];
-  return `${plural(events, "event")} ${generator}. <b>Only ${number(covered)} of the strata ${have} any</b>: ${stand} for ${percent(coverage)} of the events that the generator draws. The EAL leaves out what the others cost, which are the rarest ones${absent.length ? `; the sample has ${absent.join(" and ")}` : ""}.`;
+  return `${plural(events, "event")} ${generator}. <b>Only ${number(covered)} of the strata ${have} any</b>: ${stand} for ${percent(coverage)} of the events that the generator draws. The EAL leaves out what the others cost, which are the rarest ones${absent.length ? `; the sample has ${absent.join(" and ")}` : ""}.${spreadText(sample)}`;
 }
 
 /** Where a replayed year stands among the simulated ones. They are ranked by what their events lose one by

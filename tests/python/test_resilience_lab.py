@@ -923,11 +923,39 @@ class StratifiedSampling(unittest.TestCase):
             weights = sample.weights()
             expected[0] += sampling.total(weights, ys)
             expected[1] += sampling.total(sample.annual_weights(), ys)
-            expected[2] += sampling.standard_error(sample, weights, ys) ** 2
+            error = sampling.standard_error(sample, weights, ys)
+            assert error is not None
+            expected[2] += error**2
         n = len(pairs) ** len(keys)
         self.assertAlmostEqual(expected[0] / n, per_event, delta=1e-9 * per_event)
         self.assertAlmostEqual(expected[1] / n, per_year, delta=1e-9 * per_year)
         self.assertAlmostEqual(expected[2] / n, variance, delta=1e-9 * variance)
+
+    def test_a_single_event_does_not_tell_its_error(self) -> None:
+        fx = small()
+        table = sampling.strata()
+        keys = ["typhoon/0-0-1", "earthquake/Tokyo inland/M7", "flood/Tokyo/Tokyo"]
+        for counts, known in (([1, 1, 1], False), ([4, 1, 2], False), ([2, 2, 2], True), ([1, 0, 0], False)):
+            with self.subTest(counts=counts), no_realization():
+                per = {k: n for k, n in zip(keys, counts, strict=True) if n}
+                sample = sampling.stratified(fx.hazards, table, per, 5)
+                weights = sample.weights()
+                rising = [float(i) for i in range(len(sample.events))]
+                error = sampling.standard_error(sample, weights, rising)
+                self.assertEqual(error is not None and error > 0, known)
+                # Equal values in every stratum are a measured spread of nothing, if there are two of them.
+                flat = sampling.standard_error(sample, weights, [7.0] * len(sample.events))
+                self.assertEqual(flat, 0.0 if known else None)
+        # The report has no error where there is none, and says in how many strata one event is all there is.
+        params = lab.Params(density=0.05, events=1, plan_events=1, exact_limit=0, budget=0, replay_years=1)
+        for floor in (1, 2):
+            r = lab.run(dataclasses.replace(params, plan_floor=floor, replay_per_kind=0))
+            errors = [r["plan"]["baseline"]["eal_se"], *(p["gain_se"] for p in r["plan"]["projects"])]
+            errors += [r["annual"][side]["eal_se"] for side in ("before", "after")]
+            singles = [r[part]["sample"]["single_strata"] for part in ("plan", "annual")]
+            self.assertEqual([e is None for e in errors], [floor == 1] * len(errors))
+            self.assertEqual(singles, [len(table) if floor == 1 else 0] * 2)
+            self.assertTrue(floor == 1 or r["annual"]["before"]["eal_se"] > 0)
 
     def test_the_annual_magnitude_weights_have_mean_one(self) -> None:
         # The ratio of two truncated exponential densities averages 1 under the generator's law:

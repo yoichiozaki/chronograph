@@ -147,12 +147,19 @@ def summarize(outcomes: list[Outcome], demand: int) -> dict[str, Any]:
     }
 
 
+def _error(sample: sampling.Sample, weights: list[float], values: list[float]) -> float | None:
+    """The standard error of an estimate for the report, ``None`` where the sample does not tell it."""
+    error = sampling.standard_error(sample, weights, values)
+    return None if error is None else round(error, 1)
+
+
 def annual_summary(sample: sampling.Sample, weights: list[float], plan: Plan) -> dict[str, Any]:
     """Annual figures of ``plan`` on a stratified sample with annual ``weights``: the expected
-    annual loss (EAL, lost pallet-days per year) and its standard error, the events per year with a
-    loss, the EAL by hazard kind and region and by checkpoint span, the exceedance curve (lost
-    pallet-days of one event against the rate of events per year that lose at least as much,
-    largest first) and the losses of the standard return periods."""
+    annual loss (EAL, lost pallet-days per year) and its standard error (``None`` if a stratum has a
+    single event), the events per year with a loss, the EAL by hazard kind and region and by
+    checkpoint span, the exceedance curve (lost pallet-days of one event against the rate of events
+    per year that lose at least as much, largest first) and the losses of the standard return
+    periods."""
     lost = [float(plan.lost(i)) for i in range(len(sample.events))]
     curve = sampling.exceedance(weights, lost)
     by_step = [0.0] * len(SPANS)
@@ -163,7 +170,7 @@ def annual_summary(sample: sampling.Sample, weights: list[float], plan: Plan) ->
     thinned = curve[::step] + ([curve[-1]] if curve and (len(curve) - 1) % step else [])
     return {
         "eal": round(sampling.total(weights, lost), 1),
-        "eal_se": round(sampling.standard_error(sample, weights, lost), 1),
+        "eal_se": _error(sample, weights, lost),
         "loss_events_per_year": round(math.fsum(w for w, x in zip(weights, lost, strict=True) if x > 0), 3),
         "by_area": {k: round(v, 1) for k, v in sampling.by_area(sample.events, sample.table, weights, lost).items()},
         "by_step": [round(x, 1) for x in by_step],
@@ -483,7 +490,7 @@ class Lab:
                 "baseline": {
                     "kpi": now.kpi.as_dict(),
                     "eal": round(base.value, 1),
-                    "eal_se": round(sampling.standard_error(plan_sample, weights, self._lost(base, plan_sample)), 1),
+                    "eal_se": _error(plan_sample, weights, self._lost(base, plan_sample)),
                     "expected_unserved": round(self._per_event_unserved(plan_sample, base), 2),
                 },
                 "projects": [
@@ -698,6 +705,7 @@ class Lab:
             "events": len(sample.events),
             "strata": len(sample.table),
             "covered_strata": len(covered),
+            "single_strata": sum(n == 1 for n in sample.counts.values()),
             "coverage": round(math.fsum(s.prob for s in covered), 6),
             "size": self.p.plan_events,
             "floor": self.p.plan_floor,
@@ -738,7 +746,7 @@ class Lab:
             "version_id": c.version.cap.version_id,
             "kpi": kpi.as_dict(),
             "gain": round(gain, 1),
-            "gain_se": round(sampling.standard_error(sample, weights, gains), 1),
+            "gain_se": _error(sample, weights, gains),
             "gain_per_billion_yen": round(gain / c.project.cost, 3),
             "events_with_gain": sum(1 for g in gains if g > 0),
             "evaluated": trial.evaluated,

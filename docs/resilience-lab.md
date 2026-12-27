@@ -120,9 +120,11 @@ many as needed for at least 4 in every stratum (1,351 events), so the rare place
 earthquakes are always there. Each event is weighted by what its stratum stands for — its
 probability divided by the stratum's sample size, or, per year, its annual rate — which makes
 every weighted total an unbiased estimate; the standard error follows from the spread within the
-strata. Without a floor, a sample can leave strata empty, the rarest ones, and its totals leave out
-what these cost; the report says how many strata have events and which share of the generator's
-events they stand for, and the page repeats it beside the figures.
+strata. One event in a stratum shows no spread, so a sample with such a stratum has no standard
+error: it is `null` in the report, and the page calls it unknown. A floor of 2 or more avoids that.
+Without a floor, a sample can leave strata empty, the rarest ones, and its totals leave out what
+these cost; the report says how many strata have events and which share of the generator's events
+they stand for, and the page repeats it beside the figures.
 
 **Annual frequencies** (illustrative). Every hazard kind has an annual rate per area: earthquakes
 of magnitude 6.0 and more per source zone (from 0.2 a year at Noto to 2.5 off Tohoku) and, for the
@@ -483,20 +485,20 @@ python scripts/resilience_data.py   # the site's copy, with provenance: build/si
 Options: `--seed` (an integer of any size), `--density` (delivery points: a positive finite scale, with 5
 to 90 of them in every prefecture), `--events`, `--quarter-events`, `--plan-events` (events of each
 stratified sample in proportion to the strata), `--plan-floor` (events per stratum at least; 0 lets
-strata stay empty, and the report and the page state the share of the generator that the others cover),
-`--budget` (billion yen; 0 builds nothing), `--check-every` (recompute every k-th evaluation; 1 checks
-all of them), `--exact-limit` (plans the branch-and-bound search may evaluate per budget; 0 skips it, and
-a search that hits the limit reports an upper bound of the greedy gap instead of a proof),
-`--replay-years` (simulated years from which the shown ones are picked) and `--replay-per-kind` (events
-of each hazard replayed with their goods, besides the 40 worst of all; events without a loss are not
-among them). A value out of range is a usage error that names the option, and nothing is run or written;
-`Params` refuses the same values with a `ValueError`. The report is a JSON document with the sections
-`meta`, `geo`, `network`, `quarters`, `risk`, `events` (one compact row per event, plus index statistics
-and the recovery of the worst events), `annual`, `plan`, `families` (the product families of the
-reference events), `replay` (the states of the replayed years and events with their goods, and the course
-of every event) and `engine`; it is deterministic for given parameters except for the timings. The full
-run takes just under two minutes, almost half of it for the product families and a quarter for the
-replays.
+strata stay empty, and the report and the page state the share of the generator that the others cover; a
+stratum with a single event leaves the standard errors unknown), `--budget` (billion yen; 0 builds
+nothing), `--check-every` (recompute every k-th evaluation; 1 checks all of them), `--exact-limit` (plans
+the branch-and-bound search may evaluate per budget; 0 skips it, and a search that hits the limit reports
+an upper bound of the greedy gap instead of a proof), `--replay-years` (simulated years from which the
+shown ones are picked) and `--replay-per-kind` (events of each hazard replayed with their goods, besides
+the 40 worst of all; events without a loss are not among them). A value out of range is a usage error
+that names the option, and nothing is run or written; `Params` refuses the same values with a
+`ValueError`. The report is a JSON document with the sections `meta`, `geo`, `network`, `quarters`,
+`risk`, `events` (one compact row per event, plus index statistics and the recovery of the worst events),
+`annual`, `plan`, `families` (the product families of the reference events), `replay` (the states of the
+replayed years and events with their goods, and the course of every event) and `engine`; it is
+deterministic for given parameters except for the timings. The full run takes just under two minutes,
+almost half of it for the product families and a quarter for the replays.
 
 The page is plain JavaScript without dependencies ([`site/demo/resilience`](../site/demo/resilience/)):
 `report.js` reads the report with every digit of its integers, `timeline.js` turns it into timelines,

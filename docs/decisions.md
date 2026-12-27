@@ -2517,6 +2517,13 @@ order.
       WebAssembly wrapper does. Rejected: a second field with the seed as text (the next large parameter
       would need one, too, and reports that exist would stay wrong); the source text that `JSON.parse` hands
       to its callback in newer browsers (older ones would go on rounding without a word).
+    - **An error that cannot be estimated is unknown, not zero (#606).** The spread within the strata gives
+      the standard error, and a stratum with one event has none to show. Such strata were left out of the
+      sum, so a sample with one event in each had an annual loss of 29,541 ± 0; another gave 25,315 for the
+      same network. The estimator returns nothing then, the report `null`, and the page says why and what
+      would help. A spread of zero that two or more events show is still ± 0. Rejected: pooling strata with
+      single events (an upper bound at best, and the reader would have to know which); an error of the other
+      strata alone (too small, and it would not say so).
 110. **Indexes go by IDs and sizes, and limits are exact (second 0.5 review of the core engine, #532,
     #534, #538–#540).** The corrections of the first review had stopped short: two of the indexes worked
     in the order of the IDs, sums were exact if no cost had a fraction, and the sizes of products left

@@ -728,7 +728,9 @@ Versioned knowledge graphs, live queries and exact optimization
   greedy planner and the lazy one are compared by what each evaluated after the projects on their own; only
   one of the two numbers had left those out (#603). The diagram of the portfolio counts the merges that the
   greedy planner tried, not the successful ones of the whole run (#604). A seed beyond 2^53 is shown with
-  all its digits; the page rounded it, and the rounded one gives another report (#605).
+  all its digits; the page rounded it, and the rounded one gives another report (#605). Samples with a
+  single event in a stratum have no standard error, in the report (`null`) and on the page, where it was ±0
+  (#606).
 - **Constellation.** Every version that the page counts as open can be opened. Several changes can fall
   into one microsecond, and a moment stands only for the last of them: of the 102,568 versions of the
   first minute, 2,881 could not be reached. Versions now have numbers, to type or to step through with

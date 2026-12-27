@@ -509,6 +509,11 @@ await browserChecks(page, async (t) => {
       const cost = `it costs ${fmt(y.lost[0])} pallet-days on today's network and ${fmt(y.lost[1])} with the plan`;
       if (shown.join() !== expected.join() || !(await text("#panel p")).includes(cost)) wrong.push(`${y.id}: ${shown.join(" ")}`);
     }
+    // An estimate has a standard error if the sample tells it, and the page says why if not.
+    await press("#tab-annual");
+    const { before: annual, sample } = other.annual, [now] = await evaluate(`[...document.querySelectorAll("#panel .stat")].map((e) => e.textContent)`);
+    const error = annual.eal_se == null ? `${fmt(annual.eal)}EAL now · pallet-days per year, standard error unknown` : `${fmt(annual.eal)} ± ${fmt(annual.eal_se)}EAL now · pallet-days per year ± standard error`;
+    if (now !== error || (await text("#panel p")).includes("standard errors are unknown") !== sample.single_strata > 0) wrong.push(now);
     // Whoever types the parameters again gets the same report: all digits are there.
     const { seed, budget } = Object.fromEntries([...raw.matchAll(/"(seed|budget)":(-?\d+)/g)].slice(0, 2).map(([, name, digits]) => [name, digits]));
     const told = [await text("#provenance"), (await press("#tab-engine"), await text("#panel")), (await press("#tab-plan"), await text("#panel h2"))];

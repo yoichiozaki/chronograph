@@ -59,7 +59,7 @@ def main(argv: list[str] | None = None) -> int:
         "--plan-floor",
         type=non_negative,
         default=defaults.plan_floor,
-        help="events per stratum at least (0: some strata may stay empty)",
+        help="events per stratum at least (0: some may stay empty; a single event tells no standard error)",
     )
     ap.add_argument(
         "--budget",

@@ -1011,8 +1011,8 @@ import * as T from "./timeline.js";
           The frequencies are <b>illustrative</b> annual rates per hazard and region (below), not a hazard assessment.
           Estimated on a stratified sample, independent of the one that the planner used, of ${claims.sampleText(smp)}</p>
         <div class="stats">
-          ${stat(`${fmt(B.eal)} ± ${fmt(B.eal_se)}`, "EAL now", "pallet-days per year ± standard error")}
-          ${stat(`${fmt(F.eal)} ± ${fmt(F.eal_se)}`, "EAL with the plan", change(B.eal, F.eal))}
+          ${stat(claims.estimate(B.eal, B.eal_se), "EAL now", `pallet-days per year${B.eal_se == null ? ", standard error unknown" : " ± standard error"}`)}
+          ${stat(claims.estimate(F.eal, F.eal_se), "EAL with the plan", change(B.eal, F.eal))}
           ${stat(fmt(B.loss_events_per_year, 1), "events per year with a loss", `of ${fmt(smp.events_per_year, 1)} modelled`)}
           ${stat(`${fmt(B.return_levels["100"])} → ${fmt(F.return_levels["100"])}`, "100-year loss", "pallet-days, one event")}
         </div>
@@ -1410,10 +1410,10 @@ import * as T from "./timeline.js";
       <div class="box"><h3>Greedy rounds</h3><ol class="steps">${steps}</ol></div>
       <div class="box">
         <h3>Candidate projects on their own</h3>
-        <p class="muted small">Gain = EAL reduction in pallet-days per year ± its standard error, from the events of the planning sample in which the project helps${claims.isComplete(smp) ? " (rare ones included)" : ""};
+        <p class="muted small">Gain = EAL reduction in pallet-days per year${smp.single_strata ? "" : " ± its standard error"}, from the events of the planning sample in which the project helps${claims.isComplete(smp) ? " (rare ones included)" : ""};
           states = event checkpoints at which the project crossed the cut and was evaluated. Hover a row to see the project on the map, or click it to keep it there.</p>
         <div class="wide"><table><thead><tr><th>Project</th><th class="num">¥B</th><th class="num">Gain</th><th class="num">per ¥B</th><th class="num">Events</th><th class="num">States</th><th></th></tr></thead><tbody>
-          ${projects.map((p) => `<tr class="clickable${S.project === p.id ? " active" : ""}" data-project="${p.id}" title="${esc(p.note)}"><td><button type="button" class="link" aria-pressed="${S.project === p.id}">${esc(p.name)}</button></td><td class="num">${fmt(p.cost)}</td><td class="num">${fmt(p.gain)} <span class="muted">± ${fmt(p.gain_se)}</span></td><td class="num">${fmt(p.gain_per_billion_yen, 1)}</td><td class="num">${fmt(p.events_with_gain)}</td><td class="num">${fmt(p.evaluated)}</td><td>${label(p.id)}</td></tr>`).join("")}
+          ${projects.map((p) => `<tr class="clickable${S.project === p.id ? " active" : ""}" data-project="${p.id}" title="${esc(p.note)}"><td><button type="button" class="link" aria-pressed="${S.project === p.id}">${esc(p.name)}</button></td><td class="num">${fmt(p.cost)}</td><td class="num">${fmt(p.gain)}${p.gain_se == null ? "" : ` <span class="muted">± ${fmt(p.gain_se)}</span>`}</td><td class="num">${fmt(p.gain_per_billion_yen, 1)}</td><td class="num">${fmt(p.events_with_gain)}</td><td class="num">${fmt(p.evaluated)}</td><td>${label(p.id)}</td></tr>`).join("")}
         </tbody></table></div>
       </div>`;
     for (const tr of panel.querySelectorAll("tr[data-project]")) {
