@@ -503,8 +503,10 @@ of them, and that must make the report again. The report is a JSON document with
 `geo`, `network`, `quarters`, `risk`, `events` (one compact row per event, plus index statistics and the
 recovery of the worst events), `annual`, `plan`, `families` (the product families of the reference
 events), `replay` (the states of the replayed years and events with their goods, and the course of every
-event) and `engine`; it is deterministic for given parameters except for the timings. The full run takes
-just under two minutes, almost half of it for the product families and a quarter for the replays.
+event) and `engine`. Reports with the same parameters differ in their timings, and in their version IDs if
+one process made them: the first number of an ID counts the graphs that the process has created.
+`resilience_lab.lab.comparable(report)` leaves both out, so that two reports can be compared. The full run
+takes just under two minutes, almost half of it for the product families and a quarter for the replays.
 
 The page is plain JavaScript without dependencies ([`site/demo/resilience`](../site/demo/resilience/)):
 `report.js` reads the report with every digit of its integers, `timeline.js` turns it into timelines,

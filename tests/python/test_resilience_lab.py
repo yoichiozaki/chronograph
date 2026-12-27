@@ -62,31 +62,6 @@ SMALL = lab.Params(
     replay_years=500,
     replay_per_kind=1,
 )
-VERSION_ID = re.compile(r"^\d+:\d+$")
-
-
-def comparable(report: dict[str, Any]) -> Any:
-    """The report without timings, and with version IDs (whose lineage numbers depend on how many
-    graphs the process created before) replaced by a placeholder."""
-
-    def walk(x: Any) -> Any:
-        if isinstance(x, dict):
-            return {k: walk(v) for k, v in x.items()}
-        if isinstance(x, list):
-            return [walk(v) for v in x]
-        return "<version>" if isinstance(x, str) and VERSION_ID.match(x) else x
-
-    out: dict[str, Any] = json.loads(json.dumps(report))
-    del out["meta"]["seconds"], out["meta"]["stages"]
-    out["engine"] = {
-        k: v
-        for k, v in out["engine"].items()
-        if not k.endswith(("_us_median", "_us_p95", "_seconds_total"))
-        and k not in ("paired_speedup", "parts_us_median")
-    }
-    out["families"]["solver"] = {k: v for k, v in out["families"]["solver"].items() if not k.startswith("seconds")}
-    del out["replay"]["work"]["seconds"]
-    return walk(out)
 
 
 class ResilienceLab(unittest.TestCase):
@@ -145,7 +120,18 @@ class ResilienceLab(unittest.TestCase):
         self.assertTrue(any(p["gain"] <= 0 for p in plan["projects"]))
 
     def test_runs_are_reproducible(self) -> None:
-        self.assertEqual(comparable(lab.run(SMALL)), comparable(self.report))
+        # Also in a process that has made other graphs in between, whose numbers are in the version IDs.
+        cg.from_edges([("a", "b", 1)])
+        again = json.loads(json.dumps(lab.run(SMALL)))
+        self.assertNotEqual(again["network"]["version_id"], self.report["network"]["version_id"])
+        self.assertEqual(lab.comparable(again), lab.comparable(self.report))
+        # What is left out is a matter of time or a lineage's number, and nothing else.
+        again["quarters"][0]["version_id"] = again["quarters"][1]["version_id"]
+        self.assertNotEqual(lab.comparable(again), lab.comparable(self.report))
+        engine, solver = lab.comparable(self.report)["engine"], lab.comparable(self.report)["families"]["solver"]
+        times = {k for k in self.report["engine"] if re.search("(_us_|seconds|speedup)", k)}
+        self.assertEqual(self.report["engine"].keys() - engine.keys(), times)
+        self.assertEqual({k for k in self.report["families"]["solver"] if "seconds" not in k}, solver.keys())
 
     def test_parameters_out_of_range_are_refused(self) -> None:
         from resilience_lab.__main__ import main
@@ -239,7 +225,7 @@ class ResilienceLab(unittest.TestCase):
                 self.assertEqual(main([*options, "--out", str(out)]), 0)
                 reports.append(json.loads(out.read_text(encoding="utf-8")))
                 self.assertEqual(lab.Params(**reports[-1]["meta"]["params"]), params)
-                self.assertEqual(comparable(reports[-1]), comparable(lab.run(params)))
+                self.assertEqual(lab.comparable(reports[-1]), lab.comparable(lab.run(params)))
         # Parts of a budget that is this small are the same, or none.
         self.assertEqual([row["budget"] for row in reports[0]["plan"]["exact"]], [2, 4, 5, 7])
 

@@ -1,15 +1,16 @@
 """The lab's pipeline: history, risk assessment, investment planning, product families, and the
 report for the UI.
 
-Every figure in the report comes from Chronograph indexes and algorithms on real snapshots. The
-report is deterministic for given parameters except for the timings (``meta.seconds``,
-``meta.stages``, the ``*_us_*``/``*_seconds_*`` figures of ``engine``, the ``seconds_*``
-figures of ``families.solver`` and ``replay.work.seconds``).
+Every figure in the report comes from Chronograph indexes and algorithms on real snapshots. Two
+reports with the same parameters differ in their timings and, if one process made both, in their
+version IDs; :func:`comparable` gives what they have in common.
 """
 
 from __future__ import annotations
 
+import json
 import math
+import re
 import statistics
 import time
 from collections import Counter, defaultdict
@@ -111,6 +112,33 @@ POSITIVE = ("events", "quarter_events", "plan_events", "check_every", "replay_ye
 #: The parameters that may be 0: no stratum floor (strata may stay empty), no exact search, no
 #: investment, only the worst event of each hazard in detail.
 NON_NEGATIVE = ("plan_floor", "exact_limit", "budget", "top_events", "replay_per_kind")
+
+
+#: A version ID: the number of its lineage, which counts the graphs that the process has created, and
+#: that of the version in the lineage.
+VERSION_ID = re.compile(r"\d+(:\d+)")
+
+
+def comparable(report: dict[str, Any]) -> dict[str, Any]:
+    """What every report with the parameters of ``report`` has, in the form of its JSON: all but the
+    timings (``meta.seconds``, ``meta.stages``, ``replay.work.seconds``, the figures of ``engine`` and
+    ``families.solver`` in microseconds and seconds, and the speed-up that ``engine`` derives from
+    them), and the version IDs without the numbers of their lineages."""
+
+    def walk(x: Any) -> Any:
+        if isinstance(x, dict):
+            return {k: walk(v) for k, v in x.items()}
+        if isinstance(x, list):
+            return [walk(v) for v in x]
+        found = VERSION_ID.fullmatch(x) if isinstance(x, str) else None
+        return found[1] if found else x
+
+    out: dict[str, Any] = walk(json.loads(json.dumps(report)))
+    del out["meta"]["seconds"], out["meta"]["stages"], out["replay"]["work"]["seconds"]
+    for part in (out["engine"], out["families"]["solver"]):
+        for name in [k for k in part if "_us_" in k or "seconds_" in k or k == "paired_speedup"]:
+            del part[name]
+    return out
 
 
 def _percentile(values: Sequence[float], q: float) -> float:

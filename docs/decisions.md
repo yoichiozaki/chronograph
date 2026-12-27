@@ -1795,6 +1795,12 @@ order.
       refused. Such values are a `ValueError` now, before anything runs, and so are wrong types, which
       ended in a traceback later. Rejected: turning them into integers (0.5 is no seed, and a report states
       what was asked for); a command line that takes more (the seed goes into integer arithmetic).
+    - **What differs from run to run has one definition (#658).** The guide promised the same report for
+      the same parameters, but for the timings. A version ID begins with the number of its lineage in the
+      process, so a second run in a notebook has other IDs everywhere. The tests knew that and took both
+      out before they compared. That function belongs to the lab now, `comparable`, and the guide names it.
+      Rejected: IDs of the report's own (the page shows those of the engine); a new count for each run (the
+      number belongs to the process, which may hold other graphs).
 92. **A call can be stopped anywhere, and nothing shows that it was (0.5, #411).** Ctrl+C had to wait for
     the end of a native call, and a server had no way to give one up. Hundreds of functions, most of which
     cannot fail, would have needed a parameter and an error path for it.
