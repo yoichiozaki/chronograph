@@ -1762,6 +1762,15 @@ order.
       action, and the focus goes to the same control, to what takes its place, or to the heading. Wide
       tables scroll in frames, which are stops for Tab only while there is something to scroll. Rejected:
       updating views in place (much more code for the same effect) and pages of their own for phones.
+
+    The fourth review found places in the Resilience Lab where two parts still told different stories.
+
+    - **A replay says what the report has of it (#643).** The *Replay* view explained dots of goods and red
+      regions that miss deliveries, whatever it played. A run can leave out the goods of single events.
+      Then the map has the customers that are cut off, and nothing of the 118 pallets a day that the
+      remaining lanes could not carry. The *Events* view knew that. Legend, both views and the caption go
+      by the one property of a replay that tells whether its goods are there. Rejected: routing the worst
+      event of each hazard in every run (`--replay-per-kind 0` asks for the opposite).
 92. **A call can be stopped anywhere, and nothing shows that it was (0.5, #411).** Ctrl+C had to wait for
     the end of a native call, and a server had no way to give one up. Hundreds of functions, most of which
     cannot fail, would have needed a parameter and an error path for it.

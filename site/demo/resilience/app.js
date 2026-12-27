@@ -64,7 +64,7 @@ import * as T from "./timeline.js";
 
   const S = { tab: "replay", scenario: null, event: null, quarter: 0, lane: null, project: null, kind: "all", sort: "loss", lossOnly: false, opener: null };
   let D, sites, siteIndex, lanes, laneIndex, events, eventById, quarterByVid, panel, map, player;
-  let scenarios, planLanes, chapters;
+  let scenarios, planLanes, chapters, routed; // `routed`: how many single events have their goods in the report
   // What the player calls when the scene of the current view changes, and on every frame.
   const painters = {};
 
@@ -111,6 +111,7 @@ import * as T from "./timeline.js";
       ...D.replay.years.map((y) => ({ id: y.id, year: y, name: YEAR_NAME[y.id] ?? y.id })),
     ];
     S.scenario = scenarios[0]?.id;
+    routed = Object.keys(D.replay.events).length;
     map = createMap();
     player = new Player(D, map, {
       paint(scene) {
@@ -834,15 +835,11 @@ import * as T from "./timeline.js";
       <div class="box">
         <h3>Reading the map</h3>
         <ul class="small plain">
-          <li><b>Dots are goods</b> on their way from the plants (blue) over trunk and depot lanes: the more and the bigger, the more pallets. They show direction and volume, not a time scale.</li>
-          <li><b>Red regions</b> miss part of what they ordered, with the pallets a day that do not arrive. When goods run short the quickest deliveries go first.</li>
-          <li><b>With the plan</b> shows the same ${year ? "year" : "disaster"} on the network after the investments (<a href="#plan">how they were chosen</a>); green regions get what they would miss today.</li>
+          ${claims.mapText(timeline, routed, D.meta.params).map((x) => `<li>${x}</li>`).join("")}
           ${year ? `<li><b>Seasons</b> only decide when an event comes (typhoons in late summer, snow in winter); how often it comes are the rates of the <a href="#annual">Annual</a> view.</li>` : `<li>Any of the ${fmt(events.length)} simulated events can be replayed in the <a href="#events/${e.id}">Events</a> view.</li>`}
         </ul>
         <h3>What is computed</h3>
-        <p class="small muted">Every day on which something breaks or is repaired is a commit of the network with the day as its timestamp, so moving along the time axis is <code>as_of(day)</code>.
-          The flow and path indexes followed ${fmt(D.replay.work.states)} such states with <code>at()</code>. The goods are a second computation, from scratch: the quickest way to deliver as much as possible (<code>min_cost_flow</code>).
-          On every state both leave exactly the same demand undelivered. The page only plays the result back; within a strike it draws the order in which lanes break from the event's path, while the model applies the event at once.</p>
+        <p class="small muted">${claims.replayText(timeline, D.replay.work)}</p>
       </div>`;
     for (const b of panel.querySelectorAll("[data-scenario]")) b.addEventListener("click", () => go("replay", b.dataset.scenario));
     player.load(timeline, { play: true });
@@ -1215,7 +1212,7 @@ import * as T from "./timeline.js";
       <h2><span class="chip ${e.kind}">${KIND_LABEL[e.kind]}</span> ${esc(e.label)}</h2>
       <p class="muted small">Event #${e.id}${e.cached ? " · outcome reused from an identical branch (content-digest cache)" : ""}
         · <button class="mini" id="zoom-event">Zoom to the event</button>${eventTimeline(id).goods ? "" : `
-        · its replay shows lanes, sites and cut-off customers; ${claims.goodsText(Object.keys(D.replay.events).length, D.meta.params)}`}</p>
+        · ${claims.coarseText(routed, D.meta.params)}`}</p>
       <div class="stats">
         ${stat(fmt(e.unserved), "unserved pallets/day", `${pct(e.unserved / N.demand, 2)} of demand`)}
         ${stat(fmt(e.isolated), "cut off from every plant")}

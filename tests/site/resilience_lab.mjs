@@ -467,6 +467,29 @@ test("the goods are those of events that are among the worst of all or of their 
   assert.equal(text(0, 40, 15), "the goods of single events were not computed");
 });
 
+test("a replay says of goods and shortages only what the report has of them", () => {
+  const params = { top_events: 1, replay_per_kind: 0 };
+  const [storm, quake, year] = [T.eventTimeline(report, 0), T.eventTimeline(report, 1), T.yearTimeline(report, "typical")];
+  assert.deepEqual([storm, quake, year].map((t) => t.goods), [true, false, true]);
+  const says = (timeline) => [...claims.mapText(timeline, 1, params), claims.replayText(timeline, { states: 1848 })].map(words);
+  const routed = /^Dots are goods|miss part of what they ordered|get what they would miss today|min_cost_flow|leave exactly the same demand/;
+  for (const timeline of [storm, year]) {
+    assert.equal(says(timeline).filter((x) => routed.test(x)).length, 4);
+    assert.match(says(timeline).at(-1), /followed 1,848 such states with at\(\)/);
+  }
+  assert.match(says(storm)[2], /^With the plan shows the same disaster on/);
+  assert.match(says(year)[2], /^With the plan shows the same year on/);
+  assert.deepEqual(says(quake).filter((x) => routed.test(x)), []);
+  assert.deepEqual(says(quake).slice(0, 3), [
+    "No goods are on this map: the goods were computed for 1 event only: those with a loss among the worst of all, by the demand that is unserved on the day. It shows the lanes and sites that are damaged, until they are repaired.",
+    "Red regions have customers whom no plant reaches, with the pallets a day that these ordered. Which regions go short because the remaining lanes are full, only the goods would tell: Not arriving counts that demand, but it is not on the map.",
+    "With the plan shows the same disaster on the network after the investments (how they were chosen); green regions would be cut off today.",
+  ]);
+  assert.equal(claims.coarseText(0, params), "its replay shows lanes, sites and cut-off customers, but no goods and not which regions go short: the goods of single events were not computed");
+  // Before it strikes, too: nothing flows on a map without goods.
+  assert.deepEqual([storm, quake].map((t) => T.caption(report, t, "now", at(t, 0))), ["Goods flow from the plants to every customer.", "Every delivery arrives."]);
+});
+
 if (process.argv[2]) {
   const real = readReport(readFileSync(process.argv[2], "utf8"));
   const column = Object.fromEntries(real.events.columns.map((name, i) => [name, i]));
@@ -580,7 +603,9 @@ if (process.argv[2]) {
   test("the page has something to show for every scenario", () => {
     const hazards = ["typhoon", "earthquake", "flood", "snow"].filter((kind) => ofSite || rows.some((r) => r[column.kind] === kind && r[column.unserved]));
     assert.deepEqual(real.replay.featured.map((id) => rows.find((r) => r[column.id] === id)[column.kind]), hazards);
-    assert.ok(real.replay.featured.every((id) => real.replay.events[String(id)]));
+    // Those of the site with their goods; others have them only if they were asked for.
+    const routed = real.replay.featured.map((id) => T.eventTimeline(real, rows.findIndex((r) => r[column.id] === id)).goods);
+    assert.deepEqual(routed, real.replay.featured.map((id) => ofSite || String(id) in real.replay.events));
     assert.equal(T.quarterTimeline(real).steps.length, real.quarters.length);
     const rounds = T.roundTimeline(real);
     assert.deepEqual([...rounds.steps.at(-1).goods], [...T.intactState(real, "plan").goods]);

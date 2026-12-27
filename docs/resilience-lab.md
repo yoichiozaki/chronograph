@@ -163,7 +163,10 @@ its timestamp. The change set is the `diff` between the two days, applied with `
 flow and path indexes follow with `at()`, and the network of any day is `as_of(day)`. The same is
 done for single events: 63 with their goods (the 40 worst of all and the 15 worst of each hazard, by
 the demand that is unserved on the day), and for all others the report holds the *course* of the event,
-the checkpoint at which every element comes back, from which the page replays them without goods.
+the checkpoint at which every element comes back, from which the page replays them without goods. Such a
+replay counts all demand that does not arrive, but its map has only the customers that are cut off, not the
+regions that go short because the remaining lanes are full. The page says so in every view; in a run with
+`--top-events 0 --replay-per-kind 0` that is every event.
 
 **Goods.** A maximum flow is not unique, and the incremental index vouches only for its value. To
 have something to look at, every state of a replay is solved a second time from scratch: a

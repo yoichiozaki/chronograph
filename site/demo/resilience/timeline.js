@@ -128,7 +128,7 @@ export function yearTimeline(report, id) {
   const months = report.replay.month_days;
   const year = months.reduce((a, b) => a + b, 0);
   const end = Math.max(year, ...NETWORKS.map((n) => tracks[n].at(-1).day));
-  const timeline = { kind: "year", id, end, year, tracks, strikes, segments: [], intact: intactStates(report), source: y };
+  const timeline = { kind: "year", id, end, year, tracks, strikes, segments: [], intact: intactStates(report), goods: true, source: y };
   let day = 0;
   const run = (to) => timeline.segments.push({ type: "run", from: day, to, seconds: ((to - day) / year) * YEAR_SECONDS });
   for (const strike of strikes) {
@@ -380,7 +380,7 @@ export function repairText(report, before, after) {
 
 /** One sentence for what the map shows at a position. */
 export function caption(report, timeline, network, where) {
-  if (where.segment.type === "before") return "Goods flow from the plants to every customer.";
+  if (where.segment.type === "before") return timeline.goods ? "Goods flow from the plants to every customer." : "Every delivery arrives.";
   if (where.strike && where.progress < 1) return where.strike.events.map((e) => e.label).join(" · ");
   const states = timeline.tracks[network];
   const state = stateAt(timeline, network, where);

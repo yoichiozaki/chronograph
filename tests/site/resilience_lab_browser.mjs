@@ -509,7 +509,6 @@ await browserChecks(page, async (t) => {
     const raw = readFileSync(file, "utf8"), other = JSON.parse(raw);
     const undo = await t.before(`const get = window.fetch; window.fetch = (...request) => (String(request[0]).endsWith("data.json") ? Promise.resolve(new Response(${JSON.stringify(raw)})) : get(...request));`);
     await load("replay");
-    await undo();
     const { odd } = await views(), wrong = [];
     await press("#tab-replay");
     for (const y of other.replay.years) {
@@ -523,6 +522,18 @@ await browserChecks(page, async (t) => {
       const cost = `it costs ${fmt(y.lost[0])} pallet-days on today's network and ${fmt(y.lost[1])} with the plan`;
       if (shown.join() !== expected.join() || !(await text("#panel p")).includes(cost)) wrong.push(`${y.id}: ${shown.join(" ")}`);
     }
+    // The replay of an event tells of goods and of regions that go short if the report has the goods, and says that it
+    // does not know them otherwise, as the Events view does.
+    for (const id of other.replay.featured) {
+      const row = other.events.rows.find((r) => r[column.id] === id), routed = Boolean(other.replay.events[id]);
+      await press("#tab-replay");
+      await press(`[data-scenario="${row[column.kind]}"]`);
+      await evaluate(`window.lab.player.seek(window.lab.player.timeline.segments[2].start)`);
+      const [legend, panel] = [await text("#legend"), (await text("#panel")).replace(/\s+/g, " ")];
+      await load(`events/${id}`);
+      const goods = [legend.includes("goods on their way"), /Dots are goods/.test(panel), /miss part of what they ordered/.test(panel), /min_cost_flow/.test(panel), !/No goods are on this map/.test(panel), !/no goods and not which regions go short/.test(await text("#event-detail"))];
+      if (goods.some((x) => x !== routed) || !panel.includes(`pallets a day${fmt(row[column.unserved])}${fmt(row[column.unserved_after])}`)) wrong.push(`event ${id}: ${goods}`);
+    }
     // An estimate has a standard error if the sample tells it, and the page says why if not.
     await press("#tab-annual");
     const { before: annual, sample } = other.annual, [now] = await evaluate(`[...document.querySelectorAll("#panel .stat")].map((e) => e.textContent)`);
@@ -535,6 +546,7 @@ await browserChecks(page, async (t) => {
     const told = [await text("#provenance"), (await press("#tab-engine"), await text("#panel pre")), (await press("#tab-plan"), await text("#panel h2"))];
     const options = given.map(([name, digits]) => `--${JSON.parse(name).replaceAll("_", "-")} ${digits}`);
     if (!told[0].includes(`(seed ${seed}, `) || !options.every((option) => `${told[1].replace(/\s+/g, " ")} `.includes(` ${option} `)) || told[2] !== `Where should ¥${BigInt(budget).toLocaleString("en-US")} billion go?`) wrong.push(`${options}: ${told}`);
+    await undo();
     check(`${file}: numbers in every view, and the losses of the report`, odd.length + wrong.length === 0, JSON.stringify([odd.slice(0, 5), wrong]));
   }
 });
