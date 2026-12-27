@@ -34,7 +34,7 @@ fn main() {
             let with_node = index.at(&node.commit("node")).unwrap();
             println!(
                 "n={n:>6} tolerance={tolerance:e}: build {:>8} pushes | one arc {:>8} | one node \
-                 with an arc {:>8} | error bounds {:.1e} {:.1e}",
+                 with an arc {:>8} | error bounds {:e} {:e}",
                 index.stats().pushes,
                 with_arc.stats().pushes,
                 with_node.stats().pushes,

@@ -192,6 +192,47 @@ class Report(unittest.TestCase):
         self.assertTrue(ok, text)
         self.assertIn("Result lifetime: **retained**", text)
 
+    def test_impossible_numbers_are_refused(self) -> None:
+        for key, value in (
+            ("branch_to_probe_ns", -100),
+            ("branch_to_probe_ns", 9),  # less than its part
+            ("branch_to_probe_ns", None),
+            ("index_ns", -1),
+            ("index_ns", float("nan")),
+            ("probe_ns", 10**9),
+            ("mode", "build"),
+        ):
+            with self.subTest(key, value=value):
+                run = PythonRun()
+                run.docs["C-rep1"]["cohorts"][1]["records"][2][key] = value
+                self.assertRefused(run, "C-rep1: cohort local: 1 scenarios with impossible times or modes")
+        for key, value in (("ingest_ns", 0), ("first_index_ns", -1)):
+            run = PythonRun()
+            run.docs["D-rep2"][key] = value
+            self.assertRefused(run, f"D-rep2: {key} {value}")
+
+    def test_the_run_says_what_was_measured(self) -> None:
+        run = PythonRun()
+        run.plan_bytes = json.dumps({**run.plan, "workload": "ring", "generator": "gen-v1/splitmix64"}).encode()
+        run.manifest["plan_sha256"] = hashlib.sha256(run.plan_bytes).hexdigest()
+        for doc in run.docs.values():
+            doc.update(plan_sha256=run.manifest["plan_sha256"], python=run.manifest["python"], chronograph="0.5.0")
+        self.assertTrue(self.report(self.write(run))[0])
+        run.manifest.update(workload="hub", generator="gen-v2")
+        out = self.write(run)
+        self.assertFalse(self.report(out)[0])
+        text = (out / "report.md").read_text(encoding="utf-8")
+        self.assertIn("- plan of workload 'ring' instead of 'hub'\n", text)
+        self.assertIn("- plan of generator 'gen-v1/splitmix64' instead of 'gen-v2'\n", text)
+        run = PythonRun()
+        for doc in run.docs.values():
+            doc["chronograph"] = "0.5.0"
+        run.docs["B-rep1"]["chronograph"] = "0.4.0"
+        self.assertRefused(run, "processes with different versions of chronograph: ['0.4.0', '0.5.0']")
+        run = PythonRun()
+        run.docs["B-rep1"]["python"] = "3.12.0 (fixture)"
+        self.assertRefused(run, "processes with different versions of python: ['3.12.0 (fixture)', '3.13.0 (fixture)']")
+
     def test_copies_beyond_the_verified_scenarios_are_refused(self) -> None:
         run = PythonRun()
         run.docs["C-rep1"]["distance_copies"] = 6

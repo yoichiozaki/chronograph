@@ -242,7 +242,7 @@ fn random_arcs(n: usize, m: usize, next: &mut impl FnMut() -> u64) -> Vec<(usize
 fn report(name: &str, row: &Row) {
     let check = match row.deviation {
         None => "equal".to_string(),
-        Some(l1) => format!("L1 difference at most {l1:.2e}"),
+        Some(l1) => format!("largest L1 difference {l1:.2e}"),
     };
     println!(
         "| {name} | {:.1} | {:.1} | {:.1} | {:.2}x | {check} |",

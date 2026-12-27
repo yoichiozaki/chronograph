@@ -6,6 +6,7 @@ import contextlib
 import importlib.util
 import io
 import json
+import math
 import random
 import sys
 import tempfile
@@ -87,13 +88,18 @@ class LinearProgramBenchmark(unittest.TestCase):
         self.assertEqual([r["grid"] for r in report["single"]], [20])
 
     def test_a_bound_is_not_below_what_was_measured(self) -> None:
+        script = benchmark()
         # The report said "at most 5.1e-08" of the first one.
-        for difference, digits in ((5.139930470132725e-08, "5.2e-8"), (8.563884198303101e-16, "8.6e-16"), (0.0, "0")):
-            self.assertEqual(benchmark().bound(difference), f"{digits} times max(1, |optimum|)")
+        for measured, digits in ((5.139930470132725e-08, "5.2e-8"), (8.563884198303101e-16, "8.6e-16"), (0.0, "0")):
+            self.assertEqual(script.bound(Fraction(measured)), f"{digits} times max(1, |optimum|)")
+        self.assertEqual(script.bound(Fraction(1, 3 * 10**400)), "3.4e-401 times max(1, |optimum|)")
+        self.assertEqual((script.above(Fraction(0)), script.above(Fraction(1, 10**400))), (0.0, 5e-324))
         rng = random.Random(596)
         for _ in range(1000):
-            difference = rng.random() * 10.0 ** rng.randint(-18, 0)
-            self.assertGreaterEqual(float(benchmark().bound(difference).split()[0]), difference)
+            difference = Fraction(rng.randrange(1, 10**20), rng.randrange(1, 10**20) * 10 ** rng.randint(0, 20))
+            bound, written = Fraction(script.bound(difference).split()[0]), script.above(difference)
+            self.assertTrue(difference <= bound < difference + bound / 10, difference)
+            self.assertTrue(math.nextafter(written, 0) < difference <= written, difference)
 
     @unittest.skipUnless(importlib.util.find_spec("scipy"), "scipy is not installed")
     def test_the_agreement_has_as_many_programs_as_were_asked_for(self) -> None:
@@ -111,6 +117,34 @@ class LinearProgramBenchmark(unittest.TestCase):
             self.assertEqual(result.objective, optimum)
             self.assertAlmostEqual(program.compare(result, mock.Mock(status=0, fun=theirs)), difference, delta=1e-13)
             self.assertAlmostEqual(program.compare(result, program.highs()()), 0, delta=1e-15)
+            for nothing in (math.nan, math.inf):
+                self.assertIsNone(program.compare(result, mock.Mock(status=0, fun=nothing)))
+
+    @unittest.skipUnless(importlib.util.find_spec("scipy"), "scipy is not installed")
+    def test_no_rounding_hides_a_difference(self) -> None:
+        script = benchmark()
+        # With one variable that is fixed at 1, HiGHS gives the float that is next to the optimum.
+        for optimum in (Fraction(1, 3), Fraction(-7497, 25), Fraction(2**53 + 1)):
+            for maximize in (False, True):
+                program = script.Program("a fixed variable", [optimum], [], [(1, 1)], maximize)
+                difference = abs(optimum - Fraction(float(optimum))) / max(Fraction(1), abs(optimum))
+                self.assertGreater(difference, 0)
+                self.assertEqual(program.compare(program.exact(), program.highs()()), difference)
+        # Of the first three programs the report said that their optima differ by at most 0.
+        largest = Fraction(0)
+        for seed in range(3):
+            rng = random.Random(seed)
+            program = script.mixed_program(rng, rng.choice([8, 30, 120]))
+            result, highs = program.exact(), program.highs()()
+            if result.objective is not None:
+                theirs = Fraction(float(highs.fun)) * (-1 if program.maximize else 1)
+                largest = max(largest, abs(result.objective - theirs) / max(1, abs(result.objective)))
+        self.assertGreater(largest, 0)
+        code, said = self.run_main("--parts", "agreement", "--agreement", "3")
+        self.assertEqual(code, 0)
+        written = json.loads(self.out.read_text(encoding="utf-8"))["agreement"]["difference"]
+        self.assertTrue(math.nextafter(written, 0) < largest <= written, written)
+        self.assertIn(f"differ by at most {script.bound(largest)}. ", said)
 
 
 if __name__ == "__main__":

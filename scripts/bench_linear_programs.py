@@ -19,7 +19,8 @@ versions can be compared on the same data. Every generator starts from a fixed s
 - **Agreement**: random programs of several kinds, whose status and optimum HiGHS has to confirm.
 
 How far two optima differ is ``|exact - HiGHS| / max(1, |exact|)``: relative to a large optimum, absolute for a
-small one. The bounds in the output are rounded up; the JSON has the numbers as ``difference``.
+small one. It is computed in rational numbers from the exact optimum and the very float that HiGHS gives. Only what is
+written is rounded, and always up: the bounds in the output to two digits, ``difference`` in the JSON to the next float.
 """
 
 from __future__ import annotations
@@ -90,18 +91,19 @@ class Program:
         bounds = [tuple(None if b is None else float(b) for b in pair) for pair in self.bounds]
         return lambda: linprog(costs, A_ub=a_ub, b_ub=b_ub, A_eq=a_eq, b_eq=b_eq, bounds=bounds, method="highs")
 
-    def compare(self, result: alg.LinearProgramResult, highs: Any) -> float | None:
-        """The difference of the optima divided by ``max(1, |optimum|)``, 0 without one; ``None`` if HiGHS has no
-        answer or another one than the certificate of the result proves; :class:`AssertionError` if it proves
+    def compare(self, result: alg.LinearProgramResult, highs: Any) -> Fraction | None:
+        """The difference of the optima divided by ``max(1, |optimum|)``, exactly, 0 without one; ``None`` if HiGHS
+        has no answer or another one than the certificate of the result proves; :class:`AssertionError` if it proves
         nothing."""
         status = {0: "optimal", 2: "infeasible", 3: "unbounded"}.get(highs.status)
         if status == result.status:
             if result.objective is None:
-                return 0.0
-            ours, theirs = float(result.objective), (-1 if self.maximize else 1) * float(highs.fun)
-            difference = abs(ours - theirs) / max(1.0, abs(ours))
-            if difference < 1e-6:
-                return difference
+                return Fraction(0)
+            if math.isfinite(highs.fun):
+                theirs = Fraction(highs.fun) * (-1 if self.maximize else 1)
+                difference = abs(result.objective - theirs) / max(Fraction(1), abs(result.objective))
+                if difference < 1e-6:
+                    return difference
         assert self.proved_by(result), f"{self.name}: {result.status} without a proof, HiGHS says {status}"
         return None
 
@@ -250,10 +252,16 @@ def table(columns: list[str], rows: list[list[str]]) -> None:
     print(flush=True)
 
 
-def bound(difference: float) -> str:
+def above(number: Fraction) -> float:
+    """The least float that is not less than a number."""
+    nearest = float(number)
+    return nearest if nearest >= number else math.nextafter(nearest, math.inf)
+
+
+def bound(difference: Fraction) -> str:
     """What a difference of optima is at most, with two digits: never less than the number itself."""
     up = decimal.Context(prec=2, rounding=decimal.ROUND_CEILING)
-    digits = f"{up.create_decimal_from_float(difference):.1e}" if difference else "0"
+    digits = f"{up.divide(*map(decimal.Decimal, difference.as_integer_ratio())):.1e}" if difference else "0"
     return f"{digits} times max(1, |optimum|)"
 
 
@@ -266,12 +274,13 @@ def programs(quick: bool, repeat: int) -> list[dict[str, Any]]:
     sizes = [(50, 30), (200, 100), (500, 250), (1000, 500), (2000, 1000)]
     cases = [transportation(*s) for s in shapes[: 2 if quick else None]]
     cases += [random_program(*s) for s in sizes[: 2 if quick else None]]
-    records = []
+    records, differences = [], []
     for p in cases:
         ms, result = best(repeat, p.exact)
         highs_ms, highs = best(repeat, p.highs())
         difference = p.compare(result, highs)
         assert difference is not None, p.name
+        differences.append(difference)
         nonzeros = sum(len(row) for row, _, _ in p.rows)
         records.append(
             {
@@ -282,7 +291,7 @@ def programs(quick: bool, repeat: int) -> list[dict[str, Any]]:
                 "ms": ms,
                 "highs_ms": highs_ms,
                 "highs_iterations": int(highs.nit),
-                "difference": difference,
+                "difference": above(difference),
                 "stats": result.stats,
             }
         )
@@ -303,7 +312,7 @@ def programs(quick: bool, repeat: int) -> list[dict[str, Any]]:
             for r in records
         ],
     )
-    print(f"HiGHS has the same optima, up to {bound(max(r['difference'] for r in records))}.\n")
+    print(f"HiGHS has the same optima, up to {bound(max(differences))}.\n")
     return records
 
 
@@ -435,6 +444,7 @@ def scenarios(quick: bool) -> list[dict[str, Any]]:
 def agreement(count: int) -> dict[str, Any]:
     record: dict[str, Any] = {"programs": count, "refuted": 0, "difference": 0.0, "exact_pivots": 0, "corrected": 0}
     seen: dict[str, int] = {}
+    largest = Fraction(0)
     for seed in range(count):
         rng = random.Random(seed)
         p = mixed_program(rng, rng.choice([8, 30, 120]))
@@ -442,15 +452,18 @@ def agreement(count: int) -> dict[str, Any]:
         result = p.exact()
         difference = p.compare(result, p.highs()())
         seen[result.status] = seen.get(result.status, 0) + 1
-        record["refuted"] += difference is None
-        record["difference"] = max(record["difference"], difference or 0.0)
+        if difference is None:
+            record["refuted"] += 1
+        else:
+            largest = max(largest, difference)
         record["exact_pivots"] += result.stats["exact_pivots"]
         record["corrected"] += result.stats["exact_pivots"] > 0
     record["statuses"] = seen
+    record["difference"] = above(largest)
     print(
         f"{count:,} random programs ({', '.join(f'{n:,} {s}' for s, n in sorted(seen.items()))}): HiGHS confirms the "
         f"status and the optimum of all but {record['refuted']}, where the certificate proves another answer than "
-        f"its own or it has none; the optima that it confirms differ by at most {bound(record['difference'])}. "
+        f"its own or it has none; the optima that it confirms differ by at most {bound(largest)}. "
         f"{record['corrected']} needed the exact simplex, with {record['exact_pivots']:,} pivots in all.\n"
     )
     return record
