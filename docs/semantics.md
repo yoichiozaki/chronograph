@@ -1333,9 +1333,15 @@ that order. What a cell means depends on its column:
   `InvalidValueError`, like two columns with one name. A PyArrow table that was made from a data
   frame has the columns that it shows, except those of levels without a name (`Table.from_pandas`
   makes a column of a range only with `preserve_index=True`).
-- What pandas calls missing (`isna()`: `None`, `NaN`, `pandas.NA`) is no value, also within the lists and
-  dicts of a column of Python objects. Such a column gets one type: integers next to a float become the
-  equal floats, and other mixtures are a `TypeError`, as are sets, which have no order.
+- What pandas calls missing (`isna()`: `None`, `pandas.NA`, `NaT`, a `NaN` of any type of number) is no
+  value, also within the lists and dicts of a column of Python objects. In a column of an Arrow type, a
+  `NaN` is a value.
+- A column of Python objects gets one type, and so does every place within its cells: the items of all
+  lists there, and the values of all dicts for one key. An object counts as what it stands for: NumPy's
+  scalars as the equal `bool`, `int` or `float`, and lists, tuples and NumPy's arrays as lists. An integer
+  next to floats becomes the equal float. A `TypeError` names the column if there is no common type: for
+  other mixtures, for an integer next to floats that is equal to none, for sets, which have no order, and
+  for a dict with a key that is no string or with two keys of the same characters.
 - The labels of a `MultiIndex` keep their type if some rows have none, whereas a column or an index of
   NumPy's integers consists of floats in pandas already once an entry is missing. A name that is no
   string is read as text (`1` as `"1"`).

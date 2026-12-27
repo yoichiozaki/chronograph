@@ -9,7 +9,11 @@ failure.
 
 from __future__ import annotations
 
+import collections
 import contextlib
+import datetime
+import decimal
+import enum
 import importlib.util
 import itertools
 import math
@@ -19,6 +23,7 @@ import re
 import struct
 import types
 import unittest
+import warnings
 from collections.abc import Iterable, Iterator, Sequence
 from typing import Any, NamedTuple
 from unittest import mock
@@ -1223,8 +1228,400 @@ class Polars(unittest.TestCase):
             cg.from_arrow(pl.DataFrame(ends).with_columns(x=pl.date(2026, 1, 1)))
 
 
+class Loose(str):
+    """A text that is equal to any other of the same letters."""
+
+    def __hash__(self) -> int:
+        return hash(self.casefold())
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, str) and self.casefold() == other.casefold()
+
+
+class Color(enum.StrEnum):
+    RED = "Red"
+
+
+class Half(float):
+    pass
+
+
+#: The type of the values at one place in the cells of a column: ``"bool"``, ``"int"``, ``"float"``, ``"str"``,
+#: ``("list", form)`` or ``("dict", {key: form})``.
+Form = Any
+
+
+class Cells:
+    """Random cells of a column of Python objects, each as a data frame can have it and as a plain value."""
+
+    def __init__(self, rng: random.Random) -> None:
+        import numpy as np
+        import pandas as pd
+
+        self.rng, self.np = rng, np
+        self.missing: list[Any] = [None, math.nan, np.float16("nan"), np.float32("nan"), np.float64("nan")]
+        self.missing += [
+            np.longdouble("nan"),
+            pd.NA,
+            pd.NaT,
+            np.datetime64("NaT", "s"),
+            np.timedelta64("NaT", "s"),
+            complex(math.nan, 1),
+        ]
+        self.missing += [decimal.Decimal("nan"), decimal.Decimal("snan"), Half("nan"), np.ma.masked, pa.scalar(None)]
+
+    def form(self, depth: int = 0) -> Form:
+        kind = self.rng.choice(
+            ["bool", "int", "float", "str", "list", "list", "dict", "dict"] if depth < 3 else ["int", "str"]
+        )
+        if kind == "list":
+            return kind, self.form(depth + 1)
+        if kind == "dict":
+            return kind, {
+                key: self.form(depth + 1) for key in self.rng.sample(["Red", "a", "b", "é\0"], self.rng.randint(0, 3))
+            }
+        return kind
+
+    def scalar(self, kind: str) -> tuple[Any, Any]:
+        """A value as an object of a random type, and as it is."""
+        rng, np = self.rng, self.np
+        if kind == "bool":
+            value: Any = rng.random() < 0.5
+            return rng.choice([bool, np.bool_, pa.scalar])(value), value
+        if kind == "str":
+            value = rng.choice(["Red", "", "x\0y", "日本"])
+            return rng.choice([str, np.str_, Loose, pa.scalar] + [Color] * (value == "Red"))(value), value
+        if kind == "float":
+            value = rng.choice([0.0, -0.0, 0.5, -2.0, math.inf, 2.0**11])
+            return rng.choice([float, Half, np.float16, np.float32, np.float64, pa.scalar])(value), value
+        value = rng.choice([0, 1, 5, -1, 100, 2**40, -(2**63), 2**63 - 1])
+        kinds = [np.int8, np.uint8, np.int16, np.uint16, np.int32, np.uint32, np.int64, np.uint64]
+        return rng.choice([int, pa.scalar, *(k for k in kinds if np.iinfo(k).min <= value <= np.iinfo(k).max)])(
+            value
+        ), value
+
+    def cell(self, form: Form, whole: bool = False) -> tuple[Any, Any]:
+        """A cell of this form, ``None`` for one without a value. A ``whole`` one has a value at every place."""
+        rng, np = self.rng, self.np
+        if not whole and rng.random() < 0.2:
+            return rng.choice(self.missing), None
+        if isinstance(form, str):
+            return self.scalar(form)
+        kind, inner = form
+        if kind == "dict":
+            items = [(key, self.cell(part, whole)) for key, part in inner.items() if whole or rng.random() < 0.8]
+            names = [rng.choice([str, np.str_, Loose])(key) for key, _ in items]
+            raw = zip(names, [x for _, (x, _) in items], strict=True)
+            return rng.choice([dict, collections.OrderedDict])(raw), {key: x for key, (_, x) in items}
+        items = [self.cell(inner, whole) for _ in range(rng.randint(1 if whole else 0, 3))]
+        return self.sequence([x for x, _ in items], [x for _, x in items], inner), [x for _, x in items]
+
+    def sequence(self, raw: list[Any], values: list[Any], inner: Form) -> Any:
+        """The items ``raw`` as a sequence of a random type, a vector of NumPy if that can hold the ``values``."""
+        rng, np = self.rng, self.np
+        if rng.random() < 0.4 and inner in ("bool", "int", "float") and (inner == "float" or None not in values):
+            dtype = {"bool": "?", "int": rng.choice(["i8", ">i8"]), "float": rng.choice(["f2", "f4", "f8", ">f4"])}[
+                inner
+            ]
+            vector = np.array([math.nan if x is None else x for x in values], dtype)
+            return rng.choice(
+                [vector, np.repeat(vector, 2)[::2], np.ma.array(vector, mask=[x is None for x in values])]
+            )
+        if rng.random() < 0.4:
+            objects = np.empty(len(raw), dtype=object)
+            for i, x in enumerate(raw):
+                objects[i] = x
+            return objects
+        return rng.choice([list, tuple])(raw)
+
+
+def one_type(cells: list[Any]) -> list[Any]:
+    """Plain cells as attributes hold them: an int becomes a float if there is one at the same place in any cell,
+    and a dict has no entries without a value."""
+    floats = set()
+
+    def look(x: Any, place: tuple[Any, ...]) -> None:
+        if isinstance(x, float):
+            floats.add(place)
+        for key, item in x.items() if isinstance(x, dict) else enumerate(x) if isinstance(x, list) else ():
+            look(item, (*place, key if isinstance(x, dict) else 0))
+
+    def give(x: Any, place: tuple[Any, ...]) -> Any:
+        if isinstance(x, dict):
+            return {key: give(item, (*place, key)) for key, item in x.items() if item is not None}
+        if isinstance(x, list):
+            return [give(item, (*place, 0)) for item in x]
+        return float(x) if type(x) is int and place in floats else x
+
+    for cell in cells:
+        look(cell, ())
+    return [give(cell, ()) for cell in cells]
+
+
+def places(form: Form, place: tuple[Any, ...] = ()) -> Iterator[tuple[tuple[Any, ...], Form]]:
+    """Every place in the cells of this form, and the form of what is there."""
+    yield place, form
+    if not isinstance(form, str):
+        kind, inner = form
+        for key, part in inner.items() if kind == "dict" else [(0, inner)]:
+            yield from places(part, (*place, key))
+
+
 @unittest.skipUnless(has("pandas") or REQUIRE_ARROW, "pandas is not installed")
 class Pandas(unittest.TestCase):
+    def read(self, cells: Any) -> list[Any]:
+        """The attributes of the nodes of a data frame with this column of objects, ``None`` for those without."""
+        import pandas as pd
+
+        column = pd.Series(cells, dtype=object)
+        nodes = pd.DataFrame({"id": pd.Series([f"{i:03}" for i in range(len(column))], dtype=object), "x": column})
+        no_edges = pd.DataFrame({"source": [], "target": []}, dtype=object)
+        return [attrs.get("x") for _, attrs in cg.from_arrow(no_edges, nodes).nodes(data=True)]
+
+    def test_random_objects_give_the_values_that_they_stand_for(self) -> None:
+        seen: collections.Counter[str] = collections.Counter()
+        for seed in range(400):
+            rng = random.Random(seed)
+            maker = Cells(rng)
+            form = maker.form()
+            cells = [maker.cell(form) for _ in range(rng.randrange(6))]
+            if rng.random() < 0.3 and form == "float":
+                cells.append((2**60, 2**60))  # an integer next to floats
+            seen[form if isinstance(form, str) else form[0]] += len(cells)
+            with self.subTest(seed=seed, form=form, cells=[x for x, _ in cells]), warnings.catch_warnings():
+                warnings.simplefilter("ignore")  # NumPy warns of values that overflow a float16
+                self.assertEqual(typed(self.read([x for x, _ in cells])), typed(one_type([x for _, x in cells])))
+        self.assertGreater(min(seen.values()), 50, seen)
+
+    def test_objects_of_two_types_at_one_place_are_refused(self) -> None:
+        wrong = {"bool": True, "int": 3, "float": 0.5, "str": "3", "list": [[]], "dict": {}}
+        names = {
+            "bool": "bools",
+            "int": "integers",
+            "float": "floats",
+            "str": "strings",
+            "list": "lists",
+            "dict": "dicts",
+        }
+        found = set()
+        for seed in range(400):
+            rng = random.Random(seed)
+            maker = Cells(rng)
+            form = maker.form()
+            place, there = rng.choice([*places(form)])
+            kind = there if isinstance(there, str) else there[0]
+            other = rng.choice([name for name in wrong if name != kind and {name, kind} != {"int", "float"}])
+
+            def spoiled(form: Form, at: tuple[Any, ...], other: str = other, maker: Cells = maker) -> Any:
+                """A whole cell with another type at one place."""
+                if not at:
+                    return wrong[other] if isinstance(wrong[other], (list, dict)) else maker.scalar(other)[0]
+                if form[0] == "list":
+                    return [spoiled(form[1], at[1:])]
+                return {
+                    k: spoiled(part, at[1:]) if k == at[0] else maker.cell(part, True)[0] for k, part in form[1].items()
+                }
+
+            cells = [maker.cell(form, whole=True)[0], spoiled(form, place), *(maker.cell(form)[0] for _ in range(2))]
+            rng.shuffle(cells)
+            found.add(frozenset({kind, other}))
+            one, two = names[kind], names[other]
+            message = f"column 'x' (of the nodes )?holds ({one} next to {two}|{two} next to {one}), which have no "
+            with (
+                self.subTest(seed=seed, form=form, cells=cells),
+                warnings.catch_warnings(),
+                self.assertRaisesRegex(TypeError, message),
+            ):
+                warnings.simplefilter("ignore")
+                self.read(cells)
+        self.assertEqual(len(found), 14)  # all pairs but integers and floats
+
+    def test_numbers_of_numpy_next_to_floats(self) -> None:
+        import numpy as np
+
+        # PyArrow reads the unsigned ones as signed, and 0.5 as 0 where an integer comes first.
+        near = 2**64 - 2048  # the largest that a float is equal to
+        for value, equal in ((near, True), (2**64 - 1, False), (2**63, True), (2**53 + 1, False), (2**53, True)):
+            for number in (value, np.uint64(value)):
+                columns: list[list[Any]] = [[number, 0.5], [0.5, number], [np.float16(0.5), number]]
+                nested: list[list[Any]] = [[[x], [y]] for x, y in columns]
+                nested += [[{"k": x}, {"k": y}] for x, y in columns]
+                nested += [[np.array([value], "u8"), [0.5]], [np.array([0.5]), np.array([value], "u8")]]
+                for cells in [*columns, *nested]:
+                    with self.subTest(cells=cells):
+                        if equal:
+                            read = str(self.read(cells))
+                            self.assertIn(repr(float(value)), read)
+                            self.assertIn("0.5", read)
+                        else:
+                            message = f"column 'x' holds {value} next to floats, and no float is equal to it$"
+                            with self.assertRaisesRegex(TypeError, message):
+                                self.read(cells)
+        self.assertEqual(typed(self.read([np.float16(0.5), 100000])), typed([0.5, 100000.0]))
+        for beyond in (10**400, -(10**5000)):
+            with self.assertRaisesRegex(TypeError, "holds an integer of [0-9]+ bits next to floats"):
+                self.read([0.5, beyond])
+        # Alone they are integers, of which attributes hold those of 64 signed bits and weights the others, too.
+        for cells in ([np.uint64(2**64 - 1), 1], [[2**63]], [{"k": np.array([2**64 - 1], "u8")}]):
+            with self.subTest(cells=cells), self.assertRaises(cg.LimitExceededError):
+                self.read(cells)
+        for cells in ([2**64], [2**63, -1], [[-(2**63) - 1]]):
+            with (
+                self.subTest(cells=cells),
+                self.assertRaisesRegex(TypeError, "column 'x' holds integers that are too large"),
+            ):
+                self.read(cells)
+        import pandas as pd
+
+        weights = pd.Series([np.uint64(2**64 - 1), None, 2**63], dtype=object)
+        edges = cg.from_arrow(pd.DataFrame({**ENDS, "weight": weights}), default_weight=7).edges()
+        self.assertEqual([w for _, _, w in edges], [2**64 - 1, 2**63, 7])
+
+    def test_keys_of_dicts_are_names(self) -> None:
+        import numpy as np
+
+        class Alone(str):
+            __hash__ = object.__hash__
+            __eq__ = object.__eq__
+
+        # PyArrow makes one field of a text and the same bytes, and reads one of the two.
+        for key in (b"a", np.bytes_(b"a"), 1, None, ("a",)):
+            for cells in (
+                [{key: 1}, {"a": 2}],
+                [{"a": 2}, {key: 1}],
+                [{"a": 2, key: 1}],
+                [[{key: 1}, {"a": 2}]],
+                [{key: 1}],
+            ):
+                name = type(key).__name__
+                message = f"^column 'x' of the nodes holds dicts with keys of type {name}; they must be strings$"
+                with self.subTest(cells=cells), self.assertRaisesRegex(TypeError, message):
+                    self.read(cells)
+        with self.assertRaisesRegex(
+            TypeError, "^column 'x' of the nodes holds dicts with two keys of the same characters$"
+        ):
+            self.read([{Alone("a"): 1, Alone("a"): 2}])
+        cells = [{Loose("K"): 1}, {"k": 2}, {Color.RED: 3, "red": 4}]
+        self.assertEqual(self.read(cells), [{"K": 1}, {"k": 2}, {"Red": 3, "red": 4}])
+
+    def test_a_missing_number_has_any_type(self) -> None:
+        import numpy as np
+        import pandas as pd
+
+        for number in (np.float16, np.float32, np.float64, np.longdouble, float):
+            missing = number("nan")
+            for values in ([1.5], ["a"], [True], [7], [[1]], []):
+                with self.subTest(number=number.__name__, values=values):
+                    self.assertEqual(typed(self.read([missing, *values])), typed([None, *values]))
+                    self.assertEqual(typed(self.read([[missing, *values]])), typed([[None, *values]]))
+                    self.assertEqual(
+                        typed(self.read([{"k": missing}, *({"k": x} for x in values)])),
+                        typed([{}, *({"k": x} for x in values)]),
+                    )
+        # A NaN in a column of Arrow is a value, also in pandas.
+        column = pd.Series([math.nan, None, 1.0], dtype=object)
+        arrow = pd.arrays.ArrowExtensionArray(pa.array([math.nan, None, 1.0]))
+        for x, expected in ((column, [None, None, 1.0]), (arrow, [math.nan, None, 1.0])):
+            nodes = pd.DataFrame({"id": ["0", "1", "2"], "x": x})
+            s = cg.from_arrow(pd.DataFrame({"source": [], "target": []}, dtype=object), nodes)
+            self.assertEqual(typed([attrs.get("x") for _, attrs in s.nodes(data=True)]), typed(expected))
+
+    def test_objects_within_objects(self) -> None:
+        import numpy as np
+        import pandas as pd
+
+        def nested(levels: int, inner: Any = 1) -> Any:
+            for _ in range(levels):
+                inner = [inner]
+            return inner
+
+        self.assertEqual(self.read([nested(32)]), [nested(32)])
+        # To write out all that they contain would never end, and PyArrow does not notice it.
+        itself: list[Any] = []
+        itself.extend([itself, itself])
+        first: list[Any] = [1]
+        second = {"k": first, "l": first}
+        first.extend([second, second])
+        array = np.empty(2, dtype=object)
+        array[:] = [array, array]
+        for x in (nested(33), nested(40), itself, first, second, array):
+            for cells in ([x], [x, None, x], [{"k": x}]):
+                # (Those with a number in them have two types at one place, which is noticed first.)
+                message = " holds (values that are nested too deeply, which attributes cannot|integers next to dicts,)"
+                with self.subTest(x=type(x).__name__), self.assertRaisesRegex(TypeError, message):
+                    self.read(cells)
+        ends = {"source": ["a"], "target": ["b"]}
+        for levels, multigraph in ((30, True), (31, True), (32, False)):
+            frame = pd.DataFrame({**ends, "x": pd.Series([nested(levels)], dtype=object)})
+            refused = (
+                self.assertRaisesRegex(TypeError, "nested too deeply") if levels == 31 else contextlib.nullcontext()
+            )
+            with self.subTest(levels=levels, multigraph=multigraph), refused:
+                self.assertEqual(cg.from_arrow(frame, multigraph=multigraph).edge_count, 1)
+        # What occurs many times is there as often.
+        same, table = ["a", None], {"k": [1, 2], "l": 0.5}
+        self.assertEqual(self.read([[same, same, None], [same], []]), [[same, same, None], [same], []])
+        self.assertEqual(
+            self.read([{"p": table, "q": [table, table]}, {"q": [None, table]}]),
+            [{"p": table, "q": [table, table]}, {"q": [None, table]}],
+        )
+        # Arrays of NumPy are lists as well, whatever their shape.
+        box = np.empty((), dtype=object)
+        box[()] = np.int8(3)
+        cells = [np.array([[1, 2], [3, 4]], "u1"), [[5], np.array([-6])]]
+        self.assertEqual(self.read(cells), [[[1, 2], [3, 4]], [[5], [-6]]])
+        self.assertEqual(typed(self.read([box, np.array(4), 5])), typed([3, 4, 5]))
+        self.assertEqual(self.read([np.array(["a", "b"]), ["c"]]), [["a", "b"], ["c"]])
+
+    def test_objects_that_attributes_cannot_hold_are_named(self) -> None:
+        import numpy as np
+        import pandas as pd
+
+        day = datetime.date(2026, 1, 1)
+        others: list[tuple[Any, str]] = [
+            (day, r"date32\[day\] values, which attributes cannot hold; cast it or leave it out"),
+            (pd.Timestamp(day), "timestamp"),
+            (np.datetime64(day, "s"), "timestamp"),
+            (datetime.timedelta(1), "duration"),
+            (np.timedelta64(1, "s"), "duration"),
+            (decimal.Decimal("1.5"), r"decimal128\(2, 1\) values"),
+            (b"a", "binary values"),
+            (np.array([b"a"]), r"NumPy arrays of \|S1 values, which attributes cannot hold"),
+            (np.array([day], "M8[ns]"), r"NumPy arrays of datetime64\[ns\] values"),
+            (np.array([1j]), "NumPy arrays of complex128 values"),
+            (np.zeros(1, [("a", "i4")]), "NumPy arrays of "),
+            (frozenset({1}), "sets, which have no order"),
+        ]
+        for x, message in others:
+            for cells in ([x], [None, x, 1], ["a", x], [[x]], [[1.5], [x]], [{"k": x}, {"k": True}]):
+                with (
+                    self.subTest(x=type(x).__name__, cells=cells),
+                    self.assertRaisesRegex(TypeError, f"^column 'x' of the nodes holds {message}"),
+                ):
+                    self.read(cells)
+        for x in (
+            object(),
+            range(3),
+            1j,
+            np.longdouble(1.5),
+            collections.deque([1]),
+            pd.Series([1]),
+            np.datetime64(day),
+        ):
+            name = type(x).__name__
+            message = f"^the nodes cannot be read as an Arrow table: column 'x' has an object of type {name}: "
+            for cells in ([x], [1.5, x], [{"k": [x]}]):
+                with self.subTest(x=type(x).__name__), self.assertRaisesRegex(TypeError, message):
+                    self.read(cells)
+        frame = pd.DataFrame({**ENDS, "weight": pd.Series([decimal.Decimal(1)] * 3, dtype=object)})
+        with self.assertRaisesRegex(TypeError, "^column 'weight' of the edges must hold integers, not decimal128"):
+            cg.from_arrow(frame)
+        # Should another version of PyArrow take one of them for a number, that is no reason to lose it.
+        message = "^column 'x' of the nodes holds objects of type date, which attributes cannot hold; cast it or "
+        willing = mock.patch.object(_arrow._Arrays, "unsupported", return_value=None)
+        with willing, self.assertRaisesRegex(TypeError, message):
+            self.read([day])
+
     def test_frames(self) -> None:
         import pandas as pd
 

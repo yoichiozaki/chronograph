@@ -2512,7 +2512,7 @@ order.
        RDF triples, is counted once and then follows the updates. Rejected: leaving the numbers out (the
        Studio shows them after every commit).
 105. **The conversions keep names, indexes and graphs, or refuse them (0.5, #467, #470, #472, #475, #492,
-     #493, #508, #510, #522, #562, #563, #589).** Those of decision 94 lost some of what they were given without
+     #493, #508, #510, #522, #562, #563, #589, #634–#636, #666).** Those of decision 94 lost some of what they were given without
      an error: the values of a dictionary, the end of a name, an index, the name of a graph.
      - **What PyArrow and pandas made does not go through the interface between libraries.** In an Arrow C
        stream, names are C strings, which end at a NUL. A PyArrow table is read as it is, and a data frame of
@@ -2534,11 +2534,22 @@ order.
        are dropped before, for they may have no Arrow type. Rejected: writing out the labels in Arrow (texts
        that are short as labels can exceed what one array addresses) and pandas' nullable types (a rule for
        every type of a level).
-     - **A column of Python objects has one type, or it is refused (#562).** PyArrow finds the type. It took a
-       set for a list in the order of the hashes, so that the same frame had another digest in the next run,
-       and made `1.0` of a `True` that came after a float, while one that came before was an error. Both are
-       a `TypeError` with the name of the column. An integer next to floats becomes the equal float, for a
-       column needs a type. Rejected: attributes of the objects' own types (no table could give them back).
+     - **A column of Python objects has one type, or it is refused (#562, #634–#636, #666).** PyArrow found the
+       type at first, and a check afterwards looked for what it had misread: a set that became a list in the
+       order of the hashes, so that the same frame had another digest in the next run, and a `True` after a
+       float that became `1.0`. That check knew two mistakes and saw them in lists and dicts only, but
+       PyArrow has more rules of its own. Next to a float it read `numpy.uint64(2**64 - 2048)` as `-2048.0`,
+       before an integer `numpy.float16(0.5)` as `0`, and next to an integer `numpy.True_` as `1`. It kept
+       the `NaN` of a `numpy.float32`, made one field of the keys `b"a"` and `"a"`, of which it read one,
+       and ended the process for a list that contains itself. So the type is found here now, from the
+       objects at one place after the other, before PyArrow sees them, and PyArrow writes down values
+       of a type that it is told. An integer next to floats becomes the equal float, for a column needs a
+       type, and without one the column is refused. What occurs again within others is written once, which
+       ends the lists that contain themselves at the limit of nesting. All items of a place are looked at
+       together, by the few types that they have: a column of a million strings takes 0.04 s more, in an import
+       of 2 s. Rejected: attributes of the objects' own types (no table could give them back), more checks
+       of the result (they would have to know every rule of every version of PyArrow), and a call for each
+       cell (a look at the types of all of them is enough for most columns).
      - **A dictionary is known again by its memory, if the buffers are all of it.** The batches of a table
        share their dictionaries, and copying a large one for each small batch would cost more than the
        rows. But the buffers of lists, structs and dictionaries leave out the dictionaries in them, so
@@ -2548,8 +2559,8 @@ order.
        did, so the IDs of a table were refused in a form in which attributes were read. One function now
        tells the type behind the dictionaries for all checks. Rejected: decoding such columns first, which
        writes out for every row what a dictionary holds once.
-     - **A `TypeError` for a table is PyArrow's opinion of it (#563).** Its classes and `OverflowError` tell
-       that something cannot be converted if PyArrow raises them. The same handler covered the caller's
+     - **A `TypeError` for a table is PyArrow's opinion of it (#563).** Its classes tell that something cannot
+       be converted if PyArrow raises them. The same handler covered the caller's
        `__arrow_c_stream__`, so a counter that overflowed there looked like a wrong argument. The code of
        others now runs before and outside: the stream is made, and extension arrays of pandas convert
        themselves, before PyArrow gets the results. Rejected: `OverflowError` around the conversion of data
