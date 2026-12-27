@@ -109,9 +109,9 @@ Versioned knowledge graphs, live queries and exact optimization
   named graph or a union, so ontology, shapes and data can share one versioned dataset.
   `at(target)` equals a fresh validation and validates again only the (shape, focus node) pairs
   whose targets or reads the commits' changes touch, found by a backward search along the
-  shapes' paths and the patterns of their queries; class-hierarchy changes that matter and searches
-  over their work budget rebuild with a reason, and results live in a persistent tree shared between
-  versions. `sh:pattern`
+  shapes' paths and the patterns of their queries; class-hierarchy changes that matter, data on which
+  a query can fail and searches over their work budget rebuild with a reason, and results live in a
+  persistent tree shared between versions. `sh:pattern`
   uses the new std-only `chronograph_core::regex`: XML Schema / XPath regular expressions (flags
   `s`, `m`, `i`, `x`, `q`, Unicode 18.0 categories and blocks, `fn:replace`) matched in linear
   time. Rust: `chronograph_core::shacl` (`Shapes`, `Validator`, `ValidationResult`,
