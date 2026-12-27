@@ -771,8 +771,8 @@ message="integrate")` repairs the alignment (unless `repair=False`), then commit
 are; a triple of both ontologies keeps the annotations of `a`. Blank nodes stay apart, as in an
 RDF merge: `[ a :Person ]` in both ontologies is two persons. A blank node of `b` with the label
 of one of `a` gets the next [copy number](rdf.md#the-mapping), so the labels of the result are
-stable as well. Only the blank nodes that two versions of one lineage have from their last common
-version are the same nodes. The result:
+stable as well. Two versions of one lineage are one ontology that was edited, so they
+[share blank nodes](rdf.md#the-mapping): those of the last version that both contain. The result:
 
 - `snapshot`: the integrated ontology, a child of `a`, so `cg.diff(a, snapshot)` is what
   integration added. Each correspondence's triple has the edge attributes `confidence`,

@@ -3195,6 +3195,94 @@ fn blank_nodes_of_two_ontologies_stay_apart() {
     assert_eq!(blank_nodes(&twice.unwrap()), 2 * labels.len());
 }
 
+#[test]
+fn versions_share_a_blank_node_wherever_it_is_now() {
+    use crate::rdf::{Format, ParseOptions, append_into, parse};
+    let trig = |doc: &str| parse(doc, Format::TriG, &ParseOptions::default(), "").unwrap();
+    // Parallel edges `(subject, object, key)`.
+    type Quads = BTreeSet<[String; 3]>;
+    let quads = |s: &Snapshot| -> Quads {
+        let quads = RdfView::new(s).unwrap().quads();
+        let quads = quads.iter().map(|q| [q.subject(), q.object(), q.key()]);
+        quads.map(|q| q.map(str::to_owned)).collect()
+    };
+    let change = |s: &Snapshot, gone: [&str; 3], new: [&str; 3]| {
+        let mut g = s.branch();
+        put(&mut g, new[0], new[2], new[1]);
+        let both = g.commit("one more");
+        g.remove_parallel_edge(gone[0], gone[1], gone[2]).unwrap();
+        for n in &gone[..2] {
+            let at = g.find(n).unwrap();
+            if g.state.out(at).is_empty() && g.state.inc(at).is_empty() {
+                g.remove_node(n).unwrap();
+            }
+        }
+        [both, g.commit("one less")]
+    };
+    let options = IntegrateOptions::new().with_repair(false);
+    let integrated = |a: &Snapshot, b: &Snapshot| {
+        let out = integrate(a, b, &[], &options).unwrap();
+        out.snapshot
+    };
+    // In both orders, the triples of both sides with the blank nodes that they have there.
+    let one = |a: &Snapshot, b: &Snapshot| {
+        for (a, b) in [(a, b), (b, a)] {
+            assert_eq!(quads(&integrated(a, b)), &quads(a) | &quads(b));
+        }
+    };
+
+    // A graph gets another triple and loses the one that it had, on one side or on both.
+    let doc = "_:g { <urn:a> <urn:p> <urn:b> }";
+    let s = trig(doc);
+    let name = RdfView::new(&s).unwrap().graph_names().remove(0);
+    let key = |p: &str| edge_key(p, Some(&name));
+    let old = ["urn:a", "urn:b", &key("urn:p")];
+    let [u, t] = change(&s, old, ["urn:a", "urn:b", &key("urn:q")]);
+    let [_, v] = change(&s, old, ["urn:c", "urn:b", &key("urn:r")]);
+    for (a, b) in [(&s, &t), (&u, &t), (&t, &v), (&u, &v), (&s, &v)] {
+        one(a, b);
+        let names = RdfView::new(&integrated(a, b)).unwrap().graph_names();
+        assert_eq!(names, std::slice::from_ref(&name));
+    }
+    // A blank node goes from a triple into a triple term and into the name of a graph.
+    let x = trig("_:x <urn:p> <urn:b> .");
+    let node = x.nodes().into_iter().find(|n| n.starts_with("_:")).unwrap();
+    let old = [&*node, "urn:b", "urn:p"];
+    let term = format!("<<( {node} <urn:p> <urn:b> )>>");
+    let named = edge_key("urn:p", Some(&node));
+    let places = [
+        ["urn:a", &term, "urn:says"],
+        ["urn:a", "urn:b", &named],
+        ["urn:a", &node, "urn:knows"],
+    ];
+    let moved = places.map(|new| change(&x, old, new)[1].clone());
+    for (i, a) in moved.iter().enumerate() {
+        one(&x, a);
+        moved[i + 1..].iter().for_each(|b| one(a, b));
+    }
+
+    // What a side has got by a merge is common, too, although no ancestor of it has that.
+    let root = trig("<urn:a> <urn:p> <urn:b> .");
+    let with = |s: &Snapshot, doc: &str| {
+        let mut g = s.branch();
+        append_into(&mut g, doc, Format::TriG, &ParseOptions::default()).unwrap();
+        g.commit("")
+    };
+    let feature = with(&root, doc);
+    let merged = crate::merge(&with(&root, "<urn:c> <urn:p> 1 ."), &feature, "").unwrap();
+    let later = with(&feature, "<urn:c> <urn:p> 2 .");
+    one(&merged, &later);
+    assert_eq!(blank_nodes(&integrated(&merged, &later)), 1);
+
+    // What two sides have got on their own is not, whether they are versions of one ontology or not.
+    let other = with(&root, doc);
+    for (a, b) in [(&feature, &other), (&s, &trig(doc)), (&t, &trig(doc))] {
+        for (a, b) in [(a, b), (b, a)] {
+            assert_eq!(blank_nodes(&integrated(a, b)), 2);
+        }
+    }
+}
+
 /// Statements that share few forms, so that documents of them have many isomorphic parts; every
 /// blank node label starts with `scope`.
 fn random_document(rng: &mut Rng, scope: &str, statements: usize) -> String {
@@ -3260,7 +3348,7 @@ fn unions_are_rdf_merges() {
             let kept = view.annotations(q.subject(), q.predicate(), q.object(), q.graph());
             assert_eq!(kept.as_ref(), Some(q.annotations()), "{q:?}");
         }
-        relabelled += crate::rdf::mapping::standardize_apart(&a, &b).len();
+        relabelled += crate::rdf::blank::standardize_apart(&a, &b).len();
     }
     assert!(relabelled > 100, "{relabelled}");
 }

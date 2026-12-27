@@ -99,6 +99,7 @@ DATALOG_API = "crates/chronograph-core/src/datalog/mod.rs"
 DATALOG_CHANGES = "crates/chronograph-core/src/datalog/changes.rs"
 DATALOG_EDB = "crates/chronograph-core/src/datalog/edb.rs"
 DATALOG_SYNTAX = "crates/chronograph-core/src/datalog/syntax.rs"
+RDF_BLANK = "crates/chronograph-core/src/rdf/blank.rs"
 RDF_CANON = "crates/chronograph-core/src/rdf/canon.rs"
 RDF_DATASET = "crates/chronograph-core/src/rdf/dataset.rs"
 RDF_GRAPHS = "crates/chronograph-core/src/rdf/graphs.rs"
@@ -1784,10 +1785,18 @@ MUTATIONS = [
     ),
     Mutation(
         "blank nodes of two ontologies with the same label become one node",
-        RDF_MAPPING,
-        "    labels_apart(&labels, &taken)\n",
-        "    labels_apart(&labels, &taken).into_iter().take(0).collect()\n",
+        RDF_BLANK,
+        "    labels_apart(&new, &taken)\n",
+        "    labels_apart(&new, &taken).into_iter().take(0).collect()\n",
         "ontology::tests::unions_are_rdf_merges",
+        target="lib",
+    ),
+    Mutation(
+        "a graph with a blank name is another one once the triple is gone that it had",
+        RDF_BLANK,
+        "    for ((_, key), _) in edges.iter().filter(|(_, there)| **there) {",
+        "    for ((_, key), _) in edges.iter().filter(|(_, there)| **there && false) {",
+        "ontology::tests::versions_share_a_blank_node_wherever_it_is_now",
         target="lib",
     ),
     Mutation(

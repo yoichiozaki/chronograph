@@ -490,6 +490,7 @@ mutant and requires its named test to fail. `--shard 2/4` runs the second of fou
 | integration records the matcher as the provenance | `ontology::tests::integration_records_provenance_and_builds_a_taxonomy` (core unit) |
 | integration drops the evidence of a correspondence whose SKOS triple another one has | `ontology::tests::correspondences_that_share_a_triple_keep_their_evidence` (core unit) |
 | blank nodes of two ontologies with the same label become one node | `ontology::tests::unions_are_rdf_merges` (core unit) |
+| a graph with a blank name is another one once the triple is gone that it had | `ontology::tests::versions_share_a_blank_node_wherever_it_is_now` (core unit) |
 | `revert` undoes a merged-in commit against the merge base (its branch's earlier commits too) | `revert_undoes_a_merged_commit_against_its_own_parent` |
 | a merge does not record the version it merged (merged-in commits cannot be reverted) | `revert_undoes_a_merged_commit_against_its_own_parent` |
 | a merge starts from the common ancestor in the tree of parents (what was undone comes back) | `a_branch_merged_again_brings_only_what_is_new` (merge) |

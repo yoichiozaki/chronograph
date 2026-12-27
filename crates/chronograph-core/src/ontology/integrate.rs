@@ -8,8 +8,9 @@ use crate::attrs::{Attrs, Value};
 use crate::error::{Error, Result};
 use crate::graph::{Graph, Snapshot};
 use crate::multi::record;
+use crate::rdf::blank::standardize_apart;
 use crate::rdf::dataset::relabel_id;
-use crate::rdf::mapping::{edge_key, plain_record, standardize_apart};
+use crate::rdf::mapping::{edge_key, plain_record};
 use crate::rdf::{RdfQuad, RdfView};
 
 use super::align::{Correspondence, Entities, Vocabulary, entities};
@@ -190,8 +191,9 @@ pub struct Integration {
 /// annotations. The taxonomy and the report come from a reasoner over the result.
 ///
 /// The ontologies are merged as RDF 1.1 Semantics defines it: a blank node of `b` is never one
-/// of `a`, so its label gets a copy number if `a` uses it. Only the blank nodes that two
-/// versions of one lineage have from their last common version are the same.
+/// of `a`, so its label gets a copy number if `a` uses it. Two versions of one lineage are one
+/// ontology that was edited: they share the blank nodes of the last version that both contain
+/// (what they merged included), wherever these occur now.
 ///
 /// A triple holds the evidence of one correspondence. SKOS does not tell classes from
 /// properties, so a pair of IRIs that denote both (punning) can have two correspondences with

@@ -155,6 +155,17 @@ number for components of several blank nodes. A label depends only on its compon
 - **re-importing a changed document keeps the labels of every unchanged component**, so
   release-to-release diffs stay small.
 
+**Shared blank nodes.** A label describes a blank node, it does not identify it: `[ a :Person ]` in
+two documents gets one label and is two persons. The versions of a lineage, on the other hand, are
+one dataset that its commits edit, and a blank node keeps its label through every edit. So two
+versions share the blank nodes of the last version that both contain (their common ancestor, or a
+later version that has come to a side by a merge): one that this version has is the same one in both,
+whether it occurs now in a triple, in a triple term or as the name of a graph, and whatever became of
+the triples that it had. Any other label that both have names two blank nodes. Across
+[`without_history()`](semantics.md#endless-histories-without_history) no common version is known,
+except for the one that was cut. [`ontology.integrate`](ontology.md#integration) and `repair` bring
+two snapshots together by this rule.
+
 **Imports.** `load_into(graph, ...)` replaces the content of a workspace with a document,
 changing only what differs: nodes, triples and annotations that stay the same are not touched,
 so the next commit's diff is the triple-level change. It is all or nothing: after an error the
