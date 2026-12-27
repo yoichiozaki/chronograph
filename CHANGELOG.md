@@ -722,7 +722,7 @@ Versioned knowledge graphs, live queries and exact optimization
   phone, where they widened the page or stuck out of their boxes, and the labels of the time axis no
   longer run into each other there (#383). A report without losses has sentences in the places of the
   charts and tables that would show them; the curve of the *Plan* view had coordinates that were no
-  numbers (#593).
+  numbers (#593). Its axis is a share of the events, as it says now, not of the demand (#607).
 - **Constellation.** Every version that the page counts as open can be opened. Several changes can fall
   into one microsecond, and a moment stands only for the last of them: of the 102,568 versions of the
   first minute, 2,881 could not be reached. Versions now have numbers, to type or to step through with

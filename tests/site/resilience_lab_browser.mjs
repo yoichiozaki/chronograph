@@ -310,6 +310,13 @@ await browserChecks(page, async (t) => {
   const last = report.plan.exact.at(-1);
   const own = await given("() => {}");
   check("the plan calls a portfolio the best one if that is proved", optimal.test(own.verdict) === last.proved && own.search.every(([gap, how], i) => report.plan.exact[i].proved === (how === "optimal") && report.plan.exact[i].proved === !gap.startsWith("≤")), JSON.stringify(own));
+  // The axes of the exceedance curve: pallets, and a share of the events, not of the demand.
+  const losses = report.events.rows.map((row) => row[column.unserved]), hurt = losses.filter((n) => n > 0).length / losses.length;
+  const axes = await evaluate(`[...document.querySelectorAll('svg[aria-label="Loss exceedance curve"] text')].map((e) => e.textContent)`);
+  check("the exceedance curve says that it counts events", axes.at(-1) === `unserved pallets/day (log scale) — share of events that lose more (${fmt(losses.length)} in all)` && axes.at(-2) === `${(100 * hurt).toFixed(0)}%` && losses.length !== report.network.demand && !axes.join().includes(fmt(report.network.demand)), JSON.stringify(axes));
+  await press("#tab-risk");
+  const cards = await evaluate(`[...document.querySelectorAll("#panel .stat")].map((e) => e.textContent).filter((x) => /(expected unserved|worst event)/.test(x))`);
+  check("and the cards that their percentages are shares of the demand", cards.join() === [[report.risk.expected_unserved, 1, "expected unserved", 2], [report.risk.max_unserved, 0, "worst event", 1]].map(([n, d, label, digits]) => `${n.toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d })}${label} · ${((100 * n) / report.network.demand).toFixed(digits)}% of demand`).join(), JSON.stringify(cards));
   const skipped = await given(`({ plan, meta }) => { meta.params.exact_limit = 0; for (const row of plan.exact) Object.assign(row, { best: row.greedy, nodes: 0, proved: false, gap: 0.1021 }); }`);
   check("without a search it does not", skipped.verdict === `At ¥${last.budget}B nobody has looked for a better portfolio than the greedy one. The greedy portfolio saves at least 89.7% of what the best one does.` && skipped.search.every((row) => row.join() === "≤ 10.3%,no search: bound"), JSON.stringify(skipped));
   const halted = await given(`({ plan, meta }) => { meta.params.exact_limit = 40; Object.assign(plan.exact.at(-1), { nodes: 40, proved: false, gap: 0.15 }); }`);

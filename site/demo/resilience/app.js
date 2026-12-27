@@ -634,7 +634,7 @@ import * as T from "./timeline.js";
   const twoNetworks = (text) => `<p class="legend-inline small"><span style="color:var(--accent)">━</span> current network · <span style="color:var(--add)">━</span> with the portfolio — ${text}</p>`;
 
   // Share of events whose loss exceeds x, on a log x axis of at least one decade.
-  function exceedance(series, demand) {
+  function exceedance(series) {
     const W = 440, H = 170, L = 38, B = 30, T = 8;
     const xmax = Math.max(...series.flatMap((s) => s.values));
     if (!(xmax > 0)) return none("No event of the main sample costs a delivery.");
@@ -650,7 +650,7 @@ import * as T from "./timeline.js";
       out += `<text x="${lx(10 ** e)}" y="${H - B + 13}" text-anchor="middle">${fmt(10 ** e)}</text>`;
     }
     for (const p of [0, ymax / 2, ymax]) out += `<text x="${L - 4}" y="${ly(p) + 3}" text-anchor="end">${pct(p, p && digits)}</text>`;
-    out += `<text x="${(L + W) / 2}" y="${H - 2}" text-anchor="middle">unserved pallets/day (log scale) — share of ${fmt(demand)} total</text>`;
+    out += `<text x="${(L + W) / 2}" y="${H - 2}" text-anchor="middle">unserved pallets/day (log scale) — share of events that lose more (${fmt(series[0].values.length)} in all)</text>`;
     for (const s of series) {
       const v = s.values.filter((x) => x > 0).sort((a, b) => a - b);
       const N = s.values.length;
@@ -888,10 +888,10 @@ import * as T from "./timeline.js";
           Unserved demand is the shortfall of the maximum flow from the plants to the delivery points, in pallets per day, on the day of the event;
           lost pallet-days add it up over the event's recovery (see the Annual tab for frequencies).</p>
         <div class="stats">
-          ${stat(fmt(R.expected_unserved, 1), "expected unserved", pct(R.expected_unserved / demand, 2))}
+          ${stat(fmt(R.expected_unserved, 1), "expected unserved", `${pct(R.expected_unserved / demand, 2)} of demand`)}
           ${stat(fmt(R.p95_unserved), "95th percentile")}
           ${stat(fmt(R.p99_unserved), "99th percentile")}
-          ${stat(fmt(R.max_unserved), "worst event", pct(R.max_unserved / demand, 1))}
+          ${stat(fmt(R.max_unserved), "worst event", `${pct(R.max_unserved / demand, 1)} of demand`)}
           ${stat(pct(R.share_with_loss, 1), "events with any loss")}
           ${stat(fmt(R.expected_isolated, 1), "expected cut off", "no route at all")}
           ${stat(fmt(R.expected_lost), "expected lost pallet-days", "per event, until repaired")}
@@ -1214,7 +1214,7 @@ import * as T from "./timeline.js";
         · <button class="mini" id="zoom-event">Zoom to the event</button>${eventTimeline(id).goods ? "" : `
         · its replay shows lanes, sites and cut-off customers; ${claims.goodsText(Object.keys(D.replay.events).length, D.meta.params)}`}</p>
       <div class="stats">
-        ${stat(fmt(e.unserved), "unserved pallets/day", pct(e.unserved / N.demand, 2))}
+        ${stat(fmt(e.unserved), "unserved pallets/day", `${pct(e.unserved / N.demand, 2)} of demand`)}
         ${stat(fmt(e.isolated), "cut off from every plant")}
         ${stat(fmt(Math.max(0, shortfall)), "short of capacity")}
         ${stat(`${fmt(e.lead, 1)} min`, "mean lead time", `${signed(e.lead - base.lead_mean, 1)} min`)}
@@ -1337,7 +1337,7 @@ import * as T from "./timeline.js";
   // ------------------------------------------------------------------ Plan
 
   function renderPlan() {
-    const P = D.plan, demand = D.network.demand;
+    const P = D.plan;
     const byId = new Map(P.projects.map((p) => [p.id, p]));
     const status = new Map();
     for (const s of P.steps) status.set(s.project, s.result);
@@ -1393,7 +1393,7 @@ import * as T from "./timeline.js";
           ${stat(`${pct(before.share_with_loss, 0)} → ${pct(after.share_with_loss, 0)}`, "events with loss")}
         </div>
         <p class="muted small">Per-event figures over the ${T.plural(before.events, "event")} of the main sample, none of which the planner used; the annual ones on a second stratified sample of ${fmt(A.sample.events)} events.</p>
-        ${exceedance([{ name: "current network", values: events.map((e) => e.unserved), cls: "" }, { name: "with the portfolio", values: events.map((e) => e.after), cls: "after" }], demand)}
+        ${exceedance([{ name: "current network", values: events.map((e) => e.unserved), cls: "" }, { name: "with the portfolio", values: events.map((e) => e.after), cls: "after" }])}
       </div>
       <div class="box">
         <h3>How good is the greedy portfolio?</h3>

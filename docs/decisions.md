@@ -2482,6 +2482,9 @@ order.
       minimum cut was unique "in all 0 events". A chart or a table of losses that has none is a sentence
       now, and a scale has a length however small the largest loss is. The browser test goes through every
       view of such reports, and of one with a single lost pallet, and looks for values that are no numbers.
+    - **A percentage says of what (#607).** The exceedance curve gives a share of the events and was
+      labelled with the total demand. It names the events now, and the cards that give a share of the
+      demand say that.
 110. **Indexes go by IDs and sizes, and limits are exact (second 0.5 review of the core engine, #532,
     #534, #538–#540).** The corrections of the first review had stopped short: two of the indexes worked
     in the order of the IDs, sums were exact if no cost had a fraction, and the sizes of products left
