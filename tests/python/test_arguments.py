@@ -181,6 +181,8 @@ class Arguments(unittest.TestCase):
             "Correspondence": ontology.Correspondence("http://ex/a", "http://ex/b"),
             "Triple": rdf.Triple("http://ex/a", "http://ex/p", "http://ex/b"),
             "Inconsistency": ontology.Inconsistency("rule", ("http://ex/a",)),
+            "LinearProgram": algorithms.LinearProgram([1, 1], [([1, 1], ">=", 1)]),
+            "LinearProgramBasis": algorithms.LinearProgramBasis("B", ""),
         }
 
     def make(self, annotation: ast.expr) -> Any:
@@ -472,7 +474,9 @@ DOCUMENTED: dict[tuple[str, str], tuple[type[Exception], bool]] = {
     **{("", w): (cg.InvalidWeightError, False) for w in ("edges", "added_edges", "removed_edges")},
     **{(f, "max_iterations"): (cg.InvalidValueError, True) for f in ("pagerank", "label_propagation")},
     ("havel_hakimi_graph", "degree_sequence"): (cg.InvalidValueError, True),
-    ("linear_program", "constraints"): (cg.InvalidValueError, True),  # the index of a variable
+    # The index of a variable.
+    **{(f, "constraints"): (cg.InvalidValueError, True) for f in ("linear_program", "LinearProgram")},
+    ("add_constraint", "coefficients"): (cg.InvalidValueError, True),
 }
 """Other errors that the documentation names for integers out of range, and whether they stand for
 too large values too or for negative ones only."""

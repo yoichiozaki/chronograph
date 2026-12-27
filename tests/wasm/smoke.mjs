@@ -877,6 +877,27 @@ check("exact rationals cross as p/q strings", () => {
   }
 });
 
+check("a linear program changes and is solved again from its basis", () => {
+  const before = cg.call("handles");
+  const { program, variables, constraints } = cg.call("lp_create", {
+    objective: [3, 2],
+    constraints: [[[1, 1], "<=", 4], [{ 0: 1, 1: 3 }, "<=", 9]],
+    bounds: [[0, 3], [0, null]],
+    maximize: true,
+  });
+  assert.deepEqual([variables, constraints], [2, 2]);
+  assert.deepEqual(cg.call("handles"), { ...before, programs: 1 });
+  const today = cg.call("lp_solve", { program });
+  assert.deepEqual([today.objective, today.basis], ["11/1", { variables: "UB", constraints: "UB" }]);
+  cg.call("lp_update", { program, rhs: { 0: 5n }, costs: { 1: float(2) } });
+  const then = cg.call("lp_solve", { program, basis: today.basis });
+  assert.deepEqual([then.objective, then.stats.float_pivots, then.stats.exact_pivots], ["13/1", 0, 0]);
+  assert.throws(() => cg.call("lp_update", { program, rhs: { 0: 1, 7: 1 } }), (e) => e.name === "InvalidValueError" && /unknown constraint 7/.test(e.message));
+  assert.deepEqual(cg.call("lp_solve", { program, basis: today.basis }), then);
+  assert.equal(cg.release([], [], [program]).released, 1);
+  assert.deepEqual(cg.call("handles"), before);
+});
+
 /** Settings that only the prototype holds. */
 class Settings extends null {
   get directed() {

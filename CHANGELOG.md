@@ -371,17 +371,27 @@ Versioned knowledge graphs, live queries and exact optimization
   constraints, *, bounds, maximize, float_guidance)` returns a `LinearProgramResult` of
   `Fraction`s, which is optimal (values, duals, reduced costs), infeasible (Farkas multipliers)
   or unbounded (a point and a ray). The certificate is checked in rational arithmetic before
-  the result is returned. A floating-point simplex finds a candidate basis, which is solved
-  again exactly, and the exact simplex continues from it when needed, with Bland's rule after
-  degenerate runs. Rust: `chronograph_core::lp` (`LinearProgram`, `Goal`, `Relation`,
-  `LpOptions`, `LpStatus`, `LpStats`, `LpSolution` with `verify`) on the new std-only
-  `BigInt` and `Rational`.
+  the result is returned. A floating-point simplex finds a basis, whose exact solution proves the
+  answer or leads to another basis, so that an exact answer takes about as long as a floating-point
+  one from HiGHS ([decision 96](docs/decisions.md), #269). Where that gets stuck, the exact simplex
+  continues, with Bland's rule after degenerate runs. Rust: `chronograph_core::lp`
+  (`LinearProgram`, `Goal`, `Relation`, `LpOptions`, `LpStatus`, `LpStats`, `LpSolution` with
+  `verify`) on the new std-only `BigInt` and `Rational`.
+- **Scenarios of a linear program** ([scenarios](docs/linear-programming.md#scenarios)): an
+  `algorithms.LinearProgram` can be changed (`set_cost`, `set_bounds`, `set_rhs`, `add_variable`,
+  `add_constraint`) and solved again from the `basis` of an earlier result, which takes a few pivots
+  after a small change; `linear_program` takes a `basis` too. The answer is checked against the
+  program at hand like any other, so a basis from another program costs time, not correctness. A
+  `LinearProgramBasis` holds one letter per variable and constraint and can be pickled. Rust:
+  `LinearProgram::{set_cost, set_bounds, set_rhs, solve_from}`, `LpSolution::basis`, `LpBasis` and
+  `BasisState`. WebAssembly: `lp_create`, `lp_update` and `lp_solve` (#459).
 - **Multicommodity flows**: `chronograph.algorithms.multicommodity_flow(snapshot, commodities,
   *, objective, cost)` finds the maximum total, maximum concurrent or minimum-cost flow of
   several commodities through the shared edge capacities, exactly, by column generation with
   exact pricing. It returns a `MulticommodityFlowResult` with flows per commodity and a
   certificate (edge lengths and potentials). One commodity gives exactly
-  `maximum_flow_value`. Rust: `algorithms::{multicommodity_flow, Commodity, FlowObjective,
+  `maximum_flow_value`. The largest concurrent flow of 100 commodities on a 30 × 30 grid takes
+  0.2 s. Rust: `algorithms::{multicommodity_flow, Commodity, FlowObjective,
   MulticommodityFlow, MulticommodityStats, RationalEdge}`.
 - WebAssembly: the `linear_program` operation and the `multicommodity_flow` library function,
   with rationals as `"p/q"` strings ([WebAssembly](docs/wasm.md#protocol)).
@@ -392,7 +402,7 @@ Versioned knowledge graphs, live queries and exact optimization
   portfolio, the lab solves the exact multicommodity flow next to the single-commodity flow. The
   page's new Families tab compares the two, shows which family falls short, and lists the lanes
   that the certificates price.
-- Five mutation controls for the solver and the arithmetic.
+- Six mutation controls for the solver and the arithmetic.
 
 ### Changed
 

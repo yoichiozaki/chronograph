@@ -602,6 +602,10 @@ fn numbers_are_no_dictionaries() {
         r#"{"op":"create","multigraph":true,"edits":[{"op":"add_node","id":"a"},{"op":"add_node","id":"b"},
             {"op":"add_parallel_edge","u":"a","v":"b","key":"k","weight":1}]}"#,
     );
+    ok(
+        &mut s,
+        r#"{"op":"lp_create","objective":[1],"constraints":[[[1],"<=",1]]}"#,
+    );
     let handles = s.live_handles();
     // Where a request holds a dictionary: the request with X in its place, and what X is called.
     let edit = |edit: &str, field: &str| {
@@ -670,6 +674,19 @@ fn numbers_are_no_dictionaries() {
         request(
             r#"{"op":"generate","generator":"grid_2d_graph","args":X}"#,
             "request.args",
+        ),
+        request(
+            r#"{"op":"lp_update","program":2,"costs":X}"#,
+            "request.costs",
+        ),
+        request(
+            r#"{"op":"lp_update","program":2,"bounds":X}"#,
+            "request.bounds",
+        ),
+        request(r#"{"op":"lp_update","program":2,"rhs":X}"#, "request.rhs"),
+        request(
+            r#"{"op":"lp_solve","program":2,"basis":X}"#,
+            "request.basis",
         ),
     ];
     for (place, what) in &places {
@@ -2074,6 +2091,149 @@ fn exact_results_are_rational_strings() {
         r#"{"op":"linear_program","objective":[1],"bounds":[[2,1]]}"#,
     );
     assert_eq!(name(&e), "InvalidValueError");
+}
+
+/// The basis of a result, as the field of a request.
+fn basis(result: &Json) -> String {
+    result.at("basis").to_text()
+}
+
+fn pivots(result: &Json) -> i128 {
+    let stats = result.at("stats");
+    int(stats.at("float_pivots")) + int(stats.at("exact_pivots"))
+}
+
+#[test]
+fn linear_programs_are_changed_and_solved_again() {
+    let mut s = Session::new();
+    // maximize 3x + 2y subject to x + y <= 4, x + 3y <= 9, 0 <= x <= 3, y >= 0
+    let program = |rhs: &str| {
+        format!(
+            r#""objective":[3,2],"constraints":[[[1,1],"<=",{rhs}],[{{"0":1,"1":3}},"<=",9]],
+               "bounds":[[0,3],[0,null]],"maximize":true"#
+        )
+    };
+    let solve =
+        |rhs: &str, more: &str| format!(r#"{{"op":"linear_program",{}{more}}}"#, program(rhs));
+    let first = ok(&mut s, &solve("4", ""));
+    assert!(pivots(&first) > 0);
+    assert_eq!(basis(&first), r#"{"variables":"UB","constraints":"UB"}"#);
+    // The program at hand counts, not the one that the basis is from.
+    let from = format!(r#","basis":{}"#, basis(&first));
+    let warm = ok(&mut s, &solve("5", &from));
+    assert_eq!((text(warm.at("objective")), pivots(&warm)), ("13/1", 0));
+    let other = ok(&mut s, &solve("\"1/2\"", &from));
+    let fresh = ok(&mut s, &solve("\"1/2\"", ""));
+    assert_eq!(text(other.at("objective")), "3/2");
+    assert_eq!(other.at("objective"), fresh.at("objective"));
+
+    // The same program under a handle.
+    let made = ok(&mut s, &format!(r#"{{"op":"lp_create",{}}}"#, program("4")));
+    assert_eq!(
+        made.to_text(),
+        r#"{"program":1,"variables":2,"constraints":2}"#
+    );
+    assert_eq!((s.live_handles(), s.live_programs()), ((0, 0), 1));
+    assert_eq!(int(ok(&mut s, r#"{"op":"handles"}"#).at("programs")), 1);
+    assert_eq!(ok(&mut s, r#"{"op":"lp_solve","program":1}"#), first);
+    let changed = ok(
+        &mut s,
+        r#"{"op":"lp_update","program":{"$int":"1"},"rhs":{"0":5},"costs":{"1":"5/2"},"bounds":{"0":[1,2]}}"#,
+    );
+    assert_eq!(changed, made);
+    let again = format!(r#"{{"op":"lp_solve","program":1{from}}}"#);
+    // x + 3y <= 9 is what limits y next to x = 2.
+    let now = ok(&mut s, &again);
+    assert_eq!(now.at("x").to_text(), r#"["2/1","7/3"]"#);
+    assert_eq!(text(now.at("objective")), "71/6");
+    // A request that fails changes nothing, wherever it fails.
+    for (bad, class) in [
+        (r#""costs":{"0":9},"rhs":{"2":1}"#, "InvalidValueError"),
+        (r#""costs":{"0":9,"2":1}"#, "InvalidValueError"),
+        (
+            r#""costs":{"0":9},"bounds":{"1":[2,1]}"#,
+            "InvalidValueError",
+        ),
+        (r#""costs":{"0":9},"bounds":{"1":3}"#, "RequestError"),
+        (r#""costs":{"0":9},"rhs":[1]"#, "RequestError"),
+        (r#""costs":{"0":9,"y":1}"#, "RequestError"),
+        (r#""costs":{"0":9},"right":{}"#, "RequestError"),
+        (r#""costs":{"0":9},"add_variables":[[1,0]]"#, "RequestError"),
+        (
+            r#""costs":{"0":9},"add_variables":[[1,2,1]]"#,
+            "InvalidValueError",
+        ),
+        (
+            r#""costs":{"0":9},"add_constraints":[[[1],"<=",1]]"#,
+            "RequestError",
+        ),
+        (
+            r#""costs":{"0":9},"add_constraints":[[{"2":1},"<=",1]]"#,
+            "InvalidValueError",
+        ),
+    ] {
+        let e = err(
+            &mut s,
+            &format!(r#"{{"op":"lp_update","program":1,{bad}}}"#),
+        );
+        assert_eq!(name(&e), class, "{bad}: {}", e.to_text());
+        assert_eq!(ok(&mut s, &again), now, "{bad}");
+    }
+    // It grows, and the last basis still serves.
+    let grown = ok(
+        &mut s,
+        r#"{"op":"lp_update","program":1,"add_variables":[[4,0,1]],
+            "add_constraints":[[[1,1,2],"<=",4],[{"2":1,"0":-1},"<=",0]]}"#,
+    );
+    assert_eq!(
+        grown.to_text(),
+        r#"{"program":1,"variables":3,"constraints":4}"#
+    );
+    let warm = ok(
+        &mut s,
+        &format!(r#"{{"op":"lp_solve","program":1,"basis":{}}}"#, basis(&now)),
+    );
+    let fresh = ok(
+        &mut s,
+        r#"{"op":"lp_solve","program":1,"float_guidance":false}"#,
+    );
+    assert_eq!(warm.at("objective"), fresh.at("objective"));
+    for (bad, class) in [
+        (
+            r#"{"variables":"BBBB","constraints":""}"#,
+            "InvalidValueError",
+        ),
+        (
+            r#"{"variables":"BX","constraints":""}"#,
+            "InvalidValueError",
+        ),
+        (r#"{"variables":"BB"}"#, "RequestError"),
+        (
+            r#"{"variables":"","constraints":"","rows":""}"#,
+            "RequestError",
+        ),
+        (r#""BB""#, "RequestError"),
+    ] {
+        let e = err(
+            &mut s,
+            &format!(r#"{{"op":"lp_solve","program":1,"basis":{bad}}}"#),
+        );
+        assert_eq!(name(&e), class, "{bad}: {}", e.to_text());
+    }
+    // A program is a handle of its own kind.
+    for request in [
+        r#"{"op":"lp_solve","program":2}"#,
+        r#"{"op":"lp_update","program":"1"}"#,
+        r#"{"op":"info","snapshot":1}"#,
+        r#"{"op":"release","indexes":[1]}"#,
+        r#"{"op":"release","programs":[1,2]}"#,
+    ] {
+        assert_eq!(name(&err(&mut s, request)), "HandleError", "{request}");
+    }
+    let released = ok(&mut s, r#"{"op":"release","programs":[1]}"#);
+    assert_eq!((int(released.at("released")), s.live_programs()), (1, 0));
+    let live = ok(&mut s, r#"{"op":"handles"}"#);
+    assert_eq!(live.to_text(), r#"{"snapshots":0,"indexes":0}"#);
 }
 
 #[test]

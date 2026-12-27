@@ -192,7 +192,7 @@ export function decode(value) {
   return target;
 }
 
-/** One instance of the WebAssembly module and its session (snapshot and index handles). */
+/** One instance of the WebAssembly module and its session (snapshot, index and program handles). */
 export class Chronograph {
   #exports;
   #encoder = new TextEncoder();
@@ -260,8 +260,8 @@ export class Chronograph {
   run(snapshot, algorithm, args = {}) {
     return this.call("run", { snapshot, algorithm, args });
   }
-  release(snapshots = [], indexes = []) {
-    return this.call("release", { snapshots, indexes });
+  release(snapshots = [], indexes = [], programs = []) {
+    return this.call("release", { snapshots, indexes, programs });
   }
 }
 

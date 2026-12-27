@@ -375,8 +375,9 @@ mutant and requires its named test to fail. `--shard 2/4` runs the second of fou
 | merging an undersized last block into its neighbour drops the neighbour's entries | `adjacency::tests::every_operation_matches_a_sorted_model` (core unit) |
 | an edit of a chunked bucket copies every block it does not touch | `tests::an_edit_at_a_hub_copies_one_block_and_shares_the_rest` (core unit) |
 | the exact simplex never switches to Bland's rule (cycles on degenerate pivots) | `lp_beale_example_terminates` |
-| the exact simplex trusts the floating-point basis (no exact pivots) | `lp_exact_pivots_correct_a_misleading_float_basis` |
-| an infeasible program reports the phase-2 duals as Farkas multipliers | `lp_infeasible_programs_return_verified_farkas_multipliers` |
+| a basis found in floating point counts as optimal whatever its exact reduced costs are | `lp_exact_reduced_costs_refute_a_misleading_float_basis` |
+| a solution lifted from its residues is taken before it is long enough to be certain | `lp::lift::tests::solutions_match_the_rational_factorization` (core unit) |
+| an infeasible program reports the duals of its last basis as Farkas multipliers | `lp_infeasible_programs_return_verified_farkas_multipliers` |
 | column generation prices paths without the master problem's edge prices | `multicommodity_pricing_uses_the_edge_prices` |
 | random regular graphs come straight from the pairing (some are likelier than others) | `algorithms::generators::tests::regular_graphs_are_equally_likely` (core unit) |
 | color refinement never splits by the parts of a class that was split | `algorithms::isomorphism::tests::refinement_matches_recoloring_in_rounds` (core unit) |
