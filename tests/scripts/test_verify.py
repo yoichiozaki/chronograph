@@ -477,6 +477,8 @@ class ArtifactMetadata(unittest.TestCase):
         description: str | None = None,
         changed: dict[str, bytes | None] | None = None,
         twice: tuple[str, ...] = (),
+        compression: int = zipfile.ZIP_DEFLATED,
+        around: tuple[bytes, bytes] = (b"", b""),
     ) -> str | None:
         """The problems that check_wheel finds, None for a wheel that passes. The description says everything that the
         headers must say: only headers count. RECORD has the files as `changed` leaves them, unless it is there."""
@@ -498,12 +500,14 @@ class ArtifactMetadata(unittest.TestCase):
             written[f"{info}/RECORD"] = record(written, f"{info}/RECORD")
         self.files = written
         file = io.BytesIO()
-        file.name = f"{self.release}-{name}.whl"
-        with zipfile.ZipFile(file, "w") as z, warnings.catch_warnings():
+        with zipfile.ZipFile(file, "w", compression) as z, warnings.catch_warnings():
             warnings.filterwarnings("ignore", "Duplicate name")
             for file_name in (*written, *twice):
                 z.writestr(file_name, written[file_name])
-        return self.problems(verify.check_wheel(file, family))  # type: ignore[arg-type]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / f"{self.release}-{name}.whl"
+            path.write_bytes(around[0] + file.getvalue() + around[1])
+            return self.problems(verify.check_wheel(path, family))
 
     def problems(self, result: tuple[bool, str]) -> str | None:
         ok, details = result
@@ -671,14 +675,75 @@ class ArtifactMetadata(unittest.TestCase):
         path = f"{self.info}/RECORD"
         files = {name: x for name, x in self.files.items() if name != path}
         module = "chronograph/_arrow.py"
-        for name, listed in (
-            (module, {n: x for n, x in files.items() if n != module}),
-            (module, {**files, module: b"other\n"}),
-            ("chronograph/spare.py", {**files, "chronograph/spare.py": b""}),
+        for problem, listed in (
+            (f"RECORD does not list {module}", {n: x for n, x in files.items() if n != module}),
+            (f"RECORD is wrong about {module}: sha256=", {**files, module: b"python/chronograph/_arrow.pi\n"}),
+            ("RECORD lists 'chronograph/spare.py', which is not there", {**files, "chronograph/spare.py": b""}),
         ):
-            with self.subTest(name, size=len(listed)):
-                problem = f"PROBLEMS: RECORD is wrong about {name}"
-                self.assertEqual(self.wheel(changed={path: record(listed, path)}), problem)
+            with self.subTest(problem):
+                found = self.wheel(changed={path: record(listed, path)}) or ""
+                self.assertTrue(found.startswith(f"PROBLEMS: {problem}"), found)
+                self.assertNotIn(";", found)
+
+    def test_a_record_that_an_installer_may_refuse_is_a_problem(self) -> None:
+        # What uv 0.14 and pip 26.3 make of these was tried out: uv refuses the rows that are not of three fields,
+        # the sizes that are no numbers and what is not UTF-8.
+        self.assertIsNone(self.wheel())
+        path, module = f"{self.info}/RECORD", "chronograph/_arrow.py"
+        good, files = self.files[path].decode(), {name: x for name, x in self.files.items() if name != path}
+        digest = verify.record_digest(self.files[module])
+        row, size = next(line for line in good.splitlines() if line.startswith(module)), len(self.files[module])
+        end = len(good.splitlines()) + 1
+        self.assertEqual(row, f"{module},{digest},{size}")
+        wrong = f"RECORD is wrong about {module}: "
+        for name, text, problem in (
+            ("two fields", good.replace(row, f"{module},{digest}"), "RECORD: row 2 has 2 fields, not 3: "),
+            ("four fields", good.replace(row, f"{row},x"), "RECORD: row 2 has 4 fields, not 3: "),
+            ("one field", good.replace(row, module), "RECORD: row 2 has 1 fields, not 3: "),
+            ("a blank row", good.replace(row, f"{row}\n"), "RECORD: row 3 has 0 fields, not 3: []"),
+            ("a blank row at the end", f"{good}\n\n", f"RECORD: row {end} has 0 fields, not 3: []"),
+            ("the same row twice", good.replace(row, f"{row}\n{row}"), f"RECORD lists {module} 2 times"),
+            ("two sizes", good.replace(row, f"{row}\n{row}0"), f"RECORD lists {module} 2 times; {wrong}"),
+            (
+                "another size",
+                good.replace(row, f"{module},{digest},0"),
+                f"{wrong}{digest},0 instead of {digest},{size}",
+            ),
+            ("no size", good.replace(row, f"{module},{digest},"), f"{wrong}{digest}, instead of {digest},{size}"),
+            ("no number", good.replace(row, f"{module},{digest},many"), f"{wrong}{digest},many instead of "),
+            ("no digest", good.replace(row, f"{module},,{size}"), f"{wrong},{size} instead of "),
+            (
+                "itself with a size",
+                good.replace(f"{path},,", f"{path},,1"),
+                f"RECORD is wrong about {path}: ,1 instead of ,",
+            ),
+            ("itself left out", good.replace(f"{path},,", ""), f"RECORD does not list {path}"),
+            ("an open quote", good.replace(row, f'"{row}'), "RECORD cannot be read: unexpected end of data"),
+            ("nothing", "", "RECORD does not list "),
+            ("not UTF-8", None, "RECORD cannot be read: 'utf-8' codec can't decode byte 0xff"),
+        ):
+            with self.subTest(name):
+                data = (
+                    good.replace(module, "\udcff").encode(errors="surrogateescape") if text is None else text.encode()
+                )
+                found = self.wheel(changed={path: data}) or ""
+                self.assertTrue(found.startswith(f"PROBLEMS: {problem}"), found)
+        # A name that needs quotes is one all the same.
+        odd = 'chronograph/a "b",c.py'
+        quoted = record({**files, odd: b""}, path).decode().replace(odd, '"chronograph/a ""b"",c.py"')
+        self.assertEqual(self.wheel(changed={odd: b"", path: quoted.encode()}), f"PROBLEMS: unexpected {odd}")
+
+    def test_an_archive_that_an_installer_may_refuse_is_a_problem(self) -> None:
+        # uv refuses all of these; zipfile, and pip with it, puts up with the first two.
+        for around in ((b"junk", b""), (b"", b"junk")):
+            self.assertEqual(self.wheel(around=around), "PROBLEMS: bytes before or after the archive")
+        method = "PROBLEMS: compression methods [12], which not every installer knows"
+        self.assertEqual(self.wheel(compression=zipfile.ZIP_BZIP2), method)
+        self.assertIsNone(self.wheel(compression=zipfile.ZIP_STORED))
+        for name in ("METADATA", "WHEEL"):
+            self.assertIsNone(self.wheel())
+            data = self.files[f"{self.info}/{name}"] + b"\xff\n"
+            self.assertEqual(self.wheel(changed={f"{self.info}/{name}": data}), f"PROBLEMS: {name} is not UTF-8")
 
     def sdist(
         self,

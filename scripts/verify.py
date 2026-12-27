@@ -1247,18 +1247,49 @@ def record_digest(data: bytes) -> str:
     return "sha256=" + base64.urlsafe_b64encode(hashlib.sha256(data).digest()).decode().rstrip("=")
 
 
+def check_record(record: bytes, path: str, files: Mapping[str, bytes]) -> list[str]:
+    """What is wrong with the RECORD at ``path`` in a wheel with these ``files``: a row of three fields must list each
+    of them once, by name, digest and size, and the file itself without the last two. Installers refuse a wheel for a
+    row that they cannot read, and PyPI refuses one with files that are not listed."""
+    try:
+        rows = list(csv.reader(io.StringIO(record.decode(), newline=""), strict=True))
+    except (UnicodeDecodeError, csv.Error) as e:
+        return [f"RECORD cannot be read: {e}"]
+    problems = [
+        f"RECORD: row {n} has {len(row)} fields, not 3: {row}" for n, row in enumerate(rows, 1) if len(row) != 3
+    ]
+    times = Counter(row[0] for row in rows if row)
+    problems += [f"RECORD lists {name} {n} times" for name, n in sorted(times.items()) if n > 1]
+    problems += [f"RECORD does not list {name}" for name in sorted(files.keys() - times.keys())]
+    problems += [f"RECORD lists {name!r}, which is not there" for name in sorted(times.keys() - files.keys())]
+    expected = {name: [name, record_digest(x), str(len(x))] for name, x in files.items()} | {path: [path, "", ""]}
+    return problems + [
+        f"RECORD is wrong about {row[0]}: {','.join(row[1:])} instead of {','.join(expected[row[0]][1:])}"
+        for row in rows
+        if len(row) == 3 and row[0] in files and row != expected[row[0]]
+    ]
+
+
 def check_wheel(wheel: Path, family: str = "abi3") -> tuple[bool, str]:
     """Whether a wheel is what the project declares: the file name of its family, the same tags in WHEEL, the metadata,
     a description that stands alone, and exactly the files of the Python package, one extension module for these tags,
-    the license files and the records of the build, with their digests in RECORD."""
+    the license files and the records of the build, with their digests and sizes in RECORD."""
     release = release_name()
-    with zipfile.ZipFile(wheel) as z:
-        found = [(entry.filename, z.read(entry)) for entry in z.infolist()]
+    data = wheel.read_bytes()
+    with zipfile.ZipFile(io.BytesIO(data)) as z:
+        entries = z.infolist()
+        found = [(entry.filename, z.read(entry)) for entry in entries]
     files = dict(found)
     infos = sorted({name.split("/")[0] for name in files if ".dist-info/" in name})
     info = infos[0] if infos else ""
-    text = {name: files.get(f"{info}/{name}", b"").decode() for name in ("METADATA", "WHEEL", "RECORD")}
-    problems = []
+    records = {name: files.get(f"{info}/{name}", b"") for name in ("METADATA", "WHEEL", "RECORD")}
+    text = {name: x.decode(errors="replace") for name, x in records.items()}
+    problems = [f"{name} is not UTF-8" for name in ("METADATA", "WHEEL") if text[name].encode() != records[name]]
+    # uv refuses a wheel for either. The first file must be at the start, and the end record (22 bytes) at the end.
+    if min((entry.header_offset for entry in entries), default=0) > 0 or data[-22:-18] != b"PK\5\6":
+        problems.append("bytes before or after the archive")
+    if other := sorted({entry.compress_type for entry in entries} - {zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED}):
+        problems.append(f"compression methods {other}, which not every installer knows")
     python, abi = wheel_tags(family)
     name = WHEEL_NAME.fullmatch(wheel.name)
     if name is None or name.groups()[:3] != (release, python, abi):
@@ -1281,10 +1312,8 @@ def check_wheel(wheel: Path, family: str = "abi3") -> tuple[bool, str]:
     source |= {f"{info}/licenses/{name}": x for name, x in repository_files(*LICENSE_FILES).items()}
     made = (*modules[:1], *(f"{info}/{name}" for name in ("METADATA", "WHEEL", "RECORD", SBOM)))
     problems += check_files(found, source, made)
-    # Installers copy what RECORD lists, and PyPI refuses a wheel with other files.
-    listed = {tuple(row[:2]) for row in csv.reader(text["RECORD"].splitlines())}
-    written = {(name, "" if name == f"{info}/RECORD" else record_digest(x)) for name, x in files.items()}
-    problems += [f"RECORD is wrong about {name}" for name in sorted({row[0] for row in listed ^ written})]
+    if f"{info}/RECORD" in files:
+        problems += check_record(records["RECORD"], f"{info}/RECORD", files)
     details = "files:\n  " + "\n  ".join(files) + "\n" + "\n".join(f"{n}:\n{t}" for n, t in text.items())
     return (not problems, ("PROBLEMS: " + "; ".join(problems) + "\n" if problems else "") + details)
 

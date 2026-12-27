@@ -2122,7 +2122,10 @@ order.
       required files had been forgotten when a module was added. Rejected: whatever lies in the source
       directory (maturin packs a stray file there, and the check would find it right), and the names alone (an
       earlier build has the same). The fingerprint of the evidence stays a list of inputs, as it covers
-      changes that are not committed.
+      changes that are not committed. **What an installer refuses, the check refuses** (#595), and says why
+      instead of failing with an exception. `RECORD` was read as pairs of name and digest, so a row that uv cannot
+      read passed. The rules come from a comparison with uv and pip on 43 altered wheels; they are written down
+      in the script, because the check runs without either.
     - **What is measured is read from what was checked.** The evaluation of the ontology matcher takes the
       documents from the bytes whose digest its report names. Rejected: a cache under the digest of its source
       and the version of the converter; reading everything again takes four seconds.
