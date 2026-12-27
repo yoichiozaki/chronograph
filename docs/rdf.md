@@ -282,7 +282,8 @@ assert rdf.compact(EX + "flu", {"ex": EX}) == "ex:flu"
 (the exact value of an `xsd:float` or `xsd:double`), `datetime.date` or `datetime.datetime`, and
 raises `InvalidValueError` for ill-typed literals, other datatypes and values Python cannot hold
 exactly. Integers cross in both directions whatever Python's limit for the digits of
-`int`–`str` conversions (4,300 by default).
+`int`–`str` conversions (4,300 by default). In `rdf.literal` and SPARQL parameters, an instance of a
+subclass of `int`, `float` or `Decimal` is the number it stores.
 
 `rdf.compare` follows the XPath/SPARQL operator mapping: numbers are promoted and
 compared by value, strings by code point, `false < true`, dates and times on the time line, where
@@ -331,7 +332,8 @@ assert rdflib.compare.isomorphic(rdf.to_rdflib(second), draft)
   formulas of N3. `from_rdflib` raises `InvalidValueError`, which shows the first such triple.
 - It also takes less, being made for RDF 1.1. `to_rdflib` raises `InvalidValueError` for strings with a
   base direction and for triple terms, and so for annotated triples, which RDF 1.2 writes with
-  them, as well as for an `xsd:token` with white space that rdflib would replace.
+  them, as well as for an `xsd:token` with white space that rdflib would replace. A graph that is
+  named `urn:x-rdflib:default` cannot cross either: rdflib gives this name to the default graph.
 
 rdflib is optional; versions 6.0 to 7.6 were tried.
 

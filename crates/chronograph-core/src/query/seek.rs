@@ -409,9 +409,17 @@ impl Narrowed<'_> {
 
 /// The run of the values `v` for which `v op operand` can hold, if they are one.
 fn run_of(index: &Index, op: BinOp, operand: &V) -> Option<Range<usize>> {
-    // An attribute holds no node or relationship, and nothing relates to null.
-    let Some(x) = operand.to_attr().filter(|x| !x.is_null()) else {
-        return Some(0..0);
+    let range = matches!(op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge);
+    let x = match operand {
+        // The first items that differ order two lists, whatever comes after them: a node, which no
+        // attribute holds, or a null or NaN, which the index puts in an order of its own. So the
+        // run is that of all lists, from the empty one on.
+        V::List(_) if range => Value::from(Vec::new()),
+        // An attribute holds no node or relationship, and nothing relates to null.
+        _ => match operand.to_attr() {
+            Some(x) if !x.is_null() => x,
+            _ => return Some(0..0),
+        },
     };
     let x = &x;
     let below = |v: &Value| cmp_values(v, x).is_lt();
@@ -427,8 +435,9 @@ fn run_of(index: &Index, op: BinOp, operand: &V) -> Option<Range<usize>> {
             })),
             _ => Some(0..0),
         },
-        // Lists are ordered in another way when some of their elements do not compare.
-        _ if matches!(x, Value::List(_) | Value::Map(_)) => None,
+        _ if matches!(x, Value::List(_)) => Some(index.run(below, type_end)),
+        // Nothing is ordered with a map.
+        _ if matches!(x, Value::Map(_)) => Some(0..0),
         BinOp::Lt => Some(index.run(smaller_type, below)),
         BinOp::Le => Some(index.run(smaller_type, upto)),
         BinOp::Gt => Some(index.run(upto, type_end)),

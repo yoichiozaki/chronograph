@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use super::super::matcher::probes::TRIED;
-use super::super::{execute, query};
+use super::super::{StandingQuery, execute, query};
 use super::probes::{DENSE, FOUND, LIMIT, SCAN};
 use crate::attrs::Value;
 use crate::graph::{Graph, Snapshot};
@@ -83,15 +83,16 @@ impl Way {
 /// a statement from getting there.
 struct Writer {
     rng: Rng,
-    /// The variables in scope: nodes (or null), and anything else.
+    /// The variables in scope: nodes and relationships (or null), and anything else.
     nodes: Vec<String>,
+    rels: Vec<String>,
     values: Vec<String>,
     count: usize,
 }
 
 const KEYS: [&str; 3] = ["x", "x", "y"];
 const LABELS: [&str; 6] = ["L", "L", "L", "M", "M", "Rare"];
-const OPERANDS: [&str; 30] = [
+const OPERANDS: [&str; 34] = [
     "0",
     "1",
     "1",
@@ -114,6 +115,10 @@ const OPERANDS: [&str; 30] = [
     "[1, 2]",
     "[1.0, 2]",
     "[1, null]",
+    "[0]",
+    "[]",
+    "[[1, $nan], 2]",
+    "{k: null}",
     "{k: 1}",
     "$nan",
     "$big",
@@ -138,7 +143,7 @@ fn params() -> Params {
 
 /// The values of the attributes: of every type, and close to the operands.
 fn stored() -> Vec<Value> {
-    let map = BTreeMap::from([(Arc::from("k"), Value::Int(1))]);
+    let map = |v: Value| Value::Map(Arc::new(BTreeMap::from([(Arc::from("k"), v)])));
     let mut out: Vec<Value> = [0, 1, 1, 1, 2, 2, 3, 9_007_199_254_740_993]
         .map(Value::Int)
         .to_vec();
@@ -146,10 +151,28 @@ fn stored() -> Vec<Value> {
     out.extend(floats.map(Value::Float));
     out.extend(["a", "ab", "ab", "abc", "b", ""].map(Value::from));
     out.extend([Value::Bool(true), Value::Bool(false)]);
-    out.push(Value::from(vec![Value::Int(1), Value::Int(2)]));
-    out.push(Value::from(vec![Value::Int(1), Value::Null]));
-    out.push(Value::Map(Arc::new(map)));
+    out.extend(lists());
+    out.extend([map(Value::Int(1)), map(Value::Null)]);
     out
+}
+
+/// Lists that the first items decide about, or that nothing does.
+fn lists() -> Vec<Value> {
+    let (one, two) = (Value::Int(1), Value::Int(2));
+    let (null, nan) = (Value::Null, Value::Float(f64::NAN));
+    let list = |items: &[&Value]| Value::from(items.iter().copied().cloned().collect::<Vec<_>>());
+    vec![
+        list(&[]),
+        list(&[&Value::Int(0)]),
+        list(&[&one]),
+        list(&[&one, &two]),
+        list(&[&one, &null]),
+        list(&[&two, &nan]),
+        list(&[&nan]),
+        list(&[&null, &one]),
+        list(&[&list(&[&one, &null]), &two]),
+        list(&[&list(&[&two]), &null]),
+    ]
 }
 
 impl Writer {
@@ -167,7 +190,32 @@ impl Writer {
         (n > 0).then(|| self.nodes[self.rng.below(n)].clone())
     }
 
+    /// A list or a map with a node or a relationship in it, which no attribute equals.
+    fn around_an_element(&mut self) -> Option<String> {
+        let elements = [self.node(), self.rels.last().cloned()];
+        let element = elements[self.rng.below(2)].clone()?;
+        let form = [
+            "[?]",
+            "[1, ?]",
+            "[1, ?]",
+            "[2, ?]",
+            "[1, 2, ?]",
+            "[?, 1]",
+            "[null, ?]",
+            "[[1, ?], 2]",
+            "[$nan, ?]",
+            "{k: ?}",
+            "?",
+        ];
+        Some(self.rng.pick(&form).replace('?', &element))
+    }
+
     fn operand(&mut self) -> String {
+        if self.chance(12)
+            && let Some(x) = self.around_an_element()
+        {
+            return x;
+        }
         let n = self.values.len();
         if n > 0 && self.chance(3) {
             let value = self.values[self.rng.below(n)].clone();
@@ -232,6 +280,7 @@ impl Writer {
             };
             let types = self.rng.pick(&["", "", ":T", ":T", ":S", ":T|S"]);
             let hops = self.rng.pick(&["", "", "", "", "*1..2", "*0..1", "*2"]);
+            self.rels.extend((!name.is_empty()).then(|| name.clone()));
             let props = self.rng.pick(&["", "", "", "", "", "", " {w: 1}"]);
             let rel = format!("[{name}{types}{hops}{props}]");
             let node = self.pattern_node();
@@ -352,6 +401,7 @@ impl Writer {
     /// A statement, which changes the graph if `writes` is set.
     fn statement(&mut self, writes: bool) -> String {
         self.nodes.clear();
+        self.rels.clear();
         self.values.clear();
         let mut out = String::new();
         if !writes || self.chance(2) {
@@ -453,6 +503,7 @@ fn queries_with_lookups_answer_like_scans() {
         let mut writer = Writer {
             rng: Rng(rng.0 ^ 0xA5A5),
             nodes: Vec::new(),
+            rels: Vec::new(),
             values: Vec::new(),
             count: 0,
         };
@@ -497,6 +548,7 @@ fn statements_with_lookups_change_the_graph_like_scans() {
         let mut writer = Writer {
             rng: Rng(rng.0 ^ 0x5A5A),
             nodes: Vec::new(),
+            rels: Vec::new(),
             values: Vec::new(),
             count: 0,
         };
@@ -545,6 +597,93 @@ fn statements_with_lookups_change_the_graph_like_scans() {
     );
 }
 
+/// Two lists are ordered by their first items that differ, whatever comes after them, so a node or a
+/// relationship that no attribute holds does not keep an operand from being larger or smaller.
+#[test]
+fn ranges_of_lists_leave_none_out() {
+    let params = params();
+    let mut g = Graph::directed();
+    for (i, x) in stored().into_iter().enumerate() {
+        g.add_node_with_attrs(&format!("n{i:02}"), [("x", x)])
+            .unwrap();
+    }
+    // So many others that a scan of all does not pay.
+    for i in 0..300 {
+        g.add_node(&format!("other{i}")).unwrap();
+    }
+    g.add_node("a").unwrap();
+    g.add_edge("a", "other0", 1).unwrap();
+    let s = g.commit("values");
+    let text = |condition: &str| {
+        format!("MATCH (a)-[r]->() WHERE id(a) = 'a' MATCH (b) WHERE {condition} RETURN b.x")
+    };
+    // By hand.
+    for (condition, expected) in [
+        ("b.x < [1, a]", "[], [0], [1]"),
+        ("[1, a] > b.x", "[], [0], [1]"),
+        ("b.x <= [1, r]", "[], [0], [1]"),
+        ("b.x > [1, a]", "[2, NaN]"),
+        ("[0, [a]] < b.x", "[1], [1, 2], [1, null], [2, NaN]"),
+        ("[] < b.x < [1, {k: r}]", "[0], [1]"),
+        ("b.x >= [[1], a]", "[[1, null], 2], [[2], null]"),
+        ("b.x < [a]", "[]"),
+        ("b.x <= []", "[]"),
+        ("b.x < {k: a}", ""),
+    ] {
+        let rows = query(&s, &text(condition), &params).unwrap().rows;
+        let found: Vec<String> = rows.iter().map(|row| row[0].to_string()).collect();
+        assert_eq!(found.join(", "), expected, "{condition}");
+    }
+    let mut rows = 0;
+    FOUND.set(0);
+    for operand in [
+        "[1, a]",
+        "[1, r]",
+        "[a, 1]",
+        "[0, [a]]",
+        "[2, {k: r}]",
+        "[[1, a], 2]",
+        "[[3], a]",
+        "[a]",
+        "[]",
+        "[1]",
+        "[1, 2]",
+        "[1, null]",
+        "[null]",
+        "[$nan]",
+        "[1, $nan]",
+        "a",
+        "r",
+        "{k: a}",
+        "{k: 1}",
+        "null",
+        "1",
+        "$nan",
+    ] {
+        for op in ["<", "<=", ">", ">=", "=", "<>"] {
+            for condition in [
+                format!("b.x {op} {operand}"),
+                format!("{operand} {op} b.x"),
+                format!("b.x {op} {operand} AND b.x >= [0]"),
+            ] {
+                let text = text(&condition);
+                SCAN.set(true);
+                let expected = query(&s, &text, &params).unwrap().rows;
+                SCAN.set(false);
+                let found = query(&s, &text, &params).unwrap().rows;
+                assert_eq!(found, expected, "{condition}");
+                let found = execute(&mut s.branch(), &text, &params).unwrap().rows;
+                assert_eq!(found, expected, "execute: {condition}");
+                let found = StandingQuery::build(&s, &text, &params).unwrap().result();
+                assert_eq!(found.rows, expected, "standing query: {condition}");
+                rows += expected.len();
+            }
+        }
+    }
+    let found = FOUND.get();
+    assert!(rows > 1000 && found > 1000, "{rows} rows, {found} lookups");
+}
+
 /// The rows of `text` and the number of nodes that its patterns tried.
 fn tried(s: &Snapshot, text: &str) -> (usize, usize) {
     TRIED.with(|t| t.set(0));
@@ -586,6 +725,10 @@ fn lookups_try_only_what_they_find() {
         ("MATCH (a) WHERE a.x >= 990 RETURN a", (10, 10)),
         ("MATCH (a) WHERE 990 <= a.x < 995 RETURN a", (5, 5)),
         ("MATCH (a) WHERE a.x > 'text' RETURN a", (0, 0)),
+        // Only lists are ordered with a list, and nothing is with a map.
+        ("MATCH (a) WHERE a.x < [2000, a] RETURN a", (0, 1000)),
+        ("MATCH (a) WHERE a.x < [2000] RETURN a", (0, 0)),
+        ("MATCH (a) WHERE a.x < {k: 1} RETURN a", (0, 0)),
         (
             "MATCH (a) WHERE a.name STARTS WITH 'name99' RETURN a",
             (10, 10),

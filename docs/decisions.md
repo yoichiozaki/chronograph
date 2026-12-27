@@ -111,11 +111,11 @@ order.
     not tampering. Snapshots pickle through this encoding; `Graph` and indexes do not pickle
     (indexes are cheap to rebuild and their sharing cannot be serialized meaningfully).
 23. **Merges keep lineages trees.** `merge(ours, theirs)` commits theirs' changes since the lowest
-    common ancestor as an ordinary child of `ours` (single parent). A DAG of versions would break
-    the descendant paths that `at()` and `diff` rely on; with single-parent merge commits, indexes
-    on `ours` advance into merges incrementally. Conflicts follow the standard per-key three-way
-    rule plus graph validity (dangling edges), are all reported at once, and nothing changes on
-    failure.
+    common ancestor (changed by 101) as an ordinary child of `ours` (single parent). A DAG of
+    versions would break the descendant paths that `at()` and `diff` rely on; with single-parent
+    merge commits, indexes on `ours` advance into merges incrementally. Conflicts follow the
+    standard per-key three-way rule plus graph validity (dangling edges), are all reported at once,
+    and nothing changes on failure.
 24. **Batch error precedence.** Batches report the first problem in input order (for example, in
     `remove_edges` a missing endpoint, a missing edge or a repeat of an earlier pair, whichever
     occurs first). Duplicate detection uses a stable radix sort, so the rule costs no extra pass.
@@ -1110,8 +1110,9 @@ order.
     leads from a snapshot to the metadata of a commit off its first-parent chain, so the commit
     could not even be found from its version ID.
     - **The record.** A merge commit keeps its single parent `ours` and also links to `theirs`,
-      in memory like the parent link. Ancestry, histories, time travel, diffs, later merges and
-      commit IDs ignore the link, so the lineage stays a tree and no other result changes.
+      in memory like the parent link. Ancestry, histories, time travel, diffs, later merges (changed
+      by 101) and commit IDs (changed by 97) ignore the link, so the lineage stays a tree and no
+      other result changes.
       `rebase` and `amend` replay a merge commit with the same record.
     - **The rule.** `snapshot` contains a commit when the commit is reached from it through
       parents and merge records: an ancestor, or recursively a version in the history of a
@@ -1846,7 +1847,7 @@ order.
       writes it, also a merged side that nobody had stored; `log`, `is_ancestor`, collections,
       clones and pushes go by it. A stored commit still implies its whole history, without a third
       state between present and missing. In memory a version keeps one parent. Indexes, `as_of`,
-      diffs and merge bases follow the parents, so a merge changes no result there.
+      diffs and merge bases (changed by 101) follow the parents, so a merge changes no result there.
     - **A fast-forward loses nothing**, and that is all it means. A ref can move to every commit
       whose history holds its own, whichever side of a merge it is on. `publish` in turn replays
       only what the tip does not hold on either side.
@@ -2012,6 +2013,71 @@ order.
     - **Checks of what the last merge puts right are expected failures until then.** They fail the suite once
       they succeed, so the mark cannot be forgotten after the work, only with it. Rejected: tests that fail
       in every branch until the last one is merged, among which other failures would go unnoticed.
+101. **A merge starts from what both sides contain, and commits decide where that is not one version
+    (issue #462).** `merge` started from the lowest common ancestor in the tree of parents (decision
+    23), also when the two versions had been merged before. What `ours` had undone since came back
+    without a word, and what one side alone had changed again was a conflict. The records that know
+    better had been there since decision 73, and decision 97 made them last.
+    - **The base** is the version that both sides contain, parents and merged versions included, and
+      that contains every other such version. If nothing has been merged in between, that is the
+      lowest common ancestor, at the same cost. The tree keeps its place: ancestry, paths, diffs,
+      time travel and indexes follow the parents, and `common_ancestor` and
+      `diff_since_common_ancestor` mean what they did. What a merge starts from and what it changes
+      have names of their own: `merge_bases`, and `merge_changes`, which is the difference between
+      `ours` and the merge.
+    - **Several bases.** Branches that have merged each other, neither with the other one's merge,
+      have several best common ancestors. Every element then has the base that a merge of these
+      versions would give it. That is the idea of Git's recursive merge, element by element and
+      without a virtual version. A conflict among the ancestors concerns the element that has it and
+      nothing else, and it is gone when both sides have settled on one value.
+    - **The commits tell who has changed an element, not the values.** Of two versions with
+      different values, the one without a commit of its own that has changed the element is out of
+      date if the other one has such a commit. Only where both have one, the values decide, by the
+      three-way rule. With one base, that is the usual rule. The issue had proposed to call a side
+      unchanged if it has the value of any of the bases. That loses an undoing: both sides contain a
+      commit that changed a weight from 1 to 2, one side sets it back to 1, the other one sets it to
+      3. The base without that commit has the weight 1, too, so the result would be 3 without a
+      conflict. In 6,000 random histories, 33,292 elements differed in a merge with several bases.
+      The proposal decided 980 of the 2,228 conflicts silently, and reported 8,428 others, in 7,434
+      of which one side alone had changed the element. A recursion on the values alone differs in 12
+      cases only. But it goes back through every round in which an element has changed, for two
+      branches that merge each other every night through their whole history.
+    - **`Conflict.base`** is the base of the element. If it has none, it is a value that neither
+      side has, from as near as possible in the common history. A change set can state a conflict
+      only like this, so `apply_diff(merge_changes(ours, theirs))` gives what the merge gives,
+      conflicts included.
+    - **Commits that are made again.** `rebase` leaves out what the new base has got through a
+      merge, and `rebase`, `amend` and `publish` make a merge again as a merge. They replayed the
+      changes of the merge commit, which brought back what the new base had undone, and was a
+      conflict where the new base was a later version of the branch merged. What the original had of
+      the merged version counts as known, because the commits before it are made again, too.
+      `compact_ref` keeps every content, so a merge whose base it drops keeps its changes.
+    - **Work.** A merge visits the versions later than the base, and reads the commits that one side
+      alone contains, latest first and only as far as it has to
+      ([algorithms](algorithms.md#change-sets-and-merges)). It takes the same steps after 400 rounds
+      as after 40: 8 where one branch merges the other, 11 where they do so in turn, 26 where they
+      merge each other at the same time, and 90 where both merge a third one as well. A first
+      version that compared values took 24,078 and 27,056 steps in the last two cases after 1,000
+      rounds. 10,000 branches of one version, merged one after another, take 0.6 to 0.8 s instead of
+      0.25 to 0.4 s, because their merges are followed now. A load, which makes the merges again,
+      takes as long as before. The search for the base of one element ends after 100 pairs of
+      versions, with an error that names the element: a pair that is left out could contradict the
+      others, so there is no guess.
+    - **Later is not what was made last.** The walk goes by a number that is greater than those of
+      all versions contained. The number of a version would do in memory. But a program that loads
+      `dev` and then `main` has all of `main` after every commit of `dev`, and each merge would walk
+      through the whole of `main`, both a new one and each stored one that the load makes again. So
+      a version has another number for this, which stays near those of its two links whatever is
+      loaded first. It takes the room that the time of a version had wasted.
+    - **What it rests on.** A merge has no change of its own if it is what `merge` makes of its two
+      versions. A version knows whether it is, and a repository finds it out by making the merge
+      again. A merge that something else has written to a repository counts as a commit that can
+      have changed everything: its content stays, and later merges compare the values.
+    - Rejected: one of several bases, or the lowest common ancestor instead of them (the result
+      would depend on the order of the commits, or bring back what was undone); a virtual base
+      version (a graph with conflicts in it, at the cost of its size); two parents in memory
+      (decision 73); a merge that leaves out what a side has undone only on request (nobody expects
+      it to come back).
 107. **What a user has not changed is not sent, and one thing is taken for one thing only (0.5, second
     review of the Playground and the WebAssembly build).** Four of its findings had one cause: a form, a
     staged edit and a list kept copies of an edge from the time when it was picked. The others were
@@ -2103,3 +2169,87 @@ order.
       of the time of a solve from a good basis is the exact part and the certificate, a few microseconds
       per variable. Several solutions can be optimal, and the engine returns other ones of them than
       before.
+102. **`MERGE` creates only what it finds again, and the engine has no names of its own (0.5, #465,
+     #473, #474, #477).** A second review of the query language found a lookup that took a list with a
+     node in it for a value without an order, a standing query that hid a column behind a name that it had
+     made up, a `MERGE` that created the same node for every row, and a `DELETE` that refused a target
+     for what the target leaves out.
+     - **`MERGE` refuses a value that does not equal itself.** A pattern matches where a property equals its
+       value, and null, NaN and every list or map that holds one of them equal nothing. The openCypher TCK
+       wants an error for null (`MergeReadOwnWrites`); Neo4j has one for null and NaN, and cannot store a
+       list with a null. Attributes can hold such lists and maps here, so the rule is the equality of the
+       matcher and no list of values. A property that a pattern gives two different values falls under it,
+       too. Rejected: an equality for `MERGE` alone in which null is null (it would find what a `MATCH` with
+       the same map does not), and creating such an element once per statement (the next one would create
+       it again).
+     - **A range over lists looks at every list.** A comparison of two lists is decided by their first items
+       that differ, and is null where these have no order, while the index, like `ORDER BY`, puts all values
+       in one. So the lists below another one are no run of the index. That they are lists is all that is
+       sure, and enough to leave out the other nodes.
+     - **What the engine computes ahead belongs to an expression, not to a name.** Between backquotes a name
+       can have any characters, so every name that the engine makes up can be one of the user's. Rejected:
+       reserved names (a valid query would fail, or run slower, for what it calls a column).
+     - **A check of the form refuses only what no row could do.** The TCK wants `DELETE 1 + 1` refused before
+       the statement runs. What an expression takes of a list is another matter: only the row shows it. Each
+       random target of the test is compared with the same expression behind a `WITH`, where the check
+       cannot see it.
+105. **The conversions keep names, indexes and graphs, or refuse them (0.5, #467, #470, #472, #475, #492,
+    #493, #508, #510, #522).** Those of decision 94 lost some of what they were given without an error: the
+    values of a dictionary, the end of a name, an index, the name of a graph.
+    - **What PyArrow and pandas made does not go through the interface between libraries.** In an Arrow C
+      stream, names are C strings, which end at a NUL. A PyArrow table is read as it is, and a data frame of
+      pandas becomes one, so every name stays. Others have only the stream, but most tell the names of
+      their columns, and Polars and DuckDB also those of the fields in them. One that would be cut is an
+      error. Rejected: refusing a NUL in every name (keys of attributes can have it, and the tables of
+      `to_arrow` would no longer lead back to every snapshot), and leaving this to the documentation where
+      a look at the names is enough.
+    - **pandas itself says which levels of an index have a name.** PyArrow makes up names for the levels
+      without one, notes a range in the metadata alone, and asks for the levels by numbers, which pandas
+      takes for names where a level has a number as its name. So the levels with a name are taken from the
+      index by position, and the others are not read. A level with the name of a column is an error, as
+      for pandas, also where the two are equal (`set_index("id", drop=False)`). Rejected: telling a level
+      without a name by the look of its field (a real name can look so), and every level as an attribute
+      (row numbers on every edge).
+    - **A dictionary is known again by its memory, if the buffers are all of it.** The batches of a table
+      share their dictionaries, and copying a large one for each small batch would cost more than the
+      rows. But the buffers of lists, structs and dictionaries leave out the dictionaries in them, so
+      these are read for each batch. Rejected: comparing the values (as much work as copying them).
+    - **Arguments are converted once and first.** A stream can be read once, and an object that stands
+      for an `int` need not give the same one twice. Rejected: a commit of an empty graph as the check, which
+      leaves the conversion that counts for later.
+    - **Only a `bool` is a switch.** Functions written in Python took the truth of any value, by which
+      `"false"` is true, while the native ones refuse it. A test now calls every public function with other
+      values where its signature has a `bool` or a `str`. Rejected: reading words such as `"false"`.
+    - **rdflib's name of the default graph names no other.** A graph with this IRI is an error in
+      `to_rdflib`. Rejected: another name for it in rdflib, which nobody has given.
+    - **A benchmark reports the sizes of its data**, not those that were asked for, and makes only what the
+      chosen ways need, so that wheels without the others can be measured.
+106. **An argument means what Python says it means, and an object says at once what it cannot do
+     (#502–#504, #523, #524).** The one reader for numbers (decision 88) had rules of its own: it looked for
+     `__index__` in the object, where Python asks the type, and it took exceptions of the caller's methods
+     for its own. Native objects that no pickle can bring back were written with two of the six protocols.
+     - **Python decides which int an object stands for.** `operator.index` does, by the rules that every
+       other function follows. It also makes a plain int of an instance of a subclass, without a call of
+       the subclass. Weights, facts, coefficients and RDF literals start from there as well: they were
+       read through `<`, `>>`, `abs()` or `int()`, which a subclass can redefine, PyO3's conversion to 128
+       bits included. Rejected: PyO3's own lookup of special methods (private) and the C function
+       (`unsafe`).
+     - **An error belongs to whoever runs.** The class of an exception does not tell whether the number was
+       too large or the caller's method failed. So the reader finds out first whose method will convert
+       the object, and only the conversion of a plain int can mean "out of range". The price is a plain
+       `OverflowError` for `Fraction(10**400)`, whose `__float__` raises it. Rejected: a look at the
+       traceback (methods written in C, such as NumPy's, leave none) and a second call to see who fails
+       (it may have effects).
+     - **Two places where a subclass is asked.** A `float` parameter asks an int for a `__float__` of its
+       own, as the functions of `math` do. A `datetime` is asked for its `isoformat()`, where
+       `pandas.Timestamp` has its nanoseconds.
+     - **`dumps` is the last chance to complain.** Whatever cannot be loaded again raises its `TypeError`
+       there, with every protocol. Each native class has the method, so that the source shows it.
+       Rejected: adding it to all classes when the module is imported, where nobody would look for it.
+     - **Records copy, but do not pickle.** `DatalogChanges`, `CommitInfo` and `GcReport` never change, so a
+       copy is the object itself. Pickles would need a second way to make them, from parts that nothing
+       has checked, and the lists and dicts that they return pickle already.
+     - **The tests list what there is.** Every parameter of the API reference gets numbers of subclasses and
+       objects whose methods raise, and every class of the package is copied, and pickled with each
+       protocol. A class that no test knows is a failure. Three of the five defects had been within reach
+       of tests that stopped early: at one method of a subclass, at `__index__`, at one protocol.

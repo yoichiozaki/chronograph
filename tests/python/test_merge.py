@@ -6,7 +6,9 @@ from __future__ import annotations
 import copy
 import pickle
 import random
+import tempfile
 import unittest
+from pathlib import Path
 
 import chronograph as cg
 
@@ -35,6 +37,7 @@ class Merging(unittest.TestCase):
         self.assertEqual(merged.edges(), [("a", "b", 9), ("c", "d", 3), ("d", "e", 4)])
         self.assertEqual(cg.merge(rsnap, lsnap).edges(), merged.edges())
         incoming = cg.diff_since_common_ancestor(lsnap, rsnap)
+        self.assertEqual(incoming, cg.merge_changes(lsnap, rsnap))
         self.assertEqual(incoming.removed_edges, [("b", "c", 2)])
         self.assertEqual(incoming.weight_changes, [("a", "b", 1, 9)])
         self.assertEqual(incoming.added_nodes, [])
@@ -67,7 +70,7 @@ class Merging(unittest.TestCase):
         self.assertEqual(clone.conflicts, exc.conflicts)
         g = osnap.branch()
         with self.assertRaises(cg.MergeConflictError):
-            g.apply_diff(cg.diff_since_common_ancestor(osnap, tsnap))
+            g.apply_diff(cg.merge_changes(osnap, tsnap))
         self.assertFalse(g.uncommitted)
         self.assertTrue(g.has_node("d") and g.weight("a", "b") == 2)
 
@@ -101,6 +104,96 @@ class Merging(unittest.TestCase):
         self.assertEqual(len(cg.diff(root, reverted)), 1)
         with self.assertRaises(cg.LineageError):
             cg.merge(root, cg.Graph().commit())
+
+
+def weigh(on: cg.Snapshot, weight: int) -> cg.Snapshot:
+    g = on.branch()
+    g.set_weight("a", "b", weight)
+    return g.commit(f"weight {weight}")
+
+
+class RepeatedMerges(unittest.TestCase):
+    """A branch that is merged more than once, and branches that merge each other."""
+
+    def conflict(self, ours: cg.Snapshot, theirs: cg.Snapshot) -> tuple[object, object, object]:
+        with self.assertRaises(cg.MergeConflictError) as ctx:
+            cg.merge(ours, theirs)
+        (only,) = ctx.exception.conflicts
+        with self.assertRaises(cg.MergeConflictError) as ctx:
+            ours.branch().apply_diff(cg.merge_changes(ours, theirs))
+        self.assertEqual(ctx.exception.conflicts, [only])
+        self.assertEqual((only.kind, only.edge), ("edge", ("a", "b")))
+        return only.base, only.ours, only.theirs
+
+    def test_a_branch_merged_again_brings_only_what_is_new(self) -> None:
+        root = base()  # the edge from a to b has the weight 1
+        first = weigh(root, 2)
+        ours = root.branch()
+        ours.add_node("mine")
+        merged = cg.merge(ours.commit("ours"), first, "merge the first part")
+        undone = cg.revert(merged, first.version_id, "not this")
+        theirs = first.branch()
+        theirs.add_node("later")
+        second = theirs.commit("second part")
+        third = weigh(second, 3)
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = cg.Repository.init(Path(tmp) / "repo")
+            ids = [repo.store(s) for s in (first, merged, undone, second, third)]
+            repo = cg.Repository(Path(tmp) / "repo")
+            loaded = [repo.load(i) for i in ids]
+        for versions in ([first, merged, undone, second, third], loaded):
+            first, merged, undone, second, third = versions
+            with self.subTest(loaded=versions is loaded):
+                self.assertEqual(cg.merge_bases(merged, third), [first.version_id])
+                self.assertEqual(cg.common_ancestor(merged, third), first.parent_id)
+                # Undone since: that stays, and the rest comes.
+                changes = cg.merge_changes(undone, second)
+                self.assertEqual((changes.added_nodes, len(changes)), (["later"], 1))
+                again = cg.merge(undone, second)
+                self.assertEqual(again.weight("a", "b"), 1)
+                self.assertEqual(cg.diff(undone, again), changes)
+                after_all = cg.revert(again, undone.version_id)
+                self.assertEqual(after_all.weight("a", "b"), 2)
+                # Changed by the branch alone since: no conflict, unless ours has undone it.
+                self.assertEqual(cg.merge(merged, third).weight("a", "b"), 3)
+                self.assertEqual(self.conflict(undone, third), (2, 1, 3))
+                since = cg.diff_since_common_ancestor(merged, third)
+                self.assertEqual(since.weight_changes, [("a", "b", 1, 3)])
+
+    def test_branches_that_merged_each_other(self) -> None:
+        root = base()
+        g = root.branch()
+        g.add_node("x")
+        left, right = weigh(root, 2), g.commit("another change")
+        ours, theirs = cg.merge(left, right), cg.merge(right, left)
+        self.assertEqual(cg.merge_bases(ours, theirs), [right.version_id, left.version_id])
+        self.assertEqual(len(cg.merge_changes(ours, theirs)), 0)
+        self.assertEqual(cg.merge(ours, weigh(theirs, 3)).weight("a", "b"), 3)
+        # The weight before the undone change is the one that `right` has.
+        undone = cg.revert(ours, left.version_id)
+        self.assertEqual(self.conflict(undone, weigh(theirs, 3)), (2, 1, 3))
+        # Each side takes the weight of the other one: there is none that both started from.
+        left, right = weigh(ours, 5), weigh(theirs, 7)
+        ours, theirs = cg.merge(weigh(left, 7), right), cg.merge(weigh(right, 5), left)
+        self.assertEqual(self.conflict(ours, theirs), (2, 7, 5))
+
+    def test_a_rebase_leaves_out_what_was_merged(self) -> None:
+        root = base()
+        first = weigh(root, 2)
+        g = first.branch()
+        g.add_node("later")
+        second = g.commit("second part")
+        onto = weigh(cg.merge(root, first, "merge"), 1)
+        moved = cg.rebase(second, onto)
+        self.assertEqual((moved.parent_id, moved.weight("a", "b")), (onto.version_id, 1))
+        self.assertTrue(moved.has_node("later"))
+
+    def test_versions_without_a_common_ancestor(self) -> None:
+        root = base()
+        for stranger in (base(), root.without_history()):
+            for call in (cg.merge_bases, cg.merge_changes, cg.merge):
+                with self.assertRaises(cg.LineageError):
+                    call(root, stranger)
 
 
 class ChangeSets(unittest.TestCase):

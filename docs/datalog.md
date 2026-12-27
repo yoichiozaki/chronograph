@@ -274,6 +274,9 @@ assert change.removed["reach"] == [("a", "c"), ("a", "d"), ("b", "c"), ("b", "d"
 assert d2.changes(d).added == change.removed    # any two versions compare, in either direction
 ```
 
+The record is immutable, and its own copy for `copy.copy` and `copy.deepcopy`: `added` and `removed`
+are new dicts on every access. It does not pickle; the dicts do.
+
 `other` is a version of the same program (`IndexMismatchError` otherwise; the policies and limits may
 differ) anywhere in the lineage: a descendant, an ancestor or a sibling. The comparison walks the
 trees that hold the facts of the two versions and skips the nodes that they share, so from a version

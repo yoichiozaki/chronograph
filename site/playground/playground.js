@@ -599,7 +599,7 @@ function mergeBranch() {
     S.branches.set(S.branch, rec.version);
     const note = advanceIndex(rec);
     viewVersion(rec.version);
-    setStatus(`Merged “${other}” into “${S.branch}” (three-way merge from their common ancestor).${note}${misfits()}`);
+    setStatus(`Merged “${other}” into “${S.branch}” (three-way merge).${note}${misfits()}`);
   } catch (e) {
     setStatus(describe(e), true);
   }

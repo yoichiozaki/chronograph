@@ -13,7 +13,7 @@ use pyo3::exceptions::{PyRuntimeError, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyString};
 
-use crate::{IntoPyResult, PyGraph, PySnapshot, arg, to_py_err, type_name};
+use crate::{IntoPyResult, PyGraph, PySnapshot, arg, cannot_pickle, to_py_err, type_name};
 
 fn parse_id(id: &str) -> PyResult<core::CommitId> {
     id.parse().py()
@@ -86,6 +86,18 @@ pub(crate) struct PyCommitInfo {
 
 #[pymethods]
 impl PyCommitInfo {
+    fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<()> {
+        Err(cannot_pickle(slf))
+    }
+
+    fn __copy__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    fn __deepcopy__<'a>(slf: PyRef<'a, Self>, _memo: &Bound<'_, PyAny>) -> PyRef<'a, Self> {
+        slf
+    }
+
     fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
         let message = PyString::new(py, &self.message).repr()?;
         let id = |id: &Option<String>| match id {
@@ -145,6 +157,18 @@ impl PyGcReport {
     #[getter]
     fn dry_run(&self) -> bool {
         self.inner.dry_run
+    }
+
+    fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<()> {
+        Err(cannot_pickle(slf))
+    }
+
+    fn __copy__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    fn __deepcopy__<'a>(slf: PyRef<'a, Self>, _memo: &Bound<'_, PyAny>) -> PyRef<'a, Self> {
+        slf
     }
 
     fn __repr__(&self) -> String {
@@ -375,8 +399,8 @@ impl PyRepository {
     /// replayed on the new tip (see ``rebase``) and the update is retried, so no update is lost:
     /// concurrent changes combine like ``merge`` (identical changes agree, different changes to
     /// the same element raise ReplayConflictError). Commits the tip already has, also through a
-    /// merge, are recognized by their IDs and not replayed, and a snapshot that has merged the tip
-    /// is published as it is. If the ref was deleted meanwhile, RefConflictError
+    /// merge, are recognized by their IDs and not replayed, a merge is made again, and a snapshot
+    /// that has merged the tip is published as it is. If the ref was deleted meanwhile, RefConflictError
     /// (``actual`` is None) and it stays deleted: publish with ``base=None`` to create it again.
     /// Use ``update`` for read-modify-write. Returns the published version.
     #[pyo3(signature = (name, snapshot, *, base))]
@@ -882,6 +906,10 @@ impl PyRepositoryServer {
         false
     }
 
+    fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<()> {
+        Err(cannot_pickle(slf))
+    }
+
     fn __repr__(&self) -> String {
         let state = if self.is_running() {
             "running"
@@ -1021,6 +1049,10 @@ impl PyTransaction {
     #[getter]
     fn name(&self) -> &str {
         &self.name
+    }
+
+    fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<()> {
+        Err(cannot_pickle(slf))
     }
 
     fn __repr__(&self) -> String {

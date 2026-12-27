@@ -165,6 +165,35 @@ def _imported_attrs(data: Mapping[Any, Any], skip: str | None) -> dict[str, Any]
     return out
 
 
+def _text(argument: str, value: object, kind: str = "a str") -> str:
+    """The text given for ``argument`` as an exact ``str``; TypeError for a value of another type."""
+    if not isinstance(value, str):
+        raise TypeError(f"{argument} must be {kind}, not {type(value).__name__}")
+    return str.__str__(value)
+
+
+def _text_or_none(argument: str, value: object) -> str | None:
+    """:func:`_text` for an argument that can be ``None`` as well."""
+    return None if value is None else _text(argument, value, "a str or None")
+
+
+def _switch(argument: str, value: object) -> bool:
+    """The bool given for ``argument``, Python's or NumPy's, as for the native functions; TypeError for
+    another value, whose truth says something else (``"false"`` is true)."""
+    kind = type(value)
+    if isinstance(value, bool) or (kind.__module__ == "numpy" and kind.__name__ in ("bool", "bool_")):
+        return bool(value)
+    raise TypeError(f"{argument} must be a bool, not {kind.__name__}")
+
+
+def _message(message: object) -> str:
+    """The commit message of an importer, which checks it before it reads anything: a generator or a
+    stream may not be there a second time."""
+    text = _text("message", message)
+    text.encode()  # UnicodeEncodeError for half a surrogate pair, which no snapshot holds
+    return text
+
+
 def _require_snapshot(value: object) -> None:
     """TypeError unless ``value`` is a snapshot: other objects have methods of the same names (an
     ``int`` has ``to_bytes``)."""
@@ -203,6 +232,7 @@ def from_edges(
         snap = cg.from_edges([("a", "b", 2), ("b", "c")], directed=False, message="import")
     """
     graph = Graph(directed=directed, multigraph=multigraph)
+    message = _message(message)
     size = _CHUNK
     known: set[str] = set()
     # The staged chunk: the nodes it introduces, its edges (multigraphs: with their attributes, the
@@ -294,6 +324,10 @@ def from_networkx(
     # hasattr, unlike isinstance and the protocol, also finds what a proxy forwards.
     if not all(hasattr(graph, name) for name in ("nodes", "edges", "is_directed", "is_multigraph")):
         raise TypeError(f"graph must be a NetworkX graph, not {type(graph).__name__}")
+    weight, attributes = _text_or_none("weight", weight), _switch("attributes", attributes)
+    if not (node_id is None or callable(node_id)):
+        raise TypeError(f"node_id must be callable, not {type(node_id).__name__}")
+    message = _message(message)
     convert: Callable[[_Node], Any] = node_id if node_id is not None else (lambda node: node)
     ids: dict[_Node, Any] = {}
     seen: dict[Any, _Node] = {}
@@ -355,6 +389,7 @@ def to_networkx(snapshot: Snapshot, *, weight: str | None = "weight") -> nx.Grap
     :class:`~chronograph.InvalidValueError` if an edge has an attribute with the same name as
     ``weight``. Requires ``networkx``."""
     _require_snapshot(snapshot)
+    weight = _text_or_none("weight", weight)
     try:
         import networkx as nx
     except ImportError as exc:  # pragma: no cover - exercised only without networkx

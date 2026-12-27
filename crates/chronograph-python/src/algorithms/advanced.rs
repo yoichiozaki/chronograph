@@ -10,18 +10,22 @@ use pyo3::types::{PyDict, PyString};
 use super::{Out, ToPy, ids, one_or_many, refs};
 use crate::{IntoPyResult, PySnapshot, arg, check_id};
 
-/// `(key, value)` pairs of any mapping (a `dict` or an object with `items()`), in its order.
+/// The items of any mapping (a `dict` or an object with `items()`), in its order; None for another
+/// object. An exception that `items()` raises comes through.
+pub(super) fn items<'py>(obj: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, PyAny>>> {
+    match obj.cast::<PyDict>() {
+        Ok(d) => Ok(Some(d.items().into_any())),
+        Err(_) => obj.getattr_opt("items")?.map(|f| f.call0()).transpose(),
+    }
+}
+
+/// `(key, value)` pairs of any mapping (see [`items`]).
 pub(super) fn mapping_pairs<'py>(
     obj: &Bound<'py, PyAny>,
     what: &str,
 ) -> PyResult<Vec<(Bound<'py, PyAny>, Bound<'py, PyAny>)>> {
-    let items = match obj.cast::<PyDict>() {
-        Ok(d) => d.items().into_any(),
-        Err(_) => obj
-            .call_method0("items")
-            .map_err(|_| PyTypeError::new_err(format!("{what} must be a mapping")))?,
-    };
-    items
+    items(obj)?
+        .ok_or_else(|| PyTypeError::new_err(format!("{what} must be a mapping")))?
         .try_iter()?
         .map(|item| {
             let item = item?;

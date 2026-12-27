@@ -209,6 +209,16 @@ class EdgeLists(unittest.TestCase):
                 ):
                     cg.from_edges(rows(last), multigraph=multigraph)
 
+    def test_a_wrong_message_does_not_use_up_the_input(self) -> None:
+        edges, nodes = iter([("a", "b"), ("b", "c")]), iter(["z"])
+        wrong: Any = 3
+        with self.assertRaisesRegex(TypeError, "^message must be a str, not int$"):
+            cg.from_edges(edges, nodes=nodes, message=wrong)
+        with self.assertRaises(UnicodeEncodeError):
+            cg.from_edges(edges, nodes=nodes, message="\ud800")
+        s = cg.from_edges(edges, nodes=nodes, message="import")
+        self.assertEqual((s.edge_count, s.node_count, s.message), (2, 4, "import"))
+
     def test_objects_of_other_types_are_named_with_or_without_networkx(self) -> None:
         with mock.patch.dict(sys.modules, {"networkx": None}):  # importing it fails
             with self.assertRaisesRegex(TypeError, r"^snapshot must be a Snapshot, not Graph \(commit\(\) "):
@@ -297,6 +307,50 @@ class NetworkX(unittest.TestCase):
             cg.from_networkx(floats)
         self.assertEqual(cg.to_networkx(s, weight="w")["1"]["2"], {"w": 9})
 
+    def test_options_of_other_types_are_refused(self) -> None:
+        def never(node: Any) -> str:
+            raise AssertionError("an option is wrong")
+
+        wrong: list[tuple[dict[str, Any], str]] = [
+            ({"weight": 123}, "weight must be a str or None, not int"),
+            ({"weight": b"fare"}, "weight must be a str or None, not bytes"),
+            ({"attributes": "false"}, "attributes must be a bool, not str"),
+            ({"attributes": 1}, "attributes must be a bool, not int"),
+            ({"attributes": None}, "attributes must be a bool, not NoneType"),
+            ({"node_id": "str"}, "node_id must be callable, not str"),
+            ({"message": None}, "message must be a str, not NoneType"),
+        ]
+        for kind in (nx.DiGraph, nx.MultiDiGraph):
+            graph = kind([("a", "b", {"weight": 42, "fare": 3})])
+            key: Any = {"key": "0"} if graph.is_multigraph() else {}
+            for options, message in wrong:
+                for g in (graph, kind()):  # also where nothing would show it
+                    with (
+                        self.subTest(kind=kind.__name__, options=options, nodes=len(g)),
+                        self.assertRaisesRegex(TypeError, f"^{message}$"),
+                    ):
+                        cg.from_networkx(g, **{"node_id": never, **options})
+            meant: list[tuple[dict[str, Any], int, dict[str, Any]]] = [
+                ({}, 42, {}),
+                ({"weight": "fare"}, 3, {}),
+                ({"weight": None}, 1, {}),
+                ({"attributes": True}, 42, {"fare": 3}),
+                ({"attributes": True, "weight": Folded("fare"), "node_id": None}, 3, {"weight": 42}),
+            ]
+            for options, weight, attrs in meant:
+                with self.subTest(kind=kind.__name__, options=options):
+                    s = cg.from_networkx(graph, **options)
+                    data = [e[-2:] for e in (s.parallel_edges(data=True) if s.multigraph else s.edges(data=True))]
+                    self.assertEqual(data, [(weight, attrs)])
+            for name in (123, b"weight", ("a",)):
+                with (
+                    self.subTest(kind=kind.__name__, name=name),
+                    self.assertRaisesRegex(TypeError, f"^weight must be a str or None, not {type(name).__name__}$"),
+                ):
+                    cg.to_networkx(s, weight=name)  # type: ignore[arg-type]
+            self.assertEqual(cg.to_networkx(s, weight="cost").get_edge_data("a", "b", **key), {"cost": 3, "weight": 42})
+            self.assertEqual(cg.to_networkx(s, weight=None).get_edge_data("a", "b", **key), {"weight": 42})
+
     def test_a_proxy_of_a_graph_serves_as_well(self) -> None:
         class Proxy:
             def __init__(self, graph: Any) -> None:
@@ -378,6 +432,10 @@ class NetworkX(unittest.TestCase):
                     # A default that no edge uses is not checked.
                     unused: Any = np.int64(-1)
                     self.assertEqual(cg.from_networkx(kind(), weight=weight, default_weight=unused).edge_count, 0)
+
+        flag: Any = np.bool_(True)  # as the native functions take one
+        s = cg.from_networkx(nx.DiGraph([("a", "b", {"fare": 3})]), attributes=flag)
+        self.assertEqual(s.edge_attrs("a", "b"), {"fare": 3})
 
     def test_node_id_results_keep_their_identity(self) -> None:
         labels: dict[Any, str] = {1: Folded("A"), 2: Folded("a"), 3: "b"}

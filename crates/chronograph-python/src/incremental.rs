@@ -6,7 +6,7 @@ use pyo3::pyclass::{PyTraverseError, PyVisit};
 use pyo3::types::PyDict;
 
 use crate::attrs::{to_value, value_to_py};
-use crate::{IntoPyResult, PySnapshot, arg, check_id, exc, to_py_err};
+use crate::{IntoPyResult, PySnapshot, arg, cannot_pickle, check_id, exc, to_py_err};
 
 /// Dynamic PageRank of one version (see ``pagerank_index``). Immutable; ``at(target)`` returns
 /// the index of another version of the lineage, updated incrementally.
@@ -91,6 +91,10 @@ impl PyPageRankIndex {
         PySnapshot {
             inner: self.inner.snapshot().clone(),
         }
+    }
+
+    fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<()> {
+        Err(cannot_pickle(slf))
     }
 
     fn __copy__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
@@ -278,6 +282,10 @@ impl PyLocalIndex {
         PySnapshot {
             inner: self.inner.snapshot().clone(),
         }
+    }
+
+    fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<()> {
+        Err(cannot_pickle(slf))
     }
 
     fn __copy__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
