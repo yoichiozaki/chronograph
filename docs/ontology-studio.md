@@ -123,7 +123,9 @@ seeds 1–3 too), never against numbers copied from a run.
   case C-0127 is coded with the appendix, now an organ.
 - **Three engines agree.** The diagnoses that lead to no disease or injury are the same for SHACL
   (its `sh:node` results), Datalog (the `unexplained` relation of the Query view's example) and
-  SPARQL (a property path inside `FILTER NOT EXISTS`).
+  SPARQL (a property path inside `FILTER NOT EXISTS`). All three take a diagnosis that is *Disease* or
+  *Injury* itself for one that leads there, in no step, also when a curator has rejected the correspondences
+  of these two.
 
 ## How it works
 

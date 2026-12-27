@@ -691,6 +691,55 @@ check("SHACL and Datalog agree on the diagnoses that lead to no disease", () => 
   cg.release([], [result.index, reach.index]);
 });
 
+check("a diagnosis can be a root or a chapter itself, for every engine", () => {
+  const own = new Studio(cg, bundle).run();
+  const { disease, injury } = m.roots;
+  const chapter = [...own.sources.clinicVocabulary.parents].find(([iri, above]) => above.includes(disease) && own.alignmentOf(own.head().version).some((r) => r.source === iri))[0];
+  const example = (id, i) => {
+    const { text, show } = QUERY_BACKENDS.find((b) => b.id === id).examples(m)[i];
+    const { rows, index } = own.query(id, own.head().version, text, {}, show);
+    if (index !== undefined) cg.release([], [index]);
+    return sorted(rows.map((row) => row.join(" ")));
+  };
+  /** The two examples by a search along the triples: every code leads to itself, and on from there. */
+  const search = () => {
+    const { parallel } = cg.content(own.head().snapshot);
+    const steps = new Map();
+    const step = (from, to) => steps.set(from, [...(steps.get(from) ?? []), to]);
+    for (const { u, key, v } of parallel) {
+      if ([SUBCLASS, EQUIVALENT_CLASS].includes(key)) step(u, v);
+      if (key === EQUIVALENT_CLASS) step(v, u);
+    }
+    const reached = (code) => {
+      const found = new Set([code]);
+      for (const at of found) for (const next of steps.get(at) ?? []) found.add(next);
+      return found;
+    };
+    const coded = parallel.filter((e) => e.key === DIAGNOSIS).map((e) => [e.u, e.v, reached(e.v)]);
+    const chapters = parallel.filter((e) => e.key === SUBCLASS && e.v === disease).map((e) => e.u);
+    return {
+      unexplained: sorted(coded.filter(([, , to]) => !to.has(disease) && !to.has(injury)).map(([c, d]) => `${c} ${d}`)),
+      chapters: sorted(chapters.map((ch) => `${ch} ${new Set(coded.filter(([, , to]) => to.has(ch)).map(([c]) => c)).size}`)),
+    };
+  };
+  const agree = () => {
+    const { unexplained, chapters } = search();
+    const shacl = own.validation(own.head().version).results.filter((x) => x.path === DIAGNOSIS && x.constraint_component === `${SH}NodeConstraintComponent`);
+    assert.deepEqual([example("datalog", 0), example("sparql", 0), sorted(shacl.map((x) => `${x.focus_node} ${x.value}`))], [unexplained, unexplained, unexplained]);
+    assert.deepEqual(example("datalog", 1), chapters);
+    return [unexplained, chapters.find((row) => row.startsWith(`${chapter} `))];
+  };
+  const codes = { disease, injury, chapter, unknown: "urn:no-such-code" };
+  own.update("sparql", "main", `INSERT DATA { ${Object.entries(codes).map(([name, code]) => `<urn:case:${name}> a <http://cases.example/ns#Case> ; <${DIAGNOSIS}> <${code}>`).join(" . ")} }`);
+  const before = agree();
+  assert.deepEqual(before[0].filter((row) => row.startsWith("urn:")), ["urn:case:unknown urn:no-such-code"]);
+  // Without their correspondences, no detour leads from them back to themselves.
+  for (const root of [disease, injury, chapter]) own.reject(own.alignmentOf(own.head().version).find((r) => r.source === root));
+  const after = agree();
+  assert.deepEqual(after[0].filter((row) => row.startsWith("urn:")), ["urn:case:unknown urn:no-such-code"]);
+  assert.ok(Number(after[1].split(" ")[1]) >= 1, "the case that names the chapter counts for it");
+});
+
 check("query backends: Cypher examples run, SPARQL is enabled exactly when the engine has it", () => {
   const v = main().version;
   const backends = studio.backends();

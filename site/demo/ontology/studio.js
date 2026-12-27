@@ -290,9 +290,11 @@ const datalogExamples = (m) => [
 up(X, Y) :- triple(X, rdfs:subClassOf, Y).
 up(X, Y) :- triple(X, owl:equivalentClass, Y).
 up(X, Y) :- triple(Y, owl:equivalentClass, X).
+coded(C, D) :- triple(C, case:diagnosis, D).
+// No step is needed from a diagnosis to itself, as in the shapes: it can be Disease.
+reach(D, D) :- coded(_, D).
 reach(X, Y) :- up(X, Y).
 reach(X, Z) :- reach(X, Y), up(Y, Z).
-coded(C, D) :- triple(C, case:diagnosis, D).
 explained(D) :- coded(_, D), reach(D, clinic:Disease).
 explained(D) :- coded(_, D), reach(D, clinic:Injury).
 unexplained(C, D) :- coded(C, D), !explained(D).`,
@@ -304,6 +306,8 @@ unexplained(C, D) :- coded(C, D), !explained(D).`,
 up(X, Y) :- triple(X, rdfs:subClassOf, Y).
 up(X, Y) :- triple(X, owl:equivalentClass, Y).
 up(X, Y) :- triple(Y, owl:equivalentClass, X).
+// A diagnosis can be a chapter itself.
+reach(D, D) :- triple(_, case:diagnosis, D).
 reach(X, Y) :- up(X, Y).
 reach(X, Z) :- reach(X, Y), up(Y, Z).
 chapter(Ch) :- triple(Ch, rdfs:subClassOf, clinic:Disease).
