@@ -1613,6 +1613,8 @@ import * as T from "./timeline.js";
     const options = claims.optionsText(M.params);
     const lines = options.flatMap((_, i) => (i % 3 ? [] : [`  ${esc(options.slice(i, i + 3).join(" "))}`]));
     const smax = Math.max(...stages.map(([, s]) => s));
+    // An evaluation that reused an outcome is recomputed as well, but has no time of an update to compare.
+    const recomputed = fmt(E.checked + E.checked_reused);
     panel.innerHTML = `
       <div class="box">
         <h2>What the engine did</h2>
@@ -1622,14 +1624,14 @@ import * as T from "./timeline.js";
           ${stat(fmt(E.evaluations), "event evaluations")}
           ${stat(fmt(E.merges), "successful three-way merges", T.plural(E.conflicts, "conflict"))}
           ${stat(fmt(E.cache_hits), "digest cache hits")}
-          ${stat(`${fmt(E.checked)} / ${fmt(E.checked)}`, "recomputed and equal")}
+          ${stat(`${recomputed} / ${recomputed}`, "recomputed and equal", E.checked_reused ? `${T.plural(E.checked_reused, "cache hit")} among them` : "")}
           ${stat(`${fmt(M.seconds, 1)} s`, "whole pipeline")}
         </div>
         ${versionGraph()}
       </div>
       <div class="box">
         <h3>Incremental update vs recomputation</h3>
-        <p class="muted small">Median microseconds. “All” covers every incremental evaluation; the paired columns are the ${fmt(E.checked)} evaluations that were also recomputed from scratch on the same snapshots — every recomputation matched (the run aborts otherwise).</p>
+        <p class="muted small">Median microseconds. “All” covers every incremental evaluation; the paired columns are ${E.checked === 1 ? "the one of them that was" : `the ${fmt(E.checked)} of them that were`} also recomputed from scratch on the same snapshots — every recomputation matched (the run aborts otherwise).</p>
         <div class="wide"><table><thead><tr><th>Part</th><th class="num">All</th><th class="num">Paired</th><th class="num">Scratch</th><th class="num">Speed-up</th></tr></thead><tbody>${partRows}</tbody></table></div>
         <p class="small muted">Applying an event (branch, edits, commit of both layers): ${fmt(E.apply_us_median, 1)} µs median. 95th percentile of an incremental evaluation: ${fmt(E.incremental_us_p95, 1)} µs. Flow repairs reused the previous minimum cut ${fmt(E.reused_cut)} times; shortest paths relabelled ${fmt(E.changed_labels)} nodes in total.</p>
       </div>

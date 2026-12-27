@@ -402,6 +402,20 @@ await browserChecks(page, async (t) => {
   const counters = await evaluate(`[...document.querySelectorAll("#panel .stat, .vgraph text")].map((e) => e.textContent).filter((x) => x.includes("three-way merge"))`);
   check("merges are counted for the run or for the planner, not mixed", counters.join("; ") === `${fmt(report.engine.merges)}successful three-way merges · ${fmt(report.engine.conflicts)} conflicts; greedy planner: ${fmt(report.plan.greedy_trials + ended("conflict") + ended("over budget"))} three-way merges tried, ${ended("merged")} kept, ${ended("conflict")} conflicts`, JSON.stringify(counters));
 
+  // Evaluations that reused an outcome are recomputed as well, but only the others have an incremental time.
+  const recomputed = () => evaluate(`[[...document.querySelectorAll("#panel .stat")].find((e) => e.textContent.includes("recomputed and equal")).textContent, document.getElementById("panel").textContent.match(/the paired columns are (.*?) also recomputed/)?.[1]]`);
+  const { checked, checked_reused: reused } = report.engine, matched = [await recomputed()];
+  for (const counts of [{ checked: 7, checked_reused: 0 }, { checked: 1, checked_reused: 1 }]) {
+    await given(`({ engine }) => Object.assign(engine, ${JSON.stringify(counts)})`);
+    await press("#tab-engine");
+    matched.push(await recomputed());
+  }
+  check("every evaluation that was recomputed is counted, and those with a time on their own", JSON.stringify(matched) === JSON.stringify([
+    [`${fmt(checked + reused)} / ${fmt(checked + reused)}recomputed and equal · ${fmt(reused)} cache hits among them`, `the ${fmt(checked)} of them that were`],
+    ["7 / 7recomputed and equal", "the 7 of them that were"],
+    ["2 / 2recomputed and equal · 1 cache hit among them", "the one of them that was"],
+  ]), JSON.stringify(matched));
+
   // Medians of the solver's work can lie halfway between two counts.
   const work = async () => {
     await press("#tab-families");
