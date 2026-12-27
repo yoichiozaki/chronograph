@@ -495,8 +495,10 @@ that a set of quads gives, and on graphs that hold more than RDF the same triple
 Solutions are found one after the other, and nothing is computed that nobody asks for. `LIMIT`, `ASK` and
 `EXISTS` therefore cost what their answer needs, not what the whole pattern would: `LIMIT 10` of a chain of
 joins follows ten chains, and `EXISTS` ends with the first solution. This holds for basic graph patterns,
-joins, `OPTIONAL`, `UNION`, `GRAPH`, `FILTER`, `BIND`, `DISTINCT`, subqueries and paths from or to a node, and
-it changes no order: `LIMIT 10` gives the first ten of the solutions that the query has without it.
+joins, `OPTIONAL`, `UNION`, `GRAPH`, `FILTER`, `BIND`, `DISTINCT`, subqueries and paths from or to a node,
+whatever operators are in them (`LIMIT 1` of `:n0 (:next+)? ?x` is `:n0` and follows no link). It changes no
+order: `LIMIT 10` gives the first ten of the solutions that the query has without it. An edge that is no
+triple is an error only where the evaluation comes to it.
 
 ```python
 nodes = " . ".join(f":n{i} :next :n{i + 1}" for i in range(2000))
@@ -504,6 +506,8 @@ chain = rdf.parse(f"PREFIX : <{EX}> {nodes} .", "turtle")
 first = f"PREFIX : <{EX}> SELECT ?a ?c {{ ?a :next ?b . ?b :next ?c }}"
 assert len(sparql.query(chain, first + " LIMIT 5", max_solutions=5)) == 5  # no step went further
 assert sparql.query(chain, first + " LIMIT 5").rows == sparql.query(chain, first).rows[:5]
+path = f"PREFIX : <{EX}> SELECT ?x {{ :n0 (:next+)? ?x }}"
+assert len(sparql.query(chain, path + " LIMIT 3", max_solutions=3)) == 3
 ```
 
 Some answers need everything first: `ORDER BY`, `GROUP BY` and aggregates, the right side of a `MINUS`,

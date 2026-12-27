@@ -6,9 +6,9 @@
 //! space and the graph name's node ID (named graphs), with weight 1. Literal-valued annotations
 //! on a blank reifier become the parallel edge's attributes.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, btree_map};
 use std::hash::{BuildHasherDefault, Hasher};
-use std::ops::Range;
+use std::ops::{Bound, Range};
 use std::sync::{Arc, OnceLock};
 
 use super::ATTRIBUTE_NAMESPACE;
@@ -61,6 +61,17 @@ pub(crate) fn split_key(key: &str) -> (&str, Option<&str>) {
         Some(i) => (&key[..i], Some(&key[i + 1..])),
         None => (key, None),
     }
+}
+
+/// The parallel edges between two nodes whose keys have the predicate `p`. A key is its predicate, alone
+/// or with a space and a graph, so they stand together. (Keys that go on with a control character stand
+/// there as well.)
+pub(crate) fn with_predicate<'r, V>(
+    records: &'r BTreeMap<Arc<str>, V>,
+    p: &str,
+) -> btree_map::Range<'r, Arc<str>, V> {
+    let after = format!("{p}!");
+    records.range::<str, _>((Bound::Included(p), Bound::Excluded(&*after)))
 }
 
 /// The graph name a node ID denotes: `InvalidArgument` unless it is an IRI or a blank node, since

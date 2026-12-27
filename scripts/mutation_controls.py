@@ -125,6 +125,7 @@ SHACL_QUERIES = "crates/chronograph-core/src/shacl/sparql.rs"
 SPARQL_PARSER = "crates/chronograph-core/src/sparql/parser.rs"
 SPARQL_ALGEBRA = "crates/chronograph-core/src/sparql/algebra.rs"
 SPARQL_EVAL = "crates/chronograph-core/src/sparql/eval.rs"
+SPARQL_PATHS = "crates/chronograph-core/src/sparql/paths.rs"
 SPARQL_PIPELINE = "crates/chronograph-core/src/sparql/pipeline.rs"
 SPARQL_STORE = "crates/chronograph-core/src/sparql/store.rs"
 SPARQL_CHANGE = "crates/chronograph-core/src/sparql/change.rs"
@@ -1724,6 +1725,30 @@ MUTATIONS = [
         "        self.eager = true || stateful(op);",
         "sparql::pipeline::tests::nothing_is_read_that_the_answer_does_not_need",
         target="lib",
+    ),
+    Mutation(
+        "a SPARQL query checks all parallel edges between two nodes before it gives the first",
+        SPARQL_STORE,
+        "            if found.is_some() && (n >= most || fits && info.pred == UNBOUND) {",
+        "            if found.is_some() && n >= most {",
+        "what_comes_after_the_answer_can_be_anything",
+        target="sparql",
+    ),
+    Mutation(
+        "a SPARQL path between two given nodes reads every triple of the first one",
+        SPARQL_PATHS,
+        "            (Some(node), target)\n        } else {",
+        "            (Some(node), target.filter(|_| false))\n        } else {",
+        "a_limit_reads_the_edges_that_its_answers_need",
+        target="sparql",
+    ),
+    Mutation(
+        "a SPARQL path gives a node again to which several ways lead",
+        SPARQL_PATHS,
+        "                None => is_closure || self.seen.insert(end),",
+        "                None => is_closure || self.seen.insert(end) || true,",
+        "a_limit_reads_the_edges_that_its_answers_need",
+        target="sparql",
     ),
     Mutation(
         "the functions RAND, STRUUID and BNODE are called as solutions are asked for, not step by step",

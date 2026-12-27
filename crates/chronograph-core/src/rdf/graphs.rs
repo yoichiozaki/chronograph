@@ -1,10 +1,9 @@
 //! Selections of the graphs of a dataset.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::ops::Bound;
 use std::sync::Arc;
 
-use super::mapping::{graph_name, key_of, split_key};
+use super::mapping::{graph_name, key_of, split_key, with_predicate};
 use crate::attrs::Attrs;
 use crate::cancel::poll;
 use crate::error::{Error, Result};
@@ -193,12 +192,9 @@ impl<'a> Held<'a> {
 
     /// Whether one of the graphs has the triple with the predicate `p` between these nodes now.
     fn has(&self, ends: (Handle, Handle), p: &str) -> bool {
-        // The keys of a predicate are it, alone or with a space and a graph, so they stand together.
-        let after = format!("{p}!");
-        let keys = (Bound::Included(p), Bound::Excluded(&*after));
         let of_p = |key: &str| self.graphs.predicate_of(key) == Some(p);
         let now = self.now.get(&ends);
-        let mut touched = now.into_iter().flat_map(|now| now.range::<str, _>(keys));
+        let mut touched = now.into_iter().flat_map(|now| with_predicate(now, p));
         if touched.any(|(key, there)| *there && of_p(key)) {
             return true;
         }
@@ -208,7 +204,7 @@ impl<'a> Held<'a> {
             .flatten();
         let mut before = before
             .into_iter()
-            .flat_map(|edges| edges.range::<str, _>(keys));
+            .flat_map(|edges| with_predicate(edges, p));
         before.any(|(key, _)| of_p(key) && now.is_none_or(|now| !now.contains_key(key)))
     }
 

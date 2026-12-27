@@ -1,4 +1,8 @@
 //! Property paths: the operators that the algebra keeps as paths, evaluated from node to node.
+//!
+//! Every operator is a cursor that gives the next node when somebody asks for it and reads no more triples
+//! than that takes. Making one reads nothing. Only where a path between two variables can start is read
+//! first.
 
 use std::collections::{HashSet, VecDeque};
 
@@ -6,7 +10,6 @@ use super::Boxed as Result;
 use super::algebra::{PTerm, PathOp};
 use super::eval::{Eval, Row};
 use super::store::{Scan, Tid};
-use crate::cancel::Ticker;
 
 /// The matches of a path pattern, found one after the other, as pairs of a start and an end. The
 /// operators that stay paths are sets, so each pair comes once (but see [`Links`]).
@@ -40,15 +43,14 @@ impl<'q> Walk<'q> {
         // in place of its variables.
         let variable = |t: PTerm| matches!(t, PTerm::Var(s) if !ev.substituted(s).is_bound());
         let of_graph = variable(s) && variable(o) && from.is_some();
+        let target = start.and(end);
         Ok(Walk::Nodes(Box::new(Nodes {
             path,
             forward,
-            current: match from {
-                Some(from) => Some((from, Ends::new(from, path, forward, ev)?)),
-                None => None,
-            },
+            current: from.map(|from| (from, Ends::new(from, path, forward, target, ev))),
+            seen: HashSet::new(),
             others: starts.into_iter(),
-            target: start.and(end),
+            target,
             of_graph,
         })))
     }
@@ -67,6 +69,8 @@ pub(super) struct Nodes<'q> {
     /// Whether the node is the start of the path or its end.
     forward: bool,
     current: Option<(Tid, Ends<'q>)>,
+    /// The other ends of the current node so far, if one of them can come again.
+    seen: HashSet<Tid>,
     /// The nodes that come after the current one.
     others: std::vec::IntoIter<Tid>,
     /// The other end, if it is given.
@@ -77,25 +81,35 @@ pub(super) struct Nodes<'q> {
 
 impl Nodes<'_> {
     fn next(&mut self, ev: &mut Eval<'_>) -> Result<Option<[Tid; 2]>> {
+        let is_closure = matches!(self.path, PathOp::ZeroOrMore(_) | PathOp::OneOrMore(_));
         loop {
             ev.store.tick();
             let Some((node, ends)) = &mut self.current else {
                 let Some(node) = self.others.next() else {
                     return Ok(None);
                 };
-                self.current = Some((node, Ends::new(node, self.path, self.forward, ev)?));
+                let ends = Ends::new(node, self.path, self.forward, None, ev);
+                self.current = Some((node, ends));
+                self.seen = HashSet::new();
                 continue;
             };
             let node = *node;
-            let end = ends.next(ev)?;
-            if self.target.is_some() && self.target == end || end.is_none() {
-                // (No end comes twice.)
+            let Some(end) = ends.next(ev)? else {
                 self.current = None;
-            }
-            let Some(end) = end.filter(|&end| self.target.is_none_or(|t| t == end)) else {
                 continue;
             };
-            if self.of_graph && node == end && !ev.in_graph(node)? {
+            let is_new = match self.target {
+                Some(target) if target == end => {
+                    self.current = None;
+                    true
+                }
+                Some(_) => false,
+                None => is_closure || self.seen.insert(end),
+            };
+            if !is_new {
+                continue;
+            }
+            if self.of_graph && node == end && may_be_empty(self.path) && !ev.in_graph(node)? {
                 continue;
             }
             return Ok(Some(if self.forward {
@@ -107,31 +121,95 @@ impl Nodes<'_> {
     }
 }
 
-/// The nodes at the other end of a path from one node, once each.
-enum Ends<'q> {
-    Known(std::vec::IntoIter<Tid>),
-    Closure(Closure<'q>),
+/// The nodes at the other end of a path from one node. Several ways can lead to one, and then it can come
+/// again (except from closures): whoever must not see a node twice remembers those before it.
+struct Ends<'q> {
+    /// The node itself, until it is given, for a path that can be without a step.
+    itself: Option<Tid>,
+    others: Others<'q>,
+}
+
+enum Others<'q> {
+    /// Of the triples with a predicate, their objects if this is true, and their subjects otherwise.
+    Link(Scan, bool),
+    /// As before, of the matches of a negated property set.
+    Negated(Box<Negated<'q>>, bool),
+    Closure(Box<Closure<'q>>),
+    Alternative(Box<Alternative<'q>>),
+    Sequence(Box<Sequence<'q>>),
 }
 
 impl<'q> Ends<'q> {
-    fn new(node: Tid, path: &'q PathOp, forward: bool, ev: &mut Eval<'_>) -> Result<Ends<'q>> {
-        Ok(match path {
-            PathOp::ZeroOrMore(p) => Ends::Closure(Closure::new(node, p, forward, true)),
-            PathOp::OneOrMore(p) => Ends::Closure(Closure::new(node, p, forward, false)),
-            _ => Ends::Known(ev.path_from(node, path, forward)?.into_iter()),
-        })
+    /// The ends of `path` from `node`, or the starts of those that end there if it is not `forward`. Whoever
+    /// wants to know of one node only names it as the `target`: then triples that cannot lead to it need
+    /// not be read. (Other nodes can come all the same.)
+    fn new(
+        node: Tid,
+        path: &'q PathOp,
+        forward: bool,
+        target: Option<Tid>,
+        ev: &Eval<'_>,
+    ) -> Ends<'q> {
+        let (s, o) = if forward {
+            (Some(node), target)
+        } else {
+            (target, Some(node))
+        };
+        let mut itself = None;
+        let others = match path {
+            PathOp::Link(p) => Others::Link(ev.store.scan([s, Some(*p), o], &ev.graph), forward),
+            PathOp::Negated(fwd, inv) => {
+                Others::Negated(Box::new(Negated::new(fwd, inv, s, o, ev)), forward)
+            }
+            PathOp::Inverse(p) => return Ends::new(node, p, !forward, target, ev),
+            PathOp::ZeroOrOne(p) => {
+                let mut ends = Ends::new(node, p, forward, target, ev);
+                ends.itself = Some(node);
+                return ends;
+            }
+            PathOp::ZeroOrMore(p) => {
+                itself = Some(node);
+                Others::Closure(Box::new(Closure::new(node, p, forward, itself)))
+            }
+            PathOp::OneOrMore(p) => {
+                Others::Closure(Box::new(Closure::new(node, p, forward, itself)))
+            }
+            PathOp::Alt(items) => Others::Alternative(Box::new(Alternative {
+                node,
+                forward,
+                target,
+                items: items.iter(),
+                ends: None,
+            })),
+            PathOp::Seq(items) => Others::Sequence(Box::new(Sequence {
+                items,
+                forward,
+                start: node,
+                target,
+                steps: Vec::new(),
+                open: 0,
+                new: true,
+            })),
+        };
+        Ends { itself, others }
     }
 
     fn next(&mut self, ev: &mut Eval<'_>) -> Result<Option<Tid>> {
-        match self {
-            Ends::Known(nodes) => Ok(nodes.next()),
-            Ends::Closure(closure) => closure.next(ev),
+        if let Some(node) = self.itself.take() {
+            return Ok(Some(node));
         }
+        let (link, forward) = match &mut self.others {
+            Others::Link(scan, forward) => (scan.next(ev.store)?.map(|[s, _, o]| [s, o]), *forward),
+            Others::Negated(links, forward) => (links.next(ev)?, *forward),
+            Others::Closure(closure) => return closure.next(ev),
+            Others::Alternative(items) => return items.next(ev),
+            Others::Sequence(items) => return items.next(ev),
+        };
+        Ok(link.map(|[s, o]| if forward { o } else { s }))
     }
 }
 
-/// The nodes that a node reaches by one or more applications of a path (and itself for zero),
-/// breadth first.
+/// The nodes that a node reaches by one or more applications of a path, breadth first and once each.
 struct Closure<'q> {
     path: &'q PathOp,
     forward: bool,
@@ -140,39 +218,150 @@ struct Closure<'q> {
     /// Nodes from which the path has not been followed yet.
     queue: VecDeque<Tid>,
     /// The other ends of the path from the last node that left the queue.
-    found: std::vec::IntoIter<Tid>,
+    ends: Option<Ends<'q>>,
 }
 
 impl<'q> Closure<'q> {
-    fn new(start: Tid, path: &'q PathOp, forward: bool, zero: bool) -> Closure<'q> {
-        let found = if zero { vec![start] } else { Vec::new() };
+    /// `known` is a node that the caller has already: the start, for a path of length zero.
+    fn new(start: Tid, path: &'q PathOp, forward: bool, known: Option<Tid>) -> Closure<'q> {
         Closure {
             path,
             forward,
             start,
-            reached: HashSet::new(),
+            reached: known.into_iter().collect(),
             queue: VecDeque::from([start]),
-            found: found.into_iter(),
+            ends: None,
         }
     }
 
     fn next(&mut self, ev: &mut Eval<'_>) -> Result<Option<Tid>> {
         loop {
-            for node in self.found.by_ref() {
-                if self.reached.insert(node) {
-                    // (The start was the first node in the queue.)
-                    if node != self.start {
-                        self.queue.push_back(node);
-                    }
-                    ev.check_size(self.reached.len() as u64)?;
-                    return Ok(Some(node));
+            ev.store.tick();
+            let end = match &mut self.ends {
+                Some(ends) => ends.next(ev)?,
+                None => None,
+            };
+            let Some(end) = end else {
+                let Some(node) = self.queue.pop_front() else {
+                    return Ok(None);
+                };
+                self.follow(node, ev);
+                continue;
+            };
+            if self.reached.insert(end) {
+                // (The start was the first node in the queue.)
+                if end != self.start {
+                    self.queue.push_back(end);
                 }
+                ev.check_size(self.reached.len() as u64)?;
+                return Ok(Some(end));
             }
-            let Some(node) = self.queue.pop_front() else {
+        }
+    }
+
+    fn follow(&mut self, node: Tid, ev: &Eval<'_>) {
+        self.ends = Some(Ends::new(node, self.path, self.forward, None, ev));
+    }
+}
+
+/// The other ends of one alternative after the other.
+struct Alternative<'q> {
+    node: Tid,
+    forward: bool,
+    target: Option<Tid>,
+    /// Those that come after the one of `ends`.
+    items: std::slice::Iter<'q, PathOp>,
+    ends: Option<Ends<'q>>,
+}
+
+impl<'q> Alternative<'q> {
+    fn next(&mut self, ev: &mut Eval<'_>) -> Result<Option<Tid>> {
+        loop {
+            ev.store.tick();
+            if let Some(ends) = &mut self.ends
+                && let Some(end) = ends.next(ev)?
+            {
+                return Ok(Some(end));
+            }
+            let Some(item) = self.items.next() else {
                 return Ok(None);
             };
-            self.found = ev.path_from(node, self.path, self.forward)?.into_iter();
+            self.follow(item, ev);
         }
+    }
+
+    fn follow(&mut self, item: &'q PathOp, ev: &Eval<'_>) {
+        self.ends = Some(Ends::new(self.node, item, self.forward, self.target, ev));
+    }
+}
+
+/// The other ends of a sequence. Each node to which its first items lead is followed as soon as it is
+/// found, and once.
+struct Sequence<'q> {
+    items: &'q [PathOp],
+    forward: bool,
+    start: Tid,
+    target: Option<Tid>,
+    steps: Vec<Step<'q>>,
+    /// How many steps are open, from the first one on: those with ends that are not read yet.
+    open: usize,
+    /// Whether nobody has asked for an end yet.
+    new: bool,
+}
+
+/// An item of a sequence that is followed from the node that the step before has come to.
+struct Step<'q> {
+    ends: Ends<'q>,
+    /// The nodes from which the next item has been followed.
+    followed: HashSet<Tid>,
+}
+
+impl<'q> Sequence<'q> {
+    fn next(&mut self, ev: &mut Eval<'_>) -> Result<Option<Tid>> {
+        if std::mem::take(&mut self.new) {
+            self.follow(self.start, ev);
+        }
+        while self.open > 0 {
+            ev.store.tick();
+            let step = &mut self.steps[self.open - 1];
+            let Some(end) = step.ends.next(ev)? else {
+                self.open -= 1;
+                continue;
+            };
+            if self.open < self.items.len() {
+                // One link leads from the start to different nodes, so only the start can come again.
+                let is_new = self.open == 1
+                    && end != self.start
+                    && matches!(step.ends.others, Others::Link(..));
+                if is_new || step.followed.insert(end) {
+                    self.follow(end, ev);
+                }
+                continue;
+            }
+            // The steps of a sequence meet in variables, and a variable matches only the nodes of the
+            // graph to themselves: a term outside it gets nowhere, not even to itself.
+            if end == self.start && self.items.iter().all(may_be_empty) && !ev.in_graph(end)? {
+                continue;
+            }
+            return Ok(Some(end));
+        }
+        Ok(None)
+    }
+
+    /// Follows the item after the open steps from `node`.
+    fn follow(&mut self, node: Tid, ev: &Eval<'_>) {
+        let (at, last) = (self.open, self.items.len() - 1);
+        let item = &self.items[if self.forward { at } else { last - at }];
+        let target = self.target.filter(|_| at == last);
+        let ends = Ends::new(node, item, self.forward, target, ev);
+        match self.steps.get_mut(at) {
+            Some(step) => step.ends = ends,
+            None => self.steps.push(Step {
+                ends,
+                followed: HashSet::new(),
+            }),
+        }
+        self.open += 1;
     }
 }
 
@@ -266,6 +455,17 @@ fn first_steps(path: &PathOp, forward: bool, out: &mut Vec<(Option<Tid>, bool)>)
     }
 }
 
+/// Whether a path can be without a step.
+fn may_be_empty(path: &PathOp) -> bool {
+    match path {
+        PathOp::Link(_) | PathOp::Negated(..) => false,
+        PathOp::Inverse(p) | PathOp::OneOrMore(p) => may_be_empty(p),
+        PathOp::ZeroOrMore(_) | PathOp::ZeroOrOne(_) => true,
+        PathOp::Seq(items) => items.iter().all(may_be_empty),
+        PathOp::Alt(items) => items.iter().any(may_be_empty),
+    }
+}
+
 impl Eval<'_> {
     /// The nodes of the active graph from which there can be a path, in node ID order. Only the triples
     /// that can be a first step tell, unless a path of length zero leads from every node to itself.
@@ -290,107 +490,4 @@ impl Eval<'_> {
     fn in_graph(&mut self, t: Tid) -> Result<bool> {
         Ok(self.store.in_graph(t, &self.graph)?)
     }
-
-    /// The ends of `path` from `start` (forward) or the starts that reach `start` (backward), as
-    /// a set: only closures and what is inside them are evaluated from node to node.
-    fn path_from(&mut self, start: Tid, path: &PathOp, forward: bool) -> Result<Vec<Tid>> {
-        match path {
-            PathOp::Link(p) => self.link(start, *p, forward),
-            PathOp::Inverse(p) => self.path_from(start, p, !forward).map(unique),
-            PathOp::Seq(items) => self.sequence(start, items, forward),
-            PathOp::Alt(items) => self.alternatives(start, items, forward),
-            PathOp::ZeroOrMore(p) => self.closure(start, p, forward, true),
-            PathOp::OneOrMore(p) => self.closure(start, p, forward, false),
-            PathOp::ZeroOrOne(p) => self.path_from(start, p, forward).map(|ends| {
-                // The ends of a step are distinct.
-                let mut out = vec![start];
-                out.extend(ends);
-                unique(out)
-            }),
-            PathOp::Negated(..) => self.negated(start, path, forward),
-        }
-    }
-
-    /// The other ends of the triples of `node` with predicate `p`.
-    fn link(&mut self, node: Tid, p: Tid, forward: bool) -> Result<Vec<Tid>> {
-        let (s, o) = ends(node, forward);
-        let mut scan = self.store.scan([s, Some(p), o], &self.graph);
-        let mut found = Vec::new();
-        while let Some([s, _, o]) = scan.next(self.store)? {
-            found.push(if forward { o } else { s });
-        }
-        Ok(unique(found))
-    }
-
-    /// A sequence inside a closure (set semantics).
-    fn sequence(&mut self, node: Tid, items: &[PathOp], forward: bool) -> Result<Vec<Tid>> {
-        let mut frontier = vec![node];
-        for k in 0..items.len() {
-            let item = &items[if forward { k } else { items.len() - 1 - k }];
-            // The steps of a sequence meet in variables, and the next step matches only the nodes
-            // of the graph to themselves: a term outside it has taken no step so far.
-            if k == 1 && frontier.contains(&node) && !self.in_graph(node)? {
-                return Ok(Vec::new());
-            }
-            let mut next = Vec::new();
-            for f in frontier {
-                next.extend(self.path_from(f, item, forward)?);
-            }
-            frontier = unique(next);
-        }
-        Ok(frontier)
-    }
-
-    /// An alternative inside a closure (set semantics).
-    fn alternatives(&mut self, node: Tid, items: &[PathOp], forward: bool) -> Result<Vec<Tid>> {
-        let mut out = Vec::new();
-        for item in items {
-            out.extend(self.path_from(node, item, forward)?);
-        }
-        Ok(unique(out))
-    }
-
-    fn closure(&mut self, start: Tid, p: &PathOp, forward: bool, zero: bool) -> Result<Vec<Tid>> {
-        let mut closure = Closure::new(start, p, forward, zero);
-        let mut out = Vec::new();
-        while let Some(node) = closure.next(self)? {
-            out.push(node);
-        }
-        Ok(out)
-    }
-
-    fn negated(&mut self, node: Tid, path: &PathOp, forward: bool) -> Result<Vec<Tid>> {
-        let PathOp::Negated(fwd, inv) = path else {
-            unreachable!("a negated property set")
-        };
-        let (s, o) = ends(node, forward);
-        let mut links = Negated::new(fwd, inv, s, o, self);
-        let mut out = Vec::new();
-        while let Some([s, o]) = links.next(self)? {
-            out.push(if forward { o } else { s });
-        }
-        Ok(unique(out))
-    }
-}
-
-/// The bound ends of a triple of `node`, as its subject (forward) or its object.
-fn ends(node: Tid, forward: bool) -> (Option<Tid>, Option<Tid>) {
-    if forward {
-        (Some(node), None)
-    } else {
-        (None, Some(node))
-    }
-}
-
-/// The items without repetitions, in the order of their first occurrence.
-fn unique(mut items: Vec<Tid>) -> Vec<Tid> {
-    if items.len() > 1 {
-        let ticker = Ticker::new();
-        let mut seen = HashSet::with_capacity(items.len());
-        items.retain(|t| {
-            ticker.tick();
-            seen.insert(*t)
-        });
-    }
-    items
 }

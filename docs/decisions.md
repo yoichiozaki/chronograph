@@ -1920,7 +1920,7 @@ order.
       over (it is wrong for the statements that matter, and the length of a run is already exact); a
       dataflow of operators that each keep all of their rows, as DBSP does (joins of single
       relationships keep far more than a query returns, and lose the order and the errors of `query`).
-95. **SPARQL reaches inside triple terms, and stops when it has its answer (0.5, #450, #269).** The
+95. **SPARQL reaches inside triple terms, and stops when it has its answer (0.5, #450, #269, #544, #554).** The
     RDF 1.2 terms were there, in the data and in results. What was missing is the part of SPARQL 1.2 that
     asks for them. And the engine computed all solutions of a pattern for `LIMIT 10`, `ASK` and `EXISTS`.
     - **A hidden variable for every triple term.** `?r rdf:reifies <<( ?s ?p ?o )>>` is the triple pattern
@@ -1964,6 +1964,16 @@ order.
       still have to give, because one solution there makes one here at most, and a step of a group asks for
       one. The number of quads that a query reads is therefore the same as with one call per solution, and
       tests pin it for 28 queries.
+    - **Paths and parallel edges as well (#544, #554).** The operators of a path gave their ends as whole
+      lists, so `LIMIT 1` of `:a (:p+)? ?x` followed the closure, and the first of the parallel edges between
+      two nodes came after a look at all of them. A later edge that is no triple made such a query fail.
+      Every operator of a path is a cursor now, and making one reads nothing. A sequence follows a node as
+      soon as its step before has come to it, and each node once, which gives the order of the lists. If both
+      ends are given, the last step looks for the triples between its two nodes only. Parallel edges are read
+      up to 32 at a time, then up to 256. An edge that is no triple ends such a group, and is an error when
+      somebody asks for the next one. The test is a model that hands over edge by edge until it is told to
+      stop, so it knows which edges an answer needs. Rejected: one parallel edge at a time, because finding
+      the place again costs more than reading some edges ahead.
     - **Joins decide from the first left solution.** Whether a pattern is matched for each left solution
       or once depends on whether the first one binds a variable of it, as before. The right side of other
       joins is read as the first left solution goes through it, then kept with an index over the variables

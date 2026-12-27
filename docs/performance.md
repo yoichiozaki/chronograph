@@ -2532,6 +2532,19 @@ pattern. Counting the triples of a predicate, where next to nothing happens per 
 on, took longer: 22 ms instead of 17 ms (median of 4). Updates took 0.93 to 1.00 times as long.
 [Stopping early](sparql.md#stopping-early) lists what still reads everything first.
 
+At first, a step of a path was still read to its end, and so were all parallel edges between two nodes
+(#544, #554). On a ring of 60,000 nodes `:e0 :next :e1 :next ...`, each with an edge `:of` to `:hub`, and on
+two nodes with 2,000 parallel edges, the best of 72 runs before and after that change were:
+
+| Query | Before | After |
+|---|---:|---:|
+| `SELECT ?e { :hub (^:of)+ ?e } LIMIT 1` | 5.5 ms | 0.005 ms |
+| `SELECT ?x { :e0 (:next+)? ?x } LIMIT 1` | 15.9 ms | 0.004 ms |
+| `ASK { :a ?p :b }` | 0.41 ms | 0.011 ms |
+
+Complete answers did not change by more than the runs of one program differ, except for closures, which got
+faster: `e:0 (ex:linksTo|ex:related)* ?x` of the first table takes 0.86 times as long.
+
 ## Incremental Datalog (0.5)
 
 [Datalog](datalog.md) indexes on two classic recursive programs, transitive closure
