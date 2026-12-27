@@ -1113,9 +1113,9 @@ fn a_node_with_edges_needs_no_base_if_it_follows_from_them() {
         w.commit("commit")
     };
     let ids: Vec<String> = (0..2 * super::MAX_PAIRS).map(|i| format!("n{i}")).collect();
-    // The rounds after which a merge knows such a node, and the first one that fails, with its errors.
+    // The first round after which both merges know such a node, or one that fails, with its errors.
     let play = |nodes: Nodes, alone: bool| {
-        let mut own = Vec::new();
+        let mut own = None;
         let mut g = Graph::directed();
         g.add_nodes(ids.iter()).unwrap();
         // These stay, whatever is linked to them.
@@ -1135,9 +1135,9 @@ fn a_node_with_edges_needs_no_base_if_it_follows_from_them() {
             };
             let made = [&ours, &theirs];
             assert!(made.iter().all(|m| content(m) == content(&main)));
-            if made.iter().any(|m| !m.meta().delta.own_nodes().is_empty()) {
-                own.push(round);
-            }
+            let known = made.map(|m| m.meta().delta.own_nodes().len());
+            assert!(own.is_some() || known[0] == known[1], "{round}: {known:?}");
+            own = own.or((known == [1, 1]).then_some(round));
             (main, dev) = (ours, theirs);
         }
         (own, None)
@@ -1148,7 +1148,7 @@ fn a_node_with_edges_needs_no_base_if_it_follows_from_them() {
         let (none, error) = play(nodes, alone);
         let (round, errors) = error.unwrap();
         assert!(round >= super::MAX_PAIRS - 1, "{round}");
-        assert_eq!((none, own.first()), (Vec::new(), Some(&round)));
+        assert_eq!((none, own), (None, Some(round)));
         for error in errors {
             let expected = "node \"x\" has changed on both sides";
             assert!(
