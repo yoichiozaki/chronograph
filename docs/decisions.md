@@ -2690,6 +2690,13 @@ order.
        to the user, who may drag one or zoom meanwhile. Rejected: random places (some were outside, some
        on top of each other), and showing the whole graph after every node (the user's own view would be
        gone).
+     - **A place belongs to a node that some version has, or that is staged** (fourth review, #671). The page
+       kept the places of nodes that were staged and taken back. The next one of that name appeared there,
+       wherever the user looked by then, and was invisible even after the commit. When a node is staged no
+       longer the engine is asked whether any version has one of that name; if none does, the place is
+       forgotten. One that comes back to its place in an older version is shown there. Rejected: a list of
+       the nodes that are only staged (each drag, commit and merge, and the copy of the places for a
+       derived graph, would have to keep it right).
      - **Whether a view shows the whole graph is a fact about that view** (fourth review, #630). The page
        had compared the view with the last one that it had fitted. A look at a derived graph, an arrow key
        and a click that trembled by a pixel all made another view, so the graph no longer followed the size

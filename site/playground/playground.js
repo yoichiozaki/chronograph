@@ -692,9 +692,15 @@ function stage(edit) {
 function setPending(pending) {
   if (pending.length === S.pending.length) return; // there was nothing to discard
   touch();
+  const before = staged().nodes;
   S.pending = pending;
+  const after = staged().nodes;
+  forgetPlaces([...before.keys()].filter((id) => !after.has(id)));
   renderPending();
+  const drawn = elements.nodes;
   draw();
+  // The user looks for what has come, also if an older version has a place for it.
+  reveal([...elements.nodes.keys()].filter((id) => !drawn.has(id)));
 }
 
 function unstage(edit) {
@@ -846,6 +852,17 @@ function placeNewNodes({ nodes, edges }) {
   const middle = { x: (clientWidth / 2 - x) / k, y: (clientHeight / 2 - y) / k };
   for (const [id, others] of neighbors) S.positions.set(id, freePlace(centroid(others) ?? middle, [...S.positions.values()]));
   return [...neighbors.keys()];
+}
+
+/** Forgets where these nodes were, which are staged no longer. The next one with such an ID is a new
+ * node, unless there is a version that has one, or the graph on display does. */
+function forgetPlaces(ids) {
+  const heads = [...S.branches.values()].map((version) => S.commits.get(version).snapshot);
+  const known = (id, snapshots) => snapshots.some((snapshot) => cg.call("node_history", { snapshot, id }).length > 0);
+  for (const id of ids) {
+    if (!known(id, [...heads, viewed().snapshot])) S.positions.delete(id);
+    if (!known(id, heads)) S.view.home?.positions.delete(id);
+  }
 }
 
 /** Shows the whole graph if one of these nodes is drawn outside the canvas. */

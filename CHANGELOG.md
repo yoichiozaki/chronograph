@@ -760,7 +760,8 @@ Versioned knowledge graphs, live queries and exact optimization
   New nodes appear in the middle of what the user sees, one beside the other. The first one was
   outside of the canvas on a phone, a very low canvas shrank the graph to a point, and a look at a
   graph that an algorithm had built moved the nodes of the former one. A node that is dragged, or a
-  view that is zoomed, while a layout moves the nodes stays as the user left it (#565).
+  view that is zoomed, while a layout moves the nodes stays as the user left it (#565). A node that is
+  staged again after it was discarded is a new one, where it had come back out of sight (#671).
   `dominator_tree` marks the arcs from each dominator, where it marked those that lead back; pairs that
   a result names without an edge, such as distant dominators and likely links, are dotted lines (#566).
   "Use selection" takes the selected nodes as they are: the ends of a loop as well, and also for

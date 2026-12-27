@@ -554,6 +554,57 @@ async function places({ evaluate, check, emulate, mouse, key }) {
     return [round !== calm, state() === calm];
   })()`);
   check("a layout that is still moving the nodes when a derived graph is viewed has come to its end afterwards", same(short, [true, true]), JSON.stringify(short));
+
+  // A node that was staged and taken back leaves no place behind, at which the next one of its name would be hidden.
+  const discard = () => evaluate(`$("#form-commit [name=discard]").click()`);
+  const sweep = async () => {
+    const [x, y] = await corner();
+    return drag([x, y], [(await look()).size[0] - 24, 0]);
+  };
+  for (const [what, takeBack] of [
+    ["discarded", discard],
+    ["unstaged", () => evaluate(`$("#pending button").click()`)],
+    ["dragged and discarded", async () => {
+      await drag(await evaluate(`(() => { const b = $("#canvas .dot").getBoundingClientRect(); return [b.x + b.width / 2, b.y + b.height / 2]; })()`), [-150, 60]);
+      await discard();
+    }],
+    ["discarded beside a derived graph", async () => {
+      await away();
+      await discard();
+      await press("Back to branch head");
+    }],
+  ]) {
+    await evaluate(`act.sample("empty")`);
+    await add("x");
+    const once = await look();
+    await takeBack();
+    const moved = await sweep();
+    await add("x");
+    const again = await look();
+    await evaluate("act.commit()");
+    const committed = await look();
+    check(`a node that was ${what} is as good as new when it is staged again, in the middle of what the user sees by then`, shows(again, 1) && same(again.dots, once.dots) && moved.view !== once.view && again.view === moved.view && same(committed, again), JSON.stringify([once, moved.view, again, committed]));
+  }
+  // A node that some version has keeps its place there. What the user adds is in sight all the same.
+  const place = (id) => evaluate(`all("#canvas .node").find((n) => n.dataset.id === "${id}")?.getAttribute("transform")`);
+  await evaluate(`act.sample("rail")`);
+  const oldest = [await place("Hakata"), await place("Tokyo")];
+  await evaluate(`act.submit("#form-node", "remove", { node: "Hakata" }); act.commit()`);
+  const swept = await sweep();
+  await add("Tokyo");
+  const twice = await look();
+  await discard();
+  await add("Hakata");
+  const [returned, spot] = [await look(), await place("Hakata")];
+  await discard();
+  await evaluate(`all("#graph-log .commit").at(-1).dispatchEvent(new MouseEvent("click"))`);
+  check("a node that an older version has comes back to its place there and into sight, and one that is there already moves nothing", same([spot, await place("Hakata"), await place("Tokyo")], [oldest[0], ...oldest]) && swept.inside < 25 && twice.view === swept.view && shows(returned, 26), JSON.stringify([oldest, spot, swept.inside, twice.view === swept.view, returned.inside]));
+  await evaluate(`act.sample("rail")`);
+  await add("Atami|Mishima");
+  await away();
+  const between = await place("Atami|Mishima");
+  await discard();
+  check("nor does a node of the graph on display move when one of its name is taken back", between !== undefined && (await place("Atami|Mishima")) === between, JSON.stringify([between, await place("Atami|Mishima")]));
   await emulate({});
 }
 
