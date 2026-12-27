@@ -2309,8 +2309,8 @@ order.
        random target of the test is compared with the same expression behind a `WITH`, where the check
        cannot see it.
 105. **The conversions keep names, indexes and graphs, or refuse them (0.5, #467, #470, #472, #475, #492,
-    #493, #508, #510, #522).** Those of decision 94 lost some of what they were given without an error: the
-    values of a dictionary, the end of a name, an index, the name of a graph.
+    #493, #508, #510, #522, #589).** Those of decision 94 lost some of what they were given without an
+    error: the values of a dictionary, the end of a name, an index, the name of a graph.
     - **What PyArrow and pandas made does not go through the interface between libraries.** In an Arrow C
       stream, names are C strings, which end at a NUL. A PyArrow table is read as it is, and a data frame of
       pandas becomes one, so every name stays. Others have only the stream, but most tell the names of
@@ -2329,6 +2329,11 @@ order.
       share their dictionaries, and copying a large one for each small batch would cost more than the
       rows. But the buffers of lists, structs and dictionaries leave out the dictionaries in them, so
       these are read for each batch. Rejected: comparing the values (as much work as copying them).
+    - **What a column holds does not depend on what it is for (#589).** The readers followed a dictionary of
+      dictionaries to its values in every column. Of the checks before them, only the one for attributes
+      did, so the IDs of a table were refused in a form in which attributes were read. One function now
+      tells the type behind the dictionaries for all checks. Rejected: decoding such columns first, which
+      writes out for every row what a dictionary holds once.
     - **Arguments are converted once and first.** A stream can be read once, and an object that stands
       for an `int` need not give the same one twice. Rejected: a commit of an empty graph as the check, which
       leaves the conversion that counts for later.

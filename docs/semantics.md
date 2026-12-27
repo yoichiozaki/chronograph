@@ -1245,10 +1245,10 @@ that order. What a cell means depends on its column:
 | `null` | not set |
 | dates, times, durations, decimals, binary data, unions, run-end encoded and extension types, maps with other keys, structs with two fields of one name, and what is nested deeper than attribute values (32 levels, 30 for parallel edges) | `TypeError`, also inside lists and structs |
 
-- The types of both tables are checked before the first row is read. Columns of strings or integers can
-  be dictionary-encoded or, without any value, of type `null`. Floats are no weights even if they are
-  whole: pandas makes floats of integers where a value is missing, unless the column has its type
-  `Int64`.
+- The types of both tables are checked before the first row is read. Every column can be
+  dictionary-encoded, and so can the entries of its dictionary, which counts as a level of nesting. One
+  of type `null` has no value in any row. Floats are no weights even if they are whole: pandas makes
+  floats of integers where a value is missing, unless the column has its type `Int64`.
 - A field of a struct that has no value is left out of the `dict` rather than kept as `None`: tables fill
   up all fields that any row has, so the values of one row would otherwise change when another row
   brings a new field.

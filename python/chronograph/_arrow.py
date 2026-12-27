@@ -195,22 +195,28 @@ class _Arrays:
                 return name
         return None
 
-    def value_kind(self, type_: Any) -> str | None:
-        """:meth:`kind`, or for a dictionary-encoded column that of its values."""
-        kind = self.kind(type_)
-        return self.kind(type_.value_type) if kind == "dictionary" else kind
+    def held(self, type_: Any, levels: int) -> tuple[Any, int]:
+        """What a column of this type holds, whatever it is there for: the type of the values behind its
+        dictionaries, and how deep these may still nest. A dictionary is read with the rows, and each one
+        within it a level deeper, like the items of a list. ``None`` stands for more than ``levels``."""
+        if self.kind(type_) == "dictionary":
+            type_ = type_.value_type
+        while self.kind(type_) == "dictionary":
+            if levels == 0:
+                return None, 0
+            type_, levels = type_.value_type, levels - 1
+        return type_, levels
 
     def unsupported(self, type_: Any, levels: int) -> str | None:
         """What keeps attributes from holding values of a type, nested at most ``levels`` deep."""
-        kind = self.kind(type_)
-        if kind is None:
-            return f"{type_} values"
-        if kind == "dictionary" and self.kind(type_.value_type) != "dictionary":
-            return self.unsupported(type_.value_type, levels)
+        type_, levels = self.held(type_, levels)
+        kind = None if type_ is None else self.kind(type_)
         if kind in _FLAT:
             return None
-        if levels == 0:
+        if type_ is None or (kind is not None and levels == 0):
             return "values that are nested too deeply"
+        if kind is None:
+            return f"{type_} values"
         if kind == "struct":
             fields = [type_.field(i) for i in range(type_.num_fields)]
             repeated = [name for name, n in Counter(field.name for field in fields).items() if n > 1]
@@ -218,10 +224,11 @@ class _Arrays:
                 return f"structs with two fields {repeated[0]!r}"
             parts = [field.type for field in fields]
         elif kind == "map":
-            if self.value_kind(type_.key_type) not in _STRINGS:
-                return f"maps with keys of type {type_.key_type}"
-            parts = [type_.item_type]
-        else:  # also of a dictionary of dictionaries, which is read level by level
+            key, _ = self.held(type_.key_type, levels - 1)
+            if key is not None and self.kind(key) not in _STRINGS:
+                return f"maps with keys of type {key}"
+            parts = [type_.key_type, type_.item_type]
+        else:
             parts = [type_.value_type]
         return next((why for part in parts if (why := self.unsupported(part, levels - 1))), None)
 
@@ -335,7 +342,8 @@ class _Table:
 
     def check_role(self, argument: str, name: str, type_: Any) -> None:
         """TypeError unless a column of this type can hold node IDs, keys or weights."""
-        kind = self.arrays.value_kind(type_)
+        held, _ = self.arrays.held(type_, _interop._MAX_DEPTH)
+        kind = None if held is None else self.arrays.kind(held)
         wanted, kinds = ("integers", _INTEGERS) if argument == "weight" else ("strings", _STRINGS)
         if kind in kinds or kind == "null":
             return
@@ -345,7 +353,8 @@ class _Table:
                 "; weight=None makes it an attribute, which can hold them (pandas turns integers into floats "
                 "where values are missing, except those of its type Int64)"
             )
-        raise TypeError(f"column {name!r} of the {self.title} must hold {wanted}, not {type_}{hint}")
+        found = "dictionaries that are nested too deeply" if held is None else held
+        raise TypeError(f"column {name!r} of the {self.title} must hold {wanted}, not {found}{hint}")
 
     def check_attributes(self, first: int, levels: int) -> None:
         """TypeError if a column from position ``first`` on holds what attributes cannot."""

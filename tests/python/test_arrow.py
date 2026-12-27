@@ -84,6 +84,13 @@ def number(rng: random.Random, name: str) -> Any:
     return rng.choice([0.0, -0.0, math.inf, -math.inf, 0.5, -2.0, NAN if math.isnan(value) else value])
 
 
+def encoded(rng: random.Random, type_: Any) -> Any:
+    """The type, or that of a dictionary with such values, or of one with such dictionaries, ..."""
+    while rng.random() < 0.3:
+        type_ = pa.dictionary(getattr(pa, rng.choice(INTEGERS))(), type_)
+    return type_
+
+
 def random_type(rng: random.Random, depth: int = 0) -> Any:
     """An Arrow type that attributes can hold."""
     scalar = rng.choice(["bool_", "null", *INTEGERS, "float16", "float32", "float64", *STRINGS, *STRINGS])
@@ -102,7 +109,7 @@ def random_type(rng: random.Random, depth: int = 0) -> Any:
         return pa.list_(getattr(pa, scalar)(), size)
     item = random_type(rng, depth + 1)
     if kind == "map":
-        return pa.map_(getattr(pa, rng.choice(STRINGS))(), item)
+        return pa.map_(encoded(rng, getattr(pa, rng.choice(STRINGS))()), item)
     if kind == "fixed":
         return pa.list_(item, size)
     makers = {"list": pa.list_, "large": pa.large_list, "view": pa.list_view, "large view": pa.large_list_view}
@@ -173,7 +180,7 @@ class Maker:
         large = types.is_large_list(type_) or types.is_large_list_view(type_)
         offsets = pa.array([0, *itertools.accumulate(sizes)], pa.int64() if large else pa.int32())
         if types.is_map(type_):
-            keys, items = pa.array([k for k, _ in items], type_.key_type), [x for _, x in items]
+            keys, items = self.array([k for k, _ in items], type_.key_type), [x for _, x in items]
             return pa.MapArray.from_arrays(offsets, keys, self.array(items, type_.item_type), type=type_, mask=mask)
         parts = [offsets]
         if types.is_list_view(type_) or types.is_large_list_view(type_):
@@ -350,12 +357,11 @@ class RandomTables(ArrowCase):
             rows.append(Row(u, v, weight, key, {name: x for name, (_, x) in made.items() if x is not None}))
 
         def ids_of(values: list[Any]) -> Any:
-            type_ = getattr(pa, rng.choice(STRINGS))()
-            return chunked(rng, pa.dictionary(pa.int8(), type_) if rng.random() < 0.3 else type_, values)
+            return chunked(rng, encoded(rng, getattr(pa, rng.choice(STRINGS))()), values)
 
         columns = {"source": ids_of([r.u for r in rows]), "target": ids_of([r.v for r in rows])}
         if not pa.types.is_null(weight_type) or rng.random() < 0.5:
-            columns["weight"] = chunked(rng, weight_type, [r.weight for r in rows])
+            columns["weight"] = chunked(rng, encoded(rng, weight_type), [r.weight for r in rows])
         if multigraph:
             columns["key"] = ids_of([r.key for r in rows])
         for name, type_ in types.items():
@@ -511,6 +517,51 @@ class Import(ArrowCase):
                     else:
                         with self.assertRaisesRegex(TypeError, message):
                             cg.from_arrow(table)
+
+    def test_dictionaries_of_dictionaries_in_every_column(self) -> None:
+        def behind(levels: int, values: Any) -> Any:
+            """``values`` in so many dictionaries, each with its entries in the opposite order."""
+            values = pa.array(values)
+            for _ in range(levels):
+                turned = pa.array(range(len(values) - 1, -1, -1), pa.int8())
+                values = pa.DictionaryArray.from_arrays(turned, values.take(turned))
+            return values
+
+        weights = pa.array([2**64 - 1, None, 0], pa.uint64())
+        edges = {**ENDS, "weight": weights, "key": ["k", None, ""], "x": [1, None, 3]}
+        nodes = {"id": ["z", "a", "y"], "x": ["p", None, "q"]}
+
+        def imported(levels: int, *encoded: str) -> bytes:
+            tables = [
+                pa.table({name: behind(levels if name in encoded else 0, c) for name, c in columns.items()})
+                for columns in (edges, nodes)
+            ]
+            for table in tables:
+                table.validate(full=True)
+            return cg.from_arrow(*tables, multigraph=True, default_weight=7).to_bytes()
+
+        plain, roles = imported(0), ["source", "target", "weight", "key", "id"]
+        for levels in (1, 2, 3, 31):
+            for encoded in (*([name] for name in (*roles, "x")), [*roles, "x"]):
+                with self.subTest(levels=levels, encoded=encoded):
+                    self.assertEqual(imported(levels, *encoded), plain)
+        self.assertEqual(imported(33, *roles), plain)
+        for role in roles:
+            wanted = "integers" if role == "weight" else "strings"
+            message = f"^column '{role}' of the (edges|nodes) must hold {wanted}, not dictionaries .* too deeply$"
+            with self.subTest(role=role), self.assertRaisesRegex(TypeError, message):
+                imported(34, role)
+        # The type of the values counts, however deep they are.
+        for levels in (0, 1, 2):
+            for name, values, message in (
+                ("source", [1, 2, 3], "must hold strings, not int64$"),
+                ("weight", ["1", "2", "3"], "must hold integers, not string$"),
+                ("weight", [1.0, 2.0, 3.0], "must hold integers, not double; weight=None makes it an attribute"),
+                ("x", [b"1", b"2", b"3"], "holds binary values, which attributes cannot hold"),
+            ):
+                table = pa.table({**ENDS, name: behind(levels, values)})
+                with self.subTest(levels=levels, name=name), self.assertRaisesRegex(TypeError, message):
+                    cg.from_arrow(table)
 
     def test_columns(self) -> None:
         columns = {"from": ["a", "b"], "to": ["b", "c"], "km": [3, None], "weight": [0.5, 1.5], "key": [None, "k"]}
