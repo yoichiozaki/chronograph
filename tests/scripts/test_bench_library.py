@@ -128,9 +128,11 @@ def results(*names: str, single: bool = False, reps: int = 2) -> dict[str, Any]:
         rows.append(row if single else {**row, "check": "equal", "theirs_ns": [2_000_000] * reps})
     versions = {"python": "3.13.0", "chronograph": "0.5.0", "networkx": "3.7", "numpy": None, "scipy": None}
     return {
-        "env": {**versions, "threads_var": "1" if single else None},
+        "env": {**versions, "chronograph_native": "a" * 64, "threads_var": "1" if single else None},
+        "profile": "smoke",
+        "seed": 20261221,
         "reps": reps,
-        "graphs": {"ba": {"n": 2000, "m": 7984}},
+        "graphs": {"ba": {"n": 2000, "m": 7984, "content": "b" * 64}, "grid": {"n": 900, "m": 1740, "content": ""}},
         "selection": list(names),
         "cases": rows,
         "view_build": {"graph": "ba", "cold_ms": 1.0, "warm_ms": 0.1},
@@ -167,11 +169,13 @@ class Runs(unittest.TestCase):
     def test_a_complete_run_is_reported(self) -> None:
         self.assertEqual(self.run_main("--run-id", "run", "--only", "a,b")[0], 0)
         self.assertIn("(identical results)", (self.out / "summary.md").read_text(encoding="utf-8"))
-        # One case is a run too, and runs of older versions, without their selection, are reported again.
+        # One case is a run too, and runs of older versions, which recorded less, are reported again.
         self.docs = {"default": results("a"), "single": results("a", single=True)}
         self.assertEqual(self.run_main("--run-id", "run")[0], 0)
         doc = json.loads((self.out / "results.json").read_text(encoding="utf-8"))
-        del doc["default"]["selection"], doc["single"]["selection"]
+        for process in ("default", "single"):
+            del doc[process]["selection"], doc[process]["profile"], doc[process]["seed"]
+            del doc[process]["env"]["chronograph_native"], doc[process]["graphs"]["ba"]["content"]
         (self.out / "results.json").write_text(json.dumps(doc), encoding="utf-8")
         self.assertEqual(self.run_main("--report", str(self.out))[0], 0)
 
@@ -186,6 +190,7 @@ class Runs(unittest.TestCase):
             return docs
 
         empty = {process: {**doc, "cases": [], "selection": []} for process, doc in complete.items()}
+        many, one = "CHRONOGRAPH_NUM_THREADS=None, not 1", "CHRONOGRAPH_NUM_THREADS=1, not None"
         for name, docs, reason in (
             ("nothing measured", empty, "measured no case"),
             ("no rows of one process", broken("single", lambda d: d["cases"].clear()), "measured no case"),
@@ -200,6 +205,38 @@ class Runs(unittest.TestCase):
             ("not compared", broken("default", lambda d: d["cases"][0].pop("check")), "not compared with NetworkX"),
             ("no repetitions", {"default": results("a", reps=0), "single": results("a", single=True, reps=0)}, "not 0"),
             ("other graphs", broken("single", lambda d: d["graphs"]["ba"].update(m=1)), "other graphs"),
+            (
+                "graphs of another seed",
+                broken("single", lambda d: d["graphs"]["ba"].update(content="")),
+                "other graphs",
+            ),
+            ("the default run twice", {**complete, "single": complete["default"]}, many),
+            ("the one-thread run twice", {**complete, "default": complete["single"]}, one),
+            ("exchanged", {"default": complete["single"], "single": complete["default"]}, many),
+            ("two threads", broken("single", lambda d: d["env"].update(threads_var="2")), "THREADS=2, not 1"),
+            ("limited threads", broken("default", lambda d: d["env"].update(threads_var="4")), "THREADS=4, not None"),
+            (
+                "another build",
+                broken("single", lambda d: d["env"].update(chronograph_native="")),
+                "['chronograph_native']",
+            ),
+            (
+                "another Python",
+                broken("default", lambda d: d["env"].update(python="3.11.9")),
+                "environments: ['python']",
+            ),
+            (
+                "another graph",
+                broken("single", lambda d: d["cases"][0].update(graph="grid")),
+                "different graphs: ['a']",
+            ),
+            ("no graph", broken("default", lambda d: d["cases"][1].update(graph="x")), "does not describe its graph x"),
+            (
+                "another profile",
+                broken("single", lambda d: d.update(profile="standard")),
+                "profile standard, not smoke",
+            ),
+            ("another seed", broken("default", lambda d: d.update(seed=1)), "seed 1, not 20261221"),
         ):
             with self.subTest(name):
                 self.docs = docs

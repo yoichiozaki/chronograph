@@ -17,10 +17,13 @@ env:
   CARGO_TERM_COLOR: always
   PYTHONUTF8: "1"
 
+# A step of scripts/verify.py that hangs ends after half an hour, and the others run (STEP_LIMIT). The limits of the jobs
+# leave time for that: tests/scripts/test_ci_matrix.py compares them.
 jobs:
   native:
     name: native checks (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 150
     strategy:
       fail-fast: false
       matrix:
@@ -49,6 +52,7 @@ jobs:
           cargo doc --no-deps --locked -p chronograph-core -p chronograph-ext-example -p chronograph-wasm
           cargo test --doc --locked -p chronograph-core -p chronograph-ext-example -p chronograph-wasm
       - name: Release-mode test suite
+        timeout-minutes: 75
         run: cargo test --release --locked
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -62,7 +66,7 @@ jobs:
     # so the complete `full` profile also runs here.
     name: full profile (ubuntu-latest; campaign, coverage, advisories)
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 150
     env:
       LLVM_COV_VERSION: "0.9.4"
       LLVM_COV_SHA256: d01fe75620737e7319bedcee93cd3a44d312ed0c0702cff6d4ea3e1a1f98b482
@@ -140,6 +144,7 @@ jobs:
   msrv:
     name: MSRV (Rust 1.88, chronograph-core)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -156,6 +161,7 @@ jobs:
     # build (single-threaded fallback, memory growth, the JavaScript wrapper) under Node.js.
     name: WebAssembly module + JavaScript smoke test
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -182,6 +188,7 @@ jobs:
     # driver: the same WGSL shaders, translated to SPIR-V, checked against the CPU library.
     name: GPU kernels on software Vulkan (Mesa lavapipe)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -206,6 +213,7 @@ jobs:
     # in macos.yml; tests/scripts/test_ci_matrix.py checks that.
     name: wheel + installed tests (${{ matrix.os }}, CPython ${{ matrix.python }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 150
     strategy:
       fail-fast: false
       matrix:

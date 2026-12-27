@@ -151,7 +151,7 @@ independent oracle (0 mismatches).
 
 All predeclared tests pass on smoke, standard (every run) and the reduced target runs. The first
 standard run of 0.1 (`standard-20261220`) exposed the slow recomputation path; the fix is described
-in [decisions](decisions.md) (item 16) and the before/after tables below keep both comparisons.
+in [decision 16](decisions.md) and the before/after tables below keep both comparisons.
 
 **Run hygiene.** `standard-20261221` and `standard-20261221-dynamic` ran back to back with no
 builds or tests of this project on the host. *Correction (2026-12-22):* an unrelated Node.js test
@@ -1420,7 +1420,7 @@ The 0.1 kernel optimization that the first standard run prompted, kept for refer
 <!-- BENCH compare:START -->
 ### Before/after the kernel optimization: `standard-20261220` → `standard-20261220-opt` (profile `standard`)
 
-Same generator, seeds, profile, harness flags and machine; only the library changed (see `docs/decisions.md`, item 16). Method A does not use the library, so its ratio measures run-to-run drift. Ratios are after/before of the median branch→probe time (lower is faster); geometric mean and range over all workload × cohort cells of the stream family.
+Same generator, seeds, profile, harness flags and machine; only the library changed (see [decision 16](decisions.md)). Method A does not use the library, so its ratio measures run-to-run drift. Ratios are after/before of the median branch→probe time (lower is faster); geometric mean and range over all workload × cohort cells of the stream family.
 
 | Kind | Method | cells | geometric mean after/before | min | max |
 |---|---|---|---|---|---|
@@ -2677,7 +2677,8 @@ how they fare on ontologies that people wrote. `scripts/alignment_eval.py` downl
 to redistribute them, so they are not in the repository) and scores `align` at its default threshold,
 which was not tuned on them. *Anatomy* aligns 2,744 classes of the mouse anatomy with 3,304 classes of
 the human anatomy; *Conference* is 21 pairs of small ontologies about conferences, with the public
-reference `ra1`. 2026-12-26, on the machine above:
+reference `ra1`. 2026-12-26, on the machine above (a run of 2026-12-27, which read nothing but the archives
+whose SHA-256 its report names, gave the same precision, recall and counts):
 
 | Track | Matchers | Precision | Recall | F1 | Found | Right | Reference | Seconds |
 |---|---|---:|---:|---:|---:|---:|---:|---:|

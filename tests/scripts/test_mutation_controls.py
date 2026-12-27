@@ -5,12 +5,19 @@ code that one of them replaces, or renames the test that catches it, learns that
 
 from __future__ import annotations
 
+import contextlib
+import io
+import os
 import re
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+import mutation_controls
+import verify
 from mutation_controls import MUTATIONS, ROOT, selected
 
 
@@ -45,6 +52,48 @@ class Mutations(unittest.TestCase):
         table = text.split("| Mutant | Caught by |\n|---|---|\n", 1)[1].split("\n\n", 1)[0].splitlines()
         listed = [re.search(r"\| `(?:\w+::)*(\w+)`[^|]*\|$", row) for row in table]
         self.assertEqual(sorted(m[1] for m in listed if m), sorted(m.test.rsplit("::", 1)[-1] for m in MUTATIONS))
+
+
+class Script(mutation_controls.Mutation):
+    """A mutant whose test is a Python program, the text that replaces the old one."""
+
+    def binary(self) -> list[str]:
+        return [sys.executable, "-c", "print('test result: ok. 1 passed; 0 failed; 0 ignored')"]
+
+    def command(self) -> list[str]:
+        return [sys.executable, self.file]
+
+
+class Runs(unittest.TestCase):
+    def test_a_mutant_that_loops_forever_is_not_caught(self) -> None:
+        failure = "print('test t ... FAILED', flush=True)\n"
+        programs = {
+            "fails": f"{failure}exit(101)\n",
+            "passes": "print('test t ... ok')\n",
+            "does not compile": "exit(101)\n",
+            # Its test failed, but something else goes on: what the run would show is not known.
+            "loops": f"import time\n{failure}time.sleep(600)\n",
+        }
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(verify, "ROOT", Path(tmp)),
+            mock.patch.object(verify, "EVIDENCE_ROOT", Path(tmp) / "evidence"),
+            mock.patch.object(mutation_controls, "ROOT", Path(tmp)),
+            mock.patch.object(mutation_controls, "MUTANT_LIMIT", 5),
+            mock.patch.object(mutation_controls, "CAMPAIGN_MUTANT", None),
+            mock.patch.object(mutation_controls, "copy_sources", lambda dest: (dest / "t.py").write_text("old\n")),
+            mock.patch.object(
+                mutation_controls, "MUTATIONS", [Script(name, "t.py", "old\n", p, "t") for name, p in programs.items()]
+            ),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            runner = verify.Runner("mutants", dict(os.environ), "fixture", limit=mutation_controls.LIMIT)
+            code = mutation_controls.run_mutants(runner, runner.env, Path(tmp), range(len(programs)))
+        self.assertEqual(code, 1)
+        caught = {m["mutation"]: m["caught"] for m in runner.extra["mutations"]}  # type: ignore[attr-defined]
+        self.assertEqual(caught, {"fails": True, "passes": False, "does not compile": False, "loops": False})
+        self.assertRegex(runner.results[-1].note, r"^ended after \d+\.\d+s without a result")
+        self.assertEqual([r.status for r in runner.results if r.mandatory], ["PASS", "PASS", "FAIL", "FAIL", "FAIL"])
 
 
 if __name__ == "__main__":

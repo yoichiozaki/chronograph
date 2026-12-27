@@ -90,7 +90,7 @@ Versioned knowledge graphs, live queries and exact optimization
   two ontologies on a branch, with each correspondence's confidence, matcher and provenance as
   edge attributes (RDF 1.2 annotations on export), a taxonomy view and a report. Rust:
   `chronograph_core::ontology`; WebAssembly: the `reasoner` index kind and the `ontology_*`
-  operations. owlrl 7.6.2, pinned in `requirements-test.txt`, is the Python tests' oracle; twelve
+  operations. owlrl 7.6.2, pinned in `requirements-test.txt`, is the Python tests' oracle;
   mutation controls; the `ontology_bench` example measures reasoning updates,
   alignment quality and repairs.
 - **SHACL validation kept current across versions** ([SHACL](docs/shacl.md);
@@ -120,6 +120,7 @@ Versioned knowledge graphs, live queries and exact optimization
   pyshacl, pinned in `requirements-test.txt`, is the Python tests' oracle; the
   `shacl_updates` example measures fresh against incremental validation on 131,364 triples. The
   Unicode tables come with the Unicode License v3 notice in THIRD-PARTY-NOTICES.txt.
+  Mutation controls.
 - **Statements that change a workspace, and the full read pipeline of the query language**
   ([query language](docs/query.md#changing-a-workspace); [decision 66](docs/decisions.md)).
   `cg.execute(graph, text, params=None)` runs `CREATE`, `MERGE` (with `ON CREATE SET` and
@@ -147,10 +148,11 @@ Versioned knowledge graphs, live queries and exact optimization
   comprehensions, slices, the quantifiers `all` / `any` / `none` / `single`, label tests
   `n:Label`, pattern predicates and `EXISTS { MATCH ... }` subqueries. `query` stays read-only:
   the writing clauses are a `QuerySyntaxError` that points to `execute`.
-- Conformance evidence: a vendored subset of the openCypher TCK (Apache-2.0, run by
-  `cargo test -p chronograph-core --test tck`) passes 535 of its 637 scenarios and lists the 102
-  others with reasons; a scenario that expects an error passes only with that error, in the phase
-  the TCK names. A reference interpreter on map models checks random statements.
+- Conformance evidence: a vendored subset of the openCypher TCK (Apache-2.0,
+  `crates/chronograph-core/tests/data/tck`, run by `cargo test -p chronograph-core --test tck`) passes
+  535 of its 637 scenarios and lists the 102 others with reasons; a scenario that expects an error
+  passes only with that error, in the phase the TCK names. A reference interpreter on map models checks
+  random statements.
 - **Standing queries** ([standing queries](docs/standing-queries.md);
   [decision 71](docs/decisions.md)): `cg.standing_query(snapshot, text, params=None, *,
   policy="conservative")` evaluates a query once and returns a `StandingQuery` (`result`,
@@ -171,7 +173,7 @@ Versioned knowledge graphs, live queries and exact optimization
   indexes. Rust: `chronograph_core::query::standing` (`StandingQuery`, `StandingOptions`,
   `StandingStats`, `QueryChanges`, `standing_query`, re-exported at the crate root); WebAssembly:
   the `index` kind `standing_query` and the `standing_changes` and `standing_timeline`
-  operations. 19 mutation controls for the delta rules and change feeds.
+  operations. Mutation controls for the delta rules and change feeds.
 - **Ontology Studio** ([docs](docs/ontology-studio.md); [decision 72](docs/decisions.md); #267):
   a second showcase application, next to the Resilience Lab, that integrates two ontologies end
   to end in the browser on the WebAssembly build
@@ -202,7 +204,7 @@ Versioned knowledge graphs, live queries and exact optimization
   each contained version newer than it once. `rebase` and `amend` keep the records of merge
   commits. The Ontology Studio's undo is now plain `revert` and offers exactly the commits it
   accepts. A property test on random histories with merges checks `revert` against
-  `apply_diff(diff(commit, parent))`; two mutation controls; `chronograph-bench revert` measures the
+  `apply_diff(diff(commit, parent))`; mutation controls; `chronograph-bench revert` measures the
   cost ([performance](docs/performance.md#revert-of-merged-commits-05)).
 - **The Resilience Lab plays its simulation along a time axis**
   ([docs](docs/resilience-lab.md#watching-it); [decision 74](docs/decisions.md);
@@ -277,7 +279,6 @@ Versioned knowledge graphs, live queries and exact optimization
   triples that follow from `owl:equivalentClass`, `rdfs:domain`, `owl:inverseOf` and the other
   constructs of its profile. The results equal a validation of the materialized snapshot, which is not
   made, and `at` revalidates the focus nodes that the changed entailments concern (#452).
-  524 vendored W3C tests of SPARQL 1.1 pass now, those of the CSV format included.
 - **Batches of parallel edges** ([semantics](docs/semantics.md#multigraphs)):
   `Graph.add_parallel_edges(edges)` (Rust `Graph::add_parallel_edges`) adds `(u, v, key, weight,
   attrs)` items to a multigraph atomically and returns their keys in input order, with the
@@ -315,7 +316,8 @@ Versioned knowledge graphs, live queries and exact optimization
   which get new commit IDs, so that a collection can delete the older ones. Rust: `Repository::gc`
   with `GcOptions` and `GcReport`, and `Repository::compact_ref`.
 - **Verification in 0.5**: 64 new mutation controls (116 in all), each caught by a named test, and
-  a check in the quick profile that every one of them still applies to the sources;
+  a check in the quick profile that every one of them still applies to the sources; a time limit for every
+  step, which ends all its processes and keeps its output;
   the W3C RDF, RDFC-1.0, SHACL and SPARQL test suites and an openCypher TCK subset vendored with
   their notices; rdflib, owlrl, pyshacl and SciPy (HiGHS) as pinned test-only oracles.
 - WebAssembly: `content`, `query` and `execute` take `"typed": true`, with which integral floats come
@@ -417,7 +419,7 @@ Versioned knowledge graphs, live queries and exact optimization
   portfolio, the lab solves the exact multicommodity flow next to the single-commodity flow. The
   page's new Families tab compares the two, shows which family falls short, and lists the lanes
   that the certificates price.
-- Six mutation controls for the solver and the arithmetic.
+- Mutation controls for the solver and the arithmetic.
 
 ### Changed
 

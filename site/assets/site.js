@@ -54,6 +54,9 @@ if (entries.size) {
 const LIMIT = 12;
 let index = null;
 let active = -1;
+// The number of the current search. The index can take long to load, and what is found then must not open over
+// a page on which the reader has gone on: whoever starts another search or dismisses this one counts up.
+let current = 0;
 
 const list = document.createElement("ul");
 list.id = "search-results";
@@ -136,25 +139,33 @@ function show(open) {
   if (!open) choose(-1);
 }
 
+/** Closes the results, also those that are still to come. */
+function dismiss() {
+  current += 1;
+  show(false);
+}
+
+/** Shows what is found for the text in the field, and returns whether the reader still waited for it. */
 async function search() {
+  const mine = ++current;
   const phrase = field.value.trim().toLowerCase();
   const words = phrase.split(/[\s()"'`]+/).filter(Boolean);
   if (!words.length) {
     list.replaceChildren();
     show(false);
-    return;
+    return true;
   }
   let found;
   try {
     found = (await load()).map((section) => ({ section, s: score(section, words, phrase) })).filter((x) => x.s > 0);
   } catch (e) {
+    if (mine !== current) return false;
     list.replaceChildren();
     status.textContent = `The search index did not load (${e.message}).`;
     show(true);
-    return;
+    return true;
   }
-  // The field may have changed while the index loaded.
-  if (field.value.trim().toLowerCase() !== phrase) return;
+  if (mine !== current) return false;
   found.sort((a, b) => b.s - a.s);
   list.replaceChildren(
     ...found.slice(0, LIMIT).map(({ section }, i) => {
@@ -178,18 +189,21 @@ async function search() {
   status.textContent = found.length > LIMIT ? `${LIMIT} of ${found.length} results` : found.length === 1 ? "1 result" : `${found.length || "No"} results`;
   show(true);
   choose(found.length ? 0 : -1);
+  return true;
 }
 
+// The index loads before the first letter, and text that is still there is searched for again.
 field.addEventListener("focus", () => {
   load().catch(() => {});
-  if (list.children.length) show(true);
+  search();
 });
 field.addEventListener("input", search);
 field.addEventListener("keydown", (e) => {
   const n = list.children.length;
   if (e.key === "Escape") {
-    if (panel.hidden) return;
-    show(false);
+    const closed = panel.hidden;
+    dismiss();
+    if (closed) return;
   } else if ((e.key === "ArrowDown" || e.key === "ArrowUp") && n) {
     show(true);
     choose((active + (e.key === "ArrowDown" ? 1 : n - 1) + (active < 0 && e.key === "ArrowUp" ? 1 : 0)) % n);
@@ -198,13 +212,13 @@ field.addEventListener("keydown", (e) => {
 });
 form.addEventListener("submit", async (e) => {
   e.preventDefault();
-  if (panel.hidden) await search();
+  if (panel.hidden && !(await search())) return;
   list.children[Math.max(0, active)]?.querySelector("a").click();
 });
 // Choosing a result on the same page leaves the results open otherwise.
-list.addEventListener("click", () => show(false));
+list.addEventListener("click", dismiss);
 form.addEventListener("focusout", (e) => {
-  if (!form.contains(e.relatedTarget)) show(false);
+  if (!form.contains(e.relatedTarget)) dismiss();
 });
 // The panel must not take the focus from the field before a click on it arrives.
 panel.addEventListener("mousedown", (e) => e.preventDefault());

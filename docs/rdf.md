@@ -374,7 +374,7 @@ The Python tests use [rdflib](https://rdflib.readthedocs.io/) as an independent 
 isomorphism with the expected results of every RDF 1.1 Turtle and TriG evaluation test, with
 rdflib's reading of the N-Triples syntax tests, and of randomized graphs written by either
 library or converted without text. Randomized datasets round-trip through snapshots in every format (a property test),
-random and corrupted input never panics, and ten [mutation controls](verification.md) cover
+random and corrupted input never panics, and [mutation controls](verification.md#mutation-controls) cover
 RDFC-1.0, stable labels, annotation folding, imports, escaping, language tags, IRI resolution and
 time zones.
 

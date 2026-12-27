@@ -8,8 +8,8 @@ from this repository. It is licensed under **MIT OR Apache-2.0** at your option
 wheels also carry the notices of the Rust code and of the Unicode data compiled into them
 ([THIRD-PARTY-NOTICES.txt](../THIRD-PARTY-NOTICES.txt)). When published, the registry names will
 be `chronograph-vg` on PyPI (import name `chronograph`) and `chronograph-core` on crates.io; the
-registries' `chronograph` packages are unrelated projects ([decisions](decisions.md), items 36 and
-37). What is left to do before a release is on the [release checklist](release-checklist.md).
+registries' `chronograph` packages are unrelated projects ([decisions 36 and 37](decisions.md)).
+What is left to do before a release is on the [release checklist](release-checklist.md).
 Everything below describes the engineering policy that applies once releases are published.
 
 ## Versioning

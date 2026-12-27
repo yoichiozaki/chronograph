@@ -117,11 +117,11 @@ def calls() -> Iterator[Call]:
             ):
                 continue
             shown = getattr(module(page.name), entry.name)
-            # Dataclasses keep what they are given, and the constructors of the classes that wrap
-            # a native object are for the package only.
-            if entry.kind == "function" or (entry.kind == "class" and not dataclasses.is_dataclass(shown)):
+            # Dataclasses and named tuples keep what they are given.
+            record = dataclasses.is_dataclass(shown) or hasattr(shown, "_fields")
+            if entry.kind == "function" or (entry.kind == "class" and not record):
                 for signature in entry.signatures:
-                    if "(" in signature and "native: _" not in signature:
+                    if "(" in signature:
                         yield Call(prefix + entry.name, page.name, None, parameters(signature))
             if entry.kind == "class":
                 for member in entry.members:

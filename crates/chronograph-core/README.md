@@ -2,8 +2,11 @@
 
 Versioned graphs for "what if" questions, without dependencies. Build a weighted graph, freeze
 immutable versions, branch from any of them in constant time, compare and merge them, and keep
-indexes up to date from version to version. Every incremental result equals a fresh computation on
-the same version, and no result depends on hash order or threads.
+indexes up to date from version to version. Every exact incremental result, such as a distance, a
+component or a flow value, equals a fresh computation on the same version. The path itself may be
+[another one of the same cost](https://yoichiozaki.github.io/chronograph/docs/semantics.html#advancing-an-index-attarget-and-update-policies)
+where there are several, and PageRank stays within its error bound. No result depends on hash order or
+threads.
 
 ```rust
 use chronograph_core::{Error, Graph, ShortestPaths, UpdateMode, diff, merge};

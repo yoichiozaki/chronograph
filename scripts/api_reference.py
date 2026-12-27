@@ -10,6 +10,7 @@ docstrings and from the doc comments of the Rust functions and methods that PyO3
 from __future__ import annotations
 
 import ast
+import functools
 import html
 import re
 import sys
@@ -108,6 +109,69 @@ def rust_docs() -> dict[str, str]:
 # --- the stubs and the Python modules ---------------------------------------------------------------
 
 
+@functools.cache
+def _tree(file: Path) -> ast.Module:
+    return ast.parse(file.read_text(encoding="utf-8"))
+
+
+@functools.cache
+def _classes(file: Path) -> dict[str, tuple[ast.ClassDef, Path]]:
+    """The classes of the package that the code of a file can name, each with the file that defines it."""
+    out: dict[str, tuple[ast.ClassDef, Path]] = {}
+    for node in _tree(file).body:
+        if isinstance(node, ast.ClassDef):
+            out[node.name] = node, file
+        elif isinstance(node, ast.ImportFrom) and node.module and node.module.startswith("chronograph."):
+            module = PACKAGE / node.module.removeprefix("chronograph.")
+            for source in filter(Path.exists, (module.with_suffix(".py"), module.with_suffix(".pyi"))):
+                defined = {n.name: n for n in _tree(source).body if isinstance(n, ast.ClassDef)}
+                out.update((a.asname or a.name, (defined[a.name], source)) for a in node.names if a.name in defined)
+    return out
+
+
+def _bases(node: ast.ClassDef, file: Path) -> list[tuple[str, tuple[ast.ClassDef, Path] | None]]:
+    """The bases of a class by name, with their definitions if they belong to the package. A private one is a detail:
+    its own bases take its place."""
+    out: list[tuple[str, tuple[ast.ClassDef, Path] | None]] = []
+    for name in map(ast.unparse, node.bases):
+        found = _classes(file).get(name)
+        out += _bases(*found) if found and name.startswith("_") else [(name, found)]
+    return out
+
+
+def _is_exception(node: ast.ClassDef, file: Path) -> bool:
+    return any(
+        name.endswith(("Error", "Exception")) or (found is not None and _is_exception(*found))
+        for name, found in _bases(node, file)
+    )
+
+
+def _has_fields(node: ast.ClassDef) -> bool:
+    """Whether the fields of a class are the parameters of its constructor: a dataclass or a named tuple."""
+    made = [d.func if isinstance(d, ast.Call) else d for d in node.decorator_list]
+    return any(ast.unparse(x).rpartition(".")[2] in ("dataclass", "NamedTuple") for x in [*made, *node.bases])
+
+
+def _fields(node: ast.ClassDef, file: Path) -> dict[str, str]:
+    """The parameters for the fields of a class by name: those of its bases first, as they are for the constructor."""
+    out: dict[str, str] = {}
+    for _, found in reversed(_bases(node, file)):
+        out |= _fields(*found) if found else {}
+    for item in node.body if _has_fields(node) else ():
+        if isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name):
+            default = f" = {ast.unparse(item.value)}" if item.value is not None else ""
+            out[item.target.id] = f"{item.target.id}: {ast.unparse(item.annotation)}{default}"
+    return out
+
+
+def _call(name: str, parts: list[str], returns: str = "") -> str:
+    """A signature, with one line for each parameter if it is long."""
+    line = f"{name}({', '.join(parts)}){returns}"
+    if len(line) <= 96:
+        return line
+    return f"{name}(\n" + "".join(f"    {p},\n" for p in parts) + f"){returns}"
+
+
 def _signature(node: ast.FunctionDef | ast.AsyncFunctionDef, *, method: bool) -> str:
     args = node.args
     if method and not any(isinstance(d, ast.Name) and d.id == "staticmethod" for d in node.decorator_list):
@@ -120,12 +184,7 @@ def _signature(node: ast.FunctionDef | ast.AsyncFunctionDef, *, method: bool) ->
             kwarg=args.kwarg,
             defaults=args.defaults,
         )
-    returns = f" -> {ast.unparse(node.returns)}" if node.returns is not None else ""
-    parts = _parameters(args)
-    line = f"{node.name}({', '.join(parts)}){returns}"
-    if len(line) <= 96:
-        return line
-    return f"{node.name}(\n" + "".join(f"    {p},\n" for p in parts) + f"){returns}"
+    return _call(node.name, _parameters(args), f" -> {ast.unparse(node.returns)}" if node.returns is not None else "")
 
 
 def _parameters(args: ast.arguments) -> list[str]:
@@ -169,17 +228,25 @@ _OPERATORS = {
 }
 
 
-def _class(node: ast.ClassDef, docs: dict[str, str]) -> Entry:
+def _class(node: ast.ClassDef, file: Path, docs: dict[str, str]) -> Entry:
     doc = docs.get(node.name) or ast.get_docstring(node) or ""
-    bases = [ast.unparse(b) for b in node.bases]
+    bases = [name for name, _ in _bases(node, file)]
     if any(b.endswith("TypedDict") for b in bases):
         kind = "dict"
-    elif any(b.endswith(("Error", "Exception")) for b in bases):
+    elif _is_exception(node, file):
         kind = "exception"
     else:
         kind = "class"
     entry = Entry(node.name, kind, [], doc)
-    entry.signatures = [f"{node.name}({', '.join(bases)})" if bases and kind == "exception" else node.name]
+    if kind == "exception":
+        entry.signatures = [f"{node.name}({', '.join(bases)})"]
+    elif _has_fields(node):
+        entry.signatures = [_call(node.name, list(_fields(node, file).values()))]
+    else:
+        entry.signatures = [node.name]
+    # What a private base adds has no place of its own.
+    private = [b for b in map(ast.unparse, node.bases) if b.startswith("_") and b in _classes(file)]
+    inherited = {m.name: m for b in private for m in _class(*_classes(file)[b], docs).members}
     members: dict[str, Entry] = {}
     for item in node.body:
         if isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name):
@@ -190,9 +257,10 @@ def _class(node: ast.ClassDef, docs: dict[str, str]) -> Entry:
             continue
         name = item.name
         if name in ("__init__", "__new__"):
-            # A constructor that wants a `Never` is there for type checkers: nobody can call it.
+            # A constructor that wants a `Never` is there for type checkers, and one that wants a private object for
+            # the package: nobody else can call them.
             if any(
-                a.annotation is not None and ast.unparse(a.annotation) == "Never"
+                a.annotation is not None and re.match(r"Never$|_[A-Z]", ast.unparse(a.annotation))
                 for a in item.args.posonlyargs + item.args.args
             ):
                 continue
@@ -212,15 +280,12 @@ def _class(node: ast.ClassDef, docs: dict[str, str]) -> Entry:
         else:
             shown = _OPERATORS.get(name)
             members[name] = Entry(name, "method", [shown or signature], described)
-    if any(isinstance(d, ast.Call) and ast.unparse(d.func).endswith("dataclass") for d in node.decorator_list):
-        fields = [m.signatures[0] for m in members.values() if m.kind == "attribute"]
-        entry.signatures = [f"{node.name}({', '.join(fields)})"]
-    entry.members = list(members.values())
+    entry.members = list((inherited | members).values())
     return entry
 
 
 def _definitions(file: Path, docs: dict[str, str]) -> dict[str, Entry]:
-    tree = ast.parse(file.read_text(encoding="utf-8"))
+    tree = _tree(file)
     out: dict[str, Entry] = {}
     for i, node in enumerate(tree.body):
         if isinstance(node, ast.FunctionDef):
@@ -235,7 +300,7 @@ def _definitions(file: Path, docs: dict[str, str]) -> dict[str, Entry]:
                     node.name, "function", [signature], ast.get_docstring(node) or docs.get(node.name, "")
                 )
         elif isinstance(node, ast.ClassDef):
-            out[node.name] = _class(node, docs)
+            out[node.name] = _class(node, file, docs)
         elif isinstance(node, ast.AnnAssign | ast.Assign):
             target = node.target if isinstance(node, ast.AnnAssign) else node.targets[0]
             if not isinstance(target, ast.Name):
@@ -260,7 +325,7 @@ def _definitions(file: Path, docs: dict[str, str]) -> dict[str, Entry]:
 
 def _exports(file: Path) -> tuple[str, dict[str, str]]:
     """The docstring of a module, and the names of its ``__all__`` with the ones they were imported by."""
-    tree = ast.parse(file.read_text(encoding="utf-8"))
+    tree = _tree(file)
     imported: dict[str, str] = {}
     for node in tree.body:
         if isinstance(node, ast.ImportFrom):
@@ -288,8 +353,7 @@ def collect() -> list[Module]:
         for name, entry in _definitions(PACKAGE / file, docs).items()
     }
     aliases = {n: e.signatures[0].partition(" = ")[2] for n, e in private.items() if e.kind == "type"}
-    stubs = ast.parse((PACKAGE / "_native.pyi").read_text(encoding="utf-8"))
-    for node in stubs.body:
+    for node in _tree(PACKAGE / "_native.pyi").body:
         if (
             isinstance(node, ast.Assign)
             and isinstance(node.targets[0], ast.Name)
@@ -394,8 +458,9 @@ def _prose(doc: str, links: dict[str, str]) -> str:
 def _signature_html(signature: str, links: dict[str, str]) -> str:
     name = re.match(r"\w+", signature)
     start = name.end() if name else 0
+    # A name with its module is one name: `rdflib.Graph` is not the `Graph` of this package.
     rest = re.sub(
-        r"\b[A-Z]\w+\b",
+        r"\b(?:\w+\.)*[A-Z]\w+\b",
         lambda m: f'<a href="{links[m[0]]}">{m[0]}</a>' if m[0] in links else m[0],
         html.escape(signature[start:], quote=False),
     )
