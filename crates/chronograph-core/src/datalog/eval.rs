@@ -14,7 +14,7 @@ use super::compile::{
     StratumKind,
 };
 use super::edb::{self, Cell, TermFact};
-use super::forecast::{Deletions, Evaluation, Forecast, Losses};
+use super::forecast::{Deletions, Forecast, Losses, Sizes};
 use super::syntax::{AggFn, BinOp, CmpOp, Func, TestFn};
 use super::term::{Dict, Full, Id, Term, UNDEFINED};
 use super::tree::Tree;
@@ -156,13 +156,7 @@ impl Store {
             .sum()
     }
 
-    /// The facts of every relation, the snapshot ones included.
-    pub(crate) fn facts(&self) -> u64 {
-        self.rels.iter().map(|r| r.len() as u64).sum()
-    }
-
-    /// The full evaluation that gave this store with `work` units.
-    pub(crate) fn full(&self, prog: &Program, work: u64) -> Evaluation {
+    pub(crate) fn sizes(&self, prog: &Program) -> Sizes {
         let (mut recursive, mut others) = (0, 0);
         for s in &prog.strata {
             match s.kind {
@@ -170,7 +164,11 @@ impl Store {
                 _ => others += stratum_size(self, s),
             }
         }
-        Evaluation::new(work, self.facts(), recursive, others)
+        Sizes {
+            facts: self.rels.iter().map(|r| r.len() as u64).sum(),
+            recursive,
+            others,
+        }
     }
 }
 

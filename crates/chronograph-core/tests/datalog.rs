@@ -2642,6 +2642,73 @@ fn updates_are_compared_with_the_version_they_start_from() {
 }
 
 #[test]
+fn an_index_that_began_empty_knows_what_its_facts_cost() {
+    // The only full evaluation is one of a version without arcs, as at the start of a stream.
+    let check = |program: &str, paths: usize, length: usize, cuts: usize| {
+        let mut g = Graph::directed();
+        g.add_node("start").unwrap();
+        let mut d = dynamic(&g.commit("no arcs"), program);
+        for p in 0..paths {
+            add_paths(&mut g, p..p + 1, length);
+            d = d.at(&g.commit("a path more")).unwrap();
+            assert_eq!(d.mode(), UpdateMode::Incremental, "{:?}", d.stats());
+        }
+        let half = length / 2;
+        cut(&mut g, 0..cuts, half);
+        let (next, _) = moved(&d, &g.commit("some paths cut in the middle"));
+        let st = next.stats();
+        let lost = (cuts * half * half) as u64;
+        assert_eq!(
+            (st.mode, st.deleted_facts),
+            (UpdateMode::Incremental, lost),
+            "{st:?}"
+        );
+    };
+    // Here a fact has twenty derivations, as many as the insertions found.
+    check(
+        "tc(X, Y) :- edge(X, Y).  tc(X, Z) :- tc(X, Y), tc(Y, Z).",
+        12,
+        60,
+        4,
+    );
+    // With negation, insertions do not tell. But every fact is derived and written once at least.
+    check(
+        &format!("{TC}  lonely(X) :- node(X), !edge(X, _), !edge(_, X)."),
+        100,
+        20,
+        20,
+    );
+}
+
+#[test]
+fn an_arc_that_comes_and_goes_does_not_make_full_evaluations_dear() {
+    // The arc to the hub closes no loop, but an update reads the 3,000 arcs from there to see that.
+    let program = "tc(X, Y) :- edge(X, Y, 1).  tc(X, Z) :- tc(X, Y), edge(Y, Z, 1).
+                   loop(X) :- edge(X, Y, 2), edge(Y, Z, 2), edge(Z, X, 2).";
+    let mut g = Graph::directed();
+    add_paths(&mut g, 0..100, 20);
+    g.add_nodes(["start", "hub"]).unwrap();
+    for i in 0..3_000 {
+        let end = format!("end{i:04}");
+        g.add_node(&end).unwrap();
+        g.add_edge("hub", &end, 2).unwrap();
+    }
+    let mut d = dynamic(&g.commit("paths and a hub"), program);
+    for _ in 0..60 {
+        g.add_edge("start", "hub", 2).unwrap();
+        d = d.at(&g.commit("comes")).unwrap();
+        assert!(d.stats().work > 3_000, "{:?}", d.stats());
+        g.remove_edge("start", "hub").unwrap();
+        d = d.at(&g.commit("goes")).unwrap();
+        assert_eq!(d.mode(), UpdateMode::Incremental, "{:?}", d.stats());
+    }
+    // A third of the closure goes, which costs an update more than deriving the rest.
+    cut(&mut g, 0..60, 10);
+    let (next, _) = moved(&d, &g.commit("most paths cut in the middle"));
+    assert_eq!(next.mode(), UpdateMode::Rebuild, "{:?}", next.stats());
+}
+
+#[test]
 fn changes_that_cost_more_than_a_full_evaluation_rebuild_at_once() {
     let check = |d: &Datalog, s: &Snapshot, why: &str| {
         let (next, fresh) = moved(d, s);

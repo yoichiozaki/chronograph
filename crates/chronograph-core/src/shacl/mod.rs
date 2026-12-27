@@ -775,7 +775,7 @@ struct Inner {
     store: Store,
     stats: ShaclStats,
     /// The work of the last full validation in this index's history, and the focus nodes it
-    /// validated.
+    /// validated, with those that updates added to it.
     full: (u64, u64),
     sorted: OnceLock<Arc<[ValidationResult]>>,
 }
@@ -1026,7 +1026,7 @@ impl Validator {
             }
         }
         // A full validation of this version, by what the last one took for each focus node.
-        let (work, focus) = inner.full;
+        let (mut work, mut focus) = inner.full;
         let full =
             u128::from(work) * u128::from(inner.store.focus_count) / u128::from(focus.max(1));
         let budget = u64::try_from(full / 2).unwrap_or(u64::MAX).max(MIN_BUDGET);
@@ -1049,6 +1049,7 @@ impl Validator {
             let root = c.roots[*i];
             let was = old.is_focus(root, f);
             let is = new.is_focus(root, f);
+            let before = new.work;
             let mut results = if is {
                 stats.validated_focus_nodes += 1;
                 new.validate(root, f)
@@ -1060,11 +1061,17 @@ impl Validator {
                 store.set(*i, f, results, &mut copies);
             }
             store.focus_count = store.focus_count - u64::from(was) + u64::from(is);
+            // A focus node more, for which a full validation would have done the same. So a validator
+            // that began without any learns what they take. Only if there are more than have been
+            // validated so far, or nodes that come and go would count every time.
+            if is && !was && store.focus_count > focus {
+                (work, focus) = (work + new.work - before, focus + 1);
+            }
         }
         (stats.inserted_results, stats.removed_results) = churn.counts();
         stats.work = search + old.work + new.work;
         stats.copied_blocks = copies;
-        Ok(self.derive(target, store, stats, inner.full))
+        Ok(self.derive(target, store, stats, (work, focus)))
     }
 
     /// The results that appeared (`added`) and disappeared (`removed`) from this version to

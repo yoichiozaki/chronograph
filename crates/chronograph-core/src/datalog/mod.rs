@@ -311,7 +311,7 @@ struct Inner {
     options: DatalogOptions,
     store: Store,
     stats: DatalogStats,
-    /// The last full evaluation in this index's history.
+    /// The last full evaluation in this index's history, with what updates added to it.
     full: Evaluation,
 }
 
@@ -390,7 +390,7 @@ impl Datalog {
         let (store, c) = fresh(&program, snapshot, options)?;
         let mut stats = DatalogStats::new(UpdateMode::Build);
         stats.add(&c);
-        let full = store.full(&program, c.work);
+        let full = Evaluation::new(c.work, store.sizes(&program));
         Ok(Datalog {
             inner: Arc::new(Inner {
                 program,
@@ -410,7 +410,7 @@ impl Datalog {
         stats.reason = Some(reason);
         stats.add(&c);
         stats.copied_blocks = 0;
-        let full = store.full(&inner.program, c.work);
+        let full = Evaluation::new(c.work, store.sizes(&inner.program));
         Ok(Datalog {
             inner: Arc::new(Inner {
                 program: inner.program.clone(),
@@ -472,9 +472,10 @@ impl Datalog {
                 return self.rebuild(target, stats, reason);
             }
         }
+        let from = inner.store.sizes(prog);
         let forecast = Forecast {
             full: inner.full,
-            facts: inner.store.facts(),
+            from,
         };
         if let Some(reason) = forecast.too_many(deleted.len() as u64, inserted.len() as u64) {
             return self.rebuild(target, stats, reason);
@@ -493,6 +494,10 @@ impl Datalog {
             Ok(store) => {
                 stats.add(&c);
                 stats.copied_blocks = c.copies;
+                let mut full = inner.full;
+                if prog.monotone && deleted.is_empty() {
+                    full = full.continued(c.work, from, store.sizes(prog));
+                }
                 Ok(Datalog {
                     inner: Arc::new(Inner {
                         program: prog.clone(),
@@ -500,7 +505,7 @@ impl Datalog {
                         options: inner.options,
                         store,
                         stats,
-                        full: inner.full,
+                        full,
                     }),
                 })
             }

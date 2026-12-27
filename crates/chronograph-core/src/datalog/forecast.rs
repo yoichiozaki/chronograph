@@ -30,6 +30,17 @@ const EVIDENCE: u64 = 16;
 /// The least cost of a full evaluation: no update gives up for less, however small the version is.
 const FLOOR: u64 = 4096;
 
+/// How many facts a version has.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Sizes {
+    /// All of them, those of snapshot relations included.
+    pub(crate) facts: u64,
+    /// Those of recursive relations, which a full evaluation writes one by one.
+    pub(crate) recursive: u64,
+    /// The other derived ones, which it writes at once.
+    pub(crate) others: u64,
+}
+
 /// A full evaluation: its cost, and the facts it stored.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Evaluation {
@@ -38,36 +49,58 @@ pub(crate) struct Evaluation {
 }
 
 impl Evaluation {
-    /// An evaluation of `work` units that stored `facts` facts. Of the derived ones, `recursive` were
-    /// written one by one and `others` at once.
-    pub(crate) fn new(work: u64, facts: u64, recursive: u64, others: u64) -> Evaluation {
+    /// An evaluation of a version with these `sizes` in `work` units.
+    pub(crate) fn new(work: u64, sizes: Sizes) -> Evaluation {
+        let written = WRITTEN * sizes.recursive;
         Evaluation {
-            cost: (work + WRITTEN * recursive).saturating_sub(others),
-            facts,
+            cost: (work + written).saturating_sub(sizes.others),
+            facts: sizes.facts,
         }
     }
 
-    /// What an evaluation costs that stores `facts` facts, if a fact costs what it did in this one, and
-    /// at least a unit (this one may have been of an empty version).
+    /// This evaluation, continued by an update of `work` units that only added facts: it made the
+    /// derivations that a full evaluation makes for the version `after` it and not for the one
+    /// `before`. So an index that began with little learns what its facts cost. Only versions with
+    /// more facts than were evaluated so far count, or facts that come and go again would count
+    /// every time.
+    pub(crate) fn continued(self, work: u64, before: Sizes, after: Sizes) -> Evaluation {
+        if after.facts <= self.facts {
+            return self;
+        }
+        let added = Sizes {
+            facts: after.facts - before.facts,
+            recursive: after.recursive - before.recursive,
+            others: after.others - before.others,
+        };
+        let more = Evaluation::new(work, added);
+        Evaluation {
+            cost: self.cost.saturating_add(more.cost),
+            facts: self.facts + more.facts,
+        }
+    }
+
+    /// What an evaluation costs that stores `facts` facts, if a fact costs what it did in this one.
     fn cost(&self, facts: u64) -> u64 {
-        mul_div(self.cost, facts, self.facts.max(1)).max(facts)
+        mul_div(self.cost, facts, self.facts.max(1))
     }
 }
 
 /// What an update compares its losses with.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Forecast {
-    /// The last full evaluation in the index's history.
+    /// The last full evaluation in the index's history, with what updates added to it.
     pub(crate) full: Evaluation,
-    /// The facts of the version that the update starts from, those of snapshot relations included.
-    pub(crate) facts: u64,
+    /// The version that the update starts from.
+    pub(crate) from: Sizes,
 }
 
 impl Forecast {
-    /// The cost of a full evaluation once `lost` facts are gone and `gained` ones there.
+    /// The cost of a full evaluation once `lost` facts are gone and `gained` ones there. A unit for
+    /// each fact, and the writing, is the least: the last one may have been of an empty version.
     fn after(&self, lost: u64, gained: u64) -> u64 {
-        let facts = self.facts.saturating_sub(lost) + gained;
-        self.full.cost(facts).max(FLOOR)
+        let facts = self.from.facts.saturating_sub(lost) + gained;
+        let written = mul_div(WRITTEN * self.from.recursive, facts, self.from.facts.max(1));
+        self.full.cost(facts).max(facts + written).max(FLOOR)
     }
 
     /// Why the changes of the snapshot relations are too many to start with an update. A fact that
@@ -78,7 +111,7 @@ impl Forecast {
                 "applying {} changed snapshot facts ({deleted} deleted) is expected to cost more than \
                  a full evaluation (the version before has {} facts)",
                 deleted + inserted,
-                self.facts
+                self.from.facts
             )
         })
     }

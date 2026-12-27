@@ -1062,24 +1062,28 @@ fn the_budget_of_a_search_grows_with_the_data() {
             |i| format!("ex:p{i} a ex:P ; ex:name \"{name}\" ; ex:knows ex:p0, ex:p1, ex:p2 .\n");
         (0..n).map(line).collect()
     };
-    let mut g = Graph::new_multi(true);
-    load(&mut g, &people(3, "old"));
-    let small = g.commit("three people");
-    let mut v = Validator::build_with(&small, &s, UpdatePolicy::Dynamic, None).unwrap();
-    for n in [600, 1_200, 1_800, 2_400] {
-        load(&mut g, &people(n, "old"));
-        v = v.at(&g.commit("more people")).unwrap();
-        assert_eq!(v.mode(), UpdateMode::Incremental, "{:?}", v.stats());
+    // The last full validation is one of a few people, or of none, as at the start of a stream.
+    for first in [3, 0] {
+        let mut g = Graph::new_multi(true);
+        load(&mut g, &people(first, "old"));
+        let small = g.commit("the first people");
+        let mut v = Validator::build_with(&small, &s, UpdatePolicy::Dynamic, None).unwrap();
+        for n in 1..=12 {
+            load(&mut g, &people(200 * n, "old"));
+            v = v.at(&g.commit("more people")).unwrap();
+            assert_eq!(v.mode(), UpdateMode::Incremental, "{:?}", v.stats());
+        }
+        load(&mut g, &people(2_400, "x"));
+        v = v.at(&g.commit("other names")).unwrap();
+        let st = v.stats();
+        assert_eq!(
+            (st.mode, st.validated_focus_nodes),
+            (UpdateMode::Incremental, 2_400),
+            "{first} people at first: {st:?}"
+        );
+        assert!(st.search_steps > 4096, "{st:?}");
+        check_equal_to_fresh(&v, "other names");
     }
-    load(&mut g, &people(2_400, "x"));
-    v = v.at(&g.commit("other names")).unwrap();
-    let st = v.stats();
-    assert_eq!(
-        (st.mode, st.validated_focus_nodes),
-        (UpdateMode::Incremental, 2_400)
-    );
-    assert!(st.search_steps > 4096, "{st:?}");
-    check_equal_to_fresh(&v, "other names");
 }
 
 #[test]
@@ -1108,6 +1112,39 @@ fn a_search_that_takes_longer_than_the_validation_rebuilds() {
     );
     assert_eq!(v.results().len(), 1);
     check_equal_to_fresh(&v, "long");
+}
+
+#[test]
+fn a_focus_node_that_comes_and_goes_does_not_make_validations_dear() {
+    // A thousand focus nodes with nothing to read, and a chain, in the middle of which another one
+    // comes and goes.
+    let s = shapes(
+        "ex:S a sh:NodeShape ; sh:targetClass ex:P ;
+           sh:property [ sh:path [ sh:zeroOrMorePath ex:next ] ; sh:maxCount 3000 ] .",
+    );
+    let mut data: String = (0..1_000).map(|i| format!("ex:p{i} a ex:P .\n")).collect();
+    data.extend((0..6_000).map(|i| format!("ex:n{i} ex:next ex:n{} .\n", i + 1)));
+    let mut g = Graph::new_multi(true);
+    load(&mut g, &data);
+    let mut v = Validator::build_with(&g.commit("v"), &s, UpdatePolicy::Dynamic, None).unwrap();
+    let no_attributes = || std::iter::empty::<(&str, Value)>();
+    let (node, class) = (ex("n3500"), ex("P"));
+    for _ in 0..30 {
+        g.add_parallel_edge(&node, &class, Some(rdf::RDF_TYPE), 1, no_attributes())
+            .unwrap();
+        v = v.at(&g.commit("comes")).unwrap();
+        assert!(v.stats().work > 2_500, "{:?}", v.stats());
+        g.remove_parallel_edge(&node, &class, rdf::RDF_TYPE)
+            .unwrap();
+        v = v.at(&g.commit("goes")).unwrap();
+        assert_eq!(v.mode(), UpdateMode::Incremental, "{:?}", v.stats());
+    }
+    // To find out that no focus node reaches the end takes longer than to validate all.
+    g.remove_parallel_edge(&ex("n5999"), &ex("n6000"), &ex("next"))
+        .unwrap();
+    v = v.at(&g.commit("a link less")).unwrap();
+    assert_eq!(v.mode(), UpdateMode::Rebuild, "{:?}", v.stats());
+    check_equal_to_fresh(&v, "a link less");
 }
 
 #[test]
