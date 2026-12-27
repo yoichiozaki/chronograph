@@ -182,10 +182,12 @@ make unsatisfiable without any correspondence are `preexisting`, and no removal 
 
 **Merges and undo.** `merge` is the engine's three-way merge, which is told that
 [nodes are implied by their edges](rdf.md#merging-versions); a conflict leaves both branches
-unchanged and returns the conflicts. The page shows what each side says about such a triple, also the
-annotations that are triples of a reifier, which merge without a conflict. To resolve the conflicts, the
-side that gives way commits the other side's value of each conflicting triple (its annotations, or its
-absence), and the merge runs again. The conflicts are ones between the two versions that were merged.
+unchanged and returns the conflicts. A side of a conflict is a triple with its own annotations (as for a
+decision, wherever a version keeps them), or its absence. What others say about the triple merges by itself,
+whichever side is kept. To resolve the conflicts, the side that gives way commits what the other side has,
+and the merge runs again. All of these versions are made before the first of them becomes the head of a
+branch. If one cannot be made, nothing has changed, and the same conflicts can be resolved later. They are
+conflicts between the two versions that were merged.
 When a branch moves on before they are resolved, the new version can say more about the same triple,
 which such a commit would remove although nobody has seen it. So `resolve` takes the conflicts with their
 versions and refuses them once a head is another one, and the page asks to merge again: that shows what
@@ -466,7 +468,7 @@ assert rdf.parse(exported, "turtle").content_digest() == curated.content_digest(
 - **The repair reads correspondences as equivalences** from a clinic entity to a registry entity,
   as the aligner writes them; a correspondence written the other way round, or as a subsumption,
   is an ordinary axiom to it.
-- **Conflict resolution** chooses a side for a triple as a whole: annotations that both sides have
-  changed cannot be combined in the page.
+- **Conflict resolution** chooses a side for a triple as a whole, with its own annotations: what both sides
+  have said cannot be combined in the page.
 - **Session only.** Versions live in the tab: reloading the page starts again from the bundle.
   The engine's [repositories](semantics.md#repositories) are not available in WebAssembly.

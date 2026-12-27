@@ -2723,6 +2723,16 @@ order.
        a rejection takes away all that is said. So a decision compares everything that the two versions say
        about the axiom, as SPARQL reads it, whether the page shows it or not (#624). Rejected: comparing only
        what would go (whoever decides would not learn that somebody has made a claim about the axiom since).
+     - **A resolution is one step, and a side is all of a triple (#626).** It takes up to two commits and a
+       merge. When the second commit failed, for example because a triple came back whose terms had gone, the
+       first one stood, and the same conflict could not be resolved any more. All three versions are made with
+       their indexes now before the first one is published. What gives way takes over the part of the
+       difference between the two versions that is about the conflicting triples and their own annotations
+       (`apply_diff`, so terms come and go here as well). Annotations that an edge cannot hold used to stay,
+       whichever side was kept: a correspondence had the words of both curators if one of them had named a
+       source by its IRI, and one word if the source was a text. Rejected: undoing the first commit when the
+       second one fails (the history would have it, and the watched query would have seen it); letting such
+       annotations stay (what a choice means would depend on where a version keeps them).
      - **The Studio's objects say what the graph says.** A correspondence was a pair with a text for its
        matcher. The graph has axioms, two of them on a pair now and then, and annotations of any terms. A
        matcher in English stopped the whole page, and a second annotation or an IRI hid the confidence, so
@@ -2736,21 +2746,23 @@ order.
        RDF knows no terms but those of its triples, and the writers refuse a graph with others. A rejected
        correspondence could leave its ends behind. Two branches that each took other triples of a term, such
        as the year in which two patients were born, merged without a conflict into a version that no format
-       could write, nor any version after it. The studio's edits take such terms along now, and its merges
+       could write, nor any version after it. What the studio writes takes such terms along now, and its merges
        and undos say that nodes are implied by their edges (decision 112). At first the studio did that
        itself: it made such a merge again with a version of its own, from which the terms were gone, so the
        merge recorded a version that nobody had made. Rejected: a commit that tidies up after the merge
        (undoing the merge would be refused then, because its triple comes back and the term does not);
        leaving such terms out of the text (it would not have the content of the version).
-     - **What the Studio writes is an update like any other (#625).** Its decisions were edits of nodes and edges,
-       and it did for itself what the engine does for every update: bring the terms of new triples, take those
-       along that have none left, and keep an annotation in an edge or in triples. It missed cases of each. An
-       accepted axiom could have the curator's word in its edge and another annotation in triples, which is
-       not what a reader makes of the text, so the promise of the export view did not hold. Accepting,
-       rejecting, a repair and the steps of the scenario are SPARQL updates now, and all that the page knows
-       is what belongs to a triple: what blank nodes say that are about it alone. A decision takes 6 ms for
-       that; the digest that every commit computes takes 8. A merge puts together what two versions keep, so
-       the page says what its promise covers. Rejected: labels and folding in the page (a label is a hash of
+     - **What the Studio writes is an update like any other (#625, #626, #659).** Its decisions were edits of
+       nodes and edges, and it did for itself what the engine does for every update: bring the terms of new
+       triples, take those along that have none left, and keep an annotation in an edge or in triples. It
+       missed cases of each. An accepted axiom could have the curator's word in its edge and another
+       annotation in triples, which is not what a reader makes of the text, so the promise of the export view
+       did not hold. A correspondence whose entity had lost its last triple could not be accepted. And looking
+       for terms without triples took the square of their number. Accepting, rejecting, a repair and the steps
+       of the scenario are SPARQL updates now, and all that the page knows is what belongs to a triple: what
+       blank nodes say that are about it alone. A decision takes 4 ms for that; the digest that every commit
+       computes takes 6. A merge puts together what two versions keep, so the page says what its promise
+       covers. Rejected: labels and folding in the page (a label is a hash of
        the canonical form of all that is said about a blank node); writing and reading the whole text at every
        commit (it would also change what the decision is not about); a second commit that puts a merge in
        order (undoing the merge would be refused then).
