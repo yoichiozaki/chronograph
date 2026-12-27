@@ -47,8 +47,9 @@ class SocialTests(OracleCase):
                 w = "weight" if weighted else None
                 got_c = alg.constraint(s, weighted=weighted)
                 got_e = alg.effective_size(s, weighted=weighted)
-                # Naming the nodes keeps NetworkX on its pure-Python path: for all nodes it takes
-                # a sparse-matrix path when SciPy is installed.
+                # Naming the nodes keeps NetworkX on its pure-Python path. For all nodes it takes a
+                # sparse-matrix path when SciPy is installed, and that of effective_size gives wrong
+                # values up to NetworkX 3.7 (networkx/networkx#8906).
                 want_c = nx.constraint(g, nodes=list(g), weight=w)
                 want_e = nx.effective_size(g, nodes=list(g), weight=w)
                 for v in g:
