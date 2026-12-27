@@ -2479,6 +2479,15 @@ order.
       Rejected: reading the alignment with SPARQL alone, which sees both alike (3 ms for every version, and
       nothing left that follows it); the literals' texts in place of the terms (`"1"@en` is no
       confidence); refusing such annotations (they are RDF like any other).
+    - **A term is there as long as a triple has it.** The engine keeps a node until somebody removes it,
+      RDF knows no terms but those of its triples, and the writers refuse a graph with others. A rejected
+      correspondence could leave its ends behind. Two branches that each took other triples of a term, such
+      as the year in which two patients were born, merged without a conflict into a version that no format
+      could write, nor any version after it. The studio's edits take such terms along now. A merge that
+      leaves some is made again with the other version without them, and an undo that leaves some is
+      committed as one change that takes them, too. Rejected: a commit that tidies up after the merge
+      (undoing the merge would be refused then, because its triple comes back and the term does not);
+      leaving such terms out of the text (it would not have the content of the version).
     - **A name belongs to a version.** The page had one map of labels, from the documents that it starts
       with, so a renamed class kept its old name everywhere, beside the new label in the same row. Every
       name is asked for with its version now. The first version takes a query over all labels, 2.4 ms;

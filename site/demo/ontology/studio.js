@@ -712,6 +712,19 @@ export class Studio {
     return rows.filter(([id, triples]) => numeric(triples) === lost.filter((x) => x === id).length).map(([id]) => ({ op: "remove_node", id }));
   }
 
+  /** `made`, a version that the engine has merged or reverted, or if it has terms without triples, what
+   * `without(terms)` makes in its place. For the engine a node is there until somebody removes it: each of
+   * two branches can take other triples of a term, and neither has taken the last one. */
+  tidy(made, without) {
+    let terms = null;
+    try {
+      terms = this.cg.query(made.snapshot, "MATCH (n) WHERE NOT (n)--() RETURN id(n)").rows.flat();
+      return terms.length ? without(terms) : made;
+    } finally {
+      if (terms?.length !== 0) this.cg.release([made.snapshot]);
+    }
+  }
+
   // ------------------------------------------------------------ the alignment
 
   /** The correspondences a version holds, a row for every axiom, with all values that the graph gives for
@@ -1000,12 +1013,21 @@ RETURN id(t) AS triple, id(r) AS reifier, property, id(v) AS value ORDER BY trip
    * as `record`, or the `conflicts` between these two. They are no conflicts of the branches: `resolve`
    * takes them as long as both are where they were. */
   merge(into, from, message = `Merge ${from} into ${into}`) {
+    const { cg } = this;
     const ours = this.head(into);
     const theirs = this.head(from);
     const tried = { into, from, ours, theirs };
     let summary;
     try {
-      summary = this.cg.merge(ours.snapshot, theirs.snapshot, message);
+      summary = this.tidy(cg.merge(ours.snapshot, theirs.snapshot, message), (terms) => {
+        // What `theirs` still has of these terms is gone in `ours`, so the merge is the same without it.
+        const rest = cg.call("commit", { parent: theirs.snapshot, edits: terms.map((id) => ({ op: "remove_node", id })), message: "scratch", digest: false });
+        try {
+          return cg.merge(ours.snapshot, rest.snapshot, message);
+        } finally {
+          cg.release([rest.snapshot]);
+        }
+      });
     } catch (e) {
       if (e instanceof ChronographError && e.name === "MergeConflictError") return { ...tried, conflicts: e.details.conflicts };
       throw e;
@@ -1100,9 +1122,14 @@ RETURN id(t) AS triple, id(r) AS reifier, property, id(v) AS value ORDER BY trip
   undo(version, branch = MAIN) {
     const target = this.record(version);
     if (!target) throw new Error(`unknown version ${version}`);
-    const head = this.head(branch);
-    const summary = this.cg.call("revert", { snapshot: head.snapshot, version, message: `Undo: ${target.message}` });
-    return this.adopt(summary, head, { branch, kind: "undo", undoes: version });
+    const { snapshot } = this.head(branch);
+    const message = `Undo: ${target.message}`;
+    const made = this.cg.call("revert", { snapshot, version, message });
+    const summary = this.tidy(made, (terms) => {
+      const diff = this.cg.diff(snapshot, made.snapshot);
+      return this.cg.call("apply_diff", { snapshot, diff: { ...diff, removed_nodes: [...diff.removed_nodes, ...terms] }, message });
+    });
+    return this.adopt(summary, this.head(branch), { branch, kind: "undo", undoes: version });
   }
 
   // ------------------------------------------------------------ queries
