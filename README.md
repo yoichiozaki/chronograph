@@ -71,18 +71,18 @@ All tools must give the same answers:
 | A what-if scenario: ten changes to a network, and which distances they change | 0.048 ms | NetworKit: 0.11 ms | **2.3 times** less |
 | One change of a stream, and a distance after it | 5.4 µs | NetworKit: 4.6 µs | 1.2 times more |
 | Memory for one more version | 24 KiB | pyrsistent: 14 KiB | 1.8 times more |
-| What has changed between two versions | 0.0030 ms | SciPy: 1.5 ms | **486 times** less |
+| What has changed between two versions | 0.0030 ms | SciPy: 1.5 ms | **490 times** less |
 | Another version in a repository on disk | 1.4 ms | DoltLite: 0.55 ms | 2.6 times more |
 | The answer of a SPARQL query after a change | 0.13 ms | Oxigraph: 1.9 ms | **14 times** less |
 | The answer of a Cypher query after a change | 0.046 ms | Ladybug: 2.7 ms | **58 times** less |
-| All inferences (OWL 2 RL) after a change | 0.47 ms | reasonable: 164 ms | **347 times** less |
-| A SHACL report after a change | 0.018 ms | pySHACL: 282 ms | **15,275 times** less |
+| All inferences (OWL 2 RL) after a change | 0.47 ms | reasonable: 164 ms | **350 times** less |
+| A SHACL report after a change | 0.018 ms | pySHACL: 282 ms | **15,000 times** less |
 | Reading a Turtle file | 8.9 ms | Oxigraph: 14 ms | **1.6 times** less |
 | All distances in a graph that does not change | 9.5 ms | NetworKit: 5.4 ms | 1.8 times more |
 | PageRank of a graph that does not change | 14 ms | NetworKit: 3.4 ms | 4.0 times more |
 <!-- ALTERNATIVES summary:END -->
 
-What follows a change is much cheaper; what is computed once is not. **[See it in your
+What follows a change is much cheaper than to compute again; what is computed once is not. **[See it in your
 browser](https://yoichiozaki.github.io/chronograph/demo/beside/):** *what if this road were closed?*, asked for every road of
 a town, by hand on the left and with Chronograph on the right.
 

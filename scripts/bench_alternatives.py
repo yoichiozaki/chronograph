@@ -2021,6 +2021,11 @@ SUMMARY = (
 )
 
 
+def rounded(ratio: float) -> float:
+    """Two significant digits: a ratio of two times does not say more."""
+    return float(f"{ratio:.2g}")
+
+
 def summary(record: dict[str, Any]) -> str:
     """Chronograph beside the best of the others, also where that is the better one."""
     lines = ["| | Chronograph | The best of the others | |", "| --- | ---: | ---: | --- |"]
@@ -2032,7 +2037,7 @@ def summary(record: dict[str, Any]) -> str:
             continue
         value, label = min(others)
         ratio, unit = value / own[0], "ms" if job == "static" else key.rpartition(", ")[2]
-        better = f"**{shown(ratio)} times** less" if ratio >= 1 else f"{shown(1 / ratio)} times more"
+        better = f"**{shown(rounded(ratio))} times** less" if ratio >= 1 else f"{shown(rounded(1 / ratio))} times more"
         tool = re.split(r"[:,(]", label)[0].strip()
         lines.append(f"| {title} | {shown(own[0])} {unit} | {tool}: {shown(value)} {unit} | {better} |")
     return "\n".join(lines)

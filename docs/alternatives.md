@@ -14,12 +14,12 @@ job with each tool, compares the answers, and makes the tables ([how](#how-this-
 | A what-if scenario: ten changes to a network, and which distances they change | 0.048 ms | NetworKit: 0.11 ms | **2.3 times** less |
 | One change of a stream, and a distance after it | 5.4 µs | NetworKit: 4.6 µs | 1.2 times more |
 | Memory for one more version | 24 KiB | pyrsistent: 14 KiB | 1.8 times more |
-| What has changed between two versions | 0.0030 ms | SciPy: 1.5 ms | **486 times** less |
+| What has changed between two versions | 0.0030 ms | SciPy: 1.5 ms | **490 times** less |
 | Another version in a repository on disk | 1.4 ms | DoltLite: 0.55 ms | 2.6 times more |
 | The answer of a SPARQL query after a change | 0.13 ms | Oxigraph: 1.9 ms | **14 times** less |
 | The answer of a Cypher query after a change | 0.046 ms | Ladybug: 2.7 ms | **58 times** less |
-| All inferences (OWL 2 RL) after a change | 0.47 ms | reasonable: 164 ms | **347 times** less |
-| A SHACL report after a change | 0.018 ms | pySHACL: 282 ms | **15,275 times** less |
+| All inferences (OWL 2 RL) after a change | 0.47 ms | reasonable: 164 ms | **350 times** less |
+| A SHACL report after a change | 0.018 ms | pySHACL: 282 ms | **15,000 times** less |
 | Reading a Turtle file | 8.9 ms | Oxigraph: 14 ms | **1.6 times** less |
 | All distances in a graph that does not change | 9.5 ms | NetworKit: 5.4 ms | 1.8 times more |
 | PageRank of a graph that does not change | 14 ms | NetworKit: 3.4 ms | 4.0 times more |
@@ -662,7 +662,7 @@ rustworkx or NetworKit.
 ## What we have not found elsewhere
 
 For each part there is another tool, as the sections above show: incremental algorithms, incremental reasoning, branches,
-merges. What we have not found, in [some eighty tools](#the-tools) that we looked at, is a library in which they work together:
+merges. What we have not found, in more than eighty tools that we looked at ([most of them](#the-tools)), is a library in which they work together:
 **the answers of algorithms, queries, rules and validation follow versions that are edited independently and merged
 again, removals included** – in your process, and under a permissive licence. If you know one, please
 [tell us](https://github.com/yoichiozaki/chronograph/issues).
@@ -688,12 +688,12 @@ As we found them on 2026-12-29, in their documentation and source code. Those th
 |---|---|
 | Graph algorithms | NetworkX 3.7 (BSD), igraph 1.0.0 (GPL), rustworkx 0.18.1 (Apache-2.0), NetworKit 11.3 (MIT), graph-tool 4.7 (LGPL), SciPy 1.18.1 (BSD), cuGraph 26.12 (Apache-2.0) |
 | Following changes | Differential Dataflow 0.26 (MIT), Feldera (MIT and commercial), Materialize (BSL), RisingWave (Apache-2.0), Drasi 0.9 (Apache-2.0), Quine (MIT with Commons Clause) |
-| Versions | Git, DVC 3.68 (Apache-2.0), lakeFS 1.89 (BSL), Dolt 2.9.1 (Apache-2.0), DoltLite 0.51.20 (Apache-2.0, beta), TerminusDB 12.0.9 (Apache-2.0), Fluree 5.0.3 (BSL), Datomic 1.0 (free binaries), XTDB 2.2 (MPL), Raphtory 0.19.8 (GPL), pyrsistent (MIT) |
+| Versions | Git, DVC 3.68 (Apache-2.0), lakeFS 1.89 (BSL), Dolt 2.9.1 (Apache-2.0), DoltLite 0.51.20 (Apache-2.0, beta), TerminusDB 12.0.9 (Apache-2.0), Fluree 5.0.3 (BSL), Datomic 1.0 (binaries under Apache-2.0), XTDB 2.2 (MPL), Raphtory 0.19.8 (GPL), pyrsistent (MIT) |
 | Graph databases | Neo4j 2026.11 (GPL and commercial), Memgraph 3.14 (BSL and commercial), Ladybug 0.24 (MIT, the successor of Kùzu, which was archived in 2025), FalkorDB 6.4 (SSPL or AGPL), ArangoDB 4.0 (BSL), Grafeo 0.6 (Apache-2.0) |
 | RDF | rdflib 7.6.0 (BSD), Oxigraph 0.5.14 (MIT or Apache-2.0), Jena 6.4 (Apache-2.0), RDF4J 6.1 (BSD), GraphDB 11.5, Stardog 12.3 and RDFox 7.7 (commercial), QLever 0.7 (Apache-2.0), Virtuoso 7.2 (GPL) |
 | Rules and ontologies | owlrl 7.6.2 (W3C), reasonable 0.4.4 (BSD), owlready2 0.51 (LGPL), ELK 0.6 (Apache-2.0), Soufflé 2.5 (UPL), Nemo 0.10 (Apache-2.0), LogMap (Apache-2.0), AgreementMakerLight 3.2 (Apache-2.0) |
 | SHACL | pySHACL 0.40.2 (Apache-2.0), TopBraid SHACL 1.5 (Apache-2.0), RDF4J, Jena |
-| Linear programs | HiGHS 1.16 (MIT), SoPlex 8.1 and SCIP 10.1 (Apache-2.0), OR-Tools 9.15 (Apache-2.0), QSopt_ex (LGPL), cddlib (GPL), SymPy 1.14 (BSD), Z3 5.5 (MIT) |
+| Linear programs | HiGHS 1.16 (MIT), SoPlex 8.1 and SCIP 10.1 (Apache-2.0), OR-Tools 9.15 (Apache-2.0), QSopt_ex and cddlib (GPL), SymPy 1.14 (BSD), Z3 5.5 (MIT) |
 | Browsers | graphology 0.26 (MIT), Cytoscape.js 3.35 (MIT), sigma.js 4.1 (MIT), Oxigraph (MIT or Apache-2.0), DuckDB (MIT), Pyodide 314 (MPL) |
 
 Something wrong or out of date? [An issue](https://github.com/yoichiozaki/chronograph/issues) helps.
