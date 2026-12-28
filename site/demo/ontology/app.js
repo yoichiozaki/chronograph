@@ -19,6 +19,7 @@ const S = {
   version: null,
   search: { clinic: "", registry: "" },
   alignment: { filter: "all", text: "" },
+  further: new Set(), // the rows, by the ID of their control, that show everything that is said about their axiom
   validation: { severity: "all", text: "" },
   explained: new Map(), // key -> steps shown below an item
   check: null,
@@ -393,6 +394,33 @@ function renderSources(panel) {
 
 // ---------------------------------------------------------------- alignment
 
+const pairName = (r) => `${r.kind}-${curie(r.source, studio.prefixes)}=${curie(r.target, studio.prefixes)}`;
+const furtherId = (r) => `more-${S.view}-${pairName(r)}`;
+
+/** How many statements about the axiom of a row its columns do not show, if there are any. On demand, all that
+ * a version says about it is there, each annotation by itself: what goes with the axiom, and what stays. */
+function further(r, version) {
+  if (!r.more) return null;
+  const id = furtherId(r);
+  const box = h("div", {});
+  const part = (label, statements) => {
+    const by = new Map(statements.map(([reifier]) => [reifier, []]));
+    for (const statement of statements) by.get(statement[0]).push(statement);
+    const annotations = [...by.values()].map((says) => asAttributes(says)).filter((says) => says.length);
+    return annotations.length ? [h("div", { class: "muted" }, label), h("ul", {}, annotations.map((says) => h("li", {}, attributes(says, version))))] : [];
+  };
+  const write = () => draw(() => {
+    const { holds, own, others } = studio.about(r, version);
+    fill(box, ...part(holds ? "Removing the axiom also removes:" : "The axiom is absent, but annotated:", own), ...part(holds ? "What others say stays:" : "Others say:", others));
+  }, (why) => fill(box, why));
+  if (S.further.has(id)) write();
+  const details = h("details", { class: "more", open: S.further.has(id), ontoggle: () => {
+    S.further[details.open ? "add" : "delete"](id);
+    if (details.open && !box.hasChildNodes()) write();
+  } }, h("summary", { id }, plural(r.more, "more statement"), h("span", { class: "sr" }, ` about ${studio.title(r, version)}`)), box);
+  return details;
+}
+
 function renderAlignment(panel) {
   const rec = viewed();
   const e0 = studio.candidateEvaluation;
@@ -421,9 +449,9 @@ function renderAlignment(panel) {
         r.sure === null ? confidence(r, rec.version) : h("div", { class: "bar-cell" }, h("i", { style: `width:${Math.round(r.sure * 100)}%` }), h("span", {}, confidence(r, rec.version))),
         said(r.matcher, rec.version, r.missed ? "not found" : "–"),
         r.reference ? chip("yes", "yes") : chip("no", "no"),
-        r.held ? said(r.held.provenance, rec.version, "held") : "–",
+        [r.held ? said(r.held.provenance, rec.version, "held") : "–", further(r, rec.version)],
         button(verb, () => act(() => committed(studio[method](r, S.branch, curatorOf(S.branch)))), {
-          id: `pair-${r.kind}-${curie(r.source, studio.prefixes)}=${curie(r.target, studio.prefixes)}`, "data-list": "pairs", "aria-label": `${verb} ${studio.title(r, rec.version)} on ${S.branch}`,
+          id: `pair-${pairName(r)}`, "data-list": "pairs", "aria-label": `${verb} ${studio.title(r, rec.version)} on ${S.branch}`, "aria-describedby": r.more ? furtherId(r) : null,
         }),
       ],
     };
@@ -578,7 +606,7 @@ function renderRepair(panel) {
         h("div", { class: "stats" }, stat(result.method, "method"), stat(result.optimal ? "yes" : "no", "optimal"), stat(fmt(result.loss, 3), "confidence lost"), stat(fmt(result.removed.length), "removed"), stat(fmt(result.conflicts.length), "conflicts"), stat(fmt(result.unsatisfiable.length), "classes it fixes"), stat(fmt(result.preexisting.length), "unsatisfiable anyway"), stat(fmt(result.updates), "reasoner updates"), stat(ms(result.ms), "time")),
         result.reason ? h("p", { class: "small muted" }, result.reason) : null,
         removed.length
-          ? wide(table("Correspondences to remove", ["Clinic", "Registry", "Kind", "Confidence", "Evidence", "Reference", "Resolves"], removed.map(({ c, conflicts }) => [named(c.source), named(c.target), c.kind, confidence(c, result.version), said(c.matcher, result.version), studio.inReference(c) ? chip("yes", "yes") : chip("no", "no"), conflicts.map((k) => `#${k + 1}`).join(" ")]), [3]))
+          ? wide(table("Correspondences to remove", ["Clinic", "Registry", "Kind", "Confidence", "Evidence", "Reference", "Provenance", "Resolves"], removed.map(({ c, conflicts }) => [named(c.source), named(c.target), c.kind, confidence(c, result.version), said(c.matcher, result.version), studio.inReference(c) ? chip("yes", "yes") : chip("no", "no"), [said(c.provenance, result.version), further(c, result.version)], conflicts.map((k) => `#${k + 1}`).join(" ")]), [3]))
           : h("p", { class: "muted" }, "Nothing to remove: the alignment makes no class unsatisfiable."),
         result.unsure ? h("p", { class: "small muted" }, `${plural(result.unsure, "correspondence")} of this version ${result.unsure === 1 ? "has" : "have"} no confidence from 0 to 1. The repair takes such an axiom for certain.`) : null,
         removed.length
@@ -766,8 +794,14 @@ const said = (values, version, none = "–") => listed(values, (x) => (typeof x 
 /** How sure a correspondence is: a number from 0 to 1, or what is said if that is none. */
 const confidence = (c, version) => (c.sure === null ? listed(c.confidence, (x) => annotation(x, version), "–") : fmt(c.sure, 3));
 
+/** What an attribute is called: a name of its own, or the property, which can have a compact name. */
+function attributeName(name) {
+  const compact = curie(name, studio.prefixes);
+  return compact.startsWith("<") ? name : compact;
+}
+
 /** Attributes `[name, value]`, with the names of a version. */
-const attributes = (list, version) => list.map(([k, x], i) => [i ? "; " : "", `${k} `, annotation(x, version)]);
+const attributes = (list, version) => list.map(([k, x], i) => [i ? "; " : "", `${attributeName(k)} `, annotation(x, version)]);
 
 /** What a parallel edge holds. */
 function record(value) {

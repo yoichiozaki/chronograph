@@ -176,12 +176,23 @@ await browserChecks(page, async (t) => {
   const almost = await answer("cypher", `RETURN ${texts.map((text) => JSON.stringify(text)).join(" AS a, ")} AS b`);
   check("a text that only begins like a literal is shown as it is", JSON.stringify(almost) === JSON.stringify([JSON.stringify([texts]), JSON.stringify([texts.map((text) => JSON.stringify(text))])]) && (await alert()) === "", `${almost} ${await alert()}`);
 
+  /** The statements about the axiom of a row that its columns do not show: how many it says there are, and what is
+   * there on demand, headings and annotations. */
+  const further = (view) => evaluate(`[...document.querySelectorAll("#${view} .more")].map((e) => [e.querySelector("summary").textContent, e.open, ...[...e.querySelectorAll("div.muted, ul")].map((x) => (x.matches("ul") ? [...x.children].map((li) => li.innerText.replace(/\\s+/g, " ").trim()).sort() : x.innerText))])`);
+  const about = (axiom) => `?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ${axiom} )>>`;
+  const tb = "<http://clinic.example/onto#Tuberculosis> <http://www.w3.org/2002/07/owl#equivalentClass> <http://registry.example/rd/R11914>";
+
   // The workflow through the page's own controls.
+  await show("query");
+  await update(`INSERT { ?r <http://www.w3.org/2000/01/rdf-schema#comment> "Keep it" } WHERE { ${about(tb)} }`);
   await show("repair");
   await click("compute-repair");
   check("the repair is computed", (await status()).startsWith("Repair computed"), await status());
   await evaluate(`document.querySelectorAll("#repair details").forEach((d) => { d.open = true; })`);
+  await until(`document.querySelector("#repair .more ul")`, "what else is said about a correspondence");
   await narrow("the repair with its derivations");
+  const taken = await further("repair");
+  check("a repair shows what else it removes", JSON.stringify(taken) === JSON.stringify([["1 more statement about Tuberculosis = TB", true, "Removing the axiom also removes:", ['rdfs:comment "Keep it"; confidence 0.9; matcher "synonym"; provenance "aligner"']]]), JSON.stringify(taken));
   // It is the repair of that version, wherever the branch goes and whatever is on display.
   const applicable = () => evaluate(`!document.getElementById("apply-repair").disabled`);
   const computed = await evaluate(`document.getElementById("version").value`);
@@ -314,6 +325,49 @@ await browserChecks(page, async (t) => {
   await show("export");
   await click("run-export");
   check("and the version can be exported", / characters in /.test(await status()) && (await alert()) === "", await alert());
+
+  // A row says how much more is said about its axiom than it shows. Whoever wants to know sees all of it, with the
+  // keyboard, too, before a rejection takes it away.
+  const digest = () => evaluate(`studio.head("main").digest`);
+  const plain = await digest();
+  await show("query");
+  await update(`PREFIX attr: <${attr}> INSERT { ?r <http://www.w3.org/2000/01/rdf-schema#comment> "Seen twice"@en } WHERE { ${about(tb)} } ;
+    INSERT DATA { ${tb} {| attr:reviewer <urn:person:dora> ; attr:confidence 0.5 |} . <urn:claim> <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ${tb} )>> ; attr:note "cited" }`);
+  await search("");
+  const unfolded = [await further("alignment")];
+  await search(`${clinic}Tuberculosis`);
+  await on("align-text");
+  await key("Tab");
+  await key("Enter");
+  await until(`document.querySelector("#alignment .more ul")`, "what else is said about a correspondence");
+  unfolded.push(await further("alignment"));
+  const walk = [await focus()];
+  await narrow("a row with all that is said about its axiom");
+  await t.emulate({ size: [320, 740] });
+  const room = await evaluate(`(() => { const e = document.querySelector("#alignment .more"), frame = e.closest(".scroll"); return [e.offsetWidth, e.scrollWidth, frame.clientWidth]; })()`);
+  await t.emulate({});
+  check("a row says how much more is said about its axiom", JSON.stringify(unfolded[0]) === JSON.stringify([["4 more statements about Tuberculosis = TB", false]]), JSON.stringify(unfolded[0]));
+  const others = ["What others say stays:", ['note "cited"']];
+  check("and shows it on demand", JSON.stringify(unfolded[1]) === JSON.stringify([["4 more statements about Tuberculosis = TB", true, "Removing the axiom also removes:", ['confidence "0.5"^^xsd:decimal; reviewer <urn:person:dora>', 'rdfs:comment "Seen twice"@en; confidence 1.0; matcher "curator"; provenance "alice"'], ...others]]), JSON.stringify(unfolded[1]));
+  check("which fits on a phone", room[0] <= room[2] && room[1] <= room[0], room.join());
+  await key("Tab");
+  walk.push(await focus(), await evaluate(`document.getElementById(document.activeElement.getAttribute("aria-describedby")).textContent`));
+  await key(" ");
+  walk.push(await focus());
+  const left = await further("alignment");
+  const [name] = walk[0].split("more-alignment-").slice(1);
+  check("the keyboard gets there, and from there to the decision", JSON.stringify(walk) === JSON.stringify([`more-alignment-${name}`, `pair-${name}`, unfolded[0][0][0], `pair-${name}`]) && name.startsWith("class-clinic:Tuberculosis="), JSON.stringify(walk));
+  check("after a rejection, the row has what others say", JSON.stringify(left) === JSON.stringify([["1 more statement about Tuberculosis = TB", true, "Others say:", others[1]]]) && (await size()) === `${correspondences - 1} correspondences`, JSON.stringify(left));
+  await show("curators");
+  await click("undo");
+  await show("alignment");
+  const again = await further("alignment");
+  check("an undo brings all of it back, and the row is still open", JSON.stringify(again) === JSON.stringify(unfolded[1]) && (await alert()) === "", `${JSON.stringify(again)} ${await alert()}`);
+  await show("curators");
+  await choose("undo-version", await evaluate(`studio.order.at(-3)`));
+  await click("undo");
+  await show("alignment");
+  check("a row says nothing if it shows everything", (await digest()) === plain && (await further("alignment")).length === 0, `${await status()} ${await alert()}`);
 
   // A pair of one IRI each can be equivalent as classes and as properties.
   await show("query");

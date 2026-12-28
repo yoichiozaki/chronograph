@@ -2906,6 +2906,19 @@ order.
        a rejection takes away all that is said. So a decision compares everything that the two versions say
        about the axiom, as SPARQL reads it, whether the page shows it or not (#624). Rejected: comparing only
        what would go (whoever decides would not learn that somebody has made a claim about the axiom since).
+     - **A row says how much it leaves out (#689).** It has columns for three things, and a rejection takes
+       away all that is said about the axiom, so a comment or a second reviewer went without the page having
+       shown them. The row says now how many statements there are beside those in its columns, and lists
+       everything on demand: what goes with the axiom, and what others say, which stays. A repair removes
+       axioms like a rejection and says the same. The standing query counts what an edge says, and what is in
+       triples was read for the table before, so the table takes 3.2 ms as it did. Opening a row asks for
+       what is said, which takes 1.2 ms. The price is that a commit which adds a statement to the annotation
+       in an edge changes the row of the correspondence, and the history counts it as removed and added.
+       Rejected: everything in the table (12 ms for 297 rows, most of which have nothing to add); the number
+       of those statements alone that would go (whoever decides should know what others say, and it takes a
+       search for every row); a question before every rejection (one more step each time, for what an undo
+       brings back); a query of its own for the edges that say more (1.4 ms for every table), or an index for
+       it, which every version would pay for.
      - **A resolution is one step, and a side is all of a triple (#626, #628).** It takes up to two commits and a
        merge. When the second commit failed, for example because a triple came back whose terms had gone,
        the first one stood, and the same conflict could not be resolved any more. All three versions are
