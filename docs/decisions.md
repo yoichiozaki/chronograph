@@ -3449,38 +3449,41 @@ order.
        before (20 ms for 5,000 new triples). It looks at every reifier of the triples that it concerns, so
        5,000 triples with two annotations each take 0.22 s instead of 0.13 s.
 113. **CI does everything once, and builds quickly what it only tests (0.5).** Until a push had all of its results took 92
-     minutes in `ci.yml` (run 52251546087: 27 jobs with 939 minutes of work, and GitHub runs twenty at a time), 160 on
-     macOS and 13 for the pages. Most of that had been done before, by another job or in another build, or it was
-     the optimization of programs that then ran for a second. The same tests, wheels and mutants take a fraction of
-     that now ([the times](../STATUS.md)).
+     minutes in `ci.yml` (run 52251546087: 27 jobs with 940 minutes of work, of which GitHub runs twenty at a time), 118
+     on macOS once the job had a runner, and 13 for the pages. Most of that had been done before, by another job or in
+     another build, or it was the optimization of programs that then ran for a second. The same tests, wheels and mutants
+     take a fraction of that now ([the times](../STATUS.md)).
      - **Parts instead of whole profiles.** 17 jobs ran the dist profile, one for each interpreter, and each of them
        built a wheel, the source distribution and all tests of the packed crate again. Now a profile is a list of parts,
        of which `--parts` chooses some, and each is done once per system. A job builds a wheel and tests it on every
-       version that would install it. What comes out the same everywhere runs on Linux only: audits, campaigns, coverage,
-       mutation controls and the tests of the packed crate. The three workflows have twenty jobs together, so none waits
-       for another one. A self-test counts them, and finds a part that is missing or done twice. The wheels are built
-       from the unpacked source distribution now, which shows that nothing is missing in it. Before, it was compiled
-       once more for that.
+       version that would install it. (On Windows two jobs share the four versions of one wheel; a single one was the last
+       of all.) What comes out the same everywhere runs on Linux only: audits, campaigns, coverage, mutation controls and
+       the tests of the packed crate. The three workflows have twenty jobs together, so none of a push waits for another
+       one. A self-test counts them, and finds a part that is missing or done twice.
+     - **Wheels are built from the source distribution**, unpacked outside the checkout, which shows that nothing is
+       missing in it. Before, it was compiled once more for that.
      - **One build for all mutants.** To compile a mutant took forty seconds, and to run its test half a second. Now a
        function that a mutation changes gets a second body, an environment variable chooses between the two, and
-       one build has 293 of the 294 mutants: five minutes, where four jobs took three quarters of an hour each. Every
+       one build has 293 of the 294 mutants: four minutes, where four jobs took three quarters of an hour each. Every
        mutant still runs alone, and without one every named test has to pass in the same build. The one mutation that is not
        within a function has a build of its own. Eight had to be written in another way for that.
      - **What is only tested is not optimized as if it were shipped.** Link-time optimization treats the library again
        for each of 67 test programs, which was 1,050 of the 1,129 seconds of the tests in release mode. They have a
-       profile without it (`release-tests`): 157 seconds. No test has debug information except for lines, which saves half
-       the time and nine tenths of 18 GB.
-     - **A wheel is compiled in four parts, and that has a price.** Before, it was one part, to which nothing of the
-       optimizer was lost. A wheel takes 148 seconds instead of 320 on Linux and 181 instead of 408 on Windows. The
-       benchmarks take 1.1% longer (geometric mean of 22 cases of the library; 1.7% for 14 others), maximum flows 2 to
+       profile without it (`release-tests`), which builds in 157 seconds. No test has debug information except for lines,
+       which saves half the time and nine tenths of 18 GB.
+     - **A wheel is compiled in four parts, and that has a price.** The compiler works on them side by side, but it sees less
+       at a time than in one part. A wheel takes 148 seconds instead of 320 on Linux and 181 instead of 408 on Windows.
+       The benchmarks take 1.1% longer (geometric mean of 22 cases of the library; 1.7% for 14 others), maximum flows 2 to
        7%. In sixteen parts it would be 1.3%, without link-time optimization 9.6%; two parts were slower than four, and
        hints to inline small functions gave nothing back. The WebAssembly module stays one part, because its size counts.
-     - **Tests run side by side.** `scripts/parallel_unittest.py` runs a Python suite in four processes (85
-       seconds instead of 250 on Linux), with the output of unittest. `scripts/parallel_cargo_test.py` runs four test programs of
-       `cargo test` at a time (148 seconds instead of 208 on Linux, 330 instead of 465 on Windows), because cargo waits
-       for the last test of each before it starts the next one. Rejected: nextest (as fast on Linux, slower on
-       Windows, where a process for every test costs more, and one more tool to install), and all integration tests in one
-       program (it takes longer to build, and `--test NAME` would be gone).
+     - **Tests run side by side.** `scripts/parallel_unittest.py` runs a Python suite in four processes, with the output
+       of unittest: 94 seconds instead of 250 on Linux, 73 with a quarter of the random cases. Tests that share a
+       preparation stay together. One such class took as long as all other tests, so it is two classes now, and others say
+       that their preparation is quick. `scripts/parallel_cargo_test.py` runs four test programs of `cargo test` at a time
+       (148 seconds instead of 208 on Linux, 330 instead of 465 on Windows), because cargo waits for the last test of each
+       before it starts the next one. Rejected: nextest (as fast on Linux, slower on Windows, where a process for every
+       test costs more, and one more tool to install), and all integration tests in one program (it takes longer to build,
+       and `--test NAME` would be gone).
      - **Fewer random cases where they are slow, all of them where they are fast.** Without optimization a random history
        takes ten times as long. There a quarter of them run, and all of them in the optimized tests of the same push.
        The first interpreter of every wheel runs all random cases in Python, the others a quarter.
@@ -3488,13 +3491,14 @@ order.
        649). The unit tests waited for the disk after every commit, which no test can see; those in `tests/` still do,
        because they run the library as it is. Instrumented code counts in memory that all threads share, so coverage
        computes with one thread: one test had taken 293 seconds instead of 7.
-     - **Busy machines find races.** Side by side, tests get less of the processor. Four of them had relied on something to
-       be done within 0.1 or 0.2 seconds, and one of these left a thread that kept its process from ending. In
-       another one, two processes that collected garbage without a pause outran a push a hundred times, which is where a
-       push gives up. And one defect was in the library: two writers of refs that exclude each other could remove and
-       create the same directories until one of them failed (#715). 120 runs of the Python suite and 12 of the Rust
-       tests, on machines with more to do than they have processors, showed them.
+     - **Busy machines find races.** Side by side, tests get less of the processor. Five had relied on something to be
+       done within 0.1 to 0.3 seconds, and one of these left a thread that kept its process from ending. In another one,
+       two processes that collected garbage without a pause outran a push a hundred times, which is where a push gives
+       up. Two compared the time of a short run with that of a long one, which such a machine does not slow down alike;
+       now they compare eight short runs with it. And one defect was in the library: two writers of refs that exclude each
+       other could remove and create the same directories until one of them failed (#715). 180 runs of the Python suite and
+       42 of the Rust tests, on machines with more to do than they have processors, showed all but one of them.
      - Rejected: caches of compiled code between runs (not tried: only the dependencies stay the same from push to push, and
-       they are cached already); the parallel front end of the compiler (unstable);
-       optimization level 1 for all tests (three times as long to build, and the unoptimized ones test the use of the
-       stack); a second job on macOS (decision 75: its machines are scarce); leaving anything out for pull requests.
+       they are cached already); the parallel front end of the compiler (unstable); optimization level 1 for all tests
+       (three times as long to build, and the unoptimized ones test the use of the stack); a second job on macOS
+       (decision 75: its machines are scarce); leaving anything out for pull requests.

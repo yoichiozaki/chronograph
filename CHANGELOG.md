@@ -372,7 +372,8 @@ Versioned knowledge graphs, live queries and exact optimization
   a check in the quick profile that every one of them still applies to the sources; a time limit for every
   step, which ends all its processes and keeps its output;
   the W3C RDF, RDFC-1.0, SHACL and SPARQL test suites and an openCypher TCK subset vendored with
-  their notices; rdflib, owlrl, pyshacl and SciPy (HiGHS) as pinned test-only oracles.
+  their notices; rdflib, owlrl, pyshacl and SciPy (HiGHS) as pinned test-only oracles. CI has the results of a push
+  after about 12 minutes instead of 92, with the same tests ([decision 113](docs/decisions.md)).
 - WebAssembly: `content`, `query` and `execute` take `"typed": true`, with which integral floats come
   back as floats (`Float64`), so that `1.0` and `1` can be told apart and sent back unchanged.
 - WebAssembly: `query` and `execute` say in `kinds` which columns hold nodes or relationships, which are
