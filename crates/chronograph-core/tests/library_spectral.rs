@@ -899,13 +899,15 @@ fn subgraph_centrality_is_the_diagonal_of_the_exponential() {
 }
 
 /// A dense matrix for 300,000 nodes takes 720 GB, and results for all of their pairs more. An
-/// allocation that fails ends the process, so these functions ask before they start.
+/// allocation that fails ends the process, so these functions ask before they start. Where the system
+/// promises any amount of memory, as macOS does, there is nothing to test, and to try would fill it.
 #[test]
-#[cfg_attr(
-    target_os = "macos",
-    ignore = "macOS promises memory that it does not have"
-)]
 fn matrices_beyond_memory_are_size_errors() {
+    let refused = Vec::<u8>::new().try_reserve_exact(300_000 * 300_000 * 4);
+    if refused.is_ok() {
+        eprintln!("not tested: the system promises 360 GB of memory");
+        return;
+    }
     type Call = fn(&Snapshot) -> Result<(), Error>;
     const AT: (f64, f64) = (0.0, 0.0);
     let calls: [(&str, Call); 27] = [

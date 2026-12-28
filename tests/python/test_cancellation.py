@@ -50,13 +50,14 @@ def triples(count: int) -> str:
 
 
 def long_calls() -> dict[str, Call]:
-    """One call of every family of functions, on inputs that take it a long time."""
+    """One call of every family of functions, on inputs that take it a long time but little memory: none asks
+    for more than a few hundred megabytes, so that a small machine can run the tests."""
     path = generators.path_graph(30_000)
     dense = generators.gnp_random_graph(300, 0.5, seed=1)
     clique = generators.complete_graph(150)
     sparse = random_graph(20_000, 80_000)
-    medium = random_graph(8_000, 32_000)  # its distances fit into any memory
     small = random_graph(3_000, 12_000)
+    factor = random_graph(1_000, 4_000)
     arcs = random_graph(20_000, 80_000, directed=True)
     chain = generators.path_graph(5_000, directed=True)
     reach = "reach(X, Y) :- edge(X, Y). reach(X, Z) :- reach(X, Y), edge(Y, Z)."
@@ -79,7 +80,7 @@ def long_calls() -> dict[str, Call]:
     return {
         "centrality": lambda: alg.betweenness_centrality(path),
         "all pairs": lambda: alg.global_efficiency(sparse),
-        "shortest paths to rows of Python objects": lambda: alg.all_pairs_shortest_path_length(medium),
+        "shortest paths to rows of Python objects": lambda: alg.all_pairs_shortest_path_length(small),
         "cliques": lambda: alg.find_cliques(dense),
         "colors": lambda: alg.chromatic_number(dense),
         "cycles": lambda: alg.simple_cycles(clique),
@@ -87,11 +88,11 @@ def long_calls() -> dict[str, Call]:
         "matching": lambda: alg.max_weight_matching(sparse),
         "flows": lambda: alg.gomory_hu_tree(sparse),
         "communities": lambda: alg.girvan_newman(sparse),
-        "layout": lambda: alg.spring_layout(sparse, iterations=10_000, threshold=0.0),
+        "layout": lambda: alg.spring_layout(small, iterations=10_000, threshold=0.0),
         "spectrum": lambda: alg.laplacian_spectrum(random_graph(2_500, 10_000)),
         "walks": lambda: alg.node2vec_walks(sparse, 200, walks_per_node=100, p=0.5),
-        "generator": lambda: generators.gnp_random_graph(30_000, 0.5),
-        "operator": lambda: alg.cartesian_product(small, small),
+        "generator": lambda: generators.gnp_random_graph(8_000, 0.5),
+        "operator": lambda: alg.cartesian_product(factor, factor),
         "temporal": lambda: cg.local_index(sparse, lambda s, node: len(alg.ego_graph(s, node, 2))),
         "index": lambda: [cg.sssp(arcs, v, policy="dynamic") for v in arcs.nodes()],
         "query": lambda: cg.query(clique, "MATCH (a), (b), (c), (d) RETURN count(*)"),
