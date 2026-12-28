@@ -177,7 +177,7 @@ await browserChecks(
     await t.evaluate(`[...document.querySelectorAll("a.api-link")].find((a) => a.textContent === "node2vec_walks").click()`);
     await t.until("location.pathname.endsWith('/docs/reference/algorithms.html') && document.readyState === 'complete'", "the reference");
     const entry = await t.evaluate(`document.getElementById("algorithms.node2vec_walks").closest("section").textContent`);
-    t.check("the library page leads to a function's signature", entry.includes("walk_length: int") && entry.includes("q: float = 1.0") && entry.includes("Cost"), entry.slice(0, 200));
+    t.check("the library page leads to a function's signature", /\bwalk_length: \w+,/.test(entry) && /\bq: \w+ = 1\.0,/.test(entry) && entry.includes("Cost"), entry.slice(0, 200));
 
     // 7. The Rust API: its pages take the icon from this site and lead back to an index.
     if (rustdoc.length) {

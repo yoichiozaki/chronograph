@@ -1445,6 +1445,16 @@ pub(crate) fn run(
     Ok(results.into_inner())
 }
 
+/// Whether the clauses of `plan` (and of the `FOREACH` bodies in it) merge relationships, which
+/// a multigraph cannot (its relationships are projected edges).
+pub(crate) fn merges_relationships(plan: &Plan<'_>) -> bool {
+    plan.ops.iter().any(|op| match op {
+        Op::Write(WriteOp::Merge { pattern, .. }) => !pattern.rels.is_empty(),
+        Op::Write(WriteOp::Foreach { body, .. }) => merges_relationships(body),
+        _ => false,
+    })
+}
+
 /// What tests look at.
 #[cfg(test)]
 pub(crate) mod probes {
@@ -1456,14 +1466,4 @@ pub(crate) mod probes {
         /// The rows that reached the last clause that changes the graph, if it is in no `FOREACH`.
         pub(crate) static REACHED: RefCell<Vec<Row>> = const { RefCell::new(Vec::new()) };
     }
-}
-
-/// Whether the clauses of `plan` (and of the `FOREACH` bodies in it) merge relationships, which
-/// a multigraph cannot (its relationships are projected edges).
-pub(crate) fn merges_relationships(plan: &Plan<'_>) -> bool {
-    plan.ops.iter().any(|op| match op {
-        Op::Write(WriteOp::Merge { pattern, .. }) => !pattern.rels.is_empty(),
-        Op::Write(WriteOp::Foreach { body, .. }) => merges_relationships(body),
-        _ => false,
-    })
 }
