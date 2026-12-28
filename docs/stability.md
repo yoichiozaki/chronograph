@@ -61,7 +61,7 @@ marked internal.
 
 | Component | Supported | Verified by |
 |---|---|---|
-| CPython (GIL) | 3.11, 3.12, 3.13, 3.14, 3.15 | CI `wheel + installed tests` on Linux x86_64 and Windows x86_64, 3.11 and 3.15 also on Linux arm64; 3.11 and 3.15 on macOS arm64 in the `macOS` workflow |
+| CPython (GIL) | 3.11, 3.12, 3.13, 3.14, 3.15 | CI (`wheel` jobs) on Linux x86_64 and Windows x86_64, 3.11 and 3.15 also on Linux arm64; 3.11 and 3.15 on macOS arm64 in the `macOS` workflow |
 | CPython (free-threaded) | 3.14t, 3.15t | the same workflows (Linux x86_64, Windows; 3.14t and 3.15t on macOS arm64; 3.14t on Linux arm64) |
 | Wheels | `cp311-abi3` (GIL 3.11–3.14), `cp314-cp314t`, `cp315-abi3.abi3t` (GIL and free-threaded 3.15+) | built and installed in fresh environments per interpreter by `scripts/verify.py --profile dist` |
 | Rust (`chronograph-core`) | MSRV 1.88; development toolchain 1.100.1 | CI `MSRV` job and every native job |

@@ -49,11 +49,6 @@ jobs:
             id: coverage
             os: ubuntu-latest
             full: coverage
-          - name: wheel for CPython 3.11 to 3.14
-            id: wheels-abi3
-            os: windows-latest
-            dist: wheels
-            pythons: ["3.11", "3.12", "3.13", "3.14"]
           - name: wheel for CPython 3.15
             id: wheels-abi3t
             os: windows-latest
@@ -64,30 +59,48 @@ jobs:
             os: windows-latest
             dist: wheels
             pythons: ["3.14t"]
-          - name: lints, documents, sdist, crate
-            id: packages
-            os: windows-latest
-            full: lint,scripts,documents,docs
-            dist: sdist,crate
           - name: wheel for CPython 3.11 to 3.14
             id: wheels-abi3
-            os: ubuntu-latest
+            os: windows-latest
             dist: wheels
             pythons: ["3.11", "3.12", "3.13", "3.14"]
-          - name: wheels for CPython 3.14t and 3.15
-            id: wheels-abi3t
-            os: ubuntu-latest
-            dist: wheels
-            pythons: ["3.14t", "3.15", "3.15t"]
           - name: wheels for CPython 3.11, 3.14t and 3.15
             id: wheels
             os: ubuntu-24.04-arm
             dist: wheels
             pythons: ["3.11", "3.14t", "3.15"]
-          - name: sdist, crate with its tests
+          - name: lints, documents, sdist, crate
+            id: packages
+            os: windows-latest
+            full: lint,workspaces,scripts,documents,docs
+            dist: sdist,crate
+          - name: crate with its tests
             id: packages
             os: ubuntu-latest
-            dist: sdist,crate,crate-tests
+            dist: crate,crate-tests
+          - name: mutation controls, lints, documents
+            id: controls
+            os: ubuntu-latest
+            full: lint,workspaces,scripts,documents,docs,dependencies,controls
+          - name: wheel for CPython 3.11 to 3.14
+            id: wheels-abi3
+            os: ubuntu-latest
+            dist: wheels
+            pythons: ["3.11", "3.12", "3.13", "3.14"]
+          - name: wheel for CPython 3.15
+            id: wheels-abi3t
+            os: ubuntu-latest
+            dist: wheels
+            pythons: ["3.15", "3.15t"]
+          - name: wheel for CPython 3.14t, sdist
+            id: wheels-cp314t
+            os: ubuntu-latest
+            dist: wheels,sdist
+            pythons: ["3.14t"]
+          - name: tests
+            id: tests
+            os: ubuntu-latest
+            full: tests
           - name: campaigns, benchmark smoke
             id: campaigns
             os: ubuntu-latest
@@ -96,18 +109,6 @@ jobs:
             id: release
             os: ubuntu-latest
             full: release
-          - name: tests
-            id: tests
-            os: ubuntu-latest
-            full: tests
-          - name: mutation controls
-            id: controls
-            os: ubuntu-latest
-            full: controls
-          - name: lints, documents, dependencies
-            id: lints
-            os: ubuntu-latest
-            full: lint,scripts,documents,docs,dependencies
     env:
       LLVM_COV_VERSION: "0.9.4"
       LLVM_COV_SHA256: d01fe75620737e7319bedcee93cd3a44d312ed0c0702cff6d4ea3e1a1f98b482

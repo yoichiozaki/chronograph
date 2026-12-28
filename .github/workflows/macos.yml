@@ -51,7 +51,7 @@ jobs:
         run: rustup toolchain install && rustup show active-toolchain
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Full profile, without the parts whose result is the same on every system
-        run: python scripts/verify.py --profile full --parts lint,tests,scripts,documents,release,docs
+        run: python scripts/verify.py --profile full --parts lint,tests,workspaces,scripts,documents,release,docs
       - name: Dist profile (every wheel family + sdist, fresh venvs, installed acceptance, examples, mypy)
         if: ${{ !cancelled() }}
         run: python scripts/verify.py --profile dist --parts wheels,sdist,crate --pythons 3.11,3.14t,3.15,3.15t

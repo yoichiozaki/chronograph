@@ -1093,8 +1093,12 @@ def lint(r: Runner) -> None:
 
 
 def native_tests(r: Runner) -> None:
-    """The Rust tests of all workspaces, and an example."""
+    """The Rust tests of the library, its extension example and the protocol of the WebAssembly module."""
     r.run("cargo test (native crates)", ["cargo", "test", "--locked"], parse=cargo_test_counts)
+
+
+def other_workspaces(r: Runner) -> None:
+    """The Rust tests of the benchmark and of the GPU kernels, and an example."""
     r.run(
         "cargo test (benchmark workspace)",
         ["cargo", "test", *in_workspace(BENCH_MANIFEST), "--locked"],
@@ -2369,6 +2373,7 @@ def profile_bench(r: Runner, with_target: bool) -> None:
 QUICK: dict[str, Callable[[Runner], None]] = {
     "lint": lint,
     "tests": native_tests,
+    "workspaces": other_workspaces,
     "scripts": script_tests,
     "documents": documents,
 }

@@ -174,7 +174,8 @@ ranges show them.
 
 ## Methodology
 
-- **Harness**: `crates/chronograph-bench` (release build: `codegen-units = 1`, `lto = "thin"`), one
+- **Harness**: `crates/chronograph-bench` (release build: `lto = "thin"`; `codegen-units = 1` for all runs on this
+  page, since [decision 113](decisions.md) 4, which takes 1 to 2% longer), one
   method per process, driven by `scripts/bench.py` (1 warm-up + 5 measured process repetitions,
   method order rotated per repetition). Reports: `scripts/bench_report.py`; raw JSON, manifests
   (environment, commands, seeds, limits, toolchain, source fingerprint) and reports stay under the

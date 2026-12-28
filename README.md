@@ -298,6 +298,8 @@ python scripts/verify.py --profile dist    # wheels per interpreter, installed t
 python scripts/verify.py --profile bench   # smoke + standard benchmarks (long)
 ```
 
+`--parts lint,tests` runs only these parts of a profile ([all of them](docs/verification.md#profiles)).
+
 PowerShell: replace `python scripts/verify.py` with `python scripts\verify.py`. See
 [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md).
 

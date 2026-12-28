@@ -67,6 +67,24 @@ class Talks(unittest.TestCase):
         subprocess.run([sys.executable, "-c", "print('said by its child')"], check=True)
         print("the last word", end="", file=sys.stderr)
 """
+TAKES_TIME = """
+import time, unittest
+
+class Takes(unittest.TestCase):
+    def test_time(self):
+        time.sleep(2)
+"""
+DOES_NOT_END = """
+import threading, unittest
+
+class Leaves(unittest.TestCase):
+    def test_a_thread(self):
+        threading.Thread(target=threading.Event().wait).start()
+
+class Other(unittest.TestCase):
+    def test_other(self):
+        pass
+"""
 BREAKS_DOWN = """
 import os, unittest
 
@@ -126,6 +144,28 @@ class Results(unittest.TestCase):
         output = run([SCRIPT], {"test_x.py": TALKS})[1]
         line = "test_talks (test_x.Talks.test_talks) ... ok"
         self.assertTrue(output.startswith(f"{line}\nsaid by the test\nsaid by its child\nthe last word\n"), output)
+
+    def impatient(self, files: dict[str, str]) -> tuple[int, str]:
+        """A copy of the script that waits for less time."""
+        text = SCRIPT.read_text(encoding="utf-8")
+        text = text.replace("PATIENCE = 60.0\n", "PATIENCE = 0.5\n").replace("ENDING = 30.0\n", "ENDING = 1.0\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "impatient.py").write_text(text, encoding="utf-8")
+            return run([Path(tmp) / "impatient.py", "-j", 2], files)
+
+    def test_a_process_that_does_not_end_is_an_error_and_holds_nobody_up(self) -> None:
+        code, output = self.impatient({"test_x.py": DOES_NOT_END})
+        self.assertEqual(code, 1)
+        for test in ("Leaves.test_a_thread", "Other.test_other"):
+            self.assertRegex(output, rf"\(test_x\.{test}\) \.\.\. ok")
+        self.assertEqual(verify.unittest_counts(output), {"ran": 2, "summary": 1, "errors": 1, "failed": 1})
+        self.assertRegex(output, r"test_x\.Leaves\.test_a_thread\nthe process ended with exit code 1 after this test")
+        self.assertIn("Timeout", output)  # and where its threads are
+
+    def test_it_says_what_runs_while_nothing_ends(self) -> None:
+        output = self.impatient({"test_x.py": TAKES_TIME})[1]
+        self.assertRegex(output, r"(?m)^\[test_x\.Takes\.test_time has been running for \d+ s\]$")
+        self.assertIn("\nOK\n", output)
 
     def test_success_is_said_as_unittest_says_it(self) -> None:
         files = {"test_x.py": "import unittest\nclass X(unittest.TestCase):\n    def test_x(self): pass\n"}

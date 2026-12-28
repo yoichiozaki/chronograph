@@ -5,14 +5,17 @@
 It finds the same tests as `python -m unittest discover -v -s tests/python -t tests/python`, gives them the same names
 and prints the same lines and the same summary. A process gets one test after the other, and those of a class go to the
 same process as long as there is other work for the rest. A class with `setUpClass`, or a module with `setUpModule`, is
-not divided. If a process breaks down, the test that it ran is an error, and another process goes on.
+not divided. If a process breaks down, the test that it ran is an error, and another process goes on. A process that does
+not come to its end after its last test is an error, too.
 
-Everything a test prints comes after its line, not between those of the others.
+Everything a test prints comes after its line, not between those of the others. While nothing comes to an end for a
+minute, it says what runs.
 """
 
 from __future__ import annotations
 
 import argparse
+import faulthandler
 import io
 import multiprocessing
 import os
@@ -30,6 +33,10 @@ from typing import Any
 
 RULE = "=" * 70
 LINE = "-" * 70
+# After so many seconds without a result it says what runs.
+PATIENCE = 60.0
+# So long a process may take to end after its last test. Then it says where it is, and is ended.
+ENDING = 30.0
 # What unittest counts in its last line, besides the tests that ran.
 COUNTS = {
     "failures": "failures",
@@ -90,12 +97,14 @@ def work(connection: Connection, output: str) -> None:
     os.dup2(file, 1)
     os.dup2(file, 2)
     os.close(file)
+    faulthandler.enable()
     loader = unittest.TestLoader()
     while names := connection.recv():
         report = run(loader.loadTestsFromNames(names))
         for stream in (sys.stdout, sys.stderr):
             stream.flush()
         connection.send(report)
+    faulthandler.dump_traceback_later(ENDING, exit=True)
 
 
 def flat(suite: Iterable[Any]) -> Iterator[unittest.TestCase]:
@@ -139,6 +148,11 @@ class Plan:
         return (group.pop(0), group) if group else None
 
 
+def title(unit: list[str]) -> str:
+    """What a unit is called: its test, or the class of its tests."""
+    return unit[0] if len(unit) == 1 else f"{unit[0].rpartition('.')[0]} ({len(unit)} tests)"
+
+
 @dataclass
 class Worker:
     process: multiprocessing.process.BaseProcess
@@ -147,6 +161,7 @@ class Worker:
     read: int = 0
     unit: list[str] = field(default_factory=list)
     group: list[list[str]] | None = None
+    begun: float = field(default_factory=time.monotonic)
 
     def printed(self) -> str:
         """What has been printed since the last time."""
@@ -155,10 +170,17 @@ class Worker:
         return data.decode("utf-8", errors="replace").replace("\r\n", "\n")
 
 
+def problem(names: list[str], what: str) -> Report:
+    """The report of an error that is not one of a test."""
+    title = "\n".join(names)
+    return Report(f"{title} ... ERROR\n", f"{RULE}\nERROR: {title}\n{what}", 0, Counter(errors=1))
+
+
 def run_all(plan: Plan, jobs: int) -> Iterator[tuple[list[str], Report, str]]:
     """Runs the plan. Yields every unit with its report and with what its tests have printed."""
     context = multiprocessing.get_context("spawn")
     workers: list[Worker] = []
+    ending: list[Worker] = []
     with tempfile.TemporaryDirectory(prefix="unittest ", ignore_cleanup_errors=True) as directory:
 
         def employ(group: list[list[str]] | None = None) -> None:
@@ -180,34 +202,38 @@ def run_all(plan: Plan, jobs: int) -> Iterator[tuple[list[str], Report, str]]:
             for _ in range(jobs):
                 employ()
             while workers:
-                ready = wait([worker.connection for worker in workers])
+                ready = wait([worker.connection for worker in workers], PATIENCE)
+                for worker in workers if not ready else ():
+                    seconds = time.monotonic() - worker.begun
+                    print(f"[{title(worker.unit)} has been running for {seconds:.0f} s]", flush=True)
                 for worker in [worker for worker in workers if worker.connection in ready]:
-                    unit, broken = worker.unit, False
+                    unit = worker.unit
                     try:
                         report = worker.connection.recv()
                     except (EOFError, OSError):
-                        broken = True
-                        worker.process.join()
-                        names = "\n".join(unit)
-                        problem = f"{names}\nthe process ended with exit code {worker.process.exitcode}"
-                        report = Report(f"{names} ... ERROR\n", f"{RULE}\nERROR: {problem}", len(unit))
-                        report.counts["errors"] = 1
-                    printed = worker.printed()
-                    left = None if broken else plan.next(worker.group)
-                    if left is None:
                         workers.remove(worker)
-                        if not broken:
-                            worker.connection.send(None)
-                            worker.process.join()
-                        worker.connection.close()
-                        if broken:
-                            employ(worker.group)
+                        worker.process.join()
+                        code = worker.process.exitcode
+                        report = problem(unit, f"the process ended with exit code {code}")
+                        report.ran = len(unit)
+                        employ(worker.group)
                     else:
-                        worker.unit, worker.group = left
-                        worker.connection.send(worker.unit)
-                    yield unit, report, printed
+                        if left := plan.next(worker.group):
+                            (worker.unit, worker.group), worker.begun = left, time.monotonic()
+                            worker.connection.send(worker.unit)
+                        else:
+                            workers.remove(worker)
+                            ending.append(worker)
+                            worker.connection.send(None)
+                    yield unit, report, worker.printed()
+            for worker in ending:
+                worker.process.join(2 * ENDING)
+                code = worker.process.exitcode
+                if code != 0:
+                    what = "is not at its end" if code is None else f"ended with exit code {code}"
+                    yield worker.unit, problem(worker.unit, f"the process {what} after this test"), worker.printed()
         finally:
-            for worker in workers:
+            for worker in [*workers, *ending]:
                 worker.process.kill()
                 worker.process.join()
 
@@ -235,9 +261,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     times: list[tuple[float, str]] = []
     for unit, report, printed in run_all(Plan(there), max(1, args.jobs)):
         reports.append(report)
-        times.append(
-            (report.seconds, unit[0] if len(unit) == 1 else f"{unit[0].rpartition('.')[0]} ({len(unit)} tests)")
-        )
+        times.append((report.seconds, title(unit)))
         if printed and not printed.endswith("\n"):
             printed += "\n"
         print(report.lines + printed, end="", flush=True)

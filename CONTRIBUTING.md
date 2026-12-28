@@ -31,12 +31,13 @@ that script after changing `Cargo.lock`.
 3. Run the tests of what you have changed, one file at a time, for example
    `cargo test -p chronograph-core --test merge` (with `CARGO_BUILD_JOBS=2` if the machine has other
    things to do), and for Python `python scripts/dev_python.py -m unittest ...` as below.
-4. Open a draft pull request. CI runs the rest: `python scripts/verify.py --profile quick` (fmt, clippy
-   `-D warnings`, tests, Python lint), `--profile full`, and `--profile dist` for every interpreter. Run
+4. Open a draft pull request. CI runs the rest in about a quarter of an hour: `python scripts/verify.py --profile quick`
+   (fmt, clippy `-D warnings`, tests, Python lint), `--profile full`, and `--profile dist` for every interpreter. Run
    these at home only if the machine has nothing else to do: they keep all processors and many gigabytes
-   of memory busy for ten minutes (`quick`) to an hour (`full`). `--pythons 3.13` narrows `dist` to one
+   of memory busy for minutes (`quick`) to an hour (`full`). `--parts lint,scripts,documents` chooses
+   [parts of a profile](docs/verification.md#profiles), and `--pythons 3.13` narrows `dist` to one
    interpreter. What CI has built can be fetched, too: `gh run download RUN --name site` gets the site from a
-   run of Pages, `--name evidence-dist-windows-latest-py3.13` the wheel and the logs from a run of CI.
+   run of Pages, `--name evidence-wheels-abi3-windows-latest` the wheel and the logs from a run of CI.
 5. Python API changes: update `python/chronograph/_native.pyi` (the dist profile runs
    `mypy.stubtest` and `mypy --strict` over the tests and examples). The API reference on the
    documentation site is made from the stubs and the doc comments of the bindings
@@ -50,6 +51,12 @@ minute and less than 2 GB of memory after a change of the core, and runs Python 
 ```bash
 uv venv build/devvenv && uv pip install --python build/devvenv -r requirements-test.txt
 build/devvenv/bin/python scripts/dev_python.py -m unittest discover -s tests/python -t tests/python -p test_rdf.py
+```
+
+All tests in several processes, with the output of unittest (`-p test_rdf.py` for one file):
+
+```bash
+build/devvenv/bin/python scripts/dev_python.py scripts/parallel_unittest.py -s tests/python
 ```
 
 What users get is the wheel, a release build, which takes much more (`--reinstall --no-cache`: uv would otherwise

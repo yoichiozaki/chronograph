@@ -24,7 +24,7 @@ it runs verbosely so that every skip reason is in the log. The GPU tests name th
 or state that none was found (they return without running, which CI forbids with
 `CHRONOGRAPH_REQUIRE_GPU=1`).
 
-Every step has a time limit: half an hour, an hour for the two longest ones (the release-mode tests and the
+Every step has a time limit: half an hour, an hour for the longest ones (such as the release-mode tests and the
 Python suite on the instrumented extension), eight hours for a benchmark. A command is over when it has
 ended and no process that it left behind can write its output or its errors any more. At its limit it is ended
 with every process that it started, those that it left behind included. The step is an ERROR, its log has
@@ -47,6 +47,16 @@ minutes.
 | `python3 scripts/verify.py --profile bench` | `python scripts\verify.py --profile bench` |
 
 ## Profiles
+
+A profile consists of parts, and `--parts` chooses some of them, for example
+`python scripts/verify.py --profile full --parts lint,tests`. Without it, all of them run one after the other. CI runs
+them side by side ([below](#continuous-integration)).
+
+| Profile | Parts |
+|---|---|
+| quick | `lint`, `tests`, `workspaces` (those of the benchmark and the GPU kernels, and an example), `scripts`, `documents` |
+| full | those of quick, `release`, `docs`, `campaigns`, `controls`, `ffi`, `smoke`, `coverage`, `dependencies` |
+| dist | `wheels`, `sdist`, `crate`, `crate-tests` |
 
 Scratch directories (fresh virtual environments, built artifacts, the disposable copy used by the
 mutation controls) are created under the system temporary directory with names containing spaces
@@ -71,7 +81,9 @@ Apache-2.0 in every Cargo manifest and in `pyproject.toml`, license files presen
 (`scripts/third_party_notices.py --check`); the acceptance oracle.
 
 **full** — quick plus: release-mode tests (deep-history and long-chain stress in subprocesses at
-full size); rustdoc with `-D warnings` and doc tests; the full property campaign (1,000 directed
+full size), with the Cargo profile `release-tests`: optimized, without debug assertions and overflow checks, but
+without link-time optimization, which would treat the library again for each of the sixty test programs; rustdoc
+with `-D warnings` and doc tests; the full property campaign (1,000 directed
 and 1,000 undirected histories) and 400 random histories for each of the two models of merges of
 annotated triples; mutation controls (`scripts/mutation_controls.py`); an FFI pass
 (fresh wheel, installed acceptance and the whole Python test suite); the smoke benchmark with
@@ -93,12 +105,11 @@ other exception and any malformed expression fail the step until the license is 
 and advisories are mandatory steps: a missing tool is reported as UNAVAILABLE and fails the
 profile. The `x86_64-pc-windows-gnu` Rust toolchain ships no profiler
 runtime, so on a Windows host without the MSVC tools coverage is UNAVAILABLE and the profile cannot
-pass locally; the CI jobs `full profile` and `mutation controls` run the whole profile on Linux
-(the first with `--no-controls`). The wheel has no Python
+pass locally; CI runs all of its parts on Linux. The wheel has no Python
 runtime dependencies, so there is no Python advisory scan; development and test tools are pinned in
 `requirements-dev.txt` and `requirements-test.txt`.
 
-**dist** — for every requested CPython version (default: 3.11–3.15, 3.14t and 3.15t) the profile
+**dist** — for the requested CPython versions (default: 3.11–3.15, 3.14t and 3.15t) the profile
 builds, in isolated environments (`uv build`, maturin 1.16.0), the wheel family an installer would
 pick for that interpreter — `cp311-abi3` (built with CPython 3.11), `cp314-cp314t` or
 `cp315-abi3.abi3t` (built with free-threaded 3.15) — and the source distribution, and checks tags,
@@ -125,7 +136,7 @@ whole Python test suite (`python -I -m unittest discover tests/python`, with
 [what it needs on this version](#test-requirements-by-interpreter)), and
 `mypy.stubtest` comparing `_native.pyi` with the compiled module. Finally `mypy --strict` over the
 installed package, the examples and the Python tests, and an install from the sdist (compiles the
-extension) followed by acceptance. For Rust, `cargo package` packs `chronograph-core` as for crates.io.
+extension, without link-time optimization: the point is that no file is missing) followed by acceptance. For Rust, `cargo package` packs `chronograph-core` as for crates.io.
 The archive must hold every file that git tracks in the crate's directory, as it is there, and nothing else: the
 readme, both license files, and the vendored test suites, each with its license. The crate's whole test suite then runs from
 the unpacked archive, outside the checkout, with the four conformance tests (the openCypher TCK and the
@@ -139,9 +150,9 @@ example of the README build against the archive. The wheels and the source distr
 **Outside the profiles: the real WebAssembly module.** No profile builds the `wasm32` module or
 runs the JavaScript wrapper; the profiles check the WebAssembly protocol natively only. The smoke
 test of the real module through the wrapper (`tests/wasm/smoke.mjs`, which also runs the
-Playground's and the [Ontology Studio](ontology-studio.md)'s application logic) runs in the CI
-job `wasm` (see [below](#continuous-integration)) or by hand, with the `wasm32-unknown-unknown`
-Rust target and Node.js installed. The same job runs the playback logic of the
+Playground's and the [Ontology Studio](ontology-studio.md)'s application logic) runs in the
+workflow Pages (see [below](#continuous-integration)) or by hand, with the `wasm32-unknown-unknown`
+Rust target and Node.js installed. The same workflow runs the playback logic of the
 [Resilience Lab](resilience-lab.md) page (`tests/site/resilience_lab.mjs`) on a small report, the
 network of [Constellation](constellation.md) on the engine (`tests/site/constellation.mjs`) and the
 tests of the benchmarks of the demos (`tests/site/demo_benchmarks.mjs`). The
@@ -149,7 +160,7 @@ headless browser checks of the documentation pages (`tests/site/docs_browser.mjs
 (`tests/site/playground_browser.mjs`) and of the four demos on a built site
 (`tests/site/demo_browser.mjs`, `tests/site/ontology_studio_browser.mjs`,
 `tests/site/resilience_lab_browser.mjs` and `tests/site/constellation_browser.mjs`, with the harness
-they share in `tests/site/browser.mjs`) need a Chrome, Edge or Chromium. The Pages workflow runs them on the site
+they share in `tests/site/browser.mjs`) need a Chrome, Edge or Chromium. The workflow runs them on the site
 of every pull request and on the one it is about to deploy, with the runner's Chrome (`CHRONOGRAPH_REQUIRE_BROWSER=1`, so a missing
 browser fails instead of skipping), after the playback logic on the report it has just computed. Both take
 reports of small networks as well, which `tests/site/lab_reports.py` makes with other parameters.
@@ -189,6 +200,11 @@ skip that this table does not give for the interpreter.
 So one version runs every comparison, and the others show that the package needs none of the packages
 in the second row. The coverage step of the full profile runs the suite on the interpreter that runs the
 script, and lets it skip what needs them on every version.
+
+The suite runs in as many processes as there are processors (`scripts/parallel_unittest.py`, which finds the tests of
+`python -m unittest discover` and reports them as it does). The longest comparisons with other implementations try
+random cases, always the same ones. So each wheel gets all of them on the first interpreter that installs it, and
+one in four on the others and in the coverage step (`tests/python/_cases.py`, `CHRONOGRAPH_ONE_CASE_IN`).
 
 ## Test inventory
 
@@ -251,7 +267,7 @@ script, and lets it skip what needs them on every version.
 | External algorithm | `crates/chronograph-ext-example/tests` | public extension API on branches and deletions against fresh builds and an independent count; retained empty, reweight-only, one-edge and node-removal siblings of a 20,000-node base share or copy only the degree histogram, and one edge copies all of a histogram of 512 degrees, as the guide says; failing user algorithm |
 | Algorithm library | `tests/python/test_alg_*.py`, `crates/chronograph-core/tests/library_*.rs`, `crates/chronograph-core/src/algorithms/hashing.rs` (BLAKE2b vectors) | more than 300 static algorithms against NetworkX's pure-Python implementations (exact equality where NetworkX is deterministic: WL hashes, planar embeddings, Kuratowski subgraphs, Kernighan–Lin, label propagation, triadic census, PageRank, generators), brute force (orderings, colorings, subsets, permutations, Hamiltonian paths, treewidth, feedback arc sets, Tutte evaluations), exact rational arithmetic (resistance distances, assortativity, Kemeny's constant, spanning tree counts, assignments, Laplacian eigenvalues by Sylvester's law of inertia), the enumerated distribution of the random graphs with attachment by degree and of the regular ones, an independent Jacobi eigen-solver and Taylor-series exponentials (spectra, communicability), the push algorithm's error bound and closed forms |
 | Python | `tests/python/test_*.py`, `acceptance/test_public.py` | the installed package: API and validation, exception classes and pickling, policies and directions with a pure-Python Dijkstra and union-find oracle over random histories, merges with a pure-Python three-way oracle, the 0.3 indexes and algorithms against pure-Python definitions and NetworkX, content digests recomputed with `hashlib`, persistence and corruption, NetworkX interop with NetworkX as an independent oracle, random Arrow tables (every type, slices, chunks, small batches, bad rows) vs a graph that is filled row by row and random snapshots vs what PyArrow reads from their tables (`test_arrow.py`), data frames of Polars and pandas, random columns of Python and NumPy objects vs a model that reads cell by cell, and with an object of another type at a random place, threads (also free-threaded), every documentation example; every signature of the API reference called with arguments made from its annotations, then with values of other types, numbers beyond both ends of their type, numbers and texts of subclasses that override every method, objects with only one of the methods that make a number, compared with the annotation, objects whose methods raise, and mappings and sequences that make all their values in one object, and every annotation resolved at run time; an object of every class copied, and pickled with every protocol; the independent acceptance contract |
-| Scripts | `tests/scripts/test_*.py`, `tests/python/test_bench_*.py`, `crates/chronograph-bench/src` (`cargo test`) | the verification gates: zero executed or entirely skipped tests, unrecognized summaries, unexplained skips, wrong contract totals and missing or short campaign counters are INCOMPLETE while recognized platform skips pass; a command that hangs, one that ends and leaves behind a process with its output or with nothing but its errors, and a process that cannot be ended all give their result at the time limit, with the output until then, and the next step runs; a run that is ended in the middle of a step ends the processes of the step; a check that hangs ends as an error with nothing of its commands left, although its thread goes on and tries to start more, and no command of the scripts starts without a limit; runs that start in the same second, of a profile or of a benchmark, have directories, summaries, logs and artifacts of their own; a mutant that prints a failure and then loops is not caught; the benchmark report refuses runs whose records lack an oracle comparison, cover fewer vertices than their verification mode promises (all for smoke and standard, a labelled sample for target) or were not verified at all, documents that do not match their slot (seed, policy, method, repetition), changed generators, missing, truncated or reordered records and different plans of the same shape, and before/after comparisons across seeds, flags, machines or plans; the harness refuses, with the usage and before it generates anything, unknown `--verify` modes and methods, counts of 0, cohorts of another kind of plan and flags that a command does not read, calls a campaign of the indexes verified only if every result was compared, plans exactly the requested number of edits, and records the same plan fingerprints for every method; the default generator `gen-v2` reaches the requested number of logical edges on every workload in both directions and fills every requested edit or reports the scenario as infeasible while `gen-v1` stays reproduced exactly, and the reports print every workload's actual edge count and every cohort whose scenarios have fewer edits than declared; retained bytes per sibling do not change with the size of the harness's records (identical handles, records of 10 bytes and 100 KB); the process live peak covers an earlier, larger cohort and the setup, and reports refuse a process peak below a phase peak; methods A, B and C materialize the same changed distances (improved, newly unreachable and newly reachable vertices) and component labels (merged and split components), a wrong list is an oracle mismatch, and reports label raw data without matched materialization and refuse unverified or mixed materialization; the Python end-to-end report refuses failed, missing, stale or unverified processes, other plans, limits and policies, and pairs methods by repetition and scenario; the Python end-to-end benchmark destroys every scenario's result in its drop phase (with fake library objects, at most one scenario's index, snapshot or distance dictionary is alive besides the base version's, for any number of scenarios) and verifies the distances copied by the first scenarios on every vertex, and its report labels raw data that retained every result and refuses copies beyond the verified scenarios or processes of both kinds; the index benchmark summary lists the problems instead of speedups after a failed, missing, foreign or unverified process (warm-ups included) or a document that did not measure its slot; the benchmark, index and Python drivers refuse settings without a measured repetition (zero or negative repetitions, negative warm-ups, empty selections, no time for a process) before building anything, and so do the benchmarks of the linear programs, the conversions and the cancellation (unknown, repeated or no parts, counts below one, timeouts that the library refuses, graphs without room for their edges), with an earlier report as it was, which only a run with a result replaces, and the reports refuse runs without a measured process or with empty cohorts; every report that is made from saved files refuses them after any change since the run, or when their digests are gone, and in all runs, also older ones without digests, numbers that no process can have measured or that contradict others (times and their sum, sizes and shares, counts, modes, versions, the graph, the work of another repetition); the benchmark of the conversions ends if the tables of two ways differ in a name, a type, the order of the columns or rows, or a value; the memory pilot estimates the requested sibling count (not its own 3), applies one common retain limit to all methods and workloads, honours smaller explicit counts and refuses a base or a single sibling over the cap; the library benchmark's tolerance check rejects NaN, infinite and non-numeric scores on either side and in any key order, and its structural checks reject orders with repeated or missing nodes, forests with repeated, foreign or reweighted edges, cycles or unspanned components, matchings with a node matched twice or a non-edge, and groups listed twice or with a repeated member, while valid alternatives of equal optimal weight pass; it reports a run only when each of its two processes ran with its number of threads, with the profile and the seed that the report names, both with the same build of the library in the same environment, and when both measured the same cases on the same graphs, all of the selected ones and at least one, with every repetition and equal results, and the adjacency view of the same graph in positive times, and refuses a `--only` part that names no case; the checks of the built packages refuse another name, version, license, tag or link than the project declares, a file name with more tags after its tags, each file of the inventory when it is missing, repeated or not that of the repository, any other file, an extension module for other tags or a second one, a `RECORD` that differs from the files in a name, a digest or a size, lists one of them twice or has a row that is not of three fields, records that are not UTF-8, bytes before or after the archive, compression methods that not every installer knows, and a description with a relative link, and the generator of the notices a vendored suite that they do not list; the scripts that refresh the W3C suites replace them as a whole, from a clone whose files are those of its commit, or leave them as they are after a wrong or incomplete source and an interruption at any point; the full profile audits the lockfiles of the root, benchmark and GPU workspaces and inventories their licenses with workspace attribution, and a failing workspace or a Cargo.lock outside them fails it; the license gate passes only reviewed SPDX licenses and exceptions (one approved alternative suffices, every part of a conjunction must be approved) and refuses unknown, `LicenseRef`, copyleft-only and malformed expressions; the CI wheel matrix has a leg for every wheel family on every OS/architecture and keeps every tested version on Linux x86_64 and Windows |
+| Scripts | `tests/scripts/test_*.py`, `tests/python/test_bench_*.py`, `crates/chronograph-bench/src` (`cargo test`) | the verification gates: zero executed or entirely skipped tests, unrecognized summaries, unexplained skips, wrong contract totals and missing or short campaign counters are INCOMPLETE while recognized platform skips pass; a command that hangs, one that ends and leaves behind a process with its output or with nothing but its errors, and a process that cannot be ended all give their result at the time limit, with the output until then, and the next step runs; a run that is ended in the middle of a step ends the processes of the step; a check that hangs ends as an error with nothing of its commands left, although its thread goes on and tries to start more, and no command of the scripts starts without a limit; runs that start in the same second, of a profile or of a benchmark, have directories, summaries, logs and artifacts of their own; a mutant that prints a failure and then loops is not caught; the benchmark report refuses runs whose records lack an oracle comparison, cover fewer vertices than their verification mode promises (all for smoke and standard, a labelled sample for target) or were not verified at all, documents that do not match their slot (seed, policy, method, repetition), changed generators, missing, truncated or reordered records and different plans of the same shape, and before/after comparisons across seeds, flags, machines or plans; the harness refuses, with the usage and before it generates anything, unknown `--verify` modes and methods, counts of 0, cohorts of another kind of plan and flags that a command does not read, calls a campaign of the indexes verified only if every result was compared, plans exactly the requested number of edits, and records the same plan fingerprints for every method; the default generator `gen-v2` reaches the requested number of logical edges on every workload in both directions and fills every requested edit or reports the scenario as infeasible while `gen-v1` stays reproduced exactly, and the reports print every workload's actual edge count and every cohort whose scenarios have fewer edits than declared; retained bytes per sibling do not change with the size of the harness's records (identical handles, records of 10 bytes and 100 KB); the process live peak covers an earlier, larger cohort and the setup, and reports refuse a process peak below a phase peak; methods A, B and C materialize the same changed distances (improved, newly unreachable and newly reachable vertices) and component labels (merged and split components), a wrong list is an oracle mismatch, and reports label raw data without matched materialization and refuse unverified or mixed materialization; the Python end-to-end report refuses failed, missing, stale or unverified processes, other plans, limits and policies, and pairs methods by repetition and scenario; the Python end-to-end benchmark destroys every scenario's result in its drop phase (with fake library objects, at most one scenario's index, snapshot or distance dictionary is alive besides the base version's, for any number of scenarios) and verifies the distances copied by the first scenarios on every vertex, and its report labels raw data that retained every result and refuses copies beyond the verified scenarios or processes of both kinds; the index benchmark summary lists the problems instead of speedups after a failed, missing, foreign or unverified process (warm-ups included) or a document that did not measure its slot; the benchmark, index and Python drivers refuse settings without a measured repetition (zero or negative repetitions, negative warm-ups, empty selections, no time for a process) before building anything, and so do the benchmarks of the linear programs, the conversions and the cancellation (unknown, repeated or no parts, counts below one, timeouts that the library refuses, graphs without room for their edges), with an earlier report as it was, which only a run with a result replaces, and the reports refuse runs without a measured process or with empty cohorts; every report that is made from saved files refuses them after any change since the run, or when their digests are gone, and in all runs, also older ones without digests, numbers that no process can have measured or that contradict others (times and their sum, sizes and shares, counts, modes, versions, the graph, the work of another repetition); the benchmark of the conversions ends if the tables of two ways differ in a name, a type, the order of the columns or rows, or a value; the memory pilot estimates the requested sibling count (not its own 3), applies one common retain limit to all methods and workloads, honours smaller explicit counts and refuses a base or a single sibling over the cap; the library benchmark's tolerance check rejects NaN, infinite and non-numeric scores on either side and in any key order, and its structural checks reject orders with repeated or missing nodes, forests with repeated, foreign or reweighted edges, cycles or unspanned components, matchings with a node matched twice or a non-edge, and groups listed twice or with a repeated member, while valid alternatives of equal optimal weight pass; it reports a run only when each of its two processes ran with its number of threads, with the profile and the seed that the report names, both with the same build of the library in the same environment, and when both measured the same cases on the same graphs, all of the selected ones and at least one, with every repetition and equal results, and the adjacency view of the same graph in positive times, and refuses a `--only` part that names no case; the checks of the built packages refuse another name, version, license, tag or link than the project declares, a file name with more tags after its tags, each file of the inventory when it is missing, repeated or not that of the repository, any other file, an extension module for other tags or a second one, a `RECORD` that differs from the files in a name, a digest or a size, lists one of them twice or has a row that is not of three fields, records that are not UTF-8, bytes before or after the archive, compression methods that not every installer knows, and a description with a relative link, and the generator of the notices a vendored suite that they do not list; the scripts that refresh the W3C suites replace them as a whole, from a clone whose files are those of its commit, or leave them as they are after a wrong or incomplete source and an interruption at any point; the full profile audits the lockfiles of the root, benchmark and GPU workspaces and inventories their licenses with workspace attribution, and a failing workspace or a Cargo.lock outside them fails it; the license gate passes only reviewed SPDX licenses and exceptions (one approved alternative suffices, every part of a conjunction must be approved) and refuses unknown, `LicenseRef`, copyleft-only and malformed expressions; the jobs of CI run every part of the full and the dist profile on Linux and those that can have another result there on Windows and macOS, none twice on a system, with every wheel family on every OS/architecture and every tested version on Linux x86_64 and Windows, and they are no more than GitHub runs at a time; the runner of unit tests in several processes finds the tests that unittest finds and gives their outcomes, counts and skip reasons, keeps a class that prepares something in one process, and goes on after a process that breaks down, whose test is an error; the bodies of the functions of a Rust source are found whatever its texts, characters and comments contain, each mutant gets its own body, a mutation that is not within one has a build of its own, and so has a mutant that does not compile with the others |
 
 No test compares the library only with itself: oracles are Bellman-Ford, Edmonds–Karp, plain-map
 models, reference traversals, definitions evaluated by brute force (deleting elements and
@@ -287,7 +303,7 @@ projected weight and inserts a projected edge at once, for both graph kinds.
 ```bash
 cargo test -p chronograph-core --test properties                                   # quick: 64 + 64, fixed seeds
 CHRONOGRAPH_PROPTEST_CASES=1000 CHRONOGRAPH_PROPTEST_SEED=20261221 \
-  cargo test --release -p chronograph-core --test properties -- --nocapture         # full campaign
+  cargo test --profile release-tests -p chronograph-core --test properties -- --nocapture   # full campaign
 ```
 
 The 0.3 run of the full campaign (`scripts/verify.py --profile full`, seed 20261220, release
@@ -303,11 +319,24 @@ promoted as `regression_reduction_*` tests.
 ## Mutation controls
 
 `python scripts/mutation_controls.py` copies the sources to a temporary directory (the checkout is
-never modified), checks that every test binary that the mutants need passes there, then applies each
-mutant and requires its named test to fail. `--shard 2/4` runs the second of four parts, and
-`--match symbols.rs` only the mutants whose name, file or test contains the text. A mutant can loop forever,
-so each of them has five minutes (half a minute is usual, most of it to compile) and a run without a mutant
-ten. A mutant that is ended at its limit is not caught, whatever its test had printed by then.
+never modified), and requires each named test to pass there without a mutant and to fail in its mutant.
+`--match symbols.rs` runs only the mutants whose name, file or test contains the text.
+
+All mutants share one build. To compile the library takes half a minute and to run one test half a second, so a build
+for each of them took three hours. A function that a mutation changes gets a second body, with the defect, and the
+environment variable `CHRONOGRAPH_MUTANT` says which mutant a process is:
+
+```rust
+pub fn at(&self, target: &Snapshot) -> Result<Self> { if crate::is_mutant(4) {
+    // the changed body
+} else {
+    // the original one
+} }
+```
+
+A mutation that is not within the body of one function has a build of its own (one of them does), and so has a
+mutant that does not compile with the others. A mutant can loop forever, so each has two minutes; one that is ended
+then is not caught, whatever its test had printed.
 
 | Mutant | Caught by |
 |---|---|
@@ -608,11 +637,10 @@ ten. A mutant that is ended at its limit is not caught, whatever its test had pr
 It also runs the quick property campaign against one mutant and checks that the campaign fails and
 writes minimized reports, and that the promoted reductions fail on that mutant.
 
-All of this takes more than an hour, in the full profile only; CI runs it as four jobs of their own.
+This is a part of the full profile, and takes about four minutes in CI.
 That each mutant still applies to the sources, that its test exists and that this table lists it is
-checked in the quick profile (`tests/scripts/test_mutation_controls.py`), and so is that the four
-jobs together run every mutant (`tests/scripts/test_ci_matrix.py`) and that the changelog and this page
-state their number (`tests/scripts/test_documents.py`).
+checked in the quick profile (`tests/scripts/test_mutation_controls.py`), and so is that nearly all of them
+share the build and that the changelog and this page state their number (`tests/scripts/test_documents.py`).
 
 ## Python-specific checks
 
@@ -632,21 +660,28 @@ state their number (`tests/scripts/test_documents.py`).
 commit SHA) run for pushes to `main`, for every pull request and on manual dispatch; a push to
 another branch runs nothing until a pull request is opened for it.
 
-The jobs of `ci.yml`: the quick profile, rustdoc and doc tests and release-mode tests on Ubuntu and
-Windows (MSVC); the full profile on Ubuntu (property campaign, FFI pass, smoke benchmark, line
-coverage, advisories; `cargo-llvm-cov` 0.9.4 and `cargo-audit` 0.23.0 are installed from their
-release archives after a SHA-256 check); the mutation controls in four parts; an MSRV job (Rust
-1.88.0, `chronograph-core`); `wasm`, which builds the real `wasm32` module and runs
-`node tests/wasm/smoke.mjs` through the JavaScript wrapper on the runner's Node.js; `gpu`, which
-runs the GPU kernels' tests on Mesa's software Vulkan driver (lavapipe) with
-`CHRONOGRAPH_REQUIRE_GPU=1` and a small GPU benchmark; and the dist profile for CPython 3.11, 3.12,
-3.13, 3.14, 3.15, 3.14t and 3.15t on Ubuntu and Windows and for 3.11, 3.14t and 3.15 on Ubuntu
-arm64. `macos.yml` has one job, which runs the same native checks and then the dist profile for
-CPython 3.11, 3.14t, 3.15 and 3.15t on macOS arm64. So every OS/architecture builds and installs
-each wheel family (`cp311-abi3`, `cp314-cp314t`, `cp315-abi3.abi3t`) under a matching interpreter;
-`tests/scripts/test_ci_matrix.py` checks that. Evidence directories are uploaded as workflow
-artifacts. Every job has a time limit that leaves room for steps that hang until their own (the same test
-compares the two), so that it still runs its other steps and uploads its evidence.
+The jobs of `ci.yml` run the parts of the profiles side by side; its matrix says which job runs what. On Ubuntu they
+run every part of the full and of the dist profile (`cargo-llvm-cov` 0.9.4 and `cargo-audit` 0.23.0 are installed from
+their release archives after a SHA-256 check), except for `ffi`, which the wheel for CPython 3.13 repeats with more
+packages to compare with. On Windows (MSVC) they run what can have another result there: lints, tests, optimized tests,
+documents, rustdoc and doc tests, wheels, the source distribution and the crate. No part runs twice on a system.
+The wheels are tested on CPython 3.11, 3.12, 3.13, 3.14, 3.15, 3.14t and 3.15t on Ubuntu and Windows, and on 3.11, 3.14t
+and 3.15 on Ubuntu arm64. A job builds a wheel once and tests it on every version that would install it. `macos.yml` has
+one job, which does what the ones for Windows do, for CPython 3.11, 3.14t, 3.15 and 3.15t on macOS arm64. So
+every OS/architecture builds and installs each wheel family (`cp311-abi3`, `cp314-cp314t`, `cp315-abi3.abi3t`) under a
+matching interpreter.
+
+Two more jobs of `ci.yml` are not parts of a profile: an MSRV job (Rust 1.88.0, `chronograph-core`), and `gpu`, which
+runs the GPU kernels' tests on Mesa's software Vulkan driver (lavapipe) with `CHRONOGRAPH_REQUIRE_GPU=1` and a small GPU
+benchmark. `pages.yml` builds the real `wasm32` module, runs it under Node.js, makes the site with the data of the demos
+and checks its pages in a browser; for `main` it deploys them.
+
+GitHub runs twenty jobs at a time for the account, and the three workflows have twenty together, so no job of a push
+waits for another one. `tests/scripts/test_ci_matrix.py` checks all of that: the parts, the versions, the families and
+the number of jobs. Evidence directories are uploaded as workflow artifacts (`evidence-<job>-<runner>`). Every job
+has a time limit that leaves room for steps that hang until their own (the same test compares the two), so that it still
+runs its other steps and uploads its evidence. How long all of it takes, and what it took before, is in
+[decision 113](decisions.md).
 
 GitHub's macOS arm64 runners are scarce. A job that none takes within about twenty minutes ends
 without having started ("The job was not acquired by Runner of type hosted even after multiple

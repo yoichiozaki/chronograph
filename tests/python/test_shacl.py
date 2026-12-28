@@ -1180,9 +1180,9 @@ class PyshaclOracleTests(unittest.TestCase):
             found.update(r.source_constraint or r.constraint_component for r in v.results)
         # Every query finds something, most of them often: 7 constraints with a name and one without,
         # 3 components, and 2 shapes that refer to one with a query.
-        every = ONE_IN == 1
-        self.assertEqual(len(found), 13 if every else len(found), found)
-        self.assertGreater(sum(found.values()), 900 if every else 150)
+        if ONE_IN == 1:
+            self.assertEqual(len(found), 13, found)
+        self.assertGreater(sum(found.values()), 900 if ONE_IN == 1 else 150)
 
 
 if __name__ == "__main__":
