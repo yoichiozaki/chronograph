@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import dataclasses
 import datetime
 import functools
 import gc
@@ -93,6 +94,7 @@ JOBS = {
     "reasoning": "Entailments (OWL 2 RL) after a change that takes something away",
     "validation": "Validation with SHACL after a change",
     "branches": "Branches of a knowledge graph: ten updates each, a query, and the merge",
+    "stop": "A computation that takes too long",
     "static": "One graph that does not change",
 }
 
@@ -1677,6 +1679,217 @@ def _(size: Size) -> Result:
     return out, clock.milliseconds()
 
 
+# --- a computation that takes too long ------------------------------------------------------------------
+
+#: Another process, which does what the terminal does when somebody presses Ctrl+C, and says when.
+CTRL_C = """import os, signal, sys, time
+print(flush=True)
+input()
+time.sleep(float(sys.argv[2]))
+print(time.monotonic(), flush=True)
+os.kill(int(sys.argv[1]), signal.SIGINT)
+"""
+AFTER_CTRL_C, AFTER_THE_LIMIT = "it ends after Ctrl+C, ms", "it ends after its time limit, ms"
+
+
+def lasting(size: Size) -> Size:
+    """A size with which the computations below last for seconds, or for tenths of them in the small size."""
+    return dataclasses.replace(
+        size, nodes=max(size.nodes, 3_000), arcs=max(size.arcs, 18_000), people=max(2 * size.people, 600)
+    )
+
+
+def patience(size: Size) -> float:
+    """After how many seconds it is too long."""
+    return 0.5 if size.nodes >= 20_000 else 0.02
+
+
+def interrupted(size: Size, compute: Callable[[], object]) -> float | None:
+    """The milliseconds from Ctrl+C until the program goes on, or None if ``compute`` was over before."""
+    if sys.platform == "win32":  # where a process cannot press it for another one
+        return None
+    command = [sys.executable, "-I", "-c", CTRL_C, str(os.getpid()), str(patience(size))]
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as other:
+        assert other.stdin and other.stdout
+        other.stdout.readline()
+        over = False
+        try:
+            other.stdin.write("\n")
+            other.stdin.flush()
+            compute()
+            over = True
+            time.sleep(60)
+        except KeyboardInterrupt:
+            end = time.monotonic()
+        except RuntimeError as error:  # what NetworKit makes of it
+            end = time.monotonic()
+            print(f"{type(error).__name__}: {error}", flush=True)
+        sent = float(other.stdout.readline())
+    return None if over else (end - sent) * 1e3
+
+
+def stopped(
+    size: Size, compute: Callable[[], object], limited: Callable[[float], object] | None, after: Callable[[], object]
+) -> Result:
+    """The answer is that of ``after``: the graph can be used as before."""
+    measures: Measures = {AFTER_CTRL_C: interrupted(size, compute), AFTER_THE_LIMIT: None}
+    if limited:
+        start = time.perf_counter()
+        try:
+            limited(patience(size))
+        except Exception as error:  # each tool has its own
+            print(f"{type(error).__name__}: {error}", flush=True)
+            measures[AFTER_THE_LIMIT] = max(0.0, time.perf_counter() - start - patience(size)) * 1e3
+        else:
+            assert size.nodes < 20_000, "it was over before the limit"
+    return after(), measures
+
+
+@way("stop", "**Chronograph**: the betweenness of all nodes", CHRONOGRAPH)
+def _(size: Size) -> Result:
+    import chronograph as cg
+    from chronograph import algorithms
+
+    size = lasting(size)
+    graph = chronograph_network(size)
+
+    def limited(seconds: float) -> object:
+        with cg.cancellation(timeout=seconds):
+            return algorithms.betweenness_centrality(graph)
+
+    return stopped(
+        size,
+        lambda: algorithms.betweenness_centrality(graph),
+        limited,
+        lambda: {"distance": cg.sssp(graph, "n0").distance_to(name(size.nodes // 2))},
+    )
+
+
+@way("stop", "igraph: the same", "igraph")
+def _(size: Size) -> Result:
+    size = lasting(size)
+    g = igraph_network(size)
+    return stopped(
+        size,
+        lambda: g.betweenness(),
+        None,
+        lambda: {"distance": round(g.distances(0, size.nodes // 2, weights="weight")[0][0])},
+    )
+
+
+@way("stop", "NetworKit: the same", "networkit")
+def _(size: Size) -> Result:
+    import networkit as nk
+
+    size = lasting(size)
+    g = networkit_network(size)
+    plain = nk.graph.Graph(g, weighted=False, directed=True)
+
+    def distance() -> object:
+        search = nk.distance.Dijkstra(g, 0, storePaths=False)
+        search.run()
+        return {"distance": round(search.distance(size.nodes // 2))}
+
+    return stopped(size, lambda: nk.centrality.Betweenness(plain).run(), None, distance)
+
+
+@way("stop", "NetworkX: the same", "networkx")
+def _(size: Size) -> Result:
+    import networkx as nx
+
+    size = lasting(size)
+    g = networkx_network(size)
+    return stopped(
+        size,
+        lambda: nx.betweenness_centrality(g),
+        None,
+        lambda: {"distance": nx.single_source_dijkstra_path_length(g, 0)[size.nodes // 2]},
+    )
+
+
+@way("stop", "rustworkx: the same", "rustworkx")
+def _(size: Size) -> Result:
+    import rustworkx as rx
+
+    size = lasting(size)
+    g = rustworkx_network(size)
+    return stopped(
+        size,
+        lambda: rx.digraph_betweenness_centrality(g),
+        None,
+        lambda: {"distance": round(rx.dijkstra_shortest_path_lengths(g, 0, float)[size.nodes // 2])},
+    )
+
+
+@way("stop", "SciPy: Dijkstra from a thousand nodes", "scipy", "numpy")
+def _(size: Size) -> Result:
+    from scipy.sparse.csgraph import dijkstra
+
+    size = lasting(size)
+    matrix = Matrix(size).base
+    return stopped(
+        size,
+        lambda: dijkstra(matrix, indices=range(1_000)),
+        None,
+        lambda: {"distance": round(dijkstra(matrix, indices=0)[size.nodes // 2])},
+    )
+
+
+#: Every pair of two acquaintances: some millions.
+PAIRS = f"PREFIX : <{EX}> SELECT (COUNT(*) AS ?n) {{ ?a :knows ?b . ?c :knows ?d FILTER(?a != ?d) }}"
+PERSONS = f"PREFIX : <{EX}> SELECT (COUNT(?age) AS ?n) {{ ?a :age ?age }}"
+
+
+@way("stop", "**Chronograph**: a SPARQL query with millions of rows", CHRONOGRAPH)
+def _(size: Size) -> Result:
+    import chronograph as cg
+    from chronograph import rdf, sparql
+
+    size = lasting(size)
+    graph = rdf.parse(company(size), "turtle")
+
+    def limited(seconds: float) -> object:
+        with cg.cancellation(timeout=seconds):
+            return sparql.query(graph, PAIRS)
+
+    return stopped(
+        size,
+        lambda: sparql.query(graph, PAIRS),
+        limited,
+        lambda: {"persons": int(sparql.query(graph, PERSONS).rows[0][0].value)},
+    )
+
+
+@way("stop", "Oxigraph (pyoxigraph): the same", "pyoxigraph")
+def _(size: Size) -> Result:
+    import pyoxigraph as ox
+
+    size = lasting(size)
+    store = ox.Store()
+    store.load(company(size).encode(), ox.RdfFormat.TURTLE)
+    return stopped(
+        size,
+        lambda: [*store.query(PAIRS)],
+        None,
+        lambda: {"persons": int(next(iter(store.query(PERSONS)))[0].value)},
+    )
+
+
+@way("stop", "rdflib: the same", "rdflib")
+def _(size: Size) -> Result:
+    import rdflib
+
+    size = lasting(size)
+    graph = rdflib.Graph()
+    graph.parse(data=company(size), format="turtle")
+    return stopped(
+        size,
+        lambda: [*graph.query(PAIRS)],
+        None,
+        lambda: {"persons": int(next(iter(graph.query(PERSONS)))[0])},
+    )
+
+
 # --- one graph that does not change ---------------------------------------------------------------------
 
 Tasks = dict[str, tuple[Callable[[], Any], Callable[[Any], object]]]
@@ -1751,21 +1964,25 @@ def _(size: Size) -> Result:
         nodes=map(name, range(size.nodes)),
     )
     far = name(size.nodes // 2)
+    # The functions of the library. The indexes, which are made to move to other versions, take somewhat longer.
     return measured(
         {
             "BFS": (
                 lambda: algorithms.single_source_shortest_path_length(d, "n0", weighted=False),
                 lambda x: reached(x.values()),
             ),
-            "Dijkstra": (lambda: cg.sssp(d, "n0").distances(), lambda x: reached(x.values())),
-            "SCC": (lambda: cg.strongly_connected_components(d), groups),
+            "Dijkstra": (
+                lambda: algorithms.single_source_shortest_path_length(d, "n0"),
+                lambda x: reached(x.values()),
+            ),
+            "SCC": (lambda: algorithms.strongly_connected_components(d), groups),
             "PageRank": (lambda: cg.pagerank(d, tolerance=1e-9).scores, lambda x: top(x.values())),
-            "CC": (lambda: cg.connectivity(u).components(), groups),
-            "cores": (lambda: cg.core_numbers(u).core_numbers(), lambda x: counted(x.values())),
-            "triangles": (lambda: cg.triangles(u).triangle_count, int),
-            "MST": (lambda: cg.minimum_spanning_forest(u), lambda x: sum(w for _, _, w in x)),
-            "bridges": (lambda: cg.bridges(u), len),
-            "flow": (lambda: cg.max_flow(d, "n0", far).value, int),
+            "CC": (lambda: algorithms.connected_components(u), groups),
+            "cores": (lambda: algorithms.core_number(u), lambda x: counted(x.values())),
+            "triangles": (lambda: algorithms.triangles(u), lambda x: sum(x.values()) // 3),
+            "MST": (lambda: algorithms.minimum_spanning_forest(u), lambda x: sum(w for _, _, w in x)),
+            "bridges": (lambda: algorithms.bridges(u), len),
+            "flow": (lambda: algorithms.maximum_flow_value(d, "n0", far), int),
         }
     )
 

@@ -25,6 +25,7 @@ import unittest
 import warnings
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from importlib.util import find_spec
 from pathlib import Path
 from types import ModuleType
 from typing import Any, Literal, TypeVar, cast
@@ -49,6 +50,7 @@ try:
     import rdflib
 except ImportError:  # pragma: no cover - requirements-test.txt installs rdflib
     rdflib = None  # type: ignore[assignment]
+SCIPY = find_spec("scipy") is not None
 
 PAGES = generator().collect()
 """The public names of every module, with their signatures."""
@@ -127,6 +129,8 @@ def calls() -> Iterator[Call]:
                         yield Call(prefix + entry.name, page.name, None, parameters(signature))
             if entry.kind == "class":
                 for member in entry.members:
+                    if member.name == "to_scipy" and not SCIPY:
+                        continue
                     if member.kind == "method" and not member.name.startswith("__"):
                         for signature in member.signatures:
                             label = f"{prefix}{entry.name}.{member.name}"
