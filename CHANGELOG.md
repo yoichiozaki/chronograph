@@ -50,7 +50,8 @@ Versioned knowledge graphs, live queries and exact optimization
   `implied_nodes=True` tells `Graph.apply_diff`, `merge`, `merge_changes`, `rebase`, `amend`, `revert`,
   `Repository.publish` and `Repository.transaction` that nodes are implied by their edges, as the terms of
   RDF are by their triples. Then what the two sides have done with triples and their annotations decides,
-  a conflict is always about one triple, and `rdf.serialize` can write every result. Without it, a branch
+  each annotation comes and goes by itself wherever a version keeps it (#687), a conflict is always about
+  one triple, and `rdf.serialize` can write every result. Without it, a branch
   that used a term whose last triple another branch had deleted was a conflict, and a term of which each
   branch had deleted another one of the last two triples was left without any. Always pass it for RDF.
   `Repository.transaction` starts a multigraph, which RDF needs, for a ref that does not exist yet if it
@@ -367,7 +368,7 @@ Versioned knowledge graphs, live queries and exact optimization
   result, and nothing has changed: a statement that was stopped is undone, and a repository is whole.
   Rust: `chronograph_core::cancel` (`CancelToken`, `run`, `run_while`, `shield`, `poll`) and
   `Error::Cancelled`.
-- **Verification in 0.5**: 239 new mutation controls (291 in all), each caught by a named test, and
+- **Verification in 0.5**: 240 new mutation controls (292 in all), each caught by a named test, and
   a check in the quick profile that every one of them still applies to the sources; a time limit for every
   step, which ends all its processes and keeps its output;
   the W3C RDF, RDFC-1.0, SHACL and SPARQL test suites and an openCypher TCK subset vendored with

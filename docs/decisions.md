@@ -3400,12 +3400,12 @@ order.
        no commit has, so it lists these edges as it lists nodes. Only a merge that keeps the second of two
        equal annotations, which then gets the number of the first one, does not count as explained.
      - **A merge knows the nodes that it has decided about.** A merge used to have no change of its own
-       (decision 101), and later merges rest on that. Now it can take a node that no commit has removed.
-       It keeps a list of these nodes, and later merges take it for a commit that has changed them. So
-       their work is the same after 400 rounds as after 40. Commits with attributes take 16 bytes more for
-       that, and 16 for the list of edges (#687), others nothing. A node with edges needs no base, so a
-       search for it that takes too long is no error here. Rejected: a mark that a merge has changed nodes, without saying which (every later merge
-       would compare all nodes along the parents, back to that merge).
+       (decision 101), and later merges rest on that. Now it can take a node that no commit has removed. It
+       keeps a list of these nodes, and later merges take it for a commit that has changed them. So their work
+       is the same after 400 rounds as after 40. Commits with attributes take 16 bytes more for that, and 16
+       for the list of edges (#687), others nothing. A node with edges needs no base, so a search for it that
+       takes too long is no error here. Rejected: a mark that a merge has changed nodes, without saying which
+       (every later merge would compare all nodes along the parents, back to that merge).
      - **How a merge was made is found out, not stored.** Repositories do not know the option, and commit
        IDs do not depend on it. Whoever makes a merge again tries the ordinary rule first and then this one.
        If only this one gives the content of the merge, it is made again with it, also when nobody has
