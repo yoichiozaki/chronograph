@@ -11,7 +11,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from typing import SupportsIndex
 
-from chronograph._errors import NodeNotFoundError
+from chronograph._errors import InvalidValueError, NodeNotFoundError
 from chronograph._interop import _text
 from chronograph._native import Snapshot, _label_propagation, _pagerank
 from chronograph._types import FloatInput
@@ -29,6 +29,14 @@ class PageRankResult:
     iterations: int
     #: Whether the last iteration changed the scores by at most the tolerance (L1 norm).
     converged: bool
+
+    def __post_init__(self) -> None:
+        # A class that inherits from str can have its own idea of equality, and a node is known by its ID.
+        if not all(type(node) is str for node in self.scores):
+            scores = {_text("node", node): score for node, score in self.scores.items()}
+            if len(scores) < len(self.scores):
+                raise InvalidValueError("two of the nodes in scores have the same ID")
+            object.__setattr__(self, "scores", scores)
 
     def score(self, node: str) -> float:
         """Score of ``node`` (:class:`~chronograph.NodeNotFoundError`, a ``KeyError``, if it is not in

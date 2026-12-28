@@ -1001,9 +1001,9 @@ keeps nodes in the order in which the lineage first saw their IDs: `copied_block
   such as `QueryResult`, pickle too. Everything else (a workspace, an index, SHACL shapes, an exact
   optimization result, a record such as `CommitInfo`) could not be loaded again, so `pickle.dumps`
   raises a `TypeError`, whatever the protocol. The values in a pickled diff, result or
-  [exception](#errors) keep every bit, too. (In a plain `dict` or `list`, Python's protocol 0 writes
-  every NaN as `nan`.) Lists and dicts that a result or an exception shares with other objects of the
-  pickle are shared after loading as well.
+  [exception](#errors) keep every bit, too. Lists and dicts that a result or an exception shares with other
+  objects of the pickle are shared after loading as well. (In a plain `dict` or `list`, Python's protocol 0
+  writes every NaN as `nan`, also in one that such a result inside it shares.)
 - `copy.copy` and `copy.deepcopy` of snapshots, indexes, diffs, SHACL shapes, exact optimization
   results and the records `DatalogChanges`, `CommitInfo` and `GcReport` return the same object (they
   are immutable), also inside a container.
@@ -1107,11 +1107,12 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
   implied_nodes=False)` is a context manager around `publish`: the block edits a workspace branched
   from the tip, which is committed and published on a normal exit. If the ref does not exist, that is a
   new graph, directed unless `directed=False` and a multigraph if `multigraph=True`; otherwise the two
-  must match the tip when they are given (`InvalidValueError`). Nothing is written if
-  the block raises or makes no edit. An edit counts although it changes nothing, such as setting an
-  attribute to the value that it has: then the ref gets another commit with the same content. For a ref
-  that does not exist, a block that neither edits nor commits creates nothing (no ref, no object, and
-  `snapshot` stays `None`), while a block that commits explicitly, even an empty graph, creates the ref.
+  must match the tip when they are given (`InvalidValueError`). Nothing is written if the block raises, or
+  if it neither edits nor commits: then `snapshot` is the tip as it was. An edit counts although it changes
+  nothing, such as setting an attribute to the value that it has, and so does a commit without an edit: the
+  ref gets another commit with the same content. For a ref that does not exist, a block that neither edits
+  nor commits creates nothing (no ref, no object, and `snapshot` stays `None`), while a block that commits
+  explicitly, even an empty graph, creates the ref.
 - `publish` and `update` retry up to 1000 times when they keep losing races, then raise the last
   `RefConflictError`. Every ref update is atomic and linearizable; any number of threads, handles
   and processes may use one repository at once.
@@ -1410,7 +1411,8 @@ and as the keys of a mapping, and what is returned is always a plain `str`.
 
 The items of an iterable and the entries of a mapping are read one by one: each is converted, with
 everything in it, before the next one is asked for. So a generator, a sequence or a mapping of your own
-may make them all in one list, dict or number. A `dict` counts as it is when its reading begins.
+may make them all in one list, dict or number. A `dict` counts as it is when its reading begins, unless its
+class overrides `items()`: that method gives the entries then, as for every other mapping.
 
 | Situation | Rust `Error` | Python |
 |---|---|---|

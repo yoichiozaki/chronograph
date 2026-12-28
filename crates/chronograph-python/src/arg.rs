@@ -146,10 +146,11 @@ impl Number for f64 {
         if let Ok(float) = obj.cast::<PyFloat>() {
             return Ok(float.value());
         }
-        // Any other method than that of `int` is a caller's, and so is whatever it raises.
+        // Any other method than that of an `int` is a caller's, and so is whatever it raises.
+        let int = obj.py().get_type::<PyInt>();
         if !obj.is_exact_instance_of::<PyInt>()
             && let Some(method) = special(obj, "__float__")?
-            && !method.is(&obj.py().get_type::<PyInt>().getattr("__float__")?)
+            && !(obj.is_instance(&int)? && method.is(&int.getattr("__float__")?))
         {
             return obj.extract();
         }

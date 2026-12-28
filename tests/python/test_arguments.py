@@ -789,7 +789,9 @@ class Arguments(unittest.TestCase):
         for cls in odd_classes(__float__=lambda self: 0.5, __index__=lambda self: 0):
             self.assertEqual(cg.pagerank(s, damping=cls()).scores, cg.pagerank(s, damping=0.5).scores)
         # What the type of the object says about it is not replaced.
+        borrowed = type("Borrowed", (Index,), {"__float__": int.__float__})  # which only an int can call
         wrong: list[Any] = [Float("2"), Float(2), Float(None), Index("2"), Index(2.0), fractions.Fraction(10**400)]
+        wrong.append(borrowed(1))
         for x in wrong:
             with self.subTest(x=type(x).__name__, value=type(getattr(x, "value", None)).__name__):
                 with self.assertRaises((TypeError, OverflowError)) as expected:
@@ -1033,6 +1035,27 @@ class Arguments(unittest.TestCase):
         }
         self.assertEqual({*cases}, there - fixed)
 
+    def test_a_mapping_is_what_its_items_are(self) -> None:
+        """Also a ``dict`` whose class overrides them, but not one of whose keys has the name of the method."""
+
+        class Twice(dict[Any, Any]):
+            def items(self) -> Any:
+                return ((k, 2 * v) for k, v in super().items())
+
+        class Open(dict[str, Any]):
+            def __init__(self, **entries: Any) -> None:
+                super().__init__(entries)
+                self.__dict__ = self
+
+        for given, expected in ((Twice(x=1, y=2.5), {"x": 2, "y": 5.0}), (Open(items=1, x=2), {"items": 1, "x": 2})):
+            g = cg.Graph()
+            g.add_node("a", given)
+            g.add_node("b", {"list": [given]})
+            self.assertEqual((g.node_attrs("a"), g.node_attrs("b")), (expected, {"list": [expected]}))
+        program = algorithms.LinearProgram([1, 1], [(Twice({0: 1, 1: 2}), "<=", 2)], maximize=True)
+        self.assertEqual(program.constraint(0)[0], {0: 2, 1: 4})
+        self.assertEqual(program.solve().objective, 1)
+
     def test_a_subclass_of_int_or_float_stands_for_what_it_stores(self) -> None:
         """Nothing reads a number through a method that a subclass overrides, except ``__float__`` of an
         int where Python asks for it, too."""
@@ -1230,6 +1253,12 @@ class Arguments(unittest.TestCase):
             with self.subTest("elsewhere", kind=getattr(kind, "__name__", kind)):
                 self.assertEqual([dict(row.items()) for row in result], [{"a": "http://ex/1", "A": "http://ex/2"}])
                 self.assertEqual((result.column("a"), result.column("A")), (["http://ex/1"], ["http://ex/2"]))
+                ranks = cg.PageRankResult({kind("A"): 1.0}, 1, True)
+                self.assertEqual((ranks.score("A"), ranks.score(kind("A")), ranks.scores), (1.0, 1.0, {"A": 1.0}))
+                for other in ("a", kind("a")):
+                    self.assertRaises(cg.NodeNotFoundError, ranks.score, other)
+        with self.assertRaisesRegex(cg.InvalidValueError, "the same ID"):
+            cg.PageRankResult(cast(Any, Pairs((Folded("a"), 1.0), ("a", 0.0))), 1, True)
 
     def test_numbers_at_the_limits_are_taken(self) -> None:
         s = self.snapshot

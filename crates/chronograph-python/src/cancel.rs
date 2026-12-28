@@ -21,7 +21,7 @@ use core::cancel::{self, CancelToken};
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyDict, PyIterator, PyList, PyTuple};
+use pyo3::types::{PyDict, PyIterator, PyList, PyTuple, PyType};
 
 use crate::repo::seconds;
 use crate::{arg, cannot_pickle, check_arity, to_py_err};
@@ -374,18 +374,28 @@ pub(crate) fn items<'py>(
 }
 
 /// The entries of a mapping as `(key, value)`, one at a time. Convert each before asking for the next
-/// one: a mapping can make its values when they are asked for, all of them in one object. A `dict`
-/// counts as it is stored now, whatever its class overrides and the conversions change; another
-/// object needs a method ``items``, whose exceptions come through. None for one without.
+/// one: a mapping can make its values when they are asked for, all of them in one object. They are what
+/// its method ``items`` gives, whose exceptions come through. Only a `dict` counts as it is stored now,
+/// whatever the conversions change, unless its class overrides the method. None for an object without it.
 pub(crate) fn entries<'py>(obj: &Bound<'py, PyAny>) -> PyResult<Option<Entries<'py>>> {
     let items = match obj.cast::<PyDict>() {
-        Ok(dict) => dict.items().into_any(),
-        Err(_) => match obj.getattr_opt("items")? {
+        Ok(dict) if !overrides_items(dict)? => dict.items().into_any(),
+        _ => match obj.getattr_opt("items")? {
             Some(items) => items.call0()?,
             None => return Ok(None),
         },
     };
     Ok(Some(Entries(items.try_iter()?)))
+}
+
+/// Whether the class of a `dict` has a method ``items`` of its own. An attribute of the object with this name,
+/// which can be one of its keys, is none.
+fn overrides_items(dict: &Bound<'_, PyDict>) -> PyResult<bool> {
+    if dict.is_exact_instance_of::<PyDict>() {
+        return Ok(false);
+    }
+    let method = |class: Bound<'_, PyType>| Ok::<_, PyErr>(class.getattr("items")?.unbind());
+    Ok(!method(dict.get_type())?.is(&method(dict.py().get_type::<PyDict>())?))
 }
 
 /// See [`entries`].

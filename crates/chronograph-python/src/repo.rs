@@ -1063,9 +1063,9 @@ impl PyTransaction {
         Ok(false)
     }
 
-    /// The published version after a successful ``with`` block (the unchanged tip if the block made
-    /// no edit), None before that, if the block raised, or if the ref does not exist and the block
-    /// neither edited nor committed (then nothing is written).
+    /// The published version after a successful ``with`` block. If the block neither edited nor
+    /// committed, nothing is written, and this is the tip as it was, or None for a ref that does not
+    /// exist. None before the end of the block, too, and if it raised.
     #[getter]
     fn snapshot(&self) -> Option<PySnapshot> {
         match &self.state {
