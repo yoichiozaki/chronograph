@@ -512,8 +512,8 @@ MUTATIONS = [
     Mutation(
         "a deleted relationship is mistaken for the one created after it between the same nodes",
         QUERY_UPDATE,
-        "        V::Edge(a, b) if store.edge_deleted_since((*a, *b), since) => *v = V::Null,",
-        "        V::Edge(a, b) if !store.edge_alive((*a, *b)) => *v = V::Null,",
+        "            V::Edge(a, b) if store.edge_deleted_since((*a, *b), self.since) => *v = V::Null,",
+        "            V::Edge(a, b) if !store.edge_alive((*a, *b)) => *v = V::Null,",
         "execute_recreated_relationships_are_other_ones",
     ),
     Mutation(
@@ -568,6 +568,14 @@ MUTATIONS = [
         "        V::List(_) if range => Value::from(Vec::new()),",
         "        V::List(_) if range && false => Value::from(Vec::new()),",
         "query::seek::tests::ranges_of_lists_leave_none_out",
+        target="lib",
+    ),
+    Mutation(
+        "IN goes through its list for every row",
+        QUERY_EVAL,
+        "        let found = if is_fixed(list) {",
+        "        let found = if false && is_fixed(list) {",
+        "query::seek::tests::lists_are_gone_through_once",
         target="lib",
     ),
     Mutation(

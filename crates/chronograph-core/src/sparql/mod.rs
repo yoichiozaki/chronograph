@@ -70,6 +70,7 @@
 mod algebra;
 mod ast;
 mod change;
+mod constants;
 mod eval;
 mod expr;
 mod formats;

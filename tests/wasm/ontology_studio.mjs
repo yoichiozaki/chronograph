@@ -1102,11 +1102,15 @@ check("a conflict is resolved between the versions that it was found between, or
  * returns the operations that were asked for. */
 function interrupted(own, nth, action) {
   const asked = [];
-  const call = (op, fields) => {
+  const passes = (op, answer) => {
     if (asked.push(op) === nth) throw new Error(`no ${op}`);
-    return cg.call(op, fields);
+    return answer();
   };
-  own.cg = Object.assign(Object.create(cg), { call, release: (...handles) => cg.release(...handles) });
+  own.cg = Object.assign(Object.create(cg), {
+    call: (op, fields) => passes(op, () => cg.call(op, fields)),
+    merge: (...given) => passes("merge", () => cg.merge(...given)),
+    release: (...handles) => cg.release(...handles),
+  });
   try {
     action();
   } finally {

@@ -274,7 +274,9 @@ and `xsd:double` are IEEE 754. Numeric types are promoted as in XPath, and compu
 written in canonical form (`2.0`, not `2`). `=` and `!=` compare literals of the supported
 datatypes (strings, numbers, booleans, date-times, dates) by value: literals of different value
 spaces are different (`"a" = 2` is false), while two different literals of an unsupported or
-ill-typed datatype cannot be compared (an error, so the `FILTER` rejects the solution). Errors in
+ill-typed datatype cannot be compared (an error, so the `FILTER` rejects the solution).
+`?x IN (a, b)` is `?x = a || ?x = b`, and `NOT IN` is its negation. Constants in the list are
+looked up, so a long list costs a solution hardly more than a short one. Errors in
 expressions follow the specification: a `FILTER` that raises one rejects the solution, `BIND`
 leaves the variable unbound, `&&` and `||` use the three-valued logic of section 17.2, and
 `COALESCE` and `IF` absorb them as specified. `EXISTS` puts the values of the solution at hand in

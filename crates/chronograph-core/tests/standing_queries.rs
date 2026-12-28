@@ -198,7 +198,7 @@ impl QueryGen {
             };
         }
         let rng = &mut self.rng;
-        let choice = rng.below(14);
+        let choice = rng.below(16);
         match (choice, n, m, r) {
             (0, Some(n), ..) => format!("{n}.k > {}", rng.below(3)),
             (1, Some(n), ..) => format!("{n}.k = {}", rng.below(3)),
@@ -220,6 +220,11 @@ impl QueryGen {
                 format!("{n}.k {op} {}", list.replace('?', &m))
             }
             (13, Some(n), ..) => format!("{} < {n}.k", rng.pick(&["[]", "[0]", "[1, 2]"])),
+            (14, Some(n), ..) => {
+                let list = rng.pick(&["$ks", "$ks", "$ks + [[2, 1]]", "[1, null]", "null"]);
+                format!("{n}.k IN {list}")
+            }
+            (15, Some(n), ..) => format!("id({n}) IN $ids"),
             _ => "true".to_string(),
         }
     }
@@ -812,7 +817,21 @@ fn fits(cell: &Value, kind: Option<ColumnKind>) -> bool {
 
 fn run_history(seed: u64, directed: bool, edits: &[Edit]) -> Result<(), String> {
     let text = random_query(seed);
-    let params = BTreeMap::new();
+    let params = BTreeMap::from([
+        (
+            "ks".to_string(),
+            Value::from(vec![
+                0.into(),
+                2.0.into(),
+                "s".into(),
+                vec![Value::Int(0)].into(),
+            ]),
+        ),
+        (
+            "ids".to_string(),
+            Value::from(vec!["n1".into(), "n3".into(), "none".into()]),
+        ),
+    ]);
     let ctx = |what: &str| format!("{what}\nquery: {text}");
     let mut g = if directed {
         Graph::directed()

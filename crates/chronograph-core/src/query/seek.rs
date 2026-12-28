@@ -13,6 +13,10 @@
 //! left out only if it fails the check in question, and only if none of the checks made before it
 //! can raise an error ([`Planner::sure`]). An operand whose own evaluation fails is not used
 //! either: trying the nodes then raises the error if any node gets that far.
+//!
+//! The nodes that a list names are found one by one and have to be sorted. That does not pay for a
+//! list that is long compared with the nodes that are left to try, which are asked whether they are in
+//! it instead ([`super::lists`]).
 
 use std::collections::{BTreeMap, HashSet};
 use std::ops::Range;
@@ -20,10 +24,11 @@ use std::ops::Range;
 use super::analysis::{DEGREES, free_vars};
 use super::eval::{Cx, Scope};
 use super::exec::{Row, Segment};
+use super::lists::{ListSet, Side};
 use super::matcher::{Condition, Step, type_fits};
-use super::syntax::{BinOp, Dir, Expr, NodePat, RelPat};
+use super::syntax::{BinOp, Dir, Expr, NodePat, Nth, RelPat};
 use super::update::WEIGHT;
-use super::value::{Slots, V, cmp_values, same_type};
+use super::value::{Shared, Slots, V, cmp_values, same_type};
 use super::view::GraphView;
 use crate::attrs::Value;
 use crate::cancel::{self, Ticker};
@@ -291,7 +296,7 @@ impl Planner<'_> {
                         BinOp::And | BinOp::Or | BinOp::Xor => {
                             value == Sure::Truth && operand == Some(Sure::Truth)
                         }
-                        BinOp::In => self.sure_list(x),
+                        BinOp::In(_) => self.sure_list(x),
                         BinOp::StartsWith | BinOp::EndsWith | BinOp::Contains => operand.is_some(),
                         _ => false,
                     };
@@ -340,7 +345,7 @@ fn lookups_of<'q>(c: &Condition<'q>, var: &str) -> Vec<Lookup<'q>> {
     let lookup = |x: &Expr, op: BinOp, operand: &'q Expr| {
         let subject = subject(x)?;
         let possible = match subject {
-            Subject::Id => matches!(op, BinOp::Eq | BinOp::In),
+            Subject::Id => matches!(op, BinOp::Eq | BinOp::In(_)),
             Subject::Entry(_) => !matches!(op, BinOp::Ne | BinOp::EndsWith | BinOp::Contains),
         };
         possible.then_some(Lookup {
@@ -359,7 +364,7 @@ fn lookups_of<'q>(c: &Condition<'q>, var: &str) -> Vec<Lookup<'q>> {
             })
             .collect(),
         Condition::True(Expr::Chain(x, rest)) => match &rest[..] {
-            [(op @ (BinOp::In | BinOp::StartsWith), operand)] => {
+            [(op @ (BinOp::In(_) | BinOp::StartsWith), operand)] => {
                 lookup(x, *op, operand).into_iter().collect()
             }
             _ => Vec::new(),
@@ -447,6 +452,54 @@ fn run_of(index: &Index, op: BinOp, operand: &V) -> Option<Range<usize>> {
     }
 }
 
+/// The items of a list that a node can be found by.
+enum Listed<'a> {
+    Set(&'a ListSet),
+    Items(Shared<Vec<V>>),
+}
+
+impl<'a> Listed<'a> {
+    /// The items of `list`, the right side of the `IN` number `n`; `None` if it is no list (an error
+    /// for the nodes that get there) or cannot be evaluated.
+    fn of<G: GraphView>(cx: &Cx<'a, G>, n: Nth, list: &Expr, scope: &Scope<'_>) -> Option<Self> {
+        let value = match cx.side(n, list).ok()? {
+            Side::Set(set) => return Some(Listed::Set(set)),
+            Side::Value(value) => value.clone(),
+            Side::Varies => cx.eval(list, scope, None).ok()?,
+        };
+        match value {
+            V::Null => Some(Listed::Items(Vec::new().into())),
+            V::List(items) => Some(Listed::Items(items)),
+            _ => None,
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Listed::Set(set) => set.len(),
+            Listed::Items(items) => items.len(),
+        }
+    }
+
+    /// What `find` gives for the items (in no particular order).
+    fn find<T>(&self, find: impl FnMut(&V) -> Option<T>) -> Vec<T> {
+        match self {
+            Listed::Set(set) => set.items().filter_map(find).collect(),
+            Listed::Items(items) => items.iter().filter_map(find).collect(),
+        }
+    }
+}
+
+/// Whether to look for `k` nodes, or for the nodes of `k` items, one by one and to sort what is found
+/// instead of going through `nodes` nodes: that takes several times as long for each.
+fn pays(k: usize, nodes: usize) -> bool {
+    #[cfg(test)]
+    if probes::EAGER.get() {
+        return true;
+    }
+    k.saturating_mul(4) <= nodes
+}
+
 /// The least number of nodes that one of `lookups` leaves, with these; `None` if none can be made.
 /// The row must be the one with which the search starts.
 fn narrow<'a, G: GraphView>(
@@ -458,68 +511,44 @@ fn narrow<'a, G: GraphView>(
     let ticker = Ticker::new();
     let view = cx.view;
     let mut best: Option<Narrowed<'a>> = None;
-    let mut take = |found: Narrowed<'a>| {
+    let take = |best: &mut Option<Narrowed<'a>>, found: Narrowed<'a>| {
         if best.as_ref().is_none_or(|b| found.len() < b.len()) {
-            best = Some(found);
+            *best = Some(found);
         }
     };
     // The runs of single lookups, which another one of the same index may cut shorter.
     let mut cuts: Vec<Runs<'a>> = Vec::new();
+    let mut lists: Vec<(&Subject, Listed<'a>)> = Vec::new();
+    let scope = Scope::new(row, slots);
+    // Nodes that would come to a check whose operand cannot be used raise the error.
     for l in lookups {
-        let operand = match &l.operand {
-            Operand::Value(v) => V::from_value(v),
-            // Nodes that would come to this check raise the error.
-            Operand::Expr(e) => match cx.eval(e, &Scope::new(row, slots), None) {
+        let operand = match (l.op, &l.operand) {
+            (BinOp::In(n), Operand::Expr(e)) => match Listed::of(cx, n, e, &scope) {
+                Some(items) => {
+                    lists.push((&l.subject, items));
+                    continue;
+                }
+                None => break,
+            },
+            (_, Operand::Value(v)) => V::from_value(v),
+            (_, Operand::Expr(e)) => match cx.eval(e, &scope, None) {
                 Ok(v) => v,
                 Err(_) => break,
             },
         };
-        let items = match (l.op, operand) {
-            (BinOp::In, V::Null) => Vec::new(),
-            (BinOp::In, V::List(items)) => items,
-            // `IN` needs a list.
-            (BinOp::In, _) => break,
-            (_, operand) => vec![operand],
-        };
         match &l.subject {
             Subject::Id => {
-                let id = |v: &V| {
-                    ticker.tick();
-                    match v {
-                        V::Str(id) => view.find(id),
-                        _ => None,
-                    }
+                let node = match &operand {
+                    V::Str(id) => view.find(id),
+                    _ => None,
                 };
-                let mut nodes: Vec<u32> = items.iter().filter_map(id).collect();
-                cancel::sort_by(&mut nodes, |&a, &b| view.node_order(a, b));
-                nodes.dedup();
-                take(Narrowed::Nodes(nodes));
+                take(&mut best, Narrowed::Nodes(node.into_iter().collect()));
             }
             Subject::Entry(kind) => {
                 let Some(index) = view.index(kind) else {
                     continue;
                 };
-                if l.op == BinOp::In {
-                    let run = |x| {
-                        ticker.tick();
-                        run_of(index, BinOp::Eq, x)
-                    };
-                    let mut runs: Vec<Range<usize>> = items
-                        .iter()
-                        .filter_map(run)
-                        .filter(|run| !run.is_empty())
-                        .collect();
-                    // Equal values have the same run.
-                    runs.sort_unstable_by_key(|run| run.start);
-                    runs.dedup();
-                    take(Narrowed::Runs(Runs {
-                        index,
-                        single: true,
-                        runs,
-                    }));
-                    continue;
-                }
-                let Some(mut run) = run_of(index, l.op, &items[0]) else {
+                let Some(mut run) = run_of(index, l.op, &operand) else {
                     continue;
                 };
                 let single = l.op == BinOp::Eq;
@@ -547,7 +576,46 @@ fn narrow<'a, G: GraphView>(
         }
     }
     for c in cuts {
-        take(Narrowed::Runs(c));
+        take(&mut best, Narrowed::Runs(c));
+    }
+    // The nodes of a list are found one by one, which has to pay off compared with what is left.
+    for (subject, list) in lists {
+        let left = best.as_ref().map_or(view.node_count(), Narrowed::len);
+        if !pays(list.len(), left) {
+            continue;
+        }
+        let found = match subject {
+            Subject::Id => {
+                let mut nodes: Vec<u32> = list.find(|x| {
+                    ticker.tick();
+                    match x {
+                        V::Str(id) => view.find(id),
+                        _ => None,
+                    }
+                });
+                cancel::sort_by(&mut nodes, |&a, &b| view.node_order(a, b));
+                nodes.dedup();
+                Narrowed::Nodes(nodes)
+            }
+            Subject::Entry(kind) => {
+                let Some(index) = view.index(kind) else {
+                    continue;
+                };
+                let mut runs: Vec<Range<usize>> = list.find(|x| {
+                    ticker.tick();
+                    run_of(index, BinOp::Eq, x).filter(|run| !run.is_empty())
+                });
+                // Equal values have the same run.
+                runs.sort_unstable_by_key(|run| run.start);
+                runs.dedup();
+                Narrowed::Runs(Runs {
+                    index,
+                    single: true,
+                    runs,
+                })
+            }
+        };
+        take(&mut best, found);
     }
     best
 }
@@ -571,7 +639,7 @@ fn collected<'a, G: GraphView>(
         _ => {}
     }
     let k = runs.len();
-    if k.saturating_mul(4) > nodes || !worthwhile(k, nodes, wanted) {
+    if !pays(k, nodes) || !worthwhile(k, nodes, wanted) {
         return None;
     }
     let mut out = Vec::with_capacity(k);
@@ -752,6 +820,8 @@ pub(crate) mod probes {
     thread_local! {
         /// Every node is tried.
         pub(crate) static SCAN: Cell<bool> = const { Cell::new(false) };
+        /// Nodes are looked up one by one even where that takes longer than trying all.
+        pub(crate) static EAGER: Cell<bool> = const { Cell::new(false) };
         /// Whether statements start on the dense adjacency, whatever they are.
         pub(crate) static DENSE: Cell<Option<bool>> = const { Cell::new(None) };
         /// How many adjacency lists a statement may read by handles.

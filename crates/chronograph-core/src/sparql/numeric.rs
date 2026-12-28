@@ -16,7 +16,7 @@ pub(crate) const DIVISION_DIGITS: u32 = 28;
 
 /// An exact decimal: `mantissa / 10^scale`, without trailing zeros in the mantissa when
 /// `scale > 0`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Dec {
     m: BigInt,
     s: u32,

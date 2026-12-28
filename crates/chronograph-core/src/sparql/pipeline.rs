@@ -1099,24 +1099,24 @@ mod tests {
         rdf::parse(&doc, Format::TriG, &ParseOptions::default(), "").unwrap()
     }
 
-    /// The answer, how many quads were read for it, and how many pairs of solutions were compared.
-    fn run(s: &Snapshot, query: &str) -> (QueryResult, u64, u64) {
+    /// The answer, and the store with the counts of the work for it.
+    fn run(s: &Snapshot, query: &str) -> (QueryResult, Store) {
         let q = parser::parse_query(&format!("PREFIX : <urn:> {query}"), None).unwrap();
         let mut store = Store::of_snapshot(s);
         let settings = settings(&None, &None, 0, None).unwrap();
         let result = run_query(&mut store, &q, &[], settings).unwrap();
-        (result, store.matched, store.compared)
+        (result, store)
     }
 
     /// The size of the answer (1 for `true`), and how many quads were read for it.
     fn work(s: &Snapshot, query: &str) -> (usize, u64) {
-        let (result, matched, _) = run(s, query);
+        let (result, store) = run(s, query);
         let size = match result {
             QueryResult::Solutions(s) => s.len(),
             QueryResult::Boolean(b) => usize::from(b),
             QueryResult::Graph(g) => g.len(),
         };
-        (size, matched)
+        (size, store.matched)
     }
 
     #[test]
@@ -1336,15 +1336,60 @@ mod tests {
                 table(&left),
                 table(&right)
             );
-            let (result, _, pairs) = run(&empty(), &query);
+            let (result, store) = run(&empty(), &query);
             let found = result.solutions().unwrap().len();
             assert_eq!(
-                (found, pairs),
+                (found, store.compared),
                 (size, compared),
                 "{keyword} {:?} {:?}",
                 left[n - 1],
                 right[n - 1]
             );
+        }
+    }
+
+    #[test]
+    fn a_long_list_is_one_look_for_each_solution() {
+        let s = chain();
+        // The even numbers below 2 * N, of which half are below N, in several forms.
+        let list = |item: &dyn Fn(u64) -> String| -> String {
+            let items: Vec<String> = (0..N).map(|i| item(2 * i)).collect();
+            items.join(", ")
+        };
+        let iris = list(&|i| format!(":n{i}"));
+        let strings = list(&|i| format!("'{i}'"));
+        let numbers = list(&|i| format!("{i}{}", ["", ".0", "e0"][i as usize % 3]));
+        // Within the first second of a day, with and without a time zone.
+        let date_time = "<http://www.w3.org/2001/XMLSchema#dateTime>";
+        let times =
+            |zone: &str| list(&|i| format!("'2024-01-01T00:00:00.{i}1{zone}'^^{date_time}"));
+        let (local, utc) = (times(""), times("Z"));
+        let time = format!(
+            "?s :label ?l BIND(STRDT(CONCAT('2024-01-01T00:00:00.', ?l, '1'), {date_time}) AS ?x)"
+        );
+        let time = time.as_str();
+        for (pattern, list, size, looks) in [
+            ("?s :next ?x", iris.clone(), N / 2, N),
+            ("?s :label ?x", strings, N / 2, N),
+            ("?r :since ?x", numbers, N / 2, N),
+            (time, local, N / 2, N),
+            // None of these can be compared, so neither `IN` nor `NOT IN` is true.
+            (time, utc, 0, N),
+            // Other items are compared in their places, if none before them is equal.
+            ("?s :next ?x", format!("?s, {iris}"), N / 2, 2 * N),
+            ("?s :next ?x", format!("{iris}, ?s, {iris}"), N / 2, 2 * N),
+        ] {
+            for not in ["", "NOT "] {
+                let query = format!("SELECT ?x {{ {pattern} FILTER(?x {not}IN ({list})) }}");
+                let (result, store) = run(&s, &query);
+                let found = result.solutions().unwrap().len() as u64;
+                assert_eq!(
+                    (found, store.equated),
+                    (size, looks),
+                    "{pattern} {not}IN ({}...)",
+                    &list[..40]
+                );
+            }
         }
     }
 

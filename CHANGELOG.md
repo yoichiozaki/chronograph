@@ -183,7 +183,9 @@ Versioned knowledge graphs, live queries and exact optimization
   by themselves: the first lookup builds one, and it then follows writes, commits and branches as a
   persistent tree. Rows, their order and errors are unchanged. On 20,000 nodes a lookup takes 5 to
   30 µs instead of 2 to 35 ms, and merging 1,000 rows 2.5 ms instead of 1.9 s
-  ([measurements](docs/performance.md#lookups-by-property-and-label)) (#269).
+  ([measurements](docs/performance.md#lookups-by-property-and-label)). `IN` puts a list into a set
+  once instead of going through it for every row, and rows share a list from an earlier clause
+  instead of each having a copy (#269, #688).
 - `cg.query` (and `execute`) read with `WITH` (projection, aggregation, `WHERE`, `ORDER BY`,
   `SKIP`, `LIMIT`), `UNWIND`, `OPTIONAL MATCH`, `UNION` and `UNION ALL`, `CASE`, list
   comprehensions, slices, the quantifiers `all` / `any` / `none` / `single`, label tests
@@ -365,7 +367,7 @@ Versioned knowledge graphs, live queries and exact optimization
   result, and nothing has changed: a statement that was stopped is undone, and a repository is whole.
   Rust: `chronograph_core::cancel` (`CancelToken`, `run`, `run_while`, `shield`, `poll`) and
   `Error::Cancelled`.
-- **Verification in 0.5**: 238 new mutation controls (290 in all), each caught by a named test, and
+- **Verification in 0.5**: 239 new mutation controls (291 in all), each caught by a named test, and
   a check in the quick profile that every one of them still applies to the sources; a time limit for every
   step, which ends all its processes and keeps its output;
   the W3C RDF, RDFC-1.0, SHACL and SPARQL test suites and an openCypher TCK subset vendored with

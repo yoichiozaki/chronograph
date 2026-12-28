@@ -139,8 +139,9 @@ assert before is not None and cg.query(before, "MATCH (n:Port) RETURN n").value(
   errors; `/` truncates); `+` also concatenates strings (with numbers and booleans as text) and
   lists.
 - **Null and logic**: comparisons involving `null` are `null`, `AND`/`OR`/`XOR`/`NOT` use
-  three-valued logic, `x IN list` is `null` if `x` is not found but the list contains `null`, and
-  `WHERE` keeps only `true`. Numbers compare by their exact values across integers and floats
+  three-valued logic, `x IN list` is `true` if an item equals `x` and otherwise `null` if comparing
+  `x` with an item is `null` (as for a `null` in the list), and `WHERE` keeps only `true`.
+  Numbers compare by their exact values across integers and floats
   (`1 = 1.0`, `9223372036854775807 < 9223372036854775808.0`); values of different types are
   unequal and unordered (`null` for `<`). NaN equals no number and is ordered with none: `=`,
   `<`, `<=`, `>` and `>=` between NaN and a number are `false` (`ORDER BY` sorts NaN after
@@ -334,6 +335,14 @@ commits and their branches share it, and a version without it takes the index of
 ancestor and applies the changes in between. Like the graph, the indexes are persistent trees: a
 change copies one path of each, and versions share the rest
 ([measurements](performance.md#lookups-by-property-and-label)).
+
+**Long lists.** `x IN list` does not go through the list for every row. A list that is the same for
+every row, such as a parameter or a literal, is put into a set once for the run of a statement (and
+once for all versions of a [standing query](#standing-queries)). A list from an earlier clause, as in
+`MATCH (n:City) WITH collect(n) AS cities MATCH (m) WHERE NOT m IN cities`, is put into a set once
+for all rows that come with it. These rows share the list, so it takes memory once, however many
+there are. A pattern starts from the nodes that a list names if the list has at most a quarter as
+many items as the graph has nodes, and otherwise asks every node whether it is in the list.
 
 ## Changing a workspace
 

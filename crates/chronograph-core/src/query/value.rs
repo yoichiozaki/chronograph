@@ -3,8 +3,10 @@
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::hash::{BuildHasherDefault, Hasher};
+use std::ops::Deref;
 use std::sync::Arc;
 
+use super::lists::contains;
 use super::syntax::{BinOp, MAX_DEPTH};
 use crate::attrs::{Attrs, Value};
 use crate::bigint::BigInt;
@@ -22,10 +24,76 @@ pub(crate) enum V {
     Int(i64),
     Float(f64),
     Str(Arc<str>),
-    List(Vec<V>),
-    Map(BTreeMap<Arc<str>, V>),
+    List(Shared<Vec<V>>),
+    Map(Shared<BTreeMap<Arc<str>, V>>),
     Node(u32),
     Edge(u32, u32),
+}
+
+/// A list or a map, which a copy of the value does not copy: every row that a clause makes of one
+/// row carries the values of that row, and one of them may be as long as the graph has nodes.
+#[derive(Debug)]
+pub(crate) struct Shared<T>(Arc<T>);
+
+impl<T> Shared<T> {
+    /// Whether both are the same one, and not only equal.
+    pub(crate) fn is(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    fn shared_at(&self) -> Option<usize> {
+        (Arc::strong_count(&self.0) > 1).then(|| Arc::as_ptr(&self.0).addr())
+    }
+}
+
+impl<T: Clone> Shared<T> {
+    /// The list or map itself; a copy, if something else has it, too.
+    pub(crate) fn into_inner(self) -> T {
+        Arc::unwrap_or_clone(self.0)
+    }
+
+    /// The list or map to change, which first becomes a copy if something else has it, too.
+    pub(crate) fn make_mut(&mut self) -> &mut T {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
+impl<T> Clone for Shared<T> {
+    fn clone(&self) -> Self {
+        Shared(self.0.clone())
+    }
+}
+
+impl<T> Deref for Shared<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<T> From<T> for Shared<T> {
+    fn from(x: T) -> Self {
+        Shared(Arc::new(x))
+    }
+}
+
+impl<A, T: FromIterator<A>> FromIterator<A> for Shared<T> {
+    fn from_iter<I: IntoIterator<Item = A>>(items: I) -> Self {
+        Shared(Arc::new(items.into_iter().collect()))
+    }
+}
+
+impl<'a, T> IntoIterator for &'a Shared<T>
+where
+    &'a T: IntoIterator,
+{
+    type Item = <&'a T as IntoIterator>::Item;
+    type IntoIter = <&'a T as IntoIterator>::IntoIter;
+
+    fn into_iter(self) -> Self::IntoIter {
+        (&*self.0).into_iter()
+    }
 }
 
 /// The slots of variables by name. Names are short and few, so they are hashed with FNV-1a
@@ -78,14 +146,6 @@ impl V {
         }
     }
 
-    /// How many polls a copy is worth: a list may be long.
-    pub(crate) fn polls(&self) -> usize {
-        match self {
-            V::List(items) => items.len() / 8,
-            _ => 0,
-        }
-    }
-
     pub(crate) fn type_name(&self) -> &'static str {
         match self {
             V::Null => "null",
@@ -104,6 +164,24 @@ impl V {
         match self {
             V::Int(i) => Some(*i as f64),
             V::Float(x) => Some(*x),
+            _ => None,
+        }
+    }
+
+    /// How many polls it is worth to go through the value: a list may be long.
+    pub(crate) fn polls(&self) -> usize {
+        match self {
+            V::List(items) => items.len() / 8,
+            _ => 0,
+        }
+    }
+
+    /// Where the list or map is, if something else has it, too. (While that is so, nothing else is
+    /// there.)
+    pub(crate) fn shared_at(&self) -> Option<usize> {
+        match self {
+            V::List(items) => items.shared_at(),
+            V::Map(map) => map.shared_at(),
             _ => None,
         }
     }
@@ -637,14 +715,11 @@ pub(crate) fn node_labels(label: Option<&Value>, labels: Option<&Value>) -> Vec<
 }
 
 pub(crate) fn attrs_map(attrs: Option<&Attrs>) -> V {
+    let entries = attrs.into_iter().flatten();
     V::Map(
-        attrs
-            .map(|m| {
-                m.iter()
-                    .map(|(k, v)| (k.clone(), V::from_value(v)))
-                    .collect()
-            })
-            .unwrap_or_default(),
+        entries
+            .map(|(k, v)| (k.clone(), V::from_value(v)))
+            .collect(),
     )
 }
 
@@ -690,22 +765,7 @@ pub(crate) fn combined(op: BinOp, x: V, y: V) -> Result<V> {
         BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
             Ok(bool_or_null(related(op, &x, &y)))
         }
-        BinOp::In => match y {
-            V::Null => Ok(V::Null),
-            V::List(items) => {
-                poll_by(items.len() / 8);
-                let mut unknown = false;
-                for item in &items {
-                    match equal(&x, item) {
-                        Some(true) => return Ok(V::Bool(true)),
-                        None => unknown = true,
-                        Some(false) => {}
-                    }
-                }
-                Ok(if unknown { V::Null } else { V::Bool(false) })
-            }
-            other => Err(err(format!("IN needs a list, got a {}", other.type_name()))),
-        },
+        BinOp::In(_) => among(&x, &y),
         BinOp::StartsWith | BinOp::EndsWith | BinOp::Contains => match (x, y) {
             (V::Str(x), V::Str(y)) => Ok(V::Bool(match op {
                 BinOp::StartsWith => x.starts_with(&*y),
@@ -715,6 +775,18 @@ pub(crate) fn combined(op: BinOp, x: V, y: V) -> Result<V> {
             _ => Ok(V::Null),
         },
         BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => arithmetic(op, x, y),
+    }
+}
+
+/// `x IN list`.
+pub(crate) fn among(x: &V, list: &V) -> Result<V> {
+    match list {
+        V::Null => Ok(V::Null),
+        V::List(items) => {
+            poll_by(items.len() / 8);
+            Ok(bool_or_null(contains(x, items)))
+        }
+        other => Err(err(format!("IN needs a list, got a {}", other.type_name()))),
     }
 }
 
@@ -735,15 +807,15 @@ fn arithmetic(op: BinOp, a: V, b: V) -> Result<V> {
     Ok(match (op, a, b) {
         (_, V::Null, _) | (_, _, V::Null) => V::Null,
         (BinOp::Add, V::List(mut x), V::List(y)) => {
-            x.extend(y);
+            x.make_mut().extend(y.into_inner());
             V::List(x)
         }
         (BinOp::Add, V::List(mut x), y) => {
-            x.push(y.inner()?);
+            x.make_mut().push(y.inner()?);
             V::List(x)
         }
         (BinOp::Add, x, V::List(mut y)) => {
-            y.insert(0, x.inner()?);
+            y.make_mut().insert(0, x.inner()?);
             V::List(y)
         }
         (BinOp::Add, V::Str(x), V::Str(y)) => V::Str(format!("{x}{y}").into()),
