@@ -303,7 +303,8 @@ def _entries(name: str, mapping: Mapping[str, _V] | None) -> Iterable[tuple[str,
         return ()
     if not isinstance(mapping, Mapping):
         raise TypeError(f"{name} must be a mapping, not {type(mapping).__name__}")
-    return [*dict.items(mapping)] if isinstance(mapping, dict) else mapping.items()
+    # As the native functions read them: a dict as it is now, unless its class has its own idea of its entries.
+    return [*dict.items(mapping)] if getattr(type(mapping), "items", None) is dict.items else mapping.items()
 
 
 def serialize(snapshot: Snapshot, format: Format | str = "turtle", *, prefixes: Mapping[str, str] | None = None) -> str:
