@@ -603,7 +603,7 @@ ten. A mutant that is ended at its limit is not caught, whatever its test had pr
 | a handle loads what its garbage collection had deleted when it was stopped | `repo::gc::tests::a_cancelled_collection_forgets_what_it_has_deleted` (core unit) |
 | an edge whose removal is in conflict takes its nodes with it | `conflicts_do_not_count_for_the_nodes_that_come_and_go` (`tests/implied_nodes.rs`) |
 | a deleted annotation comes back if the other side has added a second one | `annotations_are_merged_one_by_one_in_every_function` (`tests/implied_nodes.rs`) |
-| the edge of a triple starts from one of the versions that both sides have merged (a conflict without a reason) | `both_sides_of_crossed_merges_start_from_what_they_have_merged` (`tests/implied_nodes.rs`) |
+| the edge of a triple starts from a version that both sides have merged (a conflict without a reason) | `both_sides_of_crossed_merges_start_from_what_they_have_merged` (`tests/implied_nodes.rs`) |
 
 It also runs the quick property campaign against one mutant and checks that the campaign fails and
 writes minimized reports, and that the promoted reductions fail on that mutant.

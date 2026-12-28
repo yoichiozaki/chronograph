@@ -2475,7 +2475,7 @@ MUTATIONS = [
         target="implied_nodes",
     ),
     Mutation(
-        "the edge of a triple starts from one of the versions that both sides have merged (a conflict without a reason)",
+        "the edge of a triple starts from a version that both sides have merged (a conflict without a reason)",
         "crates/chronograph-core/src/merge_base/statements.rs",
         "                Some(base.loaded().record)\n",
         "                let (one, edge) = (self.sides.best[0], search.edge.as_ref().unwrap());\n"
