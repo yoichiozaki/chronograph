@@ -1558,18 +1558,15 @@ check("exports keep the provenance and read back to the same content", () => {
   assert.equal(closed.kept, head.triples + head.reasoner.inferred);
   assert.match(closed.data, /attr:inferred true/);
   assert.match(studio.reportTurtle(head.version), /sh:conforms false/);
-  // A merge puts together what two versions keep, here an annotation in an edge and two in triples. Its text
-  // says all of that, a reader keeps all three in triples, and so does the next update that concerns them.
+  // A merge puts together what two versions keep, here an annotation in an edge and two in triples, and keeps
+  // all three in triples, as a reader does. If one is left in the end, it is in the edge again.
   const own = new Studio(cg, bundle).run();
   const annotate = (branch, ...notes) => own.update("sparql", branch, `INSERT DATA { <urn:s> <urn:p> <urn:o> ${notes.map((note) => `{| <urn:note> "${note}" |}`).join(" ")} }`).version;
   annotate("main");
   own.branch("alice");
   for (const version of [annotate("main", "one"), annotate("alice", "two", "three")]) assert.ok(readsBack(own, version, FORMATS));
-  const { version } = own.merge("main", "alice").record;
-  const canonical = (fields) => cg.call("rdf_canonicalize", fields).data;
-  for (const format of FORMATS) assert.equal(canonical({ data: own.exportText(version, format).data, format }), canonical({ snapshot: own.record(version).snapshot }), format);
-  assert.equal(readsBack(own, version), false);
-  assert.ok(readsBack(own, annotate("main", "four"), FORMATS));
+  assert.ok(readsBack(own, own.merge("main", "alice").record.version, FORMATS));
+  assert.ok(readsBack(own, own.undo(own.head("alice").version).version, FORMATS));
 });
 
 check("the figures of an export are those of its text in every format", () => {
