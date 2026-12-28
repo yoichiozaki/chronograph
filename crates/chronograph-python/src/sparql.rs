@@ -40,8 +40,13 @@ fn triple_ids(t: &Triple) -> (String, String, String) {
 }
 
 fn solution_rows<'py>(py: Python<'py>, sol: &Solutions) -> PyResult<Bound<'py, PyList>> {
+    node_rows(py, sol.rows())
+}
+
+/// Rows of terms as tuples of node IDs.
+fn node_rows<'py>(py: Python<'py>, from: &[Vec<Option<Term>>]) -> PyResult<Bound<'py, PyList>> {
     let (rows, objects) = (PyList::empty(py), Objects::default());
-    for row in sol.rows() {
+    for row in from {
         objects.next(py)?;
         let ids: Vec<Option<String>> = row
             .iter()

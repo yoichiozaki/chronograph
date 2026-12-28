@@ -70,7 +70,8 @@ use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-pub use history::{HistoryStats, QueryHistory, RowSpan, query_history};
+pub use crate::spans::{HistoryStats, QueryHistory, RowSpan};
+pub use history::query_history;
 
 use super::QueryResult;
 use super::analysis::has_aggregate;

@@ -131,6 +131,7 @@ __all__ = [
     "_snapshot_from_bytes",
     "_sparql_boolean",
     "_sparql_query",
+    "_sparql_query_history",
     "_sparql_solutions",
     "_sparql_update",
     "_standing_query",
@@ -1445,17 +1446,21 @@ def _standing_query(
     params: Mapping[str, AttrInput | None] | None = None,
     policy: Policy = "conservative",
 ) -> _StandingQuery: ...
+
+# (The columns, the rows, for each of them the versions and times since and until which it was there, and the stats.)
+_QueryHistory = tuple[
+    list[str],
+    list[tuple[AttrValue | None, ...]],
+    list[tuple[str, str | None, int | None, int | None]],
+    HistoryStats,
+]
+
 def _query_history(
     snapshot: Snapshot,
     text: str,
     params: Mapping[str, AttrInput | None] | None = None,
     since: str | None = None,
-) -> tuple[
-    list[str],
-    list[tuple[AttrValue | None, ...]],
-    list[tuple[str, str | None, int | None, int | None]],
-    HistoryStats,
-]: ...
+) -> _QueryHistory: ...
 
 # RDF interchange (wrapped by chronograph.rdf).
 
@@ -1764,6 +1769,16 @@ class _StandingSparql:
     def __copy__(self) -> Self: ...
     def __deepcopy__(self, memo: object, /) -> Self: ...
 
+def _sparql_query_history(
+    snapshot: Snapshot,
+    text: str,
+    params: list[tuple[str, str]],
+    since: str | None,
+    base: str | None,
+    now: str | None,
+    seed: SupportsIndex,
+    max_solutions: SupportsIndex | None,
+) -> _QueryHistory: ...
 def _standing_sparql(
     snapshot: Snapshot,
     text: str,

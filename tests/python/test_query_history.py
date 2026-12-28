@@ -8,6 +8,7 @@ import unittest
 from collections import Counter
 
 import chronograph as cg
+from chronograph import sparql
 
 BOSSES = "MATCH (e {name: $name})-[:REPORTS_TO]->(boss) RETURN boss.name AS boss"
 
@@ -80,6 +81,35 @@ class QueryHistories(unittest.TestCase):
                     if place[span.since] <= i and (span.until is None or i < place[span.until])
                 )
                 self.assertEqual(there, Counter(cg.query(version, text).rows), (text, i))
+
+    def test_solutions_of_sparql(self) -> None:
+        g = cg.Graph(directed=True, multigraph=True)
+        for year, update in (
+            (2020, "INSERT DATA { :ann :boss :ben . :dan :boss :cleo }"),
+            (2022, "DELETE DATA { :ann :boss :ben } ; INSERT DATA { :ann :boss :cleo }"),
+            (2023, "INSERT DATA { :ben :phone 555 }"),
+            (2025, "DELETE DATA { :ann :boss :cleo } ; INSERT DATA { :ann :boss :ben }"),
+        ):
+            sparql.update(g, "PREFIX : <urn:> " + update)
+            now = g.commit(timestamp=year)
+        text = "PREFIX : <urn:> SELECT ?boss ?phone { ?who :boss ?boss OPTIONAL { ?boss :phone ?phone } }"
+        history = sparql.query_history(now, text, {"who": "urn:ann"})
+        self.assertEqual(history.columns, ("boss", "phone"))
+        spans = [(*span.row, span.since_time, span.until_time) for span in history.spans]
+        phone = '"555"^^<http://www.w3.org/2001/XMLSchema#integer>'
+        self.assertEqual(
+            spans, [("urn:ben", None, 2020, 2022), ("urn:cleo", None, 2022, 2025), ("urn:ben", phone, 2025, None)]
+        )
+        self.assertEqual((history.stats["incremental"], history.stats["evaluated"]), (3, 1))
+        asked = sparql.query_history(now, "ASK { <urn:ann> <urn:boss> <urn:ben> }")
+        times = [(s.row, s.since_time, s.until_time) for s in asked.spans]
+        self.assertEqual(times, [((), 2020, 2022), ((), 2025, None)])
+        since = now.timeline()[2][0]
+        self.assertEqual(len(sparql.query_history(now, text, {"who": "urn:ann"}, since=since).spans), 2)
+        with self.assertRaises(cg.LineageError):
+            sparql.query_history(now, text, since=company().version_id)
+        with self.assertRaises(cg.QuerySyntaxError):
+            sparql.query_history(now, "SELECT")
 
     def test_errors(self) -> None:
         now = company()

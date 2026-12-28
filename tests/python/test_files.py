@@ -5,7 +5,6 @@ from __future__ import annotations
 import os
 import random
 import shlex
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -261,8 +260,6 @@ class Files(unittest.TestCase):
         self.assertEqual(len(blocks), 3)
 
     def test_files_that_are_no_graphs_are_merged_by_lines(self) -> None:
-        if shutil.which("git") is None:
-            self.skipTest("git is not installed")
         broken = ZOO.replace("ex:tina a", "ex:tina a a")
         files = [
             self.write(name, text)
@@ -273,7 +270,6 @@ class Files(unittest.TestCase):
         self.assertEqual(files[0].read_text(encoding="utf-8"), broken + "ex:x ex:p 1 .\n")
 
 
-@unittest.skipIf(shutil.which("git") is None, "git is not installed")
 class Git(unittest.TestCase):
     """A repository of Git that uses the commands."""
 

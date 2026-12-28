@@ -3,7 +3,7 @@
 //! feeds `standing_changes` and `standing_timeline`, and `query_history`.
 
 use chronograph_core::query::{QueryChanges, StandingOptions, StandingQuery};
-use chronograph_core::{Snapshot, Value, VersionId, query_history};
+use chronograph_core::{QueryHistory, Snapshot, Value, VersionId, query_history};
 
 use crate::api::{Index, opt_int, policy, query_error};
 use crate::args::Args;
@@ -101,13 +101,23 @@ pub(crate) fn history(s: &Snapshot, a: &Args<'_>, write: WriteValue) -> Result<J
         .map(read_params)
         .transpose()?
         .unwrap_or_default();
+    let found = query_history(s, text, &params, since(a)?).map_err(|e| query_error(text, e))?;
+    Ok(history_json(&found, |row| {
+        Json::Arr(row.iter().map(write).collect())
+    }))
+}
+
+/// Where a history begins: the version `since`, if there is one.
+pub(crate) fn since(a: &Args<'_>) -> Result<Option<VersionId>, ApiError> {
     let since = a.opt_str("since")?;
-    let since = since.map(str::parse::<VersionId>).transpose()?;
-    let found = query_history(s, text, &params, since).map_err(|e| query_error(text, e))?;
+    Ok(since.map(str::parse::<VersionId>).transpose()?)
+}
+
+pub(crate) fn history_json<R>(found: &QueryHistory<R>, row: impl Fn(&R) -> Json) -> Json {
     let spans = found.spans.iter().map(|span| {
         let until = span.until.map(|v| Json::Str(v.to_string()));
         obj([
-            ("row", Json::Arr(span.row.iter().map(write).collect())),
+            ("row", row(&span.row)),
             ("since", Json::Str(span.since.to_string())),
             ("until", until.unwrap_or(Json::Null)),
             ("since_time", opt_int(span.since_time)),
@@ -116,7 +126,7 @@ pub(crate) fn history(s: &Snapshot, a: &Args<'_>, write: WriteValue) -> Result<J
     });
     let (st, n) = (&found.stats, |x: u64| uint(u128::from(x)));
     let columns = found.columns.iter().cloned().map(Json::Str);
-    Ok(obj([
+    obj([
         ("columns", Json::Arr(columns.collect())),
         ("spans", Json::Arr(spans.collect())),
         (
@@ -129,7 +139,7 @@ pub(crate) fn history(s: &Snapshot, a: &Args<'_>, write: WriteValue) -> Result<J
                 ("work", n(st.work)),
             ]),
         ),
-    ]))
+    ])
 }
 
 /// `standing_changes` (`index`, `other`: two standing-query indexes) and `standing_timeline`

@@ -217,12 +217,29 @@ fn history_stats<'py>(py: Python<'py>, s: &HistoryStats) -> PyResult<Bound<'py, 
 type Span = (String, Option<String>, Option<i64>, Option<i64>);
 
 /// ``(columns, rows, spans, stats)``.
-type History<'py> = (
+pub(crate) type History<'py> = (
     Vec<String>,
     Bound<'py, PyList>,
     Vec<Span>,
     Bound<'py, PyDict>,
 );
+
+/// The parts of a history, whose rows ``rows`` makes objects of.
+pub(crate) fn history<'py, R>(
+    py: Python<'py>,
+    found: core::QueryHistory<R>,
+    rows: impl FnOnce(&[R]) -> PyResult<Bound<'py, PyList>>,
+) -> PyResult<History<'py>> {
+    let spans = found.spans.into_iter();
+    let (values, spans): (Vec<R>, Vec<Span>) = spans
+        .map(|s| {
+            let (since, until) = (s.since.to_string(), s.until.map(|v| v.to_string()));
+            (s.row, (since, until, s.since_time, s.until_time))
+        })
+        .unzip();
+    let stats = history_stats(py, &found.stats)?;
+    Ok((found.columns, rows(&values)?, spans, stats))
+}
 
 /// ``(columns, rows, spans, stats)``: the rows that a query has had along a history, and the versions
 /// of each (see ``chronograph.query_history``).
@@ -238,24 +255,13 @@ fn _query_history<'py>(
     let values = query::params(params)?;
     let since = since.map(str::parse::<core::VersionId>).transpose().py()?;
     let (snap, owned) = (snapshot.inner.clone(), text.to_owned());
-    let history = py
+    let found = py
         .compute(move || core::query_history(&snap, &owned, &values, since))?
         .map_err(|e| query::error(text, e))?;
-    let spans = history.spans.into_iter();
-    let (rows, spans): (Vec<_>, Vec<_>) = spans
-        .map(|s| {
-            let (since, until) = (s.since.to_string(), s.until.map(|v| v.to_string()));
-            (s.row, (since, until, s.since_time, s.until_time))
-        })
-        .unzip();
     let objects = Objects::default();
-    let rows = query::rows(py, &rows, &|| objects.next(py))?;
-    Ok((
-        history.columns,
-        rows,
-        spans,
-        history_stats(py, &history.stats)?,
-    ))
+    history(py, found, |rows| {
+        query::rows(py, rows, &|| objects.next(py))
+    })
 }
 
 /// Adds ``_StandingQuery``, ``_standing_query`` and ``_query_history`` to the extension module.

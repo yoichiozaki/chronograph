@@ -2409,8 +2409,8 @@ MUTATIONS = [
     Mutation(
         "a merge whose nodes follow from their edges is made again as if they did not",
         "crates/chronograph-core/src/rewrite.rs",
-        "                        let implied = [nodes, made_with].contains(&Nodes::Implied);",
-        "                        let implied = [nodes, nodes].contains(&Nodes::Implied);",
+        "                        if made_with == Nodes::Implied {",
+        "                        if made_with != made_with {",
         "a_merge_is_made_again_with_the_rule_that_made_it",
         target="implied_nodes",
     ),

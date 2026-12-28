@@ -1322,6 +1322,10 @@ impl Session {
                     ontology::Output::SnapshotWith(s, extra) => Out::Executed(s, None, extra),
                 }
             }
+            "sparql_query_history" => {
+                let s = self.snapshot(a, "snapshot")?;
+                Out::Value(crate::standing_sparql::history(&s, a)?)
+            }
             "sparql_query" => {
                 match crate::sparql::query(&self.snapshot(a, "snapshot")?, a, &query_error)? {
                     library::Output::Value(v) => Out::Value(v),

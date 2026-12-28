@@ -442,6 +442,24 @@ cases where a warm `query` is cheaper.
 | `work` | Parallel records of a build, scan entries added or lost (one per combination of bound positions), candidates, pair comparisons, operator visits and emitted occurrences. An ordinary cursor fallback counts the triples and pairs it reads. Tree comparisons, sizes of terms and the cost of individual scalar functions are not units. |
 | `copied_blocks` | B+ tree nodes copied or allocated by maintenance; the full evaluation itself adds none |
 
+### What a query has returned: `query_history`
+
+`sparql.query_history(snapshot, text, params=None, *, since=None, base=None, now=None, seed=0,
+max_solutions=None)` looks back along the history of `snapshot`: every solution that the query has had, with
+the versions and times in which it came and went. The result is a `QueryHistory` as that of
+[`cg.query_history`](standing-queries.md#what-a-query-has-returned-query_history), with node IDs in its rows. For
+an `ASK`, the spans have no columns: each is a time during which the answer was true.
+
+```python
+work = start.branch()
+for year, change in ((2024, "INSERT DATA { <urn:jo> <urn:has> <urn:permit> }"),
+                     (2026, "DELETE DATA { <urn:jo> <urn:has> <urn:permit> }")):
+    sparql.update(work, change)
+    now = work.commit(change, timestamp=year)
+held = sparql.query_history(now, "ASK { <urn:jo> <urn:has> <urn:permit> }")
+assert [(span.since_time, span.until_time) for span in held.spans] == [(2024, 2026)]
+```
+
 ## Updates
 
 `sparql.update(graph, text, *, base=None, now=None, seed=0, max_solutions=None)` applies an

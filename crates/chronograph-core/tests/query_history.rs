@@ -5,7 +5,7 @@ mod common;
 use std::collections::{BTreeMap, HashMap};
 
 use chronograph_core::{
-    Error, Graph, QueryHistory, Snapshot, Value, VersionId, merge, query, query_history,
+    Error, Graph, QueryHistory, Snapshot, Value, VersionId, merge, query, query_history, sparql,
 };
 use common::{ONE_IN, Rng};
 
@@ -21,15 +21,19 @@ fn versions(tip: &Snapshot) -> Vec<Snapshot> {
     out
 }
 
-/// By the definition: the k-th occurrence of a row is there as long as the result has it k times.
-fn by_definition(line: &[Snapshot], text: &str) -> Vec<(String, VersionId, Option<VersionId>)> {
+/// By the definition: the k-th occurrence of a row is there as long as the result has it k times. `rows`
+/// evaluates the query on one version.
+fn by_definition(
+    line: &[Snapshot],
+    rows: impl Fn(&Snapshot) -> Vec<String>,
+) -> Vec<(String, VersionId, Option<VersionId>)> {
     let mut out = Vec::new();
     // For every row and k: where the run began that has not ended.
     let mut open: HashMap<(String, usize), VersionId> = HashMap::new();
     for version in line {
         let mut counts: HashMap<String, usize> = HashMap::new();
-        for row in query(version, text, &none()).unwrap().rows {
-            *counts.entry(format!("{row:?}")).or_default() += 1;
+        for row in rows(version) {
+            *counts.entry(row).or_default() += 1;
         }
         let ended: Vec<_> = open
             .keys()
@@ -52,7 +56,9 @@ fn by_definition(line: &[Snapshot], text: &str) -> Vec<(String, VersionId, Optio
     out
 }
 
-fn found(history: &QueryHistory) -> Vec<(String, VersionId, Option<VersionId>)> {
+fn found<R: std::fmt::Debug>(
+    history: &QueryHistory<R>,
+) -> Vec<(String, VersionId, Option<VersionId>)> {
     let spans = history.spans.iter();
     let spans = spans.map(|s| (format!("{:?}", s.row), s.since, s.until));
     let mut out: Vec<_> = spans.collect();
@@ -112,10 +118,14 @@ fn a_history_has_the_rows_of_every_version() {
         let tip = random_history(&mut rng, commits, seed % 2 == 0);
         let line = versions(&tip);
         for text in queries {
+            let rows = |version: &Snapshot| {
+                let rows = query(version, text, &none()).unwrap().rows;
+                rows.iter().map(|row| format!("{row:?}")).collect()
+            };
             let history = query_history(&tip, text, &none(), None).unwrap();
             assert_eq!(
                 found(&history),
-                by_definition(&line, text),
+                by_definition(&line, rows),
                 "seed {seed}: {text}"
             );
             let stats = &history.stats;
@@ -143,9 +153,71 @@ fn a_history_has_the_rows_of_every_version() {
             let part = query_history(&tip, text, &none(), Some(since)).unwrap();
             assert_eq!(
                 found(&part),
-                by_definition(&line[from..], text),
+                by_definition(&line[from..], rows),
                 "seed {seed}: {text}"
             );
+        }
+    }
+}
+
+/// The same for SPARQL, with blank nodes, a page, an ASK, and queries that are evaluated on every version.
+#[test]
+fn a_sparql_history_has_the_solutions_of_every_version() {
+    let queries = [
+        "SELECT ?s ?o { ?s <urn:p> ?o }",
+        "SELECT ?o { ?s ?p ?o }",
+        "SELECT ?s (COUNT(*) AS ?n) { ?s ?p ?o } GROUP BY ?s",
+        "SELECT ?s ?t { ?s <urn:p> ?o OPTIONAL { ?o <urn:q> ?t } }",
+        "SELECT ?s { ?s ?p ?o } ORDER BY DESC(?s) LIMIT 2",
+        "ASK { ?s <urn:p> ?o . ?o <urn:q> ?t }",
+        "SELECT ?o { <urn:0> <urn:p>+ ?o }",
+    ];
+    for seed in 0..(24 / ONE_IN) as u64 {
+        let mut rng = Rng::new(seed);
+        let mut g = Graph::new_multi(true);
+        g.commit_at("empty", -5).unwrap();
+        let mut tip = None;
+        for i in 0..5 + rng.below(20) {
+            let mut term = |kinds: u64| match rng.below(kinds) {
+                4 => "_:b".to_string(),
+                i => format!("<urn:{i}>"),
+            };
+            let (s, o) = (term(5), term(5));
+            let p = if i % 3 == 0 { "q" } else { "p" };
+            let update = match rng.below(3) {
+                0 => format!(
+                    "DELETE {{ ?s <urn:{p}> ?o }} WHERE {{ ?s <urn:{p}> ?o . FILTER(?s = <urn:{}>) }}",
+                    i % 4
+                ),
+                _ => format!("INSERT DATA {{ {s} <urn:{p}> {o} }}"),
+            };
+            sparql::update(&mut g, &update, &Default::default()).unwrap();
+            tip = Some(g.commit(""));
+        }
+        let line = versions(&tip.unwrap());
+        let tip = line.last().unwrap();
+        for text in queries {
+            let rows = |version: &Snapshot| match sparql::query(version, text, &Default::default())
+            {
+                Ok(sparql::QueryResult::Solutions(found)) => {
+                    found.rows().iter().map(|row| format!("{row:?}")).collect()
+                }
+                Ok(sparql::QueryResult::Boolean(true)) => vec!["[]".to_string()],
+                Ok(sparql::QueryResult::Boolean(false)) => Vec::new(),
+                other => panic!("{other:?}"),
+            };
+            let history = sparql::query_history(tip, text, &Default::default(), None).unwrap();
+            assert_eq!(
+                found(&history),
+                by_definition(&line, rows),
+                "seed {seed}: {text}"
+            );
+            let stats = &history.stats;
+            assert_eq!(
+                (stats.versions, stats.evaluated == 1),
+                (line.len() as u64, !text.contains('+'))
+            );
+            assert!(history.spans.iter().all(|s| s.since_time == Some(-5)));
         }
     }
 }

@@ -105,6 +105,7 @@ mod rewrite;
 mod savepoint;
 mod sha256;
 pub mod shacl;
+mod spans;
 pub mod sparql;
 mod sssp;
 mod strong;

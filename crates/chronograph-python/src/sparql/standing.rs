@@ -1,12 +1,14 @@
 //! The persistent part of `chronograph.sparql.StandingQuery`.
 
-use chronograph_core::sparql::{QueryChanges, QueryOptions, QueryResult, StandingQuery};
+use chronograph_core::VersionId;
+use chronograph_core::sparql::{self, QueryChanges, QueryOptions, QueryResult, StandingQuery};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 
-use super::{bindings, solution_rows};
+use super::{bindings, node_rows, solution_rows};
 use crate::cancel::Compute;
-use crate::{PySnapshot, arg, cannot_pickle, parse_policy, query::error, to_py_err};
+use crate::standing::{History, history};
+use crate::{IntoPyResult, PySnapshot, arg, cannot_pickle, parse_policy, query::error, to_py_err};
 
 type Changes<'py> = (String, Bound<'py, PyList>, Bound<'py, PyList>);
 
@@ -201,8 +203,39 @@ fn _standing_sparql(
         .map_err(|e| error(text, e))
 }
 
+/// The solutions that a query has had along a history (see ``chronograph.sparql.query_history``).
+#[pyfunction]
+#[pyo3(signature = (snapshot, text, params, since, base, now, seed, max_solutions))]
+#[allow(clippy::too_many_arguments)]
+fn _sparql_query_history<'py>(
+    py: Python<'py>,
+    snapshot: PyRef<'_, PySnapshot>,
+    text: &str,
+    params: Vec<(String, String)>,
+    since: Option<&str>,
+    base: Option<String>,
+    now: Option<String>,
+    #[pyo3(from_py_with = arg::seed)] seed: u64,
+    #[pyo3(from_py_with = arg::max_solutions)] max_solutions: Option<u64>,
+) -> PyResult<History<'py>> {
+    let options = QueryOptions {
+        base,
+        bindings: bindings(params)?,
+        now,
+        seed,
+        max_solutions,
+    };
+    let since = since.map(str::parse::<VersionId>).transpose().py()?;
+    let (s, owned) = (snapshot.inner.clone(), text.to_owned());
+    let found = py
+        .compute(move || sparql::query_history(&s, &owned, &options, since))?
+        .map_err(|e| error(text, e))?;
+    history(py, found, |rows| node_rows(py, rows))
+}
+
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Standing>()?;
+    m.add_function(wrap_pyfunction!(_sparql_query_history, m)?)?;
     m.add_function(wrap_pyfunction!(_standing_sparql, m)?)?;
     Ok(())
 }

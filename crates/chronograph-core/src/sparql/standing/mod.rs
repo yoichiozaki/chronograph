@@ -4,6 +4,7 @@
 
 mod data;
 mod flow;
+mod history;
 mod reads;
 
 use std::collections::BTreeMap;
@@ -23,6 +24,7 @@ use flow::{Delta, State, Values};
 use reads::Reads;
 
 pub(super) use data::{Access, Scan};
+pub use history::query_history;
 
 type Id = Arc<str>;
 type Name = Option<Id>;

@@ -102,7 +102,7 @@ use store::{GraphSel, Store, Tid};
 
 pub(crate) use change::append;
 pub use results::{QueryResult, Solutions};
-pub use standing::{QueryChanges, StandingQuery, StandingStats, standing_query};
+pub use standing::{QueryChanges, StandingQuery, StandingStats, query_history, standing_query};
 pub use update::UpdateStats;
 
 /// The result of the functions that recurse along the nesting of a query: the error is behind a

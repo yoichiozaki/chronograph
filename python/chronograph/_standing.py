@@ -8,12 +8,15 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
-from typing import Literal, NoReturn
+from typing import TYPE_CHECKING, Literal, NoReturn
 
 from chronograph._errors import _ExactPickle
 from chronograph._native import Snapshot, _query_history, _standing_query, _StandingQuery
 from chronograph._query import QueryResult
 from chronograph._types import AttrInput, AttrValue, HistoryStats, StandingStats
+
+if TYPE_CHECKING:
+    from chronograph._native import _QueryHistory
 
 __all__ = ["QueryChanges", "QueryHistory", "RowSpan", "StandingQuery", "query_history", "standing_query"]
 
@@ -223,6 +226,12 @@ class QueryHistory(_ExactPickle):
     stats: HistoryStats = field(compare=False)
 
 
+def _history(found: _QueryHistory) -> QueryHistory:
+    columns, rows, spans, stats = found
+    lines = (RowSpan(row, *span) for row, span in zip(rows, spans, strict=True))
+    return QueryHistory(tuple(columns), tuple(lines), stats)
+
+
 def query_history(
     snapshot: Snapshot,
     text: str,
@@ -252,6 +261,4 @@ def query_history(
         for span in history.spans:
             print(span.row, span.since_time, span.until_time)
     """
-    columns, rows, spans, stats = _query_history(snapshot, text, params, since)
-    found = (RowSpan(row, *span) for row, span in zip(rows, spans, strict=True))
-    return QueryHistory(tuple(columns), tuple(found), stats)
+    return _history(_query_history(snapshot, text, params, since))

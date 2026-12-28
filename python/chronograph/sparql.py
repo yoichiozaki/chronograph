@@ -34,6 +34,7 @@ from chronograph._native import (
     Snapshot,
     _sparql_boolean,
     _sparql_query,
+    _sparql_query_history,
     _sparql_solutions,
     _sparql_update,
     _standing_sparql,
@@ -41,6 +42,7 @@ from chronograph._native import (
     _watched,
 )
 from chronograph._query import _index
+from chronograph._standing import QueryHistory, _history
 from chronograph._types import Mode, Policy, StandingSparqlStats
 
 __all__ = [
@@ -52,6 +54,7 @@ __all__ = [
     "Triples",
     "UpdateResult",
     "query",
+    "query_history",
     "standing_query",
     "to_json",
     "to_xml",
@@ -377,6 +380,36 @@ def standing_query(
     if isinstance(now, datetime.datetime):
         now = now.isoformat()
     return StandingQuery(_standing_sparql(snapshot, text, bindings, base, now, seed, max_solutions, policy))
+
+
+def query_history(
+    snapshot: Snapshot,
+    text: str,
+    params: Mapping[str, Param] | None = None,
+    *,
+    since: str | None = None,
+    base: str | None = None,
+    now: datetime.datetime | str | None = None,
+    seed: SupportsIndex = 0,
+    max_solutions: SupportsIndex | None = None,
+) -> QueryHistory:
+    """The solutions that a ``SELECT`` has had in the versions of a history, each with the versions in which it
+    came and went.
+
+    The versions are those from ``since`` (a version ID; the beginning of the history if omitted) to
+    ``snapshot``, along the line of parents, and the result is what running :func:`query` on every one of
+    them gives, as :func:`chronograph.query_history` describes it. The rows of its spans hold node IDs, and
+    ``None`` for a variable without a value. For an ``ASK``, the spans have no columns: each is a time during
+    which the answer was true.
+
+    One :func:`standing_query` with the dynamic policy moves along the history, so the cost follows what
+    the commits have changed. Options and errors as for :func:`query`, also if it fails on one version only;
+    :class:`~chronograph.LineageError` for a ``since`` that is not in the history of ``snapshot``.
+    """
+    bindings = [_param(k, v) for k, v in rdf._entries("params", params)]
+    if isinstance(now, datetime.datetime):
+        now = now.isoformat()
+    return _history(_sparql_query_history(snapshot, text, bindings, since, base, now, seed, max_solutions))
 
 
 def to_json(result: Solutions | bool) -> str:

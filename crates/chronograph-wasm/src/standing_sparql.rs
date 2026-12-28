@@ -2,12 +2,14 @@
 //! standing query. Values of the feed are RDF node IDs, or null for an unbound variable.
 
 use chronograph_core::Snapshot;
-use chronograph_core::sparql::{QueryChanges, Solutions, StandingQuery};
+use chronograph_core::rdf::Term;
+use chronograph_core::sparql::{self, QueryChanges, Solutions, StandingQuery};
 
 use crate::api::{policy, query_error};
 use crate::args::Args;
 use crate::convert::{ApiError, uint};
 use crate::json::{Json, obj};
+use crate::standing;
 
 pub(crate) fn build(s: &Snapshot, a: &Args<'_>) -> Result<StandingQuery, ApiError> {
     let text = a.str("query")?;
@@ -51,19 +53,23 @@ pub(crate) fn summary(handle: u64, q: &StandingQuery) -> Json {
     ])
 }
 
+fn row(r: &[Option<Term>]) -> Json {
+    let id = |t: &Option<Term>| t.as_ref().map_or(Json::Null, |t| Json::Str(t.to_node_id()));
+    Json::Arr(r.iter().map(id).collect())
+}
+
 fn rows(s: &Solutions) -> Json {
-    Json::Arr(
-        s.rows()
-            .iter()
-            .map(|r| {
-                Json::Arr(
-                    r.iter()
-                        .map(|t| t.as_ref().map_or(Json::Null, |t| Json::Str(t.to_node_id())))
-                        .collect(),
-                )
-            })
-            .collect(),
-    )
+    Json::Arr(s.rows().iter().map(|r| row(r)).collect())
+}
+
+/// `sparql_query_history` (the fields of `sparql_query` for the query, and `since`), like
+/// `query_history` with node IDs in the rows.
+pub(crate) fn history(s: &Snapshot, a: &Args<'_>) -> Result<Json, ApiError> {
+    let text = a.str("query")?;
+    let (options, since) = (crate::sparql::query_options(a)?, standing::since(a)?);
+    let found = sparql::query_history(s, text, &options, since);
+    let found = found.map_err(|e| query_error(text, e))?;
+    Ok(standing::history_json(&found, |r| row(r)))
 }
 
 pub(crate) fn changes(c: &QueryChanges) -> Json {
@@ -117,5 +123,20 @@ mod tests {
             r#"{"op":"sparql_query","snapshot":3,"query":"SELECT ?o { <urn:a> <urn:p> ?o }"}"#,
         );
         assert_eq!(result, fresh);
+
+        // The link is there with the first version, and gone with the second.
+        let query = r#""query":"SELECT ?o { <urn:a> <urn:p> ?o }"}"#;
+        let request = format!(r#"{{"op":"sparql_query_history","snapshot":3,{query}"#);
+        let history = ok(&mut s, &request);
+        let Json::Arr(spans) = history.at("spans") else {
+            panic!("{}", history.to_text())
+        };
+        assert_eq!(history.at("columns").to_text(), r#"["o"]"#);
+        assert_eq!(
+            (spans.len(), spans[0].at("row").to_text()),
+            (1, r#"["urn:b"]"#.into())
+        );
+        assert_eq!(spans[0].at("until"), moved.at("version"));
+        assert_eq!(history.at("stats").at("incremental").to_text(), "1");
     }
 }
