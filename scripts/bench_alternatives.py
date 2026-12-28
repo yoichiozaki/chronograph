@@ -1622,14 +1622,11 @@ def birthdays(size: Size) -> list[str]:
     rng, count = random.Random(8), max(2, size.people // 100)
     out = []
     for branch in range(min(count, 20)):
-        lines = []
-        for person in range(branch, size.people, count)[:10]:
-            subject = f":p{person}"
-            lines.append(
-                f"DELETE {{ {subject} :age ?a }} INSERT {{ {subject} :age {rng.randrange(18, 70)} }} "
-                f"WHERE {{ {subject} :age ?a }}"
-            )
-        out.append(f"PREFIX : <{EX}> " + " ;\n".join(lines))
+        ages = " ".join(f"(:p{who} {rng.randrange(18, 70)})" for who in range(branch, size.people, count)[:10])
+        out.append(
+            f"PREFIX : <{EX}> DELETE {{ ?who :age ?age }} INSERT {{ ?who :age ?new }} "
+            f"WHERE {{ VALUES (?who ?new) {{ {ages} }} ?who :age ?age }}"
+        )
     return out
 
 
