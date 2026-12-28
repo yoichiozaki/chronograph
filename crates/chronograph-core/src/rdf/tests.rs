@@ -304,3 +304,27 @@ fn a_turtle_document_round_trips_through_canonical_nquads() {
     let again = snap(&ttl, Format::Turtle);
     assert_eq!(again.content_digest(), s.content_digest(), "{ttl}");
 }
+
+#[test]
+fn nested_property_lists_line_up() {
+    let doc = r#"@prefix ex: <http://ex/> .
+
+ex:a ex:p ex:b ;
+    ex:q [
+        ex:r 1 ;
+        ex:s [
+            ex:t 2 ;
+            ex:u 3
+        ]
+    ] .
+
+[
+    ex:v 4 ;
+    ex:w 5
+] .
+"#;
+    let mut prefixes = Prefixes::new();
+    prefixes.insert("ex", "http://ex/").unwrap();
+    let written = serialize(&snap(doc, Format::Turtle), Format::Turtle, &prefixes).unwrap();
+    assert_eq!(written, doc);
+}

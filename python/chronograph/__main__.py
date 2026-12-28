@@ -1,5 +1,6 @@
 """Command line: ``python -m chronograph serve PATH`` serves a repository over HTTP, and
-``python -m chronograph gc PATH`` deletes the commits that no ref reaches."""
+``python -m chronograph gc PATH`` deletes the commits that no ref reaches. ``text``, ``diff`` and ``merge``
+are for graphs in files, as Git keeps them."""
 
 from __future__ import annotations
 
@@ -10,8 +11,11 @@ import os
 import socket
 import sys
 from collections.abc import Sequence
+from pathlib import Path
+from typing import NoReturn
 
 import chronograph as cg
+from chronograph import _files, shacl
 
 #: Seconds an interrupted server waits for the requests it is executing (ref updates included).
 DRAIN_SECONDS = 30.0
@@ -19,9 +23,22 @@ DRAIN_SECONDS = 30.0
 #: The environment variable that holds the token unless ``--token-env`` names another.
 TOKEN_VARIABLE = "CHRONOGRAPH_TOKEN"
 
+#: The exit status of ``merge`` for a failure. Git takes up to 128 for a number of conflicts.
+MERGE_FAILED = 129
+
+
+class _Parser(argparse.ArgumentParser):
+    """Exits with the status ``failure`` if the arguments are wrong."""
+
+    failure = 2
+
+    def error(self, message: str) -> NoReturn:
+        self.print_usage(sys.stderr)
+        self.exit(self.failure, f"{self.prog}: error: {message}\n")
+
 
 def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = _Parser(
         prog="python -m chronograph",
         description="Chronograph command line tools.",
     )
@@ -88,6 +105,64 @@ def _parser() -> argparse.ArgumentParser:
         "--json",
         action="store_true",
         help="print the report as a JSON object, with the IDs of the commits deleted",
+    )
+    reading = _Parser(add_help=False)
+    reading.add_argument(
+        "--format", metavar="NAME", help="the format of the files, if their names do not tell: turtle, ntriples, ..."
+    )
+    reading.add_argument("--base", metavar="IRI", dest="iri", help="the base of relative IRIs in the files")
+    text = commands.add_parser(
+        "text",
+        parents=[reading],
+        help="print a graph with a line per statement",
+        description=(
+            "Print what an RDF document or a snapshot file says, a line per statement in a fixed order. Equal graphs "
+            "give equal lines, whatever the order and the layout of the file. As the textconv of a diff driver, this "
+            "makes `git diff` show what has changed in the graph."
+        ),
+    )
+    text.add_argument("file")
+    diff = commands.add_parser(
+        "diff",
+        parents=[reading],
+        help="print what two graphs in files do not have in common",
+        description=(
+            "Print the statements that only one of two files has, after - or +. The exit status is 0 if the graphs are "
+            "equal, 1 if they are not, and 2 if there was a problem."
+        ),
+    )
+    diff.add_argument("old")
+    diff.add_argument("new")
+    merge = commands.add_parser(
+        "merge",
+        parents=[reading],
+        help="merge two graphs in files that go back to a third one",
+        description=(
+            "Merge what OTHER has changed since BASE into CURRENT, as `git merge-file` does it with lines, and write "
+            "the result to CURRENT. The exit status is the number of conflicts, at most 127, or 129 if there was a "
+            "problem. What is in conflict stays as in CURRENT and is listed at the top of the file and on the standard "
+            "error. If one of the files is no graph, their lines are merged by Git."
+        ),
+    )
+    merge.failure = MERGE_FAILED
+    merge.add_argument("current")
+    merge.add_argument("before", metavar="base")
+    merge.add_argument("other")
+    merge.add_argument("-p", "--stdout", action="store_true", help="print the result instead of writing it to CURRENT")
+    sides = merge.add_mutually_exclusive_group()
+    for side, what in (
+        ("ours", "take the version of CURRENT for what is in conflict"),
+        ("theirs", "take the version of OTHER for what is in conflict"),
+        ("union", "take the values of both sides, where both have replaced a value of a property"),
+    ):
+        sides.add_argument(f"--{side}", dest="favor", action="store_const", const=side, help=what)
+    merge.add_argument(
+        "--shapes",
+        metavar="FILE",
+        help="an RDF document with SHACL shapes: a violation that is new with the merge counts as a conflict",
+    )
+    merge.add_argument(
+        "--path", metavar="NAME", help="the name of the file for messages and to tell its format, %%P in Git"
     )
     return parser
 
@@ -161,8 +236,63 @@ def _gc(args: argparse.Namespace) -> int:
     return 0
 
 
+def _print(data: bytes) -> None:
+    """Text for Git and other programs: UTF-8 with the line ends as they are, also on Windows."""
+    sys.stdout.flush()
+    sys.stdout.buffer.write(data)
+    sys.stdout.buffer.flush()
+
+
+def _lines(lines: list[str]) -> bytes:
+    return "".join(line + "\n" for line in lines).encode()
+
+
+def _text(args: argparse.Namespace) -> int:
+    _print(_lines(_files.text(_files.read(args.file, format=args.format), base=args.iri)))
+    return 0
+
+
+def _diff(args: argparse.Namespace) -> int:
+    old, new = (_files.read(path, format=args.format) for path in (args.old, args.new))
+    changes = _files.diff(old, new, base=args.iri)
+    _print(_lines(changes))
+    return 1 if changes else 0
+
+
+def _merge(args: argparse.Namespace) -> int:
+    name = args.path or args.current
+    ours = _files.read(args.current, name, args.format)
+    base, theirs = (_files.Document(name, Path(path).read_bytes(), ours.format) for path in (args.before, args.other))
+    try:
+        shapes = None if args.shapes is None else shacl.Shapes(Path(args.shapes))
+        merged = _files.merge(ours, base, theirs, favor=args.favor, shapes=shapes, iri=args.iri)
+    except cg.ChronographError as exc:
+        lines = _files.merge_lines(ours, base, theirs)
+        if lines is None:
+            raise
+        print(f"{exc}\n{name}: merged line by line instead", file=sys.stderr)
+        merged = lines
+    for conflict in merged.conflicts:
+        print(f"{name}: conflict: {conflict}", file=sys.stderr)
+    if args.stdout:
+        _print(merged.data)
+    else:
+        Path(args.current).write_bytes(merged.data)
+    return min(len(merged.conflicts), 127)
+
+
+def _with_files(args: argparse.Namespace) -> int:
+    try:
+        return {"text": _text, "diff": _diff, "merge": _merge}[args.command](args)
+    except (cg.ChronographError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return MERGE_FAILED if args.command == "merge" else 2
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parser().parse_args(argv)
+    if args.command in ("text", "diff", "merge"):
+        return _with_files(args)
     return _gc(args) if args.command == "gc" else _serve(args)
 
 

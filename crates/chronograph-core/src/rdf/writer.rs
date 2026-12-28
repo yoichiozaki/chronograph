@@ -274,7 +274,7 @@ impl<'d> Writer<'d> {
                 } else {
                     self.out.push_str("[\n");
                     self.indent(level + 1);
-                    self.predicate_objects(&rows, level + 1);
+                    self.predicate_objects(&rows, level);
                     self.out.push('\n');
                     self.indent(level);
                     self.out.push(']');
@@ -318,7 +318,7 @@ impl<'d> Writer<'d> {
             if shape == Shape::Free {
                 self.out.push_str("[\n");
                 self.indent(level + 1);
-                self.predicate_objects(rows, level + 1);
+                self.predicate_objects(rows, level);
                 self.out.push('\n');
                 self.indent(level);
                 self.out.push_str("] .\n");

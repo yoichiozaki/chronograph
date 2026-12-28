@@ -6,7 +6,7 @@ from bisect import bisect_left
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import cached_property
-from typing import Any
+from typing import Any, Literal
 
 from chronograph._errors import NodeNotFoundError
 from chronograph._interop import _text
@@ -69,10 +69,16 @@ class CsrArrays:
 
 
 def _arrays(
-    nodes: tuple[str, ...], indptr: bytes, indices: bytes, weights: bytes, kind: str, directed: bool, reverse: bool
+    nodes: tuple[str, ...],
+    indptr: bytes,
+    indices: bytes,
+    weights: bytes,
+    kind: Literal["Q", "d"],
+    directed: bool,
+    reverse: bool,
 ) -> CsrArrays:
-    views = (memoryview(indptr).cast("q"), memoryview(indices).cast("i"), memoryview(weights).cast(kind))
-    return CsrArrays(nodes, *views, directed, reverse)
+    values: Any = memoryview(weights).cast(kind)
+    return CsrArrays(nodes, memoryview(indptr).cast("q"), memoryview(indices).cast("i"), values, directed, reverse)
 
 
 def to_csr(snapshot: Snapshot, *, weight: str | None = None, reverse: bool = False) -> CsrArrays:

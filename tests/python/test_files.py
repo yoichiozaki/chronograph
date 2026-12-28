@@ -1,0 +1,372 @@
+"""Graphs in files: ``python -m chronograph text``, ``diff`` and ``merge``, and what Git does with them."""
+
+from __future__ import annotations
+
+import os
+import random
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+import chronograph as cg
+from chronograph import _files, rdf, shacl
+
+HEAD = "@prefix ex: <http://ex/> .\n@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .\n"
+ZOO = f"""# The animals of the zoo.
+{HEAD}
+# Big cats
+ex:leo a ex:Lion ;
+    ex:age 7 ;   # since spring
+    ex:livesIn ex:savanna .
+
+ex:tina a ex:Tiger ;
+    ex:age 4 .
+
+ex:savanna a ex:Enclosure .
+"""
+
+
+def run(*args: str | Path, status: int = 0, cwd: Path | None = None) -> tuple[str, str]:
+    """The output and the messages of ``python -m chronograph``."""
+    command = [sys.executable, "-m", "chronograph", *map(str, args)]
+    done = subprocess.run(command, capture_output=True, cwd=cwd, encoding="utf-8", env=dict(os.environ, PYTHONUTF8="1"))
+    if done.returncode != status:
+        raise AssertionError(f"status {done.returncode}, not {status}: {done.stdout}\n{done.stderr}")
+    return done.stdout, done.stderr
+
+
+def document(text: str, format: str = "turtle") -> _files.Document:
+    return _files.Document("zoo.ttl", text.encode(), format)
+
+
+def merged(ours: str, base: str, theirs: str, **options: object) -> tuple[str, list[str]]:
+    data, conflicts = _files.merge(*map(document, (ours, base, theirs)), **options)  # type: ignore[arg-type]
+    return data.decode(), conflicts
+
+
+class Files(unittest.TestCase):
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.directory = Path(directory.name)
+
+    def write(self, name: str, content: str | bytes) -> Path:
+        path = self.directory / name
+        path.write_bytes(content.encode() if isinstance(content, str) else content)
+        return path
+
+    def test_equal_graphs_have_equal_lines(self) -> None:
+        zoo = self.write("zoo.ttl", ZOO)
+        lines, _ = run("text", zoo)
+        self.assertEqual(
+            lines.splitlines(),
+            [
+                'ex:leo ex:age "7"^^xsd:integer .',
+                "ex:leo ex:livesIn ex:savanna .",
+                "ex:leo rdf:type ex:Lion .",
+                "ex:savanna rdf:type ex:Enclosure .",
+                'ex:tina ex:age "4"^^xsd:integer .',
+                "ex:tina rdf:type ex:Tiger .",
+            ],
+        )
+        again = self.write("again.nt", rdf.serialize(rdf.parse(zoo), "ntriples"))
+        self.assertEqual(run("diff", zoo, again), ("", ""))
+
+    def test_a_diff_has_the_statements_that_changed(self) -> None:
+        old = self.write("old.ttl", ZOO)
+        new = self.write(
+            "new.ttl", ZOO.replace("ex:age 7", "ex:age 8").replace("ex:tina a ex:Tiger ;\n    ex:age 4 .", "")
+        )
+        changes, _ = run("diff", old, new, status=1)
+        self.assertEqual(
+            changes.splitlines(),
+            [
+                '- ex:leo ex:age "7"^^xsd:integer .',
+                '+ ex:leo ex:age "8"^^xsd:integer .',
+                '- ex:tina ex:age "4"^^xsd:integer .',
+                "- ex:tina rdf:type ex:Tiger .",
+            ],
+        )
+        _, message = run("diff", old, self.write("broken.ttl", "ex:a"), status=2)
+        self.assertIn("broken.ttl: RDF syntax error at line 1", message)
+        _, message = run("diff", old, self.write("zoo.txt", ZOO), status=2)
+        self.assertIn("cannot tell the format of", message)
+        self.assertEqual(run("diff", "--format", "turtle", old, self.directory / "zoo.txt")[0], "")
+
+    def test_snapshot_files(self) -> None:
+        g = cg.Graph(directed=True)
+        g.add_node("shop", {"price": 10, "名": "店"})
+        g.add_nodes(["depot", "kiosk"])
+        g.add_edge("depot", "shop", 5, {"road": "A1"})
+        base = g.commit("base")
+        left, right = base.branch(), base.branch()
+        left.set_node_attr("shop", "price", 12)
+        left.set_weight("depot", "shop", 6)
+        right.set_node_attr("shop", "price", 9)
+        right.remove_node("kiosk")
+        files = [
+            self.write(name, s.to_bytes())
+            for name, s in (("ours", left.commit("left")), ("base", base), ("theirs", right.commit("right")))
+        ]
+        self.assertEqual(
+            run("text", files[1])[0].splitlines(),
+            [
+                "directed graph",
+                'node "depot"',
+                'node "kiosk"',
+                'node "shop" {"price": 10, "名": "店"}',
+                'edge "depot" -> "shop" 5 {"road": "A1"}',
+            ],
+        )
+        changes, _ = run("diff", files[1], files[2], status=1)
+        self.assertEqual(
+            changes.splitlines(),
+            ['- node "kiosk"', '- node "shop" {"price": 10, "名": "店"}', '+ node "shop" {"price": 9, "名": "店"}'],
+        )
+        _, message = run("merge", *files, status=1)
+        self.assertIn("node 'shop': attribute 'price' 10 has become 12 in ours and 9 in theirs", message)
+        result = cg.load(files[0])
+        self.assertEqual((result.node_attr("shop", "price"), result.weight("depot", "shop")), (12, 6))
+        self.assertEqual((result.has_node("kiosk"), result.message), (False, "left"))
+        run("merge", "--theirs", *files)
+        self.assertEqual(cg.load(files[0]).node_attr("shop", "price"), 9)
+        _, message = run("merge", "--union", *files, status=129)
+        self.assertIn("--union is for RDF", message)
+
+    def test_a_merge_with_an_empty_base(self) -> None:
+        """What Git gives for a file that both sides have added."""
+        g = cg.Graph(directed=False)
+        g.add_node("a")
+        one = self.write("one", g.commit("one").to_bytes())
+        g.add_node("b")
+        other = self.write("other", g.commit("other").to_bytes())
+        run("merge", one, self.write("empty", ""), other)
+        self.assertEqual(cg.load(one).nodes(), ["a", "b"])
+        self.assertEqual(
+            rdf.triples(rdf.parse(merged(ZOO, "", HEAD + "ex:a ex:p ex:b .\n")[0], "turtle"))[0].object, "http://ex/b"
+        )
+
+    def test_edits_of_different_statements_keep_the_text_of_both(self) -> None:
+        ours = ZOO.replace("ex:age 4 .", "ex:age 5 .")
+        theirs = ZOO.replace("# Big cats", "# Lions first").replace("ex:savanna a", "ex:savanna ex:size 3 ; a")
+        text, conflicts = merged(ours, ZOO, theirs)
+        self.assertEqual(conflicts, [])
+        self.assertEqual(text, theirs.replace("ex:age 4 .", "ex:age 5 ."))
+
+    def test_two_statements_added_at_one_place(self) -> None:
+        """Where lines are in conflict and nothing is wrong."""
+        ours, theirs = (f"{ZOO}\n# {name}\nex:{name} a ex:Bear .\n" for name in ("anna", "bert"))
+        text, conflicts = merged(ours, ZOO, theirs)
+        self.assertEqual(conflicts, [])
+        self.assertEqual(text, f"{ours}\n# bert\nex:bert a ex:Bear .\n")
+
+    def test_a_statement_that_both_have_changed_is_written_anew(self) -> None:
+        ours = ZOO.replace("ex:age 7 ;", "ex:age 8 ;")
+        theirs = ZOO.replace("ex:livesIn ex:savanna .", 'ex:livesIn ex:savanna ; ex:born "2019-05-01"^^xsd:date .')
+        text, conflicts = merged(ours, ZOO, theirs)
+        self.assertEqual(conflicts, [])
+        head, _, rest = text.partition("# Big cats\n")
+        self.assertEqual(head, ZOO.partition("# Big cats\n")[0])
+        self.assertTrue(rest.startswith("ex:leo a ex:Lion ;\n    ex:age 8 ;\n    ex:born"))
+        self.assertTrue(rest.endswith(ZOO.partition("ex:savanna .\n")[2]))
+
+    def test_a_value_that_both_have_replaced(self) -> None:
+        ours, theirs = ZOO.replace("ex:age 7", "ex:age 8"), ZOO.replace("ex:age 7", "ex:age 9")
+        text, conflicts = merged(ours, ZOO, theirs)
+        line = 'ex:leo ex:age: "7"^^xsd:integer has become "8"^^xsd:integer in ours and "9"^^xsd:integer in theirs'
+        self.assertEqual((conflicts, text), ([line], f"# CONFLICT {line}\n{ours}"))
+        self.assertEqual(merged(ours, ZOO, theirs, favor="ours"), (ours, []))
+        self.assertEqual(merged(ours, ZOO, theirs, favor="theirs"), (theirs, []))
+        both, conflicts = merged(ours, ZOO, theirs, favor="union")
+        self.assertEqual(conflicts, [])
+        ages = {t.object for t in rdf.triples(rdf.parse(both, "turtle")) if t[:2] == ("http://ex/leo", "http://ex/age")}
+        self.assertEqual({rdf.value(age) for age in ages}, {8, 9})
+        # Removed by one side and replaced by the other one.
+        text, conflicts = merged(ZOO.replace("ex:age 4", "ex:age 5"), ZOO, ZOO.replace(";\n    ex:age 4", ""))
+        self.assertEqual(len(conflicts), 1)
+        self.assertIn("in ours and no value in theirs", conflicts[0])
+
+    def test_blank_nodes_go_with_what_has_led_to_them(self) -> None:
+        shape = HEAD + "ex:S ex:property [ ex:path ex:name ; ex:min {} ] .\nex:T ex:p ex:o .\n"
+        ours, base, theirs = (shape.format(n) for n in (2, 1, 3))
+        for favor, text in (("ours", ours), ("theirs", theirs)):
+            self.assertEqual(merged(ours, base, theirs, favor=favor), (text, []))
+        _, conflicts = merged(ours, base, theirs)
+        self.assertEqual(len(conflicts), 1)
+
+    def test_shapes_say_what_is_wrong_with_a_merge(self) -> None:
+        shapes = shacl.Shapes(
+            """@prefix sh: <http://www.w3.org/ns/shacl#> . @prefix ex: <http://ex/> .
+            ex:Animal sh:targetClass ex:Lion, ex:Tiger ;
+                sh:property [ sh:path ex:livesIn ; sh:maxCount 1 ; sh:message "an animal lives in one place" ] ."""
+        )
+        ours = ZOO.replace("ex:age 4 .", "ex:age 4 ; ex:livesIn ex:savanna .")
+        theirs = ZOO.replace("ex:age 4 .", "ex:age 4 ; ex:livesIn ex:jungle .")
+        self.assertEqual(merged(ours, ZOO, theirs)[1], [])
+        text, conflicts = merged(ours, ZOO, theirs, shapes=shapes)
+        [conflict] = conflicts
+        self.assertTrue(conflict.startswith("ex:tina ex:livesIn: an animal lives in one place (shape "), conflict)
+        self.assertTrue(text.startswith(f"# CONFLICT {conflict}\n"))
+        # What was wrong before is not the fault of the merge.
+        wrong = ours.replace(
+            "ex:livesIn ex:savanna .\n\nex:savanna", "ex:livesIn ex:savanna, ex:jungle .\n\nex:savanna"
+        )
+        self.assertEqual(merged(wrong, wrong, ours, shapes=shapes)[1], [])
+
+    def test_every_merge_says_what_the_merge_of_the_graphs_says(self) -> None:
+        """Random edits of random layouts: the text that comes out has the triples of the three-way rule."""
+        rng = random.Random(7)
+
+        def layout(triples: set[tuple[int, int, int]]) -> str:
+            text, by_subject = HEAD, {s: [t for t in triples if t[0] == s] for s in range(6)}
+            for s, own in by_subject.items():
+                if own and rng.random() < 0.5:
+                    rest = " ;\n    ".join(f"ex:p{p} ex:o{o}" for _, p, o in own)
+                    text += f"\n# {s}\nex:s{s} {rest} .\n"
+                else:
+                    text += "".join(f"ex:s{s} ex:p{p} ex:o{o} . # .\n" for _, p, o in own)
+            return text
+
+        def edited(triples: set[tuple[int, int, int]]) -> set[tuple[int, int, int]]:
+            new = {(rng.randrange(6), rng.randrange(3), rng.randrange(9)) for _ in range(rng.randrange(4))}
+            return {t for t in triples if rng.random() < 0.9} | new
+
+        for _ in range(60):
+            base = {(rng.randrange(6), rng.randrange(3), rng.randrange(9)) for _ in range(rng.randrange(14))}
+            ours, theirs = edited(base), edited(base)
+            text, conflicts = merged(layout(ours), layout(base), layout(theirs), favor="union")
+            found = {(int(s[-1]), int(p[-1]), int(o[-1])) for s, p, o in rdf.triples(rdf.parse(text, "turtle"))}
+            self.assertEqual((found, conflicts), ((ours & theirs) | (ours - base) | (theirs - base), []))
+
+    def test_statements_of_a_document(self) -> None:
+        text = (
+            HEAD
+            + 'PREFIX a.b: <http://ab/>\nBASE <http://base/>\nex:a.b ex:p 1.5, "x . y", """. " .\n""" . # end . \n'
+            + "<#a> ex:q ( 1 2.5 3 ), [ ex:r 'a . b' ]. ex:c ex:p ex:o.# x\n# last\n"
+        )
+        blocks, tail = _files._blocks(text)
+        self.assertEqual("".join(map(str, blocks)) + tail, text)
+        self.assertEqual(
+            [*map(_files._head, blocks)],
+            ["prefix ex", "prefix xsd", "prefix a.b", "base ", "ex:a.b", "<#a>", "ex:c"],
+        )
+        self.assertEqual(tail, "# last\n")
+        blocks, _ = _files._blocks(
+            "ex:g { ex:a ex:p ex:o . ex:b ex:p 'x' {| ex:q 1 |} . }\n{ ex:c ex:p ex:o }\nGRAPH ex:h {}\n"
+        )
+        self.assertEqual(len(blocks), 3)
+
+    def test_files_that_are_no_graphs_are_merged_by_lines(self) -> None:
+        if shutil.which("git") is None:
+            self.skipTest("git is not installed")
+        broken = ZOO.replace("ex:tina a", "ex:tina a a")
+        files = [
+            self.write(name, text)
+            for name, text in (("a.ttl", broken), ("o.ttl", ZOO), ("b.ttl", ZOO + "ex:x ex:p 1 .\n"))
+        ]
+        _, message = run("merge", *files)
+        self.assertIn("a.ttl: merged line by line instead", message)
+        self.assertEqual(files[0].read_text(encoding="utf-8"), broken + "ex:x ex:p 1 .\n")
+
+
+@unittest.skipIf(shutil.which("git") is None, "git is not installed")
+class Git(unittest.TestCase):
+    """A repository of Git that uses the commands."""
+
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(directory.cleanup)
+        self.directory = Path(directory.name)
+        self.git("init", "-q", "-b", "main")
+        for name, value in {
+            "user.name": "Ann",
+            "user.email": "ann@example.org",
+            "commit.gpgsign": "false",
+            "core.autocrlf": "false",
+        }.items():
+            self.git("config", name, value)
+
+    def use_the_commands(self) -> None:
+        """As ``docs/git.md`` says it."""
+        setup = (Path(__file__).parents[2] / "docs" / "git.md").read_text(encoding="utf-8").partition("## Setup")[2]
+        blocks = setup.partition("## Diffs")[0].split("```")
+        configuration, attributes = (block.partition("\n")[2] for block in (blocks[1], blocks[3]))
+        self.assertEqual(configuration.count("git config"), 3)
+        for line in configuration.splitlines():
+            _, _, name, value = shlex.split(line)
+            self.git("config", name, value.replace("python ", f'"{Path(sys.executable).as_posix()}" ', 1))
+        (self.directory / ".git" / "info" / "attributes").write_text(attributes)
+
+    def git(self, *args: str, status: int = 0) -> str:
+        env = dict(os.environ, PYTHONUTF8="1", GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+        done = subprocess.run(["git", *args], capture_output=True, cwd=self.directory, encoding="utf-8", env=env)
+        self.assertEqual(done.returncode, status, (args, done.stdout, done.stderr))
+        return done.stdout + done.stderr
+
+    def commit(self, text: str, message: str = "x") -> None:
+        (self.directory / "zoo.ttl").write_bytes(text.encode())
+        self.git("add", "zoo.ttl")
+        self.git("commit", "-q", "-m", message)
+
+    def branches(self, base: str, ours: str, theirs: str) -> None:
+        self.commit(base)
+        self.git("switch", "-q", "-c", "other")
+        self.commit(theirs)
+        self.git("switch", "-q", "main")
+        self.commit(ours)
+
+    def text(self) -> str:
+        return (self.directory / "zoo.ttl").read_text(encoding="utf-8")
+
+    def test_what_git_refuses_is_merged(self) -> None:
+        ours, theirs = (f"{ZOO}\nex:{name} a ex:Bear .\n" for name in ("anna", "bert"))
+        self.branches(ZOO, ours, theirs)
+        self.assertIn("CONFLICT", self.git("merge", "other", status=1))
+        self.git("merge", "--abort")
+        self.use_the_commands()
+        self.git("merge", "-q", "--no-edit", "other")
+        self.assertEqual(self.text(), f"{ours}\nex:bert a ex:Bear .\n")
+
+    def test_what_git_breaks_is_merged(self) -> None:
+        """Git takes both edits, which are lines apart, and the file is no Turtle afterwards."""
+        far = "".join(f"    ex:note {n} ;\n" for n in range(9))
+        base = ZOO.replace("    ex:age 7 ;", f"{far}    ex:age 7 ;")
+        ours = base.replace("ex:livesIn ex:savanna .", "ex:livesIn ex:savanna ;\n    ex:fed true .")
+        theirs = base.replace("ex:leo a ex:Lion ;\n", "").replace("    ex:note 0 ;\n", "ex:leo ex:note 0 .\nex:leo\n")
+        theirs = theirs.replace("ex:savanna .\n\nex:tina", "ex:savanna .\nex:leo a ex:Lion .\n\nex:tina")
+        self.branches(base, ours, theirs)
+        self.use_the_commands()
+        self.git("merge", "-q", "--no-edit", "other")
+        merged_text = rdf.parse(self.text(), "turtle")
+        self.assertEqual(
+            {*rdf.triples(merged_text)},
+            {*rdf.triples(rdf.parse(ours, "turtle"))} | {*rdf.triples(rdf.parse(theirs, "turtle"))},
+        )
+
+    def test_a_conflict_stops_the_merge(self) -> None:
+        self.branches(ZOO, ZOO.replace("ex:age 7", "ex:age 8"), ZOO.replace("ex:age 7", "ex:age 9"))
+        self.use_the_commands()
+        message = self.git("merge", "other", status=1)
+        self.assertIn('zoo.ttl: conflict: ex:leo ex:age: "7"^^xsd:integer has become', message)
+        self.assertIn("UU zoo.ttl", self.git("status", "--short"))
+        self.assertTrue(self.text().startswith("# CONFLICT ex:leo ex:age: "))
+
+    def test_a_diff_shows_what_has_changed_in_the_graph(self) -> None:
+        self.use_the_commands()
+        self.commit(ZOO, "zoo")
+        order = ZOO.split("\n\n")
+        self.commit("\n\n".join([order[0], *reversed(order[1:])]).replace("ex:age 4", "ex:age 5") + "\n", "reordered")
+        shown = [
+            line
+            for line in self.git("diff", "HEAD~").splitlines()
+            if line[:1] in "+-" and line[:3] not in ("+++", "---")
+        ]
+        self.assertEqual(shown, ['-ex:tina ex:age "4"^^xsd:integer .', '+ex:tina ex:age "5"^^xsd:integer .'])
+
+
+if __name__ == "__main__":
+    unittest.main()

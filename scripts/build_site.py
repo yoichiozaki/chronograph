@@ -82,6 +82,7 @@ GROUPS = [
             ("docs/sparql.md", "SPARQL"),
             ("docs/shacl.md", "SHACL"),
             ("docs/ontology.md", "Ontologies"),
+            ("docs/git.md", "Graphs in Git"),
         ],
     ),
     (
@@ -140,6 +141,7 @@ PAGES = {
     "docs/datalog.md": "docs/datalog.html",
     "docs/shacl.md": "docs/shacl.html",
     "docs/ontology.md": "docs/ontology.html",
+    "docs/git.md": "docs/git.html",
     "docs/wasm.md": "docs/wasm.html",
     "docs/gpu.md": "docs/gpu.html",
     "docs/recipes.md": "docs/recipes.html",

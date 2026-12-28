@@ -13,7 +13,6 @@ from typing import Any
 import chronograph as cg
 from chronograph import algorithms
 
-
 REQUIRE_SCIPY = os.environ.get("CHRONOGRAPH_REQUIRE_SCIPY") == "1"
 
 
@@ -89,7 +88,7 @@ class Arrays(unittest.TestCase):
                 if rng.random() < 0.7:
                     work.set_edge_attr(u, v, "x", rng.choice([rng.random(), rng.randrange(9), math.inf]))
             s = work.commit()
-            value = {(u, v): attrs.get("x", w) for u, v, w, attrs in s.edges(data=True)}
+            value: dict[tuple[str, str], Any] = {(u, v): attrs.get("x", w) for u, v, w, attrs in s.edges(data=True)}
             for reverse in (False, True):
                 for u, v, x in entries(cg.to_csr(s, weight="x", reverse=reverse)):
                     edge = (v, u) if reverse else (u, v)

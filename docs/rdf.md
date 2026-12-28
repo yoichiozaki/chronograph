@@ -339,6 +339,9 @@ except cg.InvalidValueError as error:
     assert "1980" in str(error)
 ```
 
+Documents that live in Git can be compared and merged in the same way, with Chronograph as the driver
+([graphs in Git](git.md)).
+
 Several writers can keep RDF in one ref of a repository. RDF needs a multigraph, so say that for a ref
 that does not exist yet:
 
