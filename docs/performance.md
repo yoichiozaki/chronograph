@@ -3,7 +3,9 @@
 All numbers on this page were measured on the hardware named in each run header and generated from
 saved raw data by `scripts/bench_report.py` (Rust harness), `scripts/bench_python.py --report`
 (Python end to end) and `scripts/bench_library.py --report` (algorithm library); nothing is
-extrapolated. If a section says "not run", there is no measurement behind it.
+extrapolated. If a section says "not run", there is no measurement behind it. Since 2026-12-28 these
+benchmarks and that of the indexes end with the SHA-256 sums of their raw data, and a report refuses files
+that have changed since. The runs quoted here are older and have no sums.
 
 ## Questions
 
@@ -183,7 +185,11 @@ ranges show them.
   (`scenario_digest`); for the schema-1 runs quoted on this page the report compares each
   scenario's edit and commit counts and the oracle's view of it (improved and changed distances,
   component counts) across all documents. `--compare` refuses runs that differ in seeds, flags,
-  machine, generator or plans.
+  machine, generator or plans. A run ends with the SHA-256 sums of its manifest and raw data
+  (`SHA256SUMS`), and a report refuses a file that has another one. It also refuses, in runs without
+  sums as well, times, sizes and counts that no process can have measured, and raw data that contradict
+  themselves: branch→probe is the sum of its phases, the affected fraction the share of the changed
+  distances, and the bytes per retained sibling a share of the bytes that all of them held.
 - **Generator** (seed 20261220): five workloads — `ring` (ring + random
   shortcuts), `grid` (directed grid + local arcs), `components` (ten components; the source reaches
   10%), `hub` (hub ring with spokes and spoke–spoke arcs) and `chain` (weighted chain whose extra
@@ -1650,8 +1656,8 @@ for path witnesses. On the standard profile NetworkX runs only the first 10 scen
 matched comparison uses exactly those scenarios for all three methods, paired by repetition and
 scenario (each run's report prints it). The report refuses any comparison unless every expected
 process (warm-ups included) exists and succeeded, measured the run's plan with the declared
-scenario limits and verified its first scenarios without a mismatch, and no stale process files
-are present; the three runs quoted below pass these checks.
+scenario limits, the same versions and possible times, and verified its first scenarios without a
+mismatch, and no stale process files are present; the three runs quoted below pass these checks.
 
 | Profile | Cohort | B (fresh index) | C (incremental) | D (NetworkX) | D/B | D/C |
 |---|---|---|---|---|---|---|
@@ -1972,11 +1978,12 @@ partition, per-node triangle counts, core numbers, flow value and minimal cut) a
 aborts the process: all 180 processes of the three runs (36,000 scenarios, warm-ups included)
 finished without one. `scripts/bench_indexes.py` writes the speedup table only when every process
 of a run, warm-ups included, succeeded, verified its results and measured its slot (index,
-workload, repetition, seed, generator, the same scenarios in every repetition); otherwise its
-summary lists the problems and no speedups (`--report` re-checks a run directory; the two quoted
-runs pass). Speedup = sum of B / sum of C over the cohort's 100 scenarios in one
-process, median (min–max) over the 5 repetitions; B and C columns are per-scenario percentiles
-pooled over the repetitions; *incremental* is the share of scenarios C completed without a rebuild.
+workload, repetition, seed, generator) in possible times, with the same graph, scenarios and counted
+work in every repetition; otherwise its summary lists the problems and no speedups (`--report`
+re-checks a run directory: the two quoted runs pass, the superseded one whose updates depended on hash
+order does not). Speedup = sum of B / sum of C over the cohort's 100 scenarios in one process, median
+(min–max) over the 5 repetitions; B and C columns are per-scenario percentiles pooled over the
+repetitions; *incremental* is the share of scenarios C completed without a rebuild.
 
 | index | workload | cohort | speedup B/C | B p50 (µs) | C p50 (µs) | C p95 (µs) | incremental |
 |---|---|---|---:|---:|---:|---:|---:|
@@ -2318,7 +2325,8 @@ a matching uses graph edges that share no endpoint, and groups (components, comm
 are compared with their multiplicities and never list a member twice; only then are weights or
 groups compared. A mismatch aborts the run, and the chronograph results of
 the default and the single-thread process must be identical, for the same nonempty set of cases with
-every repetition; otherwise no report is written. NetworkX runs its default code paths:
+every repetition, and both must have timed the adjacency view of the same graph; otherwise no report is
+written. NetworkX runs its default code paths:
 `pagerank` uses SciPy, everything else in the table is pure Python. The compressed adjacency view
 of every snapshot is built before timing; its one-time cost is the last line. The run below was
 checked by the earlier version of these comparisons, whose tolerance check could miss a NaN score
@@ -2390,7 +2398,7 @@ arcs, with the graph already on the device:
 | BFS levels | 198.7 | 30.1 | 6.6× |
 | shortest paths | 885.2 | 51.5 | 17.2× |
 | weak components | 147.0 | 56.3 | 2.6× |
-| PageRank, 30 iterations | 968.3 | 156.1 | 6.2× (`f32`, L1 difference at most 3.11e-7) |
+| PageRank, 30 iterations | 968.3 | 156.1 | 6.2× (`f32`, largest L1 difference 3.11e-7) |
 
 Copying the adjacency to the device each time ("one-shot") took 35.1 / 78.9 / 106.0 / 176.4 ms.
 On 20,000 nodes and 100,000 arcs the GPU gained little (0.98–2.3×): every round reads one word
@@ -3199,7 +3207,7 @@ costs.
   solved 206 times as fast as before.
 - **The basis of the floating-point simplex was always optimal.** No program needed an exact pivot,
   so the exact part was the solution of two systems by lifting and the check of the certificate.
-  HiGHS agreed with every optimum (relative difference at most 8.6e-16).
+  HiGHS agreed with every optimum (relative difference at most 8.4e-16).
 
 **Agreement with HiGHS.** 5,000 random programs of up to 120 variables and constraints: integers,
 tenths, coefficients of 0.001 to 4,000, and networks with coefficients of ±1, with variables and
@@ -3208,7 +3216,10 @@ status and the optimum of 4,927. Its optima differ from the exact ones by at mos
 max(1, |optimum|): relative to a large optimum, absolute for a small one. The largest difference is
 5.14e-8, for the optimum 0.509 of program 4137; none of the others is above 2.2e-8. For the other 73
 programs HiGHS gave none or another answer than the certificate, which the script then checks from the
-definitions, in Python's fractions. 1 program needed the exact simplex, with 9 pivots.
+definitions, in Python's fractions. 1 program needed the exact simplex, with 9 pivots. The two bounds, here
+and for the programs above, are those of a second run (2026-12-28, commit ae9f7de4, the same pivots), which
+subtracts the float of HiGHS from the exact optimum. The first run had rounded the optimum to a float before
+that and so missed 262 of the 730 differences; its bound for the programs above was 8.6e-16.
 
 **Multicommodity flows.** Square grids with capacities 5–30, random commodities whose demands are
 1–6, and unit costs 1–9 for `"min_cost"`. The larger grids were not measured before.
@@ -3467,6 +3478,11 @@ comparisons per run found a difference. The browser column is the page's own tim
   ontologies and then makes 20 incremental updates while it minimizes the conflicts.
 - An export with the entailments counts what it wrote in the graph, for every format alike. That is the
   first SPARQL query on the new version and about 50 ms of the 199.
+- Resolving a conflict takes longer now than in the table. Before and after the change, five alternating runs
+  of 5 repetitions each on a busy machine had medians of 19.0 and 26.4 ms (2026-12-28, Node.js). It asks both
+  versions in SPARQL [what belongs to the triple](ontology-studio.md#how-it-works), and the first SPARQL query
+  on a version takes about 4 ms by itself. Accepting and rejecting are SPARQL updates since then: 3.8 ms for
+  the commit where the edits took 0.05, beside about 6 ms for the content digest in either case.
 - WebAssembly in Chrome took 1.1–1.5 times as long as in Node.js for the same steps (one thread
   in both), and 2.6 times for loading the documents.
 

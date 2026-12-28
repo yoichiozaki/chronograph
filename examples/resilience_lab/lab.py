@@ -1,15 +1,17 @@
 """The lab's pipeline: history, risk assessment, investment planning, product families, and the
 report for the UI.
 
-Every figure in the report comes from Chronograph indexes and algorithms on real snapshots. The
-report is deterministic for given parameters except for the timings (``meta.seconds``,
-``meta.stages``, the ``*_us_*``/``*_seconds_*`` figures of ``engine``, the ``seconds_*``
-figures of ``families.solver`` and ``replay.work.seconds``).
+Every figure in the report comes from Chronograph indexes and algorithms on real snapshots. Two
+reports with the same parameters differ in their timings and, if one process made both, in their
+version IDs; :func:`comparable` gives what they have in common.
 """
 
 from __future__ import annotations
 
+import itertools
+import json
 import math
+import re
 import statistics
 import time
 from collections import Counter, defaultdict
@@ -76,8 +78,9 @@ class Params:
     simulated years the replays pick theirs from, and ``replay_per_kind`` the number of events of
     each hazard replayed with their goods besides the ``top_events`` worst ones. ``budget`` is in
     billion yen; without one (0) nothing is built. ``density`` is a positive finite number, the
-    others are integers: those in :data:`POSITIVE` at least 1, those in :data:`NON_NEGATIVE` at
-    least 0 (``ValueError``)."""
+    others are integers: ``seed`` any, those in :data:`POSITIVE` at least 1, those in
+    :data:`NON_NEGATIVE` at least 0. Everything else, a ``bool`` included, is a ``ValueError``: the
+    command line takes the parameters of every report."""
 
     seed: int = 7
     density: float = 1.0
@@ -93,11 +96,11 @@ class Params:
     replay_per_kind: int = 15
 
     def __post_init__(self) -> None:
-        for least, names in ((1, POSITIVE), (0, NON_NEGATIVE)):
+        for least, names in ((-math.inf, ("seed",)), (1, POSITIVE), (0, NON_NEGATIVE)):
             for name in names:
                 value = getattr(self, name)
-                if not isinstance(value, int):
-                    raise ValueError(f"{name} must be an integer, got {value}")
+                if not isinstance(value, int) or isinstance(value, bool):
+                    raise ValueError(f"{name} must be an integer, got {value!r}")
                 if value < least:
                     raise ValueError(f"{name} must be at least {least}, got {value}")
         check_density(self.density)
@@ -110,6 +113,33 @@ POSITIVE = ("events", "quarter_events", "plan_events", "check_every", "replay_ye
 #: The parameters that may be 0: no stratum floor (strata may stay empty), no exact search, no
 #: investment, only the worst event of each hazard in detail.
 NON_NEGATIVE = ("plan_floor", "exact_limit", "budget", "top_events", "replay_per_kind")
+
+
+#: A version ID: the number of its lineage, which counts the graphs that the process has created, and
+#: that of the version in the lineage.
+VERSION_ID = re.compile(r"\d+(:\d+)")
+
+
+def comparable(report: dict[str, Any]) -> dict[str, Any]:
+    """What every report with the parameters of ``report`` has, in the form of its JSON: all but the
+    timings (``meta.seconds``, ``meta.stages``, ``replay.work.seconds``, the figures of ``engine`` and
+    ``families.solver`` in microseconds and seconds, and the speed-up that ``engine`` derives from
+    them), and the version IDs without the numbers of their lineages."""
+
+    def walk(x: Any) -> Any:
+        if isinstance(x, dict):
+            return {k: walk(v) for k, v in x.items()}
+        if isinstance(x, list):
+            return [walk(v) for v in x]
+        found = VERSION_ID.fullmatch(x) if isinstance(x, str) else None
+        return found[1] if found else x
+
+    out: dict[str, Any] = walk(json.loads(json.dumps(report)))
+    del out["meta"]["seconds"], out["meta"]["stages"], out["replay"]["work"]["seconds"]
+    for part in (out["engine"], out["families"]["solver"]):
+        for name in [k for k in part if "_us_" in k or "seconds_" in k or k == "paired_speedup"]:
+            del part[name]
+    return out
 
 
 def _percentile(values: Sequence[float], q: float) -> float:
@@ -158,23 +188,21 @@ def annual_summary(sample: sampling.Sample, weights: list[float], plan: Plan) ->
     annual loss (EAL, lost pallet-days per year) and its standard error (``None`` if a stratum has a
     single event), the events per year with a loss, the EAL by hazard kind and region and by
     checkpoint span, the exceedance curve (lost pallet-days of one event against the rate of events
-    per year that lose at least as much, largest first) and the losses of the standard return
-    periods."""
+    per year that lose at least as much, largest first, with every loss of the sample) and the losses of
+    the standard return periods, which are those of the curve."""
     lost = [float(plan.lost(i)) for i in range(len(sample.events))]
     curve = sampling.exceedance(weights, lost)
     by_step = [0.0] * len(SPANS)
     for i, row in plan.losses.items():
         for k, u in enumerate(row):
             by_step[k] += weights[i] * u * SPANS[k]
-    step = max(1, len(curve) // 160)
-    thinned = curve[::step] + ([curve[-1]] if curve and (len(curve) - 1) % step else [])
     return {
         "eal": round(sampling.total(weights, lost), 1),
         "eal_se": _error(sample, weights, lost),
         "loss_events_per_year": round(math.fsum(w for w, x in zip(weights, lost, strict=True) if x > 0), 3),
         "by_area": {k: round(v, 1) for k, v in sampling.by_area(sample.events, sample.table, weights, lost).items()},
         "by_step": [round(x, 1) for x in by_step],
-        "curve": [[int(x), round(r, 5)] for x, r in thinned],
+        "curve": [[int(x), r] for x, r in curve],
         "return_levels": {str(t): int(sampling.return_level(curve, t)) for t in RETURN_PERIODS},
     }
 
@@ -194,7 +222,8 @@ def _footprint(fp: Footprint) -> list[Any]:
 def _changes(old: Version, new: Version) -> dict[str, Any]:
     """Lane-level change set between two versions: rows ``[kind, u, v, before, after]`` with kind
     ``add``/``remove``/``capacity``/``minutes`` for lanes, ``supply`` for ``SRC`` arcs and
-    ``demand`` for ``SINK`` arcs (``None`` for absent)."""
+    ``demand`` for ``SINK`` arcs (``None`` for absent). The rows of ``add`` and ``remove`` are about
+    the capacity and end with the minutes, so that either version follows from the other one."""
     cap, tim = cg.diff(old.cap, new.cap), cg.diff(old.time, new.time)
     rows: dict[tuple[str, str, str], list[Any]] = {}
 
@@ -216,6 +245,9 @@ def _changes(old: Version, new: Version) -> dict[str, Any]:
     for u, v, w0, w1 in tim.weight_changes:
         if SRC not in (u, v):
             put("minutes", u, v, w0, w1)
+    for kind, a, b in rows:
+        if kind in ("add", "remove"):
+            rows[kind, a, b].append((new if kind == "add" else old).time.weight(a, b))
     order = {"add": 0, "remove": 1, "capacity": 2, "minutes": 3, "supply": 4, "demand": 5}
     return {
         "added_sites": cap.added_nodes,
@@ -501,6 +533,7 @@ class Lab:
                 ],
                 "steps": steps,
                 "portfolio": list(plan.projects),
+                "changes": [_changes(a, b) for a, b in itertools.pairwise(rounds)],  # of each of them, in this order
                 "spent": plan.cost,
                 "eal_after": round(plan.value, 1),
                 "final_version_id": plan.version.cap.version_id,

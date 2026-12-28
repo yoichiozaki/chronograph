@@ -720,6 +720,10 @@ assert cg.from_arrow(edges, nodes, directed=False).content_digest() == network.c
   ([the exact mapping](semantics.md#arrow-tables)). A column of another type, such as dates or
   decimals, is a `TypeError` that names it before any row is read: leave it out or cast it, for example
   with `roads.with_columns(pl.col("day").cast(pl.String))`. IDs that are numbers are cast the same way.
+- **Python objects in pandas.** A column of `dtype=object` gets its type from what is in the cells, also from
+  the scalars and arrays of NumPy, lists, tuples and dicts, whatever is in what. One without a common type,
+  such as `True` next to `0.5`, is a `TypeError` that names it
+  ([the rules](semantics.md#arrow-tables)).
 - **Errors** in a cell name the row, counted from 0, and the column: `row 17 of the edges, column
   'weight': weight must be nonnegative, got -3`. The first bad row is reported, and no snapshot is made.
   What is wrong with an argument is noticed first, when a record batch reader still has all of its rows.
@@ -1095,7 +1099,11 @@ The stubs describe every member precisely. `chronograph.typing` has the names th
 annotations need: the literal types of arguments and results (`Policy`, `Direction`, `Mode`,
 `ColoringStrategy`, `TspMethod`, ...), a `TypedDict` for the `stats` of every index and exact solver
 (`PathsStats`, `FlowStats`, `DatalogStats`, ...), the steps of an explanation (`DatalogStep`) and the
-tables that `from_arrow` reads (`ArrowStream`).
+tables that `from_arrow` reads (`ArrowStream`). The annotation of a number says what can stand for it: an
+object with `__index__` where it is `SupportsIndex`, as for sizes, seeds and positions, one with
+`__float__` as well where it is `FloatInput`, and nothing else where it is `int`, as for weights. So the
+numbers of NumPy pass a type checker wherever the library takes them. What it returns is an
+`int`, a `float` or a `Fraction`.
 `import chronograph` does not import it. `cg.AttrValue` / `cg.AttrInput` describe attribute values as
 returned and as accepted:
 

@@ -272,6 +272,69 @@ class Pickling(unittest.TestCase):
                         [back] = pickle.loads(pickle.dumps([obj], protocol))
                         self.assertEqual(content(back), content(obj))
 
+    def test_a_pickle_keeps_what_its_objects_share(self) -> None:
+        """What a result or an error has in common with others is one object afterwards, too, as for every other
+        class, and has the bits of its floats."""
+        g = cg.Graph().commit()
+        plain: Any = {"x": [1, {"y": [2.5]}], "y": {"z": [0.5]}}
+        bits: Any = {"x": [NAN, {"y": [NAN]}], "y": {"z": [1, NAN]}}
+        for protocol in range(pickle.HIGHEST_PROTOCOL + 1):
+            for params in (plain, bits):
+                for result in (
+                    cg.query(g, "RETURN $x, $y, $x[0]", params),
+                    cg.execute(g.branch(), "RETURN $x, $y, $x[0]", params),
+                    cg.InvalidValueError("no", ((params["x"], params["y"], params["x"][0]),)),
+                    cg.Conflict(
+                        "attribute", node="a", key="k", base=params["x"], ours=params["y"], theirs=params["x"][0]
+                    ),
+                ):
+
+                    def values(result: Any) -> list[Any]:
+                        if isinstance(result, cg.Conflict):
+                            return [result.base, result.ours, result.theirs]
+                        return list((result.args[1] if isinstance(result, Exception) else result.rows)[0])
+
+                    inside = values(result)
+                    for shared in (
+                        [result, *inside[:2]],
+                        [*inside[:2], result],
+                        [inside[0][1], result, inside[1]["z"]],
+                    ):
+                        with self.subTest(protocol=protocol, kind=type(result).__name__, nan=params is bits):
+                            data = pickle.dumps(shared, protocol)
+                            self.assertEqual(data.isascii(), protocol == 0)
+                            loaded = pickle.loads(data)
+                            self.assertEqual(content(loaded), content(shared))
+                            x, y, _ = values(next(obj for obj in loaded if isinstance(obj, type(result))))
+                            for part in loaded:
+                                if isinstance(part, (list, dict)):
+                                    self.assertEqual(sum(part is other for other in (x, y, x[1], y["z"])), 1)
+                    if protocol == 0 and params is plain:  # nothing is made anew without need
+                        parts = result.__reduce_ex__(0)
+                        assert isinstance(parts, tuple)
+                        self.assertIs(
+                            parts[1] if isinstance(result, Exception) else parts[2],
+                            getattr(result, "args", None) or result.__dict__,
+                        )
+            # Tuples and lists around each other, and an error that its own arguments contain.
+            inner: list[Any] = [NAN]
+            pair = (inner, NAN)
+            inner += [pair, {"pair": pair, "inner": inner}]
+            error = cg.InvalidValueError("no", pair)
+            [back, outer] = pickle.loads(pickle.dumps([error, inner], protocol))
+            again = back.args[1]
+            self.assertIs(again[0], outer)
+            self.assertIs(outer[1], again)
+            self.assertIs(outer[2]["pair"], again)
+            self.assertIs(outer[2]["inner"], outer)
+            self.assertEqual(content([outer[0], again[1]]), content([NAN, NAN]))
+            around: list[Any] = [NAN]
+            error = cg.InvalidValueError("no", around)
+            around += [error, NAN]
+            back = pickle.loads(pickle.dumps(error, protocol))
+            self.assertIs(back.args[1][1], back)
+            self.assertEqual(content(back.args[1][::2]), content([NAN, NAN]))
+
     def test_every_class_can_be_copied_unless_it_is_a_handle(self) -> None:
         """An immutable object is its own copy, and other data has equal ones, also in a container."""
 

@@ -4,6 +4,7 @@ benchmark is run)."""
 from __future__ import annotations
 
 import contextlib
+import copy
 import io
 import json
 import sys
@@ -36,7 +37,7 @@ def index_doc(index: str, workload: str, edges: int, rep: int = 1, scenarios: in
         "edits_per_scenario": 5,
         "policy": "dynamic",
         "verified": True,
-        "cohorts": [{"cohort": c, "records": records} for c in bench_indexes.COHORTS],
+        "cohorts": [{"cohort": c, "records": copy.deepcopy(records)} for c in bench_indexes.COHORTS],
     }
 
 
@@ -132,9 +133,9 @@ class CompleteRuns(unittest.TestCase):
         }
 
     def summary(self, out: Path) -> tuple[bool, str, dict[str, Any]]:
-        with contextlib.redirect_stdout(io.StringIO()):
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             code = bench_indexes.main(["--report", str(out)])
-        ok = bench_indexes.report(out)
+            ok = bench_indexes.report(out)
         self.assertEqual(code, 0 if ok else 1)
         text = (out / "summary.md").read_text(encoding="utf-8")
         return ok, text, json.loads((out / "summary.json").read_text(encoding="utf-8"))
@@ -187,6 +188,41 @@ class CompleteRuns(unittest.TestCase):
             "cores/grid/insert: [2, 3] scenarios in different repetitions",
             "smoke-cores-ring-rep7: not a process of this run",
         )
+
+    def test_impossible_numbers_are_refused(self) -> None:
+        for changes in (
+            {"b_ns": -1000},
+            {"c_ns": 0},
+            {"c_ns": float("inf")},
+            {"c_scanned_edges": -1},
+            {"mode": "rebuild"},  # without a reason
+            {"mode": "none"},
+        ):
+            with self.subTest(changes):
+                docs = self.complete()
+                docs["smoke-cores-ring-rep1"]["cohorts"][1]["records"][0].update(changes)
+                fragment = "smoke-cores-ring-rep1: cohort delete: 1 scenarios with impossible numbers"
+                self.assertInvalid(self.run_dir(docs), fragment)
+
+    def test_repetitions_do_the_same_on_the_same_graph(self) -> None:
+        docs = self.complete()
+        docs["smoke-cores-ring-rep2"]["cohorts"][0]["records"][1]["c_scanned_edges"] = 2
+        docs["smoke-cores-grid-rep1"]["edges"] = 29
+        docs["smoke-cores-grid-rep2"]["vertices"] = 0
+        self.assertInvalid(
+            self.run_dir(docs),
+            "smoke-cores-ring-rep2: cohort insert: 1 scenarios with other work than in another repetition",
+            "smoke-cores-grid-rep1: the graph {'directed': False, 'vertices': 10, 'edges': 29,",
+            "smoke-cores-grid-rep2: an impossible graph {'directed': False, 'vertices': 0, 'edges': 30,",
+        )
+
+    def test_the_graph_is_described_by_the_documents(self) -> None:
+        out = self.run_dir(self.complete())
+        saved = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+        (out / "manifest.json").write_text(json.dumps({**saved, "graph": "10,000,000 vertices"}), encoding="utf-8")
+        _, text, _ = self.summary(out)
+        self.assertIn("Profile `smoke` (10 vertices, 5 edits per scenario, 30 edges requested, ", text)
+        self.assertNotIn("10,000,000", text)
 
     def test_the_control_flow_workload_is_measured_for_dominators_only(self) -> None:
         self.assertEqual(

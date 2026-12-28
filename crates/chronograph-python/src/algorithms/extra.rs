@@ -8,9 +8,9 @@ use core::algorithms as alg;
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 
-use super::advanced::{items, mapping_pairs};
+use super::advanced::mapping;
 use super::{Out, ToPy, group_refs, groups, ids, pair_refs, pairs, refs, snapshot_result};
-use crate::cancel::{self, Compute};
+use crate::cancel::{self, Compute, Objects};
 use crate::{IntoPyResult, PySnapshot, arg, check_id};
 
 // ---------------------------------------------------------------------------------------------
@@ -311,11 +311,10 @@ fn could_be_isomorphic<'py>(
 /// ``{node: str(label)}`` from a mapping of node labels.
 fn node_labels(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Option<HashMap<String, String>>> {
     let Some(obj) = obj else { return Ok(None) };
-    let mut out = HashMap::new();
-    for (node, label) in mapping_pairs(obj, "node_labels")? {
-        out.insert(check_id(&node, "node")?, label.str()?.to_str()?.to_owned());
-    }
-    Ok(Some(out))
+    let labels = mapping(obj, "node_labels", |node, label| {
+        Ok((check_id(node, "node")?, label.str()?.to_str()?.to_owned()))
+    })?;
+    Ok(Some(labels.into_iter().collect()))
 }
 
 /// Weisfeiler-Lehman graph hash (identical to NetworkX 3.5+).
@@ -733,12 +732,13 @@ fn relabel_nodes(
             map.insert(id.to_string(), check_id(&new, "new label")?);
         }
     } else {
-        let pairs = items(mapping)?
+        let entries = cancel::entries(mapping)?
             .ok_or_else(|| PyTypeError::new_err("mapping must be a mapping or a callable"))?;
-        for item in cancel::items(&pairs)? {
-            let item = item?;
-            let old = check_id(&item.get_item(0)?, "old label")?;
-            map.insert(old, check_id(&item.get_item(1)?, "new label")?);
+        let objects = Objects::default();
+        for entry in entries {
+            objects.next(py)?;
+            let (old, new) = entry?;
+            map.insert(check_id(&old, "old label")?, check_id(&new, "new label")?);
         }
     }
     Ok(snapshot_result(

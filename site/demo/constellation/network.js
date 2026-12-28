@@ -81,10 +81,13 @@ class OldTable {
     return this.missing[city] ? null : this.latency[city];
   }
 
+  /** The route to a city, as in `Network.routes`. */
   route(city) {
-    const path = [];
-    for (let node = this.net.satellites + city; node !== NOWHERE; node = this.next[node]) path.push(node);
-    return { city, latency: this.reach(city), path: this.missing[city] && path.length === 1 ? [] : path.reverse(), cut: this.missing[city] > 0 };
+    const way = [];
+    for (let node = this.net.satellites + city; node !== NOWHERE; node = this.next[node]) way.push(node);
+    way.reverse();
+    const whole = this.missing[city] === 0;
+    return { city, latency: this.reach(city), path: whole ? way : [], broken: whole || way.length === 1 ? null : way };
   }
 
   /** The whole table as it is worth now: a node is unreachable if a link on its way is gone. */
@@ -491,7 +494,8 @@ export class Network {
     this.flashes = [];
     /** Links that appear or disappear per second of network time on the main line. */
     this.activity = new Map();
-    this.versions = 0;
+    /** How many versions have been made on all lines, the launch included. */
+    this.versions = 1;
     this.stats = { perVersion: 0, fromScratch: 0, checks: 0, wrong: 0 };
     this.fresh = [];
     const edits = net.ids.map((id) => ({ op: "add_node", id }));
@@ -517,11 +521,11 @@ export class Network {
   get live() {
     return this.version === this.line.last;
   }
-  /** How many versions of the line on display can be opened, besides the launch: those with the numbers
-   * from its `first` to its `last`. */
+  /** How many versions of the line on display can be opened: those with the numbers from its `first` to its
+   * `last`. The launch is one of them, as version 0. */
   get kept() {
     const { first, last } = this.line;
-    return last - Math.max(first, 1) + 1;
+    return last - first + 1;
   }
 
   /** The city that the routes start from: new tables, and latencies recorded anew. */
@@ -704,11 +708,14 @@ export class Network {
 
   /** Loses satellites, `[{ after, satellite }]` as in `Line.fork`: a branch from the version on display,
    * which replaces an earlier branch. It begins when that version was made, so it is the same however
-   * one got there. */
+   * one got there. If all of them are gone in that version, nothing changes, and what is to fail later
+   * on its line still does. */
   lose(losses) {
     const { line, version } = this;
     const gone = new Set(line.losses.slice(0, line.failed(version)).map((l) => l.satellite));
-    const branch = line.fork(version, losses.filter((l) => !gone.has(l.satellite)));
+    const left = losses.filter((l) => !gone.has(l.satellite));
+    if (!left.length) return;
+    const branch = line.fork(version, left);
     if (this.lines.length > 1) this.lines.pop().close();
     this.lines.push(branch);
     this.turn(1);
@@ -763,14 +770,16 @@ export class Network {
     return this.old()?.field() ?? this.read(this.table());
   }
 
-  /** The routes on display, one per target: `{ city, latency, path, cut }`. */
+  /** The routes on display, one per target: `{ city, latency, path, broken }`. Where there is none, `latency` is
+   * `null` and `path` empty. An old table still has the way that led there: that is `broken`, which can be
+   * drawn, but nothing gets through. Otherwise it is `null`. */
   routes() {
     const old = this.old();
     if (old !== null) return this.targets.map((city) => old.route(city));
     const index = this.table();
     return this.targets.map((city) => {
       const { distance, path } = this.cg.call("index_read", { index, node: this.net.cities[city][0] });
-      return { city, latency: distance, path: path?.map((id) => this.numbers.get(id)) ?? [], cut: false };
+      return { city, latency: distance, path: path?.map((id) => this.numbers.get(id)) ?? [], broken: null };
     });
   }
 

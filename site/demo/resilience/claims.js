@@ -68,6 +68,39 @@ export function goodsText(count, { top_events: worst, replay_per_kind: each }) {
   return `the goods were computed for ${plural(count, "event")} only: those with a loss among ${chosen.join(" and ")}, by the demand that is unserved on the day`;
 }
 
+/** What the replay of a single event leaves out if the report does not have its goods. */
+export const coarseText = (count, params) => `its replay shows lanes, sites and cut-off customers, but no goods and not which regions go short: ${goodsText(count, params)}`;
+
+/** What the map of a replay shows, an entry for each thing. `goods` tells whether the report has those of the
+ * timeline, `count` for how many single events it does. */
+export function mapText({ goods, kind }, count, params) {
+  const plan = `<b>With the plan</b> shows the same ${kind === "year" ? "year" : "disaster"} on the network after the investments (<a href="#plan">how they were chosen</a>); green regions`;
+  if (goods) {
+    return [
+      "<b>Dots are goods</b> on their way from the plants (blue) over trunk and depot lanes: the more and the bigger, the more pallets. They show direction and volume, not a time scale.",
+      "<b>Red regions</b> miss part of what they ordered, with the pallets a day that do not arrive. When goods run short the quickest deliveries go first.",
+      `${plan} get what they would miss today.`,
+    ];
+  }
+  return [
+    `<b>No goods</b> are on this map: ${goodsText(count, params)}. It shows the lanes and sites that are damaged, until they are repaired.`,
+    "<b>Red regions</b> have customers whom no plant reaches, with the pallets a day that these ordered. Which regions go short because the remaining lanes are full, only the goods would tell: <i>Not arriving</i> counts that demand, but it is not on the map.",
+    `${plan} would be cut off today.`,
+  ];
+}
+
+/** How a replay was computed. `states` is the number of states of all replays with goods. */
+export function replayText({ goods }, { states }) {
+  const page = "The page only plays the result back; within a strike it draws the order in which lanes break from the event's path, while the model applies the event at once.";
+  if (goods) {
+    return `Every day on which something breaks or is repaired is a commit of the network with the day as its timestamp, so moving along the time axis is <code>as_of(day)</code>.
+          The flow and path indexes followed ${number(states)} such states with <code>at()</code>. The goods are a second computation, from scratch: the quickest way to deliver as much as possible (<code>min_cost_flow</code>).
+          On every state both leave exactly the same demand undelivered. ${page}`;
+  }
+  return `The report has the course of this event: the day on which every lane and site comes back, the demand that does not arrive until then, and the day on which a plant reaches the customers again that were cut off.
+          The flow and path indexes followed the repairs with <code>at()</code>. The goods of its states were not routed. ${page}`;
+}
+
 /** Whether the minimum cuts of the main sample's events that leave capacity short are unique, and what no
  * lane explains. */
 export function cutsText({ shortfall_events: short, unique, unattributed }) {

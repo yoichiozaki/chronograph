@@ -217,6 +217,8 @@ await browserChecks(
     await until(`document.querySelectorAll("#routes tr").length === 8`, "the first version");
     await t.sleep(800);
     check("with reduced motion it waits", (await evaluate(text("clock"))) === "0:00.0" && (await evaluate(text("notice"))) === "Press play to set it in motion.");
+    const counted = await evaluate(`["rate", "rate-unit", "pulse", "pulse-unit", "versions", "kept", "newest"].map((id) => document.getElementById(id).textContent).join("; ")`);
+    check("the launch is a version that can be opened", counted === "1; version can be opened, by time or by number; 1; version to open; 1; 1; 0" && (await evaluate(text("change"))) === "The launch", counted);
     await evaluate(click("#play"));
     await until(`${text("clock")} !== "0:00.0" && ${text("notice")} === ""`, "the start");
     check("and starts when asked", true);
@@ -275,13 +277,13 @@ await browserChecks(
       return evaluate(`(() => { const f = document.getElementById("version"); return { count: ${text("rate")}, unit: ${text("rate-unit")}, kept: ${text("kept")}, newest: ${text("newest")}, min: f.min, max: f.max }; })()`);
     };
     const [asItIs, onBranch] = [await numbers(0), await numbers(1)];
-    const fits = ({ count, kept, newest, min, max }) => min === "0" && count === Number(max).toLocaleString("en-US") && kept === count && newest === count;
+    const fits = ({ count, kept, newest, min, max }) => min === "0" && count === (Number(max) + 1).toLocaleString("en-US") && kept === count && newest === Number(max).toLocaleString("en-US");
     check("the count is that of the line on display", fits(asItIs) && fits(onBranch) && Number(onBranch.max) < Number(asItIs.max) && asItIs.unit === "versions can be opened, by time or by number" && onBranch.unit === "versions can be opened on the branch, by time or by number", JSON.stringify([asItIs, onBranch]));
     const before = await display();
     await evaluate(`(() => { const f = document.getElementById("version"); f.focus(); f.select(); })()`);
     await t.text(asItIs.max);
     await t.key("Enter");
-    const none = `There is no version ${asItIs.count} on the branch: 0 to ${onBranch.count} can be opened.`;
+    const none = `There is no version ${asItIs.newest} on the branch: 0 to ${onBranch.newest} can be opened.`;
     await until(`${text("change")} === ${JSON.stringify(none)}`, "the answer").catch(() => {});
     const refused = await display();
     check("a number that the line does not have opens nothing, and the page says so", refused.change === none && refused.said === none && refused.version === before.version && refused.clock === before.clock, JSON.stringify([before, refused]));
@@ -377,6 +379,20 @@ await browserChecks(
     await t.text(",");
     const byNumber = await worth(25587);
     check("a version has one table, by its time and by its number", byTime.clock === "0:15.0" && byTime.state === byNumber.state && byTime.state.includes("32 of 119 cities were cut off") && renewed.state.includes(" 0 of 119 cities were cut off"), JSON.stringify([byTime, renewed, byNumber]));
+    // No route leads to a city that is cut off: it has no hops, and there is nothing to take out. The way that the old
+    // table has is only drawn.
+    const listed = await evaluate(`[...document.querySelectorAll("#routes tr")].map((r) => [0, 1, 3].map((i) => r.children[i].textContent))`);
+    const [unreached] = listed.find(([, latency]) => latency === "cut off");
+    await evaluate(`[...document.querySelectorAll("#routes button")].find((b) => b.textContent === "${unreached}").click()`);
+    await until(`${text("strip-title")}.startsWith("Tokyo to ${unreached}")`, `the target ${unreached}`);
+    const position = () => evaluate(`[${text("pace")}, ${text("clock")}, document.getElementById("version").value, document.getElementById("branch-row").hidden].join()`);
+    const stood = await position();
+    await evaluate(click("#first-hop"));
+    await until(`${text("say")}.includes("${unreached}")`, "the answer").catch(() => {});
+    await t.sleep(300);
+    const [said, stands] = [await evaluate(text("say")), await position()];
+    check("a city that is cut off has no hops", listed.every(([, latency, hops]) => (latency === "cut off" ? hops === "–" : Number(hops) >= 2)), JSON.stringify(listed));
+    check("and nothing is taken out on the way there", said === `No route leads to ${unreached}, so no satellite is taken out.` && stands === stood && stood === "paused,0:14.9,25587,true", JSON.stringify([said, stood, stands]));
 
     // The engine takes two seconds to load. What can be chosen before counts, the rest has to wait.
     let undo = await t.before(`window.Worker = class extends Worker {

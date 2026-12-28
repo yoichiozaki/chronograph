@@ -996,7 +996,8 @@ keeps nodes in the order in which the lineage first saw their IDs: `copied_block
   optimization result, a record such as `CommitInfo`) could not be loaded again, so `pickle.dumps`
   raises a `TypeError`, whatever the protocol. The values in a pickled diff, result or
   [exception](#errors) keep every bit, too. (In a plain `dict` or `list`, Python's protocol 0 writes
-  every NaN as `nan`.)
+  every NaN as `nan`.) Lists and dicts that a result or an exception shares with other objects of the
+  pickle are shared after loading as well.
 - `copy.copy` and `copy.deepcopy` of snapshots, indexes, diffs, SHACL shapes, exact optimization
   results and the records `DatalogChanges`, `CommitInfo` and `GcReport` return the same object (they
   are immutable), also inside a container.
@@ -1278,7 +1279,8 @@ histories that `compact_ref` has shortened stay stored until `gc` runs.
   into multigraphs, keys converted with `str`); node IDs must
   be strings unless `node_id` maps them (for example `node_id=str`; a mapping that is not
   one-to-one raises `DuplicateNodeError`). Weights must be integers. With `attributes=True` every
-  other node and edge attribute is copied (NumPy scalars and arrays become built-in values; `None`
+  other node and edge attribute is copied (NumPy scalars and arrays become built-in values, but times
+  are a `TypeError`; `None`
   values are skipped; graph-level attributes are not copied).
 - `to_networkx(snapshot, *, weight="weight")` returns a new `DiGraph` or `Graph` (`MultiDiGraph`
   or `MultiGraph` for a multigraph, with keys) with all attributes; weights go to the `weight` edge
@@ -1335,9 +1337,15 @@ that order. What a cell means depends on its column:
   `InvalidValueError`, like two columns with one name. A PyArrow table that was made from a data
   frame has the columns that it shows, except those of levels without a name (`Table.from_pandas`
   makes a column of a range only with `preserve_index=True`).
-- What pandas calls missing (`isna()`: `None`, `NaN`, `pandas.NA`) is no value, also within the lists and
-  dicts of a column of Python objects. Such a column gets one type: integers next to a float become the
-  equal floats, and other mixtures are a `TypeError`, as are sets, which have no order.
+- What pandas calls missing (`isna()`: `None`, `pandas.NA`, `NaT`, a `NaN` of any type of number) is no
+  value, also within the lists and dicts of a column of Python objects. In a column of an Arrow type, a
+  `NaN` is a value.
+- A column of Python objects gets one type, and so does every place within its cells: the items of all
+  lists there, and the values of all dicts for one key. An object counts as what it stands for: NumPy's
+  scalars as the equal `bool`, `int` or `float`, and lists, tuples and NumPy's arrays as lists. An integer
+  next to floats becomes the equal float. A `TypeError` names the column if there is no common type: for
+  other mixtures, for an integer next to floats that is equal to none, for sets, which have no order, and
+  for a dict with a key that is no string or with two keys of the same characters.
 - The labels of a `MultiIndex` keep their type if some rows have none, whereas a column or an index of
   NumPy's integers consists of floats in pandas already once an entry is missing. A name that is no
   string is read as text (`1` as `"1"`).
@@ -1380,12 +1388,23 @@ takes for an int (`operator.index`): one whose type has `__index__`, as NumPy's 
 holds for a bound in time, the position of a variable or constraint of a linear program (also as a key
 of a sparse row) and the estimates that a heuristic returns to A*. A `float` parameter takes one whose
 type has `__float__` or else `__index__`. An attribute of the object with such a name does not count.
+The annotations tell these parameters apart: `SupportsIndex`, `chronograph.typing.FloatInput`, and `int`
+or `float` for a number that must be one itself.
 The numbers in a graph, a query or a Datalog program (weights, attribute
 values, parameters, facts) must be `int` or `float` objects themselves; those of a [linear
 program](linear-programming.md) may also be what Python takes for an int, alone or as the parts of a
 `Fraction`. An instance of a subclass of
 `int` or `float` is the number it stores; methods such as `__int__` or `__lt__` that the subclass
 overrides are not asked.
+
+An instance of a subclass of `str` is likewise its characters, whatever its class says about equality,
+hashes or formatting. A constant of a class that inherits from `str` and `Enum`, an `rdflib.URIRef`
+and the plain text name the same node, also in `PageRankResult.score`, in the `column` of a result
+and as the keys of a mapping, and what is returned is always a plain `str`.
+
+The items of an iterable and the entries of a mapping are read one by one: each is converted, with
+everything in it, before the next one is asked for. So a generator, a sequence or a mapping of your own
+may make them all in one list, dict or number. A `dict` counts as it is when its reading begins.
 
 | Situation | Rust `Error` | Python |
 |---|---|---|

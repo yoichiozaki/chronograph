@@ -66,6 +66,16 @@ class Frozen(datetime.datetime):
         return cls(2026, 12, 27, 0, 0, 58, tzinfo=tz)
 
 
+PROCESS_TREE = verify.process_tree
+
+
+@contextlib.contextmanager
+def immortal(*args: Any, **options: Any) -> Any:
+    """A command with processes that nobody can end."""
+    with PROCESS_TREE(*args, **options) as (proc, _):
+        yield proc, lambda: None
+
+
 def check(evidence: verify.Evidence, output: str, parse: object = verify.cargo_test_counts) -> str | None:
     counts = parse(output)  # type: ignore[operator]
     return evidence.check(counts, output)[0]
@@ -109,13 +119,6 @@ class Execute(unittest.TestCase):
         self.assertEqual(self.left_behind(late, 60)[:2], ("\u00e9 \ufffd\n", 0))
 
     def test_a_process_that_cannot_be_ended_does_not_hold_up_the_result(self) -> None:
-        tree = verify.process_tree
-
-        @contextlib.contextmanager
-        def immortal(*args: Any, **options: Any) -> Any:
-            with tree(*args, **options) as (proc, _):
-                yield proc, lambda: None
-
         with (
             tempfile.TemporaryDirectory() as tmp,
             mock.patch.object(verify, "process_tree", immortal),
@@ -139,6 +142,29 @@ class Execute(unittest.TestCase):
             self.assertRaisesRegex(TimeoutError, r"(?s)time\.sleep\(600\).*\nlocked\n.*TIMEOUT after 3s"),
         ):
             verify.capture([sys.executable, "-c", hanging])
+
+    def test_the_errors_are_open_as_long_as_a_process_has_them(self) -> None:
+        # The command is gone and nobody has its output, but another process has its errors.
+        def leave(child: str) -> subprocess.CompletedProcess[str]:
+            start = f"subprocess.Popen([sys.executable, '-c', {child!r}], stdout=subprocess.DEVNULL)"
+            return verify.capture([sys.executable, "-c", f"import subprocess, sys\n{start}\n"])
+
+        early = "import sys, time; print('early', file=sys.stderr, flush=True); time.sleep(40)"
+        with mock.patch.object(verify, "COMMAND_LIMIT", 5), self.assertRaises(TimeoutError) as caught:
+            leave(early)
+        ended = "the command had ended (exit code 0), a process that it left behind had not"
+        # It is really gone, or the text would say that it may still run.
+        self.assertRegex(str(caught.exception), rf"\nearly\n\n\[verify\] TIMEOUT after 5s: {re.escape(ended)}$")
+        # Within the limit its errors belong to the command.
+        late = "import sys, time; time.sleep(1); sys.stderr.buffer.write(b'\\xc3\\xa9 \\xff\\r\\n')"
+        done = leave(late)
+        self.assertEqual((done.stdout, done.stderr, done.returncode), ("", "\u00e9 \ufffd\n", 0))
+
+    def test_a_command_may_write_more_than_a_pipe_holds_to_either_side(self) -> None:
+        loud = "import sys; sys.stderr.write('e' * 10**6); sys.stdout.write('o' * 10**6); sys.stderr.write('!')"
+        with mock.patch.object(verify, "COMMAND_LIMIT", 60):
+            done = verify.capture([sys.executable, "-c", loud])
+        self.assertEqual((done.stdout, done.stderr, done.returncode), ("o" * 10**6, "e" * 10**6 + "!", 0))
 
     def test_no_command_starts_without_a_limit(self) -> None:
         for name in ("verify.py", "mutation_controls.py"):
@@ -1118,6 +1144,27 @@ class RunnerGate(unittest.TestCase):
         self.assertEqual(summary["failed_mandatory"], ["hangs: ERROR", "hangs as well: ERROR"])
         self.assertEqual(summary["result"], "FAIL")
 
+    def test_what_comes_after_the_result_does_not_overwrite_it(self) -> None:
+        go = verify.ROOT / "go"
+        wait = f"while not pathlib.Path({str(go)!r}).exists():\n    time.sleep(0.05)\n"
+        child = f"import pathlib, time\nprint('early', flush=True)\n{wait}print('late', flush=True)\n"
+        leave = f"import subprocess, sys\nsubprocess.Popen([sys.executable, '-c', {child!r}])\n"
+        self.addCleanup(go.touch)
+        others = set(threading.enumerate())
+        with (
+            mock.patch.object(verify, "process_tree", immortal),
+            mock.patch.object(verify, "ENDING", 1),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            step = self.runner.run("leaves", [sys.executable, "-c", leave], timeout=5)
+        (reader,) = set(threading.enumerate()) - others
+        log = verify.ROOT / step.log
+        result = log.read_text(encoding="utf-8")
+        self.assertRegex(result, r"(?s)^early\n\n\[verify\] TIMEOUT after 5s.* and may still run$")
+        go.touch()
+        reader.join(60)
+        self.assertEqual(log.read_text(encoding="utf-8"), f"{result}late\n")
+
     def test_the_evidence_is_there_before_the_run_ends(self) -> None:
         # Somebody may end the run from outside, as a CI job at its limit.
         self.assertEqual((self.summary()["result"], self.summary()["steps"]), ("UNFINISHED", []))
@@ -1137,13 +1184,14 @@ class RunnerGate(unittest.TestCase):
         self.assertEqual(log, "so far\nso far UNFINISHED 1\n")
         self.assertEqual((self.summary()["result"], len(self.summary()["steps"])), ("PASS", 2))
 
-    def works(self, beat: Path) -> list[str]:
+    def works(self, beat: Path, start: str = "run({})", said: str = "stdout") -> list[str]:
         """A command that starts another one, which shows by the file `beat` that it is alive."""
         work = (
-            "import pathlib, time\nprint('so far', flush=True)\n"
+            f"import pathlib, sys, time\nprint('so far', file=sys.{said}, flush=True)\n"
             f"while True:\n    pathlib.Path({str(beat)!r}).touch()\n    time.sleep(0.05)\n"
         )
-        return [sys.executable, "-c", f"import subprocess, sys\nsubprocess.run([sys.executable, '-c', {work!r}])\n"]
+        start = start.format(f"[sys.executable, '-c', {work!r}]")
+        return [sys.executable, "-c", f"import subprocess, sys\nsubprocess.{start}\n"]
 
     def assert_gone(self, beat: Path) -> None:
         """The command had begun, and nothing of it is left."""
@@ -1173,6 +1221,18 @@ class RunnerGate(unittest.TestCase):
         self.assertEqual((step.status, step.mandatory), ("ERROR", True))
         log = (verify.ROOT / step.log).read_text(encoding="utf-8")
         self.assertRegex(log, r"(?s)^TIMEOUT after 3s: \S.*\nso far\n")
+
+    def test_a_check_is_not_over_while_a_process_has_the_errors_of_its_command(self) -> None:
+        beat = verify.ROOT / "beat"
+        leaving = self.works(beat, "Popen({}, stdout=subprocess.DEVNULL)", "stderr")
+        self.runner.limit = 5
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertFalse(self.runner.check("leaves", lambda: (verify.capture(leaving).returncode == 0, "")))
+            self.assert_gone(beat)
+            self.assertTrue(self.runner.check("next", lambda: (verify.capture([sys.executable, "-V"]).stdout > "", "")))
+        self.assertEqual([step.status for step in self.runner.results], ["ERROR", "PASS"])
+        log = (verify.ROOT / self.runner.results[0].log).read_text(encoding="utf-8")
+        self.assertRegex(log, r"(?s)^TIMEOUT after 5s: \S.*\nso far\n.*a process that it left behind had not$")
 
     def test_a_check_that_puts_up_with_the_end_of_its_command_has_no_result(self) -> None:
         def content() -> tuple[bool, str]:

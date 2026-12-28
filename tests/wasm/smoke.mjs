@@ -246,6 +246,7 @@ check("NaNs keep their sign and payload through the wrapper", () => {
 check("queries with parameters", () => {
   const r = cg.query(base.snapshot, "MATCH (a)-[r]-(b) WHERE weight(r) >= $min AND id(a) < id(b) RETURN id(a) AS a, id(b) AS b ORDER BY a", { min: 2 });
   assert.deepEqual(r.columns, ["a", "b"]);
+  assert.deepEqual(r.kinds, ["node", "node"]);
   assert.deepEqual(r.rows, [["a", "c"], ["b", "c"], ["d", "e"]]);
   assert.throws(() => cg.query(base.snapshot, "MATCH (n) RETURN 😀"), (e) => e.name === "QuerySyntaxError" && e.details.position === 17);
 });
@@ -253,7 +254,7 @@ check("queries with parameters", () => {
 check("execute commits a statement on a branch", () => {
   const text = "MATCH (a) WHERE id(a) = $a CREATE (a)-[:T {weight: 5}]->(n:New {name: 'x'}) RETURN id(n) AS n";
   const r = cg.execute(base.snapshot, text, { a: "a" }, "add", 9);
-  assert.deepEqual([r.columns, r.rows, r.message, r.timestamp, r.nodes], [["n"], [["6"]], "add", 9, 7]);
+  assert.deepEqual([r.columns, r.kinds, r.rows, r.message, r.timestamp, r.nodes], [["n"], ["node"], [["6"]], "add", 9, 7]);
   assert.deepEqual(r.counters, {
     nodes_created: 1, nodes_deleted: 0, edges_created: 1, edges_deleted: 0, properties_set: 2, labels_added: 1, labels_removed: 0,
   });
@@ -1072,6 +1073,52 @@ check("create() reports unknown options instead of ignoring them", () => {
   const full = cg.create({ directed: false, multigraph: true, message: "m", timestamp: 5, edits: [{ op: "add_node", id: "a" }], unused: undefined });
   assert.deepEqual([full.directed, full.multigraph, full.message, full.nodes, full.timestamp], [false, true, "m", 1, 5]);
   cg.release([plain.snapshot, full.snapshot]);
+});
+
+check("the options of a merge are fields like those of call", () => {
+  const { snapshot: parent } = cg.call("rdf_parse", { format: "turtle", data: '<urn:a> <urn:p> "1980" . <urn:b> <urn:p> "1980" .' });
+  const without = (id) => cg.call("sparql_update", { parent, update: `DELETE WHERE { <urn:${id}> ?p ?o }` }).snapshot;
+  // Each side has deleted another one of the two triples that have the term "1980".
+  const [ours, theirs] = [without("a"), without("b")];
+  const nt = (snapshot) => cg.call("rdf_serialize", { snapshot, format: "nt" }).data;
+  const merged = cg.call("merge", { ours, theirs, implied_nodes: true });
+  const changes = cg.call("merge_changes", { ours, theirs, implied_nodes: true });
+  assert.deepEqual([merged.nodes, nt(merged.snapshot), changes.removed_nodes], [0, "", ['"1980"', "urn:b"]]);
+  const implied = new Map([["implied_nodes", true]]);
+  for (const options of [
+    { implied_nodes: true },
+    Object.assign(Object.create(null), { implied_nodes: true }),
+    implied,
+    new (class Options extends Map {})(implied),
+    runInNewContext("({ implied_nodes: true })"),
+    runInNewContext("new Map([['implied_nodes', true]])"),
+  ]) {
+    const made = cg.merge(ours, theirs, "both", 2n ** 60n, options);
+    assert.deepEqual([made.digest, nt(made.snapshot), made.message, made.timestamp], [merged.digest, "", "both", 2n ** 60n]);
+    assert.deepEqual(cg.mergeChanges(ours, theirs, options), changes);
+    cg.release([made.snapshot]);
+  }
+  for (const options of [undefined, {}, new Map(), { implied_nodes: undefined }, new Map([["implied_nodes", false]])]) {
+    const made = cg.merge(ours, theirs, undefined, undefined, options);
+    assert.deepEqual([made.nodes, made.message, made.timestamp, cg.mergeChanges(ours, theirs, options).removed_nodes], [1, "merge", null, ["urn:b"]]);
+    cg.release([made.snapshot]);
+  }
+  const before = cg.call("handles");
+  for (const options of [false, true, 42, 5n, "implied_nodes", null, [], [["implied_nodes", true]], Symbol("x"), () => {}, new Set(["implied_nodes"]), new Date(0), new (class { implied_nodes = true; })(), new Map([[1, true]]), ...inheriting()]) {
+    assert.throws(() => cg.merge(ours, theirs, "both", undefined, options), TypeError);
+    assert.throws(() => cg.mergeChanges(ours, theirs, options), TypeError);
+  }
+  // One that is an argument as well would be lost, on one side or the other.
+  for (const [name, value] of Object.entries({ op: "info", ours: parent, theirs: parent, message: "mine", timestamp: 5 })) {
+    for (const options of [{ [name]: value }, { [name]: undefined }, new Map([[name, value]]), runInNewContext("new Map([[name, value]])", { name, value })]) {
+      assert.throws(() => cg.merge(ours, theirs, undefined, undefined, options), (e) => e instanceof TypeError && e.message.includes(`"${name}"`), name);
+    }
+  }
+  for (const name of ["op", "ours", "theirs"]) assert.throws(() => cg.mergeChanges(ours, theirs, { [name]: parent }), TypeError, name);
+  // What mergeChanges has no argument for is for the engine to judge.
+  assert.throws(() => cg.mergeChanges(ours, theirs, { message: "mine" }), (e) => e.name === "RequestError" && e.message === "unknown field request.message");
+  assert.deepEqual(cg.call("handles"), before, "a refused merge leaves nothing");
+  cg.release([parent, ours, theirs, merged.snapshot]);
 });
 
 check("values without an exact form are refused, not emptied", () => {

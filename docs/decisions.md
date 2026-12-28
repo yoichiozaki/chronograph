@@ -1149,7 +1149,7 @@ order.
       is a cherry-pick of its inverse, which `apply_diff` already offers explicitly.
     - The Ontology Studio's undo is plain `revert`, and its Undo box offers exactly the commits
       that the branch's head contains, found by following the recorded parents and merged
-      versions as the engine does.
+      versions as the engine does (apart from the root, which has no parent to go back to).
 74. **Resilience Lab replays: every state computed at build time, played back by the page (issue
     #270).** The lab's page showed only results: a map of the day of an event, a small chart of its
     recovery, tables. Nobody could see goods flow, lanes break and repairs bring the goods back,
@@ -1762,6 +1762,73 @@ order.
       action, and the focus goes to the same control, to what takes its place, or to the heading. Wide
       tables scroll in frames, which are stops for Tab only while there is something to scroll. Rejected:
       updating views in place (much more code for the same effect) and pages of their own for phones.
+
+    The fourth review found places in the Resilience Lab where two parts still told different stories, or
+    where a small report had not been thought of.
+
+    - **A replay says what the report has of it (#643).** The *Replay* view explained dots of goods and red
+      regions that miss deliveries, whatever it played. A run can leave out the goods of single events.
+      Then the map has the customers that are cut off, and nothing of the 118 pallets a day that the
+      remaining lanes could not carry. The *Events* view knew that. Legend, both views and the caption go
+      by the one property of a replay that tells whether its goods are there. Rejected: routing the worst
+      event of each hazard in every run (`--replay-per-kind 0` asks for the opposite).
+    - **An event is harmless if both networks say so (#673).** What damages nothing leaves the goods as
+      they were, so the page lets them flow on. It asked today's network alone. With other parameters an
+      earthquake can hit nothing but a lane that the plan has added, and 50 pallets a day went over it for
+      the 60 days for which it was cut. The day of the last repair on each network decides now, which is
+      day 0 without damage. Rejected: goods on the network that was spared (the sentences about a replay
+      would depend on the network on display); hiding the goods of failed lanes in the drawing (all others
+      would still be those of an intact network).
+    - **Everything is repaired when the last lane is (#674).** The map draws trunk and depot lanes, and
+      those of the last mile are repaired unseen. The captions took a map without damage for the end of all
+      repairs, 425 times in the shipped report and up to 23 days too early, and told of another repair
+      afterwards. A state knows now whether anything is left to repair, and until then the caption says
+      that local repairs go on. Rejected: drawing the last mile (two lanes for each of 1,282 delivery
+      points); speaking of visible lanes only (whoever watches wants to know whether it is over).
+    - **Years that share a bar have their names one above the other (#644).** The chart of the simulated
+      years names the typical, the bad and the disaster year above the bar that counts them. With one or
+      two simulated years they share a bar, and the names were written over each other. The chart grows by
+      a line for each further name, so all bars keep their scale. Rejected: one label for the bar (as wide
+      as three names, and the first bar stands at the edge of the chart).
+    - **What `Params` takes, the command line takes (#657).** The page gives the command that makes its
+      report again. From Python, a seed of 0.5 or a count of `True` made a report whose command was
+      refused. Such values are a `ValueError` now, before anything runs, and so are wrong types, which
+      ended in a traceback later. Rejected: turning them into integers (0.5 is no seed, and a report states
+      what was asked for); a command line that takes more (the seed goes into integer arithmetic).
+    - **What differs from run to run has one definition (#658).** The guide promised the same report for
+      the same parameters, but for the timings. A version ID begins with the number of its lineage in the
+      process, so a second run in a notebook has other IDs everywhere. The tests knew that and took both
+      out before they compared. That function belongs to the lab now, `comparable`, and the guide names it.
+      Rejected: IDs of the report's own (the page shows those of the engine); a new count for each run (the
+      number belongs to the process, which may hold other graphs).
+    - **A rate has the digits that it is right to (#670).** The weight of an event is a rounded product,
+      and a rate is a sum of weights. Two typhoons that each come once in four years came
+      0.49999999999999994 times a year, which is less than once in two years, so the two-year loss was the
+      next one in the list. Of 117 sums that are a threshold by definition, 54 missed it. Rates have 12
+      digits now, on both sides of the comparison: more than the model can tell apart, and fewer than the
+      rounding reaches. A test compares them with exact fractions. Rejected: fractions in the lab (the
+      weights of earthquakes are irrational, so a rounding would be left); a tolerance in the comparison
+      only (the report's curve would keep the 0.49999999999999994, and whoever reads it the mistake).
+    - **The chart has every step that the table knows (#669).** The report kept every second point of the
+      exceedance curve, with five decimals, and the page drew steps between them: a 100-year loss of
+      215,987 pallet-days above a table that says 249,494, and 41,035 instead of 47,850 with the plan. It
+      keeps all of them now, 347 and 322, with the digits of their rates, and is 1% larger for it. The
+      browser check reads the loss of every return period from the line that is drawn. Rejected: keeping
+      the steps around the periods of the table only (between them the chart would be as wrong, and nobody
+      would notice); calling the chart approximate (it shows a few hundred numbers).
+    - **The map has the network whose goods it shows (#667).** It knew today's network only. In the
+      *History* view a ferry was missing in the two quarters in which it still carried 489 pallets a day,
+      and a depot in all five that it had left, while another depot and a plant stood there before they
+      opened. With the plan, its stock point in Okinawa was no plant, and the tooltip of a road that it
+      widens had the capacity of today. The report has today's network and the change sets of all quarters
+      and of the projects in the plan, each with all that it takes to follow it in either direction, and
+      the page follows them to the network of a view. A test does so between the versions themselves.
+      Pointing at a project shows it on the whole plan, and then the round on the clock comes back. The box
+      of a lane says that its figures are today's. Damage is drawn over what the plan has built (406 of the
+      2,000 events cut or slow a new lane, and it stayed green), and a sea route that is slowed or goes is
+      dashed as in the legend. Rejected: a list of lanes and sites for each of these networks in the report
+      (226 and 1,420, of which a few differ); the capacity histories of the lanes, which the report has as
+      well (they know nothing of depots, plants and transit times).
 92. **A call can be stopped anywhere, and nothing shows that it was (0.5, #411).** Ctrl+C had to wait for
     the end of a native call, and a server had no way to give one up. Hundreds of functions, most of which
     cannot fail, would have needed a parameter and an error path for it.
@@ -2518,8 +2585,9 @@ order.
        RDF triples, is counted once and then follows the updates. Rejected: leaving the numbers out (the
        Studio shows them after every commit).
 105. **The conversions keep names, indexes and graphs, or refuse them (0.5, #467, #470, #472, #475, #492,
-     #493, #508, #510, #522, #562, #563, #589).** Those of decision 94 lost some of what they were given without
-     an error: the values of a dictionary, the end of a name, an index, the name of a graph.
+     #493, #508, #510, #522, #562, #563, #589, #634–#636, #666).** Those of decision 94 lost some of what
+     they were given without an error: the values of a dictionary, the end of a name, an index, the name of
+     a graph.
      - **What PyArrow and pandas made does not go through the interface between libraries.** In an Arrow C
        stream, names are C strings, which end at a NUL. A PyArrow table is read as it is, and a data frame of
        pandas becomes one, so every name stays. Others have only the stream, but most tell the names of
@@ -2540,11 +2608,22 @@ order.
        are dropped before, for they may have no Arrow type. Rejected: writing out the labels in Arrow (texts
        that are short as labels can exceed what one array addresses) and pandas' nullable types (a rule for
        every type of a level).
-     - **A column of Python objects has one type, or it is refused (#562).** PyArrow finds the type. It took a
-       set for a list in the order of the hashes, so that the same frame had another digest in the next run,
-       and made `1.0` of a `True` that came after a float, while one that came before was an error. Both are
-       a `TypeError` with the name of the column. An integer next to floats becomes the equal float, for a
-       column needs a type. Rejected: attributes of the objects' own types (no table could give them back).
+     - **A column of Python objects has one type, or it is refused (#562, #634–#636, #666).** PyArrow found the
+       type at first, and a check afterwards looked for what it had misread: a set that became a list in the
+       order of the hashes, so that the same frame had another digest in the next run, and a `True` after a
+       float that became `1.0`. That check knew two mistakes and saw them in lists and dicts only, but
+       PyArrow has more rules of its own. Next to a float it read `numpy.uint64(2**64 - 2048)` as `-2048.0`,
+       before an integer `numpy.float16(0.5)` as `0`, and next to an integer `numpy.True_` as `1`. It kept
+       the `NaN` of a `numpy.float32`, made one field of the keys `b"a"` and `"a"`, of which it read one,
+       and ended the process for a list that contains itself. So the type is found here now, from the
+       objects at one place after the other, before PyArrow sees them, and PyArrow writes down values
+       of a type that it is told. An integer next to floats becomes the equal float, for a column needs a
+       type, and without one the column is refused. What occurs again within others is written once, which
+       ends the lists that contain themselves at the limit of nesting. All items of a place are looked at
+       together, by the few types that they have: a column of a million strings takes 0.04 s more, in an import
+       of 2 s. Rejected: attributes of the objects' own types (no table could give them back), more checks
+       of the result (they would have to know every rule of every version of PyArrow), and a call for each
+       cell (a look at the types of all of them is enough for most columns).
      - **A dictionary is known again by its memory, if the buffers are all of it.** The batches of a table
        share their dictionaries, and copying a large one for each small batch would cost more than the
        rows. But the buffers of lists, structs and dictionaries leave out the dictionaries in them, so
@@ -2554,8 +2633,8 @@ order.
        did, so the IDs of a table were refused in a form in which attributes were read. One function now
        tells the type behind the dictionaries for all checks. Rejected: decoding such columns first, which
        writes out for every row what a dictionary holds once.
-     - **A `TypeError` for a table is PyArrow's opinion of it (#563).** Its classes and `OverflowError` tell
-       that something cannot be converted if PyArrow raises them. The same handler covered the caller's
+     - **A `TypeError` for a table is PyArrow's opinion of it (#563).** Its classes tell that something cannot
+       be converted if PyArrow raises them. The same handler covered the caller's
        `__arrow_c_stream__`, so a counter that overflowed there looked like a wrong argument. The code of
        others now runs before and outside: the stream is made, and extension arrays of pandas convert
        themselves, before PyArrow gets the results. Rejected: `OverflowError` around the conversion of data
@@ -2572,10 +2651,10 @@ order.
      - **A benchmark reports the sizes of its data**, not those that were asked for, and makes only what the
        chosen ways need, so that wheels without the others can be measured.
 106. **An argument means what Python says it means, and an object says at once what it cannot do
-     (#502–#504, #523, #524, #587, #588).** The one reader for numbers (decision 88) had rules of its own:
-     it looked for `__index__` in the object, where Python asks the type, and it took exceptions of the
-     caller's methods for its own. Native objects that no pickle can bring back were written with two of
-     the six protocols.
+     (#502–#504, #523, #524, #587, #588, #637–#639, #647–#649, #677).** The one reader for numbers
+     (decision 88) had rules of its own: it looked for `__index__` in the object, where Python asks the
+     type, and it took exceptions of the caller's methods for its own. Native objects that no pickle can
+     bring back were written with two of the six protocols.
      - **Python decides which int an object stands for.** `operator.index` does, by the rules that every
        other function follows. It also makes a plain int of an instance of a subclass, without a call of
        the subclass. Weights, facts, coefficients and RDF literals start from there as well: they were
@@ -2588,9 +2667,24 @@ order.
        `OverflowError` for `Fraction(10**400)`, whose `__float__` raises it. Rejected: a look at the
        traceback (methods written in C, such as NumPy's, leave none) and a second call to see who fails
        (it may have effects).
+     - **A method is looked for as Python looks for it (#648, #649).** Whose method will convert an object was
+       read from attributes of its class, which a metaclass can make up: a rate whose `__float__` was hidden
+       like that became the int of its `__index__`, and PageRank gave other scores. `pagerank` and
+       `label_propagation` asked the class for `__index__`, which a descriptor can have for objects alone.
+       Now `type` itself reads the order and the namespaces of the classes, nothing is bound, and all that
+       happens before the method runs, for it can remove itself. The two functions read their number like
+       all others. Rejected: `float()` for the conversion (it reads texts, too), and the slots of the type
+       (`unsafe`).
      - **Two places where a subclass is asked.** A `float` parameter asks an int for a `__float__` of its
        own, as the functions of `math` do. A `datetime` is asked for its `isoformat()`, where
        `pandas.Timestamp` has its nanoseconds.
+     - **A name is its characters (#647).** All native functions and the importers read it that way, but
+       what Python looked up itself followed the class of the text. A class that ignores case got the score
+       of another node, `rdflib`'s names, which equal no `str`, found nothing, and an edge key with the name of
+       a graph was formatted: `Vocabulary.KNOWS` for a constant of an `Enum`. Now such a name becomes a
+       plain `str` first. Entries of a mapping go to the native function one by one, where they went through a
+       new dict that asked the keys whether they are equal. The test calls every function of the
+       API reference with a text whose methods all make a note.
      - **`dumps` is the last chance to complain.** Whatever cannot be loaded again raises its `TypeError`
        there, with every protocol. Each native class has the method, so that the source shows it.
        Rejected: adding it to all classes when the module is imported, where nobody would look for it.
@@ -2604,12 +2698,32 @@ order.
        protocol 0 alone: the others need none, and `copy` never sees it. Rejected: refusing protocol 0 for
        a NaN (such pickles exist, and a conflict is worth keeping), and a binary pickle within the pickle
        (an unpickler that admits known names only would have to admit `pickle.loads`).
+     - **And one object stays one object (#637).** The stand-ins were put into copies of all lists, dicts and
+       tuples. A pickle knows an object by its identity, so a list that a program kept from a result was
+       another one than that in the result after loading. Now nothing is copied without a NaN. With one, lists
+       and dicts are written as they are and get their NaNs once they have been loaded. Only a tuple
+       cannot get anything then, so one with a NaN is written for each result that has it. Rejected: the
+       function for the state that a reduction can name (it makes protocol 0 write bytes that are no ASCII).
      - **What a call says about itself is read like a parameter (#588).** The key of a sparse row, a bound in
        time and the estimate of a heuristic took `int` objects only, while the position of the same variable
        in `set_cost` could be NumPy's. They choose something, as a size or a seed does. A weight, an
        attribute or a fact becomes a part of a graph, where 1 and 1.0 differ, so that its type has to be
        plain. Rejected: taking NumPy's integers there as well (its floats and booleans would follow, and
        `from_networkx` already converts all three where they come from data).
+     - **The annotation says what can stand for a number (#638).** The stubs asked for `int` and `float`
+       where the reader takes whatever has `__index__` or `__float__`, so a type checker refused NumPy's
+       numbers. An integer that chooses something is `SupportsIndex` now, a number to calculate with
+       `FloatInput`, and a weight stays `int`. A test calls every function with objects that have one such
+       method each and compares the answer with the annotation. Rejected: a type variable for the keys of
+       sparse rows. Within a list of tuples it keeps mypy from seeing what the literals are for, and every
+       usual call of `linear_program` would be an error. A `dict` with keys of any such type is accepted
+       without it.
+     - **What is made while it is read is read at once (#639, #677).** Decision 88 says so for the items of an
+       iterable, but a mapping had to make all its entries first. One that makes them in one object gave
+       every variable of a linear program the last coefficient, and so it was for attributes, parameters of
+       queries, demands and scores. One function hands out the entries of every mapping now. It copies a
+       `dict` first, which a conversion can change. Rejected: copies of the values (nobody can copy an object
+       that stands for a number without asking it).
      - **The tests list what there is.** Every parameter of the API reference gets numbers of subclasses and
        objects whose methods raise, and every class of the package is copied, and pickled with each
        protocol. A class that no test knows is a failure. Three of the five defects had been within reach
@@ -2648,6 +2762,12 @@ order.
        any realm. All others are refused. What is not enumerable is not sent, as in `JSON.stringify`:
        frameworks keep their notes in such properties. A `Map` is recognized by its class or its tag and
        read through its own iteration, because proxies and drafts keep their entries elsewhere.
+     - **More fields are read in one place** (fourth review, #633). `merge` and `mergeChanges` had spread
+       their options into the request before `call` could look at them. A `Map` has no properties, so
+       `implied_nodes` in one was lost, and with it the merge that RDF needs. `call` and the shorthands
+       share the code that reads such a container now, once, and refuse a field that is an argument as
+       well, as `call` always did for `op`. Rejected: letting the option win, or the argument (the other
+       one would be lost without a word).
      - **What the page shows belongs to what the user did last** (third review, #564–#569). An answer,
        its time, its marks on the canvas and a graph that it built are one thing: the next run of the
        same tool takes them back before it begins, so nothing of them can stand beside an error. While
@@ -2658,9 +2778,13 @@ order.
        number wants to compare).
      - **Whoever changes a graph goes on with it**, and whoever tries to: staging, unstaging, commits,
        branches, merges and reverts count, also when the engine refuses them, and a file that is still
-       being read does not replace the graph then. Looking around does not count, be it at versions or
+       being read does not replace the graph then. A form counts as soon as it is used, before anything is
+       read from it (fourth review, #629). The page refuses a timestamp that is no integer, and the
+       browser a name that is missing, so neither got as far as an edit, and the file took the staged edits
+       while their owner corrected the field. Looking around does not count, be it at versions or
        with queries and algorithms. Rejected: counting that too (a file that takes a minute would hardly
-       ever open), and counting only what succeeded (a refused commit is work as well).
+       ever open), counting only what succeeded (a refused commit is work as well), and a note in every
+       place that reads a field (for a missing name no code of the page runs).
      - **Marks have an owner.** The last run and the live index each have their own, for one version, and
        what is cleared comes back only with something new: a run, a new index, or a commit that the index
        has followed. Rejected: marks of the index that are made whenever its version is viewed, which
@@ -2675,7 +2799,10 @@ order.
        proposes nodes only where one is needed and none is selected. Whether an algorithm takes the same
        node twice is for the engine to say, and a test asks it about every one. Only flows and cuts
        refuse; for them the page proposes a second node, and says so. An algorithm that is merely chosen
-       gets the selection only if the viewed version has all of it.
+       gets the selection only if the viewed version has all of it. In a graph with one node that node is
+       both ends, and the page says that a flow or a cut lacks another one (fourth review, #660). It had
+       proposed "b" for the second end, its example for an empty graph, so in the first graph that somebody
+       makes most proposals failed unless the node was called that.
      - **A new node gets a free place where the user looks**: beside its neighbours, or else in the middle
        of the view, at a distance at which neither it nor its name covers another. The view stays unless
        the node would be outside of it. A graph that an algorithm has built has places and a view of its
@@ -2683,7 +2810,57 @@ order.
        to the user, who may drag one or zoom meanwhile. Rejected: random places (some were outside, some
        on top of each other), and showing the whole graph after every node (the user's own view would be
        gone).
-108. **A page has one place for each fact, and says what that place says (0.5, second and third review
+     - **A place belongs to a node that some version has, or that is staged** (fourth review, #671). The page
+       kept the places of nodes that were staged and taken back. The next one of that name appeared there,
+       wherever the user looked by then, and was invisible even after the commit. When a node is staged no
+       longer the engine is asked whether any version has one of that name; if none does, the place is
+       forgotten. One that comes back to its place in an older version is shown there. Rejected: a list of
+       the nodes that are only staged (each drag, commit and merge, and the copy of the places for a
+       derived graph, would have to keep it right).
+     - **Whether a view shows the whole graph is a fact about that view** (fourth review, #630). The page
+       had compared the view with the last one that it had fitted. A look at a derived graph, an arrow key
+       and a click that trembled by a pixel all made another view, so the graph no longer followed the size
+       of the window, and in a narrow one 15 of 26 nodes were outside. The view says now for which canvas it
+       shows the whole graph, wherever the user has been in between, and only moving or zooming it ends
+       that. The page fits such a view again when the canvas has another size, when a part of what it draws
+       would be outside, such as after another branch is checked out, and when the keyboard gets to a node
+       that was dragged out. The smallest scale for zooming is 0.1 or that of the whole graph, whichever is
+       smaller: a large graph in a small window needs less than 0.1, and "−" had made it larger there
+       (#685). Rejected: fitting it with every change (the picture would jump although nothing is hidden).
+     - **A graph that an algorithm has built lives as long as something leads to it** (fourth review, #631):
+       the view, the panel that offers it, a branch, or arguments that name it. The page proposes the viewed
+       graph as the one that `is_isomorphic` compares with. The run released what the panel had offered
+       before it read its arguments, so after a step back to the branch the proposal failed. Whenever one of
+       the four changes, the page asks all of them, and releases what none has. While the arguments cannot
+       be read they may name any. Rejected: holding the graph for the length of the run (pressing "Run" once
+       more would fail), and proposing the graph that is viewed after each step (it would always be compared
+       with itself; to go to another version with the arguments in place is how two are compared).
+     - **A proposal is for the graph that is viewed.** What it was made of, the selection of that moment
+       included, is kept, and another version gets the same proposal with nodes that it has. After a look
+       at an older version the arguments are the former ones again. What the user has written stays.
+     - **Which algorithms give nodes a number is written down** (fourth review, #632). The page had taken
+       every list of pairs for that if the first of each was the name of a node, and in a graph with nodes
+       named after the 16 kinds of triads the census of the whole graph became a ranking of nodes. The
+       canvas and the table ask the same list now, so `hits` has a table, too. A test finds out from the
+       engine which algorithms belong there: it runs each on a graph and on the same graph with other
+       names, which the names of nodes follow and those of triads do not. Rejected: naming the one
+       exception (the next algorithm that returns pairs would be the second).
+     - **Which cells are nodes is for the engine to say** (fourth review, #686). In the rows of a query a node
+       is its ID, a text like any other, and the page had marked every node that was called like some cell:
+       with a node "hub", a query for the attribute `kind = 'hub'` marked that one. The planner knows which
+       variables of a statement are nodes or relationships. So `query` and `execute` say it for each column,
+       also for IDs, for lists and for what `WITH` hands on, and the page marks these cells only. Where the
+       statement does not say it, nothing is marked. Rejected: asking the values while the query runs (the
+       examples of the page return `id(n)`, which is a text by then); a type for every expression (nobody
+       asks for the others); a field in the public results of the Rust library (it would break who takes
+       them apart, so a hidden function plans the statement again, which takes a few microseconds); and a
+       note that the page marks whatever is called like a node (it would explain the defect, not end it).
+     - **A guaranteed bound is rounded up** (fourth review, #690), as in the reports of the benchmarks
+       (decision 109, #640). The page rounded the L1 bound of a PageRank index to the nearest three digits, and
+       for four of its ten samples promised more than the engine does. The bound of a search in the Resilience
+       Lab was rounded up already. The times and gaps that were measured there are the longest and the largest
+       now, where the page had said *at most* and *up to*.
+108. **A page has one place for each fact, and says what that place says (0.5, second to fourth review
      of the demos).** Decision 91 gave the parts of a page one source where they contradicted each other. The
      second review found the same defect one step further out: between the page and its worker, between
      the ways that lead to one version, and between a sentence and the report that it describes.
@@ -2725,7 +2902,36 @@ order.
        what the row said. The method that writes compares, not the page, and writes nothing if the head says
        something else. Rejected: merging again without a word when a branch has moved (whoever has read the
        choices once would not read them again); refusing every action while an older version is on display
-       (what has not changed since can be decided there).
+       (what has not changed since can be decided there). A row says three things about a correspondence, and
+       a rejection takes away all that is said. So a decision compares everything that the two versions say
+       about the axiom, as SPARQL reads it, whether the page shows it or not (#624). Rejected: comparing only
+       what would go (whoever decides would not learn that somebody has made a claim about the axiom since).
+     - **A row says how much it leaves out (#689).** It has columns for three things, and a rejection takes
+       away all that is said about the axiom, so a comment or a second reviewer went without the page having
+       shown them. The row says now how many statements there are beside those in its columns, and lists
+       everything on demand: what goes with the axiom, and what others say, which stays. A repair removes
+       axioms like a rejection and says the same. The standing query counts what an edge says, and what is in
+       triples was read for the table before, so the table takes 3.2 ms as it did. Opening a row asks for
+       what is said, which takes 1.2 ms. The price is that a commit which adds a statement to the annotation
+       in an edge changes the row of the correspondence, and the history counts it as removed and added.
+       Rejected: everything in the table (12 ms for 297 rows, most of which have nothing to add); the number
+       of those statements alone that would go (whoever decides should know what others say, and it takes a
+       search for every row); a question before every rejection (one more step each time, for what an undo
+       brings back); a query of its own for the edges that say more (1.4 ms for every table), or an index for
+       it, which every version would pay for.
+     - **A resolution is one step, and a side is all of a triple (#626, #628).** It takes up to two commits and a
+       merge. When the second commit failed, for example because a triple came back whose terms had gone,
+       the first one stood, and the same conflict could not be resolved any more. All three versions are
+       made with their indexes now before the first one is published. What gives way takes over the part of
+       the difference between the two versions that is about the conflicting triples and their own
+       annotations (`apply_diff`, so terms come and go here as well). Annotations that an edge cannot hold
+       used to stay, whichever side was kept: a correspondence had the words of both curators if one of them
+       had named a source by its IRI, and one word if the source was a text. The table shows for each
+       version what belongs to its side and, below that, what merges by itself. It called a side "absent"
+       and left it at that, even if a reifier with a name said there why the triple had been withdrawn.
+       Rejected: undoing the first commit when the second one fails (the history would have it, and the
+       watched query would have seen it); letting such annotations stay (what a choice means would depend on
+       where a version keeps them).
      - **The Studio's objects say what the graph says.** A correspondence was a pair with a text for its
        matcher. The graph has axioms, two of them on a pair now and then, and annotations of any terms. A
        matcher in English stopped the whole page, and a second annotation or an IRI hid the confidence, so
@@ -2734,17 +2940,40 @@ order.
        edges hold, and another query what is in triples; it costs 0.4 ms on a version without any.
        Rejected: reading the alignment with SPARQL alone, which sees both alike (3 ms for every version, and
        nothing left that follows it); the literals' texts in place of the terms (`"1"@en` is no
-       confidence); refusing such annotations (they are RDF like any other).
+       confidence); refusing such annotations (they are RDF like any other). The studio had a pattern of its
+       own for what is a number, one for all datatypes. By that, `"0.01"^^xsd:integer` was 0.01, and the repair
+       removed a correct correspondence for it and kept the false one (#627). The engine says now what a
+       literal is worth, with one question for all rows, and none if every confidence is an integer or a
+       double. Rejected: the texts and ranges of sixteen datatypes in the page (a second place for one fact).
+       The example queries were left behind: those in Cypher read edges alone and named no curator for an
+       axiom with two annotations, and the one in SPARQL counted annotations for axioms (#661, #664). They
+       are held against the lines of the text now. The Cypher example that names curators joins an edge with
+       the reifiers of its triple, which takes 3 ms; the one that is the standing query still reads edges
+       only and says so. Rejected: the join in the standing query, which every version would pay for.
      - **A term is there as long as a triple has it.** The engine keeps a node until somebody removes it,
        RDF knows no terms but those of its triples, and the writers refuse a graph with others. A rejected
        correspondence could leave its ends behind. Two branches that each took other triples of a term, such
        as the year in which two patients were born, merged without a conflict into a version that no format
-       could write, nor any version after it. The studio's edits take such terms along now, and its merges
+       could write, nor any version after it. What the studio writes takes such terms along now, and its merges
        and undos say that nodes are implied by their edges (decision 112). At first the studio did that
        itself: it made such a merge again with a version of its own, from which the terms were gone, so the
        merge recorded a version that nobody had made. Rejected: a commit that tidies up after the merge
        (undoing the merge would be refused then, because its triple comes back and the term does not);
        leaving such terms out of the text (it would not have the content of the version).
+     - **What the Studio writes is an update like any other (#625, #626, #659).** Its decisions were edits of
+       nodes and edges, and it did for itself what the engine does for every update: bring the terms of new
+       triples, take those along that have none left, and keep an annotation in an edge or in triples. It
+       missed cases of each. An accepted axiom could have the curator's word in its edge and another
+       annotation in triples, which is not what a reader makes of the text, so the promise of the export view
+       did not hold. A correspondence whose entity had lost its last triple could not be accepted. And looking
+       for terms without triples took the square of their number. Accepting, rejecting, a repair and the steps
+       of the scenario are SPARQL updates now, and all that the page knows is what belongs to a triple: what
+       blank nodes say that are about it alone. A decision takes 4 ms for that; the digest that every commit
+       computes takes 6. A merge puts together what two versions keep, so the page says what its promise
+       covers. Rejected: labels and folding in the page (a label is a hash of
+       the canonical form of all that is said about a blank node); writing and reading the whole text at every
+       commit (it would also change what the decision is not about); a second commit that puts a merge in
+       order (undoing the merge would be refused then).
      - **A name belongs to a version.** The page had one map of labels, from the documents that it starts
        with, so a renamed class kept its old name everywhere, beside the new label in the same row. Every
        name is asked for with its version now. The first version takes a query over all labels, 2.4 ms;
@@ -2757,6 +2986,14 @@ order.
        than the one that was read about a moment before. Choices that only an action reads are kept by the
        ID of their field; the text of a query is its own even when it is empty, and an example is put there
        only when one is chosen.
+     - **A list has what its label says, or says what is missing (#662, #668, #672).** The pairs that the aligner
+       missed were shown without those that the version holds, a difference between versions was cut after
+       1,000 changes, and the box for an undo had a list of its own of the kinds of commits that it offers,
+       without the undos. The first and the last one show what the model has now: the reference without the
+       proposals, and every commit that `revert` accepts. That includes those of the pipeline, so the box
+       suggests the last commit and not the first one. A difference is still cut, because it can have many
+       thousands of rows; its caption says so, and a button shows the rest. Rejected: an undo that spares the
+       pipeline (one more rule, for something that a second click takes back).
      - **How a value is shown decides nothing.** The page looks up whether a text is a node before it reads
        it as RDF, and its reader takes everything that is no literal for a text. A standing query ends when
        the engine cannot follow, and for no other reason. Names that come from a query are looked up
@@ -2849,9 +3086,39 @@ order.
        by the page's rule now, 13.6% instead of 13.3% for a table of 15 seconds. Both languages check the same
        list of 241 counts, and the guide's table is compared with what the example prints. Rejected: calling
        them two policies (the guide offers the example as the page's measurement).
+
+     The fourth review found that some of these rules did not hold everywhere.
+
+     - **What an old table says does not depend on who looks (#645).** The example computed a table when
+       somebody looked at the very moment at which it was due, and put it to use at a later look. After a
+       look that came too late there was none, and a look when the next one was due replaced the one that
+       still waited. The bundled run looks four times per second at 1,700 changes, so its figures were
+       right; whoever looked only when a table was due found 57 cities cut off after 30 seconds instead of
+       28. Now the time of the version says which table it has, and `as_of` finds the version for which that
+       is computed; `look` is not told the time any more. The history has to reach back to that version, so
+       the example looks before it cuts its history, and a table that nobody can know any more is an error.
+       Rejected: only putting the waiting table to use before the next one is computed (a look that misses
+       the moment would still find none); showing every version to the tables (a call per change, in the
+       loop that is timed).
+     - **A way that is only drawn is no route (#646).** An old table keeps the way to a city that is cut
+       off, so that the page can draw it in red. It was in the field of the routes, and every reader had to
+       know that. *Cut the first hop* did not: it reported a satellite that had failed before, let the
+       network run on, and began a new branch, which had forgotten the rest of the storm. The list of the
+       page did not either and counted hops beside "cut off". The field has a route or nothing now, in every
+       mode, and what is left to draw has one of its own. Rejected: asking in the worker whether the route
+       is whole (the next reader would have to ask again). The other way to lose the rest of a storm was to
+       take out a satellite that it had reached before the click: nothing changes then, because nothing is
+       left to lose.
+     - **The launch is a version, too (#676).** The page counted the changes that are kept, and called them
+       the versions that can be opened. The launch has the number 0 and can be opened like the others. So
+       the count was one too low until the launch was too old, and a page that waits for somebody to press
+       play offered 0 versions while it showed one. It counts the numbers that can be opened now. The
+       versions made so far have the launch among them as well, or more could be opened than there were.
+       Rejected: a note "besides the launch" (the count stands in three places, one of which has no room for
+       it).
 109. **Evidence says how it was made, and a check comes to its end (second review of 0.5: #486, #487,
      #499–#501, #505, #506, #513, #514, #519, #520, #525, #526, #530; third: #577, #581–#584, #595, #596,
-     #602).** The checks that decision 89 had
+     #602; fourth: #640–#642).** The checks that decision 89 had
      added looked at less than they claimed, and one of them could wait forever.
      - **A time limit holds for everything that comes from a command**, also for what it leaves behind. On
        Windows a job object has all of these processes, because a command starts suspended until it is in
@@ -2859,7 +3126,11 @@ order.
        the group does not, so there the script answers to the signal. A process can leave its group, so the wait
        for the output after the limit has an end as well, and the result says that something may still run.
        Rejected: `taskkill /T` (it looks for the children of a process that may be gone), and the output in a
-       file (a command would count as done while its children still write).
+       file (a command would count as done while its children still write). The errors of the commands inside
+       a check were in a file all the same, so a check passed while a process that had nothing but them went
+       on (#641). They have a pipe of their own now, and a command is over when both are closed. Rejected:
+       waiting until no process of a command is left (a compiler may start a service for the next builds,
+       which has neither, and every step would take its whole limit).
      - **Every step has a limit, not only those where somebody thought of one**: half an hour, an hour for the
        two that take 18 minutes, five minutes for a mutant, which may loop by its nature. The jobs of CI
        have several times that, and a test compares the two. A mutant that is ended is not caught, because
@@ -2895,7 +3166,21 @@ order.
        What a benchmark calls equal is equal as its own library sees it, Arrow tables with their schema (#583): the
        two ways to export edges were compared after a conversion to lists, which hid other types and another
        order. A bound in a report is rounded up and has its definition with it (#596): the largest difference from HiGHS
-       was called relative, although it is divided by max(1, |optimum|), and was above the published bound.
+       was called relative, although it is divided by max(1, |optimum|), and was above the published bound. It
+       is computed from the exact optimum as well, and rounded once, at the end (#640): an optimum that became
+       a float first took a small difference with it, so three programs, one of which differs, got the bound 0.
+       A number that was measured, and rounded to the nearest digit, is not called a bound: the largest L1
+       difference of the GPU kernels had an *at most* before it.
+     - **A report prints what the run wrote** (#642). The report of the library benchmark checked the times of the
+       cases and not those of the adjacency view, which stand below them, so an edited file could give a negative
+       time or the name of another graph. Every number that a report takes from a file has to be possible now,
+       and to agree with what else the raw data say. This cannot find a number that somebody has made up well, so
+       a run ends with the SHA-256 sums of its files, and a report refuses a file that has another one. The
+       run says that it has sums, so that they cannot go missing unnoticed. Older runs have none; their reports
+       come with a note. The work of the index updates is called deterministic, so it has to be the same in every
+       repetition. One old run fails that; its updates depended on hash order, and it had been superseded for that
+       reason. Rejected: signatures (who makes evidence up on purpose has the key as well; this is about edits
+       and mix-ups), and digests in the manifest alone (it is printed, too, and would have none itself).
      - **The API reference is read from the sources and compared with the installed package**, names, kinds and
        defaults of all parameters. So the site needs no build of the extension, and a construct that the
        generator does not know cannot show a wrong call for long.
@@ -3002,6 +3287,10 @@ order.
        on one processor, and longer than a second on a CI machine. Now they go on for up to 10 seconds, the
        time they wait for a lock, as long as there is something of that name. Where nothing is there, the
        caller may not create it, and says so after a second as before.
+     - **What is in the way has the name that it is said to have (#691).** The names around a new ref are
+       looked at one directory after the other. Another writer could replace the directory `a` by `A` in
+       between, and the refused writer was told of a ref that had never existed. What is found is
+       looked for once more under its name, and if it is not there, the look starts again.
      - **A lock left behind stops the names around it.** `a.lock` keeps `a/b` from being created
        until somebody deletes it, which the error asks for. Rejected: ignoring it once there are
        other refs below `a` (one more rule, for a lock that can hardly come into being then), and

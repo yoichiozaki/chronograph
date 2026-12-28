@@ -12,8 +12,9 @@ use std::fmt::Display;
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyBool, PyFloat, PyInt, PyTuple, PyType};
+use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyString, PyTuple, PyType};
 
+use crate::cancel::items;
 use crate::{exc, type_name};
 
 /// An iterable argument with ``()`` for its default. ``None`` is not another way to leave it out: it is
@@ -68,12 +69,22 @@ pub(crate) fn index<'py>(obj: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyInt>>
     Ok(int.cast_into()?)
 }
 
-/// The class that defines the special method `method` of `obj`. Python looks for it in the type and
-/// its bases, not in the object.
-fn definer<'py>(obj: &Bound<'py, PyAny>, method: &str) -> PyResult<Option<Bound<'py, PyType>>> {
-    for class in obj.get_type().mro() {
-        if class.getattr("__dict__")?.contains(method)? {
-            return Ok(Some(class.cast_into()?));
+/// What Python calls for the special method `method` of `obj`: the first one of that name in the type
+/// and its bases, not in the object. No code of a caller runs. The attributes ``__mro__`` and
+/// ``__dict__`` of a class can be those of its metaclass, so ``type`` itself reads them, and what is
+/// found is not bound, for a descriptor can have a method for objects and none for the class.
+fn special<'py>(obj: &Bound<'py, PyAny>, method: &str) -> PyResult<Option<Bound<'py, PyAny>>> {
+    static READERS: PyOnceLock<[Py<PyAny>; 2]> = PyOnceLock::new();
+    let py = obj.py();
+    let [bases, namespace] = READERS.get_or_try_init(py, || {
+        let own = py.get_type::<PyType>().getattr("__dict__")?;
+        let read = |name| PyResult::Ok(own.get_item(name)?.getattr("__get__")?.unbind());
+        PyResult::Ok([read("__mro__")?, read("__dict__")?])
+    })?;
+    for class in bases.bind(py).call1((obj.get_type(),))?.try_iter()? {
+        let namespace = namespace.bind(py).call1((class?,))?;
+        if namespace.contains(method)? {
+            return namespace.get_item(method).map(Some);
         }
     }
     Ok(None)
@@ -81,7 +92,7 @@ fn definer<'py>(obj: &Bound<'py, PyAny>, method: &str) -> PyResult<Option<Bound<
 
 /// Whether Python takes `obj` for an int (see [`index`]).
 pub(crate) fn is_index(obj: &Bound<'_, PyAny>) -> PyResult<bool> {
-    Ok(obj.is_instance_of::<PyInt>() || definer(obj, "__index__")?.is_some())
+    Ok(obj.is_instance_of::<PyInt>() || special(obj, "__index__")?.is_some())
 }
 
 /// [`index`] of an argument that must be `kind` (an int or a number), which ``True`` is not.
@@ -90,13 +101,11 @@ fn to_int<'py>(
     name: &dyn Display,
     kind: &str,
 ) -> PyResult<Bound<'py, PyInt>> {
-    if obj.is_instance_of::<PyBool>() {
+    // This is found out before the method runs, which can change its class.
+    if obj.is_instance_of::<PyBool>() || !is_index(obj)? {
         return Err(wrong_type(obj, name, kind));
     }
-    index(obj).map_err(|e| match definer(obj, "__index__") {
-        Ok(None) => wrong_type(obj, name, kind),
-        _ => e,
-    })
+    index(obj)
 }
 
 /// The int `obj`, called `name` in errors, or an object that stands for one (``__index__``, which
@@ -139,8 +148,8 @@ impl Number for f64 {
         }
         // Any other method than that of `int` is a caller's, and so is whatever it raises.
         if !obj.is_exact_instance_of::<PyInt>()
-            && let Some(class) = definer(obj, "__float__")?
-            && !class.is(obj.py().get_type::<PyInt>())
+            && let Some(method) = special(obj, "__float__")?
+            && !method.is(&obj.py().get_type::<PyInt>().getattr("__float__")?)
         {
             return obj.extract();
         }
@@ -178,10 +187,17 @@ impl<T: Number> Number for (T, T) {
 }
 
 impl<T: Number> Number for Vec<T> {
+    /// Each item is read before the next one is asked for: a sequence can make them in one object.
     fn read(obj: &Bound<'_, PyAny>, name: &dyn Display) -> PyResult<Self> {
-        obj.extract::<Vec<Bound<'_, PyAny>>>()?
-            .iter()
-            .map(|x| T::read(x, &format_args!("an item of {name}")))
+        // As ``PySequence_Check`` tells a sequence. For ``collections.abc``, NumPy's arrays are none.
+        let sequence = !obj.is_instance_of::<PyDict>()
+            && !obj.is_instance_of::<PyString>()
+            && special(obj, "__getitem__")?.is_some();
+        if !sequence {
+            return Err(wrong_type(obj, name, "a sequence"));
+        }
+        items(obj)?
+            .map(|x| T::read(&x?, &format_args!("an item of {name}")))
             .collect()
     }
 }

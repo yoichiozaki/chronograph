@@ -24,10 +24,11 @@ import datetime
 import decimal
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
-from typing import TypeAlias
+from typing import SupportsIndex, TypeAlias
 
 from chronograph import rdf
 from chronograph._errors import InvalidValueError
+from chronograph._interop import _exact_id, _text
 from chronograph._native import (
     Graph,
     Snapshot,
@@ -75,8 +76,9 @@ class Solutions:
         return len(self.rows)
 
     def __iter__(self) -> Iterator[dict[str, str]]:
+        variables = [*map(_exact_id, self.variables)]
         for row in self.rows:
-            yield {v: t for v, t in zip(self.variables, row, strict=True) if t is not None}
+            yield {v: t for v, t in zip(variables, row, strict=True) if t is not None}
 
     def column(self, variable: str) -> list[str | None]:
         """Every value of ``variable``, named without ``?`` (:class:`~chronograph.NotFoundError`, a
@@ -137,11 +139,10 @@ class Triples:
     def serialize(self, format: rdf.Format | str = "turtle", *, prefixes: Mapping[str, str] | None = None) -> str:
         """The triples as an RDF document (see :func:`chronograph.rdf.serialize`)."""
         rdf._entries("prefixes", prefixes)
-        if not isinstance(format, str):
-            raise TypeError(f"format must be a str, not {type(format).__name__}")
+        format = _text("format", format)
         if format.lower() in ("ntriples", "nt", "n-triples", "application/n-triples"):
             triples = _watched(self.triples)
-            return "".join(f"{_nt(t.subject)} <{t.predicate}> {_nt(t.object)} .\n" for t in triples)
+            return "".join(f"{_nt(t.subject)} <{_exact_id(t.predicate)}> {_nt(t.object)} .\n" for t in triples)
         return rdf.serialize(self.to_snapshot(), format, prefixes=prefixes)
 
 
@@ -163,6 +164,7 @@ class UpdateResult:
 
 def _nt(node_id: str) -> str:
     """The N-Triples form of a term from its node ID."""
+    node_id = _exact_id(node_id)
     if node_id.startswith(('"', "_:", "<<(")):
         return node_id
     return f"<{node_id}>"
@@ -185,8 +187,8 @@ def query(
     *,
     base: str | None = None,
     now: datetime.datetime | str | None = None,
-    seed: int = 0,
-    max_solutions: int | None = None,
+    seed: SupportsIndex = 0,
+    max_solutions: SupportsIndex | None = None,
 ) -> QueryResult:
     """Runs a SPARQL query on a snapshot that holds RDF (a directed multigraph, see
     :mod:`chronograph.rdf`).
@@ -209,7 +211,7 @@ def query(
     pattern reads a parallel edge that is no triple or attributes that are no annotation, whatever
     the query returns.
     """
-    bindings = [_param(k, v) for k, v in rdf._entries("params", params).items()]
+    bindings = [_param(k, v) for k, v in rdf._entries("params", params)]
     if isinstance(now, datetime.datetime):
         now = now.isoformat()
     kind, a, b = _sparql_query(snapshot, text, bindings, base, now, seed, max_solutions)
@@ -254,8 +256,8 @@ def update(
     *,
     base: str | None = None,
     now: datetime.datetime | str | None = None,
-    seed: int = 0,
-    max_solutions: int | None = None,
+    seed: SupportsIndex = 0,
+    max_solutions: SupportsIndex | None = None,
 ) -> UpdateResult:
     """Runs a SPARQL Update request on a workspace that holds RDF (a directed multigraph),
     all or nothing: on error ``graph`` and its pending changes are unchanged. Each operation

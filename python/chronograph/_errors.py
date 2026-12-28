@@ -92,23 +92,70 @@ class _Bits:
         return _float_from_bits, struct.unpack("<Q", struct.pack("<d", self.value))
 
 
-def _with_bits(value: Any, copies: dict[int, Any]) -> Any:
-    """``value`` with a :class:`_Bits` for each NaN in it. ``copies`` has those of the containers so far, by
-    their ``id``: one can occur twice, and a list or a dict can contain itself."""
-    if type(value) is float and value != value:
-        return _Bits(value)
-    if type(value) not in (tuple, list, dict):
-        return value
-    copied = copies.get(id(value))
-    if copied is None and type(value) is tuple:
-        copied = copies[id(value)] = tuple(_with_bits(item, copies) for item in value)
-    elif copied is None:
-        copied = copies[id(value)] = type(value)()
-        if type(value) is list:
-            copied.extend(_with_bits(item, copies) for item in value)
-        else:
-            copied.update((key, _with_bits(item, copies)) for key, item in value.items())
-    return copied
+class _Repaired:
+    """Stands for ``value`` in a pickle, which is loaded as :func:`_repaired` of the two."""
+
+    def __init__(self, value: Any, repairs: list[tuple[Any, list[tuple[Any, Any]]]]) -> None:
+        self.value, self.repairs = value, repairs
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        return _repaired, (self.value, self.repairs)
+
+
+def _repaired(value: Any, repairs: list[tuple[Any, list[tuple[Any, Any]]]]) -> Any:
+    """``value``, once the lists and dicts in ``repairs`` have the items that are given there by index or key.
+    One that contains the object that is being loaded need not be complete: what it lacks is left out."""
+    for container, items in repairs:
+        for key, item in items:
+            if key in container if type(container) is dict else key < len(container):
+                container[key] = item
+    return value
+
+
+def _with_bits(reduced: tuple[Any, ...]) -> tuple[Any, ...]:
+    """The parts ``reduced`` that an object is pickled as, with the bits of every NaN in them. The pickle that they
+    become a part of knows an object again by its ``id``, so all of them stay the same objects. Lists and dicts
+    get their NaNs after they have been loaded. Nobody can do that for a tuple, so one with a NaN is replaced."""
+    found: dict[int, Any] = {}
+    queue, has_nan = [reduced], False
+    while queue:
+        value: Any = queue.pop()
+        if type(value) is float:
+            has_nan |= value != value
+        elif type(value) in (tuple, list, dict) and id(value) not in found:
+            found[id(value)] = value
+            queue.extend(value.values() if type(value) is dict else value)
+    if not has_nan:
+        return reduced
+    replaced: dict[int, tuple[Any, ...]] = {}
+
+    def exact(value: Any) -> Any:
+        """What is written in the place of ``value``."""
+        if type(value) is float and value != value:
+            return _Bits(value)
+        if type(value) is not tuple:
+            return value
+        if id(value) not in replaced:
+            items = [exact(item) for item in value]
+            replaced[id(value)] = value if all(map(operator.is_, items, value)) else tuple(items)
+        return replaced[id(value)]
+
+    function, arguments, *rest = reduced
+    state = rest[0] if rest else None
+    repairs = []
+    for container in found.values():
+        if type(container) is not tuple and container is not state:
+            entries = container.items() if type(container) is dict else enumerate(container)
+            items = [(key, new) for key, item in entries if (new := exact(item)) is not item]
+            if items:
+                repairs.append((container, items))
+    arguments = exact(arguments)
+    if state is not None:  # the attributes of the object, of which this is the only dict
+        state = {key: exact(item) for key, item in state.items()} if type(state) is dict else exact(state)
+        rest[0] = _Repaired(state, repairs) if repairs else state
+    elif repairs:
+        arguments = (*arguments[:-1], _Repaired(arguments[-1], repairs))
+    return (function, arguments, *rest)
 
 
 class _ExactPickle:
@@ -118,7 +165,7 @@ class _ExactPickle:
 
     def __reduce_ex__(self, protocol: SupportsIndex, /) -> str | tuple[Any, ...]:
         reduced = super().__reduce_ex__(protocol)
-        return _with_bits(reduced, {}) if operator.index(protocol) == 0 else reduced
+        return _with_bits(reduced) if operator.index(protocol) == 0 and isinstance(reduced, tuple) else reduced
 
 
 class ChronographError(_ExactPickle, Exception):

@@ -4,12 +4,14 @@
 //! jumps from the root, and every change feed against an independent multiset difference of
 //! fresh results (from the parent, from a retained sibling or ancestor, along a timeline).
 //! Then exact counters, policies, budgets, fallbacks, error fidelity and sharing on small
-//! graphs.
+//! graphs. The rows of the random queries also check what `column_kinds` says of their columns.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 
-use chronograph_core::query::{QueryChanges, StandingOptions, StandingQuery};
+use chronograph_core::query::{
+    ColumnKind, QueryChanges, StandingOptions, StandingQuery, column_kinds,
+};
 use chronograph_core::{
     Error, Graph, QueryResult, Snapshot, UpdateMode, UpdatePolicy, Value, query,
 };
@@ -792,6 +794,22 @@ fn check(label: &str, got: &Indexed, fresh: &Result<QueryResult, Error>) -> Resu
     }
 }
 
+/// Whether `cell` can be in a column of this kind. The histories have no other texts that begin
+/// like the ID of a node.
+fn fits(cell: &Value, kind: Option<ColumnKind>) -> bool {
+    match (cell, kind) {
+        (Value::Null | Value::Map(_), _) => *cell == Value::Null || kind.is_none(),
+        (Value::Str(id), _) => id.starts_with('n') == (kind == Some(ColumnKind::Node)),
+        (Value::List(ends), Some(ColumnKind::Relationship))
+            if matches!(&ends[..], [Value::Str(_), Value::Str(_)]) =>
+        {
+            ends.iter().all(|end| fits(end, Some(ColumnKind::Node)))
+        }
+        (Value::List(items), _) => items.iter().all(|item| fits(item, kind)),
+        _ => kind.is_none(),
+    }
+}
+
 fn run_history(seed: u64, directed: bool, edits: &[Edit]) -> Result<(), String> {
     let text = random_query(seed);
     let params = BTreeMap::new();
@@ -913,6 +931,19 @@ fn run_history(seed: u64, directed: bool, edits: &[Edit]) -> Result<(), String> 
                 ws = s.branch();
             }
             other => apply(&mut ws, other),
+        }
+    }
+    // What the statement says of its columns, at every version. (Of a UNION, one part may give
+    // nodes and the other, which gives something else, no rows.)
+    for (_, result, ..) in &versions {
+        let Ok(result) = result else { continue };
+        let kinds = column_kinds(&text, &params).map_err(|e| ctx(&e.to_string()))?;
+        for row in &result.rows {
+            for (cell, kind) in row.iter().zip(&kinds) {
+                if !fits(cell, *kind) && (kind.is_some() || !text.contains(" UNION ")) {
+                    return Err(ctx(&format!("{cell:?} in a column with {kind:?}")));
+                }
+            }
         }
     }
     // A timeline from the root along the last branch's lineage.

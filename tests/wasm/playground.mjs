@@ -5,11 +5,11 @@
 
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
-import { pathEdges, template, visualize } from "../../site/playground/algorithms.js";
+import { graphsIn, lacksAnother, nodeValues, pathEdges, template, visualize, visualizeRows } from "../../site/playground/algorithms.js";
 import { decode, encode, float, Float64, load } from "../../site/playground/chronograph.js";
 import { APART, ARROW, edgeShape, freeAngle, freePlace, loopShape } from "../../site/playground/drawing.js";
 import { changeOf, describeEdit, freeKey, replay } from "../../site/playground/staging.js";
-import { compareValues, edgeKey, fieldText, formatCell, formatId, formatNumber, formatPretty, formatValue, largestFirst, parseInteger, parseJson, parseWeight, readText, sameValue, toNumber, truncate } from "../../site/playground/values.js";
+import { compareValues, edgeKey, fieldText, formatBound, formatCell, formatId, formatNumber, formatPretty, formatValue, largestFirst, parseInteger, parseJson, parseWeight, readText, sameValue, toNumber, truncate } from "../../site/playground/values.js";
 
 const path = process.argv[2] ?? "target/wasm32-unknown-unknown/wasm/chronograph_wasm.wasm";
 const cg = await load(await readFile(path));
@@ -152,6 +152,27 @@ check("results show every value as it is", () => {
   assert.deepEqual([formatCell("Shin-Osaka"), formatCell("New York"), formatCell("1:5")], ["Shin-Osaka", "New York", "1:5"]);
 });
 
+check("a query marks the nodes and edges that it returns, and no text that equals an ID", () => {
+  const { snapshot } = cg.create({ directed: true, edits: [{ op: "add_node", id: "hub" }, { op: "add_node", id: "x", attrs: { kind: "hub", pair: ["x", "hub"] } }, { op: "add_node", id: "y" },
+    { op: "add_edge", u: "y", v: "x", weight: 1 }, { op: "add_edge", u: "x", v: "hub", weight: 2 }] });
+  const marked = (what, directed = true) => {
+    // The one match is y, x, hub.
+    const result = cg.call("query", { snapshot, query: `MATCH (a)-[r]->(b)-[q]->(c) RETURN ${what}`, typed: true });
+    const { nodes, edges } = visualizeRows(result, { directed });
+    return [...nodes, ...edges].sort().join(" ");
+  };
+  for (const [what, expected] of [
+    ["b.kind, b.pair, 'y', ['y', 'x'], properties(b)", ""],
+    ["b.kind, id(b)", "x"],
+    ["null, a, collect(c)", "hub y"],
+    ["[id(a), b]", "x y"],
+    ["r, b.pair", '["y","x"]'],
+    ["collect([r, q])", '["x","hub"] ["y","x"]'],
+  ]) assert.equal(marked(what), expected, what);
+  assert.equal(marked("r", false), '["x","y"]', "an undirected edge has one name");
+  cg.release([snapshot]);
+});
+
 check("long results break into lines and are cut with a note", () => {
   const result = { status: "optimal", value: "2/1", flows: [[["Tokyo", "Shinagawa", "1/1"], ["Shinagawa", "Shin-Yokohama", "1/2"]], []], bounds: [-Infinity, -0, 2n ** 70n, float(3)], none: {} };
   const text = formatPretty(result);
@@ -199,6 +220,15 @@ check("exact distances label, sort and scale without rounding", () => {
   assert.equal(formatNumber(0.25), "0.2500");
   assert.equal(formatNumber(12345.678), "1.235e+4");
   cg.release([one.snapshot, two.snapshot], [index.index]);
+});
+check("a guaranteed bound is never shown smaller than it is", () => {
+  assert.deepEqual([1.004e-5, 1.006e-5, 1.01e-5, 1e-5, 9.991e-10, 0.25, 0].map(formatBound), ["1.01e-5", "1.01e-5", "1.01e-5", "1.00e-5", "1.00e-9", "2.50e-1", "0.00e+0"]);
+  const next = random(690);
+  for (let i = 0; i < 5000; i++) {
+    const x = (1 + (9 * next(2 ** 30)) / 2 ** 30) * 10 ** -next(300);
+    const shown = Number(formatBound(x));
+    assert.ok(shown >= x && shown <= 1.0101 * x, `${x} as ${formatBound(x)}`);
+  }
 });
 check("attributes of any size display without throwing", () => {
   const attrs = { count: 9007199254740992n, nested: { low: -9223372036854775808n, list: [9007199254740993n, -9007199254740993n] } };
@@ -383,8 +413,53 @@ check("every algorithm runs with the arguments that the page proposes, and its r
       }
     }
     assert.ok(runs, `${name} runs on none of the samples`);
+    // A snapshot that it proposes is known as one, so that it stays as long as the arguments name it.
+    const args = template(name, { ids: [..."abcde"], snapshot: 987654321 });
+    assert.deepEqual(graphsIn(name, args), JSON.stringify(args).includes("987654321") ? [987654321] : [], name);
   }
+  assert.deepEqual([null, 5, {}, { graph: 1 }].map((args) => graphsIn("is_isomorphic", args)), [[], [], [], []]);
   cg.release([...new Set(samples.map((s) => s.snapshot))]);
+});
+check("numbers of nodes are those that the engine gives to nodes, whatever these are called", () => {
+  const every = [["a", "b", 1], ["a", "c", 1], ["a", "d", 1], ["b", "c", 1], ["b", "d", 1], ["c", "d", 1]];
+  const shapes = [
+    [false, [["a", "b", 2], ["b", "c", 3], ["a", "c", 4], ["c", "d", 1]]], [true, [["a", "b", 2], ["b", "c", 3], ["a", "c", 4], ["c", "d", 1]]],
+    [true, [["a", "b", 1], ["b", "c", 1], ["c", "d", 1], ["d", "a", 1]]], [false, every.filter(([u, v]) => v.charCodeAt() - u.charCodeAt() === 1)], [false, every], [true, every],
+  ];
+  // The same graph twice, the second time with the names of triads, which triadic_census counts.
+  const names = new Map([["a", "003"], ["b", "012"], ["c", "021C"], ["d", "021D"]]);
+  const twins = shapes.map(([directed, edges]) => [[...names.keys()], [...names.values()]].map((ids, i) => ({ ids, ...graph(directed, ids, i ? edges.map(([u, v, w]) => [names.get(u), names.get(v), w]) : edges) })));
+  const pairs = (x) => (Array.isArray(x) && x.length > 0 && x.every((p) => Array.isArray(p) && p.length === 2 && typeof p[0] === "string" && /^(number|bigint)$/.test(typeof p[1])) ? x : null);
+  const scoring = [];
+  for (const name of cg.version().algorithms) {
+    let runs = 0;
+    for (const twin of twins) {
+      try {
+        const [one, two] = twin.map(({ ids, directed, version, snapshot }) => {
+          const args = template(name, { ids, snapshot });
+          const result = cg.run(snapshot, name, args);
+          // A string is no node because there happens to be one of that name: all could be.
+          const drawings = [new Set(ids), { has: (x) => typeof x === "string" }].map((known) => visualize(name, result, args, { ids: known, directed, version }));
+          assert.deepEqual(drawings[1], drawings[0], name);
+          assert.equal(drawings[0].values !== null, nodeValues(name, result) !== null, name);
+          if (result?.snapshot !== undefined) cg.release([result.snapshot]);
+          return { found: pairs(result?.scores ?? result?.authorities ?? result), said: nodeValues(name, result) };
+        });
+        // The names of nodes are others in the second graph; all other names stay.
+        const ofNodes = one.found !== null && JSON.stringify(two.found.map(([id]) => id)) === JSON.stringify(one.found.map(([id]) => names.get(id)));
+        assert.deepEqual([one.said, two.said], ofNodes ? [one.found, two.found] : [null, null], name);
+        if (ofNodes && !scoring.includes(name)) scoring.push(name);
+        runs += 1;
+      } catch (e) {
+        if (!e.kind) throw e; // not every algorithm takes every kind of graph
+      }
+    }
+    assert.ok(runs, `${name} runs on none of the samples`);
+  }
+  assert.ok(scoring.length > 20 && scoring.includes("greedy_color") && !scoring.includes("triadic_census"), scoring.join());
+  // Where the arguments name one node there is one number, and no ranking.
+  assert.equal(nodeValues("eccentricity", cg.run(twins[0][0].snapshot, "eccentricity", { v: "a" })), null);
+  cg.release(twins.flat().map((t) => t.snapshot));
 });
 check("the selected nodes are the arguments, one node twice wherever the engine takes it", () => {
   const edges = [["a", "b", 2], ["b", "c", 3], ["c", "a", 4], ["c", "d", 1], ["b", "b", 1]];
@@ -450,6 +525,49 @@ check("the selected nodes are the arguments, one node twice wherever the engine 
   assert.deepEqual([propose("eccentricity", ["c"]), propose("eccentricity", ["c"], true), propose("eccentricity", [], true)], [{}, { v: "c" }, {}]);
   assert.deepEqual([propose("steiner_tree", ["d", "a"]), propose("steiner_tree", ["b"])], [{ terminals: ["d", "a"] }, { terminals: ["b", "d", "c"] }]);
   cg.release(samples.map((s) => s.snapshot));
+});
+check("a graph with one node gets proposals for that node, whatever it is called", () => {
+  /** What the engine makes of every proposal for a graph with this node alone, with "?" in the place of its name. */
+  const outcomes = (id) => [false, true].flatMap((directed) => {
+    const { snapshot } = cg.create({ directed, edits: [{ op: "add_node", id }] });
+    const out = [];
+    for (const name of cg.version().algorithms) {
+      for (const [selected, optional] of [[[], false], [[], true], [[id], false], [[id], true], [[id, id], true]]) {
+        const args = template(name, { ids: [id], selected, snapshot, optional });
+        let says = "ok";
+        try {
+          const result = cg.run(snapshot, name, args);
+          if (result?.snapshot !== undefined) cg.release([result.snapshot]);
+        } catch (e) {
+          says = e.message;
+          assert.ok(!/^(NodeNotFoundError|RequestError)$/.test(e.name), `${name} ${JSON.stringify(args)}: ${e}`);
+        }
+        // Only flows and cuts need a second node, and there is none. The page says so beforehand.
+        assert.equal(/must differ|no node cut between adjacent/.test(says), lacksAnother(name, args), `${name} ${JSON.stringify(args)}: ${says}`);
+        out.push([name, selected.length, optional, says, JSON.stringify(args).replaceAll(JSON.stringify(id), "?").replace(String(snapshot), "#")]);
+      }
+    }
+    cg.release([snapshot]);
+    return out;
+  });
+  const [a, b, other] = ["a", "b", "x y"].map(outcomes);
+  assert.deepEqual([b, other], [a, a]);
+  const refused = new Set(a.filter(([, , , says]) => says.includes("must differ") || says.includes("no node cut between")).map(([name]) => name));
+  assert.deepEqual([...refused].sort(), ["edge_connectivity", "maximum_flow", "maximum_flow_value", "minimum_cut", "minimum_edge_cut", "minimum_node_cut", "multicommodity_flow", "node_connectivity"]);
+  // Where an algorithm takes any number of nodes, the one that is selected is enough, also among others.
+  const propose = (name, options) => template(name, { ids: [..."abcd"], ...options });
+  const lists = new Set();
+  for (const name of cg.version().algorithms) {
+    for (const [key, value] of Object.entries(propose(name, { selected: ["b"], optional: true }))) {
+      if (key === "communities" || !Array.isArray(value) || Array.isArray(value[0])) continue;
+      assert.deepEqual(value, ["b"], `${name} ${key}`);
+      lists.add(key);
+    }
+  }
+  assert.deepEqual([...lists].sort(), ["centers", "nodes", "sources", "start", "terminals"]);
+  assert.deepEqual([propose("voronoi_cells", { selected: ["b"] }), propose("voronoi_cells", {})], [{ centers: ["b", "d"] }, { centers: ["a", "d"] }]);
+  // An empty graph has no node to propose, so the arguments only show what they look like.
+  assert.deepEqual(["shortest_path", "maximum_flow", "voronoi_cells"].map((name) => template(name, { ids: [] })), [{ source: "a", target: "b" }, { source: "a", sink: "b" }, { centers: ["a", "b"] }]);
 });
 check("a cycle is drawn with the edge that closes it, a path without one", () => {
   const ring = [["a", "b", 1], ["b", "c", 1], ["c", "a", 1]];

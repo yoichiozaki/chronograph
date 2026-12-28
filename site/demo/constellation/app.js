@@ -254,9 +254,9 @@ function drawRoutes() {
   const color = frame.shown ? BRANCH : ROUTE;
   const chosenLast = [...frame.routes].sort((a, b) => (a.city === frame.target) - (b.city === frame.target));
   globe.setRoutes(
-    chosenLast.map(({ city, path, cut }) => {
+    chosenLast.map(({ city, path, broken }) => {
       const chosen = city === frame.target;
-      return { path, color: cut ? CUT : color.map((x) => x * (chosen ? 1 : 0.62)), width: chosen ? 2.3 : 1.25, packets: !cut };
+      return { path: broken ?? path, color: broken ? CUT : color.map((x) => x * (chosen ? 1 : 0.62)), width: chosen ? 2.3 : 1.25, packets: !broken };
     }),
   );
 }
@@ -539,6 +539,7 @@ function drawControls() {
 
 function drawNumbers() {
   const { stats, lines, mode, shown: line } = frame;
+  const versions = frame.kept === 1 ? "version" : "versions";
   app.dataset.shown = line;
   drawControls();
   if (playing && frame.live) {
@@ -547,11 +548,11 @@ function drawNumbers() {
     write($("rate-unit"), `versions per second, ${mode === "refresh" ? "with routes up to 15 seconds old" : "each with exact routes"}`);
   } else {
     write($("rate"), number.format(frame.kept));
-    write($("rate-unit"), `versions can be opened${line ? " on the branch" : ""}, by time or by number${frame.first ? ` from ${number.format(frame.first)} on` : ""}`);
+    write($("rate-unit"), `${versions} can be opened${line ? " on the branch" : ""}, by time or by number${frame.first ? ` from ${number.format(frame.first)} on` : ""}`);
   }
   // The same on the stage, where the panel is not beside it.
   write($("pulse"), $("rate").textContent);
-  write($("pulse-unit"), playing && frame.live ? "versions per second" : "versions to open");
+  write($("pulse-unit"), playing && frame.live ? "versions per second" : `${versions} to open`);
   write($("per-version"), stats.perVersion ? micro(stats.perVersion) : "–");
   write($("from-scratch"), stats.fromScratch ? micro(stats.fromScratch) : "–");
   write($("versions"), number.format(frame.versions));

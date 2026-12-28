@@ -64,8 +64,13 @@ that it had: a table belongs to versions, not to the clock. What it is worth fol
 the changes since: which links of them are gone, and how long the others take now. That is a matter of
 the version alone. So the counter, the routes, the globe and the timeline say the same about a version,
 whether one watched it, goes back to its moment, asks for its number, or chooses the mode only then, and
-a branch goes on with the table that is in use where it begins. The exact table follows underneath all
-the while; back in the first mode, nothing is missing.
+a branch goes on with the table that is in use where it begins. In the Python example, too, a sample finds
+the same however many others there are: the time of the version says which table it has, and
+[`as_of`](semantics.md#timestamps-and-time-travel) finds the version for which that was computed. The exact
+table follows underneath all the while; back in the first mode, nothing is missing.
+
+The page draws the way to a city that is cut off in red. That is what the table still has, but no route: it
+has no hops to count, and none to cut.
 
 ## How many satellites can fail
 
@@ -184,12 +189,14 @@ assert cg.sssp(storm.commit(), "Tokyo").distance_to("London") == 2_420 + 4 * 6_6
   others follow in its microsecond, the branch makes their changes next. It begins when that version was
   made, not at the moment that the clock shows, so it is the same however one got there, and its own
   versions are numbered on from there. How many can be opened, and which numbers, is said of the line on
-  display; a number that this line does not have, or has no longer, opens nothing, and the page says
-  which ones there are.
+  display, and the launch counts for as long as it is kept; a number that this line does not have, or has
+  no longer, opens nothing, and the page says which ones there are.
 - **Branches.** A what-if forks the version on display. Both lines then take the same events, except
   those of lost satellites, and `paths_changes` compares their tables: five times per second while the
   network runs, and for the very versions on display when it stands still. It is a comparison of the exact
-  tables from one city, so it is made again after every command, and in the third mode there is none.
+  tables from one city, so it is made again after every command, and in the third mode there is none. New
+  failures begin a new branch, which replaces the one before. A satellite that has failed already cannot fail
+  again: taking it out changes nothing, and what is still to fail on the branch does.
 - **When the machine cannot keep up**, the clock slows down; no event is ever skipped.
 - **Without a graphics card** the processor draws the globe, on the cores that the engine needs. The
   page then draws fewer pixels and spends 30% of the time on it at most. Browsers do not always say
@@ -236,7 +243,8 @@ More figures and the method: [performance](performance.md#a-version-per-event-05
   version of the first second, and those that share a microsecond, with the event of their number;
   the routes with a separate Dijkstra; the recorded latencies with that Dijkstra, version by
   version; a table that is refreshed now and then, watched and looked up later, with one from
-  scratch for the links of its refresh whose ways are followed through the links of the moment; the
+  scratch for the links of its refresh whose ways are followed through the links of the moment, also
+  in a small network of satellites that stand still, where a version outlasts several refreshes; the
   versions around every refresh, and the branches from them, by each way that leads there, which
   must all show the same; a version that was chosen with itself, after the lines beside it have
   changed; the memory after 400,000 versions with its bound; and the measured time of a table from
@@ -247,9 +255,11 @@ More figures and the method: [performance](performance.md#a-version-per-event-05
 - [`tests/python/test_constellation.py`](../tests/python/test_constellation.py) does the same for the
   Python example. Both check
   [`constellation_parity.json`](../tests/site/constellation_parity.json): the SHA-256 of the first
-  3,407 events, the content digests of the graphs before and after them, and how many cities a table of
-  15 seconds cuts off at each of the 241 samples of the minute above. The percentages of that table are
-  those that the example prints.
+  3,407 events, the content digests of the graphs before and after them, those of the four tables that
+  are computed every 15 seconds in the minute above, and how many cities these cut off at each of its 241
+  samples. The Python test also takes some of the samples only, when a table is due, at other times or
+  back in time, and random streams with long pauses, whose tables it works out from the links alone. The
+  percentages in the table above are those that the example prints.
 - [`tests/site/constellation_browser.mjs`](../tests/site/constellation_browser.mjs) (before every
   deployment) runs the page in a headless browser: that it starts by itself and commits thousands of
   versions per second, the three modes, rewinding, in the third mode too, single versions with the

@@ -7,8 +7,9 @@ the OS for every child process. A memory pilot first estimates every retained-si
 the requested sibling count and limits the retain family (one common count for all methods) or
 refuses the run when it would not fit under ``--memory-share`` of the available memory. Raw
 JSON, a manifest (environment, commands, seeds, limits,
-toolchain, source fingerprint) and per-process metadata are written under
-``build/bench/<run-id>/``. Tables are produced separately by ``scripts/bench_report.py``.
+toolchain, source fingerprint), per-process metadata and, at the end, the SHA-256 sums of them all are
+written under ``build/bench/<run-id>/``. Tables are produced separately by ``scripts/bench_report.py``,
+which refuses files that have changed since.
 
 POSIX:       python3 scripts/bench.py --profile smoke
 PowerShell:  python scripts\\bench.py --profile standard --reps 5
@@ -404,6 +405,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "release_profile": "codegen-units=1, lto=thin, debug=line-tables-only (crates/chronograph-bench/Cargo.toml)",
         "fingerprint": verify.source_fingerprint(),
         "command": [sys.executable, *sys.argv],
+        "sums": verify.SUMS,
     }
     (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     if refusals:
@@ -478,6 +480,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     manifest["finished_utc"] = _dt.datetime.now(_dt.UTC).isoformat()
     manifest["process_failures"] = failures
     (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    verify.write_sums(out_dir, [out_dir / "manifest.json", *sorted(raw.glob("*.json"))])
     print(f"[bench] raw data: {out_dir.relative_to(ROOT)} (failures: {failures})")
     return 0 if failures == 0 else 1
 
