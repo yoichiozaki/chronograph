@@ -1046,9 +1046,11 @@ def stored(
     size: Size,
     directory: str,
     store: Callable[[list[Edit]], None],
-    load: Callable[[int], dict[Arc, int]],
+    load: Callable[[int], Any],
+    arcs: Callable[[Any], dict[Arc, int]] = dict,
 ) -> Result:
-    """Stores one version after the other, each made of the one before, and then loads the first and the last."""
+    """Stores one version after the other, each made of the one before, and then loads the first and the last. What
+    ``load`` returns is what the tool computes with, and ``arcs`` are its arcs."""
     clock, start = Clock(), on_disk(directory)
     changes = chained(size, size.versions)
     for edits in changes:
@@ -1059,7 +1061,7 @@ def stored(
     for i in (0, len(changes) - 1):
         with clock("loading one"):
             found = load(i)
-        out.append(sorted([u, v, w] for (u, v), w in found.items()))
+        out.append(sorted([u, v, w] for (u, v), w in arcs(found).items()))
     return out, {**clock.milliseconds(), "a version on disk, KiB": bytes_each}
 
 
@@ -1097,11 +1099,10 @@ def _(size: Size) -> Result:
             tip = repo.publish("main", work.commit(), base=tip.commit_id)
             commits.append(tip.commit_id)
 
-        def load(i: int) -> dict[Arc, int]:
-            version = cg.Repository(directory).load(commits[i])
+        def arcs(version: Any) -> dict[Arc, int]:
             return {(int(u[1:]), int(v[1:])): w for u, v, w in version.edges()}
 
-        return stored(size, directory, store, load)
+        return stored(size, directory, store, lambda i: cg.Repository(directory).load(commits[i]), arcs)
 
 
 @way("shared", "Git: a file with a line for each edge, and `git commit`")
@@ -1154,11 +1155,10 @@ def _(size: Size) -> Result:
                 file.flush()
                 os.fsync(file.fileno())
 
-        def load(i: int) -> dict[Arc, int]:
-            version = pickle.loads(files[i].read_bytes())
+        def arcs(version: Any) -> dict[Arc, int]:
             return {(u, v): w for u, v, w in version.edges(data="weight")}
 
-        return stored(size, directory, store, load)
+        return stored(size, directory, store, lambda i: pickle.loads(files[i].read_bytes()), arcs)
 
 
 @way("shared", "DoltLite: a table of edges, and `dolt_commit`", "doltlite")

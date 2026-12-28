@@ -26,6 +26,24 @@ Versioned knowledge graphs, live queries and exact optimization
   `rdf_append`, `rdf_serialize` and `rdf_canonicalize`. The W3C RDF and RDFC-1.0 test suites are vendored with
   their licenses (1,233 tests, all passing), rdflib is the Python tests' oracle, and
   `chronograph-bench rdf` measures throughput on 1,090,000 generated triples.
+- **RDF/XML interchange** ([RDF](docs/rdf.md); [decision 119](docs/decisions.md), #722): native
+  reading and writing of RDF/XML (`rdfxml`, `rdf/xml`, `rdf-xml`, `xml`, `application/rdf+xml`;
+  extensions `.rdf`, `.owl`, `.xml`) in `chronograph-core`, Python and WebAssembly, without
+  external crates. Includes a non-recursive XML 1.0 + Namespaces 1.0 parser (UTF-8 and UTF-16 with
+  a byte order mark, internal DTD `<!ENTITY>` declarations with depth and linear expansion bounds
+  against billion-laughs and quadratic-blowup inputs, Exclusive XML Canonicalization for
+  `rdf:parseType="Literal"`, and `RdfSyntaxError` positions), the full RDF 1.1 XML Syntax grammar
+  plus RDF 1.2 (`rdf:version`, `its:dir`, `rdf:parseType="Triple"`, `rdf:annotation` and
+  `rdf:annotationNodeID`), and a deterministic readable writer (typed node elements, inline
+  single-use blank nodes, `rdf:parseType="Collection"` for resource lists, upfront rejection of
+  named graphs and unrepresentable predicates or characters). All 197 W3C RDF 1.1 and RDF 1.2 XML
+  tests are vendored with their license and pass (1,430 W3C RDF tests in all, 930 round-tripped
+  through snapshots and writers), verified against `rdflib` and `pyoxigraph` on randomized graphs
+  and public ontologies.
+- **JSON-LD 1.1** ([RDF](docs/rdf.md#json-ld-11); [decision 120](docs/decisions.md); #723) in Rust, Python and WebAssembly:
+  datasets with offline contexts, indexed and scoped terms, lists, named graphs and canonical JSON literals are read, and
+  expanded JSON-LD is written. Contexts come from the caller by their URL; nothing is ever fetched. The W3C `toRdf` and
+  `fromRdf` suites are vendored: all 502 cases of JSON-LD 1.1 pass, and the 20 exclusions require JSON-LD 1.0.
 - **SPARQL 1.1** ([SPARQL](docs/sparql.md); [decision 70](docs/decisions.md)): queries over
   snapshots that hold RDF and updates of workspaces, read directly from the RDF mapping.
   `SELECT`, `ASK`, `CONSTRUCT` and `DESCRIBE`; `OPTIONAL`, `UNION`, `MINUS`, `FILTER`, `BIND`,
@@ -46,6 +64,10 @@ Versioned knowledge graphs, live queries and exact optimization
   update tests are vendored with their license (all 524 pass), rdflib's SPARQL engine is the oracle of generated queries and updates, and
   `chronograph-bench sparql` measures basic graph patterns, property paths and updates on
   1,090,000 generated triples.
+- **Standing SPARQL queries** ([docs](docs/sparql.md#standing-queries); [decision 121](docs/decisions.md); #724):
+  `sparql.standing_query` keeps a `SELECT` or `ASK` current across descendants. `result` has the same order and ties as
+  `sparql.query`; `changes` and `timeline` report the rows that enter and leave it. The dynamic policy also maintains
+  removals, and `stats` gives the work and the reason of any rebuild. In Rust, Python and WebAssembly (`standing_sparql`).
 - **Merging versions of RDF** ([docs](docs/rdf.md#merging-versions); [decision 112](docs/decisions.md)):
   `implied_nodes=True` tells `Graph.apply_diff`, `merge`, `merge_changes`, `rebase`, `amend`, `revert`,
   `Repository.publish` and `Repository.transaction` that nodes are implied by their edges, as the terms of
@@ -368,7 +390,37 @@ Versioned knowledge graphs, live queries and exact optimization
   result, and nothing has changed: a statement that was stopped is undone, and a repository is whole.
   Rust: `chronograph_core::cancel` (`CancelToken`, `run`, `run_while`, `shield`, `poll`) and
   `Error::Cancelled`.
-- **Verification in 0.5**: 242 new mutation controls (294 in all), each caught by a named test, and
+- **A comparison with other tools** ([Compared with other tools](docs/alternatives.md); [decision 114](docs/decisions.md);
+  #716, #726): fifteen jobs, each with how others do it, what is hard about that, what this library does instead and what
+  is gained, and when to take the other tool. `scripts/bench_alternatives.py` does twelve of them with NetworkX, igraph,
+  rustworkx, NetworKit, SciPy, pyrsistent, Git, DoltLite, Ladybug, rdflib, Oxigraph, owlrl, reasonable, pySHACL and Fluree,
+  and compares the answers; CI runs it at a small size. A new demo,
+  [Side by side](https://yoichiozaki.github.io/chronograph/demo/beside/), asks "what if this road were closed?" for every road
+  of a town, twice at the same time in the browser: by hand and with the library.
+- **Rules for conflicts** ([semantics](docs/semantics.md#settling-conflicts); [decision 115](docs/decisions.md); #717):
+  `resolve="ours"`, `resolve="theirs"` or a function that decides about each conflict, for `merge`, `merge_changes`,
+  `Graph.apply_diff`, `rebase`, `amend`, `revert`, `Repository.publish` and `Repository.transaction`. A `Conflict` knows its
+  `kind` and makes a decision with another value (`conflict.settle(value)`). What a function leaves open is still reported.
+  Rust: `MergeOptions` with `Resolution` for all functions `*_with`. WebAssembly: the field `resolve`.
+- **Checks before a shared branch moves** ([semantics](docs/semantics.md#repositories);
+  [recipe](docs/recipes.md#guard-a-shared-branch-with-a-check); [decision 116](docs/decisions.md); #718): `check=` of
+  `Repository.publish` and `Repository.transaction` sees every version before it becomes the tip, also one that was put
+  together from the changes of two writers, and refuses it with an exception or `False`. With a reasoner, a validator or
+  another index that moves to the version, the check costs what the change costs. Rust: `Repository::publish_checked`.
+- **What a query has returned, and when** ([docs](docs/standing-queries.md#what-a-query-has-returned-query_history);
+  [decision 116](docs/decisions.md); #719): `cg.query_history(snapshot, text, params=None, *, since=None)` and
+  `sparql.query_history` give every row that a query has had along a history, with the versions and times in which it came
+  and went (`QueryHistory`, `RowSpan`). One standing query moves through the versions, so the cost follows the changes.
+  Rust: `chronograph_core::query_history` and `sparql::query_history`. WebAssembly: `query_history`, `sparql_query_history`.
+- **Arrays for other libraries** ([recipe](docs/recipes.md#hand-a-version-to-scipy-igraph-rustworkx-or-networkit);
+  [decision 118](docs/decisions.md); #721): `cg.to_csr(snapshot, *, weight=None, reverse=False)` returns a version as
+  `CsrArrays` in compressed sparse rows, plain read-only memory that NumPy reads in place, with `to_scipy()`. Rust:
+  `algorithms::arc_values` beside `compressed_adjacency`.
+- **Graphs in Git** ([docs](docs/git.md); [decision 122](docs/decisions.md); #725): `python -m chronograph text`, `diff` and
+  `merge` compare and merge RDF documents and snapshot files by what they say, and three lines of configuration make Git use
+  them. Two branches that add something at one place are merged, a new order is no change, `--shapes` makes a violation that
+  only the merge has a conflict, and the text that people have written stays as far as it says the merge.
+- **Verification in 0.5**: 274 new mutation controls (326 in all), each caught by a named test, and
   a check in the quick profile that every one of them still applies to the sources; a time limit for every
   step, which ends all its processes and keeps its output;
   the W3C RDF, RDFC-1.0, SHACL and SPARQL test suites and an openCypher TCK subset vendored with

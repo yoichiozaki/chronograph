@@ -107,10 +107,10 @@ jobs:
             id: tests
             os: ubuntu-latest
             full: tests
-          - name: campaigns, benchmark smoke
+          - name: campaigns, benchmark smoke, other tools
             id: campaigns
             os: ubuntu-latest
-            full: campaigns,smoke
+            full: campaigns,smoke,alternatives
           - name: optimized tests
             id: release
             os: ubuntu-latest

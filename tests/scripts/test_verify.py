@@ -951,6 +951,7 @@ INPUTS = {
     "LICENSE-MIT": "mit\n",
     "LICENSE-APACHE": "apache\n",
     "NOTICE.txt": "notices\n",
+    "requirements-alternatives.txt": "igraph==1.0.0\n",
     "requirements-test.txt": "networkx==3.7\n",
     ".github/workflows/ci.yml": 'python: ["3.11", "3.15"]\n',
     ".gitignore": "/build/\n",

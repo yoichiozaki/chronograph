@@ -3502,3 +3502,266 @@ order.
        they are cached already); the parallel front end of the compiler (unstable); optimization level 1 for all tests
        (three times as long to build, and the unoptimized ones test the use of the stack); a second job on macOS
        (decision 75: its machines are scarce); leaving anything out for pull requests.
+114. **Beside other tools: first what is missing, then the comparison, and that with answers (0.5, #716, #726).** For
+     everything in this library there is other software. A reader should see how a job is done with that, what is hard
+     about it, and what is gained here. Three steps, in this order:
+     - **A survey of some eighty tools** (29 December 2026: documentation, source code, package indexes), which asked in
+       both directions. What users of those tools would miss here became issues and is there now: rules for conflicts
+       (#717), checks before a branch moves (#718), histories of answers (#719), a backend of NetworkX (#720), arrays
+       (#721), RDF/XML (#722), JSON-LD (#723), standing SPARQL queries (#724), and graphs in Git (#725). What stays
+       missing is on [the page](alternatives.md#what-others-do-better) with the tools that have it: SQL, data beyond
+       memory, clusters, hosted reviews, OWL 2 DL, integer programs, full-text and vector search.
+     - **What may be said about others.** Everything that the page says about another tool has a source, or it runs:
+       the examples of what goes wrong elsewhere are tests, with the versions in `requirements-alternatives.txt`.
+       "We have not found" stands where one would like to write "only". The survey refuted what we would have written
+       otherwise: that nobody else merges in the process (DoltLite, Fluree), or merges again after a merge (Git, Dolt,
+       DoltLite); that nobody follows removals (NetworKit, Feldera, RDFox, GraphDB) or validates only what has changed
+       (RDF4J).
+     - **A harness that compares answers** (`scripts/bench_alternatives.py`). A job has one way for each tool, in a
+       process of its own, and the run fails if two ways disagree. A way is written as somebody would write it who
+       knows the tool. That is work, and it goes wrong in one's own favour: NetworKit's distances came as a Python list
+       at first, in 0.5 ms instead of 0.005, and SciPy got a new matrix for each scenario instead of a changed one.
+       It also goes wrong the other way: before there were numbers, the page said that others are faster by far on a
+       graph that does not change, which is true for NetworKit only.
+     - **Where it runs.** Every push runs all jobs at a small size (part `alternatives` of the full profile), so the page
+       cannot go out of date without a failure. The published numbers are a run at full size on a runner of GitHub,
+       because two of the tools have no package for Windows. Such a machine is shared, and the page says to compare the
+       columns and not the digits. The summary names the best of the others for each job, also where that is the winner.
+     - **One job to watch.** [Side by side](https://yoichiozaki.github.io/chronograph/demo/beside/) closes every road of a
+       town in the reader's browser, by hand and with the library, and both programs are printed below the maps. In
+       the smallest town there is no difference, and the page says so.
+     - Rejected: a table with ticks for features, which says neither what is hard nor how good anything is; measuring
+       servers and products under a licence key, whose documentation is quoted instead; and leaving out the jobs that
+       others do better.
+115. **Who wins is an argument of the merge, and a removal wins or loses as a whole (0.5, #717).** Every tool with merges has
+     an option for "mine" or "theirs". Here `resolve=` is one for everything that brings changes together: `merge`,
+     `apply_diff`, `rebase`, `amend`, `revert`, `publish` and `transaction`
+     ([semantics](semantics.md#settling-conflicts)). It takes a side, or a function that sees each conflict and may leave
+     it.
+     - **`theirs` is the change**, whatever the function: the merged version, the change set, the replayed commit, the
+       undoing. So `merge(a, b, resolve="ours")` has the content of `merge(b, a, resolve="theirs")`, which a test takes
+       for the definition.
+     - **A removal is decided as a whole.** A weight has two values to choose from. But if one side has removed a node and
+       the other one has linked to it, nothing tells whether an edge went for its own sake or with its node. Either the
+       removal stands, with everything at the element, or the element is there as the other side has it. In RDF the
+       conflict is about a triple, and the side that wins has said everything about it, annotations included.
+     - **The result is a commit like any other.** It is stored as one whose content does not follow from its parents, so
+       a rebase, a load or another merge does not ask again, and nobody needs the rule to read it.
+     - Rejected: a version with conflicts in it, which Dolt keeps in tables. No index could move to it, and every reader
+       would have to know. And markers in the values, for the same reason.
+     - A model of the definition on plain maps, with every kind of graph, agrees on 3,000 random pairs of branches and
+       on 400 histories that go on after such a merge.
+116. **Checks are functions of the caller, and a history of answers is one query that walks (0.5, #718, #719).**
+     - **`check=`** of `publish` and `transaction` sees the version that is to become the tip, and again after each
+       replay on what others have published. The ref moves by compare-and-swap from the version that was checked, so what
+       passes is what is there. The function runs where the change is made. A repository holds data and no programs, so
+       one that is served to others does not check what they push. Rejected: hooks that are stored in a repository, which
+       would run code from whoever can write to it.
+     - **`query_history`** answers "since when?" for a query in Cypher or SPARQL
+       ([semantics](standing-queries.md#what-a-query-has-returned-query_history)). By definition it is the query on every
+       version. It keeps one standing query and moves it forward through the versions. These are rebuilt backwards from
+       the newest one, in stretches of the square root of their number, so that about twice as many are in memory and
+       not all. A history of 5,000 versions costs what its changes cost. The result has versions and times, and a row that
+       comes back has two spans.
+     - Rejected: evaluating the query at the times where a fact has changed, which needs an analysis of the query for every
+       language and is the same as the above for a join; and intervals of validity in the storage, which every version
+       would pay for.
+
+<!-- -->
+
+118. **Arrays are copied out of the view that the library runs on (0.5, #721).** `to_csr` gives a version to SciPy, igraph,
+     rustworkx, NetworKit and whatever else computes on arrays ([recipes](recipes.md#hand-a-version-to-scipy-igraph-rustworkx-or-networkit)).
+     - **Plain memory, no dependency.** The arrays are read-only `memoryview` objects, which NumPy reads in place. NumPy and
+       SciPy stay optional: only `to_scipy` imports them. The numbers of the nodes are the order of their IDs, so they do not
+       depend on the history, and `nodes` leads back.
+     - **Copies instead of views** of the memory of the core. A view would have to keep the version alive through the
+       buffers of another library and show memory that must never be written. A copy of 120,000 edges takes less than a
+       millisecond, and the algorithm that follows takes more.
+     - **`int32` for the columns**, because SciPy converts anything else to it first. Weights are `uint64`, exact, or
+       `float64` for an attribute. A multigraph gives one entry per pair, with the smallest weight, as the algorithms of the
+       library read it.
+     - Rejected: a function for each library. They change, and each takes the arrays with a line or two. The recipes run as
+       tests against the real ones.
+119. **RDF/XML read and written natively without an XML crate (0.5, #722).** Most published
+     ontologies (`.owl`, `.rdf` in OBO, OAEI and W3C vocabularies) are RDF/XML. Rejecting them
+     sent callers to `rdflib`, which is slow and unavailable in WebAssembly.
+     - **A small XML 1.0 + Namespaces 1.0 parser in `rdf/xml.rs`.** `chronograph-core` stays
+       dependency-free (`#![forbid(unsafe_code)]`, MSRV 1.88). The parser decodes UTF-8 and UTF-16
+       with a byte order mark, handles the XML declaration, comments, processing instructions,
+       CDATA, character and predefined entities, and general `<!ENTITY>` declarations of an
+       internal DTD subset (used throughout `.owl` files for namespace prefixes) while never
+       loading external resources. Namespace bindings use a hash map with an undo log (`O(1)`
+       lookup and scope exit, linear on thousands of `xmlns:*` attributes), element nesting is
+       iterative (`MAX_XML_DEPTH = 256`), and entity expansion enforces a depth cap (`16`), a
+       per-entity cap (`64 KiB`) and a document-proportional total budget (`max(1 MiB, 16 × input
+       bytes)`), stopping exponential and quadratic blowups in linear time while letting large OBO
+       ontologies expand millions of short `&obo;` references. `rdf:parseType="Literal"` applies
+       Exclusive XML Canonicalization with an undo stack for visibly utilized namespaces.
+     - **RDF 1.1 Recommendation plus RDF 1.2 Working Draft (`rdf/rdfxml.rs`).** Implements the
+       entire RDF 1.1 XML Syntax grammar and the RDF 1.2 XML Syntax Working Draft (10 December
+       2026): `rdf:version` (`"1.1"`, `"1.2-basic"`, `"1.2"`), `its:dir` (honoured when
+       `rdf:version` is `"1.2"` or `"1.2-basic"`), `rdf:parseType="Triple"` (honoured when
+       `rdf:version` is `"1.2"`, ignored in `"1.1"` as the W3C test suite requires), and
+       `rdf:annotation` / `rdf:annotationNodeID`. Generated blank node labels avoid `g<n>` tokens
+       in both the document and DTD entity values.
+     - **Readable, deterministic writer.** Groups triples by subject, uses the first unannotated
+       `rdf:type` class IRI as the typed node element name where XML allows it, declares only used
+       prefixes, writes single-use blank nodes inline (bounded to 32 levels, breaking cycles
+       deterministically) and resource-only lists with `rdf:parseType="Collection"` (RDF/XML
+       collections take node elements only, so lists with literals stay ordinary `rdf:first` /
+       `rdf:rest` descriptions), and emits `rdf:version="1.2"` / `its:version="2.0"` only when RDF
+       1.2 constructs occur. Named graphs, predicates without a trailing XML `NCName` or equal to
+       reserved `rdf:` syntax names, and characters forbidden by XML 1.0 fail upfront with
+       `InvalidArgument` before anything is written.
+     - **Rejected.** Pulling in `quick-xml` or `roxmltree` (breaks the zero-dependency rule of
+       `chronograph-core`); building a DOM before emitting triples (doubles peak memory on large
+       `.owl` files); a fixed small byte cap on total entity expansion (breaks real OBO ontologies
+       that expand short namespace entities millions of times); delegating RDF/XML in Python to
+       `rdflib` (absent in Rust and WebAssembly, and an order of magnitude slower).
+     - **Measured** (lab run 52398442661 on Ubuntu x86_64, CPython 3.13.18, `pyoxigraph` 0.5.14,
+       `rdflib` 7.6.0):
+       - **Conformance and public ontologies.** All 197 W3C RDF/XML tests (`rdf/rdf11/rdf-xml`:
+         126 evaluation and 40 negative syntax; `rdf/rdf12/rdf-xml`: 29 evaluation and 2 negative
+         syntax) pass with 0 exclusions, bringing the vendored W3C RDF suite to 1,430 passing
+         tests and 930 round-tripped inputs; 5 new mutation controls are caught. Ten
+         public ontologies up to 35,354 triples (`w3c/owl.rdf` 450, OAEI Anatomy `mouse.owl`
+         15,958 and `human.owl` 35,354 with internal DTD `<!ENTITY>` subsets, and the 7 OAEI
+         Conference `.owl` ontologies) give identical RDFC-1.0 digests in Chronograph,
+         `pyoxigraph` and `rdflib`; OBO's `hp-base.owl` (48.55 MB, 572,814 distinct triples) gives
+         the same number of triples in all three, and again after it was written and read. (Its deep
+         trees of blank nodes were not compared by digest.)
+       - **Throughput.** In `chronograph-bench rdf` (200,000 entities, 1,090,000 triples, 73.78 MB
+         of RDF/XML, median of 5 runs), `parse_dataset` took 1.92 s (38.5 MB/s, 569k triples/s),
+         `parse` into a versioned multigraph snapshot 2.43 s (30.4 MB/s, 449k triples/s, equal
+         digest to N-Triples and Turtle), and `serialize` 1.44 s (51.5 MB/s, 755k triples/s). On
+         `hp-base.owl` (48.55 MB, 572,814 triples), Chronograph parsed quads in 1.78 s (27.3 MB/s)
+         and built a snapshot in 1.89 s (25.7 MB/s), against 0.61 s (79.1 MB/s) for `pyoxigraph`
+         quad streaming (`Store.bulk_load` 1.11 s, 43.6 MB/s) and 14.31 s (3.39 MB/s) for `rdflib`
+         (7.6× slower than Chronograph's full snapshot build, and 14.6–16.8× slower on OAEI
+         Anatomy `mouse.owl` and `human.owl` at 49.0 and 46.8 MB/s vs 3.36 and 2.87 MB/s). On a
+         generated 265,000-triple RDF 1.1 document (17.74 MB), Chronograph read a snapshot at
+         35.1 MB/s (0.505 s) and serialized at 63.0 MB/s (0.282 s), against 67.2 MB/s (0.264 s) /
+         310 MB/s (0.057 s) for `pyoxigraph` and 2.72 MB/s (6.52 s) / 9.81 MB/s (1.81 s) for
+         `rdflib`.
+120. **JSON-LD is another spelling of the dataset, and a URL is a key, not a request (0.5, #723).**
+     One release of a vocabulary should give the same snapshot tomorrow, even if a context changes
+     or its site goes away. The caller supplies the contexts by absolute URL. A remote document's
+     URL resolves references in that document, not ordinary identifiers in the data. `@import`
+     and property- and type-scoped contexts have no other loader.
+     - **Read the whole document.** A context or type at the end can change the first property.
+       The WebAssembly protocol's JSON reader already distinguishes integer and floating inputs,
+       but converts them to `i128` and `f64`. Here a number keeps its token until expansion decides:
+       `9007199254740993` is an exact integer, `1e21` an `xsd:double` and `@json` uses binary64
+       and UTF-16 key order (RFC 8785). Duplicate keys are errors. The core still has no dependencies.
+     - **Do not build the flattened graph twice.** Descriptions of the same node in one graph
+       contribute to the same set of quads; only `@index` needs a conflict check. The usual
+       dataset import then labels blank nodes, compares releases or appends with fresh blanks.
+       Context tables are shared until changed. A count of protected terms makes clearing
+       the context independent of the table size. Expansion, scoped and remote contexts and
+       term dependencies share 32 recursion steps. Separate limits overflowed a 1 MiB stack
+       together in a Windows debug build. A separate budget charges repeated context visits,
+       table copies, expanded names and emitted quads. A small
+       graph of references could otherwise expand exponentially even without a cycle.
+     - **Write expanded form.** No choice of terms or remote context can change the meaning of
+       the output. Walk backwards from `rdf:nil`, inlining only unshared cells in the same graph.
+       Keep cycles and deep nesting explicit. An optional `rdf:type rdf:List` is absorbed by
+       the standard list conversion unless `use_rdf_type` is set. Native values are opt-in:
+       `1.0E0` can come back as an integer. Rejected: a network loader, another runtime package,
+       framing and compaction for an RDF interchange API, or guessing a JSON-LD spelling of
+       RDF 1.2 triple terms and directional strings. JSON-LD 1.1 has two experimental direction
+       mappings, both available explicitly.
+     - **Checks.** All 502 applicable W3C tests, 95 of them exact error codes, against the
+       published N-Quads by isomorphism or the published expanded documents by JSON-LD object
+       comparison. The 20 exclusions require 1.0. rdflib reads generated graphs and what we
+       write, and we read its output. Its writer needs an entry into a blank node cycle.
+     - **Beside two readers.** Lab run 52387566846, job `interop.sh`, at `e8025c88`, Linux x86-64
+       on an Intel Xeon Platinum 8573C, CPython 3.13.18, release wheels. Four schema.org examples (Person,
+       LocalBusiness, Painting, Restaurant), the W3C VC 2.0 university degree example 4 with
+       its published contexts and the schema.org 30.1 current HTTPS vocabulary: 48, 8 and
+       17,515 triples. The three readers agreed by canonical N-Quads, as did their outputs
+       read by another reader. Contexts by URL were also checked against inline contexts.
+       The signed VC example 11 has 14 quads, five in a graph for the proof. PyOxigraph
+       agrees on the whole dataset. rdflib agrees on the union of the graphs but puts the
+       proof triples in the default graph unless the graph is named explicitly, as it is
+       in our expanded output. These are data comparisons, not signature checks.
+       The timed readers had identical in-memory documents with contexts inserted, without
+       fetching anything. They produced a Python list of quads (`parse_dataset`), a list of
+       PyOxigraph quads or an rdflib graph. The writers started at a snapshot, quads or a graph.
+       Median decimal MB/s of input or output across five processes, one warm-up and 1–40
+       timed calls per cell and process. In document order, read / write:
+       Chronograph 20.37 / 52.52, 38.63 / 51.15, 22.78 / 51.16;
+       PyOxigraph 0.5.14 22.94 / 129.24, 16.69 / 141.41, 35.25 / 175.06;
+       rdflib 7.6.0 11.47 / 7.09, 9.91 / 7.19, 5.02 / 8.04.
+       Context bytes dominate the first two inputs. Output sizes differ: for the vocabulary
+       1.77, 1.93 and 2.35 MB respectively. PyOxigraph wrote faster in all three and read
+       faster in two.
+121. **SPARQL keeps ordered occurrences and the scans that led to them (0.5, #724).**
+     A [standing SELECT or ASK](sparql.md#standing-queries) follows a snapshot to any descendant.
+     Its result has the exact order of `sparql.query`. `changes` and `timeline` give multiset
+     differences of the pages; true is one empty row and false none.
+     - **Every occurrence has a position.** The position consists of the choices of the cursor
+       of decision 95: triple, graph, branch, pair, position in a table, sort key before the
+       earlier position. DISTINCT and groups keep their first position. A change can move an
+       unchanged row, even without ORDER BY: the planner of decision 70 may now start at another
+       predicate. So a pattern watches the counts and degrees on which its plan depends. An
+       input with a different plan opens again. At a page cut only a band as wide as the change
+       can enter or leave. Rejected: a canonical order of our own, which changes LIMIT, SAMPLE,
+       GROUP_CONCAT and the rounding of a sum.
+     - **The input to an update is the change in the parallel-edge records.** Weights are
+       invisible, annotations are the triples of their reifiers. In a merge of FROM graphs
+       a triple goes with its last copy. Persistent B+ trees arrange only the predicates and
+       combinations of bound positions that a scan can need. They store node IDs, not the term
+       numbers of one evaluation: a calculated string can become a node in a later version.
+       Nothing the query makes goes into the lineage.
+     - **Lost prefixes take their extensions with them.** New ones read the new data; only
+       prefixes that stay see individual changes. The other joins lose the pairs of lost left
+       rows first, apply the changes on the right to the survivors, and add new left rows last.
+       Each pair is counted once. OPTIONAL counts pairs that pass its condition; MINUS needs
+       a shared bound variable. The ordinary evaluator runs correlated EXISTS, recording even
+       the scans that found nothing. An input whose reads did not change must make the same
+       decisions in the same order. Rejected: an ordinary semijoin for EXISTS, because it
+       substitutes even in subqueries and changes what MINUS considers a shared variable.
+     - **Counts and group members.** Non-distinct COUNT of rows and variables uses the size and
+       bound counts. Other aggregates revisit only the affected groups in cursor order, with
+       the ordinary evaluator. The update keeps the feed between parent and child, not a strong
+       reference to its parent.
+     - **The cursor decides errors.** A complete intermediate result may be too large or read a
+       bad record after the point at which ASK or LIMIT stopped. In that case the cursor gives
+       the answer or the error. Neither is guessed. The same goes for stateful functions, paths
+       with repetition, an optional step or a negated set, merges that need new labels, and
+       exceptionally large plans. A specific regression: VALUES before a missing predicate in
+       a named graph can still exceed max_solutions. The conservative policy rebuilds on the
+       first removal; dynamic follows net changes. Both have the budget of the last full
+       evaluation, at least 4,096 units, checked also within a scan of EXISTS.
+     - **Measurements** ([full table](performance.md#standing-sparql-05), lab run
+       [52389265354](https://github.com/yoichiozaki/chronograph/actions/runs/52389265354)).
+       Linux release, five repetitions after a warm-up, alternating dynamic `at` and a warm
+       `query` on the same target. One deletion, or 10 or 1,000 changes half of them deletions.
+       Answer materialization and verification were separate. For a selective chain, triangle,
+       group, filtered OPTIONAL and NOT EXISTS, one deletion took 9, 26, 17, 8 and 9 work
+       units both at 100,000 triples and at a million. At a million, medians in ms for one
+       edit (`at` / `query`) were 0.031 / 0.224, 0.101 / 74.483, 0.078 / 62.953,
+       0.179 / 254.423 and 0.036 / 87.436. For 10 edits `at` took 0.177–0.796 ms and
+       for 1,000 edits 24.751–71.579 ms. The extra live heap with both snapshots and the
+       parent index retained was 22.4–61.1 KiB, 198.0–359.4 KiB and 11.6–20.2 MiB,
+       respectively. The base indexes took 219.9–632.7 MiB.
+     - **Losses.** At 100,000 triples, 1,000 edits lost to `query` in all five cases.
+       Reading all rows after one edit of the million-triple OPTIONAL took 114 ms. A single
+       deletion that removes 200,000 solutions took 90 ms against 0.104 ms fresh, because the
+       fresh answer is empty. Dropping whole trees when a relation empties avoids individual
+       removals (780 ms in the earlier run 52385243600), but the feed still has all those rows.
+122. **Git gets statements, and people keep their files (0.5, #725).** Most ontologies live in Git. `python -m chronograph`
+     has a diff, a merge and a text for [graphs in files](git.md), and Git runs them.
+     - **What a merge is.** The three-way merge of RDF versions (decision 112), with one more rule: triples never conflict, so
+       a value that both sides have replaced by different ones would be there twice. That is reported, because a person
+       has to decide it. The file has the value of the current branch then, and a comment that says so.
+     - **What the file looks like** matters as much as what it says. The text is the first of these that says what the merge
+       says, compared by canonical form: that of a side; that of a merge of lines by Git; that of a merge of statements, each
+       with its comments; and only then one that is written anew. So nothing is reformatted that nobody has touched, and
+       whatever a cheap way gets wrong is not taken.
+     - **What cannot be read is left to Git**, with its merge of lines and its markers. A driver that fails must not leave a
+       file in a state that nobody expects.
+     - Rejected: a parser that keeps the layout of every statement, which would be a second grammar beside that of the
+       core; canonical files, which put every statement in order and lose what people write between them; and a merge driver
+       for JSON-LD in the recommended configuration, because a document that is written anew loses its context.
+     - The tests read the configuration from the page and run a repository of Git with it.

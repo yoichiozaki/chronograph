@@ -76,6 +76,7 @@ FINGERPRINT_INPUTS = (
     "Cargo.lock",
     "rust-toolchain.toml",
     "pyproject.toml",
+    "requirements-alternatives.txt",
     "requirements-dev.txt",
     "requirements-test.txt",
     # What cargo and maturin leave out of the packages, and the line endings of what they pack.
@@ -2197,6 +2198,22 @@ def license_inventory(r: Runner, workspaces: Sequence[tuple[str, Path]] = CARGO_
     return not flagged and not problems, "\n".join([*problems, note, *lines])
 
 
+def built_and_installed(r: Runner, tmp: Path, label: str, interpreter: str) -> Path | None:
+    """Builds a wheel and installs it into a venv of its own. Returns the Python there, or None if there is no wheel."""
+    # Build for the interpreter of the venv: without `--python`, uv may pick another installed CPython (for example
+    # 3.15, or a free-threaded build) and produce a wheel the venv cannot install.
+    build = ["uv", "build", "--wheel", "--python", interpreter, "--out-dir", tmp / "dist"]
+    if r.run(f"{label}build wheel (isolated)", build).status != "PASS":
+        return None
+    wheel = next((tmp / "dist").glob("*.whl"))
+    venv = tmp / "venv"
+    py = venv_python(venv)
+    r.run(f"{label}fresh venv", ["uv", "venv", "--python", interpreter, venv])
+    r.run(f"{label}install wheel", [*INSTALL_ARTIFACT, "--python", py, wheel])
+    r.check(f"{label}installed files equal the wheel's", lambda: check_installed(py, wheel_files(wheel)))
+    return py
+
+
 def ffi_pass(r: Runner) -> None:
     tmp = Path(tempfile.mkdtemp(prefix="chronograph ffi "))
     try:
@@ -2206,19 +2223,9 @@ def ffi_pass(r: Runner) -> None:
 
 
 def _ffi_pass(r: Runner, tmp: Path) -> None:
-    # Build for the interpreter of the venv below: without `--python`, uv may pick another
-    # installed CPython (for example 3.15, or a free-threaded build) and produce a wheel the venv
-    # cannot install.
-    version = uv_python_request(this_python())
-    build = ["uv", "build", "--wheel", "--python", version, "--out-dir", tmp / "dist"]
-    if r.run("FFI: build wheel (isolated)", build).status != "PASS":
+    py = built_and_installed(r, tmp, "FFI: ", uv_python_request(this_python()))
+    if py is None:
         return
-    wheel = next((tmp / "dist").glob("*.whl"))
-    venv = tmp / "venv"
-    py = venv_python(venv)
-    r.run("FFI: fresh venv", ["uv", "venv", "--python", version, venv])
-    r.run("FFI: install wheel", [*INSTALL_ARTIFACT, "--python", py, wheel])
-    r.check("FFI: installed files equal the wheel's", lambda: check_installed(py, wheel_files(wheel)))
     outside = tmp / "outside"
     outside.mkdir()
     r.run(
@@ -2294,6 +2301,35 @@ def benchmark_smoke(r: Runner) -> None:
         )
 
 
+def alternatives(r: Runner) -> None:
+    """The jobs of docs/alternatives.md with every tool of the comparison, at a small size: their answers agree. And
+    the examples of the documentation that use these tools."""
+    tmp = Path(tempfile.mkdtemp(prefix="chronograph alternatives "))
+    try:
+        # The interpreter itself, not another one of its version: DoltLite takes the place of the SQLite library, which
+        # the builds that uv downloads have within.
+        py = built_and_installed(r, tmp, "other tools: ", sys.executable)
+        requirements = ["uv", "pip", "install", "--python", str(py), "-r", ROOT / "requirements-alternatives.txt"]
+        if py is None or r.run("other tools: install them (pinned)", requirements).status != "PASS":
+            return
+        # Two of them have wheels for Linux only.
+        script = [py, ROOT / "scripts" / "bench_alternatives.py", *(["--require"] if sys.platform == "linux" else [])]
+        r.run(
+            "other tools: every job at a small size, with equal answers",
+            [*script, "--size", "small", "--run-id", f"verify-alternatives-{r.out_dir.name}"],
+        )
+        r.run(
+            "other tools: the examples of the documentation",
+            [py, "-I", "-m", "unittest", "-v", PY_TESTS / "test_docs.py"],
+            cwd=tmp,
+            env=dict(r.env, CHRONOGRAPH_REQUIRE_ALTERNATIVES="1", CHRONOGRAPH_REQUIRE_SCIPY="1"),
+            parse=unittest_counts,
+            evidence=UnitTests(),
+        )
+    finally:
+        remove_temp(tmp)
+
+
 def coverage(r: Runner) -> None:
     """The lines of the core that the Rust tests and the Python suite run."""
     cov_json = r.out_dir / "coverage-core.json"
@@ -2357,6 +2393,7 @@ FULL: dict[str, Callable[[Runner], None]] = {
     "controls": controls,
     "ffi": ffi_pass,
     "smoke": benchmark_smoke,
+    "alternatives": alternatives,
     "coverage": coverage,
     "dependencies": dependency_checks,
 }

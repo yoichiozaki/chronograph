@@ -12,7 +12,7 @@ job with each tool, compares the answers, and makes the tables ([how](#how-this-
 <!-- ALTERNATIVES summary:END -->
 
 The pattern: **what follows a change is much cheaper, and computing something once is not.** On one graph that does
-not change, take [a faster library](#one-graph-that-does-not-change).
+not change, there are [faster libraries](#one-graph-that-does-not-change).
 
 | You want to … | Elsewhere | What is hard about it | Here |
 |---|---|---|---|
@@ -58,7 +58,7 @@ plan.nodes["depot"]["tags"].append("to be closed")
 assert today.nodes["depot"]["tags"] == ["open", "to be closed"]            # today has changed as well
 ```
 
-**Here.** A branch shares everything with its version. An [index](semantics.md#incremental-indexes) moves to it and
+**Here.** A branch shares everything with its version. An [index](semantics.md#advancing-an-index-attarget-and-update-policies) moves to it and
 repairs what the changes concern. The old index stays as it was, so any two plans can be compared:
 
 ```python
@@ -212,7 +212,7 @@ merged = cg.merge(ours, theirs, resolve=lambda conflict: conflict.settle(max(con
 assert merged.weight("a", "b") == 9 and merged.node_attrs("c") == {"size": 4, "rank": 8}
 ```
 
-A [check](semantics.md#checks) can refuse a merged version that is wrong as a whole, for example one with a cycle, and
+A [check](recipes.md#guard-a-shared-branch-with-a-check) can refuse a merged version that is wrong as a whole, for example one with a cycle, and
 indexes, reasoners and validators move to the merged version like to any other.
 
 **Take the other tool** for tables and SQL (Dolt), and for reviews on a hosted service (Git). Git and Chronograph go
@@ -556,9 +556,9 @@ same answers as in Python. The [demos](https://yoichiozaki.github.io/chronograph
 
 ## One graph that does not change
 
-Here the others are faster, most of them by far. Chronograph keeps its graphs in a structure that shares parts between
-versions, names its nodes, and breaks ties by name; compact arrays in one block of memory, used by several threads, are
-better if none of this matters.
+Here Chronograph has no advantage. Its graphs share parts with other versions, their nodes have names, and ties are
+broken by name. Compact arrays do without all that: NetworKit, which also uses several threads, is faster at everything
+that it has, igraph at some things by far, and rustworkx is about as fast as Chronograph:
 
 <!-- ALTERNATIVES static:START -->
 <!-- ALTERNATIVES static:END -->

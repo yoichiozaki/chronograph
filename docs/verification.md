@@ -55,7 +55,7 @@ them side by side ([below](#continuous-integration)).
 | Profile | Parts |
 |---|---|
 | quick | `lint`, `tests`, `workspaces` (those of the benchmark and the GPU kernels, and an example), `scripts`, `documents` |
-| full | those of quick, `release`, `docs`, `campaigns`, `controls`, `ffi`, `smoke`, `coverage`, `dependencies` |
+| full | those of quick, `release`, `docs`, `campaigns`, `controls`, `ffi`, `smoke`, `alternatives`, `coverage`, `dependencies` |
 | dist | `wheels` (and the source distribution that they are built from), `crate`, `crate-tests` |
 
 Scratch directories (fresh virtual environments, built artifacts, the disposable copy used by the

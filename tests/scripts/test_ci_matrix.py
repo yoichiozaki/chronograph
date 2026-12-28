@@ -29,7 +29,7 @@ PLATFORMS = {
 FAMILIES = {"abi3", "cp314t", "abi3t"}
 # What has the same result on every system, so that Linux does it alone; and what no job needs to do, because the
 # wheel for CPython 3.13 is tested in the same way, with more packages to compare with (`numpy` in verify.python_tests).
-LINUX_ONLY = {"campaigns", "controls", "smoke", "coverage", "dependencies", "crate-tests"}
+LINUX_ONLY = {"campaigns", "controls", "smoke", "alternatives", "coverage", "dependencies", "crate-tests"}
 IN_WHEELS = {"ffi"}
 # What two jobs of a system do. On Windows the four versions of this wheel would take longer than anything else.
 TWICE = {("windows-latest", "build abi3")}
