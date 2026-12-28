@@ -3403,8 +3403,8 @@ order.
        (decision 101), and later merges rest on that. Now it can take a node that no commit has removed.
        It keeps a list of these nodes, and later merges take it for a commit that has changed them. So
        their work is the same after 400 rounds as after 40. Commits with attributes take 16 bytes more for
-       that, others nothing. A node with edges needs no base, so a search for it that takes too long is no
-       error here. Rejected: a mark that a merge has changed nodes, without saying which (every later merge
+       that, and 16 for the list of edges (#687), others nothing. A node with edges needs no base, so a
+       search for it that takes too long is no error here. Rejected: a mark that a merge has changed nodes, without saying which (every later merge
        would compare all nodes along the parents, back to that merge).
      - **How a merge was made is found out, not stored.** Repositories do not know the option, and commit
        IDs do not depend on it. Whoever makes a merge again tries the ordinary rule first and then this one.
@@ -3420,4 +3420,7 @@ order.
        of 2,000 histories, the second one on all 699,205 merges of 4,000 histories. In 7,554 and 10,163 of
        these, a node goes or stays that the rule for nodes would have kept or taken. Since #687, both
        know annotations as elements: the first one as sets for each triple, also of triples that are not
-       asserted, and it compares the digest of every result with that of its triples, loaded. @NUMBERS@
+       asserted, and it compares the digest of every result with that of its triples, loaded. They agreed
+       on all 6,815 merges of 60 histories and on all 62,803 merges of 350 histories, 4,345 of these with
+       several bases. In 1,415 of the latter, an annotation comes, goes or moves otherwise than edge by
+       edge. The full profile runs 400 histories of each.
