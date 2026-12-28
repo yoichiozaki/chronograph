@@ -7,6 +7,7 @@ native module copies the memory of whole columns, so no cell becomes a Python ob
 from __future__ import annotations
 
 import contextlib
+import copy
 import decimal
 import math
 import operator
@@ -63,15 +64,33 @@ _OBJECTS = {
     tuple: "lists",
     dict: "dicts",
 }
-#: What makes one of these of an object of a subclass: what it stores, whatever its class overrides, but the items
-#: that it gives for a sequence. (A decimal is only looked at: pandas cannot tell that a signaling NaN is one.)
+_VALUES = type({}.values())
+
+
+def _items(x: Any) -> tuple[Any, ...]:
+    """The items that a list, a tuple or the values of a dict give. A class of its own can make all of them in one
+    object, so each is copied before the next one is asked for."""
+    if type(x).__iter__ in (list.__iter__, tuple.__iter__, _VALUES.__iter__):
+        return tuple(x)
+    return tuple([copy.deepcopy(item) for item in x])
+
+
+def _entries(x: dict[Any, Any]) -> dict[Any, Any]:
+    """The entries of a dict in the same way: those that it stores, unless its class overrides ``items``."""
+    if type(x).items is dict.items:
+        return dict.copy(x)
+    return {_interop._name(key): copy.deepcopy(item) for key, item in x.items()}
+
+
+#: What makes one of these of an object of a subclass: what it stores, whatever its class overrides, but for a
+#: container what it gives. (A decimal is only looked at: pandas cannot tell that a signaling NaN is one.)
 _STORED: tuple[tuple[Any, Callable[[Any], Any]], ...] = (
     (str, str.__str__),
     (int, operator.index),
     (float, float.__float__),
-    (dict, dict.copy),
+    (dict, _entries),
     (decimal.Decimal, lambda x: None if x.is_nan() else x),
-    ((list, tuple, type({}.values())), tuple),
+    ((list, tuple, _VALUES), _items),
 )
 
 

@@ -138,8 +138,8 @@ def _name(key: Any) -> Any:
 
 def _captured(value: Any, level: int) -> Any:
     """``value``, an attribute value nested ``level`` containers deep, as the native conversion
-    reads it now: mappings become new dicts (``dict`` contents as stored, other mappings through
-    ``items()``) and sequences new tuples (read by iteration), as the conversion reads them, so
+    reads it now: mappings become new dicts (a ``dict`` as it is stored, another mapping or one whose class
+    overrides it through ``items()``) and sequences new tuples (read by iteration), as the conversion reads them, so
     that later changes to ``value`` do not affect the copy. What a mapping or sequence makes when it
     is asked for it is copied before the next is asked for. Scalars and tuples of scalars, which
     cannot change, and objects of the types that the conversion rejects stay as they are. The first
@@ -155,7 +155,7 @@ def _captured(value: Any, level: int) -> Any:
         entries = tuple(value)
     elif kind in _SCALARS or isinstance(value, (str, int, float)):
         return value
-    elif isinstance(value, dict):
+    elif isinstance(value, dict) and kind.items is dict.items:
         entries = dict.copy(value)
     elif isinstance(value, (bytes, bytearray, memoryview)):
         return value

@@ -1573,6 +1573,36 @@ class Pandas(unittest.TestCase):
         self.assertEqual(typed(self.read([box, np.array(4), 5])), typed([3, 4, 5]))
         self.assertEqual(self.read([np.array(["a", "b"]), ["c"]]), [["a", "b"], ["c"]])
 
+    def test_a_container_can_make_what_it_holds_in_one_object(self) -> None:
+        """As from other inputs, each item is read before the next one is asked for."""
+        import numpy as np
+
+        class Samples(list[Any]):
+            def __iter__(self) -> Iterator[Any]:
+                buffer: list[Any] = [None]
+                for buffer[0] in super().__iter__():
+                    yield buffer
+
+        class Arrays(tuple[Any, ...]):
+            def __iter__(self) -> Iterator[Any]:
+                buffer = {"k": np.zeros(1)}
+                for buffer["k"][0] in super().__iter__():
+                    yield buffer
+
+        class Table(dict[str, Any]):
+            def items(self) -> Any:
+                return zip(self, Samples(self.values()), strict=True)
+
+        cells = [Samples([0, 1]), [Samples([2]), Samples([3, 4])]]
+        self.assertEqual(self.read(cells[:1]), [[[0], [1]]])
+        self.assertEqual(self.read(cells[1:]), [[[[2]], [[3], [4]]]])
+        self.assertEqual(self.read([Arrays((0.5, 1.5))]), [[{"k": [0.5]}, {"k": [1.5]}]])
+        self.assertEqual(self.read([Table(x=1, y=2), {"y": [3]}]), [{"x": [1], "y": [2]}, {"y": [3]}])
+        for mixed in ([0.5, True], [True, 0.5]):
+            message = "^column 'x' of the nodes holds bools next to floats"
+            with self.subTest(mixed), self.assertRaisesRegex(TypeError, message):
+                self.read([Samples(mixed)])
+
     def test_objects_that_attributes_cannot_hold_are_named(self) -> None:
         import numpy as np
         import pandas as pd

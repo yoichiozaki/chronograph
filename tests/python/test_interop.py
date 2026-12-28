@@ -222,6 +222,7 @@ class EdgeLists(unittest.TestCase):
             "list": type("Own", (list,), {"__iter__": readings})([[7], [8], [9]]),
             "tuple": type("Own", (tuple,), {"__iter__": readings})(([7], [8], [9])),
             "mapping": Table(),
+            "dict": type("Own", (dict,), {"items": lambda self: zip("012", readings(), strict=True)})(x=[7]),
             "within others": [{"x": Readings()}, (Table(),)],
         }
         for (name, value), multigraph in itertools.product(values.items(), (False, True)):
