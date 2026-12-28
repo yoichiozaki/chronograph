@@ -1030,7 +1030,9 @@ impl<'a> ByElement<'a> {
                 _ => false,
             };
             let mut before = annotations::Notes::new();
-            before.extend(statement.folded(old.as_ref()).flatten());
+            if !disputed {
+                before.extend(statement.folded(old.as_ref()).flatten());
+            }
             let all = theirs.notes.iter().chain(&ours.notes);
             for (label, attrs) in all.collect::<annotations::Borrowed<'_>>() {
                 let note = Note {

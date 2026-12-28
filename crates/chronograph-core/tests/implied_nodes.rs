@@ -1016,7 +1016,7 @@ impl History {
 #[test]
 fn versions_of_rdf_are_merged_as_sets_of_triples() {
     let cases = std::env::var("CHRONOGRAPH_PROPTEST_CASES").ok();
-    let cases = cases.and_then(|n| n.parse().ok()).unwrap_or(30);
+    let cases = cases.and_then(|n| n.parse().ok()).unwrap_or(60);
     let mut seen = Seen::default();
     for seed in 0..cases {
         let mut rng = Rng::new(611 + seed);
@@ -1035,6 +1035,6 @@ fn versions_of_rdf_are_merged_as_sets_of_triples() {
         }
     }
     eprintln!("{seen:?}");
-    assert!(seen.conflicts > 30 && seen.followed > 60, "{seen:?}");
-    assert!(seen.again > 800 && seen.published > 12, "{seen:?}");
+    assert!(seen.conflicts > 50 && seen.followed > 100, "{seen:?}");
+    assert!(seen.again > 1000 && seen.published > 20, "{seen:?}");
 }
