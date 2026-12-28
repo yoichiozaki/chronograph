@@ -3394,11 +3394,26 @@ order.
        a statement about a triple that nobody asserts. Rejected: annotations that are never a conflict
        (the merge would have both judgements, and nobody would know), and one element for the triple with
        all its annotations (a conflict whenever both sides add one).
-     - **Several bases, and later merges.** With several bases, an annotation has a base of its own like
-       every element, and a commit that only moves it has not changed it. If these versions conflict about
-       the edge of the triple, that is a conflict in any case. A merge can give a parallel edge a value that
-       no commit has, so it lists these edges as it lists nodes. Only a merge that keeps the second of two
-       equal annotations, which then gets the number of the first one, does not count as explained.
+     - **Several bases, and later merges (#712).** Branches that have merged each other start from what they
+       have merged. What a version says about a triple is one thing there: whether it is asserted, and its
+       annotations. The edge of the triple follows from that. So its base can be a value that no commit has
+       written: one branch annotates a triple, another one asserts it, and only their merges have an
+       annotated edge. The first version of the rule looked for the base of the edge by itself, as for every
+       attribute, and took it from one of the merged versions. When one side deleted the triple afterwards,
+       that was a conflict although the other side had done nothing, and when both changed the annotation,
+       it could be none. Now it goes as for every element (101): the commits tell who has changed what is
+       said. If only one side has, the other one is out of date, and so it is with each annotation. Where
+       both have changed the same, the base is what a merge of the common versions says, or what that merge
+       does say if one of the two sides has begun at it. If these versions conflict about the edge, it is a
+       conflict in any case. A merge can give an edge a value that no commit has, so it lists these edges as
+       it lists nodes. Two branches that merge each other's last version take the same steps for that after
+       any number of rounds. Other ways back and forth have the limit of 101, and the error names the
+       triple.
+     - **Equal annotations have no names.** The rule knows an annotation by what it says. Of two that say
+       the same, it knows how many there are, and not which one a side has deleted. For two branches that is
+       enough. If three branches add and delete equal ones, how many are left can depend on the order of the
+       merges. It is so for every element that branches add, delete and add again. An annotation that says
+       something of its own, like its author or time, is not concerned.
      - **A merge knows the nodes that it has decided about.** A merge used to have no change of its own
        (decision 101), and later merges rest on that. Now it can take a node that no commit has removed. It
        keeps a list of these nodes, and later merges take it for a commit that has changed them. So their work
@@ -3423,7 +3438,13 @@ order.
        asserted, and it compares the digest of every result with that of its triples, loaded. They agreed
        on all 6,815 merges of 60 histories and on all 62,803 merges of 350 histories, 4,345 of these with
        several bases. In 1,415 of the latter, an annotation comes, goes or moves otherwise than edge by
-       edge. The full profile runs 400 histories of each.
+       edge. The full profile runs 400 histories of each. For several bases, the second model had the same
+       flaw as the code, and so it agreed (#712). Now it says what these say about a triple as a whole, and
+       has histories in which two sides merge the same branches about one triple in different orders, for
+       some rounds, and rebase what comes out. It agreed on all 28,830 merges of 160 histories of the old
+       kind and all 5,370 with several bases of 270 of the new one. 384 of these start from an edge that
+       none of the common versions has, and in 113 the values alone would tell something else than the
+       commits.
      - **What it costs (#687).** A merge of versions whose triples have no annotation or one takes as long as
        before (20 ms for 5,000 new triples). It looks at every reifier of the triples that it concerns, so
        5,000 triples with two annotations each take 0.22 s instead of 0.13 s.

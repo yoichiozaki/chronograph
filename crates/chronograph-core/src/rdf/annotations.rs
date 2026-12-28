@@ -16,6 +16,10 @@
 //!   one if the common version, `ours` and `theirs` have three different ones. The exception is a triple
 //!   that all three assert, if a side still has an annotation of the common version. Then the
 //!   sides have changed different annotations.
+//! * The record is no element of its own. It follows from whether the triple is asserted and from its
+//!   annotations, also in what a merge starts from if that is a merge of several common versions
+//!   ([`merged`]). If these are in conflict about the record, it is a conflict unless both sides have
+//!   the same one.
 //!
 //! That is the rule for single parallel edges as long as no reifier has triples of its own ([`settle`]
 //! says only what differs from it). Everything else keeps to that rule: reifiers with an IRI, those that
@@ -45,16 +49,6 @@ pub(crate) type Change<'c> = ([&'c Arc<str>; 3], [&'c Option<Value>; 2]);
 /// Annotations of one triple, by the labels that their reifiers have in triples ([`stable_label`]).
 /// A label describes what the annotation says, and copies have numbers.
 pub(crate) type Notes = BTreeMap<Arc<str>, Arc<Attrs>>;
-
-/// Those of several versions, borrowed.
-pub(crate) type Borrowed<'a> = BTreeMap<&'a Arc<str>, &'a Arc<Attrs>>;
-
-/// The record of a triple whose only annotation is this one. `None` for a copy of another one, which
-/// is never the only one.
-pub(crate) fn only(label: &str, attrs: &Arc<Attrs>) -> Option<Value> {
-    let (_, copy, _) = parse_stable_label(label)?;
-    (copy == 0).then(|| record(1, attrs.clone()))
-}
 
 /// A triple in a graph whose annotations are elements of their own: it has no blank nodes.
 pub(crate) struct Statement {
@@ -173,18 +167,70 @@ impl Statement {
         is_own.then(|| Arc::new(attrs))
     }
 
-    /// What else comes and goes where the record of the parallel edge is in conflict: annotations in
-    /// triples. One that is in the record of the common version or of `theirs` is a part of the conflict.
-    fn leave_conflict(&self, ours: &Held, sides: Sides, out: &mut Settled) {
-        let ([old, new], [base, theirs]) = (sides.records, &sides.notes);
+    /// The annotation that `rows` are, all changes of the edges of one blank node, if it is there on one
+    /// side of the changes and not on the other one.
+    fn whole(&self, rows: &[Change<'_>], side: usize) -> Option<(Arc<str>, Arc<Attrs>)> {
+        let label = rows.first()?.0[0].strip_prefix("_:")?;
+        let whole = rows.iter().map(|&([_, v, key], records)| {
+            let record = records[side].as_ref()?;
+            let is_whole = records[1 - side].is_none();
+            is_whole.then_some((&**v, &**key, record))
+        });
+        let attrs = self.note(label, &whole.collect::<Option<Vec<_>>>()?)?;
+        Some((label.into(), attrs))
+    }
+
+    /// What a commit has done with the statement: what it has changed of the record of the parallel edge,
+    /// and of the edges of every blank node that it has made or no longer a reifier of the triple. `None`
+    /// if the edge is no triple before or afterwards.
+    pub(crate) fn step<'c>(
+        &self,
+        record: Option<[&Option<Value>; 2]>,
+        reifiers: impl Iterator<Item = Vec<Change<'c>>>,
+    ) -> Option<Step> {
+        let mut notes = [Notes::new(), Notes::new()];
+        if let Some(records) = record {
+            for (notes, record) in notes.iter_mut().zip(records) {
+                notes.extend(self.folded(record.as_ref())?);
+            }
+        }
+        for rows in reifiers {
+            for (side, notes) in notes.iter_mut().enumerate() {
+                notes.extend(self.whole(&rows, side));
+            }
+        }
+        let [before, after] = &notes;
+        let only = |of: &Notes, other: &Notes| -> Notes {
+            let only = of.iter().filter(|(label, _)| !other.contains_key(*label));
+            only.map(|(label, attrs)| (label.clone(), attrs.clone()))
+                .collect()
+        };
+        let asserted = record.map(|records| records.map(|record| record.is_some()));
+        Some(Step {
+            asserted: asserted.filter(|[before, after]| before != after),
+            gone: only(before, after),
+            come: only(after, before),
+        })
+    }
+
+    /// What there is to do where the record of the parallel edge is in conflict: annotations in triples
+    /// come and go. One that is in the record of the common version or of `theirs` is a part of the
+    /// conflict. `listed` is what the change set says about the record.
+    fn leave_conflict(
+        &self,
+        ours: &Held,
+        sides: Sides,
+        listed: Option<[&Option<Value>; 2]>,
+        out: &mut Settled,
+    ) {
+        let ([mut old, new], [base, theirs]) = (sides.records, &sides.notes);
         let [was, is] = [&old, &new].map(|record| {
             let folded = self.folded(record.as_ref()).flatten();
             folded.map(|(label, _)| label)
         });
-        let was = was.filter(|_| !sides.disputed);
         let gone = ours.loose().filter(|(label, _)| {
             let goes = base.contains_key(*label) && !theirs.contains_key(*label);
-            goes && was.as_ref() != Some(*label)
+            goes && (sides.disputed || was.as_ref() != Some(*label))
         });
         let come = theirs.iter().filter(|(label, _)| {
             let known = base.contains_key(*label) || ours.notes.contains_key(*label);
@@ -199,11 +245,18 @@ impl Statement {
                     (u, v, key, before, after)
                 }));
         }
-        if sides.disputed && [&old, &ours.record, &new].iter().all(|r| r.is_some()) {
-            // Whoever applies the change set must not take this for the record of a common version.
+        if sides.disputed && ours.record.is_some() && new.is_some() {
+            // Whoever applies the change set must not take an annotation for one of a common version.
+            let is_there = |label| ours.notes.contains_key(label) || theirs.contains_key(label);
+            let mut gone = base.keys().filter(|label| !theirs.contains_key(*label));
+            if was.as_ref().is_some_and(is_there) || gone.any(|label| ours.is_loose(label)) {
+                old = None;
+            }
+        }
+        if listed != Some([&old, &new]) {
             let (u, v, key) = self.place.clone();
             out.replaced.insert(self.place.clone());
-            out.edits.push((u, v, key, None, new));
+            out.edits.push((u, v, key, old, new));
         }
     }
 
@@ -267,6 +320,134 @@ fn term_of(u: &str, predicate: &str, v: &str) -> String {
     out
 }
 
+/// What a version says about a statement: whether it is asserted, and its annotations, wherever the
+/// version keeps them.
+#[derive(Clone, Default, PartialEq)]
+pub(crate) struct Said {
+    pub(crate) asserted: bool,
+    pub(crate) notes: Notes,
+}
+
+/// What a merge starts from in a statement: what the common version says about it, or a merge of the
+/// common versions, and whether these are in conflict about the parallel edge.
+pub(crate) type Base = (Said, bool);
+
+impl Said {
+    /// The annotation in the parallel edge as loading has it, if there is one, if there is an edge.
+    pub(crate) fn edge(&self) -> Option<Option<&Arc<str>>> {
+        let only = self.notes.first_key_value().map(|(label, _)| label);
+        self.asserted
+            .then_some(only.filter(|_| self.notes.len() == 1))
+    }
+
+    /// Whether the parallel edge says everything.
+    pub(crate) fn is_simple(&self) -> bool {
+        self.notes.len() <= usize::from(self.asserted)
+    }
+
+    /// The same with the numbers that loading gives to annotations that are equal.
+    fn numbered(self) -> Said {
+        let mut copies: HashMap<String, usize> = HashMap::new();
+        let mut notes = Notes::new();
+        for (label, attrs) in self.notes {
+            let says = says(&label);
+            let copy = copies.entry(says.to_string()).or_default();
+            notes.insert(stable_label(says, *copy, None).into(), attrs);
+            *copy += 1;
+        }
+        Said { notes, ..self }
+    }
+
+    /// How loading keeps it.
+    pub(crate) fn loaded(&self) -> Held {
+        let said = self.clone().numbered();
+        let folded = said.edge().flatten().cloned();
+        let record = said.asserted.then(|| match &folded {
+            Some(label) => record(1, said.notes[label].clone()),
+            None => plain_record(),
+        });
+        Held {
+            record,
+            folded,
+            notes: said.notes,
+        }
+    }
+
+    /// The parts in which two versions differ.
+    pub(crate) fn differing<'s>(&'s self, other: &'s Said) -> HashSet<Part<'s>> {
+        let [mine, others] = [self, other].map(|said| said.notes.keys());
+        let mine = mine.filter(|label| !other.notes.contains_key(*label));
+        let others = others.filter(|label| !self.notes.contains_key(*label));
+        let notes = mine.chain(others).map(|label| Part::Notes(says(label)));
+        let asserted = (self.asserted != other.asserted).then_some(Part::Asserted);
+        asserted.into_iter().chain(notes).collect()
+    }
+
+    /// Takes over some parts, each one from another version.
+    pub(crate) fn take_over(&mut self, parts: &[(Part<'_>, &Said)]) {
+        for (part, other) in parts {
+            let Part::Notes(what) = part else {
+                self.asserted = other.asserted;
+                continue;
+            };
+            self.notes.retain(|label, _| says(label) != *what);
+            let others = other.notes.iter().filter(|(label, _)| says(label) == *what);
+            let others = others.map(|(label, attrs)| (label.clone(), attrs.clone()));
+            self.notes.extend(others);
+        }
+    }
+}
+
+/// One thing that a version says about a statement: whether it is asserted, or its annotations that say
+/// the same ([`says`]).
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Part<'s> {
+    Asserted,
+    Notes(&'s str),
+}
+
+/// The part of an annotation's label that describes what it says: the same for equal ones.
+fn says(label: &str) -> &str {
+    let (says, ..) = parse_stable_label(label).expect("the label of an annotation");
+    says
+}
+
+/// What a commit has done with a statement.
+pub(crate) struct Step {
+    /// Whether it is asserted before and afterwards, if that is not the same.
+    asserted: Option<[bool; 2]>,
+    /// The annotations that go and those that come. One that only moves does neither.
+    gone: Notes,
+    come: Notes,
+}
+
+impl Step {
+    /// The parts that it has changed.
+    pub(crate) fn parts(&self) -> impl Iterator<Item = Part<'_>> {
+        let asserted = self.asserted.iter().map(|_| Part::Asserted);
+        let notes = self.gone.keys().chain(self.come.keys());
+        asserted.chain(notes.map(|label| Part::Notes(says(label))))
+    }
+
+    /// Goes from what is said after the commit to what is said before it.
+    pub(crate) fn undo(&self, said: &mut Said) {
+        said.asserted = self.asserted.map_or(said.asserted, |[before, _]| before);
+        exchange(&mut said.notes, &self.come, &self.gone);
+    }
+
+    /// The other way.
+    pub(crate) fn redo(&self, said: &mut Said) {
+        said.asserted = self.asserted.map_or(said.asserted, |[_, after]| after);
+        exchange(&mut said.notes, &self.gone, &self.come);
+    }
+}
+
+fn exchange(notes: &mut Notes, gone: &Notes, come: &Notes) {
+    notes.retain(|label, _| !gone.contains_key(label));
+    let come = come.iter();
+    notes.extend(come.map(|(label, attrs)| (label.clone(), attrs.clone())));
+}
+
 /// How a version keeps a statement.
 pub(crate) struct Held {
     /// The record of the parallel edge, if the statement is asserted.
@@ -278,26 +459,10 @@ pub(crate) struct Held {
 }
 
 impl Held {
-    /// How loading keeps a statement with these annotations.
-    fn loaded(asserted: bool, notes: Notes) -> Held {
-        let mut copies: HashMap<String, usize> = HashMap::new();
-        let mut numbered = Notes::new();
-        for (label, attrs) in notes {
-            let (key, ..) = parse_stable_label(&label).expect("the label of an annotation");
-            let copy = copies.entry(key.to_string()).or_default();
-            numbered.insert(stable_label(key, *copy, None).into(), attrs);
-            *copy += 1;
-        }
-        let only = numbered.first_key_value().map(|(label, _)| label.clone());
-        let folded = only.filter(|_| asserted && numbered.len() == 1);
-        let record = asserted.then(|| match &folded {
-            Some(label) => record(1, numbered[label].clone()),
-            None => plain_record(),
-        });
-        Held {
-            record,
-            folded,
-            notes: numbered,
+    pub(crate) fn said(&self) -> Said {
+        Said {
+            asserted: self.record.is_some(),
+            notes: self.notes.clone(),
         }
     }
 
@@ -393,33 +558,100 @@ impl<'a> Reader<'a> {
 pub(crate) struct Sides {
     pub(crate) records: [Option<Value>; 2],
     pub(crate) notes: [Notes; 2],
-    /// Whether there are several common versions, which conflict about the record. The one here is
-    /// another one that is on neither side, then.
+    /// Whether there are several common versions, which are in conflict about the record. The one here is
+    /// another one from their history that is on neither side, then.
     pub(crate) disputed: bool,
 }
 
-/// Whether the merge of `ours` and `theirs` asserts a statement, and its annotations there. `None` for a
-/// conflict. See the module documentation.
-fn decide(sides: &Sides, ours: &Held) -> Option<(bool, Notes)> {
-    let ([old, new], now) = (&sides.records, &ours.record);
-    let ([base, theirs], ours) = (&sides.notes, &ours.notes);
+/// What two versions say together that start from another one, element by element, and whether they are
+/// in conflict about the parallel edge: see the module documentation. Both lists are in the order base,
+/// `ours`, `theirs`, and `edges` are the values of the parallel edge.
+fn three_way<E: PartialEq>(
+    edges: [&Option<E>; 3],
+    notes: [&Notes; 3],
+    disputed: bool,
+) -> (Said, bool) {
+    let ([old, now, new], [base, ours, theirs]) = (edges, notes);
+    let asserted = edges.iter().all(|edge| edge.is_some());
     let keeps_one = |notes: &Notes| notes.keys().any(|label| base.contains_key(label));
-    if old != now && now != new && new != old {
-        let asserted = [old, now, new].iter().all(|record| record.is_some());
-        if sides.disputed || !asserted || !(keeps_one(ours) || keeps_one(theirs)) {
-            return None;
-        }
-    }
-    let record = if now == old { new } else { now };
+    let others = asserted && (keeps_one(ours) || keeps_one(theirs));
+    let conflict = now != new && (disputed || (now != old && new != old && !others));
+    let is_new = |label: &Arc<str>| !base.contains_key(label);
     let stay = ours
         .iter()
-        .filter(|(label, _)| !base.contains_key(*label) || theirs.contains_key(*label));
-    let come = theirs
-        .iter()
-        .filter(|(label, _)| !base.contains_key(*label));
+        .filter(|(label, _)| is_new(label) || theirs.contains_key(*label));
+    let come = theirs.iter().filter(|(label, _)| is_new(label));
     let notes = stay.chain(come);
-    let notes = notes.map(|(label, attrs)| (label.clone(), attrs.clone()));
-    Some((record.is_some(), notes.collect()))
+    let same = now.is_some() == old.is_some();
+    let said = Said {
+        asserted: if same { new } else { now }.is_some(),
+        notes: notes
+            .map(|(label, attrs)| (label.clone(), attrs.clone()))
+            .collect(),
+    };
+    (said, conflict)
+}
+
+/// What a merge of several versions says about a statement. `bases` has what any two of them start from, by
+/// their positions, if they do not say the same.
+///
+/// Of two versions that differ in an element, the one that has it like their base is out of date, and
+/// the merge has what the others have. If these differ, nobody knows, and the merge has it. The versions
+/// are in conflict if two of them are that are not out of date in what the parallel edge has.
+pub(crate) fn merged(versions: &[Said], bases: &HashMap<(usize, usize), &Base>) -> Base {
+    let both = |i: usize, j: usize| {
+        let ((base, disputed), [ours, theirs]) = (bases[&(i, j)], [&versions[i], &versions[j]]);
+        let edges = [base.edge(), ours.edge(), theirs.edge()];
+        let edges = [&edges[0], &edges[1], &edges[2]];
+        let notes = [&base.notes, &ours.notes, &theirs.notes];
+        three_way(edges, notes, *disputed)
+    };
+    if let [version, _] = versions {
+        if bases.is_empty() {
+            return (version.clone(), false);
+        }
+        let (said, conflict) = both(0, 1);
+        return (said.numbered(), conflict);
+    }
+    let n = versions.len();
+    let base = |i: usize, j: usize| &bases[&(i.min(j), i.max(j))].0;
+    let differ = |i: usize, j: usize| versions[i].edge() != versions[j].edge();
+    let conflict = |i: usize, j: usize| differ(i, j) && both(i.min(j), i.max(j)).1;
+    let is_current = |&i: &usize| {
+        let old = |j| base(i, j).edge() == versions[i].edge();
+        !(0..n).any(|j| differ(i, j) && !conflict(i, j) && old(j))
+    };
+    let current: Vec<usize> = (0..n).filter(is_current).collect();
+    let mut pairs = current
+        .iter()
+        .flat_map(|&i| current.iter().map(move |&j| (i, j)));
+    let disputed = current.is_empty() || pairs.any(|(i, j)| conflict(i, j));
+    let mut all = versions.iter().chain(bases.values().map(|base| &base.0));
+    if !disputed && all.all(Said::is_simple) {
+        // The parallel edge says everything, so it is one element, like any other edge.
+        return (versions[current[0]].clone(), false);
+    }
+    let has = |said: &Said, label: Option<&Arc<str>>| {
+        label.map_or(said.asserted, |label| said.notes.contains_key(label))
+    };
+    let is_there = |label: Option<&Arc<str>>| {
+        let is_current = |&i: &usize| {
+            let mine = has(&versions[i], label);
+            !(0..n).any(|j| mine != has(&versions[j], label) && has(base(i, j), label) == mine)
+        };
+        let mut current = (0..n).filter(is_current).peekable();
+        let known = current.peek().is_some();
+        !known || current.any(|i| has(&versions[i], label))
+    };
+    let notes = versions.iter().flat_map(|version| &version.notes);
+    let notes = notes.filter(|(label, _)| is_there(Some(label)));
+    let said = Said {
+        asserted: is_there(None),
+        notes: notes
+            .map(|(label, attrs)| (label.clone(), attrs.clone()))
+            .collect(),
+    };
+    (said.numbered(), disputed)
 }
 
 /// A statement that a change set concerns, and what the change set says about it, edge by edge.
@@ -442,8 +674,6 @@ pub(crate) struct Settled {
     edits: Vec<EdgeAttrDiff>,
     /// The parallel edges that the rule for single ones would have made something else of.
     pub(crate) own: Vec<Place>,
-    /// Whether a copy of an annotation has got the number of another one, which is gone.
-    pub(crate) renumbered: bool,
 }
 
 /// What applying `changes` to `now` makes of statements and their annotations, where the rule for single
@@ -531,15 +761,9 @@ impl<'c> Concerned<'c> {
             if !held.is_loose(label) && now.find(r).is_some() {
                 continue;
             }
-            for (side, other) in [(0, 1), (1, 0)] {
-                let whole = rows[r].iter().map(|&([_, v, key], records)| {
-                    let record = records[side].as_ref()?;
-                    records[other].is_none().then_some((&**v, &**key, record))
-                });
-                if let Some(whole) = whole.collect::<Option<Vec<_>>>()
-                    && let Some(attrs) = statement.note(label, &whole)
-                {
-                    notes[side].insert(label.into(), attrs);
+            for side in [0, 1] {
+                if let Some((label, attrs)) = statement.whole(&rows[r], side) {
+                    notes[side].insert(label, attrs);
                     let edges = rows[r].iter().map(|([u, v, key], _)| [u, v, key]);
                     let edges = edges.map(|edge| edge.map(|part| (*part).clone()).into());
                     places[side].extend(edges);
@@ -572,13 +796,15 @@ impl<'c> Concerned<'c> {
                 }
             }
         };
-        let Some((asserted, notes)) = decide(&sides, &held) else {
+        let edges = [&sides.records[0], &held.record, &sides.records[1]];
+        let notes = [&sides.notes[0], &held.notes, &sides.notes[1]];
+        let (said, conflict) = three_way(edges, notes, sides.disputed);
+        if conflict {
             out.replaced.extend(places.into_iter().flatten());
-            statement.leave_conflict(&held, sides, out);
+            statement.leave_conflict(&held, sides, self.record, out);
             return None;
-        };
-        let decided: Vec<Arc<str>> = notes.keys().cloned().collect();
-        let then = Held::loaded(asserted, notes);
+        }
+        let then = said.loaded();
         let mut own = Vec::new();
         if single != Some(&then.record) {
             own.push(statement.place.clone());
@@ -600,7 +826,6 @@ impl<'c> Concerned<'c> {
         out.replaced.insert(statement.place.clone());
         out.replaced.extend(places.into_iter().flatten());
         out.own.extend(own);
-        out.renumbered |= !then.notes.keys().eq(&decided);
         statement.edits(&held, &then, &mut out.edits);
         Some(())
     }

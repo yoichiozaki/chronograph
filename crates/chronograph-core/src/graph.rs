@@ -338,6 +338,8 @@ pub(crate) mod work {
         pub(crate) static LINKS_FOLLOWED: Cell<usize> = const { Cell::new(0) };
         /// Persistent-vector iterators created (each allocates its traversal stack).
         pub(crate) static PVEC_ITERATORS: Cell<usize> = const { Cell::new(0) };
+        /// Pairs of common versions that a merge has compared to find what it starts from in a statement.
+        pub(crate) static STATEMENTS_COMPARED: Cell<usize> = const { Cell::new(0) };
         /// Slots and adjacency entries that differences of two indexes read.
         pub(crate) static DIFF_WORK: Cell<usize> = const { Cell::new(0) };
     }

@@ -55,11 +55,10 @@
 //! # Annotations of triples
 //!
 //! In RDF, an annotation is such an element, too, whether a version keeps it in the parallel edge of its
-//! triple or in triples of a reifier ([`crate::rdf::annotations`]). A commit that only moves it from
-//! one to the other has not changed it. The parallel edges follow from the annotations that come out,
-//! so a merge can give them values that no commit has. It knows these edges as well
-//! ([`CommitDelta::own_edges`]). A merge that gives a copy of an annotation another number, because the
-//! one before it is gone, is not explained.
+//! triple or in triples of a reifier ([`crate::rdf::annotations`]). The parallel edges follow from what
+//! comes out for the triple, so a merge can give them values that no commit has. It knows these edges as
+//! well ([`CommitDelta::own_edges`]). Where a triple has had such reifiers, its base is not looked for
+//! edge by edge, but as what the common versions say about it together ([`statements`]).
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
@@ -74,7 +73,7 @@ use crate::diff::{Composed, GraphDiff, Nets, assemble, compose_all, net_changes,
 use crate::error::{Error, Result};
 use crate::graph::{Graph, Snapshot, edge_target, node_target};
 use crate::multi::{decode_record, projected_weights};
-use crate::rdf::annotations::{self, Place, Reader, Settled, Sides, Statement};
+use crate::rdf::annotations::{self, Place, Reader, Settled};
 use crate::symbols::{Handle, NamesView};
 use crate::version::{
     CommitDelta, Meeting, Own, ParallelKey, VersionMeta, best_common, descendant_path,
@@ -94,16 +93,17 @@ const THEIRS: usize = 1;
 
 /// A kind of elements, with the values that versions give them.
 trait Kind {
-    type Key: Clone;
+    type Key: Clone + Eq + Hash;
     type Value: Clone + PartialEq;
 
     /// The value of an element that is not there.
     const ABSENT: Self::Value;
 
-    /// What a composed path makes of one element: `(before, after)`.
-    fn along(changes: &Composed, key: &Self::Key) -> Option<(Self::Value, Self::Value)>;
-    /// Whether one of these commits, whose changes are `changed`, has changed the element.
-    fn is_among(changed: &mut Changed, commits: &[&Arc<VersionMeta>], key: &Self::Key) -> bool;
+    /// The changes of this kind in a composed path: `(before, after)`.
+    fn composed(changes: &Composed) -> &HashMap<Self::Key, (Self::Value, Self::Value)>;
+    fn among(changed: &Changed) -> &HashSet<Self::Key>;
+    /// The elements that a commit changes.
+    fn keys(delta: &CommitDelta) -> impl Iterator<Item = Self::Key>;
     /// What a commit makes of one element: `(before, after)`.
     fn change(delta: &CommitDelta, key: &Self::Key) -> Option<(Self::Value, Self::Value)>;
     fn value(snapshot: &Snapshot, names: &NamesView, key: &Self::Key) -> Self::Value;
@@ -113,15 +113,6 @@ trait Kind {
     fn name(of: &Snapshot, key: &Self::Key) -> String;
 }
 
-/// The kinds whose elements the commits list.
-trait Listed: Kind<Key: Eq + Hash> {
-    /// The changes of this kind in a composed path: `(before, after)`.
-    fn composed(changes: &Composed) -> &HashMap<Self::Key, (Self::Value, Self::Value)>;
-    fn among(changed: &Changed) -> &HashSet<Self::Key>;
-    /// The elements that a commit changes.
-    fn keys(delta: &CommitDelta) -> impl Iterator<Item = Self::Key>;
-}
-
 /// One element with its value before a change and after it.
 type Net<K> = (<K as Kind>::Key, <K as Kind>::Value, <K as Kind>::Value);
 
@@ -129,10 +120,13 @@ struct Nodes;
 struct Weights;
 struct NodeAttrs;
 struct EdgeAttrs;
-/// Annotations of triples, each of which has two places in a version ([`Note`]).
-struct Notes;
 
-impl Listed for Nodes {
+impl Kind for Nodes {
+    type Key = Handle;
+    type Value = bool;
+
+    const ABSENT: Self::Value = false;
+
     fn composed(changes: &Composed) -> &HashMap<Handle, (bool, bool)> {
         &changes.nodes
     }
@@ -141,20 +135,6 @@ impl Listed for Nodes {
     }
     fn keys(delta: &CommitDelta) -> impl Iterator<Item = Handle> {
         delta.nodes.iter().map(|c| c.node)
-    }
-}
-
-impl Kind for Nodes {
-    type Key = Handle;
-    type Value = bool;
-
-    const ABSENT: Self::Value = false;
-
-    fn along(changes: &Composed, key: &Handle) -> Option<(bool, bool)> {
-        Self::composed(changes).get(key).copied()
-    }
-    fn is_among(changed: &mut Changed, _: &[&Arc<VersionMeta>], key: &Handle) -> bool {
-        Self::among(changed).contains(key)
     }
     fn change(delta: &CommitDelta, key: &Handle) -> Option<(bool, bool)> {
         let i = delta.nodes.binary_search_by_key(key, |c| c.node).ok()?;
@@ -171,7 +151,12 @@ impl Kind for Nodes {
     }
 }
 
-impl Listed for Weights {
+impl Kind for Weights {
+    type Key = (Handle, Handle);
+    type Value = Option<u64>;
+
+    const ABSENT: Self::Value = None;
+
     fn composed(changes: &Composed) -> &HashMap<Self::Key, (Option<u64>, Option<u64>)> {
         &changes.edges
     }
@@ -180,20 +165,6 @@ impl Listed for Weights {
     }
     fn keys(delta: &CommitDelta) -> impl Iterator<Item = Self::Key> {
         delta.edges.iter().map(|c| (c.u, c.v))
-    }
-}
-
-impl Kind for Weights {
-    type Key = (Handle, Handle);
-    type Value = Option<u64>;
-
-    const ABSENT: Self::Value = None;
-
-    fn along(changes: &Composed, key: &Self::Key) -> Option<(Option<u64>, Option<u64>)> {
-        Self::composed(changes).get(key).copied()
-    }
-    fn is_among(changed: &mut Changed, _: &[&Arc<VersionMeta>], key: &Self::Key) -> bool {
-        Self::among(changed).contains(key)
     }
     fn change(delta: &CommitDelta, key: &Self::Key) -> Option<(Option<u64>, Option<u64>)> {
         let found = delta.edges.binary_search_by_key(key, |c| (c.u, c.v));
@@ -211,7 +182,12 @@ impl Kind for Weights {
     }
 }
 
-impl Listed for NodeAttrs {
+impl Kind for NodeAttrs {
+    type Key = (Handle, Arc<str>);
+    type Value = Option<Value>;
+
+    const ABSENT: Self::Value = None;
+
     fn composed(changes: &Composed) -> &HashMap<Self::Key, (Option<Value>, Option<Value>)> {
         &changes.node_attrs
     }
@@ -220,20 +196,6 @@ impl Listed for NodeAttrs {
     }
     fn keys(delta: &CommitDelta) -> impl Iterator<Item = Self::Key> {
         delta.node_attrs().iter().map(|c| (c.node, c.key.clone()))
-    }
-}
-
-impl Kind for NodeAttrs {
-    type Key = (Handle, Arc<str>);
-    type Value = Option<Value>;
-
-    const ABSENT: Self::Value = None;
-
-    fn along(changes: &Composed, key: &Self::Key) -> Option<(Option<Value>, Option<Value>)> {
-        Self::composed(changes).get(key).cloned()
-    }
-    fn is_among(changed: &mut Changed, _: &[&Arc<VersionMeta>], key: &Self::Key) -> bool {
-        Self::among(changed).contains(key)
     }
     fn change(
         delta: &CommitDelta,
@@ -256,7 +218,12 @@ impl Kind for NodeAttrs {
     }
 }
 
-impl Listed for EdgeAttrs {
+impl Kind for EdgeAttrs {
+    type Key = ((Handle, Handle), Arc<str>);
+    type Value = Option<Value>;
+
+    const ABSENT: Self::Value = None;
+
     fn composed(changes: &Composed) -> &HashMap<Self::Key, (Option<Value>, Option<Value>)> {
         &changes.edge_attrs
     }
@@ -266,20 +233,6 @@ impl Listed for EdgeAttrs {
     fn keys(delta: &CommitDelta) -> impl Iterator<Item = Self::Key> {
         let changes = delta.edge_attrs().iter();
         changes.map(|c| ((c.u, c.v), c.key.clone()))
-    }
-}
-
-impl Kind for EdgeAttrs {
-    type Key = ((Handle, Handle), Arc<str>);
-    type Value = Option<Value>;
-
-    const ABSENT: Self::Value = None;
-
-    fn along(changes: &Composed, key: &Self::Key) -> Option<(Option<Value>, Option<Value>)> {
-        Self::composed(changes).get(key).cloned()
-    }
-    fn is_among(changed: &mut Changed, _: &[&Arc<VersionMeta>], key: &Self::Key) -> bool {
-        Self::among(changed).contains(key)
     }
     fn change(
         delta: &CommitDelta,
@@ -299,83 +252,6 @@ impl Kind for EdgeAttrs {
     }
     fn name(of: &Snapshot, (edge, key): &Self::Key) -> String {
         format!("attribute {key:?} of {}", edge_name(of, *edge))
-    }
-}
-
-/// An annotation of a triple, by the two parallel edges that say whether a version has it, if their
-/// ends have ever been nodes. The first one is that of the triple, whose record is the second value if
-/// this is its only annotation. The other one leads from the reifier to the triple term.
-#[derive(Clone)]
-struct Note {
-    folded: Option<(<EdgeAttrs as Kind>::Key, Value)>,
-    reifies: Option<<EdgeAttrs as Kind>::Key>,
-}
-
-impl Note {
-    /// Whether the annotation is there before and after what `change` tells of the two parallel edges.
-    /// `None` if that says nothing about it. (An annotation that moves is there before and after.)
-    fn change(
-        &self,
-        change: impl Fn(&<EdgeAttrs as Kind>::Key) -> Option<(Option<Value>, Option<Value>)>,
-    ) -> Option<(bool, bool)> {
-        let folded = self.folded.as_ref().and_then(|(edge, only)| {
-            let (before, after) = change(edge)?;
-            Some([before, after].map(|record| record.as_ref() == Some(only)))
-        });
-        let reifies = self.reifies.as_ref().and_then(&change);
-        let reifies = reifies.map(|(before, after)| [before.is_some(), after.is_some()]);
-        let [before, after] = [0, 1].map(|i| {
-            [folded, reifies]
-                .into_iter()
-                .flatten()
-                .any(|there| there[i])
-        });
-        (before || after).then_some((before, after))
-    }
-}
-
-impl Kind for Notes {
-    type Key = Note;
-    type Value = bool;
-
-    const ABSENT: Self::Value = false;
-
-    fn along(changes: &Composed, note: &Note) -> Option<(bool, bool)> {
-        note.change(|edge| EdgeAttrs::along(changes, edge))
-    }
-    fn is_among(changed: &mut Changed, commits: &[&Arc<VersionMeta>], note: &Note) -> bool {
-        let folded = note.folded.iter().map(|(edge, _)| edge);
-        folded.chain(&note.reifies).any(|edge| {
-            let mut commits = changed.commits_of(commits, edge);
-            commits.any(|version| {
-                let change = Self::change(&version.delta, note);
-                change.is_some_and(|(before, after)| before != after)
-            })
-        })
-    }
-    fn change(delta: &CommitDelta, note: &Note) -> Option<(bool, bool)> {
-        note.change(|edge| EdgeAttrs::change(delta, edge))
-    }
-    fn value(snapshot: &Snapshot, names: &NamesView, note: &Note) -> bool {
-        let record = |edge| EdgeAttrs::value(snapshot, names, edge);
-        let folded = note.folded.as_ref();
-        folded.is_some_and(|(edge, only)| record(edge).as_ref() == Some(only))
-            || note
-                .reifies
-                .as_ref()
-                .is_some_and(|edge| record(edge).is_some())
-    }
-    fn compare(a: &bool, b: &bool) -> Ordering {
-        a.cmp(b)
-    }
-    fn name(of: &Snapshot, note: &Note) -> String {
-        let edges = note
-            .folded
-            .iter()
-            .map(|(edge, _)| edge)
-            .chain(&note.reifies);
-        let mut names = edges.map(|edge| EdgeAttrs::name(of, edge));
-        format!("an annotation in {}", names.next().unwrap_or_default())
     }
 }
 
@@ -407,6 +283,8 @@ pub(crate) struct Incoming {
     apart: Option<NodesApart>,
     /// What becomes of annotations where the changes of single edges do not tell.
     settled: Option<Settled>,
+    /// The parallel edges that follow from annotations and whose own base takes too long to find.
+    open: Vec<ParallelKey>,
 }
 
 /// What a merge makes of nodes if each one is decided by itself, like every other element.
@@ -423,8 +301,9 @@ struct NodesApart {
 pub(crate) struct Expected {
     /// The nodes that the merge concerns, and whether each one is there then (`None`: that is not known).
     nodes: HashMap<Handle, Option<bool>>,
-    /// The parallel edges that are something else in the merge.
+    /// The parallel edges that are something else in the merge, and those of which that is not known.
     edges: Vec<Place>,
+    open: Vec<ParallelKey>,
 }
 
 impl Expected {
@@ -434,7 +313,7 @@ impl Expected {
         let find = |id: &str| merged.lineage.symbols.lookup(id);
         let edges = self.edges.into_iter();
         let edges = edges.filter_map(|(u, v, key)| Some(((find(&u)?, find(&v)?), key)));
-        let mut edges: Vec<ParallelKey> = edges.collect();
+        let mut edges: Vec<ParallelKey> = edges.chain(self.open).collect();
         for node in edges.iter().flat_map(|&((u, v), _)| [u, v]) {
             let there = self.nodes.entry(node);
             there.or_insert_with(|| Some(ours.state().contains(node)));
@@ -444,6 +323,7 @@ impl Expected {
         let mut nodes: Vec<Handle> = others.map(|(node, _)| node).collect();
         nodes.sort_unstable();
         edges.sort_unstable();
+        edges.dedup();
         Own {
             nodes: nodes.into(),
             edges: edges.into(),
@@ -474,6 +354,7 @@ impl Incoming {
         Expected {
             nodes,
             edges: edges.unwrap_or_default(),
+            open: self.open.clone(),
         }
     }
 
@@ -489,7 +370,7 @@ impl Incoming {
 
     /// The same without the changes that `ours` has already.
     pub(crate) fn beyond(mut self, ours: &Snapshot) -> Self {
-        fn retain<K: Listed>(ours: &Snapshot, nets: &mut Vec<Net<K>>) {
+        fn retain<K: Kind>(ours: &Snapshot, nets: &mut Vec<Net<K>>) {
             let (names, ticker) = (ours.names(), Ticker::new());
             nets.retain(|(key, _, after)| {
                 ticker.tick();
@@ -560,10 +441,11 @@ pub(crate) fn incoming(
                 node_attrs: net_changes(changes.node_attrs),
                 edge_attrs,
             },
-            explained: settled.as_ref().is_none_or(|settled| !settled.renumbered),
+            explained: true,
             plain,
             apart,
             settled,
+            open: Vec::new(),
         }
     };
     if also.is_none()
@@ -596,12 +478,12 @@ pub(crate) fn incoming(
         (merge.settle::<Nodes>()?, None)
     };
     let node_attrs = merge.settle::<NodeAttrs>()?;
-    let edge_attrs = merge.settle::<EdgeAttrs>()?;
     let known = if annotated {
-        merge.annotated()?
+        merge.statements()?
     } else {
         Vec::new()
     };
+    let (edge_attrs, open) = merge.settle_edges(&known)?;
     let settled = annotated.then(|| settle(&edge_attrs, known)).flatten();
     let edges = if ours.is_multigraph() {
         projected(ours, &edge_attrs)
@@ -615,10 +497,11 @@ pub(crate) fn incoming(
             node_attrs,
             edge_attrs,
         },
-        explained: merge.explained && settled.as_ref().is_none_or(|settled| !settled.renumbered),
+        explained: merge.explained,
         plain: also.is_none() || (plain && one),
         apart,
         settled,
+        open,
     })
 }
 
@@ -654,10 +537,6 @@ struct Changed {
     anything: bool,
     /// How many commits have been read.
     read: usize,
-    /// The commits, by their positions, that have changed a parallel edge, and how many of them have been
-    /// read for that, which only annotations need ([`Changed::commits_of`]).
-    by_edge: HashMap<ParallelKey, Vec<usize>>,
-    indexed: usize,
 }
 
 impl Changed {
@@ -679,21 +558,8 @@ impl Changed {
         self.read = commits.len();
     }
 
-    /// The commits among these that have changed a parallel edge. A merge has no changes of its own.
-    fn commits_of<'c>(
-        &mut self,
-        commits: &'c [&Arc<VersionMeta>],
-        edge: &ParallelKey,
-    ) -> impl Iterator<Item = &'c VersionMeta> {
-        for (i, version) in commits.iter().enumerate().skip(self.indexed) {
-            poll_by(1 + version.delta.edge_attrs().len());
-            for edge in EdgeAttrs::keys(&version.delta).filter(|_| version.merged.is_none()) {
-                self.by_edge.entry(edge).or_default().push(i);
-            }
-        }
-        self.indexed = commits.len();
-        let found = self.by_edge.get(edge).into_iter().flatten();
-        found.map(|&i| &**commits[i])
+    fn has<K: Kind>(&self, key: &K::Key) -> bool {
+        self.anything || K::among(self).contains(key)
     }
 }
 
@@ -704,6 +570,8 @@ struct Split<'a> {
     best: Rc<[&'a Arc<VersionMeta>]>,
     walk: Meeting<'a>,
     changed: [Changed; 2],
+    /// The commits of each side, for statements.
+    trails: [Trail<'a>; 2],
 }
 
 impl<'a> Split<'a> {
@@ -721,6 +589,7 @@ impl<'a> Split<'a> {
             best: best.into(),
             walk,
             changed: Default::default(),
+            trails: Default::default(),
         };
         split.read();
         split
@@ -743,15 +612,9 @@ impl<'a> Split<'a> {
         self.read();
     }
 
-    /// Whether one of the commits read so far that only `side` contains has changed the element.
-    fn has<K: Kind>(&mut self, side: usize, key: &K::Key) -> bool {
-        let changed = &mut self.changed[side];
-        changed.anything || K::is_among(changed, &self.walk.own[side], key)
-    }
-
     /// Whether a commit that only `side` contains has changed the element.
     fn changed<K: Kind>(&mut self, side: usize, key: &K::Key) -> bool {
-        while !self.has::<K>(side, key) {
+        while !self.changed[side].has::<K>(key) {
             if self.walk.is_done(side) {
                 return false;
             }
@@ -762,8 +625,8 @@ impl<'a> Split<'a> {
     }
 
     /// Whether it is known without another step that none has.
-    fn is_unchanged<K: Kind>(&mut self, side: usize, key: &K::Key) -> bool {
-        self.walk.is_done(side) && !self.has::<K>(side, key)
+    fn is_unchanged<K: Kind>(&self, side: usize, key: &K::Key) -> bool {
+        self.walk.is_done(side) && !self.changed[side].has::<K>(key)
     }
 }
 
@@ -782,13 +645,13 @@ impl View<'_> {
         loop {
             poll();
             let [to_snapshot, to_version] = &mut self.ways;
-            if let Some((_, after)) = K::along(to_version, key) {
-                return after;
+            if let Some((_, after)) = K::composed(to_version).get(key) {
+                return after.clone();
             }
             let [x, y] = self.at;
             if std::ptr::eq(x, y) {
-                return match K::along(to_snapshot, key) {
-                    Some((before, _)) => before,
+                return match K::composed(to_snapshot).get(key) {
+                    Some((before, _)) => before.clone(),
                     None => K::value(self.snapshot, names, key),
                 };
             }
@@ -859,6 +722,8 @@ struct ByElement<'a> {
     pairs: HashMap<(u64, u64), Split<'a>>,
     /// The values of the best common ancestors, by their numbers.
     views: HashMap<u64, View<'a>>,
+    /// The ways from one version to another one, for statements, by their numbers.
+    lines: HashMap<(u64, u64), Line<'a>>,
     /// The pairs of one best common ancestor and each other one, with the side of the latter.
     lacking: Vec<((u64, u64), usize)>,
     /// The ways to the two sides from their lowest common ancestor, if the commits do not tell in
@@ -885,6 +750,7 @@ impl<'a> ByElement<'a> {
             sides,
             pairs: HashMap::new(),
             views: HashMap::new(),
+            lines: HashMap::new(),
             lacking: Vec::new(),
             ways: None,
             by_value,
@@ -923,7 +789,7 @@ impl<'a> ByElement<'a> {
 
     /// The elements in which the sides can differ although `ours` has not changed them, with their
     /// values there and in `theirs`.
-    fn differing<K: Listed>(&self) -> Vec<Net<K>> {
+    fn differing<K: Kind>(&self) -> Vec<Net<K>> {
         if let Some([to_ours, to_theirs]) = &self.ways {
             return resolve_sides(K::composed(to_ours), K::composed(to_theirs));
         }
@@ -943,7 +809,7 @@ impl<'a> ByElement<'a> {
 
     /// The elements that the merge changes in `ours`, or cannot decide: `(element, base, value in
     /// theirs)`.
-    fn settle<K: Listed>(&mut self) -> Result<Vec<Net<K>>> {
+    fn settle<K: Kind>(&mut self) -> Result<Vec<Net<K>>> {
         let mut changes = Vec::new();
         for (key, now, after) in self.differing::<K>() {
             poll();
@@ -978,111 +844,6 @@ impl<'a> ByElement<'a> {
         Ok((changes, apart))
     }
 
-    /// What the base and `theirs` have of the triples that one of them says something else about than the
-    /// base, or than one of the common versions: [`ByElement::differing`] for annotations, which are
-    /// elements of their own.
-    ///
-    /// Without a triple that has had reifiers of its own in one of these versions, there is nothing to
-    /// decide here. Every annotation is the only one of its triple then, and a part of its parallel edge.
-    fn annotated(&mut self) -> Result<Vec<(Statement, Sides)>> {
-        let symbols = &self.ours.inner.lineage.symbols;
-        let edge = |u: &str, v: &str, key: &Arc<str>| {
-            Some(((symbols.lookup(u)?, symbols.lookup(v)?), key.clone()))
-        };
-        let mut reified: HashSet<Handle> = HashSet::new();
-        for ((r, term), key) in self.touched() {
-            if annotations::is_reification(self.names.get(*r), self.names.get(*term), key) {
-                reified.insert(*term);
-            }
-        }
-        let is_reified = |term: &str| {
-            let sides = [self.ours, self.theirs];
-            let there = |h| reified.contains(&h) || sides.iter().any(|s| s.state().contains(h));
-            symbols.lookup(term).is_some_and(there)
-        };
-        let mut statements: HashMap<Place, Statement> = HashMap::new();
-        for ((u, v), key) in self.touched() {
-            poll();
-            let (u, v) = (self.names.get(*u), self.names.get(*v));
-            if let Some(statement) = Statement::of([u, v, key], is_reified) {
-                statements.insert(statement.place.clone(), statement);
-            }
-        }
-
-        let mut known = Vec::new();
-        for statement in statements.into_values() {
-            poll();
-            let sides = [self.ours, self.theirs].map(|s| Reader::of_snapshot(s).held(&statement));
-            let [Some(ours), Some(theirs)] = sides else {
-                continue;
-            };
-            let (now, after) = (&ours.record, &theirs.record);
-            let (u, v, key) = &statement.place;
-            let asserts = edge(u, v, key);
-            let base = match &asserts {
-                Some(edge) if now != after => self.base_of_change::<EdgeAttrs>(edge, now, after)?,
-                _ => None,
-            };
-            let old = base.unwrap_or_else(|| after.clone());
-            let apart = old != *now && old != *after && now != after;
-            let disputed = match &asserts {
-                Some(edge) if apart => self.base_value::<EdgeAttrs>(edge)?.is_none(),
-                _ => false,
-            };
-            let mut before = annotations::Notes::new();
-            if !disputed {
-                before.extend(statement.folded(old.as_ref()).flatten());
-            }
-            let all = theirs.notes.iter().chain(&ours.notes);
-            for (label, attrs) in all.collect::<annotations::Borrowed<'_>>() {
-                let note = Note {
-                    folded: asserts.clone().zip(annotations::only(label, attrs)),
-                    reifies: edge(&format!("_:{label}"), &statement.term, &statement.reifies),
-                };
-                let [now, after] = [&ours, &theirs].map(|side| side.notes.contains_key(label));
-                let was_there = if now != after {
-                    let base = self.base_of_change::<Notes>(&note, &now, &after)?;
-                    base.unwrap_or(after)
-                } else {
-                    // It is there on both sides, which matters only for a conflict.
-                    apart && self.base_value::<Notes>(&note)? == Some(true)
-                };
-                if was_there {
-                    before.insert(label.clone(), attrs.clone());
-                }
-            }
-            let sides = Sides {
-                records: [old, theirs.record],
-                notes: [before, theirs.notes],
-                disputed,
-            };
-            known.push((statement, sides));
-        }
-        Ok(known)
-    }
-
-    /// The parallel edges that [`ByElement::differing`] looks at: those that commits have changed that
-    /// `theirs` or one of the common versions has more than another one.
-    fn touched(&self) -> impl Iterator<Item = &ParallelKey> {
-        let ways = self.ways.iter().flatten();
-        let ways = ways.flat_map(|way| EdgeAttrs::composed(way).keys());
-        let lacking = self.lacking.iter();
-        let lacking = lacking.map(|(pair, side)| &self.pairs[pair].changed[*side]);
-        let own = [&self.sides.changed[THEIRS]].into_iter().chain(lacking);
-        ways.chain(own.flat_map(EdgeAttrs::among))
-    }
-
-    /// The value of an element in the version that the merge starts from, or the one that a merge of
-    /// these versions gives it. `None` for a conflict.
-    fn base_value<K: Kind>(&mut self, key: &K::Key) -> Result<Option<K::Value>> {
-        let best = self.sides.best.clone();
-        if self.by_value {
-            return Ok(Some(self.value::<K>(best[0], key, &Known::Sides)));
-        }
-        let mut element = Element::<K>::new(key);
-        Ok(self.base(&mut element, &best, &Known::Sides)?.1)
-    }
-
     /// The base of an element that is `now` in `ours` and becomes `after` or a conflict. `None` if it
     /// stays because `theirs` is out of date.
     fn base_of_change<K: Kind>(
@@ -1091,7 +852,7 @@ impl<'a> ByElement<'a> {
         now: &K::Value,
         after: &K::Value,
     ) -> Result<Option<K::Value>> {
-        let by_theirs = self.sides.has::<K>(THEIRS, key);
+        let by_theirs = self.sides.changed[THEIRS].has::<K>(key);
         if self.by_value {
             // `ours` may not contain the ancestor itself.
             let base = self.value::<K>(self.sides.best[0], key, &Known::Sides);
@@ -1105,7 +866,11 @@ impl<'a> ByElement<'a> {
         } else if self.sides.is_unchanged::<K>(OURS, key) {
             return Ok(Some(now.clone()));
         }
-        let mut element = Element::<K>::new(key);
+        let mut element = Element::<K> {
+            key,
+            decided: HashMap::new(),
+            compared: 0,
+        };
         let best = self.sides.best.clone();
         let (tips, base) = self.base(&mut element, &best, &Known::Sides)?;
         // If `ours` has the value of the base, it makes no difference whether it has changed it.
@@ -1274,15 +1039,7 @@ impl<'a> ByElement<'a> {
     }
 }
 
-impl<'k, 'a, K: Kind> Element<'k, 'a, K> {
-    fn new(key: &'k K::Key) -> Self {
-        Element {
-            key,
-            decided: HashMap::new(),
-            compared: 0,
-        }
-    }
-
+impl<'a, K: Kind> Element<'_, 'a, K> {
     /// For an element without a base: a value that it had in the common history and has on neither
     /// side `now`, from as near as possible. First the values that the versions `tips` started from,
     /// then their own, then the same for their ancestors.
@@ -1320,6 +1077,9 @@ fn differing<'t, 'a, V: PartialEq>(
     let pairs = pairs.flat_map(|(i, u)| tips[i + 1..].iter().map(move |v| [u, v]));
     pairs.filter(|[u, v]| u.1 != v.1)
 }
+
+mod statements;
+use statements::{Line, Trail};
 
 #[cfg(test)]
 mod tests;
