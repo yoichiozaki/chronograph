@@ -657,6 +657,7 @@ class WithoutRdflib(unittest.TestCase):
 
 @unittest.skipIf(rdflib is None, "rdflib is not installed")
 class AgainstRdflib(unittest.TestCase):
+    divisible = True  # among processes: what it prepares takes no time (scripts/parallel_unittest.py)
     normalize: bool
     log_level: int
 

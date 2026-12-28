@@ -579,6 +579,7 @@ def resource_closed(r: ontology.Reasoner) -> bool:
 
 @unittest.skipIf(owlrl is None, "owlrl is not installed")
 class AgainstOwlrl(unittest.TestCase):
+    divisible = True  # among processes: what it prepares takes no time (scripts/parallel_unittest.py)
     normalize: bool
     log_level: int
 

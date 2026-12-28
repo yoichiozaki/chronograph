@@ -10,12 +10,12 @@ from __future__ import annotations
 import sys
 import sysconfig
 import threading
-import time
 import unittest
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 
 import chronograph as cg
+from _interpreter import others_run_during
 
 FREE_THREADED = bool(sysconfig.get_config_var("Py_GIL_DISABLED"))
 
@@ -32,36 +32,6 @@ def grid(n: int) -> cg.Snapshot:
                 edges.append((f"{r:03}-{c:03}", f"{r + 1:03}-{c:03}", (r + c * 3) % 4 + 1))
     g.add_edges(edges)
     return g.commit("grid")
-
-
-def others_run_during(op: Callable[[], object], within: float = 5.0) -> bool:
-    """Whether another Python thread runs while ``op`` runs in this one. Timeslicing is suppressed
-    meanwhile (the switch interval outlasts the attempts), so on a GIL build the other thread only
-    runs if ``op`` releases the interpreter. ``op`` repeats for up to ``within`` seconds: waking the
-    other thread can take longer than one call on a busy machine."""
-    ready, go, ran = threading.Event(), threading.Event(), threading.Event()
-
-    def other() -> None:
-        ready.set()
-        go.wait()
-        ran.set()
-
-    thread = threading.Thread(target=other)
-    thread.start()
-    ready.wait()
-    interval = sys.getswitchinterval()
-    sys.setswitchinterval(30)
-    try:
-        go.set()
-        deadline = time.monotonic() + within
-        op()
-        while not ran.is_set() and time.monotonic() < deadline:
-            op()
-        seen = ran.is_set()
-    finally:
-        sys.setswitchinterval(interval)
-        thread.join()
-    return seen
 
 
 class Threads(unittest.TestCase):

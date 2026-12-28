@@ -55,7 +55,8 @@ uv venv build/devvenv && uv pip install --python build/devvenv -r requirements-t
 build/devvenv/bin/python scripts/dev_python.py -m unittest discover -s tests/python -t tests/python -p test_rdf.py
 ```
 
-All tests in several processes, with the output of unittest (`-p test_rdf.py` for one file):
+All tests in four processes, which can take six gigabytes, with the output of unittest (`-j` for another number, `-p
+test_rdf.py` for one file):
 
 ```bash
 build/devvenv/bin/python scripts/dev_python.py scripts/parallel_unittest.py -s tests/python

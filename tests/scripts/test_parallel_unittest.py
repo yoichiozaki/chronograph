@@ -192,16 +192,18 @@ class Plans(unittest.TestCase):
             body = {f"test_{n}": lambda self: None for n in range(tests)}
             return type(name, (unittest.TestCase,), {**body, **more, "__module__": __name__, "__qualname__": name})
 
-        prepared = case("Prepared", 2, setUpClass=classmethod(lambda cls: None))
-        classes = (case("Small", 2), prepared, case("Large", 4))
+        prepares = classmethod(lambda cls: None)
+        prepared = case("Prepared", 2, setUpClass=prepares)
+        quick = case("Quick", 2, setUpClass=prepares, divisible=True)
+        classes = (case("Small", 2), quick, prepared, case("Large", 4))
         return parallel_unittest.Plan(
-            cls(f"test_{n}") for cls in classes for n in range(len(vars(cls))) if hasattr(cls, f"test_{n}")
+            cls(f"test_{n}") for cls in classes for n in range(4) if hasattr(cls, f"test_{n}")
         )
 
     def test_a_process_stays_with_its_class_and_then_helps_with_the_largest(self) -> None:
         plan, seen = self.plan(), []
         groups: dict[str, list[list[str]] | None] = {"a": None, "b": None}
-        for process in "abababababa":
+        for process in "abababababab":
             left = plan.next(groups[process])
             if left is not None:
                 names, groups[process] = left
@@ -210,11 +212,13 @@ class Plans(unittest.TestCase):
             seen,
             [
                 ("a", ["Prepared.test_0", "Prepared.test_1"]),  # not divided, and first
-                ("b", ["Large.test_0"]),
-                ("a", ["Small.test_0"]),
-                ("b", ["Large.test_1"]),
-                ("a", ["Small.test_1"]),
-                ("b", ["Large.test_2"]),
+                ("b", ["Quick.test_0"]),
+                ("a", ["Large.test_0"]),
+                ("b", ["Quick.test_1"]),
+                ("a", ["Large.test_1"]),
+                ("b", ["Small.test_0"]),
+                ("a", ["Large.test_2"]),
+                ("b", ["Small.test_1"]),
                 ("a", ["Large.test_3"]),
             ],
         )

@@ -30,6 +30,7 @@ from typing import Any
 from unittest import mock
 
 import chronograph as cg
+from _interpreter import others_run_during
 from chronograph import __main__ as command_line
 from chronograph import rdf, sparql
 
@@ -1966,32 +1967,7 @@ class Failures(RepoTest):
         self.assertNotIn(42, repo)
         if not getattr(sys, "_is_gil_enabled", lambda: True)():
             self.skipTest("no GIL to release")
-        # With a long switch interval, a thread waiting for the GIL runs only when the checking
-        # thread releases it, which the file-system lookup inside `in` does.
-        progress = [0]
-        stop = threading.Event()
-
-        def count() -> None:
-            while not stop.is_set():
-                progress[0] += 1
-                time.sleep(0)
-
-        interval = sys.getswitchinterval()
-        sys.setswitchinterval(10.0)
-        counter = threading.Thread(target=count)
-        counter.start()
-        try:
-            time.sleep(0.05)
-            before = progress[0]
-            for _ in range(2000):
-                for commit_id in ids:
-                    _ = commit_id in repo
-            during = progress[0] - before
-        finally:
-            stop.set()
-            sys.setswitchinterval(interval)
-            counter.join()
-        self.assertGreater(during, 0)
+        self.assertTrue(others_run_during(lambda: ids[0] in repo))
 
     def test_paths_locks_and_timeouts(self) -> None:
         with self.assertRaises(cg.RepositoryError) as caught:

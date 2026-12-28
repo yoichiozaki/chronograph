@@ -5,8 +5,9 @@
 It finds the same tests as `python -m unittest discover -v -s tests/python -t tests/python`, gives them the same names
 and prints the same lines and the same summary. A process gets one test after the other, and those of a class go to the
 same process as long as there is other work for the rest. A class with `setUpClass`, or a module with `setUpModule`, is
-not divided. If a process breaks down, the test that it ran is an error, and another process goes on. A process that
-does not come to its end after its last test is an error, too.
+not divided, unless the class has `divisible = True`, which says that to prepare it again for each test takes no time.
+If a process breaks down, the test that it ran is an error, and another process goes on. A process that does not come to
+its end after its last test is an error, too.
 
 Everything a test prints comes after its line, not between those of the others. While nothing comes to an end for a
 minute, it says what runs.
@@ -116,11 +117,14 @@ def flat(suite: Iterable[Any]) -> Iterator[unittest.TestCase]:
 
 
 def divisible(case: type[unittest.TestCase]) -> bool:
-    """Whether the tests of a class can run in different processes without doing its preparations again."""
+    """Whether the tests of a class can run in different processes: they need no preparations, or quick ones."""
     module = sys.modules[case.__module__]
-    return not any(hasattr(module, name) for name in ("setUpModule", "tearDownModule")) and all(
-        getattr(case, name).__func__ is getattr(unittest.TestCase, name).__func__
-        for name in ("setUpClass", "tearDownClass")
+    return not any(hasattr(module, name) for name in ("setUpModule", "tearDownModule")) and (
+        getattr(case, "divisible", False)
+        or all(
+            getattr(case, name).__func__ is getattr(unittest.TestCase, name).__func__
+            for name in ("setUpClass", "tearDownClass")
+        )
     )
 
 
@@ -131,10 +135,16 @@ class Plan:
         classes: dict[type[unittest.TestCase], list[str]] = {}
         for test in tests:
             classes.setdefault(type(test), []).append(test.id())
-        whole = [[names] for case, names in classes.items() if not divisible(case)]
-        single = [[[name] for name in names] for case, names in classes.items() if divisible(case)]
-        # What cannot be divided comes first, and the largest first of all: the others can fill the gaps at the end.
-        self.groups = sorted(whole, key=lambda units: -len(units[0])) + sorted(single, key=len, reverse=True)
+
+        def size(case: type[unittest.TestCase]) -> tuple[bool, bool, int]:
+            return divisible(case), not hasattr(case, "divisible"), -len(classes[case])
+
+        # What cannot be divided comes first, then what somebody has made divisible because it is slow, and the largest
+        # first of each: the others can fill the gaps at the end.
+        self.groups = [
+            [[name] for name in classes[case]] if divisible(case) else [classes[case]]
+            for case in sorted(classes, key=size)
+        ]
         self.begun: list[list[list[str]]] = []
 
     def next(self, group: list[list[str]] | None) -> tuple[list[str], list[list[str]]] | None:
@@ -242,7 +252,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Runs the unit tests of a directory in several processes.")
     parser.add_argument("-s", "--start-directory", type=Path, required=True)
     parser.add_argument("-p", "--pattern", default="test*.py", help="the files (default: %(default)s)")
-    parser.add_argument("-j", "--jobs", type=int, default=os.cpu_count() or 1, help="processes (default: %(default)s)")
+    # Four processes with the tests of the package can take six gigabytes.
+    jobs = min(4, os.cpu_count() or 1)
+    parser.add_argument("-j", "--jobs", type=int, default=jobs, help="processes (default: %(default)s)")
     parser.add_argument(
         "--slowest", type=int, default=10, metavar="N", help="list the N slowest (default: %(default)s)"
     )

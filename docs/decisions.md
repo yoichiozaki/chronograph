@@ -3473,7 +3473,7 @@ order.
        benchmarks take 1.1% longer (geometric mean of 22 cases of the library; 1.7% for 14 others), maximum flows 2 to
        7%. In sixteen parts it would be 1.3%, without link-time optimization 9.6%; two parts were slower than four, and
        hints to inline small functions gave nothing back. The WebAssembly module stays one part, because its size counts.
-     - **Tests run side by side.** `scripts/parallel_unittest.py` runs a Python suite in one process per processor (85
+     - **Tests run side by side.** `scripts/parallel_unittest.py` runs a Python suite in four processes (85
        seconds instead of 250 on Linux), with the output of unittest. `scripts/parallel_cargo_test.py` runs four test programs of
        `cargo test` at a time (148 seconds instead of 208 on Linux, 330 instead of 465 on Windows), because cargo waits
        for the last test of each before it starts the next one. Rejected: nextest (as fast on Linux, slower on

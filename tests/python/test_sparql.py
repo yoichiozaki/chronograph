@@ -1325,6 +1325,7 @@ DELETE_WHERE = re.compile(r"DELETE WHERE \{([^{}]*)\}")
 class AgainstRdflib(unittest.TestCase):
     """Generated datasets, queries and updates compared with rdflib (see the module docstring)."""
 
+    divisible = True  # among processes: what it prepares takes no time (scripts/parallel_unittest.py)
     QUERIES = some(700)
     TRIPLE_TERMS = some(250)
     UPDATES = some(250)
