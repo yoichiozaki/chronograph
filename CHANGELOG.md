@@ -384,6 +384,10 @@ Versioned knowledge graphs, live queries and exact optimization
 
 ### Changed
 
+- **Building from source takes less than half the time** ([decision 113](docs/decisions.md)): the extension module is
+  compiled in four parts, in 148 seconds instead of 320 on a Linux runner of GitHub and in 181 instead of 408 on
+  Windows. The benchmarks of the library take 1.1% longer (geometric mean of 22 cases), maximum flows 2 to 7%. Rust
+  programs that use the crate have a profile of their own, so nothing changes for them.
 - Imports with attributes are faster: `set_node_attributes` and `set_edge_attributes` (Rust
   `set_node_attrs`, `set_edge_attrs`) look up an edge once for all its attributes in a batch
   ([measurements](docs/performance.md#tables-and-rdflib-graphs-05)).

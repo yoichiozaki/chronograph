@@ -103,6 +103,8 @@ PY_LINT_PATHS = ["python", "examples", "tests/python", "tests/scripts", "tests/s
 SCRIPT_TESTS = ROOT / "tests" / "scripts"
 # Runs the tests of a directory in several processes, with the output of unittest.
 PARALLEL_UNITTEST = ROOT / "scripts" / "parallel_unittest.py"
+# `cargo test`, but several programs at a time.
+CARGO_TEST = [sys.executable, "-I", ROOT / "scripts" / "parallel_cargo_test.py"]
 # Tests of the documentation site generator (scripts/build_site.py); they need `markdown`, which
 # the pinned tool environment provides.
 SITE_TESTS = ROOT / "tests" / "site" / "test_build_site.py"
@@ -1094,7 +1096,7 @@ def lint(r: Runner) -> None:
 
 def native_tests(r: Runner) -> None:
     """The Rust tests of the library, its extension example and the protocol of the WebAssembly module."""
-    r.run("cargo test (native crates)", ["cargo", "test", "--locked"], parse=cargo_test_counts)
+    r.run("cargo test (native crates)", [*CARGO_TEST, "--locked"], parse=cargo_test_counts)
 
 
 def other_workspaces(r: Runner) -> None:
@@ -1887,7 +1889,7 @@ def test_crate(r: Runner, package: Path) -> None:
     which is the same on every system: the archive holds the files of the repository, or check_crate() fails."""
     r.run(
         "tests of the unpacked crate (all of them, outside the checkout)",
-        ["cargo", "test", "--locked"],
+        [*CARGO_TEST, "--locked"],
         cwd=package.parent,
         parse=cargo_test_counts,
         evidence=PackageTests(),
@@ -2022,7 +2024,7 @@ def coverage_pass(r: Runner, cov_json: Path) -> bool:
         return False
     rust = r.run(
         "coverage: instrumented Rust tests (chronograph-core, external consumer)",
-        ["cargo", "test", "--locked", "-p", "chronograph-core", "-p", "chronograph-ext-example"],
+        [*CARGO_TEST, "--locked", "-p", "chronograph-core", "-p", "chronograph-ext-example"],
         env=env,
         parse=cargo_test_counts,
     )
@@ -2267,7 +2269,7 @@ AS_RELEASED = ["--profile", "release-tests"]
 def release_tests(r: Runner) -> None:
     r.run(
         "release-mode test suite (incl. full-size stress subprocesses)",
-        ["cargo", "test", *AS_RELEASED, "--locked"],
+        [*CARGO_TEST, *AS_RELEASED, "--locked"],
         parse=cargo_test_counts,
         timeout=LONG_STEP_LIMIT,
     )

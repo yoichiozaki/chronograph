@@ -37,6 +37,7 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import parallel_cargo_test
 import verify
 from rust_bodies import Body, function_bodies
 
@@ -2610,14 +2611,11 @@ class Build:
 
 def read_build(output: str) -> Build:
     """Reads the messages of `cargo test --no-run --message-format=json`."""
-    build = Build({}, [])
+    tests = parallel_cargo_test.programs(output)
+    build = Build({(test.package, test.target): test.command[0] for test in tests}, [])
     for line in output.splitlines():
         message = json.loads(line) if line.startswith("{") else {}
-        if message.get("reason") == "compiler-artifact" and message["executable"] and message["profile"]["test"]:
-            target = message["target"]
-            name = target["name"] if target["kind"] == ["test"] else "lib"
-            build.binaries[Path(message["manifest_path"]).parent.name, name] = message["executable"]
-        elif message.get("reason") == "compiler-message" and message["message"]["level"] == "error":
+        if message.get("reason") == "compiler-message" and message["message"]["level"] == "error":
             spans = message["message"]["spans"]
             build.errors.extend((span["file_name"].replace("\\", "/"), span["line_start"]) for span in spans)
     return build

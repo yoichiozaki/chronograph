@@ -30,7 +30,9 @@ that script after changing `Cargo.lock`.
    `docs/semantics.md` (and the [Python guide](docs/python-api.md) for API changes).
 3. Run the tests of what you have changed, one file at a time, for example
    `cargo test -p chronograph-core --test merge` (with `CARGO_BUILD_JOBS=2` if the machine has other
-   things to do), and for Python `python scripts/dev_python.py -m unittest ...` as below.
+   things to do), and for Python `python scripts/dev_python.py -m unittest ...` as below. For all tests of a
+   crate, `python scripts/parallel_cargo_test.py -p chronograph-core` takes the arguments of `cargo test` and runs
+   four of its test programs at a time.
 4. Open a draft pull request. CI runs the rest in about a quarter of an hour: `python scripts/verify.py --profile quick`
    (fmt, clippy `-D warnings`, tests, Python lint), `--profile full`, and `--profile dist` for every interpreter. Run
    these at home only if the machine has nothing else to do: they keep all processors and many gigabytes
