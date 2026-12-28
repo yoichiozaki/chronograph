@@ -1949,7 +1949,7 @@ fn a_search_for_what_was_said_that_takes_too_long_is_an_error() {
         let (mut main, mut dev) = (root.clone(), root);
         for round in 1.. {
             let [there, back] = toggle(&annotations(&main));
-            let ours = annotate(&main, &[there.clone()]);
+            let ours = annotate(&main, std::slice::from_ref(&there));
             let theirs = annotate(&dev, &[there, back]);
             let [later, last] = [&ours, &theirs].map(|v| v.branch().commit("something else"));
             let merged = [merge(&later, &theirs), merge(&last, &ours)];
