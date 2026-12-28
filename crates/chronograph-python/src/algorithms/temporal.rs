@@ -7,13 +7,13 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyFloat};
 
 use super::{Out, ToPy, snapshot_result};
-use crate::cancel::Compute;
+use crate::cancel::{Compute, Objects};
 use crate::{IntoPyResult, PySnapshot, arg, check_id, type_name};
 
 /// A time bound: what Python takes for an int (of 64 bits), or a float.
 fn instant(obj: &Bound<'_, PyAny>, what: &str) -> PyResult<core::Value> {
     if obj.is_instance_of::<PyFloat>() {
-        return crate::attrs::to_value(obj, 0);
+        return crate::attrs::to_value(obj, 0, &Objects::default());
     }
     if !obj.is_instance_of::<PyBool>() && arg::is_index(obj)? {
         return arg::read(obj, &what).map(core::Value::Int);

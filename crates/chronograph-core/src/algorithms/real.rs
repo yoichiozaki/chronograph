@@ -27,6 +27,7 @@
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
+use super::components::check_pairs;
 use super::fixed::{Exact, Scale, with_exact};
 use super::frozen::{Frozen, NONE};
 use super::{
@@ -720,6 +721,9 @@ pub fn all_pairs_dijkstra_path_length(
     let g = snapshot.frozen();
     let costs = Costs::of(snapshot, &g, weight)?;
     require_nonnegative(&g, &costs, weight)?;
+    if cutoff.is_none() {
+        check_pairs::<f64>(&g)?;
+    }
     let mut out = Large::new(NodeMap::new());
     for s in 0..g.n() {
         let tree = dijkstra(&g, &costs, &[s], cutoff, None);
@@ -789,6 +793,7 @@ pub fn all_pairs_bellman_ford_path_length(
 ) -> Result<NodeMap<NodeMap<f64>>> {
     let g = snapshot.frozen();
     let costs = Costs::of(snapshot, &g, weight)?;
+    check_pairs::<f64>(&g)?;
     let mut out = Large::new(NodeMap::new());
     for s in 0..g.n() {
         let tree = bellman_ford(&g, &costs, &[s]).map_err(|cycle| negative_cycle(&g, cycle))?;
@@ -829,6 +834,7 @@ pub fn find_negative_cycle(
 pub fn johnson(snapshot: &Snapshot, weight: &str) -> Result<NodeMap<NodeMap<Path>>> {
     let g = snapshot.frozen();
     let costs = Costs::of(snapshot, &g, weight)?;
+    check_pairs::<Path>(&g)?;
     let scale = costs.scale(&g);
     with_exact!(scale.bits, exact_johnson(&g, &costs, &scale))
 }

@@ -12,18 +12,19 @@
 //! that has been left stays in such a context, but it does not count any more.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use chronograph_core as core;
 use core::cancel::{self, CancelToken};
-use pyo3::exceptions::PyRuntimeError;
+use pyo3::exceptions::{PyAttributeError, PyRuntimeError};
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyDict, PyList};
+use pyo3::types::{PyDict, PyIterator, PyList, PyTuple, PyType};
 
 use crate::repo::seconds;
-use crate::{arg, cannot_pickle, to_py_err};
+use crate::{arg, cannot_pickle, check_arity, to_py_err};
 
 /// How long a computation in the main thread goes on before it looks for signals (again).
 pub(crate) const PAUSE: Duration = Duration::from_millis(50);
@@ -59,8 +60,8 @@ fn handles_signals(py: Python<'_>) -> PyResult<bool> {
 /// What a token stands for, and with it a block.
 struct Link {
     own: CancelToken,
-    /// Those of the token that the block was given.
-    given: Vec<CancelToken>,
+    /// What the token stands for that the block was given.
+    given: Option<Given>,
     /// The block around it.
     outer: Option<Arc<Link>>,
     /// Once the block has been left, what the token stands for: what had stopped the block, or else
@@ -68,8 +69,24 @@ struct Link {
     left: OnceLock<CancelToken>,
 }
 
+enum Given {
+    /// A block, or a token of its own.
+    Link(Arc<Link>),
+    /// A block that had been left by then: nothing around it counts any more, and it is not kept.
+    Token(CancelToken),
+}
+
+impl Given {
+    fn new(link: &Arc<Link>) -> Given {
+        match link.left.get() {
+            Some(token) => Given::Token(token.clone()),
+            None => Given::Link(link.clone()),
+        }
+    }
+}
+
 impl Link {
-    fn new(own: CancelToken, given: Vec<CancelToken>, outer: Option<Arc<Link>>) -> Arc<Link> {
+    fn new(own: CancelToken, given: Option<Given>, outer: Option<Arc<Link>>) -> Arc<Link> {
         Arc::new(Link {
             own,
             given,
@@ -78,21 +95,44 @@ impl Link {
         })
     }
 
-    /// The tokens that stop a call under this one, the outermost first.
+    /// The tokens that stop a call under this one, the outermost first. Every block counts once: the
+    /// one that a block was given a token of can be around it, too, and so on.
     fn tokens(&self) -> Vec<CancelToken> {
-        if let Some(token) = self.left.get() {
-            return vec![token.clone()];
+        enum Next<'a> {
+            /// What this stands for, as the token of a block.
+            Given(&'a Link),
+            /// A block around another one, which does not count once it has been left.
+            Around(&'a Link),
+            Token(&'a CancelToken),
         }
-        let mut tokens = Vec::new();
-        let mut next = Some(self);
-        while let Some(link) = next {
-            if link.left.get().is_none() {
-                tokens.push(link.own.clone());
-                tokens.extend(link.given.iter().rev().cloned());
+        let (mut tokens, mut seen) = (Vec::new(), HashSet::new());
+        let mut next = vec![Next::Given(self)];
+        while let Some(link) = next.pop() {
+            let (link, left) = match link {
+                Next::Token(token) => {
+                    tokens.push(token.clone());
+                    continue;
+                }
+                Next::Given(link) => (link, link.left.get()),
+                Next::Around(link) => (link, None),
+            };
+            if let Some(token) = left {
+                tokens.push(token.clone());
+                continue;
             }
-            next = link.outer.as_deref();
+            if !seen.insert(std::ptr::from_ref(link)) {
+                continue;
+            }
+            // (What comes first is pushed last.)
+            if link.left.get().is_none() {
+                next.push(Next::Token(&link.own));
+                next.extend(link.given.as_ref().map(|given| match given {
+                    Given::Link(link) => Next::Given(link),
+                    Given::Token(token) => Next::Token(token),
+                }));
+            }
+            next.extend(link.outer.as_deref().map(Next::Around));
         }
-        tokens.reverse();
         tokens
     }
 
@@ -111,12 +151,25 @@ impl Link {
     }
 }
 
+impl Link {
+    /// Takes away what keeps other blocks.
+    fn others(&mut self) -> impl Iterator<Item = Arc<Link>> + use<> {
+        let given = self.given.take().and_then(|given| match given {
+            Given::Link(link) => Some(link),
+            Given::Token(_) => None,
+        });
+        self.outer.take().into_iter().chain(given)
+    }
+}
+
 impl Drop for Link {
-    /// Lets go of the blocks around it one at a time, however many there are.
+    /// Lets go of the blocks behind it one at a time, however many there are.
     fn drop(&mut self) {
-        let mut next = self.outer.take();
-        while let Some(mut link) = next.and_then(Arc::into_inner) {
-            next = link.outer.take();
+        let mut next: Vec<_> = self.others().collect();
+        while let Some(link) = next.pop() {
+            if let Some(mut link) = Arc::into_inner(link) {
+                next.extend(link.others());
+            }
         }
     }
 }
@@ -173,14 +226,46 @@ fn reason(e: core::Error) -> PyErr {
     RAISED.take().unwrap_or_else(|| to_py_err(e))
 }
 
+/// Why a computation that calls code of the program failed.
+pub(crate) enum Failure {
+    Core(core::Error),
+    /// The exception of that code.
+    Python(PyErr),
+}
+
+impl From<core::Error> for Failure {
+    fn from(e: core::Error) -> Self {
+        Failure::Core(e)
+    }
+}
+
+impl From<Failure> for PyErr {
+    fn from(failure: Failure) -> PyErr {
+        match failure {
+            Failure::Core(e) => to_py_err(e),
+            Failure::Python(e) => e,
+        }
+    }
+}
+
+/// Runs code of the program in the middle of a computation. That code must not be unwound, and
+/// neither must the conversion or the release of what it returns, which can run more of it: a call
+/// into the library there ends with an exception.
+pub(crate) fn program<T>(f: impl FnOnce(Python<'_>) -> PyResult<T>) -> Result<T, Failure> {
+    cancel::shield(|| Python::attach(f)).map_err(Failure::Python)
+}
+
 pub(crate) trait Compute {
     /// Runs the computation `f` with the interpreter detached, until it is done or has to stop: then
     /// the exception says why.
     fn compute<T: Send>(self, f: impl FnOnce() -> T + Send) -> PyResult<T>;
 
-    /// [`Compute::compute`] for a computation that needs the interpreter because it calls Python
-    /// code. Such calls belong into [`cancel::shield`]: the library looks at the tokens itself when
-    /// Python code calls it, and what stops it there is an exception.
+    /// [`Compute::compute`] for a lookup that finds `count` items. Few of them are read in less time than
+    /// it takes to ask whether to stop, so they are just read.
+    fn look_up<T: Send>(self, count: usize, f: impl FnOnce() -> T + Send) -> PyResult<T>;
+
+    /// [`Compute::compute`] for a computation that needs the interpreter because it often calls Python
+    /// code (see [`program`]).
     fn compute_attached<T>(self, f: impl FnOnce() -> T) -> PyResult<T>;
 }
 
@@ -193,6 +278,14 @@ impl Compute for Python<'_> {
         }
         self.detach(|| cancel::run_while(&tokens, PAUSE, move || !main || ask(), f))
             .map_err(reason)
+    }
+
+    fn look_up<T: Send>(self, count: usize, f: impl FnOnce() -> T + Send) -> PyResult<T> {
+        if count > 10_000 {
+            self.compute(f)
+        } else {
+            Ok(f())
+        }
     }
 
     fn compute_attached<T>(self, f: impl FnOnce() -> T) -> PyResult<T> {
@@ -238,6 +331,37 @@ impl<'py, T: IntoPyObject<'py>> IntoPyObject<'py> for Checked<'_, T> {
     }
 }
 
+/// The items of an iterable that an importer written in Python reads, as long as nothing stops it.
+#[pyfunction]
+pub(crate) fn _watched(py: Python<'_>, items: &Bound<'_, PyAny>) -> PyResult<Watched> {
+    check(py)?;
+    Ok(Watched {
+        items: items.try_iter()?.unbind(),
+        objects: Mutex::default(),
+    })
+}
+
+/// See [`_watched`].
+#[pyclass(module = "chronograph._native", frozen)]
+pub(crate) struct Watched {
+    items: Py<PyIterator>,
+    objects: Mutex<Objects>,
+}
+
+#[pymethods]
+impl Watched {
+    fn __iter__(slf: Py<Self>) -> Py<Self> {
+        slf
+    }
+
+    fn __next__<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyAny>>> {
+        let objects = self.objects.lock().unwrap_or_else(|e| e.into_inner());
+        objects.next(py)?;
+        drop(objects);
+        self.items.bind(py).clone().next().transpose()
+    }
+}
+
 /// The items of an iterable, with a [`check`] now and then.
 pub(crate) fn items<'py>(
     obj: &Bound<'py, PyAny>,
@@ -249,6 +373,62 @@ pub(crate) fn items<'py>(
     }))
 }
 
+/// The entries of a mapping as `(key, value)`, one at a time. Convert each before asking for the next
+/// one: a mapping can make its values when they are asked for, all of them in one object. They are what
+/// its method ``items`` gives, whose exceptions come through. Only a `dict` counts as it is stored now,
+/// whatever the conversions change, unless its class overrides the method. None for an object without it.
+pub(crate) fn entries<'py>(obj: &Bound<'py, PyAny>) -> PyResult<Option<Entries<'py>>> {
+    let items = match obj.cast::<PyDict>() {
+        Ok(dict) if !overrides_items(dict)? => dict.items().into_any(),
+        _ => match obj.getattr("items") {
+            Ok(items) => items.call0()?,
+            // Its class can also have a property of this name, which fails.
+            Err(e)
+                if e.is_instance_of::<PyAttributeError>(obj.py())
+                    && !obj.get_type().hasattr("items")? =>
+            {
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
+        },
+    };
+    Ok(Some(Entries(items.try_iter()?)))
+}
+
+/// Whether the class of a `dict` has a method ``items`` of its own. An attribute of the object with this name,
+/// which can be one of its keys, is none.
+fn overrides_items(dict: &Bound<'_, PyDict>) -> PyResult<bool> {
+    if dict.is_exact_instance_of::<PyDict>() {
+        return Ok(false);
+    }
+    let method = |class: Bound<'_, PyType>| Ok::<_, PyErr>(class.getattr("items")?.unbind());
+    Ok(!method(dict.get_type())?.is(&method(dict.py().get_type::<PyDict>())?))
+}
+
+/// See [`entries`].
+pub(crate) struct Entries<'py>(Bound<'py, PyIterator>);
+
+impl<'py> Iterator for Entries<'py> {
+    type Item = PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let item = self.0.next()?;
+        Some(item.and_then(|item| {
+            if let Ok(pair) = item.cast::<PyTuple>()
+                && pair.len() == 2
+            {
+                return Ok((pair.get_item(0)?, pair.get_item(1)?));
+            }
+            check_arity(
+                &item,
+                2,
+                "the items of a mapping must be (key, value) pairs",
+            )?;
+            Ok((item.get_item(0)?, item.get_item(1)?))
+        }))
+    }
+}
+
 /// Counts the objects of a loop that converts them, for a [`check`] now and then. The program can
 /// make them one by one, which takes any time, so the number between two checks follows from that.
 pub(crate) struct Objects {
@@ -257,6 +437,8 @@ pub(crate) struct Objects {
     /// Between two checks.
     stride: Cell<u32>,
     checked: Cell<Option<Instant>>,
+    /// Whether the tokens count, or signals alone.
+    tokens: bool,
 }
 
 impl Default for Objects {
@@ -266,11 +448,21 @@ impl Default for Objects {
             left: Cell::new(16),
             stride: Cell::new(16),
             checked: Cell::new(None),
+            tokens: true,
         }
     }
 }
 
 impl Objects {
+    /// For the arguments of an edit. A block whose time is up does not refuse edits, but Ctrl+C ends
+    /// an iterator that has no end.
+    pub(crate) fn of_edit() -> Objects {
+        Objects {
+            tokens: false,
+            ..Objects::default()
+        }
+    }
+
     #[inline]
     pub(crate) fn next(&self, py: Python<'_>) -> PyResult<()> {
         match self.left.get() {
@@ -293,7 +485,11 @@ impl Objects {
         };
         self.stride.set(stride);
         self.left.set(stride);
-        check(py)
+        if self.tokens {
+            check(py)
+        } else {
+            py.check_signals()
+        }
     }
 }
 
@@ -317,7 +513,7 @@ impl PyCancellationToken {
     #[new]
     #[pyo3(signature = (timeout = None))]
     fn new(#[pyo3(from_py_with = arg::timeout)] timeout: Option<f64>) -> PyResult<Self> {
-        let link = Link::new(token(timeout)?, Vec::new(), None);
+        let link = Link::new(token(timeout)?, None, None);
         Ok(PyCancellationToken { link })
     }
 
@@ -365,8 +561,8 @@ impl PyCancellationToken {
 ///
 /// The call that is stopped raises ComputationTimeoutError (also a TimeoutError) or
 /// ComputationCancelledError. It gives no partial result, and all graphs, snapshots and indexes are
-/// as before it. Later calls in the block fail at once. Edits and commits are not stopped, and
-/// neither is Python code.
+/// as before it. Later calls in the block fail at once, unless they take no time anyway. Edits and
+/// commits are not stopped, and neither is Python code.
 ///
 /// The block holds for the code that runs in it: for the functions it calls, in the asyncio task it
 /// is in (and tasks started there, until the block has been left), and with
@@ -413,9 +609,9 @@ impl PyCancellation {
             let variable = class.call(("chronograph.cancellation",), Some(&default))?;
             Ok::<_, PyErr>(variable.unbind())
         })?;
-        let given = self.token.as_ref().map(|token| token.get().link.tokens());
-        let own = token(self.timeout)?;
-        let link = Link::new(own, given.unwrap_or_default(), block(py)?);
+        let given = self.token.as_ref();
+        let given = given.map(|token| Given::new(&token.get().link));
+        let link = Link::new(token(self.timeout)?, given, block(py)?);
         {
             let mut entered = self.link();
             if entered.is_some() {

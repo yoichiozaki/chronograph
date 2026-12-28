@@ -4,9 +4,10 @@ use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use super::super::lists::probes::{WALK, WALKED};
 use super::super::matcher::probes::TRIED;
 use super::super::{StandingQuery, execute, query};
-use super::probes::{DENSE, FOUND, LIMIT, SCAN};
+use super::probes::{DENSE, EAGER, FOUND, LIMIT, SCAN};
 use crate::attrs::Value;
 use crate::graph::{Graph, Snapshot};
 
@@ -34,35 +35,49 @@ struct Way {
     dense: bool,
     /// The number of adjacency lists that it may read by handles.
     limit: u64,
+    /// Whether `IN` goes through every list.
+    walk: bool,
+    /// Whether it looks up the items of a list however many nodes there are.
+    eager: bool,
 }
 
-/// The first is the oracle: it tries every node, and reads the dense adjacency. The last one
-/// starts over on that in the middle of most statements.
+/// The first is the oracle: it tries every node, goes through every list, and reads the dense
+/// adjacency. The last one starts over on that in the middle of most statements.
 const WAYS: [Way; 5] = [
     Way {
         scan: true,
         dense: true,
         limit: 0,
+        walk: true,
+        eager: false,
     },
     Way {
         scan: true,
         dense: false,
         limit: u64::MAX,
+        walk: false,
+        eager: false,
     },
     Way {
         scan: false,
         dense: true,
         limit: 0,
+        walk: false,
+        eager: true,
     },
     Way {
         scan: false,
         dense: false,
         limit: u64::MAX,
+        walk: true,
+        eager: true,
     },
     Way {
         scan: false,
         dense: false,
         limit: 3,
+        walk: false,
+        eager: false,
     },
 ];
 
@@ -71,10 +86,14 @@ impl Way {
         SCAN.set(self.scan);
         DENSE.set(Some(self.dense));
         LIMIT.set(Some(self.limit));
+        WALK.set(self.walk);
+        EAGER.set(self.eager);
         let out = f();
         SCAN.set(false);
         DENSE.set(None);
         LIMIT.set(None);
+        WALK.set(false);
+        EAGER.set(false);
         out
     }
 }
@@ -92,7 +111,7 @@ struct Writer {
 
 const KEYS: [&str; 3] = ["x", "x", "y"];
 const LABELS: [&str; 6] = ["L", "L", "L", "M", "M", "Rare"];
-const OPERANDS: [&str; 34] = [
+const OPERANDS: [&str; 36] = [
     "0",
     "1",
     "1",
@@ -123,6 +142,8 @@ const OPERANDS: [&str; 34] = [
     "$nan",
     "$big",
     "$list",
+    "$many",
+    "$many",
     "$text",
     "$null",
     "1 / 0",
@@ -135,6 +156,11 @@ fn params() -> Params {
         ("nan", Value::Float(f64::NAN)),
         ("big", Value::Float(9_007_199_254_740_992.0)),
         ("list", Value::from(list)),
+        ("many", Value::from([stored(), stored()].concat())),
+        (
+            "ids",
+            Value::from(vec!["n3".into(), "n8".into(), "zz".into(), 1.into()]),
+        ),
         ("text", "a".into()),
         ("null", Value::Null),
     ];
@@ -297,7 +323,13 @@ impl Writer {
         let key = self.rng.pick(&KEYS);
         let (x, y) = (self.operand(), self.operand());
         let label = self.rng.pick(&LABELS);
-        match self.rng.below(24) {
+        match self.rng.below(30) {
+            24 => format!("NOT {a}.{key} IN $list"),
+            25 => format!("({a}.{key} IN $many) IS NULL"),
+            26 => format!("NOT {a}.{key} IN [{y}, [1, 2], [1, null], {{k: 1}}, 'ab']"),
+            27 => format!("[{a}.{key}, {x}] IN [[1, 2], [1, null], ['ab', {y}], 3]"),
+            28 => format!("{a}.{key} IN [i IN $many WHERE NOT i IN $list] + $list"),
+            29 => format!("id({a}) IN $ids"),
             0..4 => format!("{a}.{key} = {x}"),
             4 => format!("{x} = {a}.{key}"),
             5 | 6 => format!("{a}.{key} {} {x}", self.rng.pick(&["<", "<=", ">", ">="])),
@@ -722,6 +754,23 @@ fn lookups_try_only_what_they_find() {
             (2, 2),
         ),
         ("MATCH (a) WHERE a.x IN [7, 8, 8.0, null] RETURN a", (2, 2)),
+        ("MATCH (a) WHERE a.x IN range(0, 99) RETURN a", (100, 100)),
+        ("MATCH (a)-->(b) WHERE b.x IN [7, 8] RETURN a", (2, 4)),
+        // The rarest check counts again, and a list has to pay: to look for each of its items takes
+        // longer than to ask few nodes, or all if it is long, whether they are in it.
+        (
+            "MATCH (a) WHERE a.x IN range(0, 99) AND a.x = 7 RETURN a",
+            (1, 1),
+        ),
+        ("MATCH (a:Rare) WHERE a.x IN range(0, 99) RETURN a", (1, 10)),
+        (
+            "MATCH (a) WHERE a.x IN range(990, 5000) RETURN a",
+            (10, 1000),
+        ),
+        (
+            "MATCH (a) WHERE id(a) IN [i IN range(0, 499) | 'n' + i] RETURN a",
+            (500, 1000),
+        ),
         ("MATCH (a) WHERE a.x >= 990 RETURN a", (10, 10)),
         ("MATCH (a) WHERE 990 <= a.x < 995 RETURN a", (5, 5)),
         ("MATCH (a) WHERE a.x > 'text' RETURN a", (0, 0)),
@@ -771,6 +820,199 @@ fn lookups_try_only_what_they_find() {
         ("MATCH (a) WHERE a.x >= 100 RETURN a", (900, 1000)),
     ] {
         assert_eq!(tried(&s, text), expected, "{text}");
+    }
+}
+
+/// `IN` against what defines it, a comparison with each item: as a row for each, and as a quantifier.
+#[test]
+fn a_list_finds_what_its_items_find() {
+    let values = stored();
+    let items = [stored(), vec![Value::Null]].concat();
+    let ids: Vec<Value> = (0..14).map(|i| format!("n{i}").into()).collect();
+    let mut rows = 0;
+    FOUND.set(0);
+    for seed in 1..=cases(400) {
+        let mut rng = Rng(seed.wrapping_mul(0x9FB2_1C65_1E98_DF25));
+        let mut g = graph(&mut rng);
+        let s = g.commit("graph");
+        let mut some = |from: &[Value]| {
+            let n = [0, 1, 1, 2, 5, 12][rng.below(6)];
+            Value::from(
+                (0..n)
+                    .map(|_| from[rng.below(from.len())].clone())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let params = Params::from([
+            ("l".to_owned(), some(&items)),
+            ("ids".to_owned(), some(&ids)),
+        ]);
+        // The next version, with other values.
+        for id in ["n3", "n8"] {
+            g.set_node_attr(id, "x", values[rng.below(values.len())].clone())
+                .unwrap();
+        }
+        let next = g.commit("next");
+        for (text, meaning) in [
+            (
+                "MATCH (a) WHERE a.x IN $l RETURN id(a) AS a",
+                "UNWIND $l AS i MATCH (a) WHERE a.x = i RETURN DISTINCT id(a) AS a ORDER BY a",
+            ),
+            (
+                "MATCH (a) WHERE id(a) IN $ids RETURN id(a) AS a",
+                "UNWIND $ids AS i MATCH (a) WHERE id(a) = i RETURN DISTINCT id(a) AS a ORDER BY a",
+            ),
+            (
+                "MATCH (a) RETURN a.x IN $l AS found",
+                "MATCH (a) RETURN any(i IN $l WHERE a.x = i) AS found",
+            ),
+            (
+                "WITH $l AS l MATCH (a) RETURN a.x IN l AS found",
+                "MATCH (a) RETURN any(i IN $l WHERE a.x = i) AS found",
+            ),
+            (
+                "WITH $l AS l MATCH (a) WHERE a.x IN l RETURN id(a) AS a",
+                "MATCH (a) WHERE any(i IN $l WHERE a.x = i) RETURN id(a) AS a",
+            ),
+            (
+                "MATCH (a) WHERE NOT a.x IN $l RETURN id(a) AS a",
+                "MATCH (a) WHERE none(i IN $l WHERE a.x = i) RETURN id(a) AS a",
+            ),
+            (
+                "MATCH (a)-->(b) WHERE b.x IN $l AND NOT id(a) IN $ids RETURN a, b",
+                "MATCH (a)-->(b) WHERE any(i IN $l WHERE b.x = i) \
+                 AND none(i IN $ids WHERE id(a) = i) RETURN a, b",
+            ),
+        ] {
+            let [expected, then] = [&s, &next].map(|s| query(s, meaning, &params).unwrap());
+            for eager in [false, true] {
+                EAGER.set(eager);
+                let what = format!("seed {seed}, eager {eager}, {params:?}: {text}");
+                let standing = StandingQuery::build(&s, text, &params).unwrap();
+                let found = [
+                    query(&s, text, &params).unwrap().rows,
+                    execute(&mut s.branch(), text, &params).unwrap().rows,
+                    standing.result().rows,
+                ];
+                assert!(found.iter().all(|f| *f == expected.rows), "{what}");
+                let moved = standing.at(&next).unwrap().result().rows;
+                assert_eq!(moved, then.rows, "the next version, {what}");
+                rows += expected.rows.len();
+            }
+            EAGER.set(false);
+        }
+    }
+    let found = FOUND.get();
+    assert!(rows > 9000 && found > 3000, "{rows} rows, {found} lookups");
+}
+
+/// A list that is the same for every row is gone through once, however many rows ask for it, and once
+/// for all versions of a standing query. One from an earlier clause is gone through twice.
+#[test]
+fn lists_are_gone_through_once() {
+    let mut g = Graph::directed();
+    for i in 0..400 {
+        let attrs = [("k", Value::Int(i)), ("label", "L".into())];
+        g.add_node_with_attrs(&format!("n{i:03}"), attrs).unwrap();
+    }
+    let s = g.commit("nodes");
+    g.set_node_attr("n007", "k", 8).unwrap();
+    g.set_node_attr("n008", "k", 7).unwrap();
+    let next = g.commit("next");
+    g.set_node_attr("n009", "k", 200).unwrap();
+    let last = g.commit("last");
+    let even = |f: fn(i64) -> Value| Value::from((0..400).step_by(2).map(f).collect::<Vec<_>>());
+    let params = Params::from([
+        ("ids".to_owned(), even(|i| format!("n{i:03}").into())),
+        ("ks".to_owned(), even(Value::Int)),
+        (
+            "pairs".to_owned(),
+            even(|i| Value::from(vec![Value::Int(i), "L".into()])),
+        ),
+    ]);
+    // The rows, and the items of the list.
+    let fixed = [
+        ("MATCH (a) WHERE id(a) IN $ids RETURN a", 200, 200),
+        ("MATCH (a) WHERE a.k IN $ks RETURN a", 200, 200),
+        ("MATCH (a) WHERE NOT a.k IN $ks RETURN a", 200, 200),
+        (
+            "MATCH (a) WHERE a.k IN $ks + [1, 3, null] RETURN a",
+            202,
+            203,
+        ),
+        (
+            "MATCH (a) WHERE a.k IN [i IN range(0, 399) WHERE i % 5 = 0] RETURN a",
+            80,
+            80,
+        ),
+        ("MATCH (a) WHERE [a.k, 'L'] IN $pairs RETURN a", 200, 200),
+        ("MATCH (a) RETURN a, a.k IN $ks AS even", 400, 200),
+        ("MATCH (a) RETURN a.k IN $ks AS even, count(*)", 2, 200),
+        (
+            "MATCH (a) WITH a ORDER BY a.k IN $ks, a.k LIMIT 9 RETURN a",
+            9,
+            200,
+        ),
+        (
+            "MATCH (a) WHERE EXISTS { MATCH (b) WHERE b.k = a.k AND a.k IN $ks } RETURN a",
+            200,
+            200,
+        ),
+    ];
+    // Of the rows that share a list, the first one goes through it and the second one makes the set.
+    let shared = [
+        (
+            "WITH $ks AS ks MATCH (a) WHERE a.k IN ks RETURN a",
+            200,
+            200,
+        ),
+        (
+            "MATCH (a) WITH a, $ks AS ks WHERE NOT a.k IN ks RETURN a",
+            200,
+            200,
+        ),
+        (
+            "MATCH (b) WHERE b.k % 2 = 0 WITH collect(b) AS bs MATCH (a) WHERE NOT a IN bs RETURN a",
+            200,
+            200,
+        ),
+        (
+            "UNWIND [$ks, $ks + 1] AS ks MATCH (a) WHERE a.k IN ks RETURN a",
+            401,
+            401,
+        ),
+    ];
+    let cases = fixed.map(|case| (case, 1)).into_iter();
+    for ((text, rows, items), times) in cases.chain(shared.map(|case| (case, 2))) {
+        let walked = |f: &dyn Fn() -> Vec<Vec<Value>>| {
+            WALKED.set(0);
+            let rows = f();
+            (rows, WALKED.get())
+        };
+        let ask = |s: &Snapshot| query(s, text, &params).unwrap().rows;
+        // By the letter: every node, and every item for each.
+        SCAN.set(true);
+        WALK.set(true);
+        let (expected, all) = walked(&|| ask(&s));
+        let then = ask(&last);
+        SCAN.set(false);
+        WALK.set(false);
+        assert_eq!(expected.len(), rows, "{text}");
+        assert!(all >= 400 * items, "{all}: {text}");
+        let once = (expected.clone(), times * items);
+        assert_eq!(walked(&|| ask(&s)), once, "{text}");
+        let found = walked(&|| execute(&mut s.branch(), text, &params).unwrap().rows);
+        assert_eq!(found, once, "execute: {text}");
+        WALKED.set(0);
+        let standing = StandingQuery::build(&s, text, &params).unwrap();
+        assert_eq!(standing.result().rows, expected, "standing query: {text}");
+        let moved = standing.at(&next).unwrap().at(&last).unwrap();
+        assert_eq!(moved.result().rows, then, "the last version: {text}");
+        // (With a subquery it is a new query for every version, and so are lists that come with rows.)
+        let evaluated = if text.contains("EXISTS") { 3 } else { 1 };
+        if times == 1 {
+            assert_eq!(WALKED.get(), evaluated * items, "standing query: {text}");
+        }
     }
 }
 

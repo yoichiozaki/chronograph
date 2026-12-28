@@ -720,6 +720,10 @@ assert cg.from_arrow(edges, nodes, directed=False).content_digest() == network.c
   ([the exact mapping](semantics.md#arrow-tables)). A column of another type, such as dates or
   decimals, is a `TypeError` that names it before any row is read: leave it out or cast it, for example
   with `roads.with_columns(pl.col("day").cast(pl.String))`. IDs that are numbers are cast the same way.
+- **Python objects in pandas.** A column of `dtype=object` gets its type from what is in the cells, also from
+  the scalars and arrays of NumPy, lists, tuples and dicts, whatever is in what. One without a common type,
+  such as `True` next to `0.5`, is a `TypeError` that names it
+  ([the rules](semantics.md#arrow-tables)).
 - **Errors** in a cell name the row, counted from 0, and the column: `row 17 of the edges, column
   'weight': weight must be nonnegative, got -3`. The first bad row is reported, and no snapshot is made.
   What is wrong with an argument is noticed first, when a record batch reader still has all of its rows.
@@ -1065,7 +1069,7 @@ built-in exception that matches, if there is one:
 | `ReplayConflictError` | `ValueError` | a commit that does not apply during `rebase` or `amend` (a `MergeConflictError`) | `.version_id`, `.conflicts` |
 | `NotConnectedError` | `ValueError` | an algorithm-library measure that needs a connected (strongly connected) graph | |
 | `ConvergenceError` | `RuntimeError` | an iteration of the algorithm library that misses its tolerance within `max_iter` | `.iterations` |
-| `LimitExceededError` | `OverflowError` | weight above `2**64 - 1`, attribute integer or timestamp outside 64 bits, any numeric argument outside the range of its type (a negative size, limit or `seed`, a `port` above 65,535, an `int` too large for a `float`), distance or size overflow, too many IDs, RDF canonicalization past its work limit, a transfer of more than 2²⁴ commits between repositories | |
+| `LimitExceededError` | `OverflowError` | weight above `2**64 - 1`, attribute integer or timestamp outside 64 bits, any numeric argument outside the range of its type (a negative size, limit or `seed`, a `port` above 65,535, an `int` too large for a `float`), distance or size overflow, too many IDs, RDF canonicalization past its work limit, a dense matrix that does not fit into memory, a transfer of more than 2²⁴ commits between repositories | |
 | `RepositoryError` | `OSError` | a path that is not a repository, a file-system failure, an unreachable `RemoteRepository` or a wrong token | |
 | `RepositoryLockedError` | `TimeoutError` | a ref lock held longer than `lock_timeout` (a `RepositoryError`) | |
 | `CommitNotFoundError`, `RefNotFoundError` | `KeyError` | a commit or ref the repository does not have | `.commit_id` / `.name` |
@@ -1095,7 +1099,11 @@ The stubs describe every member precisely. `chronograph.typing` has the names th
 annotations need: the literal types of arguments and results (`Policy`, `Direction`, `Mode`,
 `ColoringStrategy`, `TspMethod`, ...), a `TypedDict` for the `stats` of every index and exact solver
 (`PathsStats`, `FlowStats`, `DatalogStats`, ...), the steps of an explanation (`DatalogStep`) and the
-tables that `from_arrow` reads (`ArrowStream`).
+tables that `from_arrow` reads (`ArrowStream`). The annotation of a number says what can stand for it: an
+object with `__index__` where it is `SupportsIndex`, as for sizes, seeds and positions, one with
+`__float__` as well where it is `FloatInput`, and nothing else where it is `int`, as for weights. So the
+numbers of NumPy pass a type checker wherever the library takes them. What it returns is an
+`int`, a `float` or a `Fraction`.
 `import chronograph` does not import it. `cg.AttrValue` / `cg.AttrInput` describe attribute values as
 returned and as accepted:
 
@@ -1168,17 +1176,21 @@ assert answers == ["nobody waits for it"]
 
 - **All or nothing.** There is no partial result, and graphs, snapshots and indexes are as they were
   before the call. That goes for statements too: a `Graph` that `execute`, a SPARQL update or a
-  document was changing has none of their changes. Whatever was computed is computed again by the
-  next call that needs it.
+  document was changing has none of their changes. A `Repository.transaction` that was stopped while
+  it published leaves the edits of its `Graph` uncommitted. Whatever was computed is computed again
+  by the next call that needs it.
 - **What is not stopped.** Edits and commits of a `Graph` finish once they have begun, and a block that
-  is over its time does not refuse them. (`from_edges` and the other importers are stopped.) Python
-  code runs on: a `cancellation` only looks at calls into Chronograph.
+  is over its time does not refuse them, however many arguments there are to read. (`from_edges` and
+  the other importers are stopped, and read nothing more from an iterator or a stream then.) Python
+  code runs on: a `cancellation` only looks at calls into Chronograph. A call that takes no time,
+  such as the one for a weight, a small attribute or a few neighbors, may give its answer all the same.
 - **Where a block holds.** For the code in it and the functions that this calls, in the asyncio task
   that it is part of, and with `asyncio.to_thread`. A thread that you start needs a block of its own
   with the same token. (On free-threaded CPython, new threads inherit the blocks around them, like
   every other context variable.)
 - **Blocks nest,** and a call stops for each of those around it. `with ... as token` gives a token
-  for the block alone.
+  for the block alone. While the block runs, the token stands for the blocks around it, too, so a
+  helper that opens a block with it stops with all of them, in this thread or another one.
 - **asyncio.** `asyncio.run` turns the first Ctrl+C into a cancellation of the main task, which that
   notices at its next `await`. A native call in the event loop goes on until then, or until a second
   Ctrl+C. Long calls belong into `asyncio.to_thread` with a `cancellation` around them.

@@ -85,6 +85,7 @@ QUERY_API = "crates/chronograph-core/src/query/mod.rs"
 QUERY_SYNTAX = "crates/chronograph-core/src/query/syntax.rs"
 QUERY_EVAL = "crates/chronograph-core/src/query/eval.rs"
 QUERY_SEEK = "crates/chronograph-core/src/query/seek.rs"
+QUERY_PLAN = "crates/chronograph-core/src/query/exec.rs"
 LOOKUP = "crates/chronograph-core/src/lookup.rs"
 INCREMENTAL = "crates/chronograph-core/src/incremental.rs"
 WASM_CONVERT = "crates/chronograph-wasm/src/convert.rs"
@@ -511,8 +512,8 @@ MUTATIONS = [
     Mutation(
         "a deleted relationship is mistaken for the one created after it between the same nodes",
         QUERY_UPDATE,
-        "        V::Edge(a, b) if store.edge_deleted_since((*a, *b), since) => *v = V::Null,",
-        "        V::Edge(a, b) if !store.edge_alive((*a, *b)) => *v = V::Null,",
+        "            V::Edge(a, b) if store.edge_deleted_since((*a, *b), self.since) => *v = V::Null,",
+        "            V::Edge(a, b) if !store.edge_alive((*a, *b)) => *v = V::Null,",
         "execute_recreated_relationships_are_other_ones",
     ),
     Mutation(
@@ -570,6 +571,14 @@ MUTATIONS = [
         target="lib",
     ),
     Mutation(
+        "IN goes through its list for every row",
+        QUERY_EVAL,
+        "        let found = if is_fixed(list) {",
+        "        let found = if false && is_fixed(list) {",
+        "query::seek::tests::lists_are_gone_through_once",
+        target="lib",
+    ),
+    Mutation(
         "the lookup indexes of a workspace miss its writes",
         GRAPH,
         "        if !self.state.lookups.is_empty() {\n            let names",
@@ -613,6 +622,14 @@ MUTATIONS = [
         "        if depth <= MAX_DEPTH {",
         "        if depth <= 2 * MAX_DEPTH {",
         "query_nesting_is_limited",
+    ),
+    Mutation(
+        "a value that another clause gave counts as a node as soon as a pattern uses its variable",
+        QUERY_PLAN,
+        "            Expr::Var(v) if self.given.contains(v) => ",
+        "            Expr::Var(v) if self.held.contains_key(v) => ",
+        "the_statement_says_which_columns_hold_nodes_or_relationships",
+        target="query",
     ),
     Mutation(
         "the PageRank index gives an added node no residual (teleport and dangling share)",
@@ -2363,8 +2380,8 @@ MUTATIONS = [
     Mutation(
         "a batch of edits can be stopped half way",
         GRAPH,
-        "        let _finish = (!self.stoppable).then(Aside::new);\n",
-        "",
+        "            cancel::shield(|| f(self))\n",
+        "            f(self)\n",
         "cancel::tests::an_edit_or_a_statement_happens_as_a_whole_or_not_at_all",
         target="lib",
     ),
@@ -2391,6 +2408,80 @@ MUTATIONS = [
         "        let _ = retrying(&self.0, || fs::remove_file(&self.0));\n",
         "repo::gc::tests::a_cancelled_operation_leaves_a_whole_repository",
         target="lib",
+    ),
+    Mutation(
+        "an edit begins although its token has been cancelled",
+        GRAPH,
+        "            cancel::poll();\n        } else {\n            cancel::check();\n",
+        "            cancel::poll();\n        } else {\n            cancel::poll();\n",
+        "no_edit_begins_after_a_cancellation",
+        target="cancel",
+    ),
+    Mutation(
+        "a statement changes the graph before its result has been made",
+        QUERY_API,
+        "    let result = prepare(ExecuteResult {\n",
+        "    store.apply(graph)?;\n    let result = prepare(ExecuteResult {\n",
+        "what_a_change_is_made_for_can_still_prevent_it",
+        target="cancel",
+    ),
+    Mutation(
+        "a workspace has been committed although its version was not published",
+        GRAPH,
+        "        let out = then(&version)?;\n        *self = committed;\n",
+        "        *self = committed;\n        let out = then(&version)?;\n",
+        "what_a_change_is_made_for_can_still_prevent_it",
+        target="cancel",
+    ),
+    Mutation(
+        "a writer that was called off while it waited for a lock goes on when it has it",
+        REPO,
+        "                    // Called off while it was waiting: then nothing begins.\n"
+        "                    cancel::check();\n",
+        "",
+        "repo::gc::tests::a_wait_for_a_lock_ends_with_the_token",
+        target="lib",
+    ),
+    Mutation(
+        "a garbage collection that was stopped leaves commits without their histories",
+        GC,
+        "        order.reverse();\n",
+        "",
+        "repo::gc::tests::a_cancelled_collection_forgets_what_it_has_deleted",
+        target="lib",
+    ),
+    Mutation(
+        "a handle loads what its garbage collection had deleted when it was stopped",
+        GC,
+        "                        self.loaded().remove(&id);\n",
+        "",
+        "repo::gc::tests::a_cancelled_collection_forgets_what_it_has_deleted",
+        target="lib",
+    ),
+    Mutation(
+        "an edge whose removal is in conflict takes its nodes with it",
+        MERGE,
+        "            let goes = lost.is_empty() && !disputed.contains(&key(u, v));\n",
+        "            let goes = true;\n",
+        "conflicts_do_not_count_for_the_nodes_that_come_and_go",
+        target="implied_nodes",
+    ),
+    Mutation(
+        "a deleted annotation comes back if the other side has added a second one",
+        "crates/chronograph-core/src/rdf/annotations.rs",
+        "    let come = theirs.iter().filter(|(label, _)| is_new(label));\n",
+        "    let come = theirs.iter();\n",
+        "annotations_are_merged_one_by_one_in_every_function",
+        target="implied_nodes",
+    ),
+    Mutation(
+        "the edge of a triple starts from a version that both sides have merged (a conflict without a reason)",
+        "crates/chronograph-core/src/merge_base/statements.rs",
+        "                Some(base.loaded().record)\n",
+        "                let (one, edge) = (self.sides.best[0], search.edge.as_ref().unwrap());\n"
+        "                Some(self.value::<EdgeAttrs>(one, edge, &super::Known::Sides))\n",
+        "both_sides_of_crossed_merges_start_from_what_they_have_merged",
+        target="implied_nodes",
     ),
 ]
 

@@ -33,9 +33,10 @@ import operator
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from types import EllipsisType
-from typing import Literal, NamedTuple, NoReturn, TypeAlias
+from typing import Literal, NamedTuple, NoReturn, SupportsIndex, TypeAlias
 
 from chronograph._errors import InvalidValueError
+from chronograph._interop import _exact_id
 from chronograph._native import (
     Snapshot,
     _ontology_align,
@@ -46,8 +47,9 @@ from chronograph._native import (
     _ontology_repair,
     _ontology_rules,
     _Reasoner,
+    _watched,
 )
-from chronograph._types import DatalogStats
+from chronograph._types import DatalogStats, FloatInput
 from chronograph.rdf import OWL, RDFS, GraphSelection, Triple, _graph_names, _selection
 from chronograph.rdf import iri as _iri
 
@@ -132,7 +134,7 @@ def _entailments(
 ) -> Entailments:
     triples, classes, inconsistencies = raw
     return Entailments(
-        tuple(Triple(*t) for t in triples),
+        tuple(Triple(*t) for t in _watched(triples)),
         tuple(classes),
         tuple(Inconsistency(rule, tuple(terms)) for rule, terms in inconsistencies),
     )
@@ -234,11 +236,11 @@ class Reasoner:
     def triples(self) -> list[Triple]:
         """Every entailed RDF triple, asserted ones included, sorted. Generalized triples the
         rules use internally (literal subjects, non-IRI predicates) are not reported."""
-        return [Triple(*t) for t in self._native.triples()]
+        return [Triple(*t) for t in _watched(self._native.triples())]
 
     def inferred(self) -> list[Triple]:
         """The entailed RDF triples that no graph it reads asserts, sorted."""
-        return [Triple(*t) for t in self._native.inferred()]
+        return [Triple(*t) for t in _watched(self._native.inferred())]
 
     def contains(self, triple: tuple[str, str, str] | Triple) -> bool:
         """Whether the RDF triple ``(subject, predicate, object)`` (node IDs) is entailed. Also
@@ -364,8 +366,8 @@ def reasoner(
     *,
     graph: GraphSelection = None,
     policy: Literal["conservative", "dynamic"] = "conservative",
-    max_facts: int = 10_000_000,
-    max_work: int = 1_000_000_000,
+    max_facts: SupportsIndex = 10_000_000,
+    max_work: SupportsIndex = 1_000_000_000,
 ) -> Reasoner:
     """The entailments of a snapshot that holds RDF under ``profile``: ``"owl-rl"`` (the OWL 2
     RL/RDF rules, for which literals of the same data value are the same) or ``"rdfs"`` (RDFS
@@ -418,21 +420,22 @@ class Correspondence(NamedTuple):
         ``skos:broadMatch`` and ``skos:narrowMatch`` (``"skos"``).
         :class:`~chronograph.InvalidValueError` for another vocabulary, relation or kind, and unless
         ``source`` and ``target`` are absolute IRIs."""
+        vocabulary, relation, kind = map(_exact_id, (vocabulary, self.relation, self.kind))
         if vocabulary not in ("owl", "skos"):
             raise InvalidValueError(f"a vocabulary is 'owl' or 'skos', not {vocabulary!r}")
-        if self.relation not in ("=", "<", ">"):
-            raise InvalidValueError(f"a relation is '=', '<' or '>', not {self.relation!r}")
-        if self.kind not in ("class", "property"):
-            raise InvalidValueError(f"a kind is 'class' or 'property', not {self.kind!r}")
+        if relation not in ("=", "<", ">"):
+            raise InvalidValueError(f"a relation is '=', '<' or '>', not {relation!r}")
+        if kind not in ("class", "property"):
+            raise InvalidValueError(f"a kind is 'class' or 'property', not {kind!r}")
         source, target = _iri(self.source), _iri(self.target)
-        cls = self.kind == "class"
+        cls = kind == "class"
         if vocabulary == "skos":
-            p = {"=": "exactMatch", "<": "broadMatch", ">": "narrowMatch"}[self.relation]
+            p = {"=": "exactMatch", "<": "broadMatch", ">": "narrowMatch"}[relation]
             return Triple(source, SKOS + p, target)
-        if self.relation == "=":
+        if relation == "=":
             return Triple(source, OWL + ("equivalentClass" if cls else "equivalentProperty"), target)
         sub = RDFS + ("subClassOf" if cls else "subPropertyOf")
-        if self.relation == "<":
+        if relation == "<":
             return Triple(source, sub, target)
         return Triple(target, sub, source)
 
@@ -448,7 +451,7 @@ def _correspondence(raw: _RawCorrespondence) -> Correspondence:
 
 def _raw(alignment: Iterable[Correspondence | Sequence[object]]) -> list[_RawCorrespondence]:
     out: list[_RawCorrespondence] = []
-    for item in alignment:
+    for item in _watched(alignment):
         if isinstance(item, str):
             raise TypeError("an alignment is an iterable of correspondences, not of str")
         c = item if isinstance(item, Correspondence) else Correspondence(*item)  # type: ignore[arg-type]
@@ -491,7 +494,7 @@ def align(
     a: Snapshot,
     b: Snapshot,
     *,
-    threshold: float = 0.6,
+    threshold: FloatInput = 0.6,
     structural: bool = True,
     properties: bool = True,
     subsumptions: bool = False,
@@ -622,8 +625,8 @@ def repair(
     *,
     method: Literal["auto", "greedy", "exact"] = "auto",
     profile: Profile = "owl-rl",
-    exact_limit: int = 40,
-    max_nodes: int = 1_000_000,
+    exact_limit: SupportsIndex = 40,
+    max_nodes: SupportsIndex = 1_000_000,
 ) -> Repair:
     """The correspondences to remove so that the alignment makes no class unsatisfiable that
     ``a`` and ``b`` together leave satisfiable, read as OWL axioms (a correspondence whose axiom
@@ -676,8 +679,8 @@ def integrate(
     repair: bool = True,
     method: Literal["auto", "greedy", "exact"] = "auto",
     profile: Profile = "owl-rl",
-    exact_limit: int = 40,
-    max_nodes: int = 1_000_000,
+    exact_limit: SupportsIndex = 40,
+    max_nodes: SupportsIndex = 1_000_000,
     vocabulary: Literal["owl", "skos"] = "owl",
     provenance: str = "chronograph.ontology",
     message: str = "integrate",
@@ -727,16 +730,16 @@ class SyntheticPair(NamedTuple):
 
 
 def generate_pair(
-    seed: int = 0,
+    seed: SupportsIndex = 0,
     *,
-    classes: int = 60,
-    properties: int = 8,
-    synonyms: float = 0.3,
-    label_noise: float = 0.3,
-    structure_noise: float = 0.1,
-    drop: float = 0.1,
-    extra: float = 0.1,
-    disjointness: float = 0.3,
+    classes: SupportsIndex = 60,
+    properties: SupportsIndex = 8,
+    synonyms: FloatInput = 0.3,
+    label_noise: FloatInput = 0.3,
+    structure_noise: FloatInput = 0.1,
+    drop: FloatInput = 0.1,
+    extra: FloatInput = 0.1,
+    disjointness: FloatInput = 0.3,
 ) -> SyntheticPair:
     """A seeded pair of ontologies with a reference alignment. Ontology ``a``
     (``http://example.org/a/``) is a random taxonomy of ``classes`` named classes with

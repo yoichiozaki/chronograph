@@ -1,11 +1,11 @@
 // Chronograph Playground: a versioned-graph editor running the real engine (WebAssembly).
 // Everything here talks to the engine through chronograph.js; see docs/wasm.md for the protocol.
 
-import { emptyMarks, FEATURED, needsAnother, nodeValues, pathEdges, template, visualize } from "./algorithms.js";
+import { emptyMarks, FEATURED, graphsIn, lacksAnother, needsAnother, nodeValues, pathEdges, template, valueName, visualize, visualizeRows } from "./algorithms.js";
 import { ChronographError, load } from "./chronograph.js";
 import { ARROW, edgeShape, freeAngle, freePlace, loopShape } from "./drawing.js";
 import { changeOf, describeEdit, freeKey, noEdge, replay } from "./staging.js";
-import { compareValues, edgeKey, fieldText, formatCell, formatNumber, formatPretty, formatValue, isMap, largestFirst, parseInteger, parseJson, parseWeight, readText, toNumber, truncate } from "./values.js";
+import { compareValues, edgeKey, fieldText, formatBound, formatCell, formatNumber, formatPretty, formatValue, isMap, largestFirst, parseInteger, parseJson, parseWeight, readText, toNumber, truncate, wellFormed } from "./values.js";
 
 const $ = (id) => document.getElementById(id);
 const NS = "http://www.w3.org/2000/svg";
@@ -39,7 +39,7 @@ const S = {
   resultDerived: null, // the operator result the algorithm panel shows (kept until the next run)
   index: null, // the live index: { index, version, branch, kind, source, marks }, marks until they are cleared
   order: 0,
-  transform: { x: 0, y: 0, k: 1 },
+  transform: { x: 0, y: 0, k: 1 }, // the view; if it shows the whole graph, `fits` is the size of the canvas that it does so in
 };
 
 // ---------------------------------------------------------------- helpers
@@ -85,8 +85,8 @@ function showError(box, e, more = "") {
 
 const field = (form, name) => form.elements.namedItem(name);
 /** The string that a field for an ID or a key holds, exactly; the forms never trim or parse it
- * otherwise (see readText). */
-const textOf = (form, name, what) => readText(field(form, name).value, what);
+ * otherwise (see readText). It is one that the engine takes, so the page can ask about it. */
+const textOf = (form, name, what) => wellFormed(readText(field(form, name).value, what), what);
 /** What the page has written into such fields for the last selection. */
 const filled = new Map();
 /** Writes a string into such a field so that textOf reads the same one: assigned as it is, the
@@ -300,7 +300,7 @@ function replaceSession(build) {
   // What the page has filled in was about the former graph; what the user wrote stays.
   unfill();
   renderEdgeForm();
-  if ($("algorithm-args").value === proposed) proposeArguments(false);
+  if ($("algorithm-args").value === proposed.text) proposeArguments(false);
   return result;
 }
 
@@ -322,7 +322,8 @@ function loadSample(key) {
 
 /** Notes that the user goes on with the current graph, so that a file still being read must not
  * replace it: whoever stages, unstages, commits, branches, merges or reverts does, also if the engine
- * refuses it. Looking around (other versions, queries, algorithms) does not count. */
+ * refuses it, and so does whoever uses one of the forms (see setupForms), also if it cannot be read.
+ * Looking around (other versions, queries, algorithms) does not count. */
 function touch() {
   if (opening) opening.changed = true;
 }
@@ -344,11 +345,12 @@ function branchAt(name, version) {
 
 // ---------------------------------------------------------------- viewing
 
-/** Releases derived graphs (operator results) that are neither viewed (`keep`), shown in the
- * algorithm panel (which owns its result until the next run) nor kept as a branch, and forgets
- * their cached content. */
-function collectDerived(keep) {
-  const live = (h) => h === keep || h === S.resultDerived || S.byHandle.has(h);
+/** Releases the derived graphs (operator results) that nothing leads to any more, and forgets their
+ * cached content. One is in use as long as it is viewed, the algorithm panel offers it (until the next
+ * run), the arguments there name it, or it is kept as a branch. */
+function collectDerived() {
+  const used = [S.view?.derived?.snapshot, S.resultDerived, ...argumentGraphs()];
+  const live = (h) => used.includes(h) || S.byHandle.has(h);
   const drop = [...S.derived].filter((h) => !live(h));
   if (drop.length) cg.release(drop);
   for (const h of drop) S.cache.delete(h);
@@ -361,26 +363,29 @@ function viewVersion(version) {
   if (home && S.byHandle.get(derived.snapshot) !== version) Object.assign(S, home);
   S.view = { version };
   S.compare = null;
-  collectDerived(null);
+  collectDerived();
   refreshView();
 }
 
 /** Shows a derived graph. It has places and a view of its own: `home` is what they were before. */
 function viewDerived(summary, title) {
+  motion?.finish(); // or the nodes would be left on their way
   const { positions, transform } = S;
   S.view = { derived: summary, title, home: S.view.home ?? { positions, transform } };
   S.positions = new Map(positions);
   S.compare = null;
-  collectDerived(summary.snapshot);
+  collectDerived();
   relayout(false);
   refreshView();
 }
 
-/** Draws what is viewed, also if it has nodes that have not been drawn before. */
+/** Draws what is viewed, also if it has nodes that have not been drawn before. A view of the whole
+ * graph is one of all that is drawn now, in the canvas as it is now. */
 function draw() {
+  refit();
   const placed = placeNewNodes(model());
   render();
-  reveal(placed);
+  reveal(S.transform.fits ? [...elements.nodes.keys()] : placed);
 }
 
 function refreshView() {
@@ -394,6 +399,7 @@ function refreshView() {
   renderInspector();
   // The staged edits and the edge form are about the head, which may be another one now.
   renderPending();
+  renewArguments();
   for (const tool of ["query", "algorithm"]) labelAnswer(tool);
 }
 
@@ -686,9 +692,15 @@ function stage(edit) {
 function setPending(pending) {
   if (pending.length === S.pending.length) return; // there was nothing to discard
   touch();
+  const before = staged().nodes;
   S.pending = pending;
+  const after = staged().nodes;
+  forgetPlaces([...before.keys()].filter((id) => !after.has(id)));
   renderPending();
+  const drawn = elements.nodes;
   draw();
+  // The user looks for what has come, also if an older version has a place for it.
+  reveal([...elements.nodes.keys()].filter((id) => !drawn.has(id)));
 }
 
 function unstage(edit) {
@@ -842,6 +854,17 @@ function placeNewNodes({ nodes, edges }) {
   return [...neighbors.keys()];
 }
 
+/** Forgets where these nodes were, which are staged no longer. The next one with such an ID is a new
+ * node, unless there is a version that has one, or the graph on display does. */
+function forgetPlaces(ids) {
+  const heads = [...S.branches.values()].map((version) => S.commits.get(version).snapshot);
+  const known = (id, snapshots) => snapshots.some((snapshot) => cg.call("node_history", { snapshot, id }).length > 0);
+  for (const id of ids) {
+    if (!known(id, [...heads, viewed().snapshot])) S.positions.delete(id);
+    if (!known(id, heads)) S.view.home?.positions.delete(id);
+  }
+}
+
 /** Shows the whole graph if one of these nodes is drawn outside the canvas. */
 function reveal(ids) {
   const { x, y, k } = S.transform;
@@ -856,7 +879,6 @@ function relayout(animate = true) {
   if (!rec) return;
   if (rec.nodes === 0) {
     // Nothing to lay out, but the view may be that of another graph.
-    render();
     fit();
     return;
   }
@@ -870,7 +892,7 @@ function relayout(animate = true) {
   applyLayout(layout, animate);
 }
 
-let motion = null; // the layout that is being applied: { view }, the view as the page has left it
+let motion = null; // the layout that is being applied; `moved` if the user has moved the view since
 
 /** Moves the nodes to the places of a layout and shows the whole graph. What the user does meanwhile
  * comes later, so a node that is dragged stays there, and so does a view that is moved or zoomed. */
@@ -880,7 +902,6 @@ function applyLayout(pairs, animate = true) {
   const target = new Map(pairs.map(([id, [x, y]]) => [id, { x: x * scale, y: y * scale }]));
   if (!animate) {
     for (const [id, p] of target) S.positions.set(id, p);
-    render();
     fit();
     return;
   }
@@ -888,7 +909,7 @@ function applyLayout(pairs, animate = true) {
   const start = new Map(positions);
   const last = new Map(positions); // where the steps have put the nodes
   const t0 = performance.now();
-  const mine = { view: S.transform };
+  const mine = { moved: false, finish: () => step(Infinity) };
   motion = mine;
   const step = (now) => {
     if (motion !== mine || S.positions !== positions) return; // another layout or another graph has come
@@ -903,7 +924,7 @@ function applyLayout(pairs, animate = true) {
     }
     render();
     if (t < 1) return requestAnimationFrame(step);
-    if (S.transform === mine.view) fit();
+    if (!mine.moved) fit();
     motion = null;
   };
   requestAnimationFrame(step);
@@ -1111,51 +1132,67 @@ function renderLegend(marks, least, most, dotted) {
   box.replaceChildren(...items);
 }
 
-let fitted = null; // the view that `fit` has made, as long as the user has not moved or zoomed it
-
-function fit() {
+/** The view of the whole graph in the canvas as it is now. */
+function wholeView() {
   const canvas = $("canvas");
-  const places = [...elements.nodes.keys()].map((id) => S.positions.get(id)).filter(Boolean);
-  if (!places.length) {
-    fitted = S.transform = { x: canvas.clientWidth / 2, y: canvas.clientHeight / 2, k: 1 };
-    render();
-    return;
-  }
+  const fits = { width: canvas.clientWidth, height: canvas.clientHeight };
+  const places = [...model().nodes.keys()].map((id) => S.positions.get(id)).filter(Boolean);
+  if (!places.length) return { x: fits.width / 2, y: fits.height / 2, k: 1, fits };
   let minX = Infinity; let minY = Infinity; let maxX = -Infinity; let maxY = -Infinity;
   for (const p of places) {
     minX = Math.min(minX, p.x); minY = Math.min(minY, p.y); maxX = Math.max(maxX, p.x); maxY = Math.max(maxY, p.y);
   }
-  const w = canvas.clientWidth || 800;
-  const hgt = canvas.clientHeight || 600;
+  const w = fits.width || 800;
+  const hgt = fits.height || 600;
   const pad = Math.min(60, w / 4, hgt / 4); // a low canvas needs room for more than the margins
   const k = Math.min(2, Math.min((w - 2 * pad) / Math.max(1, maxX - minX), (hgt - 2 * pad) / Math.max(1, maxY - minY)));
-  fitted = S.transform = { k, x: w / 2 - ((minX + maxX) / 2) * k, y: hgt / 2 - ((minY + maxY) / 2) * k };
-  if (motion) motion.view = S.transform;
+  return { k, x: w / 2 - ((minX + maxX) / 2) * k, y: hgt / 2 - ((minY + maxY) / 2) * k, fits };
+}
+
+/** Shows the whole graph. The page keeps it that way (see draw and refit) until the user moves or
+ * zooms the view (see moveView). */
+function fit() {
+  S.transform = wholeView();
+  if (motion) motion.moved = false;
   render();
 }
 
-function applyTransform() {
-  $("world")?.setAttribute("transform", `translate(${S.transform.x},${S.transform.y}) scale(${S.transform.k})`);
+/** Shows the whole graph again, if the view did in a canvas that had another size. */
+function refit() {
+  const { fits } = S.transform;
+  const { clientWidth, clientHeight } = $("canvas");
+  if (fits && (fits.width !== clientWidth || fits.height !== clientHeight)) fit();
 }
 
-/** Zooms by `factor` around a point of the canvas, its middle by default. */
+/** Moves or zooms the view as the user wants it. From then on it is the user's own. */
+function moveView(x, y, k) {
+  S.transform = { x, y, k };
+  if (motion) motion.moved = true;
+  $("world")?.setAttribute("transform", `translate(${x},${y}) scale(${k})`);
+}
+
+/** Zooms by `factor` around a point of the canvas, its middle by default. The smallest scale is 0.1, or
+ * that of the whole graph if it needs less. */
 function zoom(factor, px = $("canvas").clientWidth / 2, py = $("canvas").clientHeight / 2) {
   const { x, y, k } = S.transform;
-  const nk = Math.min(6, Math.max(0.1, k * factor));
-  S.transform = { k: nk, x: px - ((px - x) / k) * nk, y: py - ((py - y) / k) * nk };
-  applyTransform();
+  let nk = Math.min(6, k * factor);
+  if (nk < 0.1) nk = Math.max(nk, Math.min(0.1, k, wholeView().k));
+  if (nk !== k) moveView(px - ((px - x) / k) * nk, py - ((py - y) / k) * nk, nk);
 }
 
-/** Puts the focus on a node, and the node into view if it is outside the canvas. */
+/** Puts the focus on a node, and the node into view if it is outside the canvas. A view of the whole
+ * graph lacks only what was dragged out of it, and shows the whole again. */
 function focusNode(id) {
   const p = S.positions.get(id);
-  const { x, y, k } = S.transform;
+  const { x, y, k, fits } = S.transform;
   const { clientWidth: w, clientHeight: hgt } = $("canvas");
   const pad = 30;
-  const inside = (at, size) => Math.max(pad, Math.min(size - pad, at));
-  const [sx, sy] = [p.x * k + x, p.y * k + y];
-  S.transform = { k, x: x + inside(sx, w) - sx, y: y + inside(sy, hgt) - sy };
-  applyTransform();
+  const into = (at, size) => Math.max(pad, Math.min(size - pad, at)) - at;
+  const [dx, dy] = [into(p.x * k + x, w), into(p.y * k + y, hgt)];
+  if (dx || dy) {
+    if (fits) fit();
+    else moveView(x + dx, y + dy, k);
+  }
   elements.nodes.get(id).g.focus({ preventScroll: true });
 }
 
@@ -1182,7 +1219,7 @@ function setupCanvas() {
     if (node) {
       drag = { kind: "node", id: node.dataset.id, start, moved: false, shift: event.shiftKey };
     } else {
-      drag = { kind: "pan", edge: edge?.dataset.edge, start, moved: false, origin: { ...S.transform } };
+      drag = { kind: "pan", edge: edge?.dataset.edge, start, moved: false, origin: S.transform };
       canvas.classList.add("panning");
     }
   });
@@ -1191,10 +1228,9 @@ function setupCanvas() {
     const dx = event.clientX - drag.start.x;
     const dy = event.clientY - drag.start.y;
     if (Math.hypot(dx, dy) > 4) drag.moved = true;
-    if (drag.kind === "pan") {
-      S.transform = { ...drag.origin, x: drag.origin.x + dx, y: drag.origin.y + dy };
-      applyTransform();
-    } else if (drag.moved) {
+    if (!drag.moved) return; // a click whose pointer trembles
+    if (drag.kind === "pan") moveView(drag.origin.x + dx, drag.origin.y + dy, drag.origin.k);
+    else {
       S.positions.set(drag.id, worldPoint(event));
       updatePositions();
     }
@@ -1412,7 +1448,7 @@ function forget(tool) {
   if (tool === "algorithm") {
     $("algorithm-time").textContent = "";
     S.resultDerived = null;
-    collectDerived(S.view?.derived?.snapshot ?? null);
+    collectDerived();
   }
 }
 
@@ -1477,18 +1513,8 @@ function runQuery() {
     const t0 = performance.now();
     const result = cg.call("query", { snapshot: rec.snapshot, query: text, params, typed: true });
     const ms = performance.now() - t0;
-    const data = content(rec);
-    const ids = new Set(data.nodes.map((n) => n.id));
-    const marks = emptyMarks(rec.version);
-    for (const row of result.rows) {
-      for (const v of row) {
-        if (typeof v === "string" && ids.has(v)) marks.nodes.add(v);
-        if (Array.isArray(v) && v.length === 2 && typeof v[0] === "string" && ids.has(v[0]) && ids.has(v[1])) marks.edges.add(edgeKey(v[0], v[1], rec.directed));
-      }
-    }
-    marks.label = `query: ${result.rows.length} row(s)`;
     const shown = result.rows.slice(0, 500);
-    answer("query", rec, marks, [
+    answer("query", rec, visualizeRows(result, rec), [
       h("p", { class: "muted small" }, `${result.rows.length} row(s) in ${ms.toFixed(1)} ms${shown.length < result.rows.length ? `; the first ${shown.length} are shown` : ""}`),
       h("table", {}, h("thead", {}, h("tr", {}, result.columns.map((c) => h("th", {}, c)))),
         h("tbody", {}, shown.map((row) => h("tr", {}, row.map((v) => h("td", {}, truncate(formatCell(v), 1000))))))),
@@ -1505,22 +1531,49 @@ function runQuery() {
 
 // ---------------------------------------------------------------- algorithms
 
-/** The arguments as the page has filled them in last. */
-let proposed = null;
+/** The arguments as the page has filled them in last (`text`), and what for: the `selected` nodes,
+ * whether the user has `asked` for these, and the `snapshot` that was viewed. */
+let proposed = { text: null };
 
 /** Fills in the arguments that the page proposes for the chosen algorithm. They name the selected nodes,
  * unless the viewed version lacks one of them. "Use selection" (`asked`) takes those nodes in any case,
  * and also for arguments that can be left out: the engine says what it cannot find. */
 function proposeArguments(asked) {
-  const rec = viewed();
-  const name = $("algorithm").value;
-  const ids = content(rec).nodes.map((n) => n.id);
-  const selected = asked || S.selected.every((id) => ids.includes(id)) ? S.selected : [];
-  proposed = formatValue(template(name, { ids, selected, snapshot: rec.snapshot, optional: asked }));
-  $("algorithm-args").value = proposed;
+  const { name, args, selected } = fillArguments({ selected: S.selected, asked, snapshot: viewed().snapshot });
   askAnew("algorithm");
-  if (needsAnother(name, selected)) setStatus(`${name} needs two different nodes, so the page proposes the second one.`);
+  collectDerived(); // what the field held before may have named one
+  if (lacksAnother(name, args)) setStatus(`${name} needs two different nodes, and this graph has only one.`);
+  else if (needsAnother(name, selected)) setStatus(`${name} needs two different nodes, so the page proposes the second one.`);
   else if (asked && selected.length === 0) setStatus("No node is selected, so the arguments are what the page proposes.");
+  else if (graphsIn(name, args).length) setStatus(`The arguments name the graph that you view now. View another one and run ${name} there to compare the two.`);
+}
+
+/** Fills in the arguments for these nodes and this snapshot on the viewed version, and returns them with
+ * the nodes that were taken. */
+function fillArguments({ selected: wanted, asked, snapshot }) {
+  const name = $("algorithm").value;
+  const ids = content(viewed()).nodes.map((n) => n.id);
+  const selected = asked || wanted.every((id) => ids.includes(id)) ? wanted : [];
+  const args = template(name, { ids, selected, snapshot, optional: asked });
+  proposed = { selected: wanted, asked, snapshot, text: formatValue(args) };
+  $("algorithm-args").value = proposed.text;
+  return { name, args, selected };
+}
+
+/** Makes the same proposal for the version that is viewed now, which can lack the nodes of the last one.
+ * What the user has written stays. So does a graph that the arguments name: it is the one to compare
+ * this one with. */
+function renewArguments() {
+  if ($("algorithm-args").value === proposed.text) fillArguments(proposed);
+}
+
+/** The graphs that the arguments in the field name. While they cannot be read, that can be any. */
+function argumentGraphs() {
+  try {
+    return graphsIn($("algorithm").value, jsonInput($("algorithm-args").value, "Arguments"));
+  } catch {
+    return [...S.derived];
+  }
 }
 
 function runAlgorithm() {
@@ -1551,10 +1604,10 @@ function runAlgorithm() {
     const ids = new Set(content(rec).nodes.map((n) => n.id));
     const marks = visualize(name, result, args, { ids, directed: rec.directed, version: rec.version });
     const out = [];
-    const values = nodeValues(result, ids);
+    const values = nodeValues(name, result);
     if (values) {
       const pairs = [...values].sort((p, q) => largestFirst(p[1], q[1])).slice(0, 15);
-      out.push(h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, "node"), h("th", {}, "value"))), h("tbody", {}, pairs.map(([id, v]) => h("tr", {}, h("td", {}, fieldText(id)), h("td", {}, fmt(v)))))));
+      out.push(h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, "node"), h("th", {}, valueName(name)))), h("tbody", {}, pairs.map(([id, v]) => h("tr", {}, h("td", {}, fieldText(id)), h("td", {}, fmt(v)))))));
     }
     out.push(h("pre", {}, truncate(formatPretty(result), 4000)));
     answer("algorithm", rec, marks, out);
@@ -1572,7 +1625,7 @@ function logIndex(label, info) {
   $("index-log").prepend(h("li", {}, h("span", { class: `mode ${info.mode}` }, info.mode), ` v${info.version} — ${label}`,
     s.reason ? h("div", { class: "stats" }, `reason: ${s.reason}`) : null,
     h("div", { class: "stats" }, counters || "no work counters"),
-    info.error_bound !== undefined ? h("div", { class: "stats" }, `L1 error bound ${info.error_bound.toExponential(2)}`) : null));
+    info.error_bound !== undefined ? h("div", { class: "stats" }, `L1 error bound ${formatBound(info.error_bound)}`) : null));
 }
 
 /** What the live index maintains, in words. */
@@ -1767,6 +1820,11 @@ function parallelEdit(form, which, u, v) {
 }
 
 function setupForms() {
+  // Every form is there to change the graph, so its use counts before a field is read. A form without a
+  // name that it needs is never sent: the browser stops it, and says "invalid" to the field alone.
+  for (const form of document.querySelectorAll("form")) {
+    for (const type of ["input", "invalid", "submit"]) form.addEventListener(type, touch, true);
+  }
   for (const input of document.querySelectorAll("input[data-exact]")) keepLineBreaks(input);
   for (const name of ["weight", "attrs"]) live[name] = liveField(field($("form-edge"), name));
   for (const name of ["u", "v", "key"]) field($("form-edge"), name).addEventListener("input", renderEdgeForm);
@@ -1884,6 +1942,7 @@ function setup(version) {
   $("query-examples").addEventListener("change", (event) => { setQuery(Number(event.target.value)); askAnew("query"); });
   setQuery(0);
   for (const id of ["query-text", "query-params", "algorithm-args"]) $(id).addEventListener("input", () => labelAnswer(id.split("-")[0]));
+  $("algorithm-args").addEventListener("change", collectDerived); // the graph that they named may be another one now
   $("run-query").addEventListener("click", runQuery);
   const algorithms = $("algorithm");
   const rest = version.algorithms.filter((a) => !FEATURED.includes(a)).sort();
@@ -1904,8 +1963,7 @@ function setup(version) {
   setupCanvas();
   setupPickers();
   window.addEventListener("resize", () => renderLog());
-  // A graph that is shown as a whole stays so in a canvas of another size.
-  new ResizeObserver(() => { if (S.transform === fitted) fit(); }).observe($("canvas"));
+  new ResizeObserver(refit).observe($("canvas"));
 }
 
 async function main() {

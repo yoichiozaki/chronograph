@@ -12,7 +12,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import * as claims from "../../site/demo/resilience/claims.js";
-import { readReport } from "../../site/demo/resilience/report.js";
+import { checkFormat, FORMAT, readReport } from "../../site/demo/resilience/report.js";
 import * as T from "../../site/demo/resilience/timeline.js";
 
 const STATE = ["day", "unserved", "cut_off", "flow", "short", "failed", "degraded", "outages", "isolated", "local_failed", "local_degraded"];
@@ -46,6 +46,8 @@ const report = {
       [11, "earthquake", "Quake", 0.7, CIRCLE, 100, [], [0], [2], [3, 4], 0, 0, 700, 700],
       [12, "snow", "Snow", 0.6, CIRCLE, 0, [], [1], [], [], 0, 2, 0, 0],
       [13, "flood", "Rain", 0.2, CIRCLE, 0, [], [], [], [], 0, 0, 0, 0],
+      [14, "typhoon", "Swell", 0.3, BAND, 0, [], [], [], [], 0, 0, 0, 0],
+      [15, "flood", "Drizzle", 0.4, CIRCLE, 0, [0], [], [], [], 2, 0, 0, 0],
     ],
   },
   quarters: [
@@ -84,6 +86,8 @@ const report = {
       ["", "1", "3", "33", "33", 7, 7, [100, 100, 100], [100, 100, 100], [], []],
       ["", "1", "", "", "", 1, 3, [], [], [], [2, 2]],
       ["", "", "", "", "", 0, 0, [], [], [], []],
+      ["", "", "", "", "", 0, 3, [], [], [2, 2], []],
+      ["2", "", "", "", "", 14, 7, [], [], [], []],
     ],
     quarters: [[0, 80, 1, -80], [0, 100, 1, -100]],
     rounds: [[0, 100, 1, -100], [0, 40, 1, -40, 2, -60]],
@@ -178,6 +182,10 @@ test("events without computed goods show none, except those that change nothing"
   assert.deepEqual([...rain.tracks.plan[0].goods], [40, -40, -60]);
   assert.equal(rain.end, 0);
   assert.ok(rain.seconds > 0);
+  // The swell spares today's network and stops the sea route that only the plan has: no goods go over that.
+  const swell = T.eventTimeline(report, 4);
+  assert.deepEqual([swell.goods, swell.end], [false, 3]);
+  assert.deepEqual(T.NETWORKS.map((n) => swell.tracks[n].map((s) => [s.day, sorted(s.failed), s.goods])), [[[0, [], null]], [[0, [2], null], [3, [], null]]]);
 });
 
 test("a year waits at its strikes and joins events of one day", () => {
@@ -267,6 +275,21 @@ test("captions tell what happened, for the network on the map", () => {
   assert.equal(told(T.eventTimeline(report, 3), "now", 99), "No trunk or depot lane is hit. Every delivery still arrives.");
 });
 
+test("everything is repaired once the last-mile lanes are, which the map does not draw", () => {
+  // The drizzle cuts a trunk lane for 3 days and two last-mile lanes for 14, with the plan for 7.
+  const drizzle = T.eventTimeline(report, 5);
+  const told = T.NETWORKS.map((n) => T.chapters(report, drizzle, n).slice(1).map((c) => `${c.title}: ${c.text}`));
+  assert.deepEqual(told, [
+    ["Day 3: 1 lane repaired. Every delivery arrives; local repairs go on.", "Day 7: No change on this network.", "Day 14: Local repairs. Everything is repaired."],
+    ["Day 3: 1 lane repaired. Every delivery arrives; local repairs go on.", "Day 7: Local repairs. Everything is repaired.", "Day 14: No change on this network."],
+  ]);
+  // The same from the states of a replay with goods, which count the last-mile lanes, also where goods were short.
+  const state = (short, failed, local) => T.trackStates(report, [[0, short, 0, [], short ? [1, short] : [], failed, [], [], [], local, 0]], "now")[0];
+  assert.equal(T.repairText(report, state(9, [0], 1), state(0, [], 1)), "1 lane repaired. Everything arrives again; local repairs go on.");
+  assert.equal(T.repairText(report, state(9, [0, 1], 0), state(0, [1], 0)), "1 lane repaired. Everything arrives again; repairs go on.");
+  assert.equal(T.repairText(report, state(9, [0], 0), state(0, [], 0)), "1 lane repaired. Everything arrives again.");
+});
+
 test("chapters list the days of an event and the events of a year", () => {
   const event = T.eventTimeline(report, 0);
   const plan = T.chapters(report, event, "plan");
@@ -295,6 +318,40 @@ test("quarters and planning rounds are steps of equal length", () => {
   assert.deepEqual(rounds.steps.map((s) => [s.label, s.value]), [["Today", 900], ["Round 1", 250]]);
   assert.deepEqual([...rounds.steps[1].goods], [40, -40, -60]);
   assert.equal(T.stepCaption(report, rounds, 1), "Bay ferry (¥12B): the average yearly loss falls from 900 to 250 pallet-days.");
+});
+
+test("the networks of the quarters and of the plan follow from today's", () => {
+  // A depot opens with its feeder, then the road is widened and becomes faster. At last the ferry goes with the pier,
+  // the south gets a plant and orders more. The plan brings the ferry back, faster, and widens the road; then the
+  // depot becomes a plant.
+  const lanes = [["North", "South", 150, 50], ["North", "Pier", null, null], ["Bay", "South", 40, 20], ["North", "Bay", null, null]];
+  const sites = [["North", 0, 1], ["South", 0, 1], ["Bay", 0, 1], ["Pier", 0, 0], ["Shop", 45, 1]];
+  const geo = {
+    lanes: lanes.map(([u, v, capacity, minutes]) => ({ u, v, capacity, minutes })),
+    sites: sites.map(([id, demand, present]) => [id, "", "", 0, 0, demand, present]),
+    production: { North: 100, South: 20 },
+  };
+  const change = (rows, added_sites = [], removed_sites = []) => ({ rows, added_sites, removed_sites });
+  const quarters = [
+    null,
+    change([["add", "Bay", "South", null, 40, 20], ["add", "Bay", "Shop", null, 9, 5]], ["Bay"]),
+    change([["capacity", "North", "South", 100, 150], ["minutes", "North", "South", 60, 50]]),
+    change([["remove", "North", "Pier", 70, null, 300], ["supply", "SRC", "North", 120, 100], ["supply", "SRC", "South", null, 20], ["demand", "Shop", "SINK", 30, 45]], [], ["Pier"]),
+  ].map((changes, i) => ({ label: `Q${i + 1}`, changes }));
+  const plan = { changes: [change([["add", "North", "Pier", null, 80, 200], ["capacity", "North", "South", 150, 210]], ["Pier"]), change([["supply", "SRC", "Bay", null, 5]])] };
+  const given = JSON.stringify([geo, quarters, plan]);
+  const all = T.networks({ geo, quarters, plan }), told = [...all.quarters, ...all.rounds.slice(1)];
+  assert.ok(all.now === all.quarters.at(-1) && all.now === all.rounds[0] && all.plan === all.rounds.at(-1));
+  assert.deepEqual(told.map((n) => n.name), ["network of Q1", "network of Q2", "network of Q3", "current network", "network of round 1", "network with the plan"]);
+  assert.deepEqual(told.map((n) => n.lanes.map((l) => l.capacity)), [[100, 70, null, null], [100, 70, 40, null], [150, 70, 40, null], [150, null, 40, null], [210, 80, 40, null], [210, 80, 40, null]]);
+  assert.deepEqual(told.map((n) => n.lanes.map((l) => l.minutes)), [[60, 300, null, null], [60, 300, 20, null], [50, 300, 20, null], [50, null, 20, null], [50, 200, 20, null], [50, 200, 20, null]]);
+  assert.deepEqual(told.map((n) => n.sites.map((s) => Number(s.present)).join("")), ["11011", "11111", "11111", "11101", "11111", "11111"]);
+  assert.deepEqual(told.map((n) => n.sites.map((s) => s.production).slice(0, 3)), [[120, 0, 0], [120, 0, 0], [120, 0, 0], [100, 20, 0], [100, 20, 0], [100, 20, 5]]);
+  assert.deepEqual(told.map((n) => n.sites[4].demand), [30, 30, 30, 45, 45, 45]);
+  assert.equal(JSON.stringify([geo, quarters, plan]), given);
+  // Without a plan, its network is today's.
+  const none = T.networks({ geo, quarters, plan: { changes: [] } });
+  assert.ok(none.plan === none.now && none.rounds.length === 1);
 });
 
 test("days of a year read as dates", () => {
@@ -327,6 +384,14 @@ test("a report keeps every digit of its integers, and nothing else changes", () 
   assert.deepEqual(readReport(JSON.stringify(report)), JSON.parse(JSON.stringify(report)));
   // Beside such a budget, amounts are written as beside a small one.
   assert.match(claims.verdict({ budget: read.params.seed, greedy: { portfolio: [], spent: 0, eal: 1 }, best: { portfolio: [], spent: 0, eal: 1 }, gap: 0, nodes: 1, proved: true }, () => ""), /^At ¥9,007,199,254,740,993B the greedy/);
+});
+
+test("the page takes the reports of its own lab and says of others what they are", () => {
+  const known = { meta: { format: FORMAT } };
+  assert.equal(checkFormat(known), known);
+  for (const [other, format] of [[{ meta: {} }, 1], [{}, 1], [{ meta: { format: FORMAT + 1 } }, FORMAT + 1]]) {
+    assert.throws(() => checkFormat(other), new RegExp(`^Error: The report has format ${format}, and this page reads format ${FORMAT}: make it again`));
+  }
 });
 
 /** A page's sentence without its markup. */
@@ -447,7 +512,7 @@ test("a year stands where it is among the simulated ones, however many there are
 
 test("the command that makes a report again has all of its parameters", () => {
   assert.deepEqual(claims.optionsText({ seed: 9007199254740993n, density: 0.03, quarter_events: 1, plan_floor: 0 }), ["--seed 9007199254740993", "--density 0.03", "--quarter-events 1", "--plan-floor 0"]);
-  assert.deepEqual(claims.optionsText({ density: 1e-300 }), ["--density 1e-300"]);
+  assert.deepEqual(claims.optionsText({ seed: -3, density: 1e-300 }), ["--seed -3", "--density 1e-300"]);
 });
 
 test("cuts are unique only where there are any", () => {
@@ -467,8 +532,31 @@ test("the goods are those of events that are among the worst of all or of their 
   assert.equal(text(0, 40, 15), "the goods of single events were not computed");
 });
 
+test("a replay says of goods and shortages only what the report has of them", () => {
+  const params = { top_events: 1, replay_per_kind: 0 };
+  const [storm, quake, year] = [T.eventTimeline(report, 0), T.eventTimeline(report, 1), T.yearTimeline(report, "typical")];
+  assert.deepEqual([storm, quake, year].map((t) => t.goods), [true, false, true]);
+  const says = (timeline) => [...claims.mapText(timeline, 1, params), claims.replayText(timeline, { states: 1848 })].map(words);
+  const routed = /^Dots are goods|miss part of what they ordered|get what they would miss today|min_cost_flow|leave exactly the same demand/;
+  for (const timeline of [storm, year]) {
+    assert.equal(says(timeline).filter((x) => routed.test(x)).length, 4);
+    assert.match(says(timeline).at(-1), /followed 1,848 such states with at\(\)/);
+  }
+  assert.match(says(storm)[2], /^With the plan shows the same disaster on/);
+  assert.match(says(year)[2], /^With the plan shows the same year on/);
+  assert.deepEqual(says(quake).filter((x) => routed.test(x)), []);
+  assert.deepEqual(says(quake).slice(0, 3), [
+    "No goods are on this map: the goods were computed for 1 event only: those with a loss among the worst of all, by the demand that is unserved on the day. It shows the lanes and sites that are damaged, until they are repaired.",
+    "Red regions have customers whom no plant reaches, with the pallets a day that these ordered. Which regions go short because the remaining lanes are full, only the goods would tell: Not arriving counts that demand, but it is not on the map.",
+    "With the plan shows the same disaster on the network after the investments (how they were chosen); green regions would be cut off today.",
+  ]);
+  assert.equal(claims.coarseText(0, params), "its replay shows lanes, sites and cut-off customers, but no goods and not which regions go short: the goods of single events were not computed");
+  // Before it strikes, too: nothing flows on a map without goods.
+  assert.deepEqual([storm, quake].map((t) => T.caption(report, t, "now", at(t, 0))), ["Goods flow from the plants to every customer.", "Every delivery arrives."]);
+});
+
 if (process.argv[2]) {
-  const real = readReport(readFileSync(process.argv[2], "utf8"));
+  const real = checkFormat(readReport(readFileSync(process.argv[2], "utf8")));
   const column = Object.fromEntries(real.events.columns.map((name, i) => [name, i]));
   const rows = real.events.rows;
   /** The report that scripts/resilience_data.py makes for the site has events for every scenario. */
@@ -510,11 +598,52 @@ if (process.argv[2]) {
     assert.ok(compared > 0 || !ofSite);
   });
 
-  test("goods never use a broken lane, and what is short is what is missing", () => {
+  test("no event is said to be repaired before its last repair", () => {
+    const done = ["done", "done_after"].map((name) => real.replay.course_columns.indexOf(name));
+    rows.forEach((row, position) => {
+      const timeline = T.eventTimeline(real, position);
+      T.NETWORKS.forEach((network, i) => {
+        const last = real.replay.courses[position][done[i]];
+        for (const s of timeline.tracks[network]) assert.equal(s.left, s.day < last, `${row[column.label]}, ${network}, day ${s.day}`);
+        for (const c of T.chapters(real, timeline, network)) assert.ok(c.day >= last || !c.text.includes("Everything is repaired."), `${row[column.label]}, ${network}, day ${c.day}: ${c.text}`);
+      });
+    });
+  });
+
+  test("no replay lets goods use a broken lane", () => {
+    const timelines = [...rows.keys()].map((i) => T.eventTimeline(real, i)).concat(real.replay.years.map((y) => T.yearTimeline(real, y.id)));
+    for (const { id, tracks } of timelines) {
+      for (const n of T.NETWORKS) for (const s of tracks[n]) assert.ok(!s.goods || [...s.failed].every((lane) => !s.goods[lane]), `${id}, ${n}, day ${s.day}`);
+    }
+  });
+
+  test("every network has room for its goods, and in every quarter the lanes of its history", () => {
+    const all = T.networks(real), order = new Map(real.quarters.map((q, i) => [q.version_id, i]));
+    const total = (list) => list.reduce((a, b) => a + b, 0);
+    const carries = (network, goods, label) => goods.forEach((n, i) => assert.ok(Math.abs(n) <= (network.lanes[i].capacity ?? 0), `${label}: ${n} pallets on lane ${i} for ${network.lanes[i].capacity}`));
+    T.quarterTimeline(real).steps.forEach(({ goods }, at) => carries(all.quarters[at], goods, all.quarters[at].name));
+    T.roundTimeline(real).steps.forEach(({ goods }, at) => carries(all.rounds[at], goods, all.rounds[at].name));
+    for (const n of T.NETWORKS) {
+      for (const x of [...real.replay.years, ...Object.values(real.replay.events)]) for (const s of T.trackStates(real, x[n], n)) carries(all[n], s.goods, `${x.id ?? "event"}, ${n}, day ${s.day}`);
+    }
+    for (const [at, { lanes, sites, name }] of all.quarters.entries()) {
+      lanes.forEach(({ capacity, minutes }, i) => {
+        assert.equal(capacity, real.geo.lanes[i].history.filter(([version]) => order.get(version) <= at).at(-1)?.[2] ?? null, `${name}, lane ${i}`);
+        assert.equal(minutes > 0, capacity != null, `${name}, lane ${i}`);
+      });
+      assert.equal(total(sites.map((s) => s.demand)), real.quarters[at].kpi.demand, name);
+    }
+    for (const { sites, name } of [...all.quarters, ...all.rounds]) {
+      assert.ok(total(sites.map((s) => s.production)) >= total(sites.map((s) => s.demand)), name);
+      assert.ok(sites.every((s) => s.present || !(s.demand || s.production)), name);
+    }
+    assert.equal(all.rounds.length, real.plan.portfolio.length + 1);
+  });
+
+  test("what is short is what is missing", () => {
     const tracks = [...real.replay.years, ...Object.values(real.replay.events)].flatMap((x) => T.NETWORKS.map((n) => T.trackStates(real, x[n], n)));
     for (const states of tracks) {
       for (const s of states) {
-        assert.ok([...s.failed].every((lane) => !s.goods[lane]));
         assert.equal([...s.short.values()].reduce((a, b) => a + b, 0), s.unserved);
         assert.ok(s.cutOff <= s.unserved);
       }
@@ -580,7 +709,9 @@ if (process.argv[2]) {
   test("the page has something to show for every scenario", () => {
     const hazards = ["typhoon", "earthquake", "flood", "snow"].filter((kind) => ofSite || rows.some((r) => r[column.kind] === kind && r[column.unserved]));
     assert.deepEqual(real.replay.featured.map((id) => rows.find((r) => r[column.id] === id)[column.kind]), hazards);
-    assert.ok(real.replay.featured.every((id) => real.replay.events[String(id)]));
+    // Those of the site with their goods; others have them only if they were asked for.
+    const routed = real.replay.featured.map((id) => T.eventTimeline(real, rows.findIndex((r) => r[column.id] === id)).goods);
+    assert.deepEqual(routed, real.replay.featured.map((id) => ofSite || String(id) in real.replay.events));
     assert.equal(T.quarterTimeline(real).steps.length, real.quarters.length);
     const rounds = T.roundTimeline(real);
     assert.deepEqual([...rounds.steps.at(-1).goods], [...T.intactState(real, "plan").goods]);

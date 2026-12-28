@@ -34,7 +34,7 @@ import sys
 import types
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Literal, NamedTuple, TypeAlias, TypeVar, overload
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, SupportsIndex, TypeAlias, TypeVar, overload
 
 from chronograph import _interop
 from chronograph._errors import InvalidValueError
@@ -62,6 +62,7 @@ from chronograph._native import (
     _rdf_to_terms,
     _rdf_triple,
     _rdf_xsd,
+    _watched,
 )
 
 __all__ = [
@@ -229,7 +230,7 @@ def parse(
     *,
     base: str | None = None,
     message: str = "",
-    work_limit: int | None = None,
+    work_limit: SupportsIndex | None = None,
 ) -> Snapshot:
     """The snapshot of an RDF document: the root of a new lineage (a directed multigraph),
     committed with ``message``. ``format`` may be omitted for a path with a known extension.
@@ -249,7 +250,7 @@ def parse_dataset(source: Source, format: Format | str | None = None, *, base: s
     leaving out the numbers of labels that occur anywhere in the document), and annotations stay
     reifying triples. Errors as for :func:`parse`."""
     data, fmt = _read(source, format)
-    return [Quad(*q) for q in _rdf_parse_quads(data, fmt, base)]
+    return [Quad(*q) for q in _watched(_rdf_parse_quads(data, fmt, base))]
 
 
 def load_into(
@@ -258,7 +259,7 @@ def load_into(
     format: Format | str | None = None,
     *,
     base: str | None = None,
-    work_limit: int | None = None,
+    work_limit: SupportsIndex | None = None,
 ) -> None:
     """Replaces the content of ``graph`` (a directed multigraph workspace) with a document,
     changing only what differs: the next commit's :func:`~chronograph.diff` is exactly the
@@ -275,7 +276,7 @@ def append_into(
     format: Format | str | None = None,
     *,
     base: str | None = None,
-    work_limit: int | None = None,
+    work_limit: SupportsIndex | None = None,
 ) -> None:
     """Adds a document to the content of ``graph`` (a directed multigraph workspace). The result is
     the RDF merge of the two: blank nodes, ``base`` and prefixes are local to a document, so its
@@ -294,14 +295,16 @@ def append_into(
     _rdf_append_into(graph, data, fmt, base, work_limit)
 
 
-def _entries(name: str, mapping: Mapping[str, _V] | None) -> dict[str, _V]:
-    """The entries of the optional argument ``name``. Only ``None`` stands for no entries: the
-    truth value of a mapping can mean anything, or raise."""
+def _entries(name: str, mapping: Mapping[str, _V] | None) -> Iterable[tuple[str, _V]]:
+    """The entries of the optional argument ``name``, for a native function, which compares the names by their
+    characters. Only ``None`` stands for no entries: the truth value of a mapping can mean anything, or
+    raise."""
     if mapping is None:
-        return {}
+        return ()
     if not isinstance(mapping, Mapping):
         raise TypeError(f"{name} must be a mapping, not {type(mapping).__name__}")
-    return dict(mapping)
+    # As the native functions read them: a dict as it is now, unless its class has its own idea of its entries.
+    return [*dict.items(mapping)] if getattr(type(mapping), "items", None) is dict.items else mapping.items()
 
 
 def serialize(snapshot: Snapshot, format: Format | str = "turtle", *, prefixes: Mapping[str, str] | None = None) -> str:
@@ -315,7 +318,7 @@ def serialize(snapshot: Snapshot, format: Format | str = "turtle", *, prefixes: 
     subjects, attribute values without a literal form) and for named graphs in N-Triples or
     Turtle; :class:`~chronograph.GraphKindError` unless the snapshot is a directed multigraph.
     """
-    return _rdf_serialize(snapshot, format, list(_entries("prefixes", prefixes).items()))
+    return _rdf_serialize(snapshot, format, [*_entries("prefixes", prefixes)])
 
 
 def _default_graph(dataset: Any) -> Any:
@@ -333,7 +336,7 @@ def _dataset_quads(dataset: Any) -> Iterator[tuple[Any, ...]]:
         yield s, p, o, None if name == default else name
 
 
-def from_rdflib(graph: rdflib.Graph, *, message: str = "", work_limit: int | None = None) -> Snapshot:
+def from_rdflib(graph: rdflib.Graph, *, message: str = "", work_limit: SupportsIndex | None = None) -> Snapshot:
     """The snapshot of an ``rdflib.Graph``, whose triples become the default graph, or of an
     ``rdflib.Dataset`` with its named graphs: the root of a new lineage, committed with ``message``.
     It has the content that :func:`parse` gives for the same RDF as text, so blank nodes get labels
@@ -376,7 +379,7 @@ def to_rdflib(snapshot: Snapshot, *, dataset: bool = False) -> rdflib.Graph:
         raise ImportError("to_rdflib requires rdflib (pip install rdflib)") from exc
     plain, quads = _rdf_to_terms(snapshot)
     terms: list[rdflib.URIRef | rdflib.BNode | rdflib.Literal] = []
-    for kind, text, language, datatype in plain:
+    for kind, text, language, datatype in _watched(plain):
         if kind == "literal":
             literal = rdflib.Literal(text, lang=language, datatype=datatype, normalize=False)
             if str(literal) != text:
@@ -386,7 +389,7 @@ def to_rdflib(snapshot: Snapshot, *, dataset: bool = False) -> rdflib.Graph:
             terms.append(literal)
         else:
             terms.append(rdflib.URIRef(text) if kind == "iri" else rdflib.BNode(text))
-    names = sorted({name for _, _, _, name in quads if name is not None})
+    names = sorted({name for _, _, _, name in _watched(quads) if name is not None})
     if names and not dataset:
         raise InvalidValueError(f"the snapshot has named graphs, such as {terms[names[0]]!r}: pass dataset=True")
     graph = rdflib.Dataset() if dataset else rdflib.Graph()
@@ -398,7 +401,7 @@ def to_rdflib(snapshot: Snapshot, *, dataset: bool = False) -> rdflib.Graph:
                 f"rdflib cannot hold the named graph {default.identifier!r}: that is what it calls the default graph"
             )
         graphs = {None: default, **{name: graph.graph(terms[name]) for name in names}}
-    graph.addN((terms[s], terms[p], terms[o], graphs[name]) for s, p, o, name in quads)
+    graph.addN((terms[s], terms[p], terms[o], graphs[name]) for s, p, o, name in _watched(quads))
     return graph
 
 
@@ -408,7 +411,7 @@ def canonicalize(
     *,
     base: str | None = None,
     hash: Literal["sha256", "sha384"] = "sha256",
-    work_limit: int | None = None,
+    work_limit: SupportsIndex | None = None,
 ) -> str:
     """The RDFC-1.0 canonical N-Quads of a snapshot or a document: isomorphic datasets give
     equal text. ``hash`` is the RDFC-1.0 hash algorithm; ``work_limit`` bounds the work
@@ -426,7 +429,7 @@ def quads(snapshot: Snapshot) -> list[Quad]:
     :class:`~chronograph.GraphKindError` unless the snapshot is a directed multigraph, and
     :class:`~chronograph.InvalidValueError` if one of its parallel edges is no triple. Weights,
     attributes and nodes without triples, which only :func:`serialize` refuses, do not matter."""
-    return [Quad(*q) for q in _rdf_quads(snapshot)]
+    return [Quad(*q) for q in _watched(_rdf_quads(snapshot))]
 
 
 def triples(snapshot: Snapshot, graph: str | None = None) -> list[Triple]:
@@ -434,7 +437,7 @@ def triples(snapshot: Snapshot, graph: str | None = None) -> list[Triple]:
     like :func:`quads`. :class:`~chronograph.InvalidValueError` for a ``graph`` that cannot name
     one (it must be an IRI or a blank node), and if a parallel edge of that graph is no triple."""
     _check_graph(graph)
-    return [Triple(s, p, o) for s, p, o, _ in _rdf_quads(snapshot, [graph])]
+    return [Triple(s, p, o) for s, p, o, _ in _watched(_rdf_quads(snapshot, [graph]))]
 
 
 def graphs(snapshot: Snapshot) -> list[str]:
@@ -448,7 +451,7 @@ def edge_key(predicate: str, graph: str | None = None) -> str:
     """The key of the parallel edge that stores a triple with ``predicate`` in the default
     graph, or in the named graph with node ID ``graph``. For example
     ``snapshot.parallel_edge(s, o, rdf.edge_key(p))[1]`` are the triple's annotations."""
-    iri(predicate)
+    predicate, graph = iri(predicate), _interop._exact_id(graph)
     _check_graph(graph)
     return predicate if graph is None else f"{predicate} {graph}"
 
@@ -458,7 +461,7 @@ def term(node_id: str) -> Term:
     is an absolute IRI, ``_:label`` or the canonical N-Triples form of a literal or a triple
     term (so every term has exactly one node ID)."""
     kind, val, datatype, language, direction, subject, predicate, obj = _rdf_term(node_id)
-    return Term(node_id, kind, val, datatype, language, direction, subject, predicate, obj)
+    return Term(_interop._exact_id(node_id), kind, val, datatype, language, direction, subject, predicate, obj)
 
 
 def iri(value: str) -> str:
@@ -649,11 +652,11 @@ def compare(a: str, b: str) -> Literal[-1, 0, 1] | None:
 def expand(curie: str, prefixes: Mapping[str, str] | None = None) -> str:
     """The IRI of the prefixed name ``prefix:local``, using :data:`PREFIXES` extended by
     ``prefixes``. The local part is appended as it is."""
-    return _rdf_expand(curie, list({**PREFIXES, **_entries("prefixes", prefixes)}.items()))
+    return _rdf_expand(curie, [*PREFIXES.items(), *_entries("prefixes", prefixes)])
 
 
 def compact(iri: str, prefixes: Mapping[str, str] | None = None) -> str | None:
     """The prefixed name of an IRI (the longest matching namespace of :data:`PREFIXES`
     extended by ``prefixes``), or ``None`` if no namespace gives a local name that needs no
     escapes."""
-    return _rdf_compact(iri, list({**PREFIXES, **_entries("prefixes", prefixes)}.items()))
+    return _rdf_compact(iri, [*PREFIXES.items(), *_entries("prefixes", prefixes)])

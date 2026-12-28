@@ -8,10 +8,8 @@ use core::algorithms as alg;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyString};
 
-use super::advanced::mapping_pairs;
-use super::{
-    Out, ToPy, dict_items, ids, one_or_many, opt_id, pair_refs, pairs, refs, snapshot_result,
-};
+use super::advanced::mapping;
+use super::{Out, ToPy, ids, one_or_many, opt_id, pair_refs, pairs, refs, snapshot_result};
 use crate::cancel::{Compute, dict};
 use crate::{IntoPyResult, PySnapshot, arg, check_id, extract_pair};
 
@@ -104,12 +102,13 @@ macro_rules! optional_node {
 
 /// A matching given as (u, v) pairs or as a dict {u: v} (both orientations collapse).
 fn matching_pairs(obj: &Bound<'_, PyAny>) -> PyResult<Vec<(String, String)>> {
-    if let Ok(d) = obj.cast::<PyDict>() {
+    if obj.is_instance_of::<PyDict>() {
         let mut seen = std::collections::BTreeSet::new();
-        for (k, v) in dict_items(d)? {
-            let (a, b) = (check_id(&k, "u")?, check_id(&v, "v")?);
+        mapping(obj, "a matching", |k, v| {
+            let (a, b) = (check_id(k, "u")?, check_id(&v, "v")?);
             seen.insert(if a <= b { (a, b) } else { (b, a) });
-        }
+            Ok(())
+        })?;
         return Ok(seen.into_iter().collect());
     }
     pairs(obj)
@@ -354,10 +353,9 @@ fn numeric_assortativity_coefficient(
     snapshot: PyRef<'_, PySnapshot>,
     values: &Bound<'_, PyAny>,
 ) -> PyResult<f64> {
-    let mut map: HashMap<String, f64> = HashMap::new();
-    for (k, v) in mapping_pairs(values, "values")? {
-        map.insert(check_id(&k, "node")?, arg::read(&v, &"a value in values")?);
-    }
+    let read =
+        |k: &Bound<'_, PyAny>, v| Ok((check_id(k, "node")?, arg::read(&v, &"a value in values")?));
+    let map: HashMap<String, f64> = mapping(values, "values", read)?.into_iter().collect();
     let g = snapshot.inner.clone();
     py.compute(move || alg::numeric_assortativity_coefficient(&g, |id| map.get(id).copied()))
 }
@@ -371,8 +369,7 @@ fn attribute_assortativity_coefficient(
     labels: &Bound<'_, PyAny>,
 ) -> PyResult<f64> {
     let categories = PyDict::new(py);
-    let mut map: HashMap<String, usize> = HashMap::new();
-    for (k, v) in mapping_pairs(labels, "labels")? {
+    let map: Vec<(String, usize)> = mapping(labels, "labels", |k, v| {
         let next = categories.len();
         let id = match categories.get_item(&v)? {
             Some(c) => c.extract::<usize>()?,
@@ -381,8 +378,9 @@ fn attribute_assortativity_coefficient(
                 next
             }
         };
-        map.insert(check_id(&k, "node")?, id);
-    }
+        Ok((check_id(k, "node")?, id))
+    })?;
+    let map: HashMap<String, usize> = map.into_iter().collect();
     let g = snapshot.inner.clone();
     py.compute(move || alg::attribute_assortativity_coefficient(&g, |id| map.get(id).copied()))
 }
@@ -458,8 +456,8 @@ infallible!(
     /// Nodes with a self-loop, sorted.
     nodes_with_selfloops
 );
-infallible!(
-    /// Pairs of distinct non-adjacent nodes.
+plain!(
+    /// Pairs of distinct non-adjacent nodes. LimitExceededError if there is no memory for so many.
     non_edges
 );
 
@@ -1013,10 +1011,9 @@ fn is_proper_coloring(
     snapshot: PyRef<'_, PySnapshot>,
     coloring: &Bound<'_, PyAny>,
 ) -> PyResult<bool> {
-    let mut items: Vec<(String, usize)> = Vec::new();
-    for (k, v) in mapping_pairs(coloring, "coloring")? {
-        items.push((check_id(&k, "node")?, arg::read(&v, &"a color")?));
-    }
+    let items: Vec<(String, usize)> = mapping(coloring, "coloring", |k, v| {
+        Ok((check_id(k, "node")?, arg::read(&v, &"a color")?))
+    })?;
     let g = snapshot.inner.clone();
     py.compute(move || {
         let refs: Vec<(&str, usize)> = items.iter().map(|(a, c)| (a.as_str(), *c)).collect();
@@ -1247,19 +1244,20 @@ fn min_cost_flow<'py>(
     demand: &Bound<'_, PyAny>,
     capacity: Option<&Bound<'_, PyAny>>,
 ) -> Out<'py> {
-    let mut need: Vec<(String, i128)> = Vec::new();
-    for (k, v) in mapping_pairs(demand, "demand")? {
-        need.push((check_id(&k, "node")?, arg::read(&v, &"a demand")?));
-    }
+    let need: Vec<(String, i128)> = mapping(demand, "demand", |k, v| {
+        Ok((check_id(k, "node")?, arg::read(&v, &"a demand")?))
+    })?;
     let mut caps: HashMap<(String, String), u128> = HashMap::new();
-    let mut keys: Vec<(String, String)> = Vec::new();
-    if let Some(c) = capacity {
-        for (k, v) in mapping_pairs(c, "capacity")? {
-            let key = extract_pair(&k)?;
-            caps.insert(key.clone(), arg::read(&v, &"a capacity")?);
-            keys.push(key);
-        }
-    }
+    let keys: Vec<(String, String)> = capacity
+        .map(|c| {
+            mapping(c, "capacity", |k, v| {
+                let key = extract_pair(k)?;
+                caps.insert(key.clone(), arg::read(&v, &"a capacity")?);
+                Ok(key)
+            })
+        })
+        .transpose()?
+        .unwrap_or_default();
     let g = snapshot.inner.clone();
     let directed = g.is_directed();
     py.compute(move || {

@@ -15,7 +15,7 @@ use super::rng::Rng;
 use super::search::{INF, search};
 use super::spectral::linked_components;
 use super::stats::pow2_scale;
-use super::{NodeMap, check_positive, to_map};
+use super::{NodeMap, check_positive, square, to_map};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 
@@ -205,7 +205,7 @@ pub fn spring_layout(
     // The adjacency matrix as NetworkX's `to_numpy_array` builds it: row `u` holds the arcs
     // leaving `u` (both directions of an undirected edge), so each of two opposite arcs pulls
     // its own tail with its own weight. Self-loops exert no force.
-    let mut adj = vec![0.0f64; n * n];
+    let mut adj = square(n, 0.0f64, 1)?;
     for (u, v, w) in g.edge_list() {
         let x = if weighted { w as f64 } else { 1.0 };
         adj[u * n + v] = x;
@@ -289,7 +289,7 @@ pub fn kamada_kawai_layout(
     } else {
         g.clone()
     };
-    let mut d = vec![0.0f64; n * n];
+    let mut d = square(n, 0.0f64, 1)?;
     let mut longest = 0.0f64;
     for s in 0..n {
         let tree = search(&undirected, &[s], weighted, false, None, None);
@@ -407,7 +407,7 @@ pub fn spectral_layout(
         .collect();
     if axes.len() < 2 {
         // The arcs in both directions add up; self-loops cancel in the Laplacian.
-        let mut conductances = vec![0.0f64; n * n];
+        let mut conductances = square(n, 0.0f64, 2)?;
         for (u, v, w) in g.edge_list() {
             if u != v {
                 let x = if weighted { w as f64 } else { 1.0 };

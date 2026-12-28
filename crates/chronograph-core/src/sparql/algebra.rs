@@ -11,6 +11,7 @@ use super::Boxed as Result;
 use super::ast::{
     self, AggFunc, ArithOp, Builtin, CmpOp, Elem, Expr, Form, Group, Path, Pred, TermPat, Var,
 };
+use super::constants::Constants;
 use super::store::{Store, Tid, UNBOUND};
 use crate::error::Error;
 use crate::rdf::{Term, xsd};
@@ -97,7 +98,8 @@ pub(crate) enum CExpr {
     And(Vec<CExpr>),
     Not(Box<CExpr>),
     Cmp(CmpOp, Box<CExpr>, Box<CExpr>),
-    In(Box<CExpr>, Vec<CExpr>, bool),
+    /// `IN`, or `NOT IN` if the flag is set.
+    In(Box<CExpr>, Vec<Member>, bool),
     /// From left to right.
     Arith(Box<CExpr>, Vec<(ArithOp, CExpr)>),
     Neg(Box<CExpr>),
@@ -109,6 +111,16 @@ pub(crate) enum CExpr {
     /// A function this engine does not know: always an evaluation error.
     Unknown,
     Exists(Box<Exists>),
+}
+
+/// A part of the list of an `IN`.
+#[derive(Clone, Debug)]
+pub(crate) enum Member {
+    /// An item that is not a constant.
+    Expr(CExpr),
+    /// All the constants up to the next other item. (The items are evaluated in their order: one can end
+    /// the query with an error, or change the values of `RAND()` after it.)
+    Constants(Box<Constants>),
 }
 
 /// `EXISTS`, or `NOT EXISTS` if `negated`.
@@ -227,7 +239,10 @@ impl CExpr {
             CExpr::Or(es) | CExpr::And(es) => es.iter().any(CExpr::stateful),
             CExpr::Not(e) | CExpr::Neg(e) | CExpr::Plus(e) | CExpr::Cast(_, e) => e.stateful(),
             CExpr::Cmp(_, a, b) => a.stateful() || b.stateful(),
-            CExpr::In(e, es, _) => e.stateful() || es.iter().any(CExpr::stateful),
+            CExpr::In(e, list, _) => {
+                let member = |m: &Member| matches!(m, Member::Expr(e) if e.stateful());
+                e.stateful() || list.iter().any(member)
+            }
             CExpr::Arith(e, rest) => e.stateful() || rest.iter().any(|(_, e)| e.stateful()),
             CExpr::Exists(e) => e.stateful,
         }
@@ -742,7 +757,8 @@ impl<'s> Translator<'s> {
             }
             Expr::In(a, list, not) => {
                 let a = self.boxed(a, names)?;
-                self.exprs(list, names).map(|list| CExpr::In(a, list, *not))
+                self.members(list, names)
+                    .map(|list| CExpr::In(a, list, *not))
             }
             Expr::Arith(a, rest) => {
                 let a = self.boxed(a, names)?;
@@ -780,6 +796,26 @@ impl<'s> Translator<'s> {
         let mut out = Vec::with_capacity(es.len());
         for e in es {
             out.push(self.expr_with(e, names)?);
+        }
+        Ok(out)
+    }
+
+    /// The list of an `IN`.
+    fn members(&mut self, list: &[Expr], names: Names<'_, 's>) -> Result<Vec<Member>> {
+        let mut out = Vec::new();
+        for e in list {
+            self.store.tick();
+            let item = self.expr_with(e, names)?;
+            let CExpr::Const(t) = item else {
+                out.push(Member::Expr(item));
+                continue;
+            };
+            if !matches!(out.last(), Some(Member::Constants(_))) {
+                out.push(Member::Constants(Box::default()));
+            }
+            if let Some(Member::Constants(constants)) = out.last_mut() {
+                constants.insert(self.store.id(t));
+            }
         }
         Ok(out)
     }

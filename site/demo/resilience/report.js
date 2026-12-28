@@ -4,6 +4,16 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+/** The form of the reports that the page can show (`REPORT_FORMAT` in examples/resilience_lab/lab.py). */
+export const FORMAT = 2;
+
+/** The report, if it has this form. Those of other versions of the lab have not. */
+export function checkFormat(report) {
+  const format = report?.meta?.format ?? 1;
+  if (format !== FORMAT) throw new Error(`The report has format ${format}, and this page reads format ${FORMAT}: make it again with the lab that belongs to the page.`);
+  return report;
+}
+
 /** A string or a whole number token of a JSON text. */
 const TOKEN = /"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?/g;
 const MARK = "\0";

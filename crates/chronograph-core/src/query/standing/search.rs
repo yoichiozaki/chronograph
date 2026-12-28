@@ -942,7 +942,7 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
     ) -> Res<()> {
         let items = match self.cx.eval(op.expr, &Scope::new(row, slots), None)? {
             V::Null => Vec::new(),
-            V::List(items) => items,
+            V::List(items) => items.into_inner(),
             other => vec![other],
         };
         let only = match self.forced[t] {

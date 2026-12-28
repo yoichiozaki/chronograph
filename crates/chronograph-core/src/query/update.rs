@@ -2,7 +2,7 @@
 //! `FOREACH`, planned like the reading clauses and applied to a [`Store`] (see the
 //! [module docs](super) for their semantics).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use super::analysis::{connections_in, mentioned};
@@ -715,7 +715,7 @@ impl Changes {
                     return Ok(());
                 };
                 let map: Vec<(Arc<str>, V)> = match cx.eval(value, scope, None)? {
-                    V::Map(m) => m.into_iter().collect(),
+                    V::Map(m) => m.into_inner().into_iter().collect(),
                     V::Node(n) => properties(store.node_attrs(n), Elem::Node(n).kept()),
                     // An attribute `weight` is one like any other for a node; written to a
                     // relationship it would become its weight.
@@ -1100,44 +1100,99 @@ fn create_row(
     Ok(())
 }
 
-/// Replaces every reference to a deleted node or relationship in `v` with null, where nothing in
-/// `v` was deleted when there were `since` deletions. (A relationship may have been created again
-/// between the same nodes since then, which is not the one that `v` means.)
-fn forget(v: &mut V, store: &Store, since: u64) {
-    match v {
-        V::Node(n) if !store.node_alive(*n) => *v = V::Null,
-        V::Edge(a, b) if store.edge_deleted_since((*a, *b), since) => *v = V::Null,
-        V::List(items) => items.iter_mut().for_each(|x| forget(x, store, since)),
-        V::Map(map) => map.values_mut().for_each(|x| forget(x, store, since)),
-        _ => {}
-    }
+/// Replaces the deleted nodes and relationships in values with null. Nothing in the values was deleted
+/// when there were `since` deletions. (A relationship may have been created again between the same
+/// nodes since then, which is not the one that a value means.)
+struct Forget {
+    since: u64,
+    /// The lists and maps that several values share, by address, and what has become of them, so that
+    /// the values share that, too. (As long as an old one is kept, nothing else gets its address.)
+    renewed: HashMap<usize, (V, V)>,
+    /// How many deletions there were then.
+    at: u64,
 }
 
-/// [`forget`] for the values of `rows`, if there were deletions.
-fn forget_in_rows(rows: &mut [Row], store: &Store, since: u64) {
-    let ticker = Ticker::new();
-    if store.deletions() > since {
-        for v in rows.iter_mut().flatten().flatten() {
-            ticker.tick();
-            forget(v, store, since);
+impl Forget {
+    fn since(since: u64) -> Self {
+        Forget {
+            since,
+            renewed: HashMap::new(),
+            at: since,
+        }
+    }
+
+    /// In the values of `rows`, if there were deletions.
+    fn rows(&mut self, rows: &mut [Row], store: &Store) {
+        let ticker = Ticker::new();
+        if store.deletions() > self.since {
+            for v in rows.iter_mut().flatten().flatten() {
+                ticker.tick();
+                self.value(v, store);
+            }
+        }
+    }
+
+    fn value(&mut self, v: &mut V, store: &Store) {
+        if store.deletions() > self.at {
+            self.at = store.deletions();
+            self.renewed.clear();
+        }
+        if self.at > self.since {
+            self.within(v, store);
+        }
+    }
+
+    fn within(&mut self, v: &mut V, store: &Store) {
+        match v {
+            V::Node(n) if !store.node_alive(*n) => *v = V::Null,
+            V::Edge(a, b) if store.edge_deleted_since((*a, *b), self.since) => *v = V::Null,
+            V::List(_) | V::Map(_) => {
+                let Some(at) = v.shared_at() else {
+                    return self.parts(v, store);
+                };
+                if let Some((_, new)) = self.renewed.get(&at) {
+                    *v = new.clone();
+                    return;
+                }
+                let old = v.clone();
+                self.parts(v, store);
+                self.renewed.insert(at, (old, v.clone()));
+                // The rows that have the new one already keep it.
+                if let Some(at) = v.shared_at() {
+                    self.renewed.insert(at, (v.clone(), v.clone()));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn parts(&mut self, v: &mut V, store: &Store) {
+        match v {
+            V::List(items) => {
+                let items = items.make_mut();
+                items.iter_mut().for_each(|x| self.within(x, store));
+            }
+            V::Map(map) => {
+                let map = map.make_mut();
+                map.values_mut().for_each(|x| self.within(x, store));
+            }
+            _ => {}
         }
     }
 }
 
 /// Collects the elements that a target of `DELETE` gives: a node, a relationship, or those of a
 /// list, also of lists in it. Null gives none; any other value is refused.
-fn deleted_in(v: V, nodes: &mut BTreeSet<u32>, edges: &mut BTreeSet<(u32, u32)>) -> Result<()> {
+fn deleted_in(v: &V, nodes: &mut BTreeSet<u32>, edges: &mut BTreeSet<(u32, u32)>) -> Result<()> {
     match v {
         V::Null => Ok(()),
-        V::List(items) => items
-            .into_iter()
-            .try_for_each(|x| deleted_in(x, nodes, edges)),
+        V::List(items) => items.iter().try_for_each(|x| deleted_in(x, nodes, edges)),
         V::Node(n) => {
-            nodes.insert(n);
+            nodes.insert(*n);
             Ok(())
         }
         V::Edge(a, b) => {
-            edges.insert((a, b));
+            edges.insert((*a, *b));
             Ok(())
         }
         other => Err(err(format!(
@@ -1268,7 +1323,7 @@ fn delete_rows(
         let scope = Scope::new(row, at.slots());
         for t in targets {
             let value = at.cx(store).eval(t, &scope, None)?;
-            deleted_in(value, &mut nodes, &mut edges)?;
+            deleted_in(&value, &mut nodes, &mut edges)?;
         }
     }
     for &n in &nodes {
@@ -1297,7 +1352,7 @@ fn delete_rows(
             store.delete_node(n);
         }
     }
-    forget_in_rows(rows, store, before);
+    Forget::since(before).rows(rows, store);
     Ok(())
 }
 
@@ -1312,15 +1367,15 @@ fn foreach_rows(
     rows: &mut [Row],
 ) -> Result<()> {
     let width = body.layouts[0].width();
-    let start = store.deletions();
+    let mut in_rows = Forget::since(store.deletions());
     for row in rows.iter_mut() {
-        forget_in_rows(std::slice::from_mut(row), store, start);
+        in_rows.rows(std::slice::from_mut(row), store);
         let items = match at
             .cx(store)
             .eval(list, &Scope::new(row, at.slots()), None)?
         {
             V::Null => Vec::new(),
-            V::List(items) => items,
+            V::List(items) => items.into_inner(),
             other => {
                 return Err(err(format!(
                     "FOREACH needs a list, got a {}",
@@ -1328,17 +1383,15 @@ fn foreach_rows(
                 )));
             }
         };
-        let evaluated = store.deletions();
-        let mut current = evaluated;
+        let mut in_items = Forget::since(store.deletions());
+        let mut current = store.deletions();
         for mut item in items {
             poll();
-            if store.deletions() > evaluated {
-                forget(&mut item, store, evaluated);
-            }
+            in_items.value(&mut item, store);
             if store.deletions() > current {
                 current = store.deletions();
                 for &slot in reads {
-                    row[slot].iter_mut().for_each(|v| forget(v, store, start));
+                    row[slot].iter_mut().for_each(|v| in_rows.value(v, store));
                 }
             }
             let mut inner: Row = vec![None; width];
@@ -1355,7 +1408,7 @@ fn foreach_rows(
             }
         }
     }
-    forget_in_rows(rows, store, start);
+    in_rows.rows(rows, store);
     Ok(())
 }
 
@@ -1383,6 +1436,8 @@ pub(crate) fn run(
             let Some(Op::Write(op)) = part.ops.get(end) else {
                 break;
             };
+            #[cfg(test)]
+            probes::REACHED.set(reached.clone());
             rows = apply(store, program, params, part, op, reached)?;
             start = end + 1;
         }
@@ -1398,4 +1453,17 @@ pub(crate) fn merges_relationships(plan: &Plan<'_>) -> bool {
         Op::Write(WriteOp::Foreach { body, .. }) => merges_relationships(body),
         _ => false,
     })
+}
+
+/// What tests look at.
+#[cfg(test)]
+pub(crate) mod probes {
+    use std::cell::RefCell;
+
+    use super::Row;
+
+    thread_local! {
+        /// The rows that reached the last clause that changes the graph, if it is in no `FOREACH`.
+        pub(crate) static REACHED: RefCell<Vec<Row>> = const { RefCell::new(Vec::new()) };
+    }
 }

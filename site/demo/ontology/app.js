@@ -6,7 +6,7 @@
 import { ChronographError, Float64, load } from "../../playground/chronograph.js";
 import { formatValue } from "../../playground/values.js";
 import { FRAMES, watchFrames } from "../frames.js";
-import { confidenceOf, curie, EQUIVALENT_CLASS, EQUIVALENT_PROPERTY, exactText, FORMATS, literalTag, MAIN, parseLiteral, parseParams, SH, SHOWN, Studio } from "./studio.js";
+import { asAttributes, curie, EQUIVALENT_CLASS, EQUIVALENT_PROPERTY, exactText, FORMATS, keyText, literalTag, MAIN, parseLiteral, parseParams, SH, SHOWN, Studio } from "./studio.js";
 
 const $ = (id) => document.getElementById(id);
 const VIEWS = ["sources", "alignment", "reasoning", "repair", "validation", "curators", "query", "export", "history"];
@@ -19,6 +19,7 @@ const S = {
   version: null,
   search: { clinic: "", registry: "" },
   alignment: { filter: "all", text: "" },
+  further: new Set(), // the rows, by the ID of their control, that show everything that is said about their axiom
   validation: { severity: "all", text: "" },
   explained: new Map(), // key -> steps shown below an item
   check: null,
@@ -393,6 +394,33 @@ function renderSources(panel) {
 
 // ---------------------------------------------------------------- alignment
 
+const pairName = (r) => `${r.kind}-${curie(r.source, studio.prefixes)}=${curie(r.target, studio.prefixes)}`;
+const furtherId = (r) => `more-${S.view}-${pairName(r)}`;
+
+/** How many statements about the axiom of a row its columns do not show, if there are any. On demand, all that
+ * a version says about it is there, each annotation by itself: what goes with the axiom, and what stays. */
+function further(r, version) {
+  if (!r.more) return null;
+  const id = furtherId(r);
+  const box = h("div", {});
+  const part = (label, statements) => {
+    const by = new Map(statements.map(([reifier]) => [reifier, []]));
+    for (const statement of statements) by.get(statement[0]).push(statement);
+    const annotations = [...by.values()].map((says) => asAttributes(says)).filter((says) => says.length);
+    return annotations.length ? [h("div", { class: "muted" }, label), h("ul", {}, annotations.map((says) => h("li", {}, attributes(says, version))))] : [];
+  };
+  const write = () => draw(() => {
+    const { holds, own, others } = studio.about(r, version);
+    fill(box, ...part(holds ? "Removing the axiom also removes:" : "The axiom is absent, but annotated:", own), ...part(holds ? "What others say stays:" : "Others say:", others));
+  }, (why) => fill(box, why));
+  if (S.further.has(id)) write();
+  const details = h("details", { class: "more", open: S.further.has(id), ontoggle: () => {
+    S.further[details.open ? "add" : "delete"](id);
+    if (details.open && !box.hasChildNodes()) write();
+  } }, h("summary", { id }, plural(r.more, "more statement"), h("span", { class: "sr" }, ` about ${studio.title(r, version)}`)), box);
+  return details;
+}
+
 function renderAlignment(panel) {
   const rec = viewed();
   const e0 = studio.candidateEvaluation;
@@ -412,19 +440,18 @@ function renderAlignment(panel) {
   const where = head.version === rec.version ? S.branch : `${S.branch} (head ${head.version})`;
   const row = (r) => {
     const [verb, method] = r.held ? ["Reject", "reject"] : ["Accept", "accept"];
-    const sure = confidenceOf(r.confidence);
     return {
       class: r.held ? "held" : null,
       cells: [
         term(r.source, rec.version),
         term(r.target, rec.version),
         r.kind,
-        sure === null ? confidence(r, rec.version) : h("div", { class: "bar-cell" }, h("i", { style: `width:${Math.round(sure * 100)}%` }), h("span", {}, confidence(r, rec.version))),
+        r.sure === null ? confidence(r, rec.version) : h("div", { class: "bar-cell" }, h("i", { style: `width:${Math.round(r.sure * 100)}%` }), h("span", {}, confidence(r, rec.version))),
         said(r.matcher, rec.version, r.missed ? "not found" : "–"),
         r.reference ? chip("yes", "yes") : chip("no", "no"),
-        r.held ? said(r.held.provenance, rec.version, "held") : "–",
+        [r.held ? said(r.held.provenance, rec.version, "held") : "–", further(r, rec.version)],
         button(verb, () => act(() => committed(studio[method](r, S.branch, curatorOf(S.branch)))), {
-          id: `pair-${r.kind}-${curie(r.source, studio.prefixes)}=${curie(r.target, studio.prefixes)}`, "data-list": "pairs", "aria-label": `${verb} ${studio.title(r, rec.version)} on ${S.branch}`,
+          id: `pair-${pairName(r)}`, "data-list": "pairs", "aria-label": `${verb} ${studio.title(r, rec.version)} on ${S.branch}`, "aria-describedby": r.more ? furtherId(r) : null,
         }),
       ],
     };
@@ -579,7 +606,7 @@ function renderRepair(panel) {
         h("div", { class: "stats" }, stat(result.method, "method"), stat(result.optimal ? "yes" : "no", "optimal"), stat(fmt(result.loss, 3), "confidence lost"), stat(fmt(result.removed.length), "removed"), stat(fmt(result.conflicts.length), "conflicts"), stat(fmt(result.unsatisfiable.length), "classes it fixes"), stat(fmt(result.preexisting.length), "unsatisfiable anyway"), stat(fmt(result.updates), "reasoner updates"), stat(ms(result.ms), "time")),
         result.reason ? h("p", { class: "small muted" }, result.reason) : null,
         removed.length
-          ? wide(table("Correspondences to remove", ["Clinic", "Registry", "Kind", "Confidence", "Evidence", "Reference", "Resolves"], removed.map(({ c, conflicts }) => [named(c.source), named(c.target), c.kind, confidence(c, result.version), said(c.matcher, result.version), studio.inReference(c) ? chip("yes", "yes") : chip("no", "no"), conflicts.map((k) => `#${k + 1}`).join(" ")]), [3]))
+          ? wide(table("Correspondences to remove", ["Clinic", "Registry", "Kind", "Confidence", "Evidence", "Reference", "Provenance", "Resolves"], removed.map(({ c, conflicts }) => [named(c.source), named(c.target), c.kind, confidence(c, result.version), said(c.matcher, result.version), studio.inReference(c) ? chip("yes", "yes") : chip("no", "no"), [said(c.provenance, result.version), further(c, result.version)], conflicts.map((k) => `#${k + 1}`).join(" ")]), [3]))
           : h("p", { class: "muted" }, "Nothing to remove: the alignment makes no class unsatisfiable."),
         result.unsure ? h("p", { class: "small muted" }, `${plural(result.unsure, "correspondence")} of this version ${result.unsure === 1 ? "has" : "have"} no confidence from 0 to 1. The repair takes such an axiom for certain.`) : null,
         removed.length
@@ -765,16 +792,33 @@ const listed = (values, show, none) => (values.length ? values.map((x, i) => [i 
 /** Who or what the annotations of a correspondence name in a version, strings without quotes. */
 const said = (values, version, none = "–") => listed(values, (x) => (typeof x === "string" && x ? x : annotation(x, version)), none);
 /** How sure a correspondence is: a number from 0 to 1, or what is said if that is none. */
-const confidence = (c, version) => {
-  const sure = confidenceOf(c.confidence);
-  return sure === null ? listed(c.confidence, (x) => annotation(x, version), "–") : fmt(sure, 3);
-};
+const confidence = (c, version) => (c.sure === null ? listed(c.confidence, (x) => annotation(x, version), "–") : fmt(c.sure, 3));
 
-/** What a parallel edge holds, and what triples say `beside` it in a version. */
-function record(value, beside = [], version = undefined) {
+/** What an attribute is called: a name of its own, or the property, which can have a compact name. */
+function attributeName(name) {
+  const compact = curie(name, studio.prefixes);
+  return compact.startsWith("<") ? name : compact;
+}
+
+/** Attributes `[name, value]`, with the names of a version. */
+const attributes = (list, version) => list.map(([k, x], i) => [i ? "; " : "", `${attributeName(k)} `, annotation(x, version)]);
+
+/** What a parallel edge holds. */
+function record(value) {
   if (value === null) return h("span", { class: "muted" }, "absent");
-  const all = [...Object.entries(value.attrs ?? {}), ...beside];
-  return h("span", { class: "small" }, all.length ? all.map(([k, x], i) => [i ? "; " : "", `${k} `, annotation(x, version)]) : "no annotations");
+  const all = Object.entries(value.attrs ?? {});
+  return h("span", { class: "small" }, all.length ? attributes(all) : "no annotations");
+}
+
+/** What a version says about the triple of a conflict (`said`): the triple with its own annotations, between which
+ * somebody chooses, and what others say beside it, which merges by itself. */
+function side({ holds, own, others }, version) {
+  const [mine, beside] = [own, others].map((statements) => attributes(asAttributes(statements), version));
+  const absent = h("span", { class: "muted" }, mine.length ? "absent, but annotated: " : "absent");
+  return [
+    h("span", { class: "small" }, holds ? null : absent, mine.length || !holds ? mine : "no annotations"),
+    beside.length ? h("div", { class: "small muted" }, "beside it: ", beside) : null,
+  ];
 }
 
 /** Shows what came of a merge: the new version, or its conflicts, each with the choice that was made for
@@ -798,19 +842,21 @@ function conflictView(merge) {
     );
   }
   const named = (id) => term(id, ours.version, theirs.version);
-  const side = (value, { version }, c) => h("td", {}, record(value ?? null, studio.beside(version, c.edge, c.key), version));
+  const base = studio.base(merge);
+  const said = [base, ours, theirs].map((rec) => rec && studio.said(rec.version, conflicts));
   const row = (c, i) => h("tr", {},
-    h("td", {}, named(c.edge[0]), " ", h("span", { class: "mono" }, curie(c.key, studio.prefixes)), " ", named(c.edge[1])),
-    h("td", {}, record(c.base ?? null)),
-    side(c.ours, ours, c),
-    side(c.theirs, theirs, c),
+    h("td", {}, named(c.edge[0]), " ", h("span", { class: "mono" }, keyText(c.key, studio.prefixes)), " ", named(c.edge[1])),
+    h("td", {}, base ? side(said[0][i], base.version) : record(c.base ?? null)),
+    h("td", {}, side(said[1][i], ours.version)),
+    h("td", {}, side(said[2][i], theirs.version)),
     h("td", {}, h("fieldset", { class: "row" }, h("legend", { class: "sr" }, `Conflict ${i + 1}`),
       ["ours", "theirs"].map((x) => h("label", {}, h("input", { type: "radio", name: `keep-${i}`, id: `keep-${i}-${x}`, value: x, checked: choices[i] === x, onchange: () => { choices[i] = x; } }), ` ${x === "ours" ? into : from}`)))),
   );
   return h(
     "div",
     {},
-    h("p", {}, `${found}. Choose a side for each: the other side gives way with a commit, and the merge runs again.`),
+    h("p", {}, `${found}. Choose a side for each: the triple with its annotations, or its absence. The other side gives way with a commit, and the merge runs again.`),
+    said.some((list) => list?.some(({ others }) => others.length)) ? h("p", { class: "small muted" }, "What stands beside a triple is said by others and merges by itself, whichever side is kept.") : null,
     wide(h("table", {},
       h("caption", {}, "Conflicts"),
       h("thead", {}, h("tr", {}, ["Element", "Base", into, from, "Keep"].map((x) => h("th", { scope: "col" }, x)))),
@@ -857,7 +903,7 @@ function mergeResult(rec) {
 
 function undoBox() {
   const undoable = studio.undoable(S.branch);
-  const candidates = studio.order.filter((v) => undoable.has(v) && ["curation", "repair", "update", "merge", "resolve"].includes(studio.record(v).kind));
+  const candidates = studio.order.filter((v) => undoable.has(v));
   return h(
     "div",
     { class: "box" },
@@ -865,10 +911,10 @@ function undoBox() {
     candidates.length
       ? h("div", { class: "row" },
         h("label", { for: "undo-version" }, "Commit "),
-        choice("undo-version", candidates.map((v) => [v, `${v} · ${studio.record(v).branch} · ${studio.record(v).message}`])),
+        choice("undo-version", candidates.map((v) => [v, `${v} · ${studio.record(v).branch} · ${studio.record(v).message}`]), candidates.at(-1)),
         button(`Undo it on ${S.branch}`, () => act(() => committed(studio.undo($("undo-version").value, S.branch))), { id: "undo" }))
       : h("p", { class: "muted" }, "No commit to undo yet."),
-    h("p", { class: "small muted" }, "The commits of the branch's history and those that a merge brought into it can be undone: revert applies the inverse of the commit's own change with the three-way rule, as a new commit."),
+    h("p", { class: "small muted" }, "The commits of the branch's history and those that a merge brought into it can be undone: revert applies the inverse of the commit's own change with the three-way rule, as a new commit. Undoing that one brings the change back."),
   );
 }
 
@@ -1010,7 +1056,7 @@ function renderExport(panel) {
   fill(
     panel,
     h("h2", { tabindex: "-1" }, "Export"),
-    h("p", {}, "Write the viewed version as RDF. Every correspondence keeps its confidence, matcher and provenance as RDF 1.2 annotations; with the reasoner's entailments, each inferred triple is marked attr:inferred. Reading the export back gives the same content digest."),
+    h("p", {}, "Write the viewed version as RDF. Every correspondence keeps its confidence, matcher and provenance as RDF 1.2 annotations; with the reasoner's entailments, each inferred triple is marked attr:inferred. Reading the export back gives the same triples and annotations. Without entailments, their content digest is that of the version, unless a merge or an undo has brought together what two versions say about one triple."),
     h("p", { class: "small muted" }, "A version keeps an annotation with its triple, and the history counts the two as one. In RDF an annotation is triples of its own, one for the triple that it is about and one for each thing that it says, so a text has more triples."),
     h(
       "div",
@@ -1065,9 +1111,13 @@ function chart(timeline) {
   return svg;
 }
 
+/** A difference is shown up to this many changes until somebody asks for all of them. */
+const CHANGES = 1000;
+
 function renderHistory(panel) {
   const timeline = studio.timeline();
   const diff = S.diff;
+  const cut = diff && !diff.all && diff.changes.length > CHANGES;
   const versions = studio.order.map((v) => [v, `${v} · ${studio.record(v).message}`]);
   panel.replaceChildren(
     h("h2", { tabindex: "-1" }, "History"),
@@ -1097,14 +1147,18 @@ function renderHistory(panel) {
           const now = $("diff-new").value;
           S.diff = { old, new: now, changes: studio.diff(old, now) };
           return `${plural(S.diff.changes.length, "triple change")} from ${old} to ${now}.`;
-        }), { id: "diff" }),
+        }), { id: "diff", "data-list": "difference" }),
+        cut ? button(`Show all ${plural(diff.changes.length, "change")}`, () => act(() => {
+          diff.all = true;
+          return `All ${plural(diff.changes.length, "triple change")} from ${diff.old} to ${diff.new} are shown.`;
+        }), { id: "diff-all", "data-list": "difference" }) : null,
       ),
       diff
-        ? h("div", { class: "scroll" }, table(`${plural(diff.changes.length, "change")} from ${diff.old} to ${diff.new}`, ["Change", "Subject", "Predicate", "Object", "Annotations"], diff.changes.slice(0, 1000).map((c) => {
+        ? h("div", { class: "scroll" }, table(`${plural(diff.changes.length, "change")} from ${diff.old} to ${diff.new}${cut ? `, the first ${fmt(CHANGES)} shown` : ""}`, ["Change", "Subject", "Predicate", "Object", "Annotations"], diff.changes.slice(0, cut ? CHANGES : undefined).map((c) => {
           const [subject, predicate, object] = c.triple;
           const version = c.kind === "removed" ? diff.old : diff.new;
           return [
-            chip(c.kind, c.kind), term(subject, version), h("span", { class: "mono" }, curie(predicate, studio.prefixes)), term(object, version),
+            chip(c.kind, c.kind), term(subject, version), h("span", { class: "mono" }, keyText(predicate, studio.prefixes)), term(object, version),
             c.kind === "annotated" ? [record({ attrs: c.before }), " → ", record({ attrs: c.after })] : record(c.after ?? c.before ? { attrs: c.after ?? c.before } : null),
           ];
         })))

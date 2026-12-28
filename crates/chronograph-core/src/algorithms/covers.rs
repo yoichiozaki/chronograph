@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use super::cliques::{max_clique_of, simple_adj};
 use super::rng::Rng;
-use super::{require_undirected, to_ids};
+use super::{check_memory, require_undirected, to_ids};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 
@@ -70,7 +70,17 @@ pub fn maximum_independent_set(snapshot: &Snapshot) -> Result<Vec<Arc<str>>> {
     for (i, &v) in allowed.iter().enumerate() {
         pos[v] = i;
     }
-    let mut comp: Vec<Vec<usize>> = vec![Vec::new(); allowed.len()];
+    let k = allowed.len();
+    let joined: usize = allowed
+        .iter()
+        .map(|&v| adj[v].iter().filter(|&&u| pos[u] < k).count())
+        .sum();
+    let apart = k as u128 * k as u128 - (k + joined) as u128;
+    check_memory(
+        apart * size_of::<usize>() as u128,
+        format_args!("the complement of the graph"),
+    )?;
+    let mut comp: Vec<Vec<usize>> = vec![Vec::new(); k];
     for (i, &v) in allowed.iter().enumerate() {
         g.tick_by(1 + n / 16);
         let mut adjacent = vec![false; n];
@@ -84,7 +94,7 @@ pub fn maximum_independent_set(snapshot: &Snapshot) -> Result<Vec<Arc<str>>> {
             .map(|(j, _)| j)
             .collect();
     }
-    let clique = max_clique_of(&comp);
+    let clique = max_clique_of(&comp)?;
     let mut chosen: Vec<usize> = clique.into_iter().map(|i| allowed[i]).collect();
     chosen.sort_unstable();
     Ok(to_ids(&g, chosen))

@@ -4,15 +4,17 @@
 POSIX:       python3 scripts/bench_report.py build/bench/<run-id> [--update-docs]
 PowerShell:  python scripts\\bench_report.py build\\bench\\<run-id>
 
-Refuses to report (exit 1) when processes are missing or failed, when any scenario disagrees
+Refuses to report (exit 1) when a file is not as the run wrote it (by the SHA-256 sums that the
+runner leaves), when processes are missing or failed, when any scenario disagrees
 with the independent oracle or lacks its oracle comparison, when a scenario was not compared on
 the vertices its verification mode promises (every vertex for smoke and standard, a labelled
-sample only for target; unverified runs are never reported), or when methods saw different
+sample only for target; unverified runs are never reported), when a time, a size or a count is
+impossible or contradicts another one, or when methods saw different
 plans: every document must describe the process of its slot (profile, kind, workload, family,
 method, repetition, seed, policy), all documents of a workload must share the generator, graph,
 cohorts and plan fingerprint, and every cohort must hold exactly the promised scenarios, one
-record per scenario in plan order (schema-2 scenario fingerprints, or for schema-1 data the edit
-counts and the oracle's view of each scenario). ``--compare`` additionally refuses runs that
+record per scenario in plan order (the edit counts and the oracle's view of each scenario, and its
+fingerprint in schema-2 data). ``--compare`` additionally refuses runs that
 differ in seeds, harness flags, machine, generator or plans. Warm-up repetitions are
 excluded. Medians/ranges are across process repetitions; p95 values pool individual scenarios
 of all measured repetitions (counts shown). Ratios are paired per (repetition, scenario).
@@ -29,10 +31,17 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import verify
+
 ROOT = Path(__file__).resolve().parents[1]
 DOC_START = "<!-- BENCH:START -->"
 DOC_END = "<!-- BENCH:END -->"
-PHASES = ("branch_ns", "edit_ns", "commit_ns", "index_ns", "probe_ns", "materialize_ns", "drop_ns")
+# The parts of branch→probe, and all phases.
+PARTS = ("branch_ns", "edit_ns", "commit_ns", "index_ns", "probe_ns")
+PHASES = (*PARTS, "materialize_ns", "drop_ns")
+# How each method can have come to its index.
+MODES = {"A": (None,), "B": ("build",), "C": ("incremental", "rebuild")}
 # Vertex draws per scenario under `--verify sample` (SAMPLE_SIZE in chronograph-bench).
 SAMPLE_SIZE = 2000
 # Profiles whose scenarios must be compared with the oracle on every vertex (CHRONOGRAPH.md, G7).
@@ -100,13 +109,15 @@ def slot_tag(profile: str, slot: tuple[int, str, str, str, str]) -> str:
 def load(run: Path) -> tuple[dict[str, Any], list[dict[str, Any]], list[str]]:
     manifest = json.loads((run / "manifest.json").read_text(encoding="utf-8"))
     problems = manifest_problems(manifest)
+    expected = [] if problems else slots(manifest)
+    tags = [slot_tag(manifest["profile"], slot) for slot in expected]
+    files = [run / "raw" / f"{tag}{end}" for tag in tags for end in (".json", ".meta.json")]
+    problems += verify.sum_problems(run, [run / "manifest.json", *files], manifest.get("sums"))
     if problems:
         manifest["_expected_processes"] = 0
         return manifest, [], problems
     docs = []
-    expected = slots(manifest)
-    for slot in expected:
-        tag = slot_tag(manifest["profile"], slot)
+    for slot, tag in zip(expected, tags, strict=True):
         path = run / "raw" / f"{tag}.json"
         meta_path = run / "raw" / f"{tag}.meta.json"
         if not path.exists() or not meta_path.exists():
@@ -121,11 +132,73 @@ def load(run: Path) -> tuple[dict[str, Any], list[dict[str, Any]], list[str]]:
         docs.append(doc)
     problems += verification_problems(manifest, docs)
     problems += plan_problems(manifest, docs)
+    problems += number_problems(docs)
     problems += memory_problems(docs)
     if not any(not d["_meta"].get("warmup") for d in docs):
         problems.append("no measured process: nothing to report")
     manifest["_expected_processes"] = len(expected)
     return manifest, docs, problems
+
+
+def possible(doc: dict[str, Any], record: dict[str, Any]) -> bool:
+    """Whether a record can come from a measurement: no time and no count is negative, and what it says twice agrees,
+    branch→probe with its parts and the affected share with the changed distances."""
+    phases = [record.get(phase) for phase in PHASES if phase != "drop_ns" or doc["family"] == "stream"]
+    if not all(map(verify.whole, phases)) or record.get("mode") not in MODES.get(doc["method"], ()):
+        return False
+    total, n = record.get("branch_to_probe_ns"), doc["graph"]["vertices"]
+    if not verify.whole(total, 1) or total != sum(record[part] for part in PARTS):
+        return False
+    if doc["kind"] != "sssp":
+        return verify.whole(record.get("components"), 1) and record["components"] <= n
+    improved, changed, share = (record.get(key) for key in ("improved", "changed", "affected_fraction"))
+    if not verify.whole(improved) or not verify.whole(changed):
+        return False
+    return improved <= changed <= n and bool(share == changed / n)
+
+
+def accounted(doc: dict[str, Any], cohort: dict[str, Any]) -> bool:
+    """Whether the live bytes of a cohort agree with what was derived from them, and no branch shares more with the
+    baseline than it has."""
+    m, kept = cohort["memory"], len(cohort["records"]) if doc["family"] == "retain" else 0
+    try:
+        left = m["live_after_drop"] - m["live_before"]
+        derived = {"retained": kept, "leaked_after_drop": left}
+        if "retained_state_bytes" in m:
+            state = m["live_with_retained"] - m["live_after_release"]
+            derived |= {"retained_state_bytes": state, "residual_after_drop": left - m["harness_record_bytes"]}
+        else:  # schema 1 counted the harness's records as well
+            state = m["live_with_retained"] - m["live_before"]
+        derived["bytes_per_retained_sibling"] = state / kept if kept else 0
+        shares = []
+        for s in filter(None, cohort.get("sharing_samples") or []):
+            shares += [(s["graph_shared_leaves"], s["graph_leaves"]), (s["shared_buckets"], s["buckets"])]
+            shares += [(s["labels"]["shared_leaves"], s["labels"]["leaves"])] if s.get("labels") else []
+        return (
+            state >= 0
+            and all(m[key] == value for key, value in derived.items())
+            and all(verify.whole(shared) and shared <= count for shared, count in shares)
+        )
+    except (KeyError, TypeError):  # something is missing, or is no number
+        return False
+
+
+def number_problems(docs: list[dict[str, Any]]) -> list[str]:
+    """What the tables would print although no process can have measured it."""
+    problems = []
+    for d in docs:
+        tag, setup, peak = d["_meta"]["tag"], d["setup"], d["_meta"].get("peak_rss_bytes")
+        for key in ("ingest_ns", "first_index_ns", "base_live_bytes"):
+            if not verify.whole(setup.get(key), 1):
+                problems.append(f"{tag}: {key} {setup.get(key)!r}")
+        if peak is not None and not verify.whole(peak, 1):
+            problems.append(f"{tag}: peak RSS {peak!r}")
+        for c in d["cohorts"]:
+            if odd := sum(not possible(d, r) for r in c["records"]):
+                problems.append(f"{tag} cohort {c['cohort']}: {odd} records with impossible numbers")
+            if not accounted(d, c):
+                problems.append(f"{tag} cohort {c['cohort']}: impossible or contradictory sizes")
+    return problems
 
 
 def memory_problems(docs: list[dict[str, Any]]) -> list[str]:
@@ -185,14 +258,10 @@ def slot_problems(
 
 
 def scenario_identity(kind: str, record: dict[str, Any]) -> tuple[Any, ...]:
-    """What identifies the scenario a record measured. Schema 2 records carry a fingerprint of
-    the edits; schema 1 records are identified by their edit and commit counts and by the
-    oracle's view of the scenario (improved and changed distances, or the component count),
-    which every method and repetition of the same scenario shares."""
-    if "scenario_digest" in record:
-        return ("digest", record["scenario_digest"])
-    oracle = ("improved", "changed") if kind == "sssp" else ("components",)
-    return ("oracle", *(record.get(key) for key in ("edits", "commits", *oracle)))
+    """What identifies the scenario a record measured: its edit and commit counts and the
+    oracle's view of it (improved and changed distances, or the component count), which every
+    method and repetition of the same scenario shares, and in schema 2 a fingerprint of the edits."""
+    return (record.get("scenario_digest"), *oracle_identity(kind, record))
 
 
 def plan_problems(manifest: dict[str, Any], docs: list[dict[str, Any]]) -> list[str]:

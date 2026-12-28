@@ -5,6 +5,7 @@ mod common;
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use chronograph_core::query::{ColumnKind, column_kinds};
 use chronograph_core::{
     BigInt, Error, Graph, QueryResult, Rational, Snapshot, Value, execute, query,
 };
@@ -1291,6 +1292,114 @@ fn implicit_column_names_are_the_item_text() {
     g.add_node_with_attrs("a", [("x", Value::Int(1))]).unwrap();
     let r = run(&g.commit(""), "MATCH (n) RETURN n.x /* x */\nORDER BY n.x;");
     assert_eq!(r.columns, ["n.x"]);
+}
+
+/// In the rows a node is a text and a relationship a list of two, which other values can equal.
+#[test]
+fn the_statement_says_which_columns_hold_nodes_or_relationships() {
+    let ends = "MATCH (a)-[r]->(b)";
+    for (text, want) in [
+        // Variables of patterns, and their IDs.
+        (
+            "RETURN a, id(b), r, id(r), startNode(r), id(endNode(r))",
+            "nnrrnn",
+        ),
+        ("RETURN *", "nrn"),
+        ("OPTIONAL MATCH (b)-[q]->(c) RETURN c, q", "nr"),
+        (
+            "MATCH (b)-[p*1..2]->() RETURN p, p[0], endNode(last(p))",
+            "rrn",
+        ),
+        // A text that equals the ID of a node is not one.
+        ("RETURN a.kind, 'a', $p, a['kind'], labels(a)", "-----"),
+        (
+            "RETURN reverse(id(a)), id(a) + '', properties(a), [], null",
+            "-----",
+        ),
+        ("RETURN [a IN ['a'] | a], r.ends, weight(r), a = b", "----"),
+        // Lists of them and choices between them, as far as nothing else is among them.
+        (
+            "RETURN collect(a), collect(DISTINCT id(b)), collect(r), collect(id(r))",
+            "nnrr",
+        ),
+        (
+            "RETURN min(a), max(id(b)), count(a), size(collect(a))",
+            "nn--",
+        ),
+        (
+            "RETURN [a, id(b)], [a, b][0], [a, b][-1], [a, b][..1], head([a]), last([a]), tail([a])",
+            "nnnnnnn",
+        ),
+        ("RETURN [[r], null], [a, r], [a, 'a'], [a, $p][0]", "r---"),
+        (
+            "RETURN coalesce(a, b), coalesce(a, null), coalesce(a, 'a'), coalesce(r, a)",
+            "nn--",
+        ),
+        (
+            "RETURN CASE WHEN a = b THEN a ELSE b END, CASE a WHEN b THEN r END",
+            "nr",
+        ),
+        ("RETURN CASE WHEN a = b THEN a ELSE 'a' END", "-"),
+        // The ID of a relationship is a list: its elements are nodes, not relationships.
+        (
+            "RETURN id(r)[0], head(id(r)), id(r)[..1], tail([id(r)])",
+            "nnnr",
+        ),
+        ("UNWIND id(r) AS x RETURN x, collect(x), [id(r)]", "nnr"),
+        // As an element of another list, it is whole.
+        (
+            "RETURN collect(id(r))[0], head([id(r)]), [[id(r)]][0][0], [[id(r)]][0][0][1]",
+            "rrrn",
+        ),
+        (
+            "WITH collect(id(r)) AS rs UNWIND rs AS one RETURN one, one[1], rs[..1], last(rs)",
+            "rnrr",
+        ),
+        (
+            "RETURN coalesce(r, id(r)), [id(r), r], coalesce(id(r), [r]), coalesce(id(r), [r])[0]",
+            "rrr-",
+        ),
+        // What other clauses hand on, under any name.
+        (
+            "WITH a.kind AS a, b AS x, id(b) AS y, collect(r) AS rs UNWIND rs AS one \
+             WITH *, x AS z RETURN a, one, rs, x, y, z",
+            "-rrnnn",
+        ),
+        ("WITH 1 AS one RETURN one UNION MATCH (one) RETURN one", "-"),
+        ("RETURN a AS x UNION MATCH (b) RETURN id(b) AS x", "n"),
+        (
+            "RETURN r AS x UNION ALL MATCH ()-[q]->() RETURN id(q) AS x",
+            "r",
+        ),
+        ("RETURN a AS x UNION MATCH ()-[r]->() RETURN r AS x", "-"),
+        // A statement that changes the graph.
+        (
+            "CREATE (c)<-[q:T]-(a) MERGE (d {k: 1}) RETURN c, q, id(d)",
+            "nrn",
+        ),
+        ("SET a.k = 1", ""),
+    ] {
+        let params = BTreeMap::from([("p".to_string(), s("a"))]);
+        let text = format!("{ends} {text}");
+        let kinds = column_kinds(&text, &params).unwrap_or_else(|e| panic!("{text}: {e}"));
+        let kinds: String = kinds
+            .into_iter()
+            .map(|kind| match kind {
+                Some(ColumnKind::Node) => 'n',
+                Some(ColumnKind::Relationship) => 'r',
+                None => '-',
+            })
+            .collect();
+        assert_eq!(kinds, want, "{text}");
+    }
+    // A pattern without a match leaves what other clauses gave as it is.
+    let text = "WITH 'a' AS x, ['a', 'b'] AS r \
+                OPTIONAL MATCH (:None)-[r]->(x)-->(y) RETURN x, r, y";
+    let r = run(&one_edge(), text);
+    let list = Value::from(vec![s("a"), s("b")]);
+    assert_eq!(r.rows, [vec![s("a"), list, Value::Null]]);
+    let kinds = column_kinds(text, &BTreeMap::new()).unwrap();
+    assert_eq!(kinds, [None, None, Some(ColumnKind::Node)]);
 }
 
 #[test]

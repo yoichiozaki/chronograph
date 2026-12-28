@@ -531,6 +531,14 @@ merged = cg.merge(one, two, implied_nodes=True)
 assert merged.edges() == [("b", "c", 1)] and merged.nodes() == ["b", "c"]
 ```
 
+In RDF, an annotation of a triple is an element, too. A version [keeps it](rdf.md#the-mapping) in the
+edge of its triple if it is the only one there, and as triples of its own if there are several. It is the
+same annotation in both places: it comes and goes by itself, and what is left is kept as loading it
+would keep it ([merging versions](rdf.md#merging-versions) has the rule for conflicts). If there are
+several versions to start from, the base of a triple's edge follows from what they say about the triple
+together, and can be a value that none of them has. A graph without triple terms has no such elements, and
+nothing else changes for it.
+
 For versions in which no node stands alone, like those that `rdf.load_into` and `sparql.update` make,
 this holds:
 
@@ -540,7 +548,8 @@ this holds:
   commit gives that of its parent.
 - `merge_changes(ours, theirs)` equals `diff(ours, merge(ours, theirs))`, and `apply_diff` of it on a
   branch of `ours` gives the merge or its conflicts, with the option in all three. What is in conflict
-  does not count for the nodes that it lists.
+  does not count for the nodes that it lists, nor does an edge of a simple graph that is to go although
+  one of its attributes is in conflict or was added meanwhile.
 
 Nodes that stand alone can make a difference between the two orders of a merge. One that `ours` has
 stays, and one that `theirs` has kept without its last edge goes with that edge.
@@ -994,8 +1003,9 @@ keeps nodes in the order in which the lineage first saw their IDs: `copied_block
   such as `QueryResult`, pickle too. Everything else (a workspace, an index, SHACL shapes, an exact
   optimization result, a record such as `CommitInfo`) could not be loaded again, so `pickle.dumps`
   raises a `TypeError`, whatever the protocol. The values in a pickled diff, result or
-  [exception](#errors) keep every bit, too. (In a plain `dict` or `list`, Python's protocol 0 writes
-  every NaN as `nan`.)
+  [exception](#errors) keep every bit, too. Lists and dicts that a result or an exception shares with other
+  objects of the pickle are shared after loading as well. (In a plain `dict` or `list`, Python's protocol 0
+  writes every NaN as `nan`, also in one that such a result inside it shares.)
 - `copy.copy` and `copy.deepcopy` of snapshots, indexes, diffs, SHACL shapes, exact optimization
   results and the records `DatalogChanges`, `CommitInfo` and `GcReport` return the same object (they
   are immutable), also inside a container.
@@ -1099,10 +1109,12 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
   implied_nodes=False)` is a context manager around `publish`: the block edits a workspace branched
   from the tip, which is committed and published on a normal exit. If the ref does not exist, that is a
   new graph, directed unless `directed=False` and a multigraph if `multigraph=True`; otherwise the two
-  must match the tip when they are given (`InvalidValueError`). Nothing is written if
-  nothing changed or if the block raises; for a ref that does not exist, a block that neither edits
-  nor commits creates nothing (no ref, no object, and `snapshot` stays `None`), while a block that
-  commits explicitly, even an empty graph, creates the ref.
+  must match the tip when they are given (`InvalidValueError`). Nothing is written if the block raises, or
+  if it neither edits nor commits: then `snapshot` is the tip as it was. An edit counts although it changes
+  nothing, such as setting an attribute to the value that it has, and so does a commit without an edit: the
+  ref gets another commit with the same content. For a ref that does not exist, a block that neither edits
+  nor commits creates nothing (no ref, no object, and `snapshot` stays `None`), while a block that commits
+  explicitly, even an empty graph, creates the ref.
 - `publish` and `update` retry up to 1000 times when they keep losing races, then raise the last
   `RefConflictError`. Every ref update is atomic and linearizable; any number of threads, handles
   and processes may use one repository at once.
@@ -1127,10 +1139,10 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
   diverged (`NotFastForwardError` naming it), or a name that cannot be created beside the refs
   that are there, leaves **every** ref where it was; only commits were added. The moves are
   atomic one by one but not together: if another writer moves a ref between the check and the
-  moves, or the process stops, some refs may have moved and others not. Each of them holds a
-  whole history all the same: look at `refs()`, resolve what diverged and clone again, which
-  continues where it stopped. To switch between complete copies, clone into a fresh directory and
-  switch directories.
+  moves, or the copy is cancelled or its process ends, some refs may have moved and others not. Each
+  of them holds a whole history all the same: look at `refs()`, resolve what diverged and clone
+  again, which continues where it stopped. To switch between complete copies, clone into a fresh
+  directory and switch directories.
 - Durability: objects and refs are written to a temporary file, synced and renamed into place.
   On POSIX the directory is synced too, and so is the parent of every directory created (the
   repository, object fan-out directories, nested ref directories) and the directory of a deleted
@@ -1276,7 +1288,8 @@ histories that `compact_ref` has shortened stay stored until `gc` runs.
   into multigraphs, keys converted with `str`); node IDs must
   be strings unless `node_id` maps them (for example `node_id=str`; a mapping that is not
   one-to-one raises `DuplicateNodeError`). Weights must be integers. With `attributes=True` every
-  other node and edge attribute is copied (NumPy scalars and arrays become built-in values; `None`
+  other node and edge attribute is copied (NumPy scalars and arrays become built-in values, but times
+  are a `TypeError`; `None`
   values are skipped; graph-level attributes are not copied).
 - `to_networkx(snapshot, *, weight="weight")` returns a new `DiGraph` or `Graph` (`MultiDiGraph`
   or `MultiGraph` for a multigraph, with keys) with all attributes; weights go to the `weight` edge
@@ -1333,9 +1346,16 @@ that order. What a cell means depends on its column:
   `InvalidValueError`, like two columns with one name. A PyArrow table that was made from a data
   frame has the columns that it shows, except those of levels without a name (`Table.from_pandas`
   makes a column of a range only with `preserve_index=True`).
-- What pandas calls missing (`isna()`: `None`, `NaN`, `pandas.NA`) is no value, also within the lists and
-  dicts of a column of Python objects. Such a column gets one type: integers next to a float become the
-  equal floats, and other mixtures are a `TypeError`, as are sets, which have no order.
+- What pandas calls missing (`isna()`: `None`, `pandas.NA`, `NaT`, a `NaN` of any type of number) is no
+  value, also within the lists and dicts of a column of Python objects. In a column of an Arrow type, a
+  `NaN` is a value.
+- A column of Python objects gets one type, and so does every place within its cells: the items of all
+  lists there, and the values of all dicts for one key. An object counts as what it stands for: NumPy's
+  scalars as the equal `bool`, `int` or `float`, and lists, tuples and NumPy's arrays as lists. PyArrow's
+  scalars are a column of their type if all there have the same one, and otherwise objects, too. An integer
+  next to floats becomes the equal float. A `TypeError` names the column if there is no common type: for
+  other mixtures, for an integer next to floats that is equal to none, for sets, which have no order, and
+  for a dict with a key that is no string or with two keys of the same characters.
 - The labels of a `MultiIndex` keep their type if some rows have none, whereas a column or an index of
   NumPy's integers consists of floats in pandas already once an entry is missing. A name that is no
   string is read as text (`1` as `"1"`).
@@ -1378,12 +1398,24 @@ takes for an int (`operator.index`): one whose type has `__index__`, as NumPy's 
 holds for a bound in time, the position of a variable or constraint of a linear program (also as a key
 of a sparse row) and the estimates that a heuristic returns to A*. A `float` parameter takes one whose
 type has `__float__` or else `__index__`. An attribute of the object with such a name does not count.
+The annotations tell these parameters apart: `SupportsIndex`, `chronograph.typing.FloatInput`, and `int`
+or `float` for a number that must be one itself.
 The numbers in a graph, a query or a Datalog program (weights, attribute
 values, parameters, facts) must be `int` or `float` objects themselves; those of a [linear
 program](linear-programming.md) may also be what Python takes for an int, alone or as the parts of a
 `Fraction`. An instance of a subclass of
 `int` or `float` is the number it stores; methods such as `__int__` or `__lt__` that the subclass
 overrides are not asked.
+
+An instance of a subclass of `str` is likewise its characters, whatever its class says about equality,
+hashes or formatting. A constant of a class that inherits from `str` and `Enum`, an `rdflib.URIRef`
+and the plain text name the same node, also in `PageRankResult.score`, in the `column` of a result
+and as the keys of a mapping, and what is returned is always a plain `str`.
+
+The items of an iterable and the entries of a mapping are read one by one: each is converted, with
+everything in it, before the next one is asked for. So a generator, a sequence or a mapping of your own
+may make them all in one list, dict or number. A `dict` counts as it is when its reading begins, unless its
+class overrides `items()`: that method gives the entries then, as for every other mapping.
 
 | Situation | Rust `Error` | Python |
 |---|---|---|
@@ -1418,6 +1450,7 @@ overrides are not asked.
 | Approximate PageRank that needs more than 2³² pushes | `LimitExceeded(message)` | `LimitExceededError` (`OverflowError`) |
 | Conflicting change set or merge | `MergeConflict(conflicts)` | `MergeConflictError` (`ValueError`; `.conflicts`) |
 | Merge of branches that merged each other about 100 times and both changed one element each time, without a conflict | `LimitExceeded(message)` | `LimitExceededError` (`OverflowError`) |
+| Library function with a dense matrix that there is no memory for | `LimitExceeded(message)` | `LimitExceededError` (`OverflowError`) |
 | Change sets that do not compose (`Diff.then`) | `IncompatibleDiffs` | `InvalidValueError` (`ValueError`) |
 | Commit that does not apply during `rebase` or `amend` | `ReplayConflict { version, conflicts }` | `ReplayConflictError` (`MergeConflictError`; `.version_id`, `.conflicts`) |
 | Path that is not a repository, file-system failure, unreachable remote, wrong token | `Io { path, message }` | `RepositoryError` (`OSError`) |
@@ -1495,12 +1528,18 @@ an [extension](extension.md), call `cancel::poll`.
   one after the other stops between two of them; a block in Python does not refuse them. Statements
   compute what they change, so they can be stopped, and are undone then as after an error:
   `execute`, SPARQL updates, `load_into` and `append_into` of RDF, `ontology.integrate` and
-  `apply_diff`. Functions that build a new version, such as `from_edges`, can be stopped at any time.
+  `apply_diff`. In Python, the rows of `execute` become objects before the workspace changes, so that
+  a Ctrl+C while they are made leaves it as it was, too. Functions that build a new version, such as
+  `from_edges`, can be stopped at any time. An iterator that they were reading has lost what they had
+  read by then, and nothing more.
 - **A repository stays whole.** Operations on a [repository](#repositories) stop between two files
-  or in a wait (for a lock, for a server), never in the middle of a file or of moving a ref. A
-  transfer that was stopped leaves commits that no ref reaches, like one whose connection broke, and
-  the next one goes on from there. A `push` that was waiting for the answer to its last request
-  cannot know whether the server moved the ref: ask the remote.
+  or in a wait (for a lock, for a server), never in the middle of a file or of moving a ref. One that
+  was waiting for a lock when it was cancelled changes nothing, also if the lock is free by the time
+  that it notices. A transfer that was stopped leaves commits that no ref reaches, like one whose
+  connection broke, and the next one goes on from there; a clone may have moved some refs and others
+  not. A garbage collection has deleted some of the commits, the newest first, and the next one
+  deletes the rest. A `push` that was waiting for the answer to its last request cannot know whether the
+  server moved the ref: ask the remote.
 - **How soon.** The loops of the library look at the token several times per millisecond, and a call
   in the main thread of Python looks for signals every 50 milliseconds. What cannot be divided comes
   on top: allocating much memory, releasing the Python objects of an unfinished result, and one call

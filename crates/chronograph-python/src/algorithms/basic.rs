@@ -4,13 +4,12 @@ use std::cell::RefCell;
 
 use chronograph_core as core;
 use core::algorithms as alg;
-use core::cancel::shield;
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyString};
 
 use super::{Out, ToPy, ids, one_or_many, opt_id, refs};
-use crate::cancel::Compute;
+use crate::cancel::{Compute, program};
 use crate::{IntoPyResult, PySnapshot, arg, check_id, exc, type_name};
 
 // ---------------------------------------------------------------------------------------------
@@ -327,12 +326,10 @@ fn astar(
     let goal = PyString::new(py, &t);
     let failure: RefCell<Option<PyErr>> = RefCell::new(None);
     let mut estimate = |node: &str| -> core::Result<u128> {
-        shield(|| h.call1((node, &goal)))
-            .and_then(|x| heuristic_value(&x))
-            .map_err(|e| {
-                *failure.borrow_mut() = Some(e);
-                core::Error::InvalidArgument("the heuristic failed".into())
-            })
+        program(|_| heuristic_value(&h.call1((node, &goal))?)).map_err(|e| {
+            *failure.borrow_mut() = Some(e.into());
+            core::Error::InvalidArgument("the heuristic failed".into())
+        })
     };
     let found = py.compute_attached(|| alg::astar_path(&g, &s, &t, weighted, &mut estimate))?;
     if let Some(e) = failure.into_inner() {

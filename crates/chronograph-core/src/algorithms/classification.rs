@@ -1,10 +1,11 @@
 //! Node classification by label propagation over the graph (Zhu, Ghahramani and Lafferty's
 //! harmonic function; Zhou et al.'s local and global consistency), as in NetworkX.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::frozen::Frozen;
-use super::{NodeMap, check_probability, require_undirected, to_map};
+use super::{NodeMap, check_dense, check_probability, require_undirected, to_map};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 
@@ -19,18 +20,15 @@ fn classes(g: &Frozen, labels: &[(&str, &str)]) -> Result<Classes> {
         given[g.index(node)?] = Some(label);
     }
     let mut names: Vec<Arc<str>> = Vec::new();
+    let mut number: HashMap<&str, usize> = HashMap::new();
     let mut class = vec![None; g.n()];
-    for v in 0..g.n() {
-        g.tick_by(1 + names.len() / 32);
-        if let Some(label) = given[v] {
-            let c = match names.iter().position(|x| &**x == label) {
-                Some(c) => c,
-                None => {
-                    names.push(label.into());
-                    names.len() - 1
-                }
-            };
-            class[v] = Some(c);
+    for (label, class) in given.into_iter().zip(&mut class) {
+        g.tick();
+        if let Some(label) = label {
+            *class = Some(*number.entry(label).or_insert_with(|| {
+                names.push(label.into());
+                names.len() - 1
+            }));
         }
     }
     if names.is_empty() {
@@ -108,6 +106,8 @@ pub fn harmonic_function(
     require_undirected(&g)?;
     let (class, names) = classes(&g, labels)?;
     let k = names.len();
+    // The scores of two rounds and what each round starts from.
+    check_dense(g.n(), k, 3 * size_of::<f64>())?;
     let adj = rows(&g, weighted);
     let p: Vec<Vec<(usize, f64)>> = adj
         .iter()
@@ -152,6 +152,8 @@ pub fn local_and_global_consistency(
     check_probability("alpha", alpha)?;
     let (class, names) = classes(&g, labels)?;
     let k = names.len();
+    // The scores of two rounds and what each round starts from.
+    check_dense(g.n(), k, 3 * size_of::<f64>())?;
     let adj = rows(&g, weighted);
     let scale: Vec<f64> = adj
         .iter()

@@ -50,7 +50,8 @@ Versioned knowledge graphs, live queries and exact optimization
   `implied_nodes=True` tells `Graph.apply_diff`, `merge`, `merge_changes`, `rebase`, `amend`, `revert`,
   `Repository.publish` and `Repository.transaction` that nodes are implied by their edges, as the terms of
   RDF are by their triples. Then what the two sides have done with triples and their annotations decides,
-  a conflict is always about one triple, and `rdf.serialize` can write every result. Without it, a branch
+  each annotation comes and goes by itself wherever a version keeps it (#687), a conflict is always about
+  one triple, and `rdf.serialize` can write every result. Without it, a branch
   that used a term whose last triple another branch had deleted was a conflict, and a term of which each
   branch had deleted another one of the last two triples was left without any. Always pass it for RDF.
   `Repository.transaction` starts a multigraph, which RDF needs, for a ref that does not exist yet if it
@@ -183,7 +184,9 @@ Versioned knowledge graphs, live queries and exact optimization
   by themselves: the first lookup builds one, and it then follows writes, commits and branches as a
   persistent tree. Rows, their order and errors are unchanged. On 20,000 nodes a lookup takes 5 to
   30 µs instead of 2 to 35 ms, and merging 1,000 rows 2.5 ms instead of 1.9 s
-  ([measurements](docs/performance.md#lookups-by-property-and-label)) (#269).
+  ([measurements](docs/performance.md#lookups-by-property-and-label)). `IN` puts a list into a set
+  once instead of going through it for every row, and rows share a list from an earlier clause
+  instead of each having a copy (#269, #688).
 - `cg.query` (and `execute`) read with `WITH` (projection, aggregation, `WHERE`, `ORDER BY`,
   `SKIP`, `LIMIT`), `UNWIND`, `OPTIONAL MATCH`, `UNION` and `UNION ALL`, `CASE`, list
   comprehensions, slices, the quantifiers `all` / `any` / `none` / `single`, label tests
@@ -365,13 +368,15 @@ Versioned knowledge graphs, live queries and exact optimization
   result, and nothing has changed: a statement that was stopped is undone, and a repository is whole.
   Rust: `chronograph_core::cancel` (`CancelToken`, `run`, `run_while`, `shield`, `poll`) and
   `Error::Cancelled`.
-- **Verification in 0.5**: 230 new mutation controls (282 in all), each caught by a named test, and
+- **Verification in 0.5**: 241 new mutation controls (293 in all), each caught by a named test, and
   a check in the quick profile that every one of them still applies to the sources; a time limit for every
   step, which ends all its processes and keeps its output;
   the W3C RDF, RDFC-1.0, SHACL and SPARQL test suites and an openCypher TCK subset vendored with
   their notices; rdflib, owlrl, pyshacl and SciPy (HiGHS) as pinned test-only oracles.
 - WebAssembly: `content`, `query` and `execute` take `"typed": true`, with which integral floats come
   back as floats (`Float64`), so that `1.0` and `1` can be told apart and sent back unchanged.
+- WebAssembly: `query` and `execute` say in `kinds` which columns hold nodes or relationships, which are
+  strings and lists like others in the rows (#686).
 - The Playground edits multigraphs (#420): it lists the parallel edges of a pair with their keys,
   weights and attributes, adds, changes and removes them one by one, and counts them apart from the
   connected pairs that the algorithms see. A timetable with several services per route is a new
@@ -494,7 +499,9 @@ Versioned knowledge graphs, live queries and exact optimization
   metadata and compatibility tags with what the project declares, header by header. Refreshing a
   vendored W3C test suite replaces it as a whole or not at all.
 - **Benchmarks no longer report what they did not measure**: `scripts/bench_library.py` refuses an
-  `--only` that names no case, and runs in which a process misses a case or a repetition.
+  `--only` that names no case, and runs in which a process misses a case or a repetition. A run ends with
+  the SHA-256 sums of its raw data, and the reports (`bench_report.py`, and `--report` of the others) refuse
+  files that have changed since, and times, sizes and counts that are impossible or contradict each other.
   `chronograph-bench storage --edits 1` applies one edit in the `mixed` cohort, not two, and the
   command refuses settings that measure nothing (`--scenarios 0`) or something else than was asked for
   (another method, cohorts of the other kind, flags that it ignores). The benchmarks of the demos refuse
@@ -534,6 +541,10 @@ Versioned knowledge graphs, live queries and exact optimization
   process. The generators admit `2**32 - 2` nodes, as many as a version holds, and no longer one
   more. `balanced_tree`, `binomial_tree` and `hypercube_graph` raise the same error for more, not
   `InvalidValueError`, and the last two are no longer limited to `2**20` nodes (#534).
+  Functions with a dense matrix (layouts, spectra, communicability, resistances, tours and others),
+  `non_edges`, and scores and distances of all pairs raise it, too, if there is no memory for that.
+  They ended the process, for example `spring_layout` of 150,000 nodes (#680). `non_edges` returns a
+  `Result` in Rust.
 - **Layouts** return finite coordinates up to the largest finite `scale` and raise `InvalidValueError`
   for a `scale`, `center`, `rotate` or `aspect_ratio` that is not finite (they returned `NaN`).
 - **Regular expressions** (`REGEX` and `REPLACE`, `sh:pattern`, `chronograph_core::regex`) are safe
@@ -640,6 +651,25 @@ Versioned knowledge graphs, live queries and exact optimization
   list or dict again and again gave the answer to another program (#387). The `repr` of a result
   gives the size of a number of more than 256 bits instead of its digits; it raised `ValueError`
   for one of more than 4,300 digits, in a notebook after every such solution (#425).
+- **Python: mappings that make their values when they are asked for them.** Each value of attributes, query
+  parameters, sparse rows of a linear program and the arguments of algorithms is converted before the next
+  one is asked for. A mapping that made all of them in one object gave every key the last value, and so
+  a linear program another optimum (#639). Sequences of your own in the attributes of `from_edges` had
+  that defect, too (#677), and for a list that contains itself twice the import never ended. A `dict` whose
+  class overrides `items()` is what that gives, wherever a mapping is taken (#695).
+- **Python: annotations of numbers** say what the functions take. Nearly everywhere a type checker refused
+  NumPy's numbers and whatever else stands for an `int` or a `float`. A size, a limit, a seed, a timestamp,
+  a position or a bound in time is `SupportsIndex` now, and a number to calculate with is
+  `chronograph.typing.FloatInput`. Weights stay `int`, and the types of results are the same (#638).
+- **Python: names of classes of their own.** `PageRankResult.score` and `column` of all results looked a name
+  up as its class compares, not by its characters. `rdflib`'s IRIs and variables were not found, and a
+  class that ignores case got the value of another node or column. `rdf.edge_key` with a graph wrote
+  `Vocabulary.KNOWS` for a constant of a class of `str` and `Enum`, and of two parameters, prefixes or
+  attributes whose names are equal for their class one was dropped where the mapping is no `dict` (#647).
+- **Python: attributes that contain themselves** in NumPy's arrays of objects without a dimension are an
+  `InvalidValueError` in `from_networkx`, like all others. They were a `RecursionError` or a `TypeError` (#678).
+- **Python: times of NumPy** in `from_networkx(..., attributes=True)` are a `TypeError`, like those of Python.
+  Some had become a bare integer, such as the nanoseconds since 1970 of a `datetime64[ns]` (#694).
 - `examples/constellation.py` runs for any number of `--seconds`. From 130 on it ended with
   `StopIteration`, because it no longer had the version it goes back to at the end (#385).
 - The tests of the command-line server pass in UTF-8 mode on a Windows with another code page: they
@@ -702,7 +732,14 @@ Versioned knowledge graphs, live queries and exact optimization
   of a lane no longer drop the focus (#418), and rows of tables that only a click could choose have a
   link or a button. A negative `--budget` and a `--density` that is not a
   positive finite number are usage errors, and `Params` refuses them too; they made reports of plans
-  that nobody could build, or tracebacks (#393). The *Plan* view calls a portfolio the best one only
+  that nobody could build, or tracebacks (#393). `Params` also refuses what is no number of the right
+  kind, such as a seed of 0.5 or `True`, whose report the command line could not make again (#657).
+  `lab.comparable` gives what two reports with the same parameters have in common: all but the timings
+  and, which the guide had not said, the lineage numbers in the version IDs (#658).
+  The *History* view draws every quarter on the network of its time. It marked the changes on the map of
+  today: a ferry was missing in the two quarters in which it still carried 489 pallets a day, and a
+  depot and a plant stood there before they opened (#667).
+  The *Plan* view calls a portfolio the best one only
   where the search has proved it; after a search that stopped, or without one (`--exact-limit 0`), it
   gives a bound (#490). It says for which share of the hazards a sample stands that leaves strata out
   (`--plan-floor 0`), where it promised all of them (#509). Its tables scroll in frames of their own on a
@@ -716,9 +753,13 @@ Versioned knowledge graphs, live queries and exact optimization
   the events, not of the demand (#607). The greedy planner and the lazy one are compared by what each
   evaluated after the projects on their own, which only one of the two numbers had left out (#603), and
   the diagram of the portfolio counts the merges that the greedy planner tried, not those of the whole
-  run (#604). Samples with a single event in a stratum have no standard error, in the report (`null`) and
-  on the page, where it was ±0 (#606). The *Engine* view gives the whole command that makes the report
-  again, with every digit of the seed, which was rounded beyond 2^53 (#605); `--top-events` is a new option.
+  run (#604). A loss that comes exactly once in a return period is the loss of that period: rounding had
+  put its rate below the threshold, and one report gave 875 pallet-days for two years instead of 3,072
+  (#670). The chart of the *Annual* view draws every step of its curve; it had half of them, and its
+  100-year losses were 14% below those of the table under it (#669). Samples with a single event in a
+  stratum have no standard error, in the report (`null`) and on the page, where it was ±0 (#606). The
+  *Engine* view gives the whole command that makes the report again, with every digit of the seed, which
+  was rounded beyond 2^53 (#605); `--top-events` is a new option.
 - **Constellation.** Every version that the page counts as open can be opened. Several changes can fall
   into one microsecond, and a moment stands only for the last of them: of the 102,568 versions of the
   first minute, 2,881 could not be reached. Versions now have numbers, to type or to step through with
@@ -747,8 +788,8 @@ Versioned knowledge graphs, live queries and exact optimization
   `1` (#404).
   IDs and keys reach the engine as they were entered, spaces, line breaks and the empty key included;
   a text that starts with a quote is read as a JSON string (#378, #382).
-  A file that takes long to read no longer replaces a graph that was opened or edited in the meantime
-  (#421, #564).
+  A file that takes long to read no longer replaces a graph that was opened or edited in the meantime,
+  nor one whose forms are in use, whether or not what they hold is accepted (#421, #564, #629).
   A mistake in a new live index no longer ends the current one (#379).
   The tools are tabs with names and arrow keys (#381).
   Versions, nodes, edges and their history can be reached from the keyboard and, through lists, on
@@ -760,7 +801,8 @@ Versioned knowledge graphs, live queries and exact optimization
   New nodes appear in the middle of what the user sees, one beside the other. The first one was
   outside of the canvas on a phone, a very low canvas shrank the graph to a point, and a look at a
   graph that an algorithm had built moved the nodes of the former one. A node that is dragged, or a
-  view that is zoomed, while a layout moves the nodes stays as the user left it (#565).
+  view that is zoomed, while a layout moves the nodes stays as the user left it (#565). A node that is
+  staged again after it was discarded is a new one, where it had come back out of sight (#671).
   `dominator_tree` marks the arcs from each dominator, where it marked those that lead back; pairs that
   a result names without an edge, such as distant dominators and likely links, are dotted lines (#566).
   "Use selection" takes the selected nodes as they are: the ends of a loop as well, and also for
@@ -769,8 +811,17 @@ Versioned knowledge graphs, live queries and exact optimization
   A query or algorithm that fails no longer stands beside the answer, the time and the marks of the
   one before, and an answer says which question it is about once the fields ask for another. Another
   graph starts without the errors, arguments and names that belonged to the last one (#569).
-  A graph that is shown as a whole stays so when the window changes its size, and a table of the
-  largest values no longer begins with NaN.
+  Arguments that the page proposes can be run as they stand after another version or graph is viewed:
+  the nodes in them are those of the graph on display, and the one that `is_isomorphic` compares with
+  stays as long as they name it, where a second run had found it released (#631).
+  Only what gives nodes a number is drawn and ranked as such: a census of triads was, too, if the graph
+  had nodes with the names of all kinds of triads (#632). `hits` has a table of the authorities.
+  A query marks the nodes and edges that it returns, those in lists included, and no longer a node whose
+  ID only equals a text in the rows (#686).
+  The guaranteed error bound of a PageRank index is rounded up; it could be shown too small (#690).
+  A graph that is shown as a whole stays so when the window changes its size or another version is
+  viewed, and a table of the largest values no longer begins with NaN.
+  Zooming out goes as far as the whole graph needs; below a scale of 0.1 it had zoomed in (#685).
 - **Interactive demo.** Versions and shortest paths can be chosen from the keyboard, in the graph or
   from a list, and the page says which version and path it shows (#388).
 - The error for single-edge edits of a multigraph had a line break and spaces in the middle.

@@ -1,13 +1,12 @@
 //! Bindings of the incremental whole-graph measures: ``PageRankIndex`` and ``LocalIndex``.
 
 use chronograph_core as core;
-use core::cancel::shield;
 use pyo3::prelude::*;
 use pyo3::pyclass::{PyTraverseError, PyVisit};
 use pyo3::types::PyDict;
 
 use crate::attrs::{to_value, value_to_py};
-use crate::cancel::{Compute, Objects, dict};
+use crate::cancel::{Compute, Failure, Objects, dict, program};
 use crate::{IntoPyResult, PySnapshot, arg, cannot_pickle, check_id, exc, to_py_err};
 
 /// Dynamic PageRank of one version (see ``pagerank_index``). Immutable; ``at(target)`` returns
@@ -134,43 +133,24 @@ pub(crate) fn pagerank_index(
     Ok(PyPageRankIndex { inner })
 }
 
-/// Failure of a local function: chronograph's own or the Python function's exception.
-enum Failure {
-    Core(core::Error),
-    Python(PyErr),
-}
-
-impl From<core::Error> for Failure {
-    fn from(e: core::Error) -> Self {
-        Failure::Core(e)
-    }
-}
-
-fn raise(f: Failure) -> PyErr {
-    match f {
-        Failure::Core(e) => to_py_err(e),
-        Failure::Python(e) => e,
-    }
-}
-
 /// Calls ``function(snapshot, node)`` and converts the result to an attribute value (or `Null`
 /// for None), nested at most as deep as an attribute value may be (InvalidValueError).
 fn call(
-    py: Python<'_>,
     function: &Py<PyAny>,
     snapshot: &Py<PySnapshot>,
     node: &str,
 ) -> Result<core::Value, Failure> {
-    let out = shield(|| function.bind(py).call1((snapshot.clone_ref(py), node)))
-        .map_err(Failure::Python)?;
-    let value = to_value(&out, 0).map_err(Failure::Python)?;
-    if value.depth() > core::MAX_VALUE_DEPTH {
-        return Err(Failure::Python(exc::InvalidValueError::new_err((format!(
-            "invalid argument: attribute values may nest at most {} levels deep",
-            core::MAX_VALUE_DEPTH
-        ),))));
-    }
-    Ok(value)
+    program(|py| {
+        let out = function.bind(py).call1((snapshot.clone_ref(py), node))?;
+        let value = to_value(&out, 0, &Objects::default())?;
+        if value.depth() > core::MAX_VALUE_DEPTH {
+            return Err(exc::InvalidValueError::new_err((format!(
+                "invalid argument: attribute values may nest at most {} levels deep",
+                core::MAX_VALUE_DEPTH
+            ),)));
+        }
+        Ok(value)
+    })
 }
 
 /// One value per node of a local function, maintained along versions (see ``local_index``).
@@ -191,10 +171,8 @@ impl PyLocalIndex {
                 inner: target.inner.clone(),
             },
         )?;
-        let value = |_: &core::Snapshot, node: &str| call(py, &self.function, &view, node);
-        let inner = py
-            .compute_attached(|| self.inner.at(&target.inner, value))?
-            .map_err(raise)?;
+        let value = |_: &core::Snapshot, node: &str| call(&self.function, &view, node);
+        let inner = py.compute_attached(|| self.inner.at(&target.inner, value))??;
         Ok(PyLocalIndex {
             inner,
             function: self.function.clone_ref(py),
@@ -338,9 +316,8 @@ pub(crate) fn local_index(
             inner: snapshot.inner.clone(),
         },
     )?;
-    let value = |_: &core::Snapshot, node: &str| call(py, &function, &view, node);
-    let inner = py
-        .compute_attached(|| core::LocalIndex::build(&snapshot.inner, radius, value))?
-        .map_err(raise)?;
+    let value = |_: &core::Snapshot, node: &str| call(&function, &view, node);
+    let inner =
+        py.compute_attached(|| core::LocalIndex::build(&snapshot.inner, radius, value))??;
     Ok(PyLocalIndex { inner, function })
 }

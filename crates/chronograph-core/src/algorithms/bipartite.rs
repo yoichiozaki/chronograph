@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use super::frozen::Frozen;
 use super::{Edge, Halves, NodeMap, new_snapshot, require_undirected, to_ids, to_map};
+use crate::cancel::Large;
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 
@@ -406,7 +407,7 @@ pub fn bipartite_projected_graph(
         inside[v] = true;
     }
     let mut count = vec![0u64; g.n()];
-    let mut edges = Vec::new();
+    let mut edges = Large::new(Vec::new());
     for &u in &keep {
         let mut touched = Vec::new();
         for &x in g.out(u) {

@@ -8,10 +8,11 @@ absence into a failure.
 
 from __future__ import annotations
 
+import itertools
 import os
 import random
 import unittest
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping, Sequence
 from types import MappingProxyType
 from typing import Any
 from unittest import mock
@@ -164,6 +165,8 @@ class EdgeLists(unittest.TestCase):
         expected = [{"i": i, "seen": list(range(i + 1)), "inner": {"last": i}} for i in range(3)]
         cyclic: list[Any] = []
         cyclic.append(cyclic)
+        twice: list[Any] = []  # copies of all its levels would be 2**33 lists
+        twice.extend([twice, twice])
         for multigraph in (False, True):
             for chunk in (1, 2, 1_000_000):
                 with self.subTest(multigraph=multigraph, chunk=chunk), mock.patch.object(_interop, "_CHUNK", chunk):
@@ -180,9 +183,57 @@ class EdgeLists(unittest.TestCase):
                 self.assertEqual(
                     s.parallel_edge("a", "b", "0")[1] if multigraph else s.edge_attrs("a", "b"), {"k": deepest}
                 )
-                for value in ([deepest], cyclic):
+                for value in ([deepest], cyclic, twice, {"x": twice}):
                     with self.assertRaises(cg.InvalidValueError):
                         cg.from_edges([("a", "b", 1, {"k": value})], multigraph=multigraph)
+
+    def test_from_edges_copies_what_a_container_makes_before_it_makes_more(self) -> None:
+        """A sequence or a mapping can give its values one after the other in one list. The oracle is the
+        same edge added directly."""
+        buffer = [-1]
+
+        def readings(self: object = None) -> Iterator[list[int]]:
+            for i in range(3):
+                buffer[0] = i
+                yield buffer
+
+        class Readings(Sequence[Any]):
+            def __len__(self) -> int:
+                return 3
+
+            def __getitem__(self, i: Any) -> Any:
+                buffer[0] = range(3)[i]
+                return buffer
+
+        class Table(Mapping[str, Any]):
+            def __len__(self) -> int:
+                return 3
+
+            def __iter__(self) -> Iterator[str]:
+                return iter("012")
+
+            def __getitem__(self, key: str) -> Any:
+                buffer[0] = int(key)
+                return buffer
+
+        values = {
+            "sequence": Readings(),
+            "iterator of a sequence": type("Own", (Readings,), {"__iter__": readings})(),
+            "list": type("Own", (list,), {"__iter__": readings})([[7], [8], [9]]),
+            "tuple": type("Own", (tuple,), {"__iter__": readings})(([7], [8], [9])),
+            "mapping": Table(),
+            "dict": type("Own", (dict,), {"items": lambda self: zip("012", readings(), strict=True)})(x=[7]),
+            "within others": [{"x": Readings()}, (Table(),)],
+        }
+        for (name, value), multigraph in itertools.product(values.items(), (False, True)):
+            with self.subTest(name, multigraph=multigraph):
+                graph = cg.Graph(multigraph=multigraph)
+                graph.add_nodes(["u", "v"])
+                (graph.add_parallel_edge if multigraph else graph.add_edge)("u", "v", 1, {"k": value})
+                imported = cg.from_edges([("u", "v", 1, {"k": value})], multigraph=multigraph)
+                self.assertEqual(imported.to_bytes(), graph.commit().to_bytes())
+                read = imported.parallel_edge("u", "v", "0")[1] if multigraph else imported.edge_attrs("u", "v")
+                self.assertRegex(str(read), r"\[0\].*\[1\].*\[2\]")
 
     def test_from_edges_fails_on_late_invalid_input(self) -> None:
         def rows(last: Any) -> Iterator[Any]:
@@ -268,6 +319,37 @@ class NetworkX(unittest.TestCase):
             u, v = f"v{rng.randrange(60):03}", f"v{rng.randrange(60):03}"
             g.add_edge(u, v, weight=rng.randint(0, 20))
         return g
+
+    def test_conversions_can_be_stopped_in_the_middle(self) -> None:
+        """Their loops are written in Python, but whoever calls them calls the library."""
+        graph = nx.path_graph(20_000)
+        token = cg.CancellationToken()
+        read = 0
+
+        def name(node: int) -> str:
+            nonlocal read
+            read += 1
+            if read == 100:
+                token.cancel()
+            return str(node)
+
+        with self.assertRaises(cg.ComputationCancelledError), cg.cancellation(token):
+            cg.from_networkx(graph, node_id=name)
+        self.assertLess(read, 5_000)
+        snapshot = cg.from_networkx(graph, node_id=str)
+        token = cg.CancellationToken()
+
+        class Late(nx.Graph):  # type: ignore[misc, type-arg, unused-ignore]
+            def add_nodes_from(self, nodes: Any, **attributes: Any) -> None:
+                token.cancel()
+                super().add_nodes_from(nodes, **attributes)
+
+        with (
+            mock.patch.object(nx, "Graph", Late),
+            self.assertRaises(cg.ComputationCancelledError),
+            cg.cancellation(token),
+        ):
+            cg.to_networkx(snapshot)
 
     def test_round_trip(self) -> None:
         def canonical(graph: Any) -> set[tuple[str, str, int]]:

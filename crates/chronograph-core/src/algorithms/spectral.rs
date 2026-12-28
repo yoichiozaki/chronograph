@@ -21,7 +21,7 @@ use super::components::weak_components;
 use super::frozen::Frozen;
 use super::laplacian::{Modes, modes};
 use super::portable::{dot, hypot, times_pow2};
-use super::{NodeMap, not_connected, require_nodes, require_undirected, to_ids, to_map};
+use super::{NodeMap, not_connected, require_nodes, require_undirected, square, to_ids, to_map};
 use crate::cancel::Ticker;
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
@@ -181,22 +181,23 @@ fn weight(weighted: bool, w: u64) -> f64 {
     if weighted { w as f64 } else { 1.0 }
 }
 
-/// Dense adjacency (self-loops on the diagonal) of an undirected graph.
-fn adjacency(g: &Frozen, weighted: bool) -> Vec<f64> {
+/// Dense adjacency (self-loops on the diagonal) of an undirected graph, if there is memory for `count`
+/// such matrices.
+fn adjacency(g: &Frozen, weighted: bool, count: usize) -> Result<Vec<f64>> {
     let n = g.n();
-    let mut a = vec![0.0; n * n];
+    let mut a = square(n, 0.0, count)?;
     for (u, v, w) in g.edge_list() {
         let x = weight(weighted, w);
         a[u * n + v] = x;
         a[v * n + u] = x;
     }
-    a
+    Ok(a)
 }
 
 /// The rows and columns of [`adjacency`] that belong to `nodes` (ascending).
-fn adjacency_among(g: &Frozen, nodes: &[usize], weighted: bool) -> Vec<f64> {
+fn adjacency_among(g: &Frozen, nodes: &[usize], weighted: bool, count: usize) -> Result<Vec<f64>> {
     let k = nodes.len();
-    let mut a = vec![0.0; k * k];
+    let mut a = square(k, 0.0, count)?;
     for (i, &u) in nodes.iter().enumerate() {
         for (&v, &w) in g.out(u).iter().zip(g.out_w(u)) {
             if let Ok(j) = nodes.binary_search(&(v as usize)) {
@@ -204,7 +205,7 @@ fn adjacency_among(g: &Frozen, nodes: &[usize], weighted: bool) -> Vec<f64> {
             }
         }
     }
-    a
+    Ok(a)
 }
 
 /// Connected components, or with `weighted` those that the edges of positive weight make: an
@@ -258,7 +259,8 @@ fn require_linked(g: &Frozen, weighted: bool) -> Result<()> {
 /// `D` the row sums of `A` (self-loops included), as NetworkX builds them.
 fn laplacian_modes(g: &Frozen, nodes: &[usize], weighted: bool, normalized: bool) -> Result<Modes> {
     let k = nodes.len();
-    let a = adjacency_among(g, nodes, weighted);
+    // The factorization turns it into a second one.
+    let a = adjacency_among(g, nodes, weighted, 2)?;
     let scale: Vec<f64> = (0..k)
         .map(|i| {
             let degree: f64 = a[i * k..][..k].iter().sum();
@@ -295,7 +297,8 @@ pub fn laplacian_spectrum(
 pub fn adjacency_spectrum(snapshot: &Snapshot, weighted: bool) -> Result<Vec<f64>> {
     let g = snapshot.frozen();
     require_undirected(&g)?;
-    Ok(symmetric_eigenvalues(&adjacency(&g, weighted), g.n()))
+    // The eigenvalues are found in a copy.
+    Ok(symmetric_eigenvalues(&adjacency(&g, weighted, 2)?, g.n()))
 }
 
 /// Algebraic connectivity: the second smallest Laplacian eigenvalue, with a small relative error.
@@ -373,18 +376,19 @@ pub fn spectral_ordering(
 
 /// The diagonal of `exp(A)` for the unweighted adjacency matrix with self-loops as 1 (as
 /// NetworkX's communicability measures use it), infinite where it exceeds the largest `f64`.
-fn closed_walks(g: &Frozen) -> Vec<f64> {
+fn closed_walks(g: &Frozen) -> Result<Vec<f64>> {
     let mut out = vec![0.0; g.n()];
     // Component by component: the walks of a dense one do not drown those of the others.
     for nodes in weak_components(g) {
         // exp(A) is the square of the symmetric exp(A / 2), so its diagonal sums the squares of
         // the rows.
-        let (half, e) = nonnegative_expm_root(&adjacency_among(g, &nodes, false), nodes.len(), 1);
+        let a = adjacency_among(g, &nodes, false, 3)?;
+        let (half, e) = nonnegative_expm_root(&a, nodes.len(), 1);
         for (row, &v) in half.chunks_exact(nodes.len()).zip(&nodes) {
             out[v] = times_pow2(dot(row, row), 2 * e);
         }
     }
-    out
+    Ok(out)
 }
 
 /// Subgraph centrality (Estrada): the diagonal of `exp(A)`, the weighted count of closed walks
@@ -393,7 +397,7 @@ fn closed_walks(g: &Frozen) -> Vec<f64> {
 pub fn subgraph_centrality(snapshot: &Snapshot) -> Result<NodeMap<f64>> {
     let g = snapshot.frozen();
     require_undirected(&g)?;
-    let walks = closed_walks(&g);
+    let walks = closed_walks(&g)?;
     if walks.iter().any(|x| x.is_infinite()) {
         return Err(Error::Overflow("subgraph centrality"));
     }
@@ -405,7 +409,7 @@ pub fn subgraph_centrality(snapshot: &Snapshot) -> Result<NodeMap<f64>> {
 pub fn estrada_index(snapshot: &Snapshot) -> Result<f64> {
     let g = snapshot.frozen();
     require_undirected(&g)?;
-    let total = closed_walks(&g).iter().fold(0.0, |sum, x| sum + x);
+    let total = closed_walks(&g)?.iter().fold(0.0, |sum, x| sum + x);
     if total.is_infinite() {
         return Err(Error::Overflow("Estrada index"));
     }
@@ -536,7 +540,7 @@ pub fn communicability(snapshot: &Snapshot) -> Result<NodeMap<NodeMap<f64>>> {
     let g = snapshot.frozen();
     require_undirected(&g)?;
     let n = g.n();
-    let (m, e) = nonnegative_expm(&adjacency(&g, false), n);
+    let (m, e) = nonnegative_expm(&adjacency(&g, false, 3)?, n);
     let values: Vec<f64> = m.iter().map(|&x| times_pow2(x, e)).collect();
     if values.iter().any(|x| x.is_infinite()) {
         return Err(Error::Overflow("communicability"));
@@ -567,13 +571,13 @@ fn grounded_conductances(
     conductance: impl Fn(u64) -> f64,
     ground: usize,
     order: &[usize],
-) -> (Vec<f64>, Vec<f64>) {
+) -> Result<(Vec<f64>, Vec<f64>)> {
     let k = order.len();
     let mut pos = vec![usize::MAX; g.n()];
     for (i, &v) in order.iter().enumerate() {
         pos[v] = i;
     }
-    let mut c = vec![0.0; k * k];
+    let mut c = square(k, 0.0, 1)?;
     let mut to_ground = vec![0.0; k];
     for (u, v, w) in g.edge_list() {
         if u == v {
@@ -590,7 +594,7 @@ fn grounded_conductances(
             c[j * k + i] += x;
         }
     }
-    (c, to_ground)
+    Ok((c, to_ground))
 }
 
 /// Gaussian elimination of a grounded Laplacian `diag(s) - C` (`s_i` the sum of node `i`'s
@@ -655,7 +659,7 @@ pub fn resistance_distance(snapshot: &Snapshot, u: &str, v: &str, weighted: bool
         .chain([a])
         .collect();
     let conductance = conductances_of_resistors(&g, weighted)?;
-    let (mut c, mut to_ground) = grounded_conductances(&g, conductance, b, &order);
+    let (mut c, mut to_ground) = grounded_conductances(&g, conductance, b, &order)?;
     let pivots = grounded_elimination(&mut c, &mut to_ground);
     Ok(1.0 / pivots[order.len() - 1])
 }
@@ -668,11 +672,16 @@ pub fn resistance_distance(snapshot: &Snapshot, u: &str, v: &str, weighted: bool
 /// the subtraction-free elimination of [`resistance_distance`], and the second is at most
 /// `1 - a_ground / sum(a)` of the first: `ground` must have one of the largest factors, so that
 /// their difference loses a factor of `n` in accuracy at worst. `O(n^3)`.
-fn resistance_sum(g: &Frozen, conductance: impl Fn(u64) -> f64, a: &[f64], ground: usize) -> f64 {
+fn resistance_sum(
+    g: &Frozen,
+    conductance: impl Fn(u64) -> f64,
+    a: &[f64],
+    ground: usize,
+) -> Result<f64> {
     let ticker = Ticker::new();
     let order: Vec<usize> = (0..g.n()).filter(|&x| x != ground).collect();
     let k = order.len();
-    let (mut c, mut to_ground) = grounded_conductances(g, conductance, ground, &order);
+    let (mut c, mut to_ground) = grounded_conductances(g, conductance, ground, &order)?;
     let pivots = grounded_elimination(&mut c, &mut to_ground);
     // M = Y^T D^-1 Y with Y = (I - N)^-1, lower triangular and nonnegative: the first term sums
     // the squares of Y's entries and a^T M a the squares of its row sums, each over the pivots.
@@ -696,7 +705,7 @@ fn resistance_sum(g: &Frozen, conductance: impl Fn(u64) -> f64, a: &[f64], groun
         }
     }
     let total: f64 = (0..k).map(|l| row_sums[l] * row_sums[l] / pivots[l]).sum();
-    a.iter().sum::<f64>() * diagonal - total
+    Ok(a.iter().sum::<f64>() * diagonal - total)
 }
 
 /// The first position of the largest number.
@@ -724,7 +733,7 @@ pub fn effective_graph_resistance(snapshot: &Snapshot, weighted: bool) -> Result
         })
         .collect();
     let ones = vec![1.0; n];
-    Ok(resistance_sum(&g, conductance, &ones, largest(&strength)))
+    resistance_sum(&g, conductance, &ones, largest(&strength))
 }
 
 /// Kemeny's constant: the expected number of steps of a random walk to a target drawn from
@@ -756,6 +765,6 @@ pub fn kemeny_constant(snapshot: &Snapshot, weighted: bool) -> Result<f64> {
             }
         })
         .collect();
-    let steps = resistance_sum(&g, |w| weight(weighted, w), &d, largest(&d));
+    let steps = resistance_sum(&g, |w| weight(weighted, w), &d, largest(&d))?;
     Ok(steps / d.iter().sum::<f64>())
 }

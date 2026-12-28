@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, TypeVar, cast, runtime_checkable
 
 from chronograph._errors import DuplicateEdgeError, DuplicateNodeError, EdgeExistsError, InvalidValueError
-from chronograph._native import Graph, Snapshot, _draft
+from chronograph._native import Graph, Snapshot, _draft, _watched
 
 __all__ = ["from_edges", "from_networkx", "load", "save", "to_networkx"]
 
@@ -68,6 +68,31 @@ def _repeated(exc: EdgeExistsError) -> DuplicateEdgeError:
     return DuplicateEdgeError(message, exc.edge)
 
 
+def _too_deep() -> InvalidValueError:
+    """What the native conversion raises, too."""
+    return InvalidValueError(f"invalid argument: attribute values may nest at most {_MAX_DEPTH} levels deep")
+
+
+def _unboxed(value: Any) -> Any:
+    """The object in a NumPy array of objects that has no dimensions, and anything else as it is. Such an
+    array is no list around its object, so any number of them can be around one another; those that hold
+    each other hold nothing, which is an ``InvalidValueError``."""
+    boxes: dict[int, Any] = {}
+    while type(value).__module__ == "numpy" and getattr(value, "ndim", None) == 0 and value.dtype.kind == "O":
+        if id(value) in boxes:
+            raise InvalidValueError("invalid argument: a NumPy array of objects contains itself")
+        boxes[id(value)] = value
+        value = value.item()
+    return value
+
+
+def _has_times(dtype: Any) -> bool:
+    """Whether a NumPy type is one of times or durations, or has one among its fields."""
+    if dtype.subdtype is not None:
+        return _has_times(dtype.subdtype[0])
+    return dtype.kind in "Mm" or any(_has_times(dtype[name]) for name in dtype.names or ())
+
+
 def _plain(value: Any, level: int = 0) -> Any:
     """Converts NumPy scalars and arrays (common in NetworkX graphs built from pandas) to
     built-in values, recursively inside lists, tuples and dicts. ``level`` counts the containers
@@ -77,18 +102,26 @@ def _plain(value: Any, level: int = 0) -> Any:
     if kind is int or kind is str or kind is float or kind is bool:
         return value
     if kind.__module__ == "numpy" and hasattr(value, "tolist"):
+        inner = _unboxed(value)
+        if inner is not value:
+            return _plain(inner, level)
+        dtype = getattr(value, "dtype", None)
+        content = getattr(dtype, "kind", None)
+        if content is not None and _has_times(dtype):
+            # tolist() makes a datetime of some times and a bare integer of others.
+            raise TypeError(f"attribute values cannot be times ({dtype}): store them as str or int")
         converted = value.tolist()
         # An object array holds arbitrary objects, NumPy scalars and arrays among them, which
         # tolist() leaves as they are: convert them too (the level bounds self-containing ones).
-        if getattr(getattr(value, "dtype", None), "kind", None) == "O" and converted is not value:
+        if content == "O":
             return _plain(converted, level)
         return converted
     if isinstance(value, (list, tuple, dict)) and level >= _MAX_DEPTH:
-        raise InvalidValueError(f"invalid argument: attribute values may nest at most {_MAX_DEPTH} levels deep")
+        raise _too_deep()
     if isinstance(value, (list, tuple)):
         return [_plain(item, level + 1) for item in value]
     if isinstance(value, dict):
-        return {key: _plain(item, level + 1) for key, item in value.items()}
+        return {key if type(key) is str else _name(key): _plain(item, level + 1) for key, item in value.items()}
     return value
 
 
@@ -96,15 +129,31 @@ def _plain(value: Any, level: int = 0) -> Any:
 _SCALARS = frozenset({str, int, float, bool, type(None)})
 
 
+class _Name(str):
+    """A key that a mapping gave, for a dict that the native conversion reads, which compares characters and
+    refuses an attribute that comes twice. As a key it equals itself alone: a dict would ask the class of
+    the keys whether they are equal, and keep one of them."""
+
+    __slots__ = ()
+    __eq__ = object.__eq__
+    __hash__ = object.__hash__
+
+
+def _name(key: Any) -> Any:
+    return _Name(str.__str__(key)) if isinstance(key, str) else key
+
+
 def _captured(value: Any, level: int) -> Any:
     """``value``, an attribute value nested ``level`` containers deep, as the native conversion
-    reads it now: mappings become new dicts (``dict`` contents as stored, other mappings through
-    ``items()``) and sequences new tuples (read by iteration), as the conversion reads them, so
-    that later changes to ``value`` do not affect the copy. Scalars and tuples of scalars, which
-    cannot change, and the objects that the conversion rejects whatever their contents (other
-    types and values nested deeper than it reads) stay as they are."""
+    reads it now: mappings become new dicts (a ``dict`` as it is stored, another mapping or one whose class
+    overrides it through ``items()``) and sequences new tuples (read by iteration), as the conversion reads them, so
+    that later changes to ``value`` do not affect the copy. What a mapping or sequence makes when it
+    is asked for it is copied before the next is asked for. Scalars and tuples of scalars, which
+    cannot change, and objects of the types that the conversion rejects stay as they are. The first
+    value that is nested deeper than it reads raises its ``InvalidValueError``: a list can contain itself
+    many times, and to copy all of that would never end."""
     if level > _MAX_DEPTH + 1:
-        return value
+        raise _too_deep()
     kind = type(value)
     entries: dict[Any, Any] | tuple[Any, ...]
     if kind is dict:
@@ -113,16 +162,14 @@ def _captured(value: Any, level: int) -> Any:
         entries = tuple(value)
     elif kind in _SCALARS or isinstance(value, (str, int, float)):
         return value
-    elif isinstance(value, dict):
+    elif isinstance(value, dict) and kind.items is dict.items:
         entries = dict.copy(value)
-    elif isinstance(value, (list, tuple)):
-        entries = tuple(value)
     elif isinstance(value, (bytes, bytearray, memoryview)):
         return value
     elif isinstance(value, Mapping):
-        entries = dict(value.items())
+        return {_name(key): _captured(item, level + 1) for key, item in value.items()}
     elif isinstance(value, Sequence):
-        entries = tuple(value)
+        return tuple([_captured(item, level + 1) for item in value])
     else:
         return value
     if type(entries) is dict:
@@ -154,14 +201,15 @@ def _imported_attrs(data: Mapping[Any, Any], skip: str | None) -> dict[str, Any]
     """The attributes to copy from a NetworkX data dict: every entry except those with a ``None``
     value and the weight attribute ``skip`` (``None``: there is none)."""
     out: dict[str, Any] = {}
+    distinct = type(data) is dict
     for key, value in data.items():
         if value is None:
             continue
         if not isinstance(key, str):
             raise TypeError(f"attribute keys must be str, not {type(key).__name__}")
-        if key == skip:
+        if str.__str__(key) == skip:
             continue
-        out[key] = _plain(value)
+        out[key if distinct else _name(key)] = _plain(value)
     return out
 
 
@@ -262,13 +310,13 @@ def from_edges(
                 attributes.clear()
         staged.clear()
 
-    for node in nodes:
+    for node in _watched(nodes):
         if not isinstance(node, str):
             raise TypeError(f"node id must be a str, not {type(node).__name__}")
         note(_exact_id(node))
         if len(new_nodes) >= size:
             flush()
-    for edge in edges:
+    for edge in _watched(edges):
         attrs: Any = None
         if len(edge) == 2:
             u, v = edge
@@ -331,7 +379,7 @@ def from_networkx(
     convert: Callable[[_Node], Any] = node_id if node_id is not None else (lambda node: node)
     ids: dict[_Node, Any] = {}
     seen: dict[Any, _Node] = {}
-    for node in graph.nodes:
+    for node in _watched(graph.nodes):
         cid = convert(node)
         if not isinstance(cid, str):
             raise TypeError(f"node id must be a str, not {type(cid).__name__} (pass node_id=str to convert)")
@@ -345,7 +393,11 @@ def from_networkx(
     if graph.is_multigraph():
         if attributes:
             snapshot_graph.set_node_attributes(
-                {ids[node]: values for node, data in graph.nodes(data=True) if (values := _imported_attrs(data, None))}
+                {
+                    ids[node]: values
+                    for node, data in _watched(graph.nodes(data=True))
+                    if (values := _imported_attrs(data, None))
+                }
             )
 
         def parallel() -> Iterator[tuple[Any, Any, str, Any, dict[str, Any] | None]]:
@@ -361,7 +413,7 @@ def from_networkx(
         return snapshot_graph.commit(message)
 
     def triples() -> Iterable[tuple[Any, Any, Any]]:
-        for u, v, data in graph.edges(data=True):
+        for u, v, data in _watched(graph.edges(data=True)):
             w = _plain(default_weight if weight is None else data.get(weight, default_weight))
             yield (ids[u], ids[v], w)
 
@@ -369,12 +421,12 @@ def from_networkx(
         snapshot_graph.add_edges(chunk)
     if attributes:
         node_attrs = {}
-        for node, data in graph.nodes(data=True):
+        for node, data in _watched(graph.nodes(data=True)):
             if values := _imported_attrs(data, None):
                 node_attrs[ids[node]] = values
         snapshot_graph.set_node_attributes(node_attrs)
         edge_attrs = {}
-        for u, v, data in graph.edges(data=True):
+        for u, v, data in _watched(graph.edges(data=True)):
             if values := _imported_attrs(data, weight):
                 edge_attrs[(ids[u], ids[v])] = values
         snapshot_graph.set_edge_attributes(edge_attrs)
@@ -396,11 +448,11 @@ def to_networkx(snapshot: Snapshot, *, weight: str | None = "weight") -> nx.Grap
         raise ImportError("to_networkx requires networkx (pip install networkx)") from exc
     if snapshot.multigraph:
         multi: nx.MultiGraph[str] = nx.MultiDiGraph() if snapshot.directed else nx.MultiGraph()
-        multi.add_nodes_from(snapshot.nodes(data=True))
+        multi.add_nodes_from(_watched(snapshot.nodes(data=True)))
         # (u, v, key, data) records: attribute names such as "key" or "self" must not become
         # keyword arguments of add_edge.
         records: list[tuple[str, str, str, dict[str, Any]]] = []
-        for u, v, key, w, attrs in snapshot.parallel_edges(data=True):
+        for u, v, key, w, attrs in _watched(snapshot.parallel_edges(data=True)):
             values: dict[str, Any] = dict(attrs)
             if weight is not None:
                 if weight in values:
@@ -410,19 +462,19 @@ def to_networkx(snapshot: Snapshot, *, weight: str | None = "weight") -> nx.Grap
                     )
                 values[weight] = w
             records.append((u, v, key, values))
-        multi.add_edges_from(records)
+        multi.add_edges_from(_watched(records))
         return multi
     out: nx.Graph[str] = nx.DiGraph() if snapshot.directed else nx.Graph()
     if not snapshot.has_attributes:
-        out.add_nodes_from(snapshot.nodes())
+        out.add_nodes_from(_watched(snapshot.nodes()))
         if weight is None:
-            out.add_edges_from((u, v) for u, v, _ in snapshot.edges())
+            out.add_edges_from((u, v) for u, v, _ in _watched(snapshot.edges()))
         else:
-            out.add_weighted_edges_from(snapshot.edges(), weight=weight)
+            out.add_weighted_edges_from(_watched(snapshot.edges()), weight=weight)
         return out
-    out.add_nodes_from(snapshot.nodes(data=True))
+    out.add_nodes_from(_watched(snapshot.nodes(data=True)))
     edges: list[tuple[str, str, dict[str, Any]]] = []
-    for u, v, w, attrs in snapshot.edges(data=True):
+    for u, v, w, attrs in _watched(snapshot.edges(data=True)):
         data: dict[str, Any] = dict(attrs)
         if weight is not None:
             if weight in data:
@@ -432,7 +484,7 @@ def to_networkx(snapshot: Snapshot, *, weight: str | None = "weight") -> nx.Grap
                 )
             data[weight] = w
         edges.append((u, v, data))
-    out.add_edges_from(edges)
+    out.add_edges_from(_watched(edges))
     return out
 
 

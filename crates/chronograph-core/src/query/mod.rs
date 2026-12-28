@@ -194,6 +194,7 @@
 mod analysis;
 mod eval;
 mod exec;
+mod lists;
 mod matcher;
 mod seek;
 pub mod standing;
@@ -227,6 +228,16 @@ pub struct QueryResult {
     pub columns: Vec<String>,
     /// One vector of values per row, in column order.
     pub rows: Vec<Vec<Value>>,
+}
+
+/// What a column holds in every row, alone or in lists, or null (see [`column_kinds`]).
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColumnKind {
+    /// Nodes: their IDs.
+    Node,
+    /// Relationships: `[u, v]`.
+    Relationship,
 }
 
 /// What a statement run by [`execute`] did. Elements count once each; a property or label
@@ -289,6 +300,18 @@ pub fn query(
     exec::run(snapshot, &parsed, params)
 }
 
+/// What each column of the result of a statement holds, as far as the statement says so. (In the
+/// rows, a node is a string and a relationship a list like others. Hidden: this is for the
+/// WebAssembly binding, whose callers draw the graph beside the rows.)
+#[doc(hidden)]
+pub fn column_kinds(
+    text: &str,
+    params: &BTreeMap<String, Value>,
+) -> Result<Vec<Option<ColumnKind>>> {
+    let parsed = syntax::parse(text, false)?;
+    Ok(exec::plan(&parsed, params)?.column_kinds)
+}
+
 /// Runs a statement (see [Changing a workspace](self#changing-a-workspace)) on the workspace
 /// `graph` with `params` for `$name` references and returns its rows and counters. The
 /// changes join the workspace's pending changes (commit them with [`Graph::commit`]); on any
@@ -301,11 +324,24 @@ pub fn execute(
     text: &str,
     params: &BTreeMap<String, Value>,
 ) -> Result<ExecuteResult> {
+    execute_after(graph, text, params, Ok)
+}
+
+/// [`execute`], which changes the workspace only after `prepare` has made of the result what the caller
+/// wants. If that fails or does not return, the workspace is unchanged. (Hidden: for the Python
+/// binding, where making the objects of the rows can take long and can be interrupted.)
+#[doc(hidden)]
+pub fn execute_after<T, E: From<Error>>(
+    graph: &mut Graph,
+    text: &str,
+    params: &BTreeMap<String, Value>,
+    prepare: impl FnOnce(ExecuteResult) -> std::result::Result<T, E>,
+) -> std::result::Result<T, E> {
     check_params(params)?;
     let parsed = syntax::parse(text, false)?;
     let mut program = exec::plan(&parsed, params)?;
     if graph.is_multigraph() && program.parts.iter().any(update::merges_relationships) {
-        return Err(Error::RequiresSimpleGraph);
+        return Err(Error::RequiresSimpleGraph.into());
     }
     let kinds = program.kinds();
     let mut store = store::Store::new(graph, &kinds, program.traverses_all());
@@ -326,10 +362,11 @@ pub fn execute(
             .map(|values| values.iter().map(|v| cx.to_value(v)).collect())
             .collect()
     };
-    store.apply(graph)?;
-    Ok(ExecuteResult {
+    let result = prepare(ExecuteResult {
         columns: std::mem::take(&mut program.columns),
         rows,
         counters: store.counters,
-    })
+    })?;
+    store.apply(graph)?;
+    Ok(result)
 }

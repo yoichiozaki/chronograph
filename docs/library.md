@@ -69,7 +69,14 @@ assert width >= alg.clique_number(club) - 1
   `ConvergenceError` (a `RuntimeError`) when an iteration does not converge within its budget,
   and `InvalidValueError` for invalid parameters or a graph without nodes where the result is
   undefined. Exact exponential algorithms refuse inputs beyond their documented size limit with
-  `InvalidValueError` instead of running for hours.
+  `InvalidValueError` instead of running for hours. Functions that work on a dense matrix (`n^2`
+  numbers, 80 GB for 100,000 nodes) raise `LimitExceededError` before they start if the system has no
+  memory for it: the [spectral measures](#spectral-measures), communicability and what is made of it,
+  resistances and Kemeny's constant, `floyd_warshall`, `simrank_similarity`, tours,
+  `number_of_spanning_trees`, `minimum_cycle_basis`, `maximum_independent_set`, and the spring,
+  Kamada–Kawai and spectral layouts. So do `non_edges`, link prediction scores for all pairs, and
+  distances and paths between all pairs without a `cutoff`. Some systems promise more memory than they
+  have, by a page file that grows or as macOS does, so look at `n` yourself before you call them.
 - **Versions.** Every function computes on one snapshot. To follow versions, use the incremental
   indexes: `sssp`, `connectivity`, `strong_components`, `triangles`, `core_numbers`, `max_flow`,
   `spanning_forest` (the forest of `minimum_spanning_forest`), `dominators` and, for any node-local

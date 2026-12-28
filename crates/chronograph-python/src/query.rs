@@ -6,10 +6,10 @@ use std::collections::BTreeMap;
 use chronograph_core as core;
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList, PyMapping, PyString, PyTuple};
+use pyo3::types::{PyDict, PyList, PyString, PyTuple};
 
-use crate::attrs::{to_value, value_to_py_each};
-use crate::cancel::Compute;
+use crate::attrs::{entries_of, to_value, value_to_py_each};
+use crate::cancel::{Compute, Failure, Objects, program};
 use crate::{PyGraph, exc, to_py_err, type_name};
 
 /// Query parameters from a mapping of `str` names to attribute values (or None).
@@ -18,25 +18,16 @@ pub(crate) fn params(params: Option<&Bound<'_, PyAny>>) -> PyResult<BTreeMap<Str
     let Some(params) = params else {
         return Ok(values);
     };
-    let items = if let Ok(d) = params.cast::<PyDict>() {
-        d.items()
-    } else if let Ok(m) = params.cast::<PyMapping>() {
-        m.items()?
-    } else {
-        return Err(PyTypeError::new_err(format!(
-            "params must be a mapping of str names to values, not {}",
-            type_name(params)
-        )));
-    };
-    for item in items.iter() {
-        let (k, v) = item.extract::<(Bound<'_, PyAny>, Bound<'_, PyAny>)>()?;
+    let objects = Objects::default();
+    for entry in entries_of(params, "params must be a mapping of str names to values")? {
+        let (k, v) = entry?;
         let Ok(name) = k.cast::<PyString>() else {
             return Err(PyTypeError::new_err(format!(
                 "parameter names must be str, not {}",
                 type_name(&k)
             )));
         };
-        values.insert(name.to_str()?.to_owned(), to_value(&v, 0)?);
+        values.insert(name.to_str()?.to_owned(), to_value(&v, 0, &objects)?);
     }
     Ok(values)
 }
@@ -75,34 +66,42 @@ pub(crate) fn rows<'py>(
 }
 
 /// Runs a statement on the workspace ``graph`` (see ``chronograph.execute``) and returns
-/// ``(columns, rows, counters)``. On any error the workspace is unchanged.
+/// ``result(columns, rows, counters)``. On any error, one of ``result`` included, the workspace is
+/// unchanged.
 #[pyfunction]
-#[pyo3(signature = (graph, text, params = None))]
-fn _execute<'py>(
-    py: Python<'py>,
+fn _execute(
+    py: Python<'_>,
     graph: PyRef<'_, PyGraph>,
     text: &str,
     params: Option<&Bound<'_, PyAny>>,
-) -> PyResult<(Vec<String>, Bound<'py, PyList>, Bound<'py, PyDict>)> {
+    result: Py<PyAny>,
+) -> PyResult<Py<PyAny>> {
     let values = self::params(params)?;
     let owned = text.to_owned();
-    let result = graph
-        .taken(py, |g| {
-            py.compute(move || core::execute(g, &owned, &values))
-        })?
-        .map_err(|e| error(text, e))?;
-    let c = &result.counters;
-    let counters = PyDict::new(py);
-    counters.set_item("nodes_created", c.nodes_created)?;
-    counters.set_item("nodes_deleted", c.nodes_deleted)?;
-    counters.set_item("edges_created", c.edges_created)?;
-    counters.set_item("edges_deleted", c.edges_deleted)?;
-    counters.set_item("properties_set", c.properties_set)?;
-    counters.set_item("labels_added", c.labels_added)?;
-    counters.set_item("labels_removed", c.labels_removed)?;
-    // The statement is done, so nothing stops the call any more.
-    let rows = rows(py, &result.rows, &|| Ok(()))?;
-    Ok((result.columns, rows, counters))
+    // The changes are the last step, so whatever stops the call has come before them.
+    let prepare = |done: core::ExecuteResult| {
+        program(|py| {
+            let c = &done.counters;
+            let counters = PyDict::new(py);
+            counters.set_item("nodes_created", c.nodes_created)?;
+            counters.set_item("nodes_deleted", c.nodes_deleted)?;
+            counters.set_item("edges_created", c.edges_created)?;
+            counters.set_item("edges_deleted", c.edges_deleted)?;
+            counters.set_item("properties_set", c.properties_set)?;
+            counters.set_item("labels_added", c.labels_added)?;
+            counters.set_item("labels_removed", c.labels_removed)?;
+            let objects = Objects::default();
+            let rows = rows(py, &done.rows, &|| objects.next(py))?;
+            result.call1(py, (done.columns, rows, counters))
+        })
+    };
+    let done = graph.taken(py, |g| {
+        py.compute(move || core::query::execute_after(g, &owned, &values, prepare))
+    })?;
+    done.map_err(|e| match e {
+        Failure::Core(e) => error(text, e),
+        Failure::Python(e) => e,
+    })
 }
 
 /// Adds ``_execute`` to the extension module.

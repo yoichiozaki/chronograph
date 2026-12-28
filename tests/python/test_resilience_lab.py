@@ -62,31 +62,6 @@ SMALL = lab.Params(
     replay_years=500,
     replay_per_kind=1,
 )
-VERSION_ID = re.compile(r"^\d+:\d+$")
-
-
-def comparable(report: dict[str, Any]) -> Any:
-    """The report without timings, and with version IDs (whose lineage numbers depend on how many
-    graphs the process created before) replaced by a placeholder."""
-
-    def walk(x: Any) -> Any:
-        if isinstance(x, dict):
-            return {k: walk(v) for k, v in x.items()}
-        if isinstance(x, list):
-            return [walk(v) for v in x]
-        return "<version>" if isinstance(x, str) and VERSION_ID.match(x) else x
-
-    out: dict[str, Any] = json.loads(json.dumps(report))
-    del out["meta"]["seconds"], out["meta"]["stages"]
-    out["engine"] = {
-        k: v
-        for k, v in out["engine"].items()
-        if not k.endswith(("_us_median", "_us_p95", "_seconds_total"))
-        and k not in ("paired_speedup", "parts_us_median")
-    }
-    out["families"]["solver"] = {k: v for k, v in out["families"]["solver"].items() if not k.startswith("seconds")}
-    del out["replay"]["work"]["seconds"]
-    return walk(out)
 
 
 class ResilienceLab(unittest.TestCase):
@@ -145,7 +120,18 @@ class ResilienceLab(unittest.TestCase):
         self.assertTrue(any(p["gain"] <= 0 for p in plan["projects"]))
 
     def test_runs_are_reproducible(self) -> None:
-        self.assertEqual(comparable(lab.run(SMALL)), comparable(self.report))
+        # Also in a process that has made other graphs in between, whose numbers are in the version IDs.
+        cg.from_edges([("a", "b", 1)])
+        again = json.loads(json.dumps(lab.run(SMALL)))
+        self.assertNotEqual(again["network"]["version_id"], self.report["network"]["version_id"])
+        self.assertEqual(lab.comparable(again), lab.comparable(self.report))
+        # What is left out is a matter of time or a lineage's number, and nothing else.
+        again["quarters"][0]["version_id"] = again["quarters"][1]["version_id"]
+        self.assertNotEqual(lab.comparable(again), lab.comparable(self.report))
+        engine, solver = lab.comparable(self.report)["engine"], lab.comparable(self.report)["families"]["solver"]
+        times = {k for k in self.report["engine"] if re.search("(_us_|seconds|speedup)", k)}
+        self.assertEqual(self.report["engine"].keys() - engine.keys(), times)
+        self.assertEqual({k for k in self.report["families"]["solver"] if "seconds" not in k}, solver.keys())
 
     def test_parameters_out_of_range_are_refused(self) -> None:
         from resilience_lab.__main__ import main
@@ -176,10 +162,16 @@ class ResilienceLab(unittest.TestCase):
                 lab.Params(density=float(bad))
             with self.assertRaisesRegex(ValueError, "^density must be a positive finite number"):
                 network.generate(density=float(bad))
-        for name in ("budget", "events"):
-            wrong: dict[str, Any] = {name: math.nan}
-            with self.assertRaisesRegex(ValueError, f"^{name} must be an integer"):
-                lab.Params(**wrong)
+        # What is no number of the right kind makes no report, for the command line could not make it again.
+        for f in dataclasses.fields(lab.Params):
+            kind = "a positive finite number" if f.name == "density" else "an integer"
+            for value in (True, None, "7", math.nan, 10**400 if f.name == "density" else 0.5):
+                wrong: dict[str, Any] = {f.name: value}
+                with (
+                    self.subTest(wrong=repr(wrong)[:40]),
+                    self.assertRaisesRegex(ValueError, f"^{f.name} must be {kind}, got "),
+                ):
+                    lab.Params(**wrong)
         # The script of the site build has an option of its own.
         site = runpy.run_path(str(Path(lab.__file__).parents[2] / "scripts" / "resilience_data.py"))
         err = io.StringIO()
@@ -215,18 +207,27 @@ class ResilienceLab(unittest.TestCase):
         # The page gives the options with which a report is made again.
         from resilience_lab.__main__ import main
 
-        params = lab.Params(2**53 + 1, 0.03, 3, 2, 5, 1, 7, 4, 1, 0, 6, 2)
-        given = [getattr(params, f.name) for f in dataclasses.fields(params)]
-        self.assertFalse(any(x == f.default for x, f in zip(given, dataclasses.fields(params), strict=True)))
-        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
-            out = Path(tmp) / "report.json"
-            options = [f"--{name.replace('_', '-')}={x}" for name, x in dataclasses.asdict(params).items()]
-            self.assertEqual(main([*options, "--out", str(out)]), 0)
-            report = json.loads(out.read_text(encoding="utf-8"))
-        self.assertEqual(lab.Params(**report["meta"]["params"]), params)
-        self.assertEqual(comparable(report), comparable(lab.run(params)))
+        given = lab.Params(2**53 + 1, 0.03, 3, 2, 5, 1, 7, 4, 1, 0, 6, 2)
+        for f in dataclasses.fields(given):
+            self.assertNotEqual(getattr(given, f.name), f.default)
+        least = lab.Params(-3, 0.03, 1, 1, 1, 0, 0, 1, 0, 0, 1, 0)
+        reports = []
+        for params in (given, least, dataclasses.replace(least, seed=-(2**70))):
+            # As the page writes them, from the JSON of the report.
+            words = json.loads(json.dumps(dataclasses.asdict(params))).items()
+            options = [word for name, x in words for word in (f"--{name.replace('_', '-')}", str(x))]
+            with (
+                self.subTest(options=options),
+                tempfile.TemporaryDirectory() as tmp,
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                out = Path(tmp) / "report.json"
+                self.assertEqual(main([*options, "--out", str(out)]), 0)
+                reports.append(json.loads(out.read_text(encoding="utf-8")))
+                self.assertEqual(lab.Params(**reports[-1]["meta"]["params"]), params)
+                self.assertEqual(lab.comparable(reports[-1]), lab.comparable(lab.run(params)))
         # Parts of a budget that is this small are the same, or none.
-        self.assertEqual([row["budget"] for row in report["plan"]["exact"]], [2, 4, 5, 7])
+        self.assertEqual([row["budget"] for row in reports[0]["plan"]["exact"]], [2, 4, 5, 7])
 
     def test_a_search_that_does_not_end_reports_bounds(self) -> None:
         # The same plans without a search, with one that stops and with one that ends. What the first two
@@ -635,6 +636,56 @@ class ResilienceLab(unittest.TestCase):
         ):
             plans.history(*network.generate(7, density=0.03))
 
+    def test_a_change_set_leads_from_either_version_to_the_other(self) -> None:
+        # The report has today's network and the change sets of the quarters and of the plan's projects. The page
+        # follows them to the network that it draws: lanes, their capacity and minutes, sites, production, demand.
+        net, counters = network.generate(SMALL.seed, density=SMALL.density)
+        quarters = [version for _, version, _ in plans.history(net, counters)]
+        projects = {p.id: p for p in plans.PROJECTS}
+
+        def built(portfolio: Sequence[str]) -> list[network.Version]:
+            out = [quarters[-1]]
+            for name in portfolio:
+                version, _ = plans.project_version(projects[name], quarters[-1], net, counters)
+                out.append(network.merge(out[-1], version, name, counters))
+            return out
+
+        def state(version: network.Version) -> dict[str, Any]:
+            lanes = [k for k, link in net.registry.links.items() if link.kind != "last" and version.has_lane(*k)]
+            return {
+                "lanes": {k: [version.capacity(*k), version.time.weight(*k)] for k in lanes},
+                "supply": dict(version.cap.neighbors(network.SRC)),
+                "demand": version.demand(),
+                "sites": set(version.cap.nodes()) - {network.SRC, network.SINK},
+            }
+
+        def follow(version: network.Version, changes: dict[str, Any], back: bool) -> dict[str, Any]:
+            out = state(version)
+            came, left = set(changes["added_sites"]), set(changes["removed_sites"])
+            out["sites"] = out["sites"] - came | left if back else out["sites"] - left | came
+            for kind, u, v, before, after, *minutes in changes["rows"]:
+                value = before if back else after
+                if kind in ("supply", "demand"):
+                    out[kind][v if kind == "supply" else u] = value
+                elif kind in ("capacity", "minutes") and (u, v) in out["lanes"]:
+                    out["lanes"][u, v][kind == "minutes"] = value
+                elif kind in ("add", "remove") and net.registry.links[u, v].kind != "last":
+                    out["lanes"][u, v] = value and [value, *minutes]
+            return {k: x if k == "sites" else {i: y for i, y in x.items() if y is not None} for k, x in out.items()}
+
+        plan = self.report["plan"]
+        sets = [*(q["changes"] for q in self.report["quarters"][1:]), *plan["changes"]]
+        pairs = [*itertools.pairwise(quarters), *itertools.pairwise(built(plan["portfolio"]))]
+        # Projects with lanes: one that is there again, a new one, two that are widened.
+        more = [*itertools.pairwise(built(["osaka-kyushu-ferry", "kanto-ring", "tomei-4"]))]
+        for (old, new), changes in zip([*pairs, *more], [*sets, *(lab._changes(*x) for x in more)], strict=True):
+            with self.subTest(old=old.label, new=new.label):
+                self.assertEqual(follow(new, changes, back=True), state(old))
+                self.assertEqual(follow(old, changes, back=False), state(new))
+        geo = self.report["geo"]
+        today = {(x["u"], x["v"]): [x["capacity"], x["minutes"]] for x in geo["lanes"] if x["capacity"] is not None}
+        self.assertEqual((today, geo["production"]), (state(quarters[-1])["lanes"], state(quarters[-1])["supply"]))
+
     def test_every_loss_is_the_loss_of_an_event(self) -> None:
         # Seed 0 and one event: undamaged, the network used to leave 341 pallets a day undelivered. Every year
         # lost them on top until its last repair, and on the page until its last day.
@@ -991,6 +1042,81 @@ class StratifiedSampling(unittest.TestCase):
         self.assertLess(abs(statistics.fmean(ratios) - 1.0), 5 * se)
         typhoon = next(e for e in fx.hazards.sample(5, 1) if e.kind != "earthquake")
         self.assertEqual(sampling.magnitude_ratio(typhoon), 1.0)
+
+    def test_a_rate_that_is_a_threshold_by_definition_reaches_it(self) -> None:
+        # But for earthquakes, a stratum's annual rate is a fraction of decimals: the rate of its area, shared by the
+        # prefectures (floods by population) and by the places in each. Sums of these are compared with
+        # 1 / years here without rounding, on random samples in which they are often equal.
+        # The run that got it wrong: two of its events come 0.25 times a year each and lose 3,072 pallet-days or more.
+        quick = lab.Params(seed=5, density=0.03, events=1, plan_events=12, plan_floor=0, exact_limit=0, budget=0)
+        report = lab.run(dataclasses.replace(quick, replay_years=1, replay_per_kind=0))
+        self.assertEqual(report["annual"]["before"]["return_levels"]["2"], 3072)
+        table = sampling.strata()
+        areas: dict[tuple[str, str], list[str]] = {}
+        for s in table.values():
+            if s.kind != "earthquake":
+                areas.setdefault((s.kind, s.area), []).append(s.key)
+
+        def exact(key: str) -> Fraction:
+            s = table[key]
+            rate, keys = Fraction(str(sampling.RATES[s.kind, s.area])), areas[s.kind, s.area]
+            if s.kind == "typhoon":
+                return rate / len(keys)
+            pref = key.split("/")[1]
+            places = Counter(k.split("/")[1] for k in keys)
+            people = {p: Fraction(str(geography.BY_NAME[p].population)) if s.kind == "flood" else 1 for p in places}
+            return rate * people[pref] / sum(people.values()) / places[pref]
+
+        rng = random.Random(670)
+        fx, equal = small(), 0
+        wrong: list[tuple[Any, ...]] = []
+        for _ in range(400):
+            area = rng.choice(list(areas))
+            keys = sorted(rng.sample(areas[area], rng.randint(1, len(areas[area]))))
+            with no_realization():
+                sample = sampling.stratified(fx.hazards, table, dict.fromkeys(keys, rng.choice((1, 2, 3, 4, 5, 10))), 1)
+            values = [float(rng.choice((0, rng.randrange(1, 9), rng.randrange(1, 10**5)))) for _ in sample.events]
+            curve = sampling.exceedance(sample.annual_weights(), values)
+            rates = {
+                x: sum(
+                    exact(e.stratum) / sample.counts[e.stratum]
+                    for e, y in zip(sample.events, values, strict=True)
+                    if y >= x
+                )
+                for x in sorted({y for y in values if y > 0}, reverse=True)
+            }
+            for years in (*lab.RETURN_PERIODS, 3, 7, 30, 365):
+                level = next((x for x, r in rates.items() if r >= Fraction(1, years)), 0.0)
+                equal += Fraction(1, years) in rates.values()
+                if (found := sampling.return_level(curve, years)) != level:
+                    wrong.append((area, years, found, level))
+            if curve != [(x, float(f"{float(r):.12g}")) for x, r in rates.items()]:
+                wrong.append((area, 0, curve, rates))
+        self.assertEqual(sorted(wrong, key=lambda x: x[1], reverse=True)[:3], [])
+        self.assertGreater(equal, 50)
+        # The rounding is far finer than any difference that a rate can have.
+        for change, reached in ((0.0, True), (1e-9, True), (-1e-9, False)):
+            near = sampling.exceedance([0.25, 0.25 + change, 0.5], [3072.0, 3180.0, 875.0])
+            self.assertEqual(sampling.return_level(near, 2), 3072.0 if reached else 875.0)
+
+    def test_the_curve_of_a_report_tells_its_return_levels(self) -> None:
+        # The page draws the curve as steps beside the return levels. A step that is left out or a rate that is
+        # rounded away (the second time, those of a sample that is a million times as large) moves the others.
+        fx, rng = small(), random.Random(669)
+        with no_realization():
+            sample = sampling.stratified(fx.hazards, sampling.strata(), dict.fromkeys(sampling.strata(), 3), 1)
+        rest = [0] * (planning.STEPS - 1)
+        losses = {i: [int(10 ** rng.uniform(0, 5)), *rest] for i in range(len(sample.events)) if rng.random() < 0.9}
+        plan = planning.Plan(fx.current, (), 0, losses, {}, 0.0)
+        for scale in (1.0, 1e-6):
+            with self.subTest(scale=scale):
+                a = lab.annual_summary(sample, [w * scale for w in sample.annual_weights()], plan)
+                self.assertEqual([x for x, _ in a["curve"]], sorted({plan.lost(i) for i in losses}, reverse=True))
+                self.assertGreater(len(a["curve"]), 500)
+                self.assertGreater(a["curve"][0][1], 0)
+                for years, level in a["return_levels"].items():
+                    drawn = next((x for x, rate in a["curve"] if rate >= 1 / int(years)), 0)
+                    self.assertEqual(drawn, level, f"{years} years")
 
     def test_allocation_and_rates_reject_bad_input(self) -> None:
         table = sampling.strata()

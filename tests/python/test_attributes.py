@@ -610,11 +610,36 @@ class NetworkXAttributes(unittest.TestCase):
         unsupported.add_node("a", data=np.array([np.int64(1), {1, 2}], dtype=object))
         with self.assertRaises(TypeError):
             cg.from_networkx(unsupported, attributes=True)
-        cyclic = np.empty(1, dtype=object)
-        cyclic[0] = cyclic
-        unsupported.nodes["a"]["data"] = cyclic
-        with self.assertRaises(cg.InvalidValueError):
-            cg.from_networkx(unsupported, attributes=True)
+        # A time is no number, whatever its resolution.
+        for unit in ("ns", "us", "s", "D", "Y"):
+            for time in (np.datetime64("2020-01-01", unit), np.timedelta64(5, unit), np.datetime64("NaT", unit)):
+                row = np.array([(1, time)], dtype=[("n", "i8"), ("at", time.dtype)])
+                rows = np.array([(row[0], [time] * 2)], dtype=[("row", row.dtype), ("all", time.dtype, 2)])
+                fields = (row, row[0], rows, rows[["all"]], [rows[0]])
+                for held in (time, [time], np.array([time]), np.array([time], dtype=object), {"at": time}, *fields):
+                    timed: Any = nx.Graph()
+                    timed.add_node("a", t=held)
+                    with self.subTest(repr(held)), self.assertRaisesRegex(TypeError, "cannot be times"):
+                        cg.from_networkx(timed, attributes=True)
+        # Arrays that contain themselves or each other, those without a dimension among them, which are no
+        # level of nesting: any number of these can be around a value.
+        for shape, count in (((1,), 1), ((1,), 2), ((), 1), ((), 2), ((), 3)):
+            boxes = [np.empty(shape, dtype=object) for _ in range(count)]
+            for box, inner in zip(boxes, [*boxes[1:], boxes[0]], strict=True):
+                box[...] = None
+                box[(0,) * len(shape)] = inner
+            for cyclic in (boxes[0], [boxes[-1]], {"k": boxes[0]}):
+                unsupported.nodes["a"]["data"] = cyclic
+                with self.subTest(shape=shape, count=count), self.assertRaises(cg.InvalidValueError):
+                    cg.from_networkx(unsupported, attributes=True)
+        value: Any = np.int64(5)
+        for _ in range(200):
+            value, inner = np.empty((), dtype=object), value
+            value[()] = inner
+        boxed_deeply = nx.Graph()
+        boxed_deeply.add_node("a", one=value, more=[value, np.array([value, 1], dtype=object)])
+        attrs = cg.from_networkx(boxed_deeply, attributes=True).node_attrs("a")
+        self.assertEqual(attrs, {"one": 5, "more": [5, [5, 1]]})
 
     def test_invalid_attributes_are_rejected(self) -> None:
         g = nx.Graph()

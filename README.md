@@ -245,7 +245,8 @@ dominator-tree indexes were 12.8–498× and 4.4–705× faster than fresh build
 forests (0.63–1.45×), on deletions under shallow dominator trees, which rebuild (0.99–1.03×), and on
 insertions that make whole components reachable (0.80×). Measured beside 0.4.0 in the same night, 0.5 takes as
 long for shortest paths and connectivity (geometric means 0.98–1.01) and keeps the speedups of the
-other indexes within −20% and +11% ([check](docs/performance.md#05-against-040)). The 0.4 [GPU kernels](docs/gpu.md) ran 2.6–17× faster than the CPU
+other indexes within −20% and +11%, but for deletions from a maximum flow on `grid`, where it doubled
+([check](docs/performance.md#05-against-040)). The 0.4 [GPU kernels](docs/gpu.md) ran 2.6–17× faster than the CPU
 functions on a 1,000,000-node, 5,000,000-arc graph (GTX 1650 against one i7-12700K core, every
 run checked against the CPU) and 0.98–2.3× on a 20,000-node graph.
 

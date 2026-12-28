@@ -28,9 +28,15 @@ that script after changing `Cargo.lock`.
 1. Write a failing test first (Rust tests in `crates/*/tests`, Python tests in `tests/python`).
 2. Make the smallest change that passes; keep semantics explicit and documented in
    `docs/semantics.md` (and the [Python guide](docs/python-api.md) for API changes).
-3. Run `python scripts/verify.py --profile quick` (fmt, clippy `-D warnings`, tests, Python lint).
-4. For changes to storage, algorithms or bindings also run `--profile full` and `--profile dist`
-   (`--pythons 3.11,3.15t` narrows the interpreters for a faster local run).
+3. Run the tests of what you have changed, one file at a time, for example
+   `cargo test -p chronograph-core --test merge` (with `CARGO_BUILD_JOBS=2` if the machine has other
+   things to do), and for Python `python scripts/dev_python.py -m unittest ...` as below.
+4. Open a draft pull request. CI runs the rest: `python scripts/verify.py --profile quick` (fmt, clippy
+   `-D warnings`, tests, Python lint), `--profile full`, and `--profile dist` for every interpreter. Run
+   these at home only if the machine has nothing else to do: they keep all processors and many gigabytes
+   of memory busy for ten minutes (`quick`) to an hour (`full`). `--pythons 3.13` narrows `dist` to one
+   interpreter. What CI has built can be fetched, too: `gh run download RUN --name site` gets the site from a
+   run of Pages, `--name evidence-dist-windows-latest-py3.13` the wheel and the logs from a run of CI.
 5. Python API changes: update `python/chronograph/_native.pyi` (the dist profile runs
    `mypy.stubtest` and `mypy --strict` over the tests and examples). The API reference on the
    documentation site is made from the stubs and the doc comments of the bindings
@@ -38,12 +44,19 @@ that script after changing `Cargo.lock`.
    the entry of that name; names of other packages have their module in front (`rdflib.Graph`).
 6. Update `CHANGELOG.md` and, if behaviour or evidence changes, `STATUS.md`.
 
-A quick local loop for the Python package (`--reinstall --no-cache`: uv would otherwise install
-its cached copy of an earlier wheel with the same file name, i.e. the same version):
+A quick local loop for the Python package. `scripts/dev_python.py` makes a debug build, which takes about a
+minute and less than 2 GB of memory after a change of the core, and runs Python with it:
+
+```bash
+uv venv build/devvenv && uv pip install --python build/devvenv -r requirements-test.txt
+build/devvenv/bin/python scripts/dev_python.py -m unittest discover -s tests/python -t tests/python -p test_rdf.py
+```
+
+What users get is the wheel, a release build, which takes much more (`--reinstall --no-cache`: uv would otherwise
+install its cached copy of an earlier wheel with the same file name, i.e. the same version):
 
 ```bash
 uv build --wheel --out-dir build/devwheel
-uv venv build/devvenv && uv pip install --python build/devvenv -r requirements-test.txt
 uv pip install --python build/devvenv --reinstall --no-cache build/devwheel/*.whl
 build/devvenv/bin/python -m unittest discover -s tests/python -t tests/python
 ```

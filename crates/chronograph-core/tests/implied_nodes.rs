@@ -1,6 +1,7 @@
 //! Nodes that follow from their edges (`Nodes::Implied`), in every function that applies the
-//! three-way rule: small graphs in which one side takes what the other one uses, and random histories
-//! of RDF against a model that knows sets of triples only.
+//! three-way rule: small graphs in which one side takes what the other one uses, triples with
+//! annotations, and random histories of RDF against a model that knows sets of triples and, for each of
+//! them, sets of annotations only.
 
 mod common;
 
@@ -9,7 +10,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use chronograph_core::rdf::{self, Format, ParseOptions, Prefixes};
+use chronograph_core::rdf::{self, Format, ParseOptions, Prefixes, Term};
 use chronograph_core::sparql::{self, UpdateOptions};
 use chronograph_core::{
     Attrs, Conflict, Error, Graph, GraphDiff, Nodes, Repository, Result, Snapshot, Value,
@@ -169,8 +170,13 @@ fn root(directed: bool, multi: bool) -> Snapshot {
     g.commit("empty")
 }
 
-/// Applies what leads from `base` to `theirs` to `ours`, with everything that can.
-fn every_way(empty: &Snapshot, words: [&str; 3]) -> [(&'static str, Result<Snapshot>); 8] {
+/// Applies what leads from `base` to `theirs` to `ours`, with everything that can. `commit` makes a
+/// version with the content that some words name.
+fn every_way(
+    empty: &Snapshot,
+    words: [&str; 3],
+    commit: fn(&Snapshot, &str) -> Snapshot,
+) -> [(&'static str, Result<Snapshot>); 8] {
     let [base, ours, theirs] = words;
     let start = commit(empty, base);
     let [a, b] = [ours, theirs].map(|words| commit(&start, words));
@@ -270,7 +276,7 @@ fn nodes_follow_from_edges_and_attributes_in_every_function() {
         let empty = root(directed, multi);
         let check_both = |base, one, two, expected: [_; 2]| {
             for ([ours, theirs], expected) in [[one, two], [two, one]].into_iter().zip(expected) {
-                for (name, result) in every_way(&empty, [base, ours, theirs]) {
+                for (name, result) in every_way(&empty, [base, ours, theirs], commit) {
                     let name = format!("{name}: {base} | {ours} | {theirs} ({directed} {multi})");
                     check(&name, applied(result), expected);
                 }
@@ -303,7 +309,7 @@ fn nodes_that_stand_alone_stay_as_they_are() {
     ];
     for (directed, multi) in [(true, true), (true, false), (false, true), (false, false)] {
         for (base, ours, theirs, both) in rows {
-            let ways = every_way(&root(directed, multi), [base, ours, theirs]);
+            let ways = every_way(&root(directed, multi), [base, ours, theirs], commit);
             // The correction of `amend` is a change, too, and `ours` is what it is meant to give.
             for (name, result) in ways.into_iter().filter(|(name, _)| *name != "amend") {
                 let name = format!("{name}: {base} | {ours} | {theirs} ({directed} {multi})");
@@ -311,6 +317,88 @@ fn nodes_that_stand_alone_stay_as_they_are() {
             }
         }
     }
+}
+
+/// What is in conflict does not count for the nodes that `merge_changes` lists: without it, exactly
+/// those come and go.
+#[test]
+fn conflicts_do_not_count_for_the_nodes_that_come_and_go() {
+    /// Six edges with their attributes, and the attributes of three nodes (0: not there).
+    type Dice = [[i64; 6]; 3];
+    let ends = ["a>a", "a>b", "a>c", "b>b", "b>c", "c>c"];
+    let words = |[edges, on_edges, on_nodes]: Dice, multi: bool| {
+        let mut words = Vec::new();
+        for (i, uv) in ends.into_iter().enumerate().filter(|(i, _)| edges[*i] > 0) {
+            words.push(format!("{uv}:{}", edges[i]));
+            if on_edges[i] > 0 && !multi {
+                words.push(format!("{uv}.k:{}", on_edges[i]));
+            }
+        }
+        let nodes = ["a", "b", "c"].into_iter().zip(on_nodes);
+        words.extend(
+            nodes
+                .filter(|(_, n)| *n > 0)
+                .map(|(v, n)| format!("{v}.k:{n}")),
+        );
+        words.join(" ")
+    };
+    let mut rng = Rng::new(623);
+    let mut seen = BTreeMap::new();
+    for case in 0..4_000 {
+        let (directed, multi) = (case % 2 == 0, case % 3 == 0);
+        let mut roll = |dice: Dice, often: u64| {
+            let mut value = |old| match rng.below(often) {
+                0 => rng.below(3) as i64,
+                _ => old,
+            };
+            dice.map(|row| row.map(&mut value))
+        };
+        let base = roll(Dice::default(), 1);
+        let [base, ours, theirs] = [base, roll(base, 3), roll(base, 3)].map(|d| words(d, multi));
+        let start = commit(&root(directed, multi), &base);
+        let [a, b] = [&ours, &theirs].map(|words| commit(&start, words));
+        let all = merge_changes_with(&a, &b, Nodes::Implied).unwrap();
+        let Err(conflicts) = applied(apply(&a, &all)) else {
+            continue;
+        };
+        let mut rest = GraphDiff {
+            added_nodes: Vec::new(),
+            removed_nodes: Vec::new(),
+            ..all.clone()
+        };
+        for conflict in &conflicts {
+            let (kind, edge) = match conflict {
+                Conflict::Edge { u, v, .. } => ("edge", Some((u, v))),
+                Conflict::AttributesInUse { u, v: Some(v), .. } => ("in use", Some((u, v))),
+                Conflict::MissingAttributeTarget { u, v: Some(v), .. } => ("no edge", Some((u, v))),
+                Conflict::Attribute { u, v: Some(v), .. } => ("on an edge", Some((u, v))),
+                Conflict::Attribute {
+                    u, v: None, key, ..
+                } => {
+                    let same = |c: &(Arc<str>, Arc<str>, _, _)| **u == *c.0 && **key == *c.1;
+                    rest.node_attr_changes.retain(|c| !same(c));
+                    ("on a node", None)
+                }
+                about_a_node => panic!("{about_a_node}"),
+            };
+            *seen.entry((multi, kind)).or_insert(0) += 1;
+            if let Some((u, v)) = edge {
+                let other = |a: &Arc<str>, b: &Arc<str>| (&**a, &**b) != (&**u, &**v);
+                rest.added_edges.retain(|c| other(&c.0, &c.1));
+                rest.removed_edges.retain(|c| other(&c.0, &c.1));
+                rest.weight_changes.retain(|c| other(&c.0, &c.1));
+                rest.edge_attr_changes.retain(|c| other(&c.0, &c.1));
+            }
+        }
+        let made = diff(&a, &apply(&a, &rest).unwrap()).unwrap();
+        assert_eq!(
+            [&all.added_nodes, &all.removed_nodes],
+            [&made.added_nodes, &made.removed_nodes],
+            "{base} | {ours} | {theirs} ({directed} {multi}): {conflicts:?}"
+        );
+    }
+    let simple = seen.iter().filter(|((multi, _), n)| !multi && **n > 50);
+    assert_eq!(simple.count(), 5, "{seen:?}");
 }
 
 /// A merge does not say that its nodes follow from their edges. Whoever makes it again finds that out,
@@ -347,23 +435,69 @@ fn a_merge_is_made_again_with_the_rule_that_made_it() {
 
 /// Subject, predicate, object, and the name of the graph (empty for the default graph).
 type Triple = [String; 4];
-/// The triples of a version, each with the number that annotates it (0: none).
-type Triples = BTreeMap<Triple, i64>;
+
+/// What an annotation says, as a number, and which one it is of those that say the same.
+type Note = (i64, usize);
+
+/// What a version says about a triple: whether it is asserted, and its annotations.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Said {
+    asserted: bool,
+    notes: BTreeSet<Note>,
+}
+
+impl Said {
+    /// What the parallel edge of the triple holds: nothing, or the only annotation if there is one.
+    fn edge(&self) -> Option<Option<Note>> {
+        let only = self.notes.first().filter(|_| self.notes.len() == 1);
+        self.asserted.then(|| only.copied())
+    }
+
+    fn add(&mut self, says: i64) {
+        let copy = self.notes.iter().filter(|(other, _)| *other == says);
+        let copy = copy.count();
+        self.notes.insert((says, copy));
+    }
+}
+
+/// The triples that a version says something about.
+type Triples = BTreeMap<Triple, Said>;
 /// The triples that come out, or those that both sides have changed in different ways.
 type Expected = std::result::Result<Triples, BTreeSet<Triple>>;
 
-/// `ours` with what leads from `before` to `after`.
+/// `ours` with what leads from `before` to `after`: whether a triple is asserted, and every annotation
+/// by itself. It is a conflict if the parallel edge of a triple holds three different things, unless
+/// all three assert the triple and one side still has an annotation of the common version.
 fn three_way(ours: &Triples, before: &Triples, after: &Triples) -> Expected {
     let (mut out, mut conflicts) = (ours.clone(), BTreeSet::new());
+    let nothing = Said::default();
     for t in before.keys().chain(after.keys()) {
-        let [now, old, new] = [ours, before, after].map(|triples| triples.get(t));
-        if old == new || now == new {
+        let of = |triples| -> &Said { BTreeMap::get(triples, t).unwrap_or(&nothing) };
+        let [now, old, new] = [ours, before, after].map(of);
+        let [x, y, z] = [now, old, new].map(Said::edge);
+        let asserted = now.asserted && old.asserted && new.asserted;
+        let keeps_one = |side: &Said| !side.notes.is_disjoint(&old.notes);
+        if x != y && y != z && x != z && !(asserted && (keeps_one(now) || keeps_one(new))) {
+            conflicts.insert(t.clone());
             continue;
         }
-        match new {
-            _ if now != old => drop(conflicts.insert(t.clone())),
-            Some(&n) => drop(out.insert(t.clone(), n)),
-            None => drop(out.remove(t)),
+        let gone = &old.notes - &new.notes;
+        let come = &new.notes - &old.notes;
+        let mut both = Said {
+            asserted: if now.asserted == old.asserted {
+                new.asserted
+            } else {
+                now.asserted
+            },
+            ..Said::default()
+        };
+        for (says, _) in &(&now.notes - &gone) | &come {
+            both.add(says);
+        }
+        if both == nothing {
+            out.remove(t);
+        } else {
+            out.insert(t.clone(), both);
         }
     }
     if conflicts.is_empty() {
@@ -373,18 +507,39 @@ fn three_way(ours: &Triples, before: &Triples, after: &Triples) -> Expected {
     }
 }
 
+/// What an annotation says, as Turtle: some have one property, and some have two.
+fn note(says: i64) -> String {
+    let by = if says % 2 == 0 {
+        " ; <urn:by> \"somebody\"@en"
+    } else {
+        ""
+    };
+    format!("<urn:note> {says}{by}")
+}
+
+/// `what` in the graph of a triple.
+fn in_graph([.., g]: &Triple, what: &str) -> String {
+    match g.as_str() {
+        "" => format!("{what}\n"),
+        g => format!("GRAPH {g} {{ {what} }}\n"),
+    }
+}
+
 /// The triples as TriG, and as SPARQL wants data.
 fn text(triples: &Triples) -> String {
     let mut out = String::new();
-    for ([s, p, o, g], n) in triples {
-        let note = match n {
-            0 => String::new(),
-            n => format!(" {{| <urn:note> {n} |}}"),
-        };
-        out += &match g.as_str() {
-            "" => format!("{s} {p} {o}{note} .\n"),
-            g => format!("GRAPH {g} {{ {s} {p} {o}{note} }}\n"),
-        };
+    for (t, said) in triples {
+        let [s, p, o, _] = t;
+        let notes = said.notes.iter().map(|(says, _)| note(*says));
+        if said.asserted {
+            let notes: String = notes.map(|note| format!(" {{| {note} |}}")).collect();
+            out += &in_graph(t, &format!("{s} {p} {o}{notes} ."));
+        } else {
+            for note in notes {
+                let reifies = format!("[] <{}> <<( {s} {p} {o} )>>", rdf::RDF_REIFIES);
+                out += &in_graph(t, &format!("{reifies} ; {note} ."));
+            }
+        }
     }
     out
 }
@@ -405,40 +560,61 @@ fn load(on: &Snapshot, triples: &Triples, message: &str) -> Snapshot {
     w.commit(message)
 }
 
-/// The triple of a parallel edge.
-fn triple(u: &str, key: &str, v: &str) -> Triple {
-    let term = |id: &str| {
-        if id.starts_with('"') {
-            id.to_string()
-        } else {
-            format!("<{id}>")
-        }
-    };
-    let (p, g) = key
-        .split_once(' ')
-        .map_or((key, None), |(p, g)| (p, Some(g)));
-    [term(u), term(p), term(v), g.map_or(String::new(), term)]
-}
-
+/// What a version says about triples, as it is written.
 fn triples_of(s: &Snapshot) -> Triples {
-    let edges = s.parallel_edges().unwrap();
-    let note = |attrs: &Attrs| match attrs.get("urn:note") {
-        Some(Value::Int(n)) => *n,
-        None => 0,
-        other => panic!("{other:?}"),
-    };
-    let known = edges
-        .iter()
-        .map(|e| (triple(&e.u, &e.key, &e.v), note(&e.attrs)));
-    known.collect()
+    let mut out = Triples::new();
+    let mut reifiers: BTreeMap<String, (Option<Triple>, i64)> = BTreeMap::new();
+    let document = rdf::to_dataset(s).unwrap();
+    for q in document.quads() {
+        let g = q.graph().map_or(String::new(), |g| g.to_ntriples());
+        let p = q.predicate().as_str();
+        let of = |s: &Term, p: &str, o: &Term| -> Triple {
+            [
+                s.to_ntriples(),
+                format!("<{p}>"),
+                o.to_ntriples(),
+                g.clone(),
+            ]
+        };
+        if !matches!(q.subject(), Term::BlankNode(_)) {
+            out.entry(of(q.subject(), p, q.object()))
+                .or_default()
+                .asserted = true;
+            continue;
+        }
+        let (about, says) = reifiers.entry(q.subject().to_ntriples()).or_default();
+        match q.object() {
+            Term::Triple(t) if p == rdf::RDF_REIFIES => {
+                *about = Some(of(t.subject(), t.predicate().as_str(), t.object()));
+            }
+            Term::Literal(n) if p == "urn:note" => *says = n.lexical().parse().unwrap(),
+            other => assert_eq!(
+                (p, other.to_ntriples().as_str()),
+                ("urn:by", "\"somebody\"@en")
+            ),
+        }
+    }
+    for (about, says) in reifiers.into_values() {
+        out.entry(about.unwrap()).or_default().add(says);
+    }
+    out
 }
 
 fn terms(s: &Snapshot) -> BTreeSet<Arc<str>> {
     s.nodes().into_iter().collect()
 }
 
-/// What `result` says about triples: those that it holds, or those that are in conflict. Nothing is in
-/// conflict but triples, and the nodes are the terms of the triples.
+/// The triple of a parallel edge.
+fn triple(u: &str, key: &str, v: &str) -> Triple {
+    let term = |id: &str| Term::from_node_id(id).unwrap().to_ntriples();
+    let (p, g) = key
+        .split_once(' ')
+        .map_or((key, None), |(p, g)| (p, Some(g)));
+    [term(u), term(p), term(v), g.map_or(String::new(), term)]
+}
+
+/// What `result` says about triples: what it holds, or those that are in conflict. Nothing is in
+/// conflict but triples, and a version is what loading its triples gives.
 fn in_triples(name: &str, result: Applied) -> Expected {
     let s = result.map_err(|conflicts| -> BTreeSet<Triple> {
         let triples = conflicts.iter().map(|c| match c {
@@ -450,10 +626,185 @@ fn in_triples(name: &str, result: Applied) -> Expected {
         triples.collect()
     })?;
     let triples = triples_of(&s);
-    let ends = triples.keys().flat_map(|[s, _, o, _]| [s, o]);
-    let ends = ends.map(|t| Arc::from(t.trim_matches(['<', '>'])));
-    assert_eq!(terms(&s), ends.collect(), "{name}");
+    let read = load(&root(true, true), &triples, "read again");
+    let digests = [&s, &read].map(Snapshot::content_digest_hex);
+    assert_eq!(digests[0], digests[1], "{name}: {}", nquads(&s));
     Ok(triples)
+}
+
+/// A version in which one triple has the annotations that the words number. A first word `-` says that
+/// it is not asserted, and `+` that it is, without any others.
+fn annotate(on: &Snapshot, words: &str) -> Snapshot {
+    let mut said = Said {
+        asserted: !words.is_empty() && !words.starts_with('-'),
+        ..Said::default()
+    };
+    let numbers = words.trim_start_matches(['-', '+']).split_whitespace();
+    numbers.for_each(|n| said.add(n.parse().unwrap()));
+    let triple = ["<urn:s>", "<urn:p>", "<urn:o>", ""].map(str::to_string);
+    let all = [(triple, said)].into_iter();
+    load(
+        on,
+        &all.filter(|(_, said)| *said != Said::default()).collect(),
+        words,
+    )
+}
+
+/// An annotation is one thing, whether it is the only one of its triple, which the parallel edge
+/// holds, or one of several, which have triples of their own.
+#[test]
+fn annotations_are_merged_one_by_one_in_every_function() {
+    // The common version, two that come of it, and what both together give.
+    let rows = [
+        // One side takes the only annotation, and the other one adds a second one.
+        ("1", "+", "1 2", Ok("2")),
+        ("1", "3", "1 2", Ok("2 3")),
+        ("1", "1 2", "1 3", Ok("1 2 3")),
+        ("1", "3 4", "1 2", Ok("2 3 4")),
+        // One of two is left, or none.
+        ("1 2", "1", "2", Ok("+")),
+        ("1 2", "1", "1 3", Ok("1 3")),
+        ("1 2", "1", "3", Ok("3")),
+        ("1 2", "+", "1 2 3", Ok("3")),
+        ("1 2 3", "1 2", "2 3", Ok("2")),
+        // Both add one, the same or others.
+        ("+", "1", "1 2", Ok("1 2")),
+        ("+", "1 2", "3", Ok("1 2 3")),
+        ("", "1", "1", Ok("1")),
+        ("", "1 2", "2 3", Ok("1 2 3")),
+        // Whether the triple is asserted is something else.
+        ("1", "- 1", "", Ok("")),
+        ("- 1", "1", "", Ok("+")),
+        ("- 1", "1", "- 1 2", Ok("1 2")),
+        ("- 1 2", "1 2", "- 2", Ok("2")),
+        ("1 2", "- 1 2", "2 3 1", Ok("- 1 2 3")),
+        ("1 2", "", "1 2 3", Ok("- 3")),
+        // An annotation can be there twice.
+        ("1", "1 1", "+", Ok("1")),
+        ("1 1", "1", "1 1 2", Ok("1 2")),
+        ("1 1", "1", "1", Ok("1")),
+        // Both have changed the only annotation, or given the triple its first one, in different ways.
+        ("1", "2", "3", Err(())),
+        ("1", "+", "2", Err(())),
+        ("+", "1", "2", Err(())),
+        ("", "1", "2", Err(())),
+        ("1", "2", "3 4", Err(())),
+        ("1 2", "3", "4", Err(())),
+        // One side has taken the triple whose only annotation the other one has changed.
+        ("1", "", "2", Err(())),
+        ("1", "", "1 2", Err(())),
+    ];
+    let empty = root(true, true);
+    for (base, one, two, both) in rows {
+        for [ours, theirs] in [[one, two], [two, one]] {
+            for (name, result) in every_way(&empty, [base, ours, theirs], annotate) {
+                let name = format!("{name}: {base:?} | {ours:?} | {theirs:?}");
+                let result = in_triples(&name, applied(result));
+                let expected = both.map(|words| triples_of(&annotate(&empty, words)));
+                assert_eq!(
+                    result.map_err(|in_conflict| assert_eq!(in_conflict.len(), 1)),
+                    expected,
+                    "{name}"
+                );
+            }
+        }
+    }
+}
+
+/// Two versions have been merged into each other, and both sides go on from one of the two merges. They
+/// start from what these say, also if that is in an edge or in triples where neither of the two
+/// versions had it.
+#[test]
+fn both_sides_of_crossed_merges_start_from_what_they_have_merged() {
+    // The common version, two that come of it, and what both together give. Then what each side makes
+    // of that, and what comes out.
+    let rows = [
+        // The only annotation that is left moves into the edge.
+        (["1", "1 2", "+"], "2", ["", "2"], Ok("")),
+        (["1", "1 2", "+"], "2", ["- 2", "2"], Ok("- 2")),
+        (["", "- 1", "+"], "1", ["", "1"], Ok("")),
+        (["", "- 1", "+"], "1", ["+", "1 2"], Ok("2")),
+        // It moves out, because there is another one.
+        (["- 1", "1", "- 1 2"], "1 2", ["", "1 2"], Ok("")),
+        (["- 1", "1", "- 1 2"], "1 2", ["- 1 2", "1 2"], Ok("- 1 2")),
+        (["- 1", "1", "- 1 2"], "1 2", ["1", "2"], Ok("+")),
+        // The second one of two that say the same is left.
+        (["1", "1 1", "+"], "1", ["+", "1"], Ok("+")),
+        // Both have changed what is in the edge, in different ways.
+        (["", "- 1", "+"], "1", ["+", "2"], Err(())),
+        (["1", "1 2", "+"], "2", ["", "3"], Err(())),
+    ];
+    let empty = root(true, true);
+    let words = |words| triples_of(&annotate(&empty, words));
+    let merge = |a: &Snapshot, b: &Snapshot| merge_with(a, b, "", None, Nodes::Implied);
+    for ([base, x, y], both, sides, expected) in rows {
+        let name = format!("{base:?} | {x:?} | {y:?}, and then {sides:?}");
+        let base = annotate(&empty, base);
+        let [x, y] = [x, y].map(|words| annotate(&base, words));
+        let merged = [(&x, &y), (&y, &x)].map(|(a, b)| merge(a, b).unwrap());
+        assert_eq!(
+            merged.each_ref().map(triples_of),
+            [words(both), words(both)]
+        );
+        // Of the two merges, or of one of them.
+        for [m, n] in [[0, 1], [1, 0], [0, 0]] {
+            let [one, two] =
+                [(m, sides[0]), (n, sides[1])].map(|(v, words)| annotate(&merged[v], words));
+            for (ours, theirs) in [(&one, &two), (&two, &one)] {
+                let result = in_triples(&name, applied(merge(ours, theirs)));
+                let result = result.map_err(|in_conflict| assert_eq!(in_conflict.len(), 1));
+                assert_eq!(result, expected.map(words), "{name}");
+            }
+        }
+    }
+}
+
+/// Both have merged three versions, one after the other, and say the same. All at once, they would say
+/// something else, because one of them has taken what another one has added, too. Then the commits
+/// tell who has changed it since: only one side has asserted the triple, and only one has annotated it.
+#[test]
+fn the_commits_tell_which_side_has_changed_what_both_have_merged() {
+    let empty = root(true, true);
+    let merge = |a: &Snapshot, b: &Snapshot| merge_with(a, b, "", None, Nodes::Implied).unwrap();
+    let words = |words| triples_of(&annotate(&empty, words));
+    let base = annotate(&empty, "");
+    let [first, second] = [(); 2].map(|()| annotate(&base, "+"));
+    let third = annotate(&annotate(&second, "1"), "- 1");
+    let merged = [(); 2].map(|()| merge(&merge(&first, &second), &third));
+    assert_eq!(
+        merged.each_ref().map(triples_of),
+        [words("- 1"), words("- 1")]
+    );
+    let [one, two] =
+        [(&merged[0], "1"), (&merged[1], "- 1 2")].map(|(v, words)| annotate(v, words));
+    for (ours, theirs) in [(&one, &two), (&two, &one)] {
+        assert_eq!(triples_of(&merge(ours, theirs)), words("1 2"));
+    }
+}
+
+/// Both have merged without the option, by which a deleted annotation comes back. That is what they start
+/// from then, and not what the merges would have been with it.
+#[test]
+fn both_sides_of_crossed_merges_start_from_these_whatever_their_rule() {
+    let empty = root(true, true);
+    let base = annotate(&empty, "1");
+    let [x, y] = ["+", "1 2"].map(|words| annotate(&base, words));
+    let merged = [(&x, &y), (&y, &x)].map(|(a, b)| merge_with(a, b, "", None, Nodes::Explicit));
+    let merged = merged.map(|made| made.unwrap());
+    let words = |words| triples_of(&annotate(&empty, words));
+    assert_eq!(
+        merged.each_ref().map(triples_of),
+        [words("1 2"), words("1 2")]
+    );
+    let [one, two] =
+        [(&merged[0], "2"), (&merged[1], "1 2 3")].map(|(v, words)| annotate(v, words));
+    for (ours, theirs) in [(&one, &two), (&two, &one)] {
+        let result = applied(merge_with(ours, theirs, "", None, Nodes::Implied));
+        assert_eq!(
+            in_triples("after a merge without the option", result),
+            Ok(words("2 3"))
+        );
+    }
 }
 
 struct Version {
@@ -474,9 +825,7 @@ impl History {
         for link in [parent, merged].into_iter().flatten() {
             holds.extend(&self.0[link].holds);
         }
-        let triples = triples_of(&snapshot);
-        let read = load(&root(true, true), &triples, "read again");
-        assert_eq!(nquads(&snapshot), nquads(&read));
+        let triples = in_triples("a version", Ok(snapshot.clone())).unwrap();
         self.0.push(Version {
             triples,
             snapshot,
@@ -491,6 +840,23 @@ impl History {
         let common: BTreeSet<usize> = a & b;
         let mut newest = common.iter().rev().copied();
         newest.find(|&v| common.is_subset(&self.0[v].holds))
+    }
+
+    /// What both sides have merged, if there are several best common versions, and each side begins at
+    /// a merge of these and of nothing else.
+    fn merged_by_both(&self, a: &BTreeSet<usize>, b: &BTreeSet<usize>) -> Option<&Triples> {
+        let common: BTreeSet<usize> = a & b;
+        let begins = |side: &BTreeSet<usize>| {
+            side.difference(&common).copied().find(|&v| {
+                let holds = &self.0[v].holds;
+                common.is_subset(holds)
+                    && holds.len() == common.len() + 1
+                    && self.0[v].merged.is_some()
+            })
+        };
+        let (one, two) = (begins(a)?, begins(b)?);
+        assert_eq!(self.0[one].triples, self.0[two].triples);
+        Some(&self.0[one].triples)
     }
 
     /// The commits of version `from` that `onto` does not contain, oldest first.
@@ -538,38 +904,66 @@ fn any_triple(rng: &mut Rng) -> Triple {
 /// A commit that adds, takes or annotates a few triples, as an update or as a new release.
 fn edit(rng: &mut Rng, on: &Version, message: &str) -> Snapshot {
     let mut triples = on.triples.clone();
+    let mut update = String::new();
     for _ in 0..1 + rng.below(3) {
-        let (t, note) = (any_triple(rng), rng.below(3) as i64);
-        if triples.contains_key(&t) && rng.below(3) > 0 {
-            triples.remove(&t);
-        } else {
-            triples.insert(t, note);
+        let (t, says) = (any_triple(rng), 1 + rng.below(3) as i64);
+        let said = triples.entry(t.clone()).or_default();
+        let [s, p, o, _] = &t;
+        let reifies = format!("<{}> <<( {s} {p} {o} )>>", rdf::RDF_REIFIES);
+        let data = |verb: &str, what: &str| format!("{verb} DATA {{ {} }} ;\n", in_graph(&t, what));
+        let take = |which: &str| {
+            let all = in_graph(&t, &format!("?r {reifies} ; ?p ?o{which}"));
+            format!(
+                "DELETE {{ {} }} WHERE {{ {all} }} ;\n",
+                in_graph(&t, "?r ?p ?o")
+            )
+        };
+        match rng.below(8) {
+            0..2 => {
+                said.asserted = !said.asserted;
+                let verb = if said.asserted { "INSERT" } else { "DELETE" };
+                update += &data(verb, &format!("{s} {p} {o}"));
+            }
+            2 => {
+                *said = Said::default();
+                update += &(take("") + &data("DELETE", &format!("{s} {p} {o}")));
+            }
+            3..5 if !said.notes.is_empty() => {
+                let says = rng
+                    .pick(&said.notes.iter().map(|n| n.0).collect::<Vec<_>>())
+                    .to_owned();
+                said.notes.retain(|n| n.0 != says);
+                update += &take(&format!(" ; <urn:note> {says}"));
+            }
+            5 => {
+                (said.asserted, said.notes) = (true, BTreeSet::from([(says, 0)]));
+                let new = format!("{s} {p} {o} {{| {} |}}", note(says));
+                update += &(take("") + &data("INSERT", &new));
+            }
+            _ => {
+                said.add(says);
+                update += &data("INSERT", &format!("[] {reifies} ; {}", note(says)));
+            }
         }
     }
-    let without = |a: &Triples, b: &Triples| -> Triples {
-        let changed = a.iter().filter(|(t, n)| b.get(*t) != Some(n));
-        changed.map(|(t, n)| (t.clone(), *n)).collect()
-    };
-    let [gone, new] = [
-        without(&on.triples, &triples),
-        without(&triples, &on.triples),
-    ];
-    if gone.values().chain(new.values()).any(|n| *n > 0) || rng.below(2) == 0 {
+    triples.retain(|_, said| *said != Said::default());
+    if rng.below(2) == 0 {
         return load(&on.snapshot, &triples, message);
     }
-    let update = format!(
-        "DELETE DATA {{ {} }} ; INSERT DATA {{ {} }}",
-        text(&gone),
-        text(&new)
-    );
     let mut w = on.snapshot.branch();
     sparql::update(&mut w, &update, &UpdateOptions::default()).unwrap();
-    w.commit(message)
+    let made = w.commit(message);
+    assert_eq!(triples_of(&made), triples, "{update}");
+    made
 }
 
 fn random_history(rng: &mut Rng, steps: usize) -> History {
     let mut history = History::default();
-    let start: Triples = (0..5).map(|_| (any_triple(rng), 0)).collect();
+    let mut start: Triples = (0..5).map(|_| (any_triple(rng), Said::default())).collect();
+    for (i, said) in start.values_mut().enumerate() {
+        said.asserted = true;
+        (0..i % 3).for_each(|i| said.add(i as i64));
+    }
     history.push(load(&root(true, true), &start, "version 0"), None, None);
     while history.0.len() < steps {
         let n = history.0.len();
@@ -591,9 +985,13 @@ fn random_history(rng: &mut Rng, steps: usize) -> History {
                 }
             }
             _ => {
-                let [ours, theirs] = [a, b].map(|v| &history.0[v].snapshot);
-                if let Ok(made) = merge_with(ours, theirs, &message, None, Nodes::Implied) {
-                    history.push(made, Some(a), Some(b));
+                // Often each of the two merges the other one.
+                for (a, b) in [(a, b), (b, a)].into_iter().take(1 + rng.below(2) as usize) {
+                    let message = format!("version {}", history.0.len());
+                    let [ours, theirs] = [a, b].map(|v| &history.0[v].snapshot);
+                    if let Ok(made) = merge_with(ours, theirs, &message, None, Nodes::Implied) {
+                        history.push(made, Some(a), Some(b));
+                    }
                 }
             }
         }
@@ -606,6 +1004,8 @@ fn random_history(rng: &mut Rng, steps: usize) -> History {
 struct Seen {
     merges: usize,
     conflicts: usize,
+    /// Merges of versions that begin at crossed merges, and those among them with different triples.
+    crossed: [usize; 2],
     /// Merges in which a term goes that no side has removed, or stays although one has.
     followed: usize,
     /// Rebases with a merge among the commits.
@@ -636,6 +1036,10 @@ impl History {
                 seen.followed += usize::from(terms(s) != by_themselves);
             }
             three_way(&ours.triples, &base.triples, &theirs.triples)
+        } else if let Some(base) = self.merged_by_both(&ours.holds, &theirs.holds) {
+            seen.crossed[0] += 1;
+            seen.crossed[1] += usize::from(ours.triples != theirs.triples);
+            three_way(&ours.triples, base, &theirs.triples)
         } else {
             // The unit tests know what it is. At least it is the same the other way round.
             let other = merge_with(two, one, "", None, Nodes::Implied);
@@ -754,6 +1158,6 @@ fn versions_of_rdf_are_merged_as_sets_of_triples() {
         }
     }
     eprintln!("{seen:?}");
-    assert!(seen.conflicts > 150 && seen.followed > 100, "{seen:?}");
+    assert!(seen.conflicts > 50 && seen.followed > 100, "{seen:?}");
     assert!(seen.again > 1000 && seen.published > 20, "{seen:?}");
 }

@@ -212,31 +212,31 @@ pub fn is_proper_coloring(snapshot: &Snapshot, coloring: &[(&str, usize)]) -> Re
 pub fn chromatic_number(snapshot: &Snapshot) -> Result<usize> {
     let g = snapshot.frozen();
     require_undirected(&g)?;
-    Ok(exact_coloring(&g).0)
+    Ok(exact_coloring(&g)?.0)
 }
 
 /// An optimal coloring `{node: color}` found by DSatur branch and bound.
 pub fn optimal_coloring(snapshot: &Snapshot) -> Result<NodeMap<usize>> {
     let g = snapshot.frozen();
     require_undirected(&g)?;
-    let (_, color) = exact_coloring(&g);
+    let (_, color) = exact_coloring(&g)?;
     Ok(to_map(&g, color.into_iter().enumerate()))
 }
 
-fn exact_coloring(g: &Frozen) -> (usize, Vec<usize>) {
+fn exact_coloring(g: &Frozen) -> Result<(usize, Vec<usize>)> {
     let ticker = Ticker::new();
     let adj = simple_adj(g);
     let n = adj.len();
     if n == 0 {
-        return (0, Vec::new());
+        return Ok((0, Vec::new()));
     }
-    let clique = max_clique_of(&adj);
+    let clique = max_clique_of(&adj)?;
     let lower = clique.len().max(1);
     let deg: Vec<usize> = adj.iter().map(Vec::len).collect();
     let mut best_color = greedy(&adj, &dsatur_order(&adj, &deg));
     let mut best = best_color.iter().copied().max().map_or(0, |c| c + 1);
     if best == lower {
-        return (best, best_color);
+        return Ok((best, best_color));
     }
     // The clique's nodes need distinct colors: fixing them breaks symmetry.
     let mut color = vec![usize::MAX; n];
@@ -295,5 +295,5 @@ fn exact_coloring(g: &Frozen) -> (usize, Vec<usize>) {
             }
         }
     }
-    (best, best_color)
+    Ok((best, best_color))
 }

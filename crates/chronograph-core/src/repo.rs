@@ -1093,7 +1093,10 @@ impl LockFile {
             match OpenOptions::new().write(true).create_new(true).open(&path) {
                 Ok(mut f) => {
                     let _ = writeln!(f, "{}", std::process::id());
-                    return Ok(Some(LockFile(path)));
+                    let lock = LockFile(path);
+                    // Called off while it was waiting: then nothing begins.
+                    cancel::check();
+                    return Ok(Some(lock));
                 }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists || transient(&e) => {
                     if start.elapsed() >= timeout {
@@ -1836,9 +1839,25 @@ impl Repository {
     /// that rather than something else. Empty directories left behind are no obstacle and are
     /// removed.
     fn obstacle(&self, name: &str) -> Result<Option<Obstacle>> {
+        for _ in 0..REF_LOOKS {
+            if let Some(found) = self.look_around(name)? {
+                return Ok(found);
+            }
+        }
+        Err(Error::Io {
+            path: self.root.join("refs").display().to_string(),
+            message: format!("the refs around {name:?} move faster than they can be read"),
+        })
+    }
+
+    /// [`Repository::obstacle`], or `None` if what is in the way does not have the name under which it
+    /// was found. Where the file system ignores case, a directory opens under every spelling, so one
+    /// that others have put in the place of `a` since `a` was listed may be `A`.
+    fn look_around(&self, name: &str) -> Result<Option<Option<Obstacle>>> {
+        let is_there = |called: &str| self.is_listed(called, &mut HashMap::new());
         let refuse = |why: String| {
             let why = format!("ref {name:?} cannot be created: {why}");
-            Ok(Some(Obstacle::Name(why)))
+            Ok(Some(Some(Obstacle::Name(why))))
         };
         if name
             .split('/')
@@ -1848,11 +1867,14 @@ impl Repository {
         }
         let nested = |path: PathBuf, while_what: String| {
             let message = format!("{REFUSED}{name:?} cannot be created while {while_what}");
-            Ok(Some(Obstacle::Nested(path, message)))
+            Ok(Some(Some(Obstacle::Nested(path, message))))
         };
         let refs = self.root.join("refs");
         let left = |file: PathBuf| {
             let called = name_below(&refs, &file).unwrap_or_default();
+            if !is_there(&called)? {
+                return Ok(None);
+            }
             let why = match called.ends_with(".tmp") {
                 true => " (an interrupted writer left it behind; a garbage collection deletes it)",
                 false => "",
@@ -1867,6 +1889,8 @@ impl Repository {
             let is_last = parts.peek().is_none();
             // Everything that concerns this part of the name, under its real name: a file can open
             // under others.
+            #[cfg(test)]
+            tests::look("around");
             let mut entries = entries_in(&dir).map_err(|e| io_error(&dir, e))?;
             entries.retain(|(found, _)| {
                 let found = found.to_string_lossy();
@@ -1901,6 +1925,9 @@ impl Repository {
                 }
                 let path = dir.join(&*found);
                 let found = format!("{above}{found}");
+                if !is_there(&found)? {
+                    return Ok(None);
+                }
                 return if !is_same {
                     refuse(format!(
                         "{found:?} exists, and names that differ only in letter case are the same \
@@ -1920,9 +1947,9 @@ impl Repository {
             above.push('/');
         }
         match held {
-            Some(Held::Lock(lock)) => Ok(Some(Obstacle::Lock(lock))),
+            Some(Held::Lock(lock)) => Ok(Some(Some(Obstacle::Lock(lock)))),
             Some(Held::Other(file)) => left(file),
-            _ => Ok(None),
+            _ => Ok(Some(None)),
         }
     }
 
@@ -2545,8 +2572,9 @@ impl Repository {
     /// All commits are copied first and every move is checked before the first one is made, so
     /// a ref that diverged here (`NotFastForward`), or one that cannot be created beside the
     /// refs that exist, leaves every ref where it was. The moves themselves are atomic one by
-    /// one, not together: if another writer gets in between, or the process stops, some refs may
-    /// have moved. Every ref then still holds a whole history, and calling this again continues.
+    /// one, not together: if another writer gets in between, or the copy is cancelled or its
+    /// process ends, some refs may have moved. Every ref then still holds a whole history, and
+    /// calling this again continues.
     pub fn copy_refs_from<R: Remote + ?Sized>(&self, remote: &R) -> Result<()> {
         let refs = remote.remote_refs()?;
         for &(_, id) in &refs {
@@ -2565,8 +2593,6 @@ impl Repository {
             }
         }
         check_new_refs(&new)?;
-        // Once the refs begin to move, they all do.
-        let _finish = Aside::new();
         for (name, id) in &refs {
             copying(remote, self, *id, true, || {
                 Repository::fast_forward(self, name, *id)
@@ -3353,7 +3379,8 @@ mod tests {
         let change = move |from: State, to: State| {
             if let Some((name, _)) = from {
                 fs::remove_file(refs.join(name)).unwrap();
-                if let Some((dir, _)) = name.split_once('/') {
+                let dirs = Path::new(name).ancestors().skip(1);
+                for dir in dirs.filter(|dir| *dir != Path::new("")) {
                     fs::remove_dir(refs.join(dir)).unwrap();
                 }
             }
@@ -3385,6 +3412,40 @@ mod tests {
         let states = states.take();
         change(*states.last().unwrap(), None);
         (out, states)
+    }
+
+    /// The refs around a new one are looked at directory by directory, and others can replace one of
+    /// these by one with another spelling meanwhile. (If nothing is found, the writer takes its lock and
+    /// looks again, and then nobody can.)
+    #[test]
+    fn a_new_ref_is_refused_for_what_was_there_at_some_moment() {
+        const ID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n";
+        let tmp = TempDir::new("around");
+        let repo = Repository::init(tmp.0.join("r")).unwrap();
+        let there = ["a", "A", "a/b", "A/b", "a/B", "A/B", "a/b/c"].map(|name| Some((name, ID)));
+        let states: Vec<State> = there.into_iter().chain([None]).collect();
+        for name in ["a", "a/b", "a/b/c", "a/b/c/d"] {
+            let look = |begin: State, plan: &[(usize, State)]| {
+                let look = || match repo.obstacle(name).unwrap()? {
+                    Obstacle::Name(why) | Obstacle::Nested(_, why) => Some(why),
+                    Obstacle::Lock(path) => panic!("no lock is there: {path:?}"),
+                };
+                while_changing(&repo, begin, plan, false, look).0
+            };
+            let alone: Vec<_> = states.iter().map(|&state| look(state, &[])).collect();
+            for (i, &begin) in states.iter().enumerate() {
+                for (j, &end) in states.iter().enumerate() {
+                    for step in 0..3 {
+                        let found = look(begin, &[(step, end)]);
+                        let right = found.is_none() || found == alone[i] || found == alone[j];
+                        assert!(
+                            right,
+                            "{name} from {begin:?} to {end:?} at {step}: {found:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     /// Others create, move and delete refs while somebody looks at them, and where the file system

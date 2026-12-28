@@ -38,6 +38,7 @@ from chronograph._native import (
     _shacl_validator_of_reasoner,
     _ShaclShapes,
     _ShaclValidator,
+    _watched,
 )
 from chronograph.ontology import Reasoner
 from chronograph.rdf import Format, GraphSelection, Source, _graph_names, _no_document, _read, _selection
@@ -191,7 +192,7 @@ class Shapes:
 def _results(
     rows: list[tuple[str, str | None, str | None, str, str, str, list[str], str | None]],
 ) -> list[ValidationResult]:
-    return [ValidationResult(f, p, v, s, c, sev, tuple(m), q) for f, p, v, s, c, sev, m, q in rows]
+    return [ValidationResult(f, p, v, s, c, sev, tuple(m), q) for f, p, v, s, c, sev, m, q in _watched(rows)]
 
 
 class Validator:

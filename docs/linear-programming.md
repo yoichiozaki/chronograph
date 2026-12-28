@@ -44,8 +44,9 @@ float_guidance=True, basis=None)` minimizes `objective · x` (or maximizes it wi
 
 Numbers are `int`s of any size (or what Python [takes for one](semantics.md#errors), such as NumPy's
 integers), finite `float`s (their exact binary value) or `Fraction`s.
-Generators serve as well as lists: each row, pair and coefficient is converted before the next one
-is asked for, so a generator may fill one list or dict again and again.
+Generators serve as well as lists, and other mappings as well as a dict: each row, pair and
+coefficient is converted before the next one is asked for, so they may fill one list, dict or number
+again and again.
 
 The result is a `LinearProgramResult`:
 

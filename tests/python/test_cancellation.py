@@ -8,7 +8,9 @@ waiting for their end. How soon they stop is only checked roughly, for busy mach
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import copy
+import itertools
 import pickle
 import random
 import subprocess
@@ -21,6 +23,7 @@ import unittest
 from collections.abc import Callable, Generator, Iterator
 from pathlib import Path
 from typing import Literal
+from unittest import mock
 
 import chronograph as cg
 from chronograph import algorithms as alg
@@ -48,12 +51,14 @@ def triples(count: int) -> str:
 
 
 def long_calls() -> dict[str, Call]:
-    """One call of every family of functions, on inputs that take it a long time."""
+    """One call of every family of functions, on inputs that take it a long time but little memory: none asks
+    for more than a few hundred megabytes, so that a small machine can run the tests."""
     path = generators.path_graph(30_000)
     dense = generators.gnp_random_graph(300, 0.5, seed=1)
     clique = generators.complete_graph(150)
     sparse = random_graph(20_000, 80_000)
     small = random_graph(3_000, 12_000)
+    factor = random_graph(1_000, 4_000)
     arcs = random_graph(20_000, 80_000, directed=True)
     chain = generators.path_graph(5_000, directed=True)
     reach = "reach(X, Y) :- edge(X, Y). reach(X, Z) :- reach(X, Y), edge(Y, Z)."
@@ -76,7 +81,7 @@ def long_calls() -> dict[str, Call]:
     return {
         "centrality": lambda: alg.betweenness_centrality(path),
         "all pairs": lambda: alg.global_efficiency(sparse),
-        "shortest paths to rows of Python objects": lambda: alg.all_pairs_shortest_path_length(sparse),
+        "shortest paths to rows of Python objects": lambda: alg.all_pairs_shortest_path_length(small),
         "cliques": lambda: alg.find_cliques(dense),
         "colors": lambda: alg.chromatic_number(dense),
         "cycles": lambda: alg.simple_cycles(clique),
@@ -84,11 +89,11 @@ def long_calls() -> dict[str, Call]:
         "matching": lambda: alg.max_weight_matching(sparse),
         "flows": lambda: alg.gomory_hu_tree(sparse),
         "communities": lambda: alg.girvan_newman(sparse),
-        "layout": lambda: alg.spring_layout(sparse, iterations=10_000, threshold=0.0),
+        "layout": lambda: alg.spring_layout(small, iterations=10_000, threshold=0.0),
         "spectrum": lambda: alg.laplacian_spectrum(random_graph(2_500, 10_000)),
         "walks": lambda: alg.node2vec_walks(sparse, 200, walks_per_node=100, p=0.5),
-        "generator": lambda: generators.gnp_random_graph(30_000, 0.5),
-        "operator": lambda: alg.cartesian_product(small, small),
+        "generator": lambda: generators.gnp_random_graph(8_000, 0.5),
+        "operator": lambda: alg.cartesian_product(factor, factor),
         "temporal": lambda: cg.local_index(sparse, lambda s, node: len(alg.ego_graph(s, node, 2))),
         "index": lambda: [cg.sssp(arcs, v, policy="dynamic") for v in arcs.nodes()],
         "query": lambda: cg.query(clique, "MATCH (a), (b), (c), (d) RETURN count(*)"),
@@ -232,18 +237,140 @@ class Timeouts(unittest.TestCase):
                 kept = workspace.commit("after", timestamp=1)
                 self.assertEqual(kept.to_bytes(), untouched.commit("after", timestamp=1).to_bytes())
 
+    def test_a_statement_can_be_stopped_until_its_result_is_there(self) -> None:
+        """Its rows become objects, which can take long, before the graph changes."""
+        base = generators.path_graph(3)
+        token = cg.CancellationToken()
+
+        def interrupted(*_: object) -> object:
+            raise KeyboardInterrupt
+
+        def cancelled(*_: object) -> object:
+            token.cancel()
+            return alg.density(base)
+
+        ends: list[tuple[Callable[..., object], type[BaseException]]]
+        ends = [(interrupted, KeyboardInterrupt), (cancelled, cg.ComputationCancelledError)]
+        for late, error in ends:
+            with self.subTest(error=error.__name__):
+                g = base.branch()
+                g.add_node("staged")
+                with (
+                    mock.patch("chronograph._execute._result", late),
+                    self.assertRaises(error),
+                    cg.cancellation(token),
+                ):
+                    cg.execute(g, "CREATE (n:New) RETURN n.x")
+                self.assertEqual((g.node_count, g.uncommitted), (4, True))
+        counts = set()
+        for i in range(20):
+            g = base.branch()
+            try:
+                with cg.cancellation(timeout=0.01 * i):
+                    cg.execute(g, "CREATE (n:New) WITH n UNWIND range(1, 200000) AS i RETURN i, [i, i] AS pair")
+                expected = 4
+            except cg.ComputationTimeoutError:
+                expected = 3
+            self.assertEqual(g.node_count, expected)
+            counts.add(expected)
+        self.assertIn(3, counts)
+
+    def test_calls_that_only_read_can_be_stopped(self) -> None:
+        many = 20_000  # lookups that find little just answer
+        star = generators.star_graph(many)
+        g = cg.Graph(directed=True, multigraph=True)
+        g.add_nodes(["a", "b"])
+        g.add_parallel_edges([("a", "b", f"k{i}", 1, None) for i in range(many)])
+        first = g.commit()
+        g.set_parallel_edge("a", "b", "k1", weight=2)
+        second = g.commit()
+        program = alg.LinearProgram([1] * many, [([1] * many, "<=", 1)])
+        no_values = """
+            @prefix sh: <http://www.w3.org/ns/shacl#> .
+            [] a sh:NodeShape ; sh:targetNode <x:a> ; sh:property [ sh:path <x:p> ; sh:nodeKind sh:IRI ] .
+        """
+        values = "".join(f'<x:a> <x:p> "{i}" .\n' for i in range(many))
+        validator = shacl.validator(rdf.parse(values, "nt"), shacl.Shapes(no_values))
+        found = [ontology.Correspondence("x:a", "x:b")]
+        calls: dict[str, Call] = {
+            "neighbors": lambda: star.neighbors("0"),
+            "predecessors": lambda: star.predecessors("0"),
+            "parallel edges": lambda: second.parallel_edges(),
+            "parallel edges of a pair": lambda: second.parallel_edges("a", "b"),
+            "history of a parallel edge": lambda: second.parallel_edge_history("a", "b", "k1"),
+            "common ancestor": lambda: cg.common_ancestor(first, second),
+            "constraint": lambda: program.constraint(0),
+            "results for a node": lambda: validator.results_for("x:a"),
+            "alignment": lambda: ontology.evaluate(found, found),
+        }
+        for name, call in calls.items():
+            with self.subTest(name):
+                call()
+                with self.assertRaises(cg.ComputationTimeoutError), cg.cancellation(timeout=0):
+                    call()
+
+    def test_an_alignment_is_not_read_when_it_is_too_late(self) -> None:
+        pair, taken = ontology.generate_pair(seed=1, classes=5), 0
+
+        def correspondences() -> Iterator[ontology.Correspondence]:
+            nonlocal taken
+            for _ in range(2_000_000):
+                taken += 1
+                yield ontology.Correspondence("x:a", "x:b")
+
+        for use in (ontology.repair, ontology.integrate):
+            for limit, most in ((0.0, 1), (0.05, 1_900_000)):
+                with self.subTest(use=use.__name__, limit=limit):
+                    begin, taken = time.monotonic(), 0
+                    with self.assertRaises(cg.ComputationTimeoutError), cg.cancellation(timeout=limit):
+                        use(pair.a, pair.b, correspondences())
+                    self.assertLess(time.monotonic() - begin, limit + SOON)
+                    self.assertLessEqual(taken, most)
+
+    def test_no_server_starts_or_waits_when_it_is_too_late(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = cg.Repository.init(tmp)
+            with self.assertRaises(cg.ComputationTimeoutError), cg.cancellation(timeout=0):
+                repo.serve()
+            with repo.serve() as server:
+                for timeout in (0.0, 1.0, None):
+                    late = self.assertRaises(cg.ComputationTimeoutError)
+                    with self.subTest(timeout), late, cg.cancellation(timeout=0):
+                        server.wait(timeout)
+            with self.assertRaises(cg.ComputationTimeoutError), cg.cancellation(timeout=0):
+                server.wait()
+            self.assertTrue(server.wait())
+
     def test_edits_and_commits_finish(self) -> None:
         token = cg.CancellationToken()
-        g = cg.Graph()
+        g, multi = cg.Graph(), cg.Graph(multigraph=True)
+        many = [str(i) for i in range(3_000)]
+        pairs = list(itertools.pairwise(many))
         with cg.cancellation(token):
             token.cancel()
-            g.add_node("a")
+            g.add_node("a", {"long": many})
             g.add_nodes(["b", "c"])
             g.add_edges([("a", "b", 1)])
+            # Reading the arguments belongs to the edit, however many they are.
+            g.add_nodes(iter(many))
+            g.add_edges((u, v, 1) for u, v in pairs)
+            g.set_weights((u, v, 2) for u, v in pairs)
+            g.set_node_attributes({node: {"x": list(range(20))} for node in many})
+            g.set_edge_attributes({pair: {"x": {str(i): i for i in range(20)}} for pair in pairs})
+            g.update_node_attrs("a", dict.fromkeys(many, 1))
+            g.update_edge_attrs("a", "b", dict.fromkeys(many, 1))
+            g.set_node_attr("b", "long", many)
+            g.set_edge_attr("a", "b", "long", many)
+            g.remove_edges(iter(pairs[1_000:]))
+            g.remove_nodes(iter(many[2_000:]))
+            multi.add_nodes(many)
+            multi.add_parallel_edges((u, v, None, 1, {"x": list(range(20))}) for u, v in pairs)
             version = g.commit("done")
             with self.assertRaises(cg.ComputationCancelledError):
                 alg.density(version)
-        self.assertEqual((version.node_count, version.edge_count), (3, 1))
+        self.assertEqual((version.node_count, version.edge_count), (2_003, 1_001))
+        self.assertEqual(version.node_attr("b", "long"), many)
+        self.assertEqual(multi.edge_count, len(pairs))
         self.assertGreater(alg.density(version), 0)
 
     def test_the_edits_of_an_import_can_be_stopped(self) -> None:
@@ -261,6 +388,87 @@ class Timeouts(unittest.TestCase):
                 cg.cancellation(token),
             ):
                 cg.from_edges(rows(), multigraph=multigraph)
+
+    def test_an_import_reads_nothing_more_once_it_has_to_stop(self) -> None:
+        """What an iterator has given cannot be read again."""
+        for multigraph in (False, True):
+            nodes, edges = iter(["a", "b"]), iter([("a", "b"), ("b", "c")])
+            with (
+                self.subTest(multigraph=multigraph),
+                self.assertRaises(cg.ComputationTimeoutError),
+                cg.cancellation(timeout=0),
+            ):
+                cg.from_edges(edges, nodes=nodes, multigraph=multigraph)
+            self.assertEqual((list(nodes), list(edges)), (["a", "b"], [("a", "b"), ("b", "c")]))
+        with self.assertRaises(cg.ComputationTimeoutError), cg.cancellation(timeout=0):
+            cg.from_edges([])
+        token = cg.CancellationToken()
+        read = 0
+
+        def repeated() -> Iterator[str]:
+            nonlocal read
+            for read in range(1_000_000):
+                if read == 100:
+                    token.cancel()
+                yield "the same"
+
+        with self.assertRaises(cg.ComputationCancelledError), cg.cancellation(token):
+            cg.from_edges([], nodes=repeated())
+        self.assertLess(read, 5_000)
+
+    def test_reading_a_large_attribute_can_be_stopped(self) -> None:
+        g = cg.Graph(multigraph=True)
+        g.add_nodes(["a", "b"])
+        long = {"x": list(range(1_000))}
+        g.update_node_attrs("a", long)
+        g.add_parallel_edge("a", "b", key="k", attrs=long)
+        version = g.commit()
+        index = cg.local_index(version, lambda s, node: long["x"])
+        reads: dict[str, Call] = {
+            "node_attr": lambda: version.node_attr("a", "x"),
+            "node_attrs": lambda: version.node_attrs("a"),
+            "Graph.node_attrs": lambda: g.node_attrs("a"),
+            "history": lambda: version.node_attr_history("a", "x"),
+            "parallel_edge": lambda: version.parallel_edge("a", "b", "k"),
+            "parallel_edges": lambda: version.parallel_edges("a", "b", data=True),
+            "Graph.parallel_edges": lambda: g.parallel_edges("a", "b", data=True),
+            "local index": lambda: index.value("a"),
+        }
+        for name, read in reads.items():
+            with self.subTest(read=name):
+                expected = read()
+                with self.assertRaises(cg.ComputationTimeoutError), cg.cancellation(timeout=0):
+                    read()
+                self.assertEqual(read(), expected)
+
+    def test_a_transaction_that_is_not_published_leaves_its_graph_uncommitted(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            repo = cg.Repository.init(Path(directory) / "repo", lock_timeout=60)
+            with repo.transaction("main") as g:
+                g.add_node("a", {"x": 1})
+            tip = repo.checkout("main")
+            lock = repo.path / "refs" / "main.lock"
+            lock.write_text("somebody else")
+            with (
+                self.assertRaises(cg.ComputationTimeoutError),
+                cg.cancellation(timeout=0.1),
+                repo.transaction("main") as g,
+            ):
+                g.add_node("b")
+                parent = g.parent_id
+            lock.unlink()
+            self.assertEqual((g.uncommitted, g.parent_id), (True, parent))
+            self.assertEqual(repo.get_ref("main"), tip.commit_id)
+            untouched = tip.branch()
+            untouched.add_node("b")
+            again, wanted = (w.commit("again", timestamp=1) for w in (g, untouched))
+            self.assertEqual(again.commit_id, wanted.commit_id)
+            # The same after a conflict.
+            with self.assertRaises(cg.ReplayConflictError), repo.transaction("main") as g:
+                g.set_node_attr("a", "x", 2)
+                with repo.transaction("main") as other:
+                    other.set_node_attr("a", "x", 3)
+            self.assertTrue(g.uncommitted)
 
     def test_functions_written_in_python_are_never_cut_off(self) -> None:
         """The library stops between its calls of them, and in the calls that they make."""
@@ -283,6 +491,20 @@ class Timeouts(unittest.TestCase):
         path = generators.path_graph(30_000)
         with self.assertRaises(cg.ComputationTimeoutError), cg.cancellation(timeout=0.1):
             alg.astar_path(grid, source, target, lambda *_: len(alg.betweenness_centrality(path)))
+
+        # What they return can compute something when it is read.
+        class Late:
+            def __index__(self) -> int:
+                return len(alg.betweenness_centrality(path))
+
+        class Rows(list[int]):
+            def __iter__(self) -> Iterator[int]:
+                return iter([len(alg.betweenness_centrality(path))])
+
+        with self.assertRaises(cg.ComputationTimeoutError), cg.cancellation(timeout=0.1):
+            alg.astar_path(grid, source, target, lambda *_: Late())
+        with self.assertRaises(cg.ComputationTimeoutError), cg.cancellation(timeout=0.1):
+            cg.local_index(grid, lambda *_: Rows([1]))
 
         def broken(node: str, _: str) -> int:
             raise LookupError(node)
@@ -482,6 +704,50 @@ class Blocks(unittest.TestCase):
         for block in reversed(blocks):
             block.__exit__(None, None, None)
         self.short()
+
+    def test_a_token_that_is_handed_on_from_block_to_block(self) -> None:
+        first = token = cg.CancellationToken()
+        blocks = []
+        for _ in range(2_000):
+            blocks.append(cg.cancellation(token))
+            token = blocks[-1].__enter__()
+        self.short()
+        self.assertFalse(token.cancelled)
+        first.cancel()
+        self.assertTrue(token.cancelled)
+        self.stops(cg.ComputationCancelledError)
+        for block in reversed(blocks):
+            block.__exit__(None, None, None)
+        self.short()
+        # One after the other, as a program would do that runs for long.
+        token = cg.CancellationToken()
+        for _ in range(2_000):
+            with cg.cancellation(token) as token:
+                pass
+        with cg.cancellation(token):
+            self.short()
+
+    def test_a_token_that_is_given_away_stands_for_its_block_alone_afterwards(self) -> None:
+        begun, go_on = threading.Event(), threading.Event()
+        results: list[object] = []
+
+        def work(token: cg.CancellationToken) -> None:
+            with cg.cancellation(token):
+                begun.set()
+                go_on.wait()
+                results.append(self.short())
+
+        with cg.cancellation(timeout=0.2) as outer:
+            with cg.cancellation() as inner:
+                # In no block but its own, also where new threads inherit those around them.
+                thread = threading.Thread(target=contextvars.Context().run, args=(work, inner))
+                thread.start()
+                begun.wait()
+            time.sleep(0.25)
+            self.assertEqual((outer.cancelled, inner.cancelled), (True, False))
+            go_on.set()
+            thread.join()
+        self.assertEqual(results, [self.short()])
 
     def test_arguments(self) -> None:
         for bad in (-1, -0.001, float("nan"), float("inf")):

@@ -51,6 +51,14 @@
 //! ([`CommitDelta::own_nodes`]), so what is said above holds for later merges as well, whether they
 //! decide about nodes or not. Only nodes that stand alone, without edges and attributes, are still
 //! decided like the other elements: nothing else tells whether they are there.
+//!
+//! # Annotations of triples
+//!
+//! In RDF, an annotation is such an element, too, whether a version keeps it in the parallel edge of its
+//! triple or in triples of a reifier ([`crate::rdf::annotations`]). The parallel edges follow from what
+//! comes out for the triple, so a merge can give them values that no commit has. It knows these edges as
+//! well ([`CommitDelta::own_edges`]). Where a triple has had such reifiers, its base is not looked for
+//! edge by edge, but as what the common versions say about it together ([`statements`]).
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
@@ -58,17 +66,18 @@ use std::hash::Hash;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use crate::attrs::{Attrs, Value};
+use crate::attrs::Value;
 use crate::cancel::{Ticker, poll, poll_by};
 use crate::codec::put_value;
 use crate::diff::{Composed, GraphDiff, Nets, assemble, compose_all, net_changes, resolve_sides};
 use crate::error::{Error, Result};
-use crate::graph::{GraphState, Snapshot, edge_target, node_target};
-use crate::multi::decode_record;
+use crate::graph::{Graph, Snapshot, edge_target, node_target};
+use crate::multi::{decode_record, projected_weights};
+use crate::rdf::annotations::{self, Place, Reader, Settled};
 use crate::symbols::{Handle, NamesView};
 use crate::version::{
-    CommitDelta, Meeting, VersionMeta, best_common, descendant_path, is_descendant, paths_between,
-    straight,
+    CommitDelta, Meeting, Own, ParallelKey, VersionMeta, best_common, descendant_path,
+    is_descendant, paths_between, straight,
 };
 
 /// Pairs of versions that are compared at most to find the base of one element. More would take that
@@ -272,6 +281,10 @@ pub(crate) struct Incoming {
     pub(crate) plain: bool,
     /// Where nodes follow from their edges: what would become of them if they did not.
     apart: Option<NodesApart>,
+    /// What becomes of annotations where the changes of single edges do not tell.
+    settled: Option<Settled>,
+    /// The parallel edges that follow from annotations and whose own base takes too long to find.
+    open: Vec<ParallelKey>,
 }
 
 /// What a merge makes of nodes if each one is decided by itself, like every other element.
@@ -283,27 +296,44 @@ struct NodesApart {
     open: Vec<Handle>,
 }
 
-/// The nodes that a merge concerns, and whether each one is there if it is decided by itself (`None`:
-/// that is not known).
+/// What a merge gives if every element is decided by itself.
 #[derive(Default)]
-pub(crate) struct Expected(HashMap<Handle, Option<bool>>);
+pub(crate) struct Expected {
+    /// The nodes that the merge concerns, and whether each one is there then (`None`: that is not known).
+    nodes: HashMap<Handle, Option<bool>>,
+    /// The parallel edges that are something else in the merge, and those of which that is not known.
+    edges: Vec<Place>,
+    open: Vec<ParallelKey>,
+}
 
 impl Expected {
-    /// The nodes that a merge with the content `merged` has changed itself, sorted
-    /// ([`crate::version::CommitDelta::own_nodes`]).
-    pub(crate) fn others(self, merged: &GraphState) -> Vec<Handle> {
-        let nodes = self.0.into_iter();
-        let others = nodes.filter(|(node, there)| *there != Some(merged.contains(*node)));
-        let mut others: Vec<Handle> = others.map(|(node, _)| node).collect();
-        others.sort_unstable();
-        others
+    /// What a merge into `ours`, with the content of `merged`, has changed itself
+    /// ([`CommitDelta::own_nodes`], [`CommitDelta::own_edges`]).
+    pub(crate) fn others(mut self, ours: &Snapshot, merged: &Graph) -> Own {
+        let find = |id: &str| merged.lineage.symbols.lookup(id);
+        let edges = self.edges.into_iter();
+        let edges = edges.filter_map(|(u, v, key)| Some(((find(&u)?, find(&v)?), key)));
+        let mut edges: Vec<ParallelKey> = edges.chain(self.open).collect();
+        for node in edges.iter().flat_map(|&((u, v), _)| [u, v]) {
+            let there = self.nodes.entry(node);
+            there.or_insert_with(|| Some(ours.state().contains(node)));
+        }
+        let nodes = self.nodes.into_iter();
+        let others = nodes.filter(|(node, there)| *there != Some(merged.state.contains(*node)));
+        let mut nodes: Vec<Handle> = others.map(|(node, _)| node).collect();
+        nodes.sort_unstable();
+        edges.sort_unstable();
+        edges.dedup();
+        Own {
+            nodes: nodes.into(),
+            edges: edges.into(),
+        }
     }
 }
 
 impl Incoming {
-    /// What is to be expected of the nodes in a merge into `ours`; nothing if they do not follow from
-    /// their edges.
-    pub(crate) fn expected_nodes(&self, ours: &Snapshot) -> Expected {
+    /// What is to be expected in a merge into `ours`; nothing if nodes do not follow from their edges.
+    pub(crate) fn expected(&self, ours: &Snapshot) -> Expected {
         let Some(apart) = &self.apart else {
             return Expected::default();
         };
@@ -320,13 +350,22 @@ impl Incoming {
         let changed = apart.changed.iter();
         nodes.extend(changed.map(|(node, after)| (*node, Some(*after))));
         nodes.extend(apart.open.iter().map(|node| (*node, None)));
-        Expected(nodes)
+        let edges = self.settled.as_ref().map(|settled| settled.own.clone());
+        Expected {
+            nodes,
+            edges: edges.unwrap_or_default(),
+            open: self.open.clone(),
+        }
     }
 
     /// The change set that gives the merged content, or the conflicts of the merge, if it is applied
     /// to `ours` with the three-way rule. `theirs` is the version that was merged.
-    pub(crate) fn changes(self, theirs: &Snapshot) -> GraphDiff {
-        assemble(theirs, self.nets)
+    pub(crate) fn changes(self, ours: &Snapshot, theirs: &Snapshot) -> GraphDiff {
+        let mut changes = assemble(theirs, self.nets);
+        if let Some(settled) = self.settled {
+            settled.put_into(&mut changes, &Reader::of_snapshot(ours));
+        }
+        changes
     }
 
     /// The same without the changes that `ours` has already.
@@ -371,7 +410,16 @@ pub(crate) fn incoming(
     }
     let (mine, other) = (&ours.inner.meta, &theirs.inner.meta);
     let implied = rule == crate::Nodes::Implied;
-    let since = |path: &[&VersionMeta], plain| {
+    let annotated = implied && ours.is_multigraph() && ours.is_directed();
+    let names = theirs.names();
+    let settle = |records: &[Net<EdgeAttrs>], known| {
+        let changes = records.iter().map(|(((u, v), key), before, after)| {
+            let edge = [names.arc_ref(*u), names.arc_ref(*v), key];
+            (edge, [before, after])
+        });
+        annotations::settle(changes, &Reader::of_snapshot(ours), known)
+    };
+    let since = |base: &Arc<VersionMeta>, path: &[&VersionMeta], plain| {
         let changes = compose_all(path);
         let nodes = net_changes(changes.nodes);
         let apart = implied.then(|| NodesApart {
@@ -381,22 +429,29 @@ pub(crate) fn incoming(
                 .collect(),
             ..NodesApart::default()
         });
+        let edge_attrs = net_changes(changes.edge_attrs);
+        // Nothing has to be settled if `ours` is the base.
+        let settled = (annotated && !Arc::ptr_eq(base, mine))
+            .then(|| settle(&edge_attrs, Vec::new()))
+            .flatten();
         Incoming {
             nets: Nets {
                 nodes,
                 edges: net_changes(changes.edges),
                 node_attrs: net_changes(changes.node_attrs),
-                edge_attrs: net_changes(changes.edge_attrs),
+                edge_attrs,
             },
             explained: true,
             plain,
             apart,
+            settled,
+            open: Vec::new(),
         }
     };
     if also.is_none()
-        && let Some((_, path)) = straight(mine, other)
+        && let Some((base, path)) = straight(mine, other)
     {
-        return Ok(since(&path, true));
+        return Ok(since(base, &path, true));
     }
     let heads: Vec<_> = [Some(mine), also].into_iter().flatten().collect();
     let sides = Split::new(&heads, other);
@@ -409,7 +464,7 @@ pub(crate) fn incoming(
         [] => return Err(Error::UnrelatedLineage),
         [base] => {
             if let Some(path) = descendant_path(base, other) {
-                return Ok(since(&path, plain));
+                return Ok(since(base, &path, plain));
             }
         }
         _ => {}
@@ -423,7 +478,13 @@ pub(crate) fn incoming(
         (merge.settle::<Nodes>()?, None)
     };
     let node_attrs = merge.settle::<NodeAttrs>()?;
-    let edge_attrs = merge.settle::<EdgeAttrs>()?;
+    let known = if annotated {
+        merge.statements()?
+    } else {
+        Vec::new()
+    };
+    let (edge_attrs, open) = merge.settle_edges(&known)?;
+    let settled = annotated.then(|| settle(&edge_attrs, known)).flatten();
     let edges = if ours.is_multigraph() {
         projected(ours, &edge_attrs)
     } else {
@@ -439,6 +500,8 @@ pub(crate) fn incoming(
         explained: merge.explained,
         plain: also.is_none() || (plain && one),
         apart,
+        settled,
+        open,
     })
 }
 
@@ -456,12 +519,8 @@ fn projected(ours: &Snapshot, records: &[Net<EdgeAttrs>]) -> Vec<Net<Weights>> {
     }
     let edges = pairs.into_iter().map(|(pair, changed)| {
         ticker.tick_by(1 + changed.len());
-        let now: Option<&Arc<Attrs>> = ours.state().edge_attr_map(pair);
-        let others = now.into_iter().flat_map(|records| records.iter());
-        let others = others.filter(|(key, _)| !changed.contains_key(&***key));
-        let least = others.filter_map(|(_, record)| weight(record)).min();
-        let [before, after] =
-            [0, 1].map(|i| changed.values().filter_map(|w| w[i]).chain(least).min());
+        let now = ours.state().edge_attr_map(pair);
+        let [before, after] = projected_weights(now, &changed);
         (pair, before, after)
     });
     edges.filter(|(_, before, after)| before != after).collect()
@@ -486,6 +545,8 @@ impl Changed {
             if version.merged.is_some() {
                 self.anything |= !version.explained;
                 self.nodes.extend(version.delta.own_nodes());
+                self.edge_attrs
+                    .extend(version.delta.own_edges().iter().cloned());
                 continue;
             }
             poll_by(1 + version.delta.nodes.len() + version.delta.edges.len());
@@ -509,6 +570,8 @@ struct Split<'a> {
     best: Rc<[&'a Arc<VersionMeta>]>,
     walk: Meeting<'a>,
     changed: [Changed; 2],
+    /// The commits of each side, for statements.
+    trails: [Trail<'a>; 2],
 }
 
 impl<'a> Split<'a> {
@@ -526,6 +589,7 @@ impl<'a> Split<'a> {
             best: best.into(),
             walk,
             changed: Default::default(),
+            trails: Default::default(),
         };
         split.read();
         split
@@ -658,6 +722,8 @@ struct ByElement<'a> {
     pairs: HashMap<(u64, u64), Split<'a>>,
     /// The values of the best common ancestors, by their numbers.
     views: HashMap<u64, View<'a>>,
+    /// The ways from one version to another one, for statements, by their numbers.
+    lines: HashMap<(u64, u64), Line<'a>>,
     /// The pairs of one best common ancestor and each other one, with the side of the latter.
     lacking: Vec<((u64, u64), usize)>,
     /// The ways to the two sides from their lowest common ancestor, if the commits do not tell in
@@ -684,6 +750,7 @@ impl<'a> ByElement<'a> {
             sides,
             pairs: HashMap::new(),
             views: HashMap::new(),
+            lines: HashMap::new(),
             lacking: Vec::new(),
             ways: None,
             by_value,
@@ -1010,6 +1077,9 @@ fn differing<'t, 'a, V: PartialEq>(
     let pairs = pairs.flat_map(|(i, u)| tips[i + 1..].iter().map(move |v| [u, v]));
     pairs.filter(|[u, v]| u.1 != v.1)
 }
+
+mod statements;
+use statements::{Line, Trail};
 
 #[cfg(test)]
 mod tests;

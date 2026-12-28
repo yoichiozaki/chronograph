@@ -134,6 +134,13 @@ export function readText(text, what = "the text") {
   }
 }
 
+/** `text`, which the engine takes for a name. Throws an Error naming `what` for one that no graph can hold,
+ * because it has halves of characters (surrogates that are not in pairs). */
+export function wellFormed(text, what = "the text") {
+  if (text.isWellFormed()) return text;
+  throw new Error(`${what}: ${quote(text)} has half of a character (a surrogate that is not in a pair), which no graph can hold`);
+}
+
 const OTHER_VALUE = /^(?:-?\d+(?:\.\d+)?(?:e[-+]?\d+)?|-?Infinity|NaN(?:\(.*\))?|true|false|null|[[{].*)$/i;
 
 /** One cell of a table of results: a string as fieldText writes it, but quoted as well if it
@@ -190,6 +197,15 @@ export function formatNumber(value) {
   if (typeof x !== "number") return formatValue(x);
   if (Number.isInteger(x) || !Number.isFinite(x)) return numberText(x);
   return Math.abs(x) >= 1000 || Math.abs(x) < 0.001 ? x.toExponential(3) : x.toFixed(4);
+}
+
+/** Short display text for a guaranteed upper bound: three digits, rounded up. The nearest number can be
+ * smaller than the bound, and is none then. */
+export function formatBound(x) {
+  const text = x.toExponential(2);
+  if (Number(text) >= x) return text;
+  const [digits, exponent] = text.split("e");
+  return Number(`${Number(digits) + 0.01}e${exponent}`).toExponential(2);
 }
 
 const WORDS = [["true", true], ["false", false], ["null", null], ["Infinity", Infinity], ["-Infinity", -Infinity], ["NaN", NaN]];

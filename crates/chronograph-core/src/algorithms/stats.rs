@@ -7,7 +7,9 @@ use std::sync::Arc;
 
 use super::clustering::{DegreeKind, parse_degree, strength_of};
 use super::frozen::Frozen;
-use super::{NodeMap, require_directed, require_nodes, to_ids, to_map};
+use super::operators::complement_edges;
+use super::{NodeMap, check_memory, require_directed, require_nodes, to_ids, to_map};
+use crate::cancel::Large;
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 
@@ -278,10 +280,15 @@ pub fn nodes_with_selfloops(snapshot: &Snapshot) -> Vec<Arc<str>> {
 }
 
 /// Pairs of distinct nodes that are not adjacent (`u < v` if undirected, every ordered pair
-/// if directed), in ID order.
-pub fn non_edges(snapshot: &Snapshot) -> Vec<(Arc<str>, Arc<str>)> {
+/// if directed), in ID order. `LimitExceeded` if there is no memory for so many.
+pub fn non_edges(snapshot: &Snapshot) -> Result<Vec<(Arc<str>, Arc<str>)>> {
     let g = snapshot.frozen();
-    let mut out = Vec::new();
+    let count = complement_edges(&g);
+    check_memory(
+        count * size_of::<(Arc<str>, Arc<str>)>() as u128,
+        format_args!("a list of the {count} pairs without an edge"),
+    )?;
+    let mut out = Large::new(Vec::with_capacity(count as usize));
     for u in 0..g.n() {
         let start = if g.directed { 0 } else { u + 1 };
         for v in start..g.n() {
@@ -290,7 +297,7 @@ pub fn non_edges(snapshot: &Snapshot) -> Vec<(Arc<str>, Arc<str>)> {
             }
         }
     }
-    out
+    Ok(out.into_inner())
 }
 
 #[cfg(test)]

@@ -7,12 +7,16 @@ native module copies the memory of whole columns, so no cell becomes a Python ob
 from __future__ import annotations
 
 import contextlib
+import copy
+import decimal
+import math
+import operator
 import sys
 import types
 from collections import Counter
-from collections.abc import Iterable, Iterator, Sequence
-from itertools import chain
-from typing import TYPE_CHECKING, Any, NamedTuple
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from itertools import accumulate, chain
+from typing import TYPE_CHECKING, Any, NamedTuple, SupportsIndex
 
 from chronograph import _interop
 from chronograph._errors import InvalidValueError
@@ -24,6 +28,7 @@ from chronograph._native import (
     _arrow_tables,
     _ArrowColumn,
     _draft,
+    _watched,
 )
 from chronograph._types import ArrowStream
 
@@ -49,6 +54,44 @@ _STRINGS = frozenset({"string", "large_string", "string_view"})
 _FLAT = frozenset({"null", "bool", *_WIDTHS, *_STRINGS})
 #: The types with items, entries or fields, by the names of the functions of ``pyarrow.types`` that tell them.
 _NESTED = ("list", "large_list", "fixed_size_list", "list_view", "large_list_view", "map", "struct")
+#: The types of the objects in data frames that are taken as they are, and what errors call them.
+_OBJECTS = {
+    bool: "bools",
+    int: "integers",
+    float: "floats",
+    str: "strings",
+    list: "lists",
+    tuple: "lists",
+    dict: "dicts",
+}
+_VALUES: type[Any] = type({}.values())
+
+
+def _items(x: Any) -> tuple[Any, ...]:
+    """The items that a list, a tuple or the values of a dict give. A class of its own can make all of them in one
+    object, so each is copied before the next one is asked for."""
+    if type(x).__iter__ in (list.__iter__, tuple.__iter__, _VALUES.__iter__):
+        return tuple(x)
+    return tuple([copy.deepcopy(item) for item in x])
+
+
+def _entries(x: dict[Any, Any]) -> dict[Any, Any]:
+    """The entries of a dict in the same way: those that it stores, unless its class overrides ``items``."""
+    if type(x).items is dict.items:
+        return dict.copy(x)
+    return {_interop._name(key): copy.deepcopy(item) for key, item in x.items()}
+
+
+#: What makes one of these of an object of a subclass: what it stores, whatever its class overrides, but for a
+#: container what it gives. (A decimal is only looked at: pandas cannot tell that a signaling NaN is one.)
+_STORED: tuple[tuple[Any, Callable[[Any], Any]], ...] = (
+    (str, str.__str__),
+    (int, operator.index),
+    (float, float.__float__),
+    (dict, _entries),
+    (decimal.Decimal, lambda x: None if x.is_nan() else x),
+    ((list, tuple, _VALUES), _items),
+)
 
 
 class ArrowTables(NamedTuple):
@@ -113,48 +156,225 @@ def _conversion(pyarrow: Any, title: str) -> Iterator[None]:
     it: what that raises comes through as it is, also if its class is one of these."""
     try:
         yield
-    except (
-        pyarrow.ArrowInvalid,
-        pyarrow.ArrowTypeError,
-        pyarrow.ArrowNotImplementedError,
-        OverflowError,  # an integer of Python in a data frame that no Arrow type can hold
-    ) as exc:
+    except (pyarrow.ArrowInvalid, pyarrow.ArrowTypeError, pyarrow.ArrowNotImplementedError) as exc:
         raise TypeError(f"the {title} cannot be read as an Arrow table: {exc}") from exc
 
 
-def _misread(types: Any, type_: Any, objects: Iterable[Any]) -> str | None:
-    """What PyArrow took for something else when it gave Python objects the type ``type_``: it makes 1.0 of
-    a ``True`` after a float, and a list of a set, in an order that differs from run to run."""
-    if types.is_floating(type_):
-        return "bools next to floats, which have no common type" if bool in set(map(type, objects)) else None
-    if types.is_list(type_):
-        lists = [x for x in objects if isinstance(x, (list, tuple, set))]  # an array has items of one type
-        if any(isinstance(x, set) for x in lists):
-            return "sets, which have no order; make sorted lists of them"
-        return _misread(types, type_.value_type, chain.from_iterable(lists))
-    if types.is_struct(type_):
-        dicts = [x for x in objects if isinstance(x, dict)]
-        found = (_misread(types, field.type, (x.get(field.name) for x in dicts)) for field in type_)
-        return next(filter(None, found), None)
-    return None
+class _Objects:
+    """Makes the Arrow array of a column of Python objects in a pandas data frame. The objects at one place decide
+    on its type: the cells, or within them the items of all lists or the values of all dicts for one key.
+    PyArrow finds types as well, but by rules of its own. It makes 1.0 of a ``True`` after a float, a negative
+    number of a large ``numpy.uint64`` next to one, a list of a set, in an order that differs from run to run,
+    and one field of the keys ``b"a"`` and ``"a"``, of which it reads one. So it only writes down what is
+    found here."""
+
+    def __init__(self, pyarrow: Any, title: str, name: object) -> None:
+        self.pa, self.title, self.name = pyarrow, title, str(name)
+        self.numpy, self.pandas = sys.modules["numpy"], sys.modules["pandas"]
+
+    def holds(self, what: str) -> TypeError:
+        return TypeError(f"column {self.name!r} of the {self.title} holds {what}")
+
+    def unreadable(self, why: str) -> TypeError:
+        return TypeError(f"the {self.title} cannot be read as an Arrow table: column {self.name!r} {why}")
+
+    def is_vector(self, dtype: Any, dimensions: int) -> bool:
+        """Whether NumPy arrays of this kind stay as they are: one row of numbers that PyArrow can read, which
+        long doubles are not."""
+        return dimensions == 1 and dtype.kind in "biuf" and dtype.char != "g" and bool(dtype.isnative)
+
+    def plain(self, x: Any) -> Any:
+        """``x`` as an object of one of the types in ``_OBJECTS``, as a vector (see :meth:`is_vector`), or as
+        ``None`` if pandas calls it missing. An object of a type that attributes cannot hold stays as it is."""
+        if isinstance(x, self.numpy.generic):
+            x = x.item() if x.dtype.kind in "biuf" else x
+        elif isinstance(x, self.numpy.ndarray):
+            if type(x) is self.numpy.ndarray and self.is_vector(x.dtype, x.ndim):
+                return x
+            if (inner := _interop._unboxed(x)) is not x:
+                return self.plain(inner)
+            if x.dtype.kind not in "biufOUT":
+                raise self.holds(
+                    f"NumPy arrays of {x.dtype} values, which attributes cannot hold; cast it or leave it out"
+                )
+            x = x.tolist()
+        elif isinstance(x, self.pa.Scalar):
+            x = self.object_of(x)
+        if x is None or type(x) in _OBJECTS:
+            return x
+        for type_, stored in _STORED:
+            if isinstance(x, type_):
+                return stored(x)
+        if isinstance(x, (set, frozenset)):
+            raise self.holds("sets, which have no order; make sorted lists of them")
+        return None if self.pandas.isna(x) is True else x
+
+    def object_of(self, x: Any) -> Any:
+        """The object that a scalar of Arrow stands for: a dict for a map, which is a list of pairs for PyArrow."""
+        pa = self.pa
+        if not x.is_valid:
+            return None
+        if isinstance(x, pa.DictionaryScalar):
+            return self.object_of(x.value)
+        if isinstance(x, pa.MapScalar):
+            pairs = [tuple(map(self.object_of, x[i])) for i in range(len(x))]
+            if len(entries := dict(pairs)) < len(pairs):
+                raise self.holds("maps with two entries of one key")
+            return entries
+        if isinstance(x, pa.StructScalar):
+            return {field.name: self.object_of(x[i]) for i, field in enumerate(x.type)}
+        return [*map(self.object_of, x.values)] if isinstance(x, pa.ListScalar) else x.as_py()
+
+    def arrow_array(self, values: list[Any]) -> Any:
+        """The array of scalars of one Arrow type, as in a column of Arrow: a NaN is a value there. None for all
+        others, which count as the objects that they stand for."""
+        pa, scalar = self.pa, self.pa.Scalar
+        type_ = next(x.type for x in values if isinstance(x, scalar))
+        if not all(x.type == type_ if isinstance(x, scalar) else self.is_missing(x) for x in values):
+            return None
+        try:
+            return pa.concat_arrays([pa.repeat(x, 1) if isinstance(x, scalar) else pa.nulls(1, type_) for x in values])
+        except (TypeError, ValueError, NotImplementedError):  # for a type that PyArrow cannot put together
+            return None
+
+    def is_missing(self, x: Any) -> bool:
+        if x is None or isinstance(x, (list, tuple, dict, self.numpy.ndarray)):
+            return x is None
+        found = self.plain(x)
+        return found is None or (type(found) is float and found != found)
+
+    def array(self, values: list[Any], levels: int = _interop._MAX_DEPTH) -> Any:
+        """The array of the objects at one place, whose containers nest at most ``levels`` deep."""
+        pa, none, vector = self.pa, type(None), self.numpy.ndarray
+        types, plain = set(map(type, values)), {none, *_OBJECTS}
+        if vector in types and all(
+            self.is_vector(*kind) for kind in {(x.dtype, x.ndim) for x in values if type(x) is vector}
+        ):
+            plain.add(vector)
+        if not types <= plain:
+            if any(issubclass(x, pa.Scalar) for x in types) and (own := self.arrow_array(values)) is not None:
+                return own
+            # What occurs again is read once, so that it is still one object.
+            read = {id(x): x for x in values if type(x) not in plain}
+            read = {key: self.plain(x) for key, x in read.items()}
+            values = [read.get(id(x), x) for x in values]
+            types = set(map(type, values))
+        if float in types and not types <= {none, float}:
+            values = [None if type(x) is float and x != x else x for x in values]
+            types = set(map(type, values))
+        if other := types - {none, vector, *_OBJECTS}:
+            return self.refused(next(x for x in values if type(x) in other), len(values), levels)
+        kinds = {_OBJECTS.get(type_, "lists") for type_ in types - {none}}
+        if kinds == {"integers", "floats"}:
+            values = [self.equal_float(x) if type(x) is int else x for x in values]
+            kinds = {"floats"}
+        if len(kinds) > 1:
+            first, second = sorted(kinds, key=[*_OBJECTS.values()].index)[:2]
+            if {"bools", "floats"} <= kinds:
+                raise self.holds("bools next to floats, which have no common type")
+            raise self.unreadable(f"holds {first} next to {second}, which have no common type")
+        kind = next(iter(kinds), None)
+        if kind in ("lists", "dicts"):
+            return self.containers(kind, values, levels)
+        if kind == "integers":
+            numbers = [x for x in values if x is not None]
+            low, high = min(numbers), max(numbers)
+            if low < -(2**63) or high >= (2**64 if low >= 0 else 2**63):
+                raise self.unreadable("holds integers that are too large for one type")
+            return pa.array(values, pa.int64() if high < 2**63 else pa.uint64())
+        type_ = {"bools": pa.bool_, "floats": pa.float64, "strings": pa.large_string, None: pa.null}[kind]()
+        return pa.array(values, type_, from_pandas=True)  # which says that NaN is missing
+
+    def equal_float(self, x: int) -> float:
+        try:
+            equal = float(x)
+        except OverflowError:
+            equal = math.inf
+        if equal != x:
+            shown = x if x.bit_length() <= 128 else f"an integer of {x.bit_length()} bits"
+            raise self.unreadable(f"holds {shown} next to floats, and no float is equal to it")
+        return equal
+
+    def refused(self, x: Any, length: int, levels: int) -> Any:
+        """An array without a value. Its type, which is that of PyArrow for an object that attributes cannot
+        hold, is refused by its name where all types are checked."""
+        try:
+            type_ = self.pa.array([x], from_pandas=True).type
+        except (TypeError, ValueError, NotImplementedError, OverflowError) as exc:
+            raise self.unreadable(f"has an object of type {type(x).__name__}: {exc}") from exc
+        if _Arrays(self.pa).unsupported(type_, levels) is None:
+            raise self.holds(
+                f"objects of type {type(x).__name__}, which attributes cannot hold; cast it or leave it out"
+            )
+        return self.pa.nulls(length, type_)
+
+    def containers(self, kind: str, values: list[Any], levels: int) -> Any:
+        """:meth:`array` for lists or dicts. One that occurs again in others is written once: a list can contain
+        itself many times, and the number of its copies would grow with every level."""
+        if levels == 0:
+            raise self.holds("values that are nested too deeply, which attributes cannot hold; cast it or leave it out")
+        there = [x for x in values if x is not None]
+        if levels < _interop._MAX_DEPTH and len(set(map(id, there))) < len(there):
+            different = {id(x): x for x in there}
+            places = dict(zip(different, range(len(different)), strict=True))
+            rows = self.pa.array([None if x is None else places[id(x)] for x in values], self.pa.int64())
+            return self.pa.DictionaryArray.from_arrays(rows, self.array([*different.values()], levels))
+        missing = self.pa.array([x is None for x in values]) if len(there) < len(values) else None
+        return (self.lists if kind == "lists" else self.dicts)(values, missing, levels - 1)
+
+    def lists(self, values: list[Any], missing: Any, levels: int) -> Any:
+        vector = self.numpy.ndarray
+        types = {x.dtype if type(x) is vector else None for x in values if x is not None}
+        if len(types) == 1 and None not in types:
+            empty = self.numpy.empty(0, *types)
+            rows = [empty if x is None else x for x in values]
+            items = self.pa.array(self.numpy.concatenate(rows), from_pandas=True)
+        else:
+            rows = [() if x is None else x.tolist() if type(x) is vector else tuple(x) for x in values]
+            items = self.array([*chain.from_iterable(rows)], levels)
+        ends = self.pa.array([*accumulate(map(len, rows), initial=0)], self.pa.int64())
+        return self.pa.LargeListArray.from_arrays(ends, items, mask=missing)
+
+    def dicts(self, values: list[Any], missing: Any, levels: int) -> Any:
+        if not {*map(type, chain.from_iterable(x for x in values if x is not None))} <= {str}:
+            values = [None if x is None else self.named(x) for x in values]
+        keys = [*dict.fromkeys(chain.from_iterable(x for x in values if x is not None))]
+        if not keys:
+            return self.pa.array([None if x is None else {} for x in values], self.pa.struct([]))
+        fields = [self.array([None if x is None else x.get(key) for x in values], levels) for key in keys]
+        return self.pa.StructArray.from_arrays(fields, names=keys, mask=missing)
+
+    def named(self, x: dict[Any, Any]) -> dict[str, Any]:
+        """``x`` with the characters of its keys, whatever their class says about them."""
+        for key in x:
+            if not isinstance(key, str):
+                raise self.holds(f"dicts with keys of type {type(key).__name__}; they must be strings")
+        named = {str.__str__(key): value for key, value in x.items()}
+        if len(named) < len(x):
+            raise self.holds("dicts with two keys of the same characters")
+        return named
 
 
 def _columns_from_pandas(pyarrow: Any, title: str, frame: Any) -> Any:
     """The PyArrow table of the columns of a pandas data frame. The arrays that convert themselves, whose
-    types can be those of any library, do so before PyArrow converts the rest."""
-    arrays = [column.array for _, column in frame.items()]
-    own = {i: pyarrow.array(array) for i, array in enumerate(arrays) if hasattr(array, "__arrow_array__")}
+    types can be those of any library, do so before PyArrow converts the rest, and so do those of Python
+    objects, which can also be the categories of a column."""
+    own = {}
+    for i, (name, column) in enumerate(frame.items()):
+        array, objects = column.array, _Objects(pyarrow, title, name)
+        labels = getattr(column.dtype, "categories", None)
+        if hasattr(array, "__arrow_array__"):
+            own[i] = pyarrow.array(array)
+        elif column.dtype == object:
+            own[i] = objects.array(column.tolist())
+        elif labels is not None and labels.dtype == object:
+            own[i] = pyarrow.DictionaryArray.from_arrays(array.codes, objects.array(labels.tolist()), from_pandas=True)
     if own:
         frame = frame.copy(deep=False)
         for i in own:
             frame.isetitem(i, False)  # a column to be replaced, whose name PyArrow makes a string
     with _conversion(pyarrow, title):
         table = pyarrow.Table.from_pandas(frame, preserve_index=False)
-    for (_, cells), name, type_ in zip(frame.items(), table.column_names, table.schema.types, strict=True):
-        if pyarrow.types.is_dictionary(type_):
-            cells, type_ = cells.cat.categories, type_.value_type
-        if cells.dtype == object and (found := _misread(pyarrow.types, type_, cells)):
-            raise TypeError(f"column {name!r} of the {title} holds {found}")
     for i, column in own.items():
         table = table.set_column(i, table.column_names[i], column)
     return table
@@ -440,7 +660,7 @@ class _Table:
         size = _interop._CHUNK
         first = rows = 0
         parts: list[tuple[int, list[_ArrowColumn | None]]] = []
-        for batch in self.reader:
+        for batch in _watched(self.reader):
             start = 0
             while start < batch.num_rows:
                 part = batch.slice(start, size - rows)
@@ -468,7 +688,7 @@ def from_arrow(
     multigraph: bool = False,
     default_weight: int = 1,
     message: str = "",
-    timestamp: int | None = None,
+    timestamp: SupportsIndex | None = None,
 ) -> Snapshot:
     """Builds the root snapshot of a new lineage from a table of edges and, optionally, one of nodes:
     PyArrow tables and readers, data frames of Polars and pandas (2.2 or newer), relations of DuckDB,

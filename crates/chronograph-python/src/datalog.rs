@@ -60,7 +60,7 @@ fn facts_to_py<'py>(py: Python<'py>, facts: &[Vec<Term>]) -> PyResult<Bound<'py,
 
 /// A value of a fact given from Python: `bool`, `int` (any size up to 128 bits), `float`,
 /// `str`, or a list or mapping (an attribute value).
-fn to_term(obj: &Bound<'_, PyAny>) -> PyResult<Term> {
+fn to_term(obj: &Bound<'_, PyAny>, objects: &Objects) -> PyResult<Term> {
     if let Ok(b) = obj.cast::<PyBool>() {
         return Ok(Term::Bool(b.is_true()));
     }
@@ -79,7 +79,7 @@ fn to_term(obj: &Bound<'_, PyAny>) -> PyResult<Term> {
     if obj.is_none() {
         return Err(PyTypeError::new_err("facts do not contain None"));
     }
-    match Term::from_value(&to_value(obj, 0)?) {
+    match Term::from_value(&to_value(obj, 0, objects)?) {
         Some(t) => Ok(t),
         None => Err(PyTypeError::new_err(format!(
             "fact values must be bool, int, float, str, a list or a mapping, not {}",
@@ -94,9 +94,10 @@ fn to_fact(fact: &Bound<'_, PyAny>) -> PyResult<Vec<Term>> {
             "a fact is a sequence of values (a tuple), not a str",
         ));
     }
-    let mut out = Vec::new();
+    let (mut out, objects) = (Vec::new(), Objects::default());
     for item in fact.try_iter()? {
-        out.push(to_term(&item?)?);
+        objects.next(fact.py())?;
+        out.push(to_term(&item?, &objects)?);
     }
     Ok(out)
 }

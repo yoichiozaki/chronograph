@@ -7,24 +7,16 @@ same content in another lineage or process gives bit-identical scores. Edge weig
 
 from __future__ import annotations
 
-import operator
 from collections import defaultdict
 from dataclasses import dataclass
+from typing import SupportsIndex
 
 from chronograph._errors import InvalidValueError, NodeNotFoundError
+from chronograph._interop import _text
 from chronograph._native import Snapshot, _label_propagation, _pagerank
+from chronograph._types import FloatInput
 
 __all__ = ["LabelPropagationResult", "PageRankResult", "label_propagation", "pagerank"]
-
-
-def _iterations(max_iterations: int) -> int:
-    """``max_iterations`` as the native functions read numbers (an unsigned 32-bit count)."""
-    if isinstance(max_iterations, bool) or not hasattr(type(max_iterations), "__index__"):
-        raise TypeError(f"max_iterations must be an int, not {type(max_iterations).__name__}")
-    iterations = operator.index(max_iterations)
-    if not 0 <= iterations <= 2**32 - 1:
-        raise InvalidValueError("max_iterations must lie in 0..=2**32 - 1")
-    return iterations
 
 
 @dataclass(frozen=True)
@@ -38,11 +30,18 @@ class PageRankResult:
     #: Whether the last iteration changed the scores by at most the tolerance (L1 norm).
     converged: bool
 
+    def __post_init__(self) -> None:
+        # A class that inherits from str can have its own idea of equality, and a node is known by its ID.
+        if not all(type(node) is str for node in self.scores):
+            scores = {_text("node", node): score for node, score in self.scores.items()}
+            if len(scores) < len(self.scores):
+                raise InvalidValueError("two of the nodes in scores have the same ID")
+            object.__setattr__(self, "scores", scores)
+
     def score(self, node: str) -> float:
         """Score of ``node`` (:class:`~chronograph.NodeNotFoundError`, a ``KeyError``, if it is not in
         the analysed snapshot)."""
-        if not isinstance(node, str):
-            raise TypeError(f"node must be a str, not {type(node).__name__}")
+        node = _text("node", node)
         if node not in self.scores:
             raise NodeNotFoundError(node)
         return self.scores[node]
@@ -70,9 +69,9 @@ class LabelPropagationResult:
 def pagerank(
     snapshot: Snapshot,
     *,
-    damping: float = 0.85,
-    max_iterations: int = 100,
-    tolerance: float = 1e-10,
+    damping: FloatInput = 0.85,
+    max_iterations: SupportsIndex = 100,
+    tolerance: FloatInput = 1e-10,
 ) -> PageRankResult:
     """PageRank as defined by LDBC Graphalytics.
 
@@ -87,11 +86,11 @@ def pagerank(
     ``tolerance >= 0`` (both finite) and ``0 <= max_iterations < 2**32``; ``TypeError`` if
     ``damping`` or ``tolerance`` is not a real number or ``max_iterations`` not an ``int``.
     """
-    scores, iterations, converged = _pagerank(snapshot, damping, _iterations(max_iterations), tolerance)
+    scores, iterations, converged = _pagerank(snapshot, damping, max_iterations, tolerance)
     return PageRankResult(dict(scores), iterations, converged)
 
 
-def label_propagation(snapshot: Snapshot, *, max_iterations: int = 10) -> LabelPropagationResult:
+def label_propagation(snapshot: Snapshot, *, max_iterations: SupportsIndex = 10) -> LabelPropagationResult:
     """Community detection by label propagation as defined by LDBC Graphalytics (CDLP).
 
     Every node starts with its own ID as label; in each synchronous iteration a node takes the
@@ -103,5 +102,5 @@ def label_propagation(snapshot: Snapshot, *, max_iterations: int = 10) -> LabelP
     Raises :class:`~chronograph.InvalidValueError` unless ``0 <= max_iterations < 2**32``;
     ``TypeError`` if it is not an ``int``.
     """
-    labels, iterations, converged = _label_propagation(snapshot, _iterations(max_iterations))
+    labels, iterations, converged = _label_propagation(snapshot, max_iterations)
     return LabelPropagationResult(dict(labels), iterations, converged)

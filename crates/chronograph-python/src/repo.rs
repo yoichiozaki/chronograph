@@ -9,13 +9,13 @@ use std::time::{Duration, Instant};
 
 use chronograph_core as core;
 use core::Remote;
-use core::cancel::shield;
 use pyo3::exceptions::{PyRuntimeError, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PyString};
 
-use crate::cancel::{self, Compute, list};
-use crate::{IntoPyResult, PyGraph, PySnapshot, arg, cannot_pickle, rule, to_py_err, type_name};
+use crate::arg::{self, Items};
+use crate::cancel::{self, Compute, list, program};
+use crate::{IntoPyResult, PyGraph, PySnapshot, cannot_pickle, rule, type_name};
 
 fn parse_id(id: &str) -> PyResult<core::CommitId> {
     id.parse::<core::CommitId>().py()
@@ -235,18 +235,6 @@ impl PyRepository {
     }
 }
 
-/// Failure of an update function: chronograph's own or the Python function's exception.
-enum UpdateFailure {
-    Core(core::Error),
-    Python(PyErr),
-}
-
-impl From<core::Error> for UpdateFailure {
-    fn from(e: core::Error) -> Self {
-        UpdateFailure::Core(e)
-    }
-}
-
 #[pymethods]
 impl PyRepository {
     #[new]
@@ -436,24 +424,20 @@ impl PyRepository {
     fn update(&self, py: Python<'_>, name: &str, edit: Py<PyAny>) -> PyResult<PySnapshot> {
         let repo = &self.inner;
         let edit = |tip: Option<&core::Snapshot>| {
-            Python::attach(|py| {
+            program(|py| {
                 let arg = tip.map(|t| PySnapshot { inner: t.clone() });
-                let out = edit.bind(py).call1((arg,)).map_err(UpdateFailure::Python)?;
+                let out = edit.bind(py).call1((arg,))?;
                 match out.cast::<PySnapshot>() {
                     Ok(snap) => Ok(snap.get().inner.clone()),
-                    Err(_) => Err(UpdateFailure::Python(PyTypeError::new_err(format!(
+                    Err(_) => Err(PyTypeError::new_err(format!(
                         "the update function must return a Snapshot, not {}",
                         type_name(&out)
-                    )))),
+                    ))),
                 }
             })
         };
-        let result = py.compute(|| repo.update(name, |tip| shield(|| edit(tip))))?;
-        match result {
-            Ok(inner) => Ok(PySnapshot { inner }),
-            Err(UpdateFailure::Core(e)) => Err(to_py_err(e)),
-            Err(UpdateFailure::Python(e)) => Err(e),
-        }
+        let inner = py.compute(|| repo.update(name, edit))??;
+        Ok(PySnapshot { inner })
     }
 
     /// A context manager for one change of ref ``name``: entering returns a Graph branched
@@ -461,10 +445,10 @@ impl PyRepository {
     /// is False and a multigraph if ``multigraph`` is True (as for RDF); otherwise the two must match
     /// the tip when they are given. On a normal exit the edits are
     /// committed with ``message`` and ``timestamp`` and published like ``publish`` (concurrent
-    /// changes are combined, ReplayConflictError if they conflict); nothing is written if
-    /// nothing changed (for a ref that does not exist: if the block neither edited the graph nor
-    /// committed it), and nothing at all if the block raises. ``Transaction.snapshot`` is the
-    /// published version afterwards. ``implied_nodes`` is that of ``publish``: always True for RDF.
+    /// changes are combined, ReplayConflictError if they conflict). Nothing is written if the block
+    /// raises or neither edits the graph nor commits it; an edit counts although it changes nothing
+    /// (``Graph.uncommitted``). ``Transaction.snapshot`` is the published version afterwards.
+    /// ``implied_nodes`` is that of ``publish``: always True for RDF.
     #[pyo3(signature = (
         name, *, message = "", timestamp = None, directed = None, multigraph = None,
         implied_nodes = false
@@ -573,6 +557,7 @@ impl PyRepository {
         token: Option<String>,
         read_token: Option<String>,
     ) -> PyResult<PyRepositoryServer> {
+        cancel::check(py)?;
         let path = self.inner.path().to_path_buf();
         let duration = lock_timeout(self.lock_timeout)?;
         let mut options = core::ServerOptions::new();
@@ -609,26 +594,27 @@ impl PyRepository {
     /// An interrupted collection leaves a complete repository, and the next one finishes the
     /// work. Only one runs at a time (RepositoryLockedError after ``lock_timeout``).
     #[pyo3(
-        signature = (*, keep_commits = None, min_age_seconds = 3600.0, dry_run = false),
+        signature = (*, keep_commits = Items::LEFT_OUT, min_age_seconds = 3600.0, dry_run = false),
         text_signature = "(self, *, keep_commits=(), min_age_seconds=3600.0, dry_run=False)"
     )]
     fn gc(
         &self,
         py: Python<'_>,
-        keep_commits: Option<&Bound<'_, PyAny>>,
+        keep_commits: Items<'_>,
         #[pyo3(from_py_with = arg::min_age_seconds)] min_age_seconds: f64,
         dry_run: bool,
     ) -> PyResult<PyGcReport> {
         let mut keep = Vec::new();
-        if let Some(ids) = keep_commits {
-            // One ID would be taken apart, and an empty text would keep nothing.
-            if ids.is_instance_of::<PyString>() || ids.is_instance_of::<PyBytes>() {
+        if let Some(ids) = keep_commits.given() {
+            // One ID would be taken apart, and an empty text or a missing ref would keep nothing.
+            if ids.is_none() || ids.is_instance_of::<PyString>() || ids.is_instance_of::<PyBytes>()
+            {
                 return Err(PyTypeError::new_err(format!(
                     "keep_commits must be an iterable of commit IDs, not {}",
                     type_name(ids)
                 )));
             }
-            for id in ids.try_iter()? {
+            for id in cancel::items(ids)? {
                 keep.push(parse_id(&id?.extract::<String>()?)?);
             }
         }
@@ -897,6 +883,7 @@ impl PyRepositoryServer {
             None => None,
         };
         loop {
+            cancel::check(py)?;
             if !self.is_running() {
                 return Ok(true);
             }
@@ -911,7 +898,6 @@ impl PyRepositoryServer {
                 None => Duration::from_millis(50),
             };
             py.detach(move || std::thread::sleep(pause));
-            cancel::check(py)?;
         }
     }
 
@@ -1057,20 +1043,19 @@ impl PyTransaction {
                 {
                     return Ok(None);
                 }
-                let next = match workspace.head() {
-                    Some(head) => head,
-                    None => match timestamp {
-                        Some(t) => workspace.commit_at(message, t)?,
-                        None => workspace.commit(message),
-                    },
-                };
-                match &base {
-                    Some(b) if b.version_id() == next.version_id() => Ok(Some(next)),
+                let publish = |next: &core::Snapshot| match &base {
+                    Some(b) if b.version_id() == next.version_id() => Ok(next.clone()),
                     base => {
                         let base = base.as_ref().map(core::Snapshot::commit_id);
-                        repo.publish_with(name, &next, base, nodes).map(Some)
+                        repo.publish_with(name, next, base, nodes)
                     }
-                }
+                };
+                // If it is not published, the graph of the block has not been committed either.
+                let published = match workspace.head() {
+                    Some(head) => publish(&head)?,
+                    None => workspace.commit_if(message, timestamp, publish)?,
+                };
+                Ok(Some(published))
             })
             .py()
         };
@@ -1078,9 +1063,9 @@ impl PyTransaction {
         Ok(false)
     }
 
-    /// The published version after a successful ``with`` block (the unchanged tip if nothing
-    /// changed), None before that, if the block raised, or if the ref does not exist and the
-    /// block changed nothing (then nothing is written).
+    /// The published version after a successful ``with`` block. If the block neither edited nor
+    /// committed, nothing is written, and this is the tip as it was, or None for a ref that does not
+    /// exist. None before the end of the block, too, and if it raised.
     #[getter]
     fn snapshot(&self) -> Option<PySnapshot> {
         match &self.state {

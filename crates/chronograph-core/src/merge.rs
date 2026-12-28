@@ -11,6 +11,7 @@ use crate::diff::GraphDiff;
 use crate::error::{AttrTarget, Error, Result};
 use crate::graph::{Graph, Merging, Snapshot, edge_target, node_target};
 use crate::merge_base::incoming;
+use crate::rdf::annotations::{self, Reader};
 use crate::rewrite::merge_again;
 use crate::version::{VersionId, VersionMeta, best_common};
 
@@ -26,8 +27,9 @@ pub enum Nodes {
     Explicit,
     /// Nodes are implied by their edges, as the terms of RDF ([`crate::rdf`]) are by their triples: an
     /// edge brings its ends, and a node goes with its last edge. So only what the two sides have done
-    /// with edges and attributes counts, and no conflict is about a node
-    /// ([`Graph::apply_diff_with`] has the whole rule).
+    /// with edges and attributes counts, and no conflict is about a node. In RDF, that includes every
+    /// annotation of a triple, in whichever form a version keeps it ([`Graph::apply_diff_with`] has the
+    /// whole rule).
     Implied,
 }
 
@@ -264,6 +266,15 @@ impl Graph {
     /// that stood alone before, without edges and attributes, stays unless the change removes it, and
     /// one that the change adds is there afterwards, with or without an edge.
     ///
+    /// Where a directed multigraph holds RDF, each annotation of a triple without blank nodes is an
+    /// element, too. It is the same one in the edge of its triple, where a version keeps the only
+    /// annotation, and in triples of a blank reifier, where it keeps several ([`crate::rdf`]): it goes
+    /// if the change removes it and comes if the change adds it, and the result has the form that
+    /// loading its triples gives. There is a conflict where the edge of the triple has three different
+    /// values, as above, unless all three have the triple and an annotation from before the change is
+    /// still there, in the workspace or after the change: then the two have changed different ones. A
+    /// graph without `rdf:reifies` edges to triple terms has nothing of the kind.
+    ///
     /// ```
     /// use chronograph_core::{Conflict, Error, Graph, Nodes, diff};
     ///
@@ -286,10 +297,28 @@ impl Graph {
     /// # Ok::<(), chronograph_core::Error>(())
     /// ```
     pub fn apply_diff_with(&mut self, changes: &GraphDiff, nodes: Nodes) -> Result<()> {
+        if nodes == Nodes::Implied && self.lineage.multi && self.is_directed() && !self.unlocked {
+            let now = Reader::of_graph(self);
+            let records = changes.edge_attr_changes.iter();
+            let records = records.map(|(u, v, key, before, after)| ([u, v, key], [before, after]));
+            if let Some(settled) = annotations::settle(records, &now, Vec::new()) {
+                // What is wrong with the change set must be said about the whole of it.
+                self.plan_multi(changes, nodes)?;
+                let mut changes = changes.clone();
+                settled.put_into(&mut changes, &now);
+                return self.apply_elements(&changes, nodes);
+            }
+        }
+        self.apply_elements(changes, nodes)
+    }
+
+    /// [`Graph::apply_diff_with`] for a change set in which annotations have been settled
+    /// ([`annotations`]), if there are any: element by element.
+    fn apply_elements(&mut self, changes: &GraphDiff, nodes: Nodes) -> Result<()> {
         if self.lineage.multi && !self.unlocked {
             // Parallel edges are records; the projected edges follow from them.
             let plan = self.plan_multi(changes, nodes)?;
-            return self.unlocked(|g| g.apply_diff_with(&plan, nodes));
+            return self.unlocked(|g| g.apply_elements(&plan, nodes));
         }
         let plan = self.plan(changes, nodes)?;
         if !plan.conflicts.is_empty() {
@@ -555,8 +584,16 @@ impl Graph {
                 }
             }
         }
-        // Removing an edge must not silently drop attributes the change does not remove.
-        for &(u, v) in &remove {
+        // Removing an edge must not silently drop attributes the change does not remove. An edge with an
+        // attribute in conflict is in conflict, too. (In a multigraph, they are edges themselves.)
+        let disputed: HashSet<(String, String)> = conflicts
+            .iter()
+            .filter_map(|conflict| match conflict {
+                Conflict::Attribute { u, v: Some(v), .. } if !self.lineage.multi => Some(key(u, v)),
+                _ => None,
+            })
+            .collect();
+        remove.retain(|&(u, v)| {
             cancel::poll();
             let lost: Vec<String> = edge_attrs_now(u, v)
                 .map(|m| {
@@ -566,6 +603,7 @@ impl Graph {
                         .collect()
                 })
                 .unwrap_or_default();
+            let goes = lost.is_empty() && !disputed.contains(&key(u, v));
             if !lost.is_empty() {
                 conflicts.push(Conflict::AttributesInUse {
                     u: u.to_string(),
@@ -573,7 +611,8 @@ impl Graph {
                     keys: lost,
                 });
             }
-        }
+            goes
+        });
 
         let mut plan = Plan {
             conflicts,
@@ -778,9 +817,9 @@ pub fn merge_at(
 /// * Two versions without nodes that stand alone (that have neither edges nor attributes) give a merge
 ///   without them. So the merge of two versions that [`crate::rdf::serialize`] writes can be written,
 ///   too.
-/// * What the two sides have done with single triples and their annotations decides, whatever other
-///   triples have the same terms. It is a conflict only if both have given one of them different
-///   values.
+/// * What the two sides have done with single triples and with single annotations decides, whatever
+///   other triples have the same terms, and in whichever form a version keeps the annotations. It is a
+///   conflict only if both have changed the same triple or its only annotation in different ways.
 /// * The other way round, `merge_with(theirs, ours, ..)` gives the same content or the same conflicts.
 ///
 /// [`crate::rebase`] and the others that make a merge again do so with the rule that it was made with,
@@ -831,14 +870,14 @@ pub(crate) fn make_merge(
     let incoming = incoming(ours, also, theirs, nodes)?;
     let plain = incoming.plain;
     let explained = incoming.explained && plain;
-    let expected = incoming.expected_nodes(ours);
+    let expected = incoming.expected(ours);
     let mut g = ours.branch();
-    g.apply_diff_with(&incoming.changes(theirs), nodes)?;
-    let own_nodes = explained.then(|| expected.others(&g.state));
+    g.apply_elements(&incoming.changes(ours, theirs), nodes)?;
+    let own = explained.then(|| expected.others(ours, &g));
     let merging = Merging {
         version: theirs.inner.meta.clone(),
         explained,
-        own_nodes: own_nodes.unwrap_or_default(),
+        own: own.unwrap_or_default(),
     };
     g.merging = Some(merging);
     let merged = commit(&mut g)?;
@@ -923,7 +962,7 @@ pub fn merge_changes(ours: &Snapshot, theirs: &Snapshot) -> Result<GraphDiff> {
 /// itself.
 pub fn merge_changes_with(ours: &Snapshot, theirs: &Snapshot, nodes: Nodes) -> Result<GraphDiff> {
     let incoming = incoming(ours, None, theirs, nodes)?.beyond(ours);
-    let mut changes = incoming.changes(theirs);
+    let mut changes = incoming.changes(ours, theirs);
     if nodes == Nodes::Implied {
         [changes.added_nodes, changes.removed_nodes] = ours.branch().implied_nodes(&changes)?;
     }

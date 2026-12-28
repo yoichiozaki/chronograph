@@ -1226,10 +1226,13 @@ pub struct Evaluation {
 /// Compares an alignment with a reference alignment; correspondences are equal when their
 /// kind, source, target and relation are (confidences are ignored).
 pub fn evaluate(found: &[Correspondence], reference: &[Correspondence]) -> Evaluation {
-    let key = |c: &Correspondence| (c.kind, c.source.clone(), c.target.clone(), c.relation);
+    let key = |c: &Correspondence| {
+        cancel::poll();
+        (c.kind, c.source.clone(), c.target.clone(), c.relation)
+    };
     let f: BTreeSet<_> = found.iter().map(key).collect();
     let r: BTreeSet<_> = reference.iter().map(key).collect();
-    let tp = f.intersection(&r).count();
+    let tp = f.intersection(&r).inspect(|_| cancel::poll()).count();
     let (fp, fneg) = (f.len() - tp, r.len() - tp);
     let precision = if f.is_empty() {
         1.0

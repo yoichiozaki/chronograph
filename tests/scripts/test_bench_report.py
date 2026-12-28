@@ -80,6 +80,32 @@ class Run:
                         }
 
     @staticmethod
+    def memory(retained: int, schema: int) -> dict[str, Any]:
+        """The bytes of a cohort whose retained siblings have 100 each. The harness's records stay when they are
+        dropped: 50 bytes in schema 2, and in schema 1 30 per sibling, which counted them to the siblings."""
+        records = 50 if schema >= 2 else 30 * retained
+        memory = {
+            "live_before": 1000,
+            "peak_during": 3000,
+            "peak_delta": 2000,
+            "retained": retained,
+            "live_with_retained": 1000 + records + 100 * retained,
+            "bytes_per_retained_sibling": (100.0 if schema >= 2 else 130.0) if retained else 0.0,
+            "drop_all_ns": 5,
+            "live_after_drop": 1000 + records,
+            "leaked_after_drop": records,
+        }
+        if schema >= 2:
+            memory |= {
+                "live_after_release": 1000 + records,
+                "retained_state_bytes": 100 * retained,
+                "handle_vector_bytes": 0,
+                "harness_record_bytes": records,
+                "residual_after_drop": 0,
+            }
+        return memory
+
+    @staticmethod
     def doc(
         profile: str,
         kind: str,
@@ -98,6 +124,7 @@ class Run:
             for i in range(scenarios):
                 r: dict[str, Any] = {p: 10 for p in bench_report.PHASES}
                 r.update(
+                    index_ns=SPEED[method] + 7 * i + c - 40,
                     branch_to_probe_ns=SPEED[method] + 7 * i + c,
                     edits=5,
                     commits=1,
@@ -116,23 +143,12 @@ class Run:
                 if method != "A":
                     r.update(mode="incremental" if method == "C" else "build", reason=None)
                 records.append(r)
-            retained = scenarios if family == "retain" else 0
             cohorts.append(
                 {
                     "cohort": cohort,
                     "scenarios": scenarios,
                     "records": records,
-                    "memory": {
-                        "live_before": 1000,
-                        "peak_during": 3000,
-                        "peak_delta": 2000,
-                        "retained": retained,
-                        "live_with_retained": 1000 + 100 * retained,
-                        "bytes_per_retained_sibling": 100.0 if retained else 0.0,
-                        "drop_all_ns": 5,
-                        "live_after_drop": 1000,
-                        "leaked_after_drop": 0,
-                    },
+                    "memory": Run.memory(scenarios if family == "retain" else 0, schema),
                     "sharing_samples": [],
                 }
             )
@@ -166,19 +182,6 @@ class Run:
             doc["plan_digest"] = f"{kind}-ring-plan"
             doc["generator"] = "gen-v2/splitmix64"
             doc["graph"].update(profile_siblings=scenarios, requested_edges=3 * vertices)
-            for c in doc["cohorts"]:
-                m = c["memory"]
-                m.update(
-                    live_after_release=1000,
-                    retained_state_bytes=m["live_with_retained"] - 1000,
-                    handle_vector_bytes=0,
-                    harness_record_bytes=50,
-                    residual_after_drop=-50,
-                )
-        else:
-            for c in doc["cohorts"]:  # schema 1 also counted 30 bytes of records per sibling
-                if c["memory"]["retained"]:
-                    c["memory"]["bytes_per_retained_sibling"] += 30
         return doc
 
     def records(self, tag: str | None = None) -> list[dict[str, Any]]:
@@ -203,7 +206,8 @@ class ReportTestCase(unittest.TestCase):
     def problems(self, run: Run) -> list[str]:
         self.runs += 1
         self.dir = Path(self._tmp.name) / f"run{self.runs}"
-        return bench_report.load(run.write(self.dir))[2]
+        with contextlib.redirect_stderr(io.StringIO()):
+            return bench_report.load(run.write(self.dir))[2]
 
     def assertRefused(self, run: Run, *fragments: str) -> list[str]:
         problems = self.problems(run)
@@ -217,7 +221,7 @@ class ReportTestCase(unittest.TestCase):
 
     def report(self, run: Run) -> str:
         self.assertEqual(self.problems(run), [])
-        with contextlib.redirect_stdout(io.StringIO()):
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(bench_report.main([str(self.dir)]), 0)
         return (self.dir / "report.md").read_text(encoding="utf-8")
 
@@ -321,6 +325,64 @@ class RetainedMemory(ReportTestCase):
         text = self.report(Run(schema=1, families=("stream", "retain")))
         self.assertIn("include the records allocated with each scenario (30\u201330 bytes per sibling here)", text)
         self.assertIn("130 B (3)", text)
+
+
+class Numbers(ReportTestCase):
+    """What the tables print must be possible and agree with what else the raw data say, also in runs whose files
+    have no digests."""
+
+    def test_impossible_and_contradictory_records_are_refused(self) -> None:
+        for kind, changes in (
+            ("sssp", {"improved": 9, "changed": 0, "affected_fraction": 0.5, "mode": "build", "drop_ns": None}),
+            ("conn", {"components": 11, "mode": None}),
+        ):
+            tag = f"smoke-{kind}-ring-stream-C-rep0"
+            times = {"branch_to_probe_ns": 50, "probe_ns": 11, "commit_ns": -10, "materialize_ns": float("nan")}
+            for key, value in (times | changes).items():
+                with self.subTest(kind, key=key):
+                    run = Run(kinds=(kind,))
+                    record = run.docs[tag]["cohorts"][0]["records"][1]
+                    self.assertNotEqual(record.get(key), value)
+                    record[key] = value
+                    self.assertRefused(run, f"{tag} cohort {COHORTS[kind][0]}: 1 records with impossible numbers")
+
+    def test_methods_must_agree_on_what_a_scenario_changed(self) -> None:
+        run = Run()
+        run.records(C_DOC)[1].update(changed=3, affected_fraction=0.3)
+        self.assertRefused(run, f"{C_DOC} cohort local: 1 records measured other scenarios")
+
+    def test_impossible_and_contradictory_sizes_are_refused(self) -> None:
+        tag = "smoke-sssp-ring-retain-C-rep0"
+        shared = {"graph_leaves": 4, "graph_shared_leaves": 3, "buckets": 9, "shared_buckets": 9, "labels": None}
+        for schema in (1, 2):
+            run = Run(schema=schema, families=("retain",))
+            run.docs[tag]["cohorts"][0]["sharing_samples"] = [shared, None]
+            self.report(run)
+            for key, value in (
+                ("bytes_per_retained_sibling", 10.0),
+                ("live_with_retained", 1100),
+                ("leaked_after_drop", -1),
+                ("retained", 2),
+                ("live_before", None),
+            ):
+                with self.subTest(schema=schema, key=key):
+                    run = Run(schema=schema, families=("retain",))
+                    run.docs[tag]["cohorts"][0]["memory"][key] = value
+                    self.assertRefused(run, f"{tag} cohort local: impossible or contradictory sizes")
+            run = Run(schema=schema, families=("retain",))
+            run.docs[tag]["cohorts"][0]["sharing_samples"] = [{**shared, "graph_shared_leaves": 5}]
+            self.assertRefused(run, f"{tag} cohort local: impossible or contradictory sizes")
+
+    def test_impossible_costs_of_a_process_are_refused(self) -> None:
+        for key, value in (("ingest_ns", -1), ("first_index_ns", 0), ("base_live_bytes", 0.5)):
+            run = Run()
+            run.docs[C_DOC]["setup"][key] = value
+            self.assertRefused(run, f"{C_DOC}: {key} {value}")
+        run = Run()
+        run.metas[C_DOC]["peak_rss_bytes"] = -1
+        self.assertRefused(run, f"{C_DOC}: peak RSS -1")
+        run.metas[C_DOC]["peak_rss_bytes"] = None  # the OS reported none
+        self.report(run)
 
 
 class EditCounts(ReportTestCase):
@@ -428,7 +490,7 @@ class PlanIdentity(ReportTestCase):
             if d["family"] == "retain":
                 for c in d["cohorts"]:
                     del c["records"][2:]
-                    c["scenarios"] = 2
+                    c.update(scenarios=2, memory=Run.memory(2, schema=2))
         self.report(run)
 
     def test_scenario_override_is_enforced(self) -> None:
@@ -479,7 +541,9 @@ class Compare(ReportTestCase):
         for d in after.docs.values():
             d["generator"] = "gen-v1/splitmix64"  # a schema-2 rerun of the schema-1 run's generator
         for r in after.records():
-            r["branch_to_probe_ns"] //= 2
+            half = r["branch_to_probe_ns"] // 2
+            r["index_ns"] -= r["branch_to_probe_ns"] - half
+            r["branch_to_probe_ns"] = half
         code, err = self.compare(Run(schema=1), after)
         self.assertEqual(code, 0, err)
         text = (self.dir / "compare.md").read_text(encoding="utf-8")

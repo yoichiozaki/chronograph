@@ -16,7 +16,7 @@ import pickle
 import random
 import threading
 import unittest
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from fractions import Fraction
 from typing import Any, Literal, SupportsIndex, cast
 
@@ -422,11 +422,27 @@ class LinearPrograms(HighsTestCase):
 
     def test_generators_may_reuse_what_they_yield(self) -> None:
         """Every item is read before the next one is asked for: a generator that fills one list,
-        dict or number again and again gives the program that independent rows give."""
+        dict or number again and again gives the program that independent rows give, and so does a
+        mapping that makes its coefficients like that."""
 
         class Ratio:
             numerator = 0
             denominator = 1
+
+        class Sparse(Mapping[int, Any]):
+            def __init__(self) -> None:
+                self.row: dict[int, Fraction] = {}
+                self.ratio = Ratio()
+
+            def __len__(self) -> int:
+                return len(self.row)
+
+            def __iter__(self) -> Iterator[int]:
+                return iter(self.row)
+
+            def __getitem__(self, j: int) -> Ratio:
+                self.ratio.numerator, self.ratio.denominator = self.row[j].numerator, self.row[j].denominator
+                return self.ratio
 
         def numbers(values: Sequence[Fraction]) -> Iterator[Any]:
             ratio = Ratio()
@@ -452,15 +468,18 @@ class LinearPrograms(HighsTestCase):
                 elif isinstance(buffer, list):
                     buffer[:] = [coef.get(j, 0) for j in range(n)]
                     triple[:] = [buffer, relation, rhs]
+                elif isinstance(buffer, Sparse):
+                    buffer.row = coef
+                    triple[:] = [buffer, relation, rhs]
                 else:
                     triple[:] = [numbers([coef.get(j, Fraction(0)) for j in range(n)]), relation, rhs]
                 yield triple
             triple.clear()
-            if buffer is not None:
+            if isinstance(buffer, (list, dict)):
                 buffer.clear()
 
         rng = random.Random(8)
-        buffers: list[Any] = [[], {}, None]
+        buffers: list[Any] = [[], {}, Sparse(), None]
         statuses = set()
         for case in range(90):
             c, rows, bounds, maximize = random_program(rng, rng.randint(1, 4), rng.randint(1, 5))
@@ -473,6 +492,12 @@ class LinearPrograms(HighsTestCase):
                     check_certificate(got, c, rows, bounds, maximize)
                     for name in ("status", "objective", "x", "duals", "reduced_costs", "ray"):
                         self.assertEqual(getattr(got, name), getattr(expected, name), name)
+                    whole = alg.LinearProgram(numbers(c), triples(rows, len(c), buffer), maximize=maximize)
+                    grown = alg.LinearProgram(numbers(c), maximize=maximize)
+                    for row in triples(rows, len(c), buffer):
+                        grown.add_constraint(*row)
+                    for lp in (whole, grown):
+                        self.assertEqual([lp.constraint(i) for i in range(lp.constraint_count)], rows)
             statuses.add(expected.status)
         self.assertEqual(statuses, {"optimal", "infeasible", "unbounded"})
 

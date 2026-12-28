@@ -441,6 +441,40 @@ fn check_probability(name: &str, x: f64) -> Result<()> {
     }
 }
 
+/// `LimitExceeded` unless there is memory for `bytes`, all that `what` takes at a time. An allocation that
+/// fails ends the process, so an algorithm whose tables grow with the square of its input asks before it
+/// starts.
+fn check_memory(bytes: u128, what: std::fmt::Arguments<'_>) -> Result<()> {
+    let fits = usize::try_from(bytes).is_ok_and(|bytes| {
+        let mut room: Vec<u8> = Vec::new();
+        let fits = room.try_reserve_exact(bytes).is_ok();
+        std::hint::black_box(room);
+        fits
+    });
+    if fits {
+        return Ok(());
+    }
+    Err(Error::LimitExceeded(format!(
+        "{what} takes {:.1} GB, more than there is memory for",
+        bytes as f64 / 1e9
+    )))
+}
+
+/// [`check_memory`] for a dense matrix with `bytes` in each cell.
+fn check_dense(rows: usize, columns: usize, bytes: usize) -> Result<()> {
+    check_memory(
+        rows as u128 * columns as u128 * bytes as u128,
+        format_args!("a dense matrix of {rows} x {columns}"),
+    )
+}
+
+/// A row-major `n x n` matrix full of `value`, if there is memory for `count` of them, as many as the
+/// algorithm has at a time.
+fn square<T: Clone>(n: usize, value: T, count: usize) -> Result<Vec<T>> {
+    check_dense(n, n, count * size_of::<T>())?;
+    Ok(vec![value; n * n])
+}
+
 fn check_positive(name: &str, x: f64) -> Result<()> {
     if x > 0.0 && x.is_finite() {
         Ok(())

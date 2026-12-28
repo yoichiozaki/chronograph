@@ -153,6 +153,25 @@ pub(crate) fn connections_in(e: &Expr) -> Option<&str> {
     }
 }
 
+/// Whether `e` has one value for every row and every graph: it reads no variable but those that it
+/// binds itself, no graph and no group of rows.
+pub(crate) fn is_fixed(e: &Expr) -> bool {
+    fn walk<'e>(e: &'e Expr, bound: &mut Vec<&'e str>) -> bool {
+        match e {
+            Expr::Var(v) => bound.contains(&v.as_str()),
+            Expr::Exists(_) => false,
+            Expr::Call { name, .. } if is_aggregate(name) => false,
+            _ => parts(e).into_iter().all(|(var, x)| {
+                bound.extend(var);
+                let fixed = walk(x, bound);
+                bound.truncate(bound.len() - usize::from(var.is_some()));
+                fixed
+            }),
+        }
+    }
+    walk(e, &mut Vec::new())
+}
+
 /// Calls `read` for every variable that `e` reads and does not bind itself, in order of
 /// appearance. `imports[k]` lists the outer variables subquery `k` reads.
 pub(crate) fn free_vars<'e>(

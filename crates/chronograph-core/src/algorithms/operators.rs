@@ -217,7 +217,7 @@ pub fn ego_graph(
 pub fn complement(snapshot: &Snapshot) -> Result<Snapshot> {
     let g = snapshot.frozen();
     edges_fit(complement_edges(&g))?;
-    let mut edges = Vec::new();
+    let mut edges: Large<Edges> = Large::new(Vec::new());
     for u in 0..g.n() {
         let start = if g.directed { 0 } else { u + 1 };
         for v in start..g.n() {
@@ -235,7 +235,7 @@ fn plain_edges(g: &Frozen) -> u128 {
 }
 
 /// The number of edges of the complement.
-fn complement_edges(g: &Frozen) -> u128 {
+pub(super) fn complement_edges(g: &Frozen) -> u128 {
     let n = g.n() as u128;
     let pairs = n * n.saturating_sub(1);
     let pairs = if g.directed { pairs } else { pairs / 2 };
@@ -304,12 +304,16 @@ fn same_kind(a: &Frozen, b: &Frozen) -> Result<()> {
     }
 }
 
-fn edge_map(g: &Frozen) -> BTreeMap<(Arc<str>, Arc<str>), u64> {
-    let entry = |(u, v, w)| {
+/// The weights of the edges by their ends.
+type EdgeMap = Large<BTreeMap<(Arc<str>, Arc<str>), u64>>;
+
+fn edge_map(g: &Frozen) -> EdgeMap {
+    let mut out: EdgeMap = Large::new(BTreeMap::new());
+    out.extend(g.edge_list().into_iter().map(|(u, v, w)| {
         g.tick();
         ((g.id(u), g.id(v)), w)
-    };
-    g.edge_list().into_iter().map(entry).collect()
+    }));
+    out
 }
 
 fn key(directed: bool, u: &Arc<str>, v: &Arc<str>) -> (Arc<str>, Arc<str>) {
@@ -344,8 +348,8 @@ pub fn disjoint_union(a: &Snapshot, b: &Snapshot) -> Result<Snapshot> {
     let (ga, gb) = (a.frozen(), b.frozen());
     same_kind(&ga, &gb)?;
     nodes_sum(ga.n(), gb.n())?;
-    let mut nodes: Vec<AttrNode> = Vec::new();
-    let mut edges: Vec<AttrEdge> = Vec::new();
+    let mut nodes: Large<Vec<AttrNode>> = Large::new(Vec::new());
+    let mut edges: Large<Vec<AttrEdge>> = Large::new(Vec::new());
     for (prefix, s, g) in [("0-", a, &ga), ("1-", b, &gb)] {
         let attrs = Attributes::of(s, g);
         let name = |v: usize| -> Arc<str> {
@@ -406,13 +410,13 @@ pub fn intersection(a: &Snapshot, b: &Snapshot) -> Result<Snapshot> {
         .filter(|v| gb.find(v).is_some())
         .cloned()
         .collect();
-    let other = edge_map(&gb);
-    let edges: Edges = edge_map(&ga)
-        .into_iter()
+    let (own, other) = (edge_map(&ga), edge_map(&gb));
+    let edges = own
+        .iter()
         .inspect(|_| ticker.tick())
         .filter(|((u, v), _)| other.contains_key(&key(ga.directed, u, v)))
-        .map(|((u, v), w)| (u, v, w))
-        .collect();
+        .map(|((u, v), &w)| (u.clone(), v.clone(), w));
+    let edges = Large::new(cancel::collect(edges));
     new_snapshot(ga.directed, &ids, &edges, "intersection")
 }
 
@@ -421,13 +425,13 @@ pub fn difference(a: &Snapshot, b: &Snapshot) -> Result<Snapshot> {
     let ticker = Ticker::new();
     let (ga, gb) = (a.frozen(), b.frozen());
     same_kind(&ga, &gb)?;
-    let other = edge_map(&gb);
-    let edges: Edges = edge_map(&ga)
-        .into_iter()
+    let (own, other) = (edge_map(&ga), edge_map(&gb));
+    let edges = own
+        .iter()
         .inspect(|_| ticker.tick())
         .filter(|((u, v), _)| !other.contains_key(&key(ga.directed, u, v)))
-        .map(|((u, v), w)| (u, v, w))
-        .collect();
+        .map(|((u, v), &w)| (u.clone(), v.clone(), w));
+    let edges = Large::new(cancel::collect(edges));
     new_snapshot(ga.directed, &ga.ids, &edges, "difference")
 }
 
@@ -438,18 +442,15 @@ pub fn symmetric_difference(a: &Snapshot, b: &Snapshot) -> Result<Snapshot> {
     same_kind(&ga, &gb)?;
     let (ea, eb) = (edge_map(&ga), edge_map(&gb));
     let nodes: BTreeSet<Arc<str>> = ga.ids.iter().chain(&gb.ids).cloned().collect();
-    let mut edges: Edges = ea
-        .iter()
-        .inspect(|_| ticker.tick())
-        .filter(|(k, _)| !eb.contains_key(k))
-        .map(|((u, v), &w)| (u.clone(), v.clone(), w))
-        .collect();
-    edges.extend(
-        eb.iter()
-            .inspect(|_| ticker.tick())
-            .filter(|(k, _)| !ea.contains_key(k))
-            .map(|((u, v), &w)| (u.clone(), v.clone(), w)),
-    );
+    let mut edges: Large<Edges> = Large::new(Vec::new());
+    for (own, other) in [(&ea, &eb), (&eb, &ea)] {
+        edges.extend(
+            own.iter()
+                .inspect(|_| ticker.tick())
+                .filter(|(k, _)| !other.contains_key(k))
+                .map(|((u, v), &w)| (u.clone(), v.clone(), w)),
+        );
+    }
     let ids: Vec<Arc<str>> = nodes.into_iter().collect();
     new_snapshot(ga.directed, &ids, &edges, "symmetric difference")
 }
@@ -534,7 +535,7 @@ pub fn power(snapshot: &Snapshot, k: u128) -> Result<Snapshot> {
     if k == 0 {
         return Err(Error::InvalidArgument("k must be positive".into()));
     }
-    let mut edges: Edges = Vec::new();
+    let mut edges: Large<Edges> = Large::new(Vec::new());
     // The last search that reached each node, and the nodes the current one reached.
     let mut reached_by = vec![usize::MAX; g.n()];
     let mut ball = Vec::new();
@@ -609,7 +610,7 @@ fn product(a: &Snapshot, b: &Snapshot, kind: Product, separator: &str) -> Result
     let (na, nb) = (ga.n(), gb.n());
     let n = nodes_product(na, nb)?;
     edges_fit(product_edges(&ga, &gb, kind))?;
-    let mut ids: Vec<Arc<str>> = room(n as u128, "node count")?;
+    let mut ids: Large<Vec<Arc<str>>> = Large::new(room(n as u128, "node count")?);
     // Node `(x, y)` is number `x * nb + y`.
     let id = |x: usize, y: usize| x * nb + y;
     for x in &ga.ids {
@@ -618,7 +619,7 @@ fn product(a: &Snapshot, b: &Snapshot, kind: Product, separator: &str) -> Result
             pair_id(x, y, separator)
         }));
     }
-    let mut edges: BTreeSet<(usize, usize)> = BTreeSet::new();
+    let mut edges: Large<BTreeSet<(usize, usize)>> = Large::new(BTreeSet::new());
     let mut add = |u: usize, v: usize| {
         ticker.tick();
         edges.insert(if directed || u <= v { (u, v) } else { (v, u) });
@@ -675,10 +676,10 @@ fn product(a: &Snapshot, b: &Snapshot, kind: Product, separator: &str) -> Result
             }
         }
     }
-    let edges: Edges = edges
-        .into_iter()
-        .map(|(u, v)| (ids[u].clone(), ids[v].clone(), 1))
-        .collect();
+    let edges = edges
+        .iter()
+        .map(|&(u, v)| (ids[u].clone(), ids[v].clone(), 1));
+    let edges: Large<Edges> = Large::new(cancel::collect(edges.inspect(|_| ticker.tick())));
     new_snapshot(directed, &ids, &edges, "product")
 }
 

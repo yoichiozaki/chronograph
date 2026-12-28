@@ -273,10 +273,45 @@ for ours, theirs in ((gone, more), (more, gone), (ann, ben)):
 ```
 
 The merge has the triples that both sides have, and those that one of them has added. The order of the
-two does not matter. A conflict is about one triple: both sides have annotated it in different ways, or
-one has changed its annotation and the other one has deleted it. Its `kind` is `"attribute"`, with the
-subject and the object as `edge` and the triple's [edge key](#the-mapping) as `key`. Without the option,
-the engine compares nodes as well:
+two does not matter. The same holds for the annotations of a triple. Each one comes and goes by itself,
+wherever a version [keeps it](#the-mapping), and the merge keeps the ones that are left as loading them
+would:
+
+```python
+def annotate(version, text):
+    return update(version, f'INSERT DATA {{ :flu :seenIn :kobe {{| :note "{text}" |}} }}')
+
+def notes(version):
+    rows = sparql.query(version, f"SELECT ?n {{ ?r <{EX}note> ?n }} ORDER BY ?n").rows
+    return [note for (note,) in rows]
+
+one = annotate(cases, "seen by Ann")
+two = annotate(one, "seen by Ben")
+none = update(one, "DELETE { ?r ?p ?o } WHERE { :flu :seenIn :kobe ~ ?r . ?r ?p ?o }")
+for ours, theirs in ((none, two), (two, none)):  # one side deletes the first annotation, and one adds another
+    merged = cg.merge(ours, theirs, implied_nodes=True)
+    assert notes(merged) == ['"seen by Ben"']
+    assert merged.content_digest() == rdf.parse(rdf.serialize(merged, "turtle"), "turtle").content_digest()
+assert notes(cg.revert(two, one.version_id, implied_nodes=True)) == ['"seen by Ben"']
+```
+
+A conflict is about one triple and what its edge holds, which is its only annotation if it has one. It is
+a conflict if that is something else in each of the two sides and in the version that they started from:
+
+- both sides have given the triple its first annotation, or changed the only one, in different ways;
+- one side has deleted the triple, and the other one has changed its only annotation or added a second
+  one.
+
+But if all three have the triple, and a side still has an annotation from before, the two sides have
+changed different ones, and both changes count. Branches that have merged each other start from what these
+merges say about the triple, also if neither of the merged versions said that. Annotations that say the
+same are only counted: if more than two branches add and delete such ones, how many are left can depend
+on the order of the merges. The `kind` of a conflict is `"attribute"`, with the
+subject and the object as `edge` and the triple's [edge key](#the-mapping) as `key`.
+
+A reifier with an IRI, or one that says more than literals or that other triples mention, is a resource
+like any other, and its triples merge one by one. Without the option, the engine compares nodes as well,
+and annotations where they are kept:
 
 ```python
 for ours, theirs, kind in ((gone, more, "missing_endpoint"), (more, gone, "node_in_use")):
@@ -309,9 +344,37 @@ with tempfile.TemporaryDirectory() as tmp:
     assert len(rdf.triples(repo.checkout("cases"))) == 2
 ```
 
-The label of a blank node [describes it](#the-mapping). An import or an update that changes what is said
-about a blank node gives it another label, so two branches that both do that have two blank nodes in the
-merge, each with what its branch says. Give an IRI to what several branches edit.
+A merge knows a blank node by its label, and the label [describes the node](#the-mapping):
+
+- An import or an update that changes what is said about a blank node gives it another label. So two
+  branches that change it in different ways have two blank nodes in the merge, each with what its branch
+  says. An annotation of a triple is said about the blank nodes in it, too, so it merges with them and
+  not by itself.
+- Blank nodes about which the same is said have the same label. So two branches that each add such a node
+  have one in the merge, because a merge takes equal changes for one. Updates one after the other,
+  `append_into` and [`ontology.integrate`](ontology.md#integration) keep the two apart.
+
+`implied_nodes` makes no difference to either. Give an IRI to what several branches edit, and to things
+that are two although nothing tells them apart.
+
+```python
+from chronograph import ontology
+
+def confirm(version, case, name=""):
+    work = version.branch()
+    sparql.update(work, f"PREFIX : <{EX}> INSERT DATA {{ [] a :Patient {name} . {case} :state :confirmed }}")
+    return work.commit()
+
+def patients(version):
+    return len(sparql.query(version, f"SELECT ?who {{ ?who a <{EX}Patient> }}").rows)
+
+start = rdf.parse("", "nt")
+one, other = confirm(start, ":a"), confirm(start, ":b")
+assert patients(cg.merge(one, other, implied_nodes=True)) == 1  # the same is said about both
+assert patients(confirm(one, ":b")) == patients(ontology.integrate(one, other, []).snapshot) == 2
+one, other = confirm(start, ":a", '; :name "Ann"'), confirm(start, ":b", '; :name "Ben"')
+assert patients(cg.merge(one, other, implied_nodes=True)) == 2
+```
 
 ## Formats
 
