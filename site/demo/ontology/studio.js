@@ -34,7 +34,8 @@ const REIFIES = `${RDF}reifies`;
 const SYNONYMS = new Set([`${SKOS}altLabel`, "http://www.geneontology.org/formats/oboInOwl#hasExactSynonym"]);
 
 /** The standing query that lists the alignment a version holds: a row for every axiom that makes a clinic
- * entity equivalent to a registry entity, as classes or as properties, with what its annotation says. */
+ * entity equivalent to a registry entity, as classes or as properties, with what its annotation says and how
+ * many statements it makes. */
 export const ALIGNMENT_QUERY = `MATCH (a)-[r]->(b)
 WHERE id(a) STARTS WITH $clinic AND id(b) STARTS WITH $registry
 // An edge holds one annotation of its triple. A second one, for example, is in triples: SPARQL sees both.
@@ -42,7 +43,7 @@ UNWIND [['class', r[$eqc]], ['property', r[$eqp]]] AS axiom
 WITH id(a) AS source, id(b) AS target, axiom[0] AS kind, axiom[1] AS edge
 WHERE edge IS NOT NULL
 RETURN source, target, kind, edge.attrs.confidence AS confidence,
-  edge.attrs.matcher AS matcher, edge.attrs.provenance AS provenance
+  edge.attrs.matcher AS matcher, edge.attrs.provenance AS provenance, size(keys(edge.attrs)) AS statements
 ORDER BY source, target, kind`;
 
 /** Counts the triples that a snapshot keeps: every parallel edge is one. The annotation that an edge holds
@@ -788,7 +789,7 @@ export class Studio {
     const word = WORD.map((property, i) => `${property} ${values[i]}`).join(" ; ");
     const statements = `${ownReifiers(rowsOf([tripleOf(c)]))} ?r ?p ?o`;
     const isWord = `?p IN (${WORD.join(", ")})`;
-    const [{ own }] = this.said(version, [edgeOf(c)]);
+    const { own } = this.about(c, version);
     const authors = new Set(own.filter(([, property]) => WORD.includes(`<${property}>`)).map(([reifier]) => reifier));
     if (authors.size === 1) return [`DELETE { ?r ?p ?o } INSERT { ?r ${word} } WHERE { ${statements} FILTER(${isWord}) }`, `INSERT DATA { ${triple} }`];
     const silent = `?p = <${REIFIES}> && NOT EXISTS { ?r ?q ?v FILTER(?q NOT IN (${[...WORD, `<${REIFIES}>`].join(", ")})) }`;
@@ -798,24 +799,27 @@ export class Studio {
   // ------------------------------------------------------------ the alignment
 
   /** The correspondences a `version` holds, a row for every axiom, with all values that the graph gives for
-   * its `confidence`, `matcher` and `provenance`, and how `sure` that makes it. The rows of the standing
-   * query say what the edge of an axiom holds: one annotation, of literals. An IRI, a second value, a second
-   * annotation or a reifier with a name are triples, which are read beside it. */
-  alignmentOf(version) {
-    const { snapshot, alignment } = this.record(version);
-    const { columns, rows } = this.cg.call("index_read", { index: alignment.index });
-    const held = new Map();
-    for (const values of rows) {
-      const { source, target, kind, ...said } = Object.fromEntries(columns.map((c, i) => [c, values[i]]));
+   * its `confidence`, `matcher` and `provenance`, how `sure` that makes it, and how many `more` statements there
+   * are about it that a row does not show (`about` has all of them). The rows of the standing query say what the
+   * edge of an axiom holds: one annotation, of literals. An IRI, a second value, a second annotation or a reifier
+   * with a name are triples, which are read `beside` it. */
+  alignmentOf(version, beside = this.beside(version)) {
+    const { columns, rows } = this.cg.call("index_read", { index: this.record(version).alignment.index });
+    const held = rows.map((values) => {
+      const { source, target, kind, statements, ...said } = Object.fromEntries(columns.map((c, i) => [c, values[i]]));
       const row = { source, target, kind, version };
+      const others = beside.get(tripleTerm(tripleOf(row))) ?? [];
       for (const name of SAID) row[name] = said[name] === null ? [] : [said[name]];
-      held.set(tripleTerm(tripleOf(row)), row);
-    }
-    for (const [triple, , property, value] of this.statements(snapshot, `<<( <${this.m.ontologies.clinic.namespace}`)) {
-      const name = SAID.find((x) => property === ATTR + x);
-      if (name && held.has(triple)) held.get(triple)[name].push(valueOfTerm(value));
-    }
-    return this.weigh([...held.values()]);
+      for (const [property, value] of others) {
+        const name = SAID.find((x) => property === ATTR + x);
+        if (name) row[name].push(valueOfTerm(value));
+      }
+      row.more = statements + others.length;
+      return row;
+    });
+    // Of several confidences, a row shows the one that counts.
+    for (const row of this.weigh(held)) row.more -= row.matcher.length + row.provenance.length + (row.sure === null ? row.confidence.length : 1);
+    return held;
   }
 
   /** Says of rows how `sure` their correspondences are: the highest number from 0 to 1 among the confidences, or
@@ -839,13 +843,20 @@ export class Studio {
     return rows;
   }
 
-  /** What reifiers say in triples of their own about the triples whose terms begin with `about`:
-   * `[triple, reifier, property, value]`, `rdf:reifies` included. */
-  statements(snapshot, about) {
+  /** What reifiers say in triples of their own about axioms of the clinic's entities, whether these hold or not:
+   * lists of `[property, value]` by the terms of the axioms. */
+  beside(version) {
     const query = `MATCH (r)-[e]->(t) WHERE id(t) STARTS WITH $about AND e[$reifies] IS NOT NULL
 MATCH (r)-[f]->(v) UNWIND keys(f) AS property
-RETURN id(t) AS triple, id(r) AS reifier, property, id(v) AS value ORDER BY triple, property, value, reifier`;
-    return this.cg.query(snapshot, query, { about, reifies: REIFIES }).rows;
+RETURN id(t) AS triple, property, id(v) AS value ORDER BY triple, property, value`;
+    const { rows } = this.cg.query(this.record(version).snapshot, query, { about: `<<( <${this.m.ontologies.clinic.namespace}`, reifies: REIFIES });
+    const beside = new Map();
+    for (const [triple, property, value] of rows) {
+      if (property === REIFIES || splitKey(property)[1] !== null) continue; // no statement about it, or one of another graph
+      if (!beside.has(triple)) beside.set(triple, []);
+      beside.get(triple).push([property, value]);
+    }
+    return beside;
   }
 
   /** Whether a version has a triple `[subject, predicate, object]` in the default graph. */
@@ -876,6 +887,11 @@ RETURN id(t) AS triple, id(r) AS reifier, property, id(v) AS value ORDER BY trip
     return said;
   }
 
+  /** All that a version says about the axiom of a correspondence (see `said`): its `own` annotations go with it. */
+  about(c, version) {
+    return this.said(version, [edgeOf(c)])[0];
+  }
+
   /** Precision, recall and F1 of a version's alignment against the reference. */
   evaluate(version) {
     const found = this.alignmentOf(version).map(correspondence);
@@ -888,17 +904,21 @@ RETURN id(t) AS triple, id(r) AS reifier, property, id(v) AS value ORDER BY trip
 
   /** The correspondences that the aligner proposes, those that the `version` holds (`held` is their row of
    * `alignmentOf`, else null) and those of the reference. A row says what the version says about the
-   * correspondence, or if it does not hold it, what the aligner says. The aligner has `missed` what the
-   * reference has and it does not propose, whether the version holds it or not. */
+   * correspondence, or if it does not hold it, what the aligner says and how much `more` the version says about
+   * the axiom all the same. The aligner has `missed` what the reference has and it does not propose, whether the
+   * version holds it or not. */
   candidateTable(version) {
-    const held = new Map(this.alignmentOf(version).map((r) => [keyOf(r), r]));
+    const beside = this.beside(version);
+    const held = new Map(this.alignmentOf(version, beside).map((r) => [keyOf(r), r]));
     const proposed = this.candidates.map(({ source, target, kind, confidence, matcher }) => ({ source, target, kind, confidence: [confidence], matcher: [matcher], sure: confidence }));
     const wanted = this.reference.map(({ source, target, kind }) => ({ source, target, kind, confidence: [], matcher: [], sure: null }));
     const found = new Set(proposed.map(keyOf));
     const rows = new Map();
     for (const c of [...proposed, ...held.values(), ...wanted]) {
-      const [key, reference] = [keyOf(c), this.inReference(c)];
-      if (!rows.has(key)) rows.set(key, { ...c, ...held.get(key), version, held: held.get(key) ?? null, reference, missed: reference && !found.has(key) });
+      const key = keyOf(c);
+      if (rows.has(key)) continue;
+      const [row, reference] = [held.get(key) ?? null, this.inReference(c)];
+      rows.set(key, { ...c, ...(row ?? { more: beside.get(tripleTerm(tripleOf(c)))?.length ?? 0 }), version, held: row, reference, missed: reference && !found.has(key) });
     }
     return [...rows.values()];
   }
@@ -923,7 +943,7 @@ RETURN id(t) AS triple, id(r) AS reifier, property, id(v) AS value ORDER BY trip
   decidable(c, branch) {
     const { version } = this.head(branch);
     if (c.version === undefined || c.version === version) return;
-    const [seen, now] = [c.version, version].map((v) => formatValue(this.said(v, [edgeOf(c)])));
+    const [seen, now] = [c.version, version].map((v) => formatValue(this.about(c, v)));
     if (seen !== now) throw new Error(`${branch} has changed ${this.title(c, version)} since the version on display: look at its head ${version} and decide there`);
   }
 

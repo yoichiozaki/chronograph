@@ -14,7 +14,7 @@ const sizes = new ResizeObserver((entries) => {
 
 function mark(frame) {
   const scrolls = frame.scrollWidth > frame.clientWidth || frame.scrollHeight > frame.clientHeight;
-  if (scrolls && !frame.querySelector("a[href], button, input, select, textarea")) {
+  if (scrolls && !frame.querySelector("a[href], button, input, select, summary, textarea")) {
     frame.tabIndex = 0;
     frame.setAttribute("role", "region");
     frame.setAttribute("aria-label", title(frame));

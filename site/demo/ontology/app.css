@@ -102,6 +102,11 @@ tr.current td { background: color-mix(in srgb, var(--accent) 12%, transparent); 
 .bar-cell i { position: absolute; left: 0; top: 22%; bottom: 22%; background: color-mix(in srgb, var(--accent) 35%, transparent); border-radius: 3px; }
 .bar-cell span { position: relative; }
 
+/* what else is said about the axiom of a row: open, it has the room of a sentence and no more */
+.more summary { width: fit-content; cursor: pointer; color: var(--accent); white-space: nowrap; }
+.more[open] { min-width: 13rem; max-width: 20rem; }
+.more ul { margin: .1rem 0 .3rem; padding-left: 1.1rem; overflow-wrap: anywhere; }
+
 /* trees and explanations */
 .tree { max-height: 30rem; overflow: auto; font-size: .86rem; padding-right: .3rem; }
 .tree details { margin-left: .9rem; }

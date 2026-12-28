@@ -551,6 +551,7 @@ check("a curator's word takes the place of the former one, and the version is wh
     "a second annotation": `INSERT DATA { ${axiom} {| attr:reviewReason "retained" |} }`,
     "a note beside the word": `INSERT { ?r attr:note "seen"@en } WHERE { ${about} }`,
     "an IRI beside the word": `INSERT { ?r attr:provenance <urn:person:dora> } WHERE { ${about} }`,
+    "a second confidence": `INSERT { ?r attr:confidence 0.25 } WHERE { ${about} }`,
     "a second author who says more": `INSERT DATA { ${axiom} {| attr:provenance "dora" ; attr:note "checked"@en |} }`,
     "a second author who does not": `INSERT DATA { ${axiom} {| attr:provenance "dora" |} }`,
     "two authors with notes of their own": `INSERT { ?r attr:note "one" . [] rdf:reifies ${term} ; attr:confidence 0.25 ; attr:note "two" } WHERE { ${about} }`,
@@ -563,6 +564,21 @@ check("a curator's word takes the place of the former one, and the version is wh
     "a statement about the annotation": `INSERT { << ?r attr:provenance ?who >> attr:note "by hand" } WHERE { ${about} ; attr:provenance ?who }`,
   };
   const row = (version) => own.candidateTable(version).find((r) => r.source === TB && r.kind === "class");
+  const statements = (says) => says.filter((x) => !x.startsWith(`<${RDF}reifies> `));
+  /** How many statements about the axiom its row does not show. A row of a correspondence that holds shows every
+   * matcher and author, and the highest confidence. */
+  const unseen = (version) => {
+    const { holds, own: mine, others } = annotations(version);
+    const said = statements([...mine, ...others].flat());
+    const count = (name) => said.filter((x) => x.startsWith(`<${ATTR}${name}> `)).length;
+    return said.length - (holds ? count("matcher") + count("provenance") + Math.min(count("confidence"), 1) : 0);
+  };
+  /** What the page lists on demand, as the text says it. */
+  const listed = (version, whose) => {
+    const by = new Map();
+    for (const [r, property, value] of own.about(row(version), version)[whose]) by.set(r, [...(by.get(r) ?? []), `<${property}> ${exactText(value, true)}`]);
+    return [...by.values()].map(statements);
+  };
   for (const [branch, text] of Object.entries(cases)) {
     own.branch(branch, start);
     const before = own.update("sparql", branch, PREFIXES + text).version;
@@ -576,6 +592,11 @@ check("a curator's word takes the place of the former one, and the version is wh
     const rejected = own.reject(row(version), branch).version;
     same(annotations(rejected).others, annotations(version).others, branch);
     assert.deepEqual([annotations(rejected).holds, annotations(rejected).own, row(rejected).held, readsBack(own, rejected)], [false, [], null, true], branch);
+    // The row has said how much of that it does not show, and whoever asks sees all of it.
+    for (const at of [before, version, rejected]) {
+      assert.equal(row(at).more, unseen(at), branch);
+      for (const whose of ["own", "others"]) same(listed(at, whose), annotations(at)[whose].map(statements), branch);
+    }
   }
   assert.ok(Object.keys(cases).some((branch) => annotations(own.head(branch).version).others.length === 3), "some reifiers stay");
   // The curators' steps are changes like these.
@@ -584,6 +605,30 @@ check("a curator's word takes the place of the former one, and the version is wh
   assert.deepEqual(row(own.head("alice").version).held.provenance, ["alice"]);
   own.applyRepair(own.computeRepair(own.head().version));
   assert.ok(readsBack(own, own.head().version, FORMATS));
+});
+
+check("a row says how much more is said about its axiom, and the engine is asked no more for that", () => {
+  const own = new Studio(cg, bundle).run();
+  const { version: start } = own.head();
+  const more = (version) => own.candidateTable(version).filter((r) => r.more).map((r) => [r.kind, r.source, r.more]);
+  const asked = (version) => interrupted(own, 0, () => own.candidateTable(version));
+  assert.deepEqual(more(start), [], "the aligner says nothing else");
+  // One statement more about every axiom, in its edge, and then another one in triples.
+  for (const [n, text] of [[1, 'INSERT { ?r attr:note "seen" }'], [2, "INSERT { ?a ?p ?b {| attr:reviewer <urn:person:dora> |} }"]]) {
+    const { version } = own.update("sparql", "main", `${PREFIXES}${text} WHERE { ?r rdf:reifies <<( ?a ?p ?b )>> ; attr:provenance "aligner" }`);
+    assert.deepEqual(more(version).map(([, , count]) => count), Array(studio.candidates.length).fill(n));
+    assert.deepEqual(asked(version), asked(start));
+  }
+  // The repair says it of what it removes.
+  const { removed, alignment } = own.computeRepair(own.head().version);
+  assert.deepEqual(removed.map(({ index }) => alignment[index].more), m.errata.map(() => 2));
+  // What is said in another graph is about another triple, and so is what is said of the pair as properties. A row
+  // shows every confidence if none is a number.
+  own.branch("other", start);
+  const insert = (body) => more(own.update("sparql", "other", `${PREFIXES}INSERT DATA { ${body} }`).version);
+  const axiom = (kind) => `<${TB}> owl:equivalent${kind} <${REGISTRY_TB}>`;
+  assert.deepEqual(insert(`_:r rdf:reifies <<( ${axiom("Class")} )>> ; attr:note "here" . GRAPH <urn:g> { _:r attr:note "there" . ${axiom("Class")} {| attr:note "there" |} }`), [["class", TB, 1]]);
+  assert.deepEqual(insert(`${axiom("Property")} {| attr:confidence "high", "low" ; attr:note "a", "b" |}`), [["class", TB, 1], ["property", TB, 2]]);
 });
 
 check("a term comes with its first triple and goes with its last one", () => {
