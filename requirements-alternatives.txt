@@ -1,0 +1,31 @@
+# The tools that docs/alternatives.md compares Chronograph with, for scripts/bench_alternatives.py and for the
+# recipes that hand a version to other libraries (tests/python/test_docs.py with
+# CHRONOGRAPH_REQUIRE_ALTERNATIVES=1). The part `alternatives` of scripts/verify.py installs them next to the
+# wheel. Nothing of them is a part of Chronograph or needed to use it.
+#
+# Graphs and arrays. igraph is GPL-2.0-or-later, the others have permissive licences.
+networkx==3.7
+rustworkx==0.18.1
+igraph==1.0.0
+texttable==1.7.6
+networkit==11.3
+tabulate==0.10.0
+scipy==1.18.1
+numpy==2.5.5
+pyrsistent==0.20.0
+# RDF: storage and SPARQL, OWL 2 RL, SHACL.
+pyoxigraph==0.5.14
+rdflib==7.6.0
+pyparsing==3.3.4
+owlrl==7.6.2
+reasonable==0.4.4
+pyshacl==0.40.2
+html5rdf==1.2.1
+packaging==26.4
+prettytable==3.19.0
+wcwidth==0.9.6
+# Embedded databases. Fluree has the Business Source License 1.1. DoltLite has no wheel for Windows, and takes
+# the place of the SQLite library that a Python links to dynamically.
+fluree==5.0.3
+ladybug==0.24.0; sys_platform == "linux"
+doltlite==0.51.20; sys_platform == "linux"
