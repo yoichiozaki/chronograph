@@ -2994,15 +2994,19 @@ fn unions_add_each_new_triple_once_in_linear_time() {
         assert_eq!(union.content_digest(), expected.content_digest());
         elapsed
     };
-    // Eight times the triples take 8 times as long, or 64 times if every new triple is compared
-    // with all before it. Other processes can only slow a run down, so the fastest runs count.
+    // Eight times the triples take as long as eight runs, or 8 times as long if every new triple is
+    // compared with all before it. Other processes can only slow a run down, so the fastest runs
+    // count, and they slow down the eight as much as the one.
     let (mut small, mut large) = (Duration::MAX, Duration::MAX);
     let linear = (0..8).any(|_| {
-        small = small.min(run(4_000));
+        small = small.min((0..8).map(|_| run(4_000)).sum());
         large = large.min(run(32_000));
-        large < small * 20
+        large * 2 < small * 5
     });
-    assert!(linear, "{small:?} for 4,000 triples, {large:?} for 32,000");
+    assert!(
+        linear,
+        "{small:?} for 8 times 4,000 triples, {large:?} for 32,000"
+    );
 }
 
 #[test]
