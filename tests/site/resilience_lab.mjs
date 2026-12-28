@@ -12,7 +12,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import * as claims from "../../site/demo/resilience/claims.js";
-import { readReport } from "../../site/demo/resilience/report.js";
+import { checkFormat, FORMAT, readReport } from "../../site/demo/resilience/report.js";
 import * as T from "../../site/demo/resilience/timeline.js";
 
 const STATE = ["day", "unserved", "cut_off", "flow", "short", "failed", "degraded", "outages", "isolated", "local_failed", "local_degraded"];
@@ -386,6 +386,14 @@ test("a report keeps every digit of its integers, and nothing else changes", () 
   assert.match(claims.verdict({ budget: read.params.seed, greedy: { portfolio: [], spent: 0, eal: 1 }, best: { portfolio: [], spent: 0, eal: 1 }, gap: 0, nodes: 1, proved: true }, () => ""), /^At ¥9,007,199,254,740,993B the greedy/);
 });
 
+test("the page takes the reports of its own lab and says of others what they are", () => {
+  const known = { meta: { format: FORMAT } };
+  assert.equal(checkFormat(known), known);
+  for (const [other, format] of [[{ meta: {} }, 1], [{}, 1], [{ meta: { format: FORMAT + 1 } }, FORMAT + 1]]) {
+    assert.throws(() => checkFormat(other), new RegExp(`^Error: The report has format ${format}, and this page reads format ${FORMAT}: make it again`));
+  }
+});
+
 /** A page's sentence without its markup. */
 const words = (html) => html.replace(/<[^>]*>/g, "").replace(/\s+/g, " ");
 
@@ -548,7 +556,7 @@ test("a replay says of goods and shortages only what the report has of them", ()
 });
 
 if (process.argv[2]) {
-  const real = readReport(readFileSync(process.argv[2], "utf8"));
+  const real = checkFormat(readReport(readFileSync(process.argv[2], "utf8")));
   const column = Object.fromEntries(real.events.columns.map((name, i) => [name, i]));
   const rows = real.events.rows;
   /** The report that scripts/resilience_data.py makes for the site has events for every scenario. */

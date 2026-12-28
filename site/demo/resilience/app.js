@@ -4,7 +4,7 @@
 import { watchFrames } from "../frames.js";
 import * as claims from "./claims.js";
 import { Player } from "./player.js";
-import { readReport } from "./report.js";
+import { checkFormat, readReport } from "./report.js";
 import * as T from "./timeline.js";
 
 (() => {
@@ -78,7 +78,7 @@ import * as T from "./timeline.js";
         if (!r.ok) throw new Error(`data.json: HTTP ${r.status}`);
         return r.text();
       })
-      .then((text) => init(readReport(text)))
+      .then((text) => init(checkFormat(readReport(text))))
       .catch((err) => {
         panel.innerHTML = `<div class="box"><h2>Could not load the report</h2><p>${esc(err.message)}</p>
           <p class="muted small">Generate it with <code>python scripts/resilience_data.py</code>.</p></div>`;

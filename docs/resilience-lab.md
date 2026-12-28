@@ -518,7 +518,8 @@ The page is plain JavaScript without dependencies ([`site/demo/resilience`](../s
 states and captions, `claims.js` says in words what the report proves, whatever its parameters,
 `player.js` moves the time, the goods and the hazards, `app.js` draws the map and the panels, and
 `../frames.js` keeps wide tables in frames. To look at a report of your own, put it next to the page as
-`data.json` and serve the site. The tests:
+`data.json` and serve the site. It must come from the same commit as the page, or from one whose reports have
+the same form (`meta.format`); the page says so if it has not. The tests:
 
 ```bash
 node tests/site/resilience_lab.mjs                                             # the playback logic

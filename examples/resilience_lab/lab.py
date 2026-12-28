@@ -115,6 +115,10 @@ POSITIVE = ("events", "quarter_events", "plan_events", "check_every", "replay_ye
 NON_NEGATIVE = ("plan_floor", "exact_limit", "budget", "top_events", "replay_per_kind")
 
 
+#: The form of a report, with the sections and fields that the page reads (``FORMAT`` in
+#: ``site/demo/resilience/report.js``). It is another one when they change.
+REPORT_FORMAT = 2
+
 #: A version ID: the number of its lineage, which counts the graphs that the process has created, and
 #: that of the version in the lineage.
 VERSION_ID = re.compile(r"\d+(:\d+)")
@@ -476,6 +480,7 @@ class Lab:
         lost_after = [main_after.lost(i) for i in range(len(events))]
         return {
             "meta": {
+                "format": REPORT_FORMAT,
                 "chronograph": cg.__version__,
                 "params": dict(p.__dict__),
                 "seconds": round(time.perf_counter() - self.started, 2),

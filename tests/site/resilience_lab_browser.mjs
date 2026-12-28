@@ -461,6 +461,12 @@ await browserChecks(page, async (t) => {
   const last = report.plan.exact.at(-1);
   const own = await given("() => {}");
   check("the plan calls a portfolio the best one if that is proved", optimal.test(own.verdict) === last.proved && own.search.every(([gap, how], i) => report.plan.exact[i].proved === (how === "optimal") && report.plan.exact[i].proved === !gap.startsWith("≤")), JSON.stringify(own));
+  const undo = await t.before(`window.fetch = async () => new Response(JSON.stringify(${JSON.stringify({ ...report, meta: { ...report.meta, format: undefined }, plan: { ...report.plan, changes: undefined } })}));`);
+  await t.open(PATH);
+  await until(`document.querySelector("#panel h2")`, "a word about the report");
+  await undo();
+  check("a report of an older lab is said to be one", /^Could not load the report\s*The report has format 1, and this page reads format \d+: make it again/.test((await text("#panel")).trim()), await text("#panel"));
+  await load("plan");
   const { standalone, greedy, lazy } = report.plan.trials;
   check("both planners are counted from the projects on their own", (await text("#lazy")).startsWith(`Both planners start from the ${standalone} projects evaluated on their own. From there the greedy one evaluated ${greedy} merged plans.`) && (await text("#lazy")).includes(`, evaluated ${lazy} and chose`) && standalone + greedy === report.plan.greedy_trials, await text("#lazy"));
   // The axes of the exceedance curve: pallets, and a share of the events, not of the demand.
