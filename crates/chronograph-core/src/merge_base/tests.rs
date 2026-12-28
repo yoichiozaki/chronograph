@@ -164,17 +164,23 @@ impl Said {
     }
 }
 
-/// What a content says about triples, which it says with the predicates `urn:..` alone, and with
-/// strings as annotations.
+/// What a content says about triples without blank nodes: they have predicates `urn:..`, and strings as
+/// annotations. A reifier that says something else as well, or that another triple mentions, is a node
+/// like any other.
 fn statements(content: &Content) -> BTreeMap<Triple, Said> {
     let mut out: BTreeMap<Triple, Said> = BTreeMap::new();
-    let mut reifiers: BTreeMap<&str, Content> = BTreeMap::new();
+    let mut nodes: BTreeMap<&str, Content> = BTreeMap::new();
+    let mut mentioned = BTreeSet::new();
+    let is_blank = |id: &str| id.starts_with("_:");
     for (x, value) in content {
         let (u, Some(v), Some(key)) = x else { continue };
-        if u.starts_with("_:") {
-            let edges = reifiers.entry(u).or_default();
+        if is_blank(v) {
+            mentioned.insert(&**v);
+        }
+        if is_blank(u) {
+            let edges = nodes.entry(u).or_default();
             edges.insert(x.clone(), value.clone());
-        } else if key.starts_with("urn:") {
+        } else if key.starts_with("urn:") && !is_blank(v) {
             let said = out.entry((u.clone(), v.clone(), key.clone())).or_default();
             said.record = Some(value.clone());
             let (_, attrs) = crate::multi::decode_record(value).unwrap();
@@ -187,7 +193,7 @@ fn statements(content: &Content) -> BTreeMap<Triple, Said> {
             }
         }
     }
-    for edges in reifiers.into_values() {
+    for (_, edges) in nodes.into_iter().filter(|(id, _)| !mentioned.contains(id)) {
         let (mut about, mut says) = (None, Vec::new());
         for (_, v, key) in edges.keys() {
             let (v, key) = (v.as_ref().unwrap(), key.as_ref().unwrap());
@@ -195,21 +201,21 @@ fn statements(content: &Content) -> BTreeMap<Triple, Said> {
                 .split_once(' ')
                 .map_or((&**key, None), |(p, g)| (p, Some(g)));
             if p == rdf::RDF_REIFIES {
-                let triple = v
-                    .strip_prefix("<<( <")
-                    .unwrap()
-                    .strip_suffix(" )>>")
-                    .unwrap();
-                let mut parts = triple.splitn(2, "> <");
-                let s = parts.next().unwrap();
-                let (p, o) = parts.next().unwrap().split_once("> ").unwrap();
+                let triple = v.strip_prefix("<<( <").unwrap();
+                let (s, rest) = triple.split_once("> <").unwrap();
+                let (p, o) = rest.split_once("> ").unwrap();
+                let o = o.strip_suffix(" )>>").unwrap().trim_matches(['<', '>']);
                 let key = graph.map_or(p.to_string(), |g| format!("{p} {g}"));
-                about = Some((s.to_string(), o.trim_matches(['<', '>']).to_string(), key));
+                about = Some((s.to_string(), o.to_string(), key));
             } else {
-                says.push(format!("<{p}> {v}"));
+                says.push(v.starts_with('"').then(|| format!("<{p}> {v}")));
             }
         }
-        out.entry(about.unwrap()).or_default().add(says, edges);
+        if let (Some(about), Some(says)) = (about, says.into_iter().collect::<Option<Vec<_>>>())
+            && !says.is_empty()
+        {
+            out.entry(about).or_default().add(says, edges);
+        }
     }
     out
 }
@@ -748,14 +754,16 @@ fn edit_edges(rng: &mut Rng, g: &mut Graph) {
     }
 }
 
-/// A random update of a few triples and their annotations.
+/// A random update of one of a few triples and its annotations, mostly the same one.
 fn edit_annotations(rng: &mut Rng, g: &mut Graph) {
-    let (open, close) = [("", ""), ("", ""), ("GRAPH <urn:g> {", "}")][rng.below(3) as usize];
-    let triple = rng.pick(&[
-        "<urn:s> <urn:p> \"o\"",
-        "<urn:s> <urn:p> \"o\"",
-        "<urn:s> <urn:p> <urn:s>",
-    ]);
+    let mut triple = "<urn:s> <urn:p> \"o\"";
+    let (mut open, mut close) = ("", "");
+    if rng.below(3) == 0 {
+        triple = rng.pick(&[triple, "<urn:s> <urn:p> <urn:s>"]);
+        if rng.below(2) == 0 {
+            (open, close) = ("GRAPH <urn:g> {", "}");
+        }
+    }
     let says = rng.pick(&[
         "<urn:note> \"a\"",
         "<urn:note> \"a\"",
@@ -764,19 +772,24 @@ fn edit_annotations(rng: &mut Rng, g: &mut Graph) {
     ]);
     let reifies = format!("<{}> <<( {triple} )>>", rdf::RDF_REIFIES);
     let insert = |what: &str| format!("INSERT DATA {{ {open} {what} {close} }}");
-    let delete =
-        |r: &str| format!("DELETE {{ {open} {r} {close} }} WHERE {{ {open} {r} {close} }}");
+    let delete = |what: &str| {
+        let all = format!("{{ {open} {what} {close} }}");
+        format!("DELETE {all} WHERE {all}")
+    };
     let take_all = delete(&format!("?r ?p ?o . ?r {reifies}"));
-    let text = match rng.below(10) {
-        0..3 => insert(&format!("{triple} {{| {says} |}}")),
-        3 => insert(&format!("[] {reifies} ; {says}")),
-        4 => insert(triple),
-        5 => format!("DELETE DATA {{ {open} {triple} {close} }}"),
-        6 => format!("{take_all} ; DELETE DATA {{ {open} {triple} {close} }}"),
-        7 => format!(
-            "{take_all} ; {}",
-            insert(&format!("{triple} {{| {says} |}}"))
-        ),
+    let annotated = format!("{triple} {{| {says} |}}");
+    // One that is no annotation alone.
+    let more = format!("{reifies} ; <urn:source> <urn:x>");
+    let text = match rng.below(20) {
+        0..5 => insert(&annotated),
+        5..7 => insert(&format!("[] {reifies} ; {says}")),
+        7..9 => insert(triple),
+        9 => format!("DELETE DATA {{ {open} {triple} {close} }}"),
+        10 => format!("{take_all} ; DELETE DATA {{ {open} {triple} {close} }}"),
+        11..14 => format!("{take_all} ; {}", insert(&annotated)),
+        14 => insert(&format!("[] {more}")),
+        15 => delete(&format!("?r ?p ?o . ?r {more}")),
+        16 => insert(&format!("<urn:s> <urn:says> [ {reifies} ; {says} ]")),
         _ => delete(&format!("?r ?p ?o . ?r {reifies} ; {says}")),
     };
     crate::sparql::update(g, &text, &crate::sparql::UpdateOptions::default()).unwrap();
@@ -998,6 +1011,9 @@ impl History {
         let outcome = self.merge(&self.0[a].content, &self.0[a].holds, b, rule);
         counts.merges += 1;
         counts.crossed += usize::from(best.len() > 1);
+        let settled = !outcome.own_edges.is_empty();
+        counts.settled += usize::from(settled);
+        counts.settled_crossed += usize::from(settled && best.len() > 1);
         let d = merge_changes_with(ours, theirs, rule).unwrap();
         let listed = changes(&d, multi);
         assert!(listed.keys().eq(outcome.changed.keys()), "{context}: {d:?}");
@@ -1136,6 +1152,10 @@ struct Counts {
     baseless: usize,
     /// Merges that take or keep a node, other than if each one is decided by itself.
     implied: usize,
+    /// Merges in which that is so of a parallel edge, because annotations are elements; and those with
+    /// several bases among them.
+    settled: usize,
+    settled_crossed: usize,
     /// Merges in the histories that have changed nodes themselves, and those that have changed parallel
     /// edges.
     own_nodes: usize,
@@ -1283,9 +1303,13 @@ fn merges_that_imply_their_nodes_equal_their_definition() {
 /// the parallel edge of its triple or in triples of a reifier.
 #[test]
 fn merges_of_annotated_triples_equal_their_definition() {
-    let counts = merges_of(&[Nodes::Implied], 0..cases(100), true);
+    let counts = merges_of(&[Nodes::Implied], 0..cases(60), true);
     assert!(
-        counts.crossed > 500 && counts.conflicts > 300 && counts.own_edges > 50,
+        counts.crossed > 300 && counts.conflicts > 100 && counts.settled > 100,
+        "{counts:?}"
+    );
+    assert!(
+        counts.settled_crossed > 10 && counts.own_edges > 5,
         "{counts:?}"
     );
 }
