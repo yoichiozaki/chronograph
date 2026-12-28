@@ -1080,6 +1080,7 @@ class Arguments(unittest.TestCase):
         fixed |= {
             ("sparql.Triples.serialize", "prefixes"),
             ("sparql.query", "params"),
+            ("sparql.query_history", "params"),
             ("sparql.standing_query", "params"),
         }
         fixed |= {("algorithms.relabel_nodes", "mapping"), ("algorithms.max_weight_clique", "weights")}
@@ -1300,6 +1301,7 @@ class Arguments(unittest.TestCase):
             ("serialize", lambda x: rdf.serialize(zoo, prefixes=x), {"a": "http://ex/", "A": "http://ex/A"}),
             ("query", lambda x: list(cast(Any, sparql.query(zoo, "SELECT ?a ?A {}", x))), {"a": 1, "A": 2}),
             ("standing", lambda x: sparql.standing_query(zoo, "SELECT ?a ?A {}", x).result, {"a": 1, "A": 2}),
+            ("history", lambda x: sparql.query_history(zoo, "SELECT ?a ?A {}", x).spans, {"a": 1, "A": 2}),
             ("add_edge", edited, {"k": 1, "K": {"k": 1, "K": 2}}),
             ("from_edges", lambda x: cg.from_edges([("a", "b", 1, x)]).edges(data=True), {"k": 1, "K": 2}),
             ("within", lambda x: cg.from_edges([("a", "b", 1, {"x": [x]})]).edges(data=True), {"k": 1, "K": 2}),
