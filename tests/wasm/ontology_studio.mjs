@@ -937,6 +937,8 @@ check("the examples about curators name them for axioms, wherever the annotation
     // Axioms of other entities, or the other way round, are none of the alignment.
     [`<urn:local:A> owl:equivalentClass <urn:local:B> {| attr:provenance "aligner" |}`, 3, 3],
     [`<${REGISTRY_TB}> owl:equivalentClass <${TB}> {| attr:provenance "aligner" |} . <${TB}> owl:equivalentClass <${clinic}Injury> {| attr:provenance "gil" |}`, 3, 3],
+    // A text that reads like the name of an entity is none.
+    [`<${clinic}Lung> owl:equivalentClass "${REGISTRY_TB}", "${REGISTRY_TB}"@en {| attr:provenance "gil" |}`, 3, 3],
     // Nor is an axiom that does not hold.
     [`[] rdf:reifies <<( <${clinic}Lung> owl:equivalentClass <${REGISTRY_TB}> )>> ; attr:provenance "gil"`, 3, 3],
     [`<${TB}> owl:equivalentProperty <${REGISTRY_TB}> {| attr:provenance "aligner" |} {| attr:provenance "Dora" |}`, 5, 4],

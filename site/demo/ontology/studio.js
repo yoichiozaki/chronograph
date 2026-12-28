@@ -360,7 +360,7 @@ SELECT ?curator (COUNT(*) AS ?correspondences) WHERE {
   SELECT DISTINCT ?curator ?clinic ?equivalent ?registry WHERE {
     VALUES ?equivalent { owl:equivalentClass owl:equivalentProperty }
     ?clinic ?equivalent ?registry .
-    FILTER(STRSTARTS(STR(?clinic), STR(clinic:)) && STRSTARTS(STR(?registry), STR(rd:)))
+    FILTER(STRSTARTS(STR(?clinic), STR(clinic:)) && isIRI(?registry) && STRSTARTS(STR(?registry), STR(rd:)))
     ?r rdf:reifies <<( ?clinic ?equivalent ?registry )>> ; attr:provenance ?curator .
   }
 } GROUP BY ?curator ORDER BY DESC(?correspondences) ?curator`,
