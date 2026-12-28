@@ -28,9 +28,14 @@ that script after changing `Cargo.lock`.
 1. Write a failing test first (Rust tests in `crates/*/tests`, Python tests in `tests/python`).
 2. Make the smallest change that passes; keep semantics explicit and documented in
    `docs/semantics.md` (and the [Python guide](docs/python-api.md) for API changes).
-3. Run `python scripts/verify.py --profile quick` (fmt, clippy `-D warnings`, tests, Python lint).
-4. For changes to storage, algorithms or bindings also run `--profile full` and `--profile dist`
-   (`--pythons 3.11,3.15t` narrows the interpreters for a faster local run).
+3. Run the tests of what you have changed, one file at a time, for example
+   `cargo test -p chronograph-core --test merge` (with `CARGO_BUILD_JOBS=2` if the machine has other
+   things to do).
+4. Open a draft pull request. CI runs the rest: `python scripts/verify.py --profile quick` (fmt, clippy
+   `-D warnings`, tests, Python lint), `--profile full`, and `--profile dist` for every interpreter. Run
+   these at home only if the machine has nothing else to do: they keep all processors and many gigabytes
+   of memory busy for ten minutes (`quick`) to an hour (`full`). `--pythons 3.13` narrows `dist` to one
+   interpreter.
 5. Python API changes: update `python/chronograph/_native.pyi` (the dist profile runs
    `mypy.stubtest` and `mypy --strict` over the tests and examples). The API reference on the
    documentation site is made from the stubs and the doc comments of the bindings

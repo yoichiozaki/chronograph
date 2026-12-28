@@ -11,9 +11,10 @@ Chronograph is unreleased. Before any public package release:
    and the dist profile runs its tests from the packed archive. The page on PyPI is
    `python/README.md`; read it and the summary in `pyproject.toml` again before the upload, because a
    published version keeps them.
-2. `python scripts/verify.py --profile quick`, `--profile full` and `--profile dist` pass locally
-   (on a Windows host without the MSVC tools, `full` reports coverage as UNAVAILABLE; the CI jobs
-   `full profile` and `mutation controls` must then be green for the release commit).
+2. `python scripts/verify.py --profile quick`, `--profile full` and `--profile dist` pass for the release
+   commit. CI runs them (the jobs `native checks`, `full profile`, `mutation controls` and those for
+   each interpreter); at home they need a machine that has nothing else to do, and on a Windows host
+   without the MSVC tools `full` reports coverage as UNAVAILABLE.
 3. CI is green on every matrix entry for the release commit; record the run ID in `STATUS.md`.
 4. Benchmarks rerun with `python scripts/verify.py --profile bench` on documented hardware; tables in
    `docs/performance.md` regenerated with `scripts/bench_report.py --update-docs`; adverse cases kept;
