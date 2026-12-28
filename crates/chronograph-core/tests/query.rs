@@ -1343,9 +1343,22 @@ fn the_statement_says_which_columns_hold_nodes_or_relationships() {
         // The ID of a relationship is a list: its elements are nodes, not relationships.
         (
             "RETURN id(r)[0], head(id(r)), id(r)[..1], tail([id(r)])",
-            "----",
+            "nnnr",
         ),
-        ("UNWIND id(r) AS x RETURN x, collect(x), [id(r)]", "--r"),
+        ("UNWIND id(r) AS x RETURN x, collect(x), [id(r)]", "nnr"),
+        // As an element of another list, it is whole.
+        (
+            "RETURN collect(id(r))[0], head([id(r)]), [[id(r)]][0][0], [[id(r)]][0][0][1]",
+            "rrrn",
+        ),
+        (
+            "WITH collect(id(r)) AS rs UNWIND rs AS one RETURN one, one[1], rs[..1], last(rs)",
+            "rnrr",
+        ),
+        (
+            "RETURN coalesce(r, id(r)), [id(r), r], coalesce(id(r), [r]), coalesce(id(r), [r])[0]",
+            "rrr-",
+        ),
         // What other clauses hand on, under any name.
         (
             "WITH a.kind AS a, b AS x, id(b) AS y, collect(r) AS rs UNWIND rs AS one \

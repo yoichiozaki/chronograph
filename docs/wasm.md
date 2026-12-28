@@ -147,8 +147,8 @@ different things, or an object, the parts have names:
 `"relationship"` if the statement makes sure that the column holds nothing else, alone or in lists,
 apart from `null`, and otherwise `null`. It makes sure of the variables of patterns, of `id`,
 `startNode` and `endNode`, of what lists, indexes, `CASE`, `coalesce`, `collect`, `min` and `max` make
-of these, and of what `WITH` and `UNWIND` hand on, but not of a property, a literal or a parameter in
-which the ID of a node is written.
+of these (the elements of the ID of a relationship are nodes), and of what `WITH` and `UNWIND` hand on,
+but not of a property, a literal or a parameter in which the ID of a node is written.
 
 **Exact rationals.** The [exact linear programs](linear-programming.md) (`linear_program`) and
 `multicommodity_flow` return rationals as strings `"p/q"` in lowest terms, always with the

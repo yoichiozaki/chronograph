@@ -274,15 +274,52 @@ pub(crate) struct Segment {
 enum Held {
     Node,
     Relationship,
-    /// The ID of a relationship, which is a list already: of two nodes.
-    Ends,
+    /// The IDs of relationships, each of which is a list itself, of two nodes, and in how many lists they
+    /// are (`None`: that differs, or relationships themselves are among them).
+    Ends(Option<usize>),
 }
 
 impl From<Held> for ColumnKind {
     fn from(held: Held) -> ColumnKind {
         match held {
             Held::Node => ColumnKind::Node,
-            Held::Relationship | Held::Ends => ColumnKind::Relationship,
+            Held::Relationship | Held::Ends(_) => ColumnKind::Relationship,
+        }
+    }
+}
+
+impl Held {
+    /// What a list of these gives.
+    fn listed(self) -> Held {
+        match self {
+            Held::Ends(lists) => Held::Ends(lists.map(|n| n + 1)),
+            held => held,
+        }
+    }
+
+    /// What a part of the list gives.
+    fn part(self) -> Option<Held> {
+        match self {
+            Held::Ends(Some(0)) => Some(Held::Node),
+            Held::Ends(None) => None,
+            held => Some(held),
+        }
+    }
+
+    /// What an element of the list gives.
+    fn element(self) -> Option<Held> {
+        match self {
+            Held::Ends(Some(lists @ 1..)) => Some(Held::Ends(Some(lists - 1))),
+            held => held.part(),
+        }
+    }
+
+    /// What gives either.
+    fn or(self, other: Held) -> Option<Held> {
+        match (self, other) {
+            _ if self == other => Some(self),
+            (Held::Node, _) | (_, Held::Node) => None,
+            _ => Some(Held::Ends(None)),
         }
     }
 }
@@ -297,21 +334,25 @@ impl Segment {
                 // (A path is a list of relationships.)
                 _ => Held::Relationship,
             }),
-            Expr::List(items) => self.all_hold(items),
+            Expr::List(items) => self.all_hold(items).map(Held::listed),
             Expr::Case { whens, default, .. } => {
                 self.all_hold(whens.iter().map(|(_, x)| x).chain(default.as_deref()))
             }
             // (With a text in the brackets, it can be a property.)
-            Expr::Index(x, i) if matches!(**i, Expr::Lit(Value::Int(_))) => self.elements(x),
-            Expr::Slice(x, ..) => self.elements(x),
+            Expr::Index(x, i) if matches!(**i, Expr::Lit(Value::Int(_))) => {
+                self.holds(x)?.element()
+            }
+            Expr::Slice(x, ..) => self.holds(x)?.part(),
             Expr::Call { name, args, .. } => match (name.as_str(), &args[..]) {
                 ("startnode" | "endnode", _) => Some(Held::Node),
                 ("id", [x]) => Some(match self.holds(x)? {
                     Held::Node => Held::Node,
-                    _ => Held::Ends,
+                    _ => Held::Ends(Some(0)),
                 }),
-                ("collect" | "min" | "max", [x]) => self.holds(x),
-                ("head" | "last" | "tail", [x]) => self.elements(x),
+                ("collect", [x]) => self.holds(x).map(Held::listed),
+                ("min" | "max", [x]) => self.holds(x),
+                ("head" | "last", [x]) => self.holds(x)?.element(),
+                ("tail", [x]) => self.holds(x)?.part(),
                 ("coalesce", _) => self.all_hold(args),
                 _ => None,
             },
@@ -319,16 +360,11 @@ impl Segment {
         }
     }
 
-    /// What the elements of the list `e` are, if the statement says so.
-    fn elements(&self, e: &Expr) -> Option<Held> {
-        self.holds(e).filter(|held| *held != Held::Ends)
-    }
-
     /// What every one of `exprs` gives, if they agree. (`null` does with all.)
     fn all_hold<'e>(&self, exprs: impl IntoIterator<Item = &'e Expr>) -> Option<Held> {
         let exprs = exprs.into_iter().filter(|e| !matches!(e, Expr::Null));
         let held = exprs.map(|e| self.holds(e));
-        held.reduce(|a, b| if a == b { a } else { None }).flatten()
+        held.reduce(|a, b| a?.or(b?)).flatten()
     }
 }
 
@@ -635,7 +671,8 @@ impl<'q> Planner<'q, '_> {
                         )));
                     }
                     let slot = layout.declare(var);
-                    let held = seg.elements(expr).map(|held| (var.clone(), held));
+                    let held = seg.holds(expr).and_then(Held::element);
+                    let held = held.map(|held| (var.clone(), held));
                     seg.held.extend(held);
                     seg.kinds.insert(var.clone(), None);
                     seg.given.insert(var.clone());
