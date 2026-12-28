@@ -711,6 +711,102 @@ fn annotations_are_merged_one_by_one_in_every_function() {
     }
 }
 
+/// Two versions have been merged into each other, and both sides go on from one of the two merges. They
+/// start from what these say, also if that is in an edge or in triples where neither of the two
+/// versions had it.
+#[test]
+fn both_sides_of_crossed_merges_start_from_what_they_have_merged() {
+    // The common version, two that come of it, and what both together give. Then what each side makes
+    // of that, and what comes out.
+    let rows = [
+        // The only annotation that is left moves into the edge.
+        (["1", "1 2", "+"], "2", ["", "2"], Ok("")),
+        (["1", "1 2", "+"], "2", ["- 2", "2"], Ok("- 2")),
+        (["", "- 1", "+"], "1", ["", "1"], Ok("")),
+        (["", "- 1", "+"], "1", ["+", "1 2"], Ok("2")),
+        // It moves out, because there is another one.
+        (["- 1", "1", "- 1 2"], "1 2", ["", "1 2"], Ok("")),
+        (["- 1", "1", "- 1 2"], "1 2", ["- 1 2", "1 2"], Ok("- 1 2")),
+        (["- 1", "1", "- 1 2"], "1 2", ["1", "2"], Ok("+")),
+        // The second one of two that say the same is left.
+        (["1", "1 1", "+"], "1", ["+", "1"], Ok("+")),
+        // Both have changed what is in the edge, in different ways.
+        (["", "- 1", "+"], "1", ["+", "2"], Err(())),
+        (["1", "1 2", "+"], "2", ["", "3"], Err(())),
+    ];
+    let empty = root(true, true);
+    let words = |words| triples_of(&annotate(&empty, words));
+    let merge = |a: &Snapshot, b: &Snapshot| merge_with(a, b, "", None, Nodes::Implied);
+    for ([base, x, y], both, sides, expected) in rows {
+        let name = format!("{base:?} | {x:?} | {y:?}, and then {sides:?}");
+        let base = annotate(&empty, base);
+        let [x, y] = [x, y].map(|words| annotate(&base, words));
+        let merged = [(&x, &y), (&y, &x)].map(|(a, b)| merge(a, b).unwrap());
+        assert_eq!(
+            merged.each_ref().map(triples_of),
+            [words(both), words(both)]
+        );
+        // Of the two merges, or of one of them.
+        for [m, n] in [[0, 1], [1, 0], [0, 0]] {
+            let [one, two] =
+                [(m, sides[0]), (n, sides[1])].map(|(v, words)| annotate(&merged[v], words));
+            for (ours, theirs) in [(&one, &two), (&two, &one)] {
+                let result = in_triples(&name, applied(merge(ours, theirs)));
+                let result = result.map_err(|in_conflict| assert_eq!(in_conflict.len(), 1));
+                assert_eq!(result, expected.map(words), "{name}");
+            }
+        }
+    }
+}
+
+/// Both have merged three versions, one after the other, and say the same. All at once, they would say
+/// something else, because one of them has taken what another one has added, too. Then the commits
+/// tell who has changed it since: only one side has asserted the triple, and only one has annotated it.
+#[test]
+fn the_commits_tell_which_side_has_changed_what_both_have_merged() {
+    let empty = root(true, true);
+    let merge = |a: &Snapshot, b: &Snapshot| merge_with(a, b, "", None, Nodes::Implied).unwrap();
+    let words = |words| triples_of(&annotate(&empty, words));
+    let base = annotate(&empty, "");
+    let [first, second] = [(); 2].map(|()| annotate(&base, "+"));
+    let third = annotate(&annotate(&second, "1"), "- 1");
+    let merged = [(); 2].map(|()| merge(&merge(&first, &second), &third));
+    assert_eq!(
+        merged.each_ref().map(triples_of),
+        [words("- 1"), words("- 1")]
+    );
+    let [one, two] =
+        [(&merged[0], "1"), (&merged[1], "- 1 2")].map(|(v, words)| annotate(v, words));
+    for (ours, theirs) in [(&one, &two), (&two, &one)] {
+        assert_eq!(triples_of(&merge(ours, theirs)), words("1 2"));
+    }
+}
+
+/// Both have merged without the option, by which a deleted annotation comes back. That is what they start
+/// from then, and not what the merges would have been with it.
+#[test]
+fn both_sides_of_crossed_merges_start_from_these_whatever_their_rule() {
+    let empty = root(true, true);
+    let base = annotate(&empty, "1");
+    let [x, y] = ["+", "1 2"].map(|words| annotate(&base, words));
+    let merged = [(&x, &y), (&y, &x)].map(|(a, b)| merge_with(a, b, "", None, Nodes::Explicit));
+    let merged = merged.map(|made| made.unwrap());
+    let words = |words| triples_of(&annotate(&empty, words));
+    assert_eq!(
+        merged.each_ref().map(triples_of),
+        [words("1 2"), words("1 2")]
+    );
+    let [one, two] =
+        [(&merged[0], "2"), (&merged[1], "1 2 3")].map(|(v, words)| annotate(v, words));
+    for (ours, theirs) in [(&one, &two), (&two, &one)] {
+        let result = applied(merge_with(ours, theirs, "", None, Nodes::Implied));
+        assert_eq!(
+            in_triples("after a merge without the option", result),
+            Ok(words("2 3"))
+        );
+    }
+}
+
 struct Version {
     snapshot: Snapshot,
     triples: Triples,
@@ -744,6 +840,23 @@ impl History {
         let common: BTreeSet<usize> = a & b;
         let mut newest = common.iter().rev().copied();
         newest.find(|&v| common.is_subset(&self.0[v].holds))
+    }
+
+    /// What both sides have merged, if there are several best common versions, and each side begins at
+    /// a merge of these and of nothing else.
+    fn merged_by_both(&self, a: &BTreeSet<usize>, b: &BTreeSet<usize>) -> Option<&Triples> {
+        let common: BTreeSet<usize> = a & b;
+        let begins = |side: &BTreeSet<usize>| {
+            side.difference(&common).copied().find(|&v| {
+                let holds = &self.0[v].holds;
+                common.is_subset(holds)
+                    && holds.len() == common.len() + 1
+                    && self.0[v].merged.is_some()
+            })
+        };
+        let (one, two) = (begins(a)?, begins(b)?);
+        assert_eq!(self.0[one].triples, self.0[two].triples);
+        Some(&self.0[one].triples)
     }
 
     /// The commits of version `from` that `onto` does not contain, oldest first.
@@ -872,9 +985,13 @@ fn random_history(rng: &mut Rng, steps: usize) -> History {
                 }
             }
             _ => {
-                let [ours, theirs] = [a, b].map(|v| &history.0[v].snapshot);
-                if let Ok(made) = merge_with(ours, theirs, &message, None, Nodes::Implied) {
-                    history.push(made, Some(a), Some(b));
+                // Often each of the two merges the other one.
+                for (a, b) in [(a, b), (b, a)].into_iter().take(1 + rng.below(2) as usize) {
+                    let message = format!("version {}", history.0.len());
+                    let [ours, theirs] = [a, b].map(|v| &history.0[v].snapshot);
+                    if let Ok(made) = merge_with(ours, theirs, &message, None, Nodes::Implied) {
+                        history.push(made, Some(a), Some(b));
+                    }
                 }
             }
         }
@@ -887,6 +1004,8 @@ fn random_history(rng: &mut Rng, steps: usize) -> History {
 struct Seen {
     merges: usize,
     conflicts: usize,
+    /// Merges of versions that begin at crossed merges, and those among them with different triples.
+    crossed: [usize; 2],
     /// Merges in which a term goes that no side has removed, or stays although one has.
     followed: usize,
     /// Rebases with a merge among the commits.
@@ -917,6 +1036,10 @@ impl History {
                 seen.followed += usize::from(terms(s) != by_themselves);
             }
             three_way(&ours.triples, &base.triples, &theirs.triples)
+        } else if let Some(base) = self.merged_by_both(&ours.holds, &theirs.holds) {
+            seen.crossed[0] += 1;
+            seen.crossed[1] += usize::from(ours.triples != theirs.triples);
+            three_way(&ours.triples, base, &theirs.triples)
         } else {
             // The unit tests know what it is. At least it is the same the other way round.
             let other = merge_with(two, one, "", None, Nodes::Implied);

@@ -534,8 +534,10 @@ assert merged.edges() == [("b", "c", 1)] and merged.nodes() == ["b", "c"]
 In RDF, an annotation of a triple is an element, too. A version [keeps it](rdf.md#the-mapping) in the
 edge of its triple if it is the only one there, and as triples of its own if there are several. It is the
 same annotation in both places: it comes and goes by itself, and what is left is kept as loading it
-would keep it ([merging versions](rdf.md#merging-versions) has the rule for conflicts). A graph without
-triple terms has no such elements, and nothing else changes for it.
+would keep it ([merging versions](rdf.md#merging-versions) has the rule for conflicts). If there are
+several versions to start from, the base of a triple's edge follows from what they say about the triple
+together, and can be a value that none of them has. A graph without triple terms has no such elements, and
+nothing else changes for it.
 
 For versions in which no node stands alone, like those that `rdf.load_into` and `sparql.update` make,
 this holds:

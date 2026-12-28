@@ -2469,9 +2469,18 @@ MUTATIONS = [
     Mutation(
         "a deleted annotation comes back if the other side has added a second one",
         "crates/chronograph-core/src/rdf/annotations.rs",
-        "        .filter(|(label, _)| !base.contains_key(*label));\n    let notes = stay.chain(come);\n",
-        "        .filter(|(label, _)| !label.is_empty());\n    let notes = stay.chain(come);\n",
+        "    let come = theirs.iter().filter(|(label, _)| is_new(label));\n",
+        "    let come = theirs.iter();\n",
         "annotations_are_merged_one_by_one_in_every_function",
+        target="implied_nodes",
+    ),
+    Mutation(
+        "the edge of a triple starts from one of the versions that both sides have merged (a conflict without a reason)",
+        "crates/chronograph-core/src/merge_base/statements.rs",
+        "                Some(base.loaded().record)\n",
+        "                let (one, edge) = (self.sides.best[0], search.edge.as_ref().unwrap());\n"
+        "                Some(self.value::<EdgeAttrs>(one, edge, &super::Known::Sides))\n",
+        "both_sides_of_crossed_merges_start_from_what_they_have_merged",
         target="implied_nodes",
     ),
 ]

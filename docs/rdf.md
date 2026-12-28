@@ -303,7 +303,10 @@ a conflict if that is something else in each of the two sides and in the version
   one.
 
 But if all three have the triple, and a side still has an annotation from before, the two sides have
-changed different ones, and both changes count. The `kind` of a conflict is `"attribute"`, with the
+changed different ones, and both changes count. Branches that have merged each other start from what these
+merges say about the triple, also if neither of the merged versions said that. Annotations that say the
+same are only counted: if more than two branches add and delete such ones, how many are left can depend
+on the order of the merges. The `kind` of a conflict is `"attribute"`, with the
 subject and the object as `edge` and the triple's [edge key](#the-mapping) as `key`.
 
 A reifier with an IRI, or one that says more than literals or that other triples mention, is a resource
