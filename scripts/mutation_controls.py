@@ -857,6 +857,14 @@ MUTATIONS = [
         target="lib",
     ),
     Mutation(
+        "two writers remove and create the directories of a new ref as fast as they can until one gives up",
+        REPO,
+        "                Ok(Attempt::Disturbed(_)) if disturbed < 3 => {\n",
+        "                Ok(Attempt::Disturbed(_)) if disturbed < 100 => {\n",
+        "repo::tests::two_writers_do_not_keep_each_other_busy_with_directories",
+        target="lib",
+    ),
+    Mutation(
         "two writers create refs whose names differ only in letter case at the same moment",
         REPO,
         "                    (locked != part || !is_last).then_some(Held::Lock(path))\n",

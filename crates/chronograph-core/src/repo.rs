@@ -2035,19 +2035,25 @@ impl Repository {
             let patience = self.lock_timeout.saturating_sub(begun.elapsed());
             match self.try_update_ref(name, new, expected, patience) {
                 Ok(Attempt::Done) => return Ok(()),
+                Ok(Attempt::Disturbed(_)) if disturbed < 3 => {
+                    disturbed += 1;
+                    continue;
+                }
                 Ok(Attempt::Disturbed(_)) if disturbed < 100 => disturbed += 1,
                 Ok(Attempt::Disturbed(e)) => return Err(e),
-                // Two writers that create refs that exclude each other have given way to each other.
-                // Pauses of random length let one of them go first.
-                Err(Error::Locked(_)) if begun.elapsed() < self.lock_timeout => {
-                    use std::hash::BuildHasher;
-                    let random = std::hash::RandomState::new().hash_one(name);
-                    cancel::check();
-                    std::thread::sleep(Duration::from_micros(random % pause));
-                    pause = (pause * 2).min(20_000);
-                }
+                Err(Error::Locked(_)) if begun.elapsed() < self.lock_timeout => {}
                 Err(e) => return Err(e),
             }
+            // Two writers that create refs that exclude each other have given way to each other, or
+            // one removes the empty directories of the other as fast as they are created. Pauses of
+            // random length let one of them go first.
+            use std::hash::BuildHasher;
+            let random = std::hash::RandomState::new().hash_one(name);
+            cancel::check();
+            #[cfg(test)]
+            tests::step("ref: pause");
+            std::thread::sleep(Duration::from_micros(random % pause));
+            pause = (pause * 2).min(20_000);
         }
     }
 
@@ -3607,6 +3613,28 @@ mod tests {
         }
         // Before and after each of the two directories is created, and before the lock file is.
         assert_eq!(steps.get(), 5);
+    }
+
+    /// Whoever creates `P` removes the empty directory `p`, and begins again when it is back, as fast as
+    /// somebody else can create it for `p/q`. One of them has to wait until the other is done.
+    #[test]
+    fn two_writers_do_not_keep_each_other_busy_with_directories() {
+        let tmp = TempDir::new("rivals");
+        let repo = Repository::init(tmp.0.join("r")).unwrap();
+        let id = repo.store(&Graph::directed().commit("root")).unwrap();
+        let (dir, mut busy) = (repo.path().join("refs").join("p"), true);
+        let hook = move |step: &str| match step {
+            "ref: pause" => busy = false,
+            "dirs" if busy => {
+                clear_dirs(&dir, "p").unwrap();
+            }
+            _ => {}
+        };
+        LOOKS.set(true);
+        let made = interleaved(hook, || repo.update_ref("p/q", Some(id), None));
+        LOOKS.set(false);
+        made.unwrap();
+        assert_eq!(repo.refs().unwrap(), [("p/q".to_string(), id)]);
     }
 
     /// Somebody who does not look for locks, as earlier versions do not, puts a directory in the

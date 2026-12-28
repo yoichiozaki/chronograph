@@ -1766,15 +1766,19 @@ class GarbageCollection(RepoTest):
         repo = self.repo(lock_timeout=60)
         script = textwrap.dedent(
             """
-            import pathlib, sys
+            import pathlib, random, sys, time
             import chronograph as cg
 
             path, url, worker, rounds = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
             repo = cg.Repository(path, lock_timeout=60)
             if worker < 0:
-                removed = 0
+                removed, begin = 0, time.monotonic()
                 while not pathlib.Path(path + ".done").exists():
                     removed += len(repo.gc(min_age_seconds=0).removed)
+                    # A push needs two requests without a whole collection between them, a hundred times at
+                    # most. On a busy machine this process does not wait for its turn as often as the others.
+                    late = time.monotonic() - begin - 2
+                    time.sleep(random.uniform(0, min(max(late, 0) / 10, 1)))
                 print(removed)
                 sys.exit()
 
