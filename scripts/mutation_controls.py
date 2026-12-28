@@ -512,8 +512,8 @@ MUTATIONS = [
     Mutation(
         "a deleted relationship is mistaken for the one created after it between the same nodes",
         QUERY_UPDATE,
-        "        V::Edge(a, b) if store.edge_deleted_since((*a, *b), since) => *v = V::Null,",
-        "        V::Edge(a, b) if !store.edge_alive((*a, *b)) => *v = V::Null,",
+        "            V::Edge(a, b) if store.edge_deleted_since((*a, *b), self.since) => *v = V::Null,",
+        "            V::Edge(a, b) if !store.edge_alive((*a, *b)) => *v = V::Null,",
         "execute_recreated_relationships_are_other_ones",
     ),
     Mutation(
