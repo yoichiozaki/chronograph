@@ -164,10 +164,10 @@ class UpdateResult:
 
 def _nt(node_id: str) -> str:
     """The N-Triples form of a term from its node ID."""
-    node_id = _exact_id(node_id)
-    if node_id.startswith(('"', "_:", "<<(")):
-        return node_id
-    return f"<{node_id}>"
+    name: str = _exact_id(node_id)
+    if name.startswith(('"', "_:", "<<(")):
+        return name
+    return f"<{name}>"
 
 
 def _param(name: str, value: Param) -> tuple[str, str]:

@@ -2,26 +2,35 @@
 Evidence-backed status. Superseded results are marked *stale*. Raw logs live under ignored `build/evidence/`
 and benchmark data under ignored `build/bench/`.
 
-## Three reviews by two models (complete, 2026-12-28)
+## Four reviews by two models (complete, 2026-12-28)
 
 The owner asked for two models, gpt-6.3-astra and Gemini 4 Neon, to look for anything that is left to do, for their
 findings as issues, and for all of them to be dealt with (milestone "Two-model review of 0.5"). Each round looked at what
 the one before had changed.
 
-| Round | Commit | Findings | Issues |
-|---|---|---|---|
-| 1: the whole repository | `59c0f32` | 217 (astra 158, Neon 59; 28 of them by both) | #273–#461 |
-| 2: what the fixes had changed (70,000 lines) | `7f10af2` | 88 (astra 76, Neon 12) | #463–#541 |
-| 3: what the second fixes had changed (49,000 lines) | `364435b`, `048cf38` | 74 (astra 68, Neon 6, one of them wrong) | #542–#610 |
+| Round | Commit | Findings | High priority | Issues |
+|---|---|---|---:|---|
+| 1: the whole repository | `59c0f32` | 217 (astra 158, Neon 59; 28 of them by both) | 66 | #273–#461 |
+| 2: what the fixes had changed (70,000 lines) | `7f10af2` | 88 (astra 76, Neon 12) | 19 | #463–#541 |
+| 3: what the second fixes had changed (49,000 lines) | `364435b`, `048cf38` | 74 (astra 68, Neon 6, one of them wrong) | 16 | #542–#610 |
+| 4: what the third fixes had changed (22,000 lines) | `d5248df` | 67 (astra 59, Neon 8) | 27 | #613–#679 |
 
-All of them are closed, and so are three that came up on the way: a merge after an earlier merge compared with too old a
-version (#462), merges of RDF versions left terms without triples or found conflicts that RDF does not have (#611), and on
-a busy Windows machine an operation on a repository could fail with "Access is denied" (#612).
+All of them are closed, and so are those that came up on the way: a merge after an earlier merge compared with too old a
+version (#462), merges of RDF versions left terms without triples or found conflicts that RDF does not have (#611), on a
+busy Windows machine an operation on a repository could fail with "Access is denied" (#612), and twelve during the fourth
+round (#680, #685 to #691, #693, #694).
 #3 and #7 stay BLOCKED: they need a machine with Microsoft's C++ tools, and one that nobody else uses.
+
+- **How far the reviews have converged.** In the engines and the query languages the fourth round found two defects
+  (#623 and a sentence about blank nodes, #650). 16 findings concern the stopping of long calls, which nobody had reviewed
+  before. The other 49 are about the pages, the Python package, the scripts and the documents, and there each round still
+  found something. The fixes of the fourth round have been checked by their tests, by whoever merged them and by CI,
+  not by the two models again.
 
 - **Refused work.** The service that runs astra refused parts of it with "flagged for possible cybersecurity risk": the core
   of the library in round 2 (twice), the query languages in round 3 (twice, after 20 and 9 minutes) and the pages (once).
-  Neon took over what was left; astra did the pages after the request had been put in other words.
+  Neon took over what was left; astra did the pages after the request had been put in other words. In round 4 it refused
+  the stopping of calls after nine findings, and Neon went on there.
 - **Wrong or half right.** Times that name one instant in two time zones are two values in OWL 2 (section 4.7 of its
   specification has the same example), so that finding was not filed. Where a solution differs from the proposal, the
   issue says so (#283, #462, #474, #536, #538, #540).
