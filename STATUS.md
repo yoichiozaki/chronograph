@@ -10,7 +10,7 @@ The owner asked for faster tests and CI. What a push costs, in minutes:
 |---|---:|---:|
 | `ci.yml`, until its last result | 92 (run 52251546087) | 12 and 13 (runs 52334839450, 52349840829) |
 | its jobs: their number, their work together, the longest one | 27, 940, 68 | 18, 131, 12 |
-| `macos.yml`, the job; its wait for a runner comes on top | 118 (run 52251546062) | 40 (run 52349840881) |
+| `macos.yml`, the job; its wait for a runner comes on top | 118 (run 52251546062) | 40 and 32 (runs 52363187655, 52365601693) |
 | `pages.yml` for a pull request | 13 (run 52251545959) | 10 to 12 (runs 52331799628, 52349840940) |
 
 | What takes the time | Before | Now |
@@ -40,7 +40,10 @@ The owner asked for faster tests and CI. What a push costs, in minutes:
   two failed, all for the reasons above. After the repairs the Python suite 60 times (run 52340126735) and the Rust tests
   30 times (run 52355490196): none failed.
 - The twenty jobs that GitHub runs at a time are for the whole account. While another repository uses them, those of a push
-  wait: 7 minutes in run 52321542964.
+  wait: up to 12 minutes in run 52365601653, which took 18.
+
+Evidence for `main` at `6f31f50`, the merge of #714: CI run 52365601653, 18 of 18 jobs pass. Pages run 52365601669: deployed
+after its checks. macOS run 52365601693: pass.
 
 ## Four reviews by two models (complete, 2026-12-28)
 
