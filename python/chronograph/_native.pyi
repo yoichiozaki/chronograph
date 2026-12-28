@@ -39,6 +39,7 @@ from chronograph._types import (
     Policy,
     RelationKind,
     SpanningForestStats,
+    StandingSparqlStats,
     StandingStats,
     StrongStats,
     TriangleStats,
@@ -79,6 +80,7 @@ __all__ = [
     "_ShaclShapes",
     "_ShaclValidator",
     "_StandingQuery",
+    "_StandingSparql",
     "__version__",
     "_arrow_add_edges",
     "_arrow_add_nodes",
@@ -132,6 +134,7 @@ __all__ = [
     "_sparql_solutions",
     "_sparql_update",
     "_standing_query",
+    "_standing_sparql",
     "_static_triangles",
     "_watched",
     "adamic_adar_index",
@@ -1724,6 +1727,53 @@ def _ontology_generate(
 
 # SPARQL (wrapped by chronograph.sparql).
 
+@final
+class _StandingSparql:
+    """The native state of ``chronograph.sparql.StandingQuery``."""
+
+    def __new__(cls, _: Never, /) -> Self: ...
+    def result(self) -> tuple[bool | None, list[tuple[str | None, ...]]]: ...
+    @property
+    def variables(self) -> list[str]: ...
+    @property
+    def row_count(self) -> int: ...
+    @property
+    def text(self) -> str: ...
+    @property
+    def params(self) -> dict[str, str]: ...
+    @property
+    def maintained(self) -> bool: ...
+    @property
+    def mode(self) -> Mode: ...
+    @property
+    def policy(self) -> Policy: ...
+    @property
+    def stats(self) -> StandingSparqlStats: ...
+    @property
+    def version_id(self) -> str: ...
+    @property
+    def snapshot(self) -> Snapshot: ...
+    def at(self, target: Snapshot) -> _StandingSparql: ...
+    def changes(
+        self, other: _StandingSparql
+    ) -> tuple[str, list[tuple[str | None, ...]], list[tuple[str | None, ...]]]: ...
+    def timeline(
+        self, versions: Sequence[Snapshot]
+    ) -> list[tuple[str, list[tuple[str | None, ...]], list[tuple[str | None, ...]]]]: ...
+    def with_policy(self, policy: Policy) -> _StandingSparql: ...
+    def __copy__(self) -> Self: ...
+    def __deepcopy__(self, memo: object, /) -> Self: ...
+
+def _standing_sparql(
+    snapshot: Snapshot,
+    text: str,
+    params: Sequence[tuple[str, str]],
+    base: str | None,
+    now: str | None,
+    seed: SupportsIndex,
+    max_solutions: SupportsIndex | None,
+    policy: Policy,
+) -> _StandingSparql: ...
 def _sparql_query(
     snapshot: Snapshot,
     text: str,

@@ -37,7 +37,8 @@ every platform.
 connectivity, strong components, triangles, core numbers, maximum flow, minimum spanning forests and
 dominator trees are persistent indexes that move to descendant versions with `at()`; so are
 [Datalog](datalog.md) programs, [reasoners](ontology.md), [SHACL validators](shacl.md) and
-[standing queries](standing-queries.md). Their results always equal a fresh build. `pagerank_index`
+standing queries in [Cypher](standing-queries.md) and [SPARQL](sparql.md#standing-queries).
+Their results always equal a fresh build. `pagerank_index`
 keeps PageRank within a guaranteed L1 error bound (`tolerance`) of the exact scores, and
 `local_index` keeps any node-local function current by recomputing it only near the changes; both
 move to any version of the lineage
@@ -85,7 +86,7 @@ reports a rebuild with that reason.
 
 **Can I move an index to a sibling or an ancestor?** It depends on the index. The persistent
 indexes (`sssp`, `connectivity`, `strong_components`, `triangles`, `core_numbers`, `max_flow`,
-`spanning_forest`, `dominators`, `datalog`, `standing_query`, `ontology.reasoner`,
+`spanning_forest`, `dominators`, `datalog`, `standing_query`, `sparql.standing_query`, `ontology.reasoner`,
 `shacl.validator`) move only to the same version or a descendant; a sibling or an ancestor raises
 `LineageError`. Keep the index of the common ancestor (`common_ancestor(a, b)` tells you which
 version that is) and call `at()` from there, or build a new index. `pagerank_index` and

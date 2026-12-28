@@ -27,7 +27,7 @@ use super::Boxed as Result;
 use super::algebra::{Atom, CExpr, Op, PTerm, Slot, Step, stateful};
 use super::eval::{Bound, Eval, Row};
 use super::paths::Walk;
-use super::store::{GraphSel, Index, Scan, Tid, UNBOUND};
+use super::store::{GraphSel, Scan, Tid, UNBOUND};
 use crate::cancel::{Large, Ticker};
 use crate::rdf::mapping::{graph_name, is_graph_name};
 
@@ -295,7 +295,7 @@ struct Graphs<'q> {
     inner: &'q Op,
     /// The only graph, if the name is a term or has a value.
     only: Option<Arc<str>>,
-    index: Arc<Index>,
+    graphs: Arc<[Arc<str>]>,
     /// How many graphs have had their turn.
     done: usize,
     current: Option<InGraph<'q>>,
@@ -318,7 +318,7 @@ impl<'q> Graphs<'q> {
             name,
             inner,
             only: only.is_bound().then(|| ev.store.id_arc(only)),
-            index: ev.store.index(),
+            graphs: ev.store.graph_names(),
             done: 0,
             current: None,
         }
@@ -366,7 +366,7 @@ impl<'q> Graphs<'q> {
 
     /// The name of the next graph of the dataset. An error if it can be none.
     fn next_graph(&mut self, ev: &Eval<'_>) -> Result<Option<Arc<str>>> {
-        let graphs = &self.index.graphs;
+        let graphs = &self.graphs;
         let named = ev.dataset.named.as_ref();
         loop {
             ev.store.tick();

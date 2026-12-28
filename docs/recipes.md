@@ -482,6 +482,26 @@ repaired = flow.at(closure.commit("link closed"))
 assert (repaired.mode, repaired.value) == ("incremental", 9)
 ```
 
+## Watch an RDF graph for newly missing values
+
+A [standing SPARQL query](sparql.md#standing-queries) can report just the resources that
+lost their last value, without sending all the rows back to Python.
+
+```python
+from chronograph import rdf, sparql
+
+catalog = rdf.parse('<urn:item> a <urn:Product> ; <urn:price> 12 .', "turtle")
+missing = sparql.standing_query(
+    catalog,
+    "SELECT ?item { ?item a <urn:Product> FILTER NOT EXISTS { ?item <urn:price> ?price } }",
+    policy="dynamic",
+)
+edit = catalog.branch()
+sparql.update(edit, "DELETE WHERE { <urn:item> <urn:price> ?price }")
+later = missing.at(edit.commit("withdraw price"))
+assert missing.changes(later).added.column("item") == ["urn:item"]
+```
+
 ## Compare graphs from different sources
 
 Content digests and content diffs work across lineages, for example between a graph loaded from

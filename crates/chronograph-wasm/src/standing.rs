@@ -5,7 +5,7 @@
 use chronograph_core::query::{QueryChanges, StandingOptions, StandingQuery};
 use chronograph_core::{Snapshot, Value, VersionId, query_history};
 
-use crate::api::{opt_int, policy, query_error};
+use crate::api::{Index, opt_int, policy, query_error};
 use crate::args::Args;
 use crate::convert::{ApiError, WriteValue, read_int, read_params, typed_value_json, uint};
 use crate::json::{Json, obj};
@@ -138,14 +138,19 @@ pub(crate) fn history(s: &Snapshot, a: &Args<'_>, write: WriteValue) -> Result<J
 pub(crate) fn run<'s>(
     op: &str,
     a: &Args<'_>,
-    standing: &dyn Fn(&str) -> Result<&'s StandingQuery, ApiError>,
+    standing: &dyn Fn(&str) -> Result<&'s Index, ApiError>,
     resolve: &dyn Fn(u64) -> Option<Snapshot>,
 ) -> Result<Json, ApiError> {
     match op {
-        "standing_changes" => {
-            let (q, other) = (standing("index")?, standing("other")?);
-            Ok(changes_json(&q.changes(other)?))
-        }
+        "standing_changes" => match (standing("index")?, standing("other")?) {
+            (Index::Standing(q), Index::Standing(other)) => Ok(changes_json(&q.changes(other)?)),
+            (Index::StandingSparql(q), Index::StandingSparql(other)) => {
+                Ok(crate::standing_sparql::changes(&q.changes(other)?))
+            }
+            _ => Err(
+                chronograph_core::Error::IndexMismatch("different query languages".into()).into(),
+            ),
+        },
         "standing_timeline" => {
             let q = standing("index")?;
             let field = a.field("snapshots");
@@ -169,10 +174,23 @@ pub(crate) fn run<'s>(
                 })?;
                 versions.push(s);
             }
-            let line = q
-                .timeline(&versions)
-                .map_err(|e| query_error(q.text(), e))?;
-            Ok(Json::Arr(line.iter().map(changes_json).collect()))
+            match q {
+                Index::Standing(q) => {
+                    let line = q
+                        .timeline(&versions)
+                        .map_err(|e| query_error(q.text(), e))?;
+                    Ok(Json::Arr(line.iter().map(changes_json).collect()))
+                }
+                Index::StandingSparql(q) => {
+                    let line = q
+                        .timeline(&versions)
+                        .map_err(|e| query_error(q.text(), e))?;
+                    Ok(Json::Arr(
+                        line.iter().map(crate::standing_sparql::changes).collect(),
+                    ))
+                }
+                _ => unreachable!("checked by the standing index lookup"),
+            }
         }
         other => Err(ApiError::request(format!("unknown op {other:?}"))),
     }

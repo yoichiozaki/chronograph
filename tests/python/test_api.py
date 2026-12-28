@@ -523,6 +523,7 @@ class Ownership(unittest.TestCase):
             *(cg.connectivity(u), cg.triangles(u), cg.core_numbers(u), cg.spanning_forest(u)),
             *(cg.pagerank_index(s), cg.local_index(s, lambda snapshot, node: [node, {"k": [node]}])),
             *(cg.datalog(s, rules), cg.standing_query(s, read, {"unused": [1]})),
+            sparql.standing_query(self.zoo, "SELECT * { ?s ?p ?o }", {"unused": 1}),
             cg.datalog(self.old, rules).changes(cg.datalog(s, rules)),
             *(ontology.reasoner(self.zoo), self.shapes, shacl.validator(self.zoo, self.shapes)),
             algorithms.linear_program([1, 2], [([1, 1], ">=", 3)]),
@@ -571,6 +572,8 @@ class Ownership(unittest.TestCase):
             its["version_id"] = getattr(obj, "version_id", None)
             if isinstance(obj, cg.StandingQuery):
                 its["other"] = obj.at(self.later)
+            elif isinstance(obj, sparql.StandingQuery):
+                its["versions"] = [obj.snapshot]
             elif isinstance(obj, cg.Diff):
                 its["other"] = obj.inverse()
             required = [p for p in inspect.signature(value).parameters.values() if p.default is p.empty]
@@ -690,6 +693,7 @@ class Annotations(unittest.TestCase):
         zoo = rdf.parse("", "nt")
         checks: list[tuple[Any, dict[str, Any]]] = [
             (cg.StandingQuery, dict(cg.standing_query(s, "MATCH (n) RETURN n").stats)),
+            (sparql.StandingQuery, dict(sparql.standing_query(zoo, "ASK {}").stats)),
             (ontology.Reasoner, dict(ontology.reasoner(zoo).stats)),
             (shacl.Validator, dict(shacl.validator(zoo, shacl.Shapes("")).stats)),
         ]
@@ -745,6 +749,7 @@ class Interpreter(unittest.TestCase):
                 call()
         for cls, name in (
             (cg.StandingQuery, "chronograph.standing_query"),
+            (sparql.StandingQuery, "chronograph.sparql.standing_query"),
             (ontology.Reasoner, "chronograph.ontology.reasoner"),
             (shacl.Validator, "chronograph.shacl.validator"),
         ):

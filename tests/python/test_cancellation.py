@@ -101,6 +101,7 @@ def long_calls() -> dict[str, Call]:
         "standing query": lambda: cg.standing_query(clique, "MATCH (a)--(b)--(c)--(d)--(e) RETURN count(*)"),
         "statement": lambda: cg.execute(clique.branch(), "MATCH (a), (b), (c), (d) SET a.x = d.x"),
         "SPARQL query": lambda: sparql.query(classes, everything),
+        "standing SPARQL": lambda: sparql.standing_query(classes, everything),
         "SPARQL update": lambda: sparql.update(
             classes.branch(), f"INSERT {{ ?a ?p ?n }} WHERE {{ ?a ?p ?b {{ {everything} }} }}"
         ),

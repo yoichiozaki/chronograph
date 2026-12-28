@@ -17,7 +17,7 @@ from typing import Any
 
 import chronograph as cg
 from chronograph import algorithms as alg
-from chronograph import generators, ontology, rdf
+from chronograph import generators, ontology, rdf, sparql
 from chronograph import typing as names
 
 
@@ -113,6 +113,7 @@ class Types(unittest.TestCase):
             for step in program.explain(relation, fact) or []:
                 self.check(step, names.DatalogStep)
         self.check(cg.standing_query(base, "MATCH (n) RETURN n").stats, names.StandingStats)
+        self.check(sparql.standing_query(rdf.parse("", "nt"), "ASK {}").stats, names.StandingSparqlStats)
         self.check(ontology.reasoner(rdf.parse("", "turtle")).stats, names.DatalogStats)
 
     def test_every_literal_is_accepted_and_no_other_text(self) -> None:

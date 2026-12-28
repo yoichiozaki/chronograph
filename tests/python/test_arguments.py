@@ -339,6 +339,7 @@ class Arguments(unittest.TestCase):
             "LocalIndex": cg.local_index(s, lambda snapshot, node: node),
             "Datalog": cg.datalog(s, "r(X) :- node(X)."),
             "StandingQuery": cg.standing_query(s, "MATCH (n) RETURN n"),
+            "sparql.StandingQuery": sparql.standing_query(zoo, "SELECT * { ?s ?p ?o }"),
             "QueryResult": cg.query(s, "MATCH (n) RETURN n"),
             "PageRankResult": cg.pagerank(s),
             "LabelPropagationResult": cg.label_propagation(s),
@@ -454,13 +455,23 @@ class Arguments(unittest.TestCase):
             formatted = call.module == "rdf" and p.name == "format" and type(source) is not cg.Snapshot
             if p is not replaced and not p.required and not formatted:
                 continue
-            chosen = value if p is replaced else self.argument(p)
+            qualified = f"{call.module}.{ast.unparse(p.annotation)}"
+            if p is replaced:
+                chosen = value
+            elif qualified in self.objects:
+                chosen = self.objects[qualified]
+            else:
+                chosen = self.argument(p)
             source = chosen if p.name == "source" else source
             if p.kind != "keyword" and p.required:
                 positional.append(chosen)
             else:
                 keywords[p.name] = chosen
-        owner = module(call.module) if call.owner is None else self.objects[call.owner]
+        owner = (
+            module(call.module)
+            if call.owner is None
+            else self.objects.get(f"{call.module}.{call.owner}", self.objects[call.owner])
+        )
         function = getattr(owner, call.label.rpartition(".")[2])
         return lambda: function(*positional, **keywords)
 
@@ -1066,7 +1077,11 @@ class Arguments(unittest.TestCase):
         fixed = {(f"rdf.{f}", "prefixes") for f in ("compact", "expand", "serialize")}
         fixed |= {(f"ontology.{f}", "alignment") for f in ("integrate", "repair")}
         fixed |= {("ontology.evaluate", "found"), ("ontology.evaluate", "reference")}
-        fixed |= {("sparql.Triples.serialize", "prefixes"), ("sparql.query", "params")}
+        fixed |= {
+            ("sparql.Triples.serialize", "prefixes"),
+            ("sparql.query", "params"),
+            ("sparql.standing_query", "params"),
+        }
         fixed |= {("algorithms.relabel_nodes", "mapping"), ("algorithms.max_weight_clique", "weights")}
         fixed |= {
             (f"algorithms.{f}", "labels")
@@ -1284,6 +1299,7 @@ class Arguments(unittest.TestCase):
             ("compact", lambda x: [rdf.compact(iri + "x", x) for iri in iris.values()], iris),
             ("serialize", lambda x: rdf.serialize(zoo, prefixes=x), {"a": "http://ex/", "A": "http://ex/A"}),
             ("query", lambda x: list(cast(Any, sparql.query(zoo, "SELECT ?a ?A {}", x))), {"a": 1, "A": 2}),
+            ("standing", lambda x: sparql.standing_query(zoo, "SELECT ?a ?A {}", x).result, {"a": 1, "A": 2}),
             ("add_edge", edited, {"k": 1, "K": {"k": 1, "K": 2}}),
             ("from_edges", lambda x: cg.from_edges([("a", "b", 1, x)]).edges(data=True), {"k": 1, "K": 2}),
             ("within", lambda x: cg.from_edges([("a", "b", 1, {"x": [x]})]).edges(data=True), {"k": 1, "K": 2}),

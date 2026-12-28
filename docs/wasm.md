@@ -243,8 +243,9 @@ digest, as the content is the same.
 | `explain` | `index`, and `relation`, `fact` for a `datalog` index; `triple`, `class` or `inconsistency` for a `reasoner` | the steps of a derivation, or `null` |
 | `datalog` | `snapshot`, `program`, `max_facts`, `max_work` | `{relations: {name: [facts]}}` |
 | `index` with `kind` `"standing_query"` | `snapshot`, `query`, `params` ({}), `policy` ("conservative") ([standing queries](standing-queries.md#rust-and-webassembly)) | index summary with `maintained`, `columns` and `rows` (the row count); `index_at` moves it, `index_read` returns `{columns, rows}` like `query`, with [typed values](#operations) |
-| `standing_changes` | `index`, `other`: two `standing_query` indexes of one query (`IndexMismatchError` otherwise) in one lineage | `{version, added, removed}`: the rows added and removed from `index`'s result to `other`'s |
-| `standing_timeline` | `index` (a `standing_query` index), `snapshots`: handles of versions, each the same as or a descendant of the one before | `[{version, added, removed}, ...]`, one feed per version |
+| `index` with `kind` `"standing_sparql"` | `snapshot`, `query` (a [standing SPARQL](sparql.md#standing-queries) `SELECT` or `ASK`), `params`, `base`, `now`, `seed`, `max_solutions` as for `sparql_query`; `policy` ("conservative") | index summary with `maintained`, `variables` and `rows` (the row count); `index_at` moves it, `index_read` returns the same SPARQL results JSON as `sparql_query` |
+| `standing_changes` | `index`, `other`: two `standing_query` or two `standing_sparql` indexes of one query with the same options (`IndexMismatchError` otherwise) in one lineage | `{version, added, removed}`: multiset difference of the result pages; SPARQL rows are arrays of RDF node IDs in `variables` order (`null` for unbound, one empty row for `ASK` true) |
+| `standing_timeline` | `index` (either kind of standing query), `snapshots`: handles of versions, each the same as or a descendant of the one before | `[{version, added, removed}, ...]`, one feed per version |
 | `shacl_validate` | `data` (a snapshot) and `graph`, or `reasoner` (an index); `shapes` or `shapes_data`, `shapes_format`, `shapes_base`, `shapes_graph` | `{conforms, results}` ([SHACL](shacl.md#webassembly)) |
 | `shacl_changes` | `index`, `other`: two `shacl` indexes with the same shapes and data graph, or entailments of the same profile (`IndexMismatchError` otherwise), in one lineage | `{version, added, removed}`: the results that only `other` has and those that only `index` has |
 | `shacl_report` | `index` (a `shacl` index) | snapshot of the validation report graph |
@@ -334,7 +335,7 @@ integral float values (at any depth) are `$float` tags, which the wrapper return
 objects (usable in arithmetic through `valueOf()`) and sends back as floats, so the float `1.0`
 never becomes the integer `1`. The same form keeps the types of conflict details (`base`, `ours`,
 `theirs`), of [Datalog](datalog.md#webassembly) facts and bindings (`datalog_changes` included), which
-can be sent back to `index_read` and `explain`, and of the rows of [standing queries](standing-queries.md)
+can be sent back to `index_read` and `explain`, and of the rows of [standing Cypher queries](standing-queries.md)
 (`index_read`, `standing_changes`, `standing_timeline`), where a change from `1` to `1.0` removes one
 row and adds another. The attributes of `content` and the rows of `query` and `execute` have it when
 the request says `"typed": true`: use it when you send attributes back, for example with

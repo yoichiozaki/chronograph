@@ -196,7 +196,7 @@ impl Source {
     }
 
     /// The live nodes in node ID order.
-    fn sorted_nodes(&self) -> Vec<Handle> {
+    pub(super) fn sorted_nodes(&self) -> Vec<Handle> {
         let mut hs: Vec<Handle> = Vec::with_capacity(self.state.node_count());
         self.state.nodes.for_each(|h, _| hs.push(h as Handle));
         match self.state.ranks(&self.lineage.symbols, true) {
@@ -210,11 +210,11 @@ impl Source {
 /// The attributes of an edge as the triples of a reifier.
 pub(crate) struct Annotation {
     /// The node ID of the reifier, or why there is none: the attributes are no annotation.
-    label: Result<Arc<str>>,
+    pub(super) label: Result<Arc<str>>,
     graph: Option<Arc<str>>,
     /// The predicates and the node IDs of the objects of the reifier's triples, `rdf:reifies` first.
     /// Without a reifier they tell which patterns read the attributes, and an object can be missing.
-    quads: Vec<(Arc<str>, Option<Arc<str>>)>,
+    pub(super) quads: Vec<(Arc<str>, Option<Arc<str>>)>,
 }
 
 /// The annotation triples of a snapshot (edge attributes unfolded into blank reifiers, as
@@ -242,7 +242,7 @@ pub(crate) struct Index {
     /// The keys of each named graph (`None`: the default graph), sorted.
     keys_by_graph: HashMap<Option<Arc<str>>, Vec<Arc<str>>>,
     /// Node IDs of the named graphs, sorted.
-    pub(crate) graphs: Vec<Arc<str>>,
+    pub(crate) graphs: Arc<[Arc<str>]>,
     /// Labels of blank nodes that need not be nodes: inside triple terms, names of graphs, and
     /// the reifiers of the annotations.
     hidden: HashSet<Arc<str>>,
@@ -343,7 +343,7 @@ impl Index {
             by_key: by_key.into_iter().map(|(k, v)| (k, v.into())).collect(),
             keys,
             keys_by_graph,
-            graphs,
+            graphs: graphs.into(),
             hidden,
             annotations,
             no_subjects,
@@ -399,7 +399,7 @@ impl Index {
 }
 
 /// Calls `f` with the node ID of every blank node in `t`.
-fn each_blank(t: &Term, f: &mut dyn FnMut(&str)) {
+pub(super) fn each_blank(t: &Term, f: &mut dyn FnMut(&str)) {
     match t {
         Term::BlankNode(_) => f(&t.to_node_id()),
         Term::Triple(t) => {
@@ -449,7 +449,7 @@ fn build_annotations(
 }
 
 /// What the attributes of the edge from `s` to `o` with this key are as an annotation.
-fn annotation(
+pub(super) fn annotation(
     src: &Source,
     s: &str,
     o: &str,
@@ -529,7 +529,7 @@ impl GraphSel {
     }
 
     /// Whether these graphs have the triples of the edges with this graph in their key.
-    fn admits(&self, graph: Option<&str>) -> bool {
+    pub(super) fn admits(&self, graph: Option<&str>) -> bool {
         match self {
             GraphSel::Default => graph.is_none(),
             GraphSel::Named(g) => graph == Some(g),
@@ -605,6 +605,7 @@ struct Merge {
 /// The terms and data of one evaluation.
 pub(crate) struct Store {
     pub(crate) src: Source,
+    pub(super) standing: Option<Box<super::standing::Access>>,
     snapshot: Option<Snapshot>,
     local: OnceLock<Arc<Index>>,
     extra: Vec<Arc<str>>,
@@ -652,6 +653,7 @@ impl Store {
     fn new(src: Source, snapshot: Option<Snapshot>) -> Store {
         Store {
             src,
+            standing: None,
             snapshot,
             local: OnceLock::new(),
             extra: Vec::new(),
@@ -792,7 +794,7 @@ impl Store {
         let Some(id) = triple_id(parts.map(|t| self.id(t))) else {
             return Ok(None);
         };
-        if !object {
+        if !object || self.standing.is_some() {
             return Ok(Some(self.intern_id(&id)));
         }
         if let Some(h) = self.src.find(&id) {
@@ -860,12 +862,22 @@ impl Store {
 
     /// The named graphs of the store, sorted by node ID.
     pub(crate) fn named_graphs(&self) -> Vec<Arc<str>> {
-        self.index().graphs.clone()
+        self.graph_names().to_vec()
+    }
+
+    pub(super) fn graph_names(&self) -> Arc<[Arc<str>]> {
+        match &self.standing {
+            Some(access) => access.graphs(),
+            None => self.index().graphs.clone(),
+        }
     }
 
     /// The number of distinct neighbors of `t`, outgoing or incoming (0 for a term that is not
     /// a node): how many edges a triple pattern with `t` at that end reads.
     pub(crate) fn degree(&self, t: Tid, outgoing: bool) -> u64 {
+        if let Some(access) = &self.standing {
+            access.degree(self.id_arc(t), outgoing);
+        }
         let source = self.merge.as_ref().and_then(|m| m.sources.get(&t));
         match source.map_or(t, |&(_, t)| t).handle() {
             Some(h) if outgoing => self.src.state.out(h).len() as u64,
@@ -878,6 +890,9 @@ impl Store {
     /// have some of them twice, and annotations are counted for all graphs). It comes from the
     /// index, whether that existed before or not.
     pub(crate) fn predicate_count(&self, p: Tid, sel: &GraphSel) -> u64 {
+        if let Some(access) = &self.standing {
+            return access.count(self.id_arc(p), sel);
+        }
         let index = self.index();
         let pred = self.id(p);
         let count = |key: &Arc<str>| index.by_key.get(key).map_or(0, |pairs| pairs.len());
@@ -894,14 +909,20 @@ impl Store {
     /// edges, then annotation triples. In a merge of several graphs (`GraphSel::Union`) a triple
     /// is given once.
     pub(crate) fn scan(&self, pattern: [Option<Tid>; 3], sel: &GraphSel) -> Scan {
-        let part = match (sel, &self.merge) {
-            (GraphSel::Union(graphs), Some(_)) => Part::Merge(Box::new(Merged {
-                graphs: graphs.clone(),
-                graph: 0,
-                scan: None,
-                seen: HashSet::new(),
-            })),
-            _ => Part::Start,
+        let part = if let Some(access) = &self.standing {
+            Part::Standing(Box::new(
+                access.scan(pattern.map(|t| t.map(|t| self.id_arc(t))), sel),
+            ))
+        } else {
+            match (sel, &self.merge) {
+                (GraphSel::Union(graphs), Some(_)) => Part::Merge(Box::new(Merged {
+                    graphs: graphs.clone(),
+                    graph: 0,
+                    scan: None,
+                    seen: HashSet::new(),
+                })),
+                _ => Part::Start,
+            }
         };
         Scan {
             pattern,
@@ -914,6 +935,10 @@ impl Store {
     /// Makes `graphs` the graphs that `GraphSel::Union` merges, in a dataset with the named
     /// graphs `named`.
     pub(crate) fn merge(&mut self, graphs: &Graphs, named: &BTreeSet<Arc<str>>) {
+        if self.standing.is_some() {
+            // A merge that has to relabel blank nodes uses the ordinary evaluator.
+            return;
+        }
         let index = self.index();
         let names = named.iter().map(|g| &**g);
         let dataset: HashSet<&str> = graphs.iter().flatten().chain(names).collect();
@@ -1240,6 +1265,7 @@ enum Part {
     Annotations(Arc<Index>, Candidates),
     /// With the other triples of a merge.
     Merge(Box<Merged>),
+    Standing(Box<super::standing::Scan>),
     End,
 }
 
@@ -1357,6 +1383,7 @@ impl Scan {
                     found
                 }
                 Part::Merge(merged) => return merged.next(store, self.pattern),
+                Part::Standing(scan) => return scan.next(store),
                 Part::Start => {
                     self.part = store.edges(self.pattern, sel);
                     None

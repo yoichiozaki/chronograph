@@ -135,7 +135,7 @@ class Documentation(unittest.TestCase):
         import inspect
 
         import chronograph as cg
-        from chronograph import ontology, rdf, shacl
+        from chronograph import ontology, rdf, shacl, sparql
 
         def root(directed: bool) -> cg.Snapshot:
             return cg.from_edges([("a", "b", 1), ("b", "c", 2)], directed=directed)
@@ -154,12 +154,13 @@ class Documentation(unittest.TestCase):
             "dominators": (arcs, lambda s: cg.dominators(s, "a")),
             "datalog": (arcs, lambda s: cg.datalog(s, "next(X, Y) :- edge(X, Y, _).")),
             "standing_query": (arcs, lambda s: cg.standing_query(s, "MATCH (a)-->(b) RETURN a, b")),
+            "sparql.standing_query": (triples, lambda s: sparql.standing_query(s, "SELECT * { ?s ?p ?o }")),
             "ontology.reasoner": (triples, ontology.reasoner),
             "shacl.validator": (triples, lambda s: shacl.validator(s, shacl.Shapes(shapes))),
             "pagerank_index": (arcs, cg.pagerank_index),
             "local_index": (arcs, lambda s: cg.local_index(s, lambda version, node: len(version.neighbors(node)))),
         }
-        public = [getattr(module, name) for module in (cg, ontology, shacl) for name in module.__all__]
+        public = [getattr(module, name) for module in (cg, ontology, shacl, sparql) for name in module.__all__]
         classes = {member for member in public if inspect.isclass(member) and hasattr(member, "at")}
         everywhere: set[str] = set()
         onward: set[str] = set()

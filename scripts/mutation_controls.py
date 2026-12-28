@@ -7,7 +7,7 @@ Each mutation re-introduces one realistic defect and must be caught by one speci
 ``crates/chronograph-core/tests/remote.rs``, the new histories in
 ``crates/chronograph-core/tests/without_history.rs``, Datalog's values in
 ``crates/chronograph-core/tests/datalog.rs``, SPARQL in
-``crates/chronograph-core/tests/sparql.rs``, the core crate's unit tests (storage,
+``crates/chronograph-core/tests/{sparql,standing_sparql}.rs``, the core crate's unit tests (storage,
 arithmetic, RDF, SPARQL, ontologies), or the WebAssembly crate's unit tests). The
 original checkout is never modified. The script also runs the quick property campaign against
 one mutant to show that the campaign detects it and writes a minimized failure report.
@@ -164,6 +164,7 @@ SPARQL_CHANGE = "crates/chronograph-core/src/sparql/change.rs"
 SPARQL_PLACES = "crates/chronograph-core/src/sparql/places.rs"
 SHACL_DATA = "crates/chronograph-core/src/shacl/data.rs"
 SPARQL_PREBOUND = "crates/chronograph-core/src/sparql/prebound.rs"
+LIVE_SPARQL = "crates/chronograph-core/src/sparql/standing"
 REGEX_VM = "crates/chronograph-core/src/regex/vm.rs"
 REGEX_PARSE = "crates/chronograph-core/src/regex/parse.rs"
 ONTOLOGY_RULES = "crates/chronograph-core/src/ontology/rules.rs"
@@ -1914,8 +1915,8 @@ MUTATIONS = [
     Mutation(
         "a SPARQL pattern finds a triple term inside another one only if a triple has it as its object",
         SPARQL_STORE,
-        "        if !object {",
-        "        if false && !object {",
+        "        if !object || self.standing.is_some() {",
+        "        if false && !object || self.standing.is_some() {",
         "patterns_match_triple_terms_like_a_search_through_all_triples",
         target="sparql",
     ),
@@ -1926,6 +1927,110 @@ MUTATIONS = [
         "            match Some(term) {",
         "from_equals_the_merge_written_out",
         target="sparql",
+    ),
+    Mutation(
+        "only the first triple of a standing SPARQL pattern sees a change",
+        f"{LIVE_SPARQL}/flow/pattern.rs",
+        "for (k, _) in l.probes.with(&hit.pattern) {",
+        "for (k, _) in l.probes.with(&hit.pattern).filter(|_| i == 0) {",
+        "a_batch_can_change_both_sides_of_a_join",
+        target="standing_sparql",
+    ),
+    Mutation(
+        "a standing SPARQL OPTIONAL counts pairs its filter rejects",
+        f"{LIVE_SPARQL}/flow/join.rs",
+        "if let Some(expr) = condition {",
+        "if let Some(expr) = condition.filter(|_| false) {",
+        "standing_sparql_optional_tracks_passing_matches_only",
+        target="standing_sparql",
+    ),
+    Mutation(
+        "a standing SPARQL MINUS removes solutions sharing no bound variable",
+        f"{LIVE_SPARQL}/flow/join.rs",
+        "if !minus || shared {",
+        "if !minus || shared || true {",
+        "standing_sparql_minus_needs_a_shared_binding",
+        target="standing_sparql",
+    ),
+    Mutation(
+        "a standing SPARQL EXISTS forgets its reads after evaluation",
+        f"{LIVE_SPARQL}/flow.rs",
+        "l.watches.remember(k, self.ev.store, self.w)?;",
+        "let _ = access(self.ev.store).take();",
+        "standing_sparql_exists_remembers_an_unsuccessful_scan",
+        target="standing_sparql",
+    ),
+    Mutation(
+        "a standing SPARQL page follows its end but not its beginning",
+        f"{LIVE_SPARQL}/flow/group.rs",
+        "for cut in [begin, end] {",
+        "for cut in [end] {",
+        "standing_sparql_pages_move_even_when_the_added_row_is_not_on_the_page",
+        target="standing_sparql",
+    ),
+    Mutation(
+        "a standing SPARQL query keeps the order of a superseded plan",
+        f"{LIVE_SPARQL}/flow/pattern.rs",
+        "if Some(&r) != l.plans.get(&key) {",
+        "if false && Some(&r) != l.plans.get(&key) {",
+        "standing_sparql_replans_ties_and_order_sensitive_aggregates",
+        target="standing_sparql",
+    ),
+    Mutation(
+        "a standing SPARQL merge loses a triple when one graph loses it",
+        f"{LIVE_SPARQL}/data.rs",
+        "} else if n == 1 {",
+        "} else if n >= 1 {",
+        "standing_sparql_union_of_from_graphs_counts_a_triple_once",
+        target="standing_sparql",
+    ),
+    Mutation(
+        "a standing SPARQL feed removes a duplicate only once",
+        f"{LIVE_SPARQL}/mod.rs",
+        "*counts.entry(row).or_default() -= 1;",
+        "counts.insert(row, -1);",
+        "standing_sparql_optional_tracks_passing_matches_only",
+        target="standing_sparql",
+    ),
+    Mutation(
+        "standing SPARQL ignores changes of annotations on existing edges",
+        f"{LIVE_SPARQL}/data.rs",
+        "let presence = before.is_some() != after.is_some();",
+        "let presence = before.is_some() != after.is_some(); if !presence { continue; }",
+        "standing_sparql_annotation_changes_do_not_lose_the_assertion",
+        target="standing_sparql",
+    ),
+    Mutation(
+        "a standing SPARQL update does not stop at its work budget",
+        f"{LIVE_SPARQL}/mod.rs",
+        "if self.stats.work > self.limit {",
+        "if false && self.stats.work > self.limit {",
+        "standing_sparql_large_changes_record_an_abandoned_update",
+        target="standing_sparql",
+    ),
+    Mutation(
+        "a standing SPARQL update checks the budget only after a whole EXISTS",
+        f"{LIVE_SPARQL}/data.rs",
+        "if store.matched.saturating_add(store.compared) > self.limit {",
+        "if false && store.matched.saturating_add(store.compared) > self.limit {",
+        "the_budget_stops_a_single_large_exists_before_it_finishes",
+        target="standing_sparql",
+    ),
+    Mutation(
+        "a standing SPARQL query skips a named graph before evaluating its initial VALUES",
+        f"{LIVE_SPARQL}/reads.rs",
+        "Op::Steps(first, _) => requires_triple(first),",
+        "Op::Steps(_, _) => true,",
+        "an_intermediate_limit_precedes_a_miss_in_a_named_graph",
+        target="standing_sparql",
+    ),
+    Mutation(
+        "a standing SPARQL COUNT of a variable includes unbound occurrences",
+        f"{LIVE_SPARQL}/flow/group.rs",
+        "if v[s].is_some() {",
+        "if true || v[s].is_some() {",
+        "a_variable_count_skips_unbound_members_without_reading_the_group",
+        target="standing_sparql",
     ),
     Mutation(
         "a SPARQL update renames blank nodes with attributes (the attributes are lost)",

@@ -629,6 +629,29 @@ check("RDF documents are appended with blank nodes of their own", () => {
   cg.release([ann.snapshot, both.snapshot, only.snapshot]);
 });
 
+check("standing SPARQL moves with index_at, including ASK, row feeds and timelines", () => {
+  const { snapshot } = cg.call("rdf_parse", { format: "nt", data: "<urn:a> <urn:p> <urn:b> ." });
+  const next = cg.call("sparql_update", { parent: snapshot, update: "INSERT DATA { <urn:a> <urn:q> <urn:c> }" });
+  const indexes = [];
+  for (const query of ["SELECT ?o ?x { ?s <urn:p> ?o OPTIONAL { ?s <urn:q> ?x } }", "ASK { ?s <urn:q> ?x }"]) {
+    const params = { s: "urn:a" };
+    const before = cg.call("index", { kind: "standing_sparql", snapshot, query, params, policy: "dynamic" });
+    const after = cg.call("index_at", { index: before.index, snapshot: next.snapshot });
+    assert.deepEqual([before.maintained, after.mode, after.stats.changed_triples], [true, "incremental", 1]);
+    for (const [index, v] of [[before.index, snapshot], [after.index, next.snapshot]]) {
+      assert.deepEqual(cg.call("index_read", { index }), cg.call("sparql_query", { snapshot: v, query, params }));
+    }
+    const feed = cg.call("standing_changes", { index: before.index, other: after.index });
+    assert.deepEqual(feed.added, query.startsWith("ASK") ? [[]] : [["urn:b", "urn:c"]]);
+    assert.deepEqual(feed.removed, query.startsWith("ASK") ? [] : [["urn:b", null]]);
+    assert.deepEqual(cg.call("standing_timeline", { index: before.index, snapshots: [next.snapshot] }), [feed]);
+    indexes.push(before.index, after.index);
+  }
+  assert.throws(() => cg.call("standing_changes", { index: indexes[0], other: indexes[2] }),
+    (e) => e.name === "IndexMismatchError");
+  cg.release([snapshot, next.snapshot], indexes);
+});
+
 check("SPARQL nests 128 levels on the module's stack and no deeper; length costs none", () => {
   const { snapshot } = cg.call("rdf_parse", { format: "nt", data: "<http://ex/a> <http://ex/p> <http://ex/b> ." });
   const run = (query) => cg.call("sparql_query", { snapshot, query });

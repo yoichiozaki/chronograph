@@ -443,6 +443,36 @@ fn moves_on<I, R: PartialEq + Debug>(
 }
 
 #[test]
+fn a_standing_sparql_query_moves_on_after_a_cancelled_step() {
+    let doc = "<urn:a> <urn:p> <urn:b> . <urn:c> <urn:p> <urn:d> .";
+    let v = rdf::parse(doc, Format::Turtle, &ParseOptions::default(), "").unwrap();
+    let text = "SELECT ?s { ?s <urn:p> ?o FILTER NOT EXISTS { ?o <urn:q> ?s } } ORDER BY ?s";
+    let q = sparql::standing_query(&v, text, &Default::default()).unwrap();
+    let mut g = v.branch();
+    sparql::update(
+        &mut g,
+        "INSERT DATA { <urn:b> <urn:q> <urn:a> }",
+        &Default::default(),
+    )
+    .unwrap();
+    let next = g.commit("block a");
+    read_again(
+        "standing SPARQL",
+        || q.clone(),
+        |q| {
+            let later = q.at(&next).unwrap();
+            (later.result(), q.changes(&later).unwrap())
+        },
+    );
+    for s in [&v, &next] {
+        assert_eq!(
+            q.at(s).unwrap().result(),
+            sparql::query(s, text, &Default::default()).unwrap()
+        );
+    }
+}
+
+#[test]
 fn an_index_moves_on_after_its_step_was_stopped() {
     let sssp = |s: &Snapshot, policy| {
         ShortestPaths::build_with(s, "n00", SsspOptions::new().with_policy(policy))

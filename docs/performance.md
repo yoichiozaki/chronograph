@@ -2599,6 +2599,90 @@ two nodes with 2,000 parallel edges, the best of 72 runs before and after that c
 Complete answers did not change by more than the runs of one program differ, except for closures, which got
 faster: `e:0 (ex:linksTo|ex:related)* ?x` of the first table takes 0.86 times as long.
 
+## Standing SPARQL (0.5)
+
+[Standing SPARQL queries](sparql.md#standing-queries), measured in
+[lab run 52389265354](https://github.com/yoichiozaki/chronograph/actions/runs/52389265354)
+(`47867943`, `measure.sh`, before the additional budget check within an `EXISTS` scan).
+Linux x86-64 runner, AMD EPYC 7763, four logical CPUs available, Rust 1.100.1, release build.
+The raw files are `lab/100000.json`, `lab/1000000.json` and `lab/runner.txt` in the
+`lab-measure.sh` artifact. To repeat on a machine with room for the graph and the indexes:
+
+```bash
+cargo build --locked --release --manifest-path crates/chronograph-bench/Cargo.toml --target-dir target
+target/release/chronograph-bench standing-sparql --triples 100000 --rep 5 --out small.json
+target/release/chronograph-bench standing-sparql --triples 1000000 --rep 5 --out large.json
+```
+
+The generator in `crates/chronograph-bench/src/standing_sparql.rs` makes a ring of `n` entities,
+five triples each. Entity `i` has `p` to `i + 1`, `q` to `i + 2` (modulo `n`), group `i mod 1000`,
+value `i mod 100` and a label. A branch changes the `p` of entity `(7919 j) mod n` on step `j`
+from zero: remove the link on even steps, add one to `i + 3` on odd ones. Thus one edit is
+a deletion, ten and a thousand are half deletions. All versions start at the same base.
+
+- **Chain:** two `p` steps from members of group zero. **Triangle:** count two `p` steps with
+  a `q` between their ends. **Group:** count `p` by the subject's group. **Optional:** every
+  `p` with the value of its object if above 40. **Not exists:** subjects with a value but no `p`.
+- **Gate** is adverse by construction: every `q` is a solution as long as entity zero has a
+  `p`. The first edit closes the gate. The fresh query has nothing to do; the feed has to
+  report every row lost.
+- The numbers are medians of five repetitions in one process after one warm-up, alternating
+  which method goes first. `at` moves a dynamic index and keeps its feed, **not** the cost of
+  reading all rows (`read`, measured separately). `query` parses the text and returns its
+  materialized result on the same target, whose edge-key index is warm. Every answer was checked
+  row for row in order outside the timers. All 36 updates stayed incremental.
+- `Work` counts [maintenance units](sparql.md#what-an-update-does); `scans` is the comparable
+  number of candidate triples, `at` / `query` (`Query::run_with_stats`). `KiB` is the increase in
+  live requested heap bytes divided by 1,024 when retaining the first child index with its feed,
+  with the base index and both snapshots already live. It is not RSS and excludes allocator overhead.
+
+| Triples | Query | Edits | `at` ms | `query` ms | `read` ms | Work | Scans | KiB |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| 100k | Chain | 1 | 0.022 | 0.028 | 0.006 | 9 | 1 / 58 | 27.3 |
+| 100k | Chain | 10 | 0.133 | 0.030 | 0.006 | 45 | 1 / 58 | 162.3 |
+| 100k | Chain | 1,000 | 14.064 | 0.087 | 0.025 | 4,009 | 2 / 59 | 7,657.1 |
+| 100k | Triangle | 1 | 0.061 | 6.740 | 0.002 | 26 | 2 / 59,995 | 46.5 |
+| 100k | Triangle | 10 | 0.367 | 7.030 | 0.002 | 155 | 25 / 59,990 | 289.8 |
+| 100k | Triangle | 1,000 | 40.000 | 8.000 | 0.008 | 14,510 | 2,500 / 59,000 | 13,379.8 |
+| 100k | Group | 1 | 0.049 | 7.399 | 0.795 | 17 | 1 / 39,998 | 28.7 |
+| 100k | Group | 10 | 0.348 | 7.554 | 0.811 | 166 | 15 / 40,000 | 202.9 |
+| 100k | Group | 1,000 | 24.608 | 8.121 | 0.815 | 16,501 | 1,500 / 40,000 | 9,468.1 |
+| 100k | Optional | 1 | 0.082 | 24.450 | 11.068 | 8 | 1 / 39,998 | 18.7 |
+| 100k | Optional | 10 | 0.372 | 24.476 | 10.944 | 105 | 15 / 40,000 | 160.6 |
+| 100k | Optional | 1,000 | 25.684 | 25.168 | 11.025 | 10,680 | 1,500 / 40,000 | 7,843.6 |
+| 100k | Not exists | 1 | 0.031 | 8.224 | 0.001 | 9 | 0 / 39,999 | 27.8 |
+| 100k | Not exists | 10 | 0.212 | 8.279 | 0.002 | 80 | 5 / 39,995 | 202.4 |
+| 100k | Not exists | 1,000 | 24.697 | 8.520 | 0.110 | 8,000 | 500 / 39,500 | 9,612.9 |
+| 100k | Gate | 1 | 6.948 | 0.023 | 0.002 | 40,005 | 1 / 0 | 1,145.5 |
+| 100k | Gate | 10 | 7.258 | 0.025 | 0.003 | 40,005 | 1 / 0 | 1,145.5 |
+| 100k | Gate | 1,000 | 8.103 | 0.019 | 0.001 | 40,005 | 1 / 0 | 1,145.5 |
+| 1M | Chain | 1 | 0.031 | 0.224 | 0.061 | 9 | 1 / 598 | 35.3 |
+| 1M | Chain | 10 | 0.177 | 0.248 | 0.062 | 45 | 1 / 598 | 207.8 |
+| 1M | Chain | 1,000 | 24.751 | 0.486 | 0.135 | 4,009 | 2 / 599 | 11,915.8 |
+| 1M | Triangle | 1 | 0.101 | 74.483 | 0.003 | 26 | 2 / 599,995 | 61.1 |
+| 1M | Triangle | 10 | 0.695 | 75.323 | 0.004 | 155 | 25 / 599,990 | 359.4 |
+| 1M | Triangle | 1,000 | 71.579 | 76.653 | 0.009 | 14,510 | 2,500 / 599,000 | 20,709.3 |
+| 1M | Group | 1 | 0.078 | 62.953 | 0.970 | 17 | 1 / 399,998 | 35.9 |
+| 1M | Group | 10 | 0.679 | 62.978 | 0.992 | 166 | 15 / 400,000 | 250.7 |
+| 1M | Group | 1,000 | 46.323 | 63.993 | 0.966 | 16,501 | 1,500 / 400,000 | 14,127.3 |
+| 1M | Optional | 1 | 0.179 | 254.423 | 114.264 | 8 | 1 / 399,998 | 22.4 |
+| 1M | Optional | 10 | 0.796 | 253.835 | 114.275 | 105 | 15 / 400,000 | 198.0 |
+| 1M | Optional | 1,000 | 55.246 | 253.469 | 114.252 | 10,680 | 1,500 / 400,000 | 12,140.3 |
+| 1M | Not exists | 1 | 0.036 | 87.436 | 0.001 | 9 | 0 / 399,999 | 34.2 |
+| 1M | Not exists | 10 | 0.307 | 87.290 | 0.004 | 80 | 5 / 399,995 | 256.8 |
+| 1M | Not exists | 1,000 | 46.549 | 90.383 | 0.216 | 8,000 | 500 / 399,500 | 15,307.0 |
+| 1M | Gate | 1 | 90.153 | 0.104 | 0.033 | 400,005 | 1 / 0 | 10,357.7 |
+| 1M | Gate | 10 | 90.845 | 0.102 | 0.034 | 400,005 | 1 / 0 | 10,357.7 |
+| 1M | Gate | 1,000 | 93.050 | 0.112 | 0.035 | 400,005 | 1 / 0 | 10,357.7 |
+
+For the five regular queries, scaling the data by ten did not increase the counted work at
+any of the three edit sizes. The trees grew and updates still took longer. The first index
+was expensive: 0.085–0.280 s and 21.7–62.7 MiB at 100k; 1.003–3.787 s and 219.9–632.7 MiB at
+1M. The selective chain illustrates when **not** to build one: a warm fresh query finds very
+few rows, while the index must keep the links it may need later. With 1,000 edits at 100k,
+none of the five indexes beat a warm `query`. At 1M four did, but reading all 200,000 rows
+of the optional join took another 114 ms. Reading just the change feed is a different workload.
+
 ## Incremental Datalog (0.5)
 
 [Datalog](datalog.md) indexes on two classic recursive programs, transitive closure

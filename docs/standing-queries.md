@@ -1,5 +1,8 @@
 # Standing queries
 
+This page covers Cypher. For RDF snapshots, [standing SPARQL queries](sparql.md#standing-queries)
+offer the same operations for `SELECT` and `ASK`.
+
 `cg.standing_query(snapshot, text, params=None, *, policy="conservative")` (Rust
 `chronograph_core::StandingQuery`) evaluates a [query](query.md) once and returns a
 `StandingQuery` that follows versions like an index: `at(target)` moves it to a descendant

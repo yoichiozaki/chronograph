@@ -31,24 +31,28 @@ fn owned(s: Option<&str>) -> Option<String> {
     s.map(str::to_owned)
 }
 
-/// Runs `sparql_query`: the SPARQL 1.1 Query Results JSON Format for `SELECT` and `ASK`, or with
-/// `"format"` the text of another results format; the triples (node IDs) of `CONSTRUCT` and
-/// `DESCRIBE`, or with `"graph": "snapshot"` those triples as the root snapshot of a new lineage.
-pub(crate) fn query(s: &Snapshot, a: &Args, error: ErrorOf<'_>) -> Result<Output, ApiError> {
-    let text = a.str("query")?;
+pub(crate) fn query_options(a: &Args) -> Result<QueryOptions, ApiError> {
     let mut bindings = Vec::new();
     for (name, id) in a.opt_labels("params")?.unwrap_or_default() {
         let term = Term::from_node_id(id)
             .map_err(|e| ApiError::request(format!("{}.{name}: {e}", a.field("params"))))?;
         bindings.push((name.to_owned(), term));
     }
-    let options = QueryOptions {
+    Ok(QueryOptions {
         base: owned(a.opt_str("base")?),
         bindings,
         now: owned(a.opt_str("now")?),
         seed: seed(a)?,
         max_solutions: max_solutions(a)?,
-    };
+    })
+}
+
+/// Runs `sparql_query`: the SPARQL 1.1 Query Results JSON Format for `SELECT` and `ASK`, or with
+/// `"format"` the text of another results format; the triples (node IDs) of `CONSTRUCT` and
+/// `DESCRIBE`, or with `"graph": "snapshot"` those triples as the root snapshot of a new lineage.
+pub(crate) fn query(s: &Snapshot, a: &Args, error: ErrorOf<'_>) -> Result<Output, ApiError> {
+    let text = a.str("query")?;
+    let options = query_options(a)?;
     let as_snapshot = match a.str_or("graph", "triples")? {
         "triples" => false,
         "snapshot" => true,

@@ -182,6 +182,7 @@ class Pickling(unittest.TestCase):
             *(cg.connectivity(u), cg.triangles(u), cg.core_numbers(u), cg.spanning_forest(u)),
             *(cg.pagerank_index(s), cg.local_index(s, lambda snapshot, node: len(node))),
             *(cg.datalog(s, "r(X) :- node(X)."), cg.standing_query(s, "MATCH (n) RETURN n")),
+            sparql.standing_query(zoo, "SELECT * { ?s ?p ?o }"),
             *(ontology.reasoner(zoo), shacl.validator(zoo, shapes)),
         ]
 
@@ -198,6 +199,7 @@ class Pickling(unittest.TestCase):
             cg.standing_query(empty, "MATCH (n) RETURN n"),
             ontology.reasoner(empty),
             shacl.validator(empty, shacl.Shapes(f"{kind}\n{target}", "nt")),
+            sparql.standing_query(empty, "SELECT * { ?s ?p ?o }"),
         ]
         return [(index.changes(index), index.changes(index.at(later))) for index in indexes]
 
@@ -221,7 +223,7 @@ class Pickling(unittest.TestCase):
         x, y = (ontology.Correspondence(f"http://ex/{name}", "http://ex/Z", "=", 0.5) for name in "XY")
         repair = ontology.repair(a, b, [x, y])
         [removal] = repair.removed
-        natives = [obj._native for obj in (*indexes[-3:], validator.shapes)]
+        natives = [obj._native for obj in (*indexes[-4:], validator.shapes)]
         native_module: Any = importlib.import_module("chronograph._native")
         history = cg.query_history(s, "RETURN $x AS x", {"x": NAN})
         return [
@@ -365,16 +367,16 @@ class Pickling(unittest.TestCase):
                             self.assertNotEqual(content(copied), content(obj))
 
     def test_a_history_of_changes_can_be_copied(self) -> None:
-        """The four kinds of records of what changed between two versions are interchangeable."""
-        history = {type(new).__name__: [empty, new] for empty, new in self.feeds()}
-        self.assertEqual(len(history), 4)
+        """The five kinds of records of what changed between two versions are interchangeable."""
+        history = {type(new): [empty, new] for empty, new in self.feeds()}
+        self.assertEqual(len(history), 5)
         for name, (empty, new) in history.items():
             with self.subTest(name):
                 self.assertNotEqual(empty, new)
         for copied in (copy.copy(history), copy.deepcopy(history)):
             self.assertEqual(copied, history)
         facts = {"r": [("http://ex/a",), ("http://ex/b",)]}
-        change, twin = history["DatalogChanges"][1], copy.deepcopy(history)["DatalogChanges"][1]
+        change, twin = history[cg.DatalogChanges][1], copy.deepcopy(history)[cg.DatalogChanges][1]
         twin.added["r"].append(("http://ex/c",))
         twin.removed.clear()
         for record in (change, twin):
@@ -383,7 +385,7 @@ class Pickling(unittest.TestCase):
     def test_an_index_of_any_mode_and_policy_is_its_own_copy(self) -> None:
         built = self.indexes()
         # Every exported class that follows versions is an index.
-        exported = {getattr(m, name) for m in (cg, ontology, shacl) for name in m.__all__}
+        exported = {getattr(m, name) for m in (cg, ontology, shacl, sparql) for name in m.__all__}
         self.assertEqual({type(i) for i in built}, {c for c in exported if inspect.isclass(c) and hasattr(c, "at")})
         moved = [i.at(i.snapshot.branch().commit("next")) for i in built]
         dynamic = [i.with_policy("dynamic") for i in moved if hasattr(i, "with_policy")]

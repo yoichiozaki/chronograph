@@ -766,6 +766,8 @@ def fingerprint_inputs(root: Path = ROOT) -> list[str]:
     project = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8")).get("project", {})
     readme = project.get("readme")
     extra = [readme["file"] if isinstance(readme, dict) else readme] if readme else []
+    if (root / ".github" / "lab").is_dir():
+        extra.append(".github/lab")  # scripts and integration inputs of the lab workflow
     for pattern in project.get("license-files", []):
         extra += [p.relative_to(root).as_posix() for p in sorted(root.glob(pattern))]
     return sorted({*FINGERPRINT_INPUTS, *MARKDOWN_PAGES, *extra} - {LEDGER})

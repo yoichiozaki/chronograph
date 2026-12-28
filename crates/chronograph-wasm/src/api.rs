@@ -30,6 +30,7 @@ pub(crate) enum Index {
     PageRank(PageRankIndex),
     Datalog(chronograph_core::Datalog),
     Standing(chronograph_core::StandingQuery),
+    StandingSparql(chronograph_core::sparql::StandingQuery),
     Shacl(chronograph_core::shacl::Validator),
     Reasoner(Reasoner),
 }
@@ -43,6 +44,9 @@ impl Index {
             Index::PageRank(p) => Index::PageRank(p.at(target)?),
             Index::Datalog(d) => Index::Datalog(d.at(target)?),
             Index::Standing(q) => Index::Standing(crate::standing::at(q, target)?),
+            Index::StandingSparql(q) => {
+                Index::StandingSparql(q.at(target).map_err(|e| query_error(q.text(), e))?)
+            }
             Index::Shacl(v) => Index::Shacl(v.at(target)?),
             Index::Reasoner(r) => Index::Reasoner(r.at(target)?),
         })
@@ -56,6 +60,7 @@ impl Index {
             Index::PageRank(p) => p.snapshot(),
             Index::Datalog(d) => d.snapshot(),
             Index::Standing(q) => q.snapshot(),
+            Index::StandingSparql(q) => q.snapshot(),
             Index::Shacl(v) => v.snapshot(),
             Index::Reasoner(r) => r.snapshot(),
         }
@@ -69,6 +74,7 @@ impl Index {
             Index::PageRank(p) => p.mode(),
             Index::Datalog(d) => d.mode(),
             Index::Standing(q) => q.mode(),
+            Index::StandingSparql(q) => q.mode(),
             Index::Shacl(v) => v.mode(),
             Index::Reasoner(r) => r.mode(),
         }
@@ -565,6 +571,7 @@ fn index_summary(handle: u64, index: &Index) -> Json {
         }
         Index::Datalog(d) => datalog::summary(handle, d),
         Index::Standing(q) => crate::standing::summary(handle, q),
+        Index::StandingSparql(q) => crate::standing_sparql::summary(handle, q),
         Index::Shacl(v) => crate::shacl::summary(handle, v),
         Index::Reasoner(r) => ontology::summary(handle, r),
     }
@@ -1165,10 +1172,13 @@ impl Session {
                     )?),
                     "datalog" => Index::Datalog(datalog::build(&s, a)?),
                     "standing_query" => Index::Standing(crate::standing::build(&s, a)?),
+                    "standing_sparql" => {
+                        Index::StandingSparql(crate::standing_sparql::build(&s, a)?)
+                    }
                     "reasoner" => Index::Reasoner(ontology::build(&s, a)?),
                     other => {
                         return Err(ApiError::request(format!(
-                            "request.kind must be \"shortest_paths\", \"components\", \"pagerank\", \"datalog\", \"standing_query\", \"shacl\" or \"reasoner\", not {other:?}"
+                            "request.kind must be \"shortest_paths\", \"components\", \"pagerank\", \"datalog\", \"standing_query\", \"standing_sparql\", \"shacl\" or \"reasoner\", not {other:?}"
                         )));
                     }
                 })
@@ -1264,6 +1274,7 @@ impl Session {
                 ]),
                 Index::Datalog(d) => datalog::read(d, a)?,
                 Index::Standing(q) => crate::standing::read(q),
+                Index::StandingSparql(q) => Json::Written(q.result().to_json()?),
                 Index::Shacl(v) => crate::shacl::read(v, a)?,
                 Index::Reasoner(r) => ontology::read(r, a)?,
             }),
@@ -1279,7 +1290,7 @@ impl Session {
             "datalog" => Out::Value(datalog::evaluate(&self.snapshot(a, "snapshot")?, a)?),
             op if op.starts_with("standing_") => {
                 let standing = |key: &str| match self.index(a, key)? {
-                    Index::Standing(q) => Ok(q),
+                    q @ (Index::Standing(_) | Index::StandingSparql(_)) => Ok(q),
                     _ => Err(ApiError::request(format!(
                         "{}: {op} needs a standing query index",
                         a.field(key)

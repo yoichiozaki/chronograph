@@ -10,6 +10,7 @@ other. Results are typed rows of RDF terms, the [SPARQL 1.1 Query Results JSON F
 
 The Python module is `chronograph.sparql`, the Rust module `chronograph_core::sparql`, and the
 WebAssembly API has the [`sparql_query` and `sparql_update` operations](wasm.md#operations).
+For a query that follows versions, use a [standing query](#standing-queries).
 
 [SPARQL 1.1]: https://www.w3.org/TR/sparql11-query/
 [SPARQL 1.1 Update]: https://www.w3.org/TR/sparql11-update/
@@ -316,6 +317,131 @@ they would make matching exponential, and XML Schema has none), and the `q` flag
 non-capturing groups `(?:...)`, which XPath 3.1 added (SPARQL 1.2 cites it), are accepted. A
 pattern is compiled once per query.
 
+## Standing queries
+
+`sparql.standing_query(snapshot, text, params=None, *, base=None, now=None, seed=0,
+max_solutions=None, policy="conservative")` evaluates a `SELECT` or `ASK` once and gives you
+an index. Its `result` equals `sparql.query` with the same inputs on the indexed version, in
+the same order, including ties and pages. `CONSTRUCT` and `DESCRIBE` are not result sets:
+use `sparql.query` for those.
+
+```python
+from chronograph import rdf, sparql
+
+start = rdf.parse("<urn:jo> <urn:needs> <urn:permit> .", "nt")
+pending = sparql.standing_query(
+    start,
+    "SELECT ?who { ?who <urn:needs> ?what FILTER NOT EXISTS { ?who <urn:has> ?what } }",
+    policy="dynamic",
+)
+work = start.branch()
+sparql.update(work, "INSERT DATA { <urn:jo> <urn:has> <urn:permit> }")
+issued = work.commit("issued")
+done = pending.at(issued)
+assert done.mode == "incremental" and done.result == sparql.query(issued, pending.text)
+assert len(done) == 0 and pending.result.value() == "urn:jo"
+assert pending.changes(done).removed.rows == (("urn:jo",),)
+
+sparql.update(work, "DELETE DATA { <urn:jo> <urn:has> <urn:permit> }")
+expired = work.commit("expired")
+assert pending.timeline([issued, expired])[1].added.rows == (("urn:jo",),)
+assert done.with_policy("conservative").at(expired).mode == "rebuild"
+```
+
+`at` accepts the same version or a descendant, not an ancestor, sibling or unrelated version
+(`LineageError`). `with_policy` shares the same state and changes only future moves. Versions
+are immutable, safe to read in parallel and their own shallow and deep copies. They cannot be
+pickled. Errors are the ones `query` raises on the target. An error or cancellation leaves
+every earlier version usable.
+
+`changes(other)` works in either direction, including between siblings in one lineage. It
+requires the same text, parameters and query options (`IndexMismatchError` otherwise), but
+not the same policy. `sparql.QueryChanges` has the destination `version_id`, `added` and
+`removed`. Both are `Solutions` with the projected variables. They list the multiset
+difference of the two result pages: two occurrences becoming one loses one, changing position
+alone loses none. The order is lexicographic by RDF node ID, `None` first, not the result's
+`ORDER BY`. `ASK` has zero columns and one empty row when true, none when false. The same
+rule gives `len(index)`. `timeline(versions)` gives one feed per step, starting here.
+An update keeps its feed, so reading it either way costs the size of the changes. Other
+comparisons read both results.
+
+### Maintenance and rebuilds
+
+Standing queries maintain basic graph patterns, including triple terms and annotations,
+sequences, alternatives and inverses, joins, `VALUES`, `BIND`, `FILTER`, `OPTIONAL`, `MINUS`,
+`UNION`, `EXISTS` and `NOT EXISTS`, subqueries, `GRAPH` with a variable or a constant, `FROM`,
+`FROM NAMED`, `GROUP BY`, every aggregate, `HAVING`, `DISTINCT`, `REDUCED`, `ORDER BY`, `OFFSET`
+and `LIMIT`. `NOW()` uses the same fixed option as in `query`.
+
+- `mode` starts at `"build"`. The default conservative policy maintains insertions. A removal
+  or annotation change on a predicate and graph read by the query, even if later undone, causes
+  a `"rebuild"`. Dynamic maintains removals too, from the net change. Weights never matter.
+- An update stops and rebuilds when its work passes that of the last full evaluation, at least
+  4,096 units. A rebuild has a reason in `stats["reason"]`. A policy or budget rebuild can
+  maintain the next version again.
+- `maintained` is false when the ordinary cursor must evaluate each version: for `RAND`, `UUID`,
+  `STRUUID` and `BNODE` (their sequences depend on the calls before them), paths with `*`, `+`,
+  `?` or negated property sets, or a complete intermediate relation above `max_solutions`
+  (the cursor can stop early). A merge of several `FROM` graphs with shared blank nodes or overlapping `FROM NAMED` graphs can
+  need new labels. The cursor handles this too, and possible collisions with generated reifier
+  labels. The same applies if a complete scan encounters a non-RDF record or expression error
+  that the cursor never reaches.
+- A plan with more than 128 operators and pattern steps, 256 solution slots, 24 nested operators
+  or 48 combined operator and expression levels uses the ordinary cursor. So does a materialization that takes over
+  `max(1,000,000, 64 × edge_count)` work units. These limits protect the standing state, not the
+  fresh query. Use `max_solutions` or a [time limit](python-api.md#stopping-long-calls) to bound
+  the latter.
+
+### What an update does
+
+Each operator keeps its occurrences in a persistent B+ tree. The key is the sequence of choices
+that led to the occurrence. A triple scan orders by predicate and ends, or by the other end and
+predicate if it starts at a node. Annotation triples come last, by their edge and property.
+`UNION` prefixes the branch, `GRAPH` the graph name, and `ORDER BY` the ordinary evaluator's
+sort keys. Groups and `DISTINCT` take the position of their first member. These are precisely
+the choices of the ordinary cursor, so stable sorting and taking a page give the same sequence.
+Even a change outside the matched triples can change a planner estimate: a predicate count or
+the degree of a bound node. An input whose pattern now runs in a different order is opened
+again. The index keeps RDF node IDs, including strings computed by expressions, without
+adding them to the graph.
+
+A lost prefix takes all its extensions with it. New prefixes read the new data. Only the
+surviving prefixes receive individual changed triples, through an index of their bound positions.
+Thus a batch that changes both ends of a join counts each derivation once. A left join keeps
+the unmatched row precisely while the count of pairs passing its filter is zero. `MINUS` counts
+only pairs sharing a bound variable. The evaluator records the scans an `EXISTS` made for each
+input, even empty ones. A change invalidates just readers of those scans. If none changed,
+the evaluator would follow the same steps and stop with the same answer.
+
+`COUNT(*)` and `COUNT(?variable)` alone use the group size and bound counts. Other aggregates
+and `DISTINCT` aggregates revisit the changed groups in cursor
+order, preserving `SAMPLE`, `GROUP_CONCAT` and floating-point rounding. A change can shift a
+surviving row by at most the number of changed rows: a page examines those rows and the
+neighbors of its two cuts, not the whole page.
+
+The build reads every parallel edge. It keeps the arrangements for the graphs, predicates and
+bound positions the query can use, each operator's intermediate results and their indexes.
+This can cost much more than a single `query`, especially for an early stop. Versions share
+untouched tree nodes. For a fixed query, a move costs the path changes and affected matches,
+lookups, expression evaluations and groups, with logarithmic tree operations per occurrence.
+A large group, an unbound join, or the loss of a common prefix can still mean nearly all the
+work. Reading the complete `result` costs its size even after a one-row change.
+The [measurements](performance.md#standing-sparql-05) include that cost, retained memory and
+cases where a warm `query` is cheaper.
+
+`stats` is a new dict each time. Counts include an abandoned update as well as its rebuild.
+
+| Key | Meaning |
+|---|---|
+| `mode`, `reason`, `version_steps` | How this version was obtained, why it rebuilt (`None` otherwise), commits traversed |
+| `changed_triples` | Net triples changed in the selected arrangements, including expanded annotation triples; a duplicate in a `FROM` merge only counts on first appearance or final loss |
+| `scanned_triples`, `compared_rows` | Triple candidates read by patterns, including `EXISTS`, and pairs compared for compatibility in other joins and `MINUS` |
+| `delta_rows`, `affected_groups`, `group_rows` | Occurrences emitted by the operators, groups visited (including `DISTINCT`), members read for aggregate evaluation |
+| `replanned` | Pattern inputs reopened in a different order |
+| `added_rows`, `removed_rows` | Occurrences in the feed; a build counts all result rows as added |
+| `work` | Parallel records of a build, scan entries added or lost (one per combination of bound positions), candidates, pair comparisons, operator visits and emitted occurrences. An ordinary cursor fallback counts the triples and pairs it reads. Tree comparisons, sizes of terms and the cost of individual scalar functions are not units. |
+| `copied_blocks` | B+ tree nodes copied or allocated by maintenance; the full evaluation itself adds none |
+
 ## Updates
 
 `sparql.update(graph, text, *, base=None, now=None, seed=0, max_solutions=None)` applies an
@@ -439,6 +565,15 @@ let answers: Vec<bool> = versions
     .map(|v| q.run(v, &QueryOptions::default()).map(|r| r.boolean().unwrap()))
     .collect::<Result<_, _>>()?;
 
+// Or keep the result, including the order of a SELECT, across moves.
+let live = sparql::StandingQuery::build_with(
+    &snapshot, "SELECT ?s { ?s <http://ex/p> ?o }", &QueryOptions::default(),
+    chronograph_core::UpdatePolicy::Dynamic,
+)?;
+let later = live.at(&child)?;
+let changes = live.changes(&later)?; // added and removed: Solutions
+let (answer, work) = q.run_with_stats(&snapshot, &QueryOptions::default())?;
+
 let mut g = snapshot.branch();
 let stats = sparql::update(&mut g, "DELETE WHERE { ?s <http://ex/obsolete> ?o }", &UpdateOptions::default())?;
 ```
@@ -446,6 +581,9 @@ let stats = sparql::update(&mut g, "DELETE WHERE { ?s <http://ex/obsolete> ?o }"
 `QueryResult` is `Solutions`, `Boolean` or `Graph` (triples), with `to_json`, `to_xml`, `to_csv`,
 `to_tsv`, `to_dataset` and `to_snapshot`; `Solutions::new` makes solutions of rows of terms. See the
 [Rust API](https://yoichiozaki.github.io/chronograph/rustdoc/chronograph_core/sparql/index.html).
+`sparql::standing_query` and `StandingQuery::build` use the conservative policy.
+`Query::run_with_stats` returns `QueryStats` with the ordinary cursor's `scanned_triples` and
+`compared_rows`. In [WebAssembly](wasm.md#operations), the index kind is `"standing_sparql"`.
 
 ## Conformance and verification
 
@@ -469,6 +607,14 @@ syntax tests, 65 query evaluation and 3 update evaluation tests, 271 in all. One
 The entailment, federation, protocol and service description suites were not vendored. These are
 an unmodified subset of the W3C suite, run for software development: they are not a claim of
 conformance.
+
+Every `SELECT` and `ASK` in the vendored evaluation tests (248 in 1.1 including CSV, 58 in 1.2)
+also follows a sequence of versions in which random pieces of the data come and go.
+Both policies must give the ordinary query's
+sequence at each step and the checked result at the end. Random queries on branching histories
+also check jumps, errors, retained versions and multiset changes against fresh answers
+(`tests/standing_sparql.rs`). `tests/python/test_standing_sparql.py` compares standing
+answers with rdflib on changing graphs.
 
 `tests/python/test_sparql.py` compares Chronograph with [rdflib](https://rdflib.readthedocs.io/)'s
 SPARQL engine, an independent implementation: 700 generated queries (every pattern, property

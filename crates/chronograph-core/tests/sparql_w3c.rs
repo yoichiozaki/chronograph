@@ -21,8 +21,10 @@ use chronograph_core::rdf::{
     self, BaseDirection, BlankNode, CanonicalOptions, Dataset, Format, Iri, Literal, Quad, Term,
     Triple, xsd,
 };
-use chronograph_core::sparql::{Query, QueryOptions, QueryResult, Update, UpdateOptions};
-use chronograph_core::{Graph, Snapshot};
+use chronograph_core::sparql::{
+    Query, QueryOptions, QueryResult, StandingQuery, Update, UpdateOptions,
+};
+use chronograph_core::{Graph, Snapshot, UpdatePolicy};
 
 const BASE: &str = "http://www.w3.org/2009/sparql/docs/tests/data-sparql11/";
 const BASE_12: &str = "https://w3c.github.io/rdf-tests/sparql/sparql12/";
@@ -896,6 +898,7 @@ fn result_graph(result: &QueryResult) -> Option<Dataset> {
 struct Report {
     counts: BTreeMap<String, (usize, usize)>,
     failures: Vec<(String, String)>,
+    standing: usize,
 }
 
 fn options(base: &str) -> QueryOptions {
@@ -947,7 +950,67 @@ fn not_as_in_1_1(query: &str, solutions: &mut Table) {
     }
 }
 
-fn run_test(m: &Manifest, kind: &str, action: &Term, result: Option<&Term>) -> Result<(), String> {
+/// Replay the input in random pieces, including a removal, then restore the whole input.
+/// The final answer is compared with the very result checked against the manifest below.
+fn standing(data: &[Quad], iri: &str, query: &Query, expected: &QueryResult) -> Result<(), String> {
+    let options = options(iri);
+    let mut graph = Graph::new_multi(true);
+    let base = graph.commit("empty");
+    let root = StandingQuery::build(&base, &read(iri), &options).map_err(|e| e.to_string())?;
+    let mut dynamic = root.with_policy(UpdatePolicy::Dynamic);
+    let mut conservative = root.clone();
+    let mut pieces = data.to_vec();
+    let mut seed = iri
+        .bytes()
+        .fold(17u64, |s, b| s.wrapping_mul(31).wrapping_add(u64::from(b)));
+    for i in (1..pieces.len()).rev() {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        pieces.swap(i, (seed % (i + 1) as u64) as usize);
+    }
+    let n = pieces.len();
+    for upto in [n.div_ceil(3), n.div_ceil(2), n, n / 4, n] {
+        let ds = Dataset::from_quads(pieces[..upto].iter().cloned());
+        rdf::load_into(
+            &mut graph,
+            &ds.to_nquads(),
+            Format::NQuads,
+            &Default::default(),
+        )
+        .map_err(|e| e.to_string())?;
+        let version = graph.commit("piece");
+        let fresh = query.run(&version, &options).map_err(|e| e.to_string())?;
+        for index in [&mut dynamic, &mut conservative] {
+            *index = index.at(&version).map_err(|e| e.to_string())?;
+            let got = index.result();
+            if got != fresh {
+                return Err(format!(
+                    "standing on {upto}/{n} quads: {got:?}, fresh: {fresh:?}"
+                ));
+            }
+        }
+    }
+    let jump = root
+        .with_policy(UpdatePolicy::Dynamic)
+        .at(dynamic.snapshot())
+        .map_err(|e| e.to_string())?;
+    if dynamic.result() != *expected || jump.result() != *expected {
+        return Err(format!(
+            "standing at the end: {:?}, expected {expected:?}",
+            dynamic.result()
+        ));
+    }
+    Ok(())
+}
+
+fn run_test(
+    m: &Manifest,
+    kind: &str,
+    action: &Term,
+    result: Option<&Term>,
+    followed: &mut usize,
+) -> Result<(), String> {
     match kind.trim_end_matches("11") {
         "PositiveSyntaxTest" | "NegativeSyntaxTest" => {
             let iri = iri_of(action);
@@ -977,11 +1040,15 @@ fn run_test(m: &Manifest, kind: &str, action: &Term, result: Option<&Term>) -> R
                 &format!("{QT}graphData"),
                 false,
             );
-            let snapshot = snapshot_of(data);
+            let snapshot = snapshot_of(data.clone());
             let query = Query::parse(&read(qi), Some(qi)).map_err(|e| format!("parse: {e}"))?;
             let actual = query
                 .run(&snapshot, &options(qi))
                 .map_err(|e| format!("run: {e}"))?;
+            if actual.triples().is_none() {
+                standing(&data, qi, &query, &actual).map_err(|e| format!("standing: {e}"))?;
+                *followed += 1;
+            }
             let want = iri_of(result.expect("mf:result"));
             if kind == "CSVResultFormatTest" {
                 let (want, got) = (read(want), actual.to_csv().map_err(|e| e.to_string())?);
@@ -1084,7 +1151,7 @@ fn run_test(m: &Manifest, kind: &str, action: &Term, result: Option<&Term>) -> R
 
 /// Runs the tests that the manifests in the directories `dirs` list, whose base is `base`, and
 /// returns how many there are of each kind. All must pass.
-fn run_suites(title: &str, base: &str, dirs: &[&str]) -> Vec<(String, usize)> {
+fn run_suites(title: &str, base: &str, dirs: &[&str], followed: usize) -> Vec<(String, usize)> {
     let mut report = Report::default();
     for dir in dirs {
         let (m, manifest_iri) = Manifest::load(base, dir);
@@ -1104,7 +1171,7 @@ fn run_suites(title: &str, base: &str, dirs: &[&str]) -> Vec<(String, usize)> {
             let action = m.object(&entry, &format!("{MF}action")).expect("mf:action");
             let result = m.object(&entry, &format!("{MF}result"));
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                run_test(&m, &kind, &action, result.as_ref())
+                run_test(&m, &kind, &action, result.as_ref(), &mut report.standing)
             }))
             .unwrap_or_else(|p| {
                 Err(format!(
@@ -1126,6 +1193,10 @@ fn run_suites(title: &str, base: &str, dirs: &[&str]) -> Vec<(String, usize)> {
     let total: usize = report.counts.values().map(|c| c.0).sum();
     let passed: usize = report.counts.values().map(|c| c.1).sum();
     eprintln!("W3C {title}: {passed} of {total} tests pass");
+    eprintln!(
+        "  SELECT and ASK followed across versions: {}",
+        report.standing
+    );
     for (k, (n, p)) in &report.counts {
         eprintln!("  {k}: {p} of {n}");
     }
@@ -1138,6 +1209,7 @@ fn run_suites(title: &str, base: &str, dirs: &[&str]) -> Vec<(String, usize)> {
         report.failures.len()
     );
     assert_eq!(passed, total);
+    assert_eq!(report.standing, followed, "SELECT and ASK evaluations");
     let counts = report.counts.into_iter();
     counts.map(|(kind, (n, _))| (kind, n)).collect()
 }
@@ -1153,7 +1225,7 @@ fn counts(expected: &[(&str, usize)]) -> Vec<(String, usize)> {
 #[test]
 fn w3c_sparql11_suite() {
     assert_eq!(
-        run_suites("SPARQL 1.1", BASE, SUITES),
+        run_suites("SPARQL 1.1", BASE, SUITES, 248),
         counts(&[
             ("CSVResultFormatTest", 4),
             ("NegativeSyntaxTest11", 49),
@@ -1169,7 +1241,7 @@ fn w3c_sparql11_suite() {
 #[test]
 fn w3c_sparql12_suite() {
     assert_eq!(
-        run_suites("SPARQL 1.2", BASE_12, SUITES_12),
+        run_suites("SPARQL 1.2", BASE_12, SUITES_12, 58),
         counts(&[
             ("NegativeSyntaxTest", 81),
             ("NegativeUpdateSyntaxTest", 2),

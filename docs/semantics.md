@@ -881,6 +881,14 @@ fresh build's and are not exposed.
   every `at` a rebuild with the reason). An update raises an error exactly when `query` does on
   the target.
   An update whose work exceeds its [work budget](#work-budgets) rebuilds with a reason.
+- **`sparql.StandingQuery`** (`sparql.standing_query`, directed multigraphs; see
+  [standing SPARQL queries](sparql.md#standing-queries)) holds the result of a `SELECT` or
+  `ASK`. It agrees with `sparql.query` on every version, including row order, ties, pages
+  and errors. It maintains occurrences and joins in persistent trees, revisits changed groups
+  and invalidates the reads of correlated `EXISTS` expressions. Conservative maintains insertions;
+  dynamic also maintains removals. The same lineage and descendant rules apply. A move that
+  exceeds its [budget](#work-budgets) rebuilds. A query without an incremental plan (for example
+  a path with `+` or a call to `RAND`) rebuilds with a reason on every move.
 - **`shacl.Validator`** (`shacl.validator(data, shapes, *, policy="conservative", graph=None)`,
   directed multigraphs holding RDF; `GraphKindError` otherwise; see [SHACL](shacl.md)) holds the
   SHACL validation of the data graph (the default graph, a named graph or a union of
@@ -920,6 +928,7 @@ of edges. One update rebuilds with a reason as soon as its work would exceed:
 | `SpanningForest` | entries read by the cut rule plus parent links read or rewritten by path searches and re-rootings | `max(4096, n + 2m)` |
 | `Dominators` | entries examined (depth-based searches, searches for newly reachable nodes, subtree enumerations and local Lengauer–Tarjan runs) plus nodes written | `max(4096, ⌊(n + 2m) / 4⌋)` |
 | `StandingQuery` | candidate nodes and edges examined by the delta queries in both versions (prefix searches and the query's own search), plus seeds | `max(4096, w)`, with `w` the work of the last full evaluation in the standing query's history |
+| `sparql.StandingQuery` | scan entries, triple candidates, pair comparisons, operator visits and occurrences emitted ([details](sparql.md#what-an-update-does)) | `max(4096, w)`, with `w` the work of the last full evaluation |
 | `shacl.Validator` | adjacency entries (or facts of a reasoner) examined by the search for the pairs to validate again, plus its steps; validating them has no budget, since a full validation validates them as well | `max(4096, ⌊w · f / (2 f₀)⌋)`: half of a full validation of the version that the update starts from, which has `f` (shape, focus node) pairs, with `w` the work of the last full validation (build or rebuild) in the validator's history and `f₀` its pairs, both with those pairs that updates added since, as long as the version has more of them than `f₀` |
 
 Because of the floors, work below 1,024 (or 4,096) entries never exhausts a budget, however small
@@ -997,6 +1006,7 @@ which only `new` has, and `removed`, which only `old` has:
 |---|---|
 | `Datalog` | the facts, `{relation: facts}` with an entry for every relation that the program defines |
 | `StandingQuery` | the rows, a multiset difference ([standing queries](standing-queries.md#change-feeds-and-timelines)) |
+| `sparql.StandingQuery` | the solution pages as multisets of RDF node IDs; for `ASK`, one empty row for true and none for false ([standing SPARQL](sparql.md#standing-queries)) |
 | `shacl.Validator` | the validation results, a multiset difference: violations that are new and violations that are resolved |
 | `ontology.Reasoner` | the entailed `triples`, the `unsatisfiable_classes` and the `inconsistencies` |
 
@@ -1010,7 +1020,7 @@ which only `new` has, and `removed`, which only `old` has:
 - The cost is that of the parts the two indexes do not share: the blocks and tree nodes that the
   updates between them rewrote, or everything if one of them was built anew. `Components` and
   `StrongComponents` also read the smaller one of the two components that a listed node was and is in,
-  and `StandingQuery` reads both results unless `at` made one of the two from the other.
+  and standing queries in both languages read both results unless `at` made one of the two from the other.
 - `PageRankIndex` has no `diff`. Its scores are approximations within `error_bound`, and an update
   moves nearly all of them, so a list of the scores that differ would not say what changed.
 
@@ -1053,6 +1063,7 @@ keeps nodes in the order in which the lineage first saw their IDs: `copied_block
 | `touched_nodes`, `pushes`, `cleanup` | PageRank index: distinct nodes whose arcs, existence or residual the change itself altered (not those the pushes reach), push operations (including those of an update abandoned for a rebuild), whether a cleanup recomputed the residual and pushed every node. |
 | `changed_facts`, `inserted_facts`, `deleted_facts`, `overdeleted_facts`, `rederived_facts`, `derivations`, `iterations`, `work` | Datalog: snapshot facts changed by the commits, derived facts added and removed, recursive facts deleted and put back, rule instances enumerated, semi-naive rounds and work units (see [Datalog](datalog.md#incremental-maintenance)). |
 | `changed_nodes`, `changed_edges`, `seeds`, `delta_rows`, `added_rows`, `removed_rows`, `affected_groups`, `work` | Standing queries: nodes and edges whose state, as far as the query reads it, changed; seeds of the delta queries; matches they lost and gained; rows of the change feed; groups evaluated again; work units. `copied_blocks` counts the nodes of the persistent result (rows, groups, members) an update copied or allocated (see [standing queries](standing-queries.md#stats)). |
+| `changed_triples`, `scanned_triples`, `compared_rows`, `delta_rows`, `affected_groups`, `group_rows`, `replanned`, `added_rows`, `removed_rows`, `work`, `copied_blocks` | Standing SPARQL queries: changes in the selected triples, candidates read, pairs inspected, occurrences emitted, groups and members visited, pattern inputs reordered, page changes, work units and B+ tree nodes allocated or copied by maintenance ([details](sparql.md#what-an-update-does)). |
 | `changed_triples`, `affected_focus_nodes`, `validated_focus_nodes`, `inserted_results`, `removed_results`, `search_steps`, `work` | SHACL: triples of the data graph changed by the commits (net), (shape, focus node) pairs found by the dependency search and those validated again, results gained and lost, search steps and work units (see [SHACL](shacl.md#incremental-validation)). |
 
 ## Persistence

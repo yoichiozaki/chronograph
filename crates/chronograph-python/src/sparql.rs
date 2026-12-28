@@ -1,6 +1,8 @@
 //! Bindings of SPARQL used by `chronograph.sparql`: queries over snapshots and updates of
 //! workspaces. The documented API is the Python module; these functions are its native half.
 
+mod standing;
+
 use chronograph_core as core;
 use core::rdf::{Term, Triple};
 use core::sparql::{self, QueryOptions, QueryResult, Solutions, UpdateOptions};
@@ -37,6 +39,19 @@ fn triple_ids(t: &Triple) -> (String, String, String) {
     )
 }
 
+fn solution_rows<'py>(py: Python<'py>, sol: &Solutions) -> PyResult<Bound<'py, PyList>> {
+    let (rows, objects) = (PyList::empty(py), Objects::default());
+    for row in sol.rows() {
+        objects.next(py)?;
+        let ids: Vec<Option<String>> = row
+            .iter()
+            .map(|t| t.as_ref().map(Term::to_node_id))
+            .collect();
+        rows.append(PyTuple::new(py, ids)?)?;
+    }
+    Ok(rows)
+}
+
 /// Runs a query (see ``chronograph.sparql.query``) and returns ``("select", variables, rows)``
 /// with rows of node IDs (``None`` for unbound), ``("ask", bool, None)`` or ``("graph", triples,
 /// None)``.
@@ -66,15 +81,7 @@ fn _sparql_query<'py>(
         .map_err(|e| error(text, e))?;
     match result {
         QueryResult::Solutions(sol) => {
-            let (rows, objects) = (PyList::empty(py), Objects::default());
-            for row in sol.rows() {
-                objects.next(py)?;
-                let ids: Vec<Option<String>> = row
-                    .iter()
-                    .map(|t| t.as_ref().map(Term::to_node_id))
-                    .collect();
-                rows.append(PyTuple::new(py, ids)?)?;
-            }
+            let rows = solution_rows(py, &sol)?;
             let variables = PyTuple::new(py, sol.variables())?;
             PyTuple::new(
                 py,
@@ -180,6 +187,7 @@ fn _sparql_update(
 
 /// Adds the SPARQL functions to the extension module.
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    standing::register(m)?;
     m.add_function(wrap_pyfunction!(_sparql_query, m)?)?;
     m.add_function(wrap_pyfunction!(_sparql_update, m)?)?;
     m.add_function(wrap_pyfunction!(_sparql_solutions, m)?)?;
