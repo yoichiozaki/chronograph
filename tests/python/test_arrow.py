@@ -1573,6 +1573,57 @@ class Pandas(unittest.TestCase):
         self.assertEqual(typed(self.read([box, np.array(4), 5])), typed([3, 4, 5]))
         self.assertEqual(self.read([np.array(["a", "b"]), ["c"]]), [["a", "b"], ["c"]])
 
+    def test_scalars_of_arrow_are_the_values_of_their_column(self) -> None:
+        import pandas as pd
+
+        def column(array: Any) -> list[Any]:
+            nodes = pa.table({"id": [f"{i:03}" for i in range(len(array))], "x": array})
+            no_edges = pa.table({"source": pa.array([], pa.string()), "target": pa.array([], pa.string())})
+            return [attrs.get("x") for _, attrs in cg.from_arrow(no_edges, nodes).nodes(data=True)]
+
+        numbers, texts = (pa.map_(pa.string(), kind) for kind in (pa.int64(), pa.string()))
+        nan = math.nan
+        for array in (
+            pa.array([[("a", "red")], None, [], [("a", None), ("b", "")]], texts),
+            pa.array([[("a", 7)], [("b", 2**62)]], numbers),
+            pa.array([nan, None, 1.5]),
+            pa.array([nan, 0.5], pa.float32()),
+            pa.array([[nan, None], [], None]),
+            pa.array(
+                [{"k": [("a", nan)], "l": 1}, {"l": None}],
+                pa.struct({"k": pa.map_(pa.string(), pa.float64()), "l": pa.int8()}),
+            ),
+            pa.array(["x", "y", None, "x"]).dictionary_encode(),
+            pa.array([2**64 - 2**63 - 1, 0], pa.uint64()),
+        ):
+            with self.subTest(array.type):
+                self.assertEqual(typed(self.read(list(array))), typed(column(array)))
+                # What pandas calls missing is so beside them, too, and in lists and dicts there are columns as well.
+                self.assertEqual(typed(self.read([pd.NA, *array, nan])), typed([None, *column(array), None]))
+                nested = [[*array], {"k": array[0]}]
+                self.assertEqual(typed(self.read(nested[:1])), typed([column(array)]))
+                self.assertEqual(typed(self.read(nested[1:])), typed([{"k": column(array)[0]}]))
+        twice = pa.scalar([("a", 1), ("a", 2)], numbers)
+        with self.assertRaisesRegex(cg.InvalidValueError, "column 'x': the map has two entries 'a'"):
+            self.read([twice])
+        # Of several types, or beside objects of Python, they are what they stand for: a map is a dict.
+        small = pa.scalar([("a", 3)], pa.map_(pa.string(), pa.int8()))
+        one = pa.scalar([("a", 1)], numbers)
+        for cells, expected in (
+            ([one, small, {"a": 4}], [{"a": 1}, {"a": 3}, {"a": 4}]),
+            ([[one, None], [small]], [[{"a": 1}, None], [{"a": 3}]]),
+            ([pa.scalar([[("a", 1)], None], pa.list_(numbers))], [[{"a": 1}, None]]),
+            (
+                [pa.scalar({"k": [("a", 1)]}, pa.struct({"k": numbers})), {"k": small}],
+                [{"k": {"a": 1}}, {"k": {"a": 3}}],
+            ),
+            ([pa.scalar(1), pa.scalar(2.5), 3], [1.0, 2.5, 3.0]),
+        ):
+            with self.subTest(cells=cells):
+                self.assertEqual(typed(self.read(cells)), typed(expected))
+        with self.assertRaisesRegex(TypeError, "^column 'x' of the nodes holds maps with two entries of one key$"):
+            self.read([twice, small])
+
     def test_a_container_can_make_what_it_holds_in_one_object(self) -> None:
         """As from other inputs, each item is read before the next one is asked for."""
         import numpy as np

@@ -199,7 +199,7 @@ class _Objects:
                 )
             x = x.tolist()
         elif isinstance(x, self.pa.Scalar):
-            x = x.as_py()
+            x = self.object_of(x)
         if x is None or type(x) in _OBJECTS:
             return x
         for type_, stored in _STORED:
@@ -208,6 +208,40 @@ class _Objects:
         if isinstance(x, (set, frozenset)):
             raise self.holds("sets, which have no order; make sorted lists of them")
         return None if self.pandas.isna(x) is True else x
+
+    def object_of(self, x: Any) -> Any:
+        """The object that a scalar of Arrow stands for: a dict for a map, which is a list of pairs for PyArrow."""
+        pa = self.pa
+        if not x.is_valid:
+            return None
+        if isinstance(x, pa.DictionaryScalar):
+            return self.object_of(x.value)
+        if isinstance(x, pa.MapScalar):
+            pairs = [tuple(map(self.object_of, x[i])) for i in range(len(x))]
+            if len(entries := dict(pairs)) < len(pairs):
+                raise self.holds("maps with two entries of one key")
+            return entries
+        if isinstance(x, pa.StructScalar):
+            return {field.name: self.object_of(x[i]) for i, field in enumerate(x.type)}
+        return [*map(self.object_of, x.values)] if isinstance(x, pa.ListScalar) else x.as_py()
+
+    def arrow_array(self, values: list[Any]) -> Any:
+        """The array of scalars of one Arrow type, as in a column of Arrow: a NaN is a value there. None for all
+        others, which count as the objects that they stand for."""
+        pa, scalar = self.pa, self.pa.Scalar
+        type_ = next(x.type for x in values if isinstance(x, scalar))
+        if not all(x.type == type_ if isinstance(x, scalar) else self.is_missing(x) for x in values):
+            return None
+        try:
+            return pa.concat_arrays([pa.repeat(x, 1) if isinstance(x, scalar) else pa.nulls(1, type_) for x in values])
+        except (TypeError, ValueError, NotImplementedError):  # for a type that PyArrow cannot put together
+            return None
+
+    def is_missing(self, x: Any) -> bool:
+        if x is None or isinstance(x, (list, tuple, dict, self.numpy.ndarray)):
+            return x is None
+        found = self.plain(x)
+        return found is None or (type(found) is float and found != found)
 
     def array(self, values: list[Any], levels: int = _interop._MAX_DEPTH) -> Any:
         """The array of the objects at one place, whose containers nest at most ``levels`` deep."""
@@ -218,6 +252,8 @@ class _Objects:
         ):
             plain.add(vector)
         if not types <= plain:
+            if any(issubclass(x, pa.Scalar) for x in types) and (own := self.arrow_array(values)) is not None:
+                return own
             # What occurs again is read once, so that it is still one object.
             read = {id(x): x for x in values if type(x) not in plain}
             read = {key: self.plain(x) for key, x in read.items()}

@@ -1349,7 +1349,8 @@ that order. What a cell means depends on its column:
   `NaN` is a value.
 - A column of Python objects gets one type, and so does every place within its cells: the items of all
   lists there, and the values of all dicts for one key. An object counts as what it stands for: NumPy's
-  scalars as the equal `bool`, `int` or `float`, and lists, tuples and NumPy's arrays as lists. An integer
+  scalars as the equal `bool`, `int` or `float`, and lists, tuples and NumPy's arrays as lists. PyArrow's
+  scalars are a column of their type if all there have the same one, and otherwise objects, too. An integer
   next to floats becomes the equal float. A `TypeError` names the column if there is no common type: for
   other mixtures, for an integer next to floats that is equal to none, for sets, which have no order, and
   for a dict with a key that is no string or with two keys of the same characters.
