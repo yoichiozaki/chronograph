@@ -8,6 +8,7 @@ waiting for their end. How soon they stop is only checked roughly, for busy mach
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import copy
 import itertools
 import pickle
@@ -738,7 +739,8 @@ class Blocks(unittest.TestCase):
 
         with cg.cancellation(timeout=0.2) as outer:
             with cg.cancellation() as inner:
-                thread = threading.Thread(target=work, args=(inner,))
+                # In no block but its own, also where new threads inherit those around them.
+                thread = threading.Thread(target=contextvars.Context().run, args=(work, inner))
                 thread.start()
                 begun.wait()
             time.sleep(0.25)
