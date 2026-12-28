@@ -204,7 +204,8 @@ script, and lets it skip what needs them on every version.
 The suite runs in four processes (`scripts/parallel_unittest.py`, which finds the tests of
 `python -m unittest discover` and reports them as it does). The longest comparisons with other implementations try
 random cases, always the same ones. So each wheel gets all of them on the first interpreter that installs it, and
-one in four on the others and in the coverage step (`tests/python/_cases.py`, `CHRONOGRAPH_ONE_CASE_IN`).
+one in four on the others and in the coverage step (`tests/python/_cases.py`, `CHRONOGRAPH_ONE_CASE_IN`). There,
+too, the test that a report of the Resilience Lab can be made again uses a smaller network.
 
 ## Test inventory
 
