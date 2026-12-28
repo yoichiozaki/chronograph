@@ -1122,7 +1122,8 @@ impl PyGraph {
     /// and an attribute that it sets brings its node. A node goes with the last edge or attribute
     /// that the change takes, whether the change removes it or not, and one that has any left stays.
     /// So no conflict is about a node. A node that stood alone before stays unless the change removes
-    /// it, and one that the change adds is there afterwards.
+    /// it, and one that the change adds is there afterwards. In RDF, each annotation of a triple comes
+    /// and goes by itself as well, wherever a version keeps it.
     #[pyo3(signature = (changes, *, implied_nodes = false))]
     fn apply_diff(
         &self,
@@ -2604,7 +2605,7 @@ fn diff_since_common_ancestor(
 /// changed one element each time, without a conflict.
 ///
 /// Always pass ``implied_nodes=True`` for versions that hold RDF: then nodes follow from their edges
-/// (see ``Graph.apply_diff``), and only what the two sides have done with triples and their
+/// (see ``Graph.apply_diff``), and only what the two sides have done with single triples and single
 /// annotations counts. Two versions without isolated nodes give a merge without them, so
 /// ``rdf.serialize`` can write it, and ``merge(theirs, ours)`` gives the same content or conflicts as
 /// well.

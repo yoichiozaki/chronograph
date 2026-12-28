@@ -215,9 +215,20 @@ struct Rest {
     /// The attribute changes of nodes by `(node, key)`, and those of edges by `(u, v, key)`.
     node_attrs: Box<[NodeAttrChange]>,
     edge_attrs: Box<[EdgeAttrChange]>,
-    /// See [`CommitDelta::own_nodes`].
-    own_nodes: Box<[Handle]>,
+    /// See [`CommitDelta::own_nodes`] and [`CommitDelta::own_edges`].
+    own: Own,
 }
+
+/// What an explained merge ([`VersionMeta::explained`]) has changed itself, sorted.
+#[derive(Clone, Default)]
+pub(crate) struct Own {
+    pub(crate) nodes: Box<[Handle]>,
+    /// Parallel edges by their ends and keys.
+    pub(crate) edges: Box<[ParallelKey]>,
+}
+
+/// The ends and the key of a parallel edge.
+pub(crate) type ParallelKey = ((Handle, Handle), Arc<str>);
 
 /// Net effect of one commit relative to its parent, sorted by key.
 #[derive(Default)]
@@ -249,10 +260,10 @@ impl CommitDelta {
         }
     }
 
-    /// The delta of a merge with these [`CommitDelta::own_nodes`].
-    pub(crate) fn with_own_nodes(mut self, nodes: Vec<Handle>) -> Self {
-        if !nodes.is_empty() {
-            self.rest.get_or_insert_default().own_nodes = nodes.into();
+    /// The delta of a merge that has changed this itself.
+    pub(crate) fn with_own(mut self, own: Own) -> Self {
+        if !own.nodes.is_empty() || !own.edges.is_empty() {
+            self.rest.get_or_insert_default().own = own;
         }
         self
     }
@@ -271,7 +282,13 @@ impl CommitDelta {
     /// part of the change, and it can name nodes that the parent has like this already. Only merges that
     /// [`crate::merge()`] would make otherwise, or refuse, have such nodes.
     pub(crate) fn own_nodes(&self) -> &[Handle] {
-        self.rest.as_ref().map_or(&[], |rest| &rest.own_nodes)
+        self.rest.as_ref().map_or(&[], |rest| &rest.own.nodes)
+    }
+
+    /// The same for the parallel edges of triples and of the reifiers that annotate them
+    /// ([`crate::rdf::annotations`]): those whose values are not what the changes of these edges say.
+    pub(crate) fn own_edges(&self) -> &[ParallelKey] {
+        self.rest.as_ref().map_or(&[], |rest| &rest.own.edges)
     }
 
     /// The delta that leads back: every change from its result to what was there before.
@@ -316,7 +333,8 @@ impl CommitDelta {
             size_of_val(&**rest)
                 + size_of_val(&*rest.node_attrs)
                 + size_of_val(&*rest.edge_attrs)
-                + size_of_val(&*rest.own_nodes)
+                + size_of_val(&*rest.own.nodes)
+                + size_of_val(&*rest.own.edges)
         });
         size_of_val(&*self.nodes) + size_of_val(&*self.edges) + rest
     }
@@ -372,8 +390,8 @@ pub(crate) struct VersionMeta {
     /// For a merge commit, whether it has the content that [`crate::merge`] or [`crate::merge_with`]
     /// gives it, and every difference between `parent` and `merged` comes from a commit that one of
     /// them alone contains. Then only commits have changed anything, and none of its own is in the
-    /// merge, except for [`CommitDelta::own_nodes`]. True of almost all merges that were made by these
-    /// functions; a repository can hold others. See `merge_base`.
+    /// merge, except for [`CommitDelta::own_nodes`] and [`CommitDelta::own_edges`]. True of almost all
+    /// merges that were made by these functions; a repository can hold others. See `merge_base`.
     pub(crate) explained: bool,
     /// For a root made by [`crate::Snapshot::without_history`], the version whose content it
     /// took over ([`VersionMeta::successor`]); that version itself is not kept alive.
@@ -422,7 +440,7 @@ impl VersionMeta {
     /// For an explained merge, how its nodes came about. It is not known how a merge was made, only
     /// what gives the same: the rule for nodes that are entities of their own, if it does.
     pub(crate) fn made_with(&self) -> Option<Nodes> {
-        let entities = self.delta.own_nodes().is_empty();
+        let entities = self.delta.own_nodes().is_empty() && self.delta.own_edges().is_empty();
         let nodes = if entities {
             Nodes::Explicit
         } else {

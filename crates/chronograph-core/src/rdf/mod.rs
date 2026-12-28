@@ -73,6 +73,7 @@
 //! levels is rejected. Empty named graphs are not represented (a dataset is a set of quads).
 //! RDF/XML, JSON-LD and generalized RDF (literals as subjects) are not supported.
 
+pub(crate) mod annotations;
 pub(crate) mod blank;
 mod canon;
 pub(crate) mod check;

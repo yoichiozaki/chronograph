@@ -801,6 +801,20 @@ impl Graph {
     }
 }
 
+/// The weight of a projected edge before and after changes of its parallel edges, which is the
+/// smallest one of theirs: `changed` has their weights before and after by their keys, and `now` the
+/// records of all that are there.
+pub(crate) fn projected_weights(
+    now: Option<&Arc<Attrs>>,
+    changed: &HashMap<&str, [Option<u64>; 2]>,
+) -> [Option<u64>; 2] {
+    let others = now.into_iter().flat_map(|records| records.iter());
+    let others = others.filter(|(key, _)| !changed.contains_key(&***key));
+    let least = others.filter_map(|(_, record)| Some(decode_record(record)?.0));
+    let least = least.min();
+    [0, 1].map(|i| changed.values().filter_map(|w| w[i]).chain(least).min())
+}
+
 /// The parallel edges stored in `records` (the attributes of the projected edge `(u, v)`).
 fn expand(u: &str, v: &str, directed: bool, records: &Attrs) -> Vec<ParallelEdge> {
     let ticker = Ticker::new();

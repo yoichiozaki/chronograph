@@ -330,6 +330,9 @@ pub(crate) fn quad_labels<'q>(q: &'q Quad, out: &mut Vec<&'q Arc<str>>) {
     }
 }
 
+/// The digits of a component's hash that are in the labels of its blank nodes.
+const KEY_DIGITS: usize = 32;
+
 /// Blank nodes that hang together: any two of them occur in a common quad (also inside triple
 /// terms or as its graph name) or are linked by a chain of such quads.
 pub(crate) struct Component {
@@ -342,7 +345,7 @@ pub(crate) struct Component {
 impl Component {
     /// The part of the hash that is in the labels, unless another component shares it.
     pub(crate) fn key(&self) -> &str {
-        &self.hash[..32]
+        &self.hash[..KEY_DIGITS]
     }
 }
 
@@ -402,10 +405,8 @@ pub(crate) fn components(quads: &[&Quad], work_limit: Option<u64>) -> Result<Vec
             Some(label) => canon::Labeling::single((*label).clone()),
             None => canon::label(quads, HashAlgorithm::Sha256, &mut budget)?,
         };
-        let mut h = Sha256::new();
-        h.update(labeling.nquads(quads).as_bytes());
         done.push(Component {
-            hash: hex(&h.finish()),
+            hash: content_hash(&labeling, quads),
             nodes: labeling
                 .labels
                 .into_iter()
@@ -414,6 +415,21 @@ pub(crate) fn components(quads: &[&Quad], work_limit: Option<u64>) -> Result<Vec
         });
     }
     Ok(done)
+}
+
+/// The SHA-256 of the canonical N-Quads of `quads`, in hexadecimal.
+fn content_hash(labeling: &canon::Labeling, quads: &[&Quad]) -> String {
+    let mut h = Sha256::new();
+    h.update(labeling.nquads(quads).as_bytes());
+    hex(&h.finish())
+}
+
+/// The [`Component::key`] of a component of one blank node, with this label, that all of `quads`
+/// mention.
+pub(crate) fn key_of_one(label: Arc<str>, quads: &[&Quad]) -> String {
+    let mut hash = content_hash(&canon::Labeling::single(label), quads);
+    hash.truncate(KEY_DIGITS);
+    hash
 }
 
 /// The stable label of the blank node with the canonical number `node` (`None` if it is the only

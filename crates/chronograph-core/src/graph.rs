@@ -26,7 +26,7 @@ use crate::pvec::{CopyStats, PVec, Slot};
 use crate::sha256::{Sha256, hex};
 use crate::symbols::{Claims, Handle, MAX_HANDLES, NamesView, SymbolTable};
 use crate::version::{
-    CommitDelta, EdgeAttrChange, EdgeChange, Lineage, NodeAttrChange, NodeChange, VersionId,
+    CommitDelta, EdgeAttrChange, EdgeChange, Lineage, NodeAttrChange, NodeChange, Own, VersionId,
     VersionMeta, is_descendant, kept_beyond, walk_back,
 };
 
@@ -677,8 +677,7 @@ pub(crate) struct Merging {
     pub(crate) version: Arc<VersionMeta>,
     /// See [`VersionMeta::explained`].
     pub(crate) explained: bool,
-    /// See [`CommitDelta::own_nodes`].
-    pub(crate) own_nodes: Vec<Handle>,
+    pub(crate) own: Own,
 }
 
 impl Merging {
@@ -687,7 +686,7 @@ impl Merging {
         Merging {
             version: version.inner.meta.clone(),
             explained: false,
-            own_nodes: Vec::new(),
+            own: Own::default(),
         }
     }
 }
@@ -2163,7 +2162,7 @@ impl Graph {
         let time = timestamp.or_else(|| parent.as_ref().and_then(|p| p.time()));
         let (merged, explained) = match self.merging.take() {
             Some(merging) => {
-                delta = delta.with_own_nodes(merging.own_nodes);
+                delta = delta.with_own(merging.own);
                 (Some(merging.version), merging.explained)
             }
             None => (None, false),

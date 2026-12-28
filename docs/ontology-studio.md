@@ -294,12 +294,11 @@ the media type of its format, `text/turtle`, `application/trig`, `application/n-
 
 **Reading an export back** gives the same triples and annotations in every format. A content digest also tells
 where a version keeps them, in edges or in triples and under which labels, as [the mapping](rdf.md#the-mapping)
-has it. What documents, updates and the decisions above make is kept as a reader keeps it, so the digest is
-that of the version. There are two exceptions. A merge or an undo puts together what its versions keep. If two
-of them have annotated one triple, the result can have one annotation in the edge and others in triples, where
-a reader has all of them in triples; the next update that concerns what is said about the triple puts that in
-order. And a text with entailments says more than the version: what is inferred about a blank node, for
-example, is a part of its description, from which a reader derives its label.
+has it. What documents, updates, the decisions above, merges and undos make is kept as a reader keeps it, so
+the digest is that of the version. There are two exceptions. Blank nodes about which exactly the same is said
+are numbered, and a merge that keeps only the second of two leaves it its number, where a reader has one node
+without a number. And a text with entailments says more than the version: what is inferred about a blank node,
+for example, is a part of its description, from which a reader derives its label.
 
 **Handles.** JavaScript does not collect what the engine holds. Versions and their three indexes
 live as long as the page. Everything else is released when it is done with, after an error too: the
@@ -501,10 +500,5 @@ assert rdf.parse(exported, "turtle").content_digest() == curated.content_digest(
   is an ordinary axiom to it.
 - **Conflict resolution** chooses a side for a triple as a whole, with its own annotations: what both sides
   have said cannot be combined in the page.
-- **A merge or an undo can keep an annotation that somebody has taken away.** The first annotation of a triple
-  is in its edge, and a second one moves both into triples. If an update on one branch deletes the first one
-  while another branch adds a second, the merge has both, without a conflict. And once there is a second one,
-  undoing the commit that annotated the triple first changes nothing. The engine compares edges and triples
-  one by one and does not see that the same annotation is in another place.
 - **Session only.** Versions live in the tab: reloading the page starts again from the bundle.
   The engine's [repositories](semantics.md#repositories) are not available in WebAssembly.

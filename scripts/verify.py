@@ -2216,6 +2216,26 @@ def profile_full(r: Runner, controls: bool = True) -> None:
         parse=campaign_counts,
         evidence=campaign,
     )
+    r.run(
+        "models of merges (400 histories of annotated triples each)",
+        [
+            "cargo",
+            "test",
+            "--release",
+            "--locked",
+            "-p",
+            "chronograph-core",
+            "--lib",
+            "--test",
+            "implied_nodes",
+            "--",
+            "merges_of_annotated_triples",
+            "versions_of_rdf",
+        ],
+        env=dict(r.env, CHRONOGRAPH_PROPTEST_CASES="400"),
+        parse=cargo_test_counts,
+        timeout=LONG_STEP_LIMIT,
+    )
     if controls:
         # It takes about two hours, and each of its steps has a limit of its own.
         script = [sys.executable, ROOT / "scripts" / "mutation_controls.py"]

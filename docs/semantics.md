@@ -531,6 +531,12 @@ merged = cg.merge(one, two, implied_nodes=True)
 assert merged.edges() == [("b", "c", 1)] and merged.nodes() == ["b", "c"]
 ```
 
+In RDF, an annotation of a triple is an element, too. A version [keeps it](rdf.md#the-mapping) in the
+edge of its triple if it is the only one there, and as triples of its own if there are several. It is the
+same annotation in both places: it comes and goes by itself, and what is left is kept as loading it
+would keep it ([merging versions](rdf.md#merging-versions) has the rule for conflicts). A graph without
+triple terms has no such elements, and nothing else changes for it.
+
 For versions in which no node stands alone, like those that `rdf.load_into` and `sparql.update` make,
 this holds:
 
@@ -540,8 +546,8 @@ this holds:
   commit gives that of its parent.
 - `merge_changes(ours, theirs)` equals `diff(ours, merge(ours, theirs))`, and `apply_diff` of it on a
   branch of `ours` gives the merge or its conflicts, with the option in all three. What is in conflict
-  does not count for the nodes that it lists, nor does an edge that is to go although one of its
-  attributes is in conflict or was added meanwhile.
+  does not count for the nodes that it lists, nor does an edge of a simple graph that is to go although
+  one of its attributes is in conflict or was added meanwhile.
 
 Nodes that stand alone can make a difference between the two orders of a merge. One that `ours` has
 stays, and one that `theirs` has kept without its last edge goes with that edge.

@@ -2466,6 +2466,14 @@ MUTATIONS = [
         "conflicts_do_not_count_for_the_nodes_that_come_and_go",
         target="implied_nodes",
     ),
+    Mutation(
+        "a deleted annotation comes back if the other side has added a second one",
+        "crates/chronograph-core/src/rdf/annotations.rs",
+        "        .filter(|(label, _)| !base.contains_key(*label));\n    let notes = stay.chain(come);\n",
+        "        .filter(|(label, _)| !label.is_empty());\n    let notes = stay.chain(come);\n",
+        "annotations_are_merged_one_by_one_in_every_function",
+        target="implied_nodes",
+    ),
 ]
 
 CAMPAIGN_MUTANT = 1  # skipped decrease propagation
