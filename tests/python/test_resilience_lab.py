@@ -54,6 +54,8 @@ from resilience_lab import (  # noqa: E402
 )
 
 SMALL = lab.Params(
+    # Nothing else takes as long as this report. A suite with a part of its cases makes it for a smaller network.
+    density=1.0 if ONE_IN == 1 else 0.2,
     events=40,
     quarter_events=10,
     plan_events=12,
@@ -102,21 +104,18 @@ class ResilienceLab(unittest.TestCase):
         self.assertTrue(any(p["gain"] <= 0 for p in plan["projects"]))
 
     def test_runs_are_reproducible(self) -> None:
-        # The report takes longer than anything else. Only a suite with all of its cases makes it again.
-        params = SMALL if ONE_IN == 1 else dataclasses.replace(SMALL, density=0.1)
-        report = self.report if ONE_IN == 1 else lab.run(params)
         # Also in a process that has made other graphs in between, whose numbers are in the version IDs.
         cg.from_edges([("a", "b", 1)])
-        again = json.loads(json.dumps(lab.run(params)))
-        self.assertNotEqual(again["network"]["version_id"], report["network"]["version_id"])
-        self.assertEqual(lab.comparable(again), lab.comparable(report))
+        again = json.loads(json.dumps(lab.run(SMALL)))
+        self.assertNotEqual(again["network"]["version_id"], self.report["network"]["version_id"])
+        self.assertEqual(lab.comparable(again), lab.comparable(self.report))
         # What is left out is a matter of time or a lineage's number, and nothing else.
         again["quarters"][0]["version_id"] = again["quarters"][1]["version_id"]
-        self.assertNotEqual(lab.comparable(again), lab.comparable(report))
-        engine, solver = lab.comparable(report)["engine"], lab.comparable(report)["families"]["solver"]
-        times = {k for k in report["engine"] if re.search("(_us_|seconds|speedup)", k)}
-        self.assertEqual(report["engine"].keys() - engine.keys(), times)
-        self.assertEqual({k for k in report["families"]["solver"] if "seconds" not in k}, solver.keys())
+        self.assertNotEqual(lab.comparable(again), lab.comparable(self.report))
+        engine, solver = lab.comparable(self.report)["engine"], lab.comparable(self.report)["families"]["solver"]
+        times = {k for k in self.report["engine"] if re.search("(_us_|seconds|speedup)", k)}
+        self.assertEqual(self.report["engine"].keys() - engine.keys(), times)
+        self.assertEqual({k for k in self.report["families"]["solver"] if "seconds" not in k}, solver.keys())
 
     def test_reported_sample_sizes_are_the_ones_used(self) -> None:
         # The quarterly sample is capped at the whole sample for Python callers too, and the report
