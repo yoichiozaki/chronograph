@@ -2456,8 +2456,8 @@ order.
        random target of the test is compared with the same expression behind a `WITH`, where the check
        cannot see it.
 103. **SPARQL: data that is not RDF, results and limits (0.5, #468, #476, #478, #479, #481, #482,
-     #484, #485, #533, #536, #547, #549, #552, #553).** Two reviews found places where the engine did not
-     keep its own rules.
+     #484, #485, #533, #536, #547, #549, #552, #553, #693).** Two reviews found places where the engine did
+     not keep its own rules.
      - **Whoever reads triples minds what fits, and nothing else (#476, #478).** A workspace can hold edges
        that are no triples. `SELECT ?s` failed at one, while `ASK`, `COUNT(*)` and `SELECT ?o` took it for a
        triple. Attributes that are no annotation made patterns fail that had nothing to do with them, also
@@ -2517,6 +2517,18 @@ order.
        stays. A group has eight indexes at most, because each takes about as much memory as its solutions;
        after that, one over a part of the variables finds candidates, which are compared as before.
        Rejected: an index over each variable alone. Two common values can be a rare pair.
+     - **The constants of an `IN` are looked up (#693).** Every solution was compared with every item of the
+       list: 4,000 triples and 2,000 numbers took 2.4 s. The constants that stand side by side are one set
+       now, made when the query is compiled. One look says what a walk over them would: true, an error if none
+       is equal and one cannot be compared, or false. `=` compares two numbers in the wider type of the two,
+       so it is not transitive: an `xsd:float` can be equal to 16777216 and to 16777217. The set has each
+       number in its own type and in every wider one. The errors follow from one fact each. A literal of an
+       unknown datatype cannot be compared with any other literal, so it is enough to know that there is one.
+       A time without a zone cannot be compared with one that has a zone if they are near, so the nearest one
+       on each side tells. Variables and expressions between the constants are compared in their places,
+       because an error that ends the query, and the values of `RAND()`, depend on how far a walk gets.
+       Rejected: a join with the list, as for `VALUES`. It compares terms, so `1` would not find `1.0`, and
+       the solutions would come in the order of the list.
      - **A match that waits keeps its groups only as long as there is room (#482).** `a.*z|a` finds every
        `a`, but a `z` at the end would void them all, so they wait with the positions of their groups. The
        limit of 16 MiB counted the threads of the matcher only. Now it counts these positions too. If they do

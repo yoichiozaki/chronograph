@@ -12,7 +12,7 @@ use std::cmp::Ordering;
 use std::sync::Arc;
 
 use super::Boxed as Result;
-use super::algebra::{CExpr, Exists, PTerm};
+use super::algebra::{CExpr, Exists, Member, PTerm};
 use super::ast::{ArithOp, Builtin, CmpOp};
 use super::change::new_label;
 use super::eval::{Eval, Row};
@@ -41,9 +41,9 @@ impl From<Box<Error>> for Fail {
     }
 }
 
-type Er<T> = std::result::Result<T, Fail>;
+pub(super) type Er<T> = std::result::Result<T, Fail>;
 
-fn bad<T>() -> Er<T> {
+pub(super) fn bad<T>() -> Er<T> {
     Err(Fail::Expr)
 }
 
@@ -257,7 +257,7 @@ fn collapse(s: &str) -> &str {
 }
 
 /// A literal's value class for comparisons.
-enum Typed {
+pub(super) enum Typed {
     Num(Num),
     Str(String),
     Lang(String, String),
@@ -272,7 +272,7 @@ enum Typed {
     Resource,
 }
 
-fn typed(v: &View<'_>) -> Typed {
+pub(super) fn typed(v: &View<'_>) -> Typed {
     let l = match v {
         View::Lit(l) => l,
         View::Triple(id) => return Typed::Triple(id.to_string()),
@@ -310,7 +310,10 @@ fn typed(v: &View<'_>) -> Typed {
 }
 
 /// `A = B` for values of the supported datatypes; `same` says whether they are the same term, which
-/// decides for all others.
+/// decides for all others. ([`Constants`] says the same of a value and many constants at once, so what
+/// changes here changes there.)
+///
+/// [`Constants`]: super::constants::Constants
 fn equal_values(a: Typed, b: Typed, same: impl FnOnce() -> bool) -> Er<bool> {
     match (a, b) {
         (Typed::Num(x), Typed::Num(y)) => Ok(Num::compare(&x, &y) == Some(Ordering::Equal)),
@@ -451,7 +454,7 @@ fn days_from_civil(year: i64, month: u8, day: u8) -> i128 {
 }
 
 /// Seconds since 1970 in UTC (a value without time zone as if UTC) and the padded fraction.
-fn instant(v: &xsd::Value) -> (i128, String) {
+pub(super) fn instant(v: &xsd::Value) -> (i128, String) {
     let (date, h, m, s, frac) = match v {
         xsd::Value::DateTime(t) => (&t.date, t.hour, t.minute, t.second, t.fraction.to_string()),
         xsd::Value::Date(d) => (d, 0, 0, 0, String::new()),
@@ -551,11 +554,18 @@ impl Eval<'_> {
     }
 
     /// `a IN (list)` or, `negated`, `a NOT IN (list)`.
-    fn membership(&mut self, a: &CExpr, list: &[CExpr], negated: bool, row: &Row) -> Er<Val> {
+    fn membership(&mut self, a: &CExpr, list: &[Member], negated: bool, row: &Row) -> Er<Val> {
         let x = self.expr(a, row)?;
         let mut error = false;
-        for item in list {
-            match self.expr(item, row).and_then(|y| self.equal(&x, &y)) {
+        for member in list {
+            let found = match member {
+                Member::Expr(item) => self.expr(item, row).and_then(|y| self.equal(&x, &y)),
+                Member::Constants(constants) => {
+                    self.store.equated += 1;
+                    constants.contains(&self.id_of(&x))
+                }
+            };
+            match found {
                 Ok(true) => return Ok(Val::Bool(!negated)),
                 Ok(false) => {}
                 Err(Fail::Expr) => error = true,
@@ -664,6 +674,14 @@ impl Eval<'_> {
             Ok(v) => Ok(Some(self.intern_val(v))),
             Err(Fail::Expr) => Ok(None),
             Err(Fail::Hard(e)) => Err(e),
+        }
+    }
+
+    /// The node ID of a value.
+    fn id_of<'a>(&'a self, v: &Val) -> Cow<'a, str> {
+        match v {
+            Val::Id(t) => Cow::Borrowed(self.store.id(*t)),
+            other => Cow::Owned(node_id(other).expect("a computed value")),
         }
     }
 
@@ -803,6 +821,7 @@ impl Eval<'_> {
     /// (different value spaces are unequal), other terms by identity; two different literals
     /// of which one has an unsupported datatype (or an ill-typed form) are an error.
     fn equal(&mut self, a: &Val, b: &Val) -> Er<bool> {
+        self.store.equated += 1;
         // A term equals itself unless its value is NaN ("NaN"^^xsd:double and ^^xsd:float), also as
         // the object of a triple term.
         if let (Val::Id(x), Val::Id(y)) = (a, b)
@@ -822,11 +841,7 @@ impl Eval<'_> {
 
     /// `TRIPLE(s, p, o)`: an expression error if RDF has no such triple term.
     fn triple_value(&self, parts: &[Val]) -> Er<Val> {
-        let id = |v: &Val| match v {
-            Val::Id(t) => self.store.id(*t).to_owned(),
-            other => node_id(other).expect("a computed value"),
-        };
-        let [s, p, o] = [id(&parts[0]), id(&parts[1]), id(&parts[2])];
+        let [s, p, o] = [0, 1, 2].map(|i| self.id_of(&parts[i]));
         match triple_id([&s, &p, &o]) {
             Some(_) if nesting(&o) >= MAX_NESTING => Err(Fail::Hard(Box::new(too_deep()))),
             Some(id) => Ok(Val::Triple(id)),
