@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Side by side: thousands of what-if questions, by hand and with Chronograph</title>
+  <meta name="description" content="What if this road were closed? Two maps ask that about every road of a town, live in your browser: one with arrays and Dijkstra's algorithm, one with Chronograph. Both give the same answers, and one is done much sooner.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Side by side: thousands of what-if questions, by hand and with Chronograph">
+  <meta property="og:description" content="What if this road were closed? Two maps ask that about every road of a town, live in your browser. Both give the same answers, and one is done much sooner.">
+  <meta property="og:url" content="https://yoichiozaki.github.io/chronograph/demo/beside/">
+  <meta property="og:image" content="https://yoichiozaki.github.io/chronograph/assets/card.jpg">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="icon" href="../../assets/icon.svg" type="image/svg+xml" sizes="any">
+  <link rel="icon" href="../../assets/icon-48.png" type="image/png" sizes="48x48">
+  <link rel="apple-touch-icon" href="../../assets/icon-180.png">
+  <link rel="stylesheet" href="../../assets/style.css">
+  <link rel="stylesheet" href="app.css">
+</head>
+<body>
+<!-- header skip=app how=docs/alternatives.html -->
+<main class="beside" id="app" data-state="loading">
+  <section class="intro">
+    <h1>Side by side</h1>
+    <p>What if this road were closed: which places would the fire brigade reach later? Both maps ask that about
+      <strong>every road</strong> of the town, at the same time, here in your browser. The left one uses arrays and
+      Dijkstra's algorithm, written by hand. On the right, a closed road is a branch of the town, and the travel times
+      follow it. The answers are the same.</p>
+    <div class="controls">
+      <label>Town <select id="size">
+        <option value="40">2,792 roads</option>
+        <option value="100" selected>17,926 roads</option>
+        <option value="140">35,267 roads</option>
+        <option value="200">72,215 roads</option>
+      </select></label>
+      <button type="button" id="go">Pause</button>
+      <button type="button" id="again">Start again</button>
+    </div>
+  </section>
+
+  <section class="stage" aria-label="The two sides">
+    <figure data-way="hand">
+      <figcaption>
+        <h2>By hand</h2>
+        <p class="time"><b data-time>0.0 s</b> <span data-left></span></p>
+        <progress value="0" max="1" aria-label="Roads tried by hand"></progress>
+        <p class="tried" data-tried>&nbsp;</p>
+      </figcaption>
+      <div class="map"><canvas data-roads role="img" aria-label="Map of the town. A road is the brighter, the more its closure would delay the fire brigade."></canvas><canvas data-over aria-hidden="true"></canvas></div>
+    </figure>
+    <figure data-way="chronograph">
+      <figcaption>
+        <h2>Chronograph</h2>
+        <p class="time"><b data-time>0.0 s</b> <span data-left></span></p>
+        <progress value="0" max="1" aria-label="Roads tried with Chronograph"></progress>
+        <p class="tried" data-tried>&nbsp;</p>
+      </figcaption>
+      <div class="map"><canvas data-roads role="img" aria-label="The same map, drawn from the answers of Chronograph."></canvas><canvas data-over aria-hidden="true"></canvas></div>
+    </figure>
+    <div class="look">
+      <p class="verdict" id="verdict" role="status">Loading the engine…</p>
+      <div class="box">
+        <h2>The roads that matter most</h2>
+        <ol id="top"><li>They are known as soon as one side is done.</li></ol>
+      </div>
+      <div class="box">
+        <h2 id="road">Choose a road</h2>
+        <p id="effect">Click one on a map, or choose one from the list. Then close it for good: what matters most after that?</p>
+        <p><button type="button" id="close" hidden>Close it for good</button></p>
+        <ul id="closed" aria-label="Closed roads"></ul>
+      </div>
+    </div>
+  </section>
+
+  <ul class="legend" aria-label="Legend">
+    <li><i class="line untried"></i>not tried yet</li>
+    <li><i class="line none"></i>closing it changes nothing</li>
+    <li><i class="ramp"></i>delay of all places together: seconds to days</li>
+    <li><i class="dot station"></i>fire station</li>
+    <li><i class="dot later"></i>reached later without the chosen road</li>
+    <li><i class="dot never"></i>cut off</li>
+  </ul>
+
+  <section class="why">
+    <h2>Where the difference comes from</h2>
+    <p><strong>By hand</strong>, nothing says which places a closed road concerns. So the times to all of them are
+      computed again, for each road that is on some fastest way. The program skips the other roads, copies nothing
+      and keeps everything in arrays: faster it only gets with another method.</p>
+    <p><strong>Chronograph</strong> knows over which road each place is reached. It repairs the times behind the
+      closed road<span id="concerned"></span> and shares all the rest with the town as it is. In a small town that
+      gains nothing. The larger the town, the more it does.</p>
+    <p>Of course that method can be written by hand as well. Then it is yours to write and to get right, for closed
+      and for new roads, for distances and next for connections, flows, spanning trees, rules and queries. Chronograph has
+      them, checked against computations from scratch, and with versions to go back to, to compare and to merge.</p>
+    <p><a href="../../docs/alternatives.html">Compared with other tools</a> does this and eleven other jobs with NetworkX, igraph,
+      rustworkx, NetworKit, SciPy, Git, rdflib, Oxigraph and others, measures them, and says when to take another tool.</p>
+  </section>
+
+  <section class="code">
+    <h2>What it takes</h2>
+    <div class="columns">
+      <div><h3>By hand</h3><pre tabindex="0" aria-label="The program by hand"><code data-code="hand"></code></pre></div>
+      <div><h3>Chronograph</h3><pre tabindex="0" aria-label="The program with Chronograph"><code data-code="chronograph"></code></pre></div>
+    </div>
+  </section>
+</main>
+<footer class="foot">The town is invented; its size makes it. Each side runs in a thread of its own, and its time counts from the empty
+  town to the last road. The <a href="https://github.com/yoichiozaki/chronograph/tree/main/site/demo/beside">source of this page</a>
+  is small: can you make the left side faster?</footer>
+<script type="module" src="app.js"></script>
+</body>
+</html>

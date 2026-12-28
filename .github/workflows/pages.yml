@@ -52,6 +52,7 @@ jobs:
           node tests/wasm/smoke.mjs
           # Constellation's network on the engine, against independent computations.
           node tests/site/constellation.mjs
+          node tests/site/beside.mjs
           # The benchmarks of the demos refuse runs without work and wrong results.
           node tests/site/demo_benchmarks.mjs
           wait "$lab"
@@ -75,6 +76,7 @@ jobs:
           node tests/site/resilience_lab_browser.mjs build/site build/lab/*.json || failed=1
           node tests/site/ontology_studio_browser.mjs build/site || failed=1
           node tests/site/constellation_browser.mjs build/site || failed=1
+          node tests/site/beside_browser.mjs build/site || failed=1
           exit $failed
       # The site of a pull request, to look at: gh run download RUN --name site
       - if: always() && github.event_name == 'pull_request'

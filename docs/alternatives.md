@@ -82,6 +82,9 @@ assert closed.mode == "incremental" and routes.distance_to("harbor") == 9
 <!-- ALTERNATIVES scenarios:START -->
 <!-- ALTERNATIVES scenarios:END -->
 
+[See it live](https://yoichiozaki.github.io/chronograph/demo/beside/): a program written by hand and Chronograph close
+every road of a town, side by side in your browser.
+
 **Take the other tool** for a graph of a few thousand edges or a handful of scenarios (a copy is fast enough), and for
 changes that concern most of the graph ([where indexes do not pay](performance.md)).
 
@@ -184,7 +187,8 @@ sides mean, *reported* a conflict that is one, *refused* a conflict that is none
   the other side has deleted is none: the result has a link to nothing.
 - A merge of your own starts from the version that was merged last. After two branches have merged each other, there are two
   such versions, and with either of them a change that was taken back returns.
-- A database with foreign keys finds the link to nothing. The algorithms are elsewhere, though.
+- DoltLite, with a foreign key for each end of an edge, gets all six right. It is a database: whatever computes on the
+  graph is elsewhere, and starts again with the merged tables.
 
 **Here.** Nodes, edges and each attribute are merged by themselves, from what both sides have in common, however often
 they were merged before. Conflicts come as a list, with the values of both sides, and nothing has changed then:
@@ -546,8 +550,7 @@ SQL, and Pyodide runs NetworkX and igraph.
 each. None has versions. Pyodide first loads a Python of several megabytes.
 
 **Here.** [One WebAssembly module](wasm.md) without dependencies has everything of this page but repositories, and gives the
-same answers as in Python. [Side by side](https://yoichiozaki.github.io/chronograph/demo/beside/) runs two of the jobs
-above in your browser, both ways.
+same answers as in Python. The [demos](https://yoichiozaki.github.io/chronograph/demo/beside/) run on it.
 
 **Take the other tool** to draw graphs (sigma.js, Cytoscape.js); they go well with it.
 
