@@ -562,6 +562,8 @@ check("a curator's word takes the place of the former one, and the version is wh
     "nothing at all": `DELETE { ${axiom} . ?r ?p ?o } WHERE { ${about} ; ?p ?o }`,
     "reifiers that stand for themselves": `INSERT DATA { ${axiom} ~ <urn:claim> {| attr:provenance "erin" |} . _:both rdf:reifies ${term}, <<( <urn:s> <urn:p> <urn:o> )>> ; attr:provenance "fred" . _:cited rdf:reifies ${term} ; attr:provenance "gil" . <urn:doc> <urn:cites> _:cited }`,
     "a statement about the annotation": `INSERT { << ?r attr:provenance ?who >> attr:note "by hand" } WHERE { ${about} ; attr:provenance ?who }`,
+    "an annotation that a term in a term is about": `INSERT { <urn:doc> <urn:quotes> <<( <urn:a> <urn:says> <<( <urn:b> <urn:likes> ?r )>> )>> } WHERE { ${about} }`,
+    "an annotation deep within": `INSERT { <urn:doc> <urn:quotes> <<( <urn:a> <urn:says> <<( <urn:b> <urn:says> <<( ?r <urn:is> <urn:right> )>> )>> )>> } WHERE { ${about} }`,
   };
   const row = (version) => own.candidateTable(version).find((r) => r.source === TB && r.kind === "class");
   const statements = (says) => says.filter((x) => !x.startsWith(`<${RDF}reifies> `));

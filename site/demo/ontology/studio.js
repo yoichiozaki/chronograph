@@ -540,23 +540,28 @@ const WORD = SAID.map((name) => `<${ATTR}${name}>`);
 /** SPARQL for a pattern in a graph, `null` for the default graph. */
 const inGraph = (graph, pattern) => (graph === null ? pattern : `GRAPH ${exactText(graph, true)} { ${pattern} }`);
 
-/** A group of SPARQL that finds the own reifiers `?r` of the triples `?s ?q ?v` that `where` binds, in a graph:
- * blank nodes that are about one of them there and nothing else, and that nothing mentions. What they say is the
- * annotation of the triple, whether its edge can hold it (docs/rdf.md, "The mapping") or not, and goes with it.
- * A reifier with a name, or one that is about other triples too, stands for itself. */
-const ownReifiers = (where, graph = null) => {
+/** A pattern for triple terms with others in them, `levels` one within the other: their subjects are `?m1`, `?m2`
+ * and so on, and the object of the last one is `?n`. */
+const nested = (levels, i = 1) => `<<( ?m${i} ?y${i} ${i < levels ? nested(levels, i + 1) : "?n"} )>>`;
+
+/** A group of SPARQL that finds the own reifiers `?r` of the triples `?s ?q ?v` that `where` binds, in a graph of a
+ * version in which triple terms are `levels` deep: blank nodes that are about one of them there and nothing else,
+ * and that nothing mentions. What they say is the annotation of the triple, whether its edge can hold it
+ * (docs/rdf.md, "The mapping") or not, and goes with it. A reifier with a name, or one that is about other triples
+ * too, stands for itself. */
+const ownReifiers = (where, levels, graph = null) => {
   const about = (triple) => inGraph(graph, `?r <${REIFIES}> ${triple}`);
   const elsewhere = graph === null ? "GRAPH ?graph { ?r ?x ?y }" : `{ ?r ?x ?y } UNION { GRAPH ?graph { ?r ?x ?y } FILTER(?graph != ${exactText(graph, true)}) }`;
-  // Both ends of every triple that is a term: they are looked through once, and not for every reifier.
-  const inTerms = `${everyGraph("?a ?b <<( ?m ?y ?n )>>")} VALUES ?end { 0 1 } BIND(IF(?end = 0, ?m, ?n) AS ?r)`;
+  // Both ends of every triple that is a term, or in one: they are looked through once, and not for every reifier.
+  const ends = (level) => `{ ${everyGraph(`?a ?b ${nested(level)}`)} VALUES ?end { 0 1 } BIND(IF(?end = 0, ?m${level}, ?n) AS ?r) }`;
+  const inTerms = Array.from({ length: levels }, (_, i) => ends(i + 1)).join(" UNION ");
   return `{ SELECT DISTINCT ?r { ${where} ${about(`<<( ${ANY} )>>`)}
     FILTER(isBlank(?r) && NOT EXISTS { ${about("?t")} FILTER(!sameTerm(?t, <<( ${ANY} )>>)) } && NOT EXISTS { ${elsewhere} } && NOT EXISTS { ${everyGraph("?a ?b ?r")} })
     MINUS { ${inTerms} } } }`;
 };
 
 /** The operations of SPARQL that delete triples, as far as a version has them, with their own annotations. */
-const removing = (triples) =>
-  triples.length ? [`DELETE { ?r ?p ?o } WHERE { ${ownReifiers(`${rowsOf(triples)} ${ANY} .`)} ?r ?p ?o }`, `DELETE DATA { ${triples.map(spo).join(" . ")} }`] : [];
+const removing = (triples, levels) => [`DELETE { ?r ?p ?o } WHERE { ${ownReifiers(`${rowsOf(triples)} ${ANY} .`, levels)} ?r ?p ?o }`, `DELETE DATA { ${triples.map(spo).join(" . ")} }`];
 
 /** For merges and undos: what two sides have done with triples counts, and a term comes and goes with its
  * triples. For the engine a node is there until somebody removes it, unless it is told so. */
@@ -776,7 +781,8 @@ export class Studio {
   change(branch, { remove = [], add = [], accept = [] }, message, extra = {}) {
     const parent = this.head(branch);
     const adding = add.length ? [`INSERT DATA { ${add.map(spo).join(" . ")} }`] : [];
-    const operations = [...removing(remove), ...adding, ...accept.flatMap((c) => this.accepting(c, parent.version))];
+    const removed = remove.length ? removing(remove, this.nesting(parent.version)) : [];
+    const operations = [...removed, ...adding, ...accept.flatMap((c) => this.accepting(c, parent.version))];
     const summary = this.cg.call("sparql_update", { parent: parent.snapshot, update: operations.join(" ;\n"), message });
     return this.adopt(summary, parent, { branch, kind: "curation", ...extra });
   }
@@ -789,7 +795,7 @@ export class Studio {
     const triple = spo(tripleOf(c));
     const values = [`"${canonicalDouble(Number(c.confidence))}"^^<${XSD}double>`, ...["curator", c.curator].map((value) => termOfBinding({ type: "literal", value }))];
     const word = WORD.map((property, i) => `${property} ${values[i]}`).join(" ; ");
-    const statements = `${ownReifiers(rowsOf([tripleOf(c)]))} ?r ?p ?o`;
+    const statements = `${ownReifiers(rowsOf([tripleOf(c)]), this.nesting(version))} ?r ?p ?o`;
     const isWord = `?p IN (${WORD.join(", ")})`;
     const { own } = this.about(c, version);
     const authors = new Set(own.filter(([, property]) => WORD.includes(`<${property}>`)).map(([reifier]) => reifier));
@@ -861,6 +867,14 @@ RETURN id(t) AS triple, property, id(v) AS value ORDER BY triple, property, valu
     return beside;
   }
 
+  /** How many triple terms are one within the other in a version, at most; at least 1. */
+  nesting(version) {
+    const rec = this.record(version);
+    const holds = (levels) => this.query("sparql", version, `ASK { ${everyGraph(`?a ?b ${nested(levels)}`)} }`).rows[0][0];
+    if (!rec.nesting) for (rec.nesting = 1; holds(rec.nesting + 1); ) rec.nesting += 1;
+    return rec.nesting;
+  }
+
   /** Whether a version has a triple `[subject, predicate, object]` in the default graph. */
   holds(version, triple) {
     return this.query("sparql", version, `ASK { ${spo(triple)} }`).rows[0][0];
@@ -881,7 +895,7 @@ RETURN id(t) AS triple, property, id(v) AS value ORDER BY triple, property, valu
       const [rows, of] = [rowsOf(triples.map(([triple]) => triple)), new Map(triples.map(([triple, about]) => [tripleTerm(triple), about]))];
       const ask = (variables, pattern) => this.query("sparql", version, `SELECT ${variables} { ${pattern} } ORDER BY ${variables}`).rows;
       for (const triple of ask(ANY, `${rows} ${inGraph(graph, ANY)}`)) of.get(tripleTerm(triple)).holds = true;
-      const own = new Set(ask("?r", ownReifiers(rows, graph)).flat());
+      const own = new Set(ask("?r", ownReifiers(rows, this.nesting(version), graph)).flat());
       for (const [r, p, o, ...triple] of ask(`?r ?p ?o ${ANY}`, `${rows} ${inGraph(graph, `?r <${REIFIES}> <<( ${ANY} )>> ; ?p ?o`)}`)) {
         of.get(tripleTerm(triple))[own.has(r) ? "own" : "others"].push([r, p, o]);
       }
