@@ -1535,7 +1535,7 @@ import * as T from "./timeline.js";
         <div class="stats">
           ${stat(fmt(s.events), "reference events", "the worst ones and the worst of each kind")}
           ${stat(`${fmt(s.mean_single, 1)} → ${fmt(s.mean_multi, 1)}`, "mean unserved", "one commodity → families, pallets/day")}
-          ${stat(`${fmt(s.worse)} / ${fmt(s.events)}`, "events worse under families", `up to ${fmt1(s.max_gap)} pallets/day more (${pct(s.max_gap / demand, 1)} of demand)`)}
+          ${stat(`${fmt(s.worse)} / ${fmt(s.events)}`, "events worse under families", `the largest gap is ${fmt1(s.max_gap)} pallets/day (${pct(s.max_gap / demand, 1)} of demand)`)}
           ${stat(`${fmt(s.mean_single_after, 1)} → ${fmt(s.mean_multi_after, 1)}`, "with the plan", `${T.plural(s.worse_after, "event")} still worse`)}
         </div>
       </div>
@@ -1568,7 +1568,7 @@ import * as T from "./timeline.js";
       <div class="box">
         <h3>Solver</h3>
         <p class="small muted">${fmt(sol.solves)} exact multicommodity flows of ${fmt(sol.commodities)} commodities (family × delivery point) each: median ${fmt(sol.seconds_median, 2)} s
-          (${fmt(sol.seconds_total, 1)} s in all, at most ${fmt(sol.seconds_max, 2)} s), ${fmt1(sol.rounds_median)} pricing ${sol.rounds_median === 1 ? "round" : "rounds"}, ${fmt1(sol.columns_median)} paths and ${fmt1(sol.rows_median)} rows in the master problem (medians).
+          (${fmt(sol.seconds_total, 1)} s in all, the longest ${fmt(sol.seconds_max, 2)} s), ${fmt1(sol.rounds_median)} pricing ${sol.rounds_median === 1 ? "round" : "rounds"}, ${fmt1(sol.columns_median)} paths and ${fmt1(sol.rows_median)} rows in the master problem (medians).
           The floating-point simplex found an exactly optimal basis in ${fmt(sol.float_basis_exact)} of ${fmt(sol.solves)} solves (${fmt(sol.exact_pivots)} exact pivots in all); every result's value equals the bound its certificate proves.</p>
       </div>`;
     for (const tr of panel.querySelectorAll("tr[data-event]")) tr.addEventListener("click", () => go("events", Number(tr.dataset.event)));

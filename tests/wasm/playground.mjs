@@ -9,7 +9,7 @@ import { graphsIn, lacksAnother, nodeValues, pathEdges, template, visualize, vis
 import { decode, encode, float, Float64, load } from "../../site/playground/chronograph.js";
 import { APART, ARROW, edgeShape, freeAngle, freePlace, loopShape } from "../../site/playground/drawing.js";
 import { changeOf, describeEdit, freeKey, replay } from "../../site/playground/staging.js";
-import { compareValues, edgeKey, fieldText, formatCell, formatId, formatNumber, formatPretty, formatValue, largestFirst, parseInteger, parseJson, parseWeight, readText, sameValue, toNumber, truncate } from "../../site/playground/values.js";
+import { compareValues, edgeKey, fieldText, formatBound, formatCell, formatId, formatNumber, formatPretty, formatValue, largestFirst, parseInteger, parseJson, parseWeight, readText, sameValue, toNumber, truncate } from "../../site/playground/values.js";
 
 const path = process.argv[2] ?? "target/wasm32-unknown-unknown/wasm/chronograph_wasm.wasm";
 const cg = await load(await readFile(path));
@@ -220,6 +220,15 @@ check("exact distances label, sort and scale without rounding", () => {
   assert.equal(formatNumber(0.25), "0.2500");
   assert.equal(formatNumber(12345.678), "1.235e+4");
   cg.release([one.snapshot, two.snapshot], [index.index]);
+});
+check("a guaranteed bound is never shown smaller than it is", () => {
+  assert.deepEqual([1.004e-5, 1.006e-5, 1.01e-5, 1e-5, 9.991e-10, 0.25, 0].map(formatBound), ["1.01e-5", "1.01e-5", "1.01e-5", "1.00e-5", "1.00e-9", "2.50e-1", "0.00e+0"]);
+  const next = random(690);
+  for (let i = 0; i < 5000; i++) {
+    const x = (1 + (9 * next(2 ** 30)) / 2 ** 30) * 10 ** -next(300);
+    const shown = Number(formatBound(x));
+    assert.ok(shown >= x && shown <= 1.0101 * x, `${x} as ${formatBound(x)}`);
+  }
 });
 check("attributes of any size display without throwing", () => {
   const attrs = { count: 9007199254740992n, nested: { low: -9223372036854775808n, list: [9007199254740993n, -9007199254740993n] } };

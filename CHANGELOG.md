@@ -783,6 +783,7 @@ Versioned knowledge graphs, live queries and exact optimization
   had nodes with the names of all kinds of triads (#632). `hits` has a table of the authorities.
   A query marks the nodes and edges that it returns, those in lists included, and no longer a node whose
   ID only equals a text in the rows (#686).
+  The guaranteed error bound of a PageRank index is rounded up; it could be shown too small (#690).
   A graph that is shown as a whole stays so when the window changes its size or another version is
   viewed, and a table of the largest values no longer begins with NaN.
   Zooming out goes as far as the whole graph needs; below a scale of 0.1 it had zoomed in (#685).

@@ -5,7 +5,7 @@ import { emptyMarks, FEATURED, graphsIn, lacksAnother, needsAnother, nodeValues,
 import { ChronographError, load } from "./chronograph.js";
 import { ARROW, edgeShape, freeAngle, freePlace, loopShape } from "./drawing.js";
 import { changeOf, describeEdit, freeKey, noEdge, replay } from "./staging.js";
-import { compareValues, edgeKey, fieldText, formatCell, formatNumber, formatPretty, formatValue, isMap, largestFirst, parseInteger, parseJson, parseWeight, readText, toNumber, truncate } from "./values.js";
+import { compareValues, edgeKey, fieldText, formatBound, formatCell, formatNumber, formatPretty, formatValue, isMap, largestFirst, parseInteger, parseJson, parseWeight, readText, toNumber, truncate } from "./values.js";
 
 const $ = (id) => document.getElementById(id);
 const NS = "http://www.w3.org/2000/svg";
@@ -1625,7 +1625,7 @@ function logIndex(label, info) {
   $("index-log").prepend(h("li", {}, h("span", { class: `mode ${info.mode}` }, info.mode), ` v${info.version} — ${label}`,
     s.reason ? h("div", { class: "stats" }, `reason: ${s.reason}`) : null,
     h("div", { class: "stats" }, counters || "no work counters"),
-    info.error_bound !== undefined ? h("div", { class: "stats" }, `L1 error bound ${info.error_bound.toExponential(2)}`) : null));
+    info.error_bound !== undefined ? h("div", { class: "stats" }, `L1 error bound ${formatBound(info.error_bound)}`) : null));
 }
 
 /** What the live index maintains, in words. */

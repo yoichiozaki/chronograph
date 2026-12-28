@@ -1159,6 +1159,26 @@ await browserChecks(page, async (t) => {
   const stopped = await evaluate(`(() => { act.submit("#form-node", "remove", { node: "Hakata" }); const text = act.commit(); return [text, act.handles().indexes, $("#index-state").textContent, $("#legend").textContent]; })()`);
   check("an index that cannot follow stops, and the page says why", stopped[0].startsWith("Committed") && stopped[0].includes("stopped: SourceMissingError") && stopped[1] === 0 && stopped[2].startsWith("No index") && !stopped[3].includes("(index)"), JSON.stringify(stopped));
 
+  // --- A guaranteed bound is rounded up, or it would not be one.
+  const bounds = await evaluate(`(() => {
+    const kind = (value) => { $("#index-kind").value = value; $("#index-kind").dispatchEvent(new Event("change", { bubbles: true })); };
+    const { call } = chronograph;
+    let bound;
+    chronograph.call = (...request) => { const answer = call.apply(chronograph, request); bound = answer?.error_bound ?? bound; return answer; };
+    kind("pagerank");
+    const seen = all("#sample option").flatMap(({ value }) => {
+      act.sample(value);
+      return [() => $("#build-index").click(), () => { act.submit("#form-node", "add", { node: "one more", attrs: "" }); act.commit(); }].map((step) => {
+        step();
+        return [bound, $("#index-log li").textContent.match(/L1 error bound (.*)/)[1]];
+      });
+    });
+    delete chronograph.call;
+    kind("shortest_paths");
+    return seen;
+  })()`);
+  check("the bound of PageRank is shown rounded up", bounds.length > 10 && bounds.every(([bound, shown]) => Number(shown) >= bound && Number(shown) <= 1.0101 * bound), JSON.stringify(bounds));
+
   await marks(t);
   await answers(t);
 

@@ -2741,6 +2741,11 @@ order.
        asks for the others); a field in the public results of the Rust library (it would break who takes
        them apart, so a hidden function plans the statement again, which takes a few microseconds); and a
        note that the page marks whatever is called like a node (it would explain the defect, not end it).
+     - **A guaranteed bound is rounded up** (fourth review, #690), as in the reports of the benchmarks
+       (decision 109, #640). The page rounded the L1 bound of a PageRank index to the nearest three digits, and
+       for four of its ten samples promised more than the engine does. The bound of a search in the Resilience
+       Lab was rounded up already. The times and gaps that were measured there are the longest and the largest
+       now, where the page had said *at most* and *up to*.
 108. **A page has one place for each fact, and says what that place says (0.5, second and third review
      of the demos).** Decision 91 gave the parts of a page one source where they contradicted each other. The
      second review found the same defect one step further out: between the page and its worker, between
