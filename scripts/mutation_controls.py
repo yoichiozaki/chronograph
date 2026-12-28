@@ -147,6 +147,8 @@ RDF_XSD = "crates/chronograph-core/src/rdf/xsd.rs"
 RDF_WRITER = "crates/chronograph-core/src/rdf/writer.rs"
 RDF_TURTLE = "crates/chronograph-core/src/rdf/turtle.rs"
 JSONLD = "crates/chronograph-core/src/rdf/jsonld"
+RDF_XML = "crates/chronograph-core/src/rdf/xml.rs"
+RDF_RDFXML = "crates/chronograph-core/src/rdf/rdfxml.rs"
 STANDING = "crates/chronograph-core/src/query/standing/search.rs"
 STANDING_API = "crates/chronograph-core/src/query/standing/mod.rs"
 STANDING_STATE = "crates/chronograph-core/src/query/standing/state.rs"
@@ -2725,6 +2727,46 @@ MUTATIONS = [
         ".and_modify(|v| *v = Some(q))",
         "the_writer_keeps_shared_cells_and_self_references_explicit",
         target="jsonld",
+    ),
+    Mutation(
+        "RDF/XML entity expansion ignores the document budget (quadratic blowup)",
+        RDF_XML,
+        "        self.remaining_expansion -= val.len();\n",
+        "        let _ = val.len();\n",
+        "rdf::tests::entity_expansion_stops_billion_laughs_and_quadratic_blowup",
+        target="lib",
+    ),
+    Mutation(
+        "duplicate rdf:ID values under the same base are accepted",
+        RDF_RDFXML,
+        "        if !self.seen_ids.insert(iri.as_arc().clone()) {\n",
+        "        if false && !self.seen_ids.insert(iri.as_arc().clone()) {\n",
+        "rdf::tests::rdf_id_uniqueness_is_checked_per_resolved_base",
+        target="lib",
+    ),
+    Mutation(
+        "an anonymous blank node in RDF/XML takes a label used by rdf:nodeID further on",
+        RDF_RDFXML,
+        "            collect_g_numbers(self.text, &mut set);\n",
+        "",
+        "rdf::tests::rdfxml_generated_labels_avoid_document_and_entity_node_ids",
+        target="lib",
+    ),
+    Mutation(
+        "carriage returns in RDF/XML text are written unescaped (normalized to line feeds)",
+        RDF_XML,
+        "            '>' => out.push_str(\"&gt;\"),\n            '\\r' => out.push_str(\"&#xD;\"),\n",
+        "            '>' => out.push_str(\"&gt;\"),\n            '\\r' => out.push('\\r'),\n",
+        "rdf::tests::rdfxml_preserves_whitespace_and_canonical_xml_literals",
+        target="lib",
+    ),
+    Mutation(
+        'its:dir sets a base direction in RDF/XML without rdf:version="1.2"',
+        RDF_RDFXML,
+        "        matches!(self, RdfVersion::V12Basic | RdfVersion::V12)\n",
+        "        true\n",
+        "rdf::tests::rdf12_xml_constructs_follow_version_scoping",
+        target="lib",
     ),
 ]
 

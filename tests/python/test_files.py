@@ -29,6 +29,26 @@ ex:savanna a ex:Enclosure .
 """
 
 
+# An ontology as editors for ontologies write it.
+OWL = """<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE rdf:RDF [ <!ENTITY zoo "http://zoo/" > ]>
+<rdf:RDF xmlns="&zoo;" xmlns:zoo="&zoo;" xmlns:owl="http://www.w3.org/2002/07/owl#"
+         xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:rdfs="http://www.w3.org/2000/01/rdf-schema#">
+
+    <!-- Cats -->
+    <owl:Class rdf:about="&zoo;Lion">
+        <rdfs:subClassOf rdf:resource="&zoo;Cat"/>
+        <rdfs:label>lion</rdfs:label>
+    </owl:Class>
+
+    <!-- Others -->
+    <owl:Class rdf:about="&zoo;Bear">
+        <rdfs:label>bear</rdfs:label>
+    </owl:Class>
+</rdf:RDF>
+"""
+
+
 def run(*args: str | Path, status: int = 0, cwd: Path | None = None) -> tuple[str, str]:
     """The output and the messages of ``python -m chronograph``."""
     command = [sys.executable, "-m", "chronograph", *map(str, args)]
@@ -38,8 +58,8 @@ def run(*args: str | Path, status: int = 0, cwd: Path | None = None) -> tuple[st
     return done.stdout, done.stderr
 
 
-def document(text: str, format: str = "turtle") -> _files.Document:
-    return _files.Document("zoo.ttl", text.encode(), format)
+def document(text: str, format: str = "turtle", encoding: str = "utf-8") -> _files.Document:
+    return _files.Document("zoo", text.encode(encoding), format)
 
 
 def merged(ours: str, base: str, theirs: str, **options: object) -> tuple[str, list[str]]:
@@ -258,6 +278,68 @@ class Files(unittest.TestCase):
             "ex:g { ex:a ex:p ex:o . ex:b ex:p 'x' {| ex:q 1 |} . }\n{ ex:c ex:p ex:o }\nGRAPH ex:h {}\n"
         )
         self.assertEqual(len(blocks), 3)
+
+    def test_rdf_xml(self) -> None:
+        old, new = self.write("old.owl", OWL), self.write("new.owl", OWL.replace(">bear<", ">brown bear<"))
+        self.assertEqual(
+            run("text", old)[0].splitlines()[:2], [":Bear rdf:type owl:Class .", ':Bear rdfs:label "bear" .']
+        )
+        changes, _ = run("diff", old, new, status=1)
+        self.assertEqual(changes.splitlines(), ['- :Bear rdfs:label "bear" .', '+ :Bear rdfs:label "brown bear" .'])
+
+        def three(ours: str, theirs: str, base: str = OWL, encoding: str = "utf-8") -> tuple[bytes, list[str]]:
+            return _files.merge(*(document(text, "rdfxml", encoding) for text in (ours, base, theirs)))
+
+        # The text of both sides is kept where that says the merge, and written anew where it does not.
+        ours, theirs = OWL.replace(">lion<", ">the lion<"), OWL.replace(">bear<", ">brown bear<")
+        self.assertEqual(three(ours, theirs), (ours.replace(">bear<", ">brown bear<").encode(), []))
+        added = [
+            OWL.replace("</rdf:RDF>", f'    <owl:Class rdf:about="&zoo;{name}"/>\n</rdf:RDF>')
+            for name in ("Seal", "Wolf")
+        ]
+        data, conflicts = three(added[0], added[1])
+        self.assertEqual(conflicts, [])
+        classes = {t.subject for t in rdf.triples(rdf.parse(data, "rdfxml")) if t.object == rdf.OWL + "Class"}
+        self.assertEqual(classes, {f"http://zoo/{name}" for name in ("Lion", "Bear", "Seal", "Wolf")})
+        self.assertIn(b"<owl:Class ", data)
+        # A conflict stands in a comment, with what a comment cannot have taken apart.
+        data, conflicts = three(ours, OWL.replace(">lion<", ">king -- of beasts<"))
+        self.assertEqual(
+            conflicts, [':Lion rdfs:label: "lion" has become "the lion" in ours and "king -- of beasts" in theirs']
+        )
+        self.assertEqual(data.decode(), f"{ours}<!-- CONFLICT {conflicts[0].replace('--', '- -')} -->\n")
+        self.assertEqual(rdf.canonicalize(data, "rdfxml"), rdf.canonicalize(ours, "rdfxml"))
+        # Both sides have added the file, and one is in UTF-16.
+        self.assertEqual(three(OWL, OWL, base=""), (OWL.encode(), []))
+        wide = OWL.replace("UTF-8", "UTF-16")
+        data, conflicts = three(wide, wide.replace(">bear<", ">brown bear<"), wide, encoding="utf-16")
+        self.assertEqual((data.decode("utf-16"), conflicts), (wide.replace(">bear<", ">brown bear<"), []))
+        data, conflicts = _files.merge(
+            document(wide, "rdfxml", "utf-16"), document(OWL, "rdfxml"), document(theirs, "rdfxml")
+        )
+        self.assertEqual((rdf.canonicalize(data, "rdfxml"), conflicts), (rdf.canonicalize(theirs, "rdfxml"), []))
+
+    def test_json_ld(self) -> None:
+        base = """{
+  "@context": {"zoo": "http://zoo/", "label": "zoo:label", "near": {"@id": "zoo:near", "@type": "@id"}},
+  "@id": "zoo:leo",
+  "label": "Leo",
+
+  "near": "zoo:tina"
+}
+"""
+        old, new = self.write("old.jsonld", base), self.write("new.jsonld", base.replace('"Leo"', '"Leopold"'))
+        self.assertEqual(run("text", old)[0].splitlines(), ['zoo:leo zoo:label "Leo" .', "zoo:leo zoo:near zoo:tina ."])
+        changes, _ = run("diff", old, new, status=1)
+        self.assertEqual(changes.splitlines(), ['- zoo:leo zoo:label "Leo" .', '+ zoo:leo zoo:label "Leopold" .'])
+        ours, theirs = base.replace('"Leo"', '"Leopold"'), base.replace("zoo:tina", "zoo:bert")
+        data, conflicts = _files.merge(*(document(text, "jsonld") for text in (ours, base, theirs)))
+        self.assertEqual((data.decode(), conflicts), (ours.replace("zoo:tina", "zoo:bert"), []))
+        data, conflicts = _files.merge(*(document(text, "jsonld") for text in (ours, "", theirs)))
+        self.assertEqual(conflicts, [])
+        self.assertEqual(len(rdf.triples(rdf.parse(data, "jsonld"))), 4)
+        _, message = run("text", self.write("broken.jsonld", "{"), status=2)
+        self.assertIn("broken.jsonld: RDF syntax error at line 1", message)
 
     def test_files_that_are_no_graphs_are_merged_by_lines(self) -> None:
         broken = ZOO.replace("ex:tina a", "ex:tina a a")

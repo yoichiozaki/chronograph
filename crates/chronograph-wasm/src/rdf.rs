@@ -64,7 +64,7 @@ fn format(a: &Args, default: Option<&'static str>) -> Result<Format, ApiError> {
     };
     Format::from_name(name).ok_or_else(|| {
         ApiError::request(format!(
-            "{} must be \"ntriples\", \"nquads\", \"turtle\", \"trig\" or \"jsonld\", not {name:?}",
+            "{} must be \"ntriples\", \"nquads\", \"turtle\", \"trig\", \"rdfxml\" or \"jsonld\", not {name:?}",
             a.field("format")
         ))
     })
@@ -375,7 +375,7 @@ mod tests {
             ),
             (1, 34, 33)
         );
-        let e = err(&mut s, r#"{"op":"rdf_parse","data":"","format":"rdfxml"}"#);
+        let e = err(&mut s, r#"{"op":"rdf_parse","data":"","format":"rdfa"}"#);
         assert_eq!(text(get(&e, "name")), "RequestError");
         let e = err(&mut s, r#"{"op":"rdf_serialize","snapshot":99}"#);
         assert_eq!(text(get(&e, "name")), "HandleError");

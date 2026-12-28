@@ -624,9 +624,15 @@ check("RDF documents are appended with blank nodes of their own", () => {
   // The same document as a replacement leaves one person.
   const only = cg.call("rdf_commit", { parent: both.snapshot, format: "turtle", data: person("Ben") });
   assert.equal(only.nodes, ann.nodes);
+  const xml = cg.call("rdf_serialize", { snapshot: only.snapshot, format: "rdfxml", prefixes: { ex: "http://ex/" } }).data;
+  assert.ok(xml.includes("<rdf:RDF") && xml.includes("ex:name"));
+  const fromXml = cg.call("rdf_parse", { format: "application/rdf+xml", data: xml });
+  assert.equal(fromXml.digest, only.digest);
+  assert.throws(() => cg.call("rdf_parse", { format: "rdfxml", data: "<rdf:RDF>" }),
+    (e) => e.name === "RdfSyntaxError" && e.details.line === 1);
   assert.throws(() => cg.call("rdf_append", { parent: both.snapshot, format: "turtle", data: "_:person <http://ex/name> ." }),
     (e) => e.name === "RdfSyntaxError" && e.details.column === 27);
-  cg.release([ann.snapshot, both.snapshot, only.snapshot]);
+  cg.release([ann.snapshot, both.snapshot, only.snapshot, fromXml.snapshot]);
 });
 
 check("standing SPARQL moves with index_at, including ASK, row feeds and timelines", () => {

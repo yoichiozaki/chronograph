@@ -35,10 +35,12 @@ SUITES = [
     ("rdf-tests", "rdf/rdf11/rdf-n-quads"),
     ("rdf-tests", "rdf/rdf11/rdf-turtle"),
     ("rdf-tests", "rdf/rdf11/rdf-trig"),
+    ("rdf-tests", "rdf/rdf11/rdf-xml"),
     ("rdf-tests", "rdf/rdf12/rdf-n-triples"),
     ("rdf-tests", "rdf/rdf12/rdf-n-quads"),
     ("rdf-tests", "rdf/rdf12/rdf-turtle"),
     ("rdf-tests", "rdf/rdf12/rdf-trig"),
+    ("rdf-tests", "rdf/rdf12/rdf-xml"),
     ("rdf-canon", "tests"),
 ]
 

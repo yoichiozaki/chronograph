@@ -292,7 +292,7 @@ compiled into Chronograph or shipped in a wheel.
 
 | Directory | Source | Commit |
 |---|---|---|
-| `rdf-tests/rdf/rdf11/{rdf-n-triples,rdf-n-quads,rdf-turtle,rdf-trig}`, `rdf-tests/rdf/rdf12/{rdf-n-triples,rdf-n-quads,rdf-turtle,rdf-trig}` | <https://github.com/w3c/rdf-tests> | `d50a26826f57e04c356d5c30f47fc03125d2a370` (2026-12-21) |
+| `rdf-tests/rdf/rdf11/{rdf-n-triples,rdf-n-quads,rdf-turtle,rdf-trig,rdf-xml}`, `rdf-tests/rdf/rdf12/{rdf-n-triples,rdf-n-quads,rdf-turtle,rdf-trig,rdf-xml}` | <https://github.com/w3c/rdf-tests> | `d50a26826f57e04c356d5c30f47fc03125d2a370` (2026-12-21) |
 | `rdf-canon/tests` | <https://github.com/w3c/rdf-canon> | `5ffaaa13c0e19a2a2f9e60d0ecd9efaf3edab633` (2026-11-14) |
 
 `scripts/vendor_w3c_rdf.py` copied the manifests and the files they name as test actions and

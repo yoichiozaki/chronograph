@@ -10,6 +10,8 @@ that say what the merge says.
 
 from __future__ import annotations
 
+import codecs
+import html
 import json
 import re
 import subprocess
@@ -63,7 +65,9 @@ def _graph(document: Document, base: str | None, root: cg.Snapshot | None = None
     try:
         if document.format != _SNAPSHOT:
             work = cg.Graph(directed=True, multigraph=True) if root is None else root.branch()
-            rdf.load_into(work, document.data, document.format, base=base)
+            # Git gives an empty file for one that is not there, which is no document in XML and JSON.
+            empty = not document.data.strip()
+            rdf.load_into(work, b"" if empty else document.data, "nquads" if empty else document.format, base=base)
             return work.commit()
         own = cg.Snapshot.from_bytes(document.data)
         if root is None:
@@ -82,16 +86,52 @@ def _prefixes(*documents: Document) -> dict[str, str]:
     """The prefixes that the documents declare. The first one to use a name has it."""
     found: dict[str, str] = {}
     for document in documents:
-        if document.format not in ("turtle", "trig"):
-            continue
-        for block in _blocks(_decoded(document))[0]:
-            if declared := re.match(r"@?prefix\s*([^\s:]*):\s*<([^>]*)>", block.statement, re.IGNORECASE):
-                name, namespace = declared.groups()
-                try:
-                    found.setdefault(name, rdf.iri(namespace))
-                except cg.InvalidValueError:
-                    continue  # relative to a base
+        try:
+            declared = [*_DECLARED[document.format](_decoded(document))] if document.format in _DECLARED else []
+        except ValueError:
+            continue  # it is no text, or no JSON: reading the graph says so
+        for name, namespace in declared:
+            try:
+                found.setdefault(name, rdf.iri(namespace))
+            except cg.InvalidValueError:
+                continue  # relative to a base
     return found
+
+
+def _declared_in_turtle(text: str) -> Iterator[tuple[str, str]]:
+    for block in _blocks(text)[0]:
+        if declared := re.match(r"@?prefix\s*([^\s:]*):\s*<([^>]*)>", block.statement, re.IGNORECASE):
+            yield declared[1], declared[2]
+
+
+def _declared_in_xml(text: str) -> Iterator[tuple[str, str]]:
+    entities = {name: one or other for name, one, other in _ENTITY.findall(text)}
+    for name, one, other in _XMLNS.findall(text):
+        yield name, html.unescape(re.sub(r"&([^;&\s]+);", lambda m: entities.get(m[1], m[0]), one or other))
+
+
+def _declared_in_json(text: str) -> Iterator[tuple[str, str]]:
+    def items(value: object) -> list[object]:
+        return value if isinstance(value, list) else [value]
+
+    for node in items(json.loads(text)):
+        for context in items(node.get("@context")) if isinstance(node, dict) else []:
+            for name, term in context.items() if isinstance(context, dict) else ():
+                # What JSON-LD takes for a prefix by itself, or is told to.
+                if isinstance(term, str) and term.endswith((*":/?#[]@",)):
+                    yield name, term
+                elif isinstance(term, dict) and term.get("@prefix") is True:
+                    yield name, str(term.get("@id"))
+
+
+_ENTITY = re.compile(r"""<!ENTITY\s+([^\s%]+)\s+(?:"([^"]*)"|'([^']*)')\s*>""")
+_XMLNS = re.compile(r"""\sxmlns(?::([^\s=]+))?\s*=\s*(?:"([^"]*)"|'([^']*)')""")
+_DECLARED: Mapping[str, Callable[[str], Iterator[tuple[str, str]]]] = {
+    "turtle": _declared_in_turtle,
+    "trig": _declared_in_turtle,
+    "rdfxml": _declared_in_xml,
+    "jsonld": _declared_in_json,
+}
 
 
 def _shown(node: str, prefixes: Mapping[str, str]) -> str:
@@ -206,9 +246,12 @@ def merge(
             merged = _without(merged, lost)
     if shapes is not None:
         conflicts += _violations(shapes, left, right, merged, show)
-    data = _document(merged, ours, base, theirs, prefixes, iri).encode()
+    data = _document(merged, ours, base, theirs, prefixes, iri)
     if conflicts and ours.format in _STATEMENTS:
         data = "".join(f"# CONFLICT {line}\n" for line in conflicts).encode() + data
+    elif conflicts and ours.format == "rdfxml":
+        notes = "".join(f"<!-- CONFLICT {line.replace('--', '- -')} -->\n" for line in conflicts)
+        data = _encoded(_decoded(Document(ours.name, data, ours.format)).rstrip() + "\n" + notes, data)
     return Merged(data, conflicts)
 
 
@@ -317,13 +360,23 @@ def _violations(
 # --- writing ----------------------------------------------------------------------------------------
 
 
+_UTF16 = {codecs.BOM_UTF16_LE: "utf-16-le", codecs.BOM_UTF16_BE: "utf-16-be"}
+
+
 def _decoded(document: Document) -> str:
+    if document.format == "rdfxml" and document.data[:2] in _UTF16:
+        return document.data[2:].decode(_UTF16[document.data[:2]])
     return document.data.decode("utf-8-sig")
+
+
+def _encoded(text: str, like: bytes) -> bytes:
+    """The text as bytes, in the encoding of a file: UTF-8, unless it begins with a mark of UTF-16."""
+    return like[:2] + text.encode(_UTF16[like[:2]]) if like[:2] in _UTF16 else text.encode()
 
 
 def _document(
     merged: cg.Snapshot, ours: Document, base: Document, theirs: Document, prefixes: dict[str, str], iri: str | None
-) -> str:
+) -> bytes:
     """The merge as a text in the format of ``ours``: the first one that says it, of these: that of a side,
     that of a merge of lines, that of a merge of statements, and one that is written anew."""
     meant = rdf.canonicalize(merged)
@@ -335,11 +388,12 @@ def _document(
     for way in ways:
         try:
             text = way()
-            if text is not None and rdf.canonicalize(text, ours.format, base=iri) == meant:
-                return text
-        except cg.ChronographError:
+            data = b"" if text is None else _encoded(text, ours.data)
+            if text is not None and rdf.canonicalize(data, ours.format, base=iri) == meant:
+                return data
+        except (cg.ChronographError, UnicodeDecodeError):
             continue  # it is no document at all
-    return rdf.serialize(merged, ours.format, prefixes=prefixes)
+    return rdf.serialize(merged, ours.format, prefixes=prefixes).encode()
 
 
 def merge_lines(ours: Document, base: Document, theirs: Document) -> Merged | None:
@@ -362,7 +416,9 @@ def merge_lines(ours: Document, base: Document, theirs: Document) -> Merged | No
 
 def _merged_lines(ours: Document, base: Document, theirs: Document) -> str | None:
     merged = merge_lines(ours, base, theirs)
-    return merged.data.decode("utf-8-sig") if merged is not None and not merged.conflicts else None
+    if merged is None or merged.conflicts:
+        return None
+    return _decoded(Document(ours.name, merged.data, ours.format))
 
 
 class _Block(NamedTuple):

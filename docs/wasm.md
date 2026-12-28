@@ -227,7 +227,7 @@ digest, as the content is the same.
 | `generate` | `generator`, `args` ({}) | snapshot of a generated graph |
 | `to_bytes` | `snapshot` | `{data}`: the [snapshot format](format.md), base64 |
 | `from_bytes` | `data` | snapshot read from base64 bytes |
-| `rdf_parse` | `data` (an [RDF](rdf.md) document as text), `format` (`ntriples`, `nquads`, `turtle`, `trig`, `jsonld`), `base`, `message` (""), `timestamp`, `work_limit` | root snapshot of a new lineage (a directed multigraph) |
+| `rdf_parse` | `data` (an [RDF](rdf.md) document as text), `format` (`ntriples`, `nquads`, `turtle`, `trig`, `rdfxml`, `jsonld`), `base`, `message` (""), `timestamp`, `work_limit` | root snapshot of a new lineage (a directed multigraph) |
 | `rdf_parse_dataset` | `data`, `format`, `base` | `{quads: [[subject, predicate, object, graph], ...]}`: sorted distinct quads as node IDs without a snapshot; `null` for the default graph |
 | `rdf_commit` | `parent`, `data`, `format`, `base`, `message` (""), `timestamp`, `work_limit` | child of `parent` holding the document; its diff from `parent` is the triple-level change |
 | `rdf_append` | as for `rdf_commit` | child of `parent` with the document [added](rdf.md#the-mapping): the RDF merge, in which the document's blank nodes are new ones |

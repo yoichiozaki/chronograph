@@ -7,10 +7,10 @@
 //! node with two literal properties; every twentieth link carries an annotation with two literal
 //! values (folded into edge attributes). 200,000 entities give 1,090,000 triples.
 //!
-//! For N-Triples and Turtle it times, per repetition: parsing the document into quads
+//! For N-Triples, Turtle and RDF/XML it times, per repetition: parsing the document into quads
 //! (`parse_dataset`), parsing it into a snapshot (`parse`: quads, stable blank node labels,
 //! annotation folding and the bulk build of the multigraph) and serializing that snapshot back
-//! (`serialize`). The two snapshots must have equal content digests, and each must survive its
+//! (`serialize`). The snapshots must have equal content digests, and each must survive its
 //! own round trip; this is checked outside the timed blocks.
 //!
 //! The same snapshot is also built in other ways (`builds`): from the snapshot format
@@ -221,7 +221,7 @@ pub fn main(args: Vec<String>) -> Result<(Value, Option<String>), String> {
     let mut results = Vec::new();
     let mut digests = Vec::new();
     let (mut others, mut appended) = (Value::Null, Value::Null);
-    for format in [Format::NTriples, Format::Turtle] {
+    for format in [Format::NTriples, Format::Turtle, Format::RdfXml] {
         let text = rdf::write(&data, format, &prefixes).map_err(|e| e.to_string())?;
         let (mut quads_s, mut parse_s, mut write_s) = (Vec::new(), Vec::new(), Vec::new());
         let mut snapshot: Option<Snapshot> = None;
@@ -274,10 +274,12 @@ pub fn main(args: Vec<String>) -> Result<(Value, Option<String>), String> {
             "parse_quads_triples_per_s": n / q, "parse_snapshot_triples_per_s": n / p,
             "serialize_triples_per_s": n / w,
             "parse_quads_mb_per_s": text.len() as f64 / q / 1e6,
+            "parse_snapshot_mb_per_s": text.len() as f64 / p / 1e6,
+            "serialize_mb_per_s": written.len() as f64 / w / 1e6,
         }));
     }
-    if digests[0] != digests[1] {
-        return Err("N-Triples and Turtle gave different snapshots".into());
+    if !digests.windows(2).all(|w| w[0] == w[1]) {
+        return Err("N-Triples, Turtle and RDF/XML gave different snapshots".into());
     }
     Ok((
         json!({

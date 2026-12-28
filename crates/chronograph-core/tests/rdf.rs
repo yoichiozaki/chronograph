@@ -42,6 +42,7 @@ fn assert_round_trips(s: &Snapshot) {
             Format::NQuads,
             Format::Turtle,
             Format::TriG,
+            Format::RdfXml,
         ]
     };
     for &f in formats {
@@ -1428,6 +1429,24 @@ fn check_dataset(d: &Dataset) -> Result<(), String> {
             return Err(format!("{what} copy gave another snapshot\n{trig}\n{base}"));
         }
     }
+    let has_named = !d.graph_names().is_empty();
+    let has_forbidden_xml_char = base.contains("\\u0000") || base.contains("\\uFFFE");
+    match rdf::serialize(&s, Format::RdfXml, &Prefixes::new()) {
+        Ok(xml) if !has_named && !has_forbidden_xml_char => {
+            let from_xml = rdf::parse(&xml, Format::RdfXml, &ParseOptions::default(), "")
+                .map_err(|e| format!("RdfXml: {e}\n{xml}"))?;
+            if from_xml.content_digest() != s.content_digest() {
+                return Err(format!("RdfXml round trip changed the snapshot\n{xml}"));
+            }
+        }
+        Ok(xml) => {
+            return Err(format!(
+                "RdfXml accepted named graphs or forbidden XML 1.0 chars:\n{base}\n->\n{xml}"
+            ));
+        }
+        Err(Error::InvalidArgument(_)) if has_named || has_forbidden_xml_char => {}
+        Err(e) => return Err(format!("unexpected RdfXml error: {e}\n{base}")),
+    }
     Ok(())
 }
 
@@ -1615,6 +1634,8 @@ fn corpus() -> Vec<(String, Format)> {
         ("rdf11/rdf-trig", "trig", Format::TriG),
         ("rdf12/rdf-n-triples/syntax", "nt", Format::NTriples),
         ("rdf11/rdf-n-quads", "nq", Format::NQuads),
+        ("rdf11/rdf-xml/xmlbase", "rdf", Format::RdfXml),
+        ("rdf12/rdf-xml/eval", "rdf", Format::RdfXml),
     ] {
         let mut files: Vec<_> = std::fs::read_dir(root.join(dir))
             .unwrap()
@@ -1636,9 +1657,52 @@ fn corrupted_documents_fail_cleanly_with_positions() {
     let corpus = corpus();
     assert!(corpus.len() > 100);
     let pieces = [
-        "<", ">", "<<", "<<(", ")>>", ">>", "{|", "|}", "~", "\"", "'''", "\\u12", "@", "^^", "_:",
-        ":", ".", ";", ",", "[", "]", "(", ")", "{", "}", "#", "\n", "\r", " ", "é", "\u{0}", "1.",
-        "e9", "a", "PREFIX", "GRAPH",
+        "<",
+        ">",
+        "<<",
+        "<<(",
+        ")>>",
+        ">>",
+        "{|",
+        "|}",
+        "~",
+        "\"",
+        "'''",
+        "\\u12",
+        "@",
+        "^^",
+        "_:",
+        ":",
+        ".",
+        ";",
+        ",",
+        "[",
+        "]",
+        "(",
+        ")",
+        "{",
+        "}",
+        "#",
+        "\n",
+        "\r",
+        " ",
+        "é",
+        "\u{0}",
+        "1.",
+        "e9",
+        "a",
+        "PREFIX",
+        "GRAPH",
+        "<?xml",
+        "<!DOCTYPE",
+        "<!ENTITY",
+        "<![CDATA[",
+        "]]>",
+        "</",
+        "/>",
+        "&amp;",
+        "&#x",
+        "xmlns=",
     ];
     let mut rng = proptest::test_runner::TestRng::from_seed(
         proptest::test_runner::RngAlgorithm::ChaCha,
@@ -1670,7 +1734,7 @@ fn corrupted_documents_fail_cleanly_with_positions() {
                     _ => doc.truncate(at),
                 }
             }
-            for f in [*format, Format::Turtle, Format::NQuads] {
+            for f in [*format, Format::Turtle, Format::NQuads, Format::RdfXml] {
                 checked += 1;
                 let base = Some("http://example.org/base/");
                 match rdf::parse_dataset(&doc, f, base) {
@@ -1732,8 +1796,21 @@ fn random_bytes_never_panic() {
             Format::NQuads,
             Format::Turtle,
             Format::TriG,
-        ][n % 4];
-        if let Ok(text) = rdf::decode(&bytes) {
+            Format::RdfXml,
+        ][n % 5];
+        if format == Format::RdfXml {
+            if let Ok(text) = rdf::decode_xml(&bytes) {
+                let _ = rdf::parse(
+                    &text,
+                    format,
+                    &ParseOptions {
+                        base: Some("http://b/".into()),
+                        work_limit: None,
+                    },
+                    "",
+                );
+            }
+        } else if let Ok(text) = rdf::decode(&bytes) {
             let _ = rdf::parse(
                 text,
                 format,
@@ -1745,4 +1822,238 @@ fn random_bytes_never_panic() {
             );
         }
     }
+}
+
+#[test]
+fn rdfxml_constructs_utf16_and_readable_writer() {
+    for name in [
+        "rdfxml",
+        "rdf/xml",
+        "rdf-xml",
+        "xml",
+        "application/rdf+xml",
+        "RDF/XML",
+    ] {
+        assert_eq!(Format::from_name(name), Some(Format::RdfXml), "{name}");
+    }
+    for ext in ["rdf", "owl", "xml", "OWL"] {
+        assert_eq!(Format::from_extension(ext), Some(Format::RdfXml), "{ext}");
+    }
+    assert_eq!(Format::RdfXml.name(), "rdfxml");
+    assert!(!Format::RdfXml.has_datasets());
+
+    let doc = r#"<?xml version="1.0" encoding="utf-8"?>
+<!DOCTYPE rdf:RDF [
+  <!ENTITY owl "http://www.w3.org/2002/07/owl#">
+  <!ENTITY ex "http://example.org/">
+]>
+<!-- ontology header -->
+<?editor chronograph?>
+<rdf:RDF
+  xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+  xmlns:rdfs="http://www.w3.org/2000/01/rdf-schema#"
+  xmlns:owl="&owl;"
+  xmlns:ex="&ex;"
+  xmlns:its="http://www.w3.org/2005/11/its"
+  xml:base="http://example.org/ont"
+  rdf:version="1.2"
+  its:version="2.0">
+  <owl:Class rdf:ID="Flu" rdfs:label="Influenza">
+    <ex:arabic xml:lang="ar" its:dir="rtl"><![CDATA[إنفلونزا]]></ex:arabic>
+    <ex:code rdf:datatype="http://www.w3.org/2001/XMLSchema#integer">42</ex:code>
+    <ex:meta rdf:parseType="Resource">
+      <ex:note>inline resource</ex:note>
+    </ex:meta>
+    <ex:parts rdf:parseType="Collection">
+      <rdf:Description rdf:about="&ex;part1"/>
+      <ex:Part rdf:about="&ex;part2"/>
+    </ex:parts>
+    <ex:markup rdf:parseType="Literal"><div class="note"><br/></div></ex:markup>
+    <ex:causedBy rdf:resource="&ex;virus" rdf:annotationNodeID="ann1"/>
+    <ex:claims rdf:parseType="Triple">
+      <rdf:Description rdf:about="&ex;virus">
+        <ex:family rdf:resource="&ex;orthomyxo"/>
+      </rdf:Description>
+    </ex:claims>
+  </owl:Class>
+  <rdf:Description rdf:nodeID="ann1">
+    <ex:source>ICD-11</ex:source>
+  </rdf:Description>
+  <rdf:Seq rdf:about="&ex;seq">
+    <rdf:li>first</rdf:li>
+    <rdf:li>second</rdf:li>
+  </rdf:Seq>
+</rdf:RDF>
+"#;
+
+    let options = ParseOptions::default();
+    let s = rdf::parse(doc, Format::RdfXml, &options, "ont").unwrap();
+    let mut prefs = Prefixes::new();
+    prefs.insert("ex", EX).unwrap();
+    prefs.insert("unused", "http://unused.example/").unwrap();
+    let written = rdf::serialize(&s, Format::RdfXml, &prefs).unwrap();
+    assert!(
+        written.contains("<owl:Class rdf:about=\"http://example.org/ont#Flu\">"),
+        "{written}"
+    );
+    assert!(
+        written.contains("rdf:parseType=\"Collection\""),
+        "{written}"
+    );
+    assert!(written.contains("rdf:parseType=\"Resource\""), "{written}");
+    assert!(
+        written.contains("rdf:parseType=\"Literal\"><div class=\"note\"><br></br></div>"),
+        "{written}"
+    );
+    assert!(written.contains("rdf:parseType=\"Triple\""), "{written}");
+    assert!(written.contains("rdf:annotationNodeID="), "{written}");
+    assert!(
+        !written.contains("xmlns:unused="),
+        "unused prefix declared:\n{written}"
+    );
+    assert_eq!(
+        parse(&written, Format::RdfXml).content_digest(),
+        s.content_digest()
+    );
+
+    // UTF-16LE and UTF-16BE with BOM decode to the identical snapshot.
+    for big_endian in [false, true] {
+        let decl = if big_endian { "UTF-16BE" } else { "UTF-16LE" };
+        let u16_doc = doc.replacen("utf-8", decl, 1);
+        let mut raw = if big_endian {
+            vec![0xFE, 0xFF]
+        } else {
+            vec![0xFF, 0xFE]
+        };
+        for unit in u16_doc.encode_utf16() {
+            raw.extend_from_slice(&if big_endian {
+                unit.to_be_bytes()
+            } else {
+                unit.to_le_bytes()
+            });
+        }
+        let decoded = rdf::decode_xml(&raw).unwrap();
+        let from_u16 = rdf::parse(&decoded, Format::RdfXml, &options, "").unwrap();
+        assert_eq!(from_u16.content_digest(), s.content_digest());
+    }
+
+    // What RDF/XML cannot express fails upfront before writing anything.
+    for (bad_nt, needle) in [
+        (
+            "<http://ex/s> <http://ex/> <http://ex/o> .",
+            "no XML local name",
+        ),
+        (
+            "<http://ex/s> <http://ex/123> <http://ex/o> .",
+            "no XML local name",
+        ),
+        (
+            "<http://ex/s> <http://www.w3.org/1999/02/22-rdf-syntax-ns#Description> <http://ex/o> .",
+            "reserved RDF/XML syntax name",
+        ),
+        (
+            "<http://ex/s> <http://www.w3.org/1999/02/22-rdf-syntax-ns#li> <http://ex/o> .",
+            "reserved RDF/XML syntax name",
+        ),
+        (
+            "<http://ex/s> <http://ex/p> \"a\\u0000b\" .",
+            "XML 1.0 forbids",
+        ),
+    ] {
+        let bad_snap = parse(bad_nt, Format::NTriples);
+        let err = rdf::serialize(&bad_snap, Format::RdfXml, &Prefixes::new()).unwrap_err();
+        assert!(err.to_string().contains(needle), "{needle:?} not in {err}");
+    }
+}
+
+#[test]
+fn rdfxml_hostile_inputs_fail_or_finish_in_linear_time() {
+    // Deep XML nesting stops without stack recursion, both outside and inside XML literals.
+    let deep_nodes = format!(
+        "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" xmlns:ex=\"http://ex/\">{}{}</rdf:RDF>",
+        "<rdf:Description><ex:p>".repeat(150),
+        "</ex:p></rdf:Description>".repeat(150)
+    );
+    let e = rdf::parse_dataset(&deep_nodes, Format::RdfXml, None).unwrap_err();
+    assert!(matches!(e, Error::RdfSyntax { .. }), "{e}");
+
+    let deep_lit = format!(
+        "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" xmlns:ex=\"http://ex/\">\
+         <rdf:Description rdf:about=\"http://ex/s\"><ex:p rdf:parseType=\"Literal\">{}{}</ex:p></rdf:Description></rdf:RDF>",
+        "<a>".repeat(300),
+        "</a>".repeat(300)
+    );
+    assert!(matches!(
+        rdf::parse_dataset(&deep_lit, Format::RdfXml, None),
+        Err(Error::RdfSyntax { .. })
+    ));
+
+    // Broken UTF-8, odd-length UTF-16, unpaired surrogates, UTF-16 without BOM, external entities.
+    for bad_bytes in [
+        &b"<rdf:RDF>\xff</rdf:RDF>"[..],
+        &b"\xff\xfe<\x00r"[..],
+        &b"\xff\xfe\x00\xd8<\x00"[..],
+        &b"\xfe\xff\xdc\x00\x00<"[..],
+        &b"<\x00?\x00x\x00m\x00l\x00"[..],
+        &b"\x00\x00\xfe\xff"[..],
+    ] {
+        assert!(matches!(
+            rdf::decode_xml(bad_bytes),
+            Err(Error::RdfSyntax { .. })
+        ));
+    }
+    let ext_ent = r#"<!DOCTYPE rdf:RDF [ <!ENTITY xxe SYSTEM "file:///etc/passwd"> ]>
+        <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:ex="http://ex/">
+          <rdf:Description rdf:about="http://ex/s"><ex:p>&xxe;</ex:p></rdf:Description>
+        </rdf:RDF>"#;
+    assert!(matches!(
+        rdf::parse_dataset(ext_ent, Format::RdfXml, None),
+        Err(Error::RdfSyntax { .. })
+    ));
+
+    // Linear-time behavior on long attribute values, many namespaces, and many entities.
+    let long_val = "x".repeat(250_000);
+    let long_attr_doc = format!(
+        "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" xmlns:ex=\"http://ex/\">\
+         <rdf:Description rdf:about=\"http://ex/s\" ex:val=\"{long_val}\"/></rdf:RDF>"
+    );
+    assert_eq!(
+        rdf::parse_dataset(&long_attr_doc, Format::RdfXml, None)
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let ns_decls: String = (0..1_500)
+        .map(|i| format!(" xmlns:p{i}=\"http://ex/ns{i}#\""))
+        .collect();
+    let ns_attrs: String = (0..1_500).map(|i| format!(" p{i}:a=\"{i}\"")).collect();
+    let many_ns_doc = format!(
+        "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"{ns_decls}>\
+         <rdf:Description rdf:about=\"http://ex/s\"{ns_attrs}/></rdf:RDF>"
+    );
+    assert_eq!(
+        rdf::parse_dataset(&many_ns_doc, Format::RdfXml, None)
+            .unwrap()
+            .len(),
+        1_500
+    );
+
+    let ent_decls: String = (0..1_500)
+        .map(|i| format!("<!ENTITY e{i} \"http://ex/item{i}\">\n"))
+        .collect();
+    let ent_uses: String = (0..1_500)
+        .map(|i| format!("<ex:p rdf:resource=\"&e{i};\"/>"))
+        .collect();
+    let many_ent_doc = format!(
+        "<!DOCTYPE rdf:RDF [\n{ent_decls}]>\n\
+         <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" xmlns:ex=\"http://ex/\">\
+         <rdf:Description rdf:about=\"http://ex/s\">{ent_uses}</rdf:Description></rdf:RDF>"
+    );
+    assert_eq!(
+        rdf::parse_dataset(&many_ent_doc, Format::RdfXml, None)
+            .unwrap()
+            .len(),
+        1_500
+    );
 }

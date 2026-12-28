@@ -868,7 +868,7 @@ assert ("Tokyo", "Kobe") in found.added["reach"] and found.removed == {"reach": 
 
 ## RDF: `chronograph.rdf`
 
-`chronograph.rdf` reads and writes N-Triples, N-Quads, Turtle and TriG (RDF 1.2) and
+`chronograph.rdf` reads and writes N-Triples, N-Quads, Turtle, TriG and RDF/XML (RDF 1.2) and
 [JSON-LD 1.1](rdf.md#json-ld-11) (`jsonld`, `json-ld`, `application/ld+json`, `.jsonld`), and
 canonicalizes with RDFC-1.0. A document becomes a directed multigraph in which every triple is a
 parallel edge keyed by its predicate and literal-valued annotations are edge attributes; see
@@ -892,7 +892,7 @@ assert rdf.parse(rdf.serialize(flu, "nquads"), "nquads").content_digest() == flu
 | `rdf.parse_dataset(source, format=None, *, base=None, contexts=None, expand_context=None, rdf_direction=None)` | Quads as `Quad(subject, predicate, object, graph)` node IDs without a snapshot, in document order (JSON-LD: distinct, sorted). Blank nodes keep the document's labels; the others are `_:g0`, `_:g1`, ..., without the numbers the document uses. |
 | `rdf.load_into(graph, source, format=None, *, base=None, work_limit=None, contexts=None, expand_context=None, rdf_direction=None)` | Replace a directed multigraph workspace's content with a document, changing only what differs (one commit = the triple-level change). |
 | `rdf.append_into(graph, source, format=None, *, base=None, work_limit=None, contexts=None, expand_context=None, rdf_direction=None)` | Add a document to a directed multigraph workspace: the RDF merge, in which the document's blank nodes are new ones whatever their labels. All or nothing. |
-| `rdf.serialize(snapshot, format="turtle", *, prefixes=None, use_native_types=False, use_rdf_type=False, rdf_direction=None)` | Canonical N-Triples / N-Quads, Turtle / TriG with `prefixes` added to `rdf.PREFIXES`, or expanded [JSON-LD](rdf.md#json-ld-11) with optional native numbers and booleans, ordinary `rdf:type` and a direction mapping. |
+| `rdf.serialize(snapshot, format="turtle", *, prefixes=None, use_native_types=False, use_rdf_type=False, rdf_direction=None)` | Canonical N-Triples / N-Quads, readable Turtle / TriG / RDF/XML with `prefixes` added to `rdf.PREFIXES`, or expanded [JSON-LD](rdf.md#json-ld-11) with optional native numbers and booleans, ordinary `rdf:type` and a direction mapping. |
 | `rdf.from_rdflib(graph, *, message="", work_limit=None)`, `rdf.to_rdflib(snapshot, *, dataset=False)` | The snapshot of an `rdflib.Graph` or `rdflib.Dataset`, as `parse` makes it of the same RDF; an `rdflib.Graph`, or with `dataset=True` an `rdflib.Dataset` with the named graphs, of what a snapshot holds ([details](rdf.md#rdflib-graphs)). |
 | `rdf.canonicalize(source, format=None, *, base=None, hash="sha256", work_limit=None, contexts=None, expand_context=None, rdf_direction=None)` | RDFC-1.0 canonical N-Quads of a snapshot or a document. |
 | `rdf.triples(snapshot, graph=None)`, `rdf.quads(snapshot)`, `rdf.graphs(snapshot)`, `rdf.edge_key(predicate, graph=None)` | Triples of the default or a named graph; all quads; named graph names (`InvalidValueError` if a parallel edge that they read is [no triple](rdf.md#the-mapping)); the key of a triple's parallel edge. |

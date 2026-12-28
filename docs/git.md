@@ -29,7 +29,10 @@ and in the file `.gitattributes`:
 *.trig   merge=chronograph diff=chronograph
 *.nt     merge=chronograph diff=chronograph
 *.nq     merge=chronograph diff=chronograph
+*.owl    merge=chronograph diff=chronograph
+*.rdf    merge=chronograph diff=chronograph
 *.chrono merge=chronograph diff=chronograph
+*.jsonld diff=chronograph
 ```
 
 `.gitattributes` is committed with the files. The configuration is not, because it names a program to run, so
@@ -76,7 +79,8 @@ lines and on the terminal:
 # CONFLICT ex:leo ex:age: "7"^^xsd:integer has become "8"^^xsd:integer in ours and "9"^^xsd:integer in theirs
 ```
 
-Correct the value if need be, delete the comment, and `git add` the file. The options `--ours`, `--theirs` and
+Correct the value if need be, delete the comment, and `git add` the file. (In RDF/XML the comments are in the last
+lines, and JSON has none.) The options `--ours`, `--theirs` and
 `--union` (both values) of the command settle such conflicts by a rule, like those of `git merge-file`.
 
 **Shapes.** What two branches do can also be wrong together only: two addresses where one is allowed, or a link to
@@ -94,6 +98,10 @@ git config merge.chronograph.driver "python -m chronograph merge --shapes shapes
 3. the statements of the current branch, with those that the other one has added, changed or removed. Every
    statement stays as it was written, with its comments. Only one that both sides have changed is written anew;
 4. the whole graph written anew, with the prefixes of the files.
+
+RDF/XML and JSON-LD have no statements of their own in the text, so the third one is left out for them. A file
+that a program has written, in RDF/XML for example, loses nothing by that. JSON-LD does: what is written anew is
+its expanded form, without the context. So the configuration above uses the merge for the one and not for the other.
 
 If one of the files is no graph, because of a syntax error, say, Git's own merge of the lines is used, with its
 markers.

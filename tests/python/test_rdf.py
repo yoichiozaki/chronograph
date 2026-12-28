@@ -63,6 +63,20 @@ class Parsing(unittest.TestCase):
             path = pathlib.Path(tmp) / "doc.TTL"
             path.write_bytes(b"\xef\xbb\xbf" + doc.encode())
             self.assertEqual(rdf.parse(path).content_digest(), digest)
+            xml_text = rdf.serialize(s, "rdfxml", prefixes={"ex": EX})
+            for ext in (".rdf", ".OWL", ".xml"):
+                xml_path = pathlib.Path(tmp) / f"ont{ext}"
+                xml_path.write_text(xml_text, encoding="utf-8")
+                self.assertEqual(rdf.parse(xml_path).content_digest(), digest)
+            for encoding, bom in (("utf-16-le", b"\xff\xfe"), ("utf-16-be", b"\xfe\xff")):
+                u16_text = xml_text.replace('encoding="utf-8"', 'encoding="UTF-16"', 1)
+                u16_bytes = bom + u16_text.encode(encoding)
+                self.assertEqual(rdf.parse(u16_bytes, "rdfxml").content_digest(), digest)
+                u16_path = pathlib.Path(tmp) / f"ont-{encoding}.rdf"
+                u16_path.write_bytes(u16_bytes)
+                self.assertEqual(rdf.parse(u16_path).content_digest(), digest)
+            for alias in ("rdfxml", "rdf/xml", "rdf-xml", "xml", "application/rdf+xml", "RDF/XML"):
+                self.assertEqual(rdf.parse(xml_text, alias).content_digest(), digest)
             other = pathlib.Path(tmp) / "doc.txt"
             other.write_text(doc, encoding="utf-8")
             with self.assertRaisesRegex(cg.InvalidValueError, "extension"):
@@ -71,7 +85,7 @@ class Parsing(unittest.TestCase):
         with self.assertRaisesRegex(cg.InvalidValueError, "format is required"):
             rdf.parse(doc)
         with self.assertRaisesRegex(cg.InvalidValueError, "unknown RDF format"):
-            rdf.parse(doc, "rdfxml")
+            rdf.parse(doc, "rdfa")
         with self.assertRaises(TypeError):
             rdf.parse(42, "turtle")  # type: ignore[arg-type]
 
@@ -93,7 +107,7 @@ class Parsing(unittest.TestCase):
             f':b :p << :a :p :b >> .\n:a :p :b {{| :source "W3C" |}} .\n'
         )
         s = rdf.parse(doc, "turtle")
-        for fmt in ("ntriples", "nquads", "turtle", "trig"):
+        for fmt in ("ntriples", "nquads", "turtle", "trig", "rdfxml"):
             with self.subTest(fmt=fmt):
                 text = rdf.serialize(s, fmt)
                 self.assertEqual(rdf.parse(text, fmt).content_digest(), s.content_digest())
@@ -101,7 +115,7 @@ class Parsing(unittest.TestCase):
         for levels in (63, 64):
             term = "<<( <urn:s> <urn:p> " * levels + "<urn:o>" + " )>>" * levels
             deep = rdf.parse(f"_:x <urn:p> {term} .", "ntriples")
-            for fmt in ("ntriples", "nquads", "turtle", "trig"):
+            for fmt in ("ntriples", "nquads", "turtle", "trig", "rdfxml"):
                 with self.subTest(fmt=fmt, levels=levels):
                     text = rdf.serialize(deep, fmt)
                     self.assertEqual(rdf.parse(text, fmt).content_digest(), deep.content_digest())
@@ -132,6 +146,8 @@ class Parsing(unittest.TestCase):
             rdf.serialize(s, "ntriples")
         with self.assertRaisesRegex(cg.InvalidValueError, "N-Quads or TriG"):
             rdf.serialize(s, "turtle")
+        with self.assertRaisesRegex(cg.InvalidValueError, "N-Quads or TriG"):
+            rdf.serialize(s, "rdfxml")
 
     def test_parse_dataset_keeps_the_document(self) -> None:
         quads = rdf.parse_dataset(f"PREFIX : <{EX}>\n:s :p [ :q _:x ] .\n:g {{ :s :p :o }}\n", "trig")
@@ -179,11 +195,11 @@ class Parsing(unittest.TestCase):
         pieces = [
             *"<>\"'.:@()[]{}|~,;ab\\#1e-é \n",
             *("_:", "^^", "<http://x/>", "PREFIX", "@base", "<<", ">>", "<<(", ")>>", "{|", "|}", '"""'),
-            *("VERSION", "GRAPH", "\\u00", "true"),
+            *("VERSION", "GRAPH", "\\u00", "true", "<?xml", "<!ENTITY", "<rdf:RDF", "</rdf:RDF>", "&amp;"),
         ]
         for _ in range(400):
             text = "".join(rng.choice(pieces) for _ in range(rng.randrange(30)))
-            for fmt in ("ntriples", "nquads", "turtle", "trig"):
+            for fmt in ("ntriples", "nquads", "turtle", "trig", "rdfxml"):
                 try:
                     rdf.parse(text, fmt, base="http://base/")
                 except cg.RdfSyntaxError as e:
@@ -717,11 +733,13 @@ class AgainstRdflib(unittest.TestCase):
 
     def test_random_graphs(self) -> None:
         for seed in range(60):
-            g, turtle_safe = rdflib.Graph(), rdflib.Graph()
+            g, turtle_safe, xml_safe = rdflib.Graph(), rdflib.Graph(), rdflib.Graph()
             for triple, safe in self.random_triples(seed):
                 g.add(triple)
                 if safe:
                     turtle_safe.add(triple)
+                if "\u0000" not in str(triple[2]):
+                    xml_safe.add(triple)
             for source, fmt, name in ((g, "nt", "ntriples"), (turtle_safe, "turtle", "turtle")):
                 snapshot = rdf.parse(source.serialize(format=fmt), name)
                 for out, out_fmt in (("ntriples", "nt"), ("turtle", "turtle"), ("trig", "trig")):
@@ -729,6 +747,18 @@ class AgainstRdflib(unittest.TestCase):
                         back = rdflib.Graph()
                         back.parse(data=rdf.serialize(snapshot, out), format=out_fmt)
                         self.assert_isomorphic(_normalized(back), source, f"seed {seed}")
+            # Bidirectional RDF/XML oracle: rdflib -> chronograph and chronograph -> rdflib.
+            if seed % 3 == 0:
+                head = rdflib.BNode(f"list{seed}")
+                rdflib.collection.Collection(xml_safe, head, [rdflib.URIRef(f"{EX}item1"), rdflib.BNode(f"in{seed}")])
+                xml_safe.add((rdflib.URIRef(f"{EX}n0"), rdflib.URIRef(f"{EX}list"), head))
+            with self.subTest(seed=seed, format="rdfxml"):
+                rdflib_xml = xml_safe.serialize(format="xml")
+                from_theirs = rdf.parse(rdflib_xml, "rdfxml")
+                self.assert_isomorphic(rdf.to_rdflib(from_theirs), _normalized(xml_safe), f"rdflib->cg {seed}")
+                ours_xml = rdf.serialize(from_theirs, "rdfxml", prefixes={"ex": EX})
+                theirs_back = _rdflib_graph(ours_xml, "xml")
+                self.assert_isomorphic(theirs_back, _normalized(xml_safe), f"cg->rdflib {seed}")
 
     def test_graphs_and_datasets_cross_without_text(self) -> None:
         # The oracle is TriG, which the terms of rdflib write themselves.
@@ -1009,6 +1039,17 @@ class AgainstRdflib(unittest.TestCase):
                 self.assert_isomorphic(_rdflib_dataset(ours), _rdflib_dataset(result.read_bytes()), "expected result")
                 compared += 1
         self.assertEqual(compared, 143)
+
+    def test_w3c_rdfxml_evaluation_tests(self) -> None:
+        compared = 0
+        for action, path, result in self._manifest_entries("rdf/rdf11/rdf-xml", "TestXMLEval"):
+            with self.subTest(test=f"{path.parent.name}/{path.name}"):
+                assert result is not None
+                ours = rdf.serialize(rdf.parse(path, base=action), "ntriples")
+                expected = _rdflib_graph(result.read_bytes(), "nt", action)
+                self.assert_isomorphic(_rdflib_graph(ours, "nt"), expected, "expected result")
+                compared += 1
+        self.assertEqual(compared, 126)
 
     def test_w3c_n_triples_inputs_read_by_rdflib(self) -> None:
         compared, unreadable = 0, []

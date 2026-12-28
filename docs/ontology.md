@@ -1,8 +1,9 @@
 # Ontologies
 
 `chronograph.ontology` (Rust `chronograph_core::ontology`, WebAssembly
-[`ontology_*` operations](#webassembly)) works on ontologies held as [RDF](rdf.md) snapshots,
-so that every step of an integration is a commit:
+[`ontology_*` operations](#webassembly)) works on ontologies held as [RDF](rdf.md) snapshots (read
+natively from `.owl` / `.rdf` RDF/XML files, Turtle, TriG, N-Triples or N-Quads with
+`rdf.parse`), so that every step of an integration is a commit:
 
 - **Reasoning.** `ontology.reasoner(snapshot, profile)` computes the RDFS or OWL 2 RL/RDF
   entailments of a snapshot with built-in [Datalog](datalog.md) programs, decides subsumption and

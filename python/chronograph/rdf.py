@@ -1,5 +1,5 @@
-"""RDF interchange: read and write N-Triples, N-Quads, Turtle, TriG and JSON-LD 1.1, canonicalize with
-RDFC-1.0, and inspect the terms and triples a snapshot holds.
+"""RDF interchange: read and write N-Triples, N-Quads, Turtle, TriG, RDF/XML and JSON-LD 1.1, canonicalize
+with RDFC-1.0, and inspect the terms and triples a snapshot holds.
 
 A snapshot holds RDF as a directed multigraph: every subject and object is a node whose ID is
 the term's *node ID* (an IRI as it is, ``_:label`` for a blank node, the canonical N-Triples
@@ -129,24 +129,34 @@ PREFIXES: Mapping[str, str] = types.MappingProxyType(
 """The prefixes :func:`serialize`, :func:`expand` and :func:`compact` know without being told
 (read-only: pass others as ``prefixes``)."""
 
-Format: TypeAlias = Literal["ntriples", "nquads", "turtle", "trig", "jsonld"]
-"""A format name. Also accepted: ``nt``, ``n-triples``, ``nq``, ``n-quads``, ``ttl``, ``json-ld`` and the
-media types ``application/n-triples``, ``application/n-quads``, ``text/turtle``, ``application/trig``
-and ``application/ld+json`` (case-insensitive)."""
+Format: TypeAlias = Literal["ntriples", "nquads", "turtle", "trig", "rdfxml", "jsonld"]
+"""A format name. Also accepted: ``nt``, ``n-triples``, ``nq``, ``n-quads``, ``ttl``, ``rdf/xml``, ``rdf-xml``,
+``xml``, ``json-ld`` and the media types ``application/n-triples``, ``application/n-quads``, ``text/turtle``,
+``application/trig``, ``application/rdf+xml`` and ``application/ld+json`` (case-insensitive)."""
 JsonLdContext: TypeAlias = str | Mapping[str, object]
 """A JSON-LD context document as JSON text or a dictionary with an ``@context`` entry."""
 RdfDirection: TypeAlias = Literal["i18n-datatype", "compound-literal"]
 """Experimental JSON-LD 1.1 mappings of ``@direction`` to RDF."""
 Source: TypeAlias = str | bytes | bytearray | memoryview | os.PathLike[str]
-"""A document: its text (``str``), its UTF-8 bytes, or the path of a file (``os.PathLike``,
-for example :class:`pathlib.Path`; a plain ``str`` is always the text itself)."""
+"""A document: its text (``str``), its UTF-8 bytes (or UTF-16 with a byte order mark for RDF/XML),
+or the path of a file (``os.PathLike``, for example :class:`pathlib.Path`; a plain ``str`` is
+always the text itself)."""
 GraphSelection: TypeAlias = str | Iterable[str | None] | None
 """The graphs of a dataset that are read as one RDF graph: the default graph (``None``), the named
 graph with a node ID, or the union of several of them, with every triple once."""
 NativeValue: TypeAlias = str | bool | int | decimal.Decimal | float | datetime.date | datetime.datetime
 """The Python value of a literal (see :func:`value`)."""
 
-_EXTENSIONS = {".nt": "ntriples", ".nq": "nquads", ".ttl": "turtle", ".trig": "trig", ".jsonld": "jsonld"}
+_EXTENSIONS = {
+    ".nt": "ntriples",
+    ".nq": "nquads",
+    ".ttl": "turtle",
+    ".trig": "trig",
+    ".rdf": "rdfxml",
+    ".owl": "rdfxml",
+    ".xml": "rdfxml",
+    ".jsonld": "jsonld",
+}
 
 _V = TypeVar("_V")
 
@@ -211,7 +221,7 @@ def _read(source: Source, format: str | None) -> tuple[str | bytes | bytearray |
             if format is None:
                 raise InvalidValueError(
                     f"cannot tell the RDF format of {str(path)!r} from its extension "
-                    "(.nt, .nq, .ttl, .trig, .jsonld); pass format="
+                    "(.nt, .nq, .ttl, .trig, .rdf, .owl, .xml, .jsonld); pass format="
                 )
         return path.read_bytes(), format
     if format is None:
@@ -303,8 +313,8 @@ def parse(
 ) -> Snapshot:
     """The snapshot of an RDF document: the root of a new lineage (a directed multigraph),
     committed with ``message``. ``format`` may be omitted for a path with a known extension.
-    ``base`` resolves relative IRIs in Turtle, TriG and JSON-LD. ``work_limit`` bounds the RDFC-1.0 work
-    that labels blank nodes (default ``1_000_000 + 1_000`` per blank node).
+    ``base`` resolves relative IRIs in Turtle, TriG, RDF/XML and JSON-LD. ``work_limit`` bounds the
+    RDFC-1.0 work that labels blank nodes (default ``1_000_000 + 1_000`` per blank node).
 
     JSON-LD 1.1 never fetches a URL. Supply ``contexts`` (absolute URL to document with
     ``@context``, as a dict or JSON text), including any scoped or imported contexts.
@@ -328,9 +338,9 @@ def parse_dataset(
     rdf_direction: RdfDirection | None = None,
 ) -> list[Quad]:
     """The quads of an RDF document in document order, without building a snapshot. Blank
-    nodes keep the document's labels (Turtle and TriG label the others ``g0``, ``g1``, ...,
-    leaving out the numbers of labels that occur anywhere in the document), and annotations stay
-    reifying triples. JSON-LD expands the whole document first and returns distinct sorted
+    nodes keep the document's labels (Turtle, TriG and RDF/XML label the others ``g0``, ``g1``,
+    ..., leaving out the numbers of labels that occur anywhere in the document), and annotations
+    stay reifying triples. JSON-LD expands the whole document first and returns distinct sorted
     quads. Options and errors as for :func:`parse`."""
     data, fmt = _read(source, format)
     ld = _jsonld_read(contexts, expand_context, rdf_direction)
@@ -407,18 +417,21 @@ def serialize(
     rdf_direction: RdfDirection | None = None,
 ) -> str:
     """The RDF a snapshot holds, as text: canonical N-Triples or N-Quads (sorted lines,
-    byte-for-byte deterministic), readable Turtle or TriG, or expanded JSON-LD. ``prefixes``
-    (prefix → namespace) extend :data:`PREFIXES` in Turtle and TriG.
+    byte-for-byte deterministic), readable Turtle, TriG or RDF/XML, or expanded JSON-LD. ``prefixes``
+    (prefix → namespace) extend :data:`PREFIXES` in Turtle, TriG and RDF/XML, where only the
+    prefixes used are declared.
 
     In JSON-LD, ``use_native_types`` writes native booleans and numbers (which can change
     lexical forms and datatypes), ``use_rdf_type`` keeps ``rdf:type`` as a property instead of
     ``@type``, and ``rdf_direction`` recognizes the corresponding direction mapping.
-    Triple terms and RDF 1.2 directional strings have no JSON-LD 1.1 representation.
+    Triple terms and RDF 1.2 directional strings have no JSON-LD 1.1 representation, and RDF/XML
+    has none for some predicates and characters: both are refused.
 
-    :class:`~chronograph.InvalidValueError` for a snapshot RDF cannot represent (node
-    attributes, isolated nodes, weights other than 1, keys that are not predicate IRIs, literal
-    subjects, attribute values without a literal form) and for named graphs in N-Triples or
-    Turtle; :class:`~chronograph.GraphKindError` unless the snapshot is a directed multigraph.
+    :class:`~chronograph.InvalidValueError` for a snapshot RDF or the chosen format cannot
+    represent (node attributes, isolated nodes, weights other than 1, keys that are not predicate
+    IRIs, literal subjects, attribute values without a literal form, predicates without an XML
+    local name in RDF/XML, or named graphs in N-Triples, Turtle or RDF/XML);
+    :class:`~chronograph.GraphKindError` unless the snapshot is a directed multigraph.
     """
     native = _interop._switch("use_native_types", use_native_types)
     ordinary = _interop._switch("use_rdf_type", use_rdf_type)

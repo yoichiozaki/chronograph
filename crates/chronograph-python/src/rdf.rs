@@ -41,7 +41,7 @@ fn invalid(message: String) -> PyErr {
 fn format_arg(name: &str) -> PyResult<Format> {
     Format::from_name(name).ok_or_else(|| {
         invalid(format!(
-            "unknown RDF format {name:?} (expected \"ntriples\", \"nquads\", \"turtle\", \"trig\" or \"jsonld\")"
+            "unknown RDF format {name:?} (expected \"ntriples\", \"nquads\", \"turtle\", \"trig\", \"rdfxml\" or \"jsonld\")"
         ))
     })
 }
@@ -57,13 +57,35 @@ pub(crate) fn graph_names(graphs: &Graphs) -> GraphNames {
     graphs.iter().map(|g| g.map(str::to_owned)).collect()
 }
 
-/// The document: a `str`, or bytes-like data decoded as UTF-8.
-fn text_arg(py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<String> {
+enum RawText {
+    Str(String),
+    Bytes(Vec<u8>),
+}
+
+fn raw_arg(py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<RawText> {
     if let Ok(s) = data.cast::<PyString>() {
-        return Ok(s.to_str()?.to_owned());
+        return Ok(RawText::Str(s.to_str()?.to_owned()));
     }
-    String::from_utf8(buffer_bytes(py, data)?)
-        .map_err(|e| rdf_err(rdf::decode(e.as_bytes()).expect_err("invalid UTF-8")))
+    Ok(RawText::Bytes(buffer_bytes(py, data)?))
+}
+
+/// The document: a `str`, or bytes-like data decoded as UTF-8 (or UTF-16 with BOM for RDF/XML).
+fn text_and_format(
+    py: Python<'_>,
+    data: &Bound<'_, PyAny>,
+    format: &str,
+) -> PyResult<(String, Format)> {
+    let raw = raw_arg(py, data)?;
+    let fmt = format_arg(format)?;
+    let text = match raw {
+        RawText::Str(s) => s,
+        RawText::Bytes(bytes) if fmt == Format::RdfXml => rdf::decode_xml(&bytes)
+            .map(std::borrow::Cow::into_owned)
+            .map_err(rdf_err)?,
+        RawText::Bytes(bytes) => String::from_utf8(bytes)
+            .map_err(|e| rdf_err(rdf::decode(e.as_bytes()).expect_err("invalid UTF-8")))?,
+    };
+    Ok((text, fmt))
 }
 
 fn options(base: Option<String>, work_limit: Option<u64>) -> ParseOptions {
@@ -120,7 +142,7 @@ fn _rdf_parse(
     #[pyo3(from_py_with = arg::work_limit)] work_limit: Option<u64>,
     ld: Option<JsonLdRead>,
 ) -> PyResult<PySnapshot> {
-    let (text, format) = (text_arg(py, data)?, format_arg(format)?);
+    let (text, format) = text_and_format(py, data, format)?;
     let (options, message) = (options(base, work_limit), message.to_owned());
     let inner = py
         .compute(move || match jsonld(format, ld)? {
@@ -142,7 +164,7 @@ fn import_into(
     append: bool,
 ) -> PyResult<()> {
     let py = data.py();
-    let (text, format) = (text_arg(py, data)?, format_arg(format)?);
+    let (text, format) = text_and_format(py, data, format)?;
     graph
         .taken(py, |g| {
             py.compute(move || match (jsonld(format, ld)?, append) {
@@ -236,9 +258,8 @@ fn _rdf_canonicalize(
             .compute(move || rdf::canonicalize(&s, &options).map(|c| c.nquads().to_owned()))?
             .map_err(rdf_err);
     }
-    let format =
-        format_arg(format.ok_or_else(|| invalid("format is required for RDF text".into()))?)?;
-    let text = text_arg(py, source)?;
+    let format_str = format.ok_or_else(|| invalid("format is required for RDF text".into()))?;
+    let (text, format) = text_and_format(py, source, format_str)?;
     py.compute(move || {
         match jsonld(format, ld)? {
             Some(ld) => ld.parse_dataset(&text, base.as_deref())?,
@@ -262,7 +283,7 @@ fn _rdf_parse_quads<'py>(
     base: Option<String>,
     ld: Option<JsonLdRead>,
 ) -> PyResult<Bound<'py, PyList>> {
-    let (text, format) = (text_arg(py, data)?, format_arg(format)?);
+    let (text, format) = text_and_format(py, data, format)?;
     let quads = py.compute(move || {
         let mut out = Vec::new();
         let mut push = |q: &Quad| {

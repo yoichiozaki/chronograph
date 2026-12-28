@@ -328,3 +328,115 @@ ex:a ex:p ex:b ;
     let written = serialize(&snap(doc, Format::Turtle), Format::Turtle, &prefixes).unwrap();
     assert_eq!(written, doc);
 }
+
+#[test]
+fn entity_expansion_stops_billion_laughs_and_quadratic_blowup() {
+    // Classic exponential entity chain ("billion laughs").
+    let mut dtd = String::from("<!DOCTYPE rdf:RDF [\n  <!ENTITY lol0 \"lol\">\n");
+    for i in 1..=9 {
+        let prev = format!("&lol{};", i - 1);
+        dtd.push_str(&format!("  <!ENTITY lol{i} \"{}\">\n", prev.repeat(10)));
+    }
+    dtd.push_str("]>\n");
+    let laughs = format!(
+        "{dtd}<rdf:RDF xmlns:rdf=\"{RDF}\" xmlns:ex=\"http://ex/\">\
+         <rdf:Description rdf:about=\"http://ex/s\"><ex:p>&lol9;</ex:p></rdf:Description></rdf:RDF>"
+    );
+    assert!(matches!(
+        parse_dataset(&laughs, Format::RdfXml, None),
+        Err(Error::RdfSyntax { .. })
+    ));
+
+    // Quadratic blowup: one 32 KiB entity referenced 64 times (> 2 MiB > 1 MiB budget for small input).
+    let chunk = "a".repeat(32_768);
+    let refs = "&big;".repeat(64);
+    let blowup = format!(
+        "<!DOCTYPE rdf:RDF [ <!ENTITY big \"{chunk}\"> ]>\n\
+         <rdf:RDF xmlns:rdf=\"{RDF}\" xmlns:ex=\"http://ex/\">\
+         <rdf:Description rdf:about=\"http://ex/s\"><ex:p>{refs}</ex:p></rdf:Description></rdf:RDF>"
+    );
+    assert!(matches!(
+        parse_dataset(&blowup, Format::RdfXml, None),
+        Err(Error::RdfSyntax { .. })
+    ));
+}
+
+#[test]
+fn rdf_id_uniqueness_is_checked_per_resolved_base() {
+    let dup = format!(
+        "<rdf:RDF xmlns:rdf=\"{RDF}\" xmlns:ex=\"http://ex/\" xml:base=\"http://ex/doc\">\
+         <rdf:Description rdf:ID=\"same\"/>\
+         <rdf:Description rdf:about=\"http://ex/other\"><ex:p rdf:ID=\"same\">v</ex:p></rdf:Description>\
+         </rdf:RDF>"
+    );
+    assert!(matches!(
+        parse_dataset(&dup, Format::RdfXml, None),
+        Err(Error::RdfSyntax { .. })
+    ));
+
+    let distinct_bases = format!(
+        "<rdf:RDF xmlns:rdf=\"{RDF}\" xmlns:ex=\"http://ex/\">\
+         <rdf:Description xml:base=\"http://ex/one\" rdf:ID=\"same\" ex:p=\"1\"/>\
+         <rdf:Description xml:base=\"http://ex/two\" rdf:ID=\"same\" ex:p=\"2\"/>\
+         </rdf:RDF>"
+    );
+    let ds = parse_dataset(&distinct_bases, Format::RdfXml, None).unwrap();
+    assert_eq!(ds.len(), 2);
+}
+
+#[test]
+fn rdfxml_generated_labels_avoid_document_and_entity_node_ids() {
+    let doc = format!(
+        "<!DOCTYPE rdf:RDF [ <!ENTITY b1 \"g1\"> ]>\n\
+         <rdf:RDF xmlns:rdf=\"{RDF}\" xmlns:ex=\"http://ex/\">\
+           <rdf:Description><ex:p><rdf:Description/></ex:p></rdf:Description>\
+           <rdf:Description rdf:nodeID=\"g0\"><ex:q rdf:nodeID=\"&b1;\"/></rdf:Description>\
+         </rdf:RDF>"
+    );
+    let ds = parse_dataset(&doc, Format::RdfXml, None).unwrap();
+    assert_eq!(ds.blank_node_count(), 4, "{}", ds.to_nquads());
+}
+
+#[test]
+fn rdfxml_preserves_whitespace_and_canonical_xml_literals() {
+    let s = snap(
+        "<http://ex/s> <http://ex/p> \"a\\rb\\r\\nc\\td]]>e\" .\n\
+         <http://ex/s> <http://ex/q> \"<br/>\"^^<http://www.w3.org/1999/02/22-rdf-syntax-ns#XMLLiteral> .\n\
+         <http://ex/s> <http://ex/r> \"<br></br>\"^^<http://www.w3.org/1999/02/22-rdf-syntax-ns#XMLLiteral> .\n",
+        Format::NTriples,
+    );
+    let xml = serialize(&s, Format::RdfXml, &Prefixes::new()).unwrap();
+    assert!(xml.contains("rdf:parseType=\"Literal\"><br></br>"), "{xml}");
+    assert_eq!(
+        snap(&xml, Format::RdfXml).content_digest(),
+        s.content_digest()
+    );
+}
+
+#[test]
+fn rdf12_xml_constructs_follow_version_scoping() {
+    // Without rdf:version="1.2" (or "1.2-basic"), its:dir and parseType="Triple" do not apply.
+    let v11 = format!(
+        "<rdf:RDF xmlns:rdf=\"{RDF}\" xmlns:ex=\"http://ex/\" xmlns:its=\"http://www.w3.org/2005/11/its\" \
+           xml:lang=\"en\" its:version=\"2.0\" its:dir=\"rtl\">\
+           <rdf:Description rdf:about=\"http://ex/s\" ex:label=\"hi\">\
+             <ex:ignored rdf:parseType=\"Triple\">\
+               <rdf:Description rdf:about=\"http://ex/a\"><ex:p rdf:resource=\"http://ex/b\"/></rdf:Description>\
+             </ex:ignored>\
+           </rdf:Description>\
+         </rdf:RDF>"
+    );
+    let d11 = parse_dataset(&v11, Format::RdfXml, None).unwrap();
+    assert_eq!(
+        d11.to_nquads(),
+        "<http://ex/s> <http://ex/label> \"hi\"@en .\n"
+    );
+
+    let v12 = v11.replacen("<rdf:RDF ", "<rdf:RDF rdf:version=\"1.2\" ", 1);
+    let d12 = parse_dataset(&v12, Format::RdfXml, None).unwrap();
+    assert_eq!(
+        d12.to_nquads(),
+        "<http://ex/s> <http://ex/ignored> <<( <http://ex/a> <http://ex/p> <http://ex/b> )>> .\n\
+         <http://ex/s> <http://ex/label> \"hi\"@en--rtl .\n"
+    );
+}
