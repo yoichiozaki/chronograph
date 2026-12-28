@@ -25,7 +25,7 @@ env:
 jobs:
   verify:
     # The profiles of scripts/verify.py, part by part and side by side. Together these jobs run every part on Linux,
-    # and on Windows those whose result can be another one there; none runs twice on a system. macos.yml does the same
+    # and on Windows those whose result can be another one there, none of them twice on a system. macos.yml does the same
     # for macOS. Every OS/architecture tests every wheel family (the release checklist ships all three), with the
     # wheel that an installer would pick for the interpreter. tests/scripts/test_ci_matrix.py checks all of that.
     name: ${{ matrix.name }} (${{ matrix.os }})
@@ -59,11 +59,17 @@ jobs:
             os: windows-latest
             dist: wheels
             pythons: ["3.14t"]
-          - name: wheel for CPython 3.11 to 3.14
+          # (Two jobs build this wheel, because with four versions one of them would take longer than all others.)
+          - name: wheel for CPython 3.11 and 3.12
             id: wheels-abi3
             os: windows-latest
             dist: wheels
-            pythons: ["3.11", "3.12", "3.13", "3.14"]
+            pythons: ["3.11", "3.12"]
+          - name: wheel for CPython 3.13 and 3.14
+            id: wheels-abi3-new
+            os: windows-latest
+            dist: wheels
+            pythons: ["3.13", "3.14"]
           - name: wheels for CPython 3.11, 3.14t and 3.15
             id: wheels
             os: ubuntu-24.04-arm
@@ -179,10 +185,10 @@ jobs:
             build/dist
           if-no-files-found: warn
 
-  gpu:
-    # Runners have no GPU, so the kernels run on Mesa's lavapipe, a conformant software Vulkan
-    # driver: the same WGSL shaders, translated to SPIR-V, checked against the CPU library.
-    name: GPU kernels on software Vulkan (Mesa lavapipe)
+  gpu_msrv:
+    # Two short checks that are no parts of a profile. Runners have no GPU, so the kernels run on Mesa's lavapipe, a
+    # conformant software Vulkan driver: the same WGSL shaders, translated to SPIR-V, checked against the CPU library.
+    name: GPU kernels on software Vulkan (Mesa lavapipe), MSRV (Rust 1.88, chronograph-core)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -191,8 +197,10 @@ jobs:
           persist-credentials: false
       - name: Install Mesa's software Vulkan driver
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1
-      - name: Install pinned Rust toolchain (rust-toolchain.toml)
-        run: rustup toolchain install && rustup show active-toolchain
+      - name: Install pinned Rust toolchain (rust-toolchain.toml) and Rust 1.88.0
+        run: |
+          rustup toolchain install && rustup show active-toolchain
+          rustup toolchain install 1.88.0 --profile minimal
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: GPU tests (an adapter is required) and the benchmark on a small graph
         env:
@@ -201,18 +209,8 @@ jobs:
         run: |
           cargo test --locked --manifest-path crates/chronograph-gpu/Cargo.toml --target-dir target -- --nocapture
           cargo run --release --locked --manifest-path crates/chronograph-gpu/Cargo.toml --target-dir target --example gpu_bench -- 20000 100000
-
-  msrv:
-    name: MSRV (Rust 1.88, chronograph-core)
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install Rust 1.88.0
-        run: rustup toolchain install 1.88.0 --profile minimal
       - name: Build and test the core library with the MSRV
+        if: ${{ !cancelled() }}
         run: |
           cargo +1.88.0 build --locked -p chronograph-core
           cargo +1.88.0 test --locked -p chronograph-core --lib

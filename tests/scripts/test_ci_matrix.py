@@ -31,6 +31,8 @@ FAMILIES = {"abi3", "cp314t", "abi3t"}
 # wheel for CPython 3.13 is tested in the same way, with more packages to compare with (`numpy` in verify.python_tests).
 LINUX_ONLY = {"campaigns", "controls", "smoke", "coverage", "dependencies", "crate-tests"}
 IN_WHEELS = {"ffi"}
+# What two jobs of a system do. On Windows the four versions of this wheel would take longer than anything else.
+TWICE = {("windows-latest", "build abi3")}
 # How many jobs GitHub runs at a time for an account of the free plan.
 AT_A_TIME = 20
 
@@ -105,7 +107,7 @@ class Parts(unittest.TestCase):
             done.update((leg.os, part) for part in (*leg.full, *leg.dist) if part != "wheels")
             done.update((leg.os, version) for version in leg.wheels)
             done.update((leg.os, f"build {family}") for family in {verify.wheel_family(v) for v in leg.wheels})
-        self.assertEqual({what: times for what, times in done.items() if times > 1}, {})
+        self.assertEqual({what: times for what, times in done.items() if times > 1}, dict.fromkeys(TWICE, 2))
 
     def test_every_platform_tests_every_wheel_family(self) -> None:
         self.assertEqual({leg.os for leg in self.legs}, set(PLATFORMS))

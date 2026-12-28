@@ -666,16 +666,16 @@ run every part of the full and of the dist profile (`cargo-llvm-cov` 0.9.4 and `
 their release archives after a SHA-256 check), except for `ffi`, which the wheel for CPython 3.13 repeats with more
 packages to compare with. On Windows (MSVC) they run what can have another result there: lints, tests, optimized tests,
 documents, rustdoc and doc tests, wheels and the crate. No part runs twice on a system.
-The wheels are tested on CPython 3.11, 3.12, 3.13, 3.14, 3.15, 3.14t and 3.15t on Ubuntu and Windows, and on 3.11, 3.14t
-and 3.15 on Ubuntu arm64. A job builds a wheel once and tests it on every version that would install it. `macos.yml` has
-one job, which does what the ones for Windows do, for CPython 3.11, 3.14t, 3.15 and 3.15t on macOS arm64. So
-every OS/architecture builds and installs each wheel family (`cp311-abi3`, `cp314-cp314t`, `cp315-abi3.abi3t`) under a
-matching interpreter.
+The wheels are tested on CPython 3.11, 3.12, 3.13, 3.14, 3.15, 3.14t and 3.15t on Ubuntu and Windows, and on 3.11,
+3.14t and 3.15 on Ubuntu arm64. A job builds a wheel once and tests it on every version that would install it; only
+the `cp311-abi3` wheel for Windows is built by two jobs, which share its four versions. `macos.yml` has one job, which
+does what the ones for Windows do, for CPython 3.11, 3.14t, 3.15 and 3.15t on macOS arm64. So every OS/architecture
+builds and installs each wheel family (`cp311-abi3`, `cp314-cp314t`, `cp315-abi3.abi3t`) under a matching interpreter.
 
-Two more jobs of `ci.yml` are not parts of a profile: an MSRV job (Rust 1.88.0, `chronograph-core`), and `gpu`, which
-runs the GPU kernels' tests on Mesa's software Vulkan driver (lavapipe) with `CHRONOGRAPH_REQUIRE_GPU=1` and a small GPU
-benchmark. `pages.yml` builds the real `wasm32` module, runs it under Node.js, makes the site with the data of the demos
-and checks its pages in a browser; for `main` it deploys them.
+One more job of `ci.yml` does what is no part of a profile. It runs the GPU kernels' tests on Mesa's software Vulkan
+driver (lavapipe) with `CHRONOGRAPH_REQUIRE_GPU=1` and a small GPU benchmark, and builds and tests `chronograph-core`
+with the oldest Rust that it supports (1.88.0). `pages.yml` builds the real `wasm32` module, runs it under Node.js,
+makes the site with the data of the demos and checks its pages in a browser; for `main` it deploys them.
 
 GitHub runs twenty jobs at a time for the account, and the three workflows have twenty together, so no job of a push
 waits for another one. `tests/scripts/test_ci_matrix.py` checks all of that: the parts, the versions, the families and
