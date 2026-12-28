@@ -97,14 +97,28 @@ class CargoTest(unittest.TestCase):
         self.assertEqual(printed, {name: (0, f"begin {name}\nend {name}\n") for name in "ab"})
 
     def test_what_takes_long_is_named_with_what_it_has_printed(self) -> None:
-        shown = io.StringIO()
-        code = "import sys, time; print('so far', flush=True); time.sleep(1.5); print('the rest')"
-        with mock.patch.object(parallel_cargo_test, "PATIENCE", 0.25), contextlib.redirect_stdout(shown):
-            ((run, rest),) = run_all([self.python("slow", code)], 1)
-        self.assertRegex(shown.getvalue(), r"\[package slow has been running for \d s\]\n")
-        self.assertEqual(shown.getvalue().count("so far\n") + rest.count("so far\n"), 1)
-        self.assertTrue(rest.endswith("the rest\n"), rest)
-        self.assertEqual(run.code, 0)
+        go_on = self.root / "go on"
+
+        class Shown(io.StringIO):
+            def write(self, text: str) -> int:
+                if "so far" in text:
+                    go_on.touch()
+                return super().write(text)
+
+        code = """
+import pathlib, sys, time
+print("so far", flush=True)
+while not pathlib.Path(sys.argv[1]).exists():
+    time.sleep(0.01)
+print("the rest")
+"""
+        shown = Shown()
+        with mock.patch.object(parallel_cargo_test, "PATIENCE", 0.05), contextlib.redirect_stdout(shown):
+            ((run, rest),) = run_all([self.python("slow", code, str(go_on))], 1)
+        self.assertRegex(shown.getvalue(), r"\[package slow has been running for \d+ s\]\n")
+        # (It can end between a look at it and the look at what it has printed.)
+        lines = [line for line in (shown.getvalue() + rest).splitlines() if line and not line.startswith("[")]
+        self.assertEqual((run.code, lines), (0, ["so far", "the rest"]))
 
     def run_main(self, *arguments: str) -> tuple[int, str, list[str]]:
         """Runs the script with the cargo from above. Returns its code, its output and the calls of cargo."""
