@@ -94,7 +94,7 @@ trait Kind {
     /// What a composed path makes of one element: `(before, after)`.
     fn along(changes: &Composed, key: &Self::Key) -> Option<(Self::Value, Self::Value)>;
     /// Whether one of these commits, whose changes are `changed`, has changed the element.
-    fn is_among(changed: &Changed, commits: &[&Arc<VersionMeta>], key: &Self::Key) -> bool;
+    fn is_among(changed: &mut Changed, commits: &[&Arc<VersionMeta>], key: &Self::Key) -> bool;
     /// What a commit makes of one element: `(before, after)`.
     fn change(delta: &CommitDelta, key: &Self::Key) -> Option<(Self::Value, Self::Value)>;
     fn value(snapshot: &Snapshot, names: &NamesView, key: &Self::Key) -> Self::Value;
@@ -144,7 +144,7 @@ impl Kind for Nodes {
     fn along(changes: &Composed, key: &Handle) -> Option<(bool, bool)> {
         Self::composed(changes).get(key).copied()
     }
-    fn is_among(changed: &Changed, _: &[&Arc<VersionMeta>], key: &Handle) -> bool {
+    fn is_among(changed: &mut Changed, _: &[&Arc<VersionMeta>], key: &Handle) -> bool {
         Self::among(changed).contains(key)
     }
     fn change(delta: &CommitDelta, key: &Handle) -> Option<(bool, bool)> {
@@ -183,7 +183,7 @@ impl Kind for Weights {
     fn along(changes: &Composed, key: &Self::Key) -> Option<(Option<u64>, Option<u64>)> {
         Self::composed(changes).get(key).copied()
     }
-    fn is_among(changed: &Changed, _: &[&Arc<VersionMeta>], key: &Self::Key) -> bool {
+    fn is_among(changed: &mut Changed, _: &[&Arc<VersionMeta>], key: &Self::Key) -> bool {
         Self::among(changed).contains(key)
     }
     fn change(delta: &CommitDelta, key: &Self::Key) -> Option<(Option<u64>, Option<u64>)> {
@@ -223,7 +223,7 @@ impl Kind for NodeAttrs {
     fn along(changes: &Composed, key: &Self::Key) -> Option<(Option<Value>, Option<Value>)> {
         Self::composed(changes).get(key).cloned()
     }
-    fn is_among(changed: &Changed, _: &[&Arc<VersionMeta>], key: &Self::Key) -> bool {
+    fn is_among(changed: &mut Changed, _: &[&Arc<VersionMeta>], key: &Self::Key) -> bool {
         Self::among(changed).contains(key)
     }
     fn change(
@@ -269,7 +269,7 @@ impl Kind for EdgeAttrs {
     fn along(changes: &Composed, key: &Self::Key) -> Option<(Option<Value>, Option<Value>)> {
         Self::composed(changes).get(key).cloned()
     }
-    fn is_among(changed: &Changed, _: &[&Arc<VersionMeta>], key: &Self::Key) -> bool {
+    fn is_among(changed: &mut Changed, _: &[&Arc<VersionMeta>], key: &Self::Key) -> bool {
         Self::among(changed).contains(key)
     }
     fn change(
@@ -334,15 +334,15 @@ impl Kind for Notes {
     fn along(changes: &Composed, note: &Note) -> Option<(bool, bool)> {
         note.change(|edge| EdgeAttrs::along(changes, edge))
     }
-    fn is_among(changed: &Changed, commits: &[&Arc<VersionMeta>], note: &Note) -> bool {
+    fn is_among(changed: &mut Changed, commits: &[&Arc<VersionMeta>], note: &Note) -> bool {
         let folded = note.folded.iter().map(|(edge, _)| edge);
-        let mut edges = folded.chain(&note.reifies);
-        let mut own = commits.iter().filter(|version| version.merged.is_none());
-        edges.any(|edge| EdgeAttrs::among(changed).contains(edge))
-            && own.any(|version| {
-                poll();
-                Self::change(&version.delta, note).is_some_and(|(before, after)| before != after)
+        folded.chain(&note.reifies).any(|edge| {
+            let mut commits = changed.commits_of(commits, edge);
+            commits.any(|version| {
+                let change = Self::change(&version.delta, note);
+                change.is_some_and(|(before, after)| before != after)
             })
+        })
     }
     fn change(delta: &CommitDelta, note: &Note) -> Option<(bool, bool)> {
         note.change(|edge| EdgeAttrs::change(delta, edge))
@@ -645,6 +645,10 @@ struct Changed {
     anything: bool,
     /// How many commits have been read.
     read: usize,
+    /// The commits, by their positions, that have changed a parallel edge, and how many of them have been
+    /// read for that, which only annotations need ([`Changed::commits_of`]).
+    by_edge: HashMap<ParallelKey, Vec<usize>>,
+    indexed: usize,
 }
 
 impl Changed {
@@ -664,6 +668,23 @@ impl Changed {
             self.edge_attrs.extend(EdgeAttrs::keys(&version.delta));
         }
         self.read = commits.len();
+    }
+
+    /// The commits among these that have changed a parallel edge. A merge has no changes of its own.
+    fn commits_of<'c>(
+        &mut self,
+        commits: &'c [&Arc<VersionMeta>],
+        edge: &ParallelKey,
+    ) -> impl Iterator<Item = &'c VersionMeta> {
+        for (i, version) in commits.iter().enumerate().skip(self.indexed) {
+            poll_by(1 + version.delta.edge_attrs().len());
+            for edge in EdgeAttrs::keys(&version.delta).filter(|_| version.merged.is_none()) {
+                self.by_edge.entry(edge).or_default().push(i);
+            }
+        }
+        self.indexed = commits.len();
+        let found = self.by_edge.get(edge).into_iter().flatten();
+        found.map(|&i| &**commits[i])
     }
 }
 
@@ -714,8 +735,8 @@ impl<'a> Split<'a> {
     }
 
     /// Whether one of the commits read so far that only `side` contains has changed the element.
-    fn has<K: Kind>(&self, side: usize, key: &K::Key) -> bool {
-        let changed = &self.changed[side];
+    fn has<K: Kind>(&mut self, side: usize, key: &K::Key) -> bool {
+        let changed = &mut self.changed[side];
         changed.anything || K::is_among(changed, &self.walk.own[side], key)
     }
 
@@ -732,7 +753,7 @@ impl<'a> Split<'a> {
     }
 
     /// Whether it is known without another step that none has.
-    fn is_unchanged<K: Kind>(&self, side: usize, key: &K::Key) -> bool {
+    fn is_unchanged<K: Kind>(&mut self, side: usize, key: &K::Key) -> bool {
         self.walk.is_done(side) && !self.has::<K>(side, key)
     }
 }

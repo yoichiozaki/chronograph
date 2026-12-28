@@ -287,11 +287,13 @@ impl Graph {
     /// # Ok::<(), chronograph_core::Error>(())
     /// ```
     pub fn apply_diff_with(&mut self, changes: &GraphDiff, nodes: Nodes) -> Result<()> {
-        if nodes == Nodes::Implied && self.lineage.multi && self.is_directed() {
+        if nodes == Nodes::Implied && self.lineage.multi && self.is_directed() && !self.unlocked {
             let now = Reader::of_graph(self);
             let records = changes.edge_attr_changes.iter();
             let records = records.map(|(u, v, key, before, after)| ([u, v, key], [before, after]));
             if let Some(settled) = annotations::settle(records, &now, Vec::new()) {
+                // What is wrong with the change set must be said about the whole of it.
+                self.plan_multi(changes, nodes)?;
                 let mut changes = changes.clone();
                 settled.put_into(&mut changes, &now);
                 return self.apply_elements(&changes, nodes);

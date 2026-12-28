@@ -83,8 +83,8 @@ impl Statement {
             let (s, p, o) = (t.subject(), t.predicate(), t.object());
             return Statement::new(s.clone(), p.clone(), o.clone(), graph);
         }
-        if blank(u) || blank(v) || !known(&term_of(u, predicate, v)) || !iri::is_absolute(predicate)
-        {
+        let is_triple = !blank(u) && !blank(v) && iri::is_absolute(predicate);
+        if !is_triple || !known(&term_of(u, predicate, v)) {
             return None;
         }
         let [s, o] = [u, v].map(|id| Term::from_node_id(id).ok());
