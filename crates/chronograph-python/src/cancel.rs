@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use chronograph_core as core;
 use core::cancel::{self, CancelToken};
-use pyo3::exceptions::PyRuntimeError;
+use pyo3::exceptions::{PyAttributeError, PyRuntimeError};
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyDict, PyIterator, PyList, PyTuple, PyType};
@@ -380,9 +380,16 @@ pub(crate) fn items<'py>(
 pub(crate) fn entries<'py>(obj: &Bound<'py, PyAny>) -> PyResult<Option<Entries<'py>>> {
     let items = match obj.cast::<PyDict>() {
         Ok(dict) if !overrides_items(dict)? => dict.items().into_any(),
-        _ => match obj.getattr_opt("items")? {
-            Some(items) => items.call0()?,
-            None => return Ok(None),
+        _ => match obj.getattr("items") {
+            Ok(items) => items.call0()?,
+            // Its class can also have a property of this name, which fails.
+            Err(e)
+                if e.is_instance_of::<PyAttributeError>(obj.py())
+                    && !obj.get_type().hasattr("items")? =>
+            {
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
         },
     };
     Ok(Some(Entries(items.try_iter()?)))

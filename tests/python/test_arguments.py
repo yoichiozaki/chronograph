@@ -1047,6 +1047,19 @@ class Arguments(unittest.TestCase):
                 super().__init__(entries)
                 self.__dict__ = self
 
+        class Failing(collections.UserDict[Any, Any]):
+            @property
+            def items(self) -> Any:
+                raise failure
+
+        failure = AttributeError("not now")
+        for read in (
+            lambda: cg.Graph().add_node("a", Failing(x=1)),
+            lambda: algorithms.LinearProgram([1], [(Failing({0: 1}), "<=", 2)]),
+        ):
+            with self.assertRaises(AttributeError) as caught:
+                read()
+            self.assertIs(caught.exception, failure)
         for given, expected in ((Twice(x=1, y=2.5), {"x": 2, "y": 5.0}), (Open(items=1, x=2), {"items": 1, "x": 2})):
             g = cg.Graph()
             g.add_node("a", given)
