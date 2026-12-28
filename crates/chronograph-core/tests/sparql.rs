@@ -3793,6 +3793,300 @@ fn nan_is_not_equal_to_itself() {
     assert_eq!(select(&s, "SELECT * { ?s ?p ?x . ?t ?p ?x }").len(), 4);
 }
 
+/// Terms as a query writes them. Many of a line are equal to each other in some types only, or cannot be
+/// compared, or differ by little.
+const ALIKE: [&[&str]; 10] = [
+    &[
+        "<urn:a>",
+        "<urn:b>",
+        "'urn:a'",
+        "'a'",
+        "'b'",
+        "''",
+        "'a'@en",
+        "'a'@fr",
+        "'b'@en",
+        "'a'@en--ltr",
+        "'a'@en--rtl",
+    ],
+    &[
+        "true",
+        "false",
+        "'1'^^xsd:boolean",
+        "'0'^^xsd:boolean",
+        "'yes'^^xsd:boolean",
+        "'true'",
+        "1",
+    ],
+    &[
+        "1",
+        "1.0",
+        "1e0",
+        "'1'^^xsd:float",
+        "'01'^^xsd:integer",
+        "'1'^^xsd:byte",
+        "'+1.00'^^xsd:decimal",
+        "'1'",
+        "2",
+        "2.5",
+        "'300'^^xsd:byte",
+    ],
+    // Both zeros, no number, and numbers that are infinite in a narrower type.
+    &[
+        "0",
+        "0.0",
+        "0e0",
+        "-0e0",
+        "'-0'^^xsd:float",
+        "'NaN'^^xsd:float",
+        "'NaN'^^xsd:double",
+        "'INF'^^xsd:float",
+        "'INF'^^xsd:double",
+        "'-INF'^^xsd:double",
+        "1000000000000000000000000000000000000000",
+        "1e39",
+    ],
+    // Equal as floats or as doubles, but not in the wider types or as they are.
+    &[
+        "16777216",
+        "16777217",
+        "'16777216'^^xsd:float",
+        "16777216e0",
+        "16777217e0",
+        "9007199254740992",
+        "9007199254740993",
+        "9007199254740992e0",
+        "'9007199254740992'^^xsd:float",
+    ],
+    // On both sides of the middle between two floats, where rounding twice goes wrong.
+    &[
+        "0.1",
+        "0.1e0",
+        "'0.1'^^xsd:float",
+        "0.100000001490116119384765625",
+        "1.00000005960464478",
+        "1.00000005960464478e0",
+        "'1.0000001'^^xsd:float",
+        "'1'^^xsd:float",
+    ],
+    // One instant in three ways, and 14 hours from the local time in both directions, a little less and more.
+    &[
+        "'2024-01-01T12:00:00'^^xsd:dateTime",
+        "'2024-01-01T12:00:00.0'^^xsd:dateTime",
+        "'2024-01-01T12:00:00Z'^^xsd:dateTime",
+        "'2024-01-01T21:00:00+09:00'^^xsd:dateTime",
+        "'2024-01-01T12:00:00Z'^^xsd:dateTimeStamp",
+        "'2024-01-02T01:59:59.9Z'^^xsd:dateTime",
+        "'2024-01-02T02:00:00Z'^^xsd:dateTime",
+        "'2024-01-02T02:00:00.01Z'^^xsd:dateTime",
+        "'2023-12-31T22:00:00Z'^^xsd:dateTime",
+        "'2023-12-31T21:59:59.99Z'^^xsd:dateTime",
+        "'2024-01-05T00:00:00'^^xsd:dateTime",
+        "'2024-01-04T24:00:00'^^xsd:dateTime",
+        "'2024-13-01T00:00:00'^^xsd:dateTime",
+    ],
+    &[
+        "'2024-01-01'^^xsd:date",
+        "'2024-01-01Z'^^xsd:date",
+        "'2024-01-01+14:00'^^xsd:date",
+        "'2023-12-31-10:00'^^xsd:date",
+        "'2024-01-02'^^xsd:date",
+        "'2024-03-01'^^xsd:date",
+        "'2024-03-01Z'^^xsd:date",
+        "'2024-02-30'^^xsd:date",
+        "'2024-01-01T00:00:00'^^xsd:dateTime",
+    ],
+    // Without a known value.
+    &[
+        "'a'^^<urn:dt>",
+        "'b'^^<urn:dt>",
+        "'a'^^<urn:other>",
+        "'P1D'^^xsd:duration",
+        "'a'^^xsd:integer",
+        "'a'",
+        "<urn:a>",
+        "1",
+    ],
+    &[
+        "<<( <urn:a> <urn:p> 1 )>>",
+        "<<( <urn:a> <urn:p> 1e0 )>>",
+        "<<( <urn:a> <urn:q> 1 )>>",
+        "<<( <urn:a> <urn:p> 'NaN'^^xsd:double )>>",
+        "<<( <urn:a> <urn:p> 'a'^^<urn:dt> )>>",
+        "<<( <urn:a> <urn:p> 'b'^^<urn:dt> )>>",
+        "<<( <urn:b> <urn:p> 'b'^^<urn:dt> )>>",
+        "<<( <urn:a> <urn:p> '2024-01-01'^^xsd:date )>>",
+        "<<( <urn:a> <urn:p> '2024-01-01Z'^^xsd:date )>>",
+        "<<( <urn:a> <urn:p> <urn:a> )>>",
+        "<<( <urn:a> <urn:p> <<( <urn:a> <urn:p> 1 )>> )>>",
+        "<<( <urn:a> <urn:p> <<( <urn:a> <urn:p> 1.0 )>> )>>",
+        "<<( <urn:a> <urn:p> <<( <urn:a> <urn:p> 'a'^^<urn:dt> )>> )>>",
+        "'a'^^<urn:dt>",
+    ],
+];
+
+/// `IN` against its definition, a walk over the list: true at the first item that is equal, else an error if
+/// one comparison was one, else false.
+#[test]
+fn in_is_equality_with_one_item_after_the_other() {
+    const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
+    const COMPUTED: [&str; 15] = [
+        "?x + 0",
+        "?x * 1e0",
+        "-?x",
+        "xsd:float(?x)",
+        "xsd:boolean(?x)",
+        "xsd:dateTime(STR(?x))",
+        "STR(?x)",
+        "STRDT(STR(?x), <urn:dt>)",
+        "STRLANG(STR(?x), 'EN')",
+        "IRI(STR(?x))",
+        "DATATYPE(?x)",
+        "TRIPLE(<urn:a>, <urn:p>, ?x)",
+        "OBJECT(?x)",
+        "BNODE()",
+        "?unbound",
+    ];
+    const OTHERS: [&str; 9] = [
+        "?y",
+        "?y",
+        "?unbound",
+        "?y + 0",
+        "1 / 0",
+        "STR(?y)",
+        "COALESCE(?unbound, ?y)",
+        "TRIPLE(<urn:a>, <urn:p>, ?y)",
+        "?x",
+    ];
+    // Some of the terms are nodes of the data, and so is a blank node.
+    let pool = ALIKE.concat();
+    let nodes: Vec<&str> = pool.iter().step_by(5).copied().collect();
+    let doc = format!(
+        "PREFIX xsd: <{XSD}> <urn:s> <urn:x> {}, _:b ; <urn:y> _:b .",
+        nodes.join(", ")
+    );
+    let s = parse(&doc, Format::Turtle);
+    let mut rng = Rng(693);
+    // True, false and errors.
+    let mut outcomes = [0; 3];
+    for _ in 0..400 {
+        let alike = [(); 2].map(|()| ALIKE[rng.below(ALIKE.len())]);
+        let mut cell = || match rng.below(12) {
+            0 => "UNDEF",
+            1 | 2 => rng.pick(&pool),
+            k => rng.pick(alike[k % 2]),
+        };
+        let table: String = (0..50)
+            .map(|_| format!("({} {}) ", cell(), cell()))
+            .collect();
+        let pattern = format!(
+            "{{ VALUES (?x ?y) {{ {table} }} }} UNION {{ <urn:s> <urn:x> ?x ; <urn:y> ?y }}"
+        );
+        let left = match rng.below(2) {
+            0 => "?x",
+            _ => rng.pick(&COMPUTED),
+        };
+        let items: Vec<&str> = (0..[0, 1, 2, 3, 5, 8, 13, 40][rng.below(8)])
+            .map(|_| match rng.below(12) {
+                0 => rng.pick(&OTHERS),
+                1 => rng.pick(&pool),
+                k => rng.pick(alike[k % 2]),
+            })
+            .collect();
+        let list = items.join(", ");
+        let run = |select: &str, more: &str| -> Vec<Vec<Option<String>>> {
+            let q = format!("PREFIX xsd: <{XSD}> SELECT {select} {{ {pattern} {more} }}");
+            let r = sparql::query(&s, &q, &QueryOptions::default());
+            rows_of(r.unwrap_or_else(|e| panic!("{e}: {q}")))
+        };
+        let truth = |t: &Option<String>| t.as_ref().map(|t| t.starts_with("\"true\""));
+
+        let equal = |(i, item): (usize, &&str)| format!("BIND(({left}) = ({item}) AS ?e{i}) ");
+        let equal: String = items.iter().enumerate().map(equal).collect();
+        let names: String = (0..items.len()).map(|i| format!("?e{i} ")).collect();
+        let rows = run(
+            &format!("?x ?y ?left {names}"),
+            &format!("BIND({left} AS ?left) {equal}"),
+        );
+        let walk = |row: &Vec<Option<String>>| -> Option<bool> {
+            row[2].as_ref()?;
+            let mut error = false;
+            for equal in row[3..].iter().map(truth) {
+                match equal {
+                    Some(true) => return Some(true),
+                    Some(false) => {}
+                    None => error = true,
+                }
+            }
+            (!error).then_some(false)
+        };
+        let expected: Vec<Option<bool>> = rows.iter().map(walk).collect();
+
+        let both: Vec<[Option<bool>; 2]> = expected.iter().map(|b| [*b, b.map(|b| !b)]).collect();
+        let (is_in, is_not) = (
+            format!("{left} IN ({list})"),
+            format!("{left} NOT IN ({list})"),
+        );
+        for (select, bind) in [
+            (
+                "?in ?out".to_string(),
+                format!("BIND({is_in} AS ?in) BIND({is_not} AS ?out)"),
+            ),
+            (
+                format!("({is_in} AS ?in) ({is_not} AS ?out)"),
+                String::new(),
+            ),
+        ] {
+            let got = run(&select, &bind);
+            let got: Vec<[Option<bool>; 2]> =
+                got.iter().map(|r| [truth(&r[0]), truth(&r[1])]).collect();
+            for ((got, expected), row) in got.iter().zip(&both).zip(&rows) {
+                assert_eq!(got, expected, "{is_in} {bind}: {row:?}");
+            }
+            assert_eq!(got.len(), rows.len());
+        }
+        for (filter, passes) in [(&is_in, true), (&is_not, false)] {
+            let kept = rows
+                .iter()
+                .zip(&expected)
+                .filter(|(_, b)| **b == Some(passes));
+            let kept: Vec<&[Option<String>]> = kept.map(|(row, _)| &row[..2]).collect();
+            assert_eq!(run("?x ?y", &format!("FILTER({filter})")), kept, "{filter}");
+        }
+        for b in expected {
+            outcomes[b.map_or(2, |b| usize::from(!b))] += 1;
+        }
+    }
+    assert!(outcomes.iter().all(|&n| n > 3_000), "{outcomes:?}");
+}
+
+#[test]
+fn a_list_is_evaluated_up_to_the_first_equal_item() {
+    let s = parse("", Format::Turtle);
+    // `NOW()` without a time ends the query, and a call of `RAND()` changes the value of the next one.
+    let mut errors = 0;
+    for list in [
+        &["1", "NOW()"][..],
+        &["NOW()", "1"],
+        &["2", "NOW()", "1"],
+        &["2", "3", "NOW()"],
+        &["1", "RAND()"],
+        &["RAND()", "1"],
+        &["1 / 0", "2", "RAND()", "3", "RAND()", "1", "RAND()"],
+        &["2", "RAND()", "1 / 0"],
+    ] {
+        let run = |e: String| {
+            let q = format!("SELECT ({e} AS ?a) (RAND() AS ?b) {{}}");
+            sparql::query(&s, &q, &QueryOptions::default()).map(rows_of)
+        };
+        let equal: Vec<String> = list.iter().map(|item| format!("1 = {item}")).collect();
+        let found = run(format!("1 IN ({})", list.join(", ")));
+        assert_eq!(found, run(equal.join(" || ")), "{list:?}");
+        errors += usize::from(found.is_err());
+    }
+    assert_eq!(errors, 3);
+}
+
 #[test]
 fn regex_and_replace_are_xpath_functions() {
     let s = parse(

@@ -115,6 +115,18 @@ pub(crate) fn nesting(mut id: &str) -> usize {
     levels
 }
 
+/// The innermost object of a triple term, given its node ID, after the text that comes before it. Two triple
+/// terms with the same text there have the same subjects and predicates. Another term is its own innermost
+/// object, after nothing.
+pub(crate) fn innermost(id: &str) -> (&str, &str) {
+    let mut object = id;
+    while let Some([_, _, o]) = triple_parts(object) {
+        object = o;
+    }
+    let start = object.as_ptr() as usize - id.as_ptr() as usize;
+    (&id[..start], object)
+}
+
 /// The node ID of a term in which the blank nodes have the labels that `new` gives them; `None` if it
 /// gives none. Nothing asks whether the labels are valid ones.
 pub(crate) fn with_labels(id: &str, new: &mut dyn FnMut(&str) -> Option<String>) -> Option<String> {
@@ -613,6 +625,9 @@ pub(crate) struct Store {
     pub(crate) matched: u64,
     /// Work counter: pairs of solutions that joins and `MINUS` compared.
     pub(crate) compared: u64,
+    /// Work counter: how often `=` or `IN` compared a value with another one or looked it up in a set of
+    /// constants.
+    pub(crate) equated: u64,
     ticker: Ticker,
 }
 
@@ -649,6 +664,7 @@ impl Store {
             reserved: HashSet::new(),
             matched: 0,
             compared: 0,
+            equated: 0,
             ticker: Ticker::new(),
         }
     }
