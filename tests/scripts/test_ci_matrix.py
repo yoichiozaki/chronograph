@@ -157,7 +157,11 @@ class Site(unittest.TestCase):
         checks = {f"node tests/site/{p.name} build/site" for p in (ROOT / "tests" / "site").glob("*_browser.mjs")}
         self.assertGreaterEqual(len(checks), 3)
         # Some take more than the site.
-        self.assertLessEqual(checks, {" ".join(c.split()[:3]) for c in commands(pages["build"])})
+        run = commands(pages["build"])
+        self.assertLessEqual(checks, {" ".join(c.split()[:3]) for c in run})
+        # A page that fails hides none of the others, and the step fails in the end.
+        self.assertEqual({c for c in run if "_browser.mjs" in c and not c.endswith(" || failed=1")}, set())
+        self.assertIn("exit $failed", run)
         # Code of a pull request runs without the rights that a deployment has.
         self.assertNotRegex(pages["build"], r"permissions:|environment:|if: github.event_name == 'pull_request'")
         self.assertIn("    if: github.event_name != 'pull_request'\n", pages["deploy"])

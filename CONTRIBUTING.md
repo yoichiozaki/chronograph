@@ -35,7 +35,8 @@ that script after changing `Cargo.lock`.
    `-D warnings`, tests, Python lint), `--profile full`, and `--profile dist` for every interpreter. Run
    these at home only if the machine has nothing else to do: they keep all processors and many gigabytes
    of memory busy for ten minutes (`quick`) to an hour (`full`). `--pythons 3.13` narrows `dist` to one
-   interpreter.
+   interpreter. What CI has built can be fetched, too: `gh run download RUN --name site` gets the site from a
+   run of Pages, `--name evidence-dist-windows-latest-py3.13` the wheel and the logs from a run of CI.
 5. Python API changes: update `python/chronograph/_native.pyi` (the dist profile runs
    `mypy.stubtest` and `mypy --strict` over the tests and examples). The API reference on the
    documentation site is made from the stubs and the doc comments of the bindings

@@ -62,12 +62,22 @@ jobs:
         env:
           CHRONOGRAPH_REQUIRE_BROWSER: "1"
         run: |
-          node tests/site/docs_browser.mjs build/site
-          node tests/site/playground_browser.mjs build/site
-          node tests/site/demo_browser.mjs build/site
-          node tests/site/resilience_lab_browser.mjs build/site build/lab/*.json
-          node tests/site/ontology_studio_browser.mjs build/site
-          node tests/site/constellation_browser.mjs build/site
+          failed=0  # the pages after one that fails are looked at, too
+          node tests/site/docs_browser.mjs build/site || failed=1
+          node tests/site/playground_browser.mjs build/site || failed=1
+          node tests/site/demo_browser.mjs build/site || failed=1
+          node tests/site/resilience_lab_browser.mjs build/site build/lab/*.json || failed=1
+          node tests/site/ontology_studio_browser.mjs build/site || failed=1
+          node tests/site/constellation_browser.mjs build/site || failed=1
+          exit $failed
+      # The site of a pull request, to look at: gh run download RUN --name site
+      - if: always() && github.event_name == 'pull_request'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: site
+          path: build/site
+          if-no-files-found: ignore
+          retention-days: 7
       - if: github.event_name != 'pull_request'
         uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         with:
