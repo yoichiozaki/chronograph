@@ -6,6 +6,11 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use chronograph_core::{Graph, Snapshot};
 
+/// Without optimization the longest tests with random cases, which take five times as long then, do only
+/// one in this many. The cases are the same in every run, and the optimized tests do all of them
+/// (`cargo test --profile release-tests`).
+pub const ONE_IN: usize = if cfg!(debug_assertions) { 4 } else { 1 };
+
 /// Deterministic SplitMix64 generator (stable across platforms and versions).
 #[derive(Clone, Debug)]
 pub struct Rng(u64);

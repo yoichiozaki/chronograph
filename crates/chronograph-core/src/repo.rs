@@ -756,7 +756,7 @@ fn write_atomic(
                     // file system takes it from a clock that stands still for milliseconds.
                     let _ = file.set_modified(SystemTime::now());
                 }
-                file.sync_all()
+                flush(&file)
             });
             written.map_err(|e| io_error(&tmp, e))
         });
@@ -925,12 +925,21 @@ fn sync_dir(dir: &Path) -> Result<()> {
     try_sync_dir(dir).map_err(|e| io_error(dir, e))
 }
 
+/// Waits until a file is on the disk. No test can see that. The unit tests, which commit thousands of
+/// times, go without it; those in `tests/` run the library as it is.
+fn flush(file: &fs::File) -> io::Result<()> {
+    if cfg!(test) {
+        return Ok(());
+    }
+    file.sync_all()
+}
+
 /// [`sync_dir`] for callers that act on the kind of the error.
 fn try_sync_dir(dir: &Path) -> io::Result<()> {
     #[cfg(test)]
     tests::observe_sync(dir)?;
     if cfg!(unix) {
-        fs::File::open(dir)?.sync_all()?;
+        flush(&fs::File::open(dir)?)?;
     }
     Ok(())
 }

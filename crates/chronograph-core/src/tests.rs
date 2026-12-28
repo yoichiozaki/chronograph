@@ -8,6 +8,11 @@ use crate::symbols::Handle;
 use crate::version::VersionMeta;
 use crate::*;
 
+/// Without optimization the longest tests with random cases, which take five times as long then, do only
+/// one in this many. The cases are the same in every run, and the optimized tests do all of them
+/// (`cargo test --profile release-tests`).
+pub(crate) const ONE_IN: usize = if cfg!(debug_assertions) { 4 } else { 1 };
+
 fn tokyo() -> Snapshot {
     let mut g = Graph::directed();
     g.add_nodes(["Tokyo", "Nagoya", "Osaka", "Fukuoka"])

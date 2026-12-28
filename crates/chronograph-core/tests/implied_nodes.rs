@@ -16,7 +16,7 @@ use chronograph_core::{
     Attrs, Conflict, Error, Graph, GraphDiff, Nodes, Repository, Result, Snapshot, Value,
     amend_with, diff, merge_bases, merge_changes_with, merge_with, rebase_with, revert_with,
 };
-use common::Rng;
+use common::{ONE_IN, Rng};
 
 /// A repository in a directory of its own, which goes with it.
 struct Scratch(PathBuf);
@@ -1139,7 +1139,8 @@ impl History {
 #[test]
 fn versions_of_rdf_are_merged_as_sets_of_triples() {
     let cases = std::env::var("CHRONOGRAPH_PROPTEST_CASES").ok();
-    let cases = cases.and_then(|n| n.parse().ok()).unwrap_or(60);
+    let cases = cases.and_then(|n| n.parse().ok());
+    let cases = cases.unwrap_or(60 / ONE_IN as u64);
     let mut seen = Seen::default();
     for seed in 0..cases {
         let mut rng = Rng::new(611 + seed);
@@ -1158,6 +1159,7 @@ fn versions_of_rdf_are_merged_as_sets_of_triples() {
         }
     }
     eprintln!("{seen:?}");
-    assert!(seen.conflicts > 50 && seen.followed > 100, "{seen:?}");
-    assert!(seen.again > 1000 && seen.published > 20, "{seen:?}");
+    let least = [50, 100, 1000, 20].map(|n| n / ONE_IN);
+    let found = [seen.conflicts, seen.followed, seen.again, seen.published];
+    assert!(found.iter().zip(least).all(|(n, m)| *n > m), "{seen:?}");
 }

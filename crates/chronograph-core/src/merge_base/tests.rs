@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::graph::{Merging, work};
 use crate::symbols::Handle;
+use crate::tests::ONE_IN;
 use crate::version::VERSIONS_SEARCHED;
 use crate::*;
 
@@ -28,7 +29,13 @@ impl Rng {
 /// How often a random test runs, `CHRONOGRAPH_PROPTEST_CASES` times in a campaign.
 fn cases(default: u64) -> u64 {
     let given = std::env::var("CHRONOGRAPH_PROPTEST_CASES").ok();
-    given.and_then(|n| n.parse().ok()).unwrap_or(default)
+    let given = given.and_then(|n| n.parse().ok());
+    given.unwrap_or(default / ONE_IN as u64)
+}
+
+/// Whether there are more than so many, or the share of [`ONE_IN`].
+fn more<const N: usize>(counts: [(usize, usize); N]) -> bool {
+    counts.iter().all(|&(n, least)| n > least / ONE_IN)
 }
 
 /// What a version gives a value to: a node `(n, None, None)`, the weight of an edge
@@ -1630,10 +1637,12 @@ fn merges_of(rules: &[Nodes], seeds: std::ops::Range<u64>, about: About) -> Coun
 #[test]
 fn merges_equal_their_definition() {
     let counts = merges_of(&[Nodes::Explicit], 0..cases(160), About::Graphs);
-    assert!(
-        counts.crossed > 1000 && counts.conflicts > 1000 && counts.baseless > 10,
-        "{counts:?}"
-    );
+    let enough = more([
+        (counts.crossed, 1000),
+        (counts.conflicts, 1000),
+        (counts.baseless, 10),
+    ]);
+    assert!(enough, "{counts:?}");
     assert!(counts.unexplained * 100 < counts.merges, "{counts:?}");
     assert_eq!([counts.implied, counts.own_nodes, counts.own_edges], [0; 3]);
 }
@@ -1646,11 +1655,14 @@ fn merges_that_imply_their_nodes_equal_their_definition() {
         (&[Nodes::Explicit, Nodes::Implied], 1000..1000 + cases(160)),
     ] {
         let counts = merges_of(rules, seeds, About::Graphs);
-        assert!(
-            counts.crossed > 1000 && counts.conflicts > 1000 && counts.baseless > 10,
-            "{counts:?}"
-        );
-        assert!(counts.implied > 300 && counts.own_nodes > 15, "{counts:?}");
+        let enough = more([
+            (counts.crossed, 1000),
+            (counts.conflicts, 1000),
+            (counts.baseless, 10),
+            (counts.implied, 300),
+            (counts.own_nodes, 15),
+        ]);
+        assert!(enough, "{counts:?}");
         assert!(counts.unexplained * 100 < counts.merges, "{counts:?}");
         assert_eq!(counts.own_edges, 0);
     }
@@ -1661,14 +1673,14 @@ fn merges_that_imply_their_nodes_equal_their_definition() {
 #[test]
 fn merges_of_annotated_triples_equal_their_definition() {
     let counts = merges_of(&[Nodes::Implied], 0..cases(60), About::Triples);
-    assert!(
-        counts.crossed > 300 && counts.conflicts > 100 && counts.settled > 100,
-        "{counts:?}"
-    );
-    assert!(
-        counts.settled_crossed > 10 && counts.own_edges > 5,
-        "{counts:?}"
-    );
+    let enough = more([
+        (counts.crossed, 300),
+        (counts.conflicts, 100),
+        (counts.settled, 100),
+        (counts.settled_crossed, 10),
+        (counts.own_edges, 5),
+    ]);
+    assert!(enough, "{counts:?}");
 }
 
 /// The same where branches have merged each other about one triple, again and again and in different
@@ -1676,14 +1688,18 @@ fn merges_of_annotated_triples_equal_their_definition() {
 #[test]
 fn crossed_merges_about_a_triple_equal_their_definition() {
     work::take(&work::STATEMENTS_COMPARED);
-    let counts = merges_of(&[Nodes::Implied], 0..cases(90), About::OneTriple);
+    let counts = merges_of(&[Nodes::Implied], 0..cases(180), About::OneTriple);
     let compared = work::take(&work::STATEMENTS_COMPARED);
+    let enough = more([
+        (counts.crossed_again, 100),
+        (counts.conflicts, 30),
+        (counts.again, 10),
+        (counts.derived, 20),
+        (counts.by_commits, 3),
+        (compared, 500),
+    ]);
     assert!(
-        counts.crossed_again > 100 && counts.conflicts > 30 && counts.again > 10,
-        "{counts:?}"
-    );
-    assert!(
-        counts.derived > 20 && counts.by_commits > 3 && compared > 500,
+        enough,
         "{counts:?}, {compared} pairs of common versions compared"
     );
 }

@@ -1255,8 +1255,8 @@ class RunnerGate(unittest.TestCase):
                     f"verify.ROOT = pathlib.Path({tmp!r})\nverify.EVIDENCE_ROOT = verify.ROOT / 'evidence'\n"
                     "verify.toolchain_environment = lambda: (dict(os.environ), 'fixture')\n"
                     f"command = {self.works(beat)!r}\n"
-                    f"verify.profile_quick = lambda r: {how}\n"
-                    "verify.main(['--profile', 'quick'])\n"
+                    f"verify.FULL['documents'] = lambda r: {how}\n"
+                    "verify.main(['--profile', 'quick', '--parts', 'documents'])\n"
                 )
                 quiet = subprocess.DEVNULL
                 run = subprocess.Popen([sys.executable, "-c", script], stdout=quiet, stderr=quiet)

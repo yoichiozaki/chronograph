@@ -402,7 +402,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "python": sys.version,
         "toolchain": toolchain,
         "rustc": subprocess.run(["rustc", "-vV"], env=env, capture_output=True, text=True, check=False).stdout,
-        "release_profile": "codegen-units=1, lto=thin, debug=line-tables-only (crates/chronograph-bench/Cargo.toml)",
+        "release_profile": "codegen-units=4, lto=thin, debug=line-tables-only (crates/chronograph-bench/Cargo.toml)",
         "fingerprint": verify.source_fingerprint(),
         "command": [sys.executable, *sys.argv],
         "sums": verify.SUMS,

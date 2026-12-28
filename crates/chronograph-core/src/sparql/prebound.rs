@@ -1007,6 +1007,7 @@ mod tests {
     use crate::rdf::{self, Format, ParseOptions, Term};
     use crate::shacl::{Shapes, Validator};
     use crate::sparql::{self, QueryOptions};
+    use crate::tests::ONE_IN;
     use crate::{Graph, UpdateMode, UpdatePolicy};
 
     const EX: &str = "http://ex/";
@@ -1636,7 +1637,7 @@ mod tests {
         let node = |i: u64| -> Arc<str> { format!("{EX}n{i}").into() };
         let prefix = format!("PREFIX : <{EX}> ");
         let (mut lonely, mut moved, mut validated, mut all) = (0, 0, 0, 0);
-        for seed in 0..600 {
+        for seed in 0..600 / ONE_IN as u64 {
             let mut rng = Rng::new(seed);
             let text = along_a_path(&mut rng);
             let given: Vec<Var> = vec!["this".into(), "k".into()];
@@ -1723,7 +1724,10 @@ mod tests {
             }
         }
         println!("{lonely} evaluations with a table, {moved} updates, {validated} of {all} nodes");
-        assert!(lonely > 1000 && moved > 5000, "{lonely}, {moved}");
+        assert!(
+            lonely > 1000 / ONE_IN && moved > 5000 / ONE_IN,
+            "{lonely}, {moved}"
+        );
         assert!(validated * 2 < all, "{validated} of {all}");
     }
 
@@ -1760,13 +1764,22 @@ mod tests {
         let shapes = |terms: bool| move |seed: u64| case(seed, terms).shapes;
         let [moved, validated, all, violations, failed] =
             follow_through_versions(&shapes(false), false, false);
-        assert!(moved > 3000 && violations > 5000, "{moved}, {violations}");
+        let share = ONE_IN as u64;
+        assert!(
+            moved > 3000 / share && violations > 5000 / share,
+            "{moved}, {violations}"
+        );
         assert!(validated * 10 < all * 9, "{validated} of {all}");
         assert_eq!(failed, 0);
         // A triple term does not connect the variables in it, so more nodes are validated.
         let [moved, validated, all, violations, failed] =
             follow_through_versions(&shapes(true), true, false);
-        assert!(moved > 3000 && violations > 3000, "{moved}, {violations}");
+        // (Few of the queries have most of the results, and the first quarter has none of these.)
+        let least = if share == 1 { 3000 } else { 200 };
+        assert!(
+            moved > 3000 / share && violations > least,
+            "{moved}, {violations}"
+        );
         assert!(validated < all, "{validated} of {all}");
         assert_eq!(failed, 0);
     }
@@ -1824,8 +1837,11 @@ mod tests {
         ];
         for (shapes, terms) in shapes {
             let [moved, _, _, violations, failed] = follow_through_versions(shapes, terms, true);
-            assert!(moved > 1000 && violations > 1000, "{moved}, {violations}");
-            assert!(failed > 200, "{failed}");
+            let counts = [moved, violations, 5 * failed];
+            assert!(
+                counts.iter().all(|n| *n > 1000 / ONE_IN as u64),
+                "{counts:?}"
+            );
         }
     }
 
@@ -1838,7 +1854,7 @@ mod tests {
     ) -> [u64; 5] {
         let (mut moved, mut validated, mut fresh_nodes, mut violations) = (0, 0, 0, 0);
         let mut failed = 0;
-        for seed in 0..300 {
+        for seed in 0..300 / ONE_IN as u64 {
             let (text, ties) = (shapes(seed), seed % 3 == 0);
             let shapes = Shapes::parse(&text, Format::Turtle, None)
                 .unwrap_or_else(|e| panic!("{text}: {e}"));

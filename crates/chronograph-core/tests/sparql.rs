@@ -3,12 +3,15 @@
 //! against an independent model: the expected dataset, computed quad by quad and loaded
 //! through the RDF mapping, must have the same content digest as the updated workspace.
 
+mod common;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use chronograph_core::rdf::{self, Format, ParseOptions, Quad, Term, Triple};
 use chronograph_core::sparql::{self, Query, QueryOptions, QueryResult, Update, UpdateOptions};
 use chronograph_core::{Error, Graph, Snapshot, Value, diff};
+use common::ONE_IN;
 
 const EX: &str = "http://example.org/";
 
@@ -3129,7 +3132,7 @@ fn nesting_is_limited_to_128_levels() {
 
 #[test]
 fn long_texts_cost_no_stack() {
-    const N: usize = 100_000;
+    const N: usize = 100_000 / ONE_IN;
     on_a_small_stack(|| {
         let s = parse(
             "<http://ex/a> <http://ex/p> <http://ex/b> .",
@@ -3137,10 +3140,11 @@ fn long_texts_cost_no_stack() {
         );
         let integer = |n: usize| format!("\"{n}\"^^<http://www.w3.org/2001/XMLSchema#integer>");
         let boolean = |b: bool| format!("\"{b}\"^^<http://www.w3.org/2001/XMLSchema#boolean>");
+        let twice = (2 * N).to_string();
         for (first, next, last, value) in [
             ("1", " + 1", "", integer(N + 1)),
             ("1", " +1", "", integer(N + 1)),
-            ("200000", " - 1", "", integer(N)),
+            (&*twice, " - 1", "", integer(N)),
             ("1", " * 1", "", integer(1)),
             ("", "!", "false", boolean(false)),
             ("true", " && true", "", boolean(true)),
