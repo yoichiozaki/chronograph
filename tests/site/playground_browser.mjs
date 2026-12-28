@@ -615,6 +615,11 @@ async function places({ evaluate, check, emulate, mouse, key }) {
     const committed = await look();
     check(`a node that was ${what} is as good as new when it is staged again, in the middle of what the user sees by then`, shows(again, 1) && same(again.dots, once.dots) && moved.view !== once.view && again.view === moved.view && same(committed, again), JSON.stringify([once, moved.view, again, committed]));
   }
+  // A name that no graph can hold is refused at once, not by the commit.
+  await evaluate(`act.sample("empty")`);
+  await add('\\"\\\\ud800\\"');
+  const half = await evaluate(`[$("#status").textContent, $("#pending-count").textContent, all("#canvas .node").length]`);
+  check("a name with half of a character is not staged", half[0].startsWith('ID: "\\ud800" has half of a character') && same(half.slice(1), ["0", 0]), JSON.stringify(half));
   // A node that some version has keeps its place there. What the user adds is in sight all the same.
   const place = (id) => evaluate(`all("#canvas .node").find((n) => n.dataset.id === "${id}")?.getAttribute("transform")`);
   await evaluate(`act.sample("rail")`);

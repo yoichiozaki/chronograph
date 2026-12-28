@@ -9,7 +9,7 @@ import { graphsIn, lacksAnother, nodeValues, pathEdges, template, visualize, vis
 import { decode, encode, float, Float64, load } from "../../site/playground/chronograph.js";
 import { APART, ARROW, edgeShape, freeAngle, freePlace, loopShape } from "../../site/playground/drawing.js";
 import { changeOf, describeEdit, freeKey, replay } from "../../site/playground/staging.js";
-import { compareValues, edgeKey, fieldText, formatBound, formatCell, formatId, formatNumber, formatPretty, formatValue, largestFirst, parseInteger, parseJson, parseWeight, readText, sameValue, toNumber, truncate } from "../../site/playground/values.js";
+import { compareValues, edgeKey, fieldText, formatBound, formatCell, formatId, formatNumber, formatPretty, formatValue, largestFirst, parseInteger, parseJson, parseWeight, readText, sameValue, toNumber, truncate, wellFormed } from "../../site/playground/values.js";
 
 const path = process.argv[2] ?? "target/wasm32-unknown-unknown/wasm/chronograph_wasm.wasm";
 const cg = await load(await readFile(path));
@@ -291,6 +291,10 @@ check("a field names every string, and shows each in a form that can be entered"
   assert.ok(all.every((text) => readText(fieldText(text)) === text));
   assert.equal(new Set(all.map(fieldText)).size, new Set(all).size);
   for (const bad of ['"', '"a', '"a" ', '"x"@en', '"a\nb"']) assert.throws(() => readText(bad, "Key"), (e) => e.message.startsWith("Key: ") && readText(e.message.match(/write (".*") for/)[1]) === bad);
+});
+check("a name with half of a character is refused before it is staged", () => {
+  for (const name of ["", "東京", "\u{1f600}"]) assert.equal(wellFormed(name), name);
+  for (const half of ["\ud83d", "x\ude00", "\ude00\ud83d"]) assert.throws(() => wellFormed(half, "ID"), (e) => /^ID: ".*" has half of a character/.test(e.message) && e.message.includes(fieldText(half)));
 });
 check("a new node gets a free place, as close as there is one", () => {
   const start = { x: 100, y: -40 };

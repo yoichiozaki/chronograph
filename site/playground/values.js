@@ -134,6 +134,13 @@ export function readText(text, what = "the text") {
   }
 }
 
+/** `text`, which the engine takes for a name. Throws an Error naming `what` for one that no graph can hold,
+ * because it has halves of characters (surrogates that are not in pairs). */
+export function wellFormed(text, what = "the text") {
+  if (text.isWellFormed()) return text;
+  throw new Error(`${what}: ${quote(text)} has half of a character (a surrogate that is not in a pair), which no graph can hold`);
+}
+
 const OTHER_VALUE = /^(?:-?\d+(?:\.\d+)?(?:e[-+]?\d+)?|-?Infinity|NaN(?:\(.*\))?|true|false|null|[[{].*)$/i;
 
 /** One cell of a table of results: a string as fieldText writes it, but quoted as well if it

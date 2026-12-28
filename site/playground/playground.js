@@ -5,7 +5,7 @@ import { emptyMarks, FEATURED, graphsIn, lacksAnother, needsAnother, nodeValues,
 import { ChronographError, load } from "./chronograph.js";
 import { ARROW, edgeShape, freeAngle, freePlace, loopShape } from "./drawing.js";
 import { changeOf, describeEdit, freeKey, noEdge, replay } from "./staging.js";
-import { compareValues, edgeKey, fieldText, formatBound, formatCell, formatNumber, formatPretty, formatValue, isMap, largestFirst, parseInteger, parseJson, parseWeight, readText, toNumber, truncate } from "./values.js";
+import { compareValues, edgeKey, fieldText, formatBound, formatCell, formatNumber, formatPretty, formatValue, isMap, largestFirst, parseInteger, parseJson, parseWeight, readText, toNumber, truncate, wellFormed } from "./values.js";
 
 const $ = (id) => document.getElementById(id);
 const NS = "http://www.w3.org/2000/svg";
@@ -85,8 +85,8 @@ function showError(box, e, more = "") {
 
 const field = (form, name) => form.elements.namedItem(name);
 /** The string that a field for an ID or a key holds, exactly; the forms never trim or parse it
- * otherwise (see readText). */
-const textOf = (form, name, what) => readText(field(form, name).value, what);
+ * otherwise (see readText). It is one that the engine takes, so the page can ask about it. */
+const textOf = (form, name, what) => wellFormed(readText(field(form, name).value, what), what);
 /** What the page has written into such fields for the last selection. */
 const filled = new Map();
 /** Writes a string into such a field so that textOf reads the same one: assigned as it is, the
