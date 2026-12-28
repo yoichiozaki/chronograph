@@ -36,6 +36,7 @@ OPTIONAL = {
     "igraph": (re.compile(r"\bigraph\b"), "CHRONOGRAPH_REQUIRE_ALTERNATIVES"),
     "rustworkx": (re.compile(r"\brustworkx\b"), "CHRONOGRAPH_REQUIRE_ALTERNATIVES"),
     "networkit": (re.compile(r"\bnetworkit\b"), "CHRONOGRAPH_REQUIRE_ALTERNATIVES"),
+    "owlrl": (re.compile(r"\bowlrl\b"), "CHRONOGRAPH_REQUIRE_ALTERNATIVES"),
 }
 
 

@@ -30,6 +30,7 @@ import os
 import pickle
 import platform
 import random
+import re
 import shutil
 import statistics
 import subprocess
@@ -367,11 +368,11 @@ def _(size: Size) -> Result:
     g, clock, out = networkit_network(size), Clock(), []
     index = nk.distance.DynDijkstra(g, 0)
     index.run()
-    before = np.array(index.getDistances())
+    before = np.array(index.getDistances(asarray=True))
     for edits in scenarios(size, size.scenarios):
         with clock("a scenario"):
             undo = update_networkit(g, index, edits)
-            found = changed(before, np.array(index.getDistances()))
+            found = changed(before, np.asarray(index.getDistances(asarray=True)))
             update_networkit(g, index, undo)
         out.append(distances(found))
     return out, clock.milliseconds()
@@ -387,7 +388,7 @@ def _(size: Size) -> Result:
     def run(graph: Any) -> Any:
         search = nk.distance.Dijkstra(graph, 0, storePaths=False)
         search.run()
-        return np.array(search.getDistances())
+        return np.array(search.getDistances(asarray=True))
 
     before = run(g)
     for edits in scenarios(size, size.scenarios):
@@ -399,30 +400,46 @@ def _(size: Size) -> Result:
     return out, clock.milliseconds()
 
 
-@way("scenarios", "SciPy: a new matrix and Dijkstra", "scipy", "numpy")
+class Matrix:
+    """The network as the arrays of a sparse matrix, which are changed for a version instead of made again."""
+
+    def __init__(self, size: Size) -> None:
+        import numpy as np
+        from scipy.sparse import csr_array
+
+        arcs, self.n = network(size), size.nodes
+        ends, weights = np.array(list(arcs), dtype=np.int32), np.array(list(arcs.values()), dtype=float)
+        self.base = csr_array((weights, ends.T), shape=(self.n, self.n))
+        rows = np.repeat(np.arange(self.n), np.diff(self.base.indptr)).tolist()
+        self.place = {arc: i for i, arc in enumerate(zip(rows, self.base.indices.tolist(), strict=True))}
+
+    def version(self, edits: list[Edit], gone: float) -> Any:
+        """The matrix with some edits. An arc that is removed gets the weight ``gone``."""
+        import numpy as np
+        from scipy.sparse import csr_array
+
+        starts, ends, weights = self.base.indptr, self.base.indices, self.base.data.copy()
+        added = sorted((u, v, w) for kind, u, v, w in edits if kind == "add")
+        for kind, u, v, w in edits:
+            if kind != "add":
+                weights[self.place[u, v]] = gone if kind == "remove" else w
+        if added:
+            us, vs, ws = zip(*added, strict=True)
+            at = starts[np.array(us) + 1]
+            ends, weights = np.insert(ends, at, vs), np.insert(weights, at, ws)
+            starts = starts + np.cumsum(np.bincount(np.array(us) + 1, minlength=self.n + 1)).astype(starts.dtype)
+        return csr_array((weights, ends, starts), shape=(self.n, self.n))
+
+
+@way("scenarios", "SciPy: a changed matrix and Dijkstra", "scipy", "numpy")
 def _(size: Size) -> Result:
-    import numpy as np
-    from scipy.sparse import csr_array
     from scipy.sparse.csgraph import dijkstra
 
-    arcs, clock, out, n = network(size), Clock(), [], size.nodes
-    place = {arc: i for i, arc in enumerate(arcs)}
-    ends, weights = np.array(list(arcs), dtype=np.int32), np.array(list(arcs.values()), dtype=float)
-    before = dijkstra(csr_array((weights, ends.T), shape=(n, n)), indices=0)
+    matrix, clock, out = Matrix(size), Clock(), []
+    before = dijkstra(matrix.base, indices=0)
     for edits in scenarios(size, size.scenarios):
         with clock("a scenario"):
-            new, keep, added = weights.copy(), np.ones(len(weights), bool), []
-            for kind, u, v, w in edits:
-                if kind == "add":
-                    added.append((u, v, w))
-                elif kind == "remove":
-                    keep[place[u, v]] = False
-                else:
-                    new[place[u, v]] = w
-            more = np.array(added, dtype=float).reshape(-1, 3)
-            pairs = np.concatenate([ends[keep], more[:, :2].astype(np.int32)])
-            matrix = csr_array((np.concatenate([new[keep], more[:, 2]]), pairs.T), shape=(n, n))
-            found = changed(before, dijkstra(matrix, indices=0))
+            found = changed(before, dijkstra(matrix.version(edits, math.inf), indices=0))
         out.append(distances(found))
     return out, clock.milliseconds()
 
@@ -625,6 +642,22 @@ def _(size: Size) -> Result:
         return arcs_changed(before, {(u, v): w for u in moved for v, w in version[u].items()})
 
     return kept(size, make, compare)
+
+
+@way("versions", "SciPy: the arrays of a matrix", "scipy", "numpy")
+def _(size: Size) -> Result:
+    matrix = Matrix(size)
+    base = matrix.base
+
+    def compare(version: Any) -> list[list[int | None]]:
+        rows, columns = (base != version).nonzero()
+        found = []
+        for u, v in zip(rows.tolist(), columns.tolist(), strict=True):
+            before, after = int(base[u, v]), int(version[u, v])
+            found.append([u, v, before or None, after or None])
+        return sorted(found, key=lambda row: row[:2])
+
+    return kept(size, lambda edits: matrix.version(edits, 0), compare)
 
 
 @way("versions", "rustworkx: a copy", "rustworkx")
@@ -977,7 +1010,7 @@ def _(size: Size) -> Result:
 
             write(small_world())
             db.execute("SELECT dolt_commit('-A', '-m', 'start')")
-            db.execute("SELECT dolt_branch('-m', 'ours')")
+            db.execute("SELECT dolt_branch('-m', 'main', 'ours')")
             db.execute("SELECT dolt_branch('theirs')")
             for i, (branch, step) in enumerate(case.steps):
                 if step == "merge":
@@ -988,11 +1021,10 @@ def _(size: Size) -> Result:
                             db.execute(f"SELECT dolt_checkout('{mine}')")
                             try:
                                 db.execute(f"SELECT dolt_merge('before-{i}-{other}')").fetchall()
-                            except sqlite3.Error:
-                                return CONFLICT
-                            tables = ("dolt_conflicts", "dolt_constraint_violations")
-                            if any(db.execute(f"SELECT * FROM {table}").fetchall() for table in tables):
-                                return CONFLICT
+                            except sqlite3.Error as error:  # the merge has been rolled back
+                                if "conflict" in str(error) or "constraint violation" in str(error):
+                                    return CONFLICT
+                                raise
                 else:
                     db.execute(f"SELECT dolt_checkout('{branch}')")
                     write(altered(read(), **step))  # type: ignore[arg-type]
@@ -1302,10 +1334,11 @@ def _(size: Size) -> Result:
     graph, clock, out = rdf.parse(company(size), "turtle"), Clock(), []
     index = sparql.standing_query(graph, TEAMS, policy="dynamic")
     for gone, new in moves(size, size.versions):
-        work = graph.branch()
-        sparql.update(work, sparql_update(gone, new))
-        graph = work.commit()
-        with clock("the answer"):
+        with clock("the change"):
+            work = graph.branch()
+            sparql.update(work, sparql_update(gone, new))
+            graph = work.commit()
+        with clock("the answer after it"):
             index = index.at(graph)
             rows = index.result.rows  # type: ignore[union-attr]
         out.append(shape(rows))
@@ -1318,10 +1351,11 @@ def _(size: Size) -> Result:
 
     graph, clock, out = rdf.parse(company(size), "turtle"), Clock(), []
     for gone, new in moves(size, size.versions):
-        work = graph.branch()
-        sparql.update(work, sparql_update(gone, new))
-        graph = work.commit()
-        with clock("the answer"):
+        with clock("the change"):
+            work = graph.branch()
+            sparql.update(work, sparql_update(gone, new))
+            graph = work.commit()
+        with clock("the answer after it"):
             rows = sparql.query(graph, TEAMS).rows  # type: ignore[union-attr]
         out.append(shape(rows))
     return out, clock.milliseconds()
@@ -1334,8 +1368,9 @@ def _(size: Size) -> Result:
     store, clock, out = ox.Store(), Clock(), []
     store.load(company(size).encode(), format=ox.RdfFormat.TURTLE)
     for gone, new in moves(size, size.versions):
-        store.update(sparql_update(gone, new))
-        with clock("the answer"):
+        with clock("the change"):
+            store.update(sparql_update(gone, new))
+        with clock("the answer after it"):
             rows = [[*row] for row in store.query(TEAMS)]
         out.append(shape(rows))
     return out, clock.milliseconds()
@@ -1348,8 +1383,9 @@ def _(size: Size) -> Result:
     graph, clock, out = rdflib.Graph(), Clock(), []
     graph.parse(data=company(size), format="turtle")
     for gone, new in moves(size, size.versions):
-        graph.update(sparql_update(gone, new))
-        with clock("the answer"):
+        with clock("the change"):
+            graph.update(sparql_update(gone, new))
+        with clock("the answer after it"):
             rows = [*graph.query(TEAMS)]
         out.append(shape(rows))
     return out, clock.milliseconds()
@@ -1399,10 +1435,11 @@ def _(size: Size) -> Result:
     graph, clock, out = chronograph_company(size), Clock(), []
     index = cg.standing_query(graph, CYPHER, policy="dynamic")
     for change in transfers(size, size.versions):
-        work = graph.branch()
-        transfer(work, *change)
-        graph = work.commit()
-        with clock("the answer"):
+        with clock("the change"):
+            work = graph.branch()
+            transfer(work, *change)
+            graph = work.commit()
+        with clock("the answer after it"):
             index = index.at(graph)
             rows = index.result.rows
         out.append([[*row] for row in rows])
@@ -1415,10 +1452,11 @@ def _(size: Size) -> Result:
 
     graph, clock, out = chronograph_company(size), Clock(), []
     for change in transfers(size, size.versions):
-        work = graph.branch()
-        transfer(work, *change)
-        graph = work.commit()
-        with clock("the answer"):
+        with clock("the change"):
+            work = graph.branch()
+            transfer(work, *change)
+            graph = work.commit()
+        with clock("the answer after it"):
             rows = cg.query(graph, CYPHER).rows
         out.append([[*row] for row in rows])
     return out, clock.milliseconds()
@@ -1440,12 +1478,16 @@ def _(size: Size) -> Result:
         db.execute(f'COPY MANAGES FROM "{links.as_posix()}"')
         for person, old, new, age in transfers(size, size.versions):
             values = {"who": f"p{person:05}", "old": f"p{old:05}", "new": f"p{new:05}", "age": age}
-            db.execute("MATCH (:Person {id: $old})-[m:MANAGES]->(:Person {id: $who}) DELETE m", pick(values, "old who"))
-            db.execute(
-                "MATCH (b:Person {id: $new}), (p:Person {id: $who}) CREATE (b)-[:MANAGES]->(p)", pick(values, "new who")
-            )
-            db.execute("MATCH (p:Person {id: $who}) SET p.age = $age", pick(values, "who age"))
-            with clock("the answer"):
+            with clock("the change"):
+                db.execute(
+                    "MATCH (:Person {id: $old})-[m:MANAGES]->(:Person {id: $who}) DELETE m", pick(values, "old who")
+                )
+                db.execute(
+                    "MATCH (b:Person {id: $new}), (p:Person {id: $who}) CREATE (b)-[:MANAGES]->(p)",
+                    pick(values, "new who"),
+                )
+                db.execute("MATCH (p:Person {id: $who}) SET p.age = $age", pick(values, "who age"))
+            with clock("the answer after it"):
                 rows = [[*row] for row in db.execute(CYPHER)]
             out.append(rows)
     return out, clock.milliseconds()
@@ -1476,10 +1518,11 @@ def _(size: Size) -> Result:
     with clock("the first time"):
         index = ontology.reasoner(graph, policy="dynamic")
     for gone, new in moves(size, size.changes):
-        work = graph.branch()
-        sparql.update(work, sparql_update(gone, new))
-        graph = work.commit()
-        with clock("after a change"):
+        with clock("the change"):
+            work = graph.branch()
+            sparql.update(work, sparql_update(gone, new))
+            graph = work.commit()
+        with clock("the answer after it"):
             index = index.at(graph)
         out.append(entailed(index.triples()))
     return out, clock.milliseconds()
@@ -1497,8 +1540,9 @@ def _(size: Size) -> Result:
         index.from_graph(graph)
         index.reason()
     for gone, new in moves(size, size.changes):
-        graph.update(sparql_update(gone, new))
-        with clock("after a change"):
+        with clock("the change"):
+            graph.update(sparql_update(gone, new))
+        with clock("the answer after it"):
             index.update_graph(graph)
             found = index.reason()
         out.append(entailed(found))
@@ -1522,8 +1566,9 @@ def _(size: Size) -> Result:
     with clock("the first time"):
         closure()
     for gone, new in moves(size, size.changes):
-        graph.update(sparql_update(gone, new))
-        with clock("after a change"):
+        with clock("the change"):
+            graph.update(sparql_update(gone, new))
+        with clock("the answer after it"):
             found = closure()
         out.append(entailed(found))
     return out, clock.milliseconds()
@@ -1537,10 +1582,11 @@ def _(size: Size) -> Result:
     with clock("the first time"):
         index = shacl.validator(graph, shacl.Shapes(SHAPES), policy="dynamic")
     for gone, new in moves(size, size.changes, ages=(10, 40)):
-        work = graph.branch()
-        sparql.update(work, sparql_update(gone, new))
-        graph = work.commit()
-        with clock("after a change"):
+        with clock("the change"):
+            work = graph.branch()
+            sparql.update(work, sparql_update(gone, new))
+            graph = work.commit()
+        with clock("the answer after it"):
             index = index.at(graph)
         out.append(sorted(r.focus_node.removeprefix(EX) for r in index.results))
     return out, clock.milliseconds()
@@ -1561,8 +1607,9 @@ def _(size: Size) -> Result:
     with clock("the first time"):
         validate()
     for gone, new in moves(size, size.changes, ages=(10, 40)):
-        graph.update(sparql_update(gone, new))
-        with clock("after a change"):
+        with clock("the change"):
+            graph.update(sparql_update(gone, new))
+        with clock("the answer after it"):
             report = validate()
         focus = report.objects(None, rdflib.URIRef("http://www.w3.org/ns/shacl#focusNode"))
         out.append(sorted(str(node).removeprefix(EX) for node in focus))
@@ -1808,12 +1855,15 @@ def _(size: Size) -> Result:
 
     return measured(
         {
-            "BFS": (lambda: done(nk.distance.BFS(plain, 0, storePaths=False)).getDistances(), reached),
-            "Dijkstra": (lambda: done(nk.distance.Dijkstra(d, 0, storePaths=False)).getDistances(), reached),
+            "BFS": (lambda: done(nk.distance.BFS(plain, 0, storePaths=False)).getDistances(asarray=True), reached),
+            "Dijkstra": (
+                lambda: done(nk.distance.Dijkstra(d, 0, storePaths=False)).getDistances(asarray=True),
+                reached,
+            ),
             "SCC": (lambda: done(nk.components.StronglyConnectedComponents(d)).getComponents(), groups),
-            "PageRank": (lambda: done(nk.centrality.PageRank(plain, 0.85, 1e-9)).scores(), top),
+            "PageRank": (lambda: done(nk.centrality.PageRank(plain, 0.85, 1e-9)).scores(asarray=True), top),
             "CC": (lambda: done(nk.components.ConnectedComponents(u)).getComponents(), groups),
-            "cores": (lambda: done(nk.centrality.CoreDecomposition(u)).scores(), counted),
+            "cores": (lambda: done(nk.centrality.CoreDecomposition(u)).scores(asarray=True), counted),
         }
     )
 
@@ -1917,7 +1967,8 @@ def run(args: argparse.Namespace) -> int:
         "results": results,
     }
     (directory / "results.json").write_text(json.dumps(record, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
-    tables = "\n\n".join(f"### {JOBS[job]}\n\n{table}" for job, table in all_tables(record).items())
+    parts = [f"### {JOBS[job]}\n\n{table}" for job, table in all_tables(record).items()]
+    tables = "\n\n".join([summary(record), *parts])
     (directory / "tables.md").write_text(tables + "\n", encoding="utf-8")
     print(f"\n{tables}\n\nwritten to {directory}")
     return 0
@@ -1956,6 +2007,40 @@ def all_tables(record: dict[str, Any]) -> dict[str, str]:
     return out
 
 
+#: What the summary shows: a job, one of its measures, and what that is in words.
+SUMMARY = (
+    ("scenarios", "a scenario, ms", "A what-if scenario: ten changes to a network, and which distances they change"),
+    ("stream", "a change, µs", "One change of a stream, and a distance after it"),
+    ("versions", "a version, KiB", "Memory for one more version"),
+    ("versions", "a diff, ms", "What has changed between two versions"),
+    ("shared", "a version, ms", "Another version in a repository on disk"),
+    ("answers", "the answer after it, ms", "The answer of a SPARQL query after a change"),
+    ("patterns", "the answer after it, ms", "The answer of a Cypher query after a change"),
+    ("reasoning", "the answer after it, ms", "All inferences (OWL 2 RL) after a change"),
+    ("validation", "the answer after it, ms", "A SHACL report after a change"),
+    ("rdf", "reading Turtle, ms", "Reading a Turtle file"),
+    ("static", "Dijkstra", "All distances in a graph that does not change"),
+    ("static", "PageRank", "PageRank of a graph that does not change"),
+)
+
+
+def summary(record: dict[str, Any]) -> str:
+    """Chronograph beside the best of the others, also where that is the better one."""
+    lines = ["| | Chronograph | The best of the others | |", "| --- | ---: | ---: | --- |"]
+    for job, key, title in SUMMARY:
+        rows = [(r["way"], r["measures"][key]) for r in record["results"] if r["job"] == job and key in r["measures"]]
+        own = [value for label, value in rows if label.startswith("**Chronograph**")]
+        others = [(value, label) for label, value in rows if "Chronograph" not in label]
+        if not own or not others:
+            continue
+        value, label = min(others)
+        ratio, unit = value / own[0], "ms" if job == "static" else key.rpartition(", ")[2]
+        better = f"**{shown(ratio)} times** less" if ratio >= 1 else f"{shown(1 / ratio)} times more"
+        tool = re.split(r"[:,(]", label)[0].strip()
+        lines.append(f"| {title} | {shown(own[0])} {unit} | {tool}: {shown(value)} {unit} | {better} |")
+    return "\n".join(lines)
+
+
 def environment(record: dict[str, Any]) -> str:
     m = record["machine"]
     tools = ", ".join(f"{tool} {version}" for tool, version in record["tools"].items() if version)
@@ -1968,16 +2053,17 @@ def environment(record: dict[str, Any]) -> str:
 
 def update_docs(directory: Path) -> int:
     record = json.loads((directory / "results.json").read_text(encoding="utf-8"))
-    text = DOC.read_text(encoding="utf-8")
-    parts = {**all_tables(record), "environment": environment(record)}
-    for part, content in parts.items():
-        start, end = f"<!-- ALTERNATIVES {part}:START -->", f"<!-- ALTERNATIVES {part}:END -->"
-        if text.count(start) != 1 or text.count(end) != 1:
-            print(f"{DOC.name} has no place for {part}", file=sys.stderr)
-            return 1
-        head, rest = text.split(start)
-        text = f"{head}{start}\n{content}\n{end}{rest.split(end)[1]}"
-    DOC.write_text(text, encoding="utf-8", newline="\n")
+    parts = {**all_tables(record), "summary": summary(record), "environment": environment(record)}
+    for page, names in {DOC: parts.keys(), ROOT / "README.md": ["summary"]}.items():
+        text = page.read_text(encoding="utf-8")
+        for part in names:
+            start, end = f"<!-- ALTERNATIVES {part}:START -->", f"<!-- ALTERNATIVES {part}:END -->"
+            if text.count(start) != 1 or text.count(end) != 1:
+                print(f"{page.name} has no place for {part}", file=sys.stderr)
+                return 1
+            head, rest = text.split(start)
+            text = f"{head}{start}\n{parts[part]}\n{end}{rest.split(end)[1]}"
+        page.write_text(text, encoding="utf-8", newline="\n")
     return 0
 
 
