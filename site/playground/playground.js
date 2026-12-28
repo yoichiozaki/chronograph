@@ -1942,6 +1942,7 @@ function setup(version) {
   $("query-examples").addEventListener("change", (event) => { setQuery(Number(event.target.value)); askAnew("query"); });
   setQuery(0);
   for (const id of ["query-text", "query-params", "algorithm-args"]) $(id).addEventListener("input", () => labelAnswer(id.split("-")[0]));
+  $("algorithm-args").addEventListener("change", collectDerived); // the graph that they named may be another one now
   $("run-query").addEventListener("click", runQuery);
   const algorithms = $("algorithm");
   const rest = version.algorithms.filter((a) => !FEATURED.includes(a)).sort();

@@ -728,6 +728,21 @@ async function proposals({ evaluate, check }) {
     return [...out, act.answer(), more()];
   `);
   check("and if the user adds to them, with a slip on the way", same(edited, ["Arguments is not valid JSON", 1, "false", "false", 1, "HandleError", 0]), JSON.stringify(edited));
+  const replaced = await steps(`
+    const home = act.choose_algorithm("is_isomorphic");
+    act.derive("complement");
+    const args = act.choose_algorithm("is_isomorphic");
+    act.answer();
+    act.go("Back to branch head");
+    const out = [args !== home];
+    for (const text of [args.replace("}", ""), args, home]) {
+      act.write_args(text);
+      $("#algorithm-args").dispatchEvent(new Event("change", { bubbles: true }));
+      out.push(more());
+    }
+    return [...out, act.answer(), more()];
+  `);
+  check("or if the user writes another one there", same(replaced, [true, 1, 1, 0, "true", 0]), JSON.stringify(replaced));
   const many = await steps(`
     const counts = [];
     for (let i = 0; i < 4; i++) {
