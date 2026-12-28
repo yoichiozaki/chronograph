@@ -571,6 +571,14 @@ MUTATIONS = [
         target="lib",
     ),
     Mutation(
+        "IN goes through its list for every row",
+        QUERY_EVAL,
+        "        let found = if is_fixed(list) {",
+        "        let found = if false && is_fixed(list) {",
+        "query::seek::tests::lists_are_gone_through_once",
+        target="lib",
+    ),
+    Mutation(
         "the lookup indexes of a workspace miss its writes",
         GRAPH,
         "        if !self.state.lookups.is_empty() {\n            let names",

@@ -73,6 +73,7 @@ use super::QueryResult;
 use super::analysis::has_aggregate;
 use super::eval::Cx;
 use super::exec::{self, Layout, Program, ProjectOp, Row};
+use super::lists::Lists;
 use super::syntax::{self, Statement};
 use super::value::V;
 use crate::attrs::{Attrs, Value};
@@ -192,10 +193,20 @@ struct Compiled {
     text: String,
     params: BTreeMap<String, Value>,
     stmt: Statement,
+    /// The right sides of the `IN`s of `stmt` with `params`, for every version.
+    lists: Arc<Lists>,
     columns: Vec<String>,
     /// The construct that makes the query recomputed, if any.
     unsupported: Option<&'static str>,
     reads: Reads,
+}
+
+impl Compiled {
+    fn plan(&self) -> Result<Program<'_>> {
+        let mut program = exec::plan(&self.stmt, &self.params)?;
+        program.lists = self.lists.clone();
+        Ok(program)
+    }
 }
 
 /// What is maintained of one version of a stage.
@@ -370,7 +381,7 @@ fn joined(part: usize, (at, values): &state::Entry) -> (MatchKey, Row) {
 
 /// Evaluates a maintained query on `snapshot` with the standing matcher.
 fn maintained(query: &Compiled, snapshot: &Snapshot) -> std::result::Result<(State, u64), Stop> {
-    let program = exec::plan(&query.stmt, &query.params)?;
+    let program = query.plan()?;
     let names = snapshot.names();
     let content = snapshot.with_lookups(&program.kinds());
     let view = HandleView::new(snapshot, &content, &names);
@@ -616,8 +627,9 @@ impl StandingQuery {
     ) -> Result<Self> {
         super::check_params(params)?;
         let stmt = syntax::parse(text, true)?;
-        let columns = exec::plan(&stmt, params)?.columns;
+        let Program { columns, lists, .. } = exec::plan(&stmt, params)?;
         let query = Arc::new(Compiled {
+            lists,
             text: text.to_owned(),
             params: params.clone(),
             columns,
@@ -769,7 +781,7 @@ impl StandingQuery {
         stats: &mut StandingStats,
     ) -> std::result::Result<(State, Delta), Stop> {
         let (source, query) = (&self.inner.snapshot, &self.inner.query);
-        let program = exec::plan(&query.stmt, &query.params)?;
+        let program = query.plan()?;
         let (kinds, names) = (program.kinds(), target.names());
         let (before, after) = (source.with_lookups(&kinds), target.with_lookups(&kinds));
         let views = [

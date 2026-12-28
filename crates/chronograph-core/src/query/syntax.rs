@@ -30,6 +30,8 @@ pub(crate) struct Statement {
     /// `exists((a)-->(b))`), which can only test a pattern of bound variables, rather than
     /// `EXISTS { ... }`.
     pub(crate) predicates: Vec<bool>,
+    /// How many [`BinOp::In`] there are.
+    pub(crate) lists: usize,
 }
 
 /// A sequence of clauses.
@@ -167,6 +169,19 @@ pub(crate) enum RemoveItem {
     Labels { var: String, labels: Vec<String> },
 }
 
+/// The number of an `IN` among those of its statement. A copy of an expression has the same numbers,
+/// and expressions that differ in nothing else are equal.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Nth(pub(crate) usize);
+
+impl PartialEq for Nth {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for Nth {}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BinOp {
     Or,
@@ -178,7 +193,7 @@ pub(crate) enum BinOp {
     Le,
     Gt,
     Ge,
-    In,
+    In(Nth),
     StartsWith,
     EndsWith,
     Contains,
@@ -483,6 +498,7 @@ pub(crate) fn parse(text: &str, read_only: bool) -> Result<Statement> {
         deepest: 0,
         subqueries: Vec::new(),
         predicates: Vec::new(),
+        lists: 0,
     }
     .statement()
 }
@@ -524,6 +540,7 @@ struct Parser<'a> {
     deepest: usize,
     subqueries: Vec<SingleQuery>,
     predicates: Vec<bool>,
+    lists: usize,
 }
 
 /// Words that cannot name a variable without backticks.
@@ -758,6 +775,7 @@ impl Parser<'_> {
             union_all: union_all.unwrap_or(false),
             subqueries: std::mem::take(&mut self.subqueries),
             predicates: std::mem::take(&mut self.predicates),
+            lists: self.lists,
         })
     }
 
@@ -1551,7 +1569,7 @@ impl Parser<'_> {
                     () if is("or") => (Level::Or, BinOp::Or),
                     () if is("xor") => (Level::Xor, BinOp::Xor),
                     () if is("and") => (Level::And, BinOp::And),
-                    () if is("in") => (Level::Predicate, BinOp::In),
+                    () if is("in") => (Level::Predicate, BinOp::In(Nth(self.lists))),
                     () if is("contains") => (Level::Predicate, BinOp::Contains),
                     () if is("starts") => (Level::Predicate, BinOp::StartsWith),
                     () if is("ends") => (Level::Predicate, BinOp::EndsWith),
@@ -1564,8 +1582,10 @@ impl Parser<'_> {
             return Ok(None);
         }
         self.i += 1;
-        if matches!(found.1, BinOp::StartsWith | BinOp::EndsWith) {
-            self.expect_keyword("with")?;
+        match found.1 {
+            BinOp::StartsWith | BinOp::EndsWith => self.expect_keyword("with")?,
+            BinOp::In(_) => self.lists += 1,
+            _ => {}
         }
         Ok(Some(found))
     }

@@ -194,6 +194,7 @@
 mod analysis;
 mod eval;
 mod exec;
+mod lists;
 mod matcher;
 mod seek;
 pub mod standing;

@@ -3,13 +3,15 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
-use super::analysis::{is_aggregate, misplaced_aggregate};
+use super::analysis::{is_aggregate, is_fixed, misplaced_aggregate};
 use super::exec::{Program, Row};
+use super::lists::{ListSet, Side};
 use super::matcher::Condition;
-use super::syntax::{BinOp, Expr, Quantifier};
+use super::syntax::{BinOp, Expr, Nth, Quantifier};
 use super::value::{
-    Key, Slots, V, attrs_map, bool_or_null, cmp_with, combined, decides, decimal_to_int, equal,
-    err, float_to_int, has_label, labels, mean, negated, related, sum, truth,
+    Key, Shared, Slots, V, among, attrs_map, bool_or_null, cmp_with, combined, decides,
+    decimal_to_int, equal, err, float_to_int, has_label, labels, mean, negated, related, sum,
+    truth,
 };
 use super::view::GraphView;
 use crate::algorithms::portable;
@@ -195,7 +197,7 @@ fn sliced(x: V, from: Option<V>, to: Option<V>) -> Result<V> {
                 }
             };
             let (from, to) = (at(from, 0)?, at(to, len)?);
-            Ok(V::List(items.get(from..to).unwrap_or(&[]).to_vec()))
+            Ok(V::List(items.get(from..to).unwrap_or(&[]).to_vec().into()))
         }
         (other, ..) => Err(err(format!("cannot slice a {}", other.type_name()))),
     }
@@ -286,6 +288,7 @@ impl<'a, G: GraphView> Cx<'a, G> {
 
     #[inline(never)]
     fn var(&self, name: &str, scope: &Scope<'_>) -> Result<V> {
+        // (The copy takes no time, but what reads a long list goes through it.)
         let value = scope.value(name)?;
         poll_by(value.polls());
         Ok(value.clone())
@@ -293,10 +296,18 @@ impl<'a, G: GraphView> Cx<'a, G> {
 
     #[inline(never)]
     fn param(&self, name: &str) -> Result<V> {
-        match self.params.get(name) {
-            Some(value) => Ok(V::from_value(value)),
-            None => Err(err(format!("missing parameter ${name}"))),
+        let Some(value) = self.params.get(name) else {
+            return Err(err(format!("missing parameter ${name}")));
+        };
+        let Some(kept) = self.program.and_then(|p| p.lists.param(name)) else {
+            return Ok(V::from_value(value));
+        };
+        if let Some(value) = kept.get() {
+            poll_by(value.polls());
+            return Ok(value.clone());
         }
+        let value = V::from_value(value);
+        Ok(kept.get_or_init(|| value).clone())
     }
 
     /// The value of `x`: a variable where it is, without a copy, anything else in `kept`.
@@ -399,7 +410,7 @@ impl<'a, G: GraphView> Cx<'a, G> {
         for x in items {
             out.push(self.eval(x, scope, group)?.inner()?);
         }
-        Ok(V::List(out))
+        Ok(V::List(out.into()))
     }
 
     #[inline(never)]
@@ -409,7 +420,7 @@ impl<'a, G: GraphView> Cx<'a, G> {
             let value = self.eval(x, scope, group)?.inner()?;
             out.insert(Arc::from(key.as_str()), value);
         }
-        Ok(V::Map(out))
+        Ok(V::Map(out.into()))
     }
 
     #[inline(never)]
@@ -444,6 +455,14 @@ impl<'a, G: GraphView> Cx<'a, G> {
             let mut value = self.eval(operand, scope, group)?;
             loop {
                 if let Some(next) = chain.take(value)? {
+                    if let Some(BinOp::In(n)) = chain.op
+                        && let Some(found) = self.found_in(&chain.value, n, next, scope)?
+                    {
+                        // (The chain goes on after its next operand.)
+                        chain.op = None;
+                        value = found;
+                        continue;
+                    }
                     operand = next;
                     break;
                 }
@@ -454,6 +473,47 @@ impl<'a, G: GraphView> Cx<'a, G> {
                 }
             }
         }
+    }
+
+    /// The right side `list` of the `IN` number `n`, evaluated only once if it is the same for every
+    /// row.
+    #[inline(never)]
+    pub(crate) fn side(&self, n: Nth, list: &Expr) -> Result<&'a Side> {
+        let Some(side) = self.program.and_then(|p| p.lists.side(n)) else {
+            return Ok(&Side::Varies);
+        };
+        #[cfg(test)]
+        if super::lists::probes::WALK.get() {
+            return Ok(&Side::Varies);
+        }
+        if let Some(known) = side.get() {
+            return Ok(known);
+        }
+        let found = if is_fixed(list) {
+            match self.eval(list, &Scope::new(&[], &Slots::default()), None)? {
+                V::List(items) => Side::Set(ListSet::new(&items)),
+                other => Side::Value(other),
+            }
+        } else {
+            Side::Varies
+        };
+        Ok(side.get_or_init(|| found))
+    }
+
+    /// `x IN list` (the `IN` number `n`), or `None` if `list` has to be evaluated for it.
+    #[inline(never)]
+    fn found_in(&self, x: &V, n: Nth, list: &Expr, scope: &Scope<'_>) -> Result<Option<V>> {
+        Ok(Some(match self.side(n, list)? {
+            Side::Set(set) => bool_or_null(set.contains(x)),
+            Side::Value(value) => among(x, value)?,
+            Side::Varies => match (list, self.program) {
+                (Expr::Var(name), Some(program)) => match scope.value(name)? {
+                    V::List(items) => bool_or_null(program.recent.contains(n, x, items)),
+                    other => among(x, other)?,
+                },
+                _ => return Ok(None),
+            },
+        }))
     }
 
     #[inline(never)]
@@ -547,7 +607,7 @@ impl<'a, G: GraphView> Cx<'a, G> {
         what: &str,
         scope: &Scope<'_>,
         group: Group<'_>,
-    ) -> Result<Option<Vec<V>>> {
+    ) -> Result<Option<Shared<Vec<V>>>> {
         match self.eval(x, scope, group)? {
             V::Null => Ok(None),
             V::List(items) => Ok(Some(items)),
@@ -575,11 +635,11 @@ impl<'a, G: GraphView> Cx<'a, G> {
             return Ok(V::Null);
         };
         let mut out = Vec::with_capacity(items.len());
-        for item in items {
+        for item in &items {
             ticker.tick();
             let local = Local {
                 name: var,
-                value: item,
+                value: item.clone(),
                 outer: scope.locals,
             };
             let inner = Scope {
@@ -596,7 +656,7 @@ impl<'a, G: GraphView> Cx<'a, G> {
                 None => local.value,
             });
         }
-        Ok(V::List(out))
+        Ok(V::List(out.into()))
     }
 
     /// A quantifier (`e` is one).
@@ -616,11 +676,11 @@ impl<'a, G: GraphView> Cx<'a, G> {
             return Ok(V::Null);
         };
         let (mut trues, mut falses, mut unknown) = (0usize, 0usize, false);
-        for item in items {
+        for item in &items {
             ticker.tick();
             let local = Local {
                 name: var,
-                value: item,
+                value: item.clone(),
                 outer: scope.locals,
             };
             let inner = Scope {
@@ -709,7 +769,7 @@ impl<'a, G: GraphView> Cx<'a, G> {
                 (start as i128 - end as i128, -(step as i128))
             };
             if gap < 0 {
-                return Ok(V::List(Vec::new()));
+                return Ok(V::List(Vec::new().into()));
             }
             let count = gap / stride + 1;
             if count > 10_000_000 {
@@ -782,7 +842,7 @@ impl<'a, G: GraphView> Cx<'a, G> {
                     }
                 };
                 let V::Map(map) = map else { unreachable!() };
-                V::List(map.into_keys().map(V::Str).collect())
+                V::List(map.keys().cloned().map(V::Str).collect())
             }
             "degree" => V::Int(g.degree(node(x)?) as i64),
             "out_degree" | "outdegree" => V::Int(g.out_degree(node(x)?) as i64),

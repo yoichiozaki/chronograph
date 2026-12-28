@@ -10,12 +10,14 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::Range;
+use std::sync::Arc;
 
 use super::analysis::{
     check_functions, free_vars, has_aggregate, is_aggregate, mentioned, missing_param,
     no_aggregates, parts, to_columns, ungrouped,
 };
 use super::eval::{Cx, Members, Scope};
+use super::lists::{Lists, Recent};
 use super::matcher::{ClausePlan, Condition, Matcher, Step};
 use super::seek;
 use super::syntax::{
@@ -129,6 +131,10 @@ pub(crate) struct Program<'q> {
     pub(crate) column_kinds: Vec<Option<ColumnKind>>,
     /// The planned subqueries of `EXISTS` and pattern predicates.
     pub(crate) subs: Vec<Option<SubPlan<'q>>>,
+    /// The lists that are the same for every row, as far as they were needed.
+    pub(crate) lists: Arc<Lists>,
+    /// Those that came with the last rows.
+    pub(crate) recent: Recent,
 }
 
 /// A planned subquery: the outer variables it reads, with their slots in its first segment.
@@ -573,6 +579,8 @@ pub(crate) fn plan<'q>(
         columns: columns.unwrap_or_default(),
         column_kinds,
         subs,
+        lists: Arc::new(Lists::new(stmt.lists, params)),
+        recent: Recent::new(stmt.lists),
     })
 }
 
@@ -1095,8 +1103,6 @@ impl<'s, 'a, 'q, G: GraphView> Stream<'s, 'a, 'q, G> {
             self.ticker.tick();
             let op = self.start + stages.len();
             let flow = if op == self.end {
-                let copied = row.iter().flatten().map(V::polls).sum();
-                self.ticker.tick_by(copied);
                 self.arrive(row.clone())
             } else {
                 match &self.plan.ops[op] {
@@ -1161,7 +1167,7 @@ impl<'s, 'a, 'q, G: GraphView> Stream<'s, 'a, 'q, G> {
         let scope = Scope::new(row, &self.plan.layouts[u.layout].slots);
         let items = match self.cx.eval(u.expr, &scope, None)? {
             V::Null => Vec::new(),
-            V::List(items) => items,
+            V::List(items) => items.into_inner(),
             other => vec![other],
         };
         stages.push(Stage::Unwind {

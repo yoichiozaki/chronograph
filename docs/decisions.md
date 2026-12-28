@@ -2140,7 +2140,7 @@ order.
       new format of the whole repository (it locks out 0.4 where nothing has changed for it); two
       parents in memory (decision 73).
 98. **The query language looks nodes up in indexes that follow the versions, and standing queries
-    maintain every clause that reads (0.5, #269).** A statement tried every node for a pattern like
+    maintain every clause that reads (0.5, #269, #688).** A statement tried every node for a pattern like
     `(n {mail: $mail})`, `MERGE` for every row, and built the dense adjacency of its workspace before it
     read anything. A standing query with `OPTIONAL MATCH`, `UNWIND`, `WITH`, `UNION` or a relationship of
     variable length was evaluated from scratch on every version.
@@ -2157,6 +2157,23 @@ order.
       (`1` and `1.0`, a list with a null in it), and it must not leave out a node on which an earlier
       check would raise an error: conditions after one that can fail are not looked up. Random statements
       full of such errors compare the lookups with trying every node, in rows, order and errors.
+    - **`IN` looks into a set (#688).** It went through its list for every row, which takes the product of
+      the nodes and the items for `WHERE id(n) IN $ids`. A list without variables of the row is the same
+      for every row, and holds no node. So its set is made once for the run of a statement, when a row
+      first needs it, and kept for all versions of a standing query. The equality of the set is `=`, and a
+      miss is null where a comparison is: going through the list stays the definition, and the tests
+      compare the two. Rejected: a set in the plan (it depends on the parameters), and comparing lists by
+      their items to find out that a row has the same one as the row before (that takes as long as `IN`).
+    - **Rows share their lists and maps.** `WITH $ids AS ids MATCH (n) ...` had a copy of the list in every
+      row: 99 MB for 2,000 rows with 2,000 IDs each, and a hundred times that for ten times as many of
+      both. The evaluator's lists and maps are counted references now, which are copied only where one is
+      changed. That two rows have the same list is then seen by its address, so the second one makes the
+      set for all that follow. Deleting an element puts null in its place in every row; the rows that
+      shared a list before share the new one.
+    - **The nodes of a list are looked up only if that pays**: if four times its items are at most the nodes
+      that are left to try. To find a node by its ID or value and to sort what was found takes longer than
+      to ask a node whether it is in the set. The factor is an estimate, and a wrong one costs little: in
+      both ways the time grows with the sum of the two sizes, not with their product.
     - **The graph is read as it is until that costs more.** Reading an adjacency list from the persistent
       state takes several times as long as from the dense adjacency, which takes a pass over the graph to
       build. A statement counts the lists that it reads and starts over on the dense adjacency once they

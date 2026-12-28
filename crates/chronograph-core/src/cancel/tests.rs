@@ -359,6 +359,20 @@ fn what_is_kept_for_later_is_right_after_a_computation_was_stopped() {
         (s, g.commit("next"))
     };
     read_again("lookup", next, |(_, s)| query(s, text, &params).unwrap());
+    // The set of a list is made when a row first needs it, here not before the second version of a
+    // standing query, which keeps it.
+    let watched = || {
+        let s = copy();
+        let text = "MATCH (n:New) WHERE n.rank IN range(1, 90) RETURN n, n.rank";
+        let standing = StandingQuery::build(&s, text, &params).unwrap();
+        let mut g = s.branch();
+        g.set_node_attrs((0..20).map(|i| (format!("n{i:02}"), "label", "New".into())))
+            .unwrap();
+        (standing, g.commit("next"))
+    };
+    read_again("set of a list", watched, |(standing, s)| {
+        standing.at(s).unwrap().result()
+    });
     let triples = || {
         let line = |i: usize| format!("<urn:s{i}> <urn:p> <urn:s{}> .\n", i * 7 % 30);
         let text: String = (0..30).map(line).collect();
