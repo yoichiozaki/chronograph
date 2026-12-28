@@ -27,8 +27,9 @@ pub enum Nodes {
     Explicit,
     /// Nodes are implied by their edges, as the terms of RDF ([`crate::rdf`]) are by their triples: an
     /// edge brings its ends, and a node goes with its last edge. So only what the two sides have done
-    /// with edges and attributes counts, and no conflict is about a node
-    /// ([`Graph::apply_diff_with`] has the whole rule).
+    /// with edges and attributes counts, and no conflict is about a node. In RDF, that includes every
+    /// annotation of a triple, in whichever form a version keeps it ([`Graph::apply_diff_with`] has the
+    /// whole rule).
     Implied,
 }
 
@@ -264,6 +265,15 @@ impl Graph {
     /// [`Conflict::MissingAttributeTarget`] and [`Conflict::AttributesInUse`] without a `v`). A node
     /// that stood alone before, without edges and attributes, stays unless the change removes it, and
     /// one that the change adds is there afterwards, with or without an edge.
+    ///
+    /// Where a directed multigraph holds RDF, each annotation of a triple without blank nodes is an
+    /// element, too. It is the same one in the edge of its triple, where a version keeps the only
+    /// annotation, and in triples of a blank reifier, where it keeps several ([`crate::rdf`]): it goes
+    /// if the change removes it and comes if the change adds it, and the result has the form that
+    /// loading its triples gives. There is a conflict where the edge of the triple has three different
+    /// values, as above, unless all three have the triple and an annotation from before the change is
+    /// still there, in the workspace or after the change: then the two have changed different ones. A
+    /// graph without `rdf:reifies` edges to triple terms has nothing of the kind.
     ///
     /// ```
     /// use chronograph_core::{Conflict, Error, Graph, Nodes, diff};
@@ -807,9 +817,9 @@ pub fn merge_at(
 /// * Two versions without nodes that stand alone (that have neither edges nor attributes) give a merge
 ///   without them. So the merge of two versions that [`crate::rdf::serialize`] writes can be written,
 ///   too.
-/// * What the two sides have done with single triples and their annotations decides, whatever other
-///   triples have the same terms. It is a conflict only if both have given one of them different
-///   values.
+/// * What the two sides have done with single triples and with single annotations decides, whatever
+///   other triples have the same terms, and in whichever form a version keeps the annotations. It is a
+///   conflict only if both have changed the same triple or its only annotation in different ways.
 /// * The other way round, `merge_with(theirs, ours, ..)` gives the same content or the same conflicts.
 ///
 /// [`crate::rebase`] and the others that make a merge again do so with the rule that it was made with,

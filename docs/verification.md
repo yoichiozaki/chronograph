@@ -72,7 +72,8 @@ Apache-2.0 in every Cargo manifest and in `pyproject.toml`, license files presen
 
 **full** — quick plus: release-mode tests (deep-history and long-chain stress in subprocesses at
 full size); rustdoc with `-D warnings` and doc tests; the full property campaign (1,000 directed
-and 1,000 undirected histories); mutation controls (`scripts/mutation_controls.py`); an FFI pass
+and 1,000 undirected histories) and 400 random histories for each of the two models of merges of
+annotated triples; mutation controls (`scripts/mutation_controls.py`); an FFI pass
 (fresh wheel, installed acceptance and the whole Python test suite); the smoke benchmark with
 report; line coverage of `chronograph-core` (threshold 90%) from one set of instrumented binaries —
 its Rust tests, the external consumer's tests, and the whole Python test suite run against an
@@ -600,6 +601,7 @@ ten. A mutant that is ended at its limit is not caught, whatever its test had pr
 | a garbage collection that was stopped leaves commits without their histories | `repo::gc::tests::a_cancelled_collection_forgets_what_it_has_deleted` (core unit) |
 | a handle loads what its garbage collection had deleted when it was stopped | `repo::gc::tests::a_cancelled_collection_forgets_what_it_has_deleted` (core unit) |
 | an edge whose removal is in conflict takes its nodes with it | `conflicts_do_not_count_for_the_nodes_that_come_and_go` (`tests/implied_nodes.rs`) |
+| a deleted annotation comes back if the other side has added a second one | `annotations_are_merged_one_by_one_in_every_function` (`tests/implied_nodes.rs`) |
 
 It also runs the quick property campaign against one mutant and checks that the campaign fails and
 writes minimized reports, and that the promoted reductions fail on that mutant.

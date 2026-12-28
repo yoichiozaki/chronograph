@@ -3338,7 +3338,38 @@ order.
        of random histories). With the option the change set names the nodes that come and go with
        everything in it that is no conflict, so it equals the difference between `ours` and the merge.
        An edge is not gone as long as one of its attributes is in conflict or was added meanwhile, so
-       its ends are not listed either (#623).
+       its ends are not listed either (#623). In a multigraph the parallel edges are the elements: one
+       that is in conflict does not hold another one between the same nodes (#687).
+     - **An annotation is one element, in whichever form a version has it (#687).** Versions of RDF were
+       said to merge as sets of triples, and annotations broke that. The only annotation of a triple is in
+       its parallel edge, and several are reifiers in triples. So a second annotation moves the first one,
+       and edge by edge that looks like a change of the first one. When one branch had deleted the only
+       annotation and another one had added a second, the merge brought the deleted one back, without a
+       conflict, and undoing the commit that had written the first one did nothing. Now each annotation of
+       a triple without blank nodes comes and goes by itself, and what is left has the form that loading
+       gives. The RDF module knows how (`rdf/annotations.rs`): before the engine compares edges, it says
+       what becomes of the triples that a change set concerns, where that is not what comparing edges
+       would give. So nothing is different in a graph in which no reifier has triples of its own.
+       Rejected: keeping all annotations in triples (another format, other commit IDs, and most triples
+       have one annotation at most), and a conflict in place of the wrong merge (two changes that have
+       nothing to do with each other would have to be resolved by hand).
+     - **What is a conflict stays one, unless both changes can count.** Strictly, two first annotations of
+       a triple are two elements. But where a version keeps them they are one attribute of one edge, and a
+       graph without reifiers must not behave in another way than before. Curators who judge the same
+       correspondence differently want to know it, too: the Ontology Studio is about that. So it is a
+       conflict if the edge of the triple has three different values in the common version and on the two
+       sides, as ever. The exception is a triple that all three have, if a side still has an annotation of
+       the common version: then they have changed different ones. The price is that the edge of a triple
+       with several annotations does not tell which. If one side deletes such a triple with all that is said
+       about it, and the other one adds another annotation, the triple goes and the new annotation stays, as
+       a statement about a triple that nobody asserts. Rejected: annotations that are never a conflict
+       (the merge would have both judgements, and nobody would know), and one element for the triple with
+       all its annotations (a conflict whenever both sides add one).
+     - **Several bases, and later merges.** With several bases, an annotation has a base of its own like
+       every element, and a commit that only moves it has not changed it. If these versions conflict about
+       the edge of the triple, that is a conflict in any case. A merge can give a parallel edge a value that
+       no commit has, so it lists these edges as it lists nodes. Only a merge that keeps the second of two
+       equal annotations, which then gets the number of the first one, does not count as explained.
      - **A merge knows the nodes that it has decided about.** A merge used to have no change of its own
        (decision 101), and later merges rest on that. Now it can take a node that no commit has removed.
        It keeps a list of these nodes, and later merges take it for a commit that has changed them. So
@@ -3358,4 +3389,6 @@ order.
        defines merges by sets of commits, for any graph, also with nodes that stand alone, crossed merges
        and merges with and without the option in one history. The first one agreed on all 238,993 merges
        of 2,000 histories, the second one on all 699,205 merges of 4,000 histories. In 7,554 and 10,163 of
-       these, a node goes or stays that the rule for nodes would have kept or taken.
+       these, a node goes or stays that the rule for nodes would have kept or taken. Since #687, both
+       know annotations as elements: the first one as sets for each triple, also of triples that are not
+       asserted, and it compares the digest of every result with that of its triples, loaded. @NUMBERS@

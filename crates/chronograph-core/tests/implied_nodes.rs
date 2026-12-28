@@ -678,6 +678,7 @@ fn annotations_are_merged_one_by_one_in_every_function() {
         ("- 1", "1", "- 1 2", Ok("1 2")),
         ("- 1 2", "1 2", "- 2", Ok("2")),
         ("1 2", "- 1 2", "2 3 1", Ok("- 1 2 3")),
+        ("1 2", "", "1 2 3", Ok("- 3")),
         // An annotation can be there twice.
         ("1", "1 1", "+", Ok("1")),
         ("1 1", "1", "1 1 2", Ok("1 2")),

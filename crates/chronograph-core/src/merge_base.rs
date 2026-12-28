@@ -51,6 +51,15 @@
 //! ([`CommitDelta::own_nodes`]), so what is said above holds for later merges as well, whether they
 //! decide about nodes or not. Only nodes that stand alone, without edges and attributes, are still
 //! decided like the other elements: nothing else tells whether they are there.
+//!
+//! # Annotations of triples
+//!
+//! In RDF, an annotation is such an element, too, whether a version keeps it in the parallel edge of its
+//! triple or in triples of a reifier ([`crate::rdf::annotations`]). A commit that only moves it from
+//! one to the other has not changed it. The parallel edges follow from the annotations that come out,
+//! so a merge can give them values that no commit has. It knows these edges as well
+//! ([`CommitDelta::own_edges`]). A merge that gives a copy of an annotation another number, because the
+//! one before it is gone, is not explained.
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
