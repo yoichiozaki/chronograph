@@ -39,8 +39,7 @@ cargo build --locked --profile wasm --target wasm32-unknown-unknown -p chronogra
 node tests/wasm/smoke.mjs   # checks the module through the JavaScript wrapper, then the logic of the pages that use it
 ```
 
-The `wasm` profile is the release profile without debug information, with symbols stripped and
-whole-program LTO. The wrapper, [`site/playground/chronograph.js`](../site/playground/chronograph.js),
+The `wasm` profile is the release profile with symbols stripped, optimized as a whole (one codegen unit, fat LTO). The wrapper, [`site/playground/chronograph.js`](../site/playground/chronograph.js),
 is a dependency-free ES module (MIT OR Apache-2.0): `load(source)` accepts a URL, a `Response`, bytes
 or a compiled `WebAssembly.Module` and returns a `Chronograph` object whose `call(op, fields)` sends
 one request. `fields` is a plain object or a `Map` with string keys (of any realm, so also one that a

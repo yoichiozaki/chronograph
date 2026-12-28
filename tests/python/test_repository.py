@@ -30,6 +30,7 @@ from typing import Any
 from unittest import mock
 
 import chronograph as cg
+from _interpreter import others_run_during
 from chronograph import __main__ as command_line
 from chronograph import rdf, sparql
 
@@ -1224,7 +1225,9 @@ class RemoteReplication(RepoTest):
 
                 thread = threading.Thread(target=serve)
                 thread.start()
-                remote = cg.RemoteRepository(f"http://127.0.0.1:{listener.getsockname()[1]}", timeout=0.5)
+                # A server that does not stall gets time, because it may not have the processor.
+                patience = 0.5 if error == "timed out" else 12
+                remote = cg.RemoteRepository(f"http://127.0.0.1:{listener.getsockname()[1]}", timeout=patience)
                 started = time.monotonic()
                 if error is None:
                     self.assertEqual(remote.refs(), {"main": commit})
@@ -1444,9 +1447,9 @@ class RemoteReplication(RepoTest):
                 new = local.get_ref("main")
                 while new not in origin:
                     time.sleep(0.01)
-                time.sleep(1.0)
+                time.sleep(1.5)
                 _thread.interrupt_main()
-                time.sleep(0.5)
+                time.sleep(1.5)
                 lock.unlink()
 
             threads = [threading.Thread(target=push), threading.Thread(target=interrupt)]
@@ -1766,15 +1769,19 @@ class GarbageCollection(RepoTest):
         repo = self.repo(lock_timeout=60)
         script = textwrap.dedent(
             """
-            import pathlib, sys
+            import pathlib, random, sys, time
             import chronograph as cg
 
             path, url, worker, rounds = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
             repo = cg.Repository(path, lock_timeout=60)
             if worker < 0:
-                removed = 0
+                removed, begin = 0, time.monotonic()
                 while not pathlib.Path(path + ".done").exists():
                     removed += len(repo.gc(min_age_seconds=0).removed)
+                    # A push needs two requests without a whole collection between them, a hundred times at
+                    # most. On a busy machine this process does not wait for its turn as often as the others.
+                    late = time.monotonic() - begin - 2
+                    time.sleep(random.uniform(0, min(max(late, 0) / 10, 1)))
                 print(removed)
                 sys.exit()
 
@@ -1962,32 +1969,7 @@ class Failures(RepoTest):
         self.assertNotIn(42, repo)
         if not getattr(sys, "_is_gil_enabled", lambda: True)():
             self.skipTest("no GIL to release")
-        # With a long switch interval, a thread waiting for the GIL runs only when the checking
-        # thread releases it, which the file-system lookup inside `in` does.
-        progress = [0]
-        stop = threading.Event()
-
-        def count() -> None:
-            while not stop.is_set():
-                progress[0] += 1
-                time.sleep(0)
-
-        interval = sys.getswitchinterval()
-        sys.setswitchinterval(10.0)
-        counter = threading.Thread(target=count)
-        counter.start()
-        try:
-            time.sleep(0.05)
-            before = progress[0]
-            for _ in range(2000):
-                for commit_id in ids:
-                    _ = commit_id in repo
-            during = progress[0] - before
-        finally:
-            stop.set()
-            sys.setswitchinterval(interval)
-            counter.join()
-        self.assertGreater(during, 0)
+        self.assertTrue(others_run_during(lambda: ids[0] in repo))
 
     def test_paths_locks_and_timeouts(self) -> None:
         with self.assertRaises(cg.RepositoryError) as caught:

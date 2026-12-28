@@ -10,6 +10,7 @@ use super::super::{StandingQuery, execute, query};
 use super::probes::{DENSE, EAGER, FOUND, LIMIT, SCAN};
 use crate::attrs::Value;
 use crate::graph::{Graph, Snapshot};
+use crate::tests::ONE_IN;
 
 type Params = BTreeMap<String, Value>;
 
@@ -517,6 +518,7 @@ fn answer(s: &Snapshot, text: &str, params: &Params) -> String {
 
 fn cases(default: u64) -> u64 {
     let cases = std::env::var("CHRONOGRAPH_LOOKUP_CASES").ok();
+    let default = default / ONE_IN as u64;
     cases.map_or(default, |n| n.parse().expect("a number"))
 }
 
@@ -561,7 +563,7 @@ fn queries_with_lookups_answer_like_scans() {
     let found = FOUND.get();
     // (Three ways look nodes up.)
     assert!(
-        rows > 2500 && errors > 700 && found > 10_000,
+        rows > 2500 / ONE_IN && errors > 700 / ONE_IN && found > 10_000 / ONE_IN,
         "{rows} with rows, {errors} errors, {found} lookups"
     );
 }
@@ -624,7 +626,7 @@ fn statements_with_lookups_change_the_graph_like_scans() {
     }
     let found = FOUND.get();
     assert!(
-        changed > 1500 && errors > 500 && found > 5000,
+        changed > 1500 / ONE_IN && errors > 500 / ONE_IN && found > 5000 / ONE_IN,
         "{changed} changes, {errors} errors, {found} lookups"
     );
 }
@@ -903,7 +905,10 @@ fn a_list_finds_what_its_items_find() {
         }
     }
     let found = FOUND.get();
-    assert!(rows > 9000 && found > 3000, "{rows} rows, {found} lookups");
+    assert!(
+        rows > 9000 / ONE_IN && found > 3000 / ONE_IN,
+        "{rows} rows, {found} lookups"
+    );
 }
 
 /// A list that is the same for every row is gone through once, however many rows ask for it, and once

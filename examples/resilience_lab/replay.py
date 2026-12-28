@@ -307,6 +307,12 @@ def route(version: Version, demand: Mapping[str, int] | None = None) -> Routing:
     )
 
 
+def threads() -> int:
+    """As many as the library itself would use, but eight at most."""
+    limit = os.environ.get("CHRONOGRAPH_NUM_THREADS", "")
+    return min(8, (int(limit) if limit.isdecimal() else 0) or os.cpu_count() or 1)
+
+
 def route_all(states: Sequence[State], demand: Mapping[str, int], workers: int | None = None) -> list[Routing]:
     """:func:`route` for every state, on several threads (the solver releases the interpreter).
     ``AssertionError`` when a routing leaves another demand undelivered than the state's index."""
@@ -319,7 +325,7 @@ def route_all(states: Sequence[State], demand: Mapping[str, int], workers: int |
             memo[digest] = len(unique)
             unique.append(s.version)
         where.append(memo[digest])
-    with ThreadPoolExecutor(workers or min(8, os.cpu_count() or 1)) as pool:
+    with ThreadPoolExecutor(workers or threads()) as pool:
         solved = list(pool.map(partial(route, demand=demand), unique))
     out = [solved[i] for i in where]
     for s, r in zip(states, out, strict=True):

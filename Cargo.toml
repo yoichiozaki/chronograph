@@ -36,17 +36,30 @@ missing_debug_implementations = "warn"
 dbg_macro = "warn"
 todo = "warn"
 
-[profile.release]
+# A backtrace has its functions and lines, a debugger no variables: that halves the time to build all tests, and takes
+# a tenth of the space.
+[profile.dev]
 debug = "line-tables-only"
-codegen-units = 1
+
+# Optimized in four parts side by side, and then across them: a wheel takes less than half of the time that it took as one
+# part, and the benchmarks 1 to 2% more (decision 113).
+[profile.release]
+codegen-units = 4
 lto = "thin"
 
 [profile.bench]
 inherits = "release"
 
-# The WebAssembly module for browsers: no debug info, symbols stripped, whole-program LTO.
+# For the tests of what a release does: optimized, without debug assertions and overflow checks. Link-time optimization
+# would treat the whole library again for each of the sixty test programs, which took thirteen times as long as to run them.
+[profile.release-tests]
+inherits = "release"
+codegen-units = 16
+lto = "off"
+
+# The WebAssembly module for browsers: symbols stripped, whole-program LTO.
 [profile.wasm]
 inherits = "release"
-debug = false
 strip = true
+codegen-units = 1
 lto = true

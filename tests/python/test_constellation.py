@@ -52,6 +52,7 @@ def dijkstra(links: list[tuple[str, str, int]], source: str) -> dict[str, int]:
 
 
 class ConstellationExample(unittest.TestCase):
+    divisible = True  # among processes: what it prepares takes no time (scripts/parallel_unittest.py)
     net: model.Constellation
 
     @classmethod

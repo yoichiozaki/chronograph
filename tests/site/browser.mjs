@@ -196,7 +196,7 @@ async function pageTarget(port) {
 
 async function devtoolsPort(profile) {
   const file = join(profile, "DevToolsActivePort");
-  for (let i = 0; i < 200; i++) {
+  for (let i = 0; i < 600; i++) { // the first start on a busy machine has taken more than 20 s
     if (existsSync(file)) {
       const [port] = readFileSync(file, "utf8").split("\n");
       if (port) return Number(port);

@@ -2,6 +2,46 @@
 Evidence-backed status. Superseded results are marked *stale*. Raw logs live under ignored `build/evidence/`
 and benchmark data under ignored `build/bench/`.
 
+## Faster tests and CI (complete, 2026-12-29)
+
+The owner asked for faster tests and CI. What a push costs, in minutes:
+
+| | Before (`bb4583f8` on `main`) | Now (pull request [#714](https://github.com/yoichiozaki/chronograph/pull/714), `1ed51ef` and `1bef067`) |
+|---|---:|---:|
+| `ci.yml`, until its last result | 92 (run 52251546087) | 12 and 13 (runs 52334839450, 52349840829) |
+| its jobs: their number, their work together, the longest one | 27, 940, 68 | 18, 131, 12 |
+| `macos.yml`, the job; its wait for a runner comes on top | 118 (run 52251546062) | 40 (run 52349840881) |
+| `pages.yml` for a pull request | 13 (run 52251545959) | 10 to 12 (runs 52331799628, 52349840940) |
+
+| What takes the time | Before | Now |
+|---|---:|---:|
+| 293 mutation controls, now 294 | 4 jobs with 42 to 49 min | 3.7 min |
+| Tests in release mode, Linux: build and run | 1,129 s | 229 s |
+| A wheel, Linux and Windows | 320 s, 408 s | 93 to 157 s, 175 to 295 s |
+| Unoptimized native tests, Windows, without the build | 649 s | 330 s |
+| Python suite, Linux: with all random cases, with a quarter of them | 250 s | 94 s, 73 s |
+
+- **The same is tested.** 1,455 native tests on Linux and 1,460 on Windows (one more than before, #715), 834 Python tests on
+  all seven interpreters on Linux and Windows, three on ARM and four on macOS, the acceptance contract 8 of 8 on each,
+  every wheel on every system, all mutants, 97.09% line coverage (before: 97.10%). [Decision 113](docs/decisions.md) says how
+  that is faster, what was measured and rejected, and which random cases run where.
+- **What it costs.** Wheels are compiled in four parts, and the library's benchmarks take 1.1% longer (geometric mean of 22
+  cases; 1.7% for 14 others), maximum flows 2 to 7%. One line in `Cargo.toml` (`codegen-units = 1`) takes that back.
+- **Found on the way.** Tests that run side by side get less of the processor, and that showed:
+  - a defect of the library (#715): two writers that create refs which exclude each other could drive each other round in
+    circles until one failed with "No such file or directory";
+  - six tests that relied on something to happen within a fraction of a second or a hundred attempts, one of which kept
+    its process from ending, and two that compared the time of a short run with that of a long one, which a busy machine
+    does not slow down alike (one failed on macOS, run 52337502337);
+  - a test that could not fail: `test_native_work_releases_the_interpreter` counted also during a call that keeps the
+    interpreter. It has a probe with a control now.
+- **Runs under load**, with up to twice as many processes as processors: 180 times the Python suite (runs 52308454811,
+  52311003066, 52324951574), of which seven failed, and 42 times the Rust tests (runs 52311745477, 52349813760), of which
+  two failed, all for the reasons above. After the repairs the Python suite 60 times (run 52340126735) and the Rust tests
+  30 times (run 52355490196): none failed.
+- The twenty jobs that GitHub runs at a time are for the whole account. While another repository uses them, those of a push
+  wait: 7 minutes in run 52321542964.
+
 ## Four reviews by two models (complete, 2026-12-28)
 
 The owner asked for two models, gpt-6.3-astra and Gemini 4 Neon, to look for anything that is left to do, for their

@@ -11,6 +11,7 @@ use crate::attrs::Value;
 use crate::graph::{Graph, Snapshot};
 use crate::rdf::mapping::edge_key;
 use crate::rdf::{Graphs, RdfView};
+use crate::tests::ONE_IN;
 
 pub(crate) const EX: &str = "http://ex/";
 const NNI: &str = "http://www.w3.org/2001/XMLSchema#nonNegativeInteger";
@@ -1214,7 +1215,7 @@ fn assert_like_the_letter(r: &Reasoner, letter: &Datalog, what: &str) -> usize {
 fn what_is_left_out_of_the_datatype_rules_makes_no_difference() {
     let (mut compared, mut smaller, mut clashes, mut repeated) = (0, 0, 0, 0);
     let mut uses = 0;
-    for seed in 0..80 {
+    for seed in 0..80 / ONE_IN as u64 {
         let mut g = random_ontology(500 + seed, 25).branch();
         let mut rng = Rng::new(seed);
         if seed % 2 == 0 {
@@ -1247,7 +1248,7 @@ fn what_is_left_out_of_the_datatype_rules_makes_no_difference() {
     }
     let counts = [compared, smaller, clashes, repeated, uses];
     assert!(
-        compared > 60 && counts.iter().all(|n| *n > 20),
+        compared > 60 / ONE_IN && counts.iter().all(|n| *n > 20 / ONE_IN),
         "{counts:?}"
     );
 }
@@ -2297,7 +2298,9 @@ fn selected_graphs_are_reasoned_over_as_one_graph() {
     let policies = [UpdatePolicy::Dynamic, UpdatePolicy::Conservative];
     let key = |i: usize, p: &str| edge_key(p, graph_name(i).as_deref());
     let mut modes = [[0u32; 2]; 2];
-    for seed in 0..8u64 {
+    // (Half of them, at least, for both profiles.)
+    let seeds = 8 / ONE_IN.min(2);
+    for seed in 0..seeds as u64 {
         let profile = [Profile::OwlRl, Profile::Rdfs][usize::from(seed % 4 == 3)];
         let mut rng = Rng::new(451 + seed);
         let mut model: Vec<(usize, String, String, String)> = Vec::new();
@@ -2367,8 +2370,9 @@ fn selected_graphs_are_reasoned_over_as_one_graph() {
         }
     }
     let [dynamic, conservative] = modes;
+    let least = 50 * seeds as u32 / 8;
     assert!(
-        dynamic[0] > 200 && conservative[0] > 50 && conservative[1] > 50,
+        dynamic[0] > 4 * least && conservative.iter().all(|n| *n > least),
         "{modes:?}"
     );
 }
@@ -2990,15 +2994,19 @@ fn unions_add_each_new_triple_once_in_linear_time() {
         assert_eq!(union.content_digest(), expected.content_digest());
         elapsed
     };
-    // Eight times the triples take 8 times as long, or 64 times if every new triple is compared
-    // with all before it. Other processes can only slow a run down, so the fastest runs count.
+    // Eight times the triples take as long as eight runs, or 8 times as long if every new triple is
+    // compared with all before it. Other processes can only slow a run down, so the fastest runs
+    // count, and they slow down the eight as much as the one.
     let (mut small, mut large) = (Duration::MAX, Duration::MAX);
     let linear = (0..8).any(|_| {
-        small = small.min(run(4_000));
+        small = small.min((0..8).map(|_| run(4_000)).sum());
         large = large.min(run(32_000));
-        large < small * 20
+        large * 2 < small * 5
     });
-    assert!(linear, "{small:?} for 4,000 triples, {large:?} for 32,000");
+    assert!(
+        linear,
+        "{small:?} for 8 times 4,000 triples, {large:?} for 32,000"
+    );
 }
 
 #[test]
@@ -3152,7 +3160,7 @@ fn brute_force(a: &Snapshot, b: &Snapshot, alignment: &[Correspondence]) -> (u64
 #[test]
 fn exact_repairs_are_minimal_against_brute_force() {
     let mut conflicted = 0;
-    for seed in 0..8u64 {
+    for seed in 0..8 / ONE_IN as u64 {
         let mut rng = Rng::new(seed);
         let names_a: Vec<String> = (0..5).map(|i| format!(":a{i}")).collect();
         let names_b: Vec<String> = (0..4).map(|i| format!(":b{i}")).collect();
@@ -3228,7 +3236,7 @@ fn exact_repairs_are_minimal_against_brute_force() {
             );
         }
     }
-    assert!(conflicted >= 3, "{conflicted}");
+    assert!(conflicted > 2 / ONE_IN, "{conflicted}");
     // Overlapping conflicts: {P1, P2} and {P2, P3} share P2 ≡ Z1, {Q1, Q2} and {Q1, Q3} share
     // Q1 ≡ Z2. The search meets a heavier repair first ({P1, P2, Q1}: 0.35), and the lightest
     // one ({P2, Q1}: 0.3) only stays within reach if the bound counts a shared correspondence

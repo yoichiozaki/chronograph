@@ -9,10 +9,10 @@ Profiles
          self-tests, oracle.
   full   quick + release-mode tests, doc tests/rustdoc, ignored long campaigns, FFI suite,
          stress subprocesses, mutation controls, benchmark smoke.
-  dist   isolated wheel + sdist builds, packed-file/metadata checks, fresh-venv installs per
-         CPython version from outside the checkout (acceptance, API tests, examples, mypy
-         --strict typed consumer), sdist install, the packed core crate (its files, its tests run
-         from the unpacked archive, an external Cargo consumer), SHA-256 sums.
+  dist   sdist and the wheels built from it (isolated), packed-file/metadata checks, fresh-venv
+         installs per CPython version from outside the checkout (acceptance, API tests, examples,
+         mypy --strict typed consumer), the packed core crate (its files, its tests run from the
+         unpacked archive, an external Cargo consumer), SHA-256 sums.
   bench  benchmark smoke + standard profiles (optional target) via scripts/bench.py.
 
 Every profile writes build/evidence/<profile>-<UTC timestamp>/summary.json (with a number at the
@@ -52,6 +52,7 @@ import time
 import zipfile
 from collections import Counter
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO, Any, TypeGuard
@@ -65,6 +66,8 @@ PYTHONS = ("3.11", "3.12", "3.13", "3.14", "3.15", "3.14t", "3.15t")
 # there; docs/verification.md, "Test requirements by interpreter").
 NUMPY_PYTHON = "3.13"
 ONE_PYTHON = ("NumPy", "SciPy", "PyArrow", "Polars", "pandas")
+# The random cases are the same in every run, so a wheel is tried with all of them on one interpreter only.
+ONE_CASE_IN_FOUR = {"CHRONOGRAPH_ONE_CASE_IN": "4"}
 # What the builds and the checks read, for the evidence fingerprint: fingerprint_inputs() adds the
 # Markdown pages and the files that pyproject.toml names. A test (tests/scripts/test_verify.py) knows
 # every other file of the repository, so that a new input cannot be forgotten here.
@@ -98,6 +101,10 @@ SKIP_FILES = {".DS_Store", "Thumbs.db"}
 PY_LINT_PATHS = ["python", "examples", "tests/python", "tests/scripts", "tests/site", "scripts"]
 # Self-tests of the verification and benchmark scripts (standard library only, no build needed).
 SCRIPT_TESTS = ROOT / "tests" / "scripts"
+# Runs the tests of a directory in several processes, with the output of unittest.
+PARALLEL_UNITTEST = ROOT / "scripts" / "parallel_unittest.py"
+# `cargo test`, but several programs at a time.
+CARGO_TEST = [sys.executable, "-I", ROOT / "scripts" / "parallel_cargo_test.py"]
 # Tests of the documentation site generator (scripts/build_site.py); they need `markdown`, which
 # the pinned tool environment provides.
 SITE_TESTS = ROOT / "tests" / "site" / "test_build_site.py"
@@ -496,6 +503,23 @@ def whole(value: object, least: int = 0) -> TypeGuard[int]:
     return isinstance(value, int) and not isinstance(value, bool) and value >= least
 
 
+@dataclass(frozen=True)
+class Step:
+    """A command of a profile, and what makes its result a PASS (Runner.run())."""
+
+    name: str
+    argv: Sequence[object]
+    cwd: Path = ROOT
+    mandatory: bool = True
+    parse: Callable[[str], dict[str, int]] | None = None
+    env: dict[str, str] | None = None
+    timeout: float | None = None
+    expect: Callable[[str], str | None] | None = None
+    evidence: Evidence | None = None
+    # Whether a failure is expected, so that nobody needs to see the end of the output.
+    quiet: bool = False
+
+
 class Runner:
     """Runs the steps of a profile, each within a time limit (`limit` seconds unless the step has its own): one that
     hangs is an ERROR, and the next one runs. The evidence is written as it comes about, so that it is there even if
@@ -512,8 +536,9 @@ class Runner:
         self.extra: dict[str, object] = {}
         self._write_summary("UNFINISHED")
 
-    def _log_path(self, name: str) -> Path:
-        return self.out_dir / f"{len(self.results):02d}-{re.sub(r'[^A-Za-z0-9_.-]+', '_', name)[:80]}.log"
+    def _log_path(self, name: str, number: int | None = None) -> Path:
+        number = len(self.results) if number is None else number
+        return self.out_dir / f"{number:02d}-{re.sub(r'[^A-Za-z0-9_.-]+', '_', name)[:80]}.log"
 
     def run(
         self,
@@ -531,52 +556,76 @@ class Runner:
         """Runs one step. A step with a parser must also produce the evidence `evidence` asks for
         (by default: a recognized summary and at least one executed test); exit code 0 without
         it is INCOMPLETE, not PASS."""
-        args = [str(a) for a in argv]
-        env = env or self.env
+        return self.run_all([Step(name, argv, cwd, mandatory, parse, env, timeout, expect, evidence)])[0]
+
+    def run_all(self, steps: Sequence[Step], workers: int = 1) -> list[StepResult]:
+        """Runs steps that do not need each other, as many at a time as there are workers, and records them in their
+        order."""
+        first = len(self.results)
+        if workers <= 1 or len(steps) <= 1:
+            return [self._record(self._run(step, first + k, []), step.quiet) for k, step in enumerate(steps)]
+        limits: list[Limit] = []
+        with ThreadPoolExecutor(workers) as pool:
+            running = [pool.submit(self._run, step, first + k, limits) for k, step in enumerate(steps)]
+            try:
+                results = []
+                for step, future in zip(steps, running, strict=True):
+                    while not wait([future], timeout=1).done:  # in pieces, see joined()
+                        pass
+                    results.append(self._record(future.result(), step.quiet))
+                return results
+            except BaseException:
+                pool.shutdown(wait=False, cancel_futures=True)
+                for limit in limits:
+                    limit.end = -math.inf  # ends the commands that run, for which the pool waits
+                raise
+
+    def _run(self, step: Step, number: int, limits: list[Limit]) -> StepResult:
+        """Runs a step and judges it. Its time limit, which begins now, joins the others."""
+        args = [str(a) for a in step.argv]
+        env = step.env or self.env
         exe = shutil.which(args[0], path=env.get("PATH")) if not os.path.isabs(args[0]) else args[0]
         if exe is None or not Path(exe).exists():
-            result = StepResult(
-                name, args, str(cwd), "UNAVAILABLE", None, 0.0, note=f"tool not found: {args[0]}", mandatory=mandatory
+            note = f"tool not found: {args[0]}"
+            return StepResult(
+                step.name, args, str(step.cwd), "UNAVAILABLE", None, 0.0, note=note, mandatory=step.mandatory
             )
-            self._record(result)
-            return result
-        log_path = self._log_path(name)
-        print(f"[verify] {name}: {' '.join(args)}", flush=True)
+        log_path = self._log_path(step.name, number)
+        print(f"[verify] {step.name}: {' '.join(args)}", flush=True)
+        limit = Limit(self.limit if step.timeout is None else step.timeout)
+        limits.append(limit)
         start = time.perf_counter()
-        output, code = execute([exe, *args[1:]], cwd, env, self.limit if timeout is None else timeout, log_path)
+        output, code = execute([exe, *args[1:]], step.cwd, env, limit, log_path)
         seconds = time.perf_counter() - start
         log_path.write_text(output, encoding="utf-8")
-        counts = parse(output) if parse else {}
+        counts = step.parse(output) if step.parse else {}
         status = "PASS" if code == 0 else ("ERROR" if code is None else "FAIL")
         note = ""
         if status == "PASS" and counts.get("failed", 0):
             status = "FAIL"
-        if status == "PASS" and expect is not None:
-            problem = expect(output)
+        if status == "PASS" and step.expect is not None:
+            problem = step.expect(output)
             if problem:
                 status, note = "FAIL", problem
-        gate = evidence if evidence is not None else DEFAULT_EVIDENCE.get(parse) if parse else None
+        gate = step.evidence
+        if gate is None and step.parse:
+            gate = DEFAULT_EVIDENCE.get(step.parse)
         if status == "PASS" and gate is not None:
             problem, note = gate.check(counts, output)
             if problem:
                 status, note = "INCOMPLETE", problem
-        result = StepResult(
-            name,
+        return StepResult(
+            step.name,
             args,
-            str(cwd),
+            str(step.cwd),
             status,
             code,
             round(seconds, 3),
             counts,
             str(log_path.relative_to(ROOT)),
             note,
-            mandatory,
+            step.mandatory,
         )
-        self._record(result)
-        if status != "PASS":
-            tail = output.strip().splitlines()[-40:]
-            print("\n".join(f"[verify]   | {line}" for line in tail), flush=True)
-        return result
 
     def check(self, name: str, fn: Callable[[], tuple[bool, str]], *, mandatory: bool = True) -> bool:
         """Records an in-process check; `fn` returns (ok, details). At the time limit its command is ended, and it
@@ -629,13 +678,19 @@ class Runner:
         status = "UNAVAILABLE" if mandatory else "SKIPPED"
         self._record(StepResult(name, [], str(ROOT), status, None, 0.0, note=reason, mandatory=mandatory))
 
-    def _record(self, result: StepResult) -> None:
+    def _record(self, result: StepResult, quiet: bool = True) -> StepResult:
+        """Writes a result down and prints it, with the end of the output of a step that failed unless it is
+        ``quiet``."""
         self.results.append(result)
         self._write_summary("UNFINISHED")
         tag = "" if result.mandatory else " (optional)"
         extra = f" {result.counts}" if result.counts else ""
         note = f" - {result.note}" if result.note and result.status != "PASS" else ""
         print(f"[verify]   -> {result.status}{tag} in {result.seconds:.1f}s{extra}{note}", flush=True)
+        if not quiet and result.log and result.status != "PASS":
+            tail = (ROOT / result.log).read_text(encoding="utf-8").strip().splitlines()[-40:]
+            print("\n".join(f"[verify]   | {line}" for line in tail), flush=True)
+        return result
 
     def ok(self) -> bool:
         return all(r.status == "PASS" for r in self.results if r.mandatory)
@@ -1022,58 +1077,40 @@ CARGO_WORKSPACES = (
 )
 
 
-def profile_quick(r: Runner) -> None:
+# The other workspaces share the target directory of the first one.
+def in_workspace(manifest: Path) -> list[object]:
+    return ["--manifest-path", manifest, "--target-dir", ROOT / "target"]
+
+
+def lint(r: Runner) -> None:
+    """Formats and lints: the Rust workspaces, which have a Cargo.lock each, and the Python files."""
     r.run("cargo fmt --check", ["cargo", "fmt", "--all", "--", "--check"])
-    r.run(
-        "cargo clippy (workspace, all targets, -D warnings)",
-        ["cargo", "clippy", "--workspace", "--all-targets", "--locked", "--", "-D", "warnings"],
-    )
-    r.run("cargo test (native crates)", ["cargo", "test", "--locked"], parse=cargo_test_counts)
-    # The benchmark harness is a separate workspace (own Cargo.lock); it shares the target directory.
-    bench = ["--manifest-path", BENCH_MANIFEST]
-    r.run("cargo fmt --check (benchmark workspace)", ["cargo", "fmt", *bench, "--all", "--", "--check"])
-    r.run(
-        "cargo clippy (benchmark workspace, -D warnings)",
-        [
-            "cargo",
-            "clippy",
-            *bench,
-            "--target-dir",
-            ROOT / "target",
-            "--all-targets",
-            "--locked",
-            "--",
-            "-D",
-            "warnings",
-        ],
-    )
+    clippy = ["--all-targets", "--locked", "--", "-D", "warnings"]
+    r.run("cargo clippy (workspace, all targets, -D warnings)", ["cargo", "clippy", "--workspace", *clippy])
+    for name, manifest in (("benchmark", BENCH_MANIFEST), ("GPU", GPU_MANIFEST)):
+        fmt = ["cargo", "fmt", "--manifest-path", manifest, "--all", "--", "--check"]
+        r.run(f"cargo fmt --check ({name} workspace)", fmt)
+        r.run(f"cargo clippy ({name} workspace, -D warnings)", ["cargo", "clippy", *in_workspace(manifest), *clippy])
+    python_lint(r)
+
+
+def native_tests(r: Runner) -> None:
+    """The Rust tests of the library, its extension example and the protocol of the WebAssembly module."""
+    r.run("cargo test (native crates)", [*CARGO_TEST, "--locked"], parse=cargo_test_counts)
+
+
+def other_workspaces(r: Runner) -> None:
+    """The Rust tests of the benchmark and of the GPU kernels, and an example."""
     r.run(
         "cargo test (benchmark workspace)",
-        ["cargo", "test", *bench, "--target-dir", ROOT / "target", "--locked"],
+        ["cargo", "test", *in_workspace(BENCH_MANIFEST), "--locked"],
         parse=cargo_test_counts,
     )
-    # The GPU kernels are another separate workspace (wgpu). Their tests compare every kernel with
-    # the CPU on the default adapter and skip without one, unless CHRONOGRAPH_REQUIRE_GPU=1.
-    gpu = ["--manifest-path", GPU_MANIFEST]
-    r.run("cargo fmt --check (GPU workspace)", ["cargo", "fmt", *gpu, "--all", "--", "--check"])
-    r.run(
-        "cargo clippy (GPU workspace, -D warnings)",
-        [
-            "cargo",
-            "clippy",
-            *gpu,
-            "--target-dir",
-            ROOT / "target",
-            "--all-targets",
-            "--locked",
-            "--",
-            "-D",
-            "warnings",
-        ],
-    )
+    # The tests of the GPU kernels compare every kernel with the CPU on the default adapter and skip
+    # without one, unless CHRONOGRAPH_REQUIRE_GPU=1.
     r.run(
         "cargo test (GPU workspace; skipped without an adapter)",
-        ["cargo", "test", *gpu, "--target-dir", ROOT / "target", "--locked", "--", "--nocapture"],
+        ["cargo", "test", *in_workspace(GPU_MANIFEST), "--locked", "--", "--nocapture"],
         parse=cargo_test_counts,
         evidence=GpuTests(),
     )
@@ -1082,13 +1119,20 @@ def profile_quick(r: Runner) -> None:
         ["cargo", "run", "--locked", "-q", "-p", "chronograph-core", "--example", "what_if"],
         expect=lambda out: None if "Some(13)" in out else "unexpected example output",
     )
-    python_lint(r)
+
+
+def script_tests(r: Runner) -> None:
+    """The tests of the scripts: the site generator, the benchmark reports and the verification gates."""
     site_tests(r)
     r.run(
         "script self-tests (tests/scripts: benchmark reports, verification gates)",
-        [sys.executable, "-I", "-m", "unittest", "discover", "-s", SCRIPT_TESTS, "-t", SCRIPT_TESTS],
+        [sys.executable, "-I", PARALLEL_UNITTEST, "-s", SCRIPT_TESTS],
         parse=unittest_counts,
     )
+
+
+def documents(r: Runner) -> None:
+    """What the documentation and the metadata say, and the oracle of the acceptance contract."""
     r.check("documentation links resolve (files and heading anchors)", check_markdown_links)
     r.check("documentation tables (every row has the cells of its header)", check_markdown_tables)
     r.check("one version (manifests, changelog, documentation)", check_versions)
@@ -1539,20 +1583,6 @@ def wheel_files(wheel: Path) -> dict[str, bytes]:
         return {n: z.read(n) for n in z.namelist() if not n.endswith("/") and not n.endswith(".dist-info/RECORD")}
 
 
-def sdist_package_files(sdist: Path) -> dict[str, bytes]:
-    """The Python package files of `sdist` (`python/chronograph/...`) by their installed path."""
-    import tarfile
-
-    files: dict[str, bytes] = {}
-    with tarfile.open(sdist) as t:
-        for member in t.getmembers():
-            parts = member.name.split("/")
-            data = t.extractfile(member) if member.isfile() and parts[1:3] == ["python", "chronograph"] else None
-            if data is not None:
-                files["/".join(parts[2:])] = data.read()
-    return files
-
-
 def check_installed(py: Path, expected: dict[str, bytes]) -> tuple[bool, str]:
     """Whether interpreter `py` has every file of `expected` installed byte for byte."""
     # UTF-8 also for a path that the locale's encoding cannot hold.
@@ -1569,20 +1599,25 @@ def compare_installed(site: Path | None, expected: dict[str, bytes]) -> tuple[bo
     return True, f"{len(expected)} installed files equal the artifact's"
 
 
-def python_tests(r: Runner, py: Path, version: str, cwd: Path, label: str, *, numpy: bool = False) -> None:
+def python_tests(
+    r: Runner, py: Path, version: str, cwd: Path, label: str, *, numpy: bool = False, every_case: bool = True
+) -> None:
     """Runs every tests/python module against the package installed for `py`, which is CPython `version`;
     NetworkX must be present (CHRONOGRAPH_REQUIRE_NETWORKX=1 turns a missing oracle into a failure
     instead of a skip), and with ``numpy`` the packages of ONE_PYTHON too (CHRONOGRAPH_REQUIRE_NUMPY,
-    _SCIPY and _ARROW). Verbose output names every skip, so that only the known platform skips can pass."""
+    _SCIPY and _ARROW). Verbose output names every skip, so that only the known platform skips can pass. Without
+    ``every_case`` the longest comparisons try one in four of their random cases (tests/python/_cases.py)."""
     env = dict(r.env, CHRONOGRAPH_REQUIRE_NETWORKX="1")
     if numpy:
         env["CHRONOGRAPH_REQUIRE_NUMPY"] = "1"
         env["CHRONOGRAPH_REQUIRE_SCIPY"] = "1"
         env["CHRONOGRAPH_REQUIRE_ARROW"] = "1"
+    if not every_case:
+        env |= ONE_CASE_IN_FOUR
     required = f", {', '.join(ONE_PYTHON)} required" if numpy else ""
     r.run(
-        f"{label}Python test suite (installed wheel, -I, unittest discover{required})",
-        [py, "-I", "-m", "unittest", "discover", "-v", "-s", PY_TESTS, "-t", PY_TESTS],
+        f"{label}Python test suite (installed wheel, -I{required}{'' if every_case else ', one random case in four'})",
+        [py, "-I", PARALLEL_UNITTEST, "-s", PY_TESTS],
         cwd=cwd,
         env=env,
         parse=unittest_counts,
@@ -1624,50 +1659,83 @@ def keep_artifacts(r: Runner, artifacts: Sequence[Path]) -> None:
     r.extra["artifacts_kept"] = keep.relative_to(ROOT).as_posix()
 
 
-def profile_dist(r: Runner, pythons: Sequence[str]) -> None:
+def profile_dist(r: Runner, pythons: Sequence[str], parts: Collection[str]) -> None:
+    """Builds the packages, and installs and tests each of them outside the checkout."""
+    if shutil.which("uv", path=r.env.get("PATH")) is None:
+        r.skip("dist", "uv is required for isolated builds (https://docs.astral.sh/uv/)", mandatory=True)
+        return
     tmp = Path(tempfile.mkdtemp(prefix="chronograph dist "))
+    r.extra["dist_tmp"] = str(tmp)
     try:
-        _profile_dist(r, pythons, tmp)
+        outside = tmp / "outside checkout"
+        outside.mkdir()
+        if "wheels" in parts and (sdist := build_sdist(r, tmp / "dist")):
+            wheels = build_wheels(r, pythons, unpack_sdist(sdist, tmp / "source"), tmp / "dist")
+            keep_artifacts(r, [*wheels.values(), sdist])
+            install_wheels(r, pythons, wheels, tmp, outside)
+        if "crate" in parts or "crate-tests" in parts:
+            package = packed_crate(r, tmp)
+            if package is None:
+                r.skip("the packed crate", "the core crate could not be packed", mandatory=True)
+            else:
+                if "crate-tests" in parts:
+                    test_crate(r, package)
+                if "crate" in parts:
+                    use_crate(r, package, tmp)
     finally:
         remove_temp(tmp)
 
 
-def _profile_dist(r: Runner, pythons: Sequence[str], tmp: Path) -> None:
-    r.extra["dist_tmp"] = str(tmp)
-    dist = tmp / "dist"
-    uv = shutil.which("uv", path=r.env.get("PATH"))
-    if uv is None:
-        r.skip("dist", "uv is required for isolated builds (https://docs.astral.sh/uv/)", mandatory=True)
-        return
+def build_wheels(r: Runner, pythons: Sequence[str], source: Path, dist: Path) -> dict[str, Path]:
+    """Builds the wheel of every family that these versions need from the unpacked source distribution, as an installer
+    would do without a wheel. So nothing is missing in it. Checks the wheels."""
     wheels: dict[str, Path] = {}
-    for family in sorted({"abi3"} | {wheel_family(v) for v in pythons}):
+    for family in sorted({wheel_family(v) for v in pythons}):
         interpreter = FAMILY_BUILD_PYTHON.get(family) or next(v for v in pythons if wheel_family(v) == family)
         out = dist / family
         step = r.run(
             f"uv build --wheel ({family}, CPython {interpreter}, isolated)",
-            ["uv", "build", "--wheel", "--python", interpreter, "--out-dir", out],
+            ["uv", "build", "--wheel", "--python", interpreter, "--out-dir", out, source],
         )
         built = sorted(out.glob("*.whl"))
         if step.status == "PASS" and built:
             wheels[family] = built[0]
             r.check(f"wheel contents and metadata ({family})", lambda w=built[0], f=family: check_wheel(w, f))
-    r.run("uv build --sdist (isolated)", ["uv", "build", "--sdist", "--out-dir", dist])
-    sdists = sorted(dist.glob("*.tar.gz"))
-    if "abi3" not in wheels or not sdists:
-        r.skip("dist artifacts", "abi3 wheel or sdist missing after build", mandatory=True)
-        return
-    sdist = sdists[0]
-    r.check("sdist contents", lambda: check_sdist(sdist))
-    keep_artifacts(r, [*wheels.values(), sdist])
+    return wheels
 
-    outside = tmp / "outside checkout"
-    outside.mkdir()
+
+def build_sdist(r: Runner, dist: Path) -> Path | None:
+    """Builds and checks the source distribution."""
+    r.run("uv build --sdist (isolated)", ["uv", "build", "--sdist", "--out-dir", dist])
+    built = sorted(dist.glob("*.tar.gz"))
+    if not built:
+        r.skip("source distribution", "missing after the build", mandatory=True)
+        return None
+    r.check("sdist contents", lambda: check_sdist(built[0]))
+    return built[0]
+
+
+def unpack_sdist(sdist: Path, directory: Path) -> Path:
+    """Unpacks the source distribution outside the checkout. It leaves the compiler to its user; here it is the one of
+    the repository."""
+    import tarfile
+
+    with tarfile.open(sdist) as t:
+        t.extractall(directory, filter="data")
+    source = directory / release_name()
+    shutil.copy2(ROOT / "rust-toolchain.toml", source / "rust-toolchain.toml")
+    return source
+
+
+def install_wheels(r: Runner, pythons: Sequence[str], wheels: Mapping[str, Path], tmp: Path, outside: Path) -> None:
+    """Installs for every version the wheel that an installer would choose, and tests it."""
     (outside / "provenance.py").write_text(PROVENANCE, encoding="utf-8")
     typed_target = None
+    tried: set[Path] = set()
     for version in pythons:
         request = uv_python_request(version)
         try:
-            find = capture([uv, "python", "find", request], env=r.env)
+            find = capture(["uv", "python", "find", request], env=r.env)
             absent = find.stderr.strip() if find.returncode else None
         except TimeoutError as e:
             absent = f"uv hangs: {e}"
@@ -1701,7 +1769,9 @@ def _profile_dist(r: Runner, pythons: Sequence[str], tmp: Path) -> None:
         for ex in ("what_if.py", "quickstart.py", "typed_consumer.py"):
             r.run(f"[{version}] example {ex}", [py, "-I", ROOT / "examples" / ex], cwd=outside)
         if install_test_requirements(r, py, f"[{version}] "):
-            python_tests(r, py, version, outside, f"[{version}] ", numpy=version == NUMPY_PYTHON)
+            numpy, every_case = version == NUMPY_PYTHON, wheel not in tried
+            python_tests(r, py, version, outside, f"[{version}] ", numpy=numpy, every_case=every_case)
+            tried.add(wheel)
         stubtest(r, py, outside, f"[{version}] ")
         typed_target = py
     tools = tool_python(r)
@@ -1716,33 +1786,10 @@ def _profile_dist(r: Runner, pythons: Sequence[str], tmp: Path) -> None:
         r.run("mypy --strict: the installed package itself", [*strict, "-p", "chronograph"], cwd=outside)
     else:
         r.skip("mypy --strict typed consumer", "tool environment or installed wheel unavailable", mandatory=True)
-    # Independent install from the source distribution (builds the extension from source).
-    version = pythons[-1] if pythons else "3.13"
-    venv = tmp / "venv sdist"
-    py = venv_python(venv)
-    if (
-        r.run("[sdist] fresh venv", ["uv", "venv", "--python", uv_python_request(version), venv]).status == "PASS"
-        and r.run(
-            "[sdist] install from source distribution",
-            [*INSTALL_ARTIFACT, "--python", py, "--no-binary", "chronograph-vg", sdist],
-        ).status
-        == "PASS"
-        and r.check(
-            "[sdist] installed package files equal the sdist's", lambda: check_installed(py, sdist_package_files(sdist))
-        )
-    ):
-        r.run(
-            "[sdist] acceptance (-I)",
-            [py, "-I", ROOT / "acceptance" / "test_public.py"],
-            cwd=outside,
-            parse=unittest_counts,
-            evidence=UnitTests(total=ACCEPTANCE_TESTS),
-        )
-    package = packed_crate(r, tmp)
-    if package is None:
-        r.skip("external Cargo consumer", "the core crate could not be packed", mandatory=True)
-        return
-    # External Cargo consumer outside the workspace, of the crate as it would be published.
+
+
+def use_crate(r: Runner, package: Path, tmp: Path) -> None:
+    """Builds other Cargo projects with the crate as it would be published."""
     consumer = tmp / "cargo consumer"
     (consumer / "src").mkdir(parents=True)
     (consumer / "Cargo.toml").write_text(
@@ -1780,8 +1827,8 @@ def _profile_dist(r: Runner, pythons: Sequence[str], tmp: Path) -> None:
 
 
 def packed_crate(r: Runner, tmp: Path) -> Path | None:
-    """Packs the core crate as for crates.io, checks its files and runs its whole test suite from the
-    unpacked archive, where no other file of the repository is at hand. Returns that directory."""
+    """Packs the core crate as for crates.io, checks its files and unpacks it where no other file of the repository is
+    at hand. Returns that directory."""
     import tarfile
 
     argv = ["cargo", "package", "--locked", "--allow-dirty", "--no-verify", "-p", "chronograph-core"]
@@ -1801,15 +1848,19 @@ def packed_crate(r: Runner, tmp: Path) -> Path | None:
     )
     shutil.copy2(package / "Cargo.lock", workspace / "Cargo.lock")
     shutil.copy2(ROOT / "rust-toolchain.toml", workspace / "rust-toolchain.toml")
+    return package
+
+
+def test_crate(r: Runner, package: Path) -> None:
+    """Runs the whole test suite of the unpacked crate. It shows that the archive has everything that the tests read,
+    which is the same on every system: the archive holds the files of the repository, or check_crate() fails."""
     r.run(
         "tests of the unpacked crate (all of them, outside the checkout)",
-        ["cargo", "test", "--locked"],
-        cwd=workspace,
-        env=dict(r.env, CARGO_PROFILE_DEV_DEBUG="0", CARGO_PROFILE_TEST_DEBUG="0"),
+        [*CARGO_TEST, "--locked"],
+        cwd=package.parent,
         parse=cargo_test_counts,
         evidence=PackageTests(),
     )
-    return package
 
 
 def campaign_counts(output: str) -> dict[str, int]:
@@ -1930,7 +1981,7 @@ def coverage_pass(r: Runner, cov_json: Path) -> bool:
 
     if not r.check("coverage: environment (cargo llvm-cov show-env)", setup):
         return False
-    env = box["env"]
+    env = dict(box["env"], CARGO_PROFILE_DEV_DEBUG="0")
     if (
         r.run(
             "coverage: remove stale instrumented artifacts", ["cargo", "llvm-cov", "clean", "--workspace"], env=env
@@ -1940,25 +1991,25 @@ def coverage_pass(r: Runner, cov_json: Path) -> bool:
         return False
     rust = r.run(
         "coverage: instrumented Rust tests (chronograph-core, external consumer)",
-        ["cargo", "test", "--locked", "-p", "chronograph-core", "-p", "chronograph-ext-example"],
+        [*CARGO_TEST, "--locked", "-p", "chronograph-core", "-p", "chronograph-ext-example"],
         env=env,
         parse=cargo_test_counts,
     )
     # As maturin does: no libpython link for an extension module (PyO3 0.26+).
     ext_env = dict(env, PYO3_BUILD_EXTENSION_MODULE="1", PYO3_PYTHON=sys.executable)
     build = r.run(
-        "coverage: instrumented extension module (cargo build --release -p chronograph-python)",
-        ["cargo", "build", "--release", "--locked", "-p", "chronograph-python"],
+        "coverage: instrumented extension module (chronograph-python)",
+        ["cargo", "build", *AS_RELEASED, "--locked", "-p", "chronograph-python"],
         env=ext_env,
     )
     if rust.status != "PASS" or build.status != "PASS":
         return False
-    release = Path(env.get("CARGO_TARGET_DIR", ROOT / "target")) / "release"
+    built = Path(env.get("CARGO_TARGET_DIR", ROOT / "target")) / AS_RELEASED[-1]
     library = next(
-        (release / f for f in ("lib_native.so", "lib_native.dylib", "_native.dll") if (release / f).exists()), None
+        (built / f for f in ("lib_native.so", "lib_native.dylib", "_native.dll") if (built / f).exists()), None
     )
     if library is None:
-        r.check("coverage: instrumented extension module present", lambda: (False, f"no lib_native.* in {release}"))
+        r.check("coverage: instrumented extension module present", lambda: (False, f"no lib_native.* in {built}"))
         return False
     tmp = Path(tempfile.mkdtemp(prefix="chronograph coverage "))
     try:
@@ -1973,10 +2024,11 @@ def coverage_pass(r: Runner, cov_json: Path) -> bool:
         outside = tmp / "outside"
         outside.mkdir()
         python = r.run(
-            "coverage: Python test suite on the instrumented extension (-I, unittest discover)",
-            [py, "-I", "-m", "unittest", "discover", "-v", "-s", PY_TESTS, "-t", PY_TESTS],
+            "coverage: Python test suite on the instrumented extension (-I)",
+            [py, "-I", PARALLEL_UNITTEST, "-s", PY_TESTS],
             cwd=outside,
-            env=dict(env, CHRONOGRAPH_REQUIRE_NETWORKX="1"),
+            # Threads that count the same lines wait for each other: with one, a test took 7 s instead of 293.
+            env=dict(env, CHRONOGRAPH_REQUIRE_NETWORKX="1", CHRONOGRAPH_NUM_THREADS="1", **ONE_CASE_IN_FOUR),
             parse=unittest_counts,
             evidence=UnitTests(allowed_skips=python_suite_skips(this_python())),
             timeout=LONG_STEP_LIMIT,
@@ -2177,72 +2229,54 @@ def _ffi_pass(r: Runner, tmp: Path) -> None:
         python_tests(r, py, this_python(), outside, "FFI: ")
 
 
-def profile_full(r: Runner, controls: bool = True) -> None:
-    profile_quick(r)
+# The tests as a release would run them: optimized, without debug assertions and overflow checks (Cargo.toml).
+AS_RELEASED = ["--profile", "release-tests"]
+
+
+def release_tests(r: Runner) -> None:
     r.run(
         "release-mode test suite (incl. full-size stress subprocesses)",
-        ["cargo", "test", "--release", "--locked"],
+        [*CARGO_TEST, *AS_RELEASED, "--locked"],
         parse=cargo_test_counts,
         timeout=LONG_STEP_LIMIT,
     )
-    doc_env = dict(r.env, RUSTDOCFLAGS="-D warnings")
-    r.run(
-        "rustdoc -D warnings",
-        ["cargo", "doc", "--no-deps", "--locked", "-p", "chronograph-core", "-p", "chronograph-ext-example"],
-        env=doc_env,
-    )
-    r.run(
-        "doc tests",
-        ["cargo", "test", "--doc", "--locked", "-p", "chronograph-core", "-p", "chronograph-ext-example"],
-        parse=cargo_test_counts,
-    )
+
+
+def rust_docs(r: Runner) -> None:
+    """The pages of the Rust API without a warning, and the examples in them."""
+    crates = ["--locked", "-p", "chronograph-core", "-p", "chronograph-ext-example", "-p", "chronograph-wasm"]
+    r.run("rustdoc -D warnings", ["cargo", "doc", "--no-deps", *crates], env=dict(r.env, RUSTDOCFLAGS="-D warnings"))
+    r.run("doc tests", ["cargo", "test", "--doc", *crates], parse=cargo_test_counts)
+
+
+def campaigns(r: Runner) -> None:
+    """The tests with random histories, with many more of them."""
     campaign = Campaign(histories=1000)
-    camp_env = dict(r.env, CHRONOGRAPH_PROPTEST_CASES=str(campaign.histories), CHRONOGRAPH_PROPTEST_SEED="20261220")
+    cargo = ["cargo", "test", *AS_RELEASED, "--locked", "-p", "chronograph-core"]
     r.run(
         "property campaign (1,000 directed + 1,000 undirected histories)",
-        [
-            "cargo",
-            "test",
-            "--release",
-            "--locked",
-            "-p",
-            "chronograph-core",
-            "--test",
-            "properties",
-            "--",
-            "--nocapture",
-        ],
-        env=camp_env,
+        [*cargo, "--test", "properties", "--", "--nocapture"],
+        env=dict(r.env, CHRONOGRAPH_PROPTEST_CASES=str(campaign.histories), CHRONOGRAPH_PROPTEST_SEED="20261220"),
         parse=campaign_counts,
         evidence=campaign,
     )
+    models = ["merges_of_annotated_triples", "versions_of_rdf"]
     r.run(
         "models of merges (400 histories of annotated triples each)",
-        [
-            "cargo",
-            "test",
-            "--release",
-            "--locked",
-            "-p",
-            "chronograph-core",
-            "--lib",
-            "--test",
-            "implied_nodes",
-            "--",
-            "merges_of_annotated_triples",
-            "versions_of_rdf",
-        ],
+        [*cargo, "--lib", "--test", "implied_nodes", "--", *models],
         env=dict(r.env, CHRONOGRAPH_PROPTEST_CASES="400"),
         parse=cargo_test_counts,
         timeout=LONG_STEP_LIMIT,
     )
-    if controls:
-        # It takes about two hours, and each of its steps has a limit of its own.
-        script = [sys.executable, ROOT / "scripts" / "mutation_controls.py"]
-        r.run("mutation controls (disposable copy)", script, timeout=6 * 3600)
-    else:
-        r.skip("mutation controls", "--no-controls: run scripts/mutation_controls.py as well", mandatory=False)
-    ffi_pass(r)
+
+
+def controls(r: Runner) -> None:
+    # Each of its steps has a limit of its own.
+    script = [sys.executable, ROOT / "scripts" / "mutation_controls.py"]
+    r.run("mutation controls (disposable copy)", script, timeout=LONG_STEP_LIMIT)
+
+
+def benchmark_smoke(r: Runner) -> None:
     run_id = f"verify-smoke-{r.out_dir.name}"
     if (
         r.run(
@@ -2255,6 +2289,10 @@ def profile_full(r: Runner, controls: bool = True) -> None:
             "benchmark smoke report",
             [sys.executable, ROOT / "scripts" / "bench_report.py", ROOT / "build" / "bench" / run_id],
         )
+
+
+def coverage(r: Runner) -> None:
+    """The lines of the core that the Rust tests and the Python suite run."""
     cov_json = r.out_dir / "coverage-core.json"
     if r.env.get("RUSTUP_TOOLCHAIN", "").endswith("windows-gnu"):
         # Observed: `error[E0463]: can't find crate for profiler_builtins` — the windows-gnu
@@ -2262,7 +2300,7 @@ def profile_full(r: Runner, controls: bool = True) -> None:
         r.skip(
             "line coverage of chronograph-core (cargo-llvm-cov)",
             "x86_64-pc-windows-gnu has no profiler runtime (profiler_builtins); run this profile on "
-            "Linux, macOS or Windows/MSVC (CI job `full profile`)",
+            "Linux, macOS or Windows/MSVC (as CI does)",
             mandatory=True,
         )
         measured = False
@@ -2270,7 +2308,6 @@ def profile_full(r: Runner, controls: bool = True) -> None:
         measured = coverage_pass(r, cov_json)
     if measured:
         r.check("core line coverage >= 90%", lambda: coverage_check(cov_json, 90.0))
-    dependency_checks(r)
 
 
 def dependency_checks(r: Runner) -> None:
@@ -2300,7 +2337,28 @@ def profile_bench(r: Runner, with_target: bool) -> None:
             )
 
 
-PROFILES = ("quick", "full", "dist", "bench")
+# What the profiles consist of, in the order in which a run without --parts does it. CI runs the parts side by side in
+# jobs of their own, none of them twice on a system (tests/scripts/test_ci_matrix.py).
+QUICK: dict[str, Callable[[Runner], None]] = {
+    "lint": lint,
+    "tests": native_tests,
+    "workspaces": other_workspaces,
+    "scripts": script_tests,
+    "documents": documents,
+}
+FULL: dict[str, Callable[[Runner], None]] = {
+    **QUICK,
+    "release": release_tests,
+    "docs": rust_docs,
+    "campaigns": campaigns,
+    "controls": controls,
+    "ffi": ffi_pass,
+    "smoke": benchmark_smoke,
+    "coverage": coverage,
+    "dependencies": dependency_checks,
+}
+DIST = ("wheels", "crate", "crate-tests")
+PARTS: dict[str, tuple[str, ...]] = {"quick": tuple(QUICK), "full": tuple(FULL), "dist": DIST, "bench": ()}
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -2311,30 +2369,35 @@ def main(argv: Sequence[str] | None = None) -> int:
             stream.reconfigure(errors="backslashreplace")
     end_by_exception()
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--profile", choices=PROFILES, required=True)
+    parser.add_argument("--profile", choices=PARTS, required=True)
+    parser.add_argument(
+        "--parts",
+        metavar="A,B",
+        help="only these parts of the profile: "
+        + "; ".join(f"{profile}: {', '.join(parts)}" for profile, parts in PARTS.items() if parts),
+    )
     parser.add_argument(
         "--pythons",
         default=",".join(PYTHONS),
         help="comma-separated CPython versions for the dist profile (default: %(default)s)",
     )
     parser.add_argument("--with-target", action="store_true", help="bench: also run the target profile")
-    parser.add_argument(
-        "--no-controls",
-        action="store_true",
-        help="full: leave out the mutation controls, which CI runs in jobs of their own",
-    )
     args = parser.parse_args(argv)
+    parts = PARTS[args.profile] if args.parts is None else tuple(args.parts.split(","))
+    if unknown := sorted(set(parts) - set(PARTS[args.profile])):
+        parser.error(f"--parts {args.parts}: the profile {args.profile} has no part {', '.join(unknown)}")
     env, note = toolchain_environment()
     print(f"[verify] toolchain: {note}")
     runner = Runner(args.profile, env, note)
-    if args.profile == "quick":
-        profile_quick(runner)
-    elif args.profile == "dist":
-        profile_dist(runner, [p for p in args.pythons.split(",") if p])
-    elif args.profile == "full":
-        profile_full(runner, controls=not args.no_controls)
-    else:
+    runner.extra["parts"] = [part for part in PARTS[args.profile] if part in parts]
+    if args.profile == "dist":
+        profile_dist(runner, [p for p in args.pythons.split(",") if p], parts)
+    elif args.profile == "bench":
         profile_bench(runner, args.with_target)
+    else:
+        for name, part in FULL.items():
+            if name in parts:
+                part(runner)
     return runner.finish()
 
 

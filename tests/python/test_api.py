@@ -18,6 +18,7 @@ from collections.abc import Callable, Iterator
 from typing import Any, assert_type
 
 import chronograph as cg
+from _interpreter import others_run_during
 from chronograph import algorithms, generators, ontology, rdf, shacl, sparql
 
 
@@ -26,45 +27,6 @@ def tokyo() -> cg.Snapshot:
     g.add_nodes(["Tokyo", "Nagoya", "Osaka", "Fukuoka"])
     g.add_edges([("Tokyo", "Nagoya", 3), ("Nagoya", "Osaka", 2), ("Tokyo", "Osaka", 9), ("Osaka", "Fukuoka", 4)])
     return g.commit("baseline")
-
-
-def iterations_during(call: Callable[[], object], calls: int = 6, timeout: float = 300.0) -> list[int]:
-    """Runs ``call`` ``calls`` times in a worker thread while this thread counts loop iterations,
-    and returns the number counted during each call (about zero for a call that holds the
-    interpreter). The worker's exception propagates as soon as it happens; ``AssertionError`` if
-    the calls are not done within ``timeout`` seconds."""
-    progress = [0]
-    counts: list[int] = []
-    failures: list[BaseException] = []
-    counting = threading.Event()
-    done = threading.Event()
-
-    def worker() -> None:
-        try:
-            # Start only once this thread is counting, so the measurement cannot miss the calls
-            # because of thread scheduling.
-            counting.wait()
-            for _ in range(calls):
-                before = progress[0]
-                call()
-                counts.append(progress[0] - before)
-        except BaseException as exc:
-            failures.append(exc)
-        finally:
-            done.set()
-
-    thread = threading.Thread(target=worker, name="iterations_during", daemon=True)
-    deadline = time.monotonic() + timeout
-    thread.start()
-    counting.set()
-    while not done.is_set():
-        progress[0] += 1
-        if not progress[0] % 65536 and time.monotonic() > deadline:
-            raise AssertionError(f"{calls} native calls did not finish within {timeout} s")
-    thread.join()
-    if failures:
-        raise failures[0]
-    return counts
 
 
 class Provenance(unittest.TestCase):
@@ -825,21 +787,17 @@ class Interpreter(unittest.TestCase):
         g.add_nodes(f"c{i:06}" for i in range(n))
         g.add_edges((f"c{i - 1:06}", f"c{i:06}", 1) for i in range(1, n))
         snap = g.commit()
-        counts = iterations_during(lambda: cg.sssp(snap, "c000000"))
-        # With the interpreter held during native work this thread could not run during a call.
-        self.assertGreater(sum(counts), 100, counts)
+        self.assertTrue(others_run_during(lambda: cg.sssp(snap, "c000000")))
 
-    def test_interpreter_probe_fails_promptly_with_the_worker_error(self) -> None:
+    def test_interpreter_probe_fails_promptly_with_the_error_of_the_call(self) -> None:
         def broken() -> None:
             raise RuntimeError("injected")
 
-        started = time.monotonic()
+        before, started = threading.active_count(), time.monotonic()
         with self.assertRaisesRegex(RuntimeError, "injected"):
-            iterations_during(broken)
+            others_run_during(broken, within=60)
         self.assertLess(time.monotonic() - started, 60)
-        self.assertNotIn("iterations_during", [t.name for t in threading.enumerate()])
-        with self.assertRaisesRegex(AssertionError, "did not finish"):
-            iterations_during(lambda: time.sleep(1), calls=1, timeout=0.1)
+        self.assertEqual(threading.active_count(), before)
 
 
 if __name__ == "__main__":

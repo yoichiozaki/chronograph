@@ -387,22 +387,23 @@ class InstalledArtifacts(unittest.TestCase):
             self.assertFalse(verify.compare_installed(None, expected)[0])
             self.assertFalse(verify.compare_installed(site, {})[0])
 
-    def test_sdist_package_files_are_read_by_installed_path(self) -> None:
+    def test_the_source_distribution_is_unpacked_with_the_compiler_of_the_repository(self) -> None:
+        top = verify.release_name()
+        files = {f"{top}/pyproject.toml": b"[project]\n", f"{top}/crates/core/src/lib.rs": b"// Rust\n"}
         with tempfile.TemporaryDirectory() as tmp:
-            sdist = Path(tmp) / "chronograph_vg-1.0.tar.gz"
+            sdist = Path(tmp) / f"{top}.tar.gz"
             with tarfile.open(sdist, "w:gz") as t:
-                for name, data in [
-                    ("chronograph_vg-1.0/python/chronograph/__init__.py", b"x = 1\n"),
-                    ("chronograph_vg-1.0/python/chronograph/py.typed", b""),
-                    ("chronograph_vg-1.0/crates/core/src/lib.rs", b"// not installed\n"),
-                ]:
+                for name, data in files.items():
                     info = tarfile.TarInfo(name)
                     info.size = len(data)
                     t.addfile(info, io.BytesIO(data))
-            self.assertEqual(
-                verify.sdist_package_files(sdist),
-                {"chronograph/__init__.py": b"x = 1\n", "chronograph/py.typed": b""},
-            )
+            source = verify.unpack_sdist(sdist, Path(tmp) / "a place")
+            unpacked = {
+                p.relative_to(source.parent).as_posix(): p.read_bytes() for p in source.rglob("*") if p.is_file()
+            }
+        self.assertEqual(source.name, top)
+        toolchain = (verify.ROOT / "rust-toolchain.toml").read_bytes()
+        self.assertEqual(unpacked, {**files, f"{top}/rust-toolchain.toml": toolchain})
 
 
 class RepositoryFiles(unittest.TestCase):
@@ -1255,8 +1256,8 @@ class RunnerGate(unittest.TestCase):
                     f"verify.ROOT = pathlib.Path({tmp!r})\nverify.EVIDENCE_ROOT = verify.ROOT / 'evidence'\n"
                     "verify.toolchain_environment = lambda: (dict(os.environ), 'fixture')\n"
                     f"command = {self.works(beat)!r}\n"
-                    f"verify.profile_quick = lambda r: {how}\n"
-                    "verify.main(['--profile', 'quick'])\n"
+                    f"verify.FULL['documents'] = lambda r: {how}\n"
+                    "verify.main(['--profile', 'quick', '--parts', 'documents'])\n"
                 )
                 quiet = subprocess.DEVNULL
                 run = subprocess.Popen([sys.executable, "-c", script], stdout=quiet, stderr=quiet)

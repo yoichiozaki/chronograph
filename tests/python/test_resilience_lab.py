@@ -32,6 +32,7 @@ from typing import Any, Literal
 from unittest import mock
 
 import chronograph as cg
+from _cases import ONE_IN
 from chronograph import algorithms as alg
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -53,6 +54,8 @@ from resilience_lab import (  # noqa: E402
 )
 
 SMALL = lab.Params(
+    # Nothing else takes as long as this report. A suite with a part of its cases makes it for a smaller network.
+    density=1.0 if ONE_IN == 1 else 0.2,
     events=40,
     quarter_events=10,
     plan_events=12,
@@ -90,25 +93,6 @@ class ResilienceLab(unittest.TestCase):
         self.assertGreater(recovered["candidate_states"], 0)
         self.assertEqual(recovered["checked"], recovered["candidate_states"])
 
-    def test_reused_outcomes_are_recomputed_when_checked(self) -> None:
-        net, counters = network.generate(7, density=0.1)
-        current = plans.history(net, counters)[-1][1]
-        analyzer = engine.Analyzer(current, {s: network.prefecture(s) for s in net.points})
-        event = hazards.Hazards(net.registry).sample(1, 1)[0]
-        cache: dict[tuple[str, str], engine.Outcome] = {}
-        telemetry = engine.Telemetry()
-        good, _, _ = analyzer.evaluate(event, counters, telemetry, cache=cache)
-        (digest,) = cache
-        wrong = dataclasses.replace(good.kpi, served=good.kpi.served - 1)
-        cache[digest] = dataclasses.replace(good, kpi=wrong)
-        reused, _, _ = analyzer.evaluate(event, counters, telemetry, cache=cache)
-        self.assertEqual((reused.cached, reused.kpi), (True, wrong))
-        with self.assertRaises(AssertionError):
-            analyzer.evaluate(event, counters, telemetry, check=True, cache=cache)
-        cache[digest] = good
-        checked, _, _ = analyzer.evaluate(event, counters, telemetry, check=True, cache=cache)
-        self.assertEqual((checked.cached, checked.kpi, telemetry.checked_reused), (True, good.kpi, 1))
-
     def test_every_project_competes_in_the_first_round(self) -> None:
         # The planner starts from every project, also those without a gain on their own (a
         # combination can need them); only conflicts and the budget take projects out.
@@ -132,6 +116,301 @@ class ResilienceLab(unittest.TestCase):
         times = {k for k in self.report["engine"] if re.search("(_us_|seconds|speedup)", k)}
         self.assertEqual(self.report["engine"].keys() - engine.keys(), times)
         self.assertEqual({k for k in self.report["families"]["solver"] if "seconds" not in k}, solver.keys())
+
+    def test_reported_sample_sizes_are_the_ones_used(self) -> None:
+        # The quarterly sample is capped at the whole sample for Python callers too, and the report
+        # states the counts used, not the requested ones; the stratified samples are independent of
+        # the main one and state their allocation.
+        params = lab.Params(events=1, density=0.1, plan_events=3, plan_floor=0, exact_limit=0)
+        self.assertEqual((params.events, params.quarter_events, params.plan_events), (1, 1, 3))
+        small = lab.run(params)
+        self.assertEqual(small["meta"]["params"]["quarter_events"], 1)
+        self.assertTrue(all(q["risk"]["events"] == 1 for q in small["quarters"]))
+        for section in (small["plan"]["sample"], small["annual"]["sample"]):
+            self.assertEqual((section["events"], section["covered_strata"]), (3, 3))
+            self.assertLess(section["coverage"], 1)
+        # Smaller requested samples are kept; a floor covers every stratum.
+        self.assertTrue(all(q["risk"]["events"] == 10 for q in self.report["quarters"]))
+        self.assertEqual(self.report["plan"]["sample"]["events"], SMALL.plan_events)
+        table = sampling.strata()
+        counts = sampling.allocate(table, 5, 1)
+        self.assertEqual((len(counts), sum(counts.values())), (len(table), len(table)))
+        self.assertEqual(min(counts.values()), 1)
+
+    def test_the_portfolio_never_makes_an_event_worse(self) -> None:
+        # Projects only add lanes, capacity or supply, so neither the maximum flow nor
+        # reachability can drop under any event, on any day of its recovery.
+        rows = self.rows()
+        self.assertTrue(all(r["unserved_after"] <= r["unserved"] for r in rows))
+        self.assertTrue(all(r["lost_after"] <= r["lost"] for r in rows))
+        plan = self.report["plan"]
+        self.assertLessEqual(plan["spent"], plan["budget"])
+        self.assertLessEqual(plan["risk_after"]["expected_unserved"], plan["risk_before"]["expected_unserved"])
+        self.assertLessEqual(plan["lost_after"], plan["lost_before"])
+        self.assertLessEqual(plan["eal_after"], plan["baseline"]["eal"])
+        annual = self.report["annual"]
+        self.assertLessEqual(annual["after"]["eal"], annual["before"]["eal"])
+
+    def test_report_is_consistent(self) -> None:
+        r = self.report
+        rows = self.rows()
+        self.assertEqual(len(rows), SMALL.events)
+        self.assertEqual(sum(r["risk"]["histogram"]), SMALL.events)
+        self.assertAlmostEqual(r["risk"]["expected_unserved"], statistics.fmean(x["unserved"] for x in rows), places=1)
+        self.assertEqual(r["risk"]["max_unserved"], max(x["unserved"] for x in rows))
+        sites, lanes = r["geo"]["sites"], r["geo"]["lanes"]
+        for row in rows:
+            self.assertLessEqual(row["isolated"], row["unserved"])
+            self.assertTrue(all(0 <= i < len(lanes) for i in row["failed"] + row["degraded"]))
+            self.assertTrue(all(sites[i][1] in ("hub", "depot") for i in row["outages"]))
+            self.assertEqual(sum(sites[i][5] for i in row["isolated_points"]), row["isolated"])
+        self.assertEqual(len(r["quarters"]), len(plans.QUARTERS) + 1)
+        self.assertIsNone(r["quarters"][0]["changes"])
+        self.assertTrue(all(q["changes"]["rows"] for q in r["quarters"][1:]))
+        details = r["events"]["details"]
+        self.assertGreaterEqual(len(details), SMALL.top_events)
+        for d in details.values():
+            self.assertTrue(set(d["indexes"]) == {"max_flow", "sssp", "connectivity"})
+            days = [row[0] for row in d["recovery"]]
+            self.assertEqual(days[0], 0)
+            self.assertEqual(days, sorted(set(days)))
+            self.assertTrue(set(days) <= set(recovery.DAYS))
+            unserved = [row[1] for row in d["recovery"]]
+            self.assertEqual(unserved, sorted(unserved, reverse=True))  # repairs never hurt
+            self.assertEqual(unserved[-1], 0)
+        for row in rows:
+            self.assertLessEqual(row["short_days"], recovery.DAYS[-1])
+            self.assertEqual(row["lost"] == 0, row["unserved"] == 0)
+            self.assertGreaterEqual(row["lost"], row["unserved"])  # a loss lasts at least a day
+        self.assertAlmostEqual(r["risk"]["expected_lost"], statistics.fmean(x["lost"] for x in rows), places=1)
+        # Annual figures: the breakdowns add up, the exceedance curve and return levels are monotone.
+        rates = {(x["kind"], x["area"]): x["rate"] for x in r["annual"]["rates"]}
+        self.assertEqual(rates, sampling.RATES)
+        for side in ("before", "after"):
+            a = r["annual"][side]
+            self.assertAlmostEqual(sum(a["by_area"].values()), a["eal"], delta=0.1 * len(a["by_area"]) + 0.1)
+            self.assertAlmostEqual(sum(a["by_step"]), a["eal"], delta=0.1 * len(a["by_step"]) + 0.1)
+            losses = [x for x, _ in a["curve"]]
+            self.assertEqual(losses, sorted(losses, reverse=True))
+            frequencies = [f for _, f in a["curve"]]
+            self.assertEqual(frequencies, sorted(frequencies))
+            levels = [a["return_levels"][str(t)] for t in lab.RETURN_PERIODS]
+            self.assertEqual(levels, sorted(levels))
+        # The exact search is never worse than the greedy portfolio, and its bound covers both.
+        plan = r["plan"]
+        self.assertEqual(plan["exact"][-1]["greedy"]["portfolio"], plan["portfolio"])
+        for row in plan["exact"]:
+            self.assertLessEqual(row["best"]["eal"], row["greedy"]["eal"] + 1e-6)
+            self.assertLessEqual(row["best"]["spent"], row["budget"])
+            self.assertGreaterEqual(row["bound"] + 1e-6, plan["baseline"]["eal"] - row["best"]["eal"])
+            self.assertTrue(0 <= row["gap"] <= 1)
+        crit = r["risk"]["criticality"]
+        self.assertLessEqual(crit["unique"], crit["shortfall_events"])
+        self.assertLessEqual(crit["binding_events"], crit["shortfall_events"])
+        json.dumps(r, allow_nan=False)
+
+    def test_family_report_is_consistent(self) -> None:
+        r = self.report
+        fam = r["families"]
+        total = fam["total_demand"]
+        self.assertEqual(total, r["network"]["demand"])
+        self.assertEqual([f["id"] for f in fam["families"]], [f.id for f in families.FAMILIES])
+        self.assertEqual(sum(f["demand"] for f in fam["families"]), total)
+        self.assertAlmostEqual(sum(f["share"] for f in fam["families"]), 1.0)
+        # Every family keeps headroom, and the intact network serves all of them (the families
+        # were chosen so), before and after the portfolio.
+        self.assertTrue(all(f["production"] > f["demand"] for f in fam["families"]))
+        self.assertEqual((fam["intact"]["multi"], fam["intact"]["multi_after"]), (0, 0))
+        # The reference events are the ones detailed, and their single-commodity figures are the
+        # main assessment's.
+        by_id = {row["id"]: row for row in self.rows()}
+        rows = fam["events"]
+        self.assertEqual([str(row["id"]) for row in rows], list(r["events"]["details"]))
+        for row in rows:
+            event = by_id[row["id"]]
+            self.assertEqual((row["single"], row["single_after"]), (event["unserved"], event["unserved_after"]))
+            # Merging the families gives a single-commodity flow, and the portfolio only adds.
+            self.assertGreaterEqual(row["multi"], row["single"])
+            self.assertGreaterEqual(row["multi_after"], row["single_after"])
+            self.assertLessEqual(row["multi_after"], row["multi"])
+            self.assertAlmostEqual(sum(row["families"].values()), row["multi"], delta=0.01)
+            self.assertAlmostEqual(sum(row["families_after"].values()), row["multi_after"], delta=0.01)
+            self.assertTrue(all(0 <= i < len(r["geo"]["lanes"]) for i in row["priced"]))
+            self.assertEqual(row["priced"], sorted(set(row["priced"])))
+        summary = fam["summary"]
+        gaps = [row["multi"] - row["single"] for row in rows]
+        self.assertEqual(summary["events"], len(rows))
+        self.assertEqual(summary["worse"], sum(1 for g in gaps if g > 0))
+        self.assertAlmostEqual(summary["max_gap"], max(gaps), delta=0.01)
+        self.assertAlmostEqual(summary["mean_multi"], statistics.fmean(row["multi"] for row in rows), delta=0.01)
+        self.assertGreater(summary["worse"], 0)
+        counts = Counter(i for row in rows for i in row["priced"])
+        self.assertEqual(fam["lanes"], sorted(([i, n] for i, n in counts.items()), key=lambda x: (-x[1], x[0])))
+        solver = fam["solver"]
+        self.assertEqual(solver["solves"], 2 + 2 * len(rows))
+        share = families.shares()
+        demands = [site[5] for site in r["geo"]["sites"] if site[5] > 0]
+        self.assertEqual(solver["commodities"], sum(1 for d in demands for x in families.split(d, share).values() if x))
+        self.assertEqual(sum(f["production"] for f in fam["families"]), sum(r["geo"]["production"].values()))
+        self.assertLessEqual(solver["float_basis_exact"], solver["solves"])
+
+    def test_replay_report_is_consistent(self) -> None:
+        r, p = self.report, self.report["replay"]
+        lanes, sites = r["geo"]["lanes"], r["geo"]["sites"]
+        rows = {row["id"]: (i, row) for i, row in enumerate(self.rows())}
+        networks = ("now", "plan")
+
+        def goods(flat: list[int], start: dict[int, int]) -> dict[int, int]:
+            changed = {**start, **dict(zip(flat[::2], flat[1::2], strict=True))}
+            return {lane: n for lane, n in changed.items() if n}
+
+        def track(table: list[list[Any]], network: str) -> list[dict[str, Any]]:
+            """The states of a track with all their goods; every state is checked on its own."""
+            flow, states = goods(p["intact"][network], {}), []
+            for line in table:
+                s = dict(zip(p["state_columns"], line, strict=True))
+                s["goods"] = flow = goods(s["flow"], flow)
+                self.assertEqual(sum(s["short"][1::2]), s["unserved"])
+                self.assertEqual(sum(sites[i][5] for i in s["isolated"]), s["cut_off"])
+                self.assertLessEqual(s["cut_off"], s["unserved"])
+                self.assertTrue(set(s["failed"]).isdisjoint(flow))
+                down = {sites[i][0] for i in s["outages"]}
+                self.assertTrue(all(down.isdisjoint((lanes[i]["u"], lanes[i]["v"])) for i in flow))
+                self.assertTrue(all(abs(n) <= (lanes[i]["capacity"] or math.inf) for i, n in flow.items()))
+                states.append(s)
+            # Every replay ends with the network as it was, goods included.
+            self.assertEqual(states[-1]["goods"], goods(p["intact"][network], {}))
+            ends = [states[-1][c] for c in ("unserved", "failed", "degraded", "outages", "isolated")]
+            self.assertEqual(ends, [0, [], [], [], []])
+            self.assertEqual([s["day"] for s in states], sorted({s["day"] for s in states}))
+            return states
+
+        def lost(states: list[dict[str, Any]]) -> int:
+            return sum(a["unserved"] * (b["day"] - a["day"]) for a, b in itertools.pairwise(states))
+
+        # Years: the picked percentiles of the simulated ones; the plan only adds to the network.
+        simulated = p["simulated"]
+        shares = {q: tuple(values) for q, *values in simulated["percentiles"]}
+        self.assertEqual([sum(h) for h in simulated["histogram"]], [SMALL.replay_years] * 2)
+        for column in range(2):
+            self.assertEqual([v[column] for v in shares.values()], sorted(v[column] for v in shares.values()))
+        self.assertEqual([(y["id"], y["percentile"]) for y in p["years"]], list(replay.SHOWN))
+        for y in p["years"]:
+            self.assertEqual(y["added_up"][0], shares[y["percentile"]][0])
+            days = [e[0] for e in y["events"]]
+            self.assertEqual(days, sorted(days))
+            self.assertTrue(all(0 <= d < replay.YEAR for d in days))
+            tracks = [track(y[n], n) for n in networks]
+            self.assertEqual([lost(t) for t in tracks], y["lost"])
+            self.assertLessEqual(y["lost"][1], y["lost"][0])
+            self.assertLessEqual(max(t[-1]["day"] for t in tracks), max([0, *(e[7] for e in y["events"])]))
+        # Single events: the same losses as the recovery, and the same states as the event's course.
+        worst = sorted(rows, key=lambda i: -rows[i][1]["unserved"])[: SMALL.top_events]
+        self.assertTrue({str(i) for i in worst} <= set(p["events"]))
+        for event_id, pair in p["events"].items():
+            i, row = rows[int(event_id)]
+            course = dict(zip(p["course_columns"], p["courses"][i], strict=True))
+            for n, total in zip(networks, ("lost", "lost_after"), strict=True):
+                states = track(pair[n], n)
+                self.assertEqual(lost(states), row[total])
+                told = course_states(course, row, plan=n == "plan")
+                for s in states:
+                    k = recovery.DAYS.index(s["day"])
+                    state = {part: sorted(s[part]) if part != "unserved" else s[part] for part in told[k]}
+                    self.assertEqual(state, told[k], (event_id, n, k))
+        for event_id in p["featured"]:
+            _, row = rows[event_id]
+            self.assertEqual(row["unserved"], max(x["unserved"] for _, x in rows.values() if x["kind"] == row["kind"]))
+        # The sign of the goods is their direction: Okinawa only receives.
+        for n in networks:
+            for lane, amount in goods(p["intact"][n], {}).items():
+                u, v = (network.prefecture(lanes[lane][end]) for end in ("u", "v"))
+                if u != v and "Okinawa" in (u, v):
+                    self.assertEqual(amount > 0, v == "Okinawa", lanes[lane])
+        # One picture of the goods per quarter and per round of the planner; the work is all counted.
+        merged = [s for s in r["plan"]["steps"] if s["result"] == "merged"]
+        self.assertEqual((len(p["quarters"]), len(p["rounds"])), (len(r["quarters"]), 1 + len(merged)))
+        built: dict[int, int] = {}
+        for step in p["rounds"]:
+            built = goods(step, built)
+        self.assertEqual(built, goods(p["intact"]["plan"], {}))
+        work = p["work"]
+        self.assertEqual(work["tracks"], 2 * (len(p["years"]) + len(p["events"])))
+        self.assertEqual(work["fresh"], work["states"])  # check_every=1
+        self.assertGreater(work["modes"]["incremental"], 0)
+
+    def test_a_change_set_leads_from_either_version_to_the_other(self) -> None:
+        # The report has today's network and the change sets of the quarters and of the plan's projects. The page
+        # follows them to the network that it draws: lanes, their capacity and minutes, sites, production, demand.
+        net, counters = network.generate(SMALL.seed, density=SMALL.density)
+        quarters = [version for _, version, _ in plans.history(net, counters)]
+        projects = {p.id: p for p in plans.PROJECTS}
+
+        def built(portfolio: Sequence[str]) -> list[network.Version]:
+            out = [quarters[-1]]
+            for name in portfolio:
+                version, _ = plans.project_version(projects[name], quarters[-1], net, counters)
+                out.append(network.merge(out[-1], version, name, counters))
+            return out
+
+        def state(version: network.Version) -> dict[str, Any]:
+            lanes = [k for k, link in net.registry.links.items() if link.kind != "last" and version.has_lane(*k)]
+            return {
+                "lanes": {k: [version.capacity(*k), version.time.weight(*k)] for k in lanes},
+                "supply": dict(version.cap.neighbors(network.SRC)),
+                "demand": version.demand(),
+                "sites": set(version.cap.nodes()) - {network.SRC, network.SINK},
+            }
+
+        def follow(version: network.Version, changes: dict[str, Any], back: bool) -> dict[str, Any]:
+            out = state(version)
+            came, left = set(changes["added_sites"]), set(changes["removed_sites"])
+            out["sites"] = out["sites"] - came | left if back else out["sites"] - left | came
+            for kind, u, v, before, after, *minutes in changes["rows"]:
+                value = before if back else after
+                if kind in ("supply", "demand"):
+                    out[kind][v if kind == "supply" else u] = value
+                elif kind in ("capacity", "minutes") and (u, v) in out["lanes"]:
+                    out["lanes"][u, v][kind == "minutes"] = value
+                elif kind in ("add", "remove") and net.registry.links[u, v].kind != "last":
+                    out["lanes"][u, v] = value and [value, *minutes]
+            return {k: x if k == "sites" else {i: y for i, y in x.items() if y is not None} for k, x in out.items()}
+
+        plan = self.report["plan"]
+        sets = [*(q["changes"] for q in self.report["quarters"][1:]), *plan["changes"]]
+        pairs = [*itertools.pairwise(quarters), *itertools.pairwise(built(plan["portfolio"]))]
+        # Projects with lanes: one that is there again, a new one, two that are widened.
+        more = [*itertools.pairwise(built(["osaka-kyushu-ferry", "kanto-ring", "tomei-4"]))]
+        for (old, new), changes in zip([*pairs, *more], [*sets, *(lab._changes(*x) for x in more)], strict=True):
+            with self.subTest(old=old.label, new=new.label):
+                self.assertEqual(follow(new, changes, back=True), state(old))
+                self.assertEqual(follow(old, changes, back=False), state(new))
+        geo = self.report["geo"]
+        today = {(x["u"], x["v"]): [x["capacity"], x["minutes"]] for x in geo["lanes"] if x["capacity"] is not None}
+        self.assertEqual((today, geo["production"]), (state(quarters[-1])["lanes"], state(quarters[-1])["supply"]))
+
+
+class OtherRuns(unittest.TestCase):
+    """What needs no report, or another one. The tests can run beside those of the report, and side by side."""
+
+    def test_reused_outcomes_are_recomputed_when_checked(self) -> None:
+        net, counters = network.generate(7, density=0.1)
+        current = plans.history(net, counters)[-1][1]
+        analyzer = engine.Analyzer(current, {s: network.prefecture(s) for s in net.points})
+        event = hazards.Hazards(net.registry).sample(1, 1)[0]
+        cache: dict[tuple[str, str], engine.Outcome] = {}
+        telemetry = engine.Telemetry()
+        good, _, _ = analyzer.evaluate(event, counters, telemetry, cache=cache)
+        (digest,) = cache
+        wrong = dataclasses.replace(good.kpi, served=good.kpi.served - 1)
+        cache[digest] = dataclasses.replace(good, kpi=wrong)
+        reused, _, _ = analyzer.evaluate(event, counters, telemetry, cache=cache)
+        self.assertEqual((reused.cached, reused.kpi), (True, wrong))
+        with self.assertRaises(AssertionError):
+            analyzer.evaluate(event, counters, telemetry, check=True, cache=cache)
+        cache[digest] = good
+        checked, _, _ = analyzer.evaluate(event, counters, telemetry, check=True, cache=cache)
+        self.assertEqual((checked.cached, checked.kpi, telemetry.checked_reused), (True, good.kpi, 1))
 
     def test_parameters_out_of_range_are_refused(self) -> None:
         from resilience_lab.__main__ import main
@@ -333,143 +612,6 @@ class ResilienceLab(unittest.TestCase):
                 self.assertEqual(greedy["merges"], plan["greedy_trials"] + ended["conflict"] + ended["over budget"])
                 self.assertEqual((greedy["conflicts"], len(plan["portfolio"])), (ended["conflict"], ended["merged"]))
 
-    def test_reported_sample_sizes_are_the_ones_used(self) -> None:
-        # The quarterly sample is capped at the whole sample for Python callers too, and the report
-        # states the counts used, not the requested ones; the stratified samples are independent of
-        # the main one and state their allocation.
-        params = lab.Params(events=1, density=0.1, plan_events=3, plan_floor=0, exact_limit=0)
-        self.assertEqual((params.events, params.quarter_events, params.plan_events), (1, 1, 3))
-        small = lab.run(params)
-        self.assertEqual(small["meta"]["params"]["quarter_events"], 1)
-        self.assertTrue(all(q["risk"]["events"] == 1 for q in small["quarters"]))
-        for section in (small["plan"]["sample"], small["annual"]["sample"]):
-            self.assertEqual((section["events"], section["covered_strata"]), (3, 3))
-            self.assertLess(section["coverage"], 1)
-        # Smaller requested samples are kept; a floor covers every stratum.
-        self.assertTrue(all(q["risk"]["events"] == 10 for q in self.report["quarters"]))
-        self.assertEqual(self.report["plan"]["sample"]["events"], SMALL.plan_events)
-        table = sampling.strata()
-        counts = sampling.allocate(table, 5, 1)
-        self.assertEqual((len(counts), sum(counts.values())), (len(table), len(table)))
-        self.assertEqual(min(counts.values()), 1)
-
-    def test_the_portfolio_never_makes_an_event_worse(self) -> None:
-        # Projects only add lanes, capacity or supply, so neither the maximum flow nor
-        # reachability can drop under any event, on any day of its recovery.
-        rows = self.rows()
-        self.assertTrue(all(r["unserved_after"] <= r["unserved"] for r in rows))
-        self.assertTrue(all(r["lost_after"] <= r["lost"] for r in rows))
-        plan = self.report["plan"]
-        self.assertLessEqual(plan["spent"], plan["budget"])
-        self.assertLessEqual(plan["risk_after"]["expected_unserved"], plan["risk_before"]["expected_unserved"])
-        self.assertLessEqual(plan["lost_after"], plan["lost_before"])
-        self.assertLessEqual(plan["eal_after"], plan["baseline"]["eal"])
-        annual = self.report["annual"]
-        self.assertLessEqual(annual["after"]["eal"], annual["before"]["eal"])
-
-    def test_report_is_consistent(self) -> None:
-        r = self.report
-        rows = self.rows()
-        self.assertEqual(len(rows), SMALL.events)
-        self.assertEqual(sum(r["risk"]["histogram"]), SMALL.events)
-        self.assertAlmostEqual(r["risk"]["expected_unserved"], statistics.fmean(x["unserved"] for x in rows), places=1)
-        self.assertEqual(r["risk"]["max_unserved"], max(x["unserved"] for x in rows))
-        sites, lanes = r["geo"]["sites"], r["geo"]["lanes"]
-        for row in rows:
-            self.assertLessEqual(row["isolated"], row["unserved"])
-            self.assertTrue(all(0 <= i < len(lanes) for i in row["failed"] + row["degraded"]))
-            self.assertTrue(all(sites[i][1] in ("hub", "depot") for i in row["outages"]))
-            self.assertEqual(sum(sites[i][5] for i in row["isolated_points"]), row["isolated"])
-        self.assertEqual(len(r["quarters"]), len(plans.QUARTERS) + 1)
-        self.assertIsNone(r["quarters"][0]["changes"])
-        self.assertTrue(all(q["changes"]["rows"] for q in r["quarters"][1:]))
-        details = r["events"]["details"]
-        self.assertGreaterEqual(len(details), SMALL.top_events)
-        for d in details.values():
-            self.assertTrue(set(d["indexes"]) == {"max_flow", "sssp", "connectivity"})
-            days = [row[0] for row in d["recovery"]]
-            self.assertEqual(days[0], 0)
-            self.assertEqual(days, sorted(set(days)))
-            self.assertTrue(set(days) <= set(recovery.DAYS))
-            unserved = [row[1] for row in d["recovery"]]
-            self.assertEqual(unserved, sorted(unserved, reverse=True))  # repairs never hurt
-            self.assertEqual(unserved[-1], 0)
-        for row in rows:
-            self.assertLessEqual(row["short_days"], recovery.DAYS[-1])
-            self.assertEqual(row["lost"] == 0, row["unserved"] == 0)
-            self.assertGreaterEqual(row["lost"], row["unserved"])  # a loss lasts at least a day
-        self.assertAlmostEqual(r["risk"]["expected_lost"], statistics.fmean(x["lost"] for x in rows), places=1)
-        # Annual figures: the breakdowns add up, the exceedance curve and return levels are monotone.
-        rates = {(x["kind"], x["area"]): x["rate"] for x in r["annual"]["rates"]}
-        self.assertEqual(rates, sampling.RATES)
-        for side in ("before", "after"):
-            a = r["annual"][side]
-            self.assertAlmostEqual(sum(a["by_area"].values()), a["eal"], delta=0.1 * len(a["by_area"]) + 0.1)
-            self.assertAlmostEqual(sum(a["by_step"]), a["eal"], delta=0.1 * len(a["by_step"]) + 0.1)
-            losses = [x for x, _ in a["curve"]]
-            self.assertEqual(losses, sorted(losses, reverse=True))
-            frequencies = [f for _, f in a["curve"]]
-            self.assertEqual(frequencies, sorted(frequencies))
-            levels = [a["return_levels"][str(t)] for t in lab.RETURN_PERIODS]
-            self.assertEqual(levels, sorted(levels))
-        # The exact search is never worse than the greedy portfolio, and its bound covers both.
-        plan = r["plan"]
-        self.assertEqual(plan["exact"][-1]["greedy"]["portfolio"], plan["portfolio"])
-        for row in plan["exact"]:
-            self.assertLessEqual(row["best"]["eal"], row["greedy"]["eal"] + 1e-6)
-            self.assertLessEqual(row["best"]["spent"], row["budget"])
-            self.assertGreaterEqual(row["bound"] + 1e-6, plan["baseline"]["eal"] - row["best"]["eal"])
-            self.assertTrue(0 <= row["gap"] <= 1)
-        crit = r["risk"]["criticality"]
-        self.assertLessEqual(crit["unique"], crit["shortfall_events"])
-        self.assertLessEqual(crit["binding_events"], crit["shortfall_events"])
-        json.dumps(r, allow_nan=False)
-
-    def test_family_report_is_consistent(self) -> None:
-        r = self.report
-        fam = r["families"]
-        total = fam["total_demand"]
-        self.assertEqual(total, r["network"]["demand"])
-        self.assertEqual([f["id"] for f in fam["families"]], [f.id for f in families.FAMILIES])
-        self.assertEqual(sum(f["demand"] for f in fam["families"]), total)
-        self.assertAlmostEqual(sum(f["share"] for f in fam["families"]), 1.0)
-        # Every family keeps headroom, and the intact network serves all of them (the families
-        # were chosen so), before and after the portfolio.
-        self.assertTrue(all(f["production"] > f["demand"] for f in fam["families"]))
-        self.assertEqual((fam["intact"]["multi"], fam["intact"]["multi_after"]), (0, 0))
-        # The reference events are the ones detailed, and their single-commodity figures are the
-        # main assessment's.
-        by_id = {row["id"]: row for row in self.rows()}
-        rows = fam["events"]
-        self.assertEqual([str(row["id"]) for row in rows], list(r["events"]["details"]))
-        for row in rows:
-            event = by_id[row["id"]]
-            self.assertEqual((row["single"], row["single_after"]), (event["unserved"], event["unserved_after"]))
-            # Merging the families gives a single-commodity flow, and the portfolio only adds.
-            self.assertGreaterEqual(row["multi"], row["single"])
-            self.assertGreaterEqual(row["multi_after"], row["single_after"])
-            self.assertLessEqual(row["multi_after"], row["multi"])
-            self.assertAlmostEqual(sum(row["families"].values()), row["multi"], delta=0.01)
-            self.assertAlmostEqual(sum(row["families_after"].values()), row["multi_after"], delta=0.01)
-            self.assertTrue(all(0 <= i < len(r["geo"]["lanes"]) for i in row["priced"]))
-            self.assertEqual(row["priced"], sorted(set(row["priced"])))
-        summary = fam["summary"]
-        gaps = [row["multi"] - row["single"] for row in rows]
-        self.assertEqual(summary["events"], len(rows))
-        self.assertEqual(summary["worse"], sum(1 for g in gaps if g > 0))
-        self.assertAlmostEqual(summary["max_gap"], max(gaps), delta=0.01)
-        self.assertAlmostEqual(summary["mean_multi"], statistics.fmean(row["multi"] for row in rows), delta=0.01)
-        self.assertGreater(summary["worse"], 0)
-        counts = Counter(i for row in rows for i in row["priced"])
-        self.assertEqual(fam["lanes"], sorted(([i, n] for i, n in counts.items()), key=lambda x: (-x[1], x[0])))
-        solver = fam["solver"]
-        self.assertEqual(solver["solves"], 2 + 2 * len(rows))
-        share = families.shares()
-        demands = [site[5] for site in r["geo"]["sites"] if site[5] > 0]
-        self.assertEqual(solver["commodities"], sum(1 for d in demands for x in families.split(d, share).values() if x))
-        self.assertEqual(sum(f["production"] for f in fam["families"]), sum(r["geo"]["production"].values()))
-        self.assertLessEqual(solver["float_basis_exact"], solver["solves"])
-
     def test_solver_medians_keep_their_halves(self) -> None:
         # Four flows (the intact network and one event, each on both networks) whose two middle counters
         # have an odd sum.
@@ -489,91 +631,6 @@ class ResilienceLab(unittest.TestCase):
         solver = report["families"]["solver"]
         self.assertEqual(solver["solves"], 4)
         self.assertEqual({k: solver[f"{k}_median"] for k in counters}, {"columns": 13.5, "rows": 4.5, "rounds": 1.5})
-
-    def test_replay_report_is_consistent(self) -> None:
-        r, p = self.report, self.report["replay"]
-        lanes, sites = r["geo"]["lanes"], r["geo"]["sites"]
-        rows = {row["id"]: (i, row) for i, row in enumerate(self.rows())}
-        networks = ("now", "plan")
-
-        def goods(flat: list[int], start: dict[int, int]) -> dict[int, int]:
-            changed = {**start, **dict(zip(flat[::2], flat[1::2], strict=True))}
-            return {lane: n for lane, n in changed.items() if n}
-
-        def track(table: list[list[Any]], network: str) -> list[dict[str, Any]]:
-            """The states of a track with all their goods; every state is checked on its own."""
-            flow, states = goods(p["intact"][network], {}), []
-            for line in table:
-                s = dict(zip(p["state_columns"], line, strict=True))
-                s["goods"] = flow = goods(s["flow"], flow)
-                self.assertEqual(sum(s["short"][1::2]), s["unserved"])
-                self.assertEqual(sum(sites[i][5] for i in s["isolated"]), s["cut_off"])
-                self.assertLessEqual(s["cut_off"], s["unserved"])
-                self.assertTrue(set(s["failed"]).isdisjoint(flow))
-                down = {sites[i][0] for i in s["outages"]}
-                self.assertTrue(all(down.isdisjoint((lanes[i]["u"], lanes[i]["v"])) for i in flow))
-                self.assertTrue(all(abs(n) <= (lanes[i]["capacity"] or math.inf) for i, n in flow.items()))
-                states.append(s)
-            # Every replay ends with the network as it was, goods included.
-            self.assertEqual(states[-1]["goods"], goods(p["intact"][network], {}))
-            ends = [states[-1][c] for c in ("unserved", "failed", "degraded", "outages", "isolated")]
-            self.assertEqual(ends, [0, [], [], [], []])
-            self.assertEqual([s["day"] for s in states], sorted({s["day"] for s in states}))
-            return states
-
-        def lost(states: list[dict[str, Any]]) -> int:
-            return sum(a["unserved"] * (b["day"] - a["day"]) for a, b in itertools.pairwise(states))
-
-        # Years: the picked percentiles of the simulated ones; the plan only adds to the network.
-        simulated = p["simulated"]
-        shares = {q: tuple(values) for q, *values in simulated["percentiles"]}
-        self.assertEqual([sum(h) for h in simulated["histogram"]], [SMALL.replay_years] * 2)
-        for column in range(2):
-            self.assertEqual([v[column] for v in shares.values()], sorted(v[column] for v in shares.values()))
-        self.assertEqual([(y["id"], y["percentile"]) for y in p["years"]], list(replay.SHOWN))
-        for y in p["years"]:
-            self.assertEqual(y["added_up"][0], shares[y["percentile"]][0])
-            days = [e[0] for e in y["events"]]
-            self.assertEqual(days, sorted(days))
-            self.assertTrue(all(0 <= d < replay.YEAR for d in days))
-            tracks = [track(y[n], n) for n in networks]
-            self.assertEqual([lost(t) for t in tracks], y["lost"])
-            self.assertLessEqual(y["lost"][1], y["lost"][0])
-            self.assertLessEqual(max(t[-1]["day"] for t in tracks), max([0, *(e[7] for e in y["events"])]))
-        # Single events: the same losses as the recovery, and the same states as the event's course.
-        worst = sorted(rows, key=lambda i: -rows[i][1]["unserved"])[: SMALL.top_events]
-        self.assertTrue({str(i) for i in worst} <= set(p["events"]))
-        for event_id, pair in p["events"].items():
-            i, row = rows[int(event_id)]
-            course = dict(zip(p["course_columns"], p["courses"][i], strict=True))
-            for n, total in zip(networks, ("lost", "lost_after"), strict=True):
-                states = track(pair[n], n)
-                self.assertEqual(lost(states), row[total])
-                told = course_states(course, row, plan=n == "plan")
-                for s in states:
-                    k = recovery.DAYS.index(s["day"])
-                    state = {part: sorted(s[part]) if part != "unserved" else s[part] for part in told[k]}
-                    self.assertEqual(state, told[k], (event_id, n, k))
-        for event_id in p["featured"]:
-            _, row = rows[event_id]
-            self.assertEqual(row["unserved"], max(x["unserved"] for _, x in rows.values() if x["kind"] == row["kind"]))
-        # The sign of the goods is their direction: Okinawa only receives.
-        for n in networks:
-            for lane, amount in goods(p["intact"][n], {}).items():
-                u, v = (network.prefecture(lanes[lane][end]) for end in ("u", "v"))
-                if u != v and "Okinawa" in (u, v):
-                    self.assertEqual(amount > 0, v == "Okinawa", lanes[lane])
-        # One picture of the goods per quarter and per round of the planner; the work is all counted.
-        merged = [s for s in r["plan"]["steps"] if s["result"] == "merged"]
-        self.assertEqual((len(p["quarters"]), len(p["rounds"])), (len(r["quarters"]), 1 + len(merged)))
-        built: dict[int, int] = {}
-        for step in p["rounds"]:
-            built = goods(step, built)
-        self.assertEqual(built, goods(p["intact"]["plan"], {}))
-        work = p["work"]
-        self.assertEqual(work["tracks"], 2 * (len(p["years"]) + len(p["events"])))
-        self.assertEqual(work["fresh"], work["states"])  # check_every=1
-        self.assertGreater(work["modes"]["incremental"], 0)
 
     def test_exclusive_projects_conflict_in_merges(self) -> None:
         net, counters = network.generate(7)
@@ -635,56 +692,6 @@ class ResilienceLab(unittest.TestCase):
             self.assertRaisesRegex(ValueError, r"^2027 Q1: the plants make \d+ pallets a day less than is ordered$"),
         ):
             plans.history(*network.generate(7, density=0.03))
-
-    def test_a_change_set_leads_from_either_version_to_the_other(self) -> None:
-        # The report has today's network and the change sets of the quarters and of the plan's projects. The page
-        # follows them to the network that it draws: lanes, their capacity and minutes, sites, production, demand.
-        net, counters = network.generate(SMALL.seed, density=SMALL.density)
-        quarters = [version for _, version, _ in plans.history(net, counters)]
-        projects = {p.id: p for p in plans.PROJECTS}
-
-        def built(portfolio: Sequence[str]) -> list[network.Version]:
-            out = [quarters[-1]]
-            for name in portfolio:
-                version, _ = plans.project_version(projects[name], quarters[-1], net, counters)
-                out.append(network.merge(out[-1], version, name, counters))
-            return out
-
-        def state(version: network.Version) -> dict[str, Any]:
-            lanes = [k for k, link in net.registry.links.items() if link.kind != "last" and version.has_lane(*k)]
-            return {
-                "lanes": {k: [version.capacity(*k), version.time.weight(*k)] for k in lanes},
-                "supply": dict(version.cap.neighbors(network.SRC)),
-                "demand": version.demand(),
-                "sites": set(version.cap.nodes()) - {network.SRC, network.SINK},
-            }
-
-        def follow(version: network.Version, changes: dict[str, Any], back: bool) -> dict[str, Any]:
-            out = state(version)
-            came, left = set(changes["added_sites"]), set(changes["removed_sites"])
-            out["sites"] = out["sites"] - came | left if back else out["sites"] - left | came
-            for kind, u, v, before, after, *minutes in changes["rows"]:
-                value = before if back else after
-                if kind in ("supply", "demand"):
-                    out[kind][v if kind == "supply" else u] = value
-                elif kind in ("capacity", "minutes") and (u, v) in out["lanes"]:
-                    out["lanes"][u, v][kind == "minutes"] = value
-                elif kind in ("add", "remove") and net.registry.links[u, v].kind != "last":
-                    out["lanes"][u, v] = value and [value, *minutes]
-            return {k: x if k == "sites" else {i: y for i, y in x.items() if y is not None} for k, x in out.items()}
-
-        plan = self.report["plan"]
-        sets = [*(q["changes"] for q in self.report["quarters"][1:]), *plan["changes"]]
-        pairs = [*itertools.pairwise(quarters), *itertools.pairwise(built(plan["portfolio"]))]
-        # Projects with lanes: one that is there again, a new one, two that are widened.
-        more = [*itertools.pairwise(built(["osaka-kyushu-ferry", "kanto-ring", "tomei-4"]))]
-        for (old, new), changes in zip([*pairs, *more], [*sets, *(lab._changes(*x) for x in more)], strict=True):
-            with self.subTest(old=old.label, new=new.label):
-                self.assertEqual(follow(new, changes, back=True), state(old))
-                self.assertEqual(follow(old, changes, back=False), state(new))
-        geo = self.report["geo"]
-        today = {(x["u"], x["v"]): [x["capacity"], x["minutes"]] for x in geo["lanes"] if x["capacity"] is not None}
-        self.assertEqual((today, geo["production"]), (state(quarters[-1])["lanes"], state(quarters[-1])["supply"]))
 
     def test_every_loss_is_the_loss_of_an_event(self) -> None:
         # Seed 0 and one event: undamaged, the network used to leave 341 pallets a day undelivered. Every year

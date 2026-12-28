@@ -368,11 +368,12 @@ Versioned knowledge graphs, live queries and exact optimization
   result, and nothing has changed: a statement that was stopped is undone, and a repository is whole.
   Rust: `chronograph_core::cancel` (`CancelToken`, `run`, `run_while`, `shield`, `poll`) and
   `Error::Cancelled`.
-- **Verification in 0.5**: 241 new mutation controls (293 in all), each caught by a named test, and
+- **Verification in 0.5**: 242 new mutation controls (294 in all), each caught by a named test, and
   a check in the quick profile that every one of them still applies to the sources; a time limit for every
   step, which ends all its processes and keeps its output;
   the W3C RDF, RDFC-1.0, SHACL and SPARQL test suites and an openCypher TCK subset vendored with
-  their notices; rdflib, owlrl, pyshacl and SciPy (HiGHS) as pinned test-only oracles.
+  their notices; rdflib, owlrl, pyshacl and SciPy (HiGHS) as pinned test-only oracles. CI has the results of a push
+  after about 12 minutes instead of 92, with the same tests ([decision 113](docs/decisions.md)).
 - WebAssembly: `content`, `query` and `execute` take `"typed": true`, with which integral floats come
   back as floats (`Float64`), so that `1.0` and `1` can be told apart and sent back unchanged.
 - WebAssembly: `query` and `execute` say in `kinds` which columns hold nodes or relationships, which are
@@ -384,6 +385,10 @@ Versioned knowledge graphs, live queries and exact optimization
 
 ### Changed
 
+- **Building from source takes less than half the time** ([decision 113](docs/decisions.md)): the extension module is
+  compiled in four parts, in 148 seconds instead of 320 on a Linux runner of GitHub and in 181 instead of 408 on
+  Windows. The benchmarks of the library take 1.1% longer (geometric mean of 22 cases), maximum flows 2 to 7%. Rust
+  programs that use the crate have a profile of their own, so nothing changes for them.
 - Imports with attributes are faster: `set_node_attributes` and `set_edge_attributes` (Rust
   `set_node_attrs`, `set_edge_attrs`) look up an edge once for all its attributes in a batch
   ([measurements](docs/performance.md#tables-and-rdflib-graphs-05)).

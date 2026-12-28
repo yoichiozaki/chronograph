@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import copy
+import functools
 import itertools
 import pickle
 import random
@@ -552,6 +553,26 @@ class Timeouts(unittest.TestCase):
             self.assertLess(time.monotonic() - begin, 0.1 + SOON)
 
 
+class TooLateError(Exception):
+    """On a busy machine something has happened after a time limit that the test needs before it."""
+
+
+def patiently(test: Callable[[Blocks, float], None]) -> Callable[[Blocks], None]:
+    """A test with a time limit, before which something has to be done. If that was too late, it runs again with more
+    time."""
+
+    @functools.wraps(test)
+    def run(self: Blocks) -> None:
+        for limit in (0.2, 1.0, 5.0):
+            try:
+                return test(self, limit)
+            except TooLateError as e:
+                late = e
+        raise late
+
+    return run
+
+
 class Blocks(unittest.TestCase):
     """For which code a block holds, and for how long."""
 
@@ -586,20 +607,28 @@ class Blocks(unittest.TestCase):
             self.short()
         self.short()
 
-    def test_the_time_of_a_block_ends_with_it(self) -> None:
-        block = cg.cancellation(timeout=0.2)
+    def in_time(self) -> object:
+        """What a short call gives before the time of the block around the caller is up."""
+        try:
+            return self.short()
+        except cg.ComputationTimeoutError as e:
+            raise TooLateError from e
+
+    @patiently
+    def test_the_time_of_a_block_ends_with_it(self, limit: float) -> None:
+        block = cg.cancellation(timeout=limit)
         with block as token:
-            self.short()
-        time.sleep(0.25)
+            self.in_time()
+        time.sleep(limit + 0.05)
         self.assertFalse(token.cancelled)
         with cg.cancellation(token):
             self.short()
         # Every entry counts from its own beginning, and gives a token of its own.
         with block as another:
-            self.short()
+            self.in_time()
             with self.assertRaisesRegex(RuntimeError, "entered already"):
                 block.__enter__()
-            self.short()
+            self.in_time()
             self.stops()
         self.assertTrue(another.timed_out)
         self.assertFalse(token.cancelled)
@@ -645,16 +674,19 @@ class Blocks(unittest.TestCase):
         self.assertIs(type(first), cg.ComputationTimeoutError)
         self.assertIsInstance(second, dict)
 
-    def test_a_task_that_outlives_the_block_it_was_started_in(self) -> None:
+    @patiently
+    def test_a_task_that_outlives_the_block_it_was_started_in(self, limit: float) -> None:
         async def later(delay: float) -> object:
             await asyncio.sleep(delay)
-            return self.short()
+            return self.short() if delay else self.in_time()
 
         async def main() -> list[object]:
-            with cg.cancellation(timeout=0.1) as token:
-                tasks = [asyncio.create_task(later(delay)) for delay in (0.0, 0.2)]
+            with cg.cancellation(timeout=limit) as token:
+                tasks = [asyncio.create_task(later(delay)) for delay in (0.0, 2 * limit)]
                 await asyncio.sleep(0.02)
-            time.sleep(0.15)
+            if token.cancelled:
+                raise TooLateError
+            time.sleep(limit + 0.05)
             results = [await task for task in tasks]
             token.cancel()
             return results
@@ -727,7 +759,8 @@ class Blocks(unittest.TestCase):
         with cg.cancellation(token):
             self.short()
 
-    def test_a_token_that_is_given_away_stands_for_its_block_alone_afterwards(self) -> None:
+    @patiently
+    def test_a_token_that_is_given_away_stands_for_its_block_alone_afterwards(self, limit: float) -> None:
         begun, go_on = threading.Event(), threading.Event()
         results: list[object] = []
 
@@ -737,13 +770,16 @@ class Blocks(unittest.TestCase):
                 go_on.wait()
                 results.append(self.short())
 
-        with cg.cancellation(timeout=0.2) as outer:
+        with cg.cancellation(timeout=limit) as outer:
             with cg.cancellation() as inner:
-                # In no block but its own, also where new threads inherit those around them.
-                thread = threading.Thread(target=contextvars.Context().run, args=(work, inner))
+                # In no block but its own, also where new threads inherit those around them. (It does not keep the
+                # process alive if this test fails.)
+                thread = threading.Thread(target=contextvars.Context().run, args=(work, inner), daemon=True)
                 thread.start()
                 begun.wait()
-            time.sleep(0.25)
+            if outer.cancelled:
+                raise TooLateError
+            time.sleep(limit + 0.05)
             self.assertEqual((outer.cancelled, inner.cancelled), (True, False))
             go_on.set()
             thread.join()
@@ -922,11 +958,14 @@ class Signals(unittest.TestCase):
             """
             version = generators.path_graph(2_000)
             g = version.branch()
-            answers, busy = [], False
+            answers, busy, handled = [], False, threading.Event()
 
             def handler(number, frame):
-                if not busy:
-                    return  # it comes between two calls
+                if busy:  # otherwise it comes between two calls
+                    answer()
+                handled.set()
+
+            def answer():
                 # A version, a block of its own, the graph in use.
                 answers.append(len(alg.connected_components(version)))
                 with cg.cancellation(timeout=0):
@@ -942,13 +981,16 @@ class Signals(unittest.TestCase):
             signal.signal(signal.SIGINT, handler)
 
             def during(call):
-                "The result of `call`, with Ctrl+C every 0.1 seconds."
+                "The result of `call`, with Ctrl+C every 0.1 seconds, but not faster than somebody answers."
                 global busy
                 stop = threading.Event()
 
                 def press():
                     while not stop.wait(0.1):
+                        handled.clear()
                         signal.raise_signal(signal.SIGINT)
+                        while not handled.wait(0.1) and not stop.is_set():
+                            pass
 
                 presser = threading.Thread(target=press)
                 presser.start()

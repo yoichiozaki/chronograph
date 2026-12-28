@@ -16,57 +16,105 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   PYTHONUTF8: "1"
+  # Everything is built once, and nobody debugs it.
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
 
 # A step of scripts/verify.py that hangs ends after half an hour, and the others run (STEP_LIMIT). The limits of the jobs
 # leave time for that: tests/scripts/test_ci_matrix.py compares them.
 jobs:
-  native:
-    name: native checks (${{ matrix.os }})
+  verify:
+    # The profiles of scripts/verify.py, part by part and side by side. Together these jobs run every part on Linux,
+    # and on Windows those whose result can be another one there, none of them twice on a system. macos.yml does the same
+    # for macOS. Every OS/architecture tests every wheel family (the release checklist ships all three), with the
+    # wheel that an installer would pick for the interpreter. tests/scripts/test_ci_matrix.py checks all of that.
+    name: ${{ matrix.name }} (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 150
+    timeout-minutes: 100
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.13"
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          version: "0.14.0"
-          enable-cache: false
-      - name: Install pinned Rust toolchain (rust-toolchain.toml)
-        run: rustup toolchain install && rustup show active-toolchain
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - name: Quick profile (fmt, clippy, tests, example, Python lint, oracle)
-        run: python scripts/verify.py --profile quick
-      - name: Rustdoc and doc tests
-        shell: bash
-        env:
-          RUSTDOCFLAGS: -D warnings
-        run: |
-          cargo doc --no-deps --locked -p chronograph-core -p chronograph-ext-example -p chronograph-wasm
-          cargo test --doc --locked -p chronograph-core -p chronograph-ext-example -p chronograph-wasm
-      - name: Release-mode test suite
-        timeout-minutes: 75
-        run: cargo test --release --locked
-      - if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: evidence-native-${{ matrix.os }}
-          path: build/evidence
-          if-no-files-found: warn
-
-  full:
-    # The local development host (Windows, windows-gnu Rust) cannot instrument for coverage,
-    # so the complete `full` profile also runs here.
-    name: full profile (ubuntu-latest; campaign, coverage, advisories)
-    runs-on: ubuntu-latest
-    timeout-minutes: 150
+        # GitHub runs twenty jobs at a time, which is what the three workflows of a push have together. The longest come
+        # first, in case that others are waiting, too.
+        include:
+          - name: optimized tests
+            id: release
+            os: windows-latest
+            full: release
+          - name: tests
+            id: tests
+            os: windows-latest
+            full: tests
+          - name: coverage
+            id: coverage
+            os: ubuntu-latest
+            full: coverage
+          - name: wheel for CPython 3.15
+            id: wheels-abi3t
+            os: windows-latest
+            dist: wheels
+            pythons: ["3.15", "3.15t"]
+          - name: wheel for CPython 3.14t
+            id: wheels-cp314t
+            os: windows-latest
+            dist: wheels
+            pythons: ["3.14t"]
+          # (Two jobs build this wheel, because with four versions one of them would take longer than all others.)
+          - name: wheel for CPython 3.11 and 3.12
+            id: wheels-abi3
+            os: windows-latest
+            dist: wheels
+            pythons: ["3.11", "3.12"]
+          - name: wheel for CPython 3.13 and 3.14
+            id: wheels-abi3-new
+            os: windows-latest
+            dist: wheels
+            pythons: ["3.13", "3.14"]
+          - name: wheels for CPython 3.11, 3.14t and 3.15
+            id: wheels
+            os: ubuntu-24.04-arm
+            dist: wheels
+            pythons: ["3.11", "3.14t", "3.15"]
+          - name: lints, documents, crate
+            id: packages
+            os: windows-latest
+            full: lint,workspaces,scripts,documents,docs
+            dist: crate
+          - name: crate with its tests
+            id: packages
+            os: ubuntu-latest
+            dist: crate,crate-tests
+          - name: mutation controls, lints, documents
+            id: controls
+            os: ubuntu-latest
+            full: lint,workspaces,scripts,documents,docs,dependencies,controls
+          - name: wheel for CPython 3.11 to 3.14
+            id: wheels-abi3
+            os: ubuntu-latest
+            dist: wheels
+            pythons: ["3.11", "3.12", "3.13", "3.14"]
+          - name: wheel for CPython 3.15
+            id: wheels-abi3t
+            os: ubuntu-latest
+            dist: wheels
+            pythons: ["3.15", "3.15t"]
+          - name: wheel for CPython 3.14t
+            id: wheels-cp314t
+            os: ubuntu-latest
+            dist: wheels
+            pythons: ["3.14t"]
+          - name: tests
+            id: tests
+            os: ubuntu-latest
+            full: tests
+          - name: campaigns, benchmark smoke
+            id: campaigns
+            os: ubuntu-latest
+            full: campaigns,smoke
+          - name: optimized tests
+            id: release
+            os: ubuntu-latest
+            full: release
     env:
       LLVM_COV_VERSION: "0.9.4"
       LLVM_COV_SHA256: d01fe75620737e7319bedcee93cd3a44d312ed0c0702cff6d4ea3e1a1f98b482
@@ -78,115 +126,69 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.13"
+          # One per line; the last one is the default `python`.
+          python-version: ${{ matrix.pythons && join(matrix.pythons, fromJSON('"\n"')) || '3.13' }}
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.14.0"
           enable-cache: false
-      - name: Install pinned Rust toolchain (rust-toolchain.toml) with llvm-tools
-        run: rustup toolchain install && rustup component add llvm-tools && rustup show active-toolchain
+      - name: Install pinned Rust toolchain (rust-toolchain.toml)
+        run: rustup toolchain install && rustup show active-toolchain
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - name: Install cargo-llvm-cov and cargo-audit (release binaries, SHA-256 verified)
-        shell: bash
+        with:
+          key: ${{ matrix.id }}
+      - name: Temporary files on the fast disk
+        # The tests write thousands of files and wait until each is on the disk. On C: that takes three times as long
+        # as all the rest of them.
+        if: runner.os == 'Windows'
+        run: |
+          "TEMP=$env:RUNNER_TEMP", "TMP=$env:RUNNER_TEMP", "UV_CACHE_DIR=$env:RUNNER_TEMP\uv" |
+            Out-File $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Install cargo-llvm-cov (release binary, SHA-256 verified) and llvm-tools
+        if: contains(matrix.full, 'coverage')
         run: |
           set -euo pipefail
-          mkdir -p "$HOME/.cargo/bin" "$RUNNER_TEMP/tools"
-          cd "$RUNNER_TEMP/tools"
+          rustup component add llvm-tools
           cov="cargo-llvm-cov-x86_64-unknown-linux-gnu.tar.gz"
+          cd "$RUNNER_TEMP"
           curl -fsSLO "https://github.com/taiki-e/cargo-llvm-cov/releases/download/v${LLVM_COV_VERSION}/${cov}"
           echo "${LLVM_COV_SHA256}  ${cov}" | sha256sum -c -
           tar -xzf "${cov}" -C "$HOME/.cargo/bin"
+          cargo llvm-cov --version
+      - name: Install cargo-audit (release binary, SHA-256 verified)
+        if: contains(matrix.full, 'dependencies')
+        run: |
+          set -euo pipefail
           audit="cargo-audit-x86_64-unknown-linux-gnu-v${AUDIT_VERSION}"
+          cd "$RUNNER_TEMP"
           curl -fsSLO "https://github.com/rustsec/rustsec/releases/download/cargo-audit/v${AUDIT_VERSION}/${audit}.tgz"
           echo "${AUDIT_SHA256}  ${audit}.tgz" | sha256sum -c -
           tar -xzf "${audit}.tgz"
           install -m 0755 "${audit}/cargo-audit" "$HOME/.cargo/bin/cargo-audit"
-          cargo llvm-cov --version
           cargo audit --version
-      - name: Full profile (the mutation controls are the job below)
-        run: python scripts/verify.py --profile full --no-controls
+      - name: Full profile (${{ matrix.full }})
+        if: matrix.full
+        run: python scripts/verify.py --profile full --parts ${{ matrix.full }}
+      - name: Dist profile (${{ matrix.dist }})
+        if: matrix.dist && !cancelled()
+        env:
+          # The packages are built outside the checkout, with the dependencies that are compiled already.
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+        run: python scripts/verify.py --profile dist --parts ${{ matrix.dist }} --pythons ${{ join(matrix.pythons) || '3.13' }}
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: evidence-full-ubuntu-latest
+          name: evidence-${{ matrix.id }}-${{ matrix.os }}
           path: |
             build/evidence
             build/bench
+            build/dist
           if-no-files-found: warn
 
-  controls:
-    # Every control builds the library anew, about half a minute each: too many for one job.
-    name: mutation controls (part ${{ matrix.part }} of 4)
-    runs-on: ubuntu-latest
-    timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix:
-        part: [1, 2, 3, 4]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.13"
-      - name: Install pinned Rust toolchain (rust-toolchain.toml)
-        run: rustup toolchain install && rustup show active-toolchain
-      - name: Every deliberate defect is caught by its test
-        run: python scripts/mutation_controls.py --shard ${{ matrix.part }}/4
-      - if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: evidence-controls-${{ matrix.part }}
-          path: build/evidence
-          if-no-files-found: warn
-
-  msrv:
-    name: MSRV (Rust 1.88, chronograph-core)
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install Rust 1.88.0
-        run: rustup toolchain install 1.88.0 --profile minimal
-      - name: Build and test the core library with the MSRV
-        run: |
-          cargo +1.88.0 build --locked -p chronograph-core
-          cargo +1.88.0 test --locked -p chronograph-core --lib
-
-  wasm:
-    # The protocol tests run natively in every `cargo test`; this job checks the real wasm32
-    # build (single-threaded fallback, memory growth, the JavaScript wrapper) under Node.js.
-    name: WebAssembly module + JavaScript smoke test
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install pinned Rust toolchain (rust-toolchain.toml) with the wasm32 target
-        run: rustup toolchain install && rustup target add wasm32-unknown-unknown && rustup show active-toolchain
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - name: Build the module
-        run: cargo build --locked --profile wasm --target wasm32-unknown-unknown -p chronograph-wasm
-      - name: Smoke test through the JavaScript wrapper (runner's Node.js)
-        run: |
-          node --version
-          ls -l target/wasm32-unknown-unknown/wasm/chronograph_wasm.wasm
-          node tests/wasm/smoke.mjs
-      - name: Playback logic of the Resilience Lab page (no browser; Pages adds the real report)
-        run: node tests/site/resilience_lab.mjs
-      - name: Constellation's network on the engine, against independent computations (no browser)
-        run: node tests/site/constellation.mjs
-      - name: Benchmarks of the demos refuse runs without work and wrong results
-        run: node tests/site/demo_benchmarks.mjs
-
-  gpu:
-    # Runners have no GPU, so the kernels run on Mesa's lavapipe, a conformant software Vulkan
-    # driver: the same WGSL shaders, translated to SPIR-V, checked against the CPU library.
-    name: GPU kernels on software Vulkan (Mesa lavapipe)
+  gpu_msrv:
+    # Two short checks that are no parts of a profile. Runners have no GPU, so the kernels run on Mesa's lavapipe, a
+    # conformant software Vulkan driver: the same WGSL shaders, translated to SPIR-V, checked against the CPU library.
+    name: GPU kernels on software Vulkan (Mesa lavapipe), MSRV (Rust 1.88, chronograph-core)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -195,8 +197,10 @@ jobs:
           persist-credentials: false
       - name: Install Mesa's software Vulkan driver
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1
-      - name: Install pinned Rust toolchain (rust-toolchain.toml)
-        run: rustup toolchain install && rustup show active-toolchain
+      - name: Install pinned Rust toolchain (rust-toolchain.toml) and Rust 1.88.0
+        run: |
+          rustup toolchain install && rustup show active-toolchain
+          rustup toolchain install 1.88.0 --profile minimal
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: GPU tests (an adapter is required) and the benchmark on a small graph
         env:
@@ -205,48 +209,8 @@ jobs:
         run: |
           cargo test --locked --manifest-path crates/chronograph-gpu/Cargo.toml --target-dir target -- --nocapture
           cargo run --release --locked --manifest-path crates/chronograph-gpu/Cargo.toml --target-dir target --example gpu_bench -- 20000 100000
-
-  python:
-    # Each leg builds the wheel family an installer would pick for its interpreter (cp311-abi3,
-    # cp314-cp314t or cp315-abi3.abi3t) plus the sdist, and tests them in fresh environments.
-    # Every OS/architecture tests every wheel family (the release checklist ships all three), macOS
-    # in macos.yml; tests/scripts/test_ci_matrix.py checks that.
-    name: wheel + installed tests (${{ matrix.os }}, CPython ${{ matrix.python }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 150
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest]
-        python: ["3.11", "3.12", "3.13", "3.14", "3.15", "3.14t", "3.15t"]
-        include:
-          - os: ubuntu-24.04-arm
-            python: "3.11"
-          - os: ubuntu-24.04-arm
-            python: "3.14t"
-          - os: ubuntu-24.04-arm
-            python: "3.15"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: ${{ matrix.python }}
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          version: "0.14.0"
-          enable-cache: false
-      - name: Install pinned Rust toolchain (rust-toolchain.toml)
-        run: rustup toolchain install && rustup show active-toolchain
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - name: Dist profile (isolated wheel + sdist, fresh venv, installed acceptance, examples, mypy)
-        run: python scripts/verify.py --profile dist --pythons ${{ matrix.python }}
-      - if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: evidence-dist-${{ matrix.os }}-py${{ matrix.python }}
-          path: |
-            build/evidence
-            build/dist
-          if-no-files-found: warn
+      - name: Build and test the core library with the MSRV
+        if: ${{ !cancelled() }}
+        run: |
+          cargo +1.88.0 build --locked -p chronograph-core
+          cargo +1.88.0 test --locked -p chronograph-core --lib

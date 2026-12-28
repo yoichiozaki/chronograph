@@ -41,6 +41,7 @@ from collections.abc import Set as AbstractSet
 from typing import Any, Literal
 
 import chronograph as cg
+from _cases import some
 from chronograph import ontology, rdf, sparql
 from test_arguments import overriding
 
@@ -578,6 +579,7 @@ def resource_closed(r: ontology.Reasoner) -> bool:
 
 @unittest.skipIf(owlrl is None, "owlrl is not installed")
 class AgainstOwlrl(unittest.TestCase):
+    divisible = True  # among processes: what it prepares takes no time (scripts/parallel_unittest.py)
     normalize: bool
     log_level: int
 
@@ -598,7 +600,7 @@ class AgainstOwlrl(unittest.TestCase):
 
     def test_rdfs_entailments_equal_owlrl(self) -> None:
         resource = RDFS + "Resource"
-        for seed in range(150):
+        for seed in range(some(150)):
             text = ntriples(generate(seed, "rdfs"))
             theirs, errors = owlrl_closure(text, "rdfs")
             r = ours(text, "rdfs")
@@ -612,7 +614,7 @@ class AgainstOwlrl(unittest.TestCase):
 
     def test_owl_rl_entailments_and_inconsistencies_equal_owlrl(self) -> None:
         inconsistent = 0
-        for seed in range(150):
+        for seed in range(some(150)):
             text = ntriples(generate(seed, "owl-rl"))
             theirs, errors = owlrl_closure(text, "owl-rl")
             r = ours(text, "owl-rl")
@@ -621,7 +623,7 @@ class AgainstOwlrl(unittest.TestCase):
             self.assertEqual(our_inconsistencies(found), owlrl_inconsistencies(errors), seed)
             inconsistent += bool(found)
         # The generator makes both consistent and inconsistent ontologies.
-        self.assertTrue(20 < inconsistent < 130, inconsistent)
+        self.assertTrue(some(20) < inconsistent < some(130), inconsistent)
 
     def test_changes_equal_the_differences_of_owlrl_closures(self) -> None:
         resource = RDFS + "Resource"
@@ -726,7 +728,7 @@ class AgainstOwlrl(unittest.TestCase):
 
     def test_literals_of_one_value_are_the_same_for_every_rule(self) -> None:
         inconsistent = literals_clash = unlike = 0
-        for seed in range(80):
+        for seed in range(some(80)):
             t = generate_literals(seed)
             closure, errors = owlrl_graph(ntriples(t), "owl-rl")
             r = ours(ntriples(t), "owl-rl")
@@ -751,9 +753,9 @@ class AgainstOwlrl(unittest.TestCase):
             else:
                 self.assertEqual(mine, theirs, seed)
             inconsistent += bool(mine)
-        self.assertTrue(20 < inconsistent < 75, inconsistent)
-        self.assertGreater(literals_clash, 3)
-        self.assertGreater(unlike, 10)
+        self.assertTrue(some(20) < inconsistent < some(75), inconsistent)
+        self.assertGreater(literals_clash, some(3))
+        self.assertGreater(unlike, some(10))
 
     def fresh_individuals(self, t: set[Triple3], classes: list[str]) -> dict[str, tuple[set[str], bool]]:
         """owlrl's types of a fresh instance of each class, and whether it clashes, from one
@@ -775,7 +777,7 @@ class AgainstOwlrl(unittest.TestCase):
 
     def test_class_level_reasoning_equals_fresh_individuals_in_owlrl(self) -> None:
         checked = unsat = 0
-        for seed in range(60):
+        for seed in range(some(60)):
             t = generate(seed, "owl-rl", values=False)
             r = ours(ntriples(t), "owl-rl")
             classes = [c for c in r.classes() if c != OWL + "Nothing"]
@@ -786,13 +788,13 @@ class AgainstOwlrl(unittest.TestCase):
                 )
                 checked += 1
                 unsat += clash
-        self.assertGreater(unsat, 10)
-        self.assertGreater(checked, 300)
+        self.assertGreater(unsat, some(10))
+        self.assertGreater(checked, some(300))
 
     def test_class_level_reasoning_is_sound_with_values(self) -> None:
         # With owl:hasValue a fresh instance has values, whose consequences the class-level rules
         # follow only in part: what they derive must hold for a fresh instance in owlrl.
-        for seed in range(15):
+        for seed in range(some(15)):
             t = generate(seed, "owl-rl")
             r = ours(ntriples(t), "owl-rl")
             for c in r.classes():

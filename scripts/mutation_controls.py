@@ -12,27 +12,41 @@ arithmetic, RDF, SPARQL, ontologies), or the WebAssembly crate's unit tests). Th
 original checkout is never modified. The script also runs the quick property campaign against
 one mutant to show that the campaign detects it and writes a minimized failure report.
 
+To compile takes a hundred times as long as to run one test, so the mutants share one build. There, a function
+that a mutation changes has two bodies, the original one and the changed one, and the environment variable
+CHRONOGRAPH_MUTANT says which mutant a process is. Without it every named test must pass. A mutation that
+changes something else than the body of one function has a build of its own.
+
 POSIX:       python3 scripts/mutation_controls.py
 PowerShell:  python scripts\\mutation_controls.py
 
-``--shard 2/4`` runs the second of four parts, as the jobs of CI do, and ``--match sparql`` only the
-mutations whose name, file or test contains the text.
+``--match sparql`` runs only the mutations whose name, file or test contains the text.
 """
 
 from __future__ import annotations
 
 import argparse
+import json
+import os
 import shutil
 import sys
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import parallel_cargo_test
 import verify
+from rust_bodies import Body, function_bodies
 
 ROOT = verify.ROOT
+
+
+def shared(a: str, b: str) -> int:
+    """How many characters two texts have in common at their start."""
+    return next((at for at, (x, y) in enumerate(zip(a, b, strict=False)) if x != y), min(len(a), len(b)))
 
 
 @dataclass(frozen=True)
@@ -45,14 +59,29 @@ class Mutation:
     # The test binary: a `--test` target of `package`, or "lib" for its unit tests.
     package: str = "chronograph-core"
     target: str = "controls"
+    # What else the file must contain, because `new` changes it while the program runs.
+    about: tuple[str, ...] = ()
 
-    def binary(self) -> list[str]:
-        """The command that runs every test of the test binary."""
-        target = ["--lib"] if self.target == "lib" else ["--test", self.target]
-        return ["cargo", "test", "--locked", "-p", self.package, *target]
+    @property
+    def binary(self) -> tuple[str, str]:
+        return self.package, self.target
 
     def command(self) -> list[str]:
-        return [*self.binary(), "--", "--exact", self.test]
+        """Builds and runs the test alone."""
+        return ["cargo", "test", "--locked", "-p", self.package, *selection([self.target]), "--", "--exact", self.test]
+
+    def change(self, text: str) -> tuple[int, int, str]:
+        """What the mutation does to the text of its file: where the characters that go begin and end, and those that
+        come. What `old` and `new` have in common at their start and at their end stays."""
+        at = text.index(self.old)
+        first = shared(self.old, self.new)
+        last = shared(self.old[first:][::-1], self.new[first:][::-1])
+        return at + first, at + len(self.old) - last, self.new[first : len(self.new) - last]
+
+
+def selection(targets: Collection[str]) -> list[str]:
+    """The arguments of cargo that select these test binaries."""
+    return [x for t in sorted(targets) for x in (["--lib"] if t == "lib" else ["--test", t])]
 
 
 SSSP = "crates/chronograph-core/src/sssp.rs"
@@ -143,6 +172,32 @@ ONTOLOGY_ALIGN = "crates/chronograph-core/src/ontology/align.rs"
 ONTOLOGY_REPAIR = "crates/chronograph-core/src/ontology/repair.rs"
 ONTOLOGY_INTEGRATE = "crates/chronograph-core/src/ontology/integrate.rs"
 
+# The start of an `at` that keeps every result by the depth of its version, which siblings have in common. The call
+# within the call goes on to the original.
+SHARED_BY_DEPTH = """\
+        static SHARED: std::sync::Mutex<Vec<(u64, RESULT)>> = std::sync::Mutex::new(Vec::new());
+        thread_local!(static WITHIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+        if !WITHIN.replace(true) {
+            let known = SHARED.lock().unwrap().iter().find(|(d, _)| *d == target.depth()).map(|(_, r)| r.clone());
+            let result = known.map_or_else(|| self.at(target), Ok);
+            WITHIN.set(false);
+            SHARED.lock().unwrap().extend(result.iter().map(|r| (target.depth(), r.clone())));
+            return result;
+        }
+"""
+
+
+def clause_mutation(name: str, old: Sequence[str], new: str, test: str) -> Mutation:
+    """A change of the reasoner's rules: these clauses are missing, or the only one is another. The rules are constants,
+    so this happens where the program is put together."""
+    line = 'text.push_str(&c.replace("NAMED", NAMED));'
+    if new:
+        changed = f"let c = if *c == {json.dumps(old[0])} {{ &{json.dumps(new)} }} else {{ c }};"
+    else:
+        changed = f"if [{', '.join(map(json.dumps, old))}].contains(c) {{ continue; }}"
+    return Mutation(name, ONTOLOGY_RULES, line, f"{changed}\n            {line}", test, target="lib", about=tuple(old))
+
+
 MUTATIONS = [
     Mutation(
         "wrong undirected orientation (seed only the stored key direction)",
@@ -170,15 +225,7 @@ MUTATIONS = [
         SSSP,
         "    pub fn at(&self, target: &Snapshot) -> Result<Self> {\n",
         "    pub fn at(&self, target: &Snapshot) -> Result<Self> {\n"
-        "        static SHARED: std::sync::Mutex<Vec<(u64, ShortestPaths)>> = std::sync::Mutex::new(Vec::new());\n"
-        "        if let Some((_, hit)) = SHARED.lock().unwrap().iter().find(|(d, _)| *d == target.depth()) {\n"
-        "            return Ok(hit.clone());\n"
-        "        }\n"
-        "        let out = self.at_uncached(target)?;\n"
-        "        SHARED.lock().unwrap().push((target.depth(), out.clone()));\n"
-        "        Ok(out)\n"
-        "    }\n\n"
-        "    fn at_uncached(&self, target: &Snapshot) -> Result<Self> {\n",
+        + SHARED_BY_DEPTH.replace("RESULT", "ShortestPaths"),
         "sibling_results_are_independent",
     ),
     Mutation(
@@ -811,6 +858,14 @@ MUTATIONS = [
         target="lib",
     ),
     Mutation(
+        "two writers remove and create the directories of a new ref as fast as they can until one gives up",
+        REPO,
+        "                Ok(Attempt::Disturbed(_)) if disturbed < 3 => {\n",
+        "                Ok(Attempt::Disturbed(_)) if disturbed < 100 => {\n",
+        "repo::tests::two_writers_do_not_keep_each_other_busy_with_directories",
+        target="lib",
+    ),
+    Mutation(
         "two writers create refs whose names differ only in letter case at the same moment",
         REPO,
         "                    (locked != part || !is_last).then_some(Held::Lock(path))\n",
@@ -1248,16 +1303,7 @@ MUTATIONS = [
         "Datalog results cached by version depth (shared sibling state)",
         DATALOG_API,
         "    pub fn at(&self, target: &Snapshot) -> Result<Self> {\n",
-        "    pub fn at(&self, target: &Snapshot) -> Result<Self> {\n"
-        "        static SHARED: std::sync::Mutex<Vec<(u64, Datalog)>> = std::sync::Mutex::new(Vec::new());\n"
-        "        if let Some((_, hit)) = SHARED.lock().unwrap().iter().find(|(d, _)| *d == target.depth()) {\n"
-        "            return Ok(hit.clone());\n"
-        "        }\n"
-        "        let out = self.at_uncached(target)?;\n"
-        "        SHARED.lock().unwrap().push((target.depth(), out.clone()));\n"
-        "        Ok(out)\n"
-        "    }\n\n"
-        "    fn at_uncached(&self, target: &Snapshot) -> Result<Self> {\n",
+        "    pub fn at(&self, target: &Snapshot) -> Result<Self> {\n" + SHARED_BY_DEPTH.replace("RESULT", "Datalog"),
         "datalog_sibling_results_are_independent",
     ),
     Mutation(
@@ -1537,15 +1583,7 @@ MUTATIONS = [
         STANDING_API,
         "    pub fn at(&self, target: &Snapshot) -> Result<Self> {\n",
         "    pub fn at(&self, target: &Snapshot) -> Result<Self> {\n"
-        "        static SHARED: std::sync::Mutex<Vec<(u64, StandingQuery)>> = std::sync::Mutex::new(Vec::new());\n"
-        "        if let Some((_, hit)) = SHARED.lock().unwrap().iter().find(|(d, _)| *d == target.depth()) {\n"
-        "            return Ok(hit.clone());\n"
-        "        }\n"
-        "        let out = self.at_uncached(target)?;\n"
-        "        SHARED.lock().unwrap().push((target.depth(), out.clone()));\n"
-        "        Ok(out)\n"
-        "    }\n\n"
-        "    fn at_uncached(&self, target: &Snapshot) -> Result<Self> {\n",
+        + SHARED_BY_DEPTH.replace("RESULT", "StandingQuery"),
         "standing_sibling_results_are_independent",
     ),
     Mutation(
@@ -1597,15 +1635,7 @@ MUTATIONS = [
         SHACL_API,
         "    pub fn at(&self, target: &Snapshot) -> Result<Validator> {\n",
         "    pub fn at(&self, target: &Snapshot) -> Result<Validator> {\n"
-        "        static SHARED: std::sync::Mutex<Vec<(u64, Validator)>> = std::sync::Mutex::new(Vec::new());\n"
-        "        if let Some((_, hit)) = SHARED.lock().unwrap().iter().find(|(d, _)| *d == target.depth()) {\n"
-        "            return Ok(hit.clone());\n"
-        "        }\n"
-        "        let out = self.at_uncached(target)?;\n"
-        "        SHARED.lock().unwrap().push((target.depth(), out.clone()));\n"
-        "        Ok(out)\n"
-        "    }\n\n"
-        "    fn at_uncached(&self, target: &Snapshot) -> Result<Validator> {\n",
+        + SHARED_BY_DEPTH.replace("RESULT", "Validator"),
         "shacl_sibling_results_are_independent",
     ),
     Mutation(
@@ -2096,21 +2126,17 @@ MUTATIONS = [
         "ontology::tests::a_triple_leaves_a_union_with_the_last_graph_that_has_it",
         target="lib",
     ),
-    Mutation(
+    clause_mutation(
         "list rules read lists that do not end in rdf:nil",
-        ONTOLOGY_RULES,
-        '"lmember(L, X) :- lcell(L, C), lend(C), t(C, rdf:first, X).",',
-        '"lmember(L, X) :- lcell(L, C), t(C, rdf:first, X).",',
+        ["lmember(L, X) :- lcell(L, C), lend(C), t(C, rdf:first, X)."],
+        "lmember(L, X) :- lcell(L, C), t(C, rdf:first, X).",
         "ontology::tests::rules_without_their_premises_derive_nothing",
-        target="lib",
     ),
-    Mutation(
+    clause_mutation(
         "a class under one of two disjoint classes is reported unsatisfiable",
-        ONTOLOGY_RULES,
-        '&["unsat(C) :- ptype(C, A), t(A, owl:disjointWith, B), ptype(C, B)."],',
-        '&["unsat(C) :- ptype(C, A), t(A, owl:disjointWith, B)."],',
+        ["unsat(C) :- ptype(C, A), t(A, owl:disjointWith, B), ptype(C, B)."],
+        "unsat(C) :- ptype(C, A), t(A, owl:disjointWith, B).",
         "ontology::tests::class_level_rules_decide_subsumption_and_satisfiability",
-        target="lib",
     ),
     Mutation(
         "generalized triples with literal subjects are reported as RDF triples",
@@ -2120,22 +2146,20 @@ MUTATIONS = [
         "ontology::tests::what_is_left_out_of_the_datatype_rules_makes_no_difference",
         target="lib",
     ),
-    Mutation(
+    clause_mutation(
         "the types of literals are not derived where a triple about rdf:type reads them",
-        ONTOLOGY_RULES,
-        '            "typed(D) :- datatype(D), t(rdf:type, P, _), P != owl:sameAs.",\n'
-        '            "typed(D) :- datatype(D), t(_, P, rdf:type), P != owl:sameAs.",\n',
+        [
+            "typed(D) :- datatype(D), t(rdf:type, P, _), P != owl:sameAs.",
+            "typed(D) :- datatype(D), t(_, P, rdf:type), P != owl:sameAs.",
+        ],
         "",
         "ontology::tests::triples_about_rdf_type_read_the_types_of_literals",
-        target="lib",
     ),
-    Mutation(
+    clause_mutation(
         "a property chain through owl:differentFrom does not read which literals differ",
-        ONTOLOGY_RULES,
-        '            "paired(owl:differentFrom) :- about(_, rdf:first, owl:differentFrom).",\n',
+        ["paired(owl:differentFrom) :- about(_, rdf:first, owl:differentFrom)."],
         "",
         "ontology::tests::axioms_about_different_from_read_the_pairs_of_literals",
-        target="lib",
     ),
     Mutation(
         "the zeros of a floating-point type are one value, as for SPARQL",
@@ -2485,13 +2509,24 @@ MUTATIONS = [
     ),
 ]
 
-CAMPAIGN_MUTANT = 1  # skipped decrease propagation
+# The mutant that the property campaign must detect: skipped decrease propagation.
+CAMPAIGN_MUTANT = 2
+CAMPAIGN = ("chronograph-core", "properties")
 
-# Time limits, in seconds. A mutant may loop forever by nature, and a part of the controls must get past several of them
-# within its job. In CI a mutant takes half a minute, nearly all of it to compile, and none took longer than 63 s; the
-# slowest baseline took 96 s.
-MUTANT_LIMIT = 5 * 60
+# Time limits, in seconds: of a test, which may loop forever in a mutant, and of a build. The controls must get past
+# several of them within their job.
+MUTANT_LIMIT = 2 * 60
 LIMIT = 10 * 60
+
+# Which mutant a process is: the number of its mutation, counted from 1.
+SWITCH = "CHRONOGRAPH_MUTANT"
+SWITCH_FUNCTION = f"""
+/// Whether this process is the mutant with this number (scripts/mutation_controls.py).
+pub(crate) fn is_mutant(number: u32) -> bool {{
+    static NUMBER: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *NUMBER.get_or_init(|| std::env::var("{SWITCH}").ok()?.parse().ok()) == Some(number)
+}}
+"""
 
 
 def copy_sources(dest: Path) -> None:
@@ -2501,6 +2536,14 @@ def copy_sources(dest: Path) -> None:
     shutil.copytree(ROOT / "crates", dest / "crates", ignore=ignore)
     # The WebAssembly tests compare the protocol's argument names with the Python stubs.
     shutil.copytree(ROOT / "python", dest / "python", ignore=ignore)
+
+
+def write(path: Path, text: str) -> None:
+    path.write_text(text, encoding="utf-8", newline="\n")
+
+
+def log_of(step: verify.StepResult) -> str:
+    return (ROOT / step.log).read_text(encoding="utf-8") if step.log else ""
 
 
 def failed(output: str, test: str) -> bool:
@@ -2515,113 +2558,249 @@ def verdict(step: verify.StepResult, output: str, test: str) -> tuple[bool, str]
     return step.status == "FAIL" and failed(output, test), f"exit={step.exit_code} log={step.log}"
 
 
-def selected(shard: str = "1/1", match: str = "") -> list[int]:
-    """The indexes of the mutations of part ``K/N`` whose name, file or test contains ``match``."""
-    part, _, parts = shard.partition("/")
-    k, n = int(part), int(parts)
-    if not 1 <= k <= n:
-        raise ValueError(f"no part {k} of {n}")
+def selected(match: str = "") -> list[int]:
+    """The numbers of the mutations whose name, file or test contains ``match``, counted from 1."""
     return [
-        i
-        for i, m in enumerate(MUTATIONS)
-        if i % n == k - 1 and any(match.lower() in text.lower() for text in (m.name, m.file, m.test))
+        number
+        for number, m in enumerate(MUTATIONS, 1)
+        if any(match.lower() in text.lower() for text in (m.name, m.file, m.test))
     ]
+
+
+def switched(text: str, mutations: Mapping[int, Mutation]) -> tuple[str, dict[int, range]]:
+    """The source of a file with one more body for each of its mutations, and the lines of these bodies by number. The
+    mutations that need a build of their own are not in it: what they change is not within the body of one function,
+    or the compiler may evaluate that body (a `const fn`)."""
+    changes: dict[Body, list[int]] = {}
+    bodies = function_bodies(text)
+    for number, m in mutations.items():
+        start, end, _ = m.change(text)
+        for body in bodies:
+            if body.start < start and end < body.end and not body.const:
+                changes.setdefault(body, []).append(number)
+    pieces: list[str] = []
+    lines: dict[int, range] = {}
+    at, line = 0, 1
+
+    def add(piece: str) -> range:
+        nonlocal line
+        pieces.append(piece)
+        first, line = line, line + piece.count("\n")
+        return range(first, line + 1)
+
+    for body in sorted(changes):
+        add(text[at : body.start] + "{ ")
+        for number in changes[body]:
+            start, end, new = mutations[number].change(text)
+            add(f"if crate::is_mutant({number}) ")
+            lines[number] = add(text[body.start : start] + new + text[end : body.end])
+            add(" else ")
+        add(text[body.start : body.end] + " }")
+        at = body.end
+    add(text[at:])
+    return "".join(pieces), lines
+
+
+@dataclass(frozen=True)
+class Build:
+    """What cargo says about a build: its test binaries by package and target, and the places of its errors."""
+
+    binaries: dict[tuple[str, str], str]
+    errors: list[tuple[str, int]]
+
+
+def read_build(output: str) -> Build:
+    """Reads the messages of `cargo test --no-run --message-format=json`."""
+    tests = parallel_cargo_test.programs(output)
+    build = Build({(test.package, test.target): test.command[0] for test in tests}, [])
+    for line in output.splitlines():
+        message = json.loads(line) if line.startswith("{") else {}
+        if message.get("reason") == "compiler-message" and message["message"]["level"] == "error":
+            spans = message["message"]["spans"]
+            build.errors.extend((span["file_name"].replace("\\", "/"), span["line_start"]) for span in spans)
+    return build
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     verify.end_by_exception()
     parser = argparse.ArgumentParser(description="Deliberate defects that one named test each must catch.")
-    parser.add_argument("--shard", default="1/1", metavar="K/N", help="only part K of N (default: %(default)s)")
     parser.add_argument("--match", default="", metavar="TEXT", help="only names, files and tests that contain TEXT")
+    parser.add_argument("--jobs", type=int, default=os.cpu_count() or 1, help="tests at a time (default: %(default)s)")
     args = parser.parse_args(argv)
-    try:
-        chosen = selected(args.shard, args.match)
-    except ValueError as e:
-        parser.error(f"--shard {args.shard}: {e}")
+    chosen = selected(args.match)
     if not chosen:
         parser.error("no mutation is selected")
     env, note = verify.toolchain_environment()
     runner = verify.Runner("mutation-controls", env, note, limit=LIMIT)
     tmp = Path(tempfile.mkdtemp(prefix="chronograph mutants "))
     try:
-        return run_mutants(runner, env, tmp, chosen)
+        return run_mutants(runner, env, tmp, chosen, args.jobs)
     finally:
         verify.remove_temp(tmp)
 
 
-def run_mutants(runner: verify.Runner, env: dict[str, str], tmp: Path, chosen: Sequence[int]) -> int:
+def run_mutants(runner: verify.Runner, env: dict[str, str], tmp: Path, chosen: Sequence[int], jobs: int = 1) -> int:
     copy_sources(tmp)
     runner.extra["disposable_copy"] = str(tmp)
     runner.extra["selected"] = f"{len(chosen)} of {len(MUTATIONS)}"
-    env = dict(env, CARGO_TARGET_DIR=str(tmp / "target"))
-    binaries = {(m.package, m.target): m.binary() for m in (MUTATIONS[i] for i in chosen)}
-    runner.extra["baselines"] = {
-        f"{package} {target}": runner.run(
-            f"baseline: tests of {package} ({target}) pass on the unmodified copy",
-            command,
-            cwd=tmp,
-            env=env,
-            parse=verify.cargo_test_counts,
-        ).status
-        for (package, target), command in binaries.items()
-    }
-    results = []
-    for i in chosen:
-        m = MUTATIONS[i]
-        path = tmp / m.file
-        original = path.read_text(encoding="utf-8").replace("\r\n", "\n")
-        if original.count(m.old) != 1:
+    # Nobody debugs these programs, and hardly anything is built twice.
+    env = dict(env, CARGO_TARGET_DIR=str(tmp / "target"), CARGO_INCREMENTAL="0", CARGO_PROFILE_DEV_DEBUG="0")
+    env.pop(SWITCH, None)
+    mutations: dict[int, Mutation] = {}
+    originals: dict[str, str] = {}
+    for number in chosen:
+        m = MUTATIONS[number - 1]
+        text = (tmp / m.file).read_text(encoding="utf-8").replace("\r\n", "\n")
+        if text.count(m.old) != 1:
             runner.check(f"mutation {m.name}", lambda m=m: (False, f"anchor not found exactly once in {m.file}"))
             continue
-        path.write_text(original.replace(m.old, m.new), encoding="utf-8")
-        try:
-            step = runner.run(
-                f"mutant {i + 1}: {m.name} -> expect {m.test} to FAIL",
-                m.command(),
-                cwd=tmp,
-                env=env,
-                mandatory=False,
-                timeout=MUTANT_LIMIT,
-            )
-            log = (ROOT / step.log).read_text(encoding="utf-8") if step.log else ""
-            caught = runner.check(f"caught by {m.test}", lambda s=step, out=log, test=m.test: verdict(s, out, test))
-            results.append({"mutation": m.name, "file": m.file, "test": m.test, "caught": caught, "log": step.log})
-            if i == CAMPAIGN_MUTANT:
-                camp = runner.run(
-                    "property campaign against the same mutant (expect failure + minimized report)",
-                    ["cargo", "test", "--locked", "-p", "chronograph-core", "--test", "properties"],
-                    cwd=tmp,
-                    env=env,
-                    mandatory=False,
-                )
-                reports = sorted((tmp / "build" / "evidence" / "proptest-failures").glob("*.txt"))
-                for r in reports:
-                    shutil.copy2(r, runner.out_dir / f"campaign-{r.name}")
-                runner.check(
-                    "campaign detected the mutant and wrote a minimized report",
-                    lambda c=camp, rs=reports: (c.status == "FAIL" and bool(rs), "\n".join(str(r) for r in rs)),
-                )
-                reg = runner.run(
-                    "promoted campaign reductions against the same mutant (expect FAIL)",
-                    ["cargo", "test", "--locked", "-p", "chronograph-core", "--test", "properties", "regression_"],
-                    cwd=tmp,
-                    env=env,
-                    mandatory=False,
-                )
-                reg_log = (ROOT / reg.log).read_text(encoding="utf-8") if reg.log else ""
-                runner.check(
-                    "both promoted reductions fail on the mutant",
-                    lambda log=reg_log, status=reg.status: (
-                        status == "FAIL"
-                        and failed(log, "regression_reduction_propagation_directed")
-                        and failed(log, "regression_reduction_propagation_undirected"),
-                        "see log",
-                    ),
-                )
-        finally:
-            path.write_text(original, encoding="utf-8")
-    runner.extra["mutations"] = results
+        mutations[number], originals[m.file] = m, text
+    together, binaries = build_together(runner, env, tmp, mutations, originals)
+    runner.extra["built_together"] = len(together)
+    results = run_together(runner, env, tmp, {n: m for n, m in mutations.items() if n in together}, binaries, jobs)
+    for file, text in originals.items():
+        write(tmp / file, text)
+    for number, m in mutations.items():
+        if number not in together:
+            results[number] = run_alone(runner, env, tmp, number, m)
+    runner.extra["mutations"] = [results[number] for number in mutations]
     return runner.finish()
+
+
+def build_together(
+    runner: verify.Runner,
+    env: dict[str, str],
+    tmp: Path,
+    mutations: Mapping[int, Mutation],
+    originals: Mapping[str, str],
+) -> tuple[set[int], dict[tuple[str, str], str]]:
+    """Builds the mutants that can share a build. Returns their numbers and the test binaries."""
+    for package in {m.package for m in mutations.values()}:
+        with open(tmp / "crates" / package / "src" / "lib.rs", "a", encoding="utf-8", newline="\n") as library:
+            library.write(SWITCH_FUNCTION)
+    left = dict(mutations)
+    while True:
+        places: dict[int, tuple[str, range]] = {}
+        for file, text in originals.items():
+            source, lines = switched(text, {number: m for number, m in left.items() if m.file == file})
+            write(tmp / file, source)
+            places |= {number: (file, within) for number, within in lines.items()}
+        if not places:
+            return set(), {}
+        targets = {left[number].binary for number in places} | ({CAMPAIGN} if CAMPAIGN_MUTANT in places else set())
+        packages = [x for p in sorted({package for package, _ in targets}) for x in ("-p", p)]
+        argv = ["cargo", "test", "--locked", "--no-run", "--message-format=json", *packages]
+        name = f"build of {len(places)} mutants together ({len(targets)} test binaries)"
+        argv += selection({target for _, target in targets})
+        step = runner.run(name, argv, cwd=tmp, env=env, mandatory=False)
+        built = read_build(log_of(step))
+        if step.status == "PASS":
+            return set(places), built.binaries
+        # A mutant that does not compile gets another chance alone, where a failure is its own.
+        broken = {n for n, (file, lines) in places.items() if any(f == file and at in lines for f, at in built.errors)}
+        if not broken:
+            runner.check("the mutants can be built", lambda errors=built.errors: (False, f"errors at {errors}"))
+            raise SystemExit(runner.finish())
+        left = {number: left[number] for number in places.keys() - broken}
+
+
+def run_together(
+    runner: verify.Runner,
+    env: dict[str, str],
+    tmp: Path,
+    mutations: Mapping[int, Mutation],
+    binaries: Mapping[tuple[str, str], str],
+    jobs: int,
+) -> dict[int, dict[str, object]]:
+    """Runs the mutants of one build: without a mutant every named test must pass, in its mutant it must fail."""
+
+    def step(name: str, binary: tuple[str, str], *arguments: str, **options: Any) -> verify.Step:
+        return verify.Step(name, [binaries[binary], *arguments], cwd=tmp / "crates" / binary[0], **options)
+
+    named: dict[tuple[str, str], set[str]] = {}
+    for m in mutations.values():
+        named.setdefault(m.binary, set()).add(m.test)
+    baselines = [
+        step(
+            f"baseline: the named tests of {' '.join(binary)} pass without a mutant",
+            binary,
+            "--exact",
+            *sorted(tests),
+            env=env,
+            parse=verify.cargo_test_counts,
+            evidence=verify.CargoTests(min_passed=len(tests)),
+        )
+        for binary, tests in named.items()
+    ]
+    passed = [result.status for result in runner.run_all(baselines)]
+    runner.extra["baselines"] = {" ".join(binary): status for binary, status in zip(named, passed, strict=True)}
+    steps = [
+        step(
+            title(number, m),
+            m.binary,
+            "--exact",
+            m.test,
+            env={**env, SWITCH: str(number)},
+            mandatory=False,
+            timeout=MUTANT_LIMIT,
+            quiet=True,
+        )
+        for number, m in mutations.items()
+    ]
+    runs = runner.run_all(steps, jobs)
+    results = {number: judge(runner, m, run) for (number, m), run in zip(mutations.items(), runs, strict=True)}
+    if CAMPAIGN_MUTANT in mutations:
+        run_campaign(runner, tmp, step, {**env, SWITCH: str(CAMPAIGN_MUTANT)})
+    return results
+
+
+def run_alone(runner: verify.Runner, env: dict[str, str], tmp: Path, number: int, m: Mutation) -> dict[str, object]:
+    """Builds and runs one mutant, from sources that have no other defect."""
+    path = tmp / m.file
+    original = path.read_text(encoding="utf-8")
+    write(path, original.replace(m.old, m.new))
+    try:
+        step = verify.Step(title(number, m), m.command(), cwd=tmp, env=env, mandatory=False, quiet=True)
+        return judge(runner, m, runner.run_all([step])[0])
+    finally:
+        write(path, original)
+
+
+def title(number: int, m: Mutation) -> str:
+    return f"mutant {number}: {m.name} -> expect {m.test} to FAIL"
+
+
+def judge(runner: verify.Runner, m: Mutation, run: verify.StepResult) -> dict[str, object]:
+    """Records whether the run of a mutant shows that its test catches it."""
+    log = log_of(run)
+    caught = runner.check(f"caught by {m.test}", lambda: verdict(run, log, m.test))
+    return {"mutation": m.name, "file": m.file, "test": m.test, "caught": caught, "log": run.log}
+
+
+def run_campaign(runner: verify.Runner, tmp: Path, step: Callable[..., verify.Step], env: dict[str, str]) -> None:
+    """Shows that the property campaign detects a mutant."""
+    options = {"env": env, "mandatory": False, "quiet": True}
+    name = "property campaign against the same mutant (expect failure + minimized report)"
+    campaign = runner.run_all([step(name, CAMPAIGN, **options)])[0]
+    reports = sorted((tmp / "build" / "evidence" / "proptest-failures").glob("*.txt"))
+    for report in reports:
+        shutil.copy2(report, runner.out_dir / f"campaign-{report.name}")
+    runner.check(
+        "campaign detected the mutant and wrote a minimized report",
+        lambda: (campaign.status == "FAIL" and bool(reports), "\n".join(str(r) for r in reports)),
+    )
+    name = "promoted campaign reductions against the same mutant (expect FAIL)"
+    run = runner.run_all([step(name, CAMPAIGN, "regression_", **options)])[0]
+    log = log_of(run)
+    runner.check(
+        "both promoted reductions fail on the mutant",
+        lambda: (
+            run.status == "FAIL"
+            and failed(log, "regression_reduction_propagation_directed")
+            and failed(log, "regression_reduction_propagation_undirected"),
+            "see log",
+        ),
+    )
 
 
 if __name__ == "__main__":

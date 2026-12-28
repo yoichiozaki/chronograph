@@ -2,6 +2,8 @@
 //! graphs with many isolated nodes take linear space; without backtracking it takes nearly linear
 //! time; and the results match brute force.
 
+mod common;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -11,6 +13,7 @@ use chronograph_core::algorithms::{
     all_isomorphisms, find_isomorphism, is_isomorphic, subgraph_isomorphisms,
 };
 use chronograph_core::{Graph, Snapshot};
+use common::ONE_IN;
 
 /// Runs `f` on another thread and fails if it does not return in ten minutes. What it guards
 /// against takes hours; a busy machine takes minutes for what usually takes seconds.
@@ -68,7 +71,7 @@ fn isolated_nodes_take_linear_space() {
 /// recoloring for every node of its half.
 #[test]
 fn first_matches_take_nearly_linear_time() {
-    let n = 200_000;
+    let n = 200_000 / ONE_IN;
     // The edges of a tree in heap order, among nodes shuffled by an affine map.
     let mixed = |i: usize| (i * 7919 + 13) % n;
     let names: Vec<String> = (0..n).map(|i| format!("{i:06}")).collect();
