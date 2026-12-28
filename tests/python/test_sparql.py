@@ -74,6 +74,7 @@ from typing import Any
 from xml.etree import ElementTree
 
 import chronograph as cg
+from _cases import some
 from chronograph import rdf, sparql
 from test_arguments import overriding
 
@@ -1324,9 +1325,9 @@ DELETE_WHERE = re.compile(r"DELETE WHERE \{([^{}]*)\}")
 class AgainstRdflib(unittest.TestCase):
     """Generated datasets, queries and updates compared with rdflib (see the module docstring)."""
 
-    QUERIES = 700
-    TRIPLE_TERMS = 250
-    UPDATES = 250
+    QUERIES = some(700)
+    TRIPLE_TERMS = some(250)
+    UPDATES = some(250)
     JOIN = "chronograph-multiset-join"
     PATHS = "chronograph-paths-over-nodes"
     normalize: bool

@@ -66,6 +66,8 @@ PYTHONS = ("3.11", "3.12", "3.13", "3.14", "3.15", "3.14t", "3.15t")
 # there; docs/verification.md, "Test requirements by interpreter").
 NUMPY_PYTHON = "3.13"
 ONE_PYTHON = ("NumPy", "SciPy", "PyArrow", "Polars", "pandas")
+# The random cases are the same in every run, so a wheel is tried with all of them on one interpreter only.
+ONE_CASE_IN_FOUR = {"CHRONOGRAPH_ONE_CASE_IN": "4"}
 # What the builds and the checks read, for the evidence fingerprint: fingerprint_inputs() adds the
 # Markdown pages and the files that pyproject.toml names. A test (tests/scripts/test_verify.py) knows
 # every other file of the repository, so that a new input cannot be forgotten here.
@@ -1605,19 +1607,24 @@ def compare_installed(site: Path | None, expected: dict[str, bytes]) -> tuple[bo
     return True, f"{len(expected)} installed files equal the artifact's"
 
 
-def python_tests(r: Runner, py: Path, version: str, cwd: Path, label: str, *, numpy: bool = False) -> None:
+def python_tests(
+    r: Runner, py: Path, version: str, cwd: Path, label: str, *, numpy: bool = False, every_case: bool = True
+) -> None:
     """Runs every tests/python module against the package installed for `py`, which is CPython `version`;
     NetworkX must be present (CHRONOGRAPH_REQUIRE_NETWORKX=1 turns a missing oracle into a failure
     instead of a skip), and with ``numpy`` the packages of ONE_PYTHON too (CHRONOGRAPH_REQUIRE_NUMPY,
-    _SCIPY and _ARROW). Verbose output names every skip, so that only the known platform skips can pass."""
+    _SCIPY and _ARROW). Verbose output names every skip, so that only the known platform skips can pass. Without
+    ``every_case`` the longest comparisons try one in four of their random cases (tests/python/_cases.py)."""
     env = dict(r.env, CHRONOGRAPH_REQUIRE_NETWORKX="1")
     if numpy:
         env["CHRONOGRAPH_REQUIRE_NUMPY"] = "1"
         env["CHRONOGRAPH_REQUIRE_SCIPY"] = "1"
         env["CHRONOGRAPH_REQUIRE_ARROW"] = "1"
+    if not every_case:
+        env |= ONE_CASE_IN_FOUR
     required = f", {', '.join(ONE_PYTHON)} required" if numpy else ""
     r.run(
-        f"{label}Python test suite (installed wheel, -I{required})",
+        f"{label}Python test suite (installed wheel, -I{required}{'' if every_case else ', one random case in four'})",
         [py, "-I", PARALLEL_UNITTEST, "-s", PY_TESTS],
         cwd=cwd,
         env=env,
@@ -1723,6 +1730,7 @@ def install_wheels(r: Runner, pythons: Sequence[str], wheels: Mapping[str, Path]
     """Installs for every version the wheel that an installer would choose, and tests it."""
     (outside / "provenance.py").write_text(PROVENANCE, encoding="utf-8")
     typed_target = None
+    tried: set[Path] = set()
     for version in pythons:
         request = uv_python_request(version)
         try:
@@ -1760,7 +1768,9 @@ def install_wheels(r: Runner, pythons: Sequence[str], wheels: Mapping[str, Path]
         for ex in ("what_if.py", "quickstart.py", "typed_consumer.py"):
             r.run(f"[{version}] example {ex}", [py, "-I", ROOT / "examples" / ex], cwd=outside)
         if install_test_requirements(r, py, f"[{version}] "):
-            python_tests(r, py, version, outside, f"[{version}] ", numpy=version == NUMPY_PYTHON)
+            numpy, every_case = version == NUMPY_PYTHON, wheel not in tried
+            python_tests(r, py, version, outside, f"[{version}] ", numpy=numpy, every_case=every_case)
+            tried.add(wheel)
         stubtest(r, py, outside, f"[{version}] ")
         typed_target = py
     tools = tool_python(r)
@@ -1778,7 +1788,10 @@ def install_wheels(r: Runner, pythons: Sequence[str], wheels: Mapping[str, Path]
 
 
 def install_sdist(r: Runner, version: str, sdist: Path, tmp: Path, outside: Path) -> None:
-    """Installs the source distribution, which builds the extension from its sources, and runs the acceptance tests."""
+    """Installs the source distribution, which builds the extension from its sources, and runs the acceptance tests.
+    This shows that nothing is missing in it. The wheels have shown what the compiler makes of the same files, so it
+    does not optimize the whole once more."""
+    env = dict(r.env, CARGO_PROFILE_RELEASE_LTO="off", CARGO_PROFILE_RELEASE_CODEGEN_UNITS="16")
     venv = tmp / "venv sdist"
     py = venv_python(venv)
     if (
@@ -1786,6 +1799,7 @@ def install_sdist(r: Runner, version: str, sdist: Path, tmp: Path, outside: Path
         and r.run(
             "[sdist] install from source distribution",
             [*INSTALL_ARTIFACT, "--python", py, "--no-binary", "chronograph-vg", sdist],
+            env=env,
         ).status
         == "PASS"
         and r.check(
@@ -1994,8 +2008,7 @@ def coverage_pass(r: Runner, cov_json: Path) -> bool:
 
     if not r.check("coverage: environment (cargo llvm-cov show-env)", setup):
         return False
-    # Counted before the compiler optimizes. That lets the tests run three times as fast, and costs less to build.
-    env = dict(box["env"], CARGO_PROFILE_DEV_OPT_LEVEL="1", CARGO_PROFILE_DEV_LTO="off", CARGO_PROFILE_DEV_DEBUG="0")
+    env = dict(box["env"], CARGO_PROFILE_DEV_DEBUG="0")
     if (
         r.run(
             "coverage: remove stale instrumented artifacts", ["cargo", "llvm-cov", "clean", "--workspace"], env=env
@@ -2041,7 +2054,8 @@ def coverage_pass(r: Runner, cov_json: Path) -> bool:
             "coverage: Python test suite on the instrumented extension (-I)",
             [py, "-I", PARALLEL_UNITTEST, "-s", PY_TESTS],
             cwd=outside,
-            env=dict(env, CHRONOGRAPH_REQUIRE_NETWORKX="1"),
+            # Threads that count the same lines wait for each other: with one, a test took 7 s instead of 293.
+            env=dict(env, CHRONOGRAPH_REQUIRE_NETWORKX="1", CHRONOGRAPH_NUM_THREADS="1", **ONE_CASE_IN_FOUR),
             parse=unittest_counts,
             evidence=UnitTests(allowed_skips=python_suite_skips(this_python())),
             timeout=LONG_STEP_LIMIT,

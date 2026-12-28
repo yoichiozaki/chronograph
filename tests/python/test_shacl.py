@@ -26,6 +26,7 @@ from collections.abc import Iterable
 from typing import cast
 
 import chronograph as cg
+from _cases import ONE_IN, some
 from chronograph import ontology, rdf, shacl, sparql
 
 try:
@@ -1170,7 +1171,7 @@ class PyshaclOracleTests(unittest.TestCase):
                 (f, p, None if c == EX + "Length" and p is not None else v, s, c, sev) for f, p, v, s, c, sev in rows
             }
 
-        for i in range(40):
+        for i in range(some(40)):
             data = "\n".join(random_triples(rnd)) + "\n"
             v = shacl.validator(rdf.parse(data, "ntriples"), shapes)
             conforms, expected = self.oracle(data, shapes_graph)
@@ -1179,8 +1180,9 @@ class PyshaclOracleTests(unittest.TestCase):
             found.update(r.source_constraint or r.constraint_component for r in v.results)
         # Every query finds something, most of them often: 7 constraints with a name and one without,
         # 3 components, and 2 shapes that refer to one with a query.
-        self.assertEqual(len(found), 13, found)
-        self.assertGreater(sum(found.values()), 900)
+        every = ONE_IN == 1
+        self.assertEqual(len(found), 13 if every else len(found), found)
+        self.assertGreater(sum(found.values()), 900 if every else 150)
 
 
 if __name__ == "__main__":

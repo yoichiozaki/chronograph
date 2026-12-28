@@ -44,7 +44,6 @@ debug = "line-tables-only"
 # Optimized in four parts side by side, and then across them: a wheel takes less than half of the time that it took as one
 # part, and the benchmarks 1 to 2% more (decision 113).
 [profile.release]
-debug = "line-tables-only"
 codegen-units = 4
 lto = "thin"
 
@@ -55,14 +54,12 @@ inherits = "release"
 # would treat the whole library again for each of the sixty test programs, which took thirteen times as long as to run them.
 [profile.release-tests]
 inherits = "release"
-debug = false
 codegen-units = 16
 lto = "off"
 
-# The WebAssembly module for browsers: no debug info, symbols stripped, whole-program LTO.
+# The WebAssembly module for browsers: symbols stripped, whole-program LTO.
 [profile.wasm]
 inherits = "release"
-debug = false
 strip = true
 codegen-units = 1
 lto = true

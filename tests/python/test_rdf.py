@@ -23,6 +23,7 @@ from collections.abc import Callable
 from typing import Any
 
 import chronograph as cg
+from _cases import some
 from _modules import replaced_modules
 from chronograph import ontology, rdf, shacl, sparql
 from test_arguments import overriding
@@ -933,7 +934,7 @@ class AgainstRdflib(unittest.TestCase):
             for o in (f"<{EX}a>", f"<{EX}b>", '"1"', '"2"@en', f'"3"^^<{XSD}integer>')
         ]
         refused = 0
-        for seed in range(80):
+        for seed in range(some(80)):
             rng = random.Random(seed)
             versions = [rdf.parse("\n".join(rng.sample(every, 5)), "ntriples")]
             for _ in range(5):
@@ -965,7 +966,7 @@ class AgainstRdflib(unittest.TestCase):
                         triples(cg.merge(a, b))
                     except (cg.MergeConflictError, cg.InvalidValueError):
                         refused += 1
-        self.assertGreater(refused, 100)  # merges that the engine refuses, or rdf does, without the option
+        self.assertGreater(refused, some(100))  # merges that the engine refuses, or rdf does, without the option
 
     def _manifest_entries(self, suite: str, kind: str) -> list[tuple[str, pathlib.Path, pathlib.Path | None]]:
         base = f"https://w3c.github.io/rdf-tests/{suite}/"
