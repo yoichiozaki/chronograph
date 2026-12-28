@@ -9,6 +9,20 @@ Nothing here is only claimed. The examples run in the tests, also those that sho
 job with each tool, compares the answers, and makes the tables ([how](#how-this-was-measured)).
 
 <!-- ALTERNATIVES summary:START -->
+| | Chronograph | The best of the others | |
+| --- | ---: | ---: | --- |
+| A what-if scenario: ten changes to a network, and which distances they change | 0.048 ms | NetworKit: 0.11 ms | **2.3 times** less |
+| One change of a stream, and a distance after it | 5.4 µs | NetworKit: 4.6 µs | 1.2 times more |
+| Memory for one more version | 24 KiB | pyrsistent: 14 KiB | 1.8 times more |
+| What has changed between two versions | 0.0030 ms | SciPy: 1.5 ms | **486 times** less |
+| Another version in a repository on disk | 1.4 ms | DoltLite: 0.55 ms | 2.6 times more |
+| The answer of a SPARQL query after a change | 0.13 ms | Oxigraph: 1.9 ms | **14 times** less |
+| The answer of a Cypher query after a change | 0.046 ms | Ladybug: 2.7 ms | **58 times** less |
+| All inferences (OWL 2 RL) after a change | 0.47 ms | reasonable: 164 ms | **347 times** less |
+| A SHACL report after a change | 0.018 ms | pySHACL: 282 ms | **15,275 times** less |
+| Reading a Turtle file | 8.9 ms | Oxigraph: 14 ms | **1.6 times** less |
+| All distances in a graph that does not change | 9.5 ms | NetworKit: 5.4 ms | 1.8 times more |
+| PageRank of a graph that does not change | 14 ms | NetworKit: 3.4 ms | 4.0 times more |
 <!-- ALTERNATIVES summary:END -->
 
 The pattern: **what follows a change is much cheaper, and computing something once is not.** On one graph that does
@@ -80,6 +94,15 @@ assert closed.mode == "incremental" and routes.distance_to("harbor") == 9
 ```
 
 <!-- ALTERNATIVES scenarios:START -->
+|  | a scenario, ms |
+| --- | ---: |
+| **Chronograph**: an index that moves to a branch | 0.048 |
+| NetworKit: dynamic Dijkstra, edits and then their inverses | 0.11 |
+| NetworKit: a copy and Dijkstra | 9.4 |
+| SciPy: a changed matrix and Dijkstra | 6.2 |
+| rustworkx: a copy and Dijkstra | 15 |
+| igraph: a copy and Dijkstra | 36 |
+| NetworkX: edits, Dijkstra, and the edits taken back | 121 |
 <!-- ALTERNATIVES scenarios:END -->
 
 [See it live](https://yoichiozaki.github.io/chronograph/demo/beside/): a program written by hand and Chronograph close
@@ -108,6 +131,12 @@ The index of the version before stays valid, so the past can be asked, compared 
 cost more than a new computation, the index [computes anew and says so](semantics.md#work-budgets).
 
 <!-- ALTERNATIVES stream:START -->
+|  | a change, µs | one in twenty takes longer than, µs | versions kept |
+| --- | ---: | ---: | ---: |
+| **Chronograph**: every change is a version, and the index moves to it | 5.4 | 11 | all |
+| NetworKit: dynamic Dijkstra | 4.6 | 11 | the last one |
+| NetworKit: Dijkstra up to the node | 2,161 | 2,205 | the last one |
+| rustworkx: Dijkstra up to the node | 4,089 | 4,203 | the last one |
 <!-- ALTERNATIVES stream:END -->
 
 **Take the other tool** when only the present counts: NetworKit is faster then. [Constellation](constellation.md)
@@ -164,6 +193,15 @@ assert changes.inverse() == cg.diff(tuesday, monday)
 ```
 
 <!-- ALTERNATIVES versions:START -->
+|  | a version, ms | a diff, ms | a version, KiB |
+| --- | ---: | ---: | ---: |
+| **Chronograph**: a commit | 0.032 | 0.0030 | 24 |
+| pyrsistent: nested persistent maps | 0.19 | 23 | 14 |
+| SciPy: the arrays of a matrix | 0.94 | 1.5 | 1,474 |
+| rustworkx: a copy | 2.0 | 107 | 3,066 |
+| igraph: a copy | 25 | 94 | 5,135 |
+| NetworKit: a copy | 4.8 | 109 | 6,543 |
+| NetworkX: a copy | 214 | 172 | 37,545 |
 <!-- ALTERNATIVES versions:END -->
 
 **Take the other tool** for two or three versions of a graph that fits several times, and take persistent maps when the
@@ -181,6 +219,14 @@ DoltLite; Fluree for RDF; TerminusDB for documents, where you
 sides mean, *reported* a conflict that is one, *refused* a conflict that is none:
 
 <!-- ALTERNATIVES merges:START -->
+| The two branches | **Chronograph** | NetworkX: 30 lines for a three-way merge, from the version that was merged last | Git: a file of nodes and one of edges, a line for each | DoltLite: tables with foreign keys, `dolt_merge` |
+| --- | --- | --- | --- | --- |
+| each changes another edge, and the two are next to each other in a table | right | right | refused | right |
+| each changes another attribute of the same node | right | right | refused | right |
+| both give one edge another weight | reported | reported | reported | reported |
+| one deletes a node, the other one links to it | reported | reported | **wrong** | reported |
+| a branch is merged again, after we have taken back what it had changed | right | right | right | right |
+| the two have merged each other at the same time, and then we take back what was ours | right | **wrong** | right | right |
 <!-- ALTERNATIVES merges:END -->
 
 - Git compares lines. Two edges that are next to each other in the file are one conflict for it, and an edge to a node that
@@ -264,6 +310,12 @@ with tempfile.TemporaryDirectory() as directory:
 ```
 
 <!-- ALTERNATIVES shared:START -->
+|  | a version, ms | loading one, ms | a version on disk, KiB |
+| --- | ---: | ---: | ---: |
+| **Chronograph**: `publish` to a repository | 1.4 | 168 | 0.20 |
+| Git: a file with a line for each edge, and `git commit` | 276 | 109 | 764 |
+| NetworkX: a pickle for each version | 87 | 208 | 2,916 |
+| DoltLite: a table of edges, and `dolt_commit` | 0.55 | 137 | 86 |
 <!-- ALTERNATIVES shared:END -->
 
 **Take the other tool** when the data are larger than memory, for many writers per second, or for access rights: that is
@@ -309,6 +361,11 @@ statistics over sliding windows (Raphtory).
 Neither makes this hard.
 
 <!-- ALTERNATIVES rdf:START -->
+|  | reading Turtle, ms | groups, ms | triangles, ms | writing N-Triples, ms |
+| --- | ---: | ---: | ---: | ---: |
+| **Chronograph** | 8.9 | 2.1 | 0.55 | 5.6 |
+| Oxigraph (pyoxigraph), in memory | 14 | 2.0 | 2.3 | 3.4 |
+| rdflib | 315 | 259 | 54 | 32 |
 <!-- ALTERNATIVES rdf:END -->
 
 **Take the other tool** if that is all you do, if the data do not fit into memory, or if you need `SERVICE`, GeoSPARQL or
@@ -349,11 +406,22 @@ assert change.removed.rows == (("http://example.org/desk",),)
 *The ten largest teams with members over forty*, after each of a number of changes:
 
 <!-- ALTERNATIVES answers:START -->
+|  | the change, ms | the answer after it, ms |
+| --- | ---: | ---: |
+| **Chronograph**: a standing query | 0.056 | 0.13 |
+| Chronograph: the query, asked again | 0.060 | 2.0 |
+| Oxigraph (pyoxigraph): the query, asked again | 0.027 | 1.9 |
+| rdflib: the query, asked again | 3.5 | 159 |
 <!-- ALTERNATIVES answers:END -->
 
 The same question to a property graph, in Cypher:
 
 <!-- ALTERNATIVES patterns:START -->
+|  | the change, ms | the answer after it, ms |
+| --- | ---: | ---: |
+| **Chronograph**: a standing query | 0.021 | 0.046 |
+| Chronograph: the query, asked again | 0.037 | 1.1 |
+| Ladybug (successor of Kùzu): the query, asked again | 0.49 | 2.7 |
 <!-- ALTERNATIVES patterns:END -->
 
 **Take the other tool** if the query is asked now and then, or concerns few data: then asking again is as fast. Take a
@@ -413,6 +481,11 @@ assert employee in reasoner                                                # the
 ```
 
 <!-- ALTERNATIVES reasoning:START -->
+|  | the first time, ms | the change, ms | the answer after it, ms |
+| --- | ---: | ---: | ---: |
+| **Chronograph**: `reasoner.at` | 148 | 0.11 | 0.47 |
+| reasonable: `update_graph` and `reason` | 170 | 3.8 | 164 |
+| owlrl: the closure again | 5,102 | 3.8 | 5,095 |
 <!-- ALTERNATIVES reasoning:END -->
 
 **Take the other tool** for more than the rules of OWL 2 RL (HermiT or Pellet through owlready2, ELK for large EL
@@ -452,6 +525,10 @@ assert [result.focus_node for result in after.results] == ["http://example.org/b
 ```
 
 <!-- ALTERNATIVES validation:START -->
+|  | the first time, ms | the change, ms | the answer after it, ms |
+| --- | ---: | ---: | ---: |
+| **Chronograph**: `validator.at` | 4.4 | 0.048 | 0.018 |
+| pySHACL: the validation again | 282 | 3.6 | 282 |
 <!-- ALTERNATIVES validation:END -->
 
 **Take the other tool** for a store that runs on RDF4J already, and pySHACL for its rules and its extensions in Python
@@ -472,6 +549,10 @@ to the merged version. [Aligned ontologies](ontology.md) are repaired where they
 explanation. The [Ontology Studio](ontology-studio.md) shows all of it.
 
 <!-- ALTERNATIVES branches:START -->
+|  | a branch, ms | its updates, ms | a query, ms | a merge, ms |
+| --- | ---: | ---: | ---: | ---: |
+| **Chronograph** | 0.0022 | 0.17 | 2.1 | 0.13 |
+| Fluree, in memory | 0.064 | 15 | 9.3 | 14 |
 <!-- ALTERNATIVES branches:END -->
 
 **Take Fluree** for data that do not fit into memory, for full-text and vector search, for access rights, or for a server.
@@ -561,6 +642,18 @@ broken by name. Compact arrays do without all that: NetworKit, which also uses s
 that it has, igraph at some things by far, and rustworkx is about as fast as Chronograph:
 
 <!-- ALTERNATIVES static:START -->
+| ms | **Chronograph** | rustworkx | igraph | NetworKit |
+| --- | ---: | ---: | ---: | ---: |
+| breadth-first search, all levels | 3.5 | – | 2.3 | 1.5 |
+| Dijkstra, all distances | 9.5 | 12 | 11 | 5.4 |
+| strongly connected components | 5.0 | 5.4 | 0.83 | 1.9 |
+| PageRank to 10⁻⁹ | 14 | 14 | 13 | 3.4 |
+| connected components | 4.0 | 6.3 | 0.82 | 1.5 |
+| core numbers | 7.1 | 26 | 3.5 | 1.1 |
+| number of triangles | 4.2 | 16 | 4.7 | – |
+| minimum spanning tree | 13 | 8.7 | 24 | – |
+| bridges | 3.8 | 6.3 | 6.2 | – |
+| maximum flow between two nodes | 44 | – | 15 | – |
 <!-- ALTERNATIVES static:END -->
 
 So use both: [`to_csr`](recipes.md#hand-a-version-to-scipy-igraph-rustworkx-or-networkit) hands a version to SciPy, igraph,
@@ -608,6 +701,7 @@ Something wrong or out of date? [An issue](https://github.com/yoichiozaki/chrono
 ## How this was measured
 
 <!-- ALTERNATIVES environment:START -->
+Measured on 2026-12-28 at commit `5221a235`: Linux x86_64, AMD EPYC 7763 64-Core Processor, 4 logical processors, CPython 3.13.18; medians of 3 processes. Versions: chronograph-vg 0.5.0, doltlite 0.51.20, fluree 5.0.3, igraph 1.0.0, ladybug 0.24.0, networkit 11.3, networkx 3.7, numpy 2.5.5, owlrl 7.6.2, pyoxigraph 0.5.14, pyrsistent 0.20.0, pyshacl 0.40.2, rdflib 7.6.0, reasonable 0.4.4, rustworkx 0.18.1, scipy 1.18.1, git 2.56.1.
 <!-- ALTERNATIVES environment:END -->
 
 - The network has 20,000 nodes and 120,000 edges with random weights, a scenario ten changes: new and closed roads, slower

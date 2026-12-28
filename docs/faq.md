@@ -2,6 +2,14 @@
 
 ## Concepts
 
+**Can't I do this with NetworkX, igraph, Neo4j, Git or a triple store?** Yes, most of it, and
+[Compared with other tools](alternatives.md) shows how, job by job: what is hard about it there, what Chronograph
+does instead, and what you gain, measured with the tools themselves. If your graph does not change, you do not need
+Chronograph.
+
+**What are other tools better at?** Graphs larger than memory, clusters, SQL, full-text and vector search, OWL 2 DL,
+integer programs, drawing, and age: [a list with names](alternatives.md#what-others-do-better).
+
 **Is a path computed across snapshots a time-respecting path?** No. Every query and algorithm runs
 inside one version, and commit order is version history, not event time. Chronograph has two
 separate notions of time: optional commit timestamps order the versions themselves
@@ -138,7 +146,7 @@ told: pass `implied_nodes=True`, also to `rebase`, `revert`, `publish` and the o
 changes ([merging versions of RDF](rdf.md#merging-versions)).
 
 **My ontology is a file in Git. What do I gain?** Diffs and merges of what the file says: `python -m
-chronograph` is a diff and a merge driver for Turtle, TriG, N-Triples and N-Quads. Two branches that add
+chronograph` is a diff and a merge driver for Turtle, TriG, N-Triples, N-Quads and RDF/XML (`.owl`, `.rdf`). Two branches that add
 something at the same place are merged, a new order of the lines is no change, and a merge that would break a
 SHACL shape is a conflict ([graphs in Git](git.md)).
 
