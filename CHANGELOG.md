@@ -655,7 +655,8 @@ Versioned knowledge graphs, live queries and exact optimization
   parameters, sparse rows of a linear program and the arguments of algorithms is converted before the next
   one is asked for. A mapping that made all of them in one object gave every key the last value, and so
   a linear program another optimum (#639). Sequences of your own in the attributes of `from_edges` had
-  that defect, too (#677), and for a list that contains itself twice the import never ended.
+  that defect, too (#677), and for a list that contains itself twice the import never ended. A `dict` whose
+  class overrides `items()` is what that gives, wherever a mapping is taken (#695).
 - **Python: annotations of numbers** say what the functions take. Nearly everywhere a type checker refused
   NumPy's numbers and whatever else stands for an `int` or a `float`. A size, a limit, a seed, a timestamp,
   a position or a bound in time is `SupportsIndex` now, and a number to calculate with is
