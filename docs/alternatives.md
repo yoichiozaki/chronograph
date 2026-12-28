@@ -4,7 +4,7 @@ Most of what Chronograph does can be done with other software. This page takes t
 them, what is hard about that, what Chronograph does instead, and what you gain. It also says when another tool is
 the better choice, and that is not rare.
 
-Nothing here is only claimed. The examples run in the tests, also those that show what goes wrong elsewhere.
+The claims are checked. The examples run in the tests, also those that show what goes wrong elsewhere.
 [A script](https://github.com/yoichiozaki/chronograph/blob/main/scripts/bench_alternatives.py) does every measured
 job with each tool, compares the answers, and makes the tables ([how](#how-this-was-measured)).
 
@@ -55,7 +55,7 @@ graph, compute, and take the changes back. NetworKit has algorithms that follow 
 
 **What is hard.**
 
-- However small the change, a scenario costs what the whole graph costs.
+- With a copy, a scenario costs what the whole graph costs, however small the change.
 - A result belongs to a state that is gone with the next scenario. Two plans at a time need two graphs.
 - A dynamic algorithm has the new distances, but does not say which ones are new. All of them have to be compared.
 - The tempting shortcut, to continue a search from the changed edges, is right for new edges and wrong for removed ones:
@@ -381,7 +381,8 @@ full-text search. From the second version on, the next sections begin.
 groups and paths. For SQL there are Materialize and Feldera, for patterns in streams Quine and Drasi.
 
 **What is hard.** Asking again costs the whole query each time, and tells the rows but not which of them are new. The
-others are servers, under a commercial or a restricted licence or for another language, and they follow one state.
+others are servers or libraries for another language, some of them under a commercial or restricted licence, and they
+follow one state.
 
 **Here.** A [standing query](standing-queries.md) in Cypher or [SPARQL](sparql.md#standing-queries) moves to any later
 version, and to several branches:
@@ -541,7 +542,7 @@ and JavaScript.
 **Elsewhere.** [Fluree](https://github.com/fluree/db) comes closest: it runs in the process, has branches and merges, asks
 in SPARQL and Cypher, and checks SHACL. Quit Store puts RDF into Git, and has not been worked on for two years.
 
-**What is hard.** Fluree's licence is not an open-source one: it forbids to offer Fluree as a service. After a removal it
+**What is hard.** Fluree's licence is not an open-source one: it forbids offering Fluree as a service. After a removal it
 reasons in full. It has shortest paths, but no library of graph algorithms.
 
 **Here.** Branches, merges, reasoning, validation and standing queries work together: each index moves to each branch, and
@@ -625,13 +626,13 @@ assert found.status == "infeasible" and found.duals == [-1, 1]
 *No server: the page itself computes.*
 
 **Elsewhere.** graphology and Cytoscape.js have graph algorithms, Oxigraph has SPARQL, DuckDB with DuckPGQ has patterns in
-SQL, and Pyodide runs NetworkX and igraph.
+SQL, DoltLite has versions of tables, and Pyodide runs NetworkX and igraph.
 
-**What is hard.** Algorithms, queries, rules and validation come from different libraries, with a copy of the graph for
-each. None has versions. Pyodide first loads a Python of several megabytes.
+**What is hard.** Algorithms, queries, rules and versions come from different libraries, with a copy of the graph for
+each, and none of them carries an answer from one version to the next. Pyodide first loads a Python of several megabytes.
 
-**Here.** [One WebAssembly module](wasm.md) without dependencies has everything of this page but repositories, and gives the
-same answers as in Python. The [demos](https://yoichiozaki.github.io/chronograph/demo/beside/) run on it.
+**Here.** [One WebAssembly module](wasm.md) without dependencies has everything on this page except repositories, and gives
+the same answers as in Python. The [demos](https://yoichiozaki.github.io/chronograph/demo/beside/) run on it.
 
 **Take the other tool** to draw graphs (sigma.js, Cytoscape.js); they go well with it.
 
@@ -662,8 +663,8 @@ rustworkx or NetworKit.
 ## What we have not found elsewhere
 
 For each part there is another tool, as the sections above show: incremental algorithms, incremental reasoning, branches,
-merges. What we have not found, in more than eighty tools that we looked at ([most of them](#the-tools)), is a library in which they work together:
-**the answers of algorithms, queries, rules and validation follow versions that are edited independently and merged
+merges. What we have not found, in more than eighty tools that we looked at ([most of them](#the-tools)), is a library in
+which they work together: **the answers of algorithms, queries, rules and validation follow versions that are edited independently and merged
 again, removals included** – in your process, and under a permissive licence. If you know one, please
 [tell us](https://github.com/yoichiozaki/chronograph/issues).
 
