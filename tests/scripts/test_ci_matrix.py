@@ -1,8 +1,8 @@
-"""Self-check of the jobs in .github/workflows/ci.yml and macos.yml: every supported
-OS/architecture builds and installs all three wheel families of the release checklist (cp311-abi3,
-cp314-cp314t, cp315-abi3.abi3t) under a matching interpreter, Linux x86_64 and Windows keep every
-tested CPython version, and macOS runs all its checks on a single runner. The site is built and
-checked in a browser for pull requests, and deployed from `main` only. A minimal reader of the
+"""Self-check of the jobs in .github/workflows: the parts of the full and the dist profile run in jobs side by side
+(ci.yml), and in one job on macOS (macos.yml). Together they run every part, none of them twice on a system. Every
+supported OS/architecture builds and installs all three wheel families of the release checklist (cp311-abi3,
+cp314-cp314t, cp315-abi3.abi3t) under a matching interpreter, and Linux x86_64 and Windows test every CPython version.
+The site is built and checked in a browser for pull requests, and deployed from `main` only. A minimal reader of the
 workflows keeps this test dependency-free."""
 
 from __future__ import annotations
@@ -10,6 +10,7 @@ from __future__ import annotations
 import re
 import sys
 import unittest
+from collections import Counter
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
@@ -17,6 +18,7 @@ import mutation_controls
 import verify
 
 ROOT = Path(__file__).resolve().parents[2]
+WORKFLOWS = ROOT / ".github" / "workflows"
 # Runner -> the platform the documentation promises wheels for.
 PLATFORMS = {
     "ubuntu-latest": "Linux x86_64",
@@ -25,16 +27,22 @@ PLATFORMS = {
     "ubuntu-24.04-arm": "Linux aarch64",
 }
 FAMILIES = {"abi3", "cp314t", "abi3t"}
+# What has the same result on every system, so that Linux does it alone; and what no job needs to do, because the
+# wheel for CPython 3.13 is tested in the same way, with more packages to compare with (`numpy` in verify.python_tests).
+LINUX_ONLY = {"campaigns", "controls", "smoke", "coverage", "dependencies", "crate-tests"}
+IN_WHEELS = {"ffi"}
+# How many jobs GitHub runs at a time for an account of the free plan.
+AT_A_TIME = 20
 
 
 def flow_list(text: str) -> list[str]:
-    return [item.strip().strip('"') for item in text.split(",") if item.strip()]
+    return [item.strip().strip('"') for item in text.strip("[]").split(",") if item.strip()]
 
 
 def jobs(workflow: str) -> dict[str, str]:
     """The text of every job of a workflow file by its ID, without comments."""
-    workflow = (ROOT / ".github" / "workflows" / workflow).read_text(encoding="utf-8")
-    text = re.sub(r"^\s*#.*\n|\s+# .*$", "", workflow[workflow.index("\njobs:\n") + 7 :], flags=re.MULTILINE)
+    text = (WORKFLOWS / workflow).read_text(encoding="utf-8")
+    text = re.sub(r"^\s*#.*\n|\s+# .*$", "", text[text.index("\njobs:\n") + 7 :], flags=re.MULTILINE)
     return dict(re.findall(r"^  (\w+):\n(.*?)(?=^  \S|\Z)", text, re.MULTILINE | re.DOTALL))
 
 
@@ -45,112 +53,133 @@ def commands(job: str) -> set[str]:
     return {a or b for a, b in single} | {line.strip() for block in blocks for line in block.splitlines()}
 
 
-def macos_legs(job: str) -> list[tuple[str, str]]:
-    """(runner, CPython version) of everything the `macos` job's dist profile tests."""
+class Leg:
+    """What a job does on its runner: the parts of the full and of the dist profile, and the CPython versions."""
+
+    def __init__(self, fields: dict[str, str]) -> None:
+        self.fields = fields
+        self.os = fields["os"]
+        self.full = flow_list(fields.get("full", ""))
+        self.dist = flow_list(fields.get("dist", ""))
+        self.pythons = flow_list(fields.get("pythons", ""))
+        self.wheels = self.pythons if "wheels" in self.dist else []
+
+
+def matrix(job: str) -> list[Leg]:
+    """The entries of the matrix of a job, which are all in its `include` list."""
+    found = re.search(r"^      matrix:\n        include:\n(.*?)(?=^    \S)", job, re.MULTILINE | re.DOTALL)
+    assert found, "the matrix is no list of its entries"
+    entries = re.split(r"^          - ", found[1], flags=re.MULTILINE)[1:]
+    return [Leg(dict(re.findall(r"^\s*(\w+): (.+)$", entry, re.MULTILINE))) for entry in entries]
+
+
+def macos(job: str) -> Leg:
+    """What the job of macos.yml does."""
     runner = re.search(r"^    runs-on: (\S+)$", job, re.MULTILINE)
-    dist = re.search(r"verify\.py --profile dist --pythons (\S+)$", job, re.MULTILINE)
-    assert runner and dist, "the `macos` job lost its runner or its dist profile"
-    return [(runner.group(1), version) for version in dist.group(1).split(",")]
+    full = re.search(r"verify\.py --profile full --parts (\S+)$", job, re.MULTILINE)
+    dist = re.search(r"verify\.py --profile dist --parts (\S+) --pythons (\S+)$", job, re.MULTILINE)
+    assert runner and full and dist, "the `macos` job lost its runner or one of its profiles"
+    return Leg({"os": runner[1], "full": full[1], "dist": dist[1], "pythons": dist[2]})
 
 
-def python_legs(job: str) -> list[tuple[str, str]]:
-    """(runner, CPython version) of every leg of the `python` job's matrix."""
-    matrix = re.search(r"^      matrix:\n(.*?)(?=^    \S)", job, re.MULTILINE | re.DOTALL)
-    assert matrix, "no matrix in the `python` job"
-    body = matrix.group(1)
-    oses = re.search(r"^        os: \[(.*)\]$", body, re.MULTILINE)
-    pythons = re.search(r"^        python: \[(.*)\]$", body, re.MULTILINE)
-    assert oses and pythons, "the matrix lost its `os` or `python` list"
-    legs = [(o, p) for o in flow_list(oses.group(1)) for p in flow_list(pythons.group(1))]
-    included = re.findall(r"^          - os: (\S+)\n            python: \"([^\"]+)\"$", body, re.MULTILINE)
-    entries = len(re.findall(r"^          - ", body, re.MULTILINE))
-    assert len(included) == entries, "an `include` entry is not an `os` + `python` pair"
-    return legs + included
-
-
-class WheelMatrix(unittest.TestCase):
+class Parts(unittest.TestCase):
     def setUp(self) -> None:
         self.ci, self.macos = jobs("ci.yml"), jobs("macos.yml")
-        self.legs = python_legs(self.ci["python"]) + macos_legs(self.macos["macos"])
+        self.legs = [*matrix(self.ci["verify"]), macos(self.macos["macos"])]
+
+    def on(self, runner: str) -> list[Leg]:
+        return [leg for leg in self.legs if leg.os == runner]
+
+    def test_every_part_runs_where_its_result_can_be_another_one(self) -> None:
+        everything = set(verify.FULL) | set(verify.DIST)
+        self.assertLessEqual(LINUX_ONLY | IN_WHEELS, everything)
+        for runner in ("ubuntu-latest", "windows-latest", "macos-latest"):
+            with self.subTest(runner):
+                done = {part for leg in self.on(runner) for part in (*leg.full, *leg.dist)}
+                self.assertEqual(done, everything - IN_WHEELS - (set() if runner == "ubuntu-latest" else LINUX_ONLY))
+        self.assertIn(verify.NUMPY_PYTHON, [v for leg in self.on("ubuntu-latest") for v in leg.wheels])
+
+    def test_nothing_is_done_twice_on_a_system(self) -> None:
+        done: Counter[tuple[str, str]] = Counter()
+        for leg in self.legs:
+            done.update((leg.os, part) for part in (*leg.full, *leg.dist) if part != "wheels")
+            done.update((leg.os, version) for version in leg.wheels)
+            done.update((leg.os, f"build {family}") for family in {verify.wheel_family(v) for v in leg.wheels})
+        self.assertEqual({what: times for what, times in done.items() if times > 1}, {})
 
     def test_every_platform_tests_every_wheel_family(self) -> None:
-        self.assertEqual({runner for runner, _ in self.legs}, set(PLATFORMS))
+        self.assertEqual({leg.os for leg in self.legs}, set(PLATFORMS))
         for runner, platform in PLATFORMS.items():
-            families = {verify.wheel_family(p) for r, p in self.legs if r == runner}
+            families = {verify.wheel_family(v) for leg in self.on(runner) for v in leg.wheels}
             self.assertEqual(families, FAMILIES, f"{platform} ({runner})")
 
     def test_x86_64_linux_and_windows_keep_every_tested_version(self) -> None:
         for runner in ("ubuntu-latest", "windows-latest"):
-            self.assertEqual({p for r, p in self.legs if r == runner}, set(verify.PYTHONS))
+            self.assertEqual({v for leg in self.on(runner) for v in leg.wheels}, set(verify.PYTHONS))
 
-    def test_legs_are_unique(self) -> None:
-        self.assertEqual(len(self.legs), len(set(self.legs)))
+    def test_the_jobs_run_what_the_matrix_says(self) -> None:
+        self.assertLessEqual(
+            {
+                "python scripts/verify.py --profile full --parts ${{ matrix.full }}",
+                "python scripts/verify.py --profile dist --parts ${{ matrix.dist }}"
+                " --pythons ${{ join(matrix.pythons) || '3.13' }}",
+            },
+            commands(self.ci["verify"]),
+        )
+        # Two jobs with one name would overwrite each other's evidence.
+        names = Counter((leg.fields["id"], leg.os) for leg in matrix(self.ci["verify"]))
+        self.assertEqual(max(names.values()), 1, names)
+        self.assertIn("name: evidence-${{ matrix.id }}-${{ matrix.os }}", self.ci["verify"])
+
+    def test_no_job_of_a_push_waits_for_another_one(self) -> None:
+        legs = matrix(self.ci["verify"])
+        others = [name for name in self.ci if name != "verify"]
+        # The site is deployed after its build.
+        together = len(legs) + len(others) + len(self.macos) + len(set(jobs("pages.yml")) - {"deploy"})
+        self.assertLessEqual(together, AT_A_TIME)
 
     def test_one_job_does_everything_on_macos(self) -> None:
         # Every job on macOS waits for one of GitHub's scarce arm64 runners, and fails its run when
-        # none takes it: only the `macos` job may ask for one, and it does all that `native` does.
+        # none takes it: only the `macos` job may ask for one.
         self.assertEqual([name for name, job in self.ci.items() if "macos" in job], [])
         self.assertEqual(list(self.macos), ["macos"])
-        self.assertLessEqual(commands(self.ci["native"]), commands(self.macos["macos"]))
-        self.assertGreater(len(commands(self.ci["native"])), 3)
 
     def test_macos_installs_the_interpreters_it_tests(self) -> None:
         listed = re.search(
             r"^          python-version: \|\n((?:            \S+\n)+)", self.macos["macos"], re.MULTILINE
         )
         assert listed, "the `macos` job lost its list of interpreters"
-        self.assertLessEqual({v for _, v in macos_legs(self.macos["macos"])}, set(listed.group(1).split()))
-
-
-class Controls(unittest.TestCase):
-    def test_the_parts_run_every_mutation_once(self) -> None:
-        ci = jobs("ci.yml")
-        self.assertIn("python scripts/verify.py --profile full --no-controls", commands(ci["full"]))
-        parts = re.search(r"^        part: \[(.*)\]$", ci["controls"], re.MULTILINE)
-        shard = re.search(
-            r"mutation_controls\.py --shard \$\{\{ matrix\.part \}\}/(\d+)$", ci["controls"], re.MULTILINE
-        )
-        assert parts and shard, "the `controls` job lost its parts or its command"
-        chosen = [i for part in flow_list(parts[1]) for i in mutation_controls.selected(f"{part}/{shard[1]}")]
-        self.assertEqual(sorted(chosen), list(range(len(mutation_controls.MUTATIONS))))
+        self.assertLessEqual(set(macos(self.macos["macos"]).pythons), set(listed.group(1).split()))
 
 
 class Limits(unittest.TestCase):
     """A step that hangs ends as an error long before its job, whose other steps, summary and artifact go on."""
 
-    def minutes(self, text: str, indent: int) -> int:
-        limit = re.search(rf"^ {{{indent}}}timeout-minutes: (\d+)$", text, re.MULTILINE)
+    def minutes(self, text: str) -> int:
+        limit = re.search(r"^    timeout-minutes: (\d+)$", text, re.MULTILINE)
         assert limit, f"no limit in\n{text}"
         return int(limit[1])
 
     def test_a_job_outlives_the_steps_that_hang(self) -> None:
-        found = set()
-        for workflow in ("ci.yml", "macos.yml"):
-            for name, job in jobs(workflow).items():
+        for workflow, name in (("ci.yml", "verify"), ("macos.yml", "macos")):
+            with self.subTest(workflow):
                 # GitHub gives a job without a limit six hours.
-                limit = 60 * self.minutes(job, 4)
-                with self.subTest(job=name):
-                    if "scripts/mutation_controls.py" in job:
-                        found.add("controls")
-                        self.assertGreaterEqual(limit, 8 * mutation_controls.LIMIT)
-                        self.assertGreaterEqual(limit, 16 * mutation_controls.MUTANT_LIMIT)
-                    for profile in re.findall(r"scripts/verify\.py --profile (\w+)", job):
-                        found.add(profile)
-                        self.assertGreaterEqual(limit, 4 * verify.STEP_LIMIT)
-                        self.assertGreaterEqual(limit, 2 * verify.LONG_STEP_LIMIT)
-                    # What runs outside the profiles and takes long has a limit of its own.
-                    for step in re.findall(
-                        r"^      - name: Release-mode test suite\n(?:        .*\n)+", job, re.MULTILINE
-                    ):
-                        found.add("release")
-                        self.assertLessEqual(2 * 60 * self.minutes(step, 8), limit)
-        self.assertEqual(found, {"controls", "quick", "full", "dist", "release"})
-        self.minutes(jobs("pages.yml")["build"], 4)
+                limit = 60 * self.minutes(jobs(workflow)[name])
+                self.assertGreaterEqual(limit, 3 * verify.STEP_LIMIT)
+                self.assertGreaterEqual(limit, verify.LONG_STEP_LIMIT + verify.STEP_LIMIT)
+        # The controls are one step of their job, and have steps of their own.
+        self.assertGreaterEqual(
+            verify.LONG_STEP_LIMIT, 3 * mutation_controls.LIMIT + 10 * mutation_controls.MUTANT_LIMIT
+        )
+        for workflow in WORKFLOWS.glob("*.yml"):
+            for name, job in jobs(workflow.name).items():
+                if name not in ("deploy", "retry"):
+                    self.minutes(job)
 
 
 class Site(unittest.TestCase):
     def test_pull_requests_check_the_site_and_do_not_deploy_it(self) -> None:
-        workflow = (ROOT / ".github" / "workflows" / "pages.yml").read_text(encoding="utf-8")
+        workflow = (WORKFLOWS / "pages.yml").read_text(encoding="utf-8")
         self.assertRegex(workflow, r"(?m)^  pull_request:$")
         pages = jobs("pages.yml")
         self.assertEqual(set(pages), {"build", "deploy"})
@@ -165,6 +194,11 @@ class Site(unittest.TestCase):
         # Code of a pull request runs without the rights that a deployment has.
         self.assertNotRegex(pages["build"], r"permissions:|environment:|if: github.event_name == 'pull_request'")
         self.assertIn("    if: github.event_name != 'pull_request'\n", pages["deploy"])
+
+    def test_it_runs_every_test_of_the_module_without_a_browser(self) -> None:
+        run = {" ".join(c.split()[:2]) for c in commands(jobs("pages.yml")["build"])}
+        for name in ("tests/wasm/smoke.mjs", "tests/site/constellation.mjs", "tests/site/demo_benchmarks.mjs"):
+            self.assertIn(f"node {name}", run)
 
 
 if __name__ == "__main__":

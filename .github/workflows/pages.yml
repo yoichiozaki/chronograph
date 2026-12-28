@@ -1,6 +1,8 @@
 name: Pages
 
-# Builds the site and checks its pages in a browser, for pull requests too; only `main` is deployed.
+# Builds the site and checks its pages in a browser, for pull requests too; only `main` is deployed. This is also where the
+# WebAssembly module is tested: the protocol tests run natively in every `cargo test`, and here the real wasm32 build
+# (single-threaded fallback, memory growth, the JavaScript wrapper) runs under Node.js.
 on:
   push:
     branches: [main]
@@ -33,19 +35,19 @@ jobs:
       - name: Install pinned Rust toolchain (rust-toolchain.toml) with the wasm32 target
         run: rustup toolchain install && rustup target add wasm32-unknown-unknown && rustup show active-toolchain
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - name: Build the wheel and install it with the site tools
+      - name: Build the wheel and the WebAssembly module side by side, and install the wheel with the site tools
         run: |
-          uv build --wheel --out-dir dist
+          CARGO_TARGET_DIR=target/for-wheel uv build --wheel --out-dir dist & wheel=$!
+          cargo build --locked --profile wasm --target wasm32-unknown-unknown -p chronograph-wasm
+          wait "$wheel"
           uv venv --python 3.13 .site-venv
           uv pip install --python .site-venv dist/*.whl -r requirements-dev.txt
       - name: Rust API docs
         env:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --no-deps --locked -p chronograph-core -p chronograph-ext-example -p chronograph-wasm
-      - name: Playground engine (WebAssembly) and its smoke test
-        run: |
-          cargo build --locked --profile wasm --target wasm32-unknown-unknown -p chronograph-wasm
-          node tests/wasm/smoke.mjs
+      - name: Smoke test of the WebAssembly module through the JavaScript wrapper
+        run: node tests/wasm/smoke.mjs
       - name: Demo data from the real library, then the site
         run: |
           .site-venv/bin/python tests/site/test_build_site.py
@@ -58,6 +60,8 @@ jobs:
           for report in build/site/demo/resilience/data.json build/lab/*.json; do node tests/site/resilience_lab.mjs "$report"; done
       - name: Constellation's network on the engine, against independent computations
         run: node tests/site/constellation.mjs
+      - name: Benchmarks of the demos refuse runs without work and wrong results
+        run: node tests/site/demo_benchmarks.mjs
       - name: The documentation, the Playground and the demos in a headless browser (offline, widths, search, playback, keyboard, names)
         env:
           CHRONOGRAPH_REQUIRE_BROWSER: "1"
