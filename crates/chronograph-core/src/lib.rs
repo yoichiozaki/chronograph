@@ -141,6 +141,7 @@ pub use merge::{
 pub use msf::{ForestChange, SpanningForest, SpanningForestStats, spanning_forest};
 pub use multi::{ParallelEdge, ParallelState};
 pub use query::{ExecuteResult, QueryResult, UpdateCounters, execute, query};
+pub use query::{HistoryStats, QueryHistory, RowSpan, query_history};
 pub use query::{QueryChanges, StandingOptions, StandingQuery, StandingStats, standing_query};
 pub use rational::Rational;
 pub use remote::{RemoteRepository, RepositoryServer, ServerOptions};

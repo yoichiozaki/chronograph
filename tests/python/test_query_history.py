@@ -1,0 +1,112 @@
+"""What a query has returned along a history: ``query_history``."""
+
+from __future__ import annotations
+
+import pickle
+import random
+import unittest
+from collections import Counter
+
+import chronograph as cg
+
+BOSSES = "MATCH (e {name: $name})-[:REPORTS_TO]->(boss) RETURN boss.name AS boss"
+
+
+def company() -> cg.Snapshot:
+    """Ann reports to Ben, then to Cleo, then to Ben again; Dan always to Cleo."""
+    g = cg.Graph(directed=True)
+    for name in ("Ann", "Ben", "Cleo", "Dan"):
+        g.add_node(name.lower(), {"name": name})
+    g.add_edge("ann", "ben", attrs={"type": "REPORTS_TO"})
+    g.add_edge("dan", "cleo", attrs={"type": "REPORTS_TO"})
+    g.commit("founded", timestamp=2020)
+    g.remove_edge("ann", "ben")
+    g.add_edge("ann", "cleo", attrs={"type": "REPORTS_TO"})
+    g.commit("reorganised", timestamp=2022)
+    g.set_node_attr("ben", "phone", "555")
+    g.commit("a phone")
+    g.remove_edge("ann", "cleo")
+    g.add_edge("ann", "ben", attrs={"type": "REPORTS_TO"})
+    return g.commit("back", timestamp=2025)
+
+
+class QueryHistories(unittest.TestCase):
+    def test_every_row_has_the_versions_that_have_it(self) -> None:
+        now = company()
+        history = cg.query_history(now, BOSSES, {"name": "Ann"})
+        self.assertEqual(history.columns, ("boss",))
+        spans = [(span.row, span.since_time, span.until_time) for span in history.spans]
+        self.assertEqual(spans, [(("Ben",), 2020, 2022), (("Cleo",), 2022, 2025), (("Ben",), 2025, None)])
+        versions = [version for version, _, _ in now.timeline()]
+        self.assertEqual([s.since for s in history.spans], [versions[0], versions[1], versions[3]])
+        self.assertEqual([s.until for s in history.spans], [versions[1], versions[3], None])
+        stats = history.stats
+        self.assertEqual((stats["versions"], stats["incremental"], stats["evaluated"]), (4, 3, 1))
+        self.assertIsNone(stats["reason"])
+
+    def test_a_part_of_a_history(self) -> None:
+        now = company()
+        second = now.timeline()[1][0]
+        history = cg.query_history(now, BOSSES, {"name": "Ann"}, since=second)
+        self.assertEqual([(s.row[0], s.since_time) for s in history.spans], [("Cleo", 2022), ("Ben", 2025)])
+        self.assertEqual(history.stats["versions"], 3)
+        alone = cg.query_history(now, BOSSES, {"name": "Dan"}, since=now.version_id)
+        self.assertEqual((alone.stats["versions"], alone.spans[0].since), (1, now.version_id))
+
+    def test_it_is_the_query_on_every_version(self) -> None:
+        random.seed(4)
+        g = cg.Graph(directed=True)
+        g.add_nodes("abcdef")
+        versions = [g.commit()]
+        for _ in range(60):
+            u, v = random.sample("abcdef", 2)
+            if g.has_edge(u, v):
+                g.remove_edge(u, v)
+            else:
+                g.add_edge(u, v, random.randrange(3))
+            versions.append(g.commit())
+        place = {version.version_id: i for i, version in enumerate(versions)}
+        for text in (
+            "MATCH (a)-[r]->(b) RETURN b, weight(r)",
+            "MATCH (a)-->(b)-->(a) RETURN a, count(*)",
+            "MATCH (a) WHERE NOT (a)-->() RETURN a",
+        ):
+            history = cg.query_history(versions[-1], text)
+            self.assertEqual(history.stats["evaluated"], 61 if "NOT" in text else 1)
+            for i, version in enumerate(versions):
+                there = Counter(
+                    span.row
+                    for span in history.spans
+                    if place[span.since] <= i and (span.until is None or i < place[span.until])
+                )
+                self.assertEqual(there, Counter(cg.query(version, text).rows), (text, i))
+
+    def test_errors(self) -> None:
+        now = company()
+        with self.assertRaises(cg.LineageError):
+            cg.query_history(now, "RETURN 1", since=cg.Graph().commit().version_id)
+        sibling = now.ancestor(now.timeline()[0][0]).branch().commit()
+        with self.assertRaises(cg.LineageError):
+            cg.query_history(now, "RETURN 1", since=sibling.version_id)
+        with self.assertRaises(cg.InvalidValueError):
+            cg.query_history(now, "RETURN 1", since="yesterday")
+        with self.assertRaises(cg.QuerySyntaxError) as caught:
+            cg.query_history(now, "MATCH (n RETURN n")
+        self.assertEqual(caught.exception.position, 9)
+        # One version is enough.
+        self.assertEqual(cg.query(now, "MATCH (n) WHERE n.phone IS NULL RETURN 1 AS x").column("x"), [1, 1, 1])
+        with self.assertRaises(cg.InvalidValueError):
+            cg.query_history(now, "MATCH (n {name: 'Ben'}) RETURN 1 / size(coalesce(n.phone, ''))")
+
+    def test_a_history_is_a_value(self) -> None:
+        now = company()
+        history = cg.query_history(now, BOSSES, {"name": "Ann"})
+        self.assertEqual(pickle.loads(pickle.dumps(history)), history)
+        # How it came about does not count, and a version that comes back from a file has its history.
+        self.assertNotEqual(cg.query_history(now, BOSSES, {"name": "Dan"}), history)
+        read = cg.query_history(pickle.loads(pickle.dumps(now)), BOSSES, {"name": "Ann"})
+        self.assertEqual([s.row for s in read.spans], [("Ben",)])
+
+
+if __name__ == "__main__":
+    unittest.main()

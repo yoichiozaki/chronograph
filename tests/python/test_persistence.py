@@ -223,6 +223,7 @@ class Pickling(unittest.TestCase):
         [removal] = repair.removed
         natives = [obj._native for obj in (*indexes[-3:], validator.shapes)]
         native_module: Any = importlib.import_module("chronograph._native")
+        history = cg.query_history(s, "RETURN $x AS x", {"x": NAN})
         return [
             *(s, cg.Graph(), cg.diff(s, edited.commit()), *indexes, validator.shapes),
             *(change for pair in feeds for change in pair),
@@ -234,6 +235,7 @@ class Pickling(unittest.TestCase):
             *(cg.pagerank(s), cg.label_propagation(s), cg.query(s, "RETURN $x AS x", {"x": NAN})),
             *(executed, executed.counters),
             *(conflict.exception.conflicts[0], *([cg.to_arrow(s)] if pa is not None else [])),
+            *(conflict.exception.conflicts[0].settle({"y": [NAN]}), history, *history.spans, cg.to_csr(s)),
             *(ontology.integrate(a, b, [x]), ontology.evaluate([x], [y]), ontology.generate_pair(classes=3), x),
             *(repair, removal, removal.conflicts[0], removal.conflicts[0].explanation[0]),
             *(feeds[2][1].added, ontology.Inconsistency("cax-dw", ("http://ex/a",)), ontology.rules()[0]),

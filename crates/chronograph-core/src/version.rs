@@ -391,7 +391,8 @@ pub(crate) struct VersionMeta {
     /// gives it, and every difference between `parent` and `merged` comes from a commit that one of
     /// them alone contains. Then only commits have changed anything, and none of its own is in the
     /// merge, except for [`CommitDelta::own_nodes`] and [`CommitDelta::own_edges`]. True of almost all
-    /// merges that were made by these functions; a repository can hold others. See `merge_base`.
+    /// merges that these functions have made without a conflict to settle ([`crate::MergeOptions`]); a
+    /// repository can hold others, too. See `merge_base`.
     pub(crate) explained: bool,
     /// For a root made by [`crate::Snapshot::without_history`], the version whose content it
     /// took over ([`VersionMeta::successor`]); that version itself is not kept alive.

@@ -194,11 +194,11 @@ digest, as the content is the same.
 | `commit` | `parent`, `edits`, `message`, `timestamp` | child snapshot of `parent` |
 | `advance` | `parent`, `commits`: `[{edits, message, timestamp}, ...]`, `indexes` ([]), `watch` ([]) | the entries committed in turn on `parent`, a version each, and `indexes` moved through all of them ([below](#streams-of-commits)) |
 | `without_history` | `snapshot` | the same content as the root of a new history, in constant time ([semantics](semantics.md#endless-histories-without_history)): bounds the memory of an endless stream |
-| `apply_diff` | `snapshot`, `diff`, `message`, `timestamp`, `implied_nodes` (false) | `diff` applied with the three-way rule. `implied_nodes`, here and below: whether [nodes are implied by their edges](semantics.md#nodes-implied-by-their-edges); always `true` for [RDF](rdf.md#merging-versions) |
-| `merge` | `ours`, `theirs`, `message` ("merge"), `timestamp`, `implied_nodes` (false) | three-way merge commit |
-| `rebase` | `snapshot`, `onto`, `implied_nodes` (false) | `snapshot`'s commits that `onto` does not contain, replayed onto `onto` |
-| `amend` | `snapshot`, `version`, `diff`, `message` ("amend"), `implied_nodes` (false) | history corrected at `version` |
-| `revert` | `snapshot`, `version`, `message` ("revert"), `implied_nodes` (false) | commit undoing `version`, a commit of the snapshot's history or one that a merge brought in (`LineageError` otherwise) |
+| `apply_diff` | `snapshot`, `diff`, `message`, `timestamp`, `implied_nodes` (false), `resolve` | `diff` applied with the three-way rule. Here and below, `implied_nodes` says whether [nodes are implied by their edges](semantics.md#nodes-implied-by-their-edges), always `true` for [RDF](rdf.md#merging-versions), and `resolve` [settles conflicts](semantics.md#settling-conflicts): `"ours"`, `"theirs"`, or a list with the `conflicts` of the error, each with `take` (`"ours"` or `"theirs"`) or `value` (a weight or an attribute, `null` to remove it) |
+| `merge` | `ours`, `theirs`, `message` ("merge"), `timestamp`, `implied_nodes` (false), `resolve` | three-way merge commit |
+| `rebase` | `snapshot`, `onto`, `implied_nodes` (false), `resolve` | `snapshot`'s commits that `onto` does not contain, replayed onto `onto` |
+| `amend` | `snapshot`, `version`, `diff`, `message` ("amend"), `implied_nodes` (false), `resolve` | history corrected at `version` |
+| `revert` | `snapshot`, `version`, `message` ("revert"), `implied_nodes` (false), `resolve` | commit undoing `version`, a commit of the snapshot's history or one that a merge brought in (`LineageError` otherwise) |
 | `ancestor` | `snapshot`, `version` | that version of the history |
 | `parent` | `snapshot` | the parent version, or `null` |
 | `as_of` | `snapshot`, `time` | newest version at or before `time`, or `null` |
@@ -211,11 +211,12 @@ digest, as the content is the same.
 | `edge_attr_history` | `snapshot`, `u`, `v`, `key`, `typed` (false) | the same for an edge |
 | `parallel_edge_history` | `snapshot`, `u`, `v`, `key`, `typed` (false) | `[{version, before, after}]` `{weight, attrs}` of one parallel edge of a multigraph (`null` = absent) |
 | `diff`, `diff_by_content` | `old`, `new` | change set (below) |
-| `merge_changes` | `ours`, `theirs`, `implied_nodes` (false) | what `merge`, with the same `implied_nodes`, changes in `ours`, or cannot decide ([semantics](semantics.md#changes-and-merges)), as a change set (below) |
+| `merge_changes` | `ours`, `theirs`, `implied_nodes` (false), `resolve` | what `merge`, with the same options, changes in `ours`, or cannot decide ([semantics](semantics.md#changes-and-merges)), as a change set (below) |
 | `merge_bases` | `a`, `b` | the IDs of the versions that a merge of the two starts from, newest first: one, unless branches have merged each other |
 | `common_ancestor` | `a`, `b` | version ID, from the parents alone |
 | `is_ancestor` | `a`, `b` | whether `a` is an ancestor of (or equal to) `b` |
 | `query` | `snapshot`, `query`, `params` ({}), `typed` (false) | `{columns, kinds, rows}` ([query language](query.md); [kinds of columns](#protocol)) |
+| `query_history` | `snapshot`, `query`, `params` ({}), `since` (a version of the history), `typed` (false) | `{columns, spans: [{row, since, until, since_time, until_time}], stats}`: every row that the query has had along the history, with the versions in which it came and went ([details](standing-queries.md#what-a-query-has-returned-query_history)) |
 | `execute` | `parent`, `query`, `params` ({}), `edits` ([]), `message` (""), `timestamp`, `typed` (false) | child snapshot of `parent` with the `edits` and then the statement applied ([changing a workspace](query.md#changing-a-workspace)): the summary plus `columns`, `kinds`, `rows` and `counters` (`{nodes_created, nodes_deleted, edges_created, edges_deleted, properties_set, labels_added, labels_removed}`); nothing is registered when it fails |
 | `run` | `snapshot`, `algorithm`, `args` ({}) | the algorithm's result; operators return a snapshot |
 | `linear_program` | `objective`, `constraints` ([]), `bounds`, `maximize` (false), `float_guidance` (true), `basis` | an exact linear program's `{status, objective, x, duals, reduced_costs, ray, basis, stats}` ([above](#protocol)) |

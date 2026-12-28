@@ -326,6 +326,7 @@ class Arguments(unittest.TestCase):
             "Snapshot": s,
             "Graph": self.workspace,
             "Diff": cg.diff(s, s),
+            "Conflict": cg.Conflict("edge", ("a", "b"), ours=1, theirs=2),
             "Paths": cg.sssp(s, "a"),
             "StrongComponents": cg.strong_components(s),
             "Components": cg.connectivity(undirected),
@@ -348,6 +349,7 @@ class Arguments(unittest.TestCase):
             "Shapes": shapes,
             "Validator": shacl.validator(zoo, shapes),
             "Reasoner": reasoner,
+            "CsrArrays": cg.to_csr(s),
             "Correspondence": ontology.Correspondence("http://ex/a", "http://ex/b"),
             "Triple": rdf.Triple("http://ex/a", "http://ex/p", "http://ex/b"),
             "Inconsistency": ontology.Inconsistency("rule", ("http://ex/a",)),
@@ -916,6 +918,13 @@ class Arguments(unittest.TestCase):
         def personalized(name: str) -> Callable[[Any], object]:
             return lambda x: algorithms.personalized_pagerank(path, **{name: x}, max_iter=2, tol=9)
 
+        def settled(value: Any) -> object:
+            sides = [s.branch(), s.branch()]
+            for i, graph in enumerate(sides):
+                graph.set_node_attr("a", "k", i)
+            ours, theirs = (graph.commit() for graph in sides)
+            return cg.merge(ours, theirs, resolve=lambda conflict: conflict.settle(value)).node_attrs("a")
+
         attrs = {"x": [1, {"y": [2], "z": [3]}, {"y": [4]}], "y": [[5], [6]], "z": {"x": [7], "y": [8]}}
         numbers = {"a": 1, "b": 3, "c": 7}
         cases: dict[tuple[str, str], tuple[Callable[[Any], object], Any]] = {
@@ -959,6 +968,8 @@ class Arguments(unittest.TestCase):
             ("from_edges", "edges"): (lambda x: cg.from_edges([("a", "b", 1, x)]).edges(data=True), attrs),
             ("local_index", "function"): (lambda x: cg.local_index(s, lambda *_: x).values(), attrs),
             ("query", "params"): (lambda x: cg.query(s, "RETURN $x, $y, $z", x).rows, attrs),
+            ("query_history", "params"): (lambda x: cg.query_history(s, "RETURN $x, $y, $z", x).spans, attrs),
+            ("Conflict.settle", "value"): (settled, attrs),
             ("execute", "params"): (lambda x: cg.execute(s.branch(), "RETURN $x, $y, $z", x).rows, attrs),
             ("standing_query", "params"): (lambda x: cg.standing_query(s, "RETURN $x, $y, $z", x).params, attrs),
             ("Datalog.contains", "fact"): (lambda x: lists.contains("r", x), [[1], [2]]),

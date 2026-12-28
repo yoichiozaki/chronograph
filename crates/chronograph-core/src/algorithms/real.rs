@@ -35,7 +35,7 @@ use super::{
     require_undirected, to_map,
 };
 use crate::attrs::Value;
-use crate::cancel::{self, Large};
+use crate::cancel::{self, Large, Ticker};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 
@@ -657,6 +657,44 @@ pub fn dijkstra_path(
     let (g, tree) = checked_dijkstra(snapshot, &[source], weight, None, Some(target))?;
     let t = g.index(target)?;
     Ok(tree.reached(t).then(|| tree.path(&g, t)))
+}
+
+/// The costs of all edges, as the functions of this module read them from the attribute `weight`,
+/// parallel to the entries of the [`super::CompressedAdjacency`]: to its outgoing arcs or, if `incoming`,
+/// to its incoming ones. An integer that a float does not hold is rounded.
+///
+/// ```
+/// use chronograph_core::algorithms::{arc_values, compressed_adjacency};
+/// use chronograph_core::Graph;
+///
+/// let mut g = Graph::directed();
+/// g.add_nodes(["a", "b", "c"])?;
+/// g.add_edge_with_attrs("a", "c", 1, [("km", 2.5.into())])?;
+/// g.add_edge_with_attrs("b", "a", 1, [("km", 0.5.into())])?;
+/// g.add_edge("b", "c", 4)?;
+/// let v1 = g.commit("v1");
+/// assert_eq!(compressed_adjacency(&v1).out_targets(), [2, 0, 2]);
+/// assert_eq!(arc_values(&v1, "km", false)?, [2.5, 0.5, 4.0]);
+/// assert_eq!(arc_values(&v1, "km", true)?, [0.5, 2.5, 4.0]); // b -> a, a -> c, b -> c
+/// # Ok::<(), chronograph_core::Error>(())
+/// ```
+pub fn arc_values(snapshot: &Snapshot, weight: &str, incoming: bool) -> Result<Vec<f64>> {
+    let g = snapshot.frozen();
+    let values = Costs::of(snapshot, &g, weight)?.float;
+    if !incoming || !g.directed {
+        return Ok(values);
+    }
+    // The arcs into a node come in the order of their sources, as its row has them.
+    let (rows, ticker) = (g.rows(), Ticker::new());
+    let mut next = rows.in_arrays().0.to_vec();
+    let mut out = vec![0.0; values.len()];
+    for (&v, value) in rows.out_arrays().1.iter().zip(values) {
+        ticker.tick();
+        let at = &mut next[v as usize];
+        out[*at] = value;
+        *at += 1;
+    }
+    Ok(out)
 }
 
 /// Cost of a cheapest path `source → target` (Dijkstra), `None` if unreachable.

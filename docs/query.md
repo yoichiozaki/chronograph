@@ -535,6 +535,10 @@ list the rows that appeared and disappeared. Every clause that reads is maintain
 pattern predicate or an `EXISTS` subquery are evaluated from scratch on every version. See
 [standing queries](standing-queries.md).
 
+`cg.query_history(snapshot, text, params=None, *, since=None)` looks back instead: every row that the query
+has had along the history of `snapshot`, with the versions in which it came and went
+([details](standing-queries.md#what-a-query-has-returned-query_history)).
+
 ## Conformance
 
 The [openCypher Technology Compatibility Kit](https://github.com/opencypher/openCypher/tree/main/tck)

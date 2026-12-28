@@ -23,6 +23,16 @@ def edited(on: cg.Snapshot, edit: Callable[[cg.Graph], object], message: str = "
     return work.commit(message)
 
 
+def joined(u: str, v: str) -> Callable[[cg.Graph], None]:
+    """An edit that adds an edge, and its ends if they are missing."""
+
+    def edit(g: cg.Graph) -> None:
+        g.add_nodes(n for n in (u, v) if not g.has_node(n))
+        g.add_edge(u, v, 1)
+
+    return edit
+
+
 def shop() -> cg.Snapshot:
     g = cg.Graph(directed=True)
     g.add_node("depot")
@@ -47,10 +57,12 @@ class Rules(unittest.TestCase):
 
     def test_a_side_wins_and_everything_else_is_merged(self) -> None:
         rest = {"name": "Corner", "phone": "555", "open": True}
-        for resolve, weight, price in (("ours", 7, 12), ("theirs", 4, 9)):
-            merged = cg.merge(self.ours, self.theirs, resolve=resolve)  # type: ignore[arg-type]
-            self.assertEqual((merged.weight("depot", "shop"), merged.node_attrs("shop")), (weight, {**rest, "price": price}))
-            changes = cg.merge_changes(self.ours, self.theirs, resolve=resolve)  # type: ignore[arg-type]
+        sides: list[tuple[Literal["ours", "theirs"], int, int]] = [("ours", 7, 12), ("theirs", 4, 9)]
+        for resolve, weight, price in sides:
+            merged = cg.merge(self.ours, self.theirs, resolve=resolve)
+            self.assertEqual(merged.weight("depot", "shop"), weight)
+            self.assertEqual(merged.node_attrs("shop"), {**rest, "price": price})
+            changes = cg.merge_changes(self.ours, self.theirs, resolve=resolve)
             self.assertEqual(changes, cg.diff(self.ours, merged))
         one = cg.merge(self.ours, self.theirs, resolve="ours")
         other = cg.merge(self.theirs, self.ours, resolve="theirs")
@@ -131,13 +143,13 @@ class Rules(unittest.TestCase):
             g.remove_node("shop")
 
         gone = edited(self.base, removes_edge)
-        linked = edited(self.base, lambda g: (g.add_node("kiosk"), g.add_edge("kiosk", "shop", 1)))
+        linked = edited(self.base, joined("kiosk", "shop"))
         with self.assertRaisesRegex(cg.InvalidValueError, "cannot settle this conflict with a value"):
             cg.merge(linked, gone, resolve=lambda c: c.settle(1))
 
     def test_a_removal_wins_or_loses_as_a_whole(self) -> None:
         gone = edited(self.base, lambda g: g.remove_node("shop"))
-        linked = edited(self.base, lambda g: (g.add_node("kiosk"), g.add_edge("kiosk", "shop", 1)))
+        linked = edited(self.base, joined("kiosk", "shop"))
         stays, goes = cg.merge(linked, gone, resolve="ours"), cg.merge(linked, gone, resolve="theirs")
         self.assertEqual(stays.content_digest(), linked.content_digest())
         self.assertEqual((goes.nodes(), goes.edges()), (["depot", "kiosk"], []))
@@ -201,7 +213,8 @@ class Writers(unittest.TestCase):
         self.repo = cg.Repository.init(directory.name)
 
     def test_the_first_or_the_last_writer_wins(self) -> None:
-        for resolve, expected in (("ours", 7), ("theirs", 4)):
+        outcomes: list[tuple[Literal["ours", "theirs"], int]] = [("ours", 7), ("theirs", 4)]
+        for resolve, expected in outcomes:
             start = self.repo.publish(resolve, shop(), base=None)
             work = [start.branch(), start.branch()]
             for g, weight in zip(work, (7, 4), strict=True):
@@ -210,14 +223,14 @@ class Writers(unittest.TestCase):
             self.repo.publish(resolve, first, base=start.commit_id)
             with self.assertRaises(cg.ReplayConflictError):
                 self.repo.publish(resolve, second, base=start.commit_id)
-            made = self.repo.publish(resolve, second, base=start.commit_id, resolve=resolve)  # type: ignore[arg-type]
+            made = self.repo.publish(resolve, second, base=start.commit_id, resolve=resolve)
             self.assertEqual(made.weight("depot", "shop"), expected)
             read = cg.Repository(self.repo.path).checkout(resolve)
             self.assertEqual((read.weight("depot", "shop"), read.commit_id), (expected, made.commit_id))
 
     def test_a_check_sees_the_version_that_is_published(self) -> None:
         start = self.repo.publish("main", cg.from_edges([("a", "b"), ("b", "c")]), base=None)
-        first = edited(start, lambda g: g.add_edge("c", "d2") if g.has_node("d2") else (g.add_node("d2"), g.add_edge("c", "d2")))
+        first = edited(start, joined("c", "d"))
         self.repo.publish("main", first, base=start.commit_id)
         seen: list[cg.Snapshot] = []
 
@@ -225,15 +238,15 @@ class Writers(unittest.TestCase):
             seen.append(version)
             cg.topological_sort(version)
 
-        second = edited(start, lambda g: (g.add_node("x"), g.add_edge("x", "a")))
+        second = edited(start, joined("x", "a"))
         made = self.repo.publish("main", second, base=start.commit_id, check=acyclic)
         # Its own version, and what came out of the replay on the tip of the other writer.
         self.assertEqual([v.version_id for v in seen], [second.version_id, made.version_id])
-        self.assertTrue(made.has_node("d2") and made.has_node("x"))
+        self.assertTrue(made.has_node("d") and made.has_node("x"))
 
         # Each of two edges is valid, and both together are a cycle.
         tip = self.repo.checkout("main")
-        there = edited(tip, lambda g: g.add_edge("d2", "x"))
+        there = edited(tip, joined("d", "x"))
         with self.assertRaises(cg.NotAcyclicError):
             self.repo.publish("main", there, base=tip.commit_id, check=acyclic)
         self.assertEqual(self.repo.get_ref("main"), made.commit_id)

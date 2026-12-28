@@ -544,6 +544,8 @@ class Ownership(unittest.TestCase):
             lambda: cg.query(s, read),
             lambda: cg.execute(s.branch(), "MATCH (n)-[r]->(m) SET m.seen = 1 RETURN r"),
             lambda: standing.changes(standing.at(s)),
+            lambda: cg.query_history(s, read),
+            lambda: cg.query_history(s, read).spans[0],
             lambda: cg.pagerank(s),
             lambda: cg.label_propagation(s),
             lambda: ontology.integrate(zoo, zoo, [axiom]),

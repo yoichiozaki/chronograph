@@ -559,6 +559,42 @@ shapes, and so are those of two documents that say the same with the same node I
 nodes, the data must share those of both or of neither). The cost follows
 the results that `at` replaced between the two versions, not the number of all results.
 
+### A gate for a shared graph
+
+The `check` of a [repository's](semantics.md#repositories) `publish` and `transaction` sees each version
+before it becomes the tip, also one that was put together from the changes of two writers. With a validator,
+only valid graphs, or graphs without new violations, get that far:
+
+```python
+import tempfile
+
+def person(name, more=""):
+    return f"PREFIX ex: <{EX}> ex:{name} a ex:Person {more} ."
+
+with tempfile.TemporaryDirectory() as tmp:
+    repo = cg.Repository.init(tmp)
+    repo.publish("people", rdf.parse(person("ann", '; ex:name "Ann"'), "turtle"), base=None)
+    valid = shacl.validator(repo.checkout("people"), shapes, policy="dynamic")
+
+    def no_new_violations(version):
+        new = valid.changes(valid.at(version)).added
+        if new:
+            raise ValueError(f"{len(new)} new violations, first at {new[0].focus_node}")
+
+    with repo.transaction("people", implied_nodes=True, check=no_new_violations) as work:
+        rdf.append_into(work, person("cy", '; ex:name "Cy"'), "turtle")
+    try:
+        with repo.transaction("people", implied_nodes=True, check=no_new_violations) as work:
+            rdf.append_into(work, person("dan"), "turtle")
+        raise AssertionError("not reached")
+    except ValueError as error:
+        assert str(error) == f"1 new violations, first at {EX}dan"
+    assert repo.checkout("people").has_node(EX + "cy") and not repo.checkout("people").has_node(EX + "dan")
+```
+
+`valid` stays at the version from which it was made. A writer that publishes for a long time moves it on
+now and then, `valid = valid.at(repo.checkout("people"))`, so that the checks start from a recent version.
+
 ## Regular expressions
 
 `sh:pattern` and `sh:flags` use `chronograph_core::regex`, a regular-expression engine for the

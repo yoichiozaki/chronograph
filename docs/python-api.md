@@ -46,7 +46,7 @@ assert (g.parent_id, g.uncommitted) == (base.version_id, False)
 | `remove_edges(edges)` | Atomic batch of `(u, v)` pairs. |
 | `set_node_attr(id, key, value)`, `del_node_attr(id, key)`, `update_node_attrs(id, attrs)`, `set_node_attributes(values)`, `node_attrs(id)` | Node attributes: set one, remove one, set several of one node, atomic batch over many nodes (`values` is `{id: attrs}`), read. |
 | `set_edge_attr(u, v, key, value)`, `del_edge_attr(u, v, key)`, `update_edge_attrs(u, v, attrs)`, `set_edge_attributes(values)`, `edge_attrs(u, v)` | The same for edges (`values` is `{(u, v): attrs}`). |
-| `apply_diff(changes, *, implied_nodes=False)` | Replays a change set with three-way conflict detection ([see below](#merging-merge-merge_changes-merge_bases-apply_diff)). |
+| `apply_diff(changes, *, implied_nodes=False, resolve=None)` | Replays a change set with three-way conflict detection ([see below](#merging-merge-merge_changes-merge_bases-apply_diff)). |
 | `has_node(id)`, `has_edge(u, v)`, `weight(u, v)`, `len(g)`, `id in g` | Reads of the working state. |
 | `commit(message="", *, timestamp=None)` | Freezes the working state into a new `Snapshot` (also when nothing changed); `timestamp` is an optional `int` in `-2**63..=2**63 - 1` that must not be earlier than the parent's time ([time travel](#time-travel-timestamps-ancestor-and-as_of)). |
 
@@ -268,6 +268,18 @@ assert cg.merge(*both).nodes() == ["stop"]                  # nobody has removed
 assert cg.merge(*both, implied_nodes=True).nodes() == []    # and nothing uses it any more
 ```
 
+The same functions take `resolve=` for what is in conflict: `"ours"` (what is there already wins),
+`"theirs"` (the change wins), or a function that gets each `Conflict` and returns one of these,
+`conflict.settle(value)`, or `None` to leave it. A removal wins or loses as a whole
+([semantics](semantics.md#settling-conflicts)):
+
+```python
+rival = conflicting.commit("the other change once more")
+assert cg.merge(merged, rival, resolve="theirs").weight("Tokyo", "Nagoya") == 7
+slower = cg.merge(merged, rival, resolve=lambda conflict: conflict.settle(max(conflict.ours, conflict.theirs)))
+assert slower.weight("Tokyo", "Nagoya") == 7 and slower.has_edge("Osaka", "Kyoto")
+```
+
 `Conflict.kind` is `"edge"` (both sides changed the edge differently: `base`, `ours`, `theirs`
 weights, `None` = absent), `"node_in_use"` (the change removes `node` but other `edges` still use
 it), `"missing_endpoint"` (the change needs `node`, which would not exist, for `edge`),
@@ -364,7 +376,7 @@ does not apply raises `ReplayConflictError` with its `version_id` and `conflicts
 a merge brought into it (the merge commit records the version it merged, also in a
 [repository](#repositories-durable-shared-histories)); any other commit raises `LineageError`
 ([corrections](semantics.md#corrections-rebase-amend-and-revert)). For RDF, pass `implied_nodes=True` to
-all three.
+all three. `resolve` settles conflicts, as for `merge`.
 
 ## Shortest paths: `sssp` and `Paths`
 
@@ -741,6 +753,28 @@ assert cg.from_arrow(edges, nodes, directed=False).content_digest() == network.c
 A table that is delivered again every day becomes the next version of the same history in three lines;
 see [Version a data frame](recipes.md#version-a-data-frame).
 
+### Arrays: `to_csr`
+
+`cg.to_csr(snapshot, *, weight=None, reverse=False)` gives the edges of a version as arrays in compressed
+sparse rows: to SciPy, to NumPy, and to graph libraries that take arrays or lists of numbers
+([recipe](recipes.md#hand-a-version-to-scipy-igraph-rustworkx-or-networkit)). No object is made for an edge:
+
+```python
+csr = cg.to_csr(base)
+assert csr.nodes == ("Fukuoka", "Nagoya", "Osaka", "Tokyo")          # node i is the i-th ID
+start, end = csr.indptr[csr.index("Tokyo")], csr.indptr[csr.index("Tokyo") + 1]
+assert [csr.nodes[i] for i in csr.indices[start:end]] == ["Nagoya", "Osaka"]
+assert csr.weights[start:end].tolist() == [3, 9]                     # exact, as uint64
+assert [*zip(csr.rows, csr.indices)][0] == (1, 2)                    # the coordinates of an entry
+```
+
+| Member of `CsrArrays` | Description |
+|---|---|
+| `nodes`, `index(node)` | The IDs by number, sorted; the number of an ID (`NodeNotFoundError` without such a node). |
+| `indptr`, `indices`, `weights`, `rows` | Read-only `memoryview`s of `int64`, `int32`, `uint64` (or `float64` for the values of an attribute) and `int32`; `numpy.asarray(csr.indices)` reads one in place. |
+| `directed`, `reverse` | Whether the graph is directed (an undirected edge is in the rows of both ends), and whether the rows have the edges that arrive. |
+| `to_scipy(dtype=None)` | A `scipy.sparse.csr_array` with memory of its own. |
+
 ## Queries: `query` and `execute`
 
 `cg.query(snapshot, text, params=None)` runs a read-only query in a subset of openCypher
@@ -770,7 +804,7 @@ assert done.value() == "4" and done.counters.edges_created == 1 and work.weight(
 | `ExecuteResult` | A `QueryResult` (the rows of the statement's `RETURN`, if any) with `.counters`. |
 | `UpdateCounters.nodes_created`, `.nodes_deleted`, `.edges_created`, `.edges_deleted`, `.properties_set`, `.labels_added`, `.labels_removed` | What the statement changed (frozen dataclass; omitted fields default to 0). |
 
-## Standing queries: `standing_query`
+## Standing queries: `standing_query` and `query_history`
 
 `cg.standing_query(snapshot, text, params=None, *, policy="conservative")` evaluates a query once
 and returns a `StandingQuery` that follows versions: `at(target)` evaluates only the matches
@@ -788,6 +822,10 @@ closed = triangles.at(s1.commit(""))
 assert (closed.mode, closed.result.value()) == ("incremental", 3)
 feed = triangles.changes(closed)
 assert (feed.added.rows, feed.removed.rows) == (((3,),), ((0,),))
+
+# And back in time: what the query has returned, with the versions from which and until which.
+history = cg.query_history(closed.snapshot, triangles.text)
+assert [(span.row, span.until) for span in history.spans] == [((0,), closed.version_id), ((3,), None)]
 ```
 
 | Member | Description |
@@ -797,6 +835,7 @@ assert (feed.added.rows, feed.removed.rows) == (((3,),), ((0,),))
 | `StandingQuery.at(target)`, `.with_policy(policy)`, `.mode`, `.policy`, `.stats`, `.version_id`, `.snapshot` | As for the other indexes; `stats` adds `changed_nodes`, `changed_edges`, `seeds`, `delta_rows`, `added_rows`, `removed_rows`, `affected_groups` and `work`. |
 | `StandingQuery.maintained` | Whether `at` maintains the result incrementally (`False` for queries that standing queries evaluate from scratch on every version). |
 | `StandingQuery.changes(other)`, `.timeline(versions)` | The rows added and removed from this version's result to `other`'s (`IndexMismatchError` for another query), and along a sequence of versions: `QueryChanges` (frozen dataclass) with `version_id`, `added` and `removed` (`QueryResult`s). |
+| `query_history(snapshot, text, params=None, *, since=None)` | The rows that a query has had along the history of `snapshot`, from the version `since` (its beginning if omitted): a `QueryHistory` with `columns`, `spans` and `stats`. Each `RowSpan` has the `row`, the versions `since` and `until` (`None`: it is still there), and their times `since_time` and `until_time` ([details](standing-queries.md#what-a-query-has-returned-query_history)). |
 
 ## Rules: `datalog`
 
@@ -1008,9 +1047,9 @@ with tempfile.TemporaryDirectory() as tmp:
 | `log(commit_id)`, `is_ancestor(ancestor, descendant)` | `CommitInfo` records (`commit_id`, `parent`, `merged`, `message`, `timestamp`) of the whole history, oldest first, what was merged included; whether the history of one stored commit holds another ([histories](semantics.md#repositories)). |
 | `refs()`, `get_ref(name)`, `checkout(name)` | `{name: commit_id}`; one ref (`None` if absent); its version. |
 | `update_ref(name, commit_id, *, expected)` | Compare-and-swap (`commit_id=None` deletes); `RefConflictError` if the ref does not hold `expected`. Names that differ only in letter case cannot coexist (`InvalidValueError`). |
-| `publish(name, snapshot, *, base, implied_nodes=False)` | Store and move the ref from `base`; replays the snapshot's own commits on a moved tip (concurrent changes combine like `merge`; for RDF, pass `implied_nodes=True`). `RefConflictError` if the ref was deleted meanwhile. |
+| `publish(name, snapshot, *, base, implied_nodes=False, resolve=None, check=None)` | Store and move the ref from `base`; replays the snapshot's own commits on a moved tip (concurrent changes combine like `merge`; for RDF, pass `implied_nodes=True`). `resolve` [settles conflicts](semantics.md#settling-conflicts), and `check(version)` sees each version before it becomes the tip and can refuse it ([checks](semantics.md#repositories)). `RefConflictError` if the ref was deleted meanwhile. |
 | `update(name, edit)` | `edit(tip) -> Snapshot`, re-run when the ref moved meanwhile: serializable updates. |
-| `transaction(name, *, message="", timestamp=None, directed=None, multigraph=None, implied_nodes=False)` | Context manager yielding a `Graph` at the tip; commits and publishes on a normal exit (`.snapshot` is the result). `directed` and `multigraph` choose the graph for a ref that does not exist yet. |
+| `transaction(name, *, message="", timestamp=None, directed=None, multigraph=None, implied_nodes=False, resolve=None, check=None)` | Context manager yielding a `Graph` at the tip; commits and publishes on a normal exit (`.snapshot` is the result), with `resolve` and `check` as for `publish`. `directed` and `multigraph` choose the graph for a ref that does not exist yet. |
 | `push(remote, name)`, `fetch(remote, name)`, `pull(remote, name)`, `clone_to(path)`, `Repository.clone_from(remote, path, *, lock_timeout=10.0)` | Replication with another `Repository` or a `RemoteRepository`, fast-forward only (`NotFastForwardError`: merge or rebase, publish, push again). Cloning into a repository that exists checks every ref before it moves the first ([details](semantics.md#repositories)). |
 | `serve(host="127.0.0.1", port=0, *, token=None, read_token=None)` | Serve the repository over HTTP from background threads; returns a `RepositoryServer`. `read_token` allows reading only; `GET /healthz` tells without a token whether the server is ready. |
 | `gc(*, keep_commits=(), min_age_seconds=3600.0, dry_run=False)` | Delete the commits that no ref reaches, while others go on reading and writing. Returns a `GcReport`: `removed` (commit IDs), `freed_bytes`, `reachable`, `recent`, `temporary_files`, `dry_run` ([what stays](semantics.md#garbage-collection)). |

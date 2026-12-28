@@ -163,6 +163,42 @@ assert moved.mode == "rebuild" and moved.stats["reason"].startswith('edge ("Osak
 assert moved.result.value() == 2 and counted.changes(moved).added.rows == ()
 ```
 
+## What a query has returned: `query_history`
+
+`cg.query_history(snapshot, text, params=None, *, since=None)` (Rust `chronograph_core::query_history`) looks
+back: it tells for every row that the query has had in the history of `snapshot` with which version it came
+and with which one it went.
+
+```python
+history = cg.query_history(v3, trips.text)
+assert [(span.row, span.since, span.until) for span in history.spans] == [
+    (("Tokyo", "Kyoto", 6), v1.version_id, v2.version_id),
+    (("Kyoto", "Osaka", 6), v2.version_id, None),               # v3 still has it
+    (("Osaka", "Tokyo", 3), v2.version_id, v3.version_id),
+    (("Tokyo", "Kyoto", 5), v2.version_id, v3.version_id),
+]
+assert history.stats["versions"] == 3 and history.stats["incremental"] == 2
+```
+
+- The versions are those along the line of parents from the first one, or from `since` (a version ID), to
+  `snapshot`. A row of the version where it begins may have been there before. What a merge brought in came
+  with the merge.
+- The result is what running the query on each of the versions would give. A row that goes and comes back
+  has a `RowSpan` for each time. If a result has a row several times, the second one is there as long as
+  there are at least two of them, and so on. The order of a result does not matter, and with `SKIP` and
+  `LIMIT` the rows are those of the page.
+- `since_time` and `until_time` are the [times](semantics.md#timestamps-and-time-travel) of the two versions:
+  their timestamps or, without one, those of their nearest ancestors that have one.
+- The spans are in the order in which the rows came. Those that came with the same version are in the order of
+  a feed.
+- One standing query with the dynamic policy moves from version to version, so the cost follows what the
+  commits have changed. The versions are rebuilt from the newest one back, some of them at a time: at most
+  about twice the square root of their number are in memory. `stats` counts the `versions`, for how many of
+  them the result was moved (`incremental`) or `evaluated` from scratch, and says the `reason` of the first
+  such evaluation after the first version. A query that is not [maintained](#what-is-maintained) runs on every
+  version.
+- If the query fails on one of the versions, the call raises its error.
+
 ## How it works
 
 **Stages.** `query` takes rows through its clauses one by one, except where a `WITH` or `RETURN`
@@ -249,12 +285,15 @@ let sq = StandingQuery::build_with(&v1, "MATCH (a)-->(b)-->(c)-->(a) RETURN coun
 let later = sq.at(&v2)?;                  // mode(), stats(), result(), row_count()
 let feed = sq.changes(&later)?;           // QueryChanges { version_id, columns, added, removed }
 let line = sq.timeline(&[v2.clone()])?;   // Vec<QueryChanges>
+let past = chronograph_core::query_history(&v2, "MATCH (a)-->(b) RETURN b", &BTreeMap::new(), None)?;
+for span in &past.spans {}                // RowSpan { row, since, until, since_time, until_time }
 ```
 
 In the [WebAssembly protocol](wasm.md#operations) a standing query is an index of kind
 `"standing_query"` (`query`, `params`, `policy`), moved with `index_at` and read with
 `index_read` (`{columns, rows}`); `standing_changes` (`index`, `other`) and `standing_timeline`
-(`index`, `snapshots`) return `{version, added, removed}` feeds. Integral floats in rows are `$float`
+(`index`, `snapshots`) return `{version, added, removed}` feeds, and `query_history` (`snapshot`, `query`,
+`params`, `since`) returns `{columns, spans, stats}`. Integral floats in the rows of an index are `$float`
 tags, `Float64` objects in the JavaScript wrapper, so that a feed tells `1.0` from `1` and applies to
 the rows read before it.
 

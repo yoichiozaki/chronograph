@@ -498,7 +498,7 @@ class NotFastForwardError(InvalidValueError):
 
 
 @dataclass(frozen=True)
-class Settled:
+class Settled(_ExactPickle):
     """The value that a ``resolve`` function gives to a conflict, made by :meth:`Conflict.settle`."""
 
     value: AttrInput | None
@@ -557,9 +557,7 @@ class Conflict(_ExactPickle):
         return Settled(value)
 
 
-Resolve: TypeAlias = (
-    Literal["ours", "theirs"] | Callable[[Conflict], Literal["ours", "theirs"] | Settled | None]
-)
+Resolve: TypeAlias = Literal["ours", "theirs"] | Callable[[Conflict], Literal["ours", "theirs"] | Settled | None]
 """What becomes of conflicts: a side that wins all of them, or a function that decides about each. ``None``
 leaves a conflict as it is."""
 

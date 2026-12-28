@@ -219,7 +219,7 @@ class ImpliedNodes(unittest.TestCase):
         undo = commit(commit(empty, *after), *before)  # the way back from theirs
         undone = commit(undo, ("a", "c", 1))
 
-        def apply(changes: cg.Diff, **option: bool) -> cg.Snapshot:
+        def apply(changes: cg.Diff, **option: Any) -> cg.Snapshot:
             work = ours.branch()
             work.apply_diff(changes, **option)
             return work.commit()

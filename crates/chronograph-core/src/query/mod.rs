@@ -204,6 +204,7 @@ mod update;
 mod value;
 mod view;
 
+pub use standing::{HistoryStats, QueryHistory, RowSpan, query_history};
 pub use standing::{QueryChanges, StandingOptions, StandingQuery, StandingStats, standing_query};
 pub(crate) use value::{cmp_values, node_labels, value_prefix};
 

@@ -21,7 +21,7 @@ use crate::convert::{
     read_attrs, read_diff, read_int, read_params, type_name, typed_value_json, uint, value_json,
 };
 use crate::json::{self, Json, obj};
-use crate::{datalog, exact, library, ontology, stream};
+use crate::{datalog, exact, library, ontology, standing, stream};
 
 /// An incremental index held by the session.
 pub(crate) enum Index {
@@ -155,7 +155,7 @@ fn opt_str_json(s: Option<String>) -> Json {
     s.map_or(Json::Null, Json::Str)
 }
 
-fn opt_int(x: Option<i64>) -> Json {
+pub(crate) fn opt_int(x: Option<i64>) -> Json {
     x.map_or(Json::Null, |x| int(i128::from(x)))
 }
 
@@ -1066,6 +1066,10 @@ impl Session {
                 let result = query(&s, text, &params).map_err(|e| query_error(text, e))?;
                 let table = table(text, &params, result.columns, &result.rows, write)?;
                 Out::Value(Json::Obj(table))
+            }
+            "query_history" => {
+                let (s, write) = (self.snapshot(a, "snapshot")?, values(a)?);
+                Out::Value(standing::history(&s, a, write)?)
             }
             "execute" => {
                 let parent = self.snapshot(a, "parent")?;

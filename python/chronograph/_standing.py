@@ -1,19 +1,21 @@
-"""Standing queries: a query evaluated once and maintained across versions like an index.
+"""Standing queries: a query evaluated once and maintained across versions like an index, and what a query
+has returned along a history.
 
-See :func:`standing_query` and ``docs/standing-queries.md``.
+See :func:`standing_query`, :func:`query_history` and ``docs/standing-queries.md``.
 """
 
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal, NoReturn
 
-from chronograph._native import Snapshot, _standing_query, _StandingQuery
+from chronograph._errors import _ExactPickle
+from chronograph._native import Snapshot, _query_history, _standing_query, _StandingQuery
 from chronograph._query import QueryResult
-from chronograph._types import AttrInput, AttrValue, StandingStats
+from chronograph._types import AttrInput, AttrValue, HistoryStats, StandingStats
 
-__all__ = ["QueryChanges", "StandingQuery", "standing_query"]
+__all__ = ["QueryChanges", "QueryHistory", "RowSpan", "StandingQuery", "query_history", "standing_query"]
 
 
 @dataclass(frozen=True)
@@ -192,3 +194,64 @@ def standing_query(
         print(later.result.value(), sq.changes(later).added.rows)
     """
     return StandingQuery(_standing_query(snapshot, text, params, policy))
+
+
+@dataclass(frozen=True)
+class RowSpan(_ExactPickle):
+    """A row of a query and the versions of a history that have it (see :func:`query_history`): those from
+    ``since`` on, up to the one before ``until``. ``until`` is ``None`` if the last version still has the
+    row. ``since_time`` and ``until_time`` are the times of the two versions, each its timestamp or, without
+    one, that of its nearest ancestor with one."""
+
+    row: tuple[AttrValue | None, ...]
+    since: str
+    until: str | None
+    since_time: int | None
+    until_time: int | None
+
+
+@dataclass(frozen=True)
+class QueryHistory(_ExactPickle):
+    """What a query has returned along a history (see :func:`query_history`): the names of the columns,
+    ``spans``, the rows with their versions, in the order in which they came, and ``stats``, how that came
+    about: the ``versions`` looked at, for how many of them the result was moved by what had changed
+    (``incremental``) or ``evaluated`` from scratch, the ``reason`` of the first such evaluation after the
+    first version, and the units of ``work``. Two of them are equal if columns and spans are."""
+
+    columns: tuple[str, ...]
+    spans: tuple[RowSpan, ...]
+    stats: HistoryStats = field(compare=False)
+
+
+def query_history(
+    snapshot: Snapshot,
+    text: str,
+    params: Mapping[str, AttrInput | None] | None = None,
+    *,
+    since: str | None = None,
+) -> QueryHistory:
+    """The rows that a read-only query (see :func:`~chronograph.query`) has had in the versions of a
+    history, each with the versions in which it came and went.
+
+    The versions are those from ``since`` (a version ID; the beginning of the history if omitted) to
+    ``snapshot``, along the line of parents. The result is what running the query on every one of them
+    gives. A row that goes and comes back has a :class:`RowSpan` for each time. If a result has a row
+    several times, the second one is there as long as there are at least two. The order of a result does not
+    matter, and with ``SKIP`` and ``LIMIT`` the rows are those of the page.
+
+    One standing query moves along the history, so the cost follows what the commits have changed. A query
+    that standing queries evaluate from scratch (with a pattern predicate or ``EXISTS``) is run on every
+    version; ``stats["evaluated"]`` counts these.
+
+    Errors like :func:`~chronograph.query`, also if it fails on one version only;
+    :class:`~chronograph.LineageError` for a ``since`` that is not in the history of ``snapshot``.
+
+    Example::
+
+        history = cg.query_history(s, "MATCH (e {name: 'Ann'})-[:REPORTS_TO]->(boss) RETURN boss.name")
+        for span in history.spans:
+            print(span.row, span.since_time, span.until_time)
+    """
+    columns, rows, spans, stats = _query_history(snapshot, text, params, since)
+    found = (RowSpan(row, *span) for row, span in zip(rows, spans, strict=True))
+    return QueryHistory(tuple(columns), tuple(found), stats)

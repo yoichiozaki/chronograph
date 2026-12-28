@@ -2244,14 +2244,13 @@ MUTATIONS = [
     Mutation(
         "revert undoes a merged-in commit against the merge base (its branch's earlier commits too)",
         "crates/chronograph-core/src/rewrite.rs",
-        "    let changes = commit_diff(snapshot, meta).inverse();\n",
-        '    let parent = meta.parent.as_deref().expect("not the root");\n'
+        "    let changes = commit_diff(snapshot, meta).inverse();\n    let mut w = snapshot.branch();\n",
         '    let base = crate::version::lowest_common_ancestor(snapshot.meta(), parent).expect("one lineage");\n'
         "    let mut changes = GraphDiff::default();\n"
         '    for m in crate::version::descendant_path(base, meta).expect("a descendant") {\n'
         "        changes = changes.then(&commit_diff(snapshot, m), snapshot.is_directed())?;\n"
         "    }\n"
-        "    let changes = changes.inverse();\n",
+        "    let changes = changes.inverse();\n    let mut w = snapshot.branch();\n",
         "revert_undoes_a_merged_commit_against_its_own_parent",
     ),
     Mutation(

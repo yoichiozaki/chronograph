@@ -58,6 +58,7 @@
 //! # Ok::<(), chronograph_core::Error>(())
 //! ```
 
+mod history;
 mod keys;
 mod search;
 mod shape;
@@ -68,6 +69,8 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+pub use history::{HistoryStats, QueryHistory, RowSpan, query_history};
 
 use super::QueryResult;
 use super::analysis::has_aggregate;

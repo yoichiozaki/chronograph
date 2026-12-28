@@ -29,6 +29,7 @@ from chronograph._types import (
     FloatInput,
     FlowObjectiveKind,
     FlowStats,
+    HistoryStats,
     LinearProgramStats,
     LocalIndexStats,
     Mode,
@@ -83,6 +84,8 @@ __all__ = [
     "_arrow_add_nodes",
     "_arrow_arguments",
     "_arrow_tables",
+    "_csr_arrays",
+    "_csr_rows",
     "_draft",
     "_exact_arithmetic",
     "_execute",
@@ -99,6 +102,7 @@ __all__ = [
     "_open_repository",
     "_pagerank",
     "_query",
+    "_query_history",
     "_rdf_append_into",
     "_rdf_blank",
     "_rdf_canonicalize",
@@ -1388,6 +1392,13 @@ def _arrow_tables(
     snapshot: Snapshot, names: tuple[str, str, str, str | None, str], limit: int
 ) -> tuple[list[tuple[str, list[_ArrowArray]]], list[tuple[str, list[_ArrowArray]]]]: ...
 
+# Arrays (wrapped by chronograph._csr).
+
+def _csr_arrays(
+    snapshot: Snapshot, weight: str | None = None, reverse: bool = False
+) -> tuple[tuple[str, ...], bytes, bytes, bytes, bool]: ...
+def _csr_rows(indptr: bytes) -> bytes: ...
+
 # Standing queries (wrapped by chronograph.StandingQuery).
 
 StandingChanges = tuple[str, list[tuple[AttrValue | None, ...]], list[tuple[AttrValue | None, ...]]]
@@ -1431,6 +1442,17 @@ def _standing_query(
     params: Mapping[str, AttrInput | None] | None = None,
     policy: Policy = "conservative",
 ) -> _StandingQuery: ...
+def _query_history(
+    snapshot: Snapshot,
+    text: str,
+    params: Mapping[str, AttrInput | None] | None = None,
+    since: str | None = None,
+) -> tuple[
+    list[str],
+    list[tuple[AttrValue | None, ...]],
+    list[tuple[str, str | None, int | None, int | None]],
+    HistoryStats,
+]: ...
 
 # RDF interchange (wrapped by chronograph.rdf).
 

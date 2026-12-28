@@ -3,9 +3,10 @@
 in order, like a notebook, so a page can build on its earlier examples. Tracebacks point at the
 Markdown line of the failing statement.
 
-Blocks that need a package that is not installed (NetworkX, rdflib, PyArrow, Polars, pandas) are left
-out, unless ``CHRONOGRAPH_REQUIRE_NETWORKX=1`` or ``CHRONOGRAPH_REQUIRE_ARROW=1`` (set by
-``scripts/verify.py`` and CI) demands it. So the blocks after them must not build on them.
+Blocks that need a package that is not installed (NetworkX, rdflib, PyArrow, Polars, pandas, SciPy and other
+graph libraries) are left out, unless ``CHRONOGRAPH_REQUIRE_NETWORKX=1``, ``..._ARROW=1``, ``..._SCIPY=1`` or
+``..._ALTERNATIVES=1`` (set by ``scripts/verify.py`` and CI) demands it. So the blocks after them must not
+build on them.
 """
 
 from __future__ import annotations
@@ -31,6 +32,10 @@ OPTIONAL = {
     "pyarrow": (re.compile(r"\b(pyarrow|from_arrow|to_arrow)\b"), "CHRONOGRAPH_REQUIRE_ARROW"),
     "polars": (re.compile(r"\bpolars\b"), "CHRONOGRAPH_REQUIRE_ARROW"),
     "pandas": (re.compile(r"\bpandas\b"), "CHRONOGRAPH_REQUIRE_ARROW"),
+    "scipy": (re.compile(r"\bscipy\b"), "CHRONOGRAPH_REQUIRE_SCIPY"),
+    "igraph": (re.compile(r"\bigraph\b"), "CHRONOGRAPH_REQUIRE_ALTERNATIVES"),
+    "rustworkx": (re.compile(r"\brustworkx\b"), "CHRONOGRAPH_REQUIRE_ALTERNATIVES"),
+    "networkit": (re.compile(r"\bnetworkit\b"), "CHRONOGRAPH_REQUIRE_ALTERNATIVES"),
 }
 
 

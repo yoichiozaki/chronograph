@@ -266,11 +266,14 @@ fn pair(u: &Arc<str>, v: &Arc<str>, directed: bool) -> Pair {
     }
 }
 
+/// The changes of the attributes of an element, by their keys.
+type AttrChanges<'c> = Vec<(&'c Arc<str>, Change<&'c Option<Value>>)>;
+
 /// A change set by its elements.
 struct Changes<'c> {
     nodes: HashMap<&'c str, bool>,
     weights: HashMap<Pair, Change<Option<u64>>>,
-    attrs: HashMap<Element, Vec<(&'c Arc<str>, Change<&'c Option<Value>>)>>,
+    attrs: HashMap<Element, AttrChanges<'c>>,
 }
 
 impl<'c> Changes<'c> {
@@ -295,7 +298,7 @@ impl<'c> Changes<'c> {
         );
         let changed = d.weight_changes.iter();
         weights.extend(changed.map(|(u, v, a, b)| (pair(u, v), (Some(*a), Some(*b)))));
-        let mut attrs: HashMap<Element, Vec<_>> = HashMap::new();
+        let mut attrs: HashMap<Element, AttrChanges> = HashMap::new();
         for (n, k, before, after) in &d.node_attr_changes {
             ticker.tick();
             let of = attrs.entry((n.clone(), None)).or_default();

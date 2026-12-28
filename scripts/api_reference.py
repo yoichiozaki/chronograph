@@ -345,6 +345,7 @@ def collect() -> list[Module]:
             "_errors.py",
             "_analytics.py",
             "_arrow.py",
+            "_csr.py",
             "_execute.py",
             "_interop.py",
             "_query.py",

@@ -113,9 +113,23 @@ for index in (ranks, degree):
 
 **How do I combine two branches?** `merge(ours, theirs)` creates a new commit on `ours` with what
 `theirs` has changed since the version that both have in common; `merge_changes(ours, theirs)` shows
-it beforehand. Conflicting changes raise `MergeConflictError` with every conflict listed; resolve
-them on one side and merge again. See
+it beforehand. Conflicting changes raise `MergeConflictError` with every conflict listed, unless
+`resolve=` says what becomes of them. See
 [recipes](recipes.md#combine-independent-projects-with-a-merge).
+
+**Can a merge decide conflicts by itself?** Yes: `resolve="ours"` or `"theirs"` lets one side win, and a
+function decides about each conflict, or leaves it. That works for `merge`, `apply_diff`, `rebase`, `amend`,
+`revert`, and for `publish` and `transaction`, where `"theirs"` means that the last writer wins
+([settling conflicts](semantics.md#settling-conflicts)).
+
+**How do I keep broken versions out of a shared branch?** With `check=` of `publish` and `transaction`: a
+function that sees each version before it becomes the tip, also after the changes of two writers were put
+together ([recipe](recipes.md#guard-a-shared-branch-with-a-check)).
+
+**When did an answer change, and since when has it been like that?** `query_history(snapshot, text)` lists
+every row that a query has had along the history, with the versions and times in which it came and went
+([recipe](recipes.md#ask-when-something-was-the-case)). `node_history`, `edge_history` and the like tell
+that about one element.
 
 **Why does merging two versions of my RDF raise a conflict about a node, or leave one that
 `rdf.serialize` refuses?** Because the terms of RDF have no life of their own, and `merge` has to be
@@ -233,6 +247,11 @@ that makes tables and pass the table on: `cg.from_arrow(pl.read_csv("edges.csv")
 `cg.from_arrow(pyarrow.parquet.read_table("edges.parquet"), source="from", target="to")`,
 `cg.from_arrow(duckdb.sql("SELECT ..."))`. `cg.to_arrow(snapshot)` leads back
 ([tables and data frames](python-api.md#tables-and-data-frames)).
+
+**Can I use the algorithms of SciPy, igraph or another library on a version?** Yes. `cg.to_csr(snapshot)`
+gives it as arrays in compressed sparse rows without making an object per edge, `cg.to_csr(snapshot).to_scipy()`
+as a sparse matrix, and `cg.to_networkx(snapshot)` as a graph of NetworkX
+([lines for each library](recipes.md#hand-a-version-to-scipy-igraph-rustworkx-or-networkit)).
 
 **`from_arrow` says that a column must hold integers, not double.** Weights are exact integers, and
 pandas turns integers into floats as soon as a value is missing. Convert the column to the pandas type

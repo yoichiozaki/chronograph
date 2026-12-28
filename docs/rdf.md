@@ -309,6 +309,15 @@ same are only counted: if more than two branches add and delete such ones, how m
 on the order of the merges. The `kind` of a conflict is `"attribute"`, with the
 subject and the object as `edge` and the triple's [edge key](#the-mapping) as `key`.
 
+[`resolve`](semantics.md#settling-conflicts) settles these conflicts. The side that wins has said everything
+about the triple, whether it is there and all of its annotations:
+
+```python
+other = annotate(cases, "seen by Ben")               # one and other: two first annotations
+for resolve, note in (("ours", '"seen by Ann"'), ("theirs", '"seen by Ben"')):
+    assert notes(cg.merge(one, other, implied_nodes=True, resolve=resolve)) == [note]
+```
+
 A reifier with an IRI, or one that says more than literals or that other triples mention, is a resource
 like any other, and its triples merge one by one. Without the option, the engine compares nodes as well,
 and annotations where they are kept:

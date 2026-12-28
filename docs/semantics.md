@@ -261,7 +261,7 @@ returns the same content as the root of a history of its own, in `O(1)` and shar
 History is append-only: corrections create new commits and leave the original versions as they
 were, so the uncorrected and the corrected history can be compared with `diff`. For versions that hold
 RDF, pass `implied_nodes=True` to each of the three ([nodes implied by their
-edges](#nodes-implied-by-their-edges)).
+edges](#nodes-implied-by-their-edges)). `resolve` [settles](#settling-conflicts) what would be a conflict.
 
 - `rebase(snapshot, onto)` replays the commits of `snapshot` that `onto` does not contain on top of
   `onto`, oldest first: those after the lowest common ancestor of the two, without the ones that
@@ -558,6 +558,77 @@ stays, and one that `theirs` has kept without its last edge goes with that edge.
 nodes is made again like that, also without the option: what was no conflict does not become one
 afterwards. A repository does not need to know. When it loads a merge, it finds out what gives the same
 content, and commit IDs do not depend on the option.
+
+### Settling conflicts
+
+Everything that applies the three-way rule takes `resolve=`, too. Without it, a conflict fails the call.
+With it, conflicts are settled, and all the rest is merged as before:
+
+- `"ours"`: what is there already wins. That is the version that a merge goes into, the workspace of
+  `apply_diff`, the new base on which `rebase`, `amend` and `publish` replay commits, and for `revert` what
+  has changed since.
+- `"theirs"`: the change wins, that is the merged version, the change set, the replayed commit or the undoing.
+- A function: it gets every `Conflict` and returns `"ours"`, `"theirs"`, `conflict.settle(value)` with
+  another weight or attribute (`None`: without the edge or the attribute), or `None`, which leaves the
+  conflict as it is. The call then fails with what is left. If the function raises, the call ends with its
+  exception. In both cases nothing has changed.
+
+(In Rust, the functions with `_with` at the end take `MergeOptions` with a `Resolution` or a function; in
+[WebAssembly](wasm.md#operations), the requests take the field `resolve`: a side, or a list of the
+conflicts that the error had, each with its decision.)
+
+```python
+import chronograph as cg
+
+g = cg.Graph(directed=True)
+g.add_node("depot")
+g.add_node("shop", {"price": 10})
+g.add_edge("depot", "shop", 5)
+base = g.commit("base")
+left, right, closed = base.branch(), base.branch(), base.branch()
+left.set_weight("depot", "shop", 7)
+left.update_node_attrs("shop", {"price": 12, "phone": "555"})
+right.set_weight("depot", "shop", 4)
+right.set_node_attr("shop", "price", 9)
+closed.remove_node("shop")
+left, right, closed = left.commit("left"), right.commit("right"), closed.commit("closed")
+
+ours = cg.merge(left, right, resolve="ours")
+assert ours.weight("depot", "shop") == 7
+assert ours.node_attrs("shop") == {"price": 12, "phone": "555"}
+
+def rule(conflict):
+    if conflict.kind == "edge":
+        return conflict.settle(max(conflict.ours, conflict.theirs))      # the longer estimate
+    return "theirs" if conflict.key == "price" else None                 # and nothing else
+
+merged = cg.merge(left, right, resolve=rule)
+assert merged.weight("depot", "shop") == 7 and merged.node_attr("shop", "price") == 9
+assert cg.merge(right, merged).content_digest() == merged.content_digest()   # decided once
+
+assert cg.merge(left, closed, resolve="ours").content_digest() == left.content_digest()
+assert cg.merge(left, closed, resolve="theirs").nodes() == ["depot"]
+```
+
+A weight, an attribute or a parallel edge that both sides have changed gets the value of the winner. Each
+attribute is a conflict of its own, so the winner's other changes and the loser's both stay. A conflict can
+also be about whether something is there, because one side has removed what the other one has changed or
+linked to. Nothing tells whether an edge went for its own sake or with its node, so the **removal as a
+whole** wins or loses:
+
+- If it wins, everything that the other side has made of the element goes, too: the attributes, and the
+  edges at a node.
+- If it loses, the element is there as the other side has it: with its attributes, and a node with those of
+  its edges whose other end is there. (A change set for `apply_diff` knows only its own changes: it brings
+  back what these say, and an edge whose weight it does not name stays a conflict.)
+- An element with several conflicts is there as soon as one of them is decided like that. The others then
+  count for the attribute or the edges that they are about.
+- For RDF, with `implied_nodes=True`, the winner has said everything about the triple: whether it is
+  asserted, and all of its annotations.
+
+So `merge(a, b, resolve="ours")` has the content of `merge(b, a, resolve="theirs")`. The merge that comes out
+is a commit like any other, and what it has decided stays decided: the next merge of the two branches begins
+after it, and rebasing or loading it does not ask again.
 
 ## Traversals, shortest paths and structure
 
@@ -1084,11 +1155,12 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
   The error names the lock file, for a server too. Reading refs and objects takes no lock. Windows lets
   nobody open what another writer is deleting at that moment, though, so readers and writers wait until
   it is gone, for at most 10 seconds (`RepositoryError` then).
-- `publish(name, snapshot, *, base, implied_nodes=False)` stores the snapshot and moves the ref from
-  `base` (the commit the snapshot was built from) to it. If another writer moved the ref first, the
+- `publish(name, snapshot, *, base, implied_nodes=False, resolve=None, check=None)` stores the snapshot and
+  moves the ref from `base` (the commit the snapshot was built from) to it. If another writer moved the ref first, the
   writer's own commits are replayed on the new tip (by the three-way rule of `rebase`) and the update
   is retried: disjoint changes combine, identical changes agree, conflicting changes raise
-  `ReplayConflictError`, and no update is lost. For RDF, pass `implied_nodes=True`
+  `ReplayConflictError`, and no update is lost. [`resolve`](#settling-conflicts) settles them instead:
+  `"ours"` for the first writer, `"theirs"` for the last one, or a function. For RDF, pass `implied_nodes=True`
   ([why](#nodes-implied-by-their-edges)): then two writers conflict only where they have changed the
   same triple in different ways. Its own commits are those after `base`, from parent to parent, that the
   tip's history does not hold; for a snapshot that does not descend from `base` (a merge into the
@@ -1100,13 +1172,21 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
   **deleted**, there is no tip to replay on: `publish` raises `RefConflictError` with the `base` given
   as `.expected` and `.actual` `None`, and the ref stays deleted until someone publishes with
   `base=None`.
+- **Checks.** Two changes can each be right and wrong together: a link that closes a cycle, the second of two
+  values that must be one. `check=` of `publish` and `transaction` takes a function that gets the version
+  which is about to become the tip. If it raises, or returns `False` (`InvalidValueError`), nothing is
+  published and the ref stays where it is. After a replay on the tip of another writer the check runs again,
+  on what came out. So if every writer passes the check, the ref has never named a version that fails it.
+  (The server of a repository does not check: it stores what it gets.) An index of the last version that was
+  let through moves to the next one, so a check costs what the change costs, and not the size of the graph
+  ([recipe](recipes.md#guard-a-shared-branch-with-a-check), [with SHACL](shacl.md#a-gate-for-a-shared-graph)).
 - `update(name, edit)` is a **serializable** read-modify-write: `edit(tip)` returns the next version
   built from the tip, by commits on it or by merging it (`None` if the ref does not exist; returning
   the tip itself writes nothing), and if the ref moved meanwhile `edit` runs again on the new tip.
   Every update sees all earlier ones, so counters and checks across the whole graph are safe; with
   `publish`, two concurrent increments of the same value would agree and collapse into one.
 - `transaction(name, *, message="", timestamp=None, directed=None, multigraph=None,
-  implied_nodes=False)` is a context manager around `publish`: the block edits a workspace branched
+  implied_nodes=False, resolve=None, check=None)` is a context manager around `publish`: the block edits a workspace branched
   from the tip, which is committed and published on a normal exit. If the ref does not exist, that is a
   new graph, directed unless `directed=False` and a multigraph if `multigraph=True`; otherwise the two
   must match the tip when they are given (`InvalidValueError`). Nothing is written if the block raises, or
@@ -1297,7 +1377,16 @@ histories that `compact_ref` has shortened stay stored until `gc` runs.
   `InvalidValueError`).
 - `from_arrow(edges, nodes=None, ...)` and `to_arrow(snapshot, ...)` convert tables, and so the data
   frames of Polars, pandas and others; see [Arrow tables](#arrow-tables).
-- NetworkX and PyArrow are optional and imported only by the functions that need them.
+- `to_csr(snapshot, *, weight=None, reverse=False)` gives the edges as arrays in compressed sparse rows, a
+  `CsrArrays`, to SciPy, NumPy and the libraries that build a graph from arrays. A node is its position
+  among the sorted IDs (`nodes`), as in the [view](#algorithm-library-cache) that the library runs on and
+  that the arrays are copied from. `indptr` (`int64`), `indices` and `rows` (`int32`) and `weights` are
+  read-only `memoryview`s of plain memory. The weights are the exact `uint64`; with `weight`, the values of
+  that edge attribute as `float64`, read as by the [functions with that
+  argument](library.md#fractional-and-negative-costs). With `reverse`, the rows have the edges that arrive.
+  An undirected graph has each edge in two rows (a self-loop in one), and a multigraph an entry per
+  connected pair, with the smallest weight. `to_scipy()` makes a `scipy.sparse.csr_array`.
+- NetworkX, PyArrow and SciPy are optional and imported only by the functions that need them.
 - RDF: `chronograph.rdf` reads and writes N-Triples, N-Quads, Turtle and TriG (RDF 1.2) as
   directed multigraphs (every triple a parallel edge keyed by its predicate), converts graphs of
   rdflib in both directions and canonicalizes with RDFC-1.0; see [RDF](rdf.md) for the mapping.

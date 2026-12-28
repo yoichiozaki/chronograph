@@ -250,7 +250,9 @@ export class Chronograph {
     return this.call("commit", { parent, edits, message, timestamp });
   }
   /** `options` are more fields of the request, in a plain object or a Map as for `call`:
-   * `{ implied_nodes: true }` for versions that hold RDF. */
+   * `{ implied_nodes: true }` for versions that hold RDF, and `{ resolve: "ours" }`, `{ resolve: "theirs" }`
+   * or a list of the conflicts of the error, each with `take: "ours"`, `take: "theirs"` or a `value`, for
+   * what the versions disagree about. */
   merge(ours, theirs, message = "merge", timestamp, options = {}) {
     return this.#request({ op: "merge", ours, theirs, message, timestamp }, options);
   }
@@ -273,6 +275,12 @@ export class Chronograph {
    * or null. */
   query(snapshot, query, params = {}) {
     return this.call("query", { snapshot, query, params });
+  }
+  /** The rows that `query` has had along the history of `snapshot`, from the version `since` (its
+   * beginning if omitted): `spans`, each with its `row`, the version `since` which it is there and the
+   * version `until` which it was (null if it still is), and their times. */
+  queryHistory(snapshot, query, params = {}, since) {
+    return this.call("query_history", { snapshot, query, params, since });
   }
   /** The new version, with what `query` returns for the statement and with `counters` of its changes. */
   execute(parent, query, params = {}, message = "", timestamp) {

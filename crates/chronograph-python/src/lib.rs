@@ -24,6 +24,7 @@ mod arg;
 mod arrow;
 mod attrs;
 mod cancel;
+mod csr;
 mod datalog;
 mod dominators;
 mod incremental;
@@ -3778,6 +3779,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(core_numbers, m)?)?;
     m.add_function(wrap_pyfunction!(max_flow, m)?)?;
     arrow::register(m)?;
+    csr::register(m)?;
     algorithms::register(m)?;
     lp::register(m)?;
     rdf::register(m)?;

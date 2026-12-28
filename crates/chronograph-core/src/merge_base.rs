@@ -40,8 +40,9 @@
 //! would have the value of the one that has them all. So it is enough to look at what one of them
 //! lacks.
 //!
-//! A merge that is not explained counts as a commit that can have changed everything. Merges are
-//! seldom like that unless something else has written them to a repository.
+//! A merge that is not explained counts as a commit that can have changed everything. Merges are like
+//! that if a rule has settled a conflict in them ([`crate::MergeOptions`]), or if something else has
+//! written them to a repository, and seldom otherwise.
 //!
 //! # Nodes that follow from their edges
 //!

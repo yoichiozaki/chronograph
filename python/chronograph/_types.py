@@ -22,6 +22,7 @@ __all__ = [
     "FloatInput",
     "FlowObjectiveKind",
     "FlowStats",
+    "HistoryStats",
     "LinearProgramStats",
     "LocalIndexStats",
     "Mode",
@@ -283,6 +284,16 @@ class DatalogStep(TypedDict):
     text: str | None
     bindings: dict[str, AttrValue]
     premises: list[int]
+
+
+class HistoryStats(TypedDict):
+    """The counters of :attr:`chronograph.QueryHistory.stats`."""
+
+    versions: int
+    incremental: int
+    evaluated: int
+    reason: str | None
+    work: int
 
 
 class StandingStats(TypedDict):

@@ -84,7 +84,6 @@ impl Json {
     }
 
     /// The compact serialization of `self`.
-    #[cfg(test)]
     pub(crate) fn to_text(&self) -> String {
         let mut out = String::new();
         self.write(&mut out);
