@@ -14,29 +14,31 @@ the one before had changed.
 | 2: what the fixes had changed (70,000 lines) | `7f10af2` | 88 (astra 76, Neon 12) | 19 | #463–#541 |
 | 3: what the second fixes had changed (49,000 lines) | `364435b`, `048cf38` | 74 (astra 68, Neon 6, one of them wrong) | 16 | #542–#610 |
 | 4: what the third fixes had changed (22,000 lines) | `d5248df` | 67 (astra 59, Neon 8) | 27 | #613–#679 |
+| Closing check: whether the fourth fixes are right (12,000 lines) | `29f70d9` | 18 (astra 15, Neon 3) | 1 | #695–#712 |
 
 All of them are closed, and so are those that came up on the way: a merge after an earlier merge compared with too old a
 version (#462), merges of RDF versions left terms without triples or found conflicts that RDF does not have (#611), on a
-busy Windows machine an operation on a repository could fail with "Access is denied" (#612), and twelve during the fourth
-round (#680, #685 to #691, #693, #694).
+busy Windows machine an operation on a repository could fail with "Access is denied" (#612), ten during the fourth round
+(#680, #685 to #691, #693, #694), and one beside the closing check (#713).
 #3 and #7 stay BLOCKED: they need a machine with Microsoft's C++ tools, and one that nobody else uses.
 
-- **How far the reviews have converged.** In the engines and the query languages the fourth round found two defects
-  (#623 and a sentence about blank nodes, #650). 16 findings concern the stopping of long calls, which nobody had reviewed
-  before. The other 49 are about the pages, the Python package, the scripts and the documents, and there each round still
-  found something. The fixes of the fourth round have been checked by their tests, by whoever merged them and by CI,
-  not by the two models again.
-
+- **How far the reviews have converged.** In the engines and the query languages the fourth round found two defects (#623,
+  and a sentence about blank nodes, #650) and the closing check one, in their newest part: after two crossed merges of RDF,
+  the next merge could find a conflict without a reason (#712). 16 findings of the fourth round concern the stopping of long calls,
+  which nobody had reviewed before; the closing check found nothing left there. All others are about the pages, the
+  Python package, the scripts and the documents, where each round still found something. In the closing check that was
+  mostly what classes of one's own (that inherit from `dict`, `list` or `str`) make of a value. Its fixes have been
+  checked by their tests, by whoever merged them and by CI, not by the two models again.
 - **Refused work.** The service that runs astra refused parts of it with "flagged for possible cybersecurity risk": the core
   of the library in round 2 (twice), the query languages in round 3 (twice, after 20 and 9 minutes) and the pages (once).
   Neon took over what was left; astra did the pages after the request had been put in other words. In round 4 it refused
   the stopping of calls after nine findings, and Neon went on there.
 - **Wrong or half right.** Times that name one instant in two time zones are two values in OWL 2 (section 4.7 of its
   specification has the same example), so that finding was not filed. Where a solution differs from the proposal, the
-  issue says so (#283, #462, #474, #536, #538, #540).
-- **Our own fixes had defects, too.** Rounds 2 and 3 found most of them, and CI some more: a stack overflow in debug
+  issue says so (#283, #462, #474, #536, #538, #540, #696).
+- **Our own fixes had defects, too.** The later rounds found most of them, and CI some more: a stack overflow in debug
   builds with Microsoft's tools, an error code that only macOS has, a half-made copy of a repository on a slow ARM
-  runner, and two mutation controls that later changes had made powerless. A test that round 3 had brought found an
+  runner, and mutation controls that later changes had made powerless. A test that round 3 had brought found an
   older defect (#612) when it failed once on a slow Windows runner. Windows deletes in two steps, and nobody can open the
   file between them; a writer that lost the processor there kept others out for 2.7 seconds in an experiment, and they
   gave up after one.
@@ -45,50 +47,58 @@ What had been wrong, at its worst:
 - **Data lost or changed.** `publish` brought back what somebody else had deleted (#275). A SPARQL update that inserted a
   blank node erased attributes, nodes and weights (#341). `save(3, path)` replaced a snapshot with one invalid byte
   (#398). Ontology functions made snapshots that cannot be read (#464). `from_arrow` used the values of another
-  dictionary (#467) and cut names at a NUL, which made an attribute the weight (#470). The Studio resolved a
-  conflict over newer edits (#585).
+  dictionary (#467), cut names at a NUL, which made an attribute the weight (#470), and made negative numbers of large
+  ones (#666). `gc(keep_commits=None)` removed every commit without a ref (#665). A statement that Ctrl+C ended while its rows were
+  handed over stayed in the workspace (#614), and a writer that had been cancelled published all the same (#620). The Studio
+  resolved a conflict over newer edits (#585) and deleted an annotation that nobody had seen (#624).
 - **Crashes.** Deep nesting in SPARQL, Cypher, Datalog and regular expressions overflowed the stack (#428, #432, #434,
-  #438), and large numbers in a linear program ended in a panic (#276).
+  #438), large numbers in a linear program ended in a panic (#276), and a matrix that does not fit into memory (#680) or
+  a cancellation token handed on from block to block (#619) ended the process.
 - **Wrong answers.** An assignment changed when its costs were rescaled (#281), a count of spanning trees was off by a
-  factor of 2,048 (#284), a linear program accepted an infeasible solution (#387), and SHACL passed what fails
-  (#466, #543).
+  factor of 2,048 (#284), a linear program accepted an infeasible solution (#387) or used one coefficient for every
+  variable (#639), and SHACL passed what fails (#466, #543).
 
 What came on top: calls that Ctrl+C or a time limit stops and leaves nothing half-done, SPARQL 1.2 (triple terms and
 annotations), SHACL constraints written in SPARQL and recursive shapes, tables and data frames through Arrow, rdflib
 graphs, indexes for lookups in Cypher, exact linear programs at the speed of floating point, merges that know earlier
-merges, `implied_nodes` for RDF, and change feeds of every index ([changelog](CHANGELOG.md)).
+merges, `implied_nodes` for RDF, in which every annotation is an element of its own, and change feeds of every index
+([changelog](CHANGELOG.md)).
 
 | Check | At `59c0f32` | Now |
 |---|---:|---:|
-| Native tests (`cargo test` on Windows, 5 ignored) | 881 | 1,435 |
-| Python tests (CPython 3.13, 1 skipped) | 524 | 798 |
-| Mutation controls, each caught by a named test | 116 | 282 |
-| Checks of the pages in a browser | 117 on three pages | 455 on six |
+| Native tests (`cargo test` on Windows, 5 ignored) | 881 | 1,459 |
+| Python tests (CPython 3.13, 1 skipped) | 524 | 834 |
+| Mutation controls, each caught by a named test | 116 | 293 |
+| Checks of the pages in a browser | 117 on three pages | 529 on six |
 
-Local verification of the final code and documents (`1993d18`):
-- `python scripts/verify.py --profile quick`: PASS 20/20 (`build/evidence/quick-20261227T173944Z`).
-- `--profile dist --pythons 3.13`: PASS 28/28 (`build/evidence/dist-20261227T174620Z`), with `stubtest`, `mypy --strict` and the
-  1,355 tests of the packed crate.
-- The two tests of #612 fail when the old rule, or none, takes the place of the new one.
+**Large runs happen in CI only since 2026-12-28.** The owner's machine had crashed twice, both times right after its
+virtual memory was used up: by a Python process of this session with 84 GB on 12-27 at 04:55, and by the sync service of
+OneDrive with 92 GB on 12-28 at 06:52 (Windows event log). So nothing was built or tested in full on it for the
+last fixes. [CONTRIBUTING](CONTRIBUTING.md#workflow) says what to run at home and how to fetch what CI has built.
 
-And of `03f7377`, after which only the waiting of repositories changed:
-- The documentation gate of CI (`RUSTDOCFLAGS=-D warnings cargo doc ...`): pass. `node tests/wasm/smoke.mjs`: 52 + 21 + 41
-  checks.
-- The built site, each page with and without `--disable-gpu`: documentation 51, Playground 116, demo 31, Resilience Lab
-  91, Ontology Studio 111, Constellation 55 checks.
-- [0.5 beside 0.4.0 in one night](docs/performance.md#05-against-040): shortest paths and connectivity take as long as
-  before (geometric means 0.98 to 1.01), and the speedups of the other indexes changed by −20% to +11%.
+Evidence, pull request [#692](https://github.com/yoichiozaki/chronograph/pull/692) with the fixes of the fourth round and of the closing check:
+- `6ac779b`, the last commit that changes the library: **CI run 52239979698, 27 of 27 jobs pass**, the full profile with
+  97.10% line coverage of the core (87,038 of 89,635 lines) and all 293 mutation controls among them. Pages run 52239979546:
+  pass. Its macOS run (52239979588) was still going on when this entry was written.
+- `08e2c80`, without the fix of #712: CI run 52227574936, 27 of 27 jobs pass.
+- `29f70d9`, which the closing check looked at: CI run 52209470425, 27 of 27 jobs pass, with 400 random histories for each
+  model of merges and 292 mutation controls; macOS run 52209470422 and Pages run 52209470449: pass.
+- Two oracles in Python, written from the documents alone, agree with the merges of annotated RDF: 18,000 with one
+  common version, 16,000 after branches had merged each other again and again, 7,000 after crossed merges.
+- [`IN` with long lists](docs/performance.md#lookups-by-property-and-label) (#688, #693), measured with the wheels that CI had built.
+- Not explained: a copy of a repository over HTTP failed once, within two seconds, in a debug run on the owner's machine, and
+  the text of the error is lost. 10,000 copies in loops did not fail there, from up to eight processes at once.
 
-Evidence for `main`:
-- `a6019ac`, which has the fixes for all findings: **CI run 52114931801, 27 of 27 jobs pass**, the full profile and all 282
-  mutation controls among them. macOS run 52114931813: pass. Pages run 52114931937: deployed after its checks.
-- `d1ee3d0`, with `multigraph=` for `Repository.transaction`, measurements and documents: CI run 52137011504, 26 of 27
-  jobs pass; the native checks on Windows failed as described above. Pages run 52137011490: deployed. The live
-  Playground and the four demos were opened in a browser afterwards, without an error.
-- The runs of the commit that adds this entry are the first with the fix of #612.
+Evidence for `main` before that:
+- `a6019ac`, which has the fixes of the first three rounds: CI run 52114931801, 27 of 27 jobs pass. macOS run 52114931813: pass.
+  Pages run 52114931937: deployed after its checks.
+- `d5248df`, with the fix of #612: CI run 52151201744, 27 of 27 jobs pass. macOS run 52151201688: pass. Pages run 52151201758: deployed.
+- [0.5 beside 0.4.0 in one night](docs/performance.md#05-against-040), at `03f7377`: shortest paths and connectivity take as long as
+  before (geometric means 0.98 to 1.01), and the speedups of the other indexes changed by −20% to +11%, all but one: a
+  maximum flow follows deletions on the grid 5,573 instead of 2,746 times as fast as it is computed anew (#675).
 
 Next commands: `gh run list --limit 5` after a push; `python scripts/bench_indexes.py --profile standard` for the speed of the
-indexes; `python scripts/decisions.py --sort` after merging branches that add decisions.
+indexes, on a machine that has nothing else to do; `python scripts/decisions.py --sort` after merging branches that add decisions.
 
 ## Icon (2026-12-26)
 
