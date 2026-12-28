@@ -491,7 +491,8 @@ impl<'a> Listed<'a> {
 }
 
 /// Whether to look for `k` nodes, or for the nodes of `k` items, one by one and to sort what is found
-/// instead of going through `nodes` nodes: that takes several times as long for each.
+/// instead of going through `nodes` nodes. That takes four times as long for each (measured with `IN` and
+/// lists of a quarter of 40,000 and of 200,000 nodes).
 fn pays(k: usize, nodes: usize) -> bool {
     #[cfg(test)]
     if probes::EAGER.get() {

@@ -3169,6 +3169,22 @@ builds kept the machine about 70% busy, so the numbers are indicative.
 - **Writes keep the indexes up to date**: 10,000 created nodes cost 1 µs more each on a workspace with
   four indexes.
 
+**Long lists after `IN`** (#688). Where a list has more than a quarter of the nodes in it, looking for
+every item would take longer than going through the nodes, and each node was compared with item after
+item. Now the items are in a set. `MATCH (n) WHERE ... RETURN count(*)`, with a list of half of the nodes, in
+milliseconds: medians of up to 25 runs, *before* one run of commit `d5248df`. Release wheels, CPython
+3.13.17, Windows 11, Intel Core i7-12700K, limited to 30% of its processors, 2026-12-28.
+
+| Nodes | `id(n) IN $ids`: before | after | `n.k IN $ks`: before | after | `UNWIND` of the list, then `id(n) = i`: before | after |
+|---:|---:|---:|---:|---:|---:|---:|
+| 5,000 | 117 | 1.2 | 115 | 0.9 | 1.7 | 1.3 |
+| 10,000 | 471 | 2.6 | 471 | 1.9 | 3.2 | 2.8 |
+| 20,000 | 1,743 | 7.3 | 1,843 | 4.9 | 8.0 | 5.7 |
+| 40,000 | 7,172 | 11.6 | 7,187 | 10.7 | 14.1 | 11.5 |
+
+With a quarter of 40,000 or 200,000 nodes in the list, both ways take about the same time (6 to 9 ms, and 47
+to 51 ms), so that is where the engine changes from one to the other.
+
 ## Exact linear programs and multicommodity flows (0.5)
 
 [`linear_program`, `LinearProgram` and `multicommodity_flow`](linear-programming.md) through the
