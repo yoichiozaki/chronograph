@@ -13,9 +13,12 @@
 //! * `{"$map": {...}}`: an attribute map whose only key is itself one of the three tag names.
 
 use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::sync::Arc;
 
-use chronograph_core::{AttrTarget, Attrs, Conflict, Error, ErrorKind, GraphDiff, Value};
+use chronograph_core::{
+    AttrTarget, Attrs, Conflict, Error, ErrorKind, GraphDiff, Resolution, Value,
+};
 
 use crate::json::{Json, obj};
 
@@ -252,6 +255,64 @@ fn conflict_json(c: &Conflict) -> Json {
             message,
         ]),
         _ => obj([("kind", Json::Str("other".into())), message]),
+    }
+}
+
+/// What tells a conflict from the others: these fields of [`conflict_json`], as text.
+fn conflict_name(of: &Json) -> String {
+    let fields = ["kind", "edge", "node", "key"].map(|key| match of {
+        Json::Obj(entries) => {
+            let found = entries.iter().find(|(k, _)| k == key);
+            found.map_or(Json::Null, |(_, value)| value.clone())
+        }
+        _ => Json::Null,
+    });
+    Json::Arr(fields.into()).to_text()
+}
+
+/// Decisions about conflicts, by what each conflict is about.
+pub(crate) struct Decisions(HashMap<String, Resolution>);
+
+impl Decisions {
+    /// Reads a list of conflicts as an error has listed them, each one with `take` (`"ours"` or
+    /// `"theirs"`) or `value` (a weight or the value of an attribute; `null` removes it).
+    pub(crate) fn read(items: &[Json]) -> Result<Decisions, ApiError> {
+        let mut out = HashMap::new();
+        for (i, item) in items.iter().enumerate() {
+            let what = format!("resolve[{i}]");
+            let Json::Obj(entries) = item else {
+                return Err(ApiError::request(format!("{what} must be an object")));
+            };
+            let get = |key: &str| entries.iter().find(|(k, _)| k == key).map(|(_, v)| v);
+            let resolution = match (get("take"), get("value")) {
+                (Some(Json::Str(side)), None) if side == "ours" => Resolution::Ours,
+                (Some(Json::Str(side)), None) if side == "theirs" => Resolution::Theirs,
+                (None, Some(value)) => {
+                    let is_edge = matches!(get("kind"), Some(Json::Str(kind)) if kind == "edge");
+                    match value {
+                        Json::Null if is_edge => Resolution::Weight(None),
+                        value if is_edge => Resolution::Weight(Some(weight(value, &what)?)),
+                        value => Resolution::Value(opt_value_in(value, &what)?),
+                    }
+                }
+                _ => {
+                    return Err(ApiError::request(format!(
+                        "{what} needs \"take\" (\"ours\" or \"theirs\") or \"value\""
+                    )));
+                }
+            };
+            if out.insert(conflict_name(item), resolution).is_some() {
+                return Err(ApiError::request(format!(
+                    "{what} decides about a conflict of an earlier entry"
+                )));
+            }
+        }
+        Ok(Decisions(out))
+    }
+
+    pub(crate) fn about(&self, conflict: &Conflict) -> Resolution {
+        let found = self.0.get(&conflict_name(&conflict_json(conflict)));
+        found.cloned().unwrap_or(Resolution::Unresolved)
     }
 }
 

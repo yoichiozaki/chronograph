@@ -742,6 +742,26 @@ pub(crate) fn settle<'c>(
     (!settled.replaced.is_empty() || !settled.edits.is_empty()).then_some(settled)
 }
 
+/// What makes `now` say about the triple of a parallel edge what `then` says: every parallel edge in which
+/// one of the two keeps the triple and its annotations, and what changes of them. `None` if there is
+/// nothing beside the parallel edge itself.
+pub(crate) fn made_equal(
+    edge: [&str; 3],
+    now: &Reader<'_>,
+    then: &Reader<'_>,
+) -> Option<(Vec<Place>, Vec<EdgeAttrDiff>)> {
+    let known = |term: &str| now.find(term).is_some() || then.find(term).is_some();
+    let statement = Statement::of(edge, known)?;
+    let (from, to) = (now.held(&statement)?, then.held(&statement)?);
+    let mut places = vec![statement.place.clone()];
+    for (label, attrs) in from.loose().chain(to.loose()) {
+        places.extend(statement.edges(label, attrs));
+    }
+    let mut edits = Vec::new();
+    statement.edits(&from, &to, &mut edits);
+    Some((places, edits))
+}
+
 impl<'c> Concerned<'c> {
     /// Adds what becomes of the statement to `out`, if the rule for single parallel edges makes
     /// something else of it. `rows` are the changes of its reifiers. `None` if this is not for here.

@@ -297,6 +297,112 @@ fn conflicts_are_reported_and_nothing_is_registered() {
     assert_eq!(name(&e), "ReplayConflictError");
 }
 
+/// A rule settles conflicts in every operation that applies changes: a side, or the conflicts of the error
+/// with a decision for each.
+#[test]
+fn conflicts_are_settled_by_a_side_or_one_by_one() {
+    let mut s = Session::new();
+    let base = create(&mut s, true, &DAG);
+    let mut commit = |weight: u64, big: &str| {
+        let edits = format!(
+            r#"[{{"op":"set_weight","u":"a","v":"b","weight":{weight}}},
+                {{"op":"set_node_attr","id":"a","key":"k","value":{big}}}]"#
+        );
+        let op = format!(r#"{{"op":"commit","parent":{base},"edits":{edits}}}"#);
+        handle(&ok(&mut s, &op))
+    };
+    let (x, y) = (
+        commit(7, r#"{"$float":"0x4000000000000000"}"#),
+        commit(8, "3"),
+    );
+    let on = format!(r#""ours":{x},"theirs":{y}"#);
+    let read = |s: &mut Session, made: i128| {
+        let content = ok(
+            s,
+            &format!(r#"{{"op":"content","snapshot":{made},"typed":true}}"#),
+        );
+        let Json::Arr(edges) = content.at("edges") else {
+            panic!()
+        };
+        let Json::Arr(nodes) = content.at("nodes") else {
+            panic!()
+        };
+        (int(edges[0].at("weight")), nodes[0].at("attrs").to_text())
+    };
+    for (side, weight, k) in [
+        ("ours", 7, r#"{"k":{"$float":"0x4000000000000000"}}"#),
+        ("theirs", 8, r#"{"k":3}"#),
+    ] {
+        for op in [
+            format!(r#""op":"merge",{on}"#),
+            format!(r#""op":"rebase","snapshot":{y},"onto":{x}"#),
+        ] {
+            let made = handle(&ok(&mut s, &format!(r#"{{{op},"resolve":"{side}"}}"#)));
+            assert_eq!(read(&mut s, made), (weight, k.to_string()), "{op} {side}");
+            let changes = ok(
+                &mut s,
+                &format!(r#"{{"op":"merge_changes",{on},"resolve":"{side}"}}"#),
+            );
+            let diff = ok(
+                &mut s,
+                &format!(r#"{{"op":"diff","old":{x},"new":{made}}}"#),
+            );
+            assert_eq!(changes, diff);
+        }
+    }
+
+    let e = err(&mut s, &format!(r#"{{"op":"merge",{on}}}"#));
+    let Json::Arr(conflicts) = e.at("conflicts") else {
+        panic!()
+    };
+    // As JavaScript would do it: `{...conflict, take: "ours"}`.
+    let with = |conflict: &Json, decision: &str| {
+        let text = conflict.to_text();
+        format!("{},{decision}}}", text.strip_suffix('}').unwrap())
+    };
+    let decide = |a: &str, b: &str| {
+        let decisions = [with(&conflicts[0], a), with(&conflicts[1], b)].join(",");
+        format!(r#"{{"op":"merge",{on},"resolve":[{decisions}]}}"#)
+    };
+    let made = handle(&ok(
+        &mut s,
+        &decide(r#""take":"theirs""#, r#""take":"ours""#),
+    ));
+    assert_eq!(
+        read(&mut s, made),
+        (8, r#"{"k":{"$float":"0x4000000000000000"}}"#.to_string())
+    );
+    let made = handle(&ok(&mut s, &decide(r#""value":9"#, r#""value":2.5"#)));
+    assert_eq!(read(&mut s, made), (9, r#"{"k":2.5}"#.to_string()));
+    let made = handle(&ok(&mut s, &decide(r#""value":9"#, r#""value":null"#)));
+    assert_eq!(read(&mut s, made), (9, "{}".to_string()));
+
+    // One that is left out stays a conflict, and what makes no sense is refused.
+    let live = s.live_handles();
+    let one = format!(r#"[{}]"#, with(&conflicts[0], r#""take":"ours""#));
+    let e = err(&mut s, &format!(r#"{{"op":"merge",{on},"resolve":{one}}}"#));
+    assert_eq!(name(&e), "MergeConflictError");
+    assert_eq!(e.at("conflicts"), &Json::Arr(vec![conflicts[1].clone()]));
+    let twice = with(&conflicts[0], r#""take":"ours""#);
+    for resolve in [
+        r#""mine""#.to_string(),
+        "1".to_string(),
+        "[1]".to_string(),
+        format!("[{}]", conflicts[0].to_text()),
+        format!("[{}]", with(&conflicts[0], r#""take":"mine""#)),
+        format!("[{}]", with(&conflicts[0], r#""take":"ours","value":1"#)),
+        format!("[{}]", with(&conflicts[0], r#""value":-1"#)),
+        format!("[{twice},{twice}]"),
+    ] {
+        let e = err(
+            &mut s,
+            &format!(r#"{{"op":"merge",{on},"resolve":{resolve}}}"#),
+        );
+        assert_eq!(name(&e), "RequestError", "{resolve}");
+    }
+    assert_eq!(s.live_handles(), live);
+}
+
 #[test]
 fn edits_apply_all_or_nothing() {
     let mut s = Session::new();

@@ -30,12 +30,13 @@ from __future__ import annotations
 import copy
 import operator
 import struct
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Literal, SupportsIndex
+from typing import Any, Literal, SupportsIndex, TypeAlias
 
 # Imported at run time (not only for type checking) so that typing.get_type_hints resolves the
 # annotations of Conflict; _types imports nothing from chronograph.
-from chronograph._types import AttrValue
+from chronograph._types import AttrInput, AttrValue
 
 __all__ = [
     "AttributeNotFoundError",
@@ -497,8 +498,16 @@ class NotFastForwardError(InvalidValueError):
 
 
 @dataclass(frozen=True)
+class Settled:
+    """The value that a ``resolve`` function gives to a conflict, made by :meth:`Conflict.settle`."""
+
+    value: AttrInput | None
+
+
+@dataclass(frozen=True)
 class Conflict(_ExactPickle):
     """One reason a change set or merge cannot be applied (see :class:`MergeConflictError`).
+    A ``resolve`` function, as :func:`~chronograph.merge` takes it, decides what becomes of each.
 
     ``kind`` is one of:
 
@@ -540,6 +549,35 @@ class Conflict(_ExactPickle):
     key: str | None = None
     keys: tuple[str, ...] = ()
 
+    def settle(self, value: AttrInput | None) -> Settled:
+        """What a ``resolve`` function returns to give the edge another weight (kind ``"edge"``), or the
+        attribute another value (kind ``"attribute"``). ``None`` removes the edge or the attribute. A
+        parallel edge of a multigraph is a dict with its ``"weight"`` and its ``"attrs"``, as in
+        :attr:`ours`."""
+        return Settled(value)
+
+
+Resolve: TypeAlias = (
+    Literal["ours", "theirs"] | Callable[[Conflict], Literal["ours", "theirs"] | Settled | None]
+)
+"""What becomes of conflicts: a side that wins all of them, or a function that decides about each. ``None``
+leaves a conflict as it is."""
+
+
+def _conflict(details: tuple[Any, ...]) -> Conflict:
+    kind, edge, node, base, ours, theirs, edges, key, keys = details
+    return Conflict(
+        kind=kind,
+        edge=None if edge is None else (str(edge[0]), str(edge[1])),
+        node=node,
+        base=copy.deepcopy(base),
+        ours=copy.deepcopy(ours),
+        theirs=copy.deepcopy(theirs),
+        edges=tuple((str(u), str(v)) for u, v in edges),
+        key=key,
+        keys=tuple(str(k) for k in keys),
+    )
+
 
 class MergeConflictError(InvalidValueError):
     """A change set (``Graph.apply_diff``) or merge (``merge``) could not be applied; nothing
@@ -548,22 +586,7 @@ class MergeConflictError(InvalidValueError):
     @property
     def conflicts(self) -> list[Conflict]:
         """Every conflict found, in change-set order (new objects on every access)."""
-        out = []
-        for kind, edge, node, base, ours, theirs, edges, key, keys in self.args[1]:
-            out.append(
-                Conflict(
-                    kind=kind,
-                    edge=None if edge is None else (str(edge[0]), str(edge[1])),
-                    node=node,
-                    base=copy.deepcopy(base),
-                    ours=copy.deepcopy(ours),
-                    theirs=copy.deepcopy(theirs),
-                    edges=tuple((str(u), str(v)) for u, v in edges),
-                    key=key,
-                    keys=tuple(str(k) for k in keys),
-                )
-            )
-        return out
+        return [_conflict(details) for details in self.args[1]]
 
 
 class ReplayConflictError(MergeConflictError):

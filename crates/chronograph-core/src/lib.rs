@@ -100,6 +100,7 @@ pub mod rdf;
 pub mod regex;
 mod remote;
 mod repo;
+mod resolve;
 mod rewrite;
 mod savepoint;
 mod sha256;
@@ -144,6 +145,7 @@ pub use query::{QueryChanges, StandingOptions, StandingQuery, StandingStats, sta
 pub use rational::Rational;
 pub use remote::{RemoteRepository, RepositoryServer, ServerOptions};
 pub use repo::{CommitId, CommitInfo, GcOptions, GcReport, Remote, Repository};
+pub use resolve::{MergeOptions, Resolution};
 pub use rewrite::{amend, amend_with, rebase, rebase_with, revert, revert_with};
 #[doc(hidden)]
 pub use savepoint::Savepoint;

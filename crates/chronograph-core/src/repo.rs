@@ -69,6 +69,7 @@ use crate::diff::{GraphDiff, commit_diff};
 use crate::error::{Error, Result};
 use crate::graph::{Graph, Merging, Snapshot};
 use crate::merge::{Nodes, make_merge};
+use crate::resolve::MergeOptions;
 use crate::rewrite::{replay, replay_commit};
 use crate::sha256::{Sha256, hex};
 use crate::version::{
@@ -493,7 +494,7 @@ fn remake(
     // and it does not say whether nodes followed from their edges then.
     if let (Some(parent), Some(merged)) = (&parent, &merged) {
         for nodes in [Nodes::Explicit, Nodes::Implied] {
-            if let Ok(version) = make_merge(parent, None, merged, nodes, commit)
+            if let Ok(version) = make_merge(parent, None, merged, &mut nodes.into(), commit)
                 && version.commit_id() == id
             {
                 return Ok(version);
@@ -2248,17 +2249,68 @@ impl Repository {
     /// [`Repository::publish`], and `nodes` tells whether nodes are implied by their edges when the
     /// commits are replayed ([`crate::rebase_with`]). Always say so for versions that hold RDF: then
     /// two writers conflict only if they have changed the same triple in different ways.
-    pub fn publish_with(
+    ///
+    /// The options can also settle conflicts ([`MergeOptions`]): `ours` is what the ref holds by then,
+    /// `theirs` the commit of `snapshot` that is replayed.
+    pub fn publish_with<'r>(
         &self,
         name: &str,
         snapshot: &Snapshot,
         base: Option<CommitId>,
-        nodes: Nodes,
+        options: impl Into<MergeOptions<'r>>,
     ) -> Result<Snapshot> {
+        self.publish_checked(name, snapshot, base, options, |_| Ok(()))
+    }
+
+    /// [`Repository::publish_with`], where `check` sees every version before the ref moves to it:
+    /// `snapshot` itself, and whenever another writer was faster, what comes out of the replay. Its error
+    /// ends the call, and the ref stays. So a rule about the whole graph holds for every version that the
+    /// ref gets like this, also where two changes keep it one by one and break it together. The commits
+    /// that a version brings along are not checked one by one.
+    ///
+    /// ```
+    /// use chronograph_core::{Error, Graph, Nodes, Repository, Snapshot, topological_sort};
+    ///
+    /// let dir = std::env::temp_dir().join(format!("chronograph-chk-{}", std::process::id()));
+    /// let repo = Repository::init(&dir)?;
+    /// let mut g = Graph::directed();
+    /// g.add_nodes(["a", "b"])?;
+    /// let start = repo.publish("main", &g.commit("start"), None)?;
+    /// let base = Some(start.commit_id());
+    /// let publish = |u, v| {
+    ///     let mut w = start.branch();
+    ///     w.add_edge(u, v, 1)?;
+    ///     let acyclic = |version: &Snapshot| topological_sort(version).map(drop);
+    ///     repo.publish_checked("main", &w.commit("a dependency"), base, Nodes::Explicit, acyclic)
+    /// };
+    /// publish("a", "b")?;
+    /// assert!(matches!(publish("b", "a"), Err(Error::NotAcyclic { .. }))); // valid by itself
+    /// assert_eq!(repo.checkout("main")?.edge_count(), 1);
+    /// # std::fs::remove_dir_all(&dir).ok();
+    /// # Ok::<(), Error>(())
+    /// ```
+    pub fn publish_checked<'r, E, F>(
+        &self,
+        name: &str,
+        snapshot: &Snapshot,
+        base: Option<CommitId>,
+        options: impl Into<MergeOptions<'r>>,
+        mut check: F,
+    ) -> std::result::Result<Snapshot, E>
+    where
+        E: From<Error>,
+        F: FnMut(&Snapshot) -> std::result::Result<(), E>,
+    {
+        let mut options = options.into();
         let mut snap = snapshot.clone();
+        let mut checked: Option<Snapshot> = None;
         let mut expected = base;
         let mut last = None;
         for _ in 0..PUBLISH_ATTEMPTS {
+            if !checked.as_ref().is_some_and(|c| c.same_version(&snap)) {
+                check(&snap)?;
+                checked = Some(snap.clone());
+            }
             let id = self.store(&snap)?;
             #[cfg(test)]
             tests::step("publish: stored");
@@ -2270,7 +2322,7 @@ impl Repository {
                     // Every attempt starts from `snapshot`: the last replay holds commits of a
                     // tip that its writer may have withdrawn since.
                     snap = match &tip {
-                        Some((_, theirs)) => match self.replay_on(theirs, snapshot, base, nodes) {
+                        Some((_, tip)) => match self.replay_on(tip, snapshot, base, &mut options) {
                             // Something that `snapshot` merged is gone: stored again above.
                             Err(e @ Error::CommitNotFound(_)) => {
                                 last = Some(e);
@@ -2284,17 +2336,18 @@ impl Repository {
                                 name: name.into(),
                                 expected: base.map(|c| c.to_string()),
                                 actual: None,
-                            });
+                            }
+                            .into());
                         }
                     };
                     expected = tip.map(|(id, _)| id);
                 }
                 // A garbage collection without a minimum age removed what was just stored.
                 Err(e @ Error::CommitNotFound(_)) => last = Some(e),
-                Err(e) => return Err(e),
+                Err(e) => return Err(e.into()),
             }
         }
-        Err(last.expect("at least one attempt failed"))
+        Err(last.expect("at least one attempt failed").into())
     }
 
     /// The commits that `snapshot` adds to `theirs`, the tip of a ref as this handle loads it, on
@@ -2304,7 +2357,7 @@ impl Repository {
         theirs: &Snapshot,
         snapshot: &Snapshot,
         base: Option<CommitId>,
-        nodes: Nodes,
+        options: &mut MergeOptions<'_>,
     ) -> Result<Snapshot> {
         let (mine, tip) = (snapshot.meta(), theirs.meta());
         let shared = newest_held(mine, tip).ok_or(Error::UnrelatedLineage)?;
@@ -2322,7 +2375,7 @@ impl Repository {
         }
         own.reverse();
         // `snapshot` may belong to another lineage: merges are made with the versions of `theirs`.
-        replay(snapshot, &own, theirs, nodes, |version| {
+        replay(snapshot, &own, theirs, options, |version| {
             let id = known_id(version);
             let (snapshot, version) = self.version(id)?;
             match lowest_common_ancestor(tip, &version) {
@@ -2673,7 +2726,13 @@ fn shortened(tip: &Snapshot, cut: &Arc<VersionMeta>) -> Result<Snapshot> {
         let on = parent.expect("a version that descends from `cut` has a parent that does");
         // The content stays, although a merge can have another base in the new history. Then it is a
         // commit with these changes that records the merge (see `VersionMeta::explained`).
-        last = replay_commit(tip, version, &on, merged.as_ref(), Nodes::Explicit)?;
+        last = replay_commit(
+            tip,
+            version,
+            &on,
+            merged.as_ref(),
+            &mut Nodes::Explicit.into(),
+        )?;
         bases.add(version.seq, &last);
     }
     Ok(last)

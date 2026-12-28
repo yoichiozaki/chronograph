@@ -14,6 +14,7 @@ Example::
         return moved, moved.stats
 """
 
+from chronograph._errors import Resolve, Settled
 from chronograph._types import (
     ArrowStream,
     AttrInput,
@@ -67,6 +68,8 @@ __all__ = [
     "PathsStats",
     "Policy",
     "RelationKind",
+    "Resolve",
+    "Settled",
     "SpanningForestStats",
     "StandingStats",
     "StrongStats",

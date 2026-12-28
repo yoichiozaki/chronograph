@@ -8,16 +8,16 @@ use chronograph_core::lp::LinearProgram;
 use chronograph_core::ontology::Reasoner;
 use chronograph_core::query::{ColumnKind, column_kinds};
 use chronograph_core::{
-    Attrs, Components, ConnectivityOptions, Direction, Error, Graph, Nodes, PageRankIndex,
-    SNAPSHOT_FORMAT_VERSION, Savepoint, ShortestPaths, Snapshot, SsspOptions, UpdateMode,
-    UpdatePolicy, VERSION, Value, ValueChange, VersionId, amend_with, common_ancestor, diff,
-    diff_by_content, execute, merge_bases, merge_changes_with, merge_with, query, rebase_with,
-    revert_with,
+    Attrs, Components, ConnectivityOptions, Direction, Error, Graph, MergeOptions, Nodes,
+    PageRankIndex, Resolution, SNAPSHOT_FORMAT_VERSION, Savepoint, ShortestPaths, Snapshot,
+    SsspOptions, UpdateMode, UpdatePolicy, VERSION, Value, ValueChange, VersionId, amend_with,
+    common_ancestor, diff, diff_by_content, execute, merge_bases, merge_changes_with, merge_with,
+    query, rebase_with, revert_with,
 };
 
 use crate::args::{Args, What};
 use crate::convert::{
-    ApiError, WriteValue, base64_decode, base64_encode, diff_json, float, int, map_json,
+    ApiError, Decisions, WriteValue, base64_decode, base64_encode, diff_json, float, int, map_json,
     read_attrs, read_diff, read_int, read_params, type_name, typed_value_json, uint, value_json,
 };
 use crate::json::{self, Json, obj};
@@ -213,12 +213,28 @@ fn values(a: &Args) -> Result<WriteValue, ApiError> {
     })
 }
 
-/// Whether nodes follow from their edges where a request applies changes: `"implied_nodes": true`.
-fn nodes(a: &Args) -> Result<Nodes, ApiError> {
-    Ok(if a.bool_or("implied_nodes", false)? {
+/// How a request brings changes together: whether nodes follow from their edges (`"implied_nodes":
+/// true`), and what becomes of conflicts (`"resolve"`: a side, or a list of decisions).
+fn options(a: &Args) -> Result<MergeOptions<'static>, ApiError> {
+    let nodes = if a.bool_or("implied_nodes", false)? {
         Nodes::Implied
     } else {
         Nodes::Explicit
+    };
+    let options = MergeOptions::from(nodes);
+    Ok(match a.opt("resolve") {
+        None | Some(Json::Null) => options,
+        Some(Json::Str(side)) if side == "ours" => options.with_resolution(Resolution::Ours),
+        Some(Json::Str(side)) if side == "theirs" => options.with_resolution(Resolution::Theirs),
+        Some(Json::Arr(items)) => {
+            let decisions = Decisions::read(items)?;
+            options.with_resolver(move |conflict| Ok(decisions.about(conflict)))
+        }
+        Some(_) => {
+            return Err(ApiError::request(
+                "resolve must be \"ours\", \"theirs\" or a list of decisions",
+            ));
+        }
     })
 }
 
@@ -924,29 +940,29 @@ impl Session {
             }
             "apply_diff" => {
                 let mut g = self.snapshot(a, "snapshot")?.branch();
-                g.apply_diff_with(&read_diff(a.req("diff")?)?, nodes(a)?)?;
+                g.apply_diff_with(&read_diff(a.req("diff")?)?, options(a)?)?;
                 let (message, t) = (a.str_or("message", "")?, a.opt_i64("timestamp")?);
                 Out::Snapshot(commit(&mut g, message, t)?)
             }
             "merge" => {
                 let (ours, theirs) = (self.snapshot(a, "ours")?, self.snapshot(a, "theirs")?);
                 let (message, t) = (a.str_or("message", "merge")?, a.opt_i64("timestamp")?);
-                Out::Snapshot(merge_with(&ours, &theirs, message, t, nodes(a)?)?)
+                Out::Snapshot(merge_with(&ours, &theirs, message, t, options(a)?)?)
             }
             "rebase" => {
                 let (s, onto) = (self.snapshot(a, "snapshot")?, self.snapshot(a, "onto")?);
-                Out::Snapshot(rebase_with(&s, &onto, nodes(a)?)?)
+                Out::Snapshot(rebase_with(&s, &onto, options(a)?)?)
             }
             "amend" => {
                 let s = self.snapshot(a, "snapshot")?;
                 let (v, changes) = (version(a, "version")?, read_diff(a.req("diff")?)?);
                 let message = a.str_or("message", "amend")?;
-                Out::Snapshot(amend_with(&s, v, &changes, message, nodes(a)?)?)
+                Out::Snapshot(amend_with(&s, v, &changes, message, options(a)?)?)
             }
             "revert" => {
                 let (s, v) = (self.snapshot(a, "snapshot")?, version(a, "version")?);
                 let message = a.str_or("message", "revert")?;
-                Out::Snapshot(revert_with(&s, v, message, nodes(a)?)?)
+                Out::Snapshot(revert_with(&s, v, message, options(a)?)?)
             }
             "ancestor" => {
                 let (s, v) = (self.snapshot(a, "snapshot")?, version(a, "version")?);
@@ -1024,7 +1040,7 @@ impl Session {
             }
             "merge_changes" => {
                 let (ours, theirs) = (self.snapshot(a, "ours")?, self.snapshot(a, "theirs")?);
-                Out::Value(diff_json(&merge_changes_with(&ours, &theirs, nodes(a)?)?))
+                Out::Value(diff_json(&merge_changes_with(&ours, &theirs, options(a)?)?))
             }
             "merge_bases" => {
                 let (x, y) = (self.snapshot(a, "a")?, self.snapshot(a, "b")?);
