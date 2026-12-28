@@ -23,8 +23,7 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from pathlib import Path
 
-# So many programs run at a time, each with a thread per processor. More of them would not be faster on the machines of
-# GitHub, and take more memory on others.
+# So many programs run at a time. More of them were slower on machines with four processors, and take more memory.
 AT_ONCE = 4
 # After so many seconds without an end it says what runs.
 PATIENCE = 60.0
@@ -52,19 +51,19 @@ class Run:
 
     program: Program
     output: Path
-    begun: float
-    read: int = 0
+    begun: float = 0.0
     seconds: float = 0.0
+    read: int = 0
     code: int | None = None
 
     def __call__(self) -> None:
+        self.begun = time.monotonic()
         with self.output.open("wb") as output:
             command, directory = self.program.command, self.program.directory
-            self.begun = time.monotonic()
             self.code = subprocess.run(
                 command, cwd=directory, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT
             ).returncode
-            self.seconds = time.monotonic() - self.begun
+        self.seconds = time.monotonic() - self.begun
 
     def printed(self) -> str:
         """What it has printed since the last time."""
@@ -92,7 +91,7 @@ def run_all(tests: Sequence[Program], jobs: int) -> Iterator[tuple[Run, str]]:
         tempfile.TemporaryDirectory(prefix="cargo test ", ignore_cleanup_errors=True) as directory,
         ThreadPoolExecutor(jobs) as pool,
     ):
-        started = [Run(test, Path(directory) / str(i), 0.0) for i, test in enumerate(tests)]
+        started = [Run(test, Path(directory) / str(i)) for i, test in enumerate(tests)]
         running = {pool.submit(run): run for run in started}
         while running:
             ended, _ = wait(running, PATIENCE, FIRST_COMPLETED)
@@ -118,7 +117,10 @@ def main(argv: Sequence[str], cargo: Sequence[str] = ("cargo",)) -> int:
         return build.returncode
     # The unit tests are in the largest program by far, and take longest. The others fill the time beside them.
     tests = sorted(programs(build.stdout), key=lambda test: -Path(test.command[0]).stat().st_size)
-    jobs = min(AT_ONCE, os.cpu_count() or 1)
+    processors = os.cpu_count() or 1
+    jobs = min(AT_ONCE, processors)
+    # On a machine with many processors, at most two tests for each: every one of them needs memory.
+    os.environ.setdefault("RUST_TEST_THREADS", str(max(4, processors // 2)))
     begin = time.monotonic()
     runs = []
     for run, printed in run_all(tests, jobs):
