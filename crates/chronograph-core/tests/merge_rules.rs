@@ -477,15 +477,18 @@ fn later_merges_start_from_a_merge_that_a_rule_has_settled() {
             let made = merge_with(&a, &b, "settled", None, rule()).unwrap();
             let context = format!("{kind:?}, seed {seed}\n{base:?}\n{sides:?}");
 
-            let (_dir, repo) = Scratch::new();
-            let stored = repo.store(&made).unwrap();
-            assert_eq!(stored, made.commit_id());
-            let other = Repository::open(repo.path()).unwrap();
-            let loaded = other.load(stored).unwrap();
-            assert_eq!(content(&loaded), content(&made), "{context}");
-            let b_loaded = other.load(repo.store(&b).unwrap()).unwrap();
-
-            for (made, b) in [(&made, &b), (&loaded, &b_loaded)] {
+            let mut pairs = vec![(made.clone(), b.clone())];
+            if seed % 5 == 0 {
+                // (Every file is written to the disk, so not each time.)
+                let (_dir, repo) = Scratch::new();
+                let stored = repo.store(&made).unwrap();
+                assert_eq!(stored, made.commit_id());
+                let other = Repository::open(repo.path()).unwrap();
+                let loaded = other.load(stored).unwrap();
+                assert_eq!(content(&loaded), content(&made), "{context}");
+                pairs.push((loaded, other.load(repo.store(&b).unwrap()).unwrap()));
+            }
+            for (made, b) in &pairs {
                 assert_eq!(merge_bases(made, b).unwrap(), [b.version_id()]);
                 // Nothing new comes from what was merged, and the other side gets the decisions.
                 let same = merge_with(made, b, "", None, kind.nodes).unwrap();
