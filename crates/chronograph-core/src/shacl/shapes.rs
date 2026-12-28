@@ -264,7 +264,7 @@ pub(crate) enum Constraint {
     },
     Closed(BTreeSet<Arc<str>>),
     HasValue(Arc<str>),
-    In(Vec<Arc<str>>),
+    In(BTreeSet<Arc<str>>),
     Sparql(Arc<SparqlConstraint>),
 }
 
@@ -1071,7 +1071,8 @@ impl<'g> Compiler<'g> {
             out.push(Constraint::HasValue(v));
         }
         for list in g.objects(node, IN) {
-            out.push(Constraint::In(self.list(node, &list)?));
+            let list = self.list(node, &list)?;
+            out.push(Constraint::In(list.into_iter().collect()));
         }
         Ok(out)
     }
