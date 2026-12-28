@@ -25,6 +25,7 @@ import datetime
 import functools
 import gc
 import importlib.metadata
+import itertools
 import json
 import math
 import os
@@ -585,19 +586,34 @@ def arcs_changed(before: dict[Arc, int], after: dict[Arc, int]) -> list[list[int
     return sorted(lost + [[*arc, None, w] for arc, w in after.items() if arc not in before])  # type: ignore[list-item]
 
 
+def weighed(size: Size, make: Callable[[list[Edit]], Any], versions: list[Any]) -> float:
+    """The KiB that one more version takes. A few small ones do not show in the memory of a process, so there are
+    more of them until they do."""
+    edits = itertools.cycle(scenarios(size, size.versions))
+
+    def grow(amount: float) -> float:
+        start, made = resident(), 0
+        while (grown := resident() - start) < amount:
+            versions.extend(make(next(edits)) for _ in range(made or 1))
+            made = 2 * made or 1
+        return grown / made / 1024
+
+    enough = 100e6 if size.nodes >= 20_000 else 10e6
+    grow(enough / 4)  # what the process has had from the system before is in use now
+    return grow(enough)
+
+
 def kept(size: Size, make: Callable[[list[Edit]], Any], compare: Callable[[Any], Any]) -> Result:
     """Makes all versions, keeps them, and compares each with the first one."""
-    clock, versions, start = Clock(), [], resident()
+    clock, versions, out = Clock(), [], []
     for edits in scenarios(size, size.versions):
         with clock("a version"):
             versions.append(make(edits))
-    memory = (resident() - start) / len(versions) / 1024
-    out = []
     for version in versions:
         with clock("a diff"):
             found = compare(version)
         out.append(found)
-    return out, {**clock.milliseconds(), "a version, KiB": memory}
+    return out, {**clock.milliseconds(), "a version, KiB": weighed(size, make, versions)}
 
 
 @way("versions", "**Chronograph**: a commit", CHRONOGRAPH)
@@ -1856,7 +1872,7 @@ def _(size: Size) -> Result:
         size,
         lambda: sparql.query(graph, PAIRS),
         limited,
-        lambda: {"persons": int(sparql.query(graph, PERSONS).rows[0][0].value)},
+        lambda: {"persons": int(sparql.query(graph, PERSONS).rows[0][0].split('"')[1])},
     )
 
 
