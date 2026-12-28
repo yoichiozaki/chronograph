@@ -302,7 +302,7 @@ fn fold(quads: &Labelled<'_>, keep: impl Fn(&Term, &Quad) -> bool) -> Folds {
 }
 
 /// The triple that `rows`, all the quads of one subject, annotate with attributes and nothing else.
-fn annotation(rows: &[Quad]) -> Option<(Quad, Attrs)> {
+pub(crate) fn annotation(rows: &[Quad]) -> Option<(Quad, Attrs)> {
     let graph = &rows[0].graph;
     let mut target: Option<&Triple> = None;
     let mut attrs = Attrs::new();
@@ -765,23 +765,33 @@ pub(crate) fn reifier(
     attrs: &Attrs,
     taken: impl Fn(&str) -> bool,
 ) -> std::result::Result<Reifier, String> {
-    static REIFIES: OnceLock<Arc<str>> = OnceLock::new();
-    let line = quad.to_nquads();
-    let shown = line.trim_end();
-    if quad.object.nesting() >= MAX_NESTING {
-        return Err(format!(
-            "a triple whose object nests {MAX_NESTING} levels deep cannot have an annotation, \
-             because the triple term of its reifier would be deeper: {shown}"
-        ));
-    }
+    let triples = reifier_triples(quad, attrs)?;
     let mut h = Sha256::new();
-    h.update(line.as_bytes());
+    h.update(quad.to_nquads().as_bytes());
     let base = format!("r{}", &hex(&h.finish())[..32]);
     let mut label = base.clone();
     let mut n = 0;
     while taken(&label) {
         n += 1;
         label = format!("{base}x{n}");
+    }
+    Ok((label.into(), triples))
+}
+
+/// The predicates and objects of the triples that the attributes of a triple's edge stand for,
+/// `rdf:reifies` first. An error if they are no annotation.
+pub(crate) fn reifier_triples(
+    quad: &Quad,
+    attrs: &Attrs,
+) -> std::result::Result<Vec<(Iri, Term)>, String> {
+    static REIFIES: OnceLock<Arc<str>> = OnceLock::new();
+    let shown = || quad.to_nquads().trim_end().to_string();
+    if quad.object.nesting() >= MAX_NESTING {
+        return Err(format!(
+            "a triple whose object nests {MAX_NESTING} levels deep cannot have an annotation, \
+             because the triple term of its reifier would be deeper: {}",
+            shown()
+        ));
     }
     let mut triples: Vec<(Iri, Term)> = Vec::with_capacity(attrs.len() + 1);
     triples.push((
@@ -793,14 +803,15 @@ pub(crate) fn reifier(
         )),
     ));
     for (key, value) in attrs.iter() {
-        let property = key_to_iri(key).map_err(|why| format!("parallel edge {shown}: {why}"))?;
+        let property =
+            key_to_iri(key).map_err(|why| format!("parallel edge {}: {why}", shown()))?;
         let literal = value_to_literal(value).map_err(|why| {
             format!(
-                "attribute {key:?} = {value:?} of {shown} cannot be written as an RDF annotation: \
-                 {why}"
+                "attribute {key:?} = {value:?} of {} cannot be written as an RDF annotation: {why}",
+                shown()
             )
         })?;
         triples.push((Iri::unchecked(property.into()), Term::Literal(literal)));
     }
-    Ok((label.into(), triples))
+    Ok(triples)
 }

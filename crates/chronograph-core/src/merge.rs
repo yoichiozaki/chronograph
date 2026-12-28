@@ -11,6 +11,7 @@ use crate::diff::GraphDiff;
 use crate::error::{AttrTarget, Error, Result};
 use crate::graph::{Graph, Merging, Snapshot, edge_target, node_target};
 use crate::merge_base::incoming;
+use crate::rdf::annotations::{self, Reader};
 use crate::rewrite::merge_again;
 use crate::version::{VersionId, VersionMeta, best_common};
 
@@ -286,10 +287,26 @@ impl Graph {
     /// # Ok::<(), chronograph_core::Error>(())
     /// ```
     pub fn apply_diff_with(&mut self, changes: &GraphDiff, nodes: Nodes) -> Result<()> {
+        if nodes == Nodes::Implied && self.lineage.multi && self.is_directed() {
+            let now = Reader::of_graph(self);
+            let records = changes.edge_attr_changes.iter();
+            let records = records.map(|(u, v, key, before, after)| ([u, v, key], [before, after]));
+            if let Some(settled) = annotations::settle(records, &now, Vec::new()) {
+                let mut changes = changes.clone();
+                settled.put_into(&mut changes, &now);
+                return self.apply_elements(&changes, nodes);
+            }
+        }
+        self.apply_elements(changes, nodes)
+    }
+
+    /// [`Graph::apply_diff_with`] for a change set in which annotations have been settled
+    /// ([`annotations`]), if there are any: element by element.
+    fn apply_elements(&mut self, changes: &GraphDiff, nodes: Nodes) -> Result<()> {
         if self.lineage.multi && !self.unlocked {
             // Parallel edges are records; the projected edges follow from them.
             let plan = self.plan_multi(changes, nodes)?;
-            return self.unlocked(|g| g.apply_diff_with(&plan, nodes));
+            return self.unlocked(|g| g.apply_elements(&plan, nodes));
         }
         let plan = self.plan(changes, nodes)?;
         if !plan.conflicts.is_empty() {
@@ -843,7 +860,7 @@ pub(crate) fn make_merge(
     let explained = incoming.explained && plain;
     let expected = incoming.expected_nodes(ours);
     let mut g = ours.branch();
-    g.apply_diff_with(&incoming.changes(theirs), nodes)?;
+    g.apply_elements(&incoming.changes(ours, theirs), nodes)?;
     let own_nodes = explained.then(|| expected.others(&g.state));
     let merging = Merging {
         version: theirs.inner.meta.clone(),
@@ -933,7 +950,7 @@ pub fn merge_changes(ours: &Snapshot, theirs: &Snapshot) -> Result<GraphDiff> {
 /// itself.
 pub fn merge_changes_with(ours: &Snapshot, theirs: &Snapshot, nodes: Nodes) -> Result<GraphDiff> {
     let incoming = incoming(ours, None, theirs, nodes)?.beyond(ours);
-    let mut changes = incoming.changes(theirs);
+    let mut changes = incoming.changes(ours, theirs);
     if nodes == Nodes::Implied {
         [changes.added_nodes, changes.removed_nodes] = ours.branch().implied_nodes(&changes)?;
     }
