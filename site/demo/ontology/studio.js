@@ -260,9 +260,11 @@ WHERE id(triple) = '<<( <' + clinic + '> <' + axiom + '> <' + registry + '> )>>'
   AND about[$reifies] IS NOT NULL
 OPTIONAL MATCH (reifier)-[named]->(who) WHERE named[$provenance] IS NOT NULL
 OPTIONAL MATCH (reifier)-[rated]->(number) WHERE rated[$confidence] IS NOT NULL
-UNWIND [[edge.attrs.provenance, edge.attrs.confidence], [id(who), id(number)]] AS said
-WITH DISTINCT clinic, registry, said[0] AS curator, said[1] AS confidence, axiom
-WHERE NOT curator IN ['aligner', '"aligner"']
+// An edge holds a text as it is, and a triple leads to a term, in which it has quotes.
+UNWIND [[edge.attrs.provenance, edge.attrs.confidence, 'aligner'],
+        [id(who), id(number), '"aligner"']] AS said
+WITH DISTINCT clinic, registry, said[0] AS curator, said[1] AS confidence, axiom, said[2] AS aligner
+WHERE curator <> aligner
 RETURN clinic, registry, curator, confidence, axiom
 ORDER BY clinic, registry, axiom, curator`,
     params: {

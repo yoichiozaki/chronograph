@@ -950,6 +950,11 @@ check("the examples about curators name them for axioms, wherever the annotation
   assert.deepEqual(compare(), [found + 5, 5]);
   const said = example("cypher", "Correspondences a curator wrote");
   assert.deepEqual(["carol", '"Dora"'].map((who) => said.filter((row) => row[2] === who).map((row) => row[3])), [[0.7], [`"0.5"^^<${XSD}decimal>`, null, null]]);
+  // A name with quotes of its own is not that of the aligner, neither in an edge nor in a triple.
+  for (const more of ['attr:provenance "\\"aligner\\""', '<urn:note> "extra"']) {
+    own.update("sparql", "main", `${PREFIXES}INSERT DATA { <${clinic}Lung> owl:equivalentClass <${registry}quoted> {| ${more} |} }`);
+    assert.equal(example("cypher", "Correspondences a curator wrote").length, said.length + 1, more);
+  }
   // The other example is the standing query, which reads the edges. It says so.
   const [standing] = own.backends().find((b) => b.id === "cypher").examples;
   assert.equal(standing.text, ALIGNMENT_QUERY);
