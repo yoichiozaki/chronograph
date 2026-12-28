@@ -37,13 +37,16 @@ function pairs(flat) {
   return out;
 }
 
+// The states name the damaged lanes and sites that the map draws. It draws no last-mile lanes; `left` tells
+// whether anything is still to be repaired, those included.
+
 /** The network without damage: every lane's goods and nothing missing. The lab makes no report of networks
  * that fall short while they are intact. */
 export function intactState(report, network) {
   return {
     day: 0, unserved: 0, cutOff: 0, lost: 0, short: new Map(),
     goods: applyGoods(new Int32Array(report.geo.lanes.length), report.replay.intact[network]),
-    failed: new Set(), degraded: new Set(), outages: new Set(), isolated: new Set(),
+    failed: new Set(), degraded: new Set(), outages: new Set(), isolated: new Set(), left: false,
   };
 }
 
@@ -67,6 +70,7 @@ export function trackStates(report, rows, network) {
       return {
         day: s.day, unserved: s.unserved, cutOff: s.cut_off, goods, short: pairs(s.short),
         failed: new Set(s.failed), degraded: new Set(s.degraded), outages: new Set(s.outages), isolated: new Set(s.isolated),
+        left: s.failed.length + s.degraded.length + s.outages.length + s.local_failed + s.local_degraded > 0,
       };
     }),
   );
@@ -85,8 +89,8 @@ export function courseStates(report, position, network) {
   const degraded = [...back(e.degraded, c.degraded_until), ...(plan ? pairs(c.plan_degraded) : [])];
   const outages = back(e.outages, c.outages_until);
   const isolated = back(e.isolated_points, plan ? c.isolated_until_after : c.isolated_until).filter(([, k]) => k > 0);
-  const unserved = plan ? c.unserved_after : c.unserved;
-  const steps = new Set([0, days.indexOf(plan ? c.done_after : c.done), ...[...failed, ...degraded, ...outages, ...isolated].map(([, k]) => k)]);
+  const unserved = plan ? c.unserved_after : c.unserved, done = plan ? c.done_after : c.done;
+  const steps = new Set([0, days.indexOf(done), ...[...failed, ...degraded, ...outages, ...isolated].map(([, k]) => k)]);
   for (let k = 1; k <= unserved.length; k++) if ((unserved[k] ?? 0) !== unserved[k - 1]) steps.add(k);
   const left = (elements, k) => new Set(elements.filter(([, until]) => until > k).map(([x]) => x));
   return withLosses(
@@ -95,10 +99,47 @@ export function courseStates(report, position, network) {
       return {
         day: days[k], unserved: unserved[k] ?? 0, goods: null, short: null,
         cutOff: [...cut].reduce((sum, i) => sum + report.geo.sites[i][5], 0),
-        failed: left(failed, k), degraded: left(degraded, k), outages: left(outages, k), isolated: cut,
+        failed: left(failed, k), degraded: left(degraded, k), outages: left(outages, k), isolated: cut, left: days[k] < done,
       };
     }),
   );
+}
+
+// ------------------------------------------------------------------ networks
+
+/** The networks that the map draws: `now`, `plan`, those of the `quarters`, of which the last one is `now`, and of the
+ * planner's `rounds`, which go from `now` to `plan`. Each has a `name`; its lanes with their `capacity` and `minutes`,
+ * null for a lane that is not there; and its sites, whether they are `present`, with their `demand` and `production`.
+ * The report has today's network and change sets, which lead back to every quarter and on to every round. */
+export function networks(report) {
+  const { geo } = report;
+  const lane = new Map(geo.lanes.map(({ u, v }, i) => [`${u}|${v}`, i]));
+  const site = new Map(geo.sites.map(([id], i) => [id, i]));
+  const now = {
+    name: "current network",
+    lanes: geo.lanes.map(({ capacity, minutes }) => ({ capacity, minutes })),
+    sites: geo.sites.map(([id, , , , , demand, present]) => ({ present: Boolean(present), demand, production: geo.production[id] ?? 0 })),
+  };
+  /** The other end of a change set, from the network before it or, with `back`, after it. */
+  const follow = (network, changes, name, back = false) => {
+    const [lanes, sites] = [[...network.lanes], [...network.sites]];
+    const set = (list, i, values) => (list[i] = { ...list[i], ...values });
+    for (const [kind, u, v, before, after, minutes] of changes.rows) {
+      const value = back ? before : after, i = lane.get(`${u}|${v}`);
+      if (kind === "supply") set(sites, site.get(v), { production: value ?? 0 });
+      else if (kind === "demand") set(sites, site.get(u), { demand: value ?? 0 });
+      else if (i === undefined) continue; // the map has no lanes of the last mile
+      else if (kind === "capacity" || kind === "minutes") set(lanes, i, { [kind]: value });
+      else set(lanes, i, { capacity: value, minutes: value == null ? null : minutes });
+    }
+    for (const id of changes.added_sites) set(sites, site.get(id), { present: !back });
+    for (const id of changes.removed_sites) set(sites, site.get(id), { present: back });
+    return { name, lanes, sites };
+  };
+  const quarters = [now], rounds = [now];
+  for (let i = report.quarters.length - 1; i > 0; i--) quarters.unshift(follow(quarters[0], report.quarters[i].changes, `network of ${report.quarters[i - 1].label}`, true));
+  report.plan.changes.forEach((changes, i, { length }) => rounds.push(follow(rounds[i], changes, i + 1 < length ? `network of round ${i + 1}` : "network with the plan")));
+  return { now, plan: rounds.at(-1), quarters, rounds };
 }
 
 // ------------------------------------------------------------------ timelines
@@ -128,7 +169,7 @@ export function yearTimeline(report, id) {
   const months = report.replay.month_days;
   const year = months.reduce((a, b) => a + b, 0);
   const end = Math.max(year, ...NETWORKS.map((n) => tracks[n].at(-1).day));
-  const timeline = { kind: "year", id, end, year, tracks, strikes, segments: [], intact: intactStates(report), source: y };
+  const timeline = { kind: "year", id, end, year, tracks, strikes, segments: [], intact: intactStates(report), goods: true, source: y };
   let day = 0;
   const run = (to) => timeline.segments.push({ type: "run", from: day, to, seconds: ((to - day) / year) * YEAR_SECONDS });
   for (const strike of strikes) {
@@ -147,11 +188,13 @@ export function yearTimeline(report, id) {
 
 /** One main event: the intact network, the strike, then the recovery until the last repair.
  * `goods` tells whether the report knows the goods all along: it does for the worst events of all and
- * of every hazard, and for those that damage nothing, which leave the goods as they were. */
+ * of every hazard, and for those that damage neither network, which leave the goods as they were. An event
+ * can spare today's network and hit a lane that only the plan has. */
 export function eventTimeline(report, position) {
   const e = named(report.events.columns, report.events.rows[position]);
   const full = report.replay.events[String(e.id)];
-  const harmless = !(e.failed.length + e.degraded.length + e.outages.length + e.local_failed + e.local_degraded);
+  const course = named(report.replay.course_columns, report.replay.courses[position]);
+  const harmless = !course.done && !course.done_after;
   const intact = intactStates(report);
   const tracks = Object.fromEntries(
     NETWORKS.map((n) => [n, full ? trackStates(report, full[n], n) : courseStates(report, position, n)]),
@@ -373,14 +416,15 @@ export function repairText(report, before, after) {
   if (back("outages")) parts.push(`${plural(back("outages"), "site")} reopened`);
   const repairs = parts.length ? `${parts.join(", ")}. ` : "Local repairs. ";
   if (after.unserved) return `${repairs}Still ${missing(report, after)}`;
-  const left = after.failed.size + after.degraded.size + after.outages.size;
-  if (before.unserved) return `${repairs}Everything arrives again${left ? "; repairs go on" : ""}.`;
-  return repairs + (left ? "Every delivery arrives; repairs go on." : "Everything is repaired.");
+  const local = !(after.failed.size + after.degraded.size + after.outages.size);
+  const more = after.left ? `; ${local ? "local " : ""}repairs go on` : "";
+  if (before.unserved) return `${repairs}Everything arrives again${more}.`;
+  return repairs + (more ? `Every delivery arrives${more}.` : "Everything is repaired.");
 }
 
 /** One sentence for what the map shows at a position. */
 export function caption(report, timeline, network, where) {
-  if (where.segment.type === "before") return "Goods flow from the plants to every customer.";
+  if (where.segment.type === "before") return timeline.goods ? "Goods flow from the plants to every customer." : "Every delivery arrives.";
   if (where.strike && where.progress < 1) return where.strike.events.map((e) => e.label).join(" · ");
   const states = timeline.tracks[network];
   const state = stateAt(timeline, network, where);

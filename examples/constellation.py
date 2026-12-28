@@ -281,14 +281,14 @@ def fingerprint(net: Constellation, steps: int) -> dict[str, object]:
 
 
 class OldTable:
-    """A route table that is computed every `period` seconds and used until the next time. Tables belong
-    to versions, as on the page of the demo: a version that lasts from before the moment at which one is due
-    until after it keeps the table that it had, and the new one comes into use with the next change."""
+    """A route table that is computed every `period` seconds and used until the next time, on one line of
+    versions. It belongs to them, as on the page of the demo: a version has the table that was due last when
+    it was made. So one that lasts from before the moment at which a table is due until after it keeps the
+    table that it had, and the new one comes into use with the next change, however often somebody looks."""
 
     def __init__(self, period: int) -> None:
         self.period = period
-        self.due = 0  # µs, when `newest` was computed
-        self.newest: dict[str, str] = {}
+        self.due = -1  # µs, when the table in use was due
         self.next: dict[str, str] = {}
         self.cuts: list[int] = []  # how many cities were cut off, at every look
         self.longer = self.asked = 0
@@ -297,13 +297,18 @@ class OldTable:
     def cut(self) -> int:
         return sum(self.cuts)
 
-    def look(self, seconds: float, now: cg.Snapshot, routes: cg.Paths, cities: Sequence[City]) -> None:
-        """Follows the old routes of all cities through the network of this moment, `now`, the version that
-        the last change made."""
-        if seconds % self.period == 0:
-            self.due, self.newest = round(seconds * 1_000_000), cg.sssp(now, routes.source).tree()
-        if (now.timestamp or 0) >= self.due:
-            self.next = self.newest
+    def look(self, now: cg.Snapshot, routes: cg.Paths, cities: Sequence[City]) -> None:
+        """Follows the old routes of all cities through the network `now`, the last version of its moment.
+        Their table is computed for the version at which it was due, which is found in the history of `now`:
+        look before that is cut."""
+        made = now.timestamp or 0
+        due = made - made % (self.period * 1_000_000)
+        if due != self.due:
+            then = now.as_of(due)
+            if then is None:
+                raise ValueError(f"the history of this version starts after {due} µs, when its table was due")
+            self.next = cg.sssp(then, routes.source).tree()
+            self.due = due if made > due else -1  # other changes may follow in that very microsecond
         self.cuts.append(0)
         for city in cities:
             node, latency = city.name, 0
@@ -345,7 +350,7 @@ def main(argv: list[str] | None = None) -> int:
     others = [c for c in cities if c.name != args.source]
     tables = [OldTable(period) for period in (1, 5, 15, 60) if period <= args.seconds]
     for table in tables:
-        table.look(0, now, routes, others)
+        table.look(now, routes, others)
 
     moment = args.seconds * 1_000_000 // 2  # µs: the middle of the run, to go back to at the end
     past = now
@@ -360,13 +365,13 @@ def main(argv: list[str] | None = None) -> int:
             rebuilt += routes.mode == "rebuild"
         busy += time.perf_counter() - started
         versions += len(events)
+        for table in tables:
+            table.look(now, routes, others)
         if step * STEP % STRETCH == 0:  # keep the memory bounded: only `past` holds a finished history
             past = version_at(moment, now, past)
             now = now.without_history()
             routes = routes.at(now)
             graph = now.branch()
-        for table in tables:
-            table.look(step / 4, now, routes, others)
 
     started = time.perf_counter()
     for _ in range(20):

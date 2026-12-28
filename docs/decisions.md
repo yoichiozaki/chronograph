@@ -1762,6 +1762,73 @@ order.
       action, and the focus goes to the same control, to what takes its place, or to the heading. Wide
       tables scroll in frames, which are stops for Tab only while there is something to scroll. Rejected:
       updating views in place (much more code for the same effect) and pages of their own for phones.
+
+    The fourth review found places in the Resilience Lab where two parts still told different stories, or
+    where a small report had not been thought of.
+
+    - **A replay says what the report has of it (#643).** The *Replay* view explained dots of goods and red
+      regions that miss deliveries, whatever it played. A run can leave out the goods of single events.
+      Then the map has the customers that are cut off, and nothing of the 118 pallets a day that the
+      remaining lanes could not carry. The *Events* view knew that. Legend, both views and the caption go
+      by the one property of a replay that tells whether its goods are there. Rejected: routing the worst
+      event of each hazard in every run (`--replay-per-kind 0` asks for the opposite).
+    - **An event is harmless if both networks say so (#673).** What damages nothing leaves the goods as
+      they were, so the page lets them flow on. It asked today's network alone. With other parameters an
+      earthquake can hit nothing but a lane that the plan has added, and 50 pallets a day went over it for
+      the 60 days for which it was cut. The day of the last repair on each network decides now, which is
+      day 0 without damage. Rejected: goods on the network that was spared (the sentences about a replay
+      would depend on the network on display); hiding the goods of failed lanes in the drawing (all others
+      would still be those of an intact network).
+    - **Everything is repaired when the last lane is (#674).** The map draws trunk and depot lanes, and
+      those of the last mile are repaired unseen. The captions took a map without damage for the end of all
+      repairs, 425 times in the shipped report and up to 23 days too early, and told of another repair
+      afterwards. A state knows now whether anything is left to repair, and until then the caption says
+      that local repairs go on. Rejected: drawing the last mile (two lanes for each of 1,282 delivery
+      points); speaking of visible lanes only (whoever watches wants to know whether it is over).
+    - **Years that share a bar have their names one above the other (#644).** The chart of the simulated
+      years names the typical, the bad and the disaster year above the bar that counts them. With one or
+      two simulated years they share a bar, and the names were written over each other. The chart grows by
+      a line for each further name, so all bars keep their scale. Rejected: one label for the bar (as wide
+      as three names, and the first bar stands at the edge of the chart).
+    - **What `Params` takes, the command line takes (#657).** The page gives the command that makes its
+      report again. From Python, a seed of 0.5 or a count of `True` made a report whose command was
+      refused. Such values are a `ValueError` now, before anything runs, and so are wrong types, which
+      ended in a traceback later. Rejected: turning them into integers (0.5 is no seed, and a report states
+      what was asked for); a command line that takes more (the seed goes into integer arithmetic).
+    - **What differs from run to run has one definition (#658).** The guide promised the same report for
+      the same parameters, but for the timings. A version ID begins with the number of its lineage in the
+      process, so a second run in a notebook has other IDs everywhere. The tests knew that and took both
+      out before they compared. That function belongs to the lab now, `comparable`, and the guide names it.
+      Rejected: IDs of the report's own (the page shows those of the engine); a new count for each run (the
+      number belongs to the process, which may hold other graphs).
+    - **A rate has the digits that it is right to (#670).** The weight of an event is a rounded product,
+      and a rate is a sum of weights. Two typhoons that each come once in four years came
+      0.49999999999999994 times a year, which is less than once in two years, so the two-year loss was the
+      next one in the list. Of 117 sums that are a threshold by definition, 54 missed it. Rates have 12
+      digits now, on both sides of the comparison: more than the model can tell apart, and fewer than the
+      rounding reaches. A test compares them with exact fractions. Rejected: fractions in the lab (the
+      weights of earthquakes are irrational, so a rounding would be left); a tolerance in the comparison
+      only (the report's curve would keep the 0.49999999999999994, and whoever reads it the mistake).
+    - **The chart has every step that the table knows (#669).** The report kept every second point of the
+      exceedance curve, with five decimals, and the page drew steps between them: a 100-year loss of
+      215,987 pallet-days above a table that says 249,494, and 41,035 instead of 47,850 with the plan. It
+      keeps all of them now, 347 and 322, with the digits of their rates, and is 1% larger for it. The
+      browser check reads the loss of every return period from the line that is drawn. Rejected: keeping
+      the steps around the periods of the table only (between them the chart would be as wrong, and nobody
+      would notice); calling the chart approximate (it shows a few hundred numbers).
+    - **The map has the network whose goods it shows (#667).** It knew today's network only. In the
+      *History* view a ferry was missing in the two quarters in which it still carried 489 pallets a day,
+      and a depot in all five that it had left, while another depot and a plant stood there before they
+      opened. With the plan, its stock point in Okinawa was no plant, and the tooltip of a road that it
+      widens had the capacity of today. The report has today's network and the change sets of all quarters
+      and of the projects in the plan, each with all that it takes to follow it in either direction, and
+      the page follows them to the network of a view. A test does so between the versions themselves.
+      Pointing at a project shows it on the whole plan, and then the round on the clock comes back. The box
+      of a lane says that its figures are today's. Damage is drawn over what the plan has built (406 of the
+      2,000 events cut or slow a new lane, and it stayed green), and a sea route that is slowed or goes is
+      dashed as in the legend. Rejected: a list of lanes and sites for each of these networks in the report
+      (226 and 1,420, of which a few differ); the capacity histories of the lanes, which the report has as
+      well (they know nothing of depots, plants and transit times).
 92. **A call can be stopped anywhere, and nothing shows that it was (0.5, #411).** Ctrl+C had to wait for
     the end of a native call, and a server had no way to give one up. Hundreds of functions, most of which
     cannot fail, would have needed a parameter and an error path for it.
@@ -2959,6 +3026,36 @@ order.
        by the page's rule now, 13.6% instead of 13.3% for a table of 15 seconds. Both languages check the same
        list of 241 counts, and the guide's table is compared with what the example prints. Rejected: calling
        them two policies (the guide offers the example as the page's measurement).
+
+     The fourth review found that some of these rules did not hold everywhere.
+
+     - **What an old table says does not depend on who looks (#645).** The example computed a table when
+       somebody looked at the very moment at which it was due, and put it to use at a later look. After a
+       look that came too late there was none, and a look when the next one was due replaced the one that
+       still waited. The bundled run looks four times per second at 1,700 changes, so its figures were
+       right; whoever looked only when a table was due found 57 cities cut off after 30 seconds instead of
+       28. Now the time of the version says which table it has, and `as_of` finds the version for which that
+       is computed; `look` is not told the time any more. The history has to reach back to that version, so
+       the example looks before it cuts its history, and a table that nobody can know any more is an error.
+       Rejected: only putting the waiting table to use before the next one is computed (a look that misses
+       the moment would still find none); showing every version to the tables (a call per change, in the
+       loop that is timed).
+     - **A way that is only drawn is no route (#646).** An old table keeps the way to a city that is cut
+       off, so that the page can draw it in red. It was in the field of the routes, and every reader had to
+       know that. *Cut the first hop* did not: it reported a satellite that had failed before, let the
+       network run on, and began a new branch, which had forgotten the rest of the storm. The list of the
+       page did not either and counted hops beside "cut off". The field has a route or nothing now, in every
+       mode, and what is left to draw has one of its own. Rejected: asking in the worker whether the route
+       is whole (the next reader would have to ask again). The other way to lose the rest of a storm was to
+       take out a satellite that it had reached before the click: nothing changes then, because nothing is
+       left to lose.
+     - **The launch is a version, too (#676).** The page counted the changes that are kept, and called them
+       the versions that can be opened. The launch has the number 0 and can be opened like the others. So
+       the count was one too low until the launch was too old, and a page that waits for somebody to press
+       play offered 0 versions while it showed one. It counts the numbers that can be opened now. The
+       versions made so far have the launch among them as well, or more could be opened than there were.
+       Rejected: a note "besides the launch" (the count stands in three places, one of which has no room for
+       it).
 109. **Evidence says how it was made, and a check comes to its end (second review of 0.5: #486, #487,
      #499–#501, #505, #506, #513, #514, #519, #520, #525, #526, #530; third: #577, #581–#584, #595, #596,
      #602; fourth: #640–#642).** The checks that decision 89 had

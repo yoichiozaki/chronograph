@@ -48,8 +48,8 @@ goods back. Dots are the goods on their way, more and bigger ones for more palle
 - **What can be played.** The worst typhoon, earthquake, flood and snowfall; three whole years
   (a typical one, one that only one year in ten exceeds, and one that only one in a hundred
   exceeds); any of the 2,000 events in the *Events* view; the two years of network changes in the
-  *History* view, quarter by quarter; and the investment plan in the *Plan* view, project by
-  project.
+  *History* view, quarter by quarter, each on the map of its time; and the investment plan in the
+  *Plan* view, project by project.
 - **Today or with the plan.** The time axis draws the undelivered demand of both networks, and a
   table counts both. The switch below the axis shows either network on the map: with the plan, the
   regions that would go short today are green, with the pallets they get.
@@ -163,7 +163,11 @@ its timestamp. The change set is the `diff` between the two days, applied with `
 flow and path indexes follow with `at()`, and the network of any day is `as_of(day)`. The same is
 done for single events: 63 with their goods (the 40 worst of all and the 15 worst of each hazard, by
 the demand that is unserved on the day), and for all others the report holds the *course* of the event,
-the checkpoint at which every element comes back, from which the page replays them without goods.
+the checkpoint at which every element comes back, from which the page replays them without goods. Such a
+replay counts all demand that does not arrive, but its map has only the customers that are cut off, not the
+regions that go short because the remaining lanes are full. The page says so in every view; in a run with
+`--top-events 0 --replay-per-kind 0` that is every event with damage. One that damages neither today's
+network nor the plan's leaves the goods as they were.
 
 **Goods.** A maximum flow is not unique, and the incremental index vouches only for its value. To
 have something to look at, every state of a replay is solved a second time from scratch: a
@@ -180,10 +184,13 @@ with no path from any plant; *lead time* is the demand-weighted distance from th
 2,000 equally likely events (expected value, percentiles, worst case, share of events with any
 loss). The *expected annual loss* (EAL) is the annual-weighted total of the lost pallet-days of a
 stratified sample, with its standard error; the *exceedance curve* gives, for every loss, the rate
-of events a year that lose at least as much, and a *return level* the loss exceeded once in so many
-years on average. The number of *fragments* after an event is derived from `Paths.diff`: every
-node a plant still reaches is in the fragment of `SRC`, so the others are the components of the
-nodes the event cut off, labelled in time proportional to the part cut off.
+of events a year that lose at least as much, and a *return level* is the largest loss that events
+reach at least once in so many years on average. Rates are sums of rounded weights and count with 12
+digits: two typhoons that each come once in four years are one in two years. The report has every
+step of the curve, so the chart on the page and the table of return levels below it tell the same
+losses. The number of *fragments* after an event is derived from `Paths.diff`: every node a plant
+still reaches is in the fragment of `SRC`, so the others are the components of the nodes the event
+cut off, labelled in time proportional to the part cut off.
 
 **Critical lanes** ([`cuts.py`](../examples/resilience_lab/cuts.py)). A maximum flow can have many
 minimum cuts; they lie between the *minimal* one (the nodes the source reaches in the residual
@@ -203,7 +210,9 @@ Two pairs are mutually exclusive because they change the same lanes differently.
 a small `--density`, some quarters would leave customers short before anything has happened: a depot
 closes, and the feeders of the next one are too thin for the points that move there. Such a quarter also
 widens the lanes in the way, those of the minimum cut, by what is missing, in the same commit, and its
-note says so. The default parameters need none of that.
+note says so. The default parameters need none of that. The report has the network of the last quarter,
+which is today's, and the change sets of all quarters and of the projects in the plan. From these the page
+finds the network whose goods it shows: that of a quarter, today's, or the one with the plan.
 
 **Planner** ([`planning.py`](../examples/resilience_lab/planning.py),
 [`lab.py`](../examples/resilience_lab/lab.py)). The planner minimises the EAL on a stratified
@@ -493,13 +502,16 @@ branch-and-bound search may evaluate per budget; 0 skips it, and a search that h
 upper bound of the greedy gap instead of a proof), `--replay-years` (simulated years from which the shown
 ones are picked) and `--replay-per-kind` (events of each hazard replayed with their goods, besides those;
 events without a loss are not among them). A value out of range is a usage error that names the option,
-and nothing is run or written; `Params` refuses the same values with a `ValueError`. The *Engine* view of
-the page gives the command with all of them. The report is a JSON document with the sections `meta`,
+and nothing is run or written. `Params` refuses the same values with a `ValueError`, and what is no number
+of the right kind, such as a seed of 0.5 or `True`: the *Engine* view of the page gives the command with all
+of them, and that must make the report again. The report is a JSON document with the sections `meta`,
 `geo`, `network`, `quarters`, `risk`, `events` (one compact row per event, plus index statistics and the
 recovery of the worst events), `annual`, `plan`, `families` (the product families of the reference
 events), `replay` (the states of the replayed years and events with their goods, and the course of every
-event) and `engine`; it is deterministic for given parameters except for the timings. The full run takes
-just under two minutes, almost half of it for the product families and a quarter for the replays.
+event) and `engine`. Reports with the same parameters differ in their timings, and in their version IDs if
+one process made them: the first number of an ID counts the graphs that the process has created.
+`resilience_lab.lab.comparable(report)` leaves both out, so that two reports can be compared. The full run
+takes just under two minutes, almost half of it for the product families and a quarter for the replays.
 
 The page is plain JavaScript without dependencies ([`site/demo/resilience`](../site/demo/resilience/)):
 `report.js` reads the report with every digit of its integers, `timeline.js` turns it into timelines,

@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import math
 import random
+import sys
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 
@@ -242,9 +243,11 @@ def _jitter(rng: random.Random, lat: float, lon: float, sigma: float) -> tuple[f
 
 
 def check_density(density: float) -> None:
-    """``ValueError`` unless ``density`` is a positive finite number."""
-    if not (math.isfinite(density) and density > 0):
-        raise ValueError(f"density must be a positive finite number, got {density}")
+    """``ValueError`` unless ``density`` is a positive finite number; ``True`` is none, and neither is
+    an ``int`` beyond the largest ``float``."""
+    number = isinstance(density, int | float) and not isinstance(density, bool)
+    if not (number and 0 < density <= sys.float_info.max):
+        raise ValueError(f"density must be a positive finite number, got {density!r}")
 
 
 def generate(seed: int = 7, *, density: float = 1.0) -> tuple[Network, Counters]:
