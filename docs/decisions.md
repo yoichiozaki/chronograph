@@ -3424,3 +3424,6 @@ order.
        on all 6,815 merges of 60 histories and on all 62,803 merges of 350 histories, 4,345 of these with
        several bases. In 1,415 of the latter, an annotation comes, goes or moves otherwise than edge by
        edge. The full profile runs 400 histories of each.
+     - **What it costs (#687).** A merge of versions whose triples have no annotation or one takes as long as
+       before (20 ms for 5,000 new triples). It looks at every reifier of the triples that it concerns, so
+       5,000 triples with two annotations each take 0.22 s instead of 0.13 s.
