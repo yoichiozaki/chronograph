@@ -1,0 +1,184 @@
+"""JSON-LD 1.1 in the installed package, including both directions across rdflib."""
+
+from __future__ import annotations
+
+import json
+import random
+import unittest
+import warnings
+from pathlib import Path
+from typing import Any
+
+import chronograph as cg
+from _cases import some
+from chronograph import rdf
+
+try:
+    import rdflib
+    import rdflib.compare
+except ImportError:  # pragma: no cover - requirements-test.txt installs rdflib
+    rdflib = None  # type: ignore[assignment]
+
+EX = "https://example.org/"
+REMOTE = EX + "terms/context"
+CONTEXTS: dict[str, rdf.JsonLdContext] = {
+    REMOTE: {"@context": {"@import": "base", "label": "urn:name"}},
+    EX + "terms/base": '{"@context":{"label":"urn:old","score":"urn:score"}}',
+}
+
+
+class Documents(unittest.TestCase):
+    def test_offline_contexts_paths_and_named_graphs(self) -> None:
+        doc = '{"@context":"terms/context","@id":"g","@graph":[{"@id":"a","label":"Ann","score":2}]}'
+        quads = [
+            rdf.Quad(EX + "a", "urn:name", '"Ann"', EX + "g"),
+            rdf.Quad(EX + "a", "urn:score", f'"2"^^<{rdf.XSD}integer>', EX + "g"),
+        ]
+        self.assertEqual(rdf.parse_dataset(doc, "json-ld", base=EX, contexts=CONTEXTS), quads)
+        s = rdf.parse(doc.encode(), "APPLICATION/LD+JSON", contexts=CONTEXTS, base=EX, message="api")
+        self.assertEqual((s.message, rdf.graphs(s)), ("api", [EX + "g"]))
+        self.assertEqual(sorted(rdf.quads(s)), quads)
+        self.assertEqual(
+            rdf.canonicalize(doc, "JSONLD", base=EX, contexts=CONTEXTS),
+            f'<{EX}a> <urn:name> "Ann" <{EX}g> .\n<{EX}a> <urn:score> "2"^^<{rdf.XSD}integer> <{EX}g> .\n',
+        )
+        path = (
+            Path(__file__).resolve().parents[2]
+            / "crates/chronograph-core/tests/data/w3c-jsonld/json-ld-api/toRdf/0001-in.jsonld"
+        )
+        expected = path.with_name("0001-out.nq").read_text(encoding="utf8")
+        self.assertEqual(rdf.serialize(rdf.parse(path), "nq"), expected)
+        with self.assertRaisesRegex(cg.RdfSyntaxError, REMOTE):
+            rdf.parse(doc, "jsonld", base=EX)
+        with self.assertRaisesRegex(cg.RdfSyntaxError, EX + "terms/base"):
+            rdf.parse(doc, "jsonld", base=EX, contexts={REMOTE: CONTEXTS[REMOTE]})
+
+    def test_versions_and_atomic_failure(self) -> None:
+        doc = '{"@id":"urn:a","label":"Ann","score":1}'
+        s = rdf.parse(doc, "jsonld", expand_context=REMOTE, contexts=CONTEXTS)
+        work = s.branch()
+        rdf.load_into(work, doc.replace("1", "2"), "jsonld", expand_context=REMOTE, contexts=CONTEXTS)
+        changed = work.commit("changed")
+        self.assertEqual(cg.diff(s, changed).removed_nodes, [rdf.literal(1)])
+        self.assertEqual(cg.diff(s, changed).added_nodes, [rdf.literal(2)])
+        for _ in range(2):
+            rdf.append_into(work, '{"label":"Ben"}', "jsonld", expand_context=[{"label": "urn:name"}])
+        for method in (rdf.load_into, rdf.append_into):
+            with self.assertRaisesRegex(cg.RdfSyntaxError, "invalid @id value"):
+                method(work, '[{"urn:p":"x"},{"@id":123}]', "jsonld")
+            with self.assertRaisesRegex(cg.RdfSyntaxError, "cyclic IRI mapping"):
+                method(work, doc, "jsonld", expand_context={"a": "b", "b": "a"})
+            with cg.cancellation() as token:
+                token.cancel()
+                with self.assertRaises(cg.ComputationCancelledError):
+                    method(work, doc, "jsonld", contexts=CONTEXTS, expand_context=REMOTE)
+        combined = work.commit()
+        labels = [q.subject for q in rdf.triples(combined) if q.object == '"Ben"']
+        self.assertEqual((len(set(labels)), len(rdf.triples(combined))), (2, 4))
+
+    def test_writer_options_and_direction(self) -> None:
+        s = rdf.parse('<urn:s> a <urn:C>; <urn:p> 1, true, "01"^^<urn:code> .', "ttl")
+        ordinary = json.loads(rdf.serialize(s, "jsonld"))[0]
+        self.assertEqual(ordinary["@type"], ["urn:C"])
+        self.assertIn({"@value": "1", "@type": rdf.XSD + "integer"}, ordinary["urn:p"])
+        output = rdf.serialize(s, "json-ld", use_native_types=True, use_rdf_type=True)
+        node = json.loads(output)[0]
+        self.assertEqual(node[rdf.RDF + "type"], [{"@id": "urn:C"}])
+        self.assertCountEqual(
+            [json.dumps(v, sort_keys=True) for v in node["urn:p"]],
+            ['{"@value": 1}', '{"@value": true}', '{"@type": "urn:code", "@value": "01"}'],
+        )
+        doc = '{"@id":"urn:s","urn:p":{"@value":"a","@language":"en","@direction":"rtl"}}'
+        modes: tuple[rdf.RdfDirection, ...] = ("i18n-datatype", "compound-literal")
+        for direction in modes:
+            s = rdf.parse(doc, "jsonld", rdf_direction=direction)
+            node = json.loads(rdf.serialize(s, "jsonld", rdf_direction=direction))[0]
+            self.assertEqual(node["urn:p"], [json.loads(doc)["urn:p"]])
+            if direction == "i18n-datatype":
+                self.assertEqual(rdf.triples(s)[0].object, '"a"^^<https://www.w3.org/ns/i18n#en_rtl>')
+            else:
+                self.assertEqual(len(rdf.triples(s)), 4)
+
+    def test_bad_options_and_syntax(self) -> None:
+        doc = '\ufeff{"🍏": 1,\r\n "x": ]}'
+        with self.assertRaises(cg.RdfSyntaxError) as raised:
+            rdf.parse(doc, "jsonld")
+        e = raised.exception
+        self.assertEqual((e.line, e.column, e.offset), (2, 7, doc.encode().index(b"]")))
+        with self.assertRaisesRegex(cg.RdfSyntaxError, "duplicate key"):
+            rdf.parse(r'{"urn:p":1,"urn:\u0070":2}', "jsonld")
+        bad: Any = 3
+        for contexts in (bad, {REMOTE: bad}, {bad: "{}"}):
+            with self.assertRaises(TypeError):
+                rdf.parse("{}", "jsonld", contexts=contexts)
+        with self.assertRaisesRegex(cg.InvalidValueError, "JSON-LD"):
+            rdf.parse("", "trig", contexts=CONTEXTS)
+        unknown: Any = "wrong"
+        with self.assertRaisesRegex(cg.InvalidValueError, "rdf_direction"):
+            rdf.parse("{}", "jsonld", rdf_direction=unknown)
+        s = rdf.parse("", "nt")
+        with self.assertRaises(TypeError):
+            rdf.serialize(s, "jsonld", use_rdf_type=bad)
+        with self.assertRaisesRegex(cg.InvalidValueError, "JSON-LD"):
+            rdf.serialize(s, "ttl", use_native_types=True)
+        with self.assertRaisesRegex(cg.InvalidValueError, "JSON-LD"):
+            rdf.canonicalize(s, contexts=CONTEXTS)
+        for term in ('"hello"@en--ltr', "<<( <urn:s> <urn:p> <urn:o> )>>"):
+            with self.assertRaisesRegex(cg.InvalidValueError, "JSON-LD 1.1"):
+                rdf.serialize(rdf.parse(f"<urn:x> <urn:y> {term} .", "nt"), "jsonld")
+
+    def test_context_objects_are_bounded_before_encoding(self) -> None:
+        context: dict[str, object] = {}
+        context["cycle"] = context
+        with self.assertRaisesRegex(cg.InvalidValueError, "nesting"):
+            rdf.parse("{}", "jsonld", expand_context=context)
+        tree: list[object] = ["x" * 8192]
+        for _ in range(30):
+            tree = [tree, tree]
+        with self.assertRaisesRegex(cg.LimitExceededError, "context conversion"):
+            rdf.parse("{}", "jsonld", expand_context=tree)
+
+
+@unittest.skipIf(rdflib is None, "rdflib is not installed")
+class AgainstRdflib(unittest.TestCase):
+    def test_compact_input_and_each_others_writing(self) -> None:
+        # rdflib uses native numbers even with use_native_types=False; only
+        # canonical integers and booleans here, not doubles or padded numerals.
+        context = {
+            "@vocab": EX,
+            "link": {"@type": "@id"},
+            "tags": {"@container": "@list"},
+            "name": {"@language": "en"},
+        }
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", "ConjunctiveGraph is deprecated", DeprecationWarning)
+            for seed in range(some(80)):
+                rng = random.Random(seed)
+                ids = [EX + str(i) for i in range(4)] + ["_:b", "_:abc"]
+                nodes = [
+                    {
+                        "@id": node,
+                        "@type": "Item",
+                        "name": rng.choice(['x"y', "naïve", "東京", "A\nB"]),
+                        "link": rng.sample(ids, 2),
+                        "tags": rng.sample(["one", "two", "三", "😃"], rng.randrange(4)),
+                        "count": rng.randint(-10000, 10000),
+                        "active": bool(rng.getrandbits(1)),
+                    }
+                    for node in rng.sample(ids, rng.randrange(1, 7))
+                ]
+                document = json.dumps({"@context": context, "@graph": nodes})
+                expected = rdflib.Graph().parse(data=document, format="json-ld")
+                snapshot = rdf.parse(document, "jsonld")
+                with self.subTest(seed=seed):
+                    self.assertTrue(rdflib.compare.isomorphic(expected, rdf.to_rdflib(snapshot)))
+                    written = rdf.serialize(snapshot, "jsonld")
+                    read_back = rdflib.Graph().parse(data=written, format="json-ld")
+                    self.assertTrue(rdflib.compare.isomorphic(expected, read_back))
+                    # Its writer starts at IRIs and unreferenced blanks. Give it an
+                    # entry point even into disconnected cycles of blank subjects.
+                    for subject in list(expected.subjects(rdflib.RDF.type, rdflib.URIRef(EX + "Item"))):
+                        if isinstance(subject, rdflib.BNode):
+                            expected.add((rdflib.URIRef(EX + "index"), rdflib.URIRef(EX + "entry"), subject))
+                    imported = rdf.parse(expected.serialize(format="json-ld"), "jsonld")
+                    self.assertTrue(rdflib.compare.isomorphic(expected, rdf.to_rdflib(imported)))

@@ -5,6 +5,7 @@
 use std::collections::{BTreeSet, HashMap};
 
 use chronograph_core as core;
+use core::rdf::jsonld::{Options as JsonLd, RdfDirection};
 use core::rdf::{
     self, BaseDirection, CanonicalOptions, Dataset, Format, Graphs, HashAlgorithm, Iri, Literal,
     ParseOptions, Prefixes, Quad, RdfQuad, RdfView, Term, TermRef, Triple,
@@ -40,7 +41,7 @@ fn invalid(message: String) -> PyErr {
 fn format_arg(name: &str) -> PyResult<Format> {
     Format::from_name(name).ok_or_else(|| {
         invalid(format!(
-            "unknown RDF format {name:?} (expected \"ntriples\", \"nquads\", \"turtle\" or \"trig\")"
+            "unknown RDF format {name:?} (expected \"ntriples\", \"nquads\", \"turtle\", \"trig\" or \"jsonld\")"
         ))
     })
 }
@@ -69,6 +70,37 @@ fn options(base: Option<String>, work_limit: Option<u64>) -> ParseOptions {
     ParseOptions { base, work_limit }
 }
 
+type JsonLdRead = (Vec<(String, String)>, Option<String>, Option<String>);
+
+fn direction(format: Format, name: Option<&str>) -> core::Result<Option<RdfDirection>> {
+    if format != Format::JsonLd {
+        return Err(core::Error::InvalidArgument(
+            "JSON-LD options require the jsonld format".into(),
+        ));
+    }
+    name.map(RdfDirection::parse).transpose()
+}
+
+fn jsonld(format: Format, ld: Option<JsonLdRead>) -> core::Result<Option<JsonLd>> {
+    let Some((contexts, expand_context, mode)) = ld else {
+        return Ok(None);
+    };
+    let mut options = JsonLd {
+        expand_context,
+        rdf_direction: direction(format, mode.as_deref())?,
+        ..JsonLd::default()
+    };
+    for (url, text) in contexts {
+        core::cancel::poll();
+        if options.contexts.insert(url, text).is_some() {
+            return Err(core::Error::InvalidArgument(
+                "duplicate JSON-LD context URL".into(),
+            ));
+        }
+    }
+    Ok(Some(options))
+}
+
 fn prefixes_arg(prefixes: Vec<(String, String)>) -> PyResult<Prefixes> {
     let mut p = Prefixes::new();
     for (prefix, namespace) in prefixes {
@@ -78,7 +110,7 @@ fn prefixes_arg(prefixes: Vec<(String, String)>) -> PyResult<Prefixes> {
 }
 
 #[pyfunction]
-#[pyo3(signature = (data, format, base=None, message="", work_limit=None))]
+#[pyo3(signature = (data, format, base=None, message="", work_limit=None, ld=None))]
 fn _rdf_parse(
     py: Python<'_>,
     data: &Bound<'_, PyAny>,
@@ -86,11 +118,15 @@ fn _rdf_parse(
     base: Option<String>,
     message: &str,
     #[pyo3(from_py_with = arg::work_limit)] work_limit: Option<u64>,
+    ld: Option<JsonLdRead>,
 ) -> PyResult<PySnapshot> {
     let (text, format) = (text_arg(py, data)?, format_arg(format)?);
     let (options, message) = (options(base, work_limit), message.to_owned());
     let inner = py
-        .compute(move || rdf::parse(&text, format, &options, &message))?
+        .compute(move || match jsonld(format, ld)? {
+            Some(ld) => ld.parse(&text, &options, &message),
+            None => rdf::parse(&text, format, &options, &message),
+        })?
         .map_err(rdf_err)?;
     Ok(PySnapshot { inner })
 }
@@ -102,61 +138,83 @@ fn import_into(
     data: &Bound<'_, PyAny>,
     format: &str,
     options: ParseOptions,
-    import: fn(&mut core::Graph, &str, Format, &ParseOptions) -> core::Result<()>,
+    ld: Option<JsonLdRead>,
+    append: bool,
 ) -> PyResult<()> {
     let py = data.py();
     let (text, format) = (text_arg(py, data)?, format_arg(format)?);
     graph
         .taken(py, |g| {
-            py.compute(move || import(g, &text, format, &options))
+            py.compute(move || match (jsonld(format, ld)?, append) {
+                (Some(ld), true) => ld.append_into(g, &text, &options),
+                (Some(ld), false) => ld.load_into(g, &text, &options),
+                (None, true) => rdf::append_into(g, &text, format, &options),
+                (None, false) => rdf::load_into(g, &text, format, &options),
+            })
         })?
         .map_err(rdf_err)
 }
 
 #[pyfunction]
-#[pyo3(signature = (graph, data, format, base=None, work_limit=None))]
+#[pyo3(signature = (graph, data, format, base=None, work_limit=None, ld=None))]
 fn _rdf_load_into(
     graph: PyRef<'_, PyGraph>,
     data: &Bound<'_, PyAny>,
     format: &str,
     base: Option<String>,
     #[pyo3(from_py_with = arg::work_limit)] work_limit: Option<u64>,
+    ld: Option<JsonLdRead>,
 ) -> PyResult<()> {
     let options = options(base, work_limit);
-    import_into(graph, data, format, options, rdf::load_into)
+    import_into(graph, data, format, options, ld, false)
 }
 
 #[pyfunction]
-#[pyo3(signature = (graph, data, format, base=None, work_limit=None))]
+#[pyo3(signature = (graph, data, format, base=None, work_limit=None, ld=None))]
 fn _rdf_append_into(
     graph: PyRef<'_, PyGraph>,
     data: &Bound<'_, PyAny>,
     format: &str,
     base: Option<String>,
     #[pyo3(from_py_with = arg::work_limit)] work_limit: Option<u64>,
+    ld: Option<JsonLdRead>,
 ) -> PyResult<()> {
     let options = options(base, work_limit);
-    import_into(graph, data, format, options, rdf::append_into)
+    import_into(graph, data, format, options, ld, true)
 }
 
 #[pyfunction]
+#[pyo3(signature = (snapshot, format, prefixes, ld=None))]
 fn _rdf_serialize(
     py: Python<'_>,
     snapshot: PyRef<'_, PySnapshot>,
     format: &str,
     prefixes: Vec<(String, String)>,
+    ld: Option<(bool, bool, Option<String>)>,
 ) -> PyResult<String> {
     let (s, format, prefixes) = (
         snapshot.inner.clone(),
         format_arg(format)?,
         prefixes_arg(prefixes)?,
     );
-    py.compute(move || rdf::serialize(&s, format, &prefixes))?
-        .map_err(rdf_err)
+    py.compute(move || {
+        if let Some((use_native_types, use_rdf_type, mode)) = ld {
+            JsonLd {
+                use_native_types,
+                use_rdf_type,
+                rdf_direction: direction(format, mode.as_deref())?,
+                ..JsonLd::default()
+            }
+            .serialize(&s)
+        } else {
+            rdf::serialize(&s, format, &prefixes)
+        }
+    })?
+    .map_err(rdf_err)
 }
 
 #[pyfunction]
-#[pyo3(signature = (source, format=None, base=None, hash="sha256", work_limit=None))]
+#[pyo3(signature = (source, format=None, base=None, hash="sha256", work_limit=None, ld=None))]
 fn _rdf_canonicalize(
     py: Python<'_>,
     source: &Bound<'_, PyAny>,
@@ -164,6 +222,7 @@ fn _rdf_canonicalize(
     base: Option<String>,
     hash: &str,
     #[pyo3(from_py_with = arg::work_limit)] work_limit: Option<u64>,
+    ld: Option<JsonLdRead>,
 ) -> PyResult<String> {
     let hash = HashAlgorithm::from_name(hash).ok_or_else(|| {
         invalid(format!(
@@ -181,9 +240,12 @@ fn _rdf_canonicalize(
         format_arg(format.ok_or_else(|| invalid("format is required for RDF text".into()))?)?;
     let text = text_arg(py, source)?;
     py.compute(move || {
-        rdf::parse_dataset(&text, format, base.as_deref())?
-            .canonicalize(&options)
-            .map(|c| c.nquads().to_owned())
+        match jsonld(format, ld)? {
+            Some(ld) => ld.parse_dataset(&text, base.as_deref())?,
+            None => rdf::parse_dataset(&text, format, base.as_deref())?,
+        }
+        .canonicalize(&options)
+        .map(|c| c.nquads().to_owned())
     })?
     .map_err(rdf_err)
 }
@@ -192,26 +254,37 @@ type QuadTuple = (String, String, String, Option<String>);
 
 /// The quads of a document in document order, with the document's blank node labels.
 #[pyfunction]
-#[pyo3(signature = (data, format, base=None))]
+#[pyo3(signature = (data, format, base=None, ld=None))]
 fn _rdf_parse_quads<'py>(
     py: Python<'py>,
     data: &Bound<'_, PyAny>,
     format: &str,
     base: Option<String>,
+    ld: Option<JsonLdRead>,
 ) -> PyResult<Bound<'py, PyList>> {
     let (text, format) = (text_arg(py, data)?, format_arg(format)?);
     let quads = py.compute(move || {
         let mut out = Vec::new();
-        rdf::parse_quads(&text, format, base.as_deref(), |q| {
+        let mut push = |q: &Quad| {
+            core::cancel::poll();
             out.push((
                 q.subject().to_node_id(),
                 q.predicate().as_str().to_owned(),
                 q.object().to_node_id(),
                 q.graph().map(Term::to_node_id),
             ));
-            Ok(())
-        })
-        .map(|()| out)
+        };
+        if let Some(ld) = jsonld(format, ld)? {
+            for q in ld.parse_dataset(&text, base.as_deref())?.quads() {
+                push(q);
+            }
+        } else {
+            rdf::parse_quads(&text, format, base.as_deref(), |q| {
+                push(&q);
+                Ok(())
+            })?;
+        }
+        Ok(out)
     })?;
     list(py, quads.map_err(rdf_err)?)
 }

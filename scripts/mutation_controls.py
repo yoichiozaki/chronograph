@@ -144,6 +144,7 @@ RDF_IRI = "crates/chronograph-core/src/rdf/iri.rs"
 RDF_XSD = "crates/chronograph-core/src/rdf/xsd.rs"
 RDF_WRITER = "crates/chronograph-core/src/rdf/writer.rs"
 RDF_TURTLE = "crates/chronograph-core/src/rdf/turtle.rs"
+JSONLD = "crates/chronograph-core/src/rdf/jsonld"
 STANDING = "crates/chronograph-core/src/query/standing/search.rs"
 STANDING_API = "crates/chronograph-core/src/query/standing/mod.rs"
 STANDING_STATE = "crates/chronograph-core/src/query/standing/state.rs"
@@ -2505,6 +2506,46 @@ MUTATIONS = [
         "                Some(self.value::<EdgeAttrs>(one, edge, &super::Known::Sides))\n",
         "both_sides_of_crossed_merges_start_from_what_they_have_merged",
         target="implied_nodes",
+    ),
+    Mutation(
+        "JSON-LD writes a 21-digit integer as a double",
+        f"{JSONLD}/to_rdf.rs",
+        "if places > 21 || places < significant.len()",
+        "if places >= 21 || places < significant.len()",
+        "decimal_tokens_become_integers_until_the_exact_boundary",
+        target="jsonld",
+    ),
+    Mutation(
+        "JSON-LD sorts JSON literal keys by Unicode scalar instead of UTF-16",
+        f"{JSONLD}/json.rs",
+        "a.0.encode_utf16().cmp(b.0.encode_utf16())",
+        "a.0.cmp(b.0)",
+        "json_literals_use_utf16_order_and_ecmascript_numbers",
+        target="jsonld",
+    ),
+    Mutation(
+        "JSON-LD assigns an anonymous node a label that occurs later",
+        f"{JSONLD}/to_rdf.rs",
+        "if !self.labels.contains(name.as_str())",
+        "if true",
+        "generated_labels_do_not_capture_later_references",
+        target="jsonld",
+    ),
+    Mutation(
+        "JSON-LD reverses a twice-reversed property",
+        f"{JSONLD}/expand.rs",
+        "prop.reverse = !prop.reverse;",
+        "prop.reverse = true;",
+        "reverse_and_double_reverse_stay_in_the_named_graph",
+        target="jsonld",
+    ),
+    Mutation(
+        "JSON-LD folds a list with a shared cell",
+        f"{JSONLD}/from_rdf.rs",
+        ".and_modify(|v| *v = None)",
+        ".and_modify(|v| *v = Some(q))",
+        "the_writer_keeps_shared_cells_and_self_references_explicit",
+        target="jsonld",
     ),
 ]
 

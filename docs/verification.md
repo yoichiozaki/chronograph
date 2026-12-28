@@ -139,8 +139,8 @@ whole Python test suite (`python -I -m unittest discover tests/python`, with
 installed package, the examples and the Python tests. For Rust, `cargo package` packs `chronograph-core` as for crates.io.
 The archive must hold every file that git tracks in the crate's directory, as it is there, and nothing else: the
 readme, both license files, and the vendored test suites, each with its license. The crate's whole test suite then runs from
-the unpacked archive, outside the checkout, with the four conformance tests (the openCypher TCK and the
-W3C suites for RDF, SHACL and SPARQL) among those that pass, and an external Cargo project and the Rust
+the unpacked archive, outside the checkout, with the six conformance tests (the openCypher TCK and the
+W3C suites for RDF, JSON-LD, SHACL and SPARQL 1.1 and 1.2) among those that pass, and an external Cargo project and the Rust
 example of the README build against the archive. The wheels and the source distribution are kept in
 `build/dist/<name of the run>/` with their SHA-256 sums, which the evidence has as well.
 
@@ -263,7 +263,8 @@ too, the report of the Resilience Lab that the tests examine is one of a smaller
 | Threads | `tests/threads.rs` | concurrent branches and queries, `Send + Sync` |
 | Cancellation | `tests/cancel.rs`, `src/cancel/tests.rs`, `src/{once,remote,repo/gc}.rs` (unit tests), `tests/python/test_cancellation.py` | edits, statements, index updates, kept values and repository operations stopped at every single poll, one after the other, and what is left compared with an operation that was not stopped; nested tokens, other threads, the panic hook; one call of every family of functions ended by a timeout, seven at once by one token, and Ctrl+C in processes of their own during computations, conversions and waits, also with handlers that use the library; importers stopped with rows staged; blocks of tasks, generators and threads; the lateness of every function with `scripts/bench_cancellation.py` |
 | Properties | `tests/properties.rs` | proptest version trees vs model oracles (see below); quick subset in every run, 1,000 + 1,000 histories in `full` |
-| Controls | `tests/controls.rs`, `tests/repository.rs`, `tests/remote.rs`, `tests/without_history.rs`, `tests/sparql.rs`, `crates/chronograph-core/src/{adjacency,tests,bigint,rdf/tests,regex/tests,sparql/places,ontology/tests}.rs`, `crates/chronograph-wasm/src/{stream,tests}.rs` + `scripts/mutation_controls.py` | 294 deliberate mutants, each caught by a named test |
+| JSON-LD 1.1 | `tests/jsonld_w3c.rs`, `tests/jsonld.rs`, `tests/python/test_jsonld.py`, `tests/wasm/smoke.mjs` | [W3C toRdf and fromRdf](rdf.md#conformance-and-verification) (449 and 53 tests, counts pinned, 20 exclusions for 1.0), independent JSON comparison and dataset isomorphism, exact error codes, scoped and offline contexts, numbers, JCS, cyclic and growing contexts, nesting, cancellation, malformed and mutated documents, generated graphs read and written by rdflib |
+| Controls | `tests/controls.rs`, `tests/repository.rs`, `tests/remote.rs`, `tests/without_history.rs`, `tests/sparql.rs`, `tests/jsonld.rs`, `crates/chronograph-core/src/{adjacency,tests,bigint,rdf/tests,regex/tests,sparql/places,ontology/tests}.rs`, `crates/chronograph-wasm/src/{stream,tests}.rs` + `scripts/mutation_controls.py` | 299 deliberate mutants, each caught by a named test |
 | Stress | `tests/stress.rs` | 1,000,000-commit drop, 100,000-vertex chain traversals and 250,000 nested merges (searched by `revert`, then dropped) on 256 KiB stacks in child processes |
 | External algorithm | `crates/chronograph-ext-example/tests` | public extension API on branches and deletions against fresh builds and an independent count; retained empty, reweight-only, one-edge and node-removal siblings of a 20,000-node base share or copy only the degree histogram, and one edge copies all of a histogram of 512 degrees, as the guide says; failing user algorithm |
 | Algorithm library | `tests/python/test_alg_*.py`, `crates/chronograph-core/tests/library_*.rs`, `crates/chronograph-core/src/algorithms/hashing.rs` (BLAKE2b vectors) | more than 300 static algorithms against NetworkX's pure-Python implementations (exact equality where NetworkX is deterministic: WL hashes, planar embeddings, Kuratowski subgraphs, Kernighan–Lin, label propagation, triadic census, PageRank, generators), brute force (orderings, colorings, subsets, permutations, Hamiltonian paths, treewidth, feedback arc sets, Tutte evaluations), exact rational arithmetic (resistance distances, assortativity, Kemeny's constant, spanning tree counts, assignments, Laplacian eigenvalues by Sylvester's law of inertia), the enumerated distribution of the random graphs with attachment by degree and of the regular ones, an independent Jacobi eigen-solver and Taylor-series exponentials (spectra, communicability), the push algorithm's error bound and closed forms |
@@ -635,6 +636,11 @@ then is not caught, whatever its test had printed.
 | an edge whose removal is in conflict takes its nodes with it | `conflicts_do_not_count_for_the_nodes_that_come_and_go` (`tests/implied_nodes.rs`) |
 | a deleted annotation comes back if the other side has added a second one | `annotations_are_merged_one_by_one_in_every_function` (`tests/implied_nodes.rs`) |
 | the edge of a triple starts from a version that both sides have merged (a conflict without a reason) | `both_sides_of_crossed_merges_start_from_what_they_have_merged` (`tests/implied_nodes.rs`) |
+| JSON-LD writes a 21-digit integer as a double | `decimal_tokens_become_integers_until_the_exact_boundary` (`tests/jsonld.rs`) |
+| JSON-LD sorts JSON literal keys by Unicode scalar instead of UTF-16 | `json_literals_use_utf16_order_and_ecmascript_numbers` (`tests/jsonld.rs`) |
+| JSON-LD assigns an anonymous node a label that occurs later | `generated_labels_do_not_capture_later_references` (`tests/jsonld.rs`) |
+| JSON-LD reverses a twice-reversed property | `reverse_and_double_reverse_stay_in_the_named_graph` (`tests/jsonld.rs`) |
+| JSON-LD folds a list with a shared cell | `the_writer_keeps_shared_cells_and_self_references_explicit` (`tests/jsonld.rs`) |
 
 It also runs the quick property campaign against one mutant and checks that the campaign fails and
 writes minimized reports, and that the promoted reductions fail on that mutant.

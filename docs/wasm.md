@@ -226,7 +226,8 @@ digest, as the content is the same.
 | `generate` | `generator`, `args` ({}) | snapshot of a generated graph |
 | `to_bytes` | `snapshot` | `{data}`: the [snapshot format](format.md), base64 |
 | `from_bytes` | `data` | snapshot read from base64 bytes |
-| `rdf_parse` | `data` (an [RDF](rdf.md) document), `format` (`ntriples`, `nquads`, `turtle`, `trig`), `base`, `message` (""), `timestamp`, `work_limit` | root snapshot of a new lineage (a directed multigraph) |
+| `rdf_parse` | `data` (an [RDF](rdf.md) document as text), `format` (`ntriples`, `nquads`, `turtle`, `trig`, `jsonld`), `base`, `message` (""), `timestamp`, `work_limit` | root snapshot of a new lineage (a directed multigraph) |
+| `rdf_parse_dataset` | `data`, `format`, `base` | `{quads: [[subject, predicate, object, graph], ...]}`: sorted distinct quads as node IDs without a snapshot; `null` for the default graph |
 | `rdf_commit` | `parent`, `data`, `format`, `base`, `message` (""), `timestamp`, `work_limit` | child of `parent` holding the document; its diff from `parent` is the triple-level change |
 | `rdf_append` | as for `rdf_commit` | child of `parent` with the document [added](rdf.md#the-mapping): the RDF merge, in which the document's blank nodes are new ones |
 | `rdf_serialize` | `snapshot`, `format` ("turtle"), `prefixes` ({prefix: namespace}) | `{data}`: the document |
@@ -257,6 +258,14 @@ digest, as the content is the same.
 | `ontology_generate` | `seed` (0), `classes`, `properties`, `synonyms`, `label_noise`, `structure_noise`, `drop`, `extra`, `disjointness` | `{a, b, reference}`: two Turtle documents and the reference alignment |
 | `release` | `snapshots` ([]), `indexes` ([]), `programs` ([]) | `{released}` |
 | `handles` | | `{snapshots, indexes}`, and `programs` if there are any |
+
+For [JSON-LD 1.1](rdf.md#json-ld-11) (`jsonld`, `json-ld`, `application/ld+json`),
+`rdf_parse`, `rdf_parse_dataset`, `rdf_commit`, `rdf_append` and `rdf_canonicalize` on a
+document accept `contexts` (absolute URL → document with `@context`, as text or an object)
+and `expand_context` (an initial context). The module makes no requests. `rdf_serialize`
+writes expanded JSON-LD and accepts `use_native_types` and `use_rdf_type` (both false by
+default). Readers and writer accept `rdf_direction` (`"i18n-datatype"` or `"compound-literal"`).
+Pass the document itself as a string to keep its number tokens and syntax error positions.
 
 Version IDs are strings (`"3:7"`), valid within the module instance.
 

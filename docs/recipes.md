@@ -580,6 +580,36 @@ assert g.numberOfEdges() == base.edge_count
 The other way, [`from_arrow`](python-api.md#tables-and-data-frames) makes a version from columns of source,
 target and weight.
 
+## Version a JSON-LD response
+
+An API returns the whole catalogue each day. Keep the context document with the responses:
+the same bytes can mean different triples if the context changes. Here the two responses are
+already in memory, and neither import makes an HTTP request.
+
+```python
+import chronograph as cg
+from chronograph import rdf
+
+api = "https://catalog.example/items/"
+contexts = {api + "terms": {"@context": {"price": "https://schema.org/price"}}}
+before = b'{"@context":"terms","@id":"17","price":300}'
+after = b'{"@context":"terms","@id":"17","price":280}'
+
+first = rdf.parse(before, "jsonld", base=api, contexts=contexts, message="Monday")
+catalogue = first.branch()
+rdf.load_into(catalogue, after, "jsonld", base=api, contexts=contexts)
+second = catalogue.commit("Tuesday")
+change = cg.diff(first, second)
+assert change.removed_nodes == [rdf.literal(300)]
+assert change.added_nodes == [rdf.literal(280)]
+assert rdf.triples(second) == [rdf.Triple(api + "17", "https://schema.org/price", rdf.literal(280))]
+```
+
+Use `load_into` for replacements, `append_into` for an additional source. A missing context
+or a malformed response leaves the workspace untouched. The version records the RDF data,
+not the spelling of a key or the order of JSON members. To send an expanded document that
+needs no context, use `rdf.serialize(second, "jsonld")` ([options](rdf.md#json-ld-11)).
+
 ## Work with NetworkX
 
 Convert in either direction; use Chronograph for versioning and incremental indexes and NetworkX

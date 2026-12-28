@@ -1,0 +1,561 @@
+//! JSON-LD 1.1 expansion (§5). Keep a typed tree until graph names, reverse
+//! links, type and index maps have been resolved, independently of key order.
+
+use std::collections::BTreeSet;
+use std::rc::Rc;
+
+use super::super::{BaseDirection, iri};
+use super::context::{Context, keyword};
+use super::json::{Json, Object, Value};
+use super::{MAX_STEPS, Processor};
+use crate::{Result, cancel};
+
+pub(super) enum Item {
+    Node(Box<Node>),
+    Value(ValueObject),
+    List(Vec<Self>),
+}
+
+#[derive(Default)]
+pub(super) struct Node {
+    pub at: usize,
+    pub id: Option<String>,
+    pub index: Option<String>,
+    pub types: Vec<String>,
+    pub graph: Option<Vec<Item>>,
+    pub included: Vec<Item>,
+    pub properties: Vec<Property>,
+}
+
+impl Node {
+    fn only_graph(&self) -> bool {
+        self.graph.is_some()
+            && self.properties.is_empty()
+            && self.types.is_empty()
+            && self.included.is_empty()
+    }
+}
+
+pub(super) struct Property {
+    pub name: String,
+    pub reverse: bool,
+    pub values: Vec<Item>,
+}
+
+pub(super) struct ValueObject {
+    pub value: Json,
+    pub ty: Option<Rc<str>>,
+    pub language: Option<Rc<str>>,
+    pub direction: Option<BaseDirection>,
+}
+
+impl ValueObject {
+    fn new(value: &Json) -> Self {
+        Self {
+            value: value.clone(),
+            ty: None,
+            language: None,
+            direction: None,
+        }
+    }
+}
+
+struct Entry<'a> {
+    key: &'a str,
+    name: String,
+    value: &'a Json,
+    nested: Option<Rc<Context>>,
+}
+
+impl Processor<'_> {
+    pub(super) fn expand(&mut self, doc: &Json) -> Result<Vec<Item>> {
+        let context = self.initial()?;
+        let mut items = self.element(&context, "", doc, 0, false)?;
+        if doc.object().is_some()
+            && let [Item::Node(node)] = &mut items[..]
+            && node.only_graph()
+            && node.id.is_none()
+            && node.index.is_none()
+        {
+            return Ok(node.graph.take().unwrap_or_default());
+        }
+        Ok(items)
+    }
+
+    fn element(
+        &mut self,
+        ctx: &Context,
+        active: &str,
+        value: &Json,
+        depth: usize,
+        from_map: bool,
+    ) -> Result<Vec<Item>> {
+        if depth > MAX_STEPS {
+            return Err(self.error(value, "JSON-LD nesting exceeds 32 levels"));
+        }
+        self.spend(active.len().saturating_add(8))?;
+        match &value.value {
+            Value::Null => Ok(Vec::new()),
+            Value::Array(array) => {
+                let mut result = Vec::new();
+                let lists = ctx.has(active, "@list");
+                for item in array.iter() {
+                    let expanded = self.element(ctx, active, item, depth + 1, from_map)?;
+                    if lists && matches!(item.value, Value::Array(_)) {
+                        result.push(Item::List(expanded));
+                    } else {
+                        result.extend(expanded);
+                    }
+                }
+                Ok(result)
+            }
+            Value::Object(map) => self.object(ctx, active, value, map, depth, from_map),
+            _ if active.is_empty() || active == "@graph" => Ok(Vec::new()),
+            _ => {
+                let scoped = self.scoped(ctx.clone(), ctx.scope(active), true, depth)?;
+                Ok(self.scalar(&scoped, active, value)?.into_iter().collect())
+            }
+        }
+    }
+
+    fn scalar(&self, ctx: &Context, active: &str, source: &Json) -> Result<Option<Item>> {
+        let def = ctx.term(active);
+        let ty = def.and_then(|d| d.ty.as_deref());
+        if matches!(ty, Some("@id" | "@vocab"))
+            && let Some(text) = source.string()
+        {
+            let id = self.iri(ctx, text, ty == Some("@vocab"), true)?;
+            return Ok(id.map(|id| {
+                Item::Node(Box::new(Node {
+                    id: Some(id),
+                    at: source.at,
+                    ..Node::default()
+                }))
+            }));
+        }
+        let mut v = ValueObject::new(source);
+        if !matches!(ty, None | Some("@id" | "@vocab" | "@none")) {
+            v.ty = def.and_then(|d| d.ty.clone());
+        } else if source.string().is_some() {
+            v.language = def
+                .and_then(|d| d.language.clone())
+                .unwrap_or_else(|| ctx.language.clone());
+            v.direction = def.and_then(|d| d.direction).unwrap_or(ctx.direction);
+        }
+        Ok(Some(Item::Value(v)))
+    }
+
+    fn object_context(
+        &mut self,
+        outer: &Context,
+        active: &str,
+        map: &Object,
+        from_map: bool,
+        depth: usize,
+    ) -> Result<(Context, Context)> {
+        let mut ctx = outer;
+        if !from_map && let Some(previous) = &outer.previous {
+            let has = |name| {
+                map.keys()
+                    .any(|k| k == name || outer.keyword(k) == Some(name))
+            };
+            if !has("@value") && !(map.len() == 1 && has("@id")) {
+                ctx = previous;
+            }
+        }
+        let mut ctx = self.scoped(ctx.clone(), outer.scope(active), true, depth)?;
+        if let Some(local) = map.get("@context") {
+            ctx = self.local(ctx, local, depth)?;
+        }
+        let before_types = ctx.clone();
+        for (key, value) in map {
+            cancel::poll();
+            if key != "@type" && before_types.keyword(key) != Some("@type") {
+                continue;
+            }
+            let mut names: Vec<_> = value.items().iter().filter_map(Json::string).collect();
+            cancel::sort(&mut names);
+            for name in names {
+                ctx = self.scoped(ctx, before_types.scope(name), false, depth)?;
+            }
+        }
+        Ok((ctx, before_types))
+    }
+
+    fn entries<'a>(
+        &mut self,
+        outer: &Context,
+        map: &'a Object,
+        active: &str,
+        depth: usize,
+    ) -> Result<Vec<Entry<'a>>> {
+        let mut entries = Vec::new();
+        let mut keywords = BTreeSet::new();
+        let mut pending = vec![(map, None::<Rc<Context>>)];
+        while let Some((map, nested)) = pending.pop() {
+            let ctx = nested.as_deref().unwrap_or(outer);
+            for (key, value) in map {
+                if key == "@context" {
+                    continue;
+                }
+                let Some(name) = self.iri(ctx, key, true, false)? else {
+                    continue;
+                };
+                if keyword(&name) {
+                    if active == "@reverse" {
+                        return Err(self.error(value, "invalid reverse property map"));
+                    }
+                    if nested.is_some() && name == "@value" {
+                        return Err(self.error(value, "invalid @nest value"));
+                    }
+                    if name == "@nest" {
+                        let scope =
+                            Rc::new(self.scoped(ctx.clone(), ctx.scope(key), true, depth)?);
+                        for inner in value.items().iter().rev() {
+                            cancel::poll();
+                            let inner = inner
+                                .object()
+                                .ok_or_else(|| self.error(inner, "invalid @nest value"))?;
+                            pending.push((inner, Some(scope.clone())));
+                        }
+                        continue;
+                    }
+                    if !matches!(name.as_str(), "@type" | "@included")
+                        && !keywords.insert(name.clone())
+                    {
+                        return Err(self.error(value, "colliding keywords"));
+                    }
+                } else if !name.contains(':') {
+                    continue;
+                }
+                entries.push(Entry {
+                    key,
+                    name,
+                    value,
+                    nested: nested.clone(),
+                });
+            }
+        }
+        Ok(entries)
+    }
+
+    fn object(
+        &mut self,
+        outer: &Context,
+        active: &str,
+        source: &Json,
+        map: &Object,
+        depth: usize,
+        from_map: bool,
+    ) -> Result<Vec<Item>> {
+        let (ctx, before_types) = self.object_context(outer, active, map, from_map, depth)?;
+        let entries = self.entries(&ctx, map, active, depth)?;
+        let find = |key| entries.iter().find(|e| e.name == key).map(|e| e.value);
+        let index = find("@index")
+            .map(|v| {
+                v.string()
+                    .ok_or_else(|| self.error(v, "invalid @index value"))
+            })
+            .transpose()?;
+        if let Some(value) = find("@value") {
+            return self.value_object(&before_types, value, &entries);
+        }
+        if let Some(set) = find("@set").or_else(|| find("@list")) {
+            if entries.len() != 1 + usize::from(index.is_some()) {
+                return Err(self.error(set, "invalid set or list object"));
+            }
+            let values = self.element(&ctx, active, set, depth + 1, false)?;
+            return if find("@list").is_some() {
+                Ok(vec![Item::List(values)])
+            } else {
+                Ok(values)
+            };
+        }
+        if entries.len() == 1 && find("@language").is_some() {
+            if let Some(v) = find("@language").filter(|v| v.string().is_none()) {
+                return Err(self.error(v, "invalid language-tagged string"));
+            }
+            return Ok(Vec::new());
+        }
+        let mut node = Box::new(Node {
+            at: source.at,
+            index: index.map(str::to_owned),
+            ..Node::default()
+        });
+        for Entry {
+            key,
+            name,
+            value,
+            nested,
+        } in entries
+        {
+            let before_types = nested.as_deref().unwrap_or(&before_types);
+            let ctx = nested.as_deref().unwrap_or(&ctx);
+            match name.as_str() {
+                "@id" => {
+                    let id = value
+                        .string()
+                        .ok_or_else(|| self.error(value, "invalid @id value"))?;
+                    node.id = self.iri(ctx, id, false, true)?;
+                    if node.id.is_none() {
+                        return Ok(Vec::new());
+                    }
+                }
+                "@type" => {
+                    for item in value.items() {
+                        let ty = item
+                            .string()
+                            .ok_or_else(|| self.error(item, "invalid type value"))?;
+                        if let Some(ty) = self.iri(before_types, ty, true, true)? {
+                            node.types.push(ty);
+                        }
+                    }
+                }
+                "@graph" => {
+                    node.graph = Some(self.element(ctx, "@graph", value, depth + 1, false)?)
+                }
+                "@included" => {
+                    let items = self.element(ctx, "@included", value, depth + 1, false)?;
+                    if items.iter().any(|i| !matches!(i, Item::Node(_))) {
+                        return Err(self.error(value, "invalid @included value"));
+                    }
+                    node.included.extend(items);
+                }
+                "@reverse" => {
+                    if value.object().is_none() {
+                        return Err(self.error(value, "invalid @reverse value"));
+                    }
+                    for item in self.element(ctx, "@reverse", value, depth + 1, false)? {
+                        if let Item::Node(reverse) = item {
+                            for mut prop in reverse.properties {
+                                prop.reverse = !prop.reverse;
+                                self.add_property(&mut node, prop, value)?;
+                            }
+                        }
+                    }
+                }
+                "@language" if value.string().is_none() => {
+                    return Err(self.error(value, "invalid language-tagged string"));
+                }
+                "@direction" if value.string().and_then(BaseDirection::parse).is_none() => {
+                    return Err(self.error(value, "invalid base direction"));
+                }
+                k if keyword(k) => {}
+                _ => {
+                    let values = self.property(ctx, key, value, depth + 1)?;
+                    let reverse = ctx.term(key).is_some_and(|d| d.reverse);
+                    self.add_property(
+                        &mut node,
+                        Property {
+                            name,
+                            reverse,
+                            values,
+                        },
+                        value,
+                    )?;
+                }
+            }
+        }
+        Ok(vec![Item::Node(node)])
+    }
+
+    fn add_property(&self, node: &mut Node, prop: Property, source: &Json) -> Result<()> {
+        if prop.reverse
+            && prop
+                .values
+                .iter()
+                .any(|item| !matches!(item, Item::Node(_)))
+        {
+            return Err(self.error(source, "invalid reverse property value"));
+        }
+        node.properties.push(prop);
+        Ok(())
+    }
+
+    fn value_object(
+        &self,
+        ctx: &Context,
+        value: &Json,
+        entries: &[Entry<'_>],
+    ) -> Result<Vec<Item>> {
+        let mut v = ValueObject::new(value);
+        for entry in entries {
+            let item = entry.value;
+            match entry.name.as_str() {
+                "@value" | "@index" => {}
+                "@language" => {
+                    let lang = item
+                        .string()
+                        .ok_or_else(|| self.error(item, "invalid language-tagged string"))?;
+                    v.language = Some(lang.to_ascii_lowercase().into());
+                }
+                "@direction" => {
+                    let dir = item
+                        .string()
+                        .and_then(BaseDirection::parse)
+                        .ok_or_else(|| self.error(item, "invalid base direction"))?;
+                    v.direction = Some(dir);
+                }
+                "@type" => {
+                    let ty = item
+                        .string()
+                        .filter(|_| v.ty.is_none())
+                        .ok_or_else(|| self.error(item, "invalid typed value"))?;
+                    v.ty = self.iri(ctx, ty, true, true)?.map(Rc::from);
+                }
+                _ => return Err(self.error(item, "invalid value object")),
+            }
+        }
+        if v.ty.is_some() && (v.language.is_some() || v.direction.is_some()) {
+            return Err(self.error(value, "invalid value object"));
+        }
+        if v.ty.as_deref() != Some("@json") {
+            if matches!(value.value, Value::Array(_) | Value::Object(_)) {
+                return Err(self.error(value, "invalid value object value"));
+            }
+            if value.is_null() {
+                return Ok(Vec::new());
+            }
+            if v.language.is_some() && value.string().is_none() {
+                return Err(self.error(value, "invalid language-tagged value"));
+            }
+            if v.ty.as_deref().is_some_and(|ty| !iri::is_absolute(ty)) {
+                return Err(self.error(value, "invalid typed value"));
+            }
+        }
+        Ok(vec![Item::Value(v)])
+    }
+
+    fn property(
+        &mut self,
+        ctx: &Context,
+        key: &str,
+        value: &Json,
+        depth: usize,
+    ) -> Result<Vec<Item>> {
+        let has = |k| ctx.has(key, k);
+        let mut items = if ctx.term(key).and_then(|d| d.ty.as_deref()) == Some("@json") {
+            vec![Item::Value(ValueObject {
+                ty: Some("@json".into()),
+                ..ValueObject::new(value)
+            })]
+        } else if value.is_null() {
+            return Ok(Vec::new());
+        } else if has("@language")
+            && let Some(map) = value.object()
+        {
+            self.language_map(ctx, key, map)?
+        } else if (has("@index") || has("@type") || has("@id"))
+            && let Some(map) = value.object()
+        {
+            self.index_map(ctx, key, map, depth)?
+        } else {
+            self.element(ctx, key, value, depth, false)?
+        };
+        if has("@list") && !(value.object().is_some() && matches!(&items[..], [Item::List(_)])) {
+            items = vec![Item::List(items)];
+        }
+        if has("@graph") && !has("@id") && !has("@index") {
+            items = items.into_iter().map(wrap_graph).collect();
+        }
+        Ok(items)
+    }
+
+    fn language_map(&self, ctx: &Context, key: &str, map: &Object) -> Result<Vec<Item>> {
+        let direction = ctx
+            .term(key)
+            .and_then(|d| d.direction)
+            .unwrap_or(ctx.direction);
+        let mut items = Vec::new();
+        for (lang, values) in map {
+            let language = (lang != "@none" && ctx.keyword(lang) != Some("@none"))
+                .then(|| Rc::<str>::from(lang.to_ascii_lowercase()));
+            for value in values.items() {
+                cancel::poll();
+                if value.is_null() {
+                    continue;
+                }
+                if value.string().is_none() {
+                    return Err(self.error(value, "invalid language map value"));
+                }
+                items.push(Item::Value(ValueObject {
+                    language: language.clone(),
+                    direction,
+                    ..ValueObject::new(value)
+                }));
+            }
+        }
+        Ok(items)
+    }
+
+    fn index_map(
+        &mut self,
+        ctx: &Context,
+        key: &str,
+        map: &Object,
+        depth: usize,
+    ) -> Result<Vec<Item>> {
+        let has = |k| ctx.has(key, k);
+        let mut items = Vec::new();
+        for (index, values) in map {
+            let map_context = if has("@id") || has("@type") {
+                ctx.previous.as_deref().unwrap_or(ctx)
+            } else {
+                ctx
+            };
+            let scope = if has("@type") {
+                map_context.scope(index)
+            } else {
+                None
+            };
+            let map_context = self.scoped(map_context.clone(), scope, false, depth)?;
+            let expanded = self.iri(ctx, index, true, false)?;
+            let custom = ctx.term(key).and_then(|d| d.index.as_deref());
+            for mut item in self.element(&map_context, key, values, depth + 1, true)? {
+                cancel::poll();
+                if has("@graph") && !matches!(&item, Item::Node(n) if n.only_graph()) {
+                    item = wrap_graph(item);
+                }
+                if let Some(name) = expanded.as_deref().filter(|s| *s != "@none") {
+                    if let Some(property) = custom {
+                        let Item::Node(node) = &mut item else {
+                            return Err(self.error(values, "invalid value object"));
+                        };
+                        self.spend(index.len())?;
+                        let raw = Json {
+                            value: Value::Str(index.as_str().into()),
+                            at: values.at,
+                            size: index.len(),
+                        };
+                        if let Some(property_name) = self.iri(ctx, property, true, false)? {
+                            node.properties.push(Property {
+                                name: property_name,
+                                reverse: false,
+                                values: self.scalar(ctx, property, &raw)?.into_iter().collect(),
+                            });
+                        }
+                    } else if let Item::Node(node) = &mut item {
+                        if has("@index") && node.index.is_none() {
+                            self.spend(index.len())?;
+                            node.index = Some(index.clone());
+                        } else if has("@id") && node.id.is_none() {
+                            node.id = self.iri(ctx, index, false, true)?;
+                        } else if has("@type") {
+                            self.spend(name.len())?;
+                            node.types.push(name.into());
+                        }
+                    }
+                }
+                items.push(item);
+            }
+        }
+        Ok(items)
+    }
+}
+
+fn wrap_graph(item: Item) -> Item {
+    Item::Node(Box::new(Node {
+        graph: Some(vec![item]),
+        ..Node::default()
+    }))
+}

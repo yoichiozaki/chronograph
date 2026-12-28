@@ -561,6 +561,40 @@ check("Datalog refuses deep nesting and evaluates long chains within the module'
   cg.release([snapshot]);
 });
 
+check("JSON-LD uses only supplied contexts and expands named graphs", () => {
+  const base = "https://example.org/";
+  const format = "json-ld";
+  const contexts = { [`${base}ctx`]: { "@context": { count: "urn:count" } } };
+  const data = JSON.stringify({ "@context": "ctx", "@id": "g", "@graph": [{ "@id": "x", count: 5 }] });
+  const request = { format, data, base, contexts };
+  const expected = [`${base}x`, "urn:count", '"5"^^<http://www.w3.org/2001/XMLSchema#integer>', `${base}g`];
+  assert.deepEqual(cg.call("rdf_parse_dataset", request).quads, [expected]);
+  const { snapshot } = cg.call("rdf_parse", request);
+  const written = cg.call("rdf_serialize", { snapshot, format: "application/ld+json", use_native_types: true });
+  assert.deepEqual(JSON.parse(written.data), [{ "@id": base + "g", "@graph": [{ "@id": base + "x", "urn:count": [{ "@value": 5 }] }] }]);
+  const next = cg.call("rdf_commit", { ...request, parent: snapshot });
+  const more = cg.call("rdf_append", { parent: next.snapshot, format, data: '{"@id":"urn:y","p":"text"}', expand_context: { p: "urn:p" } });
+  assert.equal(more.edges, 2);
+  assert.equal(cg.call("rdf_canonicalize", request).data, `<${base}x> <urn:count> ${expected[2]} <${base}g> .\n`);
+  assert.throws(() => cg.call("rdf_parse", { format, data, base }), (e) =>
+    e.name === "RdfSyntaxError" && e.message.includes(base + "ctx"));
+  assert.throws(() => cg.call("rdf_parse", { format, data: '{"😀":0,\n"x":]}' }), (e) =>
+    e.name === "RdfSyntaxError" && e.details.line === 2 && e.details.column === 5 && e.details.offset === 13);
+  assert.throws(() => cg.call("rdf_parse", { format, data: "[".repeat(50000) }), /nesting/);
+  assert.throws(() => cg.call("rdf_parse", { format, data: '{"urn:p":'.repeat(40) + '1' + '}'.repeat(40) }), /nesting/);
+  const label = { "@value": "a", "@language": "en", "@direction": "rtl" };
+  const spec = { format, rdf_direction: "i18n-datatype" };
+  const text = JSON.stringify({ "@id": "urn:s", "@type": "urn:C", "urn:p": label });
+  const tagged = cg.call("rdf_parse", { ...spec, data: text });
+  const full = cg.call("rdf_serialize", { ...spec, snapshot: tagged.snapshot, use_rdf_type: true });
+  assert.deepEqual(JSON.parse(full.data), [{
+    "@id": "urn:s", "urn:p": [label], "http://www.w3.org/1999/02/22-rdf-syntax-ns#type": [{ "@id": "urn:C" }],
+  }]);
+  assert.throws(() => cg.call("rdf_parse", { ...request, contexts: { "urn:c": 1 } }), (e) => e.name === "RequestError");
+  assert.throws(() => cg.call("rdf_serialize", { format, snapshot, use_native_types: 1 }), (e) => e.name === "RequestError");
+  cg.release([snapshot, next.snapshot, more.snapshot, tagged.snapshot]);
+});
+
 check("versions of RDF are merged by their triples", () => {
   const nt = (snapshot) => cg.call("rdf_serialize", { snapshot, format: "nt" }).data;
   const v1 = cg.call("rdf_parse", { format: "turtle", data: '<urn:x> <urn:p> "a", "b" . <urn:y> <urn:p> "c" .' });

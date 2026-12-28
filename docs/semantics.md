@@ -1387,9 +1387,12 @@ histories that `compact_ref` has shortened stay stored until `gc` runs.
   An undirected graph has each edge in two rows (a self-loop in one), and a multigraph an entry per
   connected pair, with the smallest weight. `to_scipy()` makes a `scipy.sparse.csr_array`.
 - NetworkX, PyArrow and SciPy are optional and imported only by the functions that need them.
-- RDF: `chronograph.rdf` reads and writes N-Triples, N-Quads, Turtle and TriG (RDF 1.2) as
-  directed multigraphs (every triple a parallel edge keyed by its predicate), converts graphs of
-  rdflib in both directions and canonicalizes with RDFC-1.0; see [RDF](rdf.md) for the mapping.
+- RDF: `chronograph.rdf` reads and writes N-Triples, N-Quads, Turtle and TriG (RDF 1.2) and
+  [JSON-LD 1.1](rdf.md#json-ld-11) as directed multigraphs (every triple a parallel edge keyed by its
+  predicate), converts graphs of rdflib in both directions and canonicalizes with RDFC-1.0; see
+  [RDF](rdf.md) for the mapping.
+  JSON-LD expansion uses only the contexts supplied by the caller. The writer uses full IRIs and
+  rejects triple terms and directional language-tagged literals, which JSON-LD 1.1 cannot express.
   `chronograph.sparql` queries such snapshots and updates such workspaces with SPARQL 1.1,
   atomically; see [SPARQL](sparql.md).
 - Ontologies: `chronograph.ontology` reasons over such snapshots with RDFS and OWL 2 RL (a
@@ -1532,7 +1535,7 @@ class overrides `items()`: that method gives the entries then, as for every othe
 | Malformed, unsafe or unstratifiable [Datalog](datalog.md) program | `QuerySyntax { message, position }` | `QuerySyntaxError` (`ValueError`; `.position`) |
 | Datalog evaluation above `max_facts` or `max_work` | `LimitExceeded(message)` | `LimitExceededError` (`OverflowError`) |
 | Malformed [RDF](rdf.md) document (or one that is not UTF-8) | `RdfSyntax { message, line, column, offset }` | `RdfSyntaxError` (`InvalidValueError`, `ValueError`; `.line`, `.column`, `.offset`) |
-| [RDFC-1.0](rdf.md#canonicalization) canonicalization past its work limit | `LimitExceeded(message)` | `LimitExceededError` (`OverflowError`) |
+| [RDFC-1.0](rdf.md#canonicalization) canonicalization or [JSON-LD](rdf.md#json-ld-11) expansion past its work limit | `LimitExceeded(message)` | `LimitExceededError` (`OverflowError`) |
 | Ill-formed [SHACL](shacl.md) shapes graph (a [recursion through a negation](shacl.md#recursive-shapes) and queries that cannot be used included), a validation that one of its queries ends with `?failure`, invalid `sh:pattern` or regular expression | `InvalidArgument` | `InvalidValueError` (`ValueError`) |
 | Malformed or invalid [SPARQL](sparql.md) query or update request | `QuerySyntax { message, position }` | `QuerySyntaxError` (`ValueError`; `.position`) |
 | SPARQL evaluation above `max_solutions` | `LimitExceeded(message)` | `LimitExceededError` (`OverflowError`) |

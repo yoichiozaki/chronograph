@@ -1459,24 +1459,48 @@ def _query_history(
 _RDF_ATTRIBUTE_NAMESPACE: str
 
 def _rdf_parse(
-    data: str | Buffer, format: str, base: str | None = None, message: str = "", work_limit: SupportsIndex | None = None
+    data: str | Buffer,
+    format: str,
+    base: str | None = None,
+    message: str = "",
+    work_limit: SupportsIndex | None = None,
+    ld: tuple[list[tuple[str, str]], str | None, str | None] | None = None,
 ) -> Snapshot: ...
 def _rdf_parse_quads(
-    data: str | Buffer, format: str, base: str | None = None
+    data: str | Buffer,
+    format: str,
+    base: str | None = None,
+    ld: tuple[list[tuple[str, str]], str | None, str | None] | None = None,
 ) -> list[tuple[str, str, str, str | None]]: ...
 def _rdf_load_into(
-    graph: Graph, data: str | Buffer, format: str, base: str | None = None, work_limit: SupportsIndex | None = None
+    graph: Graph,
+    data: str | Buffer,
+    format: str,
+    base: str | None = None,
+    work_limit: SupportsIndex | None = None,
+    ld: tuple[list[tuple[str, str]], str | None, str | None] | None = None,
 ) -> None: ...
 def _rdf_append_into(
-    graph: Graph, data: str | Buffer, format: str, base: str | None = None, work_limit: SupportsIndex | None = None
+    graph: Graph,
+    data: str | Buffer,
+    format: str,
+    base: str | None = None,
+    work_limit: SupportsIndex | None = None,
+    ld: tuple[list[tuple[str, str]], str | None, str | None] | None = None,
 ) -> None: ...
-def _rdf_serialize(snapshot: Snapshot, format: str, prefixes: Sequence[tuple[str, str]]) -> str: ...
+def _rdf_serialize(
+    snapshot: Snapshot,
+    format: str,
+    prefixes: Sequence[tuple[str, str]],
+    ld: tuple[bool, bool, str | None] | None = None,
+) -> str: ...
 def _rdf_canonicalize(
     source: Snapshot | str | Buffer,
     format: str | None = None,
     base: str | None = None,
     hash: str = "sha256",
     work_limit: SupportsIndex | None = None,
+    ld: tuple[list[tuple[str, str]], str | None, str | None] | None = None,
 ) -> str: ...
 def _rdf_graphs(snapshot: Snapshot) -> list[str]: ...
 def _rdf_quads(

@@ -216,6 +216,14 @@ fn history_stats<'py>(py: Python<'py>, s: &HistoryStats) -> PyResult<Bound<'py, 
 /// ``(since, until, since_time, until_time)``.
 type Span = (String, Option<String>, Option<i64>, Option<i64>);
 
+/// ``(columns, rows, spans, stats)``.
+type History<'py> = (
+    Vec<String>,
+    Bound<'py, PyList>,
+    Vec<Span>,
+    Bound<'py, PyDict>,
+);
+
 /// ``(columns, rows, spans, stats)``: the rows that a query has had along a history, and the versions
 /// of each (see ``chronograph.query_history``).
 #[pyfunction]
@@ -226,12 +234,7 @@ fn _query_history<'py>(
     text: &str,
     params: Option<&Bound<'_, PyAny>>,
     since: Option<&str>,
-) -> PyResult<(
-    Vec<String>,
-    Bound<'py, PyList>,
-    Vec<Span>,
-    Bound<'py, PyDict>,
-)> {
+) -> PyResult<History<'py>> {
     let values = query::params(params)?;
     let since = since.map(str::parse::<core::VersionId>).transpose().py()?;
     let (snap, owned) = (snapshot.inner.clone(), text.to_owned());

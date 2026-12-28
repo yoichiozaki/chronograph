@@ -64,6 +64,12 @@ TEST_DATA = [
         "crates/chronograph-core/tests/data/w3c/LICENSE.md",
     ),
     (
+        "W3C JSON-LD test suite (json-ld-api, toRdf and fromRdf), an unmodified subset",
+        "W3C 3-clause BSD License (also offered under the W3C Test Suite License)",
+        "https://github.com/w3c/json-ld-api",
+        "crates/chronograph-core/tests/data/w3c-jsonld/LICENSE.md",
+    ),
+    (
         "W3C SHACL test suite (the SHACL Core and SHACL-SPARQL tests of data-shapes), an unmodified subset",
         "W3C Software and Document License",
         "https://github.com/w3c/data-shapes",

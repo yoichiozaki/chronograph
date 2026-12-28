@@ -168,6 +168,7 @@ class GpuTests(CargoTests):
 # without these tests, still compiles.
 CONFORMANCE_TESTS = (
     "opencypher_tck",
+    "w3c_jsonld_test_suites",
     "w3c_rdf_test_suites",
     "w3c_shacl_core_tests",
     "w3c_sparql11_suite",

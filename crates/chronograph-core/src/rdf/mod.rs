@@ -1,4 +1,4 @@
-//! RDF 1.2 interchange: N-Triples, N-Quads, Turtle and TriG, RDFC-1.0 canonicalization, and the
+//! RDF interchange: N-Triples, N-Quads, Turtle, TriG, JSON-LD 1.1, RDFC-1.0 canonicalization, and the
 //! mapping between RDF datasets and snapshots.
 //!
 //! # The mapping
@@ -31,8 +31,8 @@
 //! [`crate::Nodes::Implied`] to [`crate::merge_with`], [`crate::rebase_with`], [`crate::revert_with`]
 //! and every other function that takes it.
 //!
-//! [`serialize`] is the inverse: `parse(serialize(s)) == s` for every snapshot made by
-//! [`parse`] or [`load_into`]. Snapshots that RDF cannot represent are rejected with a clear
+//! In the RDF 1.2 formats [`serialize`] is the inverse: `parse(serialize(s)) == s` for every
+//! snapshot made by [`parse`] or [`load_into`]. Snapshots that RDF cannot represent are rejected with a clear
 //! error, never written partially: node attributes, isolated nodes, weights other than 1, keys
 //! that are not predicate IRIs, literals or triple terms as subjects, and attribute values
 //! without a literal form (lists, maps other than value objects, NaN payloads).
@@ -71,7 +71,8 @@
 //! well-formed (BCP 47) and are stored in lower case. Errors carry the line, column and byte
 //! offset ([`Error::RdfSyntax`]). Nesting deeper than [`MAX_NESTING`]
 //! levels is rejected. Empty named graphs are not represented (a dataset is a set of quads).
-//! RDF/XML, JSON-LD and generalized RDF (literals as subjects) are not supported.
+//! JSON-LD 1.1 reads a whole document and writes expanded form; see [`jsonld`] for offline
+//! contexts, options and the limits of this syntax. RDF/XML and generalized RDF are not supported.
 
 pub(crate) mod annotations;
 pub(crate) mod blank;
@@ -80,6 +81,7 @@ pub(crate) mod check;
 pub(crate) mod dataset;
 pub(crate) mod graphs;
 pub mod iri;
+pub mod jsonld;
 mod lex;
 pub(crate) mod mapping;
 mod ntriples;
@@ -115,6 +117,7 @@ pub const ATTRIBUTE_NAMESPACE: &str = "https://yoichiozaki.github.io/chronograph
 
 /// An RDF syntax.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum Format {
     /// N-Triples (graphs).
     NTriples,
@@ -124,53 +127,59 @@ pub enum Format {
     Turtle,
     /// TriG (datasets).
     TriG,
+    /// JSON-LD 1.1 (datasets; see [`jsonld`] for options).
+    JsonLd,
 }
 
 impl Format {
     /// Parses a format name: `nt`, `ntriples`, `n-triples`, `nq`, `nquads`, `n-quads`, `ttl`,
-    /// `turtle`, `trig` (case-insensitive) or a media type (`application/n-triples`,
-    /// `application/n-quads`, `text/turtle`, `application/trig`).
+    /// `turtle`, `trig`, `jsonld`, `json-ld` (case-insensitive) or a media type
+    /// (`application/n-triples`, `application/n-quads`, `text/turtle`, `application/trig`,
+    /// `application/ld+json`).
     pub fn from_name(name: &str) -> Option<Format> {
         Some(match name.to_ascii_lowercase().as_str() {
             "nt" | "ntriples" | "n-triples" | "application/n-triples" => Format::NTriples,
             "nq" | "nquads" | "n-quads" | "application/n-quads" => Format::NQuads,
             "ttl" | "turtle" | "text/turtle" => Format::Turtle,
             "trig" | "application/trig" => Format::TriG,
+            "jsonld" | "json-ld" | "application/ld+json" => Format::JsonLd,
             _ => return None,
         })
     }
 
-    /// The format of a file extension (`nt`, `nq`, `ttl`, `trig`; case-insensitive).
+    /// The format of a file extension (`nt`, `nq`, `ttl`, `trig`, `jsonld`; case-insensitive).
     pub fn from_extension(ext: &str) -> Option<Format> {
         Some(match ext.to_ascii_lowercase().as_str() {
             "nt" => Format::NTriples,
             "nq" => Format::NQuads,
             "ttl" => Format::Turtle,
             "trig" => Format::TriG,
+            "jsonld" => Format::JsonLd,
             _ => return None,
         })
     }
 
-    /// The short name: `"ntriples"`, `"nquads"`, `"turtle"` or `"trig"`.
+    /// The short name: `"ntriples"`, `"nquads"`, `"turtle"`, `"trig"` or `"jsonld"`.
     pub fn name(self) -> &'static str {
         match self {
             Format::NTriples => "ntriples",
             Format::NQuads => "nquads",
             Format::Turtle => "turtle",
             Format::TriG => "trig",
+            Format::JsonLd => "jsonld",
         }
     }
 
-    /// Whether the format holds datasets (named graphs): N-Quads and TriG.
+    /// Whether the format holds datasets (named graphs): N-Quads, TriG and JSON-LD.
     pub fn has_datasets(self) -> bool {
-        matches!(self, Format::NQuads | Format::TriG)
+        matches!(self, Format::NQuads | Format::TriG | Format::JsonLd)
     }
 }
 
 /// Options of [`parse`], [`load_into`] and [`append_into`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ParseOptions {
-    /// The base IRI for relative references (Turtle and TriG); `None` for none.
+    /// The base IRI for relative references (Turtle, TriG and JSON-LD); `None` for none.
     pub base: Option<String>,
     /// The work limit of the canonicalization that labels blank nodes (see
     /// [`default_work_limit`]; `None` for the default).
@@ -186,8 +195,9 @@ pub fn decode(bytes: &[u8]) -> Result<&str> {
 /// Parses a document and calls `sink` with every quad, in document order, without building a
 /// dataset. Blank nodes keep the labels of the document; Turtle and TriG label the others `g0`,
 /// `g1`, ..., leaving out the numbers of labels that occur anywhere in the document. `base`
-/// resolves relative references in Turtle and TriG.
-pub fn parse_quads<F>(text: &str, format: Format, base: Option<&str>, sink: F) -> Result<()>
+/// resolves relative references in Turtle, TriG and JSON-LD. JSON-LD is the exception to
+/// streaming: it expands a whole document and delivers the dataset's distinct, sorted quads.
+pub fn parse_quads<F>(text: &str, format: Format, base: Option<&str>, mut sink: F) -> Result<()>
 where
     F: FnMut(Quad) -> Result<()>,
 {
@@ -200,12 +210,25 @@ where
         Format::NQuads => ntriples::parse(text, true, &mut iris, sink),
         Format::Turtle => turtle::parse(text, false, base, &mut iris, sink),
         Format::TriG => turtle::parse(text, true, base, &mut iris, sink),
+        Format::JsonLd => {
+            for quad in jsonld::Options::default()
+                .parse_dataset(text, base)?
+                .quads()
+            {
+                crate::cancel::poll();
+                sink(quad.clone())?;
+            }
+            Ok(())
+        }
     }
 }
 
 /// Parses a document into a dataset, keeping the document's blank node labels (see
 /// [`parse_quads`]).
 pub fn parse_dataset(text: &str, format: Format, base: Option<&str>) -> Result<Dataset> {
+    if format == Format::JsonLd {
+        return jsonld::Options::default().parse_dataset(text, base);
+    }
     let mut quads = Vec::new();
     parse_quads(text, format, base, |q| {
         quads.push(q);
@@ -312,10 +335,14 @@ pub fn append_into(
 ) -> Result<()> {
     mapping::require_rdf_graph(graph.is_directed(), graph.is_multigraph())?;
     let document = parse_dataset(text, format, options.base.as_deref())?;
+    append_dataset(graph, document, options.work_limit)
+}
+
+fn append_dataset(graph: &mut Graph, document: Dataset, work_limit: Option<u64>) -> Result<()> {
     if graph.node_count() == 0 {
-        return replace_dataset(graph, document, options.work_limit);
+        return replace_dataset(graph, document, work_limit);
     }
-    crate::sparql::append(graph, &document, options.work_limit)
+    crate::sparql::append(graph, &document, work_limit)
 }
 
 /// The dataset a snapshot holds (annotations unfolded into blank reifiers). See the
@@ -334,14 +361,15 @@ pub fn default_prefixes() -> Prefixes {
 }
 
 /// Writes a dataset: canonical N-Triples or N-Quads (sorted lines), or readable Turtle or TriG
-/// using `prefixes` (only the prefixes used are declared). N-Triples and Turtle reject datasets
-/// with named graphs.
+/// using `prefixes` (only the prefixes used are declared), or expanded JSON-LD. N-Triples and
+/// Turtle reject datasets with named graphs.
 pub fn write(dataset: &Dataset, format: Format, prefixes: &Prefixes) -> Result<String> {
     match format {
         Format::NTriples => writer::ntriples(dataset),
         Format::NQuads => Ok(dataset.to_nquads()),
         Format::Turtle => writer::turtle(dataset, prefixes, false),
         Format::TriG => writer::turtle(dataset, prefixes, true),
+        Format::JsonLd => jsonld::Options::default().write(dataset),
     }
 }
 

@@ -220,6 +220,11 @@ in the same environment.
 
 ## Python usage
 
+**Why does JSON-LD say "loading remote context failed" for a URL that opens in a browser?**
+Chronograph never opens a connection. Supply a copy of the context document as text or a
+dictionary, keyed by that exact URL in `contexts=`. Include its imports too. A relative URL
+needs `base=`. See [offline JSON-LD](rdf.md#json-ld-11).
+
 **`TypeError` when passing a number as an ID or a float as a weight.** IDs must be `str` and weights
 must be `int` (not `bool`). Negative weights raise `InvalidWeightError` (a `ValueError`), weights
 above `2**64 - 1` raise `LimitExceededError` (an `OverflowError`). `from_networkx(g,

@@ -1,7 +1,8 @@
 # RDF
 
 Chronograph reads and writes RDF 1.2 natively: [N-Triples], [N-Quads], [Turtle] and [TriG],
-including triple terms, reifiers, annotations and directional language tags. A document becomes
+including triple terms, reifiers, annotations and directional language tags. It also reads and
+writes [JSON-LD 1.1](#json-ld-11) without a network connection. A document becomes
 a snapshot, so ontologies and knowledge graphs can be versioned, diffed, merged and analysed like
 any other graph, and written back without losing anything. Canonicalization follows
 [RDFC-1.0] (W3C Recommendation, 2024).
@@ -60,7 +61,8 @@ assert rdf.parse(turtle, "turtle").content_digest() == v2.content_digest()
 
 ## The mapping
 
-A snapshot holds RDF as a **directed multigraph**. The mapping is lossless in both directions:
+A snapshot holds RDF as a **directed multigraph**. The mapping is lossless in both directions
+with the RDF 1.2 formats:
 `parse(serialize(s))` gives `s` back for every snapshot that `parse`, `load_into` or `append_into`
 made, and a snapshot that RDF cannot represent is rejected with an error that says why.
 
@@ -85,7 +87,7 @@ keyed by the **predicate IRI**. RDF graphs are sets, so a key occurs at most onc
 nodes. Downstream features ([Datalog](datalog.md), OWL 2 RL, SHACL, [SPARQL](sparql.md)) rely on
 this shape: every triple is an edge, every subject and object a node.
 
-**Datasets.** A dataset (N-Quads, TriG) is **one snapshot**. A triple of a named graph is keyed by
+**Datasets.** A dataset (N-Quads, TriG, JSON-LD) is **one snapshot**. A triple of a named graph is keyed by
 the predicate IRI, a space and the graph name's node ID, for example
 `http://example.org/p http://example.org/g` (`rdf.edge_key(p, g)`). IRIs contain no spaces, so
 keys split unambiguously, and a release of a dataset is still one commit with one diff.
@@ -396,8 +398,9 @@ assert patients(cg.merge(one, other, implied_nodes=True)) == 2
 | N-Quads | `nquads`, `nq`, `n-quads`, `application/n-quads` | `.nq` | yes |
 | Turtle | `turtle`, `ttl`, `text/turtle` | `.ttl` | no |
 | TriG | `trig`, `application/trig` | `.trig` | yes |
+| [JSON-LD 1.1](#json-ld-11) | `jsonld`, `json-ld`, `application/ld+json` | `.jsonld` | yes |
 
-**Reading.** The parsers are streaming (`parse_dataset` / Rust `parse_quads` deliver quads
+**Reading.** The first four parsers are streaming (`parse_dataset` / Rust `parse_quads` deliver quads
 without building a snapshot and with the blank node labels of the document, so they can be traced
 back to it; blank nodes without a label get `g0`, `g1`, ..., leaving out the numbers that the
 document uses anywhere) and accept the full grammars of RDF 1.2:
@@ -425,12 +428,96 @@ keep them exact), collections, blank nodes inline where they occur once (with th
 the brackets would nest too deep), annotation blocks, and `VERSION "1.2"` only when RDF 1.2
 features are used.
 
-**Not supported**, each rejected with an error that names it: RDF/XML, JSON-LD and other
-syntaxes; generalized RDF (literals or blank nodes as predicates, literals as subjects); the
+**Not supported**, each rejected with an error that names it: RDF/XML and other
+syntaxes; generalized RDF in the RDF 1.2 formats (literals or blank nodes as predicates, literals as subjects); the
 pre-standard RDF-star syntax `<< s p o >>` as a term in N-Triples and N-Quads (RDF 1.2 writes
 triple terms as `<<( s p o )>>`); nesting of triple terms, collections, blank node property
 lists or annotations deeper than 64 levels together (`MAX_NESTING`), where the triple term of an
 annotated or reified triple counts too.
+
+## JSON-LD 1.1
+
+Read a [JSON-LD 1.1](https://www.w3.org/TR/json-ld11/) document as a dataset, not as a tree
+of JSON properties. A name like `author` means what its context says. Supply the document URL
+as `base` for relative references and **bring the contexts**: `contexts` maps absolute URLs to
+JSON documents with a top-level `@context`, as text or dictionaries. Nothing is fetched,
+not even an `@import` or a context scoped to a property or type. A missing context is a
+`RdfSyntaxError` that names its URL. A relative context reference in a remote document
+uses that document's URL, not the base of the data.
+
+```python
+from chronograph import rdf
+
+contexts = {
+    "https://books.example/terms": {
+        "@context": {
+            "author": {"@id": "https://schema.org/author", "@type": "@id"},
+            "title": "https://schema.org/name",
+        }
+    }
+}
+doc = '{"@context":"terms","@id":"b/7","title":"Leaves","author":"people/1"}'
+book = rdf.parse(doc, "json-ld", base="https://books.example/", contexts=contexts)
+assert rdf.Triple("https://books.example/b/7", "https://schema.org/author",
+                  "https://books.example/people/1") in rdf.triples(book)
+expanded = rdf.serialize(book, "jsonld")
+assert rdf.canonicalize(expanded, "jsonld") == rdf.canonicalize(book)
+```
+
+`parse`, `parse_dataset`, `load_into`, `append_into` and `canonicalize` on documents take the
+same options. `expand_context` gives an initial context, before any in the document: a URL
+in `contexts`, a dictionary with or without the `@context` wrapper, a list or JSON text.
+For example, `rdf.parse('{"count":3}', "jsonld", expand_context={"count":"urn:count"})`.
+In Rust, `Format::JsonLd` uses the defaults. `rdf::jsonld::Options` supplies these options to
+its `parse`, `parse_dataset`, `load_into`, `append_into`, `write` and `serialize` methods;
+`contexts` holds JSON text, and the usual `ParseOptions` supplies `base` and `work_limit` for
+snapshots and workspace imports. [Version a response from an API](recipes.md#version-a-json-ld-response).
+
+**What is read.** The [JSON-LD API algorithms](https://www.w3.org/TR/json-ld11-api/) process
+scoped and protected contexts, expand terms, lists, maps, `@reverse`, `@included`, `@nest` and
+named `@graph` objects, then make the RDF dataset. As in those algorithms, a property without
+an IRI mapping, a blank predicate, a resource left relative or an ill-formed language tag can
+give **no triple**, not an error. Give an `@vocab` or define the terms; JSON without a context
+is not a generic graph import. Duplicate object keys are invalid, even if one is escaped.
+Syntax errors have positions as above; processing errors include the JSON-LD error code.
+
+- `parse_dataset` returns distinct sorted quads after expansion of the whole document, not a
+  stream in source order. Blank nodes get stable labels on the way into a snapshot as usual.
+- A boolean becomes `xsd:boolean`. An integral JSON number of magnitude below 10²¹ becomes an
+  exact `xsd:integer`, even above 2⁵³. Other numbers and numbers coerced to `xsd:double`
+  use canonical double notation. An explicit datatype overrides the inferred one.
+  `@json` gives `rdf:JSON` with [JCS](https://www.rfc-editor.org/rfc/rfc8785) lexical form:
+  keys ordered by UTF-16, compact escaping and binary64 numbers. Overflow to infinity is an error.
+- JSON-LD 1.1 ignores `@direction` by default. To retain it, use the same `rdf_direction` on
+  input and output: `"i18n-datatype"` (an IRI under `https://www.w3.org/ns/i18n#`) or
+  `"compound-literal"` (a blank node with `rdf:value`, `rdf:direction` and optional `rdf:language`).
+  These experimental encodings are **not** RDF 1.2 directional language tags. JSON-LD 1.1 has
+  no syntax for those or for triple terms. Writing either, including an annotation that needs
+  a triple term, raises `InvalidValueError`. Use TriG for these.
+
+**What is written.** A deterministic array of expanded nodes, with full IRIs, named graphs
+under `@graph` and ordinary lists under `@list`. Shared cells, cycles and deeply nested lists
+stay explicit. There is no compaction (`prefixes` do not apply), framing, HTML extraction,
+generalized RDF or 1.0 processing mode. By default, numbers keep their lexical forms as typed
+strings. A noncanonical `rdf:JSON` string keeps its explicit datatype so reading it back
+does not change its spelling. So does a JSON value that would nest too deeply in the output.
+An invalid one is an error. Two options:
+
+- `use_native_types=True` writes booleans, integers and finite doubles as JSON values and
+  `rdf:JSON` as `@json`. Lexical forms and even datatypes can change, e.g. `1.0E0` becomes `1`.
+- `use_rdf_type=True` writes `rdf:type` like other properties instead of as `@type`. Use it
+  if the explicit type of a list cell matters: the standard `@list` conversion absorbs an
+  optional `@type` of `rdf:List`.
+
+**Limits.** At most 64 levels of JSON arrays and objects and 32 recursive steps of
+expansion, context processing and term dependencies together. Cyclic term mappings and ordinary
+recursive context inclusions are errors. A separate work limit (4,000,000 units plus 64 per
+input byte) charges context processing, term table copies, repeated IRI expansion and quad
+generation before small inputs can multiply their size without bound. Exceeding it raises
+`LimitExceededError`. In Python, converting one context supplied as objects to JSON has its
+own limit of 4,000,000 units (16 per value plus string and key lengths); pass text for a
+larger context. `work_limit` controls only the blank node labelling below.
+See [decision 120](decisions.md).
 
 ## Canonicalization
 
@@ -493,7 +580,7 @@ that build on RDF.
 
 `rdf.from_rdflib(graph, *, message="", work_limit=None)` reads a `Graph` or a `Dataset` of
 [rdflib](https://rdflib.readthedocs.io/), and `rdf.to_rdflib(snapshot, *, dataset=False)` makes one.
-So rdflib can supply what it reads and Chronograph does not, such as RDF/XML, JSON-LD and its stores,
+So rdflib can supply what it reads and Chronograph does not, such as RDF/XML and its stores,
 and its tools can work on any version. Nothing is written or parsed in between:
 
 ```python
@@ -564,13 +651,37 @@ canonical-form tests, 238 positive and 259 negative Turtle and TriG syntax tests
 tests (compared by isomorphism), and 86 RDFC-1.0 tests (64 evaluation, 21 identifier map and one
 poison dataset that must hit the work limit). The numbers of tests of every kind are pinned and
 were counted independently with rdflib. Every input that parses (775 of them) is also taken
-through a snapshot and every writer and must come back unchanged. These are an unmodified subset
+through a snapshot and the RDF 1.2 writers and must come back unchanged. These are an unmodified subset
 of the W3C suites, run for software development: they are not a claim of conformance.
+
+The [W3C JSON-LD API tests](https://github.com/w3c/json-ld-api) are vendored separately
+under `crates/chronograph-core/tests/data/w3c-jsonld` with their licence. `tests/jsonld_w3c.rs`
+pins all counts and checks 502 cases, including the non-normative direction and JCS examples:
+
+- `toRdf`: 340 evaluations by dataset isomorphism against the published N-Quads, 16 positive
+  syntax cases and 93 errors with their exact codes. The manifest and every context are local.
+- `fromRdf`: 51 evaluations by JSON-LD object comparison (order matters for `@list`, not for
+  sets) using a separate JSON reader, and two invalid JSON literals.
+- All 20 exclusions require JSON-LD 1.0. In `toRdf`, `specVersion` selects 1.0 for
+  `#t0118`, `#te014`, `#te026`, `#te038`, `#te071`, `#te115`, `#te116`, `#ter02`, `#ter03`,
+  `#ter24`, `#ter32`; `processingMode` requests 1.0 for `#tc029`, `#te075`, `#tep02`,
+  `#ter21`, `#ter42`, `#tpi01`, `#tso01`, `#ttn01`. `#t0118` and `#te075` also require
+  generalized RDF. In `fromRdf`, `#t0008` is specific to 1.0; `#tli03` tests its 1.1 semantics.
+
+On generated JSON-LD documents `tests/python/test_jsonld.py` checks both directions by
+rdflib graph isomorphism. rdflib 7.6.0 starts serialization at IRIs and unreferenced blank
+nodes, so it can omit a disconnected cycle of blank nodes. For that direction only, the
+generator adds links from an IRI to blank subjects before writing. Its JSON-LD writer also
+uses native numbers even with `use_native_types=False`; the comparison uses canonical integers
+and booleans, not padded numerals or doubles. Its reader can flatten an implicit `@graph`
+container into the default graph. On the W3C VC 2.0 signed university degree example (11)
+it reads the same 14 triples but puts the five proof triples in the default graph. It reads
+the expanded output, which names the graph explicitly, as the same dataset.
 
 The Python tests use [rdflib](https://rdflib.readthedocs.io/) as an independent oracle: graph
 isomorphism with the expected results of every RDF 1.1 Turtle and TriG evaluation test, with
 rdflib's reading of the N-Triples syntax tests, and of randomized graphs written by either
-library or converted without text. Randomized datasets round-trip through snapshots in every format (a property test),
+library or converted without text. Randomized datasets round-trip through snapshots in every RDF 1.2 format (a property test),
 random and corrupted input never panics, and [mutation controls](verification.md#mutation-controls) cover
 RDFC-1.0, stable labels, annotation folding, imports, escaping, language tags, IRI resolution and
 time zones.
@@ -582,3 +693,18 @@ blank nodes and annotations), building the snapshot (stable labels, folding and 
 takes about as long as reading N-Triples or Turtle into quads: 2.4 s for both together on a loaded
 machine. `Snapshot.from_bytes` loads the same snapshot in 0.5 s. See [the
 measurements](performance.md#rdf-interchange-05).
+
+**JSON-LD 1.1.** Median MB/s read / written in five processes on Linux x86-64,
+Intel Xeon Platinum 8573C, CPython 3.13.18, installed release wheels
+([lab run 52387566846](https://github.com/yoichiozaki/chronograph/actions/runs/52387566846),
+`e8025c88`). Each row was checked by dataset isomorphism before timing. The readers had
+the same text in memory with contexts already inserted; the writers had a snapshot,
+quads or a graph. One warm-up and 1–40 calls per cell and process. The context accounts
+for most bytes in the first two inputs. Throughput uses input bytes for reading and each writer's own
+output size, not necessarily the same number of bytes.
+
+| Document | Triples | Chronograph | PyOxigraph 0.5.14 | rdflib 7.6.0 |
+|---|---:|---:|---:|---:|
+| Four schema.org examples | 48 | 20.37 / 52.52 | 22.94 / 129.24 | 11.47 / 7.09 |
+| W3C VC 2.0 university degree (example 4) | 8 | 38.63 / 51.15 | 16.69 / 141.41 | 9.91 / 7.19 |
+| schema.org 30.1, current HTTPS vocabulary | 17,515 | 22.78 / 51.16 | 35.25 / 175.06 | 5.02 / 8.04 |

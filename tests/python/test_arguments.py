@@ -925,9 +925,37 @@ class Arguments(unittest.TestCase):
             ours, theirs = (graph.commit() for graph in sides)
             return cg.merge(ours, theirs, resolve=lambda conflict: conflict.settle(value)).node_attrs("a")
 
+        def jsonld(method: str, name: str) -> Callable[[Any], object]:
+            context = '"@context":["urn:first","urn:second"],' if name == "contexts" else ""
+            doc = "{" + context + '"@id":"urn:s","p":1,"q":2}'
+
+            def read(value: Any) -> object:
+                options: dict[str, Any] = {name: value}
+                if method == "parse":
+                    return rdf.quads(rdf.parse(doc, "jsonld", **options))
+                if method == "parse_dataset":
+                    return rdf.parse_dataset(doc, "jsonld", **options)
+                if method == "canonicalize":
+                    return rdf.canonicalize(doc, "jsonld", **options)
+                graph = cg.Graph(multigraph=True)
+                getattr(rdf, method)(graph, doc, "jsonld", **options)
+                return rdf.quads(graph.commit())
+
+            return read
+
         attrs = {"x": [1, {"y": [2], "z": [3]}, {"y": [4]}], "y": [[5], [6]], "z": {"x": [7], "y": [8]}}
         numbers = {"a": 1, "b": 3, "c": 7}
+        definitions = {"p": {"@id": "urn:p"}, "q": {"@id": "urn:q"}}
+        contexts = {
+            "urn:first": {"@context": {"p": definitions["p"]}},
+            "urn:second": {"@context": {"q": definitions["q"]}},
+        }
         cases: dict[tuple[str, str], tuple[Callable[[Any], object], Any]] = {
+            **{
+                (f"rdf.{method}", name): (jsonld(method, name), content)
+                for method in ("parse", "parse_dataset", "canonicalize", "append_into", "load_into")
+                for name, content in (("contexts", contexts), ("expand_context", definitions))
+            },
             ("Graph.add_node", "attrs"): (lambda x: edited(s, lambda g: g.add_node("n", x)), attrs),
             ("Graph.add_edge", "attrs"): (lambda x: edited(s, lambda g: g.add_edge("a", "c", 1, x)), attrs),
             ("Graph.set_node_attr", "value"): (lambda x: edited(s, lambda g: g.set_node_attr("a", "k", x)), attrs),
