@@ -5,8 +5,8 @@
 It finds the same tests as `python -m unittest discover -v -s tests/python -t tests/python`, gives them the same names
 and prints the same lines and the same summary. A process gets one test after the other, and those of a class go to the
 same process as long as there is other work for the rest. A class with `setUpClass`, or a module with `setUpModule`, is
-not divided. If a process breaks down, the test that it ran is an error, and another process goes on. A process that does
-not come to its end after its last test is an error, too.
+not divided. If a process breaks down, the test that it ran is an error, and another process goes on. A process that
+does not come to its end after its last test is an error, too.
 
 Everything a test prints comes after its line, not between those of the others. While nothing comes to an end for a
 minute, it says what runs.
