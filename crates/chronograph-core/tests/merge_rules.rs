@@ -12,7 +12,7 @@ use chronograph_core::sparql::{self, UpdateOptions};
 use chronograph_core::{
     Attrs, Conflict, Error, Graph, MergeOptions, Nodes, Repository, Resolution, Result, Snapshot,
     Value, amend_with, diff, merge, merge_bases, merge_changes_with, merge_with, rebase_with,
-    revert_with,
+    revert_with, topological_sort,
 };
 use common::{ONE_IN, Rng};
 
@@ -779,6 +779,34 @@ fn a_rebase_keeps_the_decisions_of_a_merge() {
 // ------------------------------------------------------------------ RDF
 
 const EX: &str = "PREFIX : <http://ex/>";
+
+/// Two links that are fine one by one and a cycle together: a check has to see what a replay makes of them.
+#[test]
+fn a_check_sees_every_version_that_a_ref_gets() {
+    let (_scratch, repo) = Scratch::new();
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b", "c"]).unwrap();
+    let start = repo.publish("main", &g.commit("start"), None).unwrap();
+    let link = |u: &str, v: &str| version(&start, |g| g.add_edge(u, v, 1));
+    let mut seen = Vec::new();
+    let mut publish = |version: &Snapshot| {
+        let check = |version: &Snapshot| {
+            seen.push(version.edge_count());
+            topological_sort(version).map(drop)
+        };
+        let base = Some(start.commit_id());
+        repo.publish_checked("main", version, base, Nodes::Explicit, check)
+    };
+    publish(&link("a", "b")).unwrap();
+    publish(&link("b", "c")).unwrap();
+    assert!(matches!(
+        publish(&link("c", "a")),
+        Err(Error::NotAcyclic { .. })
+    ));
+    // Each version first by itself, and then on top of what others have published.
+    assert_eq!(seen, [1, 1, 2, 1, 3]);
+    assert_eq!(repo.checkout("main").unwrap().edge_count(), 2);
+}
 
 fn triples(text: &str) -> Snapshot {
     rdf::parse(

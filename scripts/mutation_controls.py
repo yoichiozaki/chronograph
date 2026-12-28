@@ -88,6 +88,8 @@ SSSP = "crates/chronograph-core/src/sssp.rs"
 CONN = "crates/chronograph-core/src/connectivity.rs"
 DSU = "crates/chronograph-core/src/dsu.rs"
 MERGE = "crates/chronograph-core/src/merge.rs"
+RESOLVE = "crates/chronograph-core/src/resolve.rs"
+SPANS = "crates/chronograph-core/src/spans.rs"
 STRONG = "crates/chronograph-core/src/strong.rs"
 TRIANGLES = "crates/chronograph-core/src/triangles.rs"
 CORES = "crates/chronograph-core/src/cores.rs"
@@ -2586,6 +2588,78 @@ MUTATIONS = [
         "",
         "repo::gc::tests::a_cancelled_collection_forgets_what_it_has_deleted",
         target="lib",
+    ),
+    Mutation(
+        "a merge that a rule has settled counts as one without changes of its own (what lost comes back)",
+        MERGE,
+        "    let explained = explained && !settled;\n",
+        "",
+        "later_merges_start_from_a_merge_that_a_rule_has_settled",
+        target="merge_rules",
+    ),
+    Mutation(
+        "a node that a rule keeps loses the edges that the removal took along",
+        RESOLVE,
+        "                if !is_kept(self.stays(u) || self.stays(v)) {\n",
+        "                if !is_kept(false) {\n",
+        "the_side_that_wins_has_what_it_has_made",
+        target="merge_rules",
+    ),
+    Mutation(
+        "a node that a rule brings back has only the edges that the change names",
+        RESOLVE,
+        "            None if is_kept(self.returns(u) || self.returns(v)) => {\n",
+        "            None if is_kept(false) => {\n",
+        "the_side_that_wins_has_what_it_has_made",
+        target="merge_rules",
+    ),
+    Mutation(
+        "a change set brings back an edge whose weight it does not know",
+        RESOLVE,
+        "                    if now.weight(&ends).is_none() && !changes.weights.contains_key(&ends) {\n",
+        "                    if now.weight(&ends).is_some() && !changes.weights.contains_key(&ends) {\n",
+        "a_change_set_brings_back_what_it_knows",
+        target="merge_rules",
+    ),
+    Mutation(
+        "a node that a parallel edge keeps in use is a missing end as well",
+        MERGE,
+        "                    |n: &str| self.lineage.multi && ours.is_some() && self.find(n).is_some();\n",
+        "                    |n: &str| self.lineage.multi && ours.is_none() && self.find(n).is_some();\n",
+        "the_side_that_wins_has_what_it_has_made",
+        target="merge_rules",
+    ),
+    Mutation(
+        "a ref moves to what a replay has made, and no check has seen it",
+        REPO,
+        "            if !checked.as_ref().is_some_and(|c| c.same_version(&snap)) {\n",
+        "            if checked.is_none() {\n",
+        "a_check_sees_every_version_that_a_ref_gets",
+        target="merge_rules",
+    ),
+    Mutation(
+        "the first of two equal rows is the one that goes from a history",
+        SPANS,
+        '            let span = open.and_then(Vec::pop).expect("a row that goes was there");\n',
+        '            let span = open.map(|open| open.remove(0)).expect("a row that goes was there");\n',
+        "a_history_has_the_rows_of_every_version",
+        target="query_history",
+    ),
+    Mutation(
+        "the history of a query begins before the version that it shall begin with",
+        SPANS,
+        "        if first.is_some_and(|first| Arc::ptr_eq(first, version)) {\n",
+        "        if first.is_some_and(|first| Arc::ptr_eq(first, version)) && line.len() > 3 {\n",
+        "a_history_has_the_rows_of_every_version",
+        target="query_history",
+    ),
+    Mutation(
+        "the arrays of the arcs into the nodes have the costs of those out of them",
+        "crates/chronograph-core/src/algorithms/real.rs",
+        "    if !incoming || !g.directed {\n        return Ok(values);\n",
+        "    if incoming || !g.directed {\n        return Ok(values);\n",
+        "every_entry_of_the_adjacency_has_the_cost_of_its_arc",
+        target="real_weights",
     ),
     Mutation(
         "an edge whose removal is in conflict takes its nodes with it",
