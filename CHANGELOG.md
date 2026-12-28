@@ -372,6 +372,8 @@ Versioned knowledge graphs, live queries and exact optimization
   their notices; rdflib, owlrl, pyshacl and SciPy (HiGHS) as pinned test-only oracles.
 - WebAssembly: `content`, `query` and `execute` take `"typed": true`, with which integral floats come
   back as floats (`Float64`), so that `1.0` and `1` can be told apart and sent back unchanged.
+- WebAssembly: `query` and `execute` say in `kinds` which columns hold nodes or relationships, which are
+  strings and lists like others in the rows (#686).
 - The Playground edits multigraphs (#420): it lists the parallel edges of a pair with their keys,
   weights and attributes, adds, changes and removes them one by one, and counts them apart from the
   connected pairs that the algorithms see. A timetable with several services per route is a new
@@ -753,8 +755,8 @@ Versioned knowledge graphs, live queries and exact optimization
   `1` (#404).
   IDs and keys reach the engine as they were entered, spaces, line breaks and the empty key included;
   a text that starts with a quote is read as a JSON string (#378, #382).
-  A file that takes long to read no longer replaces a graph that was opened or edited in the meantime
-  (#421, #564).
+  A file that takes long to read no longer replaces a graph that was opened or edited in the meantime,
+  nor one whose forms are in use, whether or not what they hold is accepted (#421, #564, #629).
   A mistake in a new live index no longer ends the current one (#379).
   The tools are tabs with names and arrow keys (#381).
   Versions, nodes, edges and their history can be reached from the keyboard and, through lists, on
@@ -766,7 +768,8 @@ Versioned knowledge graphs, live queries and exact optimization
   New nodes appear in the middle of what the user sees, one beside the other. The first one was
   outside of the canvas on a phone, a very low canvas shrank the graph to a point, and a look at a
   graph that an algorithm had built moved the nodes of the former one. A node that is dragged, or a
-  view that is zoomed, while a layout moves the nodes stays as the user left it (#565).
+  view that is zoomed, while a layout moves the nodes stays as the user left it (#565). A node that is
+  staged again after it was discarded is a new one, where it had come back out of sight (#671).
   `dominator_tree` marks the arcs from each dominator, where it marked those that lead back; pairs that
   a result names without an edge, such as distant dominators and likely links, are dotted lines (#566).
   "Use selection" takes the selected nodes as they are: the ends of a loop as well, and also for
@@ -775,8 +778,17 @@ Versioned knowledge graphs, live queries and exact optimization
   A query or algorithm that fails no longer stands beside the answer, the time and the marks of the
   one before, and an answer says which question it is about once the fields ask for another. Another
   graph starts without the errors, arguments and names that belonged to the last one (#569).
-  A graph that is shown as a whole stays so when the window changes its size, and a table of the
-  largest values no longer begins with NaN.
+  Arguments that the page proposes can be run as they stand after another version or graph is viewed:
+  the nodes in them are those of the graph on display, and the one that `is_isomorphic` compares with
+  stays as long as they name it, where a second run had found it released (#631).
+  Only what gives nodes a number is drawn and ranked as such: a census of triads was, too, if the graph
+  had nodes with the names of all kinds of triads (#632). `hits` has a table of the authorities.
+  A query marks the nodes and edges that it returns, those in lists included, and no longer a node whose
+  ID only equals a text in the rows (#686).
+  The guaranteed error bound of a PageRank index is rounded up; it could be shown too small (#690).
+  A graph that is shown as a whole stays so when the window changes its size or another version is
+  viewed, and a table of the largest values no longer begins with NaN.
+  Zooming out goes as far as the whole graph needs; below a scale of 0.1 it had zoomed in (#685).
 - **Interactive demo.** Versions and shortest paths can be chosen from the keyboard, in the graph or
   from a list, and the page says which version and path it shows (#388).
 - The error for single-edge edits of a multigraph had a line break and spaces in the middle.

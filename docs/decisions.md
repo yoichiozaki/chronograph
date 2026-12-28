@@ -2648,6 +2648,12 @@ order.
        any realm. All others are refused. What is not enumerable is not sent, as in `JSON.stringify`:
        frameworks keep their notes in such properties. A `Map` is recognized by its class or its tag and
        read through its own iteration, because proxies and drafts keep their entries elsewhere.
+     - **More fields are read in one place** (fourth review, #633). `merge` and `mergeChanges` had spread
+       their options into the request before `call` could look at them. A `Map` has no properties, so
+       `implied_nodes` in one was lost, and with it the merge that RDF needs. `call` and the shorthands
+       share the code that reads such a container now, once, and refuse a field that is an argument as
+       well, as `call` always did for `op`. Rejected: letting the option win, or the argument (the other
+       one would be lost without a word).
      - **What the page shows belongs to what the user did last** (third review, #564–#569). An answer,
        its time, its marks on the canvas and a graph that it built are one thing: the next run of the
        same tool takes them back before it begins, so nothing of them can stand beside an error. While
@@ -2658,9 +2664,13 @@ order.
        number wants to compare).
      - **Whoever changes a graph goes on with it**, and whoever tries to: staging, unstaging, commits,
        branches, merges and reverts count, also when the engine refuses them, and a file that is still
-       being read does not replace the graph then. Looking around does not count, be it at versions or
+       being read does not replace the graph then. A form counts as soon as it is used, before anything is
+       read from it (fourth review, #629). The page refuses a timestamp that is no integer, and the
+       browser a name that is missing, so neither got as far as an edit, and the file took the staged edits
+       while their owner corrected the field. Looking around does not count, be it at versions or
        with queries and algorithms. Rejected: counting that too (a file that takes a minute would hardly
-       ever open), and counting only what succeeded (a refused commit is work as well).
+       ever open), counting only what succeeded (a refused commit is work as well), and a note in every
+       place that reads a field (for a missing name no code of the page runs).
      - **Marks have an owner.** The last run and the live index each have their own, for one version, and
        what is cleared comes back only with something new: a run, a new index, or a commit that the index
        has followed. Rejected: marks of the index that are made whenever its version is viewed, which
@@ -2675,7 +2685,10 @@ order.
        proposes nodes only where one is needed and none is selected. Whether an algorithm takes the same
        node twice is for the engine to say, and a test asks it about every one. Only flows and cuts
        refuse; for them the page proposes a second node, and says so. An algorithm that is merely chosen
-       gets the selection only if the viewed version has all of it.
+       gets the selection only if the viewed version has all of it. In a graph with one node that node is
+       both ends, and the page says that a flow or a cut lacks another one (fourth review, #660). It had
+       proposed "b" for the second end, its example for an empty graph, so in the first graph that somebody
+       makes most proposals failed unless the node was called that.
      - **A new node gets a free place where the user looks**: beside its neighbours, or else in the middle
        of the view, at a distance at which neither it nor its name covers another. The view stays unless
        the node would be outside of it. A graph that an algorithm has built has places and a view of its
@@ -2683,6 +2696,56 @@ order.
        to the user, who may drag one or zoom meanwhile. Rejected: random places (some were outside, some
        on top of each other), and showing the whole graph after every node (the user's own view would be
        gone).
+     - **A place belongs to a node that some version has, or that is staged** (fourth review, #671). The page
+       kept the places of nodes that were staged and taken back. The next one of that name appeared there,
+       wherever the user looked by then, and was invisible even after the commit. When a node is staged no
+       longer the engine is asked whether any version has one of that name; if none does, the place is
+       forgotten. One that comes back to its place in an older version is shown there. Rejected: a list of
+       the nodes that are only staged (each drag, commit and merge, and the copy of the places for a
+       derived graph, would have to keep it right).
+     - **Whether a view shows the whole graph is a fact about that view** (fourth review, #630). The page
+       had compared the view with the last one that it had fitted. A look at a derived graph, an arrow key
+       and a click that trembled by a pixel all made another view, so the graph no longer followed the size
+       of the window, and in a narrow one 15 of 26 nodes were outside. The view says now for which canvas it
+       shows the whole graph, wherever the user has been in between, and only moving or zooming it ends
+       that. The page fits such a view again when the canvas has another size, when a part of what it draws
+       would be outside, such as after another branch is checked out, and when the keyboard gets to a node
+       that was dragged out. The smallest scale for zooming is 0.1 or that of the whole graph, whichever is
+       smaller: a large graph in a small window needs less than 0.1, and "−" had made it larger there
+       (#685). Rejected: fitting it with every change (the picture would jump although nothing is hidden).
+     - **A graph that an algorithm has built lives as long as something leads to it** (fourth review, #631):
+       the view, the panel that offers it, a branch, or arguments that name it. The page proposes the viewed
+       graph as the one that `is_isomorphic` compares with. The run released what the panel had offered
+       before it read its arguments, so after a step back to the branch the proposal failed. Whenever one of
+       the four changes, the page asks all of them, and releases what none has. While the arguments cannot
+       be read they may name any. Rejected: holding the graph for the length of the run (pressing "Run" once
+       more would fail), and proposing the graph that is viewed after each step (it would always be compared
+       with itself; to go to another version with the arguments in place is how two are compared).
+     - **A proposal is for the graph that is viewed.** What it was made of, the selection of that moment
+       included, is kept, and another version gets the same proposal with nodes that it has. After a look
+       at an older version the arguments are the former ones again. What the user has written stays.
+     - **Which algorithms give nodes a number is written down** (fourth review, #632). The page had taken
+       every list of pairs for that if the first of each was the name of a node, and in a graph with nodes
+       named after the 16 kinds of triads the census of the whole graph became a ranking of nodes. The
+       canvas and the table ask the same list now, so `hits` has a table, too. A test finds out from the
+       engine which algorithms belong there: it runs each on a graph and on the same graph with other
+       names, which the names of nodes follow and those of triads do not. Rejected: naming the one
+       exception (the next algorithm that returns pairs would be the second).
+     - **Which cells are nodes is for the engine to say** (fourth review, #686). In the rows of a query a node
+       is its ID, a text like any other, and the page had marked every node that was called like some cell:
+       with a node "hub", a query for the attribute `kind = 'hub'` marked that one. The planner knows which
+       variables of a statement are nodes or relationships. So `query` and `execute` say it for each column,
+       also for IDs, for lists and for what `WITH` hands on, and the page marks these cells only. Where the
+       statement does not say it, nothing is marked. Rejected: asking the values while the query runs (the
+       examples of the page return `id(n)`, which is a text by then); a type for every expression (nobody
+       asks for the others); a field in the public results of the Rust library (it would break who takes
+       them apart, so a hidden function plans the statement again, which takes a few microseconds); and a
+       note that the page marks whatever is called like a node (it would explain the defect, not end it).
+     - **A guaranteed bound is rounded up** (fourth review, #690), as in the reports of the benchmarks
+       (decision 109, #640). The page rounded the L1 bound of a PageRank index to the nearest three digits, and
+       for four of its ten samples promised more than the engine does. The bound of a search in the Resilience
+       Lab was rounded up already. The times and gaps that were measured there are the longest and the largest
+       now, where the page had said *at most* and *up to*.
 108. **A page has one place for each fact, and says what that place says (0.5, second to fourth review
      of the demos).** Decision 91 gave the parts of a page one source where they contradicted each other. The
      second review found the same defect one step further out: between the page and its worker, between

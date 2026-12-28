@@ -456,7 +456,7 @@ the recovery chains and onto derived project states the flow index updated incre
 times and rebuilt twice; 449 derived states were rebuilt from scratch and matched.
 
 The product families took 47 s: 84 exact multicommodity flows (2 per reference event and 2 for the
-intact network), a median of 0.56 s and at most 0.97 s each. With the solver as it is now they take
+intact network), 0.56 s in the median and 0.97 s for the longest. With the solver as it is now they take
 about half as long ([performance](performance.md#exact-linear-programs-and-multicommodity-flows-05)).
 A median master problem holds 31,191.5 paths and 6,805 rows, and one pricing round is enough. The
 floating-point basis was optimal in exact arithmetic in all 84 flows, so the exact simplex never

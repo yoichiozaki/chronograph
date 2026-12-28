@@ -927,6 +927,26 @@ fn execute_commits_the_statement_on_a_branch() {
     );
 }
 
+/// In the rows, a node is a text like any other and a relationship a list.
+#[test]
+fn results_say_which_columns_hold_nodes_or_relationships() {
+    let mut s = Session::new();
+    let h = create(&mut s, true, &DAG);
+    let statement = "MATCH (a)-[r]->() RETURN id(a) AS a, 'b' AS b, collect(r) AS r";
+    for (op, version) in [("query", "snapshot"), ("execute", "parent")] {
+        let request = format!(r#"{{"op":"{op}","{version}":{h},"query":"{statement}"}}"#);
+        let r = ok(&mut s, &request);
+        assert_eq!(r.at("columns").to_text(), r#"["a","b","r"]"#);
+        assert_eq!(
+            r.at("kinds").to_text(),
+            r#"["node",null,"relationship"]"#,
+            "{op}"
+        );
+    }
+    let request = format!(r#"{{"op":"execute","parent":{h},"query":"CREATE ()"}}"#);
+    assert_eq!(ok(&mut s, &request).at("kinds").to_text(), "[]");
+}
+
 #[test]
 fn failed_statements_register_nothing() {
     let mut s = Session::new();

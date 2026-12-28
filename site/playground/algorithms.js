@@ -1,6 +1,6 @@
 // What the Playground knows about single algorithms: the arguments it proposes, and the marks it
-// draws over the graph for a result. No DOM access, so tests/wasm/playground.mjs runs every
-// algorithm of the engine through it.
+// draws over the graph for a result, also of a query. No DOM access, so tests/wasm/playground.mjs
+// runs every algorithm of the engine through it.
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
@@ -41,13 +41,21 @@ const TWO_NODES = new Set(["maximum_flow", "maximum_flow_value", "minimum_cut", 
 /** Whether the algorithm cannot take the selected nodes as its ends, because they are one node. */
 export const needsAnother = (name, selected) => TWO_NODES.has(name) && selected.length > 1 && selected[0] === selected[1];
 
+/** Whether the arguments of `template` name one node as both ends of such an algorithm, because the graph
+ * has no other. */
+export function lacksAnother(name, args) {
+  const [a, b] = args.commodities?.[0] ?? [args.source ?? args.s, args.sink ?? args.t];
+  return TWO_NODES.has(name) && a !== undefined && a === b;
+}
+
 /** Arguments for the algorithm `name` on a graph with the nodes `ids`: all that it needs, and with
  * `optional` also those that only name nodes to begin with, to go between or to look at. They hold the
  * `selected` nodes and no other: one node twice as both ends, and as many as there are where it takes
- * any number. For what is not selected the page proposes the first and the last node. */
+ * any number. For what is not selected the page proposes the first and the last node, which are one in
+ * a graph that has no other. "a" and "b" only show where nodes would stand in an empty graph. */
 export function template(name, { ids, selected = [], snapshot, optional = false }) {
   const a = selected[0] ?? ids[0] ?? "a";
-  const other = ids.slice().reverse().find((id) => id !== a) ?? "b";
+  const other = ids.slice().reverse().find((id) => id !== a) ?? (ids.length ? a : "b");
   const b = selected.length < 2 || needsAnother(name, selected) ? other : selected[1];
   const nodes = selected.length ? [...new Set(selected)] : [a];
   const chosen = optional && selected.length > 0;
@@ -63,8 +71,8 @@ export function template(name, { ids, selected = [], snapshot, optional = false 
     case "bfs_layers": return { sources: nodes };
     case "maximum_flow": case "maximum_flow_value": case "minimum_cut": return { source: a, sink: b };
     case "multicommodity_flow": return { commodities: [[a, b]] };
-    case "voronoi_cells": return { centers: selected.length > 1 ? nodes : [a, b] };
-    case "steiner_tree": return { terminals: selected.length > 1 ? nodes : [...new Set([a, b, ids[Math.floor(ids.length / 2)] ?? a])] };
+    case "voronoi_cells": return { centers: chosen || selected.length > 1 ? nodes : [...new Set([a, b])] };
+    case "steiner_tree": return { terminals: chosen || selected.length > 1 ? nodes : [...new Set([a, b, ids[Math.floor(ids.length / 2)] ?? a])] };
     case "common_neighbors": return { u: a, v: b };
     case "k_clique_communities": case "k_truss": return { k: 3 };
     case "modularity": return { communities: [ids] };
@@ -94,17 +102,33 @@ export function template(name, { ids, selected = [], snapshot, optional = false 
   }
 }
 
+/** The graphs that these arguments name beside the one that the algorithm runs on, by their handles. */
+export const graphsIn = (name, args) => (name === "is_isomorphic" && args?.other !== undefined ? [args.other] : []);
+
 const isNodeList = (x, ids) => Array.isArray(x) && x.every((v) => typeof v === "string" && ids.has(v));
 const isGroups = (x, ids) => Array.isArray(x) && x.length > 0 && x.every((g) => isNodeList(g, ids));
 const isLayout = (x, ids) => Array.isArray(x) && x.length > 0 && x.every((p) => Array.isArray(p) && ids.has(p[0]) && Array.isArray(p[1]) && p[1].length === 2);
 const isEdgeList = (x, ids) => Array.isArray(x) && x.length > 0 && x.every((p) => Array.isArray(p) && p.length >= 2 && ids.has(p[0]) && ids.has(p[1]));
 
-/** The `[node, number]` pairs of a result that gives every node a number, or null. */
-export function nodeValues(result, ids) {
-  const x = result?.scores ?? result;
-  const pairs = Array.isArray(x) && x.length > 0 && x.every((p) => Array.isArray(p) && p.length === 2 && ids.has(p[0]) && (typeof p[1] === "number" || typeof p[1] === "bigint"));
-  return pairs ? x : null;
+/** The algorithms that give nodes a number. Their results cannot be told from others by the look of them:
+ * the pairs of triadic_census, a kind of triad and how many there are, are the same in a graph with nodes
+ * of these names. */
+const NODE_NUMBERS = new Set([
+  "pagerank", "personalized_pagerank", "degree_centrality", "in_degree_centrality", "out_degree_centrality", "closeness_centrality",
+  "harmonic_centrality", "betweenness_centrality", "eigenvector_centrality", "katz_centrality", "hits", "laplacian_centrality",
+  "triangles", "clustering", "square_clustering", "average_neighbor_degree", "core_number", "onion_layers", "greedy_color",
+  "single_source_shortest_path_length", "eccentricity", "fiedler_vector", "constraint", "earliest_arrival_times", "shortest_temporal_distances",
+]);
+
+/** The `[node, number]` pairs of a result, for the canvas and for a table alike, or null if the algorithm
+ * has given no numbers to nodes. Of the two numbers that hits gives to each it is the authority. */
+export function nodeValues(name, result) {
+  const pairs = result?.scores ?? result?.authorities ?? result;
+  return NODE_NUMBERS.has(name) && Array.isArray(pairs) && pairs.length > 0 ? pairs : null;
 }
+
+/** What such a number is, where that is not said by the name of the algorithm. */
+export const valueName = (name) => (name === "hits" ? "authority" : "value");
 
 /** Results that name the nodes of a cycle once each. Tours and closed walks end with the node that
  * they begin with. */
@@ -159,6 +183,20 @@ function markCommodities(marks, name, result, args, directed) {
   return marks;
 }
 
+/** The marks for what a query has returned: the nodes and edges in the columns that hold them, alone or
+ * in lists. In the rows themselves the ID of a node is a text like any other. */
+export function visualizeRows({ kinds, rows }, { directed, version }) {
+  const marks = emptyMarks(version);
+  const mark = (value, kind) => {
+    if (kind === "node" && typeof value === "string") marks.nodes.add(value);
+    else if (kind === "relationship" && typeof value?.[0] === "string") marks.edges.add(edgeKey(value[0], value[1], directed));
+    else if (kind && Array.isArray(value)) value.forEach((v) => mark(v, kind));
+  };
+  for (const row of rows) row.forEach((value, i) => mark(value, kinds[i]));
+  marks.label = `query: ${rows.length} row(s)`;
+  return marks;
+}
+
 /** The marks for `result`, which the algorithm `name` returned for `args` on a version with the
  * nodes `ids` (a Set). */
 export function visualize(name, result, args, { ids, directed, version }) {
@@ -177,6 +215,12 @@ export function visualize(name, result, args, { ids, directed, version }) {
     if (best.length < result.length) marks.label = `${name}: the best ${best.length} of ${result.length} pairs`;
     return marks;
   }
+  const values = nodeValues(name, result);
+  if (values) {
+    marks.values = new Map(values);
+    if (name === "hits") marks.label = `${name} (${valueName(name)})`;
+    return marks;
+  }
   const asPath = /path|tsp|christofides|traveling|hamiltonian|walk|cycle|dijkstra/.test(name);
   let r = result;
   if (EDGE_RESULTS.test(name) && isEdgeList(r, ids)) {
@@ -186,9 +230,7 @@ export function visualize(name, result, args, { ids, directed, version }) {
     return marks;
   }
   if (r && typeof r === "object" && !Array.isArray(r)) {
-    if (r.scores) r = r.scores;
-    else if (r.authorities) r = r.authorities;
-    else if (r.communities) r = r.communities;
+    if (r.communities) r = r.communities;
     else if (r.cells) r = r.cells.map(([, members]) => members);
     else if (r.partition) r = r.partition;
     else if (r.flows) {
@@ -201,8 +243,6 @@ export function visualize(name, result, args, { ids, directed, version }) {
   if (isLayout(r, ids)) {
     marks.layout = r;
     marks.label = `${name} applied to the canvas`;
-  } else if (nodeValues(r, ids)) {
-    marks.values = new Map(r);
   } else if (asPath && isNodeList(r, ids)) {
     marks.path = r;
   } else if (asPath && Array.isArray(r) && r.length && Array.isArray(r[0]) && (isNodeList(r[0], ids) || isNodeList(r[0][1], ids))) {

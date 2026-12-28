@@ -13,14 +13,15 @@
 //! (an ID names a node whose labels and properties must equal the expected ones), relationships
 //! likewise (`[u, v]` names an edge with the expected type and properties), and side effects are
 //! counted as the TCK defines them: nodes, relationships, `(element, key, value)` properties and
-//! distinct labels before and after.
+//! distinct labels before and after. The tables tell nodes and relationships from other values, so
+//! they also check what `column_kinds` says of each column.
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-use chronograph_core::query::{StandingOptions, StandingQuery};
+use chronograph_core::query::{ColumnKind, StandingOptions, StandingQuery, column_kinds};
 use chronograph_core::{
     Error, ExecuteResult, Graph, Result, Snapshot, UpdateCounters, UpdateMode, UpdatePolicy, Value,
     execute, query,
@@ -594,6 +595,42 @@ fn compare_rows(
     Ok(())
 }
 
+/// What the cells hold, alone or in lists: `None` if nothing but null, which any column can, and
+/// `Some(None)` if anything else than nodes or than relationships is among it.
+fn held(cells: &[Tv]) -> Option<Option<ColumnKind>> {
+    let kinds = cells.iter().filter_map(|cell| match cell {
+        Tv::Null => None,
+        Tv::Node(..) => Some(Some(ColumnKind::Node)),
+        Tv::Rel(..) => Some(Some(ColumnKind::Relationship)),
+        Tv::List(items) => held(items),
+        _ => Some(None),
+    });
+    kinds.reduce(|a, b| if a == b { a } else { None })
+}
+
+/// Checks what `column_kinds` says of the statement `text`, which gave `columns` and has the result
+/// `table`.
+fn compare_kinds(
+    text: &str,
+    params: &BTreeMap<String, Value>,
+    columns: &[String],
+    table: &[Vec<String>],
+) -> std::result::Result<(), String> {
+    let kinds = column_kinds(text, params).map_err(|e| e.to_string())?;
+    assert_eq!(kinds.len(), columns.len(), "{text}");
+    for (column, kind) in columns.iter().zip(kinds) {
+        let i = table[0].iter().position(|c| c == column).unwrap();
+        let cells = table[1..].iter().map(|row| parse_value(&row[i]));
+        let cells = cells.collect::<std::result::Result<Vec<_>, _>>()?;
+        if let Some(want) = held(&cells)
+            && want != kind
+        {
+            return Err(format!("column {column} holds {want:?}, not {kind:?}"));
+        }
+    }
+    Ok(())
+}
+
 /// The kinds of errors a statement reports, apart from those of the graph's own rules.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Report {
@@ -885,6 +922,9 @@ fn run(sc: &Scenario, executor: Executor<'_>) -> std::result::Result<(), String>
                 }
             }
             other => return Err(format!("unsupported step: {other}")),
+        }
+        if t.starts_with("the result should be") && step.table.len() > 1 {
+            compare_kinds(query, &params, &r.columns, &step.table)?;
         }
     }
     Ok(())
