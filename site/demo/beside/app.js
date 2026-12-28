@@ -131,6 +131,8 @@ function received(side, data) {
 
 function finish(side) {
   side.figure.dataset.done = "";
+  // Until now the roads came in portions, each on top of those before. Drawn as a whole, equal answers make equal maps.
+  if (side.view) drawAll(side);
   const other = side === hand ? chronograph : hand;
   if (other.done < order.length) {
     const more = other.done ? (other.spent / other.done) * (order.length - other.done) : 0;

@@ -18,6 +18,11 @@ const VERDICT = text("#verdict");
 const EFFECT = text("#effect");
 const TRIED = (way) => `Number(${text(`[data-way="${way}"] [data-tried]`)}.split(" ")[0].replaceAll(",", ""))`;
 const click = (selector) => `document.querySelector(${JSON.stringify(selector)}).click()`;
+/** How many pixels of the two maps differ. */
+const DIFFERENT = `(() => {
+  const [a, b] = [...document.querySelectorAll("canvas[data-roads]")].map((c) => new Uint32Array(c.getContext("2d").getImageData(0, 0, c.width, c.height).data.buffer));
+  return a.length === b.length ? a.reduce((n, x, i) => n + (x !== b[i]), 0) : Infinity;
+})()`;
 /** The part of a map's pixels, in per cent, that is this bright: roads whose closure delays somebody are. */
 const BRIGHT = (way) => `(() => {
   const canvas = document.querySelector('[data-way="${way}"] canvas');
@@ -46,8 +51,8 @@ await browserChecks(
     t.note(verdict);
     const [, slow, fast, times] = /^The same answer for all 17,926 roads\. By hand: ([\d.]+) s, with Chronograph: ([\d.]+) s\. That is ([\d.]+) times as fast\.$/.exec(verdict) ?? [];
     check("the answers are the same, and one side needs a part of the time", Number(slow) > 2 * Number(fast) && Number(times) > 2, verdict);
-    const [left, right] = [await evaluate(BRIGHT("hand")), await evaluate(BRIGHT("chronograph"))];
-    check("both maps show the same picture", left > 2 && Math.abs(left - right) < 0.05 * left, `${left} ${right}`);
+    const [bright, different] = [await evaluate(BRIGHT("hand")), await evaluate(DIFFERENT)];
+    check("both maps show the same picture, pixel by pixel", bright > 2 && different === 0, `${bright} ${different}`);
     check("the page says how many places a closed road concerns", /on average those of \d+ places out of 10,000/.test(await evaluate(text("#concerned"))));
 
     // Choosing a road, from the list and on the map.
