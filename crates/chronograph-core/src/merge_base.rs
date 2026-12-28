@@ -63,13 +63,13 @@ use crate::cancel::{Ticker, poll, poll_by};
 use crate::codec::put_value;
 use crate::diff::{Composed, GraphDiff, Nets, assemble, compose_all, net_changes, resolve_sides};
 use crate::error::{Error, Result};
-use crate::graph::{GraphState, Snapshot, edge_target, node_target};
+use crate::graph::{Graph, Snapshot, edge_target, node_target};
 use crate::multi::{decode_record, projected_weights};
-use crate::rdf::annotations::{self, Reader, Settled, Sides, Statement};
+use crate::rdf::annotations::{self, Place, Reader, Settled, Sides, Statement};
 use crate::symbols::{Handle, NamesView};
 use crate::version::{
-    CommitDelta, Meeting, VersionMeta, best_common, descendant_path, is_descendant, paths_between,
-    straight,
+    CommitDelta, Meeting, Own, ParallelKey, VersionMeta, best_common, descendant_path,
+    is_descendant, paths_between, straight,
 };
 
 /// Pairs of versions that are compared at most to find the base of one element. More would take that
@@ -409,27 +409,42 @@ struct NodesApart {
     open: Vec<Handle>,
 }
 
-/// The nodes that a merge concerns, and whether each one is there if it is decided by itself (`None`:
-/// that is not known).
+/// What a merge gives if every element is decided by itself.
 #[derive(Default)]
-pub(crate) struct Expected(HashMap<Handle, Option<bool>>);
+pub(crate) struct Expected {
+    /// The nodes that the merge concerns, and whether each one is there then (`None`: that is not known).
+    nodes: HashMap<Handle, Option<bool>>,
+    /// The parallel edges that are something else in the merge.
+    edges: Vec<Place>,
+}
 
 impl Expected {
-    /// The nodes that a merge with the content `merged` has changed itself, sorted
-    /// ([`crate::version::CommitDelta::own_nodes`]).
-    pub(crate) fn others(self, merged: &GraphState) -> Vec<Handle> {
-        let nodes = self.0.into_iter();
-        let others = nodes.filter(|(node, there)| *there != Some(merged.contains(*node)));
-        let mut others: Vec<Handle> = others.map(|(node, _)| node).collect();
-        others.sort_unstable();
-        others
+    /// What a merge into `ours`, with the content of `merged`, has changed itself
+    /// ([`CommitDelta::own_nodes`], [`CommitDelta::own_edges`]).
+    pub(crate) fn others(mut self, ours: &Snapshot, merged: &Graph) -> Own {
+        let find = |id: &str| merged.lineage.symbols.lookup(id);
+        let edges = self.edges.into_iter();
+        let edges = edges.filter_map(|(u, v, key)| Some(((find(&u)?, find(&v)?), key)));
+        let mut edges: Vec<ParallelKey> = edges.collect();
+        for node in edges.iter().flat_map(|&((u, v), _)| [u, v]) {
+            let there = self.nodes.entry(node);
+            there.or_insert_with(|| Some(ours.state().contains(node)));
+        }
+        let nodes = self.nodes.into_iter();
+        let others = nodes.filter(|(node, there)| *there != Some(merged.state.contains(*node)));
+        let mut nodes: Vec<Handle> = others.map(|(node, _)| node).collect();
+        nodes.sort_unstable();
+        edges.sort_unstable();
+        Own {
+            nodes: nodes.into(),
+            edges: edges.into(),
+        }
     }
 }
 
 impl Incoming {
-    /// What is to be expected of the nodes in a merge into `ours`; nothing if they do not follow from
-    /// their edges.
-    pub(crate) fn expected_nodes(&self, ours: &Snapshot) -> Expected {
+    /// What is to be expected in a merge into `ours`; nothing if nodes do not follow from their edges.
+    pub(crate) fn expected(&self, ours: &Snapshot) -> Expected {
         let Some(apart) = &self.apart else {
             return Expected::default();
         };
@@ -446,7 +461,11 @@ impl Incoming {
         let changed = apart.changed.iter();
         nodes.extend(changed.map(|(node, after)| (*node, Some(*after))));
         nodes.extend(apart.open.iter().map(|node| (*node, None)));
-        Expected(nodes)
+        let edges = self.settled.as_ref().map(|settled| settled.own.clone());
+        Expected {
+            nodes,
+            edges: edges.unwrap_or_default(),
+        }
     }
 
     /// The change set that gives the merged content, or the conflicts of the merge, if it is applied
@@ -532,7 +551,7 @@ pub(crate) fn incoming(
                 node_attrs: net_changes(changes.node_attrs),
                 edge_attrs,
             },
-            explained: settled.is_none(),
+            explained: settled.as_ref().is_none_or(|settled| !settled.renumbered),
             plain,
             apart,
             settled,
@@ -568,13 +587,12 @@ pub(crate) fn incoming(
         (merge.settle::<Nodes>()?, None)
     };
     let node_attrs = merge.settle::<NodeAttrs>()?;
-    let differing = merge.differing::<EdgeAttrs>();
+    let edge_attrs = merge.settle::<EdgeAttrs>()?;
     let known = if annotated {
-        merge.annotated(&differing)?
+        merge.annotated()?
     } else {
         Vec::new()
     };
-    let edge_attrs = merge.settle_among::<EdgeAttrs>(differing)?;
     let settled = annotated.then(|| settle(&edge_attrs, known)).flatten();
     let edges = if ours.is_multigraph() {
         projected(ours, &edge_attrs)
@@ -588,7 +606,7 @@ pub(crate) fn incoming(
             node_attrs,
             edge_attrs,
         },
-        explained: merge.explained && settled.is_none(),
+        explained: merge.explained && settled.as_ref().is_none_or(|settled| !settled.renumbered),
         plain: also.is_none() || (plain && one),
         apart,
         settled,
@@ -635,6 +653,8 @@ impl Changed {
             if version.merged.is_some() {
                 self.anything |= !version.explained;
                 self.nodes.extend(version.delta.own_nodes());
+                self.edge_attrs
+                    .extend(version.delta.own_edges().iter().cloned());
                 continue;
             }
             poll_by(1 + version.delta.nodes.len() + version.delta.edges.len());
@@ -894,14 +914,8 @@ impl<'a> ByElement<'a> {
     /// The elements that the merge changes in `ours`, or cannot decide: `(element, base, value in
     /// theirs)`.
     fn settle<K: Listed>(&mut self) -> Result<Vec<Net<K>>> {
-        let differing = self.differing::<K>();
-        self.settle_among::<K>(differing)
-    }
-
-    /// [`ByElement::settle`] for these elements ([`ByElement::differing`]).
-    fn settle_among<K: Kind>(&mut self, differing: Vec<Net<K>>) -> Result<Vec<Net<K>>> {
         let mut changes = Vec::new();
-        for (key, now, after) in differing {
+        for (key, now, after) in self.differing::<K>() {
             poll();
             if let Some(base) = self.base_of_change::<K>(&key, &now, &after)? {
                 changes.push((key, base, after));
@@ -934,25 +948,40 @@ impl<'a> ByElement<'a> {
         Ok((changes, apart))
     }
 
-    /// What the base and `theirs` have of the triples whose annotations can differ from those in `ours`,
-    /// given all parallel edges that do. An annotation is an element of its own.
-    fn annotated(&mut self, differing: &[Net<EdgeAttrs>]) -> Result<Vec<(Statement, Sides)>> {
+    /// What the base and `theirs` have of the triples that one of them says something else about than the
+    /// base, or than one of the common versions: [`ByElement::differing`] for annotations, which are
+    /// elements of their own.
+    ///
+    /// Without a triple that has had reifiers of its own in one of these versions, there is nothing to
+    /// decide here. Every annotation is the only one of its triple then, and a part of its parallel edge.
+    fn annotated(&mut self) -> Result<Vec<(Statement, Sides)>> {
         let symbols = &self.ours.inner.lineage.symbols;
         let edge = |u: &str, v: &str, key: &Arc<str>| {
             Some(((symbols.lookup(u)?, symbols.lookup(v)?), key.clone()))
         };
-        let (mut known, mut seen) = (Vec::new(), HashSet::new());
-        for (((u, v), key), ..) in differing {
-            poll();
-            let ends = [*u, *v].map(|node| self.names.get(node));
-            // Where no version has had its triple term, there is one form of an annotation only.
-            let has_been = |term: &str| symbols.lookup(term).is_some();
-            let Some(statement) = Statement::of([ends[0], ends[1], key], has_been) else {
-                continue;
-            };
-            if !seen.insert(statement.place.clone()) {
-                continue;
+        let mut reified: HashSet<Handle> = HashSet::new();
+        for ((r, term), key) in self.touched() {
+            if annotations::is_reification(self.names.get(*r), self.names.get(*term), key) {
+                reified.insert(*term);
             }
+        }
+        let is_reified = |term: &str| {
+            let sides = [self.ours, self.theirs];
+            let there = |h| reified.contains(&h) || sides.iter().any(|s| s.state().contains(h));
+            symbols.lookup(term).is_some_and(there)
+        };
+        let mut statements: HashMap<Place, Statement> = HashMap::new();
+        for ((u, v), key) in self.touched() {
+            poll();
+            let (u, v) = (self.names.get(*u), self.names.get(*v));
+            if let Some(statement) = Statement::of([u, v, key], is_reified) {
+                statements.insert(statement.place.clone(), statement);
+            }
+        }
+
+        let mut known = Vec::new();
+        for statement in statements.into_values() {
+            poll();
             let sides = [self.ours, self.theirs].map(|s| Reader::of_snapshot(s).held(&statement));
             let [Some(ours), Some(theirs)] = sides else {
                 continue;
@@ -966,6 +995,10 @@ impl<'a> ByElement<'a> {
             };
             let old = base.unwrap_or_else(|| after.clone());
             let apart = old != *now && old != *after && now != after;
+            let disputed = match &asserts {
+                Some(edge) if apart => self.base_value::<EdgeAttrs>(edge)?.is_none(),
+                _ => false,
+            };
             let mut before = annotations::Notes::new();
             before.extend(statement.folded(old.as_ref()).flatten());
             let all = theirs.notes.iter().chain(&ours.notes);
@@ -989,10 +1022,22 @@ impl<'a> ByElement<'a> {
             let sides = Sides {
                 records: [old, theirs.record],
                 notes: [before, theirs.notes],
+                disputed,
             };
             known.push((statement, sides));
         }
         Ok(known)
+    }
+
+    /// The parallel edges that [`ByElement::differing`] looks at: those that commits have changed that
+    /// `theirs` or one of the common versions has more than another one.
+    fn touched(&self) -> impl Iterator<Item = &ParallelKey> {
+        let ways = self.ways.iter().flatten();
+        let ways = ways.flat_map(|way| EdgeAttrs::composed(way).keys());
+        let lacking = self.lacking.iter();
+        let lacking = lacking.map(|(pair, side)| &self.pairs[pair].changed[*side]);
+        let own = [&self.sides.changed[THEIRS]].into_iter().chain(lacking);
+        ways.chain(own.flat_map(EdgeAttrs::among))
     }
 
     /// The value of an element in the version that the merge starts from, or the one that a merge of

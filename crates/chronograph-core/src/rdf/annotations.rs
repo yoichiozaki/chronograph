@@ -76,7 +76,7 @@ impl Statement {
     ) -> Option<Statement> {
         let (predicate, graph) = split_key(key);
         let blank = |id: &str| id.starts_with("_:");
-        if predicate == RDF_REIFIES && blank(u) && v.starts_with("<<(") {
+        if is_reification(u, v, key) {
             let Term::Triple(t) = Term::from_node_id(v).ok()? else {
                 return None;
             };
@@ -173,6 +173,51 @@ impl Statement {
         is_own.then(|| Arc::new(attrs))
     }
 
+    /// What else comes and goes where the record of the parallel edge is in conflict: annotations in
+    /// triples. One that is in the record of the common version or of `theirs` is a part of the conflict.
+    fn leave_conflict(&self, ours: &Held, sides: Sides, out: &mut Settled) {
+        let ([old, new], [base, theirs]) = (sides.records, &sides.notes);
+        let [was, is] = [&old, &new].map(|record| {
+            let folded = self.folded(record.as_ref()).flatten();
+            folded.map(|(label, _)| label)
+        });
+        let was = was.filter(|_| !sides.disputed);
+        let gone = ours.loose().filter(|(label, _)| {
+            let goes = base.contains_key(*label) && !theirs.contains_key(*label);
+            goes && was.as_ref() != Some(*label)
+        });
+        let come = theirs.iter().filter(|(label, _)| {
+            let known = base.contains_key(*label) || ours.notes.contains_key(*label);
+            !known && is.as_ref() != Some(*label)
+        });
+        let plain = || Some(plain_record());
+        let notes = gone.map(|note| (note, [plain(), None]));
+        for ((label, attrs), change) in notes.chain(come.map(|note| (note, [None, plain()]))) {
+            out.edits
+                .extend(self.edges(label, attrs).map(|(u, v, key)| {
+                    let [before, after] = change.clone();
+                    (u, v, key, before, after)
+                }));
+        }
+        if sides.disputed && [&old, &ours.record, &new].iter().all(|r| r.is_some()) {
+            // Whoever applies the change set must not take this for the record of a common version.
+            let (u, v, key) = self.place.clone();
+            out.replaced.insert(self.place.clone());
+            out.edits.push((u, v, key, None, new));
+        }
+    }
+
+    /// The parallel edges of the reifier with this label.
+    fn edges(&self, label: &Arc<str>, attrs: &Attrs) -> impl Iterator<Item = Place> {
+        let graph = split_key(&self.reifies).1.map(str::to_string);
+        let quads = self.quads(label, attrs).into_iter().flatten();
+        quads.map(move |q| {
+            let key = edge_key(q.predicate.as_str(), graph.as_deref());
+            let (u, v) = (q.subject.to_node_id(), q.object.to_node_id());
+            (u.into(), v.into(), key.into())
+        })
+    }
+
     /// The changes that lead from one way to keep the statement to another one.
     fn edits(&self, from: &Held, to: &Held, out: &mut Vec<EdgeAttrDiff>) {
         if from.record != to.record {
@@ -183,17 +228,22 @@ impl Statement {
         for (held, other, change) in [(from, to, [plain(), None]), (to, from, [None, plain()])] {
             for (label, attrs) in held.loose().filter(|(label, _)| !other.is_loose(label)) {
                 poll();
-                let quads = self.quads(label, attrs).into_iter().flatten();
-                let graph = split_key(&self.reifies).1;
-                out.extend(quads.map(|q| {
-                    let key = edge_key(q.predicate.as_str(), graph);
+                let edges = self.edges(label, attrs);
+                out.extend(edges.map(|(u, v, key)| {
                     let [before, after] = change.clone();
-                    let (u, v) = (q.subject.to_node_id(), q.object.to_node_id());
-                    (u.into(), v.into(), key.into(), before, after)
+                    (u, v, key, before, after)
                 }));
             }
         }
     }
+}
+
+/// Whether a parallel edge leads from a blank reifier to its triple.
+pub(crate) fn is_reification(u: &str, v: &str, key: &str) -> bool {
+    key.starts_with(RDF_REIFIES)
+        && split_key(key).0 == RDF_REIFIES
+        && u.starts_with("_:")
+        && v.starts_with("<<(")
 }
 
 /// The node ID of the triple term with these node IDs and this predicate.
@@ -343,6 +393,9 @@ impl<'a> Reader<'a> {
 pub(crate) struct Sides {
     pub(crate) records: [Option<Value>; 2],
     pub(crate) notes: [Notes; 2],
+    /// Whether there are several common versions, which conflict about the record. The one here is
+    /// another one that is on neither side, then.
+    pub(crate) disputed: bool,
 }
 
 /// Whether the merge of `ours` and `theirs` asserts a statement, and its annotations there. `None` for a
@@ -353,7 +406,7 @@ fn decide(sides: &Sides, ours: &Held) -> Option<(bool, Notes)> {
     let keeps_one = |notes: &Notes| notes.keys().any(|label| base.contains_key(label));
     if old != now && now != new && new != old {
         let asserted = [old, now, new].iter().all(|record| record.is_some());
-        if !asserted || !(keeps_one(ours) || keeps_one(theirs)) {
+        if sides.disputed || !asserted || !(keeps_one(ours) || keeps_one(theirs)) {
             return None;
         }
     }
@@ -387,14 +440,20 @@ pub(crate) struct Settled {
     replaced: HashSet<Place>,
     /// Those that count instead. They lead from the version or workspace that the change set is applied to.
     edits: Vec<EdgeAttrDiff>,
+    /// The parallel edges that the rule for single ones would have made something else of.
+    pub(crate) own: Vec<Place>,
+    /// Whether a copy of an annotation has got the number of another one, which is gone.
+    pub(crate) renumbered: bool,
 }
 
-/// What applying `changes` to `now` makes of statements and their annotations, as far as it is not the
-/// same as what the rule for single parallel edges makes of them (then `None`). It is not known here
-/// that `changes` do not lead from one version to another one for the statements in `known`: a merge
-/// has found out about them itself.
+/// What applying `changes` to `now` makes of statements and their annotations, where the rule for single
+/// parallel edges makes something else of them. `None` if it does so nowhere.
 ///
-/// It reads the statements that the changes concern, with all their reifiers.
+/// For most statements, `changes` tell what the common version and `theirs` have, because they lead
+/// from one to the other. For those in `known` they need not: a merge that decides element by
+/// element has found out itself what the two have.
+///
+/// The work is that of reading the statements that the changes concern, with all their reifiers.
 pub(crate) fn settle<'c>(
     changes: impl Iterator<Item = Change<'c>> + Clone,
     now: &Reader<'_>,
@@ -450,7 +509,7 @@ pub(crate) fn settle<'c>(
         poll();
         entry.settle(now, &rows, &mut settled);
     }
-    (!settled.replaced.is_empty()).then_some(settled)
+    (!settled.replaced.is_empty() || !settled.edits.is_empty()).then_some(settled)
 }
 
 impl<'c> Concerned<'c> {
@@ -497,7 +556,6 @@ impl<'c> Concerned<'c> {
         loose.retain(|label| !notes[0].contains_key(label));
         loose.extend(notes[1].keys().cloned());
 
-        let merged = self.sides.is_some();
         let sides = match self.sides {
             Some(sides) => sides,
             None => {
@@ -507,26 +565,31 @@ impl<'c> Concerned<'c> {
                         notes.extend(statement.folded(record.as_ref())?);
                     }
                 }
-                Sides { records, notes }
+                Sides {
+                    records,
+                    notes,
+                    disputed: false,
+                }
             }
         };
-        let is_base =
-            held.record == sides.records[0] && held.notes.keys().eq(sides.notes[0].keys());
-        if is_base && !merged {
-            // It becomes what it is in `theirs`.
-            return None;
-        }
         let Some((asserted, notes)) = decide(&sides, &held) else {
-            if merged {
-                // Whoever applies the change set must not take the statement for one of which a side has
-                // an annotation of the common version.
-                let [taken, _] = places;
-                out.replaced.extend(taken);
-            }
+            out.replaced.extend(places.into_iter().flatten());
+            statement.leave_conflict(&held, sides, out);
             return None;
         };
+        let decided: Vec<Arc<str>> = notes.keys().cloned().collect();
         let then = Held::loaded(asserted, notes);
-        if single == Some(&then.record) && then.loose().map(|(label, _)| label).eq(&loose) {
+        let mut own = Vec::new();
+        if single != Some(&then.record) {
+            own.push(statement.place.clone());
+        }
+        let after: BTreeSet<Arc<str>> = then.loose().map(|(label, _)| label.clone()).collect();
+        for label in after.symmetric_difference(&loose) {
+            let known = [&then.notes, &held.notes, &sides.notes[0], &sides.notes[1]];
+            let attrs = known.iter().find_map(|notes| notes.get(label))?;
+            own.extend(statement.edges(label, attrs));
+        }
+        if own.is_empty() {
             return None;
         }
         let is_new = |label: &Arc<str>| !held.is_loose(label);
@@ -536,6 +599,8 @@ impl<'c> Concerned<'c> {
         }
         out.replaced.insert(statement.place.clone());
         out.replaced.extend(places.into_iter().flatten());
+        out.own.extend(own);
+        out.renumbered |= !then.notes.keys().eq(&decided);
         statement.edits(&held, &then, &mut out.edits);
         Some(())
     }
@@ -544,7 +609,9 @@ impl<'c> Concerned<'c> {
 impl Settled {
     /// Puts it into the change set, which is applied to `now`.
     pub(crate) fn put_into(self, changes: &mut GraphDiff, now: &Reader<'_>) {
-        let Settled { replaced, edits } = self;
+        let Settled {
+            replaced, edits, ..
+        } = self;
         let ticker = Ticker::new();
         // The ends of these edges come with the edges that take their place, as far as they do.
         let ends = replaced.iter().flat_map(|(u, v, _)| [u, v]);

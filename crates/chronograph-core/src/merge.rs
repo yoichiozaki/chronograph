@@ -573,11 +573,11 @@ impl Graph {
             }
         }
         // Removing an edge must not silently drop attributes the change does not remove. An edge with an
-        // attribute in conflict is in conflict, too.
+        // attribute in conflict is in conflict, too. (In a multigraph, they are edges themselves.)
         let disputed: HashSet<(String, String)> = conflicts
             .iter()
             .filter_map(|conflict| match conflict {
-                Conflict::Attribute { u, v: Some(v), .. } => Some(key(u, v)),
+                Conflict::Attribute { u, v: Some(v), .. } if !self.lineage.multi => Some(key(u, v)),
                 _ => None,
             })
             .collect();
@@ -858,14 +858,14 @@ pub(crate) fn make_merge(
     let incoming = incoming(ours, also, theirs, nodes)?;
     let plain = incoming.plain;
     let explained = incoming.explained && plain;
-    let expected = incoming.expected_nodes(ours);
+    let expected = incoming.expected(ours);
     let mut g = ours.branch();
     g.apply_elements(&incoming.changes(ours, theirs), nodes)?;
-    let own_nodes = explained.then(|| expected.others(&g.state));
+    let own = explained.then(|| expected.others(ours, &g));
     let merging = Merging {
         version: theirs.inner.meta.clone(),
         explained,
-        own_nodes: own_nodes.unwrap_or_default(),
+        own: own.unwrap_or_default(),
     };
     g.merging = Some(merging);
     let merged = commit(&mut g)?;
