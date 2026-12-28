@@ -52,6 +52,7 @@ import time
 import zipfile
 from collections import Counter
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO, Any, TypeGuard
@@ -496,6 +497,23 @@ def whole(value: object, least: int = 0) -> TypeGuard[int]:
     return isinstance(value, int) and not isinstance(value, bool) and value >= least
 
 
+@dataclass(frozen=True)
+class Step:
+    """A command of a profile, and what makes its result a PASS (Runner.run())."""
+
+    name: str
+    argv: Sequence[object]
+    cwd: Path = ROOT
+    mandatory: bool = True
+    parse: Callable[[str], dict[str, int]] | None = None
+    env: dict[str, str] | None = None
+    timeout: float | None = None
+    expect: Callable[[str], str | None] | None = None
+    evidence: Evidence | None = None
+    # Whether a failure is expected, so that nobody needs to see the end of the output.
+    quiet: bool = False
+
+
 class Runner:
     """Runs the steps of a profile, each within a time limit (`limit` seconds unless the step has its own): one that
     hangs is an ERROR, and the next one runs. The evidence is written as it comes about, so that it is there even if
@@ -512,8 +530,9 @@ class Runner:
         self.extra: dict[str, object] = {}
         self._write_summary("UNFINISHED")
 
-    def _log_path(self, name: str) -> Path:
-        return self.out_dir / f"{len(self.results):02d}-{re.sub(r'[^A-Za-z0-9_.-]+', '_', name)[:80]}.log"
+    def _log_path(self, name: str, number: int | None = None) -> Path:
+        number = len(self.results) if number is None else number
+        return self.out_dir / f"{number:02d}-{re.sub(r'[^A-Za-z0-9_.-]+', '_', name)[:80]}.log"
 
     def run(
         self,
@@ -531,52 +550,76 @@ class Runner:
         """Runs one step. A step with a parser must also produce the evidence `evidence` asks for
         (by default: a recognized summary and at least one executed test); exit code 0 without
         it is INCOMPLETE, not PASS."""
-        args = [str(a) for a in argv]
-        env = env or self.env
+        return self.run_all([Step(name, argv, cwd, mandatory, parse, env, timeout, expect, evidence)])[0]
+
+    def run_all(self, steps: Sequence[Step], workers: int = 1) -> list[StepResult]:
+        """Runs steps that do not need each other, as many at a time as there are workers, and records them in their
+        order."""
+        first = len(self.results)
+        if workers <= 1 or len(steps) <= 1:
+            return [self._record(self._run(step, first + k, []), step.quiet) for k, step in enumerate(steps)]
+        limits: list[Limit] = []
+        with ThreadPoolExecutor(workers) as pool:
+            running = [pool.submit(self._run, step, first + k, limits) for k, step in enumerate(steps)]
+            try:
+                results = []
+                for step, future in zip(steps, running, strict=True):
+                    while not wait([future], timeout=1).done:  # in pieces, see joined()
+                        pass
+                    results.append(self._record(future.result(), step.quiet))
+                return results
+            except BaseException:
+                pool.shutdown(wait=False, cancel_futures=True)
+                for limit in limits:
+                    limit.end = -math.inf  # ends the commands that run, for which the pool waits
+                raise
+
+    def _run(self, step: Step, number: int, limits: list[Limit]) -> StepResult:
+        """Runs a step and judges it. Its time limit, which begins now, joins the others."""
+        args = [str(a) for a in step.argv]
+        env = step.env or self.env
         exe = shutil.which(args[0], path=env.get("PATH")) if not os.path.isabs(args[0]) else args[0]
         if exe is None or not Path(exe).exists():
-            result = StepResult(
-                name, args, str(cwd), "UNAVAILABLE", None, 0.0, note=f"tool not found: {args[0]}", mandatory=mandatory
+            note = f"tool not found: {args[0]}"
+            return StepResult(
+                step.name, args, str(step.cwd), "UNAVAILABLE", None, 0.0, note=note, mandatory=step.mandatory
             )
-            self._record(result)
-            return result
-        log_path = self._log_path(name)
-        print(f"[verify] {name}: {' '.join(args)}", flush=True)
+        log_path = self._log_path(step.name, number)
+        print(f"[verify] {step.name}: {' '.join(args)}", flush=True)
+        limit = Limit(self.limit if step.timeout is None else step.timeout)
+        limits.append(limit)
         start = time.perf_counter()
-        output, code = execute([exe, *args[1:]], cwd, env, self.limit if timeout is None else timeout, log_path)
+        output, code = execute([exe, *args[1:]], step.cwd, env, limit, log_path)
         seconds = time.perf_counter() - start
         log_path.write_text(output, encoding="utf-8")
-        counts = parse(output) if parse else {}
+        counts = step.parse(output) if step.parse else {}
         status = "PASS" if code == 0 else ("ERROR" if code is None else "FAIL")
         note = ""
         if status == "PASS" and counts.get("failed", 0):
             status = "FAIL"
-        if status == "PASS" and expect is not None:
-            problem = expect(output)
+        if status == "PASS" and step.expect is not None:
+            problem = step.expect(output)
             if problem:
                 status, note = "FAIL", problem
-        gate = evidence if evidence is not None else DEFAULT_EVIDENCE.get(parse) if parse else None
+        gate = step.evidence
+        if gate is None and step.parse:
+            gate = DEFAULT_EVIDENCE.get(step.parse)
         if status == "PASS" and gate is not None:
             problem, note = gate.check(counts, output)
             if problem:
                 status, note = "INCOMPLETE", problem
-        result = StepResult(
-            name,
+        return StepResult(
+            step.name,
             args,
-            str(cwd),
+            str(step.cwd),
             status,
             code,
             round(seconds, 3),
             counts,
             str(log_path.relative_to(ROOT)),
             note,
-            mandatory,
+            step.mandatory,
         )
-        self._record(result)
-        if status != "PASS":
-            tail = output.strip().splitlines()[-40:]
-            print("\n".join(f"[verify]   | {line}" for line in tail), flush=True)
-        return result
 
     def check(self, name: str, fn: Callable[[], tuple[bool, str]], *, mandatory: bool = True) -> bool:
         """Records an in-process check; `fn` returns (ok, details). At the time limit its command is ended, and it
@@ -629,13 +672,19 @@ class Runner:
         status = "UNAVAILABLE" if mandatory else "SKIPPED"
         self._record(StepResult(name, [], str(ROOT), status, None, 0.0, note=reason, mandatory=mandatory))
 
-    def _record(self, result: StepResult) -> None:
+    def _record(self, result: StepResult, quiet: bool = True) -> StepResult:
+        """Writes a result down and prints it, with the end of the output of a step that failed unless it is
+        ``quiet``."""
         self.results.append(result)
         self._write_summary("UNFINISHED")
         tag = "" if result.mandatory else " (optional)"
         extra = f" {result.counts}" if result.counts else ""
         note = f" - {result.note}" if result.note and result.status != "PASS" else ""
         print(f"[verify]   -> {result.status}{tag} in {result.seconds:.1f}s{extra}{note}", flush=True)
+        if not quiet and result.log and result.status != "PASS":
+            tail = (ROOT / result.log).read_text(encoding="utf-8").strip().splitlines()[-40:]
+            print("\n".join(f"[verify]   | {line}" for line in tail), flush=True)
+        return result
 
     def ok(self) -> bool:
         return all(r.status == "PASS" for r in self.results if r.mandatory)
