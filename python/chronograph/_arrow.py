@@ -64,7 +64,7 @@ _OBJECTS = {
     tuple: "lists",
     dict: "dicts",
 }
-_VALUES = type({}.values())
+_VALUES: type[Any] = type({}.values())
 
 
 def _items(x: Any) -> tuple[Any, ...]:
