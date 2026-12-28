@@ -142,6 +142,14 @@ different things, or an object, the parts have names:
 | `voronoi_cells` | `{cells, unreachable}` |
 | `densest_subgraph` | `{density, nodes}` |
 
+**Kinds of columns.** In the rows of `query` and `execute` a node is its ID and a relationship
+`[u, v]`, a string and a list like any other. `kinds` has an entry for each column: `"node"` or
+`"relationship"` if the statement makes sure that the column holds nothing else, alone or in lists,
+apart from `null`, and otherwise `null`. It makes sure of the variables of patterns, of `id`,
+`startNode` and `endNode`, of what lists, indexes, `CASE`, `coalesce`, `collect`, `min` and `max` make
+of these, and of what `WITH` and `UNWIND` hand on, but not of a property, a literal or a parameter in
+which the ID of a node is written.
+
 **Exact rationals.** The [exact linear programs](linear-programming.md) (`linear_program`) and
 `multicommodity_flow` return rationals as strings `"p/q"` in lowest terms, always with the
 denominator (`"5/1"`), so that no digit is lost: `const [p, q] = s.split("/").map(BigInt)`.
@@ -208,8 +216,8 @@ digest, as the content is the same.
 | `merge_bases` | `a`, `b` | the IDs of the versions that a merge of the two starts from, newest first: one, unless branches have merged each other |
 | `common_ancestor` | `a`, `b` | version ID, from the parents alone |
 | `is_ancestor` | `a`, `b` | whether `a` is an ancestor of (or equal to) `b` |
-| `query` | `snapshot`, `query`, `params` ({}), `typed` (false) | `{columns, rows}` ([query language](query.md)) |
-| `execute` | `parent`, `query`, `params` ({}), `edits` ([]), `message` (""), `timestamp`, `typed` (false) | child snapshot of `parent` with the `edits` and then the statement applied ([changing a workspace](query.md#changing-a-workspace)): the summary plus `columns`, `rows` and `counters` (`{nodes_created, nodes_deleted, edges_created, edges_deleted, properties_set, labels_added, labels_removed}`); nothing is registered when it fails |
+| `query` | `snapshot`, `query`, `params` ({}), `typed` (false) | `{columns, kinds, rows}` ([query language](query.md); [kinds of columns](#protocol)) |
+| `execute` | `parent`, `query`, `params` ({}), `edits` ([]), `message` (""), `timestamp`, `typed` (false) | child snapshot of `parent` with the `edits` and then the statement applied ([changing a workspace](query.md#changing-a-workspace)): the summary plus `columns`, `kinds`, `rows` and `counters` (`{nodes_created, nodes_deleted, edges_created, edges_deleted, properties_set, labels_added, labels_removed}`); nothing is registered when it fails |
 | `run` | `snapshot`, `algorithm`, `args` ({}) | the algorithm's result; operators return a snapshot |
 | `linear_program` | `objective`, `constraints` ([]), `bounds`, `maximize` (false), `float_guidance` (true), `basis` | an exact linear program's `{status, objective, x, duals, reduced_costs, ray, basis, stats}` ([above](#protocol)) |
 | `lp_create` | `objective`, `constraints` ([]), `bounds`, `maximize` (false) | `{program, variables, constraints}`: a program under the handle `program`, to change and solve again ([scenarios](linear-programming.md#scenarios)), and its size |

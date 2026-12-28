@@ -6,6 +6,7 @@ use std::fmt;
 
 use chronograph_core::lp::LinearProgram;
 use chronograph_core::ontology::Reasoner;
+use chronograph_core::query::{ColumnKind, column_kinds};
 use chronograph_core::{
     Attrs, Components, ConnectivityOptions, Direction, Error, Graph, Nodes, PageRankIndex,
     SNAPSHOT_FORMAT_VERSION, Savepoint, ShortestPaths, Snapshot, SsspOptions, UpdateMode,
@@ -553,23 +554,32 @@ fn index_summary(handle: u64, index: &Index) -> Json {
     }
 }
 
-/// The `columns` and `rows` entries of a query result.
-pub(crate) fn table(
+/// The `columns`, `kinds` and `rows` entries of the result of the statement `text`.
+fn table(
+    text: &str,
+    params: &BTreeMap<String, Value>,
     columns: Vec<String>,
     rows: &[Vec<Value>],
     write: WriteValue,
-) -> Vec<(String, Json)> {
+) -> Result<Vec<(String, Json)>, ApiError> {
+    let kind = |kind| match kind {
+        Some(ColumnKind::Node) => Json::Str("node".to_string()),
+        Some(ColumnKind::Relationship) => Json::Str("relationship".to_string()),
+        None => Json::Null,
+    };
+    let kinds = column_kinds(text, params)?.into_iter().map(kind).collect();
     let rows = rows
         .iter()
         .map(|row| Json::Arr(row.iter().map(write).collect()))
         .collect();
-    vec![
+    Ok(vec![
         (
             "columns".to_string(),
             Json::Arr(columns.into_iter().map(Json::Str).collect()),
         ),
+        ("kinds".to_string(), Json::Arr(kinds)),
         ("rows".to_string(), Json::Arr(rows)),
-    ]
+    ])
 }
 
 fn pairs<T>(items: Vec<(std::sync::Arc<str>, T)>, f: impl Fn(T) -> Json) -> Json {
@@ -1038,7 +1048,8 @@ impl Session {
                     .unwrap_or_default();
                 let write = values(a)?;
                 let result = query(&s, text, &params).map_err(|e| query_error(text, e))?;
-                Out::Value(Json::Obj(table(result.columns, &result.rows, write)))
+                let table = table(text, &params, result.columns, &result.rows, write)?;
+                Out::Value(Json::Obj(table))
             }
             "execute" => {
                 let parent = self.snapshot(a, "parent")?;
@@ -1066,7 +1077,7 @@ impl Session {
                     ("labels_removed", c.labels_removed),
                 ]
                 .map(|(k, n)| (k, uint(u128::from(n))));
-                let mut extra = table(result.columns, &result.rows, write);
+                let mut extra = table(text, &params, result.columns, &result.rows, write)?;
                 extra.push(("counters".to_string(), obj(counters)));
                 Out::Executed(child, unchanged.then_some(parent), extra)
             }

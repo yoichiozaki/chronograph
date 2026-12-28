@@ -2731,6 +2731,16 @@ order.
        engine which algorithms belong there: it runs each on a graph and on the same graph with other
        names, which the names of nodes follow and those of triads do not. Rejected: naming the one
        exception (the next algorithm that returns pairs would be the second).
+     - **Which cells are nodes is for the engine to say** (fourth review, #686). In the rows of a query a node
+       is its ID, a text like any other, and the page had marked every node that was called like some cell:
+       with a node "hub", a query for the attribute `kind = 'hub'` marked that one. The planner knows which
+       variables of a statement are nodes or relationships. So `query` and `execute` say it for each column,
+       also for IDs, for lists and for what `WITH` hands on, and the page marks these cells only. Where the
+       statement does not say it, nothing is marked. Rejected: asking the values while the query runs (the
+       examples of the page return `id(n)`, which is a text by then); a type for every expression (nobody
+       asks for the others); a field in the public results of the Rust library (it would break who takes
+       them apart, so a hidden function plans the statement again, which takes a few microseconds); and a
+       note that the page marks whatever is called like a node (it would explain the defect, not end it).
 108. **A page has one place for each fact, and says what that place says (0.5, second and third review
      of the demos).** Decision 91 gave the parts of a page one source where they contradicted each other. The
      second review found the same defect one step further out: between the page and its worker, between

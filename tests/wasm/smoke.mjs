@@ -246,6 +246,7 @@ check("NaNs keep their sign and payload through the wrapper", () => {
 check("queries with parameters", () => {
   const r = cg.query(base.snapshot, "MATCH (a)-[r]-(b) WHERE weight(r) >= $min AND id(a) < id(b) RETURN id(a) AS a, id(b) AS b ORDER BY a", { min: 2 });
   assert.deepEqual(r.columns, ["a", "b"]);
+  assert.deepEqual(r.kinds, ["node", "node"]);
   assert.deepEqual(r.rows, [["a", "c"], ["b", "c"], ["d", "e"]]);
   assert.throws(() => cg.query(base.snapshot, "MATCH (n) RETURN 😀"), (e) => e.name === "QuerySyntaxError" && e.details.position === 17);
 });
@@ -253,7 +254,7 @@ check("queries with parameters", () => {
 check("execute commits a statement on a branch", () => {
   const text = "MATCH (a) WHERE id(a) = $a CREATE (a)-[:T {weight: 5}]->(n:New {name: 'x'}) RETURN id(n) AS n";
   const r = cg.execute(base.snapshot, text, { a: "a" }, "add", 9);
-  assert.deepEqual([r.columns, r.rows, r.message, r.timestamp, r.nodes], [["n"], [["6"]], "add", 9, 7]);
+  assert.deepEqual([r.columns, r.kinds, r.rows, r.message, r.timestamp, r.nodes], [["n"], ["node"], [["6"]], "add", 9, 7]);
   assert.deepEqual(r.counters, {
     nodes_created: 1, nodes_deleted: 0, edges_created: 1, edges_deleted: 0, properties_set: 2, labels_added: 1, labels_removed: 0,
   });

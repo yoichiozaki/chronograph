@@ -5,7 +5,7 @@
 
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
-import { graphsIn, lacksAnother, nodeValues, pathEdges, template, visualize } from "../../site/playground/algorithms.js";
+import { graphsIn, lacksAnother, nodeValues, pathEdges, template, visualize, visualizeRows } from "../../site/playground/algorithms.js";
 import { decode, encode, float, Float64, load } from "../../site/playground/chronograph.js";
 import { APART, ARROW, edgeShape, freeAngle, freePlace, loopShape } from "../../site/playground/drawing.js";
 import { changeOf, describeEdit, freeKey, replay } from "../../site/playground/staging.js";
@@ -150,6 +150,27 @@ check("results show every value as it is", () => {
   const texts = values.map(formatCell);
   assert.equal(new Set(texts).size, values.length, texts.join(" | "));
   assert.deepEqual([formatCell("Shin-Osaka"), formatCell("New York"), formatCell("1:5")], ["Shin-Osaka", "New York", "1:5"]);
+});
+
+check("a query marks the nodes and edges that it returns, and no text that equals an ID", () => {
+  const { snapshot } = cg.create({ directed: true, edits: [{ op: "add_node", id: "hub" }, { op: "add_node", id: "x", attrs: { kind: "hub", pair: ["x", "hub"] } }, { op: "add_node", id: "y" },
+    { op: "add_edge", u: "y", v: "x", weight: 1 }, { op: "add_edge", u: "x", v: "hub", weight: 2 }] });
+  const marked = (what, directed = true) => {
+    // The one match is y, x, hub.
+    const result = cg.call("query", { snapshot, query: `MATCH (a)-[r]->(b)-[q]->(c) RETURN ${what}`, typed: true });
+    const { nodes, edges } = visualizeRows(result, { directed });
+    return [...nodes, ...edges].sort().join(" ");
+  };
+  for (const [what, expected] of [
+    ["b.kind, b.pair, 'y', ['y', 'x'], properties(b)", ""],
+    ["b.kind, id(b)", "x"],
+    ["null, a, collect(c)", "hub y"],
+    ["[id(a), b]", "x y"],
+    ["r, b.pair", '["y","x"]'],
+    ["collect([r, q])", '["x","hub"] ["y","x"]'],
+  ]) assert.equal(marked(what), expected, what);
+  assert.equal(marked("r", false), '["x","y"]', "an undirected edge has one name");
+  cg.release([snapshot]);
 });
 
 check("long results break into lines and are cut with a note", () => {

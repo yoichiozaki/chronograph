@@ -1,7 +1,7 @@
 // Chronograph Playground: a versioned-graph editor running the real engine (WebAssembly).
 // Everything here talks to the engine through chronograph.js; see docs/wasm.md for the protocol.
 
-import { emptyMarks, FEATURED, graphsIn, lacksAnother, needsAnother, nodeValues, pathEdges, template, valueName, visualize } from "./algorithms.js";
+import { emptyMarks, FEATURED, graphsIn, lacksAnother, needsAnother, nodeValues, pathEdges, template, valueName, visualize, visualizeRows } from "./algorithms.js";
 import { ChronographError, load } from "./chronograph.js";
 import { ARROW, edgeShape, freeAngle, freePlace, loopShape } from "./drawing.js";
 import { changeOf, describeEdit, freeKey, noEdge, replay } from "./staging.js";
@@ -1513,18 +1513,8 @@ function runQuery() {
     const t0 = performance.now();
     const result = cg.call("query", { snapshot: rec.snapshot, query: text, params, typed: true });
     const ms = performance.now() - t0;
-    const data = content(rec);
-    const ids = new Set(data.nodes.map((n) => n.id));
-    const marks = emptyMarks(rec.version);
-    for (const row of result.rows) {
-      for (const v of row) {
-        if (typeof v === "string" && ids.has(v)) marks.nodes.add(v);
-        if (Array.isArray(v) && v.length === 2 && typeof v[0] === "string" && ids.has(v[0]) && ids.has(v[1])) marks.edges.add(edgeKey(v[0], v[1], rec.directed));
-      }
-    }
-    marks.label = `query: ${result.rows.length} row(s)`;
     const shown = result.rows.slice(0, 500);
-    answer("query", rec, marks, [
+    answer("query", rec, visualizeRows(result, rec), [
       h("p", { class: "muted small" }, `${result.rows.length} row(s) in ${ms.toFixed(1)} ms${shown.length < result.rows.length ? `; the first ${shown.length} are shown` : ""}`),
       h("table", {}, h("thead", {}, h("tr", {}, result.columns.map((c) => h("th", {}, c)))),
         h("tbody", {}, shown.map((row) => h("tr", {}, row.map((v) => h("td", {}, truncate(formatCell(v), 1000))))))),

@@ -85,6 +85,7 @@ QUERY_API = "crates/chronograph-core/src/query/mod.rs"
 QUERY_SYNTAX = "crates/chronograph-core/src/query/syntax.rs"
 QUERY_EVAL = "crates/chronograph-core/src/query/eval.rs"
 QUERY_SEEK = "crates/chronograph-core/src/query/seek.rs"
+QUERY_PLAN = "crates/chronograph-core/src/query/exec.rs"
 LOOKUP = "crates/chronograph-core/src/lookup.rs"
 INCREMENTAL = "crates/chronograph-core/src/incremental.rs"
 WASM_CONVERT = "crates/chronograph-wasm/src/convert.rs"
@@ -613,6 +614,14 @@ MUTATIONS = [
         "        if depth <= MAX_DEPTH {",
         "        if depth <= 2 * MAX_DEPTH {",
         "query_nesting_is_limited",
+    ),
+    Mutation(
+        "a value that another clause gave counts as a node as soon as a pattern uses its variable",
+        QUERY_PLAN,
+        "            Expr::Var(v) if self.given.contains(v) => ",
+        "            Expr::Var(v) if self.held.contains_key(v) => ",
+        "the_statement_says_which_columns_hold_nodes_or_relationships",
+        target="query",
     ),
     Mutation(
         "the PageRank index gives an added node no residual (teleport and dangling share)",

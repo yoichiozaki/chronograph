@@ -864,6 +864,25 @@ async function answers({ evaluate, check }) {
   const switched = await evaluate(`(() => { act.ask("bad query"); act.run("shortest_path", '{"source": "a", "target": "absent"}'); $("#index-source").value = "absent"; $("#build-index").click(); act.sample("rail"); return [act.shown("query"), act.shown("algorithm"), $("#index-error").textContent]; })()`);
   check("another graph starts without the errors of the one before", same(switched, [nothing, nothing, ""]), JSON.stringify(switched));
 
+  // In the rows a node is a text like any other.
+  const told = await evaluate(`act.open("texts.cgs", [{ op: "add_node", id: "hub" }, { op: "add_node", id: "x", attrs: { kind: "hub", pair: ["x", "hub"] } }, { op: "add_edge", u: "x", v: "hub", weight: 1 }]).then(() => {
+    const marked = (what) => { act.ask("MATCH (n {kind: 'hub'})-[r]-(m) RETURN " + what); return all("#canvas .marked").map((e) => e.dataset.id ?? e.dataset.edge).sort().join(" "); };
+    return ["n.kind, n.pair", "n.kind, id(n)", "r, n.pair", "collect(n), m"].map(marked);
+  })`);
+  check("a query marks what it returns, and nothing that is only called like a text in the rows", same(told, ["", "x", '["x","hub"]', "hub x"]), JSON.stringify(told));
+  const examples = await evaluate(`(() => {
+    act.sample("rail");
+    const ids = new Set(all("#canvas .node").map((e) => e.dataset.id));
+    return all("#query-examples option").map(({ value }) => {
+      $("#query-examples").value = value;
+      $("#query-examples").dispatchEvent(new Event("change"));
+      $("#run-query").click();
+      const named = new Set(all("#query-result td").map((e) => e.textContent).filter((id) => ids.has(id)));
+      return [named.size, all("#canvas .marked").filter((e) => named.has(e.dataset.id)).length, all("#canvas .marked").length];
+    });
+  })()`);
+  check("the examples mark every node that they return", examples.filter(([named]) => named > 0).length > 3 && examples.every(([named, ...marked]) => marked.every((n) => n === named)), JSON.stringify(examples));
+
   // What the fields ask for can change after the run.
   await evaluate(`act.path()`);
   const asked = await evaluate(`(() => {

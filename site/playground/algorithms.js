@@ -1,6 +1,6 @@
 // What the Playground knows about single algorithms: the arguments it proposes, and the marks it
-// draws over the graph for a result. No DOM access, so tests/wasm/playground.mjs runs every
-// algorithm of the engine through it.
+// draws over the graph for a result, also of a query. No DOM access, so tests/wasm/playground.mjs
+// runs every algorithm of the engine through it.
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
@@ -180,6 +180,20 @@ function markCommodities(marks, name, result, args, directed) {
     return `${fieldText(source)} → ${fieldText(sink)}: ${formatRational(amount)}${of}`;
   });
   marks.label = result.value === null ? `${name}: ${result.status}` : `${name}: value ${formatRational(result.value)}`;
+  return marks;
+}
+
+/** The marks for what a query has returned: the nodes and edges in the columns that hold them, alone or
+ * in lists. In the rows themselves the ID of a node is a text like any other. */
+export function visualizeRows({ kinds, rows }, { directed, version }) {
+  const marks = emptyMarks(version);
+  const mark = (value, kind) => {
+    if (kind === "node" && typeof value === "string") marks.nodes.add(value);
+    else if (kind === "relationship" && typeof value?.[0] === "string") marks.edges.add(edgeKey(value[0], value[1], directed));
+    else if (kind && Array.isArray(value)) value.forEach((v) => mark(v, kind));
+  };
+  for (const row of rows) row.forEach((value, i) => mark(value, kinds[i]));
+  marks.label = `query: ${rows.length} row(s)`;
   return marks;
 }
 

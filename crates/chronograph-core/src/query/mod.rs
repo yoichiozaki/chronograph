@@ -229,6 +229,16 @@ pub struct QueryResult {
     pub rows: Vec<Vec<Value>>,
 }
 
+/// What a column holds in every row, alone or in lists, or null (see [`column_kinds`]).
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColumnKind {
+    /// Nodes: their IDs.
+    Node,
+    /// Relationships: `[u, v]`.
+    Relationship,
+}
+
 /// What a statement run by [`execute`] did. Elements count once each; a property or label
 /// counts when the clause changed it (writing a property's current value, or adding a label
 /// a node has, does not count).
@@ -287,6 +297,18 @@ pub fn query(
     check_params(params)?;
     let parsed = syntax::parse(text, true)?;
     exec::run(snapshot, &parsed, params)
+}
+
+/// What each column of the result of a statement holds, as far as the statement says so. (In the
+/// rows, a node is a string and a relationship a list like others. Hidden: this is for the
+/// WebAssembly binding, whose callers draw the graph beside the rows.)
+#[doc(hidden)]
+pub fn column_kinds(
+    text: &str,
+    params: &BTreeMap<String, Value>,
+) -> Result<Vec<Option<ColumnKind>>> {
+    let parsed = syntax::parse(text, false)?;
+    Ok(exec::plan(&parsed, params)?.column_kinds)
 }
 
 /// Runs a statement (see [Changing a workspace](self#changing-a-workspace)) on the workspace

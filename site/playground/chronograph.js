@@ -268,9 +268,13 @@ export class Chronograph {
   history(snapshot) {
     return this.call("history", { snapshot });
   }
+  /** The `columns` and `rows` of the result. In the rows a node is its ID, a string like any other, and a
+   * relationship `[u, v]`; `kinds` says for each column whether it holds these: "node", "relationship"
+   * or null. */
   query(snapshot, query, params = {}) {
     return this.call("query", { snapshot, query, params });
   }
+  /** The new version, with what `query` returns for the statement and with `counters` of its changes. */
   execute(parent, query, params = {}, message = "", timestamp) {
     return this.call("execute", { parent, query, params, message, timestamp });
   }

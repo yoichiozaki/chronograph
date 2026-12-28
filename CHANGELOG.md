@@ -372,6 +372,8 @@ Versioned knowledge graphs, live queries and exact optimization
   their notices; rdflib, owlrl, pyshacl and SciPy (HiGHS) as pinned test-only oracles.
 - WebAssembly: `content`, `query` and `execute` take `"typed": true`, with which integral floats come
   back as floats (`Float64`), so that `1.0` and `1` can be told apart and sent back unchanged.
+- WebAssembly: `query` and `execute` say in `kinds` which columns hold nodes or relationships, which are
+  strings and lists like others in the rows (#686).
 - The Playground edits multigraphs (#420): it lists the parallel edges of a pair with their keys,
   weights and attributes, adds, changes and removes them one by one, and counts them apart from the
   connected pairs that the algorithms see. A timetable with several services per route is a new
@@ -779,6 +781,8 @@ Versioned knowledge graphs, live queries and exact optimization
   stays as long as they name it, where a second run had found it released (#631).
   Only what gives nodes a number is drawn and ranked as such: a census of triads was, too, if the graph
   had nodes with the names of all kinds of triads (#632). `hits` has a table of the authorities.
+  A query marks the nodes and edges that it returns, those in lists included, and no longer a node whose
+  ID only equals a text in the rows (#686).
   A graph that is shown as a whole stays so when the window changes its size or another version is
   viewed, and a table of the largest values no longer begins with NaN.
   Zooming out goes as far as the whole graph needs; below a scale of 0.1 it had zoomed in (#685).

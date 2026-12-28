@@ -11,7 +11,6 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::Range;
 
-use super::QueryResult;
 use super::analysis::{
     check_functions, free_vars, has_aggregate, is_aggregate, mentioned, missing_param,
     no_aggregates, parts, to_columns, ungrouped,
@@ -26,6 +25,7 @@ use super::syntax::{
 use super::update::WriteOp;
 use super::value::{Key, Slots, V, err, truth};
 use super::view::{GraphView, StateView};
+use super::{ColumnKind, QueryResult};
 use crate::attrs::{Attrs, Value};
 use crate::cancel::{self, Large, Ticker};
 use crate::error::{Error, Result};
@@ -125,6 +125,8 @@ pub(crate) struct Program<'q> {
     pub(crate) union_all: bool,
     /// The columns of the result (empty for a statement without `RETURN`).
     pub(crate) columns: Vec<String>,
+    /// What each of them holds (see [`super::column_kinds`]).
+    pub(crate) column_kinds: Vec<Option<ColumnKind>>,
     /// The planned subqueries of `EXISTS` and pattern predicates.
     pub(crate) subs: Vec<Option<SubPlan<'q>>>,
 }
@@ -140,6 +142,8 @@ pub(crate) struct SubPlan<'q> {
 pub(crate) struct Plan<'q> {
     pub(crate) layouts: Vec<Layout>,
     pub(crate) ops: Vec<Op<'q>>,
+    /// What the columns of its `RETURN` hold.
+    column_kinds: Vec<Option<ColumnKind>>,
 }
 
 impl Program<'_> {
@@ -255,6 +259,71 @@ pub(crate) struct Segment {
     /// The variables that some other clause than a pattern gave a value, which may be of any type,
     /// also if a pattern uses them since.
     pub(crate) given: HashSet<String>,
+    /// Those of them that hold nodes or relationships, as the clause says.
+    held: HashMap<String, Held>,
+}
+
+/// What an expression gives, alone or in lists: nodes or relationships, or their IDs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Held {
+    Node,
+    Relationship,
+    /// The ID of a relationship, which is a list already: of two nodes.
+    Ends,
+}
+
+impl From<Held> for ColumnKind {
+    fn from(held: Held) -> ColumnKind {
+        match held {
+            Held::Node => ColumnKind::Node,
+            Held::Relationship | Held::Ends => ColumnKind::Relationship,
+        }
+    }
+}
+
+impl Segment {
+    /// What `e` gives, if the statement says so. (Any expression can also give null.)
+    fn holds(&self, e: &Expr) -> Option<Held> {
+        match e {
+            Expr::Var(v) if self.given.contains(v) => self.held.get(v).copied(),
+            Expr::Var(v) => Some(match (*self.kinds.get(v)?)? {
+                "node" => Held::Node,
+                // (A path is a list of relationships.)
+                _ => Held::Relationship,
+            }),
+            Expr::List(items) => self.all_hold(items),
+            Expr::Case { whens, default, .. } => {
+                self.all_hold(whens.iter().map(|(_, x)| x).chain(default.as_deref()))
+            }
+            // (With a text in the brackets, it can be a property.)
+            Expr::Index(x, i) if matches!(**i, Expr::Lit(Value::Int(_))) => self.elements(x),
+            Expr::Slice(x, ..) => self.elements(x),
+            Expr::Call { name, args, .. } => match (name.as_str(), &args[..]) {
+                ("startnode" | "endnode", _) => Some(Held::Node),
+                ("id", [x]) => Some(match self.holds(x)? {
+                    Held::Node => Held::Node,
+                    _ => Held::Ends,
+                }),
+                ("collect" | "min" | "max", [x]) => self.holds(x),
+                ("head" | "last" | "tail", [x]) => self.elements(x),
+                ("coalesce", _) => self.all_hold(args),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// What the elements of the list `e` are, if the statement says so.
+    fn elements(&self, e: &Expr) -> Option<Held> {
+        self.holds(e).filter(|held| *held != Held::Ends)
+    }
+
+    /// What every one of `exprs` gives, if they agree. (`null` does with all.)
+    fn all_hold<'e>(&self, exprs: impl IntoIterator<Item = &'e Expr>) -> Option<Held> {
+        let exprs = exprs.into_iter().filter(|e| !matches!(e, Expr::Null));
+        let held = exprs.map(|e| self.holds(e));
+        held.reduce(|a, b| if a == b { a } else { None }).flatten()
+    }
 }
 
 /// A graph view without nodes, for the expressions evaluated before any graph is read (`SKIP`
@@ -459,7 +528,7 @@ pub(crate) fn plan<'q>(
         imports: vec![Vec::new(); stmt.subqueries.len()],
         pending: VecDeque::new(),
     };
-    let mut parts = Vec::with_capacity(stmt.parts.len());
+    let mut parts: Vec<Plan> = Vec::with_capacity(stmt.parts.len());
     let mut columns: Option<Vec<String>> = None;
     for part in &stmt.parts {
         let (mut plan, part_columns) = planner.query(part, Vec::new())?;
@@ -489,10 +558,20 @@ pub(crate) fn plan<'q>(
             plan,
         });
     }
+    // A column of a UNION holds what it does in every part.
+    let mut column_kinds = parts[0].column_kinds.clone();
+    for part in &parts[1..] {
+        for (kind, other) in column_kinds.iter_mut().zip(&part.column_kinds) {
+            if kind != other {
+                *kind = None;
+            }
+        }
+    }
     Ok(Program {
         parts,
         union_all: stmt.union_all,
         columns: columns.unwrap_or_default(),
+        column_kinds,
         subs,
     })
 }
@@ -517,11 +596,13 @@ impl<'q> Planner<'q, '_> {
         let mut plan = Plan {
             layouts: vec![Layout::new(initial.clone())],
             ops: Vec::new(),
+            column_kinds: Vec::new(),
         };
         let mut seg = Segment {
             layout: 0,
             given: initial.iter().cloned().collect(),
             kinds: initial.into_iter().map(|n| (n, None)).collect(),
+            held: HashMap::new(),
         };
         let mut columns = None;
         for clause in clauses {
@@ -546,6 +627,8 @@ impl<'q> Planner<'q, '_> {
                         )));
                     }
                     let slot = layout.declare(var);
+                    let held = seg.elements(expr).map(|held| (var.clone(), held));
+                    seg.held.extend(held);
                     seg.kinds.insert(var.clone(), None);
                     seg.given.insert(var.clone());
                     plan.ops.push(Op::Unwind(UnwindOp {
@@ -572,11 +655,15 @@ impl<'q> Planner<'q, '_> {
                             renamed.kinds.insert(name.clone(), kind);
                             if given {
                                 renamed.given.insert(name.clone());
+                                let held = seg.holds(e).map(|held| (name.clone(), held));
+                                renamed.held.extend(held);
                             }
                         }
                         seg = renamed;
                     } else {
                         columns = Some(op.items.iter().map(|(_, c)| c.clone()).collect());
+                        let held = op.items.iter().map(|(e, _)| seg.holds(e));
+                        plan.column_kinds = held.map(|h| h.map(ColumnKind::from)).collect();
                     }
                     plan.ops.push(Op::Project(op));
                 }
