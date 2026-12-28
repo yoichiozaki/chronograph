@@ -86,6 +86,13 @@ def _unboxed(value: Any) -> Any:
     return value
 
 
+def _has_times(dtype: Any) -> bool:
+    """Whether a NumPy type is one of times or durations, or has one among its fields."""
+    if dtype.subdtype is not None:
+        return _has_times(dtype.subdtype[0])
+    return dtype.kind in "Mm" or any(_has_times(dtype[name]) for name in dtype.names or ())
+
+
 def _plain(value: Any, level: int = 0) -> Any:
     """Converts NumPy scalars and arrays (common in NetworkX graphs built from pandas) to
     built-in values, recursively inside lists, tuples and dicts. ``level`` counts the containers
@@ -100,7 +107,7 @@ def _plain(value: Any, level: int = 0) -> Any:
             return _plain(inner, level)
         dtype = getattr(value, "dtype", None)
         content = getattr(dtype, "kind", None)
-        if content in ("M", "m"):
+        if content is not None and _has_times(dtype):
             # tolist() makes a datetime of some times and a bare integer of others.
             raise TypeError(f"attribute values cannot be times ({dtype}): store them as str or int")
         converted = value.tolist()
@@ -114,7 +121,7 @@ def _plain(value: Any, level: int = 0) -> Any:
     if isinstance(value, (list, tuple)):
         return [_plain(item, level + 1) for item in value]
     if isinstance(value, dict):
-        return {key: _plain(item, level + 1) for key, item in value.items()}
+        return {key if type(key) is str else _name(key): _plain(item, level + 1) for key, item in value.items()}
     return value
 
 
@@ -194,13 +201,13 @@ def _imported_attrs(data: Mapping[Any, Any], skip: str | None) -> dict[str, Any]
     """The attributes to copy from a NetworkX data dict: every entry except those with a ``None``
     value and the weight attribute ``skip`` (``None``: there is none)."""
     out: dict[str, Any] = {}
-    distinct = isinstance(data, dict)
+    distinct = type(data) is dict
     for key, value in data.items():
         if value is None:
             continue
         if not isinstance(key, str):
             raise TypeError(f"attribute keys must be str, not {type(key).__name__}")
-        if key == skip:
+        if str.__str__(key) == skip:
             continue
         out[key if distinct else _name(key)] = _plain(value)
     return out

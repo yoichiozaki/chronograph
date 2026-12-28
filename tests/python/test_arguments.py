@@ -1260,6 +1260,12 @@ class Arguments(unittest.TestCase):
                     read(twice)
         with self.assertRaisesRegex(cg.InvalidValueError, "is bound twice"):
             sparql.query(zoo, "ASK {}", twice)
+        if nx is not None:
+            # One that is only called equal to the name of the weight is another attribute.
+            found = imported(Pairs((Folded("WEIGHT"), 9), ("weight", 2), ("tag", "ok")))
+            self.assertEqual(found, [("a", "b", 2, {"WEIGHT": 9, "tag": "ok"})])
+            inner = type("Own", (dict,), {"items": lambda self: Pairs((Folded("a"), 1), (Folded("A"), 2)).items()})()
+            self.assertEqual(imported({"m": inner}), [("a", "b", 1, {"m": {"a": 1, "A": 2}})])
         # The names of a result can come from elsewhere, too.
         for kind in kinds:
             result = sparql.Solutions((kind("a"), kind("A")), (("http://ex/1", "http://ex/2"),))

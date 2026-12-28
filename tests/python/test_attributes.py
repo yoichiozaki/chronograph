@@ -613,7 +613,10 @@ class NetworkXAttributes(unittest.TestCase):
         # A time is no number, whatever its resolution.
         for unit in ("ns", "us", "s", "D", "Y"):
             for time in (np.datetime64("2020-01-01", unit), np.timedelta64(5, unit), np.datetime64("NaT", unit)):
-                for held in (time, [time], np.array([time]), np.array([time], dtype=object), {"at": time}):
+                row = np.array([(1, time)], dtype=[("n", "i8"), ("at", time.dtype)])
+                rows = np.array([(row[0], [time] * 2)], dtype=[("row", row.dtype), ("all", time.dtype, 2)])
+                fields = (row, row[0], rows, rows[["all"]], [rows[0]])
+                for held in (time, [time], np.array([time]), np.array([time], dtype=object), {"at": time}, *fields):
                     timed: Any = nx.Graph()
                     timed.add_node("a", t=held)
                     with self.subTest(repr(held)), self.assertRaisesRegex(TypeError, "cannot be times"):
