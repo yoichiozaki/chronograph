@@ -3185,6 +3185,9 @@ milliseconds: medians of up to 25 runs, *before* one run of commit `d5248df`. Re
 With a quarter of 40,000 or 200,000 nodes in the list, both ways take about the same time (6 to 9 ms, and 47
 to 51 ms), so that is where the engine changes from one to the other.
 
+`FILTER(?x IN (...))` in SPARQL had the same defect (#693). For 4,000 solutions and a list of half of them it
+takes 1.6 ms instead of 131 ms if they are IRIs, and 2.7 ms instead of 1,679 ms if they are numbers.
+
 ## Exact linear programs and multicommodity flows (0.5)
 
 [`linear_program`, `LinearProgram` and `multicommodity_flow`](linear-programming.md) through the
