@@ -610,6 +610,14 @@ class NetworkXAttributes(unittest.TestCase):
         unsupported.add_node("a", data=np.array([np.int64(1), {1, 2}], dtype=object))
         with self.assertRaises(TypeError):
             cg.from_networkx(unsupported, attributes=True)
+        # A time is no number, whatever its resolution.
+        for unit in ("ns", "us", "s", "D", "Y"):
+            for time in (np.datetime64("2020-01-01", unit), np.timedelta64(5, unit), np.datetime64("NaT", unit)):
+                for held in (time, [time], np.array([time]), np.array([time], dtype=object), {"at": time}):
+                    timed: Any = nx.Graph()
+                    timed.add_node("a", t=held)
+                    with self.subTest(repr(held)), self.assertRaisesRegex(TypeError, "cannot be times"):
+                        cg.from_networkx(timed, attributes=True)
         # Arrays that contain themselves or each other, those without a dimension among them, which are no
         # level of nesting: any number of these can be around a value.
         for shape, count in (((1,), 1), ((1,), 2), ((), 1), ((), 2), ((), 3)):

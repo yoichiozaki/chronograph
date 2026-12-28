@@ -664,6 +664,8 @@ Versioned knowledge graphs, live queries and exact optimization
   attributes whose names are equal for their class one was dropped where the mapping is no `dict` (#647).
 - **Python: attributes that contain themselves** in NumPy's arrays of objects without a dimension are an
   `InvalidValueError` in `from_networkx`, like all others. They were a `RecursionError` or a `TypeError` (#678).
+- **Python: times of NumPy** in `from_networkx(..., attributes=True)` are a `TypeError`, like those of Python.
+  Some had become a bare integer, such as the nanoseconds since 1970 of a `datetime64[ns]` (#694).
 - `examples/constellation.py` runs for any number of `--seconds`. From 130 on it ended with
   `StopIteration`, because it no longer had the version it goes back to at the end (#385).
 - The tests of the command-line server pass in UTF-8 mode on a Windows with another code page: they

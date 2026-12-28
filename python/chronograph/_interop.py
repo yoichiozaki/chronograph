@@ -98,10 +98,15 @@ def _plain(value: Any, level: int = 0) -> Any:
         inner = _unboxed(value)
         if inner is not value:
             return _plain(inner, level)
+        dtype = getattr(value, "dtype", None)
+        content = getattr(dtype, "kind", None)
+        if content in ("M", "m"):
+            # tolist() makes a datetime of some times and a bare integer of others.
+            raise TypeError(f"attribute values cannot be times ({dtype}): store them as str or int")
         converted = value.tolist()
         # An object array holds arbitrary objects, NumPy scalars and arrays among them, which
         # tolist() leaves as they are: convert them too (the level bounds self-containing ones).
-        if getattr(getattr(value, "dtype", None), "kind", None) == "O":
+        if content == "O":
             return _plain(converted, level)
         return converted
     if isinstance(value, (list, tuple, dict)) and level >= _MAX_DEPTH:

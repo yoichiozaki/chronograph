@@ -1279,7 +1279,8 @@ histories that `compact_ref` has shortened stay stored until `gc` runs.
   into multigraphs, keys converted with `str`); node IDs must
   be strings unless `node_id` maps them (for example `node_id=str`; a mapping that is not
   one-to-one raises `DuplicateNodeError`). Weights must be integers. With `attributes=True` every
-  other node and edge attribute is copied (NumPy scalars and arrays become built-in values; `None`
+  other node and edge attribute is copied (NumPy scalars and arrays become built-in values, but times
+  are a `TypeError`; `None`
   values are skipped; graph-level attributes are not copied).
 - `to_networkx(snapshot, *, weight="weight")` returns a new `DiGraph` or `Graph` (`MultiDiGraph`
   or `MultiGraph` for a multigraph, with keys) with all attributes; weights go to the `weight` edge
