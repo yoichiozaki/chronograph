@@ -23,6 +23,7 @@ from types import MappingProxyType
 from typing import Any
 
 import chronograph as cg
+from _cases import ONE_IN
 from _oracle import OracleCase, connected_pair, groups, needs_networkx, nx, random_pair
 from chronograph import algorithms as alg
 from chronograph import generators as gen
@@ -739,6 +740,8 @@ class SpectralTests(unittest.TestCase):
         want = math.exp(700) / 712 * math.exp(11)
         for v in ("n000", "n711"):
             self.assertAlmostEqual(got[v] / want, 1.0, places=9)
+        if ONE_IN > 1:
+            return  # with a counter for every line, each of these takes a minute
         with self.assertRaises(cg.LimitExceededError):
             alg.estrada_index(s)
         with self.assertRaises(cg.LimitExceededError):
