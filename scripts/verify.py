@@ -9,10 +9,10 @@ Profiles
          self-tests, oracle.
   full   quick + release-mode tests, doc tests/rustdoc, ignored long campaigns, FFI suite,
          stress subprocesses, mutation controls, benchmark smoke.
-  dist   isolated wheel + sdist builds, packed-file/metadata checks, fresh-venv installs per
-         CPython version from outside the checkout (acceptance, API tests, examples, mypy
-         --strict typed consumer), sdist install, the packed core crate (its files, its tests run
-         from the unpacked archive, an external Cargo consumer), SHA-256 sums.
+  dist   sdist and the wheels built from it (isolated), packed-file/metadata checks, fresh-venv
+         installs per CPython version from outside the checkout (acceptance, API tests, examples,
+         mypy --strict typed consumer), the packed core crate (its files, its tests run from the
+         unpacked archive, an external Cargo consumer), SHA-256 sums.
   bench  benchmark smoke + standard profiles (optional target) via scripts/bench.py.
 
 Every profile writes build/evidence/<profile>-<UTC timestamp>/summary.json (with a number at the
@@ -1583,20 +1583,6 @@ def wheel_files(wheel: Path) -> dict[str, bytes]:
         return {n: z.read(n) for n in z.namelist() if not n.endswith("/") and not n.endswith(".dist-info/RECORD")}
 
 
-def sdist_package_files(sdist: Path) -> dict[str, bytes]:
-    """The Python package files of `sdist` (`python/chronograph/...`) by their installed path."""
-    import tarfile
-
-    files: dict[str, bytes] = {}
-    with tarfile.open(sdist) as t:
-        for member in t.getmembers():
-            parts = member.name.split("/")
-            data = t.extractfile(member) if member.isfile() and parts[1:3] == ["python", "chronograph"] else None
-            if data is not None:
-                files["/".join(parts[2:])] = data.read()
-    return files
-
-
 def check_installed(py: Path, expected: dict[str, bytes]) -> tuple[bool, str]:
     """Whether interpreter `py` has every file of `expected` installed byte for byte."""
     # UTF-8 also for a path that the locale's encoding cannot hold.
@@ -1683,14 +1669,10 @@ def profile_dist(r: Runner, pythons: Sequence[str], parts: Collection[str]) -> N
     try:
         outside = tmp / "outside checkout"
         outside.mkdir()
-        wheels = build_wheels(r, pythons, tmp / "dist") if "wheels" in parts else {}
-        sdist = build_sdist(r, tmp / "dist") if "sdist" in parts else None
-        if wheels or sdist:
-            keep_artifacts(r, [*wheels.values(), *([sdist] if sdist else [])])
-        if "wheels" in parts:
+        if "wheels" in parts and (sdist := build_sdist(r, tmp / "dist")):
+            wheels = build_wheels(r, pythons, unpack_sdist(sdist, tmp / "source"), tmp / "dist")
+            keep_artifacts(r, [*wheels.values(), sdist])
             install_wheels(r, pythons, wheels, tmp, outside)
-        if sdist:
-            install_sdist(r, pythons[-1] if pythons else "3.13", sdist, tmp, outside)
         if "crate" in parts or "crate-tests" in parts:
             package = packed_crate(r, tmp)
             if package is None:
@@ -1704,15 +1686,16 @@ def profile_dist(r: Runner, pythons: Sequence[str], parts: Collection[str]) -> N
         remove_temp(tmp)
 
 
-def build_wheels(r: Runner, pythons: Sequence[str], dist: Path) -> dict[str, Path]:
-    """Builds and checks the wheel of every family that these versions need."""
+def build_wheels(r: Runner, pythons: Sequence[str], source: Path, dist: Path) -> dict[str, Path]:
+    """Builds the wheel of every family that these versions need from the unpacked source distribution, as an installer
+    would do without a wheel. So nothing is missing in it. Checks the wheels."""
     wheels: dict[str, Path] = {}
     for family in sorted({wheel_family(v) for v in pythons}):
         interpreter = FAMILY_BUILD_PYTHON.get(family) or next(v for v in pythons if wheel_family(v) == family)
         out = dist / family
         step = r.run(
             f"uv build --wheel ({family}, CPython {interpreter}, isolated)",
-            ["uv", "build", "--wheel", "--python", interpreter, "--out-dir", out],
+            ["uv", "build", "--wheel", "--python", interpreter, "--out-dir", out, source],
         )
         built = sorted(out.glob("*.whl"))
         if step.status == "PASS" and built:
@@ -1730,6 +1713,18 @@ def build_sdist(r: Runner, dist: Path) -> Path | None:
         return None
     r.check("sdist contents", lambda: check_sdist(built[0]))
     return built[0]
+
+
+def unpack_sdist(sdist: Path, directory: Path) -> Path:
+    """Unpacks the source distribution outside the checkout. It leaves the compiler to its user; here it is the one of
+    the repository."""
+    import tarfile
+
+    with tarfile.open(sdist) as t:
+        t.extractall(directory, filter="data")
+    source = directory / release_name()
+    shutil.copy2(ROOT / "rust-toolchain.toml", source / "rust-toolchain.toml")
+    return source
 
 
 def install_wheels(r: Runner, pythons: Sequence[str], wheels: Mapping[str, Path], tmp: Path, outside: Path) -> None:
@@ -1791,34 +1786,6 @@ def install_wheels(r: Runner, pythons: Sequence[str], wheels: Mapping[str, Path]
         r.run("mypy --strict: the installed package itself", [*strict, "-p", "chronograph"], cwd=outside)
     else:
         r.skip("mypy --strict typed consumer", "tool environment or installed wheel unavailable", mandatory=True)
-
-
-def install_sdist(r: Runner, version: str, sdist: Path, tmp: Path, outside: Path) -> None:
-    """Installs the source distribution, which builds the extension from its sources, and runs the acceptance tests.
-    This shows that nothing is missing in it. The wheels have shown what the compiler makes of the same files, so it
-    does not optimize the whole once more."""
-    env = dict(r.env, CARGO_PROFILE_RELEASE_LTO="off", CARGO_PROFILE_RELEASE_CODEGEN_UNITS="16")
-    venv = tmp / "venv sdist"
-    py = venv_python(venv)
-    if (
-        r.run("[sdist] fresh venv", ["uv", "venv", "--python", uv_python_request(version), venv]).status == "PASS"
-        and r.run(
-            "[sdist] install from source distribution",
-            [*INSTALL_ARTIFACT, "--python", py, "--no-binary", "chronograph-vg", sdist],
-            env=env,
-        ).status
-        == "PASS"
-        and r.check(
-            "[sdist] installed package files equal the sdist's", lambda: check_installed(py, sdist_package_files(sdist))
-        )
-    ):
-        r.run(
-            "[sdist] acceptance (-I)",
-            [py, "-I", ROOT / "acceptance" / "test_public.py"],
-            cwd=outside,
-            parse=unittest_counts,
-            evidence=UnitTests(total=ACCEPTANCE_TESTS),
-        )
 
 
 def use_crate(r: Runner, package: Path, tmp: Path) -> None:
@@ -2390,7 +2357,7 @@ FULL: dict[str, Callable[[Runner], None]] = {
     "coverage": coverage,
     "dependencies": dependency_checks,
 }
-DIST = ("wheels", "sdist", "crate", "crate-tests")
+DIST = ("wheels", "crate", "crate-tests")
 PARTS: dict[str, tuple[str, ...]] = {"quick": tuple(QUICK), "full": tuple(FULL), "dist": DIST, "bench": ()}
 
 

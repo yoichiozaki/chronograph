@@ -33,8 +33,8 @@ Chronograph is unreleased. Before any public package release:
    `cp314-cp314t` and `cp315-abi3.abi3t` per OS/architecture (see
    [stability](stability.md#supported-platforms)); the wheel matrix has a leg per family on each
    OS/architecture (`tests/scripts/test_ci_matrix.py`), so check in the run that every such leg
-   built and installed its wheel; checksums published with the artifacts; an
-   sdist built and installed from scratch. Document that the 3.15+ wheel needs pip 26.1+ or a
+   built and installed its wheel; checksums published with the artifacts; the
+   sdist, from which CI builds the wheels. Document that the 3.15+ wheel needs pip 26.1+ or a
    current uv. **Open:** the Linux wheels of CI have the platform tags `linux_x86_64` and
    `linux_aarch64`, which PyPI refuses, and need the glibc of the runner. The ones to upload have to
    be built for a `manylinux` tag, in a container of that policy.

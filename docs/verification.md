@@ -56,7 +56,7 @@ them side by side ([below](#continuous-integration)).
 |---|---|
 | quick | `lint`, `tests`, `workspaces` (those of the benchmark and the GPU kernels, and an example), `scripts`, `documents` |
 | full | those of quick, `release`, `docs`, `campaigns`, `controls`, `ffi`, `smoke`, `coverage`, `dependencies` |
-| dist | `wheels`, `sdist`, `crate`, `crate-tests` |
+| dist | `wheels` (and the source distribution that they are built from), `crate`, `crate-tests` |
 
 Scratch directories (fresh virtual environments, built artifacts, the disposable copy used by the
 mutation controls) are created under the system temporary directory with names containing spaces
@@ -111,10 +111,10 @@ runtime dependencies, so there is no Python advisory scan; development and test 
 `requirements-dev.txt` and `requirements-test.txt`.
 
 **dist** — for the requested CPython versions (default: 3.11–3.15, 3.14t and 3.15t) the profile
-builds, in isolated environments (`uv build`, maturin 1.16.0), the wheel family an installer would
-pick for that interpreter — `cp311-abi3` (built with CPython 3.11), `cp314-cp314t` or
-`cp315-abi3.abi3t` (built with free-threaded 3.15) — and the source distribution, and checks tags,
-packed files and metadata. A wheel holds the files of `python/chronograph` that git tracks, byte for byte,
+builds the source distribution, and from it, unpacked outside the checkout so that a missing file would show, the wheel
+family an installer would pick for that interpreter: `cp311-abi3` (built with CPython 3.11), `cp314-cp314t` or
+`cp315-abi3.abi3t` (built with free-threaded 3.15). It does so in isolated environments (`uv build`, maturin 1.16.0),
+and checks tags, packed files and metadata. A wheel holds the files of `python/chronograph` that git tracks, byte for byte,
 one extension module whose name fits the tags, `LICENSE-MIT`, `LICENSE-APACHE` and
 `THIRD-PARTY-NOTICES.txt` under `.dist-info/licenses/` and the records of the build. `RECORD` lists each of
 them once with its digest and size, in rows of exactly three fields. The check refuses what uv or pip
@@ -136,8 +136,7 @@ wheel install, provenance check (the loaded native module lives in that venv),
 whole Python test suite (`python -I -m unittest discover tests/python`, with
 [what it needs on this version](#test-requirements-by-interpreter)), and
 `mypy.stubtest` comparing `_native.pyi` with the compiled module. Finally `mypy --strict` over the
-installed package, the examples and the Python tests, and an install from the sdist (compiles the
-extension, without link-time optimization: the point is that no file is missing) followed by acceptance. For Rust, `cargo package` packs `chronograph-core` as for crates.io.
+installed package, the examples and the Python tests. For Rust, `cargo package` packs `chronograph-core` as for crates.io.
 The archive must hold every file that git tracks in the crate's directory, as it is there, and nothing else: the
 readme, both license files, and the vendored test suites, each with its license. The crate's whole test suite then runs from
 the unpacked archive, outside the checkout, with the four conformance tests (the openCypher TCK and the
@@ -666,7 +665,7 @@ The jobs of `ci.yml` run the parts of the profiles side by side; its matrix says
 run every part of the full and of the dist profile (`cargo-llvm-cov` 0.9.4 and `cargo-audit` 0.23.0 are installed from
 their release archives after a SHA-256 check), except for `ffi`, which the wheel for CPython 3.13 repeats with more
 packages to compare with. On Windows (MSVC) they run what can have another result there: lints, tests, optimized tests,
-documents, rustdoc and doc tests, wheels, the source distribution and the crate. No part runs twice on a system.
+documents, rustdoc and doc tests, wheels and the crate. No part runs twice on a system.
 The wheels are tested on CPython 3.11, 3.12, 3.13, 3.14, 3.15, 3.14t and 3.15t on Ubuntu and Windows, and on 3.11, 3.14t
 and 3.15 on Ubuntu arm64. A job builds a wheel once and tests it on every version that would install it. `macos.yml` has
 one job, which does what the ones for Windows do, for CPython 3.11, 3.14t, 3.15 and 3.15t on macOS arm64. So

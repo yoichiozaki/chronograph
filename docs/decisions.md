@@ -3458,7 +3458,9 @@ order.
        of which `--parts` chooses some, and each is done once per system. A job builds a wheel and tests it on every
        version that would install it. What comes out the same everywhere runs on Linux only: audits, campaigns, coverage,
        mutation controls and the tests of the packed crate. The three workflows have twenty jobs together, so none waits
-       for another one. A self-test counts them, and finds a part that is missing or done twice.
+       for another one. A self-test counts them, and finds a part that is missing or done twice. The wheels are built
+       from the unpacked source distribution now, which shows that nothing is missing in it. Before, it was compiled
+       once more for that.
      - **One build for all mutants.** To compile a mutant took forty seconds, and to run its test half a second. Now a
        function that a mutation changes gets a second body, an environment variable chooses between the two, and
        one build has 293 of the 294 mutants: five minutes, where four jobs took three quarters of an hour each. Every

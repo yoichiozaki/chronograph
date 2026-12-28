@@ -69,11 +69,11 @@ jobs:
             os: ubuntu-24.04-arm
             dist: wheels
             pythons: ["3.11", "3.14t", "3.15"]
-          - name: lints, documents, sdist, crate
+          - name: lints, documents, crate
             id: packages
             os: windows-latest
             full: lint,workspaces,scripts,documents,docs
-            dist: sdist,crate
+            dist: crate
           - name: crate with its tests
             id: packages
             os: ubuntu-latest
@@ -92,10 +92,10 @@ jobs:
             os: ubuntu-latest
             dist: wheels
             pythons: ["3.15", "3.15t"]
-          - name: wheel for CPython 3.14t, sdist
+          - name: wheel for CPython 3.14t
             id: wheels-cp314t
             os: ubuntu-latest
-            dist: wheels,sdist
+            dist: wheels
             pythons: ["3.14t"]
           - name: tests
             id: tests
@@ -165,6 +165,9 @@ jobs:
         run: python scripts/verify.py --profile full --parts ${{ matrix.full }}
       - name: Dist profile (${{ matrix.dist }})
         if: matrix.dist && !cancelled()
+        env:
+          # The packages are built outside the checkout, with the dependencies that are compiled already.
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
         run: python scripts/verify.py --profile dist --parts ${{ matrix.dist }} --pythons ${{ join(matrix.pythons) || '3.13' }}
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
