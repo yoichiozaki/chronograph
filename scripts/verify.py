@@ -2320,7 +2320,7 @@ def alternatives(r: Runner) -> None:
         )
         r.run(
             "other tools: the examples of the documentation",
-            [py, "-I", "-m", "unittest", "-v", PY_TESTS / "test_docs.py"],
+            [py, "-I", "-m", "unittest", "discover", "-v", "-s", PY_TESTS, "-t", PY_TESTS, "-p", "test_docs.py"],
             cwd=tmp,
             env=dict(r.env, CHRONOGRAPH_REQUIRE_ALTERNATIVES="1", CHRONOGRAPH_REQUIRE_SCIPY="1"),
             parse=unittest_counts,
