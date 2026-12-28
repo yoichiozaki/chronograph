@@ -21,10 +21,10 @@ use core::cancel::{self, CancelToken};
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyDict, PyIterator, PyList};
+use pyo3::types::{PyDict, PyIterator, PyList, PyTuple};
 
 use crate::repo::seconds;
-use crate::{arg, cannot_pickle, to_py_err};
+use crate::{arg, cannot_pickle, check_arity, to_py_err};
 
 /// How long a computation in the main thread goes on before it looks for signals (again).
 pub(crate) const PAUSE: Duration = Duration::from_millis(50);
@@ -371,6 +371,45 @@ pub(crate) fn items<'py>(
         objects.next(py)?;
         item
     }))
+}
+
+/// The entries of a mapping as `(key, value)`, one at a time. Convert each before asking for the next
+/// one: a mapping can make its values when they are asked for, all of them in one object. A `dict`
+/// counts as it is stored now, whatever its class overrides and the conversions change; another
+/// object needs a method ``items``, whose exceptions come through. None for one without.
+pub(crate) fn entries<'py>(obj: &Bound<'py, PyAny>) -> PyResult<Option<Entries<'py>>> {
+    let items = match obj.cast::<PyDict>() {
+        Ok(dict) => dict.items().into_any(),
+        Err(_) => match obj.getattr_opt("items")? {
+            Some(items) => items.call0()?,
+            None => return Ok(None),
+        },
+    };
+    Ok(Some(Entries(items.try_iter()?)))
+}
+
+/// See [`entries`].
+pub(crate) struct Entries<'py>(Bound<'py, PyIterator>);
+
+impl<'py> Iterator for Entries<'py> {
+    type Item = PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let item = self.0.next()?;
+        Some(item.and_then(|item| {
+            if let Ok(pair) = item.cast::<PyTuple>()
+                && pair.len() == 2
+            {
+                return Ok((pair.get_item(0)?, pair.get_item(1)?));
+            }
+            check_arity(
+                &item,
+                2,
+                "the items of a mapping must be (key, value) pairs",
+            )?;
+            Ok((item.get_item(0)?, item.get_item(1)?))
+        }))
+    }
 }
 
 /// Counts the objects of a loop that converts them, for a [`check`] now and then. The program can

@@ -34,7 +34,7 @@ import sys
 import types
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Literal, NamedTuple, TypeAlias, TypeVar, overload
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, SupportsIndex, TypeAlias, TypeVar, overload
 
 from chronograph import _interop
 from chronograph._errors import InvalidValueError
@@ -230,7 +230,7 @@ def parse(
     *,
     base: str | None = None,
     message: str = "",
-    work_limit: int | None = None,
+    work_limit: SupportsIndex | None = None,
 ) -> Snapshot:
     """The snapshot of an RDF document: the root of a new lineage (a directed multigraph),
     committed with ``message``. ``format`` may be omitted for a path with a known extension.
@@ -259,7 +259,7 @@ def load_into(
     format: Format | str | None = None,
     *,
     base: str | None = None,
-    work_limit: int | None = None,
+    work_limit: SupportsIndex | None = None,
 ) -> None:
     """Replaces the content of ``graph`` (a directed multigraph workspace) with a document,
     changing only what differs: the next commit's :func:`~chronograph.diff` is exactly the
@@ -276,7 +276,7 @@ def append_into(
     format: Format | str | None = None,
     *,
     base: str | None = None,
-    work_limit: int | None = None,
+    work_limit: SupportsIndex | None = None,
 ) -> None:
     """Adds a document to the content of ``graph`` (a directed multigraph workspace). The result is
     the RDF merge of the two: blank nodes, ``base`` and prefixes are local to a document, so its
@@ -295,14 +295,15 @@ def append_into(
     _rdf_append_into(graph, data, fmt, base, work_limit)
 
 
-def _entries(name: str, mapping: Mapping[str, _V] | None) -> dict[str, _V]:
-    """The entries of the optional argument ``name``. Only ``None`` stands for no entries: the
-    truth value of a mapping can mean anything, or raise."""
+def _entries(name: str, mapping: Mapping[str, _V] | None) -> Iterable[tuple[str, _V]]:
+    """The entries of the optional argument ``name``, for a native function, which compares the names by their
+    characters. Only ``None`` stands for no entries: the truth value of a mapping can mean anything, or
+    raise."""
     if mapping is None:
-        return {}
+        return ()
     if not isinstance(mapping, Mapping):
         raise TypeError(f"{name} must be a mapping, not {type(mapping).__name__}")
-    return dict(mapping)
+    return [*dict.items(mapping)] if isinstance(mapping, dict) else mapping.items()
 
 
 def serialize(snapshot: Snapshot, format: Format | str = "turtle", *, prefixes: Mapping[str, str] | None = None) -> str:
@@ -316,7 +317,7 @@ def serialize(snapshot: Snapshot, format: Format | str = "turtle", *, prefixes: 
     subjects, attribute values without a literal form) and for named graphs in N-Triples or
     Turtle; :class:`~chronograph.GraphKindError` unless the snapshot is a directed multigraph.
     """
-    return _rdf_serialize(snapshot, format, list(_entries("prefixes", prefixes).items()))
+    return _rdf_serialize(snapshot, format, [*_entries("prefixes", prefixes)])
 
 
 def _default_graph(dataset: Any) -> Any:
@@ -334,7 +335,7 @@ def _dataset_quads(dataset: Any) -> Iterator[tuple[Any, ...]]:
         yield s, p, o, None if name == default else name
 
 
-def from_rdflib(graph: rdflib.Graph, *, message: str = "", work_limit: int | None = None) -> Snapshot:
+def from_rdflib(graph: rdflib.Graph, *, message: str = "", work_limit: SupportsIndex | None = None) -> Snapshot:
     """The snapshot of an ``rdflib.Graph``, whose triples become the default graph, or of an
     ``rdflib.Dataset`` with its named graphs: the root of a new lineage, committed with ``message``.
     It has the content that :func:`parse` gives for the same RDF as text, so blank nodes get labels
@@ -409,7 +410,7 @@ def canonicalize(
     *,
     base: str | None = None,
     hash: Literal["sha256", "sha384"] = "sha256",
-    work_limit: int | None = None,
+    work_limit: SupportsIndex | None = None,
 ) -> str:
     """The RDFC-1.0 canonical N-Quads of a snapshot or a document: isomorphic datasets give
     equal text. ``hash`` is the RDFC-1.0 hash algorithm; ``work_limit`` bounds the work
@@ -449,7 +450,7 @@ def edge_key(predicate: str, graph: str | None = None) -> str:
     """The key of the parallel edge that stores a triple with ``predicate`` in the default
     graph, or in the named graph with node ID ``graph``. For example
     ``snapshot.parallel_edge(s, o, rdf.edge_key(p))[1]`` are the triple's annotations."""
-    iri(predicate)
+    predicate, graph = iri(predicate), _interop._exact_id(graph)
     _check_graph(graph)
     return predicate if graph is None else f"{predicate} {graph}"
 
@@ -459,7 +460,7 @@ def term(node_id: str) -> Term:
     is an absolute IRI, ``_:label`` or the canonical N-Triples form of a literal or a triple
     term (so every term has exactly one node ID)."""
     kind, val, datatype, language, direction, subject, predicate, obj = _rdf_term(node_id)
-    return Term(node_id, kind, val, datatype, language, direction, subject, predicate, obj)
+    return Term(_interop._exact_id(node_id), kind, val, datatype, language, direction, subject, predicate, obj)
 
 
 def iri(value: str) -> str:
@@ -650,11 +651,11 @@ def compare(a: str, b: str) -> Literal[-1, 0, 1] | None:
 def expand(curie: str, prefixes: Mapping[str, str] | None = None) -> str:
     """The IRI of the prefixed name ``prefix:local``, using :data:`PREFIXES` extended by
     ``prefixes``. The local part is appended as it is."""
-    return _rdf_expand(curie, list({**PREFIXES, **_entries("prefixes", prefixes)}.items()))
+    return _rdf_expand(curie, [*PREFIXES.items(), *_entries("prefixes", prefixes)])
 
 
 def compact(iri: str, prefixes: Mapping[str, str] | None = None) -> str | None:
     """The prefixed name of an IRI (the longest matching namespace of :data:`PREFIXES`
     extended by ``prefixes``), or ``None`` if no namespace gives a local name that needs no
     escapes."""
-    return _rdf_compact(iri, list({**PREFIXES, **_entries("prefixes", prefixes)}.items()))
+    return _rdf_compact(iri, [*PREFIXES.items(), *_entries("prefixes", prefixes)])

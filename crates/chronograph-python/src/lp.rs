@@ -19,6 +19,7 @@ use pyo3::prelude::*;
 use pyo3::sync::{MutexExt, PyOnceLock};
 use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyMapping, PyString, PyTuple};
 
+use crate::attrs::entries_of;
 use crate::cancel::{Compute, Objects, items};
 use crate::{
     IntoPyResult, PySnapshot, arg, cannot_pickle, check_id, exc, py_bool, quoted, type_name,
@@ -456,11 +457,12 @@ fn read_coefficients(
     coefs: &Bound<'_, PyAny>,
     i: usize,
 ) -> PyResult<(Vec<(usize, Rational)>, Option<usize>)> {
-    let mut entries: Vec<(usize, Rational)> = Vec::new();
-    if let Ok(map) = coefs.cast::<PyMapping>() {
-        for item in items(map.items()?.as_any())? {
-            let item = item?;
-            let (key, value) = (item.get_item(0)?, item.get_item(1)?);
+    let mut read: Vec<(usize, Rational)> = Vec::new();
+    if coefs.cast::<PyMapping>().is_ok() {
+        let objects = Objects::default();
+        for entry in entries_of(coefs, "sparse coefficients must be a mapping")? {
+            objects.next(coefs.py())?;
+            let (key, value) = entry?;
             if key.is_instance_of::<PyBool>() || !arg::is_index(&key)? {
                 return Err(PyTypeError::new_err(format!(
                     "constraint {i}: the index of a variable must be an int, not {}",
@@ -477,19 +479,19 @@ fn read_coefficients(
                     "constraint {i}: unknown variable {shown}"
                 ),))
             })?;
-            entries.push((j, rational(&value, &format!("constraint {i} coefficient"))?));
+            read.push((j, rational(&value, &format!("constraint {i} coefficient"))?));
         }
-        return Ok((entries, None));
+        return Ok((read, None));
     }
     let mut len = 0;
     for v in iterate(coefs, &format!("constraint {i} coefficients"))? {
         let a = rational(&v?, &format!("constraint {i} coefficient"))?;
         if !a.is_zero() {
-            entries.push((len, a));
+            read.push((len, a));
         }
         len += 1;
     }
-    Ok((entries, Some(len)))
+    Ok((read, Some(len)))
 }
 
 /// Refuses a sequence of `len` coefficients for constraint `i` of a program with `n` variables unless

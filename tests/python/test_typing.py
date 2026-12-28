@@ -10,12 +10,14 @@ import types
 import typing
 import unittest
 from collections.abc import Callable
+from decimal import Decimal
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
 import chronograph as cg
 from chronograph import algorithms as alg
-from chronograph import ontology, rdf
+from chronograph import generators, ontology, rdf
 from chronograph import typing as names
 
 
@@ -28,6 +30,30 @@ def fits(value: object, expected: object) -> bool:
     if origin in (types.UnionType, typing.Union):
         return any(fits(value, one) for one in typing.get_args(expected))
     return type(value) is (origin or expected)
+
+
+class Index:
+    """Stands for an int, as the integers of NumPy do, without being one."""
+
+    def __init__(self, value: int) -> None:
+        self.value = value
+
+    def __index__(self) -> int:
+        return self.value
+
+
+class Rate:
+    """Stands for a float only."""
+
+    def __float__(self) -> float:
+        return 0.5
+
+
+class Rounded:
+    """Can become an int, but does not stand for one."""
+
+    def __int__(self) -> int:
+        return 1
 
 
 class Types(unittest.TestCase):
@@ -109,6 +135,62 @@ class Types(unittest.TestCase):
                     use(value)
             with self.subTest(name), self.assertRaises(cg.InvalidValueError):
                 use("another")
+
+    def test_what_stands_for_a_number_has_a_type_that_says_so(self) -> None:
+        """``mypy --strict`` reads this test, too: it accepts every call but those with a comment, where it
+        finds an error like the one at run time, or it would say that the comment is of no use."""
+        s = cg.from_edges([("a", "b", 1, {"time": 2})])
+        zero, one, half, rounded = Index(0), Index(1), Rate(), Rounded()
+
+        program = alg.LinearProgram([2, 0], [({zero: 1}, "<=", 1), ([one, 0], ">=", 0)], bounds=(zero, one))
+        rows: dict[Index, Fraction] = {one: Fraction(1, 2)}
+        plain: dict[int, int] = {0: 1}
+        program.add_constraint(rows, "<=", one)
+        program.add_constraint(plain, "<=", one)
+        program.set_cost(zero, 3)
+        program.set_bounds(zero, 0, one)
+        program.set_rhs(one, 0)
+        cost: Fraction = program.cost(zero)
+        row: tuple[dict[int, Fraction], str, Fraction] = program.constraint(Index(2))
+        self.assertEqual((cost, row), (3, ({1: Fraction(1, 2)}, "<=", 1)))
+        self.assertEqual(alg.linear_program([1, one], [(rows, "<=", 1)], bounds=(0, 1), maximize=True).objective, 2)
+
+        times: dict[str, int | float] = alg.earliest_arrival_times(s, "a", zero, end=2.5)
+        self.assertEqual(times, {"a": 0, "b": 2})
+
+        def estimate(u: str, v: str) -> Index:
+            return zero
+
+        length: int | None = alg.astar_path_length(s, "a", "b", estimate)
+        self.assertEqual((length, alg.astar_path(s, "a", "b", lambda u, v: zero)), (1, ["a", "b"]))
+
+        layers: dict[Index, list[str]] = {zero: ["a"], one: ["b"]}
+        self.assertEqual(alg.multipartite_layout(s, layers), alg.multipartite_layout(s, {0: ["a"], 1: ["b"]}))
+        self.assertEqual(alg.min_cost_flow(s, {"a": Index(-1), "b": 1}, {("a", "b"): one})[0], 1)
+        self.assertEqual(generators.stochastic_block_model([one, 1], [[half, 1], (one, 0.0)], seed=zero).edge_count, 1)
+        self.assertEqual(generators.complete_multipartite_graph(one, 1).edge_count, 1)
+        for damping in (half, one, 0.5, Fraction(1, 2), Decimal("0.5")):
+            self.assertEqual(cg.pagerank(s, damping=damping, max_iterations=one).iterations, 1)
+        self.assertEqual(s.branch().commit(timestamp=one).timestamp, 1)
+
+        refused: list[Callable[[], object]] = [
+            lambda: program.cost(rounded),  # type: ignore[arg-type]
+            lambda: program.set_cost(half, 1),  # type: ignore[arg-type]
+            lambda: program.add_constraint({rounded: 1}, "<=", 1),  # type: ignore[dict-item]
+            lambda: program.set_cost(0, rounded),  # type: ignore[arg-type]
+            lambda: alg.earliest_arrival_times(s, "a", half),  # type: ignore[arg-type]
+            lambda: alg.astar_path_length(s, "a", "b", lambda u, v: rounded),  # type: ignore[arg-type, return-value]
+            lambda: alg.multipartite_layout(s, {rounded: ["a", "b"]}),  # type: ignore[type-var]
+            lambda: cg.pagerank(s, damping=rounded),  # type: ignore[arg-type]
+            lambda: cg.pagerank(s, max_iterations=half),  # type: ignore[arg-type]
+            # The numbers in a graph have to be plain ones.
+            lambda: s.branch().set_weight("a", "b", one),  # type: ignore[arg-type]
+            lambda: cg.from_edges([("a", "b")], default_weight=one),  # type: ignore[arg-type]
+            lambda: s.branch().set_node_attr("a", "k", half),  # type: ignore[arg-type]
+        ]
+        for i, call in enumerate(refused):
+            with self.subTest(i):
+                self.assertRaises(TypeError, call)
 
     def test_the_package_does_not_hide_the_module_of_the_standard_library(self) -> None:
         code = (

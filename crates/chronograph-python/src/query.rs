@@ -6,9 +6,9 @@ use std::collections::BTreeMap;
 use chronograph_core as core;
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList, PyMapping, PyString, PyTuple};
+use pyo3::types::{PyDict, PyList, PyString, PyTuple};
 
-use crate::attrs::{to_value, value_to_py_each};
+use crate::attrs::{entries_of, to_value, value_to_py_each};
 use crate::cancel::{Compute, Failure, Objects, program};
 use crate::{PyGraph, exc, to_py_err, type_name};
 
@@ -18,19 +18,9 @@ pub(crate) fn params(params: Option<&Bound<'_, PyAny>>) -> PyResult<BTreeMap<Str
     let Some(params) = params else {
         return Ok(values);
     };
-    let items = if let Ok(d) = params.cast::<PyDict>() {
-        d.items()
-    } else if let Ok(m) = params.cast::<PyMapping>() {
-        m.items()?
-    } else {
-        return Err(PyTypeError::new_err(format!(
-            "params must be a mapping of str names to values, not {}",
-            type_name(params)
-        )));
-    };
     let objects = Objects::default();
-    for item in items.iter() {
-        let (k, v) = item.extract::<(Bound<'_, PyAny>, Bound<'_, PyAny>)>()?;
+    for entry in entries_of(params, "params must be a mapping of str names to values")? {
+        let (k, v) = entry?;
         let Ok(name) = k.cast::<PyString>() else {
             return Err(PyTypeError::new_err(format!(
                 "parameter names must be str, not {}",

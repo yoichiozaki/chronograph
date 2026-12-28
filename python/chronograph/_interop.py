@@ -68,6 +68,24 @@ def _repeated(exc: EdgeExistsError) -> DuplicateEdgeError:
     return DuplicateEdgeError(message, exc.edge)
 
 
+def _too_deep() -> InvalidValueError:
+    """What the native conversion raises, too."""
+    return InvalidValueError(f"invalid argument: attribute values may nest at most {_MAX_DEPTH} levels deep")
+
+
+def _unboxed(value: Any) -> Any:
+    """The object in a NumPy array of objects that has no dimensions, and anything else as it is. Such an
+    array is no list around its object, so any number of them can be around one another; those that hold
+    each other hold nothing, which is an ``InvalidValueError``."""
+    boxes: dict[int, Any] = {}
+    while type(value).__module__ == "numpy" and getattr(value, "ndim", None) == 0 and value.dtype.kind == "O":
+        if id(value) in boxes:
+            raise InvalidValueError("invalid argument: a NumPy array of objects contains itself")
+        boxes[id(value)] = value
+        value = value.item()
+    return value
+
+
 def _plain(value: Any, level: int = 0) -> Any:
     """Converts NumPy scalars and arrays (common in NetworkX graphs built from pandas) to
     built-in values, recursively inside lists, tuples and dicts. ``level`` counts the containers
@@ -77,14 +95,17 @@ def _plain(value: Any, level: int = 0) -> Any:
     if kind is int or kind is str or kind is float or kind is bool:
         return value
     if kind.__module__ == "numpy" and hasattr(value, "tolist"):
+        inner = _unboxed(value)
+        if inner is not value:
+            return _plain(inner, level)
         converted = value.tolist()
         # An object array holds arbitrary objects, NumPy scalars and arrays among them, which
         # tolist() leaves as they are: convert them too (the level bounds self-containing ones).
-        if getattr(getattr(value, "dtype", None), "kind", None) == "O" and converted is not value:
+        if getattr(getattr(value, "dtype", None), "kind", None) == "O":
             return _plain(converted, level)
         return converted
     if isinstance(value, (list, tuple, dict)) and level >= _MAX_DEPTH:
-        raise InvalidValueError(f"invalid argument: attribute values may nest at most {_MAX_DEPTH} levels deep")
+        raise _too_deep()
     if isinstance(value, (list, tuple)):
         return [_plain(item, level + 1) for item in value]
     if isinstance(value, dict):
@@ -96,15 +117,31 @@ def _plain(value: Any, level: int = 0) -> Any:
 _SCALARS = frozenset({str, int, float, bool, type(None)})
 
 
+class _Name(str):
+    """A key that a mapping gave, for a dict that the native conversion reads, which compares characters and
+    refuses an attribute that comes twice. As a key it equals itself alone: a dict would ask the class of
+    the keys whether they are equal, and keep one of them."""
+
+    __slots__ = ()
+    __eq__ = object.__eq__
+    __hash__ = object.__hash__
+
+
+def _name(key: Any) -> Any:
+    return _Name(str.__str__(key)) if isinstance(key, str) else key
+
+
 def _captured(value: Any, level: int) -> Any:
     """``value``, an attribute value nested ``level`` containers deep, as the native conversion
     reads it now: mappings become new dicts (``dict`` contents as stored, other mappings through
     ``items()``) and sequences new tuples (read by iteration), as the conversion reads them, so
-    that later changes to ``value`` do not affect the copy. Scalars and tuples of scalars, which
-    cannot change, and the objects that the conversion rejects whatever their contents (other
-    types and values nested deeper than it reads) stay as they are."""
+    that later changes to ``value`` do not affect the copy. What a mapping or sequence makes when it
+    is asked for it is copied before the next is asked for. Scalars and tuples of scalars, which
+    cannot change, and objects of the types that the conversion rejects stay as they are. The first
+    value that is nested deeper than it reads raises its ``InvalidValueError``: a list can contain itself
+    many times, and to copy all of that would never end."""
     if level > _MAX_DEPTH + 1:
-        return value
+        raise _too_deep()
     kind = type(value)
     entries: dict[Any, Any] | tuple[Any, ...]
     if kind is dict:
@@ -115,14 +152,12 @@ def _captured(value: Any, level: int) -> Any:
         return value
     elif isinstance(value, dict):
         entries = dict.copy(value)
-    elif isinstance(value, (list, tuple)):
-        entries = tuple(value)
     elif isinstance(value, (bytes, bytearray, memoryview)):
         return value
     elif isinstance(value, Mapping):
-        entries = dict(value.items())
+        return {_name(key): _captured(item, level + 1) for key, item in value.items()}
     elif isinstance(value, Sequence):
-        entries = tuple(value)
+        return tuple([_captured(item, level + 1) for item in value])
     else:
         return value
     if type(entries) is dict:
@@ -154,6 +189,7 @@ def _imported_attrs(data: Mapping[Any, Any], skip: str | None) -> dict[str, Any]
     """The attributes to copy from a NetworkX data dict: every entry except those with a ``None``
     value and the weight attribute ``skip`` (``None``: there is none)."""
     out: dict[str, Any] = {}
+    distinct = isinstance(data, dict)
     for key, value in data.items():
         if value is None:
             continue
@@ -161,7 +197,7 @@ def _imported_attrs(data: Mapping[Any, Any], skip: str | None) -> dict[str, Any]
             raise TypeError(f"attribute keys must be str, not {type(key).__name__}")
         if key == skip:
             continue
-        out[key] = _plain(value)
+        out[key if distinct else _name(key)] = _plain(value)
     return out
 
 

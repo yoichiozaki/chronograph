@@ -2585,8 +2585,9 @@ order.
        RDF triples, is counted once and then follows the updates. Rejected: leaving the numbers out (the
        Studio shows them after every commit).
 105. **The conversions keep names, indexes and graphs, or refuse them (0.5, #467, #470, #472, #475, #492,
-     #493, #508, #510, #522, #562, #563, #589).** Those of decision 94 lost some of what they were given without
-     an error: the values of a dictionary, the end of a name, an index, the name of a graph.
+     #493, #508, #510, #522, #562, #563, #589, #634–#636, #666).** Those of decision 94 lost some of what
+     they were given without an error: the values of a dictionary, the end of a name, an index, the name of
+     a graph.
      - **What PyArrow and pandas made does not go through the interface between libraries.** In an Arrow C
        stream, names are C strings, which end at a NUL. A PyArrow table is read as it is, and a data frame of
        pandas becomes one, so every name stays. Others have only the stream, but most tell the names of
@@ -2607,11 +2608,22 @@ order.
        are dropped before, for they may have no Arrow type. Rejected: writing out the labels in Arrow (texts
        that are short as labels can exceed what one array addresses) and pandas' nullable types (a rule for
        every type of a level).
-     - **A column of Python objects has one type, or it is refused (#562).** PyArrow finds the type. It took a
-       set for a list in the order of the hashes, so that the same frame had another digest in the next run,
-       and made `1.0` of a `True` that came after a float, while one that came before was an error. Both are
-       a `TypeError` with the name of the column. An integer next to floats becomes the equal float, for a
-       column needs a type. Rejected: attributes of the objects' own types (no table could give them back).
+     - **A column of Python objects has one type, or it is refused (#562, #634–#636, #666).** PyArrow found the
+       type at first, and a check afterwards looked for what it had misread: a set that became a list in the
+       order of the hashes, so that the same frame had another digest in the next run, and a `True` after a
+       float that became `1.0`. That check knew two mistakes and saw them in lists and dicts only, but
+       PyArrow has more rules of its own. Next to a float it read `numpy.uint64(2**64 - 2048)` as `-2048.0`,
+       before an integer `numpy.float16(0.5)` as `0`, and next to an integer `numpy.True_` as `1`. It kept
+       the `NaN` of a `numpy.float32`, made one field of the keys `b"a"` and `"a"`, of which it read one,
+       and ended the process for a list that contains itself. So the type is found here now, from the
+       objects at one place after the other, before PyArrow sees them, and PyArrow writes down values
+       of a type that it is told. An integer next to floats becomes the equal float, for a column needs a
+       type, and without one the column is refused. What occurs again within others is written once, which
+       ends the lists that contain themselves at the limit of nesting. All items of a place are looked at
+       together, by the few types that they have: a column of a million strings takes 0.04 s more, in an import
+       of 2 s. Rejected: attributes of the objects' own types (no table could give them back), more checks
+       of the result (they would have to know every rule of every version of PyArrow), and a call for each
+       cell (a look at the types of all of them is enough for most columns).
      - **A dictionary is known again by its memory, if the buffers are all of it.** The batches of a table
        share their dictionaries, and copying a large one for each small batch would cost more than the
        rows. But the buffers of lists, structs and dictionaries leave out the dictionaries in them, so
@@ -2621,8 +2633,8 @@ order.
        did, so the IDs of a table were refused in a form in which attributes were read. One function now
        tells the type behind the dictionaries for all checks. Rejected: decoding such columns first, which
        writes out for every row what a dictionary holds once.
-     - **A `TypeError` for a table is PyArrow's opinion of it (#563).** Its classes and `OverflowError` tell
-       that something cannot be converted if PyArrow raises them. The same handler covered the caller's
+     - **A `TypeError` for a table is PyArrow's opinion of it (#563).** Its classes tell that something cannot
+       be converted if PyArrow raises them. The same handler covered the caller's
        `__arrow_c_stream__`, so a counter that overflowed there looked like a wrong argument. The code of
        others now runs before and outside: the stream is made, and extension arrays of pandas convert
        themselves, before PyArrow gets the results. Rejected: `OverflowError` around the conversion of data
@@ -2639,10 +2651,10 @@ order.
      - **A benchmark reports the sizes of its data**, not those that were asked for, and makes only what the
        chosen ways need, so that wheels without the others can be measured.
 106. **An argument means what Python says it means, and an object says at once what it cannot do
-     (#502–#504, #523, #524, #587, #588).** The one reader for numbers (decision 88) had rules of its own:
-     it looked for `__index__` in the object, where Python asks the type, and it took exceptions of the
-     caller's methods for its own. Native objects that no pickle can bring back were written with two of
-     the six protocols.
+     (#502–#504, #523, #524, #587, #588, #637–#639, #647–#649, #677).** The one reader for numbers
+     (decision 88) had rules of its own: it looked for `__index__` in the object, where Python asks the
+     type, and it took exceptions of the caller's methods for its own. Native objects that no pickle can
+     bring back were written with two of the six protocols.
      - **Python decides which int an object stands for.** `operator.index` does, by the rules that every
        other function follows. It also makes a plain int of an instance of a subclass, without a call of
        the subclass. Weights, facts, coefficients and RDF literals start from there as well: they were
@@ -2655,9 +2667,24 @@ order.
        `OverflowError` for `Fraction(10**400)`, whose `__float__` raises it. Rejected: a look at the
        traceback (methods written in C, such as NumPy's, leave none) and a second call to see who fails
        (it may have effects).
+     - **A method is looked for as Python looks for it (#648, #649).** Whose method will convert an object was
+       read from attributes of its class, which a metaclass can make up: a rate whose `__float__` was hidden
+       like that became the int of its `__index__`, and PageRank gave other scores. `pagerank` and
+       `label_propagation` asked the class for `__index__`, which a descriptor can have for objects alone.
+       Now `type` itself reads the order and the namespaces of the classes, nothing is bound, and all that
+       happens before the method runs, for it can remove itself. The two functions read their number like
+       all others. Rejected: `float()` for the conversion (it reads texts, too), and the slots of the type
+       (`unsafe`).
      - **Two places where a subclass is asked.** A `float` parameter asks an int for a `__float__` of its
        own, as the functions of `math` do. A `datetime` is asked for its `isoformat()`, where
        `pandas.Timestamp` has its nanoseconds.
+     - **A name is its characters (#647).** All native functions and the importers read it that way, but
+       what Python looked up itself followed the class of the text. A class that ignores case got the score
+       of another node, `rdflib`'s names, which equal no `str`, found nothing, and an edge key with the name of
+       a graph was formatted: `Vocabulary.KNOWS` for a constant of an `Enum`. Now such a name becomes a
+       plain `str` first. Entries of a mapping go to the native function one by one, where they went through a
+       new dict that asked the keys whether they are equal. The test calls every function of the
+       API reference with a text whose methods all make a note.
      - **`dumps` is the last chance to complain.** Whatever cannot be loaded again raises its `TypeError`
        there, with every protocol. Each native class has the method, so that the source shows it.
        Rejected: adding it to all classes when the module is imported, where nobody would look for it.
@@ -2671,12 +2698,32 @@ order.
        protocol 0 alone: the others need none, and `copy` never sees it. Rejected: refusing protocol 0 for
        a NaN (such pickles exist, and a conflict is worth keeping), and a binary pickle within the pickle
        (an unpickler that admits known names only would have to admit `pickle.loads`).
+     - **And one object stays one object (#637).** The stand-ins were put into copies of all lists, dicts and
+       tuples. A pickle knows an object by its identity, so a list that a program kept from a result was
+       another one than that in the result after loading. Now nothing is copied without a NaN. With one, lists
+       and dicts are written as they are and get their NaNs once they have been loaded. Only a tuple
+       cannot get anything then, so one with a NaN is written for each result that has it. Rejected: the
+       function for the state that a reduction can name (it makes protocol 0 write bytes that are no ASCII).
      - **What a call says about itself is read like a parameter (#588).** The key of a sparse row, a bound in
        time and the estimate of a heuristic took `int` objects only, while the position of the same variable
        in `set_cost` could be NumPy's. They choose something, as a size or a seed does. A weight, an
        attribute or a fact becomes a part of a graph, where 1 and 1.0 differ, so that its type has to be
        plain. Rejected: taking NumPy's integers there as well (its floats and booleans would follow, and
        `from_networkx` already converts all three where they come from data).
+     - **The annotation says what can stand for a number (#638).** The stubs asked for `int` and `float`
+       where the reader takes whatever has `__index__` or `__float__`, so a type checker refused NumPy's
+       numbers. An integer that chooses something is `SupportsIndex` now, a number to calculate with
+       `FloatInput`, and a weight stays `int`. A test calls every function with objects that have one such
+       method each and compares the answer with the annotation. Rejected: a type variable for the keys of
+       sparse rows. Within a list of tuples it keeps mypy from seeing what the literals are for, and every
+       usual call of `linear_program` would be an error. A `dict` with keys of any such type is accepted
+       without it.
+     - **What is made while it is read is read at once (#639, #677).** Decision 88 says so for the items of an
+       iterable, but a mapping had to make all its entries first. One that makes them in one object gave
+       every variable of a linear program the last coefficient, and so it was for attributes, parameters of
+       queries, demands and scores. One function hands out the entries of every mapping now. It copies a
+       `dict` first, which a conversion can change. Rejected: copies of the values (nobody can copy an object
+       that stands for a number without asking it).
      - **The tests list what there is.** Every parameter of the API reference gets numbers of subclasses and
        objects whose methods raise, and every class of the package is copied, and pickled with each
        protocol. A class that no test knows is a failure. Three of the five defects had been within reach
