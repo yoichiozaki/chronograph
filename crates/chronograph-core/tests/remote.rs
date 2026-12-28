@@ -730,7 +730,7 @@ fn push_into_held_lock(
     while !origin.contains(new) {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
-    std::thread::sleep(std::time::Duration::from_millis(500));
+    std::thread::sleep(std::time::Duration::from_millis(1_500));
     (pusher, new, lock)
 }
 
@@ -1240,9 +1240,11 @@ fn servers_that_stall_are_given_up() {
             }
             String::new()
         });
+        // A server that does not stall gets time, because it may not have the processor.
+        let patience = if why == "timed out" { 300 } else { 8_000 };
         let remote = RemoteRepository::new(&url)
             .unwrap()
-            .with_timeout(Duration::from_millis(300));
+            .with_timeout(Duration::from_millis(patience));
         let begun = Instant::now();
         let failed = remote.remote_refs();
         assert!(

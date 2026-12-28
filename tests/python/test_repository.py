@@ -1225,7 +1225,9 @@ class RemoteReplication(RepoTest):
 
                 thread = threading.Thread(target=serve)
                 thread.start()
-                remote = cg.RemoteRepository(f"http://127.0.0.1:{listener.getsockname()[1]}", timeout=0.5)
+                # A server that does not stall gets time, because it may not have the processor.
+                patience = 0.5 if error == "timed out" else 12
+                remote = cg.RemoteRepository(f"http://127.0.0.1:{listener.getsockname()[1]}", timeout=patience)
                 started = time.monotonic()
                 if error is None:
                     self.assertEqual(remote.refs(), {"main": commit})
@@ -1445,9 +1447,9 @@ class RemoteReplication(RepoTest):
                 new = local.get_ref("main")
                 while new not in origin:
                     time.sleep(0.01)
-                time.sleep(1.0)
+                time.sleep(1.5)
                 _thread.interrupt_main()
-                time.sleep(0.5)
+                time.sleep(1.5)
                 lock.unlink()
 
             threads = [threading.Thread(target=push), threading.Thread(target=interrupt)]

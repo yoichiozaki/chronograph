@@ -94,10 +94,10 @@ fn a_cancelled_token_stops_what_starts_later_and_a_finished_result_is_kept() {
     // A time that never comes, and one that does not count any more.
     let token = CancelToken::with_timeout(Duration::MAX);
     assert_eq!(cancel::run(&token, || 1), Ok(1));
-    let token = CancelToken::with_timeout(millis(200));
+    let token = CancelToken::with_timeout(millis(1_000));
     let out = cancel::run(&token, || {
         token.clear_deadline();
-        std::thread::sleep(millis(300));
+        std::thread::sleep(millis(1_100));
         alg::number_connected_components(&s)
     });
     assert_eq!(out, Ok(Ok(1)));
