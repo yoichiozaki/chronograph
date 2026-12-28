@@ -263,9 +263,18 @@ def exceedance(weights: Sequence[float], values: Sequence[float]) -> list[tuple[
     which is ``1 / years`` by definition is no smaller."""
     pairs = sorted(((y, w) for w, y in zip(weights, values, strict=True) if y > 0), reverse=True)
     out: list[tuple[float, float]] = []
-    for i, (y, _) in enumerate(pairs):
+    parts: list[float] = []  # of the exact sum so far, a few numbers that do not overlap (as in math.fsum)
+    for i, (y, w) in enumerate(pairs):
+        kept = []
+        for part in parts:
+            total = w + part
+            small, large = sorted((w, part), key=abs)
+            if rest := small - (total - large):
+                kept.append(rest)
+            w = total
+        parts = [*kept, w]
         if i + 1 == len(pairs) or pairs[i + 1][0] != y:
-            out.append((y, _rate(math.fsum(w for _, w in pairs[: i + 1]))))
+            out.append((y, _rate(math.fsum(parts))))
     return out
 
 
