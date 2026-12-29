@@ -1263,14 +1263,13 @@ pub(crate) fn program(profile: Profile, own: bool) -> ProgramText {
     let mut clause_rules = Vec::new();
     for r in rules(profile) {
         for c in r.clauses {
-            let mut c = c.replace("NAMED", NAMED);
-            if own {
-                c = c.replace("triple(_, _, X)", "t(_, _, X)");
-            }
-            text.push_str(&c);
+            text.push_str(&c.replace("NAMED", NAMED));
             text.push('\n');
             clause_rules.push(r.name);
         }
+    }
+    if own {
+        text = text.replace("triple(_, _, X)", "t(_, _, X)");
     }
     ProgramText { text, clause_rules }
 }

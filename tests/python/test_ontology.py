@@ -1518,7 +1518,7 @@ class Integrations(unittest.TestCase):
         with self.assertRaisesRegex(cg.IndexMismatchError, "different rules of one's own"):
             r.changes(ontology.reasoner(s))
         # Positions are characters of the rules.
-        with self.assertRaisesRegex(cg.QuerySyntaxError, "Datalog syntax error at position 5: .*\"node\"") as e:
+        with self.assertRaisesRegex(cg.QuerySyntaxError, 'Datalog syntax error at position 5: .*"node"') as e:
             ontology.reasoner(s, rules="//é\n node(X) :- t(X, _, _).")
         self.assertEqual(e.exception.position, 5)
         with self.assertRaisesRegex(cg.QuerySyntaxError, "not stratifiable"):

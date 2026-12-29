@@ -920,7 +920,9 @@ class EntailmentTests(unittest.TestCase):
             v = shacl.validator(r, shapes, policy=policy)  # type: ignore[arg-type]
             self.assertEqual([x.focus_node for x in v.results], [EX + "ann", EX + "bob"])
             g = start.branch()
-            rdf.load_into(g, f"{PREFIXES} ex:ann ex:teaches ex:logic . ex:bob ex:teaches ex:law ; a ex:Retired .", "turtle")
+            rdf.load_into(
+                g, f"{PREFIXES} ex:ann ex:teaches ex:logic . ex:bob ex:teaches ex:law ; a ex:Retired .", "turtle"
+            )
             moved = v.at(g.commit("Bob retires"))
             self.assertEqual([x.focus_node for x in moved.results], [EX + "ann"])
             assert moved.reasoner is not None
