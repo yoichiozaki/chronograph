@@ -1019,26 +1019,39 @@ fn a_dishonest_history_listing_is_detected() {
 fn a_push_whose_reply_was_lost_can_already_be_in_the_history() {
     let id = CommitId::from_str(&"ab".repeat(32)).unwrap();
     let tip = CommitId::from_str(&"cd".repeat(32)).unwrap();
-    let (url, done) = mock(3, move |i, s| {
-        let head = head_of(s);
-        if i < 2 {
-            assert_eq!(drain_body(s, &head), id.to_string().as_bytes());
-            if i == 1 {
-                reply(
-                    s,
-                    "409 Conflict",
-                    &format!("NotFastForward\nmain\n{tip}\n{id}"),
-                );
+    let parent = CommitId::from_str(&"ef".repeat(32)).unwrap();
+    for merged in [true, false] {
+        let (url, done) = mock(3, move |i, s| {
+            let head = head_of(s);
+            if i < 2 {
+                assert_eq!(drain_body(s, &head), id.to_string().as_bytes());
+                if i == 1 {
+                    reply(
+                        s,
+                        "409 Conflict",
+                        &format!("NotFastForward\nmain\n{tip}\n{id}"),
+                    );
+                }
+            } else {
+                assert!(head.starts_with(&format!("GET /chain/{tip}/")));
+                let page = if merged {
+                    format!("{tip} {parent} {id}\n{parent}\n{id}\n")
+                } else {
+                    format!("{tip} {parent}\n{parent}\n")
+                };
+                reply(s, "200 OK", &page);
             }
+            head
+        });
+        let remote = RemoteRepository::new(&url).unwrap();
+        let result = remote.remote_fast_forward("main", id);
+        if merged {
+            assert_eq!(result.unwrap(), id);
         } else {
-            assert!(head.starts_with(&format!("GET /chain/{tip}/")));
-            reply(s, "200 OK", &format!("{tip} {id}\n{id}\n"));
+            assert!(matches!(result, Err(Error::NotFastForward { .. })));
         }
-        head
-    });
-    let remote = RemoteRepository::new(&url).unwrap();
-    assert_eq!(remote.remote_fast_forward("main", id).unwrap(), id);
-    done.join().unwrap();
+        done.join().unwrap();
+    }
 }
 
 #[test]

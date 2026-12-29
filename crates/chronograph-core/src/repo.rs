@@ -3039,7 +3039,7 @@ pub(crate) fn history_holds(remote: &impl Remote, tip: CommitId, wanted: CommitI
             continue;
         }
         let commits = remote.remote_chain(start, limit)?;
-        check_page(&[start], limit, &commits).map_err(invalid)?;
+        let page = check_page(&[start], limit, &commits).map_err(invalid)?;
         listed += commits.len();
         if listed > MAX_TRANSFER {
             return Err(Error::LimitExceeded(format!(
@@ -3051,7 +3051,7 @@ pub(crate) fn history_holds(remote: &impl Remote, tip: CommitId, wanted: CommitI
                 return Ok(true);
             }
             if seen.insert(id) {
-                open.extend(links.iter());
+                open.extend(links.iter().filter(|c| !page.contains_key(c)));
             }
         }
         limit = (limit * 2).min(MAX_BATCH);

@@ -1369,8 +1369,7 @@ after that, and of histories that `compact_ref` has shortened stay stored until 
   `python -m chronograph serve PATH [--host H] [--port P] [--init]` drains on Ctrl+C, SIGTERM
   or, on Windows, Ctrl+Break or console close. It waits at most 30 seconds before it exits
   (exit status 1 if requests had to be abandoned; Windows may end the process earlier on
-  console close). It
-  prints the URL as its first line, and takes the token from the environment variable
+  console close). It prints the URL as its first line, and takes the token from the environment variable
   `CHRONOGRAPH_TOKEN` (`--token-env` names another, `--read-token-env` that of the read token), so
   none appears in process listings. A token that is missing never turns the protection off: a
   variable named with `--token-env` or `--read-token-env` that is not set, or any of them when it
@@ -1386,7 +1385,8 @@ after that, and of histories that `compact_ref` has shortened stay stored until 
   (`NotFastForwardError`, `CommitNotFoundError`, `RefNotFoundError`, `RepositoryLockedError`, ...)
   arrive as themselves. A push checks that the ID acknowledged is the one sent. If the
   connection broke and a retry reports `NotFastForward`, the push still succeeds if the
-  reported tip's history includes the commit pushed. `timeout` is how long a request waits for the server: to connect, and then
+  reported tip's history includes the commit pushed. `timeout` is how long a request waits
+  for the server: to connect, and then
   for all pauses together. Every KiB moved earns one second of it back, so a large transfer may
   take longer than the timeout, but a server that sends a byte (or an interim response) now and
   then cannot hold a client. Answers may be chunked, as proxies do; contradictory lengths,

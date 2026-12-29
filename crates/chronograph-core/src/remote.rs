@@ -2174,6 +2174,30 @@ mod tests {
             };
             assert_eq!(remote.error(status, &reply.body), expected);
         }
+        for (kind, fields, text, message) in [
+            (
+                wire::NESTED_REF,
+                "refs/main",
+                "NestedRef\nrefs/main",
+                "refs/main",
+            ),
+            (
+                wire::FORBIDDEN,
+                "the token allows reading only",
+                "Forbidden\nthe token allows reading only",
+                "the server refused the request: the token allows reading only",
+            ),
+        ] {
+            let reply = Reply::failure(kind, fields);
+            assert_eq!(reply.body, text.as_bytes());
+            assert_eq!(
+                remote.error(reply.status, &reply.body),
+                Error::Io {
+                    path: remote.url(),
+                    message: message.into(),
+                }
+            );
+        }
     }
 
     #[test]
