@@ -96,6 +96,89 @@ def history(generator: Generator, length: int, *, merges: bool = False) -> list[
 
 
 class AgainstTheRecommendation(unittest.TestCase):
+    def test_delete_where_keeps_empty_graph_conditions(self) -> None:
+        data = "<urn:g> <urn:p> <urn:o> .\n<urn:h> <urn:p> <urn:o> .\n"
+        for extra, expected in [("", 0), ("<urn:s> <urn:p> <urn:o> <urn:g> .", 2)]:
+            snapshot = rdf.parse(data + extra, "nquads")
+            for name, count in [("<urn:g>", expected), ("?g", min(expected, 1))]:
+                pattern = f"{{ ?g ?p ?o . GRAPH {name} {{}} }}"
+                for template in ["", pattern]:
+                    g = snapshot.branch()
+                    self.assertEqual(sparql.update(g, f"DELETE {template} WHERE {pattern}").deleted, count)
+                    self.assertEqual(len(rdf.triples(g.commit())), 2 - count)
+
+    def test_adjacent_strings(self) -> None:
+        snapshot = rdf.parse("", "nt")
+        for q in ["'", '"']:
+            long = q * 3 + "a" + q * 3
+            for text in ["", "b"]:
+                query = f"SELECT ?v {{ VALUES ?v {{ {long}{q}{text}{q} }} }}"
+                result = sparql.query(snapshot, query)
+                assert isinstance(result, sparql.Solutions)
+                self.assertEqual(result.rows, (('"a"',), (f'"{text}"',)))
+            with self.assertRaises(cg.QuerySyntaxError):
+                sparql.query(snapshot, f"SELECT ?v {{ VALUES ?v {{ {long}{q} }} }}")
+
+    def test_graph_presence_needs_a_triple(self) -> None:
+        query = "ASK { GRAPH <urn:g> {} }"
+        selective = "ASK { GRAPH <urn:g> { ?s <urn:other> ?o } }"
+        for subject, key in [("urn:s", "bad urn:g"), ('"literal"', "urn:p urn:g")]:
+            g = cg.Graph(multigraph=True)
+            g.add_node("urn:s")
+            base = g.commit()
+            standing = sparql.standing_query(base, query)
+            g.add_parallel_edge(subject, "urn:s", key=key)
+            bad = g.commit()
+            self.assertFalse(sparql.query(bad, selective))
+            self.assertFalse(sparql.standing_query(base, selective).at(bad).result)
+            with self.assertRaises(cg.InvalidValueError) as error:
+                rdf.graphs(bad)
+            with self.assertRaises(cg.InvalidValueError):
+                sparql.query(bad, query)
+            with self.assertRaises(cg.InvalidValueError):
+                standing.at(bad)
+            with self.assertRaises(cg.InvalidValueError) as create:
+                sparql.update(g, "CREATE GRAPH <urn:g>")
+            self.assertEqual(str(create.exception), str(error.exception))
+            g.remove_parallel_edge(subject, "urn:s", key)
+            g.add_parallel_edge("urn:s", "urn:s", key="urn:p urn:g")
+            valid = g.commit()
+            standing = standing.at(valid)
+            self.assertTrue(standing.result)
+            self.assertTrue(sparql.query(valid, query))
+            g.remove_parallel_edge("urn:s", "urn:s", "urn:p urn:g")
+            empty = g.commit()
+            self.assertFalse(standing.at(empty).result)
+            self.assertFalse(sparql.query(empty, query))
+
+    def test_unknown_function_checks_grouped_names(self) -> None:
+        snapshot = rdf.parse("", "nt")
+        query = "SELECT (<urn:f>(?x) AS ?v) { ?x ?y ?z } GROUP BY ?y"
+        with self.assertRaises(cg.QuerySyntaxError):
+            sparql.query(snapshot, query)
+        result = sparql.query(snapshot, query.replace("(?x)", "(?y)"))
+        assert isinstance(result, sparql.Solutions)
+        self.assertEqual(result.rows, ())
+
+    def test_silent_service_names_are_in_scope(self) -> None:
+        snapshot = rdf.parse("", "nt")
+        query = "SELECT ?v { SERVICE SILENT <urn:s> { ?v ?p ?o } BIND(1 AS ?v) }"
+        with self.assertRaises(cg.QuerySyntaxError):
+            sparql.query(snapshot, query)
+        result = sparql.query(snapshot, query.replace("AS ?v", "AS ?w"))
+        assert isinstance(result, sparql.Solutions)
+        self.assertEqual(result.rows, ((None,),))
+
+    def test_exists_path_end_depth(self) -> None:
+        snapshot = rdf.parse("", "nt")
+        term = "<<( <urn:s> <urn:p> ?x )>>"
+        for left, right in [(term, "?z"), ("?z", term)]:
+            query = f"ASK {{ FILTER EXISTS {{ {left} <urn:v>? {right} }} }}"
+            x = "<<( <urn:a> <urn:p> " * 63 + "<urn:x>" + " )>>" * 63
+            self.assertTrue(sparql.query(snapshot, query, {"x": x}))
+            with self.assertRaises(cg.LimitExceededError):
+                sparql.query(snapshot, query, {"x": f"<<( <urn:a> <urn:p> {x} )>>"})
+
     def test_random_queries(self) -> None:
         kinds: collections.Counter[str] = collections.Counter()
         for seed in seeds(4000):
