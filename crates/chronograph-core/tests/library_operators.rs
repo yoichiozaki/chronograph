@@ -7,7 +7,7 @@ use chronograph_core::algorithms::generators::{
     complete_graph, empty_graph, path_graph, star_graph,
 };
 use chronograph_core::algorithms::{
-    cartesian_product, complement, compose, connected_double_edge_swap, disjoint_union,
+    arc_values, cartesian_product, complement, compose, connected_double_edge_swap, disjoint_union,
     double_edge_swap, edge_subgraph, ego_graph, is_connected, lattice_reference,
     lexicographic_product, line_graph, omega, power, quotient_graph, random_reference,
     relabel_nodes, reverse, sigma, strong_product, subgraph, tensor_product, to_directed, union,
@@ -177,6 +177,39 @@ fn operators_that_keep_nodes_and_edges_keep_their_attributes() {
                 t.node_attr("a", "type").unwrap(),
                 Some(Value::from("start"))
             );
+        }
+    }
+}
+
+#[test]
+fn attributes_are_read_in_versions_that_use_few_of_their_handles() {
+    for multigraph in [false, true] {
+        let mut g = if multigraph {
+            Graph::new_multi(true)
+        } else {
+            Graph::new(true)
+        };
+        let gone: Vec<String> = (0..2_000).map(|i| format!("gone{i}")).collect();
+        g.add_nodes(&gone).unwrap();
+        g.remove_nodes(&gone).unwrap();
+        g.add_nodes(["b", "a", "c"]).unwrap();
+        g.set_node_attr("a", "color", "red").unwrap();
+        for (u, v, cost) in [("b", "a", 7), ("a", "c", 5)] {
+            if multigraph {
+                g.add_parallel_edge(u, v, None, 1, [("cost", Value::Int(cost))])
+                    .unwrap();
+            } else {
+                g.add_edge_with_attrs(u, v, 1, [("cost", Value::Int(cost))])
+                    .unwrap();
+            }
+        }
+        let s = g.commit("few nodes");
+        assert_eq!(arc_values(&s, "cost", false).unwrap(), [5.0, 7.0]);
+        let r = reverse(&s).unwrap();
+        assert_eq!(r.node_attr("a", "color"), Ok(Some(Value::from("red"))));
+        if !multigraph {
+            assert_eq!(r.edge_attr("a", "b", "cost"), Ok(Some(Value::Int(7))));
+            assert_eq!(r.edge_attr("c", "a", "cost"), Ok(Some(Value::Int(5))));
         }
     }
 }

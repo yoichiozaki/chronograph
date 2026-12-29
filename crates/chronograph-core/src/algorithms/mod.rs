@@ -166,7 +166,7 @@ pub use trees::*;
 pub use tsp::*;
 pub use walks::*;
 
-use frozen::{Frozen, HandleIndex, Rows};
+use frozen::{Frozen, Rows};
 
 /// Values keyed by node ID, iterated in UTF-8 byte order of the IDs.
 pub type NodeMap<T> = BTreeMap<Arc<str>, T>;
@@ -411,14 +411,13 @@ pub(crate) fn for_each_attributed_edge(
     if state.edge_attrs.len() == 0 {
         return Ok(());
     }
-    let index = HandleIndex::new(&g.handles, g.edges, state.bound);
     for (owner, bucket) in state.edge_attrs.iter() {
         g.tick();
         let Some(bucket) = bucket else { continue };
         // The bucket owner is the tail of a directed edge.
-        let u = index.get(owner as Handle) as usize;
+        let u = g.number(owner as Handle) as usize;
         for (other, attrs) in bucket.iter() {
-            f(u, index.get(*other) as usize, attrs)?;
+            f(u, g.number(*other) as usize, attrs)?;
         }
     }
     Ok(())
@@ -432,13 +431,12 @@ pub(crate) fn for_each_parallel_edge(
     mut f: impl FnMut(usize, usize, u64, &crate::attrs::Attrs) -> Result<()>,
 ) -> Result<()> {
     let state = snapshot.state();
-    let index = HandleIndex::new(&g.handles, g.edges, state.bound);
     for (owner, bucket) in state.edge_attrs.iter() {
         let Some(bucket) = bucket else { continue };
-        let u = index.get(owner as Handle) as usize;
+        let u = g.number(owner as Handle) as usize;
         for (other, records) in bucket.iter() {
             g.tick();
-            let v = index.get(*other) as usize;
+            let v = g.number(*other) as usize;
             for record in records.values() {
                 if let Some((weight, attrs)) = crate::multi::decode_record(record) {
                     f(u, v, weight, &attrs)?;

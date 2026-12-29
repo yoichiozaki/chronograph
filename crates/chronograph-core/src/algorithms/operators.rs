@@ -19,7 +19,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
-use super::frozen::{Frozen, HandleIndex};
+use super::frozen::Frozen;
 use super::generators::{edges_fit, nodes, nodes_product, nodes_sum, room};
 use super::search::{INF, search};
 use super::{known, new_snapshot, require_directed, require_undirected};
@@ -45,8 +45,8 @@ struct Attributes {
 }
 
 impl Attributes {
-    /// Reads the attributes in one pass (see [`HandleIndex`]); edge attributes only from a
-    /// simple graph (a multigraph's projected edges stand for several parallel edges).
+    /// Reads the attributes in one pass; edge attributes only from a simple graph (a multigraph's
+    /// projected edges stand for several parallel edges).
     fn of(snapshot: &Snapshot, g: &Frozen) -> Attributes {
         let state = snapshot.state();
         let nodes = g
@@ -59,13 +59,12 @@ impl Attributes {
             .collect();
         let mut edges = HashMap::new();
         if !snapshot.is_multigraph() && state.edge_attrs.len() > 0 {
-            let index = HandleIndex::new(&g.handles, g.edges, state.bound);
             for (owner, bucket) in state.edge_attrs.iter() {
                 let Some(bucket) = bucket else { continue };
-                let u = index.get(owner as Handle) as usize;
+                let u = g.number(owner as Handle) as usize;
                 for (other, attrs) in bucket.iter() {
                     g.tick();
-                    let v = index.get(*other) as usize;
+                    let v = g.number(*other) as usize;
                     edges.insert(Attributes::key(g.directed, u, v), attrs.clone());
                 }
             }
