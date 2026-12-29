@@ -3,15 +3,94 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { ChronographError, Float64, load } from "../../playground/chronograph.js";
+import { ChronographError, Float64 } from "../../playground/chronograph.js";
 import { formatValue } from "../../playground/values.js";
 import { FRAMES, watchFrames } from "../frames.js";
-import { asAttributes, curie, EQUIVALENT_CLASS, EQUIVALENT_PROPERTY, exactText, FORMATS, keyText, literalTag, MAIN, parseLiteral, parseParams, SH, SHOWN, Studio } from "./studio.js";
+import { asAttributes, curie, EQUIVALENT_CLASS, EQUIVALENT_PROPERTY, exactText, FORMATS, keyText, literalTag, MAIN, pack, parseLiteral, parseParams, SH, SHOWN, Studio, unpack } from "./studio.js";
 
 const $ = (id) => document.getElementById(id);
 const VIEWS = ["sources", "alignment", "reasoning", "repair", "validation", "curators", "query", "export", "history"];
 const CURATORS = ["alice", "bob"];
 let studio = null;
+let worker;
+let bundle;
+let serial = 0;
+const journal = [];
+const pending = new Map();
+const cancelled = new Error("Stopped");
+
+// Keep the Studio's pure display and history methods, with the engine reads
+// supplied by the worker when it publishes a version.
+class Display extends Studio {
+  sourceStats(name) { return this.info.sources[name]; }
+  caseStats() { return this.info.cases; }
+  shapeStats() { return this.info.shapes; }
+  backends() { return this.info.backends; }
+  evaluate(v) { return this.record(v).evaluation; }
+  reasoning(v) { return this.record(v).reasoning; }
+  validation(v) { return this.record(v).validation; }
+  mergeEffect(v) { return this.record(v).effect; }
+  alignmentOf(v) { return this.record(v).held; }
+  beside(v) { return this.record(v).beside; }
+  query(...args) { return request("query", ...args); }
+  holds(...args) { return request("holds", ...args); }
+  diff(...args) { return request("diff", ...args); }
+  forget() {
+    if (this.result?.index !== undefined) request("forget").catch(report);
+    this.result = null;
+  }
+}
+
+function report(error) {
+  if (error !== cancelled) showProblems([describeError(error)]);
+}
+
+function request(method, ...args) {
+  return new Promise((resolve, reject) => {
+    const id = ++serial;
+    worker.postMessage(pack({ id, method, args }));
+    pending.set(id, { resolve, reject });
+  });
+}
+
+function end(error) {
+  worker?.terminate();
+  worker = null;
+  for (const { reject } of pending.values()) reject(error);
+  pending.clear();
+}
+
+async function start() {
+  const current = new Worker(new URL("./worker.js", import.meta.url), { type: "module" });
+  worker = current;
+  current.onerror = (e) => {
+    if (current === worker) end(new Error(e.message));
+  };
+  current.onmessage = ({ data }) => {
+    if (current !== worker) return;
+    if (data.progress) return setStatus(data.progress);
+    if (data.running) {
+      $("stop").dataset.running = data.running;
+      return;
+    }
+    const { id, result, error, changes, records, entry } = unpack(data);
+    const task = pending.get(id);
+    pending.delete(id);
+    if (entry) journal.push(entry);
+    if (changes) {
+      if (changes.stopped?.error.details) changes.stopped.error = new ChronographError(changes.stopped.error.details);
+      Object.assign(studio, changes);
+      for (const rec of records) studio.install(rec);
+    }
+    if (error) task.reject(error.details ? new ChronographError(error.details) : new Error(error.message));
+    else task.resolve(result);
+  };
+  studio = new Display(null, bundle);
+  studio.info = await request("start", { bundle, journal });
+  studio.rules = studio.info.rules;
+  window.studio = studio;
+  window.studioRequest = request;
+}
 
 const S = {
   view: "sources",
@@ -144,21 +223,36 @@ function showProblems(problems) {
 const watchEnded = (w) => `The query watched on ${w.branch} failed on version ${w.at} and is no longer watched: ${describeError(w.error)}. The commit itself went through.`;
 
 /** Runs an action that may commit, then shows its result; keeps the focus where it was. */
-function act(fn) {
+async function act(fn) {
   const main = $("studio");
+  if (main.inert) return;
+  const control = document.activeElement;
+  const current = worker;
   main.setAttribute("aria-busy", "true");
-  const [known, ended] = [studio.order.length, studio.stopped];
+  const [known, ended] = [studio.order.length, studio.stopped?.at];
   const problems = [];
   try {
-    const message = fn();
+    let message = fn();
+    if (message instanceof Promise) {
+      main.inert = true;
+      $("stop").hidden = false;
+      $("stop").focus({ preventScroll: true });
+      message = await message;
+    }
     if (message) setStatus(message);
   } catch (e) {
+    if (e === cancelled) return;
     problems.push(describeError(e));
     // An action of several commits can fail after the first one: what is committed stands.
     if (studio.order.length > known) setStatus(committed(studio.record(studio.order.at(-1))));
   }
-  if (studio.stopped && studio.stopped !== ended) problems.push(watchEnded(studio.stopped));
+  if (current !== worker && worker) return;
+  if (studio.stopped && studio.stopped.at !== ended) problems.push(watchEnded(studio.stopped));
   showProblems(problems);
+  main.inert = false;
+  $("stop").hidden = true;
+  delete $("stop").dataset.running;
+  control.focus({ preventScroll: true });
   main.setAttribute("aria-busy", "false");
   render();
 }
@@ -249,9 +343,9 @@ function derivation(steps, version, datalog = false) {
 function explainToggle(key, label, version, fn) {
   const open = S.explained.has(key);
   return [
-    h("button", { type: "button", class: "link", "aria-expanded": String(open), id: `why-${key}`, onclick: () => act(() => {
+    h("button", { type: "button", class: "link", "aria-expanded": String(open), id: `why-${key}`, onclick: () => act(async () => {
       if (open) S.explained.delete(key);
-      else S.explained.set(key, fn());
+      else S.explained.set(key, await fn());
       return null;
     }) }, open ? "Hide the explanation" : label),
     open ? (S.explained.get(key) ? derivation(S.explained.get(key), version) : h("p", { class: "muted" }, "No derivation.")) : null,
@@ -410,10 +504,11 @@ function further(r, version) {
     const annotations = [...by.values()].map((says) => asAttributes(says)).filter((says) => says.length);
     return annotations.length ? [h("div", { class: "muted" }, label), h("ul", {}, annotations.map((says) => h("li", {}, attributes(says, version))))] : [];
   };
-  const write = () => draw(() => {
-    const { holds, own, others } = studio.about(r, version);
+  const write = () => request("about", r, version).then(({ holds, own, others }) => {
     fill(box, ...part(holds ? "Removing the axiom also removes:" : "The axiom is absent, but annotated:", own), ...part(holds ? "What others say stays:" : "Others say:", others));
-  }, (why) => fill(box, why));
+  }).catch((e) => {
+    if (e !== cancelled) fill(box, `This cannot be shown: ${describeError(e)}`);
+  });
   if (S.further.has(id)) write();
   const details = h("details", { class: "more", open: S.further.has(id), ontoggle: () => {
     S.further[details.open ? "add" : "delete"](id);
@@ -451,7 +546,7 @@ function renderAlignment(panel) {
         said(r.matcher, rec.version, r.missed ? "not found" : "–"),
         r.reference ? chip("yes", "yes") : chip("no", "no"),
         [r.held ? said(r.held.provenance, rec.version, "held") : "–", further(r, rec.version)],
-        button(verb, () => act(() => committed(studio[method](r, S.branch, curatorOf(S.branch)))), {
+        button(verb, () => act(async () => committed(await request(method, r, S.branch, curatorOf(S.branch)))), {
           id: `pair-${pairName(r)}`, "data-list": "pairs", "aria-label": `${verb} ${studio.title(r, rec.version)} on ${S.branch}`, "aria-describedby": r.more ? furtherId(r) : null,
         }),
       ],
@@ -479,9 +574,9 @@ function renderAlignment(panel) {
         h("label", { for: thresholdId }, "Threshold "),
         h("input", { type: "number", ...kept(thresholdId), min: "0", max: "1", step: "0.05", value: chosen.get(thresholdId) ?? String(studio.alignOptions?.threshold ?? 0.6) }),
         h("label", {}, h("input", { type: "checkbox", ...kept("align-structural"), checked: chosen.get("align-structural") ?? studio.alignOptions?.structural !== false }), " structural matchers"),
-        button("Run the aligner again", () => act(() => {
+        button("Run the aligner again", () => act(async () => {
           const threshold = Number($(thresholdId).value);
-          const found = studio.align({ threshold, structural: $("align-structural").checked });
+          const found = await request("align", { threshold, structural: $("align-structural").checked });
           return `The aligner proposed ${plural(found.length, "candidate")} in ${ms(studio.timings.at(-1).ms)}; the curated versions are unchanged.`;
         }), { id: "run-align" }),
       ),
@@ -547,8 +642,8 @@ function renderReasoning(panel) {
         { class: "box" },
         h("h3", {}, "Incremental equals fresh"),
         h("p", { class: "small" }, "Builds a new reasoner on the viewed version and compares every count and the lists of unsatisfiable classes and inconsistencies with the reasoner that followed the history."),
-        button("Compare with a fresh reasoner", () => act(() => {
-          const out = studio.checkReasoner(rec.version);
+        button("Compare with a fresh reasoner", () => act(async () => {
+          const out = await request("checkReasoner", rec.version);
           S.check = { ...out, version: rec.version };
           return out.equal ? `Equal: fresh ${ms(out.freshMs)}, incremental ${ms(out.incrementalMs)}.` : "Different results: please report this.";
         }), { id: "check-reasoner", class: "act primary" }),
@@ -562,7 +657,7 @@ function renderReasoning(panel) {
       { class: "box" },
       h("h3", {}, `Unsatisfiable classes (${fmt(r.unsatisfiable.length)})`),
       r.unsatisfiable.length
-        ? h("ul", {}, r.unsatisfiable.map((c) => h("li", {}, term(c, rec.version), " ", h("span", { class: "mono small muted" }, curie(c, studio.prefixes)), " · ", explainToggle(`unsat-${rec.version}-${c}`, "Explain", rec.version, () => studio.explainClass(rec.version, c)))))
+        ? h("ul", {}, r.unsatisfiable.map((c) => h("li", {}, term(c, rec.version), " ", h("span", { class: "mono small muted" }, curie(c, studio.prefixes)), " · ", explainToggle(`unsat-${rec.version}-${c}`, "Explain", rec.version, () => request("explainClass", rec.version, c)))))
         : h("p", { class: "muted" }, "None: the integrated ontology is coherent."),
     ),
     h(
@@ -570,7 +665,7 @@ function renderReasoning(panel) {
       { class: "box" },
       h("h3", {}, `Inconsistencies (${fmt(r.inconsistencies.length)})`),
       r.inconsistencies.length
-        ? h("ul", {}, r.inconsistencies.map((x, i) => h("li", {}, h("span", { class: "mono" }, x.rule), " ", x.terms.map((t, k) => [k ? ", " : "", term(t, rec.version)]), " · ", explainToggle(`inc-${rec.version}-${i}`, "Explain", rec.version, () => studio.explainInconsistency(rec.version, x)))))
+        ? h("ul", {}, r.inconsistencies.map((x, i) => h("li", {}, h("span", { class: "mono" }, x.rule), " ", x.terms.map((t, k) => [k ? ", " : "", term(t, rec.version)]), " · ", explainToggle(`inc-${rec.version}-${i}`, "Explain", rec.version, () => request("explainInconsistency", rec.version, x)))))
         : h("p", { class: "muted" }, "None."),
     ),
   );
@@ -590,8 +685,8 @@ function renderRepair(panel) {
       { class: "box row" },
       h("label", { for: "repair-method" }, "Method "),
       h("select", { id: "repair-method", onchange: (e) => { S.method = e.target.value; } }, ["auto", "exact", "greedy"].map((m) => h("option", { value: m, selected: S.method === m }, m))),
-      button(`Compute the repair of version ${rec.version}`, () => act(() => {
-        S.repair = studio.computeRepair(rec.version, S.method);
+      button(`Compute the repair of version ${rec.version}`, () => act(async () => {
+        S.repair = await request("computeRepair", rec.version, S.method);
         return `Repair computed in ${ms(S.repair.ms)}: ${plural(S.repair.removed.length, "correspondence")} to remove.`;
       }), { class: "act primary", id: "compute-repair" }),
     ),
@@ -611,8 +706,8 @@ function renderRepair(panel) {
           : h("p", { class: "muted" }, "Nothing to remove: the alignment makes no class unsatisfiable."),
         result.unsure ? h("p", { class: "small muted" }, `${plural(result.unsure, "correspondence")} of this version ${result.unsure === 1 ? "has" : "have"} no confidence from 0 to 1. The repair takes such an axiom for certain.`) : null,
         removed.length
-          ? button(`Apply: commit the removals on ${S.branch}`, () => act(() => {
-            const out = studio.applyRepair(result, S.branch);
+          ? button(`Apply: commit the removals on ${S.branch}`, () => act(async () => {
+            const out = await request("applyRepair", result, S.branch);
             S.repair = null;
             return committed(out);
           }), { class: "act primary", id: "apply-repair", disabled: head.version !== result.version })
@@ -643,7 +738,7 @@ function renderRepair(panel) {
           { class: "box" },
           h("h3", {}, "Unsatisfiable without the alignment"),
           h("p", { class: "small" }, "These classes are unsatisfiable in the ontologies themselves: removing correspondences cannot help; a change of the ontologies (or undoing one) can."),
-          h("ul", {}, result.preexisting.map((c) => h("li", {}, named(c), " · ", explainToggle(`pre-${result.version}-${c}`, "Explain", result.version, () => studio.explainClass(result.version, c))))),
+          h("ul", {}, result.preexisting.map((c) => h("li", {}, named(c), " · ", explainToggle(`pre-${result.version}-${c}`, "Explain", result.version, () => request("explainClass", result.version, c))))),
         ),
       );
     }
@@ -691,8 +786,8 @@ function renderValidation(panel) {
         { class: "box" },
         h("h3", {}, "Report graph"),
         h("p", { class: "small" }, "The validation report as RDF (sh:ValidationReport), written by the engine."),
-        button("Write the report as Turtle", () => act(() => {
-          S.report = { version: rec.version, text: studio.reportTurtle(rec.version) };
+        button("Write the report as Turtle", () => act(async () => {
+          S.report = { version: rec.version, text: await request("reportTurtle", rec.version) };
           return `Report of version ${rec.version}: ${fmt(S.report.text.length)} characters.`;
         }), { id: "write-report" }),
         report ? download("save-report", `report-${rec.version.replace(":", "-")}.ttl`, report.text, "text/turtle") : null,
@@ -738,11 +833,11 @@ function renderCurators(panel) {
           const rec = studio.record(v);
           return h("li", { class: "done" }, `${studio.m.scenario[who][rec.scenario.index].message} — ${v}, reasoner `, chip(rec.reasoner.mode, rec.reasoner.mode), ` ${plural(rec.reasoner.unsatisfiable, "unsatisfiable class", "unsatisfiable classes")}`);
         }),
-        pending.map((step, k) => h("li", {}, step.message, " ", button(k === 0 ? "Commit" : "Commit (after the steps above)", () => act(() => committed(studio.applyStep(who, step.index))), { disabled: k !== 0, id: `step-${who}-${step.index}`, "data-list": `steps-of-${who}`, "aria-label": `Commit ${step.message} on ${who}` }))),
+        pending.map((step, k) => h("li", {}, step.message, " ", button(k === 0 ? "Commit" : "Commit (after the steps above)", () => act(async () => committed(await request("applyStep", who, step.index, step))), { disabled: k !== 0, id: `step-${who}-${step.index}`, "data-list": `steps-of-${who}`, "aria-label": `Commit ${step.message} on ${who}` }))),
       ),
-      pending.length > 1 ? button("Commit all remaining steps", () => act(() => {
+      pending.length > 1 ? button("Commit all remaining steps", () => act(async () => {
         let rec;
-        for (const step of studio.pendingSteps(who)) rec = studio.applyStep(who, step.index);
+        for (const step of studio.pendingSteps(who)) rec = await request("applyStep", who, step.index, step);
         return committed(rec);
       }), { id: `steps-${who}` }) : null,
     );
@@ -763,11 +858,11 @@ function renderCurators(panel) {
           choice("merge-from", others.map((b) => [b, b]), merge?.from),
           h("label", { for: "merge-into" }, " into "),
           choice("merge-into", [...studio.branches.keys()].map((b) => [b, b]), merge?.into ?? MAIN),
-          button("Merge", () => act(() => {
+          button("Merge", () => act(async () => {
             const from = $("merge-from").value;
             const into = $("merge-into").value;
             if (from === into) throw new Error("choose two different branches");
-            return tried(studio.merge(into, from));
+            return tried(await request("merge", into, from));
           }), { class: "act primary", id: "merge" }))
         : h("p", { class: "muted" }, "Commit a curator's first step to start their branch."),
       merge?.conflicts ? conflictView(merge) : null,
@@ -839,12 +934,11 @@ function conflictView(merge) {
       "div",
       {},
       h("p", { id: "merge-moved" }, `${found}. Since then, ${moved.map((b) => `${b} has moved on to ${studio.head(b).version} (${studio.head(b).message})`).join(", and ")}: what is in conflict now can be something else. Merge again to see it.`),
-      button(`Merge ${from} into ${into} again`, () => act(() => tried(studio.merge(into, from))), { class: "act primary", id: "merge-again" }),
+      button(`Merge ${from} into ${into} again`, () => act(async () => tried(await request("merge", into, from))), { class: "act primary", id: "merge-again" }),
     );
   }
   const named = (id) => term(id, ours.version, theirs.version);
-  const base = studio.base(merge);
-  const said = [base, ours, theirs].map((rec) => rec && studio.said(rec.version, conflicts));
+  const { base, said } = merge;
   const row = (c, i) => h("tr", {},
     h("td", {}, named(c.edge[0]), " ", h("span", { class: "mono" }, keyText(c.key, studio.prefixes)), " ", named(c.edge[1])),
     h("td", {}, base ? side(said[0][i], base.version) : record(c.base ?? null)),
@@ -863,7 +957,7 @@ function conflictView(merge) {
       h("thead", {}, h("tr", {}, ["Element", "Base", into, from, "Keep"].map((x) => h("th", { scope: "col" }, x)))),
       h("tbody", {}, conflicts.map(row)),
     )),
-    button("Resolve and merge", () => act(() => tried(studio.resolve(merge, choices))), { class: "act primary", id: "resolve" }),
+    button("Resolve and merge", () => act(async () => tried(await request("resolve", merge, choices))), { class: "act primary", id: "resolve" }),
   );
 }
 
@@ -875,7 +969,7 @@ function mergeResult(rec) {
   const place = (input) => `${input.branch} (${input.version})`;
   const [ours, theirs] = inputs.map(place);
   const classes = (n) => plural(n, "class", "classes");
-  const list = (iris, note = () => null) => h("ul", {}, iris.map((c) => h("li", {}, term(c, version), note(c), " · ", explainToggle(`merge-${version}-${c}`, "Explain", version, () => studio.explainClass(version, c)))));
+  const list = (iris, note = () => null) => h("ul", {}, iris.map((c) => h("li", {}, term(c, version), note(c), " · ", explainToggle(`merge-${version}-${c}`, "Explain", version, () => request("explainClass", version, c)))));
   const before = new Map(inherited.map(({ iri, from }) => [iri, `, in ${from.map(place).join(" and ")}`]));
   return h(
     "div",
@@ -913,7 +1007,7 @@ function undoBox() {
       ? h("div", { class: "row" },
         h("label", { for: "undo-version" }, "Commit "),
         choice("undo-version", candidates.map((v) => [v, `${v} · ${studio.record(v).branch} · ${studio.record(v).message}`]), candidates.at(-1)),
-        button(`Undo it on ${S.branch}`, () => act(() => committed(studio.undo($("undo-version").value, S.branch))), { id: "undo" }))
+        button(`Undo it on ${S.branch}`, () => act(async () => committed(await request("undo", $("undo-version").value, S.branch))), { id: "undo" }))
       : h("p", { class: "muted" }, "No commit to undo yet."),
     h("p", { class: "small muted" }, "The commits of the branch's history and those that a merge brought into it can be undone: revert applies the inverse of the commit's own change with the three-way rule, as a new commit. Undoing that one brings the change back."),
   );
@@ -965,35 +1059,36 @@ function renderQuery(panel) {
       h("textarea", { id: "query-text", rows: "12", spellcheck: "false", oninput: (e) => { S.query.text = e.target.value; } }, q.text),
       backend.id !== "datalog" ? [h("label", { for: "query-params" }, "Parameters (JSON)"), h("textarea", { id: "query-params", rows: "3", spellcheck: "false", oninput: (e) => { S.query.params = e.target.value; } }, q.params)] : null,
       h("div", { class: "row" },
-        button(`Run on version ${rec.version}`, () => act(() => {
+        button(`Run on version ${rec.version}`, () => act(async () => {
           const { text, params } = typed();
-          const out = studio.ask(backend.id, rec.version, text, params, examples[q.example]?.show ?? null);
+          const out = await request("ask", backend.id, rec.version, text, params, examples[q.example]?.show ?? null);
+          studio.result = out;
           S.query.explained = null;
           return `${plural(out.rows.length, "row")} in ${ms(out.ms)}.`;
         }), { class: "act primary", id: "run-query" }),
         // Only the engine can tell for sure whether a text is a query or an update, so both are there.
         backend.id === "sparql"
-          ? button(`Commit the update on ${S.branch}`, () => act(() => {
+          ? button(`Commit the update on ${S.branch}`, () => act(async () => {
             const { text, params } = typed();
             if (Object.keys(params).length) throw new Error("an update takes no parameters: write the values into its text");
             const example = examples[q.example];
-            const out = studio.update("sparql", S.branch, text, text === example.text ? example.title.replace(/^Update: /, "") : "SPARQL update");
+            const out = await request("update", "sparql", S.branch, text, text === example.text ? example.title.replace(/^Update: /, "") : "SPARQL update");
             studio.forget();
             return `${committed(out)} · ${plural(out.update.operations, "operation")}, ${plural(out.update.deleted, "quad")} deleted, ${fmt(out.update.inserted)} inserted in ${ms(out.update.ms)}`;
           }), { id: "run-update" })
           : null,
-        backend.id !== "datalog" ? button("Over time", () => act(() => {
+        backend.id !== "datalog" ? button("Over time", () => act(async () => {
           const { text, params } = typed();
-          q.history = studio.queryHistory(backend.id, rec.version, text, params);
+          q.history = await request("queryHistory", backend.id, rec.version, text, params);
           q.offset = 0;
           return `${plural(q.history.spans.length, "span")} across ${plural(q.history.stats.versions, "version")}.`;
         }), { id: "query-history" }) : null,
         backend.id !== "datalog"
           ? watch
-            ? button("Stop watching", () => act(() => { studio.stopWatch(); return "Stopped watching."; }), { id: "watch" })
-            : button(`Watch on ${S.branch}`, () => act(() => {
+            ? button("Stop watching", () => act(async () => { await request("stopWatch"); return "Stopped watching."; }), { id: "watch" })
+            : button(`Watch on ${S.branch}`, () => act(async () => {
               const { text, params } = typed();
-              const w = studio.startWatch(S.branch, text, params, backend.id);
+              const w = await request("startWatch", S.branch, text, params, backend.id);
               return `Watching ${plural(w.index.rows, "row")} on ${S.branch}: every later commit there moves the standing query.`;
             }), { id: "watch" })
           : null,
@@ -1055,8 +1150,8 @@ function queryResult(result) {
     h("h3", {}, `Result on version ${result.version}`),
     h("p", { class: "small muted" }, `${plural(result.rows.length, "row")} in ${ms(result.ms)}`, result.rows.length > rows.length ? ` (the first ${rows.length} shown)` : "", datalog ? ` · relation ${result.relation}; every relation: ${Object.entries(result.relations).map(([k, n]) => `${k} ${n}`).join(", ")}` : ""),
     h("p", { class: "small" }, h("label", { title: "RDF terms as in N-Triples, other values as JSON, without names and with every digit" }, h("input", { type: "checkbox", id: "query-exact", checked: exact, onchange: (e) => { S.query.exact = e.target.checked; render(); } }), " exact values")),
-    h("div", { class: "scroll" }, table(null, [...result.columns, ...(datalog ? [""] : [])], rows.map((r, i) => [...r.map(show), ...(datalog ? [button("Explain", () => act(() => {
-      S.query.explained = { row: i, steps: studio.explainFact(result, r) };
+    h("div", { class: "scroll" }, table(null, [...result.columns, ...(datalog ? [""] : [])], rows.map((r, i) => [...r.map(show), ...(datalog ? [button("Explain", () => act(async () => {
+      S.query.explained = { row: i, steps: await request("explainFact", { index: result.index, relation: result.relation }, r) };
       return null;
     }), { id: `explain-${i}`, "aria-label": `Explain row ${i + 1}` })] : [])]))),
     S.query.explained ? h("div", {}, h("h3", {}, `Why row ${S.query.explained.row + 1} holds`), S.query.explained.steps ? derivation(S.query.explained.steps, result.version, true) : h("p", {}, "No derivation.")) : null,
@@ -1091,14 +1186,16 @@ function renderExport(panel) {
     h("h2", { tabindex: "-1" }, "Export"),
     h("p", {}, "Write the viewed version as RDF. Every correspondence keeps its confidence, matcher and provenance as RDF 1.2 annotations; with the reasoner's entailments, each inferred triple is marked attr:inferred. Reading the export back gives the same triples and annotations. Without entailments, their content digest is that of the version, unless a merge or an undo has brought together what two versions say about one triple."),
     h("p", { class: "small muted" }, "A version keeps an annotation with its triple, and the history counts the two as one. In RDF an annotation is triples of its own, one for the triple that it is about and one for each thing that it says, so a text has more triples."),
+    h("p", { class: "small" }, "JSON-LD 1.1 cannot write RDF 1.2 annotations. Try the original clinic version without entailments, or use TriG to keep annotations and named graphs. RDF/XML writes only the default graph."),
     h(
       "div",
       { class: "box row" },
       h("label", { for: "export-format" }, "Format "),
       choice("export-format", FORMATS.map((f) => [f.id, f.name]), out?.format),
       h("label", {}, h("input", { type: "checkbox", ...kept("export-inferred"), checked: chosen.get("export-inferred") ?? out?.inferred ?? false }), " with the reasoner's entailments"),
-      button(`Export version ${rec.version}`, () => act(() => {
-        const result = studio.exportText(rec.version, $("export-format").value, $("export-inferred").checked);
+      button(`Export version ${rec.version}`, () => act(async () => {
+        S.exported = null;
+        const result = await request("exportText", rec.version, $("export-format").value, $("export-inferred").checked);
         S.exported = { ...result, version: rec.version };
         return `${plural(result.triples, "triple")} written, ${fmt(result.data.length)} characters in ${ms(result.ms)}.`;
       }), { class: "act primary", id: "run-export" }),
@@ -1110,7 +1207,7 @@ function renderExport(panel) {
       h("div", { class: "row" },
         h("label", { for: "import-format" }, "Import format"),
         choice("import-format", FORMATS.map((f) => [f.id, f.name]), "turtle"),
-        button(`Import on ${S.branch}`, () => act(() => committed(studio.importText(S.branch, $("import-text").value, $("import-format").value))), { id: "run-import" }),
+        button(`Import on ${S.branch}`, () => act(async () => committed(await request("importText", S.branch, $("import-text").value, $("import-format").value))), { id: "run-import" }),
       ),
     ),
     out
@@ -1185,10 +1282,10 @@ function renderHistory(panel) {
         choice("diff-old", versions, diff?.old ?? viewed().parentVersion),
         h("label", { for: "diff-new" }, " to "),
         choice("diff-new", versions, diff?.new ?? S.version),
-        button("Compare", () => act(() => {
+        button("Compare", () => act(async () => {
           const old = $("diff-old").value;
           const now = $("diff-new").value;
-          S.diff = { old, new: now, changes: studio.diff(old, now) };
+          S.diff = { old, new: now, changes: await studio.diff(old, now) };
           return `${plural(S.diff.changes.length, "triple change")} from ${old} to ${now}.`;
         }), { id: "diff", "data-list": "difference" }),
         cut ? button(`Show all ${plural(diff.changes.length, "change")}`, () => act(() => {
@@ -1315,31 +1412,37 @@ function setupTabs() {
   });
 }
 
-const frame = () => new Promise((resolve) => requestAnimationFrame(() => setTimeout(resolve, 0)));
+$("stop").onclick = async () => {
+  end(cancelled);
+  $("stop").hidden = true;
+  delete $("stop").dataset.running;
+  setStatus("Stopped. Restoring the history…");
+  try {
+    await start();
+    showProblems([]);
+    render();
+    setStatus("Stopped. The history has been restored.");
+    $("studio").inert = false;
+    $(`tab-${S.view}`).focus();
+  } catch (e) {
+    report(e);
+    setStatus("The history could not be restored.");
+  }
+  $("studio").setAttribute("aria-busy", "false");
+};
 
 async function main() {
   const engine = $("engine");
   try {
-    const t0 = performance.now();
-    const cg = await load(new URL("../../playground/chronograph.wasm", import.meta.url));
-    const engineMs = performance.now() - t0;
-    const version = cg.version();
-    engine.textContent = `engine ${version.version}, loaded in ${ms(engineMs)}`;
-    engine.classList.add("ready");
     setStatus("Reading the bundled data…");
-    await frame();
-    const bundle = await Studio.readBundle(async (name) => {
+    bundle = await Studio.readBundle(async (name) => {
       const response = await fetch(new URL(`data/${name}`, import.meta.url));
       if (!response.ok) throw new Error(`data/${name}: HTTP ${response.status}`);
       return response.text();
     });
-    studio = new Studio(cg, bundle);
-    studio.timings.push({ step: "engine (fetch, compile and instantiate)", ms: engineMs });
-    for (const [, label, step] of studio.steps()) {
-      setStatus(`${label}…`);
-      await frame();
-      step();
-    }
+    await start();
+    engine.textContent = `engine ${studio.info.version}, loaded in ${ms(studio.info.engineMs)}`;
+    engine.classList.add("ready");
     S.version = studio.branches.get(MAIN);
     $("provenance").textContent = ` Data: seed ${bundle.manifest.seed}, generator version ${bundle.manifest.generator_version}.`;
     setupTabs();
@@ -1348,7 +1451,6 @@ async function main() {
     show(VIEWS.includes(view) ? view : "sources");
     const t = (step) => studio.timings.find((x) => x.step === step)?.ms;
     setStatus(`Ready: loaded in ${ms(t("load"))}, aligned in ${ms(t("align"))}, integrated in ${ms(t("integrate"))}, reasoned in ${ms(t("reason (integrated)"))}.`);
-    window.studio = studio; // for exploration from the developer console
   } catch (e) {
     engine.textContent = `the engine failed: ${e.message}`;
     engine.classList.add("failed");

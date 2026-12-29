@@ -8,6 +8,8 @@
 }
 
 main.studio { max-width: 1320px; padding-top: 1rem; }
+#stop { position: fixed; bottom: 1rem; right: 1rem; z-index: 3; background: var(--panel); color: var(--text); }
+#query pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 
 /* hero */
 .hero { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 1.5rem; align-items: start; }

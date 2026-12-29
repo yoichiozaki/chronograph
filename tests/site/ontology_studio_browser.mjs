@@ -11,7 +11,11 @@ import { OVERFLOW } from "./overflow.mjs";
 
 const page = { name: "studio", site: process.argv[2] ?? "build/site", needs: ["demo/ontology/index.html", "playground/chronograph.wasm"] };
 await browserChecks(page, async (t) => {
-  const { evaluate, until, key, check } = t;
+  const { evaluate, until, check } = t;
+  const key = async (name) => {
+    await t.key(name);
+    await until(`document.getElementById("studio").getAttribute("aria-busy") === "false"`, `the action of ${name}`);
+  };
   /** Controls that lost the focus: a control that is still there must have it after its action, and if
    * it is gone, something else must. */
   const lost = [];
@@ -143,7 +147,7 @@ await browserChecks(page, async (t) => {
   check("a query compares a large parameter exactly", JSON.stringify(await cells("#query")) === '[["true","true"]]', `${JSON.stringify(await cells("#query"))} ${await alert()}`);
   await click("watch");
   check("a watched query of one row has one row", (await status()).startsWith("Watching 1 row on main: "), await status());
-  check("so does a watched query", (await evaluate(`JSON.stringify(studio.cg.call("index_read", { index: studio.watch.index.index }).rows)`)) === "[[true,true]]", await alert());
+  check("so does a watched query", (await evaluate(`studioRequest("watched").then(r => JSON.stringify(r.rows))`)) === "[[true,true]]", await alert());
   await click("watch");
   await fill("query-params", "[9007199254740993]");
   await click("run-query");
@@ -339,7 +343,7 @@ await browserChecks(page, async (t) => {
   await search(`${clinic}New`);
   await evaluate(`document.querySelector("#alignment [data-list=pairs]").focus()`);
   await key(" ");
-  check("rejecting it takes it away with all of that", (await size()) === `${correspondences} correspondences` && (await search(`${clinic}New`)).length === 0 && (await evaluate(`studio.query("sparql", studio.head("main").version, "SELECT ?s { { ?s ?p <urn:person:dora> } UNION { ?s ?p '''manual'''@en } }").rows.length`)) === 0, `${await size()} ${await alert()}`);
+  check("rejecting it takes it away with all of that", (await size()) === `${correspondences} correspondences` && (await search(`${clinic}New`)).length === 0 && (await evaluate(`studio.query("sparql", studio.head("main").version, "SELECT ?s { { ?s ?p <urn:person:dora> } UNION { ?s ?p '''manual'''@en } }").then(r => r.rows.length)`)) === 0, `${await size()} ${await alert()}`);
   await show("export");
   await click("run-export");
   check("and the version can be exported", / characters in /.test(await status()) && (await alert()) === "", await alert());
@@ -372,6 +376,7 @@ await browserChecks(page, async (t) => {
   walk.push(await focus(), await evaluate(`document.getElementById(document.activeElement.getAttribute("aria-describedby")).textContent`));
   await key(" ");
   walk.push(await focus());
+  await until(`document.querySelector("#alignment .more ul")`, "annotations after rejecting");
   const left = await further("alignment");
   const [name] = walk[0].split("more-alignment-").slice(1);
   check("the keyboard gets there, and from there to the decision", JSON.stringify(walk) === JSON.stringify([`more-alignment-${name}`, `pair-${name}`, unfolded[0][0][0], `pair-${name}`]) && name.startsWith("class-clinic:Tuberculosis="), JSON.stringify(walk));
@@ -457,7 +462,7 @@ await browserChecks(page, async (t) => {
   // Changing the language or the example lets go of the answer and its index; so does a failed export
   // of the graph that it was to write.
   await show("query");
-  const handles = () => evaluate(`JSON.stringify(studio.cg.call("handles"))`);
+  const handles = () => evaluate(`studioRequest("handles").then(JSON.stringify)`);
   await language("cypher");
   const idle = await handles();
   for (let i = 0; i < 2; i++) {
@@ -498,7 +503,7 @@ await browserChecks(page, async (t) => {
   const counted = [];
   for (const inferred of [false, true]) {
     await evaluate(`document.getElementById("export-inferred").checked = ${inferred}`);
-    for (const format of ["turtle", "trig", "ntriples", "nquads", "rdfxml", "jsonld"]) {
+    for (const format of ["turtle", "trig", "ntriples", "nquads", "rdfxml"]) {
       await evaluate(`document.getElementById("export-format").value = "${format}"`);
       await click("run-export");
       (figures[inferred] ??= new Set()).add((await Promise.all(["triples written", inferred ? "triples kept, with the entailments" : "triples kept by the version", "provenance annotations", "triples marked inferred"].map(figure))).join(" "));
@@ -517,8 +522,19 @@ await browserChecks(page, async (t) => {
   })()`);
   check("every format shows the same figures", JSON.stringify([...figures.false, ...figures.true]) === JSON.stringify(expected), JSON.stringify([[...figures.false], [...figures.true], expected]));
   check("an export has as many triples as it says, a line for each", counted.length === 4 && counted.every(([said, lines]) => said === lines), JSON.stringify(counted));
-  const types = [".ttl text/turtle", ".trig application/trig", ".nt application/n-triples", ".nq application/n-quads", ".rdf application/rdf+xml", ".jsonld application/ld+json"].map((file) => `${file};charset=utf-8`);
+  const types = [".ttl text/turtle", ".trig application/trig", ".nt application/n-triples", ".nq application/n-quads", ".rdf application/rdf+xml"].map((file) => `${file};charset=utf-8`);
   check("a file has the ending and the media type of its format", JSON.stringify(files) === JSON.stringify([...types, ...types.map((file) => `-closure${file}`)]), files.join(", "));
+  await choose("export-format", "jsonld");
+  await evaluate(`document.getElementById("export-inferred").checked = false`);
+  await click("run-export");
+  check("JSON-LD refuses annotations rather than dropping them", (await alert()).includes("cannot represent RDF triple terms"), await alert());
+  const annotatedVersion = await evaluate(`document.getElementById("version").value`);
+  await choose("version", await evaluate("studio.order[0]"));
+  await click("run-export");
+  await click("save-export");
+  const plainFile = await saved();
+  check("the original clinic exports as JSON-LD", plainFile.name.endsWith(".jsonld") && plainFile.type === "application/ld+json;charset=utf-8" && await evaluate(`window.saved.at(-1).blob.text().then(text => JSON.parse(text).length > 0)`), await alert());
+  await choose("version", annotatedVersion);
   await show("history");
   const rows = await evaluate(`document.querySelector("#history table").tBodies[0].rows.length`);
   check("the history lists every version", rows === (await evaluate(`window.studio.order.length`)), String(rows));
@@ -553,7 +569,7 @@ await browserChecks(page, async (t) => {
   await key("ArrowRight");
   await until(`document.activeElement.scrollLeft > 0`, "the table to scroll", 5000);
   check("a table wider than the screen is a stop for Tab that the arrow keys scroll", JSON.stringify([roomy, cramped]) === JSON.stringify([{ stop: -1, role: null, name: null, left: 0 }, { stop: 0, role: "region", name: "SHACL shapes", left: 0 }]), JSON.stringify([roomy, cramped]));
-  check("the page loaded its data and the Playground's engine", ["/demo/ontology/data/bundle.json", "/playground/chronograph.wasm"].every((p) => t.requests.includes(p)));
+  check("the page loaded its data, worker and the Playground's engine", ["/demo/ontology/data/bundle.json", "/demo/ontology/worker.js", "/playground/chronograph.wasm"].every((p) => t.requests.includes(p)));
 
   // What somebody has entered or chosen is there again when a view is drawn anew.
   await t.emulate({});
@@ -624,7 +640,7 @@ await browserChecks(page, async (t) => {
   check("a conflict shows what the versions say in triples, too", JSON.stringify((await conflict()).sides) === JSON.stringify(['confidence 1.0; matcher "curator"; provenance "alice"', 'confidence 0.95; matcher "curator"; provenance "bob"; source <urn:report>']), JSON.stringify(await conflict()));
   await evaluate(`document.getElementById("keep-0-ours").click()`);
   await click("resolve");
-  check("and the side that gives way gives up all of it", (await alert()) === "" && (await evaluate(`studio.query("sparql", studio.head("main").version, "SELECT ?s { ?s <${attr}provenance> 'bob' ; <${attr}source> ?report }").rows.length`)) === 0, `${await status()} ${await alert()}`);
+  check("and the side that gives way gives up all of it", (await alert()) === "" && (await evaluate(`studio.query("sparql", studio.head("main").version, "SELECT ?s { ?s <${attr}provenance> 'bob' ; <${attr}source> ?report }").then(r => r.rows.length)`)) === 0, `${await status()} ${await alert()}`);
 
   // A side that has withdrawn a triple still says something about it: the annotation that it left, which is part
   // of the choice, and what a reifier with a name says, which merges whichever side is kept.
@@ -649,7 +665,7 @@ await browserChecks(page, async (t) => {
   check("the page says what merges by itself", await evaluate(`/What stands beside a triple is said by others and merges by itself/.test(document.getElementById("curators").textContent)`));
   await evaluate(`document.querySelectorAll("#curators input[value=theirs]").forEach((e) => e.click())`);
   await click("resolve");
-  const notes = await evaluate(`studio.query("sparql", studio.head("main").version, "SELECT ?r ?p ?o { ?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( <urn:x> <urn:p> <urn:y> )>> ; ?p ?o FILTER(!isTRIPLE(?o)) } ORDER BY ?o").rows.map(([r, ...rest]) => [r.startsWith("_:") ? "own" : r, ...rest].join(" ")).join()`);
+  const notes = await evaluate(`studio.query("sparql", studio.head("main").version, "SELECT ?r ?p ?o { ?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( <urn:x> <urn:p> <urn:y> )>> ; ?p ?o FILTER(!isTRIPLE(?o)) } ORDER BY ?o").then(r => r.rows.map(([r, ...rest]) => [r.startsWith("_:") ? "own" : r, ...rest].join(" ")).join())`);
   check("it is there after the merge, and the annotation is that of the side that was kept", notes === 'own urn:source "alice",urn:person urn:note "on main"' && (await evaluate(`studio.holds(studio.head("main").version, ["urn:x", "urn:p", "urn:y"])`)) && (await alert()) === "", `${notes} ${await status()} ${await alert()}`);
 
   // The pairs that the aligner missed are those of the reference that it does not propose, whatever a version holds.
@@ -680,12 +696,12 @@ await browserChecks(page, async (t) => {
   })()`);
   await compared(1, 2);
   const [reports, integrated] = await evaluate(`studio.order.slice(1, 3)`);
-  const changes = await evaluate(`studio.diff(studio.order[1], studio.order[2]).length`);
+  const changes = await evaluate(`studio.diff(studio.order[1], studio.order[2]).then(d => d.length)`);
   const count = changes.toLocaleString("en-US");
   const part = await listed();
   await click("diff-all");
   const complete = await listed();
-  const [u, , v] = await evaluate(`studio.diff(studio.order[1], studio.order[2]).at(-1).triple`);
+  const [u, , v] = await evaluate(`studio.diff(studio.order[1], studio.order[2]).then(d => d.at(-1).triple)`);
   check("a difference that is cut says so", changes > 1000 && part.rows === 1000 && part.caption === `${count} changes from ${reports} to ${integrated}, the first 1,000 shown` && part.more === `Show all ${count} changes`, JSON.stringify(part));
   check("and the rest can be shown", complete.rows === changes && complete.caption === `${count} changes from ${reports} to ${integrated}` && complete.more === "" && complete.last.includes(await evaluate(`studio.name(${JSON.stringify(u)}, studio.order[2])`)) && complete.last.includes(await evaluate(`studio.name(${JSON.stringify(v)}, studio.order[2])`)) && (await focus()) === "diff", `${JSON.stringify(complete)} ${await focus()}`);
   await write("main", "INSERT DATA { GRAPH <urn:graph> { <urn:a> <urn:p> <urn:b> } }");
@@ -730,11 +746,19 @@ await browserChecks(page, async (t) => {
   await fill("query-text", ask);
   await click("query-history");
   await narrow("query spans");
+  check("the history and watch fit on a phone", !wide.length, wide.join(", "));
+  await t.audit("accessible names in the query history");
   await on("since-0");
   await key("Enter");
   check("a keyboard user can open the start of a span", await evaluate(`document.getElementById("version").value === studio.watch.feed[0].version`));
   await click("run-query");
   check("the answer there agrees with the span", await evaluate(`studio.result.rows[0][0] === true`));
+  await click("watch");
+  await fill("query-text", "SELECT ?s { ?s <urn:p>+ <urn:destination> }");
+  await click("watch");
+  await update("INSERT DATA { <urn:via> <urn:p> <urn:destination> }");
+  const [rebuilt] = await cells("#query .wide");
+  check("a path is evaluated afresh and the feed explains why", rebuilt?.[2] === "rebuild" && rebuilt[3].includes("urn:via") && rebuilt[6] !== "–", JSON.stringify(rebuilt));
   await click("watch");
   await show("export");
   for (const [format, data] of [

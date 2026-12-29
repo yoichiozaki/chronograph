@@ -75,6 +75,27 @@ export const FORMATS = [
 
 const clock = () => globalThis.performance.now();
 
+// Structured clone keeps shared references, Maps, Sets and BigInts, but not the
+// prototype that distinguishes a Float64 from a map with a field called "value".
+export function pack(message) {
+  const floats = [];
+  const seen = new Set();
+  function visit(x) {
+    if (!x || typeof x !== "object" || seen.has(x)) return;
+    seen.add(x);
+    if (x instanceof Float64) floats.push(x);
+    else if (x instanceof Map || x instanceof Set) x.forEach(visit);
+    else for (const value of Object.values(x)) visit(value);
+  }
+  visit(message);
+  return { message, floats };
+}
+
+export function unpack({ message, floats }) {
+  for (const value of floats) Object.setPrototypeOf(value, Float64.prototype);
+  return message;
+}
+
 /** Runs `fn` and returns `[result, milliseconds]`. */
 export function timed(fn, now = clock) {
   const t0 = now();
@@ -575,6 +596,7 @@ export class Studio {
   /** `bundle` is the manifest (`bundle.json`) plus `texts`, the four documents by name. */
   constructor(cg, bundle, { now = clock } = {}) {
     this.cg = cg;
+    this.discarded = 0;
     this.bundle = bundle;
     this.m = bundle.manifest;
     this.now = now;
@@ -737,6 +759,7 @@ export class Studio {
 
   /** Releases what was prepared for a version that will not be published. */
   discard(rec) {
+    this.discarded++;
     this.cg.release([rec.snapshot], INDEXES.filter((name) => rec[name]).map((name) => rec[name].index));
   }
 
@@ -1046,7 +1069,7 @@ RETURN id(t) AS triple, property, id(v) AS value ORDER BY triple, property, valu
       const unsure = held.filter((c) => c.sure === null).length;
       return { ...result, alignment: result.alignment.map((c) => rows.get(keyOf(c))), unsure, ms, version };
     } finally {
-      this.cg.release([scratch.snapshot]);
+      this.discard(scratch);
     }
   }
 
@@ -1092,8 +1115,7 @@ RETURN id(t) AS triple, property, id(v) AS value ORDER BY triple, property, valu
   /** Commits step `index` of a curator's scenario on their branch (started at main's head): what is left to do
    * there, for the branch can have started from a version into which another curator has brought the same
    * change. */
-  applyStep(curator, index) {
-    const step = this.m.scenario[curator][index];
+  applyStep(curator, index, step = this.m.scenario[curator][index]) {
     const starts = !this.branches.has(curator);
     if (starts) this.branch(curator);
     try {
@@ -1397,7 +1419,7 @@ RETURN id(t) AS triple, property, id(v) AS value ORDER BY triple, property, valu
       const { triples, provenance, marked } = TEXT_COUNTS;
       return { data, ms, triples: count(triples), kept, provenance: count(provenance), marked: count(marked), format, inferred };
     } finally {
-      if (made) this.cg.release([made.snapshot]);
+      if (made) this.discard(made);
     }
   }
 
