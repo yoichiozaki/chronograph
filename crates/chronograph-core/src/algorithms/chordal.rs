@@ -8,6 +8,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeSet, BinaryHeap};
 use std::sync::Arc;
 
+use super::cliques::simple_adj;
 use super::frozen::Frozen;
 use super::{NodeMap, Nodes, new_snapshot, require_undirected, to_groups, to_ids, to_map};
 use crate::cancel::{Large, Ticker, poll_by};
@@ -17,19 +18,6 @@ use crate::graph::Snapshot;
 /// A tree decomposition: its width, its bags (sorted node lists) and its tree edges as pairs of
 /// bag indexes.
 pub type TreeDecomposition = (i64, Vec<Nodes>, Vec<(usize, usize)>);
-
-/// Simple neighbor lists (no self-loops), ascending.
-fn simple(g: &Frozen) -> Vec<Vec<usize>> {
-    (0..g.n())
-        .map(|v| {
-            g.out(v)
-                .iter()
-                .map(|&u| u as usize)
-                .filter(|&u| u != v)
-                .collect()
-        })
-        .collect()
-}
 
 fn adjacent(adj: &[Vec<usize>], u: usize, v: usize) -> bool {
     adj[u].binary_search(&v).is_ok()
@@ -97,7 +85,7 @@ fn earlier_sets(adj: &[Vec<usize>], order: &[usize]) -> (Vec<Vec<usize>>, Vec<us
 pub fn is_chordal(snapshot: &Snapshot) -> Result<bool> {
     let g = snapshot.frozen();
     require_undirected(&g)?;
-    let adj = simple(&g);
+    let adj = simple_adj(&g);
     Ok(earlier_sets(&adj, &mcs(&adj)).2)
 }
 
@@ -106,7 +94,7 @@ pub fn is_chordal(snapshot: &Snapshot) -> Result<bool> {
 pub fn chordal_graph_cliques(snapshot: &Snapshot) -> Result<Vec<Nodes>> {
     let g = snapshot.frozen();
     require_undirected(&g)?;
-    let adj = simple(&g);
+    let adj = simple_adj(&g);
     let order = mcs(&adj);
     let (earlier, parent, chordal) = earlier_sets(&adj, &order);
     if !chordal {
@@ -148,7 +136,7 @@ pub fn complete_to_chordal_graph(snapshot: &Snapshot) -> Result<(Snapshot, NodeM
     let ticker = Ticker::new();
     let g = snapshot.frozen();
     require_undirected(&g)?;
-    let adj = simple(&g);
+    let adj = simple_adj(&g);
     let n = g.n();
     let mut weight = vec![0usize; n];
     let mut numbered = vec![false; n];
@@ -221,7 +209,7 @@ fn decompose(
 ) -> TreeDecomposition {
     let ticker = Ticker::new();
     let n = g.n();
-    let sets = simple(g).into_iter().map(|l| l.into_iter().collect());
+    let sets = simple_adj(g).into_iter().map(|l| l.into_iter().collect());
     let mut graph: Large<Vec<BTreeSet<usize>>> = Large::new(sets.collect());
     let mut alive = vec![true; n];
     let mut left = n;
@@ -369,7 +357,7 @@ pub fn treewidth_exact(snapshot: &Snapshot) -> Result<TreeDecomposition> {
     let ticker = Ticker::new();
     let g = snapshot.frozen();
     require_undirected(&g)?;
-    let adj = simple(&g);
+    let adj = simple_adj(&g);
     let comps = super::components::weak_components(&g);
     // Indexes within the own component; neighbors never lie in another one.
     let mut local = vec![0usize; g.n()];

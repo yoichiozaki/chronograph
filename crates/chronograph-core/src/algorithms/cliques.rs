@@ -10,6 +10,7 @@ use crate::cancel::{self, Ticker};
 use crate::error::Result;
 use crate::graph::Snapshot;
 
+/// The neighbors of every node without itself, ascending.
 pub(crate) fn simple_adj(g: &Frozen) -> Vec<Vec<usize>> {
     (0..g.n())
         .map(|v| {
