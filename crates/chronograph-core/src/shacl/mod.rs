@@ -1100,7 +1100,9 @@ impl Validator {
     /// * `Dynamic`: insertions and removals are incremental (net changes between the versions).
     ///
     /// An update validates again the (shape, focus node) pairs whose targets or reads a
-    /// changed triple touches, in either version. It rebuilds with the reason when
+    /// changed triple touches, in either version. With `max_solutions`, it also checks every
+    /// focus node whose validation can run a query: even intermediate rows that never join
+    /// with that node can exceed the limit. It rebuilds with the reason when
     /// `rdfs:subClassOf` changes alter the subclasses of a class the shapes use or lead from a class
     /// to an edge that is no triple, when a merge or
     /// another branch changes which blank nodes of the constraints the data shares, when a query can
@@ -1322,6 +1324,15 @@ impl Validator {
                 }
                 if object {
                     found.pairs.insert((i, ch.o.clone()));
+                }
+            }
+        }
+        // The paths track solutions, not intermediate rows. Even a change outside them can
+        // alter the join order and push a step of a bounded query over its limit.
+        if inner.max_solutions.is_some() && c.hazards.is_some() {
+            for (i, &root) in c.roots.iter().enumerate() {
+                if c.shapes[root as usize].can_fail {
+                    everywhere.insert(i);
                 }
             }
         }

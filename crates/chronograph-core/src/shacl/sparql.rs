@@ -476,7 +476,7 @@ fn unmarked(id: &str) -> Option<Arc<str>> {
 /// A named graph of the query dataset, separate from the data even when their names coincide.
 pub(crate) struct ShapesGraph {
     pub(crate) name: Arc<str>,
-    triples: super::shapes::GraphTriples,
+    triples: Arc<[[Arc<str>; 3]]>,
     shared: Shared,
 }
 
@@ -614,6 +614,13 @@ impl Eval<'_, '_> {
             none => {
                 let mut runner = self.data.runner()?;
                 runner.set_max_solutions(self.max_solutions);
+                if let Some(graph) = &self.c.graph {
+                    runner.set_shapes(ShapesGraph {
+                        name: graph.name.clone(),
+                        triples: graph.triples.clone(),
+                        shared: self.shared.clone(),
+                    });
+                }
                 none.insert(runner)
             }
         };
@@ -621,19 +628,6 @@ impl Eval<'_, '_> {
         let this: Arc<str> = "this".into();
         let mut out = Vec::new();
         let mut given = c.parameters.clone();
-        if c.reads_shapes() && !runner.has_shapes() {
-            let name = given
-                .iter()
-                .find(|(v, _)| &**v == "shapesGraph")
-                .unwrap()
-                .1
-                .clone();
-            runner.set_shapes(ShapesGraph {
-                name,
-                triples: self.c.graph.clone().expect("a query reads the shapes"),
-                shared: self.shared.clone(),
-            });
-        }
         let mut any_marked = c.reads_shapes();
         for (_, v) in &mut given {
             if let Some(new) = marked(v, self.shared) {

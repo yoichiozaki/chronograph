@@ -6,7 +6,8 @@ Recommendation, 20 July 2017), whose constraints may be
 [SPARQL queries](#constraints-that-are-sparql-queries), and keeps the validation current as the data
 changes: a data-quality gate for versioned knowledge graphs.
 `shacl.validator(data, shapes, *, policy="conservative", graph=None, max_solutions=None)` returns an immutable `Validator`
-index. Like the other
+index. `shacl.validate(data, shapes, *, graph=None, max_solutions=None)` returns the RDF report
+snapshot instead, like calling `report()` on the validator. Like the other
 [incremental indexes](semantics.md#advancing-an-index-attarget-and-update-policies), its
 `at(target)` moves it to a descendant version: only the focus nodes whose results the commits'
 changes can affect are validated again, found by following the shapes' paths backwards from the
@@ -706,6 +707,13 @@ on solutions produced by any step of each query, not on the sum over focus nodes
 number of validation results. `None` sets no limit. Exceeding it stops validation with
 `LimitExceededError` naming the shape. `at`, `with_policy` and copies keep the limit; after
 a failed update the original validator is still usable.
+With a limit, updates recheck every focus node whose validation can run a query: even rows
+that never join with the focus node can exceed the limit. Core-only shapes still use the usual
+dependency search. In Rust use `Validator::build_on_with_limit` or
+`Validator::from_reasoner_with_limit`, with `Option<u64>` as the last argument.
+
+When a query mentions `$shapesGraph`, the compiled shapes retain the selected triples sorted
+by subject. A pattern without a bound subject can scan all of them.
 
 - A fresh validation costs the triples its shapes read from every focus node, plus linear-time
   matching for `sh:pattern`. An update costs the backward searches from the changed triples and

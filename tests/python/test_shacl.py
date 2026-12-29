@@ -420,6 +420,10 @@ class ShaclApiTests(unittest.TestCase):
                 moved.at(two)
             self.assertEqual(moved.results, shacl.validator(one_each, shapes).results)
         self.assertEqual(shacl.validator(two, shapes).result_count, 3)
+        with self.assertRaisesRegex(cg.LimitExceededError, EX + "S"):
+            shacl.validate(two, shapes, max_solutions=1)
+        report = shacl.validate(two, shapes, max_solutions=2)
+        self.assertEqual(sum(t.predicate == shacl.SH + "result" for t in rdf.triples(report)), 3)
 
     def test_queries_report_values_messages_and_failures(self) -> None:
         def shapes(select: str) -> str:

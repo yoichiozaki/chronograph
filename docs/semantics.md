@@ -937,7 +937,8 @@ fresh build's and are not exposed.
   above. `max_solutions` bounds each step of each SPARQL query, including on updates; exceeding it
   raises `LimitExceededError` naming the shape. Only the data moves: `GRAPH $shapesGraph` reads
   the original shapes graph. The results always equal a fresh validation of the version.
-  An update validates again the (shape, focus
+  With a limit, every focus node that can run a query is checked again, since intermediate
+  solutions count even when they do not reach the result. Otherwise an update validates again the (shape, focus
   node) pairs whose targets or reads a changed triple touches, found by a backward search along
   the shapes' paths and the patterns of their [SPARQL queries](shacl.md#incremental-validation) over
   the target version. Conservative rebuilds with a reason when a commit removes a triple whose

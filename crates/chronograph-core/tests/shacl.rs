@@ -2287,11 +2287,20 @@ fn sparql_solution_limit_also_checks_unjoined_intermediate_rows_on_update() {
     load(&mut g, "ex:b ex:p 1 , 2 , 3 .");
     let end = g.commit("no link from the focus node");
     let build = |s| {
-        Validator::build_on_with_limit(s, &Graphs::default(), &shapes, UpdatePolicy::Dynamic, Some(2))
+        Validator::build_on_with_limit(
+            s,
+            &Graphs::default(),
+            &shapes,
+            UpdatePolicy::Dynamic,
+            Some(2),
+        )
     };
     assert!(Validator::build(&end, &shapes).unwrap().conforms());
     assert!(matches!(build(&end), Err(Error::LimitExceeded(_))));
-    assert!(matches!(build(&start).unwrap().at(&end), Err(Error::LimitExceeded(_))));
+    assert!(matches!(
+        build(&start).unwrap().at(&end),
+        Err(Error::LimitExceeded(_))
+    ));
 }
 
 #[test]
@@ -3128,6 +3137,53 @@ fn component_queries_read_their_own_fixed_shapes_graph() {
         let restored = after.at(&three).unwrap();
         assert!(restored.conforms());
         check_equal_to_fresh(&restored, "value removed");
+    }
+}
+
+#[test]
+fn a_named_shapes_graph_stays_fixed_when_the_data_has_the_same_name() {
+    let mut g = Graph::new_multi(true);
+    let load_graph = |g: &mut Graph, body: &str| {
+        rdf::load_into(
+            g,
+            &format!("{PREFIXES} ex:g {{ {body} }}"),
+            Format::TriG,
+            &ParseOptions::default(),
+        )
+        .unwrap();
+    };
+    load_graph(
+        &mut g,
+        r#"
+        ex:S sh:targetNode ex:a ; ex:allowed ex:x ;
+            sh:sparql [ sh:select """PREFIX ex: <http://example.org/>
+                SELECT $this ?value WHERE {
+                    FILTER ($shapesGraph = ex:g)
+                    $this ex:p ?value
+                    FILTER NOT EXISTS { GRAPH $shapesGraph { $currentShape ex:allowed ?value } }
+                }""" ] .
+        ex:a ex:p ex:x .
+    "#,
+    );
+    let original = g.commit("one graph for both");
+    let graph = Graphs::named(&ex("g")).unwrap();
+    let rules = Shapes::from_snapshot_graphs(&original, &graph).unwrap();
+    load_graph(&mut g, "ex:S ex:allowed ex:y . ex:a ex:p ex:y .");
+    let changed = g.commit("the data alone allows y");
+    for policy in [UpdatePolicy::Conservative, UpdatePolicy::Dynamic] {
+        let start = Validator::build_on(&original, &graph, &rules, policy).unwrap();
+        assert!(start.conforms());
+        let moved = start.at(&changed).unwrap();
+        check_equal_to_fresh(&moved, "same graph name");
+        assert_eq!(moved.result_count(), 1);
+        assert_eq!(moved.results()[0].value(), Some(ex("y").as_str()));
+        let new_rules = Shapes::from_snapshot_graphs(&changed, &graph).unwrap();
+        let current = Validator::build_on(&changed, &graph, &new_rules, policy).unwrap();
+        assert!(current.conforms());
+        assert!(matches!(
+            moved.changes(&current),
+            Err(Error::IndexMismatch(_))
+        ));
     }
 }
 

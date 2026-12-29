@@ -166,7 +166,11 @@ pub(crate) struct Reads {
 /// any).
 pub(crate) type Pattern = [Option<Arc<str>>; 3];
 
-pub(crate) type GraphTriples = Arc<[[Arc<str>; 3]]>;
+#[derive(Clone, PartialEq)]
+pub(crate) struct GraphTriples {
+    pub(crate) name: Arc<str>,
+    pub(crate) triples: Arc<[[Arc<str>; 3]]>,
+}
 
 /// A compiled shapes graph.
 pub(crate) struct Compiled {
@@ -203,7 +207,7 @@ impl Compiled {
     pub(crate) fn compared(&self) -> Labels {
         let mut labels = Labels::new();
         if let Some(graph) = &self.graph {
-            for [s, _, o] in graph.iter() {
+            for [s, _, o] in graph.triples.iter() {
                 add_labels(s, &mut labels);
                 add_labels(o, &mut labels);
             }

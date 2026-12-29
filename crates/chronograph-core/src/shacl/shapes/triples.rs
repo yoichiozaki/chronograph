@@ -32,8 +32,9 @@ impl Triples {
         triples: impl IntoIterator<Item = (Arc<str>, Arc<str>, Arc<str>)>,
         graphs: &crate::rdf::Graphs,
     ) -> Self {
-        let name = match graphs.iter().collect::<Vec<_>>().as_slice() {
-            [Some(iri)] if !iri.starts_with("_:") => Arc::from(*iri),
+        let mut names = graphs.iter();
+        let name = match (names.next(), names.next()) {
+            (Some(Some(iri)), None) if !iri.starts_with("_:") => Arc::from(iri),
             _ => Arc::from("urn:chronograph:shapes"),
         };
         let mut t = Triples {
@@ -92,7 +93,10 @@ impl Triples {
             })
             .collect();
         triples.sort_unstable();
-        Some(triples.into())
+        Some(super::GraphTriples {
+            name: self.name.clone(),
+            triples: triples.into(),
+        })
     }
 
     /// Stable labels for the blank nodes that the shapes lead to (those of other data can be many), as

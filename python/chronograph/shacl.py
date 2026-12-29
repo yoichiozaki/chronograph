@@ -3,7 +3,8 @@
 :class:`Shapes` compiles a shapes graph (SHACL Core, W3C Recommendation 2017: every target
 kind, node and property shapes with every path form, all Core constraint components,
 severities, messages and ``sh:deactivated``; and SHACL-SPARQL: constraints and constraint
-components that are SPARQL queries). :func:`validator` validates a snapshot that
+components that are SPARQL queries). :func:`validate` returns a report graph for one version.
+:func:`validator` validates a snapshot that
 holds RDF (see :mod:`chronograph.rdf`), or everything that a reasoner entails from one (see
 :mod:`chronograph.ontology`), and returns a :class:`Validator`, an index that follows
 versions with :meth:`Validator.at`: only the focus nodes whose results a change can affect are
@@ -53,6 +54,7 @@ __all__ = [
     "ValidationChanges",
     "ValidationResult",
     "Validator",
+    "validate",
     "validator",
 ]
 
@@ -377,3 +379,15 @@ def validator(
             raise InvalidValueError("a reasoner has the graphs that it was made for: leave graph out")
         return Validator(_shacl_validator_of_reasoner(data._native, shapes._native, policy, max_solutions))
     return Validator(_shacl_validator(data, shapes._native, policy, _graph_names(graph), max_solutions))
+
+
+def validate(
+    data: Snapshot | Reasoner,
+    shapes: Shapes | Snapshot,
+    *,
+    graph: GraphSelection = None,
+    max_solutions: SupportsIndex | None = None,
+) -> Snapshot:
+    """Validates once and returns the RDF report graph as a snapshot (see :meth:`Validator.report`).
+    ``graph`` and ``max_solutions`` have the same meaning as for :func:`validator`."""
+    return validator(data, shapes, graph=graph, max_solutions=max_solutions).report()
