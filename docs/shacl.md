@@ -646,7 +646,7 @@ shapes graph that uses every Core component, the 2,553 results agree as multiset
 path, value, source shape, component, severity), and so does `conforms`. On 40 further graphs and a
 shapes graph with 8 constraints and 3 components that are queries, the 926 results agree as sets
 (pyshacl reports equal solutions once, and leaves out the value where an `ASK` query rejects a value of
-a property shape). The syntax rules have a file of shapes graphs of their own, 13 well-formed and 169
+a property shape). The syntax rules have a file of shapes graphs of their own, 13 well-formed and 170
 not, at least one per rule (`tests/data/shapes_graphs.trig`): the compiler, the W3C's shapes graph for
 shapes graphs and pyshacl must agree on each, except on the listed rules that the other two do not
 check. The comparisons with pyshacl are skipped without it; `scripts/verify.py` installs it.

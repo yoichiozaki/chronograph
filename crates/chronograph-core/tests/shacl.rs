@@ -1602,7 +1602,7 @@ fn shapes_graphs_follow_the_syntax_rules_of_the_recommendation() {
     let count = |group: &str| cases.iter().filter(|(n, _)| n.starts_with(group)).count();
     assert_eq!(
         (count("ok/"), count("ill/"), count("beyond/")),
-        (13, 93, 76)
+        (13, 93, 77)
     );
 }
 

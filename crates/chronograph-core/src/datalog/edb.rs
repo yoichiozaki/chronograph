@@ -413,7 +413,7 @@ impl Labels<'_> {
         let lost = before.into_iter().filter_map(|(h, before)| {
             let now = &self.now[&h];
             let after = labels(now[0].as_ref(), now[1].as_ref());
-            let label = before.into_iter().find(|l| !after.contains(l))?;
+            let label = before.into_iter().filter(|l| !after.contains(l)).min()?;
             Some((names.get(h), label))
         });
         lost.min()

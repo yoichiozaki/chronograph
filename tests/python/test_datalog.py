@@ -164,6 +164,15 @@ def check_explanation(d: cg.Datalog, s: cg.Snapshot, steps: list[DatalogStep]) -
 
 
 class DatalogTest(unittest.TestCase):
+    def test_conservative_rebuild_names_the_smallest_removed_label(self) -> None:
+        for labels in (["Zed", "Alpha"], ["Alpha", "Zed"]):
+            g = cg.Graph()
+            g.add_node("a", {"labels": labels})
+            d = cg.datalog(g.commit("v1"), "has_label(X, L) :- label(X, L).", policy="conservative")
+            g.del_node_attr("a", "labels")
+            reason = d.at(g.commit("v2")).stats["reason"]
+            self.assertIn('label "Alpha" of node "a" removed', reason or "")
+
     def test_relations_and_members(self) -> None:
         g = cg.Graph(directed=True)
         g.add_nodes(["a", "b", "c"])
