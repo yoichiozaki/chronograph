@@ -89,6 +89,22 @@ fn dropped_statements_point_to_the_key_or_value_that_failed() {
 }
 
 #[test]
+fn a_graph_container_keeps_the_link_but_not_a_free_floating_list() {
+    let doc = r#"{"@context":{"g":{"@id":"urn:g","@container":"@graph"}},"g":{"@list":[1]}}"#;
+    let options = Options {
+        dropped: Some(rdf::Dropped::default()),
+        ..Options::default()
+    };
+    let data = options.parse_dataset(doc, None).unwrap();
+    assert_eq!(data.to_nquads(), "_:g0 <urn:g> _:g1 .\n");
+    let dropped = options.dropped.unwrap();
+    assert_eq!(dropped.count(), 1);
+    let entries = dropped.entries();
+    assert_eq!(entries[0].reason, rdf::DropReason::FreeFloating);
+    assert_eq!(entries[0].offset, doc.find("\"@list\"").unwrap());
+}
+
+#[test]
 fn metadata_and_json_literals_are_not_dropped_statements() {
     let doc = r#"{
         "@context":{"unused":null,"item":{"@id":"urn:p","@type":"@json"}},

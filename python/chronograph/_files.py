@@ -82,8 +82,9 @@ def _graph(document: Document, base: str | None, root: cg.Snapshot | None = None
             )
             if reports:
                 first = reports[0]
+                noun = "statement" if first["count"] == 1 else "statements"
                 print(
-                    f"warning: {document.name}: dropped {first['count']} statement(s); "
+                    f"warning: {document.name}: dropped {first['count']} {noun}; "
                     f"first at {first['line']}:{first['column']}: {first['reason']} {first['value']!r}",
                     file=sys.stderr,
                 )

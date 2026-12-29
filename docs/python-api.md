@@ -909,7 +909,7 @@ assert rdf.parse(rdf.serialize(flu, "nquads"), "nquads").content_digest() == flu
 | `rdf.value(node_id)`, `rdf.is_well_formed(node_id)`, `rdf.compare(a, b)` | The Python value of a literal; whether its lexical form is valid for its datatype; XPath/SPARQL value order (`-1`, `0`, `1` or `None`). |
 | `rdf.expand(curie, prefixes=None)`, `rdf.compact(iri, prefixes=None)` | CURIEs with `rdf.PREFIXES` (`rdf`, `rdfs`, `xsd`, `owl`, `attr`) and `prefixes`. |
 
-JSON-LD and RDF/XML can [omit statements](rdf.md#formats) without a syntax error. The five document
+JSON-LD and RDF/XML can [omit statements](rdf.md#dropped-statements) without a syntax error. The five document
 readers above accept `dropped="ignore"` (the default), `"error"` to raise `RdfSyntaxError` at the
 first omission, or a callable. It receives one dictionary for each of the first 100 omissions in
 processing order. `reason` and `value` are strings; `line` and `column` count from one, `offset`

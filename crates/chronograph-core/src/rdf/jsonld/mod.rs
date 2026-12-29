@@ -28,7 +28,7 @@ use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use super::{Dataset, Dropped, ParseOptions, iri, lex, mapping};
+use super::{Dataset, DropReason, Dropped, ParseOptions, iri, lex, mapping};
 use crate::{Error, Graph, Result, Snapshot, cancel};
 use json::Json;
 
@@ -211,42 +211,5 @@ impl Processor<'_> {
         };
         self.budget.set(left);
         Ok(())
-    }
-}
-
-/// Why a reader left out a statement instead of rejecting the document.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum DropReason {
-    /// A JSON-LD property has no IRI mapping.
-    UnmappedProperty,
-    /// A JSON-LD value is null, other than an explicit JSON literal.
-    NullValue,
-    /// A JSON-LD value, list or node reference has no property to attach to.
-    FreeFloating,
-    /// A JSON-LD IRI remains relative after expansion.
-    RelativeIri,
-    /// A JSON-LD name is not a well-formed IRI.
-    InvalidIri,
-    /// RDF does not allow a blank node as a predicate.
-    BlankPredicate,
-    /// A language tag is ill-formed.
-    InvalidLanguage,
-    /// The RDF/XML version in scope does not recognize this `rdf:parseType`.
-    UnknownParseType,
-}
-
-impl DropReason {
-    /// Stable spelling used by the bindings.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::UnmappedProperty => "unmapped_property",
-            Self::NullValue => "null_value",
-            Self::FreeFloating => "free_floating",
-            Self::RelativeIri => "relative_iri",
-            Self::InvalidIri => "invalid_iri",
-            Self::BlankPredicate => "blank_predicate",
-            Self::InvalidLanguage => "invalid_language",
-            Self::UnknownParseType => "unknown_parse_type",
-        }
     }
 }

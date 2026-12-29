@@ -501,8 +501,10 @@ a context `{"name":"Ada"}` gives no triple. `rdf.parse`, `rdf.parse_dataset`, `r
 `dropped="error"` (raise `RdfSyntaxError` at the first omission), or a callable such as
 `dropped=warnings.append` for a list `warnings`. The callable gets a dictionary for each of
 the first 100 omissions, with `reason`, `value`, `line`, `column`, `offset` and `count`
-(the total, including those beyond 100). Positions are as for syntax errors. The order is
-that of processing, not necessarily the order in the file: expansion precedes conversion.
+(the total, including those beyond 100). Positions are as for syntax errors, at the start
+of the key or value (the opening quote for a string). The order is that of processing,
+not necessarily the order in the file: [expansion](https://www.w3.org/TR/json-ld11-api/#expansion-algorithm)
+precedes [conversion to RDF](https://www.w3.org/TR/json-ld11-api/#deserialize-json-ld-to-rdf-algorithm).
 
 | Step | `reason` | What was left out |
 |---|---|---|
@@ -525,9 +527,11 @@ In Rust, set `rdf::ParseOptions::dropped` or `rdf::jsonld::Options::dropped` to
 `Some(rdf::Dropped::default())` to collect, `Some(rdf::Dropped::error())` to reject, or
 `None` to ignore. The JSON-LD option, if set, takes precedence. Use a fresh collector for
 each document; clones share it. `count()` gives the total and `entries()` the first 100
-`rdf::Drop` records, with `reason` (`rdf::DropReason`, spellings above via `as_str()`),
+`rdf::DroppedStatement` records, with `reason` (`rdf::DropReason`, spellings above via `as_str()`),
 `value` (the name or value concerned), `line`, `column` and `offset`.
-For a dataset use the `parse_dataset` method of the options.
+For a dataset use the `parse_dataset` method of the options. To inspect the report before
+editing a workspace, pass that dataset to `rdf::replace_dataset` or `rdf::append_dataset`.
+For streaming reads use `ParseOptions::parse_quads`; a later error cannot undo calls to the sink.
 
 In WebAssembly use `dropped: "ignore"`, `"error"` or `"collect"`; collection adds `dropped`
 (the first 100 records) and `dropped_count` to the result, with positions as for JavaScript

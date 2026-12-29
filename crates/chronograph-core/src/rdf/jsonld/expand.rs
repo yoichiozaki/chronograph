@@ -327,7 +327,7 @@ impl Processor<'_> {
                 return Err(self.error(set, "invalid set or list object"));
             }
             if find("@list").is_some() {
-                if active.is_empty() || active == "@graph" {
+                if active.is_empty() || active == "@graph" || ctx.has(active, "@graph") {
                     self.drop_statement(set.key_at, DropReason::FreeFloating, "@list")?;
                 }
                 if active.is_empty() {
@@ -371,8 +371,9 @@ impl Processor<'_> {
                         return Ok(Expanded::Null);
                     };
                     if self.dropped.is_some()
-                        && matches!(active, "" | "@graph" | "@included")
                         && map.len() == 1 + usize::from(map.contains_key("@context"))
+                        && (matches!(active, "" | "@graph" | "@included")
+                            || ctx.has(active, "@graph"))
                         && (expanded.starts_with("_:") || iri::is_absolute(&expanded))
                     {
                         self.free_floating(value)?;

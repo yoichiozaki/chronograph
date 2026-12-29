@@ -108,7 +108,6 @@ pub use canon::{
 pub use dataset::{Canonical, CanonicalOptions, Dataset};
 pub use graphs::Graphs;
 pub use iri::Prefixes;
-pub use jsonld::DropReason;
 pub use term::{
     BaseDirection, BlankNode, Iri, Literal, LiteralRef, MAX_NESTING, Quad, RDF,
     RDF_DIR_LANG_STRING, RDF_FIRST, RDF_LANG_STRING, RDF_NIL, RDF_REIFIES, RDF_REST, RDF_TYPE,
@@ -190,9 +189,46 @@ impl Format {
     }
 }
 
+/// Why a reader left out a statement instead of rejecting the document.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DropReason {
+    /// A JSON-LD property has no IRI mapping.
+    UnmappedProperty,
+    /// A JSON-LD value is null, other than an explicit JSON literal.
+    NullValue,
+    /// A JSON-LD value, list or node reference has no property to attach to.
+    FreeFloating,
+    /// A JSON-LD IRI remains relative after expansion.
+    RelativeIri,
+    /// A JSON-LD name is not a well-formed IRI.
+    InvalidIri,
+    /// RDF does not allow a blank node as a predicate.
+    BlankPredicate,
+    /// A language tag is ill-formed.
+    InvalidLanguage,
+    /// The RDF/XML version in scope does not recognize this `rdf:parseType`.
+    UnknownParseType,
+}
+
+impl DropReason {
+    /// Stable spelling used by the bindings.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::UnmappedProperty => "unmapped_property",
+            Self::NullValue => "null_value",
+            Self::FreeFloating => "free_floating",
+            Self::RelativeIri => "relative_iri",
+            Self::InvalidIri => "invalid_iri",
+            Self::BlankPredicate => "blank_predicate",
+            Self::InvalidLanguage => "invalid_language",
+            Self::UnknownParseType => "unknown_parse_type",
+        }
+    }
+}
+
 /// A statement or input value omitted by a reader, at the same position as a syntax error.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Drop {
+pub struct DroppedStatement {
     /// Why the reader omitted it.
     pub reason: DropReason,
     /// The name or value concerned.
@@ -208,7 +244,7 @@ pub struct Drop {
 #[derive(Debug, Default)]
 struct Report {
     count: usize,
-    entries: Vec<Drop>,
+    entries: Vec<DroppedStatement>,
 }
 
 /// Collect omissions with `Dropped::default()` or reject the first with [`Dropped::error`].
@@ -242,7 +278,7 @@ impl Dropped {
     }
 
     /// The first hundred omissions in processing order.
-    pub fn entries(&self) -> Vec<Drop> {
+    pub fn entries(&self) -> Vec<DroppedStatement> {
         self.report.lock().unwrap().entries.clone()
     }
 
@@ -258,7 +294,7 @@ impl Dropped {
         report.count += 1;
         if report.count <= 100 {
             let (line, column) = lex::position(text, offset);
-            report.entries.push(Drop {
+            report.entries.push(DroppedStatement {
                 reason,
                 value: value.to_owned(),
                 line,
