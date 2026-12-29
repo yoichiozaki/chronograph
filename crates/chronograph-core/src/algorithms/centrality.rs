@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use super::frozen::{Frozen, NONE, Rows};
 use super::parallel::{chunked, map_items, sum_parts};
+use super::portable::{exponent, pow2};
 use super::rng::Rng;
 use super::search::{INF, search, step};
 use super::{
@@ -136,11 +137,6 @@ struct Brandes<'g> {
 /// Path counts above `2^512` switch to [`Count`]. Below it every quotient and product of the
 /// accumulation is a normal `f64`, where both representations round identically.
 const WIDE_COUNTS: f64 = f64::from_bits(1535 << 52);
-
-/// `2^e` for `-1022 <= e <= 1023`.
-fn pow2(e: i64) -> f64 {
-    f64::from_bits(((e + 1023) as u64) << 52)
-}
 
 /// A nonnegative path count `m · 2^e` with `m` in `[1, 2)` (or zero) and an exponent that
 /// cannot overflow. Its sums, quotients and products round exactly like `f64` arithmetic on
@@ -799,16 +795,8 @@ fn in_products(g: &Rows, x: &[f64], weighted: bool, alpha: f64, out: &mut [f64])
     }
 }
 
-/// The binary exponent `floor(log2 x)` of a finite `x > 0`.
-fn exponent(x: f64) -> i64 {
-    let bits = x.to_bits();
-    match ((bits >> 52) & 0x7ff) as i64 {
-        0 => -1011 - i64::from((bits & ((1 << 52) - 1)).leading_zeros()),
-        e => e - 1023,
-    }
-}
-
-/// `x · 2^k`, exact unless the result leaves the normal range.
+/// `x · 2^k`, exact unless the result leaves the normal range. Not `portable::times_pow2`: where the
+/// result is subnormal, the two can round differently in the last bit, and the scores would change.
 fn times_pow2(mut x: f64, mut k: i64) -> f64 {
     while k > 1023 {
         x *= pow2(1023);
@@ -1419,5 +1407,38 @@ mod tests {
             f64::MIN_POSITIVE / 4.0
         );
         assert_eq!(Count::of(0.1, 0).divide(0.3).times(Count::ONE), 0.3 / 0.1);
+    }
+
+    /// Subnormal numbers, negative zero and the ends of the range. The last case is rounded twice
+    /// here and once by `portable::times_pow2`.
+    #[test]
+    fn powers_of_two_scale_to_exact_bits() {
+        let least = f64::from_bits(1);
+        for (x, e, want) in [
+            (-0.0, 5, -0.0),
+            (-0.0, -5000, -0.0),
+            (-1.0, -1074, -least),
+            (least, 2097, pow2(1023)),
+            (1.5, 1023, 1.5 * pow2(1023)),
+            (1.0, 1024, f64::INFINITY),
+            (3.0, -1074, f64::from_bits(3)),
+            (
+                f64::from_bits(0x3d04_abf9_44c4_ff07),
+                -1023,
+                f64::from_bits(20),
+            ),
+        ] {
+            assert_eq!(times_pow2(x, e).to_bits(), want.to_bits(), "{x:e} {e}");
+        }
+        for (x, want) in [
+            (least, -1074),
+            (f64::from_bits(3), -1073),
+            (f64::MIN_POSITIVE, -1022),
+            (f64::MIN_POSITIVE - least, -1023),
+            (1.0, 0),
+            (f64::MAX, 1023),
+        ] {
+            assert_eq!(exponent(x), want, "{x:e}");
+        }
     }
 }

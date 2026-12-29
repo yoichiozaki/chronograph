@@ -8,6 +8,7 @@ use std::sync::Arc;
 use super::clustering::{DegreeKind, parse_degree, strength_of};
 use super::frozen::Frozen;
 use super::operators::{complement_edges, missing_pairs};
+use super::portable::{exponent, pow2};
 use super::{NodeMap, check_memory, require_directed, require_nodes, to_ids, to_map};
 use crate::bigint::{BigInt, ratio_to_f64};
 use crate::cancel::Large;
@@ -75,12 +76,7 @@ fn pearson(xs: &[f64], ys: &[f64]) -> f64 {
 /// The power of two `2^-e` that scales a finite `top > 0` with binary exponent `e` into
 /// `[1, 2)`, or as close as a normal power of two allows.
 pub(super) fn pow2_scale(top: f64) -> f64 {
-    let bits = top.to_bits();
-    let e = match ((bits >> 52) & 0x7ff) as i64 {
-        0 => -1011 - i64::from((bits & ((1 << 52) - 1)).leading_zeros()),
-        e => e - 1023,
-    };
-    f64::from_bits(((1023 - e.clamp(-1022, 1022)) as u64) << 52)
+    pow2(-exponent(top).clamp(-1022, 1022))
 }
 
 /// The arcs whose endpoint values an assortativity coefficient correlates: every arc of a
@@ -598,6 +594,27 @@ mod tests {
         for (scale, shift) in [(1e150, 0.0), (1e-150, 0.0), (2.0, 1e3), (1e-300, 1e-300)] {
             let s = numeric_assortativity_coefficient(&path, |v| Some(base(v) * scale + shift));
             assert!((s - r).abs() <= 1e-9, "{scale} {shift}: {s} vs {r}");
+        }
+    }
+
+    /// Subnormal numbers and the largest ones get the nearest normal power of two.
+    #[test]
+    fn scales_are_exact_powers_of_two() {
+        for (top, want) in [
+            (f64::from_bits(1), 1022),
+            (f64::MIN_POSITIVE, 1022),
+            (2f64.powi(-1021), 1021),
+            (0.75, 1),
+            (1.0, 0),
+            (3.0, -1),
+            (2f64.powi(1022), -1022),
+            (f64::MAX, -1022),
+        ] {
+            assert_eq!(
+                pow2_scale(top).to_bits(),
+                2f64.powi(want).to_bits(),
+                "{top:e}"
+            );
         }
     }
 }
