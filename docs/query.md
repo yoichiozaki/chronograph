@@ -130,8 +130,9 @@ assert before is not None and cg.query(before, "MATCH (n:Port) RETURN n").value(
 
 ## Expressions
 
-- **Literals**: integers, finite floats, strings in single or double quotes (with `\n`, `\t`, `\\`,
-  `\'`, `\"`, `\uXXXX` escapes), `true`, `false`, `null`, lists `[1, 2]` and maps `{k: 1}`.
+- **Literals**: integers (`31`, `0x1F`, `0o37`), finite floats (`0.5`, `.5`, `1e3`), strings in single or
+  double quotes (with `\n`, `\t`, `\\`, `\'`, `\"`, `\uXXXX` escapes), `true`, `false`, `null`, lists
+  `[1, 2]` and maps `{k: 1}`.
   `$name` is a parameter from `params` (any attribute value, or `None`).
 - **Names** of variables, columns, properties, labels and types are identifiers, or any characters
   between backquotes: `` n.`zip code` AS `Zip code` ``. Double a backquote inside a name.

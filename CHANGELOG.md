@@ -1143,6 +1143,12 @@ Versioned knowledge graphs, live queries and exact optimization
   `examples/constellation.py` a city has a distance to itself and to its antipode, and storms count the cities that were cut
   off before. The playground does not animate if reduced motion is asked for (#775). On the page *Side by side*, a slider goes
   through the roads by keyboard, and nothing moves before somebody asks for it if reduced motion is wanted (#834).
+- **More of Cypher**: the functions `substring`, `left`, `right`, `replace`, `split`, `ltrim`, `rtrim`, `toBoolean`, `log10`, the
+  trigonometric functions, `pi` and `e`, the aggregates `stDev`, `stDevP`, `percentileDisc` and `percentileCont`, the operator
+  `^`, the numbers `.5`, `0x1F` and `0o17`, and `r:TYPE` as a test. The vendored part of the openCypher TCK has 1,337 scenarios now
+  instead of 637; 1,165 pass, and each of the others has its reason in a list (#839).
+- **A limit for the rows of a query**: `max_rows=` of `query`, `execute`, `standing_query` and `query_history` ends a query with
+  `LimitExceededError` once a step gives more rows, at the same point on every machine (#840).
 - **Readers of RDF say what they leave out**: JSON-LD and RDF/XML give no triple for some of what a document says, for example for a
   name without a context. `rdf.parse`, `parse_dataset`, `load_into`, `append_into` and `canonicalize` take `dropped=`: a function
   that gets each omission with its reason and position, or `"error"`. The command line warns. In WebAssembly `"dropped": "collect"`
