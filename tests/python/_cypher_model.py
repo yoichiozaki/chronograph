@@ -471,6 +471,8 @@ class Model:
             out = [([self.evaluate(e, g[0] if g else {}, g) for e, _ in items], g) for _, g in groups]
         else:
             out = [([self.evaluate(e, row) for e, _ in items], [row]) for row in rows]
+        if projection["distinct"] or projection["order"]:
+            self.peak_rows = max(self.peak_rows, len(out))
         if projection["distinct"]:
             out = distinct(out, lambda pair: pair[0])
 

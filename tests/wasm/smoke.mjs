@@ -517,6 +517,18 @@ check("Datalog facts and standing-query rows keep the type of their numbers", ()
   cg.release([snapshot, next.snapshot], [index, before.index, after.index]);
 });
 
+check("Cypher row limits apply before aggregation but respect early stops", () => {
+  const { snapshot } = cg.create({ edits: [{ op: "add_node", id: "x" }, { op: "add_node", id: "y" }] });
+  const query = "MATCH (n) RETURN count(*)";
+  const limit = (e) => e.name === "LimitExceededError" && e.message.includes("max_rows");
+  assert.throws(() => cg.query(snapshot, query, {}, 1), limit);
+  assert.throws(() => cg.queryHistory(snapshot, query, {}, undefined, 1), limit);
+  assert.throws(() => cg.execute(snapshot, query, {}, "", undefined, 1), limit);
+  assert.throws(() => cg.call("index", { snapshot, kind: "standing_query", query, max_rows: 1 }), limit);
+  assert.deepEqual(cg.query(snapshot, "MATCH (n) RETURN n LIMIT 1", {}, 1).rows, [["x"]]);
+  cg.release([snapshot]);
+});
+
 check("statements look nodes up, and standing queries follow every clause that reads", () => {
   const query = `MATCH (a) OPTIONAL MATCH (a)-[*1..2]->(b) WITH a, count(b) AS n ORDER BY n DESC, a LIMIT 2
     UNWIND [n, 10] AS k RETURN a, k UNION MATCH (a:City) RETURN a, a.pop AS k`;

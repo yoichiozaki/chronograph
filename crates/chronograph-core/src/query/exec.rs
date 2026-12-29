@@ -1441,7 +1441,7 @@ pub(crate) fn run_reads<G: GraphView>(
                     "ORDER BY"
                 };
                 options.check(reached.len() as u64, clause)?;
-                let values = finish_projection(cx, plan, p, reached)?;
+                let values = finish_projection(cx, plan, p, reached, options)?;
                 match p.next {
                     None => {
                         options.check((results.len() + values.len()) as u64, result_clause)?;
@@ -1472,6 +1472,7 @@ fn finish_projection<G: GraphView>(
     plan: &Plan<'_>,
     p: &ProjectOp,
     rows: Large<Vec<Row>>,
+    options: QueryOptions,
 ) -> Result<Vec<Vec<V>>> {
     let ticker = Ticker::new();
     let layout = &plan.layouts[p.layout];
@@ -1487,6 +1488,11 @@ fn finish_projection<G: GraphView>(
     } else {
         projection.each()?
     });
+    // A global aggregate can give DISTINCT or ORDER BY one row even on empty input.
+    if p.aggregating && rows.is_empty() && (p.distinct || !p.order.is_empty()) {
+        let clause = if p.distinct { "DISTINCT" } else { "ORDER BY" };
+        options.check(projected.len() as u64, clause)?;
+    }
     if p.distinct {
         let mut seen = BTreeSet::new();
         projected.retain(|(values, _)| {

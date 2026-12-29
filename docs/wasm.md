@@ -51,8 +51,8 @@ are sent as they are, so a misspelled one is a `RequestError` like in `call`), `
 edits, message, timestamp)`, `merge(ours, theirs, message, timestamp, options)` and `mergeChanges(ours,
 theirs, options)` (`options` are more fields, such as `{ implied_nodes: true }`, in a plain object or a
 `Map` like those of `call`; one that is an argument already, such as `message`, is a `TypeError`),
-`diff(old, new)`, `content(snapshot)`, `history(snapshot)`, `query(snapshot, text, params)`,
-`queryHistory(snapshot, text, params, since)`, `execute(parent, text, params, message, timestamp)`,
+`diff(old, new)`, `content(snapshot)`, `history(snapshot)`, `query(snapshot, text, params, max_rows)`,
+`queryHistory(snapshot, text, params, since, max_rows)`, `execute(parent, text, params, message, timestamp, max_rows)`,
 `run(snapshot, algorithm, args)` and `release(snapshots, indexes, programs)`.
 `memoryBytes` is the size of the module's memory.
 In Node.js:
@@ -197,7 +197,7 @@ counts only the matches needed. With `max_rows`, [standing queries and histories
 evaluate each version from scratch. For example:
 
 ```js
-cg.call("query", { snapshot: v2.snapshot, query: "MATCH (n) RETURN n LIMIT 1", max_rows: 1 });
+cg.query(v2.snapshot, "MATCH (n) RETURN n LIMIT 1", {}, 1);
 ```
 
 | `op` | Fields | Result |
