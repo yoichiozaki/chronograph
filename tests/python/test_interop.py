@@ -276,6 +276,26 @@ class EdgeLists(unittest.TestCase):
                     cg.from_edges([item], multigraph=multigraph)
             self.assertEqual(cg.from_edges([Pair()], multigraph=multigraph).edges(), [("a", "b", 1)])
 
+    def test_rows_of_arrays_are_edges(self) -> None:
+        try:
+            import numpy as np
+        except ImportError:
+            if REQUIRE_NUMPY:
+                self.fail("numpy is required (CHRONOGRAPH_REQUIRE_NUMPY=1) but not installed")
+            self.skipTest("numpy is not installed")
+        pairs: Any = np.array([["a", "b"], ["b", "c"]])
+        rows: Any = np.array([("a", "b", 2)], dtype=object).reshape(1, 3)
+        records: Any = np.array([("a", "b", 2), ("b", "c", 3)], dtype=[("u", "U1"), ("v", "U1"), ("w", object)])
+        for edges, expected in (
+            (pairs, [("a", "b", 1), ("b", "c", 1)]),
+            (rows, [("a", "b", 2)]),
+            (records, [("a", "b", 2), ("b", "c", 3)]),
+        ):
+            with self.subTest(expected=expected):
+                self.assertEqual(cg.from_edges(edges).edges(), expected)
+        with self.assertRaisesRegex(TypeError, "got str_$"):  # an array of texts is no array of rows
+            cg.from_edges(pairs[0])
+
     def test_the_first_wrong_item_is_reported(self) -> None:
         """The oracle is the shortest beginning of the input that is an error."""
         items: list[Any] = [

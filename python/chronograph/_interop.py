@@ -258,6 +258,16 @@ def _default_weight(value: Any) -> int:
     return _arrow_arguments(value, None)[0]
 
 
+def _is_row(item: object) -> bool:
+    """Whether an object has values in an order, as a row of a NumPy array or of a data frame has, and is no text."""
+    kind = type(item)
+    return (
+        hasattr(kind, "__len__")
+        and hasattr(kind, "__getitem__")
+        and not isinstance(item, (str, bytes, bytearray, Mapping))
+    )
+
+
 def _require_snapshot(value: object) -> None:
     """TypeError unless ``value`` is a snapshot: other objects have methods of the same names (an
     ``int`` has ``to_bytes``)."""
@@ -279,8 +289,8 @@ def from_edges(
 
     ``edges`` yields ``(u, v)`` pairs (weight ``default_weight``), ``(u, v, weight)`` triples or
     ``(u, v, weight, attrs)`` quadruples whose ``attrs`` mapping becomes the edge's attributes
-    (``None`` for none; anything else that is not a mapping raises ``TypeError``). An item that is a
-    ``str`` or no sequence, such as a ``set`` or a ``dict``, raises ``TypeError``.
+    (``None`` for none; anything else that is not a mapping raises ``TypeError``). An item can be any
+    sequence, also a row of a NumPy array, but no text, ``set`` or mapping (``TypeError``).
     Every endpoint becomes a node; ``nodes`` adds further (for example isolated) nodes. Node IDs
     must be strings and weights integers in ``0..=2**64 - 1``, ``default_weight`` even if no edge
     uses it. A repeated edge raises
@@ -366,9 +376,7 @@ def from_edges(
     for edge in _watched(edges):
         attrs: Any = None
         try:
-            if not isinstance(edge, (tuple, list)) and (
-                isinstance(edge, (str, bytes, bytearray)) or not isinstance(edge, Sequence)
-            ):
+            if not isinstance(edge, (tuple, list)) and not _is_row(edge):
                 raise TypeError(f"{_EDGES}, got {type(edge).__name__}")
             if len(edge) == 2:
                 u, v = edge

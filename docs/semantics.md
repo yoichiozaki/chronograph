@@ -1418,9 +1418,10 @@ after that, and of histories that `compact_ref` has shortened stay stored until 
 
 - `from_edges(edges, *, directed=True, nodes=(), default_weight=1, message="", multigraph=False)`
   builds the root of a new lineage from `(u, v)` pairs, `(u, v, weight)` triples and
-  `(u, v, weight, attrs)` quadruples (with `multigraph=True`, each one a parallel edge). An item that
-  is a `str` or no sequence is a `TypeError`, and the first item that is wrong is the one reported. As in
-  `from_networkx` and `from_arrow`, a wrong `default_weight` is an error even if no edge uses it.
+  `(u, v, weight, attrs)` quadruples (with `multigraph=True`, each one a parallel edge). An item can
+  be any sequence, also a row of a NumPy array. A text, a `set` or a mapping is a `TypeError`: `"ab"` is
+  not the edge from `a` to `b`. The first item that is wrong is the one reported. As in `from_networkx`
+  and `from_arrow`, a wrong `default_weight` is an error even if no edge uses it.
 - `from_networkx(g, *, weight="weight", default_weight=1, node_id=None, attributes=False,
   message="")` converts a NetworkX `Graph`, `DiGraph`, `MultiGraph` or `MultiDiGraph` (the last two
   into multigraphs, keys converted with `str`); node IDs must
