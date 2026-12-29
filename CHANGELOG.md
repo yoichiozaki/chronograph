@@ -1143,6 +1143,8 @@ Versioned knowledge graphs, live queries and exact optimization
   `examples/constellation.py` a city has a distance to itself and to its antipode, and storms count the cities that were cut
   off before. The playground does not animate if reduced motion is asked for (#775). On the page *Side by side*, a slider goes
   through the roads by keyboard, and nothing moves before somebody asks for it if reduced motion is wanted (#834).
+- **Weights take what Python takes for an int**: `numpy.int64(3)` is a weight in every edit, batch, import and `Diff`, as it was for
+  sizes and seeds already. `True` and `3.0` are none (#854).
 - **More of Cypher**: the functions `substring`, `left`, `right`, `replace`, `split`, `ltrim`, `rtrim`, `toBoolean`, `log10`, the
   trigonometric functions, `pi` and `e`, the aggregates `stDev`, `stDevP`, `percentileDisc` and `percentileCont`, the operator
   `^`, the numbers `.5`, `0x1F` and `0o17`, and `r:TYPE` as a test. The vendored part of the openCypher TCK has 1,337 scenarios now
