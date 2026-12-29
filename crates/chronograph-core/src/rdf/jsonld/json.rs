@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::rc::Rc;
 
-use super::super::lex::syntax_error;
+use super::super::lex::{hex_digits, syntax_error};
 use crate::{Error, Result, cancel};
 
 pub(crate) type Object = BTreeMap<String, Json>;
@@ -403,17 +403,12 @@ impl Reader<'_> {
         }
     }
 
+    /// The number of four hexadecimal digits. An error is at the first byte that is none.
     fn hex4(&mut self) -> Result<u32> {
-        let mut code = 0;
-        for _ in 0..4 {
-            let digit = self
-                .peek()
-                .and_then(|b| char::from(b).to_digit(16))
-                .ok_or_else(|| self.error("invalid Unicode escape"))?;
-            code = code * 16 + digit;
-            self.pos += 1;
-        }
-        Ok(code)
+        let code = hex_digits(self.text, self.pos, 4);
+        let digits = self.bytes[self.pos..].iter().take(4);
+        self.pos += digits.take_while(|b| b.is_ascii_hexdigit()).count();
+        code.ok_or_else(|| self.error("invalid Unicode escape"))
     }
 
     fn digits(&mut self) -> Result<()> {
