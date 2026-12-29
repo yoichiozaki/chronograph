@@ -925,6 +925,38 @@ fn syntax_errors_carry_line_column_and_offset() {
 }
 
 #[test]
+fn wide_spaces_are_syntax_errors() {
+    for space in ['\u{85}', '\u{a0}', '\u{1680}', '\u{2028}', '\u{3000}'] {
+        for format in [
+            Format::NTriples,
+            Format::NQuads,
+            Format::Turtle,
+            Format::TriG,
+        ] {
+            for (before, after) in [
+                ("", "<a:s> <a:p> <a:o> ."),
+                ("<a:s> ", "<a:p> <a:o> ."),
+                ("<a:s> <a:p> ", "<a:o> ."),
+                ("<a:s> <a:p> <a:o>", "."),
+                ("<a:s> <a:p> <<(", " <a:s> <a:p> <a:o> )>> ."),
+            ] {
+                let doc = format!("{before}{space}{after}");
+                let e = rdf::parse_dataset(&doc, format, None).unwrap_err();
+                let column = before.chars().count() + 1;
+                assert_eq!(
+                    e.rdf_position(),
+                    Some((1, column, before.len())),
+                    "{doc:?}: {e}"
+                );
+                let found = format!("{:?}", space).replace('\'', "");
+                assert!(e.to_string().contains(&found), "{doc:?}: {e}");
+            }
+        }
+        assert!(Term::from_node_id(&format!("<<({space}")).is_err());
+    }
+}
+
+#[test]
 fn nesting_is_bounded_without_recursion_trouble() {
     let deep = rdf::MAX_NESTING + 1;
     let doc = format!(

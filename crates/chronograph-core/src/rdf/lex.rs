@@ -152,15 +152,15 @@ impl<'a> Lexer<'a> {
         match self.peek_char() {
             None => "the end of the input".into(),
             Some(c) if c.is_control() || c == ' ' => format!("{:?}", c),
-            Some(_) => {
+            Some(c) => {
                 let rest = &self.text[self.pos..];
                 let end = rest
                     .char_indices()
                     .take(12)
                     .take_while(|(_, c)| !c.is_whitespace())
                     .last()
-                    .map_or(0, |(i, c)| i + c.len_utf8());
-                format!("{:?}", &rest[..end.max(1).min(rest.len())])
+                    .map_or(c.len_utf8(), |(i, c)| i + c.len_utf8());
+                format!("{:?}", &rest[..end])
             }
         }
     }
