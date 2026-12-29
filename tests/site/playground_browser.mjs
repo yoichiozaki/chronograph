@@ -439,6 +439,20 @@ async function places({ evaluate, check, emulate, mouse, key }) {
     return { moved: round.filter((p, i) => p !== calm[0][i]).length, last: JSON.stringify(last) === JSON.stringify(calm), dragged, zoomed: kept, fitted: JSON.stringify([where(), view()]) === JSON.stringify(calm) };
   })()`);
   check("a node that is dragged and a view that is zoomed while a layout moves the nodes stay, and the last of two layouts wins", moving.moved > 20 && moving.last && same(moving.dragged, [true, 1]) && moving.zoomed && moving.fitted, JSON.stringify(moving));
+  await emulate({ size: [1440, 900], features: { "prefers-reduced-motion": "reduce" } });
+  const jumps = await evaluate(`(async () => {
+    const where = () => JSON.stringify(all("#canvas .node").map((n) => n.getAttribute("transform")));
+    const out = [];
+    for (const button of ["#run-algorithm", "#relayout"]) {
+      const before = where();
+      $(button).click();
+      const at = where();
+      await new Promise((r) => setTimeout(r, 700));
+      out.push([at !== before, where() === at]);
+    }
+    return out;
+  })()`);
+  check("who wants less motion sees the nodes in their new places at once", same(jumps, [[true, true], [true, true]]), JSON.stringify(jumps));
   for (const size of [[320, 256], [320, 180], [341, 160]]) {
     await emulate({ size });
     await evaluate(`act.sample("rail")`);

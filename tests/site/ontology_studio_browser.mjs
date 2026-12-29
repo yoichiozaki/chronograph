@@ -149,6 +149,24 @@ await browserChecks(page, async (t) => {
   await click("run-query");
   check("parameters that are no object are refused", (await alert()).startsWith("the parameters must be a JSON object"), await alert());
 
+  // A SPARQL text is run or committed as what it is, whichever example was chosen before.
+  await language("sparql");
+  const commits = await evaluate(`studio.order.length`);
+  await fill("query-text", `INSERT DATA { <http://clinic.example/onto#Lung> <urn:note> "ok" }`);
+  await fill("query-params", '{"x": 1}');
+  await click("run-update");
+  check("an update with parameters is refused", (await alert()).startsWith("an update takes no parameters") && (await evaluate(`studio.order.length`)) === commits, await alert());
+  await fill("query-params", "{}");
+  await click("run-update");
+  check("an update can be written in the place of a query", (await alert()) === "" && (await status()).includes("1 operation, 0 quads deleted, 1 inserted"), `${await status()} ${await alert()}`);
+  await choose("query-example", "3");
+  await fill("query-text", `SELECT ?note { <http://clinic.example/onto#Lung> <urn:note> ?note }`);
+  await click("run-query");
+  check("and a query in the place of an update", JSON.stringify(await cells("#query")) === '[["\\"ok\\""]]', `${JSON.stringify(await cells("#query"))} ${await alert()}`);
+  await fill("query-text", `DELETE DATA { <http://clinic.example/onto#Lung> <urn:note> "ok" }`);
+  await click("run-update");
+  await language("cypher");
+
   // Answers that differ look different, as they are and in full.
   const answer = async (id, text) => {
     await language(id);
