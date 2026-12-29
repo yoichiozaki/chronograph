@@ -1743,7 +1743,7 @@ fn shapes_graphs_follow_the_syntax_rules_of_the_recommendation() {
     let count = |group: &str| cases.iter().filter(|(n, _)| n.starts_with(group)).count();
     assert_eq!(
         (count("ok/"), count("ill/"), count("beyond/")),
-        (13, 93, 77)
+        (15, 93, 75)
     );
 }
 
@@ -2224,6 +2224,83 @@ fn rows(results: &[ValidationResult]) -> Vec<String> {
         parts.collect::<Vec<_>>().join(" ")
     };
     results.iter().map(row).collect()
+}
+
+#[test]
+fn sparql_solution_limit_is_per_query_and_follows_the_validator() {
+    let shapes = shapes(&format!(
+        "{VOC}ex:S sh:targetSubjectsOf ex:p ; sh:sparql [ sh:prefixes ex:voc ;
+            sh:select \"SELECT DISTINCT $this WHERE {{ $this ex:p ?value }}\" ] ."
+    ));
+    let mut g = Graph::new_multi(true);
+    let empty = g.commit("empty");
+    load(&mut g, "ex:a ex:p ex:x . ex:b ex:p ex:y .");
+    let two = g.commit("one solution per target");
+    load(&mut g, "ex:a ex:p ex:x . ex:b ex:p ex:y , ex:z .");
+    let over = g.commit("two solutions before DISTINCT");
+    g.remove_parallel_edge(&ex("a"), &ex("x"), &ex("p"))
+        .unwrap();
+    let removed = g.commit("still two solutions after a removal");
+    g.remove_parallel_edge(&ex("b"), &ex("y"), &ex("p"))
+        .unwrap();
+    let back = g.commit("one solution again");
+    let graphs = Graphs::default();
+    let policy = UpdatePolicy::Conservative;
+    let check = |result: Result<Validator, Error>| {
+        let Error::LimitExceeded(message) = result.unwrap_err() else {
+            panic!("expected a solution limit error");
+        };
+        assert!(
+            message.contains(&ex("S")) && message.contains("max_solutions"),
+            "{message}"
+        );
+    };
+    let limited = |s| Validator::build_on_with_limit(s, &graphs, &shapes, policy, Some(1));
+    let reasoner =
+        |s| Reasoner::build_on(s, &graphs, Profile::Rdfs, DatalogOptions::new()).unwrap();
+    check(limited(&over));
+    assert_eq!(Validator::build(&over, &shapes).unwrap().result_count(), 2);
+    let base = limited(&empty).unwrap();
+    let entailed =
+        Validator::from_reasoner_with_limit(&reasoner(&empty), &shapes, policy, Some(1)).unwrap();
+    for policy in [policy, UpdatePolicy::Dynamic] {
+        let v = base.with_policy(policy).at(&two).unwrap();
+        assert_eq!(v.result_count(), 2);
+        check(v.clone().at(&over));
+        check(v.at(&removed));
+        check_equal_to_fresh(&v, "after a failed update");
+        check_equal_to_fresh(&v.at(&back).unwrap(), "reuse after a failed update");
+        let v = entailed.with_policy(policy).at(&two).unwrap();
+        check(v.at_reasoner(&reasoner(&over)));
+        assert_eq!(v.result_count(), 2);
+    }
+}
+
+#[test]
+fn sparql_solution_limit_also_checks_unjoined_intermediate_rows_on_update() {
+    let shapes = shapes(&format!(
+        "{VOC}ex:S sh:targetNode ex:a ; sh:sparql [ sh:prefixes ex:voc ;
+            sh:select \"SELECT $this WHERE {{ {{ ?x ex:p ?y }} UNION {{ ?x ex:q ?y }} $this ex:link ?x }}\" ] ."
+    ));
+    let mut g = Graph::new_multi(true);
+    let start = g.commit("empty");
+    load(&mut g, "ex:b ex:p 1 , 2 , 3 .");
+    let end = g.commit("no link from the focus node");
+    let build = |s| {
+        Validator::build_on_with_limit(
+            s,
+            &Graphs::default(),
+            &shapes,
+            UpdatePolicy::Dynamic,
+            Some(2),
+        )
+    };
+    assert!(Validator::build(&end, &shapes).unwrap().conforms());
+    assert!(matches!(build(&end), Err(Error::LimitExceeded(_))));
+    assert!(matches!(
+        build(&start).unwrap().at(&end),
+        Err(Error::LimitExceeded(_))
+    ));
 }
 
 #[test]
@@ -3019,6 +3096,95 @@ fn updates_follow_triple_terms_in_queries() {
         changed += usize::from(before != v.results());
     }
     assert!(results > 100 && changed > 40, "{results}, {changed}");
+}
+
+#[test]
+fn component_queries_read_their_own_fixed_shapes_graph() {
+    let definitions = r#"
+        ex:Check a sh:ConstraintComponent ;
+            sh:parameter [ sh:path ex:allowed ] ;
+            sh:nodeValidator [ a sh:SPARQLSelectValidator ;
+                sh:select """PREFIX ex: <http://example.org/>
+                    SELECT $this ($currentShape AS ?value) WHERE {
+                        GRAPH $shapesGraph { $currentShape ex:allowed ?expected }
+                        $this ex:actual ?actual
+                        FILTER (?expected = $allowed && ?actual != ?expected)
+                    }""" ] .
+        _:rule a sh:NodeShape ; sh:targetNode ex:a ; ex:allowed 1 .
+    "#;
+    let rules = shapes(definitions);
+    let mut data = Graph::new_multi(true);
+    load(&mut data, "ex:a ex:actual 1 .");
+    let one = data.commit("allowed");
+    load(&mut data, "ex:a ex:actual 2 .");
+    let two = data.commit("also forbidden");
+    data.remove_parallel_edge(
+        &ex("a"),
+        "\"2\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+        &ex("actual"),
+    )
+    .unwrap();
+    let three = data.commit("allowed again");
+    for policy in [UpdatePolicy::Conservative, UpdatePolicy::Dynamic] {
+        let before = Validator::build_with(&one, &rules, policy, None).unwrap();
+        assert!(before.conforms());
+        let after = before.at(&two).unwrap();
+        check_equal_to_fresh(&after, "value added");
+        assert_eq!(after.result_count(), 1);
+        let result = &after.results()[0];
+        assert_eq!(result.value(), Some(result.source_shape()));
+        assert!(result.source_shape().starts_with("_:"));
+        let restored = after.at(&three).unwrap();
+        assert!(restored.conforms());
+        check_equal_to_fresh(&restored, "value removed");
+    }
+}
+
+#[test]
+fn a_named_shapes_graph_stays_fixed_when_the_data_has_the_same_name() {
+    let mut g = Graph::new_multi(true);
+    let load_graph = |g: &mut Graph, body: &str| {
+        rdf::load_into(
+            g,
+            &format!("{PREFIXES} ex:g {{ {body} }}"),
+            Format::TriG,
+            &ParseOptions::default(),
+        )
+        .unwrap();
+    };
+    load_graph(
+        &mut g,
+        r#"
+        ex:S sh:targetNode ex:a ; ex:allowed ex:x ;
+            sh:sparql [ sh:select """PREFIX ex: <http://example.org/>
+                SELECT $this ?value WHERE {
+                    FILTER ($shapesGraph = ex:g)
+                    $this ex:p ?value
+                    FILTER NOT EXISTS { GRAPH $shapesGraph { $currentShape ex:allowed ?value } }
+                }""" ] .
+        ex:a ex:p ex:x .
+    "#,
+    );
+    let original = g.commit("one graph for both");
+    let graph = Graphs::named(&ex("g")).unwrap();
+    let rules = Shapes::from_snapshot_graphs(&original, &graph).unwrap();
+    load_graph(&mut g, "ex:S ex:allowed ex:y . ex:a ex:p ex:y .");
+    let changed = g.commit("the data alone allows y");
+    for policy in [UpdatePolicy::Conservative, UpdatePolicy::Dynamic] {
+        let start = Validator::build_on(&original, &graph, &rules, policy).unwrap();
+        assert!(start.conforms());
+        let moved = start.at(&changed).unwrap();
+        check_equal_to_fresh(&moved, "same graph name");
+        assert_eq!(moved.result_count(), 1);
+        assert_eq!(moved.results()[0].value(), Some(ex("y").as_str()));
+        let new_rules = Shapes::from_snapshot_graphs(&changed, &graph).unwrap();
+        let current = Validator::build_on(&changed, &graph, &new_rules, policy).unwrap();
+        assert!(current.conforms());
+        assert!(matches!(
+            moved.changes(&current),
+            Err(Error::IndexMismatch(_))
+        ));
+    }
 }
 
 #[test]

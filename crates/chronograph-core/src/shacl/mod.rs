@@ -143,8 +143,9 @@
 //! # Ok::<(), chronograph_core::Error>(())
 //! ```
 //!
+//! `$currentShape` names the shape being checked. `GRAPH $shapesGraph` reads the fixed shapes graph.
 //! What the Recommendation does not allow in such a query is an error of the shapes graph, and so
-//! are `$shapesGraph` and `$currentShape`, which are optional, and functions with other results for the
+//! are functions with other results for the
 //! same data (`NOW`, `RAND`, `UUID`, `STRUUID`, `BNODE`).
 //!
 //! # Limits
@@ -191,6 +192,7 @@ use crate::version::{VersionId, VersionMeta, descendant_path};
 use data::{Asserted, Data, Entailed};
 use eval::Eval;
 use shapes::{Compiled, Triples};
+pub(crate) use sparql::ShapesGraph;
 
 pub use path::Path;
 
@@ -275,7 +277,7 @@ impl Shapes {
                 Arc::from(q.object()),
             )
         });
-        Shapes::from_triples(Triples::new(triples), Some(Origin::of(snapshot)))
+        Shapes::from_triples(Triples::new(triples, graphs), Some(Origin::of(snapshot)))
     }
 
     /// The shapes of the default graph of a dataset. Its blank nodes keep their labels, but none of
@@ -296,7 +298,7 @@ impl Shapes {
                 Arc::from(q.object().to_node_id()),
             )
         });
-        Shapes::from_triples(Triples::new(triples), None)
+        Shapes::from_triples(Triples::new(triples, graphs), None)
     }
 
     /// The shapes of a document (its default graph; blank nodes keep the document's labels).
@@ -314,7 +316,7 @@ impl Shapes {
     /// graph, or from two that differ in other triples only).
     fn same_as(&self, other: &Shapes) -> bool {
         let (a, b) = (&self.inner.compiled, &other.inner.compiled);
-        (&a.shapes, &a.roots) == (&b.shapes, &b.roots)
+        (&a.shapes, &a.roots, &a.graph) == (&b.shapes, &b.roots, &b.graph)
     }
 
     /// The node IDs of the shapes with targets that are not deactivated, sorted.
@@ -731,11 +733,12 @@ impl Source {
 }
 
 /// A fresh validation of `source`: the store and the work.
-fn fresh(shapes: &Shapes, source: &Source) -> Result<(Store, u64)> {
+fn fresh(shapes: &Shapes, source: &Source, max_solutions: Option<u64>) -> Result<(Store, u64)> {
     RdfView::new(source.snapshot())?;
     let c = &shapes.inner.compiled;
     let shared = shapes.shared(&shapes.inner.compared, source.snapshot());
     let mut ev = Eval::new(c, source.data(), &shared);
+    ev.max_solutions = max_solutions;
     let mut entries: Vec<([u32; 3], Arc<str>, Results)> = Vec::new();
     let mut focus_count = 0u64;
     let mut result_count = 0u64;
@@ -907,6 +910,7 @@ struct Inner {
     shapes: Shapes,
     source: Source,
     policy: UpdatePolicy,
+    max_solutions: Option<u64>,
     store: Store,
     stats: Arc<ShaclStats>,
     /// The work of the last full validation in this index's history, and the focus nodes it
@@ -969,8 +973,21 @@ impl Validator {
         shapes: &Shapes,
         policy: UpdatePolicy,
     ) -> Result<Validator> {
+        Validator::build_on_with_limit(snapshot, graphs, shapes, policy, None)
+    }
+
+    /// [`Validator::build_on`] with a bound on the solutions any step of each SPARQL query
+    /// may produce, also on updates (see [`crate::sparql::QueryOptions::max_solutions`]).
+    /// Exceeding the bound returns `LimitExceeded` with the name of the shape.
+    pub fn build_on_with_limit(
+        snapshot: &Snapshot,
+        graphs: &Graphs,
+        shapes: &Shapes,
+        policy: UpdatePolicy,
+        max_solutions: Option<u64>,
+    ) -> Result<Validator> {
         let source = Source::Asserted(snapshot.clone(), graphs.clone());
-        Validator::build_from(source, shapes, policy)
+        Validator::build_from(source, shapes, policy, max_solutions)
     }
 
     /// Validates what `reasoner` entails: the RDF triples of [`Reasoner::triples`], asserted ones
@@ -990,12 +1007,32 @@ impl Validator {
         shapes: &Shapes,
         policy: UpdatePolicy,
     ) -> Result<Validator> {
-        Validator::build_from(Source::Entailed(reasoner.clone()), shapes, policy)
+        Validator::from_reasoner_with_limit(reasoner, shapes, policy, None)
     }
 
-    fn build_from(source: Source, shapes: &Shapes, policy: UpdatePolicy) -> Result<Validator> {
+    /// [`Validator::from_reasoner`] with the SPARQL limit of [`Validator::build_on_with_limit`].
+    pub fn from_reasoner_with_limit(
+        reasoner: &Reasoner,
+        shapes: &Shapes,
+        policy: UpdatePolicy,
+        max_solutions: Option<u64>,
+    ) -> Result<Validator> {
+        Validator::build_from(
+            Source::Entailed(reasoner.clone()),
+            shapes,
+            policy,
+            max_solutions,
+        )
+    }
+
+    fn build_from(
+        source: Source,
+        shapes: &Shapes,
+        policy: UpdatePolicy,
+        max_solutions: Option<u64>,
+    ) -> Result<Validator> {
         source.check_entailments(&shapes.inner.compiled)?;
-        let (store, work) = fresh(shapes, &source)?;
+        let (store, work) = fresh(shapes, &source, max_solutions)?;
         let mut stats = ShaclStats::new(UpdateMode::Build);
         stats.validated_focus_nodes = store.focus_count;
         stats.inserted_results = store.result_count;
@@ -1006,6 +1043,7 @@ impl Validator {
                 shapes: shapes.clone(),
                 source,
                 policy,
+                max_solutions,
                 store,
                 stats: Arc::new(stats),
                 full,
@@ -1029,6 +1067,7 @@ impl Validator {
                 shapes: inner.shapes.clone(),
                 source,
                 policy: inner.policy,
+                max_solutions: inner.max_solutions,
                 store,
                 stats: Arc::new(stats),
                 full,
@@ -1040,7 +1079,7 @@ impl Validator {
     }
 
     fn rebuild(&self, target: Source, mut stats: ShaclStats, reason: String) -> Result<Validator> {
-        let (store, work) = fresh(&self.inner.shapes, &target)?;
+        let (store, work) = fresh(&self.inner.shapes, &target, self.inner.max_solutions)?;
         stats.mode = UpdateMode::Rebuild;
         stats.reason = Some(reason);
         stats.validated_focus_nodes += store.focus_count;
@@ -1062,7 +1101,9 @@ impl Validator {
     /// * `Dynamic`: insertions and removals are incremental (net changes between the versions).
     ///
     /// An update validates again the (shape, focus node) pairs whose targets or reads a
-    /// changed triple touches, in either version. It rebuilds with the reason when
+    /// changed triple touches, in either version. With `max_solutions`, it also checks every
+    /// focus node whose validation can run a query: even intermediate rows that never join
+    /// with that node can exceed the limit. It rebuilds with the reason when
     /// `rdfs:subClassOf` changes alter the subclasses of a class the shapes use or lead from a class
     /// to an edge that is no triple, when a merge or
     /// another branch changes which blank nodes of the constraints the data shares, when a query can
@@ -1149,6 +1190,7 @@ impl Validator {
         let shared = &inner.store.shared;
         let mut old = Eval::new(c, inner.source.data(), shared);
         let mut new = Eval::new(c, target.data(), shared);
+        new.max_solutions = inner.max_solutions;
         let versions = [&mut old, &mut new];
         if let Some(reason) =
             self.reason_to_rebuild(&target, path, &changes, hazards, versions, &mut stats)
@@ -1283,6 +1325,15 @@ impl Validator {
                 }
                 if object {
                     found.pairs.insert((i, ch.o.clone()));
+                }
+            }
+        }
+        // The paths track solutions, not intermediate rows. Even a change outside them can
+        // alter the join order and push a step of a bounded query over its limit.
+        if inner.max_solutions.is_some() && c.hazards.is_some() {
+            for (i, &root) in c.roots.iter().enumerate() {
+                if c.shapes[root as usize].can_fail {
+                    everywhere.insert(i);
                 }
             }
         }
@@ -1513,16 +1564,18 @@ pub fn validate(data: &Snapshot, shapes: &Shapes) -> Result<ValidationReport> {
 }
 
 /// Spans of validation results from `since` (or the root) through `snapshot` along
-/// its parent line. Each occurrence of a repeated result has its own span.
+/// its parent line. Each occurrence of a repeated result has its own span. The other
+/// arguments are those of [`Validator::build_on_with_limit`].
 pub fn history(
     snapshot: &Snapshot,
     graphs: &Graphs,
     shapes: &Shapes,
     policy: UpdatePolicy,
+    max_solutions: Option<u64>,
     since: Option<VersionId>,
 ) -> Result<QueryHistory<ValidationResult>> {
     along(snapshot, since, |first| {
-        Validator::build_on(first, graphs, shapes, policy)
+        Validator::build_on_with_limit(first, graphs, shapes, policy, max_solutions)
     })
 }
 

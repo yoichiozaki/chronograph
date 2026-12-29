@@ -11,7 +11,7 @@ use crate::cancel::{Compute, list};
 use crate::ontology::PyReasoner;
 use crate::rdf::{Document, GraphNames, graph_names, graphs_arg};
 use crate::standing::{History, history, snapshots};
-use crate::{IntoPyResult, PySnapshot, cannot_pickle, parse_policy, to_py_err};
+use crate::{IntoPyResult, PySnapshot, arg, cannot_pickle, parse_policy, to_py_err};
 
 mod exc {
     pyo3::import_exception!(chronograph._errors, RdfSyntaxError);
@@ -284,27 +284,31 @@ impl PyValidator {
     }
 }
 
-/// Validates the graphs `graphs` of a snapshot against compiled shapes.
+/// Validates the graphs `graphs` of a snapshot, optionally limiting each SPARQL query step.
 #[pyfunction]
+#[pyo3(signature = (snapshot, shapes, policy, graphs, max_solutions=None))]
 fn _shacl_validator(
     py: Python<'_>,
     snapshot: PyRef<'_, PySnapshot>,
     shapes: PyRef<'_, PyShapes>,
     policy: &str,
     graphs: GraphNames,
+    #[pyo3(from_py_with = arg::max_solutions)] max_solutions: Option<u64>,
 ) -> PyResult<PyValidator> {
     let policy = parse_policy(policy)?;
     let graphs = graphs_arg(&graphs)?;
     let (s, shapes) = (snapshot.inner.clone(), shapes.inner.clone());
     let inner = py
-        .compute(move || Validator::build_on(&s, &graphs, &shapes, policy))
+        .compute(move || {
+            Validator::build_on_with_limit(&s, &graphs, &shapes, policy, max_solutions)
+        })
         .py()?;
     Ok(PyValidator { inner })
 }
 
 /// The versions in which each validation result appeared.
 #[pyfunction]
-#[pyo3(signature = (snapshot, shapes, policy, graphs, since))]
+#[pyo3(signature = (snapshot, shapes, policy, graphs, since, max_solutions=None))]
 fn _shacl_history<'py>(
     py: Python<'py>,
     snapshot: PyRef<'_, PySnapshot>,
@@ -312,29 +316,32 @@ fn _shacl_history<'py>(
     policy: &str,
     graphs: GraphNames,
     since: Option<&str>,
+    #[pyo3(from_py_with = arg::max_solutions)] max_solutions: Option<u64>,
 ) -> PyResult<History<'py>> {
     let policy = parse_policy(policy)?;
     let graphs = graphs_arg(&graphs)?;
     let since = since.map(str::parse::<core::VersionId>).transpose().py()?;
     let (s, shapes) = (snapshot.inner.clone(), shapes.inner.clone());
     let found = py
-        .compute(move || core::shacl::history(&s, &graphs, &shapes, policy, since))
+        .compute(move || core::shacl::history(&s, &graphs, &shapes, policy, max_solutions, since))
         .py()?;
     history(py, found, |rows| list(py, rows.iter().map(result_tuple)))
 }
 
-/// Validates what a reasoner entails against compiled shapes.
+/// Validates what a reasoner entails, optionally limiting each SPARQL query step.
 #[pyfunction]
+#[pyo3(signature = (reasoner, shapes, policy, max_solutions=None))]
 fn _shacl_validator_of_reasoner(
     py: Python<'_>,
     reasoner: PyRef<'_, PyReasoner>,
     shapes: PyRef<'_, PyShapes>,
     policy: &str,
+    #[pyo3(from_py_with = arg::max_solutions)] max_solutions: Option<u64>,
 ) -> PyResult<PyValidator> {
     let policy = parse_policy(policy)?;
     let (r, shapes) = (reasoner.inner.clone(), shapes.inner.clone());
     let inner = py
-        .compute(move || Validator::from_reasoner(&r, &shapes, policy))
+        .compute(move || Validator::from_reasoner_with_limit(&r, &shapes, policy, max_solutions))
         .py()?;
     Ok(PyValidator { inner })
 }

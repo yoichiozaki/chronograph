@@ -204,6 +204,7 @@ pub(crate) struct Eval<'c, 'd> {
     pending: Vec<Pair>,
     /// Runs the SPARQL queries of constraints, from the first one on.
     pub(crate) runner: Option<Runner>,
+    pub(crate) max_solutions: Option<u64>,
     /// The first error of a query. The results are not complete then.
     pub(crate) error: Option<Error>,
 }
@@ -220,6 +221,7 @@ impl<'c, 'd> Eval<'c, 'd> {
             solvers: Vec::new(),
             pending: Vec::new(),
             runner: None,
+            max_solutions: None,
             error: None,
         }
     }

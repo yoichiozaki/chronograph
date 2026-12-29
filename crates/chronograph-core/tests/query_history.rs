@@ -356,7 +356,10 @@ fn rules_entailments_and_violations_follow_the_versions_including_merges() {
             Validator::timeline,
             Validator::changes,
             |v| v.results().to_vec(),
-            |since| shacl::history(&tip, &graphs, &shapes, UpdatePolicy::Conservative, since),
+            |since| {
+                let policy = UpdatePolicy::Conservative;
+                shacl::history(&tip, &graphs, &shapes, policy, None, since)
+            },
         );
     }
 }
