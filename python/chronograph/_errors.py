@@ -553,7 +553,8 @@ class Conflict(_ExactPickle):
         """What a ``resolve`` function returns to give the edge another weight (kind ``"edge"``), or the
         attribute another value (kind ``"attribute"``). ``None`` removes the edge or the attribute. A
         parallel edge of a multigraph is a dict with its ``"weight"`` and its ``"attrs"``, as in
-        :attr:`ours`."""
+        :attr:`ours`. The weight may also be an integer up to ``2**64 - 1`` even when the record
+        stores it as a decimal string."""
         return Settled(value)
 
 

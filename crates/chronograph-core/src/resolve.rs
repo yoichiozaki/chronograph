@@ -229,8 +229,7 @@ impl<'a> Content<'a> {
     }
 
     fn find(&self, id: &str) -> Option<Handle> {
-        let node = self.symbols.lookup(id);
-        node.filter(|&h| self.state.contains(h))
+        self.state.find(self.symbols, id)
     }
 
     fn node_attrs(&self, id: &str) -> Option<&'a Arc<Attrs>> {

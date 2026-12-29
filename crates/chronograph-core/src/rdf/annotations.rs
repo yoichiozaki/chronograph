@@ -573,8 +573,7 @@ impl<'a> Reader<'a> {
     }
 
     fn find(&self, id: &str) -> Option<Handle> {
-        let node = self.symbols.lookup(id);
-        node.filter(|&h| self.state.contains(h))
+        self.state.find(self.symbols, id)
     }
 
     /// The parallel edges from `u` to `v`.

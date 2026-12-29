@@ -267,9 +267,12 @@ fn single_edge_methods_and_kinds_are_checked() {
         deep = Value::from(vec![deep]);
     }
     let before = s.to_bytes();
+    let error = g
+        .add_parallel_edge("a", "b", None, 1, [("deep", deep)])
+        .unwrap_err();
     assert!(
-        g.add_parallel_edge("a", "b", None, 1, [("deep", deep)])
-            .is_err()
+        matches!(error, Error::InvalidArgument(ref message) if message.contains("30 levels")),
+        "{error}"
     );
     assert!(
         g.add_parallel_edge(

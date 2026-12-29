@@ -56,15 +56,6 @@ use crate::pvec::{CopyStats, PVec};
 use crate::sssp::UpdateMode;
 use crate::symbols::Handle;
 
-fn handle(snapshot: &Snapshot, id: &str) -> Option<Handle> {
-    snapshot
-        .inner
-        .lineage
-        .symbols
-        .lookup(id)
-        .filter(|&h| snapshot.state().contains(h))
-}
-
 /// Handles of every node in ID order, so that results depend only on the content (handles
 /// depend on the order in which the lineage first saw each ID).
 fn handles(snapshot: &Snapshot) -> Vec<Handle> {
@@ -474,6 +465,7 @@ impl<'s> Push<'s> {
             let eps = self.threshold(tolerance * strictness);
             // Pushes never increase Σ|r| (each removes |r_v| and spreads at most d·|r_v|).
             let mut epoch_start = (self.pushes, self.est.absolute.value());
+            let mut rounding_limit = false;
             while let Some(h) = queue.pop_front() {
                 ticker.tick();
                 queued.remove(&h);
@@ -534,13 +526,15 @@ impl<'s> Push<'s> {
                     }
                 }
                 if self.est.rounding(d) > tolerance / 2.0 {
-                    return Ok(false);
+                    // Fold before cleanup so recompute does not spread the uniform part again.
+                    rounding_limit = true;
+                    break;
                 }
             }
             // Fold the uniform part u in: since Σ_k 1·(dP)^k = n·π/(1 − d), the scores are
             // (x + Σ_k r·(dP)^k) / c with c = 1 − n·u/(1 − d) = Σx + Σr/(1 − d).
             if self.est.uniform(d) == 0.0 {
-                return Ok(true);
+                return Ok(!rounding_limit);
             }
             let est = &mut self.est;
             let c = est.scale * (est.mass.value() + est.residual.value() / (1.0 - d));
@@ -548,6 +542,9 @@ impl<'s> Push<'s> {
                 return Err(Stop::Fold);
             }
             est.scale /= c;
+            if rounding_limit {
+                return Ok(false);
+            }
             // Rescaling grows the residuals by the same factor; recheck the touched nodes.
             let eps = self.threshold(tolerance * strictness);
             if touched.len() != sorted {
@@ -756,7 +753,7 @@ impl PageRankIndex {
         for (u, v, _) in changes.added_edges.iter().chain(&changes.removed_edges) {
             for (id, tail) in [(u, true), (v, false)] {
                 if (tail || !directed)
-                    && let Some(h) = handle(old, id).or_else(|| handle(new, id))
+                    && let Some(h) = old.find(id).or_else(|| new.find(id))
                 {
                     rows.push(h);
                 }
@@ -768,12 +765,12 @@ impl PageRankIndex {
         let added: Vec<Handle> = changes
             .added_nodes
             .iter()
-            .filter_map(|id| handle(new, id))
+            .filter_map(|id| new.find(id))
             .collect();
         let removed: Vec<Handle> = changes
             .removed_nodes
             .iter()
-            .filter_map(|id| handle(old, id))
+            .filter_map(|id| old.find(id))
             .collect();
         if !rows.is_empty() {
             // The shares below use the stored scores: make them the ideal estimate the residual
@@ -861,7 +858,7 @@ impl PageRankIndex {
 
     /// Score of `node` (`None` if absent). `O(log n)`.
     pub fn score(&self, node: &str) -> Option<f64> {
-        let h = handle(&self.snapshot, node)?;
+        let h = self.snapshot.find(node)?;
         Some(self.estimate.scale * Push::get(&self.estimate.x, h))
     }
 
@@ -1059,8 +1056,8 @@ impl LocalIndex {
         for c in &changes.edge_attr_changes {
             ids.extend([&*c.0, &*c.1]);
         }
-        let seeds_old: Vec<Handle> = ids.iter().filter_map(|id| handle(old, id)).collect();
-        let seeds_new: Vec<Handle> = ids.iter().filter_map(|id| handle(new, id)).collect();
+        let seeds_old: Vec<Handle> = ids.iter().filter_map(|id| old.find(id)).collect();
+        let seeds_new: Vec<Handle> = ids.iter().filter_map(|id| new.find(id)).collect();
         let mut affected: HashSet<Handle> = HashSet::new();
         ball(old, &seeds_old, self.radius, &mut affected);
         ball(new, &seeds_new, self.radius, &mut affected);
@@ -1096,7 +1093,7 @@ impl LocalIndex {
 
     /// Value of `node` (`None` if absent). `O(log n)`.
     pub fn value(&self, node: &str) -> Option<Value> {
-        let h = handle(&self.snapshot, node)?;
+        let h = self.snapshot.find(node)?;
         self.values.get(h as usize).cloned().flatten()
     }
 

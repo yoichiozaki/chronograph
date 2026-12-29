@@ -464,10 +464,14 @@ impl PartialOrd for Rational {
 }
 
 impl fmt::Display for Rational {
-    /// `p/q`, or `p` for an integer (as Python's `str(Fraction)`).
+    /// `p/q`, or `p` for an integer (as Python's `str(Fraction)`). Numeric padding
+    /// applies to the whole fraction.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if self.den.is_one() {
-            write!(f, "{}", self.num)
+            fmt::Display::fmt(&self.num, f)
+        } else if f.width().is_some() || f.sign_plus() {
+            let text = format!("{}/{}", self.num, self.den);
+            f.pad_integral(!self.is_negative(), "", text.trim_start_matches('-'))
         } else {
             write!(f, "{}/{}", self.num, self.den)
         }
@@ -583,6 +587,19 @@ mod tests {
         }
         let s = if d < 0 { -1 } else { 1 };
         (s * n / a, s * d / a)
+    }
+
+    #[test]
+    fn display_respects_numeric_formatting() {
+        let n = 5_i128;
+        let x = Rational::from(BigInt::from(n));
+        assert_eq!(
+            format!("{x:>25} {x:+} {x:08}"),
+            format!("{n:>25} {n:+} {n:08}")
+        );
+        assert_eq!(format!("{:>8}", q("5/2")), "     5/2");
+        assert_eq!(format!("{:+08}", q("5/2")), "+00005/2");
+        assert_eq!(format!("{:08}", q("-5/2")), "-00005/2");
     }
 
     #[test]

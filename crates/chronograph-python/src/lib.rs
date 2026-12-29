@@ -1143,7 +1143,7 @@ impl PyGraph {
     ) -> PyResult<()> {
         let (changes, resolve) = (changes.inner.clone(), Resolve::read(resolve)?);
         self.taken(py, |g| {
-            resolve.run(py, implied_nodes, move |options| {
+            resolve.run(py, implied_nodes, g.is_multigraph(), move |options| {
                 g.apply_diff_with(&changes, options)
             })
         })
@@ -2663,9 +2663,10 @@ fn merge(
         theirs.inner.clone(),
         message.to_string(),
     );
-    let inner = Resolve::read(resolve)?.run(py, implied_nodes, move |options| {
-        core::merge_with(&a, &b, &message, timestamp, options)
-    })?;
+    let inner =
+        Resolve::read(resolve)?.run(py, implied_nodes, a.is_multigraph(), move |options| {
+            core::merge_with(&a, &b, &message, timestamp, options)
+        })?;
     Ok(PySnapshot { inner })
 }
 
@@ -2691,9 +2692,10 @@ fn merge_changes(
     resolve: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<PyDiff> {
     let (a, b) = (ours.inner.clone(), theirs.inner.clone());
-    let inner = Resolve::read(resolve)?.run(py, implied_nodes, move |options| {
-        core::merge_changes_with(&a, &b, options)
-    })?;
+    let inner =
+        Resolve::read(resolve)?.run(py, implied_nodes, a.is_multigraph(), move |options| {
+            core::merge_changes_with(&a, &b, options)
+        })?;
     Ok(PyDiff::from(inner))
 }
 
@@ -2749,9 +2751,10 @@ fn rebase(
     resolve: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<PySnapshot> {
     let (a, b) = (snapshot.inner.clone(), onto.inner.clone());
-    let inner = Resolve::read(resolve)?.run(py, implied_nodes, move |options| {
-        core::rebase_with(&a, &b, options)
-    })?;
+    let inner =
+        Resolve::read(resolve)?.run(py, implied_nodes, a.is_multigraph(), move |options| {
+            core::rebase_with(&a, &b, options)
+        })?;
     Ok(PySnapshot { inner })
 }
 
@@ -2780,9 +2783,10 @@ fn amend(
         changes.inner.clone(),
         message.to_owned(),
     );
-    let inner = Resolve::read(resolve)?.run(py, implied_nodes, move |options| {
-        core::amend_with(&s, id, &d, &m, options)
-    })?;
+    let inner =
+        Resolve::read(resolve)?.run(py, implied_nodes, s.is_multigraph(), move |options| {
+            core::amend_with(&s, id, &d, &m, options)
+        })?;
     Ok(PySnapshot { inner })
 }
 
@@ -2810,9 +2814,10 @@ fn revert(
 ) -> PyResult<PySnapshot> {
     let id = version_id.parse::<core::VersionId>().py()?;
     let (s, m) = (snapshot.inner.clone(), message.to_owned());
-    let inner = Resolve::read(resolve)?.run(py, implied_nodes, move |options| {
-        core::revert_with(&s, id, &m, options)
-    })?;
+    let inner =
+        Resolve::read(resolve)?.run(py, implied_nodes, s.is_multigraph(), move |options| {
+            core::revert_with(&s, id, &m, options)
+        })?;
     Ok(PySnapshot { inner })
 }
 

@@ -276,7 +276,9 @@ assert cg.merge(*both, implied_nodes=True).nodes() == []    # and nothing uses i
 
 The same functions take `resolve=` for what is in conflict: `"ours"` (what is there already wins),
 `"theirs"` (the change wins), or a function that gets each `Conflict` and returns one of these,
-`conflict.settle(value)`, or `None` to leave it. A removal wins or loses as a whole
+`conflict.settle(value)`, or `None` to leave it. For a parallel edge, `conflict.settle` takes
+`{"attrs": ..., "weight": ...}`. Weights above `2**63 - 1` can be integers up to `2**64 - 1`
+or the decimal strings found in the records. A removal wins or loses as a whole
 ([semantics](semantics.md#settling-conflicts)):
 
 ```python
@@ -1146,7 +1148,7 @@ built-in exception that matches, if there is one:
 | `MergeConflictError` | `ValueError` | conflicting change set or merge | `.conflicts` |
 | `ReplayConflictError` | `ValueError` | a commit that does not apply during `rebase` or `amend` (a `MergeConflictError`) | `.version_id`, `.conflicts` |
 | `NotConnectedError` | `ValueError` | an algorithm-library measure that needs a connected (strongly connected) graph | |
-| `ConvergenceError` | `RuntimeError` | an iteration of the algorithm library that misses its tolerance within `max_iter` | `.iterations` |
+| `ConvergenceError` | `RuntimeError` | an iteration of the algorithm library that misses its tolerance within `max_iter`, or a PageRank index build that cannot certify its tolerance | `.iterations` (pushes for a PageRank index) |
 | `LimitExceededError` | `OverflowError` | weight above `2**64 - 1`, attribute integer or timestamp outside 64 bits, any numeric argument outside the range of its type (a negative size, limit or `seed`, a `port` above 65,535, an `int` too large for a `float`), distance or size overflow, too many IDs, RDF canonicalization past its work limit, a dense matrix that does not fit into memory, a transfer of more than 2²⁴ commits between repositories | |
 | `RepositoryError` | `OSError` | a path that is not a repository, a file-system failure, an unreachable `RemoteRepository` or a wrong token | |
 | `RepositoryLockedError` | `TimeoutError` | a ref lock held longer than `lock_timeout` (a `RepositoryError`) | |

@@ -976,8 +976,8 @@ MUTATIONS = [
     Mutation(
         "a history asks for the name of a node that a transaction has taken back (it panics)",
         GRAPH,
-        "            None if state.contains(hu) && state.contains(hv) => {",
-        "            None if state.contains(hu) || state.contains(hv) => {",
+        "                if state.contains(hu) && state.contains(hv) {",
+        "                if state.contains(hu) || state.contains(hv) {",
         "tests::a_history_does_not_need_the_name_of_what_a_transaction_has_taken_back",
         target="lib",
     ),
