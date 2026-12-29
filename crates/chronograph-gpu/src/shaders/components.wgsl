@@ -16,10 +16,6 @@ struct Params {
 @group(0) @binding(3) var<storage, read_write> changed: array<atomic<u32>>;
 @group(0) @binding(4) var<uniform> params: Params;
 
-fn vertex(wid: vec3<u32>, groups: vec3<u32>, lid: u32) -> u32 {
-    return (wid.y * groups.x + wid.x) * 256u + lid;
-}
-
 @compute @workgroup_size(256)
 fn hook(
     @builtin(workgroup_id) wid: vec3<u32>,

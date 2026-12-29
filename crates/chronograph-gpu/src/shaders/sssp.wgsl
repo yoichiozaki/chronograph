@@ -24,7 +24,7 @@ fn main(
     @builtin(num_workgroups) groups: vec3<u32>,
     @builtin(local_invocation_index) lid: u32,
 ) {
-    let v = (wid.y * groups.x + wid.x) * 256u + lid;
+    let v = vertex(wid, groups, lid);
     if (v >= params.n) {
         return;
     }
