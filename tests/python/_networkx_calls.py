@@ -1389,12 +1389,18 @@ def difference(expected: Any, found: Any, tolerance: float = 1e-9) -> str:
     return "" if expected == found else f"{expected!r} != {found!r}"
 
 
+def text_of(error: BaseException | None) -> str:
+    """What an error says. Python 3.14 and later tell, too, whether an object without a hash was looked up in a set or
+    in a dict."""
+    return re.sub(r"^cannot use '[^']*' as a (?:set element|dict key) \((.*)\)$", r"\1", str(error))
+
+
 def compare(name: str, expected: Outcome, found: Outcome, directed: bool) -> str:
     """How the outcomes of two calls of a function differ; empty if they do not."""
     a, b = expected.error, found.error
     if type(a) is not type(b):
         return f"{a!r} (after {expected.value!r}) is not {b!r} (after {found.value!r})"
-    if str(a) != str(b):
+    if text_of(a) != text_of(b):
         return f"the error {a} is not {b}"
     if expected.iterator != found.iterator or expected.returned != found.returned:
         return f"{expected.value!r} is not {found.value!r}: one is an iterator, or its error came with the first item"
