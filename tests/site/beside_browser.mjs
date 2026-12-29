@@ -39,6 +39,21 @@ await browserChecks(
     const done = (label) => until(`${STATE} === "done"`, label, 240000);
     const size = (side) => evaluate(`(() => { const s = document.getElementById("size"); s.value = "${side}"; s.dispatchEvent(new Event("change")); })()`);
 
+    await t.emulate({ size: [1280, 1000], features: { "prefers-reduced-motion": "reduce" } });
+    await t.open(PAGE);
+    await until(`${STATE} === "paused" || ${STATE} === "running"`, "the town");
+    check("reduced motion starts paused", await evaluate(`${STATE} === "paused" && ${text("#go")} === "Go on"`));
+    await evaluate(`document.getElementById("browse").focus()`);
+    for (const [key, name] of [["ArrowRight", "66th Street, 60th to 61st Avenue"], ["End", "1st Avenue, 1st to 2nd Street"]]) {
+      await t.key(key);
+      await until(`${text("#road")} === ${JSON.stringify(name)} && /^(Without this road|Closing it changes nothing)/.test(${EFFECT})`, `inspect ${name}`);
+      check(`${key} announces the chosen road`, (await evaluate(`document.getElementById("browse").getAttribute("aria-valuetext")`)) === name);
+    }
+    check("both maps wait while individual roads can be inspected", await evaluate(`${TRIED("hand")} === 0 && ${TRIED("chronograph")} === 0 && !document.querySelector("#top button")`));
+    await evaluate(`document.getElementById("go").focus()`);
+    await t.key("Enter");
+    await until(`${TRIED("hand")} > 0 && ${TRIED("chronograph")} > 0`, "both sides start on request");
+
     await t.emulate({ size: [1280, 1000] });
     await t.open(PAGE);
     await until(`${STATE} === "running" && ${TRIED("hand")} > 100 && ${TRIED("chronograph")} > 100`, "both sides at work");
