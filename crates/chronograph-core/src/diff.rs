@@ -262,42 +262,7 @@ pub(crate) fn changed_values<S: Slot, T: PartialEq>(
     Ok(out)
 }
 
-#[test]
-fn sorted_inverse_merge_is_linear() {
-    use std::cell::Cell;
-    use std::cmp::Ordering;
-
-    #[derive(Eq, PartialEq)]
-    struct Key(usize);
-    thread_local! { static COMPARISONS: Cell<usize> = const { Cell::new(0) }; }
-    impl Ord for Key {
-        fn cmp(&self, other: &Self) -> Ordering {
-            COMPARISONS.update(|n| n + 1);
-            self.0.cmp(&other.0)
-        }
-    }
-    impl PartialOrd for Key {
-        fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-            Some(self.cmp(other))
-        }
-    }
-
-    for n in [33, 1024] {
-        let first = (0..n).map(|i| (Key(i), (false, true))).collect();
-        let second = (0..n).map(|i| (Key(i), (true, false))).collect();
-        COMPARISONS.set(0);
-        merge_entries(
-            first,
-            second,
-            |_, _, _| unreachable!(),
-            |_, _| panic!("inverse did not cancel"),
-        )
-        .unwrap();
-        assert!(COMPARISONS.get() <= 2 * n, "{n}: {}", COMPARISONS.get());
-    }
-}
-
-/// Walk both indexes once, emitting only net changes in key order.
+/// Walks both change sets once, in the order of their keys, and hands on what is left of them together.
 fn merge_entries<K: Ord, V: PartialEq>(
     first: BTreeMap<K, (V, V)>,
     second: BTreeMap<K, (V, V)>,
@@ -961,4 +926,44 @@ pub fn common_ancestor(a: &Snapshot, b: &Snapshot) -> Result<VersionId> {
     lowest_common_ancestor(a.meta(), b.meta())
         .map(VersionMeta::id)
         .ok_or(Error::UnrelatedLineage)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sorted_inverse_merge_is_linear() {
+        use std::cell::Cell;
+        use std::cmp::Ordering;
+
+        #[derive(Eq, PartialEq)]
+        struct Key(usize);
+        thread_local! { static COMPARISONS: Cell<usize> = const { Cell::new(0) }; }
+        impl Ord for Key {
+            fn cmp(&self, other: &Self) -> Ordering {
+                COMPARISONS.set(COMPARISONS.get() + 1);
+                self.0.cmp(&other.0)
+            }
+        }
+        impl PartialOrd for Key {
+            fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+
+        for n in [33, 1024] {
+            let first = (0..n).map(|i| (Key(i), (false, true))).collect();
+            let second = (0..n).map(|i| (Key(i), (true, false))).collect();
+            COMPARISONS.set(0);
+            merge_entries(
+                first,
+                second,
+                |_, _, _| unreachable!(),
+                |_, _| panic!("inverse did not cancel"),
+            )
+            .unwrap();
+            assert!(COMPARISONS.get() <= 2 * n, "{n}: {}", COMPARISONS.get());
+        }
+    }
 }

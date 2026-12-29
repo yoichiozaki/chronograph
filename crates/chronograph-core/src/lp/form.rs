@@ -40,21 +40,6 @@ impl Var {
     }
 }
 
-#[test]
-fn variable_positions_do_not_overlap_the_side_bit() {
-    let limit = 1usize << 31;
-    super::check_position(limit - 1).unwrap();
-    assert!(matches!(
-        super::check_position(limit),
-        Err(crate::Error::LimitExceeded(_))
-    ));
-    for side in 0..2 {
-        let last = Var::new(side, limit - 1);
-        assert_eq!((last.side(), last.index()), (side, limit - 1));
-        assert!(std::panic::catch_unwind(|| Var::new(side, limit)).is_err());
-    }
-}
-
 /// A value for every structural and every logical variable.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct PerVar<V>(pub(crate) [Vec<V>; 2]);
@@ -407,5 +392,26 @@ impl Form<f64> {
             }
         }
         errors
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::check_position;
+    use super::*;
+
+    #[test]
+    fn variable_positions_do_not_overlap_the_side_bit() {
+        let limit = 1usize << 31;
+        check_position(limit - 1).unwrap();
+        assert!(matches!(
+            check_position(limit),
+            Err(crate::Error::LimitExceeded(_))
+        ));
+        for side in 0..2 {
+            let last = Var::new(side, limit - 1);
+            assert_eq!((last.side(), last.index()), (side, limit - 1));
+            assert!(std::panic::catch_unwind(|| Var::new(side, limit)).is_err());
+        }
     }
 }

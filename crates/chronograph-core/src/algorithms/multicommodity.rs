@@ -228,47 +228,6 @@ fn edge_position(index: usize, directed: bool, arc_limit: u32) -> Result<u32> {
     Ok(index as u32)
 }
 
-#[test]
-fn edge_and_arc_positions_never_use_the_missing_marker() {
-    for directed in [true, false] {
-        let mut g = crate::Graph::new(directed);
-        g.add_nodes(["a", "b", "c", "d"]).unwrap();
-        let limit = if directed { 7 } else { 3 };
-        for (u, v) in [
-            ("a", "d"),
-            ("b", "a"),
-            ("b", "c"),
-            ("b", "d"),
-            ("c", "a"),
-            ("c", "b"),
-            ("c", "d"),
-        ]
-        .into_iter()
-        .take(limit)
-        {
-            g.add_edge(u, v, 1).unwrap();
-        }
-        let s = g.commit("fits");
-        assert_eq!(Network::new(&s.frozen(), 7).unwrap().ends.len(), limit);
-        g.add_edge("d", if directed { "a" } else { "c" }, 1)
-            .unwrap();
-        let s = g.commit("too many arcs");
-        assert!(matches!(
-            Network::new(&s.frozen(), 7),
-            Err(Error::LimitExceeded(_))
-        ));
-        let first = if directed { u32::MAX } else { u32::MAX / 2 };
-        assert_eq!(
-            edge_position(first as usize - 1, directed, u32::MAX).unwrap(),
-            first - 1
-        );
-        assert!(matches!(
-            edge_position(first as usize, directed, u32::MAX),
-            Err(Error::LimitExceeded(_))
-        ));
-    }
-}
-
 impl Network {
     fn new(g: &Frozen, arc_limit: u32) -> Result<Network> {
         let n = g.n();
@@ -1572,4 +1531,50 @@ fn check(p: &Problem<'_>, r: &MulticommodityFlow) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edge_and_arc_positions_never_use_the_missing_marker() {
+        for directed in [true, false] {
+            let mut g = crate::Graph::new(directed);
+            g.add_nodes(["a", "b", "c", "d"]).unwrap();
+            let limit = if directed { 7 } else { 3 };
+            for (u, v) in [
+                ("a", "d"),
+                ("b", "a"),
+                ("b", "c"),
+                ("b", "d"),
+                ("c", "a"),
+                ("c", "b"),
+                ("c", "d"),
+            ]
+            .into_iter()
+            .take(limit)
+            {
+                g.add_edge(u, v, 1).unwrap();
+            }
+            let s = g.commit("fits");
+            assert_eq!(Network::new(&s.frozen(), 7).unwrap().ends.len(), limit);
+            g.add_edge("d", if directed { "a" } else { "c" }, 1)
+                .unwrap();
+            let s = g.commit("too many arcs");
+            assert!(matches!(
+                Network::new(&s.frozen(), 7),
+                Err(Error::LimitExceeded(_))
+            ));
+            let first = if directed { u32::MAX } else { u32::MAX / 2 };
+            assert_eq!(
+                edge_position(first as usize - 1, directed, u32::MAX).unwrap(),
+                first - 1
+            );
+            assert!(matches!(
+                edge_position(first as usize, directed, u32::MAX),
+                Err(Error::LimitExceeded(_))
+            ));
+        }
+    }
 }

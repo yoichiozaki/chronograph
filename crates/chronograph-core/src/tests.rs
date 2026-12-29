@@ -4433,3 +4433,25 @@ fn extracting_a_cycle_examines_each_arc_at_most_once() {
         assert_eq!(s.edge_count(), k * (k + 1));
     }
 }
+
+#[test]
+fn attributed_content_diff_has_logarithmic_bucket_cost_per_edge() {
+    use crate::graph::work::{ATTRIBUTE_MAPS_COMPARED as COMPARED, take};
+    for n in [9usize, 33, 65] {
+        let mut g = Graph::directed();
+        let ids: Vec<_> = (0..n).map(|i| i.to_string()).collect();
+        g.add_nodes(ids.iter().map(String::as_str)).unwrap();
+        for u in &ids {
+            for v in &ids {
+                g.add_edge(u, v, 1).unwrap();
+                g.set_edge_attr(u, v, "a", 0).unwrap();
+            }
+        }
+        let s = g.commit("");
+        let t = Snapshot::from_bytes(&s.to_bytes()).unwrap();
+        take(&COMPARED);
+        assert!(diff_by_content(&s, &t).unwrap().is_empty());
+        let per_edge = n.ilog2() as usize + 2;
+        assert!(take(&COMPARED) <= 2 * n * n * per_edge);
+    }
+}
