@@ -1,0 +1,43 @@
+name: Copilot setup steps
+
+# What a cloud agent finds installed when it begins to work. By itself this runs only if the file changes.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/copilot-setup-steps.yml
+
+permissions:
+  contents: read
+
+jobs:
+  # The agents look for a job with this name.
+  copilot-setup-steps:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.14.0"
+          enable-cache: false
+      - name: Install pinned Rust toolchain (rust-toolchain.toml)
+        run: rustup toolchain install && rustup target add wasm32-unknown-unknown && rustup show active-toolchain
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: agents
+      - name: What the Python tests compare with
+        run: uv venv --python 3.13 build/devvenv && uv pip install --python build/devvenv -r requirements-test.txt
+      - name: A debug build of the engine and of the Python package
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
+        run: |
+          cargo fetch --locked
+          build/devvenv/bin/python scripts/dev_python.py -c "import chronograph; print(chronograph.__version__)"
