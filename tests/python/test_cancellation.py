@@ -134,6 +134,24 @@ class Timeouts(unittest.TestCase):
                 self.assertLess(time.monotonic() - begin, 0.1 + SOON)
                 self.assertTrue(caught.exception.timed_out and token.timed_out and token.cancelled)
 
+    def test_alignment_stops_during_one_name_comparison(self) -> None:
+        def labelled(side: str, label: str) -> cg.Snapshot:
+            return rdf.parse(
+                f'<http://{side}/x> a <{rdf.OWL}Class> ; <{rdf.RDFS}label> "{label}" .', "turtle"
+            )
+
+        def words(prefix: str) -> str:
+            return " ".join(prefix + "".join(w) for w in itertools.product("abcdefghijklmnop", repeat=3)) + " z"
+
+        repeated = "a" * 20000
+        for a, b in [(repeated, repeated + "b"), (words("k"), words("m"))]:
+            with self.subTest(length=len(a)):
+                left, right = labelled("a", a), labelled("b", b)
+                start = time.monotonic()
+                with self.assertRaises(cg.ComputationTimeoutError), cg.cancellation(timeout=0.1):
+                    ontology.align(left, right)
+                self.assertLess(time.monotonic() - start, 1.0)
+
     def test_one_token_stops_calls_in_any_number_of_threads(self) -> None:
         token = cg.CancellationToken()
         ends: dict[str, BaseException | None] = {}

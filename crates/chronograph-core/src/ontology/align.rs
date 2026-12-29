@@ -361,14 +361,17 @@ pub fn isub(a: &str, b: &str) -> f64 {
     loop {
         // The longest common substring (first in x, then in y).
         let mut best = (0usize, 0usize, 0usize);
-        for i in 0..x.len() {
-            for j in 0..y.len() {
-                let mut k = 0;
-                while i + k < x.len() && j + k < y.len() && x[i + k] == y[j + k] {
-                    k += 1;
-                }
+        let mut row = vec![0usize; y.len()];
+        for (i, a) in x.iter().enumerate() {
+            cancel::poll_by(y.len());
+            // Lengths ending here, keeping the previous row's diagonal before overwriting it.
+            let mut diagonal = 0;
+            for (j, b) in y.iter().enumerate() {
+                let k = if a == b { diagonal + 1 } else { 0 };
+                diagonal = row[j];
+                row[j] = k;
                 if k > best.0 {
-                    best = (k, i, j);
+                    best = (k, i + 1 - k, j + 1 - k);
                 }
             }
         }
@@ -744,6 +747,7 @@ fn soft_similarity(x: &[String], y: &[String], w: &HashMap<String, f64>) -> f64 
     let one_way = |a: &[String], b: &[String]| {
         let (mut num, mut den) = (0.0, 0.0);
         for t in a {
+            cancel::poll();
             let best = b.iter().map(|u| token_match(t, u)).fold(0.0, f64::max);
             num += weight(t) * best;
             den += weight(t);
