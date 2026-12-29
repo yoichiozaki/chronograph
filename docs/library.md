@@ -128,7 +128,7 @@ Notation below: `n` nodes, `m` edges, `k` the size of a chosen subset, `Δ` the 
 
 | Function | Method | Cost |
 |---|---|---|
-| `bfs`, `dfs` | Versioned-API traversals (also `chronograph.bfs`/`dfs`) on the persistent adjacency, not the compressed view | `O(N + n h + m)` ([dense marks and trie walks](algorithms.md#traversals)) |
+| `bfs`, `dfs` | Versioned-API traversals (also `chronograph.bfs`/`dfs`) on the persistent adjacency, not the compressed view | `O(n h + m)` ([marks and trie walks](algorithms.md#traversals)) |
 | `bfs_edges`, `bfs_layers`, `bfs_predecessors`, `bfs_successors` | Breadth-first search with NetworkX's `depth_limit`, `reverse` and multi-source semantics | `O(n + m)` |
 | `dfs_edges`, `dfs_preorder_nodes`, `dfs_postorder_nodes`, `dfs_predecessors`, `dfs_successors` | Iterative depth-first search (NetworkX depth semantics: a start node is always expanded, so `depth_limit=0` gives what 1 gives) | `O(n + m)` |
 | `descendants`, `ancestors`, `has_path`, `node_connected_component` | Reachability | `O(n + m)` |
@@ -137,7 +137,7 @@ Notation below: `n` nodes, `m` edges, `k` the size of a chosen subset, `Δ` the 
 
 | Function | Method | Cost |
 |---|---|---|
-| `shortest_path`, `shortest_path_length` | Dijkstra on a binary heap with a push per strict improvement (`weighted=False`: BFS), early exit at the target. A weighted `shortest_path` reads the [persistent adjacency](#compressed-adjacency-rust) | `O((n + m) log n)`, for a weighted `shortest_path` `O(bound)` more; BFS `O(n + m)` |
+| `shortest_path`, `shortest_path_length` | Dijkstra on a binary heap with a push per strict improvement (`weighted=False`: BFS), early exit at the target. A weighted `shortest_path` reads the [persistent adjacency](#compressed-adjacency-rust) | `O((n + m) log n)`; BFS `O(n + m)` |
 | `single_source_shortest_path_length`, `single_target_shortest_path_length`, `multi_source_shortest_path_length` | One search, with `cutoff` | `O((n + m) log n)`; BFS `O(n + m)` |
 | `single_source_shortest_path` | One search, then every path built from the tree | the search + the total path length `L` (`Θ(n^2)` on a path graph) |
 | `bidirectional_dijkstra` | Bidirectional Dijkstra | `O((n + m) log n)` |
@@ -589,8 +589,10 @@ except those of the versioned API; `linear_sum_assignment` and the generators ta
 - `bfs`, `dfs`, a weighted `shortest_path`, `strongly_connected_components`, `topological_sort`,
   `minimum_spanning_forest`, `bridges`, `articulation_points` and `dominator_tree` read the
   persistent adjacency. A single query on a new version so costs no view, but every call fills arrays
-  with a slot for each handle below the version's [`bound`](algorithms.md), which is larger than `n`
-  if the version uses few of its lineage's IDs: `O(bound)` time and memory on top of the costs above.
+  with a value for each node, `O(n + m)` time and memory. Like the index of the view, they do not
+  grow with the IDs of a lineage of which the version uses few
+  ([scratch arrays](algorithms.md#algorithms-correctness-and-complexity)); each adjacency entry
+  then costs a binary search among the `n` nodes.
 - `pagerank` and `label_propagation` make arrays of their own in ID order on every call, in the time
   that building the view takes.
 

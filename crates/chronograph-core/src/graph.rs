@@ -25,6 +25,7 @@ use crate::lookup::{self, Kind, Lookups};
 use crate::once::Once;
 use crate::pvec::{CopyStats, PVec, Slot};
 use crate::sha256::{Sha256, hex};
+use crate::slots::{NodeRanks, PerNode, Slots};
 use crate::symbols::{Claims, Handle, MAX_HANDLES, NamesView, SymbolTable};
 use crate::version::{
     CommitDelta, EdgeAttrChange, EdgeChange, Lineage, NodeAttrChange, NodeChange, Own, VersionId,
@@ -2651,16 +2652,24 @@ impl Snapshot {
         self.inner.state.ranks(&self.inner.lineage.symbols, compute)
     }
 
-    /// Ranks of this version's nodes in ID order, by handle: the lineage's table, or one of this
-    /// version's nodes only (other handles have rank 0) where computing that is not worth it.
-    /// `O(n log n)` plus the table's `O(bound)` slots, for callers with arrays of that size.
-    pub(crate) fn node_ranks(&self) -> Arc<[u32]> {
-        self.tie_ranks(true).unwrap_or_else(|| {
-            let mut ranks = vec![0u32; self.inner.state.bound];
+    /// The table of [`Snapshot::tie_ranks`] for these slots.
+    pub(crate) fn known_ranks<S: Slots>(&self, slots: S, compute: bool) -> Option<NodeRanks<S>> {
+        let table = self.tie_ranks(compute)?;
+        let values = slots.select(table);
+        Some(PerNode { slots, values })
+    }
+
+    /// Ranks of this version's nodes in ID order: from the lineage's table, or of this version's
+    /// nodes only (other handles have rank 0) where computing that is not worth it. `O(n log n)`
+    /// plus the slots.
+    pub(crate) fn node_ranks<S: Slots>(&self, slots: S) -> NodeRanks<S> {
+        self.known_ranks(slots, true).unwrap_or_else(|| {
+            let mut ranks = slots.array(0u32);
             for (rank, h) in self.sorted_handles(&self.names()).into_iter().enumerate() {
-                ranks[h as usize] = rank as u32;
+                ranks[h] = rank as u32;
             }
-            ranks.into()
+            let values = ranks.values.into();
+            PerNode { slots, values }
         })
     }
 
@@ -3444,7 +3453,7 @@ mod tests {
             pub(crate) static ENDPOINT_SEARCHES: Cell<usize> = const { Cell::new(0) };
             /// Slots of the maps from handles to the node indexes of dense views.
             pub(crate) static INDEX_SLOTS: Cell<usize> = const { Cell::new(0) };
-            /// Parent or preorder slots initialized by static forest and dominator builds.
+            /// Slots of the scratch arrays with a value for each node ([`crate::slots`]).
             pub(crate) static HANDLE_SLOTS: Cell<usize> = const { Cell::new(0) };
             /// Slots of the dense arrays that bulk node insertions build tries from.
             pub(crate) static DENSE_NODE_SLOTS: Cell<usize> = const { Cell::new(0) };

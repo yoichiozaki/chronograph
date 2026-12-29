@@ -12,6 +12,7 @@ use crate::adjacency::NeighborIter;
 use crate::cancel::{self, Ticker};
 use crate::error::{Error, Result};
 use crate::graph::{GraphState, Snapshot};
+use crate::slots::{PerNode, Slots, with_slots};
 use crate::symbols::{Handle, NO_HANDLE};
 
 const UNVISITED: u32 = u32::MAX;
@@ -30,43 +31,43 @@ pub(crate) trait TarjanMarks {
     fn pop(&mut self, h: Handle);
 }
 
-/// Marks in dense arrays (whole-graph runs).
-pub(crate) struct DenseMarks {
-    index: Vec<u32>,
-    low: Vec<u32>,
-    on_stack: Vec<bool>,
+/// Marks in arrays (whole-graph runs).
+struct DenseMarks<S> {
+    index: PerNode<S, Vec<u32>>,
+    low: PerNode<S, Vec<u32>>,
+    on_stack: PerNode<S, Vec<bool>>,
 }
 
-impl DenseMarks {
-    pub(crate) fn new(bound: usize) -> Self {
+impl<S: Slots> DenseMarks<S> {
+    fn new(slots: S) -> Self {
         DenseMarks {
-            index: vec![UNVISITED; bound],
-            low: vec![0; bound],
-            on_stack: vec![false; bound],
+            index: slots.array(UNVISITED),
+            low: slots.array(0),
+            on_stack: slots.array(false),
         }
     }
 }
 
-impl TarjanMarks for DenseMarks {
+impl<S: Slots> TarjanMarks for DenseMarks<S> {
     fn index(&self, h: Handle) -> u32 {
-        self.index[h as usize]
+        self.index[h]
     }
     fn low(&self, h: Handle) -> u32 {
-        self.low[h as usize]
+        self.low[h]
     }
     fn on_stack(&self, h: Handle) -> bool {
-        self.on_stack[h as usize]
+        self.on_stack[h]
     }
     fn visit(&mut self, h: Handle, index: u32) {
-        self.index[h as usize] = index;
-        self.low[h as usize] = index;
-        self.on_stack[h as usize] = true;
+        self.index[h] = index;
+        self.low[h] = index;
+        self.on_stack[h] = true;
     }
     fn set_low(&mut self, h: Handle, low: u32) {
-        self.low[h as usize] = low;
+        self.low[h] = low;
     }
     fn pop(&mut self, h: Handle) {
-        self.on_stack[h as usize] = false;
+        self.on_stack[h] = false;
     }
 }
 
@@ -156,9 +157,10 @@ pub(crate) fn tarjan(
 pub fn strongly_connected_components(snapshot: &Snapshot) -> Vec<Vec<Arc<str>>> {
     let state = snapshot.state();
     let names = snapshot.names();
-    let mut marks = DenseMarks::new(state.bound);
     let roots = state.nodes.iter().map(|(h, _)| h as Handle);
-    let comps = tarjan(state, roots, |_, _| true, &mut marks, &mut 0);
+    let comps = with_slots!(state, slots => {
+        tarjan(state, roots, |_, _| true, &mut DenseMarks::new(slots), &mut 0)
+    });
     let mut out: Vec<Vec<Arc<str>>> = comps
         .into_iter()
         .map(|comp| {
@@ -192,17 +194,22 @@ pub fn topological_sort(snapshot: &Snapshot) -> Result<Vec<Arc<str>>> {
     if !snapshot.is_directed() {
         return Err(Error::RequiresDirected);
     }
+    with_slots!(snapshot.state(), slots => topological_sort_in(slots, snapshot))
+}
+
+fn topological_sort_in(slots: impl Slots, snapshot: &Snapshot) -> Result<Vec<Arc<str>>> {
     let state = snapshot.state();
     let names = snapshot.names();
-    let ranks = snapshot.node_ranks();
-    let mut indegree = vec![0usize; state.bound];
+    let ranks = snapshot.node_ranks(slots);
+    let mut indegree = slots.array(0usize);
     let mut heap = BinaryHeap::new();
     let ticker = Ticker::new();
     for (h, _) in state.nodes.iter() {
         ticker.tick();
-        indegree[h] = state.inc(h as Handle).len();
+        let h = h as Handle;
+        indegree[h] = state.inc(h).len();
         if indegree[h] == 0 {
-            heap.push(Reverse((ranks[h], h as Handle)));
+            heap.push(Reverse((ranks[h], h)));
         }
     }
     let mut order = Vec::with_capacity(state.node_count());
@@ -210,10 +217,10 @@ pub fn topological_sort(snapshot: &Snapshot) -> Result<Vec<Arc<str>>> {
         ticker.tick();
         order.push(x);
         for a in state.out(x) {
-            let d = &mut indegree[a.node as usize];
+            let d = &mut indegree[a.node];
             *d -= 1;
             if *d == 0 {
-                heap.push(Reverse((ranks[a.node as usize], a.node)));
+                heap.push(Reverse((ranks[a.node], a.node)));
             }
         }
     }
@@ -226,15 +233,15 @@ pub fn topological_sort(snapshot: &Snapshot) -> Result<Vec<Arc<str>>> {
         .nodes
         .iter()
         .map(|(h, _)| h as Handle)
-        .filter(|&h| indegree[h as usize] > 0)
-        .min_by_key(|&h| ranks[h as usize])
+        .filter(|&h| indegree[h] > 0)
+        .min_by_key(|&h| ranks[h])
         .expect("a cycle leaves nodes behind");
-    let mut position = vec![NO_HANDLE; state.bound];
+    let mut position = slots.array(NO_HANDLE);
     let mut walk = Vec::new();
     let mut x = start;
-    while position[x as usize] == NO_HANDLE {
+    while position[x] == NO_HANDLE {
         ticker.tick();
-        position[x as usize] = walk.len() as Handle;
+        position[x] = walk.len() as Handle;
         walk.push(x);
         x = state
             .inc(x)
@@ -243,12 +250,12 @@ pub fn topological_sort(snapshot: &Snapshot) -> Result<Vec<Arc<str>>> {
             .find(|&p| {
                 #[cfg(test)]
                 crate::graph::work::add(&crate::graph::work::CYCLE_PROBES, 1);
-                indegree[p as usize] > 0
+                indegree[p] > 0
             })
             .expect("remaining nodes have a remaining predecessor");
     }
     // `walk` follows arcs backwards; the cycle is its suffix from `x`, reversed.
-    let mut cycle: Vec<String> = walk[position[x as usize] as usize..]
+    let mut cycle: Vec<String> = walk[position[x] as usize..]
         .iter()
         .rev()
         .map(|&h| names.get(h).to_string())
@@ -260,9 +267,8 @@ pub fn topological_sort(snapshot: &Snapshot) -> Result<Vec<Arc<str>>> {
 /// Minimum spanning forest of an undirected graph (Kruskal). Edges of equal weight are taken in
 /// `(u, v)` ID order, which makes the forest unique. Returns `(u, v, weight)` with `u <= v`,
 /// sorted by `(u, v)`; self-loops never belong to a forest. `RequiresUndirected` for directed
-/// graphs. Scans all `n` nodes and initializes `bound` parents, where `bound` is one past
-/// the highest handle in the version's history. Allow `O(bound + n log n)` for uncached
-/// ID ranks and `O(m log m)` for sorting and processing the edges.
+/// graphs. `O(n log n)` for uncached ID ranks and `O(m log m)` for sorting and processing the
+/// edges, also in a small version of a history with many names.
 ///
 /// ```
 /// use chronograph_core::{Graph, minimum_spanning_forest};
@@ -279,26 +285,31 @@ pub fn minimum_spanning_forest(snapshot: &Snapshot) -> Result<Vec<WeightedEdge>>
     if snapshot.is_directed() {
         return Err(Error::RequiresUndirected);
     }
+    Ok(with_slots!(snapshot.state(), slots => kruskal(slots, snapshot)))
+}
+
+fn kruskal(slots: impl Slots, snapshot: &Snapshot) -> Vec<WeightedEdge> {
     let state = snapshot.state();
     let names = snapshot.names();
-    let ranks = snapshot.node_ranks();
-    let mut edges: Vec<(u64, u32, u32, Handle, Handle)> = Vec::with_capacity(state.edge_count);
+    let ranks = snapshot.node_ranks(slots).values;
+    // From here on, nodes are slots.
+    let mut edges: Vec<(u64, u32, u32, u32, u32)> = Vec::with_capacity(state.edge_count);
     let ticker = Ticker::new();
     for (h, _) in state.nodes.iter() {
         ticker.tick();
-        let u = h as Handle;
-        for a in state.out(u) {
-            let (ru, rv) = (ranks[u as usize], ranks[a.node as usize]);
+        let u = slots.at(h as Handle);
+        for a in state.out(h as Handle) {
+            let v = slots.at(a.node);
+            let (ru, rv) = (ranks[u], ranks[v]);
             if ru < rv {
-                edges.push((a.weight(), ru, rv, u, a.node));
+                edges.push((a.weight(), ru, rv, u as u32, v as u32));
             }
         }
     }
     cancel::sort(&mut edges);
-    let mut parent: Vec<Handle> = (0..state.bound as Handle).collect();
-    #[cfg(test)]
-    crate::graph::work::add(&crate::graph::work::HANDLE_SLOTS, parent.len());
-    fn root(parent: &mut [Handle], mut x: Handle) -> Handle {
+    let mut parent = slots.array(0u32).values;
+    (0..).zip(&mut parent).for_each(|(slot, p)| *p = slot);
+    fn root(parent: &mut [u32], mut x: u32) -> u32 {
         while parent[x as usize] != x {
             let up = parent[parent[x as usize] as usize];
             parent[x as usize] = up;
@@ -312,22 +323,26 @@ pub fn minimum_spanning_forest(snapshot: &Snapshot) -> Result<Vec<WeightedEdge>>
         let (ru, rv) = (root(&mut parent, u), root(&mut parent, v));
         if ru != rv {
             parent[ru as usize] = rv;
-            forest.push((names.arc(u), names.arc(v), w));
+            let [u, v] = [u, v].map(|slot| names.arc(slots.handle(slot as usize)));
+            forest.push((u, v, w));
         }
     }
     cancel::sort_by(&mut forest, |a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
-    Ok(forest)
+    forest
 }
 
 /// Low-link DFS of an undirected graph: bridges (as handle pairs) and articulation points.
 /// Iterative; self-loops are ignored and, the graph being simple, the edge back to the DFS
 /// parent is skipped by endpoint.
 fn low_links(snapshot: &Snapshot) -> (Vec<(Handle, Handle)>, Vec<Handle>) {
+    with_slots!(snapshot.state(), slots => low_links_in(slots, snapshot))
+}
+
+fn low_links_in(slots: impl Slots, snapshot: &Snapshot) -> (Vec<(Handle, Handle)>, Vec<Handle>) {
     let state = snapshot.state();
-    let n = state.bound;
-    let mut disc = vec![UNVISITED; n];
-    let mut low = vec![0u32; n];
-    let mut cut = vec![false; n];
+    let mut disc = slots.array(UNVISITED);
+    let mut low = slots.array(0u32);
+    let mut cut = slots.array(false);
     let mut bridges = Vec::new();
     let mut time = 0u32;
     // Frames: (vertex, DFS parent, neighbors still to visit).
@@ -335,11 +350,11 @@ fn low_links(snapshot: &Snapshot) -> (Vec<(Handle, Handle)>, Vec<Handle>) {
     let ticker = Ticker::new();
     for (root, _) in state.nodes.iter() {
         let root = root as Handle;
-        if disc[root as usize] != UNVISITED {
+        if disc[root] != UNVISITED {
             continue;
         }
-        disc[root as usize] = time;
-        low[root as usize] = time;
+        disc[root] = time;
+        low[root] = time;
         time += 1;
         let mut root_children = 0;
         frames.push((root, NO_HANDLE, state.out(root).iter()));
@@ -350,22 +365,22 @@ fn low_links(snapshot: &Snapshot) -> (Vec<(Handle, Handle)>, Vec<Handle>) {
                 if w == v || w == parent {
                     continue;
                 }
-                if disc[w as usize] == UNVISITED {
-                    disc[w as usize] = time;
-                    low[w as usize] = time;
+                if disc[w] == UNVISITED {
+                    disc[w] = time;
+                    low[w] = time;
                     time += 1;
                     if v == root {
                         root_children += 1;
                     }
                     frames.push((w, v, state.out(w).iter()));
                 } else {
-                    low[v as usize] = low[v as usize].min(disc[w as usize]);
+                    low[v] = low[v].min(disc[w]);
                 }
                 continue;
             }
             frames.pop();
             if parent != NO_HANDLE {
-                let (p, c) = (parent as usize, v as usize);
+                let (p, c) = (parent, v);
                 low[p] = low[p].min(low[c]);
                 if low[c] > disc[p] {
                     bridges.push((parent, v));
@@ -376,10 +391,13 @@ fn low_links(snapshot: &Snapshot) -> (Vec<(Handle, Handle)>, Vec<Handle>) {
             }
         }
         if root_children >= 2 {
-            cut[root as usize] = true;
+            cut[root] = true;
         }
     }
-    let points = (0..n as Handle).filter(|&h| cut[h as usize]).collect();
+    let points = (0..slots.count())
+        .filter(|&slot| cut.values[slot])
+        .map(|slot| slots.handle(slot))
+        .collect();
     (bridges, points)
 }
 
@@ -445,9 +463,8 @@ pub fn articulation_points(snapshot: &Snapshot) -> Result<Vec<Arc<str>>> {
 /// through `d`; the immediate dominator is the closest strict dominator, so the pairs form the
 /// dominator tree rooted at `root`. Returns `(node, immediate dominator)` sorted by node,
 /// without `root` and without unreachable nodes. Arcs are followed in their direction; on an
-/// undirected graph every edge is usable both ways. The tree is unique. `O(bound + m log n)`:
-/// even if only the root is reachable, preorder numbers are initialized up to `bound`, one
-/// past the highest handle in the version's history.
+/// undirected graph every edge is usable both ways. The tree is unique. `O(n + m log n)`:
+/// even if only the root is reachable, a preorder number is initialized for every node.
 ///
 /// ```
 /// use chronograph_core::{Graph, dominator_tree};
@@ -462,16 +479,18 @@ pub fn articulation_points(snapshot: &Snapshot) -> Result<Vec<Arc<str>>> {
 /// ```
 pub fn dominator_tree(snapshot: &Snapshot, root: &str) -> Result<Vec<(Arc<str>, Arc<str>)>> {
     let r = snapshot.resolve(root)?;
+    Ok(with_slots!(snapshot.state(), slots => lengauer_tarjan(slots, snapshot, r)))
+}
+
+fn lengauer_tarjan(slots: impl Slots, snapshot: &Snapshot, r: Handle) -> Vec<(Arc<str>, Arc<str>)> {
     let state = snapshot.state();
     let directed = snapshot.is_directed();
     let names = snapshot.names();
     // DFS preorder numbering from 1; 0 means unreachable (and "no ancestor" below).
-    let mut dfn = vec![0u32; state.bound];
-    #[cfg(test)]
-    crate::graph::work::add(&crate::graph::work::HANDLE_SLOTS, dfn.len());
+    let mut dfn = slots.array(0u32);
     let mut vertex: Vec<Handle> = vec![NO_HANDLE];
     let mut parent: Vec<u32> = vec![0];
-    dfn[r as usize] = 1;
+    dfn[r] = 1;
     vertex.push(r);
     parent.push(0);
     let mut frames: Vec<(Handle, NeighborIter<'_>)> = vec![(r, state.out(r).iter())];
@@ -480,10 +499,10 @@ pub fn dominator_tree(snapshot: &Snapshot, root: &str) -> Result<Vec<(Arc<str>, 
         ticker.tick();
         if let Some(a) = neighbors.next() {
             let w = a.node;
-            if dfn[w as usize] == 0 {
-                dfn[w as usize] = vertex.len() as u32;
+            if dfn[w] == 0 {
+                dfn[w] = vertex.len() as u32;
                 vertex.push(w);
-                parent.push(dfn[v as usize]);
+                parent.push(dfn[v]);
                 frames.push((w, state.out(w).iter()));
             }
             continue;
@@ -521,7 +540,7 @@ pub fn dominator_tree(snapshot: &Snapshot, root: &str) -> Result<Vec<(Arc<str>, 
         let h = vertex[w];
         let preds = if directed { state.inc(h) } else { state.out(h) };
         for a in preds {
-            let v = dfn[a.node as usize];
+            let v = dfn[a.node];
             if v == 0 {
                 continue;
             }
@@ -551,5 +570,5 @@ pub fn dominator_tree(snapshot: &Snapshot, root: &str) -> Result<Vec<(Arc<str>, 
         .map(|w| (names.arc(vertex[w]), names.arc(vertex[idom[w] as usize])))
         .collect();
     out.sort_unstable();
-    Ok(out)
+    out
 }

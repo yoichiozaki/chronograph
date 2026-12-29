@@ -16,6 +16,7 @@ use std::sync::Arc;
 use crate::cancel::Ticker;
 use crate::error::{Error, Result};
 use crate::graph::{GraphState, Snapshot};
+use crate::slots;
 use crate::symbols::Handle;
 use crate::version::Lineage;
 
@@ -67,7 +68,7 @@ fn dense_scans_do_not_search_each_pair() {
 
 /// Node indexes by handle: an array over all handles below the bound or, where that would be much
 /// larger than the view itself (a small branch after a sibling interned many IDs), the nodes'
-/// handles in ascending order for binary search. Either way its size is `O(n + m)`: 4 bytes per slot
+/// handles in ascending order for binary search ([`slots::dense`]). Either way its size is `O(n + m)`: 4 bytes per slot
 /// of the array, 8 per node in the list. The [`Rows`] keep it, for queries that look nodes up.
 #[derive(Debug)]
 pub(crate) enum HandleIndex {
@@ -75,14 +76,11 @@ pub(crate) enum HandleIndex {
     Sorted(Vec<(Handle, u32)>),
 }
 
-/// The array has at most this many slots per node and edge.
-const SLOTS_PER_ELEMENT: usize = 16;
-
 impl HandleIndex {
     /// The index of a view whose node `i` is `handles[i]`, for a version with the given number of
     /// edges and handle bound.
     pub(crate) fn new(handles: &[Handle], edges: usize, bound: usize) -> HandleIndex {
-        let array = bound <= SLOTS_PER_ELEMENT.saturating_mul(handles.len() + edges);
+        let array = slots::dense(handles.len(), edges, bound);
         #[cfg(test)]
         crate::graph::work::add(
             &crate::graph::work::INDEX_SLOTS,

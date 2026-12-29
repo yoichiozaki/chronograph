@@ -52,6 +52,7 @@ use crate::error::{Error, Result};
 use crate::graph::{GraphState, Snapshot};
 use crate::order::{IdOrder, budget};
 use crate::pvec::{CopyStats, PVec, Slot};
+use crate::slots::{Slots, with_slots};
 use crate::sssp::{UpdateMode, UpdatePolicy, classify};
 use crate::structure::WeightedEdge;
 use crate::symbols::{Handle, NO_HANDLE};
@@ -662,27 +663,39 @@ impl SpanningForest {
 
     /// Kruskal's algorithm as in [`crate::minimum_spanning_forest`], then every tree rooted at
     /// the middle of a longest path (three breadth-first searches over the forest).
-    fn full(snapshot: &Snapshot, policy: UpdatePolicy, mut stats: SpanningForestStats) -> Self {
+    fn full(snapshot: &Snapshot, policy: UpdatePolicy, stats: SpanningForestStats) -> Self {
+        with_slots!(snapshot.state(), slots => Self::full_in(slots, snapshot, policy, stats))
+    }
+
+    fn full_in(
+        slots: impl Slots,
+        snapshot: &Snapshot,
+        policy: UpdatePolicy,
+        mut stats: SpanningForestStats,
+    ) -> Self {
         let state = snapshot.state();
-        let n = state.bound;
-        let ranks = snapshot.node_ranks();
-        let mut sorted: Vec<(u64, u32, u32, Handle, Handle)> = Vec::with_capacity(state.edge_count);
+        let n = slots.count();
+        let ranks = snapshot.node_ranks(slots).values;
+        // From here on, nodes are slots.
+        let mut sorted: Vec<(u64, u32, u32, u32, u32)> = Vec::with_capacity(state.edge_count);
         let ticker = Ticker::new();
         for (h, _) in state.nodes.iter() {
             ticker.tick();
-            let u = h as Handle;
-            let adj = state.out(u);
+            let u = slots.at(h as Handle);
+            let adj = state.out(h as Handle);
             stats.scanned_edges += adj.len() as u64;
             for a in adj {
-                let (ru, rv) = (ranks[u as usize], ranks[a.node as usize]);
+                let v = slots.at(a.node);
+                let (ru, rv) = (ranks[u], ranks[v]);
                 if ru < rv {
-                    sorted.push((a.weight(), ru, rv, u, a.node));
+                    sorted.push((a.weight(), ru, rv, u as u32, v as u32));
                 }
             }
         }
         cancel::sort(&mut sorted);
-        let mut dsu: Vec<Handle> = (0..n as Handle).collect();
-        fn root(dsu: &mut [Handle], mut x: Handle) -> Handle {
+        let mut dsu = slots.array(0u32).values;
+        (0..).zip(&mut dsu).for_each(|(slot, p)| *p = slot);
+        fn root(dsu: &mut [u32], mut x: u32) -> u32 {
             while dsu[x as usize] != x {
                 let up = dsu[dsu[x as usize] as usize];
                 dsu[x as usize] = up;
@@ -690,7 +703,7 @@ impl SpanningForest {
             }
             x
         }
-        let mut forest: Vec<(Handle, Handle, u64)> = Vec::new();
+        let mut forest: Vec<(u32, u32, u64)> = Vec::new();
         let mut total = 0u128;
         for (w, _, _, u, v) in sorted {
             ticker.tick();
@@ -719,11 +732,11 @@ impl SpanningForest {
             adj[fill[v as usize]] = (u, w);
             fill[v as usize] += 1;
         }
-        let tree = |x: Handle| &adj[start[x as usize]..start[x as usize + 1]];
+        let tree = |x: u32| &adj[start[x as usize]..start[x as usize + 1]];
         // Breadth-first order from `s` within its tree, with each node's predecessor.
-        let mut mark = vec![false; n];
-        let mut via = vec![NO_HANDLE; n];
-        let mut bfs = |s: Handle, order: &mut Vec<Handle>, via: &mut [Handle]| {
+        let mut mark = slots.array(false).values;
+        let mut via = slots.array(NO_HANDLE).values;
+        let mut bfs = |s: u32, order: &mut Vec<u32>, via: &mut [u32]| {
             order.clear();
             order.push(s);
             mark[s as usize] = true;
@@ -743,13 +756,14 @@ impl SpanningForest {
                 mark[x as usize] = false;
             }
         };
-        let mut links = vec![Link::vacant(); n];
+        let mut links = slots.array(Link::vacant());
         let mut order = Vec::new();
         // Trees are visited from their smallest ID, so the rooting does not depend on handles.
         for s in snapshot.nodes_by_id() {
-            if !links[s as usize].is_vacant() {
+            if !links[s].is_vacant() {
                 continue;
             }
+            let s = slots.at(s) as u32;
             bfs(s, &mut order, &mut via);
             let far = *order.last().expect("the start is in its tree");
             bfs(far, &mut order, &mut via);
@@ -765,7 +779,7 @@ impl SpanningForest {
                 end = via[end as usize];
             }
             bfs(end, &mut order, &mut via);
-            links[end as usize] = Link::root(end);
+            links.values[end as usize] = Link::root(slots.handle(end as usize));
             for &x in &order[1..] {
                 let p = via[x as usize];
                 let w = tree(x)
@@ -773,14 +787,14 @@ impl SpanningForest {
                     .find(|&&(y, _)| y == p)
                     .expect("forest edge to the predecessor")
                     .1;
-                links[x as usize] = Link::to(p, w);
+                links.values[x as usize] = Link::to(slots.handle(p as usize), w);
             }
         }
         SpanningForest {
             inner: Arc::new(ForestInner {
                 snapshot: snapshot.clone(),
                 policy,
-                links: PVec::from_dense(&links),
+                links: links.into_trie(),
                 edges: forest.len(),
                 total,
                 stats: Arc::new(stats),

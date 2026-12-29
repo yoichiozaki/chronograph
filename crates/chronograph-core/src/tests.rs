@@ -1801,7 +1801,7 @@ fn the_index_by_handle_has_at_most_16_slots_per_node_and_edge() {
 }
 
 #[test]
-fn a_weighted_shortest_path_builds_no_view_but_labels_every_handle() {
+fn a_weighted_shortest_path_builds_no_view_and_labels_no_other_names() {
     let mut g = Graph::directed();
     g.add_node("a").unwrap();
     let base = g.commit("one node");
@@ -1815,8 +1815,10 @@ fn a_weighted_shortest_path_builds_no_view_but_labels_every_handle() {
         Some(vec!["a".into(), "b".into()])
     );
     assert!(s.frozen_if_built().is_none());
-    let labels = algo::dijkstra_dense(&s, 0, None, false, false, &mut Default::default());
-    assert_eq!((s.node_count(), labels.unwrap().len()), (2, 302));
+    let handles = crate::slots::few(s.state()).unwrap();
+    let slots = crate::slots::Few(&handles, s.state().bound);
+    let labels = algo::dijkstra_dense(slots, &s, 0, None, false, false, &mut Default::default());
+    assert_eq!((s.state().bound, labels.unwrap().values.len()), (302, 2));
     algorithms::shortest_path_length(&s, "a", "b", true).unwrap();
     assert_eq!(s.frozen_if_built().unwrap().n(), 2);
 }
@@ -1883,6 +1885,152 @@ fn versions_with_scattered_handles_give_the_results_of_a_compacted_copy() {
         let text = "MATCH (a)-[e]-(b) RETURN id(a), id(b)";
         let rows = |s: &Snapshot| query(s, text, &Default::default()).unwrap();
         assert_eq!(rows(&s), rows(&compact));
+    }
+}
+
+/// The answers and statistics of everything that keeps values by handle in scratch arrays: on `s`,
+/// and of the indexes brought from there to `later`.
+fn answers_with_scratch_arrays(s: &Snapshot, later: &Snapshot) -> Vec<String> {
+    let mut out = Vec::new();
+    let policy = UpdatePolicy::Dynamic;
+    macro_rules! index {
+        ($build:expr, $i:ident => $answer:expr) => {
+            let built = $build.unwrap();
+            for $i in [&built, &built.at(later).unwrap()] {
+                out.push(format!("{:?} {:?}", $answer, $i.stats()));
+            }
+        };
+    }
+    for id in ["m", "é"] {
+        out.push(format!("{:?} {:?}", bfs(s, id), dfs(s, id)));
+        out.push(format!(
+            "{:?} {:?}",
+            shortest_path(s, "m", id),
+            dominator_tree(s, id)
+        ));
+        let options = SsspOptions::new().with_policy(policy);
+        index!(ShortestPaths::build_with(s, id, options), i => (i.distances(), i.tree()));
+        index!(Dominators::build_with(s, id, policy), i => i.tree());
+    }
+    index!(MaxFlow::build_with(s, "m", "é", policy), i => (i.value(), i.source_side()));
+    let options = ConnectivityOptions::new()
+        .with_policy(policy)
+        .with_weak(true);
+    index!(Components::build_with(s, options), i => i.components());
+    out.push(format!("{:?}", strongly_connected_components(s)));
+    if s.is_directed() {
+        out.push(format!("{:?}", topological_sort(s)));
+        index!(StrongComponents::build_with(s, policy), i => i.components());
+    } else {
+        out.push(format!("{:?} {:?}", bridges(s), articulation_points(s)));
+        out.push(format!("{:?}", minimum_spanning_forest(s)));
+        index!(SpanningForest::build_with(s, policy), i => i.edges());
+        index!(CoreNumbers::build_with(s, policy), i => i.core_numbers());
+        index!(Triangles::build_with(s, policy), i => i.node_triangles());
+    }
+    let program = "path(X, Y) :- edge(X, Y). path(X, Z) :- path(X, Y), edge(Y, Z).";
+    out.push(format!(
+        "{:?}",
+        datalog(s, program).unwrap().relation("path")
+    ));
+    out
+}
+
+/// A branch with ten nodes and a few edges, and the same after some changes.
+fn small_branch(root: &Snapshot, seed: u64) -> (Snapshot, Snapshot) {
+    let mut rng = seed;
+    let ids = ["m", "c", "x", "z", "B", "k", "é", "a", "mm", "b"];
+    let mut w = root.branch();
+    w.add_nodes(ids).unwrap();
+    let mut edges = Vec::new();
+    let acyclic = seed.is_multiple_of(3);
+    for _ in 0..8 + seed % 12 {
+        let (u, v) = (splitmix(&mut rng) % 10, splitmix(&mut rng) % 10);
+        let (u, v) = if acyclic {
+            (u.min(v), u.max(v))
+        } else {
+            (u, v)
+        };
+        let (u, v) = (ids[u as usize], ids[v as usize]);
+        if !w.has_edge(u, v) && !(acyclic && u == v) {
+            w.add_edge(u, v, splitmix(&mut rng) % 3).unwrap();
+            edges.push((u, v));
+        }
+    }
+    let s = w.commit("ten nodes");
+    let mut w = s.branch();
+    let (u, v) = edges[0];
+    w.remove_edge(u, v).unwrap();
+    w.remove_node("mm").unwrap();
+    w.add_nodes(["late"]).unwrap();
+    w.add_edges([("m", "late", 1), ("late", "é", 0)]).unwrap();
+    (s, w.commit("changed"))
+}
+
+#[test]
+fn a_branch_with_ten_nodes_does_not_pay_for_100_000_names() {
+    use crate::graph::work::{HANDLE_SLOTS, INDEX_SLOTS, RANK_SLOTS, take};
+    use crate::slots::CHOICE;
+
+    // The number of blocks that an update copies depends on where the handles are.
+    let without_copies = |answers: &[String]| -> Vec<String> {
+        let one = |a: &String| match a.split_once("copied_blocks: ") {
+            Some((head, tail)) => head.to_string() + tail.trim_start_matches(char::is_numeric),
+            None => a.clone(),
+        };
+        answers.iter().map(one).collect()
+    };
+    for directed in [true, false] {
+        let root = Graph::new(directed).commit("root");
+        intern_elsewhere(&root, 100_000);
+        for seed in 0..24 {
+            let (s, later) = small_branch(&root, seed);
+            assert_eq!((s.node_count(), s.state().bound > 100_000), (10, true));
+            for counter in [&HANDLE_SLOTS, &INDEX_SLOTS, &RANK_SLOTS] {
+                take(counter);
+            }
+            let found = answers_with_scratch_arrays(&s, &later);
+            let slots = take(&HANDLE_SLOTS) + take(&INDEX_SLOTS) + take(&RANK_SLOTS);
+            assert!((100..1_000).contains(&slots), "{slots} slots");
+
+            let compact = |s: &Snapshot| Snapshot::from_bytes(&s.to_bytes()).unwrap();
+            let (alone, alone_later) = small_branch(&compact(&root), seed);
+            let expected = answers_with_scratch_arrays(&alone, &alone_later);
+            assert_eq!(
+                without_copies(&found),
+                without_copies(&expected),
+                "seed {seed}"
+            );
+            let copy = compact(&s);
+            let fresh = answers_with_scratch_arrays(&copy, &copy);
+            assert_eq!(found[0], fresh[0], "seed {seed}");
+            if seed < 3 {
+                // Arrays over all handles give the same, down to the blocks that updates copy.
+                CHOICE.set(Some(true));
+                let all = answers_with_scratch_arrays(&s, &later);
+                CHOICE.set(None);
+                assert!(take(&HANDLE_SLOTS) > 1_000_000);
+                assert_eq!(found, all, "seed {seed}");
+            }
+        }
+    }
+}
+
+#[test]
+fn both_kinds_of_scratch_arrays_give_the_same_answers_and_statistics() {
+    use crate::slots::CHOICE;
+    for seed in 0..60 {
+        let root = Graph::new(seed % 2 == 0).commit("root");
+        intern_elsewhere(&root, [0, 30, 300, 2_000][seed as usize / 2 % 4]);
+        let (s, later) = small_branch(&root, seed);
+        let [all, few] = [true, false].map(|choice| {
+            CHOICE.set(Some(choice));
+            let answers = answers_with_scratch_arrays(&s, &later);
+            CHOICE.set(None);
+            answers
+        });
+        assert_eq!(all, few, "seed {seed}");
+        assert_eq!(all, answers_with_scratch_arrays(&s, &later), "seed {seed}");
     }
 }
 
@@ -2978,8 +3126,10 @@ fn rank_and_name_tie_orders_and_both_distance_widths_give_identical_labels() {
         let ranks = snap.tie_ranks(true).unwrap();
         for id in ids.iter().take(6) {
             let h = handle(&snap, id);
-            let run = |labels: crate::Result<Vec<crate::algo::Label>>| labels.unwrap();
-            let reference = run(dijkstra_with::<u128, _>(
+            let run =
+                |labels: crate::Result<crate::slots::PerNode<_, Vec<_>>>| labels.unwrap().values;
+            let reference = run(dijkstra_with::<u128, _, _>(
+                crate::slots::All(state.bound),
                 state,
                 false,
                 &ByName(&names),
@@ -2987,7 +3137,8 @@ fn rank_and_name_tie_orders_and_both_distance_widths_give_identical_labels() {
                 None,
                 &mut Work::default(),
             ));
-            let by_rank = run(dijkstra_with::<u128, _>(
+            let by_rank = run(dijkstra_with::<u128, _, _>(
+                crate::slots::All(state.bound),
                 state,
                 false,
                 &ByRank(&ranks),
@@ -3001,7 +3152,8 @@ fn rank_and_name_tie_orders_and_both_distance_widths_give_identical_labels() {
             );
             if state.distances_fit_u64() {
                 for narrow in [
-                    run(dijkstra_with::<u64, _>(
+                    run(dijkstra_with::<u64, _, _>(
+                        crate::slots::All(state.bound),
                         state,
                         false,
                         &ByRank(&ranks),
@@ -3009,7 +3161,8 @@ fn rank_and_name_tie_orders_and_both_distance_widths_give_identical_labels() {
                         None,
                         &mut Work::default(),
                     )),
-                    run(dijkstra_with::<u64, _>(
+                    run(dijkstra_with::<u64, _, _>(
+                        crate::slots::All(state.bound),
                         state,
                         false,
                         &ByName(&names),

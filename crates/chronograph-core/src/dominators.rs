@@ -67,6 +67,7 @@ use crate::error::{Error, Result};
 use crate::graph::{GraphState, Neighbors, Snapshot};
 use crate::order::{IdOrder, budget};
 use crate::pvec::{CopyStats, PVec, Slot};
+use crate::slots::{Numbers, Slots, with_slots};
 use crate::sssp::{UpdateMode, UpdatePolicy, classify};
 use crate::symbols::{Handle, NO_HANDLE};
 use crate::version::{VersionId, descendant_path};
@@ -161,66 +162,22 @@ fn is_ancestor(nodes: &PVec<Node>, a: Handle, b: Handle) -> bool {
     na.depth <= nb.depth && ancestor_at(nodes, b, na.depth) == a
 }
 
-/// A node in the scope of a Lengauer–Tarjan run that the run has not reached (yet).
+/// A node in the scope of a Lengauer–Tarjan run that the run has not reached (yet). In the numbers of
+/// a run, nodes outside the scope have 0 and reached nodes their preorder number.
 const UNSEEN: u32 = u32::MAX;
 
-/// Scope and preorder numbers of one Lengauer–Tarjan run: 0 for nodes outside the scope,
-/// [`UNSEEN`] for nodes inside it not reached, the preorder number of reached nodes. A dense
-/// array unless the scope is tiny compared with the handle space (allocating the array costs
-/// about as much as a thousand hash lookups).
-enum Numbers {
-    Dense(Vec<u32>),
-    Sparse(HashMap<Handle, u32>),
+/// The numbers for a run with only `members` in scope.
+fn scope(state: &GraphState, members: &[Handle]) -> Numbers {
+    let mut numbers = Numbers::for_some(state, members.len(), 0);
+    for &h in members {
+        numbers.set(h, UNSEEN);
+    }
+    numbers
 }
 
-impl Numbers {
-    /// Every node of a version with handles below `bound` in scope.
-    fn all(bound: usize) -> Self {
-        Numbers::Dense(vec![UNSEEN; bound])
-    }
-
-    /// Only `members` in scope.
-    fn only(bound: usize, members: &[Handle]) -> Self {
-        if members.len().saturating_mul(1024) >= bound {
-            let mut v = vec![0; bound];
-            for &h in members {
-                v[h as usize] = UNSEEN;
-            }
-            Numbers::Dense(v)
-        } else {
-            Numbers::Sparse(members.iter().map(|&h| (h, UNSEEN)).collect())
-        }
-    }
-
-    #[inline]
-    fn get(&self, h: Handle) -> u32 {
-        match self {
-            Numbers::Dense(v) => v[h as usize],
-            Numbers::Sparse(m) => m.get(&h).copied().unwrap_or(0),
-        }
-    }
-
-    #[inline]
-    fn set(&mut self, h: Handle, n: u32) {
-        match self {
-            Numbers::Dense(v) => v[h as usize] = n,
-            Numbers::Sparse(m) => {
-                m.insert(h, n);
-            }
-        }
-    }
-
-    /// Whether `h` is in scope (reached or not).
-    #[inline]
-    fn contains(&self, h: Handle) -> bool {
-        self.get(h) != 0
-    }
-
-    /// Whether `h` is in scope and was reached.
-    #[inline]
-    fn reached(&self, h: Handle) -> bool {
-        !matches!(self.get(h), 0 | UNSEEN)
-    }
+/// Whether `h` is in scope and was reached.
+fn reached(numbers: &Numbers, h: Handle) -> bool {
+    !matches!(numbers.get(h), 0 | UNSEEN)
 }
 
 /// Arcs of one version: they leave a node through `out` and enter it through `inc` (both are
@@ -535,7 +492,6 @@ struct Update<'a> {
     old: &'a DomInner,
     flow: Flow<'a>,
     order: IdOrder,
-    bound: usize,
     nodes: PVec<Node>,
     copies: CopyStats,
     stats: DominatorStats,
@@ -704,7 +660,7 @@ impl Update<'_> {
             }
         }
         drop(seen);
-        let mut numbers = Numbers::only(self.bound, &found);
+        let mut numbers = scope(self.flow.state, &found);
         let mut scanned = 0;
         let pending = &self.pending;
         let run = lengauer_tarjan(
@@ -739,8 +695,7 @@ impl Update<'_> {
             let hidden = self.pending.hides_from(u);
             for a in out {
                 let z = a.node;
-                if z != self.old.root && !numbers.contains(z) && self.pending.visible(hidden, u, z)
-                {
+                if z != self.old.root && numbers.get(z) == 0 && self.pending.visible(hidden, u, z) {
                     heads.entry(z).or_default().push(u);
                 }
             }
@@ -802,7 +757,7 @@ impl Update<'_> {
                 let run = self.recompute(region)?;
                 let numbers = &run.2;
                 for &t in &region.members {
-                    if numbers.reached(t) {
+                    if reached(numbers, t) {
                         continue;
                     }
                     let out = self.flow.out(t);
@@ -811,7 +766,7 @@ impl Update<'_> {
                     for a in out {
                         let w = a.node;
                         if w != old.root
-                            && !numbers.contains(w)
+                            && numbers.get(w) == 0
                             && !hits.contains(&w)
                             && self.pending.visible(hidden, t, w)
                             && tree.get(w as usize).is_some()
@@ -900,7 +855,7 @@ impl Update<'_> {
     /// Lengauer–Tarjan on the target version restricted to `region`, from its root: the reached
     /// nodes in preorder, their dominators' positions, and the numbering.
     fn recompute(&mut self, region: &Region) -> std::result::Result<Run, OverBudget> {
-        let mut numbers = Numbers::only(self.bound, &region.members);
+        let mut numbers = scope(self.flow.state, &region.members);
         let mut scanned = 0;
         let pending = &self.pending;
         let run = lengauer_tarjan(
@@ -930,7 +885,7 @@ impl Update<'_> {
             }
         }
         for &t in &region.members {
-            if !numbers.reached(t) {
+            if !reached(numbers, t) {
                 self.charge(1)?;
                 self.nodes.set(t as usize, Node::vacant(), &mut self.copies);
                 // Removed nodes are gone rather than unreachable.
@@ -979,10 +934,20 @@ impl Dominators {
         snapshot: &Snapshot,
         root: Handle,
         policy: UpdatePolicy,
+        stats: DominatorStats,
+    ) -> Self {
+        with_slots!(snapshot.state(), slots => Self::full_in(slots, snapshot, root, policy, stats))
+    }
+
+    fn full_in(
+        slots: impl Slots,
+        snapshot: &Snapshot,
+        root: Handle,
+        policy: UpdatePolicy,
         mut stats: DominatorStats,
     ) -> Self {
         let state = snapshot.state();
-        let mut numbers = Numbers::all(state.bound);
+        let mut numbers = Numbers::new(state, UNSEEN);
         let (order, dom) = lengauer_tarjan(
             Flow::new(snapshot),
             root,
@@ -995,7 +960,7 @@ impl Dominators {
         // Depths and jump pointers by preorder position: dominators come first.
         let mut depth = vec![0u32; order.len()];
         let mut jump = vec![0usize; order.len()];
-        let mut dense = vec![Node::vacant(); state.bound];
+        let mut dense = slots.array(Node::vacant());
         for (i, &h) in order.iter().enumerate() {
             if i > 0 {
                 let p = dom[i] as usize;
@@ -1007,7 +972,7 @@ impl Dominators {
                     p
                 };
             }
-            dense[h as usize] = Node {
+            dense[h] = Node {
                 idom: order[dom[i] as usize],
                 depth: depth[i],
                 jump: order[jump[i]],
@@ -1018,7 +983,7 @@ impl Dominators {
                 snapshot: snapshot.clone(),
                 root,
                 policy,
-                nodes: PVec::from_dense(&dense),
+                nodes: dense.into_trie(),
                 stats: Arc::new(stats),
             }),
         }
@@ -1117,7 +1082,6 @@ impl Dominators {
             old,
             flow: Flow::new(target),
             order,
-            bound: state.bound,
             nodes: old.nodes.clone(),
             copies: CopyStats::default(),
             stats,
@@ -1471,7 +1435,6 @@ mod tests {
                 old: &index.inner,
                 flow: Flow::new(&target),
                 order: IdOrder::new(&target, 0),
-                bound: target.state().bound,
                 nodes: index.inner.nodes.clone(),
                 copies: CopyStats::default(),
                 stats: DominatorStats::new(UpdateMode::Incremental),

@@ -378,8 +378,8 @@ MUTATIONS = [
     Mutation(
         "Dinic stops after one phase",
         FLOW,
-        "        while self.levels(&mut touched)? {",
-        "        if self.levels(&mut touched)? {",
+        "        while self.levels(&mut level, &mut touched)? {",
+        "        if self.levels(&mut level, &mut touched)? {",
         "max_flow_uses_augmenting_paths_of_every_length",
     ),
     Mutation(
