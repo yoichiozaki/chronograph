@@ -227,6 +227,144 @@ fn a_sparql_history_has_the_solutions_of_every_version() {
     }
 }
 
+/// Compare the feeds with pairs of fresh indexes, and the spans with their complete results.
+fn check_index<I, C: std::fmt::Debug + Eq, R: std::fmt::Debug>(
+    line: &[Snapshot],
+    build: impl Fn(&Snapshot) -> I,
+    timeline: fn(&I, &[Snapshot]) -> chronograph_core::Result<Vec<C>>,
+    changes: fn(&I, &I) -> chronograph_core::Result<C>,
+    rows: impl Fn(&I) -> Vec<R>,
+    history: impl Fn(Option<VersionId>) -> chronograph_core::Result<QueryHistory<R>>,
+) {
+    let fresh: HashMap<_, _> = line.iter().map(|v| (v.version_id(), build(v))).collect();
+    let start = &fresh[&line[0].version_id()];
+    let mut targets = line[1..].to_vec();
+    let middle = line.len() / 2;
+    targets.insert(middle, line[middle].clone());
+    let feeds = timeline(start, &targets).unwrap();
+    assert_eq!(feeds.len(), targets.len());
+    let mut previous = start;
+    for (target, feed) in targets.iter().zip(feeds) {
+        let next = &fresh[&target.version_id()];
+        assert_eq!(
+            feed,
+            changes(previous, next).unwrap(),
+            "{}",
+            target.version_id()
+        );
+        previous = next;
+    }
+
+    let foreign = Graph::new_multi(true).commit("unrelated");
+    for bad in [&line[middle], &foreign] {
+        let invalid = [line.last().unwrap().clone(), bad.clone()];
+        let error = timeline(start, &invalid).unwrap_err().to_string();
+        assert!(error.contains(&bad.version_id().to_string()), "{error}");
+    }
+
+    let results = |v: &Snapshot| {
+        rows(&fresh[&v.version_id()])
+            .iter()
+            .map(|r| format!("{r:?}"))
+            .collect()
+    };
+    for from in [0, middle, line.len() - 1] {
+        let since = (from != 0).then(|| line[from].version_id());
+        let past = history(since).unwrap();
+        assert_eq!(past.stats.versions, (line.len() - from) as u64);
+        assert_eq!(found(&past), by_definition(&line[from..], results));
+    }
+}
+
+#[test]
+fn rules_entailments_and_violations_follow_the_versions_including_merges() {
+    use chronograph_core::ontology::{self, Profile, Reasoner};
+    use chronograph_core::rdf::{Format, Graphs};
+    use chronograph_core::shacl::{self, Shapes, Validator};
+    use chronograph_core::{Datalog, UpdatePolicy, datalog_history};
+
+    let program = "reach(X, Y) :- edge(X, Y). reach(X, Z) :- reach(X, Y), edge(Y, Z).";
+    let shapes = Shapes::parse(
+        "@prefix sh: <http://www.w3.org/ns/shacl#> .
+         <urn:shape> sh:targetSubjectsOf <urn:p> ; sh:property [ sh:path <urn:p> ; sh:maxCount 1 ] .",
+        Format::Turtle,
+        None,
+    ).unwrap();
+    let graphs = Graphs::default();
+    for seed in 0..(16 / ONE_IN) as u64 {
+        let mut rng = Rng::new(seed);
+        let mut g = Graph::new_multi(true);
+        let ids = ["urn:a", "urn:b", "urn:c", "urn:d"];
+        for id in ids {
+            g.add_node(id).unwrap();
+        }
+        sparql::update(
+            &mut g,
+            "INSERT DATA { <urn:p> <http://www.w3.org/2000/01/rdf-schema#subPropertyOf> <urn:q> }",
+            &Default::default(),
+        )
+        .unwrap();
+        let mut tip = g.commit("schema");
+        for i in 0..16 {
+            let (s, o) = (*rng.pick(&ids), *rng.pick(&ids));
+            if g.remove_parallel_edge(s, o, "urn:p").is_err() {
+                g.add_parallel_edge(s, o, Some("urn:p"), 1, none()).unwrap();
+            }
+            let changed = g.commit_at("", i).unwrap();
+            tip = if i % 4 == 2 {
+                let other = tip.branch().commit("aside");
+                merge(&other, &changed, "bring in the edit").unwrap()
+            } else {
+                changed
+            };
+            g = tip.branch();
+        }
+        let line = versions(&tip);
+        check_index(
+            &line,
+            |v| Datalog::build(v, program).unwrap(),
+            Datalog::timeline,
+            Datalog::changes,
+            |d| d.relation("reach").unwrap(),
+            |since| datalog_history(&tip, program, "reach", since),
+        );
+        check_index(
+            &line,
+            |v| Reasoner::build(v, Profile::Rdfs).unwrap(),
+            Reasoner::timeline,
+            Reasoner::changes,
+            |r| {
+                r.triples()
+                    .into_iter()
+                    .filter(|(_, p, _)| p == "urn:q")
+                    .collect()
+            },
+            |since| {
+                ontology::history(
+                    &tip,
+                    &graphs,
+                    Profile::Rdfs,
+                    None,
+                    Default::default(),
+                    (None, Some("urn:q"), None),
+                    since,
+                )
+            },
+        );
+        check_index(
+            &line,
+            |v| Validator::build(v, &shapes).unwrap(),
+            Validator::timeline,
+            Validator::changes,
+            |v| v.results().to_vec(),
+            |since| {
+                let policy = UpdatePolicy::Conservative;
+                shacl::history(&tip, &graphs, &shapes, policy, None, since)
+            },
+        );
+    }
+}
+
 /// More versions than are rebuilt at once, and changes that the query does not see.
 #[test]
 fn a_long_history_costs_what_its_changes_cost() {

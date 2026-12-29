@@ -51,6 +51,7 @@ export function createView(page) {
     page.draw();
     renderTitle();
     renderBanner();
+    page.renderConflicts();
     page.renderLog();
     page.renderScrub();
     page.renderInspector();

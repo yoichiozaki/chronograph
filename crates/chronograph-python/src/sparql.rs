@@ -144,6 +144,40 @@ fn answer(py: Python<'_>, result: QueryResult) -> PyResult<Bound<'_, PyTuple>> {
     }
 }
 
+/// The plan of a query (see ``chronograph.sparql.explain``). ``run`` counts what its steps
+/// do, and only then ``service`` is called.
+#[pyfunction]
+#[pyo3(signature = (snapshot, text, bindings=Vec::new(), run=false, base=None, now=None, seed=0, max_solutions=None, service=None))]
+#[allow(clippy::too_many_arguments)]
+fn _sparql_explain<'py>(
+    py: Python<'py>,
+    snapshot: PyRef<'_, PySnapshot>,
+    text: &str,
+    bindings: Vec<(String, String)>,
+    run: bool,
+    base: Option<String>,
+    now: Option<String>,
+    #[pyo3(from_py_with = arg::seed)] seed: u64,
+    #[pyo3(from_py_with = arg::max_solutions)] max_solutions: Option<u64>,
+    service: Option<Py<PyAny>>,
+) -> PyResult<crate::query::Plan<'py>> {
+    let kept = Kept::default();
+    let service = service.map(|function| Outside::new(function, &kept));
+    let options = QueryOptions {
+        base,
+        bindings: self::bindings(bindings)?,
+        now,
+        seed,
+        max_solutions,
+        service: service.as_ref().map(outside::service),
+    };
+    let s = snapshot.inner.clone();
+    let plan = py
+        .compute(|| sparql::explain(&s, text, &options, run))?
+        .map_err(|e| kept.raised(e, |e| error(text, e)))?;
+    crate::query::plan(py, &plan)
+}
+
 fn written(result: core::Result<QueryResult>, format: &str) -> core::Result<String> {
     let result = result?;
     match format {
@@ -250,6 +284,7 @@ fn _sparql_update(
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     standing::register(m)?;
     m.add_function(wrap_pyfunction!(_sparql_query, m)?)?;
+    m.add_function(wrap_pyfunction!(_sparql_explain, m)?)?;
     m.add_function(wrap_pyfunction!(_sparql_update, m)?)?;
     m.add_function(wrap_pyfunction!(_sparql_solutions, m)?)?;
     m.add_function(wrap_pyfunction!(_sparql_boolean, m)?)?;

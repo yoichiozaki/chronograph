@@ -8,17 +8,29 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Literal, NoReturn, SupportsIndex
+from typing import TYPE_CHECKING, Literal, NoReturn, Self, SupportsIndex
 
 from chronograph._errors import _ExactPickle
-from chronograph._native import Snapshot, _query_history, _standing_query, _StandingQuery
+from chronograph._native import Snapshot, _datalog_history, _query_history, _standing_query, _StandingQuery
 from chronograph._query import QueryResult
 from chronograph._types import AttrInput, AttrValue, HistoryStats, StandingStats
 
 if TYPE_CHECKING:
-    from chronograph._native import _QueryHistory
+    from chronograph._native import _History
+    from chronograph.shacl import ValidationResult
+else:
+    # shacl imports QueryHistory from this module.
+    ValidationResult = tuple
 
-__all__ = ["QueryChanges", "QueryHistory", "RowSpan", "StandingQuery", "query_history", "standing_query"]
+__all__ = [
+    "QueryChanges",
+    "QueryHistory",
+    "RowSpan",
+    "StandingQuery",
+    "datalog_history",
+    "query_history",
+    "standing_query",
+]
 
 
 @dataclass(frozen=True)
@@ -35,7 +47,23 @@ class QueryChanges:
     removed: QueryResult
 
 
-class StandingQuery:
+class _Standing:
+    """What the standing queries of both languages have in common: a copy is the object itself, and there are no
+    pickles."""
+
+    __slots__ = ()
+
+    def __copy__(self) -> Self:
+        return self
+
+    def __deepcopy__(self, memo: object) -> Self:
+        return self
+
+    def __reduce__(self) -> NoReturn:
+        raise TypeError("cannot pickle 'StandingQuery' object")
+
+
+class StandingQuery(_Standing):
     """A query maintained across versions (create one with :func:`standing_query`). Immutable:
     :meth:`at` returns a new standing query for a descendant version, and every version stays
     usable. Instances cannot be pickled."""
@@ -160,15 +188,6 @@ class StandingQuery:
         columns = self.columns
         return QueryChanges(version, QueryResult(columns, tuple(added)), QueryResult(columns, tuple(removed)))
 
-    def __copy__(self) -> StandingQuery:
-        return self
-
-    def __deepcopy__(self, memo: object) -> StandingQuery:
-        return self
-
-    def __reduce__(self) -> NoReturn:
-        raise TypeError("cannot pickle 'StandingQuery' object")
-
     def __repr__(self) -> str:
         return (
             f"StandingQuery(version_id={self.version_id!r}, rows={len(self)}, mode={self.mode!r}, "
@@ -211,7 +230,7 @@ class RowSpan(_ExactPickle):
     row. ``since_time`` and ``until_time`` are the times of the two versions, each its timestamp or, without
     one, that of its nearest ancestor with one."""
 
-    row: tuple[AttrValue | None, ...]
+    row: tuple[AttrValue | None, ...] | tuple[ValidationResult]
     since: str
     until: str | None
     since_time: int | None
@@ -231,10 +250,26 @@ class QueryHistory(_ExactPickle):
     stats: HistoryStats = field(compare=False)
 
 
-def _history(found: _QueryHistory) -> QueryHistory:
+def _history(found: _History[Iterable[tuple[AttrValue | None, ...] | tuple[ValidationResult]]]) -> QueryHistory:
     columns, rows, spans, stats = found
     lines = (RowSpan(row, *span) for row, span in zip(rows, spans, strict=True))
     return QueryHistory(tuple(columns), tuple(lines), stats)
+
+
+def datalog_history(
+    snapshot: Snapshot,
+    program: str,
+    relation: str,
+    *,
+    since: str | None = None,
+    policy: Literal["conservative", "dynamic"] = "conservative",
+    max_facts: SupportsIndex = 10_000_000,
+    max_work: SupportsIndex = 1_000_000_000,
+) -> QueryHistory:
+    """The facts of a derived ``relation`` along the history of ``snapshot``, starting at version
+    ``since`` or the root. Rows are facts as in :meth:`Datalog.relation`, with columns numbered
+    from ``"0"``. The policy and limits are those of :func:`datalog` at each version."""
+    return _history(_datalog_history(snapshot, program, relation, policy, max_facts, max_work, since))
 
 
 def query_history(

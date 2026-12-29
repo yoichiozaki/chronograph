@@ -635,7 +635,11 @@ impl Eval<'_> {
         let found = Cursor::new(&e.pattern).any(self);
         self.subst = subst;
         self.eager = eager;
-        Ok(found? != e.negated)
+        let holds = found? != e.negated;
+        if let Some(trace) = &mut self.store.trace {
+            trace.count(e, u64::from(holds), 1);
+        }
+        Ok(holds)
     }
 
     /// `||` (`decisive` is true) or `&&` (false) with the three-valued logic of section 17.2:

@@ -267,6 +267,42 @@ fn conflicts_are_reported_and_nothing_is_registered() {
     assert_eq!(name(&e), "ReplayConflictError");
 }
 
+#[test]
+fn decisions_are_checked_even_without_a_conflict() {
+    let mut s = Session::new();
+    let root = ok(&mut s, r#"{"op":"create"}"#);
+    let h = handle(&root);
+    let v = root.at("version").to_text();
+    let diff = ok(&mut s, &format!(r#"{{"op":"diff","old":{h},"new":{h}}}"#)).to_text();
+    for op in [
+        format!(r#""merge","ours":{h},"theirs":{h}"#),
+        format!(r#""merge_changes","ours":{h},"theirs":{h}"#),
+        format!(r#""rebase","snapshot":{h},"onto":{h}"#),
+        format!(r#""amend","snapshot":{h},"version":{v},"diff":{diff}"#),
+        format!(r#""revert","snapshot":{h},"version":{v}"#),
+        format!(r#""apply_diff","snapshot":{h},"diff":{diff}"#),
+    ] {
+        for item in [
+            r#"{"kind":"edge","edge":["a","b"],"take":"ours","typo":1}"#,
+            r#"{"knid":"edge","edge":["a","b"],"value":-5}"#,
+            r#"{"kind":"unknown","take":"ours"}"#,
+            r#"{"kind":"edge","edge":["a"],"value":1}"#,
+            r#"{"kind":"attribute","node":"a","value":1}"#,
+            r#"{"kind":"attribute","node":"a","edge":["a","b"],"key":"k","value":1}"#,
+            r#"{"kind":"node_in_use","node":"a","value":1}"#,
+            r#"{"$int":"3"}"#,
+            r#"{"$float":"inf"}"#,
+        ] {
+            let request = format!(r#"{{"op":{op},"resolve":[{item}]}}"#);
+            let e = err(&mut s, &request);
+            assert_eq!(name(&e), "RequestError", "{request}");
+            if item.starts_with(r#"{"$"#) {
+                assert!(text(e.at("message")).starts_with("resolve[0] must be an object"));
+            }
+        }
+    }
+}
+
 /// A rule settles conflicts in every operation that applies changes: a side, or the conflicts of the error
 /// with a decision for each.
 #[test]
@@ -353,6 +389,12 @@ fn conflicts_are_settled_by_a_side_or_one_by_one() {
     let e = err(&mut s, &format!(r#"{{"op":"merge",{on},"resolve":{one}}}"#));
     assert_eq!(name(&e), "MergeConflictError");
     assert_eq!(e.at("conflicts"), &Json::Arr(vec![conflicts[1].clone()]));
+    let wrapped = format!(r#"{{"$map":{}}}"#, with(&conflicts[0], r#""take":"ours""#));
+    let e = err(
+        &mut s,
+        &format!(r#"{{"op":"merge",{on},"resolve":[{wrapped}]}}"#),
+    );
+    assert_eq!(e.at("conflicts"), &Json::Arr(vec![conflicts[1].clone()]));
     let twice = with(&conflicts[0], r#""take":"ours""#);
     for resolve in [
         r#""mine""#.to_string(),
@@ -371,6 +413,71 @@ fn conflicts_are_settled_by_a_side_or_one_by_one() {
         assert_eq!(name(&e), "RequestError", "{resolve}");
     }
     assert_eq!(s.live_handles(), live);
+}
+
+/// Every kind of conflict can be sent back as it came, with a decision: one for each is the same as one for all.
+#[test]
+fn a_conflict_of_every_kind_can_be_copied_into_a_decision() {
+    let mut s = Session::new();
+    let edits = |edits: &[&str]| format!("[{}]", edits.join(","));
+    let nodes =
+        ["a", "b", "c", "d", "e", "f"].map(|id| format!(r#"{{"op":"add_node","id":"{id}"}}"#));
+    let edge = r#"{"op":"add_edge","u":"a","v":"b","weight":1}"#;
+    let made = format!(r#"{{"op":"create","edits":[{},{edge}]}}"#, nodes.join(","));
+    let base = handle(&ok(&mut s, &made));
+    let mut commit = |list: String| {
+        let op = format!(r#"{{"op":"commit","parent":{base},"edits":{list}}}"#);
+        handle(&ok(&mut s, &op))
+    };
+    let ours = commit(edits(&[
+        r#"{"op":"set_weight","u":"a","v":"b","weight":2}"#,
+        r#"{"op":"set_node_attr","id":"a","key":"k","value":2}"#,
+        r#"{"op":"remove_node","id":"c"}"#,
+        r#"{"op":"remove_node","id":"d"}"#,
+        r#"{"op":"add_edge","u":"a","v":"e","weight":1}"#,
+        r#"{"op":"set_node_attr","id":"f","key":"k","value":2}"#,
+    ]));
+    let theirs = commit(edits(&[
+        r#"{"op":"set_weight","u":"a","v":"b","weight":3}"#,
+        r#"{"op":"set_node_attr","id":"a","key":"k","value":3}"#,
+        r#"{"op":"add_edge","u":"a","v":"c","weight":1}"#,
+        r#"{"op":"set_node_attr","id":"d","key":"k","value":3}"#,
+        r#"{"op":"remove_node","id":"e"}"#,
+        r#"{"op":"remove_node","id":"f"}"#,
+    ]));
+    let merge = format!(r#"{{"op":"merge","ours":{ours},"theirs":{theirs}"#);
+    let e = err(&mut s, &format!("{merge}}}"));
+    let Json::Arr(conflicts) = e.at("conflicts") else {
+        panic!()
+    };
+    let mut kinds: Vec<&str> = conflicts.iter().map(|c| text(c.at("kind"))).collect();
+    kinds.sort_unstable();
+    let all = [
+        "attribute",
+        "attributes_in_use",
+        "edge",
+        "missing_attribute_target",
+        "missing_endpoint",
+        "node_in_use",
+    ];
+    assert_eq!(kinds, all);
+    for side in ["ours", "theirs"] {
+        let decisions: Vec<String> = conflicts
+            .iter()
+            .map(|c| {
+                format!(
+                    r#"{},"take":"{side}"}}"#,
+                    c.to_text().strip_suffix('}').unwrap()
+                )
+            })
+            .collect();
+        let one_by_one = ok(
+            &mut s,
+            &format!(r#"{merge},"resolve":[{}]}}"#, decisions.join(",")),
+        );
+        let at_once = ok(&mut s, &format!(r#"{merge},"resolve":"{side}"}}"#));
+        assert_eq!(one_by_one.at("digest"), at_once.at("digest"), "{side}");
+    }
 }
 
 #[test]
@@ -1042,6 +1149,53 @@ fn query_syntax_errors_report_utf16_offsets() {
         utf16, byte,
         "the test query must contain non-ASCII text before the error"
     );
+}
+
+#[test]
+fn explain_gives_the_plan_of_a_query() {
+    let mut s = Session::new();
+    let h = create(&mut s, true, &DAG);
+    let snapshot = core_graph(true, &DAG);
+    let query = "MATCH (a)-->(b) WHERE id(a) = $id RETURN b";
+    let request = |rest: &str| {
+        format!(
+            r#"{{"op":"query_explain","snapshot":{h},"query":"{query}","params":{{"id":"a"}}{rest}}}"#
+        )
+    };
+    let plan = ok(&mut s, &request(""));
+    let params = [("id".to_owned(), "a".into())].into();
+    let expected = chronograph_core::query::explain(&snapshot, query, &params).unwrap();
+    assert_eq!(plan.at("text"), &Json::Str(expected.to_string()));
+    let start = |plan: &Json| match plan.at("steps") {
+        Json::Arr(steps) => match steps[0].at("steps") {
+            Json::Arr(inner) => inner[0].to_text(),
+            _ => panic!(),
+        },
+        _ => panic!(),
+    };
+    assert_eq!(
+        start(&plan),
+        r#"{"kind":"start","part":"(a)","binds":["a"],"access":"id","lookup":"id = \"a\"","estimate":1,"rows":null,"tried":null,"steps":[]}"#
+    );
+    let counted = start(&ok(&mut s, &request(r#","run":true"#)));
+    assert!(counted.contains(r#""rows":1,"tried":1"#), "{counted}");
+    let e = err(&mut s, &request(r#","run":true,"max_rows":0"#));
+    assert_eq!(name(&e), "LimitExceededError");
+
+    let data = "<http://ex/a> <http://ex/p> <http://ex/b> .";
+    let h = handle(&ok(
+        &mut s,
+        &format!(r#"{{"op":"rdf_parse","data":"{data}","format":"nt"}}"#),
+    ));
+    let text = "SELECT ?o { ?s <http://ex/p>+ ?o }";
+    let request =
+        format!(r#"{{"op":"sparql_explain","snapshot":{h},"query":"{text}","run":true}}"#);
+    let plan = ok(&mut s, &request);
+    assert_eq!(plan.at("maintained"), &Json::Bool(false));
+    let reason = "a repeated, optional or negated property path";
+    assert_eq!(plan.at("reason"), &Json::Str(reason.into()));
+    let e = err(&mut s, &request.replace("SELECT", "SELEKT"));
+    assert_eq!(name(&e), "QuerySyntaxError");
 }
 
 #[test]
@@ -1893,6 +2047,42 @@ fn rejected_rdf_and_ontology_requests_leave_no_trace() {
 }
 
 #[test]
+fn isomorphic_other_is_a_snapshot_handle() {
+    let mut s = Session::new();
+    let h = create(&mut s, true, &DAG);
+    for bad in [
+        "",
+        r#""1""#,
+        "-1",
+        "1.5",
+        r#"{"$int":"18446744073709551616"}"#,
+        "999",
+    ] {
+        let field = |key: &str| {
+            if bad.is_empty() {
+                String::new()
+            } else {
+                format!(r#","{key}":{bad}"#)
+            }
+        };
+        let info = err(&mut s, &format!(r#"{{"op":"info"{}}}"#, field("snapshot")));
+        let e = err(
+            &mut s,
+            &format!(
+                r#"{{"op":"run","snapshot":{h},"algorithm":"is_isomorphic","args":{{"weighted":false{}}}}}"#,
+                field("other")
+            ),
+        );
+        assert_eq!(name(&e), "HandleError", "{bad}");
+        assert_eq!(e.at("kind"), info.at("kind"));
+        assert_eq!(
+            text(e.at("message")),
+            text(info.at("message")).replace("request.snapshot", "request.args.other")
+        );
+    }
+}
+
+#[test]
 fn releasing_handles_frees_them() {
     let mut s = Session::new();
     let h = create(&mut s, true, &DAG);
@@ -2132,15 +2322,31 @@ fn check_index(s: &mut Session, kind: &str, summary: &Json, g: &Snapshot) {
                 }
             }
             assert_eq!(cut.iter().map(|e| u128::from(e.2)).sum::<u128>(), value);
-            assert_eq!(
-                all,
-                format!(
-                    r#"{{"value":{},"source_side":{},"cut_edges":{}}}"#,
-                    list(&value),
-                    list(&side),
-                    list(&cut)
-                )
+            let answers = format!(
+                r#"{{"value":{},"source_side":{},"cut_edges":{},"flow":"#,
+                list(&value),
+                list(&side),
+                list(&cut)
             );
+            assert!(all.starts_with(&answers), "{all}");
+            // There can be several maximum flows. (The core checks that each is one.)
+            let read = format!(r#"{{"op":"index_read","index":{index}}}"#);
+            let read = ok(s, &read);
+            let Json::Arr(flow) = read.at("flow") else {
+                panic!("{all}")
+            };
+            let mut net = 0;
+            for arc in flow {
+                let Json::Arr(arc) = arc else { panic!("{all}") };
+                let (u, v) = (text(&arc[0]), text(&arc[1]));
+                let amount = match &arc[2] {
+                    Json::Int(n) => *n,
+                    large => text(large.at("$int")).parse().unwrap(),
+                };
+                assert!((1..=i128::from(g.weight(u, v).unwrap())).contains(&amount));
+                net += amount * (i128::from(u == "a") - i128::from(v == "a"));
+            }
+            assert_eq!(net.to_string(), value.to_string());
             for node in &nodes {
                 assert_eq!(
                     read_index(s, index, &format!(r#","node":"{node}""#)),
@@ -2389,7 +2595,7 @@ fn analytics_indexes_write_large_numbers_exactly_and_refuse_wrong_arguments() {
     assert_eq!(
         read_index(&mut s, int(flow.at("index")), ""),
         format!(
-            r#"{{"value":{},"source_side":["a"],"cut_edges":[["a","b",{m}],["a","c",{m}]]}}"#,
+            r#"{{"value":{},"source_side":["a"],"cut_edges":[["a","b",{m}],["a","c",{m}]],"flow":[["a","b",{m}],["a","c",{m}],["b","f",{m}],["c","f",{m}]]}}"#,
             large(2 * max),
             m = large(max)
         )
@@ -3205,6 +3411,72 @@ fn exact_results_are_rational_strings() {
     assert_eq!(name(&e), "InvalidValueError");
 }
 
+#[test]
+fn integer_programs_are_solved_with_their_tree() {
+    let mut s = Session::new();
+    // maximize 5x + 4y subject to 6x + 5y <= 9: 15/2 with x = 3/2, and 5 in integers.
+    let program =
+        r#""objective":{"x":5,"y":4},"constraints":[[{"x":6,"y":5},"<=",9]],"maximize":true"#;
+    let solve = |more: &str| format!(r#"{{"op":"linear_program",{program}{more}}}"#);
+    let relaxed = ok(&mut s, &solve(""));
+    assert_eq!(text(relaxed.at("objective")), "15/2");
+    assert_eq!(relaxed.at("tree"), &Json::Null);
+    let whole = ok(&mut s, &solve(r#","integers":["x",1]"#));
+    assert_eq!(text(whole.at("objective")), "5/1");
+    assert_eq!(
+        whole.at("by_name").at("x").to_text(),
+        r#"{"x":"1/1","y":"0/1"}"#
+    );
+    let tree = whole.at("tree").to_text();
+    let root = r#"[{"kind":"branch","variable":0,"at":"1/1","children":[1,"#;
+    assert!(tree.starts_with(root), "{tree}");
+    assert!(
+        tree.contains(r#"{"kind":"infeasible","duals":{"0":""#),
+        "{tree}"
+    );
+    let nodes = int(whole.at("stats").at("nodes"));
+    let budget = |max: i128| solve(&format!(r#","integers":[0,1],"max_nodes":{max}"#));
+    assert_eq!(ok(&mut s, &budget(nodes)), whole);
+    let e = err(&mut s, &budget(1));
+    assert_eq!(name(&e), "ConvergenceError");
+    assert_eq!(int(e.at("iterations")), 1);
+    assert_eq!(text(e.at("bound")), "15/2");
+    assert_eq!(text(e.at("best_objective")), "5/1");
+    assert_eq!(e.at("best_x").to_text(), r#"["1/1","0/1"]"#);
+    let e = err(&mut s, &budget(0));
+    for key in ["best_objective", "best_x", "bound"] {
+        assert_eq!(e.at(key), &Json::Null);
+    }
+
+    // The same under a handle, with integers that are declared later.
+    let made = ok(&mut s, &format!(r#"{{"op":"lp_create",{program}}}"#));
+    let handle = int(made.at("program"));
+    let update = |more: &str| format!(r#"{{"op":"lp_update","program":{handle},{more}}}"#);
+    ok(&mut s, &update(r#""integers":{"x":true,"1":true}"#));
+    let run = format!(r#"{{"op":"lp_solve","program":{handle}}}"#);
+    assert_eq!(ok(&mut s, &run), whole);
+    ok(
+        &mut s,
+        &update(r#""add_variables":{"z":[3,0,"5/2"]},"integers":{"x":false,"y":false,"z":true}"#),
+    );
+    assert_eq!(text(ok(&mut s, &run).at("objective")), "27/2");
+    for (bad, class) in [
+        (update(r#""integers":{"x":1}"#), "RequestError"),
+        (update(r#""integers":["x"]"#), "RequestError"),
+        (update(r#""integers":{"w":true}"#), "RequestError"),
+        (update(r#""integers":{"3":true}"#), "InvalidValueError"),
+        (solve(r#","integers":[2]"#), "InvalidValueError"),
+        (solve(r#","integers":["w"]"#), "RequestError"),
+        (solve(r#","integers":[true]"#), "RequestError"),
+        (
+            solve(r#","integers":["x"],"cost_ranges":["x"]"#),
+            "InvalidValueError",
+        ),
+    ] {
+        assert_eq!(name(&err(&mut s, &bad)), class, "{bad}");
+    }
+}
+
 /// The basis of a result, as the field of a request.
 fn basis(result: &Json) -> String {
     result.at("basis").to_text()
@@ -3365,6 +3637,151 @@ fn linear_programs_are_changed_and_solved_again() {
     assert_eq!((int(released.at("released")), s.live_programs()), (1, 0));
     let live = ok(&mut s, r#"{"op":"handles"}"#);
     assert_eq!(live.to_text(), r#"{"snapshots":0,"indexes":0}"#);
+}
+
+#[test]
+fn linear_programs_have_names_and_ranges() {
+    let mut s = Session::new();
+    // maximize 3x + 2y subject to x + y <= 4, x + 3y <= 9, 0 <= x <= 3, y >= 0
+    let plain = r#""objective":[3,2],"constraints":[[[1,1],"<=",4],[[1,3],"<=",9]],
+        "bounds":[[0,3],[0,null]],"maximize":true"#;
+    let named = r#""objective":{"x":3,"y":2},"maximize":true,"bounds":{"x":[0,3]},
+        "constraints":{"sum":[{"x":1,"1":1},"<=",4],"rest":[[1,3],"<=",9]}"#;
+    let asked = r#","rhs_ranges":[0,{"$int":"1"}],"cost_ranges":[1,0]"#;
+    let by_name = r#","rhs_ranges":["sum","rest"],"cost_ranges":["y","x"]"#;
+    let solve = |program: &str, more: &str| format!(r#"{{"op":"linear_program",{program}{more}}}"#);
+    let first = ok(&mut s, &solve(plain, asked));
+    assert_eq!(
+        first.at("rhs_ranges").to_text(),
+        r#"[["3/1","5/1"],["6/1",null]]"#
+    );
+    assert_eq!(
+        first.at("cost_ranges").to_text(),
+        r#"[["0/1","3/1"],["2/1",null]]"#
+    );
+    // The names change nothing about the answer and add to it.
+    let second = ok(&mut s, &solve(named, by_name));
+    for key in [
+        "status",
+        "objective",
+        "x",
+        "duals",
+        "reduced_costs",
+        "basis",
+        "stats",
+        "rhs_ranges",
+        "cost_ranges",
+    ] {
+        assert_eq!(first.at(key), second.at(key), "{key}");
+    }
+    assert_eq!(
+        second.at("by_name").to_text(),
+        r#"{"x":{"x":"3/1","y":"1/1"},"duals":{"sum":"2/1","rest":"0/1"},"reduced_costs":{"x":"1/1","y":"0/1"},"ray":{}}"#
+    );
+    // Only what is asked for, and only what has a name; a key like a tag is escaped.
+    let text_of = ok(&mut s, &solve(plain, "")).to_text();
+    assert!(!text_of.contains("by_name") && !text_of.contains("ranges"));
+    let tagged = ok(
+        &mut s,
+        r#"{"op":"linear_program","objective":{"$map":{"$int":1}},"constraints":[[[1],">=",2]]}"#,
+    );
+    let tagged = tagged.at("by_name");
+    assert_eq!(tagged.at("x").to_text(), r#"{"$map":{"$int":"2/1"}}"#);
+    assert_eq!(tagged.at("duals").to_text(), "{}");
+    let infeasible = ok(
+        &mut s,
+        r#"{"op":"linear_program","objective":[1],"constraints":[[[1],"<=",-1]],"rhs_ranges":[0]}"#,
+    );
+    assert_eq!(infeasible.at("rhs_ranges"), &Json::Null);
+
+    // Under a handle, with names and positions side by side.
+    ok(&mut s, &format!(r#"{{"op":"lp_create",{named}}}"#));
+    ok(
+        &mut s,
+        r#"{"op":"lp_update","program":1,"rhs":{"sum":5},"costs":{"y":"5/2"},"bounds":{"x":[1,2]},
+            "add_variables":{"z":[4,0,1]},"add_constraints":{"new":[{"z":2,"x":-1},"<=",0]}}"#,
+    );
+    let grown = ok(
+        &mut s,
+        r#"{"op":"lp_solve","program":1,"rhs_ranges":["new"]}"#,
+    );
+    let same = ok(
+        &mut s,
+        r#"{"op":"linear_program","objective":[3,"5/2",4],"maximize":true,
+            "constraints":[[[1,1,0],"<=",5],[[1,3,0],"<=",9],[[-1,0,2],"<=",0]],
+            "bounds":[[1,2],[0,null],[0,1]],"rhs_ranges":[2]}"#,
+    );
+    for key in ["x", "duals", "rhs_ranges"] {
+        assert_eq!(grown.at(key), same.at(key), "{key}");
+    }
+    for (bad, class) in [
+        (r#""costs":{"w":1}"#, "RequestError"),
+        (r#""costs":{"sum":1}"#, "RequestError"),
+        (r#""costs":{"x":1,"0":1}"#, "RequestError"),
+        (r#""rhs":{"sum":1,"0":1}"#, "RequestError"),
+        (r#""add_variables":{"7":[1,0,1]}"#, "RequestError"),
+        (r#""add_variables":{"x":[1,0,1]}"#, "InvalidValueError"),
+        (
+            r#""add_constraints":{"sum":[[1,1,1],"<=",1]}"#,
+            "InvalidValueError",
+        ),
+        (
+            r#""add_constraints":[[{"x":1,"0":1},"<=",1]]"#,
+            "InvalidValueError",
+        ),
+    ] {
+        let request = format!(r#"{{"op":"lp_update","program":1,{bad}}}"#);
+        let e = err(&mut s, &request);
+        assert_eq!(name(&e), class, "{bad}: {}", e.to_text());
+    }
+    for (bad, class) in [
+        (r#""rhs_ranges":[3]"#, "InvalidValueError"),
+        (r#""rhs_ranges":[-1]"#, "RequestError"),
+        (r#""rhs_ranges":["x"]"#, "RequestError"),
+        (r#""cost_ranges":[1.5]"#, "RequestError"),
+        (r#""cost_ranges":"x""#, "RequestError"),
+    ] {
+        let e = err(&mut s, &format!(r#"{{"op":"lp_solve","program":1,{bad}}}"#));
+        assert_eq!(name(&e), class, "{bad}: {}", e.to_text());
+    }
+    let e = err(
+        &mut s,
+        r#"{"op":"linear_program","objective":{"x":1},"bounds":{"1":[0,1]}}"#,
+    );
+    assert_eq!(name(&e), "InvalidValueError");
+}
+
+#[test]
+fn flows_start_from_an_earlier_answer() {
+    let mut s = Session::new();
+    let h = create(&mut s, false, &EDGES);
+    let flow = |start: &str| {
+        format!(
+            r#"{{"op":"run","snapshot":{h},"algorithm":"multicommodity_flow","args":{{
+                "commodities":[["a","f",3],["b","e","3/2"]],"objective":"max_concurrent"{start}}}}}"#
+        )
+    };
+    let fresh = ok(&mut s, &flow(""));
+    assert_eq!(int(fresh.at("stats").at("start_columns")), 0);
+    let start = format!(r#","start":{}"#, fresh.to_text());
+    let warm = ok(&mut s, &flow(&start));
+    assert!(int(warm.at("stats").at("start_columns")) > 0);
+    assert_eq!(warm.at("value"), fresh.at("value"));
+    assert_eq!(warm.at("bound"), warm.at("value"));
+    // Paths of nodes that are not there cost nothing but time.
+    let other = ok(&mut s, &flow(r#","start":{"flows":[[["a","q","1/1"]]]}"#));
+    assert_eq!(other.at("value"), fresh.at("value"));
+    assert_eq!(int(other.at("stats").at("start_columns")), 0);
+    for bad in [
+        "[]",
+        "{}",
+        r#"{"flows":[["a"]]}"#,
+        r#"{"flows":[[["a","b"]]]}"#,
+        r#"{"flows":[[["a","b","x"]]]}"#,
+    ] {
+        let e = err(&mut s, &flow(&format!(r#","start":{bad}"#)));
+        assert_eq!(name(&e), "RequestError", "{bad}");
+    }
 }
 
 #[test]

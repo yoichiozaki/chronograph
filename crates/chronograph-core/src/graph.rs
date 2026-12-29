@@ -25,10 +25,11 @@ use crate::lookup::{self, Kind, Lookups};
 use crate::once::Once;
 use crate::pvec::{CopyStats, PVec, Slot};
 use crate::sha256::{Sha256, hex};
+use crate::slots::{NodeRanks, PerNode, Slots};
 use crate::symbols::{Claims, Handle, MAX_HANDLES, NamesView, SymbolTable};
 use crate::version::{
-    CommitDelta, EdgeAttrChange, EdgeChange, Lineage, NodeAttrChange, NodeChange, Own, VersionId,
-    VersionMeta, is_descendant, kept_beyond, walk_back,
+    CommitDelta, EdgeAttrChange, EdgeChange, Lineage, NodeAttrChange, NodeChange, Own, Tentative,
+    VersionId, VersionMeta, is_descendant, kept_beyond, walk_back,
 };
 
 /// Neighbor order used while merging a batch of edges into buckets (UTF-8 order of IDs, either
@@ -270,8 +271,13 @@ impl GraphState {
     /// The nodes in ID order. `O(n log n)` comparisons on every call, of integer ranks
     /// instead of IDs when a rank table is available.
     pub(crate) fn sorted_nodes(&self, symbols: &SymbolTable, names: &NamesView) -> Vec<Handle> {
+        self.sorted_by(self.ranks(symbols, true), names)
+    }
+
+    /// [`GraphState::sorted_nodes`] with the rank table `ranks`, if there is one.
+    pub(crate) fn sorted_by(&self, ranks: Option<Arc<[u32]>>, names: &NamesView) -> Vec<Handle> {
         let mut nodes: Vec<Handle> = self.nodes.iter().map(|(h, _)| h as Handle).collect();
-        match self.ranks(symbols, true) {
+        match ranks {
             Some(ranks) => {
                 cancel::sort_by(&mut nodes, |&a, &b| {
                     #[cfg(test)]
@@ -576,6 +582,8 @@ pub struct Graph {
     pub(crate) merging: Option<Merging>,
     /// Inside a transaction, its claims on the IDs it interned.
     pub(crate) claims: Option<Claims>,
+    /// Who holds the IDs that the workspace interns, if they are not the lineage's for good.
+    pub(crate) tentative: Option<Arc<Tentative>>,
     mode: EditMode,
 }
 
@@ -641,7 +649,10 @@ impl<'g> Transaction<'g> {
             let claims = std::mem::replace(&mut g.claims, outer).unwrap_or_default();
             match &mut g.claims {
                 Some(outer) => outer.absorb(claims),
-                None => g.lineage.symbols.keep(claims),
+                None => match &g.tentative {
+                    Some(tentative) => tentative.absorb(claims),
+                    None => g.lineage.symbols.keep(claims),
+                },
             }
         }
         if let Some(mut outer) = before.pending {
@@ -731,6 +742,7 @@ impl Graph {
             unlocked: false,
             merging: None,
             claims: None,
+            tentative: None,
             mode: EditMode::Ordinary,
         }
     }
@@ -791,6 +803,7 @@ impl Graph {
         Some(Snapshot {
             inner: Arc::new(SnapshotInner {
                 lineage: self.lineage.clone(),
+                tentative: self.tentative.clone(),
                 meta,
                 state: self.state.clone(),
                 lookups: Mutex::new(self.state.lookups.clone()),
@@ -1235,7 +1248,12 @@ impl Graph {
             return Err(Error::CapacityExceeded);
         }
         let symbols = &self.lineage.symbols;
-        let handles = symbols.intern_many(ids, self.claims.as_mut())?;
+        let handles = match (&mut self.claims, &self.tentative) {
+            (None, Some(tentative)) => {
+                tentative.intern(|claims| symbols.intern_many(ids, claims))?
+            }
+            (claims, _) => symbols.intern_many(ids, claims.as_mut())?,
+        };
         // Slots a bottom-up build would cover: up to the largest new handle. Handles are
         // lineage-wide, so a few new nodes can have large handles (for example on a branch of an
         // empty root after siblings interned many IDs); those are inserted by path copying.
@@ -1389,10 +1407,14 @@ impl Graph {
             .collect();
         let mut changes = self.resolve_existing_edges(&edges)?;
         self.edit(|g| {
-            for (change, (_, _, weight)) in changes.iter_mut().zip(&owned) {
-                let old = std::mem::replace(&mut change.2, *weight);
-                g.note_edge(g.key(change.0, change.1), Some(old), Some(*weight));
-            }
+            let mut weights = owned.iter().map(|&(_, _, weight)| weight);
+            // The same weight is a net-zero edit that keeps the stored blocks shared.
+            changes.retain_mut(|change| {
+                let weight = weights.next().expect("one weight for each edge");
+                let old = std::mem::replace(&mut change.2, weight);
+                g.note_edge(g.key(change.0, change.1), Some(old), Some(weight));
+                old != weight
+            });
             g.reweigh_all(&changes);
         });
         Ok(())
@@ -1706,7 +1728,9 @@ impl Graph {
             .state
             .edge_weight(hu, hv, &names)
             .ok_or_else(|| Error::EdgeNotFound(u.into(), v.into()))?;
-        self.reweigh(hu, hv, weight, &names);
+        if weight != old {
+            self.reweigh(hu, hv, weight, &names);
+        }
         let key = self.key(hu, hv);
         self.note_edge(key, Some(old), Some(weight));
         Ok(())
@@ -2162,6 +2186,7 @@ impl Graph {
             unlocked: self.unlocked,
             merging: self.merging.clone(),
             claims: None,
+            tentative: self.tentative.clone(),
             mode: self.mode,
         };
         let version = committed.commit_again(message, timestamp, None)?;
@@ -2212,6 +2237,7 @@ impl Graph {
             bound: self.state.bound,
             weight_bound: self.state.weight_bound,
             commit_id: OnceLock::new(),
+            tentative: self.tentative.clone(),
         });
         self.parent = Some(meta.clone());
         self.pending = Some(Pending::default());
@@ -2219,6 +2245,7 @@ impl Graph {
         Snapshot {
             inner: Arc::new(SnapshotInner {
                 lineage: self.lineage.clone(),
+                tentative: self.tentative.clone(),
                 meta,
                 state: self.state.clone(),
                 lookups: Mutex::new(self.state.lookups.clone()),
@@ -2451,10 +2478,12 @@ impl Snapshot {
             bound: old.meta.bound,
             weight_bound: old.meta.weight_bound,
             commit_id: OnceLock::new(),
+            tentative: old.tentative.clone(),
         };
         Snapshot {
             inner: Arc::new(SnapshotInner {
                 lineage: old.lineage.clone(),
+                tentative: old.tentative.clone(),
                 meta: Arc::new(meta),
                 state: old.state.clone(),
                 lookups: Mutex::new(lookup::lock(&old.lookups).clone()),
@@ -2493,6 +2522,7 @@ impl Snapshot {
             unlocked: false,
             merging: None,
             claims: None,
+            tentative: None,
             mode: EditMode::Draft,
         };
         let mut again = Vec::new();
@@ -2516,6 +2546,7 @@ impl Snapshot {
         let snapshot = Snapshot {
             inner: Arc::new(SnapshotInner {
                 lineage,
+                tentative: target.tentative.clone(),
                 meta: target.clone(),
                 lookups: Mutex::new(g.state.lookups.clone()),
                 lists_read: AtomicU64::new(0),
@@ -2531,6 +2562,8 @@ impl Snapshot {
 
 pub(crate) struct SnapshotInner {
     pub(crate) lineage: Arc<Lineage>,
+    /// What a branch of this version starts with (see [`Snapshot::tentatively`]).
+    tentative: Option<Arc<Tentative>>,
     pub(crate) meta: Arc<VersionMeta>,
     pub(crate) state: GraphState,
     /// The indexes of `state` that lookups have asked for so far, also after the commit.
@@ -2567,6 +2600,34 @@ impl fmt::Debug for Snapshot {
 }
 
 impl Snapshot {
+    /// This version for an attempt that may fail: the IDs that branches of it intern, and those of the
+    /// versions made on them, leave the lineage with the last of these versions, unless somebody else
+    /// interned them too, or [`Snapshot::keep_names`] is called on one of them. Whoever holds such a
+    /// version, for example a check that refuses it, can go on using it.
+    pub(crate) fn tentatively(&self) -> Snapshot {
+        let old = &*self.inner;
+        Snapshot {
+            inner: Arc::new(SnapshotInner {
+                lineage: old.lineage.clone(),
+                tentative: Some(Arc::new(Tentative::new(old.lineage.clone()))),
+                meta: old.meta.clone(),
+                state: old.state.clone(),
+                lookups: Mutex::new(lookup::lock(&old.lookups).clone()),
+                lists_read: AtomicU64::new(old.lists_read.load(Ordering::Relaxed)),
+                digest: old.digest.clone(),
+                frozen: old.frozen.clone(),
+                sparql: old.sparql.clone(),
+            }),
+        }
+    }
+
+    /// The attempt that made this version ([`Snapshot::tentatively`]) has succeeded: its IDs stay.
+    pub(crate) fn keep_names(&self) {
+        if let Some(tentative) = &self.inner.tentative {
+            tentative.keep();
+        }
+    }
+
     pub(crate) fn state(&self) -> &GraphState {
         &self.inner.state
     }
@@ -2620,6 +2681,16 @@ impl Snapshot {
         state
     }
 
+    /// The content of this version with the indexes of `kinds`. Those that it has not are built for
+    /// the caller alone: neither the version nor its lineage keeps anything.
+    pub(crate) fn with_own_lookups(&self, kinds: &[Kind]) -> GraphState {
+        let mut state = self.content();
+        let mut own = state.lookups.clone();
+        lookup::apart(&mut own, kinds, &state, &self.inner.lineage);
+        state.lookups = own;
+        state
+    }
+
     pub(crate) fn names(&self) -> NamesView {
         self.inner.lineage.symbols.view()
     }
@@ -2630,16 +2701,24 @@ impl Snapshot {
         self.inner.state.ranks(&self.inner.lineage.symbols, compute)
     }
 
-    /// Ranks of this version's nodes in ID order, by handle: the lineage's table, or one of this
-    /// version's nodes only (other handles have rank 0) where computing that is not worth it.
-    /// `O(n log n)` plus the table's `O(bound)` slots, for callers with arrays of that size.
-    pub(crate) fn node_ranks(&self) -> Arc<[u32]> {
-        self.tie_ranks(true).unwrap_or_else(|| {
-            let mut ranks = vec![0u32; self.inner.state.bound];
+    /// The table of [`Snapshot::tie_ranks`] for these slots.
+    pub(crate) fn known_ranks<S: Slots>(&self, slots: S, compute: bool) -> Option<NodeRanks<S>> {
+        let table = self.tie_ranks(compute)?;
+        let values = slots.select(table);
+        Some(PerNode { slots, values })
+    }
+
+    /// Ranks of this version's nodes in ID order: from the lineage's table, or of this version's
+    /// nodes only (other handles have rank 0) where computing that is not worth it. `O(n log n)`
+    /// plus the slots.
+    pub(crate) fn node_ranks<S: Slots>(&self, slots: S) -> NodeRanks<S> {
+        self.known_ranks(slots, true).unwrap_or_else(|| {
+            let mut ranks = slots.array(0u32);
             for (rank, h) in self.sorted_handles(&self.names()).into_iter().enumerate() {
-                ranks[h as usize] = rank as u32;
+                ranks[h] = rank as u32;
             }
-            ranks.into()
+            let values = ranks.values.into();
+            PerNode { slots, values }
         })
     }
 
@@ -3241,6 +3320,7 @@ impl Snapshot {
             unlocked: false,
             merging: None,
             claims: None,
+            tentative: self.inner.tentative.clone(),
             mode: EditMode::Ordinary,
         }
     }
@@ -3423,7 +3503,7 @@ mod tests {
             pub(crate) static ENDPOINT_SEARCHES: Cell<usize> = const { Cell::new(0) };
             /// Slots of the maps from handles to the node indexes of dense views.
             pub(crate) static INDEX_SLOTS: Cell<usize> = const { Cell::new(0) };
-            /// Parent or preorder slots initialized by static forest and dominator builds.
+            /// Slots of the scratch arrays with a value for each node ([`crate::slots`]).
             pub(crate) static HANDLE_SLOTS: Cell<usize> = const { Cell::new(0) };
             /// Slots of the dense arrays that bulk node insertions build tries from.
             pub(crate) static DENSE_NODE_SLOTS: Cell<usize> = const { Cell::new(0) };

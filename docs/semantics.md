@@ -36,6 +36,8 @@ Rust equivalents. The error table at the end maps every core error to its Python
   `add_edge(u, v, weight=1)`, `remove_edge`, `set_weight`. Atomic batches: `add_nodes(ids)`,
   `add_edges(triples)`, `remove_nodes(ids)`, `remove_edges(pairs)`, `set_weights(triples)` and
   `apply_diff(diff)` (see [changes and merges](#changes-and-merges)). All return `None`.
+  Setting a weight that the edge has already is an edit without an effect: the next version shares
+  the storage of the edge with its parent, and their diff does not have it.
 - Statements: `execute(graph, text, params)` applies a statement of the
   [query language](query.md#changing-a-workspace) (`CREATE`, `MERGE`, `SET`, `REMOVE`,
   `DELETE`) as one atomic, deterministic edit and returns its rows and counters.
@@ -789,8 +791,8 @@ return immutable indexes with the same members and `at(target)` rules as `Compon
 `policy`, `stats`, `version_id`, `snapshot`, `with_policy`, `diff`). Every answer they give is unique (a
 partition, counts, core numbers, a flow value and the minimal minimum cut, a dominator tree), so an
 incremental result always equals a fresh build on the target.
-Their internal certificates (topological labels, the k-order, the flow itself) may differ from a
-fresh build's and are not exposed.
+Their internal certificates (topological labels, the k-order) may differ from a fresh build's and
+are not exposed. The flow itself may differ, too, and only `MaxFlow.flow()` shows it.
 
 - **`StrongComponents`** (directed graphs; `GraphKindError` otherwise): `strongly_connected(u, v)`
   (every node is strongly connected to itself), `component_size(u)`, `representative(u)` (the
@@ -839,6 +841,15 @@ fresh build's and are not exposed.
   endpoint, sink-side endpoint, capacity)` for the edges leaving the source side; the capacities
   add up to `value`), `source`, `sink`. `source == sink` raises `InvalidValueError`; `at` to a
   version without the source or the sink raises `SourceMissingError` / `SinkMissingError`.
+  `flow()` lists the maximum flow that the index holds: `(tail, head, amount)` for every edge with
+  a net flow, sorted by ID, with exact amounts. An undirected edge appears in the direction in which
+  it is used, and of two opposite arcs at most one appears. The amounts keep the capacities, as
+  much arrives as leaves at every node but the source and the sink, and `value` is what leaves the
+  source less what arrives there. **A graph can have several maximum flows, and which one an index
+  holds depends on its history**: after `at`, `flow()` may differ from that of a new index for the
+  same version, and flow may go round in a circle. The value and the cut are always the same, and
+  `diff` compares only the sides of the cut. The list is computed on every call, by reading the
+  whole flow.
   Insertions and capacity increases are incremental under both policies (`stats["reused_cut"]` is
   `True` when a local search proved that the previous flow is still maximum). Conservative
   rebuilds on any removal or capacity decrease. Dynamic keeps the flow and the cut if these neither
@@ -927,15 +938,18 @@ fresh build's and are not exposed.
   dynamic also maintains removals. The same lineage and descendant rules apply. A move that
   exceeds its [budget](#work-budgets) rebuilds. A query without an incremental plan (for example
   a path with `+` or a call to `RAND`) rebuilds with a reason on every move.
-- **`shacl.Validator`** (`shacl.validator(data, shapes, *, policy="conservative", graph=None)`,
+- **`shacl.Validator`** (`shacl.validator(data, shapes, *, policy="conservative", graph=None, max_solutions=None)`,
   directed multigraphs holding RDF; `GraphKindError` otherwise; see [SHACL](shacl.md)) holds the
   SHACL validation of the data graph (the default graph, a named graph or a union of
   graphs), or of everything that an `ontology.Reasoner` given as `data` entails, with `conforms`,
   `results` (sorted `ValidationResult` tuples, a multiset), `results_for(node)`,
   `focus_node_count`, `report()` and `changes(other)`
   ([below](#differences-between-two-versions-of-an-index)), and the members and `at(target)` rules
-  above. The results
-  always equal a fresh validation of the version. An update validates again the (shape, focus
+  above. `max_solutions` bounds each step of each SPARQL query, including on updates; exceeding it
+  raises `LimitExceededError` naming the shape. Only the data moves: `GRAPH $shapesGraph` reads
+  the original shapes graph. The results always equal a fresh validation of the version.
+  With a limit, every focus node that can run a query is checked again, since intermediate
+  solutions count even when they do not reach the result. Otherwise an update validates again the (shape, focus
   node) pairs whose targets or reads a changed triple touches, found by a backward search along
   the shapes' paths and the patterns of their [SPARQL queries](shacl.md#incremental-validation) over
   the target version. Conservative rebuilds with a reason when a commit removes a triple whose
@@ -1051,6 +1065,15 @@ which only `new` has, and `removed`, which only `old` has:
 | `shacl.Validator` | the validation results, a multiset difference: violations that are new and violations that are resolved |
 | `ontology.Reasoner` | the entailed `triples`, the `unsatisfiable_classes` and the `inconsistencies` |
 
+For these five indexes `timeline(versions)` returns one `changes` feed per target, moving one
+index with `at`. Each target must be the same version or a descendant of the preceding one,
+starting with the index's version. A repeated version gives an empty difference. For Datalog,
+ontologies and shapes an error identifies the failing target.
+
+`datalog_history`, `ontology.history` and `shacl.history` use the [same spans as a query](standing-queries.md#what-a-query-has-returned-query_history):
+from `since` (the root by default) through the snapshot along the parent line. A merge brings
+in the changes of the other branch at the merge, not at the dates of the other branch's commits.
+
 - Nodes that only one of the two versions has are not listed by `diff`; `diff` of the snapshots names
   them. The forest's edges are listed with the nodes that came or went.
 - Every list has a fixed order, that of the index's own members (rows are sorted by their values), so
@@ -1120,7 +1143,9 @@ keeps nodes in the order in which the lineage first saw their IDs: `copied_block
 - `save(snapshot, path)` writes atomically (temporary file in the same directory, flushed and
   synced, then renamed; on POSIX the directory is synced too), so readers never observe a partial
   file; anything but a snapshot is a `TypeError` and leaves the file alone. `load(path)` reads it
-  back.
+  back. Windows does not let a file be replaced while somebody reads it, or be read while it is
+  replaced, so there the two wait for each other, for at most 10 seconds (`PermissionError` then).
+  A right that is missing looks the same to them, so that error can take as long.
 - Snapshots pickle through the same encoding (same content and message, new lineage).
   [Diffs](#changes-and-merges), [repository handles](#repositories) and results that are plain data,
   such as `QueryResult`, pickle too, and so do
@@ -1164,7 +1189,9 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
   below): a version stored or loaded through the handle is returned from memory, and a history is
   read back only to the newest remembered version, so `store(s)` followed by `load(s.commit_id)` on
   one handle is no read-back check; load through a fresh handle (or after `forget()`) to check what
-  is on disk. `log(commit_id)` reads and checks every object of a history and lists each commit
+  is on disk. `commit_id in repo` (Rust: `contains`) always looks at the disk, never at what the
+  handle remembers, and forgets nothing; [below](#garbage-collection) is how long its answer holds.
+  It looks for the object without reading it. `log(commit_id)` reads and checks every object of a history and lists each commit
   once, oldest first: for a merge the history of its parent, then what the merge brought in, then
   the merge, whose `CommitInfo.merged` names the version merged.
   `log(commit_id, limit=n)` (Rust: `log_limited`) reads and checks at most `n` commits, newest
@@ -1207,13 +1234,36 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
   (`.expected`, `.actual`) and changes nothing. Deleting a ref that does not exist
   (`commit_id=None`, `expected=None`) is a no-op, also when the name is a prefix of nested refs,
   which stay. Waiting longer than `lock_timeout` seconds (default 10, `0 <= lock_timeout < 2**64`) for another writer raises
-  `RepositoryLockedError` (also a `TimeoutError`); a lock file left by a crashed process must be
-  deleted by hand. Creating a ref also waits for the locks of refs that cannot exist beside it:
+  `RepositoryLockedError` (also a `TimeoutError`). Creating a ref also waits for the locks of refs that cannot exist beside it:
   those above and below it (`a` and `a/b`), and those whose names differ only in letter case. So of
   several writers that start together one creates its ref, and the others are told why they cannot.
   The error names the lock file, for a server too. Reading refs and objects takes no lock. Windows lets
   nobody open what another writer is deleting at that moment, though, so readers and writers wait until
-  it is gone, for at most 10 seconds (`RepositoryError` then).
+  it is gone, for at most 10 seconds (`RepositoryError` then). Who has no right to create the lock file
+  gets a `RepositoryError` soon, and not after `lock_timeout`: nobody holds that lock.
+- **Locks of processes that have crashed.** A lock is taken over only if it is certain that its holder
+  runs no more. On Windows the system deletes the lock file when its process ends, whatever ends it. On
+  Linux the next writer removes it if it was made on the same machine, since its last start and in the
+  same container (PID and time namespace), and no process with that number and start time is left.
+  Everything else stays locked until somebody deletes the file by hand: a lock from another machine,
+  from before a restart or a power failure, from another container or from an earlier version, every
+  lock on macOS, and one on a system whose `/proc` hides the processes of others (`hidepid`). Make sure
+  that nobody is at work before you delete one.
+- **Locks that get lost.** Somebody may delete the lock file of a writer that is at work, and a file
+  server closes the files of a client whose connection breaks, which deletes the lock on Windows. So a
+  writer asks directly before it replaces or deletes the ref whether it still holds its lock, and a
+  collection before it moves or deletes objects. If not, that is a `RepositoryError` ("the lock was
+  lost"), and the ref is where it was. Between that question and the change there is still a moment, far
+  shorter than the work before it, in which a loss goes unnoticed.
+- **A repository that has gone.** If its directory was moved or deleted, or its volume is no longer
+  mounted, every operation of a handle that reads or writes files raises `RepositoryError`, and none
+  begins a new history in what is there instead. When the directory is back, the handle works
+  again. Only `init` (and a clone) creates `refs` and `objects`; a writer that misses one of them raises
+  `RepositoryError`, too. Some tools do not copy empty directories: `init` on such a copy adds what is missing.
+- **Files of other programs.** Files named `desktop.ini`, `thumbs.db` or `ehthumbs.db` in `refs`, in any
+  case, are left there by programs that show directories. They are no refs, unless they hold a commit ID.
+  Any other file there with a name that a ref can have, but no commit ID in it, is a damaged ref: `refs`,
+  `gc` and clones raise an error that names the file.
 - `publish(name, snapshot, *, base, implied_nodes=False, resolve=None, check=None)` stores the snapshot and
   moves the ref from `base` (the commit the snapshot was built from) to it. If another writer moved the ref first, the
   writer's own commits are replayed on the new tip (by the three-way rule of `rebase`) and the update
@@ -1315,11 +1365,19 @@ after that, and of histories that `compact_ref` has shortened stay stored until 
 - **What stays.** The histories of all refs and of `keep_commits` (a sequence of commit IDs; one ID
   alone raises `TypeError`) stay, with all that was merged into them, and so does every commit
   younger than `min_age_seconds`, with its history. The age of a commit counts from when it was last
-  stored or fetched (also when it was there already), or from when a ref let go of it. It protects
+  stored, fetched or uploaded to a server (also when it was there already), or from when a ref let go of it. It protects
   commits that are held by their IDs alone: between `store` and `update_ref`, between `fetch` and
   the merge of what it brought, during an upload, or while somebody reads on in the history of a ref
   that has moved. Choose a minimum age longer than such pauses. With `0`, a commit that no ref
   reaches can be gone at any moment; it can be stored again and has the same ID.
+- **Is a commit still there?** `commit_id in repo` tells whether a collection in any process has
+  deleted the commit, and `commit_id in remote` asks the server, which looks at its disk. A reader
+  that runs for long can ask this without losing anything: `load` goes on returning from memory
+  what the handle remembers, whether it is on disk or not. The answer describes the moment of the
+  look. `True` can be outdated at once, when another process deletes the commit right after it:
+  only a ref that reaches the commit, or an age below the minimum age of every collection, keeps
+  it. `False` can be outdated at once too, when another process stores the commit. So to build on a
+  commit, do not ask first: `publish` stores again what is missing.
 - **Others can read and write during a collection**, in all threads and processes and with any
   minimum age. A commit that a ref reaches is never missing, and `publish`, `update`, transactions,
   `push`, `pull` and clones store again what is deleted before their ref points at it (a hundred
@@ -1333,8 +1391,8 @@ after that, and of histories that `compact_ref` has shortened stay stored until 
   read, `gc` raises that error and deletes nothing, because what seems unreachable may be needed
   for the repair. An interrupted collection leaves a complete repository, and the next one finishes
   its work. Only one runs at a time: another one waits for `lock_timeout` seconds and then raises
-  `RepositoryLockedError`. If a crash left `gc.lock` behind, it must be deleted by hand, like the
-  lock file of a ref.
+  `RepositoryLockedError`. If a crash left `gc.lock` behind, the same holds as for the
+  [lock file of a ref](#repositories).
 - `compact_ref(name, *, keep_last=0)` **shortens the history** of a ref, so that a collection can
   delete the older commits. The version before the last `keep_last` commits becomes the root of a
   new history, with its content, message and time
@@ -1386,7 +1444,8 @@ after that, and of histories that `compact_ref` has shortened stay stored until 
   (`http://host[:port][/prefix]`; the host is a name or IPv4 address of ASCII letters, digits, `.`,
   `-` and `_`, or an IPv6 address in brackets, and anything else raises `InvalidValueError`); it
   connects only when used, and every `push`, `fetch`, `pull` and `clone_from` accepts it in place
-  of a `Repository`. `refs()` and `get_ref(name)` read the remote refs. Network failures, a wrong
+  of a `Repository`. `refs()` and `get_ref(name)` read the remote refs, and `commit_id in remote`
+  (Rust: `remote_has`) asks whether a commit is [still there](#garbage-collection). Network failures, a wrong
   token and unexpected replies raise `RepositoryError`; errors the server reports
   (`NotFastForwardError`, `CommitNotFoundError`, `RefNotFoundError`, `RepositoryLockedError`, ...)
   arrive as themselves. A push checks that the ID acknowledged is the one sent. If the
@@ -1623,6 +1682,7 @@ class overrides `items()`: that method gives the entries then, as for every othe
 | Missing parallel edge | `ParallelEdgeNotFound { u, v, key }` | `ParallelEdgeNotFoundError` (`EdgeNotFoundError`; `.edge`, `.key`) |
 | Removing an attribute that is not set | `AttributeNotFound` | `AttributeNotFoundError` (`KeyError`; `.node` or `.edge`, `.key`) |
 | Unrelated lineages, `at` to an ancestor or sibling, a version that the snapshot's history does not contain (`ancestor`, `amend`, `revert`) | `UnrelatedLineage`, `NotDescendant`, `NotInHistory { version, snapshot }` | `LineageError` (`ValueError`) |
+| A Datalog, ontology or SHACL timeline fails at a target not already named by `NotDescendant` | `AtVersion { version, source }` | the exception of `source`, with the version ID |
 | `at` to a version without the root | `SourceMissing` | `SourceMissingError` (`ValueError`; `.node`) |
 | `MaxFlow.at` to a version without the sink | `SinkMissing` | `SinkMissingError` (`ValueError`; `.node`) |
 | `diff` of indexes with different roots, directions or sinks; `changes` between versions of different queries, programs, validations or reasoners | `SourceMismatch`, `DirectionMismatch`, `IndexMismatch(message)` | `IndexMismatchError` (`ValueError`) |
@@ -1655,6 +1715,7 @@ class overrides `items()`: that method gives the entries then, as for every othe
 | Unknown `policy` / `direction` value | (enums) | `InvalidValueError` (`ValueError`) |
 | Algorithm-library measure on a disconnected graph | `NotConnected` | `NotConnectedError` (`InvalidValueError`, `ValueError`) |
 | Iteration without convergence, or an exact optimization that needs more than its `max_pivots` | `NoConvergence(iterations)` | `ConvergenceError` (`RuntimeError`; `.iterations`) |
+| Integer program that needs more than its `max_nodes` or `max_pivots` | `IntegerProgramUnfinished(so_far)` | `ConvergenceError` (`RuntimeError`; `.iterations`, `.best_objective`, `.best_x`, `.bound`) |
 | Distance or size overflow | `Overflow` | `LimitExceededError` (`OverflowError`) |
 | More than 2³² − 1 distinct IDs in a lineage, or more than 2³² − 2 nodes in one version (the most a snapshot stores) | `CapacityExceeded` | `LimitExceededError` (`OverflowError`) |
 | Error from a user algorithm | `Algorithm` | (Rust only) |
@@ -1797,10 +1858,19 @@ the basis that the exact computation starts from, so it can change which of seve
 solutions is returned, never the status or the optimal value. The same holds for the basis that
 `LinearProgram.solve` and `linear_program` may be given to start from
 ([scenarios](linear-programming.md#scenarios)): it is a hint, whatever program it is from, and the
-certificate is checked against the program at hand. `verify` of a result repeats the check, also for a
+certificate is checked against the program at hand. The `start` of `multicommodity_flow`
+([an earlier result](linear-programming.md#a-flow-from-an-earlier-result)) is such a hint, too. `verify` of a result repeats the check, also for a
 changed program or [another version](linear-programming.md#is-the-plan-still-optimal) of the graph.
-`max_pivots` limits the work; a call that needs more raises a `ConvergenceError`. Edge weights are read exactly as
-capacities, and results are deterministic. Like the rest of the library, both compute on one
+`max_pivots` limits the work; a call that needs more raises a `ConvergenceError`.
+
+With `integers`, the answer is the optimum among the points where these variables are integers
+([integer programs](linear-programming.md#integer-programs)), never one within a tolerance. Its certificate is a
+tree of branches whose leaves cover all of these points, each with multipliers that prove that it is empty
+or not better than the answer; `verify` checks it without the solver. The order of the search is fixed, so its
+counts are the same everywhere.
+If `max_nodes` or `max_pivots` ends it, the `ConvergenceError` has the best point so far and the proved bound.
+
+Edge weights are read exactly as capacities, and results are deterministic. Like the rest of the library, both compute on one
 snapshot; there is no incremental index for them.
 
 ## Memory retention
@@ -1822,8 +1892,11 @@ snapshot; there is no incremental index for them.
 - IDs introduced by dropped branches stay in the lineage symbol table until every object of the
   lineage is gone. An edit that fails leaves no ID behind: single edits and batches are checked
   before they intern anything, and an all-or-nothing operation of several steps (a SPARQL Update
-  request, a Cypher statement, loading a document, `amend`) takes the IDs of its first steps back
-  when a later one fails, except those that another branch interned meanwhile.
+  request, a Cypher statement, loading a document, `amend`, a
+  `publish` that replays commits) takes the IDs of its first steps back when a later one fails, except
+  those that another branch interned meanwhile. If a `publish` is refused after its replay (by its
+  `check`, or because another writer was faster), the new IDs go with the last object that holds the
+  refused version.
 - Dropping the last handle frees everything; long histories are released iteratively (no deep
   recursion). The library never compacts a history by itself: it grows until
   [`without_history`](#endless-histories-without_history) starts a new one.

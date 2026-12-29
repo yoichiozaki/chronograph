@@ -3,6 +3,9 @@
 
 mod common;
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
 use chronograph_core::{Error, Graph, MaxFlow, Snapshot, UpdateMode, UpdatePolicy, max_flow};
 use common::{Model, Rng};
 
@@ -16,6 +19,33 @@ fn check(m: &Model, index: &MaxFlow, s: &str, t: &str, ctx: &str) {
     for n in &m.nodes {
         assert_eq!(index.on_source_side(n).unwrap(), side.contains(n), "{ctx}");
     }
+    check_flow(m, &index.flow(), value, (s, t), ctx);
+}
+
+/// `flow` is a flow of this value on the model: sorted, one entry for each pair, within the
+/// capacities and conserved at every node but the terminals.
+fn check_flow(
+    m: &Model,
+    flow: &[(Arc<str>, Arc<str>, u64)],
+    value: u128,
+    (s, t): (&str, &str),
+    ctx: &str,
+) {
+    assert!(flow.is_sorted(), "{ctx}: {flow:?}");
+    let mut pairs = BTreeSet::new();
+    let mut net: BTreeMap<&str, i128> = BTreeMap::new();
+    for (u, v, amount) in flow {
+        assert!(u != v && *amount > 0, "{ctx}: {flow:?}");
+        assert!(pairs.insert((u.min(v), u.max(v))), "{ctx}: {flow:?}");
+        let capacity = m.edges.get(&m.key(u, v)).copied().unwrap_or(0);
+        assert!(*amount <= capacity, "{ctx}: {u} -> {v}: {amount}");
+        *net.entry(u).or_default() += i128::from(*amount);
+        *net.entry(v).or_default() -= i128::from(*amount);
+    }
+    net.retain(|_, amount| *amount != 0);
+    let value = value as i128;
+    let expected = [(s, value), (t, -value)].into_iter().filter(|e| e.1 != 0);
+    assert_eq!(net, expected.collect(), "{ctx}: {flow:?}");
 }
 
 #[test]
@@ -51,6 +81,40 @@ fn classic_network_and_wide_capacities() {
     .unwrap();
     let wide = max_flow(&w.commit(""), "t", "s").unwrap();
     assert_eq!(wide.value(), 2 * u64::MAX as u128);
+    // The amounts are exact, in the direction of the flow.
+    let flow = wide.flow();
+    let got: Vec<_> = flow.iter().map(|(u, v, f)| (&**u, &**v, *f)).collect();
+    let all = u64::MAX;
+    assert_eq!(
+        got,
+        [
+            ("a", "s", all),
+            ("b", "s", all),
+            ("t", "a", all),
+            ("t", "b", all)
+        ]
+    );
+}
+
+#[test]
+fn a_moved_index_may_hold_another_maximum_flow() {
+    let mut g = Graph::directed();
+    g.add_nodes(["s", "m", "a", "b", "t"]).unwrap();
+    g.add_edges([("s", "m", 1), ("m", "b", 1), ("b", "t", 1)])
+        .unwrap();
+    let old = max_flow(&g.commit("through b"), "s", "t").unwrap();
+    g.add_edges([("m", "a", 1), ("a", "t", 1)]).unwrap();
+    let target = g.commit("a as well");
+    let (moved, fresh) = (
+        old.at(&target).unwrap(),
+        max_flow(&target, "s", "t").unwrap(),
+    );
+    assert_eq!(moved.flow(), old.flow());
+    assert_ne!(moved.flow(), fresh.flow());
+    assert_eq!(
+        (moved.value(), moved.cut_edges()),
+        (fresh.value(), fresh.cut_edges())
+    );
 }
 
 #[test]

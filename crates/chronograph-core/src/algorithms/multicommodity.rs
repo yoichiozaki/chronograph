@@ -101,8 +101,10 @@ pub struct MulticommodityStats {
     pub rounds: u64,
     /// Rounds whose master problem was solved and priced in exact arithmetic.
     pub exact_rounds: u64,
-    /// Paths generated (columns of the master problem).
+    /// Paths generated or taken from an earlier flow (columns of the master problem).
     pub columns: u64,
+    /// Those of them that came from the earlier flow of [`multicommodity_flow_from`]; 0 without one.
+    pub start_columns: u64,
     /// Rows of the final master problem: the commodities with a constraint and the edges some
     /// generated path uses.
     pub rows: u64,
@@ -381,10 +383,14 @@ impl Network {
 
     /// The edge from `u` to `v`, if it has positive capacity.
     fn find(&self, u: usize, v: usize) -> Option<u32> {
+        self.arc(u, v).map(|a| self.edge[a])
+    }
+
+    /// The arc from `u` to `v`, if the edge has positive capacity.
+    fn arc(&self, u: usize, v: usize) -> Option<usize> {
         let row = &self.to[self.start[u]..self.start[u + 1]];
-        row.binary_search(&(v as u32))
-            .ok()
-            .map(|i| self.edge[self.start[u] + i])
+        let at = row.binary_search(&(v as u32)).ok()?;
+        Some(self.start[u] + at)
     }
 }
 
@@ -780,6 +786,64 @@ const PASSES: u32 = 15;
 /// parallel if that pays. More would send too many commodities the same way.
 const BATCH: usize = 8;
 
+/// The paths, as node IDs, that together carry the flow of one commodity: from where more flows out than
+/// in to where more flows in. A flow that is not one, which [`MulticommodityFlow::from_parts`] accepts,
+/// has fewer or none.
+fn paths_of(flow: &[RationalEdge]) -> Vec<Vec<&str>> {
+    let ticker = Ticker::new();
+    let mut out: BTreeMap<&str, Vec<(&str, Rational)>> = BTreeMap::new();
+    let mut surplus: BTreeMap<&str, Rational> = BTreeMap::new();
+    for (u, v, x) in flow.iter().filter(|(_, _, x)| x.is_positive()) {
+        ticker.tick();
+        out.entry(u).or_default().push((v, x.clone()));
+        let there = surplus.entry(u).or_insert_with(Rational::zero);
+        *there = &*there + x;
+        let there = surplus.entry(v).or_insert_with(Rational::zero);
+        *there = &*there - x;
+    }
+    let mut paths = Vec::new();
+    for (&source, _) in surplus.iter().filter(|(_, x)| x.is_positive()) {
+        let mut path = vec![source];
+        // Every turn takes a step or removes an edge.
+        loop {
+            ticker.tick();
+            let at = path[path.len() - 1];
+            let arrived = surplus[at].is_negative();
+            let next = out.get(at).and_then(|edges| edges.last()).map(|e| e.0);
+            let (from, whole) = match next.filter(|_| !arrived) {
+                Some(next) => {
+                    let circle = path.iter().position(|&x| x == next);
+                    path.push(next);
+                    let Some(from) = circle else {
+                        continue;
+                    };
+                    (from, false)
+                }
+                None if path.len() == 1 => break,
+                None => (0, arrived),
+            };
+            // Takes what the path carries, or a circle on it, out of the flow.
+            let tails = &path[from..path.len() - 1];
+            let amounts = tails.iter().map(|u| &out[u][out[u].len() - 1].1);
+            let amount = amounts.min().expect("at least one edge").clone();
+            for u in tails {
+                let edges = out.get_mut(u).expect("edges of the path");
+                let last = edges.len() - 1;
+                edges[last].1 = &edges[last].1 - &amount;
+                if edges[last].1.is_zero() {
+                    edges.pop();
+                }
+            }
+            if whole {
+                paths.push(std::mem::replace(&mut path, vec![source]));
+            } else {
+                path.truncate(from + 1);
+            }
+        }
+    }
+    paths
+}
+
 /// The column generation state.
 struct Master<'p, 'a> {
     p: &'p Problem<'a>,
@@ -876,6 +940,67 @@ impl<'p, 'a> Master<'p, 'a> {
         self.paths.push(PathColumn { commodity, arcs });
         self.basis.variables.push(BasisState::Lower);
         self.stats.columns += 1;
+        true
+    }
+
+    /// Takes the paths of an earlier flow that the network still has, for every commodity that goes from
+    /// the source of one to its sink, and the best path for each commodity that gets none. Returns
+    /// whether that is enough to start with: with too few of them, [`Master::first_paths`] costs less
+    /// than the rounds that it saves.
+    fn earlier_paths(&mut self, earlier: &MulticommodityFlow) -> bool {
+        let (p, net) = (self.p, &self.p.net);
+        let mut between: BTreeMap<(usize, usize), Vec<usize>> = BTreeMap::new();
+        for (k, c) in p
+            .commodities
+            .iter()
+            .enumerate()
+            .filter(|&(k, _)| p.active(k))
+        {
+            between.entry((c.0, c.1)).or_default().push(k);
+        }
+        let mut has_path = vec![false; p.commodities.len()];
+        for path in earlier.flows.iter().flat_map(|flow| paths_of(flow)) {
+            let nodes: Option<Vec<usize>> = path.iter().map(|id| p.g.index(id).ok()).collect();
+            let Some(nodes) = nodes else {
+                continue;
+            };
+            let Some(commodities) = between.get(&(nodes[0], nodes[nodes.len() - 1])) else {
+                continue;
+            };
+            let arcs = nodes
+                .windows(2)
+                .map(|w| net.arc(w[0], w[1]).map(|a| a as u32));
+            let Some(arcs) = arcs.collect::<Option<Vec<u32>>>() else {
+                continue;
+            };
+            for &k in commodities {
+                has_path[k] = true;
+                self.stats.start_columns += u64::from(self.add(k, arcs.clone()));
+            }
+        }
+        let active = (0..p.commodities.len()).filter(|&k| p.active(k));
+        let (served, missing): (Vec<usize>, Vec<usize>) = active.partition(|&k| has_path[k]);
+        // A concurrent flow is as good as its worst commodity. With one path for every eighth of them,
+        // it takes longer than from nothing.
+        let few = match p.objective {
+            FlowObjective::MaxConcurrent => 7 * missing.len() > served.len(),
+            _ => served.is_empty(),
+        };
+        if few {
+            return false;
+        }
+        let without = p.origins(|k| p.active(k) && !has_path[k]);
+        let len = &self.float.cost;
+        let trees = p.for_origins(&without, |origin| {
+            Tree::search(net, origin.source, &origin.sinks, len)
+        });
+        for (origin, tree) in without.iter().zip(&trees) {
+            for (k, t) in origin.pairs() {
+                if tree.length(t).is_some() {
+                    self.add(k, tree.path(net, t));
+                }
+            }
+        }
         true
     }
 
@@ -1230,9 +1355,38 @@ pub fn multicommodity_flow_with(
     objective: FlowObjective,
     options: FlowOptions,
 ) -> Result<MulticommodityFlow> {
+    solve_checked(snapshot, commodities, &objective, None, options)
+}
+
+/// [`multicommodity_flow_with`] that starts from the paths of an earlier flow, for example one of the
+/// version before an edge was closed: those that `snapshot` still has are the first columns of the master
+/// problem. A path serves every commodity with its source and its sink, wherever that is in the list, and
+/// a commodity for which there is none starts with its best path.
+///
+/// The earlier flow is where the search starts, and nothing more: it can be of any other problem, and one
+/// that does not fit costs only time. The status and the value are those of [`multicommodity_flow`] and
+/// the certificate is checked in the same way. Where several flows are optimal, which of them comes out
+/// can depend on the start, and so can the certificate.
+pub fn multicommodity_flow_from(
+    snapshot: &Snapshot,
+    commodities: &[Commodity],
+    objective: FlowObjective,
+    earlier: &MulticommodityFlow,
+    options: FlowOptions,
+) -> Result<MulticommodityFlow> {
+    solve_checked(snapshot, commodities, &objective, Some(earlier), options)
+}
+
+fn solve_checked(
+    snapshot: &Snapshot,
+    commodities: &[Commodity],
+    objective: &FlowObjective,
+    earlier: Option<&MulticommodityFlow>,
+    options: FlowOptions,
+) -> Result<MulticommodityFlow> {
     let g = snapshot.frozen();
-    let problem = Problem::new(snapshot, &g, commodities, &objective)?;
-    let result = solve(&problem, options)?;
+    let problem = Problem::new(snapshot, &g, commodities, objective)?;
+    let result = solve(&problem, earlier, options)?;
     result.verify(snapshot, commodities)?;
     Ok(result)
 }
@@ -1240,9 +1394,20 @@ pub fn multicommodity_flow_with(
 /// Rounds priced with floating-point duals before every round is exact.
 const FLOAT_ROUND_LIMIT: u64 = 2000;
 
-fn solve(p: &Problem<'_>, options: FlowOptions) -> Result<MulticommodityFlow> {
+fn solve(
+    p: &Problem<'_>,
+    earlier: Option<&MulticommodityFlow>,
+    options: FlowOptions,
+) -> Result<MulticommodityFlow> {
     let mut master = Master::new(p, options);
-    master.first_paths();
+    match earlier {
+        Some(earlier) => {
+            if !master.earlier_paths(earlier) {
+                master.first_paths();
+            }
+        }
+        None => master.first_paths(),
+    }
     let min_cost = matches!(p.objective, FlowObjective::MinCost(_));
     let mut solution = None;
     if !min_cost || master.routes_all()? {

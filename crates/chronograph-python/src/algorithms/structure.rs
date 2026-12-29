@@ -9,33 +9,11 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyInt, PyMapping, PyString};
 
 use super::{
-    Out, ToPy, edge_mapping, ids, node_mapping, one_or_many, opt_id, pair_refs, pairs, refs,
-    snapshot_result,
+    Out, ToPy, edge_mapping, ids, node_mapping, number_of, one_or_many, opt_id, pair_refs, pairs,
+    refs, snapshot_result,
 };
 use crate::cancel::{Compute, dict};
 use crate::{IntoPyResult, PySnapshot, arg, check_id, exc};
-
-macro_rules! plain {
-    ($(#[$doc:meta])* $name:ident) => {
-        $(#[$doc])*
-        #[pyfunction]
-        fn $name<'py>(py: Python<'py>, snapshot: PyRef<'_, PySnapshot>) -> Out<'py> {
-            let g = snapshot.inner.clone();
-            py.compute(move || alg::$name(&g)).py()?.to_py(py)
-        }
-    };
-}
-
-macro_rules! infallible {
-    ($(#[$doc:meta])* $name:ident) => {
-        $(#[$doc])*
-        #[pyfunction]
-        fn $name<'py>(py: Python<'py>, snapshot: PyRef<'_, PySnapshot>) -> Out<'py> {
-            let g = snapshot.inner.clone();
-            py.compute(move || alg::$name(&g))?.to_py(py)
-        }
-    };
-}
 
 macro_rules! with_nodes {
     ($(#[$doc:meta])* $name:ident, $arg:literal) => {
@@ -49,22 +27,6 @@ macro_rules! with_nodes {
             let g = snapshot.inner.clone();
             let v = ids(nodes, $arg)?;
             py.compute(move || alg::$name(&g, &refs(&v))).py()?.to_py(py)
-        }
-    };
-}
-
-macro_rules! weighted {
-    ($(#[$doc:meta])* $name:ident, $default:tt) => {
-        $(#[$doc])*
-        #[pyfunction]
-        #[pyo3(signature = (snapshot, *, weighted = $default))]
-        fn $name<'py>(
-            py: Python<'py>,
-            snapshot: PyRef<'_, PySnapshot>,
-            weighted: bool,
-        ) -> Out<'py> {
-            let g = snapshot.inner.clone();
-            py.compute(move || alg::$name(&g, weighted)).py()?.to_py(py)
         }
     };
 }
@@ -433,15 +395,7 @@ fn attribute_assortativity_coefficient(
 ) -> PyResult<f64> {
     let categories = PyDict::new(py);
     let map = node_mapping(labels, "labels", |_, v| {
-        let next = categories.len();
-        let id = match categories.get_item(&v)? {
-            Some(c) => c.extract::<usize>()?,
-            None => {
-                categories.set_item(&v, next)?;
-                next
-            }
-        };
-        Ok(id)
+        number_of(&categories, &v, categories.len())
     })?;
     let map: HashMap<String, usize> = map.into_iter().collect();
     let g = snapshot.inner.clone();

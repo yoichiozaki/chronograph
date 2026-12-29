@@ -261,25 +261,24 @@ pub fn dfs_successors(
     Ok(successors(&g, run.edges, None))
 }
 
-fn reach(g: &Frozen, v: usize, reverse: bool) -> Vec<usize> {
+/// The nodes that a search from `v` reaches, itself included, in ID order.
+fn reach(g: &Frozen, v: usize, reverse: bool) -> impl Iterator<Item = usize> {
     let tree = search(g, &[v], false, reverse, None, None);
-    (0..g.n())
-        .filter(|&x| x != v && tree.dist[x] != INF)
-        .collect()
+    (0..g.n()).filter(move |&x| tree.dist[x] != INF)
 }
 
 /// Nodes reachable from `node`, excluding it, sorted (its component if undirected). `O(n + m)`.
 pub fn descendants(snapshot: &Snapshot, node: &str) -> Result<Vec<Arc<str>>> {
     let g = snapshot.frozen();
     let v = g.index(node)?;
-    Ok(to_ids(&g, reach(&g, v, false)))
+    Ok(to_ids(&g, reach(&g, v, false).filter(|&x| x != v)))
 }
 
 /// Nodes that can reach `node`, excluding it, sorted (its component if undirected).
 pub fn ancestors(snapshot: &Snapshot, node: &str) -> Result<Vec<Arc<str>>> {
     let g = snapshot.frozen();
     let v = g.index(node)?;
-    Ok(to_ids(&g, reach(&g, v, g.directed)))
+    Ok(to_ids(&g, reach(&g, v, g.directed).filter(|&x| x != v)))
 }
 
 /// Whether `target` is reachable from `source` (a node always reaches itself).
@@ -295,8 +294,7 @@ pub fn node_connected_component(snapshot: &Snapshot, node: &str) -> Result<Vec<A
     let g = snapshot.frozen();
     require_undirected(&g)?;
     let v = g.index(node)?;
-    let tree = search(&g, &[v], false, false, None, None);
-    Ok(to_ids(&g, (0..g.n()).filter(|&x| tree.dist[x] != INF)))
+    Ok(to_ids(&g, reach(&g, v, false)))
 }
 
 #[cfg(test)]

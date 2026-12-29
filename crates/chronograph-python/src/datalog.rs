@@ -8,6 +8,7 @@ use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
 
 use crate::attrs::{to_value, value_to_py};
 use crate::cancel::{Compute, Objects, sequence};
+use crate::standing::{History, history, snapshots};
 use crate::{IntoPyResult, PySnapshot, arg, cannot_pickle, exc, parse_policy, type_name};
 
 pub(crate) fn datalog_stats<'py>(
@@ -96,19 +97,27 @@ fn to_fact(fact: &Bound<'_, PyAny>) -> PyResult<Vec<Term>> {
     Ok(out)
 }
 
+/// A fact with None for any value.
+fn to_pattern(pattern: &Bound<'_, PyAny>) -> PyResult<Vec<Option<Term>>> {
+    let (mut out, objects) = (Vec::new(), Objects::default());
+    for item in sequence(
+        pattern,
+        "a pattern is a sequence of values and None (a tuple)",
+    )? {
+        let item = item?;
+        out.push(if item.is_none() {
+            None
+        } else {
+            Some(to_term(&item, &objects)?)
+        });
+    }
+    Ok(out)
+}
+
 /// Program errors are QuerySyntaxError with the position as a character index into the
 /// program (like query errors), named as Datalog errors.
-fn program_err(text: &str, e: core::Error) -> PyErr {
-    match e {
-        core::Error::QuerySyntax { message, position } => {
-            let at = text[..position.min(text.len())].chars().count();
-            exc::QuerySyntaxError::new_err((
-                format!("Datalog syntax error at position {at}: {message}"),
-                at,
-            ))
-        }
-        other => crate::to_py_err(other),
-    }
+pub(crate) fn program_err(text: &str, e: core::Error) -> PyErr {
+    crate::query::error_in("Datalog", text, e)
 }
 
 /// Immutable materialization of a Datalog program on one version (see datalog()).
@@ -170,11 +179,25 @@ impl PyDatalog {
         Ok(d)
     }
 
-    /// The facts of a relation the program defines, as sorted tuples. InvalidValueError for a
-    /// relation the program does not define.
-    fn relation<'py>(&self, py: Python<'py>, name: &str) -> PyResult<Bound<'py, PyList>> {
+    /// The facts of a relation the program defines, as sorted tuples. With ``pattern``, a value for
+    /// each column and None for any, only the facts that agree with it, in the same order: the facts
+    /// that start with its leading values are read, and the values after the first None filter them.
+    /// InvalidValueError for a relation the program does not define or a wrong number of columns.
+    #[pyo3(signature = (name, pattern = None))]
+    fn relation<'py>(
+        &self,
+        py: Python<'py>,
+        name: &str,
+        pattern: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Bound<'py, PyList>> {
         let (me, name) = (self.inner.clone(), name.to_string());
-        let facts = py.compute(move || me.relation(&name)).py()?;
+        let pattern = pattern.map(to_pattern).transpose()?;
+        let facts = py
+            .compute(move || match pattern {
+                Some(pattern) => me.relation_matching(&name, &pattern),
+                None => me.relation(&name),
+            })
+            .py()?;
         facts_to_py(py, &facts)
     }
 
@@ -188,9 +211,35 @@ impl PyDatalog {
         Ok(PyDatalogChanges { inner })
     }
 
-    /// Number of facts of a relation the program defines.
-    fn count(&self, name: &str) -> PyResult<usize> {
-        self.inner.count(name).py()
+    /// The changes for each snapshot in ``versions``, starting here. Each snapshot must be the
+    /// preceding one or a descendant of it.
+    fn timeline(
+        &self,
+        py: Python<'_>,
+        versions: &Bound<'_, PyAny>,
+    ) -> PyResult<Vec<PyDatalogChanges>> {
+        let (me, versions) = (self.inner.clone(), snapshots(versions)?);
+        let line = py.compute(move || me.timeline(&versions)).py()?;
+        Ok(line
+            .into_iter()
+            .map(|inner| PyDatalogChanges { inner })
+            .collect())
+    }
+
+    /// Number of facts of a relation the program defines; with ``pattern``, of those that agree
+    /// with it (see relation()).
+    #[pyo3(signature = (name, pattern = None))]
+    fn count(
+        &self,
+        py: Python<'_>,
+        name: &str,
+        pattern: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<usize> {
+        let Some(pattern) = pattern else {
+            return self.inner.count(name).py();
+        };
+        let (me, name, pattern) = (self.inner.clone(), name.to_string(), to_pattern(pattern)?);
+        py.compute(move || me.count_matching(&name, &pattern)).py()
     }
 
     /// Whether the fact (a sequence of values) holds.
@@ -368,10 +417,37 @@ pub(crate) fn datalog(
         .map_err(|(text, e)| program_err(&text, e))
 }
 
-/// Adds ``Datalog``, ``DatalogChanges`` and ``datalog`` to the extension module.
+/// The versions in which each fact of ``relation`` held.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+#[pyo3(signature = (snapshot, program, relation, policy, max_facts, max_work, since))]
+fn _datalog_history<'py>(
+    py: Python<'py>,
+    snapshot: PyRef<'_, PySnapshot>,
+    program: &str,
+    relation: String,
+    policy: &str,
+    #[pyo3(from_py_with = arg::max_facts)] max_facts: u64,
+    #[pyo3(from_py_with = arg::max_work)] max_work: u64,
+    since: Option<&str>,
+) -> PyResult<History<'py>> {
+    let options = DatalogOptions::new()
+        .with_policy(parse_policy(policy)?)
+        .with_max_facts(max_facts)
+        .with_max_work(max_work);
+    let since = since.map(str::parse::<core::VersionId>).transpose().py()?;
+    let (snap, text) = (snapshot.inner.clone(), program.to_owned());
+    let found = py
+        .compute(move || core::datalog_history_with(&snap, &text, &relation, options, since))?
+        .map_err(|e| program_err(program, e))?;
+    history(py, found, |rows| facts_to_py(py, rows))
+}
+
+/// Adds the Datalog bindings to the extension module.
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyDatalog>()?;
     m.add_class::<PyDatalogChanges>()?;
     m.add_function(wrap_pyfunction!(datalog, m)?)?;
+    m.add_function(wrap_pyfunction!(_datalog_history, m)?)?;
     Ok(())
 }

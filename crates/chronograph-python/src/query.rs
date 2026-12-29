@@ -4,13 +4,14 @@
 use std::collections::BTreeMap;
 
 use chronograph_core as core;
-use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList, PyString, PyTuple};
+use pyo3::types::{PyDict, PyList, PyTuple};
 
-use crate::attrs::{entries_of, to_value, value_to_py_each};
+use crate::PySnapshot;
+
+use crate::attrs::{entries_of, key_of, to_value, value_to_py_each};
 use crate::cancel::{Compute, Failure, Objects, program};
-use crate::{PyGraph, exc, to_py_err, type_name};
+use crate::{PyGraph, exc, to_py_err};
 
 /// Query parameters from a mapping of `str` names to attribute values (or None).
 pub(crate) fn params(params: Option<&Bound<'_, PyAny>>) -> PyResult<BTreeMap<String, core::Value>> {
@@ -22,17 +23,9 @@ pub(crate) fn params(params: Option<&Bound<'_, PyAny>>) -> PyResult<BTreeMap<Str
     let mut entries = entries_of(params, "params must be a mapping of str names to values")?;
     while let Some(entry) = objects.read(params.py(), &mut entries)? {
         let (k, v) = entry?;
-        let Ok(name) = k.cast::<PyString>() else {
-            return Err(PyTypeError::new_err(format!(
-                "parameter names must be str, not {}",
-                type_name(&k)
-            )));
-        };
-        let name = name.to_str()?;
-        if values
-            .insert(name.to_owned(), to_value(&v, 0, &objects)?)
-            .is_some()
-        {
+        let name = key_of(&k, "parameter names")?;
+        let value = to_value(&v, 0, &objects)?;
+        if values.insert(name.clone(), value).is_some() {
             return Err(exc::InvalidValueError::new_err(format!(
                 "parameter {name:?} is bound twice"
             )));
@@ -41,14 +34,19 @@ pub(crate) fn params(params: Option<&Bound<'_, PyAny>>) -> PyResult<BTreeMap<Str
     Ok(values)
 }
 
-/// The Python exception for an error of a statement: a syntax error reports the character
-/// position in ``text`` (the core reports a byte offset).
+/// The Python exception for an error of a statement.
 pub(crate) fn error(text: &str, e: core::Error) -> PyErr {
+    error_in("query", text, e)
+}
+
+/// The Python exception for an error of a text in ``language``: a syntax error reports the character
+/// position in ``text`` (the core reports a byte offset).
+pub(crate) fn error_in(language: &str, text: &str, e: core::Error) -> PyErr {
     match e {
         core::Error::QuerySyntax { message, position } => {
             let at = text[..position.min(text.len())].chars().count();
             exc::QuerySyntaxError::new_err((
-                format!("query syntax error at position {at}: {message}"),
+                format!("{language} syntax error at position {at}: {message}"),
                 at,
             ))
         }
@@ -116,8 +114,61 @@ fn _execute(
     })
 }
 
-/// Adds ``_execute`` to the extension module.
+/// ``(steps, maintained, reason)`` of a plan, each step as the arguments of
+/// ``chronograph.PlanStep``, and the text of the plan.
+pub(crate) type Plan<'py> = (Bound<'py, PyTuple>, bool, Option<String>, String);
+
+pub(crate) fn plan<'py>(py: Python<'py>, plan: &core::QueryPlan) -> PyResult<Plan<'py>> {
+    let steps = steps(py, &plan.steps)?;
+    Ok((
+        steps,
+        plan.maintained,
+        plan.reason.clone(),
+        plan.to_string(),
+    ))
+}
+
+fn steps<'py>(py: Python<'py>, from: &[core::PlanStep]) -> PyResult<Bound<'py, PyTuple>> {
+    let step = |step: &core::PlanStep| {
+        (
+            step.kind,
+            &step.part,
+            PyTuple::new(py, &step.binds)?,
+            step.access,
+            &step.lookup,
+            step.estimate,
+            step.rows,
+            step.tried,
+            steps(py, &step.steps)?,
+        )
+            .into_pyobject(py)
+    };
+    PyTuple::new(py, from.iter().map(step).collect::<PyResult<Vec<_>>>()?)
+}
+
+/// The plan of a query (see ``chronograph.explain``). ``run`` counts what its steps do.
+#[pyfunction]
+#[pyo3(signature = (snapshot, text, params = None, run = false, max_rows = None))]
+fn _explain<'py>(
+    py: Python<'py>,
+    snapshot: PyRef<'_, PySnapshot>,
+    text: &str,
+    params: Option<&Bound<'_, PyAny>>,
+    run: bool,
+    #[pyo3(from_py_with = crate::arg::max_rows)] max_rows: Option<u64>,
+) -> PyResult<Plan<'py>> {
+    let values = self::params(params)?;
+    let options = core::query::ExplainOptions { run, max_rows };
+    let (snap, owned) = (snapshot.inner.clone(), text.to_owned());
+    let found = py
+        .compute(move || core::query::explain_with(&snap, &owned, &values, &options))?
+        .map_err(|e| error(text, e))?;
+    plan(py, &found)
+}
+
+/// Adds ``_execute`` and ``_explain`` to the extension module.
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(_execute, m)?)?;
+    m.add_function(wrap_pyfunction!(_explain, m)?)?;
     Ok(())
 }

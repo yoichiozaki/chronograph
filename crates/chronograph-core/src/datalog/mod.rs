@@ -91,7 +91,7 @@
 //! ```
 
 mod changes;
-mod compile;
+pub(crate) mod compile;
 mod edb;
 mod eval;
 mod forecast;
@@ -107,8 +107,11 @@ use crate::cancel;
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 use crate::rdf::Graphs;
+use crate::spans::{Follow, Moved, QueryHistory, along};
 use crate::sssp::{UpdateMode, UpdatePolicy};
 use crate::version::{VersionId, descendant_path};
+
+pub(crate) use syntax::Label;
 
 use compile::{Program, RelId, RelInfo};
 use eval::{Counters, Env, Limits, RawKind, Rel, Stop, Store};
@@ -373,15 +376,15 @@ impl Datalog {
         Self::build_compiled(snapshot, compile::compile(program)?, options)
     }
 
-    /// [`Datalog::build_with`] for a rule set of this crate whose `triple/3` is one RDF graph, the
-    /// union of the selected graphs: their triples alone, with predicates instead of edge keys.
+    /// [`Datalog::build_with`] for a compiled rule set of this crate whose `triple/3` is one RDF
+    /// graph, the union of the selected graphs: their triples alone, with predicates instead of edge
+    /// keys.
     pub(crate) fn build_on(
         snapshot: &Snapshot,
         graphs: &Graphs,
-        program: &str,
+        mut program: Program,
         options: DatalogOptions,
     ) -> Result<Self> {
-        let mut program = compile::compile_rules(program)?;
         program.graphs = Some(graphs.clone());
         Self::build_compiled(snapshot, program, options)
     }
@@ -569,14 +572,7 @@ impl Datalog {
         let mut compared = self.compared(other)?;
         let (mut added, mut removed) = (BTreeMap::new(), BTreeMap::new());
         for (name, &rel) in &self.inner.program.defined {
-            let mut sides = [Vec::new(), Vec::new()];
-            compared.relation(rel, |dict, fact, is_new| {
-                let terms = fact.iter().map(|id| dict.term(*id).clone());
-                sides[usize::from(is_new)].push(terms.collect::<Vec<Term>>());
-            });
-            let [mut gone, mut new] = sides;
-            cancel::sort(&mut gone);
-            cancel::sort(&mut new);
+            let [gone, new] = compared.difference(rel);
             let name: Arc<str> = name.as_str().into();
             removed.insert(name.clone(), gone);
             added.insert(name, new);
@@ -586,6 +582,12 @@ impl Datalog {
             added,
             removed,
         })
+    }
+
+    /// One [`Datalog::changes`] per target, each the previous version or a descendant,
+    /// starting at this index. An error identifies the failing target.
+    pub fn timeline(&self, versions: &[Snapshot]) -> Result<Vec<DatalogChanges>> {
+        crate::spans::timeline(self, versions, Self::at, Self::changes)
     }
 
     /// The number of a relation that the program defines, for [`Comparison::relation`].
@@ -681,25 +683,63 @@ impl Datalog {
         }
     }
 
-    fn ids(&self, rel: RelId, tuple: &[Term]) -> Result<Option<Vec<u32>>> {
-        let arity = self.inner.program.rels[rel].arity;
-        if tuple.len() != arity {
+    fn check_arity(&self, rel: RelId, columns: usize) -> Result<()> {
+        let info = &self.inner.program.rels[rel];
+        if columns != info.arity {
             return Err(Error::InvalidArgument(format!(
-                "relation {:?} has {arity} column(s), not {}",
-                &*self.inner.program.rels[rel].name,
-                tuple.len()
+                "relation {:?} has {} column(s), not {columns}",
+                &*info.name, info.arity
             )));
         }
+        Ok(())
+    }
+
+    fn ids(&self, rel: RelId, tuple: &[Term]) -> Result<Option<Vec<u32>>> {
+        self.check_arity(rel, tuple.len())?;
         Ok(tuple
             .iter()
             .map(|t| self.inner.store.dict.lookup(t))
             .collect())
     }
 
+    /// Calls `f` for every stored fact that agrees with `pattern`: the range of the tree that
+    /// starts with the leading values, filtered by the values after the first gap.
+    fn matching(
+        &self,
+        rel: RelId,
+        pattern: &[Option<Term>],
+        mut f: impl FnMut(&[u32]),
+    ) -> Result<()> {
+        self.check_arity(rel, pattern.len())?;
+        let mut prefix = Vec::new();
+        let mut rest = Vec::new();
+        for (column, value) in pattern.iter().enumerate() {
+            let Some(value) = value else { continue };
+            let Some(id) = self.inner.store.dict.lookup(value) else {
+                return Ok(());
+            };
+            if prefix.len() == column {
+                prefix.push(id);
+            } else {
+                rest.push((column, id));
+            }
+        }
+        self.inner.store.rels[rel].facts.scan(&prefix, &mut |t, _| {
+            if rest.iter().all(|(column, id)| t[*column] == *id) {
+                f(t);
+            }
+            true
+        });
+        Ok(())
+    }
+
     /// The facts of a relation the program defines, sorted (in the order of [`Term`], column
     /// by column). `InvalidArgument` for a name the program does not define.
     pub fn relation(&self, name: &str) -> Result<Vec<Vec<Term>>> {
-        let rel = self.defined(name)?;
+        Ok(self.rows_of(self.defined(name)?))
+    }
+
+    fn rows_of(&self, rel: RelId) -> Vec<Vec<Term>> {
         let dict = &self.inner.store.dict;
         let mut out = Vec::with_capacity(self.inner.store.rels[rel].len());
         self.inner.store.rels[rel].facts.scan(&[], &mut |t, _| {
@@ -711,13 +751,41 @@ impl Datalog {
             true
         });
         cancel::stable_sort_by(&mut out, Ord::cmp);
-        Ok(out)
+        out
     }
 
     /// Number of facts of a relation the program defines.
     pub fn count(&self, name: &str) -> Result<usize> {
         let rel = self.defined(name)?;
         Ok(self.inner.store.rels[rel].len())
+    }
+
+    /// The facts of [`Datalog::relation`] that agree with `pattern`, in the same order: a value
+    /// for each column, `None` for any. Reads the facts that start with the leading values and
+    /// goes through them for the values after the first `None`, so `[Some(a), None]` costs what
+    /// `a` has and `[None, Some(b)]` a pass over the relation. `InvalidArgument` for an unknown
+    /// relation or a wrong arity.
+    pub fn relation_matching(
+        &self,
+        name: &str,
+        pattern: &[Option<Term>],
+    ) -> Result<Vec<Vec<Term>>> {
+        let rel = self.defined(name)?;
+        let dict = &self.inner.store.dict;
+        let mut out: Vec<Vec<Term>> = Vec::new();
+        self.matching(rel, pattern, |t| {
+            out.push(t.iter().map(|id| dict.term(*id).clone()).collect());
+        })?;
+        cancel::stable_sort_by(&mut out, Ord::cmp);
+        Ok(out)
+    }
+
+    /// Number of facts of [`Datalog::relation_matching`], counted without building them.
+    pub fn count_matching(&self, name: &str, pattern: &[Option<Term>]) -> Result<usize> {
+        let rel = self.defined(name)?;
+        let mut n = 0;
+        self.matching(rel, pattern, |_| n += 1)?;
+        Ok(n)
     }
 
     /// Whether the fact holds. `InvalidArgument` for an unknown relation or a wrong arity.
@@ -824,6 +892,80 @@ impl Datalog {
 /// Evaluates `program` on `snapshot` with the default options (same as [`Datalog::build`]).
 pub fn datalog(snapshot: &Snapshot, program: &str) -> Result<Datalog> {
     Datalog::build(snapshot, program)
+}
+
+/// Spans of the facts of one defined relation, from `since` (or the root) through
+/// `snapshot` along its parent line. Columns are numbered from `"0"`.
+pub fn datalog_history(
+    snapshot: &Snapshot,
+    program: &str,
+    relation: &str,
+    since: Option<VersionId>,
+) -> Result<QueryHistory<Vec<Term>>> {
+    datalog_history_with(
+        snapshot,
+        program,
+        relation,
+        DatalogOptions::default(),
+        since,
+    )
+}
+
+/// Like [`datalog_history`], with the policy and per-version limits of [`Datalog::build_with`].
+pub fn datalog_history_with(
+    snapshot: &Snapshot,
+    program: &str,
+    relation: &str,
+    options: DatalogOptions,
+    since: Option<VersionId>,
+) -> Result<QueryHistory<Vec<Term>>> {
+    along(snapshot, since, |first| {
+        let index = Datalog::build_with(first, program, options)?;
+        let rel = index.defined(relation)?;
+        Ok(Relation { index, rel })
+    })
+}
+
+struct Relation {
+    index: Datalog,
+    rel: RelId,
+}
+
+impl Follow for Relation {
+    type Row = Vec<Term>;
+    type Key = Self::Row;
+
+    fn key(row: &Self::Row) -> Self::Key {
+        row.clone()
+    }
+
+    fn columns(&self) -> Vec<String> {
+        (0..self.index.inner.program.rels[self.rel].arity)
+            .map(|i| i.to_string())
+            .collect()
+    }
+
+    fn rows(&self) -> Vec<Self::Row> {
+        self.index.rows_of(self.rel)
+    }
+
+    fn next(&self, version: &Snapshot) -> Result<Moved<Self>> {
+        let index = self.index.at(version)?;
+        let [removed, added] = self.index.compared(&index)?.difference(self.rel);
+        Ok(Moved {
+            query: Self {
+                index,
+                rel: self.rel,
+            },
+            added,
+            removed,
+        })
+    }
+
+    fn effort(&self) -> (UpdateMode, Option<&String>, u64) {
+        let stats = self.index.stats();
+        (stats.mode, stats.reason.as_ref(), stats.work)
+    }
 }
 
 #[cfg(test)]

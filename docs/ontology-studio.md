@@ -250,7 +250,10 @@ its JSON results back into node IDs, and commits `sparql_update` requests on the
 update examples repair the malformed case IDs and the uncoded sexes, and the validator re-checks only the
 cases they touch). A new language is one more entry. The parameters of a query or an update are a JSON object that is
 read as exactly as the literals in its text: integers keep every digit, also beyond JavaScript's 2^53,
-`1.0` is a float, and a repeated name is an error.
+`1.0` is a float, and a repeated name is an error. In SPARQL a parameter is an RDF term. `1` becomes
+an `xsd:integer`, `true` an `xsd:boolean` and `1.0` an `xsd:double`, as in Python (in the text of a SPARQL
+query `1.0` is an `xsd:decimal`, and `1.0E0` a double). A string is a node ID, so `"urn:x"` is a resource and
+`"\"text\""` a literal. `null`, lists and objects are refused.
 
 The examples about the alignment are about axioms from the clinic to the registry. In Cypher, an annotation is
 in one of two places, the edge of its triple or triples of a reifier. The first example is the standing query
@@ -279,7 +282,9 @@ reads again only the resources whose labels differ between the two.
 or [SPARQL](sparql.md#standing-queries) (`SELECT` or `ASK`). Each later commit there moves the
 index with the dynamic policy. The feed shows the rows added and removed, the mode and the
 engine's reason for a rebuild. `ASK` gains the row `true` when it becomes true and loses it
-when it becomes false. Changing the editor does not change the watch. It
+when it becomes false. Changing the editor does not change the watch. *Stop watching* is beside the
+feed, whatever language the editor has. A new watch takes the place of the one before, unless its query
+fails: then the old one goes on. A watch
 can fail on new data, for example by a division by zero. A reader does not hold up the writers:
 the commit stands and is shown, the watch ends at the last version it could follow, and the page
 says where and why. Nothing else ends it: how its rows are shown is not a matter of the watch.
@@ -297,6 +302,9 @@ fresh blank nodes. The [engine's format limits](rdf.md) apply: for example RDF/X
 write named graphs, and the browser does not fetch remote JSON-LD contexts. JSON-LD 1.1 cannot
 write RDF 1.2 triple terms (including the alignment's annotations) or directional language tags.
 Try exporting the original clinic version without entailments as JSON-LD. Use TriG for annotations.
+A JSON-LD or RDF/XML document can say things that RDF cannot express, such as a JSON-LD property
+without an IRI. The import leaves them out, and the page says how many there were and lists the first
+100 with [the reason](rdf.md#dropped-statements), line and column, for as long as that version is on display.
 
 **The figures of an export.** An annotation is a statement about a triple: RDF 1.2 makes it through a
 reifier, a resource that `rdf:reifies` the triple in the same graph. A version keeps most annotations as

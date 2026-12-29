@@ -9,7 +9,7 @@ use std::sync::Arc;
 use crate::cancel;
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
-use crate::rdf::{RDF_FIRST, RDF_NIL, RDF_REST, RdfQuad, RdfView, TermRef, iri};
+use crate::rdf::{Graphs, RDF_FIRST, RDF_NIL, RDF_REST, RdfQuad, RdfView, TermRef, iri};
 
 use super::{
     OWL, OWL_EQUIVALENT_CLASS, OWL_EQUIVALENT_PROPERTY, RDF_TYPE, RDFS_LABEL, RDFS_SUBCLASS_OF,
@@ -537,12 +537,17 @@ fn list_members<'q>(cells: &HashMap<&'q str, Cell<'q>>, head: &'q str) -> Vec<&'
 /// IRIs typed as classes, the terms of `rdfs:subClassOf`, `owl:equivalentClass` and
 /// `owl:disjointWith`, and the subject and the members of a non-empty `owl:unionOf` or
 /// `owl:intersectionOf` list, which are subclasses of each other in one direction. Terms of RDF,
-/// RDFS, OWL, XSD and SKOS are left out. `InvalidArgument` if a parallel edge of the default graph is
-/// no triple.
-pub(crate) fn entities(snapshot: &Snapshot) -> Result<(Entities, Entities)> {
-    let quads = RdfView::new(snapshot)?.graph(None);
+/// RDFS, OWL, XSD and SKOS are left out. `InvalidArgument` if a parallel edge of `graphs` is no
+/// triple.
+pub(crate) fn entities(snapshot: &Snapshot, graphs: &Graphs) -> Result<(Entities, Entities)> {
+    let mut quads = RdfView::new(snapshot)?.quads();
+    quads.retain(|q| graphs.contains(q.graph()));
     let mut each = quads.iter().inspect(|_| cancel::poll());
     each.try_for_each(RdfQuad::check)?;
+    // The quads of one triple are neighbours, as they differ in the graph only.
+    quads.dedup_by(|x, y| {
+        (x.subject(), x.predicate(), x.object()) == (y.subject(), y.predicate(), y.object())
+    });
     let owl_class = format!("{OWL}Class");
     let rdfs_class = format!("{RDFS_NS}Class");
     let property_types = [
@@ -1192,16 +1197,28 @@ fn containment(
 ///
 /// Everything is deterministic: the result depends only on the two snapshots' triples and the
 /// options. `RequiresDirected` / `RequiresMultigraph` unless both hold RDF, and `InvalidArgument` if
-/// a parallel edge of a default graph is no triple.
+/// a parallel edge of a default graph is no triple. The ontologies are the default graphs;
+/// [`align_on`] reads others.
 pub fn align(a: &Snapshot, b: &Snapshot, options: &AlignOptions) -> Result<Vec<Correspondence>> {
+    let default = Graphs::default();
+    align_on((a, &default), (b, &default), options)
+}
+
+/// [`align`] for ontologies that are other graphs of their snapshots, each a graph or the union of
+/// several. Both can be graphs of one snapshot. A graph that a snapshot does not hold is empty.
+pub fn align_on(
+    a: (&Snapshot, &Graphs),
+    b: (&Snapshot, &Graphs),
+    options: &AlignOptions,
+) -> Result<Vec<Correspondence>> {
     if !(0.0..=1.0).contains(&options.threshold) {
         return Err(Error::InvalidArgument(format!(
             "threshold must be in [0, 1], not {}",
             options.threshold
         )));
     }
-    let (ca, pa) = entities(a)?;
-    let (cb, pb) = entities(b)?;
+    let (ca, pa) = entities(a.0, a.1)?;
+    let (cb, pb) = entities(b.0, b.1)?;
     let (mut out, class_anchors) = match_side(&ca, &cb, options, EntityKind::Class, None);
     if options.subsumptions {
         let matched_a = out.iter().map(|c| ca.index[c.source.as_str()]).collect();

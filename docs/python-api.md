@@ -512,6 +512,7 @@ assert (tri.at(k4).triangle_count, cores.at(k4).degeneracy, cores.at(k4).mode) =
 net = cg.from_edges([("s", "a", 3), ("s", "b", 2), ("a", "t", 2), ("b", "t", 3), ("a", "b", 1)])
 flow = cg.max_flow(net, "s", "t")
 assert (flow.value, flow.source_side(), flow.cut_edges()) == (5, ["s"], [("s", "a", 3), ("s", "b", 2)])
+assert flow.flow() == [("a", "b", 1), ("a", "t", 2), ("b", "t", 3), ("s", "a", 3), ("s", "b", 2)]
 spur = net.branch()
 spur.add_node("c")
 spur.add_edge("b", "c", 4)                      # away from the cut: proved locally
@@ -524,7 +525,7 @@ assert (wider.mode, wider.value, wider.stats["reused_cut"]) == ("incremental", 5
 | `strong_components(snapshot, *, policy="conservative")` → `StrongComponents` | directed | `strongly_connected(u, v)`, `component_size(u)`, `representative(u)`, `reaches(u, v)`, `is_acyclic()`, `components()`, `component_count` |
 | `triangles(snapshot, *, policy="conservative")` → `Triangles` | undirected | `triangle_count`, `triangles(node)`, `clustering(node)`, `average_clustering()`, `transitivity()`, `node_triangles()` |
 | `core_numbers(snapshot, *, policy="conservative")` → `CoreNumbers` | undirected | `core_number(node)`, `degeneracy`, `k_core(k)`, `k_core_size(k)`, `core_numbers()` |
-| `max_flow(snapshot, source, sink, *, policy="conservative")` → `MaxFlow` | both | `value`, `source_side()` (minimal minimum cut), `on_source_side(node)`, `cut_edges()`, `source`, `sink` |
+| `max_flow(snapshot, source, sink, *, policy="conservative")` → `MaxFlow` | both | `value`, `source_side()` (minimal minimum cut), `on_source_side(node)`, `cut_edges()`, `flow()` (one maximum flow, [not always that of a new index](semantics.md#analytics-indexes)), `source`, `sink` |
 
 Insertions are incremental under both policies; with `policy="dynamic"` removals (and, for flows,
 capacity decreases) are repaired too. Weights are ignored except by `max_flow`, where they are
@@ -641,7 +642,9 @@ assert degrees.diff(moved) == {"a": (2, 3), "d": (1, 2)}      # e is new: cg.dif
 Any two versions of a lineage compare, siblings included; every index has `diff` but
 `PageRankIndex`, whose approximate scores all move a little. The indexes over rules, queries, shapes
 and ontologies below have `changes(other)` instead, which lists what appeared and what disappeared
-([semantics](semantics.md#differences-between-two-versions-of-an-index)).
+([semantics](semantics.md#differences-between-two-versions-of-an-index)). Their `timeline` method
+returns a list of those changes, one per snapshot, starting at the index. Each snapshot must be the
+same as or a descendant of the preceding one. An error names the version where the walk failed.
 
 ## Static algorithms: `chronograph.algorithms` and `chronograph.generators`
 
@@ -656,8 +659,13 @@ before rounding, even for integers outside the float range. Otherwise it reads t
 
 `linear_program` and `multicommodity_flow` return exact `Fraction`s with a checked certificate
 ([linear programs](linear-programming.md)); a `LinearProgram` can be changed and solved again from
-the basis of an earlier result. `verify` of a result checks it again, against a changed program or
+the basis of an earlier result. Its variables and constraints can have
+[names](linear-programming.md#names), and `rhs_range` and `cost_range` of a result say
+[how far a price holds](linear-programming.md#how-far-a-price-holds). `multicommodity_flow` can `start`
+from an [earlier result](linear-programming.md#a-flow-from-an-earlier-result). `verify` of a result checks it again, against a changed program or
 another version of the graph, and `max_pivots` limits the work.
+`integers` makes variables [whole numbers](linear-programming.md#integer-programs): the result then has the `tree`
+that proves it, and `max_nodes` limits the search.
 
 ```python
 from chronograph import algorithms as alg
@@ -877,6 +885,9 @@ assert len(cg.query(base, "MATCH (n) RETURN n LIMIT 1", max_rows=1)) == 1
 | Member | Description |
 |---|---|
 | `query(snapshot, text, params=None, *, max_rows=None)` | Run a query; `params` maps parameter names (`$name`) to values. |
+| `explain(snapshot, text, params=None, *, run=False, max_rows=None)` | How `query` answers `text`, without running it: a `QueryPlan`, to `print`. With `run=True` it runs, and the steps have counts ([slow queries](slow-queries.md)). |
+| `QueryPlan.steps`, `.maintained`, `.reason` | The `PlanStep`s in their order; whether a standing query of the text is maintained, and why not (frozen dataclass). |
+| `PlanStep.kind`, `.part`, `.binds`, `.access`, `.lookup`, `.estimate`, `.rows`, `.tried`, `.steps` | What a step is, the part of the query and the variables that it binds; how it finds its candidates and how many the choice was based on; with `run=True` the rows that it gave and the candidates that it looked at; the steps inside it (frozen dataclass). |
 | `QueryResult.columns`, `.rows`, `iter(r)`, `len(r)`, `.column(name)`, `.value()` | Column names; tuples of values; `{column: value}` dicts; row count; one column (`NotFoundError` for another name); the single value (`InvalidValueError` unless there is one row and one column). |
 | `execute(graph, text, params=None, *, max_rows=None)` | Run a statement on the workspace `graph`; its changes become pending changes of `graph`, and an error leaves `graph` unchanged. |
 | `ExecuteResult` | A `QueryResult` (the rows of the statement's `RETURN`, if any) with `.counters`. |
@@ -944,9 +955,11 @@ assert ("Tokyo", "Kobe") in found.added["reach"] and found.removed == {"reach": 
 | Member | Description |
 |---|---|
 | `datalog(snapshot, program, *, policy="conservative", max_facts=10_000_000, max_work=1_000_000_000)` | Evaluate a program (`QuerySyntaxError` with `.position` for a malformed, unsafe or unstratifiable one; `LimitExceededError` above a limit). |
-| `Datalog.relation(name)`, `.count(name)`, `.contains(name, fact)`, `.relations()`, `.fact_count` | Sorted facts as tuples; their number; one fact; `{name: arity}` of the derived relations; all derived facts. |
+| `Datalog.relation(name, pattern=None)`, `.count(name, pattern=None)`, `.contains(name, fact)`, `.relations()`, `.fact_count` | Sorted facts as tuples, with a pattern such as `("a", None)` only those that agree with it; their number; one fact; `{name: arity}` of the derived relations; all derived facts. |
 | `Datalog.explain(name, fact)` | A derivation as a list of step dicts (`relation`, `fact`, `kind`, `clause`, `text`, `bindings`, `premises`), or `None`. |
 | `Datalog.changes(other)` | The facts that appear and disappear from this version to `other`'s (`IndexMismatchError` for another program): `DatalogChanges` with `version_id`, and `added` and `removed` as `{name: facts}`, an entry for every derived relation. |
+| `Datalog.timeline(versions)` | One `DatalogChanges` per snapshot. |
+| `datalog_history(snapshot, program, relation, *, since=None, policy="conservative", max_facts=10_000_000, max_work=1_000_000_000)` | A `QueryHistory` of the facts of a derived relation from version ID `since` (the root by default). The columns are `"0"`, `"1"`, …; the limits apply to each version. |
 | `Datalog.at(target)`, `.with_policy(policy)`, `.mode`, `.policy`, `.stats`, `.version_id`, `.snapshot`, `.program` | As for the other indexes; `stats` adds `changed_facts`, `inserted_facts`, `deleted_facts`, `overdeleted_facts`, `rederived_facts`, `derivations`, `iterations` and `work`. |
 
 ## RDF: `chronograph.rdf`
@@ -1020,13 +1033,23 @@ assert any(t.object == shacl.SH + "ValidationReport" for t in rdf.triples(check.
 
 | Member | Description |
 |---|---|
-| `shacl.Shapes(source, format=None, *, base=None, graph=None)` | A compiled shapes graph from a document (text, UTF-8 bytes or a path; Turtle by default) or a snapshot holding RDF (`InvalidValueError` for an ill-formed shapes graph, also one with a query that cannot be used or a [recursion through a negation](shacl.md#recursive-shapes)); `.shape_count`, `.targeted_shapes`. |
-| `shacl.validator(data, shapes, *, policy="conservative", graph=None)` | Validate the default graph of `data`, or the graphs that `graph` selects, against `Shapes` or a shapes snapshot; `data` can also be an `ontology.Reasoner`, whose [entailments](shacl.md#validating-what-an-ontology-entails) are validated. `InvalidValueError` for shapes that require entailments (`sh:entailment`) which `data` does not have. |
+| `shacl.Shapes(source, format=None, *, base=None, graph=None, contexts=None, expand_context=None, rdf_direction=None, imports=None)` | A compiled shapes graph from a document (text, UTF-8 bytes or a path; Turtle by default) or a snapshot holding RDF, with the [JSON-LD options](rdf.md#json-ld-11) of `rdf.parse` (`InvalidValueError` for an ill-formed shapes graph, also one with a query that cannot be used or a [recursion through a negation](shacl.md#recursive-shapes)); `imports` has the graphs that [`owl:imports`](shacl.md#shapes-graphs-that-import-others) names, by IRI; `.shape_count`, `.targeted_shapes`, `.missing_imports`. |
+| `shacl.validator(data, shapes, *, policy="conservative", graph=None, max_solutions=None)` | Validate the default graph of `data`, or the graphs that `graph` selects, against `Shapes` or a shapes snapshot; `data` can also be an `ontology.Reasoner`, whose [entailments](shacl.md#validating-what-an-ontology-entails) are validated. `InvalidValueError` for shapes that require entailments (`sh:entailment`) which `data` does not have. |
 | `Validator.conforms`, `.results`, `.result_count`, `.results_for(node)`, `.focus_node_count` | Whether there is no result; the sorted `ValidationResult(focus_node, path, value, source_shape, constraint_component, severity, messages, source_constraint)` tuples; their number; those of one focus node; the (shape, focus node) pairs validated. |
-| `Validator.report()` | The report graph (`sh:ValidationReport`) as the root snapshot of a new lineage. |
+| `Validator.focus_node_counts`, `.severity_counts` | [How much was validated](shacl.md#how-much-was-validated): the number of focus nodes of each targeted shape, zero included, and a `Counter` of the results by severity. |
+| `Validator.check(node, shape)` | The results of [one node](shacl.md#one-node) for one shape, which needs no target: a tuple, empty if the node conforms (`InvalidValueError` if there is no such shape). |
+| `Validator.explain(result)` | [Why a value does not conform to a nested shape](shacl.md#why-a-value-does-not-conform-to-a-nested-shape): a tuple of the results of the shapes inside. |
+| `Validator.report(*, details=False)` | The report graph (`sh:ValidationReport`) as the root snapshot of a new lineage, with the explanations as `sh:detail` if `details`. |
 | `Validator.changes(other)` | The results that appear and disappear from this version to `other`'s (`IndexMismatchError` for other shapes or another data graph): `ValidationChanges` (frozen dataclass) with `version_id`, `added` and `removed`. |
+| `Validator.timeline(versions)` | One `ValidationChanges` per snapshot. |
+| `shacl.history(snapshot, shapes, *, since=None, policy="conservative", graph=None, max_solutions=None)` | A `QueryHistory` of validation results on the selected graphs from version ID `since` (the root by default). Its one column, `result`, holds a `ValidationResult`. |
 | `Validator.at(target)`, `.with_policy(policy)`, `.mode`, `.policy`, `.stats`, `.version_id`, `.snapshot`, `.shapes`, `.graph`, `.reasoner` | As for the other indexes (a validator of entailments moves its `reasoner` along, or takes the moved one as `target`); `stats` adds `changed_triples`, `affected_focus_nodes`, `validated_focus_nodes`, `inserted_results`, `removed_results`, `search_steps` and `work`. |
 | `shacl.SH`, `shacl.VIOLATION`, `shacl.WARNING`, `shacl.INFO` | The SHACL namespace and the three severities. |
+
+As for `sparql.query`, `max_solutions` bounds the solutions any step of each SPARQL query may
+produce, not the number of validation results. By default there is no limit. `at`, `with_policy`
+and copies keep the limit. A query beyond it ends validation with `LimitExceededError` naming the
+shape; the previous validator stays usable.
 
 ## Ontologies: `chronograph.ontology`
 
@@ -1044,11 +1067,13 @@ assert reasoner.is_subclass("http://ex/Cat", "http://ex/Animal") and reasoner.un
 
 | Member | Description |
 |---|---|
-| `ontology.reasoner(snapshot, profile="owl-rl", *, graph=None, policy="conservative", max_facts=10_000_000, max_work=1_000_000_000)` | A `Reasoner` over the default graph, or over the graphs that `graph` selects: `triples()`, `inferred()`, `contains`, `classes()`, `is_subclass`, `superclasses(cls)`, `subclasses(cls)`, `subsumptions()`, `equivalent_classes()`, `unsatisfiable_classes()`, `inconsistencies()`, `explain`, `materialize`, and `at` / `with_policy` / `mode` / `stats` as for the other indexes. |
+| `ontology.reasoner(snapshot, profile="owl-rl", *, graph=None, policy="conservative", max_facts=10_000_000, max_work=1_000_000_000, rules=None)` | A `Reasoner` over the default graph, or over the graphs that `graph` selects, with the [rules of your own](ontology.md#rules-of-your-own) in `rules` (`own_rules`) beside those of the profile: `triples()`, `inferred()`, `contains`, `classes()`, `is_subclass`, `superclasses(cls)`, `subclasses(cls)`, `subsumptions()`, `equivalent_classes()`, `unsatisfiable_classes()`, `inconsistencies()`, `explain`, `materialize`, and `at` / `with_policy` / `mode` / `stats` as for the other indexes. |
 | `Reasoner.changes(other)` | The entailments that appear and disappear from this version to `other`'s (`IndexMismatchError` for another profile or other graphs): `EntailmentChanges` (frozen dataclass) with `version_id`, and `added` and `removed` as `Entailments(triples, unsatisfiable_classes, inconsistencies)`. |
-| `ontology.align(a, b, *, threshold=0.6, structural=True, properties=True, subsumptions=False)`, `ontology.evaluate(found, reference)` | Scored `Correspondence(source, target, relation, confidence, kind, matcher)`s between two ontologies; precision, recall and F1 against a reference. |
-| `ontology.repair(a, b, alignment, *, method="auto", profile="owl-rl", exact_limit=40, max_nodes=1_000_000)` | The correspondences to remove so that no class becomes unsatisfiable (`Repair`: `kept`, `removed` with their conflicts, `optimal`, `loss`). |
-| `ontology.integrate(a, b, alignment, *, repair=True, vocabulary="owl", provenance="chronograph.ontology", message="integrate")` | An `Integration`: the integrated snapshot (correspondences annotated with `confidence`, `matcher`, `provenance`), a taxonomy view and a report. |
+| `Reasoner.timeline(versions)` | One `EntailmentChanges` per snapshot. |
+| `ontology.history(snapshot, profile="owl-rl", *, subject=None, predicate=None, object=None, since=None, graph=None, policy="conservative", max_facts=10_000_000, max_work=1_000_000_000, rules=None)` | A `QueryHistory` of entailed triples (assertions included) from version ID `since` (the root by default). Match node IDs or leave `None` for any term. Every row holds all three IDs: `subject`, `predicate`, `object`. |
+| `ontology.align(a, b, *, left_graph=None, right_graph=None, threshold=0.6, structural=True, properties=True, subsumptions=False)`, `ontology.evaluate(found, reference)` | Scored `Correspondence(source, target, relation, confidence, kind, matcher)`s between two ontologies, the default graphs or those that `left_graph` and `right_graph` select; precision, recall and F1 against a reference. |
+| `ontology.repair(a, b, alignment, *, left_graph=None, right_graph=None, method="auto", profile="owl-rl", exact_limit=40, max_nodes=1_000_000, max_updates=10_000, max_facts=10_000_000, max_work=1_000_000_000)` | The correspondences to remove so that no class becomes unsatisfiable (`Repair`: `kept`, `removed` with their conflicts, `optimal`, `loss`). |
+| `ontology.integrate(a, b, alignment, *, left_graph=None, right_graph=..., graph=..., repair=True, vocabulary="owl", provenance="chronograph.ontology", message="integrate")` | Takes the options of `ontology.repair` too. An `Integration`: the integrated snapshot (correspondences annotated with `confidence`, `matcher`, `provenance`), a taxonomy view and a report. `graph` is the graph that gets the result (that of `left_graph` if not given); without `right_graph` the named graphs of `b` come along. |
 | `ontology.generate_pair(seed=0, *, classes=60, label_noise=0.3, ...)`, `ontology.rules(profile="owl-rl")` | A seeded ontology pair with its reference alignment; the rules of a profile with their coverage. |
 
 ## SPARQL: `chronograph.sparql`
@@ -1074,6 +1099,7 @@ assert watch.at(typed).result == sparql.ask(typed, watch.text) is True
 |---|---|
 | `sparql.query(snapshot, text, params=None, *, base=None, now=None, seed=0, max_solutions=None, service=None)` | Run a query: `Solutions` (`SELECT`), `bool` (`ASK`) or `Triples` (`CONSTRUCT`, `DESCRIBE`). `params` binds variables to node IDs or Python values; `now` is `NOW()`, `seed` drives `RAND()` and UUIDs, `max_solutions` bounds intermediate results (`LimitExceededError`). `service` is a function that answers [`SERVICE`](sparql.md#other-endpoints-service): it gets the IRI and the text of a query and returns `Solutions`. |
 | `sparql.select`, `sparql.ask`, `sparql.construct` | Same arguments as `query`, but each returns only one type: `Solutions`, `bool` or `Triples`, respectively. Another query form raises `InvalidValueError`. Use `query` for `DESCRIBE`. |
+| `sparql.explain(snapshot, text, params=None, *, run=False, base=None, now=None, seed=0, max_solutions=None, service=None)` | How `query` answers `text`: a `cg.QueryPlan`, as from `cg.explain` ([slow queries](slow-queries.md)). `service` is called only with `run=True`. |
 | `sparql.standing_query(snapshot, text, params=None, *, base=None, now=None, seed=0, max_solutions=None, policy="conservative")` | A [standing SELECT or ASK](sparql.md#standing-queries) with the same options. The dynamic policy also maintains removals. |
 | `sparql.StandingQuery.result`, `.variables`, `len(index)`, `.text`, `.params` | `Solutions` or `bool` as for `query`, variable names, row count (one or zero for `ASK`), query text and bindings as RDF node IDs. |
 | `.at(target)`, `.with_policy(policy)`, `.maintained`, `.mode`, `.stats`, `.policy`, `.version_id`, `.snapshot` | Move to a descendant, change policy, or inspect the current version. `stats` reports the work and the reason for any rebuild. |
@@ -1130,6 +1156,7 @@ with tempfile.TemporaryDirectory() as tmp:
             work.add_node("Nara")
         laptop.push(remote, "main")
         assert repo.checkout("main").has_node("Nara")
+        assert repo.get_ref("main") in remote                  # the server looks at its disk
 
     repo.publish("trial", tip.branch().commit("trial"), base=None)
     repo.update_ref("trial", None, expected=repo.get_ref("trial"))
@@ -1154,7 +1181,7 @@ with tempfile.TemporaryDirectory() as tmp:
 | Member | Description |
 |---|---|
 | `Repository(path, *, lock_timeout=10.0)`, `Repository.init(path, *, lock_timeout=10.0)` | Open an existing repository; create one (or open the one there). `path`, `lock_timeout` are properties. The timeout in seconds must satisfy `0 <= lock_timeout < 2**64`. |
-| `store(snapshot)`, `load(commit_id)`, `commit_id in repo` | Store a history, with those of merged versions (returns the commit ID); load a version, verifying every object that is read (what the handle remembers comes from memory). |
+| `store(snapshot)`, `load(commit_id)`, `commit_id in repo` | Store a history, with those of merged versions (returns the commit ID); load a version, verifying every object that is read (what the handle remembers comes from memory); whether a commit is on disk now, whatever the handle remembers ([how long the answer holds](semantics.md#garbage-collection)). |
 | `log(commit_id, *, limit=None)` | `CommitInfo` records (`commit_id`, `parent`, `merged`, `message`, `timestamp`) including merged commits. Without a limit, the whole history, oldest first. With a nonnegative limit, read and check only up to that many commits, newest first (nearest by number of links, parent before the version merged). |
 | `is_ancestor(ancestor, descendant)` | Whether the history of one stored commit holds another ([histories](semantics.md#repositories)). |
 | `refs()`, `get_ref(name)`, `checkout(name)` | `{name: commit_id}`; one ref (`None` if absent); its version. |
@@ -1172,7 +1199,7 @@ Repositories pickle by path. Use `publish` (or `transaction`) when concurrent ch
 combine and `update` when a change depends on everything before it.
 
 `RemoteRepository(url, *, token=None, timeout=30.0)` is a repository served by `serve`
-(`http://host[:port][/prefix]`; `url`, `timeout` properties; `refs()`, `get_ref(name)`); it pickles
+(`http://host[:port][/prefix]`; `url`, `timeout` properties; `refs()`, `get_ref(name)`, `commit_id in remote`); it pickles
 with its URL, token (in plain text: treat the pickle like the token) and timeout.
 `RepositoryServer` has `url`, `address` (`(host, port)`), `running`, `stop()` (stops accepting
 connections), `drain(timeout=30.0)` (stops, then waits for the requests being executed; returns
@@ -1188,6 +1215,67 @@ is no token, unless `--allow-no-token` is given. `python -m chronograph gc /data
 the commits that no ref reaches, also while the server runs; `--dry-run` only says what it would
 delete. There is no TLS: put a TLS-terminating proxy or an SSH tunnel in front of servers reachable
 from untrusted networks ([protocol and limits](format.md#replication-protocol)).
+
+### Repository commands
+
+Run `python -m chronograph` followed by a command below. `REPO` is a local repository directory.
+Only `init`, `clone` and `serve --init` create one. A version is a ref name or a full commit ID
+(a ref of that name wins). Put options first and use `--` before names starting with a hyphen,
+for example `python -m chronograph branch --delete graphs -- -trial`.
+
+| Command | Result |
+|---|---|
+| `init PATH` | Create or open the repository and print its path. |
+| `refs REPO` | List names and commit IDs in name order. |
+| `log REPO VERSION [--limit N]` | Commit ID, timestamp (`-` if absent), merged commit if any, and message. Newest first as in a limited `Repository.log`, parent before merged side, even without a limit. Zero prints nothing. |
+| `show REPO VERSION [--text]` | Node and edge counts, or the lines `text` would print for the exported snapshot. |
+| `diff REPO A B` | Removed (`-`) and added (`+`) lines, just as for `diff OLD NEW` on snapshot files. |
+| `branch REPO NAME [COMMIT]` | Create a ref at a commit or ref (default `main`); never replace an existing name. |
+| `branch --delete REPO NAME [COMMIT]` | Delete only if the ref still holds the given ID, or the ID read at the start of the command. |
+| `compact REPO REF --yes` | Replace the history by one root with the same content. This can change **all commit IDs**; without confirmation nothing changes. Other refs stay put. Use `gc` separately to reclaim space. |
+| `import REPO REF FILE` | Commit the difference from the tip, or start a history. Refuse to overwrite a concurrent change. Read snapshots by their header, keeping the message and timestamp (which cannot go backwards). Read RDF by extension (`--format` and `--base` as for `text`), using `rdf.load_into`, not append. |
+| `export REPO REF FILE` | Write a snapshot (`.chrono`) or RDF by extension. Override with `--format snapshot` or an RDF format. `rdf.serialize` refuses content the format cannot represent. |
+| `clone FROM TO` | Copy every ref and its history and print the local path. |
+| `push REPO REMOTE [REF ...]` | Fast-forward the named remote refs, by default all names in `REPO`. |
+| `fetch REPO REMOTE [REF ...]` | Copy objects and print the fetched IDs **without moving refs**. Default: all names in `REMOTE`. |
+| `pull REPO REMOTE REF` | Fetch and fast-forward one local ref. |
+| `serve REPO` | Serve over HTTP as described above; `--help` lists the options. |
+| `gc REPO [--dry-run]` | Report what was or would be deleted; `--keep COMMIT` and `--min-age SECONDS` protect histories and recent objects. |
+
+`FROM` and `REMOTE` are paths or `http://` URLs. For HTTP, use only a trusted endpoint: the
+client sends `CHRONOGRAPH_TOKEN` if set, or the variable named by `--token-env NAME`, as for
+`serve`. Never pass the token itself. Multiple pushes or fetches run one ref at a time; earlier
+successes stand if a later one fails.
+
+Output is UTF-8. Add `--json` to the commands above except `serve` for one object per line:
+`path` for init and clone, `name` and `commit_id` for refs and ref operations (`deleted` too for
+branch), `file` and `commit_id` for export, the five `CommitInfo` fields for log, `nodes` and
+`edges` for counts, `line` for each text or diff line, or the `GcReport` fields for gc.
+Success exits with 0, an operation that failed with 1, invalid arguments with 2. For `diff`,
+1 means different and 2 means an error.
+
+Start with `in.nt` containing the line `<urn:s> <urn:p> "Kyoto" .` in an empty directory:
+
+```bash
+python -m chronograph init origin
+python -m chronograph import origin main in.nt
+python -m chronograph clone origin copy
+python -m chronograph branch copy trial
+python -m chronograph push copy origin trial
+python -m chronograph refs origin --json
+python -m chronograph export copy trial saved.chrono
+python -m chronograph import copy main saved.chrono
+python -m chronograph diff copy trial main
+python -m chronograph push copy origin main
+python -m chronograph fetch copy origin
+python -m chronograph pull copy origin main
+python -m chronograph log copy main --limit 2
+python -m chronograph show copy main --text
+python -m chronograph branch --delete copy trial
+python -m chronograph compact copy main --yes
+python -m chronograph export copy main out.nt
+python -m chronograph gc copy --dry-run
+```
 
 ## Errors
 
@@ -1221,7 +1309,7 @@ built-in exception that matches, if there is one:
 | `MergeConflictError` | `ValueError` | conflicting change set or merge | `.conflicts` |
 | `ReplayConflictError` | `ValueError` | a commit that does not apply during `rebase` or `amend` (a `MergeConflictError`) | `.version_id`, `.conflicts` |
 | `NotConnectedError` | `ValueError` | an algorithm-library measure that needs a connected (strongly connected) graph | |
-| `ConvergenceError` | `RuntimeError` | an iteration of the algorithm library that misses its tolerance within `max_iter`, a PageRank index build that cannot certify its tolerance, an exact optimization that needs more than `max_pivots`, or a community search that needs more than `max_moves` | `.iterations` (the limit; for a PageRank index, the pushes) |
+| `ConvergenceError` | `RuntimeError` | an iteration of the algorithm library that misses its tolerance within `max_iter`, a PageRank index build that cannot certify its tolerance, an exact optimization that needs more than `max_pivots` or `max_nodes`, or a community search that needs more than `max_moves` | `.iterations` (the limit; for a PageRank index, the pushes); for an [integer program](linear-programming.md#limits) `.best_objective`, `.best_x` and `.bound`, otherwise `None` |
 | `LimitExceededError` | `OverflowError` | weight above `2**64 - 1`, attribute integer or timestamp outside 64 bits, any numeric argument outside the range of its type (a negative size, limit or `seed`, a `port` above 65,535, an `int` too large for a `float`), distance or size overflow, too many IDs, RDF canonicalization past its work limit, a dense matrix that does not fit into memory, a transfer of more than 2²⁴ commits between repositories | |
 | `RepositoryError` | `OSError` | a path that is not a repository, a file-system failure, an unreachable `RemoteRepository` or a wrong token | `errno` when the OS supplies an error code |
 | `RepositoryLockedError` | `TimeoutError` | a ref lock held longer than `lock_timeout` (a `RepositoryError`) | |

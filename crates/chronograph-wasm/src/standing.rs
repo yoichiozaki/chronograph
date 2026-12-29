@@ -145,6 +145,26 @@ pub(crate) fn history_json<R>(found: &QueryHistory<R>, row: impl Fn(&R) -> Json)
     ])
 }
 
+pub(crate) fn snapshots(
+    a: &Args<'_>,
+    resolve: &dyn Fn(u64) -> Option<Snapshot>,
+) -> Result<Vec<Snapshot>, ApiError> {
+    let field = a.field("snapshots");
+    let Json::Arr(items) = a.req("snapshots")? else {
+        return Err(ApiError::request(format!(
+            "{field} must be an array of snapshot handles"
+        )));
+    };
+    let mut versions = Vec::with_capacity(items.len());
+    for (i, x) in items.iter().enumerate() {
+        let field = format!("{field}[{i}]");
+        let h = read_int(x, &field).ok().and_then(|h| u64::try_from(h).ok());
+        let s = h.and_then(resolve);
+        versions.push(s.ok_or_else(|| handle_error(field, h))?);
+    }
+    Ok(versions)
+}
+
 /// `standing_changes` (`index`, `other`: two standing-query indexes) and `standing_timeline`
 /// (`index`, `snapshots`: snapshot handles). `standing` looks up a standing-query index handle,
 /// `resolve` a snapshot handle.
@@ -166,19 +186,7 @@ pub(crate) fn run<'s>(
         },
         "standing_timeline" => {
             let q = standing("index")?;
-            let field = a.field("snapshots");
-            let Json::Arr(items) = a.req("snapshots")? else {
-                return Err(ApiError::request(format!(
-                    "{field} must be an array of snapshot handles"
-                )));
-            };
-            let mut versions = Vec::with_capacity(items.len());
-            for (i, x) in items.iter().enumerate() {
-                let field = format!("{field}[{i}]");
-                let h = read_int(x, &field).ok().and_then(|h| u64::try_from(h).ok());
-                let s = h.and_then(resolve);
-                versions.push(s.ok_or_else(|| handle_error(field, h))?);
-            }
+            let versions = snapshots(a, resolve)?;
             match q {
                 Index::Standing(q) => {
                     let line = q

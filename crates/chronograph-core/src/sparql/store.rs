@@ -627,6 +627,7 @@ struct Merge {
 
 /// The terms and data of one evaluation.
 pub(crate) struct Store {
+    pub(super) shapes: Option<Box<crate::shacl::QueriedShapes>>,
     pub(crate) src: Source,
     pub(super) standing: Option<Box<super::standing::Access>>,
     snapshot: Option<Snapshot>,
@@ -652,6 +653,8 @@ pub(crate) struct Store {
     /// Work counter: how often `=` or `IN` compared a value with another one or looked it up in a set of
     /// constants.
     pub(crate) equated: u64,
+    /// What every step of the plan does, if someone wants to know.
+    pub(super) trace: Option<Box<super::explain::Trace>>,
     ticker: Ticker,
 }
 
@@ -669,12 +672,23 @@ impl Store {
         Store::new(Source::of_snapshot(s), Some(s.clone()))
     }
 
+    /// The data of a snapshot that keeps nothing of what is computed here. An index that it has already
+    /// is used.
+    pub(super) fn apart(s: &Snapshot) -> Store {
+        let store = Store::new(Source::of_snapshot(s), None);
+        if let Some(index) = s.inner.sparql.get() {
+            let _ = store.local.set(index.clone());
+        }
+        store
+    }
+
     pub(crate) fn of_graph(g: &Graph) -> Store {
         Store::new(Source::of_graph(g), None)
     }
 
     fn new(src: Source, snapshot: Option<Snapshot>) -> Store {
         Store {
+            shapes: None,
             src,
             standing: None,
             snapshot,
@@ -690,6 +704,7 @@ impl Store {
             matched: 0,
             compared: 0,
             equated: 0,
+            trace: None,
             ticker: Ticker::new(),
         }
     }
@@ -900,6 +915,9 @@ impl Store {
     /// A graph suffix alone is not evidence of a triple. If none of the edges is RDF,
     /// report the first one, without making unrelated bad edges affect selective reads.
     pub(super) fn has_graph(&mut self, name: &Arc<str>) -> Result<bool> {
+        if let Some(graph) = &self.shapes {
+            return Ok(&graph.name == name);
+        }
         let index = self.index();
         let Some(keys) = index.keys_by_graph.get(&Some(name.clone())) else {
             return Ok(false);
@@ -921,6 +939,9 @@ impl Store {
     }
 
     pub(super) fn graph_names(&self) -> Arc<[Arc<str>]> {
+        if let Some(graph) = &self.shapes {
+            return Arc::new([graph.name.clone()]);
+        }
         match &self.standing {
             Some(access) => access.graphs(),
             None => self.index().graphs.clone(),
@@ -964,7 +985,9 @@ impl Store {
     /// edges, then annotation triples. In a merge of several graphs (`GraphSel::Union`) a triple
     /// is given once.
     pub(crate) fn scan(&self, pattern: [Option<Tid>; 3], sel: &GraphSel) -> Scan {
-        let part = if let Some(access) = &self.standing {
+        let part = if let (Some(graph), GraphSel::Named(_)) = (&self.shapes, sel) {
+            Part::Shapes(graph.range(pattern[0].map(|t| self.id(t))))
+        } else if let Some(access) = &self.standing {
             Part::Standing(Box::new(
                 access.scan(pattern.map(|t| t.map(|t| self.id_arc(t))), sel),
             ))
@@ -1305,6 +1328,7 @@ struct Rest {
 
 /// Where a scan goes on.
 enum Part {
+    Shapes(std::ops::Range<usize>),
     /// At the beginning.
     Start,
     /// With one edge.
@@ -1398,6 +1422,21 @@ impl Scan {
         loop {
             store.tick();
             let found = match &mut self.part {
+                Part::Shapes(range) => {
+                    let Some(at) = range.next() else {
+                        return Ok(None);
+                    };
+                    let triple = store.shapes.as_ref().expect("a shapes graph").triple(at);
+                    if self
+                        .pattern
+                        .iter()
+                        .zip(&triple)
+                        .any(|(t, id)| t.is_some_and(|t| store.id(t) != &**id))
+                    {
+                        continue;
+                    }
+                    Some(triple.map(|id| store.intern_id(&id)))
+                }
                 Part::Node(edges) => match edges.bucket.next(&mut edges.place) {
                     Some(other) => match &edges.records {
                         Some(records) => {

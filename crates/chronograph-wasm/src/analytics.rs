@@ -202,6 +202,7 @@ pub(crate) fn read_max_flow(f: &MaxFlow, a: &Args<'_>) -> Result<Json, ApiError>
             ("value", f.value().to_json()),
             ("source_side", f.source_side().to_json()),
             ("cut_edges", f.cut_edges().to_json()),
+            ("flow", f.flow().to_json()),
         ]),
     })
 }

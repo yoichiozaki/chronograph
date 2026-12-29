@@ -20,6 +20,8 @@ use chronograph_core::{
     AttrTarget, Attrs, Conflict, Error, ErrorKind, GraphDiff, Resolution, Value,
 };
 
+use crate::args::Args;
+use crate::exact::{rational_json, rationals};
 use crate::json::{Json, obj};
 
 /// Largest integer JavaScript represents exactly (`Number.MAX_SAFE_INTEGER`).
@@ -93,6 +95,10 @@ impl From<Error> for ApiError {
     fn from(e: Error) -> Self {
         let message = e.to_string();
         let kind = kind_name(e.kind());
+        let e = match e {
+            Error::AtVersion { source, .. } => *source,
+            e => e,
+        };
         let (name, details): (&'static str, Vec<(&'static str, Json)>) = match &e {
             Error::NodeNotFound(n) => ("NodeNotFoundError", vec![("node", Json::Str(n.clone()))]),
             Error::EdgeNotFound(u, v) => ("EdgeNotFoundError", vec![("edge", pair(u, v))]),
@@ -136,6 +142,22 @@ impl From<Error> for ApiError {
                 "ConvergenceError",
                 vec![("iterations", Json::Int(i128::from(*n)))],
             ),
+            Error::IntegerProgramUnfinished(so_far) => {
+                let (best, x) = match &so_far.best {
+                    Some((objective, x)) => (rational_json(objective), rationals(x)),
+                    None => (Json::Null, Json::Null),
+                };
+                let bound = so_far.bound.as_ref().map_or(Json::Null, rational_json);
+                (
+                    "ConvergenceError",
+                    vec![
+                        ("iterations", uint(u128::from(so_far.limit))),
+                        ("best_objective", best),
+                        ("best_x", x),
+                        ("bound", bound),
+                    ],
+                )
+            }
             Error::AttributeNotFound { target: t, key } => (
                 "AttributeNotFoundError",
                 vec![target(t), ("key", Json::Str(key.clone()))],
@@ -260,12 +282,10 @@ fn conflict_json(c: &Conflict) -> Json {
 
 /// What tells a conflict from the others: these fields of [`conflict_json`], as text.
 fn conflict_name(of: &Json) -> String {
-    let fields = ["kind", "edge", "node", "key"].map(|key| match of {
-        Json::Obj(entries) => {
-            let found = entries.iter().find(|(k, _)| k == key);
-            found.map_or(Json::Null, |(_, value)| value.clone())
-        }
-        _ => Json::Null,
+    let entries = dict(of).expect("a conflict is an object");
+    let fields = ["kind", "edge", "node", "key"].map(|key| {
+        let found = entries.iter().find(|(k, _)| k == key);
+        found.map_or(Json::Null, |(_, value)| value.clone())
     });
     Json::Arr(fields.into()).to_text()
 }
@@ -280,27 +300,71 @@ impl Decisions {
         let mut out = HashMap::new();
         for (i, item) in items.iter().enumerate() {
             let what = format!("resolve[{i}]");
-            let Json::Obj(entries) = item else {
-                return Err(ApiError::request(format!("{what} must be an object")));
+            let a = Args::new(item, &what)?;
+            let kind = a.str("kind")?;
+            let edge = || {
+                if a.strings("edge")?.len() != 2 {
+                    return Err(ApiError::request(format!(
+                        "{what}.edge must hold two node IDs"
+                    )));
+                }
+                Ok(())
             };
-            let get = |key: &str| entries.iter().find(|(k, _)| k == key).map(|(_, v)| v);
-            let resolution = match (get("take"), get("value")) {
-                (Some(Json::Str(side)), None) if side == "ours" => Resolution::Ours,
-                (Some(Json::Str(side)), None) if side == "theirs" => Resolution::Theirs,
-                (None, Some(value)) => {
-                    let is_edge = matches!(get("kind"), Some(Json::Str(kind)) if kind == "edge");
-                    match value {
-                        Json::Null if is_edge => Resolution::Weight(None),
-                        value if is_edge => Resolution::Weight(Some(weight(value, &what)?)),
-                        value => Resolution::Value(opt_value_in(value, &what)?),
+            match kind {
+                "edge" => edge()?,
+                "node_in_use" => {
+                    a.str("node")?;
+                    a.opt_pairs("edges")?;
+                }
+                "missing_endpoint" => {
+                    a.str("node")?;
+                    edge()?;
+                }
+                "attribute" | "missing_attribute_target" | "attributes_in_use" => {
+                    if a.read("node").is_some() {
+                        a.str("node")?;
+                    } else {
+                        edge()?;
+                    }
+                    if kind == "attributes_in_use" {
+                        a.opt_strings("keys")?;
+                    } else {
+                        a.str("key")?;
                     }
                 }
+                _ => {
+                    return Err(ApiError::request(format!(
+                        "{what}: unknown conflict kind {kind:?}"
+                    )));
+                }
+            }
+            a.opt_str("message")?;
+            let settle = |value: &Json, field: &str| match kind {
+                "edge" => Ok(Resolution::Weight(match value {
+                    Json::Null => None,
+                    _ => Some(weight(value, field)?),
+                })),
+                "attribute" => Ok(Resolution::Value(opt_value_in(value, field)?)),
+                _ => Err(ApiError::request(format!("{field} cannot settle {kind}"))),
+            };
+            if matches!(kind, "edge" | "attribute") {
+                for field in ["base", "ours", "theirs"] {
+                    if let Some(value) = a.opt(field) {
+                        settle(value, &a.field(field))?;
+                    }
+                }
+            }
+            let resolution = match (a.read("take"), a.read("value")) {
+                (Some(Json::Str(side)), None) if side == "ours" => Resolution::Ours,
+                (Some(Json::Str(side)), None) if side == "theirs" => Resolution::Theirs,
+                (None, Some(value)) => settle(value, &a.field("value"))?,
                 _ => {
                     return Err(ApiError::request(format!(
                         "{what} needs \"take\" (\"ours\" or \"theirs\") or \"value\""
                     )));
                 }
             };
+            a.finish()?;
             if out.insert(conflict_name(item), resolution).is_some() {
                 return Err(ApiError::request(format!(
                     "{what} decides about a conflict of an earlier entry"
@@ -510,7 +574,11 @@ pub(crate) type WriteValue = fn(&Value) -> Json;
 
 /// An attribute map as a JSON object, escaped with `$map` when its only key is a tag name.
 pub(crate) fn map_json(map: &Attrs, write: WriteValue) -> Json {
-    let entries: Vec<(String, Json)> = map.iter().map(|(k, v)| (k.to_string(), write(v))).collect();
+    escaped(map.iter().map(|(k, v)| (k.to_string(), write(v))).collect())
+}
+
+/// An object whose keys are the caller's, escaped with `$map` when its only key is a tag name.
+pub(crate) fn escaped(entries: Vec<(String, Json)>) -> Json {
     if tag(&entries).is_some() {
         obj([("$map", Json::Obj(entries))])
     } else {

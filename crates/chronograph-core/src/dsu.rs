@@ -10,6 +10,7 @@ use crate::diff::ValueChange;
 use crate::error::{Error, Result};
 use crate::graph::{Neighbors, Snapshot};
 use crate::pvec::{PVec, Slot};
+use crate::slots::{PerNode, Slots};
 use crate::symbols::Handle;
 
 /// One node of a disjoint-set forest.
@@ -43,22 +44,23 @@ pub(crate) fn smallest<E: SetSlot>(forest: &PVec<E>, root: Handle) -> Handle {
 
 /// Completes a freshly labelled forest of `snapshot`, whose trees have depth one and whose roots
 /// link to themselves: every root gets its member with the smallest ID.
-pub(crate) fn name_sets<E: SetSlot>(forest: &mut [E], snapshot: &Snapshot) {
+pub(crate) fn name_sets<E: SetSlot>(forest: &mut PerNode<impl Slots, Vec<E>>, snapshot: &Snapshot) {
     let names = snapshot.names();
     let ranks = snapshot.tie_ranks(false);
-    for h in 0..forest.len() {
-        let e = &forest[h];
+    for slot in 0..forest.values.len() {
+        let e = &forest.values[slot];
         if e.is_vacant() || e.size() > 0 {
             continue;
         }
-        let root = e.link() as usize;
+        let h = forest.slots.handle(slot);
+        let root = e.link();
         let known = forest[root].link();
         let smaller = match &ranks {
-            Some(ranks) => ranks[h] < ranks[known as usize],
-            None => names.get(h as Handle) < names.get(known),
+            Some(ranks) => ranks[h as usize] < ranks[known as usize],
+            None => names.get(h) < names.get(known),
         };
         if smaller {
-            forest[root].set_link(h as Handle);
+            forest[root].set_link(h);
         }
     }
 }

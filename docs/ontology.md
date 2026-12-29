@@ -213,13 +213,14 @@ assert [message for _, message in fixed.history()] == [
 ## Reasoning
 
 `ontology.reasoner(snapshot, profile="owl-rl", *, graph=None, policy="conservative",
-max_facts=10_000_000, max_work=1_000_000_000)` returns an immutable, thread-safe `Reasoner` over
-the default graph of a snapshot that holds RDF (a directed multigraph, as
+max_facts=10_000_000, max_work=1_000_000_000, rules=None)` returns an immutable, thread-safe
+`Reasoner` over the default graph of a snapshot that holds RDF (a directed multigraph, as
 [`rdf.parse`](rdf.md#the-mapping) makes it), or over the graphs that `graph`
 [selects](#named-graphs). A parallel edge in them that is [no triple](rdf.md#the-mapping) raises
 `InvalidValueError`. `profile` is `"rdfs"` or `"owl-rl"`; `policy`, `max_facts` and
-`max_work` are those of [`cg.datalog`](datalog.md). The rule sets are Datalog programs over the
-triples of these graphs, and the reasoner is a [Datalog](datalog.md) index:
+`max_work` are those of [`cg.datalog`](datalog.md); `rules` adds
+[rules of your own](#rules-of-your-own). The rule sets are Datalog programs over the triples of these
+graphs, and the reasoner is a [Datalog](datalog.md) index:
 
 | Member | Result |
 |---|---|
@@ -236,6 +237,7 @@ triples of these graphs, and the reasoner is a [Datalog](datalog.md) index:
 | `at(target)`, `with_policy(policy)` | the reasoner of a descendant version; another update policy |
 | `changes(other)` | the entailments that appear and disappear from this version to `other`'s (below) |
 | `profile`, `graph` | the rule set; what it reads: `None`, a node ID, or a tuple of them |
+| `own_rules` | the text of `rules`, or `None` |
 | `snapshot`, `version_id`, `mode`, `policy`, `stats`, `fact_count` | as for a Datalog index |
 
 `ontology.rules(profile)` lists the rules of a profile with their coverage (the tables
@@ -372,6 +374,8 @@ of other relations show how list and class-level rules got there:
 | `rtype`, `rnone` | `(r, e)`, `(r,)` | the members of the restriction `r` are members of `e`; it can have no member |
 | `inconsistent` | `(rule, terms...)` | an inconsistency, padded with `""` to five values |
 
+A relation that [rules of your own](#rules-of-your-own) define has the name that they give it.
+
 **Materialization.** `materialize(message)` commits, as a child of the reasoner's version, the
 snapshot plus every inferred triple, in the graph the reasoner reads, as a parallel edge with the
 attribute `inferred: True` (`INFERRED_ATTRIBUTE` in Rust), which RDF serialization writes as the
@@ -395,7 +399,7 @@ always equals a fresh reasoner on the target;
 **Changes.** `changes(other)` says what a change of the ontology or the data means: an
 `EntailmentChanges` with `version_id` (`other`'s), `added` and `removed`, each an
 `Entailments(triples, unsatisfiable_classes, inconsistencies)` in the order of the members of these
-names. `other` is a reasoner with the same profile over the same graphs (`IndexMismatchError`
+names. `other` is a reasoner with the same profile and `rules` over the same graphs (`IndexMismatchError`
 otherwise) anywhere in the lineage: a descendant, an ancestor or a sibling. It costs what the updates
 between the two versions changed, as [for Datalog](datalog.md#what-changed-between-two-versions).
 `added.triples` lists the triples that a commit asserts along with those that follow from them; to
@@ -411,10 +415,76 @@ before = ontology.reasoner(pet, "rdfs")
 g = pet.branch()
 g.add_node("http://ex/Pet")
 g.add_parallel_edge("http://ex/Cat", "http://ex/Pet", key=SUB)
-now = before.changes(before.at(g.commit("cats are pets")))
+cats = g.commit("cats are pets")
+now = before.changes(before.at(cats))
 assert ("http://ex/tom", TYPE, "http://ex/Pet") in now.added.triples
 assert now.removed == ontology.Entailments((), (), ())
 ```
+
+**Since when was Tom a pet?** `timeline` gives the whole `EntailmentChanges` at each step.
+`ontology.history` follows the matching triples, assertions included, along the
+[parent history](standing-queries.md#what-a-query-has-returned-query_history). Omit a subject,
+predicate or object (or pass `None`) to match any node ID. The options are those of `reasoner`
+plus `since`, an optional starting version ID.
+
+```python
+assert before.timeline([cats])[0].added == now.added
+past = ontology.history(cats, "rdfs", subject="http://ex/tom", predicate=TYPE, object="http://ex/Pet")
+(pet_span,) = past.spans
+assert pet_span.since == cats.version_id and pet_span.until is None
+```
+
+### Rules of your own
+
+What a domain needs and no profile can say goes into `rules=`, the text of more
+[Datalog](datalog.md#programs) clauses beside those of the profile. They take part in the same
+fixpoint: what they derive counts for the profile's rules, for every member of the reasoner, for
+`materialize` and for a [SHACL validator](shacl.md#validating-what-an-ontology-entails), and `at`
+keeps it up to date.
+
+```python
+family = rdf.parse("""
+PREFIX : <http://ex/>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+:ann :parent :bob ; :age 17 . :bob :brother :carl ; :age 45 .
+:uncle rdfs:range :Uncle .
+""", "turtle")
+rules = """
+@prefix ex: <http://ex/>.
+@rule "uncle"
+t(X, ex:uncle, Z) :- t(X, ex:parent, Y), t(Y, ex:brother, Z).
+childless(X) :- triple(X, ex:age, _), not triple(_, ex:parent, X).
+t(X, rdf:type, ex:Childless) :- childless(X).
+"""
+r = ontology.reasoner(family, rules=rules)
+assert ("http://ex/carl", TYPE, "http://ex/Uncle") in r        # by rdfs:range, from what the rule derives
+steps = r.explain(("http://ex/carl", TYPE, "http://ex/Uncle"))
+assert steps[0].rule == "prp-rng" and "uncle" in [s.rule for s in steps]
+(step, *_) = r.explain(("http://ex/ann", TYPE, "http://ex/Childless"))
+assert step.rule == "rule 3"                                   # the third clause
+```
+
+- `ontology.history` takes `rules=` too: since when `ex:carl` has been an uncle.
+- `t(S, P, O)` holds the entailed triples, asserted ones included, and `triple(S, P, O)` the asserted
+  ones of the graphs that the reasoner reads. Their values are node IDs, also for a literal
+  (`"\"17\"^^<http://www.w3.org/2001/XMLSchema#integer>"`), so `<` compares them as strings. `t` holds
+  generalized triples too: `not starts_with(X, "\"")` leaves literals out as subjects.
+- A rule derives triples (`t`) and relations of its own. The other relations of the profiles (the
+  table under Explanations) and of the snapshot (`node`, `edge`, ...) can be neither derived nor
+  read. What is no RDF term, such as a number, is no part of a triple: such a fact `t(S, P, O)` does
+  not hold, and a constant of this kind is an error.
+- `@rule "name"` before a clause names it for `explain`. Without it the name is the number of the
+  clause in the text, facts included: `"rule 3"`. A name of a rule of a profile is refused.
+- The comparisons, functions and aggregates are those of [Datalog programs](datalog.md). Negation and
+  aggregates may read `triple` and relations that do not depend on `t`. Every rule of a profile
+  derives `t` from `t`, so a rule that derives `t` cannot negate or count what depends on `t`:
+  `QuerySyntaxError`, "the program is not stratifiable". A relation that no rule for `t` reads can.
+  With negation or an aggregate the `"conservative"` policy rebuilds at every change.
+- Errors in the text are `QuerySyntaxError` with the position in it.
+- `is_subclass` and `unsatisfiable_classes` ask what holds for a fresh instance (above), which only the
+  profile's rules type. A rule that derives `rdfs:subClassOf` counts for them; one that types
+  individuals does not make a class a subclass of another one. A rule that derives
+  `X rdf:type owl:Nothing` reports `X` among the `inconsistencies()` under OWL 2 RL.
 
 ### Named graphs
 
@@ -667,8 +737,8 @@ a subproperty in both directions (`scm-eqp1`).
 
 ## Alignment
 
-`ontology.align(a, b, *, threshold=0.6, structural=True, properties=True, subsumptions=False)`
-returns `Correspondence(source, target, relation, confidence, kind, matcher)` tuples between the
+`ontology.align(a, b, *, left_graph=None, right_graph=None, threshold=0.6, structural=True,
+properties=True, subsumptions=False)` returns `Correspondence(source, target, relation, confidence, kind, matcher)` tuples between the
 classes (`kind="class"`) and properties (`"property"`) of a source ontology `a` and a target
 ontology `b`, sorted by kind, source and target. `relation` is `"="`, or `"<"` / `">"` for
 subsumptions, as in the Alignment API; `c.triple("owl")` is the axiom it states
@@ -742,7 +812,11 @@ cars = [
 assert match.matcher == "lexical" and math.isclose(match.confidence, math.sqrt(2) - 1)
 ```
 
-The result depends only on the two snapshots' triples and the options: no hash order, threads
+`left_graph` and `right_graph` say which graphs of `a` and of `b` are the ontologies, as `graph` does
+for the [reasoner](#named-graphs); [two ontologies in one dataset](#two-ontologies-in-one-dataset) has
+an example.
+
+The result depends only on the two ontologies' triples and the options: no hash order, threads
 or clocks. `evaluate(found, reference)` compares two alignments by source, target, relation and
 kind (`Evaluation(precision, recall, f1, true_positives, false_positives, false_negatives)`).
 
@@ -789,11 +863,12 @@ and 0.657 (0.751, 0.584) on the 21 pairs of its conference track; systems of the
 
 ## Repair
 
-`ontology.repair(a, b, alignment, *, method="auto", profile="owl-rl", exact_limit=40,
-max_nodes=1_000_000)` reads every correspondence as its OWL axiom and reasons over the two
-ontologies, merged as by [`integrate`](#integration), with the alignment's axioms (class-level
-rules of the profile). The classes the alignment makes unsatisfiable, but the ontologies alone
-leave satisfiable, are `unsatisfiable`; the classes the ontologies alone make unsatisfiable are
+`ontology.repair(a, b, alignment, *, left_graph=None, right_graph=None, method="auto",
+profile="owl-rl", exact_limit=40, max_nodes=1_000_000, max_updates=10_000, max_facts=10_000_000,
+max_work=1_000_000_000)` reads every correspondence as its OWL axiom and reasons over the two
+ontologies, merged as by [`integrate`](#integration), with the alignment's axioms (class-level rules
+of the profile). The classes the alignment makes unsatisfiable, but the ontologies alone leave
+satisfiable, are `unsatisfiable`; the classes the ontologies alone make unsatisfiable are
 `preexisting`, and no repair changes them.
 
 **Conflicts.** For every new unsatisfiable class, the asserted premises of its derivation
@@ -801,7 +876,9 @@ include some correspondences. They are minimized by dropping one at a time while
 unsatisfiable, so a conflict is a minimal set of correspondences that makes the class
 unsatisfiable (minimal as the reasoner decides). Every repair removes at least one
 correspondence of every conflict. A correspondence whose axiom one of the ontologies already
-asserts is never removed: removing it changes nothing.
+asserts is never removed: removing it changes nothing. That goes for every graph that `left_graph` and
+`right_graph` select. So correspondences that stand in a graph of their own are repaired when that
+graph is not selected and they are given as the `alignment`.
 
 **Methods.**
 
@@ -813,8 +890,18 @@ asserts is never removed: removing it changes nothing.
   bound, with weights the confidences in millionths (exact integers), removes it and reasons
   again; new unsatisfiable classes give new conflicts, until none is left (implicit hitting
   sets). It raises `LimitExceededError` when the conflicts involve more than `exact_limit`
-  correspondences or the search visits more than `max_nodes` nodes.
+  correspondences, the search visits more than `max_nodes` nodes or it takes more than
+  `max_updates` updates of the reasoner. Most of its time goes into those updates: one for each
+  correspondence that is tried in minimizing a conflict, and one for each hitting set.
 - `"auto"` is exact when it can be and greedy otherwise, with the `reason`.
+
+**Limits.** `max_updates` counts what `updates` counts. An exact repair takes about four updates for
+each unsatisfiable class: 478 for the 116 classes that eight wrong correspondences made
+unsatisfiable in a pair of `ontology.generate_pair` with 60 classes. The limit does not bound the
+greedy repair, so `"auto"` may take up to `max_updates` updates and then those of the greedy
+repair. `max_facts` and
+`max_work` are those of [`ontology.reasoner`](#reasoning), for each reasoning; past them every
+method raises `LimitExceededError`.
 
 **Guarantees.** After any repair, no class is unsatisfiable except the `preexisting` ones: both
 methods end with a reasoner over the two ontologies and the kept correspondences that finds no
@@ -836,9 +923,10 @@ confidence and `updates` the reasoner updates performed.
 
 ## Integration
 
-`ontology.integrate(a, b, alignment, *, repair=True, method="auto", profile="owl-rl",
-exact_limit=40, max_nodes=1_000_000, vocabulary="owl", provenance="chronograph.ontology",
-message="integrate")` repairs the alignment (unless `repair=False`), then commits on a branch of
+`ontology.integrate(a, b, alignment, *, left_graph=None, right_graph=..., graph=..., repair=True,
+method="auto", profile="owl-rl", exact_limit=40, max_nodes=1_000_000, max_updates=10_000,
+max_facts=10_000_000, max_work=1_000_000_000, vocabulary="owl",
+provenance="chronograph.ontology", message="integrate")` repairs the alignment (unless `repair=False`), then commits on a branch of
 `a` the triples of `b` and of the kept correspondences. IRIs, and so namespaces, stay as they
 are; a triple of both ontologies keeps the annotations of `a`. Blank nodes stay apart, as in an
 RDF merge: `[ a :Person ]` in both ontologies is two persons. A blank node of `b` with the label
@@ -873,26 +961,79 @@ stable as well. Two versions of one lineage are one ontology that was edited, so
   `cross_subsumptions` (entailed subsumptions between classes of different ontologies that are
   not equivalences), `inconsistencies`, and the list `unsatisfiable`.
 
+### Two ontologies in one dataset
+
+Ontologies that are graphs of one dataset need no snapshots of their own. `a` and `b` can be the same
+snapshot, and `left_graph` and `right_graph` select what is read of each: the node ID of a named graph,
+`None` for the default graph, or several, whose union is one ontology. A graph that is not there is an
+empty ontology. `integrate` writes to `graph`:
+
+```python
+sources = rdf.parse("""
+PREFIX zoo: <http://zoo.example/>
+PREFIX vet: <http://vet.example/>
+PREFIX owl: <http://www.w3.org/2002/07/owl#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+<urn:zoo> {
+  zoo:Bird a owl:Class ; owl:disjointWith zoo:Mammal .
+  zoo:Bat a owl:Class ; rdfs:subClassOf zoo:Mammal .
+}
+<urn:vet> { vet:Bat a owl:Class ; rdfs:subClassOf vet:Bird . }
+""", "trig")
+graphs = {"left_graph": "urn:zoo", "right_graph": "urn:vet"}
+found = ontology.align(sources, sources, **graphs)
+fix = ontology.repair(sources, sources, found, **graphs)
+assert [c.source for c in found] == ["http://zoo.example/Bat", "http://zoo.example/Bird"]
+assert len(fix.removed) == 1  # a bat is no bird in the zoo
+
+model = ontology.integrate(sources, sources, found, graph="urn:model", **graphs)
+assert model.snapshot.parent_id == sources.version_id
+assert rdf.triples(model.snapshot, "urn:zoo") == rdf.triples(sources, "urn:zoo")  # as it was
+assert len(rdf.triples(model.snapshot, "urn:model")) == 6 + 1  # both ontologies, one correspondence
+```
+
+- **What is read.** Without `right_graph`, `integrate` takes the default graph of `b` as the ontology
+  and copies the named graphs of `b` beside it, each under its name. With `right_graph`, also with
+  `None`, no other graph of `b` is read.
+- **Where the result goes.** `graph` gets the triples of both ontologies and of the correspondences.
+  Without it, that is the graph that `left_graph` selects; if that selects several, `graph` is required
+  (`InvalidValueError`), as for `materialize`. The other graphs of `a` stay as they are. If several
+  graphs have a triple, it keeps the annotations that it has in `graph`, else those of `a`, else those
+  of `b`, and within an ontology those of the default graph and then of the first name in sorted order.
+- **What was in `graph` before** stays. The taxonomy, `unsatisfiable`, `inconsistencies` and
+  `already_asserted` describe `graph` as a whole, with it; `ontologies` is `[]` for a group that nothing
+  else mentions. The repair reads only the two ontologies. So a second run into the same graph
+  keeps the correspondences of the first one, even those that it would remove now: clear the graph
+  first to make it anew. `triples` counts all graphs of the snapshot.
+- **Blank nodes.** In one dataset a blank node is the same node in every graph. So with one snapshot on
+  both sides, `_:x` in both graphs is one node in the result, and what both ontologies say about it comes
+  together. Of two snapshots, `[ a :Person ]` in both is two persons, and a label of `b` that `a` has in
+  any of its graphs gets a new number. Documents that were loaded with
+  [`append_into`](rdf.md#the-mapping) have no blank nodes in common, so the two ways agree for them, up to
+  the labels.
+
 ## WebAssembly
 
-The [WebAssembly protocol](wasm.md) has an index kind and eight operations. Snapshots come from
+The [WebAssembly protocol](wasm.md) has these operations. Snapshots come from
 `rdf_parse` and `rdf_commit`; correspondences are objects
 `{source, target, relation, confidence, kind, matcher}` (defaults `"="`, 1, `"class"`,
 `"manual"`).
 
 | `op` | Fields | Result |
 |---|---|---|
-| `index` with `kind: "reasoner"` | `snapshot`, `profile` ("owl-rl"), `graph` (what it reads: a node ID, `null` for the default graph, or an array of them), `policy` ("conservative"), `max_facts`, `max_work` | `{index, kind, version, mode, policy, profile, graph, facts, triples, inferred, classes, unsatisfiable, inconsistencies, stats}` (counts) |
+| `index` with `kind: "reasoner"` | `snapshot`, `profile` ("owl-rl"), `graph` (what it reads: a node ID, `null` for the default graph, or an array of them), `policy` ("conservative"), `max_facts`, `max_work`, `rules` (the text of [rules of your own](#rules-of-your-own)) | `{index, kind, version, mode, policy, profile, rules, graph, facts, triples, inferred, classes, unsatisfiable, inconsistencies, stats}` (counts) |
 | `index_at` | `index`, `snapshot` | the reasoner of a descendant version |
 | `index_read` | `index`, `query`: `"triples"` (default), `"inferred"`, `"classes"`, `"subsumptions"`, `"equivalent_classes"`, `"unsatisfiable"`, `"inconsistencies"`, `"contains"` (with `triple`), `"is_subclass"` (with `sub`, `sup`), `"superclasses"` or `"subclasses"` (with `class`) | `{triples}`, `{classes}`, `{subsumptions}`, `{groups}`, `{inconsistencies: [{rule, terms}]}`, `{contains}` or `{is_subclass}` |
 | `explain` | `index`, and `triple`, `class` (unsatisfiable) or `inconsistency` (`{rule, terms}`) | `[{relation, fact, rule, kind, premises}]`, or `null` |
 | `ontology_changes` | `index`, `other`: two versions of one reasoner | `{version, added, removed}`, both `{triples, unsatisfiable, inconsistencies}` |
+| `ontology_timeline` | `index`, `snapshots` | an array of `ontology_changes` feeds |
+| `ontology_history` | `snapshot`, `subject`, `predicate`, `object`, `since` and the reasoner options | `{columns, spans, stats}` for the triples |
 | `ontology_materialize` | `index`, `message` ("materialize"), `graph` (the graph the reasoner reads; `null` for the default graph) | the summary of the materialized snapshot |
 | `ontology_rules` | `profile` ("owl-rl") | `[{name, table, covered, note}]` |
-| `ontology_align` | `a`, `b`, `threshold` (0.6), `structural` (true), `properties` (true), `subsumptions` (false) | correspondences |
+| `ontology_align` | `a`, `b`, `left_graph`, `right_graph` (what is read of each, like `graph` of `index`), `threshold` (0.6), `structural` (true), `properties` (true), `subsumptions` (false) | correspondences |
 | `ontology_evaluate` | `found`, `reference` | `{precision, recall, f1, true_positives, false_positives, false_negatives}` |
-| `ontology_repair` | `a`, `b`, `alignment`, `method` ("auto"), `profile`, `exact_limit` (40), `max_nodes` | `{alignment, kept, removed: [{index, conflicts}], conflicts: [{class, correspondences, explanation}], method, optimal, loss, loss_millionths, unsatisfiable, preexisting, reason, updates}` (indexes into `alignment`) |
-| `ontology_integrate` | `a`, `b`, `alignment`, `repair` (true), `method`, `profile`, `exact_limit`, `max_nodes`, `vocabulary` ("owl"), `provenance`, `message` ("integrate") | the integrated snapshot's summary plus `taxonomy` (`{nodes: [{id, members, ontologies}], edges}`), `correspondences`, `repair` and `report` |
+| `ontology_repair` | `a`, `b`, `alignment`, `left_graph`, `right_graph`, `method` ("auto"), `profile`, `exact_limit` (40), `max_nodes`, `max_updates` (10000), `max_facts`, `max_work` | `{alignment, kept, removed: [{index, conflicts}], conflicts: [{class, correspondences, explanation}], method, optimal, loss, loss_millionths, unsatisfiable, preexisting, reason, updates}` (indexes into `alignment`) |
+| `ontology_integrate` | `a`, `b`, `alignment`, `left_graph`, `right_graph` (`null` for the default graph alone; without the field the named graphs of `b` come along), `graph` (the graph that `left_graph` selects; `null` for the default graph), `repair` (true), `method`, `profile`, `exact_limit`, `max_nodes`, `max_updates`, `max_facts`, `max_work`, `vocabulary` ("owl"), `provenance`, `message` ("integrate") | the integrated snapshot's summary plus `taxonomy` (`{nodes: [{id, members, ontologies}], edges}`), `correspondences`, `repair` and `report` |
 | `ontology_generate` | `seed` (0) and the options of `generate_pair` | `{a, b, reference}`: two Turtle documents and the reference alignment |
 
 ```js
@@ -913,7 +1054,7 @@ export, all on one versioned knowledge graph.
 ```rust
 use chronograph_core::datalog::DatalogOptions;
 use chronograph_core::ontology::{
-    align, integrate, repair, AlignOptions, IntegrateOptions, Profile, Reasoner, RepairOptions,
+    align, align_on, integrate, repair, AlignOptions, IntegrateOptions, Profile, Reasoner, RepairOptions,
 };
 use chronograph_core::rdf::{self, Format, Graphs, ParseOptions};
 
@@ -926,10 +1067,23 @@ let fixed = repair(&zoo, &vet, &found, &RepairOptions::new())?;
 let merged = integrate(&zoo, &vet, &found, &IntegrateOptions::new())?;
 let moved = r.at(&later)?;                                 // incremental, like Datalog::at
 let change = r.changes(&moved)?;                           // EntailmentChanges { version_id, added, removed }
+let feeds = r.timeline(std::slice::from_ref(&later))?;
+let past = chronograph_core::ontology::history(&later, r.graphs(), r.profile(), r.own_rules(),
+    DatalogOptions::new(), (None, Some("urn:knows"), None), None)?;
 
 let graphs = Graphs::union([Some("urn:onto"), Some("urn:data")])?;   // None: the default graph
 let of_graphs = Reasoner::build_on(&dataset, &graphs, Profile::OwlRl, DatalogOptions::new())?;
 let closure = of_graphs.materialize_into(Some("urn:inferred"), "closure")?;
+
+let (left, right) = (Graphs::named("urn:zoo")?, Graphs::named("urn:vet")?);
+let found = align_on((&dataset, &left), (&dataset, &right), &AlignOptions::new())?;   // repair_on, too
+let options = IntegrateOptions::new()
+    .with_left_graphs(left)
+    .with_right_graphs(right)
+    .with_graph(Some("urn:model"));
+let model = integrate(&dataset, &dataset, &found, &options)?;
+let rules = r#"@rule "uncle" t(X, <urn:uncle>, Z) :- t(X, <urn:parent>, Y), t(Y, <urn:brother>, Z)."#;
+let with_rules = Reasoner::build_with_rules(&dataset, &graphs, Profile::OwlRl, rules, DatalogOptions::new())?;
 ```
 
 ## Verification
@@ -957,10 +1111,15 @@ let closure = of_graphs.materialize_into(Some("urn:inferred"), "closure")?;
   Python tests and the [benchmark](performance.md#ontology-reasoning-alignment-and-repair-05).
   `changes` between any two versions of these histories is the difference of what the two reasoners
   list, and in Python of the closures that owlrl computes for them.
+- **Rules of your own.** Random rules (joins, recursion, negation, aggregates, new literals, axioms) over
+  random ontologies are compared with a naive fixpoint: a reasoner without them, the rules in plain
+  code, and again until nothing is new. Histories move them under both policies.
 - **Repair.** Exact repairs are checked against an enumeration of every subset of small
   alignments: they leave no new unsatisfiable class and no lighter subset does.
 - **Graphs.** Random histories over four graphs compare reasoners of six selections, moved under both
-  policies, with reasoners of the same triples in one default graph.
+  policies, with reasoners of the same triples in one default graph. `align`, `repair` and `integrate` on
+  random ontologies in the graphs of one dataset, and of two, are compared with the same functions on
+  copies of these graphs in snapshots of their own.
 - **Merges.** Random datasets with isomorphic blank nodes, triple terms and named graphs are merged
   and compared by RDFC-1.0 with one document that has the statements of both, and in Python with
   rdflib reading both documents into one graph.
@@ -981,10 +1140,11 @@ let closure = of_graphs.materialize_into(Some("urn:inferred"), "closure")?;
 - The datatype rules cover the datatypes that `chronograph.rdf` supports; nothing is concluded about
   the values of literals of others. The class-level rules do not follow the types of literals: a
   class whose instances need a value of two disjoint datatypes is not reported as unsatisfiable.
-- `align`, `repair` and `integrate` read the classes, names and axioms of the default graphs.
-  `integrate` copies the named graphs of `b` as well, but does not reason over them. A parallel edge
+- `align`, `repair` and `integrate` read the classes, names and axioms of the graphs that are
+  selected. If `right_graph` is not given, `integrate` copies the named graphs of `b` as well, but does
+  not reason over them. A parallel edge
   that they read or copy and that is [no triple](rdf.md#the-mapping) raises `InvalidValueError`.
 - Alignment compares names and the subclass structure; it does not use instances,
   definitions written as restrictions, or external background knowledge.
-- The exact repair is limited to conflicts over `exact_limit` correspondences; larger ones get
-  the greedy repair.
+- The exact repair is limited to conflicts over `exact_limit` correspondences and to `max_updates`
+  updates of the reasoner; past them `"auto"` gives the greedy repair.

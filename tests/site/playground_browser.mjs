@@ -104,6 +104,64 @@ const HELPERS = `
 
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 
+/** A merge with conflicts shows them, and what the user chooses is what it keeps. */
+async function conflicts({ evaluate, emulate, check }, { saved }) {
+  const branches = (edits) => evaluate(`(async () => {
+    const [base, ours, theirs] = ${JSON.stringify(edits)};
+    await act.open("conflict.cgs", base.edits, base.options);
+    window.to = async (name) => { $("#branch").value = name; $("#branch").dispatchEvent(new Event("change")); await act.idle(); };
+    window.weigh = async (weight, more = {}) => { await act.submit("#form-edge", "set", { u: "a", v: "b", weight, attrs: "", ...more }); await act.commit(); };
+    window.merge = async () => { $("#merge-from").value = "other"; await act.click($("#merge")); };
+    window.panel = () => ({ shown: Boolean($("#conflicts").offsetParent), rows: all("#conflicts tbody tr").map((r) => [...r.cells].slice(0, 4).map((c) => c.textContent)), status: $("#status").textContent, versions: all("#graph-log .commit").length });
+    window.keep = (i, value, text) => {
+      if (text === undefined) return document.querySelector("#conflicts [name=keep-" + i + "][value=" + value + "]").click();
+      const own = all("#conflicts tbody tr")[i].querySelector(".own");
+      own.value = text;
+      own.dispatchEvent(new Event("input", { bubbles: true }));
+    };
+    await act.submit("#form-branch", "", { name: "other" });
+    await weigh(theirs, base.more);
+    await to("main");
+    await weigh(ours, base.more);
+    await merge();
+  })()`);
+  const plain = { edits: [{ op: "add_node", id: "a" }, { op: "add_node", id: "b" }, { op: "add_edge", u: "a", v: "b", weight: 1 }] };
+  await branches([plain, "2", "3"]);
+  const found = await evaluate(`[panel(), document.activeElement.id, $("#conflicts-title").textContent, all("#conflicts th").map((e) => e.textContent)]`);
+  check("a merge with a conflict shows base, ours and theirs, and changes nothing", found[0].shown && same(found[0].rows, [["edge a → b", "weight 1", "weight 2", "weight 3"]]) && found[0].status.startsWith("1 conflict: nothing was merged yet") && found[1] === "conflicts-title" && found[2] === "Merge of other into main" && same(found[3], ["Element", "Base", "main", "other", "Keep"]), JSON.stringify(found));
+  await emulate({ size: [320, 740] });
+  const narrow = await evaluate(`[document.documentElement.scrollWidth, all("#conflicts button").every((b) => b.getBoundingClientRect().right <= 320)]`);
+  await emulate({ size: page.size });
+  check("the conflicts fit a phone", narrow[0] <= 320 && narrow[1], JSON.stringify(narrow));
+  const away = await evaluate(`(async () => { keep(0, "value", "x"); await act.click($("#resolve")); const bad = $("#conflicts-error").textContent; await to("other"); const other = panel().shown; await to("main"); return [bad, other, panel().shown, $("#conflicts .own").value]; })()`);
+  check("a value that is none is refused, and what was typed is there again after a look at another branch", away[0].startsWith("Conflict 1:") && !away[1] && away[2] && away[3] === "x", JSON.stringify(away));
+  const own = await evaluate(`(async () => { keep(0, "value", "7"); await act.click($("#resolve")); return [panel(), $("#conflicts").hidden]; })()`);
+  const weight = (await saved()).edges[0].weight;
+  check("a value of one's own settles the conflict", weight === 7 && own[1] && own[0].versions === found[0].versions + 1 && own[0].status.startsWith("Merged “other” into “main” (three-way merge). 1 conflict settled"), JSON.stringify([own, weight]));
+  const sides = [];
+  for (const side of ["ours", "theirs"]) {
+    await branches([plain, "2", "3"]);
+    await evaluate(`keep(0, "${side}"); await act.click($("#resolve"))`);
+    sides.push((await saved()).edges[0].weight);
+  }
+  check("so does either side", same(sides, [2, 3]), JSON.stringify(sides));
+  await branches([plain, "2", "3"]);
+  const moved = await evaluate(`(async () => {
+    keep(0, "theirs");
+    await weigh("4");
+    const text = $("#conflicts").textContent;
+    await act.click($("#merge-again"));
+    const again = panel();
+    await act.click($("#conflicts-cancel"));
+    return [text, again, panel()];
+  })()`);
+  check("after another commit the panel asks to merge again, and giving up changes nothing", moved[0].includes("Since then, main has moved on to v") && same(moved[1].rows, [["edge a → b", "weight 1", "weight 4", "weight 3"]]) && !moved[2].shown && moved[2].versions === moved[1].versions, JSON.stringify(moved));
+  await branches([{ edits: [...plain.edits.slice(0, 2), { op: "add_parallel_edge", u: "a", v: "b", key: "rail", weight: 1 }], options: { multigraph: true }, more: { key: "rail" } }, "2", "3"]);
+  const parallel = await evaluate(`(async () => { const { rows } = panel(); keep(0, "theirs"); await act.click($("#resolve")); return [rows, $("#conflicts").hidden]; })()`);
+  const kept = (await saved()).parallel.map((e) => [e.key, e.weight]);
+  check("a conflict about a parallel edge is settled as well", parallel[0].length === 1 && parallel[0][0][0].startsWith("parallel edge a → b, key rail") && parallel[1] && same(kept, [["rail", 3]]), JSON.stringify([parallel, kept]));
+}
+
 /** Edits of a multigraph: each holds what the user changed and nothing else, whatever is staged,
  * unstaged, committed, reverted or merged around it, and the form shows the edge as it is. */
 async function staging({ evaluate, check }, { engine, saved }) {
@@ -655,6 +713,16 @@ async function places({ evaluate, check, emulate, mouse, key }) {
   await add('\\"\\\\ud800\\"');
   const half = await evaluate(`[$("#status").textContent, $("#pending-count").textContent, all("#canvas .node").length]`);
   check("a name with half of a character is not staged", half[0].startsWith('ID: "\\ud800" has half of a character') && same(half.slice(1), ["0", 0]), JSON.stringify(half));
+  const halves = await evaluate(`(async () => {
+    await act.submit("#form-node", "add", { node: "bad", attrs: '{"k": "\\\\ud800"}' });
+    const attrs = [$("#status").textContent, $("#pending-count").textContent];
+    $("#index-source").value = '"\\\\ud800"';
+    await act.click($("#build-index"));
+    const source = $("#index-error").textContent;
+    $("#index-source").value = "";
+    return [...attrs, source, (await act.handles()).indexes];
+  })()`);
+  check("nor are attributes with half of a character, and no index starts from such a name", halves[0].startsWith("Attributes is not valid JSON") && halves[0].includes("half of a character") && halves[1] === "0" && halves[2].startsWith('Source node: "\\ud800" has half of a character') && halves[3] === 0, JSON.stringify(halves));
   // A node that some version has keeps its place there. What the user adds is in sight all the same.
   const place = (id) => evaluate(`all("#canvas .node").find((n) => n.dataset.id === "${id}")?.getAttribute("transform")`);
   await evaluate(`act.sample("rail")`);
@@ -1425,6 +1493,40 @@ await browserChecks(page, async (raw) => {
   const stopped = await evaluate(`(async () => { await act.submit("#form-node", "remove", { node: "Hakata" }); const text = await act.commit(); return [text, (await act.handles()).indexes, $("#index-state").textContent, $("#legend").textContent]; })()`);
   check("an index that cannot follow stops, and the page says why", stopped[0].startsWith("Committed") && stopped[0].includes("stopped: SourceMissingError") && stopped[1] === 0 && stopped[2].startsWith("No index") && !stopped[3].includes("(index)"), JSON.stringify(stopped));
 
+  // --- The other kinds of index, each built with what the page proposes, follow a commit too.
+  const newer = await evaluate(`(async () => {
+    const edges = [["a", "b", 2], ["b", "c", 3], ["a", "c", 4], ["c", "d", 1]].map(([u, v, weight]) => ({ op: "add_edge", u, v, weight }));
+    const nodes = ["a", "b", "c", "d"].map((id) => ({ op: "add_node", id }));
+    const out = {};
+    $("#index-source").value = "";
+    for (const directed of [false, true]) {
+      for (const kind of directed ? ["strong_components", "max_flow", "dominators"] : ["triangles", "core_numbers", "spanning_forest", "standing_query"]) {
+        await act.open(kind + directed + ".cgs", [...nodes, ...edges], { directed });
+        $("#tab-index").click();
+        $("#index-kind").value = kind;
+        $("#index-kind").dispatchEvent(new Event("change", { bubbles: true }));
+        const fields = all("[data-index]").filter((label) => label.offsetParent).map((label) => label.querySelector("input, select, textarea").id.slice(6)).join(" ");
+        await act.click($("#build-index"));
+        const look = () => [$("#index-log .stats:last-child")?.textContent, $("#legend").textContent.includes("(index)"), all("#index-result tbody tr").length];
+        const built = [$("#index-error").textContent, ...look()];
+        await act.submit("#form-edge", "add", { u: "b", v: "d", weight: "5", attrs: "" });
+        await act.commit();
+        out[kind] = [fields, ...built, ...look(), $("#index-log").children.length];
+      }
+    }
+    return out;
+  })()`);
+  check("the newer kinds of index are built, drawn, and follow a commit", same(newer, {
+    triangles: ["policy", "", "1 triangle", true, 0, "2 triangles", true, 0, 2],
+    core_numbers: ["policy", "", "degeneracy 2", true, 0, "degeneracy 2", true, 0, 2],
+    spanning_forest: ["policy", "", "3 edges, total weight 6", true, 0, "3 edges, total weight 6", true, 0, 2],
+    standing_query: ["query params policy", "", "4 rows", true, 4, "4 rows", true, 4, 2],
+    strong_components: ["policy", "", "4 strongly connected components", true, 0, "4 strongly connected components", true, 0, 2],
+    max_flow: ["source sink policy", "", "flow 1", true, 0, "flow 3", true, 0, 2],
+    dominators: ["root policy", "", "4 nodes reachable", true, 0, "4 nodes reachable", true, 0, 2],
+  }), JSON.stringify(newer));
+  await evaluate(`$("#index-kind").value = "shortest_paths"; $("#index-kind").dispatchEvent(new Event("change", { bubbles: true })); $("#tab-edit").click()`);
+
   // --- A guaranteed bound is rounded up, or it would not be one.
   const bounds = await evaluate(`(async () => {
     const kind = (value) => { $("#index-kind").value = value; $("#index-kind").dispatchEvent(new Event("change", { bubbles: true })); };
@@ -1693,6 +1795,7 @@ await browserChecks(page, async (raw) => {
   check("a new weight leaves infinities and the bits of a NaN as they are", heavier !== undefined && same(content.parallel.map((e) => [e.key, e.weight, formatValue(e.attrs)]), [["rail", 40, '{"fare": 123, "neg": -Infinity, "odd": [NaN(0xfff8000000000001)], "one": 1.0, "ratio": Infinity, "unknown": NaN, "zero": -0.0}']]), JSON.stringify([failure, content.parallel.map((e) => [e.key, e.weight, formatValue(e.attrs)])]));
 
   await staging(t, { engine, saved });
+  await conflicts(t, { saved });
 
   // --- A cycle is marked with the edge that closes it.
   const cycle = (edges) => evaluate(`(async () => {

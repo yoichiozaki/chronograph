@@ -500,50 +500,41 @@ fn eccentricity<'py>(
     }
 }
 
-macro_rules! weighted_binding {
-    ($(#[$doc:meta])* $name:ident) => {
-        $(#[$doc])*
-        #[pyfunction]
-        #[pyo3(signature = (snapshot, *, weighted = true))]
-        fn $name<'py>(
-            py: Python<'py>,
-            snapshot: PyRef<'_, PySnapshot>,
-            weighted: bool,
-        ) -> Out<'py> {
-            let g = snapshot.inner.clone();
-            py.compute(move || alg::$name(&g, weighted)).py()?.to_py(py)
-        }
-    };
-}
-
-weighted_binding!(
+weighted!(
     /// Largest eccentricity (NotConnectedError if disconnected).
-    diameter
+    diameter,
+    true
 );
-weighted_binding!(
+weighted!(
     /// Smallest eccentricity (NotConnectedError if disconnected).
-    radius
+    radius,
+    true
 );
-weighted_binding!(
+weighted!(
     /// Nodes of minimum eccentricity, sorted.
-    center
+    center,
+    true
 );
-weighted_binding!(
+weighted!(
     /// Nodes of maximum eccentricity, sorted.
-    periphery
+    periphery,
+    true
 );
-weighted_binding!(
+weighted!(
     /// Nodes minimizing the sum of distances to all others, sorted.
-    barycenter
+    barycenter,
+    true
 );
-weighted_binding!(
+weighted!(
     /// Mean distance over ordered pairs of distinct nodes (0.0 for one node).
-    average_shortest_path_length
+    average_shortest_path_length,
+    true
 );
-weighted_binding!(
+weighted!(
     /// Sum of distances over all pairs (unordered if undirected), None if disconnected; exact, and
     /// LimitExceededError only if it does not fit 128 bits itself.
-    wiener_index
+    wiener_index,
+    true
 );
 
 /// ``1 / d(u, v)`` in hops, 0.0 if unreachable (undirected graphs).
@@ -559,33 +550,11 @@ fn efficiency(
     py.compute(move || alg::efficiency(&g, &a, &b)).py()
 }
 
-macro_rules! plain_binding {
-    ($(#[$doc:meta])* $name:ident) => {
-        $(#[$doc])*
-        #[pyfunction]
-        fn $name<'py>(py: Python<'py>, snapshot: PyRef<'_, PySnapshot>) -> Out<'py> {
-            let g = snapshot.inner.clone();
-            py.compute(move || alg::$name(&g)).py()?.to_py(py)
-        }
-    };
-}
-
-macro_rules! infallible_binding {
-    ($(#[$doc:meta])* $name:ident) => {
-        $(#[$doc])*
-        #[pyfunction]
-        fn $name<'py>(py: Python<'py>, snapshot: PyRef<'_, PySnapshot>) -> Out<'py> {
-            let g = snapshot.inner.clone();
-            py.compute(move || alg::$name(&g))?.to_py(py)
-        }
-    };
-}
-
-plain_binding!(
+plain!(
     /// Average efficiency over ordered pairs of distinct nodes (undirected graphs).
     global_efficiency
 );
-plain_binding!(
+plain!(
     /// Mean global efficiency of each node's neighborhood (undirected graphs).
     local_efficiency
 );
@@ -593,76 +562,76 @@ plain_binding!(
 // ---------------------------------------------------------------------------------------------
 // Components
 
-plain_binding!(
+plain!(
     /// Connected components of an undirected graph, each sorted, sorted by smallest member.
     connected_components
 );
-plain_binding!(
+plain!(
     /// Number of connected components of an undirected graph.
     number_connected_components
 );
-plain_binding!(
+plain!(
     /// Whether an undirected graph is connected.
     is_connected
 );
-plain_binding!(
+plain!(
     /// Weakly connected components of a directed graph.
     weakly_connected_components
 );
-plain_binding!(
+plain!(
     /// Number of weakly connected components of a directed graph.
     number_weakly_connected_components
 );
-plain_binding!(
+plain!(
     /// Whether a directed graph is weakly connected.
     is_weakly_connected
 );
-infallible_binding!(
+infallible!(
     /// Number of strongly connected components (connected components if undirected).
     number_strongly_connected_components
 );
-plain_binding!(
+plain!(
     /// Whether every node reaches every other node.
     is_strongly_connected
 );
-plain_binding!(
+plain!(
     /// ``(components, edges)``: strongly connected components ordered by smallest member and
     /// the edges between them as index pairs.
     condensation
 );
-plain_binding!(
+plain!(
     /// Strongly connected components that no edge leaves (directed graphs).
     attracting_components
 );
-plain_binding!(
+plain!(
     /// Number of attracting components (directed graphs).
     number_attracting_components
 );
-plain_binding!(
+plain!(
     /// Whether a directed graph is a single attracting component.
     is_attracting_component
 );
-plain_binding!(
+plain!(
     /// Whether one of every two nodes reaches the other (directed graphs).
     is_semiconnected
 );
-plain_binding!(
+plain!(
     /// Biconnected components as sorted node lists (undirected graphs).
     biconnected_components
 );
-plain_binding!(
+plain!(
     /// Biconnected components as sorted edge lists (undirected graphs).
     biconnected_component_edges
 );
-plain_binding!(
+plain!(
     /// Whether an undirected graph is biconnected.
     is_biconnected
 );
-infallible_binding!(
+infallible!(
     /// Nodes without incident edges, sorted.
     isolates
 );
-infallible_binding!(
+infallible!(
     /// Number of nodes without incident edges.
     number_of_isolates
 );
@@ -670,15 +639,15 @@ infallible_binding!(
 // ---------------------------------------------------------------------------------------------
 // Centrality
 
-infallible_binding!(
+infallible!(
     /// ``{node: degree / (n - 1)}``.
     degree_centrality
 );
-plain_binding!(
+plain!(
     /// ``{node: in-degree / (n - 1)}`` (directed graphs).
     in_degree_centrality
 );
-plain_binding!(
+plain!(
     /// ``{node: out-degree / (n - 1)}`` (directed graphs).
     out_degree_centrality
 );

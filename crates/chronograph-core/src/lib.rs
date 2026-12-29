@@ -93,6 +93,7 @@ pub mod multi;
 mod once;
 pub mod ontology;
 mod order;
+mod plan;
 mod pmap;
 mod pvec;
 pub mod query;
@@ -106,6 +107,7 @@ mod rewrite;
 mod savepoint;
 mod sha256;
 pub mod shacl;
+mod slots;
 mod spans;
 pub mod sparql;
 mod sssp;
@@ -123,7 +125,10 @@ pub use bigint::BigInt;
 pub use codec::FORMAT_VERSION as SNAPSHOT_FORMAT_VERSION;
 pub use connectivity::{Components, ConnectivityOptions, ConnectivityStats, connectivity};
 pub use cores::{CoreNumbers, CoreStats, core_numbers};
-pub use datalog::{Datalog, DatalogChanges, DatalogOptions, DatalogStats, datalog};
+pub use datalog::{
+    Datalog, DatalogChanges, DatalogOptions, DatalogStats, datalog, datalog_history,
+    datalog_history_with,
+};
 pub use diff::{
     EdgeAttrDiff, GraphDiff, NodeAttrDiff, ValueChange, common_ancestor, diff, diff_by_content,
     diff_since_common_ancestor,
@@ -142,6 +147,7 @@ pub use merge::{
 };
 pub use msf::{ForestChange, SpanningForest, SpanningForestStats, spanning_forest};
 pub use multi::{ParallelEdge, ParallelState};
+pub use plan::{PlanStep, QueryPlan};
 pub use query::{
     ExecuteResult, QueryOptions, QueryResult, UpdateCounters, execute, execute_with, query,
     query_with,

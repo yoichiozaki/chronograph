@@ -355,6 +355,9 @@ class Arguments(unittest.TestCase):
             "Triples": triples,
             "Shapes": shapes,
             "Validator": shacl.validator(zoo, shapes),
+            "ValidationResult": shacl.ValidationResult(
+                "http://ex/a", None, None, "http://ex/S", f"{shacl.SH}NodeConstraintComponent", shacl.VIOLATION, ()
+            ),
             "Reasoner": reasoner,
             "CsrArrays": cg.to_csr(s),
             "Correspondence": ontology.Correspondence("http://ex/a", "http://ex/b"),
@@ -604,10 +607,11 @@ class Arguments(unittest.TestCase):
                         continue
                     if type(wrong) is float and "Time" in ast.unparse(parameter.annotation):
                         continue
+                    error_class = cg.InvalidValueError if wrong == "1" and place in NAMED else TypeError
                     for _, run in self.wrong(leaf, [wrong], call, parameter):
                         with (
                             self.subTest(call.label, parameter=parameter.name, wrong=wrong),
-                            self.assertRaises(TypeError),
+                            self.assertRaises(error_class),
                         ):
                             run()
         self.assertGreater(len(found), 150)
@@ -667,7 +671,9 @@ class Arguments(unittest.TestCase):
                             continue
                         for _, run in self.wrong(leaf, [value], call, parameter):
                             found[leaf].add(place)
-                            error = cg.InvalidValueError if place in REFUSED_FIRST else TypeError
+                            error: Any = cg.InvalidValueError if place in REFUSED_FIRST else TypeError
+                            if value == 123 and (call.label.rpartition(".")[2], parameter.name) in NAMED:
+                                error = (cg.InvalidValueError, TypeError)  # a position, unless only names go there
                             with self.subTest(call.label, parameter=parameter.name, wrong=value):
                                 self.assertRaises(error, run)
         self.assertGreater(len(found["bool"]), 80)
@@ -813,9 +819,13 @@ class Arguments(unittest.TestCase):
             for x in others:
                 if name == "a time" and type(x) is float:
                     continue
+                if name in ("a variable", "a sparse row") and type(x) is str:
+                    with self.subTest(name, x="str"), self.assertRaisesRegex(cg.InvalidValueError, "unknown variable"):
+                        call(x)  # a name
+                    continue
                 with self.subTest(name, x=type(x).__name__):
                     self.assertRaises(TypeError, operator.index, x)
-                    message = f" must be an int( or a float)?, not {type(x).__name__}$"
+                    message = f" must be an int( or a (float|str))?, not {type(x).__name__}$"
                     with self.assertRaisesRegex(TypeError, message):
                         call(x)
             error, message = too_far.get(name, (cg.LimitExceededError, " must be in "))
@@ -1058,6 +1068,19 @@ class Arguments(unittest.TestCase):
 
             return read
 
+        def shapes(name: str) -> Callable[[Any], object]:
+            context = '"@context":["urn:first","urn:second"],' if name == "contexts" else ""
+            doc = "{" + context + '"@id":"urn:s","p":{"@id":"urn:c"},"q":{"@id":"urn:d"}}'
+
+            def read(value: Any) -> object:
+                made = shacl.Shapes(doc, "jsonld", **{name: value})
+                return [
+                    shacl.validator(rdf.parse(f"<urn:n> a <{kind}> .", "ttl"), made).results
+                    for kind in ("urn:c", "urn:d")
+                ]
+
+            return read
+
         attrs = {"x": [1, {"y": [2], "z": [3]}, {"y": [4]}], "y": [[5], [6]], "z": {"x": [7], "y": [8]}}
         numbers = {"a": 1, "b": 3, "c": 7}
         definitions = {"p": {"@id": "urn:p"}, "q": {"@id": "urn:q"}}
@@ -1065,6 +1088,7 @@ class Arguments(unittest.TestCase):
             "urn:first": {"@context": {"p": definitions["p"]}},
             "urn:second": {"@context": {"q": definitions["q"]}},
         }
+        constraints = {"p": {"@id": f"{shacl.SH}targetClass"}, "q": {"@id": f"{shacl.SH}class"}}
         named = rdf.parse('<urn:s> <urn:p> "p"; <urn:q> "q" .', "ttl")
         cases: dict[tuple[str, str], tuple[Callable[[Any], object], Any]] = {
             ("rdf.serialize", "context"): (lambda x: rdf.serialize(named, "jsonld", context=x), definitions),
@@ -1077,6 +1101,11 @@ class Arguments(unittest.TestCase):
                 for method in ("parse", "parse_dataset", "canonicalize", "append_into", "load_into")
                 for name, content in (("contexts", contexts), ("expand_context", definitions))
             },
+            ("shacl.Shapes", "contexts"): (
+                shapes("contexts"),
+                {url: {"@context": {k: v}} for url, (k, v) in zip(contexts, constraints.items(), strict=True)},
+            ),
+            ("shacl.Shapes", "expand_context"): (shapes("expand_context"), constraints),
             ("Graph.add_node", "attrs"): (lambda x: edited(s, lambda g: g.add_node("n", x)), attrs),
             ("Graph.add_edge", "attrs"): (lambda x: edited(s, lambda g: g.add_edge("a", "c", 1, x)), attrs),
             ("Graph.set_node_attr", "value"): (lambda x: edited(s, lambda g: g.set_node_attr("a", "k", x)), attrs),
@@ -1117,12 +1146,26 @@ class Arguments(unittest.TestCase):
             ("from_edges", "edges"): (lambda x: cg.from_edges([("a", "b", 1, x)]).edges(data=True), attrs),
             ("local_index", "function"): (lambda x: cg.local_index(s, lambda *_: x).values(), attrs),
             ("query", "params"): (lambda x: cg.query(s, "RETURN $x, $y, $z", x).rows, attrs),
+            ("explain", "params"): (
+                lambda x: cg.explain(s, "UNWIND [1, 2, 7] AS n WITH n WHERE n IN $z.x RETURN $y, n", x, run=True),
+                attrs,
+            ),
             ("query_history", "params"): (lambda x: cg.query_history(s, "RETURN $x, $y, $z", x).spans, attrs),
             ("Conflict.settle", "value"): (settled, attrs),
             ("execute", "params"): (lambda x: cg.execute(s.branch(), "RETURN $x, $y, $z", x).rows, attrs),
             ("standing_query", "params"): (lambda x: cg.standing_query(s, "RETURN $x, $y, $z", x).params, attrs),
             ("Datalog.contains", "fact"): (lambda x: lists.contains("r", x), [[1], [2]]),
+            ("Datalog.count", "pattern"): (lambda x: lists.count("r", x), [[1], [2]]),
             ("Datalog.explain", "fact"): (lambda x: lists.explain("r", x), [[1], [2]]),
+            **{
+                (f"algorithms.{f.__name__}", name): (call, content)
+                for f in (algorithms.linear_program, algorithms.LinearProgram)
+                for name, call, content in (
+                    ("objective", lambda x, f=f: program_text(f(x)), {"x": 1, "y": 2}),
+                    ("bounds", lambda x, f=f: program_text(f([1, 2], bounds=x)), {0: (1, 4), 1: (2, 5)}),
+                )
+            },
+            ("Datalog.relation", "pattern"): (lambda x: lists.relation("r", x), [[1], [2]]),
             ("algorithms.LinearProgram", "constraints"): (
                 lambda x: algorithms.LinearProgram([1, 1], [(x, "<=", 2)]).constraint(0),
                 {0: 1, 1: 2},
@@ -1197,11 +1240,12 @@ class Arguments(unittest.TestCase):
             ("sparql.select", "params"),
             ("sparql.ask", "params"),
             ("sparql.construct", "params"),
+            ("sparql.explain", "params"),
             ("sparql.query_history", "params"),
             ("sparql.standing_query", "params"),
             ("sparql.update", "params"),
         }
-        fixed.add(("algorithms.relabel_nodes", "mapping"))
+        fixed |= {("algorithms.relabel_nodes", "mapping"), ("shacl.Shapes", "imports")}
         fixed |= {
             (f"algorithms.{f}", "matching")
             for f in ("is_matching", "is_maximal_matching", "is_perfect_matching", "bipartite_vertex_cover")
@@ -1493,6 +1537,14 @@ class Arguments(unittest.TestCase):
         self.assertLessEqual({"save", "to_networkx", "query", "execute", "rdf.serialize", "ontology.repair"}, found)
 
 
+def program_text(made: algorithms.LinearProgram | algorithms.LinearProgramResult) -> object:
+    """What tells two programs apart, or what their results have."""
+    if isinstance(made, algorithms.LinearProgramResult):
+        return made.x, made.by_name()
+    variables = range(made.variable_count)
+    return [(made.cost(j), made.bounds(j), made.is_integer(j)) for j in variables], made.variable_names
+
+
 LISTS = 'r(X, Y) :- eattr(U, V, "x", X), eattr(U, V, "y", Y).'
 """A Datalog program whose facts hold the lists of a snapshot."""
 RESULTS = {"ExecuteResult", "RepositoryServer"}
@@ -1512,11 +1564,25 @@ DOCUMENTED: dict[tuple[str, str], tuple[type[Exception], bool]] = {
     **{(f, "max_iterations"): (cg.InvalidValueError, True) for f in ("pagerank", "label_propagation")},
     ("havel_hakimi_graph", "degree_sequence"): (cg.InvalidValueError, True),
     # The index of a variable.
-    **{(f, "constraints"): (cg.InvalidValueError, True) for f in ("linear_program", "LinearProgram")},
+    **{
+        (f, name): (cg.InvalidValueError, True)
+        for f in ("linear_program", "LinearProgram")
+        for name in ("constraints", "integers")
+    },
     ("add_constraint", "coefficients"): (cg.InvalidValueError, True),
+    ("linear_program", "bounds"): (cg.InvalidValueError, True),
+    ("LinearProgram", "bounds"): (cg.InvalidValueError, True),
 }
 """Other errors that the documentation names for integers out of range, and whether they stand for
 too large values too or for negative ones only."""
+NAMED = {
+    *((f, name) for f in ("linear_program", "LinearProgram") for name in ("constraints", "bounds", "integers")),
+    *(("add_constraint", "coefficients"), ("constraint", "constraint"), ("set_rhs", "constraint")),
+    *((f, "variable") for f in ("cost", "bounds", "is_integer", "set_cost", "set_bounds", "set_integer", "cost_range")),
+    ("rhs_range", "constraint"),
+}
+"""The parameters with a position or a name, by function and name: a str there is a name that nothing has, and
+an int a position."""
 REFUSED_FIRST = {
     *((f, name) for f in ("rdf.canonicalize", "shacl.Shapes") for name in ("format", "base")),  # with a snapshot
     *(("rdf.literal", name) for name in ("datatype", "language")),  # with a value that is no str
@@ -1525,7 +1591,7 @@ REFUSED_FIRST = {
 """The parameters that do not go with the other arguments of the sweeps, which is said first."""
 INTEGERS, FLOATS = ("SupportsIndex", "int"), ("FloatInput", "float")
 """The annotations of numbers: of all that can stand for one, and of plain ones."""
-BOUNDS = {"_Layer": "SupportsIndex"}
+BOUNDS = {"_Layer": "SupportsIndex", "_Index": "SupportsIndex"}
 """The type variables that stand for a number, and what it has to be."""
 VALUES = {"AttrInput", "DatalogInput", "ExactNumber", "Param", "NativeValue"}
 """The unions that stand for a value of the user's: every int is one."""

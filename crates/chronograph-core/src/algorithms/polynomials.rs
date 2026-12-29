@@ -6,6 +6,7 @@
 use std::collections::BTreeMap;
 
 use super::components::weak_components;
+use super::disjoint::Dsu;
 use super::require_undirected;
 use crate::cancel::Ticker;
 use crate::error::{Error, Result};
@@ -101,18 +102,10 @@ fn tutte_of(edges: Vec<(usize, usize)>) -> BTreeMap<(u32, u32), u128> {
         let count = is_bridge.iter().filter(|&&x| x).count();
         if count > 0 {
             // Contract every bridge: each contributes a factor x.
-            let mut parent: Vec<usize> = (0..n).collect();
-            fn find(p: &mut [usize], mut x: usize) -> usize {
-                while p[x] != x {
-                    p[x] = p[p[x]];
-                    x = p[x];
-                }
-                x
-            }
+            let mut sets = Dsu::new(n);
             for (i, &(u, v)) in edges.iter().enumerate() {
                 if is_bridge[i] {
-                    let (ru, rv) = (find(&mut parent, u), find(&mut parent, v));
-                    parent[ru.max(rv)] = ru.min(rv);
+                    sets.union(u, v);
                 }
             }
             a += count as u32;
@@ -120,7 +113,7 @@ fn tutte_of(edges: Vec<(usize, usize)>) -> BTreeMap<(u32, u32), u128> {
                 .iter()
                 .enumerate()
                 .filter(|&(i, _)| !is_bridge[i])
-                .map(|(_, &(u, v))| (find(&mut parent, u), find(&mut parent, v)))
+                .map(|(_, &(u, v))| (sets.find(u), sets.find(v)))
                 .collect();
             stack.push((rest, a, b));
             continue;

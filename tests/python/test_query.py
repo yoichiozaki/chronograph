@@ -3,9 +3,11 @@ Python as oracles."""
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import math
 import os
+import pickle
 import random
 import statistics
 import struct
@@ -164,6 +166,43 @@ class Basics(unittest.TestCase):
         for body in ("MATCH (n) MATCH (:Missing)", "MATCH (n) RETURN n ORDER BY n LIMIT 1"):
             with self.subTest(body=body), self.assertRaises(cg.LimitExceededError):
                 cg.query(self.v2, f"RETURN EXISTS {{ {body} }}", max_rows=2)
+
+
+class Plans(unittest.TestCase):
+    def test_a_plan_is_a_frozen_value(self) -> None:
+        g = cg.Graph()
+        g.add_node("a", {"label": "City"})
+        g.add_node("b")
+        g.add_edge("a", "b", 1)
+        s = g.commit()
+        text = "MATCH (x:City)-->(y) RETURN id(y) AS y"
+        plan = cg.explain(s, text)
+        start, hop = plan.steps[0].steps
+        self.assertEqual((start.access, start.lookup, start.estimate, start.binds), ("label", "label City", 1, ("x",)))
+        self.assertEqual((hop.access, hop.rows, hop.tried), ("neighbors", None, None))
+        self.assertEqual((plan.maintained, plan.reason), (True, None))
+        self.assertEqual(str(plan).splitlines()[-1], "standing query: maintained")
+        self.assertEqual(pickle.loads(pickle.dumps(plan)), plan)
+        self.assertEqual(hash(cg.explain(s, text)), hash(plan))
+        with self.assertRaises(dataclasses.FrozenInstanceError):
+            plan.maintained = False  # type: ignore[misc]
+        self.assertNotEqual(cg.explain(s, text, run=True), plan)
+
+    def test_explain_takes_the_arguments_of_query(self) -> None:
+        g = cg.Graph()
+        g.add_nodes("abc")
+        s = g.commit()
+        text = "MATCH (n) WHERE id(n) = $id RETURN n"
+        self.assertEqual(cg.explain(s, text, {"id": "b"}, run=True).steps[-1].rows, 1)
+        with self.assertRaises(cg.InvalidValueError):
+            cg.explain(s, text)
+        # A standing query is maintained within its limit.
+        self.assertTrue(cg.explain(s, "MATCH (n) RETURN n", max_rows=2).maintained)
+        with self.assertRaises(cg.LimitExceededError):
+            cg.explain(s, "MATCH (n) RETURN n", run=True, max_rows=2)
+        with self.assertRaises(cg.QuerySyntaxError) as caught:
+            cg.explain(s, "MATCH (n) RETURN 'é' +")
+        self.assertEqual(caught.exception.position, 22)
 
 
 class Semantics(unittest.TestCase):

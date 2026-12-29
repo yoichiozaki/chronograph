@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
+use crate::cancel;
 use crate::version::VersionId;
 
 use super::compile::RelId;
@@ -80,6 +81,19 @@ impl<'a> Comparison<'a> {
             to_new: Translation::new(&old.dict, &new.dict),
             to_old: Translation::new(&new.dict, &old.dict),
         }
+    }
+
+    /// The facts removed and added in one relation, in feed order.
+    pub(super) fn difference(&mut self, rel: RelId) -> [Vec<Vec<Term>>; 2] {
+        let mut sides = [Vec::new(), Vec::new()];
+        self.relation(rel, |dict, fact, is_new| {
+            let terms = fact.iter().map(|id| dict.term(*id).clone());
+            sides[usize::from(is_new)].push(terms.collect());
+        });
+        for side in &mut sides {
+            cancel::sort(side);
+        }
+        sides
     }
 
     /// Calls `f` for every fact of relation `rel` that only one of the versions has, with that

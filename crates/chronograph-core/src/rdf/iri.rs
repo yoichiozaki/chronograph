@@ -534,6 +534,14 @@ impl Prefixes {
         Ok(())
     }
 
+    /// Notes a declaration of a document: the first one of a prefix counts, and one that
+    /// [`insert`](Self::insert) refuses does not.
+    pub(crate) fn note(&mut self, prefix: &str, namespace: &str) {
+        if self.get(prefix).is_none() {
+            let _ = self.insert(prefix, namespace);
+        }
+    }
+
     /// The namespace of `prefix`.
     pub fn get(&self, prefix: &str) -> Option<&str> {
         self.map.get(prefix).map(String::as_str)

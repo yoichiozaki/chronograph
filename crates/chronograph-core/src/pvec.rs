@@ -348,6 +348,14 @@ impl<S: Slot, const L: usize> PVec<S, L> {
     /// `O(slots)` however far apart they are. The trie is as high as its last slot needs, as if the
     /// slots had been set one by one.
     pub(crate) fn from_sorted(slots: impl IntoIterator<Item = (usize, S)>) -> Self {
+        Self::from_sorted_within(0, slots)
+    }
+
+    /// [`PVec::from_sorted`], but as high as [`PVec::from_dense`] makes it for `n` slots.
+    pub(crate) fn from_sorted_within(
+        n: usize,
+        slots: impl IntoIterator<Item = (usize, S)>,
+    ) -> Self {
         let ticker = Ticker::new();
         let mut rest = slots.into_iter().peekable();
         let mut len = 0;
@@ -367,13 +375,16 @@ impl<S: Slot, const L: usize> PVec<S, L> {
         }
         let mut level = parents(leaves, Branch::Leaves);
         let mut height = 1;
-        while level.last().is_some_and(|last| last.0 > 0) {
+        let last = n.saturating_sub(1);
+        while level.last().is_some_and(|last| last.0 > 0)
+            || last >> (Geometry::<L>::shift(height) + BITS) != 0
+        {
             level = parents(level, Branch::Inner);
             height += 1;
         }
         let root = match level.pop() {
             Some((_, root)) => root,
-            None => Arc::new(Branch::empty(1)),
+            None => Arc::new(Branch::empty(height)),
         };
         PVec { root, height, len }
     }
@@ -1200,6 +1211,31 @@ mod tests {
                 .iter()
                 .all(Option::is_none)
         );
+    }
+
+    #[test]
+    fn sorted_slots_within_a_size_make_the_trie_of_the_dense_array() {
+        for n in [
+            0, 1, 31, 32, 33, 1_000, 1_024, 1_025, 32_768, 32_769, 100_010,
+        ] {
+            for step in [1, 7, 900, 200_000] {
+                // Vacant at the end, and everywhere for the largest step.
+                let slot = |i: usize| (i % step == step / 2 && i < n / 2).then_some(i as u32);
+                let dense: Vec<_> = (0..n).map(slot).collect();
+                let slots = (0..n).filter_map(|i| Some((i, Some(slot(i)?))));
+                let (mut a, mut b) = (Pv::from_dense(&dense), Pv::from_sorted_within(n, slots));
+                assert_eq!((a.height, a.len()), (b.height, b.len()), "{n} by {step}");
+                assert_eq!(b.to_dense(n), dense, "{n} by {step}");
+                let (mut one, mut two) = (CopyStats::default(), CopyStats::default());
+                a.set(n / 3, Some(9), &mut one);
+                b.set(n / 3, Some(9), &mut two);
+                assert_eq!(
+                    (one.copied, a.len()),
+                    (two.copied, b.len()),
+                    "{n} by {step}"
+                );
+            }
+        }
     }
 
     #[test]

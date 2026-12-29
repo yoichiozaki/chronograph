@@ -427,57 +427,33 @@ spectral!(
     spectral_ordering
 );
 
-macro_rules! weighted_only {
-    ($(#[$doc:meta])* $name:ident) => {
-        $(#[$doc])*
-        #[pyfunction]
-        #[pyo3(signature = (snapshot, *, weighted = false))]
-        fn $name<'py>(
-            py: Python<'py>,
-            snapshot: PyRef<'_, PySnapshot>,
-            weighted: bool,
-        ) -> Out<'py> {
-            let g = snapshot.inner.clone();
-            py.compute(move || alg::$name(&g, weighted)).py()?.to_py(py)
-        }
-    };
-}
-
-weighted_only!(
+weighted!(
     /// Adjacency eigenvalues, ascending.
-    adjacency_spectrum
+    adjacency_spectrum,
+    false
 );
-weighted_only!(
+weighted!(
     /// Kirchhoff index: the sum of resistance distances over all node pairs.
-    effective_graph_resistance
+    effective_graph_resistance,
+    false
 );
-weighted_only!(
+weighted!(
     /// Kemeny's constant of the random walk on the graph: the mean number of steps to a node drawn
     /// from the stationary distribution, with a small relative error at any weight scale.
-    kemeny_constant
+    kemeny_constant,
+    false
 );
 
-macro_rules! unit_adjacency {
-    ($(#[$doc:meta])* $name:ident) => {
-        $(#[$doc])*
-        #[pyfunction]
-        fn $name<'py>(py: Python<'py>, snapshot: PyRef<'_, PySnapshot>) -> Out<'py> {
-            let g = snapshot.inner.clone();
-            py.compute(move || alg::$name(&g)).py()?.to_py(py)
-        }
-    };
-}
-
-unit_adjacency!(
+plain!(
     /// Subgraph centrality ``{node: exp(A)[node][node]}``; LimitExceededError if a value is not
     /// a float.
     subgraph_centrality
 );
-unit_adjacency!(
+plain!(
     /// Estrada index: the trace of ``exp(A)``; LimitExceededError if it is not a float.
     estrada_index
 );
-unit_adjacency!(
+plain!(
     /// Communicability ``{u: {v: exp(A)[u][v]}}``.
     communicability
 );

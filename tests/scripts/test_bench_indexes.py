@@ -3,18 +3,16 @@ benchmark is run)."""
 
 from __future__ import annotations
 
-import contextlib
 import copy
-import io
 import json
 import sys
-import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 import bench_indexes
+from _helpers import quiet, temporary_directory
 
 
 def index_doc(index: str, workload: str, edges: int, rep: int = 1, scenarios: int = 3) -> dict[str, Any]:
@@ -109,9 +107,7 @@ class CompleteRuns(unittest.TestCase):
     """Speedups are reported only for runs whose every process succeeded and verified its results."""
 
     def setUp(self) -> None:
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name)
+        self.root = temporary_directory(self)
         self.count = 0
 
     def run_dir(self, docs: dict[str, dict[str, Any]], failures: list[dict[str, Any]] | None = None) -> Path:
@@ -133,7 +129,7 @@ class CompleteRuns(unittest.TestCase):
         }
 
     def summary(self, out: Path) -> tuple[bool, str, dict[str, Any]]:
-        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        with quiet():
             code = bench_indexes.main(["--report", str(out)])
             ok = bench_indexes.report(out)
         self.assertEqual(code, 0 if ok else 1)

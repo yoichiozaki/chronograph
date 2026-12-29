@@ -24,7 +24,7 @@ import datetime
 import decimal
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
-from typing import Any, NoReturn, SupportsIndex, TypeAlias
+from typing import Any, SupportsIndex, TypeAlias
 
 from chronograph import rdf
 from chronograph._errors import InvalidValueError
@@ -33,6 +33,7 @@ from chronograph._native import (
     Graph,
     Snapshot,
     _sparql_boolean,
+    _sparql_explain,
     _sparql_query,
     _sparql_query_history,
     _sparql_read_results,
@@ -42,8 +43,8 @@ from chronograph._native import (
     _StandingSparql,
     _watched,
 )
-from chronograph._query import _index
-from chronograph._standing import QueryHistory, _history
+from chronograph._query import QueryPlan, _index, _plan
+from chronograph._standing import QueryHistory, _history, _Standing
 from chronograph._types import Mode, Policy, StandingSparqlStats
 
 __all__ = [
@@ -56,6 +57,7 @@ __all__ = [
     "UpdateResult",
     "ask",
     "construct",
+    "explain",
     "query",
     "query_history",
     "read_results",
@@ -194,6 +196,14 @@ def _param(name: str, value: Param) -> tuple[str, str]:
     raise TypeError(f"no RDF term for a parameter value of type {type(value).__name__}")
 
 
+def _bindings(params: Mapping[str, Param] | None) -> list[tuple[str, str]]:
+    return [_param(k, v) for k, v in rdf._entries("params", params)]
+
+
+def _time(now: datetime.datetime | str | None) -> str | None:
+    return now.isoformat() if isinstance(now, datetime.datetime) else now
+
+
 def query(
     snapshot: Snapshot,
     text: str,
@@ -247,9 +257,7 @@ def _query(
     service: Callable[[str, str], Solutions] | None,
     form: str | None,
 ) -> QueryResult:
-    bindings = [_param(k, v) for k, v in rdf._entries("params", params)]
-    if isinstance(now, datetime.datetime):
-        now = now.isoformat()
+    bindings, now = _bindings(params), _time(now)
     _callable("service", service)
     kind, a, b = _sparql_query(snapshot, text, bindings, base, now, seed, max_solutions, service, form)
     if kind == "graph":
@@ -320,6 +328,32 @@ def construct(
     return result
 
 
+def explain(
+    snapshot: Snapshot,
+    text: str,
+    params: Mapping[str, Param] | None = None,
+    *,
+    run: bool = False,
+    base: str | None = None,
+    now: datetime.datetime | str | None = None,
+    seed: SupportsIndex = 0,
+    max_solutions: SupportsIndex | None = None,
+    service: Callable[[str, str], Solutions] | None = None,
+) -> QueryPlan:
+    """How :func:`query` answers ``text`` on ``snapshot``: the order of the triple patterns, how
+    each finds its triples and how many there are. ``print`` the plan to read it. The query itself
+    does not run, unless ``run`` is true: then every step also has the number of solutions that it
+    gave and of triples that it read. Neither way changes or keeps anything that a later query sees.
+
+    The other parameters are those of :func:`query`, and so are the errors; without ``run`` only
+    those for a query that is refused before it runs. ``service`` too is called only if ``run`` is
+    true. See ``docs/slow-queries.md``.
+    """
+    bindings, now = _bindings(params), _time(now)
+    _callable("service", service)
+    return _plan(_sparql_explain(snapshot, text, bindings, run, base, now, seed, max_solutions, service))
+
+
 @dataclass(frozen=True)
 class QueryChanges:
     """The multiset difference of two results, with the destination ``version_id``.
@@ -331,7 +365,7 @@ class QueryChanges:
     removed: Solutions
 
 
-class StandingQuery:
+class StandingQuery(_Standing):
     """An immutable SPARQL index. Create one with :func:`standing_query`, move a copy with
     :meth:`at`. Every version remains usable. Copies share state and cannot be pickled."""
 
@@ -431,15 +465,6 @@ class StandingQuery:
         names = self.variables
         return QueryChanges(version, Solutions(names, tuple(added)), Solutions(names, tuple(removed)))
 
-    def __copy__(self) -> StandingQuery:
-        return self
-
-    def __deepcopy__(self, memo: object) -> StandingQuery:
-        return self
-
-    def __reduce__(self) -> NoReturn:
-        raise TypeError("cannot pickle 'StandingQuery' object")
-
     def __repr__(self) -> str:
         return (
             f"sparql.StandingQuery(version_id={self.version_id!r}, rows={len(self)}, mode={self.mode!r}, "
@@ -466,9 +491,7 @@ def standing_query(
     or a full scan above ``max_solutions``. :attr:`StandingQuery.stats` gives the reason.
     ``CONSTRUCT`` and ``DESCRIBE`` raise :class:`~chronograph.InvalidValueError`.
     """
-    bindings = [_param(k, v) for k, v in rdf._entries("params", params)]
-    if isinstance(now, datetime.datetime):
-        now = now.isoformat()
+    bindings, now = _bindings(params), _time(now)
     return StandingQuery(_standing_sparql(snapshot, text, bindings, base, now, seed, max_solutions, policy))
 
 
@@ -496,9 +519,7 @@ def query_history(
     the commits have changed. Options and errors as for :func:`query`, also if it fails on one version only;
     :class:`~chronograph.LineageError` for a ``since`` that is not in the history of ``snapshot``.
     """
-    bindings = [_param(k, v) for k, v in rdf._entries("params", params)]
-    if isinstance(now, datetime.datetime):
-        now = now.isoformat()
+    bindings, now = _bindings(params), _time(now)
     return _history(_sparql_query_history(snapshot, text, bindings, since, base, now, seed, max_solutions))
 
 
@@ -575,10 +596,11 @@ def update(
     :func:`chronograph.rdf.parse`, or a snapshot that holds RDF. Relative IRIs in the document are
     resolved against ``iri``, and its blank nodes are new ones, as in
     :func:`chronograph.rdf.append_into`. ``INTO GRAPH`` holds for the triples of its default graph; those
-    in named graphs stay there. The function must not use ``graph``, which the request has.
-    An exception of the function ends the request and comes out as it is; for ``LOAD SILENT`` it
-    counts as an empty document, and so does malformed data. Without a function ``LOAD`` is an error, and
-    ``LOAD SILENT`` does nothing.
+    in named graphs stay there. A document that needs more than that, such as the ``contexts`` of JSON-LD, is
+    read by the function: ``rdf.parse(data, "jsonld", base=iri, contexts=...)``. The function must not use
+    ``graph``, which the request has. An exception of the function ends the request and comes out as it is; for
+    ``LOAD SILENT`` it counts as an empty document, and so does malformed data. Without a function
+    ``LOAD`` is an error, and ``LOAD SILENT`` does nothing.
 
     ``service(iri, query)`` answers the ``SERVICE`` patterns of ``WHERE`` as for :func:`query`. An operation
     asks when its turn comes, with values of the workspace as the operations before it left it. This
@@ -587,9 +609,7 @@ def update(
     ``params`` takes the same values as :func:`query` and binds variables in every operation,
     including ``INSERT DATA`` and ``DELETE DATA``. A parameter naming a graph must be an IRI. Blank nodes in
     parameters refer to the workspace labels. Other options and errors as for :func:`query`."""
-    bindings = [_param(k, v) for k, v in rdf._entries("params", params)]
-    if isinstance(now, datetime.datetime):
-        now = now.isoformat()
+    bindings, now = _bindings(params), _time(now)
     _callable("load", load)
     _callable("service", service)
     operations, deleted, inserted = _sparql_update(graph, text, bindings, base, now, seed, max_solutions, load, service)

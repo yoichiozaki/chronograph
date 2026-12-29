@@ -4,8 +4,10 @@
 //! * [`SelfLoopCount`] keeps the number of self-loops.
 //! * [`OutDegreeHistogram`] keeps `degree -> number of nodes` (out-degree for directed graphs,
 //!   incident-edge count for undirected graphs, self-loops counted once).
+//! * [`LongestPause`] keeps the longest time between two commits with a timestamp. It is a measure
+//!   of the history, not of the graph: it reads when each commit was made and no change.
 //!
-//! Both handle insertions *and deletions* incrementally from the normalized net delta, without
+//! The first two handle insertions *and deletions* incrementally from the normalized net delta, without
 //! storing or visiting every node: the histogram reads the degrees of the nodes a change touched
 //! from the target version. An update of the self-loop count costs what the change costs. One of
 //! the histogram can cost more: as soon as a degree changes it copies the whole map, one entry per
@@ -49,6 +51,62 @@ impl IncrementalAlgorithm for SelfLoopCount {
             }
         }
         Ok(Updated::incremental(n))
+    }
+}
+
+/// The longest pause in a history: the state of [`LongestPause`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Pause {
+    last: Option<i64>,
+    longest: Option<u64>,
+}
+
+impl Pause {
+    /// The longest time between two commits with a timestamp that follow each other, in the unit of
+    /// the timestamps; `None` with fewer than two of them.
+    pub fn longest(&self) -> Option<u64> {
+        self.longest
+    }
+
+    /// The history goes on with a commit that has this timestamp of its own.
+    fn next(&mut self, timestamp: i64) {
+        if let Some(last) = self.last.replace(timestamp) {
+            // Times never decrease along a history, but their distance can exceed an i64.
+            self.longest = self.longest.max(Some(timestamp.abs_diff(last)));
+        }
+    }
+}
+
+/// Maintains the longest pause between the commits from the root to a version. Commits without a
+/// timestamp do not end a pause: when they were made is not known, and the time that they inherit
+/// is that of the commit before the pause. What a merge brought in is not on this line of commits.
+/// An index that moves to a version without history (`Snapshot::without_history`) keeps the pauses
+/// from before, which a new index cannot know.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LongestPause;
+
+impl IncrementalAlgorithm for LongestPause {
+    type State = Pause;
+
+    fn build(&self, view: &Snapshot) -> Result<Pause> {
+        let mut pause = Pause::default();
+        for (_, timestamp, _) in view.timeline() {
+            timestamp.into_iter().for_each(|t| pause.next(t));
+        }
+        Ok(pause)
+    }
+
+    fn advance(
+        &self,
+        previous: &Pause,
+        delta: &DeltaPath<'_>,
+        _target: &Snapshot,
+    ) -> Result<Updated<Pause>> {
+        let mut pause = *previous;
+        for step in delta.steps() {
+            step.timestamp().into_iter().for_each(|t| pause.next(t));
+        }
+        Ok(Updated::incremental(pause))
     }
 }
 

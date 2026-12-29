@@ -19,10 +19,13 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
-use super::frozen::{Frozen, HandleIndex};
+use super::frozen::Frozen;
 use super::generators::{edges_fit, nodes, nodes_product, nodes_sum, room};
 use super::search::{INF, search};
-use super::{known, new_snapshot, require_directed, require_undirected};
+use super::{
+    NotPartition, block_labels, known, new_snapshot, require_directed, require_undirected,
+    same_kind,
+};
 use crate::attrs::Attrs;
 use crate::cancel::{self, Large, Ticker, poll};
 use crate::error::{Error, Result};
@@ -45,8 +48,8 @@ struct Attributes {
 }
 
 impl Attributes {
-    /// Reads the attributes in one pass (see [`HandleIndex`]); edge attributes only from a
-    /// simple graph (a multigraph's projected edges stand for several parallel edges).
+    /// Reads the attributes in one pass; edge attributes only from a simple graph (a multigraph's
+    /// projected edges stand for several parallel edges).
     fn of(snapshot: &Snapshot, g: &Frozen) -> Attributes {
         let state = snapshot.state();
         let nodes = g
@@ -59,13 +62,12 @@ impl Attributes {
             .collect();
         let mut edges = HashMap::new();
         if !snapshot.is_multigraph() && state.edge_attrs.len() > 0 {
-            let index = HandleIndex::new(&g.handles, g.edges, state.bound);
             for (owner, bucket) in state.edge_attrs.iter() {
                 let Some(bucket) = bucket else { continue };
-                let u = index.get(owner as Handle) as usize;
+                let u = g.number(owner as Handle) as usize;
                 for (other, attrs) in bucket.iter() {
                     g.tick();
-                    let v = index.get(*other) as usize;
+                    let v = g.number(*other) as usize;
                     edges.insert(Attributes::key(g.directed, u, v), attrs.clone());
                 }
             }
@@ -308,14 +310,6 @@ pub fn to_directed(snapshot: &Snapshot) -> Result<Snapshot> {
         }
     }
     attributed_snapshot(true, &nodes, &edges, "to directed")
-}
-
-fn same_kind(a: &Frozen, b: &Frozen) -> Result<()> {
-    if a.directed == b.directed {
-        Ok(())
-    } else {
-        Err(Error::DirectednessMismatch)
-    }
 }
 
 /// The weights of the edges by their ends.
@@ -799,26 +793,13 @@ pub fn quotient_graph(
     weighted: bool,
 ) -> Result<Snapshot> {
     let g = snapshot.frozen();
-    let mut block = vec![usize::MAX; g.n()];
-    for (i, members) in blocks.iter().enumerate() {
-        for id in members {
-            let v = g.index(id)?;
-            if block[v] != usize::MAX {
-                return Err(Error::InvalidArgument(format!("{id:?} is in two blocks")));
-            }
-            block[v] = i;
+    let block = block_labels(&g, blocks, false, |fault| match fault {
+        NotPartition::Twice(id) => format!("{id:?} is in two blocks"),
+        NotPartition::Empty(i) => {
+            format!("block {i} is empty: every block needs a member to name its node")
         }
-    }
-    if let Some(i) = blocks.iter().position(Vec::is_empty) {
-        return Err(Error::InvalidArgument(format!(
-            "block {i} is empty: every block needs a member to name its node"
-        )));
-    }
-    if block.contains(&usize::MAX) {
-        return Err(Error::InvalidArgument(
-            "the blocks must partition the nodes".into(),
-        ));
-    }
+        NotPartition::Missing => "the blocks must partition the nodes".into(),
+    })?;
     let mut rep = vec![usize::MAX; blocks.len()];
     for v in 0..g.n() {
         if rep[block[v]] == usize::MAX {

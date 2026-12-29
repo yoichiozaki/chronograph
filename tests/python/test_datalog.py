@@ -248,6 +248,34 @@ class DatalogTest(unittest.TestCase):
         self.assertIn("Datalog(", repr(d))
         self.assertEqual(d.with_policy("conservative").policy, "conservative")
 
+    def test_patterns_read_a_part_of_a_relation(self) -> None:
+        rng = random.Random(5)
+        g = cg.Graph(directed=True)
+        g.add_nodes([f"n{i}" for i in range(8)])
+        for _ in range(20):
+            random_edit(g, rng, 8)
+        d = cg.datalog(g.commit(), PROGRAM)
+        values = [f"n{i}" for i in range(8)] + ["other"]
+        found = 0
+        for name, arity in d.relations().items():
+            whole = d.relation(name)
+            for _ in range(30):
+                pattern = tuple(rng.choice([None, rng.choice(values)]) for _ in range(arity))
+                want = [f for f in whole if all(p is None or p == x for p, x in zip(pattern, f, strict=True))]
+                self.assertEqual(d.relation(name, pattern), want, (name, pattern))
+                self.assertEqual(d.count(name, pattern=list(pattern)), len(want))
+                found += bool(want)
+            self.assertEqual(d.relation(name, None), whole)
+        self.assertGreater(found, 20)
+        for read in (d.relation, d.count):
+            with self.assertRaises(cg.InvalidValueError) as wrong:
+                read("tc", (None,))
+            with self.assertRaises(cg.InvalidValueError) as same:
+                d.contains("tc", ("n1",))
+            self.assertEqual(str(wrong.exception), str(same.exception))
+            with self.assertRaises(TypeError):
+                read("tc", "ab")
+
     def test_values_are_exact(self) -> None:
         g = cg.Graph(directed=True)
         g.add_nodes(["a", "b"])

@@ -1,6 +1,6 @@
 // Playback of the Resilience Lab: the transport bar (play, time axis, speed, network) and the canvas
 // over the map that moves the goods and the hazards. What is shown when comes from timeline.js; the
-// page (app.js) paints lanes and sites on the SVG map through the `paint` callback.
+// active tab paints lanes and sites on the SVG map through the `paint` callback in playback.js.
 
 import * as T from "./timeline.js";
 

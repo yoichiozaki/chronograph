@@ -56,6 +56,7 @@ use crate::error::{Error, Result};
 use crate::graph::{GraphState, Snapshot};
 use crate::order::{IdOrder, budget};
 use crate::pvec::{CopyStats, PVec};
+use crate::slots::{PerNode, Slots, with_slots};
 use crate::sssp::{UpdateMode, UpdatePolicy, classify};
 use crate::symbols::Handle;
 use crate::version::{VersionId, descendant_path};
@@ -765,48 +766,50 @@ impl Cx<'_> {
     }
 }
 
+/// The levels by core number.
+type Levels = Vec<Option<Level>>;
+
 /// Smallest-last peeling (Matula and Beck) over the present nodes, ignoring self-loops: removes
 /// a node of minimum remaining degree at every step. The running maximum of those degrees is
 /// the core number, the removal order is a k-order and each node's remaining degree when it is
 /// removed is its number of neighbors after it. Returns the entries and the levels indexed by
 /// core number (the last one is the largest core number). `O(n + m)` with a bucket queue, plus
 /// ordering the nodes by ID.
-fn decompose(snapshot: &Snapshot, scanned: &mut u64) -> (Vec<Option<Entry>>, Vec<Option<Level>>) {
+fn decompose<S: Slots>(
+    slots: S,
+    snapshot: &Snapshot,
+    scanned: &mut u64,
+) -> (PerNode<S, Vec<Option<Entry>>>, Levels) {
     let state = snapshot.state();
-    let n = state.bound;
-    let mut degree = vec![0u32; n];
+    let mut degree = slots.array(0u32);
     let present = snapshot.nodes_by_id();
     let ticker = Ticker::new();
     for &h in &present {
         ticker.tick();
         let adj = state.out(h);
         *scanned += adj.len() as u64;
-        degree[h as usize] = adj.iter().filter(|a| a.node != h).count() as u32;
+        degree[h] = adj.iter().filter(|a| a.node != h).count() as u32;
     }
-    let max = present
-        .iter()
-        .map(|&h| degree[h as usize])
-        .max()
-        .unwrap_or(0) as usize;
+    let max = present.iter().map(|&h| degree[h]).max().unwrap_or(0) as usize;
     // Buckets hold stale entries too: a node is valid in the bucket of its current degree.
     let mut buckets: Vec<Vec<Handle>> = vec![Vec::new(); max + 1];
     for &h in present.iter().rev() {
-        buckets[degree[h as usize] as usize].push(h);
+        buckets[degree[h] as usize].push(h);
     }
-    let mut done = vec![false; n];
-    let mut entries: Vec<Option<Entry>> = vec![None; n];
-    let mut levels: Vec<Option<Level>> = Vec::new();
+    let mut done = slots.array(false);
+    let mut entries = slots.array(None::<Entry>);
+    let mut levels = Levels::new();
     let (mut k, mut d) = (0u32, 0usize);
     for _ in 0..present.len() {
         ticker.tick();
         let h = loop {
             match buckets[d].pop() {
-                Some(h) if !done[h as usize] && degree[h as usize] as usize == d => break h,
+                Some(h) if !done[h] && degree[h] as usize == d => break h,
                 Some(_) => {}
                 None => d += 1,
             }
         };
-        done[h as usize] = true;
+        done[h] = true;
         k = k.max(d as u32);
         if levels.len() <= k as usize {
             levels.resize(k as usize + 1, None);
@@ -818,12 +821,12 @@ fn decompose(snapshot: &Snapshot, scanned: &mut u64) -> (Vec<Option<Entry>>, Vec
         });
         if lv.tail == NONE {
             lv.head = h;
-        } else if let Some(t) = entries[lv.tail as usize].as_mut() {
+        } else if let Some(t) = entries[lv.tail].as_mut() {
             t.next = h;
         }
-        entries[h as usize] = Some(Entry {
+        entries[h] = Some(Entry {
             core: k,
-            after: degree[h as usize],
+            after: degree[h],
             label: START + GAP * lv.count,
             prev: lv.tail,
             next: NONE,
@@ -834,10 +837,10 @@ fn decompose(snapshot: &Snapshot, scanned: &mut u64) -> (Vec<Option<Entry>>, Vec
         *scanned += adj.len() as u64;
         for a in adj {
             let w = a.node;
-            if w == h || done[w as usize] {
+            if w == h || done[w] {
                 continue;
             }
-            let dw = &mut degree[w as usize];
+            let dw = &mut degree[w];
             *dw -= 1;
             buckets[*dw as usize].push(w);
             d = d.min(*dw as usize);
@@ -866,12 +869,15 @@ impl CoreNumbers {
     }
 
     fn full(snapshot: &Snapshot, policy: UpdatePolicy, mut stats: CoreStats) -> Self {
-        let (dense, levels) = decompose(snapshot, &mut stats.scanned_edges);
+        let (nodes, levels) = with_slots!(snapshot.state(), slots => {
+            let (entries, levels) = decompose(slots, snapshot, &mut stats.scanned_edges);
+            (entries.into_trie(), levels)
+        });
         CoreNumbers {
             inner: Arc::new(CoreInner {
                 snapshot: snapshot.clone(),
                 policy,
-                nodes: PVec::from_dense(&dense),
+                nodes,
                 top: levels.len().saturating_sub(1) as u32,
                 levels: PVec::from_dense(&levels),
                 stats: Arc::new(stats),
@@ -1104,14 +1110,14 @@ impl CoreNumbers {
     pub(crate) fn check_invariants(&self) -> std::result::Result<(), String> {
         let inner = &self.inner;
         let state = inner.snapshot.state();
-        let (fresh, _) = decompose(&inner.snapshot, &mut 0);
+        let (fresh, _) = decompose(crate::slots::All(state.bound), &inner.snapshot, &mut 0);
         let entries: Vec<Option<Entry>> = (0..state.bound)
             .map(|h| inner.nodes.get(h).copied().flatten())
             .collect();
         if inner.nodes.len() != entries.iter().flatten().count() {
             return Err("entries beyond the handle bound".into());
         }
-        for (h, (e, f)) in entries.iter().zip(&fresh).enumerate() {
+        for (h, (e, f)) in entries.iter().zip(&fresh.values).enumerate() {
             match (e, f) {
                 (Some(e), Some(f)) if e.core == f.core => {}
                 (None, None) => {}

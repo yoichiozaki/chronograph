@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 
 use super::eval::{Cx, Scope};
 use super::exec::Row;
+use super::explain::Trace;
 use super::seek::{Access, Found};
 use super::syntax::{BinOp, Expr, NodePat, Pattern, RelPat, Shortest};
 use super::update::{WEIGHT, stored, weight_of};
@@ -40,8 +41,8 @@ pub(crate) enum Step<'q> {
 /// The variable of a whole pattern: the slot of the path along the steps from `first` to `last`.
 pub(crate) struct NamedPath {
     first: usize,
-    last: usize,
-    slot: usize,
+    pub(crate) last: usize,
+    pub(crate) slot: usize,
 }
 
 impl NamedPath {
@@ -277,6 +278,8 @@ struct Search<'c, 'a, 'q, G> {
     /// The edges bound so far (relationship uniqueness): `O(1)` to test, add and remove.
     used: HashSet<(u32, u32)>,
     ticker: Ticker,
+    /// Counts what each step does, if the statement is explained.
+    trace: Option<&'c Trace>,
 }
 
 /// Binds `slot` to `value` in `row`, or checks it against an earlier binding: `None` if that
@@ -303,6 +306,7 @@ impl<'c, 'a, 'q, G: GraphView> Matcher<'c, 'a, 'q, G> {
                 slots,
                 used: HashSet::new(),
                 ticker: Ticker::new(),
+                trace: cx.program.and_then(|program| program.trace.as_deref()),
             },
             frames: Vec::new(),
             started: false,
@@ -353,7 +357,7 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
                         other.type_name()
                     )));
                 }
-                None => match access.find(self.cx, row, self.slots, self.plan.wanted, false) {
+                None => match self.start(i, access, row) {
                     None => Candidates::Nodes(view.nodes()),
                     Some(Found::Nodes(nodes)) => Candidates::Found(nodes.into_iter()),
                     Some(Found::Run(nodes)) => Candidates::Run(nodes),
@@ -405,6 +409,25 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
             edge: None,
         });
         Ok(())
+    }
+
+    /// The nodes to try at step `i`, which `access` finds.
+    fn start(&self, i: usize, access: &Access<'_>, row: &Row) -> Option<Found<'a>> {
+        let wanted = self.plan.wanted;
+        match self.trace {
+            None => access.find(self.cx, row, self.slots, wanted, false),
+            Some(trace) => trace.note_choice(self.plan, i, |why| {
+                access.choose(self.cx, row, self.slots, wanted, false, Some(why))
+            }),
+        }
+    }
+
+    /// Counts a candidate of step `i`: a node to start with, or a relationship to follow.
+    fn count_candidate(&self, i: usize) {
+        if let Some(trace) = self.trace {
+            trace.note_tried(self.plan, i);
+        }
+        self.count();
     }
 
     /// Counts a candidate node or edge as work of the statement.
@@ -473,7 +496,7 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
                     let Some((next, edge)) = neighbors.next() else {
                         return Ok(None);
                     };
-                    self.count();
+                    self.count_candidate(i);
                     if self.used.contains(&edge) || !self.edge_fits(rel, edge, row)? {
                         continue;
                     }
@@ -485,8 +508,8 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
                 }
                 (Candidates::Trails(_) | Candidates::Shortest(_), Some(rel)) => {
                     let end = match &mut frame.candidates {
-                        Candidates::Trails(trails) => self.next_trail(trails, rel, row)?,
-                        Candidates::Shortest(paths) => self.next_shortest(paths, rel, row)?,
+                        Candidates::Trails(trails) => self.next_trail(i, trails, rel, row)?,
+                        Candidates::Shortest(paths) => self.next_shortest(i, paths, rel, row)?,
                         _ => None,
                     };
                     if end.is_some()
@@ -519,7 +542,11 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
             let Some(node) = next else {
                 return Ok(None);
             };
-            self.count();
+            if rel.is_none() {
+                self.count_candidate(i);
+            } else {
+                self.count();
+            }
             #[cfg(test)]
             probes::count_tried();
             if self.node_fits(pat, node, row)?
@@ -534,6 +561,9 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
                 if self.cx.holds(&self.plan.after[i], row, self.slots)? {
                     self.used.extend(edge);
                     frame.edge = edge;
+                    if let Some(trace) = self.trace {
+                        trace.note_row(self.plan, i);
+                    }
                     return Ok(Some(node));
                 }
             }
@@ -541,8 +571,14 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
         }
     }
 
-    /// Goes on to the next trail and returns the node where it ends.
-    fn next_trail(&mut self, t: &mut Trails, rel: &RelPat, row: &Row) -> Result<Option<u32>> {
+    /// Goes on to the next trail of step `i` and returns the node where it ends.
+    fn next_trail(
+        &mut self,
+        i: usize,
+        t: &mut Trails,
+        rel: &RelPat,
+        row: &Row,
+    ) -> Result<Option<u32>> {
         if std::mem::take(&mut t.new) && t.min == 0 {
             return Ok(t.end);
         }
@@ -567,7 +603,7 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
                 }
                 continue;
             };
-            self.count();
+            self.count_candidate(i);
             if self.used.contains(&edge) || !self.edge_fits(rel, edge, row)? {
                 continue;
             }
@@ -585,6 +621,7 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
     /// shortest path is does not depend on the order of the patterns.)
     fn next_shortest(
         &mut self,
+        i: usize,
         s: &mut ShortestPaths,
         rel: &RelPat,
         row: &Row,
@@ -615,7 +652,7 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
                 {
                     return Ok(None);
                 }
-                self.next_level(s, rel, row)?;
+                self.next_level(i, s, rel, row)?;
                 continue;
             };
             s.tried += 1;
@@ -631,13 +668,13 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
     }
 
     /// Replaces the frontier by the nodes that are one edge further from the start.
-    fn next_level(&self, s: &mut ShortestPaths, rel: &RelPat, row: &Row) -> Result<()> {
+    fn next_level(&self, i: usize, s: &mut ShortestPaths, rel: &RelPat, row: &Row) -> Result<()> {
         s.level += 1;
         s.tried = 0;
         for from in std::mem::take(&mut s.frontier) {
             for (next, edge) in self.neighbors(from, rel)? {
                 self.ticker.tick();
-                self.count();
+                self.count_candidate(i);
                 let known = s.reached.get(&next);
                 let wanted = known.is_none_or(|r| r.level == s.level && s.which == Shortest::All);
                 if !wanted || !self.edge_fits(rel, edge, row)? {

@@ -40,6 +40,7 @@ use crate::error::{Error, Result};
 use crate::graph::{GraphState, Neighbors, SharingReport, Snapshot};
 use crate::order::{IdOrder, budget};
 use crate::pvec::{CopyStats, PVec, Slot};
+use crate::slots::{Slots, with_slots};
 use crate::sssp::{UpdateMode, UpdatePolicy, classify};
 use crate::strong::Set;
 use crate::symbols::{Handle, NO_HANDLE};
@@ -370,24 +371,29 @@ impl Components {
         ))
     }
 
-    fn full(
+    fn full(snapshot: &Snapshot, options: ConnectivityOptions, stats: ConnectivityStats) -> Self {
+        with_slots!(snapshot.state(), slots => Self::full_in(slots, snapshot, options, stats))
+    }
+
+    fn full_in(
+        slots: impl Slots,
         snapshot: &Snapshot,
         options: ConnectivityOptions,
         mut stats: ConnectivityStats,
     ) -> Self {
         let state = snapshot.state();
         let directed = snapshot.is_directed();
-        let mut dense = vec![DsuEntry::vacant(); state.bound];
+        let mut dense = slots.array(DsuEntry::vacant());
         let mut starts = Vec::new();
         let mut queue = VecDeque::new();
         let ticker = Ticker::new();
         for (h, _) in state.nodes.iter() {
             let root = h as Handle;
-            if !dense[h].is_vacant() {
+            if !dense[root].is_vacant() {
                 continue;
             }
             starts.push(root);
-            dense[h] = DsuEntry {
+            dense[root] = DsuEntry {
                 parent: root,
                 size: 1,
             };
@@ -396,7 +402,7 @@ impl Components {
             while let Some(x) = queue.pop_front() {
                 ticker.tick();
                 stats.scanned_edges += for_each_neighbor(state, directed, x, |y| {
-                    let slot = &mut dense[y as usize];
+                    let slot = &mut dense[y];
                     if slot.is_vacant() {
                         *slot = DsuEntry {
                             parent: root,
@@ -407,26 +413,26 @@ impl Components {
                     }
                 });
             }
-            dense[h].size = size;
+            dense[root].size = size;
         }
         name_sets(&mut dense, snapshot);
         // The searches began at the smallest handles. Finds must not take other steps for that.
-        for h in 0..dense.len() {
-            let e = dense[h];
+        for slot in 0..dense.values.len() {
+            let e = dense.values[slot];
             if !e.is_vacant() && e.size == 0 {
-                dense[h].parent = dense[e.parent as usize].parent;
+                dense.values[slot].parent = dense[e.parent].parent;
             }
         }
         for &start in &starts {
-            let size = std::mem::replace(&mut dense[start as usize].size, 0);
-            let first = dense[start as usize].parent;
-            dense[first as usize].size = size;
+            let size = std::mem::replace(&mut dense[start].size, 0);
+            let first = dense[start].parent;
+            dense[first].size = size;
         }
         Components {
             inner: Arc::new(ComponentsInner {
                 snapshot: snapshot.clone(),
                 options,
-                dsu: PVec::from_dense(&dense),
+                dsu: dense.into_trie(),
                 count: starts.len(),
                 stats: Arc::new(stats),
             }),

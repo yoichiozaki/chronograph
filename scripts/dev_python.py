@@ -11,7 +11,6 @@ that away. A debug build is several times slower: measure and release with a whe
 from __future__ import annotations
 
 import os
-import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -26,11 +25,7 @@ PACKAGES = ROOT / "build" / "devpkg"
 def assemble(library: Path, packages: Path) -> None:
     """Puts the Python files and the extension module together as an importable package, with the metadata by
     which other packages find its entry points."""
-    for package in verify.PY_PACKAGES:
-        target = packages / Path(package).name
-        shutil.rmtree(target, ignore_errors=True)
-        shutil.copytree(ROOT / package, target, ignore=shutil.ignore_patterns("__pycache__"))
-    shutil.copy2(library, packages / "chronograph" / verify.extension_name())
+    verify.assemble_packages(library, packages, (ROOT / package for package in verify.PY_PACKAGES), replace=True)
     metadata = packages / "chronograph_dev.dist-info"
     metadata.mkdir(exist_ok=True)
     (metadata / "METADATA").write_text("Metadata-Version: 2.1\nName: chronograph-dev\nVersion: 0\n", encoding="utf-8")

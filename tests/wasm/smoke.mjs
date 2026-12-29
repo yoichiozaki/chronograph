@@ -40,6 +40,25 @@ check("version and algorithm list", () => {
   assert.ok(v.algorithms.includes("pagerank"));
 });
 
+check("RDF, SPARQL, SHACL, Datalog and linear program shorthands", () => {
+  const data = "<urn:a> <urn:p> <urn:b> .";
+  const { snapshot } = cg.rdfParse(data, "turtle");
+  assert.equal(cg.rdfSerialize(snapshot, "ntriples").data.trim(), data);
+  const query = "ASK { <urn:a> <urn:p> <urn:c> }";
+  assert.equal(cg.sparqlQuery(snapshot, query).boolean, false);
+  const next = cg.sparqlUpdate(snapshot, "INSERT DATA { <urn:a> <urn:p> <urn:c> }", {}, { message: "add c" });
+  assert.equal(cg.sparqlQuery(next.snapshot, query).boolean, true);
+  assert.deepEqual(cg.sparqlQueryHistory(next.snapshot, query), cg.call("sparql_query_history", { snapshot: next.snapshot, query }));
+  assert.deepEqual(cg.shaclValidate(snapshot, { shapes_data: "" }), { conforms: true, results: [] });
+  const program = "p(X) :- node(X).";
+  assert.deepEqual(cg.datalog(snapshot, program), cg.call("datalog", { snapshot, program }));
+  const constraints = [[[1], "<=", 3]];
+  assert.deepEqual(cg.linearProgram([1], constraints, new Map([["maximize", true]])),
+    cg.call("linear_program", { objective: [1], constraints, maximize: true }));
+  assert.throws(() => cg.rdfSerialize(snapshot, "turtle", { snapshot }), TypeError);
+  cg.release([snapshot, next.snapshot]);
+});
+
 const base = cg.create({
   directed: false,
   message: "base",
@@ -513,6 +532,9 @@ check("Datalog indexes follow versions and explain their facts", () => {
   const changes = cg.call("datalog_changes", { index: index.index, other: moved.index });
   assert.deepEqual([changes.version, changes.added, changes.removed.reach.length], [moved.version, { reach: [] }, 4 * 4]);
   assert.deepEqual(changes.removed.reach[0], ["a", "e"]);
+  assert.deepEqual(cg.call("datalog_timeline", { index: index.index, snapshots: [next.snapshot] }), [changes]);
+  const history = cg.call("datalog_history", { snapshot: next.snapshot, program, relation: "reach" });
+  assert.deepEqual(history.spans.filter(s => s.until === next.version).map(s => s.row), changes.removed.reach);
   const steps = cg.call("explain", { index: moved.index, relation: "reach", fact: ["a", "d"] });
   assert.equal(steps[0].kind, "rule");
   assert.ok(steps.every((s) => s.kind === "rule" || s.relation === "edge"));
@@ -570,6 +592,9 @@ check("Cypher row limits apply before aggregation but respect early stops", () =
   assert.throws(() => cg.execute(snapshot, query, {}, "", undefined, 1), limit);
   assert.throws(() => cg.call("index", { snapshot, kind: "standing_query", query, max_rows: 1 }), limit);
   assert.deepEqual(cg.query(snapshot, "MATCH (n) RETURN n LIMIT 1", {}, 1).rows, [["x"]]);
+  assert.throws(() => cg.explain(snapshot, query, {}, true, 1), limit);
+  const [match] = cg.explain(snapshot, "MATCH (n) WHERE id(n) = $id RETURN n", { id: "x" }, true).steps;
+  assert.deepEqual([match.steps[0].access, match.steps[0].rows, match.steps[0].tried], ["id", 1, 1]);
   cg.release([snapshot]);
 });
 
@@ -871,6 +896,9 @@ check("SHACL indexes follow RDF versions", () => {
   assert.deepEqual([moved.mode, moved.conforms, moved.stats.affected_focus_nodes], ["incremental", true, 1]);
   const changes = cg.call("shacl_changes", { index: index.index, other: moved.index });
   assert.deepEqual(changes, { version: moved.version, added: [], removed: [result] });
+  assert.deepEqual(cg.call("shacl_timeline", { index: index.index, snapshots: [v2.snapshot] }), [changes]);
+  const history = cg.call("shacl_history", { snapshot: v2.snapshot, shapes_data: shapes });
+  assert.deepEqual(history.spans.map(s => [s.row, s.since, s.until]), [[result, v1.version, v2.version]]);
   const report = cg.call("shacl_report", { index: index.index });
   assert.equal(report.multigraph, true);
   assert.deepEqual(cg.call("shacl_validate", { data: v2.snapshot, shapes_data: shapes }), { conforms: true, results: [] });
@@ -993,6 +1021,11 @@ check("ontology reasoners follow versions; alignments are evaluated, repaired an
   const changes = cg.call("ontology_changes", { index: index.index, other: moved.index });
   assert.ok(changes.added.triples.some(([s, p, o]) => s === ex("kitty") && p === type && o === ex("Animal")));
   assert.deepEqual(changes.removed, { triples: [], unsatisfiable: [], inconsistencies: [] });
+  assert.deepEqual(cg.call("ontology_timeline", { index: index.index, snapshots: [next.snapshot] }), [changes]);
+  const history = cg.call("ontology_history", {
+    snapshot: next.snapshot, subject: ex("kitty"), predicate: type, object: ex("Animal"),
+  });
+  assert.deepEqual(history.spans.map(s => [s.row, s.since, s.until]), [[[ex("kitty"), type, ex("Animal")], next.version, null]]);
   const materialized = cg.call("ontology_materialize", { index: moved.index });
   const closed = cg.call("index", { snapshot: materialized.snapshot, kind: "reasoner" });
   assert.deepEqual([closed.triples, closed.inferred], [moved.triples, 0]);
@@ -1178,6 +1211,36 @@ check("a linear program changes and is solved again from its basis", () => {
   assert.deepEqual(cg.call("lp_solve", { program, basis: today.basis }), then);
   assert.equal(cg.release([], [], [program]).released, 1);
   assert.deepEqual(cg.call("handles"), before);
+});
+
+check("an integer program comes with its tree, and a limit with the best answer so far", () => {
+  const program = { objective: [5, 4], constraints: [[[6, 5], "<=", 9]], maximize: true, integers: [0, 1n] };
+  const { objective, x, tree, stats } = cg.call("linear_program", program);
+  assert.deepEqual([objective, x], ["5/1", ["1/1", "0/1"]]);
+  assert.deepEqual([tree[0].kind, tree[0].variable, tree[0].at], ["branch", 0, "1/1"]);
+  assert.ok(stats.nodes >= tree.length);
+  assert.throws(() => cg.call("linear_program", { ...program, max_nodes: 1 }),
+    (e) => e.name === "ConvergenceError" && e.details.bound === "15/2" && e.details.best_objective === "5/1");
+});
+
+check("names, ranges and the start of a flow cross as they are", () => {
+  const plan = cg.call("linear_program", {
+    objective: { x: 3, y: 2 },
+    constraints: { sum: [{ x: 1, y: 1 }, "<=", 4], rest: [{ x: 1, y: 3 }, "<=", 9] },
+    bounds: { x: [0, 3] },
+    maximize: true,
+    rhs_ranges: ["sum", 1n],
+    cost_ranges: ["x", 1],
+  });
+  assert.deepEqual(plan.by_name.x, { x: "3/1", y: "1/1" });
+  assert.deepEqual(plan.by_name.duals, { sum: "2/1", rest: "0/1" });
+  assert.deepEqual(plan.rhs_ranges, [["3/1", "5/1"], ["6/1", null]]);
+  assert.deepEqual(plan.cost_ranges, [["2/1", null], ["0/1", "3/1"]]);
+  const args = { commodities: [["a", "f", 3], ["b", "e", "3/2"]], objective: "max_concurrent" };
+  const earlier = cg.run(base.snapshot, "multicommodity_flow", args);
+  const again = cg.run(base.snapshot, "multicommodity_flow", { ...args, start: earlier });
+  assert.deepEqual([again.value, again.bound, earlier.stats.start_columns], ["2/9", "2/9", 0]);
+  assert.ok(again.stats.start_columns > 0);
 });
 
 /** Settings that only the prototype holds. */

@@ -5,6 +5,7 @@ annotations that use them, and are public through :mod:`chronograph.typing`."""
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from fractions import Fraction
 from typing import Literal, Protocol, SupportsFloat, SupportsIndex, TypeAlias, TypedDict
 
 __all__ = [
@@ -23,6 +24,10 @@ __all__ = [
     "FlowObjectiveKind",
     "FlowStats",
     "HistoryStats",
+    "LinearProgramBound",
+    "LinearProgramBranch",
+    "LinearProgramInfeasible",
+    "LinearProgramNode",
     "LinearProgramStats",
     "LocalIndexStats",
     "Mode",
@@ -31,6 +36,7 @@ __all__ = [
     "PathsStats",
     "Policy",
     "RelationKind",
+    "ShaclStats",
     "SpanningForestStats",
     "StandingSparqlStats",
     "StandingStats",
@@ -297,6 +303,23 @@ class HistoryStats(TypedDict):
     work: int
 
 
+class ShaclStats(TypedDict):
+    """The counters of :attr:`chronograph.shacl.Validator.stats`. ``inserted_results`` and ``removed_results`` are the
+    results that the version and the previous one do not have in common, as multisets."""
+
+    mode: Mode
+    reason: str | None
+    version_steps: int
+    changed_triples: int
+    affected_focus_nodes: int
+    validated_focus_nodes: int
+    inserted_results: int
+    removed_results: int
+    search_steps: int
+    work: int
+    copied_blocks: int
+
+
 class StandingSparqlStats(TypedDict):
     """The counters of :attr:`chronograph.sparql.StandingQuery.stats`."""
 
@@ -343,6 +366,39 @@ class LinearProgramStats(TypedDict):
     basis_repairs: int
     refinements: int
     exact_solves: int
+    nodes: int
+
+
+class LinearProgramBranch(TypedDict):
+    """A node of :attr:`chronograph.algorithms.LinearProgramResult.tree` that divides its points: those with
+    ``x[variable] <= at`` are in the first of its ``children``, those with ``x[variable] >= at + 1`` in the
+    second."""
+
+    kind: Literal["branch"]
+    variable: int
+    at: int
+    children: list[int]
+
+
+class LinearProgramBound(TypedDict):
+    """A leaf of :attr:`chronograph.algorithms.LinearProgramResult.tree` none of whose points is better than
+    ``bound``, with the multipliers of the constraints that show it."""
+
+    kind: Literal["bound"]
+    bound: Fraction
+    duals: dict[int, Fraction]
+
+
+class LinearProgramInfeasible(TypedDict):
+    """A leaf of :attr:`chronograph.algorithms.LinearProgramResult.tree` that has no point, with the
+    multipliers of the constraints that show it."""
+
+    kind: Literal["infeasible"]
+    duals: dict[int, Fraction]
+
+
+LinearProgramNode: TypeAlias = LinearProgramBranch | LinearProgramBound | LinearProgramInfeasible
+"""A node of :attr:`chronograph.algorithms.LinearProgramResult.tree`; ``kind`` tells which one."""
 
 
 class MulticommodityStats(TypedDict):
@@ -351,6 +407,7 @@ class MulticommodityStats(TypedDict):
     rounds: int
     exact_rounds: int
     columns: int
+    start_columns: int
     rows: int
     float_pivots: int
     exact_pivots: int

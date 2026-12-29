@@ -1,7 +1,8 @@
 """Exact linear programming: the rational arithmetic against Python's ``int`` and ``Fraction``,
 the solver against brute-force vertex enumeration (own elimination on ``Fraction``) and, when it
 is installed, SciPy's HiGHS (``scipy.optimize.linprog``), and every certificate re-checked here
-from its definition; programs that change, solved from an earlier basis, against the same oracles.
+from its definition; programs that change, solved from an earlier basis, against the same oracles;
+integer programs against all their points and HiGHS (``milp``).
 """
 
 from __future__ import annotations
@@ -309,7 +310,7 @@ class LinearPrograms(HighsTestCase):
             set(res.stats),
             {
                 *("float_pivots", "exact_pivots", "bland_pivots", "factorizations", "basis_repairs"),
-                *("refinements", "exact_solves"),
+                *("refinements", "exact_solves", "nodes"),
             },
         )
         self.assertEqual((res.stats["refinements"], res.stats["exact_solves"]), (0, 0))
@@ -578,8 +579,8 @@ class LinearPrograms(HighsTestCase):
             alg.linear_program([1], [([1], 1, 1)])  # type: ignore[list-item]
         with self.assertRaises(TypeError):
             alg.linear_program([1], [([1], "<=")])  # type: ignore[list-item]
-        with self.assertRaises(TypeError):
-            alg.linear_program([1], [({"a": 1}, "<=", 1)])  # type: ignore[dict-item]
+        with self.assertRaisesRegex(cg.InvalidValueError, "^constraint 0: unknown variable 'a'$"):
+            alg.linear_program([1], [({"a": 1}, "<=", 1)])
         # Floats are taken exactly, a single pair bounds every variable.
         res = alg.linear_program([1, 1], [([1, 1], ">=", 0.1)], bounds=(0, None))
         self.assertEqual(res.objective, Fraction(0.1))
@@ -864,8 +865,8 @@ class Scenarios(HighsTestCase):
         lp = program()
         with self.assertRaisesRegex(cg.InvalidValueError, "constraint 2: variable 1 appears more than once$"):
             lp.add_constraint(cast(Any, {1: 2, Position(1): 3}), "<=", 4)
-        for wrong in (True, 1.0, "1", None):
-            message = f"^constraint 2: the index of a variable must be an int, not {type(wrong).__name__}$"
+        for wrong in (True, 1.0, b"1", None):
+            message = f"^constraint 2: a variable must be an int or a str, not {type(wrong).__name__}$"
             with self.subTest(wrong=wrong), self.assertRaisesRegex(TypeError, message):
                 lp.add_constraint(cast(Any, {wrong: 1}), "<=", 4)
         self.assertEqual(lp.constraint_count, 2)
@@ -957,6 +958,418 @@ class Scenarios(HighsTestCase):
         for thread in threads:
             thread.join()
         self.assertEqual(found, [True] * 80)
+
+
+def moved(lp: alg.LinearProgram, change: Callable[[alg.LinearProgram], object]) -> alg.LinearProgramResult:
+    """The solution of `lp` after `change`, from scratch."""
+    other = lp.copy()
+    change(other)
+    return other.solve()
+
+
+class Ranges(unittest.TestCase):
+    def test_the_example_of_the_guide(self) -> None:
+        lp = alg.LinearProgram(
+            [3, 2], [([1, 1], "<=", 4), ([1, 3], "<=", 9)], bounds=[(0, 3), (0, None)], maximize=True
+        )
+        res = lp.solve()
+        self.assertEqual([res.rhs_range(i) for i in range(2)], [(3, 5), (6, None)])
+        self.assertEqual([res.cost_range(j) for j in range(2)], [(2, None), (0, 3)])
+        self.assertIs(type(res.rhs_range(0)[0]), Fraction)
+
+    def test_ranges_against_solves_with_the_changed_number(self) -> None:
+        """Up to an end the optimum follows the dual or the value. Beyond it the old basis is not optimal."""
+        rng, ends = random.Random(905), 0
+        for _ in range(150):
+            c, rows, bounds, maximize = random_program(rng, rng.randint(1, 4), rng.randint(1, 4))
+            lp = alg.LinearProgram(c, rows, bounds=bounds, maximize=maximize)
+            res = lp.solve()
+            if res.status != "optimal":
+                with self.assertRaisesRegex(cg.InvalidValueError, f"only an optimal solution .*{res.status}"):
+                    res.rhs_range(0)
+                continue
+            assert res.objective is not None
+            better = 1 if maximize else -1
+            numbers: list[tuple[str, int, Fraction, Fraction]] = [
+                *(("rhs", i, row[2], res.duals[i]) for i, row in enumerate(rows)),
+                *(("cost", j, c[j], res.x[j]) for j in range(len(c))),
+            ]
+            for kind, at, now, rate in numbers:
+                ask = res.rhs_range if kind == "rhs" else res.cost_range
+                lower, upper = ask(at)
+                self.assertTrue((lower is None or lower <= now) and (upper is None or now <= upper))
+                for end, out in ((lower, -1), (upper, 1)):
+                    for value in (end, end + Fraction(out, 10**9)) if end is not None else (now + 1000 * out,):
+                        other = lp.copy()
+                        (other.set_rhs if kind == "rhs" else other.set_cost)(at, value)
+                        found = other.solve()
+                        line = res.objective + rate * (value - now)
+                        if end is None or value == end:
+                            self.assertEqual(found.objective, line)
+                            continue
+                        ends += 1
+                        with self.assertRaisesRegex(cg.InvalidValueError, "the basis of the solution is not optimal"):
+                            ask(at, other)
+                        # The dual is a bound for other right-hand sides, and x is feasible at other costs.
+                        if found.objective is not None:
+                            self.assertGreaterEqual((line - found.objective) * better * (1 if kind == "rhs" else -1), 0)
+        self.assertGreater(ends, 200)
+
+    def test_a_saved_result_needs_its_program(self) -> None:
+        lp = alg.LinearProgram(
+            {"x": 3, "y": 2}, {"limit": ({"x": 1, "y": 1}, "<=", 4)}, bounds={"x": (0, 3)}, maximize=True
+        )
+        res = lp.solve()
+        saved = pickle.loads(pickle.dumps(res))
+        self.assertEqual(saved.by_name(), res.by_name())
+        for ranges in (saved.rhs_range, saved.cost_range):
+            with self.assertRaisesRegex(cg.InvalidValueError, "does not hold its program"):
+                ranges(0)
+        self.assertEqual(saved.rhs_range("limit", lp), res.rhs_range("limit"))
+        self.assertEqual(saved.cost_range("y", program=lp), res.cost_range(1))
+        # The result keeps the program that was solved, whatever happens to it.
+        lp.set_rhs("limit", 2)
+        self.assertEqual(res.rhs_range("limit"), (3, None))
+        with self.assertRaisesRegex(cg.InvalidValueError, "not optimal for this program: solve it again"):
+            res.rhs_range("limit", lp)
+        # A pickle of 0.5 has no names.
+        restore, arguments = cast(tuple[Any, tuple[Any, ...]], res.__reduce__())
+        self.assertEqual(restore(*arguments[:-2]).by_name()["x"], {})
+
+
+class Names(unittest.TestCase):
+    def test_a_program_with_names_is_that_with_positions(self) -> None:
+        rng = random.Random(6)
+        for case in range(120):
+            c, rows, bounds, maximize = random_program(rng, rng.randint(1, 4), rng.randint(1, 4))
+            plain = alg.LinearProgram(c, rows, bounds=bounds, maximize=maximize)
+            var = [f"v{j}" for j in range(len(c))]
+            con = [f"c{i}" for i in range(len(rows))]
+            sparse = [{var[j]: a for j, a in plain.constraint(i)[0].items()} for i in range(len(rows))]
+            given = {con[i]: (sparse[i], rel, rhs) for i, (_, rel, rhs) in enumerate(rows)}
+            named = alg.LinearProgram(
+                dict(zip(var, c, strict=True)), given, bounds=dict(zip(var, bounds, strict=True)), maximize=maximize
+            )
+            step = alg.LinearProgram([], maximize=maximize)
+            for name, cost, (lower, upper) in zip(var, c, bounds, strict=True):
+                step.add_variable(cost, lower, upper, name=name)
+            for name, (coefs, rel, rhs) in given.items():
+                step.add_constraint(coefs, rel, rhs, name)
+            res = plain.solve()
+            for lp in (named, step):
+                with self.subTest(case=case):
+                    self.assertEqual((lp.variable_names, lp.constraint_names), (var, con))
+                    self.assertEqual([lp.constraint(n) for n in con], [plain.constraint(i) for i in range(len(rows))])
+                    other = lp.solve()
+                    self.assertEqual((other.status, other.objective, other.x), (res.status, res.objective, res.x))
+                    values = other.by_name()
+                    self.assertEqual(values["x"], dict(zip(var, res.x, strict=False)))
+                    self.assertEqual(values["duals"], dict(zip(con, res.duals, strict=False)))
+                    self.assertEqual(values["reduced_costs"], dict(zip(var, res.reduced_costs, strict=False)))
+                    self.assertEqual(values["ray"], dict(zip(var, res.ray, strict=False)))
+
+    def test_names_and_positions_in_one_program(self) -> None:
+        both: dict[SupportsIndex | str, int] = {"coal": 1, 1: 1}
+        lp = alg.LinearProgram({"coal": 3, "gas": 5}, {"power": (both, ">=", 10)}, bounds={0: (0, 4)})
+        self.assertEqual((lp.bounds("coal"), lp.bounds("gas")), ((0, 4), (0, None)))
+        self.assertEqual(lp.add_variable(4), 2)  # without a name
+        self.assertEqual(lp.add_constraint(dict[SupportsIndex | str, int]({"gas": 1, 2: 1}), "<=", 20), 1)
+        self.assertEqual((lp.variable_names, lp.constraint_names), (["coal", "gas", None], ["power", None]))
+        lp.set_cost("gas", 1)
+        lp.set_bounds("coal", 1, None)
+        lp.set_rhs("power", 12)
+        self.assertEqual((lp.cost(1), lp.bounds(0), lp.constraint(0)[2]), (1, (1, None), 12))
+        res = lp.solve()
+        self.assertEqual((res.x, res.by_name()["x"]), ([1, 11, 0], {"coal": 1, "gas": 11}))
+        self.assertEqual(res.by_name()["duals"], {"power": res.duals[0]})
+        self.assertEqual(res.cost_range("gas"), res.cost_range(1))
+        # A variable and a constraint can have the same name, and a name can look like a position.
+        lp.add_constraint([1, 0, 0], "<=", 7, name="coal")
+        lp.add_variable(1, name="0")
+        self.assertEqual((lp.constraint("coal")[2], lp.cost("0"), lp.cost(0)), (7, 1, 3))
+        self.assertEqual(lp.copy().variable_names, lp.variable_names)
+
+    def test_what_is_refused_changes_nothing(self) -> None:
+        lp = alg.LinearProgram({"x": 1, "y": 2}, {"c": ({"x": 1}, ">=", 1)})
+        rejected: list[tuple[type[Exception], str, Callable[[], object]]] = [
+            (cg.InvalidValueError, 'the name "x" is that of variable 0 already', lambda: lp.add_variable(1, name="x")),
+            (
+                cg.InvalidValueError,
+                'the name "c" is that of constraint 0 already',
+                lambda: lp.add_constraint({"x": 1}, "<=", 1, name="c"),
+            ),
+            (cg.InvalidValueError, "^unknown variable 'z'$", lambda: lp.set_cost("z", 1)),
+            (cg.InvalidValueError, "^unknown constraint 'x'$", lambda: lp.set_rhs("x", 1)),
+            (
+                cg.InvalidValueError,
+                "^constraint 1: unknown variable 'c'$",
+                lambda: lp.add_constraint({"c": 1}, "<=", 1),
+            ),
+            (
+                cg.InvalidValueError,
+                "constraint 1: variable 0 appears more than once",
+                lambda: lp.add_constraint(cast(Any, {"x": 1, 0: 1}), "<=", 1),
+            ),
+            (TypeError, "^name must be a str, not int$", lambda: lp.add_variable(1, name=cast(Any, 1))),
+            (TypeError, "^variable must be an int or a str, not float$", lambda: lp.cost(cast(Any, 1.0))),
+            (TypeError, "^constraint must be an int or a str, not bool$", lambda: lp.constraint(True)),
+            (
+                cg.InvalidValueError,
+                "^bounds: unknown variable 'b'$",
+                lambda: alg.linear_program({"a": 1}, bounds={"b": (0, 1)}),
+            ),
+            (cg.InvalidValueError, "^bounds: unknown variable 1 ", lambda: alg.linear_program([1], bounds={1: (0, 1)})),
+            (
+                cg.InvalidValueError,
+                "^bounds: variable 0 appears more than once$",
+                lambda: alg.linear_program({"a": 1}, bounds=cast(Any, {"a": (0, 1), 0: (0, 1)})),
+            ),
+            (
+                TypeError,
+                r"^bounds\['a'\] must be a \(lower, upper\) pair",
+                lambda: alg.linear_program({"a": 1}, bounds=cast(Any, {"a": 1})),
+            ),
+            (TypeError, "^a name in objective must be a str, not int$", lambda: alg.linear_program(cast(Any, {0: 1}))),
+            (TypeError, r"^objective\['a'\] must be", lambda: alg.linear_program(cast(Any, {"a": "1"}))),
+        ]
+        for error, message, call in rejected:
+            with self.subTest(message), self.assertRaisesRegex(error, message):
+                call()
+        self.assertEqual((lp.variable_names, lp.constraint_names), (["x", "y"], ["c"]))
+
+
+def check_tree(
+    res: alg.LinearProgramResult, c: Sequence[Fraction], rows: list[Row], bounds: list[Bound], maximize: bool
+) -> int:
+    """Re-checks the tree of an integer program from the definitions, independently of the native
+    checker; the number of its leaves. (That the values are integers is the caller's.)"""
+    tree = res.tree
+    assert tree is not None
+    sign = -1 if maximize else 1
+    leaves, seen, stack = 0, 0, [(0, bounds)]
+    while stack:
+        i, box = stack.pop()
+        node, seen = tree[i], seen + 1
+        if node["kind"] == "branch":
+            j, at = node["variable"], node["at"]
+            (lo, hi), (low, high) = box[j], node["children"]
+            assert i < low < high
+            below, above = list(box), list(box)
+            below[j] = (lo, Fraction(at) if hi is None else min(hi, Fraction(at)))
+            above[j] = (Fraction(at + 1) if lo is None else max(lo, Fraction(at + 1)), hi)
+            stack += [(low, below), (high, above)]
+            continue
+        leaves += 1
+        if any(lo is not None and hi is not None and lo > hi for lo, hi in box):
+            continue
+        # What the multipliers prove: a bound of the costs, and for an empty part one of zero that is positive.
+        optimal = node["kind"] == "bound"
+        value = Fraction(0)
+        gradient = [sign * cj if optimal else Fraction(0) for cj in c]
+        for k, y in node["duals"].items():
+            coef, rel, rhs = rows[k]
+            y = sign * y if optimal else y
+            assert y and (rel != "<=" or y < 0) and (rel != ">=" or y > 0)
+            value += y * rhs
+            for j, a in coef.items():
+                gradient[j] -= y * a
+        for g, (lo, hi) in zip(gradient, box, strict=True):
+            if g:
+                end = lo if g > 0 else hi
+                assert end is not None
+                value += g * end
+        if node["kind"] == "bound":
+            assert value == sign * node["bound"]
+            assert res.objective is not None and value >= sign * res.objective
+        else:
+            assert value > 0
+    assert seen == len(tree)
+    return leaves
+
+
+class IntegerPrograms(HighsTestCase):
+    def random_program(self, rng: random.Random) -> tuple[list[Fraction], list[Row], list[Bound], bool, int]:
+        """A program whose first variables, as many as the last number says, are integers with bounds."""
+        n = rng.randint(2, 4)
+        c, rows, bounds, maximize = random_program(rng, n, rng.randint(1, 3))
+        integers = rng.randint(1, n)
+        for j in range(integers):
+            low = Fraction(rng.randint(-9, 3), 3)
+            bounds[j] = (low, low + rng.randint(1, 4))
+        return c, rows, bounds, maximize, integers
+
+    def best(
+        self, c: list[Fraction], rows: list[Row], bounds: list[Bound], maximize: bool, integers: int
+    ) -> tuple[str, Fraction | None]:
+        """The best of the programs that each choice of the integers leaves."""
+        values = []
+        ranges = [
+            range(math.ceil(cast(Fraction, lo)), math.floor(cast(Fraction, hi)) + 1) for lo, hi in bounds[:integers]
+        ]
+        for point in itertools.product(*ranges):
+            fixed: list[Bound] = [(Fraction(x), Fraction(x)) for x in point]
+            rest = alg.linear_program(c, rows, bounds=fixed + bounds[integers:], maximize=maximize)
+            if rest.status == "unbounded":
+                return "unbounded", None
+            values += [rest.objective] if rest.objective is not None else []
+        if not values:
+            return "infeasible", None
+        return "optimal", (max if maximize else min)(values)
+
+    def test_random_programs_match_all_their_points_and_the_tree_proves_it(self) -> None:
+        rng = random.Random(9064)
+        found: dict[str, int] = {}
+        branched = 0
+        for case in range(400):
+            c, rows, bounds, maximize, integers = self.random_program(rng)
+            with self.subTest(case=case):
+                lp = alg.LinearProgram(c, rows, bounds=bounds, integers=range(integers), maximize=maximize)
+                res = lp.solve()
+                self.assertEqual((res.status, res.objective), self.best(c, rows, bounds, maximize, integers))
+                self.assertTrue(res.verify(lp))
+                self.assertTrue(all(x.denominator == 1 for x in res.x[:integers]))
+                found[res.status] = found.get(res.status, 0) + 1
+                if res.status == "unbounded":
+                    self.assertIsNone(res.tree)
+                    continue
+                rounded: list[Bound] = [
+                    (Fraction(math.ceil(cast(Fraction, lo))), Fraction(math.floor(cast(Fraction, hi))))
+                    for lo, hi in bounds[:integers]
+                ]
+                branched += check_tree(res, c, rows, rounded + bounds[integers:], maximize) > 1
+                saved = pickle.loads(pickle.dumps(res))
+                self.assertEqual((saved.tree, saved.stats), (res.tree, res.stats))
+                self.assertTrue(saved.verify(lp))
+        self.assertTrue(all(found[status] > 5 for status in ("optimal", "infeasible", "unbounded")), found)
+        self.assertGreater(branched, 30)
+
+    def test_random_programs_match_highs(self) -> None:
+        self.require_scipy()
+        from scipy.optimize import Bounds, LinearConstraint, milp
+
+        rng = random.Random(9065)
+        compared = 0
+        for case in range(60):
+            n, m = rng.randint(6, 12), rng.randint(2, 5)
+            c = [rng.randint(1, 30) for _ in range(n)]
+            rows = [[rng.randint(0, 20) for _ in range(n)] for _ in range(m)]
+            rhs = [sum(row) * rng.randint(1, 3) // 2 for row in rows]
+            integers = rng.sample(range(n), n - 2)
+            lp = alg.LinearProgram(
+                c,
+                [(row, "<=", b) for row, b in zip(rows, rhs, strict=True)],
+                bounds=(0, 3),
+                integers=integers,
+                maximize=True,
+            )
+            res = lp.solve()
+            self.assertTrue(res.verify(lp))
+            highs = milp(
+                [-v for v in c],
+                integrality=[int(j in integers) for j in range(n)],
+                bounds=Bounds(0, 3),
+                constraints=LinearConstraint(rows, -math.inf, rhs),
+                options={"mip_rel_gap": 0},
+            )
+            with self.subTest(case=case):
+                self.assertEqual(highs.status, 0)
+                assert res.objective is not None
+                self.assertAlmostEqual(float(res.objective), -highs.fun, delta=1e-6 * (1 + abs(highs.fun)))
+                compared += 1
+        self.assertEqual(compared, 60)
+
+    def test_the_condition_is_part_of_the_program(self) -> None:
+        cost, rows = {"x": 5, "y": 4}, {"room": ({"x": 6, "y": 5}, "<=", 9)}
+        lp = alg.LinearProgram(cost, cast(Any, rows), integers=["x", 1], maximize=True)
+        self.assertEqual((lp.is_integer("x"), lp.is_integer(1)), (True, True))
+        res = lp.solve()
+        self.assertEqual((res.objective, res.by_name()["x"]), (5, {"x": 1, "y": 0}))
+        self.assertEqual((res.duals, res.reduced_costs, res.ray), ([], [], []))
+        self.assertEqual((res.tree, res.stats["nodes"]), (lp.solve().tree, lp.solve().stats["nodes"]))
+        self.assertIsNot(res.tree, res.tree)
+        for ranges in (res.rhs_range, res.cost_range):
+            with self.assertRaisesRegex(cg.InvalidValueError, "an integer program has no ranges"):
+                ranges(0)
+        other = lp.copy()
+        for name in ("x", "y"):
+            other.set_integer(name, False)
+        relaxed = other.solve()
+        self.assertEqual((relaxed.objective, relaxed.tree, relaxed.stats["nodes"]), (Fraction(15, 2), None, 0))
+        with self.assertRaises(cg.InvalidValueError):
+            relaxed.verify(lp)
+        with self.assertRaises(cg.InvalidValueError):
+            res.verify(other)
+        self.assertTrue(lp.is_integer("x"))
+        z = lp.add_variable(3, upper=1, name="z", integer=True)
+        self.assertEqual((lp.is_integer(z), lp.solve(basis=res.basis).objective), (True, 8))
+        self.assertFalse(lp.is_integer(lp.add_variable(1)))
+        for integers, message in ((["z"], "^integers: unknown variable 'z'$"), ([2], "^integers: unknown variable 2 ")):
+            with self.assertRaisesRegex(cg.InvalidValueError, message):
+                alg.linear_program(cost, integers=integers)
+        with self.assertRaisesRegex(TypeError, "^integers: a variable must be an int or a str, not bool$"):
+            alg.linear_program([1], integers=[True])
+        with self.assertRaisesRegex(TypeError, "^integers must be a sequence, not dict$"):
+            alg.linear_program([1], integers=cast(Any, {0: False}))
+
+    def test_a_limit_leaves_the_best_answer_and_the_bound(self) -> None:
+        rng = random.Random(9066)
+        weights = [rng.randint(20, 60) for _ in range(14)]
+        lp = alg.LinearProgram(
+            [w + rng.randint(0, 9) for w in weights],
+            [(weights, "<=", sum(weights) // 2)],
+            bounds=(0, 1),
+            integers=range(14),
+            maximize=True,
+        )
+        res = lp.solve()
+        assert res.objective is not None
+        nodes, used = res.stats["nodes"], pivots(res)
+        self.assertGreater(nodes, 3)
+        self.assertEqual(lp.solve(max_nodes=nodes, max_pivots=used).tree, res.tree)
+        limits: dict[str, int] = {"max_nodes": nodes - 1, "max_pivots": used - 1}
+        for name, limit in limits.items():
+            with self.assertRaises(cg.ConvergenceError) as caught:
+                lp.solve(**cast(Any, {name: limit}))
+            error = pickle.loads(pickle.dumps(caught.exception))
+            self.assertEqual(error.args, caught.exception.args)
+            self.assertEqual(error.iterations, limit)
+            self.assertLessEqual(error.best_objective, res.objective)
+            self.assertGreaterEqual(error.bound, res.objective)
+            self.assertEqual(
+                sum((lp.cost(j) * x for j, x in enumerate(error.best_x)), Fraction(0)), error.best_objective
+            )
+        with self.assertRaises(cg.ConvergenceError) as caught:
+            lp.solve(max_nodes=0)
+        self.assertEqual((caught.exception.best_x, caught.exception.bound), (None, None))
+        with self.assertRaises(cg.ConvergenceError) as caught:
+            alg.linear_program([1], [([1], "<=", 4)], maximize=True, max_pivots=0)
+        self.assertEqual((caught.exception.best_objective, caught.exception.bound), (None, None))
+
+    def test_a_search_can_be_stopped(self) -> None:
+        # 2x - 2y = 1 has no integers, and without bounds no end of the search.
+        lp = alg.LinearProgram([1, 1], [([2, -2], "==", 1)], integers=[0, 1])
+        with self.assertRaises(cg.ComputationTimeoutError), cg.cancellation(timeout=0.2):
+            lp.solve()
+
+    def test_a_changed_pickle_is_refused(self) -> None:
+        lp = alg.LinearProgram([5, 4], [([6, 5], "<=", 9)], integers=[0, 1], maximize=True)
+        restore, saved = cast(tuple[Any, tuple[Any, ...]], lp.solve().__reduce__())
+        self.assertTrue(restore(*saved).verify(lp))
+        kind, places, numbers = saved[-1][0]
+        self.assertEqual(kind, "branch")
+        changed: list[tuple[str, Any, bytes]] = [
+            ("leaf", places, numbers),
+            (kind, places[:2], numbers),
+            (kind, places, b""),
+            ("bound", places, numbers),
+            ("bound", [], b""),
+            ("infeasible", places, numbers),
+        ]
+        for node in changed:
+            with self.subTest(node=node[0]), self.assertRaisesRegex(cg.InvalidValueError, "this is not a saved result"):
+                restore(*saved[:-1], [node, *saved[-1][1:]])
+        with self.assertRaisesRegex(cg.InvalidValueError, "there is no node 0"):
+            restore(*saved[:-1], []).verify(lp)
 
 
 if __name__ == "__main__":

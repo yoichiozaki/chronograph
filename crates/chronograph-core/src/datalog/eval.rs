@@ -11,6 +11,8 @@ use crate::cancel::{self, Ticker};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 use crate::ontology::datatypes;
+use crate::rdf::check::is_term;
+use crate::slots::Numbers;
 use crate::symbols::{Handle, NamesView};
 
 use super::compile::{
@@ -404,6 +406,7 @@ fn test(t: TestFn, a: &Term, b: &Term) -> Option<bool> {
         TestFn::EndsWith => a.ends_with(b),
         TestFn::Contains => a.contains(b),
         TestFn::InDatatype => datatypes::in_datatype(a, b)?,
+        TestFn::IsTerm => is_term(a) && is_term(b),
     })
 }
 
@@ -867,7 +870,7 @@ fn load(env: &mut Env<'_>, s: &Snapshot, store: &mut Store) -> R<()> {
             .expect("only the relations the program reads are produced")
     };
     let names = s.names();
-    let mut cache: Vec<Id> = vec![UNDEFINED; s.state().bound];
+    let mut cache = Numbers::new(s.state(), UNDEFINED);
     let mut flat: Vec<Vec<Id>> = vec![Vec::new(); prog.rels.len()];
     let mut failure: Option<Full> = None;
     let dict = &mut store.dict;
@@ -907,17 +910,18 @@ fn load(env: &mut Env<'_>, s: &Snapshot, store: &mut Store) -> R<()> {
 }
 
 fn node_id(
-    cache: &mut [Id],
+    cache: &mut Numbers,
     dict: &mut Dict,
     names: &NamesView,
     h: Handle,
     copies: &mut u64,
 ) -> std::result::Result<Id, Full> {
-    let slot = &mut cache[h as usize];
-    if *slot == UNDEFINED {
-        *slot = dict.intern(Term::Str(names.arc(h)), copies)?;
+    let mut id = cache.get(h);
+    if id == UNDEFINED {
+        id = dict.intern(Term::Str(names.arc(h)), copies)?;
+        cache.set(h, id);
     }
-    Ok(*slot)
+    Ok(id)
 }
 
 /// Distinct tuples of a stratum, checked before the next match, not at materialization.
@@ -1039,6 +1043,7 @@ fn round(
             let plan = rule.deltas[i].as_ref().expect("planned");
             let mut b = vec![0; rule.nvars];
             for t in delta {
+                ctx.ticker.tick();
                 if !bind(&plan.bind, t, &mut b) {
                     continue;
                 }

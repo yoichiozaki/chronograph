@@ -1165,8 +1165,8 @@ order.
       are percentiles of 10,000, not picked by hand. Damage of different events overlaps: the state
       of a day is the intact network under the union of what is still broken, reached from the
       previous day with `apply_diff`, which repairs and breaks in one commit.
-    - **Goods.** `MaxFlow` exposes the value and the minimum cut but no flow on single edges, since
-      an incremental update may end with another maximum flow than a fresh build. The replays route
+    - **Goods.** `MaxFlow` exposes the value and the minimum cut but no flow on single edges (it does since
+      decision 133), since an incremental update may end with another maximum flow than a fresh build. The replays route
       every state from scratch as a minimum-cost flow over the transit minutes with an overflow arc.
       That picks one maximum flow by a rule that can be stated (the fewest pallet-minutes), and
       checks the index with another algorithm on every state shown.
@@ -3978,3 +3978,65 @@ order.
        and the guide says so.
      - **Limits count while facts are collected.** An update can collect more changes than it keeps, because some cancel each other. If
        these alone are more than the limit, it starts afresh, and the fresh evaluation decides whether the limit is passed.
+133. **What people miss first, third part (0.5, #849 to #852, #855, #856, #862, #864, #887, #890, #905, #909).**
+     - **A plan comes from the code that runs the query.** `explain` calls the function that chooses the lookups, and the counts are noted
+       by the matcher and the operators themselves, so it cannot say anything else than what happens. The names and types of its fields
+       are public API. Its text and the steps that a query has are not, because better choices must stay possible. An index that the
+       choice needs is built for the plan and dropped, so asking about a query does not make the next one faster.
+     - **Git merges prefer the merge of lines to the text of one side.** This changes decision 122: the text of a side can say what the
+       merge says and lack a comment that the other side has written. So the merge of lines and that of statements come first.
+     - **An index of a maximum flow shows the flow.** An update may end with another maximum flow than a new index, which was the reason
+       to hide it. But whoever has to send goods needs the amounts, and they are a certificate that anybody can check. The guide
+       says that they depend on the history of the index; the value and the minimum cut do not.
+     - **`commit_id in repository` looks at the disk**, as it always did, and so does the same question to a `RemoteRepository`. Only `load`
+       answers from memory. So there is no argument that chooses between the two.
+     - **Scratch arrays follow the version, not the names of its history.** Builds and searches keep a value for each node in an array
+       that has a slot for each number that a node of the lineage has had, which is the fastest way as long as most numbers are in
+       use. Beyond 16 slots for each node and edge they keep values for the nodes of the version only and find them by binary
+       search. Each computation is compiled for both, so the usual case costs what it did. Versions just beyond the limit pay: with
+       1,500 nodes among 100,000 names, `bfs` took 89 microseconds instead of 28, and with ten nodes `triangles` took 1.8 instead of 749.
+     - **A lock is taken over only if it is certain that its holder has gone.** On Windows the system deletes the file with the process. On
+       Linux the file says which machine, boot, namespaces and start the process has; if all are ours and there is no such process,
+       it is dead. In every other case the lock stays, as before: to wait for a person is better than two writers. Because a file server
+       can delete the lock of somebody who lives, a writer asks for its own lock directly before it moves the ref.
+     - **A repository that is not there any more is an error**, and no writer creates its directories again. An empty mount point looks like
+       a repository without refs, and a new history in it would be lost as soon as the volume is back.
+     - **What an integration makes goes into one graph**, by default that of the first ontology, and what this graph had before stays, also the
+       correspondences of an earlier run. Whoever makes the model anew clears the graph first. Correspondences are values: a repair
+       takes them out of the alignment and never out of a graph.
+     - **A limit for queries in shapes makes updates look at more.** A step in the middle of a query can give too many rows although the result
+       does not change. So a validator with `max_solutions` runs its queries again for every focus node, and one without does not.
+     - **A wrong `--contexts` stops a merge** and does not lead to a merge of the lines, as a document that cannot be read does: the mistake
+       is in the configuration and would be there at every merge. The initial context is not written into files.
+     - **The names in a linear program are the keys of mappings**, not lists beside the numbers, because whoever has names has the numbers
+       in dictionaries. A result keeps the program as it was solved, so that `rhs_range` can ask it; a saved one does not, and is given
+       the program. `start` is a hint, as `basis` is: it changes how long the search takes and which of several optimal flows
+       comes out, never the value.
+     - **The commands of a repository do what the methods do, and nothing more.** `compact` wants `--yes`, since it changes all commit IDs.
+       `fetch` moves no ref, and `branch --delete` deletes only what it has read. A token comes from the environment, never from
+       an argument, which other users of the machine could read.
+     - **The Playground decides every conflict again at each try.** The engine names only those that are open, so the panel keeps all that
+       it has seen, and sends a decision for each.
+134. **What people miss first, fourth part (0.5, #903, #904, #906).**
+     - **Rules of one's own join the fixpoint of a profile, and see its triples only.** A second program that reads the entailments could
+       not feed them back: what `:uncle rdfs:range :Uncle` says about a derived `:uncle` would be missing. The relations with which the
+       profiles compute stay closed, because their names and columns must be free to change. A rule that derives triples cannot
+       negate what depends on triples, since each rule of a profile derives triples from triples: the program is not stratifiable
+       then, and says so.
+     - **A fact `t(S, P, O)` with a value that no RDF term is does not hold**, and is no error, because whether a rule gives one depends on
+       the data. A constant of this kind in the head is an error, since no data can make it right.
+     - **`max_updates` bounds the exact repair only, by 10,000 as long as nobody says otherwise.** Without a limit, twelve correspondences
+       that exclude each other took six seconds. The exact repairs that we have measured take about four updates for each unsatisfiable
+       class, at most 478, and the greedy repair takes at least one for each correspondence, 1,197 for the anatomies of the mouse
+       and of man. So 1,000 would have ended some exact repairs before they were dearer than the greedy one.
+     - **Integer programs are for small programs with a proof.** The order of the search is fixed and rounding is its only heuristic,
+       without cutting planes, presolve or threads, so each step has the certificate of a linear program and the counts are the
+       same everywhere. Large programs belong to SCIP and HiGHS, whose plans can be checked here. An optimum of integers belongs
+       to no basis, so it has no duals and no ranges, instead of those of one of its linear programs, which would answer another
+       question. There is no limit of nodes by default: a call without an answer after some number of nodes would be an
+       error for programs that need more, and calls can be stopped.
+     - **What explains a result of SHACL is computed when somebody asks**, and not kept beside it, because few results are ever explained and
+       the shapes inside can be many. It consists of results, so a negation has none: there a node conforms that should not, and
+       SHACL has no result for that. In a recursive shape, an explanation never leads back to what it explains.
+     - **Imports of shapes come from the caller**, as contexts of JSON-LD do, and a missing one is told and no error, because a shapes
+       graph often names a vocabulary that has no shapes. If the shapes are not well-formed, the error names what is missing.

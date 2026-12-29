@@ -46,12 +46,13 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::Arc;
 
-use crate::cancel::Ticker;
+use crate::cancel::{self, Ticker};
 use crate::diff::{ValueChange, changed_values, compose};
 use crate::error::{Error, Result};
 use crate::graph::{GraphState, Neighbors, Snapshot, bucket_find};
 use crate::order::{IdOrder, budget};
 use crate::pvec::{CopyStats, PVec};
+use crate::slots::Numbers;
 use crate::sssp::{UpdateMode, UpdatePolicy, first_loss};
 use crate::symbols::{Handle, NamesView};
 use crate::version::{VersionId, VersionMeta, descendant_path};
@@ -195,8 +196,10 @@ impl Flows<'_> {
     /// Writes every changed pair into persistent buckets (both endpoints), dropping zeros;
     /// `removed` nodes lose their bucket.
     fn commit(self, removed: &[Handle], copies: &mut CopyStats) -> PVec<Option<FlowBucket>> {
+        let ticker = Ticker::new();
         let mut per_node: BTreeMap<Handle, Vec<(Handle, i128)>> = BTreeMap::new();
         for (&(a, b), &v) in &self.overlay {
+            ticker.tick();
             per_node.entry(a).or_default().push((b, v));
             per_node.entry(b).or_default().push((a, -v));
         }
@@ -210,6 +213,7 @@ impl Flows<'_> {
                 .map(|b| b.iter().copied().collect())
                 .unwrap_or_default();
             for (other, v) in changes {
+                ticker.tick();
                 if v == 0 {
                     merged.remove(&other);
                 } else {
@@ -262,7 +266,6 @@ struct Solver<'a> {
     forward: HashMap<Handle, Arc<[(Handle, u64)]>>,
     /// Per node: neighbors with the capacity of the arc from them.
     backward: HashMap<Handle, Arc<[(Handle, u64)]>>,
-    level: Vec<u32>,
     /// Nodes removed by the update: their flows are cut and they need no conservation.
     removed: HashSet<Handle>,
     stats: FlowStats,
@@ -293,7 +296,6 @@ impl<'a> Solver<'a> {
             },
             forward: HashMap::new(),
             backward: HashMap::new(),
-            level: Vec::new(),
             removed: removed.iter().copied().collect(),
             stats,
             budget,
@@ -365,31 +367,32 @@ impl<'a> Solver<'a> {
 
     /// BFS levels from the source; `true` if the sink is reachable. `touched` lists the nodes
     /// whose level was set (the source side when the sink is unreachable).
-    fn levels(&mut self, touched: &mut Vec<Handle>) -> std::result::Result<bool, OverBudget> {
-        if self.level.is_empty() {
-            self.level = vec![UNSEEN; self.state.bound];
-        }
+    fn levels(
+        &mut self,
+        level: &mut Numbers,
+        touched: &mut Vec<Handle>,
+    ) -> std::result::Result<bool, OverBudget> {
         for &h in touched.iter() {
-            self.level[h as usize] = UNSEEN;
+            level.set(h, UNSEEN);
         }
         touched.clear();
         self.stats.phases += 1;
-        self.level[self.source as usize] = 0;
+        level.set(self.source, 0);
         touched.push(self.source);
         let mut queue = VecDeque::from([self.source]);
         while let Some(x) = queue.pop_front() {
-            let lx = self.level[x as usize];
+            let lx = level.get(x);
             let arcs = self.arcs(x, true)?;
             self.charge(arcs.len())?;
             for &(y, cap) in arcs.iter() {
-                if self.level[y as usize] == UNSEEN && self.residual(x, y, cap) > 0 {
-                    self.level[y as usize] = lx + 1;
+                if level.get(y) == UNSEEN && self.residual(x, y, cap) > 0 {
+                    level.set(y, lx + 1);
                     touched.push(y);
                     queue.push_back(y);
                 }
             }
         }
-        Ok(self.level[self.sink as usize] != UNSEEN)
+        Ok(level.get(self.sink) != UNSEEN)
     }
 
     /// Pushes the bottleneck amount along `path` (forward orientation), at most `limit`.
@@ -407,7 +410,7 @@ impl<'a> Solver<'a> {
     }
 
     /// One blocking flow on the current level graph (iterative DFS with current-arc pointers).
-    fn blocking_flow(&mut self) -> std::result::Result<(), OverBudget> {
+    fn blocking_flow(&mut self, level: &mut Numbers) -> std::result::Result<(), OverBudget> {
         let mut next: HashMap<Handle, usize> = HashMap::new();
         // Path entries: (node, capacity of the arc into it from its predecessor).
         let mut path: Vec<(Handle, u64)> = vec![(self.source, 0)];
@@ -425,8 +428,8 @@ impl<'a> Solver<'a> {
                 // search restarts at the source and re-reads the current arcs of the path.
                 self.stats.scanned_edges += 1;
                 let (y, cap) = arcs[*i];
-                if self.level[y as usize] == self.level[x as usize].wrapping_add(1)
-                    && self.level[y as usize] != UNSEEN
+                if level.get(y) == level.get(x).wrapping_add(1)
+                    && level.get(y) != UNSEEN
                     && self.residual(x, y, cap) > 0
                 {
                     path.push((y, cap));
@@ -437,7 +440,7 @@ impl<'a> Solver<'a> {
             }
             if !advanced {
                 // Dead end: no augmenting path continues through x in this phase.
-                self.level[x as usize] = UNSEEN;
+                level.set(x, UNSEEN);
                 path.pop();
                 if let Some(&(p, _)) = path.last() {
                     *next.entry(p).or_insert(0) += 1;
@@ -450,8 +453,9 @@ impl<'a> Solver<'a> {
     /// Dinic until the sink is unreachable; returns the source side of the minimal cut.
     fn maximize(&mut self) -> std::result::Result<Vec<Handle>, OverBudget> {
         let mut touched = Vec::new();
-        while self.levels(&mut touched)? {
-            self.blocking_flow()?;
+        let mut level = Numbers::new(self.state, UNSEEN);
+        while self.levels(&mut level, &mut touched)? {
+            self.blocking_flow(&mut level)?;
         }
         touched.sort_unstable();
         Ok(touched)
@@ -1058,6 +1062,32 @@ impl MaxFlow {
             }
         }
         out.sort_unstable();
+        out
+    }
+
+    /// The maximum flow that the index holds: `(tail, head, amount)` for every edge with a net
+    /// flow, in the direction of the flow (also on an undirected edge), sorted by ID. Of two
+    /// opposite arcs at most one carries something, and self-loops carry nothing. At every node
+    /// except the source and the sink as much arrives as leaves; [`MaxFlow::value`] is what
+    /// leaves the source less what arrives there.
+    ///
+    /// A graph can have several maximum flows. An index that [`MaxFlow::at`] has moved may hold
+    /// another one than an index built for the same version, and it may send flow round in a
+    /// circle; the value and the cut are the same. Computed on request, by reading the whole flow.
+    pub fn flow(&self) -> Vec<(Arc<str>, Arc<str>, u64)> {
+        let names = self.inner.snapshot.names();
+        let ticker = Ticker::new();
+        let mut out = Vec::new();
+        for (x, bucket) in self.inner.flows.iter() {
+            ticker.tick();
+            for &(y, net) in bucket.iter().flat_map(|b| b.iter()) {
+                if net > 0 {
+                    let amount = u64::try_from(net).expect("a net flow is at most the capacity");
+                    out.push((names.arc(x as Handle), names.arc(y), amount));
+                }
+            }
+        }
+        cancel::sort(&mut out);
         out
     }
 

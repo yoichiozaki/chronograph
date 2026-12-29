@@ -259,7 +259,7 @@ impl<'q> Calls<'q> {
         Ok(answers)
     }
 
-    fn solutions(&self, request: &Request, ev: &Eval<'_>) -> Boxed<Solutions> {
+    fn solutions(&self, request: &Request, ev: &mut Eval<'_>) -> Boxed<Solutions> {
         let name = request.service.is_bound();
         let name = name.then(|| ev.store.term(request.service)).transpose()?;
         let Some(Term::Iri(service)) = name else {
@@ -289,6 +289,9 @@ impl<'q> Calls<'q> {
         let Some(Service(ask)) = &ev.settings.service else {
             unreachable!("only a query with a service has calls");
         };
+        if let Some(trace) = &mut ev.store.trace {
+            trace.count(self.call, 0, 1);
+        }
         let solutions = ask(&service, &text);
         cancel::poll();
         Ok(solutions?)

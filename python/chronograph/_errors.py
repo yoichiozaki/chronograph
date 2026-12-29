@@ -32,7 +32,8 @@ import operator
 import struct
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Literal, SupportsIndex, TypeAlias
+from fractions import Fraction
+from typing import Any, Literal, SupportsIndex, TypeAlias, cast
 
 # Imported at run time (not only for type checking) so that typing.get_type_hints resolves the
 # annotations of Conflict; _types imports nothing from chronograph.
@@ -431,8 +432,8 @@ class RepositoryError(ChronographError, OSError):
 
 class RepositoryLockedError(RepositoryError, TimeoutError):
     """A ref update waited longer than the repository's ``lock_timeout`` for another writer's
-    lock file. If no writer is running (a crashed process), delete the lock file named in the
-    message."""
+    lock file. The lock of a crashed process is taken over where the system can tell that it runs
+    no more. If it is still there and no writer is running, delete the lock file named in the message."""
 
 
 class CommitNotFoundError(NotFoundError):
@@ -636,8 +637,9 @@ class NotConnectedError(InvalidValueError):
 class ConvergenceError(ChronographError, RuntimeError):
     """An iterative method (eigenvector, Katz or HITS centrality, ...) did not reach its
     tolerance within the iteration limit, an exact optimization needs more pivots than its
-    ``max_pivots``, or a community search more moves than its ``max_moves``. The limit is available as
-    :attr:`iterations`."""
+    ``max_pivots`` or ``max_nodes``, or a community search more moves than its ``max_moves``. The limit is
+    available as :attr:`iterations`. For a program with integer variables, :attr:`best_objective` and
+    :attr:`best_x` are the best answer so far, and :attr:`bound` is what no answer can improve on."""
 
     def __str__(self) -> str:
         return str(self.args[0]) if self.args else ""
@@ -646,3 +648,24 @@ class ConvergenceError(ChronographError, RuntimeError):
     def iterations(self) -> int:
         """The iteration limit that was reached."""
         return int(self.args[1])
+
+    def _so_far(self, i: int) -> Any:
+        return self.args[i] if len(self.args) > i else None
+
+    @property
+    def best_objective(self) -> Fraction | None:
+        """The objective of :attr:`best_x`."""
+        return cast(Fraction | None, self._so_far(2))
+
+    @property
+    def best_x(self) -> list[Fraction] | None:
+        """The best feasible point that the search of an integer program had found, a new list on every
+        access; None if it had found none, and for every other method."""
+        values = self._so_far(3)
+        return None if values is None else list(values)
+
+    @property
+    def bound(self) -> Fraction | None:
+        """No feasible point of the integer program has a better objective than this one. None if the search
+        had not proved a bound yet, and for every other method."""
+        return cast(Fraction | None, self._so_far(4))

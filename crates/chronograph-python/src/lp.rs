@@ -3,14 +3,16 @@
 //! Python ``int``, ``float`` (converted exactly) and ``fractions.Fraction`` on input and as
 //! ``Fraction`` on output; integers of any size travel as bytes, so no digit limit applies.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use chronograph_core::algorithms::{
     Commodity, FlowObjective, FlowOptions, FlowParts, MulticommodityFlow, MulticommodityStats,
-    RationalEdge, multicommodity_flow_with as solve_flow,
+    RationalEdge, multicommodity_flow_from, multicommodity_flow_with as solve_flow,
 };
 use chronograph_core::lp::{
-    Goal, LinearProgram, LpBasis, LpOptions, LpParts, LpSolution, LpStats, LpStatus, Relation,
+    Goal, LinearProgram, LpBasis, LpNode, LpOptions, LpParts, LpSolution, LpStats, LpStatus,
+    LpUnfinished, Relation,
 };
 use chronograph_core::{BigInt, Rational};
 use pyo3::IntoPyObjectExt;
@@ -110,6 +112,73 @@ fn upper_bound(obj: &Bound<'_, PyAny>) -> PyResult<Option<Rational>> {
 
 fn right_hand_side(obj: &Bound<'_, PyAny>) -> PyResult<Rational> {
     rational(obj, "rhs")
+}
+
+/// A variable or a constraint as a caller gives it. A name means something only for one program, so it
+/// is looked up where the program at hand cannot change any more.
+enum Key {
+    Position(usize),
+    Name(String),
+}
+
+impl Key {
+    fn read(
+        obj: &Bound<'_, PyAny>,
+        what: &str,
+        position: impl FnOnce(&Bound<'_, PyAny>) -> PyResult<usize>,
+    ) -> PyResult<Self> {
+        if obj.is_instance_of::<PyString>() {
+            return check_id(obj, what).map(Key::Name);
+        }
+        if obj.is_instance_of::<PyBool>() || !arg::is_index(obj)? {
+            return Err(PyTypeError::new_err(format!(
+                "{what} must be an int or a str, not {}",
+                type_name(obj)
+            )));
+        }
+        position(obj).map(Key::Position)
+    }
+
+    /// The position of the variable that this is in `lp`; `place` stands before the message.
+    fn variable(&self, lp: &LinearProgram, place: &str) -> PyResult<usize> {
+        let found = match self {
+            Key::Position(j) => Some(*j).filter(|j| *j < lp.variable_count()),
+            Key::Name(name) => lp.variable_named(name),
+        };
+        found.ok_or_else(|| self.unknown(&format!("{place}unknown variable"), lp.variable_count()))
+    }
+
+    /// The position of the constraint that this is in `lp`.
+    fn constraint(&self, lp: &LinearProgram) -> PyResult<usize> {
+        let found = match self {
+            Key::Position(i) => Some(*i).filter(|i| *i < lp.constraint_count()),
+            Key::Name(name) => lp.constraint_named(name),
+        };
+        found.ok_or_else(|| self.unknown("unknown constraint", lp.constraint_count()))
+    }
+
+    fn unknown(&self, what: &str, there: usize) -> PyErr {
+        exc::InvalidValueError::new_err((match self {
+            Key::Position(i) => format!("{what} {i} (there are {there})"),
+            Key::Name(name) => format!("{what} {}", quoted(name)),
+        },))
+    }
+}
+
+fn variable_key(obj: &Bound<'_, PyAny>) -> PyResult<Key> {
+    Key::read(obj, "variable", arg::variable)
+}
+
+fn constraint_key(obj: &Bound<'_, PyAny>) -> PyResult<Key> {
+    Key::read(obj, "constraint", arg::constraint)
+}
+
+fn optional_name(obj: &Bound<'_, PyAny>) -> PyResult<Option<String>> {
+    if obj.is_none() {
+        Ok(None)
+    } else {
+        check_id(obj, "name").map(Some)
+    }
 }
 
 /// Converts rationals with one lookup of ``fractions.Fraction``.
@@ -335,7 +404,87 @@ fn lp_stats<'py>(py: Python<'py>, s: &LpStats) -> PyResult<Bound<'py, PyDict>> {
     d.set_item("basis_repairs", s.basis_repairs)?;
     d.set_item("refinements", s.refinements)?;
     d.set_item("exact_solves", s.exact_solves)?;
+    d.set_item("nodes", s.nodes)?;
     Ok(d)
+}
+
+/// The arguments of the ``ConvergenceError`` of an integer program: message, limit, the objective and
+/// the values of the best answer so far, and the bound.
+pub(crate) struct Unfinished(pub(crate) String, pub(crate) Box<LpUnfinished>);
+
+impl<'py> IntoPyObject<'py> for Unfinished {
+    type Target = PyTuple;
+    type Output = Bound<'py, PyTuple>;
+    type Error = PyErr;
+
+    fn into_pyobject(self, py: Python<'py>) -> PyResult<Self::Output> {
+        let (f, so_far) = (Fractions::new(py)?, self.1);
+        let (objective, values) = so_far.best.unzip();
+        let values = values.map(|values| f.tuple(&values)).transpose()?;
+        let best = (f.optional(objective.as_ref())?, values);
+        let bound = f.optional(so_far.bound.as_ref())?;
+        (self.0, so_far.limit, best.0, best.1, bound).into_pyobject(py)
+    }
+}
+
+/// The nodes of a tree in a pickle: the kind, the variable and the children of a branch or the
+/// constraints of the multipliers, and the numbers (the place of a branch, or a bound and the
+/// multipliers).
+type SavedTree<'py> = Vec<(String, Vec<usize>, Bound<'py, PyBytes>)>;
+
+fn tree_to_saved<'py>(py: Python<'py>, tree: &[LpNode]) -> SavedTree<'py> {
+    let node = |node: &LpNode| match node {
+        LpNode::Branch {
+            variable,
+            at,
+            children: [low, high],
+        } => {
+            let at = Rational::from_integer(at.clone());
+            let places = vec![*variable, *low, *high];
+            ("branch".into(), places, numbers_to_bytes(py, [&at]))
+        }
+        LpNode::Bound { bound, duals } => {
+            let numbers = [bound].into_iter().chain(duals.iter().map(|(_, y)| y));
+            let places = duals.iter().map(|(i, _)| *i).collect();
+            ("bound".into(), places, numbers_to_bytes(py, numbers))
+        }
+        LpNode::Infeasible { duals } => {
+            let places = duals.iter().map(|(i, _)| *i).collect();
+            let numbers = numbers_to_bytes(py, duals.iter().map(|(_, y)| y));
+            ("infeasible".into(), places, numbers)
+        }
+    };
+    tree.iter().map(node).collect()
+}
+
+fn tree_from_saved(tree: SavedTree<'_>) -> PyResult<Vec<LpNode>> {
+    let node = |(kind, places, numbers): (String, Vec<usize>, Bound<'_, PyBytes>)| {
+        let mut numbers = numbers_from_bytes(numbers.as_bytes())?;
+        if kind == "branch" {
+            return match (&places[..], &numbers[..]) {
+                (&[variable, low, high], [at]) if at.is_integer() => Ok(LpNode::Branch {
+                    variable,
+                    at: at.numer().clone(),
+                    children: [low, high],
+                }),
+                _ => Err(damaged()),
+            };
+        }
+        let bound = match &*kind {
+            "bound" if !numbers.is_empty() => Some(numbers.remove(0)),
+            "infeasible" => None,
+            _ => return Err(damaged()),
+        };
+        if places.len() != numbers.len() {
+            return Err(damaged());
+        }
+        let duals = places.into_iter().zip(numbers).collect();
+        Ok(match bound {
+            Some(bound) => LpNode::Bound { bound, duals },
+            None => LpNode::Infeasible { duals },
+        })
+    };
+    tree.into_iter().map(node).collect()
 }
 
 /// A basis of a linear program: the state of every variable and of every constraint, one letter each.
@@ -422,6 +571,85 @@ impl Converted {
     }
 }
 
+/// The names of the variables and of the constraints, None for what has none.
+type SavedNames = (Vec<Option<String>>, Vec<Option<String>>);
+
+/// What a result knows of its program: the program as it was solved, or the names in it if the result
+/// was saved.
+enum Source {
+    Program(Arc<LinearProgram>),
+    Names(SavedNames),
+}
+
+impl Source {
+    fn variable_name(&self, j: usize) -> Option<&str> {
+        match self {
+            Source::Program(lp) => lp.variable_name(j),
+            Source::Names((variables, _)) => variables.get(j)?.as_deref(),
+        }
+    }
+
+    fn constraint_name(&self, i: usize) -> Option<&str> {
+        match self {
+            Source::Program(lp) => lp.constraint_name(i),
+            Source::Names((_, constraints)) => constraints.get(i)?.as_deref(),
+        }
+    }
+
+    fn saved(&self) -> SavedNames {
+        match self {
+            Source::Program(lp) => (variable_names(lp), constraint_names(lp)),
+            Source::Names(names) => names.clone(),
+        }
+    }
+}
+
+fn variable_names(lp: &LinearProgram) -> Vec<Option<String>> {
+    let name = |j| lp.variable_name(j).map(str::to_owned);
+    (0..lp.variable_count()).map(name).collect()
+}
+
+fn constraint_names(lp: &LinearProgram) -> Vec<Option<String>> {
+    let name = |i| lp.constraint_name(i).map(str::to_owned);
+    (0..lp.constraint_count()).map(name).collect()
+}
+
+/// The entries of `values` that have a name, by name.
+fn named<'a, 'py>(
+    values: Bound<'py, PyList>,
+    name: impl Fn(usize) -> Option<&'a str>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let py = values.py();
+    let (d, objects) = (PyDict::new(py), Objects::default());
+    for (i, value) in values.iter().enumerate() {
+        objects.next(py)?;
+        if let Some(name) = name(i) {
+            d.set_item(name, value)?;
+        }
+    }
+    Ok(d)
+}
+
+/// The two ends of a range, None where there is none.
+type Ends<'py> = (Option<Bound<'py, PyAny>>, Option<Bound<'py, PyAny>>);
+
+impl PyLinearProgramResult {
+    /// The program to compute ranges with: `program`, or else the one that was solved.
+    fn program(
+        &self,
+        py: Python<'_>,
+        program: Option<PyRef<'_, PyLinearProgram>>,
+    ) -> PyResult<Arc<LinearProgram>> {
+        match (program, &self.source) {
+            (Some(program), _) => program.current(py),
+            (None, Source::Program(lp)) => Ok(Arc::clone(lp)),
+            (None, Source::Names(_)) => Err(exc::InvalidValueError::new_err((
+                "a saved result does not hold its program: give it as program",
+            ))),
+        }
+    }
+}
+
 /// The exact result of linear_program() and LinearProgram.solve() and its checked certificate.
 /// Immutable and picklable: the lists it returns are new on every access.
 #[pyclass(
@@ -431,6 +659,7 @@ impl Converted {
 )]
 pub(crate) struct PyLinearProgramResult {
     solution: LpSolution,
+    source: Source,
     objective: Option<Py<PyAny>>,
     basis: Py<PyLinearProgramBasis>,
     x: Converted,
@@ -461,7 +690,7 @@ impl PyLinearProgramResult {
     }
 
     /// Per constraint: the dual values (shadow prices) if optimal, the Farkas multipliers if
-    /// infeasible, empty if unbounded.
+    /// infeasible, empty if unbounded or if the program has integer variables: then ``tree`` has them.
     #[getter]
     fn duals<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
         self.duals.list(py, self.solution.duals())
@@ -480,7 +709,8 @@ impl PyLinearProgramResult {
     }
 
     /// The basis that the solve ended with, whatever the status: a start for solving the program
-    /// again after a change.
+    /// again after a change. For a program with integer variables that of its relaxation, which leaves
+    /// out that they are integers.
     #[getter]
     fn basis<'py>(&self, py: Python<'py>) -> Bound<'py, PyLinearProgramBasis> {
         self.basis.bind(py).clone()
@@ -492,6 +722,56 @@ impl PyLinearProgramResult {
         lp_stats(py, &self.solution.stats())
     }
 
+    /// The proof of the answer to a program with integer variables, None for one without them and for an
+    /// unbounded one: a list of nodes, new on every access. The first one stands for all points. A node
+    /// ``{"kind": "branch", "variable": j, "at": k, "children": [a, b]}`` divides its points into those
+    /// with ``x[j] <= k``, the node ``a``, and those with ``x[j] >= k + 1``, the node ``b``. A leaf is
+    /// ``{"kind": "bound", "bound": z, "duals": {i: y}}``, where no point is better than ``z``, or
+    /// ``{"kind": "infeasible", "duals": {i: y}}``, where there is none; ``duals`` has the multipliers
+    /// that show it, by the position of the constraint, without those that are zero.
+    #[getter]
+    fn tree<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyList>>> {
+        let Some(tree) = self.solution.tree() else {
+            return Ok(None);
+        };
+        let (f, list, objects) = (Fractions::new(py)?, PyList::empty(py), Objects::default());
+        let multipliers = |duals: &[(usize, Rational)]| {
+            let d = PyDict::new(py);
+            for (i, y) in duals {
+                objects.next(py)?;
+                d.set_item(i, f.one(y)?)?;
+            }
+            Ok::<_, PyErr>(d)
+        };
+        for node in tree {
+            objects.next(py)?;
+            let d = PyDict::new(py);
+            match node {
+                LpNode::Branch {
+                    variable,
+                    at,
+                    children,
+                } => {
+                    d.set_item("kind", "branch")?;
+                    d.set_item("variable", variable)?;
+                    d.set_item("at", big_to_int(py, at)?)?;
+                    d.set_item("children", PyList::new(py, children)?)?;
+                }
+                LpNode::Bound { bound, duals } => {
+                    d.set_item("kind", "bound")?;
+                    d.set_item("bound", f.one(bound)?)?;
+                    d.set_item("duals", multipliers(duals)?)?;
+                }
+                LpNode::Infeasible { duals } => {
+                    d.set_item("kind", "infeasible")?;
+                    d.set_item("duals", multipliers(duals)?)?;
+                }
+            }
+            list.append(d)?;
+        }
+        Ok(Some(list))
+    }
+
     /// Whether this is the answer of ``program``, which may be another one than was solved: True, or an
     /// InvalidValueError that names the first condition of its certificate that fails. The check is in
     /// rational arithmetic and needs no solver. A result that fails for a changed program can still have
@@ -501,6 +781,61 @@ impl PyLinearProgramResult {
         let solution = &self.solution;
         py.compute(|| solution.verify(&lp)).py()?;
         Ok(true)
+    }
+
+    /// The values by name: a dict with ``x``, ``duals``, ``reduced_costs`` and ``ray``, each a dict from
+    /// the names of the variables, or for ``duals`` of the constraints, to what the list of the same name
+    /// has at their positions. What has no name is left out, and a dict is empty where its list is.
+    fn by_name<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let variable = |j| self.source.variable_name(j);
+        let d = PyDict::new(py);
+        d.set_item("x", named(self.x(py)?, variable)?)?;
+        let constraint = |i| self.source.constraint_name(i);
+        d.set_item("duals", named(self.duals(py)?, constraint)?)?;
+        d.set_item("reduced_costs", named(self.reduced_costs(py)?, variable)?)?;
+        d.set_item("ray", named(self.ray(py)?, variable)?)?;
+        Ok(d)
+    }
+
+    /// The lowest and the highest right-hand side of ``constraint`` for which the basis of this result
+    /// stays optimal, None where there is no end. In between, the duals stay as they are, so the
+    /// objective moves by the dual of the constraint for each unit. Every other number of the program
+    /// keeps its value. The range belongs to the basis: where several are optimal, another one can have
+    /// another range, and that of a degenerate basis can be a single point. Computed on every call.
+    /// ``program`` is the one that the result is for, by default as it was when it was solved; a result
+    /// that was saved needs it. An InvalidValueError if the result is not optimal, or its basis not for
+    /// ``program``, and for a program with integer variables, whose optimum belongs to no basis.
+    #[pyo3(signature = (constraint, program = None))]
+    fn rhs_range<'py>(
+        &self,
+        py: Python<'py>,
+        #[pyo3(from_py_with = constraint_key)] constraint: Key,
+        program: Option<PyRef<'_, PyLinearProgram>>,
+    ) -> PyResult<Ends<'py>> {
+        let lp = self.program(py, program)?;
+        let i = constraint.constraint(&lp)?;
+        let solution = &self.solution;
+        let (lower, upper) = py.compute(|| solution.rhs_range(&lp, i)).py()?;
+        let f = Fractions::new(py)?;
+        Ok((f.optional(lower.as_ref())?, f.optional(upper.as_ref())?))
+    }
+
+    /// The lowest and the highest cost of ``variable`` for which the basis of this result stays optimal,
+    /// None where there is no end. In between, ``x`` stays as it is, so the objective moves by the value
+    /// of the variable for each unit. Otherwise like ``rhs_range``.
+    #[pyo3(signature = (variable, program = None))]
+    fn cost_range<'py>(
+        &self,
+        py: Python<'py>,
+        #[pyo3(from_py_with = variable_key)] variable: Key,
+        program: Option<PyRef<'_, PyLinearProgram>>,
+    ) -> PyResult<Ends<'py>> {
+        let lp = self.program(py, program)?;
+        let j = variable.variable(&lp, "")?;
+        let solution = &self.solution;
+        let (lower, upper) = py.compute(|| solution.cost_range(&lp, j)).py()?;
+        let f = Fractions::new(py)?;
+        Ok((f.optional(lower.as_ref())?, f.optional(upper.as_ref())?))
     }
 
     #[allow(clippy::type_complexity)]
@@ -515,6 +850,8 @@ impl PyLinearProgramResult {
             [Bound<'py, PyBytes>; 4],
             Bound<'py, PyLinearProgramBasis>,
             Bound<'py, PyDict>,
+            SavedNames,
+            Option<SavedTree<'py>>,
         ),
     )> {
         let restore = py
@@ -528,6 +865,8 @@ impl PyLinearProgramResult {
             vectors.map(|v| numbers_to_bytes(py, v)),
             self.basis(py),
             self.stats(py)?,
+            self.source.saved(),
+            s.tree().map(|tree| tree_to_saved(py, tree)),
         );
         Ok((restore, saved))
     }
@@ -549,13 +888,18 @@ impl PyLinearProgramResult {
     }
 }
 
-fn lp_result(py: Python<'_>, solution: LpSolution) -> PyResult<PyLinearProgramResult> {
+fn lp_result(
+    py: Python<'_>,
+    solution: LpSolution,
+    source: Source,
+) -> PyResult<PyLinearProgramResult> {
     let objective = Fractions::new(py)?.optional(solution.objective())?;
     let inner = solution.basis().clone();
     Ok(PyLinearProgramResult {
         objective: objective.map(Bound::unbind),
         basis: Py::new(py, PyLinearProgramBasis { inner })?,
         solution,
+        source,
         x: Converted::new(),
         duals: Converted::new(),
         reduced_costs: Converted::new(),
@@ -563,8 +907,11 @@ fn lp_result(py: Python<'_>, solution: LpSolution) -> PyResult<PyLinearProgramRe
     })
 }
 
-/// A LinearProgramResult from its pickle (not public API).
+/// A LinearProgramResult from its pickle (not public API). Version 0.5 wrote no names
+/// and had no integer variables.
 #[pyfunction]
+#[pyo3(signature = (status, objective, vectors, basis, stats, names = None, tree = None))]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn _linear_program_result(
     py: Python<'_>,
     status: &str,
@@ -572,6 +919,8 @@ pub(crate) fn _linear_program_result(
     vectors: [Bound<'_, PyBytes>; 4],
     basis: PyRef<'_, PyLinearProgramBasis>,
     stats: &Bound<'_, PyDict>,
+    names: Option<SavedNames>,
+    tree: Option<SavedTree<'_>>,
 ) -> PyResult<PyLinearProgramResult> {
     let [values, duals, reduced_costs, ray] = vectors.map(|v| numbers_from_bytes(v.as_bytes()));
     let parts = LpParts {
@@ -590,41 +939,46 @@ pub(crate) fn _linear_program_result(
             basis_repairs: counter(stats, "basis_repairs")?,
             refinements: counter(stats, "refinements")?,
             exact_solves: counter(stats, "exact_solves")?,
+            nodes: counter(stats, "nodes")?,
         },
+        tree: tree.map(tree_from_saved).transpose()?,
     };
-    lp_result(py, LpSolution::from_parts(parts).py()?)
+    let solution = LpSolution::from_parts(parts).py()?;
+    lp_result(py, solution, Source::Names(names.unwrap_or_default()))
+}
+
+/// A variable as a key of a mapping, where a number that no variable can have is an unknown one.
+fn key_of_mapping(key: &Bound<'_, PyAny>, place: &str) -> PyResult<Key> {
+    Key::read(key, &format!("{place}: a variable"), |key| {
+        let index = arg::index(key)?;
+        index.extract().map_err(|_| {
+            // Not every int has a decimal form: Python limits the digits.
+            let shown = index
+                .extract::<i64>()
+                .map_or_else(|_| "index beyond 64 bits".to_owned(), |k| k.to_string());
+            exc::InvalidValueError::new_err((format!("{place}: unknown variable {shown}"),))
+        })
+    })
 }
 
 /// The coefficients of constraint `i`: a sequence with one entry per variable, whose length comes with
-/// them for [`check_length`], or a mapping `{index: value}`.
+/// them for [`check_length`], or a mapping from positions or names to values.
 #[allow(clippy::type_complexity)]
 fn read_coefficients(
     coefs: &Bound<'_, PyAny>,
     i: usize,
-) -> PyResult<(Vec<(usize, Rational)>, Option<usize>)> {
-    let mut read: Vec<(usize, Rational)> = Vec::new();
+) -> PyResult<(Vec<(Key, Rational)>, Option<usize>)> {
+    let mut read: Vec<(Key, Rational)> = Vec::new();
     if coefs.cast::<PyMapping>().is_ok() {
         let objects = Objects::default();
         let mut entries = entries_of(coefs, "sparse coefficients must be a mapping")?;
         while let Some(entry) = objects.read(coefs.py(), &mut entries)? {
             let (key, value) = entry?;
-            if key.is_instance_of::<PyBool>() || !arg::is_index(&key)? {
-                return Err(PyTypeError::new_err(format!(
-                    "constraint {i}: the index of a variable must be an int, not {}",
-                    type_name(&key)
-                )));
-            }
-            let index = arg::index(&key)?;
-            let j: usize = index.extract().map_err(|_| {
-                // Not every int has a decimal form: Python limits the digits.
-                let shown = index
-                    .extract::<i64>()
-                    .map_or_else(|_| "index beyond 64 bits".to_owned(), |k| k.to_string());
-                exc::InvalidValueError::new_err((format!(
-                    "constraint {i}: unknown variable {shown}"
-                ),))
-            })?;
-            read.push((j, rational(&value, &format!("constraint {i} coefficient"))?));
+            let key = key_of_mapping(&key, &format!("constraint {i}"))?;
+            read.push((
+                key,
+                rational(&value, &format!("constraint {i} coefficient"))?,
+            ));
         }
         return Ok((read, None));
     }
@@ -632,7 +986,7 @@ fn read_coefficients(
     for v in iterate(coefs, &format!("constraint {i} coefficients"))? {
         let a = rational(&v?, &format!("constraint {i} coefficient"))?;
         if !a.is_zero() {
-            read.push((len, a));
+            read.push((Key::Position(len), a));
         }
         len += 1;
     }
@@ -650,50 +1004,157 @@ fn check_length(len: Option<usize>, i: usize, n: usize) -> PyResult<()> {
     }
 }
 
+/// The variables of constraint `i` in the program that gets it.
+fn positions(
+    lp: &LinearProgram,
+    i: usize,
+    entries: Vec<(Key, Rational)>,
+) -> PyResult<Vec<(usize, Rational)>> {
+    let place = format!("constraint {i}: ");
+    entries
+        .into_iter()
+        .map(|(key, a)| Ok((key.variable(lp, &place)?, a)))
+        .collect()
+}
+
+fn add_constraint(
+    lp: &mut LinearProgram,
+    name: Option<&str>,
+    (entries, len): (Vec<(Key, Rational)>, Option<usize>),
+    relation: Relation,
+    rhs: Rational,
+) -> PyResult<usize> {
+    let i = lp.constraint_count();
+    check_length(len, i, lp.variable_count())?;
+    let entries = positions(lp, i, entries)?;
+    match name {
+        Some(name) => lp.add_named_constraint(name, entries, relation, rhs),
+        None => lp.add_constraint(entries, relation, rhs),
+    }
+    .py()
+}
+
+fn add_variable(
+    lp: &mut LinearProgram,
+    name: Option<&str>,
+    cost: Rational,
+    (lower, upper): Pair,
+) -> PyResult<usize> {
+    match name {
+        Some(name) => lp.add_named_variable(name, cost, lower, upper),
+        None => lp.add_variable(cost, lower, upper),
+    }
+    .py()
+}
+
+/// Calls `each` with the items of the sequence `obj`, or with the values of a mapping and their names.
+fn with_names<'py>(
+    obj: &Bound<'py, PyAny>,
+    what: &str,
+    mut each: impl FnMut(Option<String>, Bound<'py, PyAny>) -> PyResult<()>,
+) -> PyResult<()> {
+    if obj.cast::<PyMapping>().is_err() {
+        return iterate(obj, what)?.try_for_each(|item| each(None, item?));
+    }
+    let objects = Objects::default();
+    let mut entries = entries_of(obj, "names must be the keys of a mapping")?;
+    while let Some(entry) = objects.read(obj.py(), &mut entries)? {
+        let (name, value) = entry?;
+        each(Some(check_id(&name, &format!("a name in {what}"))?), value)?;
+    }
+    Ok(())
+}
+
+type Pair = (Option<Rational>, Option<Rational>);
+
+/// The bounds of the variables with these names: those of `bounds`, and else `(0, None)`.
+fn read_bounds(bounds: Option<&Bound<'_, PyAny>>, names: &[Option<String>]) -> PyResult<Vec<Pair>> {
+    let n = names.len();
+    let default = (Some(Rational::zero()), None);
+    let Some(bounds) = bounds.filter(|b| !b.is_none()) else {
+        return Ok(vec![default; n]);
+    };
+    if is_pair_of_numbers(bounds)? {
+        return Ok(vec![bound_pair(bounds, "bounds")?; n]);
+    }
+    if bounds.cast::<PyMapping>().is_err() {
+        let pairs: Vec<_> = iterate(bounds, "bounds")?
+            .enumerate()
+            .map(|(j, p)| bound_pair(&p?, &format!("bounds[{j}]")))
+            .collect::<PyResult<_>>()?;
+        if pairs.len() != n {
+            return Err(exc::InvalidValueError::new_err((format!(
+                "bounds must give one pair per variable ({n}), got {}",
+                pairs.len()
+            ),)));
+        }
+        return Ok(pairs);
+    }
+    let positions: HashMap<&str, usize> = names
+        .iter()
+        .enumerate()
+        .filter_map(|(j, name)| Some((name.as_deref()?, j)))
+        .collect();
+    let mut pairs: Vec<Option<Pair>> = vec![None; n];
+    let objects = Objects::default();
+    let mut entries = entries_of(bounds, "bounds must be a mapping")?;
+    while let Some(entry) = objects.read(bounds.py(), &mut entries)? {
+        let (key, pair) = entry?;
+        let key = key_of_mapping(&key, "bounds")?;
+        let (j, shown) = match &key {
+            Key::Position(j) => (Some(*j), j.to_string()),
+            Key::Name(name) => (positions.get(&**name).copied(), quoted(name)),
+        };
+        let pair = bound_pair(&pair, &format!("bounds[{shown}]"))?;
+        let place = j.and_then(|j| pairs.get_mut(j));
+        let place = place.ok_or_else(|| key.unknown("bounds: unknown variable", n))?;
+        if place.replace(pair).is_some() {
+            return Err(exc::InvalidValueError::new_err((format!(
+                "bounds: variable {shown} appears more than once"
+            ),)));
+        }
+    }
+    let pairs = pairs.into_iter();
+    Ok(pairs
+        .map(|pair| pair.unwrap_or_else(|| default.clone()))
+        .collect())
+}
+
 /// The program that the arguments of ``linear_program`` and ``LinearProgram`` describe.
 fn read_program(
     objective: &Bound<'_, PyAny>,
     constraints: Option<&Bound<'_, PyAny>>,
     bounds: Option<&Bound<'_, PyAny>>,
+    integers: Option<&Bound<'_, PyAny>>,
     maximize: bool,
 ) -> PyResult<LinearProgram> {
-    let costs: Vec<Rational> = iterate(objective, "objective")?
-        .enumerate()
-        .map(|(j, c)| rational(&c?, &format!("objective[{j}]")))
-        .collect::<PyResult<_>>()?;
-    let n = costs.len();
-    let pairs: Vec<(Option<Rational>, Option<Rational>)> = match bounds {
-        None => vec![(Some(Rational::zero()), None); n],
-        Some(b) if b.is_none() => vec![(Some(Rational::zero()), None); n],
-        Some(b) if is_pair_of_numbers(b)? => vec![bound_pair(b, "bounds")?; n],
-        Some(b) => {
-            let pairs: Vec<_> = iterate(b, "bounds")?
-                .enumerate()
-                .map(|(j, p)| bound_pair(&p?, &format!("bounds[{j}]")))
-                .collect::<PyResult<_>>()?;
-            if pairs.len() != n {
-                return Err(exc::InvalidValueError::new_err((format!(
-                    "bounds must give one pair per variable ({n}), got {}",
-                    pairs.len()
-                ),)));
-            }
-            pairs
-        }
-    };
+    let (mut names, mut costs) = (Vec::new(), Vec::new());
+    with_names(objective, "objective", |name, c| {
+        let shown = name.as_deref().map_or(names.len().to_string(), quoted);
+        costs.push(rational(&c, &format!("objective[{shown}]"))?);
+        names.push(name);
+        Ok(())
+    })?;
+    let pairs = read_bounds(bounds, &names)?;
     let mut lp = LinearProgram::new(if maximize {
         Goal::Maximize
     } else {
         Goal::Minimize
     });
-    for (c, (l, u)) in costs.into_iter().zip(pairs) {
-        lp.add_variable(c, l, u).py()?;
+    for ((name, cost), pair) in names.iter().zip(costs).zip(pairs) {
+        add_variable(&mut lp, name.as_deref(), cost, pair)?;
     }
-    let rows = constraints
-        .filter(|c| !c.is_none())
-        .map(|c| iterate(c, "constraints"))
-        .transpose()?;
-    for (i, row) in rows.into_iter().flatten().enumerate() {
-        let row = row?;
+    if let Some(integers) = integers.filter(|v| !v.is_none()) {
+        for variable in iterate(integers, "integers")? {
+            let j = key_of_mapping(&variable?, "integers")?.variable(&lp, "integers: ")?;
+            lp.set_integer(j, true).py()?;
+        }
+    }
+    let Some(constraints) = constraints.filter(|c| !c.is_none()) else {
+        return Ok(lp);
+    };
+    with_names(constraints, "constraints", |name, row| {
+        let i = lp.constraint_count();
         let triple = row.is_instance_of::<PyTuple>() || row.is_instance_of::<PyList>();
         if !triple || row.len()? != 3 {
             return Err(PyTypeError::new_err(format!(
@@ -701,15 +1162,15 @@ fn read_program(
                 type_name(&row)
             )));
         }
-        let (entries, len) = read_coefficients(&row.get_item(0)?, i)?;
-        check_length(len, i, n)?;
+        let coefficients = read_coefficients(&row.get_item(0)?, i)?;
+        check_length(coefficients.1, i, lp.variable_count())?;
         let relation = read_relation(&row.get_item(1)?, i)?;
         let rhs = rational(
             &row.get_item(2)?,
             &format!("constraint {i} right-hand side"),
         )?;
-        lp.add_constraint(entries, relation, rhs).py()?;
-    }
+        add_constraint(&mut lp, name.as_deref(), coefficients, relation, rhs).map(drop)
+    })?;
     Ok(lp)
 }
 
@@ -720,18 +1181,20 @@ fn solve(
     basis: Option<PyRef<'_, PyLinearProgramBasis>>,
     float_guidance: bool,
     max_pivots: Option<u32>,
+    max_nodes: Option<u32>,
 ) -> PyResult<PyLinearProgramResult> {
     let options = LpOptions::new()
         .with_float_guidance(float_guidance)
-        .with_max_pivots(max_pivots);
+        .with_max_pivots(max_pivots)
+        .with_max_nodes(max_nodes);
     let basis = basis.map(|b| b.inner.clone());
     let solution = py
-        .compute(move || match basis {
+        .compute(|| match basis {
             Some(basis) => lp.solve_from(&basis, options),
             None => lp.solve_with(options),
         })
         .py()?;
-    lp_result(py, solution)
+    lp_result(py, solution, Source::Program(lp))
 }
 
 /// Solves a linear program exactly and returns its answer with a certificate checked in
@@ -740,33 +1203,47 @@ fn solve(
 /// coefficients are a sequence with one entry per variable or a mapping ``{index: value}`` and
 /// whose relation is "<=", "==" or ">=", and to ``bounds``: one ``(lower, upper)`` pair for
 /// every variable or a list of pairs (None for no bound; default ``(0, None)``, as in SciPy's
-/// ``linprog``). Numbers are ints, finite floats (taken exactly) or Fractions. ``basis``, the
+/// ``linprog``). Variables and constraints get names if ``objective`` is a mapping
+/// ``{name: cost}`` and ``constraints`` one from names to triples. Coefficients can then have names as
+/// their keys, and ``bounds`` can be a mapping from names or positions to pairs, with the default for
+/// the others; the result has its values by name (``by_name``). Numbers are ints, finite floats (taken exactly) or Fractions. ``basis``, the
 /// basis of the result of a similar program, is where the solver starts; use a LinearProgram to
 /// solve one program again and again. A solve that needs more than ``max_pivots`` pivots of the
 /// simplex method is a ConvergenceError (None: no limit).
+///
+/// ``integers`` lists the variables, by position or name, that have to be integers. The search divides
+/// the points into parts and solves the program of each (branch and bound); ``tree`` of the result is
+/// its proof. That can take very long: ``max_nodes`` limits the number of the parts, and ``max_pivots``
+/// the pivots of all of them. The ConvergenceError then has the best answer so far and the bound that is
+/// proved (``best_objective``, ``best_x`` and ``bound``).
 #[pyfunction]
-#[pyo3(signature = (objective, constraints = None, *, bounds = None, maximize = false, float_guidance = true, basis = None, max_pivots = None))]
+#[pyo3(signature = (objective, constraints = None, *, bounds = None, integers = None, maximize = false, float_guidance = true, basis = None, max_pivots = None, max_nodes = None))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn linear_program(
     py: Python<'_>,
     objective: &Bound<'_, PyAny>,
     constraints: Option<&Bound<'_, PyAny>>,
     bounds: Option<&Bound<'_, PyAny>>,
+    integers: Option<&Bound<'_, PyAny>>,
     maximize: bool,
     float_guidance: bool,
     basis: Option<PyRef<'_, PyLinearProgramBasis>>,
     #[pyo3(from_py_with = arg::max_pivots)] max_pivots: Option<u32>,
+    #[pyo3(from_py_with = arg::max_nodes)] max_nodes: Option<u32>,
 ) -> PyResult<PyLinearProgramResult> {
-    let lp = read_program(objective, constraints, bounds, maximize)?;
-    solve(py, Arc::new(lp), basis, float_guidance, max_pivots)
+    let lp = read_program(objective, constraints, bounds, integers, maximize)?;
+    let lp = Arc::new(lp);
+    solve(py, lp, basis, float_guidance, max_pivots, max_nodes)
 }
 
 /// A linear program to change and solve again: the arguments are those of ``linear_program``, which
 /// solves a program once. ``set_cost``, ``set_bounds`` and ``set_rhs`` change numbers of it,
+/// ``set_integer`` which variables have to be integers,
 /// ``add_variable`` and ``add_constraint`` extend it, and ``solve`` solves it as it is then, from the
 /// basis of an earlier result if one is given, which usually takes a few pivots after a small change.
-/// Variables and constraints are numbered from 0 in the order in which they were given. Calls on one program from several threads
-/// are serialized; a solve works on the program as it was when it was called.
+/// Variables and constraints are numbered from 0 in the order in which they were given. Those that have
+/// a name can be given by it instead, wherever a variable or a constraint is asked for. Calls on one
+/// program from several threads are serialized; a solve works on the program as it was when it was called.
 #[pyclass(
     name = "LinearProgram",
     module = "chronograph.algorithms",
@@ -800,27 +1277,18 @@ impl PyLinearProgram {
     }
 }
 
-fn no_variable(lp: &LinearProgram, j: usize) -> PyResult<()> {
-    let there = lp.variable_count();
-    if j < there {
-        return Ok(());
-    }
-    Err(exc::InvalidValueError::new_err((format!(
-        "unknown variable {j} (there are {there})"
-    ),)))
-}
-
 #[pymethods]
 impl PyLinearProgram {
     #[new]
-    #[pyo3(signature = (objective, constraints = None, *, bounds = None, maximize = false))]
+    #[pyo3(signature = (objective, constraints = None, *, bounds = None, integers = None, maximize = false))]
     fn new(
         objective: &Bound<'_, PyAny>,
         constraints: Option<&Bound<'_, PyAny>>,
         bounds: Option<&Bound<'_, PyAny>>,
+        integers: Option<&Bound<'_, PyAny>>,
         maximize: bool,
     ) -> PyResult<Self> {
-        let lp = read_program(objective, constraints, bounds, maximize)?;
+        let lp = read_program(objective, constraints, bounds, integers, maximize)?;
         Ok(PyLinearProgram {
             inner: Mutex::new(Arc::new(lp)),
         })
@@ -844,15 +1312,27 @@ impl PyLinearProgram {
         Ok(self.lock(py)?.constraint_count())
     }
 
+    /// The names of the variables by position, None for one without a name.
+    #[getter]
+    fn variable_names(&self, py: Python<'_>) -> PyResult<Vec<Option<String>>> {
+        Ok(variable_names(&*self.current(py)?))
+    }
+
+    /// The names of the constraints by position, None for one without a name.
+    #[getter]
+    fn constraint_names(&self, py: Python<'_>) -> PyResult<Vec<Option<String>>> {
+        Ok(constraint_names(&*self.current(py)?))
+    }
+
     /// The objective coefficient of a variable.
     fn cost<'py>(
         &self,
         py: Python<'py>,
-        #[pyo3(from_py_with = arg::variable)] variable: usize,
+        #[pyo3(from_py_with = variable_key)] variable: Key,
     ) -> PyResult<Bound<'py, PyAny>> {
         let lp = self.current(py)?;
-        no_variable(&lp, variable)?;
-        Fractions::new(py)?.one(lp.cost(variable))
+        let j = variable.variable(&lp, "")?;
+        Fractions::new(py)?.one(lp.cost(j))
     }
 
     /// The bounds ``(lower, upper)`` of a variable, None for no bound.
@@ -860,31 +1340,34 @@ impl PyLinearProgram {
     fn bounds<'py>(
         &self,
         py: Python<'py>,
-        #[pyo3(from_py_with = arg::variable)] variable: usize,
+        #[pyo3(from_py_with = variable_key)] variable: Key,
     ) -> PyResult<(Option<Bound<'py, PyAny>>, Option<Bound<'py, PyAny>>)> {
         let lp = self.current(py)?;
-        no_variable(&lp, variable)?;
-        let (lower, upper) = lp.bounds(variable);
+        let (lower, upper) = lp.bounds(variable.variable(&lp, "")?);
         let f = Fractions::new(py)?;
         Ok((f.optional(lower)?, f.optional(upper)?))
     }
 
+    /// Whether a variable has to be an integer.
+    fn is_integer(
+        &self,
+        py: Python<'_>,
+        #[pyo3(from_py_with = variable_key)] variable: Key,
+    ) -> PyResult<bool> {
+        let lp = self.current(py)?;
+        Ok(lp.is_integer(variable.variable(&lp, "")?))
+    }
+
     /// A constraint as ``(coefficients, relation, rhs)``, with the coefficients that are not zero by
-    /// variable.
+    /// the position of the variable.
     #[allow(clippy::type_complexity)]
     fn constraint<'py>(
         &self,
         py: Python<'py>,
-        #[pyo3(from_py_with = arg::constraint)] constraint: usize,
+        #[pyo3(from_py_with = constraint_key)] constraint: Key,
     ) -> PyResult<(Bound<'py, PyDict>, &'static str, Bound<'py, PyAny>)> {
         let lp = self.current(py)?;
-        let there = lp.constraint_count();
-        if constraint >= there {
-            return Err(exc::InvalidValueError::new_err((format!(
-                "unknown constraint {constraint} (there are {there})"
-            ),)));
-        }
-        let (coefs, relation, rhs) = lp.constraint(constraint);
+        let (coefs, relation, rhs) = lp.constraint(constraint.constraint(&lp)?);
         let f = Fractions::new(py)?;
         let (row, objects) = (PyDict::new(py), Objects::default());
         for (j, a) in coefs {
@@ -895,10 +1378,11 @@ impl PyLinearProgram {
     }
 
     /// Adds a variable with the objective coefficient ``cost`` and the bounds ``lower`` and ``upper``
-    /// (None for no bound); returns its position.
+    /// (None for no bound); returns its position. ``name`` stands for this variable from then on; one
+    /// that another variable has is an InvalidValueError. With ``integer=True`` it has to be an integer.
     #[pyo3(
-        signature = (cost, lower = Some(Rational::zero()), upper = None),
-        text_signature = "($self, cost, lower=0, upper=None)"
+        signature = (cost, lower = Some(Rational::zero()), upper = None, name = None, integer = false),
+        text_signature = "($self, cost, lower=0, upper=None, name=None, integer=False)"
     )]
     fn add_variable(
         &self,
@@ -906,27 +1390,35 @@ impl PyLinearProgram {
         #[pyo3(from_py_with = cost)] cost: Rational,
         #[pyo3(from_py_with = lower_bound)] lower: Option<Rational>,
         #[pyo3(from_py_with = upper_bound)] upper: Option<Rational>,
+        #[pyo3(from_py_with = optional_name)] name: Option<String>,
+        integer: bool,
     ) -> PyResult<usize> {
-        self.change(py, |lp| lp.add_variable(cost, lower, upper).py())
+        self.change(py, |lp| {
+            let j = add_variable(lp, name.as_deref(), cost, (lower, upper))?;
+            lp.set_integer(j, integer).py()?;
+            Ok(j)
+        })
     }
 
     /// Adds the constraint ``coefficients · x  relation  rhs``, given as in the list of constraints of
-    /// ``linear_program``; returns its position.
+    /// ``linear_program``; returns its position. ``name`` stands for this constraint from then on; one
+    /// that another constraint has is an InvalidValueError.
+    #[pyo3(signature = (coefficients, relation, rhs, name = None))]
     fn add_constraint(
         &self,
         py: Python<'_>,
         coefficients: &Bound<'_, PyAny>,
         relation: &Bound<'_, PyAny>,
         rhs: &Bound<'_, PyAny>,
+        #[pyo3(from_py_with = optional_name)] name: Option<String>,
     ) -> PyResult<usize> {
         let i = self.constraint_count(py)?;
-        let (entries, len) = read_coefficients(coefficients, i)?;
+        let coefficients = read_coefficients(coefficients, i)?;
         let relation = read_relation(relation, i)?;
         let rhs = right_hand_side(rhs)?;
+        // The numbers came from Python code, and the program can have grown meanwhile.
         self.change(py, |lp| {
-            // The numbers came from Python code, and the program can have grown meanwhile.
-            check_length(len, lp.constraint_count(), lp.variable_count())?;
-            lp.add_constraint(entries, relation, rhs).py()
+            add_constraint(lp, name.as_deref(), coefficients, relation, rhs)
         })
     }
 
@@ -934,31 +1426,53 @@ impl PyLinearProgram {
     fn set_cost(
         &self,
         py: Python<'_>,
-        #[pyo3(from_py_with = arg::variable)] variable: usize,
+        #[pyo3(from_py_with = variable_key)] variable: Key,
         #[pyo3(from_py_with = cost)] cost: Rational,
     ) -> PyResult<()> {
-        self.change(py, |lp| lp.set_cost(variable, cost).py())
+        self.change(py, |lp| {
+            let at = variable.variable(lp, "")?;
+            lp.set_cost(at, cost).py()
+        })
     }
 
     /// Changes both bounds of a variable (None for no bound).
     fn set_bounds(
         &self,
         py: Python<'_>,
-        #[pyo3(from_py_with = arg::variable)] variable: usize,
+        #[pyo3(from_py_with = variable_key)] variable: Key,
         #[pyo3(from_py_with = lower_bound)] lower: Option<Rational>,
         #[pyo3(from_py_with = upper_bound)] upper: Option<Rational>,
     ) -> PyResult<()> {
-        self.change(py, |lp| lp.set_bounds(variable, lower, upper).py())
+        self.change(py, |lp| {
+            let at = variable.variable(lp, "")?;
+            lp.set_bounds(at, lower, upper).py()
+        })
+    }
+
+    /// Changes whether a variable has to be an integer.
+    fn set_integer(
+        &self,
+        py: Python<'_>,
+        #[pyo3(from_py_with = variable_key)] variable: Key,
+        integer: bool,
+    ) -> PyResult<()> {
+        self.change(py, |lp| {
+            let at = variable.variable(lp, "")?;
+            lp.set_integer(at, integer).py()
+        })
     }
 
     /// Changes the right-hand side of a constraint.
     fn set_rhs(
         &self,
         py: Python<'_>,
-        #[pyo3(from_py_with = arg::constraint)] constraint: usize,
+        #[pyo3(from_py_with = constraint_key)] constraint: Key,
         #[pyo3(from_py_with = right_hand_side)] rhs: Rational,
     ) -> PyResult<()> {
-        self.change(py, |lp| lp.set_rhs(constraint, rhs).py())
+        self.change(py, |lp| {
+            let at = constraint.constraint(lp)?;
+            lp.set_rhs(at, rhs).py()
+        })
     }
 
     /// Solves the program as it is now, exactly; the result is that of ``linear_program``. ``basis``,
@@ -967,16 +1481,19 @@ impl PyLinearProgram {
     /// parts of it that do not fit are repaired; one with more variables or constraints than the
     /// program has is an InvalidValueError. The status and the optimal value never depend on it; where
     /// several solutions are optimal, ``x`` and the duals can. A solve that needs more than
-    /// ``max_pivots`` pivots is a ConvergenceError (None: no limit).
-    #[pyo3(signature = (*, basis = None, float_guidance = true, max_pivots = None))]
+    /// ``max_pivots`` pivots is a ConvergenceError (None: no limit), and so is one of a program with
+    /// integer variables that needs more than ``max_nodes`` parts.
+    #[pyo3(signature = (*, basis = None, float_guidance = true, max_pivots = None, max_nodes = None))]
     fn solve(
         &self,
         py: Python<'_>,
         basis: Option<PyRef<'_, PyLinearProgramBasis>>,
         float_guidance: bool,
         #[pyo3(from_py_with = arg::max_pivots)] max_pivots: Option<u32>,
+        #[pyo3(from_py_with = arg::max_nodes)] max_nodes: Option<u32>,
     ) -> PyResult<PyLinearProgramResult> {
-        solve(py, self.current(py)?, basis, float_guidance, max_pivots)
+        let lp = self.current(py)?;
+        solve(py, lp, basis, float_guidance, max_pivots, max_nodes)
     }
 
     /// An independent program with the same contents, in constant time: what they share is copied when
@@ -1015,6 +1532,7 @@ fn flow_stats<'py>(py: Python<'py>, s: &MulticommodityStats) -> PyResult<Bound<'
     d.set_item("rounds", s.rounds)?;
     d.set_item("exact_rounds", s.exact_rounds)?;
     d.set_item("columns", s.columns)?;
+    d.set_item("start_columns", s.start_columns)?;
     d.set_item("rows", s.rows)?;
     d.set_item("float_pivots", s.float_pivots)?;
     d.set_item("exact_pivots", s.exact_pivots)?;
@@ -1061,7 +1579,8 @@ impl PyMulticommodityFlowResult {
         self.value.as_ref().map(|v| v.clone_ref(py))
     }
 
-    /// Flow routed per commodity (Fractions), in input order.
+    /// Flow routed per commodity (Fractions), in input order. For "max_concurrent" at least ``value``
+    /// times its demand: a commodity can get more where that costs the others nothing.
     #[getter]
     fn routed<'py>(&self, py: Python<'py>) -> Bound<'py, PyList> {
         self.routed.bind(py).to_list()
@@ -1224,6 +1743,7 @@ pub(crate) fn _multicommodity_flow_result(
             rounds: counter(stats, "rounds")?,
             exact_rounds: counter(stats, "exact_rounds")?,
             columns: counter(stats, "columns")?,
+            start_columns: counter(stats, "start_columns")?,
             rows: counter(stats, "rows")?,
             float_pivots: counter(stats, "float_pivots")?,
             exact_pivots: counter(stats, "exact_pivots")?,
@@ -1280,9 +1800,12 @@ fn read_commodities(commodities: &Bound<'_, PyAny>) -> PyResult<Vec<Commodity>> 
 /// routed at the least cost, unit costs from the edge attribute ``cost``, 0 where absent).
 /// Column generation on the exact LP solver; the result carries a certificate checked in
 /// rational arithmetic. A call that needs more than ``max_pivots`` pivots of the simplex method, all
-/// rounds together, is a ConvergenceError (None: no limit).
+/// rounds together, is a ConvergenceError (None: no limit). ``start``, the result for a similar
+/// problem, such as the version before a road was closed, is where the search starts: with the paths of
+/// its flows that ``snapshot`` still has. One that does not fit costs time only. The status and the
+/// value never depend on it; where several flows are optimal, which one comes out can.
 #[pyfunction]
-#[pyo3(signature = (snapshot, commodities, *, objective = "max_total", cost = "cost", max_pivots = None))]
+#[pyo3(signature = (snapshot, commodities, *, objective = "max_total", cost = "cost", max_pivots = None, start = None))]
 pub(crate) fn multicommodity_flow(
     py: Python<'_>,
     snapshot: PyRef<'_, PySnapshot>,
@@ -1290,13 +1813,18 @@ pub(crate) fn multicommodity_flow(
     objective: &str,
     cost: &str,
     #[pyo3(from_py_with = arg::max_pivots)] max_pivots: Option<u32>,
+    start: Option<PyRef<'_, PyMulticommodityFlowResult>>,
 ) -> PyResult<PyMulticommodityFlowResult> {
     let objective = flow_objective(objective, cost)?;
     let list = read_commodities(commodities)?;
     let options = FlowOptions::new().with_max_pivots(max_pivots);
     let snap = snapshot.inner.clone();
+    let start = start.as_ref().map(|start| &start.inner);
     let result = py
-        .compute(move || solve_flow(&snap, &list, objective, options))
+        .compute(move || match start {
+            Some(start) => multicommodity_flow_from(&snap, &list, objective, start, options),
+            None => solve_flow(&snap, &list, objective, options),
+        })
         .py()?;
     flow_result(py, result)
 }

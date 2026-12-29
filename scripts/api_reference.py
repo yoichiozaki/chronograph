@@ -499,7 +499,7 @@ def links_of(modules: Iterable[Module], module: Module) -> dict[str, str]:
             if other.name in ("chronograph", module.name):
                 out[e.name] = target
                 for m in e.members:
-                    out[f"{e.name}.{m.name}"] = target
+                    out[f"{e.name}.{m.name}"] = f"{target}.{m.name}"
         for name in other.aliases if other.name == module.name else ():
             out.setdefault(name, f"#type-{name}")
     return out

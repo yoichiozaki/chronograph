@@ -464,6 +464,20 @@ export function parseParams(text) {
   return params;
 }
 
+/** Parameters for SPARQL, where each value is an RDF term. A string is the node ID of one; integers,
+ * floats and booleans become an `xsd:integer`, `xsd:double` and `xsd:boolean`. */
+function rdfParams(params) {
+  const typed = (text, datatype) => `"${text}"^^<${XSD}${datatype}>`;
+  const term = (name, x) => {
+    if (typeof x === "string") return x;
+    if (typeof x === "boolean") return typed(x, "boolean");
+    if (typeof x === "bigint" || (Number.isInteger(x) && !Object.is(x, -0))) return typed(BigInt(x), "integer");
+    if (typeof x === "number" || x instanceof Float64) return typed(canonicalDouble(Number(x)), "double");
+    throw new Error(`the parameter ${name} is ${x === null ? "null" : Array.isArray(x) ? "a list" : "an object"}, which is no RDF term: use a string with a node ID, a number or a boolean`);
+  };
+  return Object.fromEntries(Object.entries(params).map(([name, x]) => [name, term(name, x)]));
+}
+
 /** Whether the engine knows operation `op` (an unknown operation is a RequestError that says so;
  * any other answer, such as a missing field, means the operation exists). */
 export function engineSupports(cg, op) {
@@ -525,7 +539,7 @@ export const QUERY_BACKENDS = [
     unavailable: "This build of the engine has no sparql_query operation.",
     examples: sparqlExamples,
     run(cg, snapshot, text, params = {}) {
-      const out = cg.call("sparql_query", { snapshot, query: text, params });
+      const out = cg.call("sparql_query", { snapshot, query: text, params: rdfParams(params) });
       if (typeof out.boolean === "boolean") return { columns: ["ASK"], rows: [[out.boolean]] };
       if (Array.isArray(out.triples)) return { columns: ["subject", "predicate", "object"], rows: out.triples };
       const vars = out.head?.vars ?? [];
@@ -534,8 +548,8 @@ export const QUERY_BACKENDS = [
       const value = (solution, name) => (Object.hasOwn(solution, name) ? termOfBinding(solution[name]) : null);
       return { columns: vars, rows: (out.results?.bindings ?? []).map((solution) => vars.map((name) => value(solution, name))) };
     },
-    update(cg, parent, text, message, params) {
-      return cg.call("sparql_update", { parent, update: text, message, params });
+    update(cg, parent, text, message, params = {}) {
+      return cg.call("sparql_update", { parent, update: text, message, params: rdfParams(params) });
     },
   },
 ];
@@ -1342,7 +1356,7 @@ RETURN id(t) AS triple, property, id(v) AS value ORDER BY triple, property, valu
     if (backend !== "cypher" && backend !== "sparql") throw new Error(`${backend} has no query history here`);
     const snapshot = this.record(version).snapshot;
     const rdf = backend === "sparql";
-    const history = this.cg.call(rdf ? "sparql_query_history" : "query_history", { snapshot, query, params, ...(!rdf && { typed: true }) });
+    const history = this.cg.call(rdf ? "sparql_query_history" : "query_history", { snapshot, query, params: rdf ? rdfParams(params) : params, ...(!rdf && { typed: true }) });
     return { ...history, version, query, rdf };
   }
 
@@ -1354,7 +1368,7 @@ RETURN id(t) AS triple, property, id(v) AS value ORDER BY triple, property, valu
     const head = this.head(branch);
     const rdf = backend === "sparql";
     const kind = rdf ? "standing_sparql" : "standing_query";
-    const index = this.cg.call("index", { snapshot: head.snapshot, kind, query: text, params, policy: "dynamic" });
+    const index = this.cg.call("index", { snapshot: head.snapshot, kind, query: text, params: rdf ? rdfParams(params) : params, policy: "dynamic" });
     this.stopWatch();
     this.watch = { branch, text, params, rdf, index, version: head.version, feed: [] };
     return this.watch;
@@ -1398,10 +1412,12 @@ RETURN id(t) AS triple, property, id(v) AS value ORDER BY triple, property, valu
 
   // ------------------------------------------------------------ import and export
 
+  /** Adds a document to the head of `branch`. The record has what the document says that RDF cannot:
+   * `dropped`, the first 100 omissions, and `dropped_count`, all of them. */
   importText(branch, data, format = "turtle") {
     const parent = this.head(branch);
     const message = `Import ${FORMATS.find((f) => f.id === format)?.name ?? format}`;
-    const summary = this.cg.call("rdf_append", { parent: parent.snapshot, data, format, message });
+    const summary = this.cg.call("rdf_append", { parent: parent.snapshot, data, format, message, dropped: "collect" });
     return this.adopt(summary, parent, { branch, kind: "import" });
   }
 

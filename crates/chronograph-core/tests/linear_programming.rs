@@ -9,7 +9,8 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use chronograph_core::lp::{
-    BasisState, Goal, LinearProgram, LpBasis, LpOptions, LpParts, LpSolution, LpStatus, Relation,
+    BasisState, Goal, LinearProgram, LpBasis, LpNode, LpOptions, LpParts, LpSolution, LpStatus,
+    Relation,
 };
 use chronograph_core::{BigInt, Error, Rational};
 
@@ -536,6 +537,146 @@ fn random_programs_match_vertex_enumeration() {
     }
     // The generator covers every outcome.
     assert!(seen.iter().all(|&k| k >= 20), "{seen:?}");
+}
+
+/// The basis is optimal exactly if a solve that may not pivot from it ends with the same one.
+fn stays_optimal(lp: &LinearProgram, basis: &LpBasis) -> Option<LpSolution> {
+    let options = LpOptions::new()
+        .with_float_guidance(false)
+        .with_max_pivots(Some(0));
+    match lp.solve_from(basis, options) {
+        Ok(s) => (s.status() == LpStatus::Optimal && s.basis() == basis).then_some(s),
+        Err(Error::NoConvergence { .. }) => None,
+        Err(e) => panic!("{e}"),
+    }
+}
+
+#[test]
+fn ranges_end_where_the_basis_stops_being_optimal() {
+    let mut rng = Rng(905);
+    let tiny = Rational::new(1, 1_000_000).unwrap();
+    // Ends that were checked, sides without one, ends at the number as it is (degenerate bases), and
+    // beyond how many ends the optimum left the line that the price or the value gives.
+    let (mut ends, mut open, mut at_once, mut left) = (0, 0, 0, 0);
+    for case in 0..300 {
+        let lp = random_program(&mut rng);
+        let guided = LpOptions::new().with_float_guidance(case % 2 == 0);
+        let s = lp.solve_with(guided).unwrap();
+        if s.status() != LpStatus::Optimal {
+            let e = s.rhs_range(&lp, 0).or(s.cost_range(&lp, 0)).unwrap_err();
+            assert!(matches!(e, Error::InvalidArgument(_)));
+            continue;
+        }
+        let best = s.objective().unwrap();
+        let (n, m) = (lp.variable_count(), lp.constraint_count());
+        for k in 0..n + m {
+            let (now, rate, range) = if k < n {
+                (lp.cost(k), &s.values()[k], s.cost_range(&lp, k))
+            } else {
+                let i = k - n;
+                (lp.constraint(i).2, &s.duals()[i], s.rhs_range(&lp, i))
+            };
+            let with = |value: &Rational| {
+                let mut lp = lp.clone();
+                if k < n {
+                    lp.set_cost(k, value.clone()).unwrap();
+                } else {
+                    lp.set_rhs(k - n, value.clone()).unwrap();
+                }
+                lp
+            };
+            let line = |value: &Rational| best + &(rate * &(value - now));
+            let (lower, upper) = range.unwrap();
+            assert!(lower.as_ref().is_none_or(|l| l <= now), "case {case}: {k}");
+            assert!(upper.as_ref().is_none_or(|u| u >= now), "case {case}: {k}");
+            for (end, out) in [(lower, -&tiny), (upper, tiny.clone())] {
+                let Some(end) = end else {
+                    open += 1;
+                    let far = now + &(&out * &r(10i64.pow(15)));
+                    let t = stays_optimal(&with(&far), s.basis())
+                        .unwrap_or_else(|| panic!("case {case}: {k} at {far} of {lp:?}"));
+                    assert_eq!(t.objective(), Some(&line(&far)));
+                    continue;
+                };
+                ends += 1;
+                at_once += usize::from(end == *now);
+                let changed = with(&end);
+                let t = stays_optimal(&changed, s.basis())
+                    .unwrap_or_else(|| panic!("case {case}: {k} at {end} of {lp:?}"));
+                assert_eq!(t.objective(), Some(&line(&end)));
+                assert_eq!(enumerated(&changed), (LpStatus::Optimal, Some(line(&end))));
+                let beyond = &end + &out;
+                let changed = with(&beyond);
+                assert!(
+                    stays_optimal(&changed, s.basis()).is_none(),
+                    "case {case}: {k} at {beyond} of {lp:?}"
+                );
+                assert!(
+                    s.rhs_range(&changed, 0)
+                        .or(s.cost_range(&changed, 0))
+                        .is_err()
+                );
+                left += usize::from(enumerated(&changed).1 != Some(line(&beyond)));
+            }
+        }
+    }
+    let seen = [ends, open, at_once, left];
+    assert!(seen.iter().all(|&k| k >= 20), "{seen:?}");
+}
+
+#[test]
+fn ranges_of_programs_with_long_fractions() {
+    // Coefficients with denominators of their own, so that every row has a factor.
+    let mut rng = Rng(9050);
+    let mut number = |lo: i64, hi: i64| Rational::new(rng.int(lo, hi), rng.int(1, 97)).unwrap();
+    for case in 0..20 {
+        let mut lp = LinearProgram::maximize();
+        for _ in 0..12 {
+            lp.add_variable(number(1, 90), Some(r(0)), Some(number(100, 900)))
+                .unwrap();
+        }
+        for _ in 0..8 {
+            let row: Vec<_> = (0..12).map(|j| (j, number(0, 40))).collect();
+            lp.add_constraint(row, Relation::LessEqual, number(200, 9000))
+                .unwrap();
+        }
+        let s = lp.solve().unwrap();
+        for k in 0..20 {
+            let (lower, upper) = if k < 12 {
+                s.cost_range(&lp, k).unwrap()
+            } else {
+                s.rhs_range(&lp, k - 12).unwrap()
+            };
+            for (end, out) in [(lower, q("-1/1000000000")), (upper, q("1/1000000000"))] {
+                let Some(end) = end else { continue };
+                for (value, inside) in [(end.clone(), true), (&end + &out, false)] {
+                    let mut lp = lp.clone();
+                    if k < 12 {
+                        lp.set_cost(k, value).unwrap();
+                    } else {
+                        lp.set_rhs(k - 12, value).unwrap();
+                    }
+                    let there = stays_optimal(&lp, s.basis()).is_some();
+                    assert_eq!(there, inside, "case {case}: {k}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn ranges_that_cannot_be_given_are_errors() {
+    let mut lp = beale();
+    let s = lp.solve().unwrap();
+    for (e, what) in [
+        (s.rhs_range(&lp, 3), "unknown constraint 3 (there are 3)"),
+        (s.cost_range(&lp, 4), "unknown variable 4 (there are 4)"),
+    ] {
+        assert!(e.unwrap_err().to_string().contains(what));
+    }
+    lp.add_variable(r(1), Some(r(0)), None).unwrap();
+    let e = s.cost_range(&lp, 0).unwrap_err().to_string();
+    assert!(e.contains("not optimal for this program"), "{e}");
 }
 
 /// `2^e` for any integer `e`.
@@ -1187,4 +1328,550 @@ fn a_rejected_change_changes_nothing() {
         assert!(e.unwrap_err().to_string().contains(what));
     }
     assert_eq!(format!("{lp:?}"), before);
+}
+
+#[test]
+fn a_name_stands_for_one_variable_or_constraint() {
+    let mut lp = LinearProgram::maximize();
+    let x = lp
+        .add_named_variable("x", r(3), Some(r(0)), Some(r(3)))
+        .unwrap();
+    let plain = lp.add_variable(r(2), Some(r(0)), None).unwrap();
+    let row = [(x, r(1)), (plain, r(1))];
+    let limit = lp
+        .add_named_constraint("x", row, Relation::LessEqual, r(4))
+        .unwrap();
+    assert_eq!(
+        (lp.variable_named("x"), lp.constraint_named("x")),
+        (Some(x), Some(limit))
+    );
+    assert_eq!(
+        (lp.variable_name(x), lp.variable_name(plain)),
+        (Some("x"), None)
+    );
+    assert_eq!(
+        (lp.variable_named("y"), lp.constraint_name(7)),
+        (None, None)
+    );
+
+    // Whatever is refused leaves nothing behind, neither the variable nor its name.
+    let twice = lp.add_named_variable("x", r(1), None, None).unwrap_err();
+    assert_eq!(
+        twice.to_string(),
+        "invalid argument: the name \"x\" is that of variable 0 already"
+    );
+    let twice = lp
+        .add_named_constraint("x", [(x, r(1))], Relation::Equal, r(0))
+        .unwrap_err();
+    assert_eq!(
+        twice.to_string(),
+        "invalid argument: the name \"x\" is that of constraint 0 already"
+    );
+    assert!(
+        lp.add_named_variable("y", r(1), Some(r(2)), Some(r(1)))
+            .is_err()
+    );
+    assert!(
+        lp.add_named_constraint("y", [(9, r(1))], Relation::Equal, r(0))
+            .is_err()
+    );
+    assert_eq!((lp.variable_count(), lp.constraint_count()), (2, 1));
+
+    let mut other = lp.clone();
+    let y = other
+        .add_named_variable("y", r(1), Some(r(0)), None)
+        .unwrap();
+    assert_eq!(
+        (other.variable_named("y"), lp.variable_named("y")),
+        (Some(y), None)
+    );
+    assert_eq!(lp.solve().unwrap().objective(), Some(&r(11)));
+}
+
+/// Calls `f` with every point of integers between the bounds.
+fn grid(bounds: &[(i64, i64)], point: &mut Vec<i64>, f: &mut impl FnMut(&[i64])) {
+    let Some(&(lower, upper)) = bounds.get(point.len()) else {
+        return f(point);
+    };
+    for x in lower..=upper {
+        point.push(x);
+        grid(bounds, point, f);
+        point.pop();
+    }
+}
+
+/// The status and the optimum of an integer program from all points of its integer variables, which
+/// come first and have the bounds `boxes`: the best optimum of the programs that they leave.
+fn best_point(lp: &LinearProgram, boxes: &[(i64, i64)]) -> (LpStatus, Option<Rational>) {
+    let mut best = (LpStatus::Infeasible, None);
+    grid(boxes, &mut Vec::new(), &mut |point| {
+        let mut rest = lp.clone();
+        for (j, &x) in point.iter().enumerate() {
+            rest.set_integer(j, false).unwrap();
+            rest.set_bounds(j, Some(r(x)), Some(r(x))).unwrap();
+        }
+        let (status, value) = if point.len() == lp.variable_count() {
+            match rest_value(&rest, point) {
+                Some(value) => (LpStatus::Optimal, Some(value)),
+                None => (LpStatus::Infeasible, None),
+            }
+        } else {
+            let s = rest.solve().unwrap();
+            (s.status(), s.objective().cloned())
+        };
+        best = match (best.clone(), status) {
+            ((LpStatus::Unbounded, _), _) | (_, LpStatus::Unbounded) => (LpStatus::Unbounded, None),
+            (so_far, LpStatus::Infeasible) => so_far,
+            ((_, None), _) => (status, value),
+            ((_, Some(a)), _) => {
+                let b = value.unwrap();
+                let better = match lp.goal() {
+                    Goal::Minimize => a.min(b),
+                    Goal::Maximize => a.max(b),
+                };
+                (LpStatus::Optimal, Some(better))
+            }
+        };
+    });
+    best
+}
+
+/// The objective at a point, if the constraints hold there.
+fn rest_value(lp: &LinearProgram, point: &[i64]) -> Option<Rational> {
+    for i in 0..lp.constraint_count() {
+        let (row, relation, rhs) = lp.constraint(i);
+        let sum = row
+            .iter()
+            .fold(r(0), |sum, (j, a)| &sum + &(a * &r(point[*j])));
+        let holds = match relation {
+            Relation::LessEqual => sum <= *rhs,
+            Relation::Equal => sum == *rhs,
+            Relation::GreaterEqual => sum >= *rhs,
+        };
+        if !holds {
+            return None;
+        }
+    }
+    let terms = point.iter().enumerate();
+    Some(terms.fold(r(0), |sum, (j, &x)| &sum + &(lp.cost(j) * &r(x))))
+}
+
+/// A small program with integer variables between bounds, some of them fractions, and then
+/// `continuous` others, free ones among them.
+fn random_integer_program(rng: &mut Rng, continuous: usize) -> (LinearProgram, Vec<(i64, i64)>) {
+    let goal = [Goal::Minimize, Goal::Maximize][rng.int(0, 1) as usize];
+    let mut lp = LinearProgram::new(goal);
+    let mut boxes = Vec::new();
+    let integers = rng.int(1, 4 - continuous as i64) as usize;
+    for j in 0..integers {
+        let lower = rng.int(-3, 2);
+        let upper = lower + rng.int(0, 4);
+        let part = Rational::new(rng.int(0, 2), 3).unwrap();
+        let cost = Rational::new(rng.int(-9, 9), rng.int(1, 3)).unwrap();
+        let bounds = (&r(lower) - &part, &r(upper) + &part);
+        lp.add_variable(cost, Some(bounds.0), Some(bounds.1))
+            .unwrap();
+        lp.set_integer(j, true).unwrap();
+        boxes.push((lower, upper));
+    }
+    for _ in 0..continuous {
+        let (lower, upper) = [(None, None), (Some(r(0)), None), (Some(r(-2)), Some(r(3)))]
+            [rng.int(0, 2) as usize]
+            .clone();
+        lp.add_variable(r(rng.int(-3, 3)), lower, upper).unwrap();
+    }
+    let n = integers + continuous;
+    // Most programs have a point: the constraints hold at this one.
+    let inside: Option<Vec<i64>> = (rng.int(0, 3) > 0).then(|| {
+        let corner = boxes.iter().map(|&(lower, upper)| rng.int(lower, upper));
+        corner.chain((0..continuous).map(|_| 1)).collect()
+    });
+    for _ in 0..rng.int(1, 3) {
+        let row: Vec<_> = (0..n).map(|j| (j, r(rng.int(-7, 7)))).collect();
+        let relation = match rng.int(0, 4) {
+            0 => Relation::Equal,
+            1 | 2 => Relation::LessEqual,
+            _ => Relation::GreaterEqual,
+        };
+        let rhs = match &inside {
+            None => r(rng.int(-9, 12)),
+            Some(x) => {
+                let there = row.iter().fold(r(0), |sum, (j, a)| &sum + &(a * &r(x[*j])));
+                match relation {
+                    Relation::LessEqual => &there + &r(rng.int(0, 5)),
+                    Relation::Equal => there,
+                    Relation::GreaterEqual => &there - &r(rng.int(0, 5)),
+                }
+            }
+        };
+        lp.add_constraint(row, relation, rhs).unwrap();
+    }
+    (lp, boxes)
+}
+
+#[test]
+fn integer_programs_match_the_enumeration_of_their_points() {
+    let mut rng = Rng(906);
+    for continuous in [0, 1, 2] {
+        let (mut seen, mut split) = ([0usize; 3], 0);
+        for case in 0..300 {
+            let (lp, boxes) = random_integer_program(&mut rng, continuous);
+            let expected = best_point(&lp, &boxes);
+            for guidance in [false, true] {
+                let options = LpOptions::new().with_float_guidance(guidance);
+                let s = lp.solve_with(options).unwrap();
+                assert_eq!(
+                    (s.status(), s.objective()),
+                    (expected.0, expected.1.as_ref()),
+                    "case {case}: {lp:?}"
+                );
+                s.verify(&lp).unwrap();
+                assert_eq!(s.tree().is_none(), s.status() == LpStatus::Unbounded);
+                let nodes = s.tree().map_or(1, <[LpNode]>::len);
+                assert!(nodes == 1 || nodes as u64 <= s.stats().nodes);
+                split += usize::from(nodes > 1);
+                // The same program gives the same tree and counts, and any basis the same optimum.
+                let again = lp.solve_with(options).unwrap();
+                assert_eq!(again.clone().into_parts(), s.clone().into_parts());
+                let from = lp.solve_from(s.basis(), options).unwrap();
+                assert_eq!(
+                    (from.status(), from.objective()),
+                    (s.status(), s.objective())
+                );
+            }
+            seen[expected.0 as usize] += 1;
+        }
+        let unbounded = seen[LpStatus::Unbounded as usize];
+        assert!(
+            seen[0] >= 20 && seen[1] >= 5 && split >= 40,
+            "{seen:?} {split}"
+        );
+        assert_eq!(unbounded >= 5, continuous > 0, "{seen:?}");
+    }
+}
+
+/// A tree is for the points of its program: for another one it is accepted only if the answer holds
+/// there too.
+#[test]
+fn a_tree_is_only_accepted_where_its_answer_holds() {
+    let mut rng = Rng(9061);
+    let (mut accepted, mut rejected) = (0, 0);
+    for case in 0..400 {
+        let (mut lp, boxes) = random_integer_program(&mut rng, 0);
+        let s = lp.solve().unwrap();
+        let i = rng.int(0, lp.constraint_count() as i64 - 1) as usize;
+        let rhs = lp.constraint(i).2 + &r(rng.int(-2, 2));
+        lp.set_rhs(i, rhs).unwrap();
+        if s.verify(&lp).is_ok() {
+            let expected = best_point(&lp, &boxes);
+            assert_eq!(
+                (s.status(), s.objective().cloned()),
+                expected,
+                "case {case}"
+            );
+            accepted += 1;
+        } else {
+            rejected += 1;
+        }
+    }
+    assert!(accepted >= 50 && rejected >= 50, "{accepted} {rejected}");
+}
+
+/// maximize 5x + 4y subject to 6x + 5y <= 9 for integers from 0: the relaxation has 15/2, the optimum
+/// is 5.
+fn two_boxes() -> LinearProgram {
+    let mut lp = LinearProgram::maximize();
+    for (cost, j) in [(5, 0), (4, 1)] {
+        lp.add_variable(r(cost), Some(r(0)), None).unwrap();
+        lp.set_integer(j, true).unwrap();
+    }
+    lp.add_constraint([(0, r(6)), (1, r(5))], Relation::LessEqual, r(9))
+        .unwrap();
+    lp
+}
+
+type Multipliers = Vec<(usize, Rational)>;
+
+#[test]
+fn changed_trees_are_rejected() {
+    let lp = two_boxes();
+    let parts = lp.solve().unwrap().into_parts();
+    let tree = parts.tree.clone().unwrap();
+    assert!(matches!(tree[0], LpNode::Branch { variable: 0, .. }));
+    let leaf = tree
+        .iter()
+        .position(|node| matches!(node, LpNode::Bound { .. }))
+        .unwrap();
+    let rejected = |change: &dyn Fn(&mut LpParts), what: &str| {
+        let mut parts = parts.clone();
+        change(&mut parts);
+        let error = LpSolution::from_parts(parts).unwrap().verify(&lp);
+        let error = error.unwrap_err().to_string();
+        assert!(error.contains(what), "{error} instead of {what}");
+    };
+    let branch = |parts: &mut LpParts,
+                  change: &dyn Fn(&mut usize, &mut BigInt, &mut [usize; 2])| {
+        let LpNode::Branch {
+            variable,
+            at,
+            children,
+        } = &mut parts.tree.as_mut().unwrap()[0]
+        else {
+            unreachable!()
+        };
+        change(variable, at, children);
+    };
+    rejected(&|p| p.tree = Some(Vec::new()), "there is no node 0");
+    rejected(
+        &|p| branch(p, &|_, _, c| c[1] = c[0]),
+        "is part of two nodes",
+    );
+    rejected(&|p| branch(p, &|_, _, c| c[1] = 0), "is part of two nodes");
+    rejected(&|p| branch(p, &|_, _, c| c[1] = 99), "there is no node 99");
+    rejected(&|p| branch(p, &|v, _, _| *v = 7), "is no integer variable");
+    rejected(&|p| branch(p, &|_, at, _| *at = BigInt::from(5)), "node ");
+    rejected(
+        &|p| {
+            p.tree
+                .as_mut()
+                .unwrap()
+                .push(LpNode::Infeasible { duals: vec![] });
+        },
+        "is part of no node",
+    );
+    let bound = |parts: &mut LpParts, change: &dyn Fn(&mut Rational, &mut Multipliers)| {
+        let LpNode::Bound { bound, duals } = &mut parts.tree.as_mut().unwrap()[leaf] else {
+            unreachable!()
+        };
+        change(bound, duals);
+    };
+    rejected(&|p| bound(p, &|b, _| *b = r(1)), "its multipliers prove");
+    rejected(
+        &|p| bound(p, &|_, d| *d = vec![(0, r(-1))]),
+        "dual 0 has the wrong sign",
+    );
+    rejected(
+        &|p| bound(p, &|_, d| *d = vec![(3, r(1))]),
+        "not in the order of the constraints",
+    );
+    // A worse point is feasible, but the bounds do not prove it.
+    rejected(
+        &|p| (p.values, p.objective) = (vec![r(0), r(1)], Some(r(4))),
+        "is better than the answer",
+    );
+    // The answer of the relaxation is better than every bound, but not an integer one.
+    rejected(
+        &|p| (p.values, p.objective) = (vec![q("3/2"), r(0)], Some(q("15/2"))),
+        "variable 0 = 3/2 is not an integer",
+    );
+    // An optimum is no proof that there is none.
+    rejected(
+        &|p| {
+            *p = LpParts {
+                status: LpStatus::Infeasible,
+                objective: None,
+                values: vec![],
+                ..p.clone()
+            }
+        },
+        "is not shown to be infeasible",
+    );
+    // The leaves of a tree have the duals; an unbounded program has no tree.
+    for change in [
+        (|p: &mut LpParts| p.duals = vec![r(0)]) as fn(&mut LpParts),
+        |p| {
+            p.status = LpStatus::Unbounded;
+            p.objective = None;
+        },
+    ] {
+        let mut parts = parts.clone();
+        change(&mut parts);
+        assert!(LpSolution::from_parts(parts).is_err());
+    }
+    // Without the condition the tree is none for the program; the ranges need a basis.
+    let s = lp.solve().unwrap();
+    let mut relaxed = lp.clone();
+    relaxed.set_integer(0, false).unwrap();
+    assert!(s.verify(&relaxed).is_err());
+    assert!(relaxed.solve().unwrap().verify(&lp).is_err());
+    let error = s.rhs_range(&lp, 0).unwrap_err().to_string();
+    assert!(
+        error.contains("an integer program has no ranges"),
+        "{error}"
+    );
+    assert!(relaxed.set_integer(2, true).is_err());
+}
+
+#[test]
+fn integer_programs_without_an_optimum() {
+    // Between the bounds of x is no integer.
+    let mut lp = LinearProgram::minimize();
+    lp.add_variable(r(1), Some(q("1/3")), Some(q("2/3")))
+        .unwrap();
+    lp.set_integer(0, true).unwrap();
+    let s = lp.solve().unwrap();
+    assert_eq!((s.status(), s.stats().nodes), (LpStatus::Infeasible, 0));
+    s.verify(&lp).unwrap();
+
+    // 2x + 2y = 7 has no integer solution, whatever is to be optimized.
+    let mut lp = LinearProgram::maximize();
+    for j in 0..2 {
+        lp.add_variable(r(1), Some(r(0)), None).unwrap();
+        lp.set_integer(j, true).unwrap();
+    }
+    lp.add_constraint([(0, r(2)), (1, r(2))], Relation::Equal, r(7))
+        .unwrap();
+    let s = lp.solve().unwrap();
+    assert_eq!(s.status(), LpStatus::Infeasible);
+    s.verify(&lp).unwrap();
+
+    // 3x - 2y = 1 with x and y up to any size: the ray has integers.
+    let mut free = LinearProgram::maximize();
+    for j in 0..2 {
+        free.add_variable(r(1), Some(q("1/2")), None).unwrap();
+        free.set_integer(j, true).unwrap();
+    }
+    free.add_constraint([(0, r(3)), (1, r(-2))], Relation::Equal, r(1))
+        .unwrap();
+    let s = free.solve().unwrap();
+    assert_eq!(s.status(), LpStatus::Unbounded);
+    s.verify(&free).unwrap();
+    assert!(s.ray().iter().chain(s.values()).all(Rational::is_integer));
+
+    // The relaxation is unbounded, but z has no integer value: infeasible, not unbounded.
+    free.add_variable(r(0), Some(r(0)), Some(r(1))).unwrap();
+    free.set_integer(2, true).unwrap();
+    free.add_constraint([(2, r(2))], Relation::Equal, r(1))
+        .unwrap();
+    let s = free.solve().unwrap();
+    assert_eq!(s.status(), LpStatus::Infeasible);
+    s.verify(&free).unwrap();
+
+    // 2x - 2y = 1 has none either, but no bounds end the search: only the limit does.
+    let mut endless = LinearProgram::maximize();
+    for j in 0..2 {
+        endless.add_variable(r(1), Some(r(0)), None).unwrap();
+        endless.set_integer(j, true).unwrap();
+    }
+    endless
+        .add_constraint([(0, r(2)), (1, r(-2))], Relation::Equal, r(1))
+        .unwrap();
+    let options = LpOptions::new().with_max_nodes(Some(50));
+    match endless.solve_with(options) {
+        Err(Error::IntegerProgramUnfinished(so_far)) => {
+            assert_eq!((so_far.limit, so_far.what), (50, "nodes"));
+            assert_eq!((so_far.best, so_far.bound), (None, None));
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A knapsack against the table of dynamic programming.
+#[test]
+fn knapsacks_match_dynamic_programming() {
+    let mut rng = Rng(9062);
+    for _ in 0..20 {
+        let items: Vec<(i64, i64)> = (0..15).map(|_| (rng.int(5, 40), rng.int(5, 40))).collect();
+        let room = items.iter().map(|(_, weight)| weight).sum::<i64>() / 2;
+        let mut best = vec![0; room as usize + 1];
+        for &(value, weight) in &items {
+            for left in (weight as usize..best.len()).rev() {
+                best[left] = best[left].max(best[left - weight as usize] + value);
+            }
+        }
+        let mut lp = LinearProgram::maximize();
+        for (j, &(value, _)) in items.iter().enumerate() {
+            lp.add_variable(r(value), Some(r(0)), Some(r(1))).unwrap();
+            lp.set_integer(j, true).unwrap();
+        }
+        let weights = items.iter().enumerate().map(|(j, &(_, w))| (j, r(w)));
+        lp.add_constraint(weights, Relation::LessEqual, r(room))
+            .unwrap();
+        let s = lp.solve().unwrap();
+        assert_eq!(s.objective(), Some(&r(best[room as usize])));
+        s.verify(&lp).unwrap();
+    }
+}
+
+/// Limits end exactly the searches that need more, with the best answer and the bound so far.
+#[test]
+fn limits_of_a_search_leave_what_is_known() {
+    let mut rng = Rng(9063);
+    let (mut with_answer, mut without) = (0, 0);
+    for _ in 0..60 {
+        let (lp, boxes) = random_integer_program(&mut rng, 0);
+        let s = lp.solve().unwrap();
+        let (_, optimum) = best_point(&lp, &boxes);
+        let stats = s.stats();
+        let pivots = (stats.float_pivots + stats.exact_pivots) as u32;
+        let nodes = stats.nodes as u32;
+        let enough = LpOptions::new()
+            .with_max_pivots(Some(pivots))
+            .with_max_nodes(Some(nodes));
+        let same = lp.solve_with(enough).unwrap();
+        assert_eq!(same.into_parts(), s.into_parts());
+        let fewer = (0..nodes).map(|k| (k, "nodes", enough.with_max_nodes(Some(k))));
+        let fewer =
+            fewer.chain((0..pivots).map(|k| (k, "pivots", enough.with_max_pivots(Some(k)))));
+        for (limit, what, options) in fewer {
+            let so_far = match lp.solve_with(options) {
+                Err(Error::IntegerProgramUnfinished(so_far)) => so_far,
+                other => panic!("{other:?}"),
+            };
+            assert_eq!((so_far.limit, so_far.what), (limit, what));
+            let not_better = |a: &Rational, b: &Rational| match lp.goal() {
+                Goal::Minimize => a >= b,
+                Goal::Maximize => a <= b,
+            };
+            if let (Some(bound), Some(optimum)) = (&so_far.bound, &optimum) {
+                assert!(not_better(optimum, bound));
+            }
+            match &so_far.best {
+                Some((objective, x)) => {
+                    let x: Vec<i64> = x.iter().map(|x| x.numer().to_i64().unwrap()).collect();
+                    assert_eq!(rest_value(&lp, &x).as_ref(), Some(objective));
+                    assert!(not_better(objective, optimum.as_ref().unwrap()));
+                    with_answer += 1;
+                }
+                None => without += 1,
+            }
+        }
+    }
+    assert!(
+        with_answer >= 20 && without >= 20,
+        "{with_answer} {without}"
+    );
+}
+
+/// Two depots at a fixed cost each, with room for 10 and 6, and demands of 4, 3 and 2: whether the
+/// second one is worth its cost depends on that cost.
+#[test]
+fn a_fixed_charge_is_paid_once() {
+    let mut lp = LinearProgram::minimize();
+    let open = [30, 14].map(|cost| {
+        let j = lp.add_variable(r(cost), Some(r(0)), Some(r(1))).unwrap();
+        lp.set_integer(j, true).unwrap();
+        j
+    });
+    let ways = [[1, 4, 5], [3, 1, 2]]
+        .map(|costs| costs.map(|cost| lp.add_variable(r(cost), Some(r(0)), None).unwrap()));
+    for (k, demand) in [4, 3, 2].into_iter().enumerate() {
+        let served = ways.iter().map(|way| (way[k], r(1)));
+        lp.add_constraint(served, Relation::Equal, r(demand))
+            .unwrap();
+    }
+    for ((open, way), room) in open.into_iter().zip(ways).zip([10, 6]) {
+        let used = way.into_iter().map(|j| (j, r(1)));
+        lp.add_constraint(used.chain([(open, r(-room))]), Relation::LessEqual, r(0))
+            .unwrap();
+    }
+    // The first alone: 30 + 4 + 12 + 10 = 56. Both: 44 + 4 + 3 + 4 = 55. The second is too small.
+    let s = lp.solve().unwrap();
+    assert_eq!(s.objective(), Some(&r(55)));
+    s.verify(&lp).unwrap();
+    lp.set_cost(open[1], r(16)).unwrap();
+    assert!(s.verify(&lp).is_err());
+    let s = lp.solve_from(s.basis(), LpOptions::new()).unwrap();
+    assert_eq!(s.objective(), Some(&r(56)));
+    assert_eq!(&s.values()[..2], &[r(1), r(0)]);
 }

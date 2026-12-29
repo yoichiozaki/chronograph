@@ -125,6 +125,9 @@ Queries release the GIL; a snapshot is immutable, so threads can query it in par
 first query that reads a predicate without a subject or object (`?s :age ?a`) builds an index of
 the snapshot's edge keys, which is kept with the snapshot for the next queries.
 
+`sparql.explain(snapshot, text, ...)` takes the arguments of `query` and shows the plan: the order in which the
+patterns are matched, how each finds its triples, and what a [`SERVICE`](#other-endpoints-service) is asked for. [Slow queries](slow-queries.md) says how to read it.
+
 ### Results formats
 
 | Format | Method | Holds |
@@ -748,6 +751,8 @@ assert not team.uncommitted
 
 - Relative IRIs in the document are resolved against the IRI of `LOAD`, and its blank nodes are new ones, also if
   the same document is loaded twice, as with [`rdf.append_into`](rdf.md#the-mapping).
+- For JSON-LD whose contexts are somewhere else, the function returns a snapshot:
+  `rdf.parse(data, "jsonld", base=iri, contexts=contexts)`.
 - `INTO GRAPH` is where the triples of the document's default graph go. Those in its named graphs stay in them.
 - An exception of the function ends the request and comes out as it is, and malformed data is an `RdfSyntaxError`;
   the workspace is unchanged. With `LOAD SILENT`, both count as an empty document. What `SILENT` does not hide is

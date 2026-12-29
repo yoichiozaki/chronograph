@@ -769,7 +769,7 @@ function renderValidation(panel) {
     r.path ? h("span", { class: "mono" }, curie(r.path, studio.prefixes)) : "–",
     r.value ? term(r.value, rec.version) : "–",
     r.constraint_component.replace(SH, "sh:"),
-    r.severity === `${SH}Warning` ? chip("warning", "warning") : chip(r.severity.replace(SH, "").toLowerCase(), "rebuild"),
+    chip(r.severity.replace(SH, "").toLowerCase(), { [`${SH}Violation`]: "rebuild", [`${SH}Warning`]: "warning" }[r.severity] ?? "info"),
     r.messages.map((x) => parseLiteral(x)?.value ?? x).join(" "),
   ])), "results");
   const report = S.report && S.report.version === rec.version ? S.report : null;
@@ -783,7 +783,7 @@ function renderValidation(panel) {
         "div",
         { class: "box" },
         h("h3", {}, `Version ${rec.version}`),
-        h("div", { class: "stats" }, stat(v.conforms ? "yes" : "no", "conforms"), stat(fmt(v.violations), "violations"), stat(fmt(v.warnings), "warnings"), stat(fmt(s.focus_nodes), "focus nodes")),
+        h("div", { class: "stats" }, stat(v.conforms ? "yes" : "no", "conforms"), stat(fmt(v.violations), "violations"), stat(fmt(v.warnings), "warnings"), stat(fmt(v.infos), "infos"), stat(fmt(s.focus_nodes), "focus nodes")),
         modeLine(s, v.ms),
         statsTable(s.stats, ["version_steps", "changed_triples", "affected_focus_nodes", "validated_focus_nodes", "inserted_results", "removed_results", "search_steps", "work", "copied_blocks"]),
       ),
@@ -805,7 +805,7 @@ function renderValidation(panel) {
       h("div", { class: "row" },
         h("label", { for: "val-severity" }, "Severity "),
         h("select", { id: "val-severity", onchange: (e) => { f.severity = e.target.value; list.fill(); } },
-          [["all", "all"], ["Violation", "violations"], ["Warning", "warnings"]].map(([x, l]) => h("option", { value: x, selected: f.severity === x }, l))),
+          [["all", "all"], ["Violation", "violations"], ["Warning", "warnings"], ["Info", "infos"]].map(([x, l]) => h("option", { value: x, selected: f.severity === x }, l))),
         h("label", { for: "val-text" }, "Search "),
         h("input", { type: "search", id: "val-text", value: f.text, oninput: (e) => { f.text = e.target.value; list.fill(); } }),
         list.count,
@@ -905,11 +905,11 @@ function attributeName(name) {
 /** Attributes `[name, value]`, with the names of a version. */
 const attributes = (list, version) => list.map(([k, x], i) => [i ? "; " : "", `${attributeName(k)} `, annotation(x, version)]);
 
-/** What a parallel edge holds. */
-function record(value) {
+/** What a parallel edge holds, with the names of a version. */
+function record(value, version) {
   if (value === null) return h("span", { class: "muted" }, "absent");
   const all = Object.entries(value.attrs ?? {});
-  return h("span", { class: "small" }, all.length ? attributes(all) : "no annotations");
+  return h("span", { class: "small" }, all.length ? attributes(all, version) : "no annotations");
 }
 
 /** What a version says about the triple of a conflict (`said`): the triple with its own annotations, between which
@@ -947,7 +947,7 @@ function conflictView(merge) {
   const { base, said } = merge;
   const row = (c, i) => h("tr", {},
     h("td", {}, named(c.edge[0]), " ", h("span", { class: "mono" }, keyText(c.key, studio.prefixes)), " ", named(c.edge[1])),
-    h("td", {}, base ? side(said[0][i], base.version) : record(c.base ?? null)),
+    h("td", {}, base ? side(said[0][i], base.version) : record(c.base ?? null, ours.version)),
     h("td", {}, side(said[1][i], ours.version)),
     h("td", {}, side(said[2][i], theirs.version)),
     h("td", {}, h("fieldset", { class: "row" }, h("legend", { class: "sr" }, `Conflict ${i + 1}`),
@@ -1089,13 +1089,11 @@ function renderQuery(panel) {
           return `${plural(q.history.spans.length, "span")} across ${plural(q.history.stats.versions, "version")}.`;
         }), { id: "query-history" }) : null,
         backend.id !== "datalog"
-          ? watch
-            ? button("Stop watching", () => act(async () => { await request("stopWatch"); return "Stopped watching."; }), { id: "watch" })
-            : button(`Watch on ${S.branch}`, () => act(async () => {
-              const { text, params } = typed();
-              const w = await request("startWatch", S.branch, text, params, backend.id);
-              return `Watching ${plural(w.index.rows, "row")} on ${S.branch}: every later commit there moves the standing query.`;
-            }), { id: "watch" })
+          ? button(`Watch on ${S.branch}`, () => act(async () => {
+            const { text, params } = typed();
+            const w = await request("startWatch", S.branch, text, params, backend.id);
+            return `Watching ${plural(w.index.rows, "row")} on ${S.branch}: every later commit there moves the standing query.`;
+          }), { id: "watch" })
           : null,
       ),
     ),
@@ -1174,6 +1172,7 @@ function watchFeed(w) {
     w.error
       ? h("p", { class: "small", id: "watch-ended" }, `It fails on the data of version ${w.at}: ${describeError(w.error)}`)
       : h("p", { class: "small" }, `Standing query at version ${w.version}: ${plural(w.index.rows, "row")}. Commit on ${w.branch} to see its change feed.`),
+    w.error ? null : button("Stop watching", () => act(async () => { await request("stopWatch"); return "Stopped watching."; }), { id: "stop-watch" }),
     w.feed.length
       ? wide(table("Change feed", ["Version", "Commit", "Mode", "Added", "Removed", "Time", "Reason for rebuild"], w.feed.map((f) => [f.version, f.message, chip(f.mode, f.mode), rows(f.added, f), rows(f.removed, { ...f, version: f.from }), ms(f.ms), f.stats.reason ?? "–"]), [5]))
       : null,
@@ -1181,6 +1180,13 @@ function watchFeed(w) {
 }
 
 // ---------------------------------------------------------------- export
+
+/** What the document of an import says that its version does not have. */
+function leftOut({ version, dropped, dropped_count: count }) {
+  return h("div", { id: "import-dropped" },
+    h("p", { class: "small" }, `The import of version ${version} left out ${plural(count, "statement")} that RDF cannot express${count > dropped.length ? `, the first ${dropped.length} shown` : ""}.`),
+    h("div", { class: "scroll" }, table("Left out by the import", ["Reason", "Value", "Line", "Column"], dropped.map((d) => [d.reason.replaceAll("_", " "), h("span", { class: "literal mono" }, d.value), d.line, d.column]), [2, 3])));
+}
 
 function renderExport(panel) {
   const rec = viewed();
@@ -1213,8 +1219,12 @@ function renderExport(panel) {
       h("div", { class: "row" },
         h("label", { for: "import-format" }, "Import format"),
         choice("import-format", FORMATS.map((f) => [f.id, f.name]), "turtle"),
-        button(`Import on ${S.branch}`, () => act(async () => committed(await request("importText", S.branch, $("import-text").value, $("import-format").value))), { id: "run-import" }),
+        button(`Import on ${S.branch}`, () => act(async () => {
+          const added = await request("importText", S.branch, $("import-text").value, $("import-format").value);
+          return `${committed(added)}${added.dropped_count ? ` · ${plural(added.dropped_count, "statement")} left out` : ""}`;
+        }), { id: "run-import" }),
       ),
+      rec.dropped_count ? leftOut(rec) : null,
     ),
     out
       ? h(
@@ -1305,7 +1315,7 @@ function renderHistory(panel) {
           const version = c.kind === "removed" ? diff.old : diff.new;
           return [
             chip(c.kind, c.kind), term(subject, version), h("span", { class: "mono" }, keyText(predicate, studio.prefixes)), term(object, version),
-            c.kind === "annotated" ? [record({ attrs: c.before }), " → ", record({ attrs: c.after })] : record(c.after ?? c.before ? { attrs: c.after ?? c.before } : null),
+            c.kind === "annotated" ? [record({ attrs: c.before }, diff.old), " → ", record({ attrs: c.after }, diff.new)] : record(c.after ?? c.before ? { attrs: c.after ?? c.before } : null, version),
           ];
         })))
         : null,

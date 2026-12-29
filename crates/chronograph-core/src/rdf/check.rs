@@ -48,7 +48,7 @@ pub(crate) fn is_triple(s: &str, p: &str, o: &str) -> bool {
 }
 
 /// Whether [`Term::from_node_id`] accepts `id`. Most IDs are decided without making the term.
-fn is_term(id: &str) -> bool {
+pub(crate) fn is_term(id: &str) -> bool {
     if let Some(label) = id.strip_prefix("_:") {
         return is_blank_node_label(label);
     }

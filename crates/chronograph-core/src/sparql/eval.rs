@@ -366,7 +366,7 @@ impl<'a> Eval<'a> {
     }
 
     /// The class of an atom, then the expected matches, then the bound positions.
-    fn score(&self, atom: &Atom, bound: &[Bound], row: &Row) -> u64 {
+    pub(super) fn score(&self, atom: &Atom, bound: &[Bound], row: &Row) -> u64 {
         const MAX: u64 = (1 << 40) - 1;
         let is_bound = |t: &PTerm| match t {
             PTerm::Const(_) => true,

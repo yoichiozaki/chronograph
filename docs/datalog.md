@@ -30,6 +30,8 @@ d = cg.datalog(v1, program, policy="dynamic")
 assert d.relations() == {"exit": 1, "reach": 2, "stuck": 1}
 assert d.count("reach") == 6 and d.relation("stuck") == []
 assert d.contains("reach", ("a", "d"))
+assert d.relation("reach", ("b", None)) == [("b", "c"), ("b", "d")]    # what b reaches
+assert d.count("reach", (None, "d")) == 3
 
 g.remove_edge("b", "c")
 d2 = d.at(g.commit("v2"))
@@ -177,12 +179,20 @@ assert statements.relation("single") == [
 - **Errors.** Syntax errors, unsafe rules, arity mismatches and negation or aggregation through
   recursion raise `QuerySyntaxError` (Rust `Error::QuerySyntax`) with the position of the problem:
   a character index into the program in Python, a byte offset in Rust and a UTF-16 offset in
-  [WebAssembly](wasm.md). Unknown relations, snapshot relations and facts of the wrong arity
-  passed to `relation`, `count`, `contains` or `explain` raise `InvalidValueError`.
+  [WebAssembly](wasm.md). Unknown relations, snapshot relations and facts
+  or patterns of the wrong arity passed to `relation`, `count`, `contains` or `explain` raise `InvalidValueError`.
 - **Order.** `relation(name)` returns the facts sorted by the order of values, column by column:
   booleans, then numbers (by value; an integer before an equal float; NaNs after every other number,
   those with a negative sign first), strings (by UTF-8 bytes), lists and maps. So `min` is a NaN only
   if a group has no smaller value, and `max` is one as soon as a group of numbers has one. Results never depend on hash order or threads.
+
+- **Parts of a relation.** `relation(name, pattern)` returns only the facts that agree with the
+  pattern, in the same order, and `count(name, pattern)` their number. A pattern has a value for
+  each column, or `None` for any; values are equal as in `contains`, so `1` does not find `1.0`.
+  The facts that start with the pattern's leading values are read directly, as in a join; the values
+  after the first `None` filter them. So `("a", None)` costs what `a` has, and `(None, "a")` goes
+  through the whole relation, though only what agrees becomes a Python object. If you often ask
+  for the last column, let a rule turn the relation around.
 
 ## Evaluation
 
@@ -341,6 +351,20 @@ trees that hold the facts of the two versions and skips the nodes that they shar
 to one that `at` made from it, it costs the facts that changed and not the facts that there are. A
 version that was rebuilt shares nothing, and its facts are read.
 
+**Since when was there no way out?** `timeline` moves the index through the given descendants,
+returning one `DatalogChanges` per step. `cg.datalog_history` follows just one relation's facts
+through the [parent history](standing-queries.md#what-a-query-has-returned-query_history).
+It accepts the policy and limits of `cg.datalog` (limits apply at each version). The columns
+are numbered from `"0"`; `since` is an optional starting version ID.
+
+```python
+assert d.timeline([d2.snapshot])[0].added["stuck"] == [("a",), ("b",)]
+past = cg.datalog_history(d2.snapshot, program, "stuck", since=d.version_id)
+assert [(s.row, s.since, s.until) for s in past.spans] == [
+    (("a",), d2.version_id, None), (("b",), d2.version_id, None)
+]
+```
+
 ## Explanations
 
 `explain(name, fact)` returns `None` if the fact does not hold, and otherwise one derivation of
@@ -410,13 +434,15 @@ assert [(s["fact"], s["premises"]) for s in shared] == [((3,), [2, 1]), ((2,), [
 
 ## WebAssembly
 
-The [WebAssembly protocol](wasm.md) has an index kind and three operations:
+The [WebAssembly protocol](wasm.md) has these operations:
 
 | `op` | Fields | Result |
 |---|---|---|
 | `index` with `kind: "datalog"` | `snapshot`, `program`, `policy` ("conservative"), `max_facts`, `max_work` | `{index, kind, version, mode, policy, facts, relations: {name: count}, stats}` |
-| `index_at`, `index_read` | `index_read`: `index`, `relation`, `fact` (optional) | `{facts: [...]}` (sorted), or `{contains}` for one fact |
+| `index_at`, `index_read` | `index_read`: `index`, `relation`, and `fact`, or `pattern` (`null` for any value) and `count` (false), all optional | `{facts: [...]}` (sorted; those that agree with `pattern`), `{count}` for their number, or `{contains}` for one fact |
 | `datalog_changes` | `index`, `other`: two versions of one program | `{version, added: {name: [facts]}, removed: {name: [facts]}}` |
+| `datalog_timeline` | `index`, `snapshots` | an array of `datalog_changes` feeds |
+| `datalog_history` | `snapshot`, `program`, `relation`, `since`, `policy`, `max_facts`, `max_work` | `{columns, spans, stats}` for the facts |
 | `explain` | `index`, `relation`, `fact` | the steps above, or `null` |
 | `datalog` | `snapshot`, `program`, `max_facts`, `max_work` | `{relations: {name: [facts]}}`: a one-shot evaluation |
 
@@ -434,6 +460,9 @@ use chronograph_core::UpdatePolicy;
 let options = DatalogOptions::new().with_policy(UpdatePolicy::Dynamic).with_max_facts(1_000_000);
 let d = Datalog::build_with(&snapshot, program, options)?;   // or chronograph_core::datalog(&snapshot, program)
 let reach: Vec<Vec<Term>> = d.relation("reach")?;
+let from_a = d.relation_matching("reach", &[Some(Term::from("a")), None])?;   // count_matching()
 let moved = d.at(&later)?;                                    // stats(), mode(), explain(), contains(), count()
 let change = d.changes(&moved)?;                              // DatalogChanges { version_id, added, removed }
+let feeds = d.timeline(std::slice::from_ref(&later))?;
+let past = chronograph_core::datalog_history_with(&later, program, "reach", options, None)?;
 ```

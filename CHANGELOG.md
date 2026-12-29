@@ -1219,11 +1219,81 @@ Versioned knowledge graphs, live queries and exact optimization
 - **Ontologies, second check**: `ontology.align` can be stopped while it compares long names, and compares them in quadratic instead
   of cubic time. Another name for a datatype (`owl:sameAs`) no longer hides what follows from its literals. `explain` returns `None`
   for what the reasoner does not hold to be a triple. `Reasoner.subclasses` is new, and `superclasses` reads only its own rows (#899).
+- **Graphs in Git, second check**: a merge keeps the comments of both sides, since it tries a merge of the lines first, and it
+  merges the statements in the braces of a TriG graph one by one, too. Line ends and the byte order mark stay. If the whole file
+  has to be written anew, the command says so. Every name of a format works with `--format`, and an unknown one stops the merge. A
+  `.chrono` file that is no snapshot no longer ends `git log -p`. An unexpected error ends `merge` with 129 and not with 1, which
+  means one conflict. Write `--path=%P` in the configuration of Git: with `--path %P`, a file whose name begins with `-` stops
+  the merge (#887).
+- **WebAssembly, second check**: decisions about conflicts are checked like every other part of a request. An unknown field, a wrong
+  `kind` or a number in the place of an object is a `RequestError`; such a decision was ignored. `is_isomorphic` gives a
+  `HandleError` for `other`, as every operation does. The JavaScript wrapper has `rdfParse`, `rdfSerialize`, `sparqlQuery`,
+  `sparqlUpdate`, `sparqlQueryHistory`, `shaclValidate`, `datalog` and `linearProgram` (#908).
+- **Stops**: with 200,000 elements, an index, a linear program, an import or an export looks at least every 25 milliseconds whether it is
+  cancelled, as far as we have measured. A maximum flow took 204 (#857).
+- **The flow itself**: `MaxFlow.flow()` gives the amount on every edge that carries something. `commit_id in remote` asks a
+  `RemoteRepository` whether it has a commit. `set_weight` and `set_weights` do not write weights that stay as they are, so a version
+  shares more with its parent. In Rust, `CommitChanges::timestamp` and `time` tell an index of your own when a commit was made (#855).
+- **Small versions of a long history**: indexes and searches on a small version take time and memory for its own nodes and edges, no
+  longer for every name that the history has had. In a branch of ten nodes after an import of 100,000, `triangles` took
+  749 microseconds and takes 1.8 (#856).
+- **Ontologies that are graphs of one dataset**: `ontology.align`, `repair` and `integrate` take `left_graph` and `right_graph`: the default
+  graph, a named graph, or several that are read as one, also of one snapshot. `integrate` takes `graph`, the graph that gets the
+  result ([guide](docs/ontology.md#two-ontologies-in-one-dataset), #851).
+- **Limits for shapes, and two more variables**: `max_solutions=` of `shacl.validator` and `shacl.history` bounds what each step of a
+  SPARQL constraint may give, also when the validator follows a version; the error names the shape. Constraints may use
+  `$currentShape` and `GRAPH $shapesGraph`, so all 23 tests of the W3C for SHACL-SPARQL pass (#852).
+- **JSON-LD whose context is somewhere else**: `shacl.Shapes` takes `contexts`, `expand_context` and `rdf_direction`, and `text`, `diff` and
+  `merge` on the command line take `--contexts URL=FILE` and `--expand-context FILE`. `merge --shapes` checks snapshot files that hold
+  RDF, too, and is an error for others; before, it ignored the option (#849).
+- **Since when does this follow, and which release broke that shape?** `timeline(versions)` of `Datalog`, `ontology.Reasoner` and
+  `shacl.Validator` gives what came and went with each version. `cg.datalog_history`, `ontology.history` and `shacl.history` say from
+  which version to which each fact, triple or result was there, as `query_history` does for queries (#850).
+- **Repositories in unusual directories**: a handle notices that its repository has gone (moved, or on a volume that is no longer
+  mounted) and raises `RepositoryError`; before, `update` began a new history in the empty place and reported success. Files that
+  are read-only and rights that are missing give their own error, soon. Lock files of processes that have crashed are taken over
+  on Windows and Linux if it is certain that nobody holds them, and a writer that has lost its lock changes nothing. A `publish`
+  that is refused leaves no names behind, an upload of a commit that is there renews its age, and `desktop.ini` and `Thumbs.db` are no
+  refs. On Windows, `save` and `load` wait for each other ([semantics](docs/semantics.md#repositories), #864).
+- **Commands for repositories**: `python -m chronograph` has `init`, `refs`, `log`, `show`, `diff REPO A B`, `branch`, `compact`,
+  `import`, `export`, `clone`, `push`, `fetch` and `pull`, with `--json` for one object per line. They do what the methods of
+  `Repository` and `RemoteRepository` do ([list and an example](docs/python-api.md#repository-commands), #890).
+- **Linear programs with names, and how far a price holds**: `linear_program` takes mappings for the objective, the bounds and the
+  coefficients, whose keys are the names of the variables and constraints; `add_variable` and `add_constraint` have `name=`, and
+  `by_name()` gives the result with them. `rhs_range` and `cost_range` say, as exact fractions, how far a right-hand side or a cost
+  can move before the basis changes. A `str` among the coefficients is an unknown name now (`InvalidValueError`), no longer a
+  `TypeError`. `multicommodity_flow(..., start=earlier)` starts from the paths of an earlier result: thirty closures of a street in a
+  grid took 295 milliseconds instead of 808, one after the other (#905).
+- **How a query is answered**: `cg.explain` and `sparql.explain` show in which order the parts of a query are searched, how each finds its
+  candidates and how many there are, with `run=True` also how many each step looked at and gave, and whether a standing query of the
+  text is maintained. The plan comes from the code that runs the query. [Slow queries](docs/slow-queries.md) reads three plans and
+  makes the queries fast. In Rust `query::explain` and `sparql::explain`, in WebAssembly `query_explain` and `sparql_explain` (#862).
+- **Rules of your own for the reasoner**: `ontology.reasoner` and `ontology.history` take `rules=`, Datalog clauses that join the fixpoint of the
+  profile. What they derive counts for every question, for `explain`, `materialize` and a SHACL validator on the reasoner, and
+  `at` keeps it up to date ([guide](docs/ontology.md#rules-of-your-own)). `Datalog.relation` and `count` take a pattern and read only
+  the facts that agree with it: `d.relation("reach", ("a", None))`. `ontology.repair` and `integrate` take `max_updates`, `max_facts` and
+  `max_work`; an exact repair that needs more than 10,000 updates of the reasoner ends as a greedy one with its reason. In Rust,
+  `relation` and `rule` of an `ExplanationStep` are `Cow<'static, str>` (#904).
+- **Exact integer programs**: variables of `linear_program` and `LinearProgram` can be integers (`integers=`, `add_variable(..., integer=True)`,
+  `set_integer`). The answer is the exact optimum, `infeasible` or `unbounded`. `result.tree` proves an optimum or that there is none,
+  and `verify` checks it without the solver. `max_nodes` and `max_pivots` limit the search, and the `ConvergenceError` then has the best
+  point so far and a bound that no point can beat. This is for dozens of integer variables, not for thousands
+  ([guide](docs/linear-programming.md#integer-programs), #906).
+- **SHACL answers more**: `Validator.focus_node_counts` says how many nodes each shape has looked at, zero included, so a misspelled
+  target shows. `severity_counts` counts the results. `check(node, shape)` validates one node against any shape, `explain(result)`
+  gives the results of the shapes inside that made a value fail, and `report(details=True)` has them as `sh:detail`.
+  `shacl.Shapes` takes `imports=`, the graphs that `owl:imports` can name; nothing is fetched, and `missing_imports` has the others.
+  Reports say `sh:shapesGraphWellFormed true`. Compiled shapes keep the snapshot or the triples that they come from
+  ([guide](docs/shacl.md), #903).
 - **Playground**: the engine runs in a worker. What takes longer than a moment has a name and a button to stop it, and the history is as
-  before then. The six formats of RDF can be opened and saved (#832).
+  before then. The six formats of RDF can be opened and saved (#832). Every index of the library and standing queries can follow a
+  branch, the conflicts of a merge can be settled one by one, by a side or a value of your own, and half characters are refused where
+  they are typed (#909).
 - **Ontology Studio**: the engine runs in a worker, so a long computation can be stopped, and the history is restored. SPARQL
   queries can be watched like those in Cypher, *Over time* shows since when and until when each row of an answer was there, and
-  documents in all six formats can be imported and exported (#833).
+  documents in all six formats can be imported and exported (#833). SPARQL takes numbers and booleans as parameters, too. A watch can
+  be stopped whatever language the editor has, and be replaced with one click. An import says what it has left out, and results
+  with the severity `sh:Info` are no longer shown as violations (#907).
 - **Servers and remote repositories, second check**: `python -m chronograph serve` completes its requests on SIGTERM, Ctrl+Break and
   when the console is closed, too, and not only on Ctrl+C. A client begins with the address that has answered before, so
   `http://localhost` is no longer slow on Windows. A push whose answer was lost succeeds if its commit has arrived, also when

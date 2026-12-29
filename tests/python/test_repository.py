@@ -15,6 +15,7 @@ import os
 import pathlib
 import pickle
 import random
+import shlex
 import socket
 import struct
 import subprocess
@@ -179,6 +180,128 @@ class RepoTest(unittest.TestCase):
 
     def repo(self, name: str = "repo", **kwargs: float) -> cg.Repository:
         return cg.Repository.init(self.root / name, **kwargs)
+
+
+class RepositoryCommands(RepoTest):
+    def cli(self, *args: str, status: int = 0) -> str:
+        done = subprocess.run(
+            [sys.executable, "-m", "chronograph", *args],
+            cwd=self.root,
+            env=dict(os.environ, PYTHONIOENCODING="ascii"),
+            capture_output=True,
+            timeout=60,
+        )
+        self.assertEqual(done.returncode, status, done.stderr)
+        self.assertNotIn(b"Traceback", done.stderr)
+        return (done.stderr if status == 2 else done.stdout).decode()
+
+    def test_guide_session(self) -> None:
+        (self.root / "in.nt").write_text('<urn:s> <urn:p> "Kyoto" .\n', encoding="utf-8")
+        page = pathlib.Path(__file__).resolve().parents[2] / "docs" / "python-api.md"
+        session = page.read_text(encoding="utf-8").split("### Repository commands", 1)[1].split("```bash")[1]
+        for line in session.split("```")[0].strip().splitlines():
+            with self.subTest(line=line):
+                python, module, package, *args = shlex.split(line)
+                self.assertEqual([python, module, package], ["python", "-m", "chronograph"])
+                self.cli(*args)
+        self.assertEqual((self.root / "out.nt").read_text(encoding="utf-8"), '<urn:s> <urn:p> "Kyoto" .\n')
+        self.assertEqual(set(cg.Repository(self.root / "copy").refs()), {"main"})
+
+    def test_inspect_and_change_refs(self) -> None:
+        repo = self.repo()
+        root = cg.Graph().commit("root")
+        work = root.branch()
+        work.add_node("京都")
+        side = work.commit("side")
+        tip = cg.merge(root.branch().commit("other"), side, "京都\nmerge", timestamp=42)
+        repo.publish("main", tip, base=None)
+        self.cli("branch", "repo", "--", "-side", side.commit_id)
+        self.cli("branch", "repo", "--", "-side", root.commit_id, status=1)
+        self.cli("branch", "--delete", "repo", "--", "-side", root.commit_id, status=1)
+        self.assertEqual(repo.get_ref("-side"), side.commit_id)
+        self.assertEqual(json.loads(self.cli("show", "--json", "repo", "--", "-side"))["nodes"], 1)
+        first, parent = self.cli("log", "repo", tip.commit_id, "--json", "--limit", "2").splitlines()
+        self.assertEqual(json.loads(first)["merged"], side.commit_id)
+        self.assertEqual(json.loads(first)["timestamp"], 42)
+        self.assertEqual(json.loads(parent)["message"], "other")
+        self.assertIn("京都", self.cli("log", "repo", "main"))
+        self.assertEqual(self.cli("log", "repo", "main", "--limit", "0"), "")
+        self.cli("log", "repo", "main", "--limit", "-1", status=2)
+        self.assertIn("commit IDs", self.cli("compact", "repo", "main", status=2))
+        self.cli("compact", "repo", "main", "--y", status=2)
+        self.assertEqual(repo.get_ref("main"), tip.commit_id)
+        self.cli("compact", "repo", "main", "--yes")
+        self.assertIsNone(repo.checkout("main").parent())
+        self.cli("branch", "--delete", "repo", "--", "-side")
+        self.assertIsNone(repo.get_ref("-side"))
+        self.cli("refs", "gone", status=1)
+        self.assertFalse((self.root / "gone").exists())
+
+    def test_import_export_and_diff(self) -> None:
+        repo = self.repo()
+        for name in ("a", "b"):
+            (self.root / f"{name}.nt").write_text(f'<urn:s> <urn:p> "{name}" .\n', encoding="utf-8")
+            self.cli("import", "repo", "main", f"{name}.nt")
+            self.cli("export", "repo", "main", f"{name}.chrono")
+        old = repo.checkout("main").parent()
+        assert old is not None
+        self.assertEqual(rdf.serialize(old, "ntriples"), '<urn:s> <urn:p> "a" .\n')
+        self.assertEqual(self.cli("show", "repo", "main", "--text"), self.cli("text", "b.chrono"))
+        self.assertEqual(
+            self.cli("diff", "repo", old.commit_id, "main", status=1),
+            self.cli("diff", "a.chrono", "b.chrono", status=1),
+        )
+        before = repo.get_ref("main")
+        self.cli("import", "repo", "main", "a.chrono")
+        tip = repo.checkout("main")
+        parent = tip.parent()
+        assert parent is not None
+        self.assertEqual(parent.commit_id, before)
+        self.assertEqual(tip.to_bytes(), old.to_bytes())
+        dated = old.branch().commit("京都", timestamp=47)
+        cg.save(dated, self.root / "dated.chrono")
+        self.cli("import", "repo", "main", "dated.chrono")
+        self.assertEqual(repo.checkout("main").to_bytes(), dated.to_bytes())
+
+    def test_bad_document_does_not_empty_a_ref(self) -> None:
+        repo = self.repo()
+        tip = repo.publish("main", rdf.parse('<urn:s> <urn:p> "value" .', "ntriples"), base=None)
+        (self.root / "empty.jsonld").touch()
+        self.cli("import", "repo", "main", "empty.jsonld", status=2)
+        self.assertEqual(repo.get_ref("main"), tip.commit_id)
+
+    def test_http(self) -> None:
+        repo = self.repo()
+        repo.publish("main", cg.Graph().commit(), base=None)
+        with repo.serve(token="test") as server, mock.patch.dict(os.environ, CHRONOGRAPH_TOKEN="test"):
+            with mock.patch.dict(os.environ, EMPTY=""):
+                self.cli("clone", server.url, "copy", "--token-env", "EMPTY", status=2)
+            self.cli("clone", server.url, "copy")
+            old = repo.get_ref("main")
+            with repo.transaction("main") as work:
+                work.add_node("a")
+            self.cli("fetch", "copy", server.url)
+            copy = cg.Repository(self.root / "copy")
+            self.assertEqual(copy.get_ref("main"), old)
+            self.assertIn(repo.checkout("main").commit_id, copy)
+            self.cli("pull", "copy", server.url, "main")
+            self.cli("branch", "copy", "second")
+            self.cli("push", "copy", server.url, "second", "--token-env", "CHRONOGRAPH_TOKEN")
+            self.assertEqual(repo.get_ref("second"), repo.get_ref("main"))
+
+    def test_closed_pipe(self) -> None:
+        repo = self.repo()
+        repo.publish("main", cg.Graph().commit(), base=None)
+        reader, writer = os.pipe()
+        os.close(reader)
+        with os.fdopen(writer, "wb") as pipe:
+            done = subprocess.run(
+                [sys.executable, "-m", "chronograph", "refs", str(repo.path)],
+                stdout=pipe,
+                stderr=subprocess.PIPE,
+                timeout=60,
+            )
+        self.assertEqual((done.returncode, done.stderr), (0, b""))
 
 
 class CommitIds(RepoTest):
@@ -1651,6 +1774,44 @@ class GarbageCollection(RepoTest):
                     handle.load(commit)
         # The same history can be stored again and has the same ID.
         self.assertEqual(repo.publish("trial", tip, base=None).commit_id, trial)
+
+    def test_a_reader_sees_what_another_handle_has_collected(self) -> None:
+        reader = self.repo()
+        g = cg.Graph()
+        g.add_node("a")
+        base = reader.publish("main", g.commit("base"), base=None).commit_id
+        g.add_node("b")
+        trial = reader.publish("trial", g.commit("trial"), base=None).commit_id
+        unknown = "0" * 64
+        with reader.serve(token="k") as server:
+            remote = cg.RemoteRepository(server.url, token="k")
+
+            def look() -> list[list[bool]]:
+                commits = (base, trial, unknown)
+                found = [[commit in place for commit in commits] for place in (reader, remote)]
+                self.assertEqual(found[0], [object_file(reader, commit).is_file() for commit in commits])
+                return found
+
+            self.assertEqual(look(), [[True, True, False]] * 2)
+            other = cg.Repository(reader.path)
+            other.update_ref("trial", None, expected=trial)
+            self.assertEqual(look(), [[True, True, False]] * 2)
+            self.assertEqual(other.gc(min_age_seconds=0).removed, [trial])
+            self.assertEqual(look(), [[True, False, False]] * 2)
+            # The reader keeps what it has in memory, and can store it again.
+            again = reader.load(trial)
+            self.assertTrue(again.has_node("b"))
+            self.assertEqual(look(), [[True, False, False]] * 2)
+            self.assertEqual(reader.store(again), trial)
+            self.assertEqual(look(), [[True, True, False]] * 2)
+
+            for key in (None, 7, "main", base[:-1], base.encode()):
+                self.assertNotIn(key, reader)
+                self.assertNotIn(key, remote)
+            with self.assertRaisesRegex(cg.RepositoryError, "token"):
+                self.assertNotIn(base, cg.RemoteRepository(server.url))
+        with self.assertRaises(cg.RepositoryError):
+            self.assertNotIn(base, cg.RemoteRepository(server.url, timeout=2))
 
     def test_collections_follow_the_documented_rules(self) -> None:
         rng = random.Random(443)

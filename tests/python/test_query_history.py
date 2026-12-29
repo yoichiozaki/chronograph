@@ -6,9 +6,11 @@ import pickle
 import random
 import unittest
 from collections import Counter
+from collections.abc import Callable
+from typing import Any
 
 import chronograph as cg
-from chronograph import sparql
+from chronograph import ontology, shacl, sparql
 
 BOSSES = "MATCH (e {name: $name})-[:REPORTS_TO]->(boss) RETURN boss.name AS boss"
 
@@ -32,6 +34,51 @@ def company() -> cg.Snapshot:
 
 
 class QueryHistories(unittest.TestCase):
+    def test_rules_entailments_and_violations(self) -> None:
+        g = cg.Graph(directed=True, multigraph=True)
+        sparql.update(g, "INSERT DATA { GRAPH <urn:g> { <urn:a> <urn:p> <urn:b> } }")
+        first = g.commit(timestamp=1)
+        sparql.update(g, "DELETE DATA { GRAPH <urn:g> { <urn:a> <urn:p> <urn:b> } }")
+        second = g.commit(timestamp=2)
+        sparql.update(g, "INSERT DATA { GRAPH <urn:g> { <urn:a> <urn:p> <urn:c> } }")
+        last = g.commit(timestamp=3)
+        program = "pairs(X, Y) :- edge(X, Y)."
+        shapes = shacl.Shapes("""
+            @prefix sh: <http://www.w3.org/ns/shacl#> .
+            <urn:s> sh:targetNode <urn:a> ; sh:path <urn:p> ; sh:minCount 1 .
+        """)
+
+        def check_timeline(build: Callable[[cg.Snapshot], Any]) -> None:
+            start, mid, end = map(build, (first, second, last))
+            self.assertEqual(
+                start.timeline(iter([second, second, last])),
+                [start.changes(mid), mid.changes(mid), mid.changes(end)],
+            )
+            with self.assertRaisesRegex(cg.LineageError, first.version_id):
+                start.timeline([last, first])
+
+        check_timeline(lambda s: cg.datalog(s, program))
+        check_timeline(lambda s: ontology.reasoner(s, "rdfs", graph="urn:g"))
+        check_timeline(lambda s: shacl.validator(s, shapes, graph="urn:g"))
+
+        facts = cg.datalog_history(last, program, "pairs", since=second.version_id)
+        self.assertEqual(facts.columns, ("0", "1"))
+        self.assertEqual([(s.row, s.since_time) for s in facts.spans], [(("urn:a", "urn:c"), 3)])
+        triples = ontology.history(last, "rdfs", predicate="urn:p", object="urn:b", graph="urn:g")
+        self.assertEqual(triples.columns, ("subject", "predicate", "object"))
+        self.assertEqual([(s.row, s.until_time) for s in triples.spans], [(("urn:a", "urn:p", "urn:b"), 2)])
+        rule = "t(Y, <urn:back>, X) :- t(X, <urn:p>, Y)."
+        back = ontology.history(last, "rdfs", predicate="urn:back", graph="urn:g", rules=rule)
+        self.assertIn((("urn:b", "urn:back", "urn:a"), 2), [(s.row, s.until_time) for s in back.spans])
+        with self.assertRaisesRegex(cg.QuerySyntaxError, "node"):
+            ontology.history(last, rules="node(X) :- t(X, _, _).")
+        violations = shacl.history(last, shapes, graph="urn:g", policy="dynamic")
+        self.assertEqual(violations.columns, ("result",))
+        (span,) = violations.spans
+        self.assertIsInstance(span.row[0], shacl.ValidationResult)
+        self.assertEqual(span.row, tuple(shacl.validator(second, shapes, graph="urn:g").results))
+        self.assertEqual((span.since_time, span.until_time), (2, 3))
+
     def test_every_row_has_the_versions_that_have_it(self) -> None:
         now = company()
         history = cg.query_history(now, BOSSES, {"name": "Ann"})

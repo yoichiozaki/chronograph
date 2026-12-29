@@ -84,7 +84,7 @@ assert width >= alg.clique_number(club) - 1
 - **Errors.** `NodeNotFoundError` for unknown IDs, `GraphKindError` for the wrong graph kind,
   `NotConnectedError` (a `ValueError`) when a measure needs a connected graph,
   `ConvergenceError` (a `RuntimeError`) when an iteration does not converge within its budget or an
-  exact optimization needs more than `max_pivots`, and `InvalidValueError` for invalid parameters or a graph without nodes where the result is
+  exact optimization needs more than `max_pivots` or `max_nodes`, and `InvalidValueError` for invalid parameters or a graph without nodes where the result is
   undefined. Exact exponential algorithms refuse inputs beyond their documented size limit with
   `InvalidValueError` instead of running for hours. Functions that work on a dense matrix (`n^2`
   numbers, 80 GB for 100,000 nodes) raise `LimitExceededError` before they start if the system has no
@@ -128,7 +128,7 @@ Notation below: `n` nodes, `m` edges, `k` the size of a chosen subset, `Δ` the 
 
 | Function | Method | Cost |
 |---|---|---|
-| `bfs`, `dfs` | Versioned-API traversals (also `chronograph.bfs`/`dfs`) on the persistent adjacency, not the compressed view | `O(N + n h + m)` ([dense marks and trie walks](algorithms.md#traversals)) |
+| `bfs`, `dfs` | Versioned-API traversals (also `chronograph.bfs`/`dfs`) on the persistent adjacency, not the compressed view | `O(n h + m)` ([marks and trie walks](algorithms.md#traversals)) |
 | `bfs_edges`, `bfs_layers`, `bfs_predecessors`, `bfs_successors` | Breadth-first search with NetworkX's `depth_limit`, `reverse` and multi-source semantics | `O(n + m)` |
 | `dfs_edges`, `dfs_preorder_nodes`, `dfs_postorder_nodes`, `dfs_predecessors`, `dfs_successors` | Iterative depth-first search (NetworkX depth semantics: a start node is always expanded, so `depth_limit=0` gives what 1 gives) | `O(n + m)` |
 | `descendants`, `ancestors`, `has_path`, `node_connected_component` | Reachability | `O(n + m)` |
@@ -137,7 +137,7 @@ Notation below: `n` nodes, `m` edges, `k` the size of a chosen subset, `Δ` the 
 
 | Function | Method | Cost |
 |---|---|---|
-| `shortest_path`, `shortest_path_length` | Dijkstra on a binary heap with a push per strict improvement (`weighted=False`: BFS), early exit at the target. A weighted `shortest_path` reads the [persistent adjacency](#compressed-adjacency-rust) | `O((n + m) log n)`, for a weighted `shortest_path` `O(bound)` more; BFS `O(n + m)` |
+| `shortest_path`, `shortest_path_length` | Dijkstra on a binary heap with a push per strict improvement (`weighted=False`: BFS), early exit at the target. A weighted `shortest_path` reads the [persistent adjacency](#compressed-adjacency-rust) | `O((n + m) log n)`; BFS `O(n + m)` |
 | `single_source_shortest_path_length`, `single_target_shortest_path_length`, `multi_source_shortest_path_length` | One search, with `cutoff` | `O((n + m) log n)`; BFS `O(n + m)` |
 | `single_source_shortest_path` | One search, then every path built from the tree | the search + the total path length `L` (`Θ(n^2)` on a path graph) |
 | `bidirectional_dijkstra` | Bidirectional Dijkstra | `O((n + m) log n)` |
@@ -418,9 +418,9 @@ arithmetic before they return, and which `verify` of the result checks again; se
 
 | Function | Method | Cost |
 |---|---|---|
-| `LinearProgram`, `LinearProgramBasis` | A program to change (`set_cost`, `set_bounds`, `set_rhs`, `add_variable`, `add_constraint`) and to solve again from the basis of an earlier result ([scenarios](linear-programming.md#scenarios)); the answers are those of `linear_program` | the pivots from that basis to an optimal one, and the exact check |
-| `linear_program` | Dual and primal simplex in floating point for a basis, whose exact solution proves the answer or leads to another one; the exact simplex continues where that gets stuck (Bland's rule after degenerate runs); returns a `LinearProgramResult` with duals, Farkas multipliers or an unbounded ray | simplex pivots on a sparse LU; exact work grows with the size of the numbers |
-| `multicommodity_flow` | Maximum total, maximum concurrent or minimum-cost flow of several commodities through shared capacities (the weights), by path column generation from the paths of a multiplicative-weights method, with exact pricing at the end; returns a `MulticommodityFlowResult` with edge lengths and potentials as certificate. One commodity gives `maximum_flow_value` exactly | one master problem and one Dijkstra search per source and round |
+| `LinearProgram`, `LinearProgramBasis` | A program to change (`set_cost`, `set_bounds`, `set_integer`, `set_rhs`, `add_variable`, `add_constraint`) and to solve again from the basis of an earlier result ([scenarios](linear-programming.md#scenarios)); variables and constraints can have [names](linear-programming.md#names); the answers are those of `linear_program` | the pivots from that basis to an optimal one, and the exact check |
+| `linear_program` | Dual and primal simplex in floating point for a basis, whose exact solution proves the answer or leads to another one; the exact simplex continues where that gets stuck (Bland's rule after degenerate runs); returns a `LinearProgramResult` with duals, Farkas multipliers or an unbounded ray, and with [`rhs_range` and `cost_range`](linear-programming.md#how-far-a-price-holds) on request. With `integers`, [branch and bound](linear-programming.md#integer-programs) on it, with a tree of certificates | simplex pivots on a sparse LU; exact work grows with the size of the numbers. With integers, that for each node, whose number can grow exponentially |
+| `multicommodity_flow` | Maximum total, maximum concurrent or minimum-cost flow of several commodities through shared capacities (the weights), by path column generation from the paths of a multiplicative-weights method, with exact pricing at the end; returns a `MulticommodityFlowResult` with edge lengths and potentials as certificate. One commodity gives `maximum_flow_value` exactly. `start` takes the paths of an [earlier result](linear-programming.md#a-flow-from-an-earlier-result) | one master problem and one Dijkstra search per source and round |
 
 ## Communities
 
@@ -589,8 +589,10 @@ except those of the versioned API; `linear_sum_assignment` and the generators ta
 - `bfs`, `dfs`, a weighted `shortest_path`, `strongly_connected_components`, `topological_sort`,
   `minimum_spanning_forest`, `bridges`, `articulation_points` and `dominator_tree` read the
   persistent adjacency. A single query on a new version so costs no view, but every call fills arrays
-  with a slot for each handle below the version's [`bound`](algorithms.md), which is larger than `n`
-  if the version uses few of its lineage's IDs: `O(bound)` time and memory on top of the costs above.
+  with a value for each node, `O(n + m)` time and memory. Like the index of the view, they do not
+  grow with the IDs of a lineage of which the version uses few
+  ([scratch arrays](algorithms.md#algorithms-correctness-and-complexity)); each adjacency entry
+  then costs a binary search among the `n` nodes.
 - `pagerank` and `label_propagation` make arrays of their own in ID order on every call, in the time
   that building the view takes.
 

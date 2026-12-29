@@ -282,6 +282,11 @@ export class Chronograph {
   query(snapshot, query, params = {}, max_rows) {
     return this.call("query", { snapshot, query, params, max_rows });
   }
+  /** How `query` is answered: its `steps`, whether a standing query of it is `maintained`, the `reason` if
+   * not, and the plan as `text`. The query does not run, unless `run` is true: then the steps have counts. */
+  explain(snapshot, query, params = {}, run = false, max_rows) {
+    return this.call("query_explain", { snapshot, query, params, run, max_rows });
+  }
   /** The rows that `query` has had along the history of `snapshot`, from the version `since` (its
    * beginning if omitted): `spans`, each with its `row`, the version `since` which it is there and the
    * version `until` which it was (null if it still is), and their times. */
@@ -291,6 +296,30 @@ export class Chronograph {
   /** The new version, with what `query` returns for the statement and with `counters` of its changes. */
   execute(parent, query, params = {}, message = "", timestamp, max_rows) {
     return this.call("execute", { parent, query, params, message, timestamp, max_rows });
+  }
+  rdfParse(data, format, options = {}) {
+    return this.#request({ op: "rdf_parse", data, format }, options);
+  }
+  rdfSerialize(snapshot, format = "turtle", options = {}) {
+    return this.#request({ op: "rdf_serialize", snapshot, format }, options);
+  }
+  sparqlQuery(snapshot, query, params = {}, options = {}) {
+    return this.#request({ op: "sparql_query", snapshot, query, params }, options);
+  }
+  sparqlUpdate(parent, update, params = {}, options = {}) {
+    return this.#request({ op: "sparql_update", parent, update, params }, options);
+  }
+  sparqlQueryHistory(snapshot, query, params = {}, since, options = {}) {
+    return this.#request({ op: "sparql_query_history", snapshot, query, params, since }, options);
+  }
+  shaclValidate(data, options = {}) {
+    return this.#request({ op: "shacl_validate", data }, options);
+  }
+  datalog(snapshot, program, options = {}) {
+    return this.#request({ op: "datalog", snapshot, program }, options);
+  }
+  linearProgram(objective, constraints = [], options = {}) {
+    return this.#request({ op: "linear_program", objective, constraints }, options);
   }
   run(snapshot, algorithm, args = {}) {
     return this.call("run", { snapshot, algorithm, args });
