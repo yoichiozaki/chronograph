@@ -2977,6 +2977,52 @@ fn what_a_node_has_lost_does_not_come_back_with_an_answer() {
     }
 }
 
+/// A merge has left a road out that one side had closed and the other one had rebuilt. On a base without one of its
+/// ends, the road is in question once more. What the caller says about it now is what comes out.
+#[test]
+fn an_answer_about_an_edge_stands_where_its_end_comes_back_with_it() {
+    let version = |on: &Snapshot, edit: &dyn Fn(&mut Graph)| {
+        let mut g = on.branch();
+        edit(&mut g);
+        g.commit("")
+    };
+    let base = version(&Graph::undirected().commit(""), &|g| {
+        g.add_nodes(["depot", "mall", "shop"]).unwrap();
+        g.add_edges([("depot", "shop", 1), ("depot", "mall", 2)])
+            .unwrap();
+        g.set_node_attr("depot", "name", "North").unwrap();
+    });
+    let closed = version(&base, &|g| g.remove_edge("depot", "shop").unwrap());
+    let rebuilt = version(&base, &|g| g.set_weight("depot", "shop", 5).unwrap());
+    let merged = merge_with(&closed, &rebuilt, "", None, ours()).unwrap();
+    assert!(!merged.has_edge("depot", "shop"));
+    let without = version(&base, &|g| g.remove_node("depot").unwrap());
+    for (answer, weight) in [
+        (Resolution::Weight(Some(9)), Some(9)),
+        (Resolution::Theirs, Some(5)),
+        (Resolution::Ours, None),
+    ] {
+        let mut asked = Vec::new();
+        let rule = MergeOptions::new().with_resolver(|conflict| {
+            asked.push(conflict.clone());
+            Ok(answer.clone())
+        });
+        let moved = rebase_with(&merged, &without, rule).unwrap();
+        assert!(
+            matches!(
+                &asked[..],
+                [Conflict::Edge {
+                    theirs: Some(5),
+                    ..
+                }]
+            ),
+            "{asked:?}"
+        );
+        assert_eq!(moved.weight("depot", "shop").ok(), weight, "{answer:?}");
+        assert_eq!(moved.has_node("depot"), weight.is_some(), "{answer:?}");
+    }
+}
+
 /// Something that the merge has brought back from the merged version is in question if the others have something
 /// else there by now, also where it was in no conflict itself.
 #[test]

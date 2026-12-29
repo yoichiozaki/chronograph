@@ -1214,7 +1214,8 @@ fn crossed_history(rng: &mut Rng, foreign: bool) -> (History, usize) {
 
 impl History {
     /// What a merge of several versions says does not depend on whether somebody has made it: the ones of
-    /// exactly the versions `best` that `a` or `b` contains say it, too, if their nodes are implied.
+    /// exactly the versions `best` that `a` or `b` contains say it, too, if their nodes are implied. (One can come
+    /// out like that by the other rule only, while this one has a conflict and keeps the same.)
     fn check_base(&self, best: &[usize], a: usize, b: usize) {
         let common: BTreeSet<usize> = &self.0[a].holds & &self.0[b].holds;
         for m in self.0[a].holds.union(&self.0[b].holds).copied() {
@@ -1227,7 +1228,9 @@ impl History {
             for t in made.facts.keys().chain(known) {
                 if self.base_fact(best, t) != (self.fact(m, t), false) {
                     let implied = self.again(m, Nodes::Implied);
-                    assert_ne!(implied.content, made.content, "{best:?} in {m}: {t:?}");
+                    let is_implied =
+                        implied.conflicts.is_empty() && implied.content == made.content;
+                    assert!(!is_implied, "{best:?} in {m}: {t:?}");
                 }
             }
         }

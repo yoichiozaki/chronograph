@@ -709,13 +709,21 @@ impl Making<'_, '_> {
         let keys = attrs.into_iter().flatten().flat_map(|attrs| attrs.keys());
         for key in keys.collect::<BTreeSet<_>>() {
             let part = (of.clone(), Some(key.clone()));
-            let value = match self.again.carried(&part, knows)? {
+            let value = match self.carried(&part, knows)? {
                 Some(Held::Value(value)) => Some(value),
                 _ => None,
             };
             self.out.values.insert((of.clone(), key.clone()), value);
         }
         Ok(())
+    }
+
+    /// [`Again::carried`], unless the caller has just decided about this value itself.
+    fn carried(&self, part: &Part, knows: bool) -> Result<Option<Held>> {
+        match self.again.answers.current.values.contains(part) {
+            true => Ok(held(&self.now, part)),
+            false => self.again.carried(part, knows),
+        }
     }
 
     /// Gives a node that comes back its attributes and its edges.
@@ -741,7 +749,7 @@ impl Making<'_, '_> {
     /// Gives an edge that comes back its weight and its attributes.
     fn link(&mut self, ends: &Pair, knows: bool) -> Result<()> {
         let of = edge(ends);
-        if let Some(Held::Weight(weight)) = self.again.carried(&(of.clone(), None), knows)? {
+        if let Some(Held::Weight(weight)) = self.carried(&(of.clone(), None), knows)? {
             self.out.weights.insert(ends.clone(), Some(weight));
             let knows = knows && self.again.other()?.has(&of);
             self.give(&of, knows)?;

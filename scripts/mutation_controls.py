@@ -2720,6 +2720,14 @@ MUTATIONS = [
         target="merge_rules",
     ),
     Mutation(
+        "an answer about an edge is overruled by what a merge that is made again had made of it",
+        AGAIN,
+        "        match self.again.answers.current.values.contains(part) {",
+        "        match self.again.answers.current.values.contains(part) && false {",
+        "an_answer_about_an_edge_stands_where_its_end_comes_back_with_it",
+        target="merge_rules",
+    ),
+    Mutation(
         "an answer brings back what the new base of a merge that is made again has taken away",
         AGAIN,
         "            .extend(again.wanted(true).map(|(id, _)| id.clone()));",
