@@ -4539,6 +4539,52 @@ fn json_results_escape_control_characters_and_line_separators() {
 }
 
 #[test]
+fn dates_without_a_time_zone_are_sorted_as_if_in_utc() {
+    let s = parse("", Format::Turtle);
+    // In this order, although `<` leaves the ones without a time zone open.
+    let sorted = [
+        "'-0001-12-31T23:59:59Z'^^xsd:dateTime",
+        "'1969-12-31T23:59:59.9Z'^^xsd:dateTime",
+        "'2024-03-01T00:30:00+01:00'^^xsd:dateTime",
+        "'2024-02-29T23:30:00.05'^^xsd:dateTime",
+        "'2024-02-29T23:30:00.5Z'^^xsd:dateTime",
+        "'2024-02-29T23:30:01'^^xsd:dateTime",
+        "'2024-02-29T23:00:00-01:00'^^xsd:dateTime",
+        "'2024-03-01T00:00:00.000000000000000000000001'^^xsd:dateTime",
+    ];
+    let days = [
+        "'1969-12-31'^^xsd:date",
+        "'2024-02-29+01:00'^^xsd:date",
+        "'2024-02-29'^^xsd:date",
+        "'2024-02-29-01:00'^^xsd:date",
+        "'2024-03-01Z'^^xsd:date",
+    ];
+    for expected in [&sorted[..], &days[..]] {
+        let rows: Vec<String> = (0..expected.len())
+            .map(|i| i * 3 % expected.len())
+            .map(|i| format!("({} {i})", expected[i]))
+            .collect();
+        let q = format!(
+            "PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+             SELECT ?i {{ VALUES (?x ?i) {{ {} }} }} ORDER BY ?x",
+            rows.join(" ")
+        );
+        let r = sparql::query(&s, &q, &QueryOptions::default()).unwrap();
+        let order: Vec<String> = r
+            .to_json()
+            .unwrap()
+            .split("\"value\":\"")
+            .skip(1)
+            .map(|v| v.split('"').next().unwrap().to_owned())
+            .collect();
+        let numbers: Vec<String> = (0..expected.len()).map(|i| i.to_string()).collect();
+        assert_eq!(order, numbers);
+    }
+    let open = "'2024-02-29T23:30:01'^^xsd:dateTime < '2024-02-29T23:00:00-01:00'^^xsd:dateTime";
+    assert_eq!(value(&s, open), "-");
+}
+
+#[test]
 fn results_have_a_json_form() {
     let s = parse(
         "<http://example.org/a> <http://example.org/p> \"q\\\"uote\"@en , _:b1 , \"1.5\"^^<http://www.w3.org/2001/XMLSchema#decimal> .",
