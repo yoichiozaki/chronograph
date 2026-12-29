@@ -3820,3 +3820,23 @@ order.
      pass as queries if we followed 1.1. We read 1.2 as well, with one parser for both, so its rule holds. It is also the
      safer one: an escaped quotation mark cannot end a string. Turtle has the same rule. Rejected: a parser that asks for the
      version first, for a spelling that we have not seen anybody use.
+125. **Where RDFC-1.0 leaves a choice, the content decides (0.5, #753).** The standard tries every order of blank nodes that
+     look the same and keeps the first of the smallest result. Two orders can have the same result by its rules and still
+     label different nodes, and which one came first depended on the labels in the file. So isomorphic data could have two
+     digests. Of such orders we take the one whose list of numbered quads is the smallest. Nothing changes where the standard
+     decides, and its tests pass as before. In the other cases, which need blank nodes that are symmetric in one respect and
+     not in another, another program may choose differently; the standard does not say which of them is right. Rejected: to
+     leave it, because a digest that depends on labels is what canonical forms are there to avoid.
+126. **`AND` and `OR` stop when the result is certain (0.5, #787).** `WHERE n.y <> 0 AND n.x / n.y > 1` is how everybody guards a
+     division, and Neo4j documents that it works. To check both operands of every row, which would find more mistakes, broke
+     it. What can be found without a row is found before the statement runs: a number, a text, a list or a map that is written
+     as an operand of a logical operator is an error, also where no row would have come that far. An operand from the data is
+     checked when it is needed.
+127. **Two naive interpreters judge the query languages (0.5).** The W3C tests and the TCK have one question for each rule. The
+     mistakes that reviewers found (#750, #752, #787) needed two rules at once. So `tests/python/_sparql_model.py` and
+     `_cypher_model.py` evaluate queries as the text of the standard, or of our own guide, says it, with nested loops, and random
+     queries on random data must have the same answers. They know nothing of the engine, not even its parser: the generator
+     makes a tree, and writes the text from it. Before they came into the repository they had agreed in 146,000 cases of
+     SPARQL and 114,000 of Cypher: a query on a graph, or on every version of a history. CI runs a few thousand;
+     `CHRONOGRAPH_PROPTEST_SEED` and `CHRONOGRAPH_PROPTEST_CASES` make it another sample, or a larger one. Rejected: a comparison with another engine alone, because each of them has rules of its
+     own exactly where the questions are difficult.

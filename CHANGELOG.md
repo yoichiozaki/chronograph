@@ -1109,9 +1109,37 @@ Versioned knowledge graphs, live queries and exact optimization
   and `quotient_graph` names the empty block. `treewidth_exact` no longer takes quadratic time for many components, and may
   return other bags if there are several. Coloring by independent sets takes `O(n²)` on a complete graph, and
   `could_be_isomorphic` and `k_clique_communities` do not keep every maximal clique (#781).
+- **RDF**: a space beyond ASCII where no space may stand is an `RdfSyntaxError`; it raised a `PanicException`. The canonical
+  form no longer depends on the labels of blank nodes where RDFC-1.0 leaves a choice, so digests of such data, which are rare,
+  can differ from those of earlier versions ([why](docs/decisions.md), #753).
+- **Cypher, numbers and patterns**: the smallest integer modulo `-1` is 0, `round(0.49999999999999994)` is 0, and a decimal
+  number beyond the range of a float is an error. `*2..1` matches nothing, `<-->` is either direction, a doubled backtick
+  stands for one, and a list may begin with a comparison by `IN`. A number, a text, a list or a map that is written as an
+  operand of `AND`, `OR`, `XOR` or `NOT` is an error before the statement runs. `ORDER BY` accepts an `EXISTS { }` that
+  `RETURN DISTINCT` returns (#787).
+- **Indexes keep within their work budgets**: those of triangles and of strong components rebuild before an update costs more,
+  the one of dominators no longer rebuilds for a change that it skips, and weak connectivity searches in the order of the
+  IDs, so the direction of an arc does not decide whether it rebuilds. Shortest paths share the blocks that a change has
+  restored. The counters are as documented (#763, #768).
+- **Static algorithms take the time that their documentation says**: components, traversals, condensation, planarity, triadic
+  census, link prediction, sweep cuts, tours and lowest common ancestors no longer sort or scan the graph once more for each
+  part. `preferential_attachment` is right with degrees above 65,535 in WebAssembly, too (#783).
+- **Edge lists**: an item of `from_edges` that is a text, a `set` or a mapping is a `TypeError`; `"ab"` was the edge from `a`
+  to `b`. The first wrong item is the one that the error is about. `default_weight` is checked also if no edge uses it, in
+  `from_networkx` as well (#757).
+- **SHACL and Datalog**: `sh:flags` is checked also without `sh:pattern`, and shapes may be RDF/XML in UTF-16. The reason of a
+  conservative rebuild names the smallest of the removed labels, whatever their order (#756).
+- **WebAssembly**: JSON-LD contexts may have terms such as `$int`, and `3n` and `Infinity` are refused where `3` is.
+  `linear_program` and `multicommodity_flow` refuse integers written as `"+5"`, `"01"` or `"-0"` (#774).
+- **Site and examples**: the Ontology Studio runs or commits any text of SPARQL, whichever example was chosen before. In
+  `examples/constellation.py` a city has a distance to itself and to its antipode, and storms count the cities that were cut
+  off before. The playground does not animate if reduced motion is asked for (#775).
 - **New in 0.5 and corrected before its release**: which literals differ where `owl:differentFrom` has another name (#754);
   conflicts of greedy repairs are minimal, and a taxonomy has no terms of RDF, RDFS, OWL and XSD (#755); linear programs and
-  flow networks beyond the limits of their positions are errors (#761).
+  flow networks beyond the limits of their positions are errors (#761); a merged snapshot file keeps the timestamp of the
+  current one (#757). In JSON-LD, a relative base may have a colon in its path, compound literals keep their index, `null` and
+  arrays in a `@set` are what they are outside, values between the nodes of `@included` are ignored, native integers beyond
+  the range of a double stay strings (#812), and a mistake in `expand_context` is reported at the place that needs it (#774).
 
 ## 0.4.0 — unreleased
 

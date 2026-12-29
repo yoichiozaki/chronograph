@@ -576,3 +576,7 @@ runner fails when a listed scenario passes, or fails for another reason, or anot
 | the grouping rules above accept expressions that the TCK rejects | 4 |
 | type errors are raised when a row reaches the expression, not before the statement runs | 4 |
 | `split()` is not supported | 1 |
+
+A scenario tests one rule. How rules work together is tested with random queries: a second interpreter does what this page
+says, with nested loops and nothing else, and [must give the same rows](verification.md#test-inventory)
+(`tests/python/test_cypher_model.py`).
