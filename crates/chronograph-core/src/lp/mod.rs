@@ -1545,6 +1545,11 @@ impl LpSolution {
         let ticker = Ticker::new();
         for (j, r) in self.ray.iter().enumerate() {
             ticker.tick();
+            if lp.integer[j] && !r.is_integer() {
+                return Err(format!(
+                    "the ray step for variable {j} = {r} is not an integer"
+                ));
+            }
             if (r.is_positive() && lp.upper[j].is_some())
                 || (r.is_negative() && lp.lower[j].is_some())
             {

@@ -1188,6 +1188,20 @@ def check_tree(
 
 
 class IntegerPrograms(HighsTestCase):
+    def test_a_ray_must_keep_new_integer_variables_integral(self) -> None:
+        lp = alg.LinearProgram([-1, 0], [([2, -1], "==", 0)])
+        old = lp.solve()
+        self.assertTrue(old.verify(lp))
+        lp.set_integer(0, True)
+        fresh = lp.solve()
+        for result in (old, pickle.loads(pickle.dumps(old))):
+            self.assertEqual(result.ray, [Fraction(1, 2), 1])
+            with self.assertRaisesRegex(cg.InvalidValueError, "ray.*variable 0.*not an integer"):
+                result.verify(lp)
+        for result in (fresh, pickle.loads(pickle.dumps(fresh))):
+            self.assertEqual(result.ray, [1, 2])
+            self.assertTrue(result.verify(lp))
+
     def random_program(self, rng: random.Random) -> tuple[list[Fraction], list[Row], list[Bound], bool, int]:
         """A program whose first variables, as many as the last number says, are integers with bounds."""
         n = rng.randint(2, 4)
