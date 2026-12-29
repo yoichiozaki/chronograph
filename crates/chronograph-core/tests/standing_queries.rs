@@ -2275,3 +2275,74 @@ fn timelines_list_the_changes_of_each_version() {
             .is_err()
     );
 }
+
+#[test]
+fn attributes_are_read_of_the_kind_of_element_that_a_name_stands_for() {
+    let mut g = Graph::directed();
+    g.add_node("a").unwrap();
+    g.set_node_attr("a", "x", 1i64).unwrap();
+    g.add_edge("a", "a", 1).unwrap();
+    g.set_edge_attr("a", "a", "x", 2i64).unwrap();
+    let base = g.commit("");
+    let mut w = base.branch();
+    w.set_node_attr("a", "x", 3i64).unwrap();
+    let node = w.commit("");
+    let mut w = base.branch();
+    w.set_edge_attr("a", "a", "x", 3i64).unwrap();
+    let edge = w.commit("");
+    let params = BTreeMap::from([("p".to_string(), Value::Int(1))]);
+    // The query, and whether it reads the attribute `x` of nodes and of edges.
+    for (text, nodes, edges) in [
+        ("RETURN {x: 1}.x", false, false),
+        ("MATCH (n) RETURN n.x", true, false),
+        ("MATCH (n {x: 1}) RETURN n", true, false),
+        ("MATCH (n) RETURN n['x']", true, false),
+        ("MATCH (n) RETURN keys(n), properties(n)", true, false),
+        ("MATCH ()-[r]->() RETURN r.x", false, true),
+        ("MATCH ()-[r {x: 2}]->() RETURN count(*)", false, true),
+        // A WITH changes what a name stands for, and ORDER BY sees the new meaning.
+        ("MATCH (n)-[r]->() WITH r AS n RETURN n.x", false, true),
+        ("MATCH (n)-[r]->() WITH n AS r RETURN r.x", true, false),
+        (
+            "MATCH (n)-[r]->() WITH {x: 1} AS n RETURN n.x",
+            false,
+            false,
+        ),
+        ("MATCH (n)-[r]->() WITH *, r AS m RETURN m.x", false, true),
+        ("MATCH (n)-[r]->() RETURN r AS n ORDER BY n.x", false, true),
+        // In an aggregate it still means the rows before.
+        (
+            "MATCH (n)-[r]->() RETURN type(r) AS n, count(*) ORDER BY sum(n.x)",
+            true,
+            false,
+        ),
+        // Nothing says what these are.
+        ("UNWIND [$p, null] AS v RETURN [v][1].x", true, true),
+        (
+            "MATCH (n)-[r]->() UNWIND [n, r] AS v RETURN v.x",
+            true,
+            true,
+        ),
+        ("MATCH (n) RETURN [n][0].x", true, true),
+        ("MATCH (n)-[r]->() RETURN coalesce(r, n).x", true, true),
+        ("MATCH (n)-[r]->() RETURN [n IN [r] | n.x]", true, true),
+        ("MATCH ()-[rs*1..1]->() RETURN rs[0].x", true, true),
+    ] {
+        for (snapshot, read) in [(&node, nodes), (&edge, edges)] {
+            let sq = StandingQuery::build(&base, text, &params).unwrap();
+            let moved = sq.at(snapshot).unwrap();
+            let stats = moved.stats();
+            let mode = if read {
+                UpdateMode::Rebuild
+            } else {
+                UpdateMode::Incremental
+            };
+            assert_eq!(moved.mode(), mode, "{text}");
+            if !read {
+                assert_eq!((stats.changed_nodes, stats.changed_edges), (0, 0), "{text}");
+            }
+            let fresh = query(snapshot, text, &params).unwrap();
+            assert_eq!(moved.result().rows, fresh.rows, "{text}");
+        }
+    }
+}

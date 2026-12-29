@@ -132,7 +132,7 @@ class AgainstTheGuide(unittest.TestCase):
     def test_standing_queries_follow_random_histories(self) -> None:
         kinds: collections.Counter[str] = collections.Counter()
         for seed in seeds(500):
-            generator = Generator(random.Random(seed))
+            generator = Generator(random.Random(seed), failing=seed % 2 == 1)
             versions = history(generator, 6)
             text = fruitful(generator, versions[-1][0])
             fresh = [answer(snapshot, text) for snapshot, _ in versions]
@@ -166,7 +166,7 @@ class AgainstTheGuide(unittest.TestCase):
     def test_histories_are_the_answers_of_every_version(self) -> None:
         kinds: collections.Counter[str] = collections.Counter()
         for seed in seeds(500):
-            generator = Generator(random.Random(seed))
+            generator = Generator(random.Random(seed), failing=seed % 2 == 1)
             versions = [snapshot for snapshot, _ in history(generator, generator.rng.randint(1, 8), branches=False)]
             text = fruitful(generator, versions[-1])
             answers = [answer(snapshot, text) for snapshot in versions]

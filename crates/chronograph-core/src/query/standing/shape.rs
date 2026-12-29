@@ -2,21 +2,21 @@
 //! stages of a query with their instructions, what the query reads of nodes and edges, and the
 //! aggregates.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
-use super::super::analysis::{DEGREES, children, is_aggregate};
+use super::super::analysis::{DEGREES, children, is_aggregate, parts};
 use super::super::exec::{Layout, MatchOp, Op, Plan, Program, ProjectOp, UnwindOp};
 use super::super::matcher::{Condition, Step};
 use super::super::seek::Access;
-use super::super::syntax::{ClauseKind, Dir, Expr, NodePat, RelPat, Statement};
+use super::super::syntax::{ClauseKind, Dir, Expr, NodePat, RelPat, SingleQuery, Statement};
 use super::super::value::Slots;
 use super::keys::Part;
 use crate::attrs::Value;
 
 /// The most steps of one part of a maintained query: the start of each pattern and each of its hops
-/// (a relationship with the node after it), `UNWIND` and `WITH`. The standing matcher recurses once per step, unlike the matcher of queries, so that
-/// patterns of any length would run out of stack.
+/// (a relationship with the node after it), `UNWIND` and `WITH`. The standing matcher recurses once
+/// per step, unlike the matcher of queries, so that patterns of any length would run out of stack.
 const MAX_STEPS: usize = 128;
 
 /// The construct that makes a query unmaintainable, or `None` when standing queries maintain it:
@@ -111,6 +111,27 @@ pub(crate) struct Reads {
     pub(crate) degrees: bool,
 }
 
+/// What a value is, as far as the statement says: whose attributes `.key` reads.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Base {
+    Node,
+    Edge,
+    /// A map, a list or another value without attributes in the graph.
+    Value,
+    Unknown,
+}
+
+/// The variables that an expression can read.
+type Scope<'q> = HashMap<&'q str, Base>;
+
+fn base(e: &Expr, scope: &Scope<'_>) -> Base {
+    match e {
+        Expr::Var(v) => scope.get(v.as_str()).copied().unwrap_or(Base::Unknown),
+        Expr::Lit(_) | Expr::Null | Expr::List(_) | Expr::Map(_) => Base::Value,
+        _ => Base::Unknown,
+    }
+}
+
 impl Reads {
     /// What a statement reads, also outside of what standing queries maintain: every part of a
     /// `UNION`, every clause and every subquery.
@@ -121,94 +142,147 @@ impl Reads {
             weights: false,
             degrees: false,
         };
-        let queries = stmt.parts.iter().chain(&stmt.subqueries);
-        for clause in queries.flat_map(|q| &q.clauses) {
-            match &clause.kind {
-                ClauseKind::Match {
-                    patterns, filter, ..
-                } => {
-                    for p in patterns {
-                        let nodes = std::iter::once(&p.start).chain(p.steps.iter().map(|(_, n)| n));
-                        for n in nodes {
-                            if !n.labels.is_empty() {
-                                r.node_keys.add("label");
-                                r.node_keys.add("labels");
-                            }
-                            for (key, e) in &n.props {
-                                r.node_keys.add(key);
-                                r.expr(e);
-                            }
-                        }
-                        for (rel, _) in &p.steps {
-                            if !rel.types.is_empty() {
-                                r.edge_keys.add("type");
-                            }
-                            for (key, e) in &rel.props {
-                                r.edge_keys.add(key);
-                                r.expr(e);
-                            }
-                        }
-                    }
-                    if let Some(f) = filter {
-                        r.expr(f);
-                    }
-                }
-                ClauseKind::Unwind { expr, .. } => r.expr(expr),
-                ClauseKind::With(p) | ClauseKind::Return(p) => {
-                    for (e, _) in &p.items {
-                        r.expr(e);
-                    }
-                    for (e, _) in &p.order {
-                        r.expr(e);
-                    }
-                    if let Some(f) = &p.filter {
-                        r.expr(f);
-                    }
-                }
-                _ => {}
-            }
+        for part in &stmt.parts {
+            r.query(part, &stmt.subqueries, Scope::new());
         }
         r
     }
 
-    fn both(&mut self, key: &str) {
-        self.node_keys.add(key);
-        self.edge_keys.add(key);
+    /// Adds what `query` reads, which starts with the variables in `scope`.
+    fn query<'q>(
+        &mut self,
+        query: &'q SingleQuery,
+        subqueries: &'q [SingleQuery],
+        mut scope: Scope<'q>,
+    ) {
+        for clause in &query.clauses {
+            match &clause.kind {
+                ClauseKind::Match {
+                    patterns, filter, ..
+                } => {
+                    // A variable that has a value keeps it, whatever a pattern takes it for.
+                    for p in patterns {
+                        let nodes = std::iter::once(&p.start).chain(p.steps.iter().map(|(_, n)| n));
+                        for v in nodes.filter_map(|n| n.var.as_deref()) {
+                            scope.entry(v).or_insert(Base::Node);
+                        }
+                        for (rel, _) in &p.steps {
+                            // The variable of a trail is a list.
+                            let kind = match rel.hops {
+                                None => Base::Edge,
+                                Some(_) => Base::Value,
+                            };
+                            if let Some(v) = rel.var.as_deref() {
+                                scope.entry(v).or_insert(kind);
+                            }
+                        }
+                    }
+                    for p in patterns {
+                        let nodes = std::iter::once(&p.start).chain(p.steps.iter().map(|(_, n)| n));
+                        for n in nodes {
+                            if !n.labels.is_empty() {
+                                self.labels();
+                            }
+                            for (key, e) in &n.props {
+                                self.node_keys.add(key);
+                                self.expr(e, subqueries, &scope, &scope);
+                            }
+                        }
+                        for (rel, _) in &p.steps {
+                            if !rel.types.is_empty() {
+                                self.edge_keys.add("type");
+                            }
+                            for (key, e) in &rel.props {
+                                self.edge_keys.add(key);
+                                self.expr(e, subqueries, &scope, &scope);
+                            }
+                        }
+                    }
+                    if let Some(f) = filter {
+                        self.expr(f, subqueries, &scope, &scope);
+                    }
+                }
+                ClauseKind::Unwind { expr, var } => {
+                    self.expr(expr, subqueries, &scope, &scope);
+                    scope.insert(var.as_str(), Base::Unknown);
+                }
+                ClauseKind::With(p) | ClauseKind::Return(p) => {
+                    let mut columns = if p.star { scope.clone() } else { Scope::new() };
+                    for (e, name) in &p.items {
+                        self.expr(e, subqueries, &scope, &scope);
+                        columns.insert(name.as_str(), base(e, &scope));
+                    }
+                    // A column hides the variable of its name, except in an aggregate.
+                    let mut visible = scope.clone();
+                    visible.extend(&columns);
+                    for e in p.order.iter().map(|(e, _)| e).chain(&p.filter) {
+                        self.expr(e, subqueries, &visible, &scope);
+                    }
+                    scope = columns;
+                }
+                _ => {}
+            }
+        }
     }
 
-    fn expr(&mut self, e: &Expr) {
+    fn labels(&mut self) {
+        self.node_keys.add("label");
+        self.node_keys.add("labels");
+    }
+
+    /// Notes with `add` which attributes of a value of the kind `of` are read.
+    fn attrs(&mut self, of: Base, add: impl Fn(&mut Keys)) {
+        if matches!(of, Base::Node | Base::Unknown) {
+            add(&mut self.node_keys);
+        }
+        if matches!(of, Base::Edge | Base::Unknown) {
+            add(&mut self.edge_keys);
+        }
+    }
+
+    /// Adds what `e` reads. Its aggregates see the variables in `rows`, all else those in `scope`.
+    fn expr<'q, 's>(
+        &mut self,
+        e: &'q Expr,
+        subqueries: &'q [SingleQuery],
+        mut scope: &'s Scope<'q>,
+        rows: &'s Scope<'q>,
+    ) {
+        let all = |keys: &mut Keys| *keys = Keys::All;
         match e {
-            // The base may be a node, an edge or a map: count the key for both kinds.
-            Expr::Prop(_, key) => self.both(key),
-            Expr::Index(_, i) => match &**i {
-                Expr::Lit(Value::Str(key)) => self.both(key),
-                _ => {
-                    self.node_keys = Keys::All;
-                    self.edge_keys = Keys::All;
-                }
+            Expr::Prop(x, key) => self.attrs(base(x, scope), |keys| keys.add(key)),
+            Expr::Index(x, i) => match &**i {
+                Expr::Lit(Value::Str(key)) => self.attrs(base(x, scope), |keys| keys.add(key)),
+                // The position of an item in a list.
+                Expr::Lit(_) => {}
+                _ => self.attrs(base(x, scope), all),
             },
-            Expr::HasLabels(..) => {
-                self.node_keys.add("label");
-                self.node_keys.add("labels");
-            }
-            Expr::Call { name, .. } => match name.as_str() {
-                "labels" => {
-                    self.node_keys.add("label");
-                    self.node_keys.add("labels");
-                }
+            Expr::HasLabels(..) => self.labels(),
+            Expr::Call { name, args, .. } => match name.as_str() {
+                "labels" => self.labels(),
                 "type" => self.edge_keys.add("type"),
                 "properties" | "keys" => {
-                    self.node_keys = Keys::All;
-                    self.edge_keys = Keys::All;
+                    let of = args.first().map_or(Base::Unknown, |x| base(x, scope));
+                    self.attrs(of, all);
                 }
                 "weight" => self.weights = true,
                 name if DEGREES.contains(&name) => self.degrees = true,
+                name if is_aggregate(name) => scope = rows,
                 _ => {}
             },
+            Expr::Exists(k) => self.query(&subqueries[*k], subqueries, scope.clone()),
             _ => {}
         }
-        for c in children(e) {
-            self.expr(c);
+        for (var, x) in parts(e) {
+            match var {
+                None => self.expr(x, subqueries, scope, rows),
+                Some(var) => {
+                    let (mut scope, mut rows) = (scope.clone(), rows.clone());
+                    scope.insert(var, Base::Unknown);
+                    rows.insert(var, Base::Unknown);
+                    self.expr(x, subqueries, &scope, &rows);
+                }
+            }
         }
     }
 }

@@ -563,10 +563,15 @@ Scope: TypeAlias = dict[str, str]
 
 
 class Generator:
-    """Graphs and queries. Names are few, so that they come back after a projection and hide each other."""
+    """Graphs and queries. Names are few, so that they come back after a projection and hide each other.
 
-    def __init__(self, rng: random.Random) -> None:
+    With ``failing``, expressions can divide by zero, most often in the properties of patterns. Which of the rows are
+    looked at before an error is up to the engine, so such queries are compared with the engine, not with the model.
+    """
+
+    def __init__(self, rng: random.Random, *, failing: bool = False) -> None:
         self.rng = rng
+        self.failing = failing
 
     def pick(self, **weights: float) -> str:
         return self.rng.choices(list(weights), list(weights.values()))[0]
@@ -627,7 +632,7 @@ class Generator:
         if depth > 0:
             what = self.pick(
                 constant=20, name=20 * bool(name), property=25 * bool(node), edge=7 * bool(edge), degree=4 * bool(node),
-                calculate=6, coalesce=4, size=4, choose=3, element=4, negate=3,
+                calculate=6, coalesce=4, size=4, choose=3, element=4, negate=3, divide=3 * self.failing,
             )  # fmt: skip
         match what:
             case "name":
@@ -659,6 +664,8 @@ class Generator:
                 return ("index", items, ("lit", rng.choice([0, 1, -1])))
             case "negate":
                 return ("neg", self.integer(scope, depth - 1))
+            case "divide":
+                return ("bin", "/", self.integer(scope, depth - 1), self.integer(scope, depth - 1))
         return ("lit", rng.choice([0, 1, 2, 3, None if self.chance(0.3) else -1]))
 
     def integers(self, scope: Scope, depth: int = 1) -> Tree:
@@ -766,6 +773,8 @@ class Generator:
         def properties(node: bool) -> list[tuple[str, Tree]]:
             if not self.chance(0.15):
                 return []
+            if self.failing and self.chance(0.7):
+                return [("x", ("bin", "/", ("lit", 1), self.integer(before, 1)))]
             key = rng.choice("xsy") if node else "x"
             # At this depth there is no EXISTS, whose names could be those of a later part of the clause.
             return [
