@@ -3783,6 +3783,9 @@ python scripts/bench.py --profile standard --generator gen-v1 --families stream 
 python scripts/bench_indexes.py --profile standard --generator gen-v1 --run-id indexes-standard-20261222
 python scripts/bench_report.py build/bench/standard-20261222 --compare build/bench/standard-20261222-base
 python scripts/verify.py --profile bench          # smoke + standard with reports
+# Two builds of the wheel, a hundred operations from every part of the library: what has become slower, what faster?
+# (The workflow "Compare two versions" does the same for two commits on a machine of GitHub.)
+python scripts/bench_versions.py old/bin/python new/bin/python --rounds 5
 # Python end to end (installed wheel + networkx==3.7 in the same environment):
 python scripts/bench_python.py --driver --profile smoke --methods B,C,D --reps 5
 python scripts/bench_python.py --driver --profile standard --methods B,C,D --reps 5 --nx-limit 10

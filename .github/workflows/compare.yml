@@ -1,0 +1,58 @@
+name: Compare two versions (manual)
+
+# The wheels of two commits in turn on one machine, a hundred operations each: what has become slower, and what faster?
+on:
+  workflow_dispatch:
+    inputs:
+      old:
+        description: "the commit, branch or tag to compare with"
+        required: true
+        default: main
+      rounds:
+        description: "processes for each of the two"
+        required: true
+        default: "7"
+      only:
+        description: "only the operations whose names have this text"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      OLD: ${{ inputs.old }}
+      ROUNDS: ${{ inputs.rounds }}
+      ONLY: ${{ inputs.only }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.14.0"
+          enable-cache: false
+      - name: Install pinned Rust toolchain (rust-toolchain.toml)
+        run: rustup toolchain install && rustup show active-toolchain
+      - name: Build both wheels
+        run: |
+          git worktree add ../old "$(git rev-parse --verify --end-of-options "origin/$OLD^{commit}" 2>/dev/null || git rev-parse --verify --end-of-options "$OLD^{commit}")"
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/target"
+          for side in old new; do
+            source=$([ "$side" = old ] && echo ../old || echo .)
+            uv build --wheel --python 3.13 --out-dir "$RUNNER_TEMP/$side" "$source"
+            uv venv --python 3.13 "$RUNNER_TEMP/venv-$side"
+            uv pip install --no-cache --python "$RUNNER_TEMP/venv-$side" "$RUNNER_TEMP/$side"/*.whl
+          done
+      - name: Compare
+        run: |
+          python scripts/bench_versions.py "$RUNNER_TEMP/venv-old/bin/python" "$RUNNER_TEMP/venv-new/bin/python" \
+            --rounds "$ROUNDS" --only "$ONLY" | tee "$GITHUB_STEP_SUMMARY"

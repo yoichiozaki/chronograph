@@ -2387,7 +2387,7 @@ def benchmark_smoke(r: Runner) -> None:
 
 def alternatives(r: Runner) -> None:
     """The jobs of docs/alternatives.md with every tool of the comparison, at a small size: their answers agree. And
-    the examples of the documentation that use these tools."""
+    the examples of the documentation that use these tools, and what compares two builds of the wheel."""
     tmp = Path(tempfile.mkdtemp(prefix="chronograph alternatives "))
     try:
         # The interpreter itself, not another one of its version: DoltLite takes the place of the SQLite library, which
@@ -2402,6 +2402,8 @@ def alternatives(r: Runner) -> None:
             "other tools: every job at a small size, with equal answers",
             [*script, "--size", "small", "--run-id", f"verify-alternatives-{r.out_dir.name}"],
         )
+        compare = [ROOT / "scripts" / "bench_versions.py", py, py, "--rounds", "1", "--time", "0", "--require"]
+        r.run("every operation of the comparison of two builds", [py, *compare])
         r.run(
             "other tools: the examples of the documentation",
             [py, "-I", "-m", "unittest", "discover", "-v", "-s", PY_TESTS, "-t", PY_TESTS, "-p", "test_docs.py"],
