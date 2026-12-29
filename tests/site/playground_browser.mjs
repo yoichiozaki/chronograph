@@ -6,8 +6,8 @@
 // change on the way (spaces, line breaks, quotes), numbers that a display could change (infinities,
 // -0, 1.0), files that arrive late or not at all, the live index, the picture of loops, opposite
 // arcs and flows, the parallel edges of a multigraph, edits that are staged, unstaged, committed,
-// reverted and merged in any order, and everything again from the keyboard alone, with names and
-// roles. What a commit holds is read back from the file that the page offers for
+// reverted and merged in any order, calls that take too long and are stopped, documents in RDF, and
+// everything again from the keyboard alone, with names and roles. What a commit holds is read back from the file that the page offers for
 // download, by an engine of its own. The functions for values, shapes and marks have tests of
 // their own (tests/wasm/playground.mjs).
 
@@ -1042,8 +1042,10 @@ async function stopping(raw, t, { engine, saved, idle }) {
   const now = (script) => raw.evaluate(script, { steps: true });
   const bar = () => now(`({ says: $("#work").hidden ? "" : $("#work-name").textContent, more: $("#work-more").textContent, focus: document.activeElement.id, busy: $("#main").getAttribute("aria-busy"), status: $("#status").textContent })`);
   const shown = (what) => raw.until(`!$("#work").hidden && $("#work-name").textContent.startsWith("${what}")`, `the bar with "${what}"`);
-  const endless = `$("#algorithm").value = "simple_cycles"; $("#algorithm-args").value = "{}"; $("#run-algorithm").click();`;
-  const cycles = "Running simple_cycles…";
+  // A tolerance that is never reached: more than an hour, without more and more memory.
+  const choose = `$("#algorithm").value = "eigenvector_centrality"; $("#algorithm-args").value = '{"tol": 1e-300, "max_iter": 4000000000}';`;
+  const endless = `${choose} $("#run-algorithm").click();`;
+  const cycles = "Running eigenvector_centrality…";
   const stop = async () => {
     await shown("Running");
     await evaluate(`$("#stop").click()`);
@@ -1057,7 +1059,7 @@ async function stopping(raw, t, { engine, saved, idle }) {
     $("#index-source").value = "0"; await act.click($("#build-index"));
     await act.submit("#form-node", "add", { node: "staged", attrs: "" });
     $("#inspect-node").value = "0"; $("#inspect-second").value = "1"; $("#inspect-node").dispatchEvent(new Event("change")); await act.idle();
-    $("#tab-algorithms").click(); $("#algorithm").value = "simple_cycles"; $("#algorithm-args").value = "{}"; $("#run-algorithm").focus()`);
+    $("#tab-algorithms").click(); ${choose} $("#run-algorithm").focus()`);
   const before = await state();
   await now(`act.progress = []; new MutationObserver(() => act.progress.push($("#work-progress").textContent)).observe($("#work-progress"), { childList: true, characterData: true, subtree: true })`);
   await raw.key("Enter");
@@ -1069,13 +1071,13 @@ async function stopping(raw, t, { engine, saved, idle }) {
   await now(`act.choose(new File(["<http://e/a> <http://e/p> <http://e/b> ."], "now.nt"))`);
   refused.splice(-1, 0, (await bar()).status);
   const { length } = refused;
-  check("what is clicked meanwhile is refused with the reason, and the control goes back", length === 9 && refused.at(-1) === "main" && refused.slice(0, -1).every((text) => /^Not done: .+\. This is still going on: Running simple_cycles\. Wait for it, or stop it\.$/.test(text)) && new Set(refused).size === length, JSON.stringify(refused));
+  check("what is clicked meanwhile is refused with the reason, and the control goes back", length === 9 && refused.at(-1) === "main" && refused.slice(0, -1).every((text) => /^Not done: .+\. This is still going on: Running eigenvector_centrality\. Wait for it, or stop it\.$/.test(text)) && new Set(refused).size === length, JSON.stringify(refused));
   await raw.key("Enter");
   await idle();
   const ended = await bar();
   const after = await state();
   check("Stop ends the call and nothing else: versions, branches, index, marks, selection and staged edits stay", same(before, after), JSON.stringify([before[0], after[0]]));
-  check("the page says so, and the focus is where it was", ended.says === "" && ended.busy === null && ended.focus === "run-algorithm" && ended.status === "Stopped: Running simple_cycles. Nothing of it is left, and the history is as it was." && (await evaluate(`$("#algorithm-result").textContent + $("#algorithm-error").textContent`)) === "", JSON.stringify(ended));
+  check("the page says so, and the focus is where it was", ended.says === "" && ended.busy === null && ended.focus === "run-algorithm" && ended.status === "Stopped: Running eigenvector_centrality. Nothing of it is left, and the history is as it was." && (await evaluate(`$("#algorithm-result").textContent + $("#algorithm-error").textContent`)) === "", JSON.stringify(ended));
   const told = await now("act.progress");
   check("the restoring of the history tells how far it is", told.some((text) => /^[1-9]\d* of \d+$/.test(text)), JSON.stringify(told));
   const [version] = before[0][3][0];
