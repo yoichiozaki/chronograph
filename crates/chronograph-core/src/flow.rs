@@ -47,13 +47,13 @@ use std::fmt;
 use std::sync::Arc;
 
 use crate::cancel::{self, Ticker};
-use crate::diff::{ValueChange, changed_values, compose};
+use crate::diff::{ValueChange, changed_values, compose, first_loss};
 use crate::error::{Error, Result};
 use crate::graph::{GraphState, Neighbors, Snapshot, bucket_find};
 use crate::order::{IdOrder, budget};
 use crate::pvec::{CopyStats, PVec};
 use crate::slots::Numbers;
-use crate::sssp::{UpdateMode, UpdatePolicy, first_loss};
+use crate::sssp::{UpdateMode, UpdatePolicy};
 use crate::symbols::{Handle, NamesView};
 use crate::version::{VersionId, VersionMeta};
 

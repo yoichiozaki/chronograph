@@ -47,13 +47,13 @@ use std::hash::{BuildHasher, Hasher, RandomState};
 use std::sync::Arc;
 
 use crate::cancel::{self, Ticker};
-use crate::diff::compose;
+use crate::diff::{classify, compose};
 use crate::error::{Error, Result};
 use crate::graph::{GraphState, Snapshot};
 use crate::order::{IdOrder, budget};
 use crate::pvec::{CopyStats, PVec, Slot};
 use crate::slots::{Slots, with_slots};
-use crate::sssp::{UpdateMode, UpdatePolicy, classify};
+use crate::sssp::{UpdateMode, UpdatePolicy};
 use crate::structure::WeightedEdge;
 use crate::symbols::{Handle, NO_HANDLE};
 use crate::version::VersionId;

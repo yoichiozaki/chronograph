@@ -93,14 +93,14 @@ use std::sync::{Arc, OnceLock};
 use crate::adjacency::NeighborIter;
 use crate::cancel::Ticker;
 use crate::connectivity::{Reach, meet};
-use crate::diff::{ValueChange, compose};
+use crate::diff::{ValueChange, classify, compose};
 use crate::dsu::{SetSlot, find, name_sets, renamed, smallest};
 use crate::error::{Error, Result};
 use crate::graph::{GraphState, Neighbors, Snapshot};
 use crate::order::{IdOrder, budget};
 use crate::pvec::{CopyStats, PVec, Slot};
 use crate::slots::{PerNode, Slots, with_slots};
-use crate::sssp::{UpdateMode, UpdatePolicy, classify};
+use crate::sssp::{UpdateMode, UpdatePolicy};
 use crate::symbols::{Handle, NO_HANDLE, NamesView};
 use crate::version::VersionId;
 

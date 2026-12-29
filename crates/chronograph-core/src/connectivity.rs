@@ -34,14 +34,14 @@ use std::fmt;
 use std::sync::Arc;
 
 use crate::cancel::Ticker;
-use crate::diff::{ValueChange, compose};
+use crate::diff::{ValueChange, classify, compose};
 use crate::dsu::{SetSlot, find, name_sets, renamed, smallest};
 use crate::error::{Error, Result};
 use crate::graph::{GraphState, Neighbors, SharingReport, Snapshot};
 use crate::order::{IdOrder, budget};
 use crate::pvec::{CopyStats, PVec, Slot};
 use crate::slots::{Slots, with_slots};
-use crate::sssp::{UpdateMode, UpdatePolicy, classify};
+use crate::sssp::{UpdateMode, UpdatePolicy};
 use crate::strong::Set;
 use crate::symbols::{Handle, NO_HANDLE};
 use crate::version::VersionId;

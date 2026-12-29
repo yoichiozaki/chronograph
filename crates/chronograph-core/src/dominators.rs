@@ -62,13 +62,13 @@ use std::sync::Arc;
 
 use crate::adjacency::NeighborIter;
 use crate::cancel::Ticker;
-use crate::diff::{ValueChange, changed_values, compose};
+use crate::diff::{ValueChange, changed_values, classify, compose};
 use crate::error::{Error, Result};
 use crate::graph::{GraphState, Neighbors, Snapshot};
 use crate::order::{IdOrder, budget};
 use crate::pvec::{CopyStats, PVec, Slot};
 use crate::slots::{Numbers, Slots, with_slots};
-use crate::sssp::{UpdateMode, UpdatePolicy, classify};
+use crate::sssp::{UpdateMode, UpdatePolicy};
 use crate::symbols::{Handle, NO_HANDLE};
 use crate::version::VersionId;
 

@@ -26,13 +26,13 @@ use std::fmt;
 use std::sync::Arc;
 
 use crate::cancel::Ticker;
-use crate::diff::{ValueChange, changed_values, compose};
+use crate::diff::{ValueChange, changed_values, classify, compose};
 use crate::error::{Error, Result};
 use crate::graph::{GraphState, Snapshot};
 use crate::order::{IdOrder, budget};
 use crate::pvec::{CopyStats, PVec};
 use crate::slots::{Slots, with_slots};
-use crate::sssp::{UpdateMode, UpdatePolicy, classify};
+use crate::sssp::{UpdateMode, UpdatePolicy};
 use crate::symbols::{Handle, NamesView};
 use crate::version::VersionId;
 
