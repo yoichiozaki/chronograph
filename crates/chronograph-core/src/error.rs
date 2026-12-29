@@ -2,6 +2,7 @@
 
 use std::fmt;
 
+use crate::lp::LpUnfinished;
 use crate::merge::Conflict;
 
 /// Result alias used throughout the crate.
@@ -118,6 +119,9 @@ pub enum Error {
     NotConnected(String),
     /// An iterative method did not reach its tolerance within the given number of iterations.
     NoConvergence(u32),
+    /// The search of an integer program needs more nodes or pivots than it may take. The best answer
+    /// so far and the proved bound come with it.
+    IntegerProgramUnfinished(Box<LpUnfinished>),
     /// A referenced attribute is not set.
     AttributeNotFound {
         /// The node or edge.
@@ -347,6 +351,7 @@ impl fmt::Display for Error {
             Error::NoConvergence(n) => {
                 write!(f, "the iteration did not converge within {n} iterations")
             }
+            Error::IntegerProgramUnfinished(so_far) => write!(f, "{so_far}"),
             Error::AttributeNotFound { target, key } => {
                 write!(f, "{target} has no attribute {key:?}")
             }

@@ -70,11 +70,11 @@ def content(value: Any) -> Any:
     if isinstance(value, cg.RemoteRepository):
         return type(value), value.url, value.timeout
     if isinstance(value, algorithms.LinearProgram):
-        variables = [(value.cost(j), value.bounds(j)) for j in range(value.variable_count)]
+        variables = [(value.cost(j), value.bounds(j), value.is_integer(j)) for j in range(value.variable_count)]
         return value.maximize, variables, [value.constraint(i) for i in range(value.constraint_count)]
     if isinstance(value, algorithms.LinearProgramResult):
         numbers = value.objective, value.x, value.duals, value.reduced_costs, value.ray
-        return value.status, numbers, value.basis, value.stats
+        return value.status, numbers, value.basis, value.stats, value.tree
     if isinstance(value, algorithms.MulticommodityFlowResult):
         certificate = value.lengths, value.potentials, value.bound
         return value.objective, value.status, value.value, value.routed, value.flows, certificate, value.stats
@@ -269,6 +269,7 @@ class Pickling(unittest.TestCase):
         return [
             *(s, cg.Graph(), cg.diff(s, edited.commit()), *indexes, validator.shapes),
             *(change for pair in feeds for change in pair),
+            algorithms.linear_program([1, 1], [([2, 2], ">=", 3)], integers=[0, 1]),
             *(algorithms.linear_program([1]), algorithms.multicommodity_flow(s, [("a", "b")])),
             *(algorithms.LinearProgram([1, 2], [([1, 1], ">=", 3)]), algorithms.LinearProgramBasis("BL", "L")),
             *(repository, *repository.log(s.commit_id), repository.gc(dry_run=True), server),

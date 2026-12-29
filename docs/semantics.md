@@ -1715,6 +1715,7 @@ class overrides `items()`: that method gives the entries then, as for every othe
 | Unknown `policy` / `direction` value | (enums) | `InvalidValueError` (`ValueError`) |
 | Algorithm-library measure on a disconnected graph | `NotConnected` | `NotConnectedError` (`InvalidValueError`, `ValueError`) |
 | Iteration without convergence, or an exact optimization that needs more than its `max_pivots` | `NoConvergence(iterations)` | `ConvergenceError` (`RuntimeError`; `.iterations`) |
+| Integer program that needs more than its `max_nodes` or `max_pivots` | `IntegerProgramUnfinished(so_far)` | `ConvergenceError` (`RuntimeError`; `.iterations`, `.best_objective`, `.best_x`, `.bound`) |
 | Distance or size overflow | `Overflow` | `LimitExceededError` (`OverflowError`) |
 | More than 2³² − 1 distinct IDs in a lineage, or more than 2³² − 2 nodes in one version (the most a snapshot stores) | `CapacityExceeded` | `LimitExceededError` (`OverflowError`) |
 | Error from a user algorithm | `Algorithm` | (Rust only) |
@@ -1860,8 +1861,16 @@ solutions is returned, never the status or the optimal value. The same holds for
 certificate is checked against the program at hand. The `start` of `multicommodity_flow`
 ([an earlier result](linear-programming.md#a-flow-from-an-earlier-result)) is such a hint, too. `verify` of a result repeats the check, also for a
 changed program or [another version](linear-programming.md#is-the-plan-still-optimal) of the graph.
-`max_pivots` limits the work; a call that needs more raises a `ConvergenceError`. Edge weights are read exactly as
-capacities, and results are deterministic. Like the rest of the library, both compute on one
+`max_pivots` limits the work; a call that needs more raises a `ConvergenceError`.
+
+With `integers`, the answer is the optimum among the points where these variables are integers
+([integer programs](linear-programming.md#integer-programs)), never one within a tolerance. Its certificate is a
+tree of branches whose leaves cover all of these points, each with multipliers that prove that it is empty
+or not better than the answer; `verify` checks it without the solver. The order of the search is fixed, so its
+counts are the same everywhere.
+If `max_nodes` or `max_pivots` ends it, the `ConvergenceError` has the best point so far and the proved bound.
+
+Edge weights are read exactly as capacities, and results are deterministic. Like the rest of the library, both compute on one
 snapshot; there is no incremental index for them.
 
 ## Memory retention

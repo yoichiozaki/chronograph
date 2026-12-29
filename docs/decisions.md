@@ -4017,3 +4017,21 @@ order.
        an argument, which other users of the machine could read.
      - **The Playground decides every conflict again at each try.** The engine names only those that are open, so the panel keeps all that
        it has seen, and sends a decision for each.
+134. **What people miss first, fourth part (0.5, #904, #906).**
+     - **Rules of one's own join the fixpoint of a profile, and see its triples only.** A second program that reads the entailments could
+       not feed them back: what `:uncle rdfs:range :Uncle` says about a derived `:uncle` would be missing. The relations with which the
+       profiles compute stay closed, because their names and columns must be free to change. A rule that derives triples cannot
+       negate what depends on triples, since each rule of a profile derives triples from triples: the program is not stratifiable
+       then, and says so.
+     - **A fact `t(S, P, O)` with a value that no RDF term is does not hold**, and is no error, because whether a rule gives one depends on
+       the data. A constant of this kind in the head is an error, since no data can make it right.
+     - **`max_updates` bounds the exact repair only, by 10,000 as long as nobody says otherwise.** Without a limit, twelve correspondences
+       that exclude each other took six seconds. The exact repairs that we have measured take about four updates for each unsatisfiable
+       class, at most 478, and the greedy repair takes at least one for each correspondence, 1,197 for the anatomies of the mouse
+       and of man. So 1,000 would have ended some exact repairs before they were dearer than the greedy one.
+     - **Integer programs are for small programs with a proof.** The order of the search is fixed and rounding is its only heuristic,
+       without cutting planes, presolve or threads, so each step has the certificate of a linear program and the counts are the
+       same everywhere. Large programs belong to SCIP and HiGHS, whose plans can be checked here. An optimum of integers belongs
+       to no basis, so it has no duals and no ranges, instead of those of one of its linear programs, which would answer another
+       question. There is no limit of nodes by default: a call without an answer after some number of nodes would be an
+       error for programs that need more, and calls can be stopped.

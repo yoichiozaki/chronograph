@@ -195,7 +195,12 @@ constraints and variables, by index or name; the answer has
 [one letter](linear-programming.md#scenarios) for each, is where a later request with that `basis`
 starts, for a program that has changed. `max_pivots`, here and for `multicommodity_flow`, is the
 [budget of pivots](linear-programming.md#a-budget-of-pivots), beyond which the request ends with a
-`ConvergenceError`. A `multicommodity_flow` result is `{objective, status, value, routed, flows,
+`ConvergenceError`. `integers` lists the variables that have to be
+[integers](linear-programming.md#integer-programs), by index or name (in `lp_update`:
+`{index: true or false}`); `max_nodes` limits the search, and the `ConvergenceError` of an integer
+program has `best_objective`, `best_x` and `bound`. The answer has the `tree` that proves it (`null`
+without integers), a list of `{kind: "branch", variable, at, children}`, `{kind: "bound", bound, duals}`
+and `{kind: "infeasible", duals}` with `duals` as `{index: "p/q"}`. A `multicommodity_flow` result is `{objective, status, value, routed, flows,
 lengths, potentials, bound, stats}`, with `flows` one `[u, v, flow]` list per commodity and
 `lengths` the certificate's `[u, v, length]` entries. The argument `start` takes such a result, from which
 the [search starts](linear-programming.md#a-flow-from-an-earlier-result); only its `flows` are read.
@@ -280,10 +285,10 @@ cg.query(v2.snapshot, "MATCH (n) RETURN n LIMIT 1", {}, 1);
 | `shacl_history` | `snapshot`, `graph`, `shapes` or `shapes_data`, `shapes_format`, `shapes_base`, `shapes_graph`, `since`, `policy`, `max_solutions` | as for `query_history`, with one column `"result"` and a validation result object as `row`; validates the asserted data against fixed shapes |
 | `execute` | `parent`, `query`, `params` ({}), `max_rows`, `edits` ([]), `message` (""), `timestamp`, `typed` (false) | child snapshot of `parent` with the `edits` and then the statement applied ([changing a workspace](query.md#changing-a-workspace)): the summary plus `columns`, `kinds`, `rows` and `counters` (`{nodes_created, nodes_deleted, edges_created, edges_deleted, properties_set, labels_added, labels_removed}`); nothing is registered when it fails |
 | `run` | `snapshot`, `algorithm`, `args` ({}) | the algorithm's result; operators return a snapshot |
-| `linear_program` | `objective`, `constraints` ([]), `bounds`, `maximize` (false), `float_guidance` (true), `basis`, `max_pivots`, `rhs_ranges`, `cost_ranges` | an exact linear program's `{status, objective, x, duals, reduced_costs, ray, basis, stats}`, with `by_name` if it has names and the ranges asked for ([above](#protocol)) |
-| `lp_create` | `objective`, `constraints` ([]), `bounds`, `maximize` (false) | `{program, variables, constraints}`: a program under the handle `program`, to change and solve again ([scenarios](linear-programming.md#scenarios)), and its size |
-| `lp_update` | `program`; by index or name `costs` (`{index: cost}`), `bounds` (`{index: [lower, upper]}`), `rhs` (`{index: value}`); `add_variables` (`[[cost, lower, upper], ...]` or `{name: [cost, lower, upper]}`), `add_constraints` | the same, after all of the changes, or none if one is refused |
-| `lp_solve` | `program`, `basis`, `float_guidance` (true), `max_pivots`, `rhs_ranges`, `cost_ranges` | as `linear_program` |
+| `linear_program` | `objective`, `constraints` ([]), `bounds`, `maximize` (false), `float_guidance` (true), `basis`, `max_pivots`, `integers` ([]), `max_nodes`, `rhs_ranges`, `cost_ranges` | an exact linear program's `{status, objective, x, duals, reduced_costs, ray, basis, stats, tree}`, with `by_name` if it has names and the ranges asked for ([above](#protocol)) |
+| `lp_create` | `objective`, `constraints` ([]), `bounds`, `maximize` (false), `integers` ([]) | `{program, variables, constraints}`: a program under the handle `program`, to change and solve again ([scenarios](linear-programming.md#scenarios)), and its size |
+| `lp_update` | `program`; by index or name `costs` (`{index: cost}`), `bounds` (`{index: [lower, upper]}`), `rhs` (`{index: value}`); `add_variables` (`[[cost, lower, upper], ...]` or `{name: [cost, lower, upper]}`), `integers` (`{index: true or false}`, new variables too), `add_constraints` | the same, after all of the changes, or none if one is refused |
+| `lp_solve` | `program`, `basis`, `float_guidance` (true), `max_pivots`, `max_nodes`, `rhs_ranges`, `cost_ranges` | as `linear_program` |
 | `generate` | `generator`, `args` ({}) | snapshot of a generated graph |
 | `to_bytes` | `snapshot` | `{data}`: the [snapshot format](format.md), base64 |
 | `from_bytes` | `data` | snapshot read from base64 bytes |

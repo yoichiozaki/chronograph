@@ -1274,6 +1274,11 @@ Versioned knowledge graphs, live queries and exact optimization
   the facts that agree with it: `d.relation("reach", ("a", None))`. `ontology.repair` and `integrate` take `max_updates`, `max_facts` and
   `max_work`; an exact repair that needs more than 10,000 updates of the reasoner ends as a greedy one with its reason. In Rust,
   `relation` and `rule` of an `ExplanationStep` are `Cow<'static, str>` (#904).
+- **Exact integer programs**: variables of `linear_program` and `LinearProgram` can be integers (`integers=`, `add_variable(..., integer=True)`,
+  `set_integer`). The answer is the exact optimum, `infeasible` or `unbounded`. `result.tree` proves an optimum or that there is none,
+  and `verify` checks it without the solver. `max_nodes` and `max_pivots` limit the search, and the `ConvergenceError` then has the best
+  point so far and a bound that no point can beat. This is for dozens of integer variables, not for thousands
+  ([guide](docs/linear-programming.md#integer-programs), #906).
 - **Playground**: the engine runs in a worker. What takes longer than a moment has a name and a button to stop it, and the history is as
   before then. The six formats of RDF can be opened and saved (#832). Every index of the library and standing queries can follow a
   branch, the conflicts of a merge can be settled one by one, by a side or a value of your own, and half characters are refused where

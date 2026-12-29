@@ -129,6 +129,9 @@ fn to_py_err(e: core::Error) -> PyErr {
         E::Overflow(_) | E::CapacityExceeded => exc::LimitExceededError::new_err((msg,)),
         E::NotConnected(_) => exc::NotConnectedError::new_err((msg,)),
         E::NoConvergence(n) => exc::ConvergenceError::new_err((msg, n)),
+        E::IntegerProgramUnfinished(so_far) => {
+            exc::ConvergenceError::new_err(lp::Unfinished(msg, so_far))
+        }
         E::AttributeNotFound { target, key } => {
             exc::AttributeNotFoundError::new_err((msg, Target(target), key))
         }
