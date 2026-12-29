@@ -1051,6 +1051,15 @@ which only `new` has, and `removed`, which only `old` has:
 | `shacl.Validator` | the validation results, a multiset difference: violations that are new and violations that are resolved |
 | `ontology.Reasoner` | the entailed `triples`, the `unsatisfiable_classes` and the `inconsistencies` |
 
+For these five indexes `timeline(versions)` returns one `changes` feed per target, moving one
+index with `at`. Each target must be the same version or a descendant of the preceding one,
+starting with the index's version. A repeated version gives an empty difference. For Datalog,
+ontologies and shapes an error identifies the failing target.
+
+`datalog_history`, `ontology.history` and `shacl.history` use the [same spans as a query](standing-queries.md#what-a-query-has-returned-query_history):
+from `since` (the root by default) through the snapshot along the parent line. A merge brings
+in the changes of the other branch at the merge, not at the dates of the other branch's commits.
+
 - Nodes that only one of the two versions has are not listed by `diff`; `diff` of the snapshots names
   them. The forest's edges are listed with the nodes that came or went.
 - Every list has a fixed order, that of the index's own members (rows are sorted by their values), so
@@ -1623,6 +1632,7 @@ class overrides `items()`: that method gives the entries then, as for every othe
 | Missing parallel edge | `ParallelEdgeNotFound { u, v, key }` | `ParallelEdgeNotFoundError` (`EdgeNotFoundError`; `.edge`, `.key`) |
 | Removing an attribute that is not set | `AttributeNotFound` | `AttributeNotFoundError` (`KeyError`; `.node` or `.edge`, `.key`) |
 | Unrelated lineages, `at` to an ancestor or sibling, a version that the snapshot's history does not contain (`ancestor`, `amend`, `revert`) | `UnrelatedLineage`, `NotDescendant`, `NotInHistory { version, snapshot }` | `LineageError` (`ValueError`) |
+| A Datalog, ontology or SHACL timeline fails at a target not already named by `NotDescendant` | `AtVersion { version, source }` | the exception of `source`, with the version ID |
 | `at` to a version without the root | `SourceMissing` | `SourceMissingError` (`ValueError`; `.node`) |
 | `MaxFlow.at` to a version without the sink | `SinkMissing` | `SinkMissingError` (`ValueError`; `.node`) |
 | `diff` of indexes with different roots, directions or sinks; `changes` between versions of different queries, programs, validations or reasoners | `SourceMismatch`, `DirectionMismatch`, `IndexMismatch(message)` | `IndexMismatchError` (`ValueError`) |

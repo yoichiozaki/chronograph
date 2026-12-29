@@ -46,6 +46,13 @@ pub enum Error {
     DuplicateEdge(String, String),
     /// The two objects belong to unrelated lineages (different roots).
     UnrelatedLineage,
+    /// An index could not follow a timeline to this version.
+    AtVersion {
+        /// The requested target.
+        version: crate::VersionId,
+        /// The error of moving or comparing the index.
+        source: Box<Error>,
+    },
     /// The target version is not the same version or a descendant of the index version.
     NotDescendant {
         /// Version of the index.
@@ -253,6 +260,7 @@ impl Error {
     /// Classification used by bindings.
     pub fn kind(&self) -> ErrorKind {
         match self {
+            Error::AtVersion { source, .. } => source.kind(),
             Error::NodeNotFound(_)
             | Error::EdgeNotFound(..)
             | Error::AttributeNotFound { .. }
@@ -282,6 +290,7 @@ impl fmt::Display for Error {
                 write!(f, "edge ({u:?}, {v:?}) appears more than once in the batch")
             }
             Error::UnrelatedLineage => write!(f, "objects belong to unrelated version lineages"),
+            Error::AtVersion { version, source } => write!(f, "version {version}: {source}"),
             Error::NotDescendant { from, to } => {
                 write!(f, "version {to} is not a descendant of version {from}")
             }
@@ -444,4 +453,11 @@ fn write_conflicts(f: &mut fmt::Formatter<'_>, conflicts: &[Conflict]) -> fmt::R
     Ok(())
 }
 
-impl std::error::Error for Error {}
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Error::AtVersion { source, .. } => Some(source),
+            _ => None,
+        }
+    }
+}
