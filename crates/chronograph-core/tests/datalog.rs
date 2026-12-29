@@ -872,6 +872,44 @@ fn expected(db: &Db, p: &Prog) -> BTreeMap<String, Vec<Vec<Term>>> {
         .collect()
 }
 
+/// Reads by patterns against the filtered whole relation: values of a fact that holds, values from
+/// anywhere in the program's results, one that no fact has, and gaps in every place.
+fn check_patterns(
+    d: &Datalog,
+    want: &BTreeMap<String, Vec<Vec<Term>>>,
+    rng: &mut Rng,
+) -> Result<(), String> {
+    let mut values: Vec<&Term> = want.values().flatten().flatten().collect();
+    let unknown = Term::from("no such value");
+    values.push(&unknown);
+    for (name, arity) in d.relations() {
+        let facts = &want[&*name];
+        for _ in 0..4 {
+            let fact = (!facts.is_empty()).then(|| &facts[rng.below(facts.len())]);
+            let pattern: Vec<Option<Term>> = (0..arity)
+                .map(|i| match fact {
+                    _ if rng.chance(40) => None,
+                    Some(fact) if rng.chance(80) => Some(fact[i].clone()),
+                    _ => Some(values[rng.below(values.len())].clone()),
+                })
+                .collect();
+            let agrees = |t: &&Vec<Term>| {
+                let mut columns = pattern.iter().zip(*t);
+                columns.all(|(p, x)| p.as_ref().is_none_or(|p| p == x))
+            };
+            let want: Vec<Vec<Term>> = facts.iter().filter(agrees).cloned().collect();
+            let got = d.relation_matching(&name, &pattern).unwrap();
+            let count = d.count_matching(&name, &pattern).unwrap();
+            if got != want || count != want.len() {
+                return Err(format!(
+                    "{name} {pattern:?}: {count} facts {got:?} instead of {want:?}"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Every step is a fact that holds, listed once; every rule step is an instance of its clause
 /// whose premises, all listed after it, are the facts of the body's positive atoms, whose negated
 /// atoms are absent and whose comparisons and aggregates hold.
@@ -1151,6 +1189,7 @@ fn run_history(seed: u64, directed: bool, edits: &[Edit]) -> Result<(), String> 
                 "{label}: relations differ from the oracle\nexpected {want:?}\nactual   {got:?}"
             )));
         }
+        check_patterns(d, &want, &mut Rng(seed | 1)).map_err(|e| ctx(&e))?;
         Ok(db)
     };
     check(&root, &root_dynamic, "root build")?;
