@@ -159,7 +159,7 @@ _:4 <u:q> "y" _:5 .
                 canonical,
                 "{text}"
             );
-            let first = first.get_or_insert_with(|| (canonical.clone(), digest.clone()));
+            let first = first.get_or_insert_with(|| (canonical.clone(), digest));
             assert_eq!(*first, (canonical, digest), "{text}");
         }
     }
