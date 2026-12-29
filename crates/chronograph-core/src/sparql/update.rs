@@ -150,7 +150,7 @@ fn effect(
             }
         }
         UpdateOp::Create { silent, graph } => {
-            if store.named_graphs().contains(graph.as_arc()) && !*silent {
+            if !*silent && store.has_graph(graph.as_arc())? {
                 return Err(Error::InvalidArgument(format!(
                     "the graph <{}> already exists",
                     graph.as_str()

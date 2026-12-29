@@ -873,6 +873,29 @@ impl Store {
         self.graph_names().to_vec()
     }
 
+    /// A graph suffix alone is not evidence of a triple. If none of the edges is RDF,
+    /// report the first one, without making unrelated bad edges affect selective reads.
+    pub(super) fn has_graph(&mut self, name: &Arc<str>) -> Result<bool> {
+        let index = self.index();
+        let Some(keys) = index.keys_by_graph.get(&Some(name.clone())) else {
+            return Ok(false);
+        };
+        for key in keys {
+            self.tick();
+            if crate::rdf::iri::is_absolute(split_key(key).0) {
+                for &(s, o) in index.by_key[key].iter() {
+                    self.tick();
+                    if index.fit(s, o) {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        let (s, o) = index.by_key[&keys[0]][0];
+        check_edge(self.src.names.get(s), self.src.names.get(o), &keys[0])?;
+        Ok(true)
+    }
+
     pub(super) fn graph_names(&self) -> Arc<[Arc<str>]> {
         match &self.standing {
             Some(access) => access.graphs(),

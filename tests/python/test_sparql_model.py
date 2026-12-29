@@ -125,6 +125,8 @@ class AgainstTheRecommendation(unittest.TestCase):
         for subject, key in [("urn:s", "bad urn:g"), ('"literal"', "urn:p urn:g")]:
             g = cg.Graph(multigraph=True)
             g.add_node("urn:s")
+            if subject != "urn:s":
+                g.add_node(subject)
             base = g.commit()
             standing = sparql.standing_query(base, query)
             g.add_parallel_edge(subject, "urn:s", key=key)
@@ -140,13 +142,20 @@ class AgainstTheRecommendation(unittest.TestCase):
             with self.assertRaises(cg.InvalidValueError) as create:
                 sparql.update(g, "CREATE GRAPH <urn:g>")
             self.assertEqual(str(create.exception), str(error.exception))
-            g.remove_parallel_edge(subject, "urn:s", key)
-            g.add_parallel_edge("urn:s", "urn:s", key="urn:p urn:g")
+            g.add_parallel_edge("urn:s", "urn:s", key="urn:other urn:g")
             valid = g.commit()
+            self.assertTrue(sparql.query(valid, selective))
+            self.assertTrue(sparql.standing_query(base, selective).at(valid).result)
             standing = standing.at(valid)
             self.assertTrue(standing.result)
             self.assertTrue(sparql.query(valid, query))
-            g.remove_parallel_edge("urn:s", "urn:s", "urn:p urn:g")
+            g.remove_parallel_edge("urn:s", "urn:s", "urn:other urn:g")
+            invalid = g.commit()
+            with self.assertRaises(cg.InvalidValueError):
+                standing.at(invalid)
+            with self.assertRaises(cg.InvalidValueError):
+                sparql.query(invalid, query)
+            g.remove_parallel_edge(subject, "urn:s", key)
             empty = g.commit()
             self.assertFalse(standing.at(empty).result)
             self.assertFalse(sparql.query(empty, query))
