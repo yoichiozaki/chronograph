@@ -31,37 +31,24 @@ pub(crate) fn ntriples(dataset: &Dataset) -> Result<String> {
 /// brackets would take the triple terms inside them beyond [`MAX_NESTING`], which counts both.
 const MAX_INLINE: usize = 32;
 
-fn integer_syntax(s: &str) -> bool {
-    let d = s.strip_prefix(['+', '-']).unwrap_or(s);
-    !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit())
-}
-
-fn decimal_syntax(s: &str) -> bool {
-    let d = s.strip_prefix(['+', '-']).unwrap_or(s);
-    match d.split_once('.') {
-        Some((i, f)) => {
-            i.bytes().all(|b| b.is_ascii_digit())
-                && !f.is_empty()
-                && f.bytes().all(|b| b.is_ascii_digit())
-        }
-        None => false,
+/// The datatype of a number that Turtle writes bare, if this is one.
+pub(crate) fn turtle_number(lexical: &str) -> Option<&'static str> {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let unsigned = lexical.strip_prefix(['+', '-']).unwrap_or(lexical);
+    if digits(unsigned) {
+        return Some(xsd::INTEGER);
     }
-}
-
-fn double_syntax(s: &str) -> bool {
-    let d = s.strip_prefix(['+', '-']).unwrap_or(s);
-    let Some(e) = d.find(['e', 'E']) else {
-        return false;
-    };
-    let (mantissa, exponent) = (&d[..e], &d[e + 1..]);
-    let exponent = exponent.strip_prefix(['+', '-']).unwrap_or(exponent);
-    let (i, f) = mantissa.split_once('.').unwrap_or((mantissa, ""));
-    let digits = |x: &str| x.bytes().all(|b| b.is_ascii_digit());
-    digits(i)
-        && digits(f)
-        && (!i.is_empty() || !f.is_empty())
-        && !exponent.is_empty()
-        && digits(exponent)
+    if let Some((mantissa, exponent)) = unsigned.split_once(['e', 'E']) {
+        let double = digits(exponent.strip_prefix(['+', '-']).unwrap_or(exponent))
+            && match mantissa.split_once('.') {
+                None => digits(mantissa),
+                Some(("", part)) => digits(part),
+                Some((whole, part)) => digits(whole) && (part.is_empty() || digits(part)),
+            };
+        return double.then_some(xsd::DOUBLE);
+    }
+    let (whole, part) = unsigned.split_once('.')?;
+    ((whole.is_empty() || digits(whole)) && digits(part)).then_some(xsd::DECIMAL)
 }
 
 /// Where a blank node occurs, for the decisions of the Turtle writer.
@@ -131,11 +118,8 @@ impl<'d> Writer<'d> {
             // numeric token, and a quoted literal keeps it exact for them.
             let canonical = |dt: &str| xsd::canonical_lexical(lex, dt).as_deref() == Some(lex);
             let bare = match l.datatype() {
-                xsd::INTEGER => integer_syntax(lex) && canonical(xsd::INTEGER),
-                xsd::DECIMAL => decimal_syntax(lex) && canonical(xsd::DECIMAL),
-                xsd::DOUBLE => double_syntax(lex) && canonical(xsd::DOUBLE),
                 xsd::BOOLEAN => lex == "true" || lex == "false",
-                _ => false,
+                dt => turtle_number(lex) == Some(dt) && canonical(dt),
             };
             if bare {
                 return lex.to_string();

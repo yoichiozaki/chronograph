@@ -126,7 +126,13 @@ impl Json {
     }
 }
 
+/// Appends the string `s` in the form of JCS (RFC 8785).
 pub(super) fn quote(s: &str, out: &mut String) {
+    quote_with(s, &[('\u{8}', "\\b"), ('\u{c}', "\\f")], out);
+}
+
+/// Appends the string `s`, with `escapes` for characters whose form is not the same everywhere.
+pub(crate) fn quote_with(s: &str, escapes: &[(char, &str)], out: &mut String) {
     out.push('"');
     for c in s.chars() {
         cancel::poll();
@@ -136,12 +142,13 @@ pub(super) fn quote(s: &str, out: &mut String) {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            '\u{8}' => out.push_str("\\b"),
-            '\u{c}' => out.push_str("\\f"),
-            c if c < ' ' => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            _ => out.push(c),
+            _ => match escapes.iter().find(|(special, _)| *special == c) {
+                Some((_, escape)) => out.push_str(escape),
+                None if c < ' ' => {
+                    let _ = write!(out, "\\u{:04x}", c as u32);
+                }
+                None => out.push(c),
+            },
         }
     }
     out.push('"');

@@ -21,6 +21,7 @@ use super::numeric::{Dec, Num, Op as NumOp, f64_to_dec, is_numeric_type};
 use super::pipeline::Cursor;
 use super::store::{Store, Tid, checked_triple_id, triple_parts};
 use crate::error::Error;
+use crate::rdf::term::unescape_canonical;
 use crate::rdf::{
     BaseDirection, Literal, MAX_NESTING, RDF_DIR_LANG_STRING, RDF_LANG_STRING, Term,
     is_language_tag, xsd,
@@ -94,41 +95,6 @@ pub(crate) enum View<'a> {
     Triple(Cow<'a, str>),
 }
 
-fn unescape(body: &str) -> String {
-    let mut out = String::with_capacity(body.len());
-    let mut chars = body.chars();
-    while let Some(c) = chars.next() {
-        if c != '\\' {
-            out.push(c);
-            continue;
-        }
-        match chars.next() {
-            Some('b') => out.push('\u{8}'),
-            Some('t') => out.push('\t'),
-            Some('n') => out.push('\n'),
-            Some('f') => out.push('\u{C}'),
-            Some('r') => out.push('\r'),
-            Some('"') => out.push('"'),
-            Some('\\') => out.push('\\'),
-            Some('u') => {
-                let hex: String = chars.by_ref().take(4).collect();
-                if let Some(c) = u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
-                    out.push(c);
-                }
-            }
-            Some('U') => {
-                let hex: String = chars.by_ref().take(8).collect();
-                if let Some(c) = u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
-                    out.push(c);
-                }
-            }
-            Some(other) => out.push(other),
-            None => {}
-        }
-    }
-    out
-}
-
 /// Decodes a node ID (known to be canonical) without validating it.
 pub(crate) fn decode(id: &str) -> View<'_> {
     if let Some(label) = id.strip_prefix("_:") {
@@ -152,7 +118,7 @@ pub(crate) fn decode(id: &str) -> View<'_> {
     }
     let body = &id[1..i.min(id.len())];
     let lex = if escaped {
-        Cow::Owned(unescape(body))
+        Cow::Owned(unescape_canonical(body))
     } else {
         Cow::Borrowed(body)
     };

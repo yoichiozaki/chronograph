@@ -4523,6 +4523,22 @@ fn regex_and_replace_are_xpath_functions() {
 }
 
 #[test]
+fn json_results_escape_control_characters_and_line_separators() {
+    let s = parse("<http://e/s> <http://e/p> 1 .", Format::Turtle);
+    let text = "\\u0001\\b\\f\\n\\r\\t\\\"\\\\/\\u007F\\u2028\\u2029\u{e9}\u{1f600}";
+    let q = format!("SELECT ?x {{ BIND(\"{text}\" AS ?x) }}");
+    let json = sparql::query(&s, &q, &QueryOptions::default()).unwrap();
+    let expected = "\\u0001\\u0008\\u000c\\n\\r\\t\\\"\\\\/\u{7f}\\u2028\\u2029\u{e9}\u{1f600}";
+    assert_eq!(
+        json.to_json().unwrap(),
+        format!(
+            "{{\"head\":{{\"vars\":[\"x\"]}},\"results\":{{\"bindings\":[\
+             {{\"x\":{{\"type\":\"literal\",\"value\":\"{expected}\"}}}}]}}}}"
+        )
+    );
+}
+
+#[test]
 fn results_have_a_json_form() {
     let s = parse(
         "<http://example.org/a> <http://example.org/p> \"q\\\"uote\"@en , _:b1 , \"1.5\"^^<http://www.w3.org/2001/XMLSchema#decimal> .",

@@ -10,6 +10,7 @@ use crate::cancel::{self, Large};
 use crate::error::{Error, Result};
 use crate::rdf::jsonld::json::{self, Json, Value};
 use crate::rdf::lex::{Interner, Lexer, syntax_error};
+use crate::rdf::writer::turtle_number;
 use crate::rdf::xml::{XML_NS, XmlEvent, XmlParser, XmlStart};
 use crate::rdf::{
     BaseDirection, Iri, Literal, MAX_NESTING, RDF_DIR_LANG_STRING, RDF_LANG_STRING, Term, Triple,
@@ -662,7 +663,7 @@ fn tsv_term(lx: &mut Lexer<'_>, depth: usize, iris: &mut Interner) -> Result<Ter
             let word = rest.split([' ', ')']).next().unwrap_or(rest);
             let datatype = match word {
                 "true" | "false" => xsd::BOOLEAN,
-                _ => super::formats::turtle_number(word)
+                _ => turtle_number(word)
                     .ok_or_else(|| lx.error(start, format!("{word:?} is no RDF term")))?,
             };
             lx.pos += word.len();

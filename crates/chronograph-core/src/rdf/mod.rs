@@ -88,10 +88,10 @@ pub(crate) mod lex;
 pub(crate) mod mapping;
 mod ntriples;
 mod rdfxml;
-mod term;
+pub(crate) mod term;
 mod turtle;
 mod view;
-mod writer;
+pub(crate) mod writer;
 pub(crate) mod xml;
 pub mod xsd;
 

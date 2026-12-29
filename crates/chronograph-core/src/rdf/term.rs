@@ -851,7 +851,7 @@ fn literal_ref(id: &str) -> LiteralRef<'_> {
 }
 
 /// Decodes the escapes of a canonical lexical form.
-fn unescape_canonical(body: &str) -> String {
+pub(crate) fn unescape_canonical(body: &str) -> String {
     let mut out = String::with_capacity(body.len());
     let mut chars = body.chars();
     while let Some(c) = chars.next() {
