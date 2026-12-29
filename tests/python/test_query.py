@@ -256,6 +256,61 @@ class Semantics(unittest.TestCase):
             parity = cg.query(s, "MATCH (n) RETURN DISTINCT n.x % 2 AS p ORDER BY p")
             self.assertEqual(parity.column("p"), [0, 1])
 
+    def test_projected_items_inside_lists(self) -> None:
+        start = "UNWIND [2,1] AS a "
+        for v in ("x", "a", "b"):
+            order = f"RETURN DISTINCT a AS b ORDER BY [{v} IN [a] | {v}]"
+            where = f"WITH DISTINCT a AS b WHERE any({v} IN [a] WHERE {v}=1) RETURN b"
+            self.assertEqual(cg.query(self.empty, start + order).rows, ((1,), (2,)))
+            self.assertEqual(cg.query(self.empty, start + where).rows, ((1,),))
+        order = "RETURN DISTINCT a AS b ORDER BY [x IN [0] WHERE a>0 | [y IN [x] | a+y]]"
+        self.assertEqual(cg.query(self.empty, start + order).rows, ((1,), (2,)))
+        order = "RETURN DISTINCT a AS b ORDER BY [a IN [0] | -a]"
+        self.assertEqual(cg.query(self.empty, start + order).rows, ((2,), (1,)))
+        with self.assertRaisesRegex(cg.InvalidValueError, "`a`"):
+            cg.query(self.empty, start + "RETURN DISTINCT a AS b ORDER BY [b IN [0] | a]")
+        prefix = start + "RETURN DISTINCT a+2 AS b ORDER BY "
+        self.assertEqual(cg.query(self.empty, prefix + "[x IN [0] | a+2+x]").rows, ((3,), (4,)))
+        self.assertEqual(cg.query(self.empty, prefix + "[a IN [0] | a+2+1]").rows, ((4,), (3,)))
+        s = cg.from_edges([("a", "b")])
+        exists = "EXISTS { MATCH (a)-->() }"
+        text = f"MATCH (a) RETURN DISTINCT {exists} AS k ORDER BY [a IN [null] | {exists}]"
+        self.assertEqual(cg.query(s, text).rows, ((True,), (False,)))
+
+    def test_locals_hide_grouping_keys(self) -> None:
+        for xs in ("[1,2]", "[2,1]"):
+            start = f"UNWIND {xs} AS a WITH a,3-a AS b RETURN a+b, "
+            for item in (
+                "[a IN [0] | a+b] + [count(*)]",
+                "[x IN [0] | x+b] + [count(*)]",
+                "[a IN [0] | a+b+1] + [count(*)]",
+                "CASE WHEN any(a IN [10] WHERE a+b=11) THEN count(*) ELSE 0 END",
+            ):
+                for run in (cg.query, cg.standing_query):
+                    with self.subTest(xs=xs, item=item, run=run), self.assertRaisesRegex(
+                        cg.InvalidValueError, "`b` is not a grouping key"
+                    ):
+                        run(self.empty, start + item)
+
+    def test_page_counts_check_even_unread_names(self) -> None:
+        for text, name in (
+            ("RETURN 1 LIMIT CASE WHEN true THEN 1 ELSE missing END", "missing"),
+            ("MATCH (n) RETURN n SKIP CASE WHEN true THEN 0 ELSE typo END", "typo"),
+            ("RETURN 1 LIMIT size([x IN [] | bad])", "bad"),
+        ):
+            with self.assertRaisesRegex(cg.InvalidValueError, f"unknown variable `{name}`"):
+                cg.query(self.empty, text)
+        self.assertEqual(cg.query(self.empty, "RETURN 1 LIMIT size([x IN [1] | x])").value(), 1)
+
+    def test_pattern_property_subquery_can_bind_its_own_relationship(self) -> None:
+        g = cg.Graph()
+        cg.execute(g, "CREATE ()-[:T {x:0}]->()")
+        text = (
+            "MATCH (v)-->(c) WHERE (v)-[{x: CASE WHEN EXISTS { MATCH (v)-[w]->() } "
+            "THEN 0 ELSE 7 END}]->(c) RETURN count(*)"
+        )
+        self.assertEqual(cg.query(g.commit(), text).value(), 1)
+
     def test_missing_names_fail_without_rows(self) -> None:
         g = cg.Graph()
         g.add_node("a", {"x": 1})

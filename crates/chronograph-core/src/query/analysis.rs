@@ -204,7 +204,12 @@ pub(crate) fn free_vars<'e>(
 /// The names that `clauses` mention, their subqueries included, and that no comprehension in
 /// them binds: the variables from outside that they read are among them.
 pub(crate) fn mentioned(clauses: &[Clause]) -> BTreeSet<&str> {
+    mentioned_in(clauses, true)
+}
+
+pub(crate) fn mentioned_in(clauses: &[Clause], subqueries: bool) -> BTreeSet<&str> {
     let mut found = Mentioned {
+        subqueries,
         bound: Vec::new(),
         names: BTreeSet::new(),
     };
@@ -213,6 +218,7 @@ pub(crate) fn mentioned(clauses: &[Clause]) -> BTreeSet<&str> {
 }
 
 struct Mentioned<'q> {
+    subqueries: bool,
     /// The variables of the comprehensions around the expression.
     bound: Vec<&'q str>,
     names: BTreeSet<&'q str>,
@@ -228,7 +234,7 @@ impl<'q> Mentioned<'q> {
     fn expr(&mut self, e: &'q Expr) {
         match e {
             Expr::Var(v) => self.name(v),
-            Expr::Exists(_, query) => {
+            Expr::Exists(_, query) if self.subqueries => {
                 query.clauses.iter().for_each(|c| self.clause(c));
             }
             _ => {
@@ -419,6 +425,16 @@ fn covers(e: &Expr, first: &Expr, rest: &[(BinOp, Expr)]) -> Option<usize> {
     }
 }
 
+/// A repeated expression still means the same thing only if no local hides a free name
+/// of the original (including names imported by its subqueries).
+fn unshadowed(e: &Expr, bound: &[&str], imports: &[Vec<String>]) -> bool {
+    let mut visible = true;
+    if !bound.is_empty() {
+        free_vars(e, imports, &mut |v| visible &= !bound.contains(&v));
+    }
+    visible
+}
+
 /// The first variable that `e` reads outside aggregate calls, outside the subexpressions equal
 /// to one of `keys`, and for which `allowed` is false: a value that one result row cannot
 /// determine after aggregation or `DISTINCT`.
@@ -435,7 +451,10 @@ pub(crate) fn ungrouped<'e>(
         imports: &'e [Vec<String>],
         bound: &mut Vec<&'e str>,
     ) -> Option<&'e str> {
-        if keys.contains(&e) {
+        if keys
+            .iter()
+            .any(|&k| k == e && unshadowed(k, bound, imports))
+        {
             return None;
         }
         let free = |v: &'e str, bound: &[&'e str]| {
@@ -459,7 +478,13 @@ pub(crate) fn ungrouped<'e>(
             }
             Expr::Chain(first, rest) => {
                 // A key may be the start of the chain; the operands after it remain.
-                let known = keys.iter().filter_map(|k| covers(k, first, rest)).max();
+                let known = keys
+                    .iter()
+                    .filter_map(|k| {
+                        let n = covers(k, first, rest)?;
+                        unshadowed(k, bound, imports).then_some(n)
+                    })
+                    .max();
                 let head = known.is_none().then_some(&**first);
                 head.into_iter()
                     .chain(rest[known.unwrap_or(0)..].iter().map(|(_, x)| x))
@@ -479,16 +504,20 @@ pub(crate) fn ungrouped<'e>(
 /// `e` with every subexpression (outside aggregate calls) that equals the expression of a
 /// projection item replaced by a reference to that item's column, so that `ORDER BY` and
 /// `WHERE` after aggregation or `DISTINCT` read the projected value.
-pub(crate) fn to_columns(e: &Expr, items: &[(Expr, String)]) -> Expr {
-    if let Some((_, column)) = items.iter().find(|(x, _)| x == e) {
+pub(crate) fn to_columns(e: &Expr, items: &[(Expr, String)], imports: &[Vec<String>]) -> Expr {
+    rewrite(e, items, imports, &[])
+}
+
+fn rewrite(e: &Expr, items: &[(Expr, String)], imports: &[Vec<String>], bound: &[&str]) -> Expr {
+    let usable = |x: &Expr, column: &str| !bound.contains(&column) && unshadowed(x, bound, imports);
+    if let Some((_, column)) = items.iter().find(|(x, c)| x == e && usable(x, c)) {
         return Expr::Var(column.clone());
     }
-    let sub = |x: &Expr| Box::new(to_columns(x, items));
+    let visit = |x: &Expr| rewrite(x, items, imports, bound);
+    let sub = |x: &Expr| Box::new(visit(x));
     let opt = |x: &Option<Box<Expr>>| x.as_ref().map(|x| sub(x));
     let operands = |xs: &[(BinOp, Expr)]| -> Vec<(BinOp, Expr)> {
-        xs.iter()
-            .map(|(op, x)| (*op, to_columns(x, items)))
-            .collect()
+        xs.iter().map(|(op, x)| (*op, visit(x))).collect()
     };
     match e {
         Expr::Call {
@@ -500,17 +529,13 @@ pub(crate) fn to_columns(e: &Expr, items: &[(Expr, String)]) -> Expr {
             name: name.clone(),
             distinct: *distinct,
             star: *star,
-            args: args.iter().map(|a| to_columns(a, items)).collect(),
+            args: args.iter().map(visit).collect(),
         },
         Expr::Prop(x, key) => Expr::Prop(sub(x), key.clone()),
         Expr::Index(a, b) => Expr::Index(sub(a), sub(b)),
         Expr::Slice(x, a, b) => Expr::Slice(sub(x), opt(a), opt(b)),
-        Expr::List(xs) => Expr::List(xs.iter().map(|x| to_columns(x, items)).collect()),
-        Expr::Map(xs) => Expr::Map(
-            xs.iter()
-                .map(|(k, x)| (k.clone(), to_columns(x, items)))
-                .collect(),
-        ),
+        Expr::List(xs) => Expr::List(xs.iter().map(visit).collect()),
+        Expr::Map(xs) => Expr::Map(xs.iter().map(|(k, x)| (k.clone(), visit(x))).collect()),
         Expr::Neg(x) => Expr::Neg(sub(x)),
         Expr::Pos(x) => Expr::Pos(sub(x)),
         Expr::Not(x) => Expr::Not(sub(x)),
@@ -518,7 +543,10 @@ pub(crate) fn to_columns(e: &Expr, items: &[(Expr, String)]) -> Expr {
             // The longest start of the chain that is an item, as its column.
             let start = items
                 .iter()
-                .filter_map(|(x, column)| Some((covers(x, first, rest)?, column)))
+                .filter_map(|(x, column)| {
+                    let n = covers(x, first, rest)?;
+                    usable(x, column).then_some((n, column))
+                })
                 .max_by_key(|(n, _)| *n);
             match start {
                 Some((n, column)) => {
@@ -536,16 +564,41 @@ pub(crate) fn to_columns(e: &Expr, items: &[(Expr, String)]) -> Expr {
             default,
         } => Expr::Case {
             operand: opt(operand),
-            whens: whens
-                .iter()
-                .map(|(w, t)| (to_columns(w, items), to_columns(t, items)))
-                .collect(),
+            whens: whens.iter().map(|(w, t)| (visit(w), visit(t))).collect(),
             default: opt(default),
         },
-        // A comprehension binds its own variable, which a column must not capture.
-        Expr::ListComp { .. }
-        | Expr::Quantified { .. }
-        | Expr::Call { .. }
+        Expr::ListComp {
+            var,
+            list,
+            filter,
+            map,
+        } => {
+            let mut locals = bound.to_vec();
+            locals.push(var);
+            let body = |x: &Expr| Box::new(rewrite(x, items, imports, &locals));
+            Expr::ListComp {
+                var: var.clone(),
+                list: sub(list),
+                filter: filter.as_deref().map(body),
+                map: map.as_deref().map(body),
+            }
+        }
+        Expr::Quantified {
+            kind,
+            var,
+            list,
+            pred,
+        } => {
+            let mut locals = bound.to_vec();
+            locals.push(var);
+            Expr::Quantified {
+                kind: *kind,
+                var: var.clone(),
+                list: sub(list),
+                pred: Box::new(rewrite(pred, items, imports, &locals)),
+            }
+        }
+        Expr::Call { .. }
         | Expr::Lit(_)
         | Expr::Null
         | Expr::Param(_)
