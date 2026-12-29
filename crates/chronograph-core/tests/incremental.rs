@@ -369,6 +369,73 @@ fn pagerank_results_depend_only_on_the_versions() {
 }
 
 #[test]
+fn pagerank_seeds_new_nodes_and_changed_destinations_in_id_order() {
+    let mut g = Graph::directed();
+    g.add_node("a").unwrap();
+    let index = PageRankIndex::build(&g.commit("a"), 0.5, 1e-6).unwrap();
+    g.add_node("z").unwrap();
+    g.add_edges([("a", "a", 1), ("z", "a", 1)]).unwrap();
+    let moved = index.at(&g.commit("both point to a")).unwrap();
+    assert_eq!(moved.score("a"), Some(0.75));
+    assert_eq!(moved.score("z"), Some(0.25));
+    // First a clears its loop, then z sends another half to a.
+    assert_eq!(moved.stats().pushes, 3);
+}
+
+#[test]
+fn pagerank_counts_only_pushes_before_the_stall_check() {
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b"]).unwrap();
+    g.add_edges([("a", "a", 1), ("b", "a", 1)]).unwrap();
+    let d = 0.9999999;
+    let index = PageRankIndex::build(&g.commit("loop"), d, 1e-6).unwrap();
+    g.remove_edge("a", "a").unwrap();
+    g.add_edge("a", "b", 1).unwrap();
+    let cycle = g.commit("cycle");
+    let moved = index.at(&cycle).unwrap();
+    assert_eq!(moved.mode(), UpdateMode::Rebuild);
+    let fresh = PageRankIndex::build(&cycle, d, 1e-6).unwrap();
+    assert_eq!(fresh.stats().pushes, 0);
+    // The second decay check stops the update before the 128th push.
+    assert_eq!(moved.stats().pushes, 2 * 64 - 1);
+}
+
+#[test]
+fn pagerank_preserves_estimate_bits_without_structural_changes() {
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b"]).unwrap();
+    g.add_edge("a", "a", 1).unwrap();
+    let s = g.commit("loop");
+    let index = PageRankIndex::build(&s, 0.85, 1e-6).unwrap();
+    let (scores, bound, _) = fingerprint(&index);
+    g.set_node_attr("b", "w", 1).unwrap();
+    for target in [s.without_history(), g.commit("attribute")] {
+        let moved = index.at(&target).unwrap();
+        assert!(moved.snapshot().same_version(&target));
+        assert_eq!(moved.mode(), UpdateMode::Incremental);
+        let stats = moved.stats();
+        assert_eq!(
+            (stats.touched_nodes, stats.pushes, stats.cleanup),
+            (0, 0, false)
+        );
+        let (after, error, _) = fingerprint(&moved);
+        assert_eq!(after, scores);
+        assert_eq!(error, bound);
+    }
+}
+
+#[test]
+fn pagerank_counts_the_last_removed_node_on_rebuild() {
+    let mut g = Graph::directed();
+    g.add_node("a").unwrap();
+    let index = PageRankIndex::build(&g.commit("a"), 0.85, 1e-6).unwrap();
+    g.remove_node("a").unwrap();
+    let moved = index.at(&g.commit("empty")).unwrap();
+    assert_eq!(moved.mode(), UpdateMode::Rebuild);
+    assert_eq!(moved.stats().touched_nodes, 1);
+}
+
+#[test]
 fn pagerank_rebuilds_report_their_reason_and_work() {
     let reason = |i: &PageRankIndex| (i.mode(), i.stats().reason);
     let mut g = Graph::directed();
@@ -411,6 +478,7 @@ fn pagerank_rebuilds_report_their_reason_and_work() {
     let fresh = PageRankIndex::build(&looped, damping, 1e-6).unwrap();
     let rounding = Some("the rounding errors exceeded half the tolerance".to_string());
     assert_eq!(reason(&moved), (UpdateMode::Rebuild, rounding));
+    assert_eq!(moved.stats().touched_nodes, 3);
     assert!(
         moved.stats().pushes > fresh.stats().pushes,
         "{:?}",
