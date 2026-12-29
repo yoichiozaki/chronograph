@@ -16,7 +16,8 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyString, PyTuple};
 
 use crate::cancel::{Compute, items, list};
-use crate::{PyGraph, PySnapshot, arg, buffer_bytes, to_py_err};
+use crate::snapshot::buffer_bytes;
+use crate::{PyGraph, PySnapshot, arg, to_py_err};
 
 fn invalid(message: String) -> PyErr {
     to_py_err(core::Error::InvalidArgument(message))
