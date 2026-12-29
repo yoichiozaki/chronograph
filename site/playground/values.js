@@ -308,8 +308,10 @@ export function parseJson(text) {
     STRING.lastIndex = i;
     const m = STRING.exec(text);
     if (!m) fail("invalid string");
+    const s = JSON.parse(m[0]);
+    if (!s.isWellFormed()) fail("a string has half of a character (a surrogate that is not in a pair), which no graph can hold,");
     i = STRING.lastIndex;
-    return JSON.parse(m[0]);
+    return s;
   };
   const result = value(0);
   skip();

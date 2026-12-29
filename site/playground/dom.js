@@ -1,5 +1,5 @@
 import { ChronographError } from "./chronograph.js";
-import { fieldText, formatValue, isMap, parseJson, readText, wellFormed } from "./values.js";
+import { fieldText, formatCell, formatValue, isMap, parseJson, readText, truncate, wellFormed } from "./values.js";
 
 export const $ = (id) => document.getElementById(id);
 const NS = "http://www.w3.org/2000/svg";
@@ -29,6 +29,10 @@ export function describe(e) {
   return text;
 }
 
+/** A table of results: the names of the columns, and rows of typed values. */
+export const resultTable = (columns, rows) => h("table", {}, h("thead", {}, h("tr", {}, columns.map((c) => h("th", {}, c)))),
+  h("tbody", {}, rows.map((row) => h("tr", {}, row.map((v) => h("td", {}, truncate(formatCell(v), 1000)))))));
+
 export function setStatus(text, error = false) {
   const s = $("status");
   s.textContent = text;
@@ -43,9 +47,11 @@ export function showError(box, e, more = "") {
 
 export const field = (form, name) => form.elements.namedItem(name);
 
-/** The string that a field for an ID or a key holds, exactly; the forms never trim or parse it
- * otherwise (see readText). It is one that the engine takes, so the page can ask about it. */
-export const textOf = (form, name, what) => wellFormed(readText(field(form, name).value, what), what);
+/** The ID or the key that the text of a field stands for, exactly; the page never trims or parses it
+ * otherwise (see readText). It is one that the engine takes, so the page can ask about it. Every field
+ * for an ID or a key is read with this. */
+export const nameIn = (text, what) => wellFormed(readText(text, what), what);
+export const textOf = (form, name, what) => nameIn(field(form, name).value, what);
 
 export function jsonInput(text, what) {
   if (!text.trim()) return undefined;

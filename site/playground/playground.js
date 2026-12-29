@@ -10,6 +10,7 @@ import { createFiles } from "./files.js";
 import { createHistory } from "./history.js";
 import { createInspector } from "./inspector.js";
 import { createLiveIndex } from "./live_index.js";
+import { createMerging } from "./merging.js";
 import { SAMPLES } from "./samples.js";
 import { createSession } from "./session.js";
 import { createTools } from "./tools.js";
@@ -23,7 +24,7 @@ const page = {
   opening: null,
 };
 Object.assign(page, createSession(page)); // first: the others take the state from it
-for (const create of [createWork, createView, createHistory, createEditing, createCanvas, createInspector, createTools, createLiveIndex, createFiles]) {
+for (const create of [createWork, createView, createHistory, createMerging, createEditing, createCanvas, createInspector, createTools, createLiveIndex, createFiles]) {
   Object.assign(page, create(page));
 }
 

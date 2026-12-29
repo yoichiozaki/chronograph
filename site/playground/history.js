@@ -173,14 +173,6 @@ export function createHistory(page) {
     setStatus(`Created and checked out branch “${name}”. Commits now go on top of it.${page.misfits()}`);
   }
 
-  async function mergeBranch(other) {
-    if (!other || !S.branches.has(other)) return setStatus("Create another branch first.", true);
-    const ours = head();
-    const theirs = head(other);
-    const { note } = await advance(() => page.engine.merge(ours.snapshot, theirs.snapshot, `Merge ${other} into ${S.branch}`), { mergeOf: theirs.version });
-    setStatus(`Merged “${other}” into “${S.branch}” (three-way merge).${note}${page.misfits()}`);
-  }
-
   async function revertViewed() {
     if (S.view.derived) return;
     const { note } = await advance(() => page.engine.call("revert", { snapshot: head().snapshot, version: S.view.version, message: `Revert “${S.commits.get(S.view.version).message}”` }));
@@ -232,7 +224,7 @@ export function createHistory(page) {
     $("merge").addEventListener("click", () => {
       const other = $("merge-from").value;
       if (other) touch();
-      page.act(`Merging ${other}`, () => mergeBranch(other));
+      page.act(`Merging ${other}`, () => page.mergeBranch(other));
     });
     $("revert").addEventListener("click", () => {
       if (!S.view.derived) touch();

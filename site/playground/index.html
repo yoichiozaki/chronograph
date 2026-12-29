@@ -43,6 +43,7 @@
     <button id="stop" type="button">Stop</button>
   </div>
   <div id="banner" class="pg-banner" hidden></div>
+  <section id="conflicts" class="pg-panel pg-conflicts" aria-labelledby="conflicts-title" hidden></section>
 
   <section class="pg-layout">
     <aside class="pg-panel pg-history" aria-label="Versions">
@@ -176,12 +177,26 @@
           <option value="shortest_paths">Shortest paths from a source</option>
           <option value="components">Connected components</option>
           <option value="pagerank">PageRank (dynamic push)</option>
+          <option value="strong_components">Strongly connected components (directed)</option>
+          <option value="triangles">Triangles (undirected)</option>
+          <option value="core_numbers">Core numbers (undirected)</option>
+          <option value="max_flow">Maximum flow and minimum cut</option>
+          <option value="spanning_forest">Minimum spanning forest (undirected)</option>
+          <option value="dominators">Dominators from a root</option>
+          <option value="standing_query">Standing query</option>
         </select></label>
-        <label data-index="shortest_paths">Source node <input id="index-source" placeholder="the selected or first node" data-exact autocomplete="off" autocapitalize="off" spellcheck="false"></label>
-        <label data-index="shortest_paths components">Update policy <select id="index-policy"><option>conservative</option><option>dynamic</option></select></label>
+        <label data-index="shortest_paths max_flow">Source node <input id="index-source" placeholder="the selected or first node" data-exact autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+        <label data-index="max_flow">Sink node <input id="index-sink" placeholder="the second selected or last node" data-exact autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+        <label data-index="dominators">Root node <input id="index-root" placeholder="the selected or first node" data-exact autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+        <label data-index="standing_query">Query <textarea id="index-query" rows="4" spellcheck="false">MATCH (n)--(m)
+RETURN id(n) AS node, count(m) AS degree
+ORDER BY degree DESC, node LIMIT 10</textarea></label>
+        <label data-index="standing_query">Parameters (JSON) <input id="index-params" value="{}" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+        <label data-index="shortest_paths components strong_components triangles core_numbers max_flow spanning_forest dominators standing_query">Update policy <select id="index-policy"><option>conservative</option><option>dynamic</option></select></label>
         <div class="row"><button id="build-index" class="primary">Build on branch head</button><button id="drop-index" type="button">Stop</button></div>
         <div id="index-error" class="pg-error" role="alert" hidden></div>
         <p id="index-state" class="small"></p>
+        <div id="index-result" class="pg-result"></div>
         <ol id="index-log" class="pg-index-log"></ol>
       </section>
 

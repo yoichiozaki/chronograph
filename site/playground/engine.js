@@ -102,7 +102,7 @@ export class Engine {
   version = () => this.#version;
   create = (options) => this.call("create", options);
   commit = (parent, edits, message, timestamp) => this.call("commit", { parent, edits, message, timestamp });
-  merge = (ours, theirs, message) => this.call("merge", { ours, theirs, message });
+  merge = (ours, theirs, message, options = {}) => this.call("merge", { ours, theirs, message, ...options });
   diff = (old, current) => this.call("diff", { old, new: current });
   history = (snapshot) => this.call("history", { snapshot });
   run = (snapshot, algorithm, args = {}) => this.call("run", { snapshot, algorithm, args });

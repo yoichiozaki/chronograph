@@ -73,9 +73,12 @@ check("JSON typed into forms keeps integers exact and floats floats", () => {
   assert.equal(Object.getPrototypeOf(proto), Object.prototype);
   assert.deepEqual(Object.keys(proto), ["__proto__"]);
   for (const bad of ["", "{", "[1,]", '{"a":1,"a":2}', "01", "1.", "'a'", "1e400", '"\\x"', "[1] 2", '"a\nb"',
+    '{"k": "\\ud800"}', '{"\\ud800": 1}', '"\\udfff"', '"\\udc00\\ud800"', '"\ud800"',
     "nan", "-NaN", "Infinity1", "+Infinity", "- Infinity", "inf", "{NaN: 1}", "NaN()", "NaN(0x1)", "NaN(7ff8000000000001)", "NaN(0x7ff8000000000001", "NaN(0x7ff0000000000000)", "NaN(0x3ff0000000000000)"]) {
     assert.throws(() => parseJson(bad), SyntaxError, bad);
   }
+  assert.throws(() => parseJson('{"k": "\\ud800"}'), /half of a character.* 6/, "with the place where the string starts");
+  assert.equal(parseJson('"\\ud83d\\ude00"'), "😀");
   // Adjacent large integers stay distinct in the engine, and integral floats stay floats.
   const { z, ...valid } = parsed;
   assert.equal(z, null);
