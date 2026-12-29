@@ -90,7 +90,6 @@ use std::fmt;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::{Arc, OnceLock};
 
-use crate::adjacency::NeighborIter;
 use crate::cancel::Ticker;
 use crate::connectivity::{Reach, meet};
 use crate::diff::{ValueChange, classify, compose};
@@ -101,6 +100,7 @@ use crate::order::{IdOrder, budget};
 use crate::pvec::{CopyStats, PVec, Slot};
 use crate::slots::{PerNode, Slots, with_slots};
 use crate::sssp::{UpdateMode, UpdatePolicy};
+use crate::structure::{Move, Walk};
 use crate::symbols::{Handle, NO_HANDLE, NamesView};
 use crate::version::VersionId;
 
@@ -537,8 +537,7 @@ fn scan<M: Marks>(
     let mut stack: Vec<Handle> = Vec::new();
     let mut next_index = 0u32;
     let mut out = Vec::new();
-    // Call frames: (node, neighbors still to visit).
-    let mut frames: Vec<(Handle, NeighborIter<'_>)> = Vec::new();
+    let mut walk = Walk::new();
     let ticker = Ticker::new();
     for root in roots {
         if marks.get(root).is_some() {
@@ -547,44 +546,45 @@ fn scan<M: Marks>(
         marks.insert(root, Mark::new(next_index, NO_HANDLE));
         next_index += 1;
         stack.push(root);
-        frames.push((root, state.out(root).iter()));
-        while let Some(&mut (v, ref mut neighbors)) = frames.last_mut() {
+        walk.enter(root, state.out(root));
+        while let Some(next) = walk.step() {
             ticker.tick();
-            if let Some(a) = neighbors.next() {
-                *scanned += 1;
-                let w = a.node;
-                if w == v {
-                    *loops += 1;
-                    continue;
-                }
-                match step(v, w) {
-                    Step::Hide => continue,
-                    Step::Exit => {
-                        at(marks, v).exit = true;
+            let v = match next {
+                Move::See(v, w) => {
+                    *scanned += 1;
+                    if w == v {
+                        *loops += 1;
                         continue;
                     }
-                    Step::Follow => {}
-                }
-                match marks.get(w).map(|m| (m.index, m.on_stack)) {
-                    None => {
-                        marks.insert(w, Mark::new(next_index, v));
-                        next_index += 1;
-                        stack.push(w);
-                        frames.push((w, state.out(w).iter()));
+                    match step(v, w) {
+                        Step::Hide => continue,
+                        Step::Exit => {
+                            at(marks, v).exit = true;
+                            continue;
+                        }
+                        Step::Follow => {}
                     }
-                    // Still on the stack: in v's component.
-                    Some((index, true)) => at(marks, v).offer(index, w),
-                    // Its component is complete: another one.
-                    Some((_, false)) => {
-                        at(marks, v).exit = true;
-                        at(marks, w).entry = true;
+                    match marks.get(w).map(|m| (m.index, m.on_stack)) {
+                        None => {
+                            marks.insert(w, Mark::new(next_index, v));
+                            next_index += 1;
+                            stack.push(w);
+                            walk.enter(w, state.out(w));
+                        }
+                        // Still on the stack: in v's component.
+                        Some((index, true)) => at(marks, v).offer(index, w),
+                        // Its component is complete: another one.
+                        Some((_, false)) => {
+                            at(marks, v).exit = true;
+                            at(marks, w).entry = true;
+                        }
                     }
+                    continue;
                 }
-                continue;
-            }
-            frames.pop();
+                Move::Leave(v) => v,
+            };
             let m = *at(marks, v);
-            let parent = frames.last().map(|&(p, _)| p);
+            let parent = walk.last();
             if m.low == m.index {
                 if let Some(p) = parent {
                     at(marks, p).exit = true;

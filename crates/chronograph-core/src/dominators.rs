@@ -60,7 +60,6 @@ use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
-use crate::adjacency::NeighborIter;
 use crate::cancel::Ticker;
 use crate::diff::{ValueChange, changed_values, classify, compose};
 use crate::error::{Error, Result};
@@ -69,6 +68,7 @@ use crate::order::{IdOrder, budget};
 use crate::pvec::{CopyStats, PVec, Slot};
 use crate::slots::{Numbers, Slots, with_slots};
 use crate::sssp::{UpdateMode, UpdatePolicy};
+use crate::structure::{Move, Walk};
 use crate::symbols::{Handle, NO_HANDLE};
 use crate::version::VersionId;
 
@@ -256,26 +256,24 @@ fn lengauer_tarjan(
     let mut vertex: Vec<Handle> = vec![NO_HANDLE, root];
     let mut parent: Vec<u32> = vec![0, 0];
     numbers.set(root, 1);
-    let mut frames: Vec<(Handle, u32, NeighborIter<'_>)> = vec![(root, 1, flow.out(root).iter())];
+    let mut walk = Walk::new();
+    walk.enter(root, flow.out(root));
     let ticker = Ticker::new();
-    while let Some(&mut (v, nv, ref mut neighbors)) = frames.last_mut() {
+    while let Some(step) = walk.step() {
         ticker.tick();
-        if let Some(a) = neighbors.next() {
-            if *scanned >= limit {
-                return None;
-            }
-            *scanned += 1;
-            let w = a.node;
-            if numbers.get(w) == UNSEEN && allow(v, w) {
-                let nw = vertex.len() as u32;
-                numbers.set(w, nw);
-                vertex.push(w);
-                parent.push(nv);
-                frames.push((w, nw, flow.out(w).iter()));
-            }
+        let Move::See(v, w) = step else {
             continue;
+        };
+        if *scanned >= limit {
+            return None;
         }
-        frames.pop();
+        *scanned += 1;
+        if numbers.get(w) == UNSEEN && allow(v, w) {
+            numbers.set(w, vertex.len() as u32);
+            vertex.push(w);
+            parent.push(numbers.get(v));
+            walk.enter(w, flow.out(w));
+        }
     }
     let n = vertex.len() - 1;
     let mut semi: Vec<u32> = (0..=n as u32).collect();
