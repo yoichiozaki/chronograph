@@ -377,6 +377,7 @@ the nodes with a road to Osaka. Lookups change what a statement costs and nothin
 found passes all checks in their order, and the rows, their order and the errors are those of
 trying every node. To that end, a condition that may raise an error, such as `n.pop + 1 > 3`,
 keeps the conditions after it from being used, so write selective ones first.
+[`cg.explain`](slow-queries.md) shows which lookup a query uses, and how many nodes it leaves.
 
 The indexes behind this need no care: there is nothing to create, name or drop. The first
 statement that can use an index builds it, by sorting the values of the attribute (or the labels)

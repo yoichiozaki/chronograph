@@ -52,6 +52,7 @@ edits, message, timestamp)`, `merge(ours, theirs, message, timestamp, options)` 
 theirs, options)` (`options` are more fields, such as `{ implied_nodes: true }`, in a plain object or a
 `Map` like those of `call`; one that is an argument already, such as `message`, is a `TypeError`),
 `diff(old, new)`, `content(snapshot)`, `history(snapshot)`, `query(snapshot, text, params, max_rows)`,
+`explain(snapshot, text, params, run, max_rows)`,
 `queryHistory(snapshot, text, params, since, max_rows)`, `execute(parent, text, params, message, timestamp, max_rows)`,
 `run(snapshot, algorithm, args)` and `release(snapshots, indexes, programs)`.
 `memoryBytes` is the size of the module's memory.
@@ -191,7 +192,7 @@ operation that returns a snapshot also takes `"digest": false`, which skips it (
 graph. A commit without edits (or an `execute` that changes nothing) reports its parent's
 digest, as the content is the same.
 
-For `query`, `execute`, `query_history` and `standing_query` indexes, `max_rows` (an unsigned
+For `query`, `query_explain`, `execute`, `query_history` and `standing_query` indexes, `max_rows` (an unsigned
 64-bit integer, omitted for no limit) bounds the rows of each step, including intermediate
 results. Exceeding it raises `LimitExceededError`. A `LIMIT` that stops the search early
 counts only the matches needed. With `max_rows`, [standing queries and histories](standing-queries.md#row-limits)
@@ -230,6 +231,7 @@ cg.query(v2.snapshot, "MATCH (n) RETURN n LIMIT 1", {}, 1);
 | `common_ancestor` | `a`, `b` | version ID, from the parents alone |
 | `is_ancestor` | `a`, `b` | whether `a` is an ancestor of (or equal to) `b` |
 | `query` | `snapshot`, `query`, `params` ({}), `max_rows`, `typed` (false) | `{columns, kinds, rows}` ([query language](query.md); [kinds of columns](#protocol)) |
+| `query_explain` | `snapshot`, `query`, `params` ({}), `run` (false), `max_rows` | `{steps, maintained, reason, text}`: [how the query is answered](slow-queries.md). Each step is `{kind, part, binds, access, lookup, estimate, rows, tried, steps}`; `rows` and `tried` are `null` without `run` |
 | `query_history` | `snapshot`, `query`, `params` ({}), `since` (a version of the history), `max_rows`, `typed` (false) | `{columns, spans: [{row, since, until, since_time, until_time}], stats}`: every row that the query has had along the history, with the versions in which it came and went ([details](standing-queries.md#what-a-query-has-returned-query_history)) |
 | `sparql_query_history` | `snapshot`, `query`, `params`, `base`, `now`, `seed`, `max_solutions` as for `sparql_query`, `since` | the same for the solutions of a SPARQL `SELECT` or `ASK`, with node IDs in the rows ([details](sparql.md#what-a-query-has-returned-query_history)) |
 | `execute` | `parent`, `query`, `params` ({}), `max_rows`, `edits` ([]), `message` (""), `timestamp`, `typed` (false) | child snapshot of `parent` with the `edits` and then the statement applied ([changing a workspace](query.md#changing-a-workspace)): the summary plus `columns`, `kinds`, `rows` and `counters` (`{nodes_created, nodes_deleted, edges_created, edges_deleted, properties_set, labels_added, labels_removed}`); nothing is registered when it fails |
@@ -247,6 +249,7 @@ cg.query(v2.snapshot, "MATCH (n) RETURN n LIMIT 1", {}, 1);
 | `rdf_append` | as for `rdf_commit` | child of `parent` with the document [added](rdf.md#the-mapping): the RDF merge, in which the document's blank nodes are new ones |
 | `rdf_serialize` | `snapshot`, `format` ("turtle"), `prefixes` ({prefix: namespace}) | `{data}`: the document |
 | `rdf_canonicalize` | `snapshot`, or `data`, `format` and `base`; `hash` ("sha256" or "sha384"), `work_limit` | `{data, work}`: RDFC-1.0 canonical N-Quads and the work it took |
+| `sparql_explain` | `snapshot`, `query`, `params`, `base`, `now`, `seed`, `max_solutions` as for `sparql_query`, `run` (false) | the same as for `query_explain`, for a SPARQL query |
 | `sparql_query` | `snapshot`, `query` ([SPARQL](sparql.md) 1.1 with the triple terms of 1.2), `params` ({variable: node ID}), `base`, `now`, `seed` (0), `max_solutions`, `format` ("json", "csv", "tsv" or "xml"); `graph` ("triples" or "snapshot") and `message` ("") for `CONSTRUCT` and `DESCRIBE` | `SELECT` and `ASK`: the SPARQL 1.1 Query Results JSON Format (`{head, results}`, `{head, boolean}`), or `{text}` with the document in another [results format](sparql.md#results-formats) (`InvalidValueError` for CSV or TSV of an `ASK`, and for any of them of a graph); `CONSTRUCT` and `DESCRIBE`: `{triples: [[s, p, o]]}` (node IDs), or with `graph: "snapshot"` the root snapshot of a new lineage holding them |
 | `sparql_update` | `parent`, `update` (a [SPARQL 1.1 Update](sparql.md#updates) request), `params` ({variable: node ID}, for every operation), `base`, `now`, `seed` (0), `max_solutions`, `message` (""), `timestamp` | child snapshot of `parent` with the request applied: the summary plus `operations`, `deleted` and `inserted` (quads); nothing is registered when it fails |
 | `index` | `snapshot`, `kind`, and per kind: `source`, `direction` ("forward"), `policy` ("conservative") for `shortest_paths`; `weak` (false), `policy` for `components`; `damping` (0.85), `tolerance` (1e-6) for `pagerank`; `policy` for `strong_components`, `triangles`, `core_numbers` and `spanning_forest`, with `source` and `sink` for `max_flow` and with `root` for `dominators` ([below](#indexes-of-the-structure)); `program`, `policy`, `max_facts`, `max_work` for `datalog` ([Datalog](datalog.md#webassembly)); `shapes` (a snapshot) or `shapes_data`, `shapes_format` ("turtle") and `shapes_base`, `shapes_graph`, `policy`, `graph` for `shacl`, which takes `reasoner` (an index) instead of `snapshot` and `graph` to validate its entailments ([SHACL](shacl.md#webassembly)); `profile` ("owl-rl" or "rdfs"), `graph`, `policy`, `max_facts`, `max_work` for `reasoner` ([ontologies](ontology.md#webassembly)) | index summary `{index, kind, version, mode, stats, ...}` |

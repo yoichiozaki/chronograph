@@ -93,11 +93,13 @@ are applied when the rows are read, by the caller or by what follows a `WITH`.
 not maintain: it is evaluated from scratch on every version, `maintained` is `False`, and every
 `at` reports `mode == "rebuild"` with the construct in `stats["reason"]`. So is a query one of whose
 parts has more than 128 steps: the start of each pattern is one, and so is each hop from there (a
-relationship together with the node after it), each `UNWIND` and each `WITH`. `OPTIONAL MATCH` often says the same as a subquery:
+relationship together with the node after it), each `UNWIND` and each `WITH`. [`cg.explain`](slow-queries.md) says the
+same of a query without running it: `maintained`, and the construct in `reason`. `OPTIONAL MATCH` often says the same as a subquery:
 
 ```python
 dead_ends = cg.standing_query(v1, "MATCH (a) WHERE NOT (a)-->() RETURN a", policy="dynamic")
 assert not dead_ends.maintained
+assert "a pattern predicate" in cg.explain(v1, dead_ends.text).reason
 moved = dead_ends.at(v2)
 assert moved.mode == "rebuild" and "a pattern predicate" in moved.stats["reason"]
 assert moved.result == cg.query(v2, dead_ends.text)

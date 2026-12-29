@@ -231,7 +231,9 @@ class AgainstTheRecommendation(unittest.TestCase):
                 # Patterns that some triples fit, with variables that they may share.
                 patterns: dict[str, Any] = {}
                 for _ in range(3):
-                    terms = [("var", rng.choice("xyz")) if rng.random() < 0.6 else ("const", t) for t in rng.choice(facts)]
+                    terms = [
+                        ("var", rng.choice("xyz")) if rng.random() < 0.6 else ("const", t) for t in rng.choice(facts)
+                    ]
                     patterns[" ".join(f"?{t}" if kind == "var" else f"<{t}>" for kind, t in terms)] = terms
                 plan = sparql.explain(snapshot, f"SELECT * {{ {' . '.join(patterns)} }}", run=True)
                 steps = [step for step in plan.steps if step.kind == "triple"]

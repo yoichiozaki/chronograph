@@ -50,7 +50,9 @@ The following are **public API** and follow the policy above:
   the bytes produced for a given content never change within a format version.
 
 **Not covered** (may change in any release): `repr()` strings and `Display` texts of errors
-(match on exception classes and attributes, not on messages), the format of `version_id` strings
+(match on exception classes and attributes, not on messages), the plans of `explain`: their text, which changes only
+with a reason, so that doctests can use it, and which steps, lookups and numbers a query has (the names and types
+of the fields are covered), the format of `version_id` strings
 (opaque; compare them only for equality within one process), the exact values of work counters in
 `stats` (their meaning is stable, but better algorithms do less work), performance
 characteristics, private modules (those whose names begin with an underscore, such as
