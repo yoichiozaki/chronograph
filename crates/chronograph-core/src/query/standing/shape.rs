@@ -14,8 +14,8 @@ use super::super::value::Slots;
 use super::keys::Part;
 use crate::attrs::Value;
 
-/// The most steps of one part of a maintained query: nodes and relationships of patterns, `UNWIND`
-/// and `WITH`. The standing matcher recurses once per step, unlike the matcher of queries, so that
+/// The most steps of one part of a maintained query: the start of each pattern and each of its hops
+/// (a relationship with the node after it), `UNWIND` and `WITH`. The standing matcher recurses once per step, unlike the matcher of queries, so that
 /// patterns of any length would run out of stack.
 const MAX_STEPS: usize = 128;
 
@@ -39,12 +39,41 @@ pub(crate) fn unsupported(stmt: &Statement) -> Option<&'static str> {
         }
         if steps > MAX_STEPS {
             return Some(
-                "more than 128 nodes and relationships in its patterns (an UNWIND or a WITH \
-                 counts like one)",
+                "more than 128 steps in its patterns (the start and each hop count one, like an \
+                 UNWIND or a WITH)",
             );
         }
     }
     None
+}
+
+/// Whether evaluating one of the properties `props` of a pattern can raise an error. (A variable can:
+/// the pattern may bind it only later.)
+fn can_fail(props: &[(String, Expr)]) -> bool {
+    fn safe(e: &Expr) -> bool {
+        match e {
+            Expr::Lit(_) | Expr::Null | Expr::Param(_) => true,
+            Expr::List(_) | Expr::Map(_) => children(e).into_iter().all(safe),
+            _ => false,
+        }
+    }
+    !props.iter().all(|(_, e)| safe(e))
+}
+
+/// The least numbers of edges of the trails that a query looks for only in graphs with so many
+/// edges, and whose relationships have properties that can raise an error: the edges that are there
+/// already raise it once there are enough. (With a least number of 1 there are none.)
+pub(crate) fn late_trails(stmt: &Statement) -> Vec<u64> {
+    let clauses = stmt.parts.iter().flat_map(|part| &part.clauses);
+    let patterns = clauses.flat_map(|clause| match &clause.kind {
+        ClauseKind::Match { patterns, .. } => patterns.as_slice(),
+        _ => &[],
+    });
+    let rels = patterns.flat_map(|p| p.steps.iter().map(|(rel, _)| rel));
+    rels.filter(|rel| can_fail(&rel.props))
+        .filter_map(|rel| rel.hops.map(|(min, _)| min))
+        .filter(|min| *min > 1)
+        .collect()
 }
 
 /// Attribute keys a query reads.
@@ -207,6 +236,8 @@ pub(crate) struct NodeStep<'p, 'q> {
     pub(crate) place: Place,
     /// Whether the step binds a node that nothing before it bound (`place` is the step then).
     pub(crate) new: bool,
+    /// Whether checking the properties of the node can raise an error.
+    pub(crate) can_fail: bool,
     /// How to find the start of a pattern that is not bound.
     pub(crate) access: Option<&'p Access<'q>>,
     pub(crate) rel: Option<RelStep<'q>>,
@@ -221,6 +252,17 @@ pub(crate) struct RelStep<'q> {
     /// Whether keys record the direction of the edge (`Both` on a directed graph, where an outgoing
     /// and an incoming arc can lead to the same node).
     pub(crate) bit: bool,
+    /// Whether checking its properties can raise an error.
+    pub(crate) can_fail: bool,
+}
+
+impl NodeStep<'_, '_> {
+    /// Whether the step goes on only to the node that is bound already. If a check on the way can
+    /// raise an error, it goes to every neighbor, like the matcher of queries.
+    pub(crate) fn returns(&self) -> bool {
+        let checked = self.can_fail || self.rel.as_ref().is_some_and(|rel| rel.can_fail);
+        !self.new && !checked
+    }
 }
 
 /// An instruction of a stage. A match goes through them in order, once each, except that an
@@ -337,6 +379,7 @@ pub(crate) fn stages<'p, 'q>(plan: &'p Plan<'q>, directed: bool) -> Vec<Stage<'p
                                 slot: *rel_slot,
                                 src: last,
                                 bit: directed && rel.dir == Dir::Both,
+                                can_fail: can_fail(&rel.props),
                             };
                             (*node, *node_slot, None, Some(rel))
                         }
@@ -357,6 +400,7 @@ pub(crate) fn stages<'p, 'q>(plan: &'p Plan<'q>, directed: bool) -> Vec<Stage<'p
                         slots,
                         place,
                         new: place == here,
+                        can_fail: can_fail(&pat.props),
                         access,
                         rel,
                     }));

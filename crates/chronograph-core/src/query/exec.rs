@@ -7,6 +7,7 @@
 //! the next operator one at a time, and a `LIMIT` that is reached stops the operators before it;
 //! the other projections and the clauses that change the graph collect every row first.
 
+use std::cell::Cell;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::Range;
@@ -157,6 +158,8 @@ pub(crate) struct Program<'q> {
     pub(crate) lists: Arc<Lists>,
     /// Those that came with the last rows.
     pub(crate) recent: Recent,
+    /// How many candidate nodes and edges its matchers examined.
+    pub(crate) work: Cell<u64>,
 }
 
 /// A planned subquery: the outer variables it reads, with their slots in its first segment.
@@ -639,6 +642,7 @@ pub(crate) fn plan<'q>(
         subs,
         lists: Arc::new(Lists::new(stmt.lists, params)),
         recent: Recent::new(stmt.lists),
+        work: Cell::new(0),
     })
 }
 
@@ -1629,6 +1633,15 @@ pub(crate) fn run(
     stmt: &Statement,
     params: &BTreeMap<String, Value>,
 ) -> Result<QueryResult> {
+    Ok(run_counted(snapshot, stmt, params)?.0)
+}
+
+/// [`run`] with the number of candidate nodes and edges that the matchers examined.
+pub(crate) fn run_counted(
+    snapshot: &Snapshot,
+    stmt: &Statement,
+    params: &BTreeMap<String, Value>,
+) -> Result<(QueryResult, u64)> {
     let mut program = plan(stmt, params)?;
     let kinds = program.kinds();
     let view = StateView::of_version(snapshot, &kinds, program.traverses_all());
@@ -1638,10 +1651,11 @@ pub(crate) fn run(
         let view = StateView::of_version(snapshot, &kinds, true);
         rows = read(&program, &view, params);
     }
-    Ok(QueryResult {
+    let result = QueryResult {
         columns: std::mem::take(&mut program.columns),
         rows: rows?,
-    })
+    };
+    Ok((result, program.work.get()))
 }
 
 /// The rows of a planned read-only statement on `view`.

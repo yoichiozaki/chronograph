@@ -181,7 +181,7 @@ impl Back {
         if let Some(rel) = &seed.rel {
             learn(rel.src, &mut known, &mut matched);
             // (A trail may go on from the seed, to any end.)
-            if !seed.new && rel.pat.hops.is_none() {
+            if seed.returns() && rel.pat.hops.is_none() {
                 learn(seed.place, &mut known, &mut matched);
             }
         }
@@ -454,12 +454,14 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
             }
         }
         // Changed nodes that the step binds for the first time, reached through unchanged
-        // edges (changed ones are seeds above).
+        // edges (changed ones are seeds above). If it returns to a node, others give no match, but
+        // the query checks them before it compares them, which can raise an error.
+        let checked = step.new || step.can_fail;
         let from = HandleView::reverse(rel.pat.dir);
         if let Some((min, max)) = rel.pat.hops {
             let held = rel.slot.is_some();
             let min = if held { 1 } else { min.max(1) };
-            if !step.new && !held {
+            if !checked && !held {
                 return Ok(());
             }
             for &w in &changed.nodes {
@@ -473,7 +475,7 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
             }
             return Ok(());
         }
-        if step.new {
+        if checked {
             for &w in &changed.nodes {
                 if !view.has_node(w) {
                     continue;
@@ -598,7 +600,7 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
             }
             fixed.set(rel.src, Some(cur));
             if let Choice::Edge((next, _)) = &seed
-                && !step.new
+                && step.returns()
             {
                 if self.changed.node(*next) || fixed.node(step.place).is_some_and(|x| x != *next) {
                     return Ok(());

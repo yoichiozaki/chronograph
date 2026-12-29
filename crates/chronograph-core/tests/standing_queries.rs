@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 
 use chronograph_core::query::{
-    ColumnKind, QueryChanges, StandingOptions, StandingQuery, column_kinds,
+    ColumnKind, QueryChanges, StandingOptions, StandingQuery, column_kinds, query_history,
 };
 use chronograph_core::{
     Error, Graph, QueryResult, Snapshot, UpdateMode, UpdatePolicy, Value, query,
@@ -1731,11 +1731,7 @@ fn patterns_of_more_than_128_steps_are_recomputed() {
         assert_eq!(rows(&next), [[Value::Int((steps - n) as i64)]]);
         assert_fresh(&next);
         let why = next.stats().reason.clone().unwrap_or_default();
-        assert_eq!(
-            why.contains("more than 128 nodes and relationships"),
-            !maintained,
-            "{why}"
-        );
+        assert_eq!(why.contains("more than 128 steps"), !maintained, "{why}");
     }
     // Many patterns and clauses count together.
     let text = format!("MATCH (a){} RETURN a", " MATCH (a), (a)".repeat(64));
@@ -1810,6 +1806,167 @@ fn updates_raise_the_errors_a_fresh_query_raises() {
     let next = sq.at(&w.commit("")).unwrap();
     assert_eq!(next.mode(), UpdateMode::Incremental);
     assert_eq!(rows(&next), strs(&[&["a", "c"]]));
+}
+
+/// Moves `text` from `base` to the version that `edit` makes of it: the update, under both policies,
+/// and the history raise the error of a fresh query, the division by zero.
+fn assert_moves_to_the_error(base: &Snapshot, text: &str, edit: impl FnOnce(&mut Graph)) {
+    let sq = StandingQuery::build(base, text, &no_params()).unwrap();
+    assert!(sq.is_maintained(), "{text}");
+    let mut w = base.branch();
+    edit(&mut w);
+    let target = w.commit("");
+    let fresh = query(&target, text, &no_params()).unwrap_err().to_string();
+    assert!(fresh.contains("division by zero"), "{text}: {fresh}");
+    for policy in [UpdatePolicy::Conservative, UpdatePolicy::Dynamic] {
+        let moved = sq.with_policy(policy).at(&target);
+        let got = moved.map(|sq| rows(&sq)).map_err(|e| e.to_string());
+        assert_eq!(got, Err(fresh.clone()), "{text}, {policy:?}");
+    }
+    let history = query_history(&target, text, &no_params(), None);
+    let got = history.map(|h| h.spans.len()).map_err(|e| e.to_string());
+    assert_eq!(got, Err(fresh), "{text}");
+}
+
+#[test]
+fn a_pattern_that_returns_to_a_node_raises_errors_on_the_way_to_others() {
+    // The query checks a relationship and the node after it before it compares this node with the
+    // one that is bound.
+    let mut g = Graph::directed();
+    g.add_node_with_attrs("a", [("d", Value::Int(0))]).unwrap();
+    g.add_node("b").unwrap();
+    let base = g.commit("");
+    for text in [
+        "MATCH (a)-[{x: 1 / a.d}]->(a) RETURN a",
+        "MATCH (a)-->(a {x: 1 / 0}) RETURN a",
+        "MATCH (a)-[*]->(a {x: 1 / 0}) RETURN a",
+        "MATCH (a) WITH DISTINCT a MATCH (a)-->(a {x: 1 / 0}) RETURN a",
+    ] {
+        assert_moves_to_the_error(&base, text, |g| {
+            g.add_edge("a", "b", 1).unwrap();
+        });
+    }
+    // Between the same nodes, a label can be what lets the query come to the expression.
+    g.add_edge("a", "b", 1).unwrap();
+    let base = g.commit("");
+    for text in [
+        "MATCH (a)-->(a:L {x: 1 / 0}) RETURN a",
+        "MATCH (a)-[*]->(a:L {x: 1 / 0}) RETURN a",
+    ] {
+        assert_moves_to_the_error(&base, text, |g| g.set_node_attr("b", "label", "L").unwrap());
+    }
+    // With the error already there, a fresh standing query raises it as well.
+    for text in [
+        "MATCH (a)-->(a {x: 1 / 0}) RETURN a",
+        "MATCH (a)-[{x: 1 / 0}]->(a) RETURN a",
+    ] {
+        let got = StandingQuery::build(&base, text, &no_params()).unwrap_err();
+        assert!(got.to_string().contains("division by zero"), "{got}");
+    }
+    // What cannot fail is followed as before, and what can but does not gives the same rows.
+    for text in [
+        "MATCH (a)-[{x: 1}]->(a) RETURN a",
+        "MATCH (a)-[{x: 1 / a.k}]->(a {y: a.k * 2}) RETURN a",
+    ] {
+        let mut w = Graph::directed();
+        for id in ["a", "b", "c"] {
+            w.add_node_with_attrs(id, [("k", Value::Int(1)), ("y", Value::Int(2))])
+                .unwrap();
+        }
+        let sq = standing(&w.commit(""), text, UpdatePolicy::Dynamic);
+        for (tail, head) in [("a", "a"), ("a", "b"), ("b", "b")] {
+            w.add_edge_with_attrs(tail, head, 1, [("x", Value::Int(1))])
+                .unwrap();
+        }
+        w.set_node_attr("c", "y", 3).unwrap();
+        let next = sq.at(&w.commit("")).unwrap();
+        assert_eq!(next.mode(), UpdateMode::Incremental);
+        assert_eq!(rows(&next), strs(&[&["a"], &["b"]]));
+        assert_fresh(&next);
+    }
+}
+
+#[test]
+fn a_trail_that_gets_enough_edges_raises_the_errors_of_the_old_ones() {
+    // A query does not look for trails longer than the number of edges, so the first edge is
+    // checked only when there is a second one, wherever that is.
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b", "c", "d"]).unwrap();
+    g.set_node_attr("a", "d", 0).unwrap();
+    g.add_edge_with_attrs("a", "b", 1, [("type", Value::from("T"))])
+        .unwrap();
+    let base = g.commit("");
+    for text in [
+        "MATCH ()-[:T*2 {x: 1 / 0}]->() RETURN count(*)",
+        "MATCH (a)-[:T*2 {x: 1 / a.d}]->() RETURN count(*)",
+    ] {
+        assert_moves_to_the_error(&base, text, |g| {
+            g.add_edge("c", "d", 1).unwrap();
+        });
+    }
+    // Only an expression that can fail needs a full evaluation, and only at this number.
+    let edges = [("c", "d"), ("d", "c")];
+    for (text, modes) in [
+        (
+            "MATCH (a)-[*2 {x: 1}]->(b) RETURN a, b",
+            [UpdateMode::Incremental; 2],
+        ),
+        (
+            "MATCH (a)-[*2 {x: 2 / 2}]->(b) RETURN a, b",
+            [UpdateMode::Rebuild, UpdateMode::Incremental],
+        ),
+    ] {
+        let mut w = base.branch();
+        let mut sq = standing(&base, text, UpdatePolicy::Dynamic);
+        for ((tail, head), mode) in edges.into_iter().zip(modes) {
+            w.add_edge_with_attrs(tail, head, 1, [("x", Value::Int(1))])
+                .unwrap();
+            sq = sq.at(&w.commit("")).unwrap();
+            assert_eq!(sq.mode(), mode, "{text}");
+            let why = sq.stats().reason.clone().unwrap_or_default();
+            assert_eq!(
+                why.contains("2 edges"),
+                mode == UpdateMode::Rebuild,
+                "{why}"
+            );
+            assert_fresh(&sq);
+        }
+        assert_eq!(rows(&sq), strs(&[&["c", "c"], &["d", "d"]]));
+    }
+}
+
+/// The work of an evaluation by the matcher of queries, counted by hand: the candidate nodes and
+/// edges, as for the matcher of standing queries.
+#[test]
+fn full_evaluations_count_their_work() {
+    let mut g = Graph::directed();
+    g.add_node("a").unwrap();
+    g.add_edge("a", "a", 1).unwrap();
+    let first = g.commit("");
+    let second = g.commit("");
+    for (text, work) in [
+        // The node; then for the predicate the node, the edge and the node behind it.
+        ("MATCH (n) WHERE (n)-->() RETURN n", 1 + 3),
+        ("MATCH (n) WHERE (n)-[*]->() RETURN n", 1 + 3),
+        ("MATCH (n) WHERE EXISTS { MATCH (m) } RETURN n", 1 + 1),
+    ] {
+        let sq = standing(&first, text, UpdatePolicy::Dynamic);
+        assert_eq!(rows(&sq), strs(&[&["a"]]));
+        let next = sq.at(&second).unwrap();
+        assert_eq!(next.mode(), UpdateMode::Rebuild);
+        assert_eq!((sq.stats().work, next.stats().work), (work, work), "{text}");
+        let history = query_history(&second, text, &no_params(), None).unwrap();
+        assert_eq!(history.stats.work, 2 * work, "{text}");
+    }
+    // An error behind the page: the standing matcher tries both nodes, and then the query one.
+    let mut g = Graph::directed();
+    g.add_node_with_attrs("a", [("k", Value::Int(1))]).unwrap();
+    g.add_node_with_attrs("b", [("k", Value::Int(0))]).unwrap();
+    let text = "MATCH (n) WHERE 1 / n.k = 1 RETURN n LIMIT 1";
+    let sq = standing(&g.commit(""), text, UpdatePolicy::Dynamic);
+    assert!(!sq.is_maintained());
+    assert_eq!(sq.stats().work, 2 + 1);
+    assert_eq!(sq.at(&g.commit("")).unwrap().stats().work, 2 + 1);
 }
 
 #[test]

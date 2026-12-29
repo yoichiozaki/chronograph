@@ -18,7 +18,8 @@
 //!   are recomputed for the groups whose matches changed. `SKIP` and `LIMIT` are applied when
 //!   the rows are read.
 //! * **Recomputed**: pattern predicates and `EXISTS` subqueries, and a part of a query with more
-//!   than 128 nodes and relationships in its patterns (an `UNWIND` or a `WITH` counts like one).
+//!   than 128 steps in its patterns: the start of a pattern and each hop (a relationship with the
+//!   node after it) count one, and so does an `UNWIND` or a `WITH`.
 //!   Such a query is evaluated from scratch on every version: [`StandingQuery::at`] reports
 //!   [`UpdateMode::Rebuild`] with the construct as the reason, and
 //!   [`StandingQuery::is_maintained`] is `false`.
@@ -203,6 +204,8 @@ struct Compiled {
     /// The construct that makes the query recomputed, if any.
     unsupported: Option<&'static str>,
     reads: Reads,
+    /// See [`shape::late_trails`].
+    late_trails: Vec<u64>,
 }
 
 impl Compiled {
@@ -274,7 +277,6 @@ struct Inner {
     parent: Option<u64>,
     query: Arc<Compiled>,
     snapshot: Snapshot,
-    policy: UpdatePolicy,
     data: Data,
     /// Rows added and removed since `parent`, in output form.
     delta: Option<(Vec<Values>, Vec<Values>)>,
@@ -293,6 +295,7 @@ const MIN_BUDGET: u64 = 4096;
 #[derive(Clone)]
 pub struct StandingQuery {
     inner: Arc<Inner>,
+    policy: UpdatePolicy,
 }
 
 impl fmt::Debug for StandingQuery {
@@ -301,7 +304,7 @@ impl fmt::Debug for StandingQuery {
             .field("version_id", &self.version_id())
             .field("rows", &self.row_count())
             .field("mode", &self.inner.stats.mode)
-            .field("policy", &self.inner.policy)
+            .field("policy", &self.policy)
             .finish()
     }
 }
@@ -384,7 +387,11 @@ fn joined(part: usize, (at, values): &state::Entry) -> (MatchKey, Row) {
 }
 
 /// Evaluates a maintained query on `snapshot` with the standing matcher.
-fn maintained(query: &Compiled, snapshot: &Snapshot) -> std::result::Result<(State, u64), Stop> {
+fn maintained(
+    query: &Compiled,
+    snapshot: &Snapshot,
+    work: &mut Work,
+) -> std::result::Result<State, Stop> {
     let program = query.plan()?;
     let names = snapshot.names();
     let content = snapshot.with_lookups(&program.kinds());
@@ -396,11 +403,6 @@ fn maintained(query: &Compiled, snapshot: &Snapshot) -> std::result::Result<(Sta
     };
     let union = shape::union(&program);
     let planned = Planned::new(&program, union.as_ref(), &names, view.directed);
-    let mut work = Work {
-        done: 0,
-        budget: u64::MAX,
-        seeds: 0,
-    };
     let (changed, touched) = (Changed::default(), HashSet::new());
     let mut parts = Vec::with_capacity(planned.parts.len());
     let mut pages = Vec::with_capacity(planned.parts.len());
@@ -414,7 +416,7 @@ fn maintained(query: &Compiled, snapshot: &Snapshot) -> std::result::Result<(Sta
                 found.push((key, row.clone()));
                 Ok(())
             };
-            let mut search = Search::new(&cx, stage, &changed, &touched, &mut work);
+            let mut search = Search::new(&cx, stage, &changed, &touched, work);
             let mut anchors = Anchors::new();
             match (states.last(), before) {
                 (Some(last), Some(before)) => {
@@ -445,26 +447,22 @@ fn maintained(query: &Compiled, snapshot: &Snapshot) -> std::result::Result<(Sta
         Some(ctx) => Some(Body::build(ctx, &cx, rows)?),
         None => None,
     };
-    let state = State {
+    Ok(State {
         parts,
         union,
         pages,
-    };
-    Ok((state, work.done))
+    })
 }
 
-/// The rows of a fresh query on `snapshot`, as values.
-fn fresh(query: &Compiled, snapshot: &Snapshot) -> Result<Vec<Values>> {
+/// The rows of a fresh query on `snapshot`, as values, and its matching work.
+fn fresh(query: &Compiled, snapshot: &Snapshot) -> Result<(Vec<Values>, u64)> {
     let ticker = Ticker::new();
-    let result = exec::run(snapshot, &query.stmt, &query.params)?;
-    Ok(result
-        .rows
-        .iter()
-        .map(|row| {
-            ticker.tick();
-            row.iter().map(V::from_value).collect()
-        })
-        .collect())
+    let (result, work) = exec::run_counted(snapshot, &query.stmt, &query.params)?;
+    let rows = result.rows.iter().map(|row| {
+        ticker.tick();
+        row.iter().map(V::from_value).collect()
+    });
+    Ok((rows.collect(), work))
 }
 
 /// A full evaluation of `query` on `snapshot`: maintained if possible, otherwise from scratch
@@ -474,20 +472,25 @@ fn evaluate(query: &Compiled, snapshot: &Snapshot) -> Result<(Data, u64)> {
         let reason = format!(
             "the query uses {what}, which standing queries evaluate from scratch on every version"
         );
-        let rows = fresh(query, snapshot)?;
-        return Ok((Data::Recomputed { rows, reason }, 0));
+        let (rows, work) = fresh(query, snapshot)?;
+        return Ok((Data::Recomputed { rows, reason }, work));
     }
-    match maintained(query, snapshot) {
-        Ok((state, work)) => Ok((Data::Maintained(state), work)),
+    let mut work = Work {
+        done: 0,
+        budget: u64::MAX,
+        seeds: 0,
+    };
+    match maintained(query, snapshot, &mut work) {
+        Ok(state) => Ok((Data::Maintained(state), work.done)),
         Err(_) => {
             // The query's own evaluation reports the error it meets first; if it meets none
             // (the error is in a row after its SKIP and LIMIT page), every version is
             // evaluated from scratch until a full evaluation succeeds again.
-            let rows = fresh(query, snapshot)?;
+            let (rows, more) = fresh(query, snapshot)?;
             let reason = "a row that the query skips (after its SKIP and LIMIT page) raises an \
                           error, so the standing query evaluates every version from scratch"
                 .to_string();
-            Ok((Data::Recomputed { rows, reason }, 0))
+            Ok((Data::Recomputed { rows, reason }, work.done + more))
         }
     }
 }
@@ -639,6 +642,7 @@ impl StandingQuery {
             columns,
             unsupported: shape::unsupported(&stmt),
             reads: Reads::of(&stmt),
+            late_trails: shape::late_trails(&stmt),
             stmt,
         });
         let (data, work) = evaluate(&query, snapshot)?;
@@ -649,7 +653,6 @@ impl StandingQuery {
             parent: None,
             query,
             snapshot: snapshot.clone(),
-            policy: options.policy,
             data,
             delta: None,
             stats,
@@ -657,6 +660,7 @@ impl StandingQuery {
         };
         let mut out = StandingQuery {
             inner: Arc::new(me),
+            policy: options.policy,
         };
         let rows = out.row_count() as u64;
         Arc::get_mut(&mut out.inner)
@@ -673,6 +677,10 @@ impl StandingQuery {
     ///   edge or changes a weight or an attribute that the query reads (insertions only);
     ///   otherwise a rebuild with the first such change as the reason.
     /// * `Dynamic`: every change is incremental.
+    ///
+    /// Under both policies there is a rebuild when the graph gets as many edges as a trail like
+    /// `-[*3 {x: 1 / a.y}]->` needs: only from then on a query checks such properties, which can
+    /// raise an error, and it checks them on the edges from before as well.
     ///
     /// An update finds the matches lost on the previous version and gained on the target with
     /// delta queries seeded at the changed elements. One whose work exceeds the work of the
@@ -707,9 +715,19 @@ impl StandingQuery {
             }
             Data::Maintained(state) => state,
         };
-        if inner.policy == UpdatePolicy::Conservative
+        if self.policy == UpdatePolicy::Conservative
             && let Some(reason) = first_removal(&path, target, &query.reads)
         {
+            return self.rebuild(target, stats, reason);
+        }
+        // Only from this version on, a query checks edges from before.
+        let edges = [me, target].map(|s| s.edge_count() as u64);
+        let mut late = query.late_trails.iter();
+        if let Some(min) = late.find(|min| edges[0] < **min && **min <= edges[1]) {
+            let reason = format!(
+                "the graph now has the {min} edges that a trail of the query needs, so that the \
+                 query checks properties of its relationships that can raise an error"
+            );
             return self.rebuild(target, stats, reason);
         }
         let budget = inner.fresh_work.max(MIN_BUDGET);
@@ -764,12 +782,12 @@ impl StandingQuery {
                 parent: Some(inner.id),
                 query: inner.query.clone(),
                 snapshot: target.clone(),
-                policy: inner.policy,
                 data: Data::Maintained(state),
                 delta: Some((added, removed)),
                 stats: stats.clone(),
                 fresh_work: inner.fresh_work,
             }),
+            policy: self.policy,
         })
     }
 
@@ -897,12 +915,12 @@ impl StandingQuery {
                 parent: Some(inner.id),
                 query: inner.query.clone(),
                 snapshot: target.clone(),
-                policy: inner.policy,
                 data,
                 delta: Some((added, removed)),
                 stats,
                 fresh_work,
             }),
+            policy: self.policy,
         })
     }
 
@@ -1016,25 +1034,15 @@ impl StandingQuery {
     /// The same standing query with another update policy for future [`StandingQuery::at`]
     /// calls. `O(1)`.
     pub fn with_policy(&self, policy: UpdatePolicy) -> Self {
-        let inner = &self.inner;
         StandingQuery {
-            inner: Arc::new(Inner {
-                id: inner.id,
-                parent: inner.parent,
-                query: inner.query.clone(),
-                snapshot: inner.snapshot.clone(),
-                policy,
-                data: inner.data.clone(),
-                delta: inner.delta.clone(),
-                stats: inner.stats.clone(),
-                fresh_work: inner.fresh_work,
-            }),
+            inner: self.inner.clone(),
+            policy,
         }
     }
 
     /// Update policy.
     pub fn policy(&self) -> UpdatePolicy {
-        self.inner.policy
+        self.policy
     }
 
     /// Version this standing query describes.
@@ -1129,6 +1137,31 @@ mod tests {
         fn check<T: Send + Sync>() {}
         check::<StandingQuery>();
         check::<QueryChanges>();
+    }
+
+    #[test]
+    fn another_policy_shares_the_version() {
+        let mut g = Graph::directed();
+        g.add_node("hub").unwrap();
+        let first = g.commit("");
+        for i in 0..200 {
+            g.add_edge("hub", &format!("n{i}"), 1).unwrap();
+        }
+        let second = g.commit("");
+        for text in [
+            "MATCH (a)-->(b) RETURN b",
+            "MATCH (b) WHERE (b)<--() RETURN b",
+        ] {
+            let built = StandingQuery::build(&first, text, &BTreeMap::new()).unwrap();
+            let moved = built.at(&second).unwrap();
+            assert_eq!(moved.stats().added_rows, 200);
+            for q in [built, moved] {
+                assert_eq!(q.policy(), UpdatePolicy::Conservative);
+                let other = q.with_policy(UpdatePolicy::Dynamic);
+                assert_eq!(other.policy(), UpdatePolicy::Dynamic);
+                assert!(Arc::ptr_eq(&q.inner, &other.inner), "{text}");
+            }
+        }
     }
 
     #[test]

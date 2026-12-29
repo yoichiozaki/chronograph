@@ -246,6 +246,13 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
         Ok(())
     }
 
+    /// Counts a candidate node or edge as work of the statement.
+    fn count(&self) {
+        if let Some(program) = self.cx.program {
+            program.work.set(program.work.get() + 1);
+        }
+    }
+
     /// The neighbors of `v` in the direction of `rel`.
     fn neighbors(&self, v: u32, rel: &RelPat) -> Result<std::vec::IntoIter<Neighbor>> {
         let view = self.cx.view;
@@ -302,6 +309,7 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
                     let Some((next, edge)) = neighbors.next() else {
                         return Ok(None);
                     };
+                    self.count();
                     if self.used.contains(&edge) || !self.edge_fits(rel, edge, row)? {
                         continue;
                     }
@@ -327,6 +335,7 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
             let Some(node) = next else {
                 return Ok(None);
             };
+            self.count();
             #[cfg(test)]
             probes::count_tried();
             if self.node_fits(pat, node, row)?
@@ -369,6 +378,7 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
                 }
                 continue;
             };
+            self.count();
             if self.used.contains(&edge) || !self.edge_fits(rel, edge, row)? {
                 continue;
             }
