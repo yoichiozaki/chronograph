@@ -8,6 +8,7 @@ use std::collections::HashSet;
 
 use super::eval::{Cx, Scope};
 use super::exec::Row;
+use super::explain::Trace;
 use super::seek::{Access, Found};
 use super::syntax::{BinOp, Expr, NodePat, RelPat};
 use super::update::{WEIGHT, stored, weight_of};
@@ -159,6 +160,8 @@ struct Search<'c, 'a, 'q, G> {
     /// The edges bound so far (relationship uniqueness): `O(1)` to test, add and remove.
     used: HashSet<(u32, u32)>,
     ticker: Ticker,
+    /// Counts what each step does, if the statement is explained.
+    trace: Option<&'c Trace>,
 }
 
 /// Binds `slot` to `value` in `row`, or checks it against an earlier binding: `None` if that
@@ -185,6 +188,7 @@ impl<'c, 'a, 'q, G: GraphView> Matcher<'c, 'a, 'q, G> {
                 slots,
                 used: HashSet::new(),
                 ticker: Ticker::new(),
+                trace: cx.program.and_then(|program| program.trace.as_deref()),
             },
             frames: Vec::new(),
             started: false,
@@ -234,7 +238,7 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
                         other.type_name()
                     )));
                 }
-                None => match access.find(self.cx, row, self.slots, self.plan.wanted) {
+                None => match self.start(i, access, row) {
                     None => Candidates::Nodes(view.nodes()),
                     Some(Found::Nodes(nodes)) => Candidates::Found(nodes.into_iter()),
                     Some(Found::Run(nodes)) => Candidates::Run(nodes),
@@ -266,6 +270,25 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
             edge: None,
         });
         Ok(())
+    }
+
+    /// The nodes to try at step `i`, which `access` finds.
+    fn start(&self, i: usize, access: &Access<'_>, row: &Row) -> Option<Found<'a>> {
+        let wanted = self.plan.wanted;
+        match self.trace {
+            None => access.find(self.cx, row, self.slots, wanted),
+            Some(trace) => trace.note_choice(self.plan, i, |why| {
+                access.choose(self.cx, row, self.slots, wanted, Some(why))
+            }),
+        }
+    }
+
+    /// Counts a candidate of step `i`: a node to start with, or a relationship to follow.
+    fn count_candidate(&self, i: usize) {
+        if let Some(trace) = self.trace {
+            trace.note_tried(self.plan, i);
+        }
+        self.count();
     }
 
     /// Counts a candidate node or edge as work of the statement.
@@ -332,7 +355,7 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
                     let Some((next, edge)) = neighbors.next() else {
                         return Ok(None);
                     };
-                    self.count();
+                    self.count_candidate(i);
                     if self.used.contains(&edge) || !self.edge_fits(rel, edge, row)? {
                         continue;
                     }
@@ -343,7 +366,7 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
                     (Some(next), Some(edge))
                 }
                 (Candidates::Trails(trails), Some(rel)) => {
-                    let end = self.next_trail(trails, rel, row)?;
+                    let end = self.next_trail(i, trails, rel, row)?;
                     if end.is_some()
                         && let Some(program) = self.cx.program
                         && program.options.max_rows.is_some()
@@ -370,7 +393,11 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
             let Some(node) = next else {
                 return Ok(None);
             };
-            self.count();
+            if rel.is_none() {
+                self.count_candidate(i);
+            } else {
+                self.count();
+            }
             #[cfg(test)]
             probes::count_tried();
             if self.node_fits(pat, node, row)?
@@ -380,6 +407,9 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
                 if self.cx.holds(&self.plan.after[i], row, self.slots)? {
                     self.used.extend(edge);
                     frame.edge = edge;
+                    if let Some(trace) = self.trace {
+                        trace.note_row(self.plan, i);
+                    }
                     return Ok(Some(node));
                 }
             }
@@ -387,8 +417,14 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
         }
     }
 
-    /// Goes on to the next trail and returns the node where it ends.
-    fn next_trail(&mut self, t: &mut Trails, rel: &RelPat, row: &Row) -> Result<Option<u32>> {
+    /// Goes on to the next trail of step `i` and returns the node where it ends.
+    fn next_trail(
+        &mut self,
+        i: usize,
+        t: &mut Trails,
+        rel: &RelPat,
+        row: &Row,
+    ) -> Result<Option<u32>> {
         if std::mem::take(&mut t.new) && t.min == 0 {
             return Ok(t.end);
         }
@@ -413,7 +449,7 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
                 }
                 continue;
             };
-            self.count();
+            self.count_candidate(i);
             if self.used.contains(&edge) || !self.edge_fits(rel, edge, row)? {
                 continue;
             }

@@ -178,7 +178,7 @@
 //! search takes the nodes that its checks ask for from the symbol table or an index (`seek`), and
 //! every node only without such a check. The indexes, of labels and of the values of
 //! attributes, are persistent trees that the first statement to use one builds and that then
-//! follow the versions (`crate::lookup`).
+//! follow the versions (`crate::lookup`). [`explain`] shows these choices, made by the same code.
 //!
 //! Expressions (`eval`) and the matcher read the graph only through a small trait (`view`),
 //! implemented by the content of a version or a workspace and by the working copy of [`execute`]
@@ -196,6 +196,7 @@
 mod analysis;
 mod eval;
 mod exec;
+mod explain;
 mod lists;
 mod matcher;
 mod seek;
@@ -206,6 +207,8 @@ mod update;
 mod value;
 mod view;
 
+pub use crate::plan::{PlanStep, QueryPlan};
+pub use explain::{ExplainOptions, explain, explain_with};
 pub use standing::{HistoryStats, QueryHistory, RowSpan, query_history, query_history_with};
 pub use standing::{QueryChanges, StandingOptions, StandingQuery, StandingStats, standing_query};
 pub(crate) use value::{cmp_values, node_labels, value_prefix};

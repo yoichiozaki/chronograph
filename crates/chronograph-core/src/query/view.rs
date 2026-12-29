@@ -94,6 +94,8 @@ struct Handles {
     /// How many adjacency lists have been read, and how many may be.
     read: Cell<u64>,
     limit: u64,
+    /// Whether the order of the nodes may stay with the lineage.
+    keep: bool,
 }
 
 /// Reading an adjacency list by handle costs as much more than reading it from the dense adjacency
@@ -117,6 +119,35 @@ impl StateView {
             names: lineage.symbols.view(),
             state,
             lineage,
+            way,
+        }
+    }
+
+    /// [`StateView::of_version`] for whoever only asks how a statement is answered: it reads what the
+    /// version has, and builds the rest for itself, so that no later statement finds it.
+    pub(crate) fn apart(s: &Snapshot, kinds: &[Kind], dense: bool) -> StateView {
+        let state = s.with_own_lookups(kinds);
+        let lineage = s.inner.lineage.clone();
+        let names = lineage.symbols.view();
+        let way = match s.frozen_if_built() {
+            Some(g) => Way::Dense(g),
+            None if dense => {
+                let order = state.sorted_by(state.ranks(&lineage.symbols, false), &names);
+                let rows = Rows::build_ordered(&state, &lineage, order);
+                Way::Dense(Frozen::from(Arc::new(rows)))
+            }
+            None => match Way::handles(&state, &lineage, Self::limit(&state)) {
+                Way::Handles(handles) => Way::Handles(Handles {
+                    keep: false,
+                    ..handles
+                }),
+                dense => dense,
+            },
+        };
+        StateView {
+            state,
+            lineage,
+            names,
             way,
         }
     }
@@ -245,6 +276,7 @@ impl Way {
             order: OnceCell::new(),
             read: Cell::new(0),
             limit,
+            keep: true,
         })
     }
 }
@@ -314,7 +346,8 @@ impl GraphView for StateView {
                 let order = h.order.get_or_init(|| {
                     // Sorting costs less than the dense adjacency, but not nothing.
                     h.count((self.state.node_count() / 4 / ELEMENTS_PER_LIST) as u64);
-                    self.state.sorted_nodes(&self.lineage.symbols, &self.names)
+                    let ranks = self.state.ranks(&self.lineage.symbols, h.keep);
+                    self.state.sorted_by(ranks, &self.names)
                 });
                 Nodes::Handles(order.iter().copied())
             }

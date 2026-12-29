@@ -477,13 +477,30 @@ fn fresh(query: &Compiled, snapshot: &Snapshot) -> Result<(Vec<Values>, u64)> {
     Ok((rows.collect(), work))
 }
 
+/// Why a query with the construct `what` is not maintained.
+fn recomputed(what: &str) -> String {
+    format!("the query uses {what}, which standing queries evaluate from scratch on every version")
+}
+
+/// What stands in the way of maintaining `stmt`.
+fn obstacle(stmt: &Statement, options: &QueryOptions) -> Option<&'static str> {
+    if options.max_rows.is_some() {
+        Some("a max_rows limit")
+    } else {
+        shape::unsupported(stmt)
+    }
+}
+
+/// The reason why a standing query for `stmt` is not maintained, if it is not.
+pub(super) fn why_recomputed(stmt: &Statement, options: &QueryOptions) -> Option<String> {
+    obstacle(stmt, options).map(recomputed)
+}
+
 /// A full evaluation of `query` on `snapshot`: maintained if possible, otherwise from scratch
 /// with the reason. Returns the data and the matching work.
 fn evaluate(query: &Compiled, snapshot: &Snapshot) -> Result<(Data, u64)> {
     if let Some(what) = query.unsupported {
-        let reason = format!(
-            "the query uses {what}, which standing queries evaluate from scratch on every version"
-        );
+        let reason = recomputed(what);
         let (rows, work) = fresh(query, snapshot)?;
         return Ok((Data::Recomputed { rows, reason }, work));
     }
@@ -647,19 +664,16 @@ impl StandingQuery {
         super::check_params(params)?;
         let stmt = syntax::parse(text, true)?;
         let Program { columns, lists, .. } = exec::plan(&stmt, params)?;
+        let limits = QueryOptions {
+            max_rows: options.max_rows,
+        };
         let query = Arc::new(Compiled {
             lists,
             text: text.to_owned(),
             params: params.clone(),
-            options: QueryOptions {
-                max_rows: options.max_rows,
-            },
+            options: limits,
             columns,
-            unsupported: if options.max_rows.is_some() {
-                Some("a max_rows limit")
-            } else {
-                shape::unsupported(&stmt)
-            },
+            unsupported: obstacle(&stmt, &limits),
             reads: Reads::of(&stmt),
             late_trails: shape::late_trails(&stmt),
             stmt,

@@ -93,6 +93,7 @@ pub mod multi;
 mod once;
 pub mod ontology;
 mod order;
+mod plan;
 mod pmap;
 mod pvec;
 pub mod query;
@@ -142,6 +143,7 @@ pub use merge::{
 };
 pub use msf::{ForestChange, SpanningForest, SpanningForestStats, spanning_forest};
 pub use multi::{ParallelEdge, ParallelState};
+pub use plan::{PlanStep, QueryPlan};
 pub use query::{
     ExecuteResult, QueryOptions, QueryResult, UpdateCounters, execute, execute_with, query,
     query_with,

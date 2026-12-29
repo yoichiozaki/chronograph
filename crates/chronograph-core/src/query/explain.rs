@@ -1,0 +1,537 @@
+//! [`explain`]: the plan of a query, read off the operators and lookups that run it.
+//!
+//! Nothing here decides anything. The steps are those of the planned statement (`exec`), the choice
+//! of a lookup is made by the function that a search calls (`Access::choose`), and the counts of a run
+//! are noted by the matcher and the operators themselves, in a [`Trace`] that exists only then.
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ptr;
+
+use super::analysis::{is_fixed, parts};
+use super::eval::{Cx, Scope};
+use super::exec::{self, MatchOp, Op, Plan, Program};
+use super::matcher::{ClausePlan, Step};
+use super::seek::{Access, Choice, Way};
+use super::standing;
+use super::syntax::{self, BinOp, Clause, ClauseKind, Expr, NodePat, SingleQuery, Span, one_line};
+use super::value::Slots;
+use super::view::{GraphView, StateView};
+use super::{QueryOptions, check_params};
+use crate::attrs::Value;
+use crate::error::Result;
+use crate::graph::Snapshot;
+use crate::plan::{PlanStep, QueryPlan, short};
+
+/// What [`explain_with`] does.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ExplainOptions {
+    /// Whether to run the query too, and count what every step does.
+    pub run: bool,
+    /// The limit that the query is to run with (see [`QueryOptions::max_rows`]).
+    pub max_rows: Option<u64>,
+}
+
+/// How [`query`](super::query) answers `text` on `snapshot`, without running it: the steps, and for
+/// the start of every pattern how its nodes are found and how many there are.
+///
+/// It fails like `query` for a text or parameters that `query` refuses before it runs. An index that
+/// the choice needs and `snapshot` does not have is built and dropped again, which takes a pass over
+/// the graph: later queries find everything as it was.
+///
+/// ```
+/// use std::collections::BTreeMap;
+/// use chronograph_core::{Graph, Value, query::explain};
+///
+/// let mut g = Graph::directed();
+/// g.add_nodes(["Tokyo", "Nagoya"])?;
+/// g.add_edge("Tokyo", "Nagoya", 366)?;
+/// g.set_node_attrs([("Tokyo", "pop", Value::Int(14))])?;
+/// let s = g.commit("rail");
+/// let plan = explain(&s, "MATCH (a {pop: 14})-->(b) RETURN id(b)", &BTreeMap::new())?;
+/// assert_eq!(plan.steps[0].steps[0].access, Some("attribute"));
+/// assert_eq!(plan.to_string(), "\
+/// MATCH (a {pop: 14})-->(b)
+///   (a {pop: 14})  <- attribute pop = 14, 1 candidate
+///   -->(b)  <- neighbors of a
+/// RETURN id(b)
+/// standing query: maintained");
+/// # Ok::<(), chronograph_core::Error>(())
+/// ```
+pub fn explain(
+    snapshot: &Snapshot,
+    text: &str,
+    params: &BTreeMap<String, Value>,
+) -> Result<QueryPlan> {
+    explain_with(snapshot, text, params, &ExplainOptions::default())
+}
+
+/// [`explain`], which can also run the query and count what every step did. A run fails like the query.
+pub fn explain_with(
+    snapshot: &Snapshot,
+    text: &str,
+    params: &BTreeMap<String, Value>,
+    options: &ExplainOptions,
+) -> Result<QueryPlan> {
+    check_params(params)?;
+    let stmt = syntax::parse(text, true)?;
+    let limits = QueryOptions {
+        max_rows: options.max_rows,
+    };
+    let mut program = exec::plan(&stmt, params)?;
+    program.options = limits;
+    let kinds = program.kinds();
+    let dense = options.run && program.traverses_all();
+    let mut view = StateView::apart(snapshot, &kinds, dense);
+    let mut rows = None;
+    if options.run {
+        program.trace = Some(Box::default());
+        let mut read = exec::read(&program, &view, params);
+        if read.is_err() && view.exhausted() {
+            program.trace = Some(Box::default());
+            view = StateView::apart(snapshot, &kinds, true);
+            read = exec::read(&program, &view, params);
+        }
+        rows = Some(read?.len() as u64);
+    }
+    let cx = Cx {
+        view: &view,
+        params,
+        program: Some(&program),
+    };
+    let walk = Walk {
+        words: Words { text, cx: &cx },
+        program: &program,
+    };
+    let mut steps = Vec::new();
+    for (query, plan) in stmt.parts.iter().zip(&program.parts) {
+        steps.extend(walk.query(query, plan));
+    }
+    if stmt.parts.len() > 1 {
+        let all = if stmt.union_all { " ALL" } else { "" };
+        steps.push(PlanStep {
+            kind: "union",
+            part: format!("UNION{all}"),
+            binds: program.columns.clone(),
+            rows,
+            ..PlanStep::default()
+        });
+    }
+    let reason = standing::why_recomputed(&stmt, &limits);
+    Ok(QueryPlan {
+        steps,
+        maintained: reason.is_none(),
+        reason,
+    })
+}
+
+/// What the steps of a statement did in one run.
+#[derive(Default)]
+pub(crate) struct Trace {
+    /// By the place in memory of the plan that a step belongs to, which stays where it is while the
+    /// statement runs, and the number of the step there.
+    steps: RefCell<HashMap<(usize, usize), Record>>,
+}
+
+/// The number under which the plan of a subquery counts how often it was asked.
+const ASKED: usize = usize::MAX;
+
+/// How many different choices of a step are told apart.
+const MOST_CHOICES: usize = 8;
+
+#[derive(Clone, Default)]
+struct Record {
+    rows: u64,
+    tried: u64,
+    /// What was decided, each once, without the numbers of nodes.
+    choices: Vec<Choice>,
+    /// The fewest and the most nodes that it left.
+    left: Option<(usize, usize)>,
+}
+
+impl Trace {
+    fn note<P>(&self, plan: &P, step: usize, note: impl FnOnce(&mut Record)) {
+        let key = (ptr::from_ref(plan).addr(), step);
+        note(self.steps.borrow_mut().entry(key).or_default());
+    }
+
+    fn of<P>(&self, plan: &P, step: usize) -> Record {
+        let key = (ptr::from_ref(plan).addr(), step);
+        self.steps.borrow().get(&key).cloned().unwrap_or_default()
+    }
+
+    /// Step `i` of a pattern looks at one more candidate.
+    pub(crate) fn note_tried(&self, plan: &ClausePlan<'_>, i: usize) {
+        self.note(plan, i, |r| r.tried += 1);
+    }
+
+    /// Step `i` of `plan`, a clause or an operator, gives one more row.
+    pub(crate) fn note_row<P>(&self, plan: &P, i: usize) {
+        self.note(plan, i, |r| r.rows += 1);
+    }
+
+    pub(crate) fn note_rows(&self, plan: &Plan<'_>, i: usize, rows: u64) {
+        self.note(plan, i, |r| r.rows += rows);
+    }
+
+    pub(crate) fn note_exists(&self, plan: &Plan<'_>, found: bool) {
+        self.note(plan, ASKED, |r| {
+            r.tried += 1;
+            r.rows += u64::from(found);
+        });
+    }
+
+    /// Notes what `choose` decides for step `i`.
+    pub(crate) fn note_choice<T>(
+        &self,
+        plan: &ClausePlan<'_>,
+        i: usize,
+        choose: impl FnOnce(&mut Choice) -> T,
+    ) -> T {
+        let mut made = Choice::default();
+        let out = choose(&mut made);
+        self.note(plan, i, |r| {
+            let (least, most) = r.left.unwrap_or((made.left, made.left));
+            r.left = Some((least.min(made.left), most.max(made.left)));
+            let seen = |c: &Choice| {
+                c.way == made.way && c.passed.map(|(way, _)| way) == made.passed.map(|(way, _)| way)
+            };
+            if r.choices.len() < MOST_CHOICES && !r.choices.iter().any(seen) {
+                r.choices.push(made);
+            }
+        });
+        out
+    }
+}
+
+/// Puts parts of a statement into words.
+pub(crate) struct Words<'a> {
+    text: &'a str,
+    cx: &'a Cx<'a, StateView>,
+}
+
+impl Words<'_> {
+    fn part(&self, span: Span) -> String {
+        one_line(self.text, span)
+    }
+
+    /// The variable of `pat`, or else its pattern.
+    pub(crate) fn node(&self, pat: &NodePat) -> String {
+        match &pat.var {
+            Some(var) => var.clone(),
+            None => self.part(pat.span),
+        }
+    }
+
+    /// The value of `e` if it is the same for every row, and otherwise `e` itself.
+    pub(crate) fn value(&self, e: &Expr) -> String {
+        let none = Slots::default();
+        let value = is_fixed(e).then(|| self.cx.eval(e, &Scope::new(&[], &none), None));
+        match value {
+            Some(Ok(v)) => match self.cx.to_value(&v) {
+                Value::List(ref items) if items.len() > 5 => {
+                    format!(
+                        "[{}, ... {} values]",
+                        short(&items[0].to_string()),
+                        items.len()
+                    )
+                }
+                v => short(&v.to_string()),
+            },
+            _ => short(&written(e)),
+        }
+    }
+}
+
+/// `e` as it could be written, with `...` for what is not simple.
+fn written(e: &Expr) -> String {
+    let all = |list: &[Expr]| list.iter().map(written).collect::<Vec<_>>().join(", ");
+    match e {
+        Expr::Lit(v) => v.to_string(),
+        Expr::Null => "null".to_owned(),
+        Expr::Param(name) => format!("${name}"),
+        Expr::Var(name) => name.clone(),
+        Expr::Prop(of, key) => format!("{}.{key}", written(of)),
+        Expr::List(items) => format!("[{}]", all(items)),
+        Expr::Call {
+            name,
+            distinct: false,
+            star: false,
+            args,
+        } => format!("{name}({})", all(args)),
+        Expr::Chain(first, rest) => {
+            let operand = |e: &Expr| match e {
+                Expr::Chain(..) => format!("({})", written(e)),
+                _ => written(e),
+            };
+            let rest = rest.iter().map(|(op, e)| match arithmetic(*op) {
+                Some(op) => format!(" {op} {}", operand(e)),
+                None => " ...".to_owned(),
+            });
+            operand(first) + &rest.collect::<String>()
+        }
+        _ => "...".to_owned(),
+    }
+}
+
+fn arithmetic(op: BinOp) -> Option<char> {
+    match op {
+        BinOp::Add => Some('+'),
+        BinOp::Sub => Some('-'),
+        BinOp::Mul => Some('*'),
+        BinOp::Div => Some('/'),
+        BinOp::Mod => Some('%'),
+        BinOp::Pow => Some('^'),
+        _ => None,
+    }
+}
+
+/// Makes the steps of a planned statement.
+struct Walk<'a, 'q> {
+    words: Words<'a>,
+    program: &'a Program<'q>,
+}
+
+impl Walk<'_, '_> {
+    fn query(&self, query: &SingleQuery, plan: &Plan<'_>) -> Vec<PlanStep> {
+        // (Every clause is one operator.)
+        let ops = query.clauses.iter().zip(&plan.ops).enumerate();
+        ops.map(|(i, (clause, op))| self.clause(clause, plan, op, i))
+            .collect()
+    }
+
+    fn clause(&self, clause: &Clause, plan: &Plan<'_>, op: &Op<'_>, i: usize) -> PlanStep {
+        let mut step = PlanStep {
+            part: self.words.part(clause.span),
+            rows: self.program.trace.as_ref().map(|t| t.of(plan, i).rows),
+            ..PlanStep::default()
+        };
+        match op {
+            Op::Match(m) => {
+                step.kind = if m.optional {
+                    "optional match"
+                } else {
+                    "match"
+                };
+                step.binds = plan.layouts[m.layout].names[m.binds.clone()].to_vec();
+                step.steps = self.patterns(plan, m);
+            }
+            Op::Unwind(u) => {
+                step.kind = "unwind";
+                step.binds = vec![plan.layouts[u.layout].names[u.slot].clone()];
+            }
+            Op::Project(p) => {
+                let with = matches!(clause.kind, ClauseKind::With(_));
+                step.kind = if with { "with" } else { "return" };
+                step.binds = p.items.iter().map(|(_, name)| name.clone()).collect();
+            }
+            Op::Write(_) => unreachable!("a query changes nothing"),
+        }
+        self.subqueries(clause, &mut step.steps);
+        step
+    }
+
+    /// The subqueries in the expressions of `clause`.
+    fn subqueries(&self, clause: &Clause, out: &mut Vec<PlanStep>) {
+        let mut exprs = Vec::new();
+        exec::clause_exprs(std::slice::from_ref(clause), &mut exprs);
+        exprs.reverse();
+        let mut seen = HashSet::new();
+        while let Some(e) = exprs.pop() {
+            let Expr::Exists(k, query) = e else {
+                exprs.extend(parts(e).into_iter().rev().map(|(_, e)| e));
+                continue;
+            };
+            let sub = self.program.subs[k.0].as_ref();
+            let (true, Some(sub)) = (seen.insert(k.0), sub) else {
+                continue;
+            };
+            let (Some(first), Some(last)) = (query.clauses.first(), query.clauses.last()) else {
+                continue;
+            };
+            let span = Span {
+                start: first.span.start,
+                end: last.span.end,
+            };
+            let mut steps = self.query(query, &sub.plan);
+            if let [only] = &mut steps[..] {
+                steps = std::mem::take(&mut only.steps);
+            }
+            let asked = self.program.trace.as_ref().map(|t| t.of(&sub.plan, ASKED));
+            out.push(PlanStep {
+                kind: "exists",
+                part: format!("EXISTS {{ {} }}", self.words.part(span)),
+                rows: asked.as_ref().map(|r| r.rows),
+                tried: asked.map(|r| r.tried),
+                steps,
+                ..PlanStep::default()
+            });
+        }
+    }
+
+    /// The steps of the patterns of a `MATCH`, in the order in which they are searched.
+    fn patterns(&self, plan: &Plan<'_>, m: &MatchOp<'_>) -> Vec<PlanStep> {
+        let layout = &plan.layouts[m.layout];
+        let mut bound: HashSet<usize> = (0..m.binds.start).collect();
+        let mut out = Vec::new();
+        let mut from = String::new();
+        for (i, step) in m.plan.steps.iter().enumerate() {
+            let record = self.program.trace.as_ref().map(|t| t.of(&m.plan, i));
+            let mut made = PlanStep {
+                rows: record.as_ref().map(|r| r.rows),
+                tried: record.as_ref().map(|r| r.tried),
+                ..PlanStep::default()
+            };
+            let slots = match step {
+                Step::Start { pat, slot, access } => {
+                    made.kind = "start";
+                    made.part = self.words.part(pat.span);
+                    let chosen = match slot {
+                        Some(s) if bound.contains(s) => {
+                            ("bound", format!("{}, bound before", layout.names[*s]), None)
+                        }
+                        _ => self.start(access, &m.plan, &layout.slots, layout.width(), record),
+                    };
+                    made.access = Some(chosen.0);
+                    (made.lookup, made.estimate) = (chosen.1, chosen.2);
+                    from = self.words.node(pat);
+                    [None, *slot]
+                }
+                Step::Expand {
+                    rel,
+                    node,
+                    rel_slot,
+                    node_slot,
+                } => {
+                    made.kind = "expand";
+                    made.part = self.words.part(Span {
+                        start: rel.span.start,
+                        end: node.span.end,
+                    });
+                    made.access = Some("neighbors");
+                    made.lookup = match rel.hops {
+                        None => format!("neighbors of {from}"),
+                        Some(_) => format!("paths from {from}"),
+                    };
+                    from = self.words.node(node);
+                    [*rel_slot, *node_slot]
+                }
+            };
+            for slot in slots.into_iter().flatten() {
+                if bound.insert(slot) {
+                    made.binds.push(layout.names[slot].clone());
+                }
+            }
+            out.push(made);
+        }
+        out
+    }
+
+    /// How the first node of a pattern is found: the access, in words, and the candidates.
+    fn start(
+        &self,
+        access: &Access<'_>,
+        plan: &ClausePlan<'_>,
+        slots: &Slots,
+        width: usize,
+        record: Option<Record>,
+    ) -> (&'static str, String, Option<u64>) {
+        let record = record.filter(|r| r.left.is_some()).unwrap_or_else(|| {
+            let mut record = Record::default();
+            if access.is_fixed() {
+                let mut made = Choice::default();
+                let row = vec![None; width];
+                access.choose(self.words.cx, &row, slots, plan.wanted, Some(&mut made));
+                record.left = Some((made.left, made.left));
+                record.choices.push(made);
+            }
+            record
+        });
+        let estimate = record.left.filter(|(least, most)| least == most);
+        let estimate = estimate.map(|(n, _)| n as u64);
+        if let [made] = record.choices[..] {
+            let (kind, mut lookup) = access.describe(made.way, &self.words);
+            if let Some((way, left)) = made.passed {
+                let (_, other) = access.describe(way, &self.words);
+                lookup = match way {
+                    Way::Back(..) => {
+                        format!("{lookup} (going back from the {other} is no shorter)")
+                    }
+                    _ => format!("{lookup} ({other} leaves {left})"),
+                };
+            }
+            return (kind, lookup, estimate);
+        }
+        if let (true, Some(way)) = (record.choices.is_empty(), access.only()) {
+            let (kind, lookup) = access.describe(way, &self.words);
+            return (kind, lookup, None);
+        }
+        let ways: Vec<Way> = match &record.choices[..] {
+            [] => access.ways(),
+            made => made.iter().map(|c| c.way).collect(),
+        };
+        let mut texts: Vec<String> = Vec::new();
+        for way in ways {
+            let (_, text) = access.describe(way, &self.words);
+            if !texts.contains(&text) {
+                texts.push(text);
+            }
+        }
+        if record.choices.is_empty() && !texts.iter().any(|t| t == "all nodes") {
+            texts.push("all nodes".to_owned());
+        }
+        let texts = texts.join(" or ");
+        ("per row", format!("{texts}, chosen for each row"), estimate)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::graph::Graph;
+    use crate::lookup::probes;
+
+    #[test]
+    fn a_version_keeps_nothing_of_an_explanation() {
+        let mut g = Graph::directed();
+        g.add_nodes((0..200).map(|i| format!("n{i}"))).unwrap();
+        for i in 0..200 {
+            g.add_edge(&format!("n{i}"), &format!("n{}", i / 2), 1)
+                .unwrap();
+            g.set_node_attrs([(format!("n{i}"), "pop", Value::Int(i))])
+                .unwrap();
+        }
+        let s = g.commit("tree");
+        let kept = || {
+            let ranks = s.state().ranks(&s.inner.lineage.symbols, false);
+            (
+                s.frozen_if_built().is_some(),
+                s.lists_read(),
+                ranks.is_some(),
+            )
+        };
+        let before = kept();
+        let params = BTreeMap::new();
+        for run in [false, true] {
+            let options = ExplainOptions {
+                run,
+                max_rows: None,
+            };
+            for text in [
+                "MATCH (a {pop: 3})<--(b) RETURN b",
+                "MATCH (a)-->(b)-->(c) RETURN count(*)",
+                "MATCH (a) MATCH (b)-->(a) WHERE b.pop > 190 RETURN count(*)",
+            ] {
+                explain_with(&s, text, &params, &options).unwrap();
+                assert_eq!(kept(), before, "{text}");
+            }
+        }
+        // The first query that needs the index still has to build it, and the second has not.
+        let text = "MATCH (a {pop: 3})<--(b) RETURN b";
+        for built in [1, 0] {
+            probes::take();
+            crate::query::query(&s, text, &params).unwrap();
+            assert_eq!(probes::take().0, built);
+        }
+    }
+}
