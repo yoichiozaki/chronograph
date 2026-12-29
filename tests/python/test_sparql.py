@@ -147,7 +147,8 @@ class Queries(unittest.TestCase):
         graph = sparql.construct(s, "CONSTRUCT WHERE { ?who <age> ?age }", {"age": 25}, base=EX)
         assert_type(graph, sparql.Triples)
         self.assertEqual(graph.triples, (rdf.Triple(EX + "bob", EX + "age", rdf.literal(25)),))
-        self.assertIn(graph.triples[0], sparql.construct(s, "DESCRIBE <bob>", base=EX))
+        with self.assertRaises(cg.InvalidValueError):
+            sparql.construct(s, "PREFIX ex: <http://ex/> DESCRIBE ex:bob")
         with self.assertRaises(cg.InvalidValueError):
             sparql.select(s, "ASK {}")
         with self.assertRaises(cg.InvalidValueError):

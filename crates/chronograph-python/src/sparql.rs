@@ -61,7 +61,7 @@ fn node_rows<'py>(py: Python<'py>, from: &[Vec<Option<Term>>]) -> PyResult<Bound
 /// with rows of node IDs (``None`` for unbound), ``("ask", bool, None)`` or ``("graph", triples,
 /// None)``.
 #[pyfunction]
-#[pyo3(signature = (snapshot, text, bindings=Vec::new(), base=None, now=None, seed=0, max_solutions=None))]
+#[pyo3(signature = (snapshot, text, bindings=Vec::new(), base=None, now=None, seed=0, max_solutions=None, form=None))]
 #[allow(clippy::too_many_arguments)]
 fn _sparql_query<'py>(
     py: Python<'py>,
@@ -72,6 +72,7 @@ fn _sparql_query<'py>(
     now: Option<String>,
     #[pyo3(from_py_with = arg::seed)] seed: u64,
     #[pyo3(from_py_with = arg::max_solutions)] max_solutions: Option<u64>,
+    form: Option<String>,
 ) -> PyResult<Bound<'py, PyTuple>> {
     let options = QueryOptions {
         base,
@@ -82,7 +83,19 @@ fn _sparql_query<'py>(
     };
     let (s, owned) = (snapshot.inner.clone(), text.to_owned());
     let result = py
-        .compute(move || sparql::query(&s, &owned, &options))?
+        .compute(move || {
+            let Some(expected) = form else {
+                return sparql::query(&s, &owned, &options);
+            };
+            let query = sparql::Query::parse(&owned, options.base.as_deref())?;
+            if query.form() != expected {
+                return Err(core::Error::InvalidArgument(format!(
+                    "expected {expected}, got {}",
+                    query.form()
+                )));
+            }
+            query.run(&s, &options)
+        })?
         .map_err(|e| error(text, e))?;
     match result {
         QueryResult::Solutions(sol) => {

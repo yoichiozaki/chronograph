@@ -258,6 +258,16 @@ pub struct Query {
 }
 
 impl Query {
+    /// The query form: `SELECT`, `ASK`, `CONSTRUCT` or `DESCRIBE`.
+    pub fn form(&self) -> &'static str {
+        match self.ast.form {
+            ast::Form::Select { .. } => "SELECT",
+            ast::Form::Ask => "ASK",
+            ast::Form::Construct(_) => "CONSTRUCT",
+            ast::Form::Describe(_) => "DESCRIBE",
+        }
+    }
+
     /// Parses `text` and checks it (syntax, variable scopes, grouping): the errors of
     /// [`query`] that do not depend on data. `base` resolves relative IRIs.
     pub fn parse(text: &str, base: Option<&str>) -> Result<Query> {

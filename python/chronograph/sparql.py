@@ -223,10 +223,23 @@ def query(
     pattern reads a parallel edge that is no triple or attributes that are no annotation, whatever
     the query returns.
     """
+    return _query(snapshot, text, params, base, now, seed, max_solutions, None)
+
+
+def _query(
+    snapshot: Snapshot,
+    text: str,
+    params: Mapping[str, Param] | None,
+    base: str | None,
+    now: datetime.datetime | str | None,
+    seed: SupportsIndex,
+    max_solutions: SupportsIndex | None,
+    form: str | None,
+) -> QueryResult:
     bindings = [_param(k, v) for k, v in rdf._entries("params", params)]
     if isinstance(now, datetime.datetime):
         now = now.isoformat()
-    kind, a, b = _sparql_query(snapshot, text, bindings, base, now, seed, max_solutions)
+    kind, a, b = _sparql_query(snapshot, text, bindings, base, now, seed, max_solutions, form)
     if kind == "select":
         return Solutions(tuple(a), tuple(b))
     if kind == "ask":
@@ -245,10 +258,9 @@ def select(
     max_solutions: SupportsIndex | None = None,
 ) -> Solutions:
     """Run a ``SELECT`` with the arguments of :func:`query`.
-    Raise :class:`~chronograph.InvalidValueError` for another kind of result."""
-    result = query(snapshot, text, params, base=base, now=now, seed=seed, max_solutions=max_solutions)
-    if not isinstance(result, Solutions):
-        raise InvalidValueError("expected a SELECT query")
+    Raise :class:`~chronograph.InvalidValueError` for another query form."""
+    result = _query(snapshot, text, params, base, now, seed, max_solutions, "SELECT")
+    assert isinstance(result, Solutions)
     return result
 
 
@@ -263,10 +275,9 @@ def ask(
     max_solutions: SupportsIndex | None = None,
 ) -> bool:
     """Run an ``ASK`` with the arguments of :func:`query`.
-    Raise :class:`~chronograph.InvalidValueError` for another kind of result."""
-    result = query(snapshot, text, params, base=base, now=now, seed=seed, max_solutions=max_solutions)
-    if not isinstance(result, bool):
-        raise InvalidValueError("expected an ASK query")
+    Raise :class:`~chronograph.InvalidValueError` for another query form."""
+    result = _query(snapshot, text, params, base, now, seed, max_solutions, "ASK")
+    assert isinstance(result, bool)
     return result
 
 
@@ -280,11 +291,10 @@ def construct(
     seed: SupportsIndex = 0,
     max_solutions: SupportsIndex | None = None,
 ) -> Triples:
-    """Run a ``CONSTRUCT`` or ``DESCRIBE`` with the arguments of :func:`query`.
-    Raise :class:`~chronograph.InvalidValueError` for another kind of result."""
-    result = query(snapshot, text, params, base=base, now=now, seed=seed, max_solutions=max_solutions)
-    if not isinstance(result, Triples):
-        raise InvalidValueError("expected a CONSTRUCT or DESCRIBE query")
+    """Run a ``CONSTRUCT`` with the arguments of :func:`query`.
+    Raise :class:`~chronograph.InvalidValueError` for another query form."""
+    result = _query(snapshot, text, params, base, now, seed, max_solutions, "CONSTRUCT")
+    assert isinstance(result, Triples)
     return result
 
 

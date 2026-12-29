@@ -46,6 +46,8 @@ float_guidance=True, basis=None)` minimizes `objective · x` (or maximizes it wi
 
 Numbers are `int`s of any size (or what Python [takes for one](semantics.md#errors), such as NumPy's
 integers), finite `float`s (their exact binary value) or `Fraction`s.
+The objective needs one coefficient per variable in order. Mappings are only for sparse constraint
+rows, not the objective. Sets and text are not sequences of coefficients.
 Generators serve as well as lists, and other mappings as well as a dict: each row, pair and
 coefficient is converted before the next one is asked for, so they may fill one list, dict or number
 again and again.

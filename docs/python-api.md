@@ -20,6 +20,10 @@ defaults and description of every public name:
 [typing](https://yoichiozaki.github.io/chronograph/docs/reference/typing.html). Every code block on
 this page runs in the test suite (`tests/python/test_docs.py`).
 
+For caches, `weakref.ref` works with graphs, snapshots, diffs, indexes (including both kinds of
+standing query), SHACL shapes and validators, ontology reasoners, local and remote repositories,
+repository servers and transactions.
+
 ## Building and editing: `Graph`
 
 `Graph(directed=True)` starts a new lineage with an empty workspace. `Snapshot.branch()` starts a
@@ -99,7 +103,7 @@ assert list(base) == base.nodes() and len(base) == 4 and base.weight("Tokyo", "O
 Nodes and edges carry versioned attributes: `bool`, 64-bit `int`, `float`, `str`, lists and
 dicts with `str` keys, nested at most 32 levels ([semantics](semantics.md#attributes)). An
 attribute is never `None` (remove it instead), so `None` always means *not set*; it is allowed
-inside lists and dicts.
+inside lists and dicts. An `array.array` is stored as a list of its elements, not as raw bytes.
 
 ```python
 tagged = base.branch()
@@ -1019,7 +1023,7 @@ assert watch.at(typed).result == sparql.ask(typed, watch.text) is True
 | Member | Description |
 |---|---|
 | `sparql.query(snapshot, text, params=None, *, base=None, now=None, seed=0, max_solutions=None)` | Run a query: `Solutions` (`SELECT`), `bool` (`ASK`) or `Triples` (`CONSTRUCT`, `DESCRIBE`). `params` binds variables to node IDs or Python values; `now` is `NOW()`, `seed` drives `RAND()` and UUIDs, `max_solutions` bounds intermediate results (`LimitExceededError`). |
-| `sparql.select`, `sparql.ask`, `sparql.construct` | Same arguments as `query`, but each returns only one type: `Solutions`, `bool` or `Triples`, respectively. `construct` accepts both `CONSTRUCT` and `DESCRIBE`. A different kind of result raises `InvalidValueError`. |
+| `sparql.select`, `sparql.ask`, `sparql.construct` | Same arguments as `query`, but each returns only one type: `Solutions`, `bool` or `Triples`, respectively. Another query form raises `InvalidValueError`. Use `query` for `DESCRIBE`. |
 | `sparql.standing_query(snapshot, text, params=None, *, base=None, now=None, seed=0, max_solutions=None, policy="conservative")` | A [standing SELECT or ASK](sparql.md#standing-queries) with the same options. The dynamic policy also maintains removals. |
 | `sparql.StandingQuery.result`, `.variables`, `len(index)`, `.text`, `.params` | `Solutions` or `bool` as for `query`, variable names, row count (one or zero for `ASK`), query text and bindings as RDF node IDs. |
 | `.at(target)`, `.with_policy(policy)`, `.maintained`, `.mode`, `.stats`, `.policy`, `.version_id`, `.snapshot` | Move to a descendant, change policy, or inspect the current version. `stats` reports the work and the reason for any rebuild. |

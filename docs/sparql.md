@@ -87,7 +87,7 @@ runs a query on a snapshot that holds RDF (a directed multigraph, as `rdf.parse`
 
 When you know the result type, use `sparql.select` for `Solutions`, `sparql.ask` for `bool`
 or `sparql.construct` for `Triples`. They take the same arguments as `query` and raise
-`InvalidValueError` for a different kind of result.
+`InvalidValueError` for another query form. Use `query` for `DESCRIBE`.
 
 `params`, any mapping, maps variables (`x`, or `?x` as in a query) to node IDs (`str`) or to Python values
 that `rdf.literal` turns into literals (`int`, `float`, `bool`, `Decimal`, `date`, `datetime`); anything
