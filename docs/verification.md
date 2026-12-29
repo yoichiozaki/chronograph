@@ -452,20 +452,20 @@ the tests of deep nesting, which make do with a stack of 1 MiB otherwise, have 1
 | every read of an answer gets the whole waiting time (a server that trickles holds its client) | `servers_that_stall_are_given_up` (remote) |
 | the host of a remote URL may hold any character (header injection) | `remote::tests::urls_parse_strictly` (core unit) |
 | a publish that loses a race compares versions, not commits (removed content comes back) | `a_stale_publish_never_replays_what_its_base_holds` (repository) |
-| a publish creates a ref again that was deleted meanwhile | `repo::tests::a_publish_that_loses_races_adds_its_own_commits_only` (core unit) |
+| a publish creates a ref again that was deleted meanwhile | `repo::publish::tests::a_publish_that_loses_races_adds_its_own_commits_only` (core unit) |
 | a ref is created beside one whose name differs only in letter case | `names_that_differ_only_in_case_never_share_a_ref` (repository) |
-| a ref is not created if another writer removes one of its directories meanwhile | `repo::tests::a_ref_is_created_whoever_removes_its_directories` (core unit) |
-| two writers remove and create the directories of a new ref as fast as they can until one gives up | `repo::tests::two_writers_do_not_keep_each_other_busy_with_directories` (core unit) |
-| two writers create refs whose names differ only in letter case at the same moment | `repo::tests::a_ref_is_not_created_beside_one_that_is_being_created` (core unit) |
+| a ref is not created if another writer removes one of its directories meanwhile | `repo::refs::tests::a_ref_is_created_whoever_removes_its_directories` (core unit) |
+| two writers remove and create the directories of a new ref as fast as they can until one gives up | `repo::refs::tests::two_writers_do_not_keep_each_other_busy_with_directories` (core unit) |
+| two writers create refs whose names differ only in letter case at the same moment | `repo::refs::tests::a_ref_is_not_created_beside_one_that_is_being_created` (core unit) |
 | a ref does not wait for the lock of a ref above it | `refs_beside_everything_that_there_can_be_of_another` (repository) |
 | the lock of a ref below a new one counts as a ref | `a_new_ref_is_refused_for_the_strongest_reason` (repository) |
-| a look at a ref counts although another file has taken its place | `repo::tests::a_look_at_a_ref_finds_what_it_held_at_some_moment` (core unit) |
+| a look at a ref counts although another file has taken its place | `repo::refs::tests::a_look_at_a_ref_finds_what_it_held_at_some_moment` (core unit) |
 | a clone moves refs before it has checked all of them | `a_clone_into_an_existing_repository_moves_all_refs_or_none` (repository) |
 | a garbage collection does not wait for writers that have begun (an object loses its history) | `repo::gc::tests::an_object_is_never_stored_without_its_history_during_a_collection` (core unit) |
 | a garbage collection does not look at the refs again (a ref loses its commit) | `repo::gc::tests::a_ref_can_be_pointed_at_an_unreachable_commit_during_a_collection` (core unit) |
 | a garbage collection does not check the commits that stay | `garbage_collection_deletes_nothing_when_something_that_stays_is_damaged` (repository) |
 | a stored merge does not name the version it merged (nobody can revert that after a reload) | `what_a_merge_brought_in_can_be_reverted_after_a_reload` (repository) |
-| a repository stores a merge without the version it merged | `repo::tests::malformed_merges_are_rejected` (core unit) |
+| a repository stores a merge without the version it merged | `repo::object::tests::malformed_merges_are_rejected` (core unit) |
 | a garbage collection deletes what was merged | `merges_match_a_model_of_histories` (repository) |
 | a ref cannot move to a merge that has its commit on the merged side | `a_ref_can_move_to_a_merge_of_its_commit` (repository) |
 | a history asks for the name of a node that a transaction has taken back (it panics) | `tests::a_history_does_not_need_the_name_of_what_a_transaction_has_taken_back` (core unit) |
@@ -476,7 +476,7 @@ the tests of deep nesting, which make do with a stack of 1 MiB otherwise, have 1
 | a garbage collection does not see what is left of an interrupted creation of the repository | `repo::gc::tests::what_is_left_of_an_interrupted_creation_is_deleted` (core unit) |
 | a publish replays what the tip has merged (removed content comes back) | `a_publish_never_replays_what_the_tip_has_merged` (repository) |
 | a handle remembers a merge although it loads another version of what was merged | `versions_with_equal_commits_load_as_one` (repository) |
-| a load begins again whenever its handle forgets versions (it need not end) | `repo::tests::a_load_ends_whatever_its_handle_remembers_meanwhile` (core unit) |
+| a load begins again whenever its handle forgets versions (it need not end) | `repo::objects::tests::a_load_ends_whatever_its_handle_remembers_meanwhile` (core unit) |
 | a server lists merged versions to clients that do not know them | `listings_name_merged_versions_to_clients_that_know_them` (remote) |
 | a certificate repair takes any predecessor as the new parent (no level check) | `strong_component_certificates_need_a_lower_parent` |
 | an inserted arc between components is left out of their boundary lists | `strong_component_boundary_lists_record_inserted_arcs` |
