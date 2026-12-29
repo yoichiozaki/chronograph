@@ -422,7 +422,7 @@ Versioned knowledge graphs, live queries and exact optimization
   `merge` compare and merge RDF documents and snapshot files by what they say, and three lines of configuration make Git use
   them. Two branches that add something at one place are merged, a new order is no change, `--shapes` makes a violation that
   only the merge has a conflict, and the text that people have written stays as far as it says the merge.
-- **Verification in 0.5**: 312 new mutation controls (364 in all), each caught by a named test, and
+- **Verification in 0.5**: 314 new mutation controls (366 in all), each caught by a named test, and
   a check in the quick profile that every one of them still applies to the sources; a time limit for every
   step, which ends all its processes and keeps its output;
   the W3C RDF, RDFC-1.0, SHACL and SPARQL test suites and an openCypher TCK subset vendored with
@@ -473,6 +473,10 @@ Versioned knowledge graphs, live queries and exact optimization
   out the commits that the new base has got through a merge, and `rebase`, `amend` and `publish`
   make merges again instead of replaying their changes. What the merged version knows of the commits
   before the merge is known to it in their copies, too (#747).
+- **`Repository.publish` never replaces a history** ([semantics](docs/semantics.md#repositories), #758): if the
+  snapshot shares no commit with the tip, it raises `LineageError` also when the tip is `base`, as it did after a
+  lost race and as `update` does. So a snapshot of `without_history`, or one of another graph, cannot take the place of
+  what was published by accident. `update_ref` does that on purpose.
 - **SPARQL stops when it has its answer** (#269): solutions are computed as they are asked for, so `LIMIT`,
   `ASK` and `EXISTS` read what they need and not everything that matches ([Stopping
   early](docs/sparql.md#stopping-early); [decision 95](docs/decisions.md)). `LIMIT 10` of a chain of
@@ -973,7 +977,9 @@ Versioned knowledge graphs, live queries and exact optimization
   longer brings back what others removed from that base (#275), and it no longer creates a ref
   again that was deleted meanwhile, but raises `RefConflictError` (#296). Ref names that differ
   only in letter case no longer overwrite or delete each other on Windows and macOS: names are
-  compared exactly, and on every platform a ref cannot be created beside such a name (#447). Refs
+  compared exactly, and on every platform a ref cannot be created beside such a name (#447).
+  `gc(dry_run=True)` counts the temporary files of writers that were interrupted a moment ago, which a
+  collection deletes, and both find the one of an interrupted `Repository.init` (#758). Refs
   in a directory that a repository only links to are listed, and on Windows, deleting one of them
   no longer removes the link, which hid the others (#443). Cloning into a repository that exists
   checks every ref before it moves the first one, so a ref that diverged no longer leaves the

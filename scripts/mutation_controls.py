@@ -917,7 +917,7 @@ MUTATIONS = [
     Mutation(
         "a garbage collection does not wait for writers that have begun (an object loses its history)",
         GC,
-        "        report.temporary_files = self.settle(now)?;",
+        "        report.temporary_files = self.settle(now, true)?;",
         "        report.temporary_files = 0;",
         "repo::gc::tests::an_object_is_never_stored_without_its_history_during_a_collection",
         target="lib",
@@ -972,6 +972,22 @@ MUTATIONS = [
         "        let mut next: VecDeque<CommitId> = links.parent.into_iter().collect();",
         "a_ref_can_move_to_a_merge_of_its_commit",
         target="repository",
+    ),
+    Mutation(
+        "a publish replaces the published history by another one if nobody else has moved the ref",
+        REPO,
+        "        if let Some(base) = base {\n            self.check_related(snapshot, base)?;\n",
+        "        if let Some(base) = base.filter(|_| false) {\n            self.check_related(snapshot, base)?;\n",
+        "a_publish_never_replaces_another_history",
+        target="repository",
+    ),
+    Mutation(
+        "a garbage collection does not see what is left of an interrupted creation of the repository",
+        GC,
+        "            if !is_dir && is_temporary(&name.to_string_lossy(), &format!(\".{MARKER}.\")) {\n",
+        "            if is_dir && is_temporary(&name.to_string_lossy(), &format!(\".{MARKER}.\")) {\n",
+        "repo::gc::tests::what_is_left_of_an_interrupted_creation_is_deleted",
+        target="lib",
     ),
     Mutation(
         "a publish replays what the tip has merged (removed content comes back)",

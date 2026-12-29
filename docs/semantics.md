@@ -1209,7 +1209,8 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
   made again with the same merged version, and a snapshot that has merged the tip is published as it
   is. Commits are compared by **commit ID**: nothing that `base` or the tip holds is ever replayed, so
   what other writers took back stays taken back, whichever version of the base the snapshot was built
-  from. A tip that shares no commit with the snapshot raises `LineageError`. If the ref was
+  from. A tip that shares no commit with the snapshot raises `LineageError`, whether or not somebody has
+  moved the ref: what was published gives way to another history only with `update_ref`. If the ref was
   **deleted**, there is no tip to replay on: `publish` raises `RefConflictError` with the `base` given
   as `.expected` and `.actual` `None`, and the ref stays deleted until someone publishes with
   `base=None`.
@@ -1268,7 +1269,8 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
   On POSIX the directory is synced too, and so is the parent of every directory created (the
   repository, object fan-out directories, nested ref directories) and the directory of a deleted
   ref; a write or deletion is reported as done only once these syncs succeed, and a failed sync
-  raises `RepositoryError` (the change may or may not survive a crash). Objects are written after
+  raises `RepositoryError`. (If it was that of a ref, the ref has moved by then, but may be back after a
+  crash. So look at it with `get_ref` before you do the same again.) Objects are written after
   those they build on, each durable before the next, so a crash leaves whole files and every stored
   commit's history present. Windows offers no directory sync through the standard library, so
   there the file system's metadata journal is relied upon. An object that another process is
@@ -1287,7 +1289,8 @@ after that, and of histories that `compact_ref` has shortened stay stored until 
   the IDs `removed` (sorted), the `freed_bytes` of their objects, how many commits refs and
   `keep_commits` reach (`reachable`), how many others were kept for their age (`recent`), and how
   many `temporary_files` were deleted. With `dry_run=True` it changes nothing and reports what it
-  would delete. The same from a shell:
+  would delete; both wait for writers that are at work, for at most `lock_timeout` after a temporary file
+  has last changed. The same from a shell:
   `python -m chronograph gc PATH [--min-age SECONDS] [--keep COMMIT] [--dry-run] [--json]`.
 - **What stays.** The histories of all refs and of `keep_commits` (an iterable of commit IDs; one ID
   alone raises `TypeError`) stay, with all that was merged into them, and so does every commit
@@ -1324,7 +1327,9 @@ after that, and of histories that `compact_ref` has shortened stay stored until 
   delete the branch. A commit ID covers the whole history, so all these commits have **new IDs**: no
   ID ever stands for a history that is not there. Whoever works on the old history is cut off from
   the new one: a `publish` based on it raises `LineageError`, and in a copy of the repository `pull`
-  raises `NotFastForwardError` until the copy deletes its own ref. The old commits stay stored until
+  raises `NotFastForwardError` until the copy deletes its own ref. (There is one exception. If the version
+  that becomes the root has the content, message and time of the old root, the two are one commit. Then
+  the histories belong together, and a `publish` is replayed on the new tip as always.) The old commits stay stored until
   `gc` deletes them, and as long as another ref reaches them.
 - **To remove data for good**, for example a dataset committed by mistake: commit its removal,
   shorten every ref whose history holds it, and collect with `min_age_seconds=0`; then do the same

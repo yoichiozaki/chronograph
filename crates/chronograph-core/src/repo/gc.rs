@@ -37,7 +37,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 use super::{
-    CommitId, LockFile, Repository, cyclic, entries_in, io_error, links_in, oldest_first,
+    CommitId, LockFile, MARKER, Repository, cyclic, entries_in, io_error, links_in, oldest_first,
     parent_dir, read_header, retrying, sync_dir,
 };
 use crate::error::Result;
@@ -226,7 +226,8 @@ impl Repository {
     /// The minimum age protects commits that are held by their IDs alone: what
     /// [`Repository::store`] or [`Repository::fetch`] has just returned, or the former commit of
     /// a ref that somebody is still reading. A deleted commit is `CommitNotFound` for
-    /// [`Repository::load`], [`Repository::log`] and the others, and can be stored again.
+    /// [`Repository::load`], [`Repository::log`] and the others, and can be stored again. (Another
+    /// handle that remembers the commit still loads it from memory, until [`Repository::forget`].)
     ///
     /// Readers and writers can go on meanwhile, in this and in other processes, whatever the
     /// minimum age: a commit that a ref reaches is never missing, and [`Repository::publish`],
@@ -240,7 +241,8 @@ impl Repository {
     /// later or is interrupted leaves a complete repository, and the next one finishes the work.
     /// Only one runs at a time: another one waits for the lock timeout and then fails with
     /// `Locked`, as it does if a crash left the lock file `gc.lock` behind. A dry run changes
-    /// nothing and takes no lock.
+    /// nothing and takes no lock. Like a collection, it waits for writers that are at work, to tell
+    /// their temporary files from those that nobody needs.
     ///
     /// ```
     /// use std::time::Duration;
@@ -311,16 +313,14 @@ impl Repository {
         if options.dry_run {
             report.freed_bytes = garbage.iter().map(|id| found[id].1).sum();
             report.removed = garbage;
-            report.temporary_files = (self.temporary_files()?.iter())
-                .filter(|(_, modified)| self.is_abandoned(*modified, now))
-                .count();
+            report.temporary_files = self.settle(now, false)?;
             return Ok(report);
         }
 
         self.discard(&garbage)?;
         kept.trash.extend(&garbage);
         step("gc: discarded");
-        report.temporary_files = self.settle(now)?;
+        report.temporary_files = self.settle(now, true)?;
         step("gc: settled");
         for (_, id) in self.refs()? {
             report.reachable += kept.add(id)?;
@@ -416,39 +416,36 @@ impl Repository {
         dirs.iter().try_for_each(|dir| sync_dir(dir))
     }
 
-    /// The temporary files of all writers, and when each was last changed.
-    fn temporary_files(&self) -> Result<Vec<(PathBuf, SystemTime)>> {
+    /// The temporary files of all writers, also of those that are creating the repository. (What else
+    /// is in its directory is none of our business.)
+    fn temporary_files(&self) -> Result<Vec<PathBuf>> {
         let mut out = Vec::new();
+        let is_temporary = |name: &str, of: &str| name.starts_with(of) && name.ends_with(".tmp");
         for dir in ["objects", "refs"] {
             each_file(self.root.join(dir), |path| {
                 let name = path.file_name().unwrap_or_default().to_string_lossy();
-                if name.starts_with('.')
-                    && name.ends_with(".tmp")
-                    && let Some((modified, _)) = time_and_size(&path)?
-                {
-                    out.push((path, modified));
+                if is_temporary(&name, ".") {
+                    out.push(path);
                 }
                 Ok(())
             })?;
         }
+        for (name, is_dir) in entries_in(&self.root).map_err(|e| io_error(&self.root, e))? {
+            if !is_dir && is_temporary(&name.to_string_lossy(), &format!(".{MARKER}.")) {
+                out.push(self.root.join(name));
+            }
+        }
         Ok(out)
     }
 
-    /// Whether a temporary file last changed at `modified` was left behind, as far as its age
-    /// tells.
-    fn is_abandoned(&self, modified: SystemTime, now: SystemTime) -> bool {
-        now.duration_since(modified)
-            .is_ok_and(|age| age >= self.lock_timeout)
-    }
-
-    /// Waits until every writer that has a temporary file now is done with it. Deletes the files
-    /// that were left behind (see the module documentation) and returns their number.
-    fn settle(&self, now: SystemTime) -> Result<usize> {
-        let mut deleted = 0;
+    /// Waits until every writer that has a temporary file now is done with it, and returns how many
+    /// files were left behind (see the module documentation). With `delete`, they are gone.
+    fn settle(&self, now: SystemTime, delete: bool) -> Result<usize> {
+        let mut found = 0;
         let mut pause = Duration::from_millis(1);
         // Every file with the time and size it had at the last look, and since when it has them.
         let mut waiting: Vec<_> = (self.temporary_files()?.into_iter())
-            .map(|(path, _)| (path, None, Instant::now()))
+            .map(|path| (path, None, Instant::now()))
             .collect();
         while !waiting.is_empty() {
             step("gc: waiting");
@@ -461,12 +458,19 @@ impl Repository {
                 if state != before {
                     since = Instant::now();
                 }
-                if !self.is_abandoned(modified, now) && since.elapsed() < self.lock_timeout {
+                let is_old = now
+                    .duration_since(modified)
+                    .is_ok_and(|age| age >= self.lock_timeout);
+                if !is_old && since.elapsed() < self.lock_timeout {
                     left.push((path, state, since));
                     continue;
                 }
+                if !delete {
+                    found += 1;
+                    continue;
+                }
                 match retrying(&path, || delete_unfinished(&path)) {
-                    Ok(()) => deleted += 1,
+                    Ok(()) => found += 1,
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                     Err(e) => return Err(io_error(&path, e)),
                 }
@@ -477,7 +481,7 @@ impl Repository {
                 pause = (pause * 2).min(Duration::from_millis(20));
             }
         }
-        Ok(deleted)
+        Ok(found)
     }
 }
 
@@ -1373,21 +1377,56 @@ mod tests {
             }) {
                 break;
             }
-            let files = repo.temporary_files().unwrap().len();
-            left_behind += files;
-            // One that is long gone is not waited for, and a dry run counts it too.
-            for (path, _) in repo.temporary_files().unwrap() {
-                set_age(&path, HOUR);
+            let files = repo.temporary_files().unwrap();
+            left_behind += files.len();
+            // An old one is not waited for, and a new one until it has not changed for a while. A dry
+            // run counts them, too.
+            let repo = repo.with_lock_timeout(Duration::from_millis(20));
+            for path in files.iter().filter(|_| at % 2 == 0) {
+                set_age(path, HOUR);
             }
             let options = GcOptions::new().with_min_age(Duration::ZERO);
             let preview = repo.gc(&options.clone().with_dry_run(true)).unwrap();
+            assert_eq!(repo.temporary_files().unwrap(), files, "step {at}");
             let report = repo.gc(&options).unwrap();
-            assert_eq!(report.temporary_files, files, "step {at}");
-            assert_eq!(preview.temporary_files, files, "step {at}");
+            assert_eq!(report.temporary_files, files.len(), "step {at}");
+            assert_eq!(preview.temporary_files, files.len(), "step {at}");
             assert_eq!(preview.removed, report.removed, "step {at}");
             assert_eq!(preview.freed_bytes, report.freed_bytes, "step {at}");
             check(&repo, &format!("step {at}"));
         }
         assert!(left_behind > 3, "{left_behind}");
+    }
+
+    #[test]
+    fn what_is_left_of_an_interrupted_creation_is_deleted() {
+        let tmp = TempDir::new("gc-creation");
+        let mut left_behind = 0;
+        for at in 0.. {
+            let path = tmp.0.join(format!("run {at}"));
+            let crashed = crash(at, || drop(Repository::init(&path).unwrap()));
+            let repo = Repository::init(&path).unwrap();
+            let repo = repo.with_lock_timeout(Duration::from_millis(20));
+            // Somebody else's.
+            fs::write(path.join(".notes.tmp"), "notes").unwrap();
+            let files = repo.temporary_files().unwrap().len();
+            left_behind += files;
+            let preview = repo.gc(&GcOptions::new().with_dry_run(true)).unwrap();
+            assert_eq!(preview.temporary_files, files, "step {at}");
+            assert_eq!(collect(&repo, HOUR).temporary_files, files, "step {at}");
+            let mut names: Vec<_> = (fs::read_dir(&path).unwrap())
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort_unstable();
+            assert_eq!(
+                names,
+                [".notes.tmp", MARKER, "objects", "refs"],
+                "step {at}"
+            );
+            if !crashed {
+                break;
+            }
+        }
+        assert!(left_behind > 0);
     }
 }

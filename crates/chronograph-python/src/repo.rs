@@ -365,7 +365,8 @@ impl PyRepository {
     /// systems would keep in the same file (InvalidValueError), nor above or below another one
     /// (``a`` and ``a/b``: RepositoryError). RepositoryLockedError if somebody holds the lock file
     /// of the ref for longer than ``lock_timeout``, or that of a ref which cannot exist beside a
-    /// new one.
+    /// new one. If a RepositoryError says that a directory could not be synced, the ref has moved, but may
+    /// be back after a crash: look at it with ``get_ref``.
     #[pyo3(signature = (name, commit_id, *, expected))]
     fn update_ref(
         &self,
@@ -396,7 +397,10 @@ impl PyRepository {
     /// merge, are recognized by their IDs and not replayed, a merge is made again, and a snapshot
     /// that has merged the tip is published as it is. If the ref was deleted meanwhile, RefConflictError
     /// (``actual`` is None) and it stays deleted: publish with ``base=None`` to create it again.
-    /// After an exception the ref is as it was, and commits that were stored before stay until ``gc``.
+    /// LineageError if ``snapshot`` shares no commit with the tip, also if the tip is ``base``: use
+    /// ``update_ref`` to put another history in the place of the published one.
+    /// After an exception the ref is as it was (but see ``update_ref`` about a RepositoryError), and
+    /// commits that were stored before stay until ``gc``.
     /// Use ``update`` for read-modify-write. ``implied_nodes=True`` lets nodes follow from their edges
     /// in a replay (see ``Graph.apply_diff``). Always pass it for RDF: then two writers conflict only
     /// if they have changed the same triple in different ways. Returns the published version.
@@ -437,7 +441,8 @@ impl PyRepository {
     /// writes nothing. If another writer moved the ref meanwhile, ``edit`` runs again on the new
     /// tip, so every update sees all earlier ones (counters and checks across the graph are
     /// safe). ``edit``'s exception aborts the update; InvalidValueError if the returned version
-    /// neither descends from the tip nor has merged it. Returns the published version.
+    /// neither descends from the tip nor has merged it (LineageError if they share no commit). Returns the
+    /// published version.
     fn update(&self, py: Python<'_>, name: &str, edit: Py<PyAny>) -> PyResult<PySnapshot> {
         let repo = &self.inner;
         let edit = |tip: Option<&core::Snapshot>| {
@@ -609,7 +614,8 @@ impl PyRepository {
     /// does every commit younger than ``min_age_seconds``, with its history: the age counts from
     /// when the commit was last stored or fetched, or from when a ref let go of it. The minimum age
     /// protects commits that are held by their IDs alone, for example between ``store`` and
-    /// ``update_ref``. ``dry_run`` changes nothing and reports what would be deleted.
+    /// ``update_ref``. ``dry_run`` changes nothing and reports what would be deleted. (Another handle
+    /// that remembers a deleted commit still loads it from memory, until ``forget()``.)
     ///
     /// Other threads and processes can read and write meanwhile, whatever the minimum age: a
     /// commit that a ref reaches is never missing. Every commit that stays is read and checked; if
