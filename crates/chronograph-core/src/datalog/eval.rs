@@ -14,7 +14,7 @@ use crate::ontology::datatypes;
 use crate::symbols::{Handle, NamesView};
 
 use super::compile::{
-    Arg, Bind, Builtin, Col, Expr, Lit, Program, RelId, RelInfo, RelKind, Step, Stratum,
+    Arg, Bind, Builtin, Col, DeltaPlan, Expr, Lit, Program, RelId, RelInfo, RelKind, Step, Stratum,
     StratumKind,
 };
 use super::edb::{self, Cell, TermFact};
@@ -1232,6 +1232,60 @@ pub(crate) fn update(
     Ok(new)
 }
 
+fn changed_literals<'a>(
+    lits: &'a [Lit],
+    chg: &'a Changes,
+    exclude: &'a [RelId],
+) -> impl Iterator<Item = (usize, &'a Lit)> {
+    lits.iter().enumerate().filter(move |(_, lit)| {
+        lit.reads()
+            .is_some_and(|r| !exclude.contains(&r) && !chg[r].is_empty())
+    })
+}
+
+struct Change<'a> {
+    plan: &'a DeltaPlan,
+    vals: &'a [Id],
+    bindings: &'a mut [Id],
+}
+
+impl Change<'_> {
+    /// Whether the entry bound, even if the rest of the plan found no matches.
+    fn run(self, ctx: &mut Ctx<'_>, emit: &mut Emit<'_>) -> R<bool> {
+        if !bind(&self.plan.bind, self.vals, self.bindings) {
+            return Ok(false);
+        }
+        ctx.run(&self.plan.steps, 0, self.bindings, emit)?;
+        Ok(true)
+    }
+}
+
+impl Ctx<'_> {
+    fn walk(
+        &mut self,
+        plan: &Option<DeltaPlan>,
+        nvars: usize,
+        entries: &[(Vec<Id>, i8)],
+        mut visit: impl FnMut(&mut Self, i8, Change<'_>) -> R<()>,
+    ) -> R<()> {
+        let plan = plan.as_ref().expect("planned");
+        let mut bindings = vec![0; nvars];
+        for (vals, sign) in entries {
+            self.ticker.tick();
+            visit(
+                self,
+                *sign,
+                Change {
+                    plan,
+                    vals,
+                    bindings: &mut bindings,
+                },
+            )?;
+        }
+        Ok(())
+    }
+}
+
 /// Counting: the change of every fact's number of derivations is the sum, over the literals
 /// whose relation changed, of the derivations through that literal's changes, with the
 /// literals before it read in the new version and those after it in the old one (the
@@ -1253,11 +1307,7 @@ fn update_count(
         let mut changed = Vec::new();
         for &ri in &stratum.rules {
             let rule = &prog.rules[ri];
-            for (i, lit) in rule.lits.iter().enumerate() {
-                match lit.reads() {
-                    Some(r) if !chg[r].is_empty() => {}
-                    _ => continue,
-                }
+            for (i, lit) in changed_literals(&rule.lits, chg, &[]) {
                 changed.push((rule, i, ctx.entries(lit, chg)?));
             }
         }
@@ -1265,12 +1315,9 @@ fn update_count(
         let mut losses = Losses::new(forecast, changed.iter().map(|x| x.2.len() as u64).sum());
         let search = ctx.c.allowance;
         for (rule, i, entries) in &changed {
-            let plan = rule.deltas[*i].as_ref().expect("planned");
             ctx.split = Split::At(*i);
-            let mut b = vec![0; rule.nvars];
-            for (vals, sign) in entries {
-                ctx.ticker.tick();
-                let lost = *sign < 0;
+            ctx.walk(&rule.deltas[*i], rule.nvars, entries, |ctx, sign, entry| {
+                let lost = sign < 0;
                 // (For the last one it is that of the search in any case.)
                 let allowance = if lost {
                     losses.allowance(search, ctx.c)
@@ -1279,15 +1326,14 @@ fn update_count(
                 };
                 ctx.c.allow(allowance);
                 let before = ctx.c.work;
-                if bind(&plan.bind, vals, &mut b) {
-                    ctx.run(&plan.steps, 0, &mut b, &mut |_, b| {
-                        *delta.change(head_tuple(&rule.head_args, b), &old.rels[rel])? +=
-                            i64::from(*sign);
-                        Ok(true)
-                    })?;
-                }
+                entry.run(ctx, &mut |_, b| {
+                    *delta.change(head_tuple(&rule.head_args, b), &old.rels[rel])? +=
+                        i64::from(sign);
+                    Ok(true)
+                })?;
                 losses.go_on(if lost { ctx.c.work - before } else { 0 }, ctx.c)?;
-            }
+                Ok(())
+            })?;
         }
     }
     let info = &prog.rels[rel];
@@ -1369,7 +1415,6 @@ impl RecursiveUpdate<'_> {
         let (old, new, stratum) = (self.old, &mut *self.new, self.stratum);
         let deletions = &mut self.deletions;
         let srels = &stratum.rels;
-        let lower = |r: RelId| !srels.contains(&r);
         let rank_of = |r: RelId, h: &[Id]| old.rels[r].facts.get(h).copied();
         // Candidates: the facts derived in the old materialization through a literal that became false.
         let mut queue: BTreeSet<(u64, RelId, Vec<Id>)> = BTreeSet::new();
@@ -1379,28 +1424,23 @@ impl RecursiveUpdate<'_> {
             ctx.split = Split::Old;
             for &ri in &stratum.rules {
                 let rule = &prog.rules[ri];
-                for (i, lit) in rule.lits.iter().enumerate() {
-                    match lit.reads() {
-                        Some(r) if lower(r) && !chg[r].is_empty() => {}
-                        _ => continue,
-                    }
+                for (i, lit) in changed_literals(&rule.lits, chg, srels) {
                     let entries = ctx.entries(lit, chg)?;
-                    let plan = rule.deltas[i].as_ref().expect("planned");
-                    let mut b = vec![0; rule.nvars];
-                    for (vals, sign) in &entries {
-                        ctx.ticker.tick();
-                        if *sign > 0 || !bind(&plan.bind, vals, &mut b) {
-                            continue;
+                    ctx.walk(&rule.deltas[i], rule.nvars, &entries, |ctx, sign, entry| {
+                        if sign > 0 {
+                            return Ok(());
                         }
-                        ctx.run(&plan.steps, 0, &mut b, &mut |_, b| {
+                        if entry.run(ctx, &mut |_, b| {
                             let h = head_tuple(&rule.head_args, b);
                             if let Some(rank) = rank_of(rule.head, &h) {
                                 queue.insert((rank, rule.head, h));
                             }
                             Ok(!deletions.hopeless(queue.len() as u64))
-                        })?;
-                        deletions.go_on(0, queue.len() as u64, ctx.c)?;
-                    }
+                        })? {
+                            deletions.go_on(0, queue.len() as u64, ctx.c)?;
+                        }
+                        Ok(())
+                    })?;
                 }
             }
         }
@@ -1499,33 +1539,26 @@ impl RecursiveUpdate<'_> {
     fn gains(&mut self, env: &mut Env<'_>, chg: &Changes, fresh: &mut Fresh) -> R<()> {
         let prog = env.prog;
         let stratum = self.stratum;
-        let lower = |r: RelId| !stratum.rels.contains(&r);
         let Store { dict, rels, .. } = &mut *self.new;
         let rels: &[Rel] = rels;
         let mut ctx = env.ctx(&self.old.rels, rels, dict);
         for &ri in &stratum.rules {
             let rule = &prog.rules[ri];
-            for (i, lit) in rule.lits.iter().enumerate() {
-                match lit.reads() {
-                    Some(r) if lower(r) && !chg[r].is_empty() => {}
-                    _ => continue,
-                }
+            for (i, lit) in changed_literals(&rule.lits, chg, &stratum.rels) {
                 let entries = ctx.entries(lit, chg)?;
-                let plan = rule.deltas[i].as_ref().expect("planned");
-                let mut b = vec![0; rule.nvars];
-                for (vals, sign) in &entries {
-                    ctx.ticker.tick();
-                    if *sign < 0 || !bind(&plan.bind, vals, &mut b) {
-                        continue;
+                ctx.walk(&rule.deltas[i], rule.nvars, &entries, |ctx, sign, entry| {
+                    if sign < 0 {
+                        return Ok(());
                     }
-                    ctx.run(&plan.steps, 0, &mut b, &mut |_, b| {
+                    entry.run(ctx, &mut |_, b| {
                         let h = head_tuple(&rule.head_args, b);
                         if !rels[rule.head].facts.contains(&h) {
                             fresh.add((rule.head, h), || ())?;
                         }
                         Ok(true)
                     })?;
-                }
+                    Ok(())
+                })?;
             }
         }
         Ok(())
@@ -1613,28 +1646,19 @@ fn update_aggregate(
         let Store { dict, rels, .. } = &mut *new;
         let mut ctx = env.ctx(&old.rels, rels, dict);
         let mut affected = Collected::<_, ()>::new(ctx.limits, done);
-        for (i, lit) in agg.lits.iter().enumerate() {
-            match lit.reads() {
-                Some(r) if !chg[r].is_empty() => {}
-                _ => continue,
-            }
+        for (i, lit) in changed_literals(&agg.lits, chg, &[]) {
             let entries = ctx.entries(lit, chg)?;
-            let plan = agg.deltas[i].as_ref().expect("planned");
-            let mut b = vec![0; agg.nvars];
-            for (vals, sign) in &entries {
-                ctx.ticker.tick();
-                ctx.split = if *sign < 0 { Split::Old } else { Split::New };
-                if !bind(&plan.bind, vals, &mut b) {
-                    continue;
-                }
-                ctx.run(&plan.steps, 0, &mut b, &mut |_, b| {
+            ctx.walk(&agg.deltas[i], agg.nvars, &entries, |ctx, sign, entry| {
+                ctx.split = if sign < 0 { Split::Old } else { Split::New };
+                entry.run(ctx, &mut |_, b| {
                     affected.change(
                         agg.key.iter().map(|v| b[*v as usize]).collect(),
                         &old.rels[agg.rel],
                     )?;
                     Ok(true)
                 })?;
-            }
+                Ok(())
+            })?;
         }
         ctx.split = Split::New;
         for g in affected.tuples.into_keys() {

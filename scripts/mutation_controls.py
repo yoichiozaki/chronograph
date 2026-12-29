@@ -1312,8 +1312,8 @@ MUTATIONS = [
     Mutation(
         "Datalog looks for an aggregate's lost matches in the new version",
         DATALOG,
-        "                ctx.split = if *sign < 0 { Split::Old } else { Split::New };",
-        "                ctx.split = if *sign < 0 { Split::New } else { Split::New };",
+        "                ctx.split = if sign < 0 { Split::Old } else { Split::New };",
+        "                ctx.split = if sign < 0 { Split::New } else { Split::New };",
         "datalog_aggregate_groups_follow_lost_matches",
     ),
     Mutation(
