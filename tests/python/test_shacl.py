@@ -554,6 +554,25 @@ class ShaclApiTests(unittest.TestCase):
         # A snapshot is accepted in place of compiled shapes.
         self.assertEqual(shacl.validator(base, rdf.parse(text, "turtle")).focus_node_count, 1)
 
+    def test_shapes_read_utf16_rdfxml_like_rdf_parse(self) -> None:
+        xml = (
+            '<?xml version="1.0" encoding="UTF-16"?>'
+            '<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" '
+            f'xmlns:sh="{shacl.SH}"><sh:NodeShape rdf:about="{EX}S">'
+            f'<sh:targetNode rdf:resource="{EX}a"/></sh:NodeShape></rdf:RDF>'
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "shapes.owl"
+            for encoding in ("utf-16-le", "utf-16-be"):
+                data = ("\ufeff" + xml).encode(encoding)
+                expected = shacl.Shapes(rdf.parse(data, "rdfxml")).targeted_shapes
+                self.assertEqual(shacl.Shapes(data, "rdfxml").targeted_shapes, expected)
+                path.write_bytes(data)
+                self.assertEqual(shacl.Shapes(path).targeted_shapes, expected)
+        formats = '"ntriples", "nquads", "turtle", "trig", "rdfxml" or "jsonld"'
+        with self.assertRaisesRegex(cg.InvalidValueError, formats):
+            shacl.Shapes(b"\xff", "nope")
+
     def test_named_graphs(self) -> None:
         doc = (
             f"<{EX}a> <{RDF_TYPE}> <{EX}Person> <{EX}g> .\n"

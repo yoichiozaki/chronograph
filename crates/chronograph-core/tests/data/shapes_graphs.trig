@@ -178,6 +178,7 @@ beyond:pattern-regex { ex:S sh:targetNode ex:x ; sh:pattern "[" . }
 ill:pattern-multiple-parameters { ex:S sh:targetNode ex:x ; sh:pattern "a" , "b" . }
 ill:flags-datatype { ex:S sh:targetNode ex:x ; sh:pattern "a" ; sh:flags 1 . }
 beyond:flags-unknown { ex:S sh:targetNode ex:x ; sh:pattern "a" ; sh:flags "g" . }
+beyond:flags-unknown-without-pattern { ex:S sh:targetNode ex:x ; sh:flags "g" . }
 ill:flags-multiple-parameters { ex:S sh:targetNode ex:x ; sh:pattern "a" ; sh:flags "i" , "s" . }
 ill:languageIn-node { ex:S sh:targetNode ex:x ; sh:languageIn "en" . }
 ill:languageIn-members-datatype { ex:S sh:targetNode ex:x ; sh:languageIn ( "en" ex:fr ) . }
