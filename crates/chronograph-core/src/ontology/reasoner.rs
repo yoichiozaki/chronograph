@@ -495,14 +495,38 @@ impl Reasoner {
     /// The named superclasses of a class (itself included), sorted; empty for a term that is
     /// not a named class.
     pub fn superclasses(&self, c: &str) -> Vec<String> {
-        let classes: BTreeSet<String> = self.classes().into_iter().collect();
-        self.relation("ptype")
-            .iter()
-            .inspect(|_| cancel::poll())
-            .map(|f| strings(f))
-            .filter(|f| f[0] == c && classes.contains(&f[1]))
-            .map(|mut f| f.remove(1))
-            .collect()
+        self.related_classes(c, &[0, 1])
+    }
+
+    /// The named subclasses of a class (itself included), sorted; empty for a term that is
+    /// not a named class.
+    pub fn subclasses(&self, c: &str) -> Vec<String> {
+        self.related_classes(c, &[1, 0])
+    }
+
+    fn related_classes(&self, c: &str, order: &[usize]) -> Vec<String> {
+        let facts = |name| self.index.facts(self.index.relation_id(name).unwrap());
+        let classes = facts("class");
+        let mut out = Vec::new();
+        if let Some(id) = classes.id(c) {
+            // Only the second column of ptype can be an anonymous class.
+            let named = |id| {
+                let mut found = false;
+                classes.scan(&[0], &[id], |_| found = true);
+                found
+            };
+            if order[0] == 1 && !named(id) {
+                return out;
+            }
+            facts("ptype").scan(order, &[id], |pair| {
+                cancel::poll();
+                if order[0] == 1 || named(pair[1]) {
+                    out.push(classes.string(pair[1]).unwrap().to_string());
+                }
+            });
+            cancel::sort(&mut out);
+        }
+        out
     }
 
     /// The pairs `(a, b)` of named classes with `a ⊑ b`, `a != b`, sorted.

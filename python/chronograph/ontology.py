@@ -265,6 +265,10 @@ class Reasoner:
         """The named superclasses of a named class, itself included, sorted."""
         return self._native.superclasses(cls)
 
+    def subclasses(self, cls: str) -> list[str]:
+        """The named subclasses of a named class, itself included, sorted."""
+        return self._native.subclasses(cls)
+
     def subsumptions(self) -> list[tuple[str, str]]:
         """Every pair ``(a, b)`` of distinct named classes with ``a ⊑ b``, sorted."""
         return self._native.subsumptions()
