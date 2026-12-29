@@ -287,8 +287,9 @@ class Semantics(unittest.TestCase):
                 "CASE WHEN any(a IN [10] WHERE a+b=11) THEN count(*) ELSE 0 END",
             ):
                 for run in (cg.query, cg.standing_query):
-                    with self.subTest(xs=xs, item=item, run=run), self.assertRaisesRegex(
-                        cg.InvalidValueError, "`b` is not a grouping key"
+                    with (
+                        self.subTest(xs=xs, item=item, run=run),
+                        self.assertRaisesRegex(cg.InvalidValueError, "`b` is not a grouping key"),
                     ):
                         run(self.empty, start + item)
 
