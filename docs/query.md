@@ -556,26 +556,29 @@ The [openCypher Technology Compatibility Kit](https://github.com/opencypher/open
 (TCK) defines the language by scenarios: a graph, a query, and the expected rows, side effects
 or error. [`tests/data/tck`](../crates/chronograph-core/tests/data/tck/README.md) of the core crate
 vendors, unmodified and with their Apache-2.0
-license and notice, the 75 feature files of the clauses this page describes (`CREATE`,
-`MERGE`, `SET`, `REMOVE`, `DELETE`, `UNWIND`, `WITH`, `UNION`, `OPTIONAL MATCH`) and of
-conditional, quantifier, list comprehension, pattern predicate and existential subquery
-expressions: 637 scenarios (1,359 cases once scenario outlines are expanded), which
+license and notice, the 181 feature files of the clauses this page describes (`MATCH`, `RETURN`,
+`WITH`, their `WHERE`, `ORDER BY`, `SKIP` and `LIMIT`, `UNWIND`, `UNION`, `CREATE`, `MERGE`, `SET`,
+`REMOVE`, `DELETE`) and of literals, lists, maps, strings, mathematics, comparisons, precedence,
+conversions, aggregation, `CASE`, quantifiers, pattern predicates and existential subqueries:
+1,337 scenarios (2,538 cases once scenario outlines are expanded), which
 `cargo test -p chronograph-core --test tck` runs against `execute`. A scenario that expects an
 error passes only with that error, raised in the phase the TCK names: an error of compile time
-before the statement runs, even when no row reaches the clause. 535 pass. The other 102 are
+before the statement runs, even when no row reaches the clause. 1,165 pass. The other 172 are
 listed with their reasons in [`exclusions.txt`](../crates/chronograph-core/tests/data/tck/exclusions.txt), and the
 runner fails when a listed scenario passes, or fails for another reason, or another one fails:
 
 | Reason | Scenarios |
 |---|---|
+| named paths and path values (`p = ...`) are not supported | 74 |
 | temporal values (`date()`, `datetime()`, durations) are not supported | 31 |
-| named paths and path values (`p = ...`) are not supported | 25 |
-| `rand()` is not supported (results depend only on the graph and the parameters) | 19 |
-| a simple graph holds one relationship per pair and direction (a second one is `EdgeExistsError`) | 9 |
+| `rand()` is not supported (results depend only on the graph and the parameters) | 21 |
+| a simple graph holds one relationship per pair and direction (a second one is `EdgeExistsError`) | 12 |
 | labels and types are attributes, so `keys()` and `properties()` list them; attributes may hold maps | 9 |
-| the grouping rules above accept expressions that the TCK rejects | 4 |
-| type errors are raised when a row reaches the expression, not before the statement runs | 4 |
-| `split()` is not supported | 1 |
+| type errors are raised when a row reaches the expression, not before the statement runs | 9 |
+| the grouping rules above accept expressions that the TCK rejects | 6 |
+| pattern comprehensions (`[(a)-->(b) \| b]`) are not supported | 5 |
+| a deleted element is `null` from then on, its type and its properties too | 4 |
+| a pattern that names one relationship twice matches nothing instead of being an error | 1 |
 
 A scenario tests one rule. How rules work together is tested with random queries: a second interpreter does what this page
 says, with nested loops and nothing else, and [must give the same rows](verification.md#test-inventory)
