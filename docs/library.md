@@ -81,7 +81,8 @@ assert width >= alg.clique_number(club) - 1
   How much the distances and paths between all pairs take is known only as they are found: these
   functions raise the error before they start if the nodes that reach each other both ways are too
   many already (without a `cutoff`), and otherwise before the first row, with all of its paths, that
-  there is no memory for. Some systems promise more memory than they have, by a page file that grows
+  there is no memory for. `all_simple_paths`, `all_shortest_paths` and `find_cliques`, whose lists can
+  grow exponentially, raise it before the first path or clique that there is no memory for. Some systems promise more memory than they have, by a page file that grows
   or as macOS does, so look at `n` yourself before you call them.
 - **Versions.** Every function computes on one snapshot. To follow versions, use the incremental
   indexes: `sssp`, `connectivity`, `strong_components`, `triangles`, `core_numbers`, `max_flow`,
@@ -101,7 +102,8 @@ assert width >= alg.clique_number(club) - 1
   or a [`cancellation`](python-api.md#stopping-long-calls) with a timeout stops it.
 - **Threads.** Closeness, harmonic and betweenness centralities (and the edge betweenness behind
   `girvan_newman`) split their sources into 16 fixed chunks that run on several threads for large
-  inputs and are combined in order, so results are bit-identical whatever the thread count. Set
+  inputs and are combined in order, and `multicommodity_flow` does the same with the searches from
+  the sources of its commodities, so results are bit-identical whatever the thread count. Set
   `CHRONOGRAPH_NUM_THREADS` to a positive integer (read once per process) to cap the threads, for
   example `1` in process pools; the default cap is the number of available hardware threads.
   Every other function runs on the calling thread.
@@ -155,8 +157,8 @@ assert path == ["s", "a", "b", "t"]                            # b was expanded 
 The functions above use the exact integer weights. These read each edge's cost from an
 [attribute](semantics.md#attributes) instead (`weight="weight"` by default; an edge without it
 costs its integer weight), so costs may be fractional or negative. Costs are `int` or `float`
-attributes (`+inf` makes an edge impassable; `NaN`, `-inf` and other values raise
-`InvalidValueError`), results are floats summed along each path, and ties are broken by ID. A
+attributes (`+inf` makes an edge impassable for paths, while a spanning forest takes such an edge
+where no other joins two parts; `NaN`, `-inf` and other values raise `InvalidValueError`), results are floats summed along each path, and ties are broken by ID. A
 negative undirected edge is a negative cycle, as in NetworkX; a cycle of negative total cost
 raises `NegativeCycleError` (with `.cycle`) where shortest paths become undefined.
 
@@ -309,7 +311,7 @@ alone, and they are computed for `beta = ±1`, to which `tol` then refers.
 | `triangles`, `clustering`, `average_clustering`, `transitivity`, `square_clustering`, `generalized_degree` | Sorted-adjacency intersections; weighted (geometric mean) and directed clustering as NetworkX | `O(n + Σ d(v)^2)`; weighted undirected clustering adds `O(log(Δ + 1))` per triangle for weight lookups |
 | `rich_club_coefficient`, `average_neighbor_degree`, `average_degree_connectivity` | Degree statistics | `O(n + m)` |
 | `common_neighbors`, `jaccard_coefficient`, `adamic_adar_index`, `resource_allocation_index`, `preferential_attachment`, `common_neighbor_centrality` | Link prediction scores for given pairs or all non-edges | `O(1 + d(u) + d(v))` per pair after ID lookup or `O(n^2)` non-edge enumeration; Adamic–Adar and resource allocation add `O(log(Δ + 1))` per common neighbor to check for loops; `common_neighbor_centrality` with `alpha < 1` adds one breadth-first search per distinct first node (`O(n + m)` each, `O(n)` memory) |
-| `simrank_similarity` | SimRank iteration (one pair, one source's row, one target's column or all; NetworkX ignores a `target` given without `source` and returns all) | `O(iterations · Σ d(u) d(v))` |
+| `simrank_similarity` | SimRank iteration (one pair, one source's row, one target's column or all; NetworkX ignores a `target` given without `source` and returns all) | `O(iterations · k m)` time and `O(k^2)` memory for the `k` nodes with edges, also for one pair, plus the size of the result |
 | `density`, `degree_histogram`, `degree_assortativity_coefficient`, `numeric_assortativity_coefficient`, `attribute_assortativity_coefficient` | Pearson assortativity (NaN when undefined) on exact differences for degrees and for measurements that are all plain Python integers; other measurements are read as floats before subtraction. Labels are counted exactly | `O(n + m)` |
 | `overall_reciprocity`, `reciprocity`, `is_regular`, `is_k_regular`, `is_complete`, `is_empty`, `number_of_selfloops`, `nodes_with_selfloops`, `non_edges` | Scans | `O(n + m)` (`non_edges` `O(n^2)`) |
 
@@ -538,7 +540,7 @@ The classic and the named graphs equal their NetworkX namesakes edge for edge:
   [other ties](#deliberate-differences-from-networkx) than NetworkX), `is_graphical`
   (Erdős–Gallai in `O(n log n)`).
 
-Domains are those of NetworkX: the offsets of `circulant_graph` may be negative, `turan_graph`
+Domains are those of NetworkX: the offsets of `circulant_graph` may be any integers, also negative ones, `turan_graph`
 needs `1 <= r <= n`, `random_regular_graph`
 `d < n` (so no graph without nodes) and `random_labeled_tree` at least one node. Two
 degenerate sizes differ on purpose: `hypercube_graph(0)` is the single node `"0"` (NetworkX
@@ -633,6 +635,16 @@ inputs with a sensible answer, or has a bug:
   (NetworkX divides by zero for an empty or full side and returns a number for sides that
   contain an edge); `bipartite_vertex_cover` likewise rejects a matching that is not a maximum
   matching of the graph.
+- `adamic_adar_index` raises `InvalidValueError` for a pair `(u, u)` when `u` has a neighbor of
+  degree 1, whose term `1 / ln(1)` is undefined (NetworkX raises `ZeroDivisionError`).
+- `k_corona` counts the neighbors in both directions inside the `k`-core of a directed graph, as
+  `core_number` does (NetworkX counts the successors only).
+- `partition_quality` leaves self-loops out of the performance, which so stays between 0 and 1
+  (NetworkX counts them as edges inside a community and can exceed 1).
+- `reciprocity` of a single node without edges is `None`, as in the mapping for several nodes
+  (NetworkX raises for the single node).
+- `cut_size` without a second set takes the rest of the nodes for directed graphs too (NetworkX
+  raises `TypeError`).
 - `k_truss` raises `InvalidValueError` for `k < 2` (NetworkX returns the 2-truss).
 - `complete_to_chordal_graph` always returns the MCS-M elimination order (NetworkX returns zeros
   for chordal input); `communicability_betweenness_centrality` gives 0, not NaN, to pairs in
@@ -642,7 +654,8 @@ inputs with a sensible answer, or has a bug:
 - `katz_centrality` with `normalized=True` does not depend on the size of `beta` (in NetworkX a
   small one ends the iteration at its first, uniform iterate).
 - Assortativity coefficients come from exact differences: two values one float apart at the ends
-  of an edge give -1 (NetworkX: 0).
+  of an edge give -1 (NetworkX: 0). Without edges `attribute_assortativity_coefficient` is NaN like
+  the others (NetworkX: 0).
 - `powerlaw_cluster_graph` gives every node after the first `m` its `m` edges and draws their other
   ends in proportion to the degrees, so that `p=0` is the Barabási–Albert model. NetworkX counts a
   node that a triangle has reached once more when it is drawn: about half of its graphs with `n=40`,

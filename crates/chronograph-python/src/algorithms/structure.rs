@@ -310,7 +310,11 @@ fn simrank_similarity<'py>(
     match one {
         (false, false) => found.to_py(py),
         (true, false) => found.into_values().next().to_py(py),
-        (true, true) => found.into_values().flat_map(|row| row.into_values()).next().to_py(py),
+        (true, true) => found
+            .into_values()
+            .flat_map(|row| row.into_values())
+            .next()
+            .to_py(py),
         (false, true) => {
             let column = |(u, row): (_, alg::NodeMap<f64>)| Some((u, row.into_values().next()?));
             let column: alg::NodeMap<f64> = found.into_iter().filter_map(column).collect();

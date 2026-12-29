@@ -910,6 +910,9 @@ mod tests {
             let (a, b) = (random(directed, loops), random(directed, loops));
             let (ga, gb) = (a.frozen(), b.frozen());
             assert_eq!(size(complement(&a)), complement_edges(&ga));
+            for made in [compose(&a, &b), symmetric_difference(&a, &b)] {
+                assert_eq!(made.unwrap().node_count(), nodes_union(&ga, &gb).unwrap());
+            }
             assert_eq!(size(line_graph(&a, ",")), line_graph_edges(&ga));
             for kind in [
                 Product::Cartesian,

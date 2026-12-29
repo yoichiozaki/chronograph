@@ -409,4 +409,20 @@ mod tests {
         assert!(wiener_of(&[half, half, 2], true).is_err());
         assert_eq!(wiener_of(&[u128::MAX, u128::MAX], false), Ok(u128::MAX));
     }
+
+    /// Bounds that are kept from round to round are those of the first ones, by which hardly a node is
+    /// ruled out: both took 52 searches here.
+    #[test]
+    fn tightened_bounds_save_searches() {
+        let tree = super::super::generators::balanced_tree(2, 6).unwrap();
+        let g = tree.frozen();
+        let ecc = |v: &Arc<str>| node_eccentricity(&tree, v, false).unwrap();
+        let with =
+            |e: u128| -> Vec<Arc<str>> { g.ids.iter().filter(|v| ecc(v) == e).cloned().collect() };
+        SEARCHES.set(0);
+        assert_eq!(center(&tree, false).unwrap(), with(6));
+        assert_eq!(SEARCHES.replace(0), 7);
+        assert_eq!(periphery(&tree, false).unwrap(), with(12));
+        assert_eq!(SEARCHES.get(), 36);
+    }
 }

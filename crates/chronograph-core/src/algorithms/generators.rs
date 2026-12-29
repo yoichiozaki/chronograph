@@ -1442,4 +1442,16 @@ mod tests {
             }
         }
     }
+
+    /// Such a graph has more nodes than a test can build.
+    #[test]
+    fn steps_around_a_circle_do_not_overflow_32_bits() {
+        let n = (1usize << 31) + 1;
+        assert_eq!(stepped(n - 1, n - 1, n), n - 2);
+        assert_eq!(stepped(1 << 31, 1, n), 0);
+        assert_eq!(stepped(2, 3, n), 5);
+        // Offsets with one remainder are one step.
+        let s = circulant_graph(5, &[1, 6, 11]).unwrap();
+        assert_eq!(s.edge_count(), 5);
+    }
 }

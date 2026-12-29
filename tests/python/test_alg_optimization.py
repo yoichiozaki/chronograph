@@ -372,6 +372,14 @@ class Flows(OracleCase):
                     self.assertEqual(alg.node_connectivity(s, a, b), nx.node_connectivity(g, a, b))
                     self.assertEqual(len(alg.minimum_node_cut(s, a, b)), nx.node_connectivity(g, a, b))
 
+    def test_cuts_need_two_nodes_apart(self) -> None:
+        s = cg.from_edges([("a", "b"), ("b", "c")], directed=False)
+        for cut in (alg.edge_connectivity, alg.minimum_edge_cut, alg.node_connectivity, alg.minimum_node_cut):
+            with self.subTest(cut.__name__), self.assertRaisesRegex(cg.InvalidValueError, "source and sink must differ"):
+                cut(s, "a", "a")
+        with self.assertRaisesRegex(cg.InvalidValueError, "no node cut between adjacent nodes"):
+            alg.minimum_node_cut(s, "a", "b")
+
     def test_directed_node_connectivity_brute_force(self) -> None:
         for seed in range(6):
             s, g = connected_pair(seed, 7, 8, directed=True)
