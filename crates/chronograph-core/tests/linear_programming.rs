@@ -545,6 +545,34 @@ fn power_of_two(e: i64) -> Rational {
     (0..(e / 1000).abs()).fold(p, |p, _| &p * &step)
 }
 
+#[test]
+fn exact_simplex_can_finish_without_a_pivot() {
+    let mut lp = LinearProgram::maximize();
+    let cost = power_of_two(1024);
+    lp.add_variable(cost.clone(), Some(r(0)), Some(r(1)))
+        .unwrap();
+    let s = lp.solve().unwrap();
+    assert_eq!(s.objective(), Some(&cost));
+    assert_eq!(s.values(), &[r(1)]);
+    assert_eq!(pivots(&s), 0);
+    assert_eq!(s.stats().factorizations, 1);
+}
+
+#[test]
+fn refinement_stops_after_twenty_floating_point_solves() {
+    // Initialization takes the first variable to one. Each refinement sees just one more cost.
+    let mut lp = LinearProgram::maximize();
+    let mut total = r(0);
+    for j in 0..22 {
+        let cost = power_of_two(-40 * j);
+        total = &total + &cost;
+        lp.add_variable(cost, Some(r(0)), Some(r(1))).unwrap();
+    }
+    let s = lp.solve().unwrap();
+    assert_eq!(s.objective(), Some(&total));
+    assert_eq!((s.stats().float_pivots, s.stats().exact_pivots), (20, 1));
+}
+
 /// The status and the optimum do not depend on the units of the variables and the rows, however
 /// far they take the numbers beyond the range of `f64`. The guiding simplex once panicked on rows
 /// beyond it: infinity divided by infinity left it without a pivot.

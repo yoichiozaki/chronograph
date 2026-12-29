@@ -1487,7 +1487,8 @@ in a conflict are exact, also in a pickle: with them a change can be made again 
 - On free-threaded CPython (3.14t, 3.15t) the extension runs without the GIL; the guarantees above
   are unchanged and tested under contention.
 - The [algorithm library](library.md)'s closeness, harmonic and betweenness centralities (and the
-  edge betweenness behind `girvan_newman`) run on up to 16 worker threads for large inputs. The
+  edge betweenness behind `girvan_newman`), as well as the per-source searches for initial paths,
+  pricing and certificate checks in `multicommodity_flow`, run on up to 16 threads for large inputs. The
   environment variable `CHRONOGRAPH_NUM_THREADS` (a positive integer, read once per process; other
   values are ignored) caps them; the default cap is the available parallelism. Sources are split
   into 16 fixed chunks combined in order, so results do not depend on the thread count. Apart from

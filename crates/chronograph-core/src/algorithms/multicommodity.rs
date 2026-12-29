@@ -217,8 +217,60 @@ struct Network {
     cap: Vec<u64>,
 }
 
+fn edge_position(index: usize, directed: bool, arc_limit: u32) -> Result<u32> {
+    // Both edge and predecessor arc positions reserve u32::MAX for a missing entry.
+    let edge_limit = if directed { arc_limit } else { arc_limit / 2 };
+    if index >= edge_limit as usize {
+        return Err(Error::LimitExceeded(format!(
+            "a multicommodity flow network can have at most {arc_limit} arcs"
+        )));
+    }
+    Ok(index as u32)
+}
+
+#[test]
+fn edge_and_arc_positions_never_use_the_missing_marker() {
+    for directed in [true, false] {
+        let mut g = crate::Graph::new(directed);
+        g.add_nodes(["a", "b", "c", "d"]).unwrap();
+        let limit = if directed { 7 } else { 3 };
+        for (u, v) in [
+            ("a", "d"),
+            ("b", "a"),
+            ("b", "c"),
+            ("b", "d"),
+            ("c", "a"),
+            ("c", "b"),
+            ("c", "d"),
+        ]
+        .into_iter()
+        .take(limit)
+        {
+            g.add_edge(u, v, 1).unwrap();
+        }
+        let s = g.commit("fits");
+        assert_eq!(Network::new(&s.frozen(), 7).unwrap().ends.len(), limit);
+        g.add_edge("d", if directed { "a" } else { "c" }, 1)
+            .unwrap();
+        let s = g.commit("too many arcs");
+        assert!(matches!(
+            Network::new(&s.frozen(), 7),
+            Err(Error::LimitExceeded(_))
+        ));
+        let first = if directed { u32::MAX } else { u32::MAX / 2 };
+        assert_eq!(
+            edge_position(first as usize - 1, directed, u32::MAX).unwrap(),
+            first - 1
+        );
+        assert!(matches!(
+            edge_position(first as usize, directed, u32::MAX),
+            Err(Error::LimitExceeded(_))
+        ));
+    }
+}
+
 impl Network {
-    fn new(g: &Frozen) -> Network {
+    fn new(g: &Frozen, arc_limit: u32) -> Result<Network> {
         let n = g.n();
         let (offsets, targets, weights) = g.out_arrays();
         let mut entry_edge = vec![u32::MAX; targets.len()];
@@ -231,7 +283,7 @@ impl Network {
                 if u == v || weights[e] == 0 || (!g.directed && v < u) {
                     continue;
                 }
-                entry_edge[e] = ends.len() as u32;
+                entry_edge[e] = edge_position(ends.len(), g.directed, arc_limit)?;
                 ends.push((u as u32, v as u32));
                 cap.push(weights[e]);
             }
@@ -262,7 +314,7 @@ impl Network {
             }
             start.push(to.len());
         }
-        Network {
+        Ok(Network {
             directed: g.directed,
             start,
             from,
@@ -270,7 +322,7 @@ impl Network {
             edge,
             ends,
             cap,
-        }
+        })
     }
 
     fn n(&self) -> usize {
@@ -313,7 +365,7 @@ impl<'a> Problem<'a> {
         commodities: &[Commodity],
         objective: &FlowObjective,
     ) -> Result<Self> {
-        let net = Network::new(g);
+        let net = Network::new(g, u32::MAX)?;
         let mut list = Vec::with_capacity(commodities.len());
         for (k, c) in commodities.iter().enumerate() {
             let (s, t) = (g.index(&c.source)?, g.index(&c.sink)?);
@@ -404,7 +456,7 @@ impl<'a> Problem<'a> {
     fn for_origins<R: Send>(&self, origins: &[Origin], f: impl Fn(&Origin) -> R + Sync) -> Vec<R> {
         // Underestimated on purpose: every call starts its threads anew, and on a busy machine it
         // takes longer to wait for them than to make a few small searches.
-        let work = origins.len() * self.net.to.len() / 4;
+        let work = origins.len().saturating_mul(self.net.to.len()) / 4;
         map_items(origins.len(), work, || (), |(), i| f(&origins[i]))
     }
 }
@@ -854,8 +906,14 @@ impl<'p, 'a> Master<'p, 'a> {
         (cost, own.into_iter().chain(shared).collect())
     }
 
+    fn check_dimensions(&self) -> Result<()> {
+        let size = self.rows().max(self.specials + self.paths.len());
+        crate::lp::check_position(size.saturating_sub(1))
+    }
+
     /// The restricted master problem in computational form (a minimization).
-    fn form<T: Num>(&self, numbers: &Numbers<T>, phase: Phase) -> Form<T> {
+    fn form<T: Num>(&self, numbers: &Numbers<T>, phase: Phase) -> Result<Form<T>> {
+        self.check_dimensions()?;
         let (zero, one) = (T::zero(), T::one());
         let mut form = Form::new();
         for (row, d) in self.crow.iter().zip(&numbers.demand) {
@@ -894,7 +952,7 @@ impl<'p, 'a> Master<'p, 'a> {
             let (cost, entries) = self.column(path, numbers, phase);
             form.add_column(cost, Some(zero.clone()), None, entries);
         }
-        form
+        Ok(form)
     }
 
     /// Solves the master problem in floating point and takes over the basis, unless it means nothing.
@@ -912,13 +970,13 @@ impl<'p, 'a> Master<'p, 'a> {
     /// what is not routed costs more than on any path, so that the costs fall at the same time.
     /// Returns whether the last basis routes everything. It gives up after a round that routes no more
     /// than the one before.
-    fn routes_all(&mut self) -> bool {
+    fn routes_all(&mut self) -> Result<bool> {
         let costs = self
             .paths
             .iter()
             .map(|path| self.path_cost(path, &self.float));
         let dearest = costs.fold(0.0, f64::max);
-        let mut form = self.form(&self.float, Phase::Two);
+        let mut form = self.form(&self.float, Phase::Two)?;
         for v in (0..self.specials).map(Var::structural) {
             form.cost[v] = if dearest > 0.0 { 10.0 * dearest } else { 1.0 };
             form.upper[v] = None;
@@ -930,23 +988,29 @@ impl<'p, 'a> Master<'p, 'a> {
             let end = self.solve_roughly(&mut s);
             let rest = s.values()[..self.specials].iter().sum::<f64>();
             if end != End::Optimal || rest >= missing {
-                return false;
+                return Ok(false);
             }
             if rest <= 1e-9 * demands {
-                return true;
+                return Ok(true);
             }
             missing = rest;
             let known = (self.edge_of_row.len(), self.paths.len());
             self.stats.rounds += 1;
             if self.price_roughly(s.duals(), Phase::Two) == 0 {
-                return false;
+                return Ok(false);
             }
-            self.extend(&mut s, known, Phase::Two);
+            self.extend(&mut s, known, Phase::Two)?;
         }
     }
 
     /// Adds the rows and paths from the given ones on to the floating-point master problem.
-    fn extend(&self, s: &mut Simplex<f64>, (rows, paths): (usize, usize), phase: Phase) {
+    fn extend(
+        &self,
+        s: &mut Simplex<f64>,
+        (rows, paths): (usize, usize),
+        phase: Phase,
+    ) -> Result<()> {
+        self.check_dimensions()?;
         for &e in &self.edge_of_row[rows..] {
             s.add_row(None, Some(self.float.capacity[e as usize]));
         }
@@ -954,6 +1018,7 @@ impl<'p, 'a> Master<'p, 'a> {
             let (cost, entries) = self.column(path, &self.float, phase);
             s.add_column(cost, Some(0.0), None, entries);
         }
+        Ok(())
     }
 
     /// Searches a shortest path of every commodity under `len` per edge and adds those that are
@@ -1039,7 +1104,8 @@ impl<'p, 'a> Master<'p, 'a> {
 /// [`Error::NodeNotFound`] for unknown endpoints; [`Error::InvalidArgument`] for a commodity
 /// whose source is its sink, a negative demand, a missing demand where the objective needs one,
 /// a concurrent problem without a positive demand, an invalid cost attribute or a min-cost
-/// problem on a multigraph.
+/// problem on a multigraph. [`Error::LimitExceeded`] for more than 2³² − 1 positive non-loop
+/// arcs, or more than 2³¹ rows or columns in a restricted master problem.
 ///
 /// ```
 /// use chronograph_core::{Graph, Rational};
@@ -1079,18 +1145,18 @@ fn solve(p: &Problem<'_>) -> Result<MulticommodityFlow> {
     master.first_paths();
     let min_cost = matches!(p.objective, FlowObjective::MinCost(_));
     let mut solution = None;
-    if !min_cost || master.routes_all() {
-        solution = column_generation(&mut master, Phase::Two);
+    if !min_cost || master.routes_all()? {
+        solution = column_generation(&mut master, Phase::Two)?;
     }
     if min_cost
         && solution.is_none()
-        && let Some((x, y)) = column_generation(&mut master, Phase::One)
+        && let Some((x, y)) = column_generation(&mut master, Phase::One)?
     {
         // Phase 1 minimizes the artificial flow: positive means infeasible.
         if x[..master.specials].iter().any(Rational::is_positive) {
             return Ok(infeasible(&master, &y));
         }
-        solution = column_generation(&mut master, Phase::Two);
+        solution = column_generation(&mut master, Phase::Two)?;
     }
     let (x, y) = solution.ok_or_else(|| {
         Error::InvalidArgument("internal error: a restricted master problem was not optimal".into())
@@ -1103,10 +1169,10 @@ fn solve(p: &Problem<'_>) -> Result<MulticommodityFlow> {
 fn column_generation(
     master: &mut Master<'_, '_>,
     phase: Phase,
-) -> Option<(Vec<Rational>, Vec<Rational>)> {
+) -> Result<Option<(Vec<Rational>, Vec<Rational>)>> {
     // The floating-point master problem, unless its numbers leave the range of `f64`.
     let mut float = Some(Simplex::new(
-        master.form(&master.float, phase),
+        master.form(&master.float, phase)?,
         Some(&master.basis),
     ));
     let mut float_rounds = 0;
@@ -1117,7 +1183,7 @@ fn column_generation(
             float_rounds += 1;
             match master.solve_roughly(s) {
                 End::Optimal if master.price_roughly(s.duals(), phase) > 0 => {
-                    master.extend(s, known, phase);
+                    master.extend(s, known, phase)?;
                     continue;
                 }
                 End::Overflow => float = None,
@@ -1125,7 +1191,7 @@ fn column_generation(
             }
         }
         master.stats.exact_rounds += 1;
-        let form = master.form(&master.exact, phase);
+        let form = master.form(&master.exact, phase)?;
         let mut work = Work::default();
         let proved = prove(&form, &mut master.basis, &mut Claim::Optimal, &mut work);
         master.stats.float_pivots += work.pivots;
@@ -1141,14 +1207,14 @@ fn column_generation(
             s.install(&master.basis);
         }
         let Outcome::Optimal { x, y, .. } = outcome else {
-            return None;
+            return Ok(None);
         };
         if master.price_exactly(&y, phase) == 0 {
             master.stats.rows = master.rows() as u64;
-            return Some((x, y));
+            return Ok(Some((x, y)));
         }
         if let Some(s) = &mut float {
-            master.extend(s, known, phase);
+            master.extend(s, known, phase)?;
         }
     }
 }

@@ -15,17 +15,18 @@ use crate::rational::Rational;
 pub(crate) struct Var(u32);
 
 impl Var {
-    const LOGICAL: u32 = 1 << 31;
+    pub(super) const LOGICAL: u32 = 1 << 31;
 
     pub(crate) fn structural(j: usize) -> Var {
-        Var(j as u32)
+        Self::new(0, j)
     }
 
     pub(crate) fn logical(i: usize) -> Var {
-        Var(i as u32 | Self::LOGICAL)
+        Self::new(1, i)
     }
 
     pub(crate) fn new(side: usize, i: usize) -> Var {
+        assert!(i < Self::LOGICAL as usize);
         Var(i as u32 | (side as u32) << 31)
     }
 
@@ -36,6 +37,21 @@ impl Var {
 
     pub(crate) fn index(self) -> usize {
         (self.0 & !Self::LOGICAL) as usize
+    }
+}
+
+#[test]
+fn variable_positions_do_not_overlap_the_side_bit() {
+    let limit = 1usize << 31;
+    super::check_position(limit - 1).unwrap();
+    assert!(matches!(
+        super::check_position(limit),
+        Err(crate::Error::LimitExceeded(_))
+    ));
+    for side in 0..2 {
+        let last = Var::new(side, limit - 1);
+        assert_eq!((last.side(), last.index()), (side, limit - 1));
+        assert!(std::panic::catch_unwind(|| Var::new(side, limit)).is_err());
     }
 }
 

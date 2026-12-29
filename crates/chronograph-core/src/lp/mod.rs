@@ -290,8 +290,7 @@ impl fmt::Display for LpStatus {
 pub struct LpStats {
     /// Pivots of the floating-point simplex.
     pub float_pivots: u64,
-    /// Pivots of the exact simplex (0 when the floating-point simplex found a basis that proves the
-    /// answer).
+    /// Pivots of the exact simplex. It may run and finish without a pivot.
     pub exact_pivots: u64,
     /// Exact pivots that Bland's rule selected (it takes over after 25 degenerate pivots in a row,
     /// until the objective moves again).
@@ -339,13 +338,15 @@ impl LinearProgram {
     }
 
     /// Adds a variable with objective coefficient `cost` and bounds (`None` for no bound);
-    /// returns its index. [`Error::InvalidArgument`] if `lower > upper`.
+    /// returns its index. [`Error::InvalidArgument`] if `lower > upper`, [`Error::LimitExceeded`]
+    /// if there are already 2³¹ variables.
     pub fn add_variable(
         &mut self,
         cost: Rational,
         lower: Option<Rational>,
         upper: Option<Rational>,
     ) -> Result<usize> {
+        check_position(self.costs.len())?;
         check_bounds(self.costs.len(), &lower, &upper)?;
         self.costs.push(cost);
         self.lower.push(lower);
@@ -355,15 +356,16 @@ impl LinearProgram {
 
     /// Adds the constraint `Σ coefficient · x[variable]  relation  rhs`; returns its index.
     /// Zero coefficients are dropped. [`Error::InvalidArgument`] for an unknown variable or a
-    /// variable listed twice.
+    /// variable listed twice. [`Error::LimitExceeded`] if there are already 2³¹ constraints.
     pub fn add_constraint(
         &mut self,
         coefficients: impl IntoIterator<Item = (usize, Rational)>,
         relation: Relation,
         rhs: Rational,
     ) -> Result<usize> {
-        let mut coefficients: Vec<(usize, Rational)> = coefficients.into_iter().collect();
         let row = self.rows.len();
+        check_position(row)?;
+        let mut coefficients: Vec<(usize, Rational)> = coefficients.into_iter().collect();
         for (j, _) in &coefficients {
             if *j >= self.costs.len() {
                 return Err(Error::InvalidArgument(format!(
@@ -606,6 +608,16 @@ impl LinearProgram {
     }
 }
 
+/// The high bit of a `Var` distinguishes a constraint from a structural variable.
+pub(crate) fn check_position(index: usize) -> Result<()> {
+    if index >= Var::LOGICAL as usize {
+        return Err(Error::LimitExceeded(
+            "a linear program can have at most 2^31 variables and 2^31 constraints".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn check_bounds(j: usize, lower: &Option<Rational>, upper: &Option<Rational>) -> Result<()> {
     match (lower, upper) {
         (Some(l), Some(u)) if l > u => Err(Error::InvalidArgument(format!(
@@ -686,10 +698,11 @@ pub(crate) fn prove(
 ) -> Option<Outcome> {
     let mut least_pivot = PIVOT_TOL;
     let mut pivots_left = pivot_limit(form.sizes());
-    for _ in 0..=REFINEMENTS {
+    for refinements in 0..=REFINEMENTS {
         work.refactors += 1;
         let mut nearby = match check(form, basis, *claim)? {
             Check::Proved(outcome) => return Some(outcome),
+            Check::Refuted(_) if refinements == REFINEMENTS => return None,
             Check::Refuted(form) => form,
         };
         nearby.balance(Some(basis));
