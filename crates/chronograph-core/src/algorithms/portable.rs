@@ -4,7 +4,8 @@
 //! `f64` come from the platform's mathematics library, and those of Windows, Linux, macOS and
 //! WebAssembly round differently in the last place. One such bit can reverse the order of two
 //! nodes or change a random choice, so the algorithms use these functions instead, which are
-//! made of basic operations only. Their error is below two units in the last place.
+//! made of basic operations only. Their error is below two units in the last place, that of `tan`
+//! and `cot` below three.
 
 /// `ln 2` in two parts: `HIGH` has 21 trailing zero bits, so its products with exponents are
 /// exact.
@@ -175,7 +176,7 @@ const TWO_OVER_PI: [u64; 20] = [
 ];
 
 /// Sine and cosine, NaN for an infinite angle.
-pub(super) fn sin_cos(x: f64) -> (f64, f64) {
+pub(crate) fn sin_cos(x: f64) -> (f64, f64) {
     if !x.is_finite() {
         return (f64::NAN, f64::NAN);
     }
@@ -197,6 +198,259 @@ pub(super) fn sin_cos(x: f64) -> (f64, f64) {
         _ => (-c, s),
     };
     (if x < 0.0 { -sin } else { sin }, cos)
+}
+
+/// The tangent.
+pub(crate) fn tan(x: f64) -> f64 {
+    let (sin, cos) = sin_cos(x);
+    sin / cos
+}
+
+/// The cotangent, infinite at 0.
+pub(crate) fn cot(x: f64) -> f64 {
+    let (sin, cos) = sin_cos(x);
+    cos / sin
+}
+
+/// The angle of the point `(x, y)`, in `[-pi, pi]`; that of the origin follows the signs of its
+/// zeros, as in IEEE 754.
+pub(crate) fn atan2(y: f64, x: f64) -> f64 {
+    if x.is_nan() || y.is_nan() {
+        return f64::NAN;
+    }
+    let (a, b) = match (x.is_infinite(), y.is_infinite()) {
+        (true, true) => (1.0, 1.0),
+        (true, false) => (0.0, 1.0),
+        _ => (y.abs(), x.abs()),
+    };
+    let octant = match () {
+        () if a == 0.0 => Twice::from(0.0),
+        () if a <= b => small_angle(a, b),
+        () if b == 0.0 || a.is_infinite() => HALF_PI,
+        () => HALF_PI.plus(small_angle(b, a).negated()),
+    };
+    let angle = if x.is_sign_negative() {
+        HALF_PI.plus(HALF_PI).plus(octant.negated())
+    } else {
+        octant
+    };
+    angle.high.copysign(y)
+}
+
+/// The angle whose tangent is `small / large`, for `0 < small <= large < inf`.
+fn small_angle(small: f64, large: f64) -> Twice {
+    let ratio = small / large;
+    if ratio < times_pow2(1.0, -27) {
+        // The next term of the series, ratio^3 / 3, is below half a unit in the last place.
+        return Twice::from(ratio);
+    }
+    // Twice half the angle, so that few terms of the series give the first eight digits.
+    let mut t = ratio;
+    for _ in 0..2 {
+        t /= 1.0 + (1.0 + t * t).sqrt();
+    }
+    let z = t * t;
+    let series = z * (1.0 / 3.0 - z * (1.0 / 5.0 - z * (1.0 / 7.0 - z / 9.0)));
+    let guess = 4.0 * (t - t * series);
+    // The rest is the angle of the point turned back by the guess.
+    let e = 1023 - (large.to_bits() >> 52) as i64;
+    let (y, x) = (times_pow2(small, e), times_pow2(large, e));
+    let square = Twice::product(guess, guess);
+    let (mut s, mut c) = (Twice::from(0.0), Twice::from(0.0));
+    for j in (1..=12).rev() {
+        let k = f64::from(2 * j);
+        s = square.times(ONE.plus(s.negated())).over(k * (k + 1.0));
+        c = square.times(ONE.plus(c.negated())).over((k - 1.0) * k);
+    }
+    let (s, c) = (
+        ONE.plus(s.negated()).times(Twice::from(guess)),
+        ONE.plus(c.negated()),
+    );
+    let off = (c.times(Twice::from(y))).plus(s.times(Twice::from(-x)));
+    let along = c.high * x + s.high * y;
+    Twice::sum(guess, off.high / along)
+}
+
+/// The arc sine, NaN outside `[-1, 1]`.
+pub(crate) fn asin(x: f64) -> f64 {
+    atan2(x, ((1.0 - x) * (1.0 + x)).sqrt())
+}
+
+/// The arc cosine, NaN outside `[-1, 1]`.
+pub(crate) fn acos(x: f64) -> f64 {
+    atan2(((1.0 - x) * (1.0 + x)).sqrt(), x)
+}
+
+/// The logarithm to base 10, exact for the powers of ten: `-inf` at 0, NaN below.
+pub(crate) fn log10(x: f64) -> f64 {
+    if x <= 0.0 || !x.is_finite() {
+        return ln(x);
+    }
+    ln_twice(x).times(LOG10_E).high
+}
+
+/// `x^y` with the special cases of IEEE 754, exact where the result is a `f64`.
+pub(crate) fn pow(x: f64, y: f64) -> f64 {
+    if y == 0.0 || x == 1.0 {
+        return 1.0;
+    }
+    if x.is_nan() || y.is_nan() {
+        return f64::NAN;
+    }
+    let whole = y.trunc() == y;
+    if x < 0.0 && x.is_finite() && !whole && y.is_finite() {
+        return f64::NAN;
+    }
+    // Every f64 from 2^53 on is even.
+    let odd = whole && y.abs() < 9007199254740992.0 && y % 2.0 != 0.0;
+    let size = match x.abs() {
+        1.0 => 1.0,
+        a if a == 0.0 || a.is_infinite() || y.is_infinite() => {
+            if (a > 1.0) == (y > 0.0) {
+                f64::INFINITY
+            } else {
+                0.0
+            }
+        }
+        a => {
+            let log = ln_twice(a);
+            let estimate = log.high * y;
+            if estimate.abs() > 1000.0 {
+                exp(estimate)
+            } else {
+                exp_twice(log.times(Twice::from(y)))
+            }
+        }
+    };
+    if odd && x.is_sign_negative() {
+        -size
+    } else {
+        size
+    }
+}
+
+/// The unevaluated sum of two floats, of which `high` is the nearest `f64`: about 105 binary
+/// digits. The methods lose the last few of them, and need factors below `2^996`.
+#[derive(Clone, Copy)]
+struct Twice {
+    high: f64,
+    low: f64,
+}
+
+const ONE: Twice = Twice {
+    high: 1.0,
+    low: 0.0,
+};
+const LN_2: Twice = Twice {
+    high: std::f64::consts::LN_2,
+    low: f64::from_bits(0x3c7a_bc9e_3b39_803f),
+};
+const LOG10_E: Twice = Twice {
+    high: std::f64::consts::LOG10_E,
+    low: f64::from_bits(0x3c69_5355_baaa_fad3),
+};
+const HALF_PI: Twice = Twice {
+    high: std::f64::consts::FRAC_PI_2,
+    low: f64::from_bits(0x3c91_a626_3314_5c07),
+};
+
+impl Twice {
+    fn from(x: f64) -> Self {
+        Twice { high: x, low: 0.0 }
+    }
+
+    /// `a + b` exactly (Knuth).
+    fn sum(a: f64, b: f64) -> Self {
+        let high = a + b;
+        let part = high - a;
+        Twice {
+            high,
+            low: (a - (high - part)) + (b - part),
+        }
+    }
+
+    /// `a * b` exactly, unless the last digits underflow (Dekker).
+    fn product(a: f64, b: f64) -> Self {
+        let halves = |x: f64| {
+            let shifted = 134217729.0 * x; // 2^27 + 1
+            let upper = shifted - (shifted - x);
+            (upper, x - upper)
+        };
+        let ((a1, a2), (b1, b2)) = (halves(a), halves(b));
+        let high = a * b;
+        Twice {
+            high,
+            low: a2 * b2 - (((high - a1 * b1) - a2 * b1) - a1 * b2),
+        }
+    }
+
+    fn negated(self) -> Self {
+        Twice {
+            high: -self.high,
+            low: -self.low,
+        }
+    }
+
+    fn plus(self, other: Self) -> Self {
+        let (high, low) = (
+            Self::sum(self.high, other.high),
+            Self::sum(self.low, other.low),
+        );
+        let first = Self::sum(high.high, high.low + low.high);
+        Self::sum(first.high, first.low + low.low)
+    }
+
+    fn times(self, other: Self) -> Self {
+        let p = Self::product(self.high, other.high);
+        let rest = self.high * other.low + self.low * other.high;
+        Self::sum(p.high, p.low + rest)
+    }
+
+    fn over(self, divisor: f64) -> Self {
+        let high = self.high / divisor;
+        let back = Self::product(high, divisor);
+        let rest = (self.high - back.high) - back.low + self.low;
+        Self::sum(high, rest / divisor)
+    }
+}
+
+/// The natural logarithm of `0 < x < inf`.
+fn ln_twice(x: f64) -> Twice {
+    // As in `ln`, with more terms.
+    let (x, below) = if x < f64::MIN_POSITIVE {
+        (times_pow2(x, 54), 54)
+    } else {
+        (x, 0)
+    };
+    let mut e = ((x.to_bits() >> 52) & 0x7ff) as i64 - 1023;
+    let mut m = times_pow2(x, -e);
+    if m > std::f64::consts::SQRT_2 {
+        m /= 2.0;
+        e += 1;
+    }
+    // s = (m - 1) / (m + 1), and the quotient's own error; m - 1 is exact.
+    let (f, g) = (m - 1.0, Twice::sum(m, 1.0));
+    let first = f / g.high;
+    let back = Twice::from(first).times(g);
+    let s = Twice::sum(first, ((f - back.high) - back.low) / g.high);
+    let z = s.times(s);
+    let mut series = Twice::from(0.0);
+    for j in (0..=15).rev() {
+        series = series.times(z).plus(ONE.over(f64::from(2 * j + 1)));
+    }
+    let m = s.times(series);
+    LN_2.times(Twice::from((e - below) as f64)).plus(m).plus(m)
+}
+
+/// The exponential function for `|x| <= 1000`.
+fn exp_twice(x: Twice) -> f64 {
+    let k = round(x.high * std::f64::consts::LOG2_E);
+    let r = x.plus(LN_2.times(Twice::from(-k)));
+    let mut sum = ONE;
+    for j in (1..=20).rev() {
+        sum = ONE.plus(r.times(sum).over(f64::from(j)));
+    }
+    times_pow2(sum.high, k as i64)
 }
 
 /// Remove whole turns before adding angles or taking multiples of them.
@@ -283,6 +537,24 @@ mod tests {
                 (s - sin).abs() < 3e-16 && (c - cos).abs() < 3e-16,
                 "sin_cos {t}"
             );
+            let t = t / 7.0;
+            assert!(ulps(tan(t), t.tan()) <= 3, "tan {t}");
+            assert!(ulps(cot(t), 1.0 / t.tan()) <= 4, "cot {t}");
+            assert!(ulps(tan(small), small.tan()) <= 3, "tan {small:e}");
+            let u = 2.0 * rng.unit() - 1.0;
+            for u in [u, small, u.signum() * near.min(2.0 - near)] {
+                assert!(ulps(asin(u), u.asin()) <= 2, "asin {u:e}");
+                assert!(ulps(acos(u), u.acos()) <= 2, "acos {u:e}");
+            }
+            for (y, x) in [(u, small), (small, -near), (x, -near), (-t, 1.0), (x, a)] {
+                assert!(ulps(atan2(y, x), y.atan2(x)) <= 2, "atan2 {y:e} {x:e}");
+            }
+            for x in [x, near] {
+                assert!(ulps(log10(x), x.log10()) <= 2, "log10 {x:e}");
+            }
+            for (x, y) in [(x, small), (x, t / 50.0), (near, t * 1e4), (b, t)] {
+                assert!(ulps(pow(x, y), x.powf(y)) <= 2, "pow {x:e} {y:e}");
+            }
         }
     }
 
@@ -309,6 +581,59 @@ mod tests {
         assert!((cbrt(5e-324) / 1.7031839360032603e-108 - 1.0).abs() < 1e-15);
         assert_eq!(sin_cos(0.0), (0.0, 1.0));
         assert!(sin_cos(f64::INFINITY).0.is_nan());
+    }
+
+    #[test]
+    fn powers_and_angles_are_exact_where_they_can_be() {
+        for n in -22..=308 {
+            assert_eq!(log10(format!("1e{n}").parse().unwrap()), f64::from(n));
+        }
+        for base in 2..=40u64 {
+            let (mut power, mut n) = (base, 1);
+            while power < 1 << 53 {
+                let (b, p) = (base as f64, power as f64);
+                assert_eq!(pow(b, f64::from(n)), p, "{base} {n}");
+                assert_eq!(pow(p, 1.0 / f64::from(n)).round(), b);
+                assert_eq!(pow(-b, f64::from(n)), if n % 2 == 1 { -p } else { p });
+                (power, n) = (power * base, n + 1);
+            }
+        }
+        for e in -1074..=1023 {
+            assert_eq!(pow(2.0, f64::from(e)), times_pow2(1.0, e.into()), "{e}");
+        }
+        // The special cases, as the platform's `pow` and `atan2` have them.
+        let odd = [
+            0.0,
+            0.5,
+            1.0,
+            2.0,
+            3.0,
+            2.5,
+            1e300,
+            9007199254740993.0,
+            f64::MIN_POSITIVE,
+            5e-324,
+            f64::INFINITY,
+            f64::NAN,
+        ];
+        let odd = odd.iter().flat_map(|x| [*x, -*x]).collect::<Vec<_>>();
+        let same =
+            |a: f64, b: f64| a.is_nan() && b.is_nan() || a.to_bits().abs_diff(b.to_bits()) <= 1;
+        for (&x, &y) in odd.iter().flat_map(|x| odd.iter().map(move |y| (x, y))) {
+            assert!(
+                same(pow(x, y), x.powf(y)),
+                "pow {x:e} {y:e}: {:e}",
+                pow(x, y)
+            );
+            assert!(same(atan2(x, y), x.atan2(y)), "atan2 {x:e} {y:e}");
+        }
+        assert_eq!(atan2(1.0, 1.0), std::f64::consts::FRAC_PI_4);
+        assert_eq!(
+            (acos(-1.0), asin(1.0)),
+            (std::f64::consts::PI, std::f64::consts::FRAC_PI_2)
+        );
+        assert!(asin(1.5).is_nan() && acos(-1.5).is_nan() && log10(-1.0).is_nan());
+        assert_eq!((log10(0.0), cot(0.0)), (f64::NEG_INFINITY, f64::INFINITY));
     }
 
     /// Large angles and angles close to a multiple of a quarter turn, against values computed in
@@ -353,5 +678,21 @@ mod tests {
             }
         }
         assert_eq!(hash, 0x0f76_0b43_d647_38d5, "{hash:#018x}");
+        let mut hash = 0u64;
+        for _ in 0..10_000 {
+            let (x, y) = (rng.unit(), (rng.unit() - 0.5) * 1500.0);
+            for value in [
+                log10(x),
+                pow(x, y),
+                tan(y),
+                cot(y),
+                asin(x),
+                acos(-x),
+                atan2(y, x - 0.5),
+            ] {
+                hash = hash.rotate_left(5) ^ value.to_bits().wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            }
+        }
+        assert_eq!(hash, 0x8ac0_6015_ba1b_de3b, "{hash:#018x}");
     }
 }

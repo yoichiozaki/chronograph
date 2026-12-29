@@ -212,6 +212,7 @@ impl QueryGen {
             (5, _, _, Some(r)) => format!("weight({r}) >= {}", 1 + rng.below(4)),
             (6, Some(n), Some(m), _) => format!("{n} <> {m}"),
             (7, Some(n), Some(m), _) => format!("id({n}) < id({m})"),
+            (8, _, _, Some(r)) if rng.chance(50) => format!("{r}:{}", rng.pick(&["T", "U"])),
             (8, _, _, Some(r)) => format!("type({r}) = '{}'", rng.pick(&["T", "U"])),
             (9, Some(n), ..) => format!("{n}.k + 1 > 2"),
             // Raises for a zero (or a string) k: errors must match a fresh evaluation.
@@ -267,6 +268,7 @@ impl QueryGen {
             (2, _, Some(r)) => format!("weight({r})"),
             (3, Some(n), _) => format!("labels({n})"),
             (4, _, Some(r)) => r,
+            (5, Some(n), _) if rng.chance(30) => format!("{n}.k ^ 2"),
             (5, Some(n), _) => format!("{n}.k * 2"),
             (6, _, Some(r)) => format!("type({r})"),
             (7, Some(n), _) => format!("properties({n})"),
@@ -284,7 +286,7 @@ impl QueryGen {
             return format!("{}({v})", self.rng.pick(&["count", "min", "collect"]));
         }
         let rng = &mut self.rng;
-        match (rng.below(12), n, r) {
+        match (rng.below(14), n, r) {
             (0, ..) => "count(*)".into(),
             (1, Some(n), _) => format!("count({n}.k)"),
             (2, Some(n), _) => format!("sum({n}.k)"),
@@ -297,6 +299,11 @@ impl QueryGen {
             (9, Some(n), _) => format!("count(DISTINCT {n})"),
             (10, ..) => "count(*) * 2 + 1".into(),
             (11, Some(n), _) => format!("CASE WHEN count(*) > 1 THEN sum({n}.k) ELSE -1 END"),
+            (12, Some(n), _) => format!("{}({n}.k)", rng.pick(&["stDev", "stDevP"])),
+            (13, _, Some(r)) => {
+                let f = rng.pick(&["percentileDisc", "percentileCont"]);
+                format!("{f}(weight({r}), 0.4)")
+            }
             _ => "count(*)".into(),
         }
     }
@@ -388,9 +395,18 @@ impl QueryGen {
     }
 
     fn aggregates(&self, item: &str) -> bool {
-        ["count(", "sum(", "min(", "max(", "avg(", "collect("]
-            .iter()
-            .any(|f| item.contains(f))
+        [
+            "count(",
+            "sum(",
+            "min(",
+            "max(",
+            "avg(",
+            "collect(",
+            "stDev",
+            "percentile",
+        ]
+        .iter()
+        .any(|f| item.contains(f))
     }
 
     /// A `WITH` that keeps some of the variables, some under another name (at times that of
@@ -2302,6 +2318,7 @@ fn attributes_are_read_of_the_kind_of_element_that_a_name_stands_for() {
         ("MATCH (n) RETURN n['x']", true, false),
         ("MATCH (n) RETURN keys(n), properties(n)", true, false),
         ("MATCH ()-[r]->() RETURN r.x", false, true),
+        ("MATCH (n)-[r]->() RETURN n:L, r:T", false, false),
         ("MATCH ()-[r {x: 2}]->() RETURN count(*)", false, true),
         // A WITH changes what a name stands for, and ORDER BY sees the new meaning.
         ("MATCH (n)-[r]->() WITH r AS n RETURN n.x", false, true),
@@ -2348,4 +2365,25 @@ fn attributes_are_read_of_the_kind_of_element_that_a_name_stands_for() {
             assert_eq!(moved.result().rows, fresh.rows, "{text}");
         }
     }
+}
+
+#[test]
+fn a_test_of_a_type_and_the_new_aggregates_follow_the_attributes_they_read() {
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b", "c"]).unwrap();
+    g.add_edges([("a", "b", 1), ("a", "c", 4)]).unwrap();
+    g.set_edge_attr("a", "b", "type", "T").unwrap();
+    let first = g.commit("first");
+    let filter = "MATCH (x)-[r]->(y) WHERE r:T RETURN y";
+    let spread = "MATCH ()-[r]->() RETURN r:T AS t, stDevP(weight(r)) AS s, \
+                  percentileCont(weight(r), 0.5) AS p";
+    let queries = [filter, spread].map(|q| standing(&first, q, UpdatePolicy::Dynamic));
+    g.set_edge_attr("a", "c", "type", "T").unwrap();
+    let second = g.commit("second");
+    let [filter, spread] = queries.map(|q| q.at(&second).unwrap());
+    assert_eq!(rows(&filter).len(), 2);
+    let expected = vec![Value::Bool(true), Value::Float(1.5), Value::Float(2.5)];
+    assert_eq!(rows(&spread), [expected]);
+    assert_fresh(&filter);
+    assert_fresh(&spread);
 }
