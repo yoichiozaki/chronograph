@@ -119,6 +119,7 @@ ORDERED_DAG = "crates/chronograph-core/src/algorithms/ordered/dag.rs"
 ORDERED_POWER = "crates/chronograph-core/src/algorithms/ordered/power.rs"
 ORDERED_BETWEENNESS = "crates/chronograph-core/src/algorithms/ordered/betweenness.rs"
 REPO = "crates/chronograph-core/src/repo.rs"
+FILES = "crates/chronograph-core/src/repo/files.rs"
 GC = "crates/chronograph-core/src/repo/gc.rs"
 REMOTE = "crates/chronograph-core/src/remote.rs"
 MULTI = "crates/chronograph-core/src/multi.rs"
@@ -898,7 +899,7 @@ MUTATIONS = [
     ),
     Mutation(
         "the lock of a ref below a new one counts as a ref",
-        REPO,
+        FILES,
         "                Some(Held::Lock(path))\n            } else if check_ref_name(&name).is_ok() {\n",
         "                Some(Held::Ref)\n            } else if check_ref_name(&name).is_ok() {\n",
         "a_new_ref_is_refused_for_the_strongest_reason",
@@ -2622,7 +2623,7 @@ MUTATIONS = [
     ),
     Mutation(
         "an operation that is stopped while it lets go of a lock leaves the lock behind",
-        REPO,
+        FILES,
         "        let _finish = Aside::new();\n        // Windows deletes it when it is closed.",
         "        // Windows deletes it when it is closed.",
         "repo::gc::tests::a_cancelled_operation_leaves_a_whole_repository",
@@ -2654,7 +2655,7 @@ MUTATIONS = [
     ),
     Mutation(
         "a writer that was called off while it waited for a lock goes on when it has it",
-        REPO,
+        FILES,
         "                    // Called off while it was waiting: then nothing begins.\n"
         "                    cancel::check();\n",
         "",
