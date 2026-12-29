@@ -1,7 +1,7 @@
 //! The SPARQL operations of the protocol (see `docs/wasm.md`): `sparql_query` and
 //! `sparql_update`.
 
-use chronograph_core::rdf::{Term, Triple};
+use chronograph_core::rdf::Term;
 use chronograph_core::sparql::{self, QueryOptions, QueryResult, UpdateOptions};
 use chronograph_core::{Error, Snapshot};
 
@@ -99,7 +99,7 @@ pub(crate) fn query(s: &Snapshot, a: &Args, error: ErrorOf<'_>) -> Result<Output
     Ok(Output::Value(json::obj([("text", Json::Str(document))])))
 }
 
-fn node_ids(t: &Triple) -> Json {
+fn node_ids(t: &sparql::Assertion) -> Json {
     Json::Arr(vec![
         Json::Str(t.subject().to_node_id()),
         Json::Str(t.predicate().as_str().to_owned()),
