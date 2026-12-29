@@ -79,7 +79,7 @@ read through its projected edges, as `query` reads it. Changes the query does no
 attribute, or a weight it does not use) leave its matches alone.
 
 `count(*)`, `count(x)` and `sum(x)` of integers are maintained through counts. `min`, `max`,
-`avg`, `collect`, aggregates with `DISTINCT` and `sum` of floats are computed again for the
+`avg`, `collect`, `stDev`, `stDevP`, the percentiles, aggregates with `DISTINCT` and `sum` of floats are computed again for the
 groups whose matches changed, from the group's matches in the order of the query, so a `collect`
 lists its values in the order `query` lists them and a float `sum` rounds the same way.
 Aggregates are evaluated only where `query` evaluates them (inside a `CASE`, only in the branch

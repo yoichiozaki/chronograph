@@ -12,7 +12,8 @@ Values are those of Python; a node is a :class:`Node` and an edge an :class:`Edg
   ``limit`` and ``where``;
 - an expression is a tuple with its operator first: ``lit value``, ``var name``, ``prop e key``, ``cmp e [(op, e)]``,
   ``bin op a b``, ``not e``, ``neg e``, ``isnull e negated``, ``label e [label]``, ``list [e]``, ``index e e``,
-  ``slice e low high``, ``case [(e, e)] e``, ``fn name [e]``, ``agg name e distinct`` (``None`` for ``*``),
+  ``slice e low high``, ``case [(e, e)] e``, ``fn name [e]``, ``agg name e distinct`` (``None`` for ``*``;
+  a percentile has its second argument last),
   ``comprehension name e where map``, ``quantifier which name e where``, ``exists [clause]`` and ``pattern pattern``.
 """
 
@@ -21,7 +22,7 @@ from __future__ import annotations
 import functools
 import math
 import random
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
 from typing import Any, TypeAlias
@@ -257,8 +258,10 @@ class Model:
                 x = value(operand)
                 if x is None:
                     return None
+                if isinstance(x, Edge):
+                    return {self.attributes(x).get("type")} == set(labels)
                 if not isinstance(x, Node):
-                    raise QueryError("only nodes have labels")
+                    raise QueryError("only nodes have labels, and only edges a type")
                 return set(labels) <= set(self.graph.labels(x.id))
             case ("list", operands):
                 return [value(x) for x in operands]
@@ -306,14 +309,13 @@ class Model:
                 return bool(self.rows(clauses, [dict(row)]))
             case ("pattern", pattern):
                 return any(True for _ in self.matches([pattern], dict(row), frozenset()))
-            case ("agg", name, operand, only_distinct):
+            case ("agg", name, operand, only_distinct, *second):
                 assert group is not None
                 if operand is None:
                     return len(group)
                 values = [x for r in group if (x := self.evaluate(operand, r)) is not None]
-                return aggregate(
-                    name, distinct(([x] for x in values), list) if only_distinct else [[x] for x in values]
-                )
+                terms = distinct(([x] for x in values), list) if only_distinct else [[x] for x in values]
+                return percentile(name, terms, *map(value, second)) if second else aggregate(name, terms)
             case ("fn", name, operands):
                 return self.call(name, [value(x) for x in operands])
         raise AssertionError(e)
@@ -323,9 +325,11 @@ class Model:
             return next((x for x in arguments if x is not None), None)
         if name == "range":
             return list(range(arguments[0], arguments[1] + 1))
-        x = arguments[0]
-        if x is None:
+        if None in arguments:
             return None
+        if name in FUNCTIONS:
+            return FUNCTIONS[name](*arguments)
+        x = arguments[0]
         if name in ("size", "head", "last"):
             return len(x) if name == "size" else None if not x else x[0] if name == "head" else x[-1]
         if name == "id":
@@ -492,7 +496,7 @@ def substitute(e: Any, known: list[tuple[Tree, Any]]) -> Any:
     if not isinstance(e, tuple) or not e or e[0] == "agg":
         return e
     for item, value in known:
-        if item == e:
+        if repr(item) == repr(e):  # 2 and 2.0 are equal, but not the same literal.
             return ("lit", value)
     if e[0] in ("lit", "var", "exists", "pattern"):
         return e
@@ -552,6 +556,8 @@ def binary(operator: str, a: Any, b: Any) -> Any:
             raise QueryError("division by zero")
         quotient = abs(a) // abs(b) * sign(a, 0) * sign(b, 0)
         return quotient if operator == "/" else a - quotient * b
+    if operator == "^":
+        return float(Fraction(a) ** b)
     result = {"+": a + b, "-": a - b, "*": a * b}[operator]
     if isinstance(result, int) and not -(2**63) <= result < 2**63:
         raise QueryError("overflow")
@@ -572,7 +578,61 @@ def aggregate(name: str, values: list[list[Any]]) -> Any:
         raise QueryError("only numbers have a sum")
     if name == "sum":
         return sum(terms)
+    if name in ("stDev", "stDevP"):
+        if len(terms) < 2:
+            return 0.0
+        exact = [*map(Fraction, terms)]
+        mean = sum(exact) / len(exact)
+        squares = sum((x - mean) ** 2 for x in exact)
+        return math.sqrt(squares / (len(exact) - (name == "stDev")))
     return float(sum(map(Fraction, terms)) / len(terms)) if terms else None
+
+
+def percentile(name: str, values: list[list[Any]], place: float | None) -> Any:
+    terms = sorted((x for [x] in values), key=functools.cmp_to_key(total))
+    if not terms or place is None:
+        return None
+    if name == "percentileDisc":
+        # The first value that has at least this share of the values up to and with itself.
+        return next(x for i, x in enumerate(terms, 1) if i >= place * len(terms))
+    low = math.floor(place * (len(terms) - 1))
+    part = place * (len(terms) - 1) - low
+    return float(terms[low] if part == 0 else terms[low] * (1 - part) + terms[low + 1] * part)
+
+
+def to_boolean(x: Any) -> bool | None:
+    return {"true": True, "false": False}.get(x.strip().lower()) if isinstance(x, str) else x != 0
+
+
+FUNCTIONS: dict[str, Callable[..., Any]] = {
+    "substring": lambda text, start, length=None: text[start:][:length],
+    "left": lambda text, length: text[:length],
+    "right": lambda text, length: text[max(0, len(text) - length) :],
+    "replace": lambda text, old, new: text.replace(old, new),
+    "split": lambda text, by: text.split(by) if by else [*text] or [""],
+    "ltrim": str.lstrip,
+    "rtrim": str.rstrip,
+    "reverse": lambda x: x[::-1],
+    "toBoolean": to_boolean,
+    "sign": lambda x: sign(x, 0),
+    "floor": lambda x: float(math.floor(x)),
+    "pi": lambda: math.pi,
+    "e": lambda: math.e,
+    "exp": math.exp,
+    "log": math.log,
+    "log10": math.log10,
+    "sin": math.sin,
+    "cos": math.cos,
+    "tan": math.tan,
+    "asin": math.asin,
+    "acos": math.acos,
+    "atan": math.atan,
+    "atan2": math.atan2,
+    "degrees": math.degrees,
+    "radians": math.radians,
+    "haversin": lambda x: (1 - math.cos(x)) / 2,
+}
+"""What the guide says of functions of plain values. None of them is asked with a null."""
 
 
 # --- random graphs and queries -------------------------------------------------------------------
@@ -647,7 +707,7 @@ class Generator:
         if depth > 0:
             what = self.pick(
                 constant=20, name=20 * bool(name), property=25 * bool(node), edge=7 * bool(edge), degree=4 * bool(node),
-                calculate=6, coalesce=4, size=4, choose=3, element=4, negate=3,
+                calculate=6, coalesce=4, size=4, choose=3, element=4, negate=3, sign=2, text=2,
             )  # fmt: skip
         match what:
             case "name":
@@ -679,6 +739,10 @@ class Generator:
                 return ("index", items, ("lit", rng.choice([0, 1, -1])))
             case "negate":
                 return ("neg", self.integer(scope, depth - 1))
+            case "sign":
+                return ("fn", "sign", [self.number(scope, depth - 1)])
+            case "text":
+                return ("fn", "size", [self.string(scope) if self.chance(0.5) else self.parts(scope)])
         return ("lit", rng.choice([0, 1, 2, 3, None if self.chance(0.3) else -1]))
 
     def integers(self, scope: Scope, depth: int = 1) -> Tree:
@@ -686,7 +750,7 @@ class Generator:
         name, node = self.known(scope, "ints"), self.known(scope, "node")
         what = self.pick(
             constant=20, name=50 * bool(name), property=15 * bool(node), range=5,
-            comprehension=15 * (depth > 0), slice=8 * (depth > 0),
+            comprehension=15 * (depth > 0), slice=8 * (depth > 0), reverse=4 * (depth > 0),
         )  # fmt: skip
         match what:
             case "name":
@@ -705,6 +769,8 @@ class Generator:
             case "slice":
                 bounds = [("lit", rng.choice([0, 1, 2, -1, -2])) if self.chance(0.7) else None for _ in range(2)]
                 return ("slice", self.integers(scope, depth - 1), *bounds)
+            case "reverse":
+                return ("fn", "reverse", [self.integers(scope, depth - 1)])
         return ("list", [self.integer(scope, depth - 1) for _ in range(rng.randint(0, 3))])
 
     def local(self, scope: Scope) -> tuple[str, Scope]:
@@ -712,30 +778,76 @@ class Generator:
         name = self.rng.choice([*scope]) if scope and self.chance(0.5) else self.fresh(scope)
         return name, {**scope, name: "int"}
 
-    def string(self, scope: Scope) -> Tree:
+    def string(self, scope: Scope, depth: int = 1) -> Tree:
         name, node = self.known(scope, "str"), self.known(scope, "node")
-        what = self.pick(constant=20, name=30 * bool(name), property=30 * bool(node), id=20 * bool(node))
+        what = self.pick(
+            constant=20, name=30 * bool(name), property=30 * bool(node), id=20 * bool(node), function=15 * (depth > 0)
+        )
         if what == "name" and name:
             return name
         if what == "property" and node:
             return ("prop", node, "s")
         if what == "id" and node:
             return ("fn", "id", [node])
-        return ("lit", self.rng.choice(["", "a", "ab", "b", "é", "c"]))
+        if what == "function":
+            return self.part(scope, depth - 1)
+        return ("lit", self.rng.choice(["", "a", "ab", "b", "é", "c", " aéb ", "abab"]))
+
+    def part(self, scope: Scope, depth: int) -> Tree:
+        """A text made from another one."""
+        text = self.string(scope, depth)
+        which = self.rng.choice(["substring", "left", "right", "replace", "ltrim", "rtrim", "reverse"])
+        if which == "replace":
+            return ("fn", which, [text, self.string(scope, 0), self.string(scope, 0)])
+        counts = {"substring": self.rng.choice([1, 2]), "left": 1, "right": 1}.get(which, 0)
+        return ("fn", which, [text, *(("lit", self.rng.choice([0, 1, 2, 3, None])) for _ in range(counts))])
+
+    def parts(self, scope: Scope) -> Tree:
+        return ("fn", "split", [self.string(scope), ("lit", self.rng.choice(["", "a", "b", " ", "ab", None]))])
 
     def number(self, scope: Scope, depth: int = 1) -> Tree:
         """A number that can be a float."""
         node = self.known(scope, "node")
         if node and self.chance(0.5):
             return ("prop", node, "y")
-        return ("lit", self.rng.choice([1.0, 1.5, 2.0])) if self.chance(0.2) else self.integer(scope, depth)
+        what = self.pick(float=20, power=8 * (depth > 0), function=6 * (depth > 0), integer=70)
+        if what == "power":
+            power: Tree = ("bin", "^", self.number(scope, depth - 1), ("lit", self.rng.randint(0, 3)))
+            return self.rng.choice([
+                power,
+                ("bin", "^", power, ("lit", 2)),
+                ("bin", self.rng.choice("+-*"), self.integer(scope, 0), power),
+                ("bin", self.rng.choice("+-*"), power, self.integer(scope, 0)),
+            ])  # fmt: skip
+        if what == "function":
+            return self.function(scope, depth - 1)
+        return ("lit", self.rng.choice([0.5, 1.0, 1.5, 2.0])) if what == "float" else self.integer(scope, depth)
+
+    def function(self, scope: Scope, depth: int) -> Tree:
+        """A transcendental function to three digits: two libraries may differ in the last bit."""
+        rng = self.rng
+        small: Tree = ("bin", "%", self.integer(scope, depth), ("lit", 4))
+        which = rng.choice(["exp", "sin", "cos", "tan", "atan", "atan2", "degrees", "radians", "haversin", "log",
+                            "log10", "asin", "acos", "pi", "e"])  # fmt: skip
+        arguments: list[Tree] = [small]
+        if which in ("log", "log10"):
+            arguments = [("bin", "+", small, ("lit", 4))]
+        elif which in ("asin", "acos"):
+            arguments = [("fn", "sign", [small])] if self.chance(0.7) else [("lit", rng.choice([0.5, -0.25]))]
+        elif which == "atan2":
+            arguments.append(self.integer(scope, 0))
+        elif which in ("pi", "e"):
+            arguments = []
+        # The half keeps results that are whole numbers away from the border between two of them.
+        scaled = ("bin", "+", ("bin", "*", ("fn", which, arguments), ("lit", 1000)), ("lit", 0.5))
+        return ("fn", "floor", [scaled])
 
     def boolean(self, scope: Scope, depth: int = 2, *, where: bool = False) -> Tree:
         rng = self.rng
-        node, nodes = self.known(scope, "node"), self.known(scope, "nodes")
+        node, nodes, edge = (self.known(scope, kind) for kind in ("node", "nodes", "edge"))
         inner = depth > 0
         what = self.pick(
-            numbers=25, strings=5, text=4, label=5 * bool(node), nodes=4 * bool(node), null=2,
+            numbers=25, strings=5, text=4, label=5 * bool(node), type=3 * bool(edge), convert=2, nodes=4 * bool(node), null=2,
             connect=20 * inner, negate=5 * inner, member=8 * inner, node_in=2 * bool(inner and node and nodes),
             quantifier=5 * inner, joined=7 * bool(inner and node), exists=5 * inner, guard=5 * inner,
         )  # fmt: skip
@@ -748,6 +860,11 @@ class Generator:
                 return ("bin", operator, self.string(scope), self.string(scope))
             case "label":
                 return ("label", node, rng.sample("ABC", 1 if self.chance(0.8) else 2))
+            case "type":
+                return ("label", edge, rng.choices("RS", k=1 if self.chance(0.8) else 2))
+            case "convert":
+                text: Tree = ("lit", rng.choice(["true", " False ", "TRUE", "no", "1"]))
+                return ("fn", "toBoolean", [rng.choice([text, self.string(scope), self.integer(scope, depth - 1)])])
             case "nodes":
                 return ("cmp", node, [(rng.choice(operators[:2]), self.known(scope, "node"))])
             case "null":
@@ -851,7 +968,7 @@ class Generator:
         """An expression and the kind of its values."""
         node = self.known(scope, "node")
         what = self.pick(
-            name=50 * bool(scope), int=20, str=8, bool=7, ints=7, labels=4 * bool(node), pair=2 * bool(node), num=4
+            name=50 * bool(scope), int=20, str=8, bool=7, ints=7, labels=4 * bool(node), pair=2 * bool(node), num=6, parts=3
         )
         match what:
             case "name":
@@ -861,6 +978,8 @@ class Generator:
                 return ("fn", "labels", [node]), "any"
             case "pair":
                 return ("list", [node, ("lit", None)]), "any"
+            case "parts":
+                return self.parts(scope), "any"
         makers: dict[str, Any] = {
             "int": self.integer,
             "str": self.string,
@@ -873,7 +992,7 @@ class Generator:
     def aggregate(self, scope: Scope) -> tuple[Tree, str]:
         node = self.known(scope, "node")
         only_distinct = self.chance(0.3)
-        what = self.pick(rows=25, count=20, sum=15, extreme=15, nodes=15 * bool(node), collect=5, avg=5)
+        what = self.pick(rows=25, count=20, sum=15, extreme=15, nodes=15 * bool(node), collect=5, avg=5, spread=4, percentile=6)
         match what:
             case "rows":
                 return ("agg", "count", None, False), "int"
@@ -888,6 +1007,12 @@ class Generator:
                 return ("agg", "collect", self.integer(scope), only_distinct), "ints"
             case "avg":
                 return ("agg", "avg", self.number(scope), only_distinct), "num"
+            case "spread":
+                return ("agg", self.rng.choice(["stDev", "stDevP"]), self.number(scope), only_distinct), "num"
+            case "percentile":
+                which = self.rng.choice(["percentileDisc", "percentileCont"])
+                place = ("lit", self.rng.choice([0, 0.25, 0.3, 0.5, 0.9, 1, 1.0, None]))
+                return ("agg", which, self.number(scope), only_distinct, place), "num"
         return ("agg", "sum", self.integer(scope), only_distinct), "int"
 
     def grouped_pair(self, scope: Scope, names: list[str]) -> list[tuple[Tree, str]]:
@@ -1034,7 +1159,13 @@ def write_expression(e: Tree) -> str:
         case ("cmp", first, others):
             return f"({text(first)}{''.join(f' {operator} {text(x)}' for operator, x in others)})"
         case ("bin", operator, a, b):
-            return f"({text(a)} {operator} {text(b)})"
+            # A power needs no parentheses beside another operator of arithmetic, nor on the left of a power.
+            sides = [text(x) for x in (a, b)]
+            if a[:2] == ("bin", "^") and operator in "^*/%+-":
+                sides[0] = sides[0][1:-1]
+            if b[:2] == ("bin", "^") and operator in "*/%+-":
+                sides[1] = sides[1][1:-1]
+            return f"({sides[0]} {operator} {sides[1]})"
         case ("not" | "neg" as operator, operand):
             return f"({'NOT ' if operator == 'not' else '-'}{text(operand)})"
         case ("isnull", operand, negated):
@@ -1052,8 +1183,9 @@ def write_expression(e: Tree) -> str:
             return f"(CASE {parts}{'' if otherwise is None else f'ELSE {text(otherwise)} '}END)"
         case ("fn", name, operands):
             return f"{name}({', '.join(map(text, operands))})"
-        case ("agg", name, operand, only_distinct):
-            return f"{name}({'DISTINCT ' if only_distinct else ''}{'*' if operand is None else text(operand)})"
+        case ("agg", name, operand, only_distinct, *second):
+            arguments = ", ".join(["*" if operand is None else text(operand), *map(text, second)])
+            return f"{name}({'DISTINCT ' if only_distinct else ''}{arguments})"
         case ("comprehension", name, operand, where, result):
             condition = "" if where is None else f" WHERE {text(where)}"
             return f"[{name} IN {text(operand)}{condition}{'' if result is None else f' | {text(result)}'}]"
