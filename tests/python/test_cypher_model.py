@@ -167,7 +167,7 @@ class AgainstTheGuide(unittest.TestCase):
         With ``limited`` there is a row limit around what one of the versions needs."""
         kinds: collections.Counter[str] = collections.Counter()
         for seed in seeds(cases):
-            generator = Generator(random.Random(seed), failing=failing)
+            generator = Generator(random.Random(seed), failing=failing, maintained=limited)
             versions = history(generator, 6)
             text = fruitful(generator, versions[-1][0])
             limit = None
@@ -219,7 +219,7 @@ class AgainstTheGuide(unittest.TestCase):
     def test_standing_queries_are_maintained_exactly_within_the_row_limit(self) -> None:
         kinds: collections.Counter[str] = collections.Counter()
         for seed in seeds(500):
-            generator = Generator(random.Random(seed), exhaustive=True)
+            generator = Generator(random.Random(seed), exhaustive=True, maintained=True)
             versions = history(generator, 6)
             clauses = generator.query()
             text = write_query(clauses)

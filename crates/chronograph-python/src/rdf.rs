@@ -856,14 +856,31 @@ fn _rdf_double(x: f64) -> String {
     rdf::xsd::double_canonical(x)
 }
 
-#[pyfunction]
-fn _rdf_expand(curie: &str, prefixes: Vec<(String, String)>) -> PyResult<String> {
-    prefixes_arg(prefixes)?.expand(curie).map_err(rdf_err)
+/// The prefixes `known`, which those of the caller extend or replace.
+fn extended(known: Vec<(String, String)>, prefixes: Vec<(String, String)>) -> PyResult<Prefixes> {
+    let mut all = prefixes_arg(known)?;
+    for (prefix, namespace) in prefixes_arg(prefixes)?.iter() {
+        all.insert(prefix, namespace).map_err(rdf_err)?;
+    }
+    Ok(all)
 }
 
 #[pyfunction]
-fn _rdf_compact(iri: &str, prefixes: Vec<(String, String)>) -> PyResult<Option<String>> {
-    Ok(prefixes_arg(prefixes)?.compact(iri))
+fn _rdf_expand(
+    curie: &str,
+    known: Vec<(String, String)>,
+    prefixes: Vec<(String, String)>,
+) -> PyResult<String> {
+    extended(known, prefixes)?.expand(curie).map_err(rdf_err)
+}
+
+#[pyfunction]
+fn _rdf_compact(
+    iri: &str,
+    known: Vec<(String, String)>,
+    prefixes: Vec<(String, String)>,
+) -> PyResult<Option<String>> {
+    Ok(extended(known, prefixes)?.compact(iri))
 }
 
 /// Adds the RDF functions to the extension module.

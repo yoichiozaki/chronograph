@@ -256,8 +256,8 @@ def query_history(
 
     One standing query moves along the history, so the cost follows what the commits have changed. A query
     that standing queries evaluate from scratch (with a pattern predicate, ``EXISTS``, a named or
-    shortest path or a pattern comprehension) is run on every version, and with ``max_rows`` any query on those where a step has more complete rows;
-    ``stats["evaluated"]`` counts these.
+    shortest path or a pattern comprehension) is run on every version, and with ``max_rows`` any query
+    on those where a step has more complete rows; ``stats["evaluated"]`` counts these.
 
     ``max_rows`` applies separately to each version. Errors like :func:`~chronograph.query`,
     also if it fails on one version only;

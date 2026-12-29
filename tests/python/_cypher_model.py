@@ -425,6 +425,7 @@ class Model:
             return
         (relationship, end), *others = steps
         at = path.nodes[-1].id
+        ways: Iterator[tuple[str, list[Key]]]
         if which := first.get("shortest"):
             ways = (way for way in self.shortest(which, relationship, at, row) if not used & {*way[1]})
         else:
@@ -675,7 +676,9 @@ def percentile(name: str, values: list[list[Any]], place: float | None) -> Any:
         return next(x for i, x in enumerate(terms, 1) if i >= place * len(terms))
     low = math.floor(place * (len(terms) - 1))
     part = place * (len(terms) - 1) - low
-    return float(terms[low] if part == 0 else terms[low] * (1 - part) + terms[low + 1] * part)
+    if part == 0 or terms[low] == terms[low + 1]:  # (Rounded, the sum of two parts of 3 can be a bit less.)
+        return float(terms[low])
+    return float(terms[low] * (1 - part) + terms[low + 1] * part)
 
 
 def to_boolean(x: Any) -> bool | None:
@@ -727,12 +730,18 @@ class Generator:
     looked at before an error is up to the engine, so such queries are compared with the engine, not with the model.
     With ``exhaustive``, every clause runs to completion, without subqueries or variable-length paths, so the lengths
     of the intermediate tables give the exact row limit.
+    With ``maintained``, there is nothing that a standing query evaluates from scratch: subqueries and named or
+    shortest paths.
     """
 
-    def __init__(self, rng: random.Random, *, failing: bool = False, exhaustive: bool = False) -> None:
+    def __init__(
+        self, rng: random.Random, *, failing: bool = False, exhaustive: bool = False, maintained: bool = False
+    ) -> None:
         self.rng = rng
         self.failing = failing
         self.exhaustive = exhaustive
+        self.subqueries = not (exhaustive or maintained)
+        self.paths = not maintained
         # The variables that a grouped or distinct projection returns. Its ORDER BY and WHERE see them still.
         self.projected: set[str] = set()
 
@@ -797,7 +806,7 @@ class Generator:
             what = self.pick(
                 constant=20, name=20 * bool(name), property=25 * bool(node), edge=7 * bool(edge), degree=4 * bool(node),
                 calculate=6, coalesce=4, size=4, choose=3, element=4, negate=3, divide=3 * self.failing, sign=2, text=2,
-                path=15 * bool(path), gather=4 * (depth > 1 and not self.exhaustive),
+                path=15 * bool(path), gather=4 * (depth > 1 and self.subqueries),
             )  # fmt: skip
         match what:
             case "name":
@@ -857,7 +866,7 @@ class Generator:
         name, node = self.known(scope, "ints"), self.known(scope, "node")
         what = self.pick(
             constant=20, name=50 * bool(name), property=15 * bool(node), range=5,
-            gather=10 * (depth > 0 and not self.exhaustive), comprehension=15 * (depth > 0),
+            gather=10 * (depth > 0 and self.subqueries), comprehension=15 * (depth > 0),
             slice=8 * (depth > 0), reverse=4 * (depth > 0),
         )  # fmt: skip
         match what:
@@ -960,8 +969,8 @@ class Generator:
             numbers=25, strings=5, text=4, label=5 * bool(node), type=3 * bool(edge), convert=2, nodes=4 * bool(node),
             null=2,
             connect=20 * inner, negate=5 * inner, member=8 * inner, node_in=2 * bool(inner and node and nodes),
-            quantifier=5 * inner, joined=7 * bool(inner and node and not self.exhaustive),
-            exists=5 * (inner and not self.exhaustive), guard=5 * inner,
+            quantifier=5 * inner, joined=7 * bool(inner and node and self.subqueries),
+            exists=5 * (inner and self.subqueries), guard=5 * inner,
         )  # fmt: skip
         operators = ["=", "<>", "<", "<=", ">", ">="]
         match what:
@@ -1095,7 +1104,7 @@ class Generator:
         others = [(relationship(), node()) for _ in range(length)]
         if shortest:
             first["shortest"] = shortest
-        if new and self.chance(0.6 if shortest else 0.12):
+        if new and self.paths and self.chance(0.6 if shortest else 0.12):
             first["path"] = self.fresh({*scope, *self.projected})
             scope[first["path"]] = "path"
         return (first, others)
@@ -1277,7 +1286,7 @@ class Generator:
                 optional = self.chance(0.3 if i else 0.1)
                 patterns = [
                     self.pattern(scope, steps=(1,), shortest=rng.choice(["shortestPath", "allShortestPaths"]))
-                    if not self.exhaustive and self.chance(0.1)
+                    if not self.exhaustive and self.paths and self.chance(0.1)
                     else self.pattern(scope)
                     for _ in range(1 if self.chance(0.75) else 2)
                 ]

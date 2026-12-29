@@ -174,10 +174,12 @@ class Refresh(unittest.TestCase):
         for module, clones, suites in self.SCRIPTS:
             old = self.destination(module, list(suites))
             suffix, empty, first = "manifest.ttl", b"# nothing\n<> a mf:Manifest .\n", "manifest.ttl"
+            # Which missing file is named depends on the system: one sorts capital letters first.
             if module is vendor_w3c_jsonld:
-                suffix, empty, first = "-manifest.jsonld", b'{"sequence":[]}', r"(?:LICENSE\.md|context\.jsonld)"
+                suffix, empty = "-manifest.jsonld", b'{"sequence":[]}'
+                first = r"(?:LICENSE\.md|compact-manifest\.jsonld)"
             elif module is vendor_w3c_sparql:
-                first = r"(?:LICENSE|manifest\.ttl)"  # which one comes first depends on the system
+                first = r"(?:LICENSE|manifest\.ttl)"
             # A valid checkout of something else: this repository.
             with self.subTest(module.__name__, source="another repository"):
                 with self.assertRaisesRegex(SystemExit, f"{first} is missing.*Nothing was changed"):

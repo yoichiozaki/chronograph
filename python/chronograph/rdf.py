@@ -813,11 +813,11 @@ def compare(a: str, b: str) -> Literal[-1, 0, 1] | None:
 def expand(curie: str, prefixes: Mapping[str, str] | None = None) -> str:
     """The IRI of the prefixed name ``prefix:local``, using :data:`PREFIXES` extended by
     ``prefixes``. The local part is appended as it is."""
-    return _rdf_expand(curie, [*PREFIXES.items(), *_entries("prefixes", prefixes)])
+    return _rdf_expand(curie, [*PREFIXES.items()], [*_entries("prefixes", prefixes)])
 
 
 def compact(iri: str, prefixes: Mapping[str, str] | None = None) -> str | None:
     """The prefixed name of an IRI (the longest matching namespace of :data:`PREFIXES`
     extended by ``prefixes``), or ``None`` if no namespace gives a local name that needs no
     escapes."""
-    return _rdf_compact(iri, [*PREFIXES.items(), *_entries("prefixes", prefixes)])
+    return _rdf_compact(iri, [*PREFIXES.items()], [*_entries("prefixes", prefixes)])

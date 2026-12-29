@@ -635,8 +635,9 @@ class NotConnectedError(InvalidValueError):
 
 class ConvergenceError(ChronographError, RuntimeError):
     """An iterative method (eigenvector, Katz or HITS centrality, ...) did not reach its
-    tolerance within the iteration limit, available as :attr:`iterations`, or an exact optimization
-    needs more pivots than its ``max_pivots``."""
+    tolerance within the iteration limit, an exact optimization needs more pivots than its
+    ``max_pivots``, or a community search more moves than its ``max_moves``. The limit is available as
+    :attr:`iterations`."""
 
     def __str__(self) -> str:
         return str(self.args[0]) if self.args else ""
