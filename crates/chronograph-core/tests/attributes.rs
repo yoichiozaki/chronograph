@@ -501,6 +501,75 @@ fn a_batch_asks_every_name_once_also_for_an_error() {
 }
 
 #[test]
+fn a_batch_of_removals_fails_at_the_first_wrong_one_as_it_was_given() {
+    let mut g = Graph::undirected();
+    g.add_nodes(["a", "b", "c"]).unwrap();
+    g.add_edges([("a", "b", 1), ("b", "c", 1)]).unwrap();
+    for k in ["k", "l", "m"] {
+        g.set_node_attrs([("a", k, 1.into()), ("b", k, 2.into())])
+            .unwrap();
+        g.set_edge_attrs([("a", "b", k, 1.into()), ("b", "c", k, 2.into())])
+            .unwrap();
+    }
+    let base = g.commit("base");
+    let mut w = base.branch();
+    let node = |id: &str| AttrTarget::Node(id.into());
+    let edge = |u: &str, v: &str| AttrTarget::Edge(u.into(), v.into());
+    let unset = |target, key: &str| Error::AttributeNotFound {
+        target,
+        key: key.into(),
+    };
+    let twice = |target, key: &str| Error::DuplicateAttribute {
+        target,
+        key: key.into(),
+    };
+    for (items, error) in [
+        ([("a", "k"), ("a", "k"), ("c", "k")], twice(node("a"), "k")),
+        ([("a", "k"), ("c", "k"), ("a", "k")], unset(node("c"), "k")),
+        ([("a", "x"), ("a", "x"), ("z", "k")], unset(node("a"), "x")),
+        (
+            [("z", "k"), ("a", "k"), ("a", "k")],
+            Error::NodeNotFound("z".into()),
+        ),
+    ] {
+        assert_eq!(w.remove_node_attrs(items), Err(error));
+    }
+    let (ab, ba) = (("a", "b", "k"), ("b", "a", "k"));
+    for (items, error) in [
+        ([ab, ba, ("a", "c", "k")], twice(edge("b", "a"), "k")),
+        ([ba, ab, ("a", "z", "k")], twice(edge("a", "b"), "k")),
+        ([ab, ("c", "b", "x"), ba], unset(edge("c", "b"), "x")),
+        (
+            [("c", "a", "k"), ab, ba],
+            Error::EdgeNotFound("c".into(), "a".into()),
+        ),
+        ([("a", "z", "k"), ab, ba], Error::NodeNotFound("z".into())),
+    ] {
+        assert_eq!(w.remove_edge_attrs(items), Err(error));
+    }
+    assert!(!w.has_uncommitted_edits());
+
+    w.remove_node_attrs([("b", "m"), ("a", "k"), ("b", "k")])
+        .unwrap();
+    w.remove_edge_attrs([("c", "b", "l"), ("b", "a", "m"), ("b", "c", "k")])
+        .unwrap();
+    let after = w.commit("after");
+    let mut model = content(&base);
+    for (id, k) in [("a", "k"), ("b", "k"), ("b", "m")] {
+        model.nodes.get_mut(id).unwrap().remove(k).unwrap();
+    }
+    for (u, v, k) in [("a", "b", "m"), ("b", "c", "k"), ("b", "c", "l")] {
+        let edge = model.edges.get_mut(&(u.into(), v.into())).unwrap();
+        edge.1.remove(k).unwrap();
+    }
+    assert_eq!(content(&after), model);
+    assert_eq!(
+        diff(&base, &after).unwrap(),
+        model_diff(&content(&base), &model)
+    );
+}
+
+#[test]
 fn removal_drops_attributes_and_readding_does_not_restore_them() {
     let mut g = Graph::directed();
     g.add_nodes(["a", "b", "c"]).unwrap();

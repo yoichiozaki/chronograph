@@ -1844,19 +1844,10 @@ impl Graph {
             let h = (group[0].0 >> 32) as Handle;
             let sets = group.iter().map(|&(_, i)| (plan.name(i), &items[i].2));
             let current = self.state.node_attr_map(h).cloned();
-            if holds_all(current.as_deref(), sets.clone()) {
-                // Same values: a net-zero edit that keeps the stored map shared.
-                for (key, value) in sets {
-                    self.note_node_attr(h, key.clone(), Some(value.clone()), Some(value.clone()));
-                }
-                continue;
+            let note = |key, before, after| self.note_node_attr(h, key, before, after);
+            if let Some(map) = assigned(current.as_deref(), sets, note) {
+                self.write_node_attrs(h, Some(Arc::new(map)));
             }
-            let mut map = current.map_or_else(Attrs::new, |m| (*m).clone());
-            for (key, value) in sets {
-                let before = map.insert(key.clone(), value.clone());
-                self.note_node_attr(h, key.clone(), before, Some(value.clone()));
-            }
-            self.write_node_attrs(h, Some(Arc::new(map)));
         }
         Ok(())
     }
@@ -1890,22 +1881,8 @@ impl Graph {
             ticker.tick();
             let (id, key) = (id.as_ref(), key.as_ref());
             let h = self.resolve(id)?;
-            if !self
-                .state
-                .node_attr_map(h)
-                .is_some_and(|m| m.contains_key(key))
-            {
-                return Err(Error::AttributeNotFound {
-                    target: node_target(id),
-                    key: key.into(),
-                });
-            }
-            if !seen.insert((h, key)) {
-                return Err(Error::DuplicateAttribute {
-                    target: node_target(id),
-                    key: key.into(),
-                });
-            }
+            let attrs = self.state.node_attr_map(h);
+            check_removal(attrs, key, seen.insert((h, key)), || node_target(id))?;
             plan.entry(h).or_default().push(key.into());
         }
         drop(seen);
@@ -1991,19 +1968,10 @@ impl Graph {
                 let edge = (owner, group[0].0 as Handle);
                 let sets = group.iter().map(|&(_, i)| (plan.name(i), &items[i].3));
                 let current = self.state.edge_attr_map(edge).cloned();
-                if holds_all(current.as_deref(), sets.clone()) {
-                    // Same values: a net-zero edit that keeps the stored map shared.
-                    for (key, value) in sets {
-                        let value = Some(value.clone());
-                        self.note_edge_attr(edge, key.clone(), value.clone(), value);
-                    }
+                let note = |key, before, after| self.note_edge_attr(edge, key, before, after);
+                let Some(map) = assigned(current.as_deref(), sets, note) else {
                     continue;
-                }
-                let mut map = current.map_or_else(Attrs::new, |m| (*m).clone());
-                for (key, value) in sets {
-                    let before = map.insert(key.clone(), value.clone());
-                    self.note_edge_attr(edge, key.clone(), before, Some(value.clone()));
-                }
+                };
                 #[cfg(test)]
                 work::add(&work::EDGE_ATTRS_WRITTEN, map.len());
                 maps.push((edge.1, Some(Arc::new(map))));
@@ -2043,22 +2011,8 @@ impl Graph {
             ticker.tick();
             let (u, v, key) = (u.as_ref(), v.as_ref(), key.as_ref());
             let edge = self.resolve_edge(u, v)?;
-            if !self
-                .state
-                .edge_attr_map(edge)
-                .is_some_and(|m| m.contains_key(key))
-            {
-                return Err(Error::AttributeNotFound {
-                    target: edge_target(u, v),
-                    key: key.into(),
-                });
-            }
-            if !seen.insert((edge, key)) {
-                return Err(Error::DuplicateAttribute {
-                    target: edge_target(u, v),
-                    key: key.into(),
-                });
-            }
+            let attrs = self.state.edge_attr_map(edge);
+            check_removal(attrs, key, seen.insert((edge, key)), || edge_target(u, v))?;
             plan.entry(edge).or_default().push(key.into());
         }
         drop(seen);
@@ -2385,12 +2339,50 @@ fn restore(map: &mut Attrs, key: &Arc<str>, value: &Option<Value>) {
     }
 }
 
-/// Whether `map` already holds every assignment of `sets` (exact value equality).
-fn holds_all<'a>(
+/// `map` with the assignments of `sets`, or `None` if it holds them all already (exact value
+/// equality), so that the stored map stays shared. `note` hears of each assignment, also of one
+/// that changes nothing, with the value before and after it.
+fn assigned<'a>(
     map: Option<&Attrs>,
-    mut sets: impl Iterator<Item = (&'a Arc<str>, &'a Value)>,
-) -> bool {
-    sets.all(|(key, value)| map.and_then(|m| m.get(key)) == Some(value))
+    sets: impl Iterator<Item = (&'a Arc<str>, &'a Value)> + Clone,
+    mut note: impl FnMut(Arc<str>, Option<Value>, Option<Value>),
+) -> Option<Attrs> {
+    let held = |(key, value)| map.and_then(|m| m.get(key)) == Some(value);
+    if sets.clone().all(held) {
+        for (key, value) in sets {
+            note(key.clone(), Some(value.clone()), Some(value.clone()));
+        }
+        return None;
+    }
+    let mut map = map.cloned().unwrap_or_default();
+    for (key, value) in sets {
+        let before = map.insert(key.clone(), value.clone());
+        note(key.clone(), before, Some(value.clone()));
+    }
+    Some(map)
+}
+
+/// Whether a batch may remove `key` from `attrs`: it must be set, and be named for the `first`
+/// time.
+fn check_removal(
+    attrs: Option<&Arc<Attrs>>,
+    key: &str,
+    first: bool,
+    target: impl FnOnce() -> AttrTarget,
+) -> Result<()> {
+    if !attrs.is_some_and(|m| m.contains_key(key)) {
+        return Err(Error::AttributeNotFound {
+            target: target(),
+            key: key.into(),
+        });
+    }
+    if !first {
+        return Err(Error::DuplicateAttribute {
+            target: target(),
+            key: key.into(),
+        });
+    }
+    Ok(())
 }
 
 impl Snapshot {
