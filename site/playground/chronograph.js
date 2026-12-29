@@ -220,16 +220,22 @@ export class Chronograph {
       }),
       ...encodeRecord(given),
     };
-    const bytes = this.#encoder.encode(JSON.stringify(request));
+    const reply = JSON.parse(this.exchange(JSON.stringify(request)));
+    if (reply.error) throw new ChronographError(decode(reply.error));
+    return decode(reply.ok);
+  }
+
+  /** Sends a request as JSON text and returns the response as JSON text, an error too. A worker passes both
+   * on as they are: a message between threads would take the class from a Float64 or a ChronographError. */
+  exchange(text) {
+    const bytes = this.#encoder.encode(text);
     const wasm = this.#exports;
     const input = wasm.cg_input(bytes.length) >>> 0;
     new Uint8Array(wasm.memory.buffer, input, bytes.length).set(bytes);
     const length = wasm.cg_call(bytes.length) >>> 0;
     // Handling the request may have grown the memory, so take a fresh view of it.
     const output = new Uint8Array(wasm.memory.buffer, wasm.cg_output() >>> 0, length);
-    const reply = JSON.parse(this.#decoder.decode(output));
-    if (reply.error) throw new ChronographError(decode(reply.error));
-    return decode(reply.ok);
+    return this.#decoder.decode(output);
   }
 
   /** Size of the module's memory in bytes. It grows with what the session holds and never shrinks;

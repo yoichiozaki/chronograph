@@ -5,9 +5,11 @@
 
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
+import { Worker } from "node:worker_threads";
 import { graphsIn, lacksAnother, nodeValues, pathEdges, template, visualize, visualizeRows } from "../../site/playground/algorithms.js";
 import { decode, encode, float, Float64, load } from "../../site/playground/chronograph.js";
 import { APART, ARROW, edgeShape, freeAngle, freePlace, loopShape } from "../../site/playground/drawing.js";
+import { Engine } from "../../site/playground/engine.js";
 import { changeOf, describeEdit, freeKey, replay } from "../../site/playground/staging.js";
 import { compareValues, edgeKey, fieldText, formatBound, formatCell, formatId, formatNumber, formatPretty, formatValue, largestFirst, parseInteger, parseJson, parseWeight, readText, sameValue, toNumber, truncate, wellFormed } from "../../site/playground/values.js";
 
@@ -807,4 +809,76 @@ check("an edit holds what the user changed, and says so in a line", () => {
   assert.deepEqual(replay(simple, cg.call("content", { snapshot: simple.snapshot, typed: true }), [added, lighter]).steps.map((s) => s.problem), Array(2).fill("this graph is no multigraph: its edges have no keys"));
   cg.release([version.snapshot, simple.snapshot]);
 });
+
+const threads = [];
+/** worker.js in a thread of Node.js, which names the two ends of its channel otherwise than a browser. */
+function spawn() {
+  const url = new URL("../../site/playground/worker.js", import.meta.url).href;
+  const thread = new Worker(`const { parentPort } = require("node:worker_threads");
+    globalThis.postMessage = (data) => parentPort.postMessage(data);
+    globalThis.onmessage = null; // a module cannot assign to what is not declared
+    const early = [];
+    parentPort.on("message", (data) => (globalThis.onmessage ? onmessage({ data }) : early.push(data)));
+    import(${JSON.stringify(url)}).then(() => { for (const data of early) onmessage({ data }); });`, { eval: true });
+  threads.push(thread);
+  const worker = { postMessage: (data) => thread.postMessage(data), terminate: () => thread.terminate() };
+  thread.on("message", (data) => worker.onmessage({ data }));
+  thread.on("error", (e) => worker.onerror({ message: e.message }));
+  return worker;
+}
+/** A dense graph, on which exact betweenness takes far longer than the test waits. */
+const slowGraph = { generator: "gnp_random_graph", args: { n: 3000, p: 0.2, seed: 1 } };
+
+await (async () => {
+  const engine = await Engine.load(await WebAssembly.compile(await readFile(path)), spawn);
+  const node = (id) => ({ op: "add_node", id });
+  const edge = (u, v, weight = 1) => ({ op: "add_edge", u, v, weight });
+  const gone = await engine.create({ edits: [node("sample")] });
+  const later = await engine.commit(gone.snapshot, [node("more")], "of the sample");
+  const root = await engine.create({ directed: false, message: "root", timestamp: 7, edits: [..."abcd"].map(node).concat(edge("a", "b"), edge("b", "c"), edge("c", "d")) });
+  await engine.release([gone.snapshot, later.snapshot]);
+  const passing = await engine.commit(root.snapshot, [node("x")], "released, but what follows stands on it");
+  const ours = await engine.commit(passing.snapshot, [edge("a", "x", 2n ** 60n), { op: "set_node_attr", id: "a", key: "float", value: float(1) }], "ours");
+  await assert.rejects(engine.commit(root.snapshot, [node("unused"), node("a"), edge("a", "missing")]), { name: "NodeExistsError" });
+  const components = await engine.call("index", { snapshot: root.snapshot, kind: "components", policy: "dynamic" });
+  await engine.run(root.snapshot, "girvan_newman"); // builds graphs of its own on the way
+  const theirs = await engine.commit(root.snapshot, [{ op: "remove_edge", u: "c", v: "d" }], "theirs", 9);
+  const merged = await engine.merge(ours.snapshot, theirs.snapshot, "merged");
+  const followed = await engine.call("index_at", { index: components.index, snapshot: merged.snapshot });
+  await engine.release([passing.snapshot], [components.index]);
+  const derived = await engine.run(merged.snapshot, "line_graph");
+  const onDerived = await engine.commit(derived.snapshot, [node("new")], "on the derived graph");
+  const generated = await engine.call("generate", { generator: "karate_club_graph" });
+  const reverted = await engine.call("revert", { snapshot: merged.snapshot, version: ours.version, message: "revert" });
+  const early = await engine.call("ancestor", { snapshot: merged.snapshot, version: passing.version });
+  const all = [root, ours, theirs, merged, derived, onDerived, generated, reverted, early];
+  const state = async () => encode([
+    ...await Promise.all(all.flatMap(({ snapshot }) => [engine.call("to_bytes", { snapshot }), engine.history(snapshot), engine.call("content", { snapshot, typed: true })])),
+    await engine.diff(root.snapshot, reverted.snapshot),
+    await engine.call("node_history", { snapshot: reverted.snapshot, id: "x" }),
+    await engine.call("index_read", { index: followed.index }),
+    await engine.call("handles"),
+  ]);
+  const before = await state();
+  for (const round of [1, 2]) {
+    const slow = await engine.call("generate", slowGraph);
+    const long = engine.run(slow.snapshot, "betweenness_centrality");
+    const waiting = engine.history(merged.snapshot);
+    const stop = setInterval(() => engine.stop(), 1500);
+    await assert.rejects(long, { name: "StoppedError", message: "Stopped." });
+    clearInterval(stop);
+    await engine.release([slow.snapshot]);
+    assert.equal((await waiting).length, 4, `the call behind it is answered (round ${round})`);
+  }
+  const after = await state();
+  // The next version gets the number that it would have had.
+  const next = await engine.commit(theirs.snapshot, [node("next")], "next");
+  engine.release([next.snapshot]);
+  check("an engine that was stopped has the same versions, histories, differences and indexes again", () => {
+    assert.deepEqual(after, before);
+    assert.equal(next.version, `${root.version.split(":")[0]}:${Number(reverted.version.split(":")[1]) + 1}`);
+  });
+})();
+for (const thread of threads) await thread.terminate(); // the last one waits for calls, and Node.js for it
 console.log(`${checks} playground checks passed`);
+

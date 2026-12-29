@@ -657,13 +657,16 @@ impl Session {
 
     /// Answers one request. Operations edit branches of the snapshots they are given, which
     /// share the interned node IDs and the version numbers of the lineage; both are taken back
-    /// when the request fails (an unknown field or a late invalid edit, for example).
+    /// when the request fails (an unknown field or a late invalid edit, for example), and when it
+    /// leaves nothing (an algorithm that takes copies of a graph apart). So version IDs follow from
+    /// the requests that made a handle, and a client can make its versions again elsewhere.
     fn dispatch(&mut self, req: &Json) -> Result<Json, ApiError> {
         self.savepoint.replace(Some(Savepoint::new()));
+        let last = self.next;
         let answer = self.answer(req);
-        // All that a failed request made is dropped by now, and nobody else has a reference.
+        // All that such a request made is dropped by now, and nobody else has a reference.
         let savepoint = self.savepoint.take();
-        if let (Err(_), Some(savepoint)) = (&answer, savepoint) {
+        if let (true, Some(savepoint)) = (answer.is_err() || self.next == last, savepoint) {
             savepoint.rollback();
         }
         answer
