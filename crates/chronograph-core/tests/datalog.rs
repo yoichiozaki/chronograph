@@ -5,6 +5,8 @@
 //! closure, same-generation and reachability against other oracles, the RDF view of a
 //! multigraph with an OWL 2 RL-like rule set, errors, limits, policies and sharing.
 
+mod common;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -15,6 +17,8 @@ use chronograph_core::{
 };
 use proptest::prelude::*;
 use proptest::test_runner::{Config, RngSeed, TestCaseError, TestRunner};
+
+use common::small_stack;
 
 // ---------------------------------------------------------------------------------------------
 // The oracle: programs as data, rendered to text for the engine and evaluated naively here.
@@ -1898,8 +1902,7 @@ fn programs_are_checked_with_positions() {
 
 /// Runs `f` with the stack of the WebAssembly build, 1 MB (here without optimization).
 fn on_a_small_stack(f: impl FnOnce() + Send + 'static) {
-    let thread = std::thread::Builder::new().stack_size(1 << 20).spawn(f);
-    thread.unwrap().join().unwrap();
+    small_stack(1).spawn(f).unwrap().join().unwrap();
 }
 
 #[test]

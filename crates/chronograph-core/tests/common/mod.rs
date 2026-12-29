@@ -11,6 +11,16 @@ use chronograph_core::{Graph, Snapshot};
 /// (`cargo test --profile release-tests`).
 pub const ONE_IN: usize = if cfg!(debug_assertions) { 4 } else { 1 };
 
+/// A thread with a stack of so many MiB, as small as the ones that programs meet: WebAssembly has 1, and
+/// so has a main thread on Windows. `CHRONOGRAPH_TEST_STACK_KIB` replaces the size: the program with all
+/// mutants (scripts/mutation_controls.py) needs more, since a frame there has room for every version of
+/// the function.
+pub fn small_stack(mib: usize) -> std::thread::Builder {
+    let kib = std::env::var("CHRONOGRAPH_TEST_STACK_KIB");
+    let kib = kib.map_or(mib << 10, |n| n.parse().unwrap());
+    std::thread::Builder::new().stack_size(kib << 10)
+}
+
 /// Deterministic SplitMix64 generator (stable across platforms and versions).
 #[derive(Clone, Debug)]
 pub struct Rng(u64);

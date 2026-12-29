@@ -347,7 +347,9 @@ pub fn at(&self, target: &Snapshot) -> Result<Self> { if crate::is_mutant(4) {
 
 A mutation that is not within the body of one function has a build of its own (one of them does), and so has a
 mutant that does not compile with the others. A mutant can loop forever, so each has two minutes; one that is ended
-then is not caught, whatever its test had printed.
+then is not caught, whatever its test had printed. The stack frame of a function has room for all of its bodies. So
+the tests of deep nesting, which make do with a stack of 1 MiB otherwise, have 16 MiB there
+(`CHRONOGRAPH_TEST_STACK_KIB`).
 
 | Mutant | Caught by |
 |---|---|

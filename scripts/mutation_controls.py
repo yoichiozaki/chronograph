@@ -3300,6 +3300,8 @@ def run_mutants(runner: verify.Runner, env: dict[str, str], tmp: Path, chosen: S
     runner.extra["selected"] = f"{len(chosen)} of {len(MUTATIONS)}"
     # Nobody debugs these programs, and hardly anything is built twice.
     env = dict(env, CARGO_TARGET_DIR=str(tmp / "target"), CARGO_INCREMENTAL="0", CARGO_PROFILE_DEV_DEBUG="0")
+    # A frame has room for every body of its function, too much for the tests of deep nesting on a small stack.
+    env["CHRONOGRAPH_TEST_STACK_KIB"] = str(16 << 10)
     env.pop(SWITCH, None)
     mutations: dict[int, Mutation] = {}
     originals: dict[str, str] = {}

@@ -9,7 +9,7 @@ use chronograph_core::query::{ColumnKind, column_kinds};
 use chronograph_core::{
     BigInt, Error, Graph, QueryResult, Rational, Snapshot, Value, execute, query,
 };
-use common::Rng;
+use common::{Rng, small_stack};
 
 fn run(s: &Snapshot, text: &str) -> QueryResult {
     query(s, text, &BTreeMap::new()).unwrap_or_else(|e| panic!("{text}: {e}"))
@@ -2428,8 +2428,7 @@ fn operators_bind_as_documented() {
 /// the stack and takes about three times as much.
 fn on_a_small_stack(f: impl FnOnce() + Send + 'static) {
     let mib = if cfg!(debug_assertions) { 3 } else { 1 };
-    let thread = std::thread::Builder::new().stack_size(mib << 20);
-    thread.spawn(f).unwrap().join().unwrap();
+    small_stack(mib).spawn(f).unwrap().join().unwrap();
 }
 
 /// A graph with the edge a -> b.

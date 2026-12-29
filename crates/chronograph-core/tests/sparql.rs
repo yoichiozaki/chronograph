@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use chronograph_core::rdf::{self, Format, ParseOptions, Quad, Term, Triple};
 use chronograph_core::sparql::{self, Query, QueryOptions, QueryResult, Update, UpdateOptions};
 use chronograph_core::{Error, Graph, Snapshot, Value, diff};
-use common::ONE_IN;
+use common::{ONE_IN, small_stack};
 
 const EX: &str = "http://example.org/";
 
@@ -3113,12 +3113,7 @@ fn errors_name_their_cause() {
 /// Runs `f` on a thread with the stack of a WebAssembly instance, 1 MiB. A build without
 /// optimizations, whose stack frames are several times larger, must do with it too.
 fn on_a_small_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
-    std::thread::Builder::new()
-        .stack_size(1 << 20)
-        .spawn(f)
-        .unwrap()
-        .join()
-        .unwrap()
+    small_stack(1).spawn(f).unwrap().join().unwrap()
 }
 
 /// Texts that nest one construct: what comes before, what opens a level, the innermost part,
