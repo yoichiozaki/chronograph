@@ -17,8 +17,9 @@
 //!   through counts; `min`, `max`, `avg`, `collect`, `stDev` and `stDevP`, the percentiles,
 //!   `DISTINCT` aggregates and `sum` of floats are recomputed for the groups whose matches
 //!   changed. `SKIP` and `LIMIT` are applied when the rows are read.
-//! * **Recomputed**: queries with a [`StandingOptions::max_rows`] limit, pattern predicates and
-//!   `EXISTS` subqueries, and a part of a query with more than 128 steps in its patterns: the start
+//! * **Recomputed**: queries with a [`StandingOptions::max_rows`] limit, pattern predicates,
+//!   `EXISTS` subqueries, named paths, `shortestPath`, `allShortestPaths` and pattern
+//!   comprehensions, and a part of a query with more than 128 steps in its patterns: the start
 //!   of a pattern and each hop (a relationship with the node after it) count one, and so does an
 //!   `UNWIND` or a `WITH`.
 //!   Such a query is evaluated from scratch on every version: [`StandingQuery::at`] reports

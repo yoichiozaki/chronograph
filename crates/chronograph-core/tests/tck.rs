@@ -1520,8 +1520,9 @@ fn single_faults_are_reported_in_their_phase() {
         ("toString", "[], {}, r, p"),
     ] {
         for value in invalid.split(", ") {
-            let query =
-                format!("MATCH p = (n)-[r]->() RETURN [x IN [null, {value}] | {function}(x)] AS list");
+            let query = format!(
+                "MATCH p = (n)-[r]->() RETURN [x IN [null, {value}] | {function}(x)] AS list"
+            );
             let expected = Expected {
                 detail: "InvalidArgumentValue",
                 phase: Phase::Run,

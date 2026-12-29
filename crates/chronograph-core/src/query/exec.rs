@@ -375,13 +375,12 @@ impl Segment {
                 _ => Held::Relationship,
             }),
             Expr::List(items) => self.all_hold(items, locals).map(Held::listed),
-            Expr::Case { whens, default, .. } => {
-                self.all_hold(whens.iter().map(|(_, x)| x).chain(default.as_deref()), locals)
-            }
+            Expr::Case { whens, default, .. } => self.all_hold(
+                whens.iter().map(|(_, x)| x).chain(default.as_deref()),
+                locals,
+            ),
             // (With a text in the brackets, it can be a property.)
-            Expr::Index(x, i) if matches!(**i, Expr::Lit(Value::Int(_))) => {
-                holds(x)?.element()
-            }
+            Expr::Index(x, i) if matches!(**i, Expr::Lit(Value::Int(_))) => holds(x)?.element(),
             Expr::Slice(x, ..) => holds(x)?.part(),
             Expr::Call { name, args, .. } => match (name.as_str(), &args[..]) {
                 ("startnode" | "endnode" | "nodes", _) => Some(Held::Node),
@@ -410,8 +409,14 @@ impl Segment {
             }
             Expr::Collect(_, query) => {
                 let [
-                    Clause { kind: ClauseKind::Match { patterns, .. }, .. },
-                    Clause { kind: ClauseKind::Return(p), .. },
+                    Clause {
+                        kind: ClauseKind::Match { patterns, .. },
+                        ..
+                    },
+                    Clause {
+                        kind: ClauseKind::Return(p),
+                        ..
+                    },
                 ] = &query.clauses[..]
                 else {
                     return None;

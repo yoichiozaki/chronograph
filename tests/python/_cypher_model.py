@@ -548,7 +548,9 @@ class Model:
                 return self.evaluate(e, {**members[0], **named})
             hidden = {name for item, name in items if item != ("var", name)}
             known = [(item, x) for (item, _), x in zip(items, values, strict=True) if not hidden & reads(item)]
-            return self.evaluate(substitute(e, known), named, members)
+            # Patterns also know the variables that are items.
+            variables = {item[1]: x for item, x in known if item[0] == "var"}
+            return self.evaluate(substitute(e, known), {**variables, **named}, members)
 
         for e, descending in reversed(projection["order"]):
             order = functools.cmp_to_key(total)
@@ -1362,7 +1364,7 @@ def write_pattern(pattern: Pattern) -> str:
 
     def hops(low: int, high: int | None) -> str:
         if low == high or high is None:
-            return f"*{low}" if low == high else "*"
+            return f"*{low}" if low == high else "*0.." if low == 0 else "*"
         return f"*{low if low != 1 else ''}..{high}"
 
     first, steps = pattern

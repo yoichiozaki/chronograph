@@ -108,6 +108,9 @@ fn a_history_has_the_rows_of_every_version() {
         "MATCH (a) OPTIONAL MATCH (a)-->(b) WITH a, b WHERE b IS NULL RETURN a",
         "MATCH (a) RETURN a ORDER BY a.n DESC, a LIMIT 2",
         "MATCH (a) WHERE NOT (a)-->() RETURN a",
+        "MATCH p = (a:A)-->() RETURN p",
+        "MATCH p = shortestPath((a:A)-[*..3]->(b)) RETURN a, b, length(p)",
+        "MATCH (a) RETURN a, [(a)-->(b) | b.n] AS ns",
         "MATCH (a)-[*1..2]->(b) RETURN a, count(b)",
         "MATCH (a) RETURN a UNION ALL MATCH (a)-->(b) RETURN a",
         "RETURN 1.0 AS x",
@@ -131,7 +134,9 @@ fn a_history_has_the_rows_of_every_version() {
             let stats = &history.stats;
             assert_eq!(stats.versions, line.len() as u64);
             assert_eq!(stats.incremental + stats.evaluated, stats.versions);
-            let recomputed = text.contains("NOT (a)-->()");
+            let recomputed = ["NOT (a)-->()", "p = ", " | "]
+                .iter()
+                .any(|part| text.contains(part));
             assert!(
                 !recomputed || (stats.incremental == 0 && stats.reason.is_some()),
                 "{stats:?}"

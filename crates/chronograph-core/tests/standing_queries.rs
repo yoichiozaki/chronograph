@@ -1213,10 +1213,34 @@ fn queries_standing_queries_do_not_maintain_are_recomputed_with_a_reason() {
     g.add_nodes(["a", "b", "c"]).unwrap();
     g.add_edges([("a", "b", 1), ("b", "c", 1)]).unwrap();
     let base = g.commit("");
-    for text in [
-        "MATCH (x) WHERE (x)-->() RETURN x",
-        "MATCH (x) WHERE EXISTS { MATCH (x)-->(y) WHERE y.k IS NULL } RETURN x",
-        "MATCH (x) RETURN x UNION MATCH (x)-->(y) WHERE (y)-->() RETURN y AS x",
+    let subquery = "a pattern predicate or an EXISTS subquery";
+    for (text, reason) in [
+        ("MATCH (x) WHERE (x)-->() RETURN x", subquery),
+        (
+            "MATCH (x) WHERE EXISTS { MATCH (x)-->(y) WHERE y.k IS NULL } RETURN x",
+            subquery,
+        ),
+        (
+            "MATCH (x) RETURN x UNION MATCH (x)-->(y) WHERE (y)-->() RETURN y AS x",
+            subquery,
+        ),
+        ("MATCH p = (x)-->() RETURN p", "a named path"),
+        (
+            "MATCH (x) OPTIONAL MATCH p = (x)-[*2]->() RETURN x, length(p)",
+            "a named path",
+        ),
+        (
+            "MATCH shortestPath((x)-[*]->(y)) RETURN x, y",
+            "shortestPath or allShortestPaths",
+        ),
+        (
+            "MATCH p = allShortestPaths((x)-[*]->(y)) RETURN p",
+            "shortestPath or allShortestPaths",
+        ),
+        (
+            "MATCH (x) RETURN x, [(x)-->(y) | y] AS ys",
+            "a pattern comprehension",
+        ),
     ] {
         let sq = standing(&base, text, UpdatePolicy::Dynamic);
         assert!(!sq.is_maintained(), "{text}");
@@ -1227,10 +1251,7 @@ fn queries_standing_queries_do_not_maintain_are_recomputed_with_a_reason() {
         let next = sq.at(&w.commit("")).unwrap();
         assert_eq!(next.mode(), UpdateMode::Rebuild);
         let why = next.stats().reason.clone().unwrap();
-        assert!(
-            why.contains("a pattern predicate or an EXISTS subquery"),
-            "{text}: {why}"
-        );
+        assert!(why.contains(reason), "{text}: {why}");
         assert_fresh(&next);
     }
 }
