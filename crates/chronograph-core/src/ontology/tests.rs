@@ -4233,3 +4233,16 @@ fn integration_repairs_incoherent_alignments() {
     .unwrap();
     assert!(!raw.report.unsatisfiable.is_empty() && raw.repair.is_none());
 }
+
+#[test]
+fn zz_dump() {
+    let mut out = String::new();
+    for p in [Profile::Rdfs, Profile::OwlRl] {
+        let program = rules::program(p);
+        for (l, r) in program.text.lines().zip(&program.clause_rules) {
+            out += &format!("{r} | {l}\n");
+        }
+        out += &format!("{:#?}\n", super::rule_table(p));
+    }
+    std::fs::write(std::env::var("DUMP").unwrap(), out).unwrap();
+}
