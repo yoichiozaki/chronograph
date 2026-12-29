@@ -372,6 +372,17 @@ class Merges(RepoTest):
         other.add_edge("b", "c", 1)
         return base, mine.commit("ours"), other.commit("theirs")
 
+    def test_a_limited_log_lists_the_nearest_commits_first(self) -> None:
+        _, ours, theirs = self.branches()
+        repo = self.repo()
+        tip = repo.store(cg.merge(ours, theirs, "merge"))
+        self.assertEqual(repo.log(tip, limit=0), [])
+        self.assertEqual([c.message for c in repo.log(tip, limit=2)], ["merge", "ours"])
+        self.assertEqual([c.message for c in repo.log(tip, limit=10)], ["merge", "ours", "theirs", "base"])
+        self.assertEqual([c.message for c in repo.log(tip, limit=None)], ["base", "ours", "theirs", "merge"])
+        with self.assertRaises(cg.LimitExceededError):
+            repo.log(tip, limit=-1)
+
     def test_merged_commits_can_be_reverted_after_a_reload(self) -> None:
         base, ours, theirs = self.branches()
         merged = cg.merge(ours, theirs, "merge")
@@ -1338,7 +1349,8 @@ class RemoteReplication(RepoTest):
         class Server:
             url = "http://stand-in"
 
-            def wait(self) -> None: ...
+            def wait(self, timeout: float) -> bool:
+                return True
 
             def drain(self, timeout: float) -> bool:
                 return True
@@ -1403,6 +1415,12 @@ class RemoteReplication(RepoTest):
         self.assertEqual(stop.exception.code, 2)
 
     def test_interrupted_command_line_completes_requests_in_progress(self) -> None:
+        self._interrupt_server("SIGINT")
+
+    def test_terminating_command_line_completes_requests_in_progress(self) -> None:
+        self._interrupt_server("SIGBREAK" if sys.platform == "win32" else "SIGTERM")
+
+    def _interrupt_server(self, interrupt: str) -> None:
         origin = self.repo("origin")
         g = cg.Graph()
         g.add_node("a")
@@ -1412,11 +1430,12 @@ class RemoteReplication(RepoTest):
             w.add_node("b")
         new = local.get_ref("main")
         # The child runs the command line in its main thread. Once a push waits inside the server
-        # for a ref lock held by "another writer", Ctrl+C interrupts `wait()`; the lock is
+        # for a ref lock held by "another writer", a signal interrupts `wait()`; the lock is
         # released only afterwards, so the push completes only if the command line drains.
         script = textwrap.dedent(
             """
             import _thread
+            import signal
             import socket
             import sys
             import threading
@@ -1448,7 +1467,10 @@ class RemoteReplication(RepoTest):
                 while new not in origin:
                     time.sleep(0.01)
                 time.sleep(1.5)
-                _thread.interrupt_main()
+                if sys.argv[3] == "SIGINT":
+                    _thread.interrupt_main()
+                else:
+                    signal.raise_signal(getattr(signal, sys.argv[3]))
                 time.sleep(1.5)
                 lock.unlink()
 
@@ -1463,7 +1485,7 @@ class RemoteReplication(RepoTest):
             """
         )
         child = subprocess.run(
-            [*PYTHON, "-I", "-c", script, str(origin.path), str(local.path)],
+            [*PYTHON, "-I", "-c", script, str(origin.path), str(local.path), interrupt],
             capture_output=True,
             encoding="utf-8",
             timeout=120,

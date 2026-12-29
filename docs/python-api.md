@@ -1044,6 +1044,7 @@ with tempfile.TemporaryDirectory() as tmp:
     tip = reader.checkout("main")
     assert tip.has_node("Kyoto") and tip.edge_attr("Tokyo", "Osaka", "tolls") == 1
     assert [c.message for c in reader.log(tip.commit_id)] == ["baseline", "Kyoto", "toll"]
+    assert [c.message for c in reader.log(tip.commit_id, limit=2)] == ["toll", "Kyoto"]
 
     mirror = repo.clone_to(Path(tmp) / "mirror")               # replication: push/fetch/pull
     work = mirror.checkout("main").branch()
@@ -1083,7 +1084,8 @@ with tempfile.TemporaryDirectory() as tmp:
 |---|---|
 | `Repository(path, *, lock_timeout=10.0)`, `Repository.init(path, *, lock_timeout=10.0)` | Open an existing repository; create one (or open the one there). `path`, `lock_timeout` are properties. |
 | `store(snapshot)`, `load(commit_id)`, `commit_id in repo` | Store a history, with those of merged versions (returns the commit ID); load a version, verifying every object that is read (what the handle remembers comes from memory). |
-| `log(commit_id)`, `is_ancestor(ancestor, descendant)` | `CommitInfo` records (`commit_id`, `parent`, `merged`, `message`, `timestamp`) of the whole history, oldest first, what was merged included; whether the history of one stored commit holds another ([histories](semantics.md#repositories)). |
+| `log(commit_id, *, limit=None)` | `CommitInfo` records (`commit_id`, `parent`, `merged`, `message`, `timestamp`) including merged commits. Without a limit, the whole history, oldest first. With a nonnegative limit, read and check only up to that many commits, newest first (nearest by number of links, parent before the version merged). |
+| `is_ancestor(ancestor, descendant)` | Whether the history of one stored commit holds another ([histories](semantics.md#repositories)). |
 | `refs()`, `get_ref(name)`, `checkout(name)` | `{name: commit_id}`; one ref (`None` if absent); its version. |
 | `update_ref(name, commit_id, *, expected)` | Compare-and-swap (`commit_id=None` deletes); `RefConflictError` if the ref does not hold `expected`. Names that differ only in letter case cannot coexist (`InvalidValueError`). |
 | `publish(name, snapshot, *, base, implied_nodes=False, resolve=None, check=None)` | Store and move the ref from `base`; replays the snapshot's own commits on a moved tip (concurrent changes combine like `merge`; for RDF, pass `implied_nodes=True`). `resolve` [settles conflicts](semantics.md#settling-conflicts), and `check(version)` sees each version before it becomes the tip and can refuse it ([checks](semantics.md#repositories)). `RefConflictError` if the ref was deleted meanwhile. |
@@ -1106,8 +1108,10 @@ connections), `drain(timeout=30.0)` (stops, then waits for the requests being ex
 whether they all completed) and `wait(timeout=None)` (returns whether the server stopped; Ctrl+C
 interrupts it) and stops when a `with` block ends. On a server machine,
 `CHRONOGRAPH_TOKEN=... python -m chronograph serve /data/graphs --host 0.0.0.0 --port 9000` serves
-a repository until interrupted, then completes the requests in progress (`--init` creates it; the
-first output line is the URL). It refuses to start (status 2) when `--token-env` names a variable
+a repository (`--init` creates it; the first output line is the URL). On Ctrl+C, SIGTERM or,
+on Windows, Ctrl+Break or console close, it waits up to 30 seconds for requests in progress
+to finish. Windows may end the process sooner on console close.
+It refuses to start (status 2) when `--token-env` names a variable
 that is not set, when the token is empty, and on addresses that other machines can reach when there
 is no token, unless `--allow-no-token` is given. `python -m chronograph gc /data/graphs` deletes
 the commits that no ref reaches, also while the server runs; `--dry-run` only says what it would

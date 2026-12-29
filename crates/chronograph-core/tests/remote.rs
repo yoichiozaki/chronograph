@@ -1016,6 +1016,66 @@ fn a_dishonest_history_listing_is_detected() {
 }
 
 #[test]
+fn a_push_whose_reply_was_lost_can_already_be_in_the_history() {
+    let id = CommitId::from_str(&"ab".repeat(32)).unwrap();
+    let tip = CommitId::from_str(&"cd".repeat(32)).unwrap();
+    let (url, done) = mock(3, move |i, s| {
+        let head = head_of(s);
+        if i < 2 {
+            assert_eq!(drain_body(s, &head), id.to_string().as_bytes());
+            if i == 1 {
+                reply(
+                    s,
+                    "409 Conflict",
+                    &format!("NotFastForward\nmain\n{tip}\n{id}"),
+                );
+            }
+        } else {
+            assert!(head.starts_with(&format!("GET /chain/{tip}/")));
+            reply(s, "200 OK", &format!("{tip} {id}\n{id}\n"));
+        }
+        head
+    });
+    let remote = RemoteRepository::new(&url).unwrap();
+    assert_eq!(remote.remote_fast_forward("main", id).unwrap(), id);
+    done.join().unwrap();
+}
+
+#[test]
+fn a_push_must_acknowledge_the_id_sent() {
+    let id = CommitId::from_str(&"ab".repeat(32)).unwrap();
+    let (url, done) = mock(1, |_, s| {
+        let head = head_of(s);
+        drain_body(s, &head);
+        reply(s, "200 OK", &"cd".repeat(32));
+        head
+    });
+    let remote = RemoteRepository::new(&url).unwrap();
+    assert!(matches!(
+        remote.remote_fast_forward("main", id),
+        Err(Error::Io { .. })
+    ));
+    done.join().unwrap();
+}
+
+#[test]
+fn only_response_headers_may_lack_a_colon() {
+    let headers = "ignored\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n";
+    let remote = answer(1, format!("HTTP/1.1 200 OK\r\n{headers}"));
+    assert!(remote.remote_refs().unwrap().is_empty());
+    let tmp = TempDir::new();
+    let (server, _, _) = serve(&tmp, None);
+    assert_eq!(
+        raw(
+            server.local_addr(),
+            format!("GET /refs HTTP/1.1\r\n{headers}").as_bytes()
+        )
+        .0,
+        400
+    );
+}
+
+#[test]
 fn clients_retry_connections_that_break() {
     let id = CommitId::from_str(&"9a".repeat(32)).unwrap();
     // The first two connections close without an answer; the third answers.

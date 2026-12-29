@@ -194,6 +194,11 @@ assert restored.content_digest() == root.content_digest() and not restored.is_an
 across untrusted networks, keep the server on the loopback and reach it through an SSH tunnel or
 a TLS-terminating reverse proxy.
 
+**How do I stop the command-line server?** Press Ctrl+C or send SIGTERM. On Windows, Ctrl+Break
+also works. The server stops accepting connections and waits up to 30 seconds for requests in
+progress to finish, including ref updates. Give it that long before forcing it to exit. Closing
+a Windows console starts the same shutdown, but Windows may end the process sooner.
+
 **How much memory does a retained branch cost?** Roughly the copied trie paths and rewritten
 adjacency of the nodes it edited (for a node with more than 64 neighbors only the touched blocks of
 64 entries and the block list, so hubs stay cheap) plus the label paths an index changed — see
