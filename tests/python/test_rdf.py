@@ -189,6 +189,24 @@ class Parsing(unittest.TestCase):
         with self.assertRaises(cg.RdfSyntaxError) as ctx:
             rdf.parse('<http://a> <http://b> "é" x', "nt")
         self.assertEqual((ctx.exception.column, ctx.exception.offset), (27, 27))
+        # They are the bytes of the input, also in UTF-16.
+        for value in ("", "\U0001f600"):
+            text = f'<e:A xmlns:e="urn:" e:p="{value}"></e:B>'
+            before = text[: text.index("</")]
+            graph = cg.Graph(directed=True, multigraph=True)
+            readers = (
+                lambda data: rdf.parse(data, "xml"),
+                lambda data: rdf.parse_dataset(data, "xml"),
+                lambda data: rdf.canonicalize(data, "xml"),
+                lambda data, graph=graph: rdf.load_into(graph, data, "xml"),
+            )
+            for encoding in ("utf-16-le", "utf-16-be"):
+                data = ("\ufeff" + text).encode(encoding)
+                expected = len(("\ufeff" + before).encode(encoding))
+                for read in readers:
+                    with self.assertRaises(cg.RdfSyntaxError) as ctx:
+                        read(data)
+                    self.assertEqual((ctx.exception.column, ctx.exception.offset), (len(before) + 1, expected))
 
     def test_random_and_malformed_input_fails_cleanly(self) -> None:
         rng = random.Random(259)

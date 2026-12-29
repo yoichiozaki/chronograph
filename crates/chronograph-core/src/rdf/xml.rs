@@ -28,6 +28,7 @@ const MAX_ENTITY_VALUE_LEN: usize = 65_536;
 
 /// Decodes an XML byte slice: UTF-8 (with or without BOM) or UTF-16 with a byte order mark.
 /// Positions in returned syntax errors are 1-based line/column and byte offset in `bytes`.
+/// Text that was UTF-16 is owned: [`utf16_error`] gives the errors of its parser their offsets in `bytes`.
 pub fn decode_xml(bytes: &[u8]) -> Result<Cow<'_, str>> {
     if bytes.starts_with(&[0x00, 0x00, 0xFE, 0xFF]) || bytes.starts_with(&[0xFF, 0xFE, 0x00, 0x00])
     {
@@ -53,18 +54,39 @@ pub fn decode_xml(bytes: &[u8]) -> Result<Cow<'_, str>> {
         });
     }
     let text = super::lex::decode(bytes)?;
-    if let Some(enc) = declared_encoding_prefix(text)
-        && enc.to_ascii_lowercase().starts_with("utf-16")
-    {
-        return Err(syntax_error(
-            text,
-            0,
-            format!(
-                "XML declaration specifies {enc:?}, but the input has no UTF-16 byte order mark"
-            ),
-        ));
+    if let Some(enc) = declared_encoding_prefix(text) {
+        let lower = enc.to_ascii_lowercase();
+        if lower.starts_with("utf-16") {
+            return Err(syntax_error(
+                text,
+                0,
+                format!(
+                    "XML declaration specifies {enc:?}, but the input has no UTF-16 byte order mark"
+                ),
+            ));
+        }
+        let content = text.strip_prefix('\u{FEFF}').unwrap_or(text);
+        if matches!(lower.as_str(), "us-ascii" | "ascii")
+            && let Some(at) = content.bytes().position(|b| !b.is_ascii())
+        {
+            return Err(syntax_error(
+                text,
+                text.len() - content.len() + at,
+                format!("XML declaration specifies {enc:?}, but this character is not ASCII"),
+            ));
+        }
     }
     Ok(Cow::Borrowed(text))
+}
+
+/// The error `error` in `text`, which [`decode_xml`] made of UTF-16, with the offset of a syntax error counted in the
+/// bytes of that input, its byte order mark included.
+pub fn utf16_error(mut error: Error, text: &str) -> Error {
+    if let Error::RdfSyntax { offset, .. } = &mut error {
+        let before = text.char_indices().take_while(|&(i, _)| i < *offset);
+        *offset = 2 + 2 * before.map(|(_, c)| c.len_utf16()).sum::<usize>();
+    }
+    error
 }
 
 fn decode_utf16(bytes: &[u8], big_endian: bool) -> Result<Cow<'_, str>> {
@@ -233,6 +255,15 @@ pub(crate) fn is_xml_space(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\r' | b'\n')
 }
 
+/// The value of an attribute, without the spaces that do not count in a type other than `CDATA` (XML 1.0 §3.3.3).
+fn normalized(value: String, tokenized: bool) -> String {
+    if !tokenized {
+        return value;
+    }
+    let tokens: Vec<&str> = value.split(' ').filter(|t| !t.is_empty()).collect();
+    tokens.join(" ")
+}
+
 fn predefined_entity(name: &str) -> Option<&'static str> {
     match name {
         "lt" => Some("<"),
@@ -288,6 +319,27 @@ struct InputFrame {
     entity_name: Option<String>,
 }
 
+/// What the `<!ATTLIST>` declarations of the internal subset say about the elements of one name.
+#[derive(Default)]
+struct AttributeList {
+    /// The declared attributes, and whether they have another type than `CDATA`.
+    tokenized: HashMap<String, bool>,
+    /// The names and values of those with a default.
+    defaults: Vec<(String, String)>,
+}
+
+/// A default value in an `<!ATTLIST>` declaration. It is read when all entities are known.
+struct DeclaredDefault {
+    element: String,
+    attribute: String,
+    offset: usize,
+    /// Whether this is the first declaration of the attribute. The others have no effect (XML 1.0 §3.3).
+    binding: bool,
+}
+
+/// An attribute before its namespace is looked up: `(qname, prefix, local, value, offset)`.
+type RawAttr = (String, String, String, String, usize);
+
 /// Streaming, non-recursive XML 1.0 + Namespaces parser.
 pub(crate) struct XmlParser<'a> {
     root_text: &'a str,
@@ -296,7 +348,10 @@ pub(crate) struct XmlParser<'a> {
     external_entities: HashSet<String>,
     /// Those that cannot be expanded. That is an error where one is used.
     broken_entities: HashMap<String, Error>,
+    attribute_lists: HashMap<String, AttributeList>,
     remaining_expansion: usize,
+    /// [`MAX_XML_DEPTH`], or less for content that stands inside other elements later.
+    max_depth: usize,
     ns_map: HashMap<String, String>,
     ns_undo: Vec<(String, Option<String>)>,
     elements: Vec<ElementScope>,
@@ -325,7 +380,9 @@ impl<'a> XmlParser<'a> {
             entities: HashMap::new(),
             external_entities: HashSet::new(),
             broken_entities: HashMap::new(),
+            attribute_lists: HashMap::new(),
             remaining_expansion,
+            max_depth: MAX_XML_DEPTH,
             ns_map: HashMap::from([("xml".into(), XML_NS.into())]),
             ns_undo: Vec::new(),
             elements: Vec::new(),
@@ -337,7 +394,7 @@ impl<'a> XmlParser<'a> {
         Ok(parser)
     }
 
-    /// Declared entity values from the internal DTD subset (used to reserve blank node numbers).
+    /// Declared entity values from the internal DTD subset (which may contain elements).
     pub(crate) fn entity_values(&self) -> impl Iterator<Item = &str> {
         self.entities.values().map(String::as_str)
     }
@@ -484,6 +541,7 @@ impl<'a> XmlParser<'a> {
             );
         }
         let mut had_ws = self.skip_ws();
+        let mut seen_encoding = false;
         let mut seen_standalone = false;
         while !self.starts_with("?>") {
             if !had_ws {
@@ -495,7 +553,7 @@ impl<'a> XmlParser<'a> {
             let attr_at = self.doc_offset();
             let (k, v) = self.parse_pseudo_attr()?;
             match k.as_str() {
-                "encoding" if !seen_standalone => {
+                "encoding" if !seen_encoding && !seen_standalone => {
                     check_encoding_name(&v)
                         .map_err(|msg| syntax_error(self.root_text, attr_at, msg))?;
                     let lower = v.to_ascii_lowercase();
@@ -521,7 +579,7 @@ impl<'a> XmlParser<'a> {
                             ),
                         );
                     }
-                    seen_standalone = false;
+                    seen_encoding = true;
                 }
                 "standalone" if !seen_standalone => {
                     if v != "yes" && v != "no" {
@@ -715,6 +773,7 @@ impl<'a> XmlParser<'a> {
         }
         let mut raw_entities: Vec<(String, String, usize)> = Vec::new();
         let mut seen_names: HashSet<String> = HashSet::new();
+        let mut defaults: Vec<DeclaredDefault> = Vec::new();
         if self.peek_byte() == Some(b'[') {
             self.advance(1);
             loop {
@@ -807,10 +866,9 @@ impl<'a> XmlParser<'a> {
                             raw_entities.push((ename, val, ent_at));
                         }
                     }
-                } else if self.starts_with("<!ELEMENT")
-                    || self.starts_with("<!ATTLIST")
-                    || self.starts_with("<!NOTATION")
-                {
+                } else if self.starts_with("<!ATTLIST") {
+                    self.parse_attlist_decl(&seen_names, &mut defaults)?;
+                } else if self.starts_with("<!ELEMENT") || self.starts_with("<!NOTATION") {
                     self.skip_dtd_markup_decl()?;
                 } else if self.peek_byte() == Some(b'%') {
                     return self.err(
@@ -839,7 +897,149 @@ impl<'a> XmlParser<'a> {
                 stack.clear();
             }
         }
+
+        let end = self.doc_offset();
+        for default in defaults {
+            self.frames.last_mut().expect("frame").pos = default.offset;
+            let value = self.parse_attr_value()?;
+            if default.binding {
+                let list = self
+                    .attribute_lists
+                    .get_mut(&default.element)
+                    .expect("declared");
+                let value = normalized(value, list.tokenized[&default.attribute]);
+                list.defaults.push((default.attribute, value));
+            }
+        }
+        self.frames.last_mut().expect("frame").pos = end;
         Ok(())
+    }
+
+    /// Reads an `<!ATTLIST>` declaration (XML 1.0 §3.3) and adds its default values to `defaults`. `entities` are the
+    /// names of the entities that have been declared before it.
+    fn parse_attlist_decl(
+        &mut self,
+        entities: &HashSet<String>,
+        defaults: &mut Vec<DeclaredDefault>,
+    ) -> Result<()> {
+        self.advance("<!ATTLIST".len());
+        self.expect_attlist_ws()?;
+        let Some(element) = self.read_name() else {
+            return self.err(self.doc_offset(), "expected element name in <!ATTLIST>");
+        };
+        self.attribute_lists.entry(element.clone()).or_default();
+        loop {
+            cancel::poll();
+            let had_ws = self.skip_ws();
+            if self.peek_byte() == Some(b'>') {
+                self.advance(1);
+                return Ok(());
+            }
+            if !had_ws {
+                return self.err(
+                    self.doc_offset(),
+                    "expected whitespace or '>' in <!ATTLIST>",
+                );
+            }
+            let Some(attribute) = self.read_name() else {
+                return self.err(
+                    self.doc_offset(),
+                    "expected attribute name or '>' in <!ATTLIST>",
+                );
+            };
+            self.expect_attlist_ws()?;
+            let tokenized = self.parse_attribute_type()?;
+            self.expect_attlist_ws()?;
+            let list = self.attribute_lists.get_mut(&element).expect("declared");
+            let binding = !list.tokenized.contains_key(&attribute);
+            if binding {
+                list.tokenized.insert(attribute.clone(), tokenized);
+            }
+            let at = self.doc_offset();
+            if self.peek_byte() == Some(b'#') {
+                self.advance(1);
+                match self.read_name().as_deref() {
+                    Some("REQUIRED" | "IMPLIED") => continue,
+                    Some("FIXED") => self.expect_attlist_ws()?,
+                    _ => {
+                        return self.err(
+                            at,
+                            "expected #REQUIRED, #IMPLIED, #FIXED or a default value in <!ATTLIST>",
+                        );
+                    }
+                }
+            }
+            let offset = self.doc_offset();
+            let literal = self.skip_quoted_literal()?;
+            for reference in literal.split('&').skip(1) {
+                let name = reference.split(';').next().unwrap_or_default();
+                if is_ncname(name) && predefined_entity(name).is_none() && !entities.contains(name)
+                {
+                    return self.err(
+                        offset,
+                        format!("entity '&{name};' is not declared before this default value"),
+                    );
+                }
+            }
+            defaults.push(DeclaredDefault {
+                element: element.clone(),
+                attribute,
+                offset,
+                binding,
+            });
+        }
+    }
+
+    fn expect_attlist_ws(&mut self) -> Result<()> {
+        if self.skip_ws() {
+            return Ok(());
+        }
+        self.err(self.doc_offset(), "expected whitespace in <!ATTLIST>")
+    }
+
+    /// Reads the type of an attribute, and says whether it is another one than `CDATA`.
+    fn parse_attribute_type(&mut self) -> Result<bool> {
+        let at = self.doc_offset();
+        if self.peek_byte() != Some(b'(') {
+            match self.read_name().as_deref() {
+                Some("CDATA") => return Ok(false),
+                Some(
+                    "ID" | "IDREF" | "IDREFS" | "ENTITY" | "ENTITIES" | "NMTOKEN" | "NMTOKENS",
+                ) => return Ok(true),
+                Some("NOTATION") => self.expect_attlist_ws()?,
+                _ => return self.err(at, "expected an attribute type in <!ATTLIST>"),
+            }
+            if self.peek_byte() != Some(b'(') {
+                return self.err(self.doc_offset(), "expected '(' after NOTATION");
+            }
+        }
+        loop {
+            cancel::poll();
+            self.advance(1); // '(' or '|'
+            self.skip_ws();
+            let s = self.cur_slice();
+            let len = s
+                .find(|c| c != ':' && !is_ncname_char(c))
+                .unwrap_or(s.len());
+            if len == 0 {
+                return self.err(self.doc_offset(), "expected a name in an enumerated type");
+            }
+            self.advance(len);
+            self.skip_ws();
+            match self.peek_byte() {
+                Some(b'|') => {}
+                Some(b')') => {
+                    self.advance(1);
+                    return Ok(true);
+                }
+                _ => {
+                    return self.err(
+                        self.doc_offset(),
+                        "expected '|' or ')' in an enumerated type",
+                    );
+                }
+            }
+        }
     }
 
     fn resolve_entity_decl<'m>(
@@ -954,14 +1154,9 @@ impl<'a> XmlParser<'a> {
                 );
             }
             if c == '&' {
-                let rest = &s[i + 1..];
-                let Some(semi) = rest.find(';') else {
+                let Some(ref_body) = read_reference(s, i, &mut chars) else {
                     return self.err(at + 1 + i, "unterminated entity reference in <!ENTITY>");
                 };
-                let ref_body = &rest[..semi];
-                for _ in 0..=semi {
-                    chars.next();
-                }
                 if let Some(num) = ref_body.strip_prefix('#') {
                     // A character reference is resolved here, other references where the entity is used (XML 1.0
                     // §4.5): `&#38;#60;` stands for the text `&#60;`.
@@ -1359,7 +1554,7 @@ impl<'a> XmlParser<'a> {
 
     fn parse_start_tag(&mut self) -> Result<XmlEvent> {
         let tag_at = self.doc_offset();
-        if self.elements.len() >= MAX_XML_DEPTH {
+        if self.elements.len() >= self.max_depth {
             return self.err(
                 tag_at,
                 format!("XML elements nested deeper than {MAX_XML_DEPTH} levels"),
@@ -1379,7 +1574,7 @@ impl<'a> XmlParser<'a> {
         let elem_local = elem_local.to_string();
 
         let ns_mark = self.ns_undo.len();
-        let mut raw_attrs: Vec<(String, String, String, String, usize)> = Vec::new();
+        let mut raw_attrs: Vec<RawAttr> = Vec::new();
         let mut seen_raw_names: HashSet<String> = HashSet::new();
 
         let mut had_ws = self.skip_ws();
@@ -1406,13 +1601,6 @@ impl<'a> XmlParser<'a> {
                     format!("expected attribute name or '>' in <{qname}>"),
                 );
             };
-            let Some((aprefix, alocal)) = split_qname(&aqname) else {
-                return self.err(
-                    attr_at,
-                    format!("attribute name {aqname:?} is not a valid XML QName"),
-                );
-            };
-            let (aprefix, alocal) = (aprefix.to_string(), alocal.to_string());
             if !seen_raw_names.insert(aqname.clone()) {
                 return self.err(attr_at, format!("duplicate attribute {aqname:?}"));
             }
@@ -1426,44 +1614,25 @@ impl<'a> XmlParser<'a> {
             self.advance(1);
             self.skip_ws();
             let val = self.parse_attr_value()?;
-            if aprefix.is_empty() && alocal == "xmlns" {
-                if val == XML_NS || val == XMLNS_NS {
-                    return self.err(
-                        attr_at,
-                        format!("namespace {val:?} cannot be bound as the default namespace"),
-                    );
-                }
-                let prev = self.ns_map.insert(String::new(), val);
-                self.ns_undo.push((String::new(), prev));
-            } else if aprefix == "xmlns" {
-                if alocal == "xmlns" {
-                    return self.err(attr_at, "prefix 'xmlns' cannot be declared");
-                }
-                if val.is_empty() {
-                    return self.err(
-                        attr_at,
-                        format!("prefix {alocal:?} cannot be bound to the empty namespace"),
-                    );
-                }
-                if val == XMLNS_NS {
-                    return self.err(
-                        attr_at,
-                        format!("namespace {XMLNS_NS:?} cannot be bound to a prefix"),
-                    );
-                }
-                if (alocal == "xml") != (val == XML_NS) {
-                    return self.err(
-                        attr_at,
-                        "prefix 'xml' must be bound only to 'http://www.w3.org/XML/1998/namespace'",
-                    );
-                }
-                let prev = self.ns_map.insert(alocal.clone(), val);
-                self.ns_undo.push((alocal, prev));
-            } else {
-                raw_attrs.push((aqname, aprefix, alocal, val, attr_at));
-            }
+            let list = self.attribute_lists.get(&qname);
+            let tokenized = list.is_some_and(|l| l.tokenized.get(&aqname) == Some(&true));
+            self.add_attribute(aqname, normalized(val, tokenized), attr_at, &mut raw_attrs)?;
             had_ws = self.skip_ws();
         };
+        if let Some(list) = self.attribute_lists.get(&qname) {
+            let absent = |(name, _): &&(String, String)| !seen_raw_names.contains(name);
+            let defaults: Vec<(String, String)> =
+                list.defaults.iter().filter(absent).cloned().collect();
+            for (name, value) in defaults {
+                // As with entities, a short document could otherwise stand for a very long one.
+                let size = name.len() + value.len();
+                if size > self.remaining_expansion {
+                    return self.err(tag_at, "attribute default expansion limit exceeded");
+                }
+                self.remaining_expansion -= size;
+                self.add_attribute(name, value, tag_at, &mut raw_attrs)?;
+            }
+        }
 
         let elem_ns = self.lookup_ns(&elem_prefix).ok_or_else(|| {
             syntax_error(
@@ -1519,6 +1688,60 @@ impl<'a> XmlParser<'a> {
             attrs,
             offset: tag_at,
         }))
+    }
+
+    /// Binds the prefix that an attribute declares, or adds the attribute to `attrs`.
+    fn add_attribute(
+        &mut self,
+        aqname: String,
+        val: String,
+        offset: usize,
+        attrs: &mut Vec<RawAttr>,
+    ) -> Result<()> {
+        let Some((aprefix, alocal)) = split_qname(&aqname) else {
+            return self.err(
+                offset,
+                format!("attribute name {aqname:?} is not a valid XML QName"),
+            );
+        };
+        let (aprefix, alocal) = (aprefix.to_string(), alocal.to_string());
+        if aprefix.is_empty() && alocal == "xmlns" {
+            if val == XML_NS || val == XMLNS_NS {
+                return self.err(
+                    offset,
+                    format!("namespace {val:?} cannot be bound as the default namespace"),
+                );
+            }
+            let prev = self.ns_map.insert(String::new(), val);
+            self.ns_undo.push((String::new(), prev));
+        } else if aprefix == "xmlns" {
+            if alocal == "xmlns" {
+                return self.err(offset, "prefix 'xmlns' cannot be declared");
+            }
+            if val.is_empty() {
+                return self.err(
+                    offset,
+                    format!("prefix {alocal:?} cannot be bound to the empty namespace"),
+                );
+            }
+            if val == XMLNS_NS {
+                return self.err(
+                    offset,
+                    format!("namespace {XMLNS_NS:?} cannot be bound to a prefix"),
+                );
+            }
+            if (alocal == "xml") != (val == XML_NS) {
+                return self.err(
+                    offset,
+                    "prefix 'xml' must be bound only to 'http://www.w3.org/XML/1998/namespace'",
+                );
+            }
+            let prev = self.ns_map.insert(alocal.clone(), val);
+            self.ns_undo.push((alocal, prev));
+        } else {
+            attrs.push((aqname, aprefix, alocal, val, offset));
+        }
+        Ok(())
     }
 
     fn parse_end_tag(&mut self) -> Result<XmlEvent> {
@@ -1609,17 +1832,12 @@ impl<'a> XmlParser<'a> {
                 return self.err(at + 1 + i, "'<' is not allowed in an XML attribute value");
             }
             if c == '&' {
-                let rest = &s[i + 1..];
-                let Some(semi) = rest.find(';') else {
+                let Some(body) = read_reference(s, i, &mut chars) else {
                     return self.err(
                         at + 1 + i,
                         "unterminated entity or character reference in attribute value",
                     );
                 };
-                let body = &rest[..semi];
-                for _ in 0..=semi {
-                    chars.next();
-                }
                 if let Some(error) = self.broken_entities.get(body) {
                     return Err(error.clone());
                 }
@@ -1659,14 +1877,6 @@ impl<'a> XmlParser<'a> {
 
         loop {
             cancel::poll();
-            self.pop_exhausted_frames()?;
-            if self.cur_slice().is_empty() {
-                let open = self.elements.last().map_or(0, |e| e.open_offset);
-                return self.err(
-                    open,
-                    "unexpected end of input inside rdf:parseType=\"Literal\"",
-                );
-            }
             if let Some(_offset) = self.pending_end.take() {
                 let qname = self.elements.last().expect("element").qname.clone();
                 out.push_str("</");
@@ -1686,6 +1896,14 @@ impl<'a> XmlParser<'a> {
                     }
                 }
                 continue;
+            }
+            self.pop_exhausted_frames()?;
+            if self.cur_slice().is_empty() {
+                let open = self.elements.last().map_or(0, |e| e.open_offset);
+                return self.err(
+                    open,
+                    "unexpected end of input inside rdf:parseType=\"Literal\"",
+                );
             }
             if self.peek_byte() == Some(b'<') {
                 if self.starts_with("<!--") {
@@ -1826,6 +2044,19 @@ impl<'a> XmlParser<'a> {
     }
 }
 
+/// What stands between the `&` at byte `at` of `s`, which has just been read from `chars`, and the next `;`. Both are
+/// consumed.
+fn read_reference<'s>(
+    s: &'s str,
+    at: usize,
+    chars: &mut Peekable<CharIndices<'_>>,
+) -> Option<&'s str> {
+    let start = at + 1;
+    let end = start + s[start..].find(';')?;
+    while chars.next_if(|&(i, _)| i <= end).is_some() {}
+    Some(&s[start..end])
+}
+
 fn expand_attr_ref(
     root_text: &str,
     entities: &HashMap<String, String>,
@@ -1911,8 +2142,8 @@ fn expand_attr_ref(
 }
 
 /// Checks whether `fragment` is well-formed XML content whose Exclusive XML Canonicalization
-/// (with no outer default namespace) equals `fragment` itself.
-pub(crate) fn is_canonical_xml_literal(fragment: &str) -> bool {
+/// (with no outer default namespace) equals `fragment` itself, and which can be read inside `depth` open elements.
+pub(crate) fn is_canonical_xml_literal(fragment: &str, depth: usize) -> bool {
     if fragment.is_empty() || fragment.contains("<!DOCTYPE") || fragment.contains("<![CDATA[") {
         return false;
     }
@@ -1924,6 +2155,8 @@ pub(crate) fn is_canonical_xml_literal(fragment: &str) -> bool {
     let Ok(XmlEvent::Start(_)) = p.next_event() else {
         return false;
     };
+    // `<w>` stands for all of them.
+    p.max_depth = (MAX_XML_DEPTH + 1).saturating_sub(depth);
     let Ok(canon) = p.read_canonical_xml_literal() else {
         return false;
     };

@@ -413,7 +413,7 @@ class RdfSyntaxError(InvalidValueError):
 
     @property
     def offset(self) -> int:
-        """The byte offset of the problem in the UTF-8 document (0-based)."""
+        """The byte offset of the problem in the document (0-based). A ``str`` counts as UTF-8."""
         return int(self.args[3])
 
 
