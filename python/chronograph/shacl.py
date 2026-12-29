@@ -29,7 +29,7 @@ from __future__ import annotations
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Literal, NamedTuple, NoReturn, TypedDict
+from typing import Literal, NamedTuple, NoReturn
 
 from chronograph._errors import InvalidValueError
 from chronograph._native import (
@@ -41,6 +41,7 @@ from chronograph._native import (
     _ShaclValidator,
     _watched,
 )
+from chronograph._types import ShaclStats
 from chronograph.ontology import Reasoner
 from chronograph.rdf import (
     Format,
@@ -117,23 +118,6 @@ class ValidationChanges:
     version_id: str
     added: tuple[ValidationResult, ...]
     removed: tuple[ValidationResult, ...]
-
-
-class ShaclStats(TypedDict):
-    """The counters of :attr:`Validator.stats`. ``inserted_results`` and ``removed_results`` are the
-    results that the version and the previous one do not have in common, as multisets."""
-
-    mode: Literal["build", "incremental", "rebuild"]
-    reason: str | None
-    version_steps: int
-    changed_triples: int
-    affected_focus_nodes: int
-    validated_focus_nodes: int
-    inserted_results: int
-    removed_results: int
-    search_steps: int
-    work: int
-    copied_blocks: int
 
 
 class Shapes:

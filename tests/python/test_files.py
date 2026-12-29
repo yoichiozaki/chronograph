@@ -781,7 +781,7 @@ class Files(unittest.TestCase):
         self.assertEqual(rdf.canonicalize(text, "jsonld", contexts=contexts), expected + "\n")
         initial = self.write("initial.json", '{"@vocab": "../"}')
         path = self.write("leo.jsonld", '{"@id":"leo","name":"Leo"}')
-        given = ["--base", "http://zoo/cats/", "--expand-context", initial]
+        given = ["--base", "http://zoo/cats/", "--expand-context", str(initial)]
         self.assertEqual(json.loads(run("text", "--context", *given, path)[0]), {"@id": "leo", "name": "Leo"})
 
     def test_wrong_options_for_json_ld_stop_the_command(self) -> None:
@@ -801,9 +801,9 @@ class Files(unittest.TestCase):
             (["--expand-context", str(broken)], "broken.json: "),
             (["--expand-context", str(wrong)], "wrong.json: RDF syntax error"),
         ):
-            for command, status in ((["text", path], 2), (["merge", path, path, path], 129)):
-                with self.subTest(given, command=command[0]):
-                    out, message = run(command[0], *given, *command[1:], status=status)
+            for command, files, status in (("text", 1, 2), ("merge", 3, 129)):
+                with self.subTest(given, command=command):
+                    out, message = run(command, *given, *[path] * files, status=status)
                     self.assertEqual((out, message[:7]), ("", "error: "))
                     self.assertIn(why, message)
         # They are for no file here.

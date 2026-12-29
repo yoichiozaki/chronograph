@@ -194,6 +194,14 @@ def _param(name: str, value: Param) -> tuple[str, str]:
     raise TypeError(f"no RDF term for a parameter value of type {type(value).__name__}")
 
 
+def _given(
+    params: Mapping[str, Param] | None, now: datetime.datetime | str | None
+) -> tuple[list[tuple[str, str]], str | None]:
+    """``params`` and ``now`` as the native functions take them."""
+    bindings = [_param(k, v) for k, v in rdf._entries("params", params)]
+    return bindings, now.isoformat() if isinstance(now, datetime.datetime) else now
+
+
 def query(
     snapshot: Snapshot,
     text: str,
@@ -247,9 +255,7 @@ def _query(
     service: Callable[[str, str], Solutions] | None,
     form: str | None,
 ) -> QueryResult:
-    bindings = [_param(k, v) for k, v in rdf._entries("params", params)]
-    if isinstance(now, datetime.datetime):
-        now = now.isoformat()
+    bindings, now = _given(params, now)
     _callable("service", service)
     kind, a, b = _sparql_query(snapshot, text, bindings, base, now, seed, max_solutions, service, form)
     if kind == "graph":
@@ -466,9 +472,7 @@ def standing_query(
     or a full scan above ``max_solutions``. :attr:`StandingQuery.stats` gives the reason.
     ``CONSTRUCT`` and ``DESCRIBE`` raise :class:`~chronograph.InvalidValueError`.
     """
-    bindings = [_param(k, v) for k, v in rdf._entries("params", params)]
-    if isinstance(now, datetime.datetime):
-        now = now.isoformat()
+    bindings, now = _given(params, now)
     return StandingQuery(_standing_sparql(snapshot, text, bindings, base, now, seed, max_solutions, policy))
 
 
@@ -496,9 +500,7 @@ def query_history(
     the commits have changed. Options and errors as for :func:`query`, also if it fails on one version only;
     :class:`~chronograph.LineageError` for a ``since`` that is not in the history of ``snapshot``.
     """
-    bindings = [_param(k, v) for k, v in rdf._entries("params", params)]
-    if isinstance(now, datetime.datetime):
-        now = now.isoformat()
+    bindings, now = _given(params, now)
     return _history(_sparql_query_history(snapshot, text, bindings, since, base, now, seed, max_solutions))
 
 
@@ -575,10 +577,11 @@ def update(
     :func:`chronograph.rdf.parse`, or a snapshot that holds RDF. Relative IRIs in the document are
     resolved against ``iri``, and its blank nodes are new ones, as in
     :func:`chronograph.rdf.append_into`. ``INTO GRAPH`` holds for the triples of its default graph; those
-    in named graphs stay there. The function must not use ``graph``, which the request has.
-    An exception of the function ends the request and comes out as it is; for ``LOAD SILENT`` it
-    counts as an empty document, and so does malformed data. Without a function ``LOAD`` is an error, and
-    ``LOAD SILENT`` does nothing.
+    in named graphs stay there. A document that needs more than that, such as the ``contexts`` of JSON-LD, is
+    read by the function: ``rdf.parse(data, "jsonld", base=iri, contexts=...)``. The function must not use
+    ``graph``, which the request has. An exception of the function ends the request and comes out as it is; for
+    ``LOAD SILENT`` it counts as an empty document, and so does malformed data. Without a function
+    ``LOAD`` is an error, and ``LOAD SILENT`` does nothing.
 
     ``service(iri, query)`` answers the ``SERVICE`` patterns of ``WHERE`` as for :func:`query`. An operation
     asks when its turn comes, with values of the workspace as the operations before it left it. This
@@ -587,9 +590,7 @@ def update(
     ``params`` takes the same values as :func:`query` and binds variables in every operation,
     including ``INSERT DATA`` and ``DELETE DATA``. A parameter naming a graph must be an IRI. Blank nodes in
     parameters refer to the workspace labels. Other options and errors as for :func:`query`."""
-    bindings = [_param(k, v) for k, v in rdf._entries("params", params)]
-    if isinstance(now, datetime.datetime):
-        now = now.isoformat()
+    bindings, now = _given(params, now)
     _callable("load", load)
     _callable("service", service)
     operations, deleted, inserted = _sparql_update(graph, text, bindings, base, now, seed, max_solutions, load, service)
