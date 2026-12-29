@@ -256,8 +256,8 @@ def storms(
     for share in (10, 30, 50, 70, 90):
         storm = past.branch()
         storm.remove_nodes(order[: len(order) * share // 100])
-        changed = before.diff(cg.sssp(storm.commit(f"{share} % gone"), source))
-        latencies = [changed.get(c.name, (0, 0)) for c in cities]
+        after = cg.sssp(storm.commit(f"{share} % gone"), source)
+        latencies = [(before.distance_to(c.name), after.distance_to(c.name)) for c in cities]
         lost = sum(new is None for _, new in latencies)
         extra = [new - old for old, new in latencies if old is not None and new is not None]
         yield share, lost, sum(extra) / max(1, len(extra)) / 1000
@@ -322,9 +322,8 @@ class OldTable:
 
 def over_ground(a: City, b: City) -> float:
     lat_a, lat_b, turn = (math.radians(x) for x in (a.latitude, b.latitude, a.longitude - b.longitude))
-    return EARTH_RADIUS * math.acos(
-        math.sin(lat_a) * math.sin(lat_b) + math.cos(lat_a) * math.cos(lat_b) * math.cos(turn)
-    )
+    cosine = math.sin(lat_a) * math.sin(lat_b) + math.cos(lat_a) * math.cos(lat_b) * math.cos(turn)
+    return EARTH_RADIUS * math.acos(max(-1.0, min(1.0, cosine)))  # rounding can lead just beyond 1
 
 
 def main(argv: list[str] | None = None) -> int:
