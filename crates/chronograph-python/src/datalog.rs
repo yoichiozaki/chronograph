@@ -117,16 +117,7 @@ fn to_pattern(pattern: &Bound<'_, PyAny>) -> PyResult<Vec<Option<Term>>> {
 /// Program errors are QuerySyntaxError with the position as a character index into the
 /// program (like query errors), named as Datalog errors.
 pub(crate) fn program_err(text: &str, e: core::Error) -> PyErr {
-    match e {
-        core::Error::QuerySyntax { message, position } => {
-            let at = text[..position.min(text.len())].chars().count();
-            exc::QuerySyntaxError::new_err((
-                format!("Datalog syntax error at position {at}: {message}"),
-                at,
-            ))
-        }
-        other => crate::to_py_err(other),
-    }
+    crate::query::error_in("Datalog", text, e)
 }
 
 /// Immutable materialization of a Datalog program on one version (see datalog()).

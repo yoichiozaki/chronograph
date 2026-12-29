@@ -11,25 +11,7 @@ use crate::cancel::{Compute, list};
 use crate::ontology::PyReasoner;
 use crate::rdf::{Document, GraphNames, JsonLdRead, graph_names, graphs_arg};
 use crate::standing::{History, history, snapshots};
-use crate::{IntoPyResult, PySnapshot, arg, cannot_pickle, parse_policy, to_py_err};
-
-mod exc {
-    pyo3::import_exception!(chronograph._errors, RdfSyntaxError);
-}
-
-/// Core errors as Python exceptions, with `RdfSyntaxError` for syntax errors of a document.
-fn shacl_err(e: core::Error) -> PyErr {
-    let message = e.to_string();
-    match e {
-        core::Error::RdfSyntax {
-            line,
-            column,
-            offset,
-            ..
-        } => exc::RdfSyntaxError::new_err((message, line, column, offset)),
-        other => to_py_err(other),
-    }
-}
+use crate::{IntoPyResult, PySnapshot, arg, cannot_pickle, parse_policy};
 
 /// Compiled SHACL shapes (see ``chronograph.shacl.Shapes``).
 #[pyclass(name = "_ShaclShapes", module = "chronograph._native", frozen)]
@@ -88,7 +70,7 @@ fn _shacl_shapes(
             };
             Shapes::from_dataset_graphs(&document.dataset(&options, ld)?, &graphs)
         })?
-        .map_err(shacl_err)?;
+        .py()?;
     Ok(PyShapes { inner })
 }
 

@@ -291,6 +291,34 @@ class Hierarchy(unittest.TestCase):
             with self.subTest(exc=repr(exc)):
                 self.assertIs(type(exc), TypeError)
 
+    def test_keys_and_names_say_what_they_are_for(self) -> None:
+        g = cg.Graph(directed=True, multigraph=True)
+        g.add_nodes(["a", "b"])
+        calls: dict[str, Callable[[], object]] = {
+            "parallel edge keys must be str, not int": lambda: g.add_parallel_edge("a", "b", key=1),  # type: ignore[arg-type]
+            "attribute keys must be str, not int": lambda: g.set_node_attributes({"a": {1: 2}}),  # type: ignore[dict-item]
+            "parameter names must be str, not int": lambda: cg.query(tokyo(), "MATCH (n) RETURN n", {1: 2}),  # type: ignore[dict-item]
+        }
+        for message, call in calls.items():
+            with self.subTest(message):
+                error = raised(call)
+                self.assertIs(type(error), TypeError)
+                self.assertEqual(str(error), message)
+
+    def test_syntax_errors_count_characters(self) -> None:
+        snapshot = tokyo()
+        for language, call in {
+            "query": lambda text: cg.query(snapshot, f"MATCH (n) WHERE n.x = '{text}' RETURN n ?"),
+            "Datalog": lambda text: cg.datalog(snapshot, f'p(X) :- node(X), X = "{text}" ?.'),
+        }.items():
+            ascii_error, other = (
+                raised(functools.partial(call, "xx")),
+                raised(functools.partial(call, "\u6771\U0001f5fc")),
+            )
+            assert isinstance(ascii_error, cg.QuerySyntaxError) and isinstance(other, cg.QuerySyntaxError)
+            self.assertEqual((str(other), other.position), (str(ascii_error), ascii_error.position))
+            self.assertTrue(str(other).startswith(f"{language} syntax error at position {other.position}: "), other)
+
     def test_unencodable_ids_raise_unicode_encode_error_in_membership_tests(self) -> None:
         # A str that cannot be encoded as UTF-8 is diagnosed by every membership test, on a
         # workspace and on its snapshot alike; `in` stays False for anything but a str.

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Literal, NoReturn, SupportsIndex
+from typing import TYPE_CHECKING, Literal, NoReturn, Self, SupportsIndex
 
 from chronograph._errors import _ExactPickle
 from chronograph._native import Snapshot, _datalog_history, _query_history, _standing_query, _StandingQuery
@@ -47,7 +47,23 @@ class QueryChanges:
     removed: QueryResult
 
 
-class StandingQuery:
+class _Standing:
+    """What the standing queries of both languages have in common: a copy is the object itself, and there are no
+    pickles."""
+
+    __slots__ = ()
+
+    def __copy__(self) -> Self:
+        return self
+
+    def __deepcopy__(self, memo: object) -> Self:
+        return self
+
+    def __reduce__(self) -> NoReturn:
+        raise TypeError("cannot pickle 'StandingQuery' object")
+
+
+class StandingQuery(_Standing):
     """A query maintained across versions (create one with :func:`standing_query`). Immutable:
     :meth:`at` returns a new standing query for a descendant version, and every version stays
     usable. Instances cannot be pickled."""
@@ -171,15 +187,6 @@ class StandingQuery:
     ) -> QueryChanges:
         columns = self.columns
         return QueryChanges(version, QueryResult(columns, tuple(added)), QueryResult(columns, tuple(removed)))
-
-    def __copy__(self) -> StandingQuery:
-        return self
-
-    def __deepcopy__(self, memo: object) -> StandingQuery:
-        return self
-
-    def __reduce__(self) -> NoReturn:
-        raise TypeError("cannot pickle 'StandingQuery' object")
 
     def __repr__(self) -> str:
         return (
