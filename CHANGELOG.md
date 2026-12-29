@@ -1235,7 +1235,9 @@ Versioned knowledge graphs, live queries and exact optimization
   before then. The six formats of RDF can be opened and saved (#832).
 - **Ontology Studio**: the engine runs in a worker, so a long computation can be stopped, and the history is restored. SPARQL
   queries can be watched like those in Cypher, *Over time* shows since when and until when each row of an answer was there, and
-  documents in all six formats can be imported and exported (#833).
+  documents in all six formats can be imported and exported (#833). SPARQL takes numbers and booleans as parameters, too. A watch can
+  be stopped whatever language the editor has, and be replaced with one click. An import says what it has left out, and results
+  with the severity `sh:Info` are no longer shown as violations (#907).
 - **Servers and remote repositories, second check**: `python -m chronograph serve` completes its requests on SIGTERM, Ctrl+Break and
   when the console is closed, too, and not only on Ctrl+C. A client begins with the address that has answered before, so
   `http://localhost` is no longer slow on Windows. A push whose answer was lost succeeds if its commit has arrived, also when

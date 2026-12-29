@@ -252,8 +252,8 @@ cases they touch). A new language is one more entry. The parameters of a query o
 read as exactly as the literals in its text: integers keep every digit, also beyond JavaScript's 2^53,
 `1.0` is a float, and a repeated name is an error. In SPARQL a parameter is an RDF term. `1` becomes
 an `xsd:integer`, `true` an `xsd:boolean` and `1.0` an `xsd:double`, as in Python (in the text of a SPARQL
-query `1.0` is an `xsd:decimal`, and `1.0E0` a double). A string is a node ID, so `"urn:x"` is a resource and `"\"text\""` a literal. `null`, lists and
-objects are refused.
+query `1.0` is an `xsd:decimal`, and `1.0E0` a double). A string is a node ID, so `"urn:x"` is a resource and
+`"\"text\""` a literal. `null`, lists and objects are refused.
 
 The examples about the alignment are about axioms from the clinic to the registry. In Cypher, an annotation is
 in one of two places, the edge of its triple or triples of a reifier. The first example is the standing query
