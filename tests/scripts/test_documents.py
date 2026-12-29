@@ -61,23 +61,23 @@ class Conformance(unittest.TestCase):
         listed = reasons.total()
         passing = scenarios - listed
 
-        found = re.findall(r"passes\s+(\d+) of its (\d+) scenarios and lists the (\d+)", release())
-        self.assertEqual(found, [(str(passing), str(scenarios), str(listed))])
+        found = re.findall(r"passes\s+([\d,]+) of its ([\d,]+) scenarios and lists the ([\d,]+)", release())
+        self.assertEqual(found, [(f"{passing:,}", f"{scenarios:,}", f"{listed:,}")])
         self.assertIn(f"`{place}`", release())
 
         section = page("docs/query.md").split("\n## Conformance\n")[1].split("\n## ")[0]
         for statement in (
             f"the {len(features)} feature files",
-            f"{scenarios} scenarios (",
-            f"{passing} pass. The other {listed} are\n",
+            f"{scenarios:,} scenarios (",
+            f"{passing:,} pass. The other {listed:,} are\n",
         ):
             self.assertIn(statement, section)
         rows = [int(count) for count in re.findall(r"^\| .* \| (\d+) \|$", section, re.MULTILINE)]
         self.assertEqual(sorted(rows), sorted(reasons.values()))
 
-        inventory = f"({scenarios} scenarios: {passing} pass, {listed} listed with reasons;"
+        inventory = f"({scenarios:,} scenarios: {passing:,} pass, {listed:,} listed with reasons;"
         self.assertIn(inventory, page("docs/verification.md"))
-        self.assertIn(f"{len(features)} files, {scenarios} scenarios", page(f"{place}/README.md"))
+        self.assertIn(f"{len(features)} files, {scenarios:,} scenarios", page(f"{place}/README.md"))
 
 
 class Decisions(unittest.TestCase):

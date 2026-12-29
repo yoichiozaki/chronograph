@@ -60,8 +60,9 @@ affected version or commit. You will get an acknowledgement as soon as possible.
   whatever it contains.
 - **Untrusted texts.** RDF documents (N-Triples, N-Quads, Turtle, TriG) and SHACL shapes, Cypher and
   SPARQL statements, Datalog programs and regular expressions are read by parsers of
-  `chronograph-core`. Nothing that a text names is fetched: SPARQL's `LOAD` and `SERVICE` are errors,
-  `FROM` names graphs of the snapshot, and `owl:imports` is not followed. A malformed text is an error
+  `chronograph-core`. Nothing that a text names is fetched: SPARQL's `LOAD` and `SERVICE` are errors
+  unless the caller hands over functions that answer them (next item), `FROM` names graphs of the
+  snapshot, and `owl:imports` is not followed. A malformed text is an error
   that says where or why, and a statement that fails changes nothing. Statements, rules and patterns that
   nest more than 128 levels deep are errors too (64 in RDF documents), and nothing else recurses on a
   text, so none can overflow the stack. A well-formed text can still ask for more work than you want to
@@ -72,6 +73,15 @@ affected version or commit. You will get an acknowledgement as soon as possible.
   queries in a shapes graph, which run without `max_solutions`), the algorithm library and the exact
   solvers have none: evaluate what strangers write in a process of its own, with limits on memory and
   time.
+- **Functions that answer `SERVICE` and `LOAD`.** With `service=` and `load=`
+  ([SPARQL](docs/sparql.md#other-endpoints-service)) the caller's function makes the request, and Chronograph
+  gives it the IRI as the text has it, unchecked. That IRI comes from the query or, for `SERVICE ?s`, from the
+  data. A server that runs queries of others must therefore not call every address, or a query reaches what only
+  the server can reach: `http://localhost/`, addresses of the internal network, the metadata service of a cloud,
+  `file:` (which `urllib` opens too). Compare the IRI with a list of known endpoints before a request goes out,
+  do not follow redirects to others, send no credentials to a service that they are not for, and set a time limit
+  and a limit for the size of an answer. A request also tells the service something: the text of the pattern and
+  the values of the data that are joined with it. What comes back is read like any other untrusted text.
 - **WebAssembly.** The module has no imports: it reaches no file, network or clock, only the requests
   that JavaScript passes in. A malformed request is an error that changes nothing. A trap (for example
   when memory runs out) leaves the instance unusable, so make a new one, and a long computation blocks

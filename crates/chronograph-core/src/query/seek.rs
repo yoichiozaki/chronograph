@@ -187,6 +187,7 @@ impl Planner<'_> {
                 node,
                 rel_slot,
                 node_slot,
+                ..
             } = step
             else {
                 break;
@@ -701,15 +702,18 @@ fn worthwhile(k: usize, nodes: usize, wanted: Option<usize>) -> bool {
 impl<'q> Access<'q> {
     /// The nodes that the pattern can start with, given the row on which the search starts;
     /// `None` if all nodes are to be tried. `wanted` is the number of rows after which the
-    /// search stops, if it is known.
+    /// search stops, if it is known. With `every_trail` no node is left out because of what lies
+    /// behind a variable-length relationship: that depends on the sizes of the graph, and so
+    /// would the number of trails.
     pub(crate) fn find<'a, G: GraphView>(
         &self,
         cx: &Cx<'a, G>,
         row: &Row,
         slots: &Slots,
         wanted: Option<usize>,
+        every_trail: bool,
     ) -> Option<Found<'a>> {
-        self.choose(cx, row, slots, wanted, None)
+        self.choose(cx, row, slots, wanted, every_trail, None)
     }
 
     /// [`Access::find`], which also tells `why` what it has decided.
@@ -719,6 +723,7 @@ impl<'q> Access<'q> {
         row: &Row,
         slots: &Slots,
         wanted: Option<usize>,
+        every_trail: bool,
         mut why: Option<&mut Choice>,
     ) -> Option<Found<'a>> {
         if let Some(why) = &mut why {
@@ -743,7 +748,8 @@ impl<'q> Access<'q> {
         }
         let passed = why.as_deref_mut().filter(|why| why.passed.is_none());
         let passed = passed.map(|why| &mut why.passed);
-        let back = (count > 1).then(|| self.back(cx, row, slots, count, wanted, passed));
+        let back =
+            (count > 1).then(|| self.back(cx, row, slots, count, wanted, every_trail, passed));
         let (found, way, left) = match back.flatten() {
             Some((nodes, way)) => {
                 let left = nodes.len();
@@ -769,6 +775,7 @@ impl<'q> Access<'q> {
 
     /// The nodes from which the pattern leads to a node that is bound or can be found, if that
     /// takes less work than trying `count` nodes. Otherwise `passed` is told the best way back.
+    #[allow(clippy::too_many_arguments)]
     fn back<G: GraphView>(
         &self,
         cx: &Cx<'_, G>,
@@ -776,6 +783,7 @@ impl<'q> Access<'q> {
         slots: &Slots,
         count: usize,
         wanted: Option<usize>,
+        every_trail: bool,
         passed: Option<&mut Option<(Way, usize)>>,
     ) -> Option<(Vec<u32>, Way)> {
         let view = cx.view;
@@ -785,6 +793,9 @@ impl<'q> Access<'q> {
         };
         let mut best: Option<(&Via<'q>, Narrowed<'_>, Way)> = None;
         for (i, via) in self.vias.iter().enumerate() {
+            if every_trail && via.rels.iter().any(|rel| rel.hops.is_some()) {
+                continue;
+            }
             let (found, by) = match &via.target {
                 Target::Bound(slot) => match row[*slot] {
                     Some(V::Node(v)) => (Narrowed::Nodes(vec![v]), 0),

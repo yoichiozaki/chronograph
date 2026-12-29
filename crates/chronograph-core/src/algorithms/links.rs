@@ -283,34 +283,78 @@ pub fn simrank_similarity_of(
     weighted: bool,
 ) -> Result<NodeMap<NodeMap<f64>>> {
     let g = snapshot.frozen();
-    let n = g.n();
     let asked = |id: Option<&str>| -> Result<std::ops::Range<usize>> {
         Ok(match id {
             Some(id) => {
                 let v = g.index(id)?;
                 v..v + 1
             }
-            None => 0..n,
+            None => 0..g.n(),
         })
     };
     let (rows, columns) = (asked(source)?, asked(target)?);
     check_probability("importance_factor", importance_factor)?;
     super::check_positive("tolerance", tolerance)?;
-    // A node without edges is similar to itself only.
+    let close = |old: f64, new: f64| (new - old).abs() <= tolerance * (1.0 + old.abs());
+    let found = simrank(
+        &g,
+        (rows.len(), columns.len()),
+        importance_factor,
+        max_iterations,
+        weighted,
+        close,
+    )?;
+    let found = found.ok_or(Error::NoConvergence(max_iterations))?;
+    let mut out = Large::new(NodeMap::new());
+    for u in rows {
+        let row = columns.clone().map(|v| (v, found.between(u, v)));
+        out.insert(g.id(u), to_map(&g, row));
+    }
+    Ok(out.into_inner())
+}
+
+/// What [`simrank`] finds: a matrix for the nodes that have edges.
+pub(super) struct Similarities {
+    /// The row of each node, `usize::MAX` without edges.
+    place: Vec<usize>,
+    rows: usize,
+    values: Vec<f64>,
+}
+
+impl Similarities {
+    /// A node without edges is similar to itself only.
+    pub(super) fn between(&self, u: usize, v: usize) -> f64 {
+        match (self.place[u], self.place[v]) {
+            _ if u == v => 1.0,
+            (usize::MAX, _) | (_, usize::MAX) => 0.0,
+            (a, b) => self.values[a * self.rows + b],
+        }
+    }
+}
+
+/// The similarities of [`simrank_similarity`], once `close` holds for every old and new value. None if
+/// that takes more iterations. There has to be memory for a result with as many rows and columns as
+/// `result` says, too.
+pub(super) fn simrank(
+    g: &Frozen,
+    result: (usize, usize),
+    importance_factor: f64,
+    max_iterations: u32,
+    weighted: bool,
+    close: impl Fn(f64, f64) -> bool,
+) -> Result<Option<Similarities>> {
+    let n = g.n();
     let active: Vec<usize> = (0..n).filter(|&v| g.degree(v) > 0).collect();
     let k = active.len();
     let mut place = vec![usize::MAX; n];
     for (i, &v) in active.iter().enumerate() {
         place[v] = i;
     }
-    let result = rows.len() as u128 * columns.len() as u128 * size_of::<(Arc<str>, f64)>() as u128;
+    let (rows, columns) = result;
+    let bytes = rows as u128 * columns as u128 * size_of::<(Arc<str>, f64)>() as u128;
     check_memory(
-        result.saturating_add(3 * size_of::<f64>() as u128 * k as u128 * k as u128),
-        format_args!(
-            "the similarity of {k} nodes with edges, for {} x {} pairs,",
-            rows.len(),
-            columns.len()
-        ),
+        bytes.saturating_add(3 * size_of::<f64>() as u128 * k as u128 * k as u128),
+        format_args!("the similarity of {k} nodes with edges, for {rows} x {columns} pairs,"),
     )?;
     // Normalized in-weights per active node: its in-neighbors and their shares.
     let shares: Vec<Vec<(usize, f64)>> = active
@@ -340,8 +384,11 @@ pub fn simrank_similarity_of(
     }
     let mut tmp = vec![0.0f64; k * k];
     let mut next = vec![0.0f64; k * k];
-    let mut converged = n == 0;
+    let mut settled = n == 0;
     for _ in 0..max_iterations {
+        if settled {
+            break;
+        }
         // tmp[a][v] = sum over b in I(v) of share(b) * sim[a][b]
         for a in 0..k {
             let row = &sim[a * k..(a + 1) * k];
@@ -363,29 +410,12 @@ pub fn simrank_similarity_of(
                 };
             }
         }
-        let close = next
-            .iter()
-            .zip(&sim)
-            .all(|(new, old)| (new - old).abs() <= tolerance * (1.0 + old.abs()));
+        settled = sim.iter().zip(&next).all(|(&old, &new)| close(old, new));
         std::mem::swap(&mut sim, &mut next);
-        if close {
-            converged = true;
-            break;
-        }
     }
-    if !converged {
-        return Err(Error::NoConvergence(max_iterations));
-    }
-    drop((tmp, next));
-    let similarity = |u: usize, v: usize| match (place[u], place[v]) {
-        _ if u == v => 1.0,
-        (usize::MAX, _) | (_, usize::MAX) => 0.0,
-        (a, b) => sim[a * k + b],
-    };
-    let mut out = Large::new(NodeMap::new());
-    for u in rows {
-        let row = columns.clone().map(|v| (v, similarity(u, v)));
-        out.insert(g.id(u), to_map(&g, row));
-    }
-    Ok(out.into_inner())
+    Ok(settled.then_some(Similarities {
+        place,
+        rows: k,
+        values: sim,
+    }))
 }

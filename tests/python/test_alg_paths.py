@@ -185,6 +185,30 @@ class ShortestPaths(OracleCase):
                 except nx.NetworkXNoPath:
                     want = []
                 self.assertEqual(got, want)
+                for limit in (0, 1, 3):
+                    self.assertEqual(alg.all_shortest_paths(s, src, dst, weighted=weighted, limit=limit), got[:limit])
+
+    def test_path_limits(self) -> None:
+        for seed, directed in itertools.product(SEEDS, (False, True)):
+            s, g = random_pair(seed, 9, 18, directed=directed, wmin=0, wmax=2)
+            targets = ["n00", "n03", "n08"]
+            paths = alg.all_simple_paths(s, "n00", targets, cutoff=5)
+            self.assertEqual(paths, list(nx.all_simple_paths(g, "n00", targets, cutoff=5)))
+            costs = [(path_cost(g, p, True), p) for p in nx.all_simple_paths(g, "n00", "n08")]
+            best = min((c for c, _ in costs), default=None)
+            shortest = alg.all_shortest_paths(s, "n00", "n08")
+            self.assertEqual(shortest, sorted(p for c, p in costs if c == best))
+            for limit in (0, 1, 3, 10):
+                self.assertEqual(alg.all_simple_paths(s, "n00", targets, cutoff=5, limit=limit), paths[:limit])
+                self.assertEqual(alg.all_shortest_paths(s, "n00", "n08", limit=limit), shortest[:limit])
+
+        # Two choices at each layer give 2**64 shortest paths, all simple.
+        layers = [[f"{i}a", f"{i}b"] for i in range(64)]
+        levels = [["s"], *layers, ["t"]]
+        s = cg.from_edges([(u, v, 1) for a, b in itertools.pairwise(levels) for u in a for v in b], directed=True)
+        want = [["s", *p, "t"] for p in itertools.islice(itertools.product(*layers), 10)]
+        self.assertEqual(alg.all_simple_paths(s, "s", "t", limit=10), want)
+        self.assertEqual(alg.all_shortest_paths(s, "s", "t", limit=10), want)
 
     def test_k_shortest_paths(self) -> None:
         for seed, directed, weighted in itertools.product(SEEDS, (False, True), (False, True)):

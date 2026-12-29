@@ -540,6 +540,7 @@ fn written(op: &Op) -> Slots {
                 match step {
                     Step::Join(a) | Step::LeftJoin(a, _) => slots.extend(written(a)),
                     Step::Minus(_) => {}
+                    Step::Service(_) => unreachable!("a standing query calls no service"),
                     Step::Extend(items) => slots.extend(items.iter().map(|(s, _)| *s)),
                 }
             }

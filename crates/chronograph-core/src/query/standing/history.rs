@@ -54,9 +54,9 @@ pub fn query_history(
     query_history_with(snapshot, text, params, since, &QueryOptions::default())
 }
 
-/// [`query_history`] with query options applied independently to each version. With a
-/// [`QueryOptions::max_rows`] limit every version is evaluated from scratch. An error in
-/// any one of them ends the call.
+/// [`query_history`] with query options applied independently to each version. Those on
+/// which a step has more complete rows than [`QueryOptions::max_rows`] are evaluated from scratch.
+/// An error in any one of them ends the call.
 pub fn query_history_with(
     snapshot: &Snapshot,
     text: &str,

@@ -383,6 +383,7 @@ await browserChecks(page, async (t) => {
   await show("curators");
   await click("undo");
   await show("alignment");
+  await until(`document.querySelector("#alignment .more ul")`, "annotations after the undo");
   const again = await further("alignment");
   check("an undo brings all of it back, and the row is still open", JSON.stringify(again) === JSON.stringify(unfolded[1]) && (await alert()) === "", `${JSON.stringify(again)} ${await alert()}`);
   await show("curators");

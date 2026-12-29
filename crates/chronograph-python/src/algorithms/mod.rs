@@ -213,7 +213,7 @@ pub(crate) fn group_refs(v: &[Vec<String>]) -> Vec<Vec<&str>> {
 }
 
 pub(crate) fn snapshot_result(inner: chronograph_core::Snapshot) -> PySnapshot {
-    PySnapshot { inner }
+    PySnapshot::from(inner)
 }
 
 /// Registers every algorithm function in the native module.

@@ -69,7 +69,8 @@ marked internal.
 | Rust (`chronograph-core`) | MSRV 1.88; development toolchain 1.100.1 | the job `gpu_msrv` of CI and every native job |
 | Operating systems | Linux (glibc, x86_64 and aarch64), Windows (x86_64), macOS (arm64) | CI |
 
-PyPy, CPython ≤ 3.10 and 32-bit platforms are not supported. A version or platform counts as
+Subinterpreters (including `concurrent.interpreters`), PyPy, CPython ≤ 3.10 and 32-bit platforms
+are not supported. A version or platform counts as
 supported only after CI ran the full installed test suite on it; [STATUS.md](../STATUS.md)
 records the runs.
 

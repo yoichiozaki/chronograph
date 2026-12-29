@@ -20,6 +20,10 @@ defaults and description of every public name:
 [typing](https://yoichiozaki.github.io/chronograph/docs/reference/typing.html). Every code block on
 this page runs in the test suite (`tests/python/test_docs.py`).
 
+For caches, `weakref.ref` works with graphs, snapshots, diffs, indexes (including both kinds of
+standing query), SHACL shapes and validators, ontology reasoners, local and remote repositories,
+repository servers and transactions.
+
 ## Building and editing: `Graph`
 
 `Graph(directed=True)` starts a new lineage with an empty workspace. `Snapshot.branch()` starts a
@@ -99,7 +103,7 @@ assert list(base) == base.nodes() and len(base) == 4 and base.weight("Tokyo", "O
 Nodes and edges carry versioned attributes: `bool`, 64-bit `int`, `float`, `str`, lists and
 dicts with `str` keys, nested at most 32 levels ([semantics](semantics.md#attributes)). An
 attribute is never `None` (remove it instead), so `None` always means *not set*; it is allowed
-inside lists and dicts.
+inside lists and dicts. An `array.array` is stored as a list of its elements, not as raw bytes.
 
 ```python
 tagged = base.branch()
@@ -127,7 +131,9 @@ except cg.AttributeNotFoundError as exc:
 ```
 
 Removing a node or edge removes its attributes. Weights stay separate from attributes: they are
-the exact integers the indexes use, while attributes hold free-form data.
+the exact integers the indexes use, while attributes hold free-form data. Weights, including
+`default_weight`, accept objects with `__index__` such as `numpy.int64` in `0..=2**64 - 1`.
+Neither `bool` nor a float (even `3.0`) is a weight.
 
 ## Multigraphs: parallel edges
 
@@ -276,7 +282,9 @@ assert cg.merge(*both, implied_nodes=True).nodes() == []    # and nothing uses i
 
 The same functions take `resolve=` for what is in conflict: `"ours"` (what is there already wins),
 `"theirs"` (the change wins), or a function that gets each `Conflict` and returns one of these,
-`conflict.settle(value)`, or `None` to leave it. A removal wins or loses as a whole
+`conflict.settle(value)`, or `None` to leave it. For a parallel edge, `conflict.settle` takes
+`{"attrs": ..., "weight": ...}`. Weights above `2**63 - 1` can be integers up to `2**64 - 1`
+or the decimal strings found in the records. A removal wins or loses as a whole
 ([semantics](semantics.md#settling-conflicts)):
 
 ```python
@@ -521,7 +529,9 @@ assert (wider.mode, wider.value, wider.stats["reused_cut"]) == ("incremental", 5
 Insertions are incremental under both policies; with `policy="dynamic"` removals (and, for flows,
 capacity decreases) are repaired too. Weights are ignored except by `max_flow`, where they are
 capacities (an undirected edge carries flow either way). See
-[semantics](semantics.md#analytics-indexes) for the exact rules and rebuild conditions.
+[semantics](semantics.md#analytics-indexes) for the exact rules and rebuild conditions. On some inputs,
+such as loops or a graph without nodes, a function of the library and the index for the same measure
+[differ](library.md#functions-and-indexes-of-the-same-measure).
 
 ### Minimum spanning forests
 
@@ -646,7 +656,8 @@ before rounding, even for integers outside the float range. Otherwise it reads t
 
 `linear_program` and `multicommodity_flow` return exact `Fraction`s with a checked certificate
 ([linear programs](linear-programming.md)); a `LinearProgram` can be changed and solved again from
-the basis of an earlier result.
+the basis of an earlier result. `verify` of a result checks it again, against a changed program or
+another version of the graph, and `max_pivots` limits the work.
 
 ```python
 from chronograph import algorithms as alg
@@ -667,6 +678,35 @@ try:
 except cg.NotConnectedError as exc:
     assert isinstance(exc, ValueError)
 ```
+
+For `all_simple_paths`, `all_shortest_paths`, `find_cliques` and `all_topological_sorts`,
+`limit` stops the search at a prefix of the sorted answers (`None` by default). To read
+more, double the limit and skip the prefix already seen. Each call restarts the search.
+For all-pairs shortest paths, pass blocks of source IDs instead: `sources` selects rows
+of `all_pairs_shortest_path`, `all_pairs_shortest_path_length`, `all_pairs_dijkstra_path_length`,
+`all_pairs_bellman_ford_path_length` and `johnson` without restricting destinations.
+
+```python
+seen, limit = 0, 2
+while True:
+    cliques = alg.find_cliques(kite, limit=limit)
+    for clique in cliques[seen:]:
+        assert clique
+    if len(cliques) < limit:
+        break
+    seen, limit = limit, 2 * limit
+
+nodes = kite.nodes()
+total = 0
+for start in range(0, len(nodes), 3):
+    rows = alg.all_pairs_dijkstra_path_length(kite, sources=nodes[start:start + 3])
+    total += sum(sum(row.values()) for row in rows.values())
+assert total > 0
+```
+
+`louvain_communities` and `leiden_communities` take `max_moves` (`None` by default).
+It counts local moves across levels, not visits or refinement. A further move raises
+`ConvergenceError` rather than returning a partial partition.
 
 ## Persistence and interoperability
 
@@ -704,6 +744,11 @@ convert in both directions
 `attributes=True` copies the other node and edge attributes (NumPy values become built-in values,
 `None` values are skipped); `to_networkx` always includes attributes, and `weight=None` leaves the
 weights out, for example when a float `weight` attribute travels as an attribute.
+
+Often neither is needed. The functions of NetworkX take a snapshot in the place of a graph
+(`nx.pagerank(base)`), and run natively on your own NetworkX graphs with `backend="chronograph"`
+([NetworkX backend](networkx.md)). For them, a snapshot has the methods `is_directed()` and
+`is_multigraph()`, which say the same as its properties `directed` and `multigraph`.
 
 ### Tables and data frames
 
@@ -793,7 +838,8 @@ assert [*zip(csr.rows, csr.indices)][0] == (1, 2)                    # the coord
 
 `cg.query(snapshot, text, params=None, *, max_rows=None)` runs a read-only query in a subset of openCypher
 (`MATCH`, `OPTIONAL MATCH`, `WHERE`, `WITH`, `UNWIND`, `RETURN`, `UNION`, `ORDER BY`, `SKIP`,
-`LIMIT`, aggregation, `CASE`, list comprehensions, pattern predicates, variable-length patterns;
+`LIMIT`, aggregation, `CASE`, list and pattern comprehensions, pattern predicates, variable-length patterns,
+named and shortest paths;
 see the [query language](query.md)) and returns a `QueryResult`.
 `cg.execute(graph, text, params=None, *, max_rows=None)` runs a statement on a `Graph` workspace that may also
 change it (`CREATE`, `MERGE`, `SET`, `REMOVE`, `DELETE`, `FOREACH`), atomically and
@@ -808,6 +854,15 @@ assert cg.query(base, "MATCH (a)-->(b)-->(c) RETURN count(*)").value() == 3
 work = base.branch()
 done = cg.execute(work, "MATCH (o) WHERE id(o) = 'Osaka' CREATE (o)-[:ROAD {weight: 1}]->(k {name: 'Kyoto'}) RETURN id(k)")
 assert done.value() == "4" and done.counters.edges_created == 1 and work.weight("Osaka", "4") == 1
+```
+
+A [path](query.md#paths) is a dict with its nodes and its relationships, and a pattern comprehension gives a list:
+
+```python
+way = cg.query(base, "MATCH p = shortestPath((a)-[*]->(b)) WHERE length(p) = 2 RETURN p ORDER BY p LIMIT 1").value()
+assert len(way["nodes"]) == 3 and way["relationships"] == [list(hop) for hop in zip(way["nodes"], way["nodes"][1:])]
+nexts = cg.query(base, "MATCH (a) WHERE id(a) = $a RETURN [(a)-->(b) | id(b)]", {"a": way["nodes"][0]}).value()
+assert way["nodes"][1] in nexts
 ```
 
 For both functions, `max_rows` bounds the rows of each step, including intermediate results
@@ -854,8 +909,9 @@ history = cg.query_history(closed.snapshot, triangles.text)
 assert [(span.row, span.until) for span in history.spans] == [((0,), closed.version_id), ((3,), None)]
 ```
 
-With a [row limit](standing-queries.md#row-limits), `standing_query` and `query_history` run the
-query from scratch on each version, applying `max_rows` separately to each. A failed `at` leaves
+A [row limit](standing-queries.md#row-limits) applies to each version separately. `standing_query` and
+`query_history` maintain the result while no step has more than `max_rows` complete rows, and evaluate
+the other versions from scratch. A failed `at` leaves
 the previous version usable. `with_policy` keeps the limit; `changes` can compare different limits.
 
 | Member | Description |
@@ -863,7 +919,7 @@ the previous version usable. `with_policy` keeps the limit; `changes` can compar
 | `standing_query(snapshot, text, params=None, *, policy="conservative", max_rows=None)` | Evaluate a query as a standing query (errors like `query`). |
 | `StandingQuery.result`, `.columns`, `len(sq)`, `.text`, `.params` | The result (a `QueryResult`, equal to `query` on the version, made anew on every access if it holds lists or dicts); its columns; its row count; the query. |
 | `StandingQuery.at(target)`, `.with_policy(policy)`, `.mode`, `.policy`, `.stats`, `.version_id`, `.snapshot` | As for the other indexes; `stats` adds `changed_nodes`, `changed_edges`, `seeds`, `delta_rows`, `added_rows`, `removed_rows`, `affected_groups` and `work`. |
-| `StandingQuery.maintained` | Whether `at` maintains the result incrementally (`False` for queries that standing queries evaluate from scratch on every version). |
+| `StandingQuery.maintained` | Whether `at` maintains the result incrementally (`False` for queries that standing queries evaluate from scratch on every version, and while a step has more than `max_rows` rows). |
 | `StandingQuery.changes(other)`, `.timeline(versions)` | The rows added and removed from this version's result to `other`'s (`IndexMismatchError` for another query), and along a sequence of versions: `QueryChanges` (frozen dataclass) with `version_id`, `added` and `removed` (`QueryResult`s). |
 | `query_history(snapshot, text, params=None, *, since=None, max_rows=None)` | The rows that a query has had along the history of `snapshot`, from the version `since` (its beginning if omitted): a `QueryHistory` with `columns`, `spans` and `stats`. Each `RowSpan` has the `row`, the versions `since` and `until` (`None`: it is still there), and their times `since_time` and `until_time` ([details](standing-queries.md#what-a-query-has-returned-query_history)). |
 
@@ -922,7 +978,7 @@ assert rdf.parse(rdf.serialize(flu, "nquads"), "nquads").content_digest() == flu
 | `rdf.parse_dataset(source, format=None, *, base=None, contexts=None, expand_context=None, rdf_direction=None, dropped="ignore")` | Quads as `Quad(subject, predicate, object, graph)` node IDs without a snapshot, in document order (JSON-LD: distinct, sorted). Blank nodes keep the document's labels; the others are `_:g0`, `_:g1`, ..., without the numbers the document uses. |
 | `rdf.load_into(graph, source, format=None, *, base=None, work_limit=None, contexts=None, expand_context=None, rdf_direction=None, dropped="ignore")` | Replace a directed multigraph workspace's content with a document, changing only what differs (one commit = the triple-level change). |
 | `rdf.append_into(graph, source, format=None, *, base=None, work_limit=None, contexts=None, expand_context=None, rdf_direction=None, dropped="ignore")` | Add a document to a directed multigraph workspace: the RDF merge, in which the document's blank nodes are new ones whatever their labels. All or nothing. |
-| `rdf.serialize(snapshot, format="turtle", *, prefixes=None, use_native_types=False, use_rdf_type=False, rdf_direction=None)` | Canonical N-Triples / N-Quads, readable Turtle / TriG / RDF/XML with `prefixes` added to `rdf.PREFIXES`, or expanded [JSON-LD](rdf.md#json-ld-11) with optional native numbers and booleans, ordinary `rdf:type` and a direction mapping. |
+| `rdf.serialize(snapshot, format="turtle", *, prefixes=None, context=None, contexts=None, compact_arrays=True, use_native_types=False, use_rdf_type=False, rdf_direction=None)` | Canonical N-Triples / N-Quads, readable Turtle / TriG / RDF/XML with `prefixes` added to `rdf.PREFIXES`, or [JSON-LD](rdf.md#json-ld-11) with optional native numbers and booleans, ordinary `rdf:type` and a direction mapping. JSON-LD is expanded by default. Supply `context` as a dictionary, list, JSON text or URL in `contexts` to compact it; `compact_arrays=False` keeps single values in arrays. |
 | `rdf.from_rdflib(graph, *, message="", work_limit=None)`, `rdf.to_rdflib(snapshot, *, dataset=False)` | The snapshot of an `rdflib.Graph` or `rdflib.Dataset`, as `parse` makes it of the same RDF; an `rdflib.Graph`, or with `dataset=True` an `rdflib.Dataset` with the named graphs, of what a snapshot holds ([details](rdf.md#rdflib-graphs)). |
 | `rdf.canonicalize(source, format=None, *, base=None, hash="sha256", work_limit=None, contexts=None, expand_context=None, rdf_direction=None, dropped="ignore")` | RDFC-1.0 canonical N-Quads of a snapshot or a document. |
 | `rdf.triples(snapshot, graph=None)`, `rdf.quads(snapshot)`, `rdf.graphs(snapshot)`, `rdf.edge_key(predicate, graph=None)` | Triples of the default or a named graph; all quads; named graph names (`InvalidValueError` if a parallel edge that they read is [no triple](rdf.md#the-mapping)); the key of a triple's parallel edge. |
@@ -1008,28 +1064,30 @@ update semantics.
 ```python
 from chronograph import sparql
 
-rows = sparql.query(flu, "SELECT ?cause { <http://ex/flu> <http://ex/causedBy> ?cause }")
+rows = sparql.select(flu, "SELECT ?cause { <http://ex/flu> <http://ex/causedBy> ?cause }")
 assert list(rows) == [{"cause": "http://ex/virus"}]
 work = flu.branch()
 assert sparql.update(work, "INSERT DATA { <http://ex/virus> a <http://ex/Pathogen> }").inserted == 1
 typed = work.commit("typed")
 watch = sparql.standing_query(flu, "ASK { ?x a <http://ex/Pathogen> }")
-assert watch.at(typed).result == sparql.query(typed, watch.text) is True
+assert watch.at(typed).result == sparql.ask(typed, watch.text) is True
 ```
 
 | Member | Description |
 |---|---|
-| `sparql.query(snapshot, text, params=None, *, base=None, now=None, seed=0, max_solutions=None)` | Run a query: `Solutions` (`SELECT`), `bool` (`ASK`) or `Triples` (`CONSTRUCT`, `DESCRIBE`). `params` binds variables to node IDs or Python values; `now` is `NOW()`, `seed` drives `RAND()` and UUIDs, `max_solutions` bounds intermediate results (`LimitExceededError`). |
+| `sparql.query(snapshot, text, params=None, *, base=None, now=None, seed=0, max_solutions=None, service=None)` | Run a query: `Solutions` (`SELECT`), `bool` (`ASK`) or `Triples` (`CONSTRUCT`, `DESCRIBE`). `params` binds variables to node IDs or Python values; `now` is `NOW()`, `seed` drives `RAND()` and UUIDs, `max_solutions` bounds intermediate results (`LimitExceededError`). `service` is a function that answers [`SERVICE`](sparql.md#other-endpoints-service): it gets the IRI and the text of a query and returns `Solutions`. |
+| `sparql.select`, `sparql.ask`, `sparql.construct` | Same arguments as `query`, but each returns only one type: `Solutions`, `bool` or `Triples`, respectively. Another query form raises `InvalidValueError`. Use `query` for `DESCRIBE`. |
 | `sparql.explain(snapshot, text, params=None, *, run=False, base=None, now=None, seed=0, max_solutions=None)` | How `query` answers `text`: a `cg.QueryPlan`, as from `cg.explain` ([slow queries](slow-queries.md)). |
 | `sparql.standing_query(snapshot, text, params=None, *, base=None, now=None, seed=0, max_solutions=None, policy="conservative")` | A [standing SELECT or ASK](sparql.md#standing-queries) with the same options. The dynamic policy also maintains removals. |
 | `sparql.StandingQuery.result`, `.variables`, `len(index)`, `.text`, `.params` | `Solutions` or `bool` as for `query`, variable names, row count (one or zero for `ASK`), query text and bindings as RDF node IDs. |
 | `.at(target)`, `.with_policy(policy)`, `.maintained`, `.mode`, `.stats`, `.policy`, `.version_id`, `.snapshot` | Move to a descendant, change policy, or inspect the current version. `stats` reports the work and the reason for any rebuild. |
 | `.changes(other)`, `.timeline(versions)` | A `sparql.QueryChanges` with `version_id`, `added` and `removed` (`Solutions`, multiset difference of the pages; one empty row represents true), or one per step. |
 | `sparql.query_history(snapshot, text, params=None, *, since=None, base=None, now=None, seed=0, max_solutions=None)` | The solutions that a query has had along the history of `snapshot`, with the versions and times in which they came and went: a `cg.QueryHistory` whose rows hold node IDs ([details](sparql.md#what-a-query-has-returned-query_history)). |
-| `sparql.update(graph, text, params=None, *, base=None, now=None, seed=0, max_solutions=None)` | Apply an [update request](sparql.md#updates) to a workspace, all or nothing: an `UpdateResult(operations, deleted, inserted)`. `params` takes the same values as for `query` and binds variables in every operation, including `INSERT DATA` and `DELETE DATA`. |
+| `sparql.update(graph, text, params=None, *, base=None, now=None, seed=0, max_solutions=None, load=None, service=None)` | Apply an [update request](sparql.md#updates) to a workspace, all or nothing: an `UpdateResult(operations, deleted, inserted)`. `params` takes the same values as for `query` and binds variables in every operation, including `INSERT DATA` and `DELETE DATA`. `load` is a function that gets the IRI of a [`LOAD`](sparql.md#loading-documents-load) and returns the document, `(data, format)` or a snapshot. `service` as for `query`. |
 | `Solutions.variables`, `.rows`, `.column(variable)`, `.value()`, iteration | Projected variables; rows of node IDs (`None` when unbound); one column (`NotFoundError` for another name); the only value (`InvalidValueError` unless there is one row and one variable); one dict per row. |
 | `Solutions.to_json()`, `.to_xml()`, `.to_csv()`, `.to_tsv()` | The document in one of the [results formats](sparql.md#results-formats). `InvalidValueError` from `to_xml` for control characters, which XML 1.0 cannot write. |
 | `Triples.triples`, `.to_snapshot(message="")`, `.serialize(format="turtle", *, prefixes=None)` | `rdf.Triple`s of node IDs; the root snapshot of a new lineage holding them; an RDF document. |
+| `sparql.read_results(data, format)` | The `Solutions` or `bool` of a document in the JSON, XML or TSV [results format](sparql.md#reading-results), text or bytes, for example the answer of an endpoint. `RdfSyntaxError` for malformed data, `InvalidValueError` for CSV, which has no types. |
 | `sparql.to_json(result)`, `sparql.to_xml(result)` | A `SELECT` or `ASK` result in the SPARQL 1.1 Query Results JSON Format or the SPARQL Query Results XML Format. |
 
 ## Repositories: durable, shared histories
@@ -1061,6 +1119,7 @@ with tempfile.TemporaryDirectory() as tmp:
     tip = reader.checkout("main")
     assert tip.has_node("Kyoto") and tip.edge_attr("Tokyo", "Osaka", "tolls") == 1
     assert [c.message for c in reader.log(tip.commit_id)] == ["baseline", "Kyoto", "toll"]
+    assert [c.message for c in reader.log(tip.commit_id, limit=2)] == ["toll", "Kyoto"]
 
     mirror = repo.clone_to(Path(tmp) / "mirror")               # replication: push/fetch/pull
     work = mirror.checkout("main").branch()
@@ -1098,16 +1157,17 @@ with tempfile.TemporaryDirectory() as tmp:
 
 | Member | Description |
 |---|---|
-| `Repository(path, *, lock_timeout=10.0)`, `Repository.init(path, *, lock_timeout=10.0)` | Open an existing repository; create one (or open the one there). `path`, `lock_timeout` are properties. |
+| `Repository(path, *, lock_timeout=10.0)`, `Repository.init(path, *, lock_timeout=10.0)` | Open an existing repository; create one (or open the one there). `path`, `lock_timeout` are properties. The timeout in seconds must satisfy `0 <= lock_timeout < 2**64`. |
 | `store(snapshot)`, `load(commit_id)`, `commit_id in repo` | Store a history, with those of merged versions (returns the commit ID); load a version, verifying every object that is read (what the handle remembers comes from memory). |
-| `log(commit_id)`, `is_ancestor(ancestor, descendant)` | `CommitInfo` records (`commit_id`, `parent`, `merged`, `message`, `timestamp`) of the whole history, oldest first, what was merged included; whether the history of one stored commit holds another ([histories](semantics.md#repositories)). |
+| `log(commit_id, *, limit=None)` | `CommitInfo` records (`commit_id`, `parent`, `merged`, `message`, `timestamp`) including merged commits. Without a limit, the whole history, oldest first. With a nonnegative limit, read and check only up to that many commits, newest first (nearest by number of links, parent before the version merged). |
+| `is_ancestor(ancestor, descendant)` | Whether the history of one stored commit holds another ([histories](semantics.md#repositories)). |
 | `refs()`, `get_ref(name)`, `checkout(name)` | `{name: commit_id}`; one ref (`None` if absent); its version. |
 | `update_ref(name, commit_id, *, expected)` | Compare-and-swap (`commit_id=None` deletes); `RefConflictError` if the ref does not hold `expected`. Names that differ only in letter case cannot coexist (`InvalidValueError`). |
 | `publish(name, snapshot, *, base, implied_nodes=False, resolve=None, check=None)` | Store and move the ref from `base`; replays the snapshot's own commits on a moved tip (concurrent changes combine like `merge`; for RDF, pass `implied_nodes=True`). `resolve` [settles conflicts](semantics.md#settling-conflicts), and `check(version)` sees each version before it becomes the tip and can refuse it ([checks](semantics.md#repositories)). `RefConflictError` if the ref was deleted meanwhile. |
 | `update(name, edit)` | `edit(tip) -> Snapshot`, re-run when the ref moved meanwhile: serializable updates. |
 | `transaction(name, *, message="", timestamp=None, directed=None, multigraph=None, implied_nodes=False, resolve=None, check=None)` | Context manager yielding a `Graph` at the tip; commits and publishes on a normal exit (`.snapshot` is the result), with `resolve` and `check` as for `publish`. `directed` and `multigraph` choose the graph for a ref that does not exist yet. |
 | `push(remote, name)`, `fetch(remote, name)`, `pull(remote, name)`, `clone_to(path)`, `Repository.clone_from(remote, path, *, lock_timeout=10.0)` | Replication with another `Repository` or a `RemoteRepository`, fast-forward only (`NotFastForwardError`: merge or rebase, publish, push again). Cloning into a repository that exists checks every ref before it moves the first ([details](semantics.md#repositories)). |
-| `serve(host="127.0.0.1", port=0, *, token=None, read_token=None)` | Serve the repository over HTTP from background threads; returns a `RepositoryServer`. `read_token` allows reading only; `GET /healthz` tells without a token whether the server is ready. |
+| `serve(host="127.0.0.1", port=0, *, token=None, read_token=None)` | Serve the repository over HTTP from background threads; returns a `RepositoryServer`. The host must not be empty. `read_token` allows reading only; `GET /healthz` tells without a token whether the server is ready. |
 | `gc(*, keep_commits=(), min_age_seconds=3600.0, dry_run=False)` | Delete the commits that no ref reaches, while others go on reading and writing. Returns a `GcReport`: `removed` (commit IDs), `freed_bytes`, `reachable`, `recent`, `temporary_files`, `dry_run` ([what stays](semantics.md#garbage-collection)). |
 | `compact_ref(name, *, keep_last=0)` | Shorten the history of a ref to a root and the last `keep_last` commits, which get new commit IDs; returns the new tip. |
 | `forget()` | Drop the versions the handle remembers (it continues their lineages when loading). |
@@ -1123,8 +1183,10 @@ connections), `drain(timeout=30.0)` (stops, then waits for the requests being ex
 whether they all completed) and `wait(timeout=None)` (returns whether the server stopped; Ctrl+C
 interrupts it) and stops when a `with` block ends. On a server machine,
 `CHRONOGRAPH_TOKEN=... python -m chronograph serve /data/graphs --host 0.0.0.0 --port 9000` serves
-a repository until interrupted, then completes the requests in progress (`--init` creates it; the
-first output line is the URL). It refuses to start (status 2) when `--token-env` names a variable
+a repository (`--init` creates it; the first output line is the URL). On Ctrl+C, SIGTERM or,
+on Windows, Ctrl+Break or console close, it waits up to 30 seconds for requests in progress
+to finish. Windows may end the process sooner on console close.
+It refuses to start (status 2) when `--token-env` names a variable
 that is not set, when the token is empty, and on addresses that other machines can reach when there
 is no token, unless `--allow-no-token` is given. `python -m chronograph gc /data/graphs` deletes
 the commits that no ref reaches, also while the server runs; `--dry-run` only says what it would
@@ -1163,9 +1225,9 @@ built-in exception that matches, if there is one:
 | `MergeConflictError` | `ValueError` | conflicting change set or merge | `.conflicts` |
 | `ReplayConflictError` | `ValueError` | a commit that does not apply during `rebase` or `amend` (a `MergeConflictError`) | `.version_id`, `.conflicts` |
 | `NotConnectedError` | `ValueError` | an algorithm-library measure that needs a connected (strongly connected) graph | |
-| `ConvergenceError` | `RuntimeError` | an iteration of the algorithm library that misses its tolerance within `max_iter` | `.iterations` |
+| `ConvergenceError` | `RuntimeError` | an iteration of the algorithm library that misses its tolerance within `max_iter`, a PageRank index build that cannot certify its tolerance, an exact optimization that needs more than `max_pivots`, or a community search that needs more than `max_moves` | `.iterations` (the limit; for a PageRank index, the pushes) |
 | `LimitExceededError` | `OverflowError` | weight above `2**64 - 1`, attribute integer or timestamp outside 64 bits, any numeric argument outside the range of its type (a negative size, limit or `seed`, a `port` above 65,535, an `int` too large for a `float`), distance or size overflow, too many IDs, RDF canonicalization past its work limit, a dense matrix that does not fit into memory, a transfer of more than 2²⁴ commits between repositories | |
-| `RepositoryError` | `OSError` | a path that is not a repository, a file-system failure, an unreachable `RemoteRepository` or a wrong token | |
+| `RepositoryError` | `OSError` | a path that is not a repository, a file-system failure, an unreachable `RemoteRepository` or a wrong token | `errno` when the OS supplies an error code |
 | `RepositoryLockedError` | `TimeoutError` | a ref lock held longer than `lock_timeout` (a `RepositoryError`) | |
 | `CommitNotFoundError`, `RefNotFoundError` | `KeyError` | a commit or ref the repository does not have | `.commit_id` / `.name` |
 | `RefConflictError` | `ValueError` | a ref compare-and-swap whose expectation failed | `.name`, `.expected`, `.actual` |
@@ -1195,8 +1257,8 @@ annotations need: the literal types of arguments and results (`Policy`, `Directi
 `ColoringStrategy`, `TspMethod`, ...), a `TypedDict` for the `stats` of every index and exact solver
 (`PathsStats`, `FlowStats`, `DatalogStats`, ...), the steps of an explanation (`DatalogStep`) and the
 tables that `from_arrow` reads (`ArrowStream`). The annotation of a number says what can stand for it: an
-object with `__index__` where it is `SupportsIndex`, as for sizes, seeds and positions, one with
-`__float__` as well where it is `FloatInput`, and nothing else where it is `int`, as for weights. So the
+object with `__index__` where it is `SupportsIndex`, as for sizes, seeds, positions and weights, one with
+`__float__` as well where it is `FloatInput`, and nothing else where it is `int`. So the
 numbers of NumPy pass a type checker wherever the library takes them. What it returns is an
 `int`, a `float` or a `Fraction`.
 `import chronograph` does not import it. `cg.AttrValue` / `cg.AttrInput` describe attribute values as

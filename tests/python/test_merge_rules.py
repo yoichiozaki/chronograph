@@ -170,6 +170,12 @@ class Rules(unittest.TestCase):
             return conflict.settle({"weight": conflict.ours["weight"], "attrs": conflict.theirs["attrs"]})
 
         self.assertEqual(cg.merge(ours, theirs, resolve=both).parallel_edge("a", "b", "x"), (6, {"line": "tram"}))
+        merged = cg.merge(ours, theirs, resolve=lambda c: c.settle({"weight": 2**63, "attrs": {}}))
+        self.assertEqual(merged.parallel_edge("a", "b", "x"), (2**63, {}))
+        with self.assertRaisesRegex(cg.LimitExceededError, "2\\*\\*64"):
+            cg.merge(ours, theirs, resolve=lambda c: c.settle({"weight": 2**64, "attrs": {}}))
+        with self.assertRaisesRegex(cg.LimitExceededError, "2\\*\\*63"):
+            cg.merge(ours, theirs, resolve=lambda c: c.settle({"weight": 1, "attrs": {"weight": 2**63}}))
         with self.assertRaisesRegex(cg.InvalidValueError, "a parallel edge is a map"):
             cg.merge(ours, theirs, resolve=lambda c: c.settle(6))
 

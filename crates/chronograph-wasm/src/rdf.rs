@@ -125,19 +125,22 @@ fn context_text(value: &Json, what: &str, initial: bool) -> Result<String, ApiEr
     Ok(text)
 }
 
-fn direction(a: &Args) -> Result<Option<RdfDirection>, ApiError> {
-    Ok(a.opt_str("rdf_direction")?
-        .map(RdfDirection::parse)
-        .transpose()?)
-}
-
 fn jsonld(a: &Args) -> Result<JsonLd, ApiError> {
-    let mut options = JsonLd {
+    Ok(JsonLd {
         expand_context: a
             .opt("expand_context")
             .map(|v| context_text(v, "expand_context", true))
             .transpose()?,
-        rdf_direction: direction(a)?,
+        ..jsonld_options(a)?
+    })
+}
+
+fn jsonld_options(a: &Args) -> Result<JsonLd, ApiError> {
+    let mut options = JsonLd {
+        rdf_direction: a
+            .opt_str("rdf_direction")?
+            .map(RdfDirection::parse)
+            .transpose()?,
         ..JsonLd::default()
     };
     if let Some(value) = a.opt("contexts") {
@@ -251,13 +254,19 @@ pub(crate) fn run(
                 prefixes.insert(prefix, namespace)?;
             }
             let data = if format == Format::JsonLd {
-                JsonLd {
+                let options = JsonLd {
                     use_native_types: a.bool_or("use_native_types", false)?,
                     use_rdf_type: a.bool_or("use_rdf_type", false)?,
-                    rdf_direction: direction(a)?,
-                    ..JsonLd::default()
-                }
-                .serialize(&s)?
+                    context: a
+                        .opt("context")
+                        .map(|v| context_text(v, "context", true))
+                        .transpose()?,
+                    compact_arrays: Some(a.bool_or("compact_arrays", true)?),
+                    ..jsonld_options(a)?
+                };
+                options
+                    .serialize(&s)
+                    .map_err(|e| rdf_error(options.context.as_deref().unwrap_or_default(), e))?
             } else {
                 rdf::serialize(&s, format, &prefixes)?
             };

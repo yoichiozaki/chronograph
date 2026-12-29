@@ -7,7 +7,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
 
 use crate::attrs::{to_value, value_to_py};
-use crate::cancel::{Compute, Objects};
+use crate::cancel::{Compute, Objects, sequence};
 use crate::{IntoPyResult, PySnapshot, arg, cannot_pickle, exc, parse_policy, type_name};
 
 pub(crate) fn datalog_stats<'py>(
@@ -89,14 +89,8 @@ fn to_term(obj: &Bound<'_, PyAny>, objects: &Objects) -> PyResult<Term> {
 }
 
 fn to_fact(fact: &Bound<'_, PyAny>) -> PyResult<Vec<Term>> {
-    if fact.is_instance_of::<PyString>() {
-        return Err(PyTypeError::new_err(
-            "a fact is a sequence of values (a tuple), not a str",
-        ));
-    }
     let (mut out, objects) = (Vec::new(), Objects::default());
-    let mut items = fact.try_iter()?;
-    while let Some(item) = objects.read(fact.py(), &mut items)? {
+    for item in sequence(fact, "a fact is a sequence of values (a tuple)")? {
         out.push(to_term(&item?, &objects)?);
     }
     Ok(out)
@@ -134,9 +128,7 @@ impl PyDatalog {
     /// The snapshot this index describes.
     #[getter]
     fn snapshot(&self) -> PySnapshot {
-        PySnapshot {
-            inner: self.inner.snapshot().clone(),
-        }
+        PySnapshot::from(self.inner.snapshot().clone())
     }
 
     /// The program's text.

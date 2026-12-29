@@ -92,6 +92,11 @@ fn hash<H: Hasher>(v: &V, state: &mut H) {
             state.write_u32(*a);
             state.write_u32(*b);
         }
+        V::Path(path) => {
+            state.write_u8(10);
+            path.nodes.hash(state);
+            path.edges.hash(state);
+        }
     }
 }
 

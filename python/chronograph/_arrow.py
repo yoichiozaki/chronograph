@@ -686,7 +686,7 @@ def from_arrow(
     id: str = "id",
     directed: bool = True,
     multigraph: bool = False,
-    default_weight: int = 1,
+    default_weight: SupportsIndex = 1,
     message: str = "",
     timestamp: SupportsIndex | None = None,
 ) -> Snapshot:
@@ -739,14 +739,28 @@ def from_arrow(
     used = [("source", source), ("target", target), ("weight", weight), ("key", key if multigraph else None)]
     _distinct(used)
     pyarrow = _pyarrow("from_arrow")
-    edge_table = _Table(pyarrow, "edges", edges, [(a, name, a in ("weight", "key")) for a, name in used])
-    # A parallel edge keeps its attributes in one of the edge between its ends, two levels down.
-    edge_table.check_attributes(len(used), _interop._MAX_DEPTH - (2 if multigraph else 0))
+
+    def checked_edges(data: ArrowStream) -> _Table:
+        table = _Table(pyarrow, "edges", data, [(a, name, a in ("weight", "key")) for a, name in used])
+        # A parallel edge keeps its attributes in one of the edge between its ends, two levels down.
+        table.check_attributes(len(used), _interop._MAX_DEPTH - (2 if multigraph else 0))
+        return table
+
+    # DuckDB allows only one open result per connection. Check both schemas before reading
+    # any rows, but leave the edge query itself until the nodes have been read.
+    relation = getattr(sys.modules.get("duckdb"), "DuckDBPyRelation", ())
+    if isinstance(edges, relation) and isinstance(nodes, relation):
+        checked_edges(edges.limit(0)).reader.close()
+        edge_table = None
+    else:
+        edge_table = checked_edges(edges)
     if nodes is not None:
         node_table = _Table(pyarrow, "nodes", nodes, [("id", id, False)])
         node_table.check_attributes(1, _interop._MAX_DEPTH)
         for first, parts in node_table.batches():
             _arrow_add_nodes(graph, first, node_table.names, parts)
+    if edge_table is None:
+        edge_table = checked_edges(edges)
     for first, parts in edge_table.batches():
         _arrow_add_edges(graph, first, edge_table.names, parts, default_weight)
     return graph.commit(message, timestamp=timestamp)

@@ -70,6 +70,7 @@ GROUPS = [
         "Graphs and algorithms",
         [
             ("docs/library.md", "Algorithm library"),
+            ("docs/networkx.md", "NetworkX backend"),
             ("docs/algorithms.md", "Incremental indexes"),
             ("docs/linear-programming.md", "Linear programs"),
             ("docs/gpu.md", "GPU"),
@@ -144,6 +145,7 @@ PAGES = {
     "docs/alternatives.md": "docs/alternatives.html",
     "docs/python-api.md": "docs/python-api.html",
     "docs/library.md": "docs/library.html",
+    "docs/networkx.md": "docs/networkx.html",
     "docs/linear-programming.md": "docs/linear-programming.html",
     "docs/query.md": "docs/query.html",
     "docs/standing-queries.md": "docs/standing-queries.html",
@@ -268,7 +270,7 @@ def engine_notices() -> str:
     for name, (source, copyright_line) in sorted(STD_CRATES.items()):
         title = f"{name} (a dependency of the Rust standard library)"
         parts.append(notices.section(title, "MIT OR Apache-2.0", source, f"{copyright_line}\n\n{mit}"))
-    parts.append(notices.unicode_section())
+    parts += [notices.unicode_section(), notices.networkx_section()]
     return "\n".join(parts)
 
 

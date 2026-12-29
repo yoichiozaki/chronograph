@@ -105,19 +105,36 @@ git config merge.chronograph.driver "python -m chronograph merge --shapes shapes
    statement stays as it was written, with its comments. Only one that both sides have changed is written anew;
 4. the whole graph written anew, with the prefixes of the files.
 
-RDF/XML and JSON-LD have no statements of their own in the text, so the third one is left out for them. A file
-that a program has written, in RDF/XML for example, loses nothing by that. JSON-LD does: what is written anew is
-its expanded form, without the context. So the configuration above uses the merge for the one and not for the other.
+RDF/XML and JSON-LD have no statements of their own in the text, so the third one is left out for them.
 A snapshot file keeps the message and the timestamp of the current branch.
 
 If one of the files is no graph, because of a syntax error, say, Git's own merge of the lines is used, with its
 markers. Any other error, such as shapes that cannot be read, stops the merge.
 
+### JSON-LD
+
+When `merge` has to write the whole graph anew, it uses the **top-level `@context` of the current file**.
+Try `python -m chronograph text --context zoo.jsonld` to see how that file would look after such a rewrite.
+Without a common context (for example, an array of nodes with their own contexts), both commands write
+expanded JSON-LD. If the context itself needs `--base`, the writer puts that IRI first in the context
+as `@base`. Neither command fetches contexts from the network.
+
+Keeping the context does not keep the layout. We tried the W3C `compact/*-out.jsonld` files with a top-level
+`@context` and an HTTP(S) `@id` that names a subject, readable without a base or dropped statements. Each
+branch added a link at the end of the same object (`urn:left` to `urn:a`, `urn:right` to `urn:b`), so Git
+could not merge the lines. All 48 merges gave the expected RDF, but **none kept the original formatting**.
+Ignoring whitespace and object key order, only `0009`, `0013`, `0024`, `0025`, `0043`, `di06`, `la01`,
+`m011`, `m012`, `p001`, `p002` and `r002` changed just the two properties. In `0011` the embedded node
+became a separate node in `@graph`; in `0012` the boolean and integer became typed strings.
+
+For files a program writes and reads as RDF, set `*.jsonld merge=chronograph diff=chronograph` if a rewrite
+is acceptable. For hand-edited files we recommend only the diff, as above.
+
 ## The commands
 
 | Command | |
 |---|---|
-| `text [--compact] FILE` | Prints the graph with a line per statement, in a fixed order. For a snapshot file, a line per node and edge. `--compact` shortens IRIs with the prefixes of the file. A file that is no graph is printed as it is, with the reason on the standard error. |
+| `text [--compact \| --context] FILE` | Prints the graph with a line per statement, in a fixed order. For a snapshot file, a line per node and edge. `--compact` shortens IRIs with the prefixes of the file. `--context` writes [JSON-LD](#json-ld) instead. A file that is no graph is printed as it is, with the reason on the standard error. |
 | `diff OLD NEW` | Prints the lines of `text` that only one of the two files has. |
 | `merge [-p] [--ours \| --theirs \| --union] [--shapes FILE] [--path NAME] CURRENT BASE OTHER` | Merges what `OTHER` has changed since `BASE` into `CURRENT`, or prints the result with `-p`. The exit status is the number of conflicts, at most 127, and 129 if the command failed. `--path` is the name for messages and for the format, as Git gives the command files with other names. |
 

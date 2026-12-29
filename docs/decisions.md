@@ -3510,8 +3510,8 @@ order.
      about it, and what is gained here. Three steps, in this order:
      - **A survey of some eighty tools** (29 December 2026: documentation, source code, package indexes), which asked in
        both directions. What users of those tools would miss here became issues and is there now: rules for conflicts
-       (#717), checks before a branch moves (#718), histories of answers (#719), a backend of NetworkX (#720, in a
-       pull request of its own), arrays (#721), RDF/XML (#722), JSON-LD (#723), standing SPARQL queries (#724), and graphs in Git (#725). What stays
+       (#717), checks before a branch moves (#718), histories of answers (#719), a backend of NetworkX (#720),
+       arrays (#721), RDF/XML (#722), JSON-LD (#723), standing SPARQL queries (#724), and graphs in Git (#725). What stays
        missing is on [the page](alternatives.md#what-others-do-better) with the tools that have it: SQL, data beyond
        memory, clusters, hosted reviews, OWL 2 DL, integer programs, full-text and vector search.
      - **What may be said about others.** Everything that the page says about another tool has a source, or it runs:
@@ -3598,9 +3598,69 @@ order.
      - Rejected: evaluating the query at the times where a fact has changed, which needs an analysis of the query for every
        language and is the same as the above for a join; and intervals of validity in the storage, which every version
        would pay for.
-
-<!-- -->
-
+117. **Code for NetworkX runs on Chronograph, with the results of NetworkX (0.5, #720).** Whoever has code for
+     NetworkX had to convert graphs, rename functions and accept other ties to use the library. Now the package is a
+     backend of NetworkX: 247 functions of NetworkX 3.7 (242 of 3.6.1) run natively in code that does not change
+     ([page](networkx.md)), and a version is a graph for all of them.
+     - **The same result includes the order.** The library goes through nodes and neighbors by ID, so that a result
+       does not depend on how a graph came about. In NetworkX it does: a node lists its neighbors in the order in
+       which their edges came, and that decides which of two shortest paths, which component first, which topological
+       order. Naming the nodes by their places with zeros in front keeps the order of the nodes, but not that of the
+       neighbors. So there are two ways. What does not depend on the order of neighbors runs in
+       `chronograph.algorithms`, on a version that is made of the converted lists. Everything else runs in a new
+       module of the core, `algorithms::ordered`, which takes neighbor lists as they are and makes the choices of
+       NetworkX. It also takes costs that are signed, floats or both, without rounding a whole number.
+     - **What is not equal is not offered.** Of 311 functions of the library with a namesake in NetworkX, 196 are
+       offered. The others draw random numbers, choose by the order of a set, approximate, or make a graph, which
+       takes most of the time whoever does it. The page names every one with its reason, and a test compares the page
+       with what is registered. (The other 51 functions that are offered have no namesake in the library.)
+     - **Refused with a reason, never bent.** NetworkX asks before a call whether the backend can take its arguments.
+       The backend says no, and why, for weights that are neither `int` nor `float`, for whole numbers that a float
+       would round where NetworkX calculates with floats, for classes of graphs with an adjacency of their own, and
+       for graphs in which an edge has other attributes at its two ends. Then NetworkX runs the call itself or raises.
+     - **A version needs no wrapper.** The dispatcher of NetworkX asks an argument for `__networkx_backend__`,
+       `is_directed()` and `is_multigraph()`, and `Snapshot` has them now. The library keeps the adjacency of a
+       version in dense rows for all of its functions, and these are read where they are. For a function that the
+       backend lacks, NetworkX gets a graph that is kept with the Python object of the version, where the garbage
+       collector sees it. Functions change their argument for a moment, and what they return can share parts with it,
+       so this graph is compared with the version before it is used again.
+     - **No stale answer.** NetworkX keeps a conversion with the graph and drops it at every change that it knows of.
+       Four cases needed care. Views do not learn that their graph has changed, so they are converted at every call.
+       `remove_node_attributes` and `remove_edge_attributes` of NetworkX 3.6 do not tell anybody; the backend makes
+       them. A conversion that was interrupted counts as impossible from then on; the backend forgets that. And copies
+       and pickles of a graph would take the conversion with them; it turns into nothing there.
+     - **`import networkx` stays light.** NetworkX calls the function behind `networkx.backend_info` at every import,
+       and to import anything from `chronograph` loads the native module. So the description is a package of its own,
+       `_chronograph_networkx`, in the same wheel, which imports nothing. An import of NetworkX takes 89.8 ms with it
+       and 87.9 ms without (medians of 41 in turn); the package alone takes 0.2 ms.
+     - **`should_run` says no where a conversion does not pay.** NetworkX asks when it has the choice
+       (`backend_priority`). Every function was timed with graphs of 25, 250 and 2,500 nodes. One that needs more than
+       five calls to make up for the conversion stands in a list: 19 that NetworkX does sooner than any call of a
+       backend, 18 that are worth it only if the graph is converted already, 43 searches that are worth it from 250
+       nodes on, and 5 that NumPy and SciPy do sooner. The first list went by judgment, and had 13.
+     - **Tests.** Every offered function is called with and without the backend for random graphs of every kind, as a
+       graph and as a version, with wrong arguments, too. Longer comparisons, with up to 6,000 graphs for each
+       function, found what the 120 of the tests had missed: ties that the rounding of floats decides (the votes of
+       `voterank`, simple paths of the same length), and weights that are all 0 or add up to 0. Tests without NumPy
+       found two functions for which NetworkX has two methods with different results, of which it takes one if SciPy
+       is installed. These are repaired or left to NetworkX, and have tests. Since then the backend agrees in 5.9
+       million calls with NetworkX 3.7 and in 1.9 million with 3.6.1, all of them (same run as below). NetworkX's own
+       tests run with the backend: 9,127 pass, 60 are skipped and 741 fail as NetworkX expects. Without the backend it
+       is the same but for two tests, which have to fail and stand in a file with the reason. If NetworkX may not take
+       the place of the backend, 5,291 of these tests end early, because they call a function that the backend lacks
+       or with arguments that it refuses. That says nothing more and takes longer, so CI does not do it
+       (`--only-native` lists what is missed).
+     - **What it gives.** With 100,000 edges, NetworkX, the first call and the next one take: `connected_components`
+       23.7 ms, 23.1 ms, 1.55 ms; `pagerank` 130 ms, 49.3 ms, 4.75 ms; `clustering` 424 ms, 51.8 ms, 10.1 ms;
+       `betweenness_centrality` with 100 sources 10.5 s, 124 ms, 99.2 ms ([run
+       52431062777](https://github.com/yoichiozaki/chronograph/actions/runs/52431062777): Intel(R) Xeon(R) 6975P-C, 4
+       threads; `scripts/bench_networkx.py`).
+     - Rejected: a wrapper around a version (one more class to know, and `Snapshot` can do it); only the library with
+       padded IDs (other paths, trees and orders than NetworkX); the results of the library where NetworkX's differ by
+       a tie (nobody could switch the backend on for a whole program); a copy of Python's random numbers for the
+       functions with a seed (they would have to draw in the same order as NetworkX's loops for ever); graphs of
+       NetworkX as results, except for trees and the like (to build them takes longer than to compute them); settings
+       of our own.
 118. **Arrays are copied out of the view that the library runs on (0.5, #721).** `to_csr` gives a version to SciPy, igraph,
      rustworkx, NetworKit and whatever else computes on arrays ([recipes](recipes.md#hand-a-version-to-scipy-igraph-rustworkx-or-networkit)).
      - **Plain memory, no dependency.** The arrays are read-only `memoryview` objects, which NumPy reads in place. NumPy and
@@ -3860,3 +3920,48 @@ order.
      goes to `main` in one pull request with all required checks. What it costs: if a check fails, one has to find out which
      of the changes it was. So far the message of the failing test said so. Rejected: fewer checks for small changes, because
      several of the small ones had broken something far away.
+130. **What people miss first (0.5, #831 to #834, #839 to #841, #843, #854).** After looking for mistakes, the same models wrote down what
+     somebody misses who comes from another tool. Where a choice was open, we took these ways:
+     - **Cypher does what the TCK says, and rounds once.** `^` always gives a float and goes from the left (`2 ^ 3 ^ 2` is `64.0`), and a
+       sign binds tighter (`-3 ^ 2` is `9.0`). `stDev` and `stDevP` are computed exactly and rounded at the end, as `avg` is, so they do
+       not depend on the order of the rows. The trigonometric functions and `^` are made of basic operations in
+       `algorithms::portable`, because an answer has to have the same bits on Windows, Linux, macOS and in a browser. (The `pow` of
+       MinGW is wrong by up to a hundred units in the last place.)
+     - **`max_rows` counts what each step gives**, not the sum of all, and only rows that somebody needed: a query that stops early
+       because of its `LIMIT` does not fail for what it never looked for. That is what `max_solutions` means in SPARQL.
+     - **The parameters of an update stand everywhere**, also in `INSERT DATA`, where the standard allows no variables. There they are
+       not variables but values, and the text without them is refused as before. Otherwise everybody would write texts by hand, with
+       the quotation marks of others in them.
+     - **`YEAR` and its neighbors answer for a date.** The standard knows them for `xsd:dateTime` only and wants an error for `xsd:date`.
+       rdflib and Oxigraph answer as we do now, and nobody can want the error.
+     - **Readers stay silent about what they leave out, unless they are asked.** JSON-LD and RDF/XML define that a name without a
+       meaning gives no triple, so it is no mistake of the document. `dropped=` gives a report of the first hundred and the number of
+       all, or an error. The command line, which people read, always says it.
+     - **A weight takes what has `__index__`**, as sizes and seeds do. `True` and `3.0` stay errors, because each of them is more often a
+       mistake than a weight.
+     - **A page that computes for long has its engine in a worker**, and to stop a call means to end the worker. The next one gets the
+       same versions by the requests that made them. A snapshot file would not do: it has no history, so merges, differences and names
+       of versions would be others.
+131. **What people miss first, second part (0.5, #842, #858 to #861, #863, #870, #889).**
+     - **`SERVICE` and `LOAD` call a function of the caller.** Chronograph opens no connection, so that the text of a query can never
+       make a server ask another one. The function gets the query for the service with the values that are bound already as `VALUES`,
+       for a hundred solutions at a time: one request for each solution would be slow, and one for all could be too long.
+     - **A standing query with `max_rows` counts every row of a step**, also those that a fresh query does not reach because a `LIMIT`
+       stops it. As long as none is beyond the limit, no fresh query can fail, and the result is maintained; otherwise a fresh query
+       decides. How many rows a fresh query sees depends on the order in which it searches, and an update does not know that order.
+     - **What checks a flow shares nothing with what finds it**, and it looks at the flow before the certificate. So the error tells
+       "no longer possible" from "no longer proved to be the best".
+     - **Budgets count steps and not time**: pivots (`max_pivots`) and moves (`max_moves`). Their number is the same on every machine.
+     - **`limit` gives the first answers in the order of the IDs.** The search for all cliques begins with a pivot and does not find
+       them in that order. With a limit it goes through the nodes in their order and leaves out a branch only if a node that was
+       excluded is adjacent to all that is left. In the worst case that takes longer than the search for all, but not usually: with
+       100 nodes and 98 percent of the edges, the first thousand cliques took 0.06 seconds, and all of them more than 30.
+     - **A path is a map of IDs, and shortest paths come before `WHERE`.** Results have nodes as IDs and relationships as pairs of IDs,
+       and paths follow that. Of several shortest paths, `shortestPath` takes the first by ID. To search on for a longer path that
+       satisfies any condition can take exponential time; `WHERE` with a pattern of variable length does that for whoever wants it.
+     - **Compact JSON-LD is read again before it is returned.** A context can give a name another meaning than the writer chose it for.
+       So the writer compares what a reader gets with what it had, and where these differ, it writes the nodes in full below the
+       context. That costs the time of reading once more, and nothing is lost, whatever the context is.
+     - **A rooted branching may leave nodes out, a rooted arborescence may not** (`NotConnectedError`), as their names say.
+     - **Where an order counts, a mapping, a set and a text are errors.** Python goes through all of them, and so
+       `linear_program({0: 3, 1: 2}, ...)` optimized the keys. A generator is still fine, since whoever writes one gives it an order.

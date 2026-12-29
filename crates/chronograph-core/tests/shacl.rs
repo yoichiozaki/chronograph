@@ -2608,6 +2608,10 @@ fn queries_may_have_the_syntax_of_sparql_1_2() {
             "assigns the pre-bound",
         ),
         (
+            "SELECT $this { $this ex:p ?o SERVICE ex:s { ?s ?p ?o } }",
+            "SERVICE",
+        ),
+        (
             "SELECT $this { $this ex:p ?o SERVICE SILENT ex:s { ?s ?p ?o } }",
             "SERVICE",
         ),

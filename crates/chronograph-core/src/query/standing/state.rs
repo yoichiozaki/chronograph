@@ -24,7 +24,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use super::super::analysis::has_aggregate;
-use super::super::eval::{Cx, Members, Scope};
+use super::super::eval::{Cx, Members, Scope, path_value};
 use super::super::exec::{ProjectOp, Row};
 use super::super::syntax::Expr;
 use super::super::value::{Key, Slots, V, cmp_total, err, truth};
@@ -315,6 +315,7 @@ pub(crate) fn strict(a: &V, b: &V) -> Ordering {
             V::Map(_) => 6,
             V::Node(_) => 7,
             V::Edge(..) => 8,
+            V::Path(_) => 9,
         }
     }
     match (a, b) {
@@ -337,6 +338,7 @@ pub(crate) fn strict(a: &V, b: &V) -> Ordering {
         }
         (V::Node(x), V::Node(y)) => x.cmp(y),
         (V::Edge(a1, b1), V::Edge(a2, b2)) => (a1, b1).cmp(&(a2, b2)),
+        (V::Path(x), V::Path(y)) => (&x.nodes, &x.edges).cmp(&(&y.nodes, &y.edges)),
         _ => rank(a).cmp(&rank(b)),
     }
 }
@@ -404,6 +406,7 @@ pub(crate) fn output(v: &V, names: &NamesView) -> Value {
         )),
         V::Node(n) => Value::Str(names.arc(*n)),
         V::Edge(u, w) => Value::from(vec![Value::Str(names.arc(*u)), Value::Str(names.arc(*w))]),
+        V::Path(path) => path_value(path, |n| names.arc(n)),
     }
 }
 

@@ -9,9 +9,9 @@ use super::lists::{ListSet, Side};
 use super::matcher::Condition;
 use super::syntax::{BinOp, Expr, Nth, Quantifier};
 use super::value::{
-    Key, Shared, Slots, V, among, attrs_map, bool_or_null, cmp_total, cmp_with, combined, decides,
-    decimal_to_int, deviation, equal, err, float_to_int, has_label, labels, mean, negated, related,
-    sum, truth,
+    Key, Shared, Slots, Trail, V, among, attrs_map, bool_or_null, cmp_total, cmp_with, combined,
+    decides, decimal_to_int, deviation, equal, err, float_to_int, has_label, labels, mean, negated,
+    related, sum, truth,
 };
 use super::view::GraphView;
 use crate::algorithms::portable;
@@ -179,6 +179,19 @@ impl<'e> Operands<'e> {
     }
 }
 
+/// A path as a query returns it: `{"nodes": [...], "relationships": [[u, v], ...]}`, with the ID that
+/// `id` gives for each node.
+pub(crate) fn path_value(path: &Trail, id: impl Fn(u32) -> Arc<str>) -> Value {
+    let nodes: Vec<Value> = path.nodes.iter().map(|&n| Value::Str(id(n))).collect();
+    let edges = path.edges.iter();
+    let edges: Vec<Value> = edges
+        .map(|&(u, w)| Value::from(vec![Value::Str(id(u)), Value::Str(id(w))]))
+        .collect();
+    let entries = [("nodes", nodes), ("relationships", edges)];
+    let entries = entries.map(|(key, items)| (Arc::from(key), Value::from(items)));
+    Value::Map(Arc::new(entries.into_iter().collect()))
+}
+
 /// `x[from..to]` on values.
 #[inline(never)]
 fn sliced(x: V, from: Option<V>, to: Option<V>) -> Result<V> {
@@ -252,6 +265,7 @@ impl<'a, G: GraphView> Cx<'a, G> {
                 Value::Str(self.view.id(*u).clone()),
                 Value::Str(self.view.id(*w).clone()),
             ]),
+            V::Path(path) => path_value(path, |n| self.view.id(n).clone()),
         }
     }
 
@@ -290,6 +304,7 @@ impl<'a, G: GraphView> Cx<'a, G> {
             Expr::ListComp { .. } => self.comprehension(e, scope, group),
             Expr::Quantified { .. } => self.quantified(e, scope, group),
             Expr::Exists(k, _) => self.exists(k.0, scope),
+            Expr::Collect(k, _) => self.collect(k.0, scope),
         }
     }
 
@@ -724,6 +739,11 @@ impl<'a, G: GraphView> Cx<'a, G> {
     }
 
     #[inline(never)]
+    fn collect(&self, k: usize, scope: &Scope<'_>) -> Result<V> {
+        super::exec::collect(self, k, scope)
+    }
+
+    #[inline(never)]
     fn function(&self, name: &str, args: Vec<V>) -> Result<V> {
         let arity = |n: usize| -> Result<()> {
             if args.len() == n {
@@ -827,6 +847,18 @@ impl<'a, G: GraphView> Cx<'a, G> {
                 let weight = g.weight(u, w);
                 V::Int(i64::try_from(weight).map_err(|_| err("weight() above 2**63 - 1"))?)
             }
+            "nodes" | "relationships" => match x {
+                V::Path(path) if name == "nodes" => {
+                    V::List(path.nodes.iter().map(|&n| V::Node(n)).collect())
+                }
+                V::Path(path) => V::List(path.edges.iter().map(|&(a, b)| V::Edge(a, b)).collect()),
+                other => {
+                    return Err(err(format!(
+                        "{name}() needs a path, got a {}",
+                        other.type_name()
+                    )));
+                }
+            },
             "startnode" => V::Node(edge(x)?.0),
             "endnode" => V::Node(edge(x)?.1),
             "type" => {
@@ -874,6 +906,7 @@ impl<'a, G: GraphView> Cx<'a, G> {
                 V::List(items) => V::Int(items.len() as i64),
                 V::Str(s) => V::Int(s.chars().count() as i64),
                 V::Map(m) => V::Int(m.len() as i64),
+                V::Path(path) if name == "length" => V::Int(path.edges.len() as i64),
                 other => {
                     return Err(err(format!(
                         "{name}() needs a list, a string or a map, got a {}",

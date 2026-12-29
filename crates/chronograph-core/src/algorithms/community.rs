@@ -329,10 +329,38 @@ impl Level {
     }
 }
 
+/// Counts only changes of community during local moving, across all levels.
+pub(super) struct MoveBudget {
+    limit: Option<u32>,
+    used: u32,
+}
+
+impl MoveBudget {
+    pub(super) fn new(limit: Option<u32>) -> Self {
+        Self { limit, used: 0 }
+    }
+
+    pub(super) fn take(&mut self) -> Result<()> {
+        if let Some(limit) = self.limit {
+            if self.used == limit {
+                return Err(Error::NoConvergence(limit));
+            }
+            self.used += 1;
+        }
+        Ok(())
+    }
+}
+
 /// One Louvain level (NetworkX's `_one_level`): moves nodes, in a random order, to the
 /// neighboring community with the largest positive modularity gain until no move helps.
 /// Returns the community of every node (renumbered `0..k`), `k`, and whether anything moved.
-fn one_level(level: &Level, m: f64, resolution: f64, rng: &mut Rng) -> (Vec<usize>, usize, bool) {
+fn one_level(
+    level: &Level,
+    m: f64,
+    resolution: f64,
+    rng: &mut Rng,
+    budget: &mut MoveBudget,
+) -> Result<(Vec<usize>, usize, bool)> {
     let n = level.n();
     let mut node2com: Vec<usize> = (0..n).collect();
     let (outd, ind) = level.degrees();
@@ -348,7 +376,7 @@ fn one_level(level: &Level, m: f64, resolution: f64, rng: &mut Rng) -> (Vec<usiz
     let mut weights = Tally::new(n);
     let ticker = Ticker::new();
     loop {
-        let mut moves = 0;
+        let mut moved = false;
         for &u in &order {
             ticker.tick_by(1 + nbrs[u].len() / 64);
             let current = node2com[u];
@@ -386,12 +414,13 @@ fn one_level(level: &Level, m: f64, resolution: f64, rng: &mut Rng) -> (Vec<usiz
                 stot_out[target] += outd[u];
             }
             if target != current {
+                budget.take()?;
                 node2com[u] = target;
-                moves += 1;
+                moved = true;
                 improvement = true;
             }
         }
-        if moves == 0 {
+        if !moved {
             break;
         }
     }
@@ -404,7 +433,7 @@ fn one_level(level: &Level, m: f64, resolution: f64, rng: &mut Rng) -> (Vec<usiz
             *renumber.entry(c).or_insert(next)
         })
         .collect();
-    (com, renumber.len(), improvement)
+    Ok((com, renumber.len(), improvement))
 }
 
 /// Louvain community detection (Blondel et al., as in NetworkX): local moving in a random
@@ -417,6 +446,19 @@ pub fn louvain_communities(
     threshold: f64,
     seed: u64,
     weighted: bool,
+) -> Result<Groups> {
+    louvain_communities_with_max_moves(snapshot, resolution, threshold, seed, weighted, None)
+}
+
+/// Like [`louvain_communities`], but returns [`Error::NoConvergence`] if more than
+/// `max_moves` local changes of community are needed across all levels (`None`: unlimited).
+pub fn louvain_communities_with_max_moves(
+    snapshot: &Snapshot,
+    resolution: f64,
+    threshold: f64,
+    seed: u64,
+    weighted: bool,
+    max_moves: Option<u32>,
 ) -> Result<Groups> {
     let g = snapshot.frozen();
     check_resolution(resolution)?;
@@ -444,8 +486,9 @@ pub fn louvain_communities(
     let mut members: Vec<Vec<usize>> = singletons;
     let identity: Vec<usize> = (0..n).collect();
     let mut modularity = modularity_of(&g, &identity, n, resolution, weighted);
+    let mut budget = MoveBudget::new(max_moves);
     loop {
-        let (com, k, improved) = one_level(&level, m, resolution, &mut rng);
+        let (com, k, improved) = one_level(&level, m, resolution, &mut rng, &mut budget)?;
         if !improved {
             break;
         }
@@ -487,6 +530,22 @@ pub fn greedy_modularity_communities(
     best_n: Option<usize>,
     weighted: bool,
 ) -> Result<Groups> {
+    let groups = merged_by_modularity(snapshot, resolution, cutoff, best_n, weighted, true)?;
+    let groups = groups.into_iter().filter(|c| !c.is_empty()).collect();
+    Ok(to_groups(&snapshot.frozen(), groups))
+}
+
+/// The communities of [`greedy_modularity_communities`], each at the place of the node that the others have
+/// joined. The other places are empty. Without `unite`, there are more than `best_n` if no two of them are
+/// adjacent.
+pub(super) fn merged_by_modularity(
+    snapshot: &Snapshot,
+    resolution: f64,
+    cutoff: usize,
+    best_n: Option<usize>,
+    weighted: bool,
+    unite: bool,
+) -> Result<Vec<Vec<usize>>> {
     let g = snapshot.frozen();
     require_undirected(&g)?;
     check_resolution(resolution)?;
@@ -494,7 +553,7 @@ pub fn greedy_modularity_communities(
     let mut members: Vec<Vec<usize>> = (0..n).map(|v| vec![v]).collect();
     let edges = g.edge_list();
     if edges.is_empty() {
-        return Ok(to_groups(&g, members));
+        return Ok(members);
     }
     if !(1..=n).contains(&cutoff) {
         return Err(Error::InvalidArgument(format!(
@@ -525,10 +584,10 @@ pub fn greedy_modularity_communities(
         degree[v] += x;
     }
     if total == 0 {
-        return Ok(to_groups(&g, members));
+        return Ok(members);
     }
     if best_n == 1 {
-        return Ok(to_groups(&g, vec![(0..n).collect()]));
+        return Ok(vec![(0..n).collect()]);
     }
     let q0 = 1.0 / total as f64;
     let mut a: Vec<f64> = degree.iter().map(|&d| d as f64 * q0 * 0.5).collect();
@@ -579,7 +638,7 @@ pub fn greedy_modularity_communities(
         let Some((gain, i, j)) = best else {
             // No two communities are adjacent: unite the largest ones (ties: lower node first)
             // until `best_n` remain.
-            if count > best_n {
+            if unite && count > best_n {
                 let mut order: Vec<usize> = (0..n).filter(|&v| alive[v]).collect();
                 order.sort_by_key(|&v| std::cmp::Reverse(members[v].len()));
                 let mut united = Vec::new();
@@ -634,10 +693,7 @@ pub fn greedy_modularity_communities(
         members[j].extend(moved);
         count -= 1;
     }
-    Ok(to_groups(
-        &g,
-        members.into_iter().filter(|c| !c.is_empty()).collect(),
-    ))
+    Ok(members)
 }
 
 /// Semi-synchronous label propagation (Cordasco and Gargano, as NetworkX's

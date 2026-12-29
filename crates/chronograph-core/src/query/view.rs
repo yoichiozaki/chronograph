@@ -362,10 +362,7 @@ impl GraphView for StateView {
     fn find(&self, id: &str) -> Option<u32> {
         match &self.way {
             Way::Dense(g) => g.find(id).map(|v| v as u32),
-            Way::Handles(_) => {
-                let h = self.lineage.symbols.lookup(id);
-                h.filter(|&h| self.state.contains(h))
-            }
+            Way::Handles(_) => self.state.find(&self.lineage.symbols, id),
         }
     }
 

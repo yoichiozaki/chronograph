@@ -5,6 +5,7 @@ updates, transactions, replication, garbage collection, corruption detection and
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
 import http.server
 import io
@@ -371,6 +372,17 @@ class Merges(RepoTest):
         mine.add_edge("a", "b", 1)
         other.add_edge("b", "c", 1)
         return base, mine.commit("ours"), other.commit("theirs")
+
+    def test_a_limited_log_lists_the_nearest_commits_first(self) -> None:
+        _, ours, theirs = self.branches()
+        repo = self.repo()
+        tip = repo.store(cg.merge(ours, theirs, "merge"))
+        self.assertEqual(repo.log(tip, limit=0), [])
+        self.assertEqual([c.message for c in repo.log(tip, limit=2)], ["merge", "ours"])
+        self.assertEqual([c.message for c in repo.log(tip, limit=10)], ["merge", "ours", "theirs", "base"])
+        self.assertEqual([c.message for c in repo.log(tip, limit=None)], ["base", "ours", "theirs", "merge"])
+        with self.assertRaises(cg.LimitExceededError):
+            repo.log(tip, limit=-1)
 
     def test_merged_commits_can_be_reverted_after_a_reload(self) -> None:
         base, ours, theirs = self.branches()
@@ -1086,6 +1098,31 @@ class Replication(RepoTest):
 
 
 class RemoteReplication(RepoTest):
+    def test_return_from_repository_contexts(self) -> None:
+        repo = self.repo()
+
+        def add_node() -> str:
+            with repo.serve() as server, repo.transaction("main") as graph:
+                graph.add_node(server.url)
+                return server.url
+
+        url = add_node()
+        self.assertTrue(repo.checkout("main").has_node(url))
+
+    def test_empty_host(self) -> None:
+        with self.assertRaisesRegex(cg.InvalidValueError, "host"):
+            self.repo().serve("")
+
+    def test_command_line_reports_resolution_failure(self) -> None:
+        with (
+            mock.patch.dict(os.environ, clear=True),
+            mock.patch.object(socket, "getaddrinfo", side_effect=socket.gaierror("unknown host")),
+            contextlib.redirect_stderr(io.StringIO()) as err,
+        ):
+            self.assertEqual(command_line.main(["serve", "r", "--host", "no.such.host.invalid"]), 2)
+        self.assertIn("unknown host", err.getvalue())
+        self.assertNotIn("token", err.getvalue())
+
     def test_replication_over_http(self) -> None:
         origin = self.repo("origin")
         g = cg.Graph()
@@ -1338,7 +1375,8 @@ class RemoteReplication(RepoTest):
         class Server:
             url = "http://stand-in"
 
-            def wait(self) -> None: ...
+            def wait(self, timeout: float) -> bool:
+                return True
 
             def drain(self, timeout: float) -> bool:
                 return True
@@ -1403,6 +1441,12 @@ class RemoteReplication(RepoTest):
         self.assertEqual(stop.exception.code, 2)
 
     def test_interrupted_command_line_completes_requests_in_progress(self) -> None:
+        self._interrupt_server("SIGINT")
+
+    def test_terminating_command_line_completes_requests_in_progress(self) -> None:
+        self._interrupt_server("SIGBREAK" if sys.platform == "win32" else "SIGTERM")
+
+    def _interrupt_server(self, interrupt: str) -> None:
         origin = self.repo("origin")
         g = cg.Graph()
         g.add_node("a")
@@ -1412,11 +1456,12 @@ class RemoteReplication(RepoTest):
             w.add_node("b")
         new = local.get_ref("main")
         # The child runs the command line in its main thread. Once a push waits inside the server
-        # for a ref lock held by "another writer", Ctrl+C interrupts `wait()`; the lock is
+        # for a ref lock held by "another writer", a signal interrupts `wait()`; the lock is
         # released only afterwards, so the push completes only if the command line drains.
         script = textwrap.dedent(
             """
             import _thread
+            import signal
             import socket
             import sys
             import threading
@@ -1448,7 +1493,10 @@ class RemoteReplication(RepoTest):
                 while new not in origin:
                     time.sleep(0.01)
                 time.sleep(1.5)
-                _thread.interrupt_main()
+                if sys.argv[3] == "SIGINT":
+                    _thread.interrupt_main()
+                else:
+                    signal.raise_signal(getattr(signal, sys.argv[3]))
                 time.sleep(1.5)
                 lock.unlink()
 
@@ -1463,7 +1511,7 @@ class RemoteReplication(RepoTest):
             """
         )
         child = subprocess.run(
-            [*PYTHON, "-I", "-c", script, str(origin.path), str(local.path)],
+            [*PYTHON, "-I", "-c", script, str(origin.path), str(local.path), interrupt],
             capture_output=True,
             encoding="utf-8",
             timeout=120,
@@ -1975,6 +2023,7 @@ class Failures(RepoTest):
         with self.assertRaises(cg.RepositoryError) as caught:
             cg.Repository(self.root / "missing")
         self.assertIsInstance(caught.exception, OSError)
+        self.assertEqual(caught.exception.errno, errno.ENOENT)
         self.assertIn("missing", str(caught.exception))
         repo = self.repo(lock_timeout=0.05)
         self.assertEqual(repo.lock_timeout, 0.05)
@@ -1989,6 +2038,8 @@ class Failures(RepoTest):
         for bad in [-1.0, float("nan"), float("inf")]:
             with self.subTest(timeout=bad), self.assertRaises(cg.InvalidValueError):
                 cg.Repository(repo.path, lock_timeout=bad)
+        with self.assertRaisesRegex(cg.InvalidValueError, r"< 2\*\*64.*1e300"):
+            cg.Repository(repo.path, lock_timeout=1e300)
 
     def test_relative_paths_are_resolved_once(self) -> None:
         tips = {}

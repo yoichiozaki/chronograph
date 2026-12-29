@@ -639,6 +639,21 @@ check("JSON-LD uses only supplied contexts and expands named graphs", () => {
   const { snapshot } = cg.call("rdf_parse", request);
   const written = cg.call("rdf_serialize", { snapshot, format: "application/ld+json", use_native_types: true });
   assert.deepEqual(JSON.parse(written.data), [{ "@id": base + "g", "@graph": [{ "@id": base + "x", "urn:count": [{ "@value": 5 }] }] }]);
+  const options = { snapshot, format, use_native_types: true, context: base + "ctx" };
+  const compact = cg.call("rdf_serialize", { ...options, contexts });
+  assert.deepEqual(JSON.parse(compact.data), {
+    "@context": base + "ctx", "@id": base + "g", "@graph": [{ "@id": base + "x", count: 5 }],
+  });
+  assert.deepEqual(cg.call("rdf_parse_dataset", { format, contexts, data: compact.data }).quads, [expected]);
+  assert.throws(() => cg.call("rdf_serialize", options), (e) => e.name === "RdfSyntaxError");
+  assert.throws(() => cg.call("rdf_serialize", { ...options, context: '{"😀":0,\n"x":]}' }), (e) =>
+    e.name === "RdfSyntaxError" && e.details.line === 2 && e.details.column === 5 && e.details.offset === 13);
+  for (const context of [{ count: "urn:count" }, '{"count":"urn:count"}']) {
+    const arrays = cg.call("rdf_serialize", { ...options, context, compact_arrays: false });
+    assert.deepEqual(JSON.parse(arrays.data)["@graph"][0]["@graph"], [{ "@id": base + "x", count: [5] }]);
+  }
+  assert.throws(() => cg.call("rdf_serialize", { ...options, context: 1 }), (e) => e.name === "RequestError");
+  assert.throws(() => cg.call("rdf_serialize", { ...options, compact_arrays: 1 }), (e) => e.name === "RequestError");
   const next = cg.call("rdf_commit", { ...request, parent: snapshot });
   const more = cg.call("rdf_append", { parent: next.snapshot, format, data: '{"@id":"urn:y","p":"text"}', expand_context: { p: "urn:p" } });
   assert.equal(more.edges, 2);

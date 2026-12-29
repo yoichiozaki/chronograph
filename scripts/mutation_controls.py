@@ -108,6 +108,16 @@ DIFF = "crates/chronograph-core/src/diff.rs"
 REAL = "crates/chronograph-core/src/algorithms/real.rs"
 OPERATORS = "crates/chronograph-core/src/algorithms/operators.rs"
 TEMPORAL = "crates/chronograph-core/src/algorithms/temporal.rs"
+ORDERED_NUMBERS = "crates/chronograph-core/src/algorithms/ordered/mod.rs"
+ORDERED_PATHS = "crates/chronograph-core/src/algorithms/ordered/paths.rs"
+ORDERED_SIMPLE = "crates/chronograph-core/src/algorithms/ordered/simple.rs"
+ORDERED_VERSION = "crates/chronograph-core/src/algorithms/ordered/version.rs"
+ORDERED_CLIQUES = "crates/chronograph-core/src/algorithms/ordered/cliques.rs"
+ORDERED_CYCLES = "crates/chronograph-core/src/algorithms/ordered/cycles.rs"
+ORDERED_EDGES = "crates/chronograph-core/src/algorithms/ordered/edges.rs"
+ORDERED_DAG = "crates/chronograph-core/src/algorithms/ordered/dag.rs"
+ORDERED_POWER = "crates/chronograph-core/src/algorithms/ordered/power.rs"
+ORDERED_BETWEENNESS = "crates/chronograph-core/src/algorithms/ordered/betweenness.rs"
 REPO = "crates/chronograph-core/src/repo.rs"
 GC = "crates/chronograph-core/src/repo/gc.rs"
 REMOTE = "crates/chronograph-core/src/remote.rs"
@@ -976,8 +986,8 @@ MUTATIONS = [
     Mutation(
         "a history asks for the name of a node that a transaction has taken back (it panics)",
         GRAPH,
-        "            None if state.contains(hu) && state.contains(hv) => {",
-        "            None if state.contains(hu) || state.contains(hv) => {",
+        "                if state.contains(hu) && state.contains(hv) {",
+        "                if state.contains(hu) || state.contains(hv) {",
         "tests::a_history_does_not_need_the_name_of_what_a_transaction_has_taken_back",
         target="lib",
     ),
@@ -1517,8 +1527,8 @@ MUTATIONS = [
     Mutation(
         "a standing query looks for the matches an update loses in the target version",
         STANDING_API,
-        "                let mut sides = [&old_cx, &new_cx].map(|cx| Side {",
-        "                let mut sides = [&new_cx, &new_cx].map(|cx| Side {",
+        "                let mut sides = [side(&old_cx, lost_rows), side(&new_cx, gained_rows)];",
+        "                let mut sides = [side(&new_cx, lost_rows), side(&new_cx, gained_rows)];",
         "standing_lost_matches_are_found_on_the_previous_version",
     ),
     Mutation(
@@ -3069,8 +3079,8 @@ MUTATIONS = [
     Mutation(
         "a node in a list is lost if the statement about the list cannot be said in RDF (JSON-LD)",
         f"{JSONLD}/to_rdf.rs",
-        "                Item::List(items) => self.embedded(items, graph)?,",
-        "                Item::List(_) => {}",
+        "                Item::List(items, _) => self.embedded(items, graph)?,",
+        "                Item::List(..) => {}",
         "nodes_and_graphs_are_kept_whatever_they_stand_in",
         target="jsonld",
     ),
@@ -3160,6 +3170,97 @@ MUTATIONS = [
         "        matches!(self, RdfVersion::V12Basic | RdfVersion::V12)\n",
         "        true\n",
         "rdf::tests::rdf12_xml_constructs_follow_version_scoping",
+        target="lib",
+    ),
+    Mutation(
+        "a whole number and a float compare as rounded floats",
+        ORDERED_NUMBERS,
+        "    match a.cmp(&(whole as i128)) {\n",
+        "    if let Some(rounded) = (a as f64).partial_cmp(&b) {\n"
+        "        return Some(rounded);\n"
+        "    }\n"
+        "    match a.cmp(&(whole as i128)) {\n",
+        "algorithms::ordered::tests::whole_numbers_and_floats_compare_by_their_exact_values",
+        target="lib",
+    ),
+    Mutation(
+        "of several nodes at one distance the last one found comes first",
+        ORDERED_PATHS,
+        "            .then_with(|| other.added.cmp(&self.added))\n",
+        "            .then_with(|| self.added.cmp(&other.added))\n",
+        "algorithms::ordered::tests::among_equal_distances_the_first_one_found_counts",
+        target="lib",
+    ),
+    Mutation(
+        "a shorter way to a node whose distance is known goes unnoticed",
+        ORDERED_PATHS,
+        "                if way.known {\n                    return Err(contradiction());\n                }\n",
+        "                if way.known {\n                    continue;\n                }\n",
+        "algorithms::ordered::tests::a_shorter_way_to_a_known_node_is_an_error",
+        target="lib",
+    ),
+    Mutation(
+        "of two simple paths that cost the same after rounding, the one that was found later comes first",
+        ORDERED_SIMPLE,
+        "        meet_dijkstra(self.sides, ends, node, edge, Kept::Path)\n",
+        "        let _ = Kept::Path;\n        meet_dijkstra(self.sides, ends, node, edge, Kept::Node)\n",
+        "algorithms::ordered::tests::searches_from_both_ends_keep_a_path_or_the_node_where_they_met",
+        target="lib",
+    ),
+    Mutation(
+        "a version made of lists has IDs that sort as text",
+        ORDERED_VERSION,
+        '        format!("{v:0width$}").into()\n',
+        "        let _ = width;\n        v.to_string().into()\n",
+        "algorithms::ordered::tests::a_version_of_lists_has_their_edges",
+        target="lib",
+    ),
+    Mutation(
+        "cliques that another one contains count as maximal",
+        ORDERED_CLIQUES,
+        "            let found = done.is_empty().then(|| self.clique.clone());\n",
+        "            let found = Some(self.clique.clone());\n",
+        "algorithms::ordered::tests::cliques_are_the_maximal_ones",
+        target="lib",
+    ),
+    Mutation(
+        "a node that has led back to the start stays locked (cycles are missing)",
+        ORDERED_CYCLES,
+        "                self.unlock(v, &ticker);\n",
+        "",
+        "algorithms::ordered::tests::simple_cycles_are_all_of_them_once",
+        target="lib",
+    ),
+    Mutation(
+        "the edges that lead to a cycle count as a part of it",
+        ORDERED_EDGES,
+        "            path.drain(..from.unwrap_or(0));\n",
+        "            let _ = from;\n",
+        "algorithms::ordered::tests::searches_along_edges_follow_each_one_once",
+        target="lib",
+    ),
+    Mutation(
+        "an order of a graph with a cycle counts as complete",
+        ORDERED_DAG,
+        "        items: generations,\n        complete: done == n,\n",
+        "        items: generations,\n        complete: done <= n,\n",
+        "algorithms::ordered::tests::topological_sorts_are_all_orders_that_no_edge_leads_back_in",
+        target="lib",
+    ),
+    Mutation(
+        "a surfer at a node without edges is lost (the ranks add up to less than 1)",
+        ORDERED_POWER,
+        "            *x = surfer.alpha * (*x + stuck * surfer.dangling[v])\n",
+        "            let _ = stuck;\n            *x = surfer.alpha * *x\n",
+        "algorithms::ordered::tests::power_iterations_end_at_a_fixed_point",
+        target="lib",
+    ),
+    Mutation(
+        "every way to a node gets the same share of the paths behind it",
+        ORDERED_BETWEENNESS,
+        "                    self.number[v as usize] * share\n",
+        "                    share\n",
+        "algorithms::ordered::tests::betweenness_counts_the_shortest_paths",
         target="lib",
     ),
 ]

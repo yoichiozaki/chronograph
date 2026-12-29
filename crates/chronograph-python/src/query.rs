@@ -30,7 +30,15 @@ pub(crate) fn params(params: Option<&Bound<'_, PyAny>>) -> PyResult<BTreeMap<Str
                 type_name(&k)
             )));
         };
-        values.insert(name.to_str()?.to_owned(), to_value(&v, 0, &objects)?);
+        let name = name.to_str()?;
+        if values
+            .insert(name.to_owned(), to_value(&v, 0, &objects)?)
+            .is_some()
+        {
+            return Err(exc::InvalidValueError::new_err(format!(
+                "parameter {name:?} is bound twice"
+            )));
+        }
     }
     Ok(values)
 }

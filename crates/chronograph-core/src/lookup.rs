@@ -655,6 +655,21 @@ mod tests {
     }
 
     #[test]
+    fn a_transaction_without_claims_sees_earlier_workspace_changes() {
+        let mut g = Graph::directed();
+        g.add_node_with_attrs("a", [("x", Value::Int(1))]).unwrap();
+        let parent = g.commit("first");
+        let kinds = [Kind::Attr("x".into())];
+        verify_version(&parent, &kinds);
+        g.set_node_attr("a", "x", 2).unwrap();
+        g.attempt(false, |g| {
+            verify_workspace(g, &kinds);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
     fn indexes_follow_every_history() {
         let values: Vec<Value> = values().into_iter().filter(|v| !v.is_null()).collect();
         let (mut built, mut advanced) = (0, 0);

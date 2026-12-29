@@ -16,7 +16,7 @@ separate notions of time: optional commit timestamps order the versions themselv
 (`commit(message, timestamp=t)`, `snapshot.timestamp`, `timeline()`, `as_of(t)`; see
 [timestamps and time travel](semantics.md#timestamps-and-time-travel)), while time-respecting
 paths read contact times from the `time` (and `duration`) edge attributes of one version:
-`earliest_arrival_times`, `earliest_arrival_path`, `latest_departure_times`,
+`earliest_arrival_times`, `earliest_arrival_path`, `earliest_arrival_legs`, `latest_departure_times`,
 `fastest_temporal_durations`, `shortest_temporal_distances` and `time_window` in
 `chronograph.algorithms` ([temporal paths](library.md#temporal-paths-and-time-windows)).
 
@@ -194,6 +194,11 @@ assert restored.content_digest() == root.content_digest() and not restored.is_an
 across untrusted networks, keep the server on the loopback and reach it through an SSH tunnel or
 a TLS-terminating reverse proxy.
 
+**How do I stop the command-line server?** Press Ctrl+C or send SIGTERM. On Windows, Ctrl+Break
+also works. The server stops accepting connections and waits up to 30 seconds for requests in
+progress to finish, including ref updates. Give it that long before forcing it to exit. Closing
+a Windows console starts the same shutdown, but Windows may end the process sooner.
+
 **How much memory does a retained branch cost?** Roughly the copied trie paths and rewritten
 adjacency of the nodes it edited (for a node with more than 64 neighbors only the touched blocks of
 64 entries and the block list, so hubs stay cheap) plus the label paths an index changed — see
@@ -239,6 +244,12 @@ needs `base=`. See [offline JSON-LD](rdf.md#json-ld-11).
 must be `int` (not `bool`). Negative weights raise `InvalidWeightError` (a `ValueError`), weights
 above `2**64 - 1` raise `LimitExceededError` (an `OverflowError`). `from_networkx(g,
 node_id=str)` converts non-string NetworkX node labels.
+
+**Do I have to rewrite my NetworkX code?** No. With Chronograph installed next to NetworkX, 247 functions of
+NetworkX run natively when you add `backend="chronograph"` to a call or
+[choose the backend for the whole program](networkx.md#settings). The results are those of NetworkX, your own
+node objects and the order included. And a snapshot can stand in the place of a graph
+([NetworkX backend](networkx.md)).
 
 **Which exception should I catch?** Every error for an invalid operation is a `ChronographError`
 and also the matching built-in: missing nodes or edges are `NodeNotFoundError` / `EdgeNotFoundError`

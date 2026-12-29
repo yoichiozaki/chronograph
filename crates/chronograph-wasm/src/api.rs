@@ -1436,6 +1436,7 @@ impl Session {
                     library::Output::Snapshot(s) => Out::Snapshot(s),
                 }
             }
+            "sparql_read_results" => Out::Value(crate::sparql::read_results(a)?),
             "sparql_update" => {
                 let parent = self.snapshot(a, "parent")?;
                 let u = crate::sparql::update(&parent, a, &query_error)?;

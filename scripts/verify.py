@@ -28,6 +28,7 @@ from __future__ import annotations
 import argparse
 import ast
 import base64
+import configparser
 import contextlib
 import csv
 import datetime as _dt
@@ -99,6 +100,8 @@ LEDGER = "STATUS.md"
 SKIP_DIRS = {"target", "__pycache__", ".mypy_cache", ".ruff_cache", ".pytest_cache", ".venv"}
 # Written by file managers; git ignores them.
 SKIP_FILES = {".DS_Store", "Thumbs.db"}
+# The packages of the wheel, as `python-packages` of pyproject.toml names them.
+PY_PACKAGES = ("python/chronograph", "python/_chronograph_networkx")
 PY_LINT_PATHS = ["python", "examples", "tests/python", "tests/scripts", "tests/site", "scripts"]
 # Self-tests of the verification and benchmark scripts (standard library only, no build needed).
 SCRIPT_TESTS = ROOT / "tests" / "scripts"
@@ -1366,9 +1369,23 @@ def check_record(record: bytes, path: str, files: Mapping[str, bytes]) -> list[s
     ]
 
 
+def check_entry_points(text: str) -> list[str]:
+    """What is wrong with the entry_points.txt of a wheel, by which other packages find the parts of this one: it must
+    have the entry points of pyproject.toml, and no command."""
+    parser = configparser.ConfigParser(delimiters=("=",), interpolation=None)
+    parser.optionxform = str  # type: ignore[assignment,method-assign]
+    try:
+        parser.read_string(text)
+    except configparser.Error as e:
+        return [f"entry_points.txt cannot be read: {e}"]
+    found = {group: dict(parser[group]) for group in parser.sections()}
+    expected = project_table().get("entry-points", {})
+    return [] if found == expected else [f"entry_points.txt: {found} instead of {expected}"]
+
+
 def check_wheel(wheel: Path, family: str = "abi3") -> tuple[bool, str]:
     """Whether a wheel is what the project declares: the file name of its family, the same tags in WHEEL, the metadata,
-    a description that stands alone, and exactly the files of the Python package, one extension module for these tags,
+    a description that stands alone, and exactly the files of the Python packages, one extension module for these tags,
     the license files and the records of the build, with their digests and sizes in RECORD."""
     release = release_name()
     data = wheel.read_bytes()
@@ -1401,13 +1418,15 @@ def check_wheel(wheel: Path, family: str = "abi3") -> tuple[bool, str]:
         headers["Tag"] = ["-".join(tag) for tag in itertools.product(*(x.split(".") for x in name.groups()[1:]))]
         module = extension_module(name[3], name[4])
     problems += check_headers("WHEEL", text["WHEEL"], headers)
-    source = {name.removeprefix("python/"): x for name, x in repository_files("python/chronograph").items()}
+    source = {name.removeprefix("python/"): x for name, x in repository_files(*PY_PACKAGES).items()}
     modules = [name for name in files if re.fullmatch(f"chronograph/{module}", name) and name not in source]
     if not modules:
         problems.append(f"missing the extension module chronograph/{module}")
     source |= {f"{info}/licenses/{name}": x for name, x in repository_files(*LICENSE_FILES).items()}
-    made = (*modules[:1], *(f"{info}/{name}" for name in ("METADATA", "WHEEL", "RECORD", SBOM)))
+    made = (*modules[:1], *(f"{info}/{name}" for name in ("METADATA", "WHEEL", "RECORD", SBOM, "entry_points.txt")))
     problems += check_files(found, source, made)
+    if f"{info}/entry_points.txt" in files:
+        problems += check_entry_points(files[f"{info}/entry_points.txt"].decode(errors="replace"))
     if f"{info}/RECORD" in files:
         problems += check_record(records["RECORD"], f"{info}/RECORD", files)
     details = "files:\n  " + "\n  ".join(files) + "\n" + "\n".join(f"{n}:\n{t}" for n, t in text.items())
@@ -1439,7 +1458,7 @@ def check_sdist(sdist: Path) -> tuple[bool, str]:
         problems.append(f"files below {tops}, not below {release}")
     problems += check_headers("PKG-INFO", text, expected_metadata())
     problems += check_description("PKG-INFO", description_of(text))
-    places = (CORE, "crates/chronograph-python", "python/chronograph", "Cargo.toml", "Cargo.lock", "pyproject.toml")
+    places = (CORE, "crates/chronograph-python", *PY_PACKAGES, "Cargo.toml", "Cargo.lock", "pyproject.toml")
     source = repository_files(*places, project_table()["readme"], *LICENSE_FILES)
     # maturin leaves the crates that are not packed out of the workspace's manifest.
     problems += check_files(found, source, ("PKG-INFO", "Cargo.toml"))
@@ -1630,6 +1649,16 @@ def python_tests(
     )
 
 
+def networkx_suite(r: Runner, py: Path, cwd: Path, label: str) -> None:
+    """Runs NetworkX's own tests with the backend that the installed package registers. scripts/networkx_suite.toml has
+    the expected numbers, which are those on Linux, and every test that is left out or has to fail with its reason."""
+    name = f"{label}NetworkX's own tests with the backend (installed wheel, -I)"
+    if sys.platform != "linux":
+        r.skip(name, "the numbers of its tests are those on Linux", mandatory=False)
+        return
+    r.run(name, [py, "-I", ROOT / "scripts" / "networkx_suite.py"], cwd=cwd)
+
+
 def stubtest(r: Runner, py: Path, cwd: Path, label: str) -> None:
     """Compares python/chronograph/_native.pyi with the installed extension module (run after
     the tests, because it installs the pinned mypy into the same environment)."""
@@ -1777,6 +1806,8 @@ def install_wheels(r: Runner, pythons: Sequence[str], wheels: Mapping[str, Path]
             numpy, every_case = version == NUMPY_PYTHON, wheel not in tried
             python_tests(r, py, version, outside, f"[{version}] ", numpy=numpy, every_case=every_case)
             tried.add(wheel)
+            if numpy:
+                networkx_suite(r, py, outside, f"[{version}] ")
         stubtest(r, py, outside, f"[{version}] ")
         typed_target = py
     tools = tool_python(r)
@@ -1788,7 +1819,8 @@ def install_wheels(r: Runner, pythons: Sequence[str], wheels: Mapping[str, Path]
             [*strict, ROOT / "examples", ROOT / "tests" / "python"],
             cwd=outside,
         )
-        r.run("mypy --strict: the installed package itself", [*strict, "-p", "chronograph"], cwd=outside)
+        packages = [x for package in PY_PACKAGES for x in ("-p", package.removeprefix("python/"))]
+        r.run("mypy --strict: the installed packages themselves", [*strict, *packages], cwd=outside)
     else:
         r.skip("mypy --strict typed consumer", "tool environment or installed wheel unavailable", mandatory=True)
 
@@ -1947,6 +1979,15 @@ def extension_name() -> str:
     return f"_native{sysconfig.get_config_var('EXT_SUFFIX')}"
 
 
+def entry_points_text() -> str:
+    """The entry points of pyproject.toml as an installed distribution has them."""
+    groups = project_table().get("entry-points", {})
+    return "".join(
+        f"[{group}]\n" + "".join(f"{name} = {target}\n" for name, target in points.items())
+        for group, points in groups.items()
+    )
+
+
 INSTALL_INSTRUMENTED = """
 import importlib, shutil, sys, sysconfig
 from pathlib import Path
@@ -1955,9 +1996,10 @@ sys.path.insert(0, sys.argv[1])
 from verify import extension_name
 sys.path.pop(0)
 
-package, library = map(Path, sys.argv[2:])
+library, points, *packages = map(Path, sys.argv[2:])
 site = Path(sysconfig.get_paths()["purelib"])
-shutil.copytree(package, site / "chronograph", ignore=shutil.ignore_patterns("__pycache__"))
+for package in packages:
+    shutil.copytree(package, site / package.name, ignore=shutil.ignore_patterns("__pycache__"))
 module = site / "chronograph" / extension_name()
 shutil.copy2(library, module)
 # This proves that the instrumented module loads. The tests compare the version with the metadata of the
@@ -1969,17 +2011,20 @@ info.mkdir()
 metadata = f"Metadata-Version: 2.4\\nName: chronograph-vg\\nVersion: {version}\\n"
 for name, text in (("METADATA", metadata), ("INSTALLER", "verify.py\\n"), ("RECORD", "")):
     (info / name).write_text(text, encoding="utf-8")
+shutil.copy2(points, info / "entry_points.txt")
 print(f"{library} -> {module}; chronograph-vg {version}")
 """
 
 
 def install_instrumented(r: Runner, py: Path, library: Path, tmp: Path, env: dict[str, str]) -> bool:
-    """Installs the Python package of the checkout with an extension module that cargo built into the environment of
+    """Installs the Python packages of the checkout with an extension module that cargo built into the environment of
     `py`. This changes files, so it is a command, which can be ended, and not a check."""
-    script = tmp / "install.py"
+    script, points = tmp / "install.py", tmp / "entry_points.txt"
     script.write_text(INSTALL_INSTRUMENTED, encoding="utf-8")
+    points.write_text(entry_points_text(), encoding="utf-8")
     name = "coverage: install the package with the instrumented extension"
-    command = [py, "-I", script, Path(__file__).resolve().parent, ROOT / "python" / "chronograph", library]
+    packages = [ROOT / package for package in PY_PACKAGES]
+    command = [py, "-I", script, Path(__file__).resolve().parent, library, points, *packages]
     return r.run(name, command, env=env).status == "PASS"
 
 

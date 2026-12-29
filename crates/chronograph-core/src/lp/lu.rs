@@ -74,6 +74,12 @@ impl<T: Field> SparseVec<T> {
     }
 }
 
+/// The room for a list that has outgrown its `len` entries. No list has 2^32 of them, but twice as many
+/// as there are can be.
+fn room_beyond(len: usize) -> u32 {
+    (2 * len as u64 + 4).min(u32::MAX.into()) as u32
+}
+
 /// Lists of `(index, value)` entries that can grow, in one pool.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Lists<T> {
@@ -110,15 +116,15 @@ impl<T: Clone + Default> Lists<T> {
         if self.len[list] == self.room[list] {
             // Move the list to the end of the pool, where it gets more room.
             let (from, to) = (self.start[list], self.index.len());
-            let room = 2 * len + 4;
-            self.index.resize(to + room, 0);
-            self.value.resize(to + room, T::default());
+            let room = room_beyond(len);
+            self.index.resize(to + room as usize, 0);
+            self.value.resize(to + room as usize, T::default());
             for k in 0..len {
                 self.index[to + k] = self.index[from + k];
                 self.value.swap(to + k, from + k);
             }
             self.start[list] = to;
-            self.room[list] = room as u32;
+            self.room[list] = room;
         }
         let at = self.start[list] + len;
         self.index[at] = index;
@@ -271,7 +277,7 @@ pub(crate) struct Factor<T> {
     m: usize,
     /// The column etas of `L`, `b[i] -= l * b[r]`: per pivot row `r` the range of its entries, and
     /// the rows that have any in the order of the pivots.
-    lower_range: Vec<(u32, u32)>,
+    lower_range: Vec<(usize, usize)>,
     lower_order: Vec<u32>,
     lower_index: Vec<u32>,
     lower_value: Vec<T>,
@@ -356,7 +362,7 @@ impl<T: Field> Factor<T> {
             let (index, value) = (&self.lower_index, &self.lower_value);
             let range = |r: u32| {
                 let (from, to) = self.lower_range[r as usize];
-                from as usize..to as usize
+                from..to
             };
             let step = |b: &mut SparseVec<T>, r: u32| {
                 let x = b.val[r as usize].clone();
@@ -607,7 +613,7 @@ impl<T: Field> Factor<T> {
         let mut by_changed_row = Vec::with_capacity(self.lower_index.len());
         for &r in &self.lower_order {
             let (from, to) = self.lower_range[r as usize];
-            for e in from as usize..to as usize {
+            for e in from..to {
                 by_changed_row.push((self.lower_index[e], r, self.lower_value[e].clone()));
             }
         }
@@ -630,7 +636,7 @@ impl<T: Field> Factor<T> {
         }
         let to = self.lower_index.len();
         if to > from {
-            self.lower_range[r as usize] = (from as u32, to as u32);
+            self.lower_range[r as usize] = (from, to);
             self.lower_order.push(r);
         }
     }
@@ -1049,6 +1055,15 @@ mod tests {
     use crate::rational::Rational;
 
     type Matrix<T> = Vec<(Vec<u32>, Vec<T>)>;
+
+    #[test]
+    fn the_room_of_a_list_stays_in_range() {
+        assert_eq!([0, 1, 10].map(room_beyond), [4, 6, 24]);
+        let half = 1 << 31;
+        assert_eq!(room_beyond(half - 3), u32::MAX - 1);
+        assert_eq!(room_beyond(half - 2), u32::MAX);
+        assert_eq!(room_beyond(half), u32::MAX);
+    }
 
     fn columns<T>(cols: &Matrix<T>) -> Vec<Column<'_, T>> {
         cols.iter()

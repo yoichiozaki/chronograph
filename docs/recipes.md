@@ -648,3 +648,16 @@ assert all(paths.distance_to(f"{r}-{c}") == d for (r, c), d in expected.items())
 back = cg.to_networkx(snap)
 assert nx.is_connected(back) and back.number_of_edges() == city.number_of_edges()
 ```
+
+Or leave out the conversion: the functions of NetworkX run on Chronograph for your own graphs, and
+they take every version as it is ([NetworkX backend](networkx.md)).
+
+```python
+assert nx.diameter(city, backend="chronograph") == nx.diameter(city) == 6
+
+works = snap.branch()
+works.remove_edge("0-0", "0-1")
+closed = works.commit("street closed")
+lengths = [nx.dijkstra_path_length(version, "0-0", "0-1") for version in (snap, closed)]
+assert lengths[0] < lengths[1]
+```

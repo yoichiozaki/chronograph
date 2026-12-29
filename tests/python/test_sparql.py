@@ -70,7 +70,7 @@ import threading
 import types
 import unittest
 from collections.abc import Callable, Iterable, Iterator, Mapping
-from typing import Any
+from typing import Any, assert_type
 from xml.etree import ElementTree
 
 import chronograph as cg
@@ -136,6 +136,26 @@ class Ambiguous(Mapping[str, Any]):
 
 
 class Queries(unittest.TestCase):
+    def test_typed_queries(self) -> None:
+        s = _snapshot()
+        rows = sparql.select(s, "SELECT ?who { ?who <age> ?age }", {"age": 25}, base=EX)
+        assert_type(rows, sparql.Solutions)
+        self.assertEqual(rows.value(), EX + "bob")
+        answer = sparql.ask(s, "ASK { <bob> <age> ?age }", {"age": 30}, base=EX)
+        assert_type(answer, bool)
+        self.assertIs(answer, False)
+        graph = sparql.construct(s, "CONSTRUCT WHERE { ?who <age> ?age }", {"age": 25}, base=EX)
+        assert_type(graph, sparql.Triples)
+        self.assertEqual(graph.triples, (rdf.Triple(EX + "bob", EX + "age", rdf.literal(25)),))
+        with self.assertRaises(cg.InvalidValueError):
+            sparql.construct(s, "PREFIX ex: <http://ex/> DESCRIBE ex:bob")
+        with self.assertRaises(cg.InvalidValueError):
+            sparql.select(s, "ASK {}")
+        with self.assertRaises(cg.InvalidValueError):
+            sparql.ask(s, "SELECT * {}")
+        with self.assertRaises(cg.InvalidValueError):
+            sparql.construct(s, "ASK {}")
+
     def test_query_forms(self) -> None:
         s = _snapshot()
         rows = sparql.query(
@@ -453,6 +473,62 @@ class Queries(unittest.TestCase):
         ]
         self.assertEqual([row[0] for row in csv.reader(io.StringIO(rows.to_csv(), newline=""))], ["t", *fields])
 
+    def test_results_are_read_back(self) -> None:
+        rows = sparql.Solutions(
+            ("a", "b"),
+            (
+                ("http://ex/a", '"x"@en--rtl'),
+                (None, "_:b"),
+                ('<<( _:b <http://ex/p> "1"^^<http://ex/t> )>>', '"\u00e9"'),
+            ),
+        )
+        for format, text in (("json", rows.to_json()), ("xml", rows.to_xml()), ("TSV", rows.to_tsv())):
+            with self.subTest(format=format):
+                self.assertEqual(sparql.read_results(text, format), rows)
+                self.assertEqual(sparql.read_results(bytearray(text.encode()), format), rows)
+        utf16 = rows.to_xml().replace("UTF-8", "UTF-16").encode("utf-16")
+        self.assertEqual(sparql.read_results(utf16, "application/sparql-results+xml"), rows)
+        for answer in (True, False):
+            self.assertIs(sparql.read_results(sparql.to_json(answer), "json"), answer)
+            self.assertIs(sparql.read_results(sparql.to_xml(answer), "xml"), answer)
+
+    def test_results_that_cannot_be_read(self) -> None:
+        with self.assertRaises(cg.RdfSyntaxError) as caught:
+            sparql.read_results("?x\n1\n\u00e9\n", "tsv")
+        error = caught.exception
+        self.assertEqual((error.line, error.column), (3, 1))
+        with self.assertRaises(cg.RdfSyntaxError):
+            sparql.read_results(b"?x\n\xff\n", "tsv")
+        with self.assertRaisesRegex(cg.InvalidValueError, "no types"):
+            sparql.read_results("x\r\n1\r\n", "csv")
+        with self.assertRaisesRegex(cg.InvalidValueError, "unknown results format"):
+            sparql.read_results("", "yaml")
+        wrong: Any = 1
+        with self.assertRaises(TypeError):
+            sparql.read_results(wrong, "json")
+        with self.assertRaises(TypeError):
+            sparql.read_results("{}", wrong)
+
+    @unittest.skipIf(rdflib is None, "rdflib is not installed")
+    def test_the_formats_of_rdflib_are_read(self) -> None:
+        s = rdf.parse(
+            """@prefix : <http://ex/> . :a :p "x"@en, "a & <b>\\n\\t\\"", 1.5, true, :b ; :q "2026-01-01"^^:day .""",
+            "turtle",
+        )
+        text = "SELECT ?p ?o ?none { <http://ex/a> ?p ?o } ORDER BY ?p ?o"
+        graph = rdflib.Graph().parse(data=rdf.serialize(s, "ntriples"), format="nt")
+        want = collections.Counter(_solutions(sparql.query(s, text)).rows)
+        self.assertEqual(sum(want.values()), 6)
+        for format in ("json", "xml"):
+            with self.subTest(format=format):
+                written = graph.query(text).serialize(format=format)
+                assert written is not None
+                got = sparql.read_results(written, format)
+                self.assertEqual(collections.Counter(_solutions(got).rows), want)
+                answer = graph.query("ASK { ?s ?p 1.5 }").serialize(format=format)
+                assert answer is not None
+                self.assertIs(sparql.read_results(answer, format), True)
+
     @unittest.skipIf(rdflib is None, "rdflib is not installed")
     def test_rdflib_reads_the_formats(self) -> None:
         s = _snapshot()
@@ -612,6 +688,56 @@ class Queries(unittest.TestCase):
         self.assertEqual(len({row[0] for row in first.rows}), 3)
         self.assertTrue(all(0 <= float(rdf.value(row[0] or "")) < 1 for row in first.rows))  # type: ignore[arg-type]
         self.assertTrue(all((row[2] or "").startswith("urn:uuid:") for row in first.rows))
+
+    def test_the_caller_answers_service(self) -> None:
+        near = rdf.parse("<urn:a> <urn:p> <urn:b>, <urn:c> .", "turtle")
+        far = rdf.parse("<urn:b> <urn:q> 1, 2 . <urn:z> <urn:q> 3 .", "turtle")
+        asked = []
+
+        def service(iri: str, text: str) -> sparql.Solutions:
+            asked.append((iri, text))
+            # What an endpoint sends, and a query within the query.
+            result = _solutions(sparql.query(far, text))
+            return _solutions(sparql.read_results(sparql.to_json(result), "json"))
+
+        text = "SELECT ?o ?x { ?s <urn:p> ?o SERVICE <urn:far> { ?o <urn:q> ?x } }"
+        result = _solutions(sparql.query(near, text, service=service))
+        one = rdf.literal(1), rdf.literal(2)
+        self.assertEqual(sorted(result.rows), [("urn:b", x) for x in one])
+        values = "VALUES (?o) {\n  (<urn:b>)\n  (<urn:c>)\n}"
+        self.assertEqual(asked, [("urn:far", "SELECT ?o ?x WHERE { ?o <urn:q> ?x }\n" + values)])
+
+        class OwnError(Exception):
+            pass
+
+        def failing(error: BaseException) -> Callable[..., Any]:
+            def function(*_: object) -> Any:
+                raise error
+
+            return function
+
+        silent = text.replace("SERVICE", "SERVICE SILENT")
+        error = OwnError("no route")
+        with self.assertRaises(OwnError) as caught:
+            sparql.query(near, text, service=failing(error))
+        self.assertIs(caught.exception, error)
+        ignored = _solutions(sparql.query(near, silent, service=failing(error)))
+        self.assertEqual(ignored.rows, (("urn:b", None), ("urn:c", None)))
+        with self.assertRaises(KeyboardInterrupt):
+            sparql.query(near, silent, service=failing(KeyboardInterrupt()))
+        with self.assertRaisesRegex(TypeError, "service must return Solutions, not int"):
+            sparql.query(near, silent, service=lambda *_: 1)  # type: ignore[arg-type]
+        with self.assertRaisesRegex(TypeError, "service must be callable, not str"):
+            sparql.query(near, text, service="urn:far")  # type: ignore[arg-type]
+
+        token = cg.CancellationToken()
+
+        def cancelling(iri: str, text: str) -> sparql.Solutions:
+            token.cancel()
+            return service(iri, text)
+
+        with self.assertRaises(cg.ComputationCancelledError), cg.cancellation(token):
+            sparql.query(near, silent, service=cancelling)
 
     def test_errors(self) -> None:
         s = _snapshot()
@@ -788,6 +914,75 @@ class Updates(unittest.TestCase):
             sparql.UpdateResult(2, 0, 0),
         )
         self.assertFalse(g.uncommitted)
+
+    def test_the_caller_answers_load(self) -> None:
+        documents: dict[str, Any] = {
+            EX + "dir/a": ("<> <p> _:x . _:x <p> <../b> .", "turtle"),
+            EX + "utf16": (
+                '<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"/>'.encode("utf-16"),
+                "rdfxml",
+            ),
+            EX + "snapshot": _snapshot(),
+            EX + "bad": ("<> <p> 1 .\n<> <p", "turtle"),
+            EX + "wrong": 3,
+        }
+        g, expected = (cg.Graph(directed=True, multigraph=True) for _ in range(2))
+        text = f"LOAD <{EX}dir/a> ; LOAD <{EX}dir/a> ; LOAD <{EX}utf16> ; LOAD <{EX}snapshot>"
+        self.assertEqual(sparql.update(g, text, load=documents.__getitem__).operations, 4)
+        for _ in range(2):
+            rdf.append_into(expected, documents[EX + "dir/a"][0], "turtle", base=EX + "dir/a")
+        rdf.append_into(expected, DATA, "turtle")
+        before = g.commit()
+        self.assertEqual(before.content_digest(), expected.commit().content_digest())
+        for name, error in [("bad", cg.RdfSyntaxError), ("missing", KeyError), ("wrong", TypeError)]:
+            request = f"CLEAR ALL ; LOAD <{EX}dir/a> ; LOAD <{EX}{name}>"
+            with self.subTest(name), self.assertRaises(error):
+                sparql.update(g, request, load=documents.__getitem__)
+            self.assertFalse(g.uncommitted)
+        silent = f"LOAD SILENT <{EX}bad> ; LOAD SILENT <{EX}missing>"
+        self.assertEqual(sparql.update(g, silent, load=documents.__getitem__), sparql.UpdateResult(2, 0, 0))
+        with self.assertRaisesRegex(RuntimeError, "in use"):
+            sparql.update(g, f"LOAD <{EX}a>", load=lambda _: g.commit())
+
+    def test_the_caller_answers_service_in_updates(self) -> None:
+        far = rdf.parse(f"<{EX}b> <{EX}q> 1 . <{EX}c> <{EX}q> 2 .", "turtle")
+        asked = []
+
+        def service(iri: str, text: str) -> sparql.Solutions:
+            asked.append(text.partition("VALUES")[2].count(f"<{EX}"))
+            if iri == EX + "down":
+                raise error
+            return _solutions(sparql.query(far, text))
+
+        def load(iri: str) -> tuple[str, str]:
+            if iri == EX + "down":
+                raise unread
+            return f"<a> <p> <{iri}> .", "turtle"
+
+        # Two exceptions with the same text, of which the first is ignored.
+        error, unread = KeyError("down"), KeyError("down")
+        g = cg.Graph(directed=True, multigraph=True)
+        pull = f"INSERT {{ ?o <{EX}r> ?x }} WHERE {{ ?s <{EX}p> ?o SERVICE <{EX}far> {{ ?o <{EX}q> ?x }} }}"
+        text = f"LOAD <{EX}b> ; LOAD <{EX}c> ; {pull}"
+        self.assertEqual(sparql.update(g, text, load=load, service=service), sparql.UpdateResult(3, 0, 4))
+        self.assertEqual(asked, [2])
+        rows = _solutions(sparql.query(g.commit(), f"SELECT ?o ?x {{ ?o <{EX}r> ?x }}")).rows
+        self.assertEqual(sorted(rows), [(EX + "b", rdf.literal(1)), (EX + "c", rdf.literal(2))])
+        failing = pull.replace(EX + "far", EX + "down")
+        for request, expected in [
+            (f"CLEAR ALL ; LOAD <{EX}b> ; LOAD SILENT <{EX}down> ; {failing}", error),
+            (f"{failing.replace('SERVICE', 'SERVICE SILENT')} ; LOAD <{EX}down>", unread),
+        ]:
+            with self.assertRaises(KeyError) as caught:
+                sparql.update(g, request, load=load, service=service)
+            self.assertIs(caught.exception, expected)
+            self.assertFalse(g.uncommitted)
+        with self.assertRaisesRegex(cg.InvalidValueError, "SERVICE"):
+            sparql.update(g, pull, load=load)
+        with self.assertRaisesRegex(TypeError, "service must be callable, not str"):
+            sparql.update(g, pull, service="urn:far")  # type: ignore[arg-type]
+        with self.assertRaisesRegex(RuntimeError, "in use"):
+            sparql.update(g, pull, service=lambda *_: g.commit())  # type: ignore[arg-type]
 
     def test_blank_nodes_keep_the_rdf_mapping(self) -> None:
         g = cg.Graph(directed=True, multigraph=True)

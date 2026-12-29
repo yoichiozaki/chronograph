@@ -1407,6 +1407,17 @@ fn the_statement_says_which_columns_hold_nodes_or_relationships() {
             "r",
         ),
         ("RETURN a AS x UNION MATCH ()-[r]->() RETURN r AS x", "-"),
+        // Paths and what is on them, and the elements of comprehensions.
+        (
+            "MATCH p = (a)-->(c) RETURN p, nodes(p), relationships(p) AS rs, length(p), \
+             head(nodes(p)) AS one, [x IN nodes(p) | x] AS ns, [r IN nodes(p)] AS other",
+            "-nr-nnn",
+        ),
+        (
+            "RETURN [(a)-->(c) | c], [(a)-[q]->() | q], [(a)-->(c) | c.k], [q = (a)-->() | q], \
+             [(a)-->(r) | r], [q = (a)-->() | nodes(q)], [(a)-->(c) | [(c)-->(d) | [a, d]]]",
+            "nr--nnn",
+        ),
         // A statement that changes the graph.
         (
             "CREATE (c)<-[q:T]-(a) MERGE (d {k: 1}) RETURN c, q, id(d)",
@@ -3418,21 +3429,28 @@ RETURN a.pop  [1 row]
 standing query: not maintained, the query uses a pattern predicate or an EXISTS subquery, which \
 standing queries evaluate from scratch on every version"
     );
-    // The reason is the one that the standing query itself gives.
-    let limited = ExplainOptions {
-        run: false,
-        max_rows: Some(1000),
-    };
-    for (text, options) in [(text, options), ("MATCH (a) RETURN a", limited)] {
-        let plan = explain_with(&snap, text, &none, &options).unwrap();
-        let standing = StandingOptions::new().with_max_rows(options.max_rows);
-        let first = StandingQuery::build_with(&snap, text, &none, standing).unwrap();
-        let next = first.at(&snap.branch().commit("next")).unwrap();
-        assert!(!plan.maintained);
-        assert_eq!(
-            (&plan.reason, first.is_maintained()),
-            (&next.stats().reason, false)
-        );
+    // The reason is the one that the standing query itself gives, and `max_rows` is none.
+    for text in [
+        text,
+        "MATCH (a) RETURN a",
+        "MATCH (a:Port) RETURN [(a)-->(b) | b.pop] AS near",
+        "MATCH p = (:Port)-->() RETURN p",
+        "MATCH p = shortestPath((:Port {pop: 0})-[*]->({pop: 5})) RETURN p",
+        "MATCH (:Port {pop: 0})-[*1..2]->(b) RETURN b",
+        "MATCH (a:Port) RETURN a LIMIT 3",
+    ] {
+        for max_rows in [None, Some(1000)] {
+            let options = ExplainOptions {
+                run: false,
+                max_rows,
+            };
+            let plan = explain_with(&snap, text, &none, &options).unwrap();
+            let standing = StandingOptions::new().with_max_rows(max_rows);
+            let first = StandingQuery::build_with(&snap, text, &none, standing).unwrap();
+            let next = first.at(&snap.branch().commit("next")).unwrap();
+            assert_eq!(plan.maintained, first.is_maintained(), "{text}");
+            assert_eq!(plan.reason, next.stats().reason, "{text}");
+        }
     }
     // It fails where the query fails.
     for text in ["MATCH (a", "CREATE (a)", "RETURN x", "RETURN $x"] {
@@ -3448,4 +3466,315 @@ standing queries evaluate from scratch on every version"
     };
     let e = explain_with(&snap, "MATCH (a) RETURN a", &none, &few).unwrap_err();
     assert!(matches!(e, Error::LimitExceeded(_)));
+}
+
+#[test]
+fn plans_show_paths_and_comprehensions() {
+    let snap = cities();
+    let none = BTreeMap::new();
+    let text = "MATCH p = shortestPath((a:Port)-[*]->(b {pop: 5})) \
+                MATCH q = allShortestPaths((a)-[*..3]->(b)), (b)-->(c) \
+                RETURN [r = (c)-->(d) WHERE d.pop > 0 | d.pop + 1] AS near";
+    let plan = explain(&snap, text, &none).unwrap();
+    assert_eq!(
+        plan.to_string(),
+        "\
+MATCH p = shortestPath((a:Port)-[*]->(b {pop: 5}))
+  (a:Port)  <- label Port, 10 candidates
+  -[*]->(b {pop: 5})  <- a shortest path from a to every node
+MATCH q = allShortestPaths((a)-[*..3]->(b)), (b)-->(c)
+  (a)  <- a, bound before
+  -[*..3]->(b)  <- all shortest paths from a to b
+  (b)  <- b, bound before
+  -->(c)  <- neighbors of b
+RETURN [r = (c)-->(d) WHERE d.pop > 0 | d.pop + 1] AS near
+  [r = (c)-->(d) WHERE d.pop > 0 | d.pop + 1]
+    (c)  <- c, bound before
+    -->(d)  <- neighbors of c
+standing query: not maintained, the query uses a pattern comprehension, which standing queries \
+evaluate from scratch on every version"
+    );
+    assert_eq!(plan.steps[0].steps[1].binds, ["b", "p"]);
+    assert_eq!(plan.steps[2].steps[0].steps[1].binds, ["d", "r"]);
+    for seed in 0..40 {
+        let snap = random_graph(seed);
+        let arcs = arcs(&snap);
+        let options = ExplainOptions {
+            run: true,
+            max_rows: None,
+        };
+        let text = "MATCH (a) RETURN [(a)-->(b) WHERE id(b) <> 'n0' | id(b)] AS near";
+        let plan = explain_with(&snap, text, &none, &options).unwrap();
+        let of_return = &plan.steps[1].steps[0];
+        let nodes = snap.node_count() as u64;
+        let found = arcs.iter().filter(|(_, v, _)| v != "n0").count() as u64;
+        assert_eq!(of_return.kind, "collect");
+        assert_eq!(
+            (of_return.rows, of_return.tried),
+            (Some(found), Some(nodes))
+        );
+        let hop = of_return.steps.last().unwrap();
+        assert_eq!(
+            (hop.rows, hop.tried),
+            (Some(found), Some(arcs.len() as u64))
+        );
+
+        let text = "MATCH p = allShortestPaths((a)-[*]->(b)) WHERE id(a) = 'n0' RETURN p";
+        let plan = explain_with(&snap, text, &none, &options).unwrap();
+        let rows = run(&snap, text).rows.len() as u64;
+        let hop = &plan.steps[0].steps[1];
+        // Every relationship of a node that can be reached is looked at once.
+        let mut reached = vec!["n0"];
+        let mut tried = 0;
+        for i in 0.. {
+            let Some(&from) = reached.get(i) else { break };
+            for (_, to, _) in arcs.iter().filter(|(u, _, _)| u == from) {
+                tried += 1;
+                if !reached.contains(&to.as_str()) {
+                    reached.push(to);
+                }
+            }
+        }
+        assert_eq!((hop.rows, hop.tried), (Some(rows), Some(tried)), "{seed}");
+    }
+}
+
+#[test]
+fn shortest_paths_are_the_shortest_of_all_trails() {
+    for seed in 0..60 {
+        let snap = random_graph(seed);
+        let ids: Vec<String> = snap.nodes().iter().map(|n| n.to_string()).collect();
+        for (hops, low, high) in [
+            ("*", 1, usize::MAX),
+            ("*0..", 0, usize::MAX),
+            ("*..2", 1, 2),
+            ("*0..1", 0, 1),
+            ("", 1, 1),
+        ] {
+            // (ends, relationships) of every shortest trail that is long enough and not too long.
+            let mut all = Vec::new();
+            for start in &ids {
+                let found = trails(&snap, start, 0, ids.len() - 1, &[]);
+                for (end, trail) in &found {
+                    let of_end = found.iter().filter(|(other, _)| other == end);
+                    let least = of_end.map(|(_, t)| t.len()).min().unwrap();
+                    if trail.len() == least && (low..=high).contains(&least) {
+                        let edges = trail.iter().map(|(u, v)| Value::from(vec![s(u), s(v)]));
+                        let edges = Value::from(edges.collect::<Vec<_>>());
+                        all.push(format!("{:?}", vec![s(start), s(end), edges]));
+                    }
+                }
+            }
+            all.sort();
+            let found = |function: &str| {
+                let text = format!(
+                    "MATCH p = {function}((a)-[{hops}]->(b)) RETURN id(a), id(b), relationships(p)"
+                );
+                let rows = run(&snap, &text).rows;
+                let mut rows: Vec<_> = rows.iter().map(|row| format!("{row:?}")).collect();
+                rows.sort();
+                rows
+            };
+            assert_eq!(found("allShortestPaths"), all, "seed {seed}: [{hops}]");
+            // One for each pair of ends.
+            let one = found("shortestPath");
+            assert!(one.iter().all(|row| all.contains(row)), "seed {seed}");
+            let pairs = format!(
+                "MATCH allShortestPaths((a)-[{hops}]->(b)) WITH DISTINCT a, b RETURN count(*)"
+            );
+            let pairs = run(&snap, &pairs).rows;
+            assert_eq!(pairs, [vec![Value::Int(one.len() as i64)]], "seed {seed}");
+            let distinct =
+                format!("MATCH p = shortestPath((a)-[{hops}]->(b)) RETURN count(DISTINCT [a, b])");
+            assert_eq!(run(&snap, &distinct).rows, pairs, "seed {seed}");
+        }
+    }
+}
+
+/// a -> b -> d and a -> c -> d, and a loop at d.
+fn diamond() -> Snapshot {
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b", "c", "d"]).unwrap();
+    g.add_edges([
+        ("a", "b", 1),
+        ("a", "c", 1),
+        ("b", "d", 1),
+        ("c", "d", 1),
+        ("d", "d", 1),
+    ])
+    .unwrap();
+    g.commit("diamond")
+}
+
+#[test]
+fn paths_are_values_with_nodes_and_relationships() {
+    let snap = diamond();
+    // Each statement gives what the other one says without a path.
+    for (text, same) in [
+        (
+            "MATCH p = (a)-->()-->(d) WHERE id(a) = 'a' RETURN p LIMIT 1",
+            "RETURN {nodes: ['a', 'b', 'd'], relationships: [['a', 'b'], ['b', 'd']]} AS p",
+        ),
+        // The nodes in the order of the pattern, the relationships as they are.
+        (
+            "MATCH p = (d)<--(c)<--(a) WHERE id(c) = 'c' AND id(d) = 'd' RETURN p",
+            "RETURN {nodes: ['d', 'c', 'a'], relationships: [['c', 'd'], ['a', 'c']]} AS p",
+        ),
+        (
+            "MATCH p = (a) WHERE id(a) = 'a' RETURN p, length(p), nodes(p), relationships(p)",
+            "RETURN {nodes: ['a'], relationships: []} AS p, 0 AS `length(p)`, ['a'] AS `nodes(p)`, \
+             [] AS `relationships(p)`",
+        ),
+        (
+            "MATCH p = (a)-[*0..]->(b) WHERE id(a) = 'a' AND id(b) = 'd' \
+             RETURN length(p) AS n, count(*) AS c ORDER BY n",
+            "UNWIND [2, 3] AS n RETURN n, 2 AS c",
+        ),
+        (
+            "MATCH (a) WHERE id(a) = 'd' OPTIONAL MATCH p = (a)-->()-->() \
+             RETURN p, length(p) AS n, nodes(p) AS ns",
+            "RETURN null AS p, null AS n, null AS ns",
+        ),
+        // Two paths are equal if they have the same nodes and relationships.
+        (
+            "MATCH p = (a)-->(b) MATCH q = (x)-[*1]->(y) WHERE p = q RETURN count(*) AS n",
+            "RETURN 5 AS n",
+        ),
+        (
+            "MATCH p = (a)-[*1..2]->(b) MATCH q = (a)-[*1..2]->(b) RETURN count(DISTINCT p) AS n",
+            "RETURN 9 AS n",
+        ),
+        // By the first node, then relationship by relationship, the shorter one first.
+        (
+            "MATCH p = (a)-[*0..2]->() WHERE id(a) = 'a' WITH p ORDER BY p DESC \
+             RETURN [n IN nodes(p) | id(n)] AS ids",
+            "UNWIND [['a', 'c', 'd'], ['a', 'c'], ['a', 'b', 'd'], ['a', 'b'], ['a']] AS ids \
+             RETURN ids",
+        ),
+        // Among the types a path stands after lists and before strings.
+        (
+            "MATCH p = (a) WHERE id(a) = 'a' UNWIND ['x', p, [1]] AS v WITH v ORDER BY v \
+             RETURN collect(v) AS vs",
+            "RETURN [[1], {nodes: ['a'], relationships: []}, 'x'] AS vs",
+        ),
+        // `WHERE` goes through what the function gave, and does not search again.
+        (
+            "MATCH p = shortestPath((a)-[*]->(b)) WHERE id(a) = 'a' AND id(b) = 'd' \
+             AND length(p) > 2 RETURN p",
+            "UNWIND [] AS p RETURN p",
+        ),
+        (
+            "MATCH (a), (d) WHERE id(a) = 'a' AND id(d) = 'd' \
+             MATCH p = shortestPath((a)-[*]->(d)), q = allShortestPaths((a)-[*]->(d)) \
+             RETURN [n IN nodes(p) | id(n)] AS p, [n IN nodes(q) | id(n)] AS q",
+            "RETURN ['a', 'b', 'd'] AS p, ['a', 'c', 'd'] AS q",
+        ),
+        // From a node to itself: the path of length zero, or none.
+        (
+            "MATCH (d) WHERE id(d) = 'd' OPTIONAL MATCH p = shortestPath((d)-[*0..]->(d)) \
+             OPTIONAL MATCH q = shortestPath((d)-[*]->(d)) RETURN length(p) AS p, q",
+            "RETURN 0 AS p, null AS q",
+        ),
+        // A comprehension lists its matches in their order, inside of another one too.
+        (
+            "MATCH (a) WHERE id(a) = 'a' RETURN [(a)-->(b) | id(b)] AS bs, \
+             [(a)-->(b) WHERE id(b) > 'b' | [(b)-->(c) | id(a) + id(b) + id(c)]] AS nested, \
+             [p = (a)-[*]->() | length(p)] AS lengths, [(a)<--(b) | b] AS none",
+            "RETURN ['b', 'c'] AS bs, [['acd']] AS nested, [1, 2, 3, 1, 2, 3] AS lengths, [] AS none",
+        ),
+        (
+            "MATCH (n) WHERE size([(n)-->(m) | m]) = 2 RETURN n",
+            "RETURN 'a' AS n",
+        ),
+        (
+            "MATCH (n) WITH n ORDER BY size([(n)<--(m) | m]) DESC, n LIMIT 1 RETURN n",
+            "RETURN 'd' AS n",
+        ),
+    ] {
+        let (found, want) = (run(&snap, text), run(&snap, same));
+        assert_eq!(found.columns, want.columns, "{text}");
+        assert_eq!(found.rows, want.rows, "{text}");
+    }
+}
+
+#[test]
+fn paths_and_comprehensions_refuse_what_they_cannot_be() {
+    let (snap, empty) = (diamond(), Graph::directed().commit(""));
+    let result = |snap: &Snapshot, text: &str| query(snap, text, &BTreeMap::new());
+    for text in [
+        "MATCH shortestPath((a)) RETURN a",
+        "MATCH shortestPath((a)-->()-->(b)) RETURN a",
+        "MATCH p = allShortestPaths((a)-[*2..3]->(b)) RETURN p",
+        "MATCH (a), (b) RETURN shortestPath((a)-[*]->(b))",
+        "MATCH (a), (b) WHERE EXISTS { MATCH (a) WHERE shortestPath((a)-[*]->(b)) } RETURN a",
+        "MATCH shortestPath(p = (a)-->(b)) RETURN p",
+        "MATCH (a) RETURN [(a) | a]",
+        "MATCH (a) RETURN [(a)-->()]",
+    ] {
+        let error = result(&empty, text).unwrap_err();
+        assert!(
+            matches!(error, Error::QuerySyntax { .. }),
+            "{text}: {error}"
+        );
+    }
+    // Before any row.
+    for text in [
+        "MATCH p = (p)-->() RETURN p",
+        "MATCH p = (a), p = (b) RETURN p",
+        "MATCH (a) MATCH a = (b)-->() RETURN a",
+        "MATCH p = (a) MATCH (p)-->() RETURN p",
+        "MATCH (a) RETURN [(a)-->(b) | count(*)]",
+        "MATCH (a) RETURN [(a)-->(b) | c]",
+        "MATCH (a) WITH [(a)-->(b) | b] AS bs RETURN b",
+    ] {
+        let error = result(&empty, text).unwrap_err();
+        assert!(
+            matches!(error, Error::InvalidArgument(_)),
+            "{text}: {error}"
+        );
+    }
+    for text in [
+        "MATCH (a) RETURN nodes(a)",
+        "MATCH (a) RETURN relationships([1])",
+        "MATCH p = (a)-->() RETURN size(p)",
+        "MATCH p = (a)-->() RETURN p.nodes",
+        "MATCH p = (a)-->() RETURN toString(p)",
+        "MATCH (a) RETURN [(a)-->(b) WHERE 1 | b]",
+    ] {
+        let error = result(&snap, text).unwrap_err();
+        assert!(
+            matches!(error, Error::InvalidArgument(_)),
+            "{text}: {error}"
+        );
+        assert!(result(&empty, text).is_ok(), "{text}");
+    }
+}
+
+#[test]
+fn row_limits_count_shortest_paths_and_what_comprehensions_collect() {
+    use chronograph_core::{QueryOptions, query_with};
+
+    let snap = diamond();
+    let limited = |text: &str, n| {
+        let options = QueryOptions { max_rows: Some(n) };
+        query_with(&snap, text, &BTreeMap::new(), &options)
+    };
+    for (text, needed) in [
+        // For each row again, not for all of them.
+        ("RETURN [(a)-->(b) | b]", 5),
+        (
+            "UNWIND [1, 2] AS x RETURN [(a)-->(b) WHERE id(b) = 'd' | b]",
+            3,
+        ),
+        ("RETURN [(a)-->(b) | [(c)-[*]->(d) | d]]", 11),
+        // b, c, d from a; d from b and c.
+        ("MATCH shortestPath((a)-[*]->(b)) RETURN 1", 5),
+        // Two of them lead from a to d.
+        ("MATCH allShortestPaths((a)-[*]->(b)) RETURN 1", 6),
+        ("MATCH shortestPath((a)-[*0..]->(b)) RETURN 1", 9),
+    ] {
+        assert_eq!(limited(text, needed).unwrap(), run(&snap, text), "{text}");
+        let error = limited(text, needed - 1).unwrap_err();
+        assert!(matches!(error, Error::LimitExceeded(_)), "{text}: {error}");
+    }
 }

@@ -64,8 +64,10 @@ fn partition_quality<'py>(
 }
 
 /// Louvain communities (seeded local moving and aggregation).
+/// ConvergenceError if more than ``max_moves`` local changes of community are needed
+/// across all levels (unlimited by default).
 #[pyfunction]
-#[pyo3(signature = (snapshot, *, resolution = 1.0, threshold = 1e-7, seed = 0, weighted = false))]
+#[pyo3(signature = (snapshot, *, resolution = 1.0, threshold = 1e-7, seed = 0, weighted = false, max_moves = None))]
 fn louvain_communities<'py>(
     py: Python<'py>,
     snapshot: PyRef<'_, PySnapshot>,
@@ -73,11 +75,16 @@ fn louvain_communities<'py>(
     #[pyo3(from_py_with = arg::threshold)] threshold: f64,
     #[pyo3(from_py_with = arg::seed)] seed: u64,
     weighted: bool,
+    #[pyo3(from_py_with = arg::max_moves)] max_moves: Option<u32>,
 ) -> Out<'py> {
     let g = snapshot.inner.clone();
-    py.compute(move || alg::louvain_communities(&g, resolution, threshold, seed, weighted))
-        .py()?
-        .to_py(py)
+    py.compute(move || {
+        alg::louvain_communities_with_max_moves(
+            &g, resolution, threshold, seed, weighted, max_moves,
+        )
+    })
+    .py()?
+    .to_py(py)
 }
 
 /// Greedy modularity communities (Clauset, Newman and Moore).

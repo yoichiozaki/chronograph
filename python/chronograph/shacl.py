@@ -144,7 +144,7 @@ class Shapes:
     allow),
     :class:`~chronograph.RdfSyntaxError` for a malformed document."""
 
-    __slots__ = ("_native",)
+    __slots__ = ("__weakref__", "_native")
 
     _native: _ShaclShapes
 
@@ -199,7 +199,7 @@ class Validator:
     """The SHACL validation of one version, kept current with :meth:`at` (see :func:`validator`).
     Immutable and thread-safe."""
 
-    __slots__ = ("_native",)
+    __slots__ = ("__weakref__", "_native")
 
     _native: _ShaclValidator
 

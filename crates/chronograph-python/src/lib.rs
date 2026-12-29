@@ -7,17 +7,16 @@
 //! hierarchy defined in pure Python in `chronograph._errors`.
 
 use std::ops::{Deref, DerefMut, RangeInclusive};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::{self, ThreadId};
 
 use chronograph_core as core;
 use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::{PyException, PyRuntimeError, PyTypeError};
+use pyo3::gc::{PyTraverseError, PyVisit};
 use pyo3::prelude::*;
 use pyo3::sync::MutexExt;
-use pyo3::types::{
-    PyBool, PyBytes, PyDict, PyInt, PyIterator, PyList, PyMemoryView, PyString, PyTuple,
-};
+use pyo3::types::{PyBytes, PyDict, PyInt, PyIterator, PyList, PyMemoryView, PyString, PyTuple};
 
 mod algorithms;
 mod arg;
@@ -30,6 +29,7 @@ mod dominators;
 mod incremental;
 mod lp;
 mod multi;
+mod networkx;
 mod ontology;
 mod query;
 mod rdf;
@@ -138,6 +138,17 @@ fn to_py_err(e: core::Error) -> PyErr {
         E::ReplayConflict { version, conflicts } => {
             let details: Vec<ConflictTuple> = conflicts.into_iter().map(conflict_tuple).collect();
             exc::ReplayConflictError::new_err((msg, details, version))
+        }
+        E::Io {
+            raw_os_error: Some(code),
+            ..
+        } => {
+            // On Windows OSError translates the fourth argument (winerror) to errno.
+            #[cfg(windows)]
+            let args = (0, msg, None::<String>, code);
+            #[cfg(not(windows))]
+            let args = (code, msg);
+            exc::RepositoryError::new_err(args)
         }
         E::Io { .. } => exc::RepositoryError::new_err((msg,)),
         E::Locked(_) => exc::RepositoryLockedError::new_err((msg,)),
@@ -313,8 +324,7 @@ impl<T> IntoPyResult<T> for PyResult<core::Result<T>> {
     }
 }
 
-/// Validated edge weight: an `int` (not `bool`) in `0..=2**64-1`. Validation happens on the
-/// Python object before any numeric extraction.
+/// Validated edge weight: `operator.index` in `0..=2**64-1`, excluding `bool`.
 struct Weight(u64);
 
 impl<'a, 'py> FromPyObject<'a, 'py> for Weight {
@@ -343,13 +353,13 @@ fn cannot_pickle<T>(obj: &Bound<'_, T>) -> PyErr {
 }
 
 fn check_weight(obj: &Bound<'_, PyAny>) -> PyResult<u64> {
-    if obj.is_instance_of::<PyBool>() || !obj.is_instance_of::<PyInt>() {
-        return Err(PyTypeError::new_err(format!(
-            "weight must be an int, not {}",
-            type_name(obj)
-        )));
-    }
-    let int = arg::index(obj)?;
+    let converted;
+    let int = if let Ok(int) = obj.cast_exact::<PyInt>() {
+        int
+    } else {
+        converted = arg::to_int(obj, &"weight", "an int")?;
+        &converted
+    };
     if let Ok(weight) = int.extract::<u64>() {
         return Ok(weight);
     }
@@ -992,6 +1002,7 @@ impl PyGraph {
     }
 
     /// Adds an edge (default weight 1), optionally with attributes, atomically.
+    /// Weights accept ``__index__`` (including NumPy integers), not bool or float.
     /// NodeNotFoundError for missing endpoints, EdgeExistsError if it exists (either
     /// orientation if undirected).
     #[pyo3(
@@ -1143,7 +1154,7 @@ impl PyGraph {
     ) -> PyResult<()> {
         let (changes, resolve) = (changes.inner.clone(), Resolve::read(resolve)?);
         self.taken(py, |g| {
-            resolve.run(py, implied_nodes, move |options| {
+            resolve.run(py, implied_nodes, g.is_multigraph(), move |options| {
                 g.apply_diff_with(&changes, options)
             })
         })
@@ -1322,7 +1333,7 @@ impl PyGraph {
             None => graph.commit(message),
             Some(t) => graph.commit_at(message, t).py()?,
         };
-        Ok(PySnapshot { inner })
+        Ok(PySnapshot::from(inner))
     }
 
     fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
@@ -1367,6 +1378,18 @@ impl PyGraph {
 #[pyclass(name = "Snapshot", module = "chronograph", frozen, weakref)]
 struct PySnapshot {
     inner: core::Snapshot,
+    /// What the NetworkX backend has made of the version. It belongs to this object and not to the version, so that the
+    /// garbage collector sees who has it.
+    kept: OnceLock<Py<PyDict>>,
+}
+
+impl From<core::Snapshot> for PySnapshot {
+    fn from(inner: core::Snapshot) -> Self {
+        PySnapshot {
+            inner,
+            kept: OnceLock::new(),
+        }
+    }
 }
 
 #[pymethods]
@@ -1393,6 +1416,25 @@ impl PySnapshot {
     #[getter]
     fn multigraph(&self) -> bool {
         self.inner.is_multigraph()
+    }
+
+    /// By this name, the functions of NetworkX that take a version find who runs them.
+    #[classattr]
+    #[pyo3(name = "__networkx_backend__")]
+    const NETWORKX_BACKEND: &'static str = "chronograph";
+
+    /// The same as ``directed``, by the name that the functions of NetworkX ask for.
+    fn is_directed(&self) -> bool {
+        self.inner.is_directed()
+    }
+
+    /// The same as ``multigraph``, by the name that the functions of NetworkX ask for.
+    fn is_multigraph(&self) -> bool {
+        self.inner.is_multigraph()
+    }
+
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        visit.call(self.kept.get())
     }
 
     /// Parallel edges of a multigraph as `(u, v, key, weight)` (with `data=True` also the
@@ -1475,7 +1517,7 @@ impl PySnapshot {
     fn parent(&self, py: Python<'_>) -> PyResult<Option<PySnapshot>> {
         let snap = self.inner.clone();
         let parent = py.compute(move || snap.parent())?;
-        Ok(parent.map(|inner| PySnapshot { inner }))
+        Ok(parent.map(PySnapshot::from))
     }
 
     /// The version ``version_id`` of this history (this version or an ancestor) as a Snapshot,
@@ -1486,7 +1528,7 @@ impl PySnapshot {
         let id = version_id.parse::<core::VersionId>().py()?;
         let snap = self.inner.clone();
         let inner = py.compute(move || snap.ancestor(id)).py()?;
-        Ok(PySnapshot { inner })
+        Ok(PySnapshot::from(inner))
     }
 
     /// The newest version of this history whose time is at most ``timestamp``, or None if every
@@ -1501,7 +1543,7 @@ impl PySnapshot {
         let snap = self.inner.clone();
         Ok(py
             .compute(move || snap.as_of(timestamp))?
-            .map(|inner| PySnapshot { inner }))
+            .map(PySnapshot::from))
     }
 
     /// The same content as the root of a history of its own: a new version with this version's
@@ -1511,9 +1553,7 @@ impl PySnapshot {
     /// and its descendants with ``at``; ``diff`` works across the cut, while ``merge``,
     /// ``rebase`` and ``common_ancestor`` find no common ancestor (LineageError).
     fn without_history(&self) -> PySnapshot {
-        PySnapshot {
-            inner: self.inner.without_history(),
-        }
+        PySnapshot::from(self.inner.without_history())
     }
 
     /// The commits from the root to this version as (version_id, timestamp, message), oldest
@@ -1894,7 +1934,7 @@ fn snapshot_from_bytes(py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<PySn
     let inner = py
         .compute(move || core::Snapshot::from_bytes(&bytes))
         .py()?;
-    Ok(PySnapshot { inner })
+    Ok(PySnapshot::from(inner))
 }
 
 /// A copy of the bytes of any bytes-like object (any object with the buffer protocol, whatever
@@ -1951,38 +1991,24 @@ struct PyPaths {
     inner: core::ShortestPaths,
 }
 
-#[pymethods]
-impl PyPaths {
+incremental::index_methods! {
+    PyPaths, sssp_stats;
+
+    /// The same index (same labels, version and stats) with another update policy for future
+    /// at() calls. O(1).
+    with_policy;
+
+    /// Index for a descendant snapshot (or the same version). Under the "conservative" policy
+    /// the update is incremental when every commit on the way only inserts or lowers costs and a
+    /// full rebuild with a recorded reason otherwise; the "dynamic" policy also repairs removals
+    /// and weight increases incrementally. LineageError for ancestors, siblings or other
+    /// lineages; SourceMissingError if the target lacks the root.
+    at;
+
     /// Root node ID: the source, or with direction "reverse" the target of every path.
     #[getter]
     fn source(&self) -> String {
         self.inner.source().to_string()
-    }
-
-    /// Version this index describes.
-    #[getter]
-    fn version_id(&self) -> String {
-        self.inner.version_id().to_string()
-    }
-
-    /// The snapshot this index describes.
-    #[getter]
-    fn snapshot(&self) -> PySnapshot {
-        PySnapshot {
-            inner: self.inner.snapshot().clone(),
-        }
-    }
-
-    /// "build", "incremental" or "rebuild".
-    #[getter]
-    fn mode(&self) -> &'static str {
-        self.inner.mode().as_str()
-    }
-
-    /// Update policy used by at(): "conservative" or "dynamic".
-    #[getter]
-    fn policy(&self) -> &'static str {
-        self.inner.policy().as_str()
     }
 
     /// "forward" (distances from the root) or "reverse" (distances to the root).
@@ -1995,12 +2021,6 @@ impl PyPaths {
     #[getter]
     fn reachable_count(&self) -> usize {
         self.inner.reachable_count()
-    }
-
-    /// Work counters of the operation that produced this index (a new dict on every access).
-    #[getter]
-    fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        sssp_stats(py, self.inner.stats())
     }
 
     /// Exact distance as int, None if unreachable; NodeNotFoundError if the node is not in this
@@ -2037,25 +2057,6 @@ impl PyPaths {
         dict(py, tree.iter().map(|(node, pred)| (&**node, &**pred)))
     }
 
-    /// The same index (same labels, version and stats) with another update policy for future
-    /// at() calls. O(1).
-    fn with_policy(&self, policy: &str) -> PyResult<PyPaths> {
-        Ok(PyPaths {
-            inner: self.inner.with_policy(parse_policy(policy)?),
-        })
-    }
-
-    /// Index for a descendant snapshot (or the same version). Under the "conservative" policy
-    /// the update is incremental when every commit on the way only inserts or lowers costs and a
-    /// full rebuild with a recorded reason otherwise; the "dynamic" policy also repairs removals
-    /// and weight increases incrementally. LineageError for ancestors, siblings or other
-    /// lineages; SourceMissingError if the target lacks the root.
-    fn at(&self, py: Python<'_>, target: PyRef<'_, PySnapshot>) -> PyResult<PyPaths> {
-        let (me, snap) = (self.inner.clone(), target.inner.clone());
-        let inner = py.compute(move || me.at(&snap)).py()?;
-        Ok(PyPaths { inner })
-    }
-
     /// Changed distances {node: (old, new)} versus another index with the same root, direction
     /// and lineage (siblings allowed), for nodes present in both versions, sorted by node ID.
     fn diff<'py>(
@@ -2066,18 +2067,6 @@ impl PyPaths {
         let (a, b) = (self.inner.clone(), other.inner.clone());
         let changes = py.compute(move || a.diff(&b)).py()?;
         changes_to_dict(py, changes, |distance| distance)
-    }
-
-    fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<()> {
-        Err(cannot_pickle(slf))
-    }
-
-    fn __copy__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
-        slf
-    }
-
-    fn __deepcopy__<'a>(slf: PyRef<'a, Self>, _memo: &Bound<'_, PyAny>) -> PyRef<'a, Self> {
-        slf
     }
 
     fn __repr__(&self) -> String {
@@ -2092,27 +2081,41 @@ impl PyPaths {
     }
 }
 
+fn connectivity_stats<'py>(
+    py: Python<'py>,
+    s: &core::ConnectivityStats,
+) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("mode", s.mode.as_str())?;
+    d.set_item("reason", s.reason.as_deref())?;
+    d.set_item("version_steps", s.version_steps)?;
+    d.set_item("changed_edges", s.changed_edges)?;
+    d.set_item("scanned_edges", s.scanned_edges)?;
+    d.set_item("added_nodes", s.added_nodes)?;
+    d.set_item("removed_nodes", s.removed_nodes)?;
+    d.set_item("verified_removals", s.verified_removals)?;
+    d.set_item("unions", s.unions)?;
+    d.set_item("find_steps", s.find_steps)?;
+    d.set_item("copied_blocks", s.copied_blocks)?;
+    Ok(d)
+}
+
 /// Immutable connected-components index of one version (see connectivity()).
 #[pyclass(name = "Components", module = "chronograph", frozen, weakref)]
 struct PyComponents {
     inner: core::Components,
 }
 
-#[pymethods]
-impl PyComponents {
-    /// Version this index describes.
-    #[getter]
-    fn version_id(&self) -> String {
-        self.inner.version_id().to_string()
-    }
+incremental::index_methods! {
+    PyComponents, connectivity_stats;
 
-    /// The snapshot this index describes.
-    #[getter]
-    fn snapshot(&self) -> PySnapshot {
-        PySnapshot {
-            inner: self.inner.snapshot().clone(),
-        }
-    }
+    /// The same index with another update policy for future at() calls. O(1).
+    with_policy;
+
+    /// Index for a descendant snapshot (or the same version); same rules as Paths.at(). Under the
+    /// "dynamic" policy edge removals that keep their endpoints connected, and removals of
+    /// isolated nodes, are incremental too.
+    at;
 
     /// Number of connected components (isolated nodes count).
     #[getter]
@@ -2120,41 +2123,10 @@ impl PyComponents {
         self.inner.component_count()
     }
 
-    /// "build", "incremental" or "rebuild".
-    #[getter]
-    fn mode(&self) -> &'static str {
-        self.inner.mode().as_str()
-    }
-
-    /// Update policy used by at(): "conservative" or "dynamic".
-    #[getter]
-    fn policy(&self) -> &'static str {
-        self.inner.policy().as_str()
-    }
-
     /// Whether arc orientation is ignored (weakly connected components).
     #[getter]
     fn weak(&self) -> bool {
         self.inner.options().weak
-    }
-
-    /// Work counters of the operation that produced this index (a new dict on every access).
-    #[getter]
-    fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let s = self.inner.stats();
-        let d = PyDict::new(py);
-        d.set_item("mode", s.mode.as_str())?;
-        d.set_item("reason", s.reason.as_deref())?;
-        d.set_item("version_steps", s.version_steps)?;
-        d.set_item("changed_edges", s.changed_edges)?;
-        d.set_item("scanned_edges", s.scanned_edges)?;
-        d.set_item("added_nodes", s.added_nodes)?;
-        d.set_item("removed_nodes", s.removed_nodes)?;
-        d.set_item("verified_removals", s.verified_removals)?;
-        d.set_item("unions", s.unions)?;
-        d.set_item("find_steps", s.find_steps)?;
-        d.set_item("copied_blocks", s.copied_blocks)?;
-        Ok(d)
     }
 
     /// Whether u and v are connected (a node is connected to itself). NodeNotFoundError if
@@ -2184,22 +2156,6 @@ impl PyComponents {
         groups_to_list(py, &groups)
     }
 
-    /// The same index with another update policy for future at() calls. O(1).
-    fn with_policy(&self, policy: &str) -> PyResult<PyComponents> {
-        Ok(PyComponents {
-            inner: self.inner.with_policy(parse_policy(policy)?),
-        })
-    }
-
-    /// Index for a descendant snapshot (or the same version); same rules as Paths.at(). Under the
-    /// "dynamic" policy edge removals that keep their endpoints connected, and removals of
-    /// isolated nodes, are incremental too.
-    fn at(&self, py: Python<'_>, target: PyRef<'_, PySnapshot>) -> PyResult<PyComponents> {
-        let (me, snap) = (self.inner.clone(), target.inner.clone());
-        let inner = py.compute(move || me.at(&snap)).py()?;
-        Ok(PyComponents { inner })
-    }
-
     /// The nodes whose component has another name in another index of the lineage (siblings
     /// allowed), as {node: (old, new)} with the answers of representative(), for nodes present in
     /// both versions, sorted by node ID.
@@ -2211,18 +2167,6 @@ impl PyComponents {
         let (a, b) = (self.inner.clone(), other.inner.clone());
         let changes = py.compute(move || a.diff(&b)).py()?;
         changes_to_dict(py, changes, |name| name.to_string())
-    }
-
-    fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<()> {
-        Err(cannot_pickle(slf))
-    }
-
-    fn __copy__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
-        slf
-    }
-
-    fn __deepcopy__<'a>(slf: PyRef<'a, Self>, _memo: &Bound<'_, PyAny>) -> PyRef<'a, Self> {
-        slf
     }
 
     fn __repr__(&self) -> String {
@@ -2241,7 +2185,7 @@ impl PyComponents {
 /// attributes. Usable as a change set for Graph.apply_diff(). Lists produced by diff() are sorted
 /// by node IDs (attribute changes then by key), with undirected edges reported as u <= v; a Diff
 /// constructed directly keeps the given order.
-#[pyclass(name = "Diff", module = "chronograph", frozen)]
+#[pyclass(name = "Diff", module = "chronograph", frozen, weakref)]
 struct PyDiff {
     /// Shared, so that native work on a change set (replay, composition, inversion) can take a
     /// handle in O(1) and run with the interpreter detached.
@@ -2663,10 +2607,11 @@ fn merge(
         theirs.inner.clone(),
         message.to_string(),
     );
-    let inner = Resolve::read(resolve)?.run(py, implied_nodes, move |options| {
-        core::merge_with(&a, &b, &message, timestamp, options)
-    })?;
-    Ok(PySnapshot { inner })
+    let inner =
+        Resolve::read(resolve)?.run(py, implied_nodes, a.is_multigraph(), move |options| {
+            core::merge_with(&a, &b, &message, timestamp, options)
+        })?;
+    Ok(PySnapshot::from(inner))
 }
 
 /// What a merge of ``theirs`` into ``ours`` changes in ``ours``, as a Diff: ``diff(ours, merge(ours,
@@ -2691,9 +2636,10 @@ fn merge_changes(
     resolve: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<PyDiff> {
     let (a, b) = (ours.inner.clone(), theirs.inner.clone());
-    let inner = Resolve::read(resolve)?.run(py, implied_nodes, move |options| {
-        core::merge_changes_with(&a, &b, options)
-    })?;
+    let inner =
+        Resolve::read(resolve)?.run(py, implied_nodes, a.is_multigraph(), move |options| {
+            core::merge_changes_with(&a, &b, options)
+        })?;
     Ok(PyDiff::from(inner))
 }
 
@@ -2749,10 +2695,11 @@ fn rebase(
     resolve: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<PySnapshot> {
     let (a, b) = (snapshot.inner.clone(), onto.inner.clone());
-    let inner = Resolve::read(resolve)?.run(py, implied_nodes, move |options| {
-        core::rebase_with(&a, &b, options)
-    })?;
-    Ok(PySnapshot { inner })
+    let inner =
+        Resolve::read(resolve)?.run(py, implied_nodes, a.is_multigraph(), move |options| {
+            core::rebase_with(&a, &b, options)
+        })?;
+    Ok(PySnapshot::from(inner))
 }
 
 /// Corrects version ``version_id`` of ``snapshot``'s history: a new commit on top of it applies
@@ -2780,10 +2727,11 @@ fn amend(
         changes.inner.clone(),
         message.to_owned(),
     );
-    let inner = Resolve::read(resolve)?.run(py, implied_nodes, move |options| {
-        core::amend_with(&s, id, &d, &m, options)
-    })?;
-    Ok(PySnapshot { inner })
+    let inner =
+        Resolve::read(resolve)?.run(py, implied_nodes, s.is_multigraph(), move |options| {
+            core::amend_with(&s, id, &d, &m, options)
+        })?;
+    Ok(PySnapshot::from(inner))
 }
 
 /// Undoes commit ``version_id`` with a new commit on top of ``snapshot``: the inverse of that
@@ -2810,10 +2758,11 @@ fn revert(
 ) -> PyResult<PySnapshot> {
     let id = version_id.parse::<core::VersionId>().py()?;
     let (s, m) = (snapshot.inner.clone(), message.to_owned());
-    let inner = Resolve::read(resolve)?.run(py, implied_nodes, move |options| {
-        core::revert_with(&s, id, &m, options)
-    })?;
-    Ok(PySnapshot { inner })
+    let inner =
+        Resolve::read(resolve)?.run(py, implied_nodes, s.is_multigraph(), move |options| {
+            core::revert_with(&s, id, &m, options)
+        })?;
+    Ok(PySnapshot::from(inner))
 }
 
 /// Runs a query (see ``chronograph.query``) and returns ``(columns, rows)``. A syntax error
@@ -3091,44 +3040,21 @@ struct PyStrongComponents {
     inner: core::StrongComponents,
 }
 
-#[pymethods]
-impl PyStrongComponents {
-    /// Version this index describes.
-    #[getter]
-    fn version_id(&self) -> String {
-        self.inner.version_id().to_string()
-    }
+incremental::index_methods! {
+    PyStrongComponents, strong_stats;
 
-    /// The snapshot this index describes.
-    #[getter]
-    fn snapshot(&self) -> PySnapshot {
-        PySnapshot {
-            inner: self.inner.snapshot().clone(),
-        }
-    }
+    /// The same index with another update policy for future at() calls. O(1).
+    with_policy;
+
+    /// Index for a descendant snapshot (or the same version). Insertions are incremental; with
+    /// the "dynamic" policy removals are repaired too (removals inside a component are bypassed
+    /// or the component is recomputed locally).
+    at;
 
     /// Number of strongly connected components.
     #[getter]
     fn component_count(&self) -> usize {
         self.inner.component_count()
-    }
-
-    /// "build", "incremental" or "rebuild".
-    #[getter]
-    fn mode(&self) -> &'static str {
-        self.inner.mode().as_str()
-    }
-
-    /// Update policy used by at(): "conservative" or "dynamic".
-    #[getter]
-    fn policy(&self) -> &'static str {
-        self.inner.policy().as_str()
-    }
-
-    /// Work counters of the operation that produced this index (a new dict on every access).
-    #[getter]
-    fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        strong_stats(py, self.inner.stats())
     }
 
     /// Whether u and v lie in the same strongly connected component. NodeNotFoundError if
@@ -3176,22 +3102,6 @@ impl PyStrongComponents {
         groups_to_list(py, &groups)
     }
 
-    /// The same index with another update policy for future at() calls. O(1).
-    fn with_policy(&self, policy: &str) -> PyResult<PyStrongComponents> {
-        Ok(PyStrongComponents {
-            inner: self.inner.with_policy(parse_policy(policy)?),
-        })
-    }
-
-    /// Index for a descendant snapshot (or the same version). Insertions are incremental; with
-    /// the "dynamic" policy removals are repaired too (removals inside a component are bypassed
-    /// or the component is recomputed locally).
-    fn at(&self, py: Python<'_>, target: PyRef<'_, PySnapshot>) -> PyResult<PyStrongComponents> {
-        let (me, snap) = (self.inner.clone(), target.inner.clone());
-        let inner = py.compute(move || me.at(&snap)).py()?;
-        Ok(PyStrongComponents { inner })
-    }
-
     /// The nodes whose component has another name in another index of the lineage (siblings
     /// allowed), as {node: (old, new)} with the answers of representative(), for nodes present in
     /// both versions, sorted by node ID.
@@ -3203,18 +3113,6 @@ impl PyStrongComponents {
         let (a, b) = (self.inner.clone(), other.inner.clone());
         let changes = py.compute(move || a.diff(&b)).py()?;
         changes_to_dict(py, changes, |name| name.to_string())
-    }
-
-    fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<()> {
-        Err(cannot_pickle(slf))
-    }
-
-    fn __copy__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
-        slf
-    }
-
-    fn __deepcopy__<'a>(slf: PyRef<'a, Self>, _memo: &Bound<'_, PyAny>) -> PyRef<'a, Self> {
-        slf
     }
 
     fn __repr__(&self) -> String {
@@ -3266,44 +3164,20 @@ struct PyTriangles {
     inner: core::Triangles,
 }
 
-#[pymethods]
-impl PyTriangles {
-    /// Version this index describes.
-    #[getter]
-    fn version_id(&self) -> String {
-        self.inner.version_id().to_string()
-    }
+incremental::index_methods! {
+    PyTriangles, triangle_stats;
 
-    /// The snapshot this index describes.
-    #[getter]
-    fn snapshot(&self) -> PySnapshot {
-        PySnapshot {
-            inner: self.inner.snapshot().clone(),
-        }
-    }
+    /// The same index with another update policy for future at() calls. O(1).
+    with_policy;
+
+    /// Index for a descendant snapshot (or the same version). Insertions are incremental; with
+    /// the "dynamic" policy removals are too.
+    at;
 
     /// Number of triangles in the version.
     #[getter]
     fn triangle_count(&self) -> u64 {
         self.inner.triangle_count()
-    }
-
-    /// "build", "incremental" or "rebuild".
-    #[getter]
-    fn mode(&self) -> &'static str {
-        self.inner.mode().as_str()
-    }
-
-    /// Update policy used by at(): "conservative" or "dynamic".
-    #[getter]
-    fn policy(&self) -> &'static str {
-        self.inner.policy().as_str()
-    }
-
-    /// Work counters of the operation that produced this index (a new dict on every access).
-    #[getter]
-    fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        triangle_stats(py, self.inner.stats())
     }
 
     /// Number of triangles containing ``node``. NodeNotFoundError if missing.
@@ -3333,21 +3207,6 @@ impl PyTriangles {
         dict(py, counts.iter().map(|(n, t)| (&**n, *t)))
     }
 
-    /// The same index with another update policy for future at() calls. O(1).
-    fn with_policy(&self, policy: &str) -> PyResult<PyTriangles> {
-        Ok(PyTriangles {
-            inner: self.inner.with_policy(parse_policy(policy)?),
-        })
-    }
-
-    /// Index for a descendant snapshot (or the same version). Insertions are incremental; with
-    /// the "dynamic" policy removals are too.
-    fn at(&self, py: Python<'_>, target: PyRef<'_, PySnapshot>) -> PyResult<PyTriangles> {
-        let (me, snap) = (self.inner.clone(), target.inner.clone());
-        let inner = py.compute(move || me.at(&snap)).py()?;
-        Ok(PyTriangles { inner })
-    }
-
     /// Changed triangle counts {node: (old, new)} versus another index of the lineage (siblings
     /// allowed), for nodes present in both versions, sorted by node ID.
     fn diff<'py>(
@@ -3358,18 +3217,6 @@ impl PyTriangles {
         let (a, b) = (self.inner.clone(), other.inner.clone());
         let changes = py.compute(move || a.diff(&b)).py()?;
         changes_to_dict(py, changes, |count| count)
-    }
-
-    fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<()> {
-        Err(cannot_pickle(slf))
-    }
-
-    fn __copy__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
-        slf
-    }
-
-    fn __deepcopy__<'a>(slf: PyRef<'a, Self>, _memo: &Bound<'_, PyAny>) -> PyRef<'a, Self> {
-        slf
     }
 
     fn __repr__(&self) -> String {
@@ -3422,44 +3269,20 @@ struct PyCoreNumbers {
     inner: core::CoreNumbers,
 }
 
-#[pymethods]
-impl PyCoreNumbers {
-    /// Version this index describes.
-    #[getter]
-    fn version_id(&self) -> String {
-        self.inner.version_id().to_string()
-    }
+incremental::index_methods! {
+    PyCoreNumbers, core_stats;
 
-    /// The snapshot this index describes.
-    #[getter]
-    fn snapshot(&self) -> PySnapshot {
-        PySnapshot {
-            inner: self.inner.snapshot().clone(),
-        }
-    }
+    /// The same index with another update policy for future at() calls.
+    with_policy;
+
+    /// Index for a descendant snapshot (or the same version). Insertions are incremental; with
+    /// the "dynamic" policy removals are too.
+    at;
 
     /// The largest core number (degeneracy); 0 without edges.
     #[getter]
     fn degeneracy(&self) -> u32 {
         self.inner.degeneracy()
-    }
-
-    /// "build", "incremental" or "rebuild".
-    #[getter]
-    fn mode(&self) -> &'static str {
-        self.inner.mode().as_str()
-    }
-
-    /// Update policy used by at(): "conservative" or "dynamic".
-    #[getter]
-    fn policy(&self) -> &'static str {
-        self.inner.policy().as_str()
-    }
-
-    /// Work counters of the operation that produced this index (a new dict on every access).
-    #[getter]
-    fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        core_stats(py, self.inner.stats())
     }
 
     /// Core number of ``node``. NodeNotFoundError if missing.
@@ -3488,21 +3311,6 @@ impl PyCoreNumbers {
         dict(py, cores.iter().map(|(n, c)| (&**n, *c)))
     }
 
-    /// The same index with another update policy for future at() calls.
-    fn with_policy(&self, policy: &str) -> PyResult<PyCoreNumbers> {
-        Ok(PyCoreNumbers {
-            inner: self.inner.with_policy(parse_policy(policy)?),
-        })
-    }
-
-    /// Index for a descendant snapshot (or the same version). Insertions are incremental; with
-    /// the "dynamic" policy removals are too.
-    fn at(&self, py: Python<'_>, target: PyRef<'_, PySnapshot>) -> PyResult<PyCoreNumbers> {
-        let (me, snap) = (self.inner.clone(), target.inner.clone());
-        let inner = py.compute(move || me.at(&snap)).py()?;
-        Ok(PyCoreNumbers { inner })
-    }
-
     /// Changed core numbers {node: (old, new)} versus another index of the lineage (siblings
     /// allowed), for nodes present in both versions, sorted by node ID.
     fn diff<'py>(
@@ -3513,18 +3321,6 @@ impl PyCoreNumbers {
         let (a, b) = (self.inner.clone(), other.inner.clone());
         let changes = py.compute(move || a.diff(&b)).py()?;
         changes_to_dict(py, changes, |core| core)
-    }
-
-    fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<()> {
-        Err(cannot_pickle(slf))
-    }
-
-    fn __copy__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
-        slf
-    }
-
-    fn __deepcopy__<'a>(slf: PyRef<'a, Self>, _memo: &Bound<'_, PyAny>) -> PyRef<'a, Self> {
-        slf
     }
 
     fn __repr__(&self) -> String {
@@ -3575,8 +3371,18 @@ struct PyMaxFlow {
     inner: core::MaxFlow,
 }
 
-#[pymethods]
-impl PyMaxFlow {
+incremental::index_methods! {
+    PyMaxFlow, flow_stats;
+
+    /// The same index with another update policy for future at() calls. O(1).
+    with_policy;
+
+    /// Index for a descendant snapshot (or the same version), continuing from the previous flow.
+    /// Insertions and capacity increases are incremental; with the "dynamic" policy removals and
+    /// capacity decreases are repaired too. SourceMissingError / SinkMissingError if a terminal
+    /// was removed.
+    at;
+
     /// Source node ID.
     #[getter]
     fn source(&self) -> String {
@@ -3589,42 +3395,10 @@ impl PyMaxFlow {
         self.inner.sink().to_string()
     }
 
-    /// Version this index describes.
-    #[getter]
-    fn version_id(&self) -> String {
-        self.inner.version_id().to_string()
-    }
-
-    /// The snapshot this index describes.
-    #[getter]
-    fn snapshot(&self) -> PySnapshot {
-        PySnapshot {
-            inner: self.inner.snapshot().clone(),
-        }
-    }
-
     /// Value of a maximum flow (an exact int; it can exceed 2**64 - 1).
     #[getter]
     fn value(&self) -> u128 {
         self.inner.value()
-    }
-
-    /// "build", "incremental" or "rebuild".
-    #[getter]
-    fn mode(&self) -> &'static str {
-        self.inner.mode().as_str()
-    }
-
-    /// Update policy used by at(): "conservative" or "dynamic".
-    #[getter]
-    fn policy(&self) -> &'static str {
-        self.inner.policy().as_str()
-    }
-
-    /// Work counters of the operation that produced this index (a new dict on every access).
-    #[getter]
-    fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        flow_stats(py, self.inner.stats())
     }
 
     /// Source side of the minimal minimum cut (nodes reachable from the source in the residual
@@ -3645,23 +3419,6 @@ impl PyMaxFlow {
         edges_to_list(py, &self.inner.cut_edges())
     }
 
-    /// The same index with another update policy for future at() calls. O(1).
-    fn with_policy(&self, policy: &str) -> PyResult<PyMaxFlow> {
-        Ok(PyMaxFlow {
-            inner: self.inner.with_policy(parse_policy(policy)?),
-        })
-    }
-
-    /// Index for a descendant snapshot (or the same version), continuing from the previous flow.
-    /// Insertions and capacity increases are incremental; with the "dynamic" policy removals and
-    /// capacity decreases are repaired too. SourceMissingError / SinkMissingError if a terminal
-    /// was removed.
-    fn at(&self, py: Python<'_>, target: PyRef<'_, PySnapshot>) -> PyResult<PyMaxFlow> {
-        let (me, snap) = (self.inner.clone(), target.inner.clone());
-        let inner = py.compute(move || me.at(&snap)).py()?;
-        Ok(PyMaxFlow { inner })
-    }
-
     /// The nodes that change sides of the minimal minimum cut versus another index with the same
     /// source, sink and lineage (siblings allowed), as {node: (old, new)} with the answers of
     /// on_source_side(), for nodes present in both versions, sorted by node ID.
@@ -3673,18 +3430,6 @@ impl PyMaxFlow {
         let (a, b) = (self.inner.clone(), other.inner.clone());
         let changes = py.compute(move || a.diff(&b)).py()?;
         changes_to_dict(py, changes, |side| side)
-    }
-
-    fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<()> {
-        Err(cannot_pickle(slf))
-    }
-
-    fn __copy__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
-        slf
-    }
-
-    fn __deepcopy__<'a>(slf: PyRef<'a, Self>, _memo: &Bound<'_, PyAny>) -> PyRef<'a, Self> {
-        slf
     }
 
     fn __repr__(&self) -> String {
@@ -3756,6 +3501,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(repo::_open_remote_repository, m)?)?;
     m.add_function(wrap_pyfunction!(_draft, m)?)?;
     m.add_function(wrap_pyfunction!(cancel::_watched, m)?)?;
+    m.add_function(wrap_pyfunction!(cancel::_sequence_allowed, m)?)?;
     m.add_function(wrap_pyfunction!(_query, m)?)?;
     m.add_class::<incremental::PyPageRankIndex>()?;
     m.add_class::<incremental::PyLocalIndex>()?;
@@ -3800,6 +3546,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     csr::register(m)?;
     algorithms::register(m)?;
     lp::register(m)?;
+    networkx::register(m)?;
     rdf::register(m)?;
     shacl::register(m)?;
     ontology::register(m)?;

@@ -12,7 +12,7 @@ use core::Remote;
 use pyo3::exceptions::{PyRuntimeError, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::pyclass::{PyTraverseError, PyVisit};
-use pyo3::types::{PyBool, PyBytes, PyDict, PyList, PyString};
+use pyo3::types::{PyBool, PyDict, PyList, PyString};
 
 use crate::arg::{self, Items};
 use crate::cancel::{self, Compute, Failure, list, program};
@@ -34,7 +34,7 @@ pub(crate) fn seconds(what: &str, seconds: f64, positive: bool) -> PyResult<Dura
         .filter(|d| !(positive && d.is_zero()))
         .ok_or_else(|| {
             core::Error::InvalidArgument(format!(
-                "{what} must be a finite number of seconds {} 0, not {seconds}",
+                "{what} must be a finite number of seconds {} 0 and < 2**64, not {seconds:?}",
                 if positive { ">" } else { ">=" }
             ))
         })
@@ -308,15 +308,27 @@ impl PyRepository {
     fn load(&self, py: Python<'_>, commit_id: &str) -> PyResult<PySnapshot> {
         let (repo, id) = (&self.inner, parse_id(commit_id)?);
         let inner = py.compute(move || repo.load(id)).py()?;
-        Ok(PySnapshot { inner })
+        Ok(PySnapshot::from(inner))
     }
 
     /// The commits of ``commit_id``'s history, oldest first: every commit once and after those it
     /// builds on. For a merge that is the history of its parent, then what the merge brought in,
-    /// then the merge.
-    fn log<'py>(&self, py: Python<'py>, commit_id: &str) -> PyResult<Bound<'py, PyList>> {
+    /// then the merge. With a nonnegative ``limit``, reads and checks only up to that many
+    /// commits, newest first: nearest by number of links, parent before the version merged.
+    #[pyo3(signature = (commit_id, *, limit = None))]
+    fn log<'py>(
+        &self,
+        py: Python<'py>,
+        commit_id: &str,
+        #[pyo3(from_py_with = arg::limit)] limit: Option<usize>,
+    ) -> PyResult<Bound<'py, PyList>> {
         let (repo, id) = (&self.inner, parse_id(commit_id)?);
-        let commits = py.compute(move || repo.log(id)).py()?;
+        let commits = py
+            .compute(move || match limit {
+                Some(n) => repo.log_limited(id, n),
+                None => repo.log(id),
+            })
+            .py()?;
         let info = |c: core::CommitInfo| PyCommitInfo {
             commit_id: c.id.to_string(),
             parent: c.parent.map(|p| p.to_string()),
@@ -385,7 +397,7 @@ impl PyRepository {
     fn checkout(&self, py: Python<'_>, name: &str) -> PyResult<PySnapshot> {
         let repo = &self.inner;
         let inner = py.compute(move || repo.checkout(name)).py()?;
-        Ok(PySnapshot { inner })
+        Ok(PySnapshot::from(inner))
     }
 
     /// Stores ``snapshot`` and points ref ``name`` at it, provided the ref still points at
@@ -429,10 +441,11 @@ impl PyRepository {
     ) -> PyResult<PySnapshot> {
         let (base, snap, repo) = (parse_opt(base)?, snapshot.inner.clone(), &self.inner);
         let check = Check::read(py, name, check)?;
-        let inner = Resolve::read(resolve)?.run_with(py, implied_nodes, move |options| {
+        let multi = snap.is_multigraph();
+        let inner = Resolve::read(resolve)?.run_with(py, implied_nodes, multi, move |options| {
             repo.publish_checked(name, &snap, base, options, |version| check.ask(version))
         })?;
-        Ok(PySnapshot { inner })
+        Ok(PySnapshot::from(inner))
     }
 
     /// Serializable read-modify-write of ref ``name``: ``edit(tip)`` receives the ref's tip
@@ -447,7 +460,7 @@ impl PyRepository {
         let repo = &self.inner;
         let edit = |tip: Option<&core::Snapshot>| {
             program(|py| {
-                let arg = tip.map(|t| PySnapshot { inner: t.clone() });
+                let arg = tip.map(|t| PySnapshot::from(t.clone()));
                 let out = edit.bind(py).call1((arg,))?;
                 match out.cast::<PySnapshot>() {
                     Ok(snap) => Ok(snap.get().inner.clone()),
@@ -459,7 +472,7 @@ impl PyRepository {
             })
         };
         let inner = py.compute(|| repo.update(name, edit))??;
-        Ok(PySnapshot { inner })
+        Ok(PySnapshot::from(inner))
     }
 
     /// A context manager for one change of ref ``name``: entering returns a Graph branched
@@ -575,7 +588,7 @@ impl PyRepository {
     /// host accepts local connections only; ``"0.0.0.0"`` or ``"::"`` accepts any. There is no
     /// TLS: across untrusted networks, put a TLS-terminating proxy or an SSH tunnel in front.
     /// Returns the running RepositoryServer (a context manager; ``stop()`` ends it).
-    /// RepositoryError if the address cannot be bound.
+    /// InvalidValueError for an empty host, RepositoryError if the address cannot be bound.
     #[pyo3(signature = (host = "127.0.0.1", port = 0, *, token = None, read_token = None))]
     fn serve(
         &self,
@@ -586,6 +599,12 @@ impl PyRepository {
         read_token: Option<String>,
     ) -> PyResult<PyRepositoryServer> {
         cancel::check(py)?;
+        if host.is_empty() {
+            return Err(core::Error::InvalidArgument(
+                "host must not be empty".into(),
+            ))
+            .py();
+        }
         let path = self.inner.path().to_path_buf();
         let duration = lock_timeout(self.lock_timeout)?;
         let mut options = core::ServerOptions::new();
@@ -636,14 +655,7 @@ impl PyRepository {
         let mut keep = Vec::new();
         if let Some(ids) = keep_commits.given() {
             // One ID would be taken apart, and an empty text or a missing ref would keep nothing.
-            if ids.is_none() || ids.is_instance_of::<PyString>() || ids.is_instance_of::<PyBytes>()
-            {
-                return Err(PyTypeError::new_err(format!(
-                    "keep_commits must be an iterable of commit IDs, not {}",
-                    type_name(ids)
-                )));
-            }
-            for id in cancel::items(ids)? {
+            for id in cancel::sequence(ids, "keep_commits must be an iterable of commit IDs")? {
                 keep.push(parse_id(&id?.extract::<String>()?)?);
             }
         }
@@ -682,7 +694,7 @@ impl PyRepository {
     ) -> PyResult<PySnapshot> {
         let repo = &self.inner;
         let inner = py.compute(move || repo.compact_ref(name, keep_last)).py()?;
-        Ok(PySnapshot { inner })
+        Ok(PySnapshot::from(inner))
     }
 
     /// Forgets the versions this handle remembers (see the class documentation), releasing
@@ -729,7 +741,7 @@ pub(crate) fn _open_repository(
 /// reports (NotFastForwardError, CommitNotFoundError, ...) are raised as such. Creating one
 /// does not connect. Pickles with its URL, token and timeout; the token is in the pickle in plain
 /// text, so keep it as secret as the token itself.
-#[pyclass(name = "RemoteRepository", module = "chronograph", frozen)]
+#[pyclass(name = "RemoteRepository", module = "chronograph", frozen, weakref)]
 pub(crate) struct PyRemoteRepository {
     inner: core::RemoteRepository,
     token: Option<String>,
@@ -822,7 +834,7 @@ pub(crate) fn _open_remote_repository(
 /// the requests in progress. ``wait()`` blocks until another thread stops it, so a program whose
 /// only job is to serve can end with ``server.wait()`` (Ctrl+C interrupts it) followed by
 /// ``server.drain()``.
-#[pyclass(name = "RepositoryServer", module = "chronograph", frozen)]
+#[pyclass(name = "RepositoryServer", module = "chronograph", frozen, weakref)]
 pub(crate) struct PyRepositoryServer {
     server: Mutex<Option<core::RepositoryServer>>,
     url: String,
@@ -989,9 +1001,7 @@ impl Check {
             return Ok(());
         };
         program(|py| {
-            let version = PySnapshot {
-                inner: version.clone(),
-            };
+            let version = PySnapshot::from(version.clone());
             let answer = function.bind(py).call1((version,))?;
             match answer.cast::<PyBool>() {
                 Ok(answer) if answer.is_true() => Ok(()),
@@ -1023,7 +1033,7 @@ enum TxState {
 }
 
 /// One change of a repository ref as a context manager (see ``Repository.transaction``).
-#[pyclass(name = "Transaction", module = "chronograph")]
+#[pyclass(name = "Transaction", module = "chronograph", weakref)]
 pub(crate) struct PyTransaction {
     repo: Py<PyRepository>,
     name: String,
@@ -1114,7 +1124,8 @@ impl PyTransaction {
         let (name, message, timestamp) = (&self.name, &self.message, self.timestamp);
         let (resolve, check) = (&self.resolve, &self.check);
         let publish = |workspace: &mut core::Graph| {
-            resolve.run_with(py, self.implied_nodes, move |options| {
+            let multi = workspace.is_multigraph();
+            resolve.run_with(py, self.implied_nodes, multi, move |options| {
                 // A new ref whose block neither edited nor committed: nothing to publish.
                 if base.is_none()
                     && workspace.parent_id().is_none()
@@ -1147,7 +1158,7 @@ impl PyTransaction {
     #[getter]
     fn snapshot(&self) -> Option<PySnapshot> {
         match &self.state {
-            TxState::Committed(Some(s)) => Some(PySnapshot { inner: s.clone() }),
+            TxState::Committed(Some(s)) => Some(PySnapshot::from(s.clone())),
             _ => None,
         }
     }

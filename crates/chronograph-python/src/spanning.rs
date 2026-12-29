@@ -5,7 +5,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 
 use crate::cancel::{Compute, dict};
-use crate::{IntoPyResult, PySnapshot, cannot_pickle, check_id, edges_to_list, parse_policy};
+use crate::{IntoPyResult, PySnapshot, check_id, edges_to_list, parse_policy};
 
 fn forest_stats<'py>(
     py: Python<'py>,
@@ -32,21 +32,16 @@ pub(crate) struct PySpanningForest {
     inner: core::SpanningForest,
 }
 
-#[pymethods]
-impl PySpanningForest {
-    /// Version this index describes.
-    #[getter]
-    fn version_id(&self) -> String {
-        self.inner.version_id().to_string()
-    }
+crate::incremental::index_methods! {
+    PySpanningForest, forest_stats;
 
-    /// The snapshot this index describes.
-    #[getter]
-    fn snapshot(&self) -> PySnapshot {
-        PySnapshot {
-            inner: self.inner.snapshot().clone(),
-        }
-    }
+    /// The same index with another update policy for future at() calls. O(1).
+    with_policy;
+
+    /// Index for a descendant snapshot (or the same version). Insertions and cheaper edges are
+    /// incremental; with the "dynamic" policy removals and more expensive edges are repaired
+    /// too.
+    at;
 
     /// Number of edges in the forest: nodes minus trees (connected components).
     #[getter]
@@ -58,24 +53,6 @@ impl PySpanningForest {
     #[getter]
     fn total_weight(&self) -> u128 {
         self.inner.total_weight()
-    }
-
-    /// "build", "incremental" or "rebuild".
-    #[getter]
-    fn mode(&self) -> &'static str {
-        self.inner.mode().as_str()
-    }
-
-    /// Update policy used by at(): "conservative" or "dynamic".
-    #[getter]
-    fn policy(&self) -> &'static str {
-        self.inner.policy().as_str()
-    }
-
-    /// Work counters of the operation that produced this index (a new dict on every access).
-    #[getter]
-    fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        forest_stats(py, self.inner.stats())
     }
 
     /// The forest's edges as (u, v, weight) with u <= v, sorted: exactly
@@ -94,22 +71,6 @@ impl PySpanningForest {
             .py()
     }
 
-    /// The same index with another update policy for future at() calls. O(1).
-    fn with_policy(&self, policy: &str) -> PyResult<PySpanningForest> {
-        Ok(PySpanningForest {
-            inner: self.inner.with_policy(parse_policy(policy)?),
-        })
-    }
-
-    /// Index for a descendant snapshot (or the same version). Insertions and cheaper edges are
-    /// incremental; with the "dynamic" policy removals and more expensive edges are repaired
-    /// too.
-    fn at(&self, py: Python<'_>, target: PyRef<'_, PySnapshot>) -> PyResult<PySpanningForest> {
-        let (me, snap) = (self.inner.clone(), target.inner.clone());
-        let inner = py.compute(move || me.at(&snap)).py()?;
-        Ok(PySpanningForest { inner })
-    }
-
     /// The edges whose place in the forest differs versus another index of the lineage (siblings
     /// allowed), as {(u, v): (old, new)} with u <= v and the edge's weight in each forest (None:
     /// not in it), sorted by (u, v).
@@ -125,18 +86,6 @@ impl PySpanningForest {
             py,
             changes.map(|(u, v, old, new)| ((&**u, &**v), (*old, *new))),
         )
-    }
-
-    fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<()> {
-        Err(cannot_pickle(slf))
-    }
-
-    fn __copy__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
-        slf
-    }
-
-    fn __deepcopy__<'a>(slf: PyRef<'a, Self>, _memo: &Bound<'_, PyAny>) -> PyRef<'a, Self> {
-        slf
     }
 
     fn __repr__(&self) -> String {

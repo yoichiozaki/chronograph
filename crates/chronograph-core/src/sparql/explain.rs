@@ -11,11 +11,11 @@ use std::ptr;
 use super::algebra::{
     Agg, Atom, CExpr, Member, Op, Output, Over, PTerm, PathOp, Plan, Slot, Step, TriplePat,
 };
-use super::ast::{AggFunc, ArithOp, Builtin, CmpOp};
+use super::ast::{AggFunc, ArithOp, Builtin, CmpOp, TermPat};
 use super::eval::{Bound, Eval, Random, Row};
 use super::store::{GraphSel, Store, Tid, UNBOUND};
 use super::{QueryOptions, evaluate, inputs, parser, standing, translate};
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 use crate::plan::{PlanStep, QueryPlan, short};
 use crate::rdf::mapping::require_rdf_graph;
@@ -58,13 +58,23 @@ pub fn explain(
     let q = parser::parse_query(text, options.base.as_deref())?;
     let (bindings, settings) = inputs(&q, options)?;
     let mut store = Store::apart(snapshot);
-    let (plan, dataset) = translate(&mut store, &q, &bindings)?;
+    let services = settings.service.is_some();
+    let (plan, dataset) = translate(&mut store, &q, &bindings, services)?;
     if run {
         store.trace = Some(Box::default());
         evaluate(&mut store, &plan, dataset.clone(), settings.clone())?;
     }
     let trace = store.trace.take();
-    let reason = standing::why_recomputed(&plan, &store, dataset.clone());
+    let reason = if services {
+        // A standing query calls no service, so its plan is another one.
+        match translate(&mut store, &q, &bindings, false) {
+            Ok((plan, dataset)) => standing::why_recomputed(&plan, &store, dataset),
+            Err(Error::InvalidArgument(why)) => Some(why),
+            Err(e) => return Err(e),
+        }
+    } else {
+        standing::why_recomputed(&plan, &store, dataset.clone())
+    };
     let mut prefixes: Vec<(String, String)> = parser::prefixes(text, options.base.as_deref())?
         .into_iter()
         .collect();
@@ -173,6 +183,22 @@ impl Walk<'_> {
             row: self.ev.unit(),
         };
         let mut steps = Vec::new();
+        for name in &plan.unasked {
+            let name = match name {
+                TermPat::Term(Term::Iri(iri)) => self.iri(iri.as_str()),
+                TermPat::Var(v) => format!("?{v}"),
+                other => unreachable!("a service is a variable or an IRI, not {other:?}"),
+            };
+            steps.push(PlanStep {
+                kind: "service",
+                part: format!("SERVICE SILENT {name}"),
+                access: Some("service"),
+                lookup: "no function to ask, one solution without bindings".into(),
+                rows: self.trace.as_ref().map(|_| 1),
+                tried: self.trace.as_ref().map(|_| 0),
+                ..PlanStep::default()
+            });
+        }
         self.op(&plan.op, &start, &mut steps)?;
         let (kind, part) = match &plan.output {
             Output::Select(_) => return Ok(steps),
@@ -395,6 +421,35 @@ impl Walk<'_> {
                 let mut step = self.step("minus", String::new(), element);
                 let right = self.op(b, outer, &mut step.steps)?;
                 step.part = format!("MINUS{}", self.common(&vars, &right));
+                step
+            }
+            Step::Service(call) => {
+                let optional = if call.optional { "OPTIONAL " } else { "" };
+                let silent = if call.silent { "SILENT " } else { "" };
+                let name = self.term(call.service)?;
+                let part = format!("{optional}SERVICE {silent}{name}");
+                let mut step = self.step("service", part, element);
+                step.tried = self.counts(&**call).map(|(_, requests)| requests);
+                step.access = Some("service");
+                let slots: Vec<Slot> = call.vars.iter().map(|&(_, s)| s).collect();
+                let given = slots.iter().copied();
+                let given: Vec<Slot> = given.filter(|&s| vars.known[s] != Known::No).collect();
+                step.lookup = if slots.is_empty() {
+                    "asked whether there are solutions".into()
+                } else {
+                    format!("asked for {}", self.vars(&slots))
+                };
+                if !given.is_empty() {
+                    step.lookup += &format!(", with the values of {}", self.vars(&given));
+                }
+                for s in slots {
+                    // (The answer can leave out every variable.)
+                    vars.bind(s, Known::Maybe);
+                }
+                if let Some(f) = &call.condition {
+                    let filter = self.filter(std::slice::from_ref(f), &vars)?;
+                    step.steps.push(filter);
+                }
                 step
             }
             Step::Extend(items) => {

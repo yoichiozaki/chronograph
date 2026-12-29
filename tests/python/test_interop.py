@@ -11,8 +11,10 @@ from __future__ import annotations
 import itertools
 import os
 import random
+import tempfile
 import unittest
 from collections.abc import Iterator, Mapping, Sequence
+from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 from unittest import mock
@@ -43,6 +45,19 @@ class Folded(str):
 
     def __str__(self) -> str:
         return "overridden"
+
+
+class SnapshotFiles(unittest.TestCase):
+    def test_save_with_a_long_file_name(self) -> None:
+        snapshot = cg.from_edges([("a", "b")])
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / ("x" * 250)
+            try:
+                target.touch()
+            except OSError as exc:
+                self.skipTest(f"cannot create the target on this filesystem: {exc}")
+            cg.save(snapshot, target)
+            self.assertEqual(target.read_bytes(), snapshot.to_bytes())
 
 
 class EdgeLists(unittest.TestCase):
@@ -326,6 +341,21 @@ class EdgeLists(unittest.TestCase):
                     beginnings = (outcome(edges[:n], multigraph) for n in (1, 2, 3))
                     self.assertEqual(outcome(edges, multigraph), next(filter(None, beginnings), None))
 
+    def test_a_bad_item_precedes_a_failure_reading_the_next_item(self) -> None:
+        def failing(item: Any) -> Iterator[Any]:
+            yield item
+            raise RuntimeError("source failed")
+
+        wrong: list[Any] = ["", None]
+        for nodes in (wrong, failing("")):
+            with self.subTest(nodes=nodes), self.assertRaises(cg.InvalidNodeIdError):
+                cg.from_edges([], nodes=nodes)
+        for multigraph in (False, True):
+            with self.subTest(multigraph=multigraph), self.assertRaises(cg.InvalidWeightError):
+                cg.from_edges(failing(("a", "b", -1)), multigraph=multigraph)
+        with self.assertRaisesRegex(RuntimeError, "source failed"):
+            cg.from_edges(failing(("a", "b")))
+
     def test_a_default_weight_is_checked_before_the_input_is_read(self) -> None:
         wrong: list[tuple[Any, type[Exception]]] = [
             ("bad", TypeError),
@@ -608,6 +638,18 @@ class NetworkX(unittest.TestCase):
         flag: Any = np.bool_(True)  # as the native functions take one
         s = cg.from_networkx(nx.DiGraph([("a", "b", {"fare": 3})]), attributes=flag)
         self.assertEqual(s.edge_attrs("a", "b"), {"fare": 3})
+
+    def test_indexable_weights_are_not_converted_as_attribute_lists(self) -> None:
+        class Weight(list[int]):
+            def __index__(self) -> int:
+                return self[0]
+
+        for kind in (nx.Graph, nx.MultiDiGraph):
+            graph = kind()
+            graph.add_edge("a", "b", weight=Weight([3]))
+            graph.add_edge("b", "c")
+            snapshot = cg.from_networkx(graph, default_weight=Weight([5]))
+            self.assertEqual(snapshot.edges(), [("a", "b", 3), ("b", "c", 5)])
 
     def test_node_id_results_keep_their_identity(self) -> None:
         labels: dict[Any, str] = {1: Folded("A"), 2: Folded("a"), 3: "b"}

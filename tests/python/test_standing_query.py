@@ -238,6 +238,8 @@ class StandingQueryTest(unittest.TestCase):
                 watch.at(larger)
             self.assertEqual(watch.result.rows, ((1,),))
         other = cg.standing_query(larger, text, max_rows=2)
+        roomy = cg.standing_query(base, text, max_rows=2).at(larger)
+        self.assertEqual((roomy.maintained, roomy.mode, roomy.result.rows), (True, "incremental", ((2,),)))
         changes = limited.changes(other)
         self.assertEqual((changes.added.rows, changes.removed.rows), (((2,),), ((1,),)))
         with self.assertRaises(cg.LimitExceededError):
@@ -246,7 +248,13 @@ class StandingQueryTest(unittest.TestCase):
         self.assertEqual([span.row for span in recent.spans], [(1,)])
 
         page = cg.standing_query(base, "MATCH (n) RETURN n LIMIT 1", max_rows=1)
-        self.assertEqual(page.at(larger).result.rows, (("a",),))
+        self.assertTrue(page.maintained)
+        # Two nodes are more than one, but a fresh query stops at the first.
+        over = page.with_policy("dynamic").at(larger)
+        self.assertEqual((over.maintained, over.mode, over.result.rows), (False, "rebuild", (("a",),)))
+        self.assertIn("more than 1 rows (max_rows)", over.stats["reason"] or "")
+        within = over.at(back)
+        self.assertEqual((within.maintained, within.result.rows), (True, (("a",),)))
 
     def test_recomputed_queries(self) -> None:
         g = cg.Graph(directed=True)

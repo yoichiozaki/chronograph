@@ -587,6 +587,66 @@ class Trees(OracleCase):
                 h.add_nodes_from(g)
                 self.assertTrue(nx.is_arborescence(h))
 
+    def test_branchings_with_a_root_against_all_of_them(self) -> None:
+        reached = missed = 0
+        for seed in range(60):
+            rng = random.Random(seed)
+            n = rng.randint(1, 5)
+            nodes = names(n)
+            top = 2**64 - 1 if seed % 5 == 0 else 6
+            edges = [
+                (u, v, rng.choice([0, 1, top - 1, top]))
+                for u, v in itertools.product(nodes, nodes)
+                if rng.random() < 0.5
+            ]
+            s = cg.from_edges(edges, nodes=nodes, directed=True)
+            # Every choice of at most one incoming edge for each node, without a cycle.
+            into = [[None, *(e for e in edges if e[1] == v and e[0] != v)] for v in nodes]
+            branchings = []
+            for choice in itertools.product(*into):
+                chosen = [e for e in choice if e is not None]
+                parent = {v: u for u, v, _ in chosen}
+                roots = set()
+                for v in nodes:
+                    for _ in nodes:
+                        v = parent.get(v, v)
+                    roots.add(None if v in parent else v)
+                if None not in roots:
+                    branchings.append((sum(w for _, _, w in chosen), roots, chosen))
+            for root in nodes:
+                with self.subTest(seed=seed, root=root):
+                    totals = [w for w, roots, _ in branchings if roots == {root}]
+                    for function, best in (
+                        (alg.minimum_spanning_arborescence, min),
+                        (alg.maximum_spanning_arborescence, max),
+                    ):
+                        if not totals:
+                            missed += 1
+                            with self.assertRaises(cg.NotConnectedError):
+                                function(s, root=root)
+                            continue
+                        reached += 1
+                        got = function(s, root=root)
+                        self.assertEqual(sum(w for _, _, w in got), best(totals))
+                        self.assertIn(
+                            (sum(w for _, _, w in got), {root}),
+                            [(w, r) for w, r, c in branchings if c == sorted(got, key=lambda e: e[1])],
+                        )
+                    free = alg.maximum_branching(s, root=root)
+                    self.assertEqual(sum(w for _, _, w in free), max(w for w, roots, _ in branchings if root in roots))
+                    self.assertIn(sorted(free, key=lambda e: e[1]), [c for _, roots, c in branchings if root in roots])
+            everything = [w for w, roots, _ in branchings if len(roots) == 1]
+            if everything:
+                self.assertEqual(sum(w for _, _, w in alg.minimum_spanning_arborescence(s)), min(everything))
+        self.assertGreater(reached, 50)
+        self.assertGreater(missed, 50)
+        functions = (alg.minimum_spanning_arborescence, alg.maximum_spanning_arborescence, alg.maximum_branching)
+        for function in functions:
+            with self.assertRaises(cg.NodeNotFoundError):
+                function(cg.from_edges([("a", "b")]), root="zz")
+            with self.assertRaises(cg.GraphKindError):
+                function(cg.from_edges([("a", "b")], directed=False), root="a")
+
     def test_steiner(self) -> None:
         for seed in range(6):
             s, g = connected_pair(seed, 14, 16, directed=False)

@@ -497,7 +497,7 @@ fn a_push_names_the_nested_refs_that_are_in_the_way() {
         mine.publish(here, &base(), None).unwrap();
         let before = origin.refs().unwrap();
         let place = |pushed: Result<CommitId, Error>| match pushed {
-            Err(Error::Io { path, message }) => {
+            Err(Error::Io { path, message, .. }) => {
                 assert_eq!(message, expected);
                 path
             }
@@ -1016,6 +1016,79 @@ fn a_dishonest_history_listing_is_detected() {
 }
 
 #[test]
+fn a_push_whose_reply_was_lost_can_already_be_in_the_history() {
+    let id = CommitId::from_str(&"ab".repeat(32)).unwrap();
+    let tip = CommitId::from_str(&"cd".repeat(32)).unwrap();
+    let parent = CommitId::from_str(&"ef".repeat(32)).unwrap();
+    for merged in [true, false] {
+        let (url, done) = mock(3, move |i, s| {
+            let head = head_of(s);
+            if i < 2 {
+                assert_eq!(drain_body(s, &head), id.to_string().as_bytes());
+                if i == 1 {
+                    reply(
+                        s,
+                        "409 Conflict",
+                        &format!("NotFastForward\nmain\n{tip}\n{id}"),
+                    );
+                }
+            } else {
+                assert!(head.starts_with(&format!("GET /chain/{tip}/")));
+                let page = if merged {
+                    format!("{tip} {parent} {id}\n{parent}\n{id}\n")
+                } else {
+                    format!("{tip} {parent}\n{parent}\n")
+                };
+                reply(s, "200 OK", &page);
+            }
+            head
+        });
+        let remote = RemoteRepository::new(&url).unwrap();
+        let result = remote.remote_fast_forward("main", id);
+        if merged {
+            assert_eq!(result.unwrap(), id);
+        } else {
+            assert!(matches!(result, Err(Error::NotFastForward { .. })));
+        }
+        done.join().unwrap();
+    }
+}
+
+#[test]
+fn a_push_must_acknowledge_the_id_sent() {
+    let id = CommitId::from_str(&"ab".repeat(32)).unwrap();
+    let (url, done) = mock(1, |_, s| {
+        let head = head_of(s);
+        drain_body(s, &head);
+        reply(s, "200 OK", &"cd".repeat(32));
+        head
+    });
+    let remote = RemoteRepository::new(&url).unwrap();
+    assert!(matches!(
+        remote.remote_fast_forward("main", id),
+        Err(Error::Io { .. })
+    ));
+    done.join().unwrap();
+}
+
+#[test]
+fn only_response_headers_may_lack_a_colon() {
+    let headers = "ignored\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n";
+    let remote = answer(1, format!("HTTP/1.1 200 OK\r\n{headers}"));
+    assert!(remote.remote_refs().unwrap().is_empty());
+    let tmp = TempDir::new();
+    let (server, _, _) = serve(&tmp, None);
+    assert_eq!(
+        raw(
+            server.local_addr(),
+            format!("GET /refs HTTP/1.1\r\n{headers}").as_bytes()
+        )
+        .0,
+        400
+    );
+}
+
+#[test]
 fn clients_retry_connections_that_break() {
     let id = CommitId::from_str(&"9a".repeat(32)).unwrap();
     // The first two connections close without an answer; the third answers.
@@ -1321,7 +1394,7 @@ fn unexpected_successful_replies_are_transport_errors() {
     ];
     for (what, err) in failures {
         assert!(
-            matches!(&err, Error::Io { path, message } if *path == url && message.starts_with("unexpected response")),
+            matches!(&err, Error::Io { path, message, .. } if *path == url && message.starts_with("unexpected response")),
             "{what}: {err:?}"
         );
     }

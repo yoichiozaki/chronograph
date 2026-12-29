@@ -14,7 +14,9 @@ use super::exec::{self, MatchOp, Op, Plan, Program};
 use super::matcher::{ClausePlan, Step};
 use super::seek::{Access, Choice, Way};
 use super::standing;
-use super::syntax::{self, BinOp, Clause, ClauseKind, Expr, NodePat, SingleQuery, Span, one_line};
+use super::syntax::{
+    self, BinOp, Clause, ClauseKind, Expr, NodePat, Shortest, SingleQuery, Span, one_line,
+};
 use super::value::Slots;
 use super::view::{GraphView, StateView};
 use super::{QueryOptions, check_params};
@@ -117,7 +119,7 @@ pub fn explain_with(
             ..PlanStep::default()
         });
     }
-    let reason = standing::why_recomputed(&stmt, &limits);
+    let reason = standing::why_recomputed(&stmt);
     Ok(QueryPlan {
         steps,
         maintained: reason.is_none(),
@@ -174,10 +176,10 @@ impl Trace {
         self.note(plan, i, |r| r.rows += rows);
     }
 
-    pub(crate) fn note_exists(&self, plan: &Plan<'_>, found: bool) {
+    pub(crate) fn note_asked(&self, plan: &Plan<'_>, found: u64) {
         self.note(plan, ASKED, |r| {
             r.tried += 1;
-            r.rows += u64::from(found);
+            r.rows += found;
         });
     }
 
@@ -338,7 +340,7 @@ impl Walk<'_, '_> {
         exprs.reverse();
         let mut seen = HashSet::new();
         while let Some(e) = exprs.pop() {
-            let Expr::Exists(k, query) = e else {
+            let (Expr::Exists(k, query) | Expr::Collect(k, query)) = e else {
                 exprs.extend(parts(e).into_iter().rev().map(|(_, e)| e));
                 continue;
             };
@@ -353,14 +355,22 @@ impl Walk<'_, '_> {
                 start: first.span.start,
                 end: last.span.end,
             };
+            let part = self.words.part(span);
             let mut steps = self.query(query, &sub.plan);
-            if let [only] = &mut steps[..] {
-                steps = std::mem::take(&mut only.steps);
-            }
+            let (kind, part) = if let Expr::Collect(..) = e {
+                // (Its clauses are not written as such.)
+                steps = steps.into_iter().flat_map(|step| step.steps).collect();
+                ("collect", format!("[{part}]"))
+            } else {
+                if let [only] = &mut steps[..] {
+                    steps = std::mem::take(&mut only.steps);
+                }
+                ("exists", format!("EXISTS {{ {part} }}"))
+            };
             let asked = self.program.trace.as_ref().map(|t| t.of(&sub.plan, ASKED));
             out.push(PlanStep {
-                kind: "exists",
-                part: format!("EXISTS {{ {} }}", self.words.part(span)),
+                kind,
+                part,
                 rows: asked.as_ref().map(|r| r.rows),
                 tried: asked.map(|r| r.tried),
                 steps,
@@ -402,6 +412,7 @@ impl Walk<'_, '_> {
                     node,
                     rel_slot,
                     node_slot,
+                    shortest,
                 } => {
                     made.kind = "expand";
                     made.part = self.words.part(Span {
@@ -409,15 +420,27 @@ impl Walk<'_, '_> {
                         end: node.span.end,
                     });
                     made.access = Some("neighbors");
-                    made.lookup = match rel.hops {
-                        None => format!("neighbors of {from}"),
-                        Some(_) => format!("paths from {from}"),
+                    made.lookup = match (shortest, rel.hops) {
+                        (None, None) => format!("neighbors of {from}"),
+                        (None, Some(_)) => format!("paths from {from}"),
+                        (Some(which), _) => {
+                            let paths = match which {
+                                Shortest::One => "a shortest path",
+                                Shortest::All => "all shortest paths",
+                            };
+                            let to = match node_slot {
+                                Some(s) if bound.contains(s) => &layout.names[*s],
+                                _ => "every node",
+                            };
+                            format!("{paths} from {from} to {to}")
+                        }
                     };
                     from = self.words.node(node);
                     [*rel_slot, *node_slot]
                 }
             };
-            for slot in slots.into_iter().flatten() {
+            let path = m.plan.paths.iter().find(|p| p.last == i);
+            for slot in slots.into_iter().chain([path.map(|p| p.slot)]).flatten() {
                 if bound.insert(slot) {
                     made.binds.push(layout.names[slot].clone());
                 }
@@ -441,7 +464,14 @@ impl Walk<'_, '_> {
             if access.is_fixed() {
                 let mut made = Choice::default();
                 let row = vec![None; width];
-                access.choose(self.words.cx, &row, slots, plan.wanted, Some(&mut made));
+                access.choose(
+                    self.words.cx,
+                    &row,
+                    slots,
+                    plan.wanted,
+                    false,
+                    Some(&mut made),
+                );
                 record.left = Some((made.left, made.left));
                 record.choices.push(made);
             }

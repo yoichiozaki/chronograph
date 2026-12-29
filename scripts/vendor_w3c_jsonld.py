@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Refresh the W3C JSON-LD 1.1 toRdf and fromRdf suites from a clean local clone.
+"""Refresh the W3C JSON-LD 1.1 toRdf, fromRdf and compact suites from a clean local clone.
 
     git -c core.autocrlf=false clone --depth 1 https://github.com/w3c/json-ld-api.git
     python scripts/vendor_w3c_jsonld.py path/to/json-ld-api
@@ -23,7 +23,7 @@ DEST = Path(__file__).resolve().parents[1] / "crates" / "chronograph-core" / "te
 
 def inventory(root: Path) -> frozenset[Path]:
     files = {root / "LICENSE.md", root / "context.jsonld"}
-    for suite in ("toRdf", "fromRdf"):
+    for suite in ("toRdf", "fromRdf", "compact"):
         manifest = root / f"{suite}-manifest.jsonld"
         entries = {manifest}
         if manifest.is_file():
@@ -31,6 +31,8 @@ def inventory(root: Path) -> frozenset[Path]:
                 entries.add(root / case["input"])
                 if "expect" in case:
                     entries.add(root / case["expect"])
+                if "context" in case:
+                    entries.add(root / case["context"])
                 if context := case.get("option", {}).get("expandContext"):
                     entries.add(root / context)
         files.update(vendoring.with_tests(manifest, entries))

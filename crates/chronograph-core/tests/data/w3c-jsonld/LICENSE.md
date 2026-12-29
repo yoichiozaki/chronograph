@@ -2,7 +2,7 @@
 
 `json-ld-api` holds an unmodified subset of the tests of
 <https://github.com/w3c/json-ld-api>, commit `fd4f7eb41f679fb73a54923143c473c3a1d06093`
-(2026-11-18). `scripts/vendor_w3c_jsonld.py` copies the `toRdf` and `fromRdf` manifests,
+(2026-11-18). `scripts/vendor_w3c_jsonld.py` copies the `toRdf`, `fromRdf` and `compact` manifests,
 their inputs and expected outputs, context documents and the original license notice.
 They are test data, not compiled into Chronograph or included in a wheel.
 

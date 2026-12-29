@@ -649,6 +649,10 @@ class Terms(unittest.TestCase):
         self.assertEqual(rdf.compact(EX + "a", {"ex": EX}), "ex:a")
         self.assertIsNone(rdf.compact(EX + "a/b", {"ex": EX}))
         self.assertIsNone(rdf.compact(EX + "a"))
+        # One that is known already gets another meaning, or the same one again.
+        self.assertEqual(rdf.expand("owl:a", {"owl": EX}), EX + "a")
+        self.assertEqual(rdf.compact(EX + "a", {"owl": EX}), "owl:a")
+        self.assertEqual(rdf.compact(XSD + "integer", rdf.PREFIXES), "xsd:integer")
         for curie, prefixes in [("nope:x", None), ("noprefix", None), ("x:a", {"x y": EX})]:
             with self.subTest(curie=curie), self.assertRaises(cg.InvalidValueError):
                 rdf.expand(curie, prefixes)
