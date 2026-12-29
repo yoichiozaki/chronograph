@@ -47,6 +47,10 @@ class Merged(NamedTuple):
     conflicts: list[str]
 
 
+class NoGraphError(cg.InvalidValueError):
+    """A document cannot be read as what its name says."""
+
+
 def read(path: str, name: str | None = None, format: str | None = None) -> Document:
     """The file at ``path``. Its format is that of its content, if that is a snapshot, or of its ``name``."""
     data, name = Path(path).read_bytes(), name or path
@@ -76,7 +80,7 @@ def _graph(document: Document, base: str | None, root: cg.Snapshot | None = None
         work.apply_diff(cg.diff_by_content(root, own))
         return work.commit(own.message)
     except cg.ChronographError as exc:
-        raise cg.InvalidValueError(f"{document.name}: {exc}") from exc
+        raise NoGraphError(f"{document.name}: {exc}") from exc
 
 
 # --- statements -------------------------------------------------------------------------------------
@@ -92,9 +96,11 @@ def _prefixes(*documents: Document) -> dict[str, str]:
             continue  # it is no text, or no JSON: reading the graph says so
         for name, namespace in declared:
             try:
-                found.setdefault(name, rdf.iri(namespace))
+                namespace = rdf.iri(namespace)
+                rdf.compact(namespace, {name: namespace})
             except cg.InvalidValueError:
-                continue  # relative to a base
+                continue  # relative to a base, or a name that Turtle does not allow
+            found.setdefault(name, namespace)
     return found
 
 
@@ -243,7 +249,7 @@ def merge(
                 place = " ".join(show(part) for part in (subject, predicate, graph) if part is not None)
                 conflicts.append(f"{place}: {before} has become {one} in ours and {two} in theirs")
         if lost:
-            merged = _without(merged, lost)
+            merged = _without(merged, lost, right if favor == "theirs" else left)
     if shapes is not None:
         conflicts += _violations(shapes, left, right, merged, show)
     data = _document(merged, ours, base, theirs, prefixes, iri)
@@ -288,7 +294,7 @@ Rival = tuple[tuple[str, str, str | None], set[str], set[str], set[str]]
 def _rivals(root: cg.Snapshot, left: cg.Snapshot, right: cg.Snapshot) -> Iterator[Rival]:
     """The properties of which both sides have replaced the same value, but by different ones, with the values
     that are gone and those that each side has instead. Triples do not conflict, so a merge would have both,
-    which is seldom meant."""
+    which is seldom meant. (If one side has only removed the value, the merge has what the other one has now.)"""
 
     def values(graph: cg.Snapshot) -> defaultdict[tuple[str, str, str | None], set[str]]:
         found = defaultdict(set)
@@ -300,23 +306,24 @@ def _rivals(root: cg.Snapshot, left: cg.Snapshot, right: cg.Snapshot) -> Iterato
     for key, was in sorted(before.items(), key=lambda item: tuple(map(str, item[0]))):
         gone = was - mine[key] - other[key]
         new = (mine[key] - was, other[key] - was)
-        if gone and new[0] != new[1]:
+        if gone and all(new) and new[0] != new[1]:
             yield key, gone, *new
 
 
-def _without(merged: cg.Snapshot, lost: list[Quad]) -> cg.Snapshot:
-    """The version without some triples, and without the blank nodes that only they have led to."""
+def _without(merged: cg.Snapshot, lost: list[Quad], winner: cg.Snapshot) -> cg.Snapshot:
+    """The version without some triples, and without the blank nodes that only they have led to. What the
+    ``winner``, one of the versions that were merged, has of them by itself stays."""
     quads, dropped = _quads(merged), set(lost)
-    terms = {rdf.triple_term(q.subject, q.predicate, q.object) for q in lost}
+    terms = {(rdf.triple_term(q.subject, q.predicate, q.object), q.graph) for q in lost}
     # What is said about a triple goes with it.
-    reifiers = {q.subject for q in quads if q.predicate == _REIFIES and q.object in terms}
+    reifiers = {q.subject for q in quads if q.predicate == _REIFIES and (q.object, q.graph) in terms}
     queue = [node for node in (*(q.object for q in lost), *reifiers) if node.startswith("_:")]
-    of: defaultdict[str, list[Quad]] = defaultdict(list)
-    uses: Counter[str] = Counter()
-    for q in quads:
-        of[q.subject].append(q)
-        if q not in dropped:
-            uses.update(node for node in (q.object, q.graph) if node is not None)
+    of, uses = _by_subject(q for q in quads if q not in dropped)
+    if queue:
+        known, linked = _by_subject(_quads(winner))
+        # A blank node has another label where something leads to it.
+        alone = {_said(node, known) for node in known if node.startswith("_:") and not linked[node] and node not in of}
+        queue = [node for node in queue if node not in known and _said(node, of) not in alone]
     while queue:
         node = queue.pop()
         for q in [] if uses[node] else of.pop(node, []):
@@ -326,6 +333,28 @@ def _without(merged: cg.Snapshot, lost: list[Quad]) -> cg.Snapshot:
     work = merged.branch()
     rdf.load_into(work, _nquads(q for q in quads if q not in dropped), "nquads")
     return work.commit()
+
+
+def _by_subject(quads: Iterable[Quad]) -> tuple[defaultdict[str, list[Quad]], Counter[str]]:
+    """The quads by their subjects, and how often each term is an object or a graph."""
+    of: defaultdict[str, list[Quad]] = defaultdict(list)
+    uses: Counter[str] = Counter()
+    for q in quads:
+        of[q.subject].append(q)
+        uses.update(node for node in (q.object, q.graph) if node is not None)
+    return of, uses
+
+
+def _said(node: str, of: Mapping[str, list[Quad]]) -> str:
+    """What is said about a blank node and those that it leads to, whatever their labels."""
+    quads: list[Quad] = []
+    found, todo = {node}, [node]
+    while todo:
+        quads += (own := of.get(todo.pop(), []))
+        new = {q.object for q in own if q.object.startswith("_:")} - found
+        found |= new
+        todo += new
+    return rdf.canonicalize(_nquads(quads), "nquads")
 
 
 def _nquads(quads: Iterable[Quad]) -> str:
@@ -501,14 +530,16 @@ def _merged_statements(
         heads = ((_head(block), block) for block in blocks)
         return {block.statement.strip() if head in often else head: block for head, block in heads}
 
+    def directives(blocks: dict[str, _Block]) -> str:
+        return "".join(block.statement + "\n" for block in blocks.values() if _is_directive(block))
+
     mine, was, other = (named(blocks) for blocks, _ in texts)
-    declared = "".join(block.statement + "\n" for block in mine.values() if _is_directive(block))
     needed: dict[str, _Block] = {}  # the prefixes of the statements that are written anew
     unknown = False
 
-    def anew(block: _Block) -> _Block:
+    def anew(block: _Block, side: dict[str, _Block]) -> _Block:
         nonlocal unknown
-        subjects = {q.subject for q in rdf.parse_dataset(declared + block.statement, ours.format, base=iri)}
+        subjects = {q.subject for q in rdf.parse_dataset(directives(side) + block.statement, ours.format, base=iri)}
         queue = {subject for subject in subjects if not subject.startswith("_:")}
         if len(queue) != 1:
             unknown = True
@@ -531,11 +562,11 @@ def _merged_statements(
             if block == change or change == was.get(name):
                 out[name] = block
             else:
-                out[name] = change if block == was.get(name) else anew(block)
+                out[name] = change if block == was.get(name) else anew(block, mine)
         elif name not in was:
             out[name] = block
         elif block != was[name]:
-            out[name] = anew(block)
+            out[name] = anew(block, mine)
     names, at = list(out), 0
     for name, block in other.items():
         if name not in mine and (name not in was or block != was[name]):
@@ -543,14 +574,14 @@ def _merged_statements(
             while at < len(names) and names[at] not in was and names[at] not in other:
                 at += 1
             names.insert(at, name)
-            out[name] = anew(block) if name in was else block
+            out[name] = anew(block, other) if name in was else block
         if name in out:
             at = names.index(name) + 1
     if unknown:
         return None
     parts = [str(out[name]) for name in names]
-    directives = [i for i, name in enumerate(names) if _is_directive(out[name])]
-    end = directives[-1] + 1 if directives else 0
+    declared = [i for i, name in enumerate(names) if _is_directive(out[name])]
+    end = declared[-1] + 1 if declared else 0
     parts[end:end] = [f"{block.statement.strip()}\n" for name, block in needed.items() if name not in out]
     ends = [part if not part or part.endswith(("\n", "\r")) else part + "\n" for part in parts]
     tails = [tail for _, tail in texts]

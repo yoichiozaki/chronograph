@@ -1411,6 +1411,8 @@ def _(size: Size) -> Result:
 
 CYPHER = """MATCH (boss:Person)-[:MANAGES]->(who:Person) WHERE who.age > 40
 RETURN boss.id AS boss, count(*) AS n ORDER BY n DESC, boss LIMIT 10"""
+TRANSFER = """MATCH (:Person {id: $old})-[m:MANAGES]->(p:Person {id: $who}), (b:Person {id: $new})
+DELETE m CREATE (b)-[:MANAGES]->(p) SET p.age = $age"""
 
 
 @functools.cache
@@ -1439,11 +1441,9 @@ def chronograph_company(size: Size) -> Any:
     return g.commit("company")
 
 
-def transfer(work: Any, person: int, old: int, new: int, age: int) -> None:
-    who = f"p{person:05}"
-    work.remove_edge(f"p{old:05}", who)
-    work.add_edge(f"p{new:05}", who, 1, {"type": "MANAGES"})
-    work.set_node_attr(who, "age", age)
+def values(person: int, old: int, new: int, age: int) -> dict[str, Any]:
+    """What a transfer has in place of the parameters."""
+    return {"who": f"p{person:05}", "old": f"p{old:05}", "new": f"p{new:05}", "age": age}
 
 
 @way("patterns", "**Chronograph**: a standing query", CHRONOGRAPH)
@@ -1455,7 +1455,7 @@ def _(size: Size) -> Result:
     for change in transfers(size, size.versions):
         with clock("the change"):
             work = graph.branch()
-            transfer(work, *change)
+            cg.execute(work, TRANSFER, values(*change))
             graph = work.commit()
         with clock("the answer after it"):
             index = index.at(graph)
@@ -1472,7 +1472,7 @@ def _(size: Size) -> Result:
     for change in transfers(size, size.versions):
         with clock("the change"):
             work = graph.branch()
-            transfer(work, *change)
+            cg.execute(work, TRANSFER, values(*change))
             graph = work.commit()
         with clock("the answer after it"):
             rows = cg.query(graph, CYPHER).rows
@@ -1494,25 +1494,13 @@ def _(size: Size) -> Result:
         db.execute("CREATE REL TABLE MANAGES(FROM Person TO Person)")
         db.execute(f'COPY Person FROM "{nodes.as_posix()}"')
         db.execute(f'COPY MANAGES FROM "{links.as_posix()}"')
-        for person, old, new, age in transfers(size, size.versions):
-            values = {"who": f"p{person:05}", "old": f"p{old:05}", "new": f"p{new:05}", "age": age}
+        for change in transfers(size, size.versions):
             with clock("the change"):
-                db.execute(
-                    "MATCH (:Person {id: $old})-[m:MANAGES]->(:Person {id: $who}) DELETE m", pick(values, "old who")
-                )
-                db.execute(
-                    "MATCH (b:Person {id: $new}), (p:Person {id: $who}) CREATE (b)-[:MANAGES]->(p)",
-                    pick(values, "new who"),
-                )
-                db.execute("MATCH (p:Person {id: $who}) SET p.age = $age", pick(values, "who age"))
+                db.execute(TRANSFER, values(*change))
             with clock("the answer after it"):
                 rows = [[*row] for row in db.execute(CYPHER)]
             out.append(rows)
     return out, clock.milliseconds()
-
-
-def pick(values: dict[str, Any], names: str) -> dict[str, Any]:
-    return {key: values[key] for key in names.split()}
 
 
 def entailed(triples: Any) -> list[str]:
@@ -1939,6 +1927,11 @@ def reached(values: Any) -> list[int]:
     return [len(found), sum(found)]
 
 
+def by_layer(layers: Any) -> list[int]:
+    """The same, where the nodes come by their distances."""
+    return [sum(map(len, layers)), sum(i * len(layer) for i, layer in enumerate(layers))]
+
+
 def groups(found: Any) -> list[int]:
     return sorted((len(group) for group in found), reverse=True)[:20]
 
@@ -2017,6 +2010,7 @@ def _(size: Size) -> Result:
 
     return measured(
         {
+            "BFS": (lambda: rx.digraph_bfs_layers(d, [0]), by_layer),
             "Dijkstra": (
                 lambda: rx.digraph_dijkstra_shortest_path_lengths(d, 0, float),
                 # (It leaves out the node itself, or a way back to it is the distance.)
@@ -2078,6 +2072,10 @@ def _(size: Size) -> Result:
     u = nk.Graph(size.nodes, weighted=True)
     for (a, b), w in undirected(size).items():
         u.addEdge(a, b, w)
+    unweighted = nk.graph.Graph(u, weighted=False, directed=False)
+    # (The flow and the triangles need numbers for the edges.)
+    d.indexEdges()
+    unweighted.indexEdges()
 
     def done(algorithm: Any) -> Any:
         algorithm.run()
@@ -2094,6 +2092,16 @@ def _(size: Size) -> Result:
             "PageRank": (lambda: done(nk.centrality.PageRank(plain, 0.85, 1e-9)).scores(asarray=True), top),
             "CC": (lambda: done(nk.components.ConnectedComponents(u)).getComponents(), groups),
             "cores": (lambda: done(nk.centrality.CoreDecomposition(u)).scores(asarray=True), counted),
+            "triangles": (
+                lambda: done(nk.sparsification.TriangleEdgeScore(unweighted)).scores(),
+                lambda x: int(sum(x)) // 3,
+            ),
+            "MST": (lambda: done(nk.graph.KruskalMSF(u)).getTotalWeight(), round),
+            "bridges": (
+                lambda: done(nk.components.BiconnectedComponents(u)).getComponents(),
+                lambda x: sum(len(component) == 2 for component in x),
+            ),
+            "flow": (lambda: done(nk.flow.EdmondsKarp(d, 0, size.nodes // 2)).getMaxFlow(), round),
         }
     )
 

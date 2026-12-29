@@ -204,10 +204,26 @@ class Files(unittest.TestCase):
         self.assertEqual(conflicts, [])
         ages = {t.object for t in rdf.triples(rdf.parse(both, "turtle")) if t[:2] == ("http://ex/leo", "http://ex/age")}
         self.assertEqual({rdf.value(age) for age in ages}, {8, 9})
-        # Removed by one side and replaced by the other one.
-        text, conflicts = merged(ZOO.replace("ex:age 4", "ex:age 5"), ZOO, ZOO.replace(";\n    ex:age 4", ""))
-        self.assertEqual(len(conflicts), 1)
-        self.assertIn("in ours and no value in theirs", conflicts[0])
+        # Removed by one side and replaced by the other one: nothing is there twice.
+        older = ZOO.replace("ex:age 4", "ex:age 5")
+        self.assertEqual(merged(older, ZOO, ZOO.replace(";\n    ex:age 4", "")), (older, []))
+
+    def test_a_property_with_several_values(self) -> None:
+        """A value that both sides have removed is not replaced by one that only one of them has added."""
+
+        def tags(*tags: str) -> str:
+            return HEAD + f"ex:leo ex:tag {', '.join(map('ex:{}'.format, tags))} .\n"
+
+        for ours, theirs, expected in (
+            (tags("keep"), tags("keep2"), {"keep2"}),
+            (tags("keep", "new"), tags("keep"), {"keep", "new"}),
+            (tags("keep", "new"), tags("old"), {"new"}),
+        ):
+            for one, other in ((ours, theirs), (theirs, ours)):
+                for favor in (None, "ours", "theirs"):
+                    text, conflicts = merged(one, tags("old", "keep"), other, favor=favor)
+                    found = {t.object.rpartition("/")[2] for t in rdf.triples(rdf.parse(text, "turtle"))}
+                    self.assertEqual((found, conflicts), (expected, []), (one, other, favor))
 
     def test_blank_nodes_go_with_what_has_led_to_them(self) -> None:
         shape = HEAD + "ex:S ex:property [ ex:path ex:name ; ex:min {} ] .\nex:T ex:p ex:o .\n"
@@ -216,6 +232,41 @@ class Files(unittest.TestCase):
             self.assertEqual(merged(ours, base, theirs, favor=favor), (text, []))
         _, conflicts = merged(ours, base, theirs)
         self.assertEqual(len(conflicts), 1)
+        # One that has been there by itself stays, whoever has led to it since.
+        alone = HEAD + '_:b ex:name "Shared" .\nex:s ex:p {} .\n'
+        ours, base, theirs = (alone.format(value) for value in ("ex:mine", "ex:old", "_:b"))
+        self.assertEqual(merged(ours, base, theirs, favor="ours"), (ours, []))
+        self.assertEqual(merged(theirs, base, ours, favor="theirs"), (ours, []))
+        self.assertEqual(merged(ours, base, theirs, favor="theirs"), (theirs, []))
+
+    def test_annotations_go_with_their_triple_in_its_graph(self) -> None:
+        text = HEAD + 'ex:g {{ ex:s ex:p {} . }}\nex:h {{ ex:s ex:p ex:b {{| ex:source "h" |}} . }}\n'
+        ours, base, theirs = (text.format(value) for value in ("ex:a", "ex:old", 'ex:b {| ex:source "g" |}'))
+        for favor, expected in (("ours", ours), ("theirs", theirs)):
+            data, conflicts = _files.merge(
+                *(document(text, "trig") for text in (ours, base, theirs)),
+                favor=favor,  # type: ignore[arg-type]
+            )
+            self.assertEqual((data.decode(), conflicts), (expected, []))
+
+    def test_a_statement_is_read_with_the_prefixes_of_its_side(self) -> None:
+        base = ZOO + "\n# Bears\nex:anna ex:age 3 .\n"
+        born = base.replace("@prefix xsd:", "@prefix zoo: <http://zoo/> .\n@prefix xsd:")
+        born = born.replace("ex:anna ex:age 3", "ex:anna ex:age 3 ; zoo:born 2023")
+        text, conflicts = merged(ZOO, base, born)
+        self.assertEqual(conflicts, [])
+        self.assertIn("# The animals of the zoo.\n", text)
+        self.assertIn(ZOO.partition("# Big cats\n")[2], text)
+        self.assertIn("# Bears\nex:anna zoo:born 2023 .\n", text)
+
+    def test_names_that_turtle_does_not_allow_are_no_prefixes(self) -> None:
+        vocabulary = '{"@context": {"@vocab": "http://ex/", "1": "http://one/"}, "@id": "http://ex/leo", "age": 4}'
+        lines, _ = run("text", self.write("zoo.jsonld", vocabulary))
+        self.assertEqual(lines, '<http://ex/leo> <http://ex/age> "4"^^xsd:integer .\n')
+        lines, _ = run(
+            "text", self.write("zoo.owl", OWL.replace("xmlns:zoo=", "xmlns:_zoo=").replace(' xmlns="&zoo;"', ""))
+        )
+        self.assertIn("<http://zoo/Bear> rdf:type owl:Class .\n", lines)
 
     def test_shapes_say_what_is_wrong_with_a_merge(self) -> None:
         shapes = shacl.Shapes(
@@ -350,6 +401,12 @@ class Files(unittest.TestCase):
         _, message = run("merge", *files)
         self.assertIn("a.ttl: merged line by line instead", message)
         self.assertEqual(files[0].read_text(encoding="utf-8"), broken + "ex:x ex:p 1 .\n")
+        # That is for the three files only. A check that somebody wants must not be left out.
+        files[0].write_text(ZOO, encoding="utf-8")
+        for option, value in (("--shapes", files[0].with_name("none.ttl")), ("--base", "no iri")):
+            run("merge", option, value, *files, status=129)
+        run("merge", "--shapes", self.write("shapes.ttl", "no shapes"), *files, status=129)
+        self.assertEqual(files[0].read_text(encoding="utf-8"), ZOO)
 
 
 class Git(unittest.TestCase):

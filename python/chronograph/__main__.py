@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import NoReturn
 
 import chronograph as cg
-from chronograph import _files, shacl
+from chronograph import _files, rdf, shacl
 
 #: Seconds an interrupted server waits for the requests it is executing (ref updates included).
 DRAIN_SECONDS = 30.0
@@ -263,10 +263,12 @@ def _merge(args: argparse.Namespace) -> int:
     name = args.path or args.current
     ours = _files.read(args.current, name, args.format)
     base, theirs = (_files.Document(name, Path(path).read_bytes(), ours.format) for path in (args.before, args.other))
+    shapes = None if args.shapes is None else shacl.Shapes(Path(args.shapes))
+    if args.iri is not None:
+        rdf.iri(args.iri)
     try:
-        shapes = None if args.shapes is None else shacl.Shapes(Path(args.shapes))
         merged = _files.merge(ours, base, theirs, favor=args.favor, shapes=shapes, iri=args.iri)
-    except cg.ChronographError as exc:
+    except _files.NoGraphError as exc:
         lines = _files.merge_lines(ours, base, theirs)
         if lines is None:
             raise

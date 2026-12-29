@@ -3522,11 +3522,16 @@ order.
        knows the tool. That is work, and it goes wrong in one's own favour: NetworKit's distances came as a Python list
        at first, in 0.5 ms instead of 0.005, and SciPy got a new matrix for each scenario instead of a changed one.
        It also goes wrong the other way: before there were numbers, the page said that others are faster by far on a
-       graph that does not change, which is true for NetworKit only.
+       graph that does not change, which is true for NetworKit only. And a number can be nothing at all: one more
+       version took 24 KiB in one run and 2.6 in the next, because fifty small ones do not show in the memory of a
+       process. Now as many are kept as it takes to see them.
      - **Where it runs.** Every push runs all jobs at a small size (part `alternatives` of the full profile), so the page
        cannot go out of date without a failure. The published numbers are a run at full size on a runner of GitHub,
        because two of the tools have no package for Windows. Such a machine is shared, and the page says to compare the
        columns and not the digits. The summary names the best of the others for each job, also where that is the winner.
+     - **Every feature has a place on it.** The first version of the page had fifteen jobs, and left out the integration of
+       ontologies, the kernels for graphics cards and the stopping of calls. The guides of the features lead to their
+       job on the page, because that is where a reader asks why not to take the tool that they know.
      - **One job to watch.** [Side by side](https://yoichiozaki.github.io/chronograph/demo/beside/) closes every road of a
        town in the reader's browser, by hand and with the library, and both programs are printed below the maps. In
        the smallest town there is no difference, and the page says so.

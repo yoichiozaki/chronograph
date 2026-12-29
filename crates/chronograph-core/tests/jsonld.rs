@@ -213,6 +213,8 @@ fn malformed_documents_have_locations_and_codes() {
     for (doc, code) in [
         (r#"{"k":1,"\u006b":2}"#, "duplicate key"),
         (r#"{"@context":{"a":"b","b":"a"}}"#, "cyclic IRI mapping"),
+        (r#"{"@context":{"@base":"_:b"}}"#, "invalid base IRI"),
+        (r#"{"@context":{"@base":"below/"}}"#, "invalid base IRI"),
         (
             r#"[{"@id":"urn:s","@index":"A"},{"@id":"urn:s","@index":"B"}]"#,
             "conflicting indexes",

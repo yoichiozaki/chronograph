@@ -526,7 +526,8 @@ snapshots and workspace imports. [Version a response from an API](recipes.md#ver
 **What is read.** The [JSON-LD API algorithms](https://www.w3.org/TR/json-ld11-api/) process
 scoped and protected contexts, expand terms, lists, maps, `@reverse`, `@included`, `@nest` and
 named `@graph` objects, then make the RDF dataset. As in those algorithms, a property without
-an IRI mapping, a blank predicate, a resource left relative or an ill-formed language tag can
+an IRI mapping, a blank predicate, a resource left relative (also by an `@base` that is no
+valid IRI) or an ill-formed language tag can
 give **no triple**, not an error. Give an `@vocab` or define the terms; JSON without a context
 is not a generic graph import. Duplicate object keys are invalid, even if one is escaped.
 Syntax errors have positions as above; processing errors include the JSON-LD error code.

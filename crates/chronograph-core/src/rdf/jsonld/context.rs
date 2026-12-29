@@ -425,14 +425,13 @@ impl Processor<'_> {
                 let s = v
                     .string()
                     .ok_or_else(|| self.error(v, "invalid base IRI"))?;
-                if compact(s).is_some() {
+                if compact(s).is_some_and(|(scheme, _)| scheme != "_") {
+                    // Even if it is no valid IRI: then what is relative to it gives no triple (toRdf#tli12).
                     Some(s.into())
                 } else {
-                    Some(
-                        self.url(ctx.base.as_deref(), v, s)
-                            .map_err(|_| self.error(v, "invalid base IRI"))?
-                            .into(),
-                    )
+                    let base = self.url(ctx.base.as_deref(), v, s);
+                    let base = base.map_err(|_| self.error(v, "invalid base IRI"))?;
+                    Some(base.into())
                 }
             };
         }

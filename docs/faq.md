@@ -146,9 +146,10 @@ told: pass `implied_nodes=True`, also to `rebase`, `revert`, `publish` and the o
 changes ([merging versions of RDF](rdf.md#merging-versions)).
 
 **My ontology is a file in Git. What do I gain?** Diffs and merges of what the file says: `python -m
-chronograph` is a diff and a merge driver for Turtle, TriG, N-Triples, N-Quads and RDF/XML (`.owl`, `.rdf`). Two branches that add
-something at the same place are merged, a new order of the lines is no change, and a merge that would break a
-SHACL shape is a conflict ([graphs in Git](git.md)).
+chronograph` is a diff and a merge driver for Turtle, TriG, N-Triples, N-Quads, RDF/XML (`.owl`, `.rdf`) and saved
+snapshots (`.chrono`), and shows diffs of JSON-LD. Two branches that add something at the same place are merged, a new
+order of the lines is no change, and a merge that would break a SHACL shape is a conflict
+([graphs in Git](git.md)).
 
 **Can I merge the same branch more than once?** Yes. The merge commit records what it merged, so
 the next merge starts from there and brings only what is new

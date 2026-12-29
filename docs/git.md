@@ -72,8 +72,9 @@ gone, and the order in which two branches have written things does not matter.
 
 **Conflicts.** Statements do not contradict each other. But if both sides have replaced the same value, each by
 another one, the merge would have two of them. That is a conflict, and so is a different annotation of one
-triple. The merge stops as usual, the file has the values of the current branch, and it says so in its first
-lines and on the terminal:
+triple. (If one side has only removed the value, the merge has what the other one has put in its place.) The
+merge stops as usual, the file has the values of the current branch, and it says so in its first lines and on the
+terminal:
 
 ```turtle
 # CONFLICT ex:leo ex:age: "7"^^xsd:integer has become "8"^^xsd:integer in ours and "9"^^xsd:integer in theirs
@@ -104,7 +105,7 @@ that a program has written, in RDF/XML for example, loses nothing by that. JSON-
 its expanded form, without the context. So the configuration above uses the merge for the one and not for the other.
 
 If one of the files is no graph, because of a syntax error, say, Git's own merge of the lines is used, with its
-markers.
+markers. Any other error, such as shapes that cannot be read, stops the merge.
 
 ## The commands
 
