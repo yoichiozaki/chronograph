@@ -99,7 +99,7 @@ const HELPERS = `
   const { createObjectURL } = URL;
   URL.createObjectURL = (blob) => { act.saved = blob; return createObjectURL(blob); };
   const { click } = HTMLAnchorElement.prototype;
-  HTMLAnchorElement.prototype.click = function () { if (!this.download) click.call(this); };
+  HTMLAnchorElement.prototype.click = function () { if (this.download) act.name = this.download; else click.call(this); };
 `;
 
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
@@ -1034,6 +1034,200 @@ async function answers({ evaluate, check }) {
   check("the forms name what is selected, and nothing of an edge or a graph from before", same(names, ["Tokyo,Tokyo,Osaka,rail,Tokyo,Tokyo,Osaka,rail", "Osaka,Osaka,,,Osaka,Osaka,,", ",,Fukuoka,,,,,"]), JSON.stringify(names));
 }
 
+/** A computation that takes too long is ended, and nothing else: the history, the index, the selection and
+ * the focus are as before. What was asked before the bar came waits, what is asked after it is refused. `raw`
+ * does not wait for the page. */
+async function stopping(raw, t, { engine, saved, idle }) {
+  const { evaluate, check } = t;
+  const now = (script) => raw.evaluate(script, { steps: true });
+  const bar = () => now(`({ says: $("#work").hidden ? "" : $("#work-name").textContent, more: $("#work-more").textContent, focus: document.activeElement.id, busy: $("#main").getAttribute("aria-busy"), status: $("#status").textContent })`);
+  const shown = (what) => raw.until(`!$("#work").hidden && $("#work-name").textContent.startsWith("${what}")`, `the bar with "${what}"`);
+  const endless = `$("#algorithm").value = "simple_cycles"; $("#algorithm-args").value = "{}"; $("#run-algorithm").click();`;
+  const cycles = "Running simple_cycles…";
+  const stop = async () => {
+    await shown("Running");
+    await evaluate(`$("#stop").click()`);
+  };
+  const state = async () => [await evaluate(`[$("#view-title").textContent, $("#branch").value, all("#branch option").map((e) => e.value), all("#graph-log .commit").map((e) => [e.dataset.version, e.getAttribute("aria-label"), e.getAttribute("aria-selected")]), all('#canvas [aria-selected="true"]').map((e) => e.dataset.id), $("#inspector").textContent, all("#canvas .node .value").map((e) => e.textContent), $("#legend").textContent, $("#index-state").textContent, all("#index-log li").length, $("#pending").textContent, await act.handles()]`), await saved()];
+
+  await evaluate(`act.sample("scalefree")`);
+  await evaluate(`await act.submit("#form-branch", "", { name: "side" }); await act.submit("#form-node", "add", { node: "on the side", attrs: '{"x": 1.0}' }); await act.commit();
+    $("#branch").value = "main"; $("#branch").dispatchEvent(new Event("change")); await act.idle();
+    await act.submit("#form-edge", "set", { u: "0", v: "1", weight: "2.5" }); await act.commit(); await act.click($("#merge"));
+    $("#index-source").value = "0"; await act.click($("#build-index"));
+    await act.submit("#form-node", "add", { node: "staged", attrs: "" });
+    $("#inspect-node").value = "0"; $("#inspect-second").value = "1"; $("#inspect-node").dispatchEvent(new Event("change")); await act.idle();
+    $("#tab-algorithms").click(); $("#algorithm").value = "simple_cycles"; $("#algorithm-args").value = "{}"; $("#run-algorithm").focus()`);
+  const before = await state();
+  await now(`act.progress = []; new MutationObserver(() => act.progress.push($("#work-progress").textContent)).observe($("#work-progress"), { childList: true, characterData: true, subtree: true })`);
+  await raw.key("Enter");
+  await shown("Running");
+  const running = await bar();
+  check("a call that takes longer than a moment says what is running, and the focus is at Stop", same(running, { says: cycles, more: "", focus: "stop", busy: "true", status: running.status }), JSON.stringify(running));
+  await raw.audit("names, labels and IDs are sound while something is running");
+  const refused = await now(`["#revert", "#load-sample", "#export", "#build-index", "#form-commit [name=commit]", "#merge"].map((button) => { $(button).click(); return $("#status").textContent; }).concat((() => { $("#branch").value = "side"; $("#branch").dispatchEvent(new Event("change")); return [$("#status").textContent, $("#branch").value]; })())`);
+  await now(`act.choose(new File(["<http://e/a> <http://e/p> <http://e/b> ."], "now.nt"))`);
+  refused.splice(-1, 0, (await bar()).status);
+  const { length } = refused;
+  check("what is clicked meanwhile is refused with the reason, and the control goes back", length === 9 && refused.at(-1) === "main" && refused.slice(0, -1).every((text) => /^Not done: .+\. This is still going on: Running simple_cycles\. Wait for it, or stop it\.$/.test(text)) && new Set(refused).size === length, JSON.stringify(refused));
+  await raw.key("Enter");
+  await idle();
+  const ended = await bar();
+  const after = await state();
+  check("Stop ends the call and nothing else: versions, branches, index, marks, selection and staged edits stay", same(before, after), JSON.stringify([before[0], after[0]]));
+  check("the page says so, and the focus is where it was", ended.says === "" && ended.busy === null && ended.focus === "run-algorithm" && ended.status === "Stopped: Running simple_cycles. Nothing of it is left, and the history is as it was." && (await evaluate(`$("#algorithm-result").textContent + $("#algorithm-error").textContent`)) === "", JSON.stringify(ended));
+  const told = await now("act.progress");
+  check("the restoring of the history tells how far it is", told.some((text) => /^[1-9]\d* of \d+$/.test(text)), JSON.stringify(told));
+  const [version] = before[0][3][0];
+  const went = await evaluate(`await act.commit(); const status = $("#status").textContent; const log = $("#index-log li").textContent; await act.click($("#revert")); $("#algorithm").value = "pagerank"; $("#algorithm-args").value = "{}"; await act.click($("#run-algorithm")); [status, log, all("#graph-log .commit").map((e) => e.dataset.version), all("#algorithm-result tbody tr").length]`);
+  const [lineage, number] = version.split(":");
+  check("and the work goes on with the same history: the next commit, the index, a revert, a run", went[0].startsWith("Committed v" + `${lineage}:${Number(number) + 1} `) && went[1].startsWith("incremental") && went[2].length === before[0][3].length + 2 && went[3] > 0 && same(await saved(), before[1]), JSON.stringify(went));
+
+  // Clicks before the bar comes wait for their turn, in their order.
+  await evaluate(`act.sample("scalefree")`);
+  await evaluate(`await act.submit("#form-node", "add", { node: "x", attrs: "" }); await act.commit(); $("#branch").focus()`);
+  await now(`${endless} $("#revert").click(); $("#export").click()`);
+  await shown("Running");
+  const queue = await bar();
+  await stop();
+  const reverted = await evaluate(`[$("#view-title").textContent.startsWith("Revert"), all("#graph-log .commit").length, $("#status").textContent.slice(0, 10)]`);
+  check("what is asked before that waits its turn, and whoever is in a field stays there", queue.says === cycles && queue.more === "2 more waiting." && queue.focus === "branch" && same(reverted, [true, 3, "Downloaded"]), JSON.stringify([queue, reverted]));
+
+  // Another graph, asked for just before or while something is running.
+  await now(`${endless} act.sample("karate"); 0`);
+  await stop();
+  const sample = await evaluate(`[$("#view-title").textContent.slice(0, 21), all("#canvas .node").length, $("#algorithm-result").textContent, $("#algorithm-error").textContent, (await act.handles()).snapshots]`);
+  check("a sample waits too, and no answer of the call that was stopped comes after it", same(sample, ["Zachary's karate club", 34, "", "", 1]), JSON.stringify(sample));
+  await evaluate(`await act.sample("scalefree"); act.late = await act.slow("late.cgs")`);
+  await now(endless);
+  await shown("Running");
+  const reading = await now(`act.late.finish(); await new Promise((r) => setTimeout(r, 100)); [all("#canvas .node").length, $("#work-more").textContent]`);
+  await stop();
+  const opened = await evaluate(`[$("#status").textContent.slice(0, 15), all("#canvas .node").length, (await act.handles()).snapshots]`);
+  check("a file that has been read while something is running is opened after it", same([reading, opened], [[80, "1 more waiting."], ["Opened late.cgs", 1, 1]]), JSON.stringify([reading, opened]));
+
+  // A query is a call like any other, and so is an index.
+  await evaluate(`await act.sample("scalefree"); $("#query-text").value = "MATCH (a), (b), (c), (d), (e) RETURN count(*)"; 0`);
+  await now(`$("#run-query").click()`);
+  await stop();
+  const query = await evaluate(`[$("#query-result").textContent, $("#query-error").textContent, $("#status").textContent.split(".")[0], (await act.query("MATCH (n) RETURN count(*)"))[0][0]]`);
+  check("a query can be stopped, and the next one answers", same(query, ["", "", "Stopped: Running the query", "80"]), JSON.stringify(query));
+
+  // On a phone, in the dark.
+  await t.emulate({ size: [320, 640], features: { "prefers-color-scheme": "dark" } });
+  await now(endless);
+  await shown("Running");
+  const narrow = await now(`const w = $("#work").getBoundingClientRect(); const s = $("#stop").getBoundingClientRect(); [document.documentElement.scrollWidth, w.left >= 0, w.right <= 320, w.bottom <= 640, s.height >= 24, document.elementFromPoint(s.x + s.width / 2, s.y + s.height / 2) === $("#stop"), getComputedStyle($("#work")).backgroundColor !== "rgb(255, 255, 255)"]`);
+  const words = await raw.broken("#work span, #work button");
+  check("the bar is in sight and in reach on a phone, in the colours of the dark mode", narrow[0] <= 320 && narrow.slice(1).every(Boolean) && words.length === 0, JSON.stringify([narrow, words]));
+  await stop();
+  await t.emulate({});
+
+  // Leaving the page takes the worker with it.
+  await now(endless);
+  await shown("Running");
+  await raw.open("security.html");
+  await raw.until(`!document.querySelector("#work") && document.readyState === "complete"`, "another page");
+  await raw.open("playground/index.html");
+  await raw.until(`Boolean(window.chronograph) && all("#canvas .node").length === 26 && !$("#main").dataset.busy`, "the page again");
+  check("the page can be left while something is running, and starts anew", (await bar()).says === "" && (await evaluate(`act.handles()`)).snapshots === 5);
+}
+
+/** Documents in RDF, written by hand, become a new history, and a version is saved as each of them. What a file
+ * holds is compared with the statements themselves. */
+async function rdf(raw, t, { engine, idle }) {
+  const { evaluate, check } = t;
+  const status = () => evaluate(`$("#status").textContent`);
+  const open = async (name, content) => {
+    await evaluate(`act.choose(new File([${Array.isArray(content) ? `new Uint8Array(${JSON.stringify(content)})` : JSON.stringify(content)}], ${JSON.stringify(name)}))`);
+    await raw.until(`!$("#status").textContent.startsWith("Reading ") && !$("#main").dataset.busy`, name);
+    return status();
+  };
+  const statements = (data, format) => {
+    const { snapshot } = engine.call("rdf_parse", { data, format });
+    const { data: lines } = engine.call("rdf_serialize", { snapshot, format: "nquads" });
+    engine.release([snapshot]);
+    return lines.trim().split("\n").sort();
+  };
+  const integer = "http://www.w3.org/2001/XMLSchema#integer";
+  const plain = ['<http://e/a> <http://e/name> "Zoë \\"Z\\""@en .', `<http://e/a> <http://e/age> "7"^^<${integer}> .`, "<http://e/a> <http://e/knows> <http://e/b> ."].sort();
+  const named = [...plain, "<http://e/b> <http://e/knows> <http://e/a> <http://e/g> ."].sort();
+  const turtle = `@prefix : <http://e/> .\n:a :name "Zoë \\"Z\\""@en ; :age 7 ; :knows :b .\n`;
+  const documents = {
+    ttl: ["turtle", turtle, plain],
+    trig: ["trig", `${turtle}:g { :b :knows :a . }\n`, named],
+    nt: ["ntriples", `${plain.join("\n")}\n`, plain],
+    nq: ["nquads", `${named.join("\n")}\n`, named],
+    rdf: ["rdfxml", `<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns="http://e/"><rdf:Description rdf:about="http://e/a"><name xml:lang="en">Zoë "Z"</name><age rdf:datatype="${integer}">7</age><knows rdf:resource="http://e/b"/></rdf:Description></rdf:RDF>`, plain],
+    jsonld: ["jsonld", JSON.stringify([{ "@context": { "@vocab": "http://e/" }, "@id": "http://e/a", name: { "@value": 'Zoë "Z"', "@language": "en" }, age: 7, knows: { "@id": "http://e/b" } }, { "@id": "http://e/g", "@graph": [{ "@id": "http://e/b", "http://e/knows": { "@id": "http://e/a" } }] }]), named],
+  };
+  const save = (format) => evaluate(`act.saved = null; act.name = ""; $("#save-format").value = "${format}"; await act.click($("#export")); [act.saved && await act.saved.text(), act.saved?.type, act.name, $("#status").textContent]`);
+  const wrong = [];
+  for (const [extension, [format, text, expected]] of Object.entries(documents)) {
+    // The extension counts as it does for `python -m chronograph`, in capitals too.
+    for (const name of [`one.${extension}`, `TWO.${extension.toUpperCase()}`]) {
+      const said = await open(name, text);
+      const [data] = await save("nquads");
+      const versions = await evaluate(`all("#graph-log .commit").length`);
+      if (!said.startsWith(`Opened ${name}: `) || said.includes("left out") || versions !== 1 || !same(data.trim().split("\n").sort(), expected)) wrong.push([name, said, versions, data]);
+    }
+  }
+  // RDF/XML may be UTF-16 if a byte order mark says so.
+  const wide = `\ufeff<?xml version="1.0" encoding="UTF-16"?>${documents.rdf[1]}`;
+  await open("wide.xml", [...wide].flatMap((c) => [c.charCodeAt(0) >> 8, c.charCodeAt(0) & 255]));
+  const [data] = await save("nquads");
+  if (data?.trim().split("\n").sort().join() !== plain.join()) wrong.push(["wide.xml", await status(), data]);
+  check("each of the six formats is opened by its extension, with the statements that were written", wrong.length === 0, JSON.stringify(wrong));
+  await open("one.ttl", turtle);
+  const files = {};
+  for (const [extension, [format]] of Object.entries(documents)) files[format] = [extension, ...(await save(format))];
+  check("a version of RDF is saved in each of them, with the same statements", Object.entries(files).every(([format, [extension, data, , name, said]]) => same(statements(data, format), plain) && /^chronograph-v\d+-0\./.test(name) && name.endsWith(`.${extension}`) && said.startsWith("Downloaded ")) && new Set(Object.values(files).map(([, , type]) => type)).size === 6, JSON.stringify(files));
+
+  // Mistakes in files: where they are, and nothing else happens.
+  const title = await evaluate(`$("#view-title").textContent`);
+  const mistakes = [
+    await open("bad.ttl", "@prefix : <http://e/> .\n:a :p ; ."),
+    await open("bad.xml", '<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">\n  <oops'),
+    await open("bad.jsonld", '{\n "@id": }'),
+    await open("bad.nt", [...new TextEncoder().encode('<http://e/a> <http://e/p> "ë" .\n<http://e/a> <http://e/p> "'), 0xff, 0x22, 0x20, 0x2e]),
+    await open("bad.cgs", "no snapshot"),
+  ];
+  check("a file with a mistake is refused with its line and column, and the graph stays", mistakes[0].startsWith('Cannot open bad.ttl: RdfSyntaxError: RDF syntax error at line 2, column 7 (offset 30): expected an object, found ";"') && [1, 2].every((i) => /RdfSyntaxError: .* at line 2, column \d+/.test(mistakes[i])) && mistakes[3].includes("not valid UTF-8 at line 2, column 28 (offset 60)") && mistakes[4].includes("SnapshotFormatError") && mistakes.every((text) => text.endsWith("The previous graph is unchanged.")) && (await evaluate(`$("#view-title").textContent`)) === title && (await evaluate(`act.handles()`)).snapshots === 1, JSON.stringify(mistakes));
+  const terms = Object.fromEntries([..."1234567"].map((n) => [`term${n}`, Number(n)]));
+  const left = await open("dropped.jsonld", JSON.stringify({ "@id": "http://e/a", "http://e/p": "kept", ...terms }));
+  check("what a document says in vain is counted, with the first places", left.includes("7 parts of the document say nothing in RDF and were left out:") && [..."12345"].every((n) => left.includes(`unmapped_property (term${n})`)) && !left.includes("term6") && left.endsWith("• and 2 more") && left.includes("• line 1, column "), left);
+
+  // What is no RDF, or not in this format.
+  await open("graphs.trig", documents.trig[1]);
+  const graphs = [];
+  for (const format of ["turtle", "ntriples", "rdfxml"]) graphs.push(await save(format));
+  await evaluate(`act.sample("karate")`);
+  const club = [];
+  for (const [format] of Object.values(documents)) club.push(await save(format));
+  check("a graph that is no RDF, or has named graphs where the format has none, is not saved and the page says why", [...graphs, ...club].every(([data, , , said]) => data === null && /^v\d+:0 cannot be saved as .+ \(\.\w+\)\. \w+Error: ./.test(said)) && graphs.every(([, , , said]) => said.includes("named graphs (such as <http://e/g>); write it as N-Quads or TriG")), JSON.stringify([graphs, club]));
+
+  // The keyboard: from the sample to the file, the format and the button.
+  await open("one.ttl", turtle);
+  await evaluate(`act.saved = null; $("#save-format").value = "snapshot"; $("#load-sample").focus()`);
+  await t.key("Tab");
+  const [file] = await evaluate(`[document.activeElement.id]`);
+  await t.key("Tab");
+  await t.text("N-Q");
+  const chosen = await evaluate(`[document.activeElement.id, document.activeElement.labels[0].textContent.startsWith("Save as"), document.activeElement.value]`);
+  await t.key("Tab");
+  await raw.key("Enter");
+  await idle();
+  const typed = await evaluate(`[document.activeElement.id, act.name, (await act.saved.text()).trim().split("\\n").sort()]`);
+  check("the keyboard goes from the file to the format and saves", file === "import" && same(chosen, ["save-format", true, "nquads"]) && typed[0] === "export" && typed[1].endsWith(".nq") && same(typed[2], plain), JSON.stringify([file, chosen, typed]));
+  await t.emulate({ size: [320, 740] });
+  await open("dropped.jsonld", JSON.stringify({ "@id": "http://e/a", ["x".repeat(200)]: 1 }));
+  const over = await evaluate(`[document.documentElement.scrollWidth, ...["#status", "#save-format", "#export", ".file-button"].map((e) => $(e).getBoundingClientRect().right <= 320)]`);
+  const words = await raw.broken(".pg-toolbar label, .pg-toolbar button");
+  check("all of it fits a phone", over[0] <= 320 && over.slice(1).every(Boolean) && words.length === 0, JSON.stringify([over, words]));
+  await t.emulate({});
+  await evaluate(`$("#save-format").value = "snapshot"; act.sample("rail")`);
+}
+
 /** The page answers after its worker: every script, key and click waits until it has done what it was asked to. */
 function patient(t) {
   const evaluate = async (script) => {
@@ -1589,4 +1783,8 @@ await browserChecks(page, async (raw) => {
     return where() === before;
   })()`);
   check("a layout still on its way does not move the nodes of the next graph", still);
+
+  const more = { engine, saved, idle: () => raw.evaluate("act.idle()") };
+  await rdf(raw, t, more);
+  await stopping(raw, t, more);
 });

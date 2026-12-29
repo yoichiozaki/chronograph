@@ -854,7 +854,11 @@ await (async () => {
   const generated = await engine.call("generate", { generator: "karate_club_graph" });
   const reverted = await engine.call("revert", { snapshot: merged.snapshot, version: ours.version, message: "revert" });
   const early = await engine.call("ancestor", { snapshot: merged.snapshot, version: passing.version });
-  const all = [root, ours, theirs, merged, derived, onDerived, generated, reverted, early];
+  const omitting = '{"@id": "http://e/a", "http://e/p": 1, "nothing": 2}';
+  const document = await engine.call("rdf_parse", { data: omitting, format: "jsonld", message: "a.jsonld", dropped: "collect" });
+  const onDocument = await engine.commit(document.snapshot, [node("http://e/b")], "on the document");
+  assert.equal(document.dropped_count, 1);
+  const all = [root, ours, theirs, merged, derived, onDerived, generated, reverted, early, document, onDocument];
   const state = async () => encode([
     ...await Promise.all(all.flatMap(({ snapshot }) => [engine.call("to_bytes", { snapshot }), engine.history(snapshot), engine.call("content", { snapshot, typed: true })])),
     await engine.diff(root.snapshot, reverted.snapshot),
