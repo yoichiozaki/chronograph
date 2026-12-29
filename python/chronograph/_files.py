@@ -159,6 +159,18 @@ def diff(old: Document, new: Document, *, base: str | None = None) -> list[str]:
         raise cg.InvalidValueError(f"{old.name} and {new.name} are different kinds of graphs: only one holds RDF")
     known = prefixes(new, old, base=base)
     before, after = (set(_text(_graph(d, base), d.format, known)) for d in (old, new))
+    return _changes(before, after)
+
+
+def snapshot_text(graph: cg.Snapshot) -> list[str]:
+    return _text(graph, _SNAPSHOT, {})
+
+
+def snapshot_diff(old: cg.Snapshot, new: cg.Snapshot) -> list[str]:
+    return _changes(set(snapshot_text(old)), set(snapshot_text(new)))
+
+
+def _changes(before: set[str], after: set[str]) -> list[str]:
     changes = [(line, "-") for line in before - after] + [(line, "+") for line in after - before]
     return [f"{sign} {line}" for line, sign in sorted(changes)]
 

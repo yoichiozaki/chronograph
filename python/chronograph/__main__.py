@@ -1,6 +1,4 @@
-"""Command line: ``python -m chronograph serve PATH`` serves a repository over HTTP, and
-``python -m chronograph gc PATH`` deletes the commits that no ref reaches. ``text``, ``diff`` and ``merge``
-are for graphs in files, as Git keeps them."""
+"""Command line tools for repositories and graphs in files."""
 
 from __future__ import annotations
 
@@ -117,6 +115,39 @@ def _parser() -> argparse.ArgumentParser:
         "--format", metavar="NAME", help="the format of the files, if their names do not tell: turtle, ntriples, ..."
     )
     reading.add_argument("--base", metavar="IRI", dest="iri", help="the base of relative IRIs in the files")
+    output = _Parser(add_help=False)
+    output.add_argument("--json", action="store_true", help="write one JSON object per line")
+    for name, help_text in (
+        ("init", "create or open a repository"),
+        ("refs", "list refs and their commits"),
+        ("log", "list commits newest first"),
+        ("show", "show the size or content of a version"),
+        ("branch", "create or delete a ref"),
+        ("compact", "shorten a history, changing all commit IDs"),
+        ("import", "commit the difference from a snapshot or RDF file"),
+        ("export", "write a snapshot or RDF file"),
+    ):
+        parents = [output, reading] if name == "import" else [output]
+        command = commands.add_parser(name, parents=parents, help=help_text)
+        command.add_argument("path", metavar="REPO")
+        if name in ("log", "show"):
+            command.add_argument("revision", metavar="REF-or-COMMIT")
+        if name == "log":
+            command.add_argument("--limit", type=int, default=sys.maxsize, metavar="N")
+        elif name == "show":
+            command.add_argument("--text", action="store_true", help="print the snapshot as text")
+        elif name == "branch":
+            command.add_argument("name")
+            command.add_argument("commit", nargs="?", help="start at this commit (default: main)")
+            command.add_argument("--delete", action="store_true")
+        elif name in ("compact", "import", "export"):
+            command.add_argument("ref")
+            if name == "compact":
+                command.add_argument("--yes", action="store_true", help="confirm changing all commit IDs")
+            else:
+                command.add_argument("file")
+                if name == "export":
+                    command.add_argument("--format", metavar="NAME", help="snapshot or an RDF format")
     text = commands.add_parser(
         "text",
         parents=[reading],
@@ -134,13 +165,14 @@ def _parser() -> argparse.ArgumentParser:
     text.add_argument("file")
     diff = commands.add_parser(
         "diff",
-        parents=[reading],
-        help="print what two graphs in files do not have in common",
+        parents=[reading, output],
+        help="compare two files or two repository versions",
         description=(
-            "Print the statements that only one of two files has, after - or +. The exit status is 0 if the graphs are "
-            "equal, 1 if they are not, and 2 if there was a problem."
+            "Compare OLD NEW or REPO OLD NEW, with - for removals and + for additions. The exit status is 0 if the "
+            "graphs are equal, 1 if they are not, and 2 if there was a problem."
         ),
     )
+    diff.add_argument("repo", nargs="?")
     diff.add_argument("old")
     diff.add_argument("new")
     merge = commands.add_parser(
@@ -251,6 +283,9 @@ def _gc(args: argparse.Namespace) -> int:
 
 def _print(data: bytes) -> None:
     """Text for Git and other programs: UTF-8 with the line ends as they are, also on Windows."""
+    if not hasattr(sys.stdout, "buffer"):
+        sys.stdout.write(data.decode())
+        return
     sys.stdout.flush()
     sys.stdout.buffer.write(data)
     sys.stdout.buffer.flush()
@@ -258,6 +293,104 @@ def _print(data: bytes) -> None:
 
 def _lines(lines: list[str]) -> bytes:
     return "".join(line + "\n" for line in lines).encode()
+
+
+def _emit(args: argparse.Namespace, text: str, **fields: object) -> None:
+    _print(_lines([json.dumps(fields) if args.json else text]))
+
+
+def _statements(args: argparse.Namespace, lines: list[str]) -> None:
+    if args.json:
+        lines = [json.dumps({"line": line}) for line in lines]
+    _print(_lines(lines))
+
+
+def _resolve(repo: cg.Repository, revision: str) -> str:
+    commit = repo.get_ref(revision)
+    if commit is not None:
+        return commit
+    if len(revision) == 64 and all(c in "0123456789abcdef" for c in revision):
+        return revision
+    raise _Failed(f"no such ref: {revision}", 1)
+
+
+def _branch(repo: cg.Repository, args: argparse.Namespace) -> None:
+    if args.delete:
+        expected = args.commit or repo.get_ref(args.name)
+        if expected is None:
+            raise _Failed(f"no such ref: {args.name}", 1)
+        repo.update_ref(args.name, None, expected=expected)
+        _emit(args, f"deleted {args.name} {expected}", name=args.name, commit_id=expected, deleted=True)
+    else:
+        commit = _resolve(repo, args.commit or "main")
+        repo.update_ref(args.name, commit, expected=None)
+        _emit(args, f"{args.name} {commit}", name=args.name, commit_id=commit, deleted=False)
+
+
+def _export(repo: cg.Repository, args: argparse.Namespace) -> None:
+    graph = repo.checkout(args.ref)
+    path = Path(args.file)
+    fmt = args.format or _files._FORMATS.get(path.suffix.lower())
+    if fmt is None:
+        raise _Failed(f"cannot tell the format of {path}; use --format")
+    if fmt == "snapshot":
+        cg.save(graph, path)
+    else:
+        _write_atomically(path, rdf.serialize(graph, fmt).encode())
+    _emit(args, f"{graph.commit_id} {path}", commit_id=graph.commit_id, file=str(path))
+
+
+def _repository(args: argparse.Namespace) -> int:
+    command = args.command
+    if command == "init":
+        repo = cg.Repository.init(args.path)
+        _emit(args, str(repo.path), path=str(repo.path))
+        return 0
+    repo = cg.Repository(args.path)
+    if command == "refs":
+        for name, commit in sorted(repo.refs().items()):
+            _emit(args, f"{name} {commit}", name=name, commit_id=commit)
+    elif command == "log":
+        for info in repo.log(_resolve(repo, args.revision), limit=args.limit):
+            merged = f" merged {info.merged}" if info.merged else ""
+            time = "-" if info.timestamp is None else str(info.timestamp)
+            _emit(
+                args,
+                f"{info.commit_id} {time}{merged} {info.message}",
+                commit_id=info.commit_id,
+                parent=info.parent,
+                merged=info.merged,
+                timestamp=info.timestamp,
+                message=info.message,
+            )
+    elif command == "show":
+        graph = repo.load(_resolve(repo, args.revision))
+        if args.text:
+            _statements(args, _files.snapshot_text(graph))
+        else:
+            _emit(
+                args,
+                f"{_count(graph.node_count, 'node')}, {_count(graph.edge_count, 'edge')}",
+                nodes=graph.node_count,
+                edges=graph.edge_count,
+            )
+    elif command == "branch":
+        _branch(repo, args)
+    elif command == "compact":
+        if not args.yes:
+            raise _Failed("compact rewrites history and changes all commit IDs; pass --yes to confirm")
+        short = repo.compact_ref(args.ref)
+        _emit(args, f"{args.ref} {short.commit_id}", name=args.ref, commit_id=short.commit_id)
+    elif command == "import":
+        document = _files.read(args.file, format=args.format)
+        base = repo.get_ref(args.ref)
+        tip = _files._graph(document, args.iri, None if base is None else repo.load(base))
+        commit = repo.store(tip)
+        repo.update_ref(args.ref, commit, expected=base)
+        _emit(args, f"{args.ref} {commit}", name=args.ref, commit_id=commit)
+    elif command == "export":
+        _export(repo, args)
+    return 0
 
 
 def _text(args: argparse.Namespace) -> int:
@@ -274,9 +407,13 @@ def _text(args: argparse.Namespace) -> int:
 
 
 def _diff(args: argparse.Namespace) -> int:
-    old, new = (_files.read(path, format=args.format) for path in (args.old, args.new))
-    changes = _files.diff(old, new, base=args.iri)
-    _print(_lines(changes))
+    if args.repo is None:
+        old, new = (_files.read(path, format=args.format) for path in (args.old, args.new))
+        changes = _files.diff(old, new, base=args.iri)
+    else:
+        repo = cg.Repository(args.repo)
+        changes = _files.snapshot_diff(*(repo.load(_resolve(repo, rev)) for rev in (args.old, args.new)))
+    _statements(args, changes)
     return 1 if changes else 0
 
 
@@ -309,6 +446,10 @@ def _with_files(args: argparse.Namespace) -> int:
     status = MERGE_FAILED if args.command == "merge" else 2
     try:
         return {"text": _text, "diff": _diff, "merge": _merge}[args.command](args)
+    except BrokenPipeError:
+        raise
+    except _Failed as exc:
+        raise _Failed(exc, status) from exc
     except (cg.ChronographError, OSError) as exc:
         raise _Failed(exc, status) from exc
     except (KeyboardInterrupt, SystemExit):
@@ -320,14 +461,26 @@ def _with_files(args: argparse.Namespace) -> int:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    args = _parser().parse_args(argv)
     try:
+        args = _parser().parse_args(argv)
         if args.command in ("text", "diff", "merge"):
             return _with_files(args)
-        return _gc(args) if args.command == "gc" else _serve(args)
+        if args.command in ("gc", "serve"):
+            return _gc(args) if args.command == "gc" else _serve(args)
+        return _repository(args)
+    except BrokenPipeError:
+        # Do not flush the broken pipe again at interpreter shutdown.
+        with open(os.devnull, "w") as sink:
+            os.dup2(sink.fileno(), sys.stdout.fileno())
+        return 0
     except _Failed as exc:
         print(f"error: {exc}", file=sys.stderr)
         return exc.status
+    except (cg.ChronographError, OSError, OverflowError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        if isinstance(exc, (cg.RefConflictError, cg.NotFastForwardError)):
+            return 1
+        return 2 if isinstance(exc, (ValueError, OverflowError)) else 1
 
 
 def _shutdown_handlers(stack: ExitStack) -> Callable[[], bool]:
