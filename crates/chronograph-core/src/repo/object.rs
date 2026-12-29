@@ -447,6 +447,15 @@ pub(crate) fn verify_object(id: CommitId, bytes: &[u8]) -> Result<Links> {
     Ok(decode_object(bytes)?.links)
 }
 
+/// [`verify_object`], and for a root also its content, which has a format and checksums of its own.
+pub(super) fn check_object(id: CommitId, bytes: &[u8]) -> Result<Links> {
+    let links = verify_object(id, bytes)?;
+    if links.parent.is_none() {
+        remake(id, decode_object(bytes)?, None, None, None)?;
+    }
+    Ok(links)
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::{

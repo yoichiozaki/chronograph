@@ -12,8 +12,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use chronograph_core::{
     CommitId, Error, GcOptions, GcReport, Graph, Nodes, Remote, RemoteRepository, Repository,
-    RepositoryServer, Snapshot, Value, VersionId, common_ancestor, diff, merge, merge_at, rebase,
-    revert,
+    RepositoryServer, Snapshot, Value, VerifyReport, VersionId, common_ancestor, diff, merge,
+    merge_at, rebase, revert,
 };
 use common::Rng;
 
@@ -3915,4 +3915,229 @@ fn every_function_says_soon_what_is_wrong_with_the_directory() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Damages the object of `id` in one of the ways that a disk or a person does, and says whether it is
+/// missing then (and not damaged).
+fn damage(rng: &mut Rng, repo: &Repository, id: CommitId) -> bool {
+    let file = object_file(repo, id);
+    let mut bytes = std::fs::read(&file).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    match rng.below(6) {
+        0 => return true,
+        1 => bytes.truncate(rng.below(bytes.len() as u64) as usize),
+        2 => {
+            let at = rng.below(bytes.len() as u64) as usize;
+            bytes[at] ^= 1 << rng.below(8);
+        }
+        3 => bytes.clear(),
+        kind => {
+            std::fs::create_dir(&file).unwrap();
+            if kind == 4 {
+                std::fs::write(file.join("something"), "else").unwrap();
+            }
+            return false;
+        }
+    }
+    std::fs::write(&file, bytes).unwrap();
+    false
+}
+
+/// What is found from `starts` by somebody who cannot see what is behind the commits in `broken`.
+fn seen(
+    links: &BTreeMap<CommitId, Vec<CommitId>>,
+    starts: &[CommitId],
+    broken: &BTreeSet<CommitId>,
+) -> BTreeSet<CommitId> {
+    let (mut seen, mut open) = (BTreeSet::new(), starts.to_vec());
+    while let Some(id) = open.pop() {
+        if seen.insert(id) && !broken.contains(&id) {
+            open.extend(&links[&id]);
+        }
+    }
+    seen
+}
+
+/// Compares a report with what is seen from `refs`.
+fn assert_found(
+    report: &VerifyReport,
+    links: &BTreeMap<CommitId, Vec<CommitId>>,
+    refs: &[(String, CommitId)],
+    broken: &BTreeMap<CommitId, bool>,
+) {
+    let all: BTreeSet<CommitId> = broken.keys().copied().collect();
+    let tips: Vec<CommitId> = refs.iter().map(|r| r.1).collect();
+    let found = seen(links, &tips, &all);
+    let of = |missing: bool| {
+        let ids = found.iter().filter(|id| broken.get(id) == Some(&missing));
+        ids.copied().collect::<Vec<_>>()
+    };
+    assert_eq!(report.missing, of(true));
+    let damaged: Vec<CommitId> = report.damaged.iter().map(|d| d.0).collect();
+    assert_eq!(damaged, of(false));
+    assert_eq!(report.intact, found.difference(&all).count());
+    assert_eq!(report.is_ok(), found.is_disjoint(&all));
+    let mut concerned = Vec::new();
+    for (name, tip) in refs {
+        let ids: Vec<CommitId> = seen(links, &[*tip], &all)
+            .intersection(&all)
+            .copied()
+            .collect();
+        if !ids.is_empty() {
+            concerned.push((name.clone(), ids));
+        }
+    }
+    assert_eq!(report.refs, concerned);
+}
+
+#[test]
+fn damaged_histories_are_found_and_mended() {
+    let contents = |repo: &Repository| {
+        let root = repo.path().to_path_buf();
+        let files = files(&root).into_iter();
+        let short = files.map(|(p, (b, _))| (p.strip_prefix(&root).unwrap().to_path_buf(), b));
+        short.collect::<BTreeMap<_, _>>()
+    };
+    for seed in 0..24 {
+        let mut rng = Rng::new(0xda3a + seed);
+        let tmp = TempDir::new("verify");
+        let made = merged_history(&mut rng, 40);
+        let id_of = |v: usize| made[v].id();
+        let links: BTreeMap<CommitId, Vec<CommitId>> = made
+            .iter()
+            .map(|m| (m.id(), m.links().map(id_of).collect()))
+            .collect();
+        let repo = Repository::init(tmp.path("repo")).unwrap();
+        let mut refs = Vec::new();
+        for i in 0..4 {
+            let v = if i == 0 {
+                made.len() - 1
+            } else {
+                rng.below(made.len() as u64) as usize
+            };
+            let name = format!("r{i}");
+            repo.publish(&name, &made[v].version, None).unwrap();
+            refs.push((name, id_of(v)));
+        }
+        let tips: Vec<CommitId> = refs.iter().map(|r| r.1).collect();
+        let stored: Vec<CommitId> = seen(&links, &tips, &BTreeSet::new()).into_iter().collect();
+        let intact = repo.clone_to(tmp.path("intact")).unwrap();
+        let partial = repo.clone_to(tmp.path("partial")).unwrap();
+        assert_found(&repo.verify(None).unwrap(), &links, &refs, &BTreeMap::new());
+
+        let mut broken = BTreeMap::new();
+        let mut lacking = BTreeSet::new();
+        for &id in &stored {
+            if rng.below(4) == 0 {
+                broken.insert(id, damage(&mut rng, &repo, id));
+            }
+            if rng.below(6) == 0 {
+                damage(&mut rng, &partial, id);
+                lacking.insert(id);
+            }
+        }
+        let before = files(repo.path());
+        let mut calls = Vec::new();
+        let report = repo
+            .verify_with(None, |n| {
+                calls.push(n);
+                Ok::<_, Error>(())
+            })
+            .unwrap();
+        assert_found(&report, &links, &refs, &broken);
+        let looked = report.intact + report.missing.len() + report.damaged.len();
+        assert_eq!(calls, (1..=looked).collect::<Vec<_>>());
+        let one = *rng.pick(&stored);
+        let report = repo.verify(Some(one)).unwrap();
+        let all: BTreeSet<CommitId> = broken.keys().copied().collect();
+        let found = seen(&links, &[one], &all);
+        let mut wrong = report.missing.clone();
+        wrong.extend(report.damaged.iter().map(|d| d.0));
+        wrong.sort();
+        assert!(wrong.iter().eq(found.intersection(&all)));
+        for (name, tip) in &refs {
+            let leads = seen(&links, &[*tip], &all);
+            let ids: Vec<_> = wrong.iter().filter(|id| leads.contains(id)).collect();
+            let told = report.refs.iter().find(|r| r.0 == *name);
+            assert!(told.map_or(&[][..], |r| &r.1).iter().eq(ids));
+        }
+        assert_eq!(files(repo.path()), before, "verify changes nothing");
+
+        // From a source that is damaged itself, in this process or behind a server.
+        let mut left = broken.clone();
+        left.retain(|id, _| lacking.contains(id));
+        let reached = seen(&links, &tips, &left.keys().copied().collect());
+        let mended: Vec<CommitId> = broken
+            .keys()
+            .filter(|&id| reached.contains(id) && !left.contains_key(id))
+            .copied()
+            .collect();
+        let report = if seed % 2 == 0 {
+            repo.repair(&partial).unwrap()
+        } else {
+            let server = RepositoryServer::start(partial, "127.0.0.1:0", None).unwrap();
+            let remote = RemoteRepository::new(&server.url()).unwrap();
+            let report = repo.repair(&remote).unwrap();
+            server.stop();
+            report
+        };
+        assert_eq!(report.mended, mended);
+        // What nobody could see has stayed as it was.
+        broken.retain(|id, _| !mended.contains(id));
+        assert_found(&report.left, &links, &refs, &broken);
+        assert_eq!(report.left, repo.verify(None).unwrap());
+
+        // A version in memory has its own history, and the intact copy the rest.
+        let report = repo.repair_from(&made[made.len() - 1].version).unwrap();
+        let own = seen(&links, &tips[..1], &BTreeSet::new());
+        broken.retain(|id, _| !own.contains(id));
+        assert_found(&report.left, &links, &refs, &broken);
+        assert!(repo.repair(&intact).unwrap().left.is_ok());
+        assert_eq!(contents(&repo), contents(&intact));
+        assert_eq!(repo.repair(&intact).unwrap().mended, []);
+        for (name, tip) in &refs {
+            assert_eq!(fresh(&repo).checkout(name).unwrap().commit_id(), *tip);
+        }
+    }
+}
+
+#[test]
+fn writers_stop_at_the_first_stored_commit_and_repair_goes_on() {
+    let tmp = TempDir::new("holes");
+    let line = history(5, 8);
+    let repo = Repository::init(tmp.path("repo")).unwrap();
+    let tip = repo.publish("main", &line[7], None).unwrap();
+    let intact = repo.clone_to(tmp.path("intact")).unwrap();
+    let hole = line[3].commit_id();
+    std::fs::remove_file(object_file(&repo, hole)).unwrap();
+    repo.store(&line[7]).unwrap();
+    intact.push(&repo, "main").unwrap();
+    repo.fetch(&intact, "main").unwrap();
+    assert_eq!(repo.verify(None).unwrap().missing, [hole]);
+    assert_eq!(repo.verify(Some(line[2].commit_id())).unwrap().intact, 3);
+    let nowhere = Graph::directed().commit("nowhere").commit_id();
+    let report = repo.verify(Some(nowhere)).unwrap();
+    assert_eq!((report.missing, report.refs), (vec![nowhere], vec![]));
+
+    // An error of the function ends the check.
+    let stop = |n: usize| {
+        if n == 2 {
+            Err(Error::CommitNotFound(n.to_string()))
+        } else {
+            Ok(())
+        }
+    };
+    assert!(matches!(repo.verify_with(None, stop), Err(Error::CommitNotFound(n)) if n == "2"));
+
+    // A repair waits for a collection, and one that nobody ends keeps it out.
+    std::fs::write(repo.path().join("gc.lock"), "").unwrap();
+    let hasty = fresh(&repo).with_lock_timeout(Duration::from_millis(50));
+    assert!(matches!(hasty.repair(&intact), Err(Error::Locked { .. })));
+    std::fs::remove_file(repo.path().join("gc.lock")).unwrap();
+    assert_eq!(repo.repair(&intact).unwrap().mended, [hole]);
+    assert_eq!(
+        fresh(&repo).checkout("main").unwrap().commit_id(),
+        tip.commit_id()
+    );
+    collect(&repo).unwrap();
 }

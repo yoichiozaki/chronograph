@@ -156,7 +156,9 @@ pub use query::{HistoryStats, QueryHistory, RowSpan, query_history, query_histor
 pub use query::{QueryChanges, StandingOptions, StandingQuery, StandingStats, standing_query};
 pub use rational::Rational;
 pub use remote::{RemoteRepository, RepositoryServer, ServerOptions};
-pub use repo::{CommitId, CommitInfo, GcOptions, GcReport, Remote, Repository};
+pub use repo::{
+    CommitId, CommitInfo, GcOptions, GcReport, Remote, RepairReport, Repository, VerifyReport,
+};
 pub use resolve::{MergeOptions, Resolution};
 pub use rewrite::{amend, amend_with, rebase, rebase_with, revert, revert_with};
 #[doc(hidden)]
