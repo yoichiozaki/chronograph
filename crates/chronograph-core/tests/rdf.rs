@@ -2152,5 +2152,19 @@ fn declared_prefixes_are_those_that_the_parser_resolves() {
         found(json, Format::JsonLd),
         pairs(&[("e", "http://e/"), ("z", "http://e/zoo#")])
     );
+    let mut options = rdf::jsonld::Options {
+        expand_context: Some(r#"{"i": "http://initial/"}"#.into()),
+        ..Default::default()
+    };
+    let remote = r#"{"@context": "http://c/zoo", "z:p": 1}"#;
+    assert!(options.declared_prefixes(remote, None).is_err());
+    let context = r#"{"@context": {"z": "http://e/zoo#", "name": "z:name"}}"#;
+    options
+        .contexts
+        .insert("http://c/zoo".into(), context.into());
+    assert!(
+        (options.declared_prefixes(remote, None).unwrap().iter())
+            .eq([("i", "http://initial/"), ("z", "http://e/zoo#")])
+    );
     assert!(rdf::declared_prefixes("@prefix", Format::Turtle, None).is_err());
 }

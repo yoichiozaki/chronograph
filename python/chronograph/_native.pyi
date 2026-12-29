@@ -10,7 +10,7 @@ import pathlib
 import types
 from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
 from fractions import Fraction
-from typing import Any, Final, Literal, Never, Self, SupportsIndex, TypedDict, TypeVar, final, overload
+from typing import Any, Final, Literal, Never, Self, SupportsIndex, TypeVar, final, overload
 
 from typing_extensions import Buffer
 
@@ -38,6 +38,7 @@ from chronograph._types import (
     PathsStats,
     Policy,
     RelationKind,
+    ShaclStats,
     SpanningForestStats,
     StandingSparqlStats,
     StandingStats,
@@ -1871,7 +1872,12 @@ def _rdf_canonicalize(
     dropped: Literal["ignore", "error"] | Callable[[dict[str, str | int]], object],
 ) -> str: ...
 def _rdf_format(name: str) -> str: ...
-def _rdf_prefixes(data: str | Buffer, format: str, base: str | None = None) -> list[tuple[str, str]]: ...
+def _rdf_prefixes(
+    data: str | Buffer,
+    format: str,
+    base: str | None = None,
+    ld: tuple[list[tuple[str, str]], str | None, str | None] | None = None,
+) -> list[tuple[str, str]]: ...
 def _rdf_graphs(snapshot: Snapshot) -> list[str]: ...
 def _rdf_quads(
     snapshot: Snapshot, graphs: list[str | None] | None = None
@@ -1914,19 +1920,6 @@ def _rdf_compact(iri: str, known: Sequence[tuple[str, str]], prefixes: Sequence[
 
 # SHACL validation (wrapped by chronograph.shacl).
 
-class _ShaclStats(TypedDict):
-    mode: Mode
-    reason: str | None
-    version_steps: int
-    changed_triples: int
-    affected_focus_nodes: int
-    validated_focus_nodes: int
-    inserted_results: int
-    removed_results: int
-    search_steps: int
-    work: int
-    copied_blocks: int
-
 _ShaclResult = tuple[str, str | None, str | None, str, str, str, list[str], str | None]
 
 @final
@@ -1965,7 +1958,7 @@ class _ShaclValidator:
     @property
     def policy(self) -> Policy: ...
     @property
-    def stats(self) -> _ShaclStats: ...
+    def stats(self) -> ShaclStats: ...
     def results(self) -> list[_ShaclResult]: ...
     def results_for(self, node: str) -> list[_ShaclResult]: ...
     def report(self) -> Snapshot: ...
@@ -1976,7 +1969,11 @@ class _ShaclValidator:
     def with_policy(self, policy: Policy) -> _ShaclValidator: ...
 
 def _shacl_shapes(
-    source: Snapshot | str | Buffer, format: str | None, base: str | None, graphs: Sequence[str | None]
+    source: Snapshot | str | Buffer,
+    format: str | None,
+    base: str | None,
+    graphs: Sequence[str | None],
+    ld: tuple[list[tuple[str, str]], str | None, str | None] | None = None,
 ) -> _ShaclShapes: ...
 def _shacl_validator(
     snapshot: Snapshot,

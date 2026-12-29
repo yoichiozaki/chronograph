@@ -15,7 +15,9 @@ from collections import Counter, defaultdict, deque
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Literal, NamedTuple
+from types import MappingProxyType
+from typing import Any, Literal, NamedTuple
+from urllib.parse import urljoin
 
 import chronograph as cg
 from chronograph import rdf
@@ -36,6 +38,8 @@ class Document(NamedTuple):
     name: str
     data: bytes
     format: str
+    #: What the readers of :mod:`chronograph.rdf` take beside that: ``contexts`` and ``expand_context`` in JSON-LD.
+    options: Mapping[str, Any] = MappingProxyType({})
 
 
 class Written(NamedTuple):
@@ -49,7 +53,8 @@ def prefixes(*documents: Document, base: str | None = None) -> dict[str, str]:
     found: dict[str, str] = {}
     for document in documents:
         try:
-            declared = _rdf_prefixes(document.data, document.format, base)
+            ld = rdf._jsonld_read(document.options.get("contexts"), document.options.get("expand_context"), None)
+            declared = _rdf_prefixes(document.data, document.format, base, ld)
         except cg.InvalidValueError:
             continue  # it is a snapshot, or no graph: reading it says so
         for name, namespace in declared:
@@ -65,17 +70,38 @@ def nquads(quads: Iterable[Quad]) -> str:
 
 
 def jsonld(graph: cg.Snapshot, document: Document, base: str | None) -> str:
-    """Write with the context common to the document, never that of an individual node in an array."""
+    """Write with the context common to the document, never that of an individual node in an array. Who reads the
+    text gives the options of the ``document`` again."""
     value = json.loads(document.data) if document.data.strip() else None
-    context = value.get("@context") if isinstance(value, dict) else None
+    own = {"@context": value["@context"]} if isinstance(value, dict) and "@context" in value else {}
+    context = own.get("@context")
+    contexts, initial = document.options.get("contexts"), document.options.get("expand_context")
+    if initial is not None:
+        # The reader has it before the context of the document.
+        first = json.loads(initial)
+        first = first.get("@context", first) if isinstance(first, dict) else first
+        context = [*_listed(first), *(_listed(context) if own else [])]
     try:
-        return rdf.serialize(graph, "jsonld", context=context)
+        text = rdf.serialize(graph, "jsonld", context=context, contexts=contexts)
     except cg.RdfSyntaxError:
         if base is None or context is None:
             raise
-        # A relative @vocab or @base can need the document base that the reader had.
-        contexts = context if isinstance(context, list) else [context]
-        return rdf.serialize(graph, "jsonld", context=[{"@base": base}, *contexts])
+        # A relative @vocab or @base can need the document base that the reader had, and so can a relative URL.
+        absolute = [urljoin(base, item) if isinstance(item, str) else item for item in _listed(context)]
+        text = rdf.serialize(graph, "jsonld", context=[{"@base": base}, *absolute], contexts=contexts)
+    if initial is None:
+        return text
+    # The document keeps its own context, without the initial one.
+    start = '{"@context":'
+    assert text.startswith(start)
+    rest = text[json.JSONDecoder().raw_decode(text, len(start))[1] :]
+    if own:
+        return start + json.dumps(own["@context"], ensure_ascii=False, separators=(",", ":")) + rest
+    return "{" + rest.removeprefix(",")
+
+
+def _listed(context: Any) -> list[Any]:
+    return context if isinstance(context, list) else [context]
 
 
 # --- bytes ------------------------------------------------------------------------------------------
@@ -138,7 +164,7 @@ def written(
     meant = rdf.canonicalize(merged)
     for text, form in _texts(merged, ours, base, theirs, known, iri, settled):
         try:
-            if rdf.canonicalize(form.encoded(text), ours.format, base=iri) == meant:
+            if rdf.canonicalize(form.encoded(text), ours.format, base=iri, **ours.options) == meant:
                 return Written(form.encoded(_noted(text, conflicts, ours.format)), False)
         except cg.ChronographError:
             continue  # it is no document at all

@@ -934,6 +934,15 @@ class Updates(unittest.TestCase):
         rdf.append_into(expected, DATA, "turtle")
         before = g.commit()
         self.assertEqual(before.content_digest(), expected.commit().content_digest())
+        # The function reads what needs more than a format, such as JSON-LD whose context is somewhere else.
+        remote = {"http://far/context": {"@context": {"p": EX + "p"}}}
+        named = '{"@context": "http://far/context", "@id": "", "p": 1}'
+        far = cg.Graph(directed=True, multigraph=True)
+        sparql.update(far, f"LOAD <{EX}far>", load=lambda iri: rdf.parse(named, "jsonld", base=iri, contexts=remote))
+        plain = rdf.parse(f"<{EX}far> <{EX}p> 1 .", "turtle")
+        self.assertEqual(far.commit().content_digest(), plain.content_digest())
+        with self.assertRaises(cg.RdfSyntaxError):
+            sparql.update(far, f"LOAD <{EX}far>", load=lambda _: (named, "jsonld"))
         for name, error in [("bad", cg.RdfSyntaxError), ("missing", KeyError), ("wrong", TypeError)]:
             request = f"CLEAR ALL ; LOAD <{EX}dir/a> ; LOAD <{EX}{name}>"
             with self.subTest(name), self.assertRaises(error):

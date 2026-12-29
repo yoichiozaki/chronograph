@@ -751,6 +751,8 @@ assert not team.uncommitted
 
 - Relative IRIs in the document are resolved against the IRI of `LOAD`, and its blank nodes are new ones, also if
   the same document is loaded twice, as with [`rdf.append_into`](rdf.md#the-mapping).
+- For JSON-LD whose contexts are somewhere else, the function returns a snapshot:
+  `rdf.parse(data, "jsonld", base=iri, contexts=contexts)`.
 - `INTO GRAPH` is where the triples of the document's default graph go. Those in its named graphs stay in them.
 - An exception of the function ends the request and comes out as it is, and malformed data is an `RdfSyntaxError`;
   the workspace is unchanged. With `LOAD SILENT`, both count as an empty document. What `SILENT` does not hide is

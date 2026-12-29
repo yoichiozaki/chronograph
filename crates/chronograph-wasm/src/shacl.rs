@@ -3,7 +3,7 @@
 //! one-shot `shacl_validate`, and `shacl_report`, the report graph of an index as a snapshot.
 
 use chronograph_core::ontology::Reasoner;
-use chronograph_core::rdf;
+use chronograph_core::rdf::{self, Format};
 use chronograph_core::shacl::{Shapes, ValidationChanges, ValidationResult, Validator};
 use chronograph_core::{Snapshot, UpdatePolicy};
 
@@ -35,8 +35,9 @@ fn policy(a: &Args<'_>) -> Result<UpdatePolicy, ApiError> {
 }
 
 /// The shapes of a request: `shapes`, the handle of a snapshot, or `shapes_data`, a document in
-/// `shapes_format` (default `"turtle"`) with an optional `shapes_base`. The shapes graph is the
-/// default graph or what `shapes_graph` selects.
+/// `shapes_format` (default `"turtle"`) with an optional `shapes_base` and, for JSON-LD, `shapes_contexts`,
+/// `shapes_expand_context` and `shapes_rdf_direction`. The shapes graph is the default graph or what
+/// `shapes_graph` selects.
 fn shapes(a: &Args<'_>, snapshot: Resolve<'_, Snapshot>) -> Result<Shapes, ApiError> {
     let graphs = a.graphs("shapes_graph")?;
     match (a.opt("shapes").is_some(), a.opt("shapes_data").is_some()) {
@@ -44,7 +45,12 @@ fn shapes(a: &Args<'_>, snapshot: Resolve<'_, Snapshot>) -> Result<Shapes, ApiEr
         (false, true) => {
             let text = a.str("shapes_data")?;
             let format = crate::rdf::format(a, "shapes_format", Some("turtle"))?;
-            rdf::parse_dataset(text, format, a.opt_str("shapes_base")?)
+            let base = a.opt_str("shapes_base")?;
+            let dataset = match format {
+                Format::JsonLd => crate::rdf::jsonld(a, "shapes_")?.parse_dataset(text, base),
+                _ => rdf::parse_dataset(text, format, base),
+            };
+            dataset
                 .and_then(|dataset| Shapes::from_dataset_graphs(&dataset, &graphs))
                 .map_err(|e| crate::rdf::rdf_error(text, e))
         }
@@ -419,6 +425,56 @@ mod tests {
         let changes = r#""op":"shacl_changes","index":4,"other":8"#;
         request(&mut s, changes, "IndexMismatchError");
         assert_eq!(s.live_handles(), (2, 6));
+    }
+
+    #[test]
+    fn shapes_in_json_ld_take_their_contexts() {
+        let mut s = Session::new();
+        ok(
+            &mut s,
+            r#"{"op":"rdf_parse","format":"turtle","data":"@prefix ex: <http://ex/> . ex:a a ex:P . ex:b a ex:P ; ex:name \"B\" ."}"#,
+        );
+        let validate = |shapes: &str| format!(r#"{{"op":"shacl_validate","data":1,{shapes}}}"#);
+        let expected = ok(&mut s, &validate(&format!(r#""shapes_data":"{SHAPES}""#)));
+        let context = r#"{"@context":{"sh":"http://www.w3.org/ns/shacl#","ex":"http://ex/","sh:path":{"@type":"@id"},"sh:targetClass":{"@type":"@id"}}}"#;
+        let body = r#"\"@id\":\"ex:S\",\"sh:targetClass\":\"ex:P\",\"sh:property\":{\"@id\":\"_:g0\",\"sh:path\":\"ex:name\",\"sh:minCount\":1,\"sh:message\":{\"@value\":\"a name\",\"@language\":\"en\"}}"#;
+        let named = format!(
+            r#""shapes_format":"jsonld","shapes_data":"{{\"@context\":\"../shapes\",{body}}}""#
+        );
+        let bare = format!(r#""shapes_format":"jsonld","shapes_data":"{{{body}}}""#);
+        for shapes in [
+            format!(
+                r#"{named},"shapes_base":"http://ex/a/b","shapes_contexts":{{"http://ex/shapes":{context}}}"#
+            ),
+            format!(r#"{bare},"shapes_expand_context":{context}"#),
+            format!(
+                r#"{bare},"shapes_expand_context":"http://ex/shapes","shapes_contexts":{{"http://ex/shapes":{context}}}"#
+            ),
+        ] {
+            assert_eq!(ok(&mut s, &validate(&shapes)), expected, "{shapes}");
+        }
+        // Without the context, and with the fields of `rdf_parse`, the document cannot be read.
+        for more in ["", r#","contexts":{"http://ex/shapes":{}}"#] {
+            let e = err(
+                &mut s,
+                &validate(&format!(r#"{named},"shapes_base":"http://ex/a/b"{more}"#)),
+            );
+            assert_eq!(e.at("name"), &Json::Str("RdfSyntaxError".into()));
+        }
+        for (field, message) in [
+            (
+                r#""shapes_contexts":3"#,
+                "shapes_contexts must be an object",
+            ),
+            (
+                r#""shapes_expand_context":3"#,
+                "a JSON-LD context must be text or an object",
+            ),
+            (r#""shapes_rdf_direction":"up""#, "rdf_direction must be"),
+        ] {
+            let e = err(&mut s, &validate(&format!("{bare},{field}")));
+            assert!(e.at("message").to_text().contains(message), "{e:?}");
+        }
     }
 
     #[test]

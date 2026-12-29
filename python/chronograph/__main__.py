@@ -14,7 +14,7 @@ import traceback
 from collections.abc import Callable, Sequence
 from contextlib import ExitStack
 from pathlib import Path
-from typing import NoReturn
+from typing import Any, NoReturn
 
 import chronograph as cg
 from chronograph import _files, rdf, shacl
@@ -115,6 +115,19 @@ def _parser() -> argparse.ArgumentParser:
         "--format", metavar="NAME", help="the format of the files, if their names do not tell: turtle, ntriples, ..."
     )
     reading.add_argument("--base", metavar="IRI", dest="iri", help="the base of relative IRIs in the files")
+    reading.add_argument(
+        "--contexts",
+        metavar="URL=FILE",
+        action="append",
+        default=[],
+        help=(
+            "the document at a URL that JSON-LD files name as a context, because nothing is fetched. The last = ends "
+            "the URL. May be repeated"
+        ),
+    )
+    reading.add_argument(
+        "--expand-context", metavar="FILE", help="a JSON-LD context that JSON-LD files have before their own"
+    )
     output = _Parser(add_help=False)
     output.add_argument("--json", action="store_true", help="write one JSON object per line")
     for name, help_text in (
@@ -216,7 +229,10 @@ def _parser() -> argparse.ArgumentParser:
     merge.add_argument(
         "--shapes",
         metavar="FILE",
-        help="an RDF document with SHACL shapes: a violation that is new with the merge counts as a conflict",
+        help=(
+            "an RDF document with SHACL shapes: a violation that is new with the merge counts as a conflict. Snapshot "
+            "files must hold RDF then"
+        ),
     )
     merge.add_argument(
         "--path", metavar="NAME", help="the name of the file for messages and to tell its format, %%P in Git"
@@ -418,6 +434,7 @@ def _repository(args: argparse.Namespace) -> int:
         _emit(args, f"{args.ref} {short.commit_id}", name=args.ref, commit_id=short.commit_id)
     elif command == "import":
         document = _files.read(args.file, format=args.format)
+        document = document._replace(options=_jsonld(args, document.format))
         base = repo.get_ref(args.ref)
         tip = _files._graph(document, args.iri, None if base is None else repo.load(base), for_git=False)
         commit = repo.store(tip)
@@ -428,8 +445,18 @@ def _repository(args: argparse.Namespace) -> int:
     return 0
 
 
+def _jsonld(args: argparse.Namespace, *formats: str) -> dict[str, Any]:
+    """The options for the JSON-LD among files of these formats."""
+    if not args.contexts and args.expand_context is None:
+        return {}
+    if "jsonld" not in formats:
+        raise cg.InvalidValueError("--contexts and --expand-context are for JSON-LD files")
+    return _files.jsonld_options(args.contexts, args.expand_context, args.iri)
+
+
 def _text(args: argparse.Namespace) -> int:
     document = _files.read(args.file, format=args.format)
+    document = document._replace(options=_jsonld(args, document.format))
     if args.iri is not None:
         rdf.iri(args.iri)
     try:
@@ -444,6 +471,8 @@ def _text(args: argparse.Namespace) -> int:
 def _diff(args: argparse.Namespace) -> int:
     if args.repo is None:
         old, new = (_files.read(path, format=args.format) for path in (args.old, args.new))
+        options = _jsonld(args, old.format, new.format)
+        old, new = (d._replace(options=options) if d.format == "jsonld" else d for d in (old, new))
         changes = _files.diff(old, new, base=args.iri)
     else:
         repo = cg.Repository(args.repo)
@@ -455,8 +484,12 @@ def _diff(args: argparse.Namespace) -> int:
 def _merge(args: argparse.Namespace) -> int:
     name = args.path or args.current
     ours = _files.read(args.current, name, args.format)
-    base, theirs = (_files.Document(name, Path(path).read_bytes(), ours.format) for path in (args.before, args.other))
-    shapes = None if args.shapes is None else shacl.Shapes(Path(args.shapes))
+    kind = None if args.shapes is None else rdf._EXTENSIONS.get(Path(args.shapes).suffix.lower())
+    options = _jsonld(args, ours.format, *filter(None, [kind]))
+    if ours.format == "jsonld":
+        ours = ours._replace(options=options)
+    base, theirs = (ours._replace(data=Path(path).read_bytes()) for path in (args.before, args.other))
+    shapes = None if args.shapes is None else shacl.Shapes(Path(args.shapes), **(options if kind == "jsonld" else {}))
     if args.iri is not None:
         rdf.iri(args.iri)
     try:
