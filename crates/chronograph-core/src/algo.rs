@@ -9,6 +9,7 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
 use std::sync::Arc;
 
+use crate::adjacency::NeighborIter;
 use crate::cancel::Ticker;
 use crate::error::{Error, Result};
 use crate::graph::{GraphState, Snapshot};
@@ -61,19 +62,17 @@ pub(crate) fn dfs_handles(state: &GraphState, s: Handle) -> Vec<Handle> {
     let mut seen = vec![false; state.bound];
     let mut order = vec![s];
     seen[s as usize] = true;
-    // Frame: (vertex, index of the next neighbor to examine).
-    let mut stack: Vec<(Handle, usize)> = vec![(s, 0)];
+    // Frames: the neighbors still to examine of each vertex on the path.
+    let mut stack: Vec<NeighborIter<'_>> = vec![state.out(s).iter()];
     let ticker = Ticker::new();
-    while let Some(frame) = stack.last_mut() {
+    while let Some(neighbors) = stack.last_mut() {
         ticker.tick();
-        let out = state.out(frame.0);
-        if frame.1 < out.len() {
-            let y = out[frame.1].node;
-            frame.1 += 1;
+        if let Some(a) = neighbors.next() {
+            let y = a.node;
             if !seen[y as usize] {
                 seen[y as usize] = true;
                 order.push(y);
-                stack.push((y, 0));
+                stack.push(state.out(y).iter());
             }
         } else {
             stack.pop();

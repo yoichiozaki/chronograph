@@ -60,6 +60,7 @@ use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
+use crate::adjacency::NeighborIter;
 use crate::cancel::Ticker;
 use crate::diff::{ValueChange, changed_values, compose};
 use crate::error::{Error, Result};
@@ -292,15 +293,14 @@ fn lengauer_tarjan(
     let mut vertex: Vec<Handle> = vec![NO_HANDLE, root];
     let mut parent: Vec<u32> = vec![0, 0];
     numbers.set(root, 1);
-    let mut frames: Vec<(Handle, u32, usize)> = vec![(root, 1, 0)];
+    let mut frames: Vec<(Handle, u32, NeighborIter<'_>)> = vec![(root, 1, flow.out(root).iter())];
     let ticker = Ticker::new();
-    while let Some(&mut (v, nv, ref mut pos)) = frames.last_mut() {
+    while let Some(&mut (v, nv, ref mut neighbors)) = frames.last_mut() {
         ticker.tick();
-        if let Some(a) = flow.out(v).get(*pos) {
+        if let Some(a) = neighbors.next() {
             if *scanned >= limit {
                 return None;
             }
-            *pos += 1;
             *scanned += 1;
             let w = a.node;
             if numbers.get(w) == UNSEEN && allow(v, w) {
@@ -308,7 +308,7 @@ fn lengauer_tarjan(
                 numbers.set(w, nw);
                 vertex.push(w);
                 parent.push(nv);
-                frames.push((w, nw, 0));
+                frames.push((w, nw, flow.out(w).iter()));
             }
             continue;
         }

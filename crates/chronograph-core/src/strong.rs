@@ -90,6 +90,7 @@ use std::fmt;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::{Arc, OnceLock};
 
+use crate::adjacency::NeighborIter;
 use crate::cancel::Ticker;
 use crate::connectivity::{Reach, meet};
 use crate::diff::{ValueChange, compose};
@@ -534,8 +535,8 @@ fn scan<M: Marks>(
     let mut stack: Vec<Handle> = Vec::new();
     let mut next_index = 0u32;
     let mut out = Vec::new();
-    // Call frames: (node, position of the next neighbor to visit).
-    let mut frames: Vec<(Handle, usize)> = Vec::new();
+    // Call frames: (node, neighbors still to visit).
+    let mut frames: Vec<(Handle, NeighborIter<'_>)> = Vec::new();
     let ticker = Ticker::new();
     for root in roots {
         if marks.get(root).is_some() {
@@ -544,11 +545,10 @@ fn scan<M: Marks>(
         marks.insert(root, Mark::new(next_index, NO_HANDLE));
         next_index += 1;
         stack.push(root);
-        frames.push((root, 0));
-        while let Some(&mut (v, ref mut pos)) = frames.last_mut() {
+        frames.push((root, state.out(root).iter()));
+        while let Some(&mut (v, ref mut neighbors)) = frames.last_mut() {
             ticker.tick();
-            if let Some(a) = state.out(v).get(*pos) {
-                *pos += 1;
+            if let Some(a) = neighbors.next() {
                 *scanned += 1;
                 let w = a.node;
                 if w == v {
@@ -568,7 +568,7 @@ fn scan<M: Marks>(
                         marks.insert(w, Mark::new(next_index, v));
                         next_index += 1;
                         stack.push(w);
-                        frames.push((w, 0));
+                        frames.push((w, state.out(w).iter()));
                     }
                     // Still on the stack: in v's component.
                     Some((index, true)) => at(marks, v).offer(index, w),

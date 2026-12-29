@@ -207,7 +207,7 @@ the remaining input before allocation, and writes the version in one pass: `O(by
 
 ## Traversals
 
-- BFS marks on enqueue; DFS uses explicit `(vertex, next neighbor index)` frames, which reproduces
+- BFS marks on enqueue; DFS uses an explicit stack of iterators over neighbors, which reproduces
   the preorder of a recursive DFS that visits neighbors in ID order. Both are `O(N + n h + m)` time
   (dense visited array plus trie walks).
 
@@ -220,8 +220,9 @@ the remaining input before allocation, and writes the version in one pass: `O(by
 - **Topological order:** Kahn's algorithm with a min-heap keyed by ID rank, which yields the
   lexicographically smallest order. Every node enters the heap once: `O(N + n h + m)` plus
   `O(n log n)`. If nodes remain, a cycle is extracted from
-  them by walking remaining predecessors until a node repeats (`O(n)`), so `NotAcyclic` always
-  carries a real cycle.
+  them by walking remaining predecessors until a node repeats, so `NotAcyclic` always carries a
+  real cycle. The walk visits a node once but may read all of its predecessors to find a remaining
+  one, and it keeps an array of positions: `O(N + n + m)`.
 - **Minimum spanning forest:** Kruskal on edges sorted by `(weight, rank(u), rank(v))` with a
   temporary union-find (path halving), `O(m log m)` for the sort plus near-linear finds. The total
   order on edges makes the forest unique; self-loops are skipped.
