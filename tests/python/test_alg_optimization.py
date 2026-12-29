@@ -273,6 +273,10 @@ class Cohesion(OracleCase):
                 for k in (2, 3, 4):
                     want = nx.k_truss(g, k)
                     self.assertEqual(alg.k_truss(s, k), sorted(tuple(sorted(e)) for e in want.edges()))
+        for k in (0, 1):
+            with self.assertRaises(cg.InvalidValueError):
+                alg.k_truss(gen.path_graph(2), k)
+        self.assertEqual(alg.k_truss(gen.path_graph(2), 2), [("0", "1")])
         with self.assertRaises(cg.InvalidValueError):
             alg.core_number(cg.from_edges([("a", "a")], directed=False))
 

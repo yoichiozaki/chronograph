@@ -51,7 +51,8 @@ fn rows(g: &Frozen, weighted: bool) -> Vec<Vec<(usize, f64)>> {
 }
 
 /// Iterates `F <- P F + B` `max_iter` times from zero and labels every node with the class of
-/// its largest score (the first class on ties, also when all scores are zero).
+/// its largest score (the first class on ties, also when all scores are zero, as they all are
+/// without a round).
 fn propagate(
     p: &[Vec<(usize, f64)>],
     base: &[Vec<f64>],
@@ -94,8 +95,9 @@ fn propagate(
 
 /// Harmonic function label propagation: labeled nodes keep their labels and every other node
 /// repeatedly averages its neighbors' class scores, for `max_iter` rounds (NetworkX's
-/// `harmonic_function`, with labels given as `(node, label)` pairs). Undirected graphs only;
-/// `InvalidArgument` if no node is labeled.
+/// `harmonic_function`, with labels given as `(node, label)` pairs). The first round installs the
+/// labels: with `max_iter = 0` every node, labeled or not, gets the first class, as in NetworkX.
+/// Undirected graphs only; `InvalidArgument` if no node is labeled.
 pub fn harmonic_function(
     snapshot: &Snapshot,
     labels: &[(&str, &str)],

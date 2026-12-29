@@ -1035,6 +1035,15 @@ class OperatorTests(OracleCase):
             with self.assertRaises(TypeError):
                 alg.relabel_nodes(s, {nodes[0]: 3})  # type: ignore[dict-item]
 
+    def test_quotient_names_the_empty_block(self) -> None:
+        one, none = gen.empty_graph(1), gen.empty_graph(0)
+        for s, blocks, empty in ((one, [["0"], []], 1), (one, [[], ["0"]], 0), (none, [[], []], 0)):
+            self.assertTrue(alg.is_partition(s, blocks))
+            with self.assertRaisesRegex(cg.InvalidValueError, f"block {empty} is empty"):
+                alg.quotient_graph(s, blocks)
+        self.assertFalse(alg.is_partition(one, [[]]))
+        self.assertEqual(alg.quotient_graph(none, []).node_count, 0)
+
 
 def nx_to(g: Any, directed: bool) -> cg.Snapshot:
     out = cg.Graph(directed=directed)

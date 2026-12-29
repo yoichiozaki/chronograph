@@ -141,12 +141,12 @@ fn bron_kerbosch(
     r: &mut Vec<usize>,
     p: Vec<usize>,
     mut x: Vec<usize>,
-    out: &mut Vec<Vec<usize>>,
+    visit: &mut dyn FnMut(&[usize]),
     ticker: &Ticker,
 ) {
     if p.is_empty() {
         if x.is_empty() {
-            out.push(r.clone());
+            visit(r);
         }
         return;
     }
@@ -172,10 +172,10 @@ fn bron_kerbosch(
         if p2.is_empty() {
             // R + v is maximal unless an excluded node is adjacent to v.
             if !intersects(&x, &adj[v]) {
-                out.push(r.clone());
+                visit(r);
             }
         } else {
-            bron_kerbosch(adj, r, p2, intersect(&x, &adj[v], ticker), out, ticker);
+            bron_kerbosch(adj, r, p2, intersect(&x, &adj[v], ticker), visit, ticker);
         }
         r.pop();
         if let Ok(i) = p.binary_search(&v) {
@@ -236,15 +236,38 @@ fn bucket_degeneracy_order(adj: &[Vec<usize>]) -> Vec<usize> {
     vert
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Maximal cliques that [`visit_maximal_cliques`] found.
+    pub(super) static VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Maximal cliques that [`maximal_cliques_of`] held.
+    pub(super) static HELD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Maximal cliques of a simple graph given as sorted adjacency lists (in no particular order).
 pub(crate) fn maximal_cliques_of(adj: &[Vec<usize>]) -> Vec<Vec<usize>> {
+    let mut out = Large::new(Vec::new());
+    visit_maximal_cliques(adj, &mut |c| {
+        #[cfg(test)]
+        HELD.with(|n| n.set(n.get() + 1));
+        out.push(c.to_vec());
+    });
+    out.into_inner()
+}
+
+/// Calls `visit` with each clique of [`maximal_cliques_of`], holding only one at a time.
+pub(crate) fn visit_maximal_cliques(adj: &[Vec<usize>], visit: &mut dyn FnMut(&[usize])) {
+    let mut visit = |c: &[usize]| {
+        #[cfg(test)]
+        VISITED.with(|n| n.set(n.get() + 1));
+        visit(c);
+    };
     let ticker = Ticker::new();
     let order = bucket_degeneracy_order(adj);
     let mut pos = vec![0usize; adj.len()];
     for (i, &v) in order.iter().enumerate() {
         pos[v] = i;
     }
-    let mut out = Large::new(Vec::new());
     for &v in &order {
         ticker.tick();
         let p: Vec<usize> = adj[v]
@@ -257,9 +280,8 @@ pub(crate) fn maximal_cliques_of(adj: &[Vec<usize>]) -> Vec<Vec<usize>> {
             .copied()
             .filter(|&u| pos[u] < pos[v])
             .collect();
-        bron_kerbosch(adj, &mut vec![v], p, x, &mut out, &ticker);
+        bron_kerbosch(adj, &mut vec![v], p, x, &mut visit, &ticker);
     }
-    out.into_inner()
 }
 
 /// Every maximal clique of an undirected graph, each sorted, sorted by members. Isolated nodes
@@ -417,4 +439,41 @@ pub fn clique_number(snapshot: &Snapshot) -> Result<usize> {
     let g = snapshot.frozen();
     require_undirected(&g)?;
     Ok(max_clique_of(&simple_adj(&g))?.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::generators::{complete_multipartite_graph, cycle_graph};
+    use super::super::{could_be_isomorphic, disjoint_union, k_clique_communities};
+    use super::*;
+
+    /// What `f` returns, the maximal cliques that it found and those that it held.
+    fn counted<T>(f: impl FnOnce() -> T) -> (T, usize, usize) {
+        VISITED.with(|c| c.set(0));
+        HELD.with(|c| c.set(0));
+        let out = f();
+        (out, VISITED.with(|c| c.get()), HELD.with(|c| c.get()))
+    }
+
+    #[test]
+    fn cliques_are_not_held_or_enumerated_without_need() {
+        // One node of each of the 6 parts: 3^6 maximal cliques.
+        let s = complete_multipartite_graph(&[3; 6]).unwrap();
+        assert_eq!(counted(|| find_cliques(&s).unwrap().len()), (729, 729, 729));
+        let same = counted(|| could_be_isomorphic(&s, &s).unwrap());
+        assert_eq!(same, (true, 2 * 729, 0));
+        let none = counted(|| k_clique_communities(&s, 7).unwrap().len());
+        assert_eq!(none, (0, 0, 0));
+        let all = counted(|| k_clique_communities(&s, 6).unwrap().len());
+        assert_eq!(all, (1, 729, 0));
+        // Equal degrees, different triangles.
+        let triangles = disjoint_union(
+            &cycle_graph(3, false).unwrap(),
+            &cycle_graph(3, false).unwrap(),
+        );
+        let differ = counted(|| {
+            could_be_isomorphic(&triangles.unwrap(), &cycle_graph(6, false).unwrap()).unwrap()
+        });
+        assert_eq!(differ, (false, 0, 0));
+    }
 }

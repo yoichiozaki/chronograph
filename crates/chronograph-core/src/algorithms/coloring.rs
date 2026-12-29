@@ -1,5 +1,6 @@
 //! Vertex coloring: greedy coloring with the NetworkX strategies and exact chromatic numbers by
-//! DSatur branch and bound. Undirected graphs; self-loops are ignored.
+//! DSatur branch and bound. Undirected graphs; self-loops are ignored, where the chromatic
+//! polynomial (`polynomials.rs`) counts no coloring of a graph with one.
 
 use super::cliques::{max_clique_of, simple_adj};
 use super::frozen::Frozen;
@@ -11,7 +12,7 @@ use crate::graph::Snapshot;
 
 /// Greedy coloring with nodes in `order`: each takes the smallest color unused by its colored
 /// neighbors.
-fn greedy(adj: &[Vec<usize>], order: &[usize]) -> Vec<usize> {
+pub(super) fn greedy(adj: &[Vec<usize>], order: &[usize]) -> Vec<usize> {
     let n = adj.len();
     let mut color = vec![usize::MAX; n];
     let mut seen = vec![usize::MAX; n + 1];
@@ -75,39 +76,80 @@ fn bfs_or_dfs_order(adj: &[Vec<usize>], dfs: bool) -> Vec<usize> {
     order
 }
 
-fn smallest_last(adj: &[Vec<usize>]) -> Vec<usize> {
+pub(super) fn smallest_last(adj: &[Vec<usize>]) -> Vec<usize> {
     let mut order = super::cliques::degeneracy_order(adj);
     order.reverse();
     order
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Neighbors that [`independent_set_order`] inspected.
+    static INSPECTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[inline]
+fn count_inspected(_neighbors: usize) {
+    #[cfg(test)]
+    INSPECTED.with(|c| c.set(c.get() + _neighbors));
+}
+
+/// The nodes by repeated maximal independent sets, in `O(n^2 + k m)` for `k` sets and in
+/// `O(n^2)` on a complete graph.
 fn independent_set_order(adj: &[Vec<usize>]) -> Vec<usize> {
     let ticker = Ticker::new();
     let n = adj.len();
     let mut remaining = vec![true; n];
+    // Degrees within the remaining nodes.
+    let mut degree: Vec<usize> = adj.iter().map(Vec::len).collect();
     let mut left = n;
     let mut order = Vec::with_capacity(n);
     while left > 0 {
         // A maximal independent set of the remaining graph: repeatedly the node of minimum
         // degree within the still-available nodes.
         let mut available = remaining.clone();
+        let mut free = degree.clone();
         let mut set = Vec::new();
         loop {
-            ticker.tick_by(n / 32);
-            let free = |v: usize| {
-                ticker.tick();
-                (adj[v].iter().filter(|&&u| available[u]).count(), v)
-            };
-            let pick = (0..n).filter(|&v| available[v]).min_by_key(|&v| free(v));
+            ticker.tick_by(1 + n / 16);
+            let pick = (0..n).filter(|&v| available[v]).min_by_key(|&v| free[v]);
             let Some(v) = pick else { break };
             set.push(v);
             available[v] = false;
+            let mut gone = Vec::with_capacity(free[v]);
+            count_inspected(adj[v].len());
             for &u in &adj[v] {
-                available[u] = false;
+                if std::mem::take(&mut available[u]) {
+                    gone.push(u);
+                }
+            }
+            // Correct the degrees from the side with fewer neighbors to inspect: in a dense graph
+            // nearly every node goes and hardly one is left.
+            let ends = |nodes: &mut dyn Iterator<Item = usize>| -> usize {
+                nodes.map(|u| adj[u].len()).sum()
+            };
+            let from_gone = ends(&mut gone.iter().copied());
+            let from_left = ends(&mut (0..n).filter(|&u| available[u]));
+            count_inspected(from_gone.min(from_left));
+            ticker.tick_by(from_gone.min(from_left) / 16);
+            if from_gone <= from_left {
+                for &u in gone.iter().flat_map(|&u| &adj[u]) {
+                    if available[u] {
+                        free[u] -= 1;
+                    }
+                }
+            } else {
+                for u in (0..n).filter(|&u| available[u]) {
+                    free[u] = adj[u].iter().filter(|&&x| available[x]).count();
+                }
             }
         }
         for &v in &set {
             remaining[v] = false;
+            count_inspected(adj[v].len());
+            for &u in &adj[v] {
+                degree[u] -= 1;
+            }
         }
         left -= set.len();
         order.extend(set);
@@ -208,14 +250,14 @@ pub fn is_proper_coloring(snapshot: &Snapshot, coloring: &[(&str, usize)]) -> Re
 }
 
 /// Exact chromatic number by DSatur branch and bound (Brélaz; exponential in the worst case),
-/// with a maximum clique as the lower bound. Undirected graphs only.
+/// with a maximum clique as the lower bound. Undirected graphs only; self-loops are ignored.
 pub fn chromatic_number(snapshot: &Snapshot) -> Result<usize> {
     let g = snapshot.frozen();
     require_undirected(&g)?;
     Ok(exact_coloring(&g)?.0)
 }
 
-/// An optimal coloring `{node: color}` found by DSatur branch and bound.
+/// An optimal coloring `{node: color}` found by DSatur branch and bound (self-loops ignored).
 pub fn optimal_coloring(snapshot: &Snapshot) -> Result<NodeMap<usize>> {
     let g = snapshot.frozen();
     require_undirected(&g)?;
@@ -296,4 +338,52 @@ fn exact_coloring(g: &Frozen) -> Result<(usize, Vec<usize>)> {
         }
     }
     Ok((best, best_color))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The definition: the free degrees counted again for every pick.
+    fn naive(adj: &[Vec<usize>]) -> Vec<usize> {
+        let mut order: Vec<usize> = Vec::new();
+        while order.len() < adj.len() {
+            let mut available: Vec<usize> = (0..adj.len()).filter(|v| !order.contains(v)).collect();
+            while let Some(&v) = available
+                .iter()
+                .min_by_key(|&&v| adj[v].iter().filter(|u| available.contains(u)).count())
+            {
+                order.push(v);
+                available.retain(|u| *u != v && !adj[v].contains(u));
+            }
+        }
+        order
+    }
+
+    #[test]
+    fn independent_sets_take_quadratic_work_on_complete_graphs() {
+        for n in [1, 2, 16, 64] {
+            let adj: Vec<Vec<usize>> = (0..n)
+                .map(|v| (0..n).filter(|&u| u != v).collect())
+                .collect();
+            INSPECTED.with(|c| c.set(0));
+            assert_eq!(independent_set_order(&adj), (0..n).collect::<Vec<_>>());
+            let inspected = INSPECTED.with(|c| c.get());
+            assert!(inspected <= 2 * n * n, "{n}: {inspected}");
+        }
+        let mut rng = Rng::new(781);
+        for case in 0..200 {
+            let n = 1 + rng.below(14) as usize;
+            let mut adj = vec![Vec::new(); n];
+            for v in 0..n {
+                for u in 0..v {
+                    if rng.below(10) < case % 11 {
+                        adj[v].push(u);
+                        adj[u].push(v);
+                    }
+                }
+            }
+            assert_eq!(independent_set_order(&adj), naive(&adj), "{adj:?}");
+        }
+    }
 }

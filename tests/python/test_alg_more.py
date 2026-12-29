@@ -455,6 +455,19 @@ class PolynomialTests(OracleCase):
         with self.assertRaises(cg.GraphKindError):
             alg.tutte_polynomial(gen.cycle_graph(3, directed=True))
 
+    def test_only_the_chromatic_polynomial_counts_self_loops(self) -> None:
+        for loop, coefficients in ((False, [0, 1]), (True, [0])):
+            g = cg.Graph(directed=False)
+            g.add_node("a")
+            if loop:
+                g.add_edge("a", "a", 2)
+            s = g.commit("one node")
+            self.assertEqual(alg.chromatic_polynomial(s), coefficients)
+            self.assertEqual(sum(coefficients), count_colorings(s, 1))
+            self.assertEqual(alg.optimal_coloring(s), {"a": 0})
+            self.assertEqual(alg.chromatic_number(s), 1)
+            self.assertTrue(alg.is_proper_coloring(s, {"a": 0}))
+
 
 def communicability_betweenness_reference(s: cg.Snapshot) -> dict[str, float]:
     """NetworkX's formula with exp(A) as a Taylor series (independent of the eigen solver)."""
