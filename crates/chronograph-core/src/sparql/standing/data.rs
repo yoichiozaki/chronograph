@@ -392,6 +392,9 @@ impl Load<'_> {
             }
             if self.reads.named(id) {
                 graph_name(id).map_err(Stop::failed)?;
+                if self.reads.presence(&g) && !is_triple(s, p, o) {
+                    return Err(Stop::reason("an edge in a candidate scan is not RDF"));
+                }
                 if (self.reads.presence(&g)
                     || self.reads.select(&g, p, Some([s, o])) != 0
                     || annotation_predicates().any(|p| self.reads.masks(&g, &p) != 0))

@@ -786,6 +786,8 @@ class Generator:
                 return ("path", self.term(self.nodes), self.path(), self.term([*self.nodes, *self.literals]))
             case "values":
                 names = rng.sample(assigned, rng.randint(1, 2))
+                if len(names) == 1 and self.chance(0.25):
+                    return ("values", names, [[make("x")], [make(rng.choice(["", "1"]))]])
                 terms = [*self.nodes, *self.literals]
                 rows = [
                     [None if self.chance(0.2) else rng.choice(terms) for _ in names] for _ in range(rng.randint(0, 3))
@@ -965,6 +967,9 @@ def write_group(group: Group) -> str:
             case "values":
                 rows = (" ".join("UNDEF" if t is None else write_term(t) for t in row) for row in rest[1])
                 names = " ".join(map(write_variable, rest[0]))
+                if len(rest[0]) == 1 and len(rest[1]) == 2 and rest[1][0] == [make("x")]:
+                    first, second = rows
+                    return f'VALUES {names} {{ ""{first}""{second} }}'
                 return f"VALUES ({names}) {{ {' '.join(f'({row})' for row in rows)} }}"
             case "bind":
                 return f"BIND({write_expression(rest[0])} AS ?{rest[1]})"

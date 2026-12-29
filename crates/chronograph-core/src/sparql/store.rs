@@ -91,6 +91,14 @@ pub(crate) fn triple_id([s, p, o]: [&str; 3]) -> Option<String> {
     Some(id)
 }
 
+pub(super) fn checked_triple_id(parts: [&str; 3]) -> Result<Option<String>> {
+    let id = triple_id(parts);
+    if id.is_some() && nesting(parts[2]) >= crate::rdf::MAX_NESTING {
+        return Err(super::expr::too_deep());
+    }
+    Ok(id)
+}
+
 /// The node IDs of the parts of a triple term, given its own (known to be canonical); `None` for
 /// any other term.
 pub(crate) fn triple_parts(id: &str) -> Option<[&str; 3]> {
@@ -791,7 +799,7 @@ impl Store {
     /// The triple term with these parts; `None` if RDF has no such term or, for an `object` of a
     /// triple pattern, if no triple of the data has it as its object.
     pub(crate) fn triple(&mut self, parts: [Tid; 3], object: bool) -> Result<Option<Tid>> {
-        let Some(id) = triple_id(parts.map(|t| self.id(t))) else {
+        let Some(id) = checked_triple_id(parts.map(|t| self.id(t)))? else {
             return Ok(None);
         };
         if !object || self.standing.is_some() {
@@ -863,6 +871,29 @@ impl Store {
     /// The named graphs of the store, sorted by node ID.
     pub(crate) fn named_graphs(&self) -> Vec<Arc<str>> {
         self.graph_names().to_vec()
+    }
+
+    /// A graph suffix alone is not evidence of a triple. If none of the edges is RDF,
+    /// report the first one, without making unrelated bad edges affect selective reads.
+    pub(super) fn has_graph(&mut self, name: &Arc<str>) -> Result<bool> {
+        let index = self.index();
+        let Some(keys) = index.keys_by_graph.get(&Some(name.clone())) else {
+            return Ok(false);
+        };
+        for key in keys {
+            self.tick();
+            if crate::rdf::iri::is_absolute(split_key(key).0) {
+                for &(s, o) in index.by_key[key].iter() {
+                    self.tick();
+                    if index.fit(s, o) {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        let (s, o) = index.by_key[&keys[0]][0];
+        check_edge(self.src.names.get(s), self.src.names.get(o), &keys[0])?;
+        Ok(true)
     }
 
     pub(super) fn graph_names(&self) -> Arc<[Arc<str>]> {

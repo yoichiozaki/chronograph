@@ -519,7 +519,14 @@ impl<'s> Translator<'s> {
                 g.join(Op::Graph(name, inner));
             }
             // `SILENT` makes a service that cannot be called one solution that binds nothing.
-            Elem::Service { silent: true, .. } => {}
+            Elem::Service {
+                silent: true,
+                name,
+                group,
+            } => {
+                g.in_scope.extend(name.var().cloned());
+                g.in_scope.extend(scope_vars_group(group));
+            }
             Elem::Service { name, .. } => self.refuse(name),
             Elem::Bind(expr, v, at) => self.bind(expr, v, *at, g)?,
             Elem::Values(values) => {
@@ -772,7 +779,12 @@ impl<'s> Translator<'s> {
             }
             Expr::Function(iri, args) => match (cast_target(iri.as_str()), &args[..]) {
                 (Some(dt), [a]) => self.boxed(a, names).map(|a| CExpr::Cast(dt, a)),
-                _ => Ok(CExpr::Unknown),
+                _ => {
+                    for arg in args {
+                        self.expr_with(arg, names)?;
+                    }
+                    Ok(CExpr::Unknown)
+                }
             },
             Expr::Exists(g, not) => self.exists(g, *not),
             Expr::Aggregate(a) => names(self, Name::Aggregate(a)).map(CExpr::Var),

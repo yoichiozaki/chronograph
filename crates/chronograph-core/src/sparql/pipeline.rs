@@ -303,6 +303,7 @@ struct Graphs<'q> {
 
 struct InGraph<'q> {
     name: Tid,
+    checked: bool,
     /// The active graph for `solutions`; while they are read, the one around it.
     graph: GraphSel,
     solutions: Cursor<'q>,
@@ -333,6 +334,7 @@ impl<'q> Graphs<'q> {
                 };
                 self.current = Some(InGraph {
                     name: ev.store.intern_id(&name),
+                    checked: ev.store.standing.is_some(),
                     graph: GraphSel::Named(name),
                     solutions: Cursor::new(self.inner),
                 });
@@ -347,6 +349,11 @@ impl<'q> Graphs<'q> {
             let filled = current.solutions.fill((end - start).min(BATCH), out, ev);
             std::mem::swap(&mut current.graph, &mut ev.graph);
             filled?;
+            if out.len() > start && !current.checked {
+                let name = ev.store.id_arc(current.name);
+                ev.store.has_graph(&name)?;
+                current.checked = true;
+            }
             if out.len() == start {
                 self.current = None;
             } else if let Some((s, name)) = binds {
