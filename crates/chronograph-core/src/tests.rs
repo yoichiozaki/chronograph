@@ -109,6 +109,68 @@ fn branching_and_unchanged_commits_share_the_whole_trie() {
 }
 
 #[test]
+fn weights_set_to_what_they_are_share_the_storage() {
+    for directed in [true, false] {
+        let ids: Vec<String> = (0..400).map(|i| format!("n{i:03}")).collect();
+        let mut g = Graph::new(directed);
+        g.add_nodes(&ids).unwrap();
+        let mut table: Vec<(&str, &str, u64)> = (0..400)
+            .map(|i| (ids[i].as_str(), ids[(i * 7 + 1) % 400].as_str(), i as u64))
+            .collect();
+        table.push((&ids[5], &ids[5], 3));
+        g.add_edges(table.iter().copied()).unwrap();
+        let base = g.commit("base");
+        // One by one and as a table, the nodes of an undirected edge in either order.
+        for batch in [true, false] {
+            let mut w = base.branch();
+            if batch {
+                let turned = |&(u, v, x)| if directed { (u, v, x) } else { (v, u, x) };
+                w.set_weights(table.iter().map(turned)).unwrap();
+            } else {
+                for &(u, v, x) in &table {
+                    w.set_weight(u, v, x).unwrap();
+                }
+            }
+            assert!(w.has_uncommitted_edits());
+            assert_eq!(w.storage_stats(), base.branch().storage_stats());
+            let same = w.commit("the same table");
+            assert!(same.state().nodes.ptr_eq(&base.state().nodes));
+            assert!(diff(&base, &same).unwrap().is_empty());
+        }
+        // Three rows of a table that differ cost what they cost alone.
+        let mut changed = table.clone();
+        for i in [3, 150, 399] {
+            changed[i].2 += 1_000;
+        }
+        let (mut whole, mut alone) = (base.branch(), base.branch());
+        whole.set_weights(changed.iter().copied()).unwrap();
+        alone
+            .set_weights([3, 150, 399].map(|i| changed[i]))
+            .unwrap();
+        assert_eq!(whole.storage_stats(), alone.storage_stats());
+        let (whole, alone) = (whole.commit(""), alone.commit(""));
+        assert!(whole.to_bytes() == alone.to_bytes());
+        assert_eq!(diff(&base, &whole).unwrap().len(), 3);
+        // Setting a weight back to that of the parent is written, and the diff is empty.
+        let mut w = base.branch();
+        w.set_weight(table[3].0, table[3].1, 77).unwrap();
+        w.set_weight(table[3].0, table[3].1, table[3].2).unwrap();
+        let back = w.commit("back");
+        assert!(diff(&base, &back).unwrap().is_empty());
+        // Errors come before anything is skipped.
+        let mut w = base.branch();
+        let twice = w.set_weights([table[1], table[2], table[1]]);
+        assert!(matches!(twice, Err(Error::DuplicateEdge(..))), "{twice:?}");
+        let missing = w.set_weights([table[1], (&ids[0], "x", 1)]);
+        assert!(
+            matches!(missing, Err(Error::NodeNotFound(_))),
+            "{missing:?}"
+        );
+        assert!(!w.has_uncommitted_edits());
+    }
+}
+
+#[test]
 fn single_sparse_edit_shares_unrelated_leaves_and_buckets() {
     let n = 20_000usize;
     let mut g = Graph::directed();

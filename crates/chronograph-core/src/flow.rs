@@ -46,7 +46,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::Arc;
 
-use crate::cancel::Ticker;
+use crate::cancel::{self, Ticker};
 use crate::diff::{ValueChange, changed_values, compose};
 use crate::error::{Error, Result};
 use crate::graph::{GraphState, Neighbors, Snapshot, bucket_find};
@@ -1058,6 +1058,32 @@ impl MaxFlow {
             }
         }
         out.sort_unstable();
+        out
+    }
+
+    /// The maximum flow that the index holds: `(tail, head, amount)` for every edge with a net
+    /// flow, in the direction of the flow (also on an undirected edge), sorted by ID. Of two
+    /// opposite arcs at most one carries something, and self-loops carry nothing. At every node
+    /// except the source and the sink as much arrives as leaves; [`MaxFlow::value`] is what
+    /// leaves the source less what arrives there.
+    ///
+    /// A graph can have several maximum flows. An index that [`MaxFlow::at`] has moved may hold
+    /// another one than an index built for the same version, and it may send flow round in a
+    /// circle; the value and the cut are the same. Computed on request, by reading the whole flow.
+    pub fn flow(&self) -> Vec<(Arc<str>, Arc<str>, u64)> {
+        let names = self.inner.snapshot.names();
+        let ticker = Ticker::new();
+        let mut out = Vec::new();
+        for (x, bucket) in self.inner.flows.iter() {
+            ticker.tick();
+            for &(y, net) in bucket.iter().flat_map(|b| b.iter()) {
+                if net > 0 {
+                    let amount = u64::try_from(net).expect("a net flow is at most the capacity");
+                    out.push((names.arc(x as Handle), names.arc(y), amount));
+                }
+            }
+        }
+        cancel::sort(&mut out);
         out
     }
 

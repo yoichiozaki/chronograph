@@ -512,6 +512,7 @@ assert (tri.at(k4).triangle_count, cores.at(k4).degeneracy, cores.at(k4).mode) =
 net = cg.from_edges([("s", "a", 3), ("s", "b", 2), ("a", "t", 2), ("b", "t", 3), ("a", "b", 1)])
 flow = cg.max_flow(net, "s", "t")
 assert (flow.value, flow.source_side(), flow.cut_edges()) == (5, ["s"], [("s", "a", 3), ("s", "b", 2)])
+assert flow.flow() == [("a", "b", 1), ("a", "t", 2), ("b", "t", 3), ("s", "a", 3), ("s", "b", 2)]
 spur = net.branch()
 spur.add_node("c")
 spur.add_edge("b", "c", 4)                      # away from the cut: proved locally
@@ -524,7 +525,7 @@ assert (wider.mode, wider.value, wider.stats["reused_cut"]) == ("incremental", 5
 | `strong_components(snapshot, *, policy="conservative")` → `StrongComponents` | directed | `strongly_connected(u, v)`, `component_size(u)`, `representative(u)`, `reaches(u, v)`, `is_acyclic()`, `components()`, `component_count` |
 | `triangles(snapshot, *, policy="conservative")` → `Triangles` | undirected | `triangle_count`, `triangles(node)`, `clustering(node)`, `average_clustering()`, `transitivity()`, `node_triangles()` |
 | `core_numbers(snapshot, *, policy="conservative")` → `CoreNumbers` | undirected | `core_number(node)`, `degeneracy`, `k_core(k)`, `k_core_size(k)`, `core_numbers()` |
-| `max_flow(snapshot, source, sink, *, policy="conservative")` → `MaxFlow` | both | `value`, `source_side()` (minimal minimum cut), `on_source_side(node)`, `cut_edges()`, `source`, `sink` |
+| `max_flow(snapshot, source, sink, *, policy="conservative")` → `MaxFlow` | both | `value`, `source_side()` (minimal minimum cut), `on_source_side(node)`, `cut_edges()`, `flow()` (one maximum flow, [not always that of a new index](semantics.md#analytics-indexes)), `source`, `sink` |
 
 Insertions are incremental under both policies; with `policy="dynamic"` removals (and, for flows,
 capacity decreases) are repaired too. Weights are ignored except by `max_flow`, where they are

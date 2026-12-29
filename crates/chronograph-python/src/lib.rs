@@ -3419,6 +3419,14 @@ incremental::index_methods! {
         edges_to_list(py, &self.inner.cut_edges())
     }
 
+    /// The maximum flow that the index holds, as (tail, head, amount) for every edge with a net
+    /// flow, in the direction of the flow, sorted. After at() it may be another maximum flow than
+    /// a new index has; ``value`` and the cut are the same.
+    fn flow<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        let index = self.inner.clone();
+        edges_to_list(py, &py.compute(move || index.flow())?)
+    }
+
     /// The nodes that change sides of the minimal minimum cut versus another index with the same
     /// source, sink and lineage (siblings allowed), as {node: (old, new)} with the answers of
     /// on_source_side(), for nodes present in both versions, sorted by node ID.
