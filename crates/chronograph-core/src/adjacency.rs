@@ -13,6 +13,7 @@ use std::cmp::Ordering;
 use std::iter::FusedIterator;
 use std::sync::{Arc, OnceLock};
 
+use crate::pmap::part_start;
 use crate::symbols::{Handle, NamesView};
 
 /// Adjacency entry: neighbor handle plus weight, packed into 12 bytes.
@@ -440,7 +441,7 @@ fn cut(entries: &[Adj], out: &mut Vec<Block>) {
     let k = n.div_ceil(BLOCK);
     let mut from = 0;
     for j in 1..=k {
-        let to = n * j / k;
+        let to = part_start(n, k, j);
         out.push(Block {
             start: 0,
             entries: Arc::from(&entries[from..to]),

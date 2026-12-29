@@ -18,8 +18,8 @@ use super::tree::Tree;
 /// Equality is exact and typed, as for attribute values: `1`, `1.0` and `true` are three
 /// different terms, floats compare by bit pattern. Terms are totally ordered (the order of
 /// sorted relations): booleans (`false < true`), then numbers (integers and floats by value,
-/// an integer before a float of the same value, NaNs after every other number), strings (by
-/// UTF-8 bytes), lists and maps (attribute values; lexicographic).
+/// an integer before a float of the same value, NaNs after every other number, those with a
+/// negative sign first), strings (by UTF-8 bytes), lists and maps (attribute values; lexicographic).
 #[derive(Clone)]
 pub enum Term {
     /// A boolean.
@@ -130,11 +130,14 @@ fn int_float(i: i128, f: f64) -> Ordering {
 }
 
 /// The total order of terms (see [`Term`]): numbers by value, an integer before an equal float,
-/// floats otherwise by `total_cmp` (NaNs sort after every other number, negative NaNs first).
+/// NaNs after every other number, floats otherwise by `total_cmp` (so negative NaNs come before
+/// positive ones).
 fn cmp_numbers(a: &Term, b: &Term) -> Ordering {
     match (a, b) {
         (Term::Int(x), Term::Int(y)) => x.cmp(y),
-        (Term::Float(x), Term::Float(y)) => x.total_cmp(y),
+        (Term::Float(x), Term::Float(y)) => {
+            x.is_nan().cmp(&y.is_nan()).then_with(|| x.total_cmp(y))
+        }
         (Term::Int(x), Term::Float(y)) => int_float_total(*x, *y),
         (Term::Float(x), Term::Int(y)) => int_float_total(*y, *x).reverse(),
         _ => unreachable!("numbers only"),
@@ -143,11 +146,7 @@ fn cmp_numbers(a: &Term, b: &Term) -> Ordering {
 
 fn int_float_total(i: i128, f: f64) -> Ordering {
     if f.is_nan() {
-        return if f.is_sign_negative() {
-            Ordering::Greater
-        } else {
-            Ordering::Less
-        };
+        return Ordering::Less;
     }
     match int_float(i, f) {
         Ordering::Equal => Ordering::Less,
@@ -651,7 +650,6 @@ mod tests {
         let terms = [
             Term::Bool(false),
             Term::Bool(true),
-            Term::Float(-nan),
             Term::Float(f64::NEG_INFINITY),
             Term::Int(-(1i128 << 100)),
             Term::Float(-1.5),
@@ -666,6 +664,7 @@ mod tests {
             Term::Int(u64::MAX.into()),
             Term::Float(1e300),
             Term::Float(f64::INFINITY),
+            Term::Float(-nan),
             Term::Float(nan),
             Term::from(""),
             Term::from("a"),

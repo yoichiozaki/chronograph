@@ -165,7 +165,11 @@ assert statements.relation("single") == [
   them; `sum` adds the integer values of `E` (0 for a group without matches); `min` and `max`
   take the smallest and largest value in the order of values below (no value for a group without
   matches). A `sum` is exact in whatever order the values are added: only the total has to fit 128
-  bits, not the sums on the way to it. A `sum` whose total does not fit or that meets a value that
+  bits, not the sums on the way to it. The groups are computed on their own, for all their values at
+  once, so the body has to say which values a group variable takes: it must stand in a positive atom
+  inside the aggregate as well (or be assigned there). A comparison or a negated atom is not enough.
+  `node(X), N = count : { node(Y), Y != X }` is refused; write
+  `node(X), N = count : { node(X), node(Y), Y != X }`. A `sum` whose total does not fit or that meets a value that
   is not an integer, and a `min` or `max` that meets an expression without a value, have no value;
   a rule whose aggregate has no value derives nothing for that group.
 - **Safety.** Every variable of a head, a negated atom, a test, a comparison or an aggregate's
@@ -176,8 +180,9 @@ assert statements.relation("single") == [
   [WebAssembly](wasm.md). Unknown relations, snapshot relations and facts of the wrong arity
   passed to `relation`, `count`, `contains` or `explain` raise `InvalidValueError`.
 - **Order.** `relation(name)` returns the facts sorted by the order of values, column by column:
-  booleans, then numbers (by value; an integer before an equal float), strings (by UTF-8 bytes),
-  lists and maps. Results never depend on hash order or threads.
+  booleans, then numbers (by value; an integer before an equal float; NaNs after every other number,
+  those with a negative sign first), strings (by UTF-8 bytes), lists and maps. So `min` is a NaN only
+  if a group has no smaller value, and `max` is one as soon as a group of numbers has one. Results never depend on hash order or threads.
 
 ## Evaluation
 
@@ -257,8 +262,8 @@ abandoned update, both):
 | `mode`, `reason` | `"build"`, `"incremental"` or `"rebuild"`; the rebuild reason or `None` |
 | `version_steps` | commits between the previous version and the target (0 for a build) |
 | `changed_facts` | snapshot facts of the relations the program reads that differ between the two versions, also when the index rebuilds (0 for a build) |
-| `inserted_facts`, `deleted_facts` | derived facts added and removed (every derived fact for a build) |
-| `overdeleted_facts`, `rederived_facts` | recursive facts deleted because no derivation from lower ranks was left, and those of them put back by rederivation |
+| `inserted_facts`, `deleted_facts` | derived facts added and removed, one per aggregate group included (every derived fact for a build) |
+| `overdeleted_facts`, `rederived_facts` | recursive facts deleted because no derivation from lower ranks was left, and those of them that the new version has all the same, whichever round put them back |
 | `derivations` | rule instances (matches of a rule body) enumerated |
 | `iterations` | semi-naive rounds of the recursive strata |
 | `work` | work units: tuples read by scans, probes of negated atoms and of aggregate groups, facts written |
@@ -389,7 +394,9 @@ assert [(s["fact"], s["premises"]) for s in shared] == [((3,), [2, 1]), ((2,), [
   It takes at most 2³² − 1 different values.
 - Parentheses, function calls and signs nest at most 128 levels deep, and a body (of a rule or an
   aggregate) holds at most 128 atoms, negated atoms and aggregates; a program beyond that is a
-  syntax error with the position where it passes the limit. Everything else may have any length:
+  syntax error with the position where it passes the limit. So is one with more than 65,535 variables
+  in a rule or in the body of an aggregate, which are counted apart; every `_` counts as one, except
+  in a negated atom. Everything else may have any length:
   the terms of a sum, the arguments of `concat`, the comparisons, tests and assignments of a body.
   Give a longer join a relation for a part of its atoms.
 - [Performance](performance.md#incremental-datalog-05) has measurements.

@@ -16,6 +16,7 @@ use std::thread::Thread;
 use std::time::Duration;
 
 use crate::cancel;
+use crate::pmap::part_start;
 
 /// Number of chunks results are combined from (fixed, for determinism).
 pub(crate) const CHUNKS: usize = 16;
@@ -83,7 +84,7 @@ pub(crate) fn chunked<S, R: Send>(
         return Vec::new();
     }
     let chunks = items.min(CHUNKS);
-    let range = |c: usize| (c * items / chunks)..((c + 1) * items / chunks);
+    let range = |c: usize| part_start(items, chunks, c)..part_start(items, chunks, c + 1);
     let threads = if cost < PARALLEL_WORK {
         1
     } else {
