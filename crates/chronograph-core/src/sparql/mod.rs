@@ -149,6 +149,9 @@ pub struct UpdateOptions {
     /// The base IRI of relative IRIs and of `IRI()`, for the operations before the first `BASE`
     /// of the request (a `BASE` holds until the next one).
     pub base: Option<String>,
+    /// Parameters shared by all operations (as in [`QueryOptions::bindings`]). Also allowed in
+    /// `INSERT DATA`, `DELETE DATA` and as graph names (IRIs only).
+    pub bindings: Vec<(String, Term)>,
     /// The value of `NOW()` (see [`QueryOptions::now`]).
     pub now: Option<String>,
     /// The seed of `RAND()`, `UUID()` and `STRUUID()`: one sequence for the whole request.
@@ -158,6 +161,9 @@ pub struct UpdateOptions {
     /// Who fetches the documents of `LOAD`. Without it, `LOAD` is an error, and does nothing if it is
     /// `SILENT`.
     pub load: Option<Loader>,
+    /// Who answers the `SERVICE` patterns of `WHERE` (see [`QueryOptions::service`]). An operation asks when its
+    /// turn comes, with values of the workspace as the operations before it left it.
+    pub service: Option<Service>,
 }
 
 fn settings(
@@ -242,9 +248,13 @@ fn inputs(q: &ast::Query, options: &QueryOptions) -> Result<(Bindings, Settings)
         service: options.service.clone(),
         ..settings(&base, &options.now, options.seed, options.max_solutions)?
     };
-    let mut bindings = Vec::with_capacity(options.bindings.len());
-    let mut names = HashSet::with_capacity(options.bindings.len());
-    for (name, term) in &options.bindings {
+    Ok((bindings(&options.bindings)?, settings))
+}
+
+fn bindings(values: &[(String, Term)]) -> Result<Bindings> {
+    let mut bindings = Vec::with_capacity(values.len());
+    let mut names = HashSet::with_capacity(values.len());
+    for (name, term) in values {
         let name = name.strip_prefix(['?', '$']).unwrap_or(name);
         parser::check_variable_name(name)?;
         if !names.insert(name) {
@@ -252,7 +262,7 @@ fn inputs(q: &ast::Query, options: &QueryOptions) -> Result<(Bindings, Settings)
         }
         bindings.push((Arc::<str>::from(name), term.clone()));
     }
-    Ok((bindings, settings))
+    Ok(bindings)
 }
 
 /// An empty RDF snapshot, to run the checks that need a compiled plan.
@@ -296,28 +306,53 @@ impl Query {
 #[derive(Clone, Debug)]
 pub struct Update {
     ops: Vec<ast::Operation>,
+    graph_vars: HashMap<ast::Var, usize>,
 }
 
 impl Update {
     /// Parses `text` and checks its graph patterns, like [`Query::parse`].
     pub fn parse(text: &str, base: Option<&str>) -> Result<Update> {
-        let ops = parser::parse_update(text, base)?;
+        Self::parse_with(text, base, &[])
+    }
+
+    fn parse_with(text: &str, base: Option<&str>, bindings: &[(ast::Var, Term)]) -> Result<Update> {
+        let request = parser::parse_update_with(text, base, bindings)?;
         let mut store = Store::of_snapshot(&empty_snapshot());
-        for operation in &ops {
+        for operation in &request.ops {
             if let ast::UpdateOp::Modify { pattern, .. } = &operation.op {
                 algebra::Translator::new(&mut store)
                     .group(pattern)
                     .map_err(unbox)?;
             }
         }
-        Ok(Update { ops })
+        Ok(request)
     }
 
     /// Runs the request on `graph` (as [`update`]).
     pub fn run(&self, graph: &mut Graph, options: &UpdateOptions) -> Result<UpdateStats> {
+        self.run_with(graph, options, &bindings(&options.bindings)?)
+    }
+
+    fn run_with(
+        &self,
+        graph: &mut Graph,
+        options: &UpdateOptions,
+        bindings: &[(ast::Var, Term)],
+    ) -> Result<UpdateStats> {
         require_rdf_graph(graph.is_directed(), graph.is_multigraph())?;
+        for (name, value) in bindings {
+            if !matches!(value, Term::Iri(_))
+                && let Some(&position) = self.graph_vars.get(name)
+            {
+                return Err(Error::QuerySyntax {
+                    position,
+                    message: format!("graph name ?{name} must be an IRI"),
+                });
+            }
+        }
         let settings = Settings {
             load: options.load.clone(),
+            service: options.service.clone(),
             ..settings(
                 &options.base,
                 &options.now,
@@ -325,7 +360,7 @@ impl Update {
                 options.max_solutions,
             )?
         };
-        update::run(graph, &self.ops, &settings)
+        update::run(graph, &self.ops, &settings, bindings)
     }
 }
 
@@ -517,5 +552,7 @@ fn describe(ev: &mut Eval<'_>, rows: &[Row], targets: &[TPos]) -> Result<Vec<Ass
 /// some, keeps its label.
 pub fn update(graph: &mut Graph, text: &str, options: &UpdateOptions) -> Result<UpdateStats> {
     require_rdf_graph(graph.is_directed(), graph.is_multigraph())?;
-    Update::parse(text, options.base.as_deref())?.run(graph, options)
+    let bindings = bindings(&options.bindings)?;
+    Update::parse_with(text, options.base.as_deref(), &bindings)?
+        .run_with(graph, options, &bindings)
 }

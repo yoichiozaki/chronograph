@@ -873,7 +873,8 @@ pub fn k_clique_communities(snapshot: &Snapshot, k: usize) -> Result<Groups> {
         if c.len() >= k {
             cliques.push(c.to_vec());
         }
-    });
+        Ok(())
+    })?;
     // Two maximal cliques percolate when they share at least k - 1 nodes.
     let mut parent: Vec<usize> = (0..cliques.len()).collect();
     fn find(p: &mut [usize], mut x: usize) -> usize {

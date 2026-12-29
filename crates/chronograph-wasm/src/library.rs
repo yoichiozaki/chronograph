@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use chronograph_core::algorithms as alg;
-use chronograph_core::{PageRankOptions, Snapshot, Value};
+use chronograph_core::{Error, PageRankOptions, Snapshot, Value};
 
 use crate::args::Args;
 use crate::convert::{ApiError, float, read_value, uint, value_json};
@@ -238,6 +238,7 @@ pub(crate) const NAMES: &[&str] = &[
     "minimum_node_cut",
     "stoer_wagner",
     "multicommodity_flow",
+    "min_cost_flow",
     // Trees, matching, tours
     "minimum_spanning_forest",
     "minimum_spanning_edges",
@@ -306,6 +307,33 @@ fn cut(value: u128, (left, right): alg::Halves) -> Output {
         ("value", uint(value)),
         ("partition", (left, right).to_json()),
     ]))
+}
+
+/// `min_cost_flow`: `demand` maps nodes to integers, `capacity` lists `[u, v, capacity]`.
+fn min_cost_flow(s: &Snapshot, a: &Args) -> Result<Json, ApiError> {
+    let demand = a.integers("demand")?;
+    let mut capacities = HashMap::new();
+    for (u, v, value) in a.edge_numbers("capacity")? {
+        // An entry that names no edge would be ignored, leaving that capacity unbounded.
+        s.weight(u, v)?;
+        let key = if !s.is_directed() && u > v {
+            (v, u)
+        } else {
+            (u, v)
+        };
+        if capacities
+            .insert(key, value)
+            .is_some_and(|old| old != value)
+        {
+            let (u, v) = key;
+            return Err(Error::InvalidArgument(format!(
+                "conflicting capacities for edge ({u:?}, {v:?})"
+            ))
+            .into());
+        }
+    }
+    let (cost, flows) = alg::min_cost_flow(s, &demand, &|u, v| capacities.get(&(u, v)).copied())?;
+    Ok(obj([("cost", uint(cost)), ("flows", flows.to_json())]))
 }
 
 fn time(a: &Args, key: &str) -> Result<Option<Value>, ApiError> {
@@ -712,6 +740,7 @@ pub(crate) fn run(
             cut(value, halves)
         }
         "multicommodity_flow" => Output::Value(crate::exact::multicommodity_flow(s, a)?),
+        "min_cost_flow" => Output::Value(min_cost_flow(s, a)?),
         "minimum_spanning_forest" => json(chronograph_core::minimum_spanning_forest(s)?),
         "minimum_spanning_edges" => json(alg::minimum_spanning_edges(
             s,

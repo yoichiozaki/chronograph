@@ -1,5 +1,6 @@
 //! End-to-end tests of the protocol through [`Session::handle`].
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use chronograph_core::algorithms as alg;
@@ -8,43 +9,12 @@ use chronograph_core::{Graph, Snapshot, Value};
 use crate::Session;
 use crate::json::{Json, parse};
 use crate::library::{NAMES, ToJson};
-
-/// Sends `request` and returns the `ok` value, failing on an error response.
-fn ok(s: &mut Session, request: &str) -> Json {
-    let reply = parse(&s.handle(request)).expect("responses are valid JSON");
-    match (reply.get("ok"), reply.get("error")) {
-        (Some(v), None) => v.clone(),
-        _ => panic!("{request} failed: {}", reply.to_text()),
-    }
-}
-
-/// Sends `request` and returns the `error` object, failing on success.
-fn err(s: &mut Session, request: &str) -> Json {
-    let reply = parse(&s.handle(request)).expect("responses are valid JSON");
-    match reply.get("error") {
-        Some(e) => e.clone(),
-        None => panic!("{request} unexpectedly succeeded: {}", reply.to_text()),
-    }
-}
+use crate::testing::{err, int, ok, text};
 
 fn name(e: &Json) -> &str {
     match e.at("name") {
         Json::Str(n) => n,
         other => panic!("bad error name {other:?}"),
-    }
-}
-
-fn int(j: &Json) -> i128 {
-    match j {
-        Json::Int(i) => *i,
-        other => panic!("expected an integer, got {}", other.to_text()),
-    }
-}
-
-fn text(j: &Json) -> &str {
-    match j {
-        Json::Str(s) => s,
-        other => panic!("expected a string, got {}", other.to_text()),
     }
 }
 
@@ -2002,6 +1972,547 @@ fn incremental_indexes_follow_versions() {
     );
 }
 
+/// The nodes that `from` reaches in `s` without passing through `without`, itself included.
+fn reached(s: &Snapshot, from: &str, without: Option<&str>) -> BTreeSet<String> {
+    let mut seen = BTreeSet::new();
+    let mut open = vec![from.to_string()];
+    while let Some(u) = open.pop() {
+        if Some(u.as_str()) != without && seen.insert(u.clone()) {
+            open.extend(s.neighbors(&u).unwrap().iter().map(|(v, _)| v.to_string()));
+        }
+    }
+    seen
+}
+
+/// Reads an index with `fields` (of `node` and `other`) and returns the answer as text.
+fn read_index(s: &mut Session, index: i128, fields: &str) -> String {
+    ok(
+        s,
+        &format!(r#"{{"op":"index_read","index":{index}{fields}}}"#),
+    )
+    .to_text()
+}
+
+/// Compares every answer of the index `kind` with what is computed from `g` from scratch.
+fn check_index(s: &mut Session, kind: &str, summary: &Json, g: &Snapshot) {
+    let index = int(summary.at("index"));
+    assert_eq!(text(summary.at("kind")), kind);
+    assert!(int(summary.at("stats").at("copied_blocks")) >= 0);
+    let all = read_index(s, index, "");
+    let nodes = g.nodes();
+    let from_a = reached(g, "a", None);
+    let number = |key: &str| summary.at(key).to_text();
+    let list = |value: &dyn ToJson| value.to_json().to_text();
+    match kind {
+        "strong_components" => {
+            let parts = chronograph_core::strongly_connected_components(g);
+            assert_eq!(number("component_count"), parts.len().to_string());
+            assert_eq!(
+                all,
+                format!(
+                    r#"{{"components":{},"component_count":{}}}"#,
+                    list(&parts),
+                    parts.len()
+                )
+            );
+            for part in &parts {
+                for node in part {
+                    assert_eq!(
+                        read_index(s, index, &format!(r#","node":"{node}""#)),
+                        format!(
+                            r#"{{"component_size":{},"representative":"{}"}}"#,
+                            part.len(),
+                            part[0]
+                        )
+                    );
+                }
+            }
+        }
+        "triangles" => {
+            let counts = alg::triangles(g).unwrap();
+            let total = counts.values().sum::<usize>() / 3;
+            assert_eq!(number("triangle_count"), total.to_string());
+            assert_eq!(
+                all,
+                format!(
+                    r#"{{"triangles":{},"triangle_count":{total}}}"#,
+                    list(&counts)
+                )
+            );
+            for ((node, n), (_, c)) in counts.iter().zip(alg::clustering(g, false)) {
+                assert_eq!(
+                    read_index(s, index, &format!(r#","node":"{node}""#)),
+                    format!(r#"{{"triangles":{n},"clustering":{}}}"#, list(&c))
+                );
+            }
+        }
+        "core_numbers" => {
+            let cores = alg::core_number(g).unwrap();
+            let top = *cores.values().max().unwrap();
+            assert_eq!(number("degeneracy"), top.to_string());
+            assert_eq!(
+                all,
+                format!(r#"{{"core_numbers":{},"degeneracy":{top}}}"#, list(&cores))
+            );
+            for (node, k) in &cores {
+                assert_eq!(
+                    read_index(s, index, &format!(r#","node":"{node}""#)),
+                    format!(r#"{{"core_number":{k}}}"#)
+                );
+            }
+        }
+        "max_flow" => {
+            let (value, (side, _)) = alg::minimum_cut(g, "a", "b").unwrap();
+            assert_eq!(number("value"), list(&value));
+            assert_eq!(
+                [text(summary.at("source")), text(summary.at("sink"))],
+                ["a", "b"]
+            );
+            let mut cut = Vec::new();
+            for u in &side {
+                for (v, w) in g.neighbors(u).unwrap() {
+                    if !side.contains(&v) {
+                        cut.push((u.clone(), v, w));
+                    }
+                }
+            }
+            assert_eq!(cut.iter().map(|e| u128::from(e.2)).sum::<u128>(), value);
+            assert_eq!(
+                all,
+                format!(
+                    r#"{{"value":{},"source_side":{},"cut_edges":{}}}"#,
+                    list(&value),
+                    list(&side),
+                    list(&cut)
+                )
+            );
+            for node in &nodes {
+                assert_eq!(
+                    read_index(s, index, &format!(r#","node":"{node}""#)),
+                    format!(r#"{{"on_source_side":{}}}"#, side.contains(node))
+                );
+            }
+        }
+        "spanning_forest" => {
+            let forest = chronograph_core::minimum_spanning_forest(g).unwrap();
+            let total: u128 = forest.iter().map(|e| u128::from(e.2)).sum();
+            assert_eq!(number("total_weight"), list(&total));
+            assert_eq!(number("edge_count"), forest.len().to_string());
+            assert_eq!(
+                all,
+                format!(
+                    r#"{{"edges":{},"total_weight":{}}}"#,
+                    list(&forest),
+                    list(&total)
+                )
+            );
+            for u in &nodes {
+                let mut own: Vec<(Arc<str>, u64)> = forest
+                    .iter()
+                    .filter(|e| e.0 == *u || e.1 == *u)
+                    .map(|e| (if e.0 == *u { e.1.clone() } else { e.0.clone() }, e.2))
+                    .collect();
+                own.sort();
+                assert_eq!(
+                    read_index(s, index, &format!(r#","node":"{u}""#)),
+                    format!(r#"{{"neighbors":{}}}"#, list(&own))
+                );
+            }
+        }
+        "dominators" => {
+            let tree = chronograph_core::dominator_tree(g, "a").unwrap();
+            assert_eq!(number("reachable_count"), from_a.len().to_string());
+            assert_eq!(text(summary.at("root")), "a");
+            assert_eq!(
+                all,
+                format!(
+                    r#"{{"tree":{},"reachable_count":{}}}"#,
+                    list(&tree),
+                    from_a.len()
+                )
+            );
+            for node in &nodes {
+                let idom = tree.iter().find(|(v, _)| v == node).map(|(_, d)| d.clone());
+                assert_eq!(
+                    read_index(s, index, &format!(r#","node":"{node}""#)),
+                    format!(
+                        r#"{{"reachable":{},"idom":{}}}"#,
+                        from_a.contains(&**node),
+                        list(&idom)
+                    )
+                );
+            }
+        }
+        other => panic!("{other}"),
+    }
+    // Two nodes, compared with walks from one of them.
+    for u in &nodes {
+        let from_u = reached(g, u, None);
+        let past_u = reached(g, "a", Some(u));
+        for v in &nodes {
+            let expected = match kind {
+                "strong_components" => {
+                    let there = from_u.contains(&**v);
+                    let both = there && reached(g, v, None).contains(&**u);
+                    format!(r#"{{"strongly_connected":{both},"reaches":{there}}}"#)
+                }
+                "spanning_forest" => {
+                    let forest = chronograph_core::minimum_spanning_forest(g).unwrap();
+                    let inside = forest
+                        .iter()
+                        .any(|e| (&e.0, &e.1) == (u, v) || (&e.0, &e.1) == (v, u));
+                    format!(r#"{{"in_forest":{inside}}}"#)
+                }
+                "dominators" => {
+                    let dominates = from_a.contains(&**u)
+                        && from_a.contains(&**v)
+                        && (u == v || !past_u.contains(&**v));
+                    format!(r#"{{"dominates":{dominates}}}"#)
+                }
+                _ => return,
+            };
+            let fields = format!(r#","node":"{u}","other":"{v}""#);
+            assert_eq!(read_index(s, index, &fields), expected, "{kind} {u} {v}");
+        }
+    }
+}
+
+#[test]
+fn analytics_indexes_equal_a_computation_from_scratch_after_every_step() {
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut below = |n: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state % n
+    };
+    let mut modes = BTreeSet::new();
+    for round in 0..16 {
+        let directed = round % 2 == 0;
+        let policy = ["conservative", "dynamic"][round / 2 % 2];
+        let kinds: &[&str] = if directed {
+            &["strong_components", "max_flow", "dominators"]
+        } else {
+            &[
+                "triangles",
+                "core_numbers",
+                "max_flow",
+                "spanning_forest",
+                "dominators",
+            ]
+        };
+        let mut s = Session::new();
+        let mut g = Graph::new(directed);
+        g.add_nodes(["a", "b"]).unwrap();
+        let mut current = g.commit("base");
+        let mut handles = handle(&ok(
+            &mut s,
+            &format!(
+                r#"{{"op":"create","directed":{directed},"edits":[{{"op":"add_node","id":"a"}},{{"op":"add_node","id":"b"}}]}}"#
+            ),
+        ));
+        let mut indexes: Vec<Json> = kinds
+            .iter()
+            .map(|kind| {
+                let own = match *kind {
+                    "max_flow" => r#","source":"a","sink":"b""#,
+                    "dominators" => r#","root":"a""#,
+                    _ => "",
+                };
+                let made = ok(
+                    &mut s,
+                    &format!(
+                        r#"{{"op":"index","snapshot":{handles},"kind":"{kind}","policy":"{policy}"{own}}}"#
+                    ),
+                );
+                assert_eq!(text(made.at("mode")), "build");
+                check_index(&mut s, kind, &made, &current);
+                made
+            })
+            .collect();
+        for _ in 0..30 {
+            let mut g = current.branch();
+            let mut nodes: Vec<String> = current.nodes().iter().map(|n| n.to_string()).collect();
+            let mut edits = Vec::new();
+            for _ in 0..=below(3) {
+                let u = nodes[below(nodes.len() as u64) as usize].clone();
+                let v = nodes[below(nodes.len() as u64) as usize].clone();
+                let w = [1, 2, 3, u64::MAX][below(4) as usize];
+                let edge = g.has_edge(&u, &v);
+                match below(10) {
+                    0 | 1 if nodes.len() < 8 => {
+                        let new = ["c", "d", "e", "f", "g", "h"]
+                            .into_iter()
+                            .find(|n| !nodes.iter().any(|m| m == n))
+                            .unwrap();
+                        g.add_node(new).unwrap();
+                        nodes.push(new.to_string());
+                        edits.push(format!(r#"{{"op":"add_node","id":"{new}"}}"#));
+                    }
+                    2 if u != "a" && u != "b" => {
+                        g.remove_node(&u).unwrap();
+                        nodes.retain(|n| *n != u);
+                        edits.push(format!(r#"{{"op":"remove_node","id":"{u}"}}"#));
+                    }
+                    3 | 4 if edge => {
+                        g.remove_edge(&u, &v).unwrap();
+                        edits.push(format!(r#"{{"op":"remove_edge","u":"{u}","v":"{v}"}}"#));
+                    }
+                    _ if edge => {
+                        g.set_weight(&u, &v, w).unwrap();
+                        edits.push(format!(
+                            r#"{{"op":"set_weight","u":"{u}","v":"{v}","weight":{{"$int":"{w}"}}}}"#
+                        ));
+                    }
+                    _ if u != v => {
+                        g.add_edge(&u, &v, w).unwrap();
+                        edits.push(format!(
+                            r#"{{"op":"add_edge","u":"{u}","v":"{v}","weight":{{"$int":"{w}"}}}}"#
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+            current = g.commit("step");
+            handles = handle(&ok(
+                &mut s,
+                &format!(
+                    r#"{{"op":"commit","parent":{handles},"edits":[{}]}}"#,
+                    edits.join(",")
+                ),
+            ));
+            for (kind, index) in kinds.iter().zip(&mut indexes) {
+                *index = ok(
+                    &mut s,
+                    &format!(
+                        r#"{{"op":"index_at","index":{},"snapshot":{handles}}}"#,
+                        int(index.at("index"))
+                    ),
+                );
+                modes.insert((*kind, text(index.at("mode")).to_string()));
+                check_index(&mut s, kind, index, &current);
+            }
+        }
+    }
+    for kind in [
+        "strong_components",
+        "triangles",
+        "core_numbers",
+        "max_flow",
+        "spanning_forest",
+        "dominators",
+    ] {
+        assert!(modes.contains(&(kind, "incremental".to_string())), "{kind}");
+    }
+}
+
+#[test]
+fn analytics_indexes_write_large_numbers_exactly_and_refuse_wrong_arguments() {
+    let mut s = Session::new();
+    let max = u64::MAX;
+    let edges = [
+        ("a", "b", max),
+        ("a", "c", max),
+        ("b", "f", max),
+        ("c", "f", max),
+    ];
+    let graphs = [true, false].map(|directed| create(&mut s, directed, &edges));
+    let [directed, undirected] = graphs;
+    let index = |s: &mut Session, h: i128, rest: &str| {
+        ok(s, &format!(r#"{{"op":"index","snapshot":{h},{rest}}}"#))
+    };
+    let flow = index(
+        &mut s,
+        directed,
+        r#""kind":"max_flow","source":"a","sink":"f""#,
+    );
+    let forest = index(&mut s, undirected, r#""kind":"spanning_forest""#);
+    let large = |n: u128| format!(r#"{{"$int":"{n}"}}"#);
+    let max = u128::from(max);
+    assert_eq!(flow.at("value").to_text(), large(2 * max));
+    assert_eq!(forest.at("total_weight").to_text(), large(3 * max));
+    assert_eq!(
+        read_index(&mut s, int(flow.at("index")), ""),
+        format!(
+            r#"{{"value":{},"source_side":["a"],"cut_edges":[["a","b",{m}],["a","c",{m}]]}}"#,
+            large(2 * max),
+            m = large(max)
+        )
+    );
+    let strong = index(&mut s, directed, r#""kind":"strong_components""#);
+    let triangles = index(&mut s, undirected, r#""kind":"triangles""#);
+    let cores = index(&mut s, undirected, r#""kind":"core_numbers""#);
+    let tree = index(&mut s, directed, r#""kind":"dominators","root":"a""#);
+
+    let before = s.live_handles();
+    let (d, u) = (directed, undirected);
+    let request = "RequestError";
+    for (h, rest, error, message) in [
+        (
+            d,
+            r#""kind":"max_flow","sink":"f""#,
+            request,
+            "request.source",
+        ),
+        (
+            d,
+            r#""kind":"max_flow","source":"a""#,
+            request,
+            "request.sink",
+        ),
+        (
+            d,
+            r#""kind":"max_flow","source":1,"sink":"f""#,
+            request,
+            "request.source",
+        ),
+        (
+            d,
+            r#""kind":"max_flow","source":"a","sink":1"#,
+            request,
+            "request.sink",
+        ),
+        (
+            d,
+            r#""kind":"max_flow","source":"x","sink":"f""#,
+            "NodeNotFoundError",
+            "x",
+        ),
+        (
+            d,
+            r#""kind":"max_flow","source":"a","sink":"x""#,
+            "NodeNotFoundError",
+            "x",
+        ),
+        (
+            d,
+            r#""kind":"max_flow","source":"a","sink":"a""#,
+            "InvalidValueError",
+            "differ",
+        ),
+        (d, r#""kind":"dominators""#, request, "request.root"),
+        (
+            d,
+            r#""kind":"dominators","root":null"#,
+            request,
+            "request.root",
+        ),
+        (
+            d,
+            r#""kind":"dominators","root":"x""#,
+            "NodeNotFoundError",
+            "x",
+        ),
+        (d, r#""kind":"triangles""#, "GraphKindError", ""),
+        (d, r#""kind":"core_numbers""#, "GraphKindError", ""),
+        (d, r#""kind":"spanning_forest""#, "GraphKindError", ""),
+        (u, r#""kind":"strong_components""#, "GraphKindError", ""),
+        (
+            u,
+            r#""kind":"triangles","root":"a""#,
+            request,
+            "request.root",
+        ),
+        (d, r#""kind":"flow""#, request, r#""dominators""#),
+    ] {
+        let e = err(
+            &mut s,
+            &format!(r#"{{"op":"index","snapshot":{h},{rest}}}"#),
+        );
+        assert_eq!(name(&e), error, "{rest}: {}", e.to_text());
+        assert!(
+            text(e.at("message")).contains(message),
+            "{rest}: {}",
+            e.to_text()
+        );
+    }
+    for (h, rest) in [
+        (d, r#""kind":"strong_components""#),
+        (u, r#""kind":"triangles""#),
+        (u, r#""kind":"core_numbers""#),
+        (d, r#""kind":"max_flow","source":"a","sink":"f""#),
+        (u, r#""kind":"spanning_forest""#),
+        (d, r#""kind":"dominators","root":"a""#),
+    ] {
+        let of = |s: &mut Session, rest: &str, policy: &str| {
+            err(
+                s,
+                &format!(r#"{{"op":"index","snapshot":{h},{rest},"policy":{policy}}}"#),
+            )
+        };
+        let paths = r#""kind":"shortest_paths","source":"a""#;
+        for policy in [r#""fast""#, "1"] {
+            assert_eq!(
+                of(&mut s, rest, policy),
+                of(&mut s, paths, policy),
+                "{rest}"
+            );
+        }
+    }
+    for (index, pairs) in [
+        (&strong, true),
+        (&triangles, false),
+        (&cores, false),
+        (&flow, false),
+        (&forest, true),
+        (&tree, true),
+    ] {
+        let index = int(index.at("index"));
+        let read = |s: &mut Session, fields: &str| {
+            err(
+                s,
+                &format!(r#"{{"op":"index_read","index":{index},{fields}}}"#),
+            )
+        };
+        let e = read(&mut s, r#""node":"x""#);
+        assert_eq!([name(&e), text(e.at("node"))], ["NodeNotFoundError", "x"]);
+        assert_eq!(name(&read(&mut s, r#""node":1"#)), request);
+        if pairs {
+            let e = read(&mut s, r#""node":"a","other":"x""#);
+            assert_eq!([name(&e), text(e.at("node"))], ["NodeNotFoundError", "x"]);
+            let e = read(&mut s, r#""other":"a""#);
+            assert!(
+                text(e.at("message")).contains("request.node"),
+                "{}",
+                e.to_text()
+            );
+        } else {
+            let e = read(&mut s, r#""node":"a","other":"b""#);
+            assert!(
+                text(e.at("message")).contains("request.other"),
+                "{}",
+                e.to_text()
+            );
+        }
+    }
+    // A version without the source, the sink or the root has no such index.
+    for (index, node, error) in [
+        (&flow, "a", "SourceMissingError"),
+        (&flow, "f", "SinkMissingError"),
+        (&tree, "a", "SourceMissingError"),
+    ] {
+        let gone = handle(&ok(
+            &mut s,
+            &format!(
+                r#"{{"op":"commit","parent":{d},"edits":[{{"op":"remove_node","id":"{node}"}}]}}"#
+            ),
+        ));
+        let e = err(
+            &mut s,
+            &format!(
+                r#"{{"op":"index_at","index":{},"snapshot":{gone}}}"#,
+                int(index.at("index"))
+            ),
+        );
+        assert_eq!(name(&e), error, "{}", e.to_text());
+        ok(
+            &mut s,
+            &format!(r#"{{"op":"release","snapshots":[{gone}]}}"#),
+        );
+    }
+    assert_eq!(s.live_handles(), before);
+}
+
 /// Arguments for running every algorithm: `(name, directed graph?, args)`.
 fn algorithm_cases(other: i128) -> Vec<(&'static str, bool, String)> {
     let dag = [
@@ -2061,6 +2572,7 @@ fn algorithm_cases(other: i128) -> Vec<(&'static str, bool, String)> {
                 r#"{"source":"a","sink":"f"}"#.into()
             }
             "multicommodity_flow" => r#"{"commodities":[["a","f"],["b","e",2]]}"#.into(),
+            "min_cost_flow" => r#"{"demand":{"a":-2,"f":2}}"#.into(),
             "steiner_tree" => r#"{"terminals":["a","e","f"]}"#.into(),
             "common_neighbors" => r#"{"u":"a","v":"b"}"#.into(),
             "jaccard_coefficient" => r#"{"pairs":[["a","d"],["b","c"]]}"#.into(),
@@ -2183,6 +2695,224 @@ fn algorithm_results_match_the_core_library_with_python_defaults() {
             .to_json()
             .to_text()
     );
+}
+
+#[test]
+fn minimum_cost_flows_equal_an_exhaustive_search() {
+    let mut state = 7u64;
+    let mut below = |n: u64| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        (state >> 33) % n
+    };
+    let nodes = ["a", "b", "c", "d"];
+    let (mut met, mut unmet) = (0, 0);
+    for round in 0..120 {
+        let directed = round % 2 == 0;
+        let mut s = Session::new();
+        // (u, v, cost, capacity); at most two units flow, so that no capacity means 2.
+        let mut edges = Vec::new();
+        for (i, u) in nodes.iter().enumerate() {
+            for (j, v) in nodes.iter().enumerate() {
+                if (if directed { i != j } else { i < j }) && edges.len() < 6 && below(3) > 0 {
+                    edges.push((i, j, *u, *v, below(5) + 1, below(4)));
+                }
+            }
+        }
+        let list: Vec<_> = edges.iter().map(|e| (e.2, e.3, e.4)).collect();
+        let h = create(&mut s, directed, &list);
+        let mut demand = [0i64; 4];
+        for _ in 0..2 {
+            demand[below(4) as usize] -= 1;
+            demand[below(4) as usize] += 1;
+        }
+        let capacities: Vec<String> = edges
+            .iter()
+            .filter(|e| e.5 < 3)
+            .map(|e| {
+                // Either orientation names an undirected edge.
+                let (u, v) = if directed || e.4 % 2 == 0 {
+                    (e.2, e.3)
+                } else {
+                    (e.3, e.2)
+                };
+                format!(r#"["{u}","{v}",{}]"#, e.5)
+            })
+            .collect();
+        let request = format!(
+            r#"{{"op":"run","snapshot":{h},"algorithm":"min_cost_flow","args":{{
+                "demand":{{"a":{},"b":{},"c":{},"d":{}}},"capacity":[{}]}}}}"#,
+            demand[0],
+            demand[1],
+            demand[2],
+            demand[3],
+            capacities.join(",")
+        );
+        // Every flow over every edge, negative against the direction if undirected.
+        let mut flows = vec![(0i64, [0i64; 4])];
+        for &(i, j, _, _, cost, capacity) in &edges {
+            let top = capacity.min(2) as i64;
+            let low = if directed { 0 } else { -top };
+            flows = flows
+                .iter()
+                .flat_map(|&(total, net)| {
+                    (low..=top).map(move |f| {
+                        let mut net = net;
+                        net[i] -= f;
+                        net[j] += f;
+                        (total + f.abs() * cost as i64, net)
+                    })
+                })
+                .collect();
+        }
+        let best = flows.iter().filter(|f| f.1 == demand).map(|f| f.0).min();
+        let Some(best) = best else {
+            assert_eq!(name(&err(&mut s, &request)), "InvalidValueError");
+            unmet += 1;
+            continue;
+        };
+        let result = ok(&mut s, &request);
+        assert_eq!(int(result.at("cost")), i128::from(best), "{request}");
+        let Json::Arr(flows) = result.at("flows") else {
+            panic!()
+        };
+        let (mut net, mut cost) = ([0i64; 4], 0);
+        for flow in flows {
+            let Json::Arr(flow) = flow else { panic!() };
+            let (u, v, f) = (text(&flow[0]), text(&flow[1]), int(&flow[2]) as i64);
+            let e = edges
+                .iter()
+                .find(|e| (e.2, e.3) == (u, v) || !directed && (e.3, e.2) == (u, v))
+                .unwrap();
+            assert!(f > 0 && f <= e.5.min(2) as i64);
+            net[nodes.iter().position(|n| *n == u).unwrap()] -= f;
+            net[nodes.iter().position(|n| *n == v).unwrap()] += f;
+            cost += f * e.4 as i64;
+        }
+        assert_eq!((net, cost), (demand, best));
+        met += 1;
+    }
+    assert!(met > 20 && unmet > 20, "{met} met, {unmet} not");
+}
+
+#[test]
+fn minimum_cost_flows_read_large_numbers_and_refuse_wrong_arguments() {
+    let mut s = Session::new();
+    let u = create(&mut s, false, &EDGES);
+    let d = create(&mut s, true, &DAG);
+    let request = |h: i128, args: &str| {
+        format!(r#"{{"op":"run","snapshot":{h},"algorithm":"min_cost_flow","args":{args}}}"#)
+    };
+    let half = 1i128 << 60;
+    let args = format!(
+        r#"{{"demand":{{"a":{{"$int":"-{half}"}},"b":{{"$int":"{half}"}}}},"capacity":[["b","a",{{"$int":"{half}"}}]]}}"#
+    );
+    assert_eq!(
+        ok(&mut s, &request(u, &args)).to_text(),
+        format!(r#"{{"cost":{{"$int":"{half}"}},"flows":[["a","b",{{"$int":"{half}"}}]]}}"#)
+    );
+    // An object whose only key is the name of a tag is escaped; equal capacities do not conflict.
+    ok(
+        &mut s,
+        &request(
+            u,
+            r#"{"demand":{"$map":{"a":0}},"capacity":[["a","b",1],["b","a",1]]}"#,
+        ),
+    );
+    let bad = "RequestError";
+    for (h, args, error, message) in [
+        (u, "{}", bad, "request.args.demand"),
+        (u, r#"{"demand":null}"#, bad, "request.args.demand"),
+        (u, r#"{"demand":[["a",1]]}"#, bad, "an object of integers"),
+        (
+            u,
+            r#"{"demand":{"a":1.5}}"#,
+            bad,
+            "request.args.demand.a must be an integer",
+        ),
+        (u, r#"{"demand":{"x":0}}"#, "NodeNotFoundError", "x"),
+        (
+            u,
+            r#"{"demand":{"a":1}}"#,
+            "InvalidValueError",
+            "sum to zero",
+        ),
+        (
+            u,
+            r#"{"demand":{},"capacity":{"a":1}}"#,
+            bad,
+            "[u, v, integer]",
+        ),
+        (
+            u,
+            r#"{"demand":{},"capacity":[["a","b"]]}"#,
+            bad,
+            "[u, v, integer]",
+        ),
+        (
+            u,
+            r#"{"demand":{},"capacity":[["a",1,1]]}"#,
+            bad,
+            "[u, v, integer]",
+        ),
+        (
+            u,
+            r#"{"demand":{},"capacity":[["a","b",-1]]}"#,
+            bad,
+            "request.args.capacity[0]",
+        ),
+        (
+            u,
+            r#"{"demand":{},"capacity":[["a","b",null]]}"#,
+            bad,
+            "request.args.capacity[0]",
+        ),
+        (
+            u,
+            r#"{"demand":{},"capacity":[["a","x",1]]}"#,
+            "NodeNotFoundError",
+            "x",
+        ),
+        (
+            u,
+            r#"{"demand":{},"capacity":[["a","f",1]]}"#,
+            "EdgeNotFoundError",
+            "f",
+        ),
+        (
+            d,
+            r#"{"demand":{},"capacity":[["b","a",1]]}"#,
+            "EdgeNotFoundError",
+            "a",
+        ),
+        (
+            u,
+            r#"{"demand":{},"capacity":[["a","b",1],["b","a",2]]}"#,
+            "InvalidValueError",
+            r#"conflicting capacities for edge ("a", "b")"#,
+        ),
+        (
+            d,
+            r#"{"demand":{},"capacity":[["a","b",1],["a","b",2]]}"#,
+            "InvalidValueError",
+            r#"conflicting capacities for edge ("a", "b")"#,
+        ),
+        (
+            u,
+            r#"{"demand":{},"costs":1}"#,
+            bad,
+            "unknown field request.args.costs",
+        ),
+    ] {
+        let e = err(&mut s, &request(h, args));
+        assert_eq!(name(&e), error, "{args}: {}", e.to_text());
+        assert!(
+            text(e.at("message")).contains(message),
+            "{args}: {}",
+            e.to_text()
+        );
+    }
 }
 
 #[test]

@@ -14,6 +14,8 @@ pub(super) const MAX_DEPTH: usize = 64;
 #[derive(Debug, Clone)]
 pub(crate) struct Json {
     pub at: usize,
+    /// Start of the key for members of an object, otherwise `at`.
+    pub key_at: usize,
     pub size: usize,
     pub value: Value,
 }
@@ -286,6 +288,7 @@ impl Reader<'_> {
         };
         Ok(Json {
             at,
+            key_at: at,
             size: self.pos - at,
             value,
         })
@@ -333,7 +336,9 @@ impl Reader<'_> {
                 if !self.take(b':') {
                     return Err(self.error("expected ':'"));
                 }
-                slot.insert(self.value(depth)?);
+                let mut value = self.value(depth)?;
+                value.key_at = at;
+                slot.insert(value);
                 self.space();
                 if self.take(b'}') {
                     break;

@@ -483,23 +483,25 @@ def _no_result_set(result: object) -> Exception:
 def update(
     graph: Graph,
     text: str,
+    params: Mapping[str, Param] | None = None,
     *,
     base: str | None = None,
     now: datetime.datetime | str | None = None,
     seed: SupportsIndex = 0,
     max_solutions: SupportsIndex | None = None,
     load: Callable[[str], tuple[str | Buffer, str] | Snapshot] | None = None,
+    service: Callable[[str, str], Solutions] | None = None,
 ) -> UpdateResult:
     """Runs a SPARQL Update request on a workspace that holds RDF (a directed multigraph),
     all or nothing: on error ``graph`` and its pending changes are unchanged. Each operation
     reads the workspace as the operations before it left it. Supported: ``INSERT DATA``,
     ``DELETE DATA``, ``DELETE WHERE``, ``DELETE`` / ``INSERT ... WHERE`` (with ``WITH`` and
     ``USING``), ``CLEAR``, ``DROP``, ``CREATE``, ``ADD``, ``MOVE``, ``COPY`` and, with ``load``,
-    ``LOAD``. The triples of the workspace stay under
-    the RDF mapping: blank nodes get the labels loading the resulting dataset would give, and
-    annotations fold into edge attributes where they can. Everything that RDF does not see stays as
-    it is: weights, attributes of nodes, nodes without triples and edges that are no triples; a
-    blank node with such data, or connected to one that has some, keeps its label.
+    ``LOAD``. The triples of the workspace stay under the RDF mapping: blank nodes get the labels
+    loading the resulting dataset would give, and annotations fold into edge attributes where they
+    can. Everything that RDF does not see stays as it is: weights, attributes of nodes, nodes without
+    triples and edges that are no triples; a blank node with such data, or connected to one that has
+    some, keeps its label.
 
     ``load(iri)`` fetches the documents of ``LOAD``: it returns ``(data, format)`` as for
     :func:`chronograph.rdf.parse`, or a snapshot that holds RDF. Relative IRIs in the document are
@@ -510,9 +512,19 @@ def update(
     counts as an empty document, and so does malformed data. Without a function ``LOAD`` is an error, and
     ``LOAD SILENT`` does nothing.
 
-    Options and errors as for :func:`query`."""
+    ``service(iri, query)`` answers the ``SERVICE`` patterns of ``WHERE`` as for :func:`query`. An operation
+    asks when its turn comes, with values of the workspace as the operations before it left it. This
+    function must not use ``graph`` either.
+
+    ``params`` takes the same values as :func:`query` and binds variables in every operation,
+    including ``INSERT DATA`` and ``DELETE DATA``. A parameter naming a graph must be an IRI. Blank nodes in
+    parameters refer to the workspace labels. Other options and errors as for :func:`query`."""
+    bindings = [_param(k, v) for k, v in rdf._entries("params", params)]
     if isinstance(now, datetime.datetime):
         now = now.isoformat()
     _callable("load", load)
-    operations, deleted, inserted = _sparql_update(graph, text, base, now, seed, max_solutions, load)
+    _callable("service", service)
+    operations, deleted, inserted = _sparql_update(
+        graph, text, bindings, base, now, seed, max_solutions, load, service
+    )
     return UpdateResult(operations, deleted, inserted)

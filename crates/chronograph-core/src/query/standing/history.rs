@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use super::{StandingOptions, StandingQuery, normal_rows, state};
+use super::{QueryOptions, StandingOptions, StandingQuery, normal_rows, state};
 use crate::attrs::Value;
 use crate::codec::put_value;
 use crate::error::Result;
@@ -51,7 +51,22 @@ pub fn query_history(
     params: &BTreeMap<String, Value>,
     since: Option<VersionId>,
 ) -> Result<QueryHistory> {
-    let options = StandingOptions::new().with_policy(UpdatePolicy::Dynamic);
+    query_history_with(snapshot, text, params, since, &QueryOptions::default())
+}
+
+/// [`query_history`] with query options applied independently to each version. With a
+/// [`QueryOptions::max_rows`] limit every version is evaluated from scratch. An error in
+/// any one of them ends the call.
+pub fn query_history_with(
+    snapshot: &Snapshot,
+    text: &str,
+    params: &BTreeMap<String, Value>,
+    since: Option<VersionId>,
+    options: &QueryOptions,
+) -> Result<QueryHistory> {
+    let options = StandingOptions::new()
+        .with_policy(UpdatePolicy::Dynamic)
+        .with_max_rows(options.max_rows);
     along(snapshot, since, |first| {
         StandingQuery::build_with(first, text, params, options)
     })

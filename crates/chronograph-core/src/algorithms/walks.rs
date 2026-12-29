@@ -15,16 +15,16 @@ use crate::cancel::{self, Large, Ticker};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 
-/// A dense probability vector from `(node, value)` pairs (missing nodes 0, repeated nodes
-/// summed), normalized to sum 1; `InvalidArgument` for negative or non-finite values or a zero
-/// sum. If the values or their sum overflow, they are summed again scaled by a power of two
+/// A dense probability vector from `(node, value)` pairs (missing nodes 0), normalized
+/// to sum 1; `InvalidArgument` for repeated nodes, negative or non-finite values or a zero
+/// sum. If the sum overflows, the values are summed again scaled by a power of two
 /// (exact, and the same probabilities) that brings the largest one below 4.
 fn distribution(g: &Frozen, what: &str, values: &[(&str, f64)]) -> Result<Vec<f64>> {
     let entries = checked_entries(g, what, values)?;
     let gather = |scale: f64| {
         let mut x = vec![0.0; g.n()];
         for &(v, value) in &entries {
-            x[v] += value * scale;
+            x[v] = value * scale;
         }
         let total: f64 = x.iter().sum();
         (x, total)
@@ -48,6 +48,7 @@ fn distribution(g: &Frozen, what: &str, values: &[(&str, f64)]) -> Result<Vec<f6
 /// The `(node index, value)` pairs of a distribution, in input order; `InvalidArgument` for a
 /// negative or non-finite value and `NodeNotFound` for an unknown node, the first in input order.
 fn checked_entries(g: &Frozen, what: &str, values: &[(&str, f64)]) -> Result<Vec<(usize, f64)>> {
+    let mut seen = vec![false; g.n()];
     values
         .iter()
         .map(|&(node, value)| {
@@ -56,7 +57,11 @@ fn checked_entries(g: &Frozen, what: &str, values: &[(&str, f64)]) -> Result<Vec
                     "{what} values must be nonnegative and finite, got {value} for {node:?}"
                 )));
             }
-            Ok((g.index(node)?, value))
+            let v = g.index(node)?;
+            if std::mem::replace(&mut seen[v], true) {
+                return Err(super::duplicate_node(node));
+            }
+            Ok((v, value))
         })
         .collect()
 }
@@ -609,7 +614,9 @@ pub fn sweep_cut(
     require_undirected(&g)?;
     let mut score = HashMap::new();
     for &(node, value) in scores {
-        score.insert(g.index(node)?, value);
+        if score.insert(g.index(node)?, value).is_some() {
+            return Err(super::duplicate_node(node));
+        }
     }
     let mut ranked: Vec<_> = score.into_iter().filter(|&(_, x)| x > 0.0).collect();
     cancel::sort_by(&mut ranked, |&(a, x), &(b, y)| {
@@ -848,8 +855,7 @@ mod tests {
                 assert!(half(r), "{x}");
             }
         }
-        // Repeated nodes add up, even beyond the float range.
-        let v: &[(&str, f64)] = &[("a", 1e308), ("a", 1e308), ("b", 1e308)];
+        let v: &[(&str, f64)] = &[("a", 1.6e308), ("b", 8e307)];
         let r = personalized_pagerank(&s, Some(v), 0.85, 200, 1e-12, None, None, false).unwrap();
         assert!((r["a"] - 2.0 / 3.0).abs() < 1e-9 && (r["b"] - 1.0 / 3.0).abs() < 1e-9);
         for bad in [
@@ -859,6 +865,28 @@ mod tests {
         ] {
             assert!(matches!(
                 personalized_pagerank(&s, Some(bad), 0.85, 100, 1e-10, None, None, false),
+                Err(Error::InvalidArgument(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn duplicate_walk_keys_are_rejected() {
+        let s = snapshot(false, &[], &[("a", "b", 1)]);
+        for (x, y) in [(1.0, 2.0), (2.0, 1.0), (1e308, 1e308)] {
+            let v = &[("a", x), ("a", y)][..];
+            for (p, start, dangling) in [
+                (Some(v), None, None),
+                (None, Some(v), None),
+                (None, None, Some(v)),
+            ] {
+                assert!(matches!(
+                    personalized_pagerank(&s, p, 0.85, 200, 1e-10, start, dangling, false),
+                    Err(Error::InvalidArgument(_))
+                ));
+            }
+            assert!(matches!(
+                sweep_cut(&s, v, false),
                 Err(Error::InvalidArgument(_))
             ));
         }

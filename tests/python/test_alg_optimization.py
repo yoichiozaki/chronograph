@@ -312,16 +312,16 @@ class Flows(OracleCase):
 
             __hash__ = str.__hash__
 
-        s = cg.from_edges([("a", "b")], directed=False)
         entries = [(("a", "b"), 0), ((Name("a"), "b"), 1)]
-        for demand in ({"a": -1, "b": 1}, {"a": 0, "b": 0}):
-            for order in (entries, entries[::-1]):
-                caps = dict(order)
-                self.assertEqual(len(caps), 2)
-                equal = dict.fromkeys(caps, 1)
-                self.assertEqual(alg.min_cost_flow(s, demand, equal), alg.min_cost_flow(s, demand))
-                with self.assertRaisesRegex(cg.InvalidValueError, "conflicting capacities"):
-                    alg.min_cost_flow(s, demand, caps)
+        for directed in (False, True):
+            s = cg.from_edges([("a", "b")], directed=directed)
+            for demand in ({"a": -1, "b": 1}, {"a": 0, "b": 0}):
+                for order in (entries, entries[::-1]):
+                    caps = dict(order)
+                    self.assertEqual(len(caps), 2)
+                    for capacity in (caps, dict.fromkeys(caps, 1)):
+                        with self.assertRaisesRegex(cg.InvalidValueError, "capacity"):
+                            alg.min_cost_flow(s, demand, capacity)
 
     def test_max_flow_and_cuts(self) -> None:
         for seed, directed in itertools.product(range(8), (False, True)):
@@ -371,6 +371,17 @@ class Flows(OracleCase):
                 if not g.has_edge(a, b):
                     self.assertEqual(alg.node_connectivity(s, a, b), nx.node_connectivity(g, a, b))
                     self.assertEqual(len(alg.minimum_node_cut(s, a, b)), nx.node_connectivity(g, a, b))
+
+    def test_cuts_need_two_nodes_apart(self) -> None:
+        s = cg.from_edges([("a", "b"), ("b", "c")], directed=False)
+        for cut in (alg.edge_connectivity, alg.minimum_edge_cut, alg.node_connectivity, alg.minimum_node_cut):
+            with (
+                self.subTest(cut.__name__),
+                self.assertRaisesRegex(cg.InvalidValueError, "source and sink must differ"),
+            ):
+                cut(s, "a", "a")
+        with self.assertRaisesRegex(cg.InvalidValueError, "no node cut between adjacent nodes"):
+            alg.minimum_node_cut(s, "a", "b")
 
     def test_directed_node_connectivity_brute_force(self) -> None:
         for seed in range(6):

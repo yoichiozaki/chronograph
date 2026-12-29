@@ -103,6 +103,7 @@ pub fn harmonic_centrality(snapshot: &Snapshot, weighted: bool) -> NodeMap<f64> 
             .filter(|&&d| d != INF && d != 0)
             .map(|&d| 1.0 / d as f64)
             .sum::<f64>()
+            + 0.0 // An empty sum is -0.0.
     });
     to_map(&g, scores.into_iter().enumerate())
 }

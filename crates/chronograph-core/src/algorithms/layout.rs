@@ -477,7 +477,7 @@ pub fn bipartite_layout(
 
 /// Multipartite layout (NetworkX's `multipartite_layout` with a dict of layers): one line per
 /// layer, layers in ascending order of their key, nodes in the given order within a layer;
-/// only listed nodes are placed. `InvalidArgument` if a node is listed twice.
+/// only listed nodes are placed. `InvalidArgument` if a layer key or node is listed twice.
 pub fn multipartite_layout(
     snapshot: &Snapshot,
     layers: &[(i64, Vec<&str>)],
@@ -489,6 +489,12 @@ pub fn multipartite_layout(
     let g = snapshot.frozen();
     let mut sorted: Vec<&(i64, Vec<&str>)> = layers.iter().collect();
     sorted.sort_by_key(|(key, _)| *key);
+    if let Some(pair) = sorted.windows(2).find(|pair| pair[0].0 == pair[1].0) {
+        return Err(Error::InvalidArgument(format!(
+            "layer {} appears more than once",
+            pair[0].0
+        )));
+    }
     let mut placed = vec![false; g.n()];
     let width = sorted.len() as f64;
     let mut order = Vec::new();

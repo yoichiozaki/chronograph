@@ -12,7 +12,7 @@ use pyo3::types::{PyList, PyTuple};
 
 use crate::cancel::{Compute, Objects, items, list};
 use crate::{PyGraph, PySnapshot, arg, query::error, to_py_err};
-use outside::Outside;
+use outside::{Kept, Outside};
 
 fn invalid(message: String) -> PyErr {
     to_py_err(core::Error::InvalidArgument(message))
@@ -77,7 +77,8 @@ fn _sparql_query<'py>(
     #[pyo3(from_py_with = arg::max_solutions)] max_solutions: Option<u64>,
     service: Option<Py<PyAny>>,
 ) -> PyResult<Bound<'py, PyTuple>> {
-    let service = service.map(Outside::new);
+    let kept = Kept::default();
+    let service = service.map(|function| Outside::new(function, &kept));
     let options = QueryOptions {
         base,
         bindings: self::bindings(bindings)?,
@@ -89,7 +90,7 @@ fn _sparql_query<'py>(
     let s = snapshot.inner.clone();
     let result = py
         .compute(|| sparql::query(&s, text, &options))?
-        .map_err(|e| outside::raised(service.as_deref(), e, |e| error(text, e)))?;
+        .map_err(|e| kept.raised(e, |e| error(text, e)))?;
     answer(py, result)
 }
 
@@ -195,33 +196,40 @@ fn _sparql_boolean(value: bool, format: &str) -> PyResult<String> {
     written(Ok(QueryResult::Boolean(value)), format).map_err(to_py_err)
 }
 
-/// Runs an update request on the workspace ``graph`` (see ``chronograph.sparql.update``) and
+/// Runs an update request with node ID bindings on ``graph`` (see ``chronograph.sparql.update``) and
 /// returns ``(operations, deleted, inserted)``. On error the workspace is unchanged. ``load``, called with
-/// an IRI, answers ``LOAD`` with ``(data, format)`` or a snapshot.
+/// an IRI, answers ``LOAD`` with ``(data, format)`` or a snapshot, and ``service`` answers ``SERVICE`` as
+/// for ``_sparql_query``.
 #[pyfunction]
-#[pyo3(signature = (graph, text, base=None, now=None, seed=0, max_solutions=None, load=None))]
+#[pyo3(signature = (graph, text, bindings=Vec::new(), base=None, now=None, seed=0, max_solutions=None, load=None, service=None))]
 #[allow(clippy::too_many_arguments)]
 fn _sparql_update(
     py: Python<'_>,
     graph: PyRef<'_, PyGraph>,
     text: &str,
+    bindings: Vec<(String, String)>,
     base: Option<String>,
     now: Option<String>,
     #[pyo3(from_py_with = arg::seed)] seed: u64,
     #[pyo3(from_py_with = arg::max_solutions)] max_solutions: Option<u64>,
     load: Option<Py<PyAny>>,
+    service: Option<Py<PyAny>>,
 ) -> PyResult<(usize, usize, usize)> {
-    let load = load.map(Outside::new);
+    let kept = Kept::default();
+    let load = load.map(|function| Outside::new(function, &kept));
+    let service = service.map(|function| Outside::new(function, &kept));
     let options = UpdateOptions {
         base,
+        bindings: self::bindings(bindings)?,
         now,
         seed,
         max_solutions,
         load: load.as_ref().map(outside::loader),
+        service: service.as_ref().map(outside::service),
     };
     let stats = graph
         .taken(py, |g| py.compute(|| sparql::update(g, text, &options)))?
-        .map_err(|e| outside::raised(load.as_deref(), e, |e| error(text, e)))?;
+        .map_err(|e| kept.raised(e, |e| error(text, e)))?;
     Ok((stats.operations, stats.deleted, stats.inserted))
 }
 

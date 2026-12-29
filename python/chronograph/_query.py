@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
+from typing import SupportsIndex
 
 from chronograph._errors import InvalidValueError, NotFoundError, _ExactPickle
 from chronograph._interop import _exact_id, _text
@@ -56,7 +57,13 @@ class QueryResult(_ExactPickle):
         return self.rows[0][0]
 
 
-def query(snapshot: Snapshot, text: str, params: Mapping[str, AttrInput | None] | None = None) -> QueryResult:
+def query(
+    snapshot: Snapshot,
+    text: str,
+    params: Mapping[str, AttrInput | None] | None = None,
+    *,
+    max_rows: SupportsIndex | None = None,
+) -> QueryResult:
     """Runs a read-only query (a subset of openCypher: ``MATCH``, ``OPTIONAL MATCH``, ``WHERE``,
     ``WITH``, ``UNWIND``, ``RETURN``, ``UNION``, ``ORDER BY``, ``SKIP``, ``LIMIT``, aggregation,
     ``CASE``, list comprehensions, pattern predicates, variable-length patterns) on ``snapshot``;
@@ -66,11 +73,13 @@ def query(snapshot: Snapshot, text: str, params: Mapping[str, AttrInput | None] 
     attribute, ``id(n)`` the node ID and ``weight(e)`` the edge weight.
     :class:`~chronograph.QuerySyntaxError` (with ``.position``) for malformed text and for text
     nested more than 128 levels deep, :class:`~chronograph.InvalidValueError` for errors while
-    running.
+    running. ``max_rows`` bounds the rows of each step, including intermediate results
+    (:class:`~chronograph.LimitExceededError` beyond it). Rows not needed because the
+    query stops early at its ``LIMIT`` do not count.
 
     Example::
 
         cg.query(s, "MATCH (a)-[e]->(b) WHERE weight(e) < $w RETURN a, b", {"w": 5})
     """
-    columns, rows = _query(snapshot, text, params)
+    columns, rows = _query(snapshot, text, params, max_rows)
     return QueryResult(tuple(columns), tuple(rows))

@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use chronograph_core::algorithms::{
-    bipartite_density, bipartite_vertex_cover, hopcroft_karp_matching,
+    bipartite_density, bipartite_sets, bipartite_vertex_cover, hopcroft_karp_matching,
 };
 use chronograph_core::{Error, Graph, Snapshot};
 
@@ -91,5 +91,23 @@ fn bipartite_density_needs_one_side_of_a_bipartition() {
     let edgeless = graph(false, &["a", "b", "c"], &[]);
     for side in [&[][..], &["a"], &["a", "b", "c"]] {
         assert_eq!(bipartite_density(&edgeless, side).unwrap(), 0.0);
+    }
+}
+
+/// The matching once had `b` on top of `b -> a`, unlike the sides of the same graph.
+#[test]
+fn the_smallest_node_of_each_component_is_on_top() {
+    let one = graph(true, &["a", "b"], &[("b", "a")]);
+    let (top, bottom) = bipartite_sets(&one, None).unwrap();
+    assert_eq!((&*top[0], &*bottom[0]), ("a", "b"));
+    let two = graph(true, &["a", "b", "c", "d"], &[("b", "a"), ("d", "c")]);
+    assert!(invalid(bipartite_sets(&two, None)));
+    for (s, top) in [(&one, &["a"][..]), (&two, &["a", "c"])] {
+        let matching = hopcroft_karp_matching(s, None).unwrap();
+        assert_eq!(matching, hopcroft_karp_matching(s, Some(top)).unwrap());
+        let pairs: Vec<(&str, &str)> = matching.iter().map(|(u, v)| (&**u, &**v)).collect();
+        assert_eq!(pairs, [("a", "b"), ("c", "d")][..top.len()]);
+        let cover = bipartite_vertex_cover(s, &pairs, None).unwrap();
+        assert_eq!(cover, bipartite_vertex_cover(s, &pairs, Some(top)).unwrap());
     }
 }

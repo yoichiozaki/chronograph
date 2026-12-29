@@ -4,7 +4,7 @@
 //! detached (except A* with a Python heuristic) and converts the result with [`ToPy`]: node
 //! maps become dicts, lists become lists and pairs become tuples.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use pyo3::IntoPyObjectExt;
@@ -13,7 +13,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyString, PyTuple};
 
 use crate::cancel::{Objects, items};
-use crate::{PySnapshot, check_id, extract_pair};
+use crate::{PySnapshot, arg, check_id, exc, extract_pair};
 
 mod advanced;
 mod basic;
@@ -22,6 +22,60 @@ mod generators;
 mod real;
 mod structure;
 mod temporal;
+
+/// Convert each entry before asking for the next one: a mapping can reuse its values.
+fn mapping<'py, K: Eq + std::hash::Hash + Clone, V>(
+    obj: &Bound<'py, PyAny>,
+    what: &str,
+    key: impl Fn(&Bound<'py, PyAny>) -> PyResult<K>,
+    mut read: impl FnMut(&K, Bound<'py, PyAny>) -> PyResult<V>,
+) -> PyResult<Vec<(K, V)>> {
+    let mut entries = crate::attrs::entries_of(obj, &format!("{what} must be a mapping"))?;
+    let objects = Objects::default();
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    while let Some(entry) = objects.read(obj.py(), &mut entries)? {
+        let (k, v) = entry?;
+        let k = key(&k)?;
+        if !seen.insert(k.clone()) {
+            return Err(exc::InvalidValueError::new_err((format!(
+                "the same key appears more than once in {what}"
+            ),)));
+        }
+        let value = read(&k, v)?;
+        out.push((k, value));
+    }
+    Ok(out)
+}
+
+fn node_mapping<'py, V>(
+    obj: &Bound<'py, PyAny>,
+    what: &str,
+    mut read: impl FnMut(&str, Bound<'py, PyAny>) -> PyResult<V>,
+) -> PyResult<Vec<(String, V)>> {
+    mapping(obj, what, |k| check_id(k, "node"), |k, v| read(k, v))
+}
+
+fn edge_mapping<'py, V>(
+    obj: &Bound<'py, PyAny>,
+    what: &str,
+    read: impl Fn(Bound<'py, PyAny>) -> PyResult<V>,
+) -> PyResult<Vec<((String, String), V)>> {
+    mapping(obj, what, extract_pair, |_, v| read(v))
+}
+
+fn integer_mapping<'py, V>(
+    obj: &Bound<'py, PyAny>,
+    what: &str,
+    read: impl Fn(Bound<'py, PyAny>) -> PyResult<V>,
+) -> PyResult<Vec<(i64, V)>> {
+    mapping(
+        obj,
+        what,
+        |k| arg::read(k, &format_args!("a layer of {what}")),
+        |_, v| read(v),
+    )
+}
 
 /// Conversion of algorithm results into Python objects.
 pub(crate) trait ToPy {

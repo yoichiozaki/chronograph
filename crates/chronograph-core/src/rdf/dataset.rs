@@ -249,7 +249,7 @@ fn relabel_term(t: &Term, names: &HashMap<Arc<str>, Arc<str>>) -> Term {
     }
 }
 
-fn for_each_blank_in_term(t: &Term, f: &mut dyn FnMut(&Arc<str>)) {
+pub(crate) fn for_each_blank_in_term(t: &Term, f: &mut dyn FnMut(&Arc<str>)) {
     match t {
         Term::BlankNode(b) => f(b.label_arc()),
         Term::Triple(tr) => {

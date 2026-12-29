@@ -1128,6 +1128,10 @@ Versioned knowledge graphs, live queries and exact optimization
   same ID. Unknown nodes in `relabel_nodes`, in the values of the assortativity coefficients and in the labels of the
   Weisfeiler–Lehman hashes raise `NodeNotFoundError`. A call that has been cancelled asks an iterator for no further item, and
   the hash of an empty graph takes no time, however many iterations it has (#782).
+- **Algorithms and their mappings**: two keys that mean the same node, edge or layer (a text and an object of a class that
+  inherits from `str`, say) are an `InvalidValueError`; their values were added up, or the last one won. Matchings may be any
+  mapping. `numeric_assortativity_coefficient` takes plain integers of any size, and a `LabelPropagationResult` has
+  `label(node)` (#828).
 - **Edge lists**: an item of `from_edges` that is a text, a `set` or a mapping is a `TypeError`; `"ab"` was the edge from `a`
   to `b`. The first wrong item is the one that the error is about. `default_weight` is checked also if no edge uses it, in
   `from_networkx` as well (#757).
@@ -1137,7 +1141,33 @@ Versioned knowledge graphs, live queries and exact optimization
   `linear_program` and `multicommodity_flow` refuse integers written as `"+5"`, `"01"` or `"-0"` (#774).
 - **Site and examples**: the Ontology Studio runs or commits any text of SPARQL, whichever example was chosen before. In
   `examples/constellation.py` a city has a distance to itself and to its antipode, and storms count the cities that were cut
-  off before. The playground does not animate if reduced motion is asked for (#775).
+  off before. The playground does not animate if reduced motion is asked for (#775). On the page *Side by side*, a slider goes
+  through the roads by keyboard, and nothing moves before somebody asks for it if reduced motion is wanted (#834).
+- **More of Cypher**: the functions `substring`, `left`, `right`, `replace`, `split`, `ltrim`, `rtrim`, `toBoolean`, `log10`, the
+  trigonometric functions, `pi` and `e`, the aggregates `stDev`, `stDevP`, `percentileDisc` and `percentileCont`, the operator
+  `^`, the numbers `.5`, `0x1F` and `0o17`, and `r:TYPE` as a test. The vendored part of the openCypher TCK has 1,337 scenarios now
+  instead of 637; 1,165 pass, and each of the others has its reason in a list (#839).
+- **A limit for the rows of a query**: `max_rows=` of `query`, `execute`, `standing_query` and `query_history` ends a query with
+  `LimitExceededError` once a step gives more rows, at the same point on every machine (#840).
+- **Readers of RDF say what they leave out**: JSON-LD and RDF/XML give no triple for some of what a document says, for example for a
+  name without a context. `rdf.parse`, `parse_dataset`, `load_into`, `append_into` and `canonicalize` take `dropped=`: a function
+  that gets each omission with its reason and position, or `"error"`. The command line warns. In WebAssembly `"dropped": "collect"`
+  (#843).
+- **WebAssembly has the indexes of the structure**: strong components, triangles, core numbers, maximum flows, minimum spanning
+  forests and dominator trees follow the versions (`index`, `index_at`, `index_read`), and `run` has `min_cost_flow` (#831).
+- **SPARQL updates take parameters**: `sparql.update(graph, text, params)` binds them in every operation, also in `INSERT DATA`
+  and `DELETE DATA` and as names of graphs, so nobody has to quote values. In Rust `UpdateOptions::bindings` (#841). `YEAR`,
+  `MONTH`, `DAY`, `TZ` and `TIMEZONE` answer for an `xsd:date`, too, and dates and times can be cast into each other; the
+  standard has an error there (#841).
+- **Ontology Studio**: the engine runs in a worker, so a long computation can be stopped, and the history is restored. SPARQL
+  queries can be watched like those in Cypher, *Over time* shows since when and until when each row of an answer was there, and
+  documents in all six formats can be imported and exported (#833).
+- **Static algorithms, second check**: without `top_nodes`, the smallest node of each component is on top in
+  `hopcroft_karp_matching` and `bipartite_vertex_cover`, as in `bipartite_sets`. `circulant_graph` takes any integer as an offset.
+  `minimum_node_cut(s, a, a)` says that the nodes must differ. `adamic_adar_index` raises `InvalidValueError` for a pair `(u, u)`
+  if `u` has a neighbor of degree 1, and gave `inf`. Empty sums are `0.0` and not `-0.0`. `simrank_similarity` needs memory for the
+  nodes with edges only. `center` and `periphery` need fewer searches. `find_cliques`, `all_simple_paths` and
+  `all_shortest_paths` raise `LimitExceededError` when there is no memory for the next answer (#827).
 - **SPARQL, second check**: `DELETE WHERE` keeps the condition of an empty `GRAPH` block. A long string ends at the first three
   quotes. A named graph exists if it has a triple, not if some edge has its name. The arguments of an unknown function are
   checked for variables that are not grouped, and the variables of a `SERVICE SILENT` stay in scope. `EXISTS` makes no triple
@@ -1151,6 +1181,10 @@ Versioned knowledge graphs, live queries and exact optimization
   a local variable no longer hides that a value is not grouped. Unknown names in `SKIP` and `LIMIT` are errors. In
   `CREATE (a {x: 1, x: null})` the last value counts. `SET r += {}` in a multigraph is a `GraphKindError` like any other `SET`
   of such a relationship. The error of a `DELETE` or `SET a:Label` with several wrong rows is that of the first row (#823).
+- **Standing Cypher queries** and `query_history` raise the errors that a fresh query raises for the properties of a pattern, also
+  where a pattern returns to a node, and when the graph gets the last edge that a trail needs. A change of an attribute counts
+  only for the kind of element that the query reads it from. The work of a query that is evaluated from scratch is counted,
+  too (#814).
 - **RDF, blank nodes**: a new blank node of an update or of `append_into` was lost if the graph had a node, not one of RDF,
   with an ID such as `_:new 1`. After a merge that left gaps in the numbers of equal blank nodes, an update or append closes
   those that concern its own blank nodes (#810).

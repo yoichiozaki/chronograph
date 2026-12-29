@@ -247,9 +247,16 @@ pub fn turan_graph(n: usize, r: usize) -> Result<Snapshot> {
 /// Circulant graph: node `i` joined to `i ± o (mod n)` for every offset `o` (an offset that is a
 /// multiple of `n` gives self-loops, as in NetworkX).
 pub fn circulant_graph(n: usize, offsets: &[usize]) -> Result<Snapshot> {
-    edges_fit(nodes(n)? as u128 * offsets.len() as u128)?;
-    let pairs = (0..n).flat_map(|i| offsets.iter().map(move |&o| (i, (i + o % n) % n)));
+    nodes(n)?;
+    let steps: BTreeSet<usize> = offsets.iter().map(|o| o % n.max(1)).collect();
+    edges_fit(n as u128 * steps.len() as u128)?;
+    let pairs = (0..n).flat_map(|i| steps.iter().map(move |&step| (i, stepped(i, step, n))));
     build(false, n, pairs, "circulant graph")
+}
+
+/// `(i + step) % n` for `i` and `step` below `n`. The sum need not fit the 32-bit `usize` of WebAssembly.
+fn stepped(i: usize, step: usize, n: usize) -> usize {
+    ((i as u64 + step as u64) % n as u64) as usize
 }
 
 /// `m x n` grid; node `"i,j"` for row `i` and column `j`.
@@ -1434,5 +1441,17 @@ mod tests {
                 assert_eq!(got, brute_force(&pos, radius), "radius {radius} on borders");
             }
         }
+    }
+
+    /// Such a graph has more nodes than a test can build.
+    #[test]
+    fn steps_around_a_circle_do_not_overflow_32_bits() {
+        let n = (1usize << 31) + 1;
+        assert_eq!(stepped(n - 1, n - 1, n), n - 2);
+        assert_eq!(stepped(1 << 31, 1, n), 0);
+        assert_eq!(stepped(2, 3, n), 5);
+        // Offsets with one remainder are one step.
+        let s = circulant_graph(5, &[1, 6, 11]).unwrap();
+        assert_eq!(s.edge_count(), 5);
     }
 }

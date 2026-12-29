@@ -1175,7 +1175,18 @@ class GeneratorTests(OracleCase):
             *(
                 (gen.circulant_graph(n, offsets), nx.circulant_graph(n, offsets))
                 for n in (0, 1, 3, 6)
-                for offsets in ([-1], [1, -1], [-2, 1], [-n], [n, -2 * n], [-n - 1], [2**64 - 1], [-(2**64)])
+                for offsets in (
+                    [-1],
+                    [1, -1],
+                    [-2, 1],
+                    [-n],
+                    [n, -2 * n],
+                    [-n - 1],
+                    [2**64 - 1],
+                    [-(2**64)],
+                    [2**128],
+                    [-(2**128)],
+                )
             ),
             (gen.ladder_graph(4), nx.ladder_graph(4)),
             (gen.circular_ladder_graph(4), nx.circular_ladder_graph(4)),
@@ -1378,7 +1389,90 @@ class CommunityErrorTests(unittest.TestCase):
             alg.is_isomorphic(gen.cycle_graph(3), gen.cycle_graph(3, directed=True))
 
 
+class Name(str):
+    def __eq__(self, other: object) -> bool:
+        return self is other
+
+    __hash__ = str.__hash__
+
+
 class MappingArgumentTests(unittest.TestCase):
+    def test_duplicate_node_keys(self) -> None:
+        s = cg.from_edges([("a", "b"), ("b", "c")], directed=False)
+        for a, other in (("a", Name("a")), (Name("a"), "a")):
+            values = {a: 1, other: 2, "b": 2, "c": 3}
+            for call in (
+                alg.attribute_assortativity_coefficient,
+                alg.is_proper_coloring,
+                alg.max_weight_clique,
+                alg.sweep_cut,
+                alg.harmonic_function,
+                alg.local_and_global_consistency,
+            ):
+                with self.subTest(call=call.__name__), self.assertRaises(cg.InvalidValueError):
+                    call(s, values)
+            for key in ("personalization", "nstart", "dangling"):
+                with self.assertRaises(cg.InvalidValueError):
+                    alg.personalized_pagerank(s, **{key: values})  # type: ignore[arg-type]
+            with self.assertRaises(cg.InvalidValueError):
+                alg.min_cost_flow(s, {a: -1, other: -1, "b": 2})
+            with self.assertRaises(cg.InvalidValueError):
+                alg.relabel_nodes(s, {a: "b", other: "c"})
+            with self.assertRaises(cg.InvalidValueError):
+                alg.weisfeiler_lehman_graph_hash(s, node_labels=values)
+            with self.assertRaises(cg.InvalidValueError):
+                alg.is_matching(s, {a: "b", other: "b"})
+
+    def test_numeric_keys_cannot_change_the_measurement_type(self) -> None:
+        s = cg.from_edges([("a", "b"), ("b", "c")], directed=False)
+        pair = [("a", 1), (Name("a"), 2.5)]
+        for order in (pair, pair[::-1]):
+            with self.assertRaises(cg.InvalidValueError):
+                alg.numeric_assortativity_coefficient(s, dict(order, b=2, c=3))
+        self.assertAlmostEqual(alg.numeric_assortativity_coefficient(s, {"a": 2.5, "b": 2, "c": 3}), -9 / 11)
+
+    def test_integer_differences_on_each_axis(self) -> None:
+        edge = cg.from_edges([("a", "b")], directed=False)
+        arcs = cg.from_edges([("a", "c"), ("b", "d")], directed=True)
+        for n in (10**400, 2**2200):
+            self.assertEqual(alg.numeric_assortativity_coefficient(edge, {"a": n, "b": n + 1}), -1.0)
+            self.assertEqual(alg.numeric_assortativity_coefficient(arcs, {"a": 0, "b": 1, "c": 0, "d": n}), 1.0)
+            with self.assertRaises(cg.LimitExceededError):
+                alg.numeric_assortativity_coefficient(edge, {"a": n, "b": 1.0})
+
+    def test_duplicate_layer_keys(self) -> None:
+        class Layer(int):
+            def __eq__(self, other: object) -> bool:
+                return self is other
+
+            __hash__ = int.__hash__
+
+        s = cg.from_edges([("a", "c"), ("b", "c")], directed=False)
+        layers = [(0, ["a"]), (Layer(0), ["b"]), (1, ["c"])]
+        for order in (layers, layers[::-1]):
+            with self.assertRaises(cg.InvalidValueError):
+                alg.multipartite_layout(s, dict(order))
+
+    def test_matching_mappings(self) -> None:
+        s = cg.from_edges([("a", "b")], directed=False)
+        for pairs in ({"a": "b"}, {"a": "b", "b": "a"}):
+            m = MappingProxyType(pairs)
+            self.assertTrue(alg.is_matching(s, m))
+            self.assertTrue(alg.is_maximal_matching(s, m))
+            self.assertTrue(alg.is_perfect_matching(s, m))
+            self.assertEqual(alg.bipartite_vertex_cover(s, m), alg.bipartite_vertex_cover(s, [("a", "b")]))
+        path = cg.from_edges([("a", "b"), ("b", "c")], directed=False)
+        self.assertFalse(alg.is_matching(path, MappingProxyType({"a": "b", "b": "c"})))
+
+    def test_label_nodes_and_values_are_text(self) -> None:
+        result = cg.LabelPropagationResult({Name("a"): Name("x"), Name("b"): Name("x")}, 1, True)
+        self.assertEqual(result.communities(), [["a", "b"]])
+        self.assertEqual(result.label(Name("a")), "x")
+        with self.assertRaises(cg.NodeNotFoundError):
+            result.label("missing")
+        with self.assertRaises(cg.InvalidValueError):
+            cg.LabelPropagationResult({Name("a"): "x", "a": "y"}, 1, True)
+
     def test_read_only_mappings_act_as_dicts(self) -> None:
         # The stubs take any Mapping; a read-only proxy must give the dict's result.
         s = cg.from_edges([("a", "b", 2), ("b", "c", 1), ("c", "d", 3), ("a", "d", 1)], directed=True)

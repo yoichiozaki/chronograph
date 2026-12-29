@@ -77,17 +77,18 @@ function fail(message) {
 }
 
 /** Tries all roads again, in a town of this size with the closed roads. */
-function begin(size = net.side) {
+function begin(size = net.side, paused = matchMedia("(prefers-reduced-motion: reduce)").matches) {
   if (net?.side !== size) [net, closed] = [town(size), []];
   run++;
   order = net.order.filter((road) => !closed.includes(road));
+  $("browse").max = order.length;
   for (const side of sides) {
     Object.assign(side, { done: 0, spent: 0, late: new Int32Array(order.length), lost: new Int32Array(order.length), delay: new Float64Array(order.length), seen: null });
     delete side.figure.dataset.done;
-    side.worker.postMessage({ type: "start", run, which: side.which, side: size, closed, wasm: ENGINE, go: !document.hidden });
+    side.worker.postMessage({ type: "start", run, which: side.which, side: size, closed, wasm: ENGINE, go: !paused && !document.hidden });
   }
   agreed = { roads: 0, wrong: 0 };
-  setState("running");
+  setState(paused ? "paused" : "running");
   $("verdict").textContent = "Both sides try the same roads, from the fire station outwards.";
   $("top").replaceChildren(Object.assign(document.createElement("li"), { textContent: "They are known as soon as one side is done." }));
   $("concerned").textContent = "";
@@ -216,7 +217,9 @@ function choose(road) {
   for (const button of $("top").querySelectorAll("button")) button.setAttribute("aria-pressed", String(Number(button.dataset.road) === road));
   $("close").hidden = road === null;
   $("road").textContent = road === null ? "Choose a road" : net.name(road);
-  $("effect").textContent = road === null ? "Click one on a map, or choose one from the list. Then close it for good: what matters most after that?" : "…";
+  $("browse").value = road === null ? 0 : order.indexOf(road) + 1;
+  $("browse").setAttribute("aria-valuetext", $("road").textContent);
+  $("effect").textContent = road === null ? "Use the arrow keys on the slider, click a road on a map, or choose one from the list. Then close it for good: what matters most after that?" : "…";
 }
 
 /** What the chosen road is about, as soon as one side has answered. */
@@ -378,7 +381,8 @@ $("go").onclick = () => {
   setState(pause ? "paused" : "running");
   tellWorkers(pause ? "stop" : "go");
 };
-$("again").onclick = () => begin();
+$("again").onclick = () => begin(net.side, false);
+$("browse").oninput = () => choose(order[$("browse").valueAsNumber - 1] ?? null);
 $("size").onchange = () => begin(Number($("size").value));
 $("close").onclick = () => {
   closed = [...closed, chosen];

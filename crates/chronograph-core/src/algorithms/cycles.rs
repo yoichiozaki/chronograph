@@ -7,7 +7,7 @@ use std::collections::BinaryHeap;
 use std::sync::Arc;
 
 use super::frozen::{Frozen, NONE};
-use super::{Edge, Path, check_dense, require_nodes, require_undirected, to_ids};
+use super::{Edge, Lists, Path, check_dense, require_nodes, require_undirected, to_ids};
 use crate::cancel::{self, Large, poll_by};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
@@ -877,7 +877,8 @@ pub fn eulerian_path(snapshot: &Snapshot, source: Option<&str>) -> Result<Vec<Ed
 /// Every simple path from `source` to any of `targets` with at most `cutoff` edges (default
 /// `n - 1`), in depth-first order with neighbors in ID order (NetworkX's order). A path to a
 /// target continues past it only while other targets remain; `[source]` is reported when
-/// `source` is a target. The number of paths can grow exponentially.
+/// `source` is a target. The number of paths can grow exponentially; `LimitExceeded` when there is
+/// no memory for the next one.
 ///
 /// A path continues through a neighbor only if a target off the path stays within the remaining
 /// edges without revisiting the path (checked by reusable backward searches), so every partial
@@ -903,13 +904,13 @@ pub fn all_simple_paths(
     if target_list.is_empty() {
         return Ok(Vec::new());
     }
-    let mut out = Large::new(Vec::new());
+    let mut out = Lists::new("simple paths");
     if is_target[s] {
-        out.push(vec![g.id(s)]);
+        out.push(vec![g.id(s)])?;
     }
     let mut visited_targets = usize::from(is_target[s]);
     if cutoff == 0 || visited_targets == target_list.len() {
-        return Ok(out.into_inner());
+        return Ok(out.lists.into_inner());
     }
     let mut on_path = vec![false; n];
     let mut path = vec![s];
@@ -949,7 +950,7 @@ pub fn all_simple_paths(
         if is_target[u] {
             let mut p = to_ids(&g, path.iter().copied());
             p.push(g.id(u));
-            out.push(p);
+            out.push(p)?;
         }
         if deeper {
             on_path[u] = true;
@@ -971,7 +972,7 @@ pub fn all_simple_paths(
             frames.push((start, start));
         }
     }
-    Ok(out.into_inner())
+    Ok(out.lists.into_inner())
 }
 
 /// The reachability checks of [`all_simple_paths`], with marks stamped per search.

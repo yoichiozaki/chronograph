@@ -272,19 +272,19 @@ export class Chronograph {
   }
   /** The `columns` and `rows` of the result. In the rows a node is its ID, a string like any other, and a
    * relationship `[u, v]`; `kinds` says for each column whether it holds these: "node", "relationship"
-   * or null. */
-  query(snapshot, query, params = {}) {
-    return this.call("query", { snapshot, query, params });
+   * or null. `max_rows` bounds each step here, in `queryHistory` and in `execute`. */
+  query(snapshot, query, params = {}, max_rows) {
+    return this.call("query", { snapshot, query, params, max_rows });
   }
   /** The rows that `query` has had along the history of `snapshot`, from the version `since` (its
    * beginning if omitted): `spans`, each with its `row`, the version `since` which it is there and the
    * version `until` which it was (null if it still is), and their times. */
-  queryHistory(snapshot, query, params = {}, since) {
-    return this.call("query_history", { snapshot, query, params, since });
+  queryHistory(snapshot, query, params = {}, since, max_rows) {
+    return this.call("query_history", { snapshot, query, params, since, max_rows });
   }
   /** The new version, with what `query` returns for the statement and with `counters` of its changes. */
-  execute(parent, query, params = {}, message = "", timestamp) {
-    return this.call("execute", { parent, query, params, message, timestamp });
+  execute(parent, query, params = {}, message = "", timestamp, max_rows) {
+    return this.call("execute", { parent, query, params, message, timestamp, max_rows });
   }
   run(snapshot, algorithm, args = {}) {
     return this.call("run", { snapshot, algorithm, args });

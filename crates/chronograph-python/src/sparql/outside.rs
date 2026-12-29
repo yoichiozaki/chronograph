@@ -16,18 +16,42 @@ use pyo3::types::PyTuple;
 
 use crate::{PySnapshot, cancel};
 
+/// The last exception of the functions of one call, and the error that stands for it in the core.
+#[derive(Clone, Default)]
+pub(super) struct Kept(Arc<Mutex<Option<(core::Error, PyErr)>>>);
+
+impl Kept {
+    fn keep(&self, error: core::Error, exception: PyErr) {
+        let mut kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let before = kept.replace((error, exception));
+        // (Letting go of an exception can run code of the program.)
+        drop(kept);
+        drop(before);
+    }
+
+    /// The exception for an error of the call: that of a function if it is the reason.
+    pub(super) fn raised(
+        &self,
+        e: core::Error,
+        other: impl FnOnce(core::Error) -> PyErr,
+    ) -> PyErr {
+        let kept = self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+        match kept {
+            Some((error, exception)) if error == e => exception,
+            _ => other(e),
+        }
+    }
+}
+
 pub(super) struct Outside {
     function: Py<PyAny>,
-    /// The last exception of the function, and the error that stands for it in the core.
-    exception: Mutex<Option<(core::Error, PyErr)>>,
+    kept: Kept,
 }
 
 impl Outside {
-    pub(super) fn new(function: Py<PyAny>) -> Arc<Outside> {
-        Arc::new(Outside {
-            function,
-            exception: Mutex::new(None),
-        })
+    pub(super) fn new(function: Py<PyAny>, kept: &Kept) -> Arc<Outside> {
+        let kept = kept.clone();
+        Arc::new(Outside { function, kept })
     }
 
     /// Calls the function and reads what it returns. `SILENT` is for what goes wrong outside: it does not
@@ -58,40 +82,10 @@ impl Outside {
             } else {
                 core::Error::Cancelled { timed_out: false }
             };
-            self.keep(error.clone(), e);
+            self.kept.keep(error.clone(), e);
             Ok(Err(error))
         });
         answer.unwrap_or_else(|_| unreachable!("the exception is in the answer"))
-    }
-
-    fn keep(&self, error: core::Error, exception: PyErr) {
-        let mut kept = self
-            .exception
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let before = kept.replace((error, exception));
-        // (Letting go of an exception can run code of the program.)
-        drop(kept);
-        drop(before);
-    }
-}
-
-/// The exception for an error of a call that had `outside`: that of the function if it is the reason.
-pub(super) fn raised(
-    outside: Option<&Outside>,
-    e: core::Error,
-    other: impl FnOnce(core::Error) -> PyErr,
-) -> PyErr {
-    let kept = outside.and_then(|outside| {
-        let mut kept = outside
-            .exception
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        kept.take()
-    });
-    match kept {
-        Some((error, exception)) if error == e => exception,
-        _ => other(e),
     }
 }
 
@@ -150,7 +144,7 @@ pub(super) fn loader(outside: &Arc<Outside>) -> Loader {
         };
         dataset.map(Document::Dataset).inspect_err(|e| {
             if matches!(e, core::Error::RdfSyntax { .. }) {
-                outside.keep(e.clone(), crate::rdf::rdf_err(e.clone()));
+                outside.kept.keep(e.clone(), crate::rdf::rdf_err(e.clone()));
             }
         })
     })

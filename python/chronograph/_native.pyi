@@ -1355,13 +1355,17 @@ def _float_from_bits(bits: int) -> float: ...
 def _open_repository(path: str | os.PathLike[str], lock_timeout: FloatInput) -> Repository: ...
 def _open_remote_repository(url: str, token: str | None, timeout: FloatInput) -> RemoteRepository: ...
 def _query(
-    snapshot: Snapshot, text: str, params: Mapping[str, AttrInput | None] | None = None
+    snapshot: Snapshot,
+    text: str,
+    params: Mapping[str, AttrInput | None] | None = None,
+    max_rows: SupportsIndex | None = None,
 ) -> tuple[list[str], list[tuple[AttrValue | None, ...]]]: ...
 def _execute(
     graph: Graph,
     text: str,
     params: Mapping[str, AttrInput | None] | None,
     result: Callable[[list[str], list[tuple[AttrValue | None, ...]], dict[str, int]], _T],
+    max_rows: SupportsIndex | None = None,
 ) -> _T: ...
 def _watched(items: Iterable[_T]) -> Iterator[_T]: ...
 
@@ -1445,6 +1449,7 @@ def _standing_query(
     text: str,
     params: Mapping[str, AttrInput | None] | None = None,
     policy: Policy = "conservative",
+    max_rows: SupportsIndex | None = None,
 ) -> _StandingQuery: ...
 
 # (The columns, the rows, for each of them the versions and times since and until which it was there, and the stats.)
@@ -1460,6 +1465,7 @@ def _query_history(
     text: str,
     params: Mapping[str, AttrInput | None] | None = None,
     since: str | None = None,
+    max_rows: SupportsIndex | None = None,
 ) -> _QueryHistory: ...
 
 # RDF interchange (wrapped by chronograph.rdf).
@@ -1473,12 +1479,16 @@ def _rdf_parse(
     message: str = "",
     work_limit: SupportsIndex | None = None,
     ld: tuple[list[tuple[str, str]], str | None, str | None] | None = None,
+    *,
+    dropped: Literal["ignore", "error"] | Callable[[dict[str, str | int]], object],
 ) -> Snapshot: ...
 def _rdf_parse_quads(
     data: str | Buffer,
     format: str,
     base: str | None = None,
     ld: tuple[list[tuple[str, str]], str | None, str | None] | None = None,
+    *,
+    dropped: Literal["ignore", "error"] | Callable[[dict[str, str | int]], object],
 ) -> list[tuple[str, str, str, str | None]]: ...
 def _rdf_load_into(
     graph: Graph,
@@ -1487,6 +1497,8 @@ def _rdf_load_into(
     base: str | None = None,
     work_limit: SupportsIndex | None = None,
     ld: tuple[list[tuple[str, str]], str | None, str | None] | None = None,
+    *,
+    dropped: Literal["ignore", "error"] | Callable[[dict[str, str | int]], object],
 ) -> None: ...
 def _rdf_append_into(
     graph: Graph,
@@ -1495,6 +1507,8 @@ def _rdf_append_into(
     base: str | None = None,
     work_limit: SupportsIndex | None = None,
     ld: tuple[list[tuple[str, str]], str | None, str | None] | None = None,
+    *,
+    dropped: Literal["ignore", "error"] | Callable[[dict[str, str | int]], object],
 ) -> None: ...
 def _rdf_serialize(
     snapshot: Snapshot,
@@ -1509,6 +1523,8 @@ def _rdf_canonicalize(
     hash: str = "sha256",
     work_limit: SupportsIndex | None = None,
     ld: tuple[list[tuple[str, str]], str | None, str | None] | None = None,
+    *,
+    dropped: Literal["ignore", "error"] | Callable[[dict[str, str | int]], object],
 ) -> str: ...
 def _rdf_graphs(snapshot: Snapshot) -> list[str]: ...
 def _rdf_quads(
@@ -1805,11 +1821,13 @@ def _sparql_solutions(variables: Sequence[str], rows: Sequence[Sequence[str | No
 def _sparql_update(
     graph: Graph,
     text: str,
+    bindings: Sequence[tuple[str, str]] = ...,
     base: str | None = None,
     now: str | None = None,
     seed: SupportsIndex = 0,
     max_solutions: SupportsIndex | None = None,
     load: Callable[[str], object] | None = None,
+    service: Callable[[str, str], object] | None = None,
 ) -> tuple[int, int, int]: ...
 
 # Algorithm library (re-exported by chronograph.algorithms).
@@ -2258,9 +2276,9 @@ def max_weight_matching(snapshot: Snapshot, *, maxcardinality: bool = False, wei
 def min_weight_matching(snapshot: Snapshot, *, weighted: bool = True) -> list[Edge]: ...
 def maximal_matching(snapshot: Snapshot) -> list[Edge]: ...
 def min_edge_cover(snapshot: Snapshot) -> list[Edge]: ...
-def is_matching(snapshot: Snapshot, matching: Iterable[tuple[str, str]] | dict[str, str]) -> bool: ...
-def is_maximal_matching(snapshot: Snapshot, matching: Iterable[tuple[str, str]] | dict[str, str]) -> bool: ...
-def is_perfect_matching(snapshot: Snapshot, matching: Iterable[tuple[str, str]] | dict[str, str]) -> bool: ...
+def is_matching(snapshot: Snapshot, matching: Iterable[tuple[str, str]] | Mapping[str, str]) -> bool: ...
+def is_maximal_matching(snapshot: Snapshot, matching: Iterable[tuple[str, str]] | Mapping[str, str]) -> bool: ...
+def is_perfect_matching(snapshot: Snapshot, matching: Iterable[tuple[str, str]] | Mapping[str, str]) -> bool: ...
 
 # Bipartite graphs
 def is_bipartite(snapshot: Snapshot) -> bool: ...
@@ -2269,7 +2287,7 @@ def is_bipartite_node_set(snapshot: Snapshot, nodes: Iterable[str]) -> bool: ...
 def bipartite_sets(snapshot: Snapshot, top_nodes: Iterable[str] | None = None) -> tuple[list[str], list[str]]: ...
 def hopcroft_karp_matching(snapshot: Snapshot, top_nodes: Iterable[str] | None = None) -> list[Edge]: ...
 def bipartite_vertex_cover(
-    snapshot: Snapshot, matching: Iterable[tuple[str, str]] | dict[str, str], top_nodes: Iterable[str] | None = None
+    snapshot: Snapshot, matching: Iterable[tuple[str, str]] | Mapping[str, str], top_nodes: Iterable[str] | None = None
 ) -> list[str]: ...
 def minimum_weight_full_matching(
     snapshot: Snapshot, top_nodes: Iterable[str] | None = None, *, weighted: bool = True
@@ -2748,7 +2766,9 @@ def tutte_polynomial(snapshot: Snapshot) -> dict[tuple[int, int], int]: ...
 def chromatic_polynomial(snapshot: Snapshot) -> list[int]: ...
 def communicability_betweenness_centrality(snapshot: Snapshot) -> dict[str, float]: ...
 def markov_blanket(snapshot: Snapshot, node: str) -> list[str]: ...
-def max_weight_clique(snapshot: Snapshot, weights: Mapping[str, int] | None = None) -> tuple[list[str], int]: ...
+def max_weight_clique(
+    snapshot: Snapshot, weights: Mapping[str, SupportsIndex] | None = None
+) -> tuple[list[str], int]: ...
 def linear_sum_assignment(
     cost: Sequence[Sequence[FloatInput]], *, maximize: bool = False
 ) -> tuple[list[int], list[int]]: ...

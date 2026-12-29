@@ -200,6 +200,10 @@ impl<'a> Args<'a> {
         self.int(key, "an unsigned 64-bit integer")
     }
 
+    pub(crate) fn opt_u64(&self, key: &str) -> Result<Option<u64>, ApiError> {
+        self.opt_int(key, "an unsigned 64-bit integer")
+    }
+
     pub(crate) fn i64(&self, key: &str) -> Result<i64, ApiError> {
         self.int(key, "a signed 64-bit integer")
     }
@@ -227,9 +231,7 @@ impl<'a> Args<'a> {
     }
 
     pub(crate) fn u64_or(&self, key: &str, default: u64) -> Result<u64, ApiError> {
-        Ok(self
-            .opt_int(key, "an unsigned 64-bit integer")?
-            .unwrap_or(default))
+        Ok(self.opt_u64(key)?.unwrap_or(default))
     }
 
     pub(crate) fn opt_u128(&self, key: &str) -> Result<Option<u128>, ApiError> {
@@ -324,6 +326,47 @@ impl<'a> Args<'a> {
                 .map(Some),
             None => Err(mistyped(&field, "an object of numbers", j)),
         }
+    }
+
+    /// An object mapping node IDs to integers (required).
+    pub(crate) fn integers(&self, key: &str) -> Result<Vec<(&'a str, i128)>, ApiError> {
+        let j = self.req(key)?;
+        let field = self.field(key);
+        dict(j)
+            .ok_or_else(|| mistyped(&field, "an object of integers", j))?
+            .iter()
+            .map(|(k, v)| Ok((k.as_str(), read_int(v, &format!("{field}.{k}"))?)))
+            .collect()
+    }
+
+    /// Numbers of edges: an array of `[u, v, unsigned integer]`, empty if absent.
+    pub(crate) fn edge_numbers(
+        &self,
+        key: &str,
+    ) -> Result<Vec<(&'a str, &'a str, u128)>, ApiError> {
+        let Some(j) = self.opt(key) else {
+            return Ok(Vec::new());
+        };
+        let field = self.field(key);
+        let bad = || ApiError::request(format!("{field} must be an array of [u, v, integer]"));
+        let Json::Arr(items) = j else {
+            return Err(bad());
+        };
+        items
+            .iter()
+            .enumerate()
+            .map(|(i, item)| match item {
+                Json::Arr(parts) => match &parts[..] {
+                    [Json::Str(u), Json::Str(v), n] => Ok((
+                        u.as_str(),
+                        v.as_str(),
+                        read_u128(n, &format!("{field}[{i}]"))?,
+                    )),
+                    _ => Err(bad()),
+                },
+                _ => Err(bad()),
+            })
+            .collect()
     }
 
     /// An object mapping node IDs to strings.

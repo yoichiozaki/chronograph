@@ -16,6 +16,32 @@ use proptest::test_runner::{Config, RngSeed, TestCaseError, TestRunner};
 
 const EX: &str = "http://example.org/";
 
+#[test]
+fn dropped_xml_properties_are_bounded_and_can_abort_an_import() {
+    let text = format!(
+        "<rdf:Description xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" xmlns:e=\"urn:e:\">\r\n{}</rdf:Description>",
+        "<e:p rdf:parseType=\"Triple\"/>\n".repeat(103)
+    );
+    let dropped = rdf::Dropped::default();
+    let mut options = ParseOptions {
+        dropped: Some(dropped.clone()),
+        ..ParseOptions::default()
+    };
+    let data = options.parse_dataset(&text, Format::RdfXml).unwrap();
+    assert!(data.quads().is_empty());
+    assert_eq!(dropped.count(), 103);
+    assert_eq!(dropped.entries().len(), 100);
+    assert_eq!(dropped.entries()[99].line, 101);
+    options.dropped = Some(rdf::Dropped::error());
+    let mut graph = Graph::new_multi(true);
+    let error = rdf::append_into(&mut graph, &text, Format::RdfXml, &options).unwrap_err();
+    assert!(
+        matches!(error, Error::RdfSyntax { line: 2, column: 6, offset, .. }
+        if offset == text.find("rdf:parseType").unwrap())
+    );
+    assert_eq!(graph.node_count(), 0);
+}
+
 fn parse(doc: &str, format: Format) -> Snapshot {
     rdf::parse(doc, format, &ParseOptions::default(), "").unwrap_or_else(|e| panic!("{e}\n{doc}"))
 }
@@ -745,7 +771,7 @@ fn appended_documents_have_their_own_base_and_prefixes() {
     ] {
         let options = ParseOptions {
             base: Some(base.into()),
-            work_limit: None,
+            ..ParseOptions::default()
         };
         let doc = format!("PREFIX : <{prefix}>\n<doc> :p <#x> , _:b .");
         rdf::append_into(&mut g, &doc, Format::Turtle, &options).unwrap();
@@ -825,8 +851,8 @@ fn failed_appends_change_nothing() {
         .map(|(i, j)| format!("_:n{i} <urn:p> _:n{j} .\n"))
         .collect();
     let limited = ParseOptions {
-        base: None,
         work_limit: Some(50),
+        ..ParseOptions::default()
     };
     let mut g = pending();
     let e = rdf::append_into(&mut g, &clique, Format::NTriples, &limited).unwrap_err();
@@ -1161,15 +1187,15 @@ fn poison_datasets_stop_at_the_work_limit() {
     };
     assert!(rdf::parse(&chain(100), Format::NTriples, &ParseOptions::default(), "").is_ok());
     let limited = ParseOptions {
-        base: None,
         work_limit: Some(100_000),
+        ..ParseOptions::default()
     };
     let e = rdf::parse(&chain(3000), Format::NTriples, &limited, "").unwrap_err();
     assert!(matches!(e, Error::LimitExceeded(_)), "{e}");
     let small = "_:a <http://ex/p> _:b .\n_:b <http://ex/p> _:a .\n";
     let tight = ParseOptions {
-        base: None,
         work_limit: Some(1),
+        ..ParseOptions::default()
     };
     assert!(rdf::parse(small, Format::NTriples, &tight, "").is_err());
     assert!(rdf::parse(small, Format::NTriples, &ParseOptions::default(), "").is_ok());
@@ -1837,7 +1863,7 @@ fn random_bytes_never_panic() {
                     format,
                     &ParseOptions {
                         base: Some("http://b/".into()),
-                        work_limit: None,
+                        ..ParseOptions::default()
                     },
                     "",
                 );
@@ -1848,7 +1874,7 @@ fn random_bytes_never_panic() {
                 format,
                 &ParseOptions {
                     base: Some("http://b/".into()),
-                    work_limit: None,
+                    ..ParseOptions::default()
                 },
                 "",
             );

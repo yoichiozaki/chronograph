@@ -316,6 +316,13 @@ date-times and dates: `xsd:string("2022-01-01T24:00:00+00:00"^^xsd:dateTime)` is
 an error. `SUBSTR` adds its start and its length exactly if they are integers or decimals, and as doubles
 if one of them is an `xsd:float` or an `xsd:double`.
 
+As an extension to SPARQL (section 17.3.1), `YEAR`, `MONTH`, `DAY`, `TZ` and `TIMEZONE` also
+accept `xsd:date`. Without a time zone, `TZ` gives `""` and `TIMEZONE` is an error. `HOURS`,
+`MINUTES` and `SECONDS` are always errors on a date. The casts `xsd:date` and `xsd:dateTime`
+accept strings in the respective formats and convert between dates and date-times as in XPath:
+one drops the time, the other adds midnight, both keeping the time zone if present. For example,
+`xsd:dateTime("2024-02-29+09:00"^^xsd:date)` gives `"2024-02-29T00:00:00+09:00"^^xsd:dateTime`.
+
 `?x IN (a, b)` is `?x = a || ?x = b`, and `NOT IN` is its negation. Constants in the list are
 looked up, so a long list costs a solution hardly more than a short one. Errors in
 expressions follow the specification: a `FILTER` that raises one rejects the solution, `BIND`
@@ -519,7 +526,7 @@ assert [(span.since_time, span.until_time) for span in held.spans] == [(2024, 20
 
 ## Updates
 
-`sparql.update(graph, text, *, base=None, now=None, seed=0, max_solutions=None)` applies an
+`sparql.update(graph, text, params=None, *, base=None, now=None, seed=0, max_solutions=None)` applies an
 update request to a workspace (a directed multigraph) and returns an `UpdateResult` with the
 number of `operations` and the quads (triples in a graph) `deleted` and `inserted`: those that
 each operation removed from the dataset and added to it, summed over the operations. A quad that
@@ -530,13 +537,25 @@ Each operation sees the workspace as the operations before it left it, and withi
 applied, then every insertion. `BASE` and `PREFIX` hold for the operations after them, until they
 are declared again: `<x>` and `IRI("x")` in one operation are the same IRI.
 
+`params` takes the same names and values as for `sparql.query` (`UpdateOptions.bindings` in Rust).
+Each operation starts with the same bindings. They are available in templates and in the outermost
+`WHERE` group, not inside a `SELECT` subquery, whose results join with the bindings as in a query.
+Unused names are allowed. `BASE`, `PREFIX` and `seed` do not change a parameter's value.
+
+In `INSERT DATA` and `DELETE DATA` only variables supplied as parameters are allowed. A blank node
+in a parameter, even inside a triple term, refers to the workspace node with that label at the
+start of the request. It stays the same node even if an operation changes its label.
+A parameter can also name a graph, including after `WITH`, `USING` or
+`CREATE GRAPH`. A graph parameter must be an IRI; otherwise the error points to the variable.
+
 ```python
 g = v1.branch()
 result = sparql.update(
     g,
     f"""PREFIX : <{EX}>
     DELETE {{ ?p :age ?a }} INSERT {{ ?p :age ?b }} WHERE {{ ?p :age ?a BIND(?a + 1 AS ?b) }} ;
-    INSERT DATA {{ GRAPH :people {{ :dave :knows :alice }} }}""",
+    INSERT DATA {{ GRAPH ?people {{ ?person :knows :alice }} }}""",
+    {"people": EX + "people", "person": EX + "dave"},
 )
 assert result == sparql.UpdateResult(operations=2, deleted=3, inserted=4)
 v2 = g.commit("a year later")

@@ -389,6 +389,41 @@ const unlabelled = (annotations) => sorted(annotations.map((says) => sorted(says
 /** A studio without any data. */
 const bare = () => new Studio(cg, { manifest: { ...m, reference: [] }, texts: Object.fromEntries(Object.keys(bundle.texts).map((name) => [name, ""])) }).run();
 
+for (const query of ["SELECT ?s { ?s <urn:p> <urn:o> }", "ASK { ?s <urn:p> <urn:o> }"]) check(`feed and spans agree with fresh answers: ${query}`, () => {
+  const own = bare();
+  const watch = own.startWatch("main", query, {}, "sparql");
+  const triple = "<urn:s> <urn:p> <urn:o>";
+  const versions = [own.head(), ...["INSERT", "DELETE", "INSERT"].map((op) => own.update("sparql", "main", `${op} DATA { ${triple} }`))];
+  const history = own.queryHistory("sparql", own.head().version, query);
+  const cypher = own.queryHistory("cypher", own.head().version, "MATCH (n) WHERE id(n) = 'urn:s' RETURN id(n)");
+  const present = (past, i) => past.spans.filter(({ since, until }) =>
+    own.order.indexOf(since) <= i && (until === null || own.order.indexOf(until) > i)).map(({ row }) => row);
+  let previous = [];
+  for (const [i, { version }] of versions.entries()) {
+    const answer = own.query("sparql", version, query).rows;
+    const rows = query.startsWith("ASK") ? (answer[0][0] ? [[]] : []) : answer;
+    assert.deepEqual(present(history, own.order.indexOf(version)), rows);
+    assert.deepEqual(present(cypher, own.order.indexOf(version)), rows.length ? [["urn:s"]] : []);
+    if (i) {
+      const event = watch.feed[i - 1];
+      assert.deepEqual(event.added, rows);
+      assert.deepEqual(event.removed, previous);
+      assert.ok(event.mode && Object.hasOwn(event.stats, "reason"));
+    }
+    previous = rows;
+  }
+});
+
+for (const format of ["rdfxml", "jsonld"]) check(`${format} adds the exported triples to a branch`, () => {
+  const own = bare();
+  own.update("sparql", "main", 'INSERT DATA { <urn:s> <urn:p> "hello"@en }');
+  const { data } = own.exportText(own.head().version, format);
+  const other = bare();
+  other.update("sparql", "main", 'INSERT DATA { <urn:t> <urn:p> "before" }');
+  const imported = other.importText("main", data, format);
+  assert.deepEqual(other.query("sparql", imported.version, "SELECT ?o { ?s <urn:p> ?o } ORDER BY ?s").rows, [['"hello"@en'], ['"before"']]);
+});
+
 check("a value is the same whether an edge holds it or a triple", () => {
   const doubles = ["0.0E0", "-0.0E0", "1.0E0", "9.0E-1", "2.5E-1", "1.0E21", "1.0E-7", "1.2345678901234567E-300", "5.0E-324", "1.7976931348623157E308", "INF", "-INF", "NaN", "0.9", "9.0e-1", "09.0E-1", "+1.0E0", "1E0", "x", ""];
   const integers = ["0", "-1", "9007199254740991", "9007199254740992", "9223372036854775807", "-9223372036854775808", "9223372036854775808", "-0", "+1", "01", " 1", ""];

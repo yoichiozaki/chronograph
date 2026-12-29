@@ -7,6 +7,7 @@
 //! the next operator one at a time, and a `LIMIT` that is reached stops the operators before it;
 //! the other projections and the clauses that change the graph collect every row first.
 
+use std::cell::Cell;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::Range;
@@ -27,7 +28,7 @@ use super::syntax::{
 use super::update::WriteOp;
 use super::value::{Key, Slots, V, err, truth};
 use super::view::{GraphView, StateView};
-use super::{ColumnKind, QueryResult};
+use super::{ColumnKind, QueryOptions, QueryResult};
 use crate::attrs::{Attrs, Value};
 use crate::cancel::{self, Large, Ticker};
 use crate::error::{Error, Result};
@@ -145,6 +146,7 @@ impl<'n> Names<'n> {
 
 /// A planned statement.
 pub(crate) struct Program<'q> {
+    pub(crate) options: QueryOptions,
     pub(crate) parts: Vec<Plan<'q>>,
     pub(crate) union_all: bool,
     /// The columns of the result (empty for a statement without `RETURN`).
@@ -157,6 +159,8 @@ pub(crate) struct Program<'q> {
     pub(crate) lists: Arc<Lists>,
     /// Those that came with the last rows.
     pub(crate) recent: Recent,
+    /// How many candidate nodes and edges its matchers examined.
+    pub(crate) work: Cell<u64>,
 }
 
 /// A planned subquery: the outer variables it reads, with their slots in its first segment.
@@ -632,6 +636,7 @@ pub(crate) fn plan<'q>(
         }
     }
     Ok(Program {
+        options: QueryOptions::default(),
         parts,
         union_all: stmt.union_all,
         columns: columns.unwrap_or_default(),
@@ -639,6 +644,7 @@ pub(crate) fn plan<'q>(
         subs,
         lists: Arc::new(Lists::new(stmt.lists, params)),
         recent: Recent::new(stmt.lists),
+        work: Cell::new(0),
     })
 }
 
@@ -1110,7 +1116,7 @@ enum Stage<'s, 'a, 'q, G: GraphView + 'a> {
 
 impl<G: GraphView> Stage<'_, '_, '_, G> {
     /// Puts the next row into `row`; without another one, `row` is the row received.
-    fn next(&mut self, row: &mut Row) -> Result<bool> {
+    fn next(&mut self, row: &mut Row, paths: &mut Vec<u64>) -> Result<bool> {
         match self {
             Stage::Match {
                 matcher,
@@ -1121,7 +1127,7 @@ impl<G: GraphView> Stage<'_, '_, '_, G> {
                     row[slots.clone()].fill(None);
                     return Ok(false);
                 }
-                if matcher.next(row)? {
+                if matcher.next(row, paths)? {
                     *unmatched = None;
                     return Ok(true);
                 }
@@ -1145,6 +1151,14 @@ impl<G: GraphView> Stage<'_, '_, '_, G> {
     }
 }
 
+#[derive(Default)]
+struct Page {
+    skip: usize,
+    taken: u64,
+    /// Paths yielded by each variable-length step, across all input rows.
+    paths: Vec<u64>,
+}
+
 /// Moves rows of one segment through the streaming operators `start..end` of a plan (`end` is
 /// the first operator that needs every row, or the end of the plan).
 struct Stream<'s, 'a, 'q, G> {
@@ -1152,8 +1166,9 @@ struct Stream<'s, 'a, 'q, G> {
     plan: &'s Plan<'q>,
     start: usize,
     end: usize,
-    /// Per operator from `start`, for projections: rows still to skip, and rows taken so far.
-    pages: Vec<(usize, usize)>,
+    options: QueryOptions,
+    result_clause: &'static str,
+    pages: Vec<Page>,
     /// Rows that reached `end`.
     out: Large<Vec<Row>>,
     /// The values of a streamed final `RETURN`.
@@ -1190,10 +1205,22 @@ impl<'s, 'a, 'q, G: GraphView> Stream<'s, 'a, 'q, G> {
             }
             // The last operator that has another row goes on.
             loop {
-                let Some(stage) = stages.last_mut() else {
+                let Some(i) = stages.len().checked_sub(1) else {
                     return Ok(Flow::Continue);
                 };
-                if stage.next(&mut row)? {
+                let stage = &mut stages[i];
+                let page = &mut self.pages[i];
+                if stage.next(&mut row, &mut page.paths)? {
+                    // Projections already count their page in open_project.
+                    if self.options.max_rows.is_some() && !matches!(stage, Stage::Project { .. }) {
+                        page.taken += 1;
+                        let clause = match &self.plan.ops[self.start + i] {
+                            Op::Match(m) if m.optional => "OPTIONAL MATCH",
+                            Op::Match(_) => "MATCH",
+                            _ => "UNWIND",
+                        };
+                        self.options.check(page.taken, clause)?;
+                    }
                     break;
                 }
                 if let Some(Stage::Project { last: true, .. }) = stages.pop() {
@@ -1260,16 +1287,16 @@ impl<'s, 'a, 'q, G: GraphView> Stream<'s, 'a, 'q, G> {
         row: &Row,
         stages: &mut Vec<Stage<'s, 'a, 'q, G>>,
     ) -> Result<Flow> {
-        let (skip, taken) = &mut self.pages[i - self.start];
+        let Page { skip, taken, .. } = &mut self.pages[i - self.start];
         if *skip > 0 {
             *skip -= 1;
             return Ok(Flow::Continue);
         }
-        if p.page.1.is_some_and(|limit| *taken >= limit) {
+        if p.page.1.is_some_and(|limit| *taken >= limit as u64) {
             return Ok(Flow::Stop);
         }
         *taken += 1;
-        let last = p.page.1.is_some_and(|limit| *taken >= limit);
+        let last = p.page.1.is_some_and(|limit| *taken >= limit as u64);
         let done = if last { Flow::Stop } else { Flow::Continue };
         #[cfg(test)]
         if p.next.is_none() {
@@ -1280,9 +1307,12 @@ impl<'s, 'a, 'q, G: GraphView> Stream<'s, 'a, 'q, G> {
             return Ok(done);
         };
         let Some(next) = p.next else {
+            self.options
+                .check(self.results.len() as u64 + 1, self.result_clause)?;
             self.results.push(values);
             return Ok(if self.first_only { Flow::Stop } else { done });
         };
+        self.options.check(*taken, "WITH")?;
         stages.push(Stage::Project {
             other: into_row(values, self.plan.layouts[next].width()),
             given: false,
@@ -1345,6 +1375,12 @@ pub(crate) fn run_reads<G: GraphView>(
     first_only: bool,
 ) -> Result<(usize, Vec<Row>)> {
     let ticker = Ticker::new();
+    let options = cx.program.expect("planned statement").options;
+    let result_clause = if results.is_empty() {
+        "RETURN"
+    } else {
+        "UNION"
+    };
     loop {
         let end = plan.ops[start..]
             .iter()
@@ -1356,9 +1392,12 @@ pub(crate) fn run_reads<G: GraphView>(
             .any(|op| matches!(op, Op::Project(p) if p.page.1 == Some(0)));
         let pages = plan.ops[start..end]
             .iter()
-            .map(|op| match op {
-                Op::Project(p) => (p.page.0, 0),
-                _ => (0, 0),
+            .map(|op| Page {
+                skip: match op {
+                    Op::Project(p) => p.page.0,
+                    _ => 0,
+                },
+                ..Page::default()
             })
             .collect();
         let mut stream = Stream {
@@ -1366,6 +1405,8 @@ pub(crate) fn run_reads<G: GraphView>(
             plan,
             start,
             end,
+            options,
+            result_clause,
             pages,
             out: Large::new(Vec::new()),
             results,
@@ -1386,13 +1427,29 @@ pub(crate) fn run_reads<G: GraphView>(
         }
         match &plan.ops[end] {
             Op::Project(p) => {
-                let values = finish_projection(cx, plan, p, reached)?;
+                // The preceding operator already bounded the collection as it grew.
+                // A leading projection can also receive the implicit unit row.
+                let clause = if p.aggregating {
+                    if p.next.is_some() {
+                        "WITH aggregation"
+                    } else {
+                        "RETURN aggregation"
+                    }
+                } else if p.distinct {
+                    "DISTINCT"
+                } else {
+                    "ORDER BY"
+                };
+                options.check(reached.len() as u64, clause)?;
+                let values = finish_projection(cx, plan, p, reached, options)?;
                 match p.next {
                     None => {
+                        options.check((results.len() + values.len()) as u64, result_clause)?;
                         results.extend(values);
                         return Ok((plan.ops.len(), Vec::new()));
                     }
                     Some(next) => {
+                        options.check(values.len() as u64, "WITH")?;
                         let width = plan.layouts[next].width();
                         rows = values.into_iter().map(|v| into_row(v, width)).collect();
                         start = end + 1;
@@ -1415,6 +1472,7 @@ fn finish_projection<G: GraphView>(
     plan: &Plan<'_>,
     p: &ProjectOp,
     rows: Large<Vec<Row>>,
+    options: QueryOptions,
 ) -> Result<Vec<Vec<V>>> {
     let ticker = Ticker::new();
     let layout = &plan.layouts[p.layout];
@@ -1430,6 +1488,11 @@ fn finish_projection<G: GraphView>(
     } else {
         projection.each()?
     });
+    // A global aggregate can give DISTINCT or ORDER BY one row even on empty input.
+    if p.aggregating && rows.is_empty() && (p.distinct || !p.order.is_empty()) {
+        let clause = if p.distinct { "DISTINCT" } else { "ORDER BY" };
+        options.check(projected.len() as u64, clause)?;
+    }
     if p.distinct {
         let mut seen = BTreeSet::new();
         projected.retain(|(values, _)| {
@@ -1627,13 +1690,15 @@ pub(crate) fn combine(program: &Program<'_>, rows: Vec<Vec<V>>) -> Vec<Vec<V>> {
         .collect()
 }
 
-/// Runs a parsed read-only statement on a snapshot (see [`super::query`]).
-pub(crate) fn run(
+/// Runs a read-only statement and reports the number of candidate nodes and edges examined.
+pub(crate) fn run_counted_with(
     snapshot: &Snapshot,
     stmt: &Statement,
     params: &BTreeMap<String, Value>,
-) -> Result<QueryResult> {
+    options: &QueryOptions,
+) -> Result<(QueryResult, u64)> {
     let mut program = plan(stmt, params)?;
+    program.options = *options;
     let kinds = program.kinds();
     let view = StateView::of_version(snapshot, &kinds, program.traverses_all());
     let mut rows = read(&program, &view, params);
@@ -1642,10 +1707,11 @@ pub(crate) fn run(
         let view = StateView::of_version(snapshot, &kinds, true);
         rows = read(&program, &view, params);
     }
-    Ok(QueryResult {
+    let result = QueryResult {
         columns: std::mem::take(&mut program.columns),
         rows: rows?,
-    })
+    };
+    Ok((result, program.work.get()))
 }
 
 /// The rows of a planned read-only statement on `view`.

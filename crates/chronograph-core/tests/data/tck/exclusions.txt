@@ -3,6 +3,9 @@
 # fails when a listed scenario passes, or fails for another reason than its category's, and when
 # an unlisted one fails, so this list is exact.
 
+Aggregation6 [5] => pattern comprehensions: pattern comprehensions ([(a)-->(b) | b]) are not supported
+Comparison1 [14] => named paths: path values and named patterns (p = ...) are not supported
+Comparison2 [3] => named paths: path values and named patterns (p = ...) are not supported
 Create3 [7] => parallel edges: a simple graph holds one relationship per pair of nodes and direction, so a second one is EdgeExists (multigraph relationships are projected edges)
 Create4 [1] => parallel edges: a simple graph holds one relationship per pair of nodes and direction, so a second one is EdgeExists (multigraph relationships are projected edges)
 Create4 [2] => parallel edges: a simple graph holds one relationship per pair of nodes and direction, so a second one is EdgeExists (multigraph relationships are projected edges)
@@ -12,18 +15,64 @@ Delete3 [2] => named paths: path values and named patterns (p = ...) are not sup
 Delete5 [7] => named paths: path values and named patterns (p = ...) are not supported
 List12 [4] => named paths: path values and named patterns (p = ...) are not supported
 List12 [5] => named paths: path values and named patterns (p = ...) are not supported
+List5 [42] => type errors: raised when a row reaches the expression, not before the statement runs
+List6 [5] => named paths: path values and named patterns (p = ...) are not supported
+List6 [7] => pattern comprehensions: pattern comprehensions ([(a)-->(b) | b]) are not supported
+List6 [8] => pattern comprehensions: pattern comprehensions ([(a)-->(b) | b]) are not supported
+List6 [9] => pattern comprehensions: pattern comprehensions ([(a)-->(b) | b]) are not supported
+List6 [10] => pattern comprehensions: pattern comprehensions ([(a)-->(b) | b]) are not supported
+Map1 [6] => type errors: raised when a row reaches the expression, not before the statement runs
+Match1 [8] => named paths: path values and named patterns (p = ...) are not supported
+Match1 [10] => named paths: path values and named patterns (p = ...) are not supported
+Match1 [11] => type errors: what a variable holds is known when a row reaches the pattern, not before the statement runs
+Match2 [6] => parallel edges: a simple graph holds one relationship per pair of nodes and direction, so a second one is EdgeExists (multigraph relationships are projected edges)
+Match2 [10] => named paths: path values and named patterns (p = ...) are not supported
+Match2 [12] => named paths: path values and named patterns (p = ...) are not supported
+Match2 [13] => type errors: what a variable holds is known when a row reaches the pattern, not before the statement runs
+Match3 [29] => repeated relationships: one MATCH uses an edge at most once, so a pattern that names a relationship twice matches nothing
+Match3 [30] => type errors: what a variable holds is known when a row reaches the pattern, not before the statement runs
+Match4 [7] => named paths: path values and named patterns (p = ...) are not supported
+Match6 [1] => named paths: path values and named patterns (p = ...) are not supported
+Match6 [2] => named paths: path values and named patterns (p = ...) are not supported
+Match6 [3] => named paths: path values and named patterns (p = ...) are not supported
+Match6 [4] => named paths: path values and named patterns (p = ...) are not supported
+Match6 [5] => named paths: path values and named patterns (p = ...) are not supported
+Match6 [6] => named paths: path values and named patterns (p = ...) are not supported
+Match6 [7] => named paths: path values and named patterns (p = ...) are not supported
+Match6 [8] => named paths: path values and named patterns (p = ...) are not supported
+Match6 [9] => named paths: path values and named patterns (p = ...) are not supported
+Match6 [10] => named paths: path values and named patterns (p = ...) are not supported
+Match6 [11] => named paths: path values and named patterns (p = ...) are not supported
+Match6 [12] => named paths: path values and named patterns (p = ...) are not supported
+Match6 [13] => named paths: path values and named patterns (p = ...) are not supported
+Match6 [14] => parallel edges: a simple graph holds one relationship per pair of nodes and direction, so a second one is EdgeExists (multigraph relationships are projected edges)
+Match6 [15] => named paths: path values and named patterns (p = ...) are not supported
+Match6 [16] => named paths: path values and named patterns (p = ...) are not supported
+Match6 [17] => named paths: path values and named patterns (p = ...) are not supported
+Match6 [18] => named paths: path values and named patterns (p = ...) are not supported
+Match6 [19] => named paths: path values and named patterns (p = ...) are not supported
+Match6 [20] => named paths: path values and named patterns (p = ...) are not supported
+Match6 [21] => named paths: path values and named patterns (p = ...) are not supported
+Match6 [22] => named paths: path values and named patterns (p = ...) are not supported
+Match6 [23] => named paths: path values and named patterns (p = ...) are not supported
+Match6 [24] => named paths: path values and named patterns (p = ...) are not supported
+Match6 [25] => named paths: path values and named patterns (p = ...) are not supported
 Match7 [16] => named paths: path values and named patterns (p = ...) are not supported
 Match7 [17] => named paths: path values and named patterns (p = ...) are not supported
 Match7 [18] => named paths: path values and named patterns (p = ...) are not supported
 Match7 [19] => named paths: path values and named patterns (p = ...) are not supported
 Match7 [20] => named paths: path values and named patterns (p = ...) are not supported
 Match7 [29] => parallel edges: a simple graph holds one relationship per pair of nodes and direction, so a second one is EdgeExists (multigraph relationships are projected edges)
+Match9 [9] => named paths: path values and named patterns (p = ...) are not supported
+MatchWhere1 [11] => parallel edges: a simple graph holds one relationship per pair of nodes and direction, so a second one is EdgeExists (multigraph relationships are projected edges)
+MatchWhere1 [12] => named paths: path values and named patterns (p = ...) are not supported
+MatchWhere1 [13] => named paths: path values and named patterns (p = ...) are not supported
+MatchWhere1 [14] => named paths: path values and named patterns (p = ...) are not supported
 Merge1 [13] => named paths: path values and named patterns (p = ...) are not supported
 Merge5 [3] => parallel edges: a simple graph holds one relationship per pair of nodes and direction, so a second one is EdgeExists (multigraph relationships are projected edges)
 Merge5 [5] => parallel edges: a simple graph holds one relationship per pair of nodes and direction, so a second one is EdgeExists (multigraph relationships are projected edges)
 Merge5 [6] => parallel edges: a simple graph holds one relationship per pair of nodes and direction, so a second one is EdgeExists (multigraph relationships are projected edges)
 Merge5 [10] => named paths: path values and named patterns (p = ...) are not supported
-Merge5 [14] => functions: split() is not supported
 Merge5 [21] => parallel edges: a simple graph holds one relationship per pair of nodes and direction, so a second one is EdgeExists (multigraph relationships are projected edges)
 Merge6 [3] => attribute model: labels and relationship types are the attributes label, labels and type, so keys() and properties() list them
 Merge6 [4] => attribute model: labels and relationship types are the attributes label, labels and type, so keys() and properties() list them
@@ -64,7 +113,28 @@ Quantifier9 [4] => nondeterminism: rand() is not supported (results depend only 
 Quantifier9 [5] => nondeterminism: rand() is not supported (results depend only on the graph and the parameters)
 Remove1 [2] => attribute model: labels and relationship types are the attributes label, labels and type, so keys() and properties() list them
 Remove1 [4] => attribute model: labels and relationship types are the attributes label, labels and type, so keys() and properties() list them
+Return2 [14] => deleted elements: a deleted element is null from then on, for every function and property
+Return2 [15] => deleted elements: a deleted element is null from then on, for every function and property
+Return2 [16] => deleted elements: a deleted element is null from then on, for every function and property
+Return2 [17] => deleted elements: a deleted element is null from then on, for every function and property
+Return4 [5] => named paths: path values and named patterns (p = ...) are not supported
+Return4 [6] => named paths: path values and named patterns (p = ...) are not supported
+Return4 [7] => named paths: path values and named patterns (p = ...) are not supported
+Return6 [8] => named paths: path values and named patterns (p = ...) are not supported
+Return6 [13] => named paths: path values and named patterns (p = ...) are not supported
+Return6 [15] => nondeterminism: rand() is not supported (results depend only on the graph and the parameters)
+Return6 [21] => grouping: an aggregating item may use expressions equal to grouping keys (documented rule of RETURN)
+Return7 [1] => named paths: path values and named patterns (p = ...) are not supported
+ReturnOrderBy1 [11] => named paths: path values and named patterns (p = ...) are not supported
+ReturnOrderBy1 [12] => named paths: path values and named patterns (p = ...) are not supported
+ReturnOrderBy2 [12] => named paths: path values and named patterns (p = ...) are not supported
+ReturnOrderBy6 [5] => grouping: ORDER BY after aggregation may use an expression equal to an item (documented rule of RETURN)
+ReturnSkipLimit1 [3] => nondeterminism: rand() is not supported (results depend only on the graph and the parameters)
 Set1 [10] => attribute model: attributes may hold maps and lists of maps
+TypeConversion1 [5] => named paths: path values and named patterns (p = ...) are not supported
+TypeConversion2 [8] => named paths: path values and named patterns (p = ...) are not supported
+TypeConversion3 [6] => named paths: path values and named patterns (p = ...) are not supported
+TypeConversion4 [10] => named paths: path values and named patterns (p = ...) are not supported
 Unwind1 [12] => parallel edges: a simple graph holds one relationship per pair of nodes and direction, so a second one is EdgeExists (multigraph relationships are projected edges)
 With1 [4] => named paths: path values and named patterns (p = ...) are not supported
 With6 [4] => named paths: path values and named patterns (p = ...) are not supported

@@ -472,7 +472,7 @@ immediate dominator}` for nodes reachable from `root`, root excluded),
 `pagerank(snapshot, *, damping=0.85, max_iterations=100, tolerance=1e-10)` (a frozen
 `PageRankResult` with `scores`, `iterations`, `converged`, `score(node)`) and
 `label_propagation(snapshot, *, max_iterations=10)` (a `LabelPropagationResult` with `labels`,
-`iterations`, `converged`, `communities()`) depend only on the content: the same content in
+`iterations`, `converged`, `label(node)`, `communities()`) depend only on the content: the same content in
 another lineage or process gives identical results, bit for bit.
 
 ## Incremental analytics: strong components, triangles, cores, flows
@@ -611,6 +611,8 @@ assert moved.value("e") == 2 and moved.stats["seeds"] == 3                # e, a
 
 Both move to any version of the lineage (ancestors and siblings included).
 
+The [WebAssembly engine](wasm.md#indexes-of-the-structure) has all of these indexes but `local_index`.
+
 ### What changed between two versions
 
 `old.diff(new)` lists what an index answers differently for in another version, `{node: (old,
@@ -636,8 +638,11 @@ and ontologies below have `changes(other)` instead, which lists what appeared an
 `chronograph.algorithms` holds more than 300 NetworkX-style functions that take a snapshot first
 and node IDs as `str`; `chronograph.generators` builds classic, named and seeded random graphs.
 The [algorithm library](library.md) page lists every function with its method and cost.
+Mappings can be any `collections.abc.Mapping`. Two keys for the same node, ordered pair of
+endpoints or layer raise `InvalidValueError`. In a matching, `{"a": "b", "b": "a"}` names
+one edge. The node weights of `max_weight_clique` accept `__index__`.
 When all measurements are plain `int`s, `numeric_assortativity_coefficient` subtracts them
-before rounding, so `2**53` and `2**53 + 1` remain distinct. Otherwise it reads them as floats.
+before rounding, even for integers outside the float range. Otherwise it reads them as floats.
 
 `linear_program` and `multicommodity_flow` return exact `Fraction`s with a checked certificate
 ([linear programs](linear-programming.md)); a `LinearProgram` can be changed and solved again from
@@ -786,11 +791,11 @@ assert [*zip(csr.rows, csr.indices)][0] == (1, 2)                    # the coord
 
 ## Queries: `query` and `execute`
 
-`cg.query(snapshot, text, params=None)` runs a read-only query in a subset of openCypher
+`cg.query(snapshot, text, params=None, *, max_rows=None)` runs a read-only query in a subset of openCypher
 (`MATCH`, `OPTIONAL MATCH`, `WHERE`, `WITH`, `UNWIND`, `RETURN`, `UNION`, `ORDER BY`, `SKIP`,
 `LIMIT`, aggregation, `CASE`, list comprehensions, pattern predicates, variable-length patterns;
 see the [query language](query.md)) and returns a `QueryResult`.
-`cg.execute(graph, text, params=None)` runs a statement on a `Graph` workspace that may also
+`cg.execute(graph, text, params=None, *, max_rows=None)` runs a statement on a `Graph` workspace that may also
 change it (`CREATE`, `MERGE`, `SET`, `REMOVE`, `DELETE`, `FOREACH`), atomically and
 deterministically ([changing a workspace](query.md#changing-a-workspace)), and returns an
 `ExecuteResult`:
@@ -805,18 +810,27 @@ done = cg.execute(work, "MATCH (o) WHERE id(o) = 'Osaka' CREATE (o)-[:ROAD {weig
 assert done.value() == "4" and done.counters.edges_created == 1 and work.weight("Osaka", "4") == 1
 ```
 
+For both functions, `max_rows` bounds the rows of each step, including intermediate results
+(`None` for no limit). Exceeding it raises `LimitExceededError`, not a shorter result.
+For example, on this graph `MATCH (n) RETURN count(*)` needs more than one match even though
+it returns one row. A query that stops early counts only the matches it needs:
+
+```python
+assert len(cg.query(base, "MATCH (n) RETURN n LIMIT 1", max_rows=1)) == 1
+```
+
 | Member | Description |
 |---|---|
-| `query(snapshot, text, params=None)` | Run a query; `params` maps parameter names (`$name`) to values. |
+| `query(snapshot, text, params=None, *, max_rows=None)` | Run a query; `params` maps parameter names (`$name`) to values. |
 | `QueryResult.columns`, `.rows`, `iter(r)`, `len(r)`, `.column(name)`, `.value()` | Column names; tuples of values; `{column: value}` dicts; row count; one column (`NotFoundError` for another name); the single value (`InvalidValueError` unless there is one row and one column). |
-| `execute(graph, text, params=None)` | Run a statement on the workspace `graph`; its changes become pending changes of `graph`, and an error leaves `graph` unchanged. |
+| `execute(graph, text, params=None, *, max_rows=None)` | Run a statement on the workspace `graph`; its changes become pending changes of `graph`, and an error leaves `graph` unchanged. |
 | `ExecuteResult` | A `QueryResult` (the rows of the statement's `RETURN`, if any) with `.counters`. |
 | `UpdateCounters.nodes_created`, `.nodes_deleted`, `.edges_created`, `.edges_deleted`, `.properties_set`, `.labels_added`, `.labels_removed` | What the statement changed (frozen dataclass; omitted fields default to 0). |
 
 ## Standing queries: `standing_query` and `query_history`
 
-`cg.standing_query(snapshot, text, params=None, *, policy="conservative")` evaluates a query once
-and returns a `StandingQuery` that follows versions: `at(target)` evaluates only the matches
+`cg.standing_query(snapshot, text, params=None, *, policy="conservative", max_rows=None)` evaluates a query once
+and returns a `StandingQuery` that follows versions: `at(target)` normally evaluates only the matches
 that involve changed elements, and its `result` always equals `cg.query` on the version
 ([standing queries](standing-queries.md)):
 
@@ -837,14 +851,18 @@ history = cg.query_history(closed.snapshot, triangles.text)
 assert [(span.row, span.until) for span in history.spans] == [((0,), closed.version_id), ((3,), None)]
 ```
 
+With a [row limit](standing-queries.md#row-limits), `standing_query` and `query_history` run the
+query from scratch on each version, applying `max_rows` separately to each. A failed `at` leaves
+the previous version usable. `with_policy` keeps the limit; `changes` can compare different limits.
+
 | Member | Description |
 |---|---|
-| `standing_query(snapshot, text, params=None, *, policy="conservative")` | Evaluate a query as a standing query (errors like `query`). |
+| `standing_query(snapshot, text, params=None, *, policy="conservative", max_rows=None)` | Evaluate a query as a standing query (errors like `query`). |
 | `StandingQuery.result`, `.columns`, `len(sq)`, `.text`, `.params` | The result (a `QueryResult`, equal to `query` on the version, made anew on every access if it holds lists or dicts); its columns; its row count; the query. |
 | `StandingQuery.at(target)`, `.with_policy(policy)`, `.mode`, `.policy`, `.stats`, `.version_id`, `.snapshot` | As for the other indexes; `stats` adds `changed_nodes`, `changed_edges`, `seeds`, `delta_rows`, `added_rows`, `removed_rows`, `affected_groups` and `work`. |
 | `StandingQuery.maintained` | Whether `at` maintains the result incrementally (`False` for queries that standing queries evaluate from scratch on every version). |
 | `StandingQuery.changes(other)`, `.timeline(versions)` | The rows added and removed from this version's result to `other`'s (`IndexMismatchError` for another query), and along a sequence of versions: `QueryChanges` (frozen dataclass) with `version_id`, `added` and `removed` (`QueryResult`s). |
-| `query_history(snapshot, text, params=None, *, since=None)` | The rows that a query has had along the history of `snapshot`, from the version `since` (its beginning if omitted): a `QueryHistory` with `columns`, `spans` and `stats`. Each `RowSpan` has the `row`, the versions `since` and `until` (`None`: it is still there), and their times `since_time` and `until_time` ([details](standing-queries.md#what-a-query-has-returned-query_history)). |
+| `query_history(snapshot, text, params=None, *, since=None, max_rows=None)` | The rows that a query has had along the history of `snapshot`, from the version `since` (its beginning if omitted): a `QueryHistory` with `columns`, `spans` and `stats`. Each `RowSpan` has the `row`, the versions `since` and `until` (`None`: it is still there), and their times `since_time` and `until_time` ([details](standing-queries.md#what-a-query-has-returned-query_history)). |
 
 For RDF use [`sparql.standing_query`](sparql.md#standing-queries) with SPARQL instead of Cypher.
 
@@ -897,17 +915,32 @@ assert rdf.parse(rdf.serialize(flu, "nquads"), "nquads").content_digest() == flu
 
 | Member | Description |
 |---|---|
-| `rdf.parse(source, format=None, *, base=None, message="", work_limit=None, contexts=None, expand_context=None, rdf_direction=None)` | The snapshot of a document (`str` text, UTF-8 bytes, or an `os.PathLike` path whose extension gives the format): the root of a new lineage. JSON-LD contexts come only from `contexts` (URL → dict or text with `@context`); `expand_context` gives an initial context. |
-| `rdf.parse_dataset(source, format=None, *, base=None, contexts=None, expand_context=None, rdf_direction=None)` | Quads as `Quad(subject, predicate, object, graph)` node IDs without a snapshot, in document order (JSON-LD: distinct, sorted). Blank nodes keep the document's labels; the others are `_:g0`, `_:g1`, ..., without the numbers the document uses. |
-| `rdf.load_into(graph, source, format=None, *, base=None, work_limit=None, contexts=None, expand_context=None, rdf_direction=None)` | Replace a directed multigraph workspace's content with a document, changing only what differs (one commit = the triple-level change). |
-| `rdf.append_into(graph, source, format=None, *, base=None, work_limit=None, contexts=None, expand_context=None, rdf_direction=None)` | Add a document to a directed multigraph workspace: the RDF merge, in which the document's blank nodes are new ones whatever their labels. All or nothing. |
+| `rdf.parse(source, format=None, *, base=None, message="", work_limit=None, contexts=None, expand_context=None, rdf_direction=None, dropped="ignore")` | The snapshot of a document (`str` text, UTF-8 bytes, or an `os.PathLike` path whose extension gives the format): the root of a new lineage. JSON-LD contexts come only from `contexts` (URL → dict or text with `@context`); `expand_context` gives an initial context. |
+| `rdf.parse_dataset(source, format=None, *, base=None, contexts=None, expand_context=None, rdf_direction=None, dropped="ignore")` | Quads as `Quad(subject, predicate, object, graph)` node IDs without a snapshot, in document order (JSON-LD: distinct, sorted). Blank nodes keep the document's labels; the others are `_:g0`, `_:g1`, ..., without the numbers the document uses. |
+| `rdf.load_into(graph, source, format=None, *, base=None, work_limit=None, contexts=None, expand_context=None, rdf_direction=None, dropped="ignore")` | Replace a directed multigraph workspace's content with a document, changing only what differs (one commit = the triple-level change). |
+| `rdf.append_into(graph, source, format=None, *, base=None, work_limit=None, contexts=None, expand_context=None, rdf_direction=None, dropped="ignore")` | Add a document to a directed multigraph workspace: the RDF merge, in which the document's blank nodes are new ones whatever their labels. All or nothing. |
 | `rdf.serialize(snapshot, format="turtle", *, prefixes=None, use_native_types=False, use_rdf_type=False, rdf_direction=None)` | Canonical N-Triples / N-Quads, readable Turtle / TriG / RDF/XML with `prefixes` added to `rdf.PREFIXES`, or expanded [JSON-LD](rdf.md#json-ld-11) with optional native numbers and booleans, ordinary `rdf:type` and a direction mapping. |
 | `rdf.from_rdflib(graph, *, message="", work_limit=None)`, `rdf.to_rdflib(snapshot, *, dataset=False)` | The snapshot of an `rdflib.Graph` or `rdflib.Dataset`, as `parse` makes it of the same RDF; an `rdflib.Graph`, or with `dataset=True` an `rdflib.Dataset` with the named graphs, of what a snapshot holds ([details](rdf.md#rdflib-graphs)). |
-| `rdf.canonicalize(source, format=None, *, base=None, hash="sha256", work_limit=None, contexts=None, expand_context=None, rdf_direction=None)` | RDFC-1.0 canonical N-Quads of a snapshot or a document. |
+| `rdf.canonicalize(source, format=None, *, base=None, hash="sha256", work_limit=None, contexts=None, expand_context=None, rdf_direction=None, dropped="ignore")` | RDFC-1.0 canonical N-Quads of a snapshot or a document. |
 | `rdf.triples(snapshot, graph=None)`, `rdf.quads(snapshot)`, `rdf.graphs(snapshot)`, `rdf.edge_key(predicate, graph=None)` | Triples of the default or a named graph; all quads; named graph names (`InvalidValueError` if a parallel edge that they read is [no triple](rdf.md#the-mapping)); the key of a triple's parallel edge. |
 | `rdf.term(node_id)`, `rdf.iri(value)`, `rdf.blank(label)`, `rdf.literal(value, datatype=None, *, language=None, direction=None)`, `rdf.triple_term(subject, predicate, object)` | Decode a node ID into a `Term` (`kind`, `value`, `datatype`, `language`, `direction`, `subject`, `predicate`, `object`); build node IDs (`literal` also takes `bool`, `int`, `float`, `Decimal`, `date` and `datetime`). |
 | `rdf.value(node_id)`, `rdf.is_well_formed(node_id)`, `rdf.compare(a, b)` | The Python value of a literal; whether its lexical form is valid for its datatype; XPath/SPARQL value order (`-1`, `0`, `1` or `None`). |
 | `rdf.expand(curie, prefixes=None)`, `rdf.compact(iri, prefixes=None)` | CURIEs with `rdf.PREFIXES` (`rdf`, `rdfs`, `xsd`, `owl`, `attr`) and `prefixes`. |
+
+JSON-LD and RDF/XML can [omit statements](rdf.md#dropped-statements) without a syntax error. The five document
+readers above accept `dropped="ignore"` (the default), `"error"` to raise `RdfSyntaxError` at the
+first omission, or a callable. It receives one dictionary for each of the first 100 omissions in
+processing order. `reason` and `value` are strings; `line` and `column` count from one, `offset`
+counts bytes from zero, and `count` gives the total, even above 100. If the callable raises,
+`load_into` and `append_into` do not apply the import. `python -m chronograph` warns on standard
+error with the total and the first omission, and continues.
+
+```python
+omissions = []
+assert rdf.parse_dataset('{"name":"Ann"}', "jsonld", dropped=omissions.append) == []
+assert omissions[0]["reason"] == "unmapped_property"
+assert omissions[0]["value"] == "name"
+```
 
 ## Validation: `chronograph.shacl`
 
@@ -989,7 +1022,7 @@ assert watch.at(typed).result == sparql.query(typed, watch.text) is True
 | `.at(target)`, `.with_policy(policy)`, `.maintained`, `.mode`, `.stats`, `.policy`, `.version_id`, `.snapshot` | Move to a descendant, change policy, or inspect the current version. `stats` reports the work and the reason for any rebuild. |
 | `.changes(other)`, `.timeline(versions)` | A `sparql.QueryChanges` with `version_id`, `added` and `removed` (`Solutions`, multiset difference of the pages; one empty row represents true), or one per step. |
 | `sparql.query_history(snapshot, text, params=None, *, since=None, base=None, now=None, seed=0, max_solutions=None)` | The solutions that a query has had along the history of `snapshot`, with the versions and times in which they came and went: a `cg.QueryHistory` whose rows hold node IDs ([details](sparql.md#what-a-query-has-returned-query_history)). |
-| `sparql.update(graph, text, *, base=None, now=None, seed=0, max_solutions=None)` | Apply an update request to a workspace, all or nothing: an `UpdateResult(operations, deleted, inserted)`. |
+| `sparql.update(graph, text, params=None, *, base=None, now=None, seed=0, max_solutions=None)` | Apply an [update request](sparql.md#updates) to a workspace, all or nothing: an `UpdateResult(operations, deleted, inserted)`. `params` takes the same values as for `query` and binds variables in every operation, including `INSERT DATA` and `DELETE DATA`. |
 | `Solutions.variables`, `.rows`, `.column(variable)`, `.value()`, iteration | Projected variables; rows of node IDs (`None` when unbound); one column (`NotFoundError` for another name); the only value (`InvalidValueError` unless there is one row and one variable); one dict per row. |
 | `Solutions.to_json()`, `.to_xml()`, `.to_csv()`, `.to_tsv()` | The document in one of the [results formats](sparql.md#results-formats). `InvalidValueError` from `to_xml` for control characters, which XML 1.0 cannot write. |
 | `Triples.triples`, `.to_snapshot(message="")`, `.serialize(format="turtle", *, prefixes=None)` | `rdf.Triple`s of node IDs; the root snapshot of a new lineage holding them; an RDF document. |

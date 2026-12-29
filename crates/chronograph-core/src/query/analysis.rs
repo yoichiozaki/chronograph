@@ -8,10 +8,21 @@ use super::value::{V, err};
 use crate::attrs::Value;
 use crate::error::{Error, Result};
 
-pub(crate) const AGGREGATES: [&str; 6] = ["count", "sum", "avg", "min", "max", "collect"];
+pub(crate) const AGGREGATES: [&str; 10] = [
+    "count",
+    "sum",
+    "avg",
+    "min",
+    "max",
+    "collect",
+    "stdev",
+    "stdevp",
+    "percentiledisc",
+    "percentilecont",
+];
 
 /// Scalar functions (names in lowercase).
-pub(crate) const FUNCTIONS: [&str; 35] = [
+pub(crate) const FUNCTIONS: [&str; 57] = [
     "coalesce",
     "range",
     "id",
@@ -47,6 +58,28 @@ pub(crate) const FUNCTIONS: [&str; 35] = [
     "tolower",
     "toupper",
     "trim",
+    "toboolean",
+    "ltrim",
+    "rtrim",
+    "substring",
+    "left",
+    "right",
+    "replace",
+    "split",
+    "log10",
+    "sin",
+    "cos",
+    "tan",
+    "cot",
+    "asin",
+    "acos",
+    "atan",
+    "atan2",
+    "degrees",
+    "radians",
+    "haversin",
+    "pi",
+    "e",
 ];
 
 /// Those of [`FUNCTIONS`] that count the relationships of a node.
@@ -375,16 +408,18 @@ pub(crate) fn check_functions(e: &Expr) -> Result<()> {
         if *distinct && !aggregate {
             return Err(err(format!("{name}() does not take DISTINCT")));
         }
-        let expected = match name.as_str() {
-            _ if *star => None,
-            "coalesce" if args.is_empty() => Some("at least 1 argument"),
-            "coalesce" => None,
-            "range" if !(2..=3).contains(&args.len()) => Some("2 or 3 arguments"),
-            "range" => None,
-            _ if args.len() != 1 => Some("1 argument"),
-            _ => None,
+        let (expected, allowed) = match name.as_str() {
+            _ if *star => ("no argument", 0..=0),
+            "pi" | "e" => ("no argument", 0..=0),
+            "coalesce" => ("at least 1 argument", 1..=usize::MAX),
+            "range" | "substring" => ("2 or 3 arguments", 2..=3),
+            "left" | "right" | "split" | "atan2" | "percentiledisc" | "percentilecont" => {
+                ("2 arguments", 2..=2)
+            }
+            "replace" => ("3 arguments", 3..=3),
+            _ => ("1 argument", 1..=1),
         };
-        if let Some(expected) = expected {
+        if !allowed.contains(&args.len()) {
             return Err(err(format!(
                 "{name}() takes {expected}, got {}",
                 args.len()

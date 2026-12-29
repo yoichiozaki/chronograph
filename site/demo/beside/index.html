@@ -65,7 +65,10 @@
       </div>
       <div class="box">
         <h2 id="road">Choose a road</h2>
-        <p id="effect">Click one on a map, or choose one from the list. Then close it for good: what matters most after that?</p>
+        <p><label>Browse roads from the fire station outwards
+          <input id="browse" type="range" min="0" value="0">
+        </label></p>
+        <p id="effect" role="status"></p>
         <p><button type="button" id="close" hidden>Close it for good</button></p>
         <ul id="closed" aria-label="Closed roads"></ul>
       </div>

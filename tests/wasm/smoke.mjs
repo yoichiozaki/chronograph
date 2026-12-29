@@ -388,6 +388,50 @@ check("components_changes lists the nodes whose component has another name", () 
   cg.release([cut.snapshot], [index.index, moved.index]);
 });
 
+check("the indexes of the structure move between versions and answer for nodes and pairs", () => {
+  const next = cg.commit(base.snapshot, [{ op: "add_edge", u: "b", v: "d", weight: 2n ** 60n }]);
+  const move = (kind, args = {}) => {
+    const built = cg.call("index", { snapshot: base.snapshot, kind, policy: "dynamic", ...args });
+    const moved = cg.call("index_at", { index: built.index, snapshot: next.snapshot });
+    const read = (of = {}) => cg.call("index_read", { index: moved.index, ...of });
+    return { built, moved, read, release: () => cg.release([], [built.index, moved.index]) };
+  };
+  const triangles = move("triangles");
+  assert.deepEqual([triangles.built.triangle_count, triangles.moved.triangle_count], [1, 2]);
+  assert.deepEqual(triangles.read({ node: "b" }), { triangles: 2, clustering: 2 / 3 });
+  const cores = move("core_numbers");
+  assert.deepEqual([cores.moved.degeneracy, cores.read({ node: "f" })], [2, { core_number: 1 }]);
+  const flow = move("max_flow", { source: "a", sink: "d" });
+  assert.deepEqual([flow.built.value, flow.moved.value], [1, 3]);
+  assert.deepEqual(flow.read({ node: "d" }), { on_source_side: false });
+  const forest = move("spanning_forest");
+  assert.deepEqual([forest.moved.total_weight, forest.read({ node: "b", other: "d" })], [8, { in_forest: false }]);
+  const tree = move("dominators", { root: "a" });
+  assert.deepEqual([tree.built.reachable_count, tree.read({ node: "d", other: "f" })], [6, { dominates: true }]);
+  for (const index of [triangles, cores, flow, forest, tree]) index.release();
+
+  const ring = cg.create({ directed: true, edits: ["a", "b"].map((id) => ({ op: "add_node", id })) });
+  const strong = cg.call("index", { snapshot: ring.snapshot, kind: "strong_components" });
+  const arc = cg.commit(ring.snapshot, [{ op: "add_edge", u: "a", v: "b", weight: 1 }]);
+  const moved = cg.call("index_at", { index: strong.index, snapshot: arc.snapshot });
+  assert.deepEqual(
+    cg.call("index_read", { index: moved.index, node: "a", other: "b" }),
+    { strongly_connected: false, reaches: true },
+  );
+  assert.throws(() => cg.call("index_read", { index: moved.index, other: "b" }), /request\.node/);
+  cg.release([next.snapshot, ring.snapshot, arc.snapshot], [strong.index, moved.index]);
+});
+
+check("minimum-cost flows take demands and capacities", () => {
+  const unit = 2n ** 60n;
+  const demand = { a: -2n * unit, c: 2n * unit };
+  // Half goes by a-c for 2, half by a-b-c for 3 per unit.
+  assert.deepEqual(cg.run(base.snapshot, "min_cost_flow", { demand, capacity: [["c", "a", unit]] }), {
+    cost: 5n * unit,
+    flows: [["a", "b", unit], ["a", "c", unit], ["b", "c", unit]],
+  });
+});
+
 check("advance commits a stream, one version per entry, and moves indexes through it", () => {
   const paths = cg.call("index", { snapshot: base.snapshot, kind: "shortest_paths", source: "a", policy: "dynamic" });
   const parts = cg.call("index", { snapshot: base.snapshot, kind: "components", policy: "dynamic" });
@@ -517,6 +561,18 @@ check("Datalog facts and standing-query rows keep the type of their numbers", ()
   cg.release([snapshot, next.snapshot], [index, before.index, after.index]);
 });
 
+check("Cypher row limits apply before aggregation but respect early stops", () => {
+  const { snapshot } = cg.create({ edits: [{ op: "add_node", id: "x" }, { op: "add_node", id: "y" }] });
+  const query = "MATCH (n) RETURN count(*)";
+  const limit = (e) => e.name === "LimitExceededError" && e.message.includes("max_rows");
+  assert.throws(() => cg.query(snapshot, query, {}, 1), limit);
+  assert.throws(() => cg.queryHistory(snapshot, query, {}, undefined, 1), limit);
+  assert.throws(() => cg.execute(snapshot, query, {}, "", undefined, 1), limit);
+  assert.throws(() => cg.call("index", { snapshot, kind: "standing_query", query, max_rows: 1 }), limit);
+  assert.deepEqual(cg.query(snapshot, "MATCH (n) RETURN n LIMIT 1", {}, 1).rows, [["x"]]);
+  cg.release([snapshot]);
+});
+
 check("statements look nodes up, and standing queries follow every clause that reads", () => {
   const query = `MATCH (a) OPTIONAL MATCH (a)-[*1..2]->(b) WITH a, count(b) AS n ORDER BY n DESC, a LIMIT 2
     UNWIND [n, 10] AS k RETURN a, k UNION MATCH (a:City) RETURN a, a.pop AS k`;
@@ -608,6 +664,32 @@ check("JSON-LD uses only supplied contexts and expands named graphs", () => {
   }
   assert.throws(() => cg.call("rdf_serialize", { format, snapshot, use_native_types: 1 }), (e) => e.name === "RequestError");
   cg.release([snapshot, next.snapshot, more.snapshot, tagged.snapshot]);
+});
+
+check("RDF readers report dropped properties at JavaScript string positions", () => {
+  const data = '{\n"@id":"urn:s","urn:p":"😀","lost":0}';
+  const offset = data.indexOf('"lost"');
+  const column = offset - data.indexOf("\n");
+  const doc = { format: "jsonld", data };
+  const { snapshot } = cg.call("rdf_parse", doc);
+  const handles = [snapshot];
+  for (const op of ["rdf_parse", "rdf_commit", "rdf_append", "rdf_parse_dataset", "rdf_canonicalize"]) {
+    const request = op === "rdf_commit" || op === "rdf_append" ? { ...doc, parent: snapshot } : doc;
+    const result = cg.call(op, { ...request, dropped: "collect" });
+    if (result.snapshot) handles.push(result.snapshot);
+    assert.equal(result.dropped_count, 1);
+    assert.deepEqual(result.dropped, [{ reason: "unmapped_property", value: "lost", line: 2, column, offset }]);
+    assert.throws(() => cg.call(op, { ...request, dropped: "error" }), (e) =>
+      e.name === "RdfSyntaxError" && e.details.line === 2 && e.details.column === column && e.details.offset === offset);
+  }
+  const xml = '<rdf:Description xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:e="urn:">\n' +
+    '<e:p rdf:parseType="Triple"><rdf:Description><e:q>v</e:q></rdf:Description></e:p></rdf:Description>';
+  const parsed = cg.call("rdf_parse_dataset", { format: "rdfxml", data: xml, dropped: "collect" });
+  assert.deepEqual(parsed.quads, []);
+  assert.deepEqual(parsed.dropped, [
+    { reason: "unknown_parse_type", value: "Triple", line: 2, column: 6, offset: xml.indexOf("rdf:parseType") },
+  ]);
+  cg.release(handles);
 });
 
 check("versions of RDF are merged by their triples", () => {

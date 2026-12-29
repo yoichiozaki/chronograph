@@ -3,13 +3,14 @@ the geometry against its definitions, the event stream against the closed form o
 routes against a Dijkstra written here, and both against what the page computes in JavaScript
 (``tests/site/constellation.mjs`` checks the same fixture, ``constellation_parity.json``: what
 ``--fingerprint 8`` prints, the four tables that are computed every 15 s in a minute, and the cities that
-they cut off)."""
+they cut off, and distances over ground)."""
 
 from __future__ import annotations
 
 import contextlib
 import hashlib
 import heapq
+import importlib.util
 import io
 import itertools
 import json
@@ -67,7 +68,22 @@ class ConstellationExample(unittest.TestCase):
     def test_the_page_computes_the_same_network(self) -> None:
         fixture = self.fixture()
         del fixture["old_table"]
+        del fixture["ground_km"]
         self.assertEqual(model.fingerprint(self.net, fixture["steps"]), fixture)
+
+    def test_ground_distances_match_the_page_and_the_city_selection(self) -> None:
+        spec = importlib.util.spec_from_file_location("earth_data", ROOT / "scripts" / "earth_data.py")
+        assert spec and spec.loader
+        earth_data = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(earth_data)
+        cities = {city.name: city for city in self.net.cities}
+        # Reference arcs from the haversine formula, in km. Allow a metre near the ends of acos.
+        for source, target, km in self.fixture()["ground_km"]:
+            with self.subTest(source=source, target=target):
+                a = cities[source]
+                b = model.City("antipode", -a.latitude, a.longitude - 180) if target == "antipode" else cities[target]
+                self.assertAlmostEqual(model.over_ground(a, b), km, delta=0.001)
+                self.assertAlmostEqual(earth_data.distance(a, b), km, delta=0.001)
 
     def test_old_tables_are_worth_what_the_page_and_the_guide_say(self) -> None:
         tables: list[model.OldTable] = []

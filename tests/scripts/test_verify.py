@@ -10,6 +10,7 @@ import contextlib
 import datetime
 import functools
 import hashlib
+import importlib.machinery
 import io
 import json
 import os
@@ -360,6 +361,19 @@ class Interpreters(unittest.TestCase):
 
 
 class InstalledArtifacts(unittest.TestCase):
+    def test_debug_extension_uses_the_interpreters_suffix(self) -> None:
+        suffix = ".cpython-314t-x86_64-linux-gnu.so"
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            mock.patch.object(verify.sysconfig, "get_config_var", return_value=suffix) as config,
+        ):
+            packages = Path(directory)
+            library = packages / "lib_native.so"
+            library.write_bytes(b"extension")
+            dev_python.assemble(library, packages)
+            self.assertEqual((packages / "chronograph" / ("_native" + suffix)).read_bytes(), b"extension")
+            config.assert_called_with("EXT_SUFFIX")
+
     def test_shared_target_uses_the_native_library_of_this_system(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             debug = Path(directory) / "debug"
@@ -1346,7 +1360,7 @@ class RunnerGate(unittest.TestCase):
             "for file in sorted(pathlib.Path(chronograph.__file__).parent.iterdir()):\n"
             "    print(file.stem, file.read_bytes() if file.is_file() else '')\n"
         )
-        native = "_native" if os.name == "nt" else "_native.abi3"
+        native = Path("_native" + importlib.machinery.EXTENSION_SUFFIXES[0]).stem
         self.assertEqual(
             verify.capture([py, "-I", "-B", "-c", look]).stdout.replace("__pycache__ \n", ""),
             f"1.2 1.2\n__init__ {(package / '__init__.py').read_bytes()!r}\n{native} b'machine code'\n",
