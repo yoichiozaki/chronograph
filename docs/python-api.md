@@ -611,6 +611,8 @@ assert moved.value("e") == 2 and moved.stats["seeds"] == 3                # e, a
 
 Both move to any version of the lineage (ancestors and siblings included).
 
+The [WebAssembly engine](wasm.md#indexes-of-the-structure) has all of these indexes but `local_index`.
+
 ### What changed between two versions
 
 `old.diff(new)` lists what an index answers differently for in another version, `{node: (old,

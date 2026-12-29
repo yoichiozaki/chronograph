@@ -326,6 +326,47 @@ impl<'a> Args<'a> {
         }
     }
 
+    /// An object mapping node IDs to integers (required).
+    pub(crate) fn integers(&self, key: &str) -> Result<Vec<(&'a str, i128)>, ApiError> {
+        let j = self.req(key)?;
+        let field = self.field(key);
+        dict(j)
+            .ok_or_else(|| mistyped(&field, "an object of integers", j))?
+            .iter()
+            .map(|(k, v)| Ok((k.as_str(), read_int(v, &format!("{field}.{k}"))?)))
+            .collect()
+    }
+
+    /// Numbers of edges: an array of `[u, v, unsigned integer]`, empty if absent.
+    pub(crate) fn edge_numbers(
+        &self,
+        key: &str,
+    ) -> Result<Vec<(&'a str, &'a str, u128)>, ApiError> {
+        let Some(j) = self.opt(key) else {
+            return Ok(Vec::new());
+        };
+        let field = self.field(key);
+        let bad = || ApiError::request(format!("{field} must be an array of [u, v, integer]"));
+        let Json::Arr(items) = j else {
+            return Err(bad());
+        };
+        items
+            .iter()
+            .enumerate()
+            .map(|(i, item)| match item {
+                Json::Arr(parts) => match &parts[..] {
+                    [Json::Str(u), Json::Str(v), n] => Ok((
+                        u.as_str(),
+                        v.as_str(),
+                        read_u128(n, &format!("{field}[{i}]"))?,
+                    )),
+                    _ => Err(bad()),
+                },
+                _ => Err(bad()),
+            })
+            .collect()
+    }
+
     /// An object mapping node IDs to strings.
     pub(crate) fn opt_labels(
         &self,

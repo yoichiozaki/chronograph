@@ -2030,7 +2030,7 @@ fn check_index(s: &mut Session, kind: &str, summary: &Json, g: &Snapshot) {
         }
         "triangles" => {
             let counts = alg::triangles(g).unwrap();
-            let total = counts.iter().map(|(_, n)| n).sum::<usize>() / 3;
+            let total = counts.values().sum::<usize>() / 3;
             assert_eq!(number("triangle_count"), total.to_string());
             assert_eq!(
                 all,
@@ -2048,7 +2048,7 @@ fn check_index(s: &mut Session, kind: &str, summary: &Json, g: &Snapshot) {
         }
         "core_numbers" => {
             let cores = alg::core_number(g).unwrap();
-            let top = cores.iter().map(|(_, k)| *k).max().unwrap();
+            let top = *cores.values().max().unwrap();
             assert_eq!(number("degeneracy"), top.to_string());
             assert_eq!(
                 all,
@@ -2572,6 +2572,7 @@ fn algorithm_cases(other: i128) -> Vec<(&'static str, bool, String)> {
                 r#"{"source":"a","sink":"f"}"#.into()
             }
             "multicommodity_flow" => r#"{"commodities":[["a","f"],["b","e",2]]}"#.into(),
+            "min_cost_flow" => r#"{"demand":{"a":-2,"f":2}}"#.into(),
             "steiner_tree" => r#"{"terminals":["a","e","f"]}"#.into(),
             "common_neighbors" => r#"{"u":"a","v":"b"}"#.into(),
             "jaccard_coefficient" => r#"{"pairs":[["a","d"],["b","c"]]}"#.into(),
@@ -2694,6 +2695,224 @@ fn algorithm_results_match_the_core_library_with_python_defaults() {
             .to_json()
             .to_text()
     );
+}
+
+#[test]
+fn minimum_cost_flows_equal_an_exhaustive_search() {
+    let mut state = 7u64;
+    let mut below = |n: u64| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        (state >> 33) % n
+    };
+    let nodes = ["a", "b", "c", "d"];
+    let (mut met, mut unmet) = (0, 0);
+    for round in 0..120 {
+        let directed = round % 2 == 0;
+        let mut s = Session::new();
+        // (u, v, cost, capacity); at most two units flow, so that no capacity means 2.
+        let mut edges = Vec::new();
+        for (i, u) in nodes.iter().enumerate() {
+            for (j, v) in nodes.iter().enumerate() {
+                if (if directed { i != j } else { i < j }) && edges.len() < 6 && below(3) > 0 {
+                    edges.push((i, j, *u, *v, below(5) + 1, below(4)));
+                }
+            }
+        }
+        let list: Vec<_> = edges.iter().map(|e| (e.2, e.3, e.4)).collect();
+        let h = create(&mut s, directed, &list);
+        let mut demand = [0i64; 4];
+        for _ in 0..2 {
+            demand[below(4) as usize] -= 1;
+            demand[below(4) as usize] += 1;
+        }
+        let capacities: Vec<String> = edges
+            .iter()
+            .filter(|e| e.5 < 3)
+            .map(|e| {
+                // Either orientation names an undirected edge.
+                let (u, v) = if directed || e.4 % 2 == 0 {
+                    (e.2, e.3)
+                } else {
+                    (e.3, e.2)
+                };
+                format!(r#"["{u}","{v}",{}]"#, e.5)
+            })
+            .collect();
+        let request = format!(
+            r#"{{"op":"run","snapshot":{h},"algorithm":"min_cost_flow","args":{{
+                "demand":{{"a":{},"b":{},"c":{},"d":{}}},"capacity":[{}]}}}}"#,
+            demand[0],
+            demand[1],
+            demand[2],
+            demand[3],
+            capacities.join(",")
+        );
+        // Every flow over every edge, negative against the direction if undirected.
+        let mut flows = vec![(0i64, [0i64; 4])];
+        for &(i, j, _, _, cost, capacity) in &edges {
+            let top = capacity.min(2) as i64;
+            let low = if directed { 0 } else { -top };
+            flows = flows
+                .iter()
+                .flat_map(|&(total, net)| {
+                    (low..=top).map(move |f| {
+                        let mut net = net;
+                        net[i] -= f;
+                        net[j] += f;
+                        (total + f.abs() * cost as i64, net)
+                    })
+                })
+                .collect();
+        }
+        let best = flows.iter().filter(|f| f.1 == demand).map(|f| f.0).min();
+        let Some(best) = best else {
+            assert_eq!(name(&err(&mut s, &request)), "InvalidValueError");
+            unmet += 1;
+            continue;
+        };
+        let result = ok(&mut s, &request);
+        assert_eq!(int(result.at("cost")), i128::from(best), "{request}");
+        let Json::Arr(flows) = result.at("flows") else {
+            panic!()
+        };
+        let (mut net, mut cost) = ([0i64; 4], 0);
+        for flow in flows {
+            let Json::Arr(flow) = flow else { panic!() };
+            let (u, v, f) = (text(&flow[0]), text(&flow[1]), int(&flow[2]) as i64);
+            let e = edges
+                .iter()
+                .find(|e| (e.2, e.3) == (u, v) || !directed && (e.3, e.2) == (u, v))
+                .unwrap();
+            assert!(f > 0 && f <= e.5.min(2) as i64);
+            net[nodes.iter().position(|n| *n == u).unwrap()] -= f;
+            net[nodes.iter().position(|n| *n == v).unwrap()] += f;
+            cost += f * e.4 as i64;
+        }
+        assert_eq!((net, cost), (demand, best));
+        met += 1;
+    }
+    assert!(met > 20 && unmet > 20, "{met} met, {unmet} not");
+}
+
+#[test]
+fn minimum_cost_flows_read_large_numbers_and_refuse_wrong_arguments() {
+    let mut s = Session::new();
+    let u = create(&mut s, false, &EDGES);
+    let d = create(&mut s, true, &DAG);
+    let request = |h: i128, args: &str| {
+        format!(r#"{{"op":"run","snapshot":{h},"algorithm":"min_cost_flow","args":{args}}}"#)
+    };
+    let half = 1i128 << 60;
+    let args = format!(
+        r#"{{"demand":{{"a":{{"$int":"-{half}"}},"b":{{"$int":"{half}"}}}},"capacity":[["b","a",{{"$int":"{half}"}}]]}}"#
+    );
+    assert_eq!(
+        ok(&mut s, &request(u, &args)).to_text(),
+        format!(r#"{{"cost":{{"$int":"{half}"}},"flows":[["a","b",{{"$int":"{half}"}}]]}}"#)
+    );
+    // An object whose only key is the name of a tag is escaped; equal capacities do not conflict.
+    ok(
+        &mut s,
+        &request(
+            u,
+            r#"{"demand":{"$map":{"a":0}},"capacity":[["a","b",1],["b","a",1]]}"#,
+        ),
+    );
+    let bad = "RequestError";
+    for (h, args, error, message) in [
+        (u, "{}", bad, "request.args.demand"),
+        (u, r#"{"demand":null}"#, bad, "request.args.demand"),
+        (u, r#"{"demand":[["a",1]]}"#, bad, "an object of integers"),
+        (
+            u,
+            r#"{"demand":{"a":1.5}}"#,
+            bad,
+            "request.args.demand.a must be an integer",
+        ),
+        (u, r#"{"demand":{"x":0}}"#, "NodeNotFoundError", "x"),
+        (
+            u,
+            r#"{"demand":{"a":1}}"#,
+            "InvalidValueError",
+            "sum to zero",
+        ),
+        (
+            u,
+            r#"{"demand":{},"capacity":{"a":1}}"#,
+            bad,
+            "[u, v, integer]",
+        ),
+        (
+            u,
+            r#"{"demand":{},"capacity":[["a","b"]]}"#,
+            bad,
+            "[u, v, integer]",
+        ),
+        (
+            u,
+            r#"{"demand":{},"capacity":[["a",1,1]]}"#,
+            bad,
+            "[u, v, integer]",
+        ),
+        (
+            u,
+            r#"{"demand":{},"capacity":[["a","b",-1]]}"#,
+            bad,
+            "request.args.capacity[0]",
+        ),
+        (
+            u,
+            r#"{"demand":{},"capacity":[["a","b",null]]}"#,
+            bad,
+            "request.args.capacity[0]",
+        ),
+        (
+            u,
+            r#"{"demand":{},"capacity":[["a","x",1]]}"#,
+            "NodeNotFoundError",
+            "x",
+        ),
+        (
+            u,
+            r#"{"demand":{},"capacity":[["a","f",1]]}"#,
+            "EdgeNotFoundError",
+            "f",
+        ),
+        (
+            d,
+            r#"{"demand":{},"capacity":[["b","a",1]]}"#,
+            "EdgeNotFoundError",
+            "a",
+        ),
+        (
+            u,
+            r#"{"demand":{},"capacity":[["a","b",1],["b","a",2]]}"#,
+            "InvalidValueError",
+            r#"conflicting capacities for edge ("a", "b")"#,
+        ),
+        (
+            d,
+            r#"{"demand":{},"capacity":[["a","b",1],["a","b",2]]}"#,
+            "InvalidValueError",
+            r#"conflicting capacities for edge ("a", "b")"#,
+        ),
+        (
+            u,
+            r#"{"demand":{},"costs":1}"#,
+            bad,
+            "unknown field request.args.costs",
+        ),
+    ] {
+        let e = err(&mut s, &request(h, args));
+        assert_eq!(name(&e), error, "{args}: {}", e.to_text());
+        assert!(
+            text(e.at("message")).contains(message),
+            "{args}: {}",
+            e.to_text()
+        );
+    }
 }
 
 #[test]
