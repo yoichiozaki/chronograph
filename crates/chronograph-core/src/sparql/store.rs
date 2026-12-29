@@ -91,6 +91,14 @@ pub(crate) fn triple_id([s, p, o]: [&str; 3]) -> Option<String> {
     Some(id)
 }
 
+pub(super) fn checked_triple_id(parts: [&str; 3]) -> Result<Option<String>> {
+    let id = triple_id(parts);
+    if id.is_some() && nesting(parts[2]) >= crate::rdf::MAX_NESTING {
+        return Err(super::expr::too_deep());
+    }
+    Ok(id)
+}
+
 /// The node IDs of the parts of a triple term, given its own (known to be canonical); `None` for
 /// any other term.
 pub(crate) fn triple_parts(id: &str) -> Option<[&str; 3]> {
@@ -791,7 +799,7 @@ impl Store {
     /// The triple term with these parts; `None` if RDF has no such term or, for an `object` of a
     /// triple pattern, if no triple of the data has it as its object.
     pub(crate) fn triple(&mut self, parts: [Tid; 3], object: bool) -> Result<Option<Tid>> {
-        let Some(id) = triple_id(parts.map(|t| self.id(t))) else {
+        let Some(id) = checked_triple_id(parts.map(|t| self.id(t)))? else {
             return Ok(None);
         };
         if !object || self.standing.is_some() {
