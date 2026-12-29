@@ -419,9 +419,9 @@ RDF/XML):
   and the [RDF 1.2 XML Syntax] Working Draft of 10 December 2026): a dependency-free XML 1.0
   (Fifth Edition) and Namespaces in XML 1.0 parser with the XML declaration, comments, processing
   instructions, CDATA sections, character and predefined entities, and general entities declared in
-  an internal `<!DOCTYPE ... [ <!ENTITY ...> ]>` subset (used heavily by `.owl` ontologies), with
-  depth and expansion bounds that stop "billion laughs" and quadratic blowup in linear time; typed
-  node elements, property attributes (including `rdf:type`), `rdf:about`, `rdf:ID` (checked for
+  an internal `<!DOCTYPE ... [ <!ENTITY ...> ]>` subset (used heavily by `.owl` ontologies), the
+  default values and types of attributes that `<!ATTLIST ...>` declares there, with depth and
+  expansion bounds that stop "billion laughs" and quadratic blowup in linear time; typed node elements, property attributes (including `rdf:type`), `rdf:about`, `rdf:ID` (checked for
   uniqueness per resolved base IRI), `rdf:nodeID`, `rdf:resource`, `rdf:datatype`, `rdf:li` and
   `rdf:_n`, `rdf:parseType` `Resource`, `Collection`, `Literal` (Exclusive XML Canonicalization)
   and `Triple` (when `rdf:version="1.2"` is in scope; otherwise the statement is left out, as the W3C
@@ -438,9 +438,10 @@ RDF/XML):
 [RDF 1.2 XML Syntax]: https://www.w3.org/TR/2026/WD-rdf12-xml-20261210/
 
 Input is UTF-8 (`str`, bytes, or a path; a leading byte order mark is skipped), and RDF/XML bytes
-or files may also be UTF-16 (`LE` or `BE`) with a byte order mark. Errors are `RdfSyntaxError` (an
-`InvalidValueError`) with `line`, `column` (in characters) and `offset` (in bytes of the input, a
-byte order mark included); malformed input never crashes.
+or files may also be UTF-16 (`LE` or `BE`) with a byte order mark; bytes that their XML declaration
+calls `us-ascii` must be ASCII. Errors are `RdfSyntaxError` (an `InvalidValueError`) with `line`,
+`column` (in characters) and `offset` (in bytes of the input, a byte order mark included); malformed
+input never crashes.
 
 ```python
 owl_xml = """<?xml version="1.0"?>

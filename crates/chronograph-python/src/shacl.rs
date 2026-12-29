@@ -9,7 +9,7 @@ use pyo3::types::{PyDict, PyList};
 
 use crate::cancel::{Compute, list};
 use crate::ontology::PyReasoner;
-use crate::rdf::{GraphNames, graph_names, graphs_arg, text_and_format};
+use crate::rdf::{Document, GraphNames, graph_names, graphs_arg};
 use crate::{IntoPyResult, PySnapshot, cannot_pickle, parse_policy, to_py_err};
 
 mod exc {
@@ -76,10 +76,11 @@ fn _shacl_shapes(
             .py()?;
         return Ok(PyShapes { inner });
     }
-    let (text, format) = text_and_format(py, source, format.unwrap_or("turtle"))?;
+    let document = Document::new(py, source, format.unwrap_or("turtle"))?;
     let inner = py
         .compute(move || {
-            let dataset = rdf::parse_dataset(&text, format, base.as_deref())?;
+            let dataset =
+                document.read(|text, format| rdf::parse_dataset(text, format, base.as_deref()))?;
             Shapes::from_dataset_graphs(&dataset, &graphs)
         })?
         .map_err(shacl_err)?;

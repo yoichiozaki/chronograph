@@ -606,6 +606,218 @@ fn rdfxml_generated_labels_avoid_document_and_entity_node_ids() {
     );
     let ds = parse_dataset(&doc, Format::RdfXml, None).unwrap();
     assert_eq!(ds.blank_node_count(), 4, "{}", ds.to_nquads());
+
+    // The label counts as the attribute has it when its references are replaced.
+    let anonymous = "<ex:A/>";
+    for (dtd, id) in [
+        ("", "g0"),
+        ("", "g&#48;"),
+        ("", "&#x67;0"),
+        ("<!ENTITY g \"g\"><!ENTITY n \"&#48;\">", "&g;&n;"),
+    ] {
+        let named = format!("<ex:B rdf:nodeID=\"{id}\"/>");
+        let annotated = format!(
+            "<ex:B rdf:about=\"http://ex/s\"><ex:p rdf:annotationNodeID=\"{id}\">v</ex:p></ex:B>"
+        );
+        for (nodes, blank) in [
+            (format!("{anonymous}{named}"), 2),
+            (format!("{named}{anonymous}"), 2),
+            (format!("{anonymous}{annotated}"), 2),
+        ] {
+            let doc = format!(
+                "<!DOCTYPE rdf:RDF [{dtd}]><rdf:RDF xmlns:rdf=\"{RDF}\" xmlns:ex=\"http://ex/\" \
+                 rdf:version=\"1.2\">{nodes}</rdf:RDF>"
+            );
+            let ds = parse_dataset(&doc, Format::RdfXml, None).unwrap();
+            assert_eq!(ds.blank_node_count(), blank, "{doc}\n{}", ds.to_nquads());
+        }
+    }
+}
+
+#[test]
+fn text_after_a_reference_to_an_entity_stays_whatever_its_name() {
+    for name in ["e", "\u{e9}", "\u{5b9f}", "\u{5b9f}\u{4f53}"] {
+        for (value, expected) in [
+            (format!("&{name};X"), "zX"),
+            (format!("&{name};"), "z"),
+            ("&b;".to_string(), "zX"),
+            (format!("&b;&{name};Y"), "zXzY"),
+        ] {
+            let doc = format!(
+                "<!DOCTYPE e:A [<!ENTITY {name} \"z\"><!ENTITY b \"&{name};X\">]>\
+                 <e:A xmlns:e=\"urn:\" xmlns:rdf=\"{RDF}\" rdf:about=\"urn:s\" e:p=\"{value}\"/>"
+            );
+            let nquads = parse_dataset(&doc, Format::RdfXml, None)
+                .unwrap()
+                .to_nquads();
+            assert!(
+                nquads.contains(&format!("<urn:p> \"{expected}\" .")),
+                "{doc}\n{nquads}"
+            );
+        }
+    }
+}
+
+/// XML 1.0 §3.3 and §5.1: also a processor that does not validate supplies the defaults of the internal subset.
+#[test]
+fn default_attributes_of_the_internal_subset_are_supplied() {
+    let read = |dtd: &str, attributes: &str| {
+        let doc = format!(
+            "<!DOCTYPE rdf:RDF [{dtd}]><rdf:RDF xmlns:rdf=\"{RDF}\" xmlns:e=\"urn:\"><e:A{attributes}/></rdf:RDF>"
+        );
+        parse_dataset(&doc, Format::RdfXml, None).map(|d| d.to_nquads())
+    };
+    for (dtd, attributes, explicit) in [
+        ("<!ATTLIST e:A e:p CDATA \"x\">", "", " e:p=\"x\""),
+        ("<!ATTLIST e:A e:p CDATA 'x'>", " e:p=\"y\"", " e:p=\"y\""),
+        (
+            "<!ATTLIST e:A e:p CDATA #FIXED \" x  y \" rdf:about CDATA \"urn:s\">",
+            "",
+            " e:p=\" x  y \" rdf:about=\"urn:s\"",
+        ),
+        // The first declaration of an attribute counts, and the declarations of an element add up.
+        (
+            "<!ATTLIST e:A e:p CDATA #IMPLIED><!ATTLIST e:A e:p CDATA \"x\" e:q CDATA \"z\"><!ATTLIST e:B e:r CDATA \"\">",
+            "",
+            " e:q=\"z\"",
+        ),
+        // Spaces around and between the tokens of another type do not count, wherever the value comes from.
+        (
+            "<!ATTLIST e:A e:p NMTOKENS \" x  y \" e:q ( a | b ) #REQUIRED e:r NOTATION (n) #IMPLIED>",
+            " e:q=\" a \"",
+            " e:p=\"x y\" e:q=\"a\"",
+        ),
+        // A default declares a prefix, too.
+        (
+            "<!ENTITY n \"urn:f:\"><!ATTLIST e:A xmlns:f CDATA \"&n;\" f:p CDATA \"&#60;&n;>\">",
+            "",
+            " xmlns:f=\"urn:f:\" f:p=\"&lt;urn:f:>\"",
+        ),
+        ("<!ATTLIST e:A>", "", ""),
+    ] {
+        assert_eq!(
+            read(dtd, attributes).unwrap(),
+            read("", explicit).unwrap(),
+            "{dtd}"
+        );
+    }
+    for dtd in [
+        "<!ATTLIST e:A e:p>",
+        "<!ATTLIST e:A e:p TEXT \"x\">",
+        "<!ATTLIST e:A e:p CDATA x>",
+        "<!ATTLIST e:A e:p CDATA #DEFAULT \"x\">",
+        "<!ATTLIST e:A e:p (a|) \"a\">",
+        "<!ATTLIST e:A e:p CDATA \"x\"e:q CDATA \"y\">",
+        "<!ATTLIST e:A e:p CDATA \"<\">",
+        "<!ATTLIST e:A e:p CDATA \"&later;\"><!ENTITY later \"x\">",
+    ] {
+        assert!(
+            matches!(read(dtd, ""), Err(Error::RdfSyntax { .. })),
+            "{dtd}"
+        );
+    }
+
+    // Many elements with a long default are stopped as many references to a long entity are.
+    let long = "a".repeat(32_768);
+    let doc = format!(
+        "<!DOCTYPE rdf:RDF [<!ATTLIST e:A e:p CDATA \"{long}\">]><rdf:RDF xmlns:rdf=\"{RDF}\" xmlns:e=\"urn:\">\
+         {}</rdf:RDF>",
+        "<e:A/>".repeat(64)
+    );
+    let error = parse_dataset(&doc, Format::RdfXml, None).unwrap_err();
+    assert!(error.to_string().contains("expansion limit"), "{error}");
+}
+
+#[test]
+fn an_entity_may_end_with_an_empty_element() {
+    let read = |content: &str| {
+        let doc = format!(
+            "<!DOCTYPE e:A [<!ENTITY t \"{content}\">]><e:A xmlns:e=\"urn:\" xmlns:rdf=\"{RDF}\" \
+             rdf:about=\"urn:s\"><e:p rdf:parseType=\"Literal\">&t;</e:p></e:A>"
+        );
+        parse_dataset(&doc, Format::RdfXml, None).map(|d| d.to_nquads())
+    };
+    let expected = read("<b></b>").unwrap();
+    assert!(expected.contains("\"<b></b>\"^^"), "{expected}");
+    assert_eq!(read("<b/>").unwrap(), expected);
+    assert!(
+        read("<a><b/></a>")
+            .unwrap()
+            .contains("\"<a><b></b></a>\"^^")
+    );
+    for unclosed in ["<b>", "<b><b/>"] {
+        let error = read(unclosed).unwrap_err().to_string();
+        assert!(error.contains("unclosed XML element"), "{error}");
+    }
+}
+
+#[test]
+fn xml_literals_are_written_inline_only_as_deep_as_they_can_be_read() {
+    let mut inline = 0;
+    for depth in 246..=257 {
+        let literal = format!(
+            "\"{}{}\"^^<{RDF}XMLLiteral>",
+            "<a>".repeat(depth),
+            "</a>".repeat(depth)
+        );
+        for statement in [
+            format!("<urn:s> <urn:p> {literal} ."),
+            format!("<urn:s> <urn:p> [ <urn:p> {literal} ] ."),
+            format!("<urn:s> <urn:p> [ <urn:p> [ <urn:p> {literal} ] ] ."),
+            format!("<urn:s> <urn:p> <<( <urn:s> <urn:p> {literal} )>> ."),
+            format!("<urn:s> <urn:p> ( {literal} ) ."),
+        ] {
+            let s = snap(&statement, Format::Turtle);
+            let xml = serialize(&s, Format::RdfXml, &Prefixes::new()).unwrap();
+            assert_eq!(
+                snap(&xml, Format::RdfXml).content_digest(),
+                s.content_digest(),
+                "{depth}: {xml}"
+            );
+            inline += usize::from(xml.contains("parseType=\"Literal\""));
+        }
+        let s = snap(&format!("<urn:s> <urn:p> {literal} ."), Format::Turtle);
+        let xml = serialize(&s, Format::RdfXml, &Prefixes::new()).unwrap();
+        assert_eq!(xml.contains("parseType=\"Literal\""), depth <= 253);
+    }
+    assert!(inline > 20, "{inline}");
+}
+
+#[test]
+fn the_xml_declaration_names_one_encoding_and_the_bytes_have_it() {
+    let read = |declaration: &str, value: &str| {
+        let doc =
+            format!("<?xml version=\"1.0\"{declaration}?><e:A xmlns:e=\"urn:\" e:p=\"{value}\"/>");
+        let text = decode_xml(doc.as_bytes())?;
+        parse_dataset(&text, Format::RdfXml, None).map(|d| d.len())
+    };
+    let utf8 = " encoding=\"UTF-8\"";
+    assert_eq!(read(utf8, "\u{e9}").unwrap(), 2);
+    assert_eq!(read(" encoding=\"us-ascii\"", "e").unwrap(), 2);
+    assert!(read(&utf8.repeat(2), "e").is_err());
+    let Err(Error::RdfSyntax { offset, column, .. }) = read(" encoding=\"US-ASCII\"", "\u{e9}")
+    else {
+        panic!("not ASCII")
+    };
+    assert_eq!((offset, column), (66, 67));
+}
+
+#[test]
+fn errors_in_utf16_count_the_bytes_of_the_input() {
+    for value in ["", "\u{1f600}", "\u{e9}\u{5b9f}"] {
+        let doc = format!("<e:A xmlns:e=\"urn:\" e:p=\"{value}\"></e:B>");
+        let before = doc[..doc.find("</").unwrap()].encode_utf16().count();
+        for order in [u16::to_le_bytes, u16::to_be_bytes] {
+            let units = std::iter::once(0xfeff).chain(doc.encode_utf16());
+            let bytes: Vec<u8> = units.flat_map(order).collect();
+            let text = decode_xml(&bytes).unwrap();
+            let error = parse_dataset(&text, Format::RdfXml, None).unwrap_err();
+            let Error::RdfSyntax { offset, .. } = utf16_error(error, &text) else {
+                panic!("a syntax error")
+            };
+            assert_eq!(offset, 2 + 2 * before, "{doc}");
+        }
+    }
 }
 
 #[test]
