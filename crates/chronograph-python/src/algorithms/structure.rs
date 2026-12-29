@@ -1259,13 +1259,10 @@ fn min_cost_flow<'py>(
     let need: Vec<(String, i128)> = mapping(demand, "demand", |k, v| {
         Ok((check_id(k, "node")?, arg::read(&v, &"a demand")?))
     })?;
-    let mut caps: HashMap<(String, String), u128> = HashMap::new();
-    let keys: Vec<(String, String)> = capacity
+    let entries: Vec<((String, String), u128)> = capacity
         .map(|c| {
             mapping(c, "capacity", |k, v| {
-                let key = extract_pair(k)?;
-                caps.insert(key.clone(), arg::read(&v, &"a capacity")?);
-                Ok(key)
+                Ok((extract_pair(k)?, arg::read(&v, &"a capacity")?))
             })
         })
         .transpose()?
@@ -1274,29 +1271,22 @@ fn min_cost_flow<'py>(
     let directed = g.is_directed();
     py.compute(move || {
         // A key that names no edge would be ignored, leaving that capacity unbounded.
-        for (u, v) in &keys {
-            g.weight(u, v)?;
-            if !directed
-                && let Some(back) = caps.get(&(v.clone(), u.clone()))
-                && Some(back) != caps.get(&(u.clone(), v.clone()))
+        let mut caps = HashMap::new();
+        for ((u, v), value) in entries {
+            g.weight(&u, &v)?;
+            let key = if !directed && u > v { (v, u) } else { (u, v) };
+            if let Some(old) = caps.insert(key.clone(), value)
+                && !directed
+                && old != value
             {
+                let (u, v) = key;
                 return Err(core::Error::InvalidArgument(format!(
                     "conflicting capacities for edge ({u:?}, {v:?})"
                 )));
             }
         }
         let refs: Vec<(&str, i128)> = need.iter().map(|(a, d)| (a.as_str(), *d)).collect();
-        let lookup = |u: &str, v: &str| {
-            caps.get(&(u.to_owned(), v.to_owned()))
-                .copied()
-                .or_else(|| {
-                    if directed {
-                        None
-                    } else {
-                        caps.get(&(v.to_owned(), u.to_owned())).copied()
-                    }
-                })
-        };
+        let lookup = |u: &str, v: &str| caps.get(&(u.to_owned(), v.to_owned())).copied();
         alg::min_cost_flow(&g, &refs, &lookup)
     })
     .py()?
