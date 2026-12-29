@@ -149,6 +149,23 @@ pub(crate) fn with_labels(id: &str, new: &mut dyn FnMut(&str) -> Option<String>)
     }
 }
 
+/// Whether the blank node with this label is a new one of an update (see [`super::change::new_label`]).
+pub(super) fn is_new(label: &str) -> bool {
+    label.contains(' ')
+}
+
+/// Whether the node ID is that of a new blank node, or of a triple term with one in it.
+fn has_new_blank(mut id: &str) -> bool {
+    let new = |id: &str| id.strip_prefix("_:").is_some_and(is_new);
+    while let Some([s, _, o]) = triple_parts(id) {
+        if new(s) {
+            return true;
+        }
+        id = o;
+    }
+    new(id)
+}
+
 /// The term with a node ID that an evaluation has. Its blank nodes may be new ones, which an update
 /// labels in a way that no data can, or those of a shapes graph, which have such labels as well.
 pub(super) fn term_of(id: &str) -> Result<Term> {
@@ -729,9 +746,14 @@ impl Store {
         check_edge(self.src.names.get(s), self.src.names.get(o), key)
     }
 
+    /// The node of a term. A node that is no term can have the ID of a new blank node, but is not it.
+    fn node(&self, id: &str) -> Option<Handle> {
+        self.src.find(id).filter(|_| !has_new_blank(id))
+    }
+
     /// The ID of the term with node ID `id`.
     pub(crate) fn intern_id(&mut self, id: &str) -> Tid {
-        if let Some(h) = self.src.find(id) {
+        if let Some(h) = self.node(id) {
             return Tid::node(h);
         }
         if let Some(t) = self.extra_index.get(id) {
@@ -810,7 +832,7 @@ impl Store {
         if !object || self.standing.is_some() {
             return Ok(Some(self.intern_id(&id)));
         }
-        if let Some(h) = self.src.find(&id) {
+        if let Some(h) = self.node(&id) {
             return Ok(Some(Tid::node(h)));
         }
         // It may be that of an annotation. In a merge its blank nodes can have other labels than in
@@ -1198,8 +1220,7 @@ impl Store {
 
     /// The ID of a term if the store or the query already knows it, without adding it.
     pub(crate) fn find_term(&self, id: &str) -> Option<Tid> {
-        self.src
-            .find(id)
+        self.node(id)
             .map(Tid::node)
             .or_else(|| self.lookup_extra(id))
     }

@@ -66,7 +66,8 @@ assert rdf.parse(turtle, "turtle").content_digest() == v2.content_digest()
 A snapshot holds RDF as a **directed multigraph**. The mapping is lossless in both directions
 with the RDF 1.2 formats:
 `parse(serialize(s))` gives `s` back for every snapshot that `parse`, `load_into` or `append_into`
-made, and a snapshot that RDF cannot represent is rejected with an error that says why.
+made (after a merge, an append can leave [gaps in the labels](#merging-versions) of blank nodes that it
+does not concern), and a snapshot that RDF cannot represent is rejected with an error that says why.
 
 **Nodes.** Every term that is the subject or the object of a triple is one node. Its node ID is
 the term's *node ID*, and the three kinds of terms cannot collide:
@@ -239,8 +240,9 @@ document with the statements of both:
 It is all or nothing, like `load_into`: after an error the workspace and its uncommitted changes are
 as before. Like a SPARQL [update](sparql.md#updates), an append writes only what the document changes
 and leaves alone what RDF does not see (weights, attributes of nodes, isolated nodes). Its cost
-follows the document and the blank nodes connected to its own; the first one with a blank node also
-makes an index of the workspace's blank nodes, which the workspace keeps.
+follows the document, the blank nodes connected to its own and the equal structures that have to take
+other numbers; the first one with a blank node also makes an index of the workspace's blank nodes, which
+the workspace keeps.
 
 ## Merging versions
 
@@ -369,6 +371,10 @@ A merge knows a blank node by its label, and the label [describes the node](#the
 - Blank nodes about which the same is said have the same label. So two branches that each add such a node
   have one in the merge, because a merge takes equal changes for one. Updates one after the other,
   `append_into` and [`ontology.integrate`](ontology.md#integration) keep the two apart.
+- A merge does not rename blank nodes. If one branch has removed some of several equal ones and the other
+  has added more, the numbers in their labels can have gaps, and loading the same triples gives other
+  labels. An update or append that adds or removes such a blank node closes the gaps among those equal to
+  it, and `rdf.parse(rdf.serialize(merged, "nt"), "nt")` closes all.
 
 `implied_nodes` makes no difference to either. Give an IRI to what several branches edit, and to things
 that are two although nothing tells them apart.
