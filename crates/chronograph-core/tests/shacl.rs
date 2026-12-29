@@ -992,6 +992,30 @@ fn target_membership_follows_types_subjects_and_objects() {
 }
 
 #[test]
+fn only_declared_shapes_target_their_instances_as_classes() {
+    let constraint = "sh:property [ sh:path ex:name ; sh:minCount 1 ]";
+    let mut g = Graph::new_multi(true);
+    load(&mut g, "ex:x a ex:Person .");
+    let data = g.commit("v1");
+    let count = |ttl: &str| {
+        let v = Validator::build(&data, &shapes(ttl)).unwrap();
+        (v.conforms(), v.focus_node_count())
+    };
+    // Shapes because of their parameter: section 2.1.3.3 of the Recommendation gives them no target.
+    for node in ["ex:Person", "[]"] {
+        let found = count(&format!("{node} a rdfs:Class ; {constraint} ."));
+        assert_eq!(found, (true, 0), "{node}");
+    }
+    let declared = |node: &str| format!("{node} a rdfs:Class , sh:NodeShape ; {constraint} .");
+    assert_eq!(count(&declared("ex:Person")), (false, 1));
+    let property = "ex:Person a rdfs:Class , sh:PropertyShape ; sh:path ex:name ; sh:minCount 1 .";
+    assert_eq!(count(property), (false, 1));
+    let blank = format!("{PREFIXES}{}", declared("[]"));
+    let e = Shapes::parse(&blank, Format::Turtle, None).unwrap_err();
+    assert!(e.to_string().contains("so it must be an IRI"), "{e}");
+}
+
+#[test]
 fn class_hierarchy_changes_rebuild_only_when_they_matter() {
     let s = shapes(
         "ex:S a sh:NodeShape ; sh:targetClass ex:Person ;

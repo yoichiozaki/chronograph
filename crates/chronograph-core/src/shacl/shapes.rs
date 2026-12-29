@@ -1270,9 +1270,10 @@ pub(crate) fn compile(g: &Triples) -> Result<Compiled> {
         property_shapes: g.instances(PROPERTY_SHAPE),
     };
     let shapes = shape_nodes(g)?;
-    // Implicit class targets: shapes that are also classes.
-    let classes = g.instances(RDFS_CLASS);
-    let implicit: BTreeSet<Arc<str>> = shapes.intersection(&classes).cloned().collect();
+    // Implicit class targets: classes that are declared as shapes (section 2.1.3.3). What is a shape
+    // for another reason, such as a parameter, has no such target.
+    let mut implicit = g.instances(RDFS_CLASS);
+    implicit.retain(|c| kinds.node_shapes.contains(c) || kinds.property_shapes.contains(c));
     if let Some(node) = implicit.iter().find(|node| node.starts_with("_:")) {
         return Err(invalid(
             node,
