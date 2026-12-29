@@ -3085,6 +3085,18 @@ fn exact_results_are_rational_strings() {
     );
     // The cheapest a-f route under the cost attribute (weight + 0.5 per edge): a-c-d-f.
     assert_eq!(text(cost.at("value")), "11/2");
+    let stats = flow.at("stats");
+    assert_eq!(
+        int(stats.at("exact_solves")),
+        i128::from(core.stats().exact_solves)
+    );
+    let e = err(
+        &mut s,
+        &format!(
+            r#"{{"op":"run","snapshot":{h},"algorithm":"multicommodity_flow","args":{{"commodities":[["a","f",3],["b","e","3/2"]],"objective":"max_concurrent","max_pivots":0}}}}"#
+        ),
+    );
+    assert_eq!(name(&e), "ConvergenceError");
     for bad in [
         r#"{"commodities":[["a"]]}"#,
         r#"{"commodities":[["a","f","x"]]}"#,
@@ -3163,6 +3175,18 @@ fn linear_programs_are_changed_and_solved_again() {
     let first = ok(&mut s, &solve("4", ""));
     assert!(pivots(&first) > 0);
     assert_eq!(basis(&first), r#"{"variables":"UB","constraints":"UB"}"#);
+    // The budget of pivots: enough of them change nothing, one less ends the call.
+    let budget = |max: i128| solve("4", &format!(r#","max_pivots":{max}"#));
+    assert_eq!(ok(&mut s, &budget(pivots(&first))), first);
+    let e = err(&mut s, &budget(pivots(&first) - 1));
+    assert_eq!(name(&e), "ConvergenceError");
+    assert_eq!(int(e.at("iterations")), pivots(&first) - 1);
+    assert_eq!(name(&err(&mut s, &budget(-1))), "RequestError");
+    let exact = ok(&mut s, &solve("4", r#","float_guidance":false"#));
+    for (answer, solves) in [(&first, 0), (&exact, 1)] {
+        assert_eq!(int(answer.at("stats").at("exact_solves")), solves);
+        assert_eq!(int(answer.at("stats").at("refinements")), 0);
+    }
     // The program at hand counts, not the one that the basis is from.
     let from = format!(r#","basis":{}"#, basis(&first));
     let warm = ok(&mut s, &solve("5", &from));

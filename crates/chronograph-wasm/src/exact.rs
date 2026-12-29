@@ -5,7 +5,9 @@
 
 use std::sync::Arc;
 
-use chronograph_core::algorithms::{Commodity, FlowObjective, multicommodity_flow as solve_flow};
+use chronograph_core::algorithms::{
+    Commodity, FlowObjective, FlowOptions, multicommodity_flow_with,
+};
 use chronograph_core::lp::{Goal, LinearProgram, LpBasis, LpOptions, Relation};
 use chronograph_core::{BigInt, Rational, Snapshot};
 
@@ -77,8 +79,8 @@ fn array<'a>(j: &'a Json, what: &str) -> Result<&'a [Json], ApiError> {
     }
 }
 
-/// `{"commodities": [[source, sink, demand?], ...], "objective", "cost"}` → the flow, its
-/// certificate and its work counters.
+/// `{"commodities": [[source, sink, demand?], ...], "objective", "cost", "max_pivots"}` → the
+/// flow, its certificate and its work counters.
 pub(crate) fn multicommodity_flow(s: &Snapshot, a: &Args) -> Result<Json, ApiError> {
     let field = a.field("commodities");
     let mut list = Vec::new();
@@ -112,7 +114,8 @@ pub(crate) fn multicommodity_flow(s: &Snapshot, a: &Args) -> Result<Json, ApiErr
             )));
         }
     };
-    let r = solve_flow(s, &list, objective)?;
+    let options = FlowOptions::new().with_max_pivots(a.opt_u32("max_pivots")?);
+    let r = multicommodity_flow_with(s, &list, objective, options)?;
     let stats = r.stats();
     Ok(obj([
         ("objective", Json::Str(r.objective().as_str().into())),
@@ -135,6 +138,8 @@ pub(crate) fn multicommodity_flow(s: &Snapshot, a: &Args) -> Result<Json, ApiErr
                 ("rows", uint(u128::from(stats.rows))),
                 ("float_pivots", uint(u128::from(stats.float_pivots))),
                 ("exact_pivots", uint(u128::from(stats.exact_pivots))),
+                ("refinements", uint(u128::from(stats.refinements))),
+                ("exact_solves", uint(u128::from(stats.exact_solves))),
             ]),
         ),
     ]))
@@ -342,9 +347,12 @@ pub(crate) fn update_program(a: &Args, lp: &LinearProgram) -> Result<LinearProgr
     Ok(lp)
 }
 
-/// Solves `lp` with the request's `float_guidance`, from its `basis` if it has one.
+/// Solves `lp` with the request's `float_guidance` and `max_pivots`, from its `basis` if it has
+/// one.
 pub(crate) fn solve_program(a: &Args, lp: &LinearProgram) -> Result<Json, ApiError> {
-    let options = LpOptions::new().with_float_guidance(a.bool_or("float_guidance", true)?);
+    let options = LpOptions::new()
+        .with_float_guidance(a.bool_or("float_guidance", true)?)
+        .with_max_pivots(a.opt_u32("max_pivots")?);
     let s = match a.opt("basis") {
         None => lp.solve_with(options)?,
         Some(basis) => {
@@ -378,6 +386,8 @@ pub(crate) fn solve_program(a: &Args, lp: &LinearProgram) -> Result<Json, ApiErr
                 ("bland_pivots", uint(u128::from(stats.bland_pivots))),
                 ("factorizations", uint(u128::from(stats.factorizations))),
                 ("basis_repairs", uint(u128::from(stats.basis_repairs))),
+                ("refinements", uint(u128::from(stats.refinements))),
+                ("exact_solves", uint(u128::from(stats.exact_solves))),
             ]),
         ),
     ]))

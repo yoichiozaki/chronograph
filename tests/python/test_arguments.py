@@ -359,7 +359,9 @@ class Arguments(unittest.TestCase):
             "Triple": rdf.Triple("http://ex/a", "http://ex/p", "http://ex/b"),
             "Inconsistency": ontology.Inconsistency("rule", ("http://ex/a",)),
             "LinearProgram": algorithms.LinearProgram([1, 1], [([1, 1], ">=", 1)]),
+            "LinearProgramResult": algorithms.linear_program([1], [([1], ">=", 1)]),
             "LinearProgramBasis": algorithms.LinearProgramBasis("B", ""),
+            "MulticommodityFlowResult": algorithms.multicommodity_flow(s, [("a", "b")]),
             "CancellationToken": cg.CancellationToken(),
         }
 
