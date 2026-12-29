@@ -1,11 +1,12 @@
 import { ChronographError } from "./chronograph.js";
 import { $, attrsInput, describe, field, h, jsonInput, keepLineBreaks, setStatus, textOf } from "./dom.js";
+import { StoppedError } from "./engine.js";
 import { changeOf, describeEdit, freeKey, noEdge, replay } from "./staging.js";
 import { fieldText, formatValue, parseInteger, parseWeight } from "./values.js";
 
 /** The staged edits, the forms that make them, and commits. */
 export function createEditing(page) {
-  const { S, head, viewed, remember, content, edgeCount, touch } = page;
+  const { S, head, viewed, content, edgeCount, advance, touch } = page;
 
   /** The fields of the edge form that follow the edge (see liveField). */
   const live = {};
@@ -147,34 +148,36 @@ export function createEditing(page) {
     field(edge, "weight").focus();
   }
 
-  function commitPending(message, timestamp) {
-    touch();
-    const { steps } = staged();
-    let rec;
+  /** Commits the edits of `asked` that are still staged. Those that have come since stay staged. */
+  async function commitPending(asked, message, timestamp, committed) {
+    const { steps: all } = staged();
+    const steps = all.filter((s, i) => asked.includes(S.pending[i]));
+    if (asked.length && !steps.length) return; // a second click, or all of them were discarded
+    const edits = S.pending.filter((e) => asked.includes(e));
+    let made;
+    let done;
     try {
       const { problem } = steps.find((s) => s.problem) ?? {};
       if (problem) throw new Error(problem);
-      rec = remember(page.engine.commit(head().snapshot, steps.map((s) => s.edit), message, timestamp));
+      done = await advance(() => page.engine.commit(head().snapshot, steps.map((s) => s.edit), message, timestamp), {}, (rec) => {
+        made = rec;
+        S.pending = S.pending.filter((e) => !edits.includes(e));
+        committed();
+      });
     } catch (e) {
+      if (e instanceof StoppedError) throw e;
+      // The commit exists: this is a display problem, not a lost commit.
+      if (made) return setStatus(`Committed v${made.version} on “${S.branch}”, but it could not be displayed: ${describe(e)}`, true);
       // The engine names the edit that it refuses. It would do so again until the list or the head changes.
-      const step = e instanceof ChronographError ? steps[e.details.index] : undefined;
+      const refused = e instanceof ChronographError ? edits[e.details.index] : undefined;
+      const step = refused && staged().steps[S.pending.indexOf(refused)];
       if (step) step.problem = describe(e);
       renderPending();
       setStatus(`Nothing was committed. ${describe(e)}`, true);
-      return false;
+      return;
     }
-    S.branches.set(S.branch, rec.version);
-    S.pending = [];
-    // The commit exists from here on: a failure below is a display problem, not a lost commit.
-    try {
-      renderPending();
-      const note = page.advanceIndex(rec);
-      page.viewVersion(rec.version);
-      setStatus(`Committed v${rec.version} on “${S.branch}”: ${rec.nodes} nodes, ${edgeCount(rec)}.${note}`);
-    } catch (e) {
-      setStatus(`Committed v${rec.version} on “${S.branch}”, but it could not be displayed: ${describe(e)}`, true);
-    }
-    return true;
+    const { rec, note } = done;
+    setStatus(`Committed v${rec.version} on “${S.branch}”: ${rec.nodes} nodes, ${edgeCount(rec)}.${note}`);
   }
 
   function nextNodeId() {
@@ -274,8 +277,12 @@ export function createEditing(page) {
         const t = field(f, "timestamp").value.trim();
         timestamp = t ? parseInteger(t, "the timestamp") : undefined;
       } catch (e) { formError(e); return; }
-      const message = field(f, "message");
-      if (commitPending(message.value || `${S.pending.length} edit(s)`, timestamp)) message.value = "";
+      const { pending } = S;
+      const input = field(f, "message");
+      const message = input.value;
+      page.act("Committing", () => commitPending(pending, message || `${pending.length} edit(s)`, timestamp, () => {
+        if (input.value === message) input.value = "";
+      }));
     });
     field($("form-commit"), "discard").addEventListener("click", () => setPending([]));
   }

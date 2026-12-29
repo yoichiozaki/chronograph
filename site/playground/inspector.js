@@ -36,11 +36,33 @@ export function createInspector(page) {
     $("inspector").querySelector("h3")?.focus();
   }
 
+  let asked = null; // the history that the inspector shows or waits for
+  let known = null; // { key, events } of the last one
+
+  /** Fills a list with the history of what is selected, as soon as the engine has time for it. */
+  function historyOf(op, fields, line) {
+    const list = h("ol", {});
+    const key = JSON.stringify([op, fields]);
+    const fillIn = () => list.replaceChildren(...known.events.map((e) => h("li", {}, line(e))));
+    asked = key;
+    if (known?.key === key) fillIn();
+    else {
+      list.append(h("li", { class: "muted" }, "…"));
+      page.act("Reading the history of the selection", async () => {
+        if (asked !== key) return;
+        if (known?.key !== key) known = { key, events: await page.engine.call(op, fields) };
+        fillIn();
+      }, { patient: true, quiet: true });
+    }
+    return list;
+  }
+
   function renderInspector() {
     const box = $("inspector");
     const rec = viewed();
     const [a, b] = S.selected;
     if (!rec) return;
+    asked = null;
     renderPickers(rec);
     if (a === undefined) {
       box.replaceChildren(h("p", { class: "muted" }, "Nothing is selected."));
@@ -69,8 +91,8 @@ export function createInspector(page) {
         );
       }
       if (!S.view.derived) {
-        const events = page.engine.call("node_history", { snapshot: rec.snapshot, id: a });
-        parts.push(h("h4", {}, "History on this version's lineage"), h("ol", {}, events.map((e) => h("li", {}, `${e.after ? "added" : "removed"} in ${versionText(e.version)}`))));
+        parts.push(h("h4", {}, "History on this version's lineage"),
+          historyOf("node_history", { snapshot: rec.snapshot, id: a }, (e) => `${e.after ? "added" : "removed"} in ${versionText(e.version)}`));
       }
     } else {
       const e = findEdge(a, b);
@@ -86,8 +108,8 @@ export function createInspector(page) {
         );
       } else parts.push(h("dl", {}, h("dt", {}, "weight"), h("dd", {}, String(e.weight)), h("dt", {}, "attributes"), h("dd", {}, formatValue(e.attrs))));
       if (!S.view.derived) {
-        const events = page.engine.call("edge_history", { snapshot: rec.snapshot, u: a, v: b });
-        parts.push(h("h4", {}, rec.multigraph ? "History of the smallest weight" : "Weight history"), h("ol", {}, events.map((x) => h("li", {}, `${x.before ?? "absent"} → ${x.after ?? "absent"} in ${versionText(x.version)}`))));
+        parts.push(h("h4", {}, rec.multigraph ? "History of the smallest weight" : "Weight history"),
+          historyOf("edge_history", { snapshot: rec.snapshot, u: a, v: b }, (x) => `${x.before ?? "absent"} → ${x.after ?? "absent"} in ${versionText(x.version)}`));
       }
     }
     box.replaceChildren(...parts.filter(Boolean));

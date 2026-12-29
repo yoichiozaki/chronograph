@@ -31,9 +31,9 @@ const nodeEdits = (ids, attrs = () => undefined) => ids.map((id) => ({ op: "add_
 export const SAMPLES = {
   rail: {
     title: "Rail network with branches (scenario)",
-    build({ S, engine, remember, commitOn, branchAt }) {
+    async build({ S, engine, remember, commitOn, branchAt }) {
       const stations = [...new Set(RAIL.flatMap(([u, v]) => [u, v]))].filter((s) => s !== "Kanazawa");
-      const v1 = remember(engine.create({
+      const v1 = remember(await engine.create({
         directed: false,
         message: "2024 timetable",
         timestamp: 2024,
@@ -43,39 +43,39 @@ export const SAMPLES = {
         ],
       }));
       S.branches.set("main", v1.version);
-      const v2 = commitOn("main", [
+      const v2 = await commitOn("main", [
         { op: "add_node", id: "Kanazawa", attrs: { label: "Station", kind: "station" } },
         { op: "add_edge", u: "Toyama", v: "Kanazawa", weight: 22, attrs: { type: "SHINKANSEN", line: "Hokuriku" } },
       ], "Hokuriku line reaches Kanazawa", 2025);
       branchAt("storm", v1.version);
-      commitOn("storm", [{ op: "remove_edge", u: "Atami", v: "Mishima" }], "Typhoon closes Atami–Mishima", 2025);
+      await commitOn("storm", [{ op: "remove_edge", u: "Atami", v: "Mishima" }], "Typhoon closes Atami–Mishima", 2025);
       branchAt("maglev", v2.version);
-      commitOn("maglev", [
+      await commitOn("maglev", [
         { op: "add_edge", u: "Shinagawa", v: "Nagoya", weight: 40, attrs: { type: "MAGLEV", line: "Chuo" } },
       ], "Chuo maglev Shinagawa–Nagoya (40 min)", 2034);
-      commitOn("main", [{ op: "set_weight", u: "Nagoya", v: "Kyoto", weight: 33 }], "Faster Nozomi: Nagoya–Kyoto 33 min", 2026);
+      await commitOn("main", [{ op: "set_weight", u: "Nagoya", v: "Kyoto", weight: 33 }], "Faster Nozomi: Nagoya–Kyoto 33 min", 2026);
       S.branch = "main";
       return "Try: merge the storm and maglev branches into main, scrub the timeline, or run shortest paths from Tokyo.";
     },
   },
   supply: {
     title: "Supply chain with capacities (directed)",
-    build({ S, engine, remember, commitOn }) {
+    async build({ S, engine, remember, commitOn }) {
       const sites = [...new Set(SUPPLY.flatMap(([u, v]) => [u, v]))];
-      const v1 = remember(engine.create({
+      const v1 = remember(await engine.create({
         directed: true,
         message: "Baseline network",
         edits: [...nodeEdits(sites, (id) => ({ label: id.split("-")[0] })), ...SUPPLY.map(([u, v, w]) => ({ op: "add_edge", u, v, weight: w }))],
       }));
       S.branches.set("main", v1.version);
-      commitOn("main", [{ op: "add_edge", u: "Mine-South", v: "Mill", weight: 6 }], "New rail spur Mine-South → Mill");
+      await commitOn("main", [{ op: "add_edge", u: "Mine-South", v: "Mill", weight: 6 }], "New rail spur Mine-South → Mill");
       return "Try the maximum_flow or minimum_cut algorithm from Mine-North to Store-3, or a topological sort.";
     },
   },
   timetable: {
     title: "Timetable with parallel services (multigraph)",
-    build({ S, engine, remember }) {
-      const v1 = remember(engine.create({
+    async build({ S, engine, remember }) {
+      const v1 = remember(await engine.create({
         directed: true,
         multigraph: true,
         message: "Services of a day",
@@ -95,16 +95,16 @@ export const SAMPLES = {
   grid: { title: "Grid 6 × 8", generator: ["grid_2d_graph", { m: 6, n: 8 }] },
   empty: {
     title: "Empty directed graph",
-    build({ S, engine, remember }) {
-      const v1 = remember(engine.create({ directed: true, message: "empty" }));
+    async build({ S, engine, remember }) {
+      const v1 = remember(await engine.create({ directed: true, message: "empty" }));
       S.branches.set("main", v1.version);
       return "Double-click the canvas to stage nodes, then commit.";
     },
   },
   emptyu: {
     title: "Empty undirected graph",
-    build({ S, engine, remember }) {
-      const v1 = remember(engine.create({ directed: false, message: "empty" }));
+    async build({ S, engine, remember }) {
+      const v1 = remember(await engine.create({ directed: false, message: "empty" }));
       S.branches.set("main", v1.version);
       return "Double-click the canvas to stage nodes, then commit.";
     },

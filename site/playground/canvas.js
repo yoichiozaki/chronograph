@@ -1,5 +1,6 @@
 import { emptyMarks, pathEdges } from "./algorithms.js";
 import { $, field, h, setStatus, svg } from "./dom.js";
+import { StoppedError } from "./engine.js";
 import { ARROW, edgeShape, freeAngle, freePlace, loopShape } from "./drawing.js";
 import { compareValues, edgeKey, fieldText, formatNumber, formatValue, toNumber } from "./values.js";
 
@@ -46,14 +47,30 @@ export function createCanvas(page) {
   }
 
   /** Forgets where these nodes were, which are staged no longer. The next one with such an ID is a new
-   * node, unless there is a version that has one, or the graph on display does. */
+   * node, unless there is a version that has one, or the graph on display does. The engine knows the versions,
+   * so the place of a node that they have comes back when it has answered. */
   function forgetPlaces(ids) {
     const heads = [...S.branches.values()].map((version) => S.commits.get(version).snapshot);
-    const known = (id, snapshots) => snapshots.some((snapshot) => page.engine.call("node_history", { snapshot, id }).length > 0);
+    const shown = new Set(content(viewed()).nodes.map((n) => n.id));
+    const { commits, positions } = S;
+    const home = S.view.home?.positions;
+    const taken = new Map(); // ID -> [places, place]
     for (const id of ids) {
-      if (!known(id, [...heads, viewed().snapshot])) S.positions.delete(id);
-      if (!known(id, heads)) S.view.home?.positions.delete(id);
+      const from = [shown.has(id) ? undefined : positions, home].filter((places) => places?.has(id));
+      if (from.length) taken.set(id, from.map((places) => [places, places.get(id)]));
+      for (const places of from) places.delete(id);
     }
+    if (!taken.size) return;
+    page.act("Looking for the places of nodes", async () => {
+      for (const [id, places] of taken) {
+        for (const snapshot of heads) {
+          if (S.commits !== commits) return; // another graph has come
+          if (!(await page.engine.call("node_history", { snapshot, id })).length) continue;
+          for (const [map, place] of places) if (!map.has(id)) map.set(id, place);
+          break;
+        }
+      }
+    }, { patient: true, quiet: true });
   }
 
   /** Shows the whole graph if one of these nodes is drawn outside the canvas. */
@@ -65,21 +82,22 @@ export function createCanvas(page) {
     if (hidden.some((p) => outside(p.x * k + x, clientWidth) || outside(p.y * k + y, clientHeight))) fit();
   }
 
-  function relayout(animate = true) {
-    const rec = viewed();
-    if (!rec) return;
-    if (rec.nodes === 0) {
-      // Nothing to lay out, but the view may be that of another graph.
-      fit();
-      return;
-    }
-    if (S.marks.layout) S.marks = emptyMarks(S.marks.version); // the canvas has another layout now
-    let layout;
+  /** The layout of the page for a graph. */
+  async function layoutOf(rec) {
+    if (rec.nodes === 0) return [];
     try {
-      layout = page.engine.run(rec.snapshot, rec.nodes <= 60 ? "kamada_kawai_layout" : "spring_layout", rec.nodes <= 60 ? { weighted: false } : { seed: 1, iterations: 120 });
-    } catch {
-      layout = page.engine.run(rec.snapshot, "circular_layout");
+      return await page.engine.run(rec.snapshot, rec.nodes <= 60 ? "kamada_kawai_layout" : "spring_layout", rec.nodes <= 60 ? { weighted: false } : { seed: 1, iterations: 120 });
+    } catch (e) {
+      if (e instanceof StoppedError) throw e;
+      return page.engine.run(rec.snapshot, "circular_layout");
     }
+  }
+
+  /** Puts the viewed graph into the layout of the page. */
+  function place(layout, animate) {
+    // Without a node there is nothing to lay out, but the view may be that of another graph.
+    if (!layout.length) return fit();
+    if (S.marks.layout) S.marks = emptyMarks(S.marks.version); // the canvas has another layout now
     applyLayout(layout, animate);
   }
 
@@ -394,7 +412,7 @@ export function createCanvas(page) {
   }
 
   function setupCanvas() {
-    $("relayout").addEventListener("click", () => relayout(true));
+    $("relayout").addEventListener("click", () => page.act("Computing the layout", async () => place(await layoutOf(viewed()), true)));
     $("zoom-in").addEventListener("click", () => zoom(1.25));
     $("zoom-out").addEventListener("click", () => zoom(0.8));
     $("fit").addEventListener("click", fit);
@@ -455,11 +473,17 @@ export function createCanvas(page) {
       if (downOnElement || S.view?.derived) return;
       const at = worldPoint(event);
       // The edit goes on top of the head, so its ID must be free there.
-      if (!isHeadView()) page.viewVersion(S.branches.get(S.branch));
-      const id = page.nextNodeId();
-      S.positions.set(id, at);
-      page.stage({ op: "add_node", id });
-      setStatus(`Staged node ${id}. Select two nodes (shift-click) to fill in the edge form, then commit.`);
+      const add = () => {
+        const id = page.nextNodeId();
+        S.positions.set(id, at);
+        page.stage({ op: "add_node", id });
+        setStatus(`Staged node ${id}. Select two nodes (shift-click) to fill in the edge form, then commit.`);
+      };
+      if (isHeadView()) return add();
+      page.act("Showing the head", async () => {
+        await page.viewVersion(S.branches.get(S.branch));
+        add();
+      });
     });
     // The node with the focus is where the Tab key comes back to.
     canvas.addEventListener("focusin", (event) => {
@@ -532,5 +556,5 @@ export function createCanvas(page) {
   /** The nodes on the canvas: ID -> element and radius. */
   const drawn = () => elements.nodes;
 
-  return { forgetPlaces, reveal, draw, relayout, applyLayout, render, setupCanvas, setSelection, finishMotion, drawn };
+  return { forgetPlaces, reveal, draw, layoutOf, place, applyLayout, render, setupCanvas, setSelection, finishMotion, drawn };
 }

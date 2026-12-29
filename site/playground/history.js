@@ -1,11 +1,19 @@
 import { ChronographError } from "./chronograph.js";
 import { $, describe, field, h, setStatus, showError, svg } from "./dom.js";
+import { StoppedError } from "./engine.js";
 
 const LANES = ["var(--lane-0)", "var(--lane-1)", "var(--lane-2)", "var(--lane-3)", "var(--lane-4)", "var(--lane-5)"];
 
 /** The versions and branches: the picture of the history, the time axis, branches, merges, reverts, diffs. */
 export function createHistory(page) {
-  const { S, head, viewed, remember, content, branchAt, touch } = page;
+  const { S, head, viewed, remember, prepare, advance, branchAt, touch } = page;
+
+  /** Shows a version that the user has chosen. Of several in quick succession only the last one counts. */
+  const choose = (version, undo) => page.act("Showing a version", async () => {
+    if (!S.view.derived && version === S.view.version) return;
+    if (!S.commits.has(version)) remember(await page.engine.call("ancestor", { snapshot: head().snapshot, version }), { hidden: true });
+    await page.viewVersion(version);
+  }, { goal: "version", undo });
 
   function renderBranches() {
     const names = S.branchOrder.filter((b) => S.branches.has(b));
@@ -78,7 +86,7 @@ export function createHistory(page) {
         `${c.nodes} nodes`,
         c.multigraph ? `${c.edges} connected pairs` : `${c.edges} edges`,
       ].join(", "));
-      g.addEventListener("click", () => page.viewVersion(c.version));
+      g.addEventListener("click", () => choose(c.version));
     }
     box.replaceChildren(s);
     if (focused !== undefined) focusVersion(focused);
@@ -102,8 +110,8 @@ export function createHistory(page) {
       if (to === undefined) return;
       event.preventDefault();
       const { version } = rows[Math.max(0, Math.min(rows.length - 1, to))].dataset;
-      if (S.view.derived || version !== S.view.version) page.viewVersion(version);
       focusVersion(version);
+      choose(version, () => focusVersion(S.view.version));
     });
   }
 
@@ -112,7 +120,7 @@ export function createHistory(page) {
   function renderScrub() {
     const rec = head();
     if (!rec) return;
-    scrubHistory = page.engine.history(rec.snapshot);
+    scrubHistory = S.past.get(rec.snapshot);
     const scrub = $("scrub");
     scrub.max = String(scrubHistory.length - 1);
     const at = scrubHistory.findIndex((e) => !S.view.derived && e.version === S.view.version);
@@ -123,18 +131,10 @@ export function createHistory(page) {
     scrub.setAttribute("aria-valuetext", $("scrub-label").textContent);
   }
 
-  function ensureVersion(version) {
-    if (S.commits.has(version)) return version;
-    const summary = page.engine.call("ancestor", { snapshot: head().snapshot, version });
-    remember(summary, { hidden: true });
-    return version;
-  }
-
   /** Makes a branch the one that commits go to, and shows its head. */
-  function checkout(name) {
-    S.branch = name;
+  async function checkout(name) {
+    await page.viewVersion(S.branches.get(name), name);
     showError("index-error", null); // that was about the head of another branch
-    page.viewVersion(S.branches.get(name));
     renderBranches();
   }
 
@@ -144,8 +144,15 @@ export function createHistory(page) {
   function newBranch() {
     touch();
     const input = field($("form-branch"), "name");
-    const name = input.value.trim() || `branch-${S.branchOrder.length}`;
+    const typed = input.value;
+    return page.act("Creating a branch", () => branchFrom(typed.trim() || `branch-${S.branchOrder.length}`, () => {
+      if (input.value === typed) input.value = "";
+    }));
+  }
+
+  async function branchFrom(name, created) {
     if (S.branches.has(name)) return setStatus(`A branch named “${name}” already exists.`, true);
+    await prepare(viewed(), viewed());
     let version = S.view?.version;
     const derived = S.view?.derived;
     if (derived) {
@@ -161,43 +168,26 @@ export function createHistory(page) {
     }
     if (!S.commits.has(version)) return setStatus("There is no viewed version to branch from.", true);
     branchAt(name, version);
-    input.value = "";
-    checkout(name);
+    created();
+    await checkout(name);
     setStatus(`Created and checked out branch “${name}”. Commits now go on top of it.${page.misfits()}`);
   }
 
-  function mergeBranch() {
-    const other = $("merge-from").value;
+  async function mergeBranch(other) {
     if (!other || !S.branches.has(other)) return setStatus("Create another branch first.", true);
-    touch();
     const ours = head();
     const theirs = head(other);
-    try {
-      const rec = remember(page.engine.merge(ours.snapshot, theirs.snapshot, `Merge ${other} into ${S.branch}`), { mergeOf: theirs.version });
-      S.branches.set(S.branch, rec.version);
-      const note = page.advanceIndex(rec);
-      page.viewVersion(rec.version);
-      setStatus(`Merged “${other}” into “${S.branch}” (three-way merge).${note}${page.misfits()}`);
-    } catch (e) {
-      setStatus(describe(e), true);
-    }
+    const { note } = await advance(() => page.engine.merge(ours.snapshot, theirs.snapshot, `Merge ${other} into ${S.branch}`), { mergeOf: theirs.version });
+    setStatus(`Merged “${other}” into “${S.branch}” (three-way merge).${note}${page.misfits()}`);
   }
 
-  function revertViewed() {
+  async function revertViewed() {
     if (S.view.derived) return;
-    touch();
-    try {
-      const rec = remember(page.engine.call("revert", { snapshot: head().snapshot, version: S.view.version, message: `Revert “${S.commits.get(S.view.version).message}”` }));
-      S.branches.set(S.branch, rec.version);
-      const note = page.advanceIndex(rec);
-      page.viewVersion(rec.version);
-      setStatus(`Reverted: a new commit applies the inverse of that commit's own changes.${note}${page.misfits()}`);
-    } catch (e) {
-      setStatus(describe(e), true);
-    }
+    const { note } = await advance(() => page.engine.call("revert", { snapshot: head().snapshot, version: S.view.version, message: `Revert “${S.commits.get(S.view.version).message}”` }));
+    setStatus(`Reverted: a new commit applies the inverse of that commit's own changes.${note}${page.misfits()}`);
   }
 
-  function compareWithHead() {
+  async function compareWithHead() {
     if (S.view.derived) return;
     const from = S.view.version;
     const to = S.branches.get(S.branch);
@@ -207,14 +197,16 @@ export function createHistory(page) {
     let changes;
     let byContent = false;
     try {
-      changes = page.engine.diff(old.snapshot, current.snapshot);
+      changes = await page.engine.diff(old.snapshot, current.snapshot);
     } catch (e) {
+      if (e instanceof StoppedError) throw e;
       if (!(e instanceof ChronographError && e.name === "LineageError")) return setStatus(`Cannot compare: ${describe(e)}`, true);
       // Unrelated lineages (a branch started from a derived graph): compare the contents instead.
       try {
-        changes = page.engine.call("diff_by_content", { old: old.snapshot, new: current.snapshot });
+        changes = await page.engine.call("diff_by_content", { old: old.snapshot, new: current.snapshot });
         byContent = true;
       } catch (inner) {
+        if (inner instanceof StoppedError) throw inner;
         return setStatus(`These versions belong to unrelated lineages and cannot be compared by content either: ${describe(inner)}`, true);
       }
     }
@@ -230,16 +222,26 @@ export function createHistory(page) {
   function setupHistory() {
     setupLog();
     $("branch").addEventListener("change", (event) => {
-      checkout(event.target.value);
-      if (page.misfits()) setStatus(page.misfits().trim(), true);
+      const name = event.target.value;
+      page.act(`Checking out ${name}`, async () => {
+        await checkout(name);
+        if (page.misfits()) setStatus(page.misfits().trim(), true);
+      }, { goal: "branch", undo: renderBranches });
     });
     $("form-branch").addEventListener("submit", (event) => { event.preventDefault(); newBranch(); });
-    $("merge").addEventListener("click", mergeBranch);
-    $("revert").addEventListener("click", revertViewed);
-    $("compare").addEventListener("click", compareWithHead);
+    $("merge").addEventListener("click", () => {
+      const other = $("merge-from").value;
+      if (other) touch();
+      page.act(`Merging ${other}`, () => mergeBranch(other));
+    });
+    $("revert").addEventListener("click", () => {
+      if (!S.view.derived) touch();
+      page.act("Reverting", revertViewed);
+    });
+    $("compare").addEventListener("click", () => page.act("Comparing", compareWithHead));
     $("scrub").addEventListener("input", (event) => {
       const e = scrubHistory[Number(event.target.value)];
-      if (e) page.viewVersion(ensureVersion(e.version));
+      if (e) choose(e.version, renderScrub);
     });
     window.addEventListener("resize", () => renderLog());
   }

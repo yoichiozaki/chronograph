@@ -1,6 +1,7 @@
 import { emptyMarks, FEATURED, graphsIn, lacksAnother, needsAnother, nodeValues, template, valueName, visualize, visualizeRows } from "./algorithms.js";
 import { ChronographError } from "./chronograph.js";
 import { $, field, h, jsonInput, setStatus, showError } from "./dom.js";
+import { StoppedError } from "./engine.js";
 import { fieldText, formatCell, formatNumber, formatPretty, formatValue, largestFirst, truncate } from "./values.js";
 
 const QUERIES = [
@@ -14,7 +15,8 @@ const QUERIES = [
 
 /** The queries and the algorithms, and what the panels say about their answers. */
 export function createTools(page) {
-  const { S, viewed, content, edgeCount } = page;
+  const { S, viewed, content, load, free, edgeCount } = page;
+  const waiting = new Set(); // the graphs that the arguments of runs name which have not come yet
 
   /** What the fields of a tool ask for at the moment. */
   function question(tool) {
@@ -38,8 +40,8 @@ export function createTools(page) {
   }
 
   /** Shows what a tool has found out about a version, in its panel and on the canvas. */
-  function answer(tool, rec, marks, children) {
-    S.answers[tool] = { version: rec.version, question: question(tool) };
+  function answer(tool, asked, rec, marks, children) {
+    S.answers[tool] = { version: rec.version, question: asked };
     S.marks = { ...marks, by: tool };
     $(`${tool}-result`).replaceChildren(...children);
     labelAnswer(tool);
@@ -47,8 +49,8 @@ export function createTools(page) {
   }
 
   /** Shows why a tool has no answer. */
-  function fail(tool, rec, e) {
-    S.answers[tool] = { version: rec.version, question: question(tool), failed: true };
+  function fail(tool, asked, rec, e) {
+    S.answers[tool] = { version: rec.version, question: asked, failed: true };
     showError(`${tool}-error`, e);
     page.render();
   }
@@ -78,25 +80,25 @@ export function createTools(page) {
     labelAnswer(tool);
   }
 
-  function runQuery() {
+  async function runQuery(asked, text, parameters) {
     forget("query");
     const rec = viewed();
-    const text = $("query-text").value;
     try {
-      const params = jsonInput($("query-params").value, "Parameters") ?? {};
+      const params = jsonInput(parameters, "Parameters") ?? {};
       const t0 = performance.now();
-      const result = page.engine.call("query", { snapshot: rec.snapshot, query: text, params, typed: true });
+      const result = await page.engine.call("query", { snapshot: rec.snapshot, query: text, params, typed: true });
       const ms = performance.now() - t0;
       const shown = result.rows.slice(0, 500);
-      answer("query", rec, visualizeRows(result, rec), [
+      answer("query", asked, rec, visualizeRows(result, rec), [
         h("p", { class: "muted small" }, `${result.rows.length} row(s) in ${ms.toFixed(1)} ms${shown.length < result.rows.length ? `; the first ${shown.length} are shown` : ""}`),
         h("table", {}, h("thead", {}, h("tr", {}, result.columns.map((c) => h("th", {}, c)))),
           h("tbody", {}, shown.map((row) => h("tr", {}, row.map((v) => h("td", {}, truncate(formatCell(v), 1000))))))),
       ]);
     } catch (e) {
-      fail("query", rec, e);
-      if (e instanceof ChronographError && Number.isInteger(e.details.position)) {
-        const area = $("query-text");
+      if (e instanceof StoppedError) throw e;
+      fail("query", asked, rec, e);
+      const area = $("query-text");
+      if (e instanceof ChronographError && Number.isInteger(e.details.position) && page.attends() && area.value === text) {
         area.focus();
         area.setSelectionRange(e.details.position, Math.min(text.length, e.details.position + 1));
       }
@@ -142,22 +144,27 @@ export function createTools(page) {
   /** The graphs that the arguments in the field name. While they cannot be read, that can be any. */
   function argumentGraphs() {
     try {
-      return graphsIn($("algorithm").value, jsonInput($("algorithm-args").value, "Arguments"));
+      return [...waiting].flat().concat(graphsIn($("algorithm").value, jsonInput($("algorithm-args").value, "Arguments")));
     } catch {
       return [...S.derived];
     }
   }
 
-  function runAlgorithm() {
+  async function runAlgorithm(asked, name, given) {
     forget("algorithm");
     const rec = viewed();
-    const name = $("algorithm").value;
     try {
-      const args = jsonInput($("algorithm-args").value, "Arguments") ?? {};
+      const args = jsonInput(given, "Arguments") ?? {};
       const t0 = performance.now();
-      const result = page.engine.run(rec.snapshot, name, args);
-      $("algorithm-time").textContent = `${(performance.now() - t0).toFixed(1)} ms`;
+      const result = await page.engine.run(rec.snapshot, name, args);
+      const time = `${(performance.now() - t0).toFixed(1)} ms`;
       if (result && typeof result === "object" && "digest" in result && "snapshot" in result) {
+        try {
+          if (result.multigraph) await load(result); // to count its edges
+        } catch (e) {
+          free([result.snapshot]);
+          throw e;
+        }
         // The new graph belongs to the panel until its next run (see forget).
         S.derived.add(result.snapshot);
         S.resultDerived = result.snapshot;
@@ -165,11 +172,12 @@ export function createTools(page) {
           if (!S.derived.has(result.snapshot) && !S.byHandle.has(result.snapshot)) {
             return setStatus("That graph was released; run the algorithm again to view it.", true);
           }
-          page.viewDerived(result, name);
+          return page.viewDerived(result, name);
         };
-        answer("algorithm", rec, emptyMarks(rec.version), [
+        $("algorithm-time").textContent = time;
+        answer("algorithm", asked, rec, emptyMarks(rec.version), [
           h("p", {}, `Built a new graph: ${result.nodes} nodes, ${edgeCount(result)}.`),
-          h("button", { type: "button", class: "primary", onclick: view }, "View it"),
+          h("button", { type: "button", class: "primary", onclick: () => page.act("Showing the new graph", view) }, "View it"),
         ]);
         return;
       }
@@ -182,10 +190,12 @@ export function createTools(page) {
         out.push(h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, "node"), h("th", {}, valueName(name)))), h("tbody", {}, pairs.map(([id, v]) => h("tr", {}, h("td", {}, fieldText(id)), h("td", {}, formatNumber(v)))))));
       }
       out.push(h("pre", {}, truncate(formatPretty(result), 4000)));
-      answer("algorithm", rec, marks, out);
+      $("algorithm-time").textContent = time;
+      answer("algorithm", asked, rec, marks, out);
       if (marks.layout) page.applyLayout(marks.layout);
     } catch (e) {
-      fail("algorithm", rec, e);
+      if (e instanceof StoppedError) throw e;
+      fail("algorithm", asked, rec, e);
     }
   }
 
@@ -201,7 +211,10 @@ export function createTools(page) {
     setQuery(0);
     for (const id of ["query-text", "query-params", "algorithm-args"]) $(id).addEventListener("input", () => labelAnswer(id.split("-")[0]));
     $("algorithm-args").addEventListener("change", page.collectDerived); // the graph that they named may be another one now
-    $("run-query").addEventListener("click", runQuery);
+    $("run-query").addEventListener("click", () => {
+      const asked = [question("query"), $("query-text").value, $("query-params").value];
+      page.act("Running the query", () => runQuery(...asked));
+    });
     const algorithms = $("algorithm");
     const rest = version.algorithms.filter((a) => !FEATURED.includes(a)).sort();
     algorithms.replaceChildren(
@@ -210,7 +223,15 @@ export function createTools(page) {
     );
     algorithms.addEventListener("change", () => proposeArguments(false));
     $("fill-args").addEventListener("click", () => proposeArguments(true));
-    $("run-algorithm").addEventListener("click", runAlgorithm);
+    $("run-algorithm").addEventListener("click", async () => {
+      const name = algorithms.value;
+      const asked = [question("algorithm"), name, $("algorithm-args").value];
+      const graphs = page.argumentGraphs();
+      waiting.add(graphs);
+      await page.act(`Running ${name}`, () => runAlgorithm(...asked));
+      waiting.delete(graphs);
+      page.collectDerived();
+    });
   }
 
   return { proposeArguments, forget, labelAnswer, renewArguments, argumentGraphs, proposeAgain, setupTools };

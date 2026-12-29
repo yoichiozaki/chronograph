@@ -10,6 +10,8 @@ import { ChronographError, decode, encode } from "./chronograph.js";
 /** A call that was stopped, or that broke the engine: nothing of it is left. */
 export class StoppedError extends Error {
   name = "StoppedError";
+  /** Whether `stop` was called; or else the engine has failed. */
+  wanted = false;
 }
 
 const lineageOf = (version) => Number(version.split(":")[0]);
@@ -55,8 +57,9 @@ class Holdings {
   }
 
   /** Makes everything again in an engine that has just started; `send` sends a request and returns its
-   * result. Something small takes the numbers of what is gone, so that the rest gets those that it had. */
-  async restore(send) {
+   * result, and `tell` hears how far it is. Something small takes the numbers of what is gone, so that
+   * the rest gets those that it had. */
+  async restore(send, tell) {
     const spare = [];
     for (let handle = 1; handle < this.#roots.length; handle++) {
       const step = this.#made.get(handle) ?? this.#indexes.get(handle);
@@ -64,6 +67,7 @@ class Holdings {
       const made = await send(request);
       if ((made.snapshot ?? made.index) !== handle || (step && made.version !== step.version)) throw new Error(`version ${step?.version ?? handle} came back as ${made.version}`);
       if (!this.#live.has(handle) && !this.#indexes.has(handle)) spare.push(handle);
+      tell(handle, this.#roots.length - 1);
     }
     if (spare.length) await send({ op: "release", snapshots: spare });
   }
@@ -80,8 +84,10 @@ export class Engine {
   #holdings = new Holdings();
   #version;
 
-  /** Whether a new worker is getting the history. */
-  restarting = false;
+  /** While a new worker is getting the history: { done, total } of the steps to it, or else null. */
+  restarting = null;
+  /** Called when `restarting` has changed. */
+  onrestart = () => {};
 
   /** Starts the engine: `module` is a compiled WebAssembly.Module, `spawn` makes a worker of worker.js. */
   static async load(module, spawn = () => new Worker(new URL("./worker.js", import.meta.url), { type: "module" })) {
@@ -102,6 +108,11 @@ export class Engine {
   run = (snapshot, algorithm, args = {}) => this.call("run", { snapshot, algorithm, args });
   release = (snapshots, indexes = []) => this.call("release", { snapshots, indexes });
 
+  /** How many calls have no answer yet. */
+  get waiting() {
+    return this.#jobs.length + Number(this.#working);
+  }
+
   /** Sends a request. The calls are answered in the order in which they are made. */
   call(op, fields = {}) {
     return new Promise((resolve, reject) => {
@@ -112,7 +123,7 @@ export class Engine {
 
   /** Ends the call that is running: it fails with a StoppedError as soon as the next worker has the history. */
   stop() {
-    if (this.#waiting && !this.restarting) this.#end(new StoppedError("Stopped."));
+    if (this.#waiting && !this.restarting) this.#end(Object.assign(new StoppedError("Stopped."), { wanted: true }));
   }
 
   async #work() {
@@ -134,10 +145,10 @@ export class Engine {
 
   /** Returns the error for the call that has ended: `why`, or why there is no engine any more. */
   async #restart(why) {
-    this.restarting = true;
+    this.#restores(0, 0);
     try {
       await this.#start();
-      await this.#holdings.restore((request) => this.#send(request));
+      await this.#holdings.restore((request) => this.#send(request), (done, total) => this.#restores(done, total));
       return why;
     } catch (e) {
       this.#worker?.terminate();
@@ -145,8 +156,14 @@ export class Engine {
       this.#down = new Error(`The engine could not be started again with the history (${e.message}). Reload the page.`);
       return this.#down;
     } finally {
-      this.restarting = false;
+      this.restarting = null;
+      this.onrestart();
     }
+  }
+
+  #restores(done, total) {
+    this.restarting = { done, total };
+    this.onrestart();
   }
 
   #start() {
