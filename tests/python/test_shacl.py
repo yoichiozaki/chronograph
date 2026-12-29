@@ -984,6 +984,30 @@ class EntailmentTests(unittest.TestCase):
             with self.assertRaises(TypeError):
                 shacl.validator(wrong, shapes)  # type: ignore[arg-type]
 
+    def test_validators_see_what_rules_of_ones_own_derive(self) -> None:
+        shapes = shacl.Shapes(
+            PREFIXES + "ex:S sh:targetClass ex:Tutor ; sh:property [ sh:path ex:name ; sh:minCount 1 ] ."
+        )
+        # No profile can say that only who is not retired counts.
+        rules = f"""@prefix ex: <{EX}>.
+            t(X, rdf:type, ex:Tutor) :- t(X, ex:teaches, _), not triple(X, rdf:type, ex:Retired)."""
+        start = rdf.parse(f"{PREFIXES} ex:ann ex:teaches ex:logic . ex:bob ex:teaches ex:law .", "turtle")
+        for policy in ("conservative", "dynamic"):
+            r = ontology.reasoner(start, "rdfs", policy=policy, rules=rules)  # type: ignore[arg-type]
+            v = shacl.validator(r, shapes, policy=policy)  # type: ignore[arg-type]
+            self.assertEqual([x.focus_node for x in v.results], [EX + "ann", EX + "bob"])
+            g = start.branch()
+            rdf.load_into(
+                g, f"{PREFIXES} ex:ann ex:teaches ex:logic . ex:bob ex:teaches ex:law ; a ex:Retired .", "turtle"
+            )
+            moved = v.at(g.commit("Bob retires"))
+            self.assertEqual([x.focus_node for x in moved.results], [EX + "ann"])
+            assert moved.reasoner is not None
+            self.assertEqual(shacl.validator(moved.reasoner.materialize(), shapes).results, moved.results)
+            for other in (ontology.reasoner(start, "rdfs"), ontology.reasoner(start, "rdfs", rules=rules + " ")):
+                with self.assertRaisesRegex(cg.IndexMismatchError, "different rules of one's own"):
+                    v.at(other)
+
     def test_random_histories_equal_the_validation_of_materialized_snapshots(self) -> None:
         shapes = shacl.Shapes(SHAPES)
         rnd = random.Random(452)

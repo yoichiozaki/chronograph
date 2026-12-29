@@ -67,6 +67,11 @@ class QueryHistories(unittest.TestCase):
         triples = ontology.history(last, "rdfs", predicate="urn:p", object="urn:b", graph="urn:g")
         self.assertEqual(triples.columns, ("subject", "predicate", "object"))
         self.assertEqual([(s.row, s.until_time) for s in triples.spans], [(("urn:a", "urn:p", "urn:b"), 2)])
+        rule = "t(Y, <urn:back>, X) :- t(X, <urn:p>, Y)."
+        back = ontology.history(last, "rdfs", predicate="urn:back", graph="urn:g", rules=rule)
+        self.assertIn((("urn:b", "urn:back", "urn:a"), 2), [(s.row, s.until_time) for s in back.spans])
+        with self.assertRaisesRegex(cg.QuerySyntaxError, "node"):
+            ontology.history(last, rules="node(X) :- t(X, _, _).")
         violations = shacl.history(last, shapes, graph="urn:g", policy="dynamic")
         self.assertEqual(violations.columns, ("result",))
         (span,) = violations.spans

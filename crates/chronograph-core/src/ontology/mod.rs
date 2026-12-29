@@ -35,7 +35,7 @@
 //! let rdf_type = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
 //! assert!(r.contains("http://ex/tom", rdf_type, "http://ex/Animal"));
 //! let steps = r.explain("http://ex/tom", rdf_type, "http://ex/Animal")?.unwrap();
-//! assert_eq!(steps[0].rule, Some("cax-sco"));
+//! assert_eq!(steps[0].rule.as_deref(), Some("cax-sco"));
 //! # Ok::<(), chronograph_core::Error>(())
 //! ```
 

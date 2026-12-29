@@ -1333,6 +1333,26 @@ class Repairs(unittest.TestCase):
         with self.assertRaises(cg.InvalidValueError):
             ontology.repair(self.a, self.b, self.alignment, method="optimal")  # type: ignore[arg-type]
 
+    def test_limits_of_the_reasoner_and_of_its_updates(self) -> None:
+        def integrated(*args: Any, **limits: Any) -> Any:
+            return ontology.integrate(*args, **limits).repair
+
+        updates = ontology.repair(self.a, self.b, self.alignment).updates
+        for run in (ontology.repair, integrated):
+            enough = run(self.a, self.b, self.alignment, max_updates=updates)
+            self.assertEqual((enough.method, enough.updates, enough.reason), ("exact", updates, None))
+            fewer = run(self.a, self.b, self.alignment, max_updates=updates - 1)
+            self.assertEqual((fewer.method, fewer.loss), ("greedy", 1.0))
+            self.assertEqual(fewer.reason, f"the exact search exceeded max_updates ({updates - 1})")
+            refused: tuple[dict[str, Any], ...] = (
+                {"max_facts": 1},
+                {"max_work": 1},
+                {"max_updates": updates - 1, "method": "exact"},
+            )
+            for limits in refused:
+                with self.subTest(limits), self.assertRaises(cg.LimitExceededError):
+                    run(self.a, self.b, self.alignment, **limits)
+
     def test_exact_repairs_are_minimal_against_enumeration(self) -> None:
         rnd = random.Random(2)
         repaired = 0
@@ -1518,6 +1538,44 @@ class Integrations(unittest.TestCase):
         self.assertEqual(ontology.integrate(a, b, [cls, reviewed]).report["written"], 2)
         with self.assertRaisesRegex(cg.InvalidValueError, "different evidence.*0.700, manual"):
             ontology.integrate(a, b, [cls, reviewed], vocabulary="skos")
+
+    def test_rules_of_ones_own_take_part_in_the_fixpoint(self) -> None:
+        doc = f"""PREFIX : <{EX}> PREFIX owl: <{OWL}> PREFIX rdfs: <{RDFS}>
+            :ann :parent :bob . :bob :brother :carl . :uncle rdfs:range :Uncle .
+            :Uncle owl:disjointWith :Child ."""
+        rules = f"""@prefix e: <{EX}>.
+            @rule "uncle" t(X, e:uncle, Z) :- t(X, e:parent, Y), t(Y, e:brother, Z).
+            t(X, rdf:type, e:Child) :- triple(X, e:parent, _)."""
+        s = rdf.parse(doc, "turtle")
+        r = ontology.reasoner(s, rules=rules)
+        self.assertEqual((r.own_rules, ontology.reasoner(s).own_rules), (rules, None))
+        self.assertIn((EX + "carl", TYPE, EX + "Uncle"), r)
+        steps = r.explain((EX + "carl", TYPE, EX + "Uncle"))
+        assert steps is not None
+        self.assertEqual(steps[0].rule, "prp-rng")
+        self.assertIn("uncle", [x.rule for x in steps])
+        child = r.explain((EX + "ann", TYPE, EX + "Child"))
+        assert child is not None
+        self.assertEqual((child[0].relation, child[0].rule), ("triple", "rule 2"))
+        self.assertEqual(ontology.reasoner(r.materialize()).triples(), r.triples())
+        # A violation of the profile that only the rules together with it make.
+        g = s.branch()
+        rdf.load_into(g, doc + " :carl :parent :dora .", "turtle")
+        for policy in ("conservative", "dynamic"):
+            moved = r.with_policy(policy).at(g.commit("Carl is a child"))  # type: ignore[arg-type]
+            self.assertEqual(moved.mode, "incremental")
+            self.assertEqual([i.rule for i in moved.inconsistencies()], ["cax-dw"])
+            self.assertEqual(moved.triples(), ontology.reasoner(moved.snapshot, rules=rules).triples())
+        with self.assertRaisesRegex(cg.IndexMismatchError, "different rules of one's own"):
+            r.changes(ontology.reasoner(s))
+        # Positions are characters of the rules.
+        with self.assertRaisesRegex(cg.QuerySyntaxError, 'Datalog syntax error at position 5: .*"node"') as e:
+            ontology.reasoner(s, rules="//é\n node(X) :- t(X, _, _).")
+        self.assertEqual(e.exception.position, 5)
+        with self.assertRaisesRegex(cg.QuerySyntaxError, "not stratifiable"):
+            ontology.reasoner(s, rules="t(X, <urn:q>, X) :- t(X, _, _), not t(X, <urn:q>, _).")
+        with self.assertRaises(TypeError):
+            ontology.reasoner(s, rules=["t(X, X, X) :- t(X, _, _)."])  # type: ignore[arg-type]
 
 
 if __name__ == "__main__":

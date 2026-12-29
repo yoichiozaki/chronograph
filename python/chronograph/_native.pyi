@@ -1059,8 +1059,10 @@ class Datalog:
     @property
     def stats(self) -> DatalogStats: ...
     def relations(self) -> dict[str, int]: ...
-    def relation(self, name: str) -> list[tuple[DatalogValue, ...]]: ...
-    def count(self, name: str) -> int: ...
+    def relation(
+        self, name: str, pattern: Sequence[DatalogInput | None] | None = None
+    ) -> list[tuple[DatalogValue, ...]]: ...
+    def count(self, name: str, pattern: Sequence[DatalogInput | None] | None = None) -> int: ...
     def contains(self, name: str, fact: Sequence[DatalogInput]) -> bool: ...
     def explain(self, name: str, fact: Sequence[DatalogInput]) -> list[DatalogStep] | None: ...
     def with_policy(self, policy: Policy) -> Datalog: ...
@@ -2022,6 +2024,8 @@ class _Reasoner:
     @property
     def profile(self) -> str: ...
     @property
+    def own_rules(self) -> str | None: ...
+    @property
     def snapshot(self) -> Snapshot: ...
     @property
     def graphs(self) -> list[str | None]: ...
@@ -2064,6 +2068,7 @@ def _ontology_reasoner(
     max_facts: SupportsIndex,
     max_work: SupportsIndex,
     graphs: Sequence[str | None],
+    rules: str | None,
 ) -> _Reasoner: ...
 def _ontology_history(
     snapshot: Snapshot,
@@ -2072,6 +2077,7 @@ def _ontology_history(
     max_facts: SupportsIndex,
     max_work: SupportsIndex,
     graphs: Sequence[str | None],
+    rules: str | None,
     pattern: tuple[str | None, str | None, str | None],
     since: str | None,
 ) -> _QueryHistory: ...
@@ -2097,6 +2103,9 @@ def _ontology_repair(
     profile: str,
     exact_limit: SupportsIndex,
     max_nodes: SupportsIndex,
+    max_updates: SupportsIndex,
+    max_facts: SupportsIndex,
+    max_work: SupportsIndex,
     left_graphs: Sequence[str | None],
     right_graphs: Sequence[str | None],
 ) -> _OntologyRepair: ...
@@ -2109,6 +2118,9 @@ def _ontology_integrate(
     profile: str,
     exact_limit: SupportsIndex,
     max_nodes: SupportsIndex,
+    max_updates: SupportsIndex,
+    max_facts: SupportsIndex,
+    max_work: SupportsIndex,
     vocabulary: str,
     provenance: str,
     message: str,

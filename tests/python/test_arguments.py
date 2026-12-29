@@ -1152,6 +1152,7 @@ class Arguments(unittest.TestCase):
             ("execute", "params"): (lambda x: cg.execute(s.branch(), "RETURN $x, $y, $z", x).rows, attrs),
             ("standing_query", "params"): (lambda x: cg.standing_query(s, "RETURN $x, $y, $z", x).params, attrs),
             ("Datalog.contains", "fact"): (lambda x: lists.contains("r", x), [[1], [2]]),
+            ("Datalog.count", "pattern"): (lambda x: lists.count("r", x), [[1], [2]]),
             ("Datalog.explain", "fact"): (lambda x: lists.explain("r", x), [[1], [2]]),
             **{
                 (f"algorithms.{f.__name__}", name): (call, content)
@@ -1161,6 +1162,7 @@ class Arguments(unittest.TestCase):
                     ("bounds", lambda x, f=f: program_text(f([1, 2], bounds=x)), {0: (1, 4), 1: (2, 5)}),
                 )
             },
+            ("Datalog.relation", "pattern"): (lambda x: lists.relation("r", x), [[1], [2]]),
             ("algorithms.LinearProgram", "constraints"): (
                 lambda x: algorithms.LinearProgram([1, 1], [(x, "<=", 2)]).constraint(0),
                 {0: 1, 1: 2},

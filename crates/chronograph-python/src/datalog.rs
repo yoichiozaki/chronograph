@@ -97,9 +97,26 @@ fn to_fact(fact: &Bound<'_, PyAny>) -> PyResult<Vec<Term>> {
     Ok(out)
 }
 
+/// A fact with None for any value.
+fn to_pattern(pattern: &Bound<'_, PyAny>) -> PyResult<Vec<Option<Term>>> {
+    let (mut out, objects) = (Vec::new(), Objects::default());
+    for item in sequence(
+        pattern,
+        "a pattern is a sequence of values and None (a tuple)",
+    )? {
+        let item = item?;
+        out.push(if item.is_none() {
+            None
+        } else {
+            Some(to_term(&item, &objects)?)
+        });
+    }
+    Ok(out)
+}
+
 /// Program errors are QuerySyntaxError with the position as a character index into the
 /// program (like query errors), named as Datalog errors.
-fn program_err(text: &str, e: core::Error) -> PyErr {
+pub(crate) fn program_err(text: &str, e: core::Error) -> PyErr {
     match e {
         core::Error::QuerySyntax { message, position } => {
             let at = text[..position.min(text.len())].chars().count();
@@ -171,11 +188,25 @@ impl PyDatalog {
         Ok(d)
     }
 
-    /// The facts of a relation the program defines, as sorted tuples. InvalidValueError for a
-    /// relation the program does not define.
-    fn relation<'py>(&self, py: Python<'py>, name: &str) -> PyResult<Bound<'py, PyList>> {
+    /// The facts of a relation the program defines, as sorted tuples. With ``pattern``, a value for
+    /// each column and None for any, only the facts that agree with it, in the same order: the facts
+    /// that start with its leading values are read, and the values after the first None filter them.
+    /// InvalidValueError for a relation the program does not define or a wrong number of columns.
+    #[pyo3(signature = (name, pattern = None))]
+    fn relation<'py>(
+        &self,
+        py: Python<'py>,
+        name: &str,
+        pattern: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Bound<'py, PyList>> {
         let (me, name) = (self.inner.clone(), name.to_string());
-        let facts = py.compute(move || me.relation(&name)).py()?;
+        let pattern = pattern.map(to_pattern).transpose()?;
+        let facts = py
+            .compute(move || match pattern {
+                Some(pattern) => me.relation_matching(&name, &pattern),
+                None => me.relation(&name),
+            })
+            .py()?;
         facts_to_py(py, &facts)
     }
 
@@ -204,9 +235,20 @@ impl PyDatalog {
             .collect())
     }
 
-    /// Number of facts of a relation the program defines.
-    fn count(&self, name: &str) -> PyResult<usize> {
-        self.inner.count(name).py()
+    /// Number of facts of a relation the program defines; with ``pattern``, of those that agree
+    /// with it (see relation()).
+    #[pyo3(signature = (name, pattern = None))]
+    fn count(
+        &self,
+        py: Python<'_>,
+        name: &str,
+        pattern: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<usize> {
+        let Some(pattern) = pattern else {
+            return self.inner.count(name).py();
+        };
+        let (me, name, pattern) = (self.inner.clone(), name.to_string(), to_pattern(pattern)?);
+        py.compute(move || me.count_matching(&name, &pattern)).py()
     }
 
     /// Whether the fact (a sequence of values) holds.

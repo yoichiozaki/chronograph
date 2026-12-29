@@ -476,7 +476,8 @@ assert moved.results == shacl.validator(moved.reasoner.materialize(), shapes).re
   the property.
 - The reasoner has the graphs that it was made for, so `validator` takes no `graph` with it, and
   `Validator.graph` returns them. `Validator.reasoner` is `None` for a validation of a snapshot.
-  `at` and `changes` need the same profile and graphs (`IndexMismatchError` otherwise).
+  `at` and `changes` need the same profile, graphs and [rules of your own](ontology.md#rules-of-your-own)
+  (`IndexMismatchError` otherwise).
 
 ## Incremental validation
 

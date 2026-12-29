@@ -344,6 +344,7 @@ fn rules_entailments_and_violations_follow_the_versions_including_merges() {
                     &tip,
                     &graphs,
                     Profile::Rdfs,
+                    None,
                     Default::default(),
                     (None, Some("urn:q"), None),
                     since,

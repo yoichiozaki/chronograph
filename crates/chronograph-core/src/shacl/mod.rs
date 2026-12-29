@@ -700,6 +700,9 @@ impl Source {
             (Source::Entailed(a), Source::Entailed(b)) if a.profile() != b.profile() => {
                 "they validate the entailments of different profiles"
             }
+            (Source::Entailed(a), Source::Entailed(b)) if a.own_rules() != b.own_rules() => {
+                "they validate the entailments of reasoners with different rules of one's own"
+            }
             (Source::Entailed(_), Source::Asserted(..))
             | (Source::Asserted(..), Source::Entailed(_)) => {
                 "only one of them validates the entailments of a reasoner"
@@ -1122,7 +1125,7 @@ impl Validator {
     }
 
     /// The validation of what `target` entails, for a validator made by
-    /// [`Validator::from_reasoner`]: `target` is a reasoner with the same profile over the same
+    /// [`Validator::from_reasoner`]: `target` is a reasoner with the same profile and rules over the same
     /// graphs (`IndexMismatch` otherwise, also if this validator reads no reasoner) at the same
     /// version or a strict descendant (`UnrelatedLineage` / `NotDescendant` otherwise).
     ///
