@@ -14,7 +14,7 @@ use super::object::{
     Object, decode_object, encode_object, known_id, known_links, links_in, read_header, remake,
     sha256, verify_object,
 };
-use super::{COLLECTED_ATTEMPTS, CommitId, Links, Repository, again, page_of};
+use super::{COLLECTED_ATTEMPTS, CommitId, Links, Repository, publish::again, transfer::page_of};
 use crate::cancel::{self, Aside, poll};
 use crate::codec::invalid;
 use crate::error::{Error, Result};

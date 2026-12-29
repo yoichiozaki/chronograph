@@ -5,7 +5,7 @@ use std::path::Path;
 use std::str::FromStr;
 use std::sync::Arc;
 
-use super::retrying;
+use super::files::retrying;
 use crate::attrs::Value;
 use crate::cancel::poll;
 use crate::codec::{Reader, invalid, put_bytes, put_value, put_varint, unzigzag, zigzag};
@@ -450,7 +450,8 @@ pub(crate) fn verify_object(id: CommitId, bytes: &[u8]) -> Result<Links> {
 #[cfg(test)]
 mod tests {
     use super::super::{
-        GcOptions, Repository, create_dirs, parent_dir,
+        GcOptions, Repository,
+        files::{create_dirs, parent_dir},
         tests::{TempDir, commit},
     };
     use super::*;

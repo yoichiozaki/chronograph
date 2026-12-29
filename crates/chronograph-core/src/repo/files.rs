@@ -71,7 +71,7 @@ fn create_temp(path: &Path) -> io::Result<(PathBuf, fs::File)> {
 /// Whether an I/O error means "try again shortly". Windows reports files being deleted or held by
 /// another process as permission errors or sharing violations. macOS reports an invalid argument for
 /// what is created in a directory that is being removed; a moment later, that is not there.
-fn transient(e: &io::Error) -> bool {
+pub(super) fn transient(e: &io::Error) -> bool {
     const ERROR_SHARING_VIOLATION: i32 = 32;
     const EINVAL: i32 = 22;
     if cfg!(windows) {

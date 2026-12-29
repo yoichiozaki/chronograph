@@ -118,11 +118,11 @@ ORDERED_EDGES = "crates/chronograph-core/src/algorithms/ordered/edges.rs"
 ORDERED_DAG = "crates/chronograph-core/src/algorithms/ordered/dag.rs"
 ORDERED_POWER = "crates/chronograph-core/src/algorithms/ordered/power.rs"
 ORDERED_BETWEENNESS = "crates/chronograph-core/src/algorithms/ordered/betweenness.rs"
-REPO = "crates/chronograph-core/src/repo.rs"
 FILES = "crates/chronograph-core/src/repo/files.rs"
 OBJECTS = "crates/chronograph-core/src/repo/objects.rs"
 REFS = "crates/chronograph-core/src/repo/refs.rs"
 PUBLISH = "crates/chronograph-core/src/repo/publish.rs"
+TRANSFER = "crates/chronograph-core/src/repo/transfer.rs"
 GC = "crates/chronograph-core/src/repo/gc.rs"
 REMOTE = "crates/chronograph-core/src/remote.rs"
 MULTI = "crates/chronograph-core/src/multi.rs"
@@ -806,7 +806,7 @@ MUTATIONS = [
     ),
     Mutation(
         "a push that loses a race reports a ref conflict instead of re-checking",
-        REPO,
+        TRANSFER,
         "            let moved = repo.update_ref(name, Some(id), current);\n            Ok(moved.map(|()| id))\n",
         "            repo.update_ref(name, Some(id), current)?;\n            Ok(Ok(id))\n",
         "racing_pushes_fail_as_not_fast_forward",
@@ -814,7 +814,7 @@ MUTATIONS = [
     ),
     Mutation(
         "replication trusts the history a remote lists",
-        REPO,
+        TRANSFER,
         "            if found.get(&c) != Some(&Found::Missing(links)) {",
         "            if false && found.get(&c) != Some(&Found::Missing(links)) {",
         "a_dishonest_history_listing_is_detected",
@@ -822,7 +822,7 @@ MUTATIONS = [
     ),
     Mutation(
         "a client accepts a history listing that names a commit twice",
-        REPO,
+        TRANSFER,
         "        if page.insert(c, links).is_some() {",
         "        if page.insert(c, links).is_some() && false {",
         "listings_that_lead_in_circles_are_detected",
@@ -918,7 +918,7 @@ MUTATIONS = [
     ),
     Mutation(
         "a clone moves refs before it has checked all of them",
-        REPO,
+        TRANSFER,
         "            let check = || self.check_fast_forward(name, *id);",
         "            let check = || self.get_ref(name);",
         "a_clone_into_an_existing_repository_moves_all_refs_or_none",

@@ -4,12 +4,14 @@ use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+#[cfg(not(unix))]
+use std::time::SystemTime;
 
 use super::files::{
     Held, LockFile, Patience, clear_dirs, deleting, entries_in, io_error, name_below, no_directory,
     read_entries, remove_empty_dir, retrying, sync_dir, try_create_dirs, write_atomic,
 };
-use super::{CommitId, PUBLISH_ATTEMPTS, Repository};
+use super::{CommitId, Repository, publish::PUBLISH_ATTEMPTS};
 use crate::cancel::{self, Aside};
 use crate::codec::invalid;
 use crate::error::{Error, Result};
