@@ -437,6 +437,50 @@ fn changes_compare_the_parameters_and_not_their_order() {
     assert!(matches!(a.changes(&b), Err(Error::IndexMismatch(_))));
 }
 
+/// A limit ends a query with an error or does not change its answer.
+#[test]
+fn changes_compare_the_options_and_not_the_limits() {
+    let base = graph("");
+    let more = replace(&base, "<urn:a> <urn:p> 1 .");
+    let options = |max_solutions| QueryOptions {
+        max_solutions,
+        ..QueryOptions::default()
+    };
+    for text in ["ASK {}", "SELECT ?s { ?s <urn:p> ?o }"] {
+        let build = |s: &Snapshot, o: &QueryOptions| StandingQuery::build(s, text, o).unwrap();
+        let limits = [None, Some(1), Some(2)].map(options);
+        for (a, b) in limits
+            .iter()
+            .flat_map(|a| limits.iter().map(move |b| (a, b)))
+        {
+            for (from, to) in [(&base, &base), (&base, &more), (&more, &base)] {
+                let (a, b) = (build(from, a), build(to, b));
+                check_feed(&a, &b, &fresh(from, text), &fresh(to, text));
+            }
+        }
+        let plain = build(&base, &options(None));
+        for other in [
+            QueryOptions {
+                now: Some("2026-01-01T00:00:00Z".into()),
+                ..options(None)
+            },
+            QueryOptions {
+                seed: 1,
+                ..options(None)
+            },
+            QueryOptions {
+                base: Some("urn:base".into()),
+                ..options(None)
+            },
+        ] {
+            let other = build(&more, &other);
+            for (a, b) in [(&plain, &other), (&other, &plain)] {
+                assert!(matches!(a.changes(b), Err(Error::IndexMismatch(_))));
+            }
+        }
+    }
+}
+
 fn fresh_columns(q: &StandingQuery) -> Vec<String> {
     q.result().solutions().unwrap().variables().to_vec()
 }
@@ -622,6 +666,58 @@ fn graph_presence_and_annotation_properties_have_distinct_dependencies() {
     assert_eq!(next.stats().changed_triples, 0);
     assert_eq!(next.stats().work, 0);
     assert_eq!(next.result(), fresh(&child, q));
+}
+
+/// `FROM <urn:g>` makes the graph the default graph. `GRAPH` reads it only if `FROM NAMED` has it too.
+#[test]
+fn graph_does_not_read_a_default_graph_that_from_named_leaves_out() {
+    let g = "<urn:g> { <urn:s> <urn:p> <urn:o> }";
+    let h = "<urn:h> { <urn:t> <urn:p> <urn:o> }";
+    let named = "FROM <urn:g> FROM NAMED <urn:h>";
+    let both = "FROM <urn:g> FROM NAMED <urn:g> FROM NAMED <urn:h>";
+    let any = "GRAPH ?g { ?s <urn:p> ?o }";
+    let one = "GRAPH <urn:g> { ?s <urn:p> ?o }";
+    for (dataset, pattern, reads_g) in [
+        (named, any, false),
+        ("FROM <urn:g>", any, false),
+        (named, one, false),
+        (named, "?s <urn:q> ?x GRAPH ?g { ?s <urn:p> ?o }", false),
+        (named, "?s <urn:p> ?x GRAPH ?g { ?y <urn:p> ?o }", true),
+        (
+            named,
+            "?s <urn:p> ?x OPTIONAL { GRAPH <urn:g> { ?s ?y ?o } }",
+            true,
+        ),
+        (both, any, true),
+        (both, one, true),
+    ] {
+        let q = format!("SELECT ?s {dataset} {{ {pattern} }}");
+        for other in ["", h] {
+            let v = graph(&format!("{g} {other}"));
+            let without = replace(&v, other);
+            let index = live(&v, &q);
+            assert_eq!(index.result(), fresh(&v, &q), "{q}");
+            let dynamic = index.at(&without).unwrap();
+            assert_eq!(dynamic.mode(), UpdateMode::Incremental, "{q}");
+            assert_eq!(dynamic.stats().changed_triples, reads_g.into(), "{q}");
+            assert_eq!(dynamic.result(), fresh(&without, &q), "{q}");
+            let index = index.with_policy(UpdatePolicy::Conservative);
+            let kept = index.at(&without).unwrap();
+            assert_eq!(kept.mode() == UpdateMode::Rebuild, reads_g, "{q}");
+            assert_eq!(kept.result(), fresh(&without, &q), "{q}");
+
+            let mut bad = v.branch();
+            bad.add_node("not a term").unwrap();
+            let none = [] as [(&str, Value); 0];
+            bad.add_parallel_edge("not a term", "urn:o", Some("urn:p urn:g"), 1, none)
+                .unwrap();
+            let bad = bad.commit("not RDF");
+            if !reads_g {
+                assert!(live(&bad, &q).is_maintained(), "{q}");
+                assert_eq!(live(&bad, &q).result(), fresh(&bad, &q), "{q}");
+            }
+        }
+    }
 }
 
 #[test]

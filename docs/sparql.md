@@ -345,8 +345,12 @@ an invalid replacement are errors of the expression (a `FILTER` rejects the solu
 leaves its variable unbound), not of the query. Two differences from the XPath 2.0 functions
 that SPARQL 1.1 cites: back-references (`(a)\1`) are not supported (such a pattern is an error;
 they would make matching exponential, and XML Schema has none), and the `q` flag and
-non-capturing groups `(?:...)`, which XPath 3.1 added (SPARQL 1.2 cites it), are accepted. A
-pattern is compiled once per query.
+non-capturing groups `(?:...)`, which XPath 3.1 added (SPARQL 1.2 cites it), are accepted.
+
+A query keeps the patterns that it has compiled, so a pattern is usually compiled once and not for each
+solution. Their bytes and the instructions of their programs may be 1,000,000 together. If the next
+pattern would go beyond that, the query forgets all earlier ones, and compiles one of them again when
+it needs it. That takes many different patterns or a very large one.
 
 ## Standing queries
 
@@ -386,9 +390,10 @@ pickled. Errors are the ones `query` raises on the target. An error or cancellat
 every earlier version usable.
 
 `changes(other)` works in either direction, including between siblings in one lineage. It
-requires the same text, parameters and query options (`IndexMismatchError` otherwise), but
-not the same policy. `sparql.QueryChanges` has the destination `version_id`, `added` and
-`removed`. Both are `Solutions` with the projected variables. They list the multiset
+requires the same text, parameters, `base`, `now` and `seed` (`IndexMismatchError` otherwise), but
+not the same policy or `max_solutions`: a limit can end a query with an error, but never changes an
+answer. `sparql.QueryChanges` has the destination `version_id`, `added` and `removed`. Both are
+`Solutions` with the projected variables. They list the multiset
 difference of the two result pages: two occurrences becoming one loses one, changing position
 alone loses none. The order is lexicographic by RDF node ID, `None` first, not the result's
 `ORDER BY`. `ASK` has zero columns and one empty row when true, none when false. The same
