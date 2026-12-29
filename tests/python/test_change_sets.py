@@ -77,6 +77,27 @@ class ChangeSets(unittest.TestCase):
                 w.apply_diff(ab.then(bc, directed=directed))
                 self.assertTrue(cg.diff_by_content(w.commit(""), c).is_empty)
 
+    def test_multigraph_composition_with_partial_projections(self) -> None:
+        for directed in (True, False):
+            g = cg.Graph(directed=directed, multigraph=True)
+            g.add_node("a")
+            base = g.commit()
+            g.add_parallel_edge("a", "a", key="k")
+            add = cg.diff(base, g.commit())
+            records = cg.Diff(edge_attr_changes=add.edge_attr_changes)
+            self.assertEqual(add.then(cg.Diff(), directed=directed, multigraph=True), records)
+            with self.assertRaises(cg.InvalidValueError):
+                cg.Diff(added_edges=add.added_edges).then(records, directed=directed, multigraph=True)
+            for first, second in ((add, records.inverse()), (records, add.inverse())):
+                sequential = base.branch()
+                sequential.apply_diff(first)
+                sequential.apply_diff(second)
+                net = first.then(second, directed=directed, multigraph=True)
+                self.assertTrue(net.is_empty)
+                combined = base.branch()
+                combined.apply_diff(net)
+                self.assertTrue(cg.diff_by_content(sequential.commit(), combined.commit()).is_empty)
+
     def test_composition_checks_boundaries(self) -> None:
         add = cg.Diff(added_nodes=["a"])
         with self.assertRaises(cg.InvalidValueError) as caught:

@@ -208,9 +208,15 @@ assert cg.diff_by_content(relabeled, base).is_empty                       # the 
 ```
 
 `a.then(b, directed=...)` composes two change sets (`b` must start where `a` ends, otherwise
-`InvalidValueError`); `diff_by_content(old, new)` compares the contents of any two snapshots of
-the same graph kind, even across lineages: it sorts their node IDs and merges the sorted node,
-edge and attribute lists, in `O(n log n + m)` plus the size of the attributes it compares.
+`InvalidValueError`). By default both inputs must include all projected edge changes for a
+multigraph. If either contains only parallel-edge records for a pair, use
+`a.then(b, directed=..., multigraph=True)`: it composes records and leaves projected edges
+out of the result. `apply_diff` recomputes them from the records.
+
+`diff_by_content(old, new)` compares snapshots of the same graph kind, even across lineages:
+it sorts their node IDs and merges the sorted node and edge lists in `O(n log n + m)`.
+If either has attributes, add `O(m log(d + 1))` for edge attribute lookups at maximum
+degree `d`, plus the size of the attributes compared.
 
 ## Merging: `merge`, `merge_changes`, `merge_bases`, `apply_diff`
 

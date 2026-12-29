@@ -174,8 +174,9 @@ rebases. It does so with nodes that follow from their edges, too, and `tests/imp
 every function that applies the rule with a model that knows sets of triples only.
 
 **Change-set algebra.** `inverse` swaps the before and after value of every entry (`O(K)`).
-`then` merges the two sorted entry lists of `a` and `b` (undirected edge keys normalized to
-`u <= v` first): a key in one list keeps its entry; a key in both must satisfy `a.after ==
+`then` indexes the `K` entries of `a` and `b` in ordered maps in `O(K log K)` time (undirected
+edge keys normalized to `u <= v` first). In multigraph mode the index drops projected edges
+in favour of their records. A merge walk keeps a key in one map; a key in both must satisfy `a.after ==
 b.before` (otherwise `IncompatibleDiffs` names it) and becomes `(a.before, b.after)`, dropped when
 the two are equal. `O(K_a + K_b)` after sorting. Applying `a` and then `b` from a state that holds
 every *before* value of `a` moves every key from its first before value to its last after value,

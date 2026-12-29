@@ -289,8 +289,40 @@ impl GraphState {
 /// Attributes of the edge of a bucket whose canonical key ends with `h`, if it has any.
 #[inline]
 pub(crate) fn edge_attrs_to(bucket: &EdgeAttrBucket, h: Handle) -> Option<&Arc<Attrs>> {
-    let i = bucket.binary_search_by_key(&h, |e| e.0).ok()?;
+    let i = bucket
+        .binary_search_by_key(&h, |e| {
+            #[cfg(test)]
+            BUCKET_COMPARISONS.update(|n| n + 1);
+            e.0
+        })
+        .ok()?;
     Some(&bucket[i].1)
+}
+
+#[cfg(test)]
+thread_local! {
+    static BUCKET_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[test]
+fn attributed_content_diff_has_logarithmic_bucket_cost_per_edge() {
+    for n in [9usize, 33, 65] {
+        let mut g = Graph::directed();
+        let ids: Vec<_> = (0..n).map(|i| i.to_string()).collect();
+        g.add_nodes(ids.iter().map(String::as_str)).unwrap();
+        for u in &ids {
+            for v in &ids {
+                g.add_edge(u, v, 1).unwrap();
+                g.set_edge_attr(u, v, "a", 0).unwrap();
+            }
+        }
+        let s = g.commit("");
+        let t = Snapshot::from_bytes(&s.to_bytes()).unwrap();
+        BUCKET_COMPARISONS.set(0);
+        assert!(crate::diff_by_content(&s, &t).unwrap().is_empty());
+        let per_edge = n.ilog2() as usize + 2;
+        assert!(BUCKET_COMPARISONS.get() <= 2 * n * n * per_edge);
+    }
 }
 
 /// Copy-on-write counters for graph storage edits in one workspace (diagnostics).
