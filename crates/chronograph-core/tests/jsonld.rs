@@ -4,11 +4,68 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use chronograph_core::rdf::jsonld::{Options, RdfDirection};
-use chronograph_core::rdf::{self, Format, ParseOptions, Prefixes, RDF, Term, xsd};
+use chronograph_core::rdf::{
+    self, CanonicalOptions, Format, ParseOptions, Prefixes, RDF, Term, xsd,
+};
 use chronograph_core::{Error, Graph, cancel};
 
 fn dataset(doc: &str) -> rdf::Dataset {
     rdf::parse_dataset(doc, Format::JsonLd, None).unwrap()
+}
+
+#[test]
+fn a_colon_in_a_path_or_query_does_not_make_the_base_absolute() {
+    let root = "http://example.org/root/";
+    let options = ParseOptions {
+        base: Some(root.into()),
+        ..ParseOptions::default()
+    };
+    let ld = Options::default();
+    let mut g = Graph::new_multi(true);
+    ld.load_into(&mut g, r#"{"@id":"urn:old","urn:p":1}"#, &options)
+        .unwrap();
+    for (base, id, subject) in [
+        ("a/b:c/", "z", "http://example.org/root/a/b:c/z"),
+        ("a?url=urn:z", "#x", "http://example.org/root/a?url=urn:z#x"),
+    ] {
+        let doc = format!(r#"{{"@context":{{"@base":"{base}"}},"@id":"{id}","urn:p":"x"}}"#);
+        let expected = format!("<{subject}> <urn:p> \"x\" .\n");
+        for input in [&doc, &doc.replace(base, &format!("{root}{base}"))] {
+            assert_eq!(
+                ld.parse_dataset(input, Some(root)).unwrap().to_nquads(),
+                expected
+            );
+        }
+        ld.load_into(&mut g, &doc, &options).unwrap();
+        assert_eq!(
+            rdf::serialize(&g.commit("replacement"), Format::NTriples, &Prefixes::new()).unwrap(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn native_integers_outside_binary64_stay_typed_strings() {
+    let ld = Options {
+        use_native_types: true,
+        ..Options::default()
+    };
+    for zeros in [308, 309] {
+        let digits = format!("1{}", "0".repeat(zeros));
+        let nq = format!("<urn:s> <urn:p> \"{digits}\"^^<{}> .", xsd::INTEGER);
+        let source = rdf::parse_dataset(&nq, Format::NQuads, None).unwrap();
+        let written = ld.write(&source).unwrap();
+        let result = dataset(&written);
+        if zeros == 308 {
+            assert!(written.contains(&format!(r#""@value":{digits}"#)));
+            assert_eq!(
+                result.to_nquads(),
+                format!("<urn:s> <urn:p> \"1.0E308\"^^<{}> .\n", xsd::DOUBLE)
+            );
+        } else {
+            assert_eq!(result, source);
+        }
+    }
 }
 
 #[test]
@@ -111,6 +168,53 @@ fn nodes_and_graphs_are_kept_whatever_they_stand_in() {
 }
 
 #[test]
+fn a_set_passes_null_through_to_a_list_container() {
+    for (value, count) in [
+        (r#"{"@set":null}"#, 0),
+        (r#"{"all":{"@set":{"@value":null}}}"#, 0),
+        (r#"{"@set":[]}"#, 1),
+    ] {
+        let doc = format!(
+            r#"{{"@context":{{"p":{{"@id":"urn:p","@container":"@list"}},"all":"@set"}},"p":{value}}}"#
+        );
+        assert_eq!(dataset(&doc).quads().len(), count, "{doc}");
+    }
+}
+
+#[test]
+fn an_array_within_a_list_is_a_list_however_it_is_written() {
+    let read = |values: &str| {
+        let context = r#"{"p":{"@id":"urn:p","@container":"@list"},"all":"@set"}"#;
+        let data = dataset(&format!(r#"{{"@context":{context},"p":{values}}}"#));
+        let canonical = data.canonicalize(&CanonicalOptions::default()).unwrap();
+        canonical.nquads().to_owned()
+    };
+    for (written, same) in [
+        (r#"[{"@set":["a"]}]"#, r#"[["a"]]"#),
+        (r#"[{"@list":["a"]}]"#, r#"[["a"]]"#),
+        (r#"[{"all":[{"@set":["a"]},"b"]}]"#, r#"[[["a"],"b"]]"#),
+        (r#"[{"@set":[]}]"#, "[[]]"),
+        // One value is no array, and a set can hold the list itself.
+        (r#"[{"@set":"a"}]"#, r#"["a"]"#),
+        (r#"{"@set":{"@list":["a"]}}"#, r#"["a"]"#),
+        (r#"{"@set":["a"]}"#, r#"["a"]"#),
+        (r#"[{"@set":null},"a"]"#, r#"["a"]"#),
+    ] {
+        assert_eq!(read(written), read(same), "{written}");
+    }
+}
+
+#[test]
+fn free_floating_items_do_not_hide_included_nodes() {
+    let doc = r#"{"@included":[{"@id":"urn:a","urn:p":"x"},1,{"@value":"y"},{"@list":[2]}]}"#;
+    assert_eq!(dataset(doc).to_nquads(), "<urn:a> <urn:p> \"x\" .\n");
+    let error = Options::default()
+        .parse_dataset(r#"{"@included":{"@value":"x"}}"#, None)
+        .unwrap_err();
+    assert!(error.to_string().contains("invalid @included value"));
+}
+
+#[test]
 fn a_value_that_is_null_is_no_list() {
     let read = |value: &str| {
         let context = r#"{"a":{"@id":"http://e/a","@container":"@list"},"all":"@set"}"#;
@@ -161,6 +265,40 @@ fn json_at_the_depth_limit_stays_readable() {
     let written = Options::default().write(&source).unwrap();
     assert!(written.contains(&format!("\"@type\":\"{RDF}JSON\"")));
     assert_eq!(dataset(&written), source);
+}
+
+#[test]
+fn compound_value_identity_includes_the_index() {
+    let ld = Options {
+        rdf_direction: Some(RdfDirection::CompoundLiteral),
+        ..Options::default()
+    };
+    let a = r#"{"@value":"x","@direction":"rtl","@index":"a"}"#;
+    let b = r#"{"@value":"x","@direction":"rtl","@index":"b"}"#;
+    let explicit = format!(r#"{{"@id":"urn:s","urn:p":[{a},{a},{b}]}}"#);
+    let map = r#"{"@context":{"p":{"@id":"urn:p","@container":"@index","@direction":"rtl"}},
+        "@id":"urn:s","p":{"a":["x","x"],"b":"x"}}"#;
+    for doc in [map, &explicit] {
+        let data = ld.parse_dataset(doc, None).unwrap();
+        assert_eq!(data.blank_node_count(), 2);
+        assert_eq!(data.quads().len(), 6);
+    }
+}
+
+#[test]
+fn writing_equal_compound_siblings_preserves_both_blanks() {
+    let ld = Options {
+        rdf_direction: Some(RdfDirection::CompoundLiteral),
+        ..Options::default()
+    };
+    let ttl = format!(
+        "@prefix rdf: <{RDF}> . <urn:s> <urn:p> [ rdf:value \"x\"; rdf:direction \"rtl\" ], [ rdf:value \"x\"; rdf:direction \"rtl\" ] ."
+    );
+    let source = rdf::parse_dataset(&ttl, Format::Turtle, None).unwrap();
+    let written = ld.write(&source).unwrap();
+    let result = ld.parse_dataset(&written, None).unwrap();
+    assert_eq!(result.quads().len(), 6, "{written}");
+    assert_eq!(result.blank_node_count(), 2);
 }
 
 #[test]

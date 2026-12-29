@@ -547,6 +547,8 @@ Syntax errors have positions as above; processing errors include the JSON-LD err
 - JSON-LD 1.1 ignores `@direction` by default. To retain it, use the same `rdf_direction` on
   input and output: `"i18n-datatype"` (an IRI under `https://www.w3.org/ns/i18n#`) or
   `"compound-literal"` (a blank node with `rdf:value`, `rdf:direction` and optional `rdf:language`).
+  If several blank nodes would give the same value of one property, the writer keeps all
+  but one explicit so that reading the document does not merge them.
   These experimental encodings are **not** RDF 1.2 directional language tags. JSON-LD 1.1 has
   no syntax for those or for triple terms. Writing either, including an annotation that needs
   a triple term, raises `InvalidValueError`. Use TriG for these.
@@ -560,7 +562,8 @@ does not change its spelling. So does a JSON value that would nest too deeply in
 An invalid one is an error. Two options:
 
 - `use_native_types=True` writes booleans, integers and finite doubles as JSON values and
-  `rdf:JSON` as `@json`. Lexical forms and even datatypes can change, e.g. `1.0E0` becomes `1`.
+  `rdf:JSON` as `@json`. Integers that would overflow binary64 stay typed strings.
+  Lexical forms and even datatypes can change, e.g. `1.0E0` becomes `1`.
 - `use_rdf_type=True` writes `rdf:type` like other properties instead of as `@type`. Use it
   if the explicit type of a list cell matters: the standard `@list` conversion absorbs an
   optional `@type` of `rdf:List`.

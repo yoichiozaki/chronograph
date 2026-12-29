@@ -44,6 +44,7 @@ pub(super) struct Property {
 
 pub(super) struct ValueObject {
     pub value: Json,
+    pub index: Option<String>,
     pub ty: Option<Rc<str>>,
     pub language: Option<Rc<str>>,
     pub direction: Option<BaseDirection>,
@@ -53,10 +54,35 @@ impl ValueObject {
     fn new(value: &Json) -> Self {
         Self {
             value: value.clone(),
+            index: None,
             ty: None,
             language: None,
             direction: None,
         }
+    }
+}
+
+/// What a value expands to. Null is no value, not even an empty list, and an array within a list is a
+/// list of its own, however either of them has been written.
+enum Expanded {
+    Null,
+    One(Item),
+    Array(Vec<Item>),
+}
+
+impl Expanded {
+    fn items(self) -> Vec<Item> {
+        match self {
+            Self::Null => Vec::new(),
+            Self::One(item) => vec![item],
+            Self::Array(items) => items,
+        }
+    }
+}
+
+impl From<Option<Item>> for Expanded {
+    fn from(item: Option<Item>) -> Self {
+        item.map_or(Self::Null, Self::One)
     }
 }
 
@@ -70,7 +96,7 @@ struct Entry<'a> {
 impl Processor<'_> {
     pub(super) fn expand(&mut self, doc: &Json) -> Result<Vec<Item>> {
         let context = self.initial()?;
-        let mut items = self.element(&context, "", doc, 0, false)?;
+        let mut items = self.element(&context, "", doc, 0, false)?.items();
         if doc.object().is_some()
             && let [Item::Node(node)] = &mut items[..]
             && node.only_graph()
@@ -89,31 +115,31 @@ impl Processor<'_> {
         value: &Json,
         depth: usize,
         from_map: bool,
-    ) -> Result<Vec<Item>> {
+    ) -> Result<Expanded> {
         if depth > MAX_STEPS {
             return Err(self.error(value, "JSON-LD nesting exceeds 32 levels"));
         }
         self.spend(active.len().saturating_add(8))?;
         match &value.value {
-            Value::Null => Ok(Vec::new()),
+            Value::Null => Ok(Expanded::Null),
             Value::Array(array) => {
                 let mut result = Vec::new();
                 let lists = ctx.has(active, "@list");
                 for item in array.iter() {
-                    let expanded = self.element(ctx, active, item, depth + 1, from_map)?;
-                    if lists && matches!(item.value, Value::Array(_)) {
-                        result.push(Item::List(expanded));
-                    } else {
-                        result.extend(expanded);
+                    match self.element(ctx, active, item, depth + 1, from_map)? {
+                        Expanded::Null => {}
+                        Expanded::One(item) => result.push(item),
+                        Expanded::Array(items) if lists => result.push(Item::List(items)),
+                        Expanded::Array(items) => result.extend(items),
                     }
                 }
-                Ok(result)
+                Ok(Expanded::Array(result))
             }
             Value::Object(map) => self.object(ctx, active, value, map, depth, from_map),
-            _ if active.is_empty() || active == "@graph" => Ok(Vec::new()),
+            _ if active.is_empty() || active == "@graph" => Ok(Expanded::Null),
             _ => {
                 let scoped = self.scoped(ctx.clone(), ctx.scope(active), true, value, depth)?;
-                Ok(self.scalar(&scoped, active, value)?.into_iter().collect())
+                Ok(self.scalar(&scoped, active, value)?.into())
             }
         }
     }
@@ -253,7 +279,7 @@ impl Processor<'_> {
         map: &Object,
         depth: usize,
         from_map: bool,
-    ) -> Result<Vec<Item>> {
+    ) -> Result<Expanded> {
         let (ctx, before_types) =
             self.object_context(outer, active, source, map, from_map, depth)?;
         let entries = self.entries(&ctx, map, active, depth)?;
@@ -265,24 +291,27 @@ impl Processor<'_> {
             })
             .transpose()?;
         if let Some(value) = find("@value") {
-            return self.value_object(&before_types, value, &entries);
+            let item = self.value_object(&before_types, value, &entries)?;
+            return Ok(item.filter(|_| !active.is_empty()).into());
         }
         if let Some(set) = find("@set").or_else(|| find("@list")) {
             if entries.len() != 1 + usize::from(index.is_some()) {
                 return Err(self.error(set, "invalid set or list object"));
             }
-            let values = self.element(&ctx, active, set, depth + 1, false)?;
-            return if find("@list").is_some() {
-                Ok(vec![Item::List(values)])
-            } else {
-                Ok(values)
-            };
+            if find("@list").is_some() {
+                if active.is_empty() {
+                    return Ok(Expanded::Null);
+                }
+                let values = self.element(&ctx, active, set, depth + 1, false)?;
+                return Ok(Expanded::One(Item::List(values.items())));
+            }
+            return self.element(&ctx, active, set, depth + 1, false);
         }
         if entries.len() == 1 && find("@language").is_some() {
             if let Some(v) = find("@language").filter(|v| v.string().is_none()) {
                 return Err(self.error(v, "invalid language-tagged string"));
             }
-            return Ok(Vec::new());
+            return Ok(Expanded::Null);
         }
         let mut node = Box::new(Node {
             at: source.at,
@@ -305,7 +334,7 @@ impl Processor<'_> {
                         .ok_or_else(|| self.error(value, "invalid @id value"))?;
                     node.id = self.iri(ctx, id, false, true)?;
                     if node.id.is_none() {
-                        return Ok(Vec::new());
+                        return Ok(Expanded::Null);
                     }
                 }
                 "@type" => {
@@ -319,10 +348,17 @@ impl Processor<'_> {
                     }
                 }
                 "@graph" => {
-                    node.graph = Some(self.element(ctx, "@graph", value, depth + 1, false)?)
+                    let items = self.element(ctx, "@graph", value, depth + 1, false)?;
+                    node.graph = Some(items.items());
                 }
                 "@included" => {
-                    let items = self.element(ctx, "@included", value, depth + 1, false)?;
+                    // Array entries are free-floating. A direct non-node is an error (toRdf in07–09).
+                    let active = if matches!(value.value, Value::Array(_)) {
+                        ""
+                    } else {
+                        "@included"
+                    };
+                    let items = self.element(ctx, active, value, depth + 1, false)?.items();
                     if items.iter().any(|i| !matches!(i, Item::Node(_))) {
                         return Err(self.error(value, "invalid @included value"));
                     }
@@ -332,7 +368,8 @@ impl Processor<'_> {
                     if value.object().is_none() {
                         return Err(self.error(value, "invalid @reverse value"));
                     }
-                    for item in self.element(ctx, "@reverse", value, depth + 1, false)? {
+                    let items = self.element(ctx, "@reverse", value, depth + 1, false)?;
+                    for item in items.items() {
                         if let Item::Node(reverse) = item {
                             for mut prop in reverse.properties {
                                 prop.reverse = !prop.reverse;
@@ -363,7 +400,7 @@ impl Processor<'_> {
                 }
             }
         }
-        Ok(vec![Item::Node(node)])
+        Ok(Expanded::One(Item::Node(node)))
     }
 
     fn add_property(&self, node: &mut Node, prop: Property, source: &Json) -> Result<()> {
@@ -384,12 +421,13 @@ impl Processor<'_> {
         ctx: &Context,
         value: &Json,
         entries: &[Entry<'_>],
-    ) -> Result<Vec<Item>> {
+    ) -> Result<Option<Item>> {
         let mut v = ValueObject::new(value);
         for entry in entries {
             let item = entry.value;
             match entry.name.as_str() {
-                "@value" | "@index" => {}
+                "@value" => {}
+                "@index" => v.index = item.string().map(str::to_owned),
                 "@language" => {
                     let lang = item
                         .string()
@@ -421,7 +459,7 @@ impl Processor<'_> {
                 return Err(self.error(value, "invalid value object value"));
             }
             if value.is_null() {
-                return Ok(Vec::new());
+                return Ok(None);
             }
             if v.language.is_some() && value.string().is_none() {
                 return Err(self.error(value, "invalid language-tagged value"));
@@ -430,7 +468,7 @@ impl Processor<'_> {
                 return Err(self.error(value, "invalid typed value"));
             }
         }
-        Ok(vec![Item::Value(v)])
+        Ok(Some(Item::Value(v)))
     }
 
     fn property(
@@ -441,33 +479,28 @@ impl Processor<'_> {
         depth: usize,
     ) -> Result<Vec<Item>> {
         let has = |k| ctx.has(key, k);
-        let mut items = if ctx.term(key).and_then(|d| d.ty.as_deref()) == Some("@json") {
-            vec![Item::Value(ValueObject {
+        let expanded = if ctx.term(key).and_then(|d| d.ty.as_deref()) == Some("@json") {
+            Expanded::One(Item::Value(ValueObject {
                 ty: Some("@json".into()),
                 ..ValueObject::new(value)
-            })]
-        } else if value.is_null() {
-            return Ok(Vec::new());
+            }))
         } else if has("@language")
             && let Some(map) = value.object()
         {
-            self.language_map(ctx, key, map)?
+            Expanded::Array(self.language_map(ctx, key, map)?)
         } else if (has("@index") || has("@type") || has("@id"))
             && let Some(map) = value.object()
         {
-            self.index_map(ctx, key, map, depth)?
+            Expanded::Array(self.index_map(ctx, key, map, depth)?)
         } else {
-            let items = self.element(ctx, key, value, depth, false)?;
-            // What expands to null is no value, not even an empty list. An empty set is one.
-            let is_set = |name: &String| name == "@set" || ctx.keyword(name) == Some("@set");
-            if items.is_empty() && value.object().is_some_and(|map| !map.keys().any(is_set)) {
-                return Ok(items);
-            }
-            items
+            self.element(ctx, key, value, depth, false)?
         };
-        if has("@list") && !(value.object().is_some() && matches!(&items[..], [Item::List(_)])) {
-            items = vec![Item::List(items)];
-        }
+        let mut items = match expanded {
+            Expanded::Null => return Ok(Vec::new()),
+            Expanded::One(list @ Item::List(_)) => vec![list],
+            expanded if has("@list") => vec![Item::List(expanded.items())],
+            expanded => expanded.items(),
+        };
         if has("@graph") && !has("@id") && !has("@index") {
             items = items.into_iter().map(wrap_graph).collect();
         }
@@ -524,7 +557,8 @@ impl Processor<'_> {
             let map_context = self.scoped(map_context.clone(), scope, false, values, depth)?;
             let expanded = self.iri(ctx, index, true, false)?;
             let custom = ctx.term(key).and_then(|d| d.index.as_deref());
-            for mut item in self.element(&map_context, key, values, depth + 1, true)? {
+            let values_of = self.element(&map_context, key, values, depth + 1, true)?;
+            for mut item in values_of.items() {
                 cancel::poll();
                 if has("@graph") && !matches!(&item, Item::Node(n) if n.only_graph()) {
                     item = wrap_graph(item);
@@ -547,6 +581,12 @@ impl Processor<'_> {
                                 values: self.scalar(ctx, property, &raw)?.into_iter().collect(),
                             });
                         }
+                    } else if let Item::Value(value) = &mut item
+                        && has("@index")
+                        && value.index.is_none()
+                    {
+                        self.spend(index.len())?;
+                        value.index = Some(index.clone());
                     } else if let Item::Node(node) = &mut item {
                         if has("@index") && node.index.is_none() {
                             self.spend(index.len())?;

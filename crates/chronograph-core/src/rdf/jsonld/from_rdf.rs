@@ -100,10 +100,19 @@ impl<'a> Graph<'a> {
                 .filter(|q| q.graph() == name)
         };
         if options.rdf_direction == Some(RdfDirection::CompoundLiteral) {
+            // Equal values of one property merge on expansion. Inline at most one.
+            let mut seen = BTreeSet::new();
             for (&id, fields) in &self.nodes {
                 cancel::poll();
-                if incoming(id).is_some()
+                if let Some(q) = incoming(id)
                     && let Some(value) = compound(fields)?
+                    && seen.insert((
+                        q.subject(),
+                        q.predicate(),
+                        value.value,
+                        value.direction,
+                        value.language.map(str::to_ascii_lowercase),
+                    ))
                 {
                     self.compounds.insert(id, value);
                 }
@@ -320,7 +329,10 @@ fn native(value: &Literal) -> Option<String> {
     }
     match value.value()?.ok()? {
         xsd::Value::Boolean(b) => Some(b.to_string()),
-        xsd::Value::Integer(d) => Some(d.canonical()),
+        xsd::Value::Integer(d) => {
+            let digits = d.canonical();
+            json::finite(&digits).map(|_| digits)
+        }
         xsd::Value::Double(d) if d.is_finite() => Some(json::number(d)),
         _ => None,
     }

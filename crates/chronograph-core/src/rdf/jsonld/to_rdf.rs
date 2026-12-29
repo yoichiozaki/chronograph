@@ -61,6 +61,7 @@ struct Compound<'a> {
     subject: Term,
     predicate: Iri,
     text: &'a str,
+    index: Option<&'a str>,
     language: Option<&'a str>,
     direction: BaseDirection,
 }
@@ -223,6 +224,7 @@ impl<'a> Builder<'a, '_> {
                         subject: s.clone(),
                         predicate: predicate.clone(),
                         text,
+                        index: value.index.as_deref(),
                         language: value.language.as_deref(),
                         direction,
                     }) {
