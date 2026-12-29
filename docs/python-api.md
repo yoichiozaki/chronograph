@@ -657,7 +657,10 @@ before rounding, even for integers outside the float range. Otherwise it reads t
 
 `linear_program` and `multicommodity_flow` return exact `Fraction`s with a checked certificate
 ([linear programs](linear-programming.md)); a `LinearProgram` can be changed and solved again from
-the basis of an earlier result. `verify` of a result checks it again, against a changed program or
+the basis of an earlier result. Its variables and constraints can have
+[names](linear-programming.md#names), and `rhs_range` and `cost_range` of a result say
+[how far a price holds](linear-programming.md#how-far-a-price-holds). `multicommodity_flow` can `start`
+from an [earlier result](linear-programming.md#a-flow-from-an-earlier-result). `verify` of a result checks it again, against a changed program or
 another version of the graph, and `max_pivots` limits the work.
 
 ```python

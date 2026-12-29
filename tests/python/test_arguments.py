@@ -604,10 +604,11 @@ class Arguments(unittest.TestCase):
                         continue
                     if type(wrong) is float and "Time" in ast.unparse(parameter.annotation):
                         continue
+                    error_class = cg.InvalidValueError if wrong == "1" and place in NAMED else TypeError
                     for _, run in self.wrong(leaf, [wrong], call, parameter):
                         with (
                             self.subTest(call.label, parameter=parameter.name, wrong=wrong),
-                            self.assertRaises(TypeError),
+                            self.assertRaises(error_class),
                         ):
                             run()
         self.assertGreater(len(found), 150)
@@ -667,7 +668,9 @@ class Arguments(unittest.TestCase):
                             continue
                         for _, run in self.wrong(leaf, [value], call, parameter):
                             found[leaf].add(place)
-                            error = cg.InvalidValueError if place in REFUSED_FIRST else TypeError
+                            error: Any = cg.InvalidValueError if place in REFUSED_FIRST else TypeError
+                            if value == 123 and (call.label.rpartition(".")[2], parameter.name) in NAMED:
+                                error = (cg.InvalidValueError, TypeError)  # a position, unless only names go there
                             with self.subTest(call.label, parameter=parameter.name, wrong=value):
                                 self.assertRaises(error, run)
         self.assertGreater(len(found["bool"]), 80)
@@ -813,9 +816,13 @@ class Arguments(unittest.TestCase):
             for x in others:
                 if name == "a time" and type(x) is float:
                     continue
+                if name in ("a variable", "a sparse row") and type(x) is str:
+                    with self.subTest(name, x="str"), self.assertRaisesRegex(cg.InvalidValueError, "unknown variable"):
+                        call(x)  # a name
+                    continue
                 with self.subTest(name, x=type(x).__name__):
                     self.assertRaises(TypeError, operator.index, x)
-                    message = f" must be an int( or a float)?, not {type(x).__name__}$"
+                    message = f" must be an int( or a (float|str))?, not {type(x).__name__}$"
                     with self.assertRaisesRegex(TypeError, message):
                         call(x)
             error, message = too_far.get(name, (cg.LimitExceededError, " must be in "))
@@ -1123,6 +1130,14 @@ class Arguments(unittest.TestCase):
             ("standing_query", "params"): (lambda x: cg.standing_query(s, "RETURN $x, $y, $z", x).params, attrs),
             ("Datalog.contains", "fact"): (lambda x: lists.contains("r", x), [[1], [2]]),
             ("Datalog.explain", "fact"): (lambda x: lists.explain("r", x), [[1], [2]]),
+            **{
+                (f"algorithms.{f.__name__}", name): (call, content)
+                for f in (algorithms.linear_program, algorithms.LinearProgram)
+                for name, call, content in (
+                    ("objective", lambda x, f=f: program_text(f(x)), {"x": 1, "y": 2}),
+                    ("bounds", lambda x, f=f: program_text(f([1, 2], bounds=x)), {0: (1, 4), 1: (2, 5)}),
+                )
+            },
             ("algorithms.LinearProgram", "constraints"): (
                 lambda x: algorithms.LinearProgram([1, 1], [(x, "<=", 2)]).constraint(0),
                 {0: 1, 1: 2},
@@ -1493,6 +1508,14 @@ class Arguments(unittest.TestCase):
         self.assertLessEqual({"save", "to_networkx", "query", "execute", "rdf.serialize", "ontology.repair"}, found)
 
 
+def program_text(made: algorithms.LinearProgram | algorithms.LinearProgramResult) -> object:
+    """What tells two programs apart, or what their results have."""
+    if isinstance(made, algorithms.LinearProgramResult):
+        return made.x, made.by_name()
+    variables = range(made.variable_count)
+    return [(made.cost(j), made.bounds(j)) for j in variables], made.variable_names
+
+
 LISTS = 'r(X, Y) :- eattr(U, V, "x", X), eattr(U, V, "y", Y).'
 """A Datalog program whose facts hold the lists of a snapshot."""
 RESULTS = {"ExecuteResult", "RepositoryServer"}
@@ -1514,9 +1537,19 @@ DOCUMENTED: dict[tuple[str, str], tuple[type[Exception], bool]] = {
     # The index of a variable.
     **{(f, "constraints"): (cg.InvalidValueError, True) for f in ("linear_program", "LinearProgram")},
     ("add_constraint", "coefficients"): (cg.InvalidValueError, True),
+    ("linear_program", "bounds"): (cg.InvalidValueError, True),
+    ("LinearProgram", "bounds"): (cg.InvalidValueError, True),
 }
 """Other errors that the documentation names for integers out of range, and whether they stand for
 too large values too or for negative ones only."""
+NAMED = {
+    *((f, name) for f in ("linear_program", "LinearProgram") for name in ("constraints", "bounds")),
+    *(("add_constraint", "coefficients"), ("constraint", "constraint"), ("set_rhs", "constraint")),
+    *((f, "variable") for f in ("cost", "bounds", "set_cost", "set_bounds", "cost_range")),
+    ("rhs_range", "constraint"),
+}
+"""The parameters with a position or a name, by function and name: a str there is a name that nothing has, and
+an int a position."""
 REFUSED_FIRST = {
     *((f, name) for f in ("rdf.canonicalize", "shacl.Shapes") for name in ("format", "base")),  # with a snapshot
     *(("rdf.literal", name) for name in ("datatype", "language")),  # with a value that is no str
@@ -1525,7 +1558,7 @@ REFUSED_FIRST = {
 """The parameters that do not go with the other arguments of the sweeps, which is said first."""
 INTEGERS, FLOATS = ("SupportsIndex", "int"), ("FloatInput", "float")
 """The annotations of numbers: of all that can stand for one, and of plain ones."""
-BOUNDS = {"_Layer": "SupportsIndex"}
+BOUNDS = {"_Layer": "SupportsIndex", "_Index": "SupportsIndex"}
 """The type variables that stand for a number, and what it has to be."""
 VALUES = {"AttrInput", "DatalogInput", "ExactNumber", "Param", "NativeValue"}
 """The unions that stand for a value of the user's: every int is one."""

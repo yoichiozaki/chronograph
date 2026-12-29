@@ -1819,7 +1819,8 @@ the basis that the exact computation starts from, so it can change which of seve
 solutions is returned, never the status or the optimal value. The same holds for the basis that
 `LinearProgram.solve` and `linear_program` may be given to start from
 ([scenarios](linear-programming.md#scenarios)): it is a hint, whatever program it is from, and the
-certificate is checked against the program at hand. `verify` of a result repeats the check, also for a
+certificate is checked against the program at hand. The `start` of `multicommodity_flow`
+([an earlier result](linear-programming.md#a-flow-from-an-earlier-result)) is such a hint, too. `verify` of a result repeats the check, also for a
 changed program or [another version](linear-programming.md#is-the-plan-still-optimal) of the graph.
 `max_pivots` limits the work; a call that needs more raises a `ConvergenceError`. Edge weights are read exactly as
 capacities, and results are deterministic. Like the rest of the library, both compute on one

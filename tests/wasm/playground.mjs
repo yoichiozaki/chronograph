@@ -520,8 +520,8 @@ check("the selected nodes are the arguments, one node twice wherever the engine 
     const filled = fill(rec, name, ["b", "d"]);
     for (const [key, value] of [...first.map((k) => [k, "b"]), ...ends.map((k) => [k, "d"]), ...["nodes", "sources", "start", "centers", "terminals"].map((k) => [k, ["b", "d"]]), ["pairs", [["b", "d"]]]]) {
       if (/unknown field/.test(answer(rec, name, { ...filled, [key]: value }))) continue;
-      // These have such a name, but are the kind of a degree and a point in time.
-      if (name === "average_neighbor_degree" || (key === "start" && /^earliest|temporal/.test(name))) continue;
+      // These have such a name, but are the kind of a degree, a point in time and an earlier flow.
+      if (name === "average_neighbor_degree" || (key === "start" && /^earliest|temporal|^multicommodity_flow$/.test(name))) continue;
       assert.deepEqual(filled[key], key === "v" && "u" in filled ? "d" : value, `${name} ${key}`);
       named.add(name);
     }

@@ -2739,6 +2739,15 @@ def min_cost_flow(
 
 # Exact linear programming and multicommodity flows
 ExactNumber = SupportsIndex | float | Fraction
+_Coefficients = (
+    Iterable[ExactNumber]
+    | Mapping[SupportsIndex, ExactNumber]
+    | Mapping[str, ExactNumber]
+    | Mapping[SupportsIndex | str, ExactNumber]
+)
+_Constraint = tuple[_Coefficients, RelationKind, ExactNumber]
+_BoundPair = tuple[ExactNumber | None, ExactNumber | None]
+_Index = TypeVar("_Index", bound=SupportsIndex)
 
 @final
 class LinearProgramBasis:
@@ -2777,6 +2786,13 @@ class LinearProgramResult:
     @property
     def stats(self) -> LinearProgramStats: ...
     def verify(self, program: LinearProgram) -> Literal[True]: ...
+    def by_name(self) -> dict[Literal["x", "duals", "reduced_costs", "ray"], dict[str, Fraction]]: ...
+    def rhs_range(
+        self, constraint: SupportsIndex | str, program: LinearProgram | None = None
+    ) -> tuple[Fraction | None, Fraction | None]: ...
+    def cost_range(
+        self, variable: SupportsIndex | str, program: LinearProgram | None = None
+    ) -> tuple[Fraction | None, Fraction | None]: ...
     def __reduce__(self) -> tuple[Any, ...]: ...
     def __copy__(self) -> Self: ...
     def __deepcopy__(self, memo: object, /) -> Self: ...
@@ -2787,14 +2803,14 @@ class LinearProgram:
 
     def __new__(
         cls,
-        objective: Iterable[ExactNumber],
-        constraints: Iterable[
-            tuple[Iterable[ExactNumber] | Mapping[SupportsIndex, ExactNumber], RelationKind, ExactNumber]
-        ]
-        | None = None,
+        objective: Iterable[ExactNumber] | Mapping[str, ExactNumber],
+        constraints: Iterable[_Constraint] | Mapping[str, _Constraint] | None = None,
         *,
-        bounds: tuple[ExactNumber | None, ExactNumber | None]
-        | Iterable[tuple[ExactNumber | None, ExactNumber | None]]
+        bounds: _BoundPair
+        | Iterable[_BoundPair]
+        | Mapping[_Index, _BoundPair]
+        | Mapping[str, _BoundPair]
+        | Mapping[SupportsIndex | str, _BoundPair]
         | None = None,
         maximize: bool = False,
     ) -> Self: ...
@@ -2804,21 +2820,32 @@ class LinearProgram:
     def variable_count(self) -> int: ...
     @property
     def constraint_count(self) -> int: ...
-    def cost(self, variable: SupportsIndex) -> Fraction: ...
-    def bounds(self, variable: SupportsIndex) -> tuple[Fraction | None, Fraction | None]: ...
-    def constraint(self, constraint: SupportsIndex) -> tuple[dict[int, Fraction], RelationKind, Fraction]: ...
+    @property
+    def variable_names(self) -> list[str | None]: ...
+    @property
+    def constraint_names(self) -> list[str | None]: ...
+    def cost(self, variable: SupportsIndex | str) -> Fraction: ...
+    def bounds(self, variable: SupportsIndex | str) -> tuple[Fraction | None, Fraction | None]: ...
+    def constraint(self, constraint: SupportsIndex | str) -> tuple[dict[int, Fraction], RelationKind, Fraction]: ...
     def add_variable(
-        self, cost: ExactNumber, lower: ExactNumber | None = 0, upper: ExactNumber | None = None
+        self,
+        cost: ExactNumber,
+        lower: ExactNumber | None = 0,
+        upper: ExactNumber | None = None,
+        name: str | None = None,
     ) -> int: ...
     def add_constraint(
         self,
-        coefficients: Iterable[ExactNumber] | Mapping[SupportsIndex, ExactNumber],
+        coefficients: _Coefficients,
         relation: RelationKind,
         rhs: ExactNumber,
+        name: str | None = None,
     ) -> int: ...
-    def set_cost(self, variable: SupportsIndex, cost: ExactNumber) -> None: ...
-    def set_bounds(self, variable: SupportsIndex, lower: ExactNumber | None, upper: ExactNumber | None) -> None: ...
-    def set_rhs(self, constraint: SupportsIndex, rhs: ExactNumber) -> None: ...
+    def set_cost(self, variable: SupportsIndex | str, cost: ExactNumber) -> None: ...
+    def set_bounds(
+        self, variable: SupportsIndex | str, lower: ExactNumber | None, upper: ExactNumber | None
+    ) -> None: ...
+    def set_rhs(self, constraint: SupportsIndex | str, rhs: ExactNumber) -> None: ...
     def solve(
         self,
         *,
@@ -2861,12 +2888,14 @@ class MulticommodityFlowResult:
     def __deepcopy__(self, memo: object, /) -> Self: ...
 
 def linear_program(
-    objective: Iterable[ExactNumber],
-    constraints: Iterable[tuple[Iterable[ExactNumber] | Mapping[SupportsIndex, ExactNumber], RelationKind, ExactNumber]]
-    | None = None,
+    objective: Iterable[ExactNumber] | Mapping[str, ExactNumber],
+    constraints: Iterable[_Constraint] | Mapping[str, _Constraint] | None = None,
     *,
-    bounds: tuple[ExactNumber | None, ExactNumber | None]
-    | Iterable[tuple[ExactNumber | None, ExactNumber | None]]
+    bounds: _BoundPair
+    | Iterable[_BoundPair]
+    | Mapping[_Index, _BoundPair]
+    | Mapping[str, _BoundPair]
+    | Mapping[SupportsIndex | str, _BoundPair]
     | None = None,
     maximize: bool = False,
     float_guidance: bool = True,
@@ -2880,9 +2909,15 @@ def multicommodity_flow(
     objective: FlowObjectiveKind = "max_total",
     cost: str = "cost",
     max_pivots: SupportsIndex | None = None,
+    start: MulticommodityFlowResult | None = None,
 ) -> MulticommodityFlowResult: ...
 def _linear_program_result(
-    status: str, objective: bytes, vectors: Sequence[bytes], basis: LinearProgramBasis, stats: LinearProgramStats
+    status: str,
+    objective: bytes,
+    vectors: Sequence[bytes],
+    basis: LinearProgramBasis,
+    stats: LinearProgramStats,
+    names: tuple[Sequence[str | None], Sequence[str | None]] | None = None,
 ) -> LinearProgramResult: ...
 def _multicommodity_flow_result(
     objective: tuple[str, str | None],

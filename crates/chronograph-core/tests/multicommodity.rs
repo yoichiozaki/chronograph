@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 
 use chronograph_core::algorithms::{
     Commodity, FlowObjective, FlowOptions, FlowParts, MulticommodityFlow, maximum_flow_value,
-    multicommodity_flow, multicommodity_flow_with,
+    multicommodity_flow, multicommodity_flow_from, multicommodity_flow_with,
 };
 use chronograph_core::lp::{LinearProgram, LpStatus, Relation};
 use chronograph_core::{Error, Graph, Rational, Snapshot, Value, max_flow};
@@ -823,6 +823,117 @@ fn demands_at_the_limit_of_what_can_be_routed() {
 }
 
 /// The message of a rejection, without what all of them start with.
+/// From whatever flow the search starts, the value is that of the arc formulation and the certificate
+/// proves it: the flow of the version before, one for other commodities or another objective, and one that
+/// is none at all.
+#[test]
+fn a_start_changes_nothing_but_the_way_to_the_answer() {
+    let mut rng = Rng(905);
+    let (mut used, mut partly, mut infeasible) = (0, 0, 0);
+    for case in 0..240 {
+        let n = rng.int(3, 8) as usize;
+        let edges = 3 * n + rng.int(0, 8) as usize;
+        let before = random_graph(&mut rng, case % 2 == 0, n, edges, 9);
+        let k = rng.int(1, 5) as usize;
+        let list = commodities(&mut rng, n, k, true);
+        let objectives = [
+            FlowObjective::MaxTotal,
+            FlowObjective::MaxConcurrent,
+            FlowObjective::MinCost("cost".into()),
+        ];
+        let objective = &objectives[case % 3];
+        let Ok(mut earlier) = multicommodity_flow(&before, &list, objective.clone()) else {
+            continue; // No demand is positive.
+        };
+        let (s, mut list) = changed(&mut rng, &before, &list);
+        match case % 5 {
+            0 => list.reverse(),
+            1 => list = commodities(&mut rng, n, k, true),
+            2 => earlier = multicommodity_flow(&before, &list, FlowObjective::MaxTotal).unwrap(),
+            3 => {
+                let mut parts = earlier.into_parts();
+                for (u, v, x) in parts.flows.iter_mut().flatten() {
+                    *x = r(rng.int(-2, 5));
+                    if rng.int(0, 3) == 0 {
+                        std::mem::swap(u, v);
+                    }
+                }
+                parts
+                    .flows
+                    .push(vec![("nowhere".into(), "n1".into(), r(1))]);
+                earlier = MulticommodityFlow::from_parts(parts);
+            }
+            _ => {}
+        }
+        let options = FlowOptions::new();
+        let Ok(got) = multicommodity_flow_from(&s, &list, objective.clone(), &earlier, options)
+        else {
+            assert!(multicommodity_flow(&s, &list, objective.clone()).is_err());
+            continue;
+        };
+        got.verify(&s, &list).unwrap();
+        check_certificate(&s, &list, &got);
+        assert_eq!(
+            got.value().cloned(),
+            arc_program(&s, &list, objective),
+            "case {case}"
+        );
+        let alone = multicommodity_flow(&s, &list, objective.clone()).unwrap();
+        assert_eq!((got.value(), got.status()), (alone.value(), alone.status()));
+        assert_eq!(alone.stats().start_columns, 0);
+        let stats = got.stats();
+        assert!(stats.start_columns <= stats.columns);
+        used += usize::from(stats.start_columns > 0);
+        partly += usize::from((1..stats.columns).contains(&stats.start_columns));
+        infeasible += usize::from(got.value().is_none());
+    }
+    assert!(
+        used > 100 && partly > 20 && infeasible > 10,
+        "{used} {partly} {infeasible}"
+    );
+}
+
+/// The paths of an optimal flow carry an optimal flow, so from its own result a problem needs no other
+/// path, in whatever order the commodities are. After a closure, few are missing.
+#[test]
+fn a_flow_goes_on_from_the_paths_of_an_earlier_one() {
+    let (s, mut list) = grid(1, Value::Int);
+    for objective in [
+        FlowObjective::MaxTotal,
+        FlowObjective::MaxConcurrent,
+        FlowObjective::MinCost("cost".into()),
+    ] {
+        let options = FlowOptions::new();
+        let first = multicommodity_flow(&s, &list, objective.clone()).unwrap();
+        list.reverse();
+        let again =
+            multicommodity_flow_from(&s, &list, objective.clone(), &first, options).unwrap();
+        assert_eq!(again.value(), first.value());
+        let stats = again.stats();
+        assert!(stats.start_columns >= 30 && stats.start_columns <= first.stats().columns);
+
+        let busiest = |f: &MulticommodityFlow| {
+            let edges = f.flows().iter().flatten();
+            let (u, v, _) = edges.max_by(|a, b| a.2.cmp(&b.2)).unwrap();
+            (u.to_string(), v.to_string())
+        };
+        let (u, v) = busiest(&first);
+        let mut g = s.branch();
+        g.remove_edge(&u, &v).unwrap();
+        let closed = g.commit("closed");
+        let alone = multicommodity_flow(&closed, &list, objective.clone()).unwrap();
+        let got = multicommodity_flow_from(&closed, &list, objective.clone(), &first, options);
+        let got = got.unwrap();
+        check_certificate(&closed, &list, &got);
+        assert_eq!(got.value(), alone.value());
+        let (with, without) = (got.stats(), alone.stats());
+        assert!(
+            with.start_columns > 25 && with.columns < without.columns,
+            "{objective:?}: {with:?} {without:?}"
+        );
+    }
+}
+
 fn rejected(f: &MulticommodityFlow, s: &Snapshot, list: &[Commodity]) -> String {
     match f.verify(s, list) {
         Err(Error::InvalidArgument(m)) => {

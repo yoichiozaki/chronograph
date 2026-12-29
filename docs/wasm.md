@@ -183,13 +183,22 @@ as numbers or `$float` tags (their exact binary value, as in Python: `0.1` is
 `linear_program` constraint is `[coefficients, relation, rhs]` with a dense coefficient array or
 a sparse object `{"index": value}` and a relation `"<="`, `"=="` or `">="`; `bounds` is one
 `[lower, upper]` pair for every variable or one pair per variable (`null` for no bound; default
-`[0, null]`). The `basis` of a result, `{variables, constraints}` with
+`[0, null]`), or `{index: [lower, upper]}` for some of them. With [names](linear-programming.md#names),
+`objective` is `{name: cost}` and `constraints` is `{name: [coefficients, relation, rhs]}`; the names
+then serve as keys wherever an index does, and the answer has `by_name`: `{x, duals, reduced_costs,
+ray}`, each `{name: "p/q"}`. A name that looks like an index, such as `"7"`, is refused, because the key
+of an object could mean either. An unknown name is a `RequestError`. `rhs_ranges` and `cost_ranges` list
+constraints and variables, by index or name; the answer has
+[how far each number can move](linear-programming.md#how-far-a-price-holds) under the same key,
+`[lower, upper]` each with `null` for no end, or `null` for all if there is no optimal solution. The
+`basis` of a result, `{variables, constraints}` with
 [one letter](linear-programming.md#scenarios) for each, is where a later request with that `basis`
 starts, for a program that has changed. `max_pivots`, here and for `multicommodity_flow`, is the
 [budget of pivots](linear-programming.md#a-budget-of-pivots), beyond which the request ends with a
 `ConvergenceError`. A `multicommodity_flow` result is `{objective, status, value, routed, flows,
 lengths, potentials, bound, stats}`, with `flows` one `[u, v, flow]` list per commodity and
-`lengths` the certificate's `[u, v, length]` entries.
+`lengths` the certificate's `[u, v, length]` entries. The argument `start` takes such a result, from which
+the [search starts](linear-programming.md#a-flow-from-an-earlier-result); only its `flows` are read.
 
 **Errors.** `name` is the error class of the [Python bindings](python-api.md#errors)
 (`NodeNotFoundError`, `MergeConflictError`, `QuerySyntaxError`, `GraphKindError`, …) plus
@@ -268,10 +277,10 @@ cg.query(v2.snapshot, "MATCH (n) RETURN n LIMIT 1", {}, 1);
 | `sparql_query_history` | `snapshot`, `query`, `params`, `base`, `now`, `seed`, `max_solutions` as for `sparql_query`, `since` | the same for the solutions of a SPARQL `SELECT` or `ASK`, with node IDs in the rows ([details](sparql.md#what-a-query-has-returned-query_history)) |
 | `execute` | `parent`, `query`, `params` ({}), `max_rows`, `edits` ([]), `message` (""), `timestamp`, `typed` (false) | child snapshot of `parent` with the `edits` and then the statement applied ([changing a workspace](query.md#changing-a-workspace)): the summary plus `columns`, `kinds`, `rows` and `counters` (`{nodes_created, nodes_deleted, edges_created, edges_deleted, properties_set, labels_added, labels_removed}`); nothing is registered when it fails |
 | `run` | `snapshot`, `algorithm`, `args` ({}) | the algorithm's result; operators return a snapshot |
-| `linear_program` | `objective`, `constraints` ([]), `bounds`, `maximize` (false), `float_guidance` (true), `basis`, `max_pivots` | an exact linear program's `{status, objective, x, duals, reduced_costs, ray, basis, stats}` ([above](#protocol)) |
+| `linear_program` | `objective`, `constraints` ([]), `bounds`, `maximize` (false), `float_guidance` (true), `basis`, `max_pivots`, `rhs_ranges`, `cost_ranges` | an exact linear program's `{status, objective, x, duals, reduced_costs, ray, basis, stats}`, with `by_name` if it has names and the ranges asked for ([above](#protocol)) |
 | `lp_create` | `objective`, `constraints` ([]), `bounds`, `maximize` (false) | `{program, variables, constraints}`: a program under the handle `program`, to change and solve again ([scenarios](linear-programming.md#scenarios)), and its size |
-| `lp_update` | `program`; by position `costs` (`{index: cost}`), `bounds` (`{index: [lower, upper]}`), `rhs` (`{index: value}`); `add_variables` (`[[cost, lower, upper], ...]`), `add_constraints` | the same, after all of the changes, or none if one is refused |
-| `lp_solve` | `program`, `basis`, `float_guidance` (true), `max_pivots` | as `linear_program` |
+| `lp_update` | `program`; by index or name `costs` (`{index: cost}`), `bounds` (`{index: [lower, upper]}`), `rhs` (`{index: value}`); `add_variables` (`[[cost, lower, upper], ...]` or `{name: [cost, lower, upper]}`), `add_constraints` | the same, after all of the changes, or none if one is refused |
+| `lp_solve` | `program`, `basis`, `float_guidance` (true), `max_pivots`, `rhs_ranges`, `cost_ranges` | as `linear_program` |
 | `generate` | `generator`, `args` ({}) | snapshot of a generated graph |
 | `to_bytes` | `snapshot` | `{data}`: the [snapshot format](format.md), base64 |
 | `from_bytes` | `data` | snapshot read from base64 bytes |

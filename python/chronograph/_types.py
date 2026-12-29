@@ -351,6 +351,7 @@ class MulticommodityStats(TypedDict):
     rounds: int
     exact_rounds: int
     columns: int
+    start_columns: int
     rows: int
     float_pivots: int
     exact_pivots: int

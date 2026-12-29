@@ -41,9 +41,11 @@ pub(crate) mod form;
 pub(crate) mod lift;
 mod lu;
 pub(crate) mod num;
+mod range;
 pub(crate) mod simplex;
 
 use std::cmp::Ordering;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::Arc;
 
@@ -53,6 +55,7 @@ use crate::error::{Error, Result};
 use crate::rational::{Fractions, Rational, Sum};
 use form::{Form, Var};
 use lift::{Check, Claim, check};
+use range::Optimum;
 use simplex::{Budget, End, PIVOT_TOL, Simplex, Work, guide, pivot_limit};
 
 /// Whether to minimize or maximize the objective.
@@ -118,10 +121,47 @@ impl Constraint {
     }
 }
 
+/// The names of the variables or of the constraints of a program. Those without one take no part.
+#[derive(Clone, Debug, Default)]
+struct Names {
+    names: BTreeMap<usize, Arc<str>>,
+    positions: HashMap<Arc<str>, usize>,
+}
+
+impl Names {
+    /// Refuses a name that something has already; `what` says what has names here.
+    fn check(&self, what: &str, name: &str) -> Result<()> {
+        match self.positions.get(name) {
+            None => Ok(()),
+            Some(other) => Err(Error::InvalidArgument(format!(
+                "the name {name:?} is that of {what} {other} already"
+            ))),
+        }
+    }
+
+    fn insert(&mut self, position: usize, name: &str) {
+        let name: Arc<str> = name.into();
+        self.names.insert(position, Arc::clone(&name));
+        self.positions.insert(name, position);
+    }
+
+    fn get(&self, position: usize) -> Option<&str> {
+        self.names.get(&position).map(|name| &**name)
+    }
+
+    fn position(&self, name: &str) -> Option<usize> {
+        self.positions.get(name).copied()
+    }
+}
+
 /// A linear program over rational numbers: an objective to minimize or maximize, variables
 /// with optional lower and upper bounds, and linear constraints. Costs, bounds and right-hand sides
 /// can be changed, and [`LinearProgram::solve_from`] solves the changed program from the basis of an
-/// earlier solution. A clone shares the coefficients of the constraints with the original.
+/// earlier solution. A clone shares the coefficients of the constraints and the names with the original.
+///
+/// Variables and constraints are numbered from 0 in the order in which they are added. They can have
+/// names besides ([`LinearProgram::add_named_variable`], [`LinearProgram::add_named_constraint`]), and
+/// [`LinearProgram::variable_named`] and [`LinearProgram::constraint_named`] find the numbers.
 #[derive(Clone, Debug)]
 pub struct LinearProgram {
     goal: Goal,
@@ -131,6 +171,8 @@ pub struct LinearProgram {
     rows: Vec<Constraint>,
     /// The number of coefficients in all of them.
     nonzeros: usize,
+    variable_names: Arc<Names>,
+    constraint_names: Arc<Names>,
 }
 
 /// Where a variable or a constraint stands in an [`LpBasis`]. A constraint stands for its
@@ -371,6 +413,8 @@ impl LinearProgram {
             upper: Vec::new(),
             rows: Vec::new(),
             nonzeros: 0,
+            variable_names: Arc::default(),
+            constraint_names: Arc::default(),
         }
     }
 
@@ -399,6 +443,21 @@ impl LinearProgram {
         self.lower.push(lower);
         self.upper.push(upper);
         Ok(self.costs.len() - 1)
+    }
+
+    /// [`LinearProgram::add_variable`] with a name for the variable; [`Error::InvalidArgument`] also if
+    /// another variable has it. A constraint can have the same name.
+    pub fn add_named_variable(
+        &mut self,
+        name: &str,
+        cost: Rational,
+        lower: Option<Rational>,
+        upper: Option<Rational>,
+    ) -> Result<usize> {
+        self.variable_names.check("variable", name)?;
+        let j = self.add_variable(cost, lower, upper)?;
+        Arc::make_mut(&mut self.variable_names).insert(j, name);
+        Ok(j)
     }
 
     /// Adds the constraint `Σ coefficient · x[variable]  relation  rhs`; returns its index.
@@ -441,6 +500,41 @@ impl LinearProgram {
         Ok(row)
     }
 
+    /// [`LinearProgram::add_constraint`] with a name for the constraint; [`Error::InvalidArgument`] also
+    /// if another constraint has it. A variable can have the same name.
+    pub fn add_named_constraint(
+        &mut self,
+        name: &str,
+        coefficients: impl IntoIterator<Item = (usize, Rational)>,
+        relation: Relation,
+        rhs: Rational,
+    ) -> Result<usize> {
+        self.constraint_names.check("constraint", name)?;
+        let i = self.add_constraint(coefficients, relation, rhs)?;
+        Arc::make_mut(&mut self.constraint_names).insert(i, name);
+        Ok(i)
+    }
+
+    /// The name of variable `j`, if it has one.
+    pub fn variable_name(&self, j: usize) -> Option<&str> {
+        self.variable_names.get(j)
+    }
+
+    /// The name of constraint `i`, if it has one.
+    pub fn constraint_name(&self, i: usize) -> Option<&str> {
+        self.constraint_names.get(i)
+    }
+
+    /// The variable with this name.
+    pub fn variable_named(&self, name: &str) -> Option<usize> {
+        self.variable_names.position(name)
+    }
+
+    /// The constraint with this name.
+    pub fn constraint_named(&self, name: &str) -> Option<usize> {
+        self.constraint_names.position(name)
+    }
+
     /// Changes the objective coefficient of variable `j`. [`Error::InvalidArgument`] for an unknown
     /// variable, as for the methods below, which change nothing either when they fail.
     pub fn set_cost(&mut self, j: usize, cost: Rational) -> Result<()> {
@@ -467,14 +561,19 @@ impl LinearProgram {
     /// Changes the right-hand side of constraint `i`; [`Error::InvalidArgument`] for an unknown
     /// constraint.
     pub fn set_rhs(&mut self, i: usize, rhs: Rational) -> Result<()> {
-        let there = self.rows.len();
-        let Some(row) = self.rows.get_mut(i) else {
-            return Err(Error::InvalidArgument(format!(
-                "unknown constraint {i} (there are {there})"
-            )));
-        };
-        row.rhs = rhs;
+        self.check_constraint(i)?;
+        self.rows[i].rhs = rhs;
         Ok(())
+    }
+
+    fn check_constraint(&self, i: usize) -> Result<()> {
+        if i < self.rows.len() {
+            return Ok(());
+        }
+        Err(Error::InvalidArgument(format!(
+            "unknown constraint {i} (there are {})",
+            self.rows.len()
+        )))
     }
 
     fn check_variable(&self, j: usize) -> Result<()> {
@@ -969,6 +1068,75 @@ impl LpSolution {
     /// Work counters of the solve.
     pub fn stats(&self) -> LpStats {
         self.stats
+    }
+
+    /// The lowest and the highest right-hand side of constraint `i` for which the basis of this
+    /// solution stays optimal, everything else in `lp` as it is; `None` where there is no end. Between
+    /// them the optimal objective moves by the [dual](LpSolution::duals) times the change.
+    ///
+    /// The range belongs to the basis. Where several bases are optimal, another one can have another
+    /// range, and that of a degenerate one can end at the present right-hand side, in one direction or
+    /// in both, although the optimum goes on in the same way. Each call factorizes the basis again.
+    ///
+    /// `lp` is the program that this is the solution of. It may have changed since, as long as the
+    /// basis is still optimal: [`Error::InvalidArgument`] if it is not, if the solution is none of an
+    /// optimal program, and for an unknown constraint.
+    ///
+    /// ```
+    /// use chronograph_core::Rational;
+    /// use chronograph_core::lp::{LinearProgram, Relation};
+    ///
+    /// // maximize 3x + 2y subject to x + y <= 4, x + 3y <= 9, 0 <= x <= 3, y >= 0
+    /// let r = |v: i64| Rational::from(v);
+    /// let mut lp = LinearProgram::maximize();
+    /// let x = lp.add_variable(r(3), Some(r(0)), Some(r(3)))?;
+    /// let y = lp.add_variable(r(2), Some(r(0)), None)?;
+    /// lp.add_constraint([(x, r(1)), (y, r(1))], Relation::LessEqual, r(4))?;
+    /// lp.add_constraint([(x, r(1)), (y, r(3))], Relation::LessEqual, r(9))?;
+    /// let s = lp.solve()?;
+    /// assert_eq!(s.rhs_range(&lp, 0)?, (Some(r(3)), Some(r(5)))); // the price 2 holds from 3 to 5
+    /// assert_eq!(s.rhs_range(&lp, 1)?, (Some(r(6)), None));
+    /// assert_eq!(s.cost_range(&lp, y)?, (Some(r(0)), Some(r(3))));
+    /// # Ok::<(), chronograph_core::Error>(())
+    /// ```
+    pub fn rhs_range(
+        &self,
+        lp: &LinearProgram,
+        i: usize,
+    ) -> Result<(Option<Rational>, Option<Rational>)> {
+        lp.check_constraint(i)?;
+        self.at_optimum(lp, |optimum| optimum.rhs(i))
+    }
+
+    /// The lowest and the highest cost of variable `j` for which the basis of this solution stays
+    /// optimal, and with it the [values](LpSolution::values). Otherwise like [`LpSolution::rhs_range`].
+    pub fn cost_range(
+        &self,
+        lp: &LinearProgram,
+        j: usize,
+    ) -> Result<(Option<Rational>, Option<Rational>)> {
+        lp.check_variable(j)?;
+        let (lower, upper) = self.at_optimum(lp, |optimum| optimum.cost(j))?;
+        Ok(match lp.goal {
+            Goal::Minimize => (lower, upper),
+            Goal::Maximize => (upper.map(|c| -c), lower.map(|c| -c)),
+        })
+    }
+
+    fn at_optimum<T>(&self, lp: &LinearProgram, f: impl FnOnce(Optimum<'_>) -> T) -> Result<T> {
+        if self.status != LpStatus::Optimal {
+            return Err(Error::InvalidArgument(format!(
+                "only an optimal solution has ranges, not an {} one",
+                self.status
+            )));
+        }
+        let form = lp.form();
+        let optimum = Optimum::new(&form, &self.basis).ok_or_else(|| {
+            Error::InvalidArgument(
+                "the basis of the solution is not optimal for this program: solve it again".into(),
+            )
+        })?;
+        Ok(f(optimum))
     }
 
     /// Checks the certificate against `lp` in exact arithmetic: `Ok(())` if it proves the

@@ -12,7 +12,7 @@ import random
 import unittest
 from collections.abc import Iterator
 from fractions import Fraction
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 import chronograph as cg
 from chronograph import algorithms as alg
@@ -298,7 +298,7 @@ class MulticommodityFlows(unittest.TestCase):
         self.assertEqual(
             set(res.stats),
             {
-                *("rounds", "exact_rounds", "columns", "rows", "float_pivots", "exact_pivots"),
+                *("rounds", "exact_rounds", "columns", "start_columns", "rows", "float_pivots", "exact_pivots"),
                 *("refinements", "exact_solves"),
             },
         )
@@ -369,6 +369,43 @@ class MulticommodityFlows(unittest.TestCase):
             plan.verify(last_week, demands[:1])
         with self.assertRaises(TypeError):
             plan.verify(last_week, "ab")
+
+    def test_a_start_changes_the_way_and_not_the_answer(self) -> None:
+        rng, used = random.Random(905), 0
+        for case in range(60):
+            directed = case % 2 == 0
+            s = random_graph(rng, directed, 7, 14, 6)
+            objective: Any = ("max_total", "max_concurrent", "min_cost")[case % 3]
+            commodities = random_commodities(rng, 7, 3, True)
+            earlier = alg.multicommodity_flow(s, commodities, objective=objective)
+            self.assertEqual(earlier.stats["start_columns"], 0)
+            branch = s.branch()
+            u, v = rng.choice([(u, v) for u, v, _ in s.edges()])
+            branch.remove_edge(u, v)
+            closed = branch.commit("closed")
+            asked = rng.sample(commodities, len(commodities))  # in another order
+            for start in (earlier, pickle.loads(pickle.dumps(earlier))):
+                with self.subTest(case=case, objective=objective):
+                    plain = alg.multicommodity_flow(closed, asked, objective=objective)
+                    res = alg.multicommodity_flow(closed, asked, objective=objective, start=start)
+                    self.assertEqual((res.status, res.value, res.bound), (plain.status, plain.value, plain.bound))
+                    self.assertTrue(res.verify(closed, asked))
+                    check_certificate(closed, asked, res)
+                    check_flows(closed, asked, res)
+                    self.assertLessEqual(res.stats["start_columns"], res.stats["columns"])
+                    used += res.stats["start_columns"] > 0
+        self.assertGreater(used, 40)
+        with self.assertRaises(TypeError):
+            alg.multicommodity_flow(closed, asked, start=cast(Any, asked))
+
+    def test_a_concurrent_flow_can_route_more_than_its_share(self) -> None:
+        g = cg.Graph(directed=False)
+        g.add_nodes(["a", "b", "c"])
+        g.add_edge("a", "b", 3)
+        res = alg.multicommodity_flow(g.commit(), [("a", "b", 1), ("a", "c", 1)], objective="max_concurrent")
+        assert res.value is not None
+        self.assertEqual((res.value, res.routed[1]), (0, 0))
+        self.assertGreaterEqual(res.routed[0], res.value)
 
     def test_a_budget_of_pivots(self) -> None:
         rng = random.Random(5)
