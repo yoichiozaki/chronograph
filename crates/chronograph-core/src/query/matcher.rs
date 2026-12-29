@@ -194,7 +194,7 @@ impl<'c, 'a, 'q, G: GraphView> Matcher<'c, 'a, 'q, G> {
     /// Binds the next match in `row`, the row of the call before (first a row whose slots of this
     /// clause's new variables are unbound). Without another match it returns `false`, and `row`
     /// is as it was at first.
-    pub(crate) fn next(&mut self, row: &mut Row) -> Result<bool> {
+    pub(crate) fn next(&mut self, row: &mut Row, paths: &mut Vec<u64>) -> Result<bool> {
         let search = &mut self.search;
         if !self.started {
             self.started = true;
@@ -205,7 +205,7 @@ impl<'c, 'a, 'q, G: GraphView> Matcher<'c, 'a, 'q, G> {
         while let Some(step) = self.frames.len().checked_sub(1) {
             let frame = &mut self.frames[step];
             search.undo(frame, row);
-            match search.advance(step, frame, row)? {
+            match search.advance(step, frame, row, paths)? {
                 None => {
                     self.frames.pop();
                 }
@@ -306,6 +306,7 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
         i: usize,
         frame: &mut Frame<'a, G>,
         row: &mut Row,
+        paths: &mut Vec<u64>,
     ) -> Result<Option<u32>> {
         let (rel, rel_slot, pat, slot) = match &self.plan.steps[i] {
             Step::Start { pat, slot, .. } => (None, None, *pat, *slot),
@@ -343,6 +344,18 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
                 }
                 (Candidates::Trails(trails), Some(rel)) => {
                     let end = self.next_trail(trails, rel, row)?;
+                    if end.is_some()
+                        && let Some(program) = self.cx.program
+                        && program.options.max_rows.is_some()
+                    {
+                        if paths.is_empty() {
+                            paths.resize(self.plan.steps.len(), 0);
+                        }
+                        paths[i] += 1;
+                        program
+                            .options
+                            .check(paths[i], "MATCH variable-length path")?;
+                    }
                     // Only a relationship variable needs the trail as a value.
                     if end.is_some() && rel_slot.is_some() {
                         let Some(bound) = bind(row, rel_slot, trails.value()) else {

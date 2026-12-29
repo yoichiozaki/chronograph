@@ -3,14 +3,14 @@
 //! feeds `standing_changes` and `standing_timeline`, and `query_history`.
 
 use chronograph_core::query::{QueryChanges, StandingOptions, StandingQuery};
-use chronograph_core::{QueryHistory, Snapshot, Value, VersionId, query_history};
+use chronograph_core::{QueryHistory, Snapshot, Value, VersionId, query_history_with};
 
-use crate::api::{Index, handle_error, opt_int, policy, query_error};
+use crate::api::{Index, handle_error, opt_int, policy, query_error, query_options};
 use crate::args::Args;
 use crate::convert::{ApiError, WriteValue, read_int, read_params, typed_value_json, uint};
 use crate::json::{Json, obj};
 
-/// The `standing_query` kind of `index`: `query`, `params` (optional), `policy`
+/// The `standing_query` kind of `index`: `query`, `params` and `max_rows` (optional), `policy`
 /// ("conservative").
 pub(crate) fn build(s: &Snapshot, a: &Args<'_>) -> Result<StandingQuery, ApiError> {
     let text = a.str("query")?;
@@ -19,7 +19,9 @@ pub(crate) fn build(s: &Snapshot, a: &Args<'_>) -> Result<StandingQuery, ApiErro
         .map(read_params)
         .transpose()?
         .unwrap_or_default();
-    let options = StandingOptions::new().with_policy(policy(a)?);
+    let options = StandingOptions::new()
+        .with_policy(policy(a)?)
+        .with_max_rows(query_options(a)?.max_rows);
     StandingQuery::build_with(s, text, &params, options).map_err(|e| query_error(text, e))
 }
 
@@ -92,7 +94,7 @@ fn changes_json(c: &QueryChanges) -> Json {
     ])
 }
 
-/// `query_history` (`snapshot`, `query`, `params`, `since`): the rows that the query has had along the
+/// `query_history` (`snapshot`, `query`, `params`, `since`, `max_rows`): the rows along the
 /// history, each with the versions in which it came and went.
 pub(crate) fn history(s: &Snapshot, a: &Args<'_>, write: WriteValue) -> Result<Json, ApiError> {
     let text = a.str("query")?;
@@ -101,7 +103,8 @@ pub(crate) fn history(s: &Snapshot, a: &Args<'_>, write: WriteValue) -> Result<J
         .map(read_params)
         .transpose()?
         .unwrap_or_default();
-    let found = query_history(s, text, &params, since(a)?).map_err(|e| query_error(text, e))?;
+    let found = query_history_with(s, text, &params, since(a)?, &query_options(a)?)
+        .map_err(|e| query_error(text, e))?;
     Ok(history_json(&found, |row| {
         Json::Arr(row.iter().map(write).collect())
     }))
@@ -203,6 +206,40 @@ mod tests {
     use crate::Session;
     use crate::json::Json;
     use crate::testing::{err, ok};
+
+    #[test]
+    fn max_rows_applies_to_each_query_and_version() {
+        let mut s = Session::new();
+        ok(
+            &mut s,
+            r#"{"op":"create","edits":[{"op":"add_node","id":"a"}]}"#,
+        );
+        ok(
+            &mut s,
+            r#"{"op":"index","kind":"standing_query","snapshot":1,"query":"MATCH (n) RETURN n","max_rows":1}"#,
+        );
+        ok(
+            &mut s,
+            r#"{"op":"commit","parent":1,"edits":[{"op":"add_node","id":"b"}]}"#,
+        );
+        for request in [
+            r#"{"op":"query","snapshot":3,"query":"MATCH (n) RETURN count(*)","max_rows":1}"#,
+            r#"{"op":"execute","parent":3,"query":"CREATE (a) WITH a UNWIND [1,2] AS x RETURN x","max_rows":1}"#,
+            r#"{"op":"index_at","index":2,"snapshot":3}"#,
+            r#"{"op":"query_history","snapshot":3,"query":"MATCH (n) RETURN n","max_rows":1}"#,
+        ] {
+            let e = err(&mut s, request);
+            assert_eq!(e.at("name"), &Json::Str("LimitExceededError".into()));
+        }
+        assert_eq!(s.live_handles(), (2, 1));
+        let rows = ok(&mut s, r#"{"op":"index_read","index":2}"#);
+        assert_eq!(rows.at("rows").to_text(), r#"[["a"]]"#);
+        let page = ok(
+            &mut s,
+            r#"{"op":"query","snapshot":3,"query":"MATCH (n) RETURN n LIMIT 1","max_rows":1}"#,
+        );
+        assert_eq!(page.at("rows"), rows.at("rows"));
+    }
 
     #[test]
     fn a_query_history_says_when_each_row_came_and_went() {

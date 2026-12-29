@@ -1875,26 +1875,44 @@ impl Repository {
         Ok(tip)
     }
 
+    fn read_commit_info(&self, id: CommitId) -> Result<(Links, CommitInfo)> {
+        let (_, object) = self.read_object(id)?;
+        let Links { parent, merged } = object.links;
+        let info = CommitInfo {
+            id,
+            parent,
+            merged,
+            message: object.message,
+            timestamp: object.timestamp,
+        };
+        Ok((object.links, info))
+    }
+
     /// The commits of `id`'s history, oldest first: every commit once and after those it builds
     /// on. For a merge that is the history of its parent, then what the merge brought in, then the
     /// merge; [`CommitInfo::merged`] names the version it merged. Reads and checks every object.
     pub fn log(&self, id: CommitId) -> Result<Vec<CommitInfo>> {
         let mut found = HashMap::new();
         let read = |c| {
-            let (_, object) = self.read_object(c)?;
-            let Links { parent, merged } = object.links;
-            let info = CommitInfo {
-                id: c,
-                parent,
-                merged,
-                message: object.message,
-                timestamp: object.timestamp,
-            };
+            let (links, info) = self.read_commit_info(c)?;
             found.insert(c, info);
-            Ok(Some(object.links))
+            Ok(Some(links))
         };
         let order = oldest_first(&[id], read, cyclic)?;
         Ok(order.iter().filter_map(|c| found.remove(c)).collect())
+    }
+
+    /// Up to `limit` commits starting at `id`, newest first: nearest by number of links,
+    /// visiting the parent before the version merged, each commit once. Unlike [`Self::log`],
+    /// reads and checks only the commits listed (none for a limit of zero).
+    pub fn log_limited(&self, id: CommitId, limit: usize) -> Result<Vec<CommitInfo>> {
+        let mut commits = Vec::new();
+        page_of(&[id], limit, |c| {
+            let (links, info) = self.read_commit_info(c)?;
+            commits.push(info);
+            Ok(links)
+        })?;
+        Ok(commits)
     }
 
     /// Whether the history of commit `descendant` holds commit `ancestor` (both stored): whether
@@ -3279,12 +3297,43 @@ fn transfer_at_most<A: Remote + ?Sized, B: Remote + ?Sized>(
     Ok(true)
 }
 
+/// After a lost push reply, follow both kinds of links from the tip reported by the retry.
+pub(crate) fn history_holds(remote: &impl Remote, tip: CommitId, wanted: CommitId) -> Result<bool> {
+    let mut open = vec![tip];
+    let mut seen = HashSet::new();
+    let mut limit = FIRST_PAGE;
+    let mut listed = 0;
+    while let Some(start) = open.pop() {
+        if seen.contains(&start) {
+            continue;
+        }
+        let commits = remote.remote_chain(start, limit)?;
+        let page = check_page(&[start], limit, &commits).map_err(invalid)?;
+        listed += commits.len();
+        if listed > MAX_TRANSFER {
+            return Err(Error::LimitExceeded(format!(
+                "too many commits in the history of {tip}"
+            )));
+        }
+        for (id, links) in commits {
+            if id == wanted || links.iter().any(|c| c == wanted) {
+                return Ok(true);
+            }
+            if seen.insert(id) {
+                open.extend(links.iter().filter(|c| !page.contains_key(c)));
+            }
+        }
+        limit = (limit * 2).min(MAX_BATCH);
+    }
+    Ok(false)
+}
+
 /// A page of the histories of `ids` (see [`Remote::remote_chains`]). `links` reads the links of a
 /// commit.
 fn page_of(
     ids: &[CommitId],
     limit: usize,
-    links: impl Fn(CommitId) -> Result<Links>,
+    mut links: impl FnMut(CommitId) -> Result<Links>,
 ) -> Result<Vec<(CommitId, Links)>> {
     let mut page = Vec::new();
     let mut linked = HashSet::new();

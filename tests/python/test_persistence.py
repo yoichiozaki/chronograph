@@ -226,6 +226,9 @@ class Pickling(unittest.TestCase):
         natives = [obj._native for obj in (*indexes[-4:], validator.shapes)]
         native_module: Any = importlib.import_module("chronograph._native")
         history = cg.query_history(s, "RETURN $x AS x", {"x": NAN})
+        lists = native_module._Lists.of_version(s)
+        shortest = native_module._Shortest.of(lists, None, 0)
+        undirected = native_module._Lists.of_version(sample(directed=False))
         return [
             *(s, cg.Graph(), cg.diff(s, edited.commit()), *indexes, validator.shapes),
             *(change for pair in feeds for change in pair),
@@ -246,6 +249,10 @@ class Pickling(unittest.TestCase):
             *(sparql.query(reasoner.snapshot, q) for q in ("SELECT * { ?s ?p ?o }", "CONSTRUCT WHERE { ?s ?p ?o }")),
             sparql.update(reasoner.snapshot.branch(), "DELETE WHERE { ?s ?p ?o }"),
             *(*natives, native_module._ArrowColumn("null", 0, 0, [None])),
+            *(lists, lists.version_weights(), lists.no_attribute()),
+            *(shortest, shortest.paths(0), native_module._SimplePaths(lists, 0, [1])),
+            *(native_module._CheapestPaths(lists, None, 0, 1), native_module._Cliques.of(undirected)),
+            *(native_module._Cycles(lists), native_module._TopologicalSorts(lists)),
             *(c("detail", [NAN, {"x": NAN}]) for c in classes() if issubclass(c, BaseException)),
         ]
 

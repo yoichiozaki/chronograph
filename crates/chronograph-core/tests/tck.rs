@@ -6,10 +6,11 @@
 //! A scenario that expects an error passes only with that error: `REPORTED_AS` lists how
 //! Chronograph reports each error the TCK names, and any other error fails the scenario. The phase
 //! counts too. The statement runs a second time with its clauses starting from no rows, where an
-//! error of the TCK's compile time must still be raised and one of its runtime must not.
+//! error of the TCK's compile time must still be raised and one of its runtime must not (unless it
+//! is about `SKIP` or `LIMIT`, which no row reaches).
 //!
-//! The runner reads the Gherkin subset the TCK uses (scenarios and outlines, doc strings,
-//! tables, tags and comments). Nodes in results are compared through the graph after the query
+//! The runner reads the Gherkin subset the TCK uses (scenarios and outlines, backgrounds, doc
+//! strings, tables, tags and comments). Nodes in results are compared through the graph after the query
 //! (an ID names a node whose labels and properties must equal the expected ones), relationships
 //! likewise (`[u, v]` names an edge with the expected type and properties), and side effects are
 //! counted as the TCK defines them: nodes, relationships, `(element, key, value)` properties and
@@ -381,6 +382,7 @@ fn measure(s: &Snapshot) -> Measures {
     }
 }
 
+#[derive(Clone)]
 struct Step {
     text: String,
     doc: Option<String>,
@@ -394,7 +396,7 @@ struct Scenario {
     steps: Vec<Step>,
 }
 
-/// Splits a table row into its cells (`\|` is a literal bar).
+/// Splits a table row into its cells (`\|` is a literal bar, `\\` a backslash).
 fn cells(line: &str) -> Vec<String> {
     let inner = line.trim().trim_start_matches('|');
     let inner = inner.strip_suffix('|').unwrap_or(inner);
@@ -403,10 +405,7 @@ fn cells(line: &str) -> Vec<String> {
     let mut chars = inner.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
-            '\\' if chars.peek() == Some(&'|') => {
-                cur.push('|');
-                chars.next();
-            }
+            '\\' if matches!(chars.peek(), Some('|' | '\\')) => cur.extend(chars.next()),
             '|' => out.push(std::mem::take(&mut cur).trim().to_owned()),
             c => cur.push(c),
         }
@@ -422,6 +421,14 @@ fn scenarios(path: &Path) -> Vec<Scenario> {
     let mut out: Vec<(Scenario, Vec<Vec<String>>)> = Vec::new();
     let mut lines = text.lines().peekable();
     let mut in_examples = false;
+    // The steps before the first scenario, which every scenario starts with.
+    let mut background = Scenario {
+        feature: feature.clone(),
+        number: String::new(),
+        name: String::new(),
+        steps: Vec::new(),
+    };
+    let mut no_examples = Vec::new();
     while let Some(line) = lines.next() {
         let t = line.trim();
         if t.is_empty() || t.starts_with('#') || t.starts_with('@') {
@@ -448,15 +455,16 @@ fn scenarios(path: &Path) -> Vec<Scenario> {
             in_examples = false;
             continue;
         }
-        if t.starts_with("Feature:") {
+        if t.starts_with("Feature:") || t == "Background:" {
             continue;
         }
         if t.starts_with("Examples:") {
             in_examples = true;
             continue;
         }
-        let Some((scenario, examples)) = out.last_mut() else {
-            continue;
+        let (scenario, examples) = match out.last_mut() {
+            Some((scenario, examples)) => (scenario, examples),
+            None => (&mut background, &mut no_examples),
         };
         if t.starts_with('|') {
             if in_examples {
@@ -503,7 +511,8 @@ fn scenarios(path: &Path) -> Vec<Scenario> {
         }
     }
     let mut expanded = Vec::new();
-    for (s, examples) in out {
+    for (mut s, examples) in out {
+        s.steps.splice(0..0, background.steps.iter().cloned());
         if examples.is_empty() {
             expanded.push(s);
             continue;
@@ -642,7 +651,8 @@ enum Report {
 use Report::{Argument, Syntax};
 
 /// How Chronograph reports each error the TCK names: the kind of error and words of its message
-/// that no other cause has. An error of the TCK without an entry fails its scenarios.
+/// that no other cause has. An error of the TCK without an entry fails its scenarios, and so does one
+/// without words: Chronograph has no such error.
 const REPORTED_AS: &[(&str, &[(Report, &str)])] = &[
     (
         "AmbiguousAggregationExpression",
@@ -650,7 +660,10 @@ const REPORTED_AS: &[(&str, &[(Report, &str)])] = &[
     ),
     (
         "ColumnNameConflict",
-        &[(Argument, "two WITH items are named `")],
+        &[
+            (Argument, "two WITH items are named `"),
+            (Argument, "two RETURN items are named `"),
+        ],
     ),
     (
         "CreatingVarLength",
@@ -678,6 +691,11 @@ const REPORTED_AS: &[(&str, &[(Report, &str)])] = &[
                 Argument,
                 "ORDER BY can use aggregates only when a WITH item aggregates",
             ),
+            (Argument, "aggregates are not allowed in WHERE"),
+            (
+                Argument,
+                "ORDER BY can use aggregates only when a RETURN item aggregates",
+            ),
         ],
     ),
     (
@@ -687,6 +705,15 @@ const REPORTED_AS: &[(&str, &[(Report, &str)])] = &[
             (Argument, "cannot apply "),
             // An expression that is never a node or a relationship, whatever it computes.
             (Argument, "DELETE needs nodes or relationships"),
+            (Argument, "cannot index a boolean with "),
+            (Argument, "cannot index a integer with "),
+            (Argument, "cannot index a float with "),
+            (Argument, "cannot index a string with "),
+            (Argument, "IN needs a list, got a "),
+            (Argument, "range() needs integers, got a "),
+            (Argument, "cannot read property `"),
+            (Argument, "SKIP needs a nonnegative integer, got a "),
+            (Argument, "LIMIT needs a nonnegative integer, got a "),
         ],
     ),
     (
@@ -738,17 +765,115 @@ const REPORTED_AS: &[(&str, &[(Report, &str)])] = &[
     ),
     (
         "UnexpectedSyntax",
-        &[(Syntax, "a pattern can be used as a predicate only in WHERE")],
+        &[
+            (Syntax, "a pattern can be used as a predicate only in WHERE"),
+            (Syntax, "malformed number"),
+            (Syntax, "unexpected character '#'"),
+            (Syntax, "expected an expression, found \",\""),
+            (Syntax, "expected an expression, found \"]\""),
+            (Syntax, "expected ',', found \"AS\""),
+            (Syntax, "expected ':', found \".\""),
+            (Syntax, "expected a property key, found \""),
+        ],
     ),
     ("VariableAlreadyBound", &[(Argument, "is already bound")]),
+    (
+        "*",
+        &[
+            (Argument, "cannot index a boolean with "),
+            (Argument, "cannot index a integer with "),
+            (Argument, "cannot index a float with "),
+            (Argument, "cannot index a string with "),
+            (Argument, "cannot index a list with a "),
+        ],
+    ),
+    ("DeletedEntityAccess", &[]),
+    (
+        "FloatingPointOverflow",
+        &[(Syntax, "floating-point literal out of range")],
+    ),
+    (
+        "IntegerOverflow",
+        &[(Syntax, "integer literal outside the 64-bit range")],
+    ),
+    (
+        "InvalidArgumentValue",
+        &[(Argument, "() cannot convert a ")],
+    ),
+    ("InvalidNumberLiteral", &[(Syntax, "malformed number")]),
+    (
+        "InvalidRelationshipPattern",
+        &[
+            (Syntax, "expected ']', found \"..\""),
+            (Syntax, "expected ']', found \"-\""),
+        ],
+    ),
+    (
+        "InvalidUnicodeCharacter",
+        &[(Syntax, "unexpected character '—'")],
+    ),
+    ("InvalidUnicodeLiteral", &[(Syntax, "invalid \\u escape")]),
+    (
+        "MapElementAccessByNonString",
+        &[(Argument, "cannot index a map with a ")],
+    ),
+    (
+        "NegativeIntegerArgument",
+        &[
+            (Argument, "SKIP needs a nonnegative integer, got -"),
+            (Argument, "LIMIT needs a nonnegative integer, got -"),
+        ],
+    ),
+    (
+        "NestedAggregation",
+        &[(Argument, "aggregates cannot be nested")],
+    ),
+    (
+        "NoVariablesInScope",
+        &[(Argument, "RETURN * needs at least one variable")],
+    ),
+    // `SKIP` and `LIMIT` see no variables.
+    ("NonConstantExpression", &[(Argument, "unknown variable `")]),
+    (
+        "NumberOutOfRange",
+        &[
+            (
+                Argument,
+                "percentilecont() needs a percentile between 0 and 1, got ",
+            ),
+            (
+                Argument,
+                "percentiledisc() needs a percentile between 0 and 1, got ",
+            ),
+            (Argument, "range() step must not be zero"),
+        ],
+    ),
+    ("RelationshipUniquenessViolation", &[]),
+    ("UnknownFunction", &[(Argument, "unknown function foo()")]),
+    (
+        "VariableTypeConflict",
+        &[
+            (Argument, "is used both as a "),
+            (Argument, ", not a node"),
+            (Argument, ", not a relationship"),
+        ],
+    ),
 ];
+
+/// When the TCK wants an error.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    /// Before the statement runs, and therefore whatever the graph holds.
+    Compile,
+    Run,
+    Any,
+}
 
 /// An error that a scenario expects.
 struct Expected<'a> {
     /// What the TCK names it, such as `UndefinedVariable`.
     detail: &'a str,
-    /// Raised before the statement runs, and therefore whatever the graph holds.
-    compile_time: bool,
+    phase: Phase,
 }
 
 impl<'a> Expected<'a> {
@@ -758,7 +883,11 @@ impl<'a> Expected<'a> {
         let (phase, detail) = rest.split_once(": ")?;
         Some(Expected {
             detail: detail.trim(),
-            compile_time: phase == "compile time",
+            phase: match phase {
+                "compile time" => Phase::Compile,
+                "any time" => Phase::Any,
+                _ => Phase::Run,
+            },
         })
     }
 
@@ -772,7 +901,7 @@ impl<'a> Expected<'a> {
         let words = REPORTED_AS
             .iter()
             .find(|(detail, _)| *detail == self.detail)
-            .ok_or_else(|| format!("REPORTED_AS has no entry for {}", self.detail))?
+            .ok_or_else(|| format!("REPORTED_AS has no entry for {}, got {e:?}", self.detail))?
             .1;
         if words
             .iter()
@@ -783,6 +912,12 @@ impl<'a> Expected<'a> {
             Err(format!("expected {}, got {e:?}", self.detail))
         }
     }
+}
+
+/// Whether `e` is about `SKIP` or `LIMIT`, which are computed once for a statement and not for a row.
+fn about_the_page(e: &Error) -> bool {
+    let words = ["SKIP needs ", "LIMIT needs "];
+    matches!(e, Error::InvalidArgument(m) if words.iter().any(|w| m.contains(w)))
 }
 
 /// Runs a statement, like [`execute`].
@@ -810,15 +945,16 @@ fn check_error(
     if g.has_uncommitted_edits() {
         return Err("a failed statement changed the workspace".into());
     }
-    let idle = format!("UNWIND [] AS `no rows` {query}");
-    match (expected.compile_time, run(&mut g, &idle, params)) {
-        (true, Err(e)) => expected.check(&e),
-        (true, Ok(_)) => Err(format!(
+    let idle = format!("MATCH (:`no rows`) {query}");
+    match (expected.phase, run(&mut g, &idle, params)) {
+        (Phase::Compile | Phase::Any, Err(e)) => expected.check(&e),
+        (Phase::Compile, Ok(_)) => Err(format!(
             "{} is raised only when a row reaches it, not at compile time",
             expected.detail
         )),
-        (false, Ok(_)) => Ok(()),
-        (false, Err(e)) => Err(format!("raised although no row reaches it: {e}")),
+        (Phase::Run | Phase::Any, Ok(_)) => Ok(()),
+        (Phase::Run, Err(e)) if about_the_page(&e) => expected.check(&e),
+        (Phase::Run, Err(e)) => Err(format!("raised although no row reaches it: {e}")),
     }
 }
 
@@ -980,7 +1116,13 @@ const EXCLUDED_FOR: &[(&str, &[&str])] = &[
             "expected InvalidPropertyType, got the rows []",
         ],
     ),
-    ("functions", &["unknown function split()"]),
+    (
+        "deleted elements",
+        &[
+            "no row matches [Str(\"T\")] in [[null]]",
+            "expected DeletedEntityAccess, got the rows [[null]]",
+        ],
+    ),
     (
         "grouping",
         &[
@@ -993,6 +1135,14 @@ const EXCLUDED_FOR: &[(&str, &[&str])] = &[
     ("nondeterminism", &["unknown function rand()"]),
     ("parallel edges", &[" already exists"]),
     (
+        "pattern comprehensions",
+        &["a pattern can be used as a predicate only in WHERE"],
+    ),
+    (
+        "repeated relationships",
+        &["expected RelationshipUniquenessViolation, got the rows []"],
+    ),
+    (
         "temporal values",
         &[
             "unknown function date()",
@@ -1004,7 +1154,12 @@ const EXCLUDED_FOR: &[(&str, &[&str])] = &[
     ),
     (
         "type errors",
-        &["InvalidArgumentType is raised only when a row reaches it, not at compile time"],
+        &[
+            "InvalidArgumentType is raised only when a row reaches it, not at compile time",
+            "VariableTypeConflict is raised only when a row reaches it, not at compile time",
+            // No row reaches it in the graph of the scenario.
+            "expected VariableTypeConflict, got the rows []",
+        ],
     ),
 ];
 
@@ -1273,17 +1428,20 @@ fn a_wrong_error_fails_every_negative_scenario() {
             );
         }
         // Its own error passes, but only in its phase.
-        let right = sample(own[0]);
+        let Some(right) = own.first().copied().map(sample) else {
+            continue;
+        };
         let always = |_: &mut Graph, _: &str, _: &BTreeMap<String, Value>| Err(right.clone());
         let on_rows = |g: &mut Graph, text: &str, params: &BTreeMap<String, Value>| {
-            if text.starts_with("UNWIND [] AS ") {
+            if text.starts_with("MATCH (:`no rows`) ") {
                 execute(g, "RETURN 1", params)
             } else {
                 Err(right.clone())
             }
         };
-        assert_eq!(run(sc, &always).is_ok(), expected.compile_time);
-        assert_eq!(run(sc, &on_rows).is_ok(), !expected.compile_time);
+        let without_rows = expected.phase != Phase::Run || about_the_page(&right);
+        assert_eq!(run(sc, &always).is_ok(), without_rows);
+        assert_eq!(run(sc, &on_rows).is_ok(), expected.phase != Phase::Compile);
     }
 }
 
@@ -1299,31 +1457,62 @@ fn single_faults_are_reported_in_their_phase() {
     )
     .unwrap();
     let s = g.commit("");
-    for (origin, query, detail) in [
+    for (origin, query, detail, phase) in [
         // The relationship has no type either.
         (
             "Create2 [23]",
             "MATCH ()-[r]->() CREATE ()-[r:T]->()",
             "VariableAlreadyBound",
+            Phase::Compile,
         ),
         // `nodes()` is not a function here.
         (
             "Pattern1 [24]",
             "MATCH (n) SET n.prop = (n)-[:REL]->()",
             "UnexpectedSyntax",
+            Phase::Compile,
         ),
         (
             "Pattern1 [24]",
             "MATCH (n) SET n.prop = head([(n)-[:REL]->()])",
             "UnexpectedSyntax",
+            Phase::Compile,
+        ),
+        // The pattern has a name, or is a comprehension.
+        (
+            "Aggregation6 [5]",
+            "MATCH (n) RETURN percentileDisc(0.90, degree(n) + 1)",
+            "NumberOutOfRange",
+            Phase::Run,
+        ),
+        (
+            "Match1 [8]",
+            "MATCH ()-[r*]-() MATCH (r) RETURN r",
+            "VariableTypeConflict",
+            Phase::Compile,
         ),
     ] {
-        let expected = Expected {
-            detail,
-            compile_time: true,
-        };
+        let expected = Expected { detail, phase };
         if let Err(why) = check_error(&execute, query, &BTreeMap::new(), &s, &expected) {
             panic!("{origin}: {query}: {why}");
+        }
+    }
+    // TypeConversion1 [5] and 4 [10], whose pattern has a name for the case of a path. (`toInteger` and
+    // `toFloat` give null, and `toString` the ID of a node, as documented.)
+    for (function, invalid) in [
+        ("toBoolean", "[], {}, 1.0, n, r"),
+        ("toString", "[], {}, r"),
+    ] {
+        for value in invalid.split(", ") {
+            let query =
+                format!("MATCH (n)-[r]->() RETURN [x IN [null, {value}] | {function}(x)] AS list");
+            let expected = Expected {
+                detail: "InvalidArgumentValue",
+                phase: Phase::Run,
+            };
+            if let Err(why) = check_error(&execute, &query, &BTreeMap::new(), &s, &expected) {
+                panic!("{query}: {why}");
+            }
         }
     }
     // WithOrderBy4 [20] with a name for its first item: the documented rule accepts it.

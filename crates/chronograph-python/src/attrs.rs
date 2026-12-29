@@ -18,7 +18,7 @@ use pyo3::types::{
 };
 
 use crate::cancel::{Entries, Objects, entries};
-use crate::{exc, type_name};
+use crate::{check_weight, exc, type_name};
 
 /// Converts a Python object to an attribute value (see the module documentation). `objects` counts
 /// what it consists of.
@@ -53,7 +53,7 @@ pub(crate) fn to_value(
         return Ok(core::Value::Str(Arc::from(s.to_str()?)));
     }
     if obj.is_instance_of::<PyDict>() {
-        return map_value(obj, depth, objects);
+        return map_value(obj, depth, objects, false);
     }
     if obj.is_instance_of::<PyList>() || obj.is_instance_of::<PyTuple>() {
         return list_value(obj, depth, objects);
@@ -63,7 +63,7 @@ pub(crate) fn to_value(
         || obj.is_instance_of::<PyMemoryView>();
     if !bytes_like {
         if obj.cast::<PyMapping>().is_ok() {
-            return map_value(obj, depth, objects);
+            return map_value(obj, depth, objects, false);
         }
         if obj.cast::<PySequence>().is_ok() {
             return list_value(obj, depth, objects);
@@ -85,12 +85,27 @@ fn list_value(obj: &Bound<'_, PyAny>, depth: usize, objects: &Objects) -> PyResu
     Ok(core::Value::List(values.into()))
 }
 
-fn map_value(obj: &Bound<'_, PyAny>, depth: usize, objects: &Objects) -> PyResult<core::Value> {
+pub(crate) fn map_value(
+    obj: &Bound<'_, PyAny>,
+    depth: usize,
+    objects: &Objects,
+    parallel_edge: bool,
+) -> PyResult<core::Value> {
     let mut map = core::Attrs::new();
     let mut entries = entries_of(obj, "a value must be a mapping")?;
     while let Some(entry) = objects.read(obj.py(), &mut entries)? {
         let (k, v) = entry?;
-        map.insert(Arc::from(check_key(&k)?), to_value(&v, depth + 1, objects)?);
+        let key = check_key(&k)?;
+        let value = if parallel_edge && key == "weight" && v.is_instance_of::<PyInt>() {
+            let weight = check_weight(&v)?;
+            i64::try_from(weight).map_or_else(
+                |_| core::Value::Str(weight.to_string().into()),
+                core::Value::Int,
+            )
+        } else {
+            to_value(&v, depth + 1, objects)?
+        };
+        map.insert(Arc::from(key), value);
     }
     Ok(core::Value::Map(Arc::new(map)))
 }

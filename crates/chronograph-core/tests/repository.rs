@@ -524,6 +524,22 @@ fn stale_publishes_match_a_model_of_histories() {
 }
 
 #[test]
+fn a_limited_log_checks_only_the_commits_it_lists() {
+    let tmp = TempDir::new("limited-log");
+    let repo = Repository::init(tmp.path("r")).unwrap();
+    let versions = history(11, 5);
+    let tip = repo.store(&versions[4]).unwrap();
+    let mut expected = repo.log(tip).unwrap();
+    expected.reverse();
+    std::fs::write(object_file(&repo, versions[2].commit_id()), b"broken").unwrap();
+    assert_eq!(repo.log_limited(tip, 2).unwrap(), expected[..2]);
+    assert!(matches!(
+        repo.log_limited(tip, 3),
+        Err(Error::InvalidFormat(_))
+    ));
+}
+
+#[test]
 fn corruption_is_detected() {
     let tmp = TempDir::new("corrupt");
     let repo = Repository::init(tmp.path("r")).unwrap();

@@ -4,9 +4,9 @@ use chronograph_core as core;
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::PyString;
+use pyo3::types::{PyMapping, PyString};
 
-use crate::attrs::to_value;
+use crate::attrs::{map_value, to_value};
 use crate::cancel::{Compute, Failure, Objects, program};
 use crate::{IntoPyResult, check_weight, conflict_tuple, exc, quoted, rule, type_name};
 
@@ -61,13 +61,14 @@ impl Resolve {
     fn options<'r>(
         &'r self,
         implied_nodes: bool,
+        multigraph: bool,
         raised: &'r mut Option<PyErr>,
     ) -> core::MergeOptions<'r> {
         let options = core::MergeOptions::from(rule(implied_nodes));
         match self {
             Resolve::Always(resolution) => options.with_resolution(resolution.clone()),
             Resolve::Ask(function) => options.with_resolver(move |conflict| {
-                program(|py| ask(function.bind(py), conflict)).map_err(|failure| {
+                program(|py| ask(function.bind(py), conflict, multigraph)).map_err(|failure| {
                     *raised = match failure {
                         Failure::Python(e) => Some(e),
                         Failure::Core(e) => return e,
@@ -83,10 +84,11 @@ impl Resolve {
         &self,
         py: Python<'_>,
         implied_nodes: bool,
+        multigraph: bool,
         f: impl FnOnce(core::MergeOptions<'_>) -> core::Result<T> + Send,
     ) -> PyResult<T> {
         let mut raised = None;
-        let result = py.compute(|| f(self.options(implied_nodes, &mut raised)))?;
+        let result = py.compute(|| f(self.options(implied_nodes, multigraph, &mut raised)))?;
         match raised {
             Some(e) => Err(e),
             None => result.py(),
@@ -98,10 +100,11 @@ impl Resolve {
         &self,
         py: Python<'_>,
         implied_nodes: bool,
+        multigraph: bool,
         f: impl FnOnce(core::MergeOptions<'_>) -> Result<T, Failure> + Send,
     ) -> PyResult<T> {
         let mut raised = None;
-        let result = py.compute(|| f(self.options(implied_nodes, &mut raised)))?;
+        let result = py.compute(|| f(self.options(implied_nodes, multigraph, &mut raised)))?;
         match raised {
             Some(e) => Err(e),
             None => Ok(result?),
@@ -110,7 +113,11 @@ impl Resolve {
 }
 
 /// What the function says about one conflict.
-fn ask(function: &Bound<'_, PyAny>, conflict: &core::Conflict) -> PyResult<core::Resolution> {
+fn ask(
+    function: &Bound<'_, PyAny>,
+    conflict: &core::Conflict,
+    multigraph: bool,
+) -> PyResult<core::Resolution> {
     let py = function.py();
     let argument = helper(py, "_conflict")?.call1((conflict_tuple(conflict.clone()),))?;
     let answer = function.call1((argument,))?;
@@ -132,6 +139,16 @@ fn ask(function: &Bound<'_, PyAny>, conflict: &core::Conflict) -> PyResult<core:
         let weight = value.map(|value| check_weight(&value)).transpose()?;
         return Ok(core::Resolution::Weight(weight));
     }
-    let value = value.map(|value| to_value(&value, 0, &Objects::default()));
+    let value = value.map(|value| {
+        let objects = Objects::default();
+        if multigraph
+            && matches!(conflict, core::Conflict::Attribute { v: Some(_), .. })
+            && value.cast::<PyMapping>().is_ok()
+        {
+            map_value(&value, 0, &objects, true)
+        } else {
+            to_value(&value, 0, &objects)
+        }
+    });
     Ok(core::Resolution::Value(value.transpose()?))
 }

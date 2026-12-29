@@ -262,6 +262,28 @@ fn a_long_history_costs_what_its_changes_cost() {
 }
 
 #[test]
+fn the_row_limit_applies_to_each_version_in_the_history() {
+    use chronograph_core::query::{QueryOptions, query_history_with};
+
+    let mut g = Graph::directed();
+    g.add_node("a").unwrap();
+    g.commit("");
+    g.add_node("b").unwrap();
+    g.commit("");
+    g.remove_node("b").unwrap();
+    let tip = g.commit("");
+    let options = QueryOptions { max_rows: Some(1) };
+    let history = |text, since| query_history_with(&tip, text, &none(), since, &options);
+    let count = "MATCH (n) RETURN count(*)";
+    assert!(matches!(history(count, None), Err(Error::LimitExceeded(_))));
+    let last = history(count, Some(tip.version_id())).unwrap();
+    assert_eq!(last.stats.versions, 1);
+    let page = history("MATCH (n) RETURN n LIMIT 1", None).unwrap();
+    assert_eq!(page.stats.evaluated, 3);
+    assert_eq!(page.spans.len(), 1);
+}
+
+#[test]
 fn errors_name_what_is_wrong() {
     let mut g = Graph::directed();
     g.add_node("a").unwrap();

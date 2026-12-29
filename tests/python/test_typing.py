@@ -184,9 +184,9 @@ class Types(unittest.TestCase):
             lambda: alg.multipartite_layout(s, {rounded: ["a", "b"]}),  # type: ignore[type-var]
             lambda: cg.pagerank(s, damping=rounded),  # type: ignore[arg-type]
             lambda: cg.pagerank(s, max_iterations=half),  # type: ignore[arg-type]
-            # The numbers in a graph have to be plain ones.
-            lambda: s.branch().set_weight("a", "b", one),  # type: ignore[arg-type]
-            lambda: cg.from_edges([("a", "b")], default_weight=one),  # type: ignore[arg-type]
+            # A weight is an integer, and the numbers of attributes have to be plain ones.
+            lambda: s.branch().set_weight("a", "b", half),  # type: ignore[arg-type]
+            lambda: cg.from_edges([("a", "b")], default_weight=rounded),  # type: ignore[arg-type]
             lambda: s.branch().set_node_attr("a", "k", half),  # type: ignore[arg-type]
         ]
         for i, call in enumerate(refused):

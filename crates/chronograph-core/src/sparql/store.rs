@@ -209,10 +209,7 @@ impl Source {
     }
 
     pub(crate) fn find(&self, id: &str) -> Option<Handle> {
-        self.lineage
-            .symbols
-            .lookup(id)
-            .filter(|&h| self.state.contains(h))
+        self.state.find(&self.lineage.symbols, id)
     }
 
     /// The record of a parallel edge, given the node IDs of its ends and its key.

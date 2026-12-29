@@ -1,0 +1,21 @@
+# What scripts/networkx_suite.py expects of NetworkX's own tests with the backend chronograph: the numbers, and every
+# test that is left out or has to fail, with the reason.
+
+networkx = "3.7"
+
+# NetworkX runs what the backend lacks. Without the backend 9129 tests pass and 741 fail as NetworkX expects.
+[numbers]
+passed = 9127
+skipped = 60
+failed_as_networkx_expects = 741
+failed_as_expected = 2
+left_out = 0
+functions_called = 245
+
+[[fails]]
+test = "algorithms/tests/test_dag.py::TestDAG::test_topological_sort6"
+reason = "It changes the graph while the generators run. The backend sorts the graph as it is when the first item is asked for, and does not see the change."
+
+[[fails]]
+test = "utils/tests/test_backends.py::test_not_implemented_by_nx"
+reason = "It calls a function that it makes itself and that no backend has, to see what NetworkX says without one. When NetworkX tests a backend, it lets such a call fail as expected."

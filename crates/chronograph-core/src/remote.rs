@@ -91,8 +91,24 @@ use crate::cancel;
 use crate::error::{Error, Result};
 use crate::repo::{
     BATCH_BYTES, CommitId, Links, MAX_BATCH, MERGE_FORMAT, Remote, Repository, check_ref_name,
-    name_below, refusal, sha256,
+    history_holds, name_below, refusal, sha256,
 };
+
+/// The failures that a server reports: the status and the name in the first line of the reply. Clients
+/// and servers of other versions know them.
+mod wire {
+    pub type Kind = (u16, &'static str);
+    pub const COMMIT_NOT_FOUND: Kind = (404, "CommitNotFound");
+    pub const REF_NOT_FOUND: Kind = (404, "RefNotFound");
+    pub const NOT_FAST_FORWARD: Kind = (409, "NotFastForward");
+    pub const REF_CONFLICT: Kind = (409, "RefConflict");
+    pub const NESTED_REF: Kind = (409, "NestedRef");
+    pub const INVALID_FORMAT: Kind = (400, "InvalidFormat");
+    pub const INVALID_ARGUMENT: Kind = (400, "InvalidArgument");
+    pub const LOCKED: Kind = (503, "Locked");
+    pub const IO: Kind = (500, "Io");
+    pub const FORBIDDEN: Kind = (403, "Forbidden");
+}
 
 /// Largest object a server accepts and a client reads.
 const MAX_BODY: u64 = 1 << 32;
@@ -457,6 +473,51 @@ fn parse_length(value: &str) -> Option<u64> {
     value.parse().ok()
 }
 
+/// Both sides agree on the length. Only requests count CRLF towards the header budget
+/// and reject a line without a colon.
+fn read_headers<E>(
+    reader: &mut impl BufRead,
+    request: bool,
+    unreadable: impl Fn(io::Error) -> E,
+    bad: impl Fn(&str) -> E,
+    mut header: impl FnMut(&str, &str) -> std::result::Result<(), E>,
+) -> std::result::Result<Option<u64>, E> {
+    let mut length = None;
+    let mut total = 0;
+    loop {
+        let line = read_line(reader, MAX_LINE).map_err(&unreadable)?;
+        total += line.len() + if request { 2 } else { 0 };
+        if total > MAX_HEADERS {
+            return Err(bad("headers too large"));
+        }
+        if line.is_empty() {
+            return Ok(length);
+        }
+        let Some((name, value)) = line.split_once(':') else {
+            if request {
+                return Err(bad("malformed header"));
+            }
+            continue;
+        };
+        let name = name.trim();
+        if name.eq_ignore_ascii_case("content-length") {
+            let len = parse_length(value).ok_or_else(|| {
+                bad(if request {
+                    "invalid Content-Length"
+                } else {
+                    "Content-Length"
+                })
+            })?;
+            if length.is_some_and(|l| l != len) {
+                return Err(bad("conflicting Content-Length headers"));
+            }
+            length = Some(len);
+        } else {
+            header(name, value)?;
+        }
+    }
+}
+
 /// Whether a status line is that of an interim (`1xx`) response, which another one follows. `101`
 /// is none: what follows it is another protocol, which no client here asks for.
 fn is_interim(status_line: &str) -> bool {
@@ -518,6 +579,7 @@ pub struct RemoteRepository {
     authority: String,
     host: String,
     port: u16,
+    preferred: Arc<Mutex<Option<SocketAddr>>>,
     /// Path prefix without a trailing slash (`""` at the root).
     prefix: String,
     token: Option<String>,
@@ -597,6 +659,7 @@ impl RemoteRepository {
             authority: authority.to_string(),
             host: host.to_string(),
             port,
+            preferred: Arc::default(),
             prefix,
             token: None,
             timeout: Duration::from_secs(30),
@@ -628,7 +691,8 @@ impl RemoteRepository {
 
     fn connect(&self) -> Result<TcpStream> {
         let (host, port, timeout) = (self.host.clone(), self.port, self.timeout);
-        let attempt = move || connect(&host, port, timeout);
+        let preferred = Arc::clone(&self.preferred);
+        let attempt = move || connect((host.as_str(), port), timeout, &preferred);
         let stream = if cancel::watched() {
             // Nothing can interrupt an attempt. So another thread makes it, which is left to itself
             // if this one has to stop, and ends with the attempt.
@@ -657,15 +721,22 @@ impl RemoteRepository {
     /// succeeds). Every request of the protocol is
     /// idempotent, so it is sent again (with doubling pauses) while the server reports that it
     /// is busy or the connection breaks before the response is complete.
-    fn request(&self, method: &str, path: &str, body: &[u8], limit: u64) -> Result<(u16, Vec<u8>)> {
+    fn request(
+        &self,
+        method: &str,
+        path: &str,
+        body: &[u8],
+        limit: u64,
+    ) -> Result<(u16, Vec<u8>, bool)> {
         let mut pause = Duration::from_millis(50);
+        let mut broken = false;
         let mut attempt = 1;
         loop {
             let last = attempt == RETRY_ATTEMPTS;
             match self.request_once(method, path, body, limit) {
                 Ok((503, reply)) if reply.starts_with(b"Busy") && !last => {}
-                Ok(done) => return Ok(done),
-                Err(Failure::Broken(_)) if !last => {}
+                Ok((status, reply)) => return Ok((status, reply, broken)),
+                Err(Failure::Broken(_)) if !last => broken = true,
                 Err(Failure::Broken(e) | Failure::Final(e)) => return Err(e),
             }
             cancel::sleep(pause);
@@ -781,36 +852,17 @@ impl RemoteRepository {
             .and_then(|code| code.parse::<u16>().ok())
             .filter(|code| (200..600).contains(code))
             .ok_or_else(|| bad("status code"))?;
-        let mut length = None;
         let mut chunked = false;
-        let mut total = 0;
-        loop {
-            let line = read_line(reader, MAX_LINE).map_err(broken)?;
-            total += line.len();
-            if total > MAX_HEADERS {
-                return Err(bad("headers too large"));
-            }
-            if line.is_empty() {
-                break;
-            }
-            let Some((name, value)) = line.split_once(':') else {
-                continue;
-            };
-            let name = name.trim();
-            if name.eq_ignore_ascii_case("content-length") {
-                let len = parse_length(value).ok_or_else(|| bad("Content-Length"))?;
-                if length.is_some_and(|l| l != len) {
-                    return Err(bad("conflicting Content-Length headers"));
-                }
-                length = Some(len);
-            } else if name.eq_ignore_ascii_case("transfer-encoding") {
+        let length = read_headers(reader, false, broken, bad, |name, value| {
+            if name.eq_ignore_ascii_case("transfer-encoding") {
                 let known = value.trim().eq_ignore_ascii_case("chunked");
                 if chunked || !known || version == "HTTP/1.0" {
                     return Err(bad("unsupported transfer encoding"));
                 }
                 chunked = true;
             }
-        }
+            Ok(())
+        })?;
         let framing = match (chunked, length) {
             // Whoever sent this and whoever reads it could disagree about where it ends.
             (true, Some(_)) => return Err(bad("both Content-Length and Transfer-Encoding")),
@@ -845,25 +897,25 @@ impl RemoteRepository {
             Some(v) => Some(v.to_string()),
         };
         match (status, kind) {
-            (404, "CommitNotFound") => Error::CommitNotFound(field(0)),
-            (404, "RefNotFound") => Error::RefNotFound(field(0)),
-            (409, "NotFastForward") => Error::NotFastForward {
+            wire::COMMIT_NOT_FOUND => Error::CommitNotFound(field(0)),
+            wire::REF_NOT_FOUND => Error::RefNotFound(field(0)),
+            wire::NOT_FAST_FORWARD => Error::NotFastForward {
                 name: field(0),
                 current: field(1),
                 new: field(2),
             },
-            (409, "RefConflict") => Error::RefConflict {
+            wire::REF_CONFLICT => Error::RefConflict {
                 name: field(0),
                 expected: optional(1),
                 actual: optional(2),
             },
-            (409, "NestedRef") => Error::Io {
+            wire::NESTED_REF => Error::Io {
                 path: self.url(),
                 message: fields.join("\n"),
             },
-            (400, "InvalidFormat") => Error::InvalidFormat(fields.join("\n")),
-            (400, "InvalidArgument") => Error::InvalidArgument(fields.join("\n")),
-            (503, "Locked") => {
+            wire::INVALID_FORMAT => Error::InvalidFormat(fields.join("\n")),
+            wire::INVALID_ARGUMENT => Error::InvalidArgument(fields.join("\n")),
+            wire::LOCKED => {
                 // Servers used to say no more than that the ref is locked.
                 let lock = Some(field(0)).filter(|lock| lock.ends_with(".lock"));
                 let lock = lock.unwrap_or_else(|| "the ref".into());
@@ -873,7 +925,7 @@ impl RemoteRepository {
                 path: self.url(),
                 message: "the server refused the request: missing or wrong token".into(),
             },
-            (403, "Forbidden") => Error::Io {
+            wire::FORBIDDEN => Error::Io {
                 path: self.url(),
                 message: "the server refused the request: the token allows reading only".into(),
             },
@@ -895,7 +947,7 @@ impl RemoteRepository {
         ok: &[u16],
         limit: u64,
     ) -> Result<Vec<u8>> {
-        let (status, body) = self.request(method, path, body, limit)?;
+        let (status, body, _) = self.request(method, path, body, limit)?;
         if ok.contains(&status) {
             Ok(body)
         } else {
@@ -933,12 +985,20 @@ impl RemoteRepository {
     }
 }
 
-/// A connection to the first address of `host` that accepts one, each within `timeout`.
-fn connect(host: &str, port: u16, timeout: Duration) -> io::Result<TcpStream> {
+/// Prefer the last working address only while the host still resolves to it.
+fn connect(
+    addresses: impl ToSocketAddrs,
+    timeout: Duration,
+    preferred: &Mutex<Option<SocketAddr>>,
+) -> io::Result<TcpStream> {
     let mut last = io::Error::new(io::ErrorKind::NotFound, "the host has no address");
-    for addr in (host, port).to_socket_addrs()? {
+    let mut addresses: Vec<_> = addresses.to_socket_addrs()?.collect();
+    let previous = *preferred.lock().unwrap_or_else(PoisonError::into_inner);
+    addresses.sort_by_key(|&addr| Some(addr) != previous);
+    for addr in addresses {
         match TcpStream::connect_timeout(&addr, timeout) {
             Ok(stream) => {
+                *preferred.lock().unwrap_or_else(PoisonError::into_inner) = Some(addr);
                 // (Without it, requests only take longer.)
                 let _ = stream.set_nodelay(true);
                 return Ok(stream);
@@ -1132,10 +1192,14 @@ impl Remote for RemoteRepository {
 
     fn remote_ref(&self, name: &str) -> Result<Option<CommitId>> {
         check_ref_name(name)?;
-        let (status, body) = self.request("GET", &format!("/refs/{name}"), &[], MAX_ID_REPLY)?;
+        let (status, body, _) = self.request("GET", &format!("/refs/{name}"), &[], MAX_ID_REPLY)?;
         match status {
             200 => self.reply_id(&body).map(Some),
-            404 if body.starts_with(b"RefNotFound") => Ok(None),
+            _ if status == wire::REF_NOT_FOUND.0
+                && body.starts_with(wire::REF_NOT_FOUND.1.as_bytes()) =>
+            {
+                Ok(None)
+            }
             _ => Err(self.error(status, &body)),
         }
     }
@@ -1157,14 +1221,35 @@ impl Remote for RemoteRepository {
 
     fn remote_fast_forward(&self, name: &str, id: CommitId) -> Result<CommitId> {
         check_ref_name(name)?;
-        let body = self.expect(
+        let sent = id.to_string();
+        let (status, body, broken) = self.request(
             "POST",
             &format!("/refs/{name}"),
-            id.to_string().as_bytes(),
-            &[200],
+            sent.as_bytes(),
             MAX_ID_REPLY,
         )?;
-        self.reply_id(&body)
+        if status == 200 {
+            if self.reply_id(&body)? != id {
+                return Err(self.unexpected("the server acknowledged a different commit"));
+            }
+            return Ok(id);
+        }
+        let error = self.error(status, &body);
+        // A later writer may have built on the first attempt before we retried it.
+        if broken
+            && let Error::NotFastForward {
+                name: target,
+                current,
+                new,
+            } = &error
+            && target == name
+            && new == &sent
+            && let Ok(tip) = CommitId::from_str(current)
+            && history_holds(self, tip, id)?
+        {
+            return Ok(id);
+        }
+        Err(error)
     }
 }
 
@@ -1250,6 +1335,18 @@ struct Connections {
     next: u64,
 }
 
+struct Connection {
+    shared: Arc<Shared>,
+    id: u64,
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        self.shared.connections().open.remove(&self.id);
+        self.shared.ended.notify_all();
+    }
+}
+
 impl Shared {
     fn connections(&self) -> MutexGuard<'_, Connections> {
         self.connections
@@ -1273,7 +1370,7 @@ impl Shared {
     }
 
     /// Registers a new connection; `None` if the server is full.
-    fn open(&self, stream: &TcpStream) -> Option<u64> {
+    fn open(self: &Arc<Self>, stream: &TcpStream) -> Option<Connection> {
         let mut c = self.connections();
         if c.open.len() >= MAX_CONNECTIONS {
             return None;
@@ -1281,7 +1378,10 @@ impl Shared {
         let id = c.next;
         c.next += 1;
         c.open.insert(id, (stream.try_clone().ok(), false));
-        Some(id)
+        Some(Connection {
+            shared: Arc::clone(self),
+            id,
+        })
     }
 
     /// Marks connection `id` as executing its request, unless the server is draining.
@@ -1294,11 +1394,6 @@ impl Shared {
             entry.1 = true;
         }
         true
-    }
-
-    fn close(&self, id: u64) {
-        self.connections().open.remove(&id);
-        self.ended.notify_all();
     }
 }
 
@@ -1483,20 +1578,13 @@ fn accept(listener: TcpListener, shared: Arc<Shared>) {
                 continue;
             }
         };
-        let Some(id) = shared.open(&stream) else {
+        let Some(worker) = shared.open(&stream) else {
             refuse_busy(&stream);
             continue;
         };
-        let worker = Arc::clone(&shared);
-        let spawned = thread::Builder::new()
+        let _ = thread::Builder::new()
             .name("chronograph-connection".into())
-            .spawn(move || {
-                serve_connection(&stream, &worker, id);
-                worker.close(id);
-            });
-        if spawned.is_err() {
-            shared.close(id);
-        }
+            .spawn(move || serve_connection(&stream, &worker.shared, worker.id));
     }
 }
 
@@ -1614,31 +1702,37 @@ impl Reply {
         Reply::text(400, format!("BadRequest\n{why}"))
     }
 
-    /// The reply for an error of the repository: its kind and the fields clients rebuild.
+    /// A kind of failure and the fields that clients rebuild the error from.
+    fn failure((status, kind): wire::Kind, fields: impl fmt::Display) -> Reply {
+        Reply::text(status, format!("{kind}\n{fields}"))
+    }
+
+    /// The reply for an error of the repository.
     fn error(e: &Error) -> Reply {
         match e {
-            Error::CommitNotFound(id) => Reply::text(404, format!("CommitNotFound\n{id}")),
-            Error::RefNotFound(name) => Reply::text(404, format!("RefNotFound\n{name}")),
-            Error::NotFastForward { name, current, new } => {
-                Reply::text(409, format!("NotFastForward\n{name}\n{current}\n{new}"))
-            }
+            Error::CommitNotFound(id) => Reply::failure(wire::COMMIT_NOT_FOUND, id),
+            Error::RefNotFound(name) => Reply::failure(wire::REF_NOT_FOUND, name),
+            Error::NotFastForward { name, current, new } => Reply::failure(
+                wire::NOT_FAST_FORWARD,
+                format_args!("{name}\n{current}\n{new}"),
+            ),
             Error::RefConflict {
                 name,
                 expected,
                 actual,
-            } => Reply::text(
-                409,
-                format!(
-                    "RefConflict\n{name}\n{}\n{}",
+            } => Reply::failure(
+                wire::REF_CONFLICT,
+                format_args!(
+                    "{name}\n{}\n{}",
                     expected.as_deref().unwrap_or("-"),
                     actual.as_deref().unwrap_or("-")
                 ),
             ),
-            Error::InvalidFormat(m) => Reply::text(400, format!("InvalidFormat\n{m}")),
-            Error::InvalidArgument(m) => Reply::text(400, format!("InvalidArgument\n{m}")),
-            Error::Locked(_) => Reply::text(503, "Locked\nthe ref is locked by another writer"),
+            Error::InvalidFormat(m) => Reply::failure(wire::INVALID_FORMAT, m),
+            Error::InvalidArgument(m) => Reply::failure(wire::INVALID_ARGUMENT, m),
+            Error::Locked(_) => Reply::failure(wire::LOCKED, "the ref is locked by another writer"),
             // Server-side paths and I/O details stay on the server.
-            _ => Reply::text(500, "Io\nthe server could not complete the request"),
+            _ => Reply::failure(wire::IO, "the server could not complete the request"),
         }
     }
 }
@@ -1718,7 +1812,7 @@ fn handle(
         Err(reply) => return (method, reply, rest_read),
     };
     if action.writes() && access != Access::Write {
-        let reply = Reply::text(403, "Forbidden\nthe token allows reading only");
+        let reply = Reply::failure(wire::FORBIDDEN, "the token allows reading only");
         return (method, reply, rest_read);
     }
     let limit = action.body_limit();
@@ -1781,43 +1875,30 @@ fn read_head(reader: &mut impl BufRead) -> std::result::Result<Head, Reply> {
     if !path.starts_with('/') {
         return Err(bad("the target must be an absolute path"));
     }
-    let mut length = None;
     let mut authorization = None;
     let mut expect_continue = false;
     let mut knows_merges = false;
-    let mut total = 0;
-    loop {
-        let header = read_line(reader, MAX_LINE).map_err(|_| bad("unreadable header"))?;
-        total += header.len() + 2;
-        if total > MAX_HEADERS {
-            return Err(bad("headers too large"));
-        }
-        if header.is_empty() {
-            break;
-        }
-        let (name, value) = header
-            .split_once(':')
-            .ok_or_else(|| bad("malformed header"))?;
-        let name = name.trim();
-        if name.eq_ignore_ascii_case("content-length") {
-            let len = parse_length(value).ok_or_else(|| bad("invalid Content-Length"))?;
-            if length.is_some_and(|l| l != len) {
-                return Err(bad("conflicting Content-Length headers"));
+    let length = read_headers(
+        reader,
+        true,
+        |_| bad("unreadable header"),
+        bad,
+        |name, value| {
+            if name.eq_ignore_ascii_case("transfer-encoding") {
+                return Err(Reply::text(
+                    501,
+                    "NotImplemented\nsend a Content-Length instead of a transfer encoding",
+                ));
+            } else if name.eq_ignore_ascii_case("authorization") {
+                authorization = Some(value.trim().to_string());
+            } else if name.eq_ignore_ascii_case("expect") {
+                expect_continue |= value.trim().eq_ignore_ascii_case("100-continue");
+            } else if name.eq_ignore_ascii_case(FORMAT_HEADER) {
+                knows_merges = parse_length(value).is_some_and(|f| f >= u64::from(MERGE_FORMAT));
             }
-            length = Some(len);
-        } else if name.eq_ignore_ascii_case("transfer-encoding") {
-            return Err(Reply::text(
-                501,
-                "NotImplemented\nsend a Content-Length instead of a transfer encoding",
-            ));
-        } else if name.eq_ignore_ascii_case("authorization") {
-            authorization = Some(value.trim().to_string());
-        } else if name.eq_ignore_ascii_case("expect") {
-            expect_continue |= value.trim().eq_ignore_ascii_case("100-continue");
-        } else if name.eq_ignore_ascii_case(FORMAT_HEADER) {
-            knows_merges = parse_length(value).is_some_and(|f| f >= u64::from(MERGE_FORMAT));
-        }
-    }
+            Ok(())
+        },
+    )?;
     Ok(Head {
         method: method.to_string(),
         path: path.to_string(),
@@ -1922,12 +2003,12 @@ fn execute(action: Action, body: &[u8], repo: &Repository) -> Result<Reply> {
             if let Err(e) = &moved
                 && let Some(why) = refusal(e)
             {
-                return Ok(Reply::text(409, format!("NestedRef\n{why}")));
+                return Ok(Reply::failure(wire::NESTED_REF, why));
             }
             if let Err(Error::Locked(lock)) = &moved
                 && let Some(lock) = name_below(repo.path(), Path::new(lock))
             {
-                return Ok(Reply::text(503, format!("Locked\n{lock}")));
+                return Ok(Reply::failure(wire::LOCKED, lock));
             }
             moved.map(|id| Reply::text(200, format!("{id}\n")))
         }
@@ -1997,6 +2078,130 @@ fn execute(action: Action, body: &[u8], repo: &Repository) -> Result<Reply> {
 mod tests {
     use super::*;
     use crate::cancel::CancelToken;
+
+    #[test]
+    fn prefer_the_address_that_answered_but_allow_a_change() {
+        let a = TcpListener::bind("127.0.0.1:0").unwrap();
+        let b = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (a, b_addr) = (a.local_addr().unwrap(), b.local_addr().unwrap());
+        let remote = RemoteRepository::new("http://localhost").unwrap();
+        let peer = |addresses: &[SocketAddr]| {
+            connect(addresses, remote.timeout, &remote.preferred)
+                .unwrap()
+                .peer_addr()
+                .unwrap()
+        };
+        assert_eq!(peer(&[b_addr]), b_addr);
+        assert_eq!(peer(&[a, b_addr]), b_addr);
+        drop(b);
+        assert_eq!(peer(&[a, b_addr]), a);
+    }
+
+    #[test]
+    fn a_panicking_worker_returns_its_slot() {
+        let dir = std::env::temp_dir().join(format!("chronograph-slot-{}", std::process::id()));
+        let repo = Repository::init(&dir).unwrap();
+        let server = RepositoryServer::start(repo, "127.0.0.1:0", None).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let slot = server.shared.open(&stream).unwrap();
+        assert!(server.shared.begin(slot.id));
+        assert!(
+            thread::spawn(move || {
+                let _slot = slot;
+                panic!("worker failed");
+            })
+            .join()
+            .is_err()
+        );
+        assert!(server.shared.connections().open.is_empty());
+        assert!(server.drain(Duration::from_secs(5)));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn wire_errors_keep_their_names_and_fields() {
+        let remote = RemoteRepository::new("http://localhost").unwrap();
+        for (error, status, text) in [
+            (Error::CommitNotFound("c".into()), 404, "CommitNotFound\nc"),
+            (Error::RefNotFound("main".into()), 404, "RefNotFound\nmain"),
+            (
+                Error::NotFastForward {
+                    name: "n".into(),
+                    current: "a".into(),
+                    new: "b".into(),
+                },
+                409,
+                "NotFastForward\nn\na\nb",
+            ),
+            (
+                Error::RefConflict {
+                    name: "n".into(),
+                    expected: None,
+                    actual: Some("b".into()),
+                },
+                409,
+                "RefConflict\nn\n-\nb",
+            ),
+            (
+                Error::InvalidFormat("f\nm".into()),
+                400,
+                "InvalidFormat\nf\nm",
+            ),
+            (
+                Error::InvalidArgument("a".into()),
+                400,
+                "InvalidArgument\na",
+            ),
+            (
+                Error::Locked("private".into()),
+                503,
+                "Locked\nthe ref is locked by another writer",
+            ),
+            (
+                io_err("private", io::Error::other("private")),
+                500,
+                "Io\nthe server could not complete the request",
+            ),
+        ] {
+            let reply = Reply::error(&error);
+            assert_eq!(reply.status, status);
+            assert_eq!(reply.body, text.as_bytes());
+            let expected = match error {
+                Error::Locked(_) => Error::Locked(format!("the ref of {}", remote.url())),
+                Error::Io { .. } => Error::Io {
+                    path: remote.url(),
+                    message: "HTTP 500: Io: the server could not complete the request".into(),
+                },
+                _ => error,
+            };
+            assert_eq!(remote.error(status, &reply.body), expected);
+        }
+        for (kind, fields, text, message) in [
+            (
+                wire::NESTED_REF,
+                "refs/main",
+                "NestedRef\nrefs/main",
+                "refs/main",
+            ),
+            (
+                wire::FORBIDDEN,
+                "the token allows reading only",
+                "Forbidden\nthe token allows reading only",
+                "the server refused the request: the token allows reading only",
+            ),
+        ] {
+            let reply = Reply::failure(kind, fields);
+            assert_eq!(reply.body, text.as_bytes());
+            assert_eq!(
+                remote.error(reply.status, &reply.body),
+                Error::Io {
+                    path: remote.url(),
+                    message: message.into(),
+                }
+            );
+        }
+    }
 
     #[test]
     fn a_reset_that_an_option_reports_is_worth_another_attempt() {

@@ -249,6 +249,22 @@ fn pagerank_certificate_covers_updates_near_unit_damping() {
 }
 
 #[test]
+fn pagerank_cleanup_keeps_progress_with_a_dangling_node() {
+    let mut g = Graph::undirected();
+    g.add_nodes(["a", "b", "c"]).unwrap();
+    g.add_edge("a", "b", 1).unwrap();
+    let s = g.commit("pair and isolate");
+    for (d, tolerance) in [(0.95, 1e-13), (0.99, 1e-12), (0.999, 1e-10)] {
+        // Only teleportation and c's own dangling share reach c; a and b split the rest.
+        let c = (1.0 - d) / (3.0 - d);
+        let pair = (1.0 - c) / 2.0;
+        let exact = [("a".into(), pair), ("b".into(), pair), ("c".into(), c)].into();
+        let index = PageRankIndex::build(&s, d, tolerance).unwrap();
+        assert_certified(&index, &exact, 4.0 * f64::EPSILON);
+    }
+}
+
+#[test]
 fn pagerank_index_ends_promptly_near_unit_damping() {
     let damping = 1.0 - 2f64.powi(-40);
     // a → b and a self-loop on b: the self-loop is pushed in closed form, so the build takes

@@ -1,4 +1,4 @@
-//! Bindings of the incremental whole-graph measures: ``PageRankIndex`` and ``LocalIndex``.
+//! Shared index methods and the bindings of ``PageRankIndex`` and ``LocalIndex``.
 
 use chronograph_core as core;
 use pyo3::prelude::*;
@@ -8,6 +8,79 @@ use pyo3::types::PyDict;
 use crate::attrs::{to_value, value_to_py};
 use crate::cancel::{Compute, Failure, Objects, dict, program};
 use crate::{IntoPyResult, PySnapshot, arg, cannot_pickle, check_id, exc, to_py_err};
+
+/// PyO3 needs to see all the methods together, after expansion. Each index supplies its own
+/// counters, the descriptions of its updates, and the methods specific to its answers.
+macro_rules! index_methods {
+    ($index:ident, $stats:ident;
+        $(#[$policy_doc:meta])+ with_policy;
+        $(#[$at_doc:meta])+ at;
+        $($method:item)*
+    ) => {
+        #[pymethods]
+        impl $index {
+            /// Version this index describes.
+            #[getter]
+            fn version_id(&self) -> String {
+                self.inner.version_id().to_string()
+            }
+
+            /// The snapshot this index describes.
+            #[getter]
+            fn snapshot(&self) -> PySnapshot {
+                PySnapshot::from(self.inner.snapshot().clone())
+            }
+
+            /// "build", "incremental" or "rebuild".
+            #[getter]
+            fn mode(&self) -> &'static str {
+                self.inner.mode().as_str()
+            }
+
+            /// Update policy used by at(): "conservative" or "dynamic".
+            #[getter]
+            fn policy(&self) -> &'static str {
+                self.inner.policy().as_str()
+            }
+
+            /// Work counters of the operation that produced this index (a new dict on every access).
+            #[getter]
+            fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+                $stats(py, self.inner.stats())
+            }
+
+            $(#[$policy_doc])+
+            fn with_policy(&self, policy: &str) -> PyResult<Self> {
+                Ok(Self {
+                    inner: self.inner.with_policy($crate::parse_policy(policy)?),
+                })
+            }
+
+            $(#[$at_doc])+
+            fn at(&self, py: Python<'_>, target: PyRef<'_, PySnapshot>) -> PyResult<Self> {
+                let (me, snap) = (self.inner.clone(), target.inner.clone());
+                let inner = py.compute(move || me.at(&snap)).py()?;
+                Ok(Self { inner })
+            }
+
+            fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<()> {
+                Err($crate::cannot_pickle(slf))
+            }
+
+            fn __copy__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+                slf
+            }
+
+            fn __deepcopy__<'a>(slf: PyRef<'a, Self>, _memo: &Bound<'_, PyAny>) -> PyRef<'a, Self> {
+                slf
+            }
+
+            $($method)*
+        }
+    };
+}
+
+pub(crate) use index_methods;
 
 /// Dynamic PageRank of one version (see ``pagerank_index``). Immutable; ``at(target)`` returns
 /// the index of another version of the lineage, updated incrementally.
@@ -86,9 +159,7 @@ impl PyPageRankIndex {
     /// The snapshot the scores describe.
     #[getter]
     fn snapshot(&self) -> PySnapshot {
-        PySnapshot {
-            inner: self.inner.snapshot().clone(),
-        }
+        PySnapshot::from(self.inner.snapshot().clone())
     }
 
     fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<()> {
@@ -165,12 +236,7 @@ impl PyLocalIndex {
     /// The index for ``target`` (any version of the same lineage): the function is called again
     /// only for the nodes within ``radius`` hops of a change.
     fn at(&self, py: Python<'_>, target: PyRef<'_, PySnapshot>) -> PyResult<Self> {
-        let view = Py::new(
-            py,
-            PySnapshot {
-                inner: target.inner.clone(),
-            },
-        )?;
+        let view = Py::new(py, PySnapshot::from(target.inner.clone()))?;
         let value = |_: &core::Snapshot, node: &str| call(&self.function, &view, node);
         let inner = py.compute_attached(|| self.inner.at(&target.inner, value))??;
         Ok(PyLocalIndex {
@@ -254,9 +320,7 @@ impl PyLocalIndex {
     /// The snapshot the values describe.
     #[getter]
     fn snapshot(&self) -> PySnapshot {
-        PySnapshot {
-            inner: self.inner.snapshot().clone(),
-        }
+        PySnapshot::from(self.inner.snapshot().clone())
     }
 
     fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<()> {
@@ -310,12 +374,7 @@ pub(crate) fn local_index(
             crate::type_name(function.bind(py))
         )));
     }
-    let view = Py::new(
-        py,
-        PySnapshot {
-            inner: snapshot.inner.clone(),
-        },
-    )?;
+    let view = Py::new(py, PySnapshot::from(snapshot.inner.clone()))?;
     let value = |_: &core::Snapshot, node: &str| call(&function, &view, node);
     let inner =
         py.compute_attached(|| core::LocalIndex::build(&snapshot.inner, radius, value))??;

@@ -3,11 +3,11 @@
 This page covers Cypher. For RDF snapshots, [standing SPARQL queries](sparql.md#standing-queries)
 offer the same operations for `SELECT` and `ASK`.
 
-`cg.standing_query(snapshot, text, params=None, *, policy="conservative")` (Rust
+`cg.standing_query(snapshot, text, params=None, *, policy="conservative", max_rows=None)` (Rust
 `chronograph_core::StandingQuery`) evaluates a [query](query.md) once and returns a
 `StandingQuery` that follows versions like an index: `at(target)` moves it to a descendant
-version by evaluating only the matches that involve changed elements. Its `result` always equals
-`cg.query(target, text, params)` — the same rows in the same order — and `changes(other)` lists
+version, normally by evaluating only the matches that involve changed elements. Its `result` always equals
+`cg.query(target, text, params, max_rows=max_rows)` — the same rows in the same order — and `changes(other)` lists
 the rows that appeared and disappeared between two versions. A result is the caller's: one whose
 rows hold lists or dicts (relationships, `labels(n)`, `collect(...)`, maps) is made anew every time
 `result` is read, so changing a value in it changes neither the standing query nor what others read.
@@ -82,7 +82,7 @@ read through its projected edges, as `query` reads it. Changes the query does no
 attribute, or a weight it does not use) leave its matches alone.
 
 `count(*)`, `count(x)` and `sum(x)` of integers are maintained through counts. `min`, `max`,
-`avg`, `collect`, aggregates with `DISTINCT` and `sum` of floats are computed again for the
+`avg`, `collect`, `stDev`, `stDevP`, the percentiles, aggregates with `DISTINCT` and `sum` of floats are computed again for the
 groups whose matches changed, from the group's matches in the order of the query, so a `collect`
 lists its values in the order `query` lists them and a float `sum` rounds the same way.
 Aggregates are evaluated only where `query` evaluates them (inside a `CASE`, only in the branch
@@ -106,6 +106,29 @@ same = cg.standing_query(v1, "MATCH (a) OPTIONAL MATCH (a)-->(b) WITH a, b WHERE
 assert same.result == dead_ends.result and same.result.rows == (("Kyoto",),)
 assert same.at(v2).mode == "incremental" and same.at(v2).result == moved.result
 ```
+
+### Row limits
+
+`max_rows` bounds each step of a [fresh query](query.md), not just the result. For example, counting
+the three cities needs three matches even though the result has one row. Asking for just the first
+city stops after one match:
+
+```python
+first = cg.standing_query(v1, "MATCH (n:City) RETURN n LIMIT 1", max_rows=1)
+assert len(first.result.rows) == 1
+try:
+    cg.standing_query(v1, "MATCH (n:City) RETURN count(*)", max_rows=1)
+except cg.LimitExceededError as error:
+    assert "max_rows" in str(error)
+else:
+    raise AssertionError("the count needs all three matches")
+```
+
+With a limit, the query runs from scratch on each new version. Delta queries would visit different
+rows, including matches beyond a `LIMIT`. So `maintained` is `False`, and `at` reports `"rebuild"`
+with `max_rows` in the reason under either policy. Copies and `with_policy` keep the limit. If an
+update exceeds it, the previous version stays usable. `changes` can compare results even when the
+limits differ.
 
 ## Moving to a version: `at`
 
@@ -174,7 +197,7 @@ assert moved.result.value() == 2 and counted.changes(moved).added.rows == ()
 
 ## What a query has returned: `query_history`
 
-`cg.query_history(snapshot, text, params=None, *, since=None)` (Rust `chronograph_core::query_history`) looks
+`cg.query_history(snapshot, text, params=None, *, since=None, max_rows=None)` (Rust `chronograph_core::query_history`) looks
 back: it tells for every row that the query has had in the history of `snapshot` with which version it came
 and with which one it went.
 
@@ -206,7 +229,9 @@ assert history.stats["versions"] == 3 and history.stats["incremental"] == 2
   them the result was moved (`incremental`) or `evaluated` from scratch, and says the `reason` of the first
   such evaluation after the first version. A query that is not [maintained](#what-is-maintained) runs on every
   version.
-- If the query fails on one of the versions, the call raises its error.
+- With `max_rows`, every version in the requested history is [evaluated from scratch](#row-limits)
+  with its own allowance. The limit does not bound the total number of spans. If the query fails
+  on one of the versions, the call raises its error.
 
 ## How it works
 
@@ -298,11 +323,15 @@ let past = chronograph_core::query_history(&v2, "MATCH (a)-->(b) RETURN b", &BTr
 for span in &past.spans {}                // RowSpan { row, since, until, since_time, until_time }
 ```
 
+In Rust, set `StandingOptions::new().with_max_rows(Some(1000))` for `build_with`. For history,
+pass `&chronograph_core::query::QueryOptions { max_rows: Some(1000) }` as the last argument to
+`chronograph_core::query_history_with`, after `since`.
+
 In the [WebAssembly protocol](wasm.md#operations) a standing query is an index of kind
-`"standing_query"` (`query`, `params`, `policy`), moved with `index_at` and read with
+`"standing_query"` (`query`, `params`, `policy`, `max_rows`), moved with `index_at` and read with
 `index_read` (`{columns, rows}`); `standing_changes` (`index`, `other`) and `standing_timeline`
 (`index`, `snapshots`) return `{version, added, removed}` feeds, and `query_history` (`snapshot`, `query`,
-`params`, `since`) returns `{columns, spans, stats}`. Integral floats in the rows of an index are `$float`
+`params`, `since`, `max_rows`) returns `{columns, spans, stats}`. Integral floats in the rows of an index are `$float`
 tags, `Float64` objects in the JavaScript wrapper, so that a feed tells `1.0` from `1` and applies to
 the rows read before it.
 

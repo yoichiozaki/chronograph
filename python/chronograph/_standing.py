@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Literal, NoReturn
+from typing import TYPE_CHECKING, Literal, NoReturn, SupportsIndex
 
 from chronograph._errors import _ExactPickle
 from chronograph._native import Snapshot, _query_history, _standing_query, _StandingQuery
@@ -85,8 +85,8 @@ class StandingQuery:
     def maintained(self) -> bool:
         """Whether :meth:`at` maintains the result incrementally: ``False`` for a query that
         standing queries evaluate from scratch on every version (one with a pattern predicate or
-        ``EXISTS``, or with more than 128 steps in a part: the start of each pattern, each hop,
-        each ``UNWIND`` and each ``WITH``), and while a full evaluation raises an error that
+        ``EXISTS``, with ``max_rows`` set, or with more than 128 steps in a part: the start of
+        each pattern, each hop, each ``UNWIND`` and each ``WITH``), and while a full evaluation raises an error that
         :func:`~chronograph.query` skips (in a row after its ``SKIP`` and ``LIMIT`` page)."""
         return self._native.maintained
 
@@ -132,7 +132,8 @@ class StandingQuery:
         difference; a row that only moves is not a change; for a query with ``SKIP`` or
         ``LIMIT``, the pages). ``other`` must be a version of the same query
         (:class:`~chronograph.IndexMismatchError` otherwise) in the same lineage
-        (:class:`~chronograph.LineageError`): a descendant, an ancestor or a sibling."""
+        (:class:`~chronograph.LineageError`): a descendant, an ancestor or a sibling.
+        Policies and ``max_rows`` may differ."""
         if not isinstance(other, StandingQuery):
             raise TypeError(f"other must be a StandingQuery, not {type(other).__name__}")
         version, added, removed = self._native.changes(other._native)
@@ -180,15 +181,16 @@ def standing_query(
     params: Mapping[str, AttrInput | None] | None = None,
     *,
     policy: Literal["conservative", "dynamic"] = "conservative",
+    max_rows: SupportsIndex | None = None,
 ) -> StandingQuery:
     """Evaluates a read-only query (see :func:`~chronograph.query`) on ``snapshot`` and returns a
-    :class:`StandingQuery` that follows versions with :meth:`StandingQuery.at`, evaluating only
+    :class:`StandingQuery` that follows versions with :meth:`StandingQuery.at`, normally evaluating only
     the matches that involve changed elements. Its :attr:`~StandingQuery.result` always equals
     :func:`~chronograph.query` on the version, and :meth:`~StandingQuery.changes` and
     :meth:`~StandingQuery.timeline` list the rows that appeared and disappeared. Every clause that
-    reads is maintained; a query with a pattern predicate or an ``EXISTS`` subquery is evaluated
-    from scratch on every version (:attr:`~StandingQuery.maintained` is ``False``). Errors like
-    :func:`~chronograph.query`.
+    reads is maintained; a query with ``max_rows``, a pattern predicate or an ``EXISTS`` subquery
+    is evaluated from scratch on every version (:attr:`~StandingQuery.maintained` is ``False``). Errors like
+    :func:`~chronograph.query`, with the same ``max_rows`` on every version.
 
     Example::
 
@@ -196,7 +198,7 @@ def standing_query(
         later = sq.at(s2)
         print(later.result.value(), sq.changes(later).added.rows)
     """
-    return StandingQuery(_standing_query(snapshot, text, params, policy))
+    return StandingQuery(_standing_query(snapshot, text, params, policy, max_rows))
 
 
 @dataclass(frozen=True)
@@ -238,6 +240,7 @@ def query_history(
     params: Mapping[str, AttrInput | None] | None = None,
     *,
     since: str | None = None,
+    max_rows: SupportsIndex | None = None,
 ) -> QueryHistory:
     """The rows that a read-only query (see :func:`~chronograph.query`) has had in the versions of a
     history, each with the versions in which it came and went.
@@ -249,10 +252,11 @@ def query_history(
     matter, and with ``SKIP`` and ``LIMIT`` the rows are those of the page.
 
     One standing query moves along the history, so the cost follows what the commits have changed. A query
-    that standing queries evaluate from scratch (with a pattern predicate or ``EXISTS``) is run on every
+    that standing queries evaluate from scratch (with ``max_rows``, a pattern predicate or ``EXISTS``) is run on every
     version; ``stats["evaluated"]`` counts these.
 
-    Errors like :func:`~chronograph.query`, also if it fails on one version only;
+    ``max_rows`` applies separately to each version. Errors like :func:`~chronograph.query`,
+    also if it fails on one version only;
     :class:`~chronograph.LineageError` for a ``since`` that is not in the history of ``snapshot``.
 
     Example::
@@ -261,4 +265,4 @@ def query_history(
         for span in history.spans:
             print(span.row, span.since_time, span.until_time)
     """
-    return _history(_query_history(snapshot, text, params, since))
+    return _history(_query_history(snapshot, text, params, since, max_rows))

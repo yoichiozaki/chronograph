@@ -125,9 +125,7 @@ impl PyStandingQuery {
     /// The snapshot this standing query describes.
     #[getter]
     fn snapshot(&self) -> PySnapshot {
-        PySnapshot {
-            inner: self.inner.snapshot().clone(),
-        }
+        PySnapshot::from(self.inner.snapshot().clone())
     }
 
     /// The standing query for a descendant snapshot (or the same version).
@@ -186,17 +184,21 @@ impl PyStandingQuery {
 }
 
 /// Evaluates a query on a snapshot as a standing query (see ``chronograph.standing_query``).
+/// ``max_rows`` applies on every version as in ``chronograph.query``.
 #[pyfunction]
-#[pyo3(signature = (snapshot, text, params = None, policy = "conservative"))]
+#[pyo3(signature = (snapshot, text, params = None, policy = "conservative", max_rows = None))]
 fn _standing_query(
     py: Python<'_>,
     snapshot: PyRef<'_, PySnapshot>,
     text: &str,
     params: Option<&Bound<'_, PyAny>>,
     policy: &str,
+    #[pyo3(from_py_with = crate::arg::max_rows)] max_rows: Option<u64>,
 ) -> PyResult<PyStandingQuery> {
     let values = query::params(params)?;
-    let options = StandingOptions::new().with_policy(parse_policy(policy)?);
+    let options = StandingOptions::new()
+        .with_policy(parse_policy(policy)?)
+        .with_max_rows(max_rows);
     let (snap, owned) = (snapshot.inner.clone(), text.to_owned());
     py.compute(move || StandingQuery::build_with(&snap, &owned, &values, options))?
         .map(|inner| PyStandingQuery { inner })
@@ -243,20 +245,23 @@ pub(crate) fn history<'py, R>(
 
 /// ``(columns, rows, spans, stats)``: the rows that a query has had along a history, and the versions
 /// of each (see ``chronograph.query_history``).
+/// ``max_rows`` applies separately to each version.
 #[pyfunction]
-#[pyo3(signature = (snapshot, text, params = None, since = None))]
+#[pyo3(signature = (snapshot, text, params = None, since = None, max_rows = None))]
 fn _query_history<'py>(
     py: Python<'py>,
     snapshot: PyRef<'_, PySnapshot>,
     text: &str,
     params: Option<&Bound<'_, PyAny>>,
     since: Option<&str>,
+    #[pyo3(from_py_with = crate::arg::max_rows)] max_rows: Option<u64>,
 ) -> PyResult<History<'py>> {
     let values = query::params(params)?;
+    let options = core::QueryOptions { max_rows };
     let since = since.map(str::parse::<core::VersionId>).transpose().py()?;
     let (snap, owned) = (snapshot.inner.clone(), text.to_owned());
     let found = py
-        .compute(move || core::query_history(&snap, &owned, &values, since))?
+        .compute(move || core::query_history_with(&snap, &owned, &values, since, &options))?
         .map_err(|e| query::error(text, e))?;
     let objects = Objects::default();
     history(py, found, |rows| {

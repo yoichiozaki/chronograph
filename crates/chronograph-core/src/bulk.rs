@@ -211,6 +211,7 @@ impl Graph {
         let heaviest = edges.iter().map(|e| e.weight).max().unwrap_or(0);
         self.state.weight_bound = self.state.weight_bound.max(heaviest);
 
+        debug_assert!(node_attrs.is_empty() || self.state.lookups.is_empty());
         let mut attributed: Vec<(Handle, Arc<Attrs>)> = node_attrs
             .into_iter()
             .map(|(position, attrs)| (handle(position), attrs))

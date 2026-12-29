@@ -903,7 +903,7 @@ fresh build's and are not exposed.
   fact the program reads, and rebuilds with a reason otherwise; dynamic maintains every change.
   Either way an update rebuilds with a reason when what the version loses is [expected to cost
   more](datalog.md#when-an-update-gives-up) than a full evaluation, or its work exceeds `max_work`.
-- **`StandingQuery`** (`standing_query(snapshot, text, params=None, *, policy="conservative")`,
+- **`StandingQuery`** (`standing_query(snapshot, text, params=None, *, policy="conservative", max_rows=None)`,
   both graph kinds; see [standing queries](standing-queries.md)) holds the result of a
   [query](query.md): `result` (equal to `query` on the version, row for row and in order),
   `changes(other)` (the rows added and removed between two versions of the query, a multiset
@@ -912,7 +912,8 @@ fresh build's and are not exposed.
   gained on the target, each once; `count` and integer `sum` are maintained through counts and
   the other aggregates recomputed for the groups whose matches changed. Conservative maintains
   insertions and rebuilds, with the first such change as the reason, on any removal or change of
-  a weight or attribute the query reads; dynamic maintains every change. Queries with pattern
+  a weight or attribute the query reads; dynamic maintains every change. Queries with a
+  [row limit](query.md#results-and-errors) (`max_rows`), pattern
   predicates or `EXISTS` are evaluated from scratch on every version (`maintained` is `False`,
   every `at` a rebuild with the reason). An update raises an error exactly when `query` does on
   the target.
@@ -997,8 +998,8 @@ An update compares what it expects its losses to cost with a full evaluation, wh
   `cargo run --release -p chronograph-core --example pagerank_updates`). `damping` must lie in
   `[0, 1)` and `tolerance` be positive. The residual of a cycle shrinks only by a factor
   `damping` per round, so a damping factor very close to 1 cannot always be certified: an update
-  stops when the rounding errors alone exceed half the tolerance, when the decay observed over
-  the last pass predicts more than four times the remaining work, or after about a million
+  stops when the rounding errors alone exceed half the tolerance even after cleanup, when the
+  decay over the last pass predicts more than four times the remaining work, or after about a million
   rounds of pushes over the graph (`2²⁰`). `at(target)` then rebuilds (`mode == "rebuild"`), as
   it does when either version has no nodes, and `stats["reason"]` names the cause (`"the
   previous version has no nodes"`, `"the target version has no nodes"`, `"the update exceeded
@@ -1006,7 +1007,7 @@ An update compares what it expects its losses to cost with a full evaluation, wh
   pushes"`, `"the rounding errors exceeded half the tolerance"` or `"the uniform part of the
   residual could not be folded in"`); `stats["pushes"]` then counts the abandoned attempt too.
   A build that stops this way raises `ConvergenceError` (`NoConvergence`) promptly instead of
-  running for hours.
+  running for hours. Here `.iterations` counts pushes in the failed build, capped at `2³² − 1`.
 - `local_index(s, function, *, radius=1)` stores `function(snapshot, node)` for every node. The
   function must depend only on the graph within `radius` hops of the node, ignoring direction
   (nodes, edges, weights and attributes there). `at(target)` calls it again only for the nodes
@@ -1161,7 +1162,12 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
   one handle is no read-back check; load through a fresh handle (or after `forget()`) to check what
   is on disk. `log(commit_id)` reads and checks every object of a history and lists each commit
   once, oldest first: for a merge the history of its parent, then what the merge brought in, then
-  the merge, whose `CommitInfo.merged` names the version merged. `is_ancestor(a, b)` tells whether
+  the merge, whose `CommitInfo.merged` names the version merged.
+  `log(commit_id, limit=n)` (Rust: `log_limited`) reads and checks at most `n` commits, newest
+  first: start at `commit_id` and follow links breadth first, parent before the version merged,
+  listing each commit once. This is the order of a history page, not timestamp order or, for
+  merges, necessarily the reverse of the full log. Zero reads nothing; `None` means no limit.
+  `is_ancestor(a, b)` tells whether
   the history of `b` holds `a`, by reading only the headers of the objects in between, without
   checking their hashes; headers that lead round in circles, which only corruption can make them do,
   raise `SnapshotFormatError` here, in replication and from a server. Objects are never modified,
@@ -1361,9 +1367,10 @@ after that, and of histories that `compact_ref` has shortened stay stored until 
   refuses the requests not executing yet (clients retry them), closes idle connections, and waits
   up to `timeout` seconds for the requests being executed, ref updates and lock files included,
   returning whether they all completed. From a shell,
-  `python -m chronograph serve PATH [--host H] [--port P] [--init]` serves until interrupted, then
-  drains for at most 30 seconds before it exits (exit status 1 if requests had to be abandoned); it
-  prints the URL as its first line, and takes the token from the environment variable
+  `python -m chronograph serve PATH [--host H] [--port P] [--init]` drains on Ctrl+C, SIGTERM
+  or, on Windows, Ctrl+Break or console close. It waits at most 30 seconds before it exits
+  (exit status 1 if requests had to be abandoned; Windows may end the process earlier on
+  console close). It prints the URL as its first line, and takes the token from the environment variable
   `CHRONOGRAPH_TOKEN` (`--token-env` names another, `--read-token-env` that of the read token), so
   none appears in process listings. A token that is missing never turns the protection off: a
   variable named with `--token-env` or `--read-token-env` that is not set, or any of them when it
@@ -1377,7 +1384,10 @@ after that, and of histories that `compact_ref` has shortened stay stored until 
   of a `Repository`. `refs()` and `get_ref(name)` read the remote refs. Network failures, a wrong
   token and unexpected replies raise `RepositoryError`; errors the server reports
   (`NotFastForwardError`, `CommitNotFoundError`, `RefNotFoundError`, `RepositoryLockedError`, ...)
-  arrive as themselves. `timeout` is how long a request waits for the server: to connect, and then
+  arrive as themselves. A push checks that the ID acknowledged is the one sent. If the
+  connection broke and a retry reports `NotFastForward`, the push still succeeds if the
+  reported tip's history includes the commit pushed. `timeout` is how long a request waits
+  for the server: to connect, and then
   for all pauses together. Every KiB moved earns one second of it back, so a large transfer may
   take longer than the timeout, but a server that sends a byte (or an interim response) now and
   then cannot hold a client. Answers may be chunked, as proxies do; contradictory lengths,
@@ -1434,6 +1444,12 @@ after that, and of histories that `compact_ref` has shortened stay stored until 
   or `MultiGraph` for a multigraph, with keys) with all attributes; weights go to the `weight` edge
   attribute (`weight=None` leaves them out, and an edge attribute with the same name raises
   `InvalidValueError`).
+- The package registers itself as the backend `chronograph` of NetworkX ([page](networkx.md);
+  [decision 117](decisions.md)). A function that it offers gives what NetworkX gives for the same graph: type, keys,
+  order, values and errors. What it cannot give so, it refuses with a reason, and NetworkX runs the call or raises.
+  A snapshot in the place of a graph stands for `to_networkx(snapshot)`: its nodes are its IDs in their order, and
+  every node lists its neighbors in that order. A conversion is kept with its NetworkX graph by NetworkX's
+  protocol, so it ends with every change that NetworkX learns of.
 - `from_arrow(edges, nodes=None, ...)` and `to_arrow(snapshot, ...)` convert tables, and so the data
   frames of Polars, pandas and others; see [Arrow tables](#arrow-tables).
 - `to_csr(snapshot, *, weight=None, reverse=False)` gives the edges as arrays in compressed sparse rows, a
@@ -1548,16 +1564,17 @@ and exceptions raised by your own code that Chronograph runs (an iterable being 
 of a mapping, `__index__` or `__float__` of a number, `__arrow_c_stream__` of a table, the function of
 `local_index`, the `edit` function of `Repository.update`) propagate unchanged.
 
-An `int` parameter such as a size, a limit, a seed or a timestamp also takes an object that Python
-takes for an int (`operator.index`): one whose type has `__index__`, as NumPy's integers do. The same
+An `int` parameter such as a size, a limit, a seed, a timestamp or an edge weight also takes an object
+that Python takes for an int (`operator.index`): one whose type has `__index__`, as NumPy's integers do.
+Weights exclude `bool` and floats, even `3.0`. The same rule for integers
 holds for a bound in time, the position of a variable or constraint of a linear program (also as a key
 of a sparse row) and the estimates that a heuristic returns to A*. A `float` parameter takes one whose
 type has `__float__` or else `__index__`; the `cutoff` of real costs asks for `__index__` first, because
 it compares an int exactly. An attribute of the object with such a name does not count.
 The annotations tell these parameters apart: `SupportsIndex`, `chronograph.typing.FloatInput`, and `int`
 or `float` for a number that must be one itself.
-The numbers in a graph, a query or a Datalog program (weights, attribute
-values, parameters, facts) must be `int` or `float` objects themselves; those of a [linear
+Numbers in attribute values, query parameters or Datalog facts must be `int` or `float`
+objects themselves; those of a [linear
 program](linear-programming.md) may also be what Python takes for an int, alone or as the parts of a
 `Fraction`. An instance of a subclass of
 `int` or `float` is the number it stores; methods such as `__int__` or `__lt__` that the subclass
@@ -1600,6 +1617,7 @@ class overrides `items()`: that method gives the entries then, as for every othe
 | Cycle of negative cost under real-valued costs | `NegativeCycle(cycle)` | `NegativeCycleError` (`ValueError`; `.cycle`) |
 | Invalid serialized data, corrupted repository object or ref | `InvalidFormat` | `SnapshotFormatError` (`ValueError`) |
 | Malformed [query](query.md) text, or a clause that changes the graph in `query` (rather than `execute`) | `QuerySyntax { message, position }` | `QuerySyntaxError` (`ValueError`; `.position`) |
+| A step of a [Cypher query or statement](query.md#results-and-errors) above `max_rows` | `LimitExceeded(message)` | `LimitExceededError` (`OverflowError`) |
 | Malformed, unsafe or unstratifiable [Datalog](datalog.md) program | `QuerySyntax { message, position }` | `QuerySyntaxError` (`ValueError`; `.position`) |
 | Datalog evaluation above `max_facts` or `max_work` | `LimitExceeded(message)` | `LimitExceededError` (`OverflowError`) |
 | Malformed [RDF](rdf.md) document (or one that is not UTF-8) | `RdfSyntax { message, line, column, offset }` | `RdfSyntaxError` (`InvalidValueError`, `ValueError`; `.line`, `.column`, `.offset`) |

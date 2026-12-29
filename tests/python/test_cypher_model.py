@@ -101,6 +101,26 @@ def history(generator: Generator, length: int, *, branches: bool = True) -> list
 
 
 class AgainstTheGuide(unittest.TestCase):
+    def test_smallest_row_limit(self) -> None:
+        for seed in seeds(1000):
+            generator = Generator(random.Random(seed), exhaustive=True)
+            graph = generator.graph()
+            model = Model(graph)
+            clauses = generator.query()
+            text = write_query(clauses)
+            try:
+                rows = model.rows(clauses, [{}])
+            except QueryError:
+                continue
+            peak = model.peak_rows
+            snapshot = stored(graph).commit()
+            want = exact([[returned(x) for x in row] for row in rows])
+            with self.subTest(seed=seed, text=text, peak=peak):
+                self.assertEqual(exact(cg.query(snapshot, text, max_rows=peak).rows), want)
+                if peak:
+                    with self.assertRaises(cg.LimitExceededError):
+                        cg.query(snapshot, text, max_rows=peak - 1)
+
     def test_random_queries(self) -> None:
         kinds: collections.Counter[str] = collections.Counter()
         for seed in seeds(4000):

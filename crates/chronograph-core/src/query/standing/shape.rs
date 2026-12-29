@@ -246,7 +246,15 @@ impl Reads {
                 Expr::Lit(_) => {}
                 _ => self.attrs(base(x, scope), all),
             },
-            Expr::HasLabels(..) => self.labels(),
+            Expr::HasLabels(x, _) => {
+                let of = base(x, scope);
+                if matches!(of, Base::Node | Base::Unknown) {
+                    self.labels();
+                }
+                if matches!(of, Base::Edge | Base::Unknown) {
+                    self.edge_keys.add("type");
+                }
+            }
             Expr::Call { name, args, .. } => match name.as_str() {
                 "labels" => self.labels(),
                 "type" => self.edge_keys.add("type"),

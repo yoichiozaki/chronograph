@@ -51,8 +51,8 @@ are sent as they are, so a misspelled one is a `RequestError` like in `call`), `
 edits, message, timestamp)`, `merge(ours, theirs, message, timestamp, options)` and `mergeChanges(ours,
 theirs, options)` (`options` are more fields, such as `{ implied_nodes: true }`, in a plain object or a
 `Map` like those of `call`; one that is an argument already, such as `message`, is a `TypeError`),
-`diff(old, new)`, `content(snapshot)`, `history(snapshot)`, `query(snapshot, text, params)`,
-`queryHistory(snapshot, text, params, since)`, `execute(parent, text, params, message, timestamp)`,
+`diff(old, new)`, `content(snapshot)`, `history(snapshot)`, `query(snapshot, text, params, max_rows)`,
+`queryHistory(snapshot, text, params, since, max_rows)`, `execute(parent, text, params, message, timestamp, max_rows)`,
 `run(snapshot, algorithm, args)` and `release(snapshots, indexes, programs)`.
 `memoryBytes` is the size of the module's memory.
 In Node.js:
@@ -191,6 +191,16 @@ operation that returns a snapshot also takes `"digest": false`, which skips it (
 graph. A commit without edits (or an `execute` that changes nothing) reports its parent's
 digest, as the content is the same.
 
+For `query`, `execute`, `query_history` and `standing_query` indexes, `max_rows` (an unsigned
+64-bit integer, omitted for no limit) bounds the rows of each step, including intermediate
+results. Exceeding it raises `LimitExceededError`. A `LIMIT` that stops the search early
+counts only the matches needed. With `max_rows`, [standing queries and histories](standing-queries.md#row-limits)
+evaluate each version from scratch. For example:
+
+```js
+cg.query(v2.snapshot, "MATCH (n) RETURN n LIMIT 1", {}, 1);
+```
+
 | `op` | Fields | Result |
 |---|---|---|
 | `version` | | `{version, snapshot_format, algorithms, generators}` |
@@ -219,10 +229,10 @@ digest, as the content is the same.
 | `merge_bases` | `a`, `b` | the IDs of the versions that a merge of the two starts from, newest first: one, unless branches have merged each other |
 | `common_ancestor` | `a`, `b` | version ID, from the parents alone |
 | `is_ancestor` | `a`, `b` | whether `a` is an ancestor of (or equal to) `b` |
-| `query` | `snapshot`, `query`, `params` ({}), `typed` (false) | `{columns, kinds, rows}` ([query language](query.md); [kinds of columns](#protocol)) |
-| `query_history` | `snapshot`, `query`, `params` ({}), `since` (a version of the history), `typed` (false) | `{columns, spans: [{row, since, until, since_time, until_time}], stats}`: every row that the query has had along the history, with the versions in which it came and went ([details](standing-queries.md#what-a-query-has-returned-query_history)) |
+| `query` | `snapshot`, `query`, `params` ({}), `max_rows`, `typed` (false) | `{columns, kinds, rows}` ([query language](query.md); [kinds of columns](#protocol)) |
+| `query_history` | `snapshot`, `query`, `params` ({}), `since` (a version of the history), `max_rows`, `typed` (false) | `{columns, spans: [{row, since, until, since_time, until_time}], stats}`: every row that the query has had along the history, with the versions in which it came and went ([details](standing-queries.md#what-a-query-has-returned-query_history)) |
 | `sparql_query_history` | `snapshot`, `query`, `params`, `base`, `now`, `seed`, `max_solutions` as for `sparql_query`, `since` | the same for the solutions of a SPARQL `SELECT` or `ASK`, with node IDs in the rows ([details](sparql.md#what-a-query-has-returned-query_history)) |
-| `execute` | `parent`, `query`, `params` ({}), `edits` ([]), `message` (""), `timestamp`, `typed` (false) | child snapshot of `parent` with the `edits` and then the statement applied ([changing a workspace](query.md#changing-a-workspace)): the summary plus `columns`, `kinds`, `rows` and `counters` (`{nodes_created, nodes_deleted, edges_created, edges_deleted, properties_set, labels_added, labels_removed}`); nothing is registered when it fails |
+| `execute` | `parent`, `query`, `params` ({}), `max_rows`, `edits` ([]), `message` (""), `timestamp`, `typed` (false) | child snapshot of `parent` with the `edits` and then the statement applied ([changing a workspace](query.md#changing-a-workspace)): the summary plus `columns`, `kinds`, `rows` and `counters` (`{nodes_created, nodes_deleted, edges_created, edges_deleted, properties_set, labels_added, labels_removed}`); nothing is registered when it fails |
 | `run` | `snapshot`, `algorithm`, `args` ({}) | the algorithm's result; operators return a snapshot |
 | `linear_program` | `objective`, `constraints` ([]), `bounds`, `maximize` (false), `float_guidance` (true), `basis` | an exact linear program's `{status, objective, x, duals, reduced_costs, ray, basis, stats}` ([above](#protocol)) |
 | `lp_create` | `objective`, `constraints` ([]), `bounds`, `maximize` (false) | `{program, variables, constraints}`: a program under the handle `program`, to change and solve again ([scenarios](linear-programming.md#scenarios)), and its size |
@@ -247,9 +257,9 @@ digest, as the content is the same.
 | `datalog_changes` | `index`, `other`: two `datalog` indexes of one program (`IndexMismatchError` otherwise) in one lineage | `{version, added, removed}`: the facts that only `other` has and those that only `index` has, `{name: [facts]}` with an entry for every relation of the program |
 | `explain` | `index`, and `relation`, `fact` for a `datalog` index; `triple`, `class` or `inconsistency` for a `reasoner` | the steps of a derivation, or `null` |
 | `datalog` | `snapshot`, `program`, `max_facts`, `max_work` | `{relations: {name: [facts]}}` |
-| `index` with `kind` `"standing_query"` | `snapshot`, `query`, `params` ({}), `policy` ("conservative") ([standing queries](standing-queries.md#rust-and-webassembly)) | index summary with `maintained`, `columns` and `rows` (the row count); `index_at` moves it, `index_read` returns `{columns, rows}` like `query`, with [typed values](#operations) |
+| `index` with `kind` `"standing_query"` | `snapshot`, `query`, `params` ({}), `policy` ("conservative"), `max_rows` ([standing queries](standing-queries.md#rust-and-webassembly)) | index summary with `maintained`, `columns` and `rows` (the row count); `index_at` moves it, `index_read` returns `{columns, rows}` like `query`, with [typed values](#operations) |
 | `index` with `kind` `"standing_sparql"` | `snapshot`, `query` (a [standing SPARQL](sparql.md#standing-queries) `SELECT` or `ASK`), `params`, `base`, `now`, `seed`, `max_solutions` as for `sparql_query`; `policy` ("conservative") | index summary with `maintained`, `variables` and `rows` (the row count); `index_at` moves it, `index_read` returns the same SPARQL results JSON as `sparql_query` |
-| `standing_changes` | `index`, `other`: two `standing_query` or two `standing_sparql` indexes of one query with the same options (`IndexMismatchError` otherwise; policies and `max_solutions` may differ) in one lineage | `{version, added, removed}`: multiset difference of the result pages; SPARQL rows are arrays of RDF node IDs in `variables` order (`null` for unbound, one empty row for `ASK` true) |
+| `standing_changes` | `index`, `other`: two `standing_query` or two `standing_sparql` indexes of one query with the same options (`IndexMismatchError` otherwise; policies, `max_rows` and `max_solutions` may differ) in one lineage | `{version, added, removed}`: multiset difference of the result pages; SPARQL rows are arrays of RDF node IDs in `variables` order (`null` for unbound, one empty row for `ASK` true) |
 | `standing_timeline` | `index` (either kind of standing query), `snapshots`: handles of versions, each the same as or a descendant of the one before | `[{version, added, removed}, ...]`, one feed per version |
 | `shacl_validate` | `data` (a snapshot) and `graph`, or `reasoner` (an index); `shapes` or `shapes_data`, `shapes_format`, `shapes_base`, `shapes_graph` | `{conforms, results}` ([SHACL](shacl.md#webassembly)) |
 | `shacl_changes` | `index`, `other`: two `shacl` indexes with the same shapes and data graph, or entailments of the same profile (`IndexMismatchError` otherwise), in one lineage | `{version, added, removed}`: the results that only `other` has and those that only `index` has |
