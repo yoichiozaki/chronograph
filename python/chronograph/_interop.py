@@ -8,9 +8,11 @@ from __future__ import annotations
 
 import os
 import secrets
+import stat
+import time
 import types
 from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
-from itertools import islice
+from itertools import count, islice
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, SupportsIndex, TypeVar, cast, runtime_checkable
 
@@ -54,6 +56,12 @@ _EDGES = "edges must be (u, v) pairs, (u, v, weight) triples or (u, v, weight, a
 _CHUNK = 1_000_000
 #: The deepest nesting of lists and maps in an attribute value (the core's ``MAX_VALUE_DEPTH``).
 _MAX_DEPTH = 32
+#: The errors of Windows while somebody else has a file open. Elsewhere that is in nobody's way.
+_BUSY: tuple[type[OSError], ...] = (PermissionError,) if os.name == "nt" else ()
+#: For how many seconds :func:`save` and :func:`load` wait for that.
+_PATIENCE = 10.0
+#: What :func:`_when_free` returns.
+_Result = TypeVar("_Result")
 
 
 def _chunks(items: Iterable[Any]) -> Iterable[list[Any]]:
@@ -561,10 +569,36 @@ def to_networkx(snapshot: Snapshot, *, weight: str | None = "weight") -> nx.Grap
     return out
 
 
+def _when_free(path: Path, use: Callable[[], _Result]) -> _Result:
+    """The result of ``use()``, which reads or replaces the file ``path``, as soon as nobody else is in
+    its way. What can only be a missing right is raised at once, or soon if there is no file."""
+    end = time.monotonic() + _PATIENCE
+    missing = 0
+    for _ in _watched(count()):
+        try:
+            return use()
+        except _BUSY:
+            try:
+                mode = os.stat(path).st_mode
+            except FileNotFoundError:
+                missing += 1
+            except OSError:
+                missing = 0
+            else:
+                missing = 0
+                if stat.S_ISDIR(mode) or not mode & stat.S_IWRITE:
+                    raise
+            if missing > 200 or time.monotonic() > end:
+                raise
+        time.sleep(0.005)
+    raise AssertionError("unreachable")
+
+
 def save(snapshot: Snapshot, path: str | os.PathLike[str]) -> None:
     """Writes ``snapshot.to_bytes()`` to ``path`` atomically: the data goes to a new temporary
     file in the same directory (created with the default permissions), is flushed to disk and
-    then replaces ``path``, so readers never observe a partially written file."""
+    then replaces ``path``, so readers never observe a partially written file. Windows denies that
+    while somebody reads the old file, so there it waits for up to ten seconds."""
     _require_snapshot(snapshot)
     target = Path(path)
     data = snapshot.to_bytes()
@@ -576,7 +610,7 @@ def save(snapshot: Snapshot, path: str | os.PathLike[str]) -> None:
             f.write(data)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp, target)
+        _when_free(target, lambda: os.replace(tmp, target))
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
@@ -590,5 +624,7 @@ def save(snapshot: Snapshot, path: str | os.PathLike[str]) -> None:
 
 def load(path: str | os.PathLike[str]) -> Snapshot:
     """Reads a snapshot written by :func:`save` (or any ``to_bytes()`` output). The result is the
-    root of a new lineage; :class:`~chronograph.SnapshotFormatError` for invalid data."""
-    return Snapshot.from_bytes(Path(path).read_bytes())
+    root of a new lineage; :class:`~chronograph.SnapshotFormatError` for invalid data. On Windows it
+    waits for up to ten seconds for a :func:`save` that is just replacing the file."""
+    source = Path(path)
+    return Snapshot.from_bytes(_when_free(source, source.read_bytes))

@@ -14,14 +14,17 @@ import pkgutil
 import struct
 import sys
 import tempfile
+import threading
 import typing
 import unittest
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from unittest import mock
 
 import chronograph as cg
-from chronograph import algorithms, ontology, rdf, shacl, sparql
+from chronograph import _interop, algorithms, ontology, rdf, shacl, sparql
 
 if TYPE_CHECKING:
     from typing_extensions import Buffer
@@ -475,6 +478,93 @@ class Files(unittest.TestCase):
                 os.replace = real_replace
             self.assertEqual(path.read_bytes(), before)
             self.assertEqual(sorted(os.listdir(tmp)), ["graph.chrono"])
+
+    def test_threads_save_and_load_the_same_file(self) -> None:
+        versions = [cg.Graph().commit(str(i)) for i in range(2)]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "graph.chrono"
+            cg.save(versions[0], path)
+            done = threading.Event()
+
+            def write(s: cg.Snapshot) -> None:
+                for _ in range(100):
+                    cg.save(s, path)
+
+            def read() -> int:
+                loads = 0
+                while not done.is_set() or not loads:
+                    self.assertIn(cg.load(path).message, ("0", "1"))
+                    loads += 1
+                return loads
+
+            with ThreadPoolExecutor(5) as pool:
+                readers = [pool.submit(read) for _ in range(3)]
+                writers = [pool.submit(write, s) for s in versions]
+                try:
+                    for writer in writers:
+                        writer.result()
+                finally:
+                    done.set()
+                for reader in readers:
+                    self.assertGreater(reader.result(), 0)
+            self.assertEqual(os.listdir(tmp), ["graph.chrono"])
+
+    def test_save_and_load_wait_while_a_file_is_in_use(self) -> None:
+        # As on Windows, where no file is replaced while it is open, or opened while it is replaced.
+        s = sample()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "graph.chrono"
+            cg.save(s, path)
+            free, denied = threading.Event(), threading.Semaphore(0)
+
+            def when_free(use: Callable[..., Any]) -> Callable[..., Any]:
+                def run(*args: Any) -> Any:
+                    if free.is_set():
+                        return use(*args)
+                    denied.release()
+                    raise PermissionError(13, "in use", str(path))
+
+                return run
+
+            calls: list[Callable[[], Any]] = [lambda: cg.save(s, path), lambda: cg.load(path)]
+            with (
+                mock.patch.object(_interop, "_BUSY", (PermissionError,)),
+                mock.patch.object(os, "replace", when_free(os.replace)),
+                mock.patch.object(Path, "read_bytes", when_free(Path.read_bytes)),
+                ThreadPoolExecutor(1) as pool,
+            ):
+                for call in calls:
+                    free.clear()
+                    waiting = pool.submit(call)
+                    try:
+                        for _ in range(3):
+                            self.assertTrue(denied.acquire(timeout=60))
+                        self.assertFalse(waiting.done())
+                    finally:
+                        free.set()
+                    waiting.result()
+
+                # Nobody is waited for where the right is missing for good, and for nobody for ever.
+                free.clear()
+                with mock.patch.object(_interop, "_PATIENCE", 3600.0):
+                    with self.assertRaises(PermissionError):
+                        cg.save(s, Path(tmp) / "new")
+                    with self.assertRaises(PermissionError):
+                        cg.save(s, tmp)
+                    path.chmod(0o444)
+                    try:
+                        for call in calls:
+                            with self.assertRaises(PermissionError):
+                                call()
+                    finally:
+                        path.chmod(0o644)
+                    with self.assertRaises(cg.ComputationCancelledError), cg.cancellation(timeout=0.05):
+                        cg.load(path)
+                with mock.patch.object(_interop, "_PATIENCE", 0.05):
+                    for call in calls:
+                        with self.assertRaises(PermissionError):
+                            call()
+            self.assertEqual(os.listdir(tmp), ["graph.chrono"])
 
     def test_only_a_snapshot_can_replace_a_file(self) -> None:
         class Duck:
