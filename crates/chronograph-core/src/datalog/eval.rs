@@ -1561,12 +1561,13 @@ fn update_aggregate(
     }
     let info = &prog.rels[agg.rel];
     for (g, v) in values {
+        charge(env.c, env.limits, 1)?;
         let was = group_value(&old.rels[agg.rel], &g);
         if was == v {
             continue;
         }
-        charge(env.c, env.limits, 1)?;
         if let Some(w) = was {
+            charge(env.c, env.limits, 1)?;
             let mut t = g.clone();
             t.push(w);
             new.rels[agg.rel].remove(info, &t, &mut env.c.copies);
@@ -1574,6 +1575,7 @@ fn update_aggregate(
             env.c.deleted += 1;
         }
         if let Some(v) = v {
+            charge(env.c, env.limits, 1)?;
             let mut t = g;
             t.push(v);
             new.rels[agg.rel].insert(info, &t, 1, &mut env.c.copies);

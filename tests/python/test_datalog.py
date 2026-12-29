@@ -165,6 +165,40 @@ def check_explanation(d: cg.Datalog, s: cg.Snapshot, steps: list[DatalogStep]) -
 
 
 class DatalogTest(unittest.TestCase):
+    def test_history_cut_is_not_an_empty_commit(self) -> None:
+        g = cg.Graph()
+        p = 'r(X) :- node(X), !node("z").'
+        d = cg.datalog(g.commit(), p, policy="dynamic", max_work=5)
+        for x in "ab":
+            g.add_node(x)
+            d = d.at(g.commit())
+        cut = d.snapshot.without_history()
+        empty = cut.branch().commit()
+        for index in (d, d.with_policy("conservative")):
+            moved = index.at(cut)
+            self.assertEqual(moved.relation("r"), [("a",), ("b",)])
+            self.assertEqual(moved.mode, "incremental")
+            for key in ("work", "version_steps", "copied_blocks"):
+                self.assertEqual(moved.stats[key], 0)
+        step = cg.datalog(cut, p, policy="conservative").at(empty)
+        self.assertEqual((step.mode, step.stats["version_steps"]), ("rebuild", 1))
+
+    def test_aggregate_work_counts_the_probe_and_both_writes(self) -> None:
+        g = cg.Graph()
+        g.add_node("a")
+        s = g.commit()
+        g.add_nodes(["b", "c"])
+        t = g.commit()
+        p = "r(N) :- N = min 1 : { node(_) }."
+        with self.assertRaises(cg.LimitExceededError):
+            cg.datalog(s, p, policy="dynamic", max_work=5).at(t)
+        same = cg.datalog(s, p, policy="dynamic", max_work=6).at(t)
+        self.assertEqual(same.stats["work"], 2 + 3 + 1)
+        changed = cg.datalog(s, p.replace("min 1", "count"), policy="dynamic").at(t)
+        self.assertEqual(changed.relation("r"), [(3,)])
+        # Two writes in the group and two in r, with two scans of the changed group.
+        self.assertEqual(changed.stats["work"], 6 + 2 + 2 + 2)
+
     def test_conservative_rebuild_names_the_smallest_removed_label(self) -> None:
         for labels in (["Zed", "Alpha"], ["Alpha", "Zed"]):
             g = cg.Graph()
