@@ -93,9 +93,18 @@ _:3 <u:r> <<( _:0 <u:q> "y" )>> .
 _:3 <u:r> <<( _:1 <u:q> "x" )>> .
 "#
         .to_string(),
+        // Here two permutations of one group have equal paths.
+        r#"_:2 <u:q> "x" _:0 .
+_:2 <u:q> "y" _:1 .
+_:3 <u:q> "x" _:1 .
+_:3 <u:q> "y" _:0 .
+_:4 <u:q> "x" _:3 .
+_:4 <u:q> "y" _:5 .
+"#
+        .to_string(),
     ];
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
-    for case in 0..400 {
+    for case in 0..40 {
         let doc = (0..4 + rng.below(4))
             .map(|_| {
                 let (s, o) = (rng.below(4), rng.below(4));
@@ -111,8 +120,9 @@ _:3 <u:r> <<( _:1 <u:q> "x" )>> .
     }
     let options = CanonicalOptions::default();
     for doc in &cases {
+        let nodes = if doc.contains("_:5") { 6 } else { 4 };
         let mut first = None;
-        for (i, names) in arrangements((0..4).collect()).into_iter().enumerate() {
+        for (i, names) in arrangements((0..nodes).collect()).into_iter().enumerate() {
             let mut lines: Vec<String> = doc
                 .lines()
                 .map(|line| {

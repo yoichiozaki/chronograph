@@ -87,8 +87,7 @@ pub const DEFAULT_WORK_PER_BLANK_NODE: u64 = 1_000;
 /// The default work limit for a dataset with `blank_nodes` blank nodes:
 /// [`DEFAULT_WORK_BASE`] + [`DEFAULT_WORK_PER_BLANK_NODE`] × `blank_nodes`. Work is counted
 /// in Hash N-Degree Quads calls, the related blank nodes they hash, the permutations they
-/// examine (one unit per permutation and per node in it), the identifiers copied for them and
-/// the blank nodes in the quads that are compared where hashes are equal;
+/// examine (one unit per permutation and per node in it) and the identifiers copied for them;
 /// blank nodes that their first-degree hashes tell apart need none. A unit takes a few hundred
 /// nanoseconds in an optimized build, so the base stops a poison dataset within about half a
 /// second.
@@ -427,20 +426,15 @@ impl<'q> State<'q> {
     }
 
     /// The quads that mention a node `issuer` has numbered from `first` on, sorted, each as its
-    /// shape and the numbers of its blank nodes. All of these must be numbered. Charges one unit
-    /// per blank node in the quads.
-    fn numbered_quads(
-        &self,
-        issuer: &TempIssuer,
-        first: usize,
-        budget: &mut Budget,
-    ) -> Result<Vec<usize>> {
+    /// shape and the numbers of its blank nodes. All of these must be numbered. This needs no
+    /// charge: Hash N-Degree Quads has paid for the same quads when it numbered the nodes.
+    fn numbered_quads(&self, issuer: &TempIssuer, first: usize) -> Vec<usize> {
         let shapes = self.shapes();
         let mut quads = Vec::new();
         for &node in &issuer.issued[first..] {
             for &qi in &self.mentions[node] {
                 let occurrences = &self.occurrences[qi];
-                budget.charge(occurrences.len() as u64)?;
+                cancel::poll_by(occurrences.len());
                 let numbers: Vec<usize> = occurrences
                     .iter()
                     .map(|occ| {
@@ -459,7 +453,7 @@ impl<'q> State<'q> {
             all.push(shape);
             all.extend(numbers);
         }
-        Ok(all)
+        all
     }
 
     /// Starts Hash N-Degree Quads for `id` with `issuer` (steps 1–3). Charges one unit for the
@@ -617,10 +611,10 @@ impl<'q> State<'q> {
                 && f.path == *path
             {
                 let first = f.issuer.issued.len();
-                let quads = self.numbered_quads(&f.copy, first, budget)?;
+                let quads = self.numbered_quads(&f.copy, first);
                 let chosen = match f.chosen_quads.take() {
                     Some(chosen) => chosen,
-                    None => self.numbered_quads(issuer, first, budget)?,
+                    None => self.numbered_quads(issuer, first),
                 };
                 if quads < chosen {
                     *issuer = std::mem::take(&mut f.copy);
@@ -681,7 +675,7 @@ impl<'q> State<'q> {
                 let begin = ranked.len();
                 for (_, issuer) in equal {
                     let quads = if equal.len() > 1 {
-                        self.numbered_quads(issuer, 0, budget)?
+                        self.numbered_quads(issuer, 0)
                     } else {
                         Vec::new()
                     };
