@@ -1073,6 +1073,33 @@ Versioned knowledge graphs, live queries and exact optimization
     identifiers minted by several operations of one request were the same.
   - `IRI("x")` was resolved against the last `BASE` of the request; it uses the one in effect for
     its own operation, like `<x>`.
+- **Cypher** ([docs](docs/query.md)): after `DISTINCT` or an aggregation, `ORDER BY` and `WHERE` could read the wrong
+  column if one has the name of a variable that another item returns. `EXISTS { }` may use the names of variables that
+  are gone after that (#752).
+- **Change sets of a multigraph** can be composed by their parallel edges: `Diff.then(..., multigraph=True)`, in Rust
+  `GraphDiff::then_multigraph`. Without that, a change set with projected edges and one of parallel edges alone could
+  leave an edge that no longer exists. Long compositions can be cancelled (#760).
+- **Tours, swaps and generators**: `two_opt` also moves the first node, and threshold accepting compares exact costs.
+  `connected_double_edge_swap` says that a graph is not connected also if it has fewer than two edges. Reference graphs
+  without attempts and grids without nodes return at once. `planted_partition_graph` always checks both probabilities, and
+  `circulant_graph` takes negative offsets in Python and WebAssembly, as NetworkX does (#777).
+- **Numerical results**: `fiedler_vector` and `spectral_ordering` begin with the first coordinate that is not zero within
+  the rounding errors, not within a fixed threshold. `katz_centrality` no longer overflows on the way to a finite result,
+  `numeric_assortativity_coefficient` subtracts integers exactly, `neighborhood_function` never falls, and
+  `number_of_spanning_trees` refuses every count above the largest float. Extreme scales and rotations of layouts keep the
+  nodes apart (#778).
+- **Flows, matchings and temporal paths**: two capacities of one undirected edge are an error however its ends are written.
+  `maximum_flow` visits neighbors in the order of their IDs, and every phase of the bipartite matching takes shortest paths,
+  so another one of several best results can come out. The smallest node is always on top in an automatic bipartition.
+  Durations are checked also where there are no times (#780).
+- **PageRank index**: the order of the work depends on the IDs only, the counters are as documented after a rebuild, too, and
+  a step that changes no node and no edge keeps every bit (#762).
+- **Depth-first searches** (`dfs`, strongly connected components, bridges, articulation points, dominators) keep their place
+  in each list of neighbors instead of looking it up for every neighbor (#764).
+- **GPU**: on graphs of 4,294,901,761 nodes and more, spare workgroups ran on the first nodes again (#776).
+- **New in 0.5 and corrected before its release**: which literals differ where `owl:differentFrom` has another name (#754);
+  conflicts of greedy repairs are minimal, and a taxonomy has no terms of RDF, RDFS, OWL and XSD (#755); linear programs and
+  flow networks beyond the limits of their positions are errors (#761).
 
 ## 0.4.0 — unreleased
 
