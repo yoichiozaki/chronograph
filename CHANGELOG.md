@@ -422,7 +422,7 @@ Versioned knowledge graphs, live queries and exact optimization
   `merge` compare and merge RDF documents and snapshot files by what they say, and three lines of configuration make Git use
   them. Two branches that add something at one place are merged, a new order is no change, `--shapes` makes a violation that
   only the merge has a conflict, and the text that people have written stays as far as it says the merge.
-- **Verification in 0.5**: 314 new mutation controls (366 in all), each caught by a named test, and
+- **Verification in 0.5**: 318 new mutation controls (370 in all), each caught by a named test, and
   a check in the quick profile that every one of them still applies to the sources; a time limit for every
   step, which ends all its processes and keeps its output;
   the W3C RDF, RDFC-1.0, SHACL and SPARQL test suites and an openCypher TCK subset vendored with
@@ -892,7 +892,12 @@ Versioned knowledge graphs, live queries and exact optimization
 - Operations of several steps that fail leave no IDs in the lineage. A SPARQL Update request whose
   later operation failed kept every ID of the earlier ones, and a rejected `amend` those of its
   correction, which cost memory and handles for the life of the lineage and changed the work of
-  later index updates ([semantics](docs/semantics.md#memory-retention); #294, #370).
+  later index updates ([semantics](docs/semantics.md#memory-retention); #294, #370). The same holds for a document
+  whose load into an empty workspace is cancelled (#759).
+- `edge_history` of a node that a transaction on another branch has just added answers `[]`, also while that
+  transaction fails and takes the node back; a thread that asked in that moment got an internal error (#759).
+- Rust: `set_node_attrs` and `set_edge_attrs` ask every item once for its strings, also for the error about a
+  duplicate, which could name another one if an `AsRef` changed its answer (#759).
 - Dynamic `connectivity` and `strong_components` updates search for another way around a removed
   edge from its cheaper end. For an edge between a hub and a leaf they could read the whole list of
   the hub, and then rebuild, where two entries are enough (#295).

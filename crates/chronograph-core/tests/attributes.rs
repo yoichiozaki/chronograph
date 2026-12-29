@@ -459,6 +459,47 @@ fn attribute_edits_validate_and_are_atomic() {
     assert!(diff(&before, &w.commit("unchanged")).unwrap().is_empty());
 }
 
+/// Something that is another text whenever it is asked.
+struct Text(std::cell::Cell<usize>, [&'static str; 2]);
+
+impl AsRef<str> for Text {
+    fn as_ref(&self) -> &str {
+        self.1[self.0.replace(1)]
+    }
+}
+
+#[test]
+fn a_batch_asks_every_name_once_also_for_an_error() {
+    let text = |first, then| Text(std::cell::Cell::new(0), [first, then]);
+    let mut g = Graph::undirected();
+    g.add_nodes(["a", "b", "c"]).unwrap();
+    g.add_edge("a", "b", 1).unwrap();
+    let items = [1, 2].map(|x| (text("a", "c"), text("k", "other"), Value::Int(x)));
+    assert_eq!(
+        g.set_node_attrs(items),
+        Err(Error::DuplicateAttribute {
+            target: AttrTarget::Node("a".into()),
+            key: "k".into()
+        })
+    );
+    let ends = [("a", "b"), ("b", "a")];
+    let items = ends.map(|(u, v)| {
+        (
+            text(u, "c"),
+            text(v, "c"),
+            text("k", "other"),
+            Value::Int(1),
+        )
+    });
+    assert_eq!(
+        g.set_edge_attrs(items),
+        Err(Error::DuplicateAttribute {
+            target: AttrTarget::Edge("b".into(), "a".into()),
+            key: "k".into()
+        })
+    );
+}
+
 #[test]
 fn removal_drops_attributes_and_readding_does_not_restore_them() {
     let mut g = Graph::directed();

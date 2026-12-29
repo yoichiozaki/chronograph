@@ -4,7 +4,8 @@ Notation: `n` nodes and `m` logical edges in the version at hand, `N` the lineag
 (distinct IDs ever interned; `N ≥ n`), `bound` one past the largest handle the version's history
 stored (`n ≤ bound ≤ N`), `d(x)` the degree of `x`, `W = 32` the trie fanout and `h = ⌈log_32 N⌉`
 the trie height (within one level for the node trie, whose leaves hold 8 entries). Costs exclude
-converting results to Python objects.
+converting results to Python objects. A term `bound` or `N` is for arrays with a slot for each handle:
+it is about `n`, unless the version has only a small part of the nodes that its lineage has seen before.
 
 Other libraries have algorithms that follow changes as well. Which ones, and what differs, is
 [on the page about other tools](alternatives.md#a-stream-of-changes).
@@ -45,7 +46,9 @@ immutable **blocks** of 16 to 64 entries ([decision 63](decisions.md)).
 - **A version that comes as a whole** (`Snapshot.from_bytes`, `rdf.parse`, `rdf.load_into` for a
   workspace without nodes) is written from the leaves up, in one pass over its nodes, edges and
   attributes in ID order: `O(n + m)`, without a lookup, search or sort per edge. A new lineage gives
-  the nodes their handles in that order, so its table of ID ranks is known from the start. The tries
+  the nodes their handles in that order, so its table of ID ranks is known from the start. Where other
+  branches have interned the IDs in another order, the nodes and the edges with attributes are sorted
+  by their handles in addition. The tries
   and buckets are those that the edits would have made. Equal attribute maps of the source become
   one allocation, as far as that shows without a search: per predicate in RDF, among the last
   maps read in a file, per key and weight in `add_parallel_edges`. A document for a workspace that
@@ -537,7 +540,7 @@ otherwise searches forward from `u` through components whose labels lie between 
 Builds use the degree-ordered "forward" algorithm (each triangle found once from its smallest vertex
 by intersecting forward lists after orienting edges from smaller to larger `(degree, ID)`; one
 pass over the adjacency builds the lists, and only they are intersected, each at most `√(2m)` long):
-`O(n + m^{3/2})`, and `O(n + m)` on a star. Inserting or removing an edge `{u, v}` creates or
+`O(bound + m^{3/2})`, and `O(bound + m)` on a star. Inserting or removing an edge `{u, v}` creates or
 destroys exactly the triangles `{u, v, w}` for the common neighbors `w` of `u` and `v` in the graph
 "previous version, minus the removals processed so far, plus the insertions processed so far"; edges
 of one batch are processed one at a time against that graph, so a triangle formed by several new
@@ -555,7 +558,7 @@ such that every node has at most `core` neighbors after it. Lemma 5.1 of that pa
 `deg⁺(v)` counts the neighbors after `v`. Builds peel a node of minimum remaining degree at every
 step (smallest-last order, which is the paper's "small `deg⁺` first" heuristic): the running
 maximum of the removed degrees is the core number, the removal order is a k-order and each node's
-remaining degree when removed is its `deg⁺`. `O(n + m)` with a bucket queue, which holds the nodes
+remaining degree when removed is its `deg⁺`. `O(bound + m)` with a bucket queue, which holds the nodes
 of one degree in ID order at first.
 
 Each node's entry (core number, `deg⁺`, a `u64` position label inside its level, and the previous
@@ -656,8 +659,8 @@ by `(weight, smaller endpoint ID, larger endpoint ID)`. No two edges are equal i
 the minimum spanning forest `F(G)` is unique, and every update below changes `F` exactly as the
 graph changes; the result always equals a fresh build. Each tree is rooted and every node stores
 its parent and the weight of the edge to it in a persistent trie; builds root each tree at the
-middle of one of its longest paths (three breadth-first searches over the forest after
-Kruskal's `O(m log m)`), which is also the order the index visits trees in: by smallest ID.
+middle of one of its longest paths (three breadth-first searches over the forest, `O(bound)`, after
+Kruskal's `O(m log m)`), and the index visits the trees by their smallest ID.
 
 An update applies the net changes of the version path (the conservative policy: the insertions and
 non-increasing weights of every commit) as a sequence of single-edge changes, keeping `F` equal to

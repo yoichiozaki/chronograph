@@ -1845,6 +1845,29 @@ fn a_failed_transaction_takes_back_a_filled_version() {
 }
 
 #[test]
+fn a_history_does_not_need_the_name_of_what_a_transaction_has_taken_back() {
+    let mut g = Graph::undirected();
+    g.add_nodes(["u", "v"]).unwrap();
+    g.add_edge("u", "v", 3).unwrap();
+    let s = g.commit("");
+    let symbols = &s.inner.lineage.symbols;
+    // A reader has looked the handle up while the transaction ran, and goes on when that has failed.
+    let mut looked_up = None;
+    let failed = s.branch().transaction(|g| {
+        g.add_node("tmp")?;
+        looked_up = symbols.lookup("tmp");
+        g.add_node("u")
+    });
+    assert_eq!(failed, Err(Error::NodeExists("u".into())));
+    let (u, tmp) = (symbols.lookup("u").unwrap(), looked_up.unwrap());
+    assert_eq!(symbols.lookup("tmp"), None);
+    for (a, b) in [(u, tmp), (tmp, u), (tmp, tmp)] {
+        assert_eq!(s.history_of_edge(a, b), []);
+    }
+    assert_eq!(s.edge_history("v", "u").len(), 1);
+}
+
+#[test]
 fn composite_edits_move_only_the_keys_they_touch_into_the_pending_set() {
     use crate::graph::work::{PENDING_ENTRIES_MOVED as MOVED, take};
     // Each edit touches two keys (a node or an edge, and one attribute); the work stays linear

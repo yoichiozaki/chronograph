@@ -741,16 +741,10 @@ impl SpanningForest {
                 mark[x as usize] = false;
             }
         };
-        // Trees are visited from their smallest ID, so the rooting does not depend on handles.
-        let mut by_rank = vec![NO_HANDLE; ranks.len()];
-        for h in 0..n {
-            if state.contains(h as Handle) {
-                by_rank[ranks[h] as usize] = h as Handle;
-            }
-        }
         let mut links = vec![Link::vacant(); n];
         let mut order = Vec::new();
-        for &s in by_rank.iter().filter(|&&h| h != NO_HANDLE) {
+        // Trees are visited from their smallest ID, so the rooting does not depend on handles.
+        for s in snapshot.nodes_by_id() {
             if !links[s as usize].is_vacant() {
                 continue;
             }
