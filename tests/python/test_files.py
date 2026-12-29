@@ -159,6 +159,28 @@ class Files(unittest.TestCase):
         _, message = run("merge", "--union", *files, status=129)
         self.assertIn("--union is for RDF", message)
 
+    def test_a_merged_snapshot_file_keeps_message_and_timestamp(self) -> None:
+        def version(message: str, timestamp: int | None, *nodes: str) -> bytes:
+            g = cg.Graph()
+            g.add_nodes(nodes)
+            return g.commit(message, timestamp=timestamp).to_bytes()
+
+        base = version("base", 100, "a")
+        for name, ours, other in (
+            ("theirs is the base", version("ours", 200, "a", "b"), base),
+            ("ours is the base", base, version("theirs", 200, "a", "c")),
+            ("both changed", version("ours", 200, "a", "b"), version("theirs", 300, "a", "c")),
+            ("before the base, as in a rebase", version("ours", 50, "a", "b"), version("theirs", 60, "a", "c")),
+            ("no timestamp", version("ours", None, "a", "b"), version("theirs", 200, "a", "c")),
+        ):
+            for before in (base, b""):
+                with self.subTest(name, empty=not before):
+                    files = [self.write(*file) for file in (("ours", ours), ("base", before), ("theirs", other))]
+                    run("merge", *files)
+                    result, mine, new = cg.load(files[0]), cg.Snapshot.from_bytes(ours), cg.Snapshot.from_bytes(other)
+                    self.assertEqual((result.message, result.timestamp), (mine.message, mine.timestamp))
+                    self.assertEqual(set(result.nodes()), {*mine.nodes(), *new.nodes()})
+
     def test_a_merge_with_an_empty_base(self) -> None:
         """What Git gives for a file that both sides have added."""
         g = cg.Graph(directed=False)

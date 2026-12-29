@@ -267,9 +267,10 @@ def _merge_snapshots(ours: Document, base: Document, theirs: Document, favor: Fa
     if favor == "union":
         raise cg.InvalidValueError("--union is for RDF, where a property can have several values")
     kind = _graph(ours, None)
-    empty = cg.Graph(directed=kind.directed, multigraph=kind.multigraph).commit().to_bytes()
-    # A file that both sides have added comes with an empty base.
-    root = _graph(base if base.data else Document(base.name, empty, _SNAPSHOT), None)
+    # The versions to merge have no timestamps: in a rebase, the base can be later than ours. A file that both
+    # sides have added comes with an empty base.
+    empty = cg.Graph(directed=kind.directed, multigraph=kind.multigraph).commit()
+    root = _graph(base, None, empty) if base.data else empty
     left, right = _graph(ours, None, root), _graph(theirs, None, root)
     conflicts: list[str] = []
 
@@ -278,7 +279,8 @@ def _merge_snapshots(ours: Document, base: Document, theirs: Document, favor: Fa
             conflicts.append(_described(conflict))
         return "theirs" if favor == "theirs" else "ours"
 
-    return Merged(cg.merge(left, right, kind.message, resolve=settle).to_bytes(), conflicts)
+    merged = cg.merge(left, right, kind.message, timestamp=kind.timestamp, resolve=settle)
+    return Merged(merged.to_bytes(), conflicts)
 
 
 def _described(conflict: cg.Conflict) -> str:

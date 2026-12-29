@@ -260,6 +260,65 @@ class EdgeLists(unittest.TestCase):
                 ):
                     cg.from_edges(rows(last), multigraph=multigraph)
 
+    def test_only_sequences_are_edges(self) -> None:
+        class Pair(Sequence[str]):
+            def __len__(self) -> int:
+                return 2
+
+            def __getitem__(self, i: Any) -> Any:
+                return "ab"[i]
+
+        wrong: list[Any] = ["ab", b"ab", {"a": 1, "b": 2}, {"a", "b"}, iter("ab"), 5]
+        for multigraph in (False, True):
+            for item in wrong:
+                message = f"^edges must be .* quadruples, got {type(item).__name__}$"
+                with self.subTest(item=item, multigraph=multigraph), self.assertRaisesRegex(TypeError, message):
+                    cg.from_edges([item], multigraph=multigraph)
+            self.assertEqual(cg.from_edges([Pair()], multigraph=multigraph).edges(), [("a", "b", 1)])
+
+    def test_the_first_wrong_item_is_reported(self) -> None:
+        """The oracle is the shortest beginning of the input that is an error."""
+        items: list[Any] = [
+            ("a", "b", 1, {"k": 1}),
+            ("a", "b", 1),  # wrong after the one before, in a simple graph
+            ("c", "d", -1),
+            ("c", "e", 2**64),
+            ("c", "f", 1, 12345),
+            ("c", "g", 1, {"k": {1}}),
+            ("c", "h", 1, {"k": float("nan")}),
+            ("c", ""),
+            ("c", 5),
+            ("c",),
+            "cd",
+        ]
+
+        def outcome(edges: Sequence[Any], multigraph: bool) -> tuple[type, str] | None:
+            try:
+                cg.from_edges(edges, multigraph=multigraph)
+            except Exception as exc:
+                return type(exc), str(exc)
+            return None
+
+        self.assertEqual(outcome([("a", "b", 1, 12345), ("c", "d", -1)], False), outcome([("a", "b", 1, 12345)], False))
+        for multigraph in (False, True):
+            for edges in itertools.permutations(items, 3):
+                with self.subTest(edges=edges, multigraph=multigraph):
+                    beginnings = (outcome(edges[:n], multigraph) for n in (1, 2, 3))
+                    self.assertEqual(outcome(edges, multigraph), next(filter(None, beginnings), None))
+
+    def test_a_default_weight_is_checked_before_the_input_is_read(self) -> None:
+        wrong: list[tuple[Any, type[Exception]]] = [
+            ("bad", TypeError),
+            (True, TypeError),
+            (-1, cg.InvalidWeightError),
+            (2**64, cg.LimitExceededError),
+        ]
+        edges = iter([("a", "b", 1)])
+        for default, error in wrong:
+            with self.subTest(default=default), self.assertRaises(error):
+                cg.from_edges(edges, default_weight=default)
+        self.assertEqual(cg.from_edges(edges).edges(), [("a", "b", 1)])
+
     def test_a_wrong_message_does_not_use_up_the_input(self) -> None:
         edges, nodes = iter([("a", "b"), ("b", "c")]), iter(["z"])
         wrong: Any = 3
@@ -501,8 +560,11 @@ class NetworkX(unittest.TestCase):
             if REQUIRE_NUMPY:
                 self.fail("numpy is required (CHRONOGRAPH_REQUIRE_NUMPY=1) but not installed")
             self.skipTest("numpy is not installed")
-        # NumPy integers are accepted at run time (default_weight is typed int).
-        valid: list[tuple[Any, int]] = [(np.int64(7), 7), (np.uint64(2**64 - 1), 2**64 - 1), (np.uint8(0), 0)]
+        valid: list[tuple[np.integer[Any], int]] = [
+            (np.int64(7), 7),
+            (np.uint64(2**64 - 1), 2**64 - 1),
+            (np.uint8(0), 0),
+        ]
         invalid: list[tuple[Any, type[Exception]]] = [
             (np.int64(-1), cg.InvalidWeightError),
             (np.bool_(True), TypeError),
@@ -519,11 +581,9 @@ class NetworkX(unittest.TestCase):
                         s = cg.from_networkx(g, weight=weight, default_weight=default)
                         self.assertEqual(s.edges(), [("a", "b", expected)])
                     for bad, error in invalid:
-                        with self.assertRaises(error):
-                            cg.from_networkx(g, weight=weight, default_weight=bad)
-                    # A default that no edge uses is not checked.
-                    unused: Any = np.int64(-1)
-                    self.assertEqual(cg.from_networkx(kind(), weight=weight, default_weight=unused).edge_count, 0)
+                        for graph in (g, kind()):  # also where no edge uses it
+                            with self.assertRaises(error):
+                                cg.from_networkx(graph, weight=weight, default_weight=bad)
 
         flag: Any = np.bool_(True)  # as the native functions take one
         s = cg.from_networkx(nx.DiGraph([("a", "b", {"fare": 3})]), attributes=flag)
