@@ -723,20 +723,6 @@ pub(crate) fn attrs_map(attrs: Option<&Attrs>) -> V {
     )
 }
 
-/// Whether `x op ...` has the value `x` whatever comes after: `false AND ...`, `true OR ...`. An
-/// error if a logical operator cannot take `x`.
-pub(crate) fn decides(op: BinOp, x: &V) -> Result<bool> {
-    Ok(match op {
-        BinOp::And => truth(x, "AND")? == Some(false),
-        BinOp::Or => truth(x, "OR")? == Some(true),
-        BinOp::Xor => {
-            truth(x, "XOR")?;
-            false
-        }
-        _ => false,
-    })
-}
-
 /// `x op y`.
 #[inline(never)]
 pub(crate) fn combined(op: BinOp, x: V, y: V) -> Result<V> {

@@ -92,7 +92,10 @@ impl Reads {
             weights: false,
             degrees: false,
         };
-        let queries = stmt.parts.iter().chain(&stmt.subqueries);
+        let queries = stmt
+            .parts
+            .iter()
+            .chain(stmt.subqueries.iter().map(AsRef::as_ref));
         for clause in queries.flat_map(|q| &q.clauses) {
             match &clause.kind {
                 ClauseKind::Match {

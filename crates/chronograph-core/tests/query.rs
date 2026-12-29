@@ -1638,6 +1638,7 @@ fn cypher_repeated_exists_orders_by_the_distinct_item() {
         let snap = random_graph(seed);
         for item in [
             "EXISTS { MATCH (a)-->(b) }",
+            "EXISTS { MATCH (n) WHERE n = a }",
             "NOT EXISTS { MATCH (b)-->(a) }",
             "a.x",
         ] {
@@ -1694,7 +1695,7 @@ fn cypher_float_literals_must_be_finite() {
 
 #[test]
 fn cypher_empty_hop_ranges_match_nothing() {
-    let snap = random_graph(1);
+    let snap = one_edge();
     for range in ["3..1", "2..1", "1..0", "..0"] {
         assert!(
             run(&snap, &format!("MATCH (a)-[*{range}]->(b) RETURN a"))
@@ -1706,7 +1707,7 @@ fn cypher_empty_hop_ranges_match_nothing() {
 
 #[test]
 fn cypher_two_arrowheads_match_either_direction() {
-    let snap = random_graph(1);
+    let snap = one_edge();
     for rel in ["<-->", "<-[e]->", "<-[*1..2]->"] {
         let q = |r: &str| run(&snap, &format!("MATCH (a){r}(b) RETURN a, b ORDER BY a, b")).rows;
         assert_eq!(q(rel), q(&rel[1..rel.len() - 1]));
@@ -1759,7 +1760,7 @@ fn cypher_logical_operators_check_both_operands() {
 fn cypher_relationship_variables_reject_booleans() {
     assert!(matches!(
         query(
-            &random_graph(1),
+            &one_edge(),
             "WITH true AS r MATCH ()-[r]-() RETURN r",
             &BTreeMap::new()
         ),
@@ -1790,11 +1791,11 @@ fn syntax_and_runtime_errors() {
     let syntax = [
         ("MATCH (a RETURN a", 9),
         ("RETURN 'abc", 7),
-        ("MATCH (a)<-[e]->(b) RETURN a", 16),
+        ("MATCH (a)<-[e]->>(b) RETURN a", 16),
         ("CREATE (a) RETURN a", 0),
         ("MATCH (a) RETURN a LIMIT", 24),
         ("RETURN 1 +", 10),
-        ("MATCH (a)-[*3..1]->(b) RETURN a", 12),
+        ("MATCH (a)-[*-3..1]->(b) RETURN a", 12),
         ("RETURN 99999999999999999999", 7),
         ("RETURN $", 7),
         ("RETURN 1 ;; 2", 9),

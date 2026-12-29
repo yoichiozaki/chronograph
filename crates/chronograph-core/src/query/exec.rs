@@ -786,7 +786,7 @@ impl<'q> Planner<'q, '_> {
         let known = |v: &str| locals.contains(&v) || visible.has(v);
         match e {
             Expr::Var(v) if !known(v) => Err(visible.unknown(v)),
-            Expr::Exists(k) => self.note_subquery(*k, visible, locals),
+            Expr::Exists(k, _) => self.note_subquery(k.0, visible, locals),
             _ => {
                 let aggregate = matches!(e, Expr::Call { name, .. } if is_aggregate(name));
                 let visible = Names {
@@ -807,7 +807,7 @@ impl<'q> Planner<'q, '_> {
     /// [`Names::outer`]); a pattern predicate may not introduce others.
     #[inline(never)]
     fn note_subquery(&mut self, k: usize, visible: Names<'_>, locals: &[&str]) -> Result<()> {
-        let names = mentioned(&self.stmt.subqueries[k].clauses, &self.stmt.subqueries);
+        let names = mentioned(&self.stmt.subqueries[k].clauses);
         if self.stmt.predicates[k]
             && let Some(v) = names.iter().find(|v| visible.outer(v, locals).is_none())
         {
@@ -1008,19 +1008,20 @@ impl<'q> Planner<'q, '_> {
         };
         let mut order = Vec::with_capacity(p.order.len());
         for (e, desc) in &p.order {
-            self.check_names(e, visible)?;
-            if !aggregating && has_aggregate(e) {
+            // A repeated EXISTS reads the column, not a new subquery in the narrower scope.
+            let e = if projected {
+                to_columns(e, &readable)
+            } else {
+                e.clone()
+            };
+            self.check_names(&e, visible)?;
+            if !aggregating && has_aggregate(&e) {
                 return Err(err(format!(
                     "ORDER BY can use aggregates only when a {clause} item aggregates"
                 )));
             }
-            if !projected {
-                order.push((e.clone(), *desc));
-                continue;
-            }
-            let e = to_columns(e, &readable);
             let column = |v: &str| columns.contains(v);
-            if let Some(v) = ungrouped(&e, &[], &column, &self.imports) {
+            if projected && let Some(v) = ungrouped(&e, &[], &column, &self.imports) {
                 return Err(err(format!(
                     "after {} ORDER BY can only use the returned columns (or expressions \
                      equal to {clause} items), and `{v}` is not one",

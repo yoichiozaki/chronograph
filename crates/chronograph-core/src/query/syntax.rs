@@ -11,6 +11,7 @@ use crate::attrs::Value;
 use crate::cancel::poll;
 use crate::error::{Error, Result};
 use crate::rdf::lex::hex_digits;
+use std::sync::Arc;
 
 /// The most levels that a statement may nest, and that lists and maps it builds may nest: a
 /// parenthesis, a list, a map, an index, the arguments of a call, `CASE`, a comprehension, a
@@ -26,7 +27,7 @@ pub(crate) struct Statement {
     pub(crate) union_all: bool,
     /// The bodies of `EXISTS { ... }` subqueries and pattern predicates, referenced by
     /// [`Expr::Exists`].
-    pub(crate) subqueries: Vec<SingleQuery>,
+    pub(crate) subqueries: Vec<Arc<SingleQuery>>,
     /// For each subquery, whether it is a pattern predicate (`(a)-->(b)` in `WHERE`, or
     /// `exists((a)-->(b))`), which can only test a pattern of bound variables, rather than
     /// `EXISTS { ... }`.
@@ -36,7 +37,7 @@ pub(crate) struct Statement {
 }
 
 /// A sequence of clauses.
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub(crate) struct SingleQuery {
     pub(crate) clauses: Vec<Clause>,
 }
@@ -48,7 +49,13 @@ pub(crate) struct Clause {
     pub(crate) kind: ClauseKind,
 }
 
-#[derive(Debug)]
+impl PartialEq for Clause {
+    fn eq(&self, other: &Self) -> bool {
+        self.kind == other.kind
+    }
+}
+
+#[derive(Debug, PartialEq)]
 pub(crate) enum ClauseKind {
     Match {
         optional: bool,
@@ -95,13 +102,13 @@ impl ClauseKind {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub(crate) struct Pattern {
     pub(crate) start: NodePat,
     pub(crate) steps: Vec<(RelPat, NodePat)>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub(crate) struct NodePat {
     pub(crate) var: Option<String>,
     /// All of these labels.
@@ -118,7 +125,7 @@ pub(crate) enum Dir {
     Both,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub(crate) struct RelPat {
     pub(crate) var: Option<String>,
     /// Any of these types.
@@ -131,7 +138,7 @@ pub(crate) struct RelPat {
 }
 
 /// The body of `WITH` and `RETURN`.
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub(crate) struct Projection {
     pub(crate) distinct: bool,
     /// `*`: every variable in scope (before the explicit items).
@@ -147,7 +154,7 @@ pub(crate) struct Projection {
 }
 
 /// One item of `SET` (also `ON CREATE SET` and `ON MATCH SET`).
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub(crate) enum SetItem {
     /// `target.key = value`.
     Property {
@@ -164,13 +171,13 @@ pub(crate) enum SetItem {
 }
 
 /// One item of `REMOVE`.
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub(crate) enum RemoveItem {
     Property { target: Expr, key: String },
     Labels { var: String, labels: Vec<String> },
 }
 
-/// The number of an `IN` among those of its statement. A copy of an expression has the same numbers,
+/// The number of an `IN` or subquery among those of its statement. A copy has the same numbers,
 /// and expressions that differ in nothing else are equal.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Nth(pub(crate) usize);
@@ -227,6 +234,7 @@ pub(crate) enum Expr {
     List(Vec<Expr>),
     Map(Vec<(String, Expr)>),
     Neg(Box<Expr>),
+    Pos(Box<Expr>),
     Not(Box<Expr>),
     /// Operators of one precedence, applied from left to right: `a + b - c`, `a OR b OR c`.
     Chain(Box<Expr>, Vec<(BinOp, Expr)>),
@@ -264,7 +272,7 @@ pub(crate) enum Expr {
     },
     /// Whether subquery `n` of the statement has a result (`EXISTS { ... }`, a pattern
     /// predicate or `exists(pattern)`).
-    Exists(usize),
+    Exists(Nth, Arc<SingleQuery>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -326,12 +334,20 @@ impl<'a> Lexer<'a> {
                 )
             } else if c == '`' {
                 lx.pos += 1;
-                let text = lx.take_while(|c| c != '`');
-                if lx.peek() != Some('`') {
-                    return Err(syntax_error("unterminated quoted name", start));
+                let mut text = String::new();
+                loop {
+                    text.push_str(lx.take_while(|c| c != '`'));
+                    if lx.peek() != Some('`') {
+                        return Err(syntax_error("unterminated quoted name", start));
+                    }
+                    lx.pos += 1;
+                    if lx.peek() != Some('`') {
+                        break;
+                    }
+                    text.push('`');
+                    lx.pos += 1;
                 }
-                lx.pos += 1;
-                Tok::Quoted(text.to_owned())
+                Tok::Quoted(text)
             } else if c == '\'' || c == '"' {
                 Tok::Str(lx.string(c)?)
             } else if c == '$' {
@@ -536,7 +552,7 @@ struct Parser<'a> {
     depth: usize,
     /// The deepest level within the operand being parsed, or parsed last.
     deepest: usize,
-    subqueries: Vec<SingleQuery>,
+    subqueries: Vec<Arc<SingleQuery>>,
     predicates: Vec<bool>,
     lists: usize,
 }
@@ -1273,16 +1289,12 @@ impl Parser<'_> {
                         _ => None,
                     }
                 };
-                let at = self.pos();
                 let low = bound(self);
                 let (min, max) = if self.eat("..") {
                     (low.unwrap_or(1), bound(self))
                 } else {
                     (low.unwrap_or(1), low)
                 };
-                if max.is_some_and(|m| m < min) {
-                    return Err(syntax_error("the maximum length is below the minimum", at));
-                }
                 hops = Some((min, max));
             }
             props = self.pattern_props()?;
@@ -1291,15 +1303,9 @@ impl Parser<'_> {
         self.expect("-")?;
         let right = self.eat(">");
         let dir = match (left, right) {
-            (true, true) => {
-                return Err(syntax_error(
-                    "a relationship pattern points in one direction or none",
-                    self.pos(),
-                ));
-            }
             (true, false) => Dir::In,
             (false, true) => Dir::Out,
-            (false, false) => Dir::Both,
+            (false, false) | (true, true) => Dir::Both,
         };
         Ok(RelPat {
             var,
@@ -1410,9 +1416,10 @@ impl Parser<'_> {
     /// Registers a subquery (`pattern`: see [`Statement::predicates`]) and returns the
     /// expression that tests it.
     fn subquery(&mut self, query: SingleQuery, pattern: bool) -> Expr {
-        self.subqueries.push(query);
+        let query = Arc::new(query);
+        self.subqueries.push(query.clone());
         self.predicates.push(pattern);
-        Expr::Exists(self.subqueries.len() - 1)
+        Expr::Exists(Nth(self.subqueries.len() - 1), query)
     }
 
     /// The predicate that tests `pattern`.
@@ -1592,21 +1599,28 @@ impl Parser<'_> {
     fn unary(&mut self) -> Result<Expr> {
         poll();
         let depth = self.depth;
-        let (negations, literal) = self.signs()?;
+        let start = self.i;
+        let literal = self.signs()?;
+        let signs = self.depth - depth;
         let atom = match literal {
             Some(value) => Expr::Lit(value),
             None => self.atom()?,
         };
         let e = self.postfix_of(atom)?;
         self.depth = depth;
-        Ok((0..negations).fold(e, |e, _| Expr::Neg(Box::new(e))))
+        Ok((start..start + signs).rev().fold(e, |e, i| {
+            if self.sym_at(i, "-") {
+                Expr::Neg(Box::new(e))
+            } else {
+                Expr::Pos(Box::new(e))
+            }
+        }))
     }
 
-    /// Signs, each a level of nesting: the number of negations, and the literal that the last one
+    /// Signs, each a level of nesting, and the literal that the last one
     /// negates (so that -9223372036854775808 is representable).
     #[inline(never)]
-    fn signs(&mut self) -> Result<(usize, Option<Value>)> {
-        let mut negations = 0;
+    fn signs(&mut self) -> Result<Option<Value>> {
         loop {
             if self.eat("-") {
                 let literal = match *self.tok() {
@@ -1617,11 +1631,10 @@ impl Parser<'_> {
                 };
                 if literal.is_some() {
                     self.i += 1;
-                    return Ok((negations, literal));
+                    return Ok(literal);
                 }
-                negations += 1;
             } else if !self.eat("+") {
-                return Ok((negations, None));
+                return Ok(None);
             }
             self.enter()?;
         }
@@ -1734,8 +1747,9 @@ impl Parser<'_> {
     /// A list, or a list comprehension (`[x IN list ...]` is one, as in openCypher).
     #[inline(never)]
     fn list(&mut self) -> Result<Expr> {
+        let end = self.closing[self.i];
         self.i += 1;
-        if self.key_at(self.i) && self.keyword_at(1, "in") {
+        if self.name_at(self.i) && self.keyword_at(1, "in") && !self.has_comma(self.i + 2, end) {
             let (var, list) = self.binding_in()?;
             let filter = self.where_condition()?.map(Box::new);
             let map = if self.eat("|") {
@@ -1762,6 +1776,18 @@ impl Parser<'_> {
             }
             self.expect(",")?;
         }
+    }
+
+    /// A top-level comma distinguishes `[x IN xs, ...]` from a comprehension.
+    fn has_comma(&self, mut i: usize, end: usize) -> bool {
+        while i < end {
+            match self.toks[i].0 {
+                Tok::Sym(",") => return true,
+                Tok::Sym("(" | "[" | "{") => i = self.closing[i] + 1,
+                _ => i += 1,
+            }
+        }
+        false
     }
 
     /// `name(...)`: `exists(...)`, a quantifier or a function call.

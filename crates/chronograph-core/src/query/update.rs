@@ -495,12 +495,13 @@ fn deletable(e: &Expr) -> Deletable {
         | Expr::Param(_)
         | Expr::Map(_)
         | Expr::Neg(_)
+        | Expr::Pos(_)
         | Expr::Not(_)
         | Expr::Compare(..)
         | Expr::IsNull(..)
         | Expr::HasLabels(..)
         | Expr::Quantified { .. }
-        | Expr::Exists(_) => Nothing,
+        | Expr::Exists(..) => Nothing,
     }
 }
 
@@ -542,7 +543,7 @@ fn plan_foreach<'q>(
             "FOREACH ({var} IN ...): variable `{var}` is already bound"
         )));
     }
-    let read = mentioned(body, &planner.stmt.subqueries);
+    let read = mentioned(body);
     let reads = rows.names.iter().enumerate();
     let reads = reads.filter(|(_, name)| read.contains(name.as_str()));
     let reads = reads.map(|(slot, _)| slot).collect();
