@@ -424,6 +424,7 @@ impl Reasoner {
             triples.scan(&[0, 1, 2], &[], |fact| {
                 ticker.tick();
                 n += u64::from(!is_rdf_fact([fact[0], fact[1]].map(|id| triples.term(id))));
+                true
             });
             n
         });

@@ -60,12 +60,34 @@ impl Data<'_> {
 
     /// The objects of the triples `(s, p, ?)`, sorted by node ID.
     pub(crate) fn objects(&self, s: &str, p: &str, work: &mut u64) -> Vec<Arc<str>> {
-        read!(self, objects(s, p, work))
+        self.objects_within(s, p, work, u64::MAX)
     }
 
     /// The subjects of the triples `(?, p, o)`, sorted by node ID.
     pub(crate) fn subjects(&self, o: &str, p: &str, work: &mut u64) -> Vec<Arc<str>> {
-        read!(self, subjects(o, p, work))
+        self.subjects_within(o, p, work, u64::MAX)
+    }
+
+    /// [`Data::objects`], but only some of them if `work` passes `limit`: then the scan stops.
+    pub(crate) fn objects_within(
+        &self,
+        s: &str,
+        p: &str,
+        work: &mut u64,
+        limit: u64,
+    ) -> Vec<Arc<str>> {
+        read!(self, objects(s, p, work, limit))
+    }
+
+    /// [`Data::subjects`], but only some of them if `work` passes `limit`: then the scan stops.
+    pub(crate) fn subjects_within(
+        &self,
+        o: &str,
+        p: &str,
+        work: &mut u64,
+        limit: u64,
+    ) -> Vec<Arc<str>> {
+        read!(self, subjects(o, p, work, limit))
     }
 
     /// Whether some triple `(s, p, ?)` exists.
@@ -111,13 +133,26 @@ impl<'a> Entailed<'a> {
 
     /// Calls `f` for every fact that begins with `prefix` in the column order `order`, with its other
     /// columns.
-    fn scan(&self, order: &[usize], prefix: &[&str], work: &mut u64, mut f: impl FnMut(&[u32])) {
+    fn scan(&self, order: &[usize], prefix: &[&str], work: &mut u64, f: impl FnMut(&[u32])) {
+        self.scan_within(order, prefix, work, u64::MAX, f);
+    }
+
+    /// [`Entailed::scan`] until `work` passes `limit`.
+    fn scan_within(
+        &self,
+        order: &[usize],
+        prefix: &[&str],
+        work: &mut u64,
+        limit: u64,
+        mut f: impl FnMut(&[u32]),
+    ) {
         let ids: Option<Vec<u32>> = prefix.iter().map(|s| self.facts.id(s)).collect();
         if let Some(ids) = ids {
             self.facts.scan(order, &ids, |fact| {
                 cancel::poll();
                 *work += 1;
                 f(&fact[ids.len()..]);
+                *work <= limit
             });
         }
     }
@@ -134,18 +169,20 @@ impl<'a> Entailed<'a> {
         found
     }
 
-    fn objects(&self, s: &str, p: &str, work: &mut u64) -> Vec<Arc<str>> {
+    fn objects(&self, s: &str, p: &str, work: &mut u64, limit: u64) -> Vec<Arc<str>> {
         let mut out = Vec::new();
         if is_rdf(s, p) {
-            self.scan(&SPO, &[s, p], work, |o| out.push(self.node(o[0]).clone()));
+            let add = |o: &[u32]| out.push(self.node(o[0]).clone());
+            self.scan_within(&SPO, &[s, p], work, limit, add);
         }
         out.sort_unstable();
         out
     }
 
-    fn subjects(&self, o: &str, p: &str, work: &mut u64) -> Vec<Arc<str>> {
+    fn subjects(&self, o: &str, p: &str, work: &mut u64, limit: u64) -> Vec<Arc<str>> {
         let mut out = Vec::new();
-        self.scan(&POS, &[p, o], work, |s| out.push(self.node(s[0]).clone()));
+        let add = |s: &[u32]| out.push(self.node(s[0]).clone());
+        self.scan_within(&POS, &[p, o], work, limit, add);
         out.retain(|s| is_rdf(s, p));
         out.sort_unstable();
         out
@@ -209,7 +246,7 @@ impl<'a> Asserted<'a> {
         fits
     }
 
-    fn objects(&self, s: &str, p: &str, work: &mut u64) -> Vec<Arc<str>> {
+    fn objects(&self, s: &str, p: &str, work: &mut u64, limit: u64) -> Vec<Arc<str>> {
         let Some(h) = self.snapshot.find(s) else {
             return Vec::new();
         };
@@ -218,6 +255,9 @@ impl<'a> Asserted<'a> {
         for a in state.out(h) {
             cancel::poll();
             *work += 1;
+            if *work > limit {
+                break;
+            }
             if self.holds(h, p, a.node, state.edge_attr_map((h, a.node))) {
                 out.push(self.names.arc(a.node));
             }
@@ -225,7 +265,7 @@ impl<'a> Asserted<'a> {
         out
     }
 
-    fn subjects(&self, o: &str, p: &str, work: &mut u64) -> Vec<Arc<str>> {
+    fn subjects(&self, o: &str, p: &str, work: &mut u64, limit: u64) -> Vec<Arc<str>> {
         let Some(h) = self.snapshot.find(o) else {
             return Vec::new();
         };
@@ -234,6 +274,9 @@ impl<'a> Asserted<'a> {
         for a in state.inc(h) {
             cancel::poll();
             *work += 1;
+            if *work > limit {
+                break;
+            }
             if self.holds(a.node, p, h, state.edge_attr_map((a.node, h))) {
                 out.push(self.names.arc(a.node));
             }

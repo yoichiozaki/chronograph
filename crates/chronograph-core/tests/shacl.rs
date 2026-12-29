@@ -1165,6 +1165,56 @@ fn a_search_that_takes_longer_than_the_validation_rebuilds() {
 }
 
 #[test]
+fn a_search_stops_within_the_neighbours_of_a_node() {
+    // The change is read at `ex:x`, to which `n` nodes lead over one of two predicates.
+    let s = shapes(
+        "ex:S sh:targetNode ex:z ; sh:minCount 1 ;
+           sh:path ( [ sh:alternativePath ( ex:p ex:r ) ] ex:q ) .",
+    );
+    let versions = |n: usize| -> [Snapshot; 2] {
+        let data: String = (0..n).map(|i| format!("ex:n{i} ex:p ex:x .\n")).collect();
+        let mut g = Graph::new_multi(true);
+        load(&mut g, &data);
+        let before = g.commit("before");
+        load(&mut g, &format!("{data} ex:x ex:q ex:y ."));
+        [before, g.commit("after")]
+    };
+    let policy = UpdatePolicy::Dynamic;
+    // The search takes one step at `ex:x`, looks at `n` edges for each predicate, and takes a step at
+    // each of the `n` nodes. 4096 = 1 + 3 * 1365.
+    let [before, after] = versions(1_365);
+    let v = Validator::build_with(&before, &s, policy, None).unwrap();
+    let st = v.at(&after).unwrap().stats().clone();
+    assert_eq!(
+        (st.mode, st.search_steps),
+        (UpdateMode::Incremental, 1_366),
+        "{st:?}"
+    );
+    // With more the search ends in its steps, in the second scan, or in the first one. (To validate
+    // `ex:z`, which is not there, takes no work.)
+    for (n, steps) in [(1_366, 1_365), (3_000, 1), (6_000, 1)] {
+        let [before, after] = versions(n);
+        let v = Validator::build_with(&before, &s, policy, None).unwrap();
+        let st = v.at(&after).unwrap().stats().clone();
+        assert_eq!(
+            (st.mode, st.search_steps, st.work),
+            (UpdateMode::Rebuild, steps, 4_097),
+            "{n}: {st:?}"
+        );
+    }
+    // The same for what a reasoner entails.
+    let [before, after] = versions(6_000);
+    let r = Reasoner::build_with(&before, Profile::Rdfs, DatalogOptions::new()).unwrap();
+    let v = Validator::from_reasoner(&r, &s, policy).unwrap();
+    let st = v.at(&after).unwrap().stats().clone();
+    assert_eq!(
+        (st.mode, st.search_steps, st.work),
+        (UpdateMode::Rebuild, 1, 4_097),
+        "{st:?}"
+    );
+}
+
+#[test]
 fn a_focus_node_that_comes_and_goes_does_not_make_validations_dear() {
     // A thousand focus nodes with nothing to read, and a chain, in the middle of which another one
     // comes and goes.
