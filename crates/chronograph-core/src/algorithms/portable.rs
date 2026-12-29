@@ -506,6 +506,13 @@ mod tests {
         a.to_bits().abs_diff(b.to_bits())
     }
 
+    /// How far the `pow` of the platform can be from ours. That of MinGW is wrong in more than its last place.
+    const POW: u64 = if cfg!(all(windows, target_env = "gnu")) {
+        1 << 10
+    } else {
+        2
+    };
+
     #[test]
     fn functions_are_accurate_to_two_places() {
         let mut rng = Rng::new(415);
@@ -553,7 +560,7 @@ mod tests {
                 assert!(ulps(log10(x), x.log10()) <= 2, "log10 {x:e}");
             }
             for (x, y) in [(x, small), (x, t / 50.0), (near, t * 1e4), (b, t)] {
-                assert!(ulps(pow(x, y), x.powf(y)) <= 2, "pow {x:e} {y:e}");
+                assert!(ulps(pow(x, y), x.powf(y)) <= POW, "pow {x:e} {y:e}");
             }
         }
     }
@@ -617,15 +624,16 @@ mod tests {
             f64::NAN,
         ];
         let odd = odd.iter().flat_map(|x| [*x, -*x]).collect::<Vec<_>>();
-        let same =
-            |a: f64, b: f64| a.is_nan() && b.is_nan() || a.to_bits().abs_diff(b.to_bits()) <= 1;
+        let same = |a: f64, b: f64, most: u64| {
+            a.is_nan() && b.is_nan() || a.to_bits().abs_diff(b.to_bits()) <= most
+        };
         for (&x, &y) in odd.iter().flat_map(|x| odd.iter().map(move |y| (x, y))) {
             assert!(
-                same(pow(x, y), x.powf(y)),
+                same(pow(x, y), x.powf(y), POW / 2),
                 "pow {x:e} {y:e}: {:e}",
                 pow(x, y)
             );
-            assert!(same(atan2(x, y), x.atan2(y)), "atan2 {x:e} {y:e}");
+            assert!(same(atan2(x, y), x.atan2(y), 1), "atan2 {x:e} {y:e}");
         }
         assert_eq!(atan2(1.0, 1.0), std::f64::consts::FRAC_PI_4);
         assert_eq!(
