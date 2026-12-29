@@ -21,8 +21,11 @@ people and cloud agents can work at the same time.
   through the whole CI into `main`.
 - Two naive interpreters, for SPARQL and for Cypher, came out of the first round and are tests now (decision 127).
 
-**First batch into `main`:** the issues #827, #828, #831 to #834, #839 to #843, #849 to #852, #854 to #866, #870, #884, #886 to #890, #897 to #899,
-#905 and #907 to #909.
+**First batch into `main`** (#932): the issues #827, #828, #831 to #834, #839 to #843, #849 to #852, #854 to #866, #870, #884, #886 to #890, #897 to
+#899, #905 and #907 to #909.
+
+**Second batch,** on `more-checks` so far: #881, #891, #903, #904 and #906. In work: #853, #880, #882, #883 and #895; then #885 and #896. A fourth
+round of the hunt looks at what has been written since the third.
 
 ## Beside other tools (2026-12-29)
 
@@ -66,7 +69,7 @@ tools and compares the answers; CI does that with every push. The guide of each 
 | all distances, PageRank in a graph that does not change | 7.5 ms, 11 ms | NetworKit 5.2 ms, 2.5 ms |
 
 - **What others do better** stands on the page with the names of the tools: age, size beyond memory, SQL, clusters, speed on
-  one graph that does not change (NetworKit), OWL 2 DL, integer programs, drawing.
+  one graph that does not change (NetworKit), OWL 2 DL, large integer programs, drawing.
 - **What the measurements taught.** Several first versions were unfair, some in our favour: distances taken as a Python list
   from NetworKit, functions of others that the table said do not exist, a statement in Cypher there and direct calls here
   (#740, #741). And the memory of one more version was 24 KiB in one run and 2.6 in the next, because fifty small versions do
