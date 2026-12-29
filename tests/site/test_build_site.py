@@ -80,6 +80,17 @@ class SiteBuild(unittest.TestCase):
             code = build_site.main(["--out", str(self.out)])
         return code, err.getvalue()
 
+    def test_links_preserve_uri_schemes_and_point_to_the_offline_home_page(self) -> None:
+        for uri in ("HTTPS://example.org/", "git+ssh://example.org/repo", "a1.b-c:value", "x:value"):
+            with self.subTest(uri=uri):
+                self.assertEqual(build_site.rewrite_link(uri, "README.md"), uri)
+                self.assertEqual(build_site.reference_link(uri), uri)
+        for target in (build_site.SITE, build_site.SITE + "/"):
+            with self.subTest(target=target):
+                self.assertEqual(build_site.rewrite_link(target, "README.md"), "index.html")
+                self.assertEqual(build_site.rewrite_link(target, "docs/library.md"), "../index.html")
+                self.assertEqual(build_site.reference_link(target), "../../index.html")
+
     def test_a_missing_engine_stops_the_build_before_it_writes(self) -> None:
         missing = self.tmp / "target" / "chronograph_wasm.wasm"
         code, err = self.build(missing)
