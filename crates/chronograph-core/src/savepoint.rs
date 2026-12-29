@@ -141,12 +141,12 @@ mod tests {
         let nodes = clean.nodes();
         assert_eq!(s.nodes(), nodes);
         assert_eq!(frozen.edge_list(), clean.frozen().edge_list());
-        let ranks = s.node_ranks();
+        let ranks = s.node_ranks(crate::slots::All(s.state().bound));
         let mut ordered = Vec::new();
         for (i, id) in nodes.iter().enumerate() {
             assert_eq!(frozen.id(i), *id);
             assert_eq!(frozen.find(id), Some(i));
-            ordered.push(ranks[s.find(id).unwrap() as usize]);
+            ordered.push(ranks[s.find(id).unwrap()]);
         }
         // Other branches can shift the ranks, but not their relative order.
         assert!(ordered.is_sorted_by(|a, b| a < b));

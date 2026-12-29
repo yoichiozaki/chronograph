@@ -684,6 +684,18 @@ check("every index is drawn as the library's algorithm says, at the version it i
         assert.deepEqual([...marks.edges].sort(), leaving.map((e) => edgeKey(e.u, e.v, true)).sort());
         const value = run("maximum_flow_value", cuts);
         assert.equal(leaving.reduce((sum, e) => sum + e.weight, 0), value);
+        // They are full. What the edges carry arrives at the sink, and nothing is left on the way.
+        const carried = new Map([...marks.edgeLabels].map(([key, label]) => [key, Number(label.replace(/^flow /, ""))]));
+        assert.ok(leaving.every((e) => carried.get(edgeKey(e.u, e.v, true)) === e.weight));
+        const left = Object.fromEntries([..."abcde"].map((id) => [id, 0]));
+        for (const [key, amount] of carried) {
+          const [u, v] = JSON.parse(key);
+          assert.ok(amount <= edges.find((e) => e.u === u && e.v === v).weight);
+          left[u] -= amount;
+          left[v] += amount;
+        }
+        assert.deepEqual(left, { a: -value, b: 0, c: 0, d: 0, e: value });
+        assert.deepEqual([...marks.arrows].sort(), [...carried.keys()].sort());
         assert.equal(indexFound(index), `flow ${value}`);
       } else if (kind === "spanning_forest") {
         const marked = edges.filter((e) => marks.edges.has(edgeKey(e.u, e.v, false)));

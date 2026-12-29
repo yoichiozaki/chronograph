@@ -1165,8 +1165,8 @@ order.
       are percentiles of 10,000, not picked by hand. Damage of different events overlaps: the state
       of a day is the intact network under the union of what is still broken, reached from the
       previous day with `apply_diff`, which repairs and breaks in one commit.
-    - **Goods.** `MaxFlow` exposes the value and the minimum cut but no flow on single edges, since
-      an incremental update may end with another maximum flow than a fresh build. The replays route
+    - **Goods.** `MaxFlow` exposes the value and the minimum cut but no flow on single edges (it does since
+      decision 133), since an incremental update may end with another maximum flow than a fresh build. The replays route
       every state from scratch as a minimum-cost flow over the transit minutes with an overflow arc.
       That picks one maximum flow by a rule that can be stated (the fewest pallet-minutes), and
       checks the index with another algorithm on every state shown.
@@ -3978,12 +3978,22 @@ order.
        and the guide says so.
      - **Limits count while facts are collected.** An update can collect more changes than it keeps, because some cancel each other. If
        these alone are more than the limit, it starts afresh, and the fresh evaluation decides whether the limit is passed.
-133. **What people miss first, third part (0.5, #862, #887, #909).**
+133. **What people miss first, third part (0.5, #855, #856, #862, #887, #909).**
      - **A plan comes from the code that runs the query.** `explain` calls the function that chooses the lookups, and the counts are noted
        by the matcher and the operators themselves, so it cannot say anything else than what happens. The names and types of its fields
        are public API. Its text and the steps that a query has are not, because better choices must stay possible. An index that the
        choice needs is built for the plan and dropped, so asking about a query does not make the next one faster.
      - **Git merges prefer the merge of lines to the text of one side.** This changes decision 122: the text of a side can say what the
        merge says and lack a comment that the other side has written. So the merge of lines and that of statements come first.
+     - **An index of a maximum flow shows the flow.** An update may end with another maximum flow than a new index, which was the reason
+       to hide it. But whoever has to send goods needs the amounts, and they are a certificate that anybody can check. The guide
+       says that they depend on the history of the index; the value and the minimum cut do not.
+     - **`commit_id in repository` looks at the disk**, as it always did, and so does the same question to a `RemoteRepository`. Only `load`
+       answers from memory. So there is no argument that chooses between the two.
+     - **Scratch arrays follow the version, not the names of its history.** Builds and searches keep a value for each node in an array
+       that has a slot for each number that a node of the lineage has had, which is the fastest way as long as most numbers are in
+       use. Beyond 16 slots for each node and edge they keep values for the nodes of the version only and find them by binary
+       search. Each computation is compiled for both, so the usual case costs what it did. Versions just beyond the limit pay: with
+       1,500 nodes among 100,000 names, `bfs` took 89 microseconds instead of 28, and with ten nodes `triangles` took 1.8 instead of 749.
      - **The Playground decides every conflict again at each try.** The engine names only those that are open, so the panel keeps all that
        it has seen, and sends a decision for each.

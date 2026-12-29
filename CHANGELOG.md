@@ -1231,6 +1231,12 @@ Versioned knowledge graphs, live queries and exact optimization
   `sparqlUpdate`, `sparqlQueryHistory`, `shaclValidate`, `datalog` and `linearProgram` (#908).
 - **Stops**: with 200,000 elements, an index, a linear program, an import or an export looks at least every 25 milliseconds whether it is
   cancelled, as far as we have measured. A maximum flow took 204 (#857).
+- **The flow itself**: `MaxFlow.flow()` gives the amount on every edge that carries something. `commit_id in remote` asks a
+  `RemoteRepository` whether it has a commit. `set_weight` and `set_weights` do not write weights that stay as they are, so a version
+  shares more with its parent. In Rust, `CommitChanges::timestamp` and `time` tell an index of your own when a commit was made (#855).
+- **Small versions of a long history**: indexes and searches on a small version take time and memory for its own nodes and edges, no
+  longer for every name that the history has had. In a branch of ten nodes after an import of 100,000, `triangles` took
+  749 microseconds and takes 1.8 (#856).
 - **How a query is answered**: `cg.explain` and `sparql.explain` show in which order the parts of a query are searched, how each finds its
   candidates and how many there are, with `run=True` also how many each step looked at and gave, and whether a standing query of the
   text is maintained. The plan comes from the code that runs the query. [Slow queries](docs/slow-queries.md) reads three plans and

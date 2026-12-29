@@ -371,7 +371,7 @@ the relation between `node` and `other`:
 | `strong_components` (directed) | `component_count` | `{components, component_count}` | `{component_size, representative}` | `{strongly_connected, reaches}`: `reaches` if a path leads from `node` to `other` |
 | `triangles` (undirected) | `triangle_count` | `{triangles, triangle_count}`: `[[node, triangles], ...]` | `{triangles, clustering}` | |
 | `core_numbers` (undirected) | `degeneracy` | `{core_numbers, degeneracy}`: `[[node, core number], ...]` | `{core_number}` | |
-| `max_flow` | `source`, `sink`, `value` | `{value, source_side, cut_edges}`: a minimum cut, its edges as `[[u, v, capacity], ...]` | `{on_source_side}` | |
+| `max_flow` | `source`, `sink`, `value` | `{value, source_side, cut_edges, flow}`: a minimum cut, its edges as `[[u, v, capacity], ...]`, and the flow that the index holds, as `[[from, to, amount], ...]` | `{on_source_side}` | |
 | `spanning_forest` (undirected) | `edge_count`, `total_weight` | `{edges, total_weight}`: `[[u, v, weight], ...]` | `{neighbors}`: `[[node, weight], ...]` along edges of the forest | `{in_forest}`: whether the edge between them is in the forest |
 | `dominators` | `root`, `reachable_count` | `{tree, reachable_count}`: `[[node, immediate dominator], ...]` without the root | `{reachable, idom}`: `idom` is `null` for the root and for a node that the root does not reach | `{dominates}`: whether `node` dominates `other` |
 

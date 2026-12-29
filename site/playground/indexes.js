@@ -63,10 +63,14 @@ const KINDS = {
     nodes: ["source", "sink"],
     name: ({ source, sink }) => `maximum flow from ${fieldText(source)} to ${fieldText(sink)}`,
     found: ({ value }) => `flow ${value}`,
-    /** The value alone says little about where it comes from, so the cut that limits it is drawn. */
-    mark(marks, { value, source_side: side, cut_edges: cut }, { source, sink, directed }) {
+    /** The cut that limits the flow is drawn, and beside each edge what it carries. */
+    mark(marks, { value, source_side: side, cut_edges: cut, flow }, { source, sink, directed }) {
       marks.nodes = new Set(side);
       for (const [u, v] of cut) marks.edges.add(edgeKey(u, v, directed));
+      for (const [u, v, amount] of flow) {
+        marks.edgeLabels.set(edgeKey(u, v, directed), `flow ${amount}`);
+        marks.arrows.add(edgeKey(u, v, true));
+      }
       marks.label = `minimum cut for flow ${value} from ${fieldText(source)} to ${fieldText(sink)}, with the source's side (index)`;
     },
   },

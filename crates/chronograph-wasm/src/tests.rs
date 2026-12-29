@@ -2322,15 +2322,31 @@ fn check_index(s: &mut Session, kind: &str, summary: &Json, g: &Snapshot) {
                 }
             }
             assert_eq!(cut.iter().map(|e| u128::from(e.2)).sum::<u128>(), value);
-            assert_eq!(
-                all,
-                format!(
-                    r#"{{"value":{},"source_side":{},"cut_edges":{}}}"#,
-                    list(&value),
-                    list(&side),
-                    list(&cut)
-                )
+            let answers = format!(
+                r#"{{"value":{},"source_side":{},"cut_edges":{},"flow":"#,
+                list(&value),
+                list(&side),
+                list(&cut)
             );
+            assert!(all.starts_with(&answers), "{all}");
+            // There can be several maximum flows. (The core checks that each is one.)
+            let read = format!(r#"{{"op":"index_read","index":{index}}}"#);
+            let read = ok(s, &read);
+            let Json::Arr(flow) = read.at("flow") else {
+                panic!("{all}")
+            };
+            let mut net = 0;
+            for arc in flow {
+                let Json::Arr(arc) = arc else { panic!("{all}") };
+                let (u, v) = (text(&arc[0]), text(&arc[1]));
+                let amount = match &arc[2] {
+                    Json::Int(n) => *n,
+                    large => text(large.at("$int")).parse().unwrap(),
+                };
+                assert!((1..=i128::from(g.weight(u, v).unwrap())).contains(&amount));
+                net += amount * (i128::from(u == "a") - i128::from(v == "a"));
+            }
+            assert_eq!(net.to_string(), value.to_string());
             for node in &nodes {
                 assert_eq!(
                     read_index(s, index, &format!(r#","node":"{node}""#)),
@@ -2579,7 +2595,7 @@ fn analytics_indexes_write_large_numbers_exactly_and_refuse_wrong_arguments() {
     assert_eq!(
         read_index(&mut s, int(flow.at("index")), ""),
         format!(
-            r#"{{"value":{},"source_side":["a"],"cut_edges":[["a","b",{m}],["a","c",{m}]]}}"#,
+            r#"{{"value":{},"source_side":["a"],"cut_edges":[["a","b",{m}],["a","c",{m}]],"flow":[["a","b",{m}],["a","c",{m}],["b","f",{m}],["c","f",{m}]]}}"#,
             large(2 * max),
             m = large(max)
         )
