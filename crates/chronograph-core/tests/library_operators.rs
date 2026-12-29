@@ -9,7 +9,7 @@ use chronograph_core::algorithms::generators::{
 use chronograph_core::algorithms::{
     arc_values, cartesian_product, complement, compose, connected_double_edge_swap, disjoint_union,
     double_edge_swap, edge_subgraph, ego_graph, is_connected, lattice_reference,
-    lexicographic_product, line_graph, omega, power, quotient_graph, random_reference,
+    lexicographic_product, line_graph, modularity, omega, power, quotient_graph, random_reference,
     relabel_nodes, reverse, sigma, strong_product, subgraph, tensor_product, to_directed, union,
 };
 use chronograph_core::{Error, ErrorKind, Graph, Snapshot, Value};
@@ -568,4 +568,28 @@ fn impossible_products_raise_size_errors() {
         let star = star_graph(300_000).unwrap();
         assert_eq!(line_graph(&star, ",").unwrap_err(), edges);
     }
+}
+
+/// Of several faults the first in the order of the blocks is reported, and an empty block or a
+/// missing node only when no node is unknown or there twice.
+#[test]
+fn faults_of_partitions_are_told_apart() {
+    let s = path_graph(3, false).unwrap();
+    let text = |e: Error| e.to_string();
+    let quotient = |blocks: &[Vec<&str>]| text(quotient_graph(&s, blocks, true).unwrap_err());
+    let quality = |blocks: &[Vec<&str>]| text(modularity(&s, blocks, 1.0, true).unwrap_err());
+    let twice = [vec![], vec!["0", "1"], vec!["1", "x"]];
+    assert!(quotient(&twice).ends_with("\"1\" is in two blocks"));
+    assert!(quality(&twice).ends_with("the communities are not a partition: \"1\" appears twice"));
+    let unknown = [vec![], vec!["0", "x"], vec!["0"]];
+    for got in [quotient(&unknown), quality(&unknown)] {
+        assert_eq!(got, text(Error::NodeNotFound("x".into())));
+    }
+    let empty = [vec!["0"], vec![]];
+    assert!(
+        quotient(&empty).ends_with("block 1 is empty: every block needs a member to name its node")
+    );
+    assert!(quality(&empty).ends_with("the communities are not a partition: some node is in none"));
+    assert!(quotient(&[vec!["0"]]).ends_with("the blocks must partition the nodes"));
+    assert!(modularity(&s, &[vec!["0", "1", "2"], vec![]], 1.0, true).is_ok());
 }
