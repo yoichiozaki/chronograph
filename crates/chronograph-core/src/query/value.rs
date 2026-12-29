@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use super::lists::contains;
 use super::syntax::{BinOp, MAX_DEPTH};
-use crate::algorithms::portable::times_pow2;
+use crate::algorithms::portable::{pow, times_pow2};
 use crate::attrs::{Attrs, Value};
 use crate::bigint::{BigInt, ratio_to_f64};
 use crate::cancel::poll_by;
@@ -824,7 +824,9 @@ pub(crate) fn combined(op: BinOp, x: V, y: V) -> Result<V> {
             })),
             _ => Ok(V::Null),
         },
-        BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => arithmetic(op, x, y),
+        BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod | BinOp::Pow => {
+            arithmetic(op, x, y)
+        }
     }
 }
 
@@ -875,6 +877,7 @@ fn arithmetic(op: BinOp, a: V, b: V) -> Result<V> {
         (BinOp::Add, x @ (V::Int(_) | V::Float(_) | V::Bool(_)), V::Str(y)) => {
             V::Str(format!("{}{y}", scalar_text(&x)).into())
         }
+        (BinOp::Pow, V::Int(x), V::Int(y)) => V::Float(pow(x as f64, y as f64)),
         (op, V::Int(x), V::Int(y)) => V::Int(match op {
             BinOp::Add => x.checked_add(y).ok_or_else(overflow)?,
             BinOp::Sub => x.checked_sub(y).ok_or_else(overflow)?,
@@ -891,6 +894,7 @@ fn arithmetic(op: BinOp, a: V, b: V) -> Result<V> {
                 BinOp::Sub => p - q,
                 BinOp::Mul => p * q,
                 BinOp::Div => p / q,
+                BinOp::Pow => pow(p, q),
                 _ => p % q,
             }),
             _ => {

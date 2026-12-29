@@ -283,7 +283,7 @@ impl Planner<'_> {
             Expr::Prop(x, _) => matches!(kind(x)?, "node" | "relationship").then_some(Sure::Any),
             Expr::Not(x) => truth(self.sure(x)? == Sure::Truth),
             Expr::IsNull(x, _) => truth(self.sure(x).is_some()),
-            Expr::HasLabels(x, _) => truth(kind(x)? == "node"),
+            Expr::HasLabels(x, _) => truth(matches!(kind(x)?, "node" | "relationship")),
             Expr::Compare(first, rest) => {
                 let mut operands = std::iter::once(&**first).chain(rest.iter().map(|(_, x)| x));
                 truth(operands.all(|x| self.sure(x).is_some()))

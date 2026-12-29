@@ -2271,7 +2271,7 @@ fn subqueries_read_the_variables_of_comprehensions() {
 /// A random expression in parentheses, written with every parenthesis (first) and with only those
 /// that the documented precedence of the operators needs, and how tightly the latter binds.
 fn random_expression(rng: &mut Rng, depth: u32) -> (String, String, u32) {
-    const ATOM: u32 = 9;
+    const ATOM: u32 = 10;
     if depth == 0 || rng.below(6) == 0 {
         let atom = *rng.pick(&[
             "0",
@@ -2294,7 +2294,7 @@ fn random_expression(rng: &mut Rng, depth: u32) -> (String, String, u32) {
     }
     // (text before the first operand, between the operands, after the last; precedence, the least
     // of the first operand and of the second)
-    let forms: [(&str, &str, &str, u32, u32, u32); 21] = [
+    let forms: [(&str, &str, &str, u32, u32, u32); 22] = [
         ("", " OR ", "", 0, 0, 1),
         ("", " XOR ", "", 1, 1, 2),
         ("", " AND ", "", 2, 2, 3),
@@ -2313,7 +2313,8 @@ fn random_expression(rng: &mut Rng, depth: u32) -> (String, String, u32) {
         ("", " * ", "", 7, 7, 8),
         ("", " / ", "", 7, 7, 8),
         ("", " % ", "", 7, 7, 8),
-        ("- ", "", "", 8, 8, 0),
+        ("", " ^ ", "", 8, 8, 9),
+        ("- ", "", "", 9, 9, 0),
         ("", "[", "]", ATOM, ATOM, 0),
         // `[x IN ...` starts a comprehension.
         ("[", ", ", "]", ATOM, 6, 0),
@@ -3093,5 +3094,92 @@ fn deviations_and_percentiles_follow_their_definitions() {
         e.unwrap_err()
             .to_string()
             .contains("the same percentile for every row")
+    );
+}
+
+#[test]
+fn powers_and_the_spellings_of_numbers() {
+    let snap = Graph::directed().commit("empty");
+    let float = Value::Float;
+    for (text, expected) in [
+        ("2 ^ 10", float(1024.0)),
+        ("2 ^ 3 ^ 2", float(64.0)),
+        ("-3 ^ 2", float(9.0)),
+        ("-(3 ^ 2)", float(-9.0)),
+        ("2 ^ -1", float(0.5)),
+        ("2 * 3 ^ 2 % 5", float(3.0)),
+        ("(-8) ^ 3 + 0.5", float(-511.5)),
+        ("0 ^ 0", float(1.0)),
+        ("0 ^ -1", float(f64::INFINITY)),
+        ("2 ^ 1024", float(f64::INFINITY)),
+        ("null ^ 2", Value::Null),
+        ("2 ^ null", Value::Null),
+        (".5", float(0.5)),
+        ("-.25e1", float(-2.5)),
+        ("1 +.5", float(1.5)),
+        ("[1, 2, 3][1..2]", Value::from(vec![Value::Int(2)])),
+        ("[.5, 2][0]", float(0.5)),
+        ("1e3", float(1000.0)),
+        ("0x1F", Value::Int(31)),
+        ("0XaF", Value::Int(175)),
+        ("-0x1F", Value::Int(-31)),
+        ("0o17", Value::Int(15)),
+        ("0x7FFFFFFFFFFFFFFF", Value::Int(i64::MAX)),
+        ("-0x8000000000000000", Value::Int(i64::MIN)),
+        ("-0o1000000000000000000000", Value::Int(i64::MIN)),
+        ("007", Value::Int(7)),
+    ] {
+        let got = run(&snap, &format!("RETURN {text} AS x")).rows[0][0].clone();
+        assert_eq!(got, expected, "{text}");
+    }
+    let nan = run(&snap, "RETURN (-8) ^ .5 AS x").rows[0][0].clone();
+    assert!(nan.as_f64().unwrap().is_nan());
+    for (text, why) in [
+        ("0x", "malformed number"),
+        ("0o", "malformed number"),
+        ("0o18", "malformed number"),
+        ("0x1G", "malformed number"),
+        ("0x_1", "malformed number"),
+        ("10x1", "malformed number"),
+        ("0x8000000000000000", "outside the 64-bit range"),
+        ("-0x8000000000000001", "outside the 64-bit range"),
+        ("0x10000000000000000", "outside the 64-bit range"),
+        ("'a' ^ 2", "cannot apply Pow to a string and a integer"),
+        ("[1] ^ 2", "cannot apply Pow to a list and a integer"),
+        ("2 ^", "expected an expression"),
+    ] {
+        let e = query(&snap, &format!("RETURN {text} AS x"), &BTreeMap::new()).unwrap_err();
+        assert!(e.to_string().contains(why), "{text}: {e}");
+    }
+}
+
+#[test]
+fn types_of_relationships_are_tested_like_labels() {
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b", "c", "d"]).unwrap();
+    g.add_edges([("a", "b", 1), ("a", "c", 1), ("a", "d", 1)])
+        .unwrap();
+    g.set_edge_attr("a", "b", "type", "KNOWS").unwrap();
+    g.set_edge_attr("a", "c", "type", "LIKES").unwrap();
+    let snap = g.commit("typed");
+    let ends = |test: &str| -> Vec<String> {
+        let text = format!("MATCH (x)-[r]->(y) WHERE {test} RETURN y ORDER BY y");
+        let rows = run(&snap, &text).rows;
+        rows.iter().map(|row| row[0].to_string()).collect()
+    };
+    assert_eq!(ends("r:KNOWS"), ends("type(r) = 'KNOWS'"));
+    assert_eq!(ends("r:KNOWS").len(), 1);
+    assert_eq!(ends("NOT r:KNOWS").len(), 2);
+    assert_eq!(ends("r:KNOWS OR r:LIKES").len(), 2);
+    assert_eq!(ends("r:KNOWS:LIKES").len(), 0);
+    assert_eq!(ends("y:KNOWS").len(), 0);
+    let text = "MATCH (x) OPTIONAL MATCH (x)-[r]->() RETURN DISTINCT x, r:KNOWS AS k ORDER BY x, k";
+    let k: Vec<Value> = run(&snap, text).rows.iter().map(|r| r[1].clone()).collect();
+    let (yes, no) = (Value::Bool(true), Value::Bool(false));
+    assert_eq!(k, [no, yes, Value::Null, Value::Null, Value::Null]);
+    let e = query(&snap, "WITH 1 AS r RETURN r:KNOWS AS x", &BTreeMap::new()).unwrap_err();
+    assert!(
+        e.to_string()
+            .contains("needs a node or a relationship, got a integer")
     );
 }

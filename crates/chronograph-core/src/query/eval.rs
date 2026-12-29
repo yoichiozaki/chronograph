@@ -543,8 +543,14 @@ impl<'a, G: GraphView> Cx<'a, G> {
                 let attrs = self.view.node_attrs(n);
                 Ok(V::Bool(wanted.iter().all(|l| has_label(attrs, l))))
             }
+            V::Edge(u, v) => {
+                let attrs = self.view.edge_attrs(u, v);
+                let ty = attrs.and_then(|m| m.get("type"));
+                let is = |l: &String| matches!(ty, Some(Value::Str(t)) if **t == **l);
+                Ok(V::Bool(wanted.iter().all(is)))
+            }
             other => Err(err(format!(
-                "a label test needs a node, got a {}",
+                "a label or type test needs a node or a relationship, got a {}",
                 other.type_name()
             ))),
         }

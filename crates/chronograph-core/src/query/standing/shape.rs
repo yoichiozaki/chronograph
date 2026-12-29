@@ -162,6 +162,7 @@ impl Reads {
                 }
             },
             Expr::HasLabels(..) => {
+                self.edge_keys.add("type");
                 self.node_keys.add("label");
                 self.node_keys.add("labels");
             }
