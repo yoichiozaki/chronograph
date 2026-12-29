@@ -646,7 +646,8 @@ before rounding, even for integers outside the float range. Otherwise it reads t
 
 `linear_program` and `multicommodity_flow` return exact `Fraction`s with a checked certificate
 ([linear programs](linear-programming.md)); a `LinearProgram` can be changed and solved again from
-the basis of an earlier result.
+the basis of an earlier result. `verify` of a result checks it again, against a changed program or
+another version of the graph, and `max_pivots` limits the work.
 
 ```python
 from chronograph import algorithms as alg
@@ -1159,7 +1160,7 @@ built-in exception that matches, if there is one:
 | `MergeConflictError` | `ValueError` | conflicting change set or merge | `.conflicts` |
 | `ReplayConflictError` | `ValueError` | a commit that does not apply during `rebase` or `amend` (a `MergeConflictError`) | `.version_id`, `.conflicts` |
 | `NotConnectedError` | `ValueError` | an algorithm-library measure that needs a connected (strongly connected) graph | |
-| `ConvergenceError` | `RuntimeError` | an iteration of the algorithm library that misses its tolerance within `max_iter` | `.iterations` |
+| `ConvergenceError` | `RuntimeError` | an iteration of the algorithm library that misses its tolerance within `max_iter`, or an exact optimization that needs more than `max_pivots` | `.iterations` |
 | `LimitExceededError` | `OverflowError` | weight above `2**64 - 1`, attribute integer or timestamp outside 64 bits, any numeric argument outside the range of its type (a negative size, limit or `seed`, a `port` above 65,535, an `int` too large for a `float`), distance or size overflow, too many IDs, RDF canonicalization past its work limit, a dense matrix that does not fit into memory, a transfer of more than 2²⁴ commits between repositories | |
 | `RepositoryError` | `OSError` | a path that is not a repository, a file-system failure, an unreachable `RemoteRepository` or a wrong token | |
 | `RepositoryLockedError` | `TimeoutError` | a ref lock held longer than `lock_timeout` (a `RepositoryError`) | |

@@ -1120,8 +1120,9 @@ keeps nodes in the order in which the lineage first saw their IDs: `copied_block
   back.
 - Snapshots pickle through the same encoding (same content and message, new lineage).
   [Diffs](#changes-and-merges), [repository handles](#repositories) and results that are plain data,
-  such as `QueryResult`, pickle too. Everything else (a workspace, an index, SHACL shapes, an exact
-  optimization result, a record such as `CommitInfo`) could not be loaded again, so `pickle.dumps`
+  such as `QueryResult`, pickle too, and so do
+  [exact optimization results](linear-programming.md#checking-an-answer-again). Everything else (a
+  workspace, an index, SHACL shapes, a `LinearProgram`, a record such as `CommitInfo`) could not be loaded again, so `pickle.dumps`
   raises a `TypeError`, whatever the protocol. The values in a pickled diff, result or
   [exception](#errors) keep every bit, too. Lists and dicts that a result or an exception shares with other
   objects of the pickle are shared after loading as well. (In a plain `dict` or `list`, Python's protocol 0
@@ -1624,7 +1625,7 @@ class overrides `items()`: that method gives the entries then, as for every othe
 | Call stopped by a [cancellation](#cancellation), by hand or because its time was up | `Cancelled { timed_out }` | `ComputationCancelledError` (`RuntimeError`), `ComputationTimeoutError` (`TimeoutError`), both with `.timed_out` |
 | Unknown `policy` / `direction` value | (enums) | `InvalidValueError` (`ValueError`) |
 | Algorithm-library measure on a disconnected graph | `NotConnected` | `NotConnectedError` (`InvalidValueError`, `ValueError`) |
-| Iteration without convergence | `NoConvergence(iterations)` | `ConvergenceError` (`RuntimeError`; `.iterations`) |
+| Iteration without convergence, or an exact optimization that needs more than its `max_pivots` | `NoConvergence(iterations)` | `ConvergenceError` (`RuntimeError`; `.iterations`) |
 | Distance or size overflow | `Overflow` | `LimitExceededError` (`OverflowError`) |
 | More than 2³² − 1 distinct IDs in a lineage, or more than 2³² − 2 nodes in one version (the most a snapshot stores) | `CapacityExceeded` | `LimitExceededError` (`OverflowError`) |
 | Error from a user algorithm | `Algorithm` | (Rust only) |
@@ -1755,7 +1756,9 @@ the basis that the exact computation starts from, so it can change which of seve
 solutions is returned, never the status or the optimal value. The same holds for the basis that
 `LinearProgram.solve` and `linear_program` may be given to start from
 ([scenarios](linear-programming.md#scenarios)): it is a hint, whatever program it is from, and the
-certificate is checked against the program at hand. Edge weights are read exactly as
+certificate is checked against the program at hand. `verify` of a result repeats the check, also for a
+changed program or [another version](linear-programming.md#is-the-plan-still-optimal) of the graph.
+`max_pivots` limits the work; a call that needs more raises a `ConvergenceError`. Edge weights are read exactly as
 capacities, and results are deterministic. Like the rest of the library, both compute on one
 snapshot; there is no incremental index for them.
 
@@ -1789,6 +1792,9 @@ snapshot; there is no incremental index for them.
 - At most 2³² − 1 distinct node IDs per lineage and 2³² − 2 nodes per version (the most the
   [snapshot format](format.md) stores, so every version can be serialized and read back);
   distances below 2⁹⁶ (always true for valid inputs).
+- At most 2³¹ variables, 2³¹ constraints and 2³² − 1 nonzero coefficients in an exact linear program,
+  also in the one that a multicommodity flow generates, whose variables are its paths, and at most
+  2³² − 1 arcs in its network ([details](linear-programming.md#errors)).
 - Version IDs are process-local; commit IDs (`Snapshot.commit_id`) are stable everywhere. Live
   objects are not shared between processes; processes share histories through a
   [repository](#repositories).

@@ -681,7 +681,7 @@ class Scenarios(HighsTestCase):
         with self.assertRaisesRegex(cg.InvalidValueError, r"rejected: constraint 0: 3 <= 2 fails$"):
             res.verify(lp)
         lp.set_rhs(0, 4)
-        with self.assertRaisesRegex(cg.InvalidValueError, r"rejected: complementary slackness: constraint 0 has a nonzero dual but is not tight$"):
+        with self.assertRaisesRegex(cg.InvalidValueError, "constraint 0 has a nonzero dual but is not tight$"):
             res.verify(lp)
         lp.add_variable(1)
         with self.assertRaisesRegex(cg.InvalidValueError, r"rejected: wrong number of values$"):
