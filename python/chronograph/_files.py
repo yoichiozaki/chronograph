@@ -52,14 +52,16 @@ def read(path: str, name: str | None = None, format: str | None = None) -> Docum
     return Document(name, data, found)
 
 
-def _graph(document: Document, base: str | None, root: cg.Snapshot | None = None) -> cg.Snapshot:
+def _graph(
+    document: Document, base: str | None, root: cg.Snapshot | None = None, *, for_git: bool = True
+) -> cg.Snapshot:
     """The graph in a document: a version of its own, or one that comes after ``root``, with which it can be
     compared and merged then."""
     try:
         if document.format != _SNAPSHOT:
             work = cg.Graph(directed=True, multigraph=True) if root is None else root.branch()
             # Git gives an empty file for one that is not there, which is no document in XML and JSON.
-            empty = not document.data.strip()
+            empty = for_git and not document.data.strip()
             reports: list[dict[str, str | int]] = []
             rdf.load_into(
                 work,
@@ -82,7 +84,7 @@ def _graph(document: Document, base: str | None, root: cg.Snapshot | None = None
             return own
         work = root.branch()
         work.apply_diff(cg.diff_by_content(root, own))
-        return work.commit(own.message)
+        return work.commit(own.message, timestamp=None if for_git else own.timestamp)
     except cg.ChronographError as exc:
         raise NoGraphError(f"{document.name}: {exc}") from exc
 

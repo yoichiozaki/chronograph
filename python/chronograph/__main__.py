@@ -143,7 +143,7 @@ def _parser() -> argparse.ArgumentParser:
         ("export", "write a snapshot or RDF file"),
     ):
         parents = [output, reading] if name == "import" else [output]
-        command = commands.add_parser(name, parents=parents, help=help_text)
+        command = commands.add_parser(name, parents=parents, help=help_text, allow_abbrev=False)
         command.add_argument("path", metavar="REPO")
         if name in ("log", "show"):
             command.add_argument("revision", metavar="REF-or-COMMIT")
@@ -331,13 +331,13 @@ def _resolve(repo: cg.Repository, revision: str) -> str:
 
 def _branch(repo: cg.Repository, args: argparse.Namespace) -> None:
     if args.delete:
-        expected = args.commit or repo.get_ref(args.name)
+        expected = repo.get_ref(args.name) if args.commit is None else args.commit
         if expected is None:
             raise _Failed(f"no such ref: {args.name}", 1)
         repo.update_ref(args.name, None, expected=expected)
         _emit(args, f"deleted {args.name} {expected}", name=args.name, commit_id=expected, deleted=True)
     else:
-        commit = _resolve(repo, args.commit or "main")
+        commit = _resolve(repo, "main" if args.commit is None else args.commit)
         repo.update_ref(args.name, commit, expected=None)
         _emit(args, f"{args.name} {commit}", name=args.name, commit_id=commit, deleted=False)
 
@@ -419,7 +419,7 @@ def _repository(args: argparse.Namespace) -> int:
     elif command == "import":
         document = _files.read(args.file, format=args.format)
         base = repo.get_ref(args.ref)
-        tip = _files._graph(document, args.iri, None if base is None else repo.load(base))
+        tip = _files._graph(document, args.iri, None if base is None else repo.load(base), for_git=False)
         commit = repo.store(tip)
         repo.update_ref(args.ref, commit, expected=base)
         _emit(args, f"{args.ref} {commit}", name=args.ref, commit_id=commit)

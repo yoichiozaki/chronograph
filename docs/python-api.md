@@ -1206,7 +1206,7 @@ for example `python -m chronograph branch --delete graphs -- -trial`.
 | `branch REPO NAME [COMMIT]` | Create a ref at a commit or ref (default `main`); never replace an existing name. |
 | `branch --delete REPO NAME [COMMIT]` | Delete only if the ref still holds the given ID, or the ID read at the start of the command. |
 | `compact REPO REF --yes` | Replace the history by one root with the same content. This can change **all commit IDs**; without confirmation nothing changes. Other refs stay put. Use `gc` separately to reclaim space. |
-| `import REPO REF FILE` | Commit the difference from the tip, or start a history. Refuse to overwrite a concurrent change. Read snapshots by their header and RDF by extension (`--format` and `--base` as for `text`). RDF uses `rdf.load_into`, not append. |
+| `import REPO REF FILE` | Commit the difference from the tip, or start a history. Refuse to overwrite a concurrent change. Read snapshots by their header, keeping the message and timestamp (which cannot go backwards). Read RDF by extension (`--format` and `--base` as for `text`), using `rdf.load_into`, not append. |
 | `export REPO REF FILE` | Write a snapshot (`.chrono`) or RDF by extension. Override with `--format snapshot` or an RDF format. `rdf.serialize` refuses content the format cannot represent. |
 | `clone FROM TO` | Copy every ref and its history and print the local path. |
 | `push REPO REMOTE [REF ...]` | Fast-forward the named remote refs, by default all names in `REPO`. |

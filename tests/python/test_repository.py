@@ -217,6 +217,7 @@ class RepositoryCommands(RepoTest):
         repo.publish("main", tip, base=None)
         self.cli("branch", "repo", "--", "-side", side.commit_id)
         self.cli("branch", "repo", "--", "-side", root.commit_id, status=1)
+        self.cli("branch", "--delete", "repo", "--", "-side", root.commit_id, status=1)
         self.assertEqual(repo.get_ref("-side"), side.commit_id)
         self.assertEqual(json.loads(self.cli("show", "--json", "repo", "--", "-side"))["nodes"], 1)
         first, parent = self.cli("log", "repo", tip.commit_id, "--json", "--limit", "2").splitlines()
@@ -227,6 +228,7 @@ class RepositoryCommands(RepoTest):
         self.assertEqual(self.cli("log", "repo", "main", "--limit", "0"), "")
         self.cli("log", "repo", "main", "--limit", "-1", status=2)
         self.assertIn("commit IDs", self.cli("compact", "repo", "main", status=2))
+        self.cli("compact", "repo", "main", "--y", status=2)
         self.assertEqual(repo.get_ref("main"), tip.commit_id)
         self.cli("compact", "repo", "main", "--yes")
         self.assertIsNone(repo.checkout("main").parent())
@@ -256,11 +258,24 @@ class RepositoryCommands(RepoTest):
         assert parent is not None
         self.assertEqual(parent.commit_id, before)
         self.assertEqual(tip.to_bytes(), old.to_bytes())
+        dated = old.branch().commit("京都", timestamp=47)
+        cg.save(dated, self.root / "dated.chrono")
+        self.cli("import", "repo", "main", "dated.chrono")
+        self.assertEqual(repo.checkout("main").to_bytes(), dated.to_bytes())
+
+    def test_bad_document_does_not_empty_a_ref(self) -> None:
+        repo = self.repo()
+        tip = repo.publish("main", rdf.parse('<urn:s> <urn:p> "value" .', "ntriples"), base=None)
+        (self.root / "empty.jsonld").touch()
+        self.cli("import", "repo", "main", "empty.jsonld", status=2)
+        self.assertEqual(repo.get_ref("main"), tip.commit_id)
 
     def test_http(self) -> None:
         repo = self.repo()
         repo.publish("main", cg.Graph().commit(), base=None)
         with repo.serve(token="test") as server, mock.patch.dict(os.environ, CHRONOGRAPH_TOKEN="test"):
+            with mock.patch.dict(os.environ, EMPTY=""):
+                self.cli("clone", server.url, "copy", "--token-env", "EMPTY", status=2)
             self.cli("clone", server.url, "copy")
             old = repo.get_ref("main")
             with repo.transaction("main") as work:
