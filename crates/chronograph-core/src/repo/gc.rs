@@ -1387,8 +1387,12 @@ mod tests {
         for _ in 0..20 {
             let token = CancelToken::new();
             let stopped = std::thread::scope(|s| {
-                let wait =
-                    s.spawn(|| cancel::run(&token, || repo.update_ref("joined", Some(id), None)));
+                let wait = s.spawn(|| {
+                    let nothing_begins = |at: &str| assert_ne!(at, "ref: locked");
+                    interleaved(nothing_begins, || {
+                        cancel::run(&token, || repo.update_ref("joined", Some(id), None))
+                    })
+                });
                 std::thread::sleep(Duration::from_millis(10));
                 token.cancel();
                 fs::remove_file(&lock).unwrap();
