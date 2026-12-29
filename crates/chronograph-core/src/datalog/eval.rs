@@ -10,6 +10,7 @@ use crate::cancel::{self, Ticker};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 use crate::ontology::datatypes;
+use crate::slots::Numbers;
 use crate::symbols::{Handle, NamesView};
 
 use super::compile::{
@@ -866,7 +867,7 @@ fn load(env: &mut Env<'_>, s: &Snapshot, store: &mut Store) -> R<()> {
             .expect("only the relations the program reads are produced")
     };
     let names = s.names();
-    let mut cache: Vec<Id> = vec![UNDEFINED; s.state().bound];
+    let mut cache = Numbers::new(s.state(), UNDEFINED);
     let mut flat: Vec<Vec<Id>> = vec![Vec::new(); prog.rels.len()];
     let mut failure: Option<Full> = None;
     let dict = &mut store.dict;
@@ -906,17 +907,18 @@ fn load(env: &mut Env<'_>, s: &Snapshot, store: &mut Store) -> R<()> {
 }
 
 fn node_id(
-    cache: &mut [Id],
+    cache: &mut Numbers,
     dict: &mut Dict,
     names: &NamesView,
     h: Handle,
     copies: &mut u64,
 ) -> std::result::Result<Id, Full> {
-    let slot = &mut cache[h as usize];
-    if *slot == UNDEFINED {
-        *slot = dict.intern(Term::Str(names.arc(h)), copies)?;
+    let mut id = cache.get(h);
+    if id == UNDEFINED {
+        id = dict.intern(Term::Str(names.arc(h)), copies)?;
+        cache.set(h, id);
     }
-    Ok(*slot)
+    Ok(id)
 }
 
 fn fresh_count(env: &mut Env<'_>, store: &mut Store, stratum: &Stratum) -> R<()> {

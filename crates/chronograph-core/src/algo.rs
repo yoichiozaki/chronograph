@@ -7,6 +7,7 @@
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
+use std::ops::IndexMut;
 use std::sync::Arc;
 
 use crate::adjacency::NeighborIter;
@@ -14,6 +15,7 @@ use crate::cancel::Ticker;
 use crate::error::{Error, Result};
 use crate::graph::{GraphState, Snapshot};
 use crate::pvec::Slot;
+use crate::slots::{NodeRanks, PerNode, Slots, with_slots};
 use crate::symbols::{Handle, NO_HANDLE, NamesView};
 
 /// Breadth-first visit order from `source` (source first). Nodes are marked when enqueued.
@@ -27,19 +29,21 @@ pub fn bfs(snapshot: &Snapshot, source: &str) -> Result<Vec<Arc<str>>> {
 }
 
 pub(crate) fn bfs_handles(state: &GraphState, s: Handle) -> Vec<Handle> {
-    let mut seen = vec![false; state.bound];
+    with_slots!(state, slots => bfs_in(slots, state, s))
+}
+
+fn bfs_in(slots: impl Slots, state: &GraphState, s: Handle) -> Vec<Handle> {
+    let mut seen = slots.array(false);
     let mut order = Vec::new();
     let mut queue = VecDeque::new();
-    seen[s as usize] = true;
+    seen[s] = true;
     queue.push_back(s);
     let ticker = Ticker::new();
     while let Some(x) = queue.pop_front() {
         ticker.tick();
         order.push(x);
         for a in state.out(x) {
-            let y = a.node as usize;
-            if !seen[y] {
-                seen[y] = true;
+            if !std::mem::replace(&mut seen[a.node], true) {
                 queue.push_back(a.node);
             }
         }
@@ -59,9 +63,13 @@ pub fn dfs(snapshot: &Snapshot, source: &str) -> Result<Vec<Arc<str>>> {
 }
 
 pub(crate) fn dfs_handles(state: &GraphState, s: Handle) -> Vec<Handle> {
-    let mut seen = vec![false; state.bound];
+    with_slots!(state, slots => dfs_in(slots, state, s))
+}
+
+fn dfs_in(slots: impl Slots, state: &GraphState, s: Handle) -> Vec<Handle> {
+    let mut seen = slots.array(false);
     let mut order = vec![s];
-    seen[s as usize] = true;
+    seen[s] = true;
     // Frames: the neighbors still to examine of each vertex on the path.
     let mut stack: Vec<NeighborIter<'_>> = vec![state.out(s).iter()];
     let ticker = Ticker::new();
@@ -69,8 +77,7 @@ pub(crate) fn dfs_handles(state: &GraphState, s: Handle) -> Vec<Handle> {
         ticker.tick();
         if let Some(a) = neighbors.next() {
             let y = a.node;
-            if !seen[y as usize] {
-                seen[y as usize] = true;
+            if !std::mem::replace(&mut seen[y], true) {
                 order.push(y);
                 stack.push(state.out(y).iter());
             }
@@ -158,6 +165,14 @@ impl TieOrder for ByRank<'_> {
     }
 }
 
+impl<S: Slots> TieOrder for NodeRanks<S> {
+    type Key = u32;
+    #[inline]
+    fn key(&self, h: Handle) -> u32 {
+        self[h]
+    }
+}
+
 impl<'a> TieOrder for ByName<'a> {
     type Key = &'a str;
     #[inline]
@@ -207,42 +222,42 @@ impl Dist for u128 {
 
 pub(crate) type Heap<D, K> = BinaryHeap<Reverse<(D, K, Handle)>>;
 
-/// Full Dijkstra over dense arrays. Stops early once `stop_at` is settled. With
+/// Full Dijkstra over scratch arrays ([`crate::slots`]). Stops early once `stop_at` is settled. With
 /// `compute_ranks` ties are broken by ranks, computed when missing (`Snapshot::node_ranks`);
 /// otherwise by string comparison when no table of the lineage covers the version. With
 /// `reverse` a directed graph is searched against arc direction (distances *to* `source`).
-pub(crate) fn dijkstra_dense(
+pub(crate) fn dijkstra_dense<S: Slots>(
+    slots: S,
     snapshot: &Snapshot,
     source: Handle,
     stop_at: Option<Handle>,
     compute_ranks: bool,
     reverse: bool,
     work: &mut Work,
-) -> Result<Vec<Label>> {
+) -> Result<PerNode<S, Vec<Label>>> {
     let state = snapshot.state();
     let incoming = reverse && snapshot.is_directed();
     let narrow = state.distances_fit_u64();
     let ranks = if compute_ranks {
-        Some(snapshot.node_ranks())
+        Some(snapshot.node_ranks(slots))
     } else {
-        snapshot.tie_ranks(false)
+        snapshot.known_ranks(slots, false)
     };
     match ranks {
         Some(ranks) => {
-            let tie = ByRank(&ranks);
             if narrow {
-                dijkstra_with::<u64, _>(state, incoming, &tie, source, stop_at, work)
+                dijkstra_with::<u64, _, _>(slots, state, incoming, &ranks, source, stop_at, work)
             } else {
-                dijkstra_with::<u128, _>(state, incoming, &tie, source, stop_at, work)
+                dijkstra_with::<u128, _, _>(slots, state, incoming, &ranks, source, stop_at, work)
             }
         }
         None => {
             let names = snapshot.names();
             let tie = ByName(&names);
             if narrow {
-                dijkstra_with::<u64, _>(state, incoming, &tie, source, stop_at, work)
+                dijkstra_with::<u64, _, _>(slots, state, incoming, &tie, source, stop_at, work)
             } else {
-                dijkstra_with::<u128, _>(state, incoming, &tie, source, stop_at, work)
+                dijkstra_with::<u128, _, _>(slots, state, incoming, &tie, source, stop_at, work)
             }
         }
     }
@@ -250,16 +265,17 @@ pub(crate) fn dijkstra_dense(
 
 /// Dijkstra worker. `incoming` relaxes incoming instead of outgoing adjacency (reverse search
 /// on a directed graph).
-pub(crate) fn dijkstra_with<D: Dist, T: TieOrder>(
+pub(crate) fn dijkstra_with<D: Dist, T: TieOrder, S: Slots>(
+    slots: S,
     state: &GraphState,
     incoming: bool,
     tie: &T,
     source: Handle,
     stop_at: Option<Handle>,
     work: &mut Work,
-) -> Result<Vec<Label>> {
-    let mut labels = vec![Label::vacant(); state.bound];
-    labels[source as usize] = Label::new(0, NO_HANDLE)?;
+) -> Result<PerNode<S, Vec<Label>>> {
+    let mut labels = slots.array(Label::vacant());
+    labels[source] = Label::new(0, NO_HANDLE)?;
     let mut heap: Heap<D, T::Key> = BinaryHeap::new();
     heap.push(Reverse((D::narrow(0), tie.key(source), source)));
     work.heap_pushes += 1;
@@ -270,13 +286,13 @@ pub(crate) fn dijkstra_with<D: Dist, T: TieOrder>(
 /// The Dijkstra loop shared by fresh builds and the dense phase of incremental updates: pops
 /// the smallest entry of `heap`, skips stale entries (the label improved after the push), stops
 /// once `stop_at` is settled, and relaxes every arc of a settled vertex (incoming arcs with
-/// `incoming`), writing a label only on strict improvement. `labels` holds one slot per handle
-/// below `state.bound` (vacant = not reached yet).
+/// `incoming`), writing a label only on strict improvement. `labels` has a slot for every node of
+/// the version (vacant = not reached yet).
 pub(crate) fn settle<D: Dist, T: TieOrder>(
     state: &GraphState,
     incoming: bool,
     tie: &T,
-    labels: &mut [Label],
+    labels: &mut impl IndexMut<Handle, Output = Label>,
     heap: &mut Heap<D, T::Key>,
     stop_at: Option<Handle>,
     work: &mut Work,
@@ -285,7 +301,7 @@ pub(crate) fn settle<D: Dist, T: TieOrder>(
     while let Some(Reverse((d, _, x))) = heap.pop() {
         ticker.tick();
         work.heap_pops += 1;
-        if labels[x as usize].dist() != d.wide() {
+        if labels[x].dist() != d.wide() {
             continue; // stale entry: the label improved after this push
         }
         if stop_at == Some(x) {
@@ -295,7 +311,7 @@ pub(crate) fn settle<D: Dist, T: TieOrder>(
         work.scanned_edges += out.len() as u64;
         for a in out {
             let nd = d.plus(a.weight()).ok_or(Error::Overflow("distance"))?;
-            let slot = &mut labels[a.node as usize];
+            let slot = &mut labels[a.node];
             if slot.is_vacant() || nd.wide() < slot.dist() {
                 *slot = Label::new(nd.wide(), x)?;
                 work.successful_relaxations += 1;
@@ -316,16 +332,33 @@ pub fn shortest_path(
 ) -> Result<Option<Vec<Arc<str>>>> {
     let s = snapshot.resolve(source)?;
     let t = snapshot.resolve(target)?;
+    with_slots!(snapshot.state(), slots => shortest_path_in(slots, snapshot, s, t))
+}
+
+fn shortest_path_in(
+    slots: impl Slots,
+    snapshot: &Snapshot,
+    s: Handle,
+    t: Handle,
+) -> Result<Option<Vec<Arc<str>>>> {
     let names = snapshot.names();
     // A single-pair query may settle only a few nodes: never pay for a rank table here.
-    let labels = dijkstra_dense(snapshot, s, Some(t), false, false, &mut Work::default())?;
-    if labels[t as usize].is_vacant() {
+    let labels = dijkstra_dense(
+        slots,
+        snapshot,
+        s,
+        Some(t),
+        false,
+        false,
+        &mut Work::default(),
+    )?;
+    if labels[t].is_vacant() {
         return Ok(None);
     }
     let mut path = vec![t];
     let mut cur = t;
     while cur != s {
-        cur = labels[cur as usize].pred;
+        cur = labels[cur].pred;
         path.push(cur);
     }
     path.reverse();

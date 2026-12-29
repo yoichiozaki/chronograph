@@ -57,6 +57,7 @@ use crate::error::{Error, Result};
 use crate::graph::{GraphState, Neighbors, SharingReport, Snapshot};
 use crate::order::{IdOrder, end_ids};
 use crate::pvec::{CopyStats, PVec, Slot};
+use crate::slots::{All, PerNode, with_slots};
 use crate::symbols::{Handle, NO_HANDLE};
 use crate::version::{VersionId, VersionMeta, descendant_path};
 
@@ -450,9 +451,10 @@ impl ShortestPaths {
     ) -> Result<Self> {
         let mut work = Work::default();
         let reverse = options.direction == Direction::Reverse;
-        let dense = dijkstra_dense(snapshot, source, None, true, reverse, &mut work)?;
+        let labels = with_slots!(snapshot.state(), slots => {
+            dijkstra_dense(slots, snapshot, source, None, true, reverse, &mut work)?.into_trie()
+        });
         stats.absorb(&work);
-        let labels = PVec::from_dense(&dense);
         stats.changed_labels = labels.len() as u64;
         Ok(ShortestPaths {
             inner: Arc::new(PathsInner {
@@ -741,7 +743,10 @@ impl ShortestPaths {
                 view.state,
                 view.incoming(),
                 tie,
-                dense,
+                &mut PerNode {
+                    slots: All(view.state.bound),
+                    values: &mut dense[..],
+                },
                 &mut cx.heap,
                 None,
                 &mut cx.work,
