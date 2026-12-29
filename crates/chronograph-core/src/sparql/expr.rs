@@ -410,33 +410,10 @@ pub(crate) fn compare_keys(a: Option<&SortKey>, b: Option<&SortKey>) -> Ordering
     }
 }
 
-fn days_from_civil(year: i64, month: u8, day: u8) -> i128 {
-    let y = i128::from(year) - i128::from(month <= 2);
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let m = i128::from(month);
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + i128::from(day) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
-}
-
 /// Seconds since 1970 in UTC (a value without time zone as if UTC) and the padded fraction.
 pub(super) fn instant(v: &xsd::Value) -> (i128, String) {
-    let (date, h, m, s, frac) = match v {
-        xsd::Value::DateTime(t) => (&t.date, t.hour, t.minute, t.second, t.fraction.to_string()),
-        xsd::Value::Date(d) => (d, 0, 0, 0, String::new()),
-        _ => unreachable!("a date or a date-time"),
-    };
-    let secs = days_from_civil(date.year, date.month, date.day) * 86_400
-        + i128::from(h) * 3600
-        + i128::from(m) * 60
-        + i128::from(s)
-        - i128::from(date.tz.unwrap_or(0)) * 60;
-    let mut frac = frac;
-    while frac.len() < 24 {
-        frac.push('0');
-    }
-    (secs, frac)
+    let (secs, fraction) = xsd::instant_as_utc(v).expect("a date or a date-time");
+    (secs, format!("{fraction:0<24}"))
 }
 
 /// The key of a view.

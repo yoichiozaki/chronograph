@@ -737,6 +737,27 @@ pub(crate) fn write_node_id(out: &mut String, t: &Term) {
     }
 }
 
+/// The node ID of the triple term whose parts have these node IDs, `None` if RDF has no such term:
+/// the subject is an IRI or a blank node, and the predicate an IRI.
+pub(crate) fn triple_id([s, p, o]: [&str; 3]) -> Option<String> {
+    let is_iri = |id: &str| !id.starts_with(['_', '"', '<']);
+    if !(is_iri(s) || s.starts_with('_')) || !is_iri(p) {
+        return None;
+    }
+    let mut id = String::with_capacity(s.len() + p.len() + o.len() + 14);
+    id.push_str("<<(");
+    for part in [s, p, o] {
+        id.push(' ');
+        if is_iri(part) {
+            write_iri(&mut id, part);
+        } else {
+            id.push_str(part);
+        }
+    }
+    id.push_str(" )>>");
+    Some(id)
+}
+
 /// Appends the canonical N-Quads line of a quad (with its line feed).
 pub(crate) fn write_quad(out: &mut String, q: &Quad) {
     write_term(out, &q.subject);

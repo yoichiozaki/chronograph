@@ -30,6 +30,7 @@ use crate::rdf::check::{Ends, Kind, NO_PREDICATE, check_edge, why_no_triple};
 use crate::rdf::mapping::{
     attribute_triples, key_of, mark_blanks, reifier, split_key, with_predicate,
 };
+use crate::rdf::term::triple_id;
 use crate::rdf::{Graphs, Iri, MAX_NESTING, Quad, RDF_REIFIES, Term, Triple};
 use crate::symbols::{Handle, NamesView};
 use crate::version::Lineage;
@@ -68,27 +69,6 @@ impl Tid {
     fn extra_index(self) -> usize {
         (self.0 - EXTRA) as usize
     }
-}
-
-/// The node ID of the triple term whose parts have these node IDs, `None` if RDF has no such term:
-/// the subject is an IRI or a blank node, and the predicate an IRI.
-pub(crate) fn triple_id([s, p, o]: [&str; 3]) -> Option<String> {
-    let is_iri = |id: &str| !id.starts_with(['_', '"', '<']);
-    if !(is_iri(s) || s.starts_with('_')) || !is_iri(p) {
-        return None;
-    }
-    let mut id = String::with_capacity(s.len() + p.len() + o.len() + 14);
-    id.push_str("<<(");
-    for part in [s, p, o] {
-        id.push(' ');
-        if is_iri(part) {
-            id.extend(["<", part, ">"]);
-        } else {
-            id.push_str(part);
-        }
-    }
-    id.push_str(" )>>");
-    Some(id)
 }
 
 /// [`triple_id`], but `LimitExceeded` for a term that would nest deeper than any can.
