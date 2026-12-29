@@ -59,6 +59,9 @@ JSONLD = {
     "tests/toRdf/a.nq": CRLF,
     "tests/fromRdf-manifest.jsonld": b'{"sequence":[{"input":"fromRdf/a.nq"}]}',
     "tests/fromRdf/a.nq": CRLF,
+    "tests/compact-manifest.jsonld": b'{"sequence":[{"input":"compact/a.jsonld","context":"compact/c.jsonld"}]}',
+    "tests/compact/a.jsonld": b"{}",
+    "tests/compact/c.jsonld": b'{"@context":{}}',
 }
 SPARQL_SUITES = {
     "sparql10": vendor_w3c_sparql.SUITES_10,

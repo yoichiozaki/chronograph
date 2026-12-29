@@ -176,23 +176,37 @@ fn options(
 }
 
 type JsonLdRead = (Vec<(String, String)>, Option<String>, Option<String>);
-
-fn direction(format: Format, name: Option<&str>) -> core::Result<Option<RdfDirection>> {
-    if format != Format::JsonLd {
-        return Err(core::Error::InvalidArgument(
-            "JSON-LD options require the jsonld format".into(),
-        ));
-    }
-    name.map(RdfDirection::parse).transpose()
-}
+type JsonLdWrite = (
+    bool,
+    bool,
+    Option<String>,
+    Option<String>,
+    Vec<(String, String)>,
+    bool,
+);
 
 fn jsonld(format: Format, ld: Option<JsonLdRead>) -> core::Result<Option<JsonLd>> {
     let Some((contexts, expand_context, mode)) = ld else {
         return Ok(None);
     };
-    let mut options = JsonLd {
+    Ok(Some(JsonLd {
         expand_context,
-        rdf_direction: direction(format, mode.as_deref())?,
+        ..jsonld_options(format, mode.as_deref(), contexts)?
+    }))
+}
+
+fn jsonld_options(
+    format: Format,
+    mode: Option<&str>,
+    contexts: Vec<(String, String)>,
+) -> core::Result<JsonLd> {
+    if format != Format::JsonLd {
+        return Err(core::Error::InvalidArgument(
+            "JSON-LD options require the jsonld format".into(),
+        ));
+    }
+    let mut options = JsonLd {
+        rdf_direction: mode.map(RdfDirection::parse).transpose()?,
         ..JsonLd::default()
     };
     for (url, text) in contexts {
@@ -203,7 +217,7 @@ fn jsonld(format: Format, ld: Option<JsonLdRead>) -> core::Result<Option<JsonLd>
             ));
         }
     }
-    Ok(Some(options))
+    Ok(options)
 }
 
 fn prefixes_arg(prefixes: Vec<(String, String)>) -> PyResult<Prefixes> {
@@ -316,6 +330,7 @@ fn _rdf_append_into(
     import_into(graph, data, format, options, ld, dropped, true)
 }
 
+/// Serializes RDF, optionally compacting JSON-LD with a caller-supplied context.
 #[pyfunction]
 #[pyo3(signature = (snapshot, format, prefixes, ld=None))]
 fn _rdf_serialize(
@@ -323,7 +338,7 @@ fn _rdf_serialize(
     snapshot: PyRef<'_, PySnapshot>,
     format: &str,
     prefixes: Vec<(String, String)>,
-    ld: Option<(bool, bool, Option<String>)>,
+    ld: Option<JsonLdWrite>,
 ) -> PyResult<String> {
     let (s, format, prefixes) = (
         snapshot.inner.clone(),
@@ -331,12 +346,13 @@ fn _rdf_serialize(
         prefixes_arg(prefixes)?,
     );
     py.compute(move || {
-        if let Some((use_native_types, use_rdf_type, mode)) = ld {
+        if let Some((use_native_types, use_rdf_type, mode, context, contexts, compact)) = ld {
             JsonLd {
                 use_native_types,
                 use_rdf_type,
-                rdf_direction: direction(format, mode.as_deref())?,
-                ..JsonLd::default()
+                context,
+                compact_arrays: Some(compact),
+                ..jsonld_options(format, mode.as_deref(), contexts)?
             }
             .serialize(&s)
         } else {

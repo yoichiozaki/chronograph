@@ -14,6 +14,23 @@ fn dataset(doc: &str) -> rdf::Dataset {
 }
 
 #[test]
+fn compaction_preserves_unmatched_values_and_list_indexes() {
+    let ld = Options {
+        context: Some(r#"{"p":{"@id":"urn:p","@container":"@list"},"q":{"@id":"urn:q","@type":"@id"},"@language":"en"}"#.into()),
+        ..Options::default()
+    };
+    let doc = r#"{"@id":"urn:s","urn:p":{"@list":[1],"@index":"first"},"urn:q":[{"@id":"urn:o"},{"@value":"plain"}]}"#;
+    let compact = ld.compact(doc, None).unwrap();
+    assert!(compact.contains(r#""@index":"first""#), "{compact}");
+    assert!(compact.contains(r#""q":"urn:o""#), "{compact}");
+    let data = dataset(doc);
+    assert_eq!(dataset(&compact), data);
+    let written = ld.write(&data).unwrap();
+    assert!(written.contains(r#""p":["#), "{written}");
+    assert_eq!(dataset(&written), data);
+}
+
+#[test]
 fn dropped_statements_point_to_the_key_or_value_that_failed() {
     use rdf::DropReason::*;
     for (line, token, value, reason) in [

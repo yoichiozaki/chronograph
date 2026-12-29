@@ -284,6 +284,15 @@ def _context_text(value: JsonLdContext | list[object], *, initial: bool = False)
         raise InvalidValueError(f"invalid JSON-LD context: {error}") from error
 
 
+def _jsonld_contexts(contexts: Mapping[str, JsonLdContext] | None) -> list[tuple[str, str]]:
+    remote = []
+    for url, value in _entries("contexts", contexts):
+        if not isinstance(url, str):
+            raise TypeError("a JSON-LD context URL must be a str")
+        remote.append((str.__str__(url), _context_text(value)))
+    return remote
+
+
 def _jsonld_read(
     contexts: Mapping[str, JsonLdContext] | None,
     expand_context: JsonLdContext | list[object] | None,
@@ -291,11 +300,7 @@ def _jsonld_read(
 ) -> tuple[list[tuple[str, str]], str | None, str | None] | None:
     if contexts is None and expand_context is None and rdf_direction is None:
         return None
-    remote = []
-    for url, value in _entries("contexts", contexts):
-        if not isinstance(url, str):
-            raise TypeError("a JSON-LD context URL must be a str")
-        remote.append((str.__str__(url), _context_text(value)))
+    remote = _jsonld_contexts(contexts)
     initial = None if expand_context is None else _context_text(expand_context, initial=True)
     return remote, initial, rdf_direction
 
@@ -424,16 +429,22 @@ def serialize(
     format: Format | str = "turtle",
     *,
     prefixes: Mapping[str, str] | None = None,
+    context: JsonLdContext | list[object] | None = None,
+    contexts: Mapping[str, JsonLdContext] | None = None,
+    compact_arrays: bool = True,
     use_native_types: bool = False,
     use_rdf_type: bool = False,
     rdf_direction: RdfDirection | None = None,
 ) -> str:
     """The RDF a snapshot holds, as text: canonical N-Triples or N-Quads (sorted lines,
-    byte-for-byte deterministic), readable Turtle, TriG or RDF/XML, or expanded JSON-LD. ``prefixes``
+    byte-for-byte deterministic), readable Turtle, TriG or RDF/XML, or JSON-LD. ``prefixes``
     (prefix → namespace) extend :data:`PREFIXES` in Turtle, TriG and RDF/XML, where only the
     prefixes used are declared.
 
-    In JSON-LD, ``use_native_types`` writes native booleans and numbers (which can change
+    JSON-LD is expanded unless ``context`` supplies a dictionary, list, JSON text or a URL
+    in ``contexts``. The compact document includes that context as ``@context``. Pass
+    ``compact_arrays=False`` to keep single values in arrays. No contexts are fetched.
+    ``use_native_types`` writes native booleans and numbers (which can change
     lexical forms and datatypes), ``use_rdf_type`` keeps ``rdf:type`` as a property instead of
     ``@type``, and ``rdf_direction`` recognizes the corresponding direction mapping.
     Triple terms and RDF 1.2 directional strings have no JSON-LD 1.1 representation, and RDF/XML
@@ -447,7 +458,11 @@ def serialize(
     """
     native = _interop._switch("use_native_types", use_native_types)
     ordinary = _interop._switch("use_rdf_type", use_rdf_type)
-    ld = (native, ordinary, rdf_direction) if native or ordinary or rdf_direction is not None else None
+    compact = _interop._switch("compact_arrays", compact_arrays)
+    ld = None
+    if native or ordinary or rdf_direction is not None or context is not None or contexts is not None or not compact:
+        text = None if context is None else _context_text(context, initial=True)
+        ld = (native, ordinary, rdf_direction, text, _jsonld_contexts(contexts), compact)
     return _rdf_serialize(snapshot, format, [*_entries("prefixes", prefixes)], ld)
 
 

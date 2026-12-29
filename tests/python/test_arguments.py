@@ -973,7 +973,13 @@ class Arguments(unittest.TestCase):
             "urn:first": {"@context": {"p": definitions["p"]}},
             "urn:second": {"@context": {"q": definitions["q"]}},
         }
+        named = rdf.parse('<urn:s> <urn:p> "p"; <urn:q> "q" .', "ttl")
         cases: dict[tuple[str, str], tuple[Callable[[Any], object], Any]] = {
+            ("rdf.serialize", "context"): (lambda x: rdf.serialize(named, "jsonld", context=x), definitions),
+            ("rdf.serialize", "contexts"): (
+                lambda x: rdf.serialize(named, "jsonld", context=list(contexts), contexts=x),
+                contexts,
+            ),
             **{
                 (f"rdf.{method}", name): (jsonld(method, name), content)
                 for method in ("parse", "parse_dataset", "canonicalize", "append_into", "load_into")

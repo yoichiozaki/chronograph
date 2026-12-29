@@ -606,10 +606,30 @@ Syntax errors have positions as above; processing errors include the JSON-LD err
   no syntax for those or for triple terms. Writing either, including an annotation that needs
   a triple term, raises `InvalidValueError`. Use TriG for these.
 
-**What is written.** A deterministic array of expanded nodes, with full IRIs, named graphs
+**What is written.** By default, a deterministic array of expanded nodes, with full IRIs, named graphs
 under `@graph` and ordinary lists under `@list`. Shared cells, cycles and deeply nested lists
-stay explicit. There is no compaction (`prefixes` do not apply), framing, HTML extraction,
-generalized RDF or 1.0 processing mode. By default, numbers keep their lexical forms as typed
+stay explicit. `prefixes` do not apply. There is no framing, HTML extraction, generalized RDF
+or 1.0 processing mode.
+
+To write compact JSON-LD, pass `context` in the same forms as `expand_context`: a dictionary
+with or without the `@context` wrapper, a list, JSON text, or a URL in `contexts`. The writer
+includes the context as `@context`. A URL stays a URL, so supply `contexts` again when reading.
+For example, with `book` above:
+
+```python
+import json
+
+compact = rdf.serialize(book, "jsonld", context="https://books.example/terms", contexts=contexts)
+assert json.loads(compact)["author"] == "https://books.example/people/1"
+assert rdf.canonicalize(compact, "jsonld", contexts=contexts) == rdf.canonicalize(book)
+```
+
+The writer chooses terms according to the values they describe and leaves values explicit
+when the context cannot express them. A single value is written without an array where
+allowed. Set `compact_arrays=False` to keep arrays (`Some(false)` in Rust).
+Compaction does not restore the layout of the original document.
+
+By default, numbers keep their lexical forms as typed
 strings. A noncanonical `rdf:JSON` string keeps its explicit datatype so reading it back
 does not change its spelling. So does a JSON value that would nest too deeply in the output.
 An invalid one is an error. Two options:
@@ -777,17 +797,23 @@ run for software development: they are not a claim of conformance.
 
 The [W3C JSON-LD API tests](https://github.com/w3c/json-ld-api) are vendored separately
 under `crates/chronograph-core/tests/data/w3c-jsonld` with their licence. `tests/jsonld_w3c.rs`
-pins all counts and checks 502 cases, including the non-normative direction and JCS examples:
+pins all counts and checks 736 cases, including the non-normative direction and JCS examples:
 
 - `toRdf`: 340 evaluations by dataset isomorphism against the published N-Quads, 16 positive
   syntax cases and 93 errors with their exact codes. The manifest and every context are local.
 - `fromRdf`: 51 evaluations by JSON-LD object comparison (order matters for `@list`, not for
   sets) using a separate JSON reader, and two invalid JSON literals.
-- All 20 exclusions require JSON-LD 1.0. In `toRdf`, `specVersion` selects 1.0 for
+- `compact`: 226 evaluations against the published JSON after expansion and compaction, and
+  eight errors with their exact codes. The comparison ignores object key order but preserves
+  array order, including lists and JSON literals hidden behind terms in the context.
+- All 33 exclusions require JSON-LD 1.0. In `toRdf`, `specVersion` selects 1.0 for
   `#t0118`, `#te014`, `#te026`, `#te038`, `#te071`, `#te115`, `#te116`, `#ter02`, `#ter03`,
   `#ter24`, `#ter32`; `processingMode` requests 1.0 for `#tc029`, `#te075`, `#tep02`,
   `#ter21`, `#ter42`, `#tpi01`, `#tso01`, `#ttn01`. `#t0118` and `#te075` also require
   generalized RDF. In `fromRdf`, `#t0008` is specific to 1.0; `#tli03` tests its 1.1 semantics.
+  In `compact`, `specVersion` selects 1.0 for `#t0038` and `#te001`; `processingMode`
+  requests 1.0 for `#t0075`, `#t0106`, `#tep05`, `#tep07`, `#tep10`, `#tep11`, `#tep12`,
+  `#tep13`, `#tep14`, `#tep15` and `#tp001`.
 
 On generated JSON-LD documents `tests/python/test_jsonld.py` checks both directions by
 rdflib graph isomorphism. rdflib 7.6.0 starts serialization at IRIs and unreferenced blank

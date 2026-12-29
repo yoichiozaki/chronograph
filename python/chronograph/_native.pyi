@@ -1514,7 +1514,7 @@ def _rdf_serialize(
     snapshot: Snapshot,
     format: str,
     prefixes: Sequence[tuple[str, str]],
-    ld: tuple[bool, bool, str | None] | None = None,
+    ld: tuple[bool, bool, str | None, str | None, Sequence[tuple[str, str]], bool] | None = None,
 ) -> str: ...
 def _rdf_canonicalize(
     source: Snapshot | str | Buffer,
