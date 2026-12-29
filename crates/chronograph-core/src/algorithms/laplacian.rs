@@ -178,8 +178,7 @@ impl Modes {
             let space = &self.vectors[start..end];
             start = end;
             if let [vector] = space {
-                let zero = noise.max(1e-12);
-                let first = vector.iter().find(|x| x.abs() > zero);
+                let first = vector.iter().find(|x| x.abs() > noise);
                 let sign = first.map_or(1.0, |x| x.signum());
                 // Adding 0 turns -0 into 0.
                 let vector = vector.iter().map(|x| sign * x + 0.0).collect();
@@ -194,15 +193,23 @@ impl Modes {
                 }
                 ticker.tick_by(1 + (chosen.len() + 1) * space.len() / 32);
                 let mut direction: Vec<f64> = space.iter().map(|x| x[node]).collect();
-                for other in &chosen {
-                    let along = dot(&direction, other);
-                    for (x, y) in direction.iter_mut().zip(other) {
-                        *x -= along * y;
+                // A short remainder can still contain rounding errors along earlier
+                // directions. Project those out again before normalizing it.
+                let mut length = dot(&direction, &direction).sqrt();
+                for _ in 0..2 {
+                    let before = length;
+                    for other in &chosen {
+                        let along = dot(&direction, other);
+                        for (x, y) in direction.iter_mut().zip(other) {
+                            *x -= along * y;
+                        }
+                    }
+                    length = dot(&direction, &direction).sqrt();
+                    if length >= before / 2.0 {
+                        break;
                     }
                 }
-                // The shorter a projection, the less certain its direction.
-                let length = dot(&direction, &direction).sqrt();
-                if length <= 1e-6 {
+                if length <= noise {
                     continue;
                 }
                 direction.iter_mut().for_each(|x| *x /= length);

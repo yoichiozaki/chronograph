@@ -773,18 +773,27 @@ pub fn edge_betweenness_centrality(
     out
 }
 
-/// In-neighbor sums `sum_u x[u] * w(u, v)` (incident neighbors if undirected), with weights
+/// In-neighbor sums `alpha * sum_u x[u] * w(u, v)` (incident neighbors if undirected), with weights
 /// as strengths or 1.
-fn in_products(g: &Rows, x: &[f64], weighted: bool, out: &mut [f64]) {
+fn in_products(g: &Rows, x: &[f64], weighted: bool, alpha: f64, out: &mut [f64]) {
     let ticker = Ticker::new();
     for (v, o) in out.iter_mut().enumerate() {
         ticker.tick();
         let (from, ws) = g.adj(v, g.directed);
-        *o = from
-            .iter()
-            .zip(ws)
-            .map(|(&u, &w)| x[u as usize] * if weighted { w as f64 } else { 1.0 })
-            .sum();
+        let sum = |scale: f64| {
+            from.iter()
+                .zip(ws)
+                .map(|(&u, &w)| x[u as usize] * scale * if weighted { w as f64 } else { 1.0 })
+                .sum::<f64>()
+        };
+        let product = sum(1.0);
+        *o = if product.is_finite() || alpha == 1.0 {
+            alpha * product
+        } else {
+            // Leave room for a u64 weight and the number of neighbors. Restore
+            // the scale only after multiplying by the damping factor.
+            times_pow2(alpha * sum(pow2(-128)), 128)
+        };
     }
 }
 
@@ -844,7 +853,7 @@ pub fn eigenvector_centrality(
     let mut x = vec![1.0 / n as f64; n];
     let mut next = vec![0.0; n];
     for _ in 0..max_iter {
-        in_products(&g, &x, weighted, &mut next);
+        in_products(&g, &x, weighted, 1.0, &mut next);
         for (y, &old) in next.iter_mut().zip(&x) {
             *y += old;
         }
@@ -896,8 +905,8 @@ pub fn katz_centrality(
     let mut x = vec![0.0; n];
     let mut next = vec![0.0; n];
     for _ in 0..max_iter {
-        in_products(&g, &x, weighted, &mut next);
-        next.iter_mut().for_each(|y| *y = alpha * *y + beta);
+        in_products(&g, &x, weighted, alpha, &mut next);
+        next.iter_mut().for_each(|y| *y += beta);
         let err: f64 = next.iter().zip(&x).map(|(a, b)| (a - b).abs()).sum();
         std::mem::swap(&mut x, &mut next);
         if err < n as f64 * tol {
