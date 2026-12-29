@@ -14,6 +14,147 @@ fn dataset(doc: &str) -> rdf::Dataset {
 }
 
 #[test]
+fn dropped_statements_point_to_the_key_or_value_that_failed() {
+    use rdf::DropReason::*;
+    for (line, token, value, reason) in [
+        (
+            r#"{"\u006eame":"Ada"}"#,
+            r#""\u006eame""#,
+            "name",
+            UnmappedProperty,
+        ),
+        (r#"{"urn:é":[null]}"#, "null", "null", NullValue),
+        (r#"{"urn:p":{"@value":null}}"#, "null", "null", NullValue),
+        (r#"{"@value":"alone"}"#, r#""alone""#, "alone", FreeFloating),
+        (r#"{"@id":"urn:x"}"#, r#""urn:x""#, "urn:x", FreeFloating),
+        (r#"{"@list":[1,2]}"#, r#""@list""#, "@list", FreeFloating),
+        (r#"{"@id":"s","urn:p":1}"#, r#""s""#, "s", RelativeIri),
+        (r#"{"@type":["T"]}"#, r#""T""#, "T", RelativeIri),
+        (r#"{"urn:p":{"@id":"x"}}"#, r#""x""#, "x", RelativeIri),
+        (r#"{"urn:a b":1}"#, r#""urn:a b""#, "urn:a b", InvalidIri),
+        (r#"{"_:p":2}"#, r#""_:p""#, "_:p", BlankPredicate),
+        (
+            r#"{"@context":{"p":{"@id":"urn:p","@container":"@id"}},"p":{"rel":{}}}"#,
+            r#""rel""#,
+            "rel",
+            RelativeIri,
+        ),
+        (
+            r#"{"@context":{"p":{"@id":"urn:p","@container":"@language"}},"p":{"a b":"x"}}"#,
+            r#""a b""#,
+            "a b",
+            InvalidLanguage,
+        ),
+        (
+            r#"{"urn:p":{"@value":"x","@language":"a b"}}"#,
+            r#""a b""#,
+            "a b",
+            InvalidLanguage,
+        ),
+    ] {
+        let doc = format!("\r\n  {line}");
+        let offset = doc.find(token).unwrap();
+        let column = doc[2..offset].chars().count() + 1;
+        let options = Options {
+            dropped: Some(rdf::Dropped::default()),
+            ..Options::default()
+        };
+        assert!(options.parse_dataset(&doc, None).unwrap().is_empty());
+        let dropped = options.dropped.unwrap();
+        assert_eq!(dropped.count(), 1, "{line}");
+        let entries = dropped.entries();
+        let entry = &entries[0];
+        assert_eq!(
+            (entry.reason, entry.value.as_str()),
+            (reason, value),
+            "{line}"
+        );
+        assert_eq!(
+            (entry.line, entry.column, entry.offset),
+            (2, column, offset),
+            "{line}"
+        );
+        let strict = Options {
+            dropped: Some(rdf::Dropped::error()),
+            ..Options::default()
+        };
+        assert!(
+            matches!(
+                strict.parse_dataset(&doc, None),
+                Err(Error::RdfSyntax { line: 2, column: c, offset: o, .. }) if c == column && o == offset
+            ),
+            "{line}"
+        );
+    }
+}
+
+#[test]
+fn a_graph_container_keeps_the_link_but_not_a_free_floating_list() {
+    let doc = r#"{"@context":{"g":{"@id":"urn:g","@container":"@graph"}},"g":{"@list":[1]}}"#;
+    let options = Options {
+        dropped: Some(rdf::Dropped::default()),
+        ..Options::default()
+    };
+    let data = options.parse_dataset(doc, None).unwrap();
+    assert_eq!(data.to_nquads(), "_:g0 <urn:g> _:g1 .\n");
+    let dropped = options.dropped.unwrap();
+    assert_eq!(dropped.count(), 1);
+    let entries = dropped.entries();
+    assert_eq!(entries[0].reason, rdf::DropReason::FreeFloating);
+    assert_eq!(entries[0].offset, doc.find("\"@list\"").unwrap());
+}
+
+#[test]
+fn metadata_and_json_literals_are_not_dropped_statements() {
+    let doc = r#"{
+        "@context":{"unused":null,"item":{"@id":"urn:p","@type":"@json"}},
+        "@id":"a", "@index":"key", "item":null,
+        "urn:q":{"@value":"word","@direction":"ltr"}
+    }"#;
+    let options = ParseOptions {
+        base: Some("https://ex/".into()),
+        dropped: Some(rdf::Dropped::error()),
+        ..ParseOptions::default()
+    };
+    let data = options.parse_dataset(doc, Format::JsonLd).unwrap();
+    assert_eq!(
+        data.to_nquads(),
+        format!(
+            "<https://ex/a> <urn:p> \"null\"^^<{RDF}JSON> .\n<https://ex/a> <urn:q> \"word\" .\n"
+        )
+    );
+}
+
+#[test]
+fn dropped_counts_all_but_keeps_only_the_first_hundred() {
+    let doc = format!(
+        r#"{{"@context":{{"a":null}},"@index":"key","urn:p":[{}{{"@value":null,"@type":"@json"}}]}}"#,
+        "null,".repeat(107)
+    );
+    let options = Options {
+        dropped: Some(rdf::Dropped::default()),
+        ..Options::default()
+    };
+    assert_eq!(options.parse_dataset(&doc, None).unwrap().len(), 1);
+    let dropped = options.dropped.unwrap();
+    assert_eq!(dropped.count(), 107);
+    let expected: Vec<_> = doc
+        .match_indices("null")
+        .skip(1)
+        .take(100)
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(
+        dropped
+            .entries()
+            .iter()
+            .map(|e| e.offset)
+            .collect::<Vec<_>>(),
+        expected
+    );
+}
+
+#[test]
 fn a_colon_in_a_path_or_query_does_not_make_the_base_absolute() {
     let root = "http://example.org/root/";
     let options = ParseOptions {

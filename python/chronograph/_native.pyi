@@ -1473,12 +1473,16 @@ def _rdf_parse(
     message: str = "",
     work_limit: SupportsIndex | None = None,
     ld: tuple[list[tuple[str, str]], str | None, str | None] | None = None,
+    *,
+    dropped: Literal["ignore", "error"] | Callable[[dict[str, str | int]], object],
 ) -> Snapshot: ...
 def _rdf_parse_quads(
     data: str | Buffer,
     format: str,
     base: str | None = None,
     ld: tuple[list[tuple[str, str]], str | None, str | None] | None = None,
+    *,
+    dropped: Literal["ignore", "error"] | Callable[[dict[str, str | int]], object],
 ) -> list[tuple[str, str, str, str | None]]: ...
 def _rdf_load_into(
     graph: Graph,
@@ -1487,6 +1491,8 @@ def _rdf_load_into(
     base: str | None = None,
     work_limit: SupportsIndex | None = None,
     ld: tuple[list[tuple[str, str]], str | None, str | None] | None = None,
+    *,
+    dropped: Literal["ignore", "error"] | Callable[[dict[str, str | int]], object],
 ) -> None: ...
 def _rdf_append_into(
     graph: Graph,
@@ -1495,6 +1501,8 @@ def _rdf_append_into(
     base: str | None = None,
     work_limit: SupportsIndex | None = None,
     ld: tuple[list[tuple[str, str]], str | None, str | None] | None = None,
+    *,
+    dropped: Literal["ignore", "error"] | Callable[[dict[str, str | int]], object],
 ) -> None: ...
 def _rdf_serialize(
     snapshot: Snapshot,
@@ -1509,6 +1517,8 @@ def _rdf_canonicalize(
     hash: str = "sha256",
     work_limit: SupportsIndex | None = None,
     ld: tuple[list[tuple[str, str]], str | None, str | None] | None = None,
+    *,
+    dropped: Literal["ignore", "error"] | Callable[[dict[str, str | int]], object],
 ) -> str: ...
 def _rdf_graphs(snapshot: Snapshot) -> list[str]: ...
 def _rdf_quads(

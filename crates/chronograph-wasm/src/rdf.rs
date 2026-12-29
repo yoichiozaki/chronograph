@@ -3,14 +3,18 @@
 
 use chronograph_core::rdf::jsonld::{Options as JsonLd, RdfDirection};
 use chronograph_core::rdf::{
-    self, CanonicalOptions, Format, Graphs, HashAlgorithm, ParseOptions, Prefixes,
+    self, CanonicalOptions, Dropped, Format, Graphs, HashAlgorithm, ParseOptions, Prefixes,
 };
 use chronograph_core::{Error, Graph, Snapshot};
 
 use crate::args::Args;
 use crate::convert::{ApiError, dict, plain_json, uint};
 use crate::json::{Json, obj};
-use crate::library::Output;
+
+pub(crate) enum Output {
+    Fields(Vec<(String, Json)>),
+    Snapshot(Snapshot, Vec<(String, Json)>),
+}
 
 /// The graphs an index reads as one, as [`Args::graphs`] takes them.
 pub(crate) fn graphs_json(graphs: &Graphs) -> Json {
@@ -35,14 +39,7 @@ pub(crate) fn rdf_error(text: &str, e: Error) -> ApiError {
     else {
         return e.into();
     };
-    let mut at = offset.min(text.len());
-    while !text.is_char_boundary(at) {
-        at -= 1;
-    }
-    let head = &text[..at];
-    let line_start = head.rfind(['\n', '\r']).map_or(0, |i| i + 1);
-    let column = head[line_start..].encode_utf16().count() + 1;
-    let offset = head.encode_utf16().count();
+    let (column, offset) = js_position(text, offset);
     ApiError {
         name: "RdfSyntaxError",
         kind: "InvalidValue",
@@ -55,6 +52,38 @@ pub(crate) fn rdf_error(text: &str, e: Error) -> ApiError {
             ("offset", uint(offset as u128)),
         ],
     }
+}
+
+fn js_position(text: &str, offset: usize) -> (usize, usize) {
+    let mut at = offset.min(text.len());
+    while !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    let head = &text[..at];
+    let line_start = head.rfind(['\n', '\r']).map_or(0, |i| i + 1);
+    let column = head[line_start..].encode_utf16().count() + 1;
+    (column, head.encode_utf16().count())
+}
+
+fn report(text: &str, dropped: &Dropped) -> [(String, Json); 2] {
+    let entries = dropped
+        .entries()
+        .into_iter()
+        .map(|entry| {
+            let (column, offset) = js_position(text, entry.offset);
+            obj([
+                ("reason", Json::Str(entry.reason.as_str().into())),
+                ("value", Json::Str(entry.value)),
+                ("line", uint(entry.line as u128)),
+                ("column", uint(column as u128)),
+                ("offset", uint(offset as u128)),
+            ])
+        })
+        .collect();
+    [
+        ("dropped".into(), Json::Arr(entries)),
+        ("dropped_count".into(), uint(dropped.count() as u128)),
+    ]
 }
 
 /// The RDF format that the field `field` names.
@@ -79,13 +108,6 @@ fn work_limit(a: &Args) -> Result<Option<u64>, ApiError> {
     Ok(match a.opt("work_limit") {
         Some(_) => Some(a.u64("work_limit")?),
         None => None,
-    })
-}
-
-fn parse_options(a: &Args) -> Result<ParseOptions, ApiError> {
-    Ok(ParseOptions {
-        base: a.opt_str("base")?.map(str::to_owned),
-        work_limit: work_limit(a)?,
     })
 }
 
@@ -129,26 +151,41 @@ fn jsonld(a: &Args) -> Result<JsonLd, ApiError> {
     Ok(options)
 }
 
-fn dataset(a: &Args) -> Result<rdf::Dataset, ApiError> {
+fn dataset(a: &Args, dropped: Option<Dropped>) -> Result<rdf::Dataset, ApiError> {
     let (text, format, base) = (
         a.str("data")?,
         format(a, "format", None)?,
         a.opt_str("base")?,
     );
     match format {
-        Format::JsonLd => jsonld(a)?.parse_dataset(text, base),
-        _ => rdf::parse_dataset(text, format, base),
+        Format::JsonLd => JsonLd {
+            dropped,
+            ..jsonld(a)?
+        }
+        .parse_dataset(text, base),
+        _ => ParseOptions {
+            base: base.map(str::to_owned),
+            dropped,
+            ..ParseOptions::default()
+        }
+        .parse_dataset(text, format),
     }
     .map_err(|e| rdf_error(text, e))
 }
 
 /// Reads the document of the request into `g` and commits.
-fn import_and_commit(mut g: Graph, a: &Args, append: bool) -> Result<Snapshot, ApiError> {
-    let (text, format, options) = (
-        a.str("data")?,
-        format(a, "format", None)?,
-        parse_options(a)?,
-    );
+fn import_and_commit(
+    mut g: Graph,
+    a: &Args,
+    append: bool,
+    dropped: Option<Dropped>,
+) -> Result<Snapshot, ApiError> {
+    let (text, format) = (a.str("data")?, format(a, "format", None)?);
+    let options = ParseOptions {
+        base: a.opt_str("base")?.map(str::to_owned),
+        work_limit: work_limit(a)?,
+        dropped,
+    };
     match (format, append) {
         (Format::JsonLd, true) => jsonld(a)?.append_into(&mut g, text, &options),
         (Format::JsonLd, false) => jsonld(a)?.load_into(&mut g, text, &options),
@@ -169,13 +206,31 @@ pub(crate) fn run(
     a: &Args,
     snapshot: &dyn Fn(&str) -> Result<Snapshot, ApiError>,
 ) -> Result<Output, ApiError> {
-    Ok(match op {
-        "rdf_parse" => {
-            let g = Graph::new_multi(true);
-            Output::Snapshot(import_and_commit(g, a, false)?)
+    let mut collected = None;
+    let mut dropped = || match a.str_or("dropped", "ignore")? {
+        "ignore" => Ok(None),
+        "error" => Ok(Some(Dropped::error())),
+        "collect" => {
+            collected = Some(Dropped::default());
+            Ok(collected.clone())
+        }
+        other => Err(ApiError::request(format!(
+            "{} must be \"ignore\", \"collect\" or \"error\", not {other:?}",
+            a.field("dropped")
+        ))),
+    };
+    let mut output = match op {
+        "rdf_parse" | "rdf_commit" | "rdf_append" => {
+            let g = if op == "rdf_parse" {
+                Graph::new_multi(true)
+            } else {
+                snapshot("parent")?.branch()
+            };
+            let s = import_and_commit(g, a, op == "rdf_append", dropped()?)?;
+            Output::Snapshot(s, Vec::new())
         }
         "rdf_parse_dataset" => {
-            let quads = dataset(a)?
+            let quads = dataset(a, dropped()?)?
                 .quads()
                 .iter()
                 .map(|q| {
@@ -187,11 +242,7 @@ pub(crate) fn run(
                     ])
                 })
                 .collect();
-            Output::Value(obj([("quads", Json::Arr(quads))]))
-        }
-        "rdf_commit" | "rdf_append" => {
-            let g = snapshot("parent")?.branch();
-            Output::Snapshot(import_and_commit(g, a, op == "rdf_append")?)
+            Output::Fields(vec![("quads".into(), Json::Arr(quads))])
         }
         "rdf_serialize" => {
             let (s, format) = (snapshot("snapshot")?, format(a, "format", Some("turtle"))?);
@@ -210,7 +261,7 @@ pub(crate) fn run(
             } else {
                 rdf::serialize(&s, format, &prefixes)?
             };
-            Output::Value(obj([("data", Json::Str(data))]))
+            Output::Fields(vec![("data".into(), Json::Str(data))])
         }
         "rdf_canonicalize" => {
             let name = a.str_or("hash", "sha256")?;
@@ -226,15 +277,22 @@ pub(crate) fn run(
             };
             let canonical = match a.opt("snapshot") {
                 Some(_) => rdf::canonicalize(&snapshot("snapshot")?, &options)?,
-                None => dataset(a)?.canonicalize(&options)?,
+                None => dataset(a, dropped()?)?.canonicalize(&options)?,
             };
-            Output::Value(obj([
-                ("data", Json::Str(canonical.nquads().to_owned())),
-                ("work", uint(u128::from(canonical.work()))),
-            ]))
+            Output::Fields(vec![
+                ("data".into(), Json::Str(canonical.nquads().to_owned())),
+                ("work".into(), uint(u128::from(canonical.work()))),
+            ])
         }
         other => return Err(ApiError::request(format!("unknown op {other:?}"))),
-    })
+    };
+    if let Some(dropped) = collected {
+        let fields = match &mut output {
+            Output::Snapshot(_, fields) | Output::Fields(fields) => fields,
+        };
+        fields.extend(report(a.str("data")?, &dropped));
+    }
+    Ok(output)
 }
 
 #[cfg(test)]
@@ -341,6 +399,43 @@ mod tests {
         let e = err(&mut s, r#"{"op":"rdf_append","data":"","format":"nt"}"#);
         assert!(text(get(&e, "message")).contains("parent"));
         assert_eq!(s.live_handles(), (3, 0));
+    }
+
+    #[test]
+    fn dropped_statements_are_optional_and_bounded() {
+        let mut s = Session::new();
+        let request = |option: &str| {
+            let properties = (0..105)
+                .map(|i| format!(r#",\"p{i}\":{i}"#))
+                .collect::<String>();
+            format!(
+                r#"{{"op":"rdf_parse_dataset","format":"jsonld","data":"{{\"@id\":\"urn:s\",\"urn:p\":\"o\"{properties}}}"{option}}}"#
+            )
+        };
+        let plain = ok(&mut s, &request(""));
+        assert_eq!(plain, ok(&mut s, &request(r#","dropped":"ignore""#)));
+        assert_eq!(
+            plain,
+            ok(
+                &mut s,
+                r#"{"op":"rdf_parse_dataset","format":"nt","data":"<urn:s> <urn:p> \"o\" ."}"#
+            )
+        );
+        let report = ok(&mut s, &request(r#","dropped":"collect""#));
+        assert_eq!(get(&report, "quads"), get(&plain, "quads"));
+        assert_eq!(int(get(&report, "dropped_count")), 105);
+        let Json::Arr(entries) = get(&report, "dropped") else {
+            panic!("{report:?}")
+        };
+        assert_eq!(entries.len(), 100);
+        let invalid = err(&mut s, &request(r#","dropped":"warn""#));
+        assert_eq!(text(get(&invalid, "name")), "RequestError");
+        let clean = ok(
+            &mut s,
+            r#"{"op":"rdf_parse","format":"nt","data":"","dropped":"collect"}"#,
+        );
+        assert_eq!(int(get(&clean, "dropped_count")), 0);
+        assert_eq!(get(&clean, "dropped"), &Json::Arr(vec![]));
     }
 
     #[test]

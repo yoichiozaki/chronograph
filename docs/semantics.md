@@ -1450,7 +1450,9 @@ after that, and of histories that `compact_ref` has shortened stay stored until 
   [JSON-LD 1.1](rdf.md#json-ld-11) as directed multigraphs (every triple a parallel edge keyed by its
   predicate), converts graphs of rdflib in both directions and canonicalizes with RDFC-1.0; see
   [RDF](rdf.md) for the mapping.
-  JSON-LD expansion uses only the contexts supplied by the caller. The writer uses full IRIs and
+  JSON-LD expansion uses only the contexts supplied by the caller. JSON-LD and RDF/XML readers
+  ignore omitted statements by default, or report the total and first 100 omissions or reject the
+  first as a syntax error before importing anything. The writer uses full IRIs and
   rejects triple terms and directional language-tagged literals, which JSON-LD 1.1 cannot express.
   `chronograph.sparql` queries such snapshots and updates such workspaces with SPARQL 1.1,
   atomically. Query parameters also bind variables in every operation of an update, including

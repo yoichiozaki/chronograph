@@ -198,7 +198,13 @@ impl Frame {
 }
 
 /// Parses an RDF/XML document and delivers quads in document order to `sink`.
-pub(crate) fn parse<F>(text: &str, base: Option<&str>, iris: &mut Interner, sink: F) -> Result<()>
+pub(crate) fn parse<F>(
+    text: &str,
+    base: Option<&str>,
+    dropped: Option<&super::Dropped>,
+    iris: &mut Interner,
+    sink: F,
+) -> Result<()>
 where
     F: FnMut(Quad) -> Result<()>,
 {
@@ -206,6 +212,7 @@ where
     let base_arc = base.map(|b| iris.intern(b));
     let mut parser = Parser {
         text,
+        dropped,
         xml,
         root_ctx: ScopeCtx {
             base: base_arc,
@@ -227,6 +234,7 @@ where
 
 struct Parser<'a, 'i, F> {
     text: &'a str,
+    dropped: Option<&'a super::Dropped>,
     xml: XmlParser<'a>,
     root_ctx: ScopeCtx,
     stack: Vec<Frame>,
@@ -964,6 +972,13 @@ where
                                 ),
                             );
                         }
+                    } else if let Some(dropped) = self.dropped {
+                        dropped.record(
+                            self.text,
+                            parse_type_at,
+                            super::DropReason::UnknownParseType,
+                            "Triple",
+                        )?;
                     }
                     self.stack.push(Frame::PropTriple {
                         subject: parent_subject,
