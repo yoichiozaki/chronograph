@@ -142,10 +142,7 @@ def written(
                 return Written(form.encoded(_noted(text, conflicts, ours.format)), False)
         except cg.ChronographError:
             continue  # it is no document at all
-    if ours.format == "jsonld":
-        text = jsonld(merged, ours, iri)
-    else:
-        text = rdf.serialize(merged, ours.format, prefixes=known)
+    text = jsonld(merged, ours, iri) if ours.format == "jsonld" else rdf.serialize(merged, ours.format, prefixes=known)
     try:
         content, mark, encoding = _decoded(ours)
         form = _Form(mark, encoding, _newline(content))

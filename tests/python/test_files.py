@@ -613,8 +613,14 @@ class Files(unittest.TestCase):
         self.assertEqual(rdf.canonicalize(ours), rdf.canonicalize(expected, "turtle"))
 
     def test_json_ld_is_written_anew_only_if_the_lines_do_not_merge(self) -> None:
-        text = '\ufeff{\r\n  "@context": {"@vocab": "https://zoo/"},\r\n  "@id": "https://zoo/leo",\r\n  "age": "7"\r\n}\r\n'
-        first, last = text.replace("{\r\n", '{\r\n  "name": "Leo",\r\n', 1), text.replace('"7"', '"7",\r\n  "near": "Tina"')
+        text = (
+            '\ufeff{\r\n  "@context": {"@vocab": "https://zoo/"},\r\n'
+            '  "@id": "https://zoo/leo",\r\n  "age": "7"\r\n}\r\n'
+        )
+        first, last = (
+            text.replace("{\r\n", '{\r\n  "name": "Leo",\r\n', 1),
+            text.replace('"7"', '"7",\r\n  "near": "Tina"'),
+        )
         base = self.write("base.jsonld", text)
         ours = self.write("ours.jsonld", first)
         self.assertEqual(run("merge", ours, base, self.write("theirs.jsonld", last)), ("", ""))
