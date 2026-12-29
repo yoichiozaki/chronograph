@@ -196,6 +196,14 @@ def _param(name: str, value: Param) -> tuple[str, str]:
     raise TypeError(f"no RDF term for a parameter value of type {type(value).__name__}")
 
 
+def _bindings(params: Mapping[str, Param] | None) -> list[tuple[str, str]]:
+    return [_param(k, v) for k, v in rdf._entries("params", params)]
+
+
+def _time(now: datetime.datetime | str | None) -> str | None:
+    return now.isoformat() if isinstance(now, datetime.datetime) else now
+
+
 def query(
     snapshot: Snapshot,
     text: str,
@@ -249,9 +257,7 @@ def _query(
     service: Callable[[str, str], Solutions] | None,
     form: str | None,
 ) -> QueryResult:
-    bindings = [_param(k, v) for k, v in rdf._entries("params", params)]
-    if isinstance(now, datetime.datetime):
-        now = now.isoformat()
+    bindings, now = _bindings(params), _time(now)
     _callable("service", service)
     kind, a, b = _sparql_query(snapshot, text, bindings, base, now, seed, max_solutions, service, form)
     if kind == "graph":
@@ -343,9 +349,7 @@ def explain(
     those for a query that is refused before it runs. ``service`` too is called only if ``run`` is
     true. See ``docs/slow-queries.md``.
     """
-    bindings = [_param(k, v) for k, v in rdf._entries("params", params)]
-    if isinstance(now, datetime.datetime):
-        now = now.isoformat()
+    bindings, now = _bindings(params), _time(now)
     _callable("service", service)
     return _plan(_sparql_explain(snapshot, text, bindings, run, base, now, seed, max_solutions, service))
 
@@ -496,9 +500,7 @@ def standing_query(
     or a full scan above ``max_solutions``. :attr:`StandingQuery.stats` gives the reason.
     ``CONSTRUCT`` and ``DESCRIBE`` raise :class:`~chronograph.InvalidValueError`.
     """
-    bindings = [_param(k, v) for k, v in rdf._entries("params", params)]
-    if isinstance(now, datetime.datetime):
-        now = now.isoformat()
+    bindings, now = _bindings(params), _time(now)
     return StandingQuery(_standing_sparql(snapshot, text, bindings, base, now, seed, max_solutions, policy))
 
 
@@ -526,9 +528,7 @@ def query_history(
     the commits have changed. Options and errors as for :func:`query`, also if it fails on one version only;
     :class:`~chronograph.LineageError` for a ``since`` that is not in the history of ``snapshot``.
     """
-    bindings = [_param(k, v) for k, v in rdf._entries("params", params)]
-    if isinstance(now, datetime.datetime):
-        now = now.isoformat()
+    bindings, now = _bindings(params), _time(now)
     return _history(_sparql_query_history(snapshot, text, bindings, since, base, now, seed, max_solutions))
 
 
@@ -617,9 +617,7 @@ def update(
     ``params`` takes the same values as :func:`query` and binds variables in every operation,
     including ``INSERT DATA`` and ``DELETE DATA``. A parameter naming a graph must be an IRI. Blank nodes in
     parameters refer to the workspace labels. Other options and errors as for :func:`query`."""
-    bindings = [_param(k, v) for k, v in rdf._entries("params", params)]
-    if isinstance(now, datetime.datetime):
-        now = now.isoformat()
+    bindings, now = _bindings(params), _time(now)
     _callable("load", load)
     _callable("service", service)
     operations, deleted, inserted = _sparql_update(graph, text, bindings, base, now, seed, max_solutions, load, service)
