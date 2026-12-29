@@ -1178,6 +1178,26 @@ check("a linear program changes and is solved again from its basis", () => {
   assert.deepEqual(cg.call("handles"), before);
 });
 
+check("names, ranges and the start of a flow cross as they are", () => {
+  const plan = cg.call("linear_program", {
+    objective: { x: 3, y: 2 },
+    constraints: { sum: [{ x: 1, y: 1 }, "<=", 4], rest: [{ x: 1, y: 3 }, "<=", 9] },
+    bounds: { x: [0, 3] },
+    maximize: true,
+    rhs_ranges: ["sum", 1n],
+    cost_ranges: ["x", 1],
+  });
+  assert.deepEqual(plan.by_name.x, { x: "3/1", y: "1/1" });
+  assert.deepEqual(plan.by_name.duals, { sum: "2/1", rest: "0/1" });
+  assert.deepEqual(plan.rhs_ranges, [["3/1", "5/1"], ["6/1", null]]);
+  assert.deepEqual(plan.cost_ranges, [["2/1", null], ["0/1", "3/1"]]);
+  const args = { commodities: [["a", "f", 3], ["b", "e", "3/2"]], objective: "max_concurrent" };
+  const earlier = cg.run(base.snapshot, "multicommodity_flow", args);
+  const again = cg.run(base.snapshot, "multicommodity_flow", { ...args, start: earlier });
+  assert.deepEqual([again.value, again.bound, earlier.stats.start_columns], ["2/9", "2/9", 0]);
+  assert.ok(again.stats.start_columns > 0);
+});
+
 /** Settings that only the prototype holds. */
 class Settings extends null {
   get directed() {

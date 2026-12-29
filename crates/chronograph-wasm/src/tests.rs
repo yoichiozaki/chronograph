@@ -3313,6 +3313,151 @@ fn linear_programs_are_changed_and_solved_again() {
 }
 
 #[test]
+fn linear_programs_have_names_and_ranges() {
+    let mut s = Session::new();
+    // maximize 3x + 2y subject to x + y <= 4, x + 3y <= 9, 0 <= x <= 3, y >= 0
+    let plain = r#""objective":[3,2],"constraints":[[[1,1],"<=",4],[[1,3],"<=",9]],
+        "bounds":[[0,3],[0,null]],"maximize":true"#;
+    let named = r#""objective":{"x":3,"y":2},"maximize":true,"bounds":{"x":[0,3]},
+        "constraints":{"sum":[{"x":1,"1":1},"<=",4],"rest":[[1,3],"<=",9]}"#;
+    let asked = r#","rhs_ranges":[0,{"$int":"1"}],"cost_ranges":[1,0]"#;
+    let by_name = r#","rhs_ranges":["sum","rest"],"cost_ranges":["y","x"]"#;
+    let solve = |program: &str, more: &str| format!(r#"{{"op":"linear_program",{program}{more}}}"#);
+    let first = ok(&mut s, &solve(plain, asked));
+    assert_eq!(
+        first.at("rhs_ranges").to_text(),
+        r#"[["3/1","5/1"],["6/1",null]]"#
+    );
+    assert_eq!(
+        first.at("cost_ranges").to_text(),
+        r#"[["0/1","3/1"],["2/1",null]]"#
+    );
+    // The names change nothing about the answer and add to it.
+    let second = ok(&mut s, &solve(named, by_name));
+    for key in [
+        "status",
+        "objective",
+        "x",
+        "duals",
+        "reduced_costs",
+        "basis",
+        "stats",
+        "rhs_ranges",
+        "cost_ranges",
+    ] {
+        assert_eq!(first.at(key), second.at(key), "{key}");
+    }
+    assert_eq!(
+        second.at("by_name").to_text(),
+        r#"{"x":{"x":"3/1","y":"1/1"},"duals":{"sum":"2/1","rest":"0/1"},"reduced_costs":{"x":"1/1","y":"0/1"},"ray":{}}"#
+    );
+    // Only what is asked for, and only what has a name; a key like a tag is escaped.
+    let text_of = ok(&mut s, &solve(plain, "")).to_text();
+    assert!(!text_of.contains("by_name") && !text_of.contains("ranges"));
+    let tagged = ok(
+        &mut s,
+        r#"{"op":"linear_program","objective":{"$map":{"$int":1}},"constraints":[[[1],">=",2]]}"#,
+    );
+    let tagged = tagged.at("by_name");
+    assert_eq!(tagged.at("x").to_text(), r#"{"$map":{"$int":"2/1"}}"#);
+    assert_eq!(tagged.at("duals").to_text(), "{}");
+    let infeasible = ok(
+        &mut s,
+        r#"{"op":"linear_program","objective":[1],"constraints":[[[1],"<=",-1]],"rhs_ranges":[0]}"#,
+    );
+    assert_eq!(infeasible.at("rhs_ranges"), &Json::Null);
+
+    // Under a handle, with names and positions side by side.
+    ok(&mut s, &format!(r#"{{"op":"lp_create",{named}}}"#));
+    ok(
+        &mut s,
+        r#"{"op":"lp_update","program":1,"rhs":{"sum":5},"costs":{"y":"5/2"},"bounds":{"x":[1,2]},
+            "add_variables":{"z":[4,0,1]},"add_constraints":{"new":[{"z":2,"x":-1},"<=",0]}}"#,
+    );
+    let grown = ok(
+        &mut s,
+        r#"{"op":"lp_solve","program":1,"rhs_ranges":["new"]}"#,
+    );
+    let same = ok(
+        &mut s,
+        r#"{"op":"linear_program","objective":[3,"5/2",4],"maximize":true,
+            "constraints":[[[1,1,0],"<=",5],[[1,3,0],"<=",9],[[-1,0,2],"<=",0]],
+            "bounds":[[1,2],[0,null],[0,1]],"rhs_ranges":[2]}"#,
+    );
+    for key in ["x", "duals", "rhs_ranges"] {
+        assert_eq!(grown.at(key), same.at(key), "{key}");
+    }
+    for (bad, class) in [
+        (r#""costs":{"w":1}"#, "RequestError"),
+        (r#""costs":{"sum":1}"#, "RequestError"),
+        (r#""costs":{"x":1,"0":1}"#, "RequestError"),
+        (r#""rhs":{"sum":1,"0":1}"#, "RequestError"),
+        (r#""add_variables":{"7":[1,0,1]}"#, "RequestError"),
+        (r#""add_variables":{"x":[1,0,1]}"#, "InvalidValueError"),
+        (
+            r#""add_constraints":{"sum":[[1,1,1],"<=",1]}"#,
+            "InvalidValueError",
+        ),
+        (
+            r#""add_constraints":[[{"x":1,"0":1},"<=",1]]"#,
+            "InvalidValueError",
+        ),
+    ] {
+        let request = format!(r#"{{"op":"lp_update","program":1,{bad}}}"#);
+        let e = err(&mut s, &request);
+        assert_eq!(name(&e), class, "{bad}: {}", e.to_text());
+    }
+    for (bad, class) in [
+        (r#""rhs_ranges":[3]"#, "InvalidValueError"),
+        (r#""rhs_ranges":[-1]"#, "RequestError"),
+        (r#""rhs_ranges":["x"]"#, "RequestError"),
+        (r#""cost_ranges":[1.5]"#, "RequestError"),
+        (r#""cost_ranges":"x""#, "RequestError"),
+    ] {
+        let e = err(&mut s, &format!(r#"{{"op":"lp_solve","program":1,{bad}}}"#));
+        assert_eq!(name(&e), class, "{bad}: {}", e.to_text());
+    }
+    let e = err(
+        &mut s,
+        r#"{"op":"linear_program","objective":{"x":1},"bounds":{"1":[0,1]}}"#,
+    );
+    assert_eq!(name(&e), "InvalidValueError");
+}
+
+#[test]
+fn flows_start_from_an_earlier_answer() {
+    let mut s = Session::new();
+    let h = create(&mut s, false, &EDGES);
+    let flow = |start: &str| {
+        format!(
+            r#"{{"op":"run","snapshot":{h},"algorithm":"multicommodity_flow","args":{{
+                "commodities":[["a","f",3],["b","e","3/2"]],"objective":"max_concurrent"{start}}}}}"#
+        )
+    };
+    let fresh = ok(&mut s, &flow(""));
+    assert_eq!(int(fresh.at("stats").at("start_columns")), 0);
+    let start = format!(r#","start":{}"#, fresh.to_text());
+    let warm = ok(&mut s, &flow(&start));
+    assert!(int(warm.at("stats").at("start_columns")) > 0);
+    assert_eq!(warm.at("value"), fresh.at("value"));
+    assert_eq!(warm.at("bound"), warm.at("value"));
+    // Paths of nodes that are not there cost nothing but time.
+    let other = ok(&mut s, &flow(r#","start":{"flows":[[["a","q","1/1"]]]}"#));
+    assert_eq!(other.at("value"), fresh.at("value"));
+    assert_eq!(int(other.at("stats").at("start_columns")), 0);
+    for bad in [
+        "[]",
+        "{}",
+        r#"{"flows":[["a"]]}"#,
+        r#"{"flows":[[["a","b"]]]}"#,
+        r#"{"flows":[[["a","b","x"]]]}"#,
+    ] {
+        let e = err(&mut s, &flow(&format!(r#","start":{bad}"#)));
+        assert_eq!(name(&e), "RequestError", "{bad}");
+    }
+}
+
+#[test]
 fn exact_inputs_take_tagged_floats() {
     let mut s = Session::new();
     let h = create(&mut s, false, &EDGES);
