@@ -1097,6 +1097,18 @@ Versioned knowledge graphs, live queries and exact optimization
 - **Depth-first searches** (`dfs`, strongly connected components, bridges, articulation points, dominators) keep their place
   in each list of neighbors instead of looking it up for every neighbor (#764).
 - **GPU**: on graphs of 4,294,901,761 nodes and more, spare workgroups ran on the first nodes again (#776).
+- **SPARQL texts**: an escape (`\u`) in an IRI that is cut off before a character beyond ASCII is a `QuerySyntaxError`; it
+  raised a `PanicException`. `\u+041` is refused, and a name that begins with `e` may follow a number and its dot directly
+  (`1.ex:a`). The documentation says that escapes stand only in IRIs and strings, as in SPARQL 1.2 (#751).
+- **Shortest paths with real costs**: Dijkstra compares an integer `cutoff` as it is, not as the nearest float. Sums of whole
+  costs of any size are exact and rounded once. The first invalid cost is that of the smallest edge in ID order. Distances
+  and paths between all pairs raise `LimitExceededError` before the first row for which there is no memory. In Rust, the
+  `cutoff` of the four functions is `impl Into<Cutoff>`, which an `Option<f64>` is, too (#779).
+- **Communities, cliques and colorings**: label propagation adds up weights exactly, also beyond `2**53`. Of equal labels
+  (`1` and `True`), the classifiers return the one of the smallest node. `k_truss` raises `InvalidValueError` for `k < 2`,
+  and `quotient_graph` names the empty block. `treewidth_exact` no longer takes quadratic time for many components, and may
+  return other bags if there are several. Coloring by independent sets takes `O(n²)` on a complete graph, and
+  `could_be_isomorphic` and `k_clique_communities` do not keep every maximal clique (#781).
 - **New in 0.5 and corrected before its release**: which literals differ where `owl:differentFrom` has another name (#754);
   conflicts of greedy repairs are minimal, and a taxonomy has no terms of RDF, RDFS, OWL and XSD (#755); linear programs and
   flow networks beyond the limits of their positions are errors (#761).

@@ -3268,7 +3268,8 @@ order.
        with a dense matrix, and scores for all pairs without an edge, now ask for all that they keep at a
        time and raise `LimitExceededError`. Distances of all pairs ask for the least that the result holds,
        an entry for every two nodes that reach each other. What a `cutoff` or a search will find cannot be
-       told beforehand. Rejected: a largest number of nodes (it depends on the machine); allocations that
+       told beforehand, so since #779 they also ask before each row, for its entries and for the nodes on
+       its paths. Rejected: a largest number of nodes (it depends on the machine); allocations that
        can fail everywhere (those of Python's objects cannot).
 111. **A ref is read, asked for its name, and read again (issues #537, #541, #542).** Decision 85 made ref
      names exact. But a reader asked how a file is spelled after it had read it, and took "no other
@@ -3814,3 +3815,8 @@ order.
        mistake; the other two needed tests of their own. The harness finds a manifest by its list of tests now, not by
        its name, and a manifest without tests is an error: two directories name theirs by a blank node and would have
        been skipped without a word.
+124. **Escapes of SPARQL stand in IRIs and strings only (0.5, #751).** SPARQL 1.1 (section 19.2) replaces `\u0041` anywhere in
+     the text before it reads anything else. The tests of SPARQL 1.2 want an error in two of these cases, and both would
+     pass as queries if we followed 1.1. We read 1.2 as well, with one parser for both, so its rule holds. It is also the
+     safer one: an escaped quotation mark cannot end a string. Turtle has the same rule. Rejected: a parser that asks for the
+     version first, for a spelling that we have not seen anybody use.

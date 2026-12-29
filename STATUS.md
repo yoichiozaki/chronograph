@@ -13,10 +13,9 @@ whole library", grouped by files, so that several people and cloud agents can co
 - Corrected first: wrong answers of SPARQL (#750), a publish that could replace a history (#758), names that a discarded
   edit leaves behind (#759), and statements that got lost in the new formats (#786). The harness for the W3C suites had
   skipped manifests without a name, and therefore all of SPARQL 1.0. Its 484 tests are vendored and pass now.
-- Corrected by cloud agents (Claude Opus 5.6 and gpt-6.3-astra), each in a pull request of its own that merges by itself when
-  the checks of `main` have passed: #752, #754, #755, #760 to #762, #764, #776 to #778 and #780, and #751, #753, #779 and #781
-  are on their way. Their changes have been read, and are already in this branch, so that one run of the CI sees all of them
-  together.
+- Corrected by cloud agents (Claude Opus 5.6 and gpt-6.3-astra), each in a pull request of its own: #751, #752, #754, #755,
+  #760 to #762, #764, and #776 to #781. #753 is on its way. Their changes have been read, and are already in this branch, so
+  that one run of the CI sees all of them together.
 - Next: the other issues; then a second round with the parts exchanged, what the reviewers think is missing, and what they
   would simplify.
 
