@@ -5,7 +5,7 @@
 //! with a directed cycle and with [`Error::RequiresDirected`] on an undirected graph.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeSet, BinaryHeap};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use super::frozen::{Frozen, NONE};
@@ -40,20 +40,21 @@ fn find_cycle_among(g: &Frozen, alive: &[bool]) -> Vec<usize> {
     cycle
 }
 
-/// The lexicographically smallest topological order (Kahn with a min-heap), or `NotAcyclic`.
-pub(crate) fn topo_order(g: &Frozen) -> Result<Vec<usize>> {
+/// Kahn's algorithm with the order itself as a FIFO. No caller here needs lexicographic order.
+fn topo_order(g: &Frozen) -> Result<Vec<usize>> {
     let n = g.n();
     let mut indeg: Vec<usize> = (0..n).map(|v| g.inc(v).len()).collect();
-    let mut heap: BinaryHeap<Reverse<usize>> =
-        (0..n).filter(|&v| indeg[v] == 0).map(Reverse).collect();
     let mut order = Vec::with_capacity(n);
-    while let Some(Reverse(v)) = heap.pop() {
-        order.push(v);
+    order.extend((0..n).filter(|&v| indeg[v] == 0));
+    let mut head = 0;
+    while head < order.len() {
+        let v = order[head];
+        head += 1;
         for &u in g.out(v) {
             let u = u as usize;
             indeg[u] -= 1;
             if indeg[u] == 0 {
-                heap.push(Reverse(u));
+                order.push(u);
             }
         }
     }
@@ -339,6 +340,11 @@ pub fn lowest_common_ancestor(snapshot: &Snapshot, u: &str, v: &str) -> Result<O
 /// Entries of the ancestor marks [`all_pairs_lowest_common_ancestor`] may keep between pairs.
 const LCA_CACHE_ENTRIES: usize = 1 << 24;
 
+#[cfg(test)]
+thread_local! {
+    static BATCH_SLOTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// [`lowest_common_ancestor`] of each pair, `((u, v), lca)` for the pairs that have one, in
 /// order. `O(n + m)` per pair; a node with itself needs no search. Pairs sharing an endpoint
 /// reuse its ancestor marks, kept until their last use but at most `max(2, 2^24 / n)` at once
@@ -350,35 +356,42 @@ pub fn all_pairs_lowest_common_ancestor(
 ) -> Result<Vec<(Edge, Arc<str>)>> {
     let g = snapshot.frozen();
     require_dag(&g)?;
-    let idx = pairs
-        .iter()
-        .map(|(u, v)| Ok((g.index(u)?, g.index(v)?)))
-        .collect::<Result<Vec<(usize, usize)>>>()?;
     let capacity = (LCA_CACHE_ENTRIES / g.n().max(1)).max(2);
-    let (found, _) = lca_pairs(&g, &idx, capacity);
-    Ok(idx
-        .iter()
-        .zip(found)
-        .filter_map(|(&(a, b), c)| c.map(|c| ((g.id(a), g.id(b)), g.id(c))))
-        .collect())
+    let mut out = Vec::new();
+    lca_pairs(&g, pairs, capacity, |a, b, found| {
+        if let Some(c) = found {
+            out.push(((g.id(a), g.id(b)), g.id(c)));
+        }
+    })?;
+    Ok(out)
 }
 
 /// The lowest common ancestor of each pair, with at most `capacity >= 2` ancestor marks alive
 /// at once, each dropped after its last use or when it is the least recently used one; also
 /// the most marks that were alive at once.
-fn lca_pairs(g: &Frozen, pairs: &[(usize, usize)], capacity: usize) -> (Vec<Option<usize>>, usize) {
+fn lca_pairs(
+    g: &Frozen,
+    pairs: &[(&str, &str)],
+    capacity: usize,
+    mut emit: impl FnMut(usize, usize, Option<usize>),
+) -> Result<usize> {
+    // Resolve IDs twice rather than storing one index pair per query, even for misses.
+    let indexed = pairs
+        .iter()
+        .map(|(u, v)| -> Result<_> { Ok((g.index(u)?, g.index(v)?)) });
     let mut last = std::collections::HashMap::new();
-    for (i, &(a, b)) in pairs.iter().enumerate() {
+    for (i, pair) in indexed.clone().enumerate() {
+        let (a, b) = pair?;
         last.insert(a, i);
         last.insert(b, i);
     }
     // node -> (its marks, the last pair that used them)
     let mut cache: std::collections::HashMap<usize, (Vec<bool>, usize)> = Default::default();
     let mut peak = 0;
-    let mut out = Vec::with_capacity(pairs.len());
-    for (i, &(a, b)) in pairs.iter().enumerate() {
+    for (i, pair) in indexed.enumerate() {
+        let (a, b) = pair?;
         if a == b {
-            out.push(Some(a));
+            emit(a, b, Some(a));
         } else {
             for x in [a, b] {
                 if let Some(entry) = cache.get_mut(&x) {
@@ -393,7 +406,7 @@ fn lca_pairs(g: &Frozen, pairs: &[(usize, usize)], capacity: usize) -> (Vec<Opti
                 cache.insert(x, (ancestor_marks(g, x), i));
             }
             peak = peak.max(cache.len());
-            out.push(lca(g, &cache[&a].0, &cache[&b].0));
+            emit(a, b, lca(g, &cache[&a].0, &cache[&b].0));
         }
         for x in [a, b] {
             if last[&x] == i {
@@ -401,7 +414,9 @@ fn lca_pairs(g: &Frozen, pairs: &[(usize, usize)], capacity: usize) -> (Vec<Opti
             }
         }
     }
-    (out, peak)
+    #[cfg(test)]
+    BATCH_SLOTS.set(last.capacity() + cache.capacity());
+    Ok(peak)
 }
 
 /// Moral graph of the ancestral set `keep`: arcs as undirected edges plus edges between the
@@ -434,10 +449,7 @@ fn moral_ancestral(g: &Frozen, keep: &[bool]) -> Vec<Vec<usize>> {
             adj.push(parents);
         }
     }
-    for list in &mut adj {
-        list.sort_unstable();
-        list.dedup();
-    }
+    // Only reachability matters, so neither sorting nor removing duplicates is needed.
     adj
 }
 
@@ -841,6 +853,36 @@ mod tests {
     }
 
     #[test]
+    fn dag_validation_uses_a_fifo_on_disjoint_arcs() {
+        let names: Vec<String> = (0..1024).map(|i| format!("{i:04}")).collect();
+        let arcs: Vec<_> = names
+            .chunks_exact(2)
+            .map(|p| (p[1].as_str(), p[0].as_str()))
+            .collect();
+        let s = snapshot(&[], &arcs);
+        assert_eq!(
+            lowest_common_ancestor(&s, "0001", "0000")
+                .unwrap()
+                .as_deref(),
+            Some("0001")
+        );
+        let expected: Vec<_> = (1..1024).step_by(2).chain((0..1024).step_by(2)).collect();
+        assert_eq!(require_dag(&s.frozen()).unwrap(), expected);
+    }
+
+    #[test]
+    fn lca_misses_use_bounded_scratch() {
+        let s = snapshot(&["a", "b"], &[]);
+        let slots = |count| {
+            let pairs = vec![("a", "b"); count];
+            let hits = all_pairs_lowest_common_ancestor(&s, &pairs).unwrap();
+            assert!(hits.is_empty());
+            BATCH_SLOTS.get() + hits.capacity()
+        };
+        assert_eq!(slots(2), slots(16384));
+    }
+
+    #[test]
     fn lca_marks_are_released_and_bounded() {
         // A chain 0 -> 1 -> ... and isolated nodes.
         let names: Vec<String> = (0..40).map(|i| format!("{i:02}")).collect();
@@ -853,13 +895,19 @@ mod tests {
                 .unwrap()
                 .map(|x| g.index(&x).unwrap())
         };
+        let batch = |pairs: &[(usize, usize)], capacity| {
+            let ids: Vec<_> = pairs.iter().map(|&(a, b)| (refs[a], refs[b])).collect();
+            let mut found = Vec::new();
+            let peak = lca_pairs(&g, &ids, capacity, |_, _, c| found.push(c)).unwrap();
+            (found, peak)
+        };
         // Identities need no marks; disjoint pairs keep only their own.
         let same: Vec<(usize, usize)> = (0..40).map(|v| (v, v)).collect();
-        let (found, peak) = lca_pairs(&g, &same, 1000);
+        let (found, peak) = batch(&same, 1000);
         assert_eq!(peak, 0);
         assert_eq!(found, (0..40).map(Some).collect::<Vec<_>>());
         let disjoint: Vec<(usize, usize)> = (0..20).map(|i| (2 * i, 2 * i + 1)).collect();
-        let (found, peak) = lca_pairs(&g, &disjoint, 1000);
+        let (found, peak) = batch(&disjoint, 1000);
         assert_eq!(peak, 2);
         let want: Vec<Option<usize>> = disjoint.iter().map(|&(a, b)| single(a, b)).collect();
         assert_eq!(found, want);
@@ -870,7 +918,7 @@ mod tests {
             .collect();
         let want: Vec<Option<usize>> = pairs.iter().map(|&(a, b)| single(a, b)).collect();
         for capacity in [2, 3, 7, 1000] {
-            let (found, peak) = lca_pairs(&g, &pairs, capacity);
+            let (found, peak) = batch(&pairs, capacity);
             assert_eq!(found, want, "capacity {capacity}");
             assert!(peak <= capacity.max(2), "{peak} > {capacity}");
         }
