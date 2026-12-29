@@ -86,6 +86,7 @@ mod dag;
 mod determinant;
 mod distance;
 mod feedback;
+mod flow_check;
 mod flows;
 pub mod generators;
 mod hashing;

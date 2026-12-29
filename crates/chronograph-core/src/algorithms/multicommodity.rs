@@ -25,6 +25,7 @@ use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, BinaryHeap, HashSet};
 use std::sync::Arc;
 
+use super::flow_check;
 use super::for_each_attributed_edge;
 use super::frozen::Frozen;
 use super::parallel::map_items;
@@ -199,9 +200,7 @@ impl MulticommodityFlow {
     /// own shortest-path searches: `Ok(())`, or [`Error::InvalidArgument`] naming the first
     /// failed condition. [`multicommodity_flow`] calls it before returning.
     pub fn verify(&self, snapshot: &Snapshot, commodities: &[Commodity]) -> Result<()> {
-        let g = snapshot.frozen();
-        let problem = Problem::new(snapshot, &g, commodities, &self.objective)?;
-        check(&problem, self)
+        flow_check::check(snapshot, commodities, self)
     }
 }
 
@@ -317,6 +316,75 @@ fn cost_value(value: &Value) -> Option<Rational> {
     (!r.is_negative()).then_some(r)
 }
 
+/// The commodities as `(source, sink, demand)` with node indexes, if `objective` can use them.
+pub(super) fn read_commodities(
+    g: &Frozen,
+    commodities: &[Commodity],
+    objective: &FlowObjective,
+) -> Result<Vec<(usize, usize, Option<Rational>)>> {
+    let mut list = Vec::with_capacity(commodities.len());
+    for (k, c) in commodities.iter().enumerate() {
+        let (s, t) = (g.index(&c.source)?, g.index(&c.sink)?);
+        if s == t {
+            return Err(Error::InvalidArgument(format!(
+                "commodity {k}: source and sink must differ"
+            )));
+        }
+        if c.demand.as_ref().is_some_and(Rational::is_negative) {
+            return Err(Error::InvalidArgument(format!(
+                "commodity {k}: the demand must be nonnegative"
+            )));
+        }
+        if c.demand.is_none() && *objective != FlowObjective::MaxTotal {
+            return Err(Error::InvalidArgument(format!(
+                "commodity {k}: the {} objective needs a demand for every commodity",
+                objective.as_str()
+            )));
+        }
+        list.push((s, t, c.demand.clone()));
+    }
+    if *objective == FlowObjective::MaxConcurrent
+        && list
+            .iter()
+            .all(|(_, _, d)| d.as_ref().is_none_or(Rational::is_zero))
+    {
+        return Err(Error::InvalidArgument(
+            "the maximum concurrent flow needs a commodity with a positive demand".into(),
+        ));
+    }
+    Ok(list)
+}
+
+/// Calls `f(u, v, cost)` for every edge with a unit cost, the value of its attribute `name`.
+pub(super) fn read_costs(
+    snapshot: &Snapshot,
+    g: &Frozen,
+    name: &str,
+    mut f: impl FnMut(usize, usize, Rational),
+) -> Result<()> {
+    if snapshot.is_multigraph() {
+        return Err(Error::InvalidArgument(
+            "minimum-cost multicommodity flows read edge costs from attributes, which \
+             needs a graph without parallel edges"
+                .into(),
+        ));
+    }
+    for_each_attributed_edge(snapshot, g, |u, v, attrs| {
+        let Some(value) = attrs.get(name) else {
+            return Ok(());
+        };
+        let cost = cost_value(value).ok_or_else(|| {
+            Error::InvalidArgument(format!(
+                "edge ({:?}, {:?}): attribute {name:?} must be a nonnegative int or \
+                 finite float, got {value}",
+                &*g.ids[u], &*g.ids[v]
+            ))
+        })?;
+        f(u, v, cost);
+        Ok(())
+    })
+}
+
 impl<'a> Problem<'a> {
     fn new(
         snapshot: &Snapshot,
@@ -325,60 +393,13 @@ impl<'a> Problem<'a> {
         objective: &FlowObjective,
     ) -> Result<Self> {
         let net = Network::new(g, u32::MAX)?;
-        let mut list = Vec::with_capacity(commodities.len());
-        for (k, c) in commodities.iter().enumerate() {
-            let (s, t) = (g.index(&c.source)?, g.index(&c.sink)?);
-            if s == t {
-                return Err(Error::InvalidArgument(format!(
-                    "commodity {k}: source and sink must differ"
-                )));
-            }
-            if c.demand.as_ref().is_some_and(Rational::is_negative) {
-                return Err(Error::InvalidArgument(format!(
-                    "commodity {k}: the demand must be nonnegative"
-                )));
-            }
-            if c.demand.is_none() && *objective != FlowObjective::MaxTotal {
-                return Err(Error::InvalidArgument(format!(
-                    "commodity {k}: the {} objective needs a demand for every commodity",
-                    objective.as_str()
-                )));
-            }
-            list.push((s, t, c.demand.clone()));
-        }
-        if *objective == FlowObjective::MaxConcurrent
-            && list
-                .iter()
-                .all(|(_, _, d)| d.as_ref().is_none_or(Rational::is_zero))
-        {
-            return Err(Error::InvalidArgument(
-                "the maximum concurrent flow needs a commodity with a positive demand".into(),
-            ));
-        }
+        let list = read_commodities(g, commodities, objective)?;
         let mut cost = vec![Rational::zero(); net.ends.len()];
         if let FlowObjective::MinCost(name) = objective {
-            if snapshot.is_multigraph() {
-                return Err(Error::InvalidArgument(
-                    "minimum-cost multicommodity flows read edge costs from attributes, which \
-                     needs a graph without parallel edges"
-                        .into(),
-                ));
-            }
-            for_each_attributed_edge(snapshot, g, |u, v, attrs| {
-                let Some(value) = attrs.get(name.as_str()) else {
-                    return Ok(());
-                };
-                let c = cost_value(value).ok_or_else(|| {
-                    Error::InvalidArgument(format!(
-                        "edge ({:?}, {:?}): attribute {name:?} must be a nonnegative int or \
-                         finite float, got {value}",
-                        &*g.ids[u], &*g.ids[v]
-                    ))
-                })?;
+            read_costs(snapshot, g, name, |u, v, c| {
                 if let Some(e) = net.find(u, v) {
                     cost[e as usize] = c;
                 }
-                Ok(())
             })?;
         }
         Ok(Problem {
@@ -1100,7 +1121,7 @@ pub fn multicommodity_flow(
     let g = snapshot.frozen();
     let problem = Problem::new(snapshot, &g, commodities, &objective)?;
     let result = solve(&problem)?;
-    check(&problem, &result)?;
+    result.verify(snapshot, commodities)?;
     Ok(result)
 }
 
@@ -1350,195 +1371,6 @@ fn dual_bound(p: &Problem<'_>, len: &[Rational], potentials: &[Rational]) -> Rat
         FlowObjective::MaxConcurrent => volume,
         FlowObjective::MinCost(_) => &demand - &volume,
     }
-}
-
-/// The shortest distance of every commodity from its source to its sink under the lengths `len` per
-/// edge (`None`: not connected).
-fn distances(p: &Problem<'_>, len: &[BigInt]) -> Vec<Option<BigInt>> {
-    fn search<L: Length>(p: &Problem<'_>, len: &[L]) -> Vec<Option<L>> {
-        let (origins, net) = (p.origins(|_| true), &p.net);
-        let found = p.for_origins(&origins, |origin| {
-            let tree = Tree::search(net, origin.source, &origin.sinks, len);
-            let lengths = origin.sinks.iter().map(|&t| tree.length(t).cloned());
-            lengths.collect::<Vec<_>>()
-        });
-        let mut distances = vec![None; p.commodities.len()];
-        for (origin, found) in origins.iter().zip(found) {
-            for (&k, length) in origin.commodities.iter().zip(found) {
-                distances[k] = length;
-            }
-        }
-        distances
-    }
-    match as_words(len) {
-        Some(words) => {
-            let found = search(p, &words);
-            found.into_iter().map(|d| d.map(BigInt::from)).collect()
-        }
-        None => search(p, len),
-    }
-}
-
-/// Checks a result against problem `p` from scratch (see [`MulticommodityFlow::verify`]).
-fn check(p: &Problem<'_>, r: &MulticommodityFlow) -> Result<()> {
-    let fail = |what: String| -> Result<()> {
-        Err(Error::InvalidArgument(format!(
-            "multicommodity flow certificate rejected: {what}"
-        )))
-    };
-    let k = p.commodities.len();
-    if r.objective != p.objective
-        || r.routed.len() != k
-        || r.flows.len() != k
-        || r.potentials.len() != k
-    {
-        return fail("the result does not match the problem".into());
-    }
-    let net = &p.net;
-    let edge_of = |u: &str, v: &str| -> Option<(usize, bool)> {
-        let (a, b) = (p.g.find(u)?, p.g.find(v)?);
-        let e = net.find(a, b)? as usize;
-        Some((e, net.ends[e] == (a as u32, b as u32)))
-    };
-    // Lengths, by edge.
-    let mut len = vec![Rational::zero(); net.ends.len()];
-    for (u, v, l) in &r.lengths {
-        let Some((e, _)) = edge_of(u, v) else {
-            return fail(format!("length on a missing edge ({u:?}, {v:?})"));
-        };
-        if !l.is_positive() {
-            return fail(format!("length of ({u:?}, {v:?}) must be positive"));
-        }
-        len[e] = l.clone();
-    }
-    // Dual conditions: shortest distances under the lengths (plus costs).
-    let priced: Vec<Rational> = match (&p.objective, r.status) {
-        (FlowObjective::MinCost(_), LpStatus::Optimal) => {
-            len.iter().zip(&p.cost).map(|(l, c)| l + c).collect()
-        }
-        _ => len.clone(),
-    };
-    let one = Rational::one();
-    let numbers = priced.iter().chain(&r.potentials).chain([&one]);
-    let scaled = Fractions::new(numbers).numerators;
-    let (priced, rest) = scaled.split_at(priced.len());
-    let (potentials, one) = rest.split_at(k);
-    let mut weighted = Rational::zero();
-    for (i, dist) in distances(p, priced).into_iter().enumerate() {
-        let (d, z) = (&p.commodities[i].2, &potentials[i]);
-        let enough = |least: &BigInt| dist.as_ref().is_none_or(|dist| dist >= least);
-        let ok = match &p.objective {
-            FlowObjective::MaxTotal => {
-                !z.is_negative() && (d.is_some() || z.is_zero()) && enough(&(&one[0] - z))
-            }
-            FlowObjective::MaxConcurrent => !z.is_negative() && enough(z),
-            FlowObjective::MinCost(_) => enough(z),
-        };
-        if !ok {
-            return fail(format!(
-                "commodity {i}: its potential violates the dual conditions"
-            ));
-        }
-        if let Some(d) = d {
-            weighted = &weighted + &(d * &r.potentials[i]);
-        }
-    }
-    let bound = dual_bound(p, &len, &r.potentials);
-    if bound != r.bound {
-        return fail("the stated bound does not follow from the certificate".into());
-    }
-    if r.status == LpStatus::Infeasible {
-        if !matches!(p.objective, FlowObjective::MinCost(_)) {
-            return fail("only a min-cost problem can be infeasible".into());
-        }
-        return if bound.is_positive() {
-            Ok(())
-        } else {
-            fail("the infeasibility margin is not positive".into())
-        };
-    }
-    if p.objective == FlowObjective::MaxConcurrent && weighted < Rational::one() {
-        return fail("the potentials do not normalize the demands".into());
-    }
-    // Primal: conservation, capacities and demands.
-    let mut load = vec![Rational::zero(); net.ends.len()];
-    let mut cost = Rational::zero();
-    for (i, flows) in r.flows.iter().enumerate() {
-        let (s, t, d) = &p.commodities[i];
-        let mut balance: BTreeMap<usize, Rational> = BTreeMap::new();
-        for (u, v, f) in flows {
-            let Some((e, _)) = edge_of(u, v) else {
-                return fail(format!(
-                    "commodity {i}: flow on a missing edge ({u:?}, {v:?})"
-                ));
-            };
-            if !f.is_positive() {
-                return fail(format!("commodity {i}: flows must be positive"));
-            }
-            load[e] = &load[e] + f;
-            cost = &cost + &(f * &p.cost[e]);
-            let (a, b) = (p.g.find(u).expect("found"), p.g.find(v).expect("found"));
-            let out = balance.entry(a).or_insert_with(Rational::zero);
-            *out = &*out + f;
-            let inn = balance.entry(b).or_insert_with(Rational::zero);
-            *inn = &*inn - f;
-        }
-        for (&node, b) in &balance {
-            let expected = if node == *s {
-                r.routed[i].clone()
-            } else if node == *t {
-                -&r.routed[i]
-            } else {
-                Rational::zero()
-            };
-            if *b != expected {
-                return fail(format!("commodity {i}: flow is not conserved at a node"));
-            }
-        }
-        if r.routed[i].is_negative() {
-            return fail(format!("commodity {i}: negative flow"));
-        }
-        if !r.routed[i].is_zero() && !balance.contains_key(s) {
-            return fail(format!("commodity {i}: routed flow without edge flows"));
-        }
-        let ok = match (&p.objective, d) {
-            (FlowObjective::MaxTotal, Some(d)) => r.routed[i] <= *d,
-            (FlowObjective::MaxTotal, None) => true,
-            (FlowObjective::MaxConcurrent, Some(d)) => r
-                .value
-                .as_ref()
-                .is_some_and(|lambda| r.routed[i] >= lambda * d),
-            (FlowObjective::MinCost(_), Some(d)) => r.routed[i] == *d,
-            (_, None) => false,
-        };
-        if !ok {
-            return fail(format!(
-                "commodity {i}: the routed flow violates its demand"
-            ));
-        }
-    }
-    for (e, l) in load.iter().enumerate() {
-        if *l > Rational::from(net.cap[e]) {
-            return fail(format!("edge {:?} exceeds its capacity", net.ends[e]));
-        }
-    }
-    let value = match &p.objective {
-        FlowObjective::MaxTotal => r.routed.iter().fold(Rational::zero(), |s, x| &s + x),
-        FlowObjective::MaxConcurrent => match &r.value {
-            Some(v) if !v.is_negative() => v.clone(),
-            _ => return fail("λ must be nonnegative".into()),
-        },
-        FlowObjective::MinCost(_) => cost,
-    };
-    if r.value.as_ref() != Some(&value) {
-        return fail("the value does not match the flows".into());
-    }
-    if value != bound {
-        return fail(format!(
-            "the value {value} differs from the certificate's bound {bound}"
-        ));
-    }
-    Ok(())
 }
 
 #[cfg(test)]

@@ -3,7 +3,7 @@
 //! shortest paths, and knows neither paths nor a basis.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BinaryHeap};
+use std::collections::{BTreeMap, BinaryHeap, HashSet};
 
 use super::frozen::Frozen;
 use super::multicommodity::{
@@ -26,15 +26,15 @@ pub(super) fn check(
     commodities: &[Commodity],
     r: &MulticommodityFlow,
 ) -> Result<()> {
-    let g = &*snapshot.frozen();
-    let commodities = read_commodities(g, commodities, &r.objective)?;
+    let g = &snapshot.frozen();
+    let commodities = read_commodities(g, commodities, r.objective())?;
     let entries = g.out_arrays().1.len();
     let mut problem = Problem {
         g,
         commodities,
         cost: vec![Rational::zero(); entries],
     };
-    if let FlowObjective::MinCost(name) = &r.objective {
+    if let FlowObjective::MinCost(name) = r.objective() {
         read_costs(snapshot, g, name, |u, v, cost| {
             if let Some(e) = problem.entry(u, v) {
                 problem.cost[e] = cost;
@@ -56,18 +56,25 @@ struct Problem<'a> {
     cost: Vec<Rational>,
 }
 
+/// The offsets of the rows, the targets and the capacities of their entries.
+type Rows<'a> = (&'a [usize], &'a [u32], &'a [u64]);
+
+/// The entry that stands for the edge from `u` to `v`, unless there is none that can carry a flow.
+fn entry(
+    directed: bool,
+    (offsets, targets, capacities): Rows,
+    u: usize,
+    v: usize,
+) -> Option<usize> {
+    let (u, v) = if directed || u < v { (u, v) } else { (v, u) };
+    let row = &targets[offsets[u]..offsets[u + 1]];
+    let e = offsets[u] + row.binary_search(&(v as u32)).ok()?;
+    (u != v && capacities[e] > 0).then_some(e)
+}
+
 impl Problem<'_> {
-    /// The entry that stands for the edge from `u` to `v`, unless there is none that can carry a flow.
     fn entry(&self, u: usize, v: usize) -> Option<usize> {
-        let (offsets, targets, capacities) = self.g.out_arrays();
-        let (u, v) = if self.g.directed || u < v {
-            (u, v)
-        } else {
-            (v, u)
-        };
-        let row = &targets[offsets[u]..offsets[u + 1]];
-        let e = offsets[u] + row.binary_search(&(v as u32)).ok()?;
-        (u != v && capacities[e] > 0).then_some(e)
+        entry(self.g.directed, self.g.out_arrays(), u, v)
     }
 
     /// The nodes and the entry of an edge given by the IDs of its ends.
@@ -82,49 +89,46 @@ impl Problem<'_> {
 
     fn check(&self, r: &MulticommodityFlow) -> Checked<()> {
         let k = self.commodities.len();
-        if r.routed.len() != k || r.flows.len() != k || r.potentials.len() != k {
+        if r.routed().len() != k || r.flows().len() != k || r.potentials().len() != k {
             return Err("the result does not match the problem".into());
         }
-        let bound = self.check_dual(r)?;
-        if bound != r.bound {
-            return Err("the stated bound does not follow from the certificate".into());
-        }
-        match r.status {
-            LpStatus::Optimal => {
-                let value = self.check_flows(r)?;
-                if r.value.as_ref() != Some(&value) {
-                    return Err("the value does not match the flows".into());
-                }
-                if value != bound {
-                    return Err(format!(
-                        "the value {value} differs from the certificate's bound {bound}"
-                    ));
-                }
-            }
+        // The flows come first: whoever is told of the certificate knows that they are feasible.
+        let value = match r.status() {
+            LpStatus::Optimal => Some(self.check_flows(r)?),
             LpStatus::Infeasible => {
-                if !matches!(r.objective, FlowObjective::MinCost(_)) {
+                if !matches!(r.objective(), FlowObjective::MinCost(_)) {
                     return Err("only a min-cost problem can be infeasible".into());
                 }
-                if !bound.is_positive() {
-                    return Err("the infeasibility margin is not positive".into());
-                }
-                let routes = r.flows.iter().any(|flows| !flows.is_empty())
-                    || r.routed.iter().any(|x| !x.is_zero());
-                if r.value.is_some() || routes {
+                let routes = r.flows().iter().any(|flows| !flows.is_empty())
+                    || r.routed().iter().any(|x| !x.is_zero());
+                if routes {
                     return Err("an infeasible problem has no flow".into());
                 }
+                None
             }
             LpStatus::Unbounded => return Err("a flow is never unbounded".into()),
+        };
+        if r.value() != value.as_ref() {
+            return Err("the value does not match the flows".into());
         }
-        Ok(())
+        let bound = self.check_dual(r)?;
+        if bound != *r.bound() {
+            return Err("the stated bound does not follow from the certificate".into());
+        }
+        match value {
+            Some(value) if value != bound => Err(format!(
+                "the value {value} differs from the certificate's bound {bound}"
+            )),
+            None if !bound.is_positive() => Err("the infeasibility margin is not positive".into()),
+            _ => Ok(()),
+        }
     }
 
     /// The potentials and the lengths satisfy the conditions of the objective: the bound that follows.
     fn check_dual(&self, r: &MulticommodityFlow) -> Checked<Rational> {
-        let min_cost = matches!(r.objective, FlowObjective::MinCost(_));
         let mut length: BTreeMap<usize, &Rational> = BTreeMap::new();
         let mut volume = Rational::zero();
-        for edge in &r.lengths {
+        for edge in r.lengths() {
             let (u, v, l) = edge;
             let Some((_, _, e)) = self.edge(edge) else {
                 return Err(format!("length on a missing edge ({u:?}, {v:?})"));
@@ -138,7 +142,7 @@ impl Problem<'_> {
             volume = &volume + &(l * &self.capacity(e));
         }
         // An infeasible problem is one without regard to the costs.
-        let mut price = if r.status == LpStatus::Infeasible {
+        let mut price = if r.status() == LpStatus::Infeasible {
             vec![Rational::zero(); self.cost.len()]
         } else {
             self.cost.clone()
@@ -147,16 +151,16 @@ impl Problem<'_> {
             price[e] = &price[e] + l;
         }
         let one = Rational::one();
-        let numbers = price.iter().chain(&r.potentials).chain([&one]);
+        let numbers = price.iter().chain(r.potentials()).chain([&one]);
         let integers = Fractions::new(numbers).numerators;
         let (price, rest) = integers.split_at(price.len());
-        let (potentials, one) = (&rest[..r.potentials.len()], &rest[r.potentials.len()]);
+        let (potentials, one) = (&rest[..r.potentials().len()], &rest[r.potentials().len()]);
         let mut demands = Rational::zero();
         for (i, distance) in self.distances(price).into_iter().enumerate() {
             let (demand, z) = (&self.commodities[i].2, &potentials[i]);
             // No path at all is longer than every path.
             let far = |least: &BigInt| distance.as_ref().is_none_or(|d| d >= least);
-            let holds = match r.objective {
+            let holds = match r.objective() {
                 FlowObjective::MaxTotal => {
                     !z.is_negative() && (demand.is_some() || z.is_zero()) && far(&(one - z))
                 }
@@ -169,19 +173,16 @@ impl Problem<'_> {
                 ));
             }
             if let Some(demand) = demand {
-                demands = &demands + &(demand * &r.potentials[i]);
+                demands = &demands + &(demand * &r.potentials()[i]);
             }
         }
-        if r.objective == FlowObjective::MaxConcurrent && demands < Rational::one() {
+        if *r.objective() == FlowObjective::MaxConcurrent && demands < Rational::one() {
             return Err("the potentials do not normalize the demands".into());
         }
-        Ok(match r.objective {
+        Ok(match r.objective() {
             FlowObjective::MaxTotal => &volume + &demands,
             FlowObjective::MaxConcurrent => volume,
-            FlowObjective::MinCost(_) => {
-                debug_assert!(min_cost);
-                &demands - &volume
-            }
+            FlowObjective::MinCost(_) => &demands - &volume,
         })
     }
 
@@ -191,13 +192,13 @@ impl Problem<'_> {
         let mut load: BTreeMap<usize, Rational> = BTreeMap::new();
         let mut cost = Rational::zero();
         let mut total = Rational::zero();
-        let lambda = r.value.as_ref();
-        if r.objective == FlowObjective::MaxConcurrent
+        let lambda = r.value();
+        if *r.objective() == FlowObjective::MaxConcurrent
             && lambda.is_none_or(Rational::is_negative)
         {
             return Err("λ must be nonnegative".into());
         }
-        for (i, (flows, routed)) in r.flows.iter().zip(&r.routed).enumerate() {
+        for (i, (flows, routed)) in r.flows().iter().zip(r.routed()).enumerate() {
             let (source, sink, demand) = &self.commodities[i];
             // What leaves a node without having come to it, and that is not meant to.
             let mut excess = BTreeMap::from([(*source, -routed), (*sink, routed.clone())]);
@@ -227,7 +228,7 @@ impl Problem<'_> {
             if routed.is_negative() {
                 return Err(format!("commodity {i}: negative flow"));
             }
-            let enough = match (&r.objective, demand) {
+            let enough = match (r.objective(), demand) {
                 (FlowObjective::MaxTotal, demand) => demand.as_ref().is_none_or(|d| routed <= d),
                 (FlowObjective::MaxConcurrent, Some(d)) => lambda.is_some_and(|l| *routed >= l * d),
                 (FlowObjective::MinCost(_), Some(d)) => routed == d,
@@ -248,7 +249,7 @@ impl Problem<'_> {
                 return Err(format!("edge ({u:?}, {v:?}) exceeds its capacity"));
             }
         }
-        Ok(match (&r.objective, lambda) {
+        Ok(match (r.objective(), lambda) {
             (FlowObjective::MaxTotal, _) => total,
             (FlowObjective::MaxConcurrent, lambda) => lambda.expect("checked above").clone(),
             (FlowObjective::MinCost(_), _) => cost,
@@ -281,11 +282,19 @@ impl Problem<'_> {
         }
         let searches: Vec<(usize, Vec<usize>)> = by_source.into_iter().collect();
         let work = searches.len().saturating_mul(price.len()) / 4;
-        let found = map_items(searches.len(), work, || (), |(), i| {
-            let (source, commodities) = &searches[i];
-            let sinks: Vec<usize> = commodities.iter().map(|&i| self.commodities[i].1).collect();
-            self.search(*source, &sinks, price, &zero, &add)
-        });
+        // A `Frozen` counts what it does and is not for several threads.
+        let (directed, rows) = (self.g.directed, self.g.out_arrays());
+        let list = &self.commodities;
+        let found = map_items(
+            searches.len(),
+            work,
+            || (),
+            |(), i| {
+                let (source, commodities) = &searches[i];
+                let sinks: Vec<usize> = commodities.iter().map(|&i| list[i].1).collect();
+                search(directed, rows, *source, &sinks, price, &zero, &add)
+            },
+        );
         let mut distances = vec![None; self.commodities.len()];
         for ((_, commodities), found) in searches.iter().zip(found) {
             for (&i, distance) in commodities.iter().zip(found) {
@@ -294,51 +303,50 @@ impl Problem<'_> {
         }
         distances
     }
+}
 
-    /// The distances from `source` to the `sinks` (Dijkstra 1959).
-    fn search<L: Clone + Ord>(
-        &self,
-        source: usize,
-        sinks: &[usize],
-        price: &[L],
-        zero: &L,
-        add: &impl Fn(&L, &L) -> L,
-    ) -> Vec<Option<L>> {
-        let (offsets, targets, capacities) = self.g.out_arrays();
-        let ticker = Ticker::new();
-        let mut distance: Vec<Option<L>> = vec![None; self.g.n()];
-        let mut settled = vec![false; self.g.n()];
-        let mut missing: Vec<usize> = sinks.to_vec();
-        missing.sort_unstable();
-        missing.dedup();
-        let mut missing = missing.len();
-        let mut queue = BinaryHeap::from([Reverse((zero.clone(), source))]);
-        distance[source] = Some(zero.clone());
-        while missing > 0
-            && let Some(Reverse((d, u))) = queue.pop()
-        {
-            if std::mem::replace(&mut settled[u], true) {
+/// The distances from `source` to the `sinks` (Dijkstra 1959).
+fn search<L: Clone + Ord>(
+    directed: bool,
+    (offsets, targets, capacities): Rows,
+    source: usize,
+    sinks: &[usize],
+    price: &[L],
+    zero: &L,
+    add: &impl Fn(&L, &L) -> L,
+) -> Vec<Option<L>> {
+    let ticker = Ticker::new();
+    let mut distance: Vec<Option<L>> = vec![None; offsets.len() - 1];
+    let mut settled = vec![false; offsets.len() - 1];
+    let wanted: HashSet<usize> = sinks.iter().copied().collect();
+    let mut missing = wanted.len();
+    let mut queue = BinaryHeap::from([Reverse((zero.clone(), source))]);
+    distance[source] = Some(zero.clone());
+    while missing > 0
+        && let Some(Reverse((d, u))) = queue.pop()
+    {
+        if std::mem::replace(&mut settled[u], true) {
+            continue;
+        }
+        missing -= usize::from(wanted.contains(&u));
+        for e in offsets[u]..offsets[u + 1] {
+            ticker.tick();
+            let v = targets[e] as usize;
+            if settled[v] || capacities[e] == 0 {
                 continue;
             }
-            missing -= usize::from(sinks.contains(&u));
-            for e in offsets[u]..offsets[u + 1] {
-                ticker.tick();
-                let v = targets[e] as usize;
-                if settled[v] || capacities[e] == 0 {
-                    continue;
-                }
-                let edge = if self.g.directed || u < v {
-                    e
-                } else {
-                    self.entry(u, v).expect("an edge is in the rows of both ends")
-                };
-                let through = add(&d, &price[edge]);
-                if distance[v].as_ref().is_none_or(|old| through < *old) {
-                    distance[v] = Some(through.clone());
-                    queue.push(Reverse((through, v)));
-                }
+            let edge = if directed || u < v {
+                e
+            } else {
+                entry(directed, (offsets, targets, capacities), u, v)
+                    .expect("an edge is in the rows of both ends")
+            };
+            let through = add(&d, &price[edge]);
+            if distance[v].as_ref().is_none_or(|old| through < *old) {
+                distance[v] = Some(through.clone());
+                queue.push(Reverse((through, v)));
             }
         }
-        sinks.iter().map(|&t| distance[t].clone()).collect()
     }
+    sinks.iter().map(|&t| distance[t].clone()).collect()
 }
