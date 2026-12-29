@@ -18,7 +18,7 @@ and needs no files. [Six merges](alternatives.md#merges) show where Git and othe
 
 ```sh
 git config merge.chronograph.name "merge of graphs"
-git config merge.chronograph.driver "python -m chronograph merge --path %P %A %O %B"
+git config merge.chronograph.driver "python -m chronograph merge --path=%P %A %O %B"
 git config diff.chronograph.textconv "python -m chronograph text"
 ```
 
@@ -56,7 +56,18 @@ order, the layout, the prefixes or the comments is no change of the graph and sh
 Git asks for the text of each version alone, so the lines do not use the prefixes of the file: another prefix
 would change all of them. With `python -m chronograph text --compact` as the `textconv` they do, and are
 shorter (`ex:leo ex:age "8"^^xsd:integer .`). A version that is no graph, because of a syntax error or of the
-markers of a conflict, is shown as it is.
+markers of a conflict, is shown as it is, and so is a `.chrono` file that is no snapshot, such as a pointer of
+Git LFS.
+
+Git runs the command for every version that it shows. What the text says depends only on the content of the
+version, so Git can keep it, which makes `git log -p` faster from the second time on:
+
+```sh
+git config diff.chronograph.cachetextconv true
+```
+
+Git makes the texts again when the command changes, but does not notice a new version of Chronograph. If that one
+writes other texts, `git update-ref -d refs/notes/textconv/chronograph` removes those that Git has kept.
 
 Two files can also be compared directly, in different formats if need be. That is useful for a comment on a pull
 request, and to check that a conversion has changed nothing:
@@ -94,24 +105,31 @@ something whose type has changed. With `--shapes`, the command validates the mer
 violation that neither side had is a conflict as well:
 
 ```sh
-git config merge.chronograph.driver "python -m chronograph merge --shapes shapes.ttl --path %P %A %O %B"
+git config merge.chronograph.driver "python -m chronograph merge --shapes shapes.ttl --path=%P %A %O %B"
 ```
 
 **What the file looks like.** The text that comes out is the first one of these that says what the merge says:
 
-1. the text of one side, if the other one has only changed the layout, or the same things;
-2. what Git makes of the lines, if it finds no conflict and the result is right;
-3. the statements of the current branch, with those that the other one has added, changed or removed. Every
-   statement stays as it was written, with its comments. Only one that both sides have changed is written anew;
-4. the whole graph written anew, with the prefixes of the files.
+1. what Git makes of the lines, if it finds no conflict and the result is right. So the comments and the layout of
+   both sides stay;
+2. the statements of the current branch, with those that the other one has added, changed or removed, also inside
+   the braces of a graph in TriG. Every statement stays as it was written, with its comments. Only one that both
+   sides have changed is written anew;
+3. the text of the current branch;
+4. the text of the other one;
+5. the whole graph written anew, with the prefixes of the files. Comments and layout are lost then, and the command
+   says so on the terminal: `zoo.ttl: written anew: comments and layout are lost`.
 
-RDF/XML and JSON-LD have no statements of their own in the text, so the third one is left out for them. A file
-that a program has written, in RDF/XML for example, loses nothing by that. JSON-LD does: what is written anew is
-its expanded form, without the context. So the configuration above uses the merge for the one and not for the other.
-A snapshot file keeps the message and the timestamp of the current branch.
+The byte order mark and the line ends are those of the current branch.
+
+RDF/XML and JSON-LD have no statements of their own in the text, so the second one is left out for them. Where both
+sides have changed the same lines, comments of one side or of both are lost. A file that a program has written, in
+RDF/XML for example, loses nothing by that. JSON-LD does: what is written anew is its expanded form, without the
+context. So the configuration above uses the merge for the one and not for the other. A snapshot file keeps the
+message and the timestamp of the current branch.
 
 If one of the files is no graph, because of a syntax error, say, Git's own merge of the lines is used, with its
-markers. Any other error, such as shapes that cannot be read, stops the merge.
+markers. Any other error, such as shapes that cannot be read or a `--format` that does not exist, stops the merge.
 
 ## The commands
 
@@ -130,6 +148,8 @@ which relative IRIs are resolved. The tests run them with a real repository of G
 - The merge button of GitHub and other servers merges lines, whatever the configuration. Merge locally, or in a
   job of the CI.
 - Comments within a statement that both sides have changed are lost, and so is the order of its properties.
+- A label such as `_:b1` that several statements use can mean another blank node on the other side. If both sides have
+  changed what is said about such nodes, the whole file may be written anew.
 - A blank node is what is said about it. If both sides have changed the same one, the merge has two of them, or a
   conflict where a property leads to it. Things that are edited often should have an IRI.
 - A merge reads the three files as a whole.

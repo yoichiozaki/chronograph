@@ -432,6 +432,32 @@ fn _rdf_parse_quads<'py>(
     list(py, quads)
 }
 
+/// The prefixes that a document declares, with their namespaces resolved, by name. The first declaration of a
+/// name counts, and what Turtle does not allow is left out.
+#[pyfunction]
+#[pyo3(signature = (data, format, base=None))]
+fn _rdf_prefixes(
+    py: Python<'_>,
+    data: &Bound<'_, PyAny>,
+    format: &str,
+    base: Option<String>,
+) -> PyResult<Vec<(String, String)>> {
+    let document = Document::new(py, data, format)?;
+    let found = py
+        .compute(|| {
+            document.read(|text, format| rdf::declared_prefixes(text, format, base.as_deref()))
+        })?
+        .map_err(rdf_err)?;
+    let owned = |(prefix, namespace): (&str, &str)| (prefix.to_owned(), namespace.to_owned());
+    Ok(found.iter().map(owned).collect())
+}
+
+/// The short name of a format that is given by any of its names.
+#[pyfunction]
+fn _rdf_format(name: &str) -> PyResult<&'static str> {
+    Ok(format_arg(name)?.name())
+}
+
 /// The quads of the graphs in `graphs`, or of all.
 #[pyfunction]
 #[pyo3(signature = (snapshot, graphs=None))]
@@ -828,6 +854,8 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(_rdf_serialize, m)?)?;
     m.add_function(wrap_pyfunction!(_rdf_canonicalize, m)?)?;
     m.add_function(wrap_pyfunction!(_rdf_parse_quads, m)?)?;
+    m.add_function(wrap_pyfunction!(_rdf_prefixes, m)?)?;
+    m.add_function(wrap_pyfunction!(_rdf_format, m)?)?;
     m.add_function(wrap_pyfunction!(_rdf_quads, m)?)?;
     m.add_function(wrap_pyfunction!(_rdf_graphs, m)?)?;
     m.add_function(wrap_pyfunction!(_rdf_from_terms, m)?)?;

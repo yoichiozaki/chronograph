@@ -24,11 +24,11 @@ mod from_rdf;
 mod json;
 mod to_rdf;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use super::{Dataset, DropReason, Dropped, ParseOptions, iri, lex, mapping};
+use super::{Dataset, DropReason, Dropped, ParseOptions, Prefixes, iri, lex, mapping};
 use crate::{Error, Graph, Result, Snapshot, cancel};
 use json::Json;
 
@@ -89,7 +89,7 @@ pub struct Options {
 impl Options {
     /// Expands a JSON-LD document and converts it to a set of quads.
     pub fn parse_dataset(&self, text: &str, base: Option<&str>) -> Result<Dataset> {
-        self.read_dataset(text, base, None)
+        self.read_dataset(text, base, None, None)
     }
 
     pub(super) fn read_dataset(
@@ -97,6 +97,7 @@ impl Options {
         text: &str,
         base: Option<&str>,
         dropped: Option<&Dropped>,
+        declared: Option<&mut Prefixes>,
     ) -> Result<Dataset> {
         if let Some(iri) = base {
             iri::check_absolute(iri)?;
@@ -111,28 +112,47 @@ impl Options {
             loaded: BTreeMap::new(),
             remote: Vec::new(),
             budget: Cell::new(4_000_000usize.saturating_add(text.len().saturating_mul(64))),
+            declared: declared.is_some().then(RefCell::default),
         };
         let nodes = processor.expand(&doc)?;
+        if let (Some(declared), Some(found)) = (declared, processor.declared.take()) {
+            *declared = found.into_inner();
+        }
         to_rdf::convert(&processor, nodes)
     }
 
     /// Parses JSON-LD as a new root snapshot, with stable blank labels.
     pub fn parse(&self, text: &str, options: &ParseOptions, message: &str) -> Result<Snapshot> {
-        let data = self.read_dataset(text, options.base.as_deref(), options.dropped.as_ref())?;
+        let data = self.read_dataset(
+            text,
+            options.base.as_deref(),
+            options.dropped.as_ref(),
+            None,
+        )?;
         super::from_dataset(&data, options.work_limit, message)
     }
 
     /// Replaces the workspace's RDF with the document, like [`super::load_into`].
     pub fn load_into(&self, graph: &mut Graph, text: &str, options: &ParseOptions) -> Result<()> {
         mapping::require_rdf_graph(graph.is_directed(), graph.is_multigraph())?;
-        let data = self.read_dataset(text, options.base.as_deref(), options.dropped.as_ref())?;
+        let data = self.read_dataset(
+            text,
+            options.base.as_deref(),
+            options.dropped.as_ref(),
+            None,
+        )?;
         super::replace_dataset(graph, data, options.work_limit)
     }
 
     /// Merges the document into the workspace, like [`super::append_into`].
     pub fn append_into(&self, graph: &mut Graph, text: &str, options: &ParseOptions) -> Result<()> {
         mapping::require_rdf_graph(graph.is_directed(), graph.is_multigraph())?;
-        let data = self.read_dataset(text, options.base.as_deref(), options.dropped.as_ref())?;
+        let data = self.read_dataset(
+            text,
+            options.base.as_deref(),
+            options.dropped.as_ref(),
+            None,
+        )?;
         super::append_dataset(graph, data, options.work_limit)
     }
 
@@ -158,6 +178,8 @@ struct Processor<'a> {
     loaded: BTreeMap<String, Json>,
     remote: Vec<Rc<str>>,
     budget: Cell<usize>,
+    /// The terms that are prefixes, if somebody asks for them.
+    declared: Option<RefCell<Prefixes>>,
 }
 
 impl Processor<'_> {

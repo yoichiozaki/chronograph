@@ -112,6 +112,7 @@ __all__ = [
     "_rdf_compare",
     "_rdf_double",
     "_rdf_expand",
+    "_rdf_format",
     "_rdf_from_terms",
     "_rdf_graphs",
     "_rdf_iri",
@@ -119,6 +120,7 @@ __all__ = [
     "_rdf_load_into",
     "_rdf_parse",
     "_rdf_parse_quads",
+    "_rdf_prefixes",
     "_rdf_quads",
     "_rdf_serialize",
     "_rdf_term",
@@ -1526,6 +1528,8 @@ def _rdf_canonicalize(
     *,
     dropped: Literal["ignore", "error"] | Callable[[dict[str, str | int]], object],
 ) -> str: ...
+def _rdf_format(name: str) -> str: ...
+def _rdf_prefixes(data: str | Buffer, format: str, base: str | None = None) -> list[tuple[str, str]]: ...
 def _rdf_graphs(snapshot: Snapshot) -> list[str]: ...
 def _rdf_quads(
     snapshot: Snapshot, graphs: list[str | None] | None = None

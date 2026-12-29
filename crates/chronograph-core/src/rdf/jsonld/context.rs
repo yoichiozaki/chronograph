@@ -548,6 +548,11 @@ impl Definitions<'_, '_> {
             }
         }
         if let Some(definition) = definition {
+            if definition.prefix
+                && let (Some(declared), Some(iri)) = (&p.declared, &definition.iri)
+            {
+                declared.borrow_mut().note(term, iri);
+            }
             self.ctx.protected_terms += usize::from(definition.protected);
             Rc::make_mut(&mut self.ctx.terms).insert(term.into(), Rc::new(definition));
         }
