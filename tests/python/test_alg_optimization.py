@@ -375,7 +375,10 @@ class Flows(OracleCase):
     def test_cuts_need_two_nodes_apart(self) -> None:
         s = cg.from_edges([("a", "b"), ("b", "c")], directed=False)
         for cut in (alg.edge_connectivity, alg.minimum_edge_cut, alg.node_connectivity, alg.minimum_node_cut):
-            with self.subTest(cut.__name__), self.assertRaisesRegex(cg.InvalidValueError, "source and sink must differ"):
+            with (
+                self.subTest(cut.__name__),
+                self.assertRaisesRegex(cg.InvalidValueError, "source and sink must differ"),
+            ):
                 cut(s, "a", "a")
         with self.assertRaisesRegex(cg.InvalidValueError, "no node cut between adjacent nodes"):
             alg.minimum_node_cut(s, "a", "b")

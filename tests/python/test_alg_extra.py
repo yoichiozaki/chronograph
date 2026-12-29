@@ -1175,7 +1175,18 @@ class GeneratorTests(OracleCase):
             *(
                 (gen.circulant_graph(n, offsets), nx.circulant_graph(n, offsets))
                 for n in (0, 1, 3, 6)
-                for offsets in ([-1], [1, -1], [-2, 1], [-n], [n, -2 * n], [-n - 1], [2**64 - 1], [-(2**64)], [2**128], [-(2**128)])
+                for offsets in (
+                    [-1],
+                    [1, -1],
+                    [-2, 1],
+                    [-n],
+                    [n, -2 * n],
+                    [-n - 1],
+                    [2**64 - 1],
+                    [-(2**64)],
+                    [2**128],
+                    [-(2**128)],
+                )
             ),
             (gen.ladder_graph(4), nx.ladder_graph(4)),
             (gen.circular_ladder_graph(4), nx.circular_ladder_graph(4)),

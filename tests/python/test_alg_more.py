@@ -611,7 +611,10 @@ class MiscTests(OracleCase):
         with self.assertRaises(cg.InvalidValueError):
             alg.neighborhood_function(gen.path_graph(3), log2m=3)
         for f, log2m in itertools.product((alg.neighborhood_function, alg.effective_diameter), (0, 17)):
-            with self.subTest(f.__name__, log2m=log2m), self.assertRaisesRegex(cg.InvalidValueError, "log2m must be in"):
+            with (
+                self.subTest(f.__name__, log2m=log2m),
+                self.assertRaisesRegex(cg.InvalidValueError, "log2m must be in"),
+            ):
                 f(gen.path_graph(3), exact=True, log2m=log2m)
 
 

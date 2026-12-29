@@ -154,6 +154,7 @@ pub(crate) fn update(parent: &Snapshot, a: &Args, error: ErrorOf<'_>) -> Result<
 #[cfg(test)]
 mod tests {
     use crate::Session;
+    use crate::json::Json;
     use crate::testing::{err, int, ok, text};
 
     const DATA: &str = r#"<http://ex/a> <http://ex/knows> <http://ex/b> .\n<http://ex/b> <http://ex/knows> <http://ex/c> .\n<http://ex/c> <http://ex/age> \"41\"^^<http://www.w3.org/2001/XMLSchema#integer> ."#;
