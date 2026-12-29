@@ -1988,20 +1988,29 @@ def entry_points_text() -> str:
     )
 
 
+def assemble_packages(library: Path, site: Path, packages: Iterable[Path], *, replace: bool = False) -> Path:
+    """Copy the packages and name the extension for the interpreter that will import it."""
+    for package in packages:
+        target = site / package.name
+        if replace:
+            shutil.rmtree(target, ignore_errors=True)
+        shutil.copytree(package, target, ignore=shutil.ignore_patterns("__pycache__"))
+    module = site / "chronograph" / extension_name()
+    shutil.copy2(library, module)
+    return module
+
+
 INSTALL_INSTRUMENTED = """
 import importlib, shutil, sys, sysconfig
 from pathlib import Path
 
 sys.path.insert(0, sys.argv[1])
-from verify import extension_name
+from verify import assemble_packages
 sys.path.pop(0)
 
 library, points, *packages = map(Path, sys.argv[2:])
 site = Path(sysconfig.get_paths()["purelib"])
-for package in packages:
-    shutil.copytree(package, site / package.name, ignore=shutil.ignore_patterns("__pycache__"))
-module = site / "chronograph" / extension_name()
-shutil.copy2(library, module)
+module = assemble_packages(library, site, packages)
 # This proves that the instrumented module loads. The tests compare the version with the metadata of the
 # distribution, which the installation of a wheel would have written.
 importlib.invalidate_caches()

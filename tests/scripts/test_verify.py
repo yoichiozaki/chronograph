@@ -361,6 +361,19 @@ class Interpreters(unittest.TestCase):
 
 
 class InstalledArtifacts(unittest.TestCase):
+    def test_debug_build_replaces_old_packages(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            packages = Path(directory)
+            library = packages / "lib_native.so"
+            library.write_bytes(b"extension")
+            for name in ("chronograph", "_chronograph_networkx"):
+                (packages / name).mkdir()
+                (packages / name / "obsolete.py").touch()
+            dev_python.assemble(library, packages)
+            for name in ("chronograph", "_chronograph_networkx"):
+                self.assertTrue((packages / name / "__init__.py").is_file())
+                self.assertFalse((packages / name / "obsolete.py").exists())
+
     def test_debug_extension_uses_the_interpreters_suffix(self) -> None:
         suffix = ".cpython-314t-x86_64-linux-gnu.so"
         with (
