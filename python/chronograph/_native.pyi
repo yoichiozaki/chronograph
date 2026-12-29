@@ -2526,6 +2526,7 @@ def louvain_communities(
     threshold: FloatInput = 1e-07,
     seed: SupportsIndex = 0,
     weighted: bool = False,
+    max_moves: SupportsIndex | None = None,
 ) -> Groups: ...
 def greedy_modularity_communities(
     snapshot: Snapshot,
@@ -2800,6 +2801,7 @@ def leiden_communities(
     max_level: SupportsIndex | None = None,
     seed: SupportsIndex = 0,
     weighted: bool = False,
+    max_moves: SupportsIndex | None = None,
 ) -> Groups: ...
 
 # Planarity
