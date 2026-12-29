@@ -21,6 +21,7 @@ import random
 import subprocess
 import sys
 import threading
+import time
 import unittest
 import weakref
 from collections.abc import Callable, Iterator
@@ -53,6 +54,14 @@ def native(function: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
 
 def by_networkx(function: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
     return function(*args, backend="networkx", **kwargs)
+
+
+@contextlib.contextmanager
+def preferred() -> Iterator[None]:
+    """NetworkX chooses the backend for each call that it takes, whether or not that is worth the conversion."""
+    chosen = nx.config.backend_priority(algos=["chronograph"], generators=["chronograph"])
+    with chosen, mock.patch.object(type(backend()), "should_run", staticmethod(lambda name, args, kwargs: True)):
+        yield
 
 
 @unittest.skipIf(nx is None and not REQUIRE_NETWORKX, "networkx is not installed")
@@ -109,6 +118,26 @@ class Offer(WithNetworkx):
         groups = info.GROUPS.items()
         self.assertEqual(listed, {title: {written(name): left for name, left in own.items()} for title, own in groups})
 
+    def test_networkx_before_3_6_gets_nothing(self) -> None:
+        import _chronograph_networkx as info
+
+        self.assertEqual([info.functions(old) for old in ("2.8.8", "3.5", "3.5.0")], [{}] * 3)
+        self.assertEqual(info.functions("3.6rc1"), info.functions("3.6.1"))
+        self.assertEqual(info.functions("3.7rc1.dev0"), info.functions("4.0"))
+        # Whoever loads the backend there finds it empty.
+        program = (
+            "import networkx; networkx.__version__ = '3.5.0';"
+            "import chronograph._networkx as found; print(vars(found.backend))"
+        )
+        done = subprocess.run([sys.executable, *isolated(), "-c", program], capture_output=True, text=True)
+        self.assertEqual(done.stdout, "{}\n", done.stderr)
+
+    def test_the_page_names_the_functions_that_return_a_graph(self) -> None:
+        page = (ROOT / "docs" / "networkx.md").read_text(encoding="utf-8")
+        named = page.partition("because they return one:")[2].partition(".")[0].split("`")[1::2]
+        registered = nx.utils.backends._registered_algorithms
+        self.assertEqual(sorted(named), sorted(n for n in vars(backend()) if registered[n]._returns_graph))
+
     def test_the_page_names_what_comes_in_another_order(self) -> None:
         page = (ROOT / "docs" / "networkx.md").read_text(encoding="utf-8")
         section = page.partition("## What changes in the results")[2].partition("\n## ")[0]
@@ -142,11 +171,25 @@ def written(name: str) -> str:
     return f"{function.__module__.removeprefix('networkx.')}.{function.__name__}"
 
 
+def starts_anywhere(name: str, G: Any, kwargs: dict[str, Any]) -> bool:
+    """Whether NetworkX starts from random numbers and can end elsewhere each time. The backend refuses these calls."""
+    return kwargs.get("method") == "svd" or (name == "laplacian_centrality" and bool(G.is_directed()))
+
+
 #: How many random graphs every function gets.
 GRAPHS = 120
 
 
 class SameResults(WithNetworkx):
+    def documented(self, name: str, graph: Any, args: Any, kwargs: Any, error: BaseException | None) -> None:
+        """What the page says of the function has the reason for a refusal."""
+        import _chronograph_networkx as info
+
+        if isinstance(error, NotImplementedError):
+            args = tuple(iter(arg) if isinstance(arg, calls.Once) else arg for arg in args)
+            reason = error.__cause__ or backend().can_run(name, (graph, *args), kwargs)
+            self.assertEqual(calls.undocumented(str(reason), info.functions(nx.__version__)[name]), "", name)
+
     def check(self, name: str, count: int) -> None:
         function = calls.public(name)
         done: collections.Counter[tuple[str, str]] = collections.Counter()
@@ -158,6 +201,9 @@ class SameResults(WithNetworkx):
             if version is not None:
                 case.G = cg.to_networkx(version)
             for args, kwargs in calls.CALLS[name](case):
+                if i % 2:
+                    # What was converted for another call can hold more than NetworkX announces for this one.
+                    case.G.__networkx_cache__.clear()
                 expected = calls.outcome(function, case.G, *args, backend="networkx", **kwargs)
                 # NetworkX needs NumPy or SciPy for some functions. The backend does not, and answers without them.
                 alone = isinstance(expected.error, ImportError)
@@ -165,10 +211,18 @@ class SameResults(WithNetworkx):
                 for kind, graph in (("graph", case.G), ("version", version)):
                     if graph is None:
                         continue
+                    if graph is version:
+                        # (To leave it to NetworkX would take a conversion the other way round.)
+                        self.assertIs(backend().should_run(name, (graph, *args), kwargs), True, name)
                     found = calls.outcome(function, graph, *args, backend="chronograph", **kwargs)
                     if isinstance(found.error, NotImplementedError):
                         done[kind, "refused"] += 1
-                        continue
+                        self.documented(name, graph, args, kwargs, found.error)
+                        if alone or graph is version or starts_anywhere(name, case.G, kwargs):
+                            continue
+                        # It leaves the call to NetworkX as it was.
+                        with preferred():
+                            found = calls.outcome(function, graph, *args, **kwargs)
                     self.assertNotIsInstance(found.error, ImportError)
                     done[kind, "error" if found.error else "result"] += 1
                     why = "" if alone else calls.compare(name, expected, found, case.G.is_directed())
@@ -186,6 +240,44 @@ class SameResults(WithNetworkx):
             with self.subTest(name):
                 self.check(name, some(GRAPHS))
 
+    def test_whatever_an_argument_is_the_outcome_is_that_of_networkx(self) -> None:
+        for name in sorted(vars(backend())):
+            function = calls.public(name)
+            for G, what, made in calls.strange(name, max(1, some(4))):
+                with self.subTest(name, what=what, graph=type(G).__name__):
+                    outcomes = []
+                    for run in (by_networkx, native):
+                        args, kwargs = made()
+                        outcomes.append(calls.outcome(run, function, G, *args, **kwargs))
+                    args, kwargs = made()
+                    self.documented(name, G, args, kwargs, outcomes[1].error)
+                    if isinstance(outcomes[0].error, ImportError) or starts_anywhere(name, G, kwargs):
+                        continue
+                    args, kwargs = made()
+                    with preferred():
+                        found = calls.outcome(function, G, *args, **kwargs)
+                    self.assertEqual(calls.compare(name, outcomes[0], found, G.is_directed()), "")
+
+    def test_nothing_that_networkx_asks_before_a_call_raises(self) -> None:
+        G = nx.path_graph(3)
+        nonsense: list[tuple[tuple[Any, ...], dict[str, Any]]] = [
+            ((), {}),
+            ((None,), {}),
+            ((G,), {"no such": 1}),
+            ((G, *range(20)), {}),
+            ((G, G, [], {}), {}),
+            ((G, *[object()] * 3), {}),
+        ]
+        for name in vars(backend()):
+            for args, kwargs in nonsense:
+                for ask in (backend().can_run, backend().should_run):
+                    self.assertIsInstance(ask(name, args, kwargs), (bool, str), name)
+        for wrong in ({"no such": 1}, {}):
+            # NetworkX has the error for it.
+            expected = calls.outcome(by_networkx, nx.dijkstra_path_length, G, 0, **wrong).error
+            with preferred():
+                self.assertEqual(str(calls.outcome(nx.dijkstra_path_length, G, 0, **wrong).error), str(expected))
+
 
 class Weights(WithNetworkx):
     def test_whole_numbers_are_exact_whatever_their_size(self) -> None:
@@ -195,6 +287,9 @@ class Weights(WithNetworkx):
         G["s"]["a"]["weight"] = 2**64 - 1
         G.__networkx_cache__.clear()
         self.assertEqual(native(nx.bellman_ford_path_length, G, "s", "a"), 2**64 - 1)
+        G.add_edge("a", "t", weight=-1)
+        self.assertEqual(native(nx.bellman_ford_path_length, G, "s", "t"), 2**53 + 2)
+        self.assertEqual(native(nx.dag_longest_path_length, G), 2**64 - 1)
         G.add_edge("s", "a", weight=2**64)
         self.refused("weight", nx.dijkstra_path_length, G, "s", "a")
 
@@ -226,6 +321,38 @@ class Weights(WithNetworkx):
         with self.assertRaises(NotImplementedError):
             native(nx.dijkstra_path_length, G, 0, 2, weight=lambda u, v, d: 1)
         self.assertEqual(native(nx.dijkstra_path_length, G, 0, 2, weight="missing"), 2)
+
+    def test_none_is_a_name_like_any_other_where_networkx_does_not_say_that_it_means_1(self) -> None:
+        D = nx.DiGraph([("a", "b", {"capacity": 5, "weight": 10}), ("b", "c", {"capacity": 5, "weight": 10})])
+        nx.set_node_attributes(D, {"a": -3, "c": 3}, "demand")
+        named = D.copy()
+        named["a"]["b"][None] = 4
+        version = cg.from_networkx(D, attributes=True)
+        cases: list[tuple[Any, tuple[Any, ...], dict[str, Any]]] = [
+            (nx.dag_longest_path, (), {"weight": None, "default_weight": -1}),
+            (nx.dag_longest_path_length, (), {"weight": None, "default_weight": 5}),
+            (nx.min_cost_flow_cost, (), {"weight": None}),
+            (nx.min_cost_flow_cost, (), {"capacity": None}),
+            (nx.maximum_flow_value, ("a", "c"), {"capacity": None}),
+            (nx.dijkstra_path_length, ("a", "c"), {"weight": None}),
+        ]
+        for function, args, kwargs in cases:
+            for graph, same in ((D, D), (named, named), (version, D)):
+                with self.subTest(function.__name__, **kwargs, graph=str(graph)):
+                    expected = calls.outcome(by_networkx, function, same, *args, **kwargs)
+                    # (A flow without capacities is left to NetworkX.)
+                    with preferred(), nx.config(fallback_to_nx=True):
+                        found = calls.outcome(function, graph, *args, **kwargs)
+                    self.assertEqual(calls.compare(function.__name__, expected, found, directed=True), "")
+
+    def test_a_default_counts_by_its_type_whatever_was_asked_before(self) -> None:
+        for defaults in itertools.permutations([1, 1.0, True]):
+            D = nx.DiGraph([(0, 1), (1, 2)])
+            for default in defaults:
+                with self.subTest(defaults, default=default), preferred():
+                    expected = by_networkx(nx.dag_longest_path_length, D, default_weight=default)
+                    self.assertEqual(repr(nx.dag_longest_path_length(D, default_weight=default)), repr(expected))
+                    self.assertEqual(repr(native(nx.dijkstra_path_length, D, 0, 2)), "2")
 
     def test_the_least_of_parallel_edges_counts_for_paths_and_their_sum_for_strengths(self) -> None:
         G = nx.MultiGraph()
@@ -260,6 +387,17 @@ class Weights(WithNetworkx):
         for run in (native, by_networkx):
             self.assertEqual(run(nx.bidirectional_dijkstra, G, "s", "t"), (2.7, over))
             self.assertEqual(list(run(nx.shortest_simple_paths, G, "s", "t", weight="weight")), [straight, over])
+
+    def test_the_ways_around_a_long_ring_that_cost_nothing(self) -> None:
+        for n in (6, 100):
+            G = nx.cycle_graph(n)
+            nx.set_edge_attributes(G, 0, "weight")
+            for source, target in ((0, n // 2), (n - 1, 1)):
+                with preferred():  # (NetworkX 3.6 keeps this one.)
+                    found = list(nx.all_shortest_paths(G, source, target, weight="weight"))
+                self.assertEqual(found, list(by_networkx(nx.all_shortest_paths, G, source, target, weight="weight")))
+                steps = abs(target - source)
+                self.assertEqual({len(path) for path in found}, {steps + 1, n - steps + 1})
 
 
 class Changes(WithNetworkx):
@@ -405,6 +543,19 @@ class Changes(WithNetworkx):
         with nx.config(backend_priority=["chronograph"]):
             self.assertEqual(nx.number_connected_components(Upside([(1, 2)])), 1)
 
+    def test_a_class_that_needs_arguments_has_the_same_errors(self) -> None:
+        class Tagged(nx.Graph):  # type: ignore[misc]
+            def __init__(self, tag: str) -> None:
+                super().__init__(tag=tag)
+
+        G = Tagged("x")
+        G.add_edges_from([(0, 1), (2, 3)])
+        for function, *args in ((nx.community.modularity, [{0}]), (nx.barycenter,), (nx.diameter,)):
+            expected = calls.outcome(by_networkx, function, G, *args)
+            self.assertIsNotNone(expected.error)
+            found = calls.outcome(native, function, G, *args)
+            self.assertEqual(calls.compare(function.__name__, expected, found, directed=False), "")
+
 
 class Versions(WithNetworkx):
     def example(self) -> cg.Snapshot:
@@ -488,12 +639,20 @@ class Versions(WithNetworkx):
     def test_what_a_caller_does_to_the_converted_graph_does_not_reach_the_next_call(self) -> None:
         from chronograph._networkx._copy import networkx_graph
 
-        version = self.example()
+        g = self.example().branch()
+        g.set_node_attr("a", "seen", [1, {"by": 2}])
+        g.set_node_attr("a", "size", 1.0)
+        version = g.commit()
         changes: list[Callable[[Any], Any]] = [
             lambda G: G.add_edge("a", "d"),
             lambda G: G.remove_node("b"),
             lambda G: G["a"]["b"].update(weight=3),
+            lambda G: G["b"]["c"].update(weight=True),
+            lambda G: G["a"]["b"].update(weight=2.0),
             lambda G: G["a"]["b"].update(color="red"),
+            lambda G: G.nodes["a"].update(size=1),
+            lambda G: G.nodes["a"]["seen"].__setitem__(0, True),
+            lambda G: G.nodes["a"]["seen"][1].update(by=2.0),
             lambda G: G.nodes["a"].update(color="red"),
             lambda G: G.graph.update(name="x"),
             lambda G: (G.remove_edge("a", "b"), G.add_edge("a", "b", weight=2)),
@@ -506,17 +665,48 @@ class Versions(WithNetworkx):
             other = networkx_graph(version)
             self.assertIsNot(other, G)
             self.assertEqual(calls.difference(cg.to_networkx(version), other), "")
+        self.assertIsNot(networkx_graph(version.without_history()), networkx_graph(version))
 
-    def test_the_converted_graph_goes_with_its_version(self) -> None:
+    def test_what_was_made_of_a_version_goes_with_it(self) -> None:
         from chronograph._networkx._copy import networkx_graph
 
-        version = self.example()
-        kept = weakref.ref(networkx_graph(version))
+        first = self.example()
+        g = first.branch()
+        g.add_node("e")
+        second = g.commit()
+        nx.pagerank(first)
+        G = networkx_graph(first)
+        # What leads back to the version, also over a later one that has it as its past, is for the garbage collector.
+        G.graph["then"], G.graph["now"] = first, second
+        gone = [weakref.ref(made) for made in (first, second, G)]
+        del second, G, g
         gc.collect()
-        self.assertIsNotNone(kept())
-        del version
+        self.assertNotIn(None, [ref() for ref in gone])
+        del first
         gc.collect()
-        self.assertIsNone(kept())
+        self.assertEqual([ref() for ref in gone], [None] * 3)
+
+    def test_what_was_made_of_a_version_is_there_for_the_next_call(self) -> None:
+        from chronograph._networkx._graph import Version
+
+        g = cg.Graph(directed=False, multigraph=True)
+        g.add_nodes(["a", "b"])
+        g.add_parallel_edge("a", "b", 5, {"length": 2})
+        g.add_parallel_edge("a", "b", 3, {"length": 7})
+        for version in (g.commit(), self.example()):
+            made = []
+            for _ in range(2):
+                graph = Version(version)
+                costs = graph.costs("length")
+                made.append([graph.lists, costs, graph.costs("weight"), graph.library(costs).snapshot])
+            for one, other in zip(*made, strict=True):
+                self.assertIs(one, other)
+            # The costs for all defaults that a caller tries would fill the memory.
+            tried = [graph.costs("width", default) for default in (0, 1, 0, *range(2, 40), 0)]
+            self.assertIs(tried[2], tried[0])
+            self.assertIsNot(tried[-1], tried[0])
+            with nx.config(cache_converted_graphs=False):
+                self.assertIsNot(Version(version).lists, made[0][0])
 
     def test_a_version_beside_a_graph(self) -> None:
         version = self.example()
@@ -558,7 +748,7 @@ class Choice(WithNetworkx):
             self.assertEqual(nx.dijkstra_path_length(G, 0, 9, **weight), 2 * nx.shortest_path_length(G, 0, 9))
             self.assertEqual(nx.flow_hierarchy(nx.DiGraph([(1, 2)])), 1.0)
         self.assertIn(("triangles", True), ran)
-        self.assertIn(("dijkstra_path_length", "a function for the weights can only be asked in Python"), ran)
+        self.assertIn(("dijkstra_path_length", "weight: a function for the weights can only be asked in Python"), ran)
         self.assertNotIn("flow_hierarchy", dict(ran))
 
     def test_what_is_not_worth_a_conversion_stays_with_networkx(self) -> None:
@@ -566,15 +756,53 @@ class Choice(WithNetworkx):
             return backend().should_run(name, (G, *args), kwargs) is True
 
         small, large = nx.path_graph(50), nx.path_graph(600)
-        self.assertTrue(runs("betweenness_centrality", small))
-        self.assertFalse(runs("connected_components", small))
-        self.assertTrue(runs("connected_components", large))
-        self.assertFalse(runs("clustering", large, [1]) or runs("clustering", large, nodes=[1]))
-        self.assertFalse(runs("has_path", large) or runs("is_empty", large))
-        native(nx.pagerank, large)
-        # The conversion is there, but a call takes its time, too.
-        self.assertTrue(runs("has_path", large))
-        self.assertFalse(runs("is_empty", large))
+        given = dict.fromkeys(large, 3)
+        # Whether it is worth it for the small graph, for the large one, and once that has been converted.
+        cases: list[tuple[tuple[bool, bool, bool], str, tuple[Any, ...], dict[str, Any]]] = [
+            ((True, True, True), "betweenness_centrality", (), {}),
+            ((True, True, True), "closeness_centrality", (), {}),
+            ((True, True, True), "shortest_path_length", (), {}),
+            ((True, True, True), "jaccard_coefficient", (), {}),
+            ((True, True, True), "diameter", (), {}),
+            ((True, True, True), "single_source_dijkstra_path", (0,), {}),
+            ((False, True, True), "connected_components", (), {}),
+            ((False, True, True), "shortest_path_length", (0,), {}),
+            ((False, True, True), "shortest_path_length", (0, 9), {"weight": "weight"}),
+            ((False, True, True), "closeness_centrality", (), {"u": 0}),
+            ((False, True, True), "eccentricity", (0,), {}),
+            ((False, False, True), "has_path", (0, 9), {}),
+            ((False, False, True), "shortest_path_length", (0, 9), {}),
+            ((False, False, True), "shortest_path", (0, 9), {"weight": "weight"}),
+            ((False, False, True), "bfs_edges", (0,), {"depth_limit": 2}),
+            ((False, False, True), "single_source_dijkstra_path", (0,), {"cutoff": 2}),
+            ((False, False, True), "all_simple_paths", (0, 9), {"cutoff": 2}),
+            ((True, True, True), "all_simple_paths", (0, 9), {"cutoff": 20}),
+            ((False, False, True), "conductance", ([0, 1], [2]), {}),
+            ((True, True, True), "conductance", ([0, 1],), {}),
+            ((True, True, True), "node_connectivity", (), {}),
+            ((False, False, False), "is_empty", (), {}),
+            ((False, False, False), "clustering", ([1],), {}),
+            ((False, False, False), "clustering", (), {"nodes": [1]}),
+            ((False, False, False), "jaccard_coefficient", ([(0, 1)],), {}),
+            ((False, False, False), "diameter", (given,), {}),
+            ((False, False, False), "closeness_centrality", (), {"sp": given}),
+        ]
+        for expected, name, args, kwargs in cases:
+            if name not in vars(backend()):
+                continue  # NetworkX 3.6 does not get all of them.
+            found = [runs(name, small, *args, **kwargs)]
+            for converted in (False, True):
+                large.__networkx_cache__.clear()
+                if converted:
+                    native(nx.pagerank, large)
+                found.append(runs(name, large, *args, **kwargs))
+            self.assertEqual(tuple(found), expected, (name, args, kwargs))
+        self.assertTrue(runs("is_isomorphic", large, large.copy()))
+        self.assertFalse(runs("is_isomorphic", large, small))
+        # The other way round it is the version that would have to be converted.
+        version = cg.from_edges([("a", "b")], directed=False)
+        self.assertTrue(runs("faster_could_be_isomorphic", version, small))
+        self.assertTrue(runs("faster_could_be_isomorphic", small, version))
         with mock.patch("chronograph._networkx._worth._HAS_ARRAYS", True):
             self.assertFalse(runs("kemeny_constant", large))
         with mock.patch("chronograph._networkx._worth._HAS_ARRAYS", False):
@@ -596,7 +824,7 @@ class Choice(WithNetworkx):
         import _chronograph_networkx as info
         from chronograph._networkx import _worth
 
-        groups = [_worth.QUICKER, _worth.LIGHT, _worth.SEARCHES, _worth.ARRAYS]
+        groups = [_worth.QUICKER, _worth.LIGHT, _worth.SEARCHES, _worth.LONG_SEARCHES, _worth.ARRAYS]
         self.assertEqual(sum(map(len, groups)), len(set().union(*groups)))
         self.assertEqual(set().union(*groups) - set(info.functions("3.7")), set())
 
@@ -669,6 +897,53 @@ class Calls(WithNetworkx):
         self.assertEqual(len(list(itertools.islice(native(nx.all_simple_paths, K, 0, 1), 500))), 500)
         empty = nx.create_empty_copy(nx.DiGraph(K))
         self.assertEqual(len(list(itertools.islice(native(nx.all_topological_sorts, empty), 500))), 500)
+
+    def test_an_iterator_that_was_interrupted_has_ended(self) -> None:
+        G = nx.complete_multipartite_graph(*[2] * 6)
+        cases: list[tuple[Any, ...]] = [
+            (nx.find_cliques_recursive, G),
+            (nx.find_cliques, G),
+            (nx.simple_cycles, G),
+            (nx.all_simple_paths, G, 0, 1),
+            (nx.all_shortest_paths, G, 0, 1),
+            (nx.shortest_simple_paths, G, 0, 1),
+            (nx.all_topological_sorts, nx.create_empty_copy(nx.DiGraph(G))),
+        ]
+        for function, *args in cases:
+            with self.subTest(function.__name__):
+                items = native(function, *args)
+                next(items)
+                with self.assertRaises(cg.ComputationTimeoutError), cg.cancellation(timeout=0):
+                    next(items)
+                self.assertEqual(list(items), [])
+
+    def test_many_edges_of_one_node_take_no_longer_than_as_many_others(self) -> None:
+        def took(function: Any, G: Any, **kwargs: Any) -> float:
+            native(nx.is_empty, G)
+            native(nx.dijkstra_path_length, G, 0, 1)
+            start = time.perf_counter()
+            collections.deque(native(function, G, **kwargs), maxlen=0)
+            return time.perf_counter() - start
+
+        path, star = (nx.MultiGraph(make(100_000)) for make in (nx.path_graph, nx.star_graph))
+        self.assertLess(took(nx.bridges, star), 0.5 + 10 * took(nx.bridges, path))
+        few, many = (nx.MultiGraph([(0, 1)] * count) for count in (4_000, 40_000))
+        between, weight = nx.edge_betweenness_centrality, {"weight": "weight"}
+        self.assertLess(took(between, many, **weight), 0.5 + 30 * took(between, few, **weight))
+
+    def test_a_search_that_stays_near_costs_the_same_in_a_large_graph(self) -> None:
+        def took(function: Any, G: Any) -> float:
+            items = native(function, G, cutoff=1)
+            next(items)
+            start = time.perf_counter()
+            self.assertEqual(len(list(itertools.islice(items, 300))), 300)
+            return time.perf_counter() - start
+
+        small, large = nx.path_graph(1_000), nx.path_graph(200_000)
+        for function in (nx.all_pairs_shortest_path, nx.all_pairs_dijkstra, nx.all_pairs_dijkstra_path_length):
+            with self.subTest(function.__name__):
+                least = min(took(function, large) for _ in range(3))
+                self.assertLess(least, 0.03 + 10 * took(function, small))
 
     def test_an_error_of_the_heuristic_is_the_error_of_the_call(self) -> None:
         def heuristic(u: Any, v: Any) -> int:

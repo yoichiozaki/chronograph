@@ -68,6 +68,8 @@ pub(super) fn networkx<'py>(
             records: Vec::new(),
         }),
         opposite: OnceLock::new(),
+        loops: OnceLock::new(),
+        spread: OnceLock::new(),
     };
     check_ends(&lists, &edges)?;
     let keys = multigraph.then(|| list(edges.keys)).transpose()?;

@@ -12,10 +12,10 @@ use pyo3::exceptions::PyNotImplementedError;
 use pyo3::gc::{PyTraverseError, PyVisit};
 use pyo3::intern;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyFloat, PyInt, PyList, PySet, PyString, PyTuple};
+use pyo3::types::{PyDict, PyFloat, PyList, PySet, PyString, PyTuple};
 
 use super::convert::{self, Read};
-use super::costs::{self, Column, Costs, Slice, Strengths, both_costs, each_cost};
+use super::costs::{self, Attribute, Column, Costs, Slice, Strengths, both_costs, each_cost};
 use super::edges::Goal;
 use super::{Lists, Names, Parallel, Sides, number};
 use crate::cancel::{Compute, program};
@@ -27,18 +27,16 @@ type List<'py> = Bound<'py, PyList>;
 
 /// A number of Python that is compared with sums of costs: NotImplementedError for another object.
 pub(super) fn total(value: &Any<'_>) -> PyResult<Total> {
-    if value.is_instance_of::<PyInt>()
-        && let Ok(x) = value.extract::<i128>()
-    {
-        return Ok(Total::Int(x));
+    if let Ok(x) = value.cast::<PyFloat>() {
+        return Ok(Total::Float(x.value()));
     }
-    match value.cast::<PyFloat>() {
-        Ok(x) => Ok(Total::Float(x.value())),
-        Err(_) => Err(PyNotImplementedError::new_err(format!(
+    // (This takes what stands for an int, too, such as the integers of NumPy.)
+    value.extract().map(Total::Int).map_err(|_| {
+        PyNotImplementedError::new_err(format!(
             "a distance must be an int of at most 128 bits or a float, not {}",
             type_name(value)
-        ))),
-    }
+        ))
+    })
 }
 
 /// A limit in the type of the sums that are compared with it: the greatest value that is not beyond it.
@@ -81,9 +79,8 @@ impl Limit for Total {
 fn plain<S: Into<Total>>(found: Distances<S>) -> Distances<Total> {
     let totals = found.distances.into_iter().map(Into::into);
     // NetworkX begins with the integer 0, whatever the costs are.
-    let nodes = found.nodes.iter().zip(totals);
-    let from_source = |v: u32| found.previous[v as usize] == NO_NODE;
-    let distances = nodes.map(|(&v, x)| if from_source(v) { Total::Int(0) } else { x });
+    let distances = found.previous.iter().zip(totals);
+    let distances = distances.map(|(&v, x)| if v == NO_NODE { Total::Int(0) } else { x });
     Distances {
         distances: distances.collect(),
         nodes: found.nodes,
@@ -92,20 +89,17 @@ fn plain<S: Into<Total>>(found: Distances<S>) -> Distances<Total> {
 }
 
 impl<'py> Names<'_, 'py> {
-    /// The path to every node, in the order of `nodes`, from the tree that `previous` describes. With
-    /// `reverse`, the paths from the nodes.
+    /// The path to every node, in the order of `nodes`, where `previous` has the place of the one before it, or none.
+    /// With `reverse`, the paths from the nodes.
     fn paths(&self, nodes: &[u32], previous: &[u32], reverse: bool) -> PyResult<Dict<'py>> {
         let dict = PyDict::new(self.py);
-        let mut made: Vec<Option<List<'py>>> = vec![None; previous.len()];
-        for &v in nodes {
+        let mut made: Vec<List<'py>> = Vec::with_capacity(nodes.len());
+        for (&v, &before) in nodes.iter().zip(previous) {
             let name = self.one(v)?;
             let own = PyList::new(self.py, [&name])?;
-            let path = match previous.get(v as usize).filter(|&&u| u != NO_NODE) {
+            let path = match made.get(before as usize) {
                 None => own,
-                Some(&u) => {
-                    let Some(before) = &made[u as usize] else {
-                        return Err(PyNotImplementedError::new_err("the paths are no tree"));
-                    };
+                Some(before) => {
                     let (a, b) = if reverse {
                         (&own, before)
                     } else {
@@ -114,7 +108,7 @@ impl<'py> Names<'_, 'py> {
                     a.as_sequence().concat(b.as_sequence())?.cast_into()?
                 }
             };
-            made[v as usize] = Some(path.clone());
+            made.push(path.clone());
             dict.set_item(name, path)?;
         }
         Ok(dict)
@@ -122,8 +116,10 @@ impl<'py> Names<'_, 'py> {
 
     /// A dict of nodes and all of their predecessors.
     fn predecessors(&self, found: &Predecessors) -> PyResult<Dict<'py>> {
-        let nodes = found.nodes.iter().map(|&v| (v, &found.lists[v as usize]));
-        self.dict(nodes, |names, list| names.list(list))
+        let nodes = found.nodes.iter().copied().zip(0..);
+        self.dict(nodes, |names, place| {
+            names.list(&found.of(place).collect::<Vec<_>>())
+        })
     }
 }
 
@@ -150,7 +146,8 @@ impl Lists {
 }
 
 /// The nodes that a search with [`ordered::bellman_ford`] has reached, without the type of the costs.
-fn plain_relaxed<S: Into<Total>>(found: Relaxed<S>, sources: usize) -> Relaxed<Total> {
+fn plain_relaxed<S: Into<Total>>(found: Relaxed<S>) -> Relaxed<Total> {
+    let sources = found.predecessors.sources;
     let totals = found.distances.into_iter().map(Into::into).enumerate();
     // A source keeps the integer 0 of NetworkX unless there is a shorter way.
     let distances = totals.map(|(i, x)| match x {
@@ -164,17 +161,17 @@ fn plain_relaxed<S: Into<Total>>(found: Relaxed<S>, sources: usize) -> Relaxed<T
     }
 }
 
-/// The path that NetworkX makes of all the predecessors of `target`: the first one that a depth-first search finds
-/// along them.
-fn first_path(found: &Arc<Predecessors>, sources: &[u32], target: u32) -> Option<Vec<u32>> {
-    let mut path = vec![target];
+/// The path that NetworkX makes of all the predecessors of the node at the place `target`: the first one that a
+/// depth-first search finds along them.
+fn first_path(found: &Arc<Predecessors>, target: usize) -> Option<Vec<u32>> {
+    let mut path = vec![found.nodes[target]];
     let mut at = target;
-    while !sources.contains(&at) {
-        at = *found.lists[at as usize].first()?;
-        path.push(at);
-        if path.len() > found.lists.len() {
+    while at >= found.sources {
+        at = *found.lists[at].first()? as usize;
+        path.push(found.nodes[at]);
+        if path.len() > found.nodes.len() {
             // The first predecessors go around in a circle of edges of cost 0.
-            return ShortestPaths::new(found.clone(), sources, target as usize)?.next();
+            return ShortestPaths::new(found.clone(), target).next();
         }
     }
     path.reverse();
@@ -214,6 +211,8 @@ impl Lists {
                 sides: Sides::Version(rows),
                 parallel: parallel.transpose()?,
                 opposite: OnceLock::new(),
+                loops: OnceLock::new(),
+                spread: OnceLock::new(),
             })
         })
         .py()
@@ -239,15 +238,19 @@ impl Lists {
     /// How many (parallel) self-loops there are.
     #[getter]
     fn loop_count(&self, py: Python<'_>) -> PyResult<usize> {
+        if let Some(&known) = self.loops.get() {
+            return Ok(known);
+        }
         let out = self.out();
         let loops = |v: usize| {
             let own = out.entries(v).zip(out.of(v));
             own.filter(move |&(_, &w)| w as usize == v)
                 .map(|(k, _)| self.parallel_at(k))
         };
-        py.look_up(out.entry_count(), || {
+        let count = py.look_up(out.entry_count(), || {
             (0..out.node_count()).flat_map(loops).sum()
-        })
+        })?;
+        Ok(*self.loops.get_or_init(|| count))
     }
 
     /// The place of a node of a version, None for any other object.
@@ -339,16 +342,28 @@ impl Lists {
                 to_snapshot(lists.view(), self.directed, weights.as_deref())
             })
             .py()?;
-        Ok(PySnapshot { inner })
+        Ok(PySnapshot::from(inner))
     }
 
-    /// The costs in the attributes of the edges of a NetworkX graph, ``default`` without the attribute.
-    /// NotImplementedError says which value is none.
-    fn costs(&self, attributes: &List<'_>, name: &Any<'_>, default: &Any<'_>) -> PyResult<Costs> {
+    /// What is by a name in the attributes of the edges of a NetworkX graph.
+    fn attribute(&self, attributes: &List<'_>, name: &Any<'_>) -> PyResult<Attribute> {
         if attributes.len() != self.slot_count() {
             return Err(PyNotImplementedError::new_err("the graph has changed"));
         }
-        costs::of_attributes(attributes, name, default)
+        Attribute::of_dicts(attributes, name)
+    }
+
+    /// An attribute that no edge has.
+    fn no_attribute(&self) -> Attribute {
+        Attribute::of_none(self.slot_count())
+    }
+
+    /// Whether these are the lists of a graph with the same (parallel) edges at the same places.
+    fn same_edges(&self, other: PyRef<'_, Lists>) -> bool {
+        let (a, b) = (self.out(), other.out());
+        a.node_count() == b.node_count()
+            && (0..a.node_count()).all(|v| a.of(v) == b.of(v))
+            && self.starts() == other.starts()
     }
 
     /// The keys of the parallel edges of a version by place.
@@ -361,40 +376,33 @@ impl Lists {
         Ok(list)
     }
 
-    /// Costs of 1 for all edges.
-    fn ones(&self) -> Costs {
-        Costs::new(Column::Unsigned(vec![1; self.slot_count()]))
-    }
-
-    /// The weights of a version, or the costs in an attribute of its edges, ``default`` without it.
-    #[pyo3(signature = (snapshot, name = None, default = None))]
-    fn version_costs(
-        &self,
-        py: Python<'_>,
-        snapshot: PyRef<'_, PySnapshot>,
-        name: Option<&str>,
-        default: Option<&Any<'_>>,
-    ) -> PyResult<Costs> {
+    /// The weights of a version.
+    fn version_weights(&self) -> PyResult<Costs> {
         let Sides::Version(rows) = &self.sides else {
             return Err(PyNotImplementedError::new_err(
                 "these are no lists of a version",
             ));
         };
+        Ok(match &self.parallel {
+            None => Costs::of_version(rows.clone()),
+            Some(edges) => {
+                let weights = edges.records.iter().map(|edge| edge.weight).collect();
+                Costs::new(Column::Unsigned(weights))
+            }
+        })
+    }
+
+    /// What is by a name in the attributes of the edges of a version.
+    fn version_attribute(
+        &self,
+        py: Python<'_>,
+        snapshot: PyRef<'_, PySnapshot>,
+        name: &str,
+    ) -> PyResult<Attribute> {
         let version = &snapshot.inner;
-        let Some(name) = name else {
-            return Ok(match &self.parallel {
-                None => Costs::of_version(rows.clone()),
-                Some(edges) => {
-                    let weights = edges.records.iter().map(|edge| edge.weight).collect();
-                    Costs::new(Column::Unsigned(weights))
-                }
-            });
-        };
-        let one = 1i32.into_pyobject(py)?.into_any();
-        let default = default.unwrap_or(&one);
         if let Some(edges) = &self.parallel {
             let values = edges.records.iter().map(|edge| edge.attrs.get(name));
-            return costs::of_values(values, name, default);
+            return Attribute::of_values(py, values, name);
         }
         let edges = py.compute(|| version.edges_with_attrs())?;
         let places = convert::edges(self.out(), self.directed);
@@ -410,7 +418,7 @@ impl Lists {
                 }
             }
         }
-        costs::of_values(values.into_iter(), name, default)
+        Attribute::of_values(py, values.into_iter(), name)
     }
 
     // --- searches ---------------------------------------------------------------------------------
@@ -483,11 +491,14 @@ impl Lists {
         let edges = py
             .compute(|| ordered::bfs_edges(self.side(reverse), source, cutoff))
             .py()?;
-        let mut previous = vec![NO_NODE; self.out().node_count()];
-        let mut nodes = vec![source as u32];
+        // The parents come in the order in which they were children.
+        let (mut nodes, mut previous, mut at) = (vec![source as u32], vec![NO_NODE], 0);
         for (u, v) in edges {
-            previous[v as usize] = u;
+            while nodes[at] != u {
+                at += 1;
+            }
             nodes.push(v);
+            previous.push(at as u32);
         }
         self.names(py).paths(&nodes, &previous, reverse)
     }
@@ -636,18 +647,16 @@ impl Lists {
     /// The edges that disconnect their ends when they are removed.
     fn bridges<'py>(&self, py: Python<'py>) -> PyResult<List<'py>> {
         let edges = py.compute(|| {
-            let mut edges = ordered::bridges(self.out());
-            if let Some(starts) = self.starts() {
-                let g = self.out();
-                edges.retain(|&(u, v)| {
-                    let place = g.of(u as usize).iter().position(|&w| w == v);
-                    place.is_some_and(|place| {
-                        let k = g.entries(u as usize).start + place;
-                        starts[k + 1] - starts[k] == 1
-                    })
+            let mut bridges = ordered::bridges(self.out());
+            if self.multigraph {
+                // Both have the same order.
+                let mut edges = convert::edges(self.out(), self.directed).into_iter();
+                bridges.retain(|&(u, v)| {
+                    let own = edges.find(|&(a, b, _)| (a, b) == (u, v));
+                    own.is_some_and(|(_, _, k)| self.parallel_at(k) == 1)
                 });
             }
-            edges
+            bridges
         })?;
         self.names(py).each(&edges, Names::pair)
     }
@@ -778,7 +787,7 @@ impl Lists {
         Ok((sorted.items, sorted.complete))
     }
 
-    /// The places of the longest path, for a topological order of the nodes; None if it is none.
+    /// The places of the longest path between the nodes in a topological order; None if it is none.
     fn longest_path(
         &self,
         py: Python<'_>,
@@ -941,15 +950,16 @@ impl Lists {
         }
         let (names, paths) = (self.names(py), PyDict::new(py));
         let predecessors = Arc::new(found.predecessors);
-        let nodes = predecessors.nodes.iter().copied().zip(found.distances);
-        let wanted = |v: u32| target.is_none_or(|target| target == v as usize);
-        let nodes: Vec<(u32, Total)> = nodes.filter(|&(v, _)| wanted(v)).collect();
-        for &(v, _) in &nodes {
-            if let Some(path) = first_path(&predecessors, &[source], v) {
-                paths.set_item(names.one(v)?, names.list(&path)?)?;
+        let mut distances = Vec::new();
+        for (place, (&v, x)) in predecessors.nodes.iter().zip(found.distances).enumerate() {
+            if target.is_none_or(|target| target == v as usize) {
+                distances.push((v, x));
+                if let Some(path) = first_path(&predecessors, place) {
+                    paths.set_item(names.one(v)?, names.list(&path)?)?;
+                }
             }
         }
-        Ok(Some((names.distances(nodes)?, paths)))
+        Ok(Some((names.distances(distances)?, paths)))
     }
 
     /// Whether a self-loop costs less than 0.
@@ -1321,15 +1331,12 @@ impl Lists {
         sources: Vec<u32>,
     ) -> PyResult<Dict<'py>> {
         let found = self.dijkstra(py, &costs, &sources, None, None, false)?;
-        let mut origin: Vec<u32> = found.previous.clone();
-        for &v in &found.nodes {
+        let mut origins: Vec<(u32, u32)> = Vec::with_capacity(found.nodes.len());
+        for (&v, &before) in found.nodes.iter().zip(&found.previous) {
             // (A node comes after the one before it on its path.)
-            origin[v as usize] = match found.previous[v as usize] {
-                NO_NODE => v,
-                before => origin[before as usize],
-            };
+            let origin = origins.get(before as usize).map_or(v, |own| own.1);
+            origins.push((v, origin));
         }
-        let origins = found.nodes.iter().map(|&v| (v, origin[v as usize]));
         self.names(py).dict(origins, |names, v| names.one(v))
     }
 
@@ -1588,7 +1595,7 @@ impl Lists {
         py.compute(|| {
             each_cost!(costs.side(self, reverse)?, costs => {
                 let found = ordered::bellman_ford(self.side(reverse), costs, sources, early)?;
-                core::Result::Ok(plain_relaxed(found, sources.len()))
+                core::Result::Ok(plain_relaxed(found))
             })
         })
         .py()

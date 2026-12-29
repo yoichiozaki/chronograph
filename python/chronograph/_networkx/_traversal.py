@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import warnings
 from collections import defaultdict
 from collections.abc import Iterator
@@ -10,7 +11,7 @@ from typing import Any
 import networkx as nx
 
 from chronograph._networkx._graph import Graph
-from chronograph._networkx._offer import VERSION, offer, unsorted, whole
+from chronograph._networkx._offer import VERSION, number, offer, unsorted, whole
 
 Edge = tuple[Any, Any]
 
@@ -74,10 +75,19 @@ def bfs_layers(G: Graph, sources: Any) -> Iterator[list[Any]]:
 def bfs_labeled_edges(G: Graph, sources: Any) -> Iterator[tuple[Any, Any, str]]:
     if sources in G:
         sources = [sources]
-    yield from G.lists.bfs_labeled_edges([G.place(source) for source in dict.fromkeys(sources)])
+    sources = list(dict.fromkeys(sources))
+    places = [place for source in sources if (place := G.find(source)) is not None]
+    edges = G.lists.bfs_labeled_edges(places)
+    if len(places) == len(sources):
+        yield from edges
+        return
+    # NetworkX notices what is no node when it is the turn of it. The edges of the sources come first, in their order.
+    before = set(itertools.takewhile(G.__contains__, sources))
+    yield from itertools.takewhile(lambda edge: edge[0] in before, edges)
+    raise KeyError(sources[len(before)])
 
 
-@offer()
+@offer(distance=number)
 def descendants_at_distance(G: Graph, source: Any, distance: Any) -> set[Any]:
     if source not in G:
         raise nx.NetworkXError(f"The node {source} is not in the graph.")

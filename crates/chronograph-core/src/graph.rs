@@ -790,7 +790,6 @@ impl Graph {
                 digest: Once::default(),
                 frozen: Once::default(),
                 sparql: Once::default(),
-                attachment: Mutex::default(),
             }),
         })
     }
@@ -2208,7 +2207,6 @@ impl Graph {
                 digest: Once::default(),
                 frozen: Once::default(),
                 sparql: Once::default(),
-                attachment: Mutex::default(),
             }),
         }
     }
@@ -2445,7 +2443,6 @@ impl Snapshot {
                 digest: old.digest.clone(),
                 frozen: old.frozen.clone(),
                 sparql: old.sparql.clone(),
-                attachment: Mutex::new(lookup::lock(&old.attachment).clone()),
             }),
         }
     }
@@ -2505,7 +2502,6 @@ impl Snapshot {
                 digest: Once::default(),
                 frozen: Once::default(),
                 sparql: Once::default(),
-                attachment: Mutex::default(),
             }),
         };
         (snapshot, g.storage)
@@ -2526,11 +2522,7 @@ pub(crate) struct SnapshotInner {
     lists_read: AtomicU64,
     /// The SPARQL index of edge keys and annotations, built on first use.
     pub(crate) sparql: Once<Arc<crate::sparql::store::Index>>,
-    attachment: Mutex<Attachment>,
 }
-
-/// See [`Snapshot::attachment`].
-type Attachment = Option<Arc<dyn std::any::Any + Send + Sync>>;
 
 /// An immutable, committed version of a graph.
 ///
@@ -2584,12 +2576,6 @@ impl Snapshot {
 
     pub(crate) fn meta(&self) -> &VersionMeta {
         &self.inner.meta
-    }
-
-    /// What a binding keeps for this version as long as it is there, such as its copy in another library.
-    #[doc(hidden)]
-    pub fn attachment(&self) -> &Mutex<Attachment> {
-        &self.inner.attachment
     }
 
     /// The content of this version with all the indexes it has by now.

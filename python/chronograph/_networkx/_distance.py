@@ -10,33 +10,34 @@ import networkx as nx
 
 from chronograph import algorithms as alg
 from chronograph._errors import InvalidValueError
+from chronograph._native import _Costs
 from chronograph._networkx._graph import Graph, Library
-from chronograph._networkx._offer import VERSION, absent, attribute, offer
+from chronograph._networkx._offer import VERSION, absent, anything, as_floats, offer, some_node
 
 # --- distances ----------------------------------------------------------------------------------------
 
 
-def _reach(G: Graph, weight: Any, places: list[int] | None = None) -> list[tuple[int, Any, float, Any]]:
-    costs = None if weight is None else G.costs(weight)
+def _reach(G: Graph, costs: _Costs | None, places: list[int] | None = None) -> list[tuple[int, Any, float, Any]]:
     try:
         return G.lists.reach(costs, list(range(len(G))) if places is None else places)
     except InvalidValueError:
         raise ValueError("Contradictory paths found:", "negative weights?") from None
 
 
-@offer(weight=attribute)
+@offer(v=anything)
 def eccentricity(G: Graph, v: Any = None, sp: Any = None, weight: Any = None) -> Any:
     if len(G) == 0 and VERSION >= (3, 7):
         raise nx.NetworkXPointlessConcept("Cannot compute eccentricity of a null graph.")
+    costs = G.weights(weight)
     places = G.bunch(v)
     nodes = [G.nodes[place] for place in places]
     if sp is None:
         try:
-            found = [(reached, most) for reached, _, _, most in _reach(G, weight, places)]
+            found = [(reached, most) for reached, _, _, most in _reach(G, costs, places)]
         except ValueError:
             # The first node with an error decides which one it is.
             for place in places:
-                if _reach(G, weight, [place])[0][0] != len(G):
+                if _reach(G, costs, [place])[0][0] != len(G):
                     raise _infinite(G) from None
             raise
     else:
@@ -65,17 +66,17 @@ def _bounds(value: Any) -> str:
     return "the bounds of usebounds are another method" if value is True else ""
 
 
-@offer(weight=attribute, usebounds=_bounds)
+@offer(usebounds=_bounds)
 def diameter(G: Graph, e: Any = None, usebounds: Any = False, weight: Any = None) -> Any:
     return max((eccentricity(G, weight=weight) if e is None else e).values())
 
 
-@offer(weight=attribute, usebounds=_bounds)
+@offer(usebounds=_bounds)
 def radius(G: Graph, e: Any = None, usebounds: Any = False, weight: Any = None) -> Any:
     return min((eccentricity(G, weight=weight) if e is None else e).values())
 
 
-@offer(weight=attribute, usebounds=_bounds)
+@offer(usebounds=_bounds)
 def periphery(G: Graph, e: Any = None, usebounds: Any = False, weight: Any = None) -> list[Any]:
     if e is None:
         e = eccentricity(G, weight=weight)
@@ -83,7 +84,7 @@ def periphery(G: Graph, e: Any = None, usebounds: Any = False, weight: Any = Non
     return [node for node in e if e[node] == most]
 
 
-@offer(weight=attribute, usebounds=_bounds)
+@offer(usebounds=_bounds)
 def center(G: Graph, e: Any = None, usebounds: Any = False, weight: Any = None) -> list[Any]:
     if e is None:
         if weight is None and not G.is_directed():
@@ -93,11 +94,11 @@ def center(G: Graph, e: Any = None, usebounds: Any = False, weight: Any = None) 
     return [node for node in e if e[node] == least]
 
 
-@offer(weight=attribute)
+@offer()
 def harmonic_diameter(G: Graph, sp: Any = None, *, weight: Any = None) -> float:
     n = len(G)
     if sp is None:
-        total = sum(inverse for _, _, inverse, _ in _reach(G, weight))
+        total = sum(inverse for _, _, inverse, _ in _reach(G, G.weights(weight)))
     else:
         total = 0
         for node in G:
@@ -115,14 +116,14 @@ def harmonic_diameter(G: Graph, sp: Any = None, *, weight: Any = None) -> float:
 _unmarked = absent("the values would have to go to the nodes of the graph")
 
 
-@offer("centroid" if VERSION >= (3, 7) else "barycenter", weight=attribute, attr=_unmarked)
+@offer("centroid" if VERSION >= (3, 7) else "barycenter", attr=_unmarked)
 def centroid(G: Graph, weight: Any = None, attr: Any = None, sp: Any = None) -> list[Any]:
     if sp is None:
         if weight is None and not G.is_directed():
             _nodes(G)
             if _is_tree(G):
                 return _tree_centroid(G)
-        lengths = _totals(G, weight)
+        lengths = _totals(G, G.weights(weight))
     else:
         if weight is not None:
             raise ValueError("Cannot use both sp, weight arguments together")
@@ -141,20 +142,19 @@ def centroid(G: Graph, weight: Any = None, attr: Any = None, sp: Any = None) -> 
     return nodes
 
 
-def _totals(G: Graph, weight: Any) -> Iterable[tuple[Any, int, Any]]:
+def _totals(G: Graph, costs: _Costs | None) -> Iterable[tuple[Any, int, Any]]:
     """For every node how many nodes it leads to, and the sum of their distances."""
-    if weight is None or G.costs(weight).kind == "unsigned":
-        return [(node, reached, total) for node, (reached, total, _, _) in zip(G, _reach(G, weight), strict=True)]
+    if costs is None or costs.kind == "unsigned":
+        return [(node, reached, total) for node, (reached, total, _, _) in zip(G, _reach(G, costs), strict=True)]
 
     def totals() -> Iterator[tuple[Any, int, Any]]:
         for place, node in enumerate(G):
             # (An error comes with the first node that has it.)
-            _reach(G, weight, [place])
+            _reach(G, costs, [place])
             # Of floats, the function `sum` of Python decides whether two sums are the same.
             lengths = G.lists.distances(costs, [place])
             yield node, len(lengths), sum(lengths.values())
 
-    costs = G.costs(weight)
     return totals()
 
 
@@ -190,7 +190,7 @@ def tree_centroid(G: Graph) -> list[Any]:
     return _tree_centroid(G)
 
 
-@offer()
+@offer(u=some_node, v=some_node)
 def efficiency(G: Graph, u: Any, v: Any) -> Any:
     for role, node in (("Source", u), ("Target", v)):
         if node not in G:
@@ -216,14 +216,14 @@ def local_efficiency(G: Graph) -> float:
     return alg.local_efficiency(G.library().snapshot)
 
 
-@offer(weight=attribute)
+@offer()
 def wiener_index(G: Graph, weight: Any = None) -> Any:
     if len(G) == 0:
         raise nx.NetworkXPointlessConcept("Connectivity is undefined for the null graph.")
     parts = len(G.lists.strong_components()) if G.is_directed() else G.lists.component_count()
     if parts != 1:
         return math.inf
-    total = sum(total for _, total, _, _ in _reach(G, weight))
+    total = sum(total for _, total, _, _ in _reach(G, G.weights(weight)))
     return total if G.is_directed() else total / 2
 
 
@@ -236,13 +236,13 @@ def _resistors(G: Graph, weight: Any, invert_weight: Any) -> Library:
     if not invert_weight:
         raise NotImplementedError("the library has weights that are resistances")
     # (Without the attribute, NetworkX has a KeyError.)
-    costs = G.costs(weight, 0)
-    if costs.zero or not costs.exact:
-        raise NotImplementedError("every edge must have a resistance greater than 0 that a float holds")
-    return G.library(weight, 0)
+    costs = as_floats(G.costs(weight, 0))
+    if costs is not None and costs.zero:
+        raise NotImplementedError("every edge must have a resistance greater than 0")
+    return G.library(costs)
 
 
-@offer(weight=attribute)
+@offer()
 def resistance_distance(
     G: Graph, nodeA: Any = None, nodeB: Any = None, weight: Any = None, invert_weight: Any = True
 ) -> Any:
@@ -261,7 +261,7 @@ def resistance_distance(
     )
 
 
-@offer(weight=attribute)
+@offer()
 def effective_graph_resistance(G: Graph, weight: Any = None, invert_weight: Any = True) -> float:
     if len(G) == 0:
         raise nx.NetworkXError("Graph G must contain at least one node.")
@@ -271,19 +271,19 @@ def effective_graph_resistance(G: Graph, weight: Any = None, invert_weight: Any 
     return alg.effective_graph_resistance(library.snapshot, weighted=library.weighted)
 
 
-@offer(weight=attribute)
+@offer()
 def kemeny_constant(G: Graph, *, weight: Any = None) -> float:
     if len(G) == 0:
         raise nx.NetworkXError("Graph G must contain at least one node.")
     if G.lists.component_count() != 1:
         raise nx.NetworkXError("Graph G must be connected.")
-    costs = None if weight is None else G.costs(weight)
+    costs = as_floats(G.weights(weight))
     if costs is not None:
         if costs.negative:
             raise nx.NetworkXError("The weights of graph G must be nonnegative.")
-        if costs.zero or not costs.exact:
-            raise NotImplementedError("the weights must be greater than 0 and exact as floats")
-    library = G.library(weight, total=True)
+        if costs.zero:
+            raise NotImplementedError("the weights must be greater than 0")
+    library = G.library(costs, total=True)
     return alg.kemeny_constant(library.snapshot, weighted=library.weighted)
 
 
@@ -299,9 +299,9 @@ def _known(G: Graph, nodes: Any) -> list[int]:
     return [place for node in set(nodes) if (place := G.find(node)) is not None]
 
 
-@offer(weight=attribute)
+@offer()
 def cut_size(G: Graph, S: Any, T: Any = None, weight: Any = None) -> Any:
-    costs = None if weight is None else G.costs(weight)
+    costs = G.weights(weight)
     first = _marked(G, S)
     size = G.lists.boundary(costs, first, None if T is None else _known(G, T))
     if G.is_directed():
@@ -309,17 +309,16 @@ def cut_size(G: Graph, S: Any, T: Any = None, weight: Any = None) -> Any:
     return size
 
 
-@offer(weight=attribute)
+@offer()
 def volume(G: Graph, S: Any, weight: Any = None) -> Any:
-    costs = None if weight is None else G.costs(weight)
-    degrees = G.lists.degrees(costs, "out" if G.is_directed() else "both")
+    degrees = G.lists.degrees(G.weights(weight), "out" if G.is_directed() else "both")
     if S in G:
         # NetworkX has one degree for one node, and goes through it.
         iter(degrees[G.place(S)])
     return sum(degrees[place] for place in G.bunch(S))
 
 
-@offer(weight=attribute)
+@offer()
 def normalized_cut_size(G: Graph, S: Any, T: Any = None, weight: Any = None) -> Any:
     if T is None:
         T = set(G) - set(S)
@@ -327,7 +326,7 @@ def normalized_cut_size(G: Graph, S: Any, T: Any = None, weight: Any = None) -> 
     return size * (1 / volume(G, S, weight) + 1 / volume(G, T, weight))
 
 
-@offer(weight=attribute)
+@offer()
 def conductance(G: Graph, S: Any, T: Any = None, weight: Any = None) -> Any:
     if T is None:
         T = set(G) - set(S)
@@ -335,14 +334,14 @@ def conductance(G: Graph, S: Any, T: Any = None, weight: Any = None) -> Any:
     return size / min(volume(G, S, weight), volume(G, T, weight))
 
 
-@offer(weight=attribute)
+@offer()
 def edge_expansion(G: Graph, S: Any, T: Any = None, weight: Any = None) -> Any:
     if T is None:
         T = set(G) - set(S)
     return cut_size(G, S, T, weight) / min(len(S), len(T))
 
 
-@offer(weight=attribute)
+@offer()
 def mixing_expansion(G: Graph, S: Any, T: Any = None, weight: Any = None) -> Any:
     return cut_size(G, S, T, weight) / (2 * G.edge_count())
 

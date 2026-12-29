@@ -12,12 +12,13 @@ G = nx.gnp_random_graph(200, 0.05, seed=1)
 
 ranks = nx.pagerank(G, backend="chronograph")        # for one call
 
-with nx.config(backend_priority=["chronograph"]):    # for all calls in a block
+with nx.config(backend_priority=["chronograph"]):    # for the calls in a block
     between = nx.betweenness_centrality(G)
     parts = list(nx.connected_components(G))
 ```
 
-For a whole program, set the variable `NETWORKX_BACKEND_PRIORITY=chronograph` in its environment.
+For a whole program, set the variable `NETWORKX_BACKEND_PRIORITY=chronograph` in its environment. For the six functions
+that return a graph, such as `minimum_spanning_tree`, NetworkX has [a setting of its own](#settings).
 
 Chronograph and NetworkX in one environment are all it takes. NetworkX 3.6 and 3.7 work, on every Python that Chronograph
 supports. Whoever does not ask for the backend gets NetworkX as before: `import networkx` reads the list of the
@@ -27,10 +28,12 @@ offered functions, and nothing else of Chronograph is loaded.
 
 Nothing. For every function that the backend offers, a call gives what NetworkX gives:
 
-- the same types, and your own nodes: numbers, text, tuples or whatever they are;
+- the same types, and your own nodes: numbers, text, tuples or whatever they are. If you ask for a node by an equal
+  object of another type (`1.0` for `1`, an integer of NumPy for an `int`), the result has the one of the graph;
 - the same choices. Which of two shortest paths, which component first, which topological order: where NetworkX
   goes through nodes and neighbors in the order in which they were added, the backend does the same;
-- the same values. Whole numbers are exact, floats are the same up to rounding in the last digits;
+- the same values. Whole numbers are exact. Floats are the same up to rounding, which is in the last digits unless large
+  numbers of both signs cancel each other out;
 - the same errors with the same messages, and at the same time: a generator raises when it is asked for its first
   item.
 
@@ -46,7 +49,8 @@ own, always the same:
 
 What the backend cannot do in the same way it leaves to NetworkX. With `backend_priority`, NetworkX then runs the
 call itself. With `backend="chronograph"`, it raises `NotImplementedError`. The tables below say what that
-is, and `logging.getLogger("networkx").setLevel("DEBUG")` shows the reason for every single call.
+is, and [the limits](#limits) what goes for all functions. `logging.getLogger("networkx").setLevel("DEBUG")` shows
+the reason for every single call.
 
 ## Versions as graphs
 
@@ -84,21 +88,27 @@ assert lengths == {"as it is": 9, "before": 8, "with a bridge": 7}
 ```
 
 Attributes of nodes and edges are there by their names: `nx.dijkstra_path(version, u, v, weight="length")`. An
-edge attribute with the name `"weight"` beside the weights is ambiguous, and such a call raises
-`NotImplementedError`.
+edge attribute with the name `"weight"` beside the weights is ambiguous, and a call that asks for it raises
+`NotImplementedError`, or `cg.InvalidValueError` where NetworkX may convert the version.
 
 For the functions that the backend lacks, a version has to become a graph of NetworkX. That happens if you allow
-it, once for each version:
+it, and once for as long as you keep the version:
 
 ```python
 with nx.config(fallback_to_nx=True):
     assert nx.s_metric(roads) == 16
 ```
 
-Two things do not take a version. `nx.Graph(version)` and the short functions that only call a method of the graph
-(`nx.density`, `nx.degree`, `nx.subgraph`, drawing) want a graph of NetworkX: make one with
-`cg.to_networkx(version)`. And a call with a version beside another graph, such as
-`nx.is_isomorphic(version, G)`, needs `backend="chronograph"` or the setting `backend_priority`.
+Some calls do not take a version, whatever is allowed. For them, make a graph with `cg.to_networkx(version)`:
+
+- `nx.Graph(version)` and the short functions that only call a method of the graph (`nx.density`, `nx.degree`,
+  `nx.subgraph`, drawing);
+- functions that change the graph they get, because a version never changes: `nx.set_node_attributes`,
+  `nx.double_edge_swap` and its like, `nx.maximum_spanning_arborescence` and `nx.minimum_spanning_arborescence`,
+  `nx.relabel_nodes(..., copy=False)`, `nx.contracted_nodes(..., copy=False)` and `nx.centroid(..., attr="name")`.
+
+A call with a version beside a graph of NetworkX, such as `nx.is_isomorphic(version, G)`, needs
+`backend="chronograph"`, `backend_priority` or `fallback_to_nx`.
 
 ## What is converted, and when
 
@@ -115,11 +125,14 @@ in a warning whenever it uses a kept result. Then:
 - turn the cache off: `nx.config.cache_converted_graphs = False`.
 
 `nx.config.warnings_to_ignore.add("cache")` turns the warning off. Views (`G.subgraph(...)`,
-`G.reverse(copy=False)`) are converted at every call, because they do not learn that their graph has changed.
+`G.reverse(copy=False)`) are converted at every call, because they do not learn that their graph has changed. An iterator
+goes on with the graph as it was at the call; in NetworkX, a change in between can reach it, or end it with an error.
 
-A version never changes, so nothing of this concerns it. The graph of NetworkX that a version keeps for the
-functions that the backend lacks is compared with the version before it is used again, and made anew if
-somebody has changed it.
+A version never changes, so nothing of this concerns it. What the backend makes of a version stays with the object
+that you pass: an attribute that has been asked for, parallel edges, and the graph of NetworkX for the functions that
+the backend lacks. So give a version a name if you ask more than once, as in `then = version.as_of(150)`. That
+graph is compared with the version before it is used again, value by value and type by type, and made anew if somebody
+has changed it.
 
 ## What runs natively
 
@@ -219,7 +232,7 @@ of a pair.
 | `number_attracting_components` |  |
 | `is_attracting_component` |  |
 | `is_semiconnected` |  |
-| `condensation` |  |
+| `condensation` | an `scc` without components |
 | `biconnected_components` |  |
 | `biconnected_component_edges` |  |
 | `is_biconnected` |  |
@@ -237,10 +250,10 @@ of a pair.
 
 | Function | Left to NetworkX |
 |---|---|
-| `maximum_flow_value` | edges without a capacity, capacities that are no whole numbers, `flow_func` |
-| `minimum_cut` | edges without a capacity, capacities that are no whole numbers, `flow_func` |
-| `minimum_cut_value` | edges without a capacity, capacities that are no whole numbers, `flow_func` |
-| `min_cost_flow_cost` | multigraphs, costs, capacities and demands that are no whole numbers, negative costs |
+| `maximum_flow_value` | edges without a capacity, capacities that are no whole numbers from 0 to 2**64 - 1, `flow_func` |
+| `minimum_cut` | edges without a capacity, capacities that are no whole numbers from 0 to 2**64 - 1, `flow_func` |
+| `minimum_cut_value` | edges without a capacity, capacities that are no whole numbers from 0 to 2**64 - 1, `flow_func` |
+| `min_cost_flow_cost` | multigraphs, costs and capacities that are no whole numbers from 0 to 2**64 - 1, demands that are no `int` |
 
 ### Directed acyclic graphs
 
@@ -267,14 +280,14 @@ of a pair.
 | Function | Left to NetworkX |
 |---|---|
 | `find_cycle` |  |
-| `simple_cycles` | a `length_bound` that is no int |
+| `simple_cycles` |  |
 | `cycle_basis` |  |
 | `girth` |  |
 | `is_eulerian` |  |
 | `is_semieulerian` |  |
 | `has_eulerian_path` |  |
-| `eulerian_circuit` |  |
-| `eulerian_path` |  |
+| `eulerian_circuit` | a `source` that is no node |
+| `eulerian_path` | a `source` that is no node |
 
 ### Centrality
 
@@ -287,17 +300,17 @@ of a pair.
 | `harmonic_centrality` | negative distances |
 | `betweenness_centrality` | negative weights |
 | `edge_betweenness_centrality` | negative weights |
-| `betweenness_centrality_subset` | negative weights, sources and targets in an iterator |
-| `edge_betweenness_centrality_subset` | negative weights, self-loops of weight 0, sources and targets in an iterator |
-| `eigenvector_centrality` | an `nstart` that lacks nodes |
-| `katz_centrality` | an `nstart` that lacks nodes |
-| `pagerank` |  |
-| `hits` | the method `svd` |
+| `betweenness_centrality_subset` | negative weights |
+| `edge_betweenness_centrality_subset` | negative weights, self-loops of weight 0 |
+| `eigenvector_centrality` | an `nstart` for other nodes than all, or one that adds up to 0 |
+| `katz_centrality` | an `nstart` for other nodes than all |
+| `pagerank` | infinite values for nodes |
+| `hits` | the method `svd`, hubs or authorities that add up to 0 |
 | `voterank` |  |
-| `laplacian_centrality` | directed graphs, weights that are no whole numbers from 0 to 2**64 - 1 |
+| `laplacian_centrality` | directed graphs, weights that are no whole numbers from 0 to 2**53, numbers whose squares NumPy does not hold |
 | `subgraph_centrality` | `normalized=True`, an edge with the weight 0 |
 | `estrada_index` | an edge with the weight 0 |
-| `communicability` | an edge with the weight 0 |
+| `communicability` |  |
 | `communicability_betweenness_centrality` | graphs of several components, an edge with the weight 0 |
 
 ### Distances and cuts
@@ -336,16 +349,16 @@ of a pair.
 |---|---|
 | `triangles` |  |
 | `transitivity` | directed graphs |
-| `clustering` | weights that are no whole numbers from 0 to 2**64 - 1, weights beside self-loops |
-| `average_clustering` | weights that are no whole numbers from 0 to 2**64 - 1, weights beside self-loops |
+| `clustering` | weights that are no whole numbers from 0 to 2**53 or are all 0, weights beside self-loops |
+| `average_clustering` | weights that are no whole numbers from 0 to 2**53 or are all 0, weights beside self-loops |
 | `square_clustering` | directed graphs |
 | `generalized_degree` |  |
 | `triadic_census` | `nodelist`, multigraphs |
 | `find_cliques` |  |
 | `find_cliques_recursive` |  |
 | `node_clique_number` | `cliques` |
-| `chordal_graph_cliques` | graphs that are not chordal, multigraphs, self-loops |
-| `chordal_graph_treewidth` | self-loops |
+| `chordal_graph_cliques` | graphs that are not chordal, directed graphs, multigraphs, self-loops |
+| `chordal_graph_treewidth` | self-loops, graphs without nodes |
 | `core_number` | directed graphs |
 | `onion_layers` |  |
 | `rich_club_coefficient` | `normalized=True` |
@@ -362,7 +375,7 @@ of a pair.
 | `maximum_spanning_tree` | the algorithms `prim` and `boruvka` |
 | `minimum_spanning_edges` | the algorithms `prim` and `boruvka` |
 | `maximum_spanning_edges` | the algorithms `prim` and `boruvka` |
-| `number_of_spanning_trees` | weights that are no whole numbers from 0 to 2**64 - 1 |
+| `number_of_spanning_trees` | weights that are no whole numbers from 0 to 2**53 |
 
 ### Communities
 
@@ -372,7 +385,7 @@ of a pair.
 | `community.partition_quality` |  |
 | `community.is_partition` |  |
 | `community.is_cover` |  |
-| `community.greedy_modularity_communities` | directed graphs, weights that are no whole numbers from 0 to 2**64 - 1, nodes without an order |
+| `community.greedy_modularity_communities` | directed graphs, weights that are no whole numbers from 0 to 2**53 or are all 0, nodes without an order, an infinite `resolution` |
 | `community.label_propagation_communities` | multigraphs, self-loops |
 | `community.k_clique_communities` | `cliques` |
 
@@ -380,25 +393,25 @@ of a pair.
 
 | Function | Left to NetworkX |
 |---|---|
-| `resource_allocation_index` | a pair of one node, pairs in an iterator |
-| `adamic_adar_index` | a pair of one node, pairs in an iterator |
-| `jaccard_coefficient` | a pair of one node, pairs in an iterator |
-| `preferential_attachment` | pairs in an iterator |
-| `common_neighbor_centrality` | a pair of one node, pairs in an iterator, an `alpha` that is not from 0 to 1 |
-| `simrank_similarity` | a graph of NetworkX with weights |
+| `resource_allocation_index` | a pair of one node |
+| `adamic_adar_index` | a pair of one node |
+| `jaccard_coefficient` | a pair of one node |
+| `preferential_attachment` |  |
+| `common_neighbor_centrality` | a pair of one node, an `alpha` that is not from 0 to 1 |
+| `simrank_similarity` | weights that are no whole numbers from 0 to 2**53, an `importance_factor` that is not from 0 to 1, no iterations |
 | `constraint` | `nodes`, multigraphs, self-loops, graphs without nodes, nodes with predecessors only, weights that are no whole numbers from 1 to 2**53 |
-| `local_constraint` | multigraphs, self-loops, weights that are no whole numbers from 1 to 2**53 |
+| `local_constraint` | multigraphs, self-loops, weights that are no whole numbers from 1 to 2**53, a `v` that is no node |
 | `effective_size` | `nodes`, `weight`, directed graphs, multigraphs, self-loops, graphs without nodes |
-| `reciprocity` |  |
+| `reciprocity` | `nodes` of undirected graphs |
 | `overall_reciprocity` |  |
 | `average_neighbor_degree` | weights of multigraphs |
 | `average_degree_connectivity` | weights of multigraphs |
-| `degree_assortativity_coefficient` | `nodes`, multigraphs, graphs without edges, weights that are no whole numbers from 0 to 2**64 - 1 |
+| `degree_assortativity_coefficient` | `nodes`, multigraphs, graphs without edges, weights that are no whole numbers from 0 to 2**53, numbers whose squares NumPy does not hold, directed graphs with one value at one end of all edges and several at the other |
 | `attribute_assortativity_coefficient` | `nodes`, multigraphs, graphs without edges, nodes without the attribute |
-| `numeric_assortativity_coefficient` | `nodes`, multigraphs, graphs without edges, nodes without the attribute |
+| `numeric_assortativity_coefficient` | `nodes`, multigraphs, graphs without edges, nodes without the attribute, values that are no `int` or `float`, numbers whose squares NumPy does not hold, directed graphs with one value at one end of all edges and several at the other |
 | `voronoi_cells` | negative weights |
-| `node_classification.harmonic_function` | a graph of NetworkX with weights, labels of several types |
-| `node_classification.local_and_global_consistency` | a graph of NetworkX with weights, labels of several types |
+| `node_classification.harmonic_function` | weights that are no whole numbers from 0 to 2**53, labels of several types or of others than `bool`, `int`, `float` and `str` |
+| `node_classification.local_and_global_consistency` | weights that are no whole numbers from 0 to 2**53, labels of several types or of others than `bool`, `int`, `float` and `str`, an `alpha` that is not from 0 to 1 |
 
 ### Kinds of graphs
 
@@ -415,7 +428,7 @@ of a pair.
 | `is_chordal` | self-loops |
 | `is_dominating_set` |  |
 | `is_tournament` |  |
-| `tournament.is_reachable` | graphs that are no tournament |
+| `tournament.is_reachable` | graphs that are no tournament, what is no node |
 | `tournament.is_strongly_connected` | graphs that are no tournament |
 | `tournament.score_sequence` |  |
 | `is_bipartite` |  |
@@ -495,27 +508,43 @@ The settings are those of NetworkX; the backend has none of its own.
 
 | Setting | Variable | What it does here |
 |---|---|---|
-| `nx.config.backend_priority = ["chronograph"]` | `NETWORKX_BACKEND_PRIORITY=chronograph` | every call runs on the backend if it can and if that is worth the conversion |
+| `nx.config.backend_priority = ["chronograph"]` | `NETWORKX_BACKEND_PRIORITY=chronograph` | a call runs on the backend if it can and if that is worth the conversion, unless the function returns a graph |
+| `nx.config.backend_priority.generators = ["chronograph"]` | `NETWORKX_BACKEND_PRIORITY_GENERATORS=chronograph` | the same for the functions that return a graph |
 | `nx.config.fallback_to_nx = True` | `NETWORKX_FALLBACK_TO_NX=1` | a version is converted for the functions that the backend lacks |
 | `nx.config.cache_converted_graphs = False` | `NETWORKX_CACHE_CONVERTED_GRAPHS=` | nothing is kept with a graph or with a version |
 | `nx.config.warnings_to_ignore.add("cache")` | `NETWORKX_WARNINGS_TO_IGNORE=cache` | no warning when a kept conversion is used |
 
+NetworkX counts six of the offered functions among the generators of graphs, because they return one: `bfs_tree`,
+`dfs_tree`, `condensation`, `minimum_spanning_tree`, `maximum_spanning_tree` and `transitive_reduction`. In a block:
+
+```python
+with nx.config.backend_priority(algos=["chronograph"], generators=["chronograph"]):
+    tree = nx.minimum_spanning_tree(G)
+    lengths = nx.shortest_path_length(tree, 0)
+```
+
 With `backend_priority`, NetworkX asks the backend whether a call is worth the conversion of its graph. It says no for
 
 - what NetworkX does in less time than any call of a backend takes, such as `is_empty` and `is_matching`;
-- what takes less time than the conversion, such as `has_path` and `degree_centrality`, unless the graph is converted
-  already;
+- what takes less time than the conversion, such as `degree_centrality`, unless the graph is converted already. Paths
+  between two given nodes (`has_path`, `shortest_path`), searches that go no further than a given limit (`cutoff`,
+  `depth_limit`) and the cut between two given groups (`conductance` with `T`) count here as well;
 - a single search through a graph with fewer than 250 nodes, such as `connected_components` and `bfs_edges`;
-- `clustering`, `triangles` and their like for some of the nodes, because the backend looks at all of them;
+- a few of the nodes or pairs: `clustering`, `triangles` and their like for some `nodes`, because the backend looks at all
+  of them (so ask a version for all nodes at once, not for one after the other), and `jaccard_coefficient` and its like
+  for fewer pairs than the graph has nodes;
+- what is given or plain to see: `diameter` with eccentricities (`e`), `closeness_centrality` with distances (`sp`),
+  and `is_isomorphic` for graphs with different numbers of nodes;
 - what NumPy and SciPy do in less time, if they are installed: `effective_graph_resistance`, `estrada_index`,
   `kemeny_constant`, `number_of_spanning_trees` and `subgraph_centrality`.
 
 That comes from measurements: `python scripts/bench_networkx.py --every` says for every function from which call on the
-conversion has paid for itself. A call with `backend="chronograph"` always runs.
+conversion has paid for itself. A call with `backend="chronograph"` always runs, and so does one with a version.
 
 A call is one native call like any other: other threads run meanwhile, Ctrl+C ends it, and so does
-[`cg.cancellation(timeout=...)`](python-api.md#stopping-long-calls). An interrupted conversion leaves nothing
-behind.
+[`cg.cancellation(timeout=...)`](python-api.md#stopping-long-calls). An iterator that has been interrupted ends there,
+as a generator does. After an interrupted conversion, the next call begins it anew; until then, NetworkX has a note of
+it in `G.__networkx_cache__`.
 
 ## Limits
 
@@ -524,7 +553,14 @@ behind.
   values are left to NetworkX: `bool`, `None`, NaN, NumPy scalars, `Fraction` and larger numbers. So are weights
   given by a function.
 - **What calculates with floats takes no whole number that a float does not hold.** `pagerank` and its like leave
-  weights beyond `2**53` to NetworkX, which rounds them.
+  whole weights beyond `2**53` to NetworkX, which rounds them, and infinite ones.
+- **`weight=None` means what it means in NetworkX.** Most functions count every edge as 1 then. Those for which NetworkX
+  documents only a name (`dijkstra_path`, `dag_longest_path`, `minimum_spanning_edges`, `maximum_flow_value` and their
+  like) look for an attribute with the name `None`, and take their default for an edge without it.
+- **Arguments are of the types that NetworkX documents.** Others are left to it, with whatever comes of them: NaN and
+  text as a limit, `True` as the name of an attribute, what cannot be hashed as a node, a wrong number of arguments. So
+  is an iterator, which can be read only once, but for the `communities` of `is_partition`, `is_cover` and `modularity`,
+  and the `topo_order` of `dag_longest_path`.
 - **Some functions take only whole numbers from 0 on**, because the library behind them is exact. The tables
   say which.
 - **A graph class with an adjacency of its own** (a subclass that overrides `neighbors` or `edges`, say) is left to
@@ -532,7 +568,11 @@ behind.
   (`D.to_undirected(as_view=True)` where two directed edges meet).
 - **NumPy is not needed**, even where NetworkX needs it (`pagerank`, `hits`, `subgraph_centrality`).
 - NetworkX 3.6 lacks some of the corrections that the backend has. So `hits`, `floyd_warshall`,
-  `floyd_warshall_predecessor_and_distance`, `node_connectivity` and `community.is_cover` are offered from 3.7 on.
+  `floyd_warshall_predecessor_and_distance`, `node_connectivity` and `community.is_cover` are offered from 3.7 on. In 3.6,
+  the backend also leaves to it: `average_shortest_path_length` with the method `floyd-warshall`, `all_shortest_paths` and
+  its like with weights that are not greater than 0, `communicability` with an edge of the weight 0, and
+  `vf2pp_is_isomorphic` for a directed graph beside an undirected one.
+- Before NetworkX 3.6, the backend offers nothing, and all calls run in NetworkX.
 
 ## Numbers
 
@@ -627,5 +667,6 @@ and so do the numbers; the run fails if any of that changes. 245 of the 247 func
 but `floyd_warshall` and `local_edge_connectivity`.
 
 `tests/python/test_networkx_backend.py` calls every offered function with and without the backend for random
-graphs of every kind and compares type, order, values and errors, for graphs and for versions, and it changes graphs
-in every way between two calls. [Decision 117](decisions.md) says why the backend is built the way it is.
+graphs of every kind and compares type, order, values and errors, for graphs and for versions. It gives each argument
+values of every kind, holds each refusal against the tables above, and changes graphs in every way between two calls.
+[Decision 117](decisions.md) says why the backend is built the way it is.

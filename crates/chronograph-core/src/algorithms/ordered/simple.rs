@@ -36,12 +36,13 @@ impl SimplePaths {
     ) -> Result<SimplePaths> {
         g.check(targets.iter().map(|&t| t as usize).chain([source]))?;
         let mut is_target = vec![false; g.node_count()];
+        let mut open = 0;
         for &t in targets {
-            is_target[t as usize] = true;
+            open += usize::from(!std::mem::replace(&mut is_target[t as usize], true));
         }
         Ok(SimplePaths {
             source: source as u32,
-            open: is_target.iter().filter(|&&t| t).count(),
+            open,
             is_target,
             cutoff: cutoff.unwrap_or(usize::MAX),
             path: Vec::new(),

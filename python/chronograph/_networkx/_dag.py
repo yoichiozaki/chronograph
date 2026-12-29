@@ -11,7 +11,7 @@ import networkx as nx
 from chronograph import algorithms as alg
 from chronograph._native import _TopologicalSorts
 from chronograph._networkx._graph import Graph
-from chronograph._networkx._offer import VERSION, attribute, offer
+from chronograph._networkx._offer import VERSION, anything, offer
 
 _CYCLE = "Graph contains a cycle or graph changed during iteration"
 
@@ -131,19 +131,32 @@ def _longest(G: Graph, weight: Any, default_weight: Any, topo_order: Any) -> lis
             raise nx.NetworkXUnfeasible(_CYCLE)
         order = [place for generation in generations for place in generation]
     else:
-        order = [place for node in topo_order if (place := G.find(node)) is not None]
+        order = _in_order(G, topo_order)
     path = G.lists.longest_path(costs, order)
-    if path is None:
-        raise NotImplementedError("topo_order is no topological order of the graph")
+    assert path is not None
     return path
 
 
-@offer(weight=attribute)
+def _in_order(G: Graph, nodes: Any) -> list[int]:
+    """The places of the nodes in an order in which each of them comes behind those that lead to it."""
+    order: dict[int, None] = {}
+    for node in nodes:
+        place = G.place(node)
+        for before in G.lists.neighbor_places(place, True):
+            if before not in order:
+                raise KeyError(G.nodes[before])
+        order[place] = None
+    if not order:
+        max(order)  # This is the error of NetworkX for an order without nodes.
+    return list(order)
+
+
+@offer(once="topo_order")
 def dag_longest_path(G: Graph, weight: Any = "weight", default_weight: Any = 1, topo_order: Any = None) -> list[Any]:
     return G.lists.nodes(_longest(G, weight, default_weight, topo_order)) if len(G) else []
 
 
-@offer(weight=attribute)
+@offer()
 def dag_longest_path_length(G: Graph, weight: Any = "weight", default_weight: Any = 1) -> Any:
     if not len(G):
         return 0
@@ -183,7 +196,7 @@ def _group(G: Graph, value: Any) -> Any:
     return {value} if value in G else value
 
 
-@offer()
+@offer(x=anything, y=anything)
 def is_d_separator(G: Graph, x: Any, y: Any, z: Any) -> bool:
     try:
         x, y, z = _group(G, x), _group(G, y), _group(G, z)
@@ -215,7 +228,7 @@ def _groups(G: Graph, x: Any, y: Any, included: Any, restricted: Any, names: str
     return x, y, included, restricted
 
 
-@offer()
+@offer(x=anything, y=anything)
 def find_minimal_d_separator(
     G: Graph, x: Any, y: Any, *, included: Any = None, restricted: Any = None
 ) -> set[Any] | None:
@@ -236,7 +249,7 @@ def find_minimal_d_separator(
     return None if found is None else set(library.nodes(found))
 
 
-@offer()
+@offer(x=anything, y=anything)
 def is_minimal_d_separator(G: Graph, x: Any, y: Any, z: Any, *, included: Any = None, restricted: Any = None) -> bool:
     _acyclic(G)
     names = "x, y, z, included or restricted"

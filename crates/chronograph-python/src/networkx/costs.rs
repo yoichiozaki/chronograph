@@ -1,6 +1,7 @@
 //! What the edges of a graph cost.
 
-use std::sync::OnceLock;
+use std::fmt::Display;
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 use chronograph_core as core;
 use core::algorithms::CompressedAdjacency;
@@ -16,6 +17,9 @@ use crate::{cannot_pickle, type_name};
 /// Floats represent every integer up to `2^53`.
 const WHOLE_FLOATS: u64 = 1 << 53;
 
+/// For how many defaults an attribute keeps its costs. The functions have three, but a caller can go through many.
+const DEFAULTS: usize = 8;
+
 /// The costs of the edges of a graph for ``chronograph._networkx``: whole numbers, floats, or both, as they
 /// are in Python.
 #[pyclass(name = "_Costs", module = "chronograph._native", frozen)]
@@ -25,6 +29,15 @@ pub(crate) struct Costs {
     least: OnceLock<Column>,
     /// By place of the incoming entries.
     incoming: OnceLock<Column>,
+    facts: OnceLock<Facts>,
+}
+
+/// What functions ask about all of the costs.
+#[derive(Clone, Copy)]
+struct Facts {
+    negative: bool,
+    zero: bool,
+    exact: bool,
 }
 
 enum Own {
@@ -153,6 +166,7 @@ impl Costs {
             own: Own::Column(column),
             least: OnceLock::new(),
             incoming: OnceLock::new(),
+            facts: OnceLock::new(),
         }
     }
 
@@ -166,9 +180,28 @@ impl Costs {
     pub(super) fn of_version(rows: CompressedAdjacency) -> Costs {
         Costs {
             own: Own::Weights(rows),
-            least: OnceLock::new(),
-            incoming: OnceLock::new(),
+            ..Costs::new(Column::Unsigned(Vec::new()))
         }
+    }
+
+    fn facts(&self) -> Facts {
+        *self.facts.get_or_init(|| {
+            let mut facts = Facts {
+                negative: false,
+                zero: false,
+                exact: true,
+            };
+            each_cost!(self.edges(), costs => for cost in costs {
+                let cost: Total = cost.alone().into();
+                facts.negative |= cost < Total::default();
+                facts.zero |= cost == Total::default();
+                facts.exact &= match cost {
+                    Total::Int(x) => x.unsigned_abs() <= u128::from(WHOLE_FLOATS),
+                    Total::Float(x) => x.is_finite(),
+                };
+            });
+            facts
+        })
     }
 
     /// By place of the (parallel) edges.
@@ -212,10 +245,23 @@ impl Costs {
 }
 
 /// A number of Python as it was written down.
+#[derive(Clone, Copy)]
 enum Written {
     Unsigned(u64),
     Negative(i64),
     Float(f64),
+}
+
+impl Written {
+    /// Whether both are the same for Python and of the same type: `1` is no `1.0`.
+    fn is(self, other: Written) -> bool {
+        match (self, other) {
+            (Written::Unsigned(a), Written::Unsigned(b)) => a == b,
+            (Written::Negative(a), Written::Negative(b)) => a == b,
+            (Written::Float(a), Written::Float(b)) => a.to_bits() == b.to_bits(),
+            _ => false,
+        }
+    }
 }
 
 /// What a value means as a cost, or why it means nothing here.
@@ -234,54 +280,144 @@ fn written(value: &Bound<'_, PyAny>) -> Result<Written, String> {
     }
 }
 
-/// The costs that are in a list of attributes of edges by the name `name`, and `default` where there is none.
-pub(super) fn of_attributes(
-    attributes: &Bound<'_, PyList>,
-    name: &Bound<'_, PyAny>,
-    default: &Bound<'_, PyAny>,
-) -> PyResult<Costs> {
-    let objects = Objects::default();
-    let mut column = Vec::with_capacity(attributes.len());
-    let refuse = |what| {
-        let name = name.repr().map_or("?".into(), |name| name.to_string());
-        PyNotImplementedError::new_err(format!("the edge attribute {name} holds {what}"))
-    };
-    for own in attributes.iter() {
-        objects.next(attributes.py())?;
-        let value = match own.cast_exact::<PyDict>() {
-            Ok(own) => own.get_item(name)?,
-            Err(_) => Some(own.call_method1("get", (name, default))?),
-        };
-        column.push(written(value.as_ref().unwrap_or(default)).map_err(refuse)?);
-    }
-    typed(column).map(Costs::new).map_err(refuse)
+/// What the edges of a graph have in one attribute, by place. Costs come of it with a default for the edges that lack
+/// it, which is not the same for every function.
+#[pyclass(name = "_Attribute", module = "chronograph._native", frozen)]
+pub(crate) struct Attribute {
+    values: Values,
+    /// The costs for the last [`DEFAULTS`] defaults.
+    filled: Mutex<Vec<(Written, Py<Costs>)>>,
 }
 
-/// The same for the attributes of a version.
-pub(super) fn of_values<'a>(
-    values: impl Iterator<Item = Option<&'a core::Value>>,
-    name: &str,
-    default: &Bound<'_, PyAny>,
-) -> PyResult<Costs> {
-    let refuse =
-        |what| PyNotImplementedError::new_err(format!("the edge attribute {name:?} holds {what}"));
-    let mut column = Vec::with_capacity(values.size_hint().0);
-    for value in values {
-        column.push(match value {
-            None => written(default).map_err(refuse)?,
-            Some(&core::Value::Int(x)) => {
-                u64::try_from(x).map_or(Written::Negative(x), Written::Unsigned)
+enum Values {
+    /// Every edge has one.
+    All(Py<Costs>),
+    /// Some edges have none.
+    Gaps(Vec<Option<Written>>),
+    /// None of so many edges has one.
+    Nowhere(usize),
+    /// Why they are no costs.
+    Other(String),
+}
+
+impl Attribute {
+    fn new(
+        py: Python<'_>,
+        name: impl Display,
+        values: Result<Vec<Option<Written>>, String>,
+    ) -> PyResult<Attribute> {
+        let values = match values {
+            Err(what) => Values::Other(format!("the edge attribute {name} holds {what}")),
+            Ok(values) if values.iter().all(Option::is_none) => Values::Nowhere(values.len()),
+            Ok(values) if values.iter().any(Option::is_none) => Values::Gaps(values),
+            Ok(values) => {
+                let costs = typed(values.into_iter().flatten().collect());
+                Values::All(Py::new(py, Costs::new(costs))?)
             }
-            Some(core::Value::Float(x)) if x.is_nan() => return Err(refuse("nan".into())),
-            Some(&core::Value::Float(x)) => Written::Float(x),
-            Some(other) => return Err(refuse(format!("{other}"))),
-        });
+        };
+        let filled = Mutex::default();
+        Ok(Attribute { values, filled })
     }
-    typed(column).map(Costs::new).map_err(refuse)
+
+    /// What so many edges have in an attribute that is nowhere.
+    pub(super) fn of_none(count: usize) -> Attribute {
+        Attribute {
+            values: Values::Nowhere(count),
+            filled: Mutex::default(),
+        }
+    }
+
+    /// The attribute `name` in a list of the attributes of edges.
+    pub(super) fn of_dicts(
+        attributes: &Bound<'_, PyList>,
+        name: &Bound<'_, PyAny>,
+    ) -> PyResult<Attribute> {
+        let (py, objects) = (attributes.py(), Objects::default());
+        // What the method `get` of another mapping than a dict returns if it lacks the name.
+        let nothing = PyList::empty(py);
+        let mut values = Vec::with_capacity(attributes.len());
+        let mut other = None;
+        for own in attributes.iter() {
+            objects.next(py)?;
+            let value = match own.cast_exact::<PyDict>() {
+                Ok(own) => own.get_item(name)?,
+                Err(_) => {
+                    let found = own.call_method1("get", (name, &nothing))?;
+                    (!found.is(&nothing)).then_some(found)
+                }
+            };
+            match value.as_ref().map(written).transpose() {
+                Ok(value) => values.push(value),
+                Err(what) => {
+                    other = Some(what);
+                    break;
+                }
+            }
+        }
+        let name = name.repr().map_or("?".into(), |name| name.to_string());
+        Attribute::new(py, name, other.map_or(Ok(values), Err))
+    }
+
+    /// The attribute `name` of the edges of a version.
+    pub(super) fn of_values<'a>(
+        py: Python<'_>,
+        values: impl Iterator<Item = Option<&'a core::Value>>,
+        name: &str,
+    ) -> PyResult<Attribute> {
+        let value = |value: Option<&core::Value>| match value {
+            None => Ok(None),
+            Some(&core::Value::Int(x)) => Ok(Some(
+                u64::try_from(x).map_or(Written::Negative(x), Written::Unsigned),
+            )),
+            Some(core::Value::Float(x)) if x.is_nan() => Err("nan".into()),
+            Some(&core::Value::Float(x)) => Ok(Some(Written::Float(x))),
+            Some(other) => Err(other.to_string()),
+        };
+        let values = values.map(value).collect::<Result<_, String>>();
+        Attribute::new(py, format_args!("{name:?}"), values)
+    }
+}
+
+#[pymethods]
+impl Attribute {
+    /// The costs, `default` where an edge lacks the attribute, the same object if that has been asked for lately.
+    /// NotImplementedError says which value is no cost.
+    fn costs(&self, py: Python<'_>, default: &Bound<'_, PyAny>) -> PyResult<Py<Costs>> {
+        let refuse = PyNotImplementedError::new_err::<String>;
+        let fill: &dyn Fn(Written) -> Vec<Written> = match &self.values {
+            Values::Other(why) => return Err(refuse(why.clone())),
+            Values::All(costs) => return Ok(costs.clone_ref(py)),
+            Values::Gaps(values) => &|x| values.iter().map(|own| own.unwrap_or(x)).collect(),
+            Values::Nowhere(count) => &|x| vec![x; *count],
+        };
+        let default = written(default)
+            .map_err(|what| refuse(format!("the default of an edge attribute is {what}")))?;
+        let filled = || self.filled.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, costs)) = filled().iter().find(|known| known.0.is(default)) {
+            return Ok(costs.clone_ref(py));
+        }
+        let costs = Py::new(py, Costs::new(typed(fill(default))))?;
+        let mut filled = filled();
+        if filled.len() == DEFAULTS {
+            filled.remove(0);
+        }
+        filled.push((default, costs.clone_ref(py)));
+        Ok(costs)
+    }
+
+    /// Whether no edge has the attribute.
+    #[getter]
+    fn nowhere(&self) -> bool {
+        matches!(self.values, Values::Nowhere(_))
+    }
+
+    fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<()> {
+        Err(cannot_pickle(slf))
+    }
 }
 
 /// The costs in the narrowest type that holds them as they are.
-fn typed(column: Vec<Written>) -> Result<Column, String> {
+fn typed(column: Vec<Written>) -> Column {
     let (mut floats, mut negative, mut large) = (0, false, false);
     for cost in &column {
         match cost {
@@ -290,20 +426,27 @@ fn typed(column: Vec<Written>) -> Result<Column, String> {
             Written::Float(_) => floats += 1,
         }
     }
-    if large && (negative || floats > 0) {
-        return Err("integers of 64 bits beside other numbers".into());
-    }
     let count = column.len();
     let column = column.into_iter();
-    Ok(if floats == count && count > 0 {
+    if floats == count && count > 0 {
         Column::Real(column.map(real).collect())
+    } else if large && (negative || floats > 0) {
+        Column::Sums(column.map(total).collect())
     } else if floats > 0 {
         Column::Mixed(column.map(mixed).collect())
     } else if negative {
         Column::Signed(column.map(signed).collect())
     } else {
         Column::Unsigned(column.map(unsigned).collect())
-    })
+    }
+}
+
+fn total(cost: Written) -> Total {
+    match cost {
+        Written::Unsigned(x) => Total::Int(x.into()),
+        Written::Negative(x) => Total::Int(x.into()),
+        Written::Float(x) => Total::Float(x),
+    }
 }
 
 fn real(cost: Written) -> f64 {
@@ -359,7 +502,7 @@ impl<'a> Strengths<'a> {
         };
         if !costs.exact() {
             return Err(PyNotImplementedError::new_err(
-                "the function calculates with floats, which do not hold every weight beyond 2**53",
+                "the function calculates with floats: weights must be finite, whole ones at most 2**53",
             ));
         }
         let floats: Vec<f64> = match (costs.edges(), lists.starts()) {
@@ -440,24 +583,19 @@ impl Costs {
     /// Whether an edge costs less than 0.
     #[getter]
     fn negative(&self) -> bool {
-        each_cost!(self.edges(), costs => core::algorithms::ordered::has_negative(costs))
+        self.facts().negative
     }
 
     /// Whether an edge costs 0.
     #[getter]
     fn zero(&self) -> bool {
-        let nothing = |x: Total| x == Total::default();
-        each_cost!(self.edges(), costs => costs.iter().any(|c| nothing(c.alone().into())))
+        self.facts().zero
     }
 
-    /// Whether a float holds every cost as it is.
+    /// Whether a float holds every cost as it is, and none is infinite.
     #[getter]
     fn exact(&self) -> bool {
-        let fits = |x: Total| match x {
-            Total::Int(x) => x.unsigned_abs() <= u128::from(WHOLE_FLOATS),
-            Total::Float(_) => true,
-        };
-        each_cost!(self.edges(), costs => costs.iter().all(|c| fits(c.alone().into())))
+        self.facts().exact
     }
 
     fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<()> {

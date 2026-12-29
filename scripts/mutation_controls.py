@@ -2962,8 +2962,8 @@ MUTATIONS = [
     Mutation(
         "a shorter way to a node whose distance is known goes unnoticed",
         ORDERED_PATHS,
-        "                KNOWN if there < known => return Err(contradiction()),\n",
-        "                KNOWN if there < known => {}\n",
+        "                if way.known {\n                    return Err(contradiction());\n                }\n",
+        "                if way.known {\n                    continue;\n                }\n",
         "algorithms::ordered::tests::a_shorter_way_to_a_known_node_is_an_error",
         target="lib",
     ),

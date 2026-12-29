@@ -134,9 +134,7 @@ impl PyDatalog {
     /// The snapshot this index describes.
     #[getter]
     fn snapshot(&self) -> PySnapshot {
-        PySnapshot {
-            inner: self.inner.snapshot().clone(),
-        }
+        PySnapshot::from(self.inner.snapshot().clone())
     }
 
     /// The program's text.

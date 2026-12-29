@@ -1,8 +1,7 @@
 //! Breadth-first and depth-first searches.
 
-use std::collections::VecDeque;
-
-use super::{NO_NODE, Neighbors, read};
+use super::reached::Reached;
+use super::{Neighbors, read};
 use crate::cancel::Ticker;
 use crate::error::Result;
 
@@ -15,8 +14,8 @@ pub fn bfs_edges(
 ) -> Result<Vec<(u32, u32)>> {
     g.check([source])?;
     let ticker = Ticker::new();
-    let mut seen = vec![false; g.node_count()];
-    seen[source] = true;
+    let mut reached = Reached::new(g.node_count());
+    reached.insert(source as u32);
     let mut edges = Vec::new();
     let mut layer = vec![source as u32];
     for _ in 0..depth_limit.unwrap_or(usize::MAX) {
@@ -25,7 +24,7 @@ pub fn bfs_edges(
             let list = g.of(u as usize);
             read(&ticker, list.len());
             for &v in list {
-                if !std::mem::replace(&mut seen[v as usize], true) {
+                if reached.insert(v) {
                     edges.push((u, v));
                 }
             }
@@ -43,9 +42,26 @@ pub fn bfs_edges(
 /// hops: all nodes at most `cutoff` hops away. `O(n + m)`.
 pub fn hops(g: Neighbors<'_>, source: usize, cutoff: Option<usize>) -> Result<Vec<(u32, u32)>> {
     g.check([source])?;
-    let mut search = Search::new(g.node_count());
-    search.run(g, source, cutoff);
-    Ok(search.found().collect())
+    let ticker = Ticker::new();
+    let mut reached = Reached::new(g.node_count());
+    reached.insert(source as u32);
+    let mut hops = vec![0u32];
+    let mut head = 0;
+    while let Some(&v) = reached.nodes().get(head) {
+        let level = hops[head] + 1;
+        if cutoff.is_some_and(|limit| level as usize > limit) {
+            break;
+        }
+        head += 1;
+        let list = g.of(v as usize);
+        read(&ticker, list.len());
+        for &w in list {
+            if reached.insert(w) {
+                hops.push(level);
+            }
+        }
+    }
+    Ok(reached.into_nodes().into_iter().zip(hops).collect())
 }
 
 /// Breadth-first searches one after the other in the same graph, which share their memory.
@@ -117,12 +133,6 @@ impl Search {
             .zip(ends)
             .map(|(&a, b)| &self.nodes[a..b])
     }
-
-    /// The nodes that the last search found, nearest first, with their hops.
-    pub(crate) fn found(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
-        let layers = self.layers().zip(0..);
-        layers.flat_map(|(layer, hops)| layer.iter().map(move |&v| (v, hops)))
-    }
 }
 
 /// The layers of a breadth-first search: `first`, whose nodes must differ, then every node in the layer of
@@ -130,9 +140,9 @@ impl Search {
 pub fn bfs_layers(g: Neighbors<'_>, first: &[u32]) -> Result<Vec<Vec<u32>>> {
     g.check(first.iter().map(|&v| v as usize))?;
     let ticker = Ticker::new();
-    let mut seen = vec![false; g.node_count()];
+    let mut reached = Reached::new(g.node_count());
     for &v in first {
-        seen[v as usize] = true;
+        reached.insert(v);
     }
     let mut layers = Vec::new();
     let mut layer = first.to_vec();
@@ -141,11 +151,7 @@ pub fn bfs_layers(g: Neighbors<'_>, first: &[u32]) -> Result<Vec<Vec<u32>>> {
         for &u in &layer {
             let list = g.of(u as usize);
             read(&ticker, list.len());
-            for &v in list {
-                if !std::mem::replace(&mut seen[v as usize], true) {
-                    next.push(v);
-                }
-            }
+            next.extend(list.iter().filter(|&&v| reached.insert(v)));
         }
         layers.push(std::mem::replace(&mut layer, next));
     }
@@ -174,37 +180,34 @@ pub fn bfs_labeled_edges(
 ) -> Result<Vec<(u32, u32, BfsLabel)>> {
     g.check(sources.iter().map(|&v| v as usize))?;
     let ticker = Ticker::new();
-    let n = g.node_count();
-    let mut depth = vec![NO_NODE; n];
-    // Nodes of an undirected graph whose edges have their labels.
-    let mut done = vec![false; n];
-    let mut queue = VecDeque::from(sources.to_vec());
+    let mut reached = Reached::new(g.node_count());
     for &s in sources {
-        depth[s as usize] = 0;
+        reached.insert(s);
     }
+    // How far each of them is away, by number.
+    let mut depth = vec![0u32; reached.nodes().len()];
+    let mut head = 0;
     let mut out = Vec::new();
-    while let Some(u) = queue.pop_front() {
+    while let Some(&u) = reached.nodes().get(head) {
         let list = g.of(u as usize);
         read(&ticker, list.len());
-        let du = depth[u as usize];
+        let du = depth[head];
         for &v in list {
-            let dv = depth[v as usize];
-            let label = if dv == NO_NODE {
-                depth[v as usize] = du + 1;
-                queue.push_back(v);
-                BfsLabel::Tree
-            } else if du == dv && !done[v as usize] {
-                BfsLabel::Level
-            } else if du < dv {
-                BfsLabel::Forward
-            } else if du > dv && directed {
-                BfsLabel::Reverse
-            } else {
-                continue;
+            let label = match reached.number(v) {
+                None => {
+                    reached.insert(v);
+                    depth.push(du + 1);
+                    BfsLabel::Tree
+                }
+                // Every edge of an undirected graph has its label once one of its ends is done.
+                Some(i) if du == depth[i] && (directed || i >= head) => BfsLabel::Level,
+                Some(i) if du < depth[i] => BfsLabel::Forward,
+                Some(i) if du > depth[i] && directed => BfsLabel::Reverse,
+                Some(_) => continue,
             };
             out.push((u, v, label));
         }
-        done[u as usize] = !directed;
+        head += 1;
     }
     Ok(out)
 }
@@ -242,34 +245,49 @@ pub(super) fn meet(
         return Some(vec![source]);
     }
     let ticker = Ticker::new();
-    let n = out.node_count();
-    /// The node before (or behind) a node, for one that was found; an end of the path has itself.
-    fn follow(from: &[u32], mut v: u32) -> impl Iterator<Item = u32> + '_ {
-        std::iter::from_fn(move || {
-            let next = from[v as usize];
-            (next != v).then(|| {
-                v = next;
-                next
-            })
-        })
+    /// The nodes that one of the searches has reached, each with the one from which it came there, by number. An end of
+    /// the path has itself.
+    struct Side {
+        reached: Reached,
+        from: Vec<u32>,
+        fringe: Vec<u32>,
     }
-    let mut before = vec![NO_NODE; n];
-    let mut behind = vec![NO_NODE; n];
-    before[source as usize] = source;
-    behind[target as usize] = target;
-    let (mut forward, mut backward) = (vec![source], vec![target]);
+    impl Side {
+        fn new(nodes: usize, end: u32) -> Side {
+            let mut reached = Reached::new(nodes);
+            reached.insert(end);
+            let (from, fringe) = (vec![end], vec![end]);
+            Side {
+                reached,
+                from,
+                fringe,
+            }
+        }
+
+        /// The nodes from `v` to the end, without `v`.
+        fn back(&self, mut v: u32) -> impl Iterator<Item = u32> + '_ {
+            std::iter::from_fn(move || {
+                let next = self.from[self.reached.number(v)?];
+                (next != v).then(|| {
+                    v = next;
+                    next
+                })
+            })
+        }
+    }
+    let mut forward = Side::new(out.node_count(), source);
+    let mut backward = Side::new(out.node_count(), target);
     let found = 'search: loop {
-        if forward.is_empty() || backward.is_empty() {
+        if forward.fringe.is_empty() || backward.fringe.is_empty() {
             return None;
         }
-        let ahead = forward.len() <= backward.len();
-        let (g, own, other, fringe) = if ahead {
-            (out, &mut before, &behind, &mut forward)
+        let ahead = forward.fringe.len() <= backward.fringe.len();
+        let (g, own, other) = if ahead {
+            (out, &mut forward, &backward)
         } else {
-            (inc, &mut behind, &before, &mut backward)
+            (inc, &mut backward, &forward)
         };
-        let mut next = Vec::new();
-        for &v in fringe.iter() {
+        for v in std::mem::take(&mut own.fringe) {
             let list = g.of(v as usize);
             read(&ticker, list.len());
             for &w in list {
@@ -277,33 +295,44 @@ pub(super) fn meet(
                 if !allowed || !node(w) {
                     continue;
                 }
-                if own[w as usize] == NO_NODE {
-                    own[w as usize] = v;
-                    next.push(w);
+                if own.reached.insert(w) {
+                    own.from.push(v);
+                    own.fringe.push(w);
                 }
-                if other[w as usize] != NO_NODE {
+                if other.reached.number(w).is_some() {
                     break 'search w;
                 }
             }
         }
-        *fringe = next;
     };
-    let mut path: Vec<u32> = follow(&before, found).collect();
+    let mut path: Vec<u32> = forward.back(found).collect();
     path.reverse();
     path.push(found);
-    path.extend(follow(&behind, found));
+    path.extend(backward.back(found));
     Some(path)
 }
 
-/// The predecessors of nodes on their shortest paths from a source.
+/// The predecessors of nodes on their shortest paths from some sources. A place is one in `nodes`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Predecessors {
-    /// The nodes that were reached, in the order in which the search found them.
+    /// The nodes that were reached, in the order in which the search found them: the sources come first.
     pub nodes: Vec<u32>,
-    /// For every node of the graph its predecessors, in the order in which the search found them.
+    /// How many of them are sources.
+    pub sources: usize,
+    /// For each of `nodes` the places of its predecessors, in the order in which the search found them.
     pub lists: Vec<Vec<u32>>,
-    /// For every node of the graph whether it was reached.
-    pub reached: Vec<bool>,
+}
+
+impl Predecessors {
+    /// The place of `v`, if it was reached. `O(n)`.
+    pub fn place(&self, v: usize) -> Option<usize> {
+        self.nodes.iter().position(|&u| u as usize == v)
+    }
+
+    /// The predecessors of the node at a place.
+    pub fn of(&self, place: usize) -> impl Iterator<Item = u32> + '_ {
+        self.lists[place].iter().map(|&p| self.nodes[p as usize])
+    }
 }
 
 /// For every node that a breadth-first search from `source` finds all of its predecessors on paths with the fewest
@@ -315,38 +344,36 @@ pub fn bfs_all_predecessors(
 ) -> Result<(Predecessors, Vec<u32>)> {
     g.check([source])?;
     let ticker = Ticker::new();
-    let n = g.node_count();
-    let mut hops = vec![NO_NODE; n];
-    let mut lists = vec![Vec::new(); n];
-    hops[source] = 0;
-    let mut nodes = vec![source as u32];
+    let mut reached = Reached::new(g.node_count());
+    reached.insert(source as u32);
+    let (mut hops, mut lists) = (vec![0u32], vec![Vec::new()]);
     let mut head = 0;
-    while let Some(&v) = nodes.get(head) {
-        let level = hops[v as usize] + 1;
+    while let Some(&v) = reached.nodes().get(head) {
+        let level = hops[head] + 1;
         if cutoff.is_some_and(|limit| level as usize > limit) {
             break;
         }
-        head += 1;
         let list = g.of(v as usize);
         read(&ticker, list.len());
         for &w in list {
-            if hops[w as usize] == NO_NODE {
-                hops[w as usize] = level;
-                nodes.push(w);
-            }
-            if hops[w as usize] == level {
-                lists[w as usize].push(v);
+            match reached.number(w) {
+                None => {
+                    reached.insert(w);
+                    hops.push(level);
+                    lists.push(vec![head as u32]);
+                }
+                Some(i) if hops[i] == level => lists[i].push(head as u32),
+                Some(_) => {}
             }
         }
+        head += 1;
     }
-    let of_nodes = nodes.iter().map(|&v| hops[v as usize]).collect();
-    let reached = hops.iter().map(|&h| h != NO_NODE).collect();
     let predecessors = Predecessors {
-        nodes,
+        nodes: reached.into_nodes(),
+        sources: 1,
         lists,
-        reached,
     };
-    Ok((predecessors, of_nodes))
+    Ok((predecessors, hops))
 }
 
 /// What a step of a depth-first search is (see [`dfs_labeled_edges`]).
@@ -434,14 +461,14 @@ fn dfs(
     let ticker = Ticker::new();
     let n = g.node_count();
     let limit = depth_limit.unwrap_or(n);
-    let mut seen = vec![false; n];
+    let mut reached = Reached::new(n);
     // The nodes on the way from the start, each with its next neighbor's place in its list.
     let mut stack: Vec<(u32, usize)> = Vec::new();
     for start in source.map_or(0..n, |s| s..s + 1) {
-        if std::mem::replace(&mut seen[start], true) {
+        let start = start as u32;
+        if !reached.insert(start) {
             continue;
         }
-        let start = start as u32;
         step(start, start, DfsLabel::Forward);
         stack.push((start, 0));
         while let Some(&mut (parent, ref mut next)) = stack.last_mut() {
@@ -450,7 +477,7 @@ fn dfs(
             let mut deeper = None;
             while let Some(&child) = list.get(*next) {
                 *next += 1;
-                if std::mem::replace(&mut seen[child as usize], true) {
+                if !reached.insert(child) {
                     step(parent, child, DfsLabel::Nontree);
                     continue;
                 }

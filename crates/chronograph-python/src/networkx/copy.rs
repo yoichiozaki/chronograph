@@ -1,43 +1,28 @@
-//! The NetworkX graph that a version keeps for the functions of NetworkX that the backend lacks.
-
-use std::sync::{Arc, PoisonError};
+//! What the backend keeps with a version, such as its NetworkX graph for the functions that the backend lacks.
 
 use chronograph_core as core;
 use core::algorithms::compressed_adjacency;
-use pyo3::intern;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyString};
+use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyString};
 
 use super::Parallel;
 use super::convert::read_dict;
-use crate::attrs::attrs_to_dict;
 use crate::cancel::Objects;
 use crate::{IntoPyResult, PySnapshot};
 
+type Any<'py> = Bound<'py, PyAny>;
 type Dict<'py> = Bound<'py, PyDict>;
 
-/// The object that ``_keep_networkx_graph`` has kept for a version, None if there is none.
+/// The dict in which the backend keeps what it makes of a version, for as long as this object of it is there.
 #[pyfunction]
-fn _kept_networkx_graph(py: Python<'_>, snapshot: PyRef<'_, PySnapshot>) -> Option<Py<PyAny>> {
-    let kept = snapshot.inner.attachment().lock();
-    let kept = kept.unwrap_or_else(PoisonError::into_inner);
-    let graph = kept.as_ref()?.downcast_ref::<Py<PyAny>>()?;
-    Some(graph.clone_ref(py))
+fn _kept<'py>(py: Python<'py>, snapshot: PyRef<'_, PySnapshot>) -> Dict<'py> {
+    // (It is made beforehand, because then any code can run, while others wait here.)
+    let empty = PyDict::new(py).unbind();
+    snapshot.kept.get_or_init(|| empty).bind(py).clone()
 }
 
-/// Keeps an object for a version until the version is gone.
-#[pyfunction]
-fn _keep_networkx_graph(snapshot: PyRef<'_, PySnapshot>, graph: Py<PyAny>) {
-    let kept = snapshot.inner.attachment().lock();
-    let before = kept
-        .unwrap_or_else(PoisonError::into_inner)
-        .replace(Arc::new(graph));
-    // Only now, when the lock is free: the end of an object can run any code.
-    drop(before);
-}
-
-/// Whether a NetworkX graph still is what ``to_networkx`` makes of a version: the same nodes, edges and attributes
-/// in the same order. ``nodes``, ``adj`` and, if it is directed, ``pred`` are its dicts.
+/// Whether a NetworkX graph still is what ``to_networkx`` makes of a version: the same nodes, edges and attributes in
+/// the same order, and of the same types. ``nodes``, ``adj`` and, if it is directed, ``pred`` are its dicts.
 #[pyfunction]
 #[pyo3(signature = (snapshot, nodes, adj, pred = None))]
 fn _is_networkx_graph_of(
@@ -50,16 +35,27 @@ fn _is_networkx_graph_of(
     let (version, objects) = (&snapshot.inner, Objects::default());
     let rows = compressed_adjacency(version);
     let (ids, out, inc) = (rows.ids(), rows.out_view(), rows.in_view());
+    let id = |v: &u32| &*ids[*v as usize];
     let no_attrs = core::Attrs::new();
-    let same = |weight: Option<u64>, attrs: &core::Attrs, data: &Bound<'_, PyAny>| {
-        let expected = attrs_to_dict(py, attrs)?;
-        if let Some(weight) = weight {
-            expected.set_item(intern!(py, "weight"), weight)?;
+    let same = |attrs: &core::Attrs, weight: Option<u64>, data: &Any<'_>| -> PyResult<bool> {
+        // The weight comes behind the attributes.
+        let names = attrs.keys().map(|name| &**name);
+        let Some(values) = in_order(data, names.chain(weight.map(|_| "weight")))? else {
+            return Ok(false);
+        };
+        let mut values = values.iter();
+        for (value, found) in attrs.values().zip(values.by_ref()) {
+            if !is_value(value, found, &objects)? {
+                return Ok(false);
+            }
         }
-        expected.eq(data)
+        Ok(values.next().is_none_or(|last| {
+            let last = last.cast_exact::<PyInt>();
+            last.is_ok_and(|last| last.extract().ok() == weight)
+        }))
     };
 
-    let Some(data) = in_order(nodes, ids.iter())? else {
+    let Some(data) = in_order(nodes, ids.iter().map(|id| &**id))? else {
         return Ok(false);
     };
     let attributed = if version.has_attributes() {
@@ -70,7 +66,7 @@ fn _is_networkx_graph_of(
     for (v, data) in data.iter().enumerate() {
         objects.next(py)?;
         let own = attributed.get(v).map_or(&no_attrs, |own| &*own.1);
-        if !same(None, own, data)? {
+        if !same(own, None, data)? {
             return Ok(false);
         }
     }
@@ -93,12 +89,11 @@ fn _is_networkx_graph_of(
         let place = attrs.binary_search_by(|(a, b, ..)| (a, b).cmp(&(&ids[u], &ids[v])));
         place.map_or(&no_attrs, |place| &*attrs[place].3)
     };
-    let Some(lists) = in_order(adj, ids.iter())? else {
+    let Some(lists) = in_order(adj, ids.iter().map(|id| &**id))? else {
         return Ok(false);
     };
     for (u, list) in lists.iter().enumerate() {
-        let neighbors = out.of(u).iter().map(|&v| &ids[v as usize]);
-        let Some(edges) = in_order_of(list, neighbors)? else {
+        let Some(edges) = in_order(list, out.of(u).iter().map(id))? else {
             return Ok(false);
         };
         for ((edge, k), &v) in edges.iter().zip(out.entries(u)).zip(out.of(u)) {
@@ -106,16 +101,16 @@ fn _is_networkx_graph_of(
             let v = v as usize;
             let equal = if let Some(Parallel { starts, records }) = &parallel {
                 let own = &records[starts[k]..starts[k + 1]];
-                let Some(data) = in_order_of(edge, own.iter().map(|edge| &edge.key))? else {
+                let Some(data) = in_order(edge, own.iter().map(|edge| &*edge.key))? else {
                     return Ok(false);
                 };
                 let mut equal = true;
                 for (own, data) in own.iter().zip(data) {
-                    equal &= same(Some(own.weight), &own.attrs, &data)?;
+                    equal &= same(&own.attrs, Some(own.weight), &data)?;
                 }
                 equal
             } else {
-                same(Some(rows.out_weights()[k]), attrs_of(u, v), edge)?
+                same(attrs_of(u, v), Some(rows.out_weights()[k]), edge)?
             };
             if !equal {
                 return Ok(false);
@@ -125,51 +120,81 @@ fn _is_networkx_graph_of(
     let Some(pred) = pred else {
         return Ok(!version.is_directed());
     };
-    let Some(lists) = in_order(pred, ids.iter())? else {
+    let Some(lists) = in_order(pred, ids.iter().map(|id| &**id))? else {
         return Ok(false);
     };
     for (v, list) in lists.iter().enumerate() {
         objects.next(py)?;
-        let neighbors = inc.of(v).iter().map(|&u| &ids[u as usize]);
-        if in_order_of(list, neighbors)?.is_none() {
+        if in_order(list, inc.of(v).iter().map(id))?.is_none() {
             return Ok(false);
         }
     }
     Ok(true)
 }
 
-/// [`in_order`] for an object that is one of its dicts.
-fn in_order_of<'a, 'py>(
-    dict: &Bound<'py, PyAny>,
-    keys: impl ExactSizeIterator<Item = &'a Arc<str>>,
-) -> PyResult<Option<Vec<Bound<'py, PyAny>>>> {
-    match dict.cast_exact::<PyDict>() {
-        Ok(dict) => in_order(dict, keys),
-        Err(_) => Ok(None),
-    }
-}
-
-/// The values of a dict if its keys are `keys` in this order.
+/// The values of a dict if its keys are `keys` in this order; None for another object, too.
 fn in_order<'a, 'py>(
-    dict: &Dict<'py>,
-    keys: impl ExactSizeIterator<Item = &'a Arc<str>>,
-) -> PyResult<Option<Vec<Bound<'py, PyAny>>>> {
+    dict: &Any<'py>,
+    keys: impl IntoIterator<Item = &'a str>,
+) -> PyResult<Option<Vec<Any<'py>>>> {
+    let Ok(dict) = dict.cast_exact::<PyDict>() else {
+        return Ok(None);
+    };
     let mut entries = Vec::new();
     read_dict(dict, &mut entries)?;
-    if entries.len() != keys.len() {
+    let mut keys = keys.into_iter();
+    let is_next = |(name, _): &(Any<'_>, Any<'_>)| {
+        let name = name.cast_exact::<PyString>().map(|name| name.to_str());
+        keys.next()
+            .is_some_and(|key| matches!(name, Ok(Ok(name)) if name == key))
+    };
+    if !entries.iter().all(is_next) || keys.next().is_some() {
         return Ok(None);
-    }
-    for ((name, _), key) in entries.iter().zip(keys) {
-        match name.cast_exact::<PyString>().map(|name| name.to_str()) {
-            Ok(Ok(name)) if *name == **key => {}
-            _ => return Ok(None),
-        }
     }
     Ok(Some(entries.into_iter().map(|entry| entry.1).collect()))
 }
 
+/// Whether an object is what Python gets for an attribute value: `1` is neither `1.0` nor `True`.
+fn is_value(value: &core::Value, object: &Any<'_>, objects: &Objects) -> PyResult<bool> {
+    objects.next(object.py())?;
+    let each = |(value, object): (&core::Value, Any<'_>)| is_value(value, &object, objects);
+    Ok(match value {
+        core::Value::Null => object.is_none(),
+        core::Value::Bool(x) => {
+            let object = object.cast_exact::<PyBool>();
+            object.is_ok_and(|object| object.is_true() == *x)
+        }
+        core::Value::Int(x) => {
+            let object = object.cast_exact::<PyInt>();
+            object.is_ok_and(|object| object.extract().is_ok_and(|y: i64| y == *x))
+        }
+        core::Value::Float(x) => {
+            let object = object.cast_exact::<PyFloat>();
+            let same = |y: f64| x.to_bits() == y.to_bits() || (x.is_nan() && y.is_nan());
+            object.is_ok_and(|object| same(object.value()))
+        }
+        core::Value::Str(x) => {
+            let object = object.cast_exact::<PyString>();
+            object.is_ok_and(|object| object.to_str().is_ok_and(|y| *y == **x))
+        }
+        core::Value::List(items) => match object.cast_exact::<PyList>() {
+            Ok(list) if list.len() == items.len() => all(items.iter().zip(list.iter()).map(each))?,
+            _ => false,
+        },
+        core::Value::Map(map) => match in_order(object, map.keys().map(|key| &**key))? {
+            Some(values) => all(map.values().zip(values).map(each))?,
+            None => false,
+        },
+    })
+}
+
+fn all(mut answers: impl Iterator<Item = PyResult<bool>>) -> PyResult<bool> {
+    // (The first `false` or the first error.)
+    let end = answers.find(|answer| !matches!(answer, Ok(true)));
+    end.unwrap_or(Ok(true))
+}
+
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(_kept_networkx_graph, m)?)?;
-    m.add_function(wrap_pyfunction!(_keep_networkx_graph, m)?)?;
+    m.add_function(wrap_pyfunction!(_kept, m)?)?;
     m.add_function(wrap_pyfunction!(_is_networkx_graph_of, m)?)
 }

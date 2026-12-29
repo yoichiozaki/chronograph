@@ -79,11 +79,15 @@ Installed next to NetworkX, the package is a [backend](https://yoichiozaki.githu
 247 functions run natively in code that stays as it is, and give what NetworkX gives. A version is a graph for them, too.
 
 ```python
+import chronograph as cg
 import networkx as nx
 
 roads = nx.Graph([("a", "b"), ("b", "c"), ("a", "c"), ("c", "d")])
 assert nx.shortest_path(roads, "a", "d", backend="chronograph") == ["a", "c", "d"]
-assert nx.dijkstra_path(closure, "Tokyo", "Fukuoka") == ["Tokyo", "Osaka", "Fukuoka"]
+
+closed = cg.from_networkx(roads).branch()
+closed.remove_edge("a", "c")
+assert nx.shortest_path(closed.commit("closed"), "a", "d") == ["a", "b", "c", "d"]
 ```
 
 ## What you get

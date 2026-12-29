@@ -92,9 +92,9 @@ pub fn ranked_topological_sort(out: Neighbors<'_>, rank: &[u32]) -> Result<Sorte
 }
 
 /// The longest path of a directed acyclic graph by the sum of its costs: `inc` are the incoming lists
-/// with their costs, `order` a topological order. A path that has a negative cost begins anew. Of several
-/// longest ones it is the one whose last node comes first in `order`, and the same goes for the
-/// neighbors in a list. `None` if `order` leaves out a node or is no topological order. `O(n + m)`.
+/// with their costs, `order` a topological order of all nodes or of its first ones. A path that has a negative
+/// cost begins anew. Of several longest ones it is the one whose last node comes first in `order`, and the same goes
+/// for the neighbors in a list. `None` if a node is not behind all those that lead to it. `O(n + m)`.
 pub fn longest_path<C: Cost>(
     inc: Neighbors<'_>,
     costs: &[C],
@@ -103,12 +103,10 @@ pub fn longest_path<C: Cost>(
     inc.check_costs(costs)?;
     inc.check(order.iter().map(|&v| v as usize))?;
     let ticker = Ticker::new();
-    let n = inc.node_count();
     let zero = C::Sum::default();
     // For every node the length of the longest path that ends there and the node before it, or itself.
-    let mut best: Vec<Option<(C::Sum, u32)>> = vec![None; n];
+    let mut best: Vec<Option<(C::Sum, u32)>> = vec![None; inc.node_count()];
     let mut end: Option<(C::Sum, u32)> = None;
-    let mut placed = 0;
     for &v in order {
         let entries = inc.entries(v as usize);
         read(&ticker, entries.len());
@@ -125,13 +123,10 @@ pub fn longest_path<C: Cost>(
         let own = longest
             .filter(|(length, _)| length.partial_cmp(&zero) != Some(Ordering::Less))
             .unwrap_or((zero, v));
-        placed += usize::from(best[v as usize].replace(own).is_none());
+        best[v as usize] = Some(own);
         if end.is_none_or(|(most, _)| own.0 > most) {
             end = Some((own.0, v));
         }
-    }
-    if placed != n || order.len() != n {
-        return Ok(None);
     }
     let Some((_, mut v)) = end else {
         return Ok(Some(Vec::new()));

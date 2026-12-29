@@ -41,7 +41,9 @@ fn _simrank_similarity(
     let n = version.node_count();
     let found = py
         .compute(|| {
-            let close = |old: f64, new: f64| (old - new).abs() <= absolute + relative * new.abs();
+            let close = |old: f64, new: f64| {
+                old == new || (old - new).abs() <= absolute + relative * new.abs()
+            };
             ordered::simrank(version, importance_factor, max_iterations, weighted, close)
         })
         .py()?;

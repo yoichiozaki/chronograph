@@ -13,7 +13,7 @@ import networkx as nx
 from chronograph._errors import InvalidValueError
 from chronograph._native import _CheapestPaths, _Costs, _Shortest, _SimplePaths
 from chronograph._networkx._graph import Graph
-from chronograph._networkx._offer import VERSION, attribute, missing, offer, whole
+from chronograph._networkx._offer import VERSION, anything, missing, offer, some_node, whole
 
 Path = list[Any]
 
@@ -75,9 +75,9 @@ def all_pairs_shortest_path(G: Graph, cutoff: Any = None) -> Iterator[tuple[Any,
 def predecessor(G: Graph, source: Any, target: Any = None, cutoff: Any = None, return_seen: Any = None) -> Any:
     if source not in G:
         raise nx.NodeNotFound(f"Source {source} not in G")
+    limit = whole(cutoff) if cutoff else None
     # NetworkX looks at a layer before it compares.
-    limit = max(1, math.ceil(cutoff)) if cutoff and cutoff != math.inf else None
-    found, hops = G.lists.hop_predecessors(G.place(source), limit)
+    found, hops = G.lists.hop_predecessors(G.place(source), None if limit is None else max(1, limit))
     if target is None:
         return (found, hops) if return_seen else found
     if target not in found:
@@ -85,7 +85,7 @@ def predecessor(G: Graph, source: Any, target: Any = None, cutoff: Any = None, r
     return (found[target], hops[target]) if return_seen else found[target]
 
 
-@offer()
+@offer(source=some_node, target=some_node)
 def has_path(G: Graph, source: Any, target: Any) -> bool:
     try:
         bidirectional_shortest_path(G, source, target)
@@ -101,7 +101,7 @@ def _contradiction(*message: str) -> ValueError:
     return ValueError(*(message or ("Contradictory paths found:", "negative weights?")))
 
 
-@offer(weight=attribute)
+@offer()
 def multi_source_dijkstra(
     G: Graph, sources: Any, target: Any = None, cutoff: Any = None, weight: Any = "weight"
 ) -> Any:
@@ -138,13 +138,13 @@ def _nearest(G: Graph, costs: _Costs, places: list[int], target: Any, cutoff: An
     return None
 
 
-@offer(weight=attribute)
+@offer()
 def multi_source_dijkstra_path(G: Graph, sources: Any, cutoff: Any = None, weight: Any = "weight") -> dict[Any, Path]:
     paths: dict[Any, Path] = multi_source_dijkstra(G, sources, cutoff=cutoff, weight=weight)[1]
     return paths
 
 
-@offer(weight=attribute)
+@offer()
 def multi_source_dijkstra_path_length(
     G: Graph, sources: Any, cutoff: Any = None, weight: Any = "weight"
 ) -> dict[Any, Any]:
@@ -161,32 +161,32 @@ def _distances(G: Graph, places: list[int], cutoff: Any, costs: _Costs, reverse:
         raise _contradiction() from None
 
 
-@offer(weight=attribute)
+@offer()
 def single_source_dijkstra(
     G: Graph, source: Any, target: Any = None, cutoff: Any = None, weight: Any = "weight"
 ) -> Any:
     return multi_source_dijkstra(G, {source}, target, cutoff, weight)
 
 
-@offer(weight=attribute)
+@offer()
 def single_source_dijkstra_path(G: Graph, source: Any, cutoff: Any = None, weight: Any = "weight") -> dict[Any, Path]:
     return multi_source_dijkstra_path(G, {source}, cutoff, weight)
 
 
-@offer(weight=attribute)
+@offer()
 def single_source_dijkstra_path_length(
     G: Graph, source: Any, cutoff: Any = None, weight: Any = "weight"
 ) -> dict[Any, Any]:
     return multi_source_dijkstra_path_length(G, {source}, cutoff, weight)
 
 
-@offer(weight=attribute)
+@offer()
 def dijkstra_path(G: Graph, source: Any, target: Any, weight: Any = "weight") -> Path:
     path: Path = single_source_dijkstra(G, source, target, weight=weight)[1]
     return path
 
 
-@offer(weight=attribute)
+@offer()
 def dijkstra_path_length(G: Graph, source: Any, target: Any, weight: Any = "weight") -> Any:
     missing([source], G, "Node {} not found in graph")
     if source == target:
@@ -197,7 +197,7 @@ def dijkstra_path_length(G: Graph, source: Any, target: Any, weight: Any = "weig
     return found[0]
 
 
-@offer(weight=attribute)
+@offer()
 def dijkstra_predecessor_and_distance(
     G: Graph, source: Any, cutoff: Any = None, weight: Any = "weight"
 ) -> tuple[dict[Any, list[Any]], dict[Any, Any]]:
@@ -208,7 +208,7 @@ def dijkstra_predecessor_and_distance(
         raise _contradiction() from None
 
 
-@offer(weight=attribute)
+@offer()
 def all_pairs_dijkstra(G: Graph, cutoff: Any = None, weight: Any = "weight") -> Iterator[Any]:
     G.costs(weight)
 
@@ -219,7 +219,7 @@ def all_pairs_dijkstra(G: Graph, cutoff: Any = None, weight: Any = "weight") -> 
     return pairs()
 
 
-@offer(weight=attribute)
+@offer()
 def all_pairs_dijkstra_path(G: Graph, cutoff: Any = None, weight: Any = "weight") -> Iterator[Any]:
     G.costs(weight)
 
@@ -230,7 +230,7 @@ def all_pairs_dijkstra_path(G: Graph, cutoff: Any = None, weight: Any = "weight"
     return pairs()
 
 
-@offer(weight=attribute)
+@offer()
 def all_pairs_dijkstra_path_length(G: Graph, cutoff: Any = None, weight: Any = "weight") -> Iterator[Any]:
     costs = G.costs(weight)
 
@@ -241,7 +241,7 @@ def all_pairs_dijkstra_path_length(G: Graph, cutoff: Any = None, weight: Any = "
     return pairs()
 
 
-@offer(weight=attribute)
+@offer()
 def bidirectional_dijkstra(G: Graph, source: Any, target: Any, weight: Any = "weight") -> tuple[Any, Path]:
     missing([source], G, "Source {} is not in G")
     missing([target], G, "Target {} is not in G")
@@ -263,7 +263,7 @@ def _unbounded() -> nx.NetworkXUnbounded:
     return nx.NetworkXUnbounded("Negative cycle detected.")
 
 
-@offer(weight=attribute)
+@offer()
 def bellman_ford_predecessor_and_distance(
     G: Graph, source: Any, target: Any = None, weight: Any = "weight", heuristic: Any = False
 ) -> tuple[dict[Any, list[Any]], dict[Any, Any]]:
@@ -279,7 +279,7 @@ def bellman_ford_predecessor_and_distance(
     return found, distances
 
 
-@offer(weight=attribute)
+@offer()
 def single_source_bellman_ford(G: Graph, source: Any, target: Any = None, weight: Any = "weight") -> Any:
     if source == target:
         missing([source], G, "Node {} is not found in the graph")
@@ -299,13 +299,13 @@ def single_source_bellman_ford(G: Graph, source: Any, target: Any = None, weight
     return distances[target], paths[target]
 
 
-@offer(weight=attribute)
+@offer()
 def single_source_bellman_ford_path(G: Graph, source: Any, weight: Any = "weight") -> dict[Any, Path]:
     paths: dict[Any, Path] = single_source_bellman_ford(G, source, weight=weight)[1]
     return paths
 
 
-@offer(weight=attribute)
+@offer()
 def single_source_bellman_ford_path_length(G: Graph, source: Any, weight: Any = "weight") -> dict[Any, Any]:
     return _relaxed(G, source, weight)
 
@@ -319,13 +319,13 @@ def _relaxed(G: Graph, source: Any, weight: Any, reverse: bool = False) -> dict[
     return distances
 
 
-@offer(weight=attribute)
+@offer()
 def bellman_ford_path(G: Graph, source: Any, target: Any, weight: Any = "weight") -> Path:
     path: Path = single_source_bellman_ford(G, source, target, weight)[1]
     return path
 
 
-@offer(weight=attribute)
+@offer()
 def bellman_ford_path_length(G: Graph, source: Any, target: Any, weight: Any = "weight") -> Any:
     if source == target:
         missing([source], G, "Node {} not found in graph")
@@ -336,7 +336,7 @@ def bellman_ford_path_length(G: Graph, source: Any, target: Any, weight: Any = "
     return distances[target]
 
 
-@offer(weight=attribute)
+@offer()
 def all_pairs_bellman_ford_path_length(G: Graph, weight: Any = "weight") -> Iterator[Any]:
     G.costs(weight)
 
@@ -347,7 +347,7 @@ def all_pairs_bellman_ford_path_length(G: Graph, weight: Any = "weight") -> Iter
     return pairs()
 
 
-@offer(weight=attribute)
+@offer()
 def all_pairs_bellman_ford_path(G: Graph, weight: Any = "weight") -> Iterator[Any]:
     G.costs(weight)
 
@@ -358,14 +358,14 @@ def all_pairs_bellman_ford_path(G: Graph, weight: Any = "weight") -> Iterator[An
     return pairs()
 
 
-@offer(weight=attribute)
+@offer()
 def negative_edge_cycle(G: Graph, weight: Any = "weight", heuristic: Any = True) -> bool:
     if G.lists.entry_count == 0:
         return False
     return G.lists.has_negative_cycle(G.costs(weight), early=bool(heuristic))
 
 
-@offer(weight=attribute)
+@offer()
 def find_negative_cycle(G: Graph, source: Any, weight: Any = "weight") -> Path:
     costs = G.costs(weight)
     missing([source], G, "Source {} not in G")
@@ -399,7 +399,7 @@ def find_negative_cycle(G: Graph, source: Any, weight: Any = "weight") -> Path:
     raise nx.NetworkXUnbounded("negative cycle detected but not identified")
 
 
-@offer(weight=attribute)
+@offer()
 def johnson(G: Graph, weight: Any = "weight") -> dict[Any, dict[Any, Path]]:
     costs = G.lists.reweighed(G.costs(weight))
     if costs is None:
@@ -418,7 +418,7 @@ def _distance_table() -> defaultdict[Any, Any]:
     return defaultdict(_infinite)
 
 
-@offer(weight=attribute, since=(3, 7))
+@offer(since=(3, 7))
 def floyd_warshall_predecessor_and_distance(
     G: Graph, weight: Any = "weight"
 ) -> tuple[dict[Any, dict[Any, Any]], dict[Any, dict[Any, Any]]]:
@@ -428,7 +428,7 @@ def floyd_warshall_predecessor_and_distance(
     return found
 
 
-@offer(weight=attribute, since=(3, 7))
+@offer(since=(3, 7))
 def floyd_warshall(G: Graph, weight: Any = "weight") -> dict[Any, dict[Any, Any]]:
     return floyd_warshall_predecessor_and_distance(G, weight)[1]
 
@@ -436,7 +436,7 @@ def floyd_warshall(G: Graph, weight: Any = "weight") -> dict[Any, dict[Any, Any]
 # --- A* -----------------------------------------------------------------------------------------------
 
 
-@offer(weight=attribute)
+@offer()
 def astar_path(
     G: Graph, source: Any, target: Any, heuristic: Any = None, weight: Any = "weight", *, cutoff: Any = None
 ) -> Path:
@@ -452,7 +452,7 @@ def astar_path(
     return path
 
 
-@offer(weight=attribute)
+@offer()
 def astar_path_length(
     G: Graph, source: Any, target: Any, heuristic: Any = None, weight: Any = "weight", *, cutoff: Any = None
 ) -> Any:
@@ -471,7 +471,7 @@ def _method(weight: Any, method: Any) -> str:
     return "unweighted" if weight is None else str(method)
 
 
-@offer(weight=attribute)
+@offer()
 def shortest_path(
     G: Graph, source: Any = None, target: Any = None, weight: Any = None, method: Any = "dijkstra"
 ) -> Any:
@@ -510,7 +510,7 @@ def shortest_path(
     return {node: path[::-1] for node, path in found[1].items()}
 
 
-@offer(weight=attribute)
+@offer()
 def shortest_path_length(
     G: Graph, source: Any = None, target: Any = None, weight: Any = None, method: Any = "dijkstra"
 ) -> Any:
@@ -542,7 +542,7 @@ def shortest_path_length(
     return _relaxed(G, target, weight, reverse=True)
 
 
-@offer(weight=attribute)
+@offer()
 def average_shortest_path_length(G: Graph, weight: Any = None, method: Any = None) -> float:
     if method is None:
         method = "unweighted" if weight is None else "dijkstra"
@@ -578,8 +578,10 @@ def average_shortest_path_length(G: Graph, weight: Any = None, method: Any = Non
 # --- all of them --------------------------------------------------------------------------------------
 
 
-def _refuse_repeats(G: Graph, weight: Any) -> None:
-    if VERSION < (3, 7) and weight is not None and (G.costs(weight).zero or G.costs(weight).negative):
+def _check_costs(G: Graph, weight: Any) -> None:
+    """Refuses weights before there is a generator, which cannot do it any more."""
+    costs = G.weights(weight)
+    if VERSION < (3, 7) and costs is not None and (costs.zero or costs.negative):
         raise NotImplementedError("NetworkX before 3.7 repeats paths beside edges whose weight is not greater than 0")
 
 
@@ -606,16 +608,17 @@ def _shortest(G: Graph, source: Any, weight: Any, method: Any) -> _Shortest:
     return found
 
 
-@offer(weight=attribute)
+@offer()
 def all_shortest_paths(
     G: Graph, source: Any, target: Any, weight: Any = None, method: Any = "dijkstra"
 ) -> Iterator[Path]:
-    _refuse_repeats(G, weight)
+    _check_costs(G, weight)
     search = _shortest(G, source, weight, method)
 
     def found() -> Iterator[Path]:
         place = G.find(target)
-        paths = None if place is None else search.paths(place)
+        number = None if place is None else search.number(place)
+        paths = None if number is None else search.paths(number)
         if paths is None:
             raise nx.NetworkXNoPath(f"Target {target} cannot be reached from given sources")
         yield from paths
@@ -623,26 +626,25 @@ def all_shortest_paths(
     return found()
 
 
-@offer(weight=attribute)
+@offer()
 def single_source_all_shortest_paths(
     G: Graph, source: Any, weight: Any = None, method: Any = "dijkstra"
 ) -> Iterator[tuple[Any, list[Path]]]:
-    _refuse_repeats(G, weight)
+    _check_costs(G, weight)
 
     def found() -> Iterator[tuple[Any, list[Path]]]:
         search = _shortest(G, source, weight, method)
-        places = search.places()
-        for node, place in zip(G.lists.nodes(places), places, strict=True):
-            yield node, list(search.paths(place) or ())
+        for number, node in enumerate(G.lists.nodes(search.places())):
+            yield node, list(search.paths(number) or ())
 
     return found()
 
 
-@offer(weight=attribute)
+@offer()
 def all_pairs_all_shortest_paths(
     G: Graph, weight: Any = None, method: Any = "dijkstra"
 ) -> Iterator[tuple[Any, dict[Any, list[Path]]]]:
-    _refuse_repeats(G, weight)
+    _check_costs(G, weight)
 
     def found() -> Iterator[tuple[Any, dict[Any, list[Path]]]]:
         for node in G:
@@ -685,7 +687,7 @@ def _simple(G: Graph, source: Any, target: Any, cutoff: Any) -> _SimplePaths | N
     return _SimplePaths(G.lists, G.place(source), places, whole(cutoff))
 
 
-@offer()
+@offer(target=anything)
 def all_simple_paths(G: Graph, source: Any, target: Any, cutoff: Any = None) -> Iterator[Path]:
     paths = _simple(G, source, target, cutoff)
     if paths is not None:
@@ -693,7 +695,7 @@ def all_simple_paths(G: Graph, source: Any, target: Any, cutoff: Any = None) -> 
             yield path
 
 
-@offer()
+@offer(target=anything)
 def all_simple_edge_paths(G: Graph, source: Any, target: Any, cutoff: Any = None) -> Iterator[list[Any]]:
     keys = G.edge_keys() if G.is_multigraph() else None
 
@@ -708,9 +710,9 @@ def all_simple_edge_paths(G: Graph, source: Any, target: Any, cutoff: Any = None
     return found()
 
 
-@offer(weight=attribute)
+@offer()
 def shortest_simple_paths(G: Graph, source: Any, target: Any, weight: Any = None) -> Iterator[Path]:
-    costs = None if weight is None else G.costs(weight)
+    costs = G.weights(weight)
 
     def found() -> Iterator[Path]:
         missing([source], G, "source node {} not in graph")

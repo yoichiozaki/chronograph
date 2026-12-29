@@ -415,7 +415,7 @@ Versioned knowledge graphs, live queries and exact optimization
   Rust: `chronograph_core::query_history` and `sparql::query_history`. WebAssembly: `query_history`, `sparql_query_history`.
 - **NetworkX runs on Chronograph** ([NetworkX backend](docs/networkx.md); [decision 117](docs/decisions.md);
   [#720](https://github.com/yoichiozaki/chronograph/issues/720)): the package registers itself as the backend
-  `chronograph` of NetworkX 3.6 and 3.7. With `backend="chronograph"` or `NETWORKX_BACKEND_PRIORITY=chronograph`,
+  `chronograph` of NetworkX 3.6 and 3.7. With `backend="chronograph"` or the setting `backend_priority` of NetworkX,
   247 functions of NetworkX (242 of 3.6) run natively in code that stays as it is, and give what NetworkX gives: the
   same types, nodes, order, values and errors. What the backend cannot do in the same way it leaves to NetworkX, and
   says why. A `Snapshot` is a graph for these functions without a conversion, so `nx.pagerank(version)`,

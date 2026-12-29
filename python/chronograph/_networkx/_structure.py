@@ -11,7 +11,7 @@ import networkx as nx
 from chronograph import algorithms as alg
 from chronograph._native import _square_clustering
 from chronograph._networkx._graph import Graph
-from chronograph._networkx._offer import VERSION, absent, attribute, offer, undirected_simple
+from chronograph._networkx._offer import VERSION, absent, anything, as_floats, offer, text, undirected_simple
 
 _LOOPS = "Consider using G.remove_edges_from(nx.selfloop_edges(G))."
 
@@ -39,28 +39,22 @@ def triangles(G: Graph, nodes: Any = None) -> Any:
     return _only(G, nodes, library.dict(alg.triangles(library.snapshot)))
 
 
-def _strengths(G: Graph, weight: Any) -> tuple[Any, bool]:
-    """The graph for a function of the library that calculates with weights as floats, and whether it has any."""
-    if weight is not None and not G.costs(weight).exact:
-        raise NotImplementedError("the function calculates with floats, which do not hold every weight beyond 2**53")
-    library = G.library(weight)
-    return library, library.weighted
-
-
-@offer(weight=attribute, few="nodes")
+@offer(few="nodes")
 def clustering(G: Graph, nodes: Any = None, weight: Any = None) -> Any:
     _simple(G)
-    library, weighted = _strengths(G, weight)
-    if weighted and G.loop_count():
-        raise NotImplementedError("the greatest weight can be that of a self-loop")
-    if weighted and G.costs(weight).zero and not any(G.lists.degrees(G.costs(weight))):
-        raise NotImplementedError("NetworkX divides by the greatest weight, which is 0")
-    values = library.dict(alg.clustering(library.snapshot, weighted=weighted))
+    costs = as_floats(G.weights(weight))
+    if costs is not None:
+        if G.loop_count():
+            raise NotImplementedError("the greatest weight can be that of a self-loop")
+        if costs.zero and not any(G.lists.degrees(costs)):
+            raise NotImplementedError("NetworkX divides by the greatest weight, which is 0")
+    library = G.library(costs)
+    values = library.dict(alg.clustering(library.snapshot, weighted=library.weighted))
     # (Where there are no triangles, NetworkX has the integer 0.)
     return _only(G, nodes, {node: value or 0 for node, value in values.items()})
 
 
-@offer(weight=attribute, few="nodes")
+@offer(few="nodes")
 def average_clustering(G: Graph, nodes: Any = None, weight: Any = None, count_zeros: Any = True) -> float:
     values = clustering(G, nodes, weight)
     if nodes in G:
@@ -136,7 +130,7 @@ def number_of_isolates(G: Graph) -> int:
     return G.lists.degrees().count(0)
 
 
-@offer()
+@offer(n=anything)
 def is_isolate(G: Graph, n: Any) -> bool:
     if n not in G:
         # The degrees of some nodes, which are not 0.
@@ -203,7 +197,7 @@ def is_branching(G: Graph) -> bool:
 def _spanning(algorithm: Any) -> str:
     if algorithm in ("prim", "boruvka", "borůvka"):
         return f"the method {algorithm} takes edges in the order of a set"
-    return ""
+    return text(algorithm)
 
 
 def _spanning_edges(
@@ -226,7 +220,7 @@ def _spanning_edges(
     return edges()
 
 
-@offer(weight=attribute, algorithm=_spanning)
+@offer(algorithm=_spanning)
 def minimum_spanning_edges(
     G: Graph,
     algorithm: Any = "kruskal",
@@ -238,7 +232,7 @@ def minimum_spanning_edges(
     return _spanning_edges(G, False, algorithm, weight, keys, data)
 
 
-@offer(weight=attribute, algorithm=_spanning)
+@offer(algorithm=_spanning)
 def maximum_spanning_edges(
     G: Graph,
     algorithm: Any = "kruskal",
@@ -264,17 +258,17 @@ def _undirected(G: Graph) -> None:
         raise nx.NetworkXNotImplemented("not implemented for directed type")
 
 
-@offer(weight=attribute, algorithm=_spanning)
+@offer(algorithm=_spanning)
 def minimum_spanning_tree(G: Graph, weight: Any = "weight", algorithm: Any = "kruskal", ignore_nan: Any = False) -> Any:
     return _spanning_tree(G, False, weight, algorithm)
 
 
-@offer(weight=attribute, algorithm=_spanning)
+@offer(algorithm=_spanning)
 def maximum_spanning_tree(G: Graph, weight: Any = "weight", algorithm: Any = "kruskal", ignore_nan: Any = False) -> Any:
     return _spanning_tree(G, True, weight, algorithm)
 
 
-@offer(weight=attribute)
+@offer()
 def number_of_spanning_trees(G: Graph, *, root: Any = None, weight: Any = None) -> Any:
     if len(G) == 0:
         raise nx.NetworkXPointlessConcept("Graph G must contain at least one node.")
@@ -285,9 +279,8 @@ def number_of_spanning_trees(G: Graph, *, root: Any = None, weight: Any = None) 
             raise nx.NetworkXError("The node root is not in the graph G.")
     if G.lists.component_count() != 1:
         return 0
-    if weight is not None and not G.costs(weight).exact:
-        raise NotImplementedError("the function calculates with floats, which do not hold every weight beyond 2**53")
-    library = G.library(weight, total=True)
+    costs = as_floats(G.weights(weight))
+    library = G.library(costs, total=True)
     start = library.id(G, root) if G.is_directed() else None
     return alg.number_of_spanning_trees(library.snapshot, root=start, weighted=library.weighted)
 
@@ -574,7 +567,7 @@ else:
         return _same(G1, G2)
 
 
-def _traits(G: Graph, properties: str) -> Iterator[list[tuple[int, ...]]]:
+def _traits(G: Graph, properties: set[Any]) -> Iterator[list[tuple[int, ...]]]:
     """For more and more of the properties what every node has, sorted."""
     columns: list[list[int]] = []
     for name in "dtc":
@@ -594,7 +587,8 @@ def _alike(G1: Graph, G2: Graph, properties: Any) -> bool:
         return False
     if G1.is_directed() or G2.is_directed():
         raise NotImplementedError("the backend has the triangles and cliques of undirected graphs")
-    return all(a == b for a, b in zip(_traits(G1, properties), _traits(G2, properties), strict=True))
+    wanted = set(properties)
+    return all(a == b for a, b in zip(_traits(G1, wanted), _traits(G2, wanted), strict=True))
 
 
 @offer(graphs=2)

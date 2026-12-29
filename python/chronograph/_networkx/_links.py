@@ -11,18 +11,10 @@ import networkx as nx
 
 from chronograph import algorithms as alg
 from chronograph._native import _simrank_similarity
-from chronograph._networkx._graph import MISSING, Graph, Library, Version
-from chronograph._networkx._offer import attribute, offer, unweighted
-
-_INEXACT = "the function calculates with floats, which do not hold every weight beyond 2**53"
-
+from chronograph._networkx._graph import MISSING, Graph, Library
+from chronograph._networkx._offer import absent, as_floats, number, offer, share, whole
 
 # --- missing edges ------------------------------------------------------------------------------------
-
-
-def _twice(ebunch: Any) -> str:
-    """NetworkX goes through the pairs twice, and finds none the second time in an iterator."""
-    return "an iterator can be read only once" if ebunch is not None and iter(ebunch) is ebunch else ""
 
 
 def _non_edges(G: Graph) -> Iterator[tuple[Any, Any]]:
@@ -41,8 +33,8 @@ def _predicted(
     if ebunch is None:
         pairs = _non_edges(G)
     else:
-        for pair in ebunch:
-            for node in pair:
+        for u, v in ebunch:
+            for node in (u, v):
                 if node not in G:
                     raise nx.NodeNotFound(f"Node {node} not in G.")
         pairs = iter(ebunch)
@@ -65,21 +57,19 @@ def _library_scores(G: Graph, function: Callable[..., Any]) -> Callable[[Any, li
     return scores
 
 
-@offer(ebunch=lambda value: _different(value), alpha=lambda value: "" if 0 <= value <= 1 else "alpha is no share")
+def _different(ebunch: Any) -> str:
+    same = ebunch is not None and any(len(pair) == 2 and pair[0] == pair[1] for pair in ebunch)
+    return "a node is no other node" if same else ""
+
+
+@offer(ebunch=_different, alpha=share)
 def common_neighbor_centrality(G: Graph, ebunch: Any = None, alpha: Any = 0.8) -> Iterator[tuple[Any, Any, Any]]:
     def scores(library: Any, pairs: list[tuple[Any, Any]]) -> Iterable[Any]:
         own = [(library.id(G, u), library.id(G, v)) for u, v in pairs]
-        found = [score for _, _, score in alg.common_neighbor_centrality(library.snapshot, own, alpha=alpha)]
+        found = [score for _, _, score in alg.common_neighbor_centrality(library.snapshot, own, alpha=float(alpha))]
         return [round(score) for score in found] if alpha == 1 else found
 
     return _predicted(G, ebunch, scores)
-
-
-def _different(ebunch: Any) -> str:
-    if reason := _twice(ebunch):
-        return reason
-    same = ebunch is not None and any(len(pair) == 2 and pair[0] == pair[1] for pair in ebunch)
-    return "a node is no other node" if same else ""
 
 
 @offer(ebunch=_different)
@@ -102,7 +92,7 @@ def jaccard_coefficient(G: Graph, ebunch: Any = None) -> Iterator[tuple[Any, Any
     return _predicted(G, ebunch, scores)
 
 
-@offer(ebunch=_twice)
+@offer()
 def preferential_attachment(G: Graph, ebunch: Any = None) -> Iterator[tuple[Any, Any, Any]]:
     degrees = G.lists.degrees()
     return _predicted(G, ebunch, lambda _, pairs: [degrees[G.place(u)] * degrees[G.place(v)] for u, v in pairs])
@@ -154,7 +144,12 @@ def reciprocity(G: Graph, nodes: Any = None) -> Any:
     return {G.nodes[place]: share(place) for place in G.bunch(nodes)}
 
 
-@offer(normalized=lambda value: "random graphs scale the result" if value else "")
+def _seed(value: Any) -> str:
+    nx.utils.create_py_random_state(value)
+    return ""
+
+
+@offer(normalized=lambda value: "random graphs scale the result" if value else "", seed=_seed)
 def rich_club_coefficient(
     G: Graph, normalized: Any = True, Q: Any = 100, seed: Any = None, *, n_samples: Any = 1
 ) -> dict[int, float]:
@@ -169,6 +164,14 @@ def rich_club_coefficient(
 # no result to give.
 
 
+def _positive(G: Graph, weight: Any) -> Library:
+    """The graph with weights that have to be greater than 0."""
+    costs = as_floats(G.weights(weight))
+    if costs is not None and costs.zero:
+        raise NotImplementedError("the weights must be greater than 0")
+    return G.library(costs)
+
+
 def _holes(G: Graph, nodes: Any, weight: Any, function: Callable[..., dict[str, float]]) -> dict[Any, float]:
     if nodes is not None:
         raise NotImplementedError("NetworkX has another method for some nodes")
@@ -176,15 +179,11 @@ def _holes(G: Graph, nodes: Any, weight: Any, function: Callable[..., dict[str, 
         raise NotImplementedError("the library has the measure for simple graphs without self-loops")
     if len(G) == 0:
         raise NotImplementedError("NetworkX has two methods, whose results differ for a graph without nodes")
-    if weight is not None:
-        costs = G.costs(weight)
-        if not costs.exact or costs.zero:
-            raise NotImplementedError("the weights must be greater than 0 and exact as floats")
-    library = G.library(weight)
+    library = _positive(G, weight)
     return library.dict(function(library.snapshot, weighted=library.weighted))
 
 
-@offer(weight=attribute)
+@offer()
 def constraint(G: Graph, nodes: Any = None, weight: Any = None) -> dict[Any, float]:
     if G.is_directed():
         out, inc = G.lists.degrees(None, "out"), G.lists.degrees(None, "in")
@@ -193,40 +192,38 @@ def constraint(G: Graph, nodes: Any = None, weight: Any = None) -> dict[Any, flo
     return _holes(G, nodes, weight, alg.constraint)
 
 
-@offer(weight=attribute)
+@offer()
 def effective_size(G: Graph, nodes: Any = None, weight: Any = None) -> dict[Any, float]:
     if G.is_directed() or weight is not None:
         raise NotImplementedError("NetworkX has two methods, whose results differ for directed or weighted graphs")
     return _holes(G, nodes, weight, alg.effective_size)
 
 
-@offer(weight=attribute)
+@offer()
 def local_constraint(G: Graph, u: Any, v: Any, weight: Any = None) -> float:
     G.neighbor_place(u)
     if v not in G or G.is_multigraph() or G.loop_count():
         raise NotImplementedError("the library has the measure for two nodes of a simple graph without self-loops")
-    if weight is not None and (G.costs(weight).zero or not G.costs(weight).exact):
-        raise NotImplementedError("the weights must be greater than 0 and exact as floats")
+    library = _positive(G, weight)
     place = G.place(u)
     if not G.lists.neighbor_places(place) and not G.lists.neighbor_places(place, True):
         return 0
-    library = G.library(weight)
     return alg.local_constraint(library.snapshot, library.id(G, u), library.id(G, v), weighted=library.weighted)
 
 
 # --- the nearest center -------------------------------------------------------------------------------
 
 
-@offer(weight=attribute)
+@offer()
 def voronoi_cells(G: Graph, center_nodes: Any, weight: Any = "weight") -> dict[Any, set[Any]]:
+    costs = G.costs(weight)
+    if costs.negative:
+        raise NotImplementedError("shortest paths with negative weights lead nowhere")
     if not center_nodes:
         raise ValueError("sources must not be empty")
     for node in center_nodes:
         if node not in G:
             raise nx.NodeNotFound(f"Node {node} not found in graph")
-    costs = G.costs(weight)
-    if costs.negative:
-        raise NotImplementedError("shortest paths with negative weights lead nowhere")
     nearest = G.lists.origins(costs, [G.place(node) for node in center_nodes])
     cells: dict[Any, set[Any]] = {}
     for node, center in nearest.items():
@@ -242,11 +239,10 @@ def voronoi_cells(G: Graph, center_nodes: Any, weight: Any = "weight") -> dict[A
 _HASHES = "The hashes produced for {} due to a bugfix {}(see documentation)."
 
 
-def _refined(
-    G: Graph, edge_attr: Any, node_attr: Any, iterations: Any, function: Callable[..., Any], version: str, **more: Any
-) -> Any:
-    if edge_attr is not None:
-        raise NotImplementedError("the attributes of edges are text in NetworkX")
+def _refined(G: Graph, node_attr: Any, iterations: Any, function: Callable[..., Any], version: str, **more: Any) -> Any:
+    values = [value if value is MISSING else str(value) for value in G.values(node_attr)] if node_attr else []
+    if not all(value is MISSING or value.isascii() for value in values):
+        raise NotImplementedError("NetworkX stops at a label that is not ASCII")
     if G.is_directed():
         track = "to track in and out edges separately " if "3.5" in version and "version" in version else ""
         warnings.warn(_HASHES.format(f"directed graphs changed in {version}", track), UserWarning, stacklevel=4)
@@ -255,31 +251,34 @@ def _refined(
     library = G.library()
     labels = None
     if node_attr:
-        values = G.values(node_attr)
-        for value in values:
-            if value is MISSING:
-                raise KeyError(node_attr)
-        labels = {library.id(G, node): str(value) for node, value in zip(G, values, strict=True)}
-        if not all(label.isascii() for label in labels.values()):
-            raise NotImplementedError("NetworkX stops at a label that is not ASCII")
+        if any(value is MISSING for value in values):
+            raise KeyError(node_attr)
+        labels = {library.id(G, node): value for node, value in zip(G, values, strict=True)}
     else:
         warnings.warn(
             _HASHES.format("graphs without node or edge attributes changed in v3.5", ""), UserWarning, stacklevel=4
         )
-    return library, function(library.snapshot, iterations=iterations, node_labels=labels, **more)
+    return library, function(library.snapshot, iterations=int(iterations), node_labels=labels, **more)
 
 
-@offer()
+def _digest(value: Any) -> str:
+    return "" if type(value) is int and 1 <= value <= 64 else "a digest has from 1 to 64 bytes"
+
+
+_edge_text = absent("NetworkX makes a text of the attributes of edges")
+
+
+@offer(edge_attr=_edge_text, digest_size=_digest)
 def weisfeiler_lehman_graph_hash(
     G: Graph, edge_attr: Any = None, node_attr: Any = None, iterations: Any = 3, digest_size: Any = 16
 ) -> str:
     _, digest = _refined(
-        G, edge_attr, node_attr, iterations, alg.weisfeiler_lehman_graph_hash, "version v3.5", digest_size=digest_size
+        G, node_attr, iterations, alg.weisfeiler_lehman_graph_hash, "version v3.5", digest_size=digest_size
     )
     return str(digest)
 
 
-@offer()
+@offer(edge_attr=_edge_text, digest_size=_digest)
 def weisfeiler_lehman_subgraph_hashes(
     G: Graph,
     edge_attr: Any = None,
@@ -290,7 +289,6 @@ def weisfeiler_lehman_subgraph_hashes(
 ) -> dict[Any, list[str]]:
     library, digests = _refined(
         G,
-        edge_attr,
         node_attr,
         iterations,
         alg.weisfeiler_lehman_subgraph_hashes,
@@ -305,7 +303,12 @@ def weisfeiler_lehman_subgraph_hashes(
 # --- similar nodes ------------------------------------------------------------------------------------
 
 
-@offer(graph=unweighted)
+def _tolerance(value: Any) -> str:
+    # (NumPy has no larger numbers.)
+    return number(value) or ("" if isinstance(value, float) or abs(value) < 1 << 63 else "it must be a number of NumPy")
+
+
+@offer(importance_factor=share, tolerance=_tolerance)
 def simrank_similarity(
     G: Graph,
     source: Any = None,
@@ -339,30 +342,25 @@ def simrank_similarity(
 
 
 def _own_weights(G: Graph) -> Library:
-    """The graph with the weights that a function reads without saying so: those of a version, and those that NetworkX
-    adds up for parallel edges. (Another graph that has any is refused before.)"""
-    if not isinstance(G, Version):
-        return G.library(total=True)
-    if not G.costs("weight").exact:
-        raise NotImplementedError(_INEXACT)
-    return G.library("weight", total=True)
+    """The graph with the weights that a function reads without saying so. Those of parallel edges are added up."""
+    return G.library(as_floats(G.costs("weight")), total=True)
 
 
 # --- communities --------------------------------------------------------------------------------------
 
 
-@offer(cliques=lambda value: "" if value is None else "the library finds the cliques itself")
+@offer(k=number, cliques=absent("the library finds the cliques itself"))
 def k_clique_communities(G: Graph, k: Any, cliques: Any = None) -> Iterator[frozenset[Any]]:
-    def communities() -> Iterator[frozenset[Any]]:
-        if k < 2:
-            raise nx.NetworkXError(f"k={k}, k must be greater than 1.")
-        if G.is_directed():
-            raise nx.NetworkXNotImplemented("not implemented for directed type")
-        library = G.library()
-        for community in alg.k_clique_communities(library.snapshot, k):
-            yield frozenset(library.nodes(community))
-
-    return communities()
+    if k < 2:
+        raise nx.NetworkXError(f"k={k}, k must be greater than 1.")
+    if G.is_directed():
+        raise nx.NetworkXNotImplemented("not implemented for directed type")
+    size = whole(k)
+    if size is None:
+        return
+    library = G.library()
+    for community in alg.k_clique_communities(library.snapshot, size):
+        yield frozenset(library.nodes(community))
 
 
 @offer()
@@ -398,27 +396,35 @@ def greedy_color(G: Graph, strategy: Any = "largest_first", interchange: Any = F
 # --- classes of nodes ---------------------------------------------------------------------------------
 
 
+def _is_label(value: Any) -> bool:
+    """Whether NumPy, which has the labels in NetworkX, gives one back as it was."""
+    if type(value) is int:
+        return -(1 << 63) <= value < 1 << 63
+    return not value.endswith("\0") if type(value) is str else type(value) in (bool, float)
+
+
 def _classes(G: Graph, label_name: Any, function: Callable[..., dict[str, Any]], **more: Any) -> list[Any]:
+    library = _own_weights(G)
     if len(G) == 0:
         raise nx.NetworkXError("Graph has no nodes or edges")
     given = {node: value for node, value in zip(G, G.values(label_name), strict=True) if value is not MISSING}
     if not given:
         raise nx.NetworkXError(f"No node on the input graph is labeled by '{label_name}'.")
-    if len({type(value) for value in given.values()}) > 1 or type(next(iter(given.values()))) not in (int, str, float):
-        raise NotImplementedError("the labels must be of one type, int, float or str")
-    library = _own_weights(G)
+    if len({type(value) for value in given.values()}) > 1 or not all(map(_is_label, given.values())):
+        raise NotImplementedError("the labels must be of one type, bool, int, float or str, as NumPy has them")
     labels = {library.id(G, node): value for node, value in given.items()}
     found = function(library.snapshot, labels, weighted=library.weighted, **more)
     return list(found.values())
 
 
-@offer(graph=unweighted)
+@offer()
 def harmonic_function(G: Graph, max_iter: Any = 30, label_name: Any = "label") -> list[Any]:
-    return _classes(G, label_name, alg.harmonic_function, max_iter=max_iter)
+    return _classes(G, label_name, alg.harmonic_function, max_iter=max(0, int(max_iter)))
 
 
-@offer(graph=unweighted)
+@offer(alpha=share)
 def local_and_global_consistency(
     G: Graph, alpha: Any = 0.99, max_iter: Any = 30, label_name: Any = "label"
 ) -> list[Any]:
-    return _classes(G, label_name, alg.local_and_global_consistency, alpha=alpha, max_iter=max_iter)
+    more = {"alpha": float(alpha), "max_iter": max(0, int(max_iter))}
+    return _classes(G, label_name, alg.local_and_global_consistency, **more)

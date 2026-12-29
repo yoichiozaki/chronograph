@@ -29,9 +29,6 @@ from chronograph._networkx._offer import VERSION, backend
 
 del _centrality, _community, _components, _cycles, _dag, _distance, _flow, _links, _paths, _structure, _traversal
 
-if VERSION < (3, 6):
-    raise ImportError("the backend chronograph needs NetworkX 3.6 or later")
-
 __all__ = ["backend"]
 
 
@@ -54,6 +51,7 @@ def _tell_changes(name: str) -> None:
     known.orig_func = change
 
 
-# (These two have done it since NetworkX 3.7.)
-_tell_changes("remove_node_attributes")
-_tell_changes("remove_edge_attributes")
+if VERSION >= (3, 6):  # Before, the backend offers nothing.
+    # (These two have done it since NetworkX 3.7.)
+    _tell_changes("remove_node_attributes")
+    _tell_changes("remove_edge_attributes")

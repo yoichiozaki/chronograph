@@ -11,12 +11,10 @@ import networkx as nx
 from chronograph import algorithms as alg
 from chronograph._native import _greedy_modularity_communities
 from chronograph._networkx._graph import MISSING, Graph
-from chronograph._networkx._offer import VERSION, attribute, offer
-
-_INEXACT = "the function calculates with floats, which do not hold every weight beyond 2**53"
+from chronograph._networkx._offer import VERSION, as_floats, finite, offer, or_none, text, whole_number
 
 
-@offer()
+@offer(once="communities")
 def is_partition(G: Graph, communities: Any) -> bool:
     if not isinstance(communities, list):
         communities = list(communities)
@@ -24,24 +22,22 @@ def is_partition(G: Graph, communities: Any) -> bool:
     return len(G) == len(nodes) == sum(len(community) for community in communities)
 
 
-@offer(since=(3, 7))
+@offer(once="communities", since=(3, 7))
 def is_cover(G: Graph, communities: Any) -> bool:
     if not isinstance(communities, list):
         communities = list(communities)
     return len({node for community in communities for node in community if node in G}) == len(G)
 
 
-@offer(weight=attribute)
+@offer(once="communities")
 def modularity(G: Graph, communities: Any, weight: Any = "weight", resolution: Any = 1) -> Any:
     from networkx.algorithms.community.quality import NotAPartition
 
+    costs = as_floats(G.weights(weight))
     if not isinstance(communities, list):
         communities = list(communities)
     if not is_partition(G, communities):
         raise NotAPartition(G.title(), communities)
-    costs = None if weight is None else G.costs(weight)
-    if costs is not None and not costs.exact:
-        raise NotImplementedError(_INEXACT)
     directed = G.is_directed()
     out = G.lists.degrees(costs, "out" if directed else "both")
     inc = G.lists.degrees(costs, "in") if directed else out
@@ -112,7 +108,7 @@ def _ranked(G: Graph) -> list[int]:
     raise NotImplementedError("NetworkX compares the nodes, which have no order")
 
 
-@offer(weight=attribute)
+@offer(cutoff=whole_number, best_n=or_none(whole_number), resolution=finite)
 def greedy_modularity_communities(
     G: Graph, weight: Any = None, resolution: Any = 1, cutoff: Any = 1, best_n: Any = None
 ) -> list[Any]:
@@ -130,9 +126,9 @@ def greedy_modularity_communities(
             return [set(G)]
     if G.is_directed():
         raise NotImplementedError("the library has the method for undirected graphs")
-    costs = None if weight is None else G.costs(weight)
-    if costs is not None and (not costs.exact or not any(G.lists.degrees(costs))):
-        raise NotImplementedError(_INEXACT if any(G.lists.degrees(costs)) else "NetworkX divides by the sum of 0")
+    costs = as_floats(G.weights(weight))
+    if costs is not None and not any(G.lists.degrees(costs)):
+        raise NotImplementedError("NetworkX divides by the sum of the weights, which is 0")
     # Of several equal gains NetworkX takes that of the least nodes, so the version has them in their order.
     order = _ranked(G)
     version = G.lists.version(costs, total=True, order=order)
@@ -156,7 +152,7 @@ def _direction(value: Any, allowed: tuple[str, ...], message: str) -> str:
     return "both" if value == "in+out" else str(value)
 
 
-@offer(weight=attribute)
+@offer(source=text, target=text, few="nodes")
 def average_neighbor_degree(
     G: Graph, source: Any = "out", target: Any = "out", nodes: Any = None, weight: Any = None
 ) -> dict[Any, float]:
@@ -170,7 +166,7 @@ def average_neighbor_degree(
         own = other = "both"
     if G.is_multigraph() and weight is not None:
         raise NotImplementedError("NetworkX has no weights of parallel edges here")
-    costs = None if weight is None else G.costs(weight)
+    costs = G.weights(weight)
     degrees = G.lists.degrees(costs, own)
     if nodes in G:
         # NetworkX has one degree for one node, and goes through it.
@@ -183,7 +179,7 @@ def average_neighbor_degree(
     return out
 
 
-@offer(weight=attribute)
+@offer(source=text, target=text, few="nodes")
 def average_degree_connectivity(
     G: Graph, source: Any = "in+out", target: Any = "in+out", nodes: Any = None, weight: Any = None
 ) -> dict[Any, Any]:
@@ -199,7 +195,7 @@ def average_degree_connectivity(
         own = other = side = "both"
     if G.is_multigraph() and weight is not None:
         raise NotImplementedError("NetworkX has no weights of parallel edges here")
-    costs = None if weight is None else G.costs(weight)
+    costs = G.weights(weight)
     degrees = G.lists.degrees(None, own)
     strengths = degrees if costs is None else G.lists.degrees(costs, own)
     sums = G.lists.neighbor_degrees(costs, side, other)
@@ -212,7 +208,7 @@ def average_degree_connectivity(
     return {degree: total if norms[degree] == 0 else total / norms[degree] for degree, total in totals.items()}
 
 
-@offer(weight=attribute)
+@offer()
 def degree_assortativity_coefficient(
     G: Graph, x: Any = "out", y: Any = "in", weight: Any = None, nodes: Any = None
 ) -> float:
@@ -220,25 +216,42 @@ def degree_assortativity_coefficient(
         raise NotImplementedError("NetworkX looks at a part of the graph")
     if G.is_multigraph() or (G.is_directed() and (x not in ("in", "out") or y not in ("in", "out"))):
         raise NotImplementedError("the library has the degrees of simple graphs")
-    if weight is not None and not G.costs(weight).exact:
-        raise NotImplementedError(_INEXACT)
-    library = G.library(weight)
+    costs = as_floats(G.weights(weight))
     if G.lists.entry_count == 0:
         raise NotImplementedError("NetworkX divides 0 by 0")
+    library = G.library(costs)
+    first, second = (G.lists.degrees(costs, kind if G.is_directed() else "both") for kind in (x, y))
+    _check_squares(first + second)
+    if len(_pairs(G, first, second)) == 1:
+        return math.nan
     return _defined(alg.degree_assortativity_coefficient(library.snapshot, x=x, y=y, weighted=library.weighted))
+
+
+def _check_squares(values: list[Any]) -> None:
+    """Refuses numbers whose squares, and the products of these, NumPy does not hold. NetworkX goes on with what is
+    left of them."""
+    most = 3_037_000_499 if all(type(value) is int for value in values) else 1e75
+    if any(abs(value) > most for value in values):
+        raise NotImplementedError("NumPy has no room for the squares of such large numbers")
+
+
+def _pairs(G: Graph, first: list[Any], second: list[Any]) -> set[tuple[Any, Any]]:
+    """The values at the two ends of the edges. If they are the same for all, NetworkX divides 0 by 0."""
+    pairs = {(first[u], second[v]) for u, v, _, _ in G.lists.edges()}
+    return pairs if G.is_directed() else pairs | {(b, a) for a, b in pairs}
 
 
 def _defined(value: float) -> float:
     if not math.isfinite(value):
-        raise NotImplementedError("NetworkX divides by 0, or nearly 0")
+        raise NotImplementedError("NetworkX divides by 0, or by what rounding has made of it")
     return value
 
 
-def _node_values(G: Graph, name: Any) -> dict[Any, Any]:
+def _node_values(G: Graph, name: Any) -> list[Any]:
     values = G.values(name)
     if any(value is MISSING for value in values):
         raise NotImplementedError("a node does not have the attribute")
-    return dict(zip(G, values, strict=True))
+    return values
 
 
 @offer()
@@ -246,10 +259,13 @@ def numeric_assortativity_coefficient(G: Graph, attribute: Any, nodes: Any = Non
     if nodes is not None or G.is_multigraph() or G.lists.entry_count == 0:
         raise NotImplementedError("the library has the values of all nodes of a simple graph with edges")
     values = _node_values(G, attribute)
-    if not all(type(value) in (int, float) for value in values.values()):
+    if not all(type(value) in (int, float) for value in values):
         raise NotImplementedError("the values must be of type int or float")
+    _check_squares(values)
+    if len(_pairs(G, values, values)) == 1:
+        return math.nan
     library = G.library()
-    given = {library.id(G, node): value for node, value in values.items()}
+    given = {library.id(G, node): value for node, value in zip(G, values, strict=True)}
     return _defined(alg.numeric_assortativity_coefficient(library.snapshot, given))
 
 
@@ -258,6 +274,9 @@ def attribute_assortativity_coefficient(G: Graph, attribute: Any, nodes: Any = N
     if nodes is not None or G.is_multigraph() or G.lists.entry_count == 0:
         raise NotImplementedError("the library has the values of all nodes of a simple graph with edges")
     values = _node_values(G, attribute)
+    pairs = _pairs(G, values, values)
+    if len(pairs) == 1 and all(a == b for a, b in pairs):
+        return math.nan
     library = G.library()
-    given = {library.id(G, node): value for node, value in values.items()}
+    given = {library.id(G, node): value for node, value in zip(G, values, strict=True)}
     return _defined(alg.attribute_assortativity_coefficient(library.snapshot, given))

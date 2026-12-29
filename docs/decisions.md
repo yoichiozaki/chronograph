@@ -3606,9 +3606,9 @@ order.
      - **A version needs no wrapper.** The dispatcher of NetworkX asks an argument for `__networkx_backend__`,
        `is_directed()` and `is_multigraph()`, and `Snapshot` has them now. The library keeps the adjacency of a
        version in dense rows for all of its functions, and these are read where they are. For a function that the
-       backend lacks, NetworkX gets a graph that is kept with the version. Functions change their argument for a
-       moment, and what they return can share parts with it, so this graph is compared with the version before it is
-       used again.
+       backend lacks, NetworkX gets a graph that is kept with the Python object of the version, where the garbage
+       collector sees it. Functions change their argument for a moment, and what they return can share parts with it,
+       so this graph is compared with the version before it is used again.
      - **No stale answer.** NetworkX keeps a conversion with the graph and drops it at every change that it knows of.
        Four cases needed care. Views do not learn that their graph has changed, so they are converted at every call.
        `remove_node_attributes` and `remove_edge_attributes` of NetworkX 3.6 do not tell anybody; the backend makes
@@ -3620,7 +3620,7 @@ order.
        and 87.9 ms without (medians of 41 in turn); the package alone takes 0.2 ms.
      - **`should_run` says no where a conversion does not pay.** NetworkX asks when it has the choice
        (`backend_priority`). Every function was timed with graphs of 25, 250 and 2,500 nodes. One that needs more than
-       five calls to make up for the conversion stands in a list: 20 that NetworkX does sooner than any call of a
+       five calls to make up for the conversion stands in a list: 19 that NetworkX does sooner than any call of a
        backend, 18 that are worth it only if the graph is converted already, 43 searches that are worth it from 250
        nodes on, and 5 that NumPy and SciPy do sooner. The first list went by judgment, and had 13.
      - **Tests.** Every offered function is called with and without the backend for random graphs of every kind, as a

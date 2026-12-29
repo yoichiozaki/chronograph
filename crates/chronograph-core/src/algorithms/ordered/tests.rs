@@ -310,14 +310,15 @@ fn breadth_first_searches_find_the_nearest_nodes_first() {
                 .zip(distances)
                 .eq(hops(g, s, None).unwrap())
         );
-        for (v, list) in every.lists.iter().enumerate() {
-            let one_less = away[v].map(|h| h - 1);
+        for (v, away_from) in away.iter().enumerate() {
+            let place = every.place(v);
+            assert_eq!(place.is_some(), away_from.is_some());
+            let one_less = away_from.map(|h| h - 1);
             let expected = every
                 .nodes
                 .iter()
                 .filter(|&&u| case.edges.contains(&(u, v as u32)) && away[u as usize] == one_less);
-            assert!(list.iter().eq(expected));
-            assert_eq!(every.reached[v], away[v].is_some());
+            assert!(place.is_none_or(|place| every.of(place).eq(expected.copied())));
         }
         let t = rng.below(case.n);
         let path = bidirectional_path(g, case.rev(), s, t).unwrap();
@@ -476,8 +477,9 @@ fn shortest_paths_are_the_best_simple_paths<C: Cost>(
                 let near = dijkstra(g, &out, &from, Some(limit), None).unwrap();
                 assert_eq!(near.distance(t), best[t].filter(|&d| d <= limit));
 
-                let paths = ShortestPaths::new(every.clone(), &from, t);
-                assert_eq!(paths.is_some(), best[t].is_some());
+                let place = every.place(t);
+                assert_eq!(place.is_some(), best[t].is_some());
+                let paths = place.map(|place| ShortestPaths::new(every.clone(), place));
                 let all: BTreeSet<Vec<u32>> = paths.into_iter().flatten().collect();
                 let simple = case.simple(s).into_iter().filter(|p| end(p) as usize == t);
                 let shortest = simple.filter(|p| Some(cost_of(&case, &out, p)) == best[t]);
@@ -573,9 +575,9 @@ fn among_equal_distances_the_first_one_found_counts() {
     let case = Case::new(5, true, vec![(0, 3), (0, 1), (0, 2), (1, 4), (3, 4)]);
     let found = dijkstra(case.g(), &[1u64; 5], &[0], None, None).unwrap();
     assert_eq!(found.nodes, [0, 3, 1, 2, 4]);
-    assert_eq!(found.previous[4], 3);
+    assert_eq!(found.previous, [NO_NODE, 0, 0, 0, 1]);
     let (every, _) = dijkstra_all_predecessors(case.g(), &[1u64; 5], 0, None).unwrap();
-    assert_eq!(every.lists[4], [3, 1]);
+    assert_eq!(every.of(4).collect::<Vec<_>>(), [3, 1]);
     assert_eq!(
         hops(case.g(), 0, None).unwrap()[1..4],
         [(3, 1), (1, 1), (2, 1)]
@@ -765,7 +767,8 @@ fn betweenness_counts_the_shortest_paths() {
                 let (every, _) = dijkstra_all_predecessors(g, lengths, s as usize, None).unwrap();
                 let every = Arc::new(every);
                 for &t in everywhere.iter().filter(|&&t| t != s) {
-                    let paths = ShortestPaths::new(every.clone(), &[s], t as usize);
+                    let place = every.place(t as usize);
+                    let paths = place.map(|place| ShortestPaths::new(every.clone(), place));
                     let paths: Vec<Vec<u32>> = paths.into_iter().flatten().collect();
                     let share = 1.0 / paths.len() as f64;
                     for path in &paths {
@@ -971,18 +974,21 @@ fn topological_orders_and_longest_paths() {
             let before = rev.of(v as usize).iter().map(|u| place[u] + 1).max();
             assert_eq!(own, before.unwrap_or(0));
         }
+        sorted += usize::from(complete);
         let (out, inc) = case.costs(|_, _| rng.below(9) as i64 - 3);
-        let longest = longest_path(rev, &inc, &order).unwrap();
-        assert_eq!(longest.is_some(), complete);
-        let Some(longest) = longest else { continue };
-        sorted += 1;
-        let paths = (0..case.n).flat_map(|s| case.simple(s));
-        let most = paths.map(|p| cost_of(&case, &out, &p)).max();
-        assert_eq!(Some(cost_of(&case, &out, &longest)), most);
+        // An order can end before all nodes are in it. Then the path is the longest one between those that are.
+        for order in [&order[..], &order[..order.len() / 2]] {
+            let longest = longest_path(rev, &inc, order).unwrap().unwrap();
+            let paths = (0..case.n).flat_map(|s| case.simple(s));
+            let paths = paths.filter(|p| p.iter().all(|v| order.contains(v)));
+            let most = paths.map(|p| cost_of(&case, &out, &p)).max();
+            let own = (!longest.is_empty()).then(|| cost_of(&case, &out, &longest));
+            assert_eq!(own, most);
+        }
         let backwards: Vec<u32> = order.iter().rev().copied().collect();
         let wrong = longest_path(rev, &inc, &backwards).unwrap();
-        assert_eq!(wrong.is_some(), case.edges.is_empty());
-        assert_eq!(longest_path(rev, &inc, &order[..case.n - 1]).unwrap(), None);
+        let unled = |&v: &u32| rev.of(v as usize).is_empty();
+        assert_eq!(wrong.is_some(), order.iter().all(unled));
     }
     assert!(sorted > 60, "{sorted}");
     let row = Case::new(2, true, vec![(0, 1)]);

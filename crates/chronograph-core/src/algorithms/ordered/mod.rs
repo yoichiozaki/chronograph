@@ -85,6 +85,7 @@ mod library;
 mod matrix;
 mod paths;
 mod power;
+mod reached;
 mod search;
 mod simple;
 mod spanning;

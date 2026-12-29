@@ -182,9 +182,7 @@ impl PyValidator {
 
     #[getter]
     fn snapshot(&self) -> PySnapshot {
-        PySnapshot {
-            inner: self.inner.snapshot().clone(),
-        }
+        PySnapshot::from(self.inner.snapshot().clone())
     }
 
     #[getter]
@@ -240,7 +238,7 @@ impl PyValidator {
         let inner = py
             .compute(move || me.report().to_snapshot("SHACL validation report"))
             .py()?;
-        Ok(PySnapshot { inner })
+        Ok(PySnapshot::from(inner))
     }
 
     fn at(&self, py: Python<'_>, target: PyRef<'_, PySnapshot>) -> PyResult<PyValidator> {

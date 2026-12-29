@@ -27,14 +27,10 @@ def _capacities(G: Graph, s: Any, t: Any, capacity: Any, more: dict[str, Any]) -
         raise nx.NetworkXError("source and sink are the same node")
     if G.is_multigraph():
         raise nx.NetworkXError("MultiGraph and MultiDiGraph not supported (yet).")
-    return G.library(capacity, math.inf)
+    return G.library(G.costs(capacity, math.inf))
 
 
-def _capacity(value: Any) -> str:
-    return "a function for the capacities can only be asked in Python" if callable(value) else ""
-
-
-@offer(flow_func=default_flow, capacity=_capacity)
+@offer(flow_func=default_flow)
 def maximum_flow_value(
     flowG: Graph, _s: Any, _t: Any, capacity: Any = "capacity", flow_func: Any = None, **kwargs: Any
 ) -> int:
@@ -42,7 +38,7 @@ def maximum_flow_value(
     return alg.maximum_flow_value(library.snapshot, library.id(flowG, _s), library.id(flowG, _t))
 
 
-@offer(flow_func=default_flow, capacity=_capacity)
+@offer(flow_func=default_flow)
 def minimum_cut(
     flowG: Graph, _s: Any, _t: Any, capacity: Any = "capacity", flow_func: Any = None, **kwargs: Any
 ) -> tuple[int, tuple[set[Any], set[Any]]]:
@@ -56,7 +52,7 @@ def minimum_cut(
     return value, (set(flowG) - unreachable, unreachable)
 
 
-@offer(flow_func=default_flow, capacity=_capacity)
+@offer(flow_func=default_flow)
 def minimum_cut_value(
     flowG: Graph, _s: Any, _t: Any, capacity: Any = "capacity", flow_func: Any = None, **kwargs: Any
 ) -> int:
@@ -174,7 +170,7 @@ def min_cost_flow_cost(G: Graph, demand: Any = "demand", capacity: Any = "capaci
     demands = [0 if value is MISSING else value for value in G.values(demand)]
     if not all(type(value) is int for value in demands):
         raise NotImplementedError("the demands must be ints")
-    library = G.library(weight, 0)
+    library = G.library(G.costs(weight, 0))
     limits = G.lists.costs_of(G.costs(capacity, math.inf))
     if sum(demands) != 0:
         raise nx.NetworkXUnfeasible("total node demand is not zero")

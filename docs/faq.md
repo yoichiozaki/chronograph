@@ -241,8 +241,8 @@ above `2**64 - 1` raise `LimitExceededError` (an `OverflowError`). `from_network
 node_id=str)` converts non-string NetworkX node labels.
 
 **Do I have to rewrite my NetworkX code?** No. With Chronograph installed next to NetworkX, 247 functions of
-NetworkX run natively when you add `backend="chronograph"` to a call or set
-`NETWORKX_BACKEND_PRIORITY=chronograph` for the whole program. The results are those of NetworkX, your own
+NetworkX run natively when you add `backend="chronograph"` to a call or
+[choose the backend for the whole program](networkx.md#settings). The results are those of NetworkX, your own
 node objects and the order included. And a snapshot can stand in the place of a graph
 ([NetworkX backend](networkx.md)).
 

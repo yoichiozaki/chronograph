@@ -37,6 +37,8 @@ pub(crate) struct Lists {
     sides: Sides,
     parallel: Option<Parallel>,
     opposite: OnceLock<Vec<usize>>,
+    loops: OnceLock<usize>,
+    spread: OnceLock<NeighborLists>,
 }
 
 /// The parallel edges of a multigraph.
@@ -89,6 +91,26 @@ impl Lists {
     fn parallel_at(&self, entry: usize) -> usize {
         self.starts()
             .map_or(1, |starts| starts[entry + 1] - starts[entry])
+    }
+
+    /// The outgoing lists with an entry for every parallel edge.
+    fn each_edge(&self) -> core::Result<Neighbors<'_>> {
+        let g = self.out();
+        let Some(starts) = self.starts() else {
+            return Ok(g);
+        };
+        if let Some(known) = self.spread.get() {
+            return Ok(known.view());
+        }
+        let (mut offsets, mut to) = (vec![0], Vec::with_capacity(starts[starts.len() - 1]));
+        for v in 0..g.node_count() {
+            for (&w, k) in g.of(v).iter().zip(g.entries(v)) {
+                to.extend(std::iter::repeat_n(w, self.parallel_at(k)));
+            }
+            offsets.push(to.len());
+        }
+        let made = NeighborLists::new(offsets, to)?;
+        Ok(self.spread.get_or_init(|| made).view())
     }
 
     /// For every incoming entry the outgoing one of the same edge.
@@ -219,6 +241,7 @@ fn number(py: Python<'_>, x: Total) -> PyResult<Bound<'_, PyAny>> {
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Lists>()?;
+    m.add_class::<costs::Attribute>()?;
     m.add_class::<costs::Costs>()?;
     m.add_class::<lazy::Shortest>()?;
     m.add_class::<lazy::ShortestPaths>()?;

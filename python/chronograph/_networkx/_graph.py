@@ -8,7 +8,7 @@ from typing import Any
 
 import networkx as nx
 
-from chronograph._native import Snapshot, _Costs, _Lists
+from chronograph._native import Snapshot, _Attribute, _Costs, _kept, _Lists
 
 #: What stands for the value of an attribute that a node does not have.
 MISSING: Any = object()
@@ -18,15 +18,22 @@ class Graph:
     """What the functions of the backend take for ``G``.
 
     Its nodes have places, from 0 on in the order of the graph. ``lists`` has the neighbors of each in their
-    order, and the native functions that go through them.
+    order, and the native functions that go through them. ``columns`` and ``libraries`` keep what has been asked for.
     """
 
-    __slots__ = ("lists",)
+    __slots__ = ("_columns", "_libraries", "lists")
     #: By this, NetworkX knows whose graph it has.
     __networkx_backend__ = "chronograph"
 
-    def __init__(self, lists: _Lists) -> None:
+    def __init__(
+        self,
+        lists: _Lists,
+        columns: dict[Any, _Attribute] | None = None,
+        libraries: dict[tuple[_Costs | None, bool], Library] | None = None,
+    ) -> None:
         self.lists = lists
+        self._columns: dict[Any, _Attribute] = {} if columns is None else columns
+        self._libraries: dict[tuple[_Costs | None, bool], Library] = {} if libraries is None else libraries
 
     @property
     def nodes(self) -> list[Any]:
@@ -38,13 +45,27 @@ class Graph:
         raise NotImplementedError
 
     def costs(self, attribute: Any, default: Any = 1) -> _Costs:
-        """The costs of the edges in an attribute, ``default`` without it, or 1 for None. ``NotImplementedError``
-        if there is a value among them that is no int or float."""
+        """The costs of the edges in an attribute, ``default`` without it. ``NotImplementedError`` if there is a
+        value among them that is no int or float. None is a name like any other here, as it is for NetworkX."""
+        return self._column(attribute).costs(default)
+
+    def weights(self, attribute: Any) -> _Costs | None:
+        """The same for a function that says what None means: that each edge counts 1. So does None here."""
+        return None if attribute is None else self.costs(attribute)
+
+    def _column(self, attribute: Any) -> _Attribute:
+        """What the edges have in an attribute."""
+        column = self._columns.get(attribute)
+        if column is None:
+            column = self._columns[attribute] = self._read(attribute)
+        return column
+
+    def _read(self, attribute: Any) -> _Attribute:
         raise NotImplementedError
 
     def values(self, attribute: Any) -> list[Any]:
         """The values of an attribute of the nodes, :data:`MISSING` without it."""
-        raise NotImplementedError
+        return [own.get(attribute, MISSING) for own in self.node_data()]
 
     def edge_data(self) -> list[Any]:
         """The attributes of the (parallel) edges by place."""
@@ -64,15 +85,19 @@ class Graph:
 
     def title(self) -> str:
         """What ``str`` says of the graph."""
-        graph = self.empty_graph()
-        named = f" named {graph.name!r}" if graph.name else ""
-        return f"{type(graph).__name__}{named} with {len(self)} nodes and {self.edge_count()} edges"
+        raise NotImplementedError
 
-    def library(self, attribute: Any = None, default: Any = 1, *, total: bool = False) -> Library:
-        """The graph for the functions of :mod:`chronograph.algorithms`, with an attribute as its weights or 1:
+    def library(self, costs: _Costs | None = None, *, total: bool = False) -> Library:
+        """The graph for the functions of :mod:`chronograph.algorithms`, with these costs as its weights or 1:
         those of parallel edges are added up with ``total``, otherwise the least one counts.
         ``NotImplementedError`` if they are no weights of a version."""
-        raise NotImplementedError
+        total = total and self.is_multigraph()
+        library = self._libraries.get((costs, total))
+        if library is None:
+            version = self.lists.version(costs, total=total)
+            library = Library(version, self.nodes, costs is not None or total)
+            self._libraries[costs, total] = library
+        return library
 
     def loop_count(self) -> int:
         """The number of (parallel) self-loops."""
@@ -120,17 +145,22 @@ class Graph:
     def bunch(self, nodes: Any = None) -> list[int]:
         """The places of the nodes that ``G.nbunch_iter(nodes)`` gives: all for None, a single node, or those
         of an iterable that are in the graph, with the same errors."""
+        return list(self.each_of(nodes))
+
+    def each_of(self, nodes: Any) -> Iterator[int]:
+        """The same one after the other: an error comes behind the nodes before it."""
         if nodes is None:
-            return list(range(len(self)))
+            yield from range(len(self))
+            return
         if nodes in self:
-            return [self.place(nodes)]
-        places = []
+            yield self.place(nodes)
+            return
         node = None
         try:
             for node in nodes:
                 place = self.find(node)
                 if place is not None:
-                    places.append(place)
+                    yield place
         except TypeError as err:
             message = str(err)
             if "hashable" in message:
@@ -140,43 +170,38 @@ class Graph:
             if "iter" in message:
                 raise nx.NetworkXError("nbunch is not a node or a sequence of nodes.") from err
             raise
-        return places
 
 
 class Converted(Graph):
-    """A NetworkX graph as it was when it was converted."""
+    """A NetworkX graph as it was when it was converted.
+
+    NetworkX says which attributes a function will ask for, but not always all of them. The others are read from the
+    graph when they are asked for.
+    """
 
     __slots__ = (
         "__weakref__",
         "_attributes",
         "_class",
-        "_columns",
         "_data",
+        "_graph",
         "_keys",
-        "_libraries",
+        "_node_data",
         "_nodes",
         "_places",
         "_values",
     )
 
-    def __init__(
-        self,
-        lists: _Lists,
-        nodes: list[Any],
-        places: dict[Any, int],
-        data: list[Any] | None,
-        keys: list[Any] | None,
-    ) -> None:
+    def __init__(self, graph: Any, *, edge_data: bool, node_data: bool) -> None:
+        self._nodes: list[Any] = list(graph._node)
+        self._places = {node: place for place, node in enumerate(self._nodes)}
+        self._graph = weakref.ref(graph)
+        lists, self._data, self._keys = self._lists_of(graph, edge_data)
         super().__init__(lists)
-        self._nodes = nodes
-        self._places = places
-        self._data = data
-        self._keys = keys
-        self._class: Any = nx.Graph
-        self._attributes: Mapping[Any, Any] = {}
-        self._columns: dict[tuple[Any, Any], _Costs | str] = {}
+        self._node_data: list[Any] | None = list(graph._node.values()) if node_data else None
         self._values: dict[Any, list[Any]] = {}
-        self._libraries: dict[tuple[Any, Any, bool], Library] = {}
+        self._class: Any = type(graph)
+        self._attributes: Mapping[Any, Any] = graph.graph
 
     @staticmethod
     def of(
@@ -187,33 +212,40 @@ class Converted(Graph):
         keep_node_attrs: bool,
     ) -> Converted:
         """Converts ``graph`` with some attributes, or all of them."""
-        nodes = list(graph._node)
-        places = {node: place for place, node in enumerate(nodes)}
-        lists, data, keys = _Lists.of_networkx(
-            nodes,
-            places,
-            graph._adj,
-            graph._pred if graph.is_directed() else None,
-            multigraph=graph.is_multigraph(),
-            data=keep_edge_attrs or bool(edge_attrs),
+        converted = Converted(
+            graph, edge_data=keep_edge_attrs or bool(edge_attrs), node_data=keep_node_attrs or bool(node_attrs)
         )
-        converted = Converted(lists, nodes, places, data, keys)
-        converted._class, converted._attributes = type(graph), graph.graph
-        for attribute, default in (edge_attrs or {}).items():
-            converted._column(attribute, default)
+        for attribute in edge_attrs or ():
+            converted._column(attribute)
+        for attribute in node_attrs or ():
+            converted.values(attribute)
         if not keep_edge_attrs:
             converted._data = None
-        attributes = list(graph._node.values()) if keep_node_attrs or node_attrs else []
-        for attribute in node_attrs or ():
-            converted._values[attribute] = [own.get(attribute, MISSING) for own in attributes]
-        if keep_node_attrs:
-            converted._values[MISSING] = attributes
+        if not keep_node_attrs:
+            converted._node_data = None
         return converted
 
     def __reduce__(self) -> tuple[Any, ...]:
         # NetworkX keeps the conversion in the graph, and so do copies and pickles of the graph. None there
         # means that there is none.
         return type(None), ()
+
+    def _lists_of(self, graph: Any, data: bool) -> tuple[_Lists, list[Any] | None, list[Any] | None]:
+        return _Lists.of_networkx(
+            self._nodes,
+            self._places,
+            graph._adj,
+            graph._pred if graph.is_directed() else None,
+            multigraph=graph.is_multigraph(),
+            data=data,
+        )
+
+    def _original(self) -> Any:
+        """The graph that has been converted, if its nodes are still the same."""
+        graph = self._graph()
+        if graph is None or list(graph._node) != self._nodes:
+            raise NotImplementedError("the graph is no longer the one that was converted")
+        return graph
 
     @property
     def nodes(self) -> list[Any]:
@@ -222,65 +254,56 @@ class Converted(Graph):
     def find(self, node: Any) -> int | None:
         return self._places.get(node)
 
-    def _column(self, attribute: Any, default: Any) -> _Costs | str:
-        column = self._columns.get((attribute, default))
-        if column is None:
-            try:
-                column = self.lists.costs(self.edge_data(), attribute, default)
-            except NotImplementedError as err:
-                column = str(err)
-            self._columns[attribute, default] = column
-        return column
-
-    def costs(self, attribute: Any, default: Any = 1) -> _Costs:
-        if attribute is None:
-            return self.lists.ones()
-        column = self._column(attribute, default)
-        if isinstance(column, str):
-            raise NotImplementedError(column)
-        return column
+    def _read(self, attribute: Any) -> _Attribute:
+        return self.lists.attribute(self.edge_data(), attribute)
 
     def values(self, attribute: Any) -> list[Any]:
         values = self._values.get(attribute)
         if values is None:
-            values = [own.get(attribute, MISSING) for own in self._values[MISSING]]
-            self._values[attribute] = values
+            values = self._values[attribute] = super().values(attribute)
         return values
 
     def edge_data(self) -> list[Any]:
-        if self._data is None:
-            raise NotImplementedError("the graph has been converted without its edge attributes")
-        return self._data
+        if self._data is not None:
+            return self._data
+        lists, data, _ = self._lists_of(self._original(), True)
+        if data is None or not lists.same_edges(self.lists):
+            raise NotImplementedError("the graph is no longer the one that was converted")
+        return data
 
     def edge_keys(self) -> list[Any]:
         assert self._keys is not None
         return self._keys
 
     def node_data(self) -> list[Any]:
-        return self._values[MISSING]
+        return list(self._original()._node.values()) if self._node_data is None else self._node_data
 
     def empty_graph(self) -> Any:
         graph = self._class()
         graph.graph.update(self._attributes)
         return graph
 
-    def library(self, attribute: Any = None, default: Any = 1, *, total: bool = False) -> Library:
-        library = self._libraries.get((attribute, default, total))
-        if library is None:
-            library = _made(self, attribute, default, total)
-            self._libraries[attribute, default, total] = library
-        return library
+    def title(self) -> str:
+        return str(self._original())
 
 
 class Version(Graph):
     """A version. As a NetworkX graph it is what :func:`~chronograph.to_networkx` makes of it: its nodes are its
-    IDs in their order, and its weights are the attribute ``"weight"`` of its edges."""
+    IDs in their order, and its weights are the attribute ``"weight"`` of its edges.
 
-    __slots__ = ("_nodes", "snapshot")
+    What the backend makes of a version stays with it, unless NetworkX is told to keep nothing.
+    """
+
+    __slots__ = ("_nodes", "_weights", "snapshot")
 
     def __init__(self, snapshot: Snapshot) -> None:
-        super().__init__(_Lists.of_version(snapshot))
+        kept = _kept(snapshot) if nx.config.cache_converted_graphs else {}
+        if "weights" not in kept:
+            lists = _Lists.of_version(snapshot)
+            kept.update(lists=lists, columns={}, libraries={}, weights=lists.version_weights())
+        super().__init__(kept["lists"], kept["columns"], kept["libraries"])
         self.snapshot = snapshot
+        self._weights: _Costs = kept["weights"]
         self._nodes: list[str] | None = None
 
     @property
@@ -300,27 +323,26 @@ class Version(Graph):
         return list(self.snapshot.edges(data=True))
 
     def _check_weight(self) -> None:
-        if self.snapshot.has_attributes and any("weight" in edge[-1] for edge in self._data()):
+        if self.snapshot.has_attributes and not self._column("weight").nowhere:
             raise NotImplementedError("the version has an edge attribute with the name 'weight' beside its weights")
 
     def costs(self, attribute: Any, default: Any = 1) -> _Costs:
-        if attribute is None:
-            return self.lists.ones()
         if attribute == "weight":
             self._check_weight()
-            return self.lists.version_costs(self.snapshot)
-        if not isinstance(attribute, str):
-            raise NotImplementedError("the attributes of a version have names of type str")
-        return self.lists.version_costs(self.snapshot, attribute, default)
+            return self._weights
+        return super().costs(attribute, default)
 
-    def values(self, attribute: Any) -> list[Any]:
-        return [own.get(attribute, MISSING) for _, own in self.snapshot.nodes(data=True)]
+    def _read(self, attribute: Any) -> _Attribute:
+        # (The names of attributes are text.)
+        if isinstance(attribute, str):
+            return self.lists.version_attribute(self.snapshot, attribute)
+        return self.lists.no_attribute()
 
     def edge_data(self) -> list[Any]:
         self._check_weight()
         made = [{**edge[-1], "weight": edge[-2]} for edge in self._data()]
         if not self.is_directed():
-            # Both ends of an edge have it.
+            # Their places are those of the edges as the first of their ends has them.
             data: list[Any] = [None] * self.lists.slot_count
             places = [place for _, _, first, count in self.lists.edges() for place in range(first, first + count)]
             for place, own in zip(places, made, strict=True):
@@ -336,15 +358,16 @@ class Version(Graph):
             return nx.MultiDiGraph() if self.is_directed() else nx.MultiGraph()
         return nx.DiGraph() if self.is_directed() else nx.Graph()
 
+    def title(self) -> str:
+        return f"{type(self.empty_graph()).__name__} with {len(self)} nodes and {self.edge_count()} edges"
+
     def edge_keys(self) -> list[Any]:
         return self.lists.version_keys()
 
-    def library(self, attribute: Any = None, default: Any = 1, *, total: bool = False) -> Library:
-        if attribute == "weight":
-            self._check_weight()
-        if attribute not in (None, "weight") or (total and self.is_multigraph()):
-            return _made(self, attribute, default, total)
-        return Library(self.snapshot, None, attribute is not None)
+    def library(self, costs: _Costs | None = None, *, total: bool = False) -> Library:
+        if (costs is None or costs is self._weights) and not (total and self.is_multigraph()):
+            return Library(self.snapshot, None, costs is not None)
+        return super().library(costs, total=total)
 
 
 class Library:
@@ -386,12 +409,6 @@ class Library:
             return dict(zip(self._nodes, values.values(), strict=True))
         nodes = self._nodes
         return {nodes[int(id)]: value for id, value in values.items()}
-
-
-def _made(G: Graph, attribute: Any, default: Any, total: bool) -> Library:
-    costs = None if attribute is None else G.costs(attribute, default)
-    total = total and G.is_multigraph()
-    return Library(G.lists.version(costs, total=total), G.nodes, attribute is not None or total)
 
 
 #: What a class of graphs must not do in a way of its own, for its adjacency to be read as it is.

@@ -140,6 +140,8 @@ def condensation(G: Graph, scc: Any = None) -> Any:
     for number, part in enumerate(parts):
         members[number] = part
         mapping.update((node, number) for node in part)
+    if not members:
+        raise NotImplementedError("NetworkX has no error for nodes without components")
     C.add_nodes_from(range(len(members)))
     nodes = G.nodes
     edges = ((mapping[nodes[u]], mapping[nodes[v]]) for u, v, _, _ in G.lists.edges())

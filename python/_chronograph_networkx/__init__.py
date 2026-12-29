@@ -5,9 +5,9 @@ backend. So this package is not a part of :mod:`chronograph`, whose import loads
 nothing itself. The backend is :mod:`chronograph._networkx`.
 """
 
-_WHOLE = "weights that are no whole numbers from 0 to 2**64 - 1"
+_WHOLE = "weights that are no whole numbers from 0 to 2**53"
 _POSITIVE = "weights that are no whole numbers from 1 to 2**53"
-_CAPACITY = "edges without a capacity, capacities that are no whole numbers, `flow_func`"
+_CAPACITY = "edges without a capacity, capacities that are no whole numbers from 0 to 2**64 - 1, `flow_func`"
 _LOOPS = "self-loops"
 _MULTI = "multigraphs"
 _DIRECTED = "directed graphs"
@@ -19,7 +19,10 @@ _NO_ZERO = "an edge with the weight 0"
 _EDGELESS = "graphs without edges"
 _NODELESS = "graphs without nodes"
 _SPANNING = "the algorithms `prim` and `boruvka`"
-_PAIRS = "a pair of one node, pairs in an iterator"
+_PAIRS = "a pair of one node"
+_SQUARES = "numbers whose squares NumPy does not hold"
+_ONE_END = "directed graphs with one value at one end of all edges and several at the other"
+_LABELS = "labels of several types or of others than `bool`, `int`, `float` and `str`"
 
 #: The functions that the backend offers by their names in the registry of NetworkX 3.7, in groups, each with what it
 #: leaves to NetworkX.
@@ -107,7 +110,7 @@ GROUPS: dict[str, dict[str, str]] = {
         "number_attracting_components": "",
         "is_attracting_component": "",
         "is_semiconnected": "",
-        "condensation": "",
+        "condensation": "an `scc` without components",
         "biconnected_components": "",
         "biconnected_component_edges": "",
         "is_biconnected": "",
@@ -125,7 +128,9 @@ GROUPS: dict[str, dict[str, str]] = {
         "maximum_flow_value": _CAPACITY,
         "minimum_cut": _CAPACITY,
         "minimum_cut_value": _CAPACITY,
-        "min_cost_flow_cost": "multigraphs, costs, capacities and demands that are no whole numbers, negative costs",
+        "min_cost_flow_cost": (
+            f"{_MULTI}, costs and capacities that are no whole numbers from 0 to 2**64 - 1, demands that are no `int`"
+        ),
     },
     "Directed acyclic graphs": {
         "descendants": "",
@@ -146,14 +151,14 @@ GROUPS: dict[str, dict[str, str]] = {
     },
     "Cycles and walks": {
         "find_cycle": "",
-        "simple_cycles": "a `length_bound` that is no int",
+        "simple_cycles": "",
         "cycle_basis": "",
         "girth": "",
         "is_eulerian": "",
         "is_semieulerian": "",
         "has_eulerian_path": "",
-        "eulerian_circuit": "",
-        "eulerian_path": "",
+        "eulerian_circuit": "a `source` that is no node",
+        "eulerian_path": "a `source` that is no node",
     },
     "Centrality": {
         "degree_centrality": "",
@@ -163,18 +168,17 @@ GROUPS: dict[str, dict[str, str]] = {
         "harmonic_centrality": "negative distances",
         "betweenness_centrality": "negative weights",
         "edge_betweenness_centrality": "negative weights",
-        "betweenness_centrality_subset": "negative weights, sources and targets in an iterator",
-        "edge_betweenness_centrality_subset": "negative weights, self-loops of weight 0, sources and targets in an "
-        "iterator",
-        "eigenvector_centrality": "an `nstart` that lacks nodes",
-        "katz_centrality": "an `nstart` that lacks nodes",
-        "pagerank": "",
-        "hits": "the method `svd`",
+        "betweenness_centrality_subset": "negative weights",
+        "edge_betweenness_centrality_subset": "negative weights, self-loops of weight 0",
+        "eigenvector_centrality": "an `nstart` for other nodes than all, or one that adds up to 0",
+        "katz_centrality": "an `nstart` for other nodes than all",
+        "pagerank": "infinite values for nodes",
+        "hits": "the method `svd`, hubs or authorities that add up to 0",
         "voterank": "",
-        "laplacian_centrality": f"{_DIRECTED}, {_WHOLE}",
+        "laplacian_centrality": f"{_DIRECTED}, {_WHOLE}, {_SQUARES}",
         "subgraph_centrality": f"`normalized=True`, {_NO_ZERO}",
         "estrada_index": _NO_ZERO,
-        "communicability": _NO_ZERO,
+        "communicability": "",
         "communicability_betweenness_centrality": f"graphs of several components, {_NO_ZERO}",
     },
     "Distances and cuts": {
@@ -207,16 +211,16 @@ GROUPS: dict[str, dict[str, str]] = {
     "Triangles, cliques and cores": {
         "triangles": "",
         "transitivity": _DIRECTED,
-        "clustering": f"{_WHOLE}, weights beside self-loops",
-        "average_clustering": f"{_WHOLE}, weights beside self-loops",
+        "clustering": f"{_WHOLE} or are all 0, weights beside self-loops",
+        "average_clustering": f"{_WHOLE} or are all 0, weights beside self-loops",
         "square_clustering": _DIRECTED,
         "generalized_degree": "",
         "triadic_census": f"`nodelist`, {_MULTI}",
         "find_cliques": "",
         "find_cliques_recursive": "",
         "node_clique_number": "`cliques`",
-        "chordal_graph_cliques": f"graphs that are not chordal, {_MULTI}, {_LOOPS}",
-        "chordal_graph_treewidth": _LOOPS,
+        "chordal_graph_cliques": f"graphs that are not chordal, {_DIRECTED}, {_MULTI}, {_LOOPS}",
+        "chordal_graph_treewidth": f"{_LOOPS}, {_NODELESS}",
         "core_number": _DIRECTED,
         "onion_layers": "",
         "rich_club_coefficient": "`normalized=True`",
@@ -237,7 +241,9 @@ GROUPS: dict[str, dict[str, str]] = {
         "partition_quality": "",
         "is_partition": "",
         "is_cover": "",
-        "greedy_modularity_communities": f"{_DIRECTED}, {_WHOLE}, nodes without an order",
+        "greedy_modularity_communities": (
+            f"{_DIRECTED}, {_WHOLE} or are all 0, nodes without an order, an infinite `resolution`"
+        ),
         "label_propagation_communities": f"{_MULTI}, {_LOOPS}",
         "k_clique_communities": "`cliques`",
     },
@@ -245,22 +251,25 @@ GROUPS: dict[str, dict[str, str]] = {
         "resource_allocation_index": _PAIRS,
         "adamic_adar_index": _PAIRS,
         "jaccard_coefficient": _PAIRS,
-        "preferential_attachment": "pairs in an iterator",
+        "preferential_attachment": "",
         "common_neighbor_centrality": f"{_PAIRS}, an `alpha` that is not from 0 to 1",
-        "simrank_similarity": "a graph of NetworkX with weights",
+        "simrank_similarity": f"{_WHOLE}, an `importance_factor` that is not from 0 to 1, no iterations",
         "constraint": f"`nodes`, {_MULTI}, {_LOOPS}, {_NODELESS}, nodes with predecessors only, {_POSITIVE}",
-        "local_constraint": f"{_MULTI}, {_LOOPS}, {_POSITIVE}",
+        "local_constraint": f"{_MULTI}, {_LOOPS}, {_POSITIVE}, a `v` that is no node",
         "effective_size": f"`nodes`, `weight`, {_DIRECTED}, {_MULTI}, {_LOOPS}, {_NODELESS}",
-        "reciprocity": "",
+        "reciprocity": "`nodes` of undirected graphs",
         "overall_reciprocity": "",
         "average_neighbor_degree": "weights of multigraphs",
         "average_degree_connectivity": "weights of multigraphs",
-        "degree_assortativity_coefficient": f"`nodes`, {_MULTI}, {_EDGELESS}, {_WHOLE}",
+        "degree_assortativity_coefficient": f"`nodes`, {_MULTI}, {_EDGELESS}, {_WHOLE}, {_SQUARES}, {_ONE_END}",
         "attribute_assortativity_coefficient": f"`nodes`, {_MULTI}, {_EDGELESS}, nodes without the attribute",
-        "numeric_assortativity_coefficient": f"`nodes`, {_MULTI}, {_EDGELESS}, nodes without the attribute",
+        "numeric_assortativity_coefficient": (
+            f"`nodes`, {_MULTI}, {_EDGELESS}, nodes without the attribute, values that are no `int` or `float`, "
+            f"{_SQUARES}, {_ONE_END}"
+        ),
         "voronoi_cells": "negative weights",
-        "harmonic_function": "a graph of NetworkX with weights, labels of several types",
-        "local_and_global_consistency": "a graph of NetworkX with weights, labels of several types",
+        "harmonic_function": f"{_WHOLE}, {_LABELS}",
+        "local_and_global_consistency": f"{_WHOLE}, {_LABELS}, an `alpha` that is not from 0 to 1",
     },
     "Kinds of graphs": {
         "is_empty": "",
@@ -274,7 +283,7 @@ GROUPS: dict[str, dict[str, str]] = {
         "is_chordal": _LOOPS,
         "is_dominating_set": "",
         "is_tournament": "",
-        "is_reachable": "graphs that are no tournament",
+        "is_reachable": "graphs that are no tournament, what is no node",
         "tournament_is_strongly_connected": "graphs that are no tournament",
         "score_sequence": "",
         "is_bipartite": "",
@@ -305,10 +314,19 @@ _SINCE_3_7 = ("floyd_warshall", "floyd_warshall_predecessor_and_distance", "hits
 _BEFORE_3_7 = {"centroid": "barycenter", "tree_centroid": "centroid"}
 
 
+def version_numbers(version: str) -> tuple[int, ...]:
+    """The first two numbers of a version: 3 and 7 for ``3.7`` and for ``3.7rc1``."""
+    parts = version.split(".")[:2]
+    return tuple(int(part[: len(part) - len(part.lstrip("0123456789"))] or 0) for part in parts)
+
+
 def functions(version: str) -> dict[str, str]:
-    """The functions that the backend offers to a version of NetworkX, each with what it leaves to NetworkX."""
+    """The functions that the backend offers to a version of NetworkX, each with what it leaves to NetworkX. Before
+    NetworkX 3.6, these are none."""
+    if version_numbers(version) < (3, 6):
+        return {}
     offered = {name: note for group in GROUPS.values() for name, note in group.items()}
-    if version.startswith("3.6"):
+    if version_numbers(version) < (3, 7):
         offered = {_BEFORE_3_7.get(name, name): note for name, note in offered.items() if name not in _SINCE_3_7}
     return offered
 

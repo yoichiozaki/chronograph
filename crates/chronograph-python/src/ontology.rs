@@ -71,9 +71,7 @@ impl PyReasoner {
 
     #[getter]
     fn snapshot(&self) -> PySnapshot {
-        PySnapshot {
-            inner: self.inner.snapshot().clone(),
-        }
+        PySnapshot::from(self.inner.snapshot().clone())
     }
 
     #[getter]
@@ -211,7 +209,7 @@ impl PyReasoner {
     fn materialize(&self, py: Python<'_>, message: &str) -> PyResult<PySnapshot> {
         let (me, message) = (self.inner.clone(), message.to_owned());
         let inner = py.compute(move || me.materialize(&message)).py()?;
-        Ok(PySnapshot { inner })
+        Ok(PySnapshot::from(inner))
     }
 
     fn materialize_into(
@@ -224,7 +222,7 @@ impl PyReasoner {
         let inner = py
             .compute(move || me.materialize_into(graph.as_deref(), &message))
             .py()?;
-        Ok(PySnapshot { inner })
+        Ok(PySnapshot::from(inner))
     }
 
     fn at(&self, py: Python<'_>, target: PyRef<'_, PySnapshot>) -> PyResult<PyReasoner> {
@@ -496,12 +494,8 @@ fn _ontology_integrate<'py>(
     report.set_item("unsatisfiable", r.unsatisfiable.clone())?;
     report.set_item("inconsistencies", r.inconsistencies)?;
     Ok((
-        PySnapshot {
-            inner: out.snapshot,
-        },
-        PySnapshot {
-            inner: out.taxonomy,
-        },
+        PySnapshot::from(out.snapshot),
+        PySnapshot::from(out.taxonomy),
         out.correspondences
             .iter()
             .map(correspondence_tuple)
@@ -536,8 +530,8 @@ fn _ontology_generate(
         .with_disjointness(disjointness);
     let pair = py.compute(move || generate_pair(seed, &options)).py()?;
     Ok((
-        PySnapshot { inner: pair.a },
-        PySnapshot { inner: pair.b },
+        PySnapshot::from(pair.a),
+        PySnapshot::from(pair.b),
         pair.reference.iter().map(correspondence_tuple).collect(),
     ))
 }

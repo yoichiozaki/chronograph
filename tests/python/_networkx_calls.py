@@ -8,12 +8,16 @@ from __future__ import annotations
 
 import collections
 import importlib
+import inspect
 import itertools
 import math
 import random
+import re
 import warnings
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
+from fractions import Fraction
+from functools import partial
 from typing import Any
 
 import networkx as nx
@@ -78,8 +82,9 @@ def graph(rng: random.Random, *, directed: bool, multigraph: bool = False, style
             attributes["capacity"] = rng.randint(1, 9)
         G.add_edge(u, v, **attributes)
     G.add_nodes_from(own)
-    for node in own:
+    for i, node in enumerate(own):
         G.nodes[node].update(kind=rng.choice("ab"), value=rng.randint(0, 4), odd=rng.randint(-1, 1), even=0)
+        G.nodes[node].update(any=(True, 1, "x", 2.5)[i % 4], huge=i << 40, accent="\u00e9")
     if len(own) > 1 and rng.random() < 0.7:
         G.nodes[own[0]]["even"], G.nodes[own[1]]["even"] = -2, 2
     if len(own) > 3 and rng.random() < 0.3:
@@ -188,6 +193,15 @@ def shaped(rng: random.Random, G: Any, shape: str, style: str) -> Any:
             return tournament(rng, G)
         case "chordal":
             return chordal(rng, G)
+        case "loop":
+            H = G.copy()
+            for node in list(H)[:1]:
+                H.add_edge(node, node, weight=-1)
+            return H
+        case "loops":
+            H = nx.create_empty_copy(G)
+            H.add_edges_from((node, node, {"weight": weight(rng, style)}) for node in list(H)[:3])
+            return H
         case "euler":
             H = nx.create_empty_copy(G)
             nodes = strong(rng, H, "none")
@@ -220,10 +234,12 @@ SHAPES: dict[str, tuple[str, ...]] = {
     "chordal_graph_cliques": ("chordal",),
     "effective_graph_resistance": ("connected",),
     "find_cycle": ("simple", "tree"),
+    "find_negative_cycle": ("loop", "any"),
     "find_minimal_d_separator": ("acyclic",),
     "is_minimal_d_separator": ("acyclic",),
     "is_reachable": ("tournament",),
     "kemeny_constant": ("connected",),
+    "laplacian_centrality": ("connected", "simple", "any", "loops"),
     "lexicographical_topological_sort": ("acyclic",),
     "local_constraint": ("simple",),
     "min_cost_flow_cost": ("simple", "strong"),
@@ -368,6 +384,84 @@ class Once(list[Any]):
     """An argument that a call gets as an iterator."""
 
 
+class Items:
+    """An iterator that looks like any other one of them."""
+
+    def __init__(self, items: Iterable[Any]):
+        self._items = iter(items)
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, Items)
+
+    def __hash__(self) -> int:
+        return 1
+
+    def __iter__(self) -> Items:
+        return self
+
+    def __next__(self) -> Any:
+        return next(self._items)
+
+    def __repr__(self) -> str:
+        return "<an iterator>"
+
+
+#: Values for any argument, wrong ones for most. Each is made anew for every call.
+STRANGE: dict[str, Callable[[Case], Any]] = {
+    "None": lambda c: None,
+    "True": lambda c: True,
+    "0": lambda c: 0,
+    "2.5": lambda c: 2.5,
+    "nan": lambda c: math.nan,
+    "-inf": lambda c: -math.inf,
+    "2**70": lambda c: 2**70,
+    "text": lambda c: "weight",
+    "nothing": lambda c: [],
+    "a node": lambda c: next(iter(c.G)),
+    "nodes": lambda c: [*list(c.G)[:1], []],
+    "a set": lambda c: set(list(c.G)[:2]),
+    "a fraction": lambda c: Fraction(3, 2),
+    "an iterator": lambda c: Items(list(c.G)[:2]),
+    "a mapping": lambda c: dict.fromkeys(c.G, 1),
+    "a function": lambda c: len,
+}
+
+
+def strange(name: str, kinds: int = 4) -> Iterator[tuple[Any, str, Callable[[], Call]]]:
+    """Calls of a function in which one argument after the other is one of :data:`STRANGE`, for a small graph of so many
+    of the four kinds. A call has to be made anew each time, because it can use up an iterator."""
+    G = nx.Graph()
+    # (0 and 1 are no nodes, so that nothing here is equal to a node without being one.)
+    G.add_nodes_from(range(2, 7), kind="a", value=1, demand=0, label="b")
+    G.add_weighted_edges_from([(2, 3, 2), (3, 4, 1), (2, 4, 4), (4, 5, 1), (5, 6, 2)])
+    nx.set_edge_attributes(G, 3, "capacity")
+    D = nx.DiGraph(list(G.edges(data=True)))
+    D.add_nodes_from(G.nodes(data=True))
+    graphs = [G, D, nx.MultiGraph(G), nx.MultiDiGraph(D)]
+    own = nx.utils.backends._registered_algorithms[name].orig_func
+    parameters = [p.name for p in inspect.signature(own).parameters.values() if p.kind is not p.VAR_KEYWORD]
+    # (A call has its arguments from the second one on: the graph is the first.)
+    for (place, parameter), kind in itertools.product(enumerate(parameters[1:]), range(kinds)):
+        if parameter in ("G2", "FG", "SG"):
+            continue
+        case = Case(graphs[(place + len(name) + kind) % 4], random.Random(3), "whole")
+        args, kwargs = next(iter(CALLS[name](case)), call())
+        if "seed" in parameters:
+            # Without a start, NetworkX draws other nodes each time.
+            kwargs = {"seed": 1, **kwargs}
+        for label, value in STRANGE.items():
+            if label == "2**70" and "iter" in parameter:
+                continue  # NetworkX goes through all of these rounds.
+            yield case.G, f"{parameter} is {label}", partial(_with, case, args, kwargs, place, parameter, value)
+
+
+def _with(case: Case, args: Any, kwargs: Any, place: int, name: str, value: Callable[[Case], Any]) -> Call:
+    """A call with another value for one argument."""
+    if place < len(args):
+        return (*args[:place], value(case), *args[place + 1 :]), kwargs
+    return args, {**kwargs, name: value(case)}
+
+
 Calls = Callable[[Case], Iterable[Call]]
 
 
@@ -387,6 +481,14 @@ def _weights(c: Case) -> list[dict[str, Any]]:
     return [{"weight": "weight"}, c.rng.choice(WEIGHT_ARGUMENTS)]
 
 
+_METHODS = ("bellman-ford", "floyd-warshall", "floyd-warshall-numpy", "other")
+
+
+def _ends(c: Case) -> bool:
+    """Whether the A* method of NetworkX comes to an end: it can go around in a circle of negative weights."""
+    return c.style != "negative" or (c.G.is_directed() and nx.is_directed_acyclic_graph(c.G))
+
+
 CALLS: dict[str, Calls] = {
     # --- traversal
     "bfs_edges": lambda c: [
@@ -398,7 +500,7 @@ CALLS: dict[str, Calls] = {
     "bfs_predecessors": lambda c: [call(c.node(), **limit) for limit in _limits(c, "depth_limit")],
     "bfs_successors": lambda c: [call(c.node(), **limit) for limit in _limits(c, "depth_limit")],
     "bfs_layers": lambda c: [call(c.node()), call(c.some()), call(set(c.some())), call([NOWHERE])],
-    "bfs_labeled_edges": lambda c: [call(c.node()), call(c.some()), call([NOWHERE])],
+    "bfs_labeled_edges": lambda c: [call(c.node()), call(c.some()), call([*c.some(), NOWHERE])],
     "descendants_at_distance": lambda c: [call(c.node(), d) for d in (0, 1, 2, 9, 1.5, -1)],
     "dfs_edges": lambda c: [call(), *(call(c.node(), **limit) for limit in _limits(c, "depth_limit"))],
     "dfs_tree": lambda c: [call(), *(call(c.node(), **limit) for limit in _limits(c, "depth_limit"))],
@@ -476,19 +578,18 @@ CALLS: dict[str, Calls] = {
     "negative_edge_cycle": lambda c: [
         call(**w, **c.rng.choice([{}, {"heuristic": False}])) for w in _weights(c) for _ in range(2)
     ],
-    "find_negative_cycle": lambda c: [call(c.node(), **w) for w in _weights(c)],
+    "find_negative_cycle": lambda c: [call(node, **w) for node in (c.node(), *list(c.G)[:1]) for w in _weights(c)],
     "johnson": lambda c: [call(**w) for w in _weights(c)],
     "floyd_warshall": lambda c: [call(**w) for w in _weights(c)],
     "floyd_warshall_predecessor_and_distance": lambda c: [call(**w) for w in _weights(c)],
     "astar_path": lambda c: [
         call(c.node(), c.node(), c.rng.choice([None, lambda u, v: 0, lambda u, v: 0.05]), **w, **limit)
-        # (NetworkX can go around in a circle of negative weights without an end.)
-        for w in (_weights(c) if c.style != "negative" else ())
+        for w in (_weights(c) if _ends(c) else ())
         for limit in ({}, {"cutoff": c.rng.randint(0, 9)})
     ],
     "astar_path_length": lambda c: [
         call(c.node(), c.node(), c.rng.choice([None, lambda u, v: 0, lambda u, v: 0.05]), **w, **limit)
-        for w in (_weights(c) if c.style != "negative" else ())
+        for w in (_weights(c) if _ends(c) else ())
         for limit in ({}, {"cutoff": c.rng.randint(0, 9)})
     ],
     "shortest_path": lambda c: [
@@ -502,8 +603,7 @@ CALLS: dict[str, Calls] = {
         for ends in ((), (c.node(),), (None, c.node()), (c.node(), c.node()))
     ],
     "average_shortest_path_length": lambda c: [
-        call(**w, **c.rng.choice([{}, {"method": "bellman-ford"}, {"method": "floyd-warshall"}, {"method": "other"}]))
-        for w in ({}, *_weights(c))
+        call(**w, **c.rng.choice([{}, *({"method": method} for method in _METHODS)])) for w in ({}, *_weights(c))
     ],
     # --- all paths
     "all_shortest_paths": lambda c: [
@@ -542,7 +642,7 @@ CALLS: dict[str, Calls] = {
     "number_attracting_components": lambda c: [call()],
     "is_attracting_component": lambda c: [call()],
     "is_semiconnected": lambda c: [call()],
-    "condensation": lambda c: [call()],
+    "condensation": lambda c: [call(), call([[node] for node in c.G]), call([])],
     "biconnected_component_edges": lambda c: [call()],
     "biconnected_components": lambda c: [call()],
     "is_biconnected": lambda c: [call()],
@@ -558,10 +658,13 @@ CALLS: dict[str, Calls] = {
     "topological_sort": lambda c: [call()],
     "lexicographical_topological_sort": lambda c: [call(), call(key=str), call(key=lambda node: -len(str(node)))],
     "is_aperiodic": lambda c: [call()],
-    "dag_longest_path": lambda c: [
-        call(**c.rng.choice([{}, {"weight": "weight", "default_weight": c.rng.choice([0, 2, -1, 0.5])}]))
-        for _ in range(3)
-    ],
+    "dag_longest_path": lambda c: (
+        [
+            call(**c.rng.choice([{}, {"weight": "weight", "default_weight": c.rng.choice([0, 2, -1, 0.5])}]))
+            for _ in range(3)
+        ]
+        + [call(topo_order=c.some(9)), call("weight", 1, Once(c.G))]
+    ),
     "dag_longest_path_length": lambda c: [
         call(**c.rng.choice([{}, {"weight": "weight", "default_weight": c.rng.choice([0, 2, -1, 0.5])}]))
         for _ in range(3)
@@ -607,11 +710,13 @@ CALLS: dict[str, Calls] = {
         call(c.some(4), c.some(4)),
         call(c.part(), c.part(), True, "weight"),
         call(c.some(4), c.some(4), normalized=True),
+        call([], 1),
     ],
     "edge_betweenness_centrality_subset": lambda c: [
         call(c.some(4), c.some(4)),
         call(c.part(), c.part(), True, "weight"),
         call(c.some(4), c.some(4), normalized=True),
+        call([], 1),
     ],
     "pagerank": lambda c: [
         call(),
@@ -621,6 +726,7 @@ CALLS: dict[str, Calls] = {
         call(max_iter=0),
         call(personalization={node: c.rng.randint(0, 3) for node in c.G}),
         call(nstart={node: c.rng.randint(0, 3) for node in c.some(5)}, tol=1e-9, max_iter=1000),
+        call(personalization=dict.fromkeys(c.G, math.inf)),
         call(dangling={node: c.rng.randint(0, 3) for node in c.G}, personalization=dict.fromkeys(c.G, 2)),
     ],
     "eigenvector_centrality": lambda c: [
@@ -628,6 +734,8 @@ CALLS: dict[str, Calls] = {
         call(1000, weight="weight"),
         call(1000, 1e-4, dict(zip(c.G, itertools.count(1)))),
         call(nstart=dict.fromkeys(c.G, 0)),
+        call(nstart=dict(zip(c.G, itertools.cycle((1, -1))))),
+        call(nstart=dict.fromkeys(c.some(5), 1)),
         call(0),
     ],
     "katz_centrality": lambda c: [
@@ -638,6 +746,7 @@ CALLS: dict[str, Calls] = {
         call(0.05, {NOWHERE: 1}),
         call(0.05, max_iter=2),
         call(0.05, nstart=dict(zip(c.G, itertools.count(1)))),
+        call(0.05, nstart=dict.fromkeys(c.some(5), 1)),
     ],
     "hits": lambda c: [
         call(1000),
@@ -647,6 +756,7 @@ CALLS: dict[str, Calls] = {
         call(nstart=dict.fromkeys(c.G, 0)),
         call(0),
         call(2),
+        call(method="svd"),
         call(method="other"),
     ],
     "voterank": lambda c: [call(), call(2), call(0), call(-1), call(99)],
@@ -700,7 +810,10 @@ CALLS: dict[str, Calls] = {
     "global_efficiency": lambda c: [call()],
     "local_efficiency": lambda c: [call()],
     "wiener_index": lambda c: [call(), call("weight")],
-    "resistance_distance": lambda c: [call(c.node(), c.node()) for _ in range(3)] + [call(NOWHERE)],
+    "resistance_distance": lambda c: (
+        [call(c.node(), c.node()) for _ in range(3)]
+        + [call(NOWHERE), call(c.node(), c.node(), "weight"), call(c.node(), c.node(), "weight", False)]
+    ),
     # --- cuts and borders
     "cut_size": lambda c: [call(c.part(), c.part()), call(c.part()), call(c.part(), c.part(), "weight")],
     "volume": lambda c: [call(c.part()), call(c.part(), "weight"), call(c.node())],
@@ -746,7 +859,10 @@ CALLS: dict[str, Calls] = {
             call("kruskal", "capacity"),
             call(keys=False),
             call(data=False),
+            call(data=1),
             call(keys=False, data=False),
+            call("prim"),
+            call("boruvka"),
             call("other"),
             call(weight=None),
         ]
@@ -829,7 +945,7 @@ CALLS: dict[str, Calls] = {
         call(weight="weight"),
         call(c.rng.choice(["in", "out"]), c.rng.choice(["in", "out"])),
     ],
-    "numeric_assortativity_coefficient": lambda c: [call("value"), call("kind"), call("missing")],
+    "numeric_assortativity_coefficient": lambda c: [call("value"), call("kind"), call("huge"), call("missing")],
     "attribute_assortativity_coefficient": lambda c: [call("value"), call("kind"), call("missing")],
     # --- missing edges
     **{
@@ -853,6 +969,7 @@ CALLS: dict[str, Calls] = {
         call(),
         call(node_attr="kind"),
         call(None, "value", 2, 8),
+        call(node_attr="accent"),
         call(iterations=0),
         call(node_attr="missing"),
     ],
@@ -877,6 +994,7 @@ CALLS: dict[str, Calls] = {
     "harmonic_function": lambda c: [
         call(label_name="kind"),
         call(3, "value"),
+        call(label_name="any"),
         call(label_name="missing"),
     ],
     "local_and_global_consistency": lambda c: [
@@ -970,16 +1088,23 @@ CALLS: dict[str, Calls] = {
     "local_node_connectivity": lambda c: [call(c.node(), c.node()) for _ in range(4)],
     "average_node_connectivity": lambda c: [call()],
     "all_pairs_node_connectivity": lambda c: [call(), call(c.some())],
-    # (With floats and negative weights, NetworkX can go on without an end.)
-    "min_cost_flow_cost": lambda c: [
-        call(demand) for demand in ("demand", "even", "odd") if c.style in ("none", "some", "whole", "zero")
-    ],
+    # (With floats and negative costs, NetworkX can go on without an end. Negative capacities are an error.)
+    "min_cost_flow_cost": lambda c: (
+        [*(call(demand) for demand in ("demand", "even", "odd", "any")), call("even", "capacity", "capacity")]
+        if c.style in ("none", "some", "whole", "zero")
+        else [call(capacity="weight", weight="capacity")] * (min(_values(c), default=0) < 0)
+    ),
 }
 
 
 if "tree_centroid" not in nx.utils.backends._registered_algorithms:
     # Before NetworkX 3.7, the name was that of the function for trees.
     CALLS["centroid"], SHAPES["centroid"] = CALLS["tree_centroid"], SHAPES["tree_centroid"]
+
+
+def _values(c: Case) -> list[Any]:
+    """The weights of the edges."""
+    return [own.get("weight", 1) for _, _, own in c.G.edges(data=True)]
 
 
 def _top(c: Case) -> list[Any]:
@@ -1066,6 +1191,128 @@ def in_any_order(name: str, value: Any, directed: bool) -> Any:
     return value
 
 
+#: Why the backend refuses a call, and which words of the page say so in the row of the function.
+REFUSALS: dict[str, str] = {
+    "NetworkX compares the nodes, which have no order": "nodes without an order",
+    "NetworkX divides 0 by 0": "graphs without edges",
+    "NetworkX divides 0 by 0 for nodes of different components": "graphs of several components",
+    "NetworkX divides by 0": "up to 0",
+    "NetworkX divides by 0, or by what rounding has made of it": "one value at one end of all edges",
+    "NetworkX divides by the greatest weight, which is 0": "or are all 0",
+    "NetworkX divides by the sum of the weights, which is 0": "or are all 0",
+    "NetworkX fails on this self-loop": "a self-loop of negative weight",
+    "NetworkX has a flow from a node to itself": "a node with itself",
+    "NetworkX has another method for some nodes": "`nodes`",
+    "NetworkX has no error for a search without iterations": "no iterations",
+    "NetworkX has no error for a source that is no node": "a `source` that is no node",
+    "NetworkX has no error for nodes without components": "an `scc` without components",
+    "NetworkX has no error for something that is no node": "what is no node",
+    "NetworkX has no weights of parallel edges here": "weights of multigraphs",
+    "NetworkX has the degree of a single node": "a single node",
+    "NetworkX has two methods, whose results differ for a graph without nodes": "graphs without nodes",
+    "NetworkX has two methods, whose results differ for directed or weighted graphs": "`weight`, directed graphs",
+    "NetworkX has two methods, whose results differ for nodes without successors": "nodes with predecessors only",
+    "NetworkX looks at a part of the graph": "`nodes`",
+    "NetworkX looks at one component after the other": "graphs that are not bipartite",
+    "NetworkX looks at the outgoing edges of a directed graph": "directed graphs",
+    "NetworkX looks for predecessors, which only a directed graph has": "`nodes` of undirected graphs",
+    "NetworkX makes no paths from several sources with negative weights": "negative weights with several sources",
+    "NetworkX stops at a graph without nodes and at some self-loops": "self-loops, graphs without nodes",
+    "NetworkX stops at a label that is not ASCII": "labels that are not ASCII",
+    "NetworkX stops at some self-loops": "self-loops",
+    "NetworkX stops at the keys of parallel edges": "multigraphs",
+    "NumPy has no room for the squares of such large numbers": "numbers whose squares NumPy does not hold",
+    "a node does not have the attribute": "nodes without the attribute",
+    "a self-loop makes a node its own neighbor": "multigraphs, self-loops",
+    "algorithm: the method boruvka takes edges in the order of a set": "`prim` and `boruvka`",
+    "algorithm: the method prim takes edges in the order of a set": "`prim` and `boruvka`",
+    "alpha: it must be from 0 to 1": "an `alpha` that is not from 0 to 1",
+    "an edge with the weight 0 is none for NetworkX": "an edge with the weight 0",
+    "attr: the values would have to go to the nodes of the graph": "`attr`",
+    "auxiliary: the network cannot be used again": "`auxiliary`",
+    "cliques: the backend finds the cliques itself": "`cliques`",
+    "cliques: the library finds the cliques itself": "`cliques`",
+    "cutoff: the search does not stop at a cutoff": "`cutoff`",
+    "data: the edges come without their attributes": "`data`",
+    "ebunch: a node is no other node": "a pair of one node",
+    "edge_attr: NetworkX makes a text of the attributes of edges": "`edge_attr`",
+    "edge_match: edges can only be compared in Python": "`edge_match`",
+    "every edge must have a resistance greater than 0": "whole numbers from 1",
+    "flow_func: the algorithm for the flow is not up to the caller": "`flow_func`",
+    "for NetworkX, a self-loop of cost 0 can be a part of shortest paths": "self-loops of weight 0",
+    "for NetworkX, parallel edges and self-loops count for degrees, but not for flows": "parallel edges and self-loops",
+    "importance_factor: it must be from 0 to 1": "an `importance_factor` that is not from 0 to 1",
+    "interchange: the library does not interchange colors": "`interchange`",
+    "keys: the edges come without their keys": "`keys`",
+    "method: the method works with SciPy": "the method `svd`",
+    "node_label: nodes can only be compared in Python": "`node_label`",
+    "node_match: nodes can only be compared in Python": "`node_match`",
+    "normalized: random graphs scale the result": "`normalized=True`",
+    "normalized: the greatest eigenvalue scales the result": "`normalized=True`",
+    "nstart must have a value for every node of the graph and no other": "an `nstart` for other nodes than all",
+    "of parallel edges the longest one counts": "multigraphs",
+    "parallel edges and self-loops count for the degrees that decide who comes first": "multigraphs, self-loops",
+    "parallel edges count for the degrees that decide who comes first": "multigraphs",
+    "residual: the network cannot be used again": "`residual`",
+    "resolution: it must be finite": "an infinite `resolution`",
+    "root: NetworkX looks at another part of the graph with a root": "`root`",
+    "shortest paths with negative weights are not counted": "negative weights",
+    "shortest paths with negative weights lead nowhere": "negative weights",
+    "sort_neighbors: a function that sorts can only be asked in Python": "`sort_neighbors`",
+    "source: NetworkX leaves out nodes of a component with a source": "`source`",
+    "strategy: the strategy goes by the order of sets": "strategies but `largest_first`",
+    "the A* method takes no negative weights": "negative weights",
+    "the Laplacian of a directed graph is another one": "directed graphs",
+    "the backend has the triangles and cliques of undirected graphs": "directed graphs",
+    "the capacities must be ints from 0 on": "costs and capacities that are no whole numbers",
+    "the cores of a directed graph count both directions": "directed graphs",
+    "the demands must be ints": "demands that are no `int`",
+    "the distances cannot be negative": "negative distances",
+    "the distances of all nodes come from one matrix": "the distances of more than one pair",
+    "the function takes whole numbers from 0 on as weights": "that are no whole numbers",
+    "the graph is no tournament": "graphs that are no tournament",
+    "the graph is not chordal, which NetworkX does not always notice": "graphs that are not chordal",
+    "the greatest weight can be that of a self-loop": "weights beside self-loops",
+    "the labels must be of one type, bool, int, float or str, as NumPy has them": "labels of several types",
+    "the library colors undirected graphs": "directed graphs",
+    "the library counts the triads of all nodes of a simple graph": "`nodelist`, multigraphs",
+    "the library has one capacity from a node to another": "multigraphs",
+    "the library has one resistor between two nodes": "multigraphs",
+    "the library has the degrees of simple graphs": "multigraphs",
+    "the library has the measure for simple graphs without self-loops": "multigraphs, self-loops",
+    "the library has the measure for two nodes of a simple graph without self-loops": "a `v` that is no node",
+    "the library has the method for undirected graphs": "directed graphs",
+    "the library has the values of all nodes of a simple graph with edges": "`nodes`, multigraphs, graphs without",
+    "the library has weights that are resistances": "`invert_weight=False`",
+    "the library takes simple graphs without self-loops": "directed graphs, multigraphs, self-loops",
+    "the library takes undirected graphs": "directed graphs",
+    "the method works with NumPy": "the method `floyd-warshall-numpy`",
+    "the values for the nodes must be finite": "infinite values for nodes",
+    "the values must be of type int or float": "values that are no `int` or `float`",
+    "the weights must be greater than 0": "whole numbers from 1",
+    "usebounds: the bounds of usebounds are another method": "`usebounds`",
+    "walk_type: walk_type is for directed graphs": "directed graphs",
+}
+#: What the page says of all functions, among its limits.
+LIMITS_OF_ALL = re.compile(
+    r"the edge attribute .* holds |the function calculates with floats: |\w+: an iterator can be read only once$"
+    r"|\w+: (it must be (a|an) |what cannot be hashed|True and False are no |None is no |a function for the weights )"
+    r"|digest_size: |(TypeError|ValueError): |the version has an edge attribute with the name 'weight' "
+)
+#: What it says there of NetworkX 3.6.
+LIMITS_OF_3_6 = re.compile(
+    r"NetworkX before 3\.7 repeats paths |the method is another one before NetworkX 3\.7"
+    r"|NetworkX has no error for a directed graph beside an undirected one|an edge with the weight 0 is none"
+)
+
+
+def undocumented(reason: str, row: str) -> str:
+    """Why a call has been refused, if the page does not say so in the row of the function or among the limits."""
+    if LIMITS_OF_ALL.match(reason) or (VERSION < (3, 7) and LIMITS_OF_3_6.match(reason)):
+        return ""
+    return "" if REFUSALS.get(reason, "?") in row else reason
+
+
 def public(name: str) -> Callable[..., Any]:
     """The function of NetworkX with a name of its registry, with all that is around it."""
     own: Any = nx.utils.backends._registered_algorithms[name]
@@ -1083,6 +1330,8 @@ class Outcome:
 
     value: Any = None
     iterator: bool = False
+    #: Whether the call itself was over before the error came.
+    returned: bool = False
     error: BaseException | None = None
     warned: list[str] = field(default_factory=list)
 
@@ -1094,6 +1343,7 @@ def outcome(function: Callable[..., Any], *args: Any, **kwargs: Any) -> Outcome:
         warnings.simplefilter("always")
         try:
             out.value = function(*args, **kwargs)
+            out.returned = True
             if isinstance(out.value, Iterator):
                 items, out.value, out.iterator = out.value, [], True
                 for item in items:
@@ -1146,8 +1396,8 @@ def compare(name: str, expected: Outcome, found: Outcome, directed: bool) -> str
         return f"{a!r} (after {expected.value!r}) is not {b!r} (after {found.value!r})"
     if str(a) != str(b):
         return f"the error {a} is not {b}"
-    if expected.iterator != found.iterator:
-        return f"{expected.value!r} is not {found.value!r}: one is an iterator"
+    if expected.iterator != found.iterator or expected.returned != found.returned:
+        return f"{expected.value!r} is not {found.value!r}: one is an iterator, or its error came with the first item"
     if expected.warned != found.warned:
         return f"warnings {expected.warned} != {found.warned}"
     if name not in UNORDERED:

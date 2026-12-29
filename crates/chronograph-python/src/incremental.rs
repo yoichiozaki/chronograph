@@ -86,9 +86,7 @@ impl PyPageRankIndex {
     /// The snapshot the scores describe.
     #[getter]
     fn snapshot(&self) -> PySnapshot {
-        PySnapshot {
-            inner: self.inner.snapshot().clone(),
-        }
+        PySnapshot::from(self.inner.snapshot().clone())
     }
 
     fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<()> {
@@ -165,12 +163,7 @@ impl PyLocalIndex {
     /// The index for ``target`` (any version of the same lineage): the function is called again
     /// only for the nodes within ``radius`` hops of a change.
     fn at(&self, py: Python<'_>, target: PyRef<'_, PySnapshot>) -> PyResult<Self> {
-        let view = Py::new(
-            py,
-            PySnapshot {
-                inner: target.inner.clone(),
-            },
-        )?;
+        let view = Py::new(py, PySnapshot::from(target.inner.clone()))?;
         let value = |_: &core::Snapshot, node: &str| call(&self.function, &view, node);
         let inner = py.compute_attached(|| self.inner.at(&target.inner, value))??;
         Ok(PyLocalIndex {
@@ -254,9 +247,7 @@ impl PyLocalIndex {
     /// The snapshot the values describe.
     #[getter]
     fn snapshot(&self) -> PySnapshot {
-        PySnapshot {
-            inner: self.inner.snapshot().clone(),
-        }
+        PySnapshot::from(self.inner.snapshot().clone())
     }
 
     fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<()> {
@@ -310,12 +301,7 @@ pub(crate) fn local_index(
             crate::type_name(function.bind(py))
         )));
     }
-    let view = Py::new(
-        py,
-        PySnapshot {
-            inner: snapshot.inner.clone(),
-        },
-    )?;
+    let view = Py::new(py, PySnapshot::from(snapshot.inner.clone()))?;
     let value = |_: &core::Snapshot, node: &str| call(&function, &view, node);
     let inner =
         py.compute_attached(|| core::LocalIndex::build(&snapshot.inner, radius, value))??;

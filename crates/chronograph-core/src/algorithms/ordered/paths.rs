@@ -3,6 +3,7 @@
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, VecDeque};
 
+use super::reached::Reached;
 use super::{Cost, NO_NODE, Neighbors, Predecessors, Total, read};
 use crate::cancel::Ticker;
 use crate::error::{Error, Result};
@@ -70,31 +71,32 @@ pub struct Distances<S> {
     pub nodes: Vec<u32>,
     /// Their distances, parallel to `nodes`.
     pub distances: Vec<S>,
-    /// For every node of the graph the one before it on its path, [`NO_NODE`] for sources and for nodes
-    /// that were not reached.
+    /// The place in `nodes` of the one before each on its path, [`NO_NODE`] for sources. Parallel to `nodes`, too.
     pub previous: Vec<u32>,
 }
 
 impl<S: Copy> Distances<S> {
     /// The distance of `v`, if it is known. `O(n)`.
     pub fn distance(&self, v: usize) -> Option<S> {
-        let place = self.nodes.iter().position(|&u| u as usize == v)?;
-        Some(self.distances[place])
+        self.place(v).map(|place| self.distances[place])
     }
 
     /// The path from a source to `v`, if its distance is known. `O(n)`.
     pub fn path(&self, v: usize) -> Option<Vec<u32>> {
-        self.distance(v)?;
-        Some(walk_back(&self.previous, v as u32))
+        let mut path = back(self.place(v)? as u32, |place| self.previous[place]);
+        path.reverse();
+        Some(path.into_iter().map(|p| self.nodes[p as usize]).collect())
+    }
+
+    fn place(&self, v: usize) -> Option<usize> {
+        self.nodes.iter().position(|&u| u as usize == v)
     }
 }
 
-/// The path that ends at `v`, along the nodes that `previous` names.
-fn walk_back(previous: &[u32], v: u32) -> Vec<u32> {
-    let next = |&u: &u32| Some(previous[u as usize]).filter(|&p| p != NO_NODE);
-    let mut path: Vec<u32> = std::iter::successors(Some(v), next).collect();
-    path.reverse();
-    path
+/// `i` and what `before` leads to from there, one after the other, up to [`NO_NODE`].
+fn back(i: u32, before: impl Fn(usize) -> u32) -> Vec<u32> {
+    let next = |&i: &u32| Some(before(i as usize)).filter(|&i| i != NO_NODE);
+    std::iter::successors(Some(i), next).collect()
 }
 
 fn contradiction() -> Error {
@@ -104,7 +106,8 @@ fn contradiction() -> Error {
 /// Shortest paths from the nearest of `sources` by Dijkstra's method: to all nodes with a distance of at
 /// most `cutoff`, or until that of `target` is known. Among equal distances the one that was found first
 /// counts, for the order of the nodes and for the paths. Costs should not be negative: `InvalidArgument` if
-/// a shorter path turns up for a node whose distance is known already. `O((n + m) log n)`.
+/// a shorter path turns up for a node whose distance is known already. `O((n + m) log n)` for the nodes and edges
+/// within `cutoff`.
 pub fn dijkstra<C: Cost>(
     g: Neighbors<'_>,
     costs: &[C],
@@ -112,8 +115,15 @@ pub fn dijkstra<C: Cost>(
     cutoff: Option<C::Sum>,
     target: Option<usize>,
 ) -> Result<Distances<C::Sum>> {
-    let previous = vec![NO_NODE; g.node_count()];
-    let (nodes, distances, previous) = settle(g, costs, sources, cutoff, target, previous)?;
+    let found = settle(g, costs, sources, cutoff, target, false)?;
+    let mut place = vec![NO_NODE; found.nodes.len()];
+    let mut previous = Vec::with_capacity(found.known.len());
+    for (k, &i) in (0..).zip(&found.known) {
+        place[i as usize] = k;
+        let before = found.ways[i as usize].before as usize;
+        previous.push(place.get(before).copied().unwrap_or(NO_NODE));
+    }
+    let (nodes, distances) = found.distances().unzip();
     Ok(Distances {
         nodes,
         distances,
@@ -132,123 +142,122 @@ pub fn dijkstra_all_predecessors<C: Cost>(
     source: usize,
     cutoff: Option<C::Sum>,
 ) -> Result<AllShortest<C::Sum>> {
-    let every = Every {
-        nodes: vec![source as u32],
-        lists: vec![Vec::new(); g.node_count()],
-    };
-    let (nodes, distances, every) = settle(g, costs, &[source as u32], cutoff, None, every)?;
-    let mut reached = vec![false; g.node_count()];
-    for &v in &every.nodes {
-        reached[v as usize] = true;
-    }
+    let found = settle(g, costs, &[source as u32], cutoff, None, true)?;
+    let distances = found.distances().collect();
     let predecessors = Predecessors {
-        nodes: every.nodes,
-        lists: every.lists,
-        reached,
+        nodes: found.nodes,
+        sources: 1,
+        lists: found.lists,
     };
-    Ok((predecessors, nodes.into_iter().zip(distances).collect()))
+    Ok((predecessors, distances))
 }
 
-/// What a search remembers of the ways to a node.
-trait Ways {
-    /// `v` leads to `w` by a shorter way than any before.
-    fn shorter(&mut self, v: u32, w: u32, first: bool);
-    /// `v` leads to `w` by a way as short as the shortest one.
-    fn equal(&mut self, v: u32, w: u32);
+/// The best way to a node that a search knows of so far.
+struct Way<S> {
+    length: S,
+    /// The number of the node before it, [`NO_NODE`] for a source.
+    before: u32,
+    /// Whether there is no shorter one.
+    known: bool,
 }
 
-/// The first shortest one.
-impl Ways for Vec<u32> {
-    fn shorter(&mut self, v: u32, w: u32, _: bool) {
-        self[w as usize] = v;
-    }
-
-    fn equal(&mut self, _: u32, _: u32) {}
-}
-
-/// All shortest ones, and the nodes in the order in which they were found.
-struct Every {
+/// What [`settle`] has found. The nodes have numbers, their places in `nodes`, in the order in which it reached them.
+struct Settled<S> {
     nodes: Vec<u32>,
+    ways: Vec<Way<S>>,
+    /// All of the nodes that lead to each on shortest ways, if they are wanted.
     lists: Vec<Vec<u32>>,
+    /// Those whose distance is known, nearest first.
+    known: Vec<u32>,
 }
 
-impl Ways for Every {
-    fn shorter(&mut self, v: u32, w: u32, first: bool) {
-        if first {
-            self.nodes.push(w);
-        }
-        let list = &mut self.lists[w as usize];
-        list.clear();
-        list.push(v);
-    }
-
-    fn equal(&mut self, v: u32, w: u32) {
-        self.lists[w as usize].push(v);
+impl<S: Copy> Settled<S> {
+    fn distances(&self) -> impl Iterator<Item = (u32, S)> + '_ {
+        let known = self.known.iter().map(|&i| i as usize);
+        known.map(|i| (self.nodes[i], self.ways[i].length))
     }
 }
 
-type Settled<S, W> = (Vec<u32>, Vec<S>, W);
-
-// What a search knows of a node: nothing, a way there, or its distance. (Memory full of zeros costs
-// nothing until it is used, which matters to a search that ends soon.)
-const NEW: u8 = 0;
-const SEEN: u8 = 1;
-const KNOWN: u8 = 2;
-
-fn settle<C: Cost, W: Ways>(
+fn settle<C: Cost>(
     g: Neighbors<'_>,
     costs: &[C],
     sources: &[u32],
     cutoff: Option<C::Sum>,
     target: Option<usize>,
-    mut ways: W,
-) -> Result<Settled<C::Sum, W>> {
+    every: bool,
+) -> Result<Settled<C::Sum>> {
     g.check(sources.iter().map(|&s| s as usize).chain(target))?;
     g.check_costs(costs)?;
     let ticker = Ticker::new();
-    let zero = C::Sum::default();
-    let mut state = vec![NEW; g.node_count()];
-    let mut best = vec![zero; g.node_count()];
+    let mut reached = Reached::new(g.node_count());
+    let (mut ways, mut lists, mut known) = (Vec::new(), Vec::new(), Vec::new());
     let mut queue = Queue::new();
     for &s in sources {
-        state[s as usize] = SEEN;
-        queue.push(zero, s);
+        if reached.insert(s) {
+            let length = C::Sum::default();
+            queue.push(length, ways.len() as u32);
+            ways.push(Way {
+                length,
+                before: NO_NODE,
+                known: false,
+            });
+            lists.extend(every.then(Vec::new));
+        }
     }
-    let (mut nodes, mut distances) = (Vec::new(), Vec::new());
-    while let Some((distance, v)) = queue.pop() {
-        if state[v as usize] == KNOWN {
+    while let Some((distance, i)) = queue.pop() {
+        let way = &mut ways[i as usize];
+        if std::mem::replace(&mut way.known, true) {
             continue;
         }
-        state[v as usize] = KNOWN;
-        best[v as usize] = distance;
-        nodes.push(v);
-        distances.push(distance);
-        if target == Some(v as usize) {
+        way.length = distance;
+        known.push(i);
+        let v = reached.nodes()[i as usize] as usize;
+        if target == Some(v) {
             break;
         }
-        let entries = g.entries(v as usize);
+        let entries = g.entries(v);
         read(&ticker, entries.len());
-        for (&w, &cost) in g.of(v as usize).iter().zip(&costs[entries]) {
+        for (&w, &cost) in g.of(v).iter().zip(&costs[entries]) {
             let there = cost.after(distance);
             if cutoff.is_some_and(|cutoff| there > cutoff) {
                 continue;
             }
-            let known = best[w as usize];
-            match state[w as usize] {
-                KNOWN if there < known => return Err(contradiction()),
-                SEEN | KNOWN if there == known => ways.equal(v, w),
-                KNOWN => {}
-                SEEN if there >= known => {}
-                before => {
-                    ways.shorter(v, w, before == NEW);
-                    state[w as usize] = SEEN;
-                    best[w as usize] = there;
-                    queue.push(there, w);
+            let new = Way {
+                length: there,
+                before: i,
+                known: false,
+            };
+            let Some(j) = reached.number(w) else {
+                reached.insert(w);
+                queue.push(there, ways.len() as u32);
+                ways.push(new);
+                lists.extend(every.then(|| vec![i]));
+                continue;
+            };
+            let way = &mut ways[j];
+            if there == way.length {
+                if every {
+                    lists[j].push(i);
+                }
+            } else if there < way.length {
+                if way.known {
+                    return Err(contradiction());
+                }
+                *way = new;
+                queue.push(there, j as u32);
+                if every {
+                    lists[j].clear();
+                    lists[j].push(i);
                 }
             }
         }
     }
-    Ok((nodes, distances, ways))
+    Ok(Settled {
+        nodes: reached.into_nodes(),
+        ways,
+        lists,
+        known,
+    })
 }
 
 /// A shortest path from `source` to `target` with its cost, or `None`: by Dijkstra's method from both
@@ -288,10 +297,10 @@ pub(super) fn meet_dijkstra<C: Cost>(
     edge: impl Fn(u32, u32) -> bool,
     kept: Kept,
 ) -> Result<Option<(C::Sum, Vec<u32>)>> {
+    /// What one of the searches knows. Nodes have the numbers of `reached`.
     struct Side<S> {
-        state: Vec<u8>,
-        best: Vec<S>,
-        next: Vec<u32>,
+        reached: Reached,
+        ways: Vec<Way<S>>,
         queue: Queue<S, u32>,
     }
     let zero = C::Sum::default();
@@ -302,13 +311,16 @@ pub(super) fn meet_dijkstra<C: Cost>(
     let n = sides[0].0.node_count();
     let mut own = [source, target].map(|end| {
         let mut side = Side {
-            state: vec![NEW; n],
-            best: vec![zero; n],
-            next: vec![NO_NODE; n],
+            reached: Reached::new(n),
+            ways: vec![Way {
+                length: zero,
+                before: NO_NODE,
+                known: false,
+            }],
             queue: Queue::new(),
         };
-        side.state[end as usize] = SEEN;
-        side.queue.push(zero, end);
+        side.reached.insert(end);
+        side.queue.push(zero, 0);
         side
     });
     // The cost of the best path so far, a node on it that both sides have seen, and its neighbors there. The ways
@@ -323,24 +335,32 @@ pub(super) fn meet_dijkstra<C: Cost>(
         } else {
             (second, first)
         };
-        let Some((distance, v)) = here.queue.pop() else {
+        let Some((distance, i)) = here.queue.pop() else {
             break;
         };
-        if here.state[v as usize] == KNOWN {
+        let way = &mut here.ways[i as usize];
+        if std::mem::replace(&mut way.known, true) {
             continue;
         }
-        here.state[v as usize] = KNOWN;
-        here.best[v as usize] = distance;
-        if there.state[v as usize] == KNOWN {
+        way.length = distance;
+        let v = here.reached.nodes()[i as usize];
+        if there.reached.number(v).is_some_and(|j| there.ways[j].known) {
             return Ok(best.map(|(cost, meeting, then)| {
-                let now = [0, 1].map(|side| own[side].next[meeting as usize]);
-                let beside = if kept == Kept::Node { now } else { then };
-                let [mut path, rest] = [0, 1].map(|side| match beside[side] {
-                    NO_NODE => Vec::new(),
-                    next => walk_back(&own[side].next, next),
+                // The nodes of a side from the one beside the meeting on, up to the end.
+                let [mut path, rest] = [0, 1].map(|turn| {
+                    let side = &own[turn];
+                    let now = side.reached.number(meeting).map(|j| side.ways[j].before);
+                    let beside = now.filter(|_| kept == Kept::Node).unwrap_or(then[turn]);
+                    let numbers = match beside {
+                        NO_NODE => Vec::new(),
+                        beside => back(beside, |i| side.ways[i].before),
+                    };
+                    let nodes = numbers.iter().map(|&i| side.reached.nodes()[i as usize]);
+                    nodes.collect::<Vec<u32>>()
                 });
+                path.reverse();
                 path.push(meeting);
-                path.extend(rest.into_iter().rev());
+                path.extend(rest);
                 (cost, path)
             }));
         }
@@ -352,23 +372,29 @@ pub(super) fn meet_dijkstra<C: Cost>(
             if !allowed || !node(w) {
                 continue;
             }
-            let way = cost.after(distance);
-            let known = here.best[w as usize];
-            match here.state[w as usize] {
-                KNOWN if way < known => return Err(contradiction()),
-                KNOWN => continue,
-                SEEN if way >= known => continue,
-                _ => {}
+            let length = cost.after(distance);
+            let new = Way {
+                length,
+                before: i,
+                known: false,
+            };
+            let number = here.reached.number(w);
+            match number.map(|j| &mut here.ways[j]) {
+                None => {
+                    here.reached.insert(w);
+                    here.ways.push(new);
+                }
+                Some(way) if way.known && length < way.length => return Err(contradiction()),
+                Some(way) if way.known || length >= way.length => continue,
+                Some(way) => *way = new,
             }
-            here.state[w as usize] = SEEN;
-            here.best[w as usize] = way;
-            here.next[w as usize] = v;
-            here.queue.push(way, w);
-            if there.state[w as usize] != NEW {
-                let whole = C::join(way, there.best[w as usize]);
+            let j = number.unwrap_or(here.ways.len() - 1);
+            here.queue.push(length, j as u32);
+            if let Some(other) = there.reached.number(w).map(|j| &there.ways[j]) {
+                let whole = C::join(length, other.length);
                 if best.is_none_or(|(cost, ..)| cost > whole) {
-                    let other = there.next[w as usize];
-                    best = Some((whole, w, if turn == 0 { [v, other] } else { [other, v] }));
+                    let other = other.before;
+                    best = Some((whole, w, if turn == 0 { [i, other] } else { [other, i] }));
                 }
             }
         }
@@ -399,83 +425,91 @@ pub fn bellman_ford<C: Cost>(
 ) -> Result<Relaxed<C::Sum>> {
     g.check(sources.iter().map(|&s| s as usize))?;
     g.check_costs(costs)?;
-    const NO_EDGE: (u32, u32) = (NO_NODE, NO_NODE);
-    let ticker = Ticker::new();
-    let n = g.node_count();
-    let mut best = vec![C::Sum::default(); n];
-    let mut reached = vec![false; n];
-    let mut lists: Vec<Vec<u32>> = vec![Vec::new(); n];
-    let mut nodes = sources.to_vec();
-    let mut waiting = vec![false; n];
-    let mut rounds = vec![0u32; n];
-    // The edge that improved a node last, and the one with which the improvements before it began.
-    let mut last = vec![NO_NODE; n];
-    let mut origin = vec![NO_EDGE; n];
-    for &s in sources {
-        reached[s as usize] = true;
-        waiting[s as usize] = true;
+    /// What the search knows of a node that it has reached.
+    struct Known<S> {
+        best: S,
+        waiting: bool,
+        rounds: usize,
+        /// The number of the node that improved it last, and the edge with which the improvements before that began.
+        last: u32,
+        origin: (u32, u32),
     }
-    let mut queue = VecDeque::from(sources.to_vec());
+    let new = || Known {
+        best: C::Sum::default(),
+        waiting: false,
+        rounds: 0,
+        last: NO_NODE,
+        origin: (NO_NODE, NO_NODE),
+    };
+    let ticker = Ticker::new();
+    let mut reached = Reached::new(g.node_count());
+    for &s in sources {
+        reached.insert(s);
+    }
+    let sources = reached.nodes().len();
+    let mut known: Vec<Known<C::Sum>> = std::iter::repeat_with(new).take(sources).collect();
+    let mut lists: Vec<Vec<u32>> = vec![Vec::new(); sources];
+    known.iter_mut().for_each(|own| own.waiting = true);
+    let mut queue: VecDeque<usize> = (0..sources).collect();
     let mut negative_cycle = None;
-    'search: while let Some(u) = queue.pop_front() {
-        waiting[u as usize] = false;
+    'search: while let Some(i) = queue.pop_front() {
+        known[i].waiting = false;
         // A predecessor that is still to come will improve this node once more.
-        if lists[u as usize].iter().any(|&p| waiting[p as usize]) {
+        if lists[i].iter().any(|&p| known[p as usize].waiting) {
             ticker.tick();
             continue;
         }
-        let distance = best[u as usize];
+        let (u, distance) = (reached.nodes()[i], known[i].best);
         let entries = g.entries(u as usize);
         read(&ticker, entries.len());
         for (&v, &cost) in g.of(u as usize).iter().zip(&costs[entries]) {
             let there = cost.after(distance);
-            let place = v as usize;
-            let shorter = if reached[place] {
-                there < best[place]
-            } else {
-                there.into() < Total::Float(f64::INFINITY)
+            let number = reached.number(v);
+            let shorter = match number {
+                Some(j) => there < known[j].best,
+                None => there.into() < Total::Float(f64::INFINITY),
             };
             if shorter {
+                let j = number.unwrap_or(known.len());
+                if number.is_none() {
+                    reached.insert(v);
+                    known.push(new());
+                    lists.push(Vec::new());
+                }
+                let origin = known[i].origin;
+                let own = &mut known[j];
                 if early {
-                    let (a, b) = origin[u as usize];
-                    if v == a || v == b {
-                        lists[place].push(u);
+                    if v == origin.0 || v == origin.1 {
+                        lists[j].push(i as u32);
                         negative_cycle = Some(v);
                         break 'search;
                     }
-                    origin[place] = if last[place] == u {
-                        origin[u as usize]
-                    } else {
-                        (u, v)
-                    };
+                    own.origin = if own.last == i as u32 { origin } else { (u, v) };
                 }
-                if !waiting[place] {
-                    queue.push_back(v);
-                    waiting[place] = true;
-                    rounds[place] += 1;
-                    if rounds[place] as usize == n {
+                if !own.waiting {
+                    queue.push_back(j);
+                    own.waiting = true;
+                    own.rounds += 1;
+                    if own.rounds == g.node_count() {
                         negative_cycle = Some(v);
                         break 'search;
                     }
                 }
-                if !std::mem::replace(&mut reached[place], true) {
-                    nodes.push(v);
-                }
-                best[place] = there;
-                lists[place].clear();
-                lists[place].push(u);
-                last[place] = u;
-            } else if reached[place] && there == best[place] {
-                lists[place].push(u);
+                own.best = there;
+                own.last = i as u32;
+                lists[j].clear();
+                lists[j].push(i as u32);
+            } else if let Some(j) = number.filter(|&j| there == known[j].best) {
+                lists[j].push(i as u32);
             }
         }
     }
     Ok(Relaxed {
-        distances: nodes.iter().map(|&v| best[v as usize]).collect(),
+        distances: known.iter().map(|own| own.best).collect(),
         predecessors: Predecessors {
-            nodes,
+            nodes: reached.into_nodes(),
+            sources,
             lists,
-            reached,
         },
         negative_cycle,
     })
@@ -522,42 +556,43 @@ pub fn astar<C: Cost, E: From<Error>>(
     g.check([source, target])?;
     g.check_costs(costs)?;
     let ticker = Ticker::new();
-    let n = g.node_count();
-    // For every node the cost of the best way so far and the estimate from there on.
-    let mut known: Vec<Option<(C::Sum, Total)>> = vec![None; n];
-    // For every node whose list has been read the one before it; the source has itself.
-    let mut before = vec![NO_NODE; n];
-    let (source, target) = (source as u32, target as u32);
+    let mut reached = Reached::new(g.node_count());
+    reached.insert(source as u32);
+    // For every node that was reached, by its number, the cost of the best way so far and the estimate from there on.
+    let mut known: Vec<Option<(C::Sum, Total)>> = vec![None];
+    // The number of the one before it if its list has been read; the source has itself.
+    let mut before = vec![NO_NODE];
     let mut queue = Queue::new();
-    queue.push(Total::default(), (source, C::Sum::default(), source));
-    while let Some((_, (v, distance, parent))) = queue.pop() {
+    queue.push(Total::default(), (0, C::Sum::default(), 0));
+    while let Some((_, (i, distance, parent))) = queue.pop() {
+        let own = i as usize;
+        let v = reached.nodes()[own] as usize;
         if v == target {
-            let mut path = vec![v];
-            let mut at = parent;
-            while path.last() != Some(&source) {
-                path.push(at);
-                at = before[at as usize];
-            }
+            let next = |&i: &u32| (i != 0).then(|| before[i as usize]);
+            let last = (i != 0).then_some(parent);
+            let path = std::iter::once(i).chain(std::iter::successors(last, next));
+            let mut path: Vec<u32> = path.map(|i| reached.nodes()[i as usize]).collect();
             path.reverse();
             return Ok(Some(path));
         }
-        if before[v as usize] == v {
+        let worse = |(best, _): (C::Sum, Total)| best < distance;
+        if before[own] == i || (before[own] != NO_NODE && known[own].is_some_and(worse)) {
             continue;
         }
-        if before[v as usize] != NO_NODE
-            && known[v as usize].is_some_and(|(best, _)| best < distance)
-        {
-            continue;
-        }
-        before[v as usize] = parent;
-        let entries = g.entries(v as usize);
+        before[own] = parent;
+        let entries = g.entries(v);
         read(&ticker, entries.len());
-        for (&w, &cost) in g.of(v as usize).iter().zip(&costs[entries]) {
+        for (&w, &cost) in g.of(v).iter().zip(&costs[entries]) {
             let there = cost.after(distance);
             if there < distance {
                 return Err(contradiction().into());
             }
-            let rest = match known[w as usize] {
+            if reached.insert(w) {
+                known.push(None);
+                before.push(NO_NODE);
+            }
+            let Some(j) = reached.number(w) else { continue };
+            let rest = match known[j] {
                 Some((best, _)) if best <= there => continue,
                 Some((_, rest)) => rest,
                 None => estimate(w as usize)?,
@@ -566,8 +601,8 @@ pub fn astar<C: Cost, E: From<Error>>(
             if cutoff.is_some_and(|cutoff| whole > cutoff) {
                 continue;
             }
-            known[w as usize] = Some((there, rest));
-            queue.push(whole, (w, there, v));
+            known[j] = Some((there, rest));
+            queue.push(whole, (j as u32, there, i));
         }
     }
     Ok(None)
@@ -578,38 +613,47 @@ pub fn astar<C: Cost, E: From<Error>>(
 #[derive(Clone, Debug)]
 pub struct ShortestPaths {
     predecessors: std::sync::Arc<Predecessors>,
-    source: Vec<bool>,
-    /// The nodes from the target back, each with its next predecessor's place in its list.
+    /// The nodes from the target back by their places, each with its next predecessor's place in its list.
     path: Vec<(u32, usize)>,
+    /// Once the path is a long one, for each node that was reached whether it is on it. (For a near target, this list
+    /// would take longer than the paths.)
     on_path: Vec<bool>,
     /// Whether the last of them can still be a source that nobody has been told of.
     fresh: bool,
 }
 
+/// Up to this length, the path itself says what is on it.
+const SHORT: usize = 32;
+
 impl ShortestPaths {
-    /// The paths from `sources` to `target`; `None` if it was not reached.
-    pub fn new(
-        predecessors: std::sync::Arc<Predecessors>,
-        sources: &[u32],
-        target: usize,
-    ) -> Option<ShortestPaths> {
-        if !*predecessors.reached.get(target)? {
-            return None;
-        }
-        let n = predecessors.reached.len();
-        let mut source = vec![false; n];
-        for &s in sources {
-            *source.get_mut(s as usize)? = true;
-        }
-        let mut on_path = vec![false; n];
-        on_path[target] = true;
-        Some(ShortestPaths {
+    /// The paths from the sources to the node with the place `target` among those that were reached.
+    pub fn new(predecessors: std::sync::Arc<Predecessors>, target: usize) -> ShortestPaths {
+        ShortestPaths {
             predecessors,
-            source,
             path: vec![(target as u32, 0)],
-            on_path,
+            on_path: Vec::new(),
             fresh: true,
-        })
+        }
+    }
+
+    fn is_free(&self, place: u32) -> bool {
+        if self.on_path.is_empty() {
+            self.path.iter().all(|&(on_path, _)| on_path != place)
+        } else {
+            !self.on_path[place as usize]
+        }
+    }
+
+    fn extend(&mut self, place: u32) {
+        self.path.push((place, 0));
+        if !self.on_path.is_empty() {
+            self.on_path[place as usize] = true;
+        } else if self.path.len() > SHORT {
+            self.on_path = vec![false; self.predecessors.nodes.len()];
+            for &(place, _) in &self.path {
+                self.on_path[place as usize] = true;
+            }
+        }
     }
 }
 
@@ -618,29 +662,27 @@ impl Iterator for ShortestPaths {
 
     fn next(&mut self) -> Option<Vec<u32>> {
         let ticker = Ticker::new();
+        let known = self.predecessors.clone();
         loop {
             ticker.tick();
-            let &(node, _) = self.path.last()?;
+            let &(place, tried) = self.path.last()?;
             // NetworkX gives a path again when it comes back to a source that has predecessors itself.
-            if std::mem::replace(&mut self.fresh, false) && self.source[node as usize] {
-                return Some(self.path.iter().rev().map(|&(v, _)| v).collect());
+            if std::mem::replace(&mut self.fresh, false) && (place as usize) < known.sources {
+                let path = self.path.iter().rev();
+                return Some(path.map(|&(p, _)| known.nodes[p as usize]).collect());
             }
             self.fresh = true;
-            let list = &self.predecessors.lists[node as usize];
-            let place = self.path.last_mut().map(|(_, place)| place)?;
-            let free = list[*place..]
-                .iter()
-                .position(|&p| !self.on_path[p as usize]);
-            match free {
-                Some(skipped) => {
-                    let next = list[*place + skipped];
-                    *place += skipped + 1;
-                    self.path.push((next, 0));
-                    self.on_path[next as usize] = true;
+            let list = &known.lists[place as usize][tried..];
+            let free = list.iter().position(|&p| self.is_free(p));
+            if let Some(skipped) = free {
+                if let Some((_, tried)) = self.path.last_mut() {
+                    *tried += skipped + 1;
                 }
-                None => {
-                    self.path.pop();
-                    self.on_path[node as usize] = false;
+                self.extend(list[skipped]);
+            } else {
+                self.path.pop();
+                if let Some(on_path) = self.on_path.get_mut(place as usize) {
+                    *on_path = false;
                 }
             }
         }

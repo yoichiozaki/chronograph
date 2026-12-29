@@ -7,12 +7,13 @@
 //! hierarchy defined in pure Python in `chronograph._errors`.
 
 use std::ops::{Deref, DerefMut, RangeInclusive};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::{self, ThreadId};
 
 use chronograph_core as core;
 use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::{PyException, PyRuntimeError, PyTypeError};
+use pyo3::gc::{PyTraverseError, PyVisit};
 use pyo3::prelude::*;
 use pyo3::sync::MutexExt;
 use pyo3::types::{
@@ -1323,7 +1324,7 @@ impl PyGraph {
             None => graph.commit(message),
             Some(t) => graph.commit_at(message, t).py()?,
         };
-        Ok(PySnapshot { inner })
+        Ok(PySnapshot::from(inner))
     }
 
     fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
@@ -1368,6 +1369,18 @@ impl PyGraph {
 #[pyclass(name = "Snapshot", module = "chronograph", frozen, weakref)]
 struct PySnapshot {
     inner: core::Snapshot,
+    /// What the NetworkX backend has made of the version. It belongs to this object and not to the version, so that the
+    /// garbage collector sees who has it.
+    kept: OnceLock<Py<PyDict>>,
+}
+
+impl From<core::Snapshot> for PySnapshot {
+    fn from(inner: core::Snapshot) -> Self {
+        PySnapshot {
+            inner,
+            kept: OnceLock::new(),
+        }
+    }
 }
 
 #[pymethods]
@@ -1409,6 +1422,10 @@ impl PySnapshot {
     /// The same as ``multigraph``, by the name that the functions of NetworkX ask for.
     fn is_multigraph(&self) -> bool {
         self.inner.is_multigraph()
+    }
+
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        visit.call(self.kept.get())
     }
 
     /// Parallel edges of a multigraph as `(u, v, key, weight)` (with `data=True` also the
@@ -1491,7 +1508,7 @@ impl PySnapshot {
     fn parent(&self, py: Python<'_>) -> PyResult<Option<PySnapshot>> {
         let snap = self.inner.clone();
         let parent = py.compute(move || snap.parent())?;
-        Ok(parent.map(|inner| PySnapshot { inner }))
+        Ok(parent.map(PySnapshot::from))
     }
 
     /// The version ``version_id`` of this history (this version or an ancestor) as a Snapshot,
@@ -1502,7 +1519,7 @@ impl PySnapshot {
         let id = version_id.parse::<core::VersionId>().py()?;
         let snap = self.inner.clone();
         let inner = py.compute(move || snap.ancestor(id)).py()?;
-        Ok(PySnapshot { inner })
+        Ok(PySnapshot::from(inner))
     }
 
     /// The newest version of this history whose time is at most ``timestamp``, or None if every
@@ -1517,7 +1534,7 @@ impl PySnapshot {
         let snap = self.inner.clone();
         Ok(py
             .compute(move || snap.as_of(timestamp))?
-            .map(|inner| PySnapshot { inner }))
+            .map(PySnapshot::from))
     }
 
     /// The same content as the root of a history of its own: a new version with this version's
@@ -1527,9 +1544,7 @@ impl PySnapshot {
     /// and its descendants with ``at``; ``diff`` works across the cut, while ``merge``,
     /// ``rebase`` and ``common_ancestor`` find no common ancestor (LineageError).
     fn without_history(&self) -> PySnapshot {
-        PySnapshot {
-            inner: self.inner.without_history(),
-        }
+        PySnapshot::from(self.inner.without_history())
     }
 
     /// The commits from the root to this version as (version_id, timestamp, message), oldest
@@ -1910,7 +1925,7 @@ fn snapshot_from_bytes(py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<PySn
     let inner = py
         .compute(move || core::Snapshot::from_bytes(&bytes))
         .py()?;
-    Ok(PySnapshot { inner })
+    Ok(PySnapshot::from(inner))
 }
 
 /// A copy of the bytes of any bytes-like object (any object with the buffer protocol, whatever
@@ -1984,9 +1999,7 @@ impl PyPaths {
     /// The snapshot this index describes.
     #[getter]
     fn snapshot(&self) -> PySnapshot {
-        PySnapshot {
-            inner: self.inner.snapshot().clone(),
-        }
+        PySnapshot::from(self.inner.snapshot().clone())
     }
 
     /// "build", "incremental" or "rebuild".
@@ -2125,9 +2138,7 @@ impl PyComponents {
     /// The snapshot this index describes.
     #[getter]
     fn snapshot(&self) -> PySnapshot {
-        PySnapshot {
-            inner: self.inner.snapshot().clone(),
-        }
+        PySnapshot::from(self.inner.snapshot().clone())
     }
 
     /// Number of connected components (isolated nodes count).
@@ -2667,7 +2678,7 @@ fn merge(
     let inner = Resolve::read(resolve)?.run(py, implied_nodes, move |options| {
         core::merge_with(&a, &b, &message, timestamp, options)
     })?;
-    Ok(PySnapshot { inner })
+    Ok(PySnapshot::from(inner))
 }
 
 /// What a merge of ``theirs`` into ``ours`` changes in ``ours``, as a Diff: ``diff(ours, merge(ours,
@@ -2753,7 +2764,7 @@ fn rebase(
     let inner = Resolve::read(resolve)?.run(py, implied_nodes, move |options| {
         core::rebase_with(&a, &b, options)
     })?;
-    Ok(PySnapshot { inner })
+    Ok(PySnapshot::from(inner))
 }
 
 /// Corrects version ``version_id`` of ``snapshot``'s history: a new commit on top of it applies
@@ -2784,7 +2795,7 @@ fn amend(
     let inner = Resolve::read(resolve)?.run(py, implied_nodes, move |options| {
         core::amend_with(&s, id, &d, &m, options)
     })?;
-    Ok(PySnapshot { inner })
+    Ok(PySnapshot::from(inner))
 }
 
 /// Undoes commit ``version_id`` with a new commit on top of ``snapshot``: the inverse of that
@@ -2814,7 +2825,7 @@ fn revert(
     let inner = Resolve::read(resolve)?.run(py, implied_nodes, move |options| {
         core::revert_with(&s, id, &m, options)
     })?;
-    Ok(PySnapshot { inner })
+    Ok(PySnapshot::from(inner))
 }
 
 /// Runs a query (see ``chronograph.query``) and returns ``(columns, rows)``. A syntax error
@@ -3100,9 +3111,7 @@ impl PyStrongComponents {
     /// The snapshot this index describes.
     #[getter]
     fn snapshot(&self) -> PySnapshot {
-        PySnapshot {
-            inner: self.inner.snapshot().clone(),
-        }
+        PySnapshot::from(self.inner.snapshot().clone())
     }
 
     /// Number of strongly connected components.
@@ -3275,9 +3284,7 @@ impl PyTriangles {
     /// The snapshot this index describes.
     #[getter]
     fn snapshot(&self) -> PySnapshot {
-        PySnapshot {
-            inner: self.inner.snapshot().clone(),
-        }
+        PySnapshot::from(self.inner.snapshot().clone())
     }
 
     /// Number of triangles in the version.
@@ -3431,9 +3438,7 @@ impl PyCoreNumbers {
     /// The snapshot this index describes.
     #[getter]
     fn snapshot(&self) -> PySnapshot {
-        PySnapshot {
-            inner: self.inner.snapshot().clone(),
-        }
+        PySnapshot::from(self.inner.snapshot().clone())
     }
 
     /// The largest core number (degeneracy); 0 without edges.
@@ -3596,9 +3601,7 @@ impl PyMaxFlow {
     /// The snapshot this index describes.
     #[getter]
     fn snapshot(&self) -> PySnapshot {
-        PySnapshot {
-            inner: self.inner.snapshot().clone(),
-        }
+        PySnapshot::from(self.inner.snapshot().clone())
     }
 
     /// Value of a maximum flow (an exact int; it can exceed 2**64 - 1).
