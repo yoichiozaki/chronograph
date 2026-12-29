@@ -215,13 +215,15 @@ brute-force enumeration of journeys.
 |---|---|---|
 | `earliest_arrival_times`, `earliest_arrival_path` | One pass over the contacts in time order; the path as `(u, v, departure)` contacts | `O(n + c log c)` for `c` contacts |
 | `latest_departure_times` | One reverse pass towards a target | `O(n + c log c)` |
-| `fastest_temporal_durations` | Shortest duration (arrival minus departure), non-dominated `(start, arrival)` pairs per node | `O(n + c log c + c d)` |
-| `shortest_temporal_distances` | Smallest total duration, or with `hops=True` fewest contacts; non-dominated `(arrival, distance)` pairs | `O(n + c log c + c d)` |
+| `fastest_temporal_durations` | Shortest duration (arrival minus departure), non-dominated `(start, arrival)` pairs per node | `O(n + (c + r)(log c + d))` |
+| `shortest_temporal_distances` | Smallest total duration, or with `hops=True` fewest contacts; non-dominated `(arrival, distance)` pairs | `O(n + (c + r)(log c + d))` |
 | `time_window` | The graph of the contacts with `start <= time < end` (a new lineage). Ints and floats compare by value, as in Python, so contacts at one instant are in the same windows | `O(n log n + m log m + c)` for `c` contacts, plus copying the kept attributes |
 
-`d` is the number of non-dominated pairs kept per node (at most the contacts reaching it). Within
-one instant, a contact is revisited only when an instantaneous contact improves the node it
-leaves (enters, for latest departures), so a chain of same-instant contacts costs linear work.
+`d` is the maximum number of non-dominated pairs kept per node. `r` counts extra contact visits
+within the same instant. A contact is revisited only when an instantaneous contact improves the
+node it leaves (enters, for latest departures). Improvements before its next visit share that
+visit. A chain needs only linearly many visits, but even with `d = 1` a better pair can replace
+the current one between visits.
 
 ```python
 flights = cg.Graph(directed=True)                       # minutes since midnight
