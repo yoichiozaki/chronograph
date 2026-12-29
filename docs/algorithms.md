@@ -232,7 +232,8 @@ the remaining input before allocation, and writes the version in one pass: `O(by
   real cycle. The walk visits a node once but may read all of its predecessors to find a remaining
   one, and it keeps an array of positions: `O(N + n + m)`.
 - **Minimum spanning forest:** Kruskal on edges sorted by `(weight, rank(u), rank(v))` with a
-  temporary union-find (path halving), `O(m log m)` for the sort plus near-linear finds. The total
+  temporary union-find (path halving). Allow `O(n log n)` for ID ranks, `O(bound)` for parents
+  and `O(n h + m)` to collect edges, then `O(m log m)` for the sort plus near-linear finds. The total
   order on edges makes the forest unique; self-loops are skipped.
 - **Bridges and articulation points:** Hopcroft–Tarjan low links in one iterative DFS (the same
   frame stack as Tarjan's algorithm). A tree edge `p → c` is a bridge when `low(c) > pre(p)`; the
@@ -241,12 +242,15 @@ the remaining input before allocation, and writes the version in one pass: `O(by
   more DFS children. `O(N + n h + m)` plus sorting.
 - **Dominator tree:** Lengauer–Tarjan with path compression ("simple" version, iterative DFS and
   iterative `eval`): semidominators in reverse preorder, then immediate dominators in preorder.
-  `O(m log n)`. The immediate dominator of a reachable node is unique, so the result is canonical;
+  `O(bound)` to initialize preorder numbers, then `O(m log n)` for the reachable edges and
+  ordering the result. The immediate dominator of a reachable node is unique, so the result is canonical;
   `tests/resilience.rs` compares it with the definition (removing each candidate and re-running a
   reachability search) on random graphs.
 - **PageRank and label propagation:** synchronous iterations over arrays indexed by node rank
-  (nodes in ID order). PageRank keeps every node's incoming neighbors in rank order and adds the
-  contributions in that order, plus the dangling mass, so the floating-point sum, and therefore
+  (nodes in ID order). Before iteration both sort the IDs in `O(n log n)` and build neighbor
+  lists in `O(n h + bound + m)` with a dense handle index, or `O(n h + m log n)` after sorting
+  an `n`-entry index when handles are sparse. PageRank adds the contributions of incoming
+  neighbors in rank order, plus the dangling mass, so the floating-point sum, and therefore
   every score, is the same for the same content; each iteration is `O(n + m)`. CDLP counts the
   labels of all neighbors (both arc directions on directed graphs) in a sorted buffer per node and
   takes the most frequent, smallest label on ties: `O(n + m log d)` per iteration. Both are batch
@@ -384,8 +388,12 @@ trie whose labels did not change**, including invalidated labels restored to the
 comparison also counts `changed_labels`: the labels that differ, plus the invalidated labels
 restored unchanged (every other written label strictly improved).
 
+After a sparse repair with invalidations, the update compares only path-copied blocks with
+the previous trie, skipping shared subtrees. It reuses restored leaves and branches too,
+but `copied_blocks` still counts the temporary allocations.
+
 Both representations, and switches after any number of writes, produce identical labels and
-counters (tests force each one and compare with Bellman-Ford); `stats["densified"]` reports the
+search counters (tests force each one and compare with Bellman-Ford); `stats["densified"]` reports the
 switch, which describes the storage like `copied_blocks`: `bound` counts handles that other branches
 took, too. Invalidations of the dynamic policy count as writes, and an affected region at least as
 large as the threshold converts before it is invalidated. The threshold is a ski-rental choice: a
@@ -425,7 +433,8 @@ reconnect its endpoints. The search expands one node at a time, on the side that
 fewer entries after it. No side examines more than all entries of the other side's component, so
 removing the only edge between a small part and the rest costs at most twice the small part, and the
 search for an edge between a hub and a leaf starts at the leaf. Ties go to the endpoint with the
-smaller ID.
+smaller ID. For weak connectivity the search merges outgoing and incoming lists by neighbor ID,
+counting reciprocal arcs separately.
 **Correctness:** if every removed edge's endpoints stay connected in the target, any old path can be
 rerouted around each removed edge, so every old component is still connected; inserted edges are
 then unioned as usual, and no target component can be larger than the old components merged by the
@@ -542,10 +551,11 @@ otherwise searches forward from `u` through components whose labels lie between 
 
 ## Triangles (incremental)
 
-Builds use the degree-ordered "forward" algorithm (each triangle found once from its smallest vertex
-by intersecting forward lists after orienting edges from smaller to larger `(degree, ID)`; one
-pass over the adjacency builds the lists, and only they are intersected, each at most `√(2m)` long):
-`O(bound + m^{3/2})`, and `O(bound + m)` on a star. Inserting or removing an edge `{u, v}` creates or
+Builds orient edges from smaller to larger `(adjacency length, ID)`. A loop counts once in
+that length but never enters a forward list or counts towards clustering degrees. One pass
+builds the forward lists, each at most `√(2m)` long. Intersecting them finds each triangle once
+from its smallest vertex: `O(bound + m^{3/2})`, and `O(bound + m)` on a star, plus ID ranking.
+Inserting or removing an edge `{u, v}` creates or
 destroys exactly the triangles `{u, v, w}` for the common neighbors `w` of `u` and `v` in the graph
 "previous version, minus the removals processed so far, plus the insertions processed so far"; edges
 of one batch are processed one at a time against that graph, so a triangle formed by several new
@@ -564,7 +574,7 @@ such that every node has at most `core` neighbors after it. Lemma 5.1 of that pa
 step (smallest-last order, which is the paper's "small `deg⁺` first" heuristic): the running
 maximum of the removed degrees is the core number, the removal order is a k-order and each node's
 remaining degree when removed is its `deg⁺`. `O(bound + m)` with a bucket queue, which holds the nodes
-of one degree in ID order at first.
+of one degree in ID order at first, plus `O(n log n)` to obtain that order.
 
 Each node's entry (core number, `deg⁺`, a `u64` position label inside its level, and the previous
 and next node of its level) lives in a persistent trie; each level is a doubly linked list whose
@@ -818,9 +828,10 @@ The same holds for what the incremental indexes decide and count. A handle is th
 lineage first saw an ID, on whatever branch, and `bound` counts the IDs of other branches too, so an
 index that followed them would do other work, or rebuild, because of a branch that was dropped.
 Indexes take changed nodes and edges in ID order; what a search meets from there on follows, because
-adjacency lists have that order, too. Budgets grow with `n` and `m`. A build that starts from every
-node needs the nodes in ID order: `O(n log n)`, once per lineage, unless a batch of edges or another
-build has already computed the [ranks](#dijkstra-builds). `src/tests.rs` follows every kind of index
+adjacency lists have that order, too. Budgets grow with `n` and `m`. Strong components and
+core numbers sort the starting nodes on every build:
+`O(n log n)` comparisons. Cached [ranks](#dijkstra-builds) replace string comparisons with
+integer comparisons, not the sort. `src/tests.rs` follows every kind of index
 along random histories on two lineages that differ in discarded branches only, with budgets small
 enough to run out, and compares modes, reasons, counters and results. What handles decide is the
 storage: which nodes share a block, so `copied_blocks`, and when an update of shortest paths is worth

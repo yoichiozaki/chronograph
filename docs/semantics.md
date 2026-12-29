@@ -773,10 +773,11 @@ of guessing between weak and strong connectivity.
   `Paths.at`. Weights never matter.
 - Conservative: any node or edge removal on the way rebuilds with a reason.
 - Dynamic: a removed edge keeps the update incremental if its endpoints are still connected in the
-  target (verified by a bounded search from both of them, which always continues on the side that
-  has read less, so removing an edge at a hub is no dearer than at its other end), and a removed
-  node does if it was isolated in the previous version (no edge to another node; a self-loop does
-  not count). A removal that disconnects a component, a removed node with an edge to another node,
+  target (verified by a bounded search from both endpoints). The search expands one node on the
+  side that would have read fewer entries after expanding its next node, breaking ties in favor
+  of the smaller endpoint ID. A node removal stays incremental if the node was isolated in
+  the previous version (no edge to another node; a self-loop does not count).
+  A removal that disconnects a component, a removed node with an edge to another node,
   or searches that exceed their [work budget](#work-budgets) rebuild with a reason.
 
 ### Analytics indexes
@@ -819,8 +820,9 @@ fresh build's and are not exposed.
   `clustering(node)` = `2t / (d (d - 1))` with `d` the number of neighbors other than the node
   itself (`0.0` when `d < 2`), `average_clustering()` (mean over all nodes, `0.0` without nodes)
   and `transitivity()` (three times the triangles divided by the connected triples, `0.0` without
-  triples). Self-loops and weights are ignored. Insertions are incremental under both policies and
-  removals under `"dynamic"`; an update whose adjacency scans exceed its
+  triples). Self-loops and weights do not affect these results. A loop counts once in the degree
+  used to orient edges during a build, so it can change the work. Insertions are incremental
+  under both policies and removals under `"dynamic"`; an update whose adjacency scans exceed its
   [work budget](#work-budgets) rebuilds with a reason.
 - **`CoreNumbers`** (undirected graphs): the core number of a node is the largest `k` such that it
   belongs to a subgraph in which every node has at least `k` neighbors (self-loops and weights
@@ -945,8 +947,9 @@ fresh build's and are not exposed.
 
 #### Work budgets
 
-Bounded searches and scans count adjacency entries: every edge has two, one in the list of each
-endpoint if undirected, one in the tail's outgoing and one in the head's incoming list if directed.
+Bounded searches and scans count adjacency entries. An undirected edge has one per distinct
+endpoint (one in total for a loop). A directed edge has one in the tail's outgoing list and
+one in the head's incoming list, even for a loop.
 The budgets are computed from the target version, `n` being its number of nodes and `m` its number
 of edges. One update rebuilds with a reason as soon as its work would exceed:
 
@@ -1085,7 +1088,7 @@ keeps nodes in the order in which the lineage first saw their IDs: `copied_block
 | `changed_labels` | Distinct nodes whose label was written or invalidated (SSSP). |
 | `seed_checks` | Changed arcs examined as improvement seeds (SSSP). |
 | `heap_pushes`, `heap_pops` | Priority-queue operations; pops include stale entries (SSSP). |
-| `copied_blocks` | Persistent-trie nodes (labels, union-find entries, certificates and boundary lists, per-node counts, the k-order and its table of levels, flows, cut sets, forest links, dominator-tree entries) newly allocated by an incremental update: copies of shared nodes and new nodes, a grown root included; every other block is shared with the previous index. 0 for builds and rebuilds. For a densified SSSP update: the label-trie nodes of its result (working copies made before the switch to the dense array are dropped and not counted). |
+| `copied_blocks` | Persistent-trie nodes (labels, union-find entries, certificates and boundary lists, per-node counts, the k-order and its table of levels, flows, cut sets, forest links, dominator-tree entries) newly allocated by an incremental update: copies of shared nodes and new nodes, a grown root included. 0 for builds and rebuilds. Sparse SSSP counts even allocations later discarded when a block is pruned or shared again. Densified SSSP counts only allocations for the result, not working copies made before the switch to the dense array. |
 | `invalidated_labels`, `densified` | SSSP, dynamic policy: labels invalidated by removed or more expensive arcs. SSSP, both policies: whether the update reached `max(256, bound / 16)` label writes (repeated writes of a label included; `bound` is the length of a dense array, a slot for every ID that the lineage knew when the version's history got its newest one) and finished on such an array in the loop of a fresh build. It is still an incremental update (it starts from the previous labels and settles only the labels that improve or were invalidated), and results are identical either way. |
 | `added_nodes`, `removed_nodes`, `verified_removals`, `unions`, `find_steps` | Connectivity: singleton components added and removed, removed edges verified to keep their endpoints connected, successful unions, parent links followed. |
 | `ordered_insertions`, `searched_insertions`, `merged_components`, `relabelled_components`, `recomputed_components` | Strong components: inserted arcs that respected the topological order, and those against it (reordered by searches, or by moving a source or sink end), components absorbed by cycles, components whose topological label moved (not those that only gave up a part of their label interval), components recomputed after removals (also `added_nodes`, `removed_nodes`, `verified_removals` — removed arcs shown to keep their component strongly connected, by its certificate or a bypass search —, `tree_repairs` — removed certificate-tree arcs replaced by another arc, one per tree —, `find_steps`). |
