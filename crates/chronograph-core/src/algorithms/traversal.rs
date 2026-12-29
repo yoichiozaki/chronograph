@@ -5,6 +5,7 @@
 
 use std::sync::Arc;
 
+use super::components::bucket_sort;
 use super::frozen::{Frozen, Rows};
 use super::search::{INF, search};
 use super::{Edge, NodeMap, require_undirected, to_ids, to_map};
@@ -86,8 +87,30 @@ pub fn bfs_predecessors(
 ) -> Result<NodeMap<Arc<str>>> {
     let g = snapshot.frozen();
     let s = g.index(source)?;
-    let edges = bfs_tree_edges(&g, s, false, depth_limit);
-    Ok(to_map(&g, edges.into_iter().map(|(p, c)| (c, g.id(p)))))
+    Ok(predecessors(&g, bfs_tree_edges(&g, s, false, depth_limit)))
+}
+
+fn predecessors(g: &Frozen, mut edges: Vec<(usize, usize)>) -> NodeMap<Arc<str>> {
+    bucket_sort(&mut edges, g.n(), |&(_, child)| child);
+    to_map(g, edges.into_iter().map(|(p, c)| (c, g.id(p))))
+}
+
+fn successors(
+    g: &Frozen,
+    edges: Vec<(usize, usize)>,
+    source: Option<usize>,
+) -> NodeMap<Vec<Arc<str>>> {
+    let mut children = vec![Vec::new(); g.n()];
+    for (p, c) in edges {
+        children[p].push(g.id(c));
+    }
+    to_map(
+        g,
+        children
+            .into_iter()
+            .enumerate()
+            .filter(|(p, row)| !row.is_empty() || Some(*p) == source),
+    )
 }
 
 /// Children of every node in the breadth-first tree from `source`, each list in visit order.
@@ -100,12 +123,11 @@ pub fn bfs_successors(
 ) -> Result<NodeMap<Vec<Arc<str>>>> {
     let g = snapshot.frozen();
     let s = g.index(source)?;
-    let mut out: NodeMap<Vec<Arc<str>>> = NodeMap::new();
-    out.insert(g.id(s), Vec::new());
-    for (p, c) in bfs_tree_edges(&g, s, false, depth_limit) {
-        out.entry(g.id(p)).or_default().push(g.id(c));
-    }
-    Ok(out)
+    Ok(successors(
+        &g,
+        bfs_tree_edges(&g, s, false, depth_limit),
+        Some(s),
+    ))
 }
 
 /// Events of a depth-first search, with NetworkX's depth semantics.
@@ -223,7 +245,7 @@ pub fn dfs_predecessors(
 ) -> Result<NodeMap<Arc<str>>> {
     let g = snapshot.frozen();
     let run = dfs_run(&g, optional_index(&g, source)?, depth_limit);
-    Ok(to_map(&g, run.edges.into_iter().map(|(p, c)| (c, g.id(p)))))
+    Ok(predecessors(&g, run.edges))
 }
 
 /// Children of every node in the depth-first forest, in discovery order (nodes without
@@ -235,11 +257,7 @@ pub fn dfs_successors(
 ) -> Result<NodeMap<Vec<Arc<str>>>> {
     let g = snapshot.frozen();
     let run = dfs_run(&g, optional_index(&g, source)?, depth_limit);
-    let mut out: NodeMap<Vec<Arc<str>>> = NodeMap::new();
-    for (p, c) in run.edges {
-        out.entry(g.id(p)).or_default().push(g.id(c));
-    }
-    Ok(out)
+    Ok(successors(&g, run.edges, None))
 }
 
 fn reach(g: &Frozen, v: usize, reverse: bool) -> Vec<usize> {
@@ -276,8 +294,31 @@ pub fn node_connected_component(snapshot: &Snapshot, node: &str) -> Result<Vec<A
     let g = snapshot.frozen();
     require_undirected(&g)?;
     let v = g.index(node)?;
-    let mut members = reach(&g, v, false);
-    members.push(v);
-    members.sort_unstable();
-    Ok(to_ids(&g, members))
+    let tree = search(&g, &[v], false, false, None, None);
+    Ok(to_ids(&g, (0..g.n()).filter(|&x| tree.dist[x] != INF)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tree_maps_keep_child_order_and_only_bfs_includes_empty_roots() {
+        let mut graph = crate::Graph::new(true);
+        graph
+            .add_edges([("z", "d", 1), ("z", "b", 1), ("b", "a", 1)])
+            .unwrap();
+        let s = graph.commit("tree");
+        let children = bfs_successors(&s, "z", None).unwrap();
+        assert_eq!(children, dfs_successors(&s, Some("z"), None).unwrap());
+        assert_eq!(
+            children["z"].iter().map(AsRef::as_ref).collect::<Vec<_>>(),
+            ["b", "d"]
+        );
+        assert!(bfs_successors(&s, "a", None).unwrap()["a"].is_empty());
+        assert!(dfs_successors(&s, Some("a"), None).unwrap().is_empty());
+        let parents = bfs_predecessors(&s, "z", None).unwrap();
+        assert_eq!(parents, dfs_predecessors(&s, Some("z"), None).unwrap());
+        assert_eq!(&*parents["a"], "b");
+    }
 }

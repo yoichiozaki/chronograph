@@ -32,6 +32,54 @@ fn others(g: &Frozen, v: usize) -> Vec<u32> {
     list
 }
 
+#[cfg(test)]
+thread_local! {
+    static ROW_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[test]
+fn census_scans_clique_rows_linearly_per_pair() {
+    for n in [3usize, 8, 32] {
+        let names: Vec<_> = (0..n).map(|i| i.to_string()).collect();
+        let mut g = crate::graph::Graph::new(true);
+        g.add_nodes(names.iter()).unwrap();
+        for u in &names {
+            g.add_edges(names.iter().filter(|&v| v != u).map(|v| (u, v, 1)))
+                .unwrap();
+        }
+        ROW_COMPARISONS.set(0);
+        let census = triadic_census(&g.commit("test")).unwrap();
+        let arcs = n * (n - 1);
+        assert_eq!(census["300"], (arcs * (n - 2) / 6) as u128);
+        assert!(
+            ROW_COMPARISONS.get() <= arcs * (n + 1),
+            "n={n}: {}",
+            ROW_COMPARISONS.get()
+        );
+    }
+}
+
+/// Two bits per neighbor: outgoing (1) and incoming (2), as in TRICODES. Clear only
+/// the previous row so that switching rows takes no scan over unrelated vertices.
+fn mark_row(g: &Frozen, v: usize, bits: &mut [u8], neighbors: &mut Vec<usize>) {
+    for w in neighbors.drain(..) {
+        bits[w] = 0;
+    }
+    for (row, flag) in [(g.out(v), 1), (g.inc(v), 2)] {
+        for &w in row {
+            let w = w as usize;
+            #[cfg(test)]
+            ROW_COMPARISONS.set(ROW_COMPARISONS.get() + 1);
+            if w != v {
+                if bits[w] == 0 {
+                    neighbors.push(w);
+                }
+                bits[w] |= flag;
+            }
+        }
+    }
+}
+
 /// Triadic census of a directed graph (Batagelj and Mrvar's subquadratic algorithm, as
 /// NetworkX's `triadic_census`): the number of node triples of each of the sixteen
 /// [`TRIAD_NAMES`] types. Self-loops are ignored.
@@ -39,53 +87,34 @@ pub fn triadic_census(snapshot: &Snapshot) -> Result<NodeMap<u128>> {
     let g = snapshot.frozen();
     require_directed(&g)?;
     let n = g.n();
-    let nbrs: Vec<Vec<u32>> = (0..n).map(|v| others(&g, v)).collect();
     let mut census = [0u128; 16];
-    let code = |v: usize, u: usize, w: usize| -> usize {
-        let pairs = [
-            (v, u, 1),
-            (u, v, 2),
-            (v, w, 4),
-            (w, v, 8),
-            (u, w, 16),
-            (w, u, 32),
-        ];
-        pairs
-            .iter()
-            .filter(|&&(a, b, _)| g.has_edge(a, b))
-            .map(|&(_, _, bit)| bit)
-            .sum()
-    };
-    // The last pair whose union took each node, as one number of 64 bits (on every platform).
-    let mut seen = vec![u64::MAX; n];
+    let (mut from_v, mut from_u) = (vec![0; n], vec![0; n]);
+    let (mut v_neighbors, mut u_neighbors) = (Vec::new(), Vec::new());
     for v in 0..n {
-        for &u in &nbrs[v] {
-            let u = u as usize;
+        mark_row(&g, v, &mut from_v, &mut v_neighbors);
+        for &u in &v_neighbors {
             if u <= v {
                 continue;
             }
-            // The union of both neighborhoods, without u and v.
-            g.tick_by(1 + (nbrs[v].len() + nbrs[u].len()) / 16);
-            let mut union: Vec<usize> = Vec::new();
-            let pair = u as u64 * n as u64 + v as u64;
-            for &w in nbrs[v].iter().chain(&nbrs[u]) {
-                let w = w as usize;
-                if w != u && w != v && seen[w] != pair {
-                    seen[w] = pair;
-                    union.push(w);
+            mark_row(&g, u, &mut from_u, &mut u_neighbors);
+            g.tick_by(1 + (v_neighbors.len() + u_neighbors.len()) / 16);
+            // Visit common neighbors only from v's row.
+            let only_u = u_neighbors.iter().filter(|&&w| from_v[w] == 0);
+            let mut rest = n - 2;
+            for &w in v_neighbors.iter().chain(only_u) {
+                if w == u || w == v {
+                    continue;
+                }
+                rest -= 1;
+                if u < w || (v < w && w < u && from_v[w] == 0) {
+                    let code = from_v[u] | (from_v[w] << 2) | (from_u[w] << 4);
+                    census[usize::from(TRICODES[usize::from(code)]) - 1] += 1;
                 }
             }
-            for &w in &union {
-                let v_adjacent = nbrs[w].binary_search(&(v as u32)).is_ok();
-                if u < w || (v < w && w < u && !v_adjacent) {
-                    census[usize::from(TRICODES[code(v, u, w)]) - 1] += 1;
-                }
-            }
-            let rest = (n - union.len() - 2) as u128;
-            if g.has_edge(u, v) && g.has_edge(v, u) {
-                census[2] += rest;
+            if from_v[u] == 3 {
+                census[2] += rest as u128;
             } else {
-                census[1] += rest;
+                census[1] += rest as u128;
             }
         }
     }

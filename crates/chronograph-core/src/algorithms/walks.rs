@@ -3,7 +3,7 @@
 //! approximate personalized PageRank by push (Andersen, Chung and Lang), sweep cuts and
 //! PageRank-Nibble local clustering.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use super::frozen::Frozen;
 use super::portable::{ln, ln_1p};
@@ -529,39 +529,53 @@ fn appr(
     Ok((p, pushes))
 }
 
+#[cfg(test)]
+thread_local! {
+    static SWEEP_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The best prefix of `order` by conductance (volume with self-loops counted twice, as
 /// [`super::conductance`]), ties to the shortest prefix; `None` if no prefix has a positive
 /// volume on both sides. Volumes and cuts are exact integers, and each prefix's conductance
 /// is the float ratio [`super::conductance`] reports for it.
 fn sweep(g: &Frozen, order: &[usize], weighted: bool) -> Option<(f64, Vec<usize>)> {
-    let w = |x: u64| if weighted { u128::from(x) } else { 1 };
-    let degree: Vec<u128> = (0..g.n())
-        .map(|v| {
-            let loops = if g.has_self_loop(v) {
-                g.weight(v, v).map_or(0, w)
-            } else {
-                0
-            };
-            g.out_w(v).iter().map(|&x| w(x)).sum::<u128>() + loops
-        })
-        .collect();
-    let total: u128 = degree.iter().sum();
-    let mut inside = vec![false; g.n()];
+    let w = |x: u64| {
+        #[cfg(test)]
+        SWEEP_READS.set(SWEEP_READS.get() + 1);
+        if weighted { u128::from(x) } else { 1 }
+    };
+    // Each logical edge contributes twice, including loops.
+    let total = if weighted {
+        let mut sum = 0;
+        for v in 0..g.n() {
+            for (&u, &x) in g.out(v).iter().zip(g.out_w(v)) {
+                if u as usize >= v {
+                    sum += w(x);
+                }
+            }
+        }
+        2 * sum
+    } else {
+        2 * g.edges as u128
+    };
+    let mut inside = HashSet::with_capacity(order.len());
     let (mut vol, mut cut) = (0u128, 0u128);
     let mut best: Option<(f64, usize)> = None;
     for (i, &v) in order.iter().enumerate() {
-        inside[v] = true;
-        vol += degree[v];
+        inside.insert(v);
         for (&u, &x) in g.out(v).iter().zip(g.out_w(v)) {
             let u = u as usize;
+            let weight = w(x);
+            vol += weight;
             if u == v {
+                vol += weight;
                 continue;
             }
             // An edge to the prefix joined the cut when its other end did.
-            if inside[u] {
-                cut -= w(x);
+            if inside.contains(&u) {
+                cut -= weight;
             } else {
-                cut += w(x);
+                cut += weight;
             }
         }
         let denominator = vol.min(total - vol);
@@ -590,14 +604,15 @@ pub fn sweep_cut(
 ) -> Result<(f64, Nodes)> {
     let g = snapshot.frozen();
     require_undirected(&g)?;
-    let mut score = vec![f64::NAN; g.n()];
+    let mut score = HashMap::new();
     for &(node, value) in scores {
-        score[g.index(node)?] = value;
+        score.insert(g.index(node)?, value);
     }
-    let mut order: Vec<usize> = (0..g.n()).filter(|&v| score[v] > 0.0).collect();
-    cancel::sort_by(&mut order, |&a, &b| {
-        score[b].total_cmp(&score[a]).then(a.cmp(&b))
+    let mut ranked: Vec<_> = score.into_iter().filter(|&(_, x)| x > 0.0).collect();
+    cancel::sort_by(&mut ranked, |&(a, x), &(b, y)| {
+        y.total_cmp(&x).then(a.cmp(&b))
     });
+    let order: Vec<_> = ranked.into_iter().map(|(v, _)| v).collect();
     sweep(&g, &order, weighted)
         .map(|(phi, nodes)| (phi, to_ids(&g, nodes)))
         .ok_or_else(|| {
@@ -726,6 +741,26 @@ mod tests {
         assert_eq!(pick(&[0.0, 2.0, 2.0], 2.0), 1);
         assert_eq!(pick(&[0.0, 2.0, 2.0], 1.5), 1);
         assert_eq!(pick(&[1.0, 1.0, 3.0], 0.5), 0);
+    }
+
+    #[test]
+    fn unweighted_sweep_reads_only_prefix_edges() {
+        for n in [0, 8, 32] {
+            let names: Vec<_> = (0..n).map(|i| i.to_string()).collect();
+            let mut edges = vec![("a", "b", 1)];
+            for (i, u) in names.iter().enumerate() {
+                for v in &names[..i] {
+                    edges.push((u, v, 1));
+                }
+            }
+            let s = snapshot(false, &[], &edges);
+            let _ = s.frozen();
+            SWEEP_READS.set(0);
+            let (phi, nodes) = sweep_cut(&s, &[("a", 1.0)], false).unwrap();
+            assert_eq!((phi, nodes), (1.0, vec![Arc::from("a")]));
+            assert_eq!(SWEEP_READS.get(), 1);
+            assert!(sweep_cut(&s, &[("a", 0.0)], false).is_err());
+        }
     }
 
     #[test]

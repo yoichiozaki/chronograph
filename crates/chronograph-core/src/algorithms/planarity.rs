@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 
+use super::components::bucket_sort;
 use super::frozen::Frozen;
 use super::{Edge, NodeMap, to_edge, to_map};
 use crate::cancel::{Ticker, poll};
@@ -129,6 +130,8 @@ struct Lr<'a> {
     bottom: Vec<usize>,
     lowpt_edge: Vec<usize>,
     ticker: Ticker,
+    #[cfg(test)]
+    depth_reads: usize,
 }
 
 impl<'a> Lr<'a> {
@@ -152,6 +155,8 @@ impl<'a> Lr<'a> {
             bottom: Vec::new(),
             lowpt_edge: Vec::new(),
             ticker: Ticker::new(),
+            #[cfg(test)]
+            depth_reads: 0,
         }
     }
 
@@ -393,6 +398,26 @@ impl<'a> Lr<'a> {
         self.side[e]
     }
 
+    // A nesting depth is twice a DFS height plus at most one, possibly negated.
+    // Edge IDs follow discovery order, so a stable global sort preserves each row's ties.
+    fn order_edges(&mut self) {
+        let offset = 2 * self.adj.len();
+        let mut edges: Vec<_> = (0..self.from.len()).collect();
+        bucket_sort(&mut edges, 2 * offset, |&e| {
+            #[cfg(test)]
+            {
+                self.depth_reads += 1;
+            }
+            (self.depth[e] + offset as i64) as usize
+        });
+        for row in &mut self.ordered {
+            row.clear();
+        }
+        for e in edges {
+            self.ordered[self.from[e]].push(e);
+        }
+    }
+
     /// The orientation and testing phases: whether the graph is planar. Leaves the depth-first
     /// search roots in `roots` for [`Lr::run`].
     fn planar(&mut self, roots: &mut Vec<usize>) -> bool {
@@ -415,11 +440,7 @@ impl<'a> Lr<'a> {
         self.side = vec![1; edges];
         self.bottom = vec![0; edges];
         self.lowpt_edge = vec![NONE; edges];
-        for v in 0..n {
-            let mut list = self.out[v].clone();
-            list.sort_by_key(|&e| self.depth[e]);
-            self.ordered[v] = list;
-        }
+        self.order_edges();
         ind.fill(0);
         roots
             .iter()
@@ -441,16 +462,14 @@ impl<'a> Lr<'a> {
             }
         }
         let mut rot = Rotation::new(n);
+        self.order_edges();
         for v in 0..n {
-            let mut list = self.out[v].clone();
-            list.sort_by_key(|&e| self.depth[e]);
             let mut previous: Option<usize> = None;
-            for &e in &list {
+            for &e in &self.ordered[v] {
                 self.ticker.tick();
                 rot.add(v, self.to[e], None, previous);
                 previous = Some(self.to[e]);
             }
-            self.ordered[v] = list;
         }
         let mut left_ref = vec![NONE; n];
         let mut right_ref = vec![NONE; n];
@@ -543,6 +562,7 @@ pub fn check_planarity(snapshot: &Snapshot, counterexample: bool) -> Result<Plan
             (0..g.n()).map(|v| (v, rot.order(v).into_iter().map(|u| g.id(u)).collect())),
         )));
     }
+
     if !counterexample {
         return Ok(Planarity::NonPlanar(None));
     }
@@ -570,4 +590,31 @@ pub fn check_planarity(snapshot: &Snapshot, counterexample: bool) -> Result<Plan
     Ok(Planarity::NonPlanar(Some(
         kept.into_iter().map(|(u, v)| to_edge(&g, u, v)).collect(),
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shuffled_fan_nesting_order_takes_linear_key_reads() {
+        for n in [127, 1021] {
+            let path: Vec<_> = (0..n).map(|i| i * 71 % n).collect();
+            let mut adj = vec![Vec::new(); n + 1];
+            for edge in path.windows(2) {
+                adj[edge[0]].push(edge[1]);
+                adj[edge[1]].push(edge[0]);
+            }
+            for v in 0..n {
+                adj[v].push(n);
+                adj[v].sort_unstable();
+                adj[n].push(v);
+            }
+            let mut lr = Lr::new(&adj);
+            assert!(lr.planar(&mut Vec::new()));
+            let hub: Vec<_> = lr.ordered[n].iter().map(|&e| lr.to[e]).collect();
+            assert_eq!(hub, path[..n - 1]);
+            assert!(lr.depth_reads > 0 && lr.depth_reads <= 2 * (2 * n - 1));
+        }
+    }
 }
