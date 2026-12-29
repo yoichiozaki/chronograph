@@ -9,9 +9,9 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use chronograph_core::lp::{
-    BasisState, Goal, LinearProgram, LpBasis, LpOptions, LpSolution, LpStatus, Relation,
+    BasisState, Goal, LinearProgram, LpBasis, LpOptions, LpParts, LpSolution, LpStatus, Relation,
 };
-use chronograph_core::{BigInt, Rational};
+use chronograph_core::{BigInt, Error, Rational};
 
 fn r(n: i64) -> Rational {
     Rational::from(n)
@@ -556,6 +556,8 @@ fn exact_simplex_can_finish_without_a_pivot() {
     assert_eq!(s.values(), &[r(1)]);
     assert_eq!(pivots(&s), 0);
     assert_eq!(s.stats().factorizations, 1);
+    // Only this tells it from a proof of the basis from floating point.
+    assert_eq!((s.stats().refinements, s.stats().exact_solves), (0, 1));
 }
 
 #[test]
@@ -571,6 +573,13 @@ fn refinement_stops_after_twenty_floating_point_solves() {
     let s = lp.solve().unwrap();
     assert_eq!(s.objective(), Some(&total));
     assert_eq!((s.stats().float_pivots, s.stats().exact_pivots), (20, 1));
+    assert_eq!((s.stats().refinements, s.stats().exact_solves), (20, 1));
+    // The budget counts the pivots of both engines, those of the refinements too.
+    let within = |max| lp.solve_with(LpOptions::new().with_max_pivots(Some(max)));
+    assert_eq!(within(21).unwrap().stats(), s.stats());
+    for max in [20, 19, 1, 0] {
+        assert_eq!(within(max).unwrap_err(), Error::NoConvergence(max));
+    }
 }
 
 /// The status and the optimum do not depend on the units of the variables and the rows, however
@@ -781,6 +790,11 @@ fn larger_programs_agree_with_the_exact_simplex() {
             "case {case}"
         );
         assert_eq!(guided.stats().exact_pivots, 0, "case {case}");
+        assert_eq!(guided.stats().exact_solves, 0, "case {case}");
+        assert_eq!(
+            (exact.stats().refinements, exact.stats().exact_solves),
+            (0, 1)
+        );
         seen[guided.status() as usize] += 1;
     }
     assert!(seen.iter().all(|&k| k >= 5), "{seen:?}");
@@ -840,6 +854,87 @@ fn certificates_of_other_programs_are_rejected() {
         }
     }
     assert!(seen.iter().flatten().all(|&k| k >= 100), "{seen:?}");
+}
+
+/// A solution that was taken apart and put together is the same one, and one with other numbers is
+/// rejected with the condition that these violate.
+#[test]
+fn solutions_from_parts_are_checked_like_others() {
+    let mut rng = Rng(858);
+    for _ in 0..200 {
+        let lp = random_program(&mut rng);
+        let parts = lp.solve().unwrap().into_parts();
+        let again = LpSolution::from_parts(parts.clone()).unwrap();
+        again.verify(&lp).unwrap();
+        assert_eq!(again.into_parts(), parts);
+        // The parts of one status are not those of another.
+        for status in [LpStatus::Optimal, LpStatus::Infeasible, LpStatus::Unbounded] {
+            let other = LpSolution::from_parts(LpParts {
+                status,
+                ..parts.clone()
+            });
+            assert!(
+                status == parts.status
+                    || other.is_err_and(|e| { e.to_string().contains("are not the parts of an") })
+            );
+        }
+    }
+    let mut lp = LinearProgram::maximize();
+    let x = lp.add_variable(r(2), Some(r(0)), None).unwrap();
+    lp.add_constraint([(x, r(1))], Relation::LessEqual, r(3))
+        .unwrap();
+    let parts = lp.solve().unwrap().into_parts();
+    let changes: [(fn(&mut LpParts), &str); 5] = [
+        (|p| p.values.clear(), "wrong number of values"),
+        (
+            |p| p.values[0] = r(-1),
+            "variable 0 = -1 violates its bounds",
+        ),
+        (|p| p.values[0] = r(4), "constraint 0: 4 <= 3 fails"),
+        (
+            |p| p.duals[0] = r(1),
+            "reduced cost 0 does not match the duals",
+        ),
+        (
+            |p| p.objective = Some(r(7)),
+            "the objective value does not match the values",
+        ),
+    ];
+    for (change, what) in changes {
+        let mut parts = parts.clone();
+        change(&mut parts);
+        let error = LpSolution::from_parts(parts).unwrap().verify(&lp);
+        assert_eq!(
+            error.unwrap_err(),
+            Error::InvalidArgument(format!("linear program certificate rejected: {what}"))
+        );
+    }
+}
+
+/// A budget ends exactly the solves that take more pivots, and changes nothing about the others.
+#[test]
+fn a_budget_of_pivots_stops_only_what_needs_more() {
+    let mut rng = Rng(8580);
+    let mut stopped = 0;
+    for case in 0..200 {
+        let lp = random_program(&mut rng);
+        let options = LpOptions::new().with_float_guidance(case % 2 == 0);
+        let free = lp.solve_with(options).unwrap();
+        let used = pivots(&free) as u32;
+        let within = |max| lp.solve_with(options.with_max_pivots(Some(max)));
+        for max in [used, used + 1, u32::MAX] {
+            let same = within(max).unwrap();
+            assert_eq!(same.into_parts(), free.clone().into_parts(), "case {case}");
+        }
+        if used > 0 {
+            assert_eq!(
+                within(used - 1).unwrap_err(),
+                Error::NoConvergence(used - 1)
+            );
+            stopped += 1;
+        }
+    }
+    assert!(stopped >= 100, "{stopped}");
 }
 
 fn pivots(s: &LpSolution) -> u64 {

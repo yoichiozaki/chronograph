@@ -37,8 +37,8 @@ use crate::graph::Snapshot;
 use crate::lp::form::{Form, Var};
 use crate::lp::lift::Claim;
 use crate::lp::num::Num;
-use crate::lp::simplex::{End, Simplex, Work, pivot_limit};
-use crate::lp::{BasisState, LpBasis, LpStatus, Outcome, exact_outcome, prove};
+use crate::lp::simplex::{Budget, End, Simplex, Work, pivot_limit};
+use crate::lp::{BasisState, LpBasis, LpStatus, Outcome, check_nonzeros, exact_outcome, prove};
 use crate::rational::{Fractions, Rational};
 
 /// One commodity of a [`multicommodity_flow`]: flow from `source` to `sink`.
@@ -110,6 +110,40 @@ pub struct MulticommodityStats {
     pub float_pivots: u64,
     /// Pivots of the exact simplex, all rounds.
     pub exact_pivots: u64,
+    /// Refinements of a basis in the exact rounds: further floating-point solves of a master problem
+    /// after its exact solution had refuted the basis (see
+    /// [`LpStats::refinements`](crate::lp::LpStats::refinements)). Their pivots are among
+    /// `float_pivots`.
+    pub refinements: u64,
+    /// Exact rounds in which the exact simplex had to finish, with or without a pivot. In the others,
+    /// the exact check proved the basis from floating point.
+    pub exact_solves: u64,
+}
+
+/// Options of [`multicommodity_flow_with`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FlowOptions {
+    max_pivots: Option<u32>,
+}
+
+impl FlowOptions {
+    /// The defaults: no budget of pivots.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The most pivots that all rounds together may take, those in floating point and the exact ones
+    /// (default `None`: no limit). A flow that needs more ends with [`Error::NoConvergence`]. As long
+    /// as it does not, a budget changes nothing about the answer.
+    pub fn with_max_pivots(mut self, max: Option<u32>) -> Self {
+        self.max_pivots = max;
+        self
+    }
+
+    /// The budget of pivots.
+    pub fn max_pivots(&self) -> Option<u32> {
+        self.max_pivots
+    }
 }
 
 /// An edge `(u, v)` with an exact rational value.
@@ -146,7 +180,55 @@ pub struct MulticommodityFlow {
     stats: MulticommodityStats,
 }
 
+/// What a [`MulticommodityFlow`] consists of, to save it and to make it again
+/// ([`MulticommodityFlow::from_parts`]). The fields are what the methods of the flow of the same names
+/// return.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(missing_docs)]
+pub struct FlowParts {
+    pub objective: FlowObjective,
+    pub status: LpStatus,
+    pub value: Option<Rational>,
+    pub routed: Vec<Rational>,
+    pub flows: Vec<Vec<RationalEdge>>,
+    pub lengths: Vec<RationalEdge>,
+    pub potentials: Vec<Rational>,
+    pub bound: Rational,
+    pub stats: MulticommodityStats,
+}
+
 impl MulticommodityFlow {
+    /// The flow with these parts, as [`MulticommodityFlow::into_parts`] returned them. Nothing is
+    /// checked: whether it solves a problem is what [`MulticommodityFlow::verify`] finds out.
+    pub fn from_parts(parts: FlowParts) -> Self {
+        MulticommodityFlow {
+            objective: parts.objective,
+            status: parts.status,
+            value: parts.value,
+            routed: parts.routed,
+            flows: parts.flows,
+            lengths: parts.lengths,
+            potentials: parts.potentials,
+            bound: parts.bound,
+            stats: parts.stats,
+        }
+    }
+
+    /// Takes the flow apart, for example to save it.
+    pub fn into_parts(self) -> FlowParts {
+        FlowParts {
+            objective: self.objective,
+            status: self.status,
+            value: self.value,
+            routed: self.routed,
+            flows: self.flows,
+            lengths: self.lengths,
+            potentials: self.potentials,
+            bound: self.bound,
+            stats: self.stats,
+        }
+    }
+
     /// The objective solved.
     pub fn objective(&self) -> &FlowObjective {
         &self.objective
@@ -196,9 +278,19 @@ impl MulticommodityFlow {
         self.stats
     }
 
-    /// Checks the flows and the certificate against the problem in exact arithmetic, with its
-    /// own shortest-path searches: `Ok(())`, or [`Error::InvalidArgument`] naming the first
-    /// failed condition. [`multicommodity_flow`] calls it before returning.
+    /// Checks the flows and the certificate against the problem in exact arithmetic, with loops and
+    /// shortest-path searches of its own, nothing of the solver: `Ok(())`, or
+    /// [`Error::InvalidArgument`] naming the first failed condition. [`multicommodity_flow`] calls it
+    /// before returning.
+    ///
+    /// The flow may come [from its parts](MulticommodityFlow::from_parts), and `snapshot` may be
+    /// another version than the one it was computed for: `Ok` then says that the flow is feasible and
+    /// optimal there too. The flows are checked first, so an error about the certificate (a potential,
+    /// a length or the bound) means that they are feasible, but not proved to be the best; another
+    /// certificate may prove it. An edge without a length has length 0, also one that is new.
+    ///
+    /// Commodities that the problem could not have are the same errors as for
+    /// [`multicommodity_flow`], for example [`Error::NodeNotFound`].
     pub fn verify(&self, snapshot: &Snapshot, commodities: &[Commodity]) -> Result<()> {
         flow_check::check(snapshot, commodities, self)
     }
@@ -706,12 +798,15 @@ struct Master<'p, 'a> {
     specials: usize,
     paths: Vec<PathColumn>,
     seen: HashSet<(usize, Vec<u32>)>,
+    /// Entries of all columns.
+    nonzeros: usize,
     basis: LpBasis,
+    budget: Budget,
     stats: MulticommodityStats,
 }
 
 impl<'p, 'a> Master<'p, 'a> {
-    fn new(p: &'p Problem<'a>) -> Self {
+    fn new(p: &'p Problem<'a>, options: FlowOptions) -> Self {
         let k = p.commodities.len();
         let mut crow = vec![None; k];
         let mut rows = 0;
@@ -743,7 +838,9 @@ impl<'p, 'a> Master<'p, 'a> {
             specials,
             paths: Vec::new(),
             seen: HashSet::new(),
+            nonzeros: if specials > 0 { rows } else { 0 },
             basis,
+            budget: Budget::new(options.max_pivots),
             stats: MulticommodityStats::default(),
         }
     }
@@ -775,6 +872,7 @@ impl<'p, 'a> Master<'p, 'a> {
                 self.basis.constraints.push(BasisState::Basic);
             }
         }
+        self.nonzeros += arcs.len() + usize::from(self.crow[commodity].is_some());
         self.paths.push(PathColumn { commodity, arcs });
         self.basis.variables.push(BasisState::Lower);
         self.stats.columns += 1;
@@ -896,7 +994,8 @@ impl<'p, 'a> Master<'p, 'a> {
 
     fn check_dimensions(&self) -> Result<()> {
         let size = self.rows().max(self.specials + self.paths.len());
-        crate::lp::check_position(size.saturating_sub(1))
+        crate::lp::check_position(size.saturating_sub(1))?;
+        check_nonzeros(self.nonzeros, 0).map(drop)
     }
 
     /// The restricted master problem in computational form (a minimization).
@@ -944,14 +1043,15 @@ impl<'p, 'a> Master<'p, 'a> {
     }
 
     /// Solves the master problem in floating point and takes over the basis, unless it means nothing.
-    fn solve_roughly(&mut self, s: &mut Simplex<f64>) -> End {
+    fn solve_roughly(&mut self, s: &mut Simplex<f64>) -> Result<End> {
         let before = s.work.pivots;
-        let end = s.solve(Some(pivot_limit(s.form.sizes())));
+        let end = s.solve(self.budget.limit(Some(pivot_limit(s.form.sizes()))));
+        self.budget.spend(s.work.pivots - before)?;
         self.stats.float_pivots += s.work.pivots - before;
         if end != End::Overflow {
             self.basis = s.basis();
         }
-        end
+        Ok(end)
     }
 
     /// Looks for paths that take the demands of a min-cost problem all together, in floating point:
@@ -973,7 +1073,7 @@ impl<'p, 'a> Master<'p, 'a> {
         let mut s = Simplex::new(form, Some(&self.basis));
         let mut missing = f64::INFINITY;
         loop {
-            let end = self.solve_roughly(&mut s);
+            let end = self.solve_roughly(&mut s)?;
             let rest = s.values()[..self.specials].iter().sum::<f64>();
             if end != End::Optimal || rest >= missing {
                 return Ok(false);
@@ -1093,7 +1193,8 @@ impl<'p, 'a> Master<'p, 'a> {
 /// whose source is its sink, a negative demand, a missing demand where the objective needs one,
 /// a concurrent problem without a positive demand, an invalid cost attribute or a min-cost
 /// problem on a multigraph. [`Error::LimitExceeded`] for more than 2³² − 1 positive non-loop
-/// arcs, or more than 2³¹ rows or columns in a restricted master problem.
+/// arcs, or for a restricted master problem with more than 2³¹ rows, 2³¹ columns (the generated paths,
+/// and `λ` or one per commodity for minimum costs) or 2³² − 1 nonzero coefficients.
 ///
 /// ```
 /// use chronograph_core::{Graph, Rational};
@@ -1118,9 +1219,20 @@ pub fn multicommodity_flow(
     commodities: &[Commodity],
     objective: FlowObjective,
 ) -> Result<MulticommodityFlow> {
+    multicommodity_flow_with(snapshot, commodities, objective, FlowOptions::new())
+}
+
+/// [`multicommodity_flow`] with options: [`Error::NoConvergence`] if it needs more pivots than
+/// [`FlowOptions::with_max_pivots`] allows.
+pub fn multicommodity_flow_with(
+    snapshot: &Snapshot,
+    commodities: &[Commodity],
+    objective: FlowObjective,
+    options: FlowOptions,
+) -> Result<MulticommodityFlow> {
     let g = snapshot.frozen();
     let problem = Problem::new(snapshot, &g, commodities, &objective)?;
-    let result = solve(&problem)?;
+    let result = solve(&problem, options)?;
     result.verify(snapshot, commodities)?;
     Ok(result)
 }
@@ -1128,8 +1240,8 @@ pub fn multicommodity_flow(
 /// Rounds priced with floating-point duals before every round is exact.
 const FLOAT_ROUND_LIMIT: u64 = 2000;
 
-fn solve(p: &Problem<'_>) -> Result<MulticommodityFlow> {
-    let mut master = Master::new(p);
+fn solve(p: &Problem<'_>, options: FlowOptions) -> Result<MulticommodityFlow> {
+    let mut master = Master::new(p, options);
     master.first_paths();
     let min_cost = matches!(p.objective, FlowObjective::MinCost(_));
     let mut solution = None;
@@ -1169,7 +1281,7 @@ fn column_generation(
         let known = (master.edge_of_row.len(), master.paths.len());
         if let Some(s) = float.as_mut().filter(|_| float_rounds < FLOAT_ROUND_LIMIT) {
             float_rounds += 1;
-            match master.solve_roughly(s) {
+            match master.solve_roughly(s)? {
                 End::Optimal if master.price_roughly(s.duals(), phase) > 0 => {
                     master.extend(s, known, phase)?;
                     continue;
@@ -1181,16 +1293,22 @@ fn column_generation(
         master.stats.exact_rounds += 1;
         let form = master.form(&master.exact, phase)?;
         let mut work = Work::default();
-        let proved = prove(&form, &mut master.basis, &mut Claim::Optimal, &mut work);
+        let (basis, budget) = (&mut master.basis, &mut master.budget);
+        let proved = prove(&form, basis, &mut Claim::Optimal, &mut work, budget)?;
         master.stats.float_pivots += work.pivots;
-        let outcome = proved.unwrap_or_else(|| {
-            let mut exact = Simplex::new(form, Some(&master.basis));
-            let outcome = exact_outcome(&mut exact);
-            work.add(&exact.work);
-            master.stats.exact_pivots += exact.work.pivots;
-            master.basis = exact.basis();
-            outcome
-        });
+        master.stats.refinements += work.refinements;
+        let outcome = match proved {
+            Some(outcome) => outcome,
+            None => {
+                let mut exact = Simplex::new(form, Some(basis));
+                let outcome = exact_outcome(&mut exact, budget)?;
+                work.add(&exact.work);
+                master.stats.exact_solves += 1;
+                master.stats.exact_pivots += exact.work.pivots;
+                master.basis = exact.basis();
+                outcome
+            }
+        };
         if let Some(s) = float.as_mut().filter(|_| work.pivots > 0) {
             s.install(&master.basis);
         }
@@ -1376,6 +1494,40 @@ fn dual_bound(p: &Problem<'_>, len: &[Rational], potentials: &[Rational]) -> Rat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_master_problem_counts_its_nonzeros() {
+        let mut g = crate::Graph::undirected();
+        g.add_nodes(["a", "b", "c"]).unwrap();
+        g.add_edges([("a", "b", 2), ("b", "c", 1), ("a", "c", 1)])
+            .unwrap();
+        let s = g.commit("triangle");
+        let g = s.frozen();
+        let list = [
+            ("a", "c", Some(2)),
+            ("b", "c", Some(1)),
+            ("a", "b", Some(0)),
+        ]
+        .map(|(u, v, d)| Commodity::new(u, v, d.map(Rational::from)));
+        for objective in [
+            FlowObjective::MaxTotal,
+            FlowObjective::MaxConcurrent,
+            FlowObjective::MinCost("cost".into()),
+        ] {
+            let p = Problem::new(&s, &g, &list, &objective).unwrap();
+            let mut master = Master::new(&p, FlowOptions::new());
+            master.first_paths();
+            let form = master.form(&master.exact, Phase::Two).unwrap();
+            assert_eq!(master.nonzeros, form.entries().0.len(), "{objective:?}");
+            master.nonzeros = u32::MAX as usize;
+            assert!(master.check_dimensions().is_ok());
+            master.nonzeros += 1;
+            assert!(matches!(
+                master.check_dimensions(),
+                Err(Error::LimitExceeded(_))
+            ));
+        }
+    }
 
     #[test]
     fn edge_and_arc_positions_never_use_the_missing_marker() {

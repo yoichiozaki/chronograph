@@ -144,8 +144,8 @@ pub use links::*;
 pub use matching::*;
 pub use misc::*;
 pub use multicommodity::{
-    Commodity, FlowObjective, MulticommodityFlow, MulticommodityStats, RationalEdge,
-    multicommodity_flow,
+    Commodity, FlowObjective, FlowOptions, FlowParts, MulticommodityFlow, MulticommodityStats,
+    RationalEdge, multicommodity_flow, multicommodity_flow_with,
 };
 pub use operators::*;
 pub use paths::*;
