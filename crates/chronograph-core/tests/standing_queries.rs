@@ -1973,6 +1973,40 @@ fn full_evaluations_count_their_work() {
 }
 
 #[test]
+fn a_row_limit_follows_the_query_but_does_not_change_its_identity() {
+    use chronograph_core::query::{QueryOptions, query_with};
+
+    let mut g = Graph::directed();
+    g.add_node("a").unwrap();
+    let first = g.commit("");
+    g.add_node("b").unwrap();
+    let second = g.commit("");
+    let params = BTreeMap::new();
+    let options = StandingOptions::new().with_max_rows(Some(1));
+    let count = "MATCH (n) RETURN count(*)";
+    let sq = StandingQuery::build_with(&first, count, &params, options).unwrap();
+    let moved = sq.clone().with_policy(UpdatePolicy::Dynamic);
+    let err = moved.at(&second).unwrap_err();
+    assert!(matches!(err, Error::LimitExceeded(_)));
+    let fresh = query_with(&second, count, &params, &QueryOptions { max_rows: Some(1) });
+    assert_eq!(err.to_string(), fresh.unwrap_err().to_string());
+    assert_eq!(moved.result(), query(&first, count, &params).unwrap());
+    let unlimited = StandingQuery::build(&second, count, &params).unwrap();
+    assert_eq!(
+        moved.changes(&unlimited).unwrap().added,
+        unlimited.result().rows
+    );
+
+    let page = "MATCH (n) RETURN n LIMIT 1";
+    let sq = StandingQuery::build_with(&first, page, &params, options).unwrap();
+    let next = sq.at(&second).unwrap();
+    assert_eq!(next.result(), query(&second, page, &params).unwrap());
+    assert!(!next.is_maintained());
+    assert_eq!(next.mode(), UpdateMode::Rebuild);
+    assert!(next.stats().reason.as_ref().unwrap().contains("max_rows"));
+}
+
+#[test]
 fn an_error_after_the_page_makes_the_query_recomputed_until_it_disappears() {
     let text = "MATCH (n) RETURN 10 / n.k AS x LIMIT 1";
     let mut g = Graph::directed();
