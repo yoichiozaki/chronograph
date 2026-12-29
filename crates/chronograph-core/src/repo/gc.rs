@@ -257,8 +257,8 @@ impl Repository {
     /// or a ref is unreadable, this fails before anything is deleted. A collection that fails
     /// later or is interrupted leaves a complete repository, and the next one finishes the work.
     /// Only one runs at a time: another one waits for the lock timeout and then fails with
-    /// `Locked`, as it does if a crash left the lock file `gc.lock` behind. A dry run changes
-    /// nothing and takes no lock. Like a collection, it waits for writers that are at work, to tell
+    /// `Locked`, as it does if a crash left the lock file `gc.lock` behind and it is not certain that
+    /// its process runs no more. A dry run changes nothing and takes no lock. Like a collection, it waits for writers that are at work, to tell
     /// their temporary files from those that nobody needs.
     ///
     /// ```

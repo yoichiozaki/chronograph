@@ -168,7 +168,11 @@ refs/<name>                 a ref: its commit ID in hex and a newline (nested na
                             existing one only in case, and readers compare names exactly)
 refs/<name>.lock            exists only while a writer updates the ref
 gc.lock                     exists only while a garbage collection runs
+<lock file>.lock            exists only while somebody removes the lock file of a dead process
 ```
+
+`refs` and `objects` are made when the repository is created. A writer that does not find them, or the
+marker, does not make them again: the repository has gone.
 
 Every file is written to a temporary file in the same directory (a name starting with `.` and
 ending with `.tmp`, never a valid object or ref name, made of the process ID, a random number and
@@ -176,6 +180,18 @@ a counter; a writer that finds a name taken tries another and never touches a fi
 create), synced and renamed into place; on POSIX the directory is then synced, as is the parent
 of every directory created and the directory of a deleted ref. Object files never change once
 written; a writer that finds an object already present keeps it.
+
+A **lock file** is created exclusively, and the lock is held as long as the file exists, whatever is in it.
+Its content only tells the next one whether the holder can still be alive: the process ID in decimal
+and a newline and, where the system tells enough (Linux), a second line with the start of the process in
+clock ticks since the boot, the host name, the boot ID, the PID namespace and the time namespace, separated
+by spaces. Somebody who finds the same machine, boot and namespaces there, and no process with this ID
+and start, may remove the file. For that it holds the lock file `<lock file>.lock` and reads the
+content again, so that it cannot remove the lock of somebody who was faster. If anything is missing or
+different, the lock stays. Earlier versions wrote the process ID alone, and only look whether the file
+is there, so they can use a repository together with this one. On Windows the holder keeps the file open
+so that the system deletes it when the process ends. Directly before a holder changes what the lock
+protects, it makes sure that the file is still its own.
 
 Where the file system ignores case, the file of a ref opens under every spelling of its name. A
 reader therefore reads the file, asks how its name is spelled, and reads it again. The answer counts
@@ -221,8 +237,8 @@ files. Everybody else follows these rules:
 
 So at every moment, and after a crash at any point, the whole history of every object that has its
 own name is there, and a collection that was interrupted is finished by the next one. The time a
-file was last modified tells the age of an object: storing an object again, or moving a ref away
-from it, sets that time to now.
+file was last modified tells the age of an object: storing or uploading an object again, or moving a
+ref away from it, sets that time to now.
 
 A **commit object** encodes one commit. Varints and zigzag encoding are as in the snapshot format;
 a *string* is a varint byte length followed by UTF-8 bytes. A change commit links to its parent, a

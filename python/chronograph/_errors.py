@@ -431,8 +431,8 @@ class RepositoryError(ChronographError, OSError):
 
 class RepositoryLockedError(RepositoryError, TimeoutError):
     """A ref update waited longer than the repository's ``lock_timeout`` for another writer's
-    lock file. If no writer is running (a crashed process), delete the lock file named in the
-    message."""
+    lock file. The lock of a crashed process is taken over where the system can tell that it runs
+    no more. If it is still there and no writer is running, delete the lock file named in the message."""
 
 
 class CommitNotFoundError(NotFoundError):
