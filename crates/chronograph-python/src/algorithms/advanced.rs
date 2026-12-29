@@ -341,7 +341,8 @@ fn approximate_personalized_pagerank<'py>(
     .to_py(py)
 }
 
-/// ``(conductance, nodes)`` of the best prefix of the nodes ordered by decreasing score.
+/// ``(conductance, nodes)`` of the best prefix of nodes with positive scores, ordered by
+/// decreasing score.
 #[pyfunction]
 #[pyo3(signature = (snapshot, scores, *, weighted = false))]
 fn sweep_cut<'py>(

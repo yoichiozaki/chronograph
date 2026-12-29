@@ -25,7 +25,7 @@ fn plain_neighbors(g: &Frozen, v: usize) -> Vec<u32> {
 }
 
 /// Size of the intersection of two ascending slices.
-fn common(a: &[u32], b: &[u32]) -> usize {
+pub(super) fn common(a: &[u32], b: &[u32]) -> usize {
     let (mut i, mut j, mut n) = (0, 0, 0);
     while i < a.len() && j < b.len() {
         match a[i].cmp(&b[j]) {
@@ -169,13 +169,12 @@ fn directed_clustering(g: &Frozen, weighted: bool) -> Vec<f64> {
     };
     let succ: Vec<Vec<u32>> = (0..n).map(|v| strip(g.out(v), v)).collect();
     let pred: Vec<Vec<u32>> = (0..n).map(|v| strip(g.inc(v), v)).collect();
-    let top = max_weight(g);
-    // Weight of arc a -> b, normalized (0 if absent).
-    let w = |a: usize, b: usize| g.weight(a, b).map_or(0.0, |x| x as f64 / top);
+    let top = if weighted { max_weight(g) } else { 1.0 };
+    let mut weights = vec![[0.0; 2]; if weighted { n } else { 0 }];
     (0..n)
         .map(|i| {
             let t = if weighted {
-                weighted_directed_triangles(i, &pred, &succ, &w)
+                weighted_directed_triangles(g, i, top, &mut weights)
             } else {
                 // k ranges over (pred_i ∩ pred_j) + (pred_i ∩ succ_j) + (succ_i ∩ pred_j) +
                 // (succ_i ∩ succ_j) for every in- or out-neighbor j, with multiplicity.
@@ -204,57 +203,34 @@ fn directed_clustering(g: &Frozen, weighted: bool) -> Vec<f64> {
 /// Weighted directed triangle sum of NetworkX's `_directed_weighted_triangles_and_degree_iter`:
 /// for every neighbor `j` of `i` and every `k` in the four predecessor/successor intersections,
 /// the cube root of the product of the three arc weights in the orientations of that term.
-fn weighted_directed_triangles(
-    i: usize,
-    pred: &[Vec<u32>],
-    succ: &[Vec<u32>],
-    w: &dyn Fn(usize, usize) -> f64,
-) -> f64 {
-    let ticker = Ticker::new();
-    let has = |list: &[u32], x: usize| list.binary_search(&(x as u32)).is_ok();
+fn weighted_directed_triangles(g: &Frozen, i: usize, top: f64, weights: &mut [[f64; 2]]) -> f64 {
+    // Keep the addition order: incoming before outgoing for both j and k.
+    let incident = |v: usize| {
+        g.inc(v)
+            .iter()
+            .zip(g.inc_w(v))
+            .chain(g.out(v).iter().zip(g.out_w(v)))
+            .filter(move |&(&u, _)| u as usize != v)
+            .map(|(&u, &w)| (u as usize, w as f64 / top))
+    };
     let mut t = 0.0;
-    for &j in &pred[i] {
-        ticker.tick_by(1 + pred[i].len() + succ[i].len());
-        let j = j as usize;
-        for &k in &pred[i] {
-            let k = k as usize;
-            if has(&pred[j], k) {
-                t += cbrt(w(j, i) * w(k, i) * w(k, j));
-            }
-            if has(&succ[j], k) {
-                t += cbrt(w(j, i) * w(k, i) * w(j, k));
+    for (j, ij) in incident(i) {
+        for (&k, &w) in g.inc(j).iter().zip(g.inc_w(j)) {
+            weights[k as usize][0] = w as f64 / top;
+        }
+        for (&k, &w) in g.out(j).iter().zip(g.out_w(j)) {
+            weights[k as usize][1] = w as f64 / top;
+        }
+        weights[j] = [0.0; 2];
+        for (k, ik) in incident(i) {
+            for jk in weights[k] {
+                if jk != 0.0 {
+                    t += cbrt(ij * ik * jk);
+                }
             }
         }
-        for &k in &succ[i] {
-            let k = k as usize;
-            if has(&pred[j], k) {
-                t += cbrt(w(j, i) * w(i, k) * w(k, j));
-            }
-            if has(&succ[j], k) {
-                t += cbrt(w(j, i) * w(i, k) * w(j, k));
-            }
-        }
-    }
-    for &j in &succ[i] {
-        ticker.tick_by(1 + pred[i].len() + succ[i].len());
-        let j = j as usize;
-        for &k in &pred[i] {
-            let k = k as usize;
-            if has(&pred[j], k) {
-                t += cbrt(w(i, j) * w(k, i) * w(k, j));
-            }
-            if has(&succ[j], k) {
-                t += cbrt(w(i, j) * w(k, i) * w(j, k));
-            }
-        }
-        for &k in &succ[i] {
-            let k = k as usize;
-            if has(&pred[j], k) {
-                t += cbrt(w(i, j) * w(i, k) * w(k, j));
-            }
-            if has(&succ[j], k) {
-                t += cbrt(w(i, j) * w(i, k) * w(j, k));
-            }
+        for &k in g.inc(j).iter().chain(g.out(j)) {
+            weights[k as usize] = [0.0; 2];
         }
     }
     t

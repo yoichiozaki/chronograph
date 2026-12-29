@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use super::clustering::{DegreeKind, parse_degree, strength_of};
 use super::frozen::Frozen;
-use super::operators::complement_edges;
+use super::operators::{complement_edges, missing_pairs};
 use super::{NodeMap, check_memory, require_directed, require_nodes, to_ids, to_map};
 use crate::bigint::{BigInt, ratio_to_f64};
 use crate::cancel::Large;
@@ -318,13 +318,8 @@ pub fn non_edges(snapshot: &Snapshot) -> Result<Vec<(Arc<str>, Arc<str>)>> {
         format_args!("a list of the {count} pairs without an edge"),
     )?;
     let mut out = Large::new(Vec::with_capacity(count as usize));
-    for u in 0..g.n() {
-        let start = if g.directed { 0 } else { u + 1 };
-        for v in start..g.n() {
-            if u != v && !g.has_edge(u, v) {
-                out.push((g.id(u), g.id(v)));
-            }
-        }
+    for (u, v) in missing_pairs(&g) {
+        out.push((g.id(u), g.id(v)));
     }
     Ok(out.into_inner())
 }

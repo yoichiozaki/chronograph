@@ -559,13 +559,11 @@ fn complete_matrix(g: &Frozen, weighted: bool) -> Result<Dist> {
     let mut d = square(k, 0u128, 1)?;
     for u in 0..k {
         g.tick_by(1 + k / 8);
-        for v in 0..k {
+        for (&v, &w) in g.out(u).iter().zip(g.out_w(u)) {
+            let v = v as usize;
             if u == v {
                 continue;
             }
-            let w = g
-                .weight(u, v)
-                .ok_or_else(|| Error::InvalidArgument("the graph must be complete".into()))?;
             d[u * k + v] = if weighted { u128::from(w) } else { 1 };
         }
     }
@@ -714,10 +712,13 @@ pub fn is_tournament(snapshot: &Snapshot) -> Result<bool> {
     let g = snapshot.frozen();
     require_directed(&g)?;
     let n = g.n();
-    if (0..n).any(|v| g.has_self_loop(v)) || g.edges != n * n.saturating_sub(1) / 2 {
+    if g.edges as u64 != n as u64 * n.saturating_sub(1) as u64 / 2 {
         return Ok(false);
     }
-    Ok((0..n).all(|u| (u + 1..n).all(|v| g.has_edge(u, v) != g.has_edge(v, u))))
+    Ok((0..n).all(|u| {
+        let (a, b) = (g.out(u), g.inc(u));
+        a.len() + b.len() == n - 1 && super::clustering::common(a, b) == 0
+    }))
 }
 
 /// A Hamiltonian path of a tournament by insertion, as NetworkX's `tournament.hamiltonian_path`
@@ -733,12 +734,19 @@ pub fn tournament_hamiltonian_path(snapshot: &Snapshot) -> Result<Path> {
     let g = snapshot.frozen();
     let n = g.n();
     let mut path: Vec<usize> = Vec::with_capacity(n);
+    let mut successor = vec![false; n];
     for v in (0..n).rev() {
+        for &u in g.out(v) {
+            successor[u as usize] = true;
+        }
         let at = path
             .iter()
-            .position(|&u| !g.has_edge(u, v))
+            .position(|&u| successor[u])
             .unwrap_or(path.len());
         path.insert(at, v);
+        for &u in g.out(v) {
+            successor[u as usize] = false;
+        }
     }
     Ok(to_ids(&g, path))
 }

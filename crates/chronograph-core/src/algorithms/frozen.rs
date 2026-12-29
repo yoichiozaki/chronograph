@@ -22,6 +22,49 @@ use crate::version::Lineage;
 /// Index meaning "no node" in parent and predecessor arrays.
 pub(crate) const NONE: u32 = u32::MAX;
 
+#[cfg(test)]
+thread_local! {
+    static ROW_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn row_index(row: &[u32], v: usize) -> Option<usize> {
+    row.binary_search_by(|x| {
+        #[cfg(test)]
+        ROW_COMPARISONS.set(ROW_COMPARISONS.get() + 1);
+        x.cmp(&(v as u32))
+    })
+    .ok()
+}
+
+#[test]
+fn dense_scans_do_not_search_each_pair() {
+    use super::{clustering, generators, links, operators, stats, tsp};
+    for n in [16, 32] {
+        let clique = generators::complete_graph(n, false).unwrap();
+        let directed = generators::complete_graph(n, true).unwrap();
+        let tournament = generators::random_tournament(n, 42).unwrap();
+        ROW_COMPARISONS.set(0);
+        let scores = links::jaccard_coefficient(&clique, Some(&[("0", "1")])).unwrap();
+        assert_eq!(scores[0].2, (n - 2) as f64 / n as f64);
+        assert_eq!(ROW_COMPARISONS.replace(0), 0);
+        assert!(
+            clustering::clustering(&directed, true)
+                .values()
+                .all(|&x| x == 1.0)
+        );
+        assert_eq!(ROW_COMPARISONS.replace(0), 0);
+        assert_eq!(operators::complement(&clique).unwrap().frozen().edges, 0);
+        assert!(stats::non_edges(&clique).unwrap().is_empty());
+        assert_eq!(tsp::greedy_tsp(&clique, None, true).unwrap().len(), n + 1);
+        assert_eq!(
+            tsp::tournament_hamiltonian_path(&tournament).unwrap().len(),
+            n
+        );
+        // One self-loop check per row is fine.
+        assert!(ROW_COMPARISONS.get() <= 4 * n * (1 + n.ilog2() as usize));
+    }
+}
+
 /// Node indexes by handle: an array over all handles below the bound or, where that would be much
 /// larger than the view itself (a small branch after a sibling interned many IDs), the nodes'
 /// handles in ascending order for binary search. Either way its size is `O(n + m)`.
@@ -286,12 +329,12 @@ impl Rows {
     /// Weight of edge `u -> v` (either orientation if undirected).
     pub(crate) fn weight(&self, u: usize, v: usize) -> Option<u64> {
         let to = self.out(u);
-        to.binary_search(&(v as u32)).ok().map(|i| self.out_w(u)[i])
+        row_index(to, v).map(|i| self.out_w(u)[i])
     }
 
     #[inline]
     pub(crate) fn has_edge(&self, u: usize, v: usize) -> bool {
-        self.out(u).binary_search(&(v as u32)).is_ok()
+        row_index(self.out(u), v).is_some()
     }
 
     #[inline]
