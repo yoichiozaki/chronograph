@@ -306,8 +306,13 @@ class LinearPrograms(HighsTestCase):
         self.assertTrue(all(isinstance(v, Fraction) for v in [*res.x, *res.duals]))
         self.assertIn("optimal", repr(res))
         self.assertEqual(
-            set(res.stats), {"float_pivots", "exact_pivots", "bland_pivots", "factorizations", "basis_repairs"}
+            set(res.stats),
+            {
+                *("float_pivots", "exact_pivots", "bland_pivots", "factorizations", "basis_repairs"),
+                *("refinements", "exact_solves"),
+            },
         )
+        self.assertEqual((res.stats["refinements"], res.stats["exact_solves"]), (0, 0))
 
     def test_beale_terminates_and_certificates_hold(self) -> None:
         c = [Fraction(-3, 4), Fraction(150), Fraction(-1, 50), Fraction(6)]
@@ -642,6 +647,82 @@ class Scenarios(HighsTestCase):
                 check_certificate(last, c, rows, bounds, maximize)
                 seen[status] += 1
         self.assertGreater(min(seen.values()), 15)
+
+    def test_a_saved_result_is_checked_against_another_program(self) -> None:
+        """Where its certificate still holds, the changed program has the same status and optimum."""
+        rng = random.Random(858)
+        seen: dict[tuple[str, bool], int] = {}
+        for case in range(150):
+            c, rows, bounds, maximize = random_program(rng, rng.randint(1, 3), rng.randint(1, 3))
+            lp = alg.LinearProgram(c, rows, bounds=bounds, maximize=maximize)
+            solved = lp.solve(float_guidance=case % 2 == 0)
+            saved = pickle.loads(pickle.dumps(solved, case % (pickle.HIGHEST_PROTOCOL + 1)))
+            self.assertIs(saved.verify(lp), True)
+            check_certificate(saved, c, rows, bounds, maximize)
+            for _ in range(4):
+                change(rng, lp, c, rows, bounds)
+                try:
+                    proved = saved.verify(lp)
+                except cg.InvalidValueError as e:
+                    proved = False
+                    self.assertRegex(str(e), "linear program certificate rejected: ")
+                if proved:
+                    status, value = solve_vertices(c, rows, bounds, maximize)
+                    self.assertEqual((saved.status, saved.objective), (status, value))
+                key = (saved.status, proved)
+                seen[key] = seen.get(key, 0) + 1
+        self.assertEqual(len(seen), 6, seen)
+        self.assertGreaterEqual(min(seen.values()), 10, seen)
+
+    def test_a_rejection_names_the_condition(self) -> None:
+        lp = alg.LinearProgram([2], [([1], "<=", 3)], maximize=True)
+        res = lp.solve()
+        lp.set_rhs(0, 2)
+        with self.assertRaisesRegex(cg.InvalidValueError, r"rejected: constraint 0: 3 <= 2 fails$"):
+            res.verify(lp)
+        lp.set_rhs(0, 4)
+        with self.assertRaisesRegex(cg.InvalidValueError, r"rejected: complementary slackness: constraint 0 has a nonzero dual but is not tight$"):
+            res.verify(lp)
+        lp.add_variable(1)
+        with self.assertRaisesRegex(cg.InvalidValueError, r"rejected: wrong number of values$"):
+            res.verify(lp)
+        with self.assertRaises(TypeError):
+            res.verify([2])  # type: ignore[arg-type]
+
+    def test_numbers_of_any_size_are_saved(self) -> None:
+        huge = 10**5000
+        for number in (huge, Fraction(-1, huge), Fraction(huge + 1, huge - 1)):
+            lp = alg.LinearProgram([1], bounds=(number, None))
+            for protocol in range(pickle.HIGHEST_PROTOCOL + 1):
+                saved = pickle.loads(pickle.dumps(lp.solve(), protocol))
+                self.assertTrue(saved.objective == number and saved.verify(lp))
+        restore, saved = lp.solve().__reduce__()
+        for objective in (b"\0", saved[1][:-1], saved[1] * 2, saved[1][:-1] + b"\0" * 9):
+            with self.assertRaisesRegex(cg.InvalidValueError, "this is not a saved result$"):
+                restore(saved[0], objective, *saved[2:])
+
+    def test_a_budget_of_pivots(self) -> None:
+        rng = random.Random(8580)
+        rows: list[Any] = [([rng.randint(1, 9) for _ in range(12)], "<=", rng.randint(50, 90)) for _ in range(12)]
+        lp = alg.LinearProgram([rng.randint(1, 9) for _ in range(12)], rows, maximize=True)
+        for guidance in (False, True):
+            free = lp.solve(float_guidance=guidance)
+            used = pivots(free)
+            self.assertGreater(used, 1)
+            same = lp.solve(float_guidance=guidance, max_pivots=used)
+            self.assertEqual((same.x, same.duals, same.stats), (free.x, free.duals, free.stats))
+            self.assertEqual(lp.solve(basis=free.basis, float_guidance=guidance, max_pivots=0).x, free.x)
+            for most in (used - 1, 0):
+                with self.assertRaises(cg.ConvergenceError) as caught:
+                    lp.solve(float_guidance=guidance, max_pivots=most)
+                self.assertEqual(caught.exception.iterations, most)
+        with self.assertRaises(cg.ConvergenceError):
+            alg.linear_program([1], [([1], "<=", 4)], maximize=True, max_pivots=0)
+        for wrong in (-1, 2**32):
+            with self.assertRaises(cg.LimitExceededError):
+                lp.solve(max_pivots=wrong)
+        with self.assertRaises(TypeError):
+            lp.solve(max_pivots=1.5)  # type: ignore[arg-type]
 
     def test_scenarios_match_highs(self) -> None:
         self.require_scipy()

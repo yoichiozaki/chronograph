@@ -235,8 +235,8 @@ parameters! {
     alpha aspect_ratio best_n beta center classes constraint cost cutoff d damping depth_limit
     digest_size disjointness drop epsilon exact_limit extra h importance_factor iterations k
     keep_last l label_noise length_bound levels limit lock_timeout log2m m m1 m2 max_distance
-    max_facts max_iter max_iterations max_level max_nodes max_rows max_solutions max_tries max_work
-    min_age_seconds n n1 n2 niter nrand nswap number_of_nodes p p_in p_out port properties q r
+    max_facts max_iter max_iterations max_level max_nodes max_pivots max_rows max_solutions max_tries
+    max_work min_age_seconds n n1 n2 niter nrand nswap number_of_nodes p p_in p_out port properties q r
     radius resolution rotate scale seed sizes structure_noise synonyms theta threshold timeout
     timestamp tol tolerance variable walk_length walks_per_node work_limit
 }

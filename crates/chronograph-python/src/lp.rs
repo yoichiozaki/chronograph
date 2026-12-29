@@ -6,11 +6,11 @@
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use chronograph_core::algorithms::{
-    Commodity, FlowObjective, MulticommodityFlow, MulticommodityStats,
-    multicommodity_flow as solve_flow,
+    Commodity, FlowObjective, FlowOptions, FlowParts, MulticommodityFlow, MulticommodityStats,
+    RationalEdge, multicommodity_flow_with as solve_flow,
 };
 use chronograph_core::lp::{
-    Goal, LinearProgram, LpBasis, LpOptions, LpSolution, LpStats, Relation,
+    Goal, LinearProgram, LpBasis, LpOptions, LpParts, LpSolution, LpStats, LpStatus, Relation,
 };
 use chronograph_core::{BigInt, Rational};
 use pyo3::IntoPyObjectExt;
@@ -167,6 +167,86 @@ impl<'py> Fractions<'py> {
     }
 }
 
+/// The numbers of a result in its pickle: per number the sign, and the numerator and the denominator as
+/// bytes after their length. Python would write the digits of a ``Fraction``, and refuses to write or
+/// read very many.
+fn numbers_to_bytes<'a>(
+    py: Python<'_>,
+    values: impl IntoIterator<Item = &'a Rational>,
+) -> Bound<'_, PyBytes> {
+    let mut out = Vec::new();
+    for value in values {
+        let (negative, numerator) = value.numer().to_le_bytes();
+        let (_, denominator) = value.denom().to_le_bytes();
+        out.push(u8::from(negative));
+        for part in [numerator, denominator] {
+            out.extend((part.len() as u64).to_le_bytes());
+            out.extend(part);
+        }
+    }
+    PyBytes::new(py, &out)
+}
+
+fn numbers_from_bytes(mut data: &[u8]) -> PyResult<Vec<Rational>> {
+    fn split<'a>(data: &mut &'a [u8], len: usize) -> PyResult<&'a [u8]> {
+        data.split_off(..len).ok_or_else(damaged)
+    }
+    let mut out = Vec::new();
+    while !data.is_empty() {
+        let negative = split(&mut data, 1)?[0] != 0;
+        let mut part = |negative| {
+            let len = split(&mut data, 8)?.try_into().map_err(|_| damaged())?;
+            let len = usize::try_from(u64::from_le_bytes(len)).map_err(|_| damaged())?;
+            Ok::<_, PyErr>(BigInt::from_le_bytes(negative, split(&mut data, len)?))
+        };
+        out.push(Rational::new(part(negative)?, part(false)?).py()?);
+    }
+    Ok(out)
+}
+
+fn damaged() -> PyErr {
+    exc::InvalidValueError::new_err(("this is not a saved result",))
+}
+
+/// The number of a result that can be missing.
+fn number_from_bytes(data: &[u8]) -> PyResult<Option<Rational>> {
+    let mut numbers = numbers_from_bytes(data)?;
+    if numbers.len() > 1 {
+        return Err(damaged());
+    }
+    Ok(numbers.pop())
+}
+
+fn status_from_str(status: &str) -> PyResult<LpStatus> {
+    [LpStatus::Optimal, LpStatus::Infeasible, LpStatus::Unbounded]
+        .into_iter()
+        .find(|s| s.as_str() == status)
+        .ok_or_else(damaged)
+}
+
+/// A counter of `stats`, 0 if it is from a version that did not have it.
+fn counter(stats: &Bound<'_, PyDict>, name: &str) -> PyResult<u64> {
+    stats.get_item(name)?.map_or(Ok(0), |n| n.extract())
+}
+
+/// Edges with their numbers in a pickle.
+type SavedEdges<'py> = (Vec<(String, String)>, Bound<'py, PyBytes>);
+
+fn edges_to_saved<'py>(py: Python<'py>, edges: &[RationalEdge]) -> SavedEdges<'py> {
+    let names = edges.iter().map(|(u, v, _)| (u.to_string(), v.to_string()));
+    let numbers = numbers_to_bytes(py, edges.iter().map(|(_, _, x)| x));
+    (names.collect(), numbers)
+}
+
+fn edges_from_saved((names, numbers): SavedEdges<'_>) -> PyResult<Vec<RationalEdge>> {
+    let numbers = numbers_from_bytes(numbers.as_bytes())?;
+    if numbers.len() != names.len() {
+        return Err(damaged());
+    }
+    let edges = names.into_iter().zip(numbers);
+    Ok(edges.map(|((u, v), x)| (u.into(), v.into(), x)).collect())
+}
+
 /// A ``Fraction`` (or None) in a repr: its value while that is short, otherwise its size. Exact
 /// results can have thousands of digits, which nobody reads and Python may refuse to write.
 fn shown(py: Python<'_>, value: Option<&Py<PyAny>>) -> PyResult<String> {
@@ -258,6 +338,8 @@ fn lp_stats<'py>(py: Python<'py>, s: &LpStats) -> PyResult<Bound<'py, PyDict>> {
     d.set_item("bland_pivots", s.bland_pivots)?;
     d.set_item("factorizations", s.factorizations)?;
     d.set_item("basis_repairs", s.basis_repairs)?;
+    d.set_item("refinements", s.refinements)?;
+    d.set_item("exact_solves", s.exact_solves)?;
     Ok(d)
 }
 
@@ -346,7 +428,7 @@ impl Converted {
 }
 
 /// The exact result of linear_program() and LinearProgram.solve() and its checked certificate.
-/// Immutable: the lists it returns are new on every access.
+/// Immutable and picklable: the lists it returns are new on every access.
 #[pyclass(
     name = "LinearProgramResult",
     module = "chronograph.algorithms",
@@ -415,8 +497,44 @@ impl PyLinearProgramResult {
         lp_stats(py, &self.solution.stats())
     }
 
-    fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<()> {
-        Err(cannot_pickle(slf))
+    /// Whether this is the answer of ``program``, which may be another one than was solved: True, or an
+    /// InvalidValueError that names the first condition of its certificate that fails. The check is in
+    /// rational arithmetic and needs no solver. A result that fails for a changed program can still have
+    /// the right value: then only its certificate does not prove that.
+    fn verify(&self, py: Python<'_>, program: PyRef<'_, PyLinearProgram>) -> PyResult<bool> {
+        let lp = program.current(py)?;
+        let solution = &self.solution;
+        py.compute(|| solution.verify(&lp)).py()?;
+        Ok(true)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn __reduce__<'py>(
+        &self,
+        py: Python<'py>,
+    ) -> PyResult<(
+        Bound<'py, PyAny>,
+        (
+            &'static str,
+            Bound<'py, PyBytes>,
+            [Bound<'py, PyBytes>; 4],
+            Bound<'py, PyLinearProgramBasis>,
+            Bound<'py, PyDict>,
+        ),
+    )> {
+        let restore = py
+            .import("chronograph._native")?
+            .getattr("_linear_program_result")?;
+        let s = &self.solution;
+        let vectors = [s.values(), s.duals(), s.reduced_costs(), s.ray()];
+        let saved = (
+            s.status().as_str(),
+            numbers_to_bytes(py, s.objective()),
+            vectors.map(|v| numbers_to_bytes(py, v)),
+            self.basis(py),
+            self.stats(py)?,
+        );
+        Ok((restore, saved))
     }
 
     fn __copy__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
@@ -448,6 +566,38 @@ fn lp_result(py: Python<'_>, solution: LpSolution) -> PyResult<PyLinearProgramRe
         reduced_costs: Converted::new(),
         ray: Converted::new(),
     })
+}
+
+/// A LinearProgramResult from its pickle (not public API).
+#[pyfunction]
+pub(crate) fn _linear_program_result(
+    py: Python<'_>,
+    status: &str,
+    objective: &[u8],
+    vectors: [Bound<'_, PyBytes>; 4],
+    basis: PyRef<'_, PyLinearProgramBasis>,
+    stats: &Bound<'_, PyDict>,
+) -> PyResult<PyLinearProgramResult> {
+    let [values, duals, reduced_costs, ray] = vectors.map(|v| numbers_from_bytes(v.as_bytes()));
+    let parts = LpParts {
+        status: status_from_str(status)?,
+        objective: number_from_bytes(objective)?,
+        values: values?,
+        duals: duals?,
+        reduced_costs: reduced_costs?,
+        ray: ray?,
+        basis: basis.inner.clone(),
+        stats: LpStats {
+            float_pivots: counter(stats, "float_pivots")?,
+            exact_pivots: counter(stats, "exact_pivots")?,
+            bland_pivots: counter(stats, "bland_pivots")?,
+            factorizations: counter(stats, "factorizations")?,
+            basis_repairs: counter(stats, "basis_repairs")?,
+            refinements: counter(stats, "refinements")?,
+            exact_solves: counter(stats, "exact_solves")?,
+        },
+    };
+    lp_result(py, LpSolution::from_parts(parts).py()?)
 }
 
 /// The coefficients of constraint `i`: a sequence with one entry per variable, whose length comes with
@@ -574,8 +724,11 @@ fn solve(
     lp: Arc<LinearProgram>,
     basis: Option<PyRef<'_, PyLinearProgramBasis>>,
     float_guidance: bool,
+    max_pivots: Option<u32>,
 ) -> PyResult<PyLinearProgramResult> {
-    let options = LpOptions::new().with_float_guidance(float_guidance);
+    let options = LpOptions::new()
+        .with_float_guidance(float_guidance)
+        .with_max_pivots(max_pivots);
     let basis = basis.map(|b| b.inner.clone());
     let solution = py
         .compute(move || match basis {
@@ -594,9 +747,11 @@ fn solve(
 /// every variable or a list of pairs (None for no bound; default ``(0, None)``, as in SciPy's
 /// ``linprog``). Numbers are ints, finite floats (taken exactly) or Fractions. ``basis``, the
 /// basis of the result of a similar program, is where the solver starts; use a LinearProgram to
-/// solve one program again and again.
+/// solve one program again and again. A solve that needs more than ``max_pivots`` pivots of the
+/// simplex method is a ConvergenceError (None: no limit).
 #[pyfunction]
-#[pyo3(signature = (objective, constraints = None, *, bounds = None, maximize = false, float_guidance = true, basis = None))]
+#[pyo3(signature = (objective, constraints = None, *, bounds = None, maximize = false, float_guidance = true, basis = None, max_pivots = None))]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn linear_program(
     py: Python<'_>,
     objective: &Bound<'_, PyAny>,
@@ -605,9 +760,10 @@ pub(crate) fn linear_program(
     maximize: bool,
     float_guidance: bool,
     basis: Option<PyRef<'_, PyLinearProgramBasis>>,
+    #[pyo3(from_py_with = arg::max_pivots)] max_pivots: Option<u32>,
 ) -> PyResult<PyLinearProgramResult> {
     let lp = read_program(objective, constraints, bounds, maximize)?;
-    solve(py, Arc::new(lp), basis, float_guidance)
+    solve(py, Arc::new(lp), basis, float_guidance, max_pivots)
 }
 
 /// A linear program to change and solve again: the arguments are those of ``linear_program``, which
@@ -815,15 +971,17 @@ impl PyLinearProgram {
     /// the fewer pivots it takes. It may be from before variables and constraints were added, and
     /// parts of it that do not fit are repaired; one with more variables or constraints than the
     /// program has is an InvalidValueError. The status and the optimal value never depend on it; where
-    /// several solutions are optimal, ``x`` and the duals can.
-    #[pyo3(signature = (*, basis = None, float_guidance = true))]
+    /// several solutions are optimal, ``x`` and the duals can. A solve that needs more than
+    /// ``max_pivots`` pivots is a ConvergenceError (None: no limit).
+    #[pyo3(signature = (*, basis = None, float_guidance = true, max_pivots = None))]
     fn solve(
         &self,
         py: Python<'_>,
         basis: Option<PyRef<'_, PyLinearProgramBasis>>,
         float_guidance: bool,
+        #[pyo3(from_py_with = arg::max_pivots)] max_pivots: Option<u32>,
     ) -> PyResult<PyLinearProgramResult> {
-        solve(py, self.current(py)?, basis, float_guidance)
+        solve(py, self.current(py)?, basis, float_guidance, max_pivots)
     }
 
     /// An independent program with the same contents, in constant time: what they share is copied when
@@ -865,26 +1023,26 @@ fn flow_stats<'py>(py: Python<'py>, s: &MulticommodityStats) -> PyResult<Bound<'
     d.set_item("rows", s.rows)?;
     d.set_item("float_pivots", s.float_pivots)?;
     d.set_item("exact_pivots", s.exact_pivots)?;
+    d.set_item("refinements", s.refinements)?;
+    d.set_item("exact_solves", s.exact_solves)?;
     Ok(d)
 }
 
-/// The exact result of multicommodity_flow() and its checked certificate. Immutable: the lists
-/// and dicts it returns are new on every access.
+/// The exact result of multicommodity_flow() and its checked certificate. Immutable and picklable: the
+/// lists and dicts it returns are new on every access.
 #[pyclass(
     name = "MulticommodityFlowResult",
     module = "chronograph.algorithms",
     frozen
 )]
 pub(crate) struct PyMulticommodityFlowResult {
-    objective: &'static str,
-    status: &'static str,
+    inner: MulticommodityFlow,
     value: Option<Py<PyAny>>,
     routed: Py<PyTuple>,
     flows: Vec<Py<PyDict>>,
     lengths: Py<PyDict>,
     potentials: Py<PyTuple>,
     bound: Py<PyAny>,
-    stats: MulticommodityStats,
 }
 
 #[pymethods]
@@ -892,13 +1050,13 @@ impl PyMulticommodityFlowResult {
     /// "max_total", "max_concurrent" or "min_cost".
     #[getter]
     fn objective(&self) -> &'static str {
-        self.objective
+        self.inner.objective().as_str()
     }
 
     /// "optimal", or "infeasible" for a min_cost problem whose demands cannot all be routed.
     #[getter]
     fn status(&self) -> &'static str {
-        self.status
+        self.inner.status().as_str()
     }
 
     /// The total flow, the concurrent fraction λ or the total cost (a Fraction); None if
@@ -945,11 +1103,66 @@ impl PyMulticommodityFlowResult {
     /// Work counters (a new dict on every access).
     #[getter]
     fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        flow_stats(py, &self.stats)
+        flow_stats(py, &self.inner.stats())
     }
 
-    fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<()> {
-        Err(cannot_pickle(slf))
+    /// Whether this is the answer for ``commodities`` on ``snapshot``, which may be another version than
+    /// was solved: True, or an InvalidValueError that names the first condition that fails. The flows
+    /// come first, so an error about a potential, a length or the bound means that they are possible
+    /// there but not proved to be the best. The check is in rational arithmetic and needs no solver. A
+    /// source or sink that the version does not have is a NodeNotFoundError.
+    fn verify(
+        &self,
+        py: Python<'_>,
+        snapshot: PyRef<'_, PySnapshot>,
+        commodities: &Bound<'_, PyAny>,
+    ) -> PyResult<bool> {
+        let list = read_commodities(commodities)?;
+        let snap = snapshot.inner.clone();
+        let flow = &self.inner;
+        py.compute(move || flow.verify(&snap, &list)).py()?;
+        Ok(true)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn __reduce__<'py>(
+        &self,
+        py: Python<'py>,
+    ) -> PyResult<(
+        Bound<'py, PyAny>,
+        (
+            (&'static str, Option<&str>),
+            &'static str,
+            [Bound<'py, PyBytes>; 4],
+            Vec<SavedEdges<'py>>,
+            SavedEdges<'py>,
+            Bound<'py, PyDict>,
+        ),
+    )> {
+        let restore = py
+            .import("chronograph._native")?
+            .getattr("_multicommodity_flow_result")?;
+        let f = &self.inner;
+        let cost = match f.objective() {
+            FlowObjective::MinCost(attribute) => Some(attribute.as_str()),
+            _ => None,
+        };
+        let numbers = [
+            numbers_to_bytes(py, f.value()),
+            numbers_to_bytes(py, f.routed()),
+            numbers_to_bytes(py, f.potentials()),
+            numbers_to_bytes(py, [f.bound()]),
+        ];
+        let flows = f.flows().iter().map(|edges| edges_to_saved(py, edges));
+        let saved = (
+            (f.objective().as_str(), cost),
+            f.status().as_str(),
+            numbers,
+            flows.collect(),
+            edges_to_saved(py, f.lengths()),
+            self.stats(py)?,
+        );
+        Ok((restore, saved))
     }
 
     fn __copy__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
@@ -963,14 +1176,14 @@ impl PyMulticommodityFlowResult {
     fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
         Ok(format!(
             "MulticommodityFlowResult(objective='{}', status='{}', value={})",
-            self.objective,
-            self.status,
+            self.objective(),
+            self.status(),
             shown(py, self.value.as_ref())?
         ))
     }
 }
 
-fn flow_result(py: Python<'_>, r: &MulticommodityFlow) -> PyResult<PyMulticommodityFlowResult> {
+fn flow_result(py: Python<'_>, r: MulticommodityFlow) -> PyResult<PyMulticommodityFlowResult> {
     let f = Fractions::new(py)?;
     let flows = r
         .flows()
@@ -978,46 +1191,67 @@ fn flow_result(py: Python<'_>, r: &MulticommodityFlow) -> PyResult<PyMulticommod
         .map(|edges| f.edges(edges).map(Bound::unbind))
         .collect::<PyResult<_>>()?;
     Ok(PyMulticommodityFlowResult {
-        objective: r.objective().as_str(),
-        status: r.status().as_str(),
         value: r.value().map(|v| f.one(v).map(Bound::unbind)).transpose()?,
         routed: f.tuple(r.routed())?,
         flows,
         lengths: f.edges(r.lengths())?.unbind(),
         potentials: f.tuple(r.potentials())?,
         bound: f.one(r.bound())?.unbind(),
-        stats: r.stats(),
+        inner: r,
     })
 }
 
-/// Exact multicommodity flow on ``snapshot``: edge weights are capacities shared by every
-/// commodity (an undirected edge's by both directions). ``commodities`` lists
-/// ``(source, sink)`` or ``(source, sink, demand)`` tuples. ``objective``: "max_total" (the
-/// largest total flow, each commodity at most its demand if given), "max_concurrent" (the
-/// largest λ such that λ times every demand is routable at once) or "min_cost" (every demand
-/// routed at the least cost, unit costs from the edge attribute ``cost``, 0 where absent).
-/// Column generation on the exact LP solver; the result carries a certificate checked in
-/// rational arithmetic.
+/// A MulticommodityFlowResult from its pickle (not public API).
 #[pyfunction]
-#[pyo3(signature = (snapshot, commodities, *, objective = "max_total", cost = "cost"))]
-pub(crate) fn multicommodity_flow(
+pub(crate) fn _multicommodity_flow_result(
     py: Python<'_>,
-    snapshot: PyRef<'_, PySnapshot>,
-    commodities: &Bound<'_, PyAny>,
-    objective: &str,
-    cost: &str,
+    objective: (String, Option<String>),
+    status: &str,
+    numbers: [Bound<'_, PyBytes>; 4],
+    flows: Vec<SavedEdges<'_>>,
+    lengths: SavedEdges<'_>,
+    stats: &Bound<'_, PyDict>,
 ) -> PyResult<PyMulticommodityFlowResult> {
-    let objective = match objective {
-        "max_total" => FlowObjective::MaxTotal,
-        "max_concurrent" => FlowObjective::MaxConcurrent,
-        "min_cost" => FlowObjective::MinCost(cost.to_owned()),
-        other => {
-            return Err(exc::InvalidValueError::new_err((format!(
-                "objective must be 'max_total', 'max_concurrent' or 'min_cost', not {}",
-                quoted(other)
-            ),)));
-        }
+    let [value, routed, potentials, bound] = &numbers;
+    let parts = FlowParts {
+        objective: flow_objective(&objective.0, objective.1.as_deref().unwrap_or_default())?,
+        status: status_from_str(status)?,
+        value: number_from_bytes(value.as_bytes())?,
+        routed: numbers_from_bytes(routed.as_bytes())?,
+        flows: flows
+            .into_iter()
+            .map(edges_from_saved)
+            .collect::<PyResult<_>>()?,
+        lengths: edges_from_saved(lengths)?,
+        potentials: numbers_from_bytes(potentials.as_bytes())?,
+        bound: number_from_bytes(bound.as_bytes())?.ok_or_else(damaged)?,
+        stats: MulticommodityStats {
+            rounds: counter(stats, "rounds")?,
+            exact_rounds: counter(stats, "exact_rounds")?,
+            columns: counter(stats, "columns")?,
+            rows: counter(stats, "rows")?,
+            float_pivots: counter(stats, "float_pivots")?,
+            exact_pivots: counter(stats, "exact_pivots")?,
+            refinements: counter(stats, "refinements")?,
+            exact_solves: counter(stats, "exact_solves")?,
+        },
     };
+    flow_result(py, MulticommodityFlow::from_parts(parts))
+}
+
+fn flow_objective(objective: &str, cost: &str) -> PyResult<FlowObjective> {
+    match objective {
+        "max_total" => Ok(FlowObjective::MaxTotal),
+        "max_concurrent" => Ok(FlowObjective::MaxConcurrent),
+        "min_cost" => Ok(FlowObjective::MinCost(cost.to_owned())),
+        other => Err(exc::InvalidValueError::new_err((format!(
+            "objective must be 'max_total', 'max_concurrent' or 'min_cost', not {}",
+            quoted(other)
+        ),))),
+    }
+}
+
+fn read_commodities(commodities: &Bound<'_, PyAny>) -> PyResult<Vec<Commodity>> {
     let mut list = Vec::new();
     for (k, item) in iterate(commodities, "commodities")?.enumerate() {
         let item = item?;
@@ -1040,11 +1274,36 @@ pub(crate) fn multicommodity_flow(
             demand,
         ));
     }
+    Ok(list)
+}
+
+/// Exact multicommodity flow on ``snapshot``: edge weights are capacities shared by every
+/// commodity (an undirected edge's by both directions). ``commodities`` lists
+/// ``(source, sink)`` or ``(source, sink, demand)`` tuples. ``objective``: "max_total" (the
+/// largest total flow, each commodity at most its demand if given), "max_concurrent" (the
+/// largest λ such that λ times every demand is routable at once) or "min_cost" (every demand
+/// routed at the least cost, unit costs from the edge attribute ``cost``, 0 where absent).
+/// Column generation on the exact LP solver; the result carries a certificate checked in
+/// rational arithmetic. A call that needs more than ``max_pivots`` pivots of the simplex method, all
+/// rounds together, is a ConvergenceError (None: no limit).
+#[pyfunction]
+#[pyo3(signature = (snapshot, commodities, *, objective = "max_total", cost = "cost", max_pivots = None))]
+pub(crate) fn multicommodity_flow(
+    py: Python<'_>,
+    snapshot: PyRef<'_, PySnapshot>,
+    commodities: &Bound<'_, PyAny>,
+    objective: &str,
+    cost: &str,
+    #[pyo3(from_py_with = arg::max_pivots)] max_pivots: Option<u32>,
+) -> PyResult<PyMulticommodityFlowResult> {
+    let objective = flow_objective(objective, cost)?;
+    let list = read_commodities(commodities)?;
+    let options = FlowOptions::new().with_max_pivots(max_pivots);
     let snap = snapshot.inner.clone();
     let result = py
-        .compute(move || solve_flow(&snap, &list, objective))
+        .compute(move || solve_flow(&snap, &list, objective, options))
         .py()?;
-    flow_result(py, &result)
+    flow_result(py, result)
 }
 
 /// Exact arithmetic for tests against Python's ``int`` and ``Fraction`` (not public API):
@@ -1123,6 +1382,8 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyMulticommodityFlowResult>()?;
     m.add_function(wrap_pyfunction!(linear_program, m)?)?;
     m.add_function(wrap_pyfunction!(multicommodity_flow, m)?)?;
+    m.add_function(wrap_pyfunction!(_linear_program_result, m)?)?;
+    m.add_function(wrap_pyfunction!(_multicommodity_flow_result, m)?)?;
     m.add_function(wrap_pyfunction!(_exact_arithmetic, m)?)?;
     Ok(())
 }

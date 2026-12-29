@@ -884,7 +884,8 @@ fn solutions_from_parts_are_checked_like_others() {
     lp.add_constraint([(x, r(1))], Relation::LessEqual, r(3))
         .unwrap();
     let parts = lp.solve().unwrap().into_parts();
-    let changes: [(fn(&mut LpParts), &str); 5] = [
+    type Change = fn(&mut LpParts);
+    let changes: [(Change, &str); 5] = [
         (|p| p.values.clear(), "wrong number of values"),
         (
             |p| p.values[0] = r(-1),

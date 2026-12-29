@@ -958,7 +958,8 @@ fn a_changed_result_is_rejected() {
     let forth = |u: &str, v: &str| f.flows()[0].iter().any(|e| (&*e.0, &*e.1) == (u, v));
     let back = |u: &str, v: &str| f.flows()[1].iter().any(|e| (&*e.0, &*e.1) == (u, v));
     assert!(forth("b", "c") && back("c", "b"));
-    let changes: [(fn(&mut FlowParts), &str); 14] = [
+    type Change = fn(&mut FlowParts);
+    let changes: [(Change, &str); 14] = [
         (
             |p| p.status = LpStatus::Unbounded,
             "a flow is never unbounded",
