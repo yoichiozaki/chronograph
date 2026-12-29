@@ -1282,7 +1282,8 @@ Versioned knowledge graphs, live queries and exact optimization
 - **SHACL answers more**: `Validator.focus_node_counts` says how many nodes each shape has looked at, zero included, so a misspelled
   target shows. `severity_counts` counts the results. `check(node, shape)` validates one node against any shape, `explain(result)`
   gives the results of the shapes inside that made a value fail, and `report(details=True)` has them as `sh:detail`.
-  `shacl.Shapes` takes `imports=`, the graphs that `owl:imports` can name; nothing is fetched, and `missing_imports` has the others.
+  `shacl.Shapes` takes `imports=`, the graphs that `owl:imports` can name; nothing is fetched, and `missing_imports` has the others. On
+  the command line, `merge --shapes` takes `--shapes-import IRI=FILE` and names those that are missing.
   Reports say `sh:shapesGraphWellFormed true`. Compiled shapes keep the snapshot or the triples that they come from
   ([guide](docs/shacl.md), #903).
 - **Playground**: the engine runs in a worker. What takes longer than a moment has a name and a button to stop it, and the history is as

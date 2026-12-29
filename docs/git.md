@@ -109,6 +109,10 @@ if it does not, the option is an error):
 git config merge.chronograph.driver "python -m chronograph merge --shapes shapes.ttl --path=%P %A %O %B"
 ```
 
+If the shapes [import others](shacl.md#shapes-graphs-that-import-others) with `owl:imports`, give each with
+`--shapes-import IRI=FILE`. The command names an import that is missing on the standard error, and validates
+without it.
+
 **What the file looks like.** The text that comes out is the first one of these that says what the merge says:
 
 1. what Git makes of the lines, if it finds no conflict and the result is right. So the comments and the layout of
@@ -183,7 +187,7 @@ is acceptable. For hand-edited files we recommend only the diff, as above.
 |---|---|
 | `text [--compact \| --context] FILE` | Prints the graph with a line per statement, in a fixed order. For a snapshot file, a line per node and edge. `--compact` shortens IRIs with the prefixes of the file. `--context` writes [JSON-LD](#json-ld) instead. A file that is no graph is printed as it is, with the reason on the standard error. |
 | `diff OLD NEW` | Prints the lines of `text` that only one of the two files has. |
-| `merge [-p] [--ours \| --theirs \| --union] [--shapes FILE] [--path NAME] CURRENT BASE OTHER` | Merges what `OTHER` has changed since `BASE` into `CURRENT`, or prints the result with `-p`. The exit status is the number of conflicts, at most 127, and 129 if the command failed. `--path` is the name for messages and for the format, as Git gives the command files with other names. |
+| `merge [-p] [--ours \| --theirs \| --union] [--shapes FILE [--shapes-import IRI=FILE]...] [--path NAME] CURRENT BASE OTHER` | Merges what `OTHER` has changed since `BASE` into `CURRENT`, or prints the result with `-p`. The exit status is the number of conflicts, at most 127, and 129 if the command failed. `--path` is the name for messages and for the format, as Git gives the command files with other names. |
 
 All of them take `--format` for files whose names do not tell their format, `--base` for the IRI against
 which relative IRIs are resolved, and `--contexts URL=FILE` and `--expand-context FILE` for

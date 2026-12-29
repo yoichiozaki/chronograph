@@ -426,6 +426,29 @@ class Files(unittest.TestCase):
         _, failure = run("merge", "-p", "--shapes", json_ld, *files, status=129)
         self.assertIn("loading remote context failed", failure)
 
+        # And if other shapes import them.
+        importing = self.write(
+            "all.ttl", "<http://ex/all> <http://www.w3.org/2002/07/owl#imports> <http://ex/zoo=1>, <http://ex/more> ."
+        )
+        _, warning = run("merge", "-p", "--shapes", importing, *files)
+        for iri in ("http://ex/more", "http://ex/zoo=1"):
+            self.assertIn(f"all.ttl: validating without its import {iri}: give --shapes-import {iri}=FILE\n", warning)
+        imports = ["--shapes-import", f"http://ex/more={turtle}"]
+        self.assertIn(
+            "ex:tina ex:livesIn: MaxCount",
+            run("merge", "-p", "--shapes", importing, *imports, *files, status=1)[1],
+        )
+        imports = ["--shapes-import", f"http://ex/zoo=1={json_ld}", "--shapes-import", f"http://ex/more={turtle}"]
+        text, message = run("merge", "-p", "--shapes", importing, *imports, "--contexts", there, *files, status=1)
+        self.assertNotIn("without its import", message)
+        self.assertEqual(message.count("MaxCount"), 1)
+        for options, why in (
+            (["--shapes-import", f"http://ex/more={turtle}"], "--shapes-import is for the shapes of --shapes"),
+            (["--shapes", importing, "--shapes-import", "x"], "--shapes-import takes IRI=FILE, not 'x'"),
+            (["--shapes", importing, *imports, *imports[:2]], "--shapes-import has http://ex/zoo=1 twice"),
+        ):
+            self.assertIn(why, run("merge", "-p", *options, *files, status=129)[1])
+
     def test_shapes_check_the_merge_of_snapshot_files_that_hold_rdf(self) -> None:
         """What they find is what they find in the same graphs as Turtle."""
         shapes = self.write(

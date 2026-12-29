@@ -236,6 +236,16 @@ def _parser() -> argparse.ArgumentParser:
         ),
     )
     merge.add_argument(
+        "--shapes-import",
+        metavar="IRI=FILE",
+        action="append",
+        default=[],
+        help=(
+            "the graph that the shapes import by this IRI with owl:imports, because nothing is fetched. The last = "
+            "ends the IRI. May be repeated"
+        ),
+    )
+    merge.add_argument(
         "--path", metavar="NAME", help="the name of the file for messages and to tell its format, %%P in Git"
     )
     return parser
@@ -491,12 +501,21 @@ def _diff(args: argparse.Namespace) -> int:
 def _merge(args: argparse.Namespace) -> int:
     name = args.path or args.current
     ours = _files.read(args.current, name, args.format)
-    kind = None if args.shapes is None else rdf._EXTENSIONS.get(Path(args.shapes).suffix.lower())
-    options = _jsonld(args, ours.format, *filter(None, [kind]))
+    imports = {iri: Path(path) for iri, path in _files.pairs("--shapes-import", "IRI", args.shapes_import)}
+    if args.shapes is None and imports:
+        raise cg.InvalidValueError("--shapes-import is for the shapes of --shapes")
+    documents = [] if args.shapes is None else [Path(args.shapes), *imports.values()]
+    kinds = [rdf._EXTENSIONS.get(path.suffix.lower()) for path in documents]
+    options = _jsonld(args, ours.format, *filter(None, kinds))
     if ours.format == "jsonld":
         ours = ours._replace(options=options)
     base, theirs = (ours._replace(data=Path(path).read_bytes()) for path in (args.before, args.other))
-    shapes = None if args.shapes is None else shacl.Shapes(Path(args.shapes), **(options if kind == "jsonld" else {}))
+    shapes = None
+    if args.shapes is not None:
+        shapes = shacl.Shapes(Path(args.shapes), imports=imports, **(options if "jsonld" in kinds else {}))
+        for iri in shapes.missing_imports:
+            missing = f"validating without its import {iri}: give --shapes-import {iri}=FILE"
+            print(f"{args.shapes}: {missing}", file=sys.stderr)
     if args.iri is not None:
         rdf.iri(args.iri)
     try:

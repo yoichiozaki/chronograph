@@ -52,6 +52,20 @@ def read(path: str, name: str | None = None, format: str | None = None) -> Docum
     return Document(name, data, found)
 
 
+def pairs(option: str, key: str, given: Iterable[str]) -> Iterator[tuple[str, str]]:
+    """The IRIs and the names of files in ``KEY=FILE``, as ``option`` was given them."""
+    seen = set()
+    for pair in given:
+        iri, _, path = pair.rpartition("=")
+        if not iri or not path:
+            raise cg.InvalidValueError(f"{option} takes {key}=FILE, not {pair!r}")
+        rdf.iri(iri)
+        if iri in seen:
+            raise cg.InvalidValueError(f"{option} has {iri} twice")
+        seen.add(iri)
+        yield iri, path
+
+
 def jsonld_options(contexts: Iterable[str], expand_context: str | None, base: str | None) -> dict[str, Any]:
     """The options for JSON-LD of :func:`chronograph.rdf.parse`: ``contexts`` from ``URL=FILE``, and
     ``expand_context`` from the name of a file. What is wrong with them is an error here already, because a document
@@ -65,13 +79,7 @@ def jsonld_options(contexts: Iterable[str], expand_context: str | None, base: st
             raise cg.InvalidValueError(f"{path}: {exc}") from exc
 
     found: dict[str, str] = {}
-    for given in contexts:
-        url, _, path = given.rpartition("=")
-        if not url or not path:
-            raise cg.InvalidValueError(f"--contexts takes URL=FILE, not {given!r}")
-        rdf.iri(url)
-        if url in found:
-            raise cg.InvalidValueError(f"--contexts has {url} twice")
+    for url, path in pairs("--contexts", "URL", contexts):
         found[url], value = text(path)
         if not isinstance(value, dict) or "@context" not in value:
             raise cg.InvalidValueError(f"{path}: a document with a JSON-LD context is an object with @context")

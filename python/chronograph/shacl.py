@@ -35,6 +35,7 @@ from typing import Literal, NamedTuple, NoReturn, SupportsIndex
 from chronograph._errors import InvalidValueError
 from chronograph._native import (
     Snapshot,
+    _rdf_format,
     _shacl_history,
     _shacl_shapes,
     _shacl_shapes_graph,
@@ -175,6 +176,7 @@ class Shapes:
         graphs = _graph_names(graph)
         ld = _jsonld_read(contexts, expand_context, rdf_direction)
         given: list[tuple[str, _ShaclShapesGraph]] = []
+        others = ld  # The JSON-LD options, unless they are for imports only.
         for iri, document in _entries("imports", imports):
             if not isinstance(iri, str):
                 raise TypeError(f"the IRI of an import must be a str, not {type(iri).__name__}")
@@ -184,18 +186,19 @@ class Shapes:
                 given.append((iri, _shacl_shapes_graph(document, None, None, [None])))
             else:
                 data, fmt = _read(document, None if isinstance(document, os.PathLike) else "turtle")
-                options = ld if fmt == "jsonld" else None
-                given.append((iri, _shacl_shapes_graph(data, fmt, iri, [None], options)))
+                if fmt == "jsonld":
+                    others = None
+                given.append((iri, _shacl_shapes_graph(data, fmt, iri, [None], ld if fmt == "jsonld" else None)))
         if isinstance(source, Snapshot):
             _no_document(format, base)
-            if ld is not None:
+            if others is not None:
                 raise InvalidValueError("JSON-LD options are for documents, and a snapshot is given")
             native = _shacl_shapes_graph(source, None, None, graphs)
         else:
             if format is None and not isinstance(source, os.PathLike):
                 format = "turtle"
             data, fmt = _read(source, format)
-            native = _shacl_shapes_graph(data, fmt, base, graphs, ld)
+            native = _shacl_shapes_graph(data, fmt, base, graphs, ld if _rdf_format(fmt) == "jsonld" else others)
         self._native = _shacl_shapes(native, given)
 
     @property
