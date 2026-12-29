@@ -116,21 +116,27 @@ per_node!(
 // Node classification
 
 /// Runs a classifier on ``labels`` (``{node: label}``, any hashable labels) and maps the class
-/// keys of the result back to the label objects.
+/// keys of the result back to the label objects: of equal labels, the one of the smallest node ID.
 fn classify<'py>(
     py: Python<'py>,
     labels: &Bound<'py, PyAny>,
     run: impl FnOnce(&[(&str, &str)]) -> core::Result<alg::NodeMap<std::sync::Arc<str>>> + Send,
 ) -> Out<'py> {
     let keys = PyDict::new(py);
-    let mut objects: Vec<Bound<'py, PyAny>> = Vec::new();
+    let mut objects: Vec<(String, Bound<'py, PyAny>)> = Vec::new();
     let pairs: Vec<(String, String)> = mapping(labels, "labels", |node, label| {
         let node = check_id(node, "labels")?;
         let key = match keys.get_item(&label)? {
-            Some(k) => k.extract::<usize>()?,
+            Some(k) => {
+                let k = k.extract::<usize>()?;
+                if node < objects[k].0 {
+                    objects[k] = (node.clone(), label);
+                }
+                k
+            }
             None => {
                 keys.set_item(&label, objects.len())?;
-                objects.push(label);
+                objects.push((node.clone(), label));
                 objects.len() - 1
             }
         };
@@ -150,12 +156,13 @@ fn classify<'py>(
         let index: usize = key
             .parse()
             .map_err(|_| PyTypeError::new_err("internal label key"))?;
-        out.set_item(PyString::new(py, &node), &objects[index])?;
+        out.set_item(PyString::new(py, &node), &objects[index].1)?;
     }
     Ok(out.into_any())
 }
 
-/// Harmonic function label propagation: ``{node: predicted label}``.
+/// Harmonic function label propagation: ``{node: predicted label}``. Labeled nodes keep their
+/// labels from the first round on; with ``max_iter=0`` every node gets the first class.
 #[pyfunction]
 #[pyo3(signature = (snapshot, labels, *, max_iter = 30, weighted = false))]
 fn harmonic_function<'py>(
@@ -654,7 +661,8 @@ plain!(
     tutte_polynomial
 );
 plain!(
-    /// Coefficients ``[a0, a1, ...]`` of the chromatic polynomial.
+    /// Coefficients ``[a0, a1, ...]`` of the chromatic polynomial; ``[0]`` for a graph with a
+    /// self-loop, which the coloring functions ignore.
     chromatic_polynomial
 );
 plain!(

@@ -1004,7 +1004,8 @@ fn greedy_color<'py>(
         .to_py(py)
 }
 
-/// Whether ``coloring`` (a mapping from node to color) is proper.
+/// Whether ``coloring`` (a mapping from node to color) is proper. Self-loops are ignored, where
+/// ``chromatic_polynomial`` counts no coloring of a graph with one.
 #[pyfunction]
 fn is_proper_coloring(
     py: Python<'_>,
@@ -1023,11 +1024,11 @@ fn is_proper_coloring(
 }
 
 plain!(
-    /// Exact chromatic number (DSatur branch and bound).
+    /// Exact chromatic number (DSatur branch and bound; self-loops are ignored).
     chromatic_number
 );
 plain!(
-    /// An optimal coloring ``{node: color}``.
+    /// An optimal coloring ``{node: color}`` (self-loops are ignored).
     optimal_coloring
 );
 
@@ -1119,7 +1120,7 @@ plain!(
     truss_numbers
 );
 
-/// Edges of the k-truss, sorted.
+/// Edges of the k-truss, sorted. ``InvalidValueError`` if ``k < 2``.
 #[pyfunction]
 fn k_truss<'py>(
     py: Python<'py>,

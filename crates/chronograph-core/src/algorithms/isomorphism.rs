@@ -723,6 +723,9 @@ pub fn is_subgraph_isomorphic(
 /// Quick necessary conditions for isomorphism: equal sorted degree sequences and, for
 /// undirected graphs, equal sorted per-node triangle and maximal-clique counts (NetworkX's
 /// `could_be_isomorphic`). False proves non-isomorphism.
+///
+/// The cliques are counted in `O(n + m)` space and only where degrees and triangles agree, but one
+/// by one: their number, and so the time, can grow as `3^(n/3)`.
 pub fn could_be_isomorphic(a: &Snapshot, b: &Snapshot) -> Result<bool> {
     let (ga, gb) = (a.frozen(), b.frozen());
     same_kind(&ga, &gb)?;
@@ -732,22 +735,29 @@ pub fn could_be_isomorphic(a: &Snapshot, b: &Snapshot) -> Result<bool> {
     if ga.directed {
         return Ok(true);
     }
-    let profile = |s: &Snapshot, g: &Frozen| -> Result<Vec<(usize, usize, usize)>> {
+    fn sorted<T: Ord>(mut values: Vec<T>) -> Vec<T> {
+        values.sort_unstable();
+        values
+    }
+    let local = |s: &Snapshot, g: &Frozen| -> Result<Vec<(usize, usize)>> {
         let tri = super::clustering::triangles(s)?;
+        Ok((0..g.n()).map(|v| (g.degree(v), tri[&g.ids[v]])).collect())
+    };
+    let (la, lb) = (local(a, &ga)?, local(b, &gb)?);
+    if sorted(la.clone()) != sorted(lb.clone()) {
+        return Ok(false);
+    }
+    let with_cliques = |g: &Frozen, local: Vec<(usize, usize)>| {
         let mut cliques = vec![0usize; g.n()];
-        for c in super::cliques::maximal_cliques_of(&super::cliques::simple_adj(g)) {
+        super::cliques::visit_maximal_cliques(&super::cliques::simple_adj(g), &mut |c| {
             g.tick();
-            for v in c {
+            for &v in c {
                 cliques[v] += 1;
             }
-        }
-        let mut p: Vec<(usize, usize, usize)> = (0..g.n())
-            .map(|v| (g.degree(v), tri[&g.ids[v]], cliques[v]))
-            .collect();
-        p.sort_unstable();
-        Ok(p)
+        });
+        sorted(local.into_iter().zip(cliques).collect())
     };
-    Ok(profile(a, &ga)? == profile(b, &gb)?)
+    Ok(with_cliques(&ga, la) == with_cliques(&gb, lb))
 }
 
 #[cfg(test)]

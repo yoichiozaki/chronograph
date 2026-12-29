@@ -339,8 +339,31 @@ pub fn treewidth_min_fill_in(snapshot: &Snapshot) -> Result<TreeDecomposition> {
     }))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Slots that [`treewidth_exact`] initialized and nodes and bags that it looked at to build the
+    /// decomposition.
+    static STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[inline]
+fn count_steps(_steps: usize) {
+    #[cfg(test)]
+    STEPS.with(|c| c.set(c.get() + _steps));
+}
+
+/// The positions of the set bits, ascending.
+fn ones(mut bits: u32) -> impl Iterator<Item = usize> {
+    std::iter::from_fn(move || {
+        let i = (bits != 0).then(|| bits.trailing_zeros() as usize)?;
+        bits &= bits - 1;
+        Some(i)
+    })
+}
+
 /// Exact treewidth by dynamic programming over node subsets (Bodlaender et al.), component by
-/// component, returned with an optimal tree decomposition. `InvalidArgument` if a connected
+/// component, returned with an optimal tree decomposition: those of the components, each joined
+/// to the first bag by its own first bag. `InvalidArgument` if a connected
 /// component has more than 20 nodes (time and memory grow as `2^k`).
 pub fn treewidth_exact(snapshot: &Snapshot) -> Result<TreeDecomposition> {
     let ticker = Ticker::new();
@@ -348,7 +371,12 @@ pub fn treewidth_exact(snapshot: &Snapshot) -> Result<TreeDecomposition> {
     require_undirected(&g)?;
     let adj = simple(&g);
     let comps = super::components::weak_components(&g);
-    let mut order: Vec<usize> = Vec::with_capacity(g.n());
+    // Indexes within the own component; neighbors never lie in another one.
+    let mut local = vec![0usize; g.n()];
+    count_steps(local.len());
+    let mut width = -1;
+    let mut bags: Vec<Nodes> = Vec::new();
+    let mut edges = Vec::new();
     for comp in &comps {
         let k = comp.len();
         if k > 20 {
@@ -356,11 +384,10 @@ pub fn treewidth_exact(snapshot: &Snapshot) -> Result<TreeDecomposition> {
                 "exact treewidth supports components of at most 20 nodes, got {k}"
             )));
         }
-        let mut local = vec![usize::MAX; g.n()];
         for (i, &v) in comp.iter().enumerate() {
             local[v] = i;
         }
-        let nb: Vec<u32> = comp
+        let mut nb: Vec<u32> = comp
             .iter()
             .map(|&v| adj[v].iter().fold(0u32, |m, &u| m | (1 << local[u])))
             .collect();
@@ -413,22 +440,72 @@ pub fn treewidth_exact(snapshot: &Snapshot) -> Result<TreeDecomposition> {
         let mut rev = Vec::with_capacity(k);
         while s != 0 {
             let v = choice[s as usize] as usize;
-            rev.push(comp[v]);
+            rev.push(v);
             s &= !(1 << v);
         }
-        order.extend(rev.into_iter().rev());
+        // As `decompose`: eliminate in that order until the rest is a clique, the first bag.
+        let mut alive = full;
+        let mut stack = Vec::with_capacity(k);
+        while let Some(v) = rev.pop() {
+            count_steps(k);
+            if ones(alive).all(|x| nb[x] | (1 << x) == alive) {
+                break;
+            }
+            let nbrs = nb[v];
+            for u in ones(nbrs) {
+                nb[u] = (nb[u] | nbrs) & !(1 << u) & !(1 << v);
+            }
+            alive &= !(1 << v);
+            stack.push((v, nbrs));
+        }
+        let base = bags.len();
+        let mut own = vec![alive];
+        if base > 0 {
+            edges.push((0, base));
+        }
+        while let Some((v, nbrs)) = stack.pop() {
+            let holds = |&bag: &u32| {
+                count_steps(1);
+                nbrs & !bag == 0
+            };
+            let old = own.iter().position(holds).unwrap_or(0);
+            edges.push((base + old, base + own.len()));
+            own.push(nbrs | (1 << v));
+        }
+        for bag in own {
+            width = width.max(i64::from(bag.count_ones()) - 1);
+            bags.push(to_ids(&g, ones(bag).map(|i| comp[i])));
+        }
     }
-    // Eliminate in that order until the remaining graph is a clique.
-    let mut next = 0;
-    Ok(decompose(&g, |graph, alive, left| {
-        ticker.tick_by(alive.len() / 64);
-        let is_clique = (0..alive.len()).all(|v| !alive[v] || graph[v].len() + 1 == left);
-        if left == 0 || is_clique {
-            return None;
+    if bags.is_empty() {
+        bags.push(Vec::new());
+    }
+    Ok((width, bags, edges))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::graph::Graph;
+
+    #[test]
+    fn exact_treewidth_is_linear_in_the_number_of_components() {
+        for count in [10, 100, 1000] {
+            let names: Vec<String> = (0..3 * count).map(|i| format!("{i:04}")).collect();
+            let mut g = Graph::undirected();
+            g.add_nodes(names.iter().map(String::as_str)).unwrap();
+            for path in names.chunks(3) {
+                g.add_edge(&path[0], &path[1], 1).unwrap();
+                g.add_edge(&path[1], &path[2], 1).unwrap();
+            }
+            STEPS.with(|c| c.set(0));
+            let (width, bags, edges) = treewidth_exact(&g.commit("paths")).unwrap();
+            assert_eq!(
+                (width, bags.len(), edges.len()),
+                (1, 2 * count, 2 * count - 1)
+            );
+            // Three slots, two looks at three nodes and one bag for each path.
+            assert_eq!(STEPS.with(|c| c.get()), 10 * count);
         }
-        while next < order.len() && !alive[order[next]] {
-            next += 1;
-        }
-        order.get(next).copied()
-    }))
+    }
 }

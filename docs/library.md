@@ -333,7 +333,7 @@ alone, and they are computed for `beta = ±1`, to which `tol` then refers.
 | `steiner_tree` | Mehlhorn or Kou approximation | `O((n + m) log n)` / `O(k (n + m) log n)` |
 | `is_chordal`, `chordal_graph_cliques`, `chordal_graph_treewidth` | Maximum cardinality search and the Tarjan–Yannakakis test | `O(n + m log n)` |
 | `complete_to_chordal_graph` | MCS-M minimal triangulation (minimax path searches) | `O(n m log n)` |
-| `treewidth_min_degree`, `treewidth_min_fill_in`, `treewidth_exact` | Elimination heuristics building `(width, bags, tree_edges)` as NetworkX's `treewidth_decomp`; exact by subset DP for components of at most 20 nodes | heuristics `O(n · Δ^2)` per step; exact `O(2^k k^2)` |
+| `treewidth_min_degree`, `treewidth_min_fill_in`, `treewidth_exact` | Elimination heuristics building `(width, bags, tree_edges)` as NetworkX's `treewidth_decomp`; exact by subset DP for components of at most 20 nodes, whose decompositions are joined at the first bag | heuristics `O(n · Δ^2)` per step; exact `O(2^k k^2)` per component of `k` nodes and `O(n + m)` around them |
 
 ## Matchings, covers and assignment
 
@@ -356,11 +356,11 @@ alone, and they are computed for `beta = ±1`, to which `tol` then refers.
 | `find_cliques`, `node_clique_number` | Bron–Kerbosch with Tomita pivoting over a degeneracy order | `O(3^{n/3})` worst case |
 | `max_clique`, `clique_number` | Branch and bound with coloring bounds | exponential worst case |
 | `max_weight_clique` | NetworkX's branch and bound with greedy independent-set bounds | exponential worst case |
-| `greedy_color`, `is_proper_coloring` | Greedy with NetworkX's strategies (largest first, smallest last, DSatur, independent set, connected sequential, random) | `O(n + m)`–`O(n^2)` |
-| `chromatic_number`, `optimal_coloring` | DSatur branch and bound | exponential worst case |
-| `chromatic_polynomial`, `tutte_polynomial` | Deletion–contraction with loops and bridges factored out, on each block (biconnected component) separately, the block polynomials multiplied; exact integer coefficients (`LimitExceededError` if a coefficient does not fit 128 bits) | `O(Σ_B τ_B m_B log m_B)` for the blocks `B`, with `τ_B ≤ C(m_B, n_B − 1)` spanning trees, plus `O(n (n + m) (r + 1)² log(n + m))` for the products, `r = m − n + c` |
+| `greedy_color`, `is_proper_coloring` | Greedy with NetworkX's strategies (largest first, smallest last, DSatur, independent set, connected sequential, random); self-loops are ignored | `O(n + m)`–`O(n^2)`; `independent_set` `O(n^2 + k m)` for `k` sets, on a complete graph `O(n^2)` |
+| `chromatic_number`, `optimal_coloring` | DSatur branch and bound; self-loops are ignored | exponential worst case |
+| `chromatic_polynomial`, `tutte_polynomial` | Deletion–contraction with loops and bridges factored out, on each block (biconnected component) separately, the block polynomials multiplied; a graph with a self-loop has no proper coloring here and the chromatic polynomial `[0]`, while the coloring functions above ignore self-loops; exact integer coefficients (`LimitExceededError` if a coefficient does not fit 128 bits) | `O(Σ_B τ_B m_B log m_B)` for the blocks `B`, with `τ_B ≤ C(m_B, n_B − 1)` spanning trees, plus `O(n (n + m) (r + 1)² log(n + m))` for the products, `r = m − n + c` |
 | `core_number`, `k_core`, `k_shell`, `k_crust`, `k_corona`, `onion_layers` | Batagelj–Zaveršnik peeling | `O(n + m)` |
-| `truss_numbers`, `k_truss` | Triangle-support peeling; triangles found by probing the smaller endpoint row in the larger | `O(m^{1.5} log m)` |
+| `truss_numbers`, `k_truss` | Triangle-support peeling; triangles found by probing the smaller endpoint row in the larger; `k_truss` takes `k ≥ 2` | `O(m^{1.5} log m)` |
 | `densest_subgraph` | Charikar's peeling and Greedy++ iterations | `O(iterations · m log n)` |
 
 ## Flows and cuts
@@ -387,12 +387,12 @@ arithmetic before they return; see [linear programs](linear-programming.md).
 
 | Function | Method | Cost |
 |---|---|---|
-| `modularity`, `partition_quality`, `is_partition` | Newman modularity (Leicht–Newman if directed, `resolution`); coverage and performance | `O(n + m)` |
+| `modularity`, `partition_quality`, `is_partition` | Newman modularity (Leicht–Newman if directed, `resolution`); coverage and performance. Empty communities are allowed, except in `quotient_graph` | `O(n + m)` |
 | `louvain_communities` | Louvain with NetworkX's local moving and aggregation (seeded) | ~`O(m log n)` |
 | `leiden_communities` | Leiden: fast local moving, refinement into well-connected subcommunities, aggregation; `metric` CPM (default, as NetworkX) or modularity; every community connected (seeded) | ~`O(m log n)` |
 | `greedy_modularity_communities` | Clauset–Newman–Moore with lazy heaps, merge for merge equal to NetworkX (`cutoff`, `best_n`) | `O(m d log n)` |
 | `label_propagation_communities`, `asyn_lpa_communities`, `fast_label_propagation_communities`, `label_propagation` | Semi-synchronous (deterministic, equal to NetworkX), asynchronous and fast label propagation (seeded); LDBC CDLP. The first two raise `ConvergenceError` instead of returning labels that are not all most frequent after `10 n + 100` rounds or `100 n + 100` sweeps | `O(iterations · m)` |
-| `k_clique_communities`, `girvan_newman`, `kernighan_lin_bisection` | Clique percolation; edge-betweenness removal hierarchy; Kernighan–Lin with NetworkX's heap tie-breaking | output-sensitive; `O(m^2 n)`; `O(iterations · m log n)` |
+| `k_clique_communities`, `girvan_newman`, `kernighan_lin_bisection` | Clique percolation (every maximal clique is enumerated and those of at least `k` nodes are held, unless a greedy coloring with fewer than `k` colors rules them out); edge-betweenness removal hierarchy; Kernighan–Lin with NetworkX's heap tie-breaking | `O(3^{n/3})` cliques in the worst case, also for an empty result, and a comparison of every two held cliques that share a node; `O(m^2 n)`; `O(iterations · m log n)` |
 
 A non-finite `resolution` (and Louvain's `threshold`) raises `InvalidValueError` in
 `modularity`, `louvain_communities`, `greedy_modularity_communities` and
@@ -403,7 +403,8 @@ finite: it multiplies the product of two shares of the total degree, which is at
 
 | Function | Method | Cost |
 |---|---|---|
-| `is_isomorphic`, `find_isomorphism`, `all_isomorphisms`, `could_be_isomorphic` | Color refinement (class by class, all but the largest part of a split class again), then VF2++-style matching order with an explicit stack of cursors (free host nodes of each color in linked lists, no candidate copies: `O(n + m)` space); `weighted` matches weights | refinement and order `O((n + m) log^2 n)`; the search exponential in the worst case, nearly linear when no choice has to be taken back |
+| `is_isomorphic`, `find_isomorphism`, `all_isomorphisms` | Color refinement (class by class, all but the largest part of a split class again), then VF2++-style matching order with an explicit stack of cursors (free host nodes of each color in linked lists, no candidate copies: `O(n + m)` space); `weighted` matches weights | refinement and order `O((n + m) log^2 n)`; the search exponential in the worst case, nearly linear when no choice has to be taken back |
+| `could_be_isomorphic` | Equal degrees, then triangles, then maximal cliques of the nodes (NetworkX's necessary conditions; only degrees if directed); the cliques are counted without being stored | `O(n + m)` space; the cliques take `O(3^{n/3})` time in the worst case |
 | `subgraph_isomorphisms`, `is_subgraph_isomorphic` | Induced (default) or not (monomorphisms); mappings pattern → host | exponential worst case |
 | `weisfeiler_lehman_graph_hash`, `weisfeiler_lehman_subgraph_hashes` | Weisfeiler–Lehman with BLAKE2b, identical to NetworkX ≥ 3.5 (node labels, edge weights) | `O(iterations · m log m)` |
 
@@ -441,7 +442,7 @@ assert abs(alg.algebraic_connectivity(pairs, weighted=True) - 1) < 1e-15
 |---|---|---|
 | `triadic_census` | Batagelj–Mrvar subquadratic census (16 MAN types) | `O(m Δ)` |
 | `constraint`, `local_constraint`, `effective_size` | Burt's structural holes (Borgatti's form for unweighted undirected graphs) | `O(Σ d(v)^2 log Δ)` |
-| `harmonic_function`, `local_and_global_consistency` | Label spreading as NetworkX's node classification (any hashable labels) | `O(max_iter · m · classes)` |
+| `harmonic_function`, `local_and_global_consistency` | Label spreading as NetworkX's node classification (any hashable labels; of equal ones such as `1` and `True`, the one of the smallest node ID is returned). `harmonic_function` keeps the given labels from the first round on; with `max_iter=0` both give every node the first class | `O(max_iter · m · classes)` |
 
 ## Walks and local clustering
 
@@ -590,12 +591,14 @@ inputs with a sensible answer, or has a bug:
 - `union` raises on overlapping node sets, `relabel_nodes` raises instead of merging nodes, and
   `intersection`, `difference` and `symmetric_difference` accept different node sets.
 - `contracted_nodes` and `to_undirected` keep the smaller weight on collisions; `quotient_graph`
-  weighs a directed block arc by the arcs in its own direction and raises `LimitExceededError`
+  raises `InvalidValueError` for an empty block, which has no member to name it (NetworkX adds a
+  node for it), weighs a directed block arc by the arcs in its own direction and raises `LimitExceededError`
   when a block's total weight exceeds the largest edge weight, `2**64 - 1`.
 - `bipartite_density` raises `InvalidValueError` unless `nodes` is one side of a bipartition
   (NetworkX divides by zero for an empty or full side and returns a number for sides that
   contain an edge); `bipartite_vertex_cover` likewise rejects a matching that is not a maximum
   matching of the graph.
+- `k_truss` raises `InvalidValueError` for `k < 2` (NetworkX returns the 2-truss).
 - `complete_to_chordal_graph` always returns the MCS-M elimination order (NetworkX returns zeros
   for chordal input); `communicability_betweenness_centrality` gives 0, not NaN, to pairs in
   different components; Kamada–Kawai uses stress majorization and the largest distance plus one

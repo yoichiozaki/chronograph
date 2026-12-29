@@ -16,7 +16,8 @@ use crate::{IntoPyResult, PySnapshot, arg, check_id};
 // ---------------------------------------------------------------------------------------------
 // Communities
 
-/// Whether ``communities`` partitions the nodes (every node in exactly one community).
+/// Whether ``communities`` partitions the nodes (every node in exactly one community; empty
+/// communities do not matter, but ``quotient_graph`` rejects them).
 #[pyfunction]
 fn is_partition<'py>(
     py: Python<'py>,
@@ -137,7 +138,8 @@ fn fast_label_propagation_communities<'py>(
         .to_py(py)
 }
 
-/// k-clique percolation communities.
+/// k-clique percolation communities. Unless a greedy coloring rules out k-cliques, every maximal
+/// clique is enumerated: their number can grow exponentially, also when the result is empty.
 #[pyfunction]
 fn k_clique_communities<'py>(
     py: Python<'py>,
@@ -295,7 +297,8 @@ fn is_subgraph_isomorphic<'py>(
         .to_py(py)
 }
 
-/// False when cheap invariants prove the graphs non-isomorphic.
+/// False when degrees, triangles or maximal cliques per node prove the graphs non-isomorphic. The
+/// cliques are counted one by one, which can take exponential time.
 #[pyfunction]
 fn could_be_isomorphic<'py>(
     py: Python<'py>,
@@ -698,7 +701,8 @@ fn contracted_nodes(
     ))
 }
 
-/// Quotient graph of a partition (one node per block, named by its smallest member).
+/// Quotient graph of a partition (one node per block, named by its smallest member, so that no
+/// block may be empty).
 /// ``LimitExceededError`` if a block edge's total weight exceeds ``2**64 - 1``.
 #[pyfunction]
 #[pyo3(signature = (snapshot, partition, *, weighted = false))]

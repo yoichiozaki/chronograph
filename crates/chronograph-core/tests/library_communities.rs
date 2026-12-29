@@ -6,7 +6,8 @@ use std::sync::Arc;
 
 use chronograph_core::algorithms::generators::cycle_graph;
 use chronograph_core::algorithms::{
-    asyn_lpa_communities, kernighan_lin_bisection, leiden_communities,
+    asyn_lpa_communities, fast_label_propagation_communities, kernighan_lin_bisection,
+    leiden_communities,
 };
 use chronograph_core::{Error, Graph, Snapshot};
 
@@ -90,6 +91,57 @@ fn asynchronous_label_propagation_reports_an_exhausted_budget() {
                 assert!(locally_stable(&s, &groups, weighted), "seed {seed}");
             }
         }
+    }
+}
+
+/// Weights whose sums differ by less than a float's resolution: rounded votes once made ties of
+/// strict preferences.
+#[test]
+fn label_propagation_counts_votes_exactly() {
+    let w = 1u64 << 53;
+    let build = |directed: bool, nodes: &[&str], edges: &[(&str, &str, u64)]| {
+        let mut g = Graph::new(directed);
+        g.add_nodes(nodes.iter().copied()).unwrap();
+        g.add_edges(edges.iter().copied()).unwrap();
+        g.commit("near 2^53")
+    };
+    let one = build(true, &["a", "b", "c"], &[("c", "a", w + 1), ("c", "b", w)]);
+    let sum = build(
+        true,
+        &["c", "p", "p1", "p2", "q"],
+        &[
+            ("p1", "p", 1),
+            ("p2", "p", 1),
+            ("c", "p1", w / 2),
+            ("c", "p2", w / 2),
+            ("c", "p", 1),
+            ("c", "q", w),
+        ],
+    );
+    let own = build(
+        false,
+        &["a", "b"],
+        &[("a", "a", w + 1), ("a", "b", w), ("b", "b", w + 1)],
+    );
+    let groups = |found: Vec<Vec<Arc<str>>>| -> Vec<String> {
+        found.iter().map(|group| group.join(" ")).collect()
+    };
+    for seed in 0..50 {
+        let asynchronous = |s| groups(asyn_lpa_communities(s, seed, true).unwrap());
+        assert_eq!(asynchronous(&one), ["a c", "b"], "seed {seed}");
+        assert_eq!(asynchronous(&sum), ["c p p1 p2", "q"], "seed {seed}");
+        let fast = fast_label_propagation_communities(&own, seed, true).unwrap();
+        assert_eq!(groups(fast), ["a", "b"], "seed {seed}");
+
+        let random = random_graph(seed, 14, 3, false, 4);
+        let mut g = Graph::undirected();
+        g.add_nodes(random.nodes().iter().map(|v| &**v)).unwrap();
+        for (u, v, x) in random.edges() {
+            g.add_edge(&u, &v, w / 2 + x).unwrap();
+        }
+        let s = g.commit("sums past 2^53");
+        let fast = fast_label_propagation_communities(&s, seed, true).unwrap();
+        assert!(locally_stable(&s, &fast, true), "seed {seed}");
     }
 }
 
