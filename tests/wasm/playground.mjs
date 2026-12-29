@@ -10,6 +10,8 @@ import { graphsIn, lacksAnother, nodeValues, pathEdges, template, visualize, vis
 import { decode, encode, float, Float64, load } from "../../site/playground/chronograph.js";
 import { APART, ARROW, edgeShape, freeAngle, freePlace, loopShape } from "../../site/playground/drawing.js";
 import { Engine } from "../../site/playground/engine.js";
+import { chooseNodes, indexFound, indexName, markIndex } from "../../site/playground/indexes.js";
+import { decisions, withChoices } from "../../site/playground/merging.js";
 import { changeOf, describeEdit, freeKey, replay } from "../../site/playground/staging.js";
 import { compareValues, edgeKey, fieldText, formatBound, formatCell, formatId, formatNumber, formatPretty, formatValue, largestFirst, parseInteger, parseJson, parseWeight, readText, sameValue, toNumber, truncate, wellFormed } from "../../site/playground/values.js";
 
@@ -642,6 +644,107 @@ check("pairs that need not be edges are links: dominators, by the definition of 
     assert.deepEqual([[...given.links.keys()].sort(), given.label], [['["a","b"]', '["a","c"]'], name]);
   }
   cg.release([line.snapshot]);
+});
+check("every index is drawn as the library's algorithm says, at the version it is built on and at the next", () => {
+  const query = "MATCH (n)-[r]-(m) RETURN n, count(m) AS degree";
+  const sizes = (groups) => groups.map((g) => [...g].sort()).sort();
+  const pairs = (list) => new Map(list.map(([id, n]) => [id, n]));
+  const cuts = { source: "a", sink: "e" };
+  /** kind -> [the request, whether the graph is directed, what the marks have to be] */
+  const kinds = {
+    strong_components: [{}, true, (run) => ({ groups: sizes(run("strongly_connected_components")) })],
+    triangles: [{}, false, (run) => ({ values: pairs(run("triangles")) })],
+    core_numbers: [{}, false, (run) => ({ values: pairs(run("core_number")) })],
+    dominators: [{ root: "a" }, true, (run) => ({ links: visualizeDominators(run("dominator_tree", { root: "a" })) })],
+  };
+  const visualizeDominators = (tree) => new Map(tree.map(([node, dominator]) => [edgeKey(dominator, node, true), ""]));
+  const arcs = [["a", "b", 2], ["b", "c", 3], ["a", "c", 4], ["c", "d", 1], ["d", "e", 2], ["d", "b", 1]];
+  const next = [{ op: "add_edge", u: "b", v: "e", weight: 5 }, { op: "remove_edge", u: "c", v: "d" }];
+  for (const kind of [...Object.keys(kinds), "max_flow", "spanning_forest", "standing_query"]) {
+    const directed = kinds[kind]?.[1] ?? kind === "max_flow";
+    const first = graph(directed, [..."abcde"], arcs);
+    const second = cg.commit(first.snapshot, next, "next");
+    const request = { kind, policy: "dynamic", ...kinds[kind]?.[0], ...(kind === "max_flow" ? cuts : kind === "standing_query" ? { query } : {}) };
+    const built = cg.call("index", { snapshot: first.snapshot, ...request });
+    const moved = cg.call("index_at", { index: built.index, snapshot: second.snapshot });
+    for (const [rec, info] of [[first, built], [second, moved]]) {
+      const run = (name, args = {}) => cg.run(rec.snapshot, name, args);
+      const answer = kind === "standing_query" ? cg.call("query", { snapshot: rec.snapshot, query, typed: true }) : null;
+      const data = cg.call("index_read", { index: info.index });
+      const index = { ...request, ...info, kind, kinds: answer?.kinds };
+      const marks = markIndex(data, index, directed);
+      assert.equal(marks.version, rec.version);
+      assert.ok(marks.label.endsWith("(index)") && indexName(index) && /\d/.test(indexFound(index)), kind);
+      const { edges } = cg.content(rec.snapshot);
+      if (kinds[kind]) {
+        for (const [part, expected] of Object.entries(kinds[kind][2](run))) assert.deepEqual(part === "groups" ? sizes(marks.groups) : new Map([...marks[part]].sort()), part === "groups" ? expected : new Map([...expected].sort()), `${kind} ${part}`);
+      } else if (kind === "max_flow") {
+        // The edges that are marked are those that leave the marked side, and carry as much as the flow.
+        const leaving = edges.filter((e) => marks.nodes.has(e.u) && !marks.nodes.has(e.v));
+        assert.deepEqual([...marks.edges].sort(), leaving.map((e) => edgeKey(e.u, e.v, true)).sort());
+        const value = run("maximum_flow_value", cuts);
+        assert.equal(leaving.reduce((sum, e) => sum + e.weight, 0), value);
+        assert.equal(indexFound(index), `flow ${value}`);
+      } else if (kind === "spanning_forest") {
+        const marked = edges.filter((e) => marks.edges.has(edgeKey(e.u, e.v, false)));
+        const weight = run("minimum_spanning_edges").reduce((sum, [, , w]) => sum + w, 0);
+        assert.equal(marked.length, marks.edges.size);
+        assert.equal(indexFound(index), `${marked.length} edges, total weight ${weight}`);
+        assert.equal(marked.reduce((sum, e) => sum + e.weight, 0), weight);
+      } else {
+        assert.deepEqual(marks.nodes, visualizeRows(answer, { directed, version: rec.version }).nodes);
+        assert.ok(marks.nodes.size);
+        assert.equal(indexFound(index), `${answer.rows.length} rows`);
+      }
+    }
+    cg.release([first.snapshot, second.snapshot], [built.index, moved.index]);
+  }
+});
+check("an index starts from the nodes that are typed, then from the selected ones, and from two different ones if there are", () => {
+  const ids = [..."abc"];
+  const flow = (typed, selected = [], of = ids) => Object.values(chooseNodes("max_flow", { source: undefined, sink: undefined, ...typed }, { ids: of, selected }));
+  assert.deepEqual([flow({}), flow({}, ["b"]), flow({}, ["b", "a"]), flow({}, ["c", "c"]), flow({ source: "c" }), flow({ sink: "a" }), flow({ source: "" }), flow({}, [], ["a"])],
+    [["a", "c"], ["b", "c"], ["b", "a"], ["c", "b"], ["c", "b"], ["b", "a"], ["", "c"], ["a", "a"]]);
+  assert.deepEqual(chooseNodes("triangles", {}, { ids, selected: ["b"] }), {});
+  assert.deepEqual(chooseNodes("shortest_paths", { source: undefined }, { ids: [], selected: [] }), { source: "" });
+});
+check("each choice about a conflict is what the merge keeps, and earlier choices stay with their conflicts", () => {
+  const base = graph(false, [..."abc"], [["a", "b", 1], ["b", "c", 1]]);
+  const side = (weight, colour) => cg.commit(base.snapshot, [{ op: "set_weight", u: "a", v: "b", weight }, { op: "set_weight", u: "b", v: "c", weight }, { op: "set_node_attr", id: "a", key: "colour", value: colour }], colour);
+  const [ours, theirs] = [side(2, "red"), side(3, "blue")];
+  const attempt = (resolve) => cg.merge(ours.snapshot, theirs.snapshot, "merge", undefined, { resolve });
+  const conflictsOf = (resolve) => {
+    try {
+      attempt(resolve);
+    } catch (e) {
+      assert.equal(e.name, "MergeConflictError");
+      return e.details.conflicts;
+    }
+    return assert.fail("no conflict");
+  };
+  const merge = { into: "main", from: "other", ours: ours.version, theirs: theirs.version };
+  const first = withChoices({ ...merge, conflicts: conflictsOf() }, null);
+  assert.deepEqual([first.conflicts.length, first.choices], [3, Array(3).fill({ keep: "ours", text: "" })]);
+  const kept = (choose) => {
+    const { snapshot } = attempt(decisions(first.conflicts, first.conflicts.map(choose)));
+    const { nodes, edges } = cg.content(snapshot);
+    return [...edges.map((e) => e.weight), nodes[0].attrs.colour];
+  };
+  assert.deepEqual(kept(() => ({ keep: "ours" })), [2, 2, "red"]);
+  assert.deepEqual(kept(() => ({ keep: "theirs" })), [3, 3, "blue"]);
+  assert.deepEqual(kept((c) => ({ keep: "value", text: c.kind === "edge" ? "7" : '"green"' })), [7, 7, "green"]);
+  assert.deepEqual(kept(() => ({ keep: "value", text: "null" })), [undefined], "null is no edge and no attribute");
+  for (const text of ["", "x", '"\\ud800"']) assert.throws(() => decisions(first.conflicts, first.conflicts.map(() => ({ keep: "value", text }))), /^Error: Conflict 1/);
+  // The engine names only what is still open, and wants to hear about the others again.
+  first.choices[0].keep = "theirs";
+  const open = conflictsOf(decisions(first.conflicts.slice(0, 1), first.choices));
+  assert.equal(open.length, 2);
+  const second = withChoices({ ...merge, conflicts: open }, first);
+  assert.deepEqual([second.conflicts, second.choices.map((c) => c.keep)], [first.conflicts, ["theirs", "ours", "ours"]]);
+  // With another version only what is in conflict there is listed; the choice about the same conflict stays.
+  const later = withChoices({ ...merge, theirs: "another", conflicts: first.conflicts.slice(0, 1) }, first);
+  assert.deepEqual(later.choices.map((c) => c.keep), ["theirs"]);
+  assert.equal(withChoices({ ...merge, from: "third", conflicts: first.conflicts }, first).choices[0].keep, "ours");
 });
 check("flows mark the edges they use, their direction and the amounts of every commodity", () => {
   const line = graph(false, [..."abcd"], [["a", "b", 2], ["b", "c", 3], ["c", "d", 5]]);

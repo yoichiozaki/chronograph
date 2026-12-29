@@ -69,7 +69,7 @@ export function createLiveIndex(page) {
       info = await page.engine.call("index", request);
       built = { ...request, ...info, kind };
       // They depend on the text and the parameters only, so one answer tells them for all versions.
-      if (kind === "standing_query") built.kinds = (await page.engine.query(rec.snapshot, request.query, request.params)).kinds;
+      if (kind === "standing_query") built.kinds = (await page.engine.call("query", { snapshot: rec.snapshot, query: request.query, params: request.params, typed: true })).kinds;
       Object.assign(built, await readIndex(built));
     } catch (e) {
       if (info) free([], [info.index]);
