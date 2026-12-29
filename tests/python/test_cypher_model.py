@@ -129,10 +129,11 @@ class AgainstTheGuide(unittest.TestCase):
                 kinds["rows" if rows else "none"] += 1
         self.assertGreater(kinds["rows"], kinds["none"] // 3, kinds)
 
-    def test_standing_queries_follow_random_histories(self) -> None:
+    def follow(self, cases: int, *, failing: bool) -> collections.Counter[str]:
+        """Moves standing queries through random histories, and counts how they got to the answers."""
         kinds: collections.Counter[str] = collections.Counter()
-        for seed in seeds(500):
-            generator = Generator(random.Random(seed), failing=seed % 2 == 1)
+        for seed in seeds(cases):
+            generator = Generator(random.Random(seed), failing=failing)
             versions = history(generator, 6)
             text = fruitful(generator, versions[-1][0])
             fresh = [answer(snapshot, text) for snapshot, _ in versions]
@@ -161,7 +162,15 @@ class AgainstTheGuide(unittest.TestCase):
                     old, new = (collections.Counter(fresh[k]) for k in (j, i))
                     self.assertEqual(collections.Counter(exact(delta.added.rows)), new - old, context)
                     self.assertEqual(collections.Counter(exact(delta.removed.rows)), old - new, context)
+        return kinds
+
+    def test_standing_queries_follow_random_histories(self) -> None:
+        kinds = self.follow(500, failing=False)
         self.assertGreater(kinds["incremental"], kinds["rebuild"], kinds)
+
+    def test_standing_queries_raise_the_errors_of_fresh_ones(self) -> None:
+        kinds = self.follow(2000, failing=True)
+        self.assertTrue(kinds["error"] and kinds["incremental"], kinds)
 
     def test_histories_are_the_answers_of_every_version(self) -> None:
         kinds: collections.Counter[str] = collections.Counter()

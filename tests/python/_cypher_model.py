@@ -584,10 +584,11 @@ class Generator:
     def graph(self) -> PropertyGraph:
         rng = self.rng
         graph = PropertyGraph(self.chance(0.7))
-        for node in rng.sample(IDS, rng.randint(0, 6)):
+        # An error of the first version hides those that come with a change, so failing queries start with little.
+        for node in rng.sample(IDS, rng.randint(0, 3 if self.failing else 6)):
             graph.nodes[node] = self.node_attributes()
         if graph.nodes:
-            for _ in range(rng.randint(0, 9)):
+            for _ in range(rng.randint(0, 2 if self.failing else 9)):
                 u, v = rng.choices(list(graph.nodes), k=2)
                 graph.edges[graph.key(u, v)] = (rng.randint(0, 4), self.edge_attributes())
         return graph
@@ -770,11 +771,12 @@ class Generator:
         rng = self.rng
         before = dict(scope)
 
-        def properties(node: bool) -> list[tuple[str, Tree]]:
-            if not self.chance(0.15):
+        def properties(node: bool, often: bool = False) -> list[tuple[str, Tree]]:
+            if not self.chance(0.8 if often else 0.3 if self.failing else 0.15):
                 return []
-            if self.failing and self.chance(0.7):
-                return [("x", ("bin", "/", ("lit", 1), self.integer(before, 1)))]
+            if self.failing and self.chance(0.8):
+                divisor = ("lit", 0) if self.chance(0.5) else self.integer(before, 1)
+                return [("x", ("bin", "/", ("lit", 1), divisor))]
             key = rng.choice("xsy") if node else "x"
             # At this depth there is no EXISTS, whose names could be those of a later part of the clause.
             return [
@@ -800,8 +802,13 @@ class Generator:
             return {"name": name, "labels": rng.sample("AB", int(self.chance(0.2))), "properties": properties(True)}
 
         def relationship() -> dict[str, Any]:
-            hops = rng.choice([(1, 2), (0, 1), (2, 2), (0, 2), (1, None), (2, 3), (0, 0)]) if self.chance(0.2) else None
+            lengths = [(1, 2), (0, 1), (2, 2), (0, 2), (1, None), (2, 3), (0, 0)]
+            if self.failing:
+                lengths += [(2, 2), (2, 3), (3, 3)]
+            hops = rng.choice(lengths) if self.chance(0.4 if self.failing else 0.2) else None
             kind = "trail" if hops else "edge"
+            # An edge of another type can make a graph large enough for a trail that fails at the edges before it.
+            often = self.failing and hops is not None
             bound = self.known(scope, kind)
             what = self.pick(bound=10 * bool(bound and new), new=45 * new, anonymous=45)
             name = None
@@ -812,8 +819,8 @@ class Generator:
                 scope[name] = kind
             return {
                 "name": name,
-                "types": rng.sample("RS", rng.choice([1, 1, 2])) if self.chance(0.3) else [],
-                "properties": properties(False),
+                "types": rng.sample("RS", rng.choice([1, 1, 2])) if self.chance(0.7 if often else 0.3) else [],
+                "properties": properties(False, often),
                 "direction": rng.choice(["out", "out", "in", "both"]),
                 "hops": hops,
             }
@@ -919,7 +926,7 @@ class Generator:
         rng = self.rng
         scope: Scope = {}
         clauses: list[Tree] = []
-        for i in range(rng.randint(1, 4)):
+        for i in range(rng.randint(1, 2 if self.failing else 4)):
             what = self.pick(match=85 if i == 0 else 50, unwind=5 if i == 0 else 15, project=10 if i == 0 else 35)
             if what == "match":
                 optional = self.chance(0.3 if i else 0.1)
