@@ -2187,7 +2187,8 @@ impl<'a> Parser<'a> {
                 let quads = self.quads_in(BlankMode::Data, VarMode::Forbidden)?;
                 return Ok(UpdateOp::InsertData(quads));
             }
-            return self.modify_insert(None);
+            let insert = self.quads_in(BlankMode::Template, VarMode::Allowed)?;
+            return self.modify(None, Vec::new(), insert);
         }
         if self.eat_word("DELETE")? {
             if self.eat_word("DATA")? {
@@ -2206,17 +2207,33 @@ impl<'a> Parser<'a> {
                     pattern: Group::Elems(elems),
                 });
             }
-            return self.modify_delete(None);
+            let delete = self.quads_in(BlankMode::Forbidden, VarMode::Allowed)?;
+            let insert = if self.eat_word("INSERT")? {
+                self.quads_in(BlankMode::Template, VarMode::Allowed)?
+            } else {
+                Vec::new()
+            };
+            return self.modify(None, delete, insert);
         }
         if self.eat_word("WITH")? {
             let with = self.parameter_iri()?;
-            if self.eat_word("DELETE")? {
-                return self.modify_delete(Some(with));
-            }
-            if self.eat_word("INSERT")? {
-                return self.modify_insert(Some(with));
-            }
-            return self.unexpected("DELETE or INSERT after WITH");
+            let (delete, insert) = if self.eat_word("DELETE")? {
+                let d = self.quads_in(BlankMode::Forbidden, VarMode::Allowed)?;
+                let i = if self.eat_word("INSERT")? {
+                    self.quads_in(BlankMode::Template, VarMode::Allowed)?
+                } else {
+                    Vec::new()
+                };
+                (d, i)
+            } else if self.eat_word("INSERT")? {
+                (
+                    Vec::new(),
+                    self.quads_in(BlankMode::Template, VarMode::Allowed)?,
+                )
+            } else {
+                return self.unexpected("DELETE or INSERT after WITH");
+            };
+            return self.modify(Some(with), delete, insert);
         }
         self.err_at(
             at,
@@ -2226,23 +2243,6 @@ impl<'a> Parser<'a> {
                 describe(&self.tok)
             ),
         )
-    }
-
-    /// The rest of an update whose `DELETE` is read: its quads, and perhaps an `INSERT` clause.
-    fn modify_delete(&mut self, with: Option<Iri>) -> Result<UpdateOp> {
-        let delete = self.quads_in(BlankMode::Forbidden, VarMode::Allowed)?;
-        let insert = if self.eat_word("INSERT")? {
-            self.quads_in(BlankMode::Template, VarMode::Allowed)?
-        } else {
-            Vec::new()
-        };
-        self.modify(with, delete, insert)
-    }
-
-    /// The rest of an update that only inserts, after its `INSERT`.
-    fn modify_insert(&mut self, with: Option<Iri>) -> Result<UpdateOp> {
-        let insert = self.quads_in(BlankMode::Template, VarMode::Allowed)?;
-        self.modify(with, Vec::new(), insert)
     }
 
     fn modify(

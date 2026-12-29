@@ -413,44 +413,23 @@ pub fn resolve(base: &str, reference: &str) -> Result<String> {
     Ok(out)
 }
 
-/// The characters of `PN_CHARS_BASE`, in order. With `_` and `:` they are the `NameStartChar` of XML
-/// 1.0 (Fifth Edition), and with `_` those that begin an `NCName`.
-pub(crate) const PN_CHARS_BASE: [(u32, u32); 14] = [
-    (0x41, 0x5A),
-    (0x61, 0x7A),
-    (0xC0, 0xD6),
-    (0xD8, 0xF6),
-    (0xF8, 0x2FF),
-    (0x370, 0x37D),
-    (0x37F, 0x1FFF),
-    (0x200C, 0x200D),
-    (0x2070, 0x218F),
-    (0x2C00, 0x2FEF),
-    (0x3001, 0xD7FF),
-    (0xF900, 0xFDCF),
-    (0xFDF0, 0xFFFD),
-    (0x10000, 0xEFFFF),
-];
-
-/// What `PN_CHARS` has besides `PN_CHARS_U`; with `.` they are what `NameChar` of XML has besides
-/// `NameStartChar`.
-pub(crate) const PN_CHARS_MORE: [(u32, u32); 5] = [
-    (0x2D, 0x2D),
-    (0x30, 0x39),
-    (0xB7, 0xB7),
-    (0x300, 0x36F),
-    (0x203F, 0x2040),
-];
-
-fn is_in(ranges: &[(u32, u32)], c: char) -> bool {
-    ranges
-        .iter()
-        .any(|&(lo, hi)| (lo..=hi).contains(&(c as u32)))
-}
-
 /// Whether `c` may start a Turtle prefix name (`PN_CHARS_BASE`).
 pub(crate) fn is_pn_chars_base(c: char) -> bool {
-    is_in(&PN_CHARS_BASE, c)
+    matches!(c as u32,
+        0x41..=0x5A
+        | 0x61..=0x7A
+        | 0xC0..=0xD6
+        | 0xD8..=0xF6
+        | 0xF8..=0x2FF
+        | 0x370..=0x37D
+        | 0x37F..=0x1FFF
+        | 0x200C..=0x200D
+        | 0x2070..=0x218F
+        | 0x2C00..=0x2FEF
+        | 0x3001..=0xD7FF
+        | 0xF900..=0xFDCF
+        | 0xFDF0..=0xFFFD
+        | 0x10000..=0xEFFFF)
 }
 
 /// `PN_CHARS_U`: `PN_CHARS_BASE` or `_`.
@@ -460,7 +439,11 @@ pub(crate) fn is_pn_chars_u(c: char) -> bool {
 
 /// `PN_CHARS`.
 pub(crate) fn is_pn_chars(c: char) -> bool {
-    is_pn_chars_u(c) || is_in(&PN_CHARS_MORE, c)
+    is_pn_chars_u(c)
+        || c == '-'
+        || c.is_ascii_digit()
+        || c == '\u{B7}'
+        || matches!(c as u32, 0x300..=0x36F | 0x203F..=0x2040)
 }
 
 /// Whether `s` is a valid `PN_PREFIX` (possibly empty, as in the default prefix `:`).
