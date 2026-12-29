@@ -480,8 +480,8 @@ MUTATIONS = [
     Mutation(
         "a serializable update compares with a re-read tip (lost update)",
         REPO,
-        "            match self.update_ref(name, Some(id), tip_id) {",
-        "            match self.update_ref(name, Some(id), self.get_ref(name)?) {",
+        "            let moved = self.update_ref(name, Some(id), tip_id);",
+        "            let moved = self.update_ref(name, Some(id), self.get_ref(name)?);",
         "update_reruns_after_a_concurrent_write",
     ),
     Mutation(
@@ -803,12 +803,8 @@ MUTATIONS = [
     Mutation(
         "a push that loses a race reports a ref conflict instead of re-checking",
         REPO,
-        "            match repo.update_ref(name, Some(id), current) {\n"
-        "                Ok(()) => return Ok(id),\n"
-        "                Err(e @ Error::RefConflict { .. }) => last = Some(e),",
-        "            match repo.update_ref(name, Some(id), current) {\n"
-        "                Ok(()) => return Ok(id),\n"
-        "                Err(e @ Error::RefConflict { .. }) => return Err(e),",
+        "            let moved = repo.update_ref(name, Some(id), current);\n            Ok(moved.map(|()| id))\n",
+        "            repo.update_ref(name, Some(id), current)?;\n            Ok(Ok(id))\n",
         "racing_pushes_fail_as_not_fast_forward",
         target="remote",
     ),
@@ -2627,8 +2623,8 @@ MUTATIONS = [
     Mutation(
         "an operation that is stopped while it lets go of a lock leaves the lock behind",
         REPO,
-        "        let _finish = Aside::new();\n        let _ = retrying(&self.0, || fs::remove_file(&self.0));\n",
-        "        let _ = retrying(&self.0, || fs::remove_file(&self.0));\n",
+        "        let _finish = Aside::new();\n        // Windows deletes it when it is closed.",
+        "        // Windows deletes it when it is closed.",
         "repo::gc::tests::a_cancelled_operation_leaves_a_whole_repository",
         target="lib",
     ),

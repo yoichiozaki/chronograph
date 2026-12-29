@@ -37,8 +37,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 use super::{
-    CommitId, LockFile, MARKER, Repository, cyclic, entries_in, io_error, links_in, oldest_first,
-    parent_dir, read_header, retrying, sync_dir,
+    CommitId, LockFile, MARKER, Repository, cyclic, deleting, entries_in, io_error, links_in,
+    no_directory, oldest_first, parent_dir, read_header, retrying, sync_dir,
 };
 use crate::error::Result;
 
@@ -185,6 +185,23 @@ fn each_file(dir: PathBuf, mut f: impl FnMut(PathBuf) -> Result<()>) -> Result<(
     Ok(())
 }
 
+/// The lock of this collection, and when it was last seen to be held.
+struct Held<'a>(&'a LockFile, Option<Instant>);
+
+impl Held<'_> {
+    /// An error if the lock was lost: then another collection may be at work, and what this one takes for
+    /// garbage may be needed by now.
+    fn check(&mut self) -> Result<()> {
+        // Off Unix asking takes a write to the disk, about as long as storing a commit does.
+        const GOOD_FOR: Duration = Duration::from_millis(10);
+        if cfg!(unix) || self.1.is_none_or(|seen| seen.elapsed() > GOOD_FOR) {
+            self.0.check()?;
+            self.1 = Some(Instant::now());
+        }
+        Ok(())
+    }
+}
+
 /// The commits that stay.
 struct Kept<'a> {
     repo: &'a Repository,
@@ -240,8 +257,8 @@ impl Repository {
     /// or a ref is unreadable, this fails before anything is deleted. A collection that fails
     /// later or is interrupted leaves a complete repository, and the next one finishes the work.
     /// Only one runs at a time: another one waits for the lock timeout and then fails with
-    /// `Locked`, as it does if a crash left the lock file `gc.lock` behind. A dry run changes
-    /// nothing and takes no lock. Like a collection, it waits for writers that are at work, to tell
+    /// `Locked`, as it does if a crash left the lock file `gc.lock` behind and it is not certain that
+    /// its process runs no more. A dry run changes nothing and takes no lock. Like a collection, it waits for writers that are at work, to tell
     /// their temporary files from those that nobody needs.
     ///
     /// ```
@@ -267,11 +284,11 @@ impl Repository {
             None
         } else {
             let lock = LockFile::acquire(self.root.join("gc.lock"), self.lock_timeout)?;
-            Some(lock.ok_or_else(|| io_error(&self.root, io::ErrorKind::NotFound.into()))?)
+            Some(lock.ok_or_else(|| no_directory(&self.root))?)
         };
         // By the clock of the file system, which also sets the times of new objects.
         let now = match &lock {
-            Some(LockFile(path)) => time_and_size(path)?.map(|(now, _)| now),
+            Some(LockFile(path, _)) => time_and_size(path)?.map(|(now, _)| now),
             None => None,
         };
         let now = now.unwrap_or_else(SystemTime::now);
@@ -310,14 +327,15 @@ impl Repository {
         let mut garbage: Vec<CommitId> = found.keys().copied().collect();
         garbage.retain(|id| !kept.commits.contains(id));
         garbage.sort_unstable();
-        if options.dry_run {
+        let Some(lock) = &lock else {
             report.freed_bytes = garbage.iter().map(|id| found[id].1).sum();
             report.removed = garbage;
             report.temporary_files = self.settle(now, false)?;
             return Ok(report);
-        }
+        };
 
-        self.discard(&garbage)?;
+        let mut held = Held(lock, None);
+        self.discard(&garbage, &mut held)?;
         kept.trash.extend(&garbage);
         step("gc: discarded");
         report.temporary_files = self.settle(now, true)?;
@@ -338,8 +356,9 @@ impl Repository {
         let mut dirs = BTreeSet::new();
         for id in self.newest_first(&kept.trash) {
             step("gc: delete");
+            held.check()?;
             let path = self.trash_path(id);
-            match retrying(&path, || fs::remove_file(&path)) {
+            match deleting(&path, || fs::remove_file(&path)) {
                 Ok(()) => {
                     observe(false, &path);
                     dirs.insert(parent_dir(&path).to_path_buf());
@@ -398,10 +417,11 @@ impl Repository {
     }
 
     /// Moves the objects of `garbage` to the trash and returns once all moves are durable.
-    fn discard(&self, garbage: &[CommitId]) -> Result<()> {
+    fn discard(&self, garbage: &[CommitId], held: &mut Held) -> Result<()> {
         let mut dirs = BTreeSet::new();
         for &id in garbage {
             step("gc: discard");
+            held.check()?;
             let (from, to) = (self.object_path(id), self.trash_path(id));
             match retrying(&from, || fs::rename(&from, &to)) {
                 Ok(()) => {
@@ -469,7 +489,7 @@ impl Repository {
                     found += 1;
                     continue;
                 }
-                match retrying(&path, || delete_unfinished(&path)) {
+                match deleting(&path, || delete_unfinished(&path)) {
                     Ok(()) => found += 1,
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                     Err(e) => return Err(io_error(&path, e)),
@@ -1012,6 +1032,25 @@ mod tests {
     }
 
     #[test]
+    fn the_age_of_a_commit_counts_from_when_it_was_last_uploaded() {
+        makes_young(
+            "gc-upload",
+            |_, _| {},
+            |repo, scene| {
+                // Clients send a history from its root on.
+                let mut history = vec![scene.old.clone()];
+                while let Some(parent) = history.last().and_then(Snapshot::parent) {
+                    history.push(parent);
+                }
+                history.iter().rev().try_for_each(|snapshot| {
+                    let bytes = encode_object(snapshot, &snapshot.inner.meta);
+                    repo.receive_object(snapshot.commit_id(), &bytes)
+                })
+            },
+        );
+    }
+
+    #[test]
     fn the_age_of_a_commit_counts_from_when_it_was_last_fetched() {
         makes_young(
             "gc-fetch",
@@ -1035,6 +1074,55 @@ mod tests {
             },
             |repo, scene| repo.update_ref("trial", None, Some(scene.old.commit_id())),
         );
+    }
+
+    /// Somebody deletes the lock of a collection by hand, and another one begins. The first one deletes
+    /// nothing any more, and leaves that lock where it is.
+    #[test]
+    fn a_collection_that_has_lost_its_lock_deletes_nothing_more() {
+        for (moment, moved) in [("gc: discard", 1), ("gc: delete", 2)] {
+            let tmp = TempDir::new("gc-lost");
+            let repo = Repository::init(tmp.0.join("r")).unwrap();
+            let old = Graph::directed().commit("old");
+            let garbage = [old.clone(), old.branch().commit("older")];
+            for commit in &garbage {
+                repo.store(commit).unwrap();
+            }
+            let lock = repo.path().join("gc.lock");
+            let (path, mut steps) = (lock.clone(), 0);
+            let hook = move |at: &str| {
+                if at == moment {
+                    steps += 1;
+                }
+                // Before the second commit is moved, or the first one is deleted.
+                if at == moment && steps == if moment == "gc: discard" { 2 } else { 1 } {
+                    let deleted = fs::remove_file(&path);
+                    // Windows lets nobody delete it.
+                    assert_eq!(deleted.is_ok(), cfg!(not(windows)), "{deleted:?}");
+                    if deleted.is_ok() {
+                        fs::write(&path, "another").unwrap();
+                    }
+                }
+            };
+            let options = GcOptions::new().with_min_age(Duration::ZERO);
+            let collected = interleaved(hook, || repo.gc(&options));
+            if cfg!(windows) {
+                assert_eq!(collected.unwrap().removed.len(), 2);
+                assert!(!lock.exists());
+                continue;
+            }
+            assert!(
+                matches!(&collected, Err(Error::Io { message, .. }) if message.contains("lost")),
+                "{moment}: {collected:?}"
+            );
+            assert_eq!(fs::read(&lock).unwrap(), b"another");
+            assert_eq!(repo.stored(Repository::trash_path).unwrap().len(), moved);
+            for commit in &garbage {
+                open(&repo).load(commit.commit_id()).unwrap();
+            }
+            fs::remove_file(&lock).unwrap();
+            assert_eq!(repo.gc(&options).unwrap().removed.len(), 2);
+        }
     }
 
     /// A rename opens the file before it moves it, and a deletion in between could follow the file
@@ -1299,8 +1387,12 @@ mod tests {
         for _ in 0..20 {
             let token = CancelToken::new();
             let stopped = std::thread::scope(|s| {
-                let wait =
-                    s.spawn(|| cancel::run(&token, || repo.update_ref("joined", Some(id), None)));
+                let wait = s.spawn(|| {
+                    let nothing_begins = |at: &str| assert_ne!(at, "ref: locked");
+                    interleaved(nothing_begins, || {
+                        cancel::run(&token, || repo.update_ref("joined", Some(id), None))
+                    })
+                });
                 std::thread::sleep(Duration::from_millis(10));
                 token.cancel();
                 fs::remove_file(&lock).unwrap();

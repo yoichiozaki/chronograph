@@ -1140,7 +1140,9 @@ keeps nodes in the order in which the lineage first saw their IDs: `copied_block
 - `save(snapshot, path)` writes atomically (temporary file in the same directory, flushed and
   synced, then renamed; on POSIX the directory is synced too), so readers never observe a partial
   file; anything but a snapshot is a `TypeError` and leaves the file alone. `load(path)` reads it
-  back.
+  back. Windows does not let a file be replaced while somebody reads it, or be read while it is
+  replaced, so there the two wait for each other, for at most 10 seconds (`PermissionError` then).
+  A right that is missing looks the same to them, so that error can take as long.
 - Snapshots pickle through the same encoding (same content and message, new lineage).
   [Diffs](#changes-and-merges), [repository handles](#repositories) and results that are plain data,
   such as `QueryResult`, pickle too, and so do
@@ -1229,13 +1231,36 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
   (`.expected`, `.actual`) and changes nothing. Deleting a ref that does not exist
   (`commit_id=None`, `expected=None`) is a no-op, also when the name is a prefix of nested refs,
   which stay. Waiting longer than `lock_timeout` seconds (default 10, `0 <= lock_timeout < 2**64`) for another writer raises
-  `RepositoryLockedError` (also a `TimeoutError`); a lock file left by a crashed process must be
-  deleted by hand. Creating a ref also waits for the locks of refs that cannot exist beside it:
+  `RepositoryLockedError` (also a `TimeoutError`). Creating a ref also waits for the locks of refs that cannot exist beside it:
   those above and below it (`a` and `a/b`), and those whose names differ only in letter case. So of
   several writers that start together one creates its ref, and the others are told why they cannot.
   The error names the lock file, for a server too. Reading refs and objects takes no lock. Windows lets
   nobody open what another writer is deleting at that moment, though, so readers and writers wait until
-  it is gone, for at most 10 seconds (`RepositoryError` then).
+  it is gone, for at most 10 seconds (`RepositoryError` then). Who has no right to create the lock file
+  gets a `RepositoryError` soon, and not after `lock_timeout`: nobody holds that lock.
+- **Locks of processes that have crashed.** A lock is taken over only if it is certain that its holder
+  runs no more. On Windows the system deletes the lock file when its process ends, whatever ends it. On
+  Linux the next writer removes it if it was made on the same machine, since its last start and in the
+  same container (PID and time namespace), and no process with that number and start time is left.
+  Everything else stays locked until somebody deletes the file by hand: a lock from another machine,
+  from before a restart or a power failure, from another container or from an earlier version, every
+  lock on macOS, and one on a system whose `/proc` hides the processes of others (`hidepid`). Make sure
+  that nobody is at work before you delete one.
+- **Locks that get lost.** Somebody may delete the lock file of a writer that is at work, and a file
+  server closes the files of a client whose connection breaks, which deletes the lock on Windows. So a
+  writer asks directly before it replaces or deletes the ref whether it still holds its lock, and a
+  collection before it moves or deletes objects. If not, that is a `RepositoryError` ("the lock was
+  lost"), and the ref is where it was. Between that question and the change there is still a moment, far
+  shorter than the work before it, in which a loss goes unnoticed.
+- **A repository that has gone.** If its directory was moved or deleted, or its volume is no longer
+  mounted, every operation of a handle that reads or writes files raises `RepositoryError`, and none
+  begins a new history in what is there instead. When the directory is back, the handle works
+  again. Only `init` (and a clone) creates `refs` and `objects`; a writer that misses one of them raises
+  `RepositoryError`, too. Some tools do not copy empty directories: `init` on such a copy adds what is missing.
+- **Files of other programs.** Files named `desktop.ini`, `thumbs.db` or `ehthumbs.db` in `refs`, in any
+  case, are left there by programs that show directories. They are no refs, unless they hold a commit ID.
+  Any other file there with a name that a ref can have, but no commit ID in it, is a damaged ref: `refs`,
+  `gc` and clones raise an error that names the file.
 - `publish(name, snapshot, *, base, implied_nodes=False, resolve=None, check=None)` stores the snapshot and
   moves the ref from `base` (the commit the snapshot was built from) to it. If another writer moved the ref first, the
   writer's own commits are replayed on the new tip (by the three-way rule of `rebase`) and the update
@@ -1337,7 +1362,7 @@ after that, and of histories that `compact_ref` has shortened stay stored until 
 - **What stays.** The histories of all refs and of `keep_commits` (a sequence of commit IDs; one ID
   alone raises `TypeError`) stay, with all that was merged into them, and so does every commit
   younger than `min_age_seconds`, with its history. The age of a commit counts from when it was last
-  stored or fetched (also when it was there already), or from when a ref let go of it. It protects
+  stored, fetched or uploaded to a server (also when it was there already), or from when a ref let go of it. It protects
   commits that are held by their IDs alone: between `store` and `update_ref`, between `fetch` and
   the merge of what it brought, during an upload, or while somebody reads on in the history of a ref
   that has moved. Choose a minimum age longer than such pauses. With `0`, a commit that no ref
@@ -1363,8 +1388,8 @@ after that, and of histories that `compact_ref` has shortened stay stored until 
   read, `gc` raises that error and deletes nothing, because what seems unreachable may be needed
   for the repair. An interrupted collection leaves a complete repository, and the next one finishes
   its work. Only one runs at a time: another one waits for `lock_timeout` seconds and then raises
-  `RepositoryLockedError`. If a crash left `gc.lock` behind, it must be deleted by hand, like the
-  lock file of a ref.
+  `RepositoryLockedError`. If a crash left `gc.lock` behind, the same holds as for the
+  [lock file of a ref](#repositories).
 - `compact_ref(name, *, keep_last=0)` **shortens the history** of a ref, so that a collection can
   delete the older commits. The version before the last `keep_last` commits becomes the root of a
   new history, with its content, message and time
@@ -1855,8 +1880,11 @@ snapshot; there is no incremental index for them.
 - IDs introduced by dropped branches stay in the lineage symbol table until every object of the
   lineage is gone. An edit that fails leaves no ID behind: single edits and batches are checked
   before they intern anything, and an all-or-nothing operation of several steps (a SPARQL Update
-  request, a Cypher statement, loading a document, `amend`) takes the IDs of its first steps back
-  when a later one fails, except those that another branch interned meanwhile.
+  request, a Cypher statement, loading a document, `amend`, a
+  `publish` that replays commits) takes the IDs of its first steps back when a later one fails, except
+  those that another branch interned meanwhile. If a `publish` is refused after its replay (by its
+  `check`, or because another writer was faster), the new IDs go with the last object that holds the
+  refused version.
 - Dropping the last handle frees everything; long histories are released iteratively (no deep
   recursion). The library never compacts a history by itself: it grows until
   [`without_history`](#endless-histories-without_history) starts a new one.

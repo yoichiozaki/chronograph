@@ -28,8 +28,8 @@ use crate::sha256::{Sha256, hex};
 use crate::slots::{NodeRanks, PerNode, Slots};
 use crate::symbols::{Claims, Handle, MAX_HANDLES, NamesView, SymbolTable};
 use crate::version::{
-    CommitDelta, EdgeAttrChange, EdgeChange, Lineage, NodeAttrChange, NodeChange, Own, VersionId,
-    VersionMeta, is_descendant, kept_beyond, walk_back,
+    CommitDelta, EdgeAttrChange, EdgeChange, Lineage, NodeAttrChange, NodeChange, Own, Tentative,
+    VersionId, VersionMeta, is_descendant, kept_beyond, walk_back,
 };
 
 /// Neighbor order used while merging a batch of edges into buckets (UTF-8 order of IDs, either
@@ -582,6 +582,8 @@ pub struct Graph {
     pub(crate) merging: Option<Merging>,
     /// Inside a transaction, its claims on the IDs it interned.
     pub(crate) claims: Option<Claims>,
+    /// Who holds the IDs that the workspace interns, if they are not the lineage's for good.
+    pub(crate) tentative: Option<Arc<Tentative>>,
     mode: EditMode,
 }
 
@@ -647,7 +649,10 @@ impl<'g> Transaction<'g> {
             let claims = std::mem::replace(&mut g.claims, outer).unwrap_or_default();
             match &mut g.claims {
                 Some(outer) => outer.absorb(claims),
-                None => g.lineage.symbols.keep(claims),
+                None => match &g.tentative {
+                    Some(tentative) => tentative.absorb(claims),
+                    None => g.lineage.symbols.keep(claims),
+                },
             }
         }
         if let Some(mut outer) = before.pending {
@@ -737,6 +742,7 @@ impl Graph {
             unlocked: false,
             merging: None,
             claims: None,
+            tentative: None,
             mode: EditMode::Ordinary,
         }
     }
@@ -797,6 +803,7 @@ impl Graph {
         Some(Snapshot {
             inner: Arc::new(SnapshotInner {
                 lineage: self.lineage.clone(),
+                tentative: self.tentative.clone(),
                 meta,
                 state: self.state.clone(),
                 lookups: Mutex::new(self.state.lookups.clone()),
@@ -1241,7 +1248,12 @@ impl Graph {
             return Err(Error::CapacityExceeded);
         }
         let symbols = &self.lineage.symbols;
-        let handles = symbols.intern_many(ids, self.claims.as_mut())?;
+        let handles = match (&mut self.claims, &self.tentative) {
+            (None, Some(tentative)) => {
+                tentative.intern(|claims| symbols.intern_many(ids, claims))?
+            }
+            (claims, _) => symbols.intern_many(ids, claims.as_mut())?,
+        };
         // Slots a bottom-up build would cover: up to the largest new handle. Handles are
         // lineage-wide, so a few new nodes can have large handles (for example on a branch of an
         // empty root after siblings interned many IDs); those are inserted by path copying.
@@ -2174,6 +2186,7 @@ impl Graph {
             unlocked: self.unlocked,
             merging: self.merging.clone(),
             claims: None,
+            tentative: self.tentative.clone(),
             mode: self.mode,
         };
         let version = committed.commit_again(message, timestamp, None)?;
@@ -2224,6 +2237,7 @@ impl Graph {
             bound: self.state.bound,
             weight_bound: self.state.weight_bound,
             commit_id: OnceLock::new(),
+            tentative: self.tentative.clone(),
         });
         self.parent = Some(meta.clone());
         self.pending = Some(Pending::default());
@@ -2231,6 +2245,7 @@ impl Graph {
         Snapshot {
             inner: Arc::new(SnapshotInner {
                 lineage: self.lineage.clone(),
+                tentative: self.tentative.clone(),
                 meta,
                 state: self.state.clone(),
                 lookups: Mutex::new(self.state.lookups.clone()),
@@ -2463,10 +2478,12 @@ impl Snapshot {
             bound: old.meta.bound,
             weight_bound: old.meta.weight_bound,
             commit_id: OnceLock::new(),
+            tentative: old.tentative.clone(),
         };
         Snapshot {
             inner: Arc::new(SnapshotInner {
                 lineage: old.lineage.clone(),
+                tentative: old.tentative.clone(),
                 meta: Arc::new(meta),
                 state: old.state.clone(),
                 lookups: Mutex::new(lookup::lock(&old.lookups).clone()),
@@ -2505,6 +2522,7 @@ impl Snapshot {
             unlocked: false,
             merging: None,
             claims: None,
+            tentative: None,
             mode: EditMode::Draft,
         };
         let mut again = Vec::new();
@@ -2528,6 +2546,7 @@ impl Snapshot {
         let snapshot = Snapshot {
             inner: Arc::new(SnapshotInner {
                 lineage,
+                tentative: target.tentative.clone(),
                 meta: target.clone(),
                 lookups: Mutex::new(g.state.lookups.clone()),
                 lists_read: AtomicU64::new(0),
@@ -2543,6 +2562,8 @@ impl Snapshot {
 
 pub(crate) struct SnapshotInner {
     pub(crate) lineage: Arc<Lineage>,
+    /// What a branch of this version starts with (see [`Snapshot::tentatively`]).
+    tentative: Option<Arc<Tentative>>,
     pub(crate) meta: Arc<VersionMeta>,
     pub(crate) state: GraphState,
     /// The indexes of `state` that lookups have asked for so far, also after the commit.
@@ -2579,6 +2600,34 @@ impl fmt::Debug for Snapshot {
 }
 
 impl Snapshot {
+    /// This version for an attempt that may fail: the IDs that branches of it intern, and those of the
+    /// versions made on them, leave the lineage with the last of these versions, unless somebody else
+    /// interned them too, or [`Snapshot::keep_names`] is called on one of them. Whoever holds such a
+    /// version, for example a check that refuses it, can go on using it.
+    pub(crate) fn tentatively(&self) -> Snapshot {
+        let old = &*self.inner;
+        Snapshot {
+            inner: Arc::new(SnapshotInner {
+                lineage: old.lineage.clone(),
+                tentative: Some(Arc::new(Tentative::new(old.lineage.clone()))),
+                meta: old.meta.clone(),
+                state: old.state.clone(),
+                lookups: Mutex::new(lookup::lock(&old.lookups).clone()),
+                lists_read: AtomicU64::new(old.lists_read.load(Ordering::Relaxed)),
+                digest: old.digest.clone(),
+                frozen: old.frozen.clone(),
+                sparql: old.sparql.clone(),
+            }),
+        }
+    }
+
+    /// The attempt that made this version ([`Snapshot::tentatively`]) has succeeded: its IDs stay.
+    pub(crate) fn keep_names(&self) {
+        if let Some(tentative) = &self.inner.tentative {
+            tentative.keep();
+        }
+    }
+
     pub(crate) fn state(&self) -> &GraphState {
         &self.inner.state
     }
@@ -3271,6 +3320,7 @@ impl Snapshot {
             unlocked: false,
             merging: None,
             claims: None,
+            tentative: self.inner.tentative.clone(),
             mode: EditMode::Ordinary,
         }
     }

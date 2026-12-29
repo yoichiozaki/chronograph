@@ -166,7 +166,10 @@ impl Graph {
         if !live_nodes_fit(0, nodes.len()) || !(fit(nodes.len()) || fit(nodes.len() - known())) {
             return Err(Error::CapacityExceeded);
         }
-        let handles = if self.claims.is_none() && symbols.intern_first(&nodes, positions) {
+        let handles = if self.claims.is_none()
+            && self.tentative.is_none()
+            && symbols.intern_first(&nodes, positions)
+        {
             (0..nodes.len() as Handle).collect()
         } else {
             symbols.intern_many(&nodes, self.claims.as_mut())?
