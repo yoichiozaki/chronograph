@@ -1390,13 +1390,12 @@ impl Validator {
 
     /// The results whose focus node is `focus`, sorted.
     pub fn results_for(&self, focus: &str) -> Vec<ValidationResult> {
-        let roots = self.inner.shapes.inner.compiled.roots.len();
-        let mut out: Vec<ValidationResult> = (0..roots)
-            .filter_map(|i| self.inner.store.get(i, focus))
-            .flat_map(|r| r.iter().cloned())
-            .collect();
-        out.sort();
-        out
+        // The store has the focus nodes of the root shapes, but `sh:property` reports others. The
+        // results are sorted by the nodes they name.
+        let all = self.results();
+        let start = all.partition_point(|r| r.focus_node() < focus);
+        let named = all[start..].iter().take_while(|r| r.focus_node() == focus);
+        named.cloned().collect()
     }
 
     /// The validation report.

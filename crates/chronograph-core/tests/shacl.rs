@@ -3414,6 +3414,42 @@ fn recursive_property_shapes_report_a_node_once() {
     assert!(found > 1000 && most > 15, "{found}, {most}");
 }
 
+#[test]
+fn results_for_a_node_are_those_that_name_it() {
+    // A property shape is reported for the values it validates, also below another root (`ex:S`), for
+    // several of them, and for the nodes that it leads to itself.
+    let s = shapes(
+        "ex:S sh:targetNode ex:a ; sh:path ex:p ; sh:property ex:P .
+         ex:T a sh:NodeShape ; sh:targetNode ex:a , ex:b ; sh:property ex:P ; sh:nodeKind sh:Literal .
+         ex:P sh:path ex:q ; sh:minCount 1 ; sh:property ex:P .",
+    );
+    let check = |v: &Validator| {
+        let all = v.results();
+        for local in ["a", "b", "c", "d", "none"] {
+            let node = ex(local);
+            let named = all.iter().filter(|r| r.focus_node() == node);
+            assert_eq!(
+                v.results_for(&node),
+                named.cloned().collect::<Vec<_>>(),
+                "{node}"
+            );
+        }
+    };
+    let mut g = Graph::new_multi(true);
+    load(&mut g, "ex:a ex:p ex:b ; ex:q ex:c .");
+    let v1 = Validator::build_with(&g.commit("v1"), &s, UpdatePolicy::Dynamic, None).unwrap();
+    check(&v1);
+    // `ex:b` below both roots, as the value of `ex:a` and for itself, and as no literal.
+    assert_eq!(v1.results_for(&ex("b")).len(), 3);
+    assert_eq!(v1.results_for(&ex("c")).len(), 1);
+    load(&mut g, "ex:a ex:p ex:b ; ex:q ex:c . ex:b ex:q ex:d .");
+    let v2 = v1.at(&g.commit("v2")).unwrap();
+    assert_eq!(v2.mode(), UpdateMode::Incremental);
+    check(&v2);
+    assert_eq!(v2.results_for(&ex("b")).len(), 1);
+    assert_eq!(v2.results_for(&ex("d")).len(), 2);
+}
+
 /// A constraint of the shapes that [`recursive_shapes_have_their_greatest_solution`] makes; numbers
 /// are shapes, letters predicates.
 #[derive(Clone, Copy, Debug)]
