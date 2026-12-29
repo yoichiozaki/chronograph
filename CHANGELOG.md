@@ -1279,6 +1279,12 @@ Versioned knowledge graphs, live queries and exact optimization
   and `verify` checks it without the solver. `max_nodes` and `max_pivots` limit the search, and the `ConvergenceError` then has the best
   point so far and a bound that no point can beat. This is for dozens of integer variables, not for thousands
   ([guide](docs/linear-programming.md#integer-programs), #906).
+- **SHACL answers more**: `Validator.focus_node_counts` says how many nodes each shape has looked at, zero included, so a misspelled
+  target shows. `severity_counts` counts the results. `check(node, shape)` validates one node against any shape, `explain(result)`
+  gives the results of the shapes inside that made a value fail, and `report(details=True)` has them as `sh:detail`.
+  `shacl.Shapes` takes `imports=`, the graphs that `owl:imports` can name; nothing is fetched, and `missing_imports` has the others.
+  Reports say `sh:shapesGraphWellFormed true`. Compiled shapes keep the snapshot or the triples that they come from
+  ([guide](docs/shacl.md), #903).
 - **Playground**: the engine runs in a worker. What takes longer than a moment has a name and a button to stop it, and the history is as
   before then. The six formats of RDF can be opened and saved (#832). Every index of the library and standing queries can follow a
   branch, the conflicts of a merge can be settled one by one, by a side or a value of your own, and half characters are refused where

@@ -481,25 +481,43 @@ fn shape_nodes(g: &Triples) -> Result<BTreeSet<Arc<str>>> {
         out.extend(g.with_predicate(p).iter().map(|(_, o)| o.clone()));
     }
     for p in [AND, OR, XONE] {
+        let mut wrong = Vec::new();
         for (s, list) in g.with_predicate(p) {
-            out.extend(read_list(g, list).map_err(|e| invalid(s, e))?);
+            match read_list(g, list) {
+                Ok(members) => out.extend(members),
+                Err(e) => wrong.push((s, list, e)),
+            }
+        }
+        // The one that is reported does not depend on the names of blank nodes.
+        wrong.sort_by(|(a, b, _), (c, d, _)| g.compare(a, c).then_with(|| g.compare(b, d)));
+        if let Some((s, _, e)) = wrong.into_iter().next() {
+            return Err(invalid(s, e));
         }
     }
     out.retain(|node| is_resource(node));
     Ok(out)
 }
 
-/// Compiles the shapes graph `g`.
-pub(crate) fn compile(g: &Triples) -> Result<Compiled> {
-    let kinds = Kinds {
+fn kinds(g: &Triples) -> Kinds {
+    Kinds {
         node_shapes: g.instances(NODE_SHAPE),
         property_shapes: g.instances(PROPERTY_SHAPE),
-    };
-    let shapes = shape_nodes(g)?;
-    // Implicit class targets: classes that are declared as shapes (section 2.1.3.3). What is a shape
-    // for another reason, such as a parameter, has no such target.
+    }
+}
+
+/// Implicit class targets: classes that are declared as shapes (section 2.1.3.3). What is a shape
+/// for another reason, such as a parameter, has no such target.
+fn implicit_targets(g: &Triples, kinds: &Kinds) -> BTreeSet<Arc<str>> {
     let mut implicit = g.instances(RDFS_CLASS);
     implicit.retain(|c| kinds.node_shapes.contains(c) || kinds.property_shapes.contains(c));
+    implicit
+}
+
+/// Checks the shapes graph `g` and compiles the shapes that targets lead to.
+pub(crate) fn compile(g: &Triples) -> Result<Compiled> {
+    let kinds = kinds(g);
+    let shapes = shape_nodes(g)?;
+    let implicit = implicit_targets(g, &kinds);
     if let Some(node) = implicit.iter().find(|node| node.starts_with("_:")) {
         return Err(invalid(
             node,
@@ -516,9 +534,28 @@ pub(crate) fn compile(g: &Triples) -> Result<Compiled> {
     for p in TARGETS {
         targeted.extend(g.with_predicate(p).iter().map(|(s, _)| s.clone()));
     }
-    let mut c = Compiler::run(g, &kinds, &components, &in_order(g, &targeted)?, false)?;
+    assemble(g, &kinds, &components, &implicit, &targeted)
+}
+
+/// Compiles every shape of `g`, which [`compile`] has checked.
+pub(crate) fn compile_all(g: &Triples) -> Result<Compiled> {
+    let kinds = kinds(g);
+    let implicit = implicit_targets(g, &kinds);
+    let components = sparql::components(g)?;
+    assemble(g, &kinds, &components, &implicit, &shape_nodes(g)?)
+}
+
+/// Compiles the shapes `nodes` and those that they lead to.
+fn assemble(
+    g: &Triples,
+    kinds: &Kinds,
+    components: &[Component],
+    implicit: &BTreeSet<Arc<str>>,
+    nodes: &BTreeSet<Arc<str>>,
+) -> Result<Compiled> {
+    let mut c = Compiler::run(g, kinds, components, &in_order(g, nodes)?, false)?;
     let mut roots = Vec::new();
-    for node in &targeted {
+    for node in nodes {
         let id = c.ids[node];
         let shape = &mut c.shapes[id as usize];
         if implicit.contains(node) {

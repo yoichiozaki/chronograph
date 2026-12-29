@@ -4017,7 +4017,7 @@ order.
        an argument, which other users of the machine could read.
      - **The Playground decides every conflict again at each try.** The engine names only those that are open, so the panel keeps all that
        it has seen, and sends a decision for each.
-134. **What people miss first, fourth part (0.5, #904, #906).**
+134. **What people miss first, fourth part (0.5, #903, #904, #906).**
      - **Rules of one's own join the fixpoint of a profile, and see its triples only.** A second program that reads the entailments could
        not feed them back: what `:uncle rdfs:range :Uncle` says about a derived `:uncle` would be missing. The relations with which the
        profiles compute stay closed, because their names and columns must be free to change. A rule that derives triples cannot
@@ -4035,3 +4035,8 @@ order.
        to no basis, so it has no duals and no ranges, instead of those of one of its linear programs, which would answer another
        question. There is no limit of nodes by default: a call without an answer after some number of nodes would be an
        error for programs that need more, and calls can be stopped.
+     - **What explains a result of SHACL is computed when somebody asks**, and not kept beside it, because few results are ever explained and
+       the shapes inside can be many. It consists of results, so a negation has none: there a node conforms that should not, and
+       SHACL has no result for that. In a recursive shape, an explanation never leads back to what it explains.
+     - **Imports of shapes come from the caller**, as contexts of JSON-LD do, and a missing one is told and no error, because a shapes
+       graph often names a vocabulary that has no shapes. If the shapes are not well-formed, the error names what is missing.

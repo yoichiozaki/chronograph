@@ -1,6 +1,10 @@
 //! The validation report as an RDF graph (`sh:ValidationReport`).
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use super::ValidationResult;
+use super::explain::Details;
 use super::path::Path;
 use super::sparql::MARK;
 use super::vocab::*;
@@ -67,6 +71,45 @@ impl Writer {
         }
         Ok(nodes.into_iter().next().unwrap_or(nil))
     }
+
+    /// Describes `r` as `node`. `new` has other labels for blank nodes of the shapes graph.
+    fn result(
+        &mut self,
+        node: &Term,
+        r: &ValidationResult,
+        new: &HashMap<Arc<str>, Arc<str>>,
+    ) -> Result<()> {
+        crate::cancel::poll_by(16);
+        let of_shapes = |id: &str| match relabel_id(id, new) {
+            Some(id) => term(&id),
+            None => term(id),
+        };
+        let mut unmarked = |label: &str| {
+            let own = label.strip_prefix(MARK)?;
+            Some(new.get(own).map_or(own, |label| label).to_string())
+        };
+        self.add(node, RDF_TYPE, Term::iri(VALIDATION_RESULT)?);
+        self.add(node, FOCUS_NODE, term(&r.focus_node)?);
+        if let Some(path) = &r.path {
+            let t = self.path(path)?;
+            self.add(node, RESULT_PATH, t);
+        }
+        let marked = r.marked.as_ref();
+        let own = marked.and_then(|v| with_labels(v, &mut unmarked));
+        if let Some(v) = own.as_deref().or(r.value.as_deref()) {
+            self.add(node, VALUE, term(v)?);
+        }
+        self.add(node, SOURCE_SHAPE, of_shapes(&r.source_shape)?);
+        if let Some(c) = &r.source_constraint {
+            self.add(node, SOURCE_CONSTRAINT, of_shapes(c)?);
+        }
+        self.add(node, SOURCE_CONSTRAINT_COMPONENT, term(&r.component)?);
+        self.add(node, RESULT_SEVERITY, term(&r.severity)?);
+        for m in r.messages.iter() {
+            self.add(node, RESULT_MESSAGE, term(m)?);
+        }
+        Ok(())
+    }
 }
 
 fn term(id: &str) -> Result<Term> {
@@ -74,7 +117,7 @@ fn term(id: &str) -> Result<Term> {
 }
 
 /// The labels of the blank nodes in the results: those of the data and those of the shapes graph.
-fn labels(results: &[ValidationResult]) -> [Labels; 2] {
+fn labels<'r>(results: impl IntoIterator<Item = &'r ValidationResult>) -> [Labels; 2] {
     let [mut data, mut shapes] = [Labels::new(), Labels::new()];
     for r in results {
         crate::cancel::poll_by(4);
@@ -101,7 +144,7 @@ fn labels(results: &[ValidationResult]) -> [Labels; 2] {
 }
 
 /// The labels that blank nodes of the data and of the shapes graph have in the results.
-pub(crate) fn in_both(results: &[ValidationResult]) -> Labels {
+pub(crate) fn in_both<'r>(results: impl IntoIterator<Item = &'r ValidationResult>) -> Labels {
     let [data, shapes] = labels(results);
     data.intersection(&shapes).cloned().collect()
 }
@@ -111,23 +154,20 @@ pub(crate) fn in_both(results: &[ValidationResult]) -> Labels {
 /// `results`. The blank nodes of the shapes graph with the labels `apart` get other ones, because
 /// the data has these for blank nodes of its own. Generated labels avoid those that the results use,
 /// also inside triple terms.
+///
+/// The results of `details` follow, each with one blank node, to which `sh:detail` leads from those that
+/// it explains.
 pub(crate) fn quads(
     conforms: bool,
     results: &[ValidationResult],
     apart: &Labels,
+    details: Option<&Details>,
 ) -> Result<Vec<Quad>> {
-    let [mut used, shapes] = labels(results);
+    let inside = details.map_or(&[][..], |d| &d.results);
+    let [mut used, shapes] = labels(results.iter().chain(inside));
     used.extend(shapes.iter().cloned());
     let new = labels_apart(apart, &used);
     used.extend(new.values().cloned());
-    let of_shapes = |id: &str| match relabel_id(id, &new) {
-        Some(id) => term(&id),
-        None => term(id),
-    };
-    let mut unmarked = |label: &str| {
-        let own = label.strip_prefix(MARK)?;
-        Some(new.get(own).map_or(own, |label| label).to_string())
-    };
     let mut w = Writer {
         quads: Vec::new(),
         used,
@@ -136,34 +176,31 @@ pub(crate) fn quads(
     let report = w.blank("report");
     w.add(&report, RDF_TYPE, Term::iri(VALIDATION_REPORT)?);
     let value = if conforms { "true" } else { "false" };
-    w.add(
-        &report,
-        CONFORMS,
-        Term::Literal(Literal::typed(value, xsd::BOOLEAN)?),
-    );
+    // Shapes that are compiled have been checked.
+    for (p, value) in [(CONFORMS, value), (SHAPES_GRAPH_WELL_FORMED, "true")] {
+        let value = Literal::typed(value, xsd::BOOLEAN)?;
+        w.add(&report, p, Term::Literal(value));
+    }
+    let mut nodes = Vec::with_capacity(results.len());
     for r in results {
-        crate::cancel::poll_by(16);
         let node = w.blank("result");
         w.add(&report, RESULT, node.clone());
-        w.add(&node, RDF_TYPE, Term::iri(VALIDATION_RESULT)?);
-        w.add(&node, FOCUS_NODE, term(&r.focus_node)?);
-        if let Some(path) = &r.path {
-            let t = w.path(path)?;
-            w.add(&node, RESULT_PATH, t);
-        }
-        let marked = r.marked.as_ref();
-        let own = marked.and_then(|v| with_labels(v, &mut unmarked));
-        if let Some(v) = own.as_deref().or(r.value.as_deref()) {
-            w.add(&node, VALUE, term(v)?);
-        }
-        w.add(&node, SOURCE_SHAPE, of_shapes(&r.source_shape)?);
-        if let Some(c) = &r.source_constraint {
-            w.add(&node, SOURCE_CONSTRAINT, of_shapes(c)?);
-        }
-        w.add(&node, SOURCE_CONSTRAINT_COMPONENT, term(&r.component)?);
-        w.add(&node, RESULT_SEVERITY, term(&r.severity)?);
-        for m in r.messages.iter() {
-            w.add(&node, RESULT_MESSAGE, term(m)?);
+        w.result(&node, r, &new)?;
+        nodes.push(node);
+    }
+    let Some(d) = details else {
+        return Ok(w.quads);
+    };
+    let mut reasons = Vec::with_capacity(inside.len());
+    for r in inside {
+        let node = w.blank("detail");
+        w.result(&node, r, &new)?;
+        reasons.push(node);
+    }
+    let of_results = nodes.iter().zip(&d.of_results);
+    for (node, of) in of_results.chain(reasons.iter().zip(&d.of_details)) {
+        for &reason in of {
+            w.add(node, DETAIL, reasons[reason].clone());
         }
     }
     Ok(w.quads)
@@ -174,8 +211,10 @@ pub(crate) fn dataset(
     conforms: bool,
     results: &[ValidationResult],
     apart: &Labels,
+    details: Option<&Details>,
 ) -> Result<Dataset> {
-    Ok(Dataset::from_quads(quads(conforms, results, apart)?))
+    let quads = quads(conforms, results, apart, details)?;
+    Ok(Dataset::from_quads(quads))
 }
 
 #[cfg(test)]
@@ -202,7 +241,7 @@ mod tests {
                 severity: VIOLATION.into(),
                 messages: Arc::new([]),
             };
-            quads(false, &[result], &Labels::new())
+            quads(false, &[result], &Labels::new(), None)
         };
         assert!(report("urn:q").is_ok());
         let refused = report("knows");

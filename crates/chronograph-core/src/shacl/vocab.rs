@@ -83,6 +83,8 @@ sh! {
     VALIDATION_REPORT = "ValidationReport";
     VALIDATION_RESULT = "ValidationResult";
     CONFORMS = "conforms";
+    SHAPES_GRAPH_WELL_FORMED = "shapesGraphWellFormed";
+    DETAIL = "detail";
     RESULT = "result";
     FOCUS_NODE = "focusNode";
     RESULT_PATH = "resultPath";

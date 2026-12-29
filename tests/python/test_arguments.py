@@ -355,6 +355,9 @@ class Arguments(unittest.TestCase):
             "Triples": triples,
             "Shapes": shapes,
             "Validator": shacl.validator(zoo, shapes),
+            "ValidationResult": shacl.ValidationResult(
+                "http://ex/a", None, None, "http://ex/S", f"{shacl.SH}NodeConstraintComponent", shacl.VIOLATION, ()
+            ),
             "Reasoner": reasoner,
             "CsrArrays": cg.to_csr(s),
             "Correspondence": ontology.Correspondence("http://ex/a", "http://ex/b"),
@@ -1242,7 +1245,7 @@ class Arguments(unittest.TestCase):
             ("sparql.standing_query", "params"),
             ("sparql.update", "params"),
         }
-        fixed.add(("algorithms.relabel_nodes", "mapping"))
+        fixed |= {("algorithms.relabel_nodes", "mapping"), ("shacl.Shapes", "imports")}
         fixed |= {
             (f"algorithms.{f}", "matching")
             for f in ("is_matching", "is_maximal_matching", "is_perfect_matching", "bipartite_vertex_cover")

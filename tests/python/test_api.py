@@ -577,10 +577,13 @@ class Ownership(unittest.TestCase):
             its["version_id"] = getattr(obj, "version_id", None)
             if isinstance(obj, cg.StandingQuery):
                 its["other"] = obj.at(self.later)
-            elif isinstance(obj, (sparql.StandingQuery, ontology.Reasoner, shacl.Validator)):
+            elif isinstance(obj, (sparql.StandingQuery, ontology.Reasoner)):
                 its["versions"] = [obj.snapshot]
             elif isinstance(obj, cg.Diff):
                 its["other"] = obj.inverse()
+            elif isinstance(obj, shacl.Validator):
+                its |= {"node": "http://ex/tom", "shape": "http://ex/S", "result": obj.results[0]}
+                its["versions"] = [obj.snapshot]
             elif isinstance(obj, algorithms.LinearProgramResult):
                 its |= {"program": self.programs[obj.status != "optimal"], "variable": 0, "constraint": 0}
             elif isinstance(obj, algorithms.MulticommodityFlowResult):
@@ -627,7 +630,7 @@ class Ownership(unittest.TestCase):
                 *("triples", "equivalent_classes", "explain", "explain_unsatisfiable", "explain_inconsistency"),
                 "timeline",
             },
-            "Validator": {"results", "stats", "timeline"},
+            "Validator": {"results", "stats", "timeline", "focus_node_counts", "severity_counts"},
             "MergeConflictError": {"conflicts"},
             "ConvergenceError": {"best_x"},
         }.items():

@@ -3,7 +3,7 @@
 
 use chronograph_core as core;
 use core::rdf::ParseOptions;
-use core::shacl::{Path, ShaclStats, Shapes, ValidationResult, Validator};
+use core::shacl::{Path, ShaclStats, Shapes, ShapesGraph, ValidationResult, Validator};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 
@@ -12,6 +12,19 @@ use crate::ontology::PyReasoner;
 use crate::rdf::{Document, GraphNames, JsonLdRead, graph_names, graphs_arg};
 use crate::standing::{History, history, snapshots};
 use crate::{IntoPyResult, PySnapshot, arg, cannot_pickle, parse_policy};
+
+/// A shapes graph that is not compiled yet, for ``_shacl_shapes``.
+#[pyclass(name = "_ShaclShapesGraph", module = "chronograph._native", frozen)]
+pub(crate) struct PyShapesGraph {
+    inner: ShapesGraph,
+}
+
+#[pymethods]
+impl PyShapesGraph {
+    fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<()> {
+        Err(cannot_pickle(slf))
+    }
+}
 
 /// Compiled SHACL shapes (see ``chronograph.shacl.Shapes``).
 #[pyclass(name = "_ShaclShapes", module = "chronograph._native", frozen)]
@@ -37,29 +50,43 @@ impl PyShapes {
             .collect()
     }
 
+    /// The IRIs of the imports that were not given, sorted.
+    #[getter]
+    fn missing_imports(&self) -> Vec<String> {
+        let missing = self.inner.missing_imports().iter();
+        missing.map(|s| s.to_string()).collect()
+    }
+
+    /// The shapes graph that was compiled, with the graphs it was given to import.
+    #[getter]
+    fn graph(&self) -> PyShapesGraph {
+        let inner = self.inner.graph().clone();
+        PyShapesGraph { inner }
+    }
+
     fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<()> {
         Err(cannot_pickle(slf))
     }
 }
 
-/// The shapes of the graphs `graphs` of a snapshot or a document read as by `rdf.parse`.
+/// The graphs `graphs` of a snapshot or of a document read as by `rdf.parse`, as a shapes graph.
 #[pyfunction]
 #[pyo3(signature = (source, format, base, graphs, ld=None))]
-fn _shacl_shapes(
+fn _shacl_shapes_graph(
     py: Python<'_>,
     source: &Bound<'_, PyAny>,
     format: Option<&str>,
     base: Option<String>,
     graphs: GraphNames,
     ld: Option<JsonLdRead>,
-) -> PyResult<PyShapes> {
+) -> PyResult<PyShapesGraph> {
     let graphs = graphs_arg(&graphs)?;
     if let Ok(s) = source.cast::<PySnapshot>() {
         let s = s.get().inner.clone();
         let inner = py
-            .compute(move || Shapes::from_snapshot_graphs(&s, &graphs))
+            .compute(move || ShapesGraph::from_snapshot(&s, &graphs))
             .py()?;
-        return Ok(PyShapes { inner });
+        return Ok(PyShapesGraph { inner });
     }
     let document = Document::new(py, source, format.unwrap_or("turtle"))?;
     let inner = py
@@ -68,8 +95,25 @@ fn _shacl_shapes(
                 base,
                 ..ParseOptions::default()
             };
-            Shapes::from_dataset_graphs(&document.dataset(&options, ld)?, &graphs)
+            let dataset = document.dataset(&options, ld)?;
+            Ok(ShapesGraph::from_dataset(&dataset, &graphs))
         })?
+        .py()?;
+    Ok(PyShapesGraph { inner })
+}
+
+/// The shapes of a shapes graph and of those of `imports` that it imports.
+#[pyfunction]
+fn _shacl_shapes(
+    py: Python<'_>,
+    graph: PyRef<'_, PyShapesGraph>,
+    imports: Vec<(String, PyRef<'_, PyShapesGraph>)>,
+) -> PyResult<PyShapes> {
+    let graph = graph.inner.clone();
+    let imports = imports.into_iter().map(|(iri, g)| (iri, g.inner.clone()));
+    let imports: Vec<(String, ShapesGraph)> = imports.collect();
+    let inner = py
+        .compute(move || Shapes::compile(&graph.with_imports(imports)?))
         .py()?;
     Ok(PyShapes { inner })
 }
@@ -159,6 +203,22 @@ impl PyValidator {
         self.inner.focus_node_count()
     }
 
+    /// The number of focus nodes of each shape with a target.
+    #[getter]
+    fn focus_node_counts(&self) -> Vec<(String, u64)> {
+        let counts = self.inner.focus_node_counts().into_iter();
+        counts.map(|(shape, n)| (shape.to_string(), n)).collect()
+    }
+
+    /// The number of results of each severity that has some.
+    #[getter]
+    fn severity_counts(&self) -> Vec<(String, u64)> {
+        let counts = self.inner.severity_counts().iter();
+        counts
+            .map(|(severity, n)| (severity.to_string(), *n))
+            .collect()
+    }
+
     #[getter]
     fn version_id(&self) -> String {
         self.inner.version_id().to_string()
@@ -216,11 +276,52 @@ impl PyValidator {
         list(py, results.iter().map(result_tuple))
     }
 
-    /// The report graph as the root snapshot of a new lineage.
-    fn report(&self, py: Python<'_>) -> PyResult<PySnapshot> {
+    /// The results of a node for a shape, sorted.
+    fn check<'py>(
+        &self,
+        py: Python<'py>,
+        node: String,
+        shape: String,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let me = self.inner.clone();
+        let results = py.compute(move || me.check(&node, &shape)).py()?;
+        list(py, results.iter().map(result_tuple))
+    }
+
+    /// The results of the shapes inside a constraint that explain a result with these terms, sorted.
+    fn explain<'py>(
+        &self,
+        py: Python<'py>,
+        focus_node: String,
+        source_shape: String,
+        constraint_component: String,
+        value: Option<String>,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let me = self.inner.clone();
+        let results = py
+            .compute(move || {
+                me.explain_failure(
+                    &focus_node,
+                    &source_shape,
+                    &constraint_component,
+                    value.as_deref(),
+                )
+            })
+            .py()?;
+        list(py, results.iter().map(result_tuple))
+    }
+
+    /// The report graph as the root snapshot of a new lineage, with `sh:detail` on request.
+    fn report(&self, py: Python<'_>, details: bool) -> PyResult<PySnapshot> {
         let me = self.inner.clone();
         let inner = py
-            .compute(move || me.report().to_snapshot("SHACL validation report"))
+            .compute(move || {
+                let report = match details {
+                    true => me.report_with_details()?,
+                    false => me.report(),
+                };
+                report.to_snapshot("SHACL validation report")
+            })
             .py()?;
         Ok(PySnapshot::from(inner))
     }
@@ -334,8 +435,10 @@ fn _shacl_validator_of_reasoner(
 
 /// Adds the SHACL classes and functions to the extension module.
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<PyShapesGraph>()?;
     m.add_class::<PyShapes>()?;
     m.add_class::<PyValidator>()?;
+    m.add_function(wrap_pyfunction!(_shacl_shapes_graph, m)?)?;
     m.add_function(wrap_pyfunction!(_shacl_shapes, m)?)?;
     m.add_function(wrap_pyfunction!(_shacl_history, m)?)?;
     m.add_function(wrap_pyfunction!(_shacl_validator, m)?)?;

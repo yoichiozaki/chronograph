@@ -260,6 +260,7 @@ class Pickling(unittest.TestCase):
         repair = ontology.repair(a, b, [x, y])
         [removal] = repair.removed
         natives = [obj._native for obj in (*indexes[-4:], validator.shapes)]
+        natives.append(natives[-1].graph)
         native_module: Any = importlib.import_module("chronograph._native")
         history = cg.query_history(s, "RETURN $x AS x", {"x": NAN})
         plan = cg.explain(s, "MATCH (n) RETURN n", run=True)
