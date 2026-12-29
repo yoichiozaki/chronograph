@@ -746,6 +746,17 @@ fn retrying<T>(path: &Path, mut f: impl FnMut() -> io::Result<T>) -> io::Result<
     }
 }
 
+/// Deletes the file at `path` with `delete`, as often as [`retrying`] does. The standard library also deletes
+/// what is read-only, but some file systems of Windows deny that for good.
+fn deleting(path: &Path, mut delete: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+    let denied = |e: &io::Error| cfg!(windows) && e.kind() == io::ErrorKind::PermissionDenied;
+    let deleted = retrying(path, || match delete() {
+        Err(e) if denied(&e) && is_read_only(path) => Ok(Err(e)),
+        deleted => deleted.map(Ok),
+    });
+    deleted.and_then(|deleted| deleted)
+}
+
 fn read_retrying(path: &Path) -> io::Result<Vec<u8>> {
     retrying(path, || fs::read(path))
 }
@@ -1293,6 +1304,8 @@ impl LockFile {
         if !is_dead() {
             return false;
         }
+        #[cfg(test)]
+        tests::step("lock: dead");
         // Of several writers that see this, a slow one must not remove the lock that a fast one has
         // created since. So whoever removes a lock holds another one, and looks again.
         let mut guard = path.as_os_str().to_owned();
@@ -2470,11 +2483,9 @@ impl Repository {
             None => {
                 #[cfg(test)]
                 tests::step("ref: delete");
-                let removed = retrying(&path, || match held.check() {
-                    Ok(()) => fs::remove_file(&path).map(Ok),
-                    Err(e) => Ok(Err(e)),
-                });
-                match removed.and_then(|removed| removed) {
+                let removed =
+                    deleting(&path, || held.check().and_then(|()| fs::remove_file(&path)));
+                match removed {
                     Ok(()) => {
                         #[cfg(test)]
                         tests::observe(tests::Event::Removed(path.clone()));
@@ -4318,6 +4329,153 @@ mod tests {
             assert!(matches!(lock, Err(Error::Io { .. })), "{:?}", lock.err());
             assert!(begun.elapsed() < Duration::from_secs(30));
         }
+    }
+
+    /// The rule for "nothing is there" does not depend on the limit, or on the platform.
+    #[test]
+    fn patience_ends_soon_only_where_nothing_is() {
+        let tmp = TempDir::new("patience");
+        let long = || Patience::new(Duration::from_secs(3600), Duration::ZERO, Duration::ZERO);
+        let mut nothing = long();
+        let missing = tmp.0.join("missing");
+        let attempts = (1..).find(|_| nothing.is_over(Some(&missing)));
+        assert_eq!(attempts, Some(201));
+        let mut something = long();
+        assert!((0..1000).all(|_| !something.is_over(Some(&tmp.0))));
+        let mut unknown = long();
+        assert!((0..1000).all(|_| !unknown.is_over(None)));
+    }
+
+    /// With this variable, the test below is the process that dies with the lock that it names.
+    const LOCK_OF_THE_DEAD: &str = "CHRONOGRAPH_TEST_LOCK_OF_THE_DEAD";
+
+    /// A process that is killed cannot remove its lock file. The next writer does, where the system tells
+    /// that its holder has gone.
+    #[test]
+    fn the_lock_of_a_process_that_was_killed_is_taken_over() {
+        if let Some(path) = std::env::var_os(LOCK_OF_THE_DEAD) {
+            let lock = LockFile::acquire(path.into(), Duration::ZERO).unwrap();
+            assert!(lock.is_some());
+            std::process::abort();
+        }
+        let tmp = TempDir::new("killed");
+        let (path, guard) = (tmp.0.join("main.lock"), tmp.0.join("main.lock.lock"));
+        let die_with = |lock: &Path| {
+            let name = "repo::tests::the_lock_of_a_process_that_was_killed_is_taken_over";
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name])
+                .env(LOCK_OF_THE_DEAD, lock)
+                .output()
+                .unwrap();
+            assert!(!child.status.success());
+            assert_eq!(lock.exists(), !cfg!(windows), "{child:?}");
+        };
+        let known = cfg!(windows) || place().is_some();
+        // The second time, the one before has died while it removed the lock of another one.
+        for locks in [vec![&path], vec![&path, &guard]] {
+            locks.iter().for_each(|lock| die_with(lock));
+            let lock = LockFile::acquire(path.clone(), Duration::from_secs(60 * u64::from(known)));
+            assert_eq!(matches!(lock, Ok(Some(_))), known, "{:?}", lock.err());
+            drop(lock);
+            assert!(!known || fs::read_dir(&tmp.0).unwrap().next().is_none());
+            locks.iter().for_each(|lock| drop(fs::remove_file(lock)));
+        }
+    }
+
+    /// Of a lock that may belong to a living process, nothing is taken.
+    #[test]
+    fn the_lock_of_a_process_that_may_live_stays() {
+        let tmp = TempDir::new("alive");
+        let path = tmp.0.join("main.lock");
+        let is_held = || {
+            let second = LockFile::acquire(path.clone(), Duration::from_millis(50));
+            matches!(second, Err(Error::Locked(_)))
+        };
+        let lock = LockFile::acquire(path.clone(), Duration::ZERO)
+            .unwrap()
+            .unwrap();
+        assert!(is_held());
+        lock.check().unwrap();
+        let mine = fs::read_to_string(&path).unwrap();
+        drop(lock);
+        assert!(!is_gone(&mine));
+        let id = std::process::id();
+        let mut cases = vec![
+            String::new(),
+            format!("{id}\n"),
+            "4294967295\n".to_string(),
+            "4294967295\n1 another machine\n".to_string(),
+            "somebody else".to_string(),
+        ];
+        if let (Some(place), Ok(Some(start))) = (place(), start_of(id)) {
+            assert_eq!(mine, format!("{id}\n{start} {place}\n"));
+            // This process has the number of one that has gone.
+            assert!(is_gone(&format!("{id}\n1 {place}\n")));
+            assert!(is_gone(&format!("4294967295\n{start} {place}\n")));
+            // Before a restart, or in another container; and not written to the end.
+            cases.push(format!("{id}\n1 {place}x\n"));
+            cases.push(format!("4294967295\n{start} {place}"));
+        }
+        for holder in cases {
+            fs::write(&path, &holder).unwrap();
+            assert!(is_held(), "{holder:?}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), holder);
+        }
+    }
+
+    /// Of two writers that see a dead lock, the slower one leaves the lock of the faster one alone.
+    #[test]
+    fn a_dead_lock_is_taken_over_once() {
+        let Some(place) = place() else { return };
+        let tmp = TempDir::new("taken-once");
+        let path = tmp.0.join("main.lock");
+        fs::write(&path, format!("4294967295\n1 {place}\n")).unwrap();
+        let faster = std::rc::Rc::new(RefCell::new(None));
+        let hook = {
+            let (path, faster) = (path.clone(), faster.clone());
+            move |at: &str| {
+                if at == "lock: dead" {
+                    let lock = LockFile::acquire(path.clone(), Duration::ZERO).unwrap();
+                    *faster.borrow_mut() = lock;
+                }
+            }
+        };
+        assert!(!interleaved(hook, || LockFile::remove_dead(&path)));
+        faster.take().unwrap().check().unwrap();
+        assert!(fs::read_dir(&tmp.0).unwrap().next().is_none());
+    }
+
+    /// What cannot be renewed is read, and only a missing right is no error then.
+    #[cfg(unix)]
+    #[test]
+    fn a_commit_that_may_not_be_touched_is_checked() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new("untouchable");
+        let repo = Repository::init(&tmp.0).unwrap();
+        let (root, _) = two_commits();
+        repo.store(&root).unwrap();
+        let path = repo.object_path(root.commit_id());
+        let dir = path.parent().unwrap();
+        let object = fs::read(&path).unwrap();
+        let mode = |path: &Path, mode| {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        };
+        mode(&path, 0o444);
+        if OpenOptions::new().write(true).open(&path).is_ok() {
+            return; // A superuser may do everything.
+        }
+        mode(dir, 0o555);
+        let without_the_right = repo.store(&root);
+        mode(&path, 0o644);
+        fs::write(&path, &object[1..]).unwrap();
+        mode(&path, 0o444);
+        let damaged = repo.store(&root);
+        mode(dir, 0o755);
+        assert_eq!(without_the_right.unwrap(), root.commit_id());
+        assert!(
+            matches!(damaged, Err(Error::InvalidFormat(_))),
+            "{damaged:?}"
+        );
     }
 
     /// Object files never change, so some mark them read-only.

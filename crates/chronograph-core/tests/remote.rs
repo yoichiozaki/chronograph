@@ -5,10 +5,11 @@ use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, SystemTime};
 
 use chronograph_core::{
-    CommitId, Error, Graph, Remote, RemoteRepository, Repository, RepositoryServer, ServerOptions,
-    Snapshot, merge, revert,
+    CommitId, Error, GcOptions, Graph, Remote, RemoteRepository, Repository, RepositoryServer,
+    ServerOptions, Snapshot, merge, revert,
 };
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -888,6 +889,41 @@ fn batch_requests_are_bounded_and_checked() {
     let (status, body) = post("/objects", &[1, 2, 3]);
     assert_eq!((status, body.lines().next()), (400, Some("InvalidFormat")));
     assert_eq!(raw(addr, b"GET /objects/batch HTTP/1.1\r\n\r\n").0, 405);
+    server.stop();
+}
+
+/// The age of a commit protects it between its upload and the move of a ref to it.
+#[test]
+fn an_upload_of_a_commit_that_is_there_renews_its_age() {
+    let tmp = TempDir::new();
+    let (server, _, id) = serve(&tmp, None);
+    let origin = Repository::open(tmp.join("origin")).unwrap();
+    origin.update_ref("main", None, Some(id)).unwrap();
+    let hex = id.to_string();
+    let file = tmp.join("origin").join("objects");
+    let file = file.join(&hex[..2]).join(&hex[2..]);
+    let object = std::fs::read(&file).unwrap();
+    let mut frame: Vec<u8> = (0..64)
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+        .collect();
+    frame.extend((object.len() as u64).to_le_bytes());
+    frame.extend(&object);
+    let hour = GcOptions::new()
+        .with_min_age(Duration::from_secs(3600))
+        .with_dry_run(true);
+    let one = format!("PUT /objects/{id}");
+    for (what, body) in [(one.as_str(), &object), ("POST /objects", &frame)] {
+        let handle = std::fs::OpenOptions::new().write(true).open(&file).unwrap();
+        let old = SystemTime::now() - Duration::from_secs(7200);
+        handle.set_modified(old).unwrap();
+        drop(handle);
+        assert_eq!(origin.gc(&hour).unwrap().recent, 0, "{what}");
+        let head = format!("{what} HTTP/1.1\r\nContent-Length: {}\r\n\r\n", body.len());
+        let (status, answer) = raw(server.local_addr(), &[head.as_bytes(), body].concat());
+        assert!(matches!(status, 200 | 201), "{what}: {status} {answer}");
+        assert_eq!(origin.gc(&hour).unwrap().recent, 1, "{what}");
+    }
     server.stop();
 }
 

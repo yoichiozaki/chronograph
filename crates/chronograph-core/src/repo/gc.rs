@@ -37,8 +37,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 use super::{
-    CommitId, LockFile, MARKER, Repository, cyclic, entries_in, io_error, links_in, oldest_first,
-    parent_dir, read_header, retrying, sync_dir,
+    CommitId, LockFile, MARKER, Repository, cyclic, deleting, entries_in, io_error, links_in,
+    oldest_first, parent_dir, read_header, retrying, sync_dir,
 };
 use crate::error::Result;
 
@@ -359,7 +359,7 @@ impl Repository {
             step("gc: delete");
             held.check()?;
             let path = self.trash_path(id);
-            match retrying(&path, || fs::remove_file(&path)) {
+            match deleting(&path, || fs::remove_file(&path)) {
                 Ok(()) => {
                     observe(false, &path);
                     dirs.insert(parent_dir(&path).to_path_buf());
@@ -490,7 +490,7 @@ impl Repository {
                     found += 1;
                     continue;
                 }
-                match retrying(&path, || delete_unfinished(&path)) {
+                match deleting(&path, || delete_unfinished(&path)) {
                     Ok(()) => found += 1,
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                     Err(e) => return Err(io_error(&path, e)),
@@ -1029,6 +1029,25 @@ mod tests {
             "gc-store",
             |_, _| {},
             |repo, scene| repo.store(&scene.old).map(drop),
+        );
+    }
+
+    #[test]
+    fn the_age_of_a_commit_counts_from_when_it_was_last_uploaded() {
+        makes_young(
+            "gc-upload",
+            |_, _| {},
+            |repo, scene| {
+                // Clients send a history from its root on.
+                let mut history = vec![scene.old.clone()];
+                while let Some(parent) = history.last().and_then(Snapshot::parent) {
+                    history.push(parent);
+                }
+                history.iter().rev().try_for_each(|snapshot| {
+                    let bytes = encode_object(snapshot, &snapshot.inner.meta);
+                    repo.receive_object(snapshot.commit_id(), &bytes)
+                })
+            },
         );
     }
 
