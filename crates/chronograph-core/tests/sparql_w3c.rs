@@ -1,6 +1,7 @@
-//! The W3C SPARQL 1.1 and SPARQL 1.2 test suites (the vendored subsets in `tests/data/w3c-sparql`):
+//! The W3C test suites of SPARQL 1.0, 1.1 and 1.2 (the vendored subsets in `tests/data/w3c-sparql`):
 //! syntax tests for queries and updates, query evaluation tests (results in the XML, JSON and TSV
-//! results formats, graphs in Turtle), update evaluation tests and tests of the CSV results format.
+//! results formats and in RDF, graphs in Turtle), update evaluation tests and tests of the CSV results
+//! format.
 //!
 //! Every test listed in a manifest runs, and the run fails if one fails or if the numbers of
 //! tests of each kind change. The result of every query evaluation test is also written in the
@@ -18,14 +19,15 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use chronograph_core::rdf::{
-    self, BaseDirection, BlankNode, CanonicalOptions, Dataset, Format, Iri, Literal, Quad, Term,
-    Triple, xsd,
+    self, BaseDirection, BlankNode, CanonicalOptions, Dataset, Format, Literal, Quad, Term, Triple,
+    xsd,
 };
 use chronograph_core::sparql::{
     Query, QueryOptions, QueryResult, StandingQuery, Update, UpdateOptions,
 };
 use chronograph_core::{Graph, Snapshot, UpdatePolicy};
 
+const BASE_10: &str = "http://www.w3.org/2001/sw/DataAccess/tests/data-r2/";
 const BASE: &str = "http://www.w3.org/2009/sparql/docs/tests/data-sparql11/";
 const BASE_12: &str = "https://w3c.github.io/rdf-tests/sparql/sparql12/";
 const MF: &str = "http://www.w3.org/2001/sw/DataAccess/tests/test-manifest#";
@@ -35,7 +37,38 @@ const RDFS_LABEL: &str = "http://www.w3.org/2000/01/rdf-schema#label";
 const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
 const RDF_FIRST: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#first";
 const RDF_REST: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#rest";
-const RDF_NS: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
+
+const SUITES_10: &[&str] = &[
+    "algebra",
+    "ask",
+    "basic",
+    "bnode-coreference",
+    "boolean-effective-value",
+    "bound",
+    "cast",
+    "construct",
+    "dataset",
+    "distinct",
+    "expr-builtin",
+    "expr-equals",
+    "expr-ops",
+    "graph",
+    "i18n",
+    "open-world",
+    "optional",
+    "optional-filter",
+    "reduced",
+    "regex",
+    "solution-seq",
+    "sort",
+    "syntax-sparql1",
+    "syntax-sparql2",
+    "syntax-sparql3",
+    "syntax-sparql4",
+    "syntax-sparql5",
+    "triple-match",
+    "type-promotion",
+];
 
 const SUITES: &[&str] = &[
     "aggregates",
@@ -84,16 +117,34 @@ const SUITES_12: &[&str] = &[
 
 fn path_of(iri: &str) -> PathBuf {
     let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/w3c-sparql");
-    [(BASE, "sparql11"), (BASE_12, "sparql12")]
-        .into_iter()
-        .find_map(|(base, dir)| Some(data.join(dir).join(iri.strip_prefix(base)?)))
-        .unwrap_or_else(|| panic!("{iri} is not in the test suite"))
+    [
+        (BASE_10, "sparql10"),
+        (BASE, "sparql11"),
+        (BASE_12, "sparql12"),
+    ]
+    .into_iter()
+    .find_map(|(base, dir)| Some(data.join(dir).join(iri.strip_prefix(base)?)))
+    .unwrap_or_else(|| panic!("{iri} is not in the test suite"))
 }
 
 fn read(iri: &str) -> String {
     let p = path_of(iri);
     let bytes = std::fs::read(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
     String::from_utf8(bytes).expect("UTF-8 test file")
+}
+
+/// The statements of a file in one of the formats of RDF; `None` if it is not in RDF.
+fn read_rdf(iri: &str) -> Option<Dataset> {
+    let format = match Path::new(iri).extension()?.to_str()? {
+        "ttl" => Format::Turtle,
+        "nt" => Format::NTriples,
+        "nq" => Format::NQuads,
+        "trig" => Format::TriG,
+        "rdf" => Format::RdfXml,
+        _ => return None,
+    };
+    let quads = rdf::parse_dataset(&read(iri), format, Some(iri));
+    Some(quads.unwrap_or_else(|e| panic!("{iri}: {e}")))
 }
 
 // ----- the manifest graph -----
@@ -103,9 +154,8 @@ struct Manifest {
 }
 
 impl Manifest {
-    fn load(base: &str, dir: &str) -> (Manifest, String) {
-        let iri = format!("{base}{dir}/manifest.ttl");
-        let ds = rdf::parse_dataset(&read(&iri), Format::Turtle, Some(&iri)).expect("manifest");
+    fn load(base: &str, dir: &str) -> Manifest {
+        let ds = read_rdf(&format!("{base}{dir}/manifest.ttl")).expect("a manifest in RDF");
         let mut by_subject: HashMap<Term, Vec<(String, Term)>> = HashMap::new();
         for q in ds.quads() {
             by_subject
@@ -113,7 +163,17 @@ impl Manifest {
                 .or_default()
                 .push((q.predicate().as_str().to_string(), q.object().clone()));
         }
-        (Manifest { by_subject }, iri)
+        Manifest { by_subject }
+    }
+
+    /// The tests that it lists. (What stands for the manifest can be a blank node.)
+    fn entries(&self) -> Vec<Term> {
+        let entries = format!("{MF}entries");
+        let statements = self.by_subject.values().flatten();
+        let lists = statements.filter(|(p, _)| *p == entries);
+        let tests: Vec<Term> = lists.flat_map(|(_, head)| self.list(head)).collect();
+        assert!(!tests.is_empty(), "a manifest without tests");
+        tests
     }
 
     fn objects(&self, s: &Term, p: &str) -> Vec<Term> {
@@ -554,23 +614,22 @@ fn formats_round_trip(result: &QueryResult) -> Result<(), String> {
 }
 
 fn expected(iri: &str) -> Expected {
+    if let Some(ds) = read_rdf(iri) {
+        return result_set(&ds).unwrap_or(Expected::Graph(ds));
+    }
     let text = read(iri);
     match Path::new(iri).extension().and_then(|e| e.to_str()) {
         Some("srx") => srx(&text),
         Some("srj") => srj(&text),
         Some("tsv") => tsv(&text),
-        Some("ttl") => {
-            let ds = rdf::parse_dataset(&text, Format::Turtle, Some(iri)).unwrap();
-            result_set(&ds).unwrap_or(Expected::Graph(ds))
-        }
-        Some("nt") => Expected::Graph(rdf::parse_dataset(&text, Format::NTriples, None).unwrap()),
         other => panic!("unknown result format {other:?} of {iri}"),
     }
 }
 
 const RS: &str = "http://www.w3.org/2001/sw/DataAccess/tests/result-set#";
 
-/// A result set written in RDF with the DAWG result-set vocabulary, if the graph holds one.
+/// A result set written in RDF with the DAWG result-set vocabulary, if the graph holds one. Its
+/// solutions are in the order of `rs:index`, where they have one.
 fn result_set(ds: &Dataset) -> Option<Expected> {
     let mut by_subject: HashMap<&Term, Vec<(&str, &Term)>> = HashMap::new();
     for q in ds.quads() {
@@ -620,55 +679,18 @@ fn result_set(ds: &Dataset) -> Option<Expected> {
                 .expect("rs:value");
             row.insert(name.lexical().to_string(), value);
         }
-        rows.push(row);
+        let index = match props(&sol, &format!("{RS}index")).first() {
+            Some(Term::Literal(i)) => i.lexical().parse().expect("rs:index"),
+            _ => 0,
+        };
+        rows.push((index, row));
     }
+    rows.sort_by_key(|&(index, _): &(usize, Row)| index);
+    let rows = rows.into_iter().map(|(_, row)| row).collect();
     Some(Expected::Solutions(Table { variables, rows }))
 }
 
 // ----- data -----
-
-/// The quads of an RDF/XML document in the striped subset the suite uses: `rdf:Description`
-/// with `rdf:about` / `rdf:nodeID`, property elements with `rdf:resource`, `rdf:nodeID`,
-/// `rdf:datatype`, `xml:lang` or text.
-fn rdf_xml(text: &str, base: &str) -> Vec<Quad> {
-    let root = parse_xml(text);
-    let mut ns: HashMap<String, String> = HashMap::new();
-    for (k, v) in &root.attrs {
-        if let Some(p) = k.strip_prefix("xmlns:") {
-            ns.insert(p.to_string(), v.clone());
-        }
-    }
-    let expand = |name: &str| -> String {
-        let (p, l) = name.split_once(':').expect("a qualified name");
-        format!("{}{l}", ns[p])
-    };
-    let resolve = |r: &str| Term::iri(&rdf::iri::resolve(base, r).unwrap()).unwrap();
-    let mut out = Vec::new();
-    for d in root.elements() {
-        assert_eq!(
-            expand(&d.name),
-            format!("{RDF_NS}Description"),
-            "unsupported RDF/XML"
-        );
-        let subject = match (d.attr("rdf:about"), d.attr("rdf:nodeID")) {
-            (Some(a), _) => resolve(a),
-            (None, Some(n)) => Term::blank(n).unwrap(),
-            _ => panic!("unsupported RDF/XML subject"),
-        };
-        for p in d.elements() {
-            let predicate = Iri::new(&expand(&p.name)).unwrap();
-            let object = if let Some(r) = p.attr("rdf:resource") {
-                resolve(r)
-            } else if let Some(n) = p.attr("rdf:nodeID") {
-                Term::blank(n).unwrap()
-            } else {
-                literal(&p.text(), p.attr("rdf:datatype"), p.attr("xml:lang"), None)
-            };
-            out.push(Quad::new(subject.clone(), predicate, object, None).unwrap());
-        }
-    }
-    out
-}
 
 fn relabel(t: &Term, prefix: &str) -> Term {
     match t {
@@ -686,28 +708,9 @@ fn relabel(t: &Term, prefix: &str) -> Term {
 
 /// The quads of a data file, in `graph`, with blank node labels kept apart per file.
 fn load(iri: &str, graph: Option<&Term>, file: usize) -> Vec<Quad> {
-    let text = read(iri);
-    let ext = Path::new(iri)
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("");
-    let quads: Vec<Quad> = match ext {
-        "rdf" => rdf_xml(&text, iri),
-        _ => {
-            let format = match ext {
-                "ttl" => Format::Turtle,
-                "nt" => Format::NTriples,
-                "nq" => Format::NQuads,
-                "trig" => Format::TriG,
-                other => panic!("unknown data format {other} of {iri}"),
-            };
-            rdf::parse_dataset(&text, format, Some(iri))
-                .unwrap()
-                .into_quads()
-        }
-    };
+    let ds = read_rdf(iri).unwrap_or_else(|| panic!("unknown data format of {iri}"));
     let prefix = format!("f{file}x");
-    quads
+    ds.into_quads()
         .into_iter()
         .map(|q| {
             let g = match graph {
@@ -883,6 +886,11 @@ fn same_solutions(actual: &[Row], expected: &[Row]) -> bool {
     )
 }
 
+fn once(rows: &mut Vec<Row>) {
+    let mut seen = BTreeSet::new();
+    rows.retain(|row| seen.insert(format!("{row:?}")));
+}
+
 fn isomorphic(a: &Dataset, b: &Dataset) -> bool {
     a.is_isomorphic(b, &CanonicalOptions::default())
         .unwrap_or(false)
@@ -1004,13 +1012,9 @@ fn standing(data: &[Quad], iri: &str, query: &Query, expected: &QueryResult) -> 
     Ok(())
 }
 
-fn run_test(
-    m: &Manifest,
-    kind: &str,
-    action: &Term,
-    result: Option<&Term>,
-    followed: &mut usize,
-) -> Result<(), String> {
+fn run_test(m: &Manifest, kind: &str, entry: &Term, followed: &mut usize) -> Result<(), String> {
+    let action = &m.object(entry, &format!("{MF}action")).expect("mf:action");
+    let result = m.object(entry, &format!("{MF}result"));
     match kind.trim_end_matches("11") {
         "PositiveSyntaxTest" | "NegativeSyntaxTest" => {
             let iri = iri_of(action);
@@ -1049,7 +1053,8 @@ fn run_test(
                 standing(&data, qi, &query, &actual).map_err(|e| format!("standing: {e}"))?;
                 *followed += 1;
             }
-            let want = iri_of(result.expect("mf:result"));
+            let result = result.expect("mf:result");
+            let want = iri_of(&result);
             if kind == "CSVResultFormatTest" {
                 let (want, got) = (read(want), actual.to_csv().map_err(|e| e.to_string())?);
                 // The last test asks for CRLF, the others accept it.
@@ -1081,9 +1086,16 @@ fn run_test(
                     not_as_in_1_1(qi, &mut table);
                     let text = read(qi);
                     // An RDF result set has a set of variables.
-                    if want.ends_with(".ttl") || selects_all(&text) {
+                    if read_rdf(want).is_some() || selects_all(&text) {
                         got.variables.sort();
                         table.variables.sort();
+                    }
+                    // `REDUCED` returns each solution once or more often, up to the number expected.
+                    if m.object(entry, &format!("{MF}resultCardinality"))
+                        .is_some_and(|c| iri_of(&c) == format!("{MF}LaxCardinality"))
+                    {
+                        once(&mut got.rows);
+                        once(&mut table.rows);
                     }
                     // With ORDER BY the sequence matters too: each solution must match the one
                     // at the same position (the expected files list them in order).
@@ -1120,7 +1132,7 @@ fn run_test(
             let result = result.expect("mf:result");
             let after = graph_data(
                 m,
-                result,
+                &result,
                 &format!("{UT}data"),
                 &format!("{UT}graphData"),
                 true,
@@ -1154,24 +1166,16 @@ fn run_test(
 fn run_suites(title: &str, base: &str, dirs: &[&str], followed: usize) -> Vec<(String, usize)> {
     let mut report = Report::default();
     for dir in dirs {
-        let (m, manifest_iri) = Manifest::load(base, dir);
-        let manifest = Term::iri(&manifest_iri).unwrap();
-        let entries: Vec<Term> = m
-            .objects(&manifest, &format!("{MF}entries"))
-            .iter()
-            .flat_map(|l| m.list(l))
-            .collect();
-        for entry in entries {
+        let m = Manifest::load(base, dir);
+        for entry in m.entries() {
             let iri = iri_of(&entry).to_string();
             let name = format!("{dir}/{}", iri.rsplit('#').next().unwrap());
             let kind = m
                 .object(&entry, RDF_TYPE)
                 .map(|t| iri_of(&t).rsplit('#').next().unwrap().to_string())
                 .expect("a test type");
-            let action = m.object(&entry, &format!("{MF}action")).expect("mf:action");
-            let result = m.object(&entry, &format!("{MF}result"));
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                run_test(&m, &kind, &action, result.as_ref(), &mut report.standing)
+                run_test(&m, &kind, &entry, &mut report.standing)
             }))
             .unwrap_or_else(|p| {
                 Err(format!(
@@ -1221,6 +1225,18 @@ fn counts(expected: &[(&str, usize)]) -> Vec<(String, usize)> {
 
 // The numbers of tests of each kind are also counted independently with rdflib (see
 // tests/python/test_sparql.py).
+
+#[test]
+fn w3c_sparql10_suite() {
+    assert_eq!(
+        run_suites("SPARQL 1.0", BASE_10, SUITES_10, 280),
+        counts(&[
+            ("NegativeSyntaxTest", 50),
+            ("PositiveSyntaxTest", 149),
+            ("QueryEvaluationTest", 285),
+        ])
+    );
+}
 
 #[test]
 fn w3c_sparql11_suite() {

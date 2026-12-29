@@ -709,6 +709,7 @@ fn random_query(rng: &mut Rng) -> String {
     };
     let tail = rng.pick(&[
         "OPTIONAL { ?y <urn:q> ?z FILTER(?z != ?x) }",
+        "OPTIONAL { { ?y <urn:q> ?z FILTER(?z != ?x || !BOUND(?x)) } }",
         "FILTER NOT EXISTS { ?y <urn:p> ?x }",
         "FILTER EXISTS { { SELECT ?x { ?x ?p ?z } LIMIT 1 } }",
         "FILTER EXISTS { GRAPH ?g { ?x <urn:p> ?z } }",
@@ -744,7 +745,7 @@ fn random_query(rng: &mut Rng) -> String {
         ),
         ("SELECT (SUM(?y) AS ?sum) (AVG(?y) AS ?avg)", ""),
     ]);
-    let sort = rng.pick(&["", "ORDER BY ?x", "ORDER BY DESC(?y) ?x", ""]);
+    let sort = rng.pick(&["", "ORDER BY ?x", "ORDER BY DESC(?y) ?x", "ORDER BY ?y"]);
     let page = rng.pick(&["", "LIMIT 3", "OFFSET 2", "LIMIT 1 OFFSET 1", ""]);
     format!("{projection} {dataset} WHERE {{ {body} }} {group} {sort} {page}")
 }
@@ -754,7 +755,9 @@ fn facts(rng: &mut Rng) -> Vec<String> {
     for _ in 0..36 {
         let subject = rng.pick(&["a", "b", "c", "d"]);
         let predicate = rng.pick(&["p", "q"]);
-        let object = rng.pick(&["<urn:a>", "<urn:b>", "<urn:c>", "1", "2", "3.1"]);
+        let object = rng.pick(&[
+            "<urn:a>", "<urn:b>", "<urn:c>", "1", "2", "3.1", "1.0", "01",
+        ]);
         let fact = match rng.below(8) {
             0 => format!("<urn:{subject}> <urn:said> <<( <urn:b> <urn:p> {object} )>> ."),
             1 => format!("<urn:{subject}> <urn:p> {object} {{| <urn:since> 2021 |}} ."),

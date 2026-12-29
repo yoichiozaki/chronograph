@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Copies the W3C SPARQL 1.1 and SPARQL 1.2 tests that the Rust tests run into
+"""Copies the W3C SPARQL 1.0, 1.1 and 1.2 tests that the Rust tests run into
 crates/chronograph-core/tests/data/w3c-sparql, from a local clone of the W3C repository:
 
     git clone --depth 1 https://github.com/w3c/rdf-tests.git
@@ -7,10 +7,11 @@ crates/chronograph-core/tests/data/w3c-sparql, from a local clone of the W3C rep
 
 Only the manifests of the selected suites (the query, update, syntax and result-format tests of
 SPARQL 1.1; not entailment, federation, the protocols or service descriptions; everything that the
-manifest of SPARQL 1.2 includes) and the files they reference with relative IRIs are copied, unchanged.
-If one of them is missing or differs from the commit, or if copying fails, the vendored tests stay as
-they are (scripts/vendoring.py). The suites are distributed
-under both the W3C Test Suite License and the W3C 3-clause BSD License; tests/data/w3c-sparql/LICENSE.md
+manifests of SPARQL 1.0 and SPARQL 1.2 include) and the files they reference with relative IRIs are
+copied, unchanged. If one of them is missing or differs from the commit, or if copying fails, the vendored
+tests stay as they are (scripts/vendoring.py). The suites of 1.1 and 1.2 are distributed
+under both the W3C Test Suite License and the W3C 3-clause BSD License, the one of 1.0 under the W3C
+Software Notice and License in its file LICENSE; tests/data/w3c-sparql/LICENSE.md
 records the licenses and the source commit (update it with the commit this script prints), and
 THIRD-PARTY-NOTICES.txt quotes it. Standard library and git only.
 """
@@ -27,6 +28,39 @@ import vendoring
 
 ROOT = Path(__file__).resolve().parents[1]
 DEST = ROOT / "crates" / "chronograph-core" / "tests" / "data" / "w3c-sparql"
+
+# Directories of sparql/sparql10: all that its manifest includes.
+SUITES_10 = [
+    "algebra",
+    "ask",
+    "basic",
+    "bnode-coreference",
+    "boolean-effective-value",
+    "bound",
+    "cast",
+    "construct",
+    "dataset",
+    "distinct",
+    "expr-builtin",
+    "expr-equals",
+    "expr-ops",
+    "graph",
+    "i18n",
+    "open-world",
+    "optional",
+    "optional-filter",
+    "reduced",
+    "regex",
+    "solution-seq",
+    "sort",
+    "syntax-sparql1",
+    "syntax-sparql2",
+    "syntax-sparql3",
+    "syntax-sparql4",
+    "syntax-sparql5",
+    "triple-match",
+    "type-promotion",
+]
 
 # Directories of sparql/sparql11 that the harness runs.
 SUITES = [
@@ -90,15 +124,20 @@ def inventory(source: Path, suites: list[str] = SUITES) -> frozenset[Path]:
     return frozenset().union(*(vendoring.with_tests(m, files_of(m)) for m in manifests))
 
 
-def inventory_12(source: Path) -> frozenset[Path]:
-    """The files of the SPARQL 1.2 tests. The manifest that includes the others has their license, and
-    it must include the suites that the harness runs, no more and no less."""
+def inventory_all(source: Path, suites: list[str], *others: str) -> frozenset[Path]:
+    """The files of the SPARQL 1.0 or 1.2 tests, with ``others`` that no manifest names. The manifest that
+    includes the others must include the suites that the harness runs, no more and no less."""
     manifest = source / "manifest.ttl"
     files = vendoring.with_tests(manifest, files_of(manifest))
     included = {file.parent.name for file in files - {manifest}}
-    if manifest.is_file() and included != set(SUITES_12):
-        raise SystemExit(f"{manifest} includes {sorted(included)}, not SUITES_12. Nothing was changed.")
-    return files | inventory(source, SUITES_12)
+    if manifest.is_file() and included != set(suites):
+        raise SystemExit(f"{manifest} includes {sorted(included)}, not {suites}. Nothing was changed.")
+    return files | inventory(source, suites) | {source / file for file in others}
+
+
+def inventory_10(source: Path) -> frozenset[Path]:
+    """The files of the SPARQL 1.0 tests, whose license is a file."""
+    return inventory_all(source, SUITES_10, "LICENSE")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -110,8 +149,9 @@ def main(argv: list[str] | None = None) -> int:
     vendoring.refresh(
         DEST,
         [
+            vendoring.Suite("sparql10", clone, source / "sparql10", inventory_10(source / "sparql10")),
             vendoring.Suite("sparql11", clone, source / "sparql11", inventory(source / "sparql11")),
-            vendoring.Suite("sparql12", clone, source / "sparql12", inventory_12(source / "sparql12")),
+            vendoring.Suite("sparql12", clone, source / "sparql12", inventory_all(source / "sparql12", SUITES_12)),
         ],
     )
     return 0

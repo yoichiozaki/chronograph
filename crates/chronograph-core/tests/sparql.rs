@@ -1182,6 +1182,64 @@ fn triple_terms_are_ordered_by_their_parts() {
 }
 
 #[test]
+fn equal_values_leave_the_order_to_the_next_condition() {
+    // In each line the terms of one value, in the order of the subjects and not of their texts.
+    let doc = "PREFIX : <urn:> PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+        :a :v 1.0 . :b :v 1e0 . :c :v 01 . :d :v '1'^^xsd:float . :e :v 1 .
+        :f :v 2 .
+        :g :v true . :h :v '1'^^xsd:boolean .
+        :i :v '2026-01-01T01:00:00+01:00'^^xsd:dateTime . :j :v '2026-01-01T00:00:00Z'^^xsd:dateTime .
+        :k :v '2026-01-01Z'^^xsd:date . :l :v '2026-01-01+00:00'^^xsd:date .
+        :m :v <<( :s :p 1 )>> . :n :v <<( :s :p 1.0 )>> .";
+    let groups = ["abcde", "f", "gh", "ij", "kl", "mn"];
+    let s = parse(doc, Format::Turtle);
+    let subjects = |order: &str| -> String {
+        let rows = select(&s, &format!("SELECT ?x {{ ?x <urn:v> ?v }} {order}"));
+        let last = |row: &Vec<String>| row[0].chars().nth_back(1).unwrap();
+        rows.iter().map(last).collect()
+    };
+    let reversed = |text: &str| text.chars().rev().collect::<String>();
+    let downwards: Vec<&str> = groups.iter().rev().copied().collect();
+    let all = groups.concat();
+    assert_eq!(subjects("ORDER BY ?v ?x"), all);
+    assert_eq!(subjects("ORDER BY DESC(?v) DESC(?x)"), reversed(&all));
+    assert_eq!(subjects("ORDER BY DESC(?v) ?x"), downwards.concat());
+    assert_eq!(
+        subjects("ORDER BY ?v DESC(?x)"),
+        reversed(&downwards.concat())
+    );
+    // Without another condition they stay in the order of the solutions.
+    let unsorted = subjects("");
+    let stable = groups.map(|g| unsorted.replace(|c| !g.contains(c), ""));
+    assert_eq!(subjects("ORDER BY ?v"), stable.concat());
+    let q = "SELECT (MIN(?v) AS ?lo) (MAX(?v) AS ?hi) { VALUES ?v { 01 1.0 1 } }";
+    let first = "\"01\"^^<http://www.w3.org/2001/XMLSchema#integer>";
+    assert_eq!(select(&s, q), [[first, first]]);
+}
+
+#[test]
+fn a_filter_in_a_group_of_its_own_does_not_see_the_solutions_before_an_optional() {
+    let s = parse(
+        "PREFIX : <urn:> :b1 :title 'T1' ; :price 10 . :b2 :title 'T2' ; :price 20 .",
+        Format::Turtle,
+    );
+    let price = "?b <urn:price> ?p FILTER(?t = 'T2')";
+    for (optional, prices) in [
+        (price.to_string(), 1),
+        ("{ ?b <urn:price> ?p } FILTER(?t = 'T2')".into(), 1),
+        (format!("{{ {price} }}"), 0),
+        (format!("{{ {{ {price} }} }}"), 0),
+        (format!("{{ {price} }} UNION {{ {price} }}"), 0),
+        ("{ ?b <urn:price> ?p FILTER(!BOUND(?t)) }".into(), 2),
+    ] {
+        let q = format!("SELECT ?p {{ ?b <urn:title> ?t OPTIONAL {{ {optional} }} }}");
+        let rows = select(&s, &q);
+        let found = rows.iter().filter(|row| row[0] != "-").count();
+        assert_eq!((rows.len(), found), (2, prices), "{q}");
+    }
+}
+
+#[test]
 fn templates_make_triple_terms() {
     let prologue = "PREFIX : <http://example.org/>
                     PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>";
@@ -3687,6 +3745,28 @@ fn a_string_casts_to_the_number_it_denotes() {
         "\"1.0000001E0\"^^<float>"
     );
     assert_eq!(value(&s, "xsd:float(16777217)"), "\"1.6777216E7\"^^<float>");
+}
+
+#[test]
+fn an_unbound_value_is_a_value_to_an_aggregate() {
+    let s = parse("", Format::Turtle);
+    let columns = "(MIN(?x) AS ?a) (MAX(?x) AS ?b) (GROUP_CONCAT(?x) AS ?c) (SUM(?x) AS ?d)
+                   (SAMPLE(?x) AS ?e) (COUNT(?x) AS ?f)";
+    for (values, expected) in [
+        ("1 2", ["1", "2", "1 2", "3", "1", "2"]),
+        ("UNDEF 2 1", ["-", "2", "-", "-", "2", "2"]),
+        ("UNDEF", ["-", "-", "-", "-", "-", "0"]),
+        ("", ["-", "-", "", "0", "-", "0"]),
+    ] {
+        let q = format!("SELECT {columns} {{ VALUES ?x {{ {values} }} }}");
+        let rows = select(&s, &q);
+        let text = |v: &String| v.split('"').nth(1).unwrap_or(v).to_string();
+        assert_eq!(
+            rows[0].iter().map(text).collect::<Vec<_>>(),
+            expected,
+            "{q}"
+        );
+    }
 }
 
 #[test]

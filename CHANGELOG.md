@@ -60,8 +60,9 @@ Versioned knowledge graphs, live queries and exact optimization
   triples or a snapshot. Rust: `chronograph_core::sparql` (`query`, `update`, `Query`,
   `Update`, `QueryOptions`, `UpdateOptions`, `QueryResult`, `Solutions`, `UpdateStats`).
   Python: `chronograph.sparql` (`query`, `update`, `to_json`, `Solutions`, `Triples`,
-  `UpdateResult`). WebAssembly: `sparql_query` and `sparql_update`. The W3C SPARQL 1.1 query and
-  update tests are vendored with their license (all 524 pass), rdflib's SPARQL engine is the oracle of generated queries and updates, and
+  `UpdateResult`). WebAssembly: `sparql_query` and `sparql_update`. The W3C tests of SPARQL 1.0 and the
+  query and update tests of SPARQL 1.1 are vendored with their licenses (all 484 and all 524 pass, #750),
+  rdflib's SPARQL engine is the oracle of generated queries and updates, and
   `chronograph-bench sparql` measures basic graph patterns, property paths and updates on
   1,090,000 generated triples.
 - **Standing SPARQL queries** ([docs](docs/sparql.md#standing-queries); [decision 121](docs/decisions.md); #724):
@@ -421,7 +422,7 @@ Versioned knowledge graphs, live queries and exact optimization
   `merge` compare and merge RDF documents and snapshot files by what they say, and three lines of configuration make Git use
   them. Two branches that add something at one place are merged, a new order is no change, `--shapes` makes a violation that
   only the merge has a conflict, and the text that people have written stays as far as it says the merge.
-- **Verification in 0.5**: 309 new mutation controls (361 in all), each caught by a named test, and
+- **Verification in 0.5**: 312 new mutation controls (364 in all), each caught by a named test, and
   a check in the quick profile that every one of them still applies to the sources; a time limit for every
   step, which ends all its processes and keeps its output;
   the W3C RDF, RDFC-1.0, SHACL and SPARQL test suites and an openCypher TCK subset vendored with

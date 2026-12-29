@@ -3794,3 +3794,21 @@ order.
        core; canonical files, which put every statement in order and lose what people write between them; and a merge driver
        for JSON-LD in the recommended configuration, because a document that is written anew loses its context.
      - The tests read the configuration from the page and run a repository of Git with it.
+123. **In SPARQL, equal values are equal and an error is a value (0.5, #750).** Three answers were wrong. A filter in a
+     group inside an `OPTIONAL` became the condition of the `OPTIONAL`, because groups inside groups were simplified
+     while they were translated. The standard simplifies at the end (section 18.2.2.8). So a group hands over only the
+     filters that stand in it, and a filter further inside does not see the solutions before the `OPTIONAL`. `ORDER BY`
+     compared the datatype and the text of equal numbers, to have a total order, so a second condition was never asked.
+     Now values decide. What is equal under every condition stays in the order of the solutions, which is the same for
+     the same content anyway; only `query_history`, which compares the orders of many versions, goes on with the node
+     IDs. `MIN` and `GROUP_CONCAT` left out what is unbound, as rdflib does. In section 18.5.1 an error stays in the
+     list, and it is the lowest value of all, so neither has a value then, as in Oxigraph. Rejected: an option for the
+     old behavior, since a subquery inside the `OPTIONAL` says the same in every engine.
+     - **A string with a language is different from every other literal.** The comparison with a literal of an unknown
+       datatype was an error, as the text of the standard has it for two literals that are not the same term. The tests
+       of SPARQL 1.0 expect more ("language tag awareness"), an extension may turn an error into a result (section
+       17.3.1), and Oxigraph does so, too.
+     - **The tests of SPARQL 1.0 are vendored.** They are older, and 484 more. One of them would have shown the first
+       mistake; the other two needed tests of their own. The harness finds a manifest by its list of tests now, not by
+       its name, and a manifest without tests is an error: two directories name theirs by a blank node and would have
+       been skipped without a word.

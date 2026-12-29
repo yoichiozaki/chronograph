@@ -1896,6 +1896,35 @@ MUTATIONS = [
         target="sparql",
     ),
     Mutation(
+        "a filter in a group inside an OPTIONAL sees the solutions before it",
+        SPARQL_ALGEBRA,
+        "                let (a, filters) = self.parts(p)?;\n",
+        "                let (a, filters) = match self.parts(p)? {\n"
+        "                    (Op::Filter(fs, a), own) if own.is_empty() => (*a, fs),\n"
+        "                    parts => parts,\n"
+        "                };\n",
+        "a_filter_in_a_group_of_its_own_does_not_see_the_solutions_before_an_optional",
+        target="sparql",
+    ),
+    Mutation(
+        "ORDER BY puts equal values in the order of their texts before it asks the next condition",
+        SPARQL_EVAL,
+        "                let c = if *descending { c.reverse() } else { c };\n",
+        "                let id = |t: &Option<Tid>| t.map(|t| self.store.id(t));\n"
+        "                let c = c.then_with(|| id(x).cmp(&id(y)));\n"
+        "                let c = if *descending { c.reverse() } else { c };\n",
+        "equal_values_leave_the_order_to_the_next_condition",
+        target="sparql",
+    ),
+    Mutation(
+        "MIN and GROUP_CONCAT leave out what is unbound",
+        SPARQL_EVAL,
+        "            AggFunc::Sum | AggFunc::Avg | AggFunc::Min | AggFunc::GroupConcat if errors > 0 => None,\n",
+        "            AggFunc::Sum | AggFunc::Avg if errors > 0 => None,\n",
+        "an_unbound_value_is_a_value_to_an_aggregate",
+        target="sparql",
+    ),
+    Mutation(
         "a new blank node gets the label of one inside a triple term that is a parameter",
         SPARQL_ALGEBRA,
         "            self.store.reserve(t);\n",

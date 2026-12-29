@@ -259,7 +259,9 @@ the same order.
 numbers, booleans, date-times, dates, strings, language-tagged strings, other literals, triple
 terms (by subject, then predicate, then object). In a grouped query it takes the `SAMPLE` of a
 variable that is not grouped. Numbers compare by exact value across `xsd:integer`, `xsd:decimal`,
-`xsd:float` and `xsd:double` (NaN last), date-times on the time line.
+`xsd:float` and `xsd:double` (NaN last), date-times on the time line. Terms with the same value are
+equal here, whatever they look like (`1`, `01` and `1.0`): the next condition decides, and after the last
+one the order of the solutions. `MIN` and `MAX` use the same order and give the first of equal values.
 
 Nothing depends on the environment: `NOW()` is the `now` option (an `xsd:dateTime` lexical form
 or a `datetime`; without it `NOW()` is an error, because Chronograph never reads a clock),
@@ -276,13 +278,23 @@ quotient terminates, and otherwise rounded half to even to 28 significant digits
 and `xsd:double` are IEEE 754. Numeric types are promoted as in XPath, and computed decimals are
 written in canonical form (`2.0`, not `2`). `=` and `!=` compare literals of the supported
 datatypes (strings, numbers, booleans, date-times, dates) by value: literals of different value
-spaces are different (`"a" = 2` is false), while two different literals of an unsupported or
-ill-typed datatype cannot be compared (an error, so the `FILTER` rejects the solution).
+spaces are different (`"a" = 2` is false). The value of a literal is not known if its datatype is
+unsupported or its text does not fit the datatype. Such a literal is equal to itself and different from
+every string with a language; it cannot be compared with any other literal (an error, so the `FILTER`
+rejects the solution).
 `?x IN (a, b)` is `?x = a || ?x = b`, and `NOT IN` is its negation. Constants in the list are
 looked up, so a long list costs a solution hardly more than a short one. Errors in
 expressions follow the specification: a `FILTER` that raises one rejects the solution, `BIND`
 leaves the variable unbound, `&&` and `||` use the three-valued logic of section 17.2, and
-`COALESCE` and `IF` absorb them as specified. `EXISTS` puts the values of the solution at hand in
+`COALESCE` and `IF` absorb them as specified.
+
+To an aggregate an error is one of the values, and so is an unbound variable (section 18.5.1). `COUNT`
+leaves them out, `MAX` and `SAMPLE` give another value if there is one, and `SUM`, `AVG`, `MIN` and
+`GROUP_CONCAT` give none (but `AVG` is 0 if there is nothing else). So a group has no `GROUP_CONCAT` if
+an `OPTIONAL` found nothing for one of its solutions. If the aggregate is in a subquery inside the
+`OPTIONAL`, there are no such solutions.
+
+`EXISTS` puts the values of the solution at hand in
 place of its variables in the whole pattern (section 18.6), also in triple terms and in subqueries,
 whether they project the variable or not; for a `MINUS` in the pattern they are constants, not variables
 that both sides share, and for a path of length zero as well (`<<( :a :p ?o )>> :next? ?x` leads from the
@@ -618,6 +630,11 @@ evaluation tests and 4 CSV results tests; the numbers of tests of every kind are
 counted independently with rdflib. The result of every query evaluation test is also written as
 XML, JSON and TSV and read back.
 
+So are the older tests of SPARQL 1.0 (all 29 directories of `sparql/sparql10`): 149 positive and 50
+negative syntax tests and 285 query evaluation tests, 484 in all, and all of them pass, also those that
+"require" what the standard leaves to extensions (that literals of known datatypes with different values
+are different, and that a string with a language is no other literal).
+
 The same holds for the tests of SPARQL 1.2 in that repository (all 10 test directories of `sparql/sparql12`, as
 of 21 December 2026): 102 positive and 81 negative query syntax tests, 18 positive and 2 negative update
 syntax tests, 65 query evaluation and 3 update evaluation tests, 271 in all. One of them,
@@ -628,7 +645,7 @@ The entailment, federation, protocol and service description suites were not ven
 an unmodified subset of the W3C suite, run for software development: they are not a claim of
 conformance.
 
-Every `SELECT` and `ASK` in the vendored evaluation tests (248 in 1.1 including CSV, 58 in 1.2)
+Every `SELECT` and `ASK` in the vendored evaluation tests (280 in 1.0, 248 in 1.1 including CSV, 58 in 1.2)
 also follows a sequence of versions in which random pieces of the data come and go.
 Both policies must give the ordinary query's
 sequence at each step and the checked result at the end. Random queries on branching histories

@@ -60,17 +60,24 @@ JSONLD = {
     "tests/fromRdf-manifest.jsonld": b'{"sequence":[{"input":"fromRdf/a.nq"}]}',
     "tests/fromRdf/a.nq": CRLF,
 }
+SPARQL_SUITES = {
+    "sparql10": vendor_w3c_sparql.SUITES_10,
+    "sparql11": vendor_w3c_sparql.SUITES,
+    "sparql12": vendor_w3c_sparql.SUITES_12,
+}
 SPARQL = {
     f"sparql/{version}/{suite}/{file}": data
-    for version, suites in (("sparql11", vendor_w3c_sparql.SUITES), ("sparql12", vendor_w3c_sparql.SUITES_12))
+    for version, suites in SPARQL_SUITES.items()
     for suite in suites
     for file, data in {
         "manifest.ttl": test_list("q.rq"),
         "q.rq": f"SELECT * {{ ?{suite.replace('-', '_')} ?p ?o }}\n".encode(),
     }.items()
 }
-INCLUDES = "".join(f"  <{suite}/manifest.ttl>\n" for suite in vendor_w3c_sparql.SUITES_12)
-SPARQL["sparql/sparql12/manifest.ttl"] = f"<> mf:include (\n{INCLUDES}) .\n".encode()
+for version in ("sparql10", "sparql12"):
+    includes = "".join(f"  <{suite}/manifest.ttl>\n" for suite in SPARQL_SUITES[version])
+    SPARQL[f"sparql/{version}/manifest.ttl"] = f"<> mf:include (\n{includes}) .\n".encode()
+SPARQL["sparql/sparql10/LICENSE"] = b"license\n"
 CORE = "data-shapes-test-suite/tests/core"
 SHACL_SPARQL = "data-shapes-test-suite/tests/sparql"
 SHACL = {
@@ -94,7 +101,7 @@ class Refresh(unittest.TestCase):
         (
             vendor_w3c_sparql,
             [SPARQL],
-            {version: (0, f"sparql/{version}/") for version in ("sparql11", "sparql12")},
+            {version: (0, f"sparql/{version}/") for version in SPARQL_SUITES},
         ),
         (vendor_w3c_shacl, [SHACL], {"core": (0, f"{CORE}/"), "sparql": (0, f"{SHACL_SPARQL}/")}),
     )
@@ -268,8 +275,10 @@ class VendoredSuites(unittest.TestCase):
         self.assertEqual(vendor_w3c_rdf.inventory(rdf), {name: files(path) for name, path in rdf.items()})
         sparql = vendor_w3c_sparql.DEST / "sparql11"
         self.assertEqual(vendor_w3c_sparql.inventory(sparql), files(sparql))
+        sparql = vendor_w3c_sparql.DEST / "sparql10"
+        self.assertEqual(vendor_w3c_sparql.inventory_10(sparql), files(sparql))
         sparql = vendor_w3c_sparql.DEST / "sparql12"
-        self.assertEqual(vendor_w3c_sparql.inventory_12(sparql), files(sparql))
+        self.assertEqual(vendor_w3c_sparql.inventory_all(sparql, vendor_w3c_sparql.SUITES_12), files(sparql))
         shacl = vendor_w3c_shacl.DEST
         named = {
             file for part in vendor_w3c_shacl.PARTS for file in vendor_w3c_shacl.files_of(shacl / part / "manifest.ttl")
