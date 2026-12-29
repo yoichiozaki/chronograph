@@ -215,6 +215,7 @@ fn weighted_directed_triangles(g: &Frozen, i: usize, top: f64, weights: &mut [[f
     };
     let mut t = 0.0;
     for (j, ij) in incident(i) {
+        g.tick_by(1 + (g.degree(i) + g.degree(j)) / 16);
         for (&k, &w) in g.inc(j).iter().zip(g.inc_w(j)) {
             weights[k as usize][0] = w as f64 / top;
         }

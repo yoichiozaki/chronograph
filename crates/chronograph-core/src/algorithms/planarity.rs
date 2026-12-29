@@ -562,7 +562,6 @@ pub fn check_planarity(snapshot: &Snapshot, counterexample: bool) -> Result<Plan
             (0..g.n()).map(|v| (v, rot.order(v).into_iter().map(|u| g.id(u)).collect())),
         )));
     }
-
     if !counterexample {
         return Ok(Planarity::NonPlanar(None));
     }
