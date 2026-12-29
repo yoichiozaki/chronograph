@@ -10,7 +10,9 @@ use std::time::{Duration, Instant};
 
 use chronograph_core::rdf::{self, Format, ParseOptions, Quad, Term, Triple};
 use chronograph_core::sparql::{self, Query, QueryOptions, QueryResult, Update, UpdateOptions};
-use chronograph_core::{Error, Graph, Nodes, Snapshot, Value, diff, merge_with};
+use chronograph_core::{
+    Error, Graph, Nodes, PlanStep, QueryPlan, Snapshot, Value, diff, merge_with,
+};
 use common::{ONE_IN, small_stack};
 
 const EX: &str = "http://example.org/";
@@ -6855,4 +6857,182 @@ fn quads_round_trip_through_construct() {
     assert_eq!(rebuilt.content_digest(), s.content_digest());
     let quads: Vec<Quad> = r.to_dataset().unwrap().into_quads();
     assert_eq!(quads.len(), rdf::to_dataset(&s).unwrap().len());
+}
+
+/// Two graphs besides the default one, and predicates of different sizes.
+fn people() -> Snapshot {
+    let doc = r#"PREFIX : <http://example.org/>
+:a a :P ; :knows :b , :c ; :age 30 .
+:b a :P ; :knows :c ; :age 20 ; :name "Bo" .
+:c :name "Cy" .
+:g { :a :likes :b . :c :likes :a }
+:h { :b :likes :c }"#;
+    parse(doc, Format::TriG)
+}
+
+fn plan(s: &Snapshot, text: &str, run: bool) -> QueryPlan {
+    let text = format!("PREFIX : <{EX}> {text}");
+    sparql::explain(s, &text, &QueryOptions::default(), run)
+        .unwrap_or_else(|e| panic!("{text}: {e}"))
+}
+
+#[test]
+fn plans_say_how_triples_are_found() {
+    let s = people();
+    for (text, access, first) in [
+        (
+            "{ :a :knows ?y }",
+            "subject",
+            ":a :knows ?y  <- subject :a, 4 candidates",
+        ),
+        (
+            "{ ?x :age 30 }",
+            "object",
+            "?x :age 30  <- object 30, 1 candidate",
+        ),
+        (
+            "{ ?x :knows ?y }",
+            "predicate",
+            "?x :knows ?y  <- predicate :knows, 3 candidates",
+        ),
+        ("{ ?s ?p ?o }", "all triples", "?s ?p ?o  <- all triples"),
+        (
+            "{ :a ?p :b }",
+            "ends",
+            ":a ?p :b  <- subject :a and object :b",
+        ),
+        (
+            "{ :a :knows+ ?y }",
+            "path",
+            ":a :knows+ ?y  <- paths from :a",
+        ),
+    ] {
+        let found = plan(&s, &format!("SELECT * {text}"), false);
+        assert_eq!(found.to_string().lines().next(), Some(first));
+        assert_eq!(found.steps[0].access, Some(access), "{text}");
+        assert_eq!(found.steps[0].rows, None, "{text}");
+    }
+    for (text, expected) in [
+        (
+            "SELECT ?n { ?x :age ?a OPTIONAL { ?x :name ?n } ?z :name ?n MINUS { ?z :knows ?x } }",
+            "\
+?x :age ?a  <- predicate :age, 2 candidates
+OPTIONAL
+  ?x :name ?n  <- subject ?x
+?z :name ?n  <- object ?n where it is bound
+MINUS on ?x ?z
+  ?z :knows ?x  <- predicate :knows, 3 candidates
+SELECT ?n
+standing query: maintained",
+        ),
+        (
+            "ASK { { ?x :age 30 } UNION { GRAPH ?g { ?x :likes :b } } FILTER NOT EXISTS { ?x :name ?n } }",
+            "\
+UNION
+  branch 1
+    ?x :age 30  <- object 30, 1 candidate
+  branch 2
+    GRAPH ?g  <- every named graph, 2 candidates
+      ?x :likes :b  <- object :b, 2 candidates
+FILTER (NOT EXISTS)
+  NOT EXISTS
+    ?x :name ?n  <- subject ?x
+ASK
+standing query: maintained",
+        ),
+        (
+            "SELECT ?x (COUNT(*) AS ?n) { ?x ^:knows|:age ?y FILTER(?y != 20 || ?x = :c) } \
+             GROUP BY ?x ORDER BY DESC(?n) LIMIT 2",
+            "\
+UNION
+  branch 1
+    ?y :knows ?x  <- predicate :knows, 3 candidates
+  branch 2
+    ?x :age ?y  <- predicate :age, 2 candidates
+FILTER ((?y != 20) || (?x = :c))
+GROUP BY ?x: COUNT(*)
+BIND (COUNT(*) AS ?n)
+ORDER BY DESC(?n)
+SELECT ?x ?n
+LIMIT 2
+standing query: maintained",
+        ),
+    ] {
+        assert_eq!(plan(&s, text, false).to_string(), expected, "{text}");
+    }
+}
+
+/// The triples that the steps have read, those below them included.
+fn read(steps: &[PlanStep]) -> u64 {
+    let of_step = |step: &PlanStep| match step.kind {
+        "triple" | "path" => step.tried.unwrap(),
+        _ => read(&step.steps),
+    };
+    steps.iter().map(of_step).sum()
+}
+
+#[test]
+fn plans_of_a_run_count_what_the_query_reads() {
+    let s = people();
+    for text in [
+        "SELECT ?n { ?x :knows ?y . ?y :name ?n }",
+        "SELECT * { ?x :age ?a OPTIONAL { ?x :name ?n } }",
+        "SELECT * { VALUES ?x { :a :b :c } ?x :knows ?y . ?x :age ?a }",
+        "SELECT * { ?x (:knows|:likes)* ?y . ?y :name ?n }",
+        "SELECT * { ?x :age ?a FILTER EXISTS { ?x :knows ?y . ?y :name ?n } }",
+        "SELECT * { GRAPH ?g { ?x :likes ?y } MINUS { ?x :knows ?y } }",
+        "SELECT * { { SELECT ?x { ?x :knows ?y } LIMIT 1 } ?x :age ?a }",
+        "SELECT * { :nobody :knows ?y . ?y :name ?n }",
+        "ASK { ?x :knows ?y . ?y :name ?n }",
+        "CONSTRUCT { ?y :knownBy ?x } { ?x :knows ?y }",
+    ] {
+        let full = format!("PREFIX : <{EX}> {text}");
+        let options = QueryOptions::default();
+        let query = Query::parse(&full, None).unwrap();
+        let (result, stats) = query.run_with_stats(&s, &options).unwrap();
+        let found = plan(&s, text, true);
+        assert_eq!(read(&found.steps), stats.scanned_triples, "{text}\n{found}");
+        if let QueryResult::Solutions(solutions) = result {
+            let rows = found.steps.last().unwrap().rows;
+            assert_eq!(rows, Some(solutions.rows().len() as u64), "{text}\n{found}");
+        }
+    }
+    let limited = QueryOptions {
+        max_solutions: Some(1),
+        ..QueryOptions::default()
+    };
+    let text = "SELECT * { ?s ?p ?o }";
+    assert!(sparql::explain(&s, text, &limited, false).is_ok());
+    assert!(matches!(
+        sparql::explain(&s, text, &limited, true),
+        Err(Error::LimitExceeded(_))
+    ));
+}
+
+#[test]
+fn plans_say_what_standing_queries_do() {
+    let s = people();
+    for text in [
+        "SELECT * { ?x :knows ?y }",
+        "SELECT * { ?x :knows+ ?y }",
+        "SELECT * { ?x :knows ?y FILTER(RAND() < 2) }",
+        "ASK { ?x :knows ?y }",
+    ] {
+        let found = plan(&s, text, false);
+        let full = format!("PREFIX : <{EX}> {text}");
+        let options = QueryOptions::default();
+        let first = sparql::StandingQuery::build(&s, &full, &options).unwrap();
+        let next = first.at(&s.branch().commit("next")).unwrap();
+        assert_eq!(found.maintained, first.is_maintained(), "{text}");
+        assert_eq!(found.reason, next.stats().reason, "{text}");
+    }
+    let found = plan(&s, "DESCRIBE :a", false);
+    let reason = "standing SPARQL queries support SELECT and ASK";
+    assert_eq!(found.reason.as_deref(), Some(reason));
+    let none = QueryOptions::default();
+    for text in ["SELECT * { ?x", "SELECT ?x { ?x ex:p ?y }"] {
+        let expected = sparql::query(&s, text, &none).unwrap_err().to_string();
+        let found = sparql::explain(&s, text, &none, false).unwrap_err();
+        assert_eq!(found.to_string(), expected);
+    }
 }

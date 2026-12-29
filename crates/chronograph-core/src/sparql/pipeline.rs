@@ -36,6 +36,8 @@ pub(crate) struct Cursor<'q> {
     state: State<'q>,
     /// How many solutions it has given.
     given: u64,
+    /// The operator, unless something else counts its solutions.
+    op: Option<&'q Op>,
 }
 
 enum State<'q> {
@@ -57,7 +59,11 @@ enum State<'q> {
 
 impl<'q> Cursor<'q> {
     pub(crate) fn new(op: &'q Op) -> Cursor<'q> {
-        State::New(op).into()
+        Cursor {
+            state: State::New(op),
+            given: 0,
+            op: Some(op),
+        }
     }
 
     /// Adds the next `want` solutions to `out`, or all that are left if they are fewer.
@@ -97,7 +103,11 @@ impl<'q> Cursor<'q> {
             }
             State::Slice(slice) => slice.fill(want, out, ev)?,
         }
-        self.given += (out.len() - start) as u64;
+        let more = (out.len() - start) as u64;
+        self.given += more;
+        if let (Some(trace), Some(op)) = (&mut ev.store.trace, self.op) {
+            trace.count(op, more, 0);
+        }
         ev.check_size(self.given)
     }
 
@@ -149,7 +159,11 @@ fn fill_from(
 
 impl<'q> From<State<'q>> for Cursor<'q> {
     fn from(state: State<'q>) -> Cursor<'q> {
-        Cursor { state, given: 0 }
+        Cursor {
+            state,
+            given: 0,
+            op: None,
+        }
     }
 }
 
@@ -554,7 +568,11 @@ impl<'q> Stage<'q> {
                 }
             }
         }
-        self.given += (out.len() - start) as u64;
+        let more = (out.len() - start) as u64;
+        self.given += more;
+        if let Some(trace) = &mut ev.store.trace {
+            trace.count(self.step, more, 0);
+        }
         ev.check_size(self.given)
     }
 
@@ -961,8 +979,16 @@ impl<'q> Pattern<'q> {
                 matches: Matches::None,
                 given: 0,
             });
+            if let Some(trace) = &mut ev.store.trace {
+                trace.order(self.atoms, self.levels.iter().map(|level| level.atom));
+            }
         }
+        let read = ev.store.matched;
         self.levels[self.open].start(&self.row, ev)?;
+        if let Some(trace) = &mut ev.store.trace {
+            let read = ev.store.matched - read;
+            trace.count(self.levels[self.open].atom, 0, read);
+        }
         self.open += 1;
         Ok(())
     }
@@ -999,7 +1025,21 @@ impl Level<'_> {
     }
 
     /// Puts the values of the next match into `row`; `false` if there is none.
+    #[inline]
     fn next(&mut self, row: &mut Row, ev: &mut Eval<'_>) -> Result<bool> {
+        if ev.store.trace.is_none() {
+            return self.advance(row, ev);
+        }
+        let read = ev.store.matched;
+        let found = self.advance(row, ev)?;
+        let read = ev.store.matched - read;
+        if let Some(trace) = &mut ev.store.trace {
+            trace.count(self.atom, u64::from(found), read);
+        }
+        Ok(found)
+    }
+
+    fn advance(&mut self, row: &mut Row, ev: &mut Eval<'_>) -> Result<bool> {
         loop {
             self.binds.clear(row);
             let fits = match &mut self.matches {

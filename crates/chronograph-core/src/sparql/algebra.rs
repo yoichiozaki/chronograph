@@ -283,6 +283,8 @@ pub(crate) enum Output {
 pub(crate) struct Plan {
     pub(crate) op: Op,
     pub(crate) slots: usize,
+    /// The names of the variables, by slot; `_:%` and a number for those that the text does not name.
+    pub(crate) names: Vec<Arc<str>>,
     pub(crate) output: Output,
     /// See [`Translator::refused`].
     pub(crate) refused: Option<String>,
@@ -1337,6 +1339,7 @@ pub(crate) fn compile_with(t: &mut Translator<'_>, q: &ast::Query) -> Result<Pla
     Ok(Plan {
         op,
         slots: t.names.len(),
+        names: t.names.clone(),
         output,
         refused: t.refused.take(),
     })

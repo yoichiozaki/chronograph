@@ -443,6 +443,27 @@ fn full(
     }
 }
 
+/// What a standing query has to keep, unless the plan cannot be maintained whatever the data is.
+fn readable(plan: &Plan, store: &Store, dataset: Dataset) -> Try<Reads> {
+    if plan.slots > 256 {
+        return Err(Stop::reason("more than 256 solution slots"));
+    }
+    Reads::of(&plan.op, store, dataset)
+}
+
+const FORMS: &str = "standing SPARQL queries support SELECT and ASK";
+
+/// Why a standing query evaluates every version from scratch, if the reason is in the query.
+pub(super) fn why_recomputed(plan: &Plan, store: &Store, dataset: Dataset) -> Option<String> {
+    if !matches!(plan.output, Output::Select(_) | Output::Ask) {
+        return Some(FORMS.into());
+    }
+    match readable(plan, store, dataset) {
+        Err(Stop::Reason(why)) => Some(why),
+        _ => None,
+    }
+}
+
 fn try_full(
     store: &mut Store,
     plan: &Plan,
@@ -450,10 +471,7 @@ fn try_full(
     query: &Statement,
     w: &mut Work<'_>,
 ) -> Try<Live> {
-    if plan.slots > 256 {
-        return Err(Stop::reason("more than 256 solution slots"));
-    }
-    let reads = Arc::new(Reads::of(&plan.op, store, dataset)?);
+    let reads = Arc::new(readable(plan, store, dataset)?);
     let data = Data::build(&store.src, &reads, w)?;
     let mut live = Live {
         reads,
@@ -532,9 +550,7 @@ impl StandingQuery {
             Output::Select(columns) => Some(columns.clone()),
             Output::Ask => None,
             _ => {
-                return Err(Error::InvalidArgument(
-                    "standing SPARQL queries support SELECT and ASK".into(),
-                ));
+                return Err(Error::InvalidArgument(FORMS.into()));
             }
         };
         let query = Arc::new(Statement {

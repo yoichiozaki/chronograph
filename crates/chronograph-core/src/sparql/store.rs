@@ -655,6 +655,8 @@ pub(crate) struct Store {
     /// Work counter: how often `=` or `IN` compared a value with another one or looked it up in a set of
     /// constants.
     pub(crate) equated: u64,
+    /// What every step of the plan does, if someone wants to know.
+    pub(super) trace: Option<Box<super::explain::Trace>>,
     ticker: Ticker,
 }
 
@@ -670,6 +672,16 @@ impl std::fmt::Debug for Store {
 impl Store {
     pub(crate) fn of_snapshot(s: &Snapshot) -> Store {
         Store::new(Source::of_snapshot(s), Some(s.clone()))
+    }
+
+    /// The data of a snapshot that keeps nothing of what is computed here. An index that it has already
+    /// is used.
+    pub(super) fn apart(s: &Snapshot) -> Store {
+        let store = Store::new(Source::of_snapshot(s), None);
+        if let Some(index) = s.inner.sparql.get() {
+            let _ = store.local.set(index.clone());
+        }
+        store
     }
 
     pub(crate) fn of_graph(g: &Graph) -> Store {
@@ -693,6 +705,7 @@ impl Store {
             matched: 0,
             compared: 0,
             equated: 0,
+            trace: None,
             ticker: Ticker::new(),
         }
     }
