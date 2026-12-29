@@ -549,3 +549,20 @@ fn an_index_moves_on_after_its_step_was_stopped() {
         StandingQuery::result,
     );
 }
+
+#[test]
+fn diff_inverse_and_composition_stop_and_retry() {
+    let add = GraphDiff {
+        added_nodes: (0..128).map(|i| format!("{i:03}").into()).collect(),
+        ..Default::default()
+    };
+    let remove = add.inverse();
+    for n in [10, 64, 120] {
+        assert!(run_until(n, || add.inverse()).is_none());
+        assert_eq!(add.inverse(), remove);
+    }
+    for n in [10, 160, 320] {
+        assert!(run_until(n, || add.then(&remove, true)).is_none());
+        assert!(add.then(&remove, true).unwrap().is_empty());
+    }
+}

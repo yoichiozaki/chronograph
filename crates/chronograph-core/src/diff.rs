@@ -93,24 +93,31 @@ impl GraphDiff {
     /// # Ok::<(), chronograph_core::Error>(())
     /// ```
     pub fn inverse(&self) -> GraphDiff {
+        let ticker = Ticker::new();
+        fn copy<T: Clone>(items: &[T], ticker: &Ticker) -> Vec<T> {
+            items.iter().inspect(|_| ticker.tick()).cloned().collect()
+        }
         GraphDiff {
-            added_nodes: self.removed_nodes.clone(),
-            removed_nodes: self.added_nodes.clone(),
-            added_edges: self.removed_edges.clone(),
-            removed_edges: self.added_edges.clone(),
+            added_nodes: copy(&self.removed_nodes, &ticker),
+            removed_nodes: copy(&self.added_nodes, &ticker),
+            added_edges: copy(&self.removed_edges, &ticker),
+            removed_edges: copy(&self.added_edges, &ticker),
             weight_changes: self
                 .weight_changes
                 .iter()
+                .inspect(|_| ticker.tick())
                 .map(|(u, v, old, new)| (u.clone(), v.clone(), *new, *old))
                 .collect(),
             node_attr_changes: self
                 .node_attr_changes
                 .iter()
+                .inspect(|_| ticker.tick())
                 .map(|(n, k, old, new)| (n.clone(), k.clone(), new.clone(), old.clone()))
                 .collect(),
             edge_attr_changes: self
                 .edge_attr_changes
                 .iter()
+                .inspect(|_| ticker.tick())
                 .map(|(u, v, k, old, new)| {
                     (u.clone(), v.clone(), k.clone(), new.clone(), old.clone())
                 })
@@ -125,6 +132,8 @@ impl GraphDiff {
     /// applying `self` and then `next` from a workspace that holds every *before* value of
     /// `self`; elsewhere the three-way rule of [`crate::Graph::apply_diff`] can tell them apart,
     /// because a cancelled entry no longer checks its *before* value.
+    /// For multigraphs this assumes complete projections. Use [`Self::then_multigraph`]
+    /// if either change set may omit projected edges.
     ///
     /// `IncompatibleDiffs` when `next` does not start where `self` ends (it adds a node that
     /// `self` leaves present, removes one `self` leaves absent, or expects another weight for an
@@ -150,73 +159,79 @@ impl GraphDiff {
     /// # Ok::<(), chronograph_core::Error>(())
     /// ```
     pub fn then(&self, next: &GraphDiff, directed: bool) -> Result<GraphDiff> {
-        let mut first = entries(self, directed)?;
-        let second = entries(next, directed)?;
-        for (n, (before, after)) in second.nodes {
-            match first.nodes.get_mut(&n) {
-                Some(state) if state.1 != before => {
-                    let what = if after { "adds" } else { "removes" };
-                    return Err(Error::IncompatibleDiffs(format!(
-                        "the second change set {what} node {n:?}, which the first leaves {}",
-                        if state.1 { "present" } else { "absent" }
-                    )));
-                }
-                Some(state) => state.1 = after,
-                None => {
-                    first.nodes.insert(n, (before, after));
-                }
-            }
-        }
-        for (k, (before, after)) in second.edges {
-            match first.edges.get_mut(&k) {
-                Some(state) if state.1 != before => {
-                    return Err(Error::IncompatibleDiffs(format!(
-                        "edge ({:?}, {:?}) is {} after the first change set but the second \
-                         expects {}",
-                        k.0,
-                        k.1,
-                        describe(state.1),
-                        describe(before)
-                    )));
-                }
-                Some(state) => state.1 = after,
-                None => {
-                    first.edges.insert(k, (before, after));
-                }
-            }
-        }
-        compose_attrs(&mut first.node_attrs, second.node_attrs, |(n, k)| {
-            format!("attribute {k:?} of node {n:?}")
-        })?;
-        compose_attrs(&mut first.edge_attrs, second.edge_attrs, |(u, v, k)| {
-            format!("attribute {k:?} of edge ({u:?}, {v:?})")
-        })?;
+        self.compose_with(next, directed, false)
+    }
+
+    /// Like [`Self::then`], but compose parallel-edge records without their optional
+    /// projections. Applying the result to a multigraph recomputes the projected edges.
+    pub fn then_multigraph(&self, next: &GraphDiff, directed: bool) -> Result<GraphDiff> {
+        self.compose_with(next, directed, true)
+    }
+
+    fn compose_with(
+        &self,
+        next: &GraphDiff,
+        directed: bool,
+        multigraph: bool,
+    ) -> Result<GraphDiff> {
+        let first = entries(self, directed, multigraph)?;
+        let second = entries(next, directed, multigraph)?;
         let mut out = GraphDiff::default();
-        for (n, (before, after)) in first.nodes {
-            match (before, after) {
-                (false, true) => out.added_nodes.push(n),
-                (true, false) => out.removed_nodes.push(n),
-                _ => {}
-            }
-        }
-        for ((u, v), change) in first.edges {
-            match change {
+        merge_entries(
+            first.nodes,
+            second.nodes,
+            |n, present, before| {
+                let what = if *before { "removes" } else { "adds" };
+                format!(
+                    "the second change set {what} node {n:?}, which the first leaves {}",
+                    if *present { "present" } else { "absent" }
+                )
+            },
+            |n, (_, after)| {
+                if after {
+                    out.added_nodes.push(n)
+                } else {
+                    out.removed_nodes.push(n)
+                }
+            },
+        )?;
+        merge_entries(
+            first.edges,
+            second.edges,
+            |(u, v), held, expected| {
+                format!(
+                    "edge ({u:?}, {v:?}) is {} after the first change set but the second expects {}",
+                    describe(*held),
+                    describe(*expected)
+                )
+            },
+            |(u, v), change| match change {
                 (None, Some(w)) => out.added_edges.push((u, v, w)),
                 (Some(w), None) => out.removed_edges.push((u, v, w)),
-                (Some(x), Some(y)) if x != y => out.weight_changes.push((u, v, x, y)),
-                _ => {}
-            }
-        }
-        for ((n, k), (before, after)) in first.node_attrs {
-            if before != after {
-                out.node_attr_changes.push((n, k, before, after));
-            }
-        }
-        for ((u, v, k), (before, after)) in first.edge_attrs {
-            if before != after {
-                out.edge_attr_changes.push((u, v, k, before, after));
-            }
-        }
+                (Some(x), Some(y)) => out.weight_changes.push((u, v, x, y)),
+                _ => unreachable!("unchanged edge"),
+            },
+        )?;
+        merge_entries(
+            first.node_attrs,
+            second.node_attrs,
+            |(n, k), held, expected| {
+                attr_mismatch(format!("attribute {k:?} of node {n:?}"), held, expected)
+            },
+            |(n, k), (before, after)| out.node_attr_changes.push((n, k, before, after)),
+        )?;
+        merge_entries(
+            first.edge_attrs,
+            second.edge_attrs,
+            |(u, v, k), held, expected| {
+                attr_mismatch(
+                    format!("attribute {k:?} of edge ({u:?}, {v:?})"),
+                    held,
+                    expected,
+                )
+            },
+            |(u, v, k), (before, after)| out.edge_attr_changes.push((u, v, k, before, after)),
+        )?;
         Ok(out)
     }
 }
@@ -247,29 +262,86 @@ pub(crate) fn changed_values<S: Slot, T: PartialEq>(
     Ok(out)
 }
 
-/// Composes per-key attribute changes of a second change set onto a first one.
-fn compose_attrs<K: Ord>(
-    first: &mut BTreeMap<K, AttrSpan>,
-    second: BTreeMap<K, AttrSpan>,
-    name: impl Fn(&K) -> String,
-) -> Result<()> {
-    for (k, (before, after)) in second {
-        match first.get_mut(&k) {
-            Some(state) if state.1 != before => {
-                return Err(Error::IncompatibleDiffs(format!(
-                    "{} is {} after the first change set but the second expects {}",
-                    name(&k),
-                    describe_value(&state.1),
-                    describe_value(&before)
-                )));
-            }
-            Some(state) => state.1 = after,
-            None => {
-                first.insert(k, (before, after));
-            }
+#[test]
+fn sorted_inverse_merge_is_linear() {
+    use std::cell::Cell;
+    use std::cmp::Ordering;
+
+    #[derive(Eq, PartialEq)]
+    struct Key(usize);
+    thread_local! { static COMPARISONS: Cell<usize> = const { Cell::new(0) }; }
+    impl Ord for Key {
+        fn cmp(&self, other: &Self) -> Ordering {
+            COMPARISONS.update(|n| n + 1);
+            self.0.cmp(&other.0)
         }
     }
+    impl PartialOrd for Key {
+        fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+
+    for n in [33, 1024] {
+        let first = (0..n).map(|i| (Key(i), (false, true))).collect();
+        let second = (0..n).map(|i| (Key(i), (true, false))).collect();
+        COMPARISONS.set(0);
+        merge_entries(
+            first,
+            second,
+            |_, _, _| unreachable!(),
+            |_, _| panic!("inverse did not cancel"),
+        )
+        .unwrap();
+        assert!(COMPARISONS.get() <= 2 * n, "{n}: {}", COMPARISONS.get());
+    }
+}
+
+/// Walk both indexes once, emitting only net changes in key order.
+fn merge_entries<K: Ord, V: PartialEq>(
+    first: BTreeMap<K, (V, V)>,
+    second: BTreeMap<K, (V, V)>,
+    mismatch: impl Fn(&K, &V, &V) -> String,
+    mut emit: impl FnMut(K, (V, V)),
+) -> Result<()> {
+    use std::cmp::Ordering;
+    let ticker = Ticker::new();
+    let mut a = first.into_iter().peekable();
+    let mut b = second.into_iter().peekable();
+    loop {
+        let order = match (a.peek(), b.peek()) {
+            (Some(x), Some(y)) => x.0.cmp(&y.0),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => break,
+        };
+        ticker.tick();
+        let (key, span) = match order {
+            Ordering::Less => a.next().unwrap(),
+            Ordering::Greater => b.next().unwrap(),
+            Ordering::Equal => {
+                let (key, (start, held)) = a.next().unwrap();
+                let (_, (expected, end)) = b.next().unwrap();
+                if held != expected {
+                    return Err(Error::IncompatibleDiffs(mismatch(&key, &held, &expected)));
+                }
+                (key, (start, end))
+            }
+        };
+        if span.0 != span.1 {
+            emit(key, span);
+        }
+    }
+
     Ok(())
+}
+
+fn attr_mismatch(name: String, held: &Option<Value>, expected: &Option<Value>) -> String {
+    format!(
+        "{name} is {} after the first change set but the second expects {}",
+        describe_value(held),
+        describe_value(expected)
+    )
 }
 
 fn describe(w: Option<u64>) -> String {
@@ -306,13 +378,15 @@ struct Entries {
 }
 
 /// Per-key `(before, after)` view of a change set; undirected keys are ordered `u <= v`.
-fn entries(d: &GraphDiff, directed: bool) -> Result<Entries> {
+fn entries(d: &GraphDiff, directed: bool, multigraph: bool) -> Result<Entries> {
+    let ticker = Ticker::new();
     let mut nodes = NodeEntries::new();
     for (list, change) in [
         (&d.added_nodes, (false, true)),
         (&d.removed_nodes, (true, false)),
     ] {
         for n in list {
+            ticker.tick();
             if nodes.insert(n.clone(), change).is_some() {
                 return Err(Error::IncompatibleDiffs(format!(
                     "node {n:?} appears twice in one change set"
@@ -328,11 +402,14 @@ fn entries(d: &GraphDiff, directed: bool) -> Result<Entries> {
         }
     };
     let mut edges = EdgeEntries::new();
-    let mut put = |u: &Arc<str>, v: &Arc<str>, change| match edges.insert(ordered(u, v), change) {
-        None => Ok(()),
-        Some(_) => Err(Error::IncompatibleDiffs(format!(
-            "edge ({u:?}, {v:?}) appears twice in one change set"
-        ))),
+    let mut put = |u: &Arc<str>, v: &Arc<str>, change| {
+        ticker.tick();
+        match edges.insert(ordered(u, v), change) {
+            None => Ok(()),
+            Some(_) => Err(Error::IncompatibleDiffs(format!(
+                "edge ({u:?}, {v:?}) appears twice in one change set"
+            ))),
+        }
     };
     for (u, v, w) in &d.added_edges {
         put(u, v, (None, Some(*w)))?;
@@ -345,6 +422,7 @@ fn entries(d: &GraphDiff, directed: bool) -> Result<Entries> {
     }
     let mut node_attrs = BTreeMap::new();
     for (n, k, old, new) in &d.node_attr_changes {
+        ticker.tick();
         if node_attrs
             .insert((n.clone(), k.clone()), (old.clone(), new.clone()))
             .is_some()
@@ -356,7 +434,11 @@ fn entries(d: &GraphDiff, directed: bool) -> Result<Entries> {
     }
     let mut edge_attrs = BTreeMap::new();
     for (u, v, k, old, new) in &d.edge_attr_changes {
+        ticker.tick();
         let (a, b) = ordered(u, v);
+        if multigraph {
+            edges.remove(&(a.clone(), b.clone()));
+        }
         if edge_attrs
             .insert((a, b, k.clone()), (old.clone(), new.clone()))
             .is_some()
@@ -365,6 +447,11 @@ fn entries(d: &GraphDiff, directed: bool) -> Result<Entries> {
                 "attribute {k:?} of edge ({u:?}, {v:?}) appears twice in one change set"
             )));
         }
+    }
+    if multigraph && let Some((u, v)) = edges.keys().next() {
+        return Err(Error::IncompatibleDiffs(format!(
+            "edge ({u:?}, {v:?}) has no parallel edge change"
+        )));
     }
     Ok(Entries {
         nodes,
@@ -547,7 +634,9 @@ pub fn diff(old: &Snapshot, new: &Snapshot) -> Result<GraphDiff> {
 /// Structural diff `old → new` by comparing content, for snapshots of any lineages (for example
 /// a snapshot and a copy restored with [`Snapshot::from_bytes`]). Same output as [`diff`] for
 /// snapshots of one lineage, but `O(n log n + m)`: both versions are read in full instead of
-/// composing commit deltas. `RequiresMultigraph` / `RequiresSimpleGraph` if only `old` / only
+/// composing commit deltas. If either has attributes, add `O(m log(d + 1))` for edge
+/// attribute lookups at maximum degree `d`, plus the size of the attributes compared.
+/// `RequiresMultigraph` / `RequiresSimpleGraph` if only `old` / only
 /// `new` is a multigraph. `DirectednessMismatch` if one graph is directed and the other is
 /// not.
 ///

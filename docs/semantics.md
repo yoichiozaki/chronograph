@@ -350,8 +350,9 @@ scanning graphs (without a common ancestor, by comparing the contents); see
 
 `diff_by_content(old, new)` compares the contents of any two snapshots of the same graph kind,
 even from different lineages (for example a snapshot and its reloaded copy): it sorts their node
-IDs and merges the sorted node, edge and attribute lists, in `O(n log n + m)` plus the size of
-the attributes it compares. Within one lineage it equals `diff(old, new)`;
+IDs and merges the sorted node and edge lists in `O(n log n + m)`. If either snapshot has
+attributes, add `O(m log(d + 1))` for edge attribute lookups (`d` is the maximum degree)
+and the size of the attributes compared. Within one lineage it equals `diff(old, new)`;
 `GraphKindError` if one graph is directed and the other is not.
 
 ## Changes and merges
@@ -390,13 +391,19 @@ Change sets form an algebra over their *before* and *after* values, that is over
 transitions:
 
 - `d.inverse()` swaps them, and `diff(a, b).inverse() == diff(b, a)`.
-- `a.then(b, *, directed)` is the single transition equivalent to `a` followed by `b`. Wherever
+- `a.then(b, *, directed, multigraph=False)` is the single transition equivalent to `a` followed by `b`. Wherever
   both touch the same node, edge or attribute, `b` must start from the value `a` ends with
   (otherwise `InvalidValueError` names the element); entries that end where they started cancel.
   `directed` states how edges are keyed (`(v, u)` is the edge `(u, v)` when undirected).
   `diff(a, b).then(diff(b, c), directed=…) == diff(a, c)`, and whenever both
   `x.then(y).then(z)` and `x.then(y.then(z))` are defined they are equal. A cancelled entry no
   longer constrains what follows it, so the first can be defined when the second is not.
+- By default, multigraph changes must include all projected edge changes, as `diff` does.
+  If either input may omit them, use `multigraph=True` (Rust: `then_multigraph`) throughout
+  the composition. Each listed edge change must accompany a parallel-edge record change for
+  that pair. This mode composes the records and omits all projected edges from the result:
+  applying it recomputes them. The result therefore agrees with the direct diff on application,
+  not necessarily as a list of entries.
 
 These identities hold for applications that start from every entry's *before* value, such as
 `diff(a, b)` applied to `a`: then applying `d` and then `d.inverse()` restores the starting

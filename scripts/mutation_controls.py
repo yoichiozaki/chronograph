@@ -403,8 +403,8 @@ MUTATIONS = [
     Mutation(
         "change-set composition skips the boundary check",
         DIFF,
-        "                Some(state) if state.1 != before => {\n                    let what",
-        "                Some(state) if false && state.1 != before => {\n                    let what",
+        "if held != expected {",
+        "if false && held != expected {",
         "composition_rejects_mismatched_boundaries",
     ),
     Mutation(
