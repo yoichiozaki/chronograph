@@ -23,11 +23,11 @@ use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use super::sha384::Sha384;
 use super::term::{Quad, Term, write_iri, write_literal};
 use crate::cancel;
 use crate::error::{Error, Result};
 use crate::sha256::Sha256;
+use crate::sha512::sha384;
 
 /// The hash algorithm of RDFC-1.0.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -64,11 +64,7 @@ impl HashAlgorithm {
                 h.update(data);
                 h.finish().to_vec()
             }
-            HashAlgorithm::Sha384 => {
-                let mut h = Sha384::new();
-                h.update(data);
-                h.finish().to_vec()
-            }
+            HashAlgorithm::Sha384 => sha384(data).to_vec(),
         };
         let mut out = String::with_capacity(bytes.len() * 2);
         for b in bytes {

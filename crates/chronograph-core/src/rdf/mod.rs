@@ -88,7 +88,6 @@ pub(crate) mod lex;
 pub(crate) mod mapping;
 mod ntriples;
 mod rdfxml;
-mod sha384;
 mod term;
 mod turtle;
 mod view;

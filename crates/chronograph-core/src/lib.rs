@@ -106,6 +106,7 @@ mod resolve;
 mod rewrite;
 mod savepoint;
 mod sha256;
+mod sha512;
 pub mod shacl;
 mod slots;
 mod spans;
