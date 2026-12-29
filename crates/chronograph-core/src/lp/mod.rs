@@ -92,6 +92,12 @@ impl Relation {
             Relation::GreaterEqual => order != Ordering::Less,
         }
     }
+
+    /// Whether the multiplier of such a constraint can have this sign in a minimization: not positive
+    /// for `<=`, not negative for `>=`.
+    fn allows_dual(self, sign: Ordering) -> bool {
+        self == Relation::Equal || self.holds(sign)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -606,6 +612,18 @@ impl LinearProgram {
         let sum: Sum = self.costs.iter().zip(&x.numerators).collect();
         &sum.total() / &Rational::from(x.denominator.clone())
     }
+
+    /// `Aᵀ y` and `b · y`.
+    fn combined(&self, y: &[BigInt]) -> (Vec<Sum>, Rational) {
+        let mut columns = vec![Sum::new(); self.costs.len()];
+        for (row, y) in self.rows.iter().zip(y).filter(|(_, y)| !y.is_zero()) {
+            for (j, a) in row.coefficients.iter() {
+                columns[*j].add(a, y);
+            }
+        }
+        let right: Sum = self.rows.iter().map(|row| &row.rhs).zip(y).collect();
+        (columns, right.total())
+    }
 }
 
 /// The high bit of a `Var` distinguishes a constraint from a structural variable.
@@ -773,6 +791,9 @@ pub(crate) fn exact_outcome(exact: &mut Simplex<Rational>) -> Outcome {
     }
 }
 
+/// What a part of a certificate shows, or the first condition that it violates.
+type Checked<T> = std::result::Result<T, String>;
+
 impl LpSolution {
     /// Whether the program is optimal, infeasible or unbounded.
     pub fn status(&self) -> LpStatus {
@@ -829,178 +850,164 @@ impl LpSolution {
     /// status, [`Error::InvalidArgument`] naming the first failed condition otherwise.
     /// [`LinearProgram::solve`] calls it before returning.
     pub fn verify(&self, lp: &LinearProgram) -> Result<()> {
-        let fail = |what: String| -> Result<()> {
-            Err(Error::InvalidArgument(format!(
-                "linear program certificate rejected: {what}"
-            )))
-        };
-        let (n, m) = (lp.costs.len(), lp.rows.len());
         // Vectors are taken over one denominator, and conditions times that, so that the sums are sums
         // of integers.
+        let checked = match self.status {
+            LpStatus::Optimal => self.check_optimal(lp),
+            LpStatus::Infeasible => self.check_infeasible(lp),
+            LpStatus::Unbounded => self.check_unbounded(lp),
+        };
+        checked.map_err(|what| {
+            Error::InvalidArgument(format!("linear program certificate rejected: {what}"))
+        })
+    }
 
-        // How the left-hand sides at the values compare with the right-hand sides, or what is violated.
-        let feasible = |x: &Fractions| -> std::result::Result<Vec<Ordering>, String> {
-            for (j, v) in self.values.iter().enumerate() {
-                if lp.lower[j].as_ref().is_some_and(|l| v < l)
-                    || lp.upper[j].as_ref().is_some_and(|u| v > u)
-                {
-                    return Err(format!("variable {j} = {v} violates its bounds"));
-                }
-            }
-            let unit = Rational::from(x.denominator.clone());
-            let mut orders = Vec::with_capacity(m);
-            for (i, row) in lp.rows.iter().enumerate() {
-                let a = row.dot(&x.numerators);
-                let order = a.cmp(&(&row.rhs * &unit));
-                if !row.relation.holds(order) {
-                    let (a, relation) = (&a / &unit, row.relation.as_str());
-                    return Err(format!("constraint {i}: {a} {relation} {} fails", row.rhs));
-                }
-                orders.push(order);
-            }
-            Ok(orders)
-        };
-        // Whether a multiplier of row `i` has the sign of a minimization's dual: not positive for `<=`,
-        // not negative for `>=`.
-        let dual_sign_ok = |i: usize, sign: Ordering| {
-            let relation = lp.rows[i].relation;
-            relation == Relation::Equal || relation.holds(sign)
-        };
-        // `Aᵀ y` and `b · y`.
-        let combined = |y: &[BigInt]| -> (Vec<Sum>, Rational) {
-            let mut columns = vec![Sum::new(); n];
-            for (row, y) in lp.rows.iter().zip(y).filter(|(_, y)| !y.is_zero()) {
-                for (j, a) in row.coefficients.iter() {
-                    columns[*j].add(a, y);
-                }
-            }
-            let right: Sum = lp.rows.iter().map(|row| &row.rhs).zip(y).collect();
-            (columns, right.total())
-        };
-        match self.status {
-            LpStatus::Optimal => {
-                if self.values.len() != n || self.duals.len() != m || self.reduced_costs.len() != n
-                {
-                    return fail("wrong number of values".into());
-                }
-                let x = Fractions::new(self.values.iter());
-                let orders = match feasible(&x) {
-                    Ok(orders) => orders,
-                    Err(what) => return fail(what),
-                };
-                // The signs in a minimization: those of a maximization are the opposite ones.
-                let sense = |sign: Ordering| match lp.goal {
-                    Goal::Minimize => sign,
-                    Goal::Maximize => sign.reverse(),
-                };
-                for (i, y) in self.duals.iter().enumerate() {
-                    if !dual_sign_ok(i, sense(y.signum())) {
-                        return fail(format!("dual {i} has the wrong sign"));
-                    }
-                    if !y.is_zero() && orders[i] != Ordering::Equal {
-                        return fail(format!(
-                            "complementary slackness: constraint {i} has a nonzero dual but is not tight"
-                        ));
-                    }
-                }
-                let both = Fractions::new(self.duals.iter().chain(&self.reduced_costs));
-                let unit = Rational::from(both.denominator);
-                let (y, d) = both.numerators.split_at(m);
-                let (g, from_rows) = combined(y);
-                let mut from_bounds = Sum::new();
-                for (j, (d, g)) in d.iter().zip(g).enumerate() {
-                    let expected = &(&lp.costs[j] * &unit) - &g.total();
-                    if !expected.is_integer() || expected.numer() != d {
-                        return fail(format!("reduced cost {j} does not match the duals"));
-                    }
-                    let (bound, what) = match sense(d.signum()) {
-                        Ordering::Greater => (
-                            &lp.lower[j],
-                            "positive reduced cost but not at its lower bound",
-                        ),
-                        Ordering::Less => (
-                            &lp.upper[j],
-                            "negative reduced cost but not at its upper bound",
-                        ),
-                        Ordering::Equal => continue,
-                    };
-                    match bound {
-                        Some(b) if self.values[j] == *b => from_bounds.add(b, d),
-                        _ => return fail(format!("variable {j}: {what}")),
-                    }
-                }
-                let objective = lp.value_at(&x);
-                if self.objective.as_ref() != Some(&objective) {
-                    return fail("the objective value does not match the values".into());
-                }
-                if &objective * &unit != &from_rows + &from_bounds.total() {
-                    return fail(format!(
-                        "primal objective {objective} differs from the dual objective"
-                    ));
-                }
-                Ok(())
-            }
-            LpStatus::Infeasible => {
-                if self.duals.len() != m {
-                    return fail("wrong number of Farkas multipliers".into());
-                }
-                for (i, y) in self.duals.iter().enumerate() {
-                    if !dual_sign_ok(i, y.signum()) {
-                        return fail(format!("Farkas multiplier {i} has the wrong sign"));
-                    }
-                }
-                let y = Fractions::new(self.duals.iter());
-                let (g, rhs) = combined(&y.numerators);
-                let mut best = Rational::zero();
-                for (j, g) in g.into_iter().map(Sum::total).enumerate() {
-                    let bound = match g.signum() {
-                        Ordering::Greater => &lp.upper[j],
-                        Ordering::Less => &lp.lower[j],
-                        Ordering::Equal => continue,
-                    };
-                    let Some(bound) = bound else {
-                        return fail(format!("variable {j} is unbounded in the Farkas direction"));
-                    };
-                    best = &best + &(&g * bound);
-                }
-                if best >= rhs {
-                    let unit = Rational::from(y.denominator);
-                    let (best, rhs) = (&best / &unit, &rhs / &unit);
-                    return fail(format!(
-                        "the combination reaches {best} within the bounds, not below {rhs}"
-                    ));
-                }
-                Ok(())
-            }
-            LpStatus::Unbounded => {
-                if self.values.len() != n || self.ray.len() != n {
-                    return fail("wrong number of values".into());
-                }
-                if let Err(what) = feasible(&Fractions::new(self.values.iter())) {
-                    return fail(what);
-                }
-                for (j, r) in self.ray.iter().enumerate() {
-                    if (r.is_positive() && lp.upper[j].is_some())
-                        || (r.is_negative() && lp.lower[j].is_some())
-                    {
-                        return fail(format!("the ray leaves the bounds of variable {j}"));
-                    }
-                }
-                let ray = Fractions::new(self.ray.iter());
-                for (i, row) in lp.rows.iter().enumerate() {
-                    if !row.relation.holds(row.dot(&ray.numerators).signum()) {
-                        return fail(format!("the ray leaves constraint {i}"));
-                    }
-                }
-                let improving = match lp.goal {
-                    Goal::Minimize => Ordering::Less,
-                    Goal::Maximize => Ordering::Greater,
-                };
-                if lp.value_at(&ray).signum() != improving {
-                    return fail("the ray does not improve the objective".into());
-                }
-                Ok(())
+    /// Whether the values, which `x` has over one denominator, are feasible: how the left-hand sides
+    /// compare with the right-hand sides, or what is violated.
+    fn check_values(&self, lp: &LinearProgram, x: &Fractions) -> Checked<Vec<Ordering>> {
+        for (j, v) in self.values.iter().enumerate() {
+            if lp.lower[j].as_ref().is_some_and(|l| v < l)
+                || lp.upper[j].as_ref().is_some_and(|u| v > u)
+            {
+                return Err(format!("variable {j} = {v} violates its bounds"));
             }
         }
+        let unit = Rational::from(x.denominator.clone());
+        let mut orders = Vec::with_capacity(lp.rows.len());
+        for (i, row) in lp.rows.iter().enumerate() {
+            let a = row.dot(&x.numerators);
+            let order = a.cmp(&(&row.rhs * &unit));
+            if !row.relation.holds(order) {
+                let (a, relation) = (&a / &unit, row.relation.as_str());
+                return Err(format!("constraint {i}: {a} {relation} {} fails", row.rhs));
+            }
+            orders.push(order);
+        }
+        Ok(orders)
+    }
+
+    /// The values are feasible, the duals too, and both have the same objective value.
+    fn check_optimal(&self, lp: &LinearProgram) -> Checked<()> {
+        let (n, m) = (lp.costs.len(), lp.rows.len());
+        if self.values.len() != n || self.duals.len() != m || self.reduced_costs.len() != n {
+            return Err("wrong number of values".into());
+        }
+        let x = Fractions::new(self.values.iter());
+        let orders = self.check_values(lp, &x)?;
+        // The signs in a minimization: those of a maximization are the opposite ones.
+        let sense = |sign: Ordering| match lp.goal {
+            Goal::Minimize => sign,
+            Goal::Maximize => sign.reverse(),
+        };
+        for (i, y) in self.duals.iter().enumerate() {
+            if !lp.rows[i].relation.allows_dual(sense(y.signum())) {
+                return Err(format!("dual {i} has the wrong sign"));
+            }
+            if !y.is_zero() && orders[i] != Ordering::Equal {
+                return Err(format!(
+                    "complementary slackness: constraint {i} has a nonzero dual but is not tight"
+                ));
+            }
+        }
+        let both = Fractions::new(self.duals.iter().chain(&self.reduced_costs));
+        let unit = Rational::from(both.denominator);
+        let (y, d) = both.numerators.split_at(m);
+        let (g, from_rows) = lp.combined(y);
+        let mut from_bounds = Sum::new();
+        for (j, (d, g)) in d.iter().zip(g).enumerate() {
+            let expected = &(&lp.costs[j] * &unit) - &g.total();
+            if !expected.is_integer() || expected.numer() != d {
+                return Err(format!("reduced cost {j} does not match the duals"));
+            }
+            let (bound, what) = match sense(d.signum()) {
+                Ordering::Greater => (
+                    &lp.lower[j],
+                    "positive reduced cost but not at its lower bound",
+                ),
+                Ordering::Less => (
+                    &lp.upper[j],
+                    "negative reduced cost but not at its upper bound",
+                ),
+                Ordering::Equal => continue,
+            };
+            match bound {
+                Some(b) if self.values[j] == *b => from_bounds.add(b, d),
+                _ => return Err(format!("variable {j}: {what}")),
+            }
+        }
+        let objective = lp.value_at(&x);
+        if self.objective.as_ref() != Some(&objective) {
+            return Err("the objective value does not match the values".into());
+        }
+        if &objective * &unit != &from_rows + &from_bounds.total() {
+            return Err(format!(
+                "primal objective {objective} differs from the dual objective"
+            ));
+        }
+        Ok(())
+    }
+
+    /// The Farkas multipliers combine the constraints to one that no point within the bounds satisfies.
+    fn check_infeasible(&self, lp: &LinearProgram) -> Checked<()> {
+        if self.duals.len() != lp.rows.len() {
+            return Err("wrong number of Farkas multipliers".into());
+        }
+        for (i, y) in self.duals.iter().enumerate() {
+            if !lp.rows[i].relation.allows_dual(y.signum()) {
+                return Err(format!("Farkas multiplier {i} has the wrong sign"));
+            }
+        }
+        let y = Fractions::new(self.duals.iter());
+        let (g, rhs) = lp.combined(&y.numerators);
+        let mut best = Rational::zero();
+        for (j, g) in g.into_iter().map(Sum::total).enumerate() {
+            let bound = match g.signum() {
+                Ordering::Greater => &lp.upper[j],
+                Ordering::Less => &lp.lower[j],
+                Ordering::Equal => continue,
+            };
+            let Some(bound) = bound else {
+                return Err(format!("variable {j} is unbounded in the Farkas direction"));
+            };
+            best = &best + &(&g * bound);
+        }
+        if best >= rhs {
+            let unit = Rational::from(y.denominator);
+            let (best, rhs) = (&best / &unit, &rhs / &unit);
+            return Err(format!(
+                "the combination reaches {best} within the bounds, not below {rhs}"
+            ));
+        }
+        Ok(())
+    }
+
+    /// The values are feasible, and the ray improves the objective without an end.
+    fn check_unbounded(&self, lp: &LinearProgram) -> Checked<()> {
+        let n = lp.costs.len();
+        if self.values.len() != n || self.ray.len() != n {
+            return Err("wrong number of values".into());
+        }
+        self.check_values(lp, &Fractions::new(self.values.iter()))?;
+        for (j, r) in self.ray.iter().enumerate() {
+            if (r.is_positive() && lp.upper[j].is_some())
+                || (r.is_negative() && lp.lower[j].is_some())
+            {
+                return Err(format!("the ray leaves the bounds of variable {j}"));
+            }
+        }
+        let ray = Fractions::new(self.ray.iter());
+        for (i, row) in lp.rows.iter().enumerate() {
+            if !row.relation.holds(row.dot(&ray.numerators).signum()) {
+                return Err(format!("the ray leaves constraint {i}"));
+            }
+        }
+        let improving = match lp.goal {
+            Goal::Minimize => Ordering::Less,
+            Goal::Maximize => Ordering::Greater,
+        };
+        if lp.value_at(&ray).signum() != improving {
+            return Err("the ray does not improve the objective".into());
+        }
+        Ok(())
     }
 }

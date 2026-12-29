@@ -427,6 +427,14 @@ struct Origin {
     sinks: Vec<usize>,
 }
 
+impl Origin {
+    /// Every commodity with its sink.
+    fn pairs(&self) -> impl Iterator<Item = (usize, usize)> {
+        let commodities = self.commodities.iter().copied();
+        commodities.zip(self.sinks.iter().copied())
+    }
+}
+
 /// Path lengths.
 trait Length: Clone + Send + Sync {
     fn zero() -> Self;
@@ -787,7 +795,7 @@ impl<'p, 'a> Master<'p, 'a> {
                     Tree::search(net, origin.source, &origin.sinks, &len)
                 });
                 for (origin, tree) in batch.iter().zip(&trees) {
-                    for (&commodity, &t) in origin.commodities.iter().zip(&origin.sinks) {
+                    for (commodity, t) in origin.pairs() {
                         let Some(&length) = tree.length(t) else {
                             continue;
                         };
@@ -986,13 +994,13 @@ impl<'p, 'a> Master<'p, 'a> {
         let (p, net) = (self.p, &self.p.net);
         let found = p.for_origins(&self.origins, |origin| {
             let tree = Tree::search(net, origin.source, &origin.sinks, len);
-            let sinks = origin.commodities.iter().zip(&origin.sinks);
-            sinks
-                .filter(|&(&k, &t)| {
+            let pairs = origin.pairs();
+            pairs
+                .filter(|&(k, t)| {
                     let length = tree.length(t);
                     length.is_some_and(|l| l.order(&limit[k]) == Ordering::Less)
                 })
-                .map(|(&k, &t)| (k, tree.path(net, t)))
+                .map(|(k, t)| (k, tree.path(net, t)))
                 .collect::<Vec<_>>()
         });
         let mut new = 0;
