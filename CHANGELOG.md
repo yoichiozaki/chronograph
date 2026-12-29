@@ -1143,6 +1143,12 @@ Versioned knowledge graphs, live queries and exact optimization
   `examples/constellation.py` a city has a distance to itself and to its antipode, and storms count the cities that were cut
   off before. The playground does not animate if reduced motion is asked for (#775). On the page *Side by side*, a slider goes
   through the roads by keyboard, and nothing moves before somebody asks for it if reduced motion is wanted (#834).
+- **Readers of RDF say what they leave out**: JSON-LD and RDF/XML give no triple for some of what a document says, for example for a
+  name without a context. `rdf.parse`, `parse_dataset`, `load_into`, `append_into` and `canonicalize` take `dropped=`: a function
+  that gets each omission with its reason and position, or `"error"`. The command line warns. In WebAssembly `"dropped": "collect"`
+  (#843).
+- **WebAssembly has the indexes of the structure**: strong components, triangles, core numbers, maximum flows, minimum spanning
+  forests and dominator trees follow the versions (`index`, `index_at`, `index_read`), and `run` has `min_cost_flow` (#831).
 - **SPARQL updates take parameters**: `sparql.update(graph, text, params)` binds them in every operation, also in `INSERT DATA`
   and `DELETE DATA` and as names of graphs, so nobody has to quote values. In Rust `UpdateOptions::bindings` (#841). `YEAR`,
   `MONTH`, `DAY`, `TZ` and `TIMEZONE` answer for an `xsd:date`, too, and dates and times can be cast into each other; the
@@ -1150,6 +1156,12 @@ Versioned knowledge graphs, live queries and exact optimization
 - **Ontology Studio**: the engine runs in a worker, so a long computation can be stopped, and the history is restored. SPARQL
   queries can be watched like those in Cypher, *Over time* shows since when and until when each row of an answer was there, and
   documents in all six formats can be imported and exported (#833).
+- **Static algorithms, second check**: without `top_nodes`, the smallest node of each component is on top in
+  `hopcroft_karp_matching` and `bipartite_vertex_cover`, as in `bipartite_sets`. `circulant_graph` takes any integer as an offset.
+  `minimum_node_cut(s, a, a)` says that the nodes must differ. `adamic_adar_index` raises `InvalidValueError` for a pair `(u, u)`
+  if `u` has a neighbor of degree 1, and gave `inf`. Empty sums are `0.0` and not `-0.0`. `simrank_similarity` needs memory for the
+  nodes with edges only. `center` and `periphery` need fewer searches. `find_cliques`, `all_simple_paths` and
+  `all_shortest_paths` raise `LimitExceededError` when there is no memory for the next answer (#827).
 - **SPARQL, second check**: `DELETE WHERE` keeps the condition of an empty `GRAPH` block. A long string ends at the first three
   quotes. A named graph exists if it has a triple, not if some edge has its name. The arguments of an unknown function are
   checked for variables that are not grouped, and the variables of a `SERVICE SILENT` stay in scope. `EXISTS` makes no triple
