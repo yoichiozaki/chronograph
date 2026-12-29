@@ -487,17 +487,21 @@ fn _rdf_parse_quads<'py>(
 /// The prefixes that a document declares, with their namespaces resolved, by name. The first declaration of a
 /// name counts, and what Turtle does not allow is left out.
 #[pyfunction]
-#[pyo3(signature = (data, format, base=None))]
+#[pyo3(signature = (data, format, base=None, ld=None))]
 fn _rdf_prefixes(
     py: Python<'_>,
     data: &Bound<'_, PyAny>,
     format: &str,
     base: Option<String>,
+    ld: Option<JsonLdRead>,
 ) -> PyResult<Vec<(String, String)>> {
     let document = Document::new(py, data, format)?;
     let found = py
         .compute(|| {
-            document.read(|text, format| rdf::declared_prefixes(text, format, base.as_deref()))
+            document.read(|text, format| match jsonld(format, ld)? {
+                Some(ld) => ld.declared_prefixes(text, base.as_deref()),
+                None => rdf::declared_prefixes(text, format, base.as_deref()),
+            })
         })?
         .map_err(rdf_err)?;
     let owned = |(prefix, namespace): (&str, &str)| (prefix.to_owned(), namespace.to_owned());

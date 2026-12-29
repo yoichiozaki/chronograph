@@ -593,8 +593,8 @@ class ShaclApiTests(unittest.TestCase):
         }
         named = json.dumps({"@context": "../shapes", **body})
         url, base = "http://example.org/shapes", "http://example.org/a/b"
-        turtle = '''@prefix sh: <http://www.w3.org/ns/shacl#> . @prefix ex: <http://example.org/> .
-            ex:S sh:targetClass ex:P ; sh:property _:p . _:p sh:path ex:says ; sh:hasValue "x"@ar .'''
+        turtle = """@prefix sh: <http://www.w3.org/ns/shacl#> . @prefix ex: <http://example.org/> .
+            ex:S sh:targetClass ex:P ; sh:property _:p . _:p sh:path ex:says ; sh:hasValue "x"@ar ."""
         expected = shacl.validator(data, shacl.Shapes(turtle)).results
         self.assertEqual([r.focus_node for r in expected], ["http://example.org/a"])
         with tempfile.TemporaryDirectory() as directory:

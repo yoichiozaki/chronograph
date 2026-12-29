@@ -102,7 +102,8 @@ lines, and JSON has none.) The options `--ours`, `--theirs` and
 
 **Shapes.** What two branches do can also be wrong together only: two addresses where one is allowed, or a link to
 something whose type has changed. With `--shapes`, the command validates the merge with [SHACL](shacl.md), and a
-violation that neither side had is a conflict as well:
+violation that neither side had is a conflict as well (for snapshot files too, if the merged graph holds RDF;
+if it does not, the option is an error):
 
 ```sh
 git config merge.chronograph.driver "python -m chronograph merge --shapes shapes.ttl --path=%P %A %O %B"
@@ -139,7 +140,29 @@ If they have changed the same lines, `merge` mostly has to write the whole graph
 Try `python -m chronograph text --context zoo.jsonld` to see how that file would look after such a rewrite.
 Without a common context (for example, an array of nodes with their own contexts), both commands write
 expanded JSON-LD. If the context itself needs `--base`, the writer puts that IRI first in the context
-as `@base`. Neither command fetches contexts from the network.
+as `@base`.
+
+**Contexts that are somewhere else.** Nothing is fetched from the network. If a file names its context by a URL,
+say where the document is, with `--contexts URL=FILE`, once for each URL, those that the contexts name
+themselves included. The last `=` ends the URL. A context that the files need and do not name is given with
+`--expand-context FILE`; they have it before their own. Both are what [`rdf.parse`](rdf.md) calls `contexts` and
+`expand_context`. They count for all JSON-LD that the command reads, for `--shapes` too, and it is an error if
+there is none. So `*.jsonld` has a driver of its own in Git:
+
+```sh
+git config diff.chronograph-jsonld.textconv "python -m chronograph text --contexts https://zoo.example/terms=contexts/terms.json"
+git config merge.chronograph-jsonld.driver "python -m chronograph merge --contexts https://zoo.example/terms=contexts/terms.json --path=%P %A %O %B"
+```
+
+```text
+*.jsonld merge=chronograph-jsonld diff=chronograph-jsonld
+```
+
+Git runs both in the top directory of the working tree, so `contexts/terms.json` can be a file of the repository.
+It is read as it is there, for old versions too; after a change of it, remove the texts that Git has kept
+(`git update-ref -d refs/notes/textconv/chronograph-jsonld`). In the driver of a merge, `%` in a URL is written
+`%%`. A file that is written anew names its context as before. With `--expand-context`, that context is not
+written into the file, so `text --context` and `merge` give a document that needs the option again.
 
 Keeping the context does not keep the layout. We tried the W3C `compact/*-out.jsonld` files with a top-level
 `@context` and a top-level HTTP(S) `@id` that names a subject, readable without a base or dropped statements. Each
@@ -162,8 +185,9 @@ is acceptable. For hand-edited files we recommend only the diff, as above.
 | `diff OLD NEW` | Prints the lines of `text` that only one of the two files has. |
 | `merge [-p] [--ours \| --theirs \| --union] [--shapes FILE] [--path NAME] CURRENT BASE OTHER` | Merges what `OTHER` has changed since `BASE` into `CURRENT`, or prints the result with `-p`. The exit status is the number of conflicts, at most 127, and 129 if the command failed. `--path` is the name for messages and for the format, as Git gives the command files with other names. |
 
-All of them take `--format` for files whose names do not tell their format, and `--base` for the IRI against
-which relative IRIs are resolved. The tests run them with a real repository of Git
+All of them take `--format` for files whose names do not tell their format, `--base` for the IRI against
+which relative IRIs are resolved, and `--contexts URL=FILE` and `--expand-context FILE` for
+[JSON-LD](#json-ld). The tests run them with a real repository of Git
 (`tests/python/test_files.py`).
 
 ## Limits

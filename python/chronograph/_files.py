@@ -14,7 +14,7 @@ import sys
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from pathlib import Path, PurePath
-from typing import Literal, NamedTuple
+from typing import Any, Literal, NamedTuple
 
 import chronograph as cg
 from chronograph import _layout, rdf, shacl
@@ -52,6 +52,39 @@ def read(path: str, name: str | None = None, format: str | None = None) -> Docum
     return Document(name, data, found)
 
 
+def jsonld_options(contexts: Iterable[str], expand_context: str | None, base: str | None) -> dict[str, Any]:
+    """The options for JSON-LD of :func:`chronograph.rdf.parse`: ``contexts`` from ``URL=FILE``, and
+    ``expand_context`` from the name of a file. What is wrong with them is an error here already, because a document
+    that cannot be read is taken for one that is no graph."""
+
+    def text(path: str) -> tuple[str, object]:
+        try:
+            content = Path(path).read_bytes().decode("utf-8-sig")
+            return content, json.loads(content)
+        except (ValueError, RecursionError) as exc:
+            raise cg.InvalidValueError(f"{path}: {exc}") from exc
+
+    found: dict[str, str] = {}
+    for given in contexts:
+        url, _, path = given.rpartition("=")
+        if not url or not path:
+            raise cg.InvalidValueError(f"--contexts takes URL=FILE, not {given!r}")
+        rdf.iri(url)
+        if url in found:
+            raise cg.InvalidValueError(f"--contexts has {url} twice")
+        found[url], value = text(path)
+        if not isinstance(value, dict) or "@context" not in value:
+            raise cg.InvalidValueError(f"{path}: a document with a JSON-LD context is an object with @context")
+    options: dict[str, Any] = {"contexts": found}
+    if expand_context is not None:
+        options["expand_context"], _ = text(expand_context)
+        try:
+            rdf.parse_dataset("{}", "jsonld", base=base, **options)
+        except cg.ChronographError as exc:
+            raise cg.InvalidValueError(f"{expand_context}: {exc}") from exc
+    return options
+
+
 def _graph(document: Document, base: str | None, root: cg.Snapshot | None = None) -> cg.Snapshot:
     """The graph in a document: a version of its own, or one that comes after ``root``, with which it can be
     compared and merged then."""
@@ -67,6 +100,7 @@ def _graph(document: Document, base: str | None, root: cg.Snapshot | None = None
                 "nquads" if empty else document.format,
                 base=base,
                 dropped=reports.append,
+                **({} if empty else document.options),
             )
             if reports:
                 first = reports[0]
@@ -178,7 +212,7 @@ def merge(
     """``ours`` with what ``theirs`` has changed since ``base``. What is in conflict is as in ``ours``, unless
     ``favor`` says otherwise: then it is no conflict."""
     if ours.format == _SNAPSHOT or theirs.format == _SNAPSHOT:
-        return _merge_snapshots(ours, base, theirs, favor)
+        return _merge_snapshots(ours, base, theirs, favor, shapes)
     known = prefixes(ours, theirs, base, base=iri)
     root = _graph(base, iri)
     left, right = _graph(ours, iri, root), _graph(theirs, iri, root)
@@ -225,7 +259,9 @@ def merge_lines(ours: Document, base: Document, theirs: Document) -> Merged | No
     return None if lines is None else Merged(*lines)
 
 
-def _merge_snapshots(ours: Document, base: Document, theirs: Document, favor: Favor | None) -> Merged:
+def _merge_snapshots(
+    ours: Document, base: Document, theirs: Document, favor: Favor | None, shapes: shacl.Shapes | None
+) -> Merged:
     if favor == "union":
         raise cg.InvalidValueError("--union is for RDF, where a property can have several values")
     kind = _graph(ours, None)
@@ -242,6 +278,16 @@ def _merge_snapshots(ours: Document, base: Document, theirs: Document, favor: Fa
         return "theirs" if favor == "theirs" else "ours"
 
     merged = cg.merge(left, right, kind.message, timestamp=kind.timestamp, resolve=settle)
+    if shapes is not None:
+        try:
+            rdf.quads(merged)
+            for node in merged.nodes():
+                rdf.term(node)
+        except cg.ChronographError as exc:
+            raise cg.InvalidValueError(
+                f"--shapes is for RDF, and the merged graph holds something else: {exc}"
+            ) from exc
+        conflicts += _violations(shapes, left, right, merged, lambda node: _shown(node, rdf.PREFIXES))
     return Merged(merged.to_bytes(), conflicts)
 
 

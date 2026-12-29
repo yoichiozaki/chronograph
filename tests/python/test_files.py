@@ -399,6 +399,80 @@ class Files(unittest.TestCase):
         )
         self.assertEqual(merged(wrong, wrong, ours, shapes=shapes)[1], [])
 
+        # The same shapes in JSON-LD, whose context is somewhere else, and for snapshot files.
+        files = [self.write(f"{n}.ttl", text) for n, text in enumerate((ours, ZOO, theirs))]
+        turtle = self.write(
+            "shapes.ttl",
+            """@prefix sh: <http://www.w3.org/ns/shacl#> . @prefix ex: <http://ex/> .
+            ex:Animal sh:targetClass ex:Tiger ; sh:property ex:Home . ex:Home sh:path ex:livesIn ; sh:maxCount 1 .""",
+        )
+        terms = {
+            "@vocab": shacl.SH,
+            **{name: {"@type": "@id"} for name in ("targetClass", "property", "path")},
+        }
+        named = {
+            "@context": "http://ex/shapes",
+            "@id": "http://ex/Animal",
+            "targetClass": "http://ex/Tiger",
+            "property": {"@id": "http://ex/Home", "path": "http://ex/livesIn", "maxCount": 1},
+        }
+        there = f"http://ex/shapes={self.write('terms.json', json.dumps({'@context': terms}))}"
+        json_ld = self.write("shapes.jsonld", json.dumps(named))
+        text, message = run("merge", "-p", "--shapes", turtle, *files, status=1)
+        self.assertIn("ex:tina ex:livesIn: MaxCount (shape ex:Home)", message)
+        self.assertEqual(
+            run("merge", "-p", "--shapes", json_ld, "--contexts", there, *files, status=1), (text, message)
+        )
+        _, failure = run("merge", "-p", "--shapes", json_ld, *files, status=129)
+        self.assertIn("loading remote context failed", failure)
+
+    def test_shapes_check_the_merge_of_snapshot_files_that_hold_rdf(self) -> None:
+        """What they find is what they find in the same graphs as Turtle."""
+        shapes = self.write(
+            "shapes.ttl",
+            """@prefix sh: <http://www.w3.org/ns/shacl#> . @prefix ex: <http://ex/> .
+            ex:Animal sh:targetClass ex:Tiger ; sh:property ex:Home . ex:Home sh:path ex:livesIn ; sh:maxCount 1 .""",
+        )
+        rng, statuses = random.Random(849), set()
+        base = HEAD + "".join(f"ex:t{n} a ex:Tiger .\n" for n in range(3))
+        for _ in range(8):
+            homes = [
+                "".join(f"ex:t{n} ex:livesIn ex:{rng.choice('ab')} .\n" for n in range(3) if rng.random() < 0.6)
+                for _ in range(2)
+            ]
+            versions = [base + homes[0], base, base + homes[1]]
+            turtle = [self.write(f"{n}.ttl", text) for n, text in enumerate(versions)]
+            files = [self.write(f"{n}.chrono", rdf.parse(text, "turtle").to_bytes()) for n, text in enumerate(versions)]
+            options = ["-p", "--shapes", str(shapes), *map(str, turtle)]
+            with (
+                contextlib.redirect_stderr(io.StringIO()) as expected,
+                mock.patch.object(__main__, "_print"),
+            ):
+                status = __main__.main(["merge", *options])
+            statuses.add(status)
+            _, message = run("merge", "--shapes", shapes, *files, status=status)
+
+            def found(text: str) -> list[str]:
+                text = text.replace("<http://ex/", "ex:").replace(">", "")
+                return sorted(line.partition(": conflict: ")[2] for line in text.splitlines() if "conflict: " in line)
+
+            self.assertEqual(found(message), found(expected.getvalue()))
+            merged_text, _ = _files.merge(*map(document, versions))
+            self.assertEqual(rdf.canonicalize(cg.load(files[0])), rdf.canonicalize(merged_text, "turtle"))
+        self.assertLessEqual({0, 1}, statuses)
+
+    def test_shapes_and_snapshot_files_that_hold_no_rdf(self) -> None:
+        shapes = self.write("shapes.ttl", "")
+        for kind, name in (({}, "http://ex/a"), ({"directed": True, "multigraph": True}, "a")):
+            g = cg.Graph(**kind)
+            g.add_node(name)
+            path = self.write("a.chrono", g.commit().to_bytes())
+            before = path.read_bytes()
+            _, message = run("merge", "--shapes", shapes, path, path, path, status=129)
+            self.assertIn("error: --shapes is for RDF, and the merged graph holds something else: ", message)
+            self.assertEqual(path.read_bytes(), before)
+            run("merge", path, path, path)
+
     def test_every_merge_says_what_the_merge_of_the_graphs_says(self) -> None:
         """Random edits of random layouts: the text that comes out has the triples of the three-way rule."""
         rng = random.Random(7)
@@ -653,6 +727,91 @@ class Files(unittest.TestCase):
         text, _ = run("text", "--context", "--base", "https://zoo/", path)
         self.assertEqual(rdf.canonicalize(text, "jsonld"), '<https://zoo/leo> <https://zoo/name> "Leo" .\n')
 
+    def test_json_ld_whose_context_is_in_another_file(self) -> None:
+        """The same as with the context in the document."""
+        terms = {"zoo": "http://zoo/", "name": "zoo:name", "near": {"@id": "zoo:near", "@type": "@id"}}
+        url = "http://zoo/terms?v=1"
+        remote = f"{url}={self.write('terms.json', json.dumps({'@context': terms}))}"
+        initial = self.write("initial.json", json.dumps(terms))
+        base_body = {"@id": "zoo:leo", "name": "Leo"}
+        bodies = (base_body | {"near": "zoo:tina"}, base_body, base_body | {"zoo:age": "7"})
+        named: dict[str, object] = {"@context": url}
+        for own, given in (
+            (named, ["--contexts", remote]),
+            ({}, ["--expand-context", initial]),
+            (named, ["--contexts", remote, "--expand-context", initial]),
+            ({"@context": [url, {"née": "zoo:née"}]}, ["--contexts", remote]),
+            ({"@context": {"née": "zoo:née"}}, ["--expand-context", initial]),
+            # An initial context that the document takes back.
+            ({"@context": [None, url]}, ["--contexts", remote, "--expand-context", initial]),
+        ):
+            with self.subTest(own, given=given):
+                files, inline = [], []
+                for name, body in zip(("ours", "base", "theirs"), bodies, strict=True):
+                    files.append(self.write(f"{name}.jsonld", json.dumps(own | body, ensure_ascii=False)))
+                    inline.append(self.write(f"{name}-inline.jsonld", json.dumps({"@context": terms} | body)))
+                for style in ([], ["--compact"]):
+                    expected = run("text", *style, inline[0])
+                    self.assertEqual(run("text", *style, *given, files[0]), expected)
+                self.assertEqual(
+                    run("diff", *given, files[1], files[2], status=1), run("diff", inline[1], inline[2], status=1)
+                )
+                self.assertEqual(json.loads(run("text", "--context", *given, files[0])[0]), own | bodies[0])
+                # Everything is on one line, so the graph is written anew.
+                _, message = run("merge", *given, *files)
+                self.assertIn("written anew", message)
+                run("merge", *inline)
+                self.assertEqual(json.loads(files[0].read_bytes()), own | bodies[0] | bodies[2])
+                self.assertEqual(run("text", *given, files[0]), run("text", inline[0]))
+
+        # Without them, a diff fails. A file of another kind may stand beside the JSON-LD.
+        path = self.write("zoo.jsonld", json.dumps(named | base_body))
+        turtle = self.write("zoo.ttl", '<http://zoo/leo> <http://zoo/name> "Leo" .')
+        self.assertEqual(run("diff", "--contexts", remote, turtle, path), ("", ""))
+        self.assertIn("loading remote context failed", run("diff", turtle, path, status=2)[1])
+
+    def test_relative_contexts_need_the_base(self) -> None:
+        terms = self.write("terms.json", '{"@context":{"@vocab":"http://zoo/"}}')
+        path = self.write("leo.jsonld", '{"@context":"../terms","@id":"leo","name":"Leo"}')
+        given = ["--base", "http://zoo/cats/", "--contexts", f"http://zoo/terms={terms}"]
+        expected = '<http://zoo/cats/leo> <http://zoo/name> "Leo" .'
+        self.assertEqual(run("text", *given, path), (expected + "\n", ""))
+        text, _ = run("text", "--context", *given, path)
+        contexts = {"http://zoo/terms": terms.read_text(encoding="utf-8")}
+        self.assertEqual(rdf.canonicalize(text, "jsonld", contexts=contexts), expected + "\n")
+        initial = self.write("initial.json", '{"@vocab": "../"}')
+        path = self.write("leo.jsonld", '{"@id":"leo","name":"Leo"}')
+        given = ["--base", "http://zoo/cats/", "--expand-context", initial]
+        self.assertEqual(json.loads(run("text", "--context", *given, path)[0]), {"@id": "leo", "name": "Leo"})
+
+    def test_wrong_options_for_json_ld_stop_the_command(self) -> None:
+        """Also where a file that is no graph would not."""
+        path = self.write("zoo.jsonld", '{"@context":"http://zoo/terms","@id":"http://zoo/leo","name":"Leo"}')
+        terms = self.write("terms.json", '{"@context":{"name":"http://zoo/name"}}')
+        there = f"http://zoo/terms={terms}"
+        broken, other = self.write("broken.json", "{"), self.write("other.json", '{"name":"http://zoo/name"}')
+        wrong = self.write("wrong.json", '{"name":5}')
+        for given, why in (
+            (["--contexts", "terms.json"], "--contexts takes URL=FILE, not 'terms.json'"),
+            (["--contexts", f"terms={terms}"], "terms"),
+            (["--contexts", there, "--contexts", there], "--contexts has http://zoo/terms twice"),
+            (["--contexts", "http://zoo/terms=missing.json"], "missing.json"),
+            (["--contexts", f"http://zoo/terms={broken}"], "broken.json: "),
+            (["--contexts", f"http://zoo/terms={other}"], "other.json: a document with a JSON-LD context"),
+            (["--expand-context", str(broken)], "broken.json: "),
+            (["--expand-context", str(wrong)], "wrong.json: RDF syntax error"),
+        ):
+            for command, status in ((["text", path], 2), (["merge", path, path, path], 129)):
+                with self.subTest(given, command=command[0]):
+                    out, message = run(command[0], *given, *command[1:], status=status)
+                    self.assertEqual((out, message[:7]), ("", "error: "))
+                    self.assertIn(why, message)
+        # They are for no file here.
+        zoo, message = self.write("zoo.ttl", ZOO), "error: --contexts and --expand-context are for JSON-LD files\n"
+        self.assertEqual(run("text", "--contexts", there, zoo, status=2)[1], message)
+        self.assertEqual(run("diff", "--expand-context", terms, zoo, zoo, status=2)[1], message)
+        self.assertEqual(run("merge", "--contexts", there, zoo, zoo, zoo, status=129)[1], message)
+
     def test_files_that_are_no_graphs_are_merged_by_lines(self) -> None:
         broken = ZOO.replace("ex:tina a", "ex:tina a a")
         files = [
@@ -823,6 +982,36 @@ class Git(unittest.TestCase):
         self.assertEqual(
             {*rdf.triples(merged_text)},
             {*rdf.triples(rdf.parse(ours, "turtle"))} | {*rdf.triples(rdf.parse(theirs, "turtle"))},
+        )
+
+    def test_json_ld_whose_context_is_a_file_of_the_repository(self) -> None:
+        guide = (Path(__file__).parents[2] / "docs" / "git.md").read_text(encoding="utf-8")
+        blocks = guide.partition("**Contexts that are somewhere else.**")[2].split("```")
+        for line in blocks[1].partition("\n")[2].splitlines():
+            _, _, name, value = shlex.split(line)
+            self.git("config", name, value.replace("python ", f'"{Path(sys.executable).as_posix()}" ', 1))
+        (self.directory / ".git" / "info" / "attributes").write_text(blocks[3].partition("\n")[2])
+        (self.directory / "contexts").mkdir()
+        (self.directory / "contexts" / "terms.json").write_text('{"@context":{"@vocab":"http://zoo/"}}')
+        animals = self.directory / "animals"
+        animals.mkdir()
+
+        def commit(**said: str) -> None:
+            leo = {"@context": "https://zoo.example/terms", "@id": "http://zoo/leo", **said}
+            (animals / "leo.jsonld").write_text(json.dumps(leo) + "\n")
+            self.git("add", ".")
+            self.git("commit", "-q", "-m", "x")
+
+        commit(name="Leo")
+        self.git("switch", "-q", "-c", "other")
+        commit(name="Leo", age="7")
+        self.git("switch", "-q", "main")
+        commit(name="Leopold")
+        self.assertIn('\n-<http://zoo/leo> <http://zoo/name> "Leo" .\n', self.git("-C", "animals", "diff", "HEAD~"))
+        self.git("-C", "animals", "merge", "-q", "--no-edit", "other")
+        self.assertEqual(
+            json.loads((animals / "leo.jsonld").read_bytes()),
+            {"@context": "https://zoo.example/terms", "@id": "http://zoo/leo", "name": "Leopold", "age": "7"},
         )
 
     def test_a_name_that_begins_with_a_hyphen(self) -> None:
