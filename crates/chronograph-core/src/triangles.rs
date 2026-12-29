@@ -6,7 +6,7 @@
 //! from the endpoint of smaller `(adjacency length, ID)` (a loop counts once) to the
 //! larger one (one pass over the adjacency builds these forward lists), and each triangle is
 //! found once from its smallest vertex by intersecting forward lists, which hold at most
-//! `√(2m)` entries each: `O(bound + m^{3/2})`, `O(bound + m)` on a star, plus ID ranking.
+//! `√(2m)` entries each: `O(n + m^{3/2})`, `O(n + m)` on a star, plus ID ranking.
 //!
 //! Advancing to a descendant processes the changed edges one at a time, each against the graph
 //! "previous version, minus the removals processed so far, plus the insertions processed so

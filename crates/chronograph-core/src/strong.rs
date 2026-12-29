@@ -472,7 +472,7 @@ trait Marks {
     fn insert(&mut self, h: Handle, mark: Mark);
 }
 
-/// Marks in a dense array (whole-graph scans).
+/// Marks in an array (whole-graph scans).
 struct DenseMarks<S>(PerNode<S, Vec<Mark>>);
 
 impl<S: Slots> Marks for DenseMarks<S> {
