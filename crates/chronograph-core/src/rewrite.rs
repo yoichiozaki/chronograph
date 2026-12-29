@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use crate::cancel::poll;
-use crate::decided::{Decided, Decisions};
+use crate::decided::Decisions;
 use crate::diff::{GraphDiff, commit_diff};
 use crate::error::{Error, Result};
 use crate::graph::{Graph, Merging, Snapshot};
@@ -22,8 +22,9 @@ use crate::version::{VersionId, VersionMeta, contained, line_beyond};
 /// [`crate::Graph::apply_diff`] and committed with its original message and timestamp. A merge is
 /// made again, with the version that the original merged: it brings what neither the original nor
 /// the new history had of that version before ([`crate::merge()`]). What it has decided about conflicts
-/// ([`MergeOptions`]) stays decided, also where the commits before it meet what it has merged. A merge
-/// from a repository whose content is not what a merge gives keeps its own changes, like any other commit.
+/// ([`MergeOptions`]) stays decided where both sides have what they had, also where the commits before it
+/// meet what it has merged. That holds for every merge from a repository whose content is not what a merge
+/// gives, too: what neither of its two versions has is a change of its own, like that of any other commit.
 ///
 /// Returns the new tip, or `onto` itself when there is nothing to replay. [`Error::ReplayConflict`]
 /// names the first commit that does not apply; `InvalidArgument` if a replayed timestamp would be
@@ -90,62 +91,19 @@ pub(crate) fn replay(
     options: &mut MergeOptions<'_>,
     find: impl Fn(&Arc<VersionMeta>) -> Result<(Snapshot, Arc<VersionMeta>)>,
 ) -> Result<Snapshot> {
-    replay_by(snapshot, path, onto, options, find, true)
-}
-
-/// [`replay`], where what a merge has decided counts for the commits before it only if `looks_ahead`.
-pub(crate) fn replay_by(
-    snapshot: &Snapshot,
-    path: &[&VersionMeta],
-    onto: &Snapshot,
-    options: &mut MergeOptions<'_>,
-    find: impl Fn(&Arc<VersionMeta>) -> Result<(Snapshot, Arc<VersionMeta>)>,
-    looks_ahead: bool,
-) -> Result<Snapshot> {
-    // How the merges among them were made.
-    let mut decisions = Decisions::new(snapshot, path.len(), options.nodes, looks_ahead);
-    let mut made_with = Vec::with_capacity(path.len());
-    for (at, meta) in path.iter().enumerate() {
-        let (Some(parent), Some(merged)) = (&meta.parent, &meta.merged) else {
-            made_with.push(None);
-            continue;
-        };
-        let (mut nodes, mut decided) = (meta.made_with(), Vec::new());
-        if nodes.is_none() {
-            let [(on, parent), (from, merged)] = [find(parent)?, find(merged)?];
-            let (parent, theirs) = (on.rewind(&parent), from.rewind(&merged));
-            nodes = merge_again(snapshot, meta, &parent, &theirs).map(|(_, nodes)| nodes);
-            if nodes.is_none()
-                && let Some(settled) = Decided::by(snapshot, meta, &parent, &theirs)
-            {
-                (nodes, decided) = (Some(settled.nodes), settled.decisions);
-            }
-        }
-        let only_implied = nodes == Some(Nodes::Implied) && options.nodes == Nodes::Explicit;
-        if only_implied || !decided.is_empty() {
-            decisions.add(at, meta, decided);
-        }
-        made_with.push(nodes);
-    }
-
+    let decisions = Decisions::new(snapshot, path, options.nodes)?;
     let mut tip = onto.clone();
-    for (at, (meta, made_with)) in path.iter().zip(made_with).enumerate() {
+    for (at, meta) in path.iter().enumerate() {
         let again = |options: &mut MergeOptions<'_>| {
             let (Some(parent), Some(merged)) = (&meta.parent, &meta.merged) else {
                 return replay_commit(snapshot, meta, &tip, None, options);
             };
+            // What it brings depends on what the new base has of the merged version.
             let [(_, first), (from, merged)] = [find(parent)?, find(merged)?];
             let theirs = from.rewind(&merged);
-            let Some(made_with) = made_with else {
-                return replay_commit(snapshot, meta, &tip, Some(&theirs), options);
-            };
-            // What it applies depends on what the new base has of the merged version. A merge whose
-            // nodes follow from their edges stays one.
-            if made_with == Nodes::Implied {
-                options.nodes = Nodes::Implied;
-            }
-            let own = |w: &mut Graph, options: &mut MergeOptions<'_>| {
-                decisions.make_own(at, w, onto, &theirs, options)
+            options.nodes = decisions.rule(at);
+            let own = |w: &mut Graph, brought: &GraphDiff, options: &mut MergeOptions<'_>| {
+                decisions.amend(at, w, [&tip, onto, &theirs], brought, options)
             };
             let commit = |w: &mut Graph| commit_like(w, meta);
             make_merge_and(&tip, Some(&first), &theirs, options, own, commit)
@@ -154,7 +112,11 @@ pub(crate) fn replay_by(
         let replayed = if decisions.is_empty() {
             again(options)
         } else {
-            again(&mut decisions.options(at, options))
+            let theirs = || match &meta.merged {
+                Some(merged) => snapshot.rewind(merged),
+                None => version_of(snapshot, meta),
+            };
+            again(&mut decisions.options(at, &tip, &theirs, options))
         };
         options.nodes = nodes;
         tip = replayed.map_err(|e| match e {

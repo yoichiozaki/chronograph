@@ -3552,17 +3552,21 @@ order.
        conflict is about a triple, and the side that wins has said everything about it, annotations included.
      - **The result is a commit like any other.** It is stored as one whose content does not follow from its parents, so
        a rebase, a load or another merge does not ask again, and nobody needs the rule to read it.
-     - **A merge that is made again has its decisions with it (#730 to #732).** At first a settled merge was replayed
-       like a commit with changes of its own. So a rebase brought back what others had taken back, forgot that nodes
-       were implied, and asked again. The decisions are not stored, because the content of the merge shows them: it is
-       made again with what has become of each conflict, and if the same comes out, that is how it was made
-       (`decided.rs`). For the commits before it, the same is done on the version that was merged. Only the very same
-       conflict is decided like that. A merge whose decisions contradict each other may ask again.
+     - **A merge that is made again has its decisions with it (#730 to #732, #743).** At first a settled merge was
+       replayed like a commit with changes of its own. So a rebase brought back what others had taken back, forgot that
+       nodes were implied, and asked again. Then the answers were searched: which ones give the content of the merge? A
+       review found eleven kinds of histories in which the search failed, for example after 17 other merges, or if a
+       commit had undone another one. Now nobody needs the answers (`decided.rs`). The two versions are merged again with
+       every conflict decided for the first one, and what the merge has instead holds wherever both sides have what they
+       had. That is one rule for values, nodes, edges and triples. A test compares it with its definition, value by
+       value, for 6,000 merges that are made again on two random versions each.
+     - Rejected: storing the decisions in the commit. Its ID would depend on how somebody has come to a content, and
+       merges that other tools have made would have none.
      - Rejected: a version with conflicts in it, which Dolt keeps in tables. No index could move to it, and every reader
        would have to know. And markers in the values, for the same reason.
      - A model of the definition on plain maps, with every kind of graph, agrees on 3,000 random pairs of branches, on
-       1,500 pairs that have merged each other before, on 400 histories that go on after such a merge, and on 1,000 whose
-       merges with random decisions are made again elsewhere (each for eight kinds of graphs).
+       1,500 pairs that have merged each other before (#728, #744), on 400 histories that go on after such a merge, and on
+       1,000 whose merges with random decisions are made again elsewhere (each for eight kinds of graphs).
 116. **Checks are functions of the caller, and a history of answers is one query that walks (0.5, #718, #719).**
      - **`check=`** of `publish` and `transaction` sees the version that is to become the tip, and again after each
        replay on what others have published. The ref moves by compare-and-swap from the version that was checked, so what

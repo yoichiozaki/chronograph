@@ -906,16 +906,17 @@ pub(crate) fn make_merge(
     options: &mut MergeOptions<'_>,
     commit: impl FnOnce(&mut Graph) -> Result<Snapshot>,
 ) -> Result<Snapshot> {
-    make_merge_and(ours, also, theirs, options, |_, _| Ok(false), commit)
+    make_merge_and(ours, also, theirs, options, |_, _, _| Ok(false), commit)
 }
 
-/// [`make_merge`], and the merge makes changes itself, beside what it brings: `own` tells whether.
+/// [`make_merge`], and the merge makes changes itself, beside the change set that it brings: `own` tells
+/// whether.
 pub(crate) fn make_merge_and(
     ours: &Snapshot,
     also: Option<&Arc<VersionMeta>>,
     theirs: &Snapshot,
     options: &mut MergeOptions<'_>,
-    own: impl FnOnce(&mut Graph, &mut MergeOptions<'_>) -> Result<bool>,
+    own: impl FnOnce(&mut Graph, &GraphDiff, &mut MergeOptions<'_>) -> Result<bool>,
     commit: impl FnOnce(&mut Graph) -> Result<Snapshot>,
 ) -> Result<Snapshot> {
     let incoming = incoming(ours, also, theirs, options.nodes)?;
@@ -926,7 +927,7 @@ pub(crate) fn make_merge_and(
     let changes = incoming.changes(ours, theirs);
     let settled = g.apply_settled(&changes, Theirs::Version(&|| theirs.clone()), options)?;
     // What a rule has decided is a change of the merge itself.
-    let settled = own(&mut g, options)? || settled;
+    let settled = own(&mut g, &changes, options)? || settled;
     let explained = explained && !settled;
     let own = explained.then(|| expected.others(ours, &g));
     let merging = Merging {

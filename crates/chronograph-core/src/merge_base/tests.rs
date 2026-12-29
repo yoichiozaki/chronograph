@@ -1269,8 +1269,9 @@ impl History {
     /// Rebases version `from` onto version `onto`, and checks that against its definition: what
     /// `onto` does not contain is made again, a commit with its own changes, and a merge as one
     /// that knows of the merged version what the new and the old parent know. Nodes follow from their
-    /// edges in a merge that was made like that, too, whatever `rule` says. Returns how many merges with
-    /// several bases have been made again.
+    /// edges in a merge that was made like that, too, whatever `rule` says. A merge that something else has
+    /// made has decided about conflicts, also of the commits before it ([`History::check_made_again`]).
+    /// Returns how many merges with several bases have been made again.
     fn rebase(&mut self, from: usize, onto: usize, rule: Nodes) -> usize {
         let line = |v: usize| std::iter::successors(Some(v), |&v| self.0[v].parent);
         let known = &self.0[onto].holds;
@@ -1279,7 +1280,9 @@ impl History {
         let depth = line(onto).count();
         let result = rebase_with(&self.0[from].version, &self.0[onto].version, rule);
         let (first, mut tip, mut crossed) = (self.0.len(), onto, 0);
-        for &v in &path {
+        let decides = |v: usize| self.0[v].merged.is_some() && self.made_with(v).is_none();
+        let last_decision = path.iter().rposition(|&v| decides(v));
+        for (i, &v) in path.iter().enumerate() {
             let (made, ours) = (&self.0[v], &self.0[tip]);
             let old = &self.0[made.parent.unwrap()];
             let made_with = made
@@ -1296,10 +1299,32 @@ impl History {
                     crossed += usize::from(best.len() > 1);
                     self.merge(&ours.content, &known, merged, rule)
                 }
+                None if made.merged.is_some() => {
+                    let known = &ours.holds | &old.holds;
+                    self.merge(&ours.content, &known, made.merged.unwrap(), rule)
+                }
                 // The changes of a commit are those since its parent.
                 None => self.merge(&ours.content, &old.holds, v, rule),
             };
             let valid = is_valid(&outcome.content, self.is_multi());
+            let is_foreign = made.merged.is_some() && made_with.is_none();
+            let is_open = is_foreign || !outcome.conflicts.is_empty() || !valid;
+            if is_open && last_decision.is_some_and(|last| i <= last) {
+                // Without the version there is nothing to go on from.
+                let Ok(rebased) = &result else {
+                    self.0.truncate(first);
+                    return 0;
+                };
+                let (id, ..) = rebased.timeline()[depth + i];
+                let version = rebased.ancestor(id).unwrap();
+                if is_foreign {
+                    self.check_made_again(v, [tip, onto], &outcome, &version, rule);
+                }
+                let merged = made.merged;
+                self.add(content(&version), version, Some(tip), merged);
+                tip = self.0.len() - 1;
+                continue;
+            }
             if !outcome.conflicts.is_empty() || !valid {
                 let id = made.version.version_id().to_string();
                 let error = result.unwrap_err();
@@ -1320,6 +1345,77 @@ impl History {
             assert_eq!(content(&made.version), made.content);
         }
         crossed
+    }
+
+    /// Checks what has become of merge `v`, which something else has made, on version `tip`: what both sides
+    /// have as they had it comes out as it did, and everything else as in a merge, `natural`. One side is
+    /// `tip`. The other one is what the merge brings of the version merged, or what the new base has of it.
+    fn check_made_again(
+        &self,
+        v: usize,
+        [tip, onto]: [usize; 2],
+        natural: &Outcome,
+        moved: &Snapshot,
+        rule: Nodes,
+    ) {
+        let made = &self.0[v];
+        let [old, merged] = [made.parent, made.merged].map(|link| &self.0[link.unwrap()]);
+        let first = crate::MergeOptions::from(rule).with_resolution(crate::Resolution::Ours);
+        let other = merge_with(&self.0[onto].version, &merged.version, "", None, first).unwrap();
+        let (other, moved) = (content(&other), content(moved));
+        let facts = |content: &Content| -> BTreeMap<Triple, Fact> {
+            let said = statements(content).into_iter();
+            said.map(|(t, said)| (t, said.fact())).collect()
+        };
+        let (known, of_natural) = ([facts(&other), facts(&moved)], facts(&natural.content));
+        let all = [&old.facts, &merged.facts, &made.facts, &self.0[tip].facts];
+        let triples = all.into_iter().chain(&known).flat_map(|facts| facts.keys());
+        let triples: BTreeSet<&Triple> = triples.collect();
+        for t in &triples {
+            let fact = |facts: &BTreeMap<Triple, Fact>| facts.get(*t).cloned().unwrap_or_default();
+            let [o, theirs, m, x] = all.map(fact);
+            let [s, r] = known.each_ref().map(fact);
+            let (u, w, key) = (*t).clone();
+            let is_brought = natural.changed.contains_key(&(u, Some(w), Some(key)));
+            let of_reifiers = natural.changed.keys().any(|(u, ..)| u.starts_with("_:"));
+            if x == o && (is_brought || s == theirs) {
+                assert_eq!(r, m, "{t:?} in {v}");
+            } else if !of_reifiers && (m == o || m == theirs) && natural.conflicts.is_empty() {
+                assert_eq!(r, fact(&of_natural), "{t:?} in {v}");
+            }
+        }
+        if !triples.is_empty() {
+            return;
+        }
+        // Values that can be there in all of these versions.
+        let contents = [
+            &old.content,
+            &merged.content,
+            &made.content,
+            &self.0[tip].content,
+            &other,
+            &natural.content,
+            &moved,
+        ];
+        let has_all = |x: &Element| contents.iter().all(|content| content.contains_key(x));
+        let multi = self.is_multi();
+        let is_value = |(u, v, key): &Element| match (v, key) {
+            (None, Some(_)) => has_all(&(u.clone(), None, None)),
+            (Some(v), Some(_)) if !multi => has_all(&(u.clone(), Some(v.clone()), None)),
+            (Some(v), Some(_)) => [u, v]
+                .iter()
+                .all(|id| has_all(&((*id).clone(), None, None))),
+            _ => false,
+        };
+        let keys = contents.iter().flat_map(|content| content.keys());
+        for x in keys.filter(|x| is_value(x)).collect::<BTreeSet<_>>() {
+            let [o, theirs, m, now, s, n, r] = contents.map(|content| content.get(x));
+            if now == o && (natural.changed.contains_key(x) || s == theirs) {
+                assert_eq!(r, m, "{x:?} in {v}");
+            } else if (m == o || m == theirs) && !natural.conflicts.contains(x) {
+                assert_eq!(r, n, "{x:?} in {v}");
+            }
+        }
     }
 
     /// Checks the merge of version `b` into `a`, given as snapshots of one lineage.

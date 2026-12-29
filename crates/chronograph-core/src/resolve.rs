@@ -223,16 +223,16 @@ impl<'a> Content<'a> {
         }
     }
 
-    pub(crate) fn is_directed(&self) -> bool {
-        self.directed
+    pub(crate) fn is_multi(&self) -> bool {
+        self.multi
     }
 
-    pub(crate) fn find(&self, id: &str) -> Option<Handle> {
+    fn find(&self, id: &str) -> Option<Handle> {
         let node = self.symbols.lookup(id);
         node.filter(|&h| self.state.contains(h))
     }
 
-    pub(crate) fn node_attrs(&self, id: &str) -> Option<&'a Arc<Attrs>> {
+    fn node_attrs(&self, id: &str) -> Option<&'a Arc<Attrs>> {
         self.state.node_attr_map(self.find(id)?)
     }
 
@@ -242,7 +242,7 @@ impl<'a> Content<'a> {
     }
 
     /// The attributes of an edge, which are its parallel edges in a multigraph.
-    pub(crate) fn edge_attrs(&self, (u, v): &Pair) -> Option<&'a Arc<Attrs>> {
+    fn edge_attrs(&self, (u, v): &Pair) -> Option<&'a Arc<Attrs>> {
         let (u, v) = (self.find(u)?, self.find(v)?);
         let key = if self.directed || u <= v {
             (u, v)
@@ -252,8 +252,41 @@ impl<'a> Content<'a> {
         self.state.edge_attr_map(key)
     }
 
+    /// The weight of an edge and its attributes, which are its parallel edges in a multigraph.
+    pub(crate) fn edge(&self, ends: &Pair) -> Option<(u64, Option<&'a Arc<Attrs>>)> {
+        let attrs = self.edge_attrs(ends).filter(|attrs| !attrs.is_empty());
+        Some((self.weight(ends)?, attrs))
+    }
+
+    /// Whether a node or an edge is there.
+    pub(crate) fn has(&self, (u, v): &Element) -> bool {
+        match v {
+            Some(v) => self.weight(&(u.clone(), v.clone())).is_some(),
+            None => self.find(u).is_some(),
+        }
+    }
+
+    pub(crate) fn attrs(&self, (u, v): &Element) -> Option<&'a Arc<Attrs>> {
+        match v {
+            Some(v) => self.edge_attrs(&(u.clone(), v.clone())),
+            None => self.node_attrs(u),
+        }
+    }
+
+    pub(crate) fn attr(&self, of: &Element, key: &str) -> Option<&'a Value> {
+        self.attrs(of)?.get(key)
+    }
+
+    /// Whether a node has neither edges nor attributes.
+    pub(crate) fn is_alone(&self, id: &str) -> bool {
+        let has_attrs = || self.node_attrs(id).is_some_and(|attrs| !attrs.is_empty());
+        let node = self.find(id);
+        node.is_some_and(|h| self.state.out(h).is_empty() && self.state.inc(h).is_empty())
+            && !has_attrs()
+    }
+
     /// The edges at a node.
-    fn edges_at(&self, id: &str) -> Vec<Pair> {
+    pub(crate) fn edges_at(&self, id: &str) -> Vec<Pair> {
         let Some(h) = self.find(id) else {
             return Vec::new();
         };
@@ -527,17 +560,21 @@ impl Settling<'_> {
         without || self.is_wanted(id)
     }
 
+    /// Whether the node is not in the version that the change comes from. A merge that starts from several
+    /// versions can have a change that does not say so.
+    fn is_gone(&self, id: &str) -> bool {
+        let theirs = self.theirs.as_ref();
+        self.is_removed(id) || theirs.is_some_and(|theirs| theirs.find(id).is_none())
+    }
+
     /// Whether the change removes the node, and has lost.
     fn stays(&self, id: &Arc<str>) -> bool {
-        self.entities && self.is_removed(id) && self.is_wanted(id) && self.now.find(id).is_some()
+        self.entities && self.is_wanted(id) && self.now.find(id).is_some() && self.is_gone(id)
     }
 
     /// Whether the node was removed here, and that has lost.
     fn returns(&self, id: &Arc<str>) -> bool {
-        self.entities
-            && self.is_wanted(id)
-            && self.now.find(id).is_none()
-            && self.changes.nodes.get(&**id) != Some(&true)
+        self.entities && self.is_wanted(id) && self.now.find(id).is_none()
     }
 
     /// The attributes of a node in the end; `None` if it is not there.
@@ -589,14 +626,9 @@ impl Settling<'_> {
         let decided = self.decisions.weights.get(ends).copied();
         let change = self.changes.weights.get(ends);
         let disputed = self.decisions.disputed.contains(ends);
+        let is_wanted = self.decisions.there.contains(&of);
         // A removal is about the edge itself, or took it along with a node.
-        let is_kept = |along: bool| {
-            if disputed {
-                self.decisions.there.contains(&of)
-            } else {
-                along
-            }
-        };
+        let is_kept = |along: bool| if disputed { is_wanted } else { along };
         let attrs_in = |content: &Content<'_>| -> Attrs {
             let attrs = content.edge_attrs(ends);
             attrs.map(|attrs| (**attrs).clone()).unwrap_or_default()
@@ -617,8 +649,8 @@ impl Settling<'_> {
                 };
                 let attrs = attrs_in(&self.now);
                 // A merge can start from an edge that is in none of its versions, so the change does not
-                // name it. If `theirs` has none, it went with the node, and stays with it as it is.
-                let along = (self.stays(u) || self.stays(v))
+                // name it. If `theirs` has none, and has lost, it stays as it is, by itself or with its node.
+                let along = (is_wanted || self.stays(u) || self.stays(v))
                     && (self.theirs.as_ref()).is_some_and(|theirs| theirs.weight(ends).is_none());
                 let attrs = if along {
                     attrs

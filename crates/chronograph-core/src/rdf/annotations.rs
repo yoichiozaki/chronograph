@@ -523,6 +523,10 @@ impl<'a> Reader<'a> {
         self.state.edge_attr_map((self.find(u)?, self.find(v)?))
     }
 
+    fn record(&self, [u, v, key]: [&str; 3]) -> Option<&'a Value> {
+        self.records(u, v)?.get(key)
+    }
+
     /// How it keeps a statement. `None` if the parallel edge is no triple.
     pub(crate) fn held(&self, statement: &Statement) -> Option<Held> {
         let (u, v, key) = &statement.place;
@@ -752,10 +756,25 @@ pub(crate) fn settle<'c>(
     (!settled.replaced.is_empty() || !settled.edits.is_empty()).then_some(settled)
 }
 
+/// The parallel edge that asserts the triple that this one is about: which it asserts itself, or which its
+/// blank node annotates. `None` if it is about none whose annotations are elements of their own.
+pub(crate) fn triple_of(edge: [&str; 3]) -> Option<Place> {
+    Statement::of(edge, |_| true).map(|statement| statement.place)
+}
+
+/// Whether two versions say the same about the triple of a parallel edge, or have the same edge if it is
+/// about none.
+pub(crate) fn says_the_same(edge: [&str; 3], a: &Reader<'_>, b: &Reader<'_>) -> bool {
+    match made_equal(edge, a, b) {
+        Some((_, edits)) => edits.is_empty(),
+        None => a.record(edge) == b.record(edge),
+    }
+}
+
 /// What makes `now` say about the triple of a parallel edge what `then` says: every parallel edge in which
 /// one of the two keeps the triple and its annotations, and what changes of them. `None` if there is
 /// nothing beside the parallel edge itself.
-fn made_equal(
+pub(crate) fn made_equal(
     edge: [&str; 3],
     now: &Reader<'_>,
     then: &Reader<'_>,

@@ -560,7 +560,9 @@ stays, and one that `theirs` has kept without its last edge goes with that edge.
 `rebase`, `amend` and `publish` make merges again. A merge that comes out as it is only with implied
 nodes is made again like that, also without the option: what was no conflict does not become one
 afterwards. A repository does not need to know. When it loads a merge, it finds out what gives the same
-content, and commit IDs do not depend on the option.
+content, and commit IDs do not depend on the option. (A merge for which a
+[rule](#settling-conflicts) has kept every node that is in use has such a content, too, and is made again
+like that.)
 
 ### Settling conflicts
 
@@ -633,9 +635,23 @@ So `merge(a, b, resolve="ours")` has the content of `merge(b, a, resolve="theirs
 
 The merge that comes out is a commit like any other, and what it has decided stays decided. The next merge of
 the two branches begins after it, and loading it asks nothing. When `rebase`, `amend` or `publish` make it
-again, they decide the same conflict in the same way, also where the commits before the merge meet what it has
-merged. What the new base has taken back does not return. A conflict is a new one, and `resolve` or the caller
-decides, if one of the sides has something else than the merge has seen.
+again, a decision holds wherever both sides have what they had: the version on which the merge is made now,
+and the merged version with what the new base has made of it since. So nobody is asked twice, also where the
+commits before the merge meet what it has merged, and what the new base has taken back does not return:
+
+```python
+later = right.branch()
+later.add_node("kiosk")
+later = later.commit("a kiosk")
+both = cg.merge(left, later, resolve="ours")                   # 7 or 4? It stays 7
+undone = cg.revert(later, later.version_id)                    # no kiosk after all
+
+moved = cg.rebase(both, undone)                                # asks nothing
+assert moved.weight("depot", "shop") == 7 and not moved.has_node("kiosk")
+```
+
+A value that neither side had is a change of the merge itself, and it is made again like the change of a
+commit. Everything else is a new conflict, for `resolve` or for the caller.
 
 ## Traversals, shortest paths and structure
 
