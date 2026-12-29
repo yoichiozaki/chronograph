@@ -883,7 +883,7 @@ struct Inner {
     source: Source,
     policy: UpdatePolicy,
     store: Store,
-    stats: ShaclStats,
+    stats: Arc<ShaclStats>,
     /// The work of the last full validation in this index's history, and the focus nodes it
     /// validated, with those that updates added to it.
     full: (u64, u64),
@@ -976,7 +976,7 @@ impl Validator {
                 source,
                 policy,
                 store,
-                stats,
+                stats: Arc::new(stats),
                 full,
                 hazards: Once::default(),
                 sorted: Once::default(),
@@ -999,7 +999,7 @@ impl Validator {
                 source,
                 policy: inner.policy,
                 store,
-                stats,
+                stats: Arc::new(stats),
                 full,
                 hazards: Once::default(),
                 sorted: Once::default(),

@@ -429,3 +429,22 @@ fn long_chains_of_dynamic_updates_stay_exact() {
         check(&m, &idx, &id(0, 0));
     }
 }
+
+#[test]
+fn the_affected_region_is_walked_breadth_first() {
+    // Three of the four reachable nodes hang below s -> a, more than half. The list of a shows it:
+    // that of c, which holds a loop, is not read.
+    let mut g = Graph::directed();
+    g.add_nodes(["s", "a", "b", "c"]).unwrap();
+    g.add_edges([("s", "a", 1), ("a", "b", 1), ("a", "c", 1), ("c", "c", 1)])
+        .unwrap();
+    let options = opts(UpdatePolicy::Dynamic, Direction::Forward);
+    let index = ShortestPaths::build_with(&g.commit(""), "s", options).unwrap();
+    g.remove_edge("s", "a").unwrap();
+    let target = g.commit("cut");
+    let moved = index.at(&target).unwrap();
+    let fresh = ShortestPaths::build(&target, "s").unwrap();
+    assert_eq!(moved.mode(), UpdateMode::Rebuild);
+    assert_eq!(moved.stats().scanned_edges - fresh.stats().scanned_edges, 2);
+    assert_eq!(moved.distances(), fresh.distances());
+}

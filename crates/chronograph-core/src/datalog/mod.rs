@@ -315,7 +315,7 @@ struct Inner {
     snapshot: Snapshot,
     options: DatalogOptions,
     store: Store,
-    stats: DatalogStats,
+    stats: Arc<DatalogStats>,
     /// The last full evaluation in this index's history, with what updates added to it.
     full: Evaluation,
 }
@@ -402,7 +402,7 @@ impl Datalog {
                 snapshot: snapshot.clone(),
                 options,
                 store,
-                stats,
+                stats: Arc::new(stats),
                 full,
             }),
         })
@@ -422,7 +422,7 @@ impl Datalog {
                 snapshot: target.clone(),
                 options: inner.options,
                 store,
-                stats,
+                stats: Arc::new(stats),
                 full,
             }),
         })
@@ -510,7 +510,7 @@ impl Datalog {
                         snapshot: target.clone(),
                         options: inner.options,
                         store,
-                        stats,
+                        stats: Arc::new(stats),
                         full,
                     }),
                 })

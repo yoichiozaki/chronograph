@@ -5,7 +5,8 @@
 //! ([`crate::pvec`]): one `(parent, size)` entry per node, union by size, and **no path
 //! compression** (queries never mutate shared state). A find follows at most `O(log n)` parent
 //! links (union by size), each a persistent-trie read of `O(log_32 n)`, so a query costs
-//! `O(log n · log_32 n)`. A union path-copies one trie path (`O(log_32 n)` nodes of 32 entries).
+//! `O(log n · log_32 n)`. A union path-copies at most two trie paths (`O(log_32 n)` nodes of 32
+//! entries), those of the two roots, which share their common blocks.
 //! Builds label components by BFS so every initial tree has depth one, below the member with the
 //! smallest ID. The root of a component always knows that member, which names the component
 //! ([`Components::representative`]).
@@ -174,7 +175,7 @@ struct ComponentsInner {
     options: ConnectivityOptions,
     dsu: PVec<DsuEntry>,
     count: usize,
-    stats: ConnectivityStats,
+    stats: Arc<ConnectivityStats>,
 }
 
 /// Immutable connected-components index of one version. Cloning is `O(1)`.
@@ -389,7 +390,7 @@ impl Components {
                 options,
                 dsu: PVec::from_dense(&dense),
                 count: starts.len(),
-                stats,
+                stats: Arc::new(stats),
             }),
         }
     }
@@ -600,7 +601,7 @@ impl Components {
                 options: self.inner.options,
                 dsu,
                 count,
-                stats,
+                stats: Arc::new(stats),
             }),
         })
     }

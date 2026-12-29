@@ -257,7 +257,7 @@ struct PathsInner {
     source: Handle,
     options: SsspOptions,
     labels: PVec<Label>,
-    stats: SsspStats,
+    stats: Arc<SsspStats>,
 }
 
 /// Immutable single-source (or, with [`Direction::Reverse`], single-target) shortest-path index
@@ -460,7 +460,7 @@ impl ShortestPaths {
                 source,
                 options,
                 labels,
-                stats,
+                stats: Arc::new(stats),
             }),
         })
     }
@@ -593,24 +593,25 @@ impl ShortestPaths {
         let is_child =
             |tail: Handle, head: Handle| labels.get(head as usize).is_some_and(|l| l.pred == tail);
         let mut seen = HashSet::new();
+        // Found nodes in the order in which they are read, a queue whose head is `next`.
         let mut region = Vec::new();
-        let mut stack: Vec<Handle> = Vec::new();
+        let mut next = 0;
         for &(tail, head) in raised {
             if is_child(tail, head) && seen.insert(head) {
-                stack.push(head);
+                region.push(head);
             }
         }
-        while let Some(y) = stack.pop() {
+        while let Some(&y) = region.get(next) {
             ticker.tick();
-            region.push(y);
             if region.len() > limit {
                 return None;
             }
+            next += 1;
             let out = old.out(y);
             stats.scanned_edges += out.len() as u64;
             for adj in out {
                 if is_child(y, adj.node) && seen.insert(adj.node) {
-                    stack.push(adj.node);
+                    region.push(adj.node);
                 }
             }
         }
@@ -757,7 +758,7 @@ impl ShortestPaths {
                 source: self.inner.source,
                 options: self.inner.options,
                 labels: done.labels,
-                stats,
+                stats: Arc::new(stats),
             }),
         })
     }

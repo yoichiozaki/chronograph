@@ -746,3 +746,94 @@ fn random_histories_match_edmonds_karp_under_both_policies() {
     }
     assert!(totals.iter().all(|&x| x > 100), "{totals:?}");
 }
+
+#[test]
+fn a_zero_flow_may_waste_more_than_an_eighth_of_the_next_level_search() {
+    // The abandoned search reads the two entries of a and tests both neighbors: 4. The first
+    // level search of the solve costs 8.
+    let mut g = Graph::directed();
+    g.add_nodes(["s", "a", "t"]).unwrap();
+    g.add_edge("a", "t", 1).unwrap();
+    let index = max_flow(&g.commit(""), "s", "t").unwrap();
+    g.add_edge("s", "a", 1).unwrap();
+    let target = g.commit("path");
+    let moved = index.at(&target).unwrap();
+    let fresh = max_flow(&target, "s", "t").unwrap();
+    assert_eq!((moved.mode(), moved.value()), (UpdateMode::Rebuild, 1));
+    assert_eq!(
+        (moved.stats().scanned_edges, fresh.stats().scanned_edges),
+        (16, 12)
+    );
+
+    // Skewed: s reaches 200 nodes without other arcs, and a dense group that stays unreachable
+    // raises the average degree. The limit then allows a search through a whole group of 42 nodes
+    // before the sink, although the level search that follows costs little more.
+    let names = |c: char, n: usize| (0..n).map(|i| format!("{c}{i:03}")).collect::<Vec<_>>();
+    let (near, dense, group) = (names('n', 200), names('d', 200), names('g', 42));
+    let mut g = Graph::directed();
+    g.add_nodes(["s", "t", "x", "y"]).unwrap();
+    g.add_nodes(near.iter().chain(&dense).chain(&group))
+        .unwrap();
+    g.add_edges(near.iter().map(|x| ("s", x.as_str(), 1)))
+        .unwrap();
+    for (i, u) in dense.iter().enumerate() {
+        g.add_edges((1..=120).map(|d| (u.as_str(), dense[(i + d) % 200].as_str(), 1)))
+            .unwrap();
+    }
+    for u in &group {
+        g.add_edges(
+            group
+                .iter()
+                .filter(|v| *v != u)
+                .map(|v| (u.as_str(), v.as_str(), 1)),
+        )
+        .unwrap();
+    }
+    g.add_edges([(group[41].as_str(), "x", 1), ("x", "y", 1), ("y", "t", 1)])
+        .unwrap();
+    let index = max_flow(&g.commit(""), "s", "t").unwrap();
+    assert_eq!((index.value(), index.source_side().len()), (0, 201));
+    g.add_edge("s", &group[0], 1).unwrap();
+    let target = g.commit("into the group");
+    let (n, m) = (target.node_count() as u64, target.edge_count() as u64);
+    let limit = 201 * m / (2 * n);
+    assert!(limit > 4_096, "{limit}");
+    let moved = index.at(&target).unwrap();
+    let fresh = max_flow(&target, "s", "t").unwrap();
+    let waste = moved.stats().scanned_edges - fresh.stats().scanned_edges;
+    assert_eq!(moved.mode(), UpdateMode::Rebuild);
+    assert!(4_096 < waste && waste <= limit, "{waste} of {limit}");
+    assert!(
+        8 * waste > fresh.stats().scanned_edges,
+        "{waste} of {:?}",
+        fresh.stats()
+    );
+    check_equal(&moved, &fresh);
+}
+
+fn check_equal(a: &MaxFlow, b: &MaxFlow) {
+    assert_eq!((a.value(), a.source_side()), (b.value(), b.source_side()));
+}
+
+#[test]
+fn a_grown_cut_costs_the_lists_of_the_nodes_found() {
+    // One node joins the source side each time; both its lists are read, and all neighbors tested.
+    for (n, scanned) in [(1, 4), (32, 66), (2_048, 4_098)] {
+        let leaves: Vec<String> = (0..n).map(|i| format!("x{i:04}")).collect();
+        let mut g = Graph::directed();
+        g.add_nodes(["s", "t", "a"]).unwrap();
+        g.add_nodes(&leaves).unwrap();
+        g.add_edge("s", "t", 1).unwrap();
+        g.add_edges(leaves.iter().map(|x| (x.as_str(), "a", 1)))
+            .unwrap();
+        let index = max_flow(&g.commit(""), "s", "t").unwrap();
+        g.add_edge("s", "a", 1).unwrap();
+        let target = g.commit("one more node");
+        let moved = index.at(&target).unwrap();
+        let s = moved.stats();
+        assert!(s.reused_cut, "{s:?}");
+        assert_eq!((s.phases, s.scanned_edges), (0, scanned), "{n}");
+        assert_eq!(side(&moved), ["a", "s"]);
+        check_equal(&moved, &max_flow(&target, "s", "t").unwrap());
+    }
+}
