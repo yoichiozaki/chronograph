@@ -118,8 +118,14 @@ class ChangeSets(unittest.TestCase):
             "removed_nodes": (["a", None], "node id must be a str, not NoneType"),
             "added_edges": ([("a", "b")], "edges must be (u, v, weight) triples, got a tuple of length 2"),
             "removed_edges": ([("a", 2, 3)], "v must be a str, not int"),
-            "weight_changes": ([("a", "b", 1)], "weight changes must be (u, v, old_weight, new_weight), got a tuple of length 3"),
-            "node_attr_changes": ([("a", "k", 1)], "node attribute changes must be (node, key, old, new), got a tuple of length 3"),
+            "weight_changes": (
+                [("a", "b", 1)],
+                "weight changes must be (u, v, old_weight, new_weight), got a tuple of length 3",
+            ),
+            "node_attr_changes": (
+                [("a", "k", 1)],
+                "node attribute changes must be (node, key, old, new), got a tuple of length 3",
+            ),
             "edge_attr_changes": (
                 [("a", "b", "k", 1)],
                 "edge attribute changes must be (u, v, key, old, new), got a tuple of length 4",

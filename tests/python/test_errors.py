@@ -311,7 +311,10 @@ class Hierarchy(unittest.TestCase):
             "query": lambda text: cg.query(snapshot, f"MATCH (n) WHERE n.x = '{text}' RETURN n ?"),
             "Datalog": lambda text: cg.datalog(snapshot, f'p(X) :- node(X), X = "{text}" ?.'),
         }.items():
-            ascii_error, other = raised(lambda: call("xx")), raised(lambda: call("\u6771\U0001f5fc"))
+            ascii_error, other = (
+                raised(functools.partial(call, "xx")),
+                raised(functools.partial(call, "\u6771\U0001f5fc")),
+            )
             assert isinstance(ascii_error, cg.QuerySyntaxError) and isinstance(other, cg.QuerySyntaxError)
             self.assertEqual((str(other), other.position), (str(ascii_error), ascii_error.position))
             self.assertTrue(str(other).startswith(f"{language} syntax error at position {other.position}: "), other)
