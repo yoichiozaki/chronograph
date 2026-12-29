@@ -791,11 +791,11 @@ assert [*zip(csr.rows, csr.indices)][0] == (1, 2)                    # the coord
 
 ## Queries: `query` and `execute`
 
-`cg.query(snapshot, text, params=None)` runs a read-only query in a subset of openCypher
+`cg.query(snapshot, text, params=None, *, max_rows=None)` runs a read-only query in a subset of openCypher
 (`MATCH`, `OPTIONAL MATCH`, `WHERE`, `WITH`, `UNWIND`, `RETURN`, `UNION`, `ORDER BY`, `SKIP`,
 `LIMIT`, aggregation, `CASE`, list comprehensions, pattern predicates, variable-length patterns;
 see the [query language](query.md)) and returns a `QueryResult`.
-`cg.execute(graph, text, params=None)` runs a statement on a `Graph` workspace that may also
+`cg.execute(graph, text, params=None, *, max_rows=None)` runs a statement on a `Graph` workspace that may also
 change it (`CREATE`, `MERGE`, `SET`, `REMOVE`, `DELETE`, `FOREACH`), atomically and
 deterministically ([changing a workspace](query.md#changing-a-workspace)), and returns an
 `ExecuteResult`:
@@ -810,18 +810,27 @@ done = cg.execute(work, "MATCH (o) WHERE id(o) = 'Osaka' CREATE (o)-[:ROAD {weig
 assert done.value() == "4" and done.counters.edges_created == 1 and work.weight("Osaka", "4") == 1
 ```
 
+For both functions, `max_rows` bounds the rows of each step, including intermediate results
+(`None` for no limit). Exceeding it raises `LimitExceededError`, not a shorter result.
+For example, on this graph `MATCH (n) RETURN count(*)` needs more than one match even though
+it returns one row. A query that stops early counts only the matches it needs:
+
+```python
+assert len(cg.query(base, "MATCH (n) RETURN n LIMIT 1", max_rows=1)) == 1
+```
+
 | Member | Description |
 |---|---|
-| `query(snapshot, text, params=None)` | Run a query; `params` maps parameter names (`$name`) to values. |
+| `query(snapshot, text, params=None, *, max_rows=None)` | Run a query; `params` maps parameter names (`$name`) to values. |
 | `QueryResult.columns`, `.rows`, `iter(r)`, `len(r)`, `.column(name)`, `.value()` | Column names; tuples of values; `{column: value}` dicts; row count; one column (`NotFoundError` for another name); the single value (`InvalidValueError` unless there is one row and one column). |
-| `execute(graph, text, params=None)` | Run a statement on the workspace `graph`; its changes become pending changes of `graph`, and an error leaves `graph` unchanged. |
+| `execute(graph, text, params=None, *, max_rows=None)` | Run a statement on the workspace `graph`; its changes become pending changes of `graph`, and an error leaves `graph` unchanged. |
 | `ExecuteResult` | A `QueryResult` (the rows of the statement's `RETURN`, if any) with `.counters`. |
 | `UpdateCounters.nodes_created`, `.nodes_deleted`, `.edges_created`, `.edges_deleted`, `.properties_set`, `.labels_added`, `.labels_removed` | What the statement changed (frozen dataclass; omitted fields default to 0). |
 
 ## Standing queries: `standing_query` and `query_history`
 
-`cg.standing_query(snapshot, text, params=None, *, policy="conservative")` evaluates a query once
-and returns a `StandingQuery` that follows versions: `at(target)` evaluates only the matches
+`cg.standing_query(snapshot, text, params=None, *, policy="conservative", max_rows=None)` evaluates a query once
+and returns a `StandingQuery` that follows versions: `at(target)` normally evaluates only the matches
 that involve changed elements, and its `result` always equals `cg.query` on the version
 ([standing queries](standing-queries.md)):
 
@@ -842,14 +851,18 @@ history = cg.query_history(closed.snapshot, triangles.text)
 assert [(span.row, span.until) for span in history.spans] == [((0,), closed.version_id), ((3,), None)]
 ```
 
+With a [row limit](standing-queries.md#row-limits), `standing_query` and `query_history` run the
+query from scratch on each version, applying `max_rows` separately to each. A failed `at` leaves
+the previous version usable. `with_policy` keeps the limit; `changes` can compare different limits.
+
 | Member | Description |
 |---|---|
-| `standing_query(snapshot, text, params=None, *, policy="conservative")` | Evaluate a query as a standing query (errors like `query`). |
+| `standing_query(snapshot, text, params=None, *, policy="conservative", max_rows=None)` | Evaluate a query as a standing query (errors like `query`). |
 | `StandingQuery.result`, `.columns`, `len(sq)`, `.text`, `.params` | The result (a `QueryResult`, equal to `query` on the version, made anew on every access if it holds lists or dicts); its columns; its row count; the query. |
 | `StandingQuery.at(target)`, `.with_policy(policy)`, `.mode`, `.policy`, `.stats`, `.version_id`, `.snapshot` | As for the other indexes; `stats` adds `changed_nodes`, `changed_edges`, `seeds`, `delta_rows`, `added_rows`, `removed_rows`, `affected_groups` and `work`. |
 | `StandingQuery.maintained` | Whether `at` maintains the result incrementally (`False` for queries that standing queries evaluate from scratch on every version). |
 | `StandingQuery.changes(other)`, `.timeline(versions)` | The rows added and removed from this version's result to `other`'s (`IndexMismatchError` for another query), and along a sequence of versions: `QueryChanges` (frozen dataclass) with `version_id`, `added` and `removed` (`QueryResult`s). |
-| `query_history(snapshot, text, params=None, *, since=None)` | The rows that a query has had along the history of `snapshot`, from the version `since` (its beginning if omitted): a `QueryHistory` with `columns`, `spans` and `stats`. Each `RowSpan` has the `row`, the versions `since` and `until` (`None`: it is still there), and their times `since_time` and `until_time` ([details](standing-queries.md#what-a-query-has-returned-query_history)). |
+| `query_history(snapshot, text, params=None, *, since=None, max_rows=None)` | The rows that a query has had along the history of `snapshot`, from the version `since` (its beginning if omitted): a `QueryHistory` with `columns`, `spans` and `stats`. Each `RowSpan` has the `row`, the versions `since` and `until` (`None`: it is still there), and their times `since_time` and `until_time` ([details](standing-queries.md#what-a-query-has-returned-query_history)). |
 
 For RDF use [`sparql.standing_query`](sparql.md#standing-queries) with SPARQL instead of Cypher.
 

@@ -11,6 +11,39 @@ use chronograph_core::{
 };
 use common::{Rng, small_stack};
 
+#[test]
+fn row_limits_bound_steps_not_the_sum_of_the_pipeline() {
+    use chronograph_core::{QueryOptions, query_with};
+
+    let mut graph = Graph::directed();
+    graph.add_nodes(["a", "b", "c"]).unwrap();
+    let snapshot = graph.commit("three");
+    let limited = |text, n| {
+        let options = QueryOptions { max_rows: Some(n) };
+        query_with(&snapshot, text, &BTreeMap::new(), &options)
+    };
+    for (text, needed, clause) in [
+        ("MATCH (n) RETURN n SKIP 1 LIMIT 1", 2, "MATCH"),
+        ("MATCH (n) WITH n MATCH (m) RETURN count(*)", 9, "MATCH"),
+        ("RETURN 1 AS x UNION RETURN 1 AS x", 2, "UNION"),
+        ("MATCH (n) WHERE false RETURN count(*)", 1, "RETURN"),
+        (
+            "MATCH (n) WHERE false RETURN count(*) AS c ORDER BY c LIMIT 0",
+            1,
+            "ORDER BY",
+        ),
+        ("RETURN DISTINCT 1", 1, "DISTINCT"),
+    ] {
+        assert_eq!(limited(text, needed).unwrap(), run(&snapshot, text));
+        assert!(
+            matches!(limited(text, needed - 1), Err(Error::LimitExceeded(msg))
+            if msg.contains("max_rows") && msg.contains(clause)),
+            "{text}"
+        );
+    }
+    assert!(limited("MATCH (n) RETURN n LIMIT 0", 0).is_ok());
+}
+
 fn run(s: &Snapshot, text: &str) -> QueryResult {
     query(s, text, &BTreeMap::new()).unwrap_or_else(|e| panic!("{text}: {e}"))
 }

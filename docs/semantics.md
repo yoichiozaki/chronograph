@@ -903,7 +903,7 @@ fresh build's and are not exposed.
   fact the program reads, and rebuilds with a reason otherwise; dynamic maintains every change.
   Either way an update rebuilds with a reason when what the version loses is [expected to cost
   more](datalog.md#when-an-update-gives-up) than a full evaluation, or its work exceeds `max_work`.
-- **`StandingQuery`** (`standing_query(snapshot, text, params=None, *, policy="conservative")`,
+- **`StandingQuery`** (`standing_query(snapshot, text, params=None, *, policy="conservative", max_rows=None)`,
   both graph kinds; see [standing queries](standing-queries.md)) holds the result of a
   [query](query.md): `result` (equal to `query` on the version, row for row and in order),
   `changes(other)` (the rows added and removed between two versions of the query, a multiset
@@ -912,7 +912,8 @@ fresh build's and are not exposed.
   gained on the target, each once; `count` and integer `sum` are maintained through counts and
   the other aggregates recomputed for the groups whose matches changed. Conservative maintains
   insertions and rebuilds, with the first such change as the reason, on any removal or change of
-  a weight or attribute the query reads; dynamic maintains every change. Queries with pattern
+  a weight or attribute the query reads; dynamic maintains every change. Queries with a
+  [row limit](query.md#results-and-errors) (`max_rows`), pattern
   predicates or `EXISTS` are evaluated from scratch on every version (`maintained` is `False`,
   every `at` a rebuild with the reason). An update raises an error exactly when `query` does on
   the target.
@@ -1600,6 +1601,7 @@ class overrides `items()`: that method gives the entries then, as for every othe
 | Cycle of negative cost under real-valued costs | `NegativeCycle(cycle)` | `NegativeCycleError` (`ValueError`; `.cycle`) |
 | Invalid serialized data, corrupted repository object or ref | `InvalidFormat` | `SnapshotFormatError` (`ValueError`) |
 | Malformed [query](query.md) text, or a clause that changes the graph in `query` (rather than `execute`) | `QuerySyntax { message, position }` | `QuerySyntaxError` (`ValueError`; `.position`) |
+| A step of a [Cypher query or statement](query.md#results-and-errors) above `max_rows` | `LimitExceeded(message)` | `LimitExceededError` (`OverflowError`) |
 | Malformed, unsafe or unstratifiable [Datalog](datalog.md) program | `QuerySyntax { message, position }` | `QuerySyntaxError` (`ValueError`; `.position`) |
 | Datalog evaluation above `max_facts` or `max_work` | `LimitExceeded(message)` | `LimitExceededError` (`OverflowError`) |
 | Malformed [RDF](rdf.md) document (or one that is not UTF-8) | `RdfSyntax { message, line, column, offset }` | `RdfSyntaxError` (`InvalidValueError`, `ValueError`; `.line`, `.column`, `.offset`) |

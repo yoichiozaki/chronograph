@@ -1,10 +1,10 @@
 # Query language
 
-`cg.query(snapshot, text, params=None)` (Rust `chronograph_core::query`) runs a **read-only
+`cg.query(snapshot, text, params=None, *, max_rows=None)` (Rust `chronograph_core::query`) runs a **read-only
 query** written in a subset of [openCypher](https://opencypher.org/), the language of Neo4j and
 the basis of ISO GQL, on one snapshot. Because a query reads only the snapshot it is given,
 running the same query on `snapshot.as_of(t)` or any other version is time travel.
-`cg.execute(graph, text, params=None)` (Rust `chronograph_core::execute`) runs a statement in
+`cg.execute(graph, text, params=None, *, max_rows=None)` (Rust `chronograph_core::execute`) runs a statement in
 the same language that may also create, change and delete nodes and edges, atomically, on a
 `Graph` workspace: see [changing a workspace](#changing-a-workspace). A graph database does this too;
 what one gains here are [answers that stay up to date](alternatives.md#answers-that-stay-up-to-date) and
@@ -324,6 +324,32 @@ evaluated by `RETURN`, and the rows after the page are not looked for. So
 `DISTINCT` and aggregates need every row, so with them every row is found and evaluated before
 the page is taken.
 
+**Limiting intermediate rows.** `max_rows` is a nonnegative integer or `None` (no limit).
+It bounds each step separately, not the sum of the steps. Count the rows each clause passes
+on, including matches a later clause discards or skips, and the rows collected for `ORDER BY`,
+aggregation, `DISTINCT` or `UNION` before taking a page or removing duplicates. For each
+variable-length relationship count the paths in its length range, even before testing the
+end node. The same limits apply inside each invocation of a subquery. A search that stops
+early (a full page or a successful `EXISTS`) does not count rows it never produces.
+This is not a limit on candidates examined, list sizes or elapsed time.
+
+Here the page needs one match, but counting needs all three, even though both return one row:
+
+```python
+assert len(cg.query(japan, "MATCH (n) RETURN n LIMIT 1", max_rows=1).rows) == 1
+try:
+    cg.query(japan, "MATCH (n) RETURN count(*)", max_rows=2)
+except cg.LimitExceededError as exc:
+    assert "MATCH" in str(exc) and "max_rows" in str(exc)
+else:
+    raise AssertionError("expected a third match")
+```
+
+`LimitExceededError` names the limit and the clause. `execute` leaves the workspace unchanged.
+For `standing_query` and `query_history` the limit applies afresh on each version. In Rust pass
+`&QueryOptions { max_rows: Some(2) }` as the last argument of `query_with`, `execute_with` or
+`query_history_with`, or use `StandingOptions::new().with_max_rows(Some(2))` with `StandingQuery::build_with`.
+
 Evaluation enumerates matches depth first from each candidate start node, so cost grows with the
 number of partial matches: anchor patterns with selective labels, properties or `WHERE`
 conditions on early variables, and bound variable-length patterns. Each row that completes a
@@ -369,7 +395,7 @@ many items as the graph has nodes, and otherwise asks every node whether it is i
 
 ## Changing a workspace
 
-`cg.execute(graph, text, params=None)` runs a statement on the `Graph` workspace `graph` and
+`cg.execute(graph, text, params=None, *, max_rows=None)` runs a statement on the `Graph` workspace `graph` and
 returns an `ExecuteResult`: a `QueryResult` with the rows of the statement's `RETURN` (none
 without one) and `counters`, an `UpdateCounters` with `nodes_created`, `nodes_deleted`,
 `edges_created`, `edges_deleted`, `properties_set`, `labels_added` and `labels_removed`. The
@@ -551,14 +577,14 @@ simple graph has; `GraphKindError` for relationship updates in a multigraph. Cal
 ## Standing queries
 
 A query that is asked again on every version can be registered once:
-`cg.standing_query(snapshot, text, params=None, *, policy="conservative")` returns a
+`cg.standing_query(snapshot, text, params=None, *, policy="conservative", max_rows=None)` returns a
 `StandingQuery` whose `at(target)` evaluates only the matches that involve changed elements and
 whose `result` always equals `query` on the version; `changes(other)` and `timeline(versions)`
 list the rows that appeared and disappeared. Every clause that reads is maintained; queries with a
 pattern predicate or an `EXISTS` subquery are evaluated from scratch on every version. See
 [standing queries](standing-queries.md).
 
-`cg.query_history(snapshot, text, params=None, *, since=None)` looks back instead: every row that the query
+`cg.query_history(snapshot, text, params=None, *, since=None, max_rows=None)` looks back instead: every row that the query
 has had along the history of `snapshot`, with the versions in which it came and went
 ([details](standing-queries.md#what-a-query-has-returned-query_history)).
 

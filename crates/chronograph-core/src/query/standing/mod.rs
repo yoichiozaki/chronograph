@@ -17,7 +17,8 @@
 //!   through counts; `min`, `max`, `avg`, `collect`, `DISTINCT` aggregates and `sum` of floats
 //!   are recomputed for the groups whose matches changed. `SKIP` and `LIMIT` are applied when
 //!   the rows are read.
-//! * **Recomputed**: pattern predicates and `EXISTS` subqueries, and a part of a query with more
+//! * **Recomputed**: queries with a [`StandingOptions::max_rows`] limit, pattern predicates
+//!   and `EXISTS` subqueries, and a part of a query with more
 //!   than 128 steps in its patterns: the start of a pattern and each hop (a relationship with the
 //!   node after it) count one, and so does an `UNWIND` or a `WITH`.
 //!   Such a query is evaluated from scratch on every version: [`StandingQuery::at`] reports
@@ -72,15 +73,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub use crate::spans::{HistoryStats, QueryHistory, RowSpan};
-pub use history::query_history;
+pub use history::{query_history, query_history_with};
 
-use super::QueryResult;
 use super::analysis::has_aggregate;
 use super::eval::Cx;
 use super::exec::{self, Layout, Program, ProjectOp, Row};
 use super::lists::Lists;
 use super::syntax::{self, Statement};
 use super::value::V;
+use super::{QueryOptions, QueryResult};
 use crate::attrs::{Attrs, Value};
 use crate::cancel::{Large, Ticker};
 use crate::error::{Error, Result};
@@ -103,10 +104,12 @@ use view::HandleView;
 pub struct StandingOptions {
     /// Which changes `at` maintains incrementally (see [`StandingQuery::at`]).
     pub policy: UpdatePolicy,
+    /// The limit per step of a fresh query on each version (see [`QueryOptions::max_rows`]).
+    pub max_rows: Option<u64>,
 }
 
 impl StandingOptions {
-    /// The defaults: the conservative policy.
+    /// The defaults: the conservative policy and no row limit.
     pub fn new() -> Self {
         Self::default()
     }
@@ -114,6 +117,13 @@ impl StandingOptions {
     /// Sets the update policy.
     pub fn with_policy(mut self, policy: UpdatePolicy) -> Self {
         self.policy = policy;
+        self
+    }
+
+    /// Sets the row limit. With a limit each version is evaluated from scratch, so the
+    /// same rows count as in a fresh query, even when a `LIMIT` stops it early.
+    pub fn with_max_rows(mut self, max_rows: Option<u64>) -> Self {
+        self.max_rows = max_rows;
         self
     }
 }
@@ -197,6 +207,7 @@ pub struct QueryChanges {
 struct Compiled {
     text: String,
     params: BTreeMap<String, Value>,
+    options: QueryOptions,
     stmt: Statement,
     /// The right sides of the `IN`s of `stmt` with `params`, for every version.
     lists: Arc<Lists>,
@@ -457,7 +468,8 @@ fn maintained(
 /// The rows of a fresh query on `snapshot`, as values, and its matching work.
 fn fresh(query: &Compiled, snapshot: &Snapshot) -> Result<(Vec<Values>, u64)> {
     let ticker = Ticker::new();
-    let (result, work) = exec::run_counted(snapshot, &query.stmt, &query.params)?;
+    let (result, work) =
+        exec::run_counted_with(snapshot, &query.stmt, &query.params, &query.options)?;
     let rows = result.rows.iter().map(|row| {
         ticker.tick();
         row.iter().map(V::from_value).collect()
@@ -639,8 +651,15 @@ impl StandingQuery {
             lists,
             text: text.to_owned(),
             params: params.clone(),
+            options: QueryOptions {
+                max_rows: options.max_rows,
+            },
             columns,
-            unsupported: shape::unsupported(&stmt),
+            unsupported: if options.max_rows.is_some() {
+                Some("a max_rows limit")
+            } else {
+                shape::unsupported(&stmt)
+            },
             reads: Reads::of(&stmt),
             late_trails: shape::late_trails(&stmt),
             stmt,
@@ -930,7 +949,8 @@ impl StandingQuery {
     /// floats by their bits) and are listed in the fixed order of [`QueryChanges`], so a row
     /// that only moves within an ordered result is not a change; for a query with `SKIP` or
     /// `LIMIT` the results are its pages. `other` must be a version of the same query (text
-    /// and parameters; `IndexMismatch` otherwise) in the same lineage (`UnrelatedLineage`):
+    /// and parameters, not necessarily the same row limit or policy; `IndexMismatch` otherwise)
+    /// in the same lineage (`UnrelatedLineage`):
     /// any version, sibling or ancestor. `O(c log c)` for `c` changed rows from a version to
     /// one that [`StandingQuery::at`] derived from it or back, `O(r log r)` for `r` rows
     /// otherwise.
@@ -1025,7 +1045,7 @@ impl StandingQuery {
     }
 
     /// Whether [`StandingQuery::at`] maintains this result incrementally (`false` for a query
-    /// whose constructs standing queries evaluate from scratch on every version, and while a
+    /// with a row limit or constructs evaluated from scratch on every version, and while a
     /// maintained evaluation raises an error that the query skips).
     pub fn is_maintained(&self) -> bool {
         matches!(self.inner.data, Data::Maintained(_))

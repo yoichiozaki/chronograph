@@ -218,6 +218,7 @@ def checked(value: Any) -> bool | None:
 class Model:
     def __init__(self, graph: PropertyGraph) -> None:
         self.graph = graph
+        self.peak_rows = 0
 
     def attributes(self, x: Any) -> dict[str, Any]:
         if isinstance(x, Node):
@@ -443,12 +444,18 @@ class Model:
                     names = [name for _, name in columns(projection)]
                     rows = [dict(zip(names, values, strict=True)) for values in self.project(projection, rows)]
                 case ("return", projection):
-                    return self.project(projection, rows)
+                    result = self.project(projection, rows)
+                    self.peak_rows = max(self.peak_rows, len(result))
+                    return result
+            self.peak_rows = max(self.peak_rows, len(rows))
         return rows
 
     def project(self, projection: dict[str, Any], rows: list[Row]) -> list[list[Any]]:
         items = columns(projection)
         grouped = any(has_aggregate(e) for e, _ in items)
+        if grouped or projection["distinct"] or projection["order"]:
+            # A leading projection can collect the implicit input row even if its page is empty.
+            self.peak_rows = max(self.peak_rows, len(rows))
         # Each row of the result with the rows that it comes from.
         out: list[tuple[list[Any], list[Row]]]
         if grouped:
@@ -468,6 +475,8 @@ class Model:
             out = [([self.evaluate(e, g[0] if g else {}, g) for e, _ in items], g) for _, g in groups]
         else:
             out = [([self.evaluate(e, row) for e, _ in items], [row]) for row in rows]
+        if projection["distinct"] or projection["order"]:
+            self.peak_rows = max(self.peak_rows, len(out))
         if projection["distinct"]:
             out = distinct(out, lambda pair: pair[0])
 
@@ -647,11 +656,14 @@ class Generator:
 
     With ``failing``, expressions can divide by zero, most often in the properties of patterns. Which of the rows are
     looked at before an error is up to the engine, so such queries are compared with the engine, not with the model.
+    With ``exhaustive``, every clause runs to completion, without subqueries or variable-length paths, so the lengths
+    of the intermediate tables give the exact row limit.
     """
 
-    def __init__(self, rng: random.Random, *, failing: bool = False) -> None:
+    def __init__(self, rng: random.Random, *, failing: bool = False, exhaustive: bool = False) -> None:
         self.rng = rng
         self.failing = failing
+        self.exhaustive = exhaustive
 
     def pick(self, **weights: float) -> str:
         return self.rng.choices(list(weights), list(weights.values()))[0]
@@ -857,7 +869,8 @@ class Generator:
         what = self.pick(
             numbers=25, strings=5, text=4, label=5 * bool(node), type=3 * bool(edge), convert=2, nodes=4 * bool(node), null=2,
             connect=20 * inner, negate=5 * inner, member=8 * inner, node_in=2 * bool(inner and node and nodes),
-            quantifier=5 * inner, joined=7 * bool(inner and node), exists=5 * inner, guard=5 * inner,
+            quantifier=5 * inner, joined=7 * bool(inner and node and not self.exhaustive),
+            exists=5 * (inner and not self.exhaustive), guard=5 * inner,
         )  # fmt: skip
         operators = ["=", "<>", "<", "<=", ">", ">="]
         match what:
@@ -954,7 +967,8 @@ class Generator:
             lengths = [(1, 2), (0, 1), (2, 2), (0, 2), (1, None), (2, 3), (0, 0)]
             if self.failing:
                 lengths += [(2, 2), (2, 3), (3, 3)]
-            hops = rng.choice(lengths) if self.chance(0.4 if self.failing else 0.2) else None
+            variable = not self.exhaustive and self.chance(0.4 if self.failing else 0.2)
+            hops = rng.choice(lengths) if variable else None
             kind = "trail" if hops else "edge"
             # An edge of another type can make a graph large enough for a trail that fails at the edges before it.
             often = self.failing and hops is not None
@@ -1124,7 +1138,7 @@ class Generator:
             "items": items,
             "order": order,
             "skip": rng.randint(0, 2) if self.chance(0.15) else None,
-            "limit": rng.randint(0, 4) if self.chance(0.2) else None,
+            "limit": rng.randint(0, 4) if not self.exhaustive and self.chance(0.2) else None,
             "where": self.boolean(visible, 1, where=True) if not last and self.chance(0.3) else None,
         }
         if grouped or only_distinct:

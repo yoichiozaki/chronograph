@@ -86,6 +86,18 @@ class Writes(unittest.TestCase):
             cg.execute(g, "RETURN 1", {1: 2})  # type: ignore[dict-item]
         self.assertEqual(g.commit("c", timestamp=2).commit_id, expected.commit("c", timestamp=2).commit_id)
 
+    def test_row_limit_rolls_back_writes_and_generated_ids(self) -> None:
+        g, expected = people().branch(), people().branch()
+        for work in (g, expected):
+            work.set_node_attr("al", "pending", True)
+        text = "CREATE (a:Temp) WITH a MATCH (p:Person) CREATE (a)-[:KNOWS]->(p) RETURN id(a)"
+        with self.assertRaisesRegex(cg.LimitExceededError, "MATCH"):
+            cg.execute(g, text, max_rows=1)
+        self.assertEqual((g.node_count, g.edge_count), (2, 1))
+        self.assertTrue(g.node_attrs("al")["pending"])
+        self.assertEqual(cg.execute(g, text, max_rows=2).rows, cg.execute(expected, text).rows)
+        self.assertEqual(g.commit("c", timestamp=2).commit_id, expected.commit("c", timestamp=2).commit_id)
+
     def test_nesting_is_limited(self) -> None:
         def nested(levels: int) -> str:
             return "".join(f"FOREACH (x{i} IN [1] | " for i in range(levels)) + "CREATE (:T)" + ")" * levels

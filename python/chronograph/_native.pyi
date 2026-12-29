@@ -1355,13 +1355,17 @@ def _float_from_bits(bits: int) -> float: ...
 def _open_repository(path: str | os.PathLike[str], lock_timeout: FloatInput) -> Repository: ...
 def _open_remote_repository(url: str, token: str | None, timeout: FloatInput) -> RemoteRepository: ...
 def _query(
-    snapshot: Snapshot, text: str, params: Mapping[str, AttrInput | None] | None = None
+    snapshot: Snapshot,
+    text: str,
+    params: Mapping[str, AttrInput | None] | None = None,
+    max_rows: SupportsIndex | None = None,
 ) -> tuple[list[str], list[tuple[AttrValue | None, ...]]]: ...
 def _execute(
     graph: Graph,
     text: str,
     params: Mapping[str, AttrInput | None] | None,
     result: Callable[[list[str], list[tuple[AttrValue | None, ...]], dict[str, int]], _T],
+    max_rows: SupportsIndex | None = None,
 ) -> _T: ...
 def _watched(items: Iterable[_T]) -> Iterator[_T]: ...
 
@@ -1445,6 +1449,7 @@ def _standing_query(
     text: str,
     params: Mapping[str, AttrInput | None] | None = None,
     policy: Policy = "conservative",
+    max_rows: SupportsIndex | None = None,
 ) -> _StandingQuery: ...
 
 # (The columns, the rows, for each of them the versions and times since and until which it was there, and the stats.)
@@ -1460,6 +1465,7 @@ def _query_history(
     text: str,
     params: Mapping[str, AttrInput | None] | None = None,
     since: str | None = None,
+    max_rows: SupportsIndex | None = None,
 ) -> _QueryHistory: ...
 
 # RDF interchange (wrapped by chronograph.rdf).
