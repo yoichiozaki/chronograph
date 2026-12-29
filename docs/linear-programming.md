@@ -482,9 +482,17 @@ is feasible and has its integers; each node but the root is the child of one bra
 points; and in each leaf the multipliers prove, over the bounds that the branches above leave, that
 the part is empty or its bound no better than the answer.
 
-The tree has at most `stats["nodes"]` nodes: what lies below a node whose own bound is enough is left out. A
-node keeps the multipliers that are not zero, at most one for each constraint, and no solution. So
-the size is at most that of `nodes` times the number of constraints; the numbers can be long.
+The tree has at most `max(1, stats["nodes"])` nodes. What lies below a node whose own bound is enough
+is left out. Each node keeps only the nonzero multipliers, at most one per constraint, and no solution.
+If rounding the bounds inward leaves no integer, the root alone proves infeasibility without solving
+even one relaxation:
+
+```python
+half = Fraction(1, 2)
+empty = alg.linear_program([0], bounds=(half, half), integers=[0], max_nodes=0)
+assert empty.status == "infeasible" and empty.stats["nodes"] == 0
+assert empty.tree == [{"kind": "infeasible", "duals": {}}]
+```
 
 ### Where it ends
 
