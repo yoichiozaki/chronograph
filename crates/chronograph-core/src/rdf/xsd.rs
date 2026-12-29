@@ -10,10 +10,10 @@
 //! Lexical forms follow XSD 1.1 strictly: no leading or trailing white space. A year is a 64-bit
 //! integer: a date or time whose year does not fit is well-formed, but [`parse`] cannot give its
 //! value. Comparisons follow XPath: numbers are promoted (integer → decimal → float → double) and
-//! compared by value, strings by code point, `false < true`, and dates and times on the time line, where a value
-//! without a time zone is compared with one that has a time zone only when they are more than
-//! 14 hours apart (otherwise the order is indeterminate, `None`). Values of different kinds are
-//! incomparable (`None`).
+//! compared by value, strings by code point, `false < true`, and dates and times on the time line,
+//! where a value without a time zone is compared with one that has a time zone only when they are
+//! more than 14 hours apart (otherwise the order is indeterminate, `None`). Values of different
+//! kinds are incomparable (`None`).
 //!
 //! ```
 //! use std::cmp::Ordering;
