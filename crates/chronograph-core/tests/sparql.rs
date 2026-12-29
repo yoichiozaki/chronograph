@@ -4585,6 +4585,49 @@ fn dates_without_a_time_zone_are_sorted_as_if_in_utc() {
 }
 
 #[test]
+fn delete_and_insert_clauses_are_read_the_same_with_and_without_with() {
+    let error = |text: &str| match Update::parse(text, None) {
+        Err(Error::QuerySyntax { position, message }) => (position, message),
+        other => panic!("{text}: {other:?}"),
+    };
+    let with = "WITH <urn:g> ";
+    for text in [
+        "DELETE { ?s ?p ?o } WHERE { ?s ?p ?o }",
+        "INSERT { ?s ?p _:b } USING <urn:h> WHERE { ?s ?p ?o }",
+        "DELETE { ?s ?p ?o } INSERT { ?o ?p ?s } WHERE { ?s ?p ?o }",
+    ] {
+        assert!(Update::parse(text, None).is_ok(), "{text}");
+        assert!(Update::parse(&format!("{with}{text}"), None).is_ok());
+    }
+    for text in [
+        "DELETE { ?s ?p _:b } WHERE { ?s ?p ?o }",
+        "DELETE { ?s ?p ?o } INSERT { ?s ?p } WHERE { ?s ?p ?o }",
+        "INSERT { ?s ?p ?o }",
+        "INSERT { ?s ?p ?o } DELETE { ?s ?p ?o } WHERE { ?s ?p ?o }",
+    ] {
+        let (position, message) = error(text);
+        assert_eq!(
+            error(&format!("{with}{text}")),
+            (position + with.len(), message)
+        );
+    }
+    for (text, position) in [
+        ("INSERT DATA { <urn:s> <urn:p> 1 }", 7),
+        ("DELETE DATA { <urn:s> <urn:p> 1 }", 7),
+        ("DELETE WHERE { ?s ?p ?o }", 7),
+        ("LOAD <urn:x>", 0),
+    ] {
+        assert!(Update::parse(text, None).is_ok(), "{text}");
+        assert_eq!(error(&format!("{with}{text}")).0, with.len() + position);
+    }
+    assert!(
+        error("WITH <urn:g> LOAD <urn:x>")
+            .1
+            .contains("DELETE or INSERT after WITH")
+    );
+}
+
+#[test]
 fn results_have_a_json_form() {
     let s = parse(
         "<http://example.org/a> <http://example.org/p> \"q\\\"uote\"@en , _:b1 , \"1.5\"^^<http://www.w3.org/2001/XMLSchema#decimal> .",
