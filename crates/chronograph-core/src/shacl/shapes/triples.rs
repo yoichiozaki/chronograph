@@ -192,3 +192,36 @@ impl Triples {
             .collect()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rdf::{Format, Graphs, ParseOptions, load_into};
+    use crate::shacl::ShapesGraph;
+    use crate::shacl::shapes::compile;
+
+    #[test]
+    fn blank_nodes_are_labelled_when_two_of_them_are_compared() {
+        let labelled = |graph: &ShapesGraph| {
+            let triples = graph.join().unwrap().triples;
+            compile(&triples).unwrap();
+            triples.stable.get().map(|labels| labels.len())
+        };
+        let parse = |ttl: &str| {
+            let ttl = format!("PREFIX sh: <{SH}> PREFIX : <urn:> {ttl}");
+            let document = ShapesGraph::parse(&ttl, Format::Turtle, None).unwrap();
+            let mut g = Graph::new_multi(true);
+            load_into(&mut g, &ttl, Format::Turtle, &ParseOptions::default()).unwrap();
+            let snapshot = ShapesGraph::from_snapshot(&g.commit(""), &Graphs::default()).unwrap();
+            [document, snapshot]
+        };
+        let members = "[ sh:class :C ; sh:nodeKind sh:IRI ] ".repeat(40);
+        for graph in parse(&format!(":S sh:targetNode :a ; sh:or ( {members} ) .")) {
+            assert_eq!(labelled(&graph), None);
+        }
+        // Two values of one property have an order: a document says nothing about it, but a snapshot has
+        // got its labels from the content.
+        let two = ":S sh:targetNode :a ; sh:not [ sh:class :C ] , [ sh:class :D ] .";
+        assert_eq!(parse(two).each_ref().map(labelled), [Some(2), Some(0)]);
+    }
+}

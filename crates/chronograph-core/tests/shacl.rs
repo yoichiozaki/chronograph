@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use chronograph_core::datalog::DatalogOptions;
 use chronograph_core::ontology::{Profile, Reasoner};
 use chronograph_core::rdf::{self, Dataset, Format, Graphs, ParseOptions, Quad, RdfView};
-use chronograph_core::shacl::{Path, Shapes, ValidationResult, Validator};
+use chronograph_core::shacl::{Path, Shapes, ShapesGraph, ValidationResult, Validator};
 use chronograph_core::{Error, Graph, Snapshot, UpdateMode, UpdatePolicy, Value};
 use common::{ONE_IN, small_stack};
 
@@ -75,6 +75,23 @@ fn check_equal_to_fresh(v: &Validator, what: &str) {
     assert_eq!(v.focus_node_count(), fresh.focus_node_count(), "{what}");
     assert_eq!(v.conforms(), fresh.conforms(), "{what}");
     assert_eq!(v.result_count(), fresh.result_count(), "{what}");
+    let counts = v.focus_node_counts();
+    assert_eq!(counts, fresh.focus_node_counts(), "{what}");
+    assert!(
+        counts
+            .iter()
+            .map(|(s, _)| s)
+            .eq(&v.shapes().targeted_shapes())
+    );
+    assert_eq!(
+        counts.iter().map(|(_, n)| n).sum::<u64>(),
+        v.focus_node_count()
+    );
+    let mut severities: BTreeMap<_, u64> = BTreeMap::new();
+    for r in v.results().iter() {
+        *severities.entry(r.severity().into()).or_default() += 1;
+    }
+    assert_eq!(v.severity_counts(), &severities, "{what}");
 }
 
 /// `changes` between two versions, both ways, against a count of the results of both. Returns the
@@ -4693,4 +4710,432 @@ fn validations_follow_the_blank_nodes_that_the_shapes_graph_shares_with_the_data
         }
     }
     assert!(found.iter().all(|&n| n > 100), "{found:?}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Counts, checks of one node, explanations and imports.
+
+#[test]
+fn a_target_that_finds_nothing_shows_in_the_counts() {
+    let shapes = shapes(
+        "ex:A sh:targetClass ex:Person ; sh:property [ sh:path ex:name ; sh:minCount 1 ;
+             sh:severity sh:Warning ] .
+         ex:B sh:targetClass ex:Persom ; sh:nodeKind sh:Literal .
+         ex:Off sh:targetClass ex:Person ; sh:deactivated true . ex:None sh:class ex:Person .",
+    );
+    let mut g = Graph::new_multi(true);
+    load(&mut g, "ex:a a ex:Person . ex:b a ex:Person ; ex:name 1 .");
+    let first = g.commit("");
+    let v = Validator::build(&first, &shapes).unwrap();
+    let counts = |v: &Validator| -> Vec<(String, u64)> {
+        let counts = v.focus_node_counts().into_iter();
+        counts.map(|(s, n)| (s.replace(EX, ""), n)).collect()
+    };
+    assert_eq!(counts(&v), [("A".to_string(), 2), ("B".to_string(), 0)]);
+    let one = BTreeMap::from([(sh("Warning").as_str().into(), 1)]);
+    assert_eq!(v.severity_counts(), &one);
+    // Now the class of the second target has an instance, and the only warning is gone.
+    let mut g = first.branch();
+    toggle_all(&mut g, "ex:a ex:name 2 ; a ex:Persom .");
+    let v = v.at(&g.commit("")).unwrap();
+    assert_eq!(counts(&v), [("A".to_string(), 2), ("B".to_string(), 1)]);
+    let one = BTreeMap::from([(sh("Violation").as_str().into(), 1)]);
+    assert_eq!(v.severity_counts(), &one);
+    check_equal_to_fresh(&v, "after the update");
+}
+
+#[test]
+fn checks_of_a_node_are_those_of_a_validation_that_targets_it() {
+    let bare: String = RICH
+        .replace(
+            "ex:Off a sh:NodeShape ; sh:targetClass ex:Person ;",
+            "ex:Off",
+        )
+        .replace("a rdfs:Class , sh:NodeShape", "a sh:NodeShape")
+        .lines()
+        .filter(|l| !l.starts_with("  sh:target"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let names = [
+        "PersonShape",
+        "WorksForCompany",
+        "WorksForThing",
+        "NamedShape",
+        "CompanyShape",
+        "EmployeeShape",
+        "TagShape",
+        "Student",
+        "Off",
+    ];
+    let mut nodes: Vec<String> = (0..6).map(|i| ex(&format!("p{i}"))).collect();
+    nodes.extend([
+        ex("c0"),
+        ex("c1"),
+        ex("nobody"),
+        "\"lit\"".into(),
+        "_:none".into(),
+    ]);
+    let targets =
+        "ex:p0 , ex:p1 , ex:p2 , ex:p3 , ex:p4 , ex:p5 , ex:c0 , ex:c1 , ex:nobody , \"lit\"";
+    let each = names.map(|n| shapes(&format!("{bare} ex:{n} sh:targetNode {targets} .")));
+    let rich = shapes(RICH);
+    let pool = pool();
+    let mut rng = Rng(0xC4EC_0C4E);
+    let (mut model, mut found) = (BTreeSet::new(), 0);
+    let mut snapshot = Graph::new_multi(true).commit("");
+    let mut v = Validator::build_with(&snapshot, &rich, UpdatePolicy::Dynamic, None).unwrap();
+    for _ in 0..12 {
+        for _ in 0..25 {
+            let t = &pool[rng.below(pool.len())];
+            if !model.remove(t) {
+                model.insert(t.clone());
+            }
+        }
+        snapshot = commit(&snapshot, &model, "");
+        v = v.at(&snapshot).unwrap();
+        for (name, shapes) in names.iter().zip(&each) {
+            let expected = Validator::build(&snapshot, shapes).unwrap();
+            for node in &nodes {
+                let results = v.check(node, &ex(name)).unwrap();
+                if node == "_:none" {
+                    let other = v.check(&ex("nobody"), &ex(name)).unwrap();
+                    let components = |r: &[ValidationResult]| -> Vec<String> {
+                        r.iter().map(|r| r.constraint_component().into()).collect()
+                    };
+                    assert_eq!(components(&results), components(&other));
+                    continue;
+                }
+                assert_eq!(results, expected.results_for(node), "{name} {node}");
+                assert!(*name != "Off" || results.is_empty());
+                found += results.len();
+            }
+        }
+    }
+    assert!(found > 1000, "{found}");
+    for (node, shape, why) in [
+        (
+            ex("p0"),
+            ex("Nothing"),
+            "is not a shape of the shapes graph",
+        ),
+        (ex("p0"), ex("Person"), "is not a shape of the shapes graph"),
+        ("no node".into(), ex("NamedShape"), "no node"),
+    ] {
+        let e = v.check(&node, &shape).unwrap_err();
+        assert!(matches!(e, Error::InvalidArgument(_)), "{e:?}");
+        assert!(e.to_string().contains(why), "{e}");
+    }
+}
+
+/// What a result says, and the same of all that explains it.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Why(Vec<String>, Vec<Why>);
+
+fn why_by_asking(v: &Validator, r: &ValidationResult) -> Why {
+    let reasons = v.explain(r).unwrap();
+    let mut inside: Vec<Why> = reasons.iter().map(|r| why_by_asking(v, r)).collect();
+    inside.sort();
+    let path = r
+        .path()
+        .map(|p| p.as_predicate().unwrap_or("?").to_string());
+    let value = r.value().map(str::to_string);
+    let said = [r.focus_node(), r.source_shape(), r.constraint_component()].map(str::to_string);
+    Why(said.into_iter().chain(path).chain(value).collect(), inside)
+}
+
+/// The same from the graph of a report, for the objects of `p` of `node`.
+fn why_in_graph(report: &Dataset, node: &str, p: &str) -> Vec<Why> {
+    let of = |node: &str, p: &str| -> Vec<String> {
+        let quads = report.quads().iter();
+        let quads =
+            quads.filter(|q| q.subject().to_node_id() == node && q.predicate().as_str() == sh(p));
+        quads.map(|q| q.object().to_node_id()).collect()
+    };
+    let results = of(node, p);
+    let mut out: Vec<Why> = results
+        .iter()
+        .map(|r| {
+            let said = [
+                "focusNode",
+                "sourceShape",
+                "sourceConstraintComponent",
+                "resultPath",
+                "value",
+            ];
+            Why(
+                said.iter().flat_map(|p| of(r, p)).collect(),
+                why_in_graph(report, r, "detail"),
+            )
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+#[test]
+fn explanations_are_the_results_of_the_shapes_inside() {
+    let mut rng = Rng(0x0DE7_A115);
+    let nodes = "ex:n0 , ex:n1 , ex:n2 , ex:n3 , ex:n4";
+    let (mut deep, mut explained) = (0, 0);
+    for _ in 0..200 / ONE_IN {
+        let checks = random_checks(&mut rng, 3, false);
+        let mut ttl = String::new();
+        let label = write_checks(&checks, &mut rng, &mut ttl);
+        let outer = shapes(&format!(
+            "{ttl} ex:S sh:targetNode {nodes} ; sh:node {label} ."
+        ));
+        let inner = shapes(&format!("{ttl} {label} sh:targetNode {nodes} ."));
+        let mut g = Graph::new_multi(true);
+        for _ in 0..6 {
+            let [s, o] = [0, 0].map(|_| ex(&format!("n{}", rng.below(5))));
+            toggle(&mut g, [&s, &o, &ex(["p", "q"][rng.below(2)])]);
+        }
+        let data = g.commit("");
+        let v = Validator::build(&data, &outer).unwrap();
+        let alone = Validator::build(&data, &inner).unwrap();
+        for r in v.results().iter() {
+            // (Two constraints of one component can give the same result, which explains once.)
+            let mut expected = alone.results_for(r.focus_node());
+            expected.dedup();
+            assert_eq!(v.explain(r).unwrap(), expected, "{ttl}");
+            assert_eq!(r.value(), Some(r.focus_node()));
+            explained += 1;
+        }
+        let mut expected: Vec<Why> = v.results().iter().map(|r| why_by_asking(&v, r)).collect();
+        expected.sort();
+        deep += expected
+            .iter()
+            .flat_map(|w| &w.1)
+            .filter(|w| !w.1.is_empty())
+            .count();
+        let details = v.report_with_details().unwrap();
+        assert_eq!(details.results(), v.report().results());
+        let graph = details.to_dataset().unwrap();
+        let mut quads = graph.quads().iter();
+        let top = quads
+            .find(|q| q.object().to_node_id() == sh("ValidationReport"))
+            .unwrap();
+        assert_eq!(
+            why_in_graph(&graph, &top.subject().to_node_id(), "result"),
+            expected
+        );
+    }
+    assert!(
+        explained > 200 / ONE_IN && deep > 20 / ONE_IN,
+        "{explained} {deep}"
+    );
+}
+
+#[test]
+fn explanations_follow_the_meaning_of_each_component() {
+    let shapes = shapes(
+        "ex:A sh:path ex:p ; sh:minCount 1 . ex:B sh:path ex:q ; sh:minCount 1 . ex:C sh:class ex:C .
+         ex:NA sh:property ex:A . ex:NB sh:property ex:B .
+         ex:And sh:targetNode ex:none , ex:p , ex:pq ; sh:and ( ex:A ex:B ) .
+         ex:Or sh:targetNode ex:none , ex:p , ex:pq ; sh:or ( ex:A ex:B ) .
+         ex:Xone sh:targetNode ex:none , ex:p , ex:pq ; sh:xone ( ex:A ex:B ) .
+         ex:Not sh:targetNode ex:none , ex:p , ex:pq ; sh:not ex:A .
+         ex:Two sh:targetNode ex:none ; sh:node ex:NA , ex:NB , ex:C .
+         ex:Min sh:targetNode ex:pq ; sh:path ex:r ; sh:qualifiedValueShape ex:C ; sh:qualifiedMinCount 2 .
+         ex:Max sh:targetNode ex:pq ; sh:path ex:r ; sh:qualifiedValueShape ex:C ; sh:qualifiedMaxCount 0 .",
+    );
+    let mut g = Graph::new_multi(true);
+    load(
+        &mut g,
+        "ex:p ex:p 1 . ex:pq ex:p 1 ; ex:q 1 ; ex:r ex:c , ex:d . ex:c a ex:C .",
+    );
+    let v = Validator::build(&g.commit(""), &shapes).unwrap();
+    let mut found = BTreeMap::new();
+    for r in v.results().iter() {
+        let key = [r.source_shape(), r.focus_node()]
+            .map(|s| s.replace(EX, ""))
+            .join(" ");
+        assert!(
+            found
+                .insert(key, rows(&v.explain(r).unwrap()))
+                .is_none_or(|_| true)
+        );
+    }
+    let (a, b) = ("none <p> - MinCount - -", "none <q> - MinCount - -");
+    let expected: [(&str, &[&str]); 9] = [
+        ("And none", &[a, b]),
+        ("And p", &["p <q> - MinCount - -"]),
+        ("Or none", &[a, b]),
+        ("Xone none", &[a, b]),
+        ("Xone pq", &[]),
+        ("Not p", &[]),
+        ("Not pq", &[]),
+        ("Two none", &[a, b, "none - none Class - -"]),
+        ("Max pq", &[]),
+    ];
+    for (key, rows) in expected {
+        assert_eq!(found[key], rows, "{key}");
+    }
+    assert_eq!(found["Min pq"], ["d - d Class - -"]);
+    assert_eq!(found.len(), 10, "{found:?}");
+    let e = v.explain_failure(&ex("p"), &ex("Zzz"), &sh("NodeConstraintComponent"), None);
+    assert!(matches!(e, Err(Error::InvalidArgument(_))));
+}
+
+#[test]
+fn details_of_recursive_shapes_end() {
+    // Each of the three knows the next one and none has a name.
+    let shapes = shapes(
+        "ex:S sh:targetNode ex:a ; sh:property ex:Knows , ex:Named .
+         ex:Knows sh:path ex:knows ; sh:node ex:S . ex:Named sh:path ex:name ; sh:minCount 1 .",
+    );
+    let mut g = Graph::new_multi(true);
+    load(
+        &mut g,
+        "ex:a ex:knows ex:b . ex:b ex:knows ex:c . ex:c ex:knows ex:a .",
+    );
+    let v = Validator::build(&g.commit(""), &shapes).unwrap();
+    let node = v
+        .results()
+        .iter()
+        .find(|r| r.value().is_some())
+        .unwrap()
+        .clone();
+    assert_eq!(
+        rows(&v.explain(&node).unwrap()),
+        ["b <knows> c Node - -", "b <name> - MinCount - -"]
+    );
+    let graph = v.report_with_details().unwrap().to_dataset().unwrap();
+    let count = |p: &str| {
+        let of_p = graph
+            .quads()
+            .iter()
+            .filter(|q| q.predicate().as_str() == sh(p));
+        of_p.count()
+    };
+    // Two results: `a` has no name, and it knows `b`, which has none and knows `c`, which has none and
+    // knows `a`, which has none. That `c` knows `a` is explained by the second result as well, which
+    // would lead back. So five results are inside, each of which explains one other.
+    assert_eq!(
+        (count("result"), count("focusNode"), count("detail")),
+        (2, 7, 5)
+    );
+}
+
+/// The parts of a shapes graph, none of which has a blank node of another one.
+fn parts(ttl: &str) -> Vec<&str> {
+    ttl.trim().split("\n\n").collect()
+}
+
+#[test]
+fn imports_are_what_one_document_with_all_of_them_is() {
+    let parts = parts(RICH);
+    let mut rng = Rng(0x01AB_0127);
+    let whole = shapes(RICH);
+    let pool = pool();
+    let graph =
+        |ttl: &str| ShapesGraph::parse(&format!("{PREFIXES}{ttl}"), Format::Turtle, None).unwrap();
+    let iri = |i: usize| ex(&format!("part{i}"));
+    let mut refused = 0;
+    for round in 0..20 {
+        // A tree of the parts, and links to anywhere, themselves included.
+        let mut links: Vec<Vec<usize>> = vec![Vec::new(); parts.len()];
+        for i in 1..parts.len() {
+            links[rng.below(i)].push(i);
+            links[rng.below(parts.len())].push(rng.below(parts.len()));
+        }
+        let says = |i: usize| -> String {
+            let list: Vec<String> = links[i].iter().map(|j| format!("ex:part{j}")).collect();
+            if list.is_empty() {
+                return parts[i].to_string();
+            }
+            format!("{} ex:part{i} owl:imports {} .", parts[i], list.join(" , "))
+        };
+        // Documents and snapshots, all given to the first or half of them to another one.
+        let docs: Vec<(String, ShapesGraph)> = (0..parts.len())
+            .map(|i| {
+                let doc = if rng.below(2) == 0 {
+                    graph(&says(i))
+                } else {
+                    let snapshot = labelled(&says(i));
+                    ShapesGraph::from_snapshot(&snapshot, &Graphs::default()).unwrap()
+                };
+                (iri(i), doc)
+            })
+            .collect();
+        let joined = docs[0].1.with_imports(docs.iter().cloned()).unwrap();
+        let joined = Shapes::compile(&joined).unwrap();
+        assert_eq!(joined.missing_imports(), []);
+        assert_eq!(joined.shape_count(), whole.shape_count());
+        assert_eq!(joined.targeted_shapes(), whole.targeted_shapes());
+        let mut model = BTreeSet::new();
+        (0..40 + round).for_each(|_| {
+            model.insert(pool[rng.below(pool.len())].clone());
+        });
+        let data = commit(&Graph::new_multi(true).commit(""), &model, "");
+        let results = [&joined, &whole].map(|s| {
+            let v = Validator::build(&data, s).unwrap();
+            let mut all = rows(&v.results());
+            all.sort();
+            all
+        });
+        assert_eq!(results[0], results[1]);
+        assert!(!results[0].is_empty());
+        // Without one of them it is missing, and so is what only it leads to.
+        let gone = 1 + rng.below(parts.len() - 1);
+        let rest = docs.iter().filter(|(name, _)| *name != iri(gone)).cloned();
+        match Shapes::compile(&docs[0].1.with_imports(rest).unwrap()) {
+            Ok(some) => assert_eq!(some.missing_imports(), [iri(gone).into()]),
+            // The others can need a shape of it.
+            Err(e) => {
+                let why = format!("(imports that were not given: {})", iri(gone));
+                assert!(e.to_string().ends_with(&why), "{e}");
+                refused += 1;
+            }
+        }
+    }
+    assert!((1..20).contains(&refused), "{refused}");
+}
+
+#[test]
+fn imports_have_imports_and_blank_nodes_of_their_own() {
+    let graph =
+        |ttl: &str| ShapesGraph::parse(&format!("{PREFIXES}{ttl}"), Format::Turtle, None).unwrap();
+    // The same label four times: in the shapes, in two imports and in the data.
+    let c = graph("_:b sh:targetNode ex:c ; sh:path ex:p ; sh:hasValue _:b .");
+    let b = graph(
+        "<urn:b> owl:imports <urn:c> , <urn:d> . _:b sh:targetNode ex:b ; sh:path ex:p ; sh:hasValue _:b .",
+    );
+    let b = b.with_imports([("urn:c".to_string(), c.clone())]).unwrap();
+    let a =
+        "<urn:a> owl:imports <urn:b> . _:b sh:targetNode ex:a ; sh:path ex:p ; sh:hasValue _:b .";
+    let import = [("urn:b".to_string(), b)];
+    let data = labelled(&format!(
+        "ex:a ex:p _:b . ex:b ex:p _:b . ex:c ex:p _:b . ex:shapes {{ {a} }}"
+    ));
+    let check = |shapes: &ShapesGraph, expected: &[&str]| {
+        let shapes = Shapes::compile(&shapes.with_imports(import.clone()).unwrap()).unwrap();
+        assert_eq!(shapes.missing_imports(), ["urn:d".into()]);
+        assert_eq!(shapes.shape_count(), 3);
+        let v = Validator::build(&data, &shapes).unwrap();
+        assert_eq!(rows(&v.results()), expected);
+        for r in v.results().iter() {
+            assert_eq!(
+                v.check(r.focus_node(), r.source_shape()).unwrap(),
+                [r.clone()]
+            );
+        }
+        // Three blank nodes, none of them called as another one.
+        let used = v
+            .shapes()
+            .targeted_shapes()
+            .into_iter()
+            .collect::<BTreeSet<_>>();
+        assert_eq!(used.len(), 3);
+    };
+    let [of_a, of_b, of_c] = ["a", "b", "c"].map(|n| format!("{n} <p> - HasValue - -"));
+    check(&graph(a), &[&of_a, &of_b, &of_c]);
+    // The graph that is in the data shares its node, its imports share none.
+    let named = Graphs::named(&ex("shapes")).unwrap();
+    let shared = ShapesGraph::from_snapshot(&data, &named).unwrap();
+    check(&shared, &[&of_b, &of_c]);
+    let e = graph(a)
+        .with_imports([("relative".to_string(), c)])
+        .unwrap_err();
+    assert!(e.to_string().contains("not an absolute IRI"), "{e}");
 }

@@ -1719,8 +1719,8 @@ MUTATIONS = [
     Mutation(
         "the labels of blank nodes in the shapes graph decide which constraint comes first",
         "crates/chronograph-core/src/shacl/shapes/triples.rs",
-        "        if !stable.is_empty() {",
-        "        if false && !stable.is_empty() {",
+        "                let stable = self.stable.get_or_init(|| self.stable_labels());",
+        "                let stable = self.stable.get_or_init(HashMap::new);",
         "the_names_of_blank_nodes_in_shapes_decide_about_nothing",
         target="shacl",
     ),
@@ -1767,8 +1767,8 @@ MUTATIONS = [
     Mutation(
         "a validation report makes one node of a shape and a focus node with its label",
         SHACL_API,
-        "            twice.retain(|label| !shared.has(label));\n",
-        "            twice.retain(|label| false && !shared.has(label));\n",
+        "        twice.retain(|label| !shared.has(label));\n",
+        "        twice.retain(|label| false && !shared.has(label));\n",
         "reports_keep_the_blank_nodes_of_the_shapes_graph_and_of_the_data_apart",
         target="shacl",
     ),

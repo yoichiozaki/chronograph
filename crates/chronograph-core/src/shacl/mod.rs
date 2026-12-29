@@ -240,15 +240,22 @@ impl fmt::Debug for Shapes {
 
 impl Shapes {
     /// The shapes of a shapes graph and of all that it imports.
-    /// `InvalidArgument` for a shapes graph that is not well-formed (with the reason) or has a parallel
-    /// edge that is no triple; every shape is checked, whether or not a target leads to it.
+    /// `InvalidArgument` for a shapes graph that is not well-formed (with the reason, and the imports that
+    /// are missing) or has a parallel edge that is no triple; every shape is checked, whether or not a
+    /// target leads to it.
     pub fn compile(graph: &ShapesGraph) -> Result<Shapes> {
         let graph::Joined {
             triples,
             foreign,
             missing,
         } = graph.join()?;
-        let compiled = shapes::compile(&triples)?;
+        let compiled = shapes::compile(&triples).map_err(|e| match e {
+            Error::InvalidArgument(why) if !missing.is_empty() => Error::InvalidArgument(format!(
+                "{why} (imports that were not given: {})",
+                missing.join(", ")
+            )),
+            e => e,
+        })?;
         let index = deps::Index::new(&compiled);
         let compared = compiled.compared();
         Ok(Shapes {
