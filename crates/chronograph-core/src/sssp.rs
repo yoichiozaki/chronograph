@@ -212,9 +212,9 @@ pub struct SsspStats {
     pub heap_pushes: u64,
     /// Priority-queue removals (including stale entries).
     pub heap_pops: u64,
-    /// Label-trie nodes newly allocated for this version: copies of shared nodes and new nodes,
-    /// new roots of a taller trie included (incremental only; every other block is shared with
-    /// the previous index).
+    /// Label-trie allocations during a sparse update (including blocks later pruned or
+    /// re-shared), or in the result of a densified update. Includes new roots of a taller
+    /// trie. Zero for builds and rebuilds.
     pub copied_blocks: u64,
     /// Labels invalidated because their tree path used a removed or more expensive arc
     /// (dynamic policy only).
@@ -975,14 +975,19 @@ impl Labels {
     /// The new labels. `affected` are the labels the update invalidated. Every other written
     /// label strictly improved, so on the dense path the labels that differ from `base` plus the
     /// invalidated labels restored unchanged are exactly the distinct labels written.
-    fn finish(self, affected: &[Handle]) -> Finished {
+    fn finish(mut self, affected: &[Handle]) -> Finished {
         match self.dense {
-            None => Finished {
-                labels: self.trie,
-                changed: self.touched.len() as u64,
-                copied: self.copies.copied + self.copies.created,
-                densified: false,
-            },
+            None => {
+                if !affected.is_empty() {
+                    self.trie.reshare_restored(&self.base);
+                }
+                Finished {
+                    labels: self.trie,
+                    changed: self.touched.len() as u64,
+                    copied: self.copies.copied + self.copies.created,
+                    densified: false,
+                }
+            }
             Some(dense) => {
                 let mut copies = CopyStats::default();
                 let (labels, differing) = PVec::from_dense_sharing(&dense, &self.base, &mut copies);

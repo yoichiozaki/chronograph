@@ -1,12 +1,12 @@
 //! Persistent triangle counts of an undirected graph, maintained across versions.
 //!
 //! The index stores the number of triangles at every node in a persistent trie
-//! ([`crate::pvec`]) plus the total. Self-loops never belong to a triangle and are ignored
-//! (they do not count towards degrees either). Builds use the degree-ordered "forward"
-//! algorithm: every edge is directed from the endpoint of smaller `(degree, ID)` to the
+//! ([`crate::pvec`]) plus the total. Self-loops never belong to a triangle or count towards
+//! clustering degrees. Builds use the "forward" algorithm: every non-loop edge is directed
+//! from the endpoint of smaller `(adjacency length, ID)` (a loop counts once) to the
 //! larger one (one pass over the adjacency builds these forward lists), and each triangle is
 //! found once from its smallest vertex by intersecting forward lists, which hold at most
-//! `√(2m)` entries each: `O(n + m^{3/2})` in total, `O(n + m)` on a star.
+//! `√(2m)` entries each: `O(bound + m^{3/2})`, `O(bound + m)` on a star, plus ID ranking.
 //!
 //! Advancing to a descendant processes the changed edges one at a time, each against the graph
 //! "previous version, minus the removals processed so far, plus the insertions processed so

@@ -118,7 +118,10 @@ fn canonical(snapshot: &Snapshot) -> (Vec<Handle>, HandleIndex) {
 /// itself) and the second over the nodes `w` without outgoing arcs, whose score is spread
 /// evenly. Iterations stop after `max_iterations` or once an iteration changes the scores by at
 /// most `tolerance` (L1). `InvalidArgument` unless `0 <= damping <= 1` and `tolerance >= 0`
-/// (both finite). `O(iterations · (n + m))`.
+/// (both finite). Before iterating, sorts IDs in `O(n log n)` and builds neighbor arrays
+/// in `O(n + m)` with a dense handle index. For widely spaced handles the index instead
+/// stores `n` sorted entries and each neighbor lookup costs `O(log n)`. Each iteration
+/// takes `O(n + m)`.
 ///
 /// ```
 /// use chronograph_core::{Graph, PageRankOptions, pagerank};
@@ -257,7 +260,10 @@ impl LabelPropagation {
 /// label (UTF-8 order of IDs). On a directed graph both incoming and outgoing arcs count, so a
 /// neighbor linked in both directions counts twice; a node without neighbors keeps its label.
 /// Stops after `max_iterations`, or earlier at a fixed point (which further iterations would
-/// not change). `O(iterations · m log n)`.
+/// not change). As for [`pagerank`], setup sorts IDs in `O(n log n)` and builds neighbor
+/// arrays in `O(n + m)` with a dense handle index, or with `O(log n)` lookups for widely
+/// spaced handles. Each iteration takes `O(n + m log d)` for maximum neighbor count `d`
+/// (at least 2 for the logarithm).
 ///
 /// ```
 /// use chronograph_core::{Graph, label_propagation};

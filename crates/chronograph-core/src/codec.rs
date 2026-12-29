@@ -188,7 +188,8 @@ pub(crate) fn invalid(msg: impl Into<String>) -> Error {
     Error::InvalidFormat(msg.into())
 }
 
-/// Encodes `snapshot`'s content. `O(n log n + m)`.
+/// Encodes `snapshot`'s content. `O(n log n + m log n + bytes)`: each edge needs two
+/// binary searches for endpoint indexes, even when there are no attributes.
 pub(crate) fn encode(snapshot: &Snapshot) -> Vec<u8> {
     let ticker = Ticker::new();
     let nodes = snapshot.nodes();
@@ -229,6 +230,8 @@ pub(crate) fn encode(snapshot: &Snapshot) -> Vec<u8> {
         put_bytes(&mut out, n.as_bytes());
     }
     let index = |id: &Arc<str>| -> u64 {
+        #[cfg(test)]
+        crate::graph::work::add(&crate::graph::work::ENDPOINT_SEARCHES, 1);
         nodes
             .binary_search(id)
             .expect("edge endpoints are nodes of the snapshot") as u64
