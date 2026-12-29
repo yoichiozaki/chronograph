@@ -10,6 +10,7 @@
 use crate::attrs::Value;
 use crate::cancel::poll;
 use crate::error::{Error, Result};
+use crate::rdf::lex::hex_digits;
 
 /// The most levels that a statement may nest, and that lists and maps it builds may nest: a
 /// parenthesis, a list, a map, an index, the arguments of a call, `CASE`, a comprehension, a
@@ -460,15 +461,9 @@ impl<'a> Lexer<'a> {
                         '0' => '\0',
                         '\\' | '\'' | '"' => e,
                         'u' => {
-                            // Exactly four hexadecimal digits (`from_str_radix` alone would
-                            // also take a sign).
-                            let hex = self.src.get(self.pos..self.pos + 4).unwrap_or("");
-                            let code = (hex.len() == 4
-                                && hex.bytes().all(|b| b.is_ascii_hexdigit()))
-                            .then(|| u32::from_str_radix(hex, 16).ok())
-                            .flatten()
-                            .and_then(char::from_u32)
-                            .ok_or_else(|| syntax_error("invalid \\u escape", at))?;
+                            let code = hex_digits(self.src, self.pos, 4)
+                                .and_then(char::from_u32)
+                                .ok_or_else(|| syntax_error("invalid \\u escape", at))?;
                             self.pos += 4;
                             code
                         }

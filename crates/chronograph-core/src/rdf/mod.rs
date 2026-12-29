@@ -80,7 +80,7 @@ pub(crate) mod check;
 pub(crate) mod dataset;
 pub(crate) mod graphs;
 pub mod iri;
-mod lex;
+pub(crate) mod lex;
 pub(crate) mod mapping;
 mod ntriples;
 mod sha384;
