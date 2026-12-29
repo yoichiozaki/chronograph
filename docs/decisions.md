@@ -3873,7 +3873,7 @@ order.
        not variables but values, and the text without them is refused as before. Otherwise everybody would write texts by hand, with
        the quotation marks of others in them.
      - **`YEAR` and its neighbors answer for a date.** The standard knows them for `xsd:dateTime` only and wants an error for `xsd:date`.
-       No other store that we have tried insists on that, and nobody can want the error.
+       rdflib and Oxigraph answer as we do now, and nobody can want the error.
      - **Readers stay silent about what they leave out, unless they are asked.** JSON-LD and RDF/XML define that a name without a
        meaning gives no triple, so it is no mistake of the document. `dropped=` gives a report of the first hundred and the number of
        all, or an error. The command line, which people read, always says it.
