@@ -429,7 +429,8 @@ impl PyRepository {
     ) -> PyResult<PySnapshot> {
         let (base, snap, repo) = (parse_opt(base)?, snapshot.inner.clone(), &self.inner);
         let check = Check::read(py, name, check)?;
-        let inner = Resolve::read(resolve)?.run_with(py, implied_nodes, move |options| {
+        let multi = snap.is_multigraph();
+        let inner = Resolve::read(resolve)?.run_with(py, implied_nodes, multi, move |options| {
             repo.publish_checked(name, &snap, base, options, |version| check.ask(version))
         })?;
         Ok(PySnapshot { inner })
@@ -1114,7 +1115,8 @@ impl PyTransaction {
         let (name, message, timestamp) = (&self.name, &self.message, self.timestamp);
         let (resolve, check) = (&self.resolve, &self.check);
         let publish = |workspace: &mut core::Graph| {
-            resolve.run_with(py, self.implied_nodes, move |options| {
+            let multi = workspace.is_multigraph();
+            resolve.run_with(py, self.implied_nodes, multi, move |options| {
                 // A new ref whose block neither edited nor committed: nothing to publish.
                 if base.is_none()
                     && workspace.parent_id().is_none()

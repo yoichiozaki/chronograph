@@ -998,8 +998,8 @@ An update compares what it expects its losses to cost with a full evaluation, wh
   `cargo run --release -p chronograph-core --example pagerank_updates`). `damping` must lie in
   `[0, 1)` and `tolerance` be positive. The residual of a cycle shrinks only by a factor
   `damping` per round, so a damping factor very close to 1 cannot always be certified: an update
-  stops when the rounding errors alone exceed half the tolerance, when the decay observed over
-  the last pass predicts more than four times the remaining work, or after about a million
+  stops when the rounding errors alone exceed half the tolerance even after cleanup, when the
+  decay over the last pass predicts more than four times the remaining work, or after about a million
   rounds of pushes over the graph (`2²⁰`). `at(target)` then rebuilds (`mode == "rebuild"`), as
   it does when either version has no nodes, and `stats["reason"]` names the cause (`"the
   previous version has no nodes"`, `"the target version has no nodes"`, `"the update exceeded
@@ -1007,7 +1007,7 @@ An update compares what it expects its losses to cost with a full evaluation, wh
   pushes"`, `"the rounding errors exceeded half the tolerance"` or `"the uniform part of the
   residual could not be folded in"`); `stats["pushes"]` then counts the abandoned attempt too.
   A build that stops this way raises `ConvergenceError` (`NoConvergence`) promptly instead of
-  running for hours.
+  running for hours. Here `.iterations` counts pushes in the failed build, capped at `2³² − 1`.
 - `local_index(s, function, *, radius=1)` stores `function(snapshot, node)` for every node. The
   function must depend only on the graph within `radius` hops of the node, ignoring direction
   (nodes, edges, weights and attributes there). `at(target)` calls it again only for the nodes
