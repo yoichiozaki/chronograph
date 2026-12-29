@@ -188,6 +188,13 @@ pub(super) fn sin_cos(x: f64) -> (f64, f64) {
     (if x < 0.0 { -sin } else { sin }, cos)
 }
 
+/// Remove whole turns before adding angles or taking multiples of them.
+pub(super) fn reduced_angle(x: f64) -> f64 {
+    let (q, r) = quarter_turns(x.abs());
+    let angle = f64::from(q) * std::f64::consts::FRAC_PI_2 + r;
+    if x < 0.0 { -angle } else { angle }
+}
+
 /// `x >= 0` as `(q, r)`: `x` is `q pi/2 + r` plus whole turns, `q` is below 4 and `|r|` at most
 /// `pi/4`.
 fn quarter_turns(x: f64) -> (u32, f64) {

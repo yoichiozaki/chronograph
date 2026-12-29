@@ -476,7 +476,10 @@ pub fn neighborhood_function(
             break;
         }
         counters = next;
-        out.push(counters.iter().map(Hll::estimate).sum());
+        // Switching from linear counting to raw HLL can lower the estimate, but
+        // every pair already reached is still reachable at the next hop.
+        let estimate = counters.iter().map(Hll::estimate).sum::<f64>();
+        out.push(estimate.max(out[out.len() - 1]));
         t += 1;
     }
     Ok(out)

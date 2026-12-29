@@ -40,6 +40,13 @@ def laplacian_energy(g: Any, removed: str | None, weighted: bool) -> float:
 
 @needs_networkx
 class Centrality(OracleCase):
+    def test_raw_katz_with_large_constant(self) -> None:
+        for v, alpha, score in (("a", 0.0, 1e308), ("b", 0.1, 1.2e308)):
+            s = cg.from_edges([("a", v, 2)], directed=True)
+            x = alg.katz_centrality(s, alpha=alpha, beta=1e308, weighted=True, normalized=False, max_iter=3)
+            self.assertEqual(x["a"], 1e308)
+            self.assertTrue(math.isclose(x[v], score, rel_tol=1e-15))
+
     def test_degree(self) -> None:
         for seed, directed in itertools.product(SEEDS, (False, True)):
             s, g = random_pair(seed, 20, 40, directed=directed, loops=True)

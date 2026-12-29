@@ -254,6 +254,9 @@ assert morning.edge_attr("HND", "ITM", "time") == [480]
 | `resistance_distance`, `effective_graph_resistance` | Gaussian elimination of the grounded Laplacian without subtractions (the star-mesh transform), so results keep a small relative error at any weight scale | `O(n^3)` |
 | `kemeny_constant` | `Σ d(u) d(v) R(u, v) / Σ d(v)` over the pairs of nodes, with the total weights `d` and the resistance distances `R` for the weights as conductances, from the same elimination. An eigenvalue formula would subtract from 1 what rounding cannot tell from 1 when the walk seldom leaves a node or a group | `O(n^3)` |
 
+HyperANF reports the running maximum of the estimated pair counts: changing estimators must
+not undo a reachable pair. `effective_diameter` interpolates on that same sequence.
+
 ## Components and connectivity
 
 | Function | Method | Cost |
@@ -295,7 +298,7 @@ alone, and they are computed for `beta = ±1`, to which `tol` then refers.
 | `rich_club_coefficient`, `average_neighbor_degree`, `average_degree_connectivity` | Degree statistics | `O(n + m)` |
 | `common_neighbors`, `jaccard_coefficient`, `adamic_adar_index`, `resource_allocation_index`, `preferential_attachment`, `common_neighbor_centrality` | Link prediction scores for given pairs or all non-edges | `O(d(u) + d(v))` per pair; `common_neighbor_centrality` with `alpha < 1` adds one breadth-first search per distinct first node (`O(n + m)` each, `O(n)` memory) |
 | `simrank_similarity` | SimRank iteration (one pair, one source's row, one target's column or all; NetworkX ignores a `target` given without `source` and returns all) | `O(iterations · Σ d(u) d(v))` |
-| `density`, `degree_histogram`, `degree_assortativity_coefficient`, `numeric_assortativity_coefficient`, `attribute_assortativity_coefficient` | Pearson assortativity (NaN when undefined) on differences taken before any rounding, so degrees above `2**53` and values with a large common offset stay distinct; labels are counted exactly | `O(n + m)` |
+| `density`, `degree_histogram`, `degree_assortativity_coefficient`, `numeric_assortativity_coefficient`, `attribute_assortativity_coefficient` | Pearson assortativity (NaN when undefined) on exact differences for degrees and for measurements that are all plain Python integers; other measurements are read as floats before subtraction. Labels are counted exactly | `O(n + m)` |
 | `overall_reciprocity`, `reciprocity`, `is_regular`, `is_k_regular`, `is_complete`, `is_empty`, `number_of_selfloops`, `nodes_with_selfloops`, `non_edges` | Scans | `O(n + m)` (`non_edges` `O(n^2)`) |
 
 ## Directed acyclic graphs
@@ -427,7 +430,9 @@ eigenvalue is repeated, as in complete graphs, cycles and grids of equal sides, 
 projection of the first node onto the eigenspace (of the next one if that projection is 0). So
 the vector is unique, whatever the solver finds first. `spectral_ordering` sorts by decreasing
 value and breaks ties by ID. Values are tied if they follow each other within the rounding errors:
-`16 n ε` over the relative gap to the next eigenvalue, at most `1e-8`. Symmetric nodes, whose
+`16 n ε` over the relative gap to the next eigenvalue, at most `1e-8`. This is also the threshold
+for a zero coordinate or projection. For a repeated eigenvalue, normalizing the projection
+divides the tie tolerance by its length, still capped at `1e-8`. Symmetric nodes, whose
 values are equal, are therefore in ID order.
 
 ```python
@@ -453,6 +458,9 @@ assert abs(alg.algebraic_connectivity(pairs, weighted=True) - 1) < 1e-15
 | `random_walks`, `node2vec_walks` | Uniform or weighted walks (DeepWalk); node2vec's `p`/`q` second-order bias, recomputed over the current node's neighbors at every step (seeded) | `O(n + m + walks · length · log Δ)`; node2vec `O(n + m + walks · length · Δ log Δ)` |
 | `approximate_personalized_pagerank` | Andersen–Chung–Lang push on the lazy walk; residual below `epsilon · d(v)`; `alpha` in `(0, 1]` with `1 - alpha` rounding below 1 (`LimitExceededError` if it takes more than `2**32` pushes, at once where that is certain) | at most `1 / (epsilon · alpha)` pushes, on a small graph about `n ln(1 / epsilon) / alpha` |
 | `sweep_cut`, `pagerank_nibble` | Best-conductance prefix of a score order; PageRank-Nibble local cluster (the push above, then a sweep) | `O(Σ d(v) + k log k)` for the sweep |
+
+In exact arithmetic the push scores are lower bounds. Floating-point rounding can put a score
+slightly above its exact value even for tiny `epsilon`; no score exceeds 1.
 
 ## Planarity and layouts
 

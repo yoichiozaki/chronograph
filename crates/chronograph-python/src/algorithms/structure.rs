@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use chronograph_core as core;
 use core::algorithms as alg;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyString};
+use pyo3::types::{PyDict, PyInt, PyString};
 
 use super::advanced::mapping;
 use super::{Out, ToPy, ids, one_or_many, opt_id, pair_refs, pairs, refs, snapshot_result};
@@ -346,17 +346,29 @@ fn degree_assortativity_coefficient(
 }
 
 /// Numeric assortativity: the Pearson correlation of the ``values`` (a mapping from node to
-/// number, read as a float) at the two ends of every edge; NaN if undefined.
+/// number) at the two ends of every edge; NaN if undefined. For plain integers the
+/// differences are taken exactly; other mappings are read as floats.
 #[pyfunction]
 fn numeric_assortativity_coefficient(
     py: Python<'_>,
     snapshot: PyRef<'_, PySnapshot>,
     values: &Bound<'_, PyAny>,
 ) -> PyResult<f64> {
-    let read =
-        |k: &Bound<'_, PyAny>, v| Ok((check_id(k, "node")?, arg::read(&v, &"a value in values")?));
-    let map: HashMap<String, f64> = mapping(values, "values", read)?.into_iter().collect();
+    let mut integers = HashMap::new();
+    let map: HashMap<String, f64> = mapping(values, "values", |k, v| {
+        let id = check_id(k, "node")?;
+        let number = arg::read(&v, &"a value in values")?;
+        if v.is_exact_instance_of::<PyInt>() {
+            integers.insert(id.clone(), crate::lp::int_to_big(&v)?);
+        }
+        Ok((id, number))
+    })?
+    .into_iter()
+    .collect();
     let g = snapshot.inner.clone();
+    if integers.len() == map.len() {
+        return py.compute(move || alg::integer_assortativity_coefficient(&g, &integers));
+    }
     py.compute(move || alg::numeric_assortativity_coefficient(&g, |id| map.get(id).copied()))
 }
 

@@ -7,6 +7,7 @@ use super::determinant::{Arcs, arborescences};
 use super::frozen::{Frozen, NONE};
 use super::search::{INF, search};
 use super::{require_directed, require_nodes, require_undirected, square};
+use crate::bigint::BigInt;
 use crate::cancel::{self, Ticker};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
@@ -166,11 +167,10 @@ pub fn number_of_spanning_trees(
             }
         }
     }
-    let count = arborescences(&arcs).map_or(f64::INFINITY, |count| count.to_f64());
-    if count.is_finite() {
-        Ok(count)
-    } else {
-        Err(Error::Overflow("spanning tree count"))
+    // Integers just above (2^53 - 1) * 2^971 still round to f64::MAX.
+    match arborescences(&arcs) {
+        Ok(count) if count <= BigInt::from((1u64 << 53) - 1).shl(971) => Ok(count.to_f64()),
+        _ => Err(Error::Overflow("spanning tree count")),
     }
 }
 
