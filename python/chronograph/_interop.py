@@ -255,6 +255,11 @@ def _weight(value: SupportsIndex) -> int:
     return _arrow_arguments(value, None)[0]
 
 
+def _networkx_weight(value: Any) -> Any:
+    """Unbox NumPy data without copying a caller's indexable container as an attribute."""
+    return _plain(value) if type(value).__module__ == "numpy" else value
+
+
 def _is_row(item: object) -> bool:
     """Whether an object has values in an order, as a row of a NumPy array or of a data frame has, and is no text."""
     kind = type(item)
@@ -436,7 +441,7 @@ def from_networkx(
     weight, attributes = _text_or_none("weight", weight), _switch("attributes", attributes)
     if not (node_id is None or callable(node_id)):
         raise TypeError(f"node_id must be callable, not {type(node_id).__name__}")
-    message, default = _message(message), _weight(_plain(default_weight))
+    message, default = _message(message), _weight(_networkx_weight(default_weight))
     convert: Callable[[_Node], Any] = node_id if node_id is not None else (lambda node: node)
     ids: dict[_Node, Any] = {}
     seen: dict[Any, _Node] = {}
@@ -463,7 +468,7 @@ def from_networkx(
 
         def parallel() -> Iterator[tuple[Any, Any, str, Any, dict[str, Any] | None]]:
             for u, v, key, data in graph.edges(keys=True, data=True):  # type: ignore[call-overload, unused-ignore]
-                w = default if weight is None else _plain(data.get(weight, default))
+                w = default if weight is None else _networkx_weight(data.get(weight, default))
                 yield ids[u], ids[v], str(key), w, _imported_attrs(data, weight) if attributes else None
 
         # The native batches read the generator themselves, so that whichever problem comes first
@@ -475,7 +480,7 @@ def from_networkx(
 
     def triples() -> Iterable[tuple[Any, Any, Any]]:
         for u, v, data in _watched(graph.edges(data=True)):
-            w = default if weight is None else _plain(data.get(weight, default))
+            w = default if weight is None else _networkx_weight(data.get(weight, default))
             yield (ids[u], ids[v], w if type(w) is int else _weight(w))
 
     for chunk in _chunks(triples()):

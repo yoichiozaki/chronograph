@@ -609,6 +609,18 @@ class NetworkX(unittest.TestCase):
         s = cg.from_networkx(nx.DiGraph([("a", "b", {"fare": 3})]), attributes=flag)
         self.assertEqual(s.edge_attrs("a", "b"), {"fare": 3})
 
+    def test_indexable_weights_are_not_converted_as_attribute_lists(self) -> None:
+        class Weight(list[int]):
+            def __index__(self) -> int:
+                return self[0]
+
+        for kind in (nx.Graph, nx.MultiDiGraph):
+            graph = kind()
+            graph.add_edge("a", "b", weight=Weight([3]))
+            graph.add_edge("b", "c")
+            snapshot = cg.from_networkx(graph, default_weight=Weight([5]))
+            self.assertEqual(snapshot.edges(), [("a", "b", 3), ("b", "c", 5)])
+
     def test_node_id_results_keep_their_identity(self) -> None:
         labels: dict[Any, str] = {1: Folded("A"), 2: Folded("a"), 3: "b"}
         for graph in (nx.Graph(), nx.MultiDiGraph()):
