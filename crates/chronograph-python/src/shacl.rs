@@ -2,14 +2,14 @@
 //! documented API is the Python module; these classes and functions are its native half.
 
 use chronograph_core as core;
-use core::rdf;
+use core::rdf::ParseOptions;
 use core::shacl::{Path, ShaclStats, Shapes, ValidationResult, Validator};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 
 use crate::cancel::{Compute, list};
 use crate::ontology::PyReasoner;
-use crate::rdf::{Document, GraphNames, graph_names, graphs_arg};
+use crate::rdf::{Document, GraphNames, JsonLdRead, graph_names, graphs_arg};
 use crate::{IntoPyResult, PySnapshot, cannot_pickle, parse_policy, to_py_err};
 
 mod exc {
@@ -61,12 +61,14 @@ impl PyShapes {
 
 /// The shapes of the graphs `graphs` of a snapshot or a document read as by `rdf.parse`.
 #[pyfunction]
+#[pyo3(signature = (source, format, base, graphs, ld=None))]
 fn _shacl_shapes(
     py: Python<'_>,
     source: &Bound<'_, PyAny>,
     format: Option<&str>,
     base: Option<String>,
     graphs: GraphNames,
+    ld: Option<JsonLdRead>,
 ) -> PyResult<PyShapes> {
     let graphs = graphs_arg(&graphs)?;
     if let Ok(s) = source.cast::<PySnapshot>() {
@@ -79,9 +81,11 @@ fn _shacl_shapes(
     let document = Document::new(py, source, format.unwrap_or("turtle"))?;
     let inner = py
         .compute(move || {
-            let dataset =
-                document.read(|text, format| rdf::parse_dataset(text, format, base.as_deref()))?;
-            Shapes::from_dataset_graphs(&dataset, &graphs)
+            let options = ParseOptions {
+                base,
+                ..ParseOptions::default()
+            };
+            Shapes::from_dataset_graphs(&document.dataset(&options, ld)?, &graphs)
         })?
         .map_err(shacl_err)?;
     Ok(PyShapes { inner })

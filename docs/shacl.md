@@ -67,13 +67,26 @@ assert "sh:conforms false" in report and "sh:focusNode ex:bob" in report
 
 ## Shapes graphs
 
-`shacl.Shapes(source, format=None, *, base=None, graph=None)` compiles a shapes graph: a document
+`shacl.Shapes(source, format=None, *, base=None, graph=None, contexts=None, expand_context=None,
+rdf_direction=None)` compiles a shapes graph: a document
 (text, UTF-8 bytes or a path, read like [`rdf.parse`](rdf.md); Turtle unless `format` or a path's
 extension says otherwise) or a snapshot that holds RDF. The shapes graph is the default graph of
 either, or [what `graph` selects](#the-data-graph). `validator` also takes a snapshot whose
 default graph is the shapes graph directly. Compiled shapes are immutable and shared by every
 validator built from them, and they do not follow versions: compile again after a commit that
 changes the shapes. `owl:imports` is not followed.
+
+Shapes in JSON-LD get the contexts that they refer to as in [`rdf.parse`](rdf.md#json-ld-11), because nothing
+is fetched: `contexts` has the documents by their URLs, `expand_context` is an initial context, and
+`rdf_direction` says what becomes of `@direction`. These options are for documents in JSON-LD only.
+
+```python
+terms = {"sh": shacl.SH, "ex": EX, "class": {"@id": "sh:targetClass", "@type": "@id"},
+         "path": {"@id": "sh:path", "@type": "@id"}, "least": "sh:minCount", "property": "sh:property"}
+document = '{"@context": "https://example.org/terms", "class": "ex:Person", "property": {"path": "ex:name", "least": 1}}'
+named = shacl.Shapes(document, "jsonld", contexts={"https://example.org/terms": {"@context": terms}})
+assert named.shape_count == 2
+```
 
 SHACL Core is implemented in full:
 
@@ -738,11 +751,11 @@ The [WebAssembly protocol](wasm.md) has an index kind and three operations:
 
 | `op` | Fields | Result |
 |---|---|---|
-| `index` with `kind: "shacl"` | `snapshot` and `graph`, or `reasoner` (an index, whose entailments are validated); `shapes` (a snapshot) or `shapes_data` with `shapes_format` ("turtle") and `shapes_base`; `shapes_graph`, `policy` ("conservative") | `{index, kind, version, mode, policy, conforms, results, focus_nodes, graph, profile, stats}` (`results` is the number of results, `profile` that of the reasoner or `null`) |
+| `index` with `kind: "shacl"` | `snapshot` and `graph`, or `reasoner` (an index, whose entailments are validated); `shapes` (a snapshot) or `shapes_data` with `shapes_format` ("turtle"), `shapes_base`, `shapes_contexts`, `shapes_expand_context` and `shapes_rdf_direction`; `shapes_graph`, `policy` ("conservative") | `{index, kind, version, mode, policy, conforms, results, focus_nodes, graph, profile, stats}` (`results` is the number of results, `profile` that of the reasoner or `null`) |
 | `index_at` | `index`, and `snapshot` or, for a validator of entailments, `reasoner` | the summary of the moved index |
 | `index_read` | `index`, `node` (optional) | `{conforms, results: [{focus_node, path, value, source_shape, constraint_component, severity, messages, source_constraint}]}`, sorted; the results of the focus node `node` only if given |
 | `shacl_changes` | `index`, `other`: two versions of one validation | `{version, added: [results], removed: [results]}` |
-| `shacl_validate` | `data` (a snapshot) and `graph`, or `reasoner`; `shapes` or `shapes_data`, `shapes_format`, `shapes_base`, `shapes_graph` | `{conforms, results}`: a one-shot validation |
+| `shacl_validate` | `data` (a snapshot) and `graph`, or `reasoner`; `shapes` or `shapes_data`, `shapes_format`, `shapes_base`, `shapes_contexts`, `shapes_expand_context`, `shapes_rdf_direction`, `shapes_graph` | `{conforms, results}`: a one-shot validation |
 | `shacl_report` | `index` | the report graph as a new snapshot (serialize it with `rdf_serialize`) |
 
 `graph` selects the data graph and `shapes_graph` the shapes graph: the node ID of a named graph,

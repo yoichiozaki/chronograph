@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import collections
 import copy
+import json
 import logging
 import pathlib
 import random
@@ -23,7 +24,7 @@ import threading
 import unittest
 import unittest.mock
 from collections.abc import Iterable
-from typing import cast
+from typing import Any, cast
 
 import chronograph as cg
 from _cases import ONE_IN, some
@@ -573,6 +574,56 @@ class ShaclApiTests(unittest.TestCase):
         formats = '"ntriples", "nquads", "turtle", "trig", "rdfxml" or "jsonld"'
         with self.assertRaisesRegex(cg.InvalidValueError, formats):
             shacl.Shapes(b"\xff", "nope")
+
+    def test_shapes_in_json_ld_take_their_contexts_and_a_base(self) -> None:
+        data = rdf.parse(
+            '@prefix ex: <http://example.org/> . ex:a a ex:P ; ex:says "x"@ar--rtl . ex:b a ex:P ; ex:says "x"@ar .',
+            "turtle",
+        )
+        body = {
+            "@id": "http://example.org/S",
+            "target": "http://example.org/P",
+            "property": {"@id": "_:p", "path": "http://example.org/says", "value": {"@value": "x", "@language": "ar"}},
+        }
+        terms: dict[str, object] = {
+            "@vocab": shacl.SH,
+            "target": {"@id": "targetClass", "@type": "@id"},
+            "path": {"@type": "@id"},
+            "value": "hasValue",
+        }
+        named = json.dumps({"@context": "../shapes", **body})
+        url, base = "http://example.org/shapes", "http://example.org/a/b"
+        turtle = '''@prefix sh: <http://www.w3.org/ns/shacl#> . @prefix ex: <http://example.org/> .
+            ex:S sh:targetClass ex:P ; sh:property _:p . _:p sh:path ex:says ; sh:hasValue "x"@ar .'''
+        expected = shacl.validator(data, shacl.Shapes(turtle)).results
+        self.assertEqual([r.focus_node for r in expected], ["http://example.org/a"])
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory, "shapes.jsonld")
+            path.write_text(named, encoding="utf-8")
+            for shapes in (
+                shacl.Shapes(named, "jsonld", base=base, contexts={url: {"@context": terms}}),
+                shacl.Shapes(path, base=base, contexts={url: json.dumps({"@context": terms})}),
+                shacl.Shapes(json.dumps(body), "jsonld", expand_context=terms),
+                shacl.Shapes(json.dumps(body), "jsonld", expand_context=url, contexts={url: {"@context": terms}}),
+            ):
+                self.assertEqual(shacl.validator(data, shapes).results, expected)
+            with self.assertRaisesRegex(cg.RdfSyntaxError, "loading remote context failed"):
+                shacl.Shapes(path, base=base)
+
+        # The direction of a text is lost, or a part of its datatype.
+        directed = json.dumps(body).replace('"@language": "ar"', '"@language": "ar", "@direction": "rtl"')
+        found = []
+        for direction in (None, "i18n-datatype"):
+            shapes = shacl.Shapes(directed, "jsonld", expand_context=terms, rdf_direction=direction)
+            found.append([r.focus_node for r in shacl.validator(data, shapes).results])
+        self.assertEqual(found, [["http://example.org/a"], ["http://example.org/a", "http://example.org/b"]])
+
+        options: list[dict[str, Any]] = [{"contexts": {}}, {"expand_context": {}}, {"rdf_direction": "i18n-datatype"}]
+        for option in options:
+            with self.assertRaisesRegex(cg.InvalidValueError, "a snapshot is given"):
+                shacl.Shapes(rdf.parse(turtle, "turtle"), **option)
+            with self.assertRaisesRegex(cg.InvalidValueError, "JSON-LD options require the jsonld format"):
+                shacl.Shapes(turtle, **option)
 
     def test_named_graphs(self) -> None:
         doc = (

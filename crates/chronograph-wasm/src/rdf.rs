@@ -125,30 +125,35 @@ fn context_text(value: &Json, what: &str, initial: bool) -> Result<String, ApiEr
     Ok(text)
 }
 
-fn jsonld(a: &Args) -> Result<JsonLd, ApiError> {
+/// The options of reading JSON-LD in the fields `contexts`, `expand_context` and `rdf_direction`, whose names
+/// begin with `prefix`.
+pub(crate) fn jsonld(a: &Args, prefix: &str) -> Result<JsonLd, ApiError> {
+    let field = format!("{prefix}expand_context");
     Ok(JsonLd {
         expand_context: a
-            .opt("expand_context")
-            .map(|v| context_text(v, "expand_context", true))
+            .opt(&field)
+            .map(|v| context_text(v, &field, true))
             .transpose()?,
-        ..jsonld_options(a)?
+        ..jsonld_options(a, prefix)?
     })
 }
 
-fn jsonld_options(a: &Args) -> Result<JsonLd, ApiError> {
+fn jsonld_options(a: &Args, prefix: &str) -> Result<JsonLd, ApiError> {
     let mut options = JsonLd {
         rdf_direction: a
-            .opt_str("rdf_direction")?
+            .opt_str(&format!("{prefix}rdf_direction"))?
             .map(RdfDirection::parse)
             .transpose()?,
         ..JsonLd::default()
     };
-    if let Some(value) = a.opt("contexts") {
-        let entries = dict(value).ok_or_else(|| ApiError::request("contexts must be an object"))?;
+    let field = format!("{prefix}contexts");
+    if let Some(value) = a.opt(&field) {
+        let entries =
+            dict(value).ok_or_else(|| ApiError::request(format!("{field} must be an object")))?;
         for (url, doc) in entries {
             options
                 .contexts
-                .insert(url.clone(), context_text(doc, "contexts", false)?);
+                .insert(url.clone(), context_text(doc, &field, false)?);
         }
     }
     Ok(options)
@@ -163,7 +168,7 @@ fn dataset(a: &Args, dropped: Option<Dropped>) -> Result<rdf::Dataset, ApiError>
     match format {
         Format::JsonLd => JsonLd {
             dropped,
-            ..jsonld(a)?
+            ..jsonld(a, "")?
         }
         .parse_dataset(text, base),
         _ => ParseOptions {
@@ -190,8 +195,8 @@ fn import_and_commit(
         dropped,
     };
     match (format, append) {
-        (Format::JsonLd, true) => jsonld(a)?.append_into(&mut g, text, &options),
-        (Format::JsonLd, false) => jsonld(a)?.load_into(&mut g, text, &options),
+        (Format::JsonLd, true) => jsonld(a, "")?.append_into(&mut g, text, &options),
+        (Format::JsonLd, false) => jsonld(a, "")?.load_into(&mut g, text, &options),
         (_, true) => rdf::append_into(&mut g, text, format, &options),
         (_, false) => rdf::load_into(&mut g, text, format, &options),
     }
@@ -262,7 +267,7 @@ pub(crate) fn run(
                         .map(|v| context_text(v, "context", true))
                         .transpose()?,
                     compact_arrays: Some(a.bool_or("compact_arrays", true)?),
-                    ..jsonld_options(a)?
+                    ..jsonld_options(a, "")?
                 };
                 options
                     .serialize(&s)

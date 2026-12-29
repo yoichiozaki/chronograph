@@ -143,7 +143,11 @@ impl Document {
         })
     }
 
-    fn dataset(&self, options: &ParseOptions, ld: Option<JsonLdRead>) -> core::Result<Dataset> {
+    pub(crate) fn dataset(
+        &self,
+        options: &ParseOptions,
+        ld: Option<JsonLdRead>,
+    ) -> core::Result<Dataset> {
         self.read(|text, format| match jsonld(format, ld)? {
             Some(mut ld) => {
                 ld.dropped = options.dropped.clone();
@@ -201,7 +205,8 @@ fn options(
     })
 }
 
-type JsonLdRead = (Vec<(String, String)>, Option<String>, Option<String>);
+/// The contexts, the initial context and the mode of `@direction` of `rdf._jsonld_read`.
+pub(crate) type JsonLdRead = (Vec<(String, String)>, Option<String>, Option<String>);
 type JsonLdWrite = (
     bool,
     bool,

@@ -27,6 +27,7 @@ Example::
 from __future__ import annotations
 
 import os
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Literal, NamedTuple, NoReturn, TypedDict
 
@@ -41,7 +42,18 @@ from chronograph._native import (
     _watched,
 )
 from chronograph.ontology import Reasoner
-from chronograph.rdf import Format, GraphSelection, Source, _graph_names, _no_document, _read, _selection
+from chronograph.rdf import (
+    Format,
+    GraphSelection,
+    JsonLdContext,
+    RdfDirection,
+    Source,
+    _graph_names,
+    _jsonld_read,
+    _no_document,
+    _read,
+    _selection,
+)
 
 __all__ = [
     "INFO",
@@ -129,8 +141,9 @@ class Shapes:
     (text, UTF-8 bytes or a path, read like :func:`chronograph.rdf.parse`; ``format`` defaults
     to Turtle except for paths, whose extension names it; a snapshot takes neither ``format`` nor
     ``base``). ``graph`` selects a named graph by its
-    node ID, or several graphs that are read as one (``None`` for the default graph). Shapes are
-    immutable and can be shared by any number of validators.
+    node ID, or several graphs that are read as one (``None`` for the default graph). ``contexts``,
+    ``expand_context`` and ``rdf_direction`` are for a document in JSON-LD, as for
+    :func:`chronograph.rdf.parse`. Shapes are immutable and can be shared by any number of validators.
 
     A blank node in a constraint (``sh:hasValue``, ``sh:in``, the parameters of a component) is a node
     of the data only if ``source`` is the snapshot that is validated, or a version of its lineage with
@@ -155,16 +168,22 @@ class Shapes:
         *,
         base: str | None = None,
         graph: GraphSelection = None,
+        contexts: Mapping[str, JsonLdContext] | None = None,
+        expand_context: JsonLdContext | list[object] | None = None,
+        rdf_direction: RdfDirection | None = None,
     ) -> None:
         graphs = _graph_names(graph)
+        ld = _jsonld_read(contexts, expand_context, rdf_direction)
         if isinstance(source, Snapshot):
             _no_document(format, base)
+            if ld is not None:
+                raise InvalidValueError("JSON-LD options are for documents, and a snapshot is given")
             self._native = _shacl_shapes(source, None, None, graphs)
             return
         if format is None and not isinstance(source, os.PathLike):
             format = "turtle"
         data, fmt = _read(source, format)
-        self._native = _shacl_shapes(data, fmt, base, graphs)
+        self._native = _shacl_shapes(data, fmt, base, graphs, ld)
 
     @property
     def shape_count(self) -> int:

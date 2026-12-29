@@ -1058,6 +1058,19 @@ class Arguments(unittest.TestCase):
 
             return read
 
+        def shapes(name: str) -> Callable[[Any], object]:
+            context = '"@context":["urn:first","urn:second"],' if name == "contexts" else ""
+            doc = "{" + context + '"@id":"urn:s","p":{"@id":"urn:c"},"q":{"@id":"urn:d"}}'
+
+            def read(value: Any) -> object:
+                made = shacl.Shapes(doc, "jsonld", **{name: value})
+                return [
+                    shacl.validator(rdf.parse(f"<urn:n> a <{kind}> .", "ttl"), made).results
+                    for kind in ("urn:c", "urn:d")
+                ]
+
+            return read
+
         attrs = {"x": [1, {"y": [2], "z": [3]}, {"y": [4]}], "y": [[5], [6]], "z": {"x": [7], "y": [8]}}
         numbers = {"a": 1, "b": 3, "c": 7}
         definitions = {"p": {"@id": "urn:p"}, "q": {"@id": "urn:q"}}
@@ -1065,6 +1078,7 @@ class Arguments(unittest.TestCase):
             "urn:first": {"@context": {"p": definitions["p"]}},
             "urn:second": {"@context": {"q": definitions["q"]}},
         }
+        constraints = {"p": {"@id": f"{shacl.SH}targetClass"}, "q": {"@id": f"{shacl.SH}class"}}
         named = rdf.parse('<urn:s> <urn:p> "p"; <urn:q> "q" .', "ttl")
         cases: dict[tuple[str, str], tuple[Callable[[Any], object], Any]] = {
             ("rdf.serialize", "context"): (lambda x: rdf.serialize(named, "jsonld", context=x), definitions),
@@ -1077,6 +1091,11 @@ class Arguments(unittest.TestCase):
                 for method in ("parse", "parse_dataset", "canonicalize", "append_into", "load_into")
                 for name, content in (("contexts", contexts), ("expand_context", definitions))
             },
+            ("shacl.Shapes", "contexts"): (
+                shapes("contexts"),
+                {url: {"@context": {k: v}} for url, (k, v) in zip(contexts, constraints.items(), strict=True)},
+            ),
+            ("shacl.Shapes", "expand_context"): (shapes("expand_context"), constraints),
             ("Graph.add_node", "attrs"): (lambda x: edited(s, lambda g: g.add_node("n", x)), attrs),
             ("Graph.add_edge", "attrs"): (lambda x: edited(s, lambda g: g.add_edge("a", "c", 1, x)), attrs),
             ("Graph.set_node_attr", "value"): (lambda x: edited(s, lambda g: g.set_node_attr("a", "k", x)), attrs),

@@ -1950,7 +1950,11 @@ class _ShaclValidator:
     def with_policy(self, policy: Policy) -> _ShaclValidator: ...
 
 def _shacl_shapes(
-    source: Snapshot | str | Buffer, format: str | None, base: str | None, graphs: Sequence[str | None]
+    source: Snapshot | str | Buffer,
+    format: str | None,
+    base: str | None,
+    graphs: Sequence[str | None],
+    ld: tuple[list[tuple[str, str]], str | None, str | None] | None = None,
 ) -> _ShaclShapes: ...
 def _shacl_validator(
     snapshot: Snapshot, shapes: _ShaclShapes, policy: Policy, graphs: Sequence[str | None]
