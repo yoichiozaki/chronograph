@@ -1237,6 +1237,15 @@ Versioned knowledge graphs, live queries and exact optimization
 - **Small versions of a long history**: indexes and searches on a small version take time and memory for its own nodes and edges, no
   longer for every name that the history has had. In a branch of ten nodes after an import of 100,000, `triangles` took
   749 microseconds and takes 1.8 (#856).
+- **Commands for repositories**: `python -m chronograph` has `init`, `refs`, `log`, `show`, `diff REPO A B`, `branch`, `compact`,
+  `import`, `export`, `clone`, `push`, `fetch` and `pull`, with `--json` for one object per line. They do what the methods of
+  `Repository` and `RemoteRepository` do ([list and an example](docs/python-api.md#repository-commands), #890).
+- **Linear programs with names, and how far a price holds**: `linear_program` takes mappings for the objective, the bounds and the
+  coefficients, whose keys are the names of the variables and constraints; `add_variable` and `add_constraint` have `name=`, and
+  `by_name()` gives the result with them. `rhs_range` and `cost_range` say, as exact fractions, how far a right-hand side or a cost
+  can move before the basis changes. A `str` among the coefficients is an unknown name now (`InvalidValueError`), no longer a
+  `TypeError`. `multicommodity_flow(..., start=earlier)` starts from the paths of an earlier result: thirty closures of a street in a
+  grid took 295 milliseconds instead of 808, one after the other (#905).
 - **How a query is answered**: `cg.explain` and `sparql.explain` show in which order the parts of a query are searched, how each finds its
   candidates and how many there are, with `run=True` also how many each step looked at and gave, and whether a standing query of the
   text is maintained. The plan comes from the code that runs the query. [Slow queries](docs/slow-queries.md) reads three plans and

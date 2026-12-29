@@ -3978,7 +3978,7 @@ order.
        and the guide says so.
      - **Limits count while facts are collected.** An update can collect more changes than it keeps, because some cancel each other. If
        these alone are more than the limit, it starts afresh, and the fresh evaluation decides whether the limit is passed.
-133. **What people miss first, third part (0.5, #855, #856, #862, #887, #909).**
+133. **What people miss first, third part (0.5, #855, #856, #862, #887, #890, #905, #909).**
      - **A plan comes from the code that runs the query.** `explain` calls the function that chooses the lookups, and the counts are noted
        by the matcher and the operators themselves, so it cannot say anything else than what happens. The names and types of its fields
        are public API. Its text and the steps that a query has are not, because better choices must stay possible. An index that the
@@ -3995,5 +3995,12 @@ order.
        use. Beyond 16 slots for each node and edge they keep values for the nodes of the version only and find them by binary
        search. Each computation is compiled for both, so the usual case costs what it did. Versions just beyond the limit pay: with
        1,500 nodes among 100,000 names, `bfs` took 89 microseconds instead of 28, and with ten nodes `triangles` took 1.8 instead of 749.
+     - **The names in a linear program are the keys of mappings**, not lists beside the numbers, because whoever has names has the numbers
+       in dictionaries. A result keeps the program as it was solved, so that `rhs_range` can ask it; a saved one does not, and is given
+       the program. `start` is a hint, as `basis` is: it changes how long the search takes and which of several optimal flows
+       comes out, never the value.
+     - **The commands of a repository do what the methods do, and nothing more.** `compact` wants `--yes`, since it changes all commit IDs.
+       `fetch` moves no ref, and `branch --delete` deletes only what it has read. A token comes from the environment, never from
+       an argument, which other users of the machine could read.
      - **The Playground decides every conflict again at each try.** The engine names only those that are open, so the panel keeps all that
        it has seen, and sends a decision for each.
