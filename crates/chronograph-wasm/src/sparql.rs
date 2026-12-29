@@ -45,6 +45,7 @@ pub(crate) fn query_options(a: &Args) -> Result<QueryOptions, ApiError> {
         now: owned(a.opt_str("now")?),
         seed: seed(a)?,
         max_solutions: max_solutions(a)?,
+        service: None,
     })
 }
 
@@ -134,6 +135,7 @@ pub(crate) fn update(parent: &Snapshot, a: &Args, error: ErrorOf<'_>) -> Result<
         now: owned(a.opt_str("now")?),
         seed: seed(a)?,
         max_solutions: max_solutions(a)?,
+        load: None,
     };
     let (message, timestamp) = (a.str_or("message", "")?, a.opt_i64("timestamp")?);
     let mut g = parent.branch();

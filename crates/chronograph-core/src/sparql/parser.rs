@@ -9,6 +9,7 @@
 //! the steps of a path) is a list in the trees, so the length of a text costs no stack.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use super::Boxed as Result;
 use super::ast::*;
@@ -144,8 +145,12 @@ pub(crate) struct Parser<'a> {
     pos: usize,
     tok: Tok,
     start: usize,
+    /// Where the token before the current one ends.
+    last_end: usize,
     base: Option<String>,
     prefixes: HashMap<String, String>,
+    /// `base` and `prefixes` as declarations, once a `SERVICE` needs them.
+    declarations: Option<Arc<str>>,
     anon: usize,
     /// The basic graph pattern each blank node label of a graph pattern was used in.
     labels: HashMap<String, usize>,
@@ -214,8 +219,10 @@ impl<'a> Parser<'a> {
             pos: 0,
             tok: Tok::Eof,
             start: 0,
+            last_end: 0,
             base: base.map(str::to_owned),
             prefixes: HashMap::new(),
+            declarations: None,
             anon: 0,
             labels: HashMap::new(),
             template_labels: HashMap::new(),
@@ -309,6 +316,7 @@ impl<'a> Parser<'a> {
     /// Reads the next token into `self.tok`.
     fn advance(&mut self) -> Result<()> {
         cancel::poll();
+        self.last_end = self.pos;
         self.skip_ws();
         self.start = self.pos;
         self.tok = self.scan()?;
@@ -800,6 +808,7 @@ impl<'a> Parser<'a> {
     }
 
     fn prologue(&mut self) -> Result<()> {
+        self.declarations = None;
         loop {
             if self.is_word("BASE") {
                 self.advance()?;
@@ -833,6 +842,24 @@ impl<'a> Parser<'a> {
                 return Ok(());
             }
         }
+    }
+
+    /// The declarations that hold here, one in each line, those of prefixes in the order of their names.
+    fn declarations(&mut self) -> Arc<str> {
+        let (base, prefixes) = (&self.base, &self.prefixes);
+        let made = self.declarations.get_or_insert_with(|| {
+            let mut out = String::new();
+            if let Some(base) = base {
+                out.push_str(&format!("BASE <{base}>\n"));
+            }
+            let mut prefixes: Vec<_> = prefixes.iter().collect();
+            prefixes.sort();
+            for (name, iri) in prefixes {
+                out.push_str(&format!("PREFIX {name}: <{iri}>\n"));
+            }
+            out.into()
+        });
+        made.clone()
     }
 
     /// `VersionSpecifier`: a short string. The version only announces what the text uses, but one
@@ -1655,6 +1682,7 @@ impl<'a> Parser<'a> {
         self.advance()?;
         let silent = !graph && self.eat_word("SILENT")?;
         let name = self.var_or_iri()?;
+        let start = self.start;
         let group = self.group_graph_pattern()?;
         Ok(if graph {
             Elem::Graph(name, group)
@@ -1663,6 +1691,8 @@ impl<'a> Parser<'a> {
                 silent,
                 name,
                 group,
+                prologue: self.declarations(),
+                text: self.text[start..self.last_end].into(),
             }
         })
     }

@@ -12,7 +12,7 @@ use super::algebra::{Op, TTriple, Translator};
 use super::ast::{
     DatasetClause, GraphTarget, Group, Operation, QuadPattern, TermPat, TransferKind, UpdateOp,
 };
-use super::change::{change, new_label};
+use super::change::{change, new_label, replace_blanks};
 use super::eval::{Dataset, Eval, Random, Row, Settings};
 use super::store::{GraphSel, Store};
 use super::unbox;
@@ -118,7 +118,7 @@ fn effect(
             silent,
             source,
             into,
-        } => {
+        } if settings.load.is_none() => {
             if !*silent {
                 let target = into
                     .as_ref()
@@ -128,6 +128,33 @@ fn effect(
                      documents (add it with rdf::append_into)",
                     source.as_str()
                 )));
+            }
+        }
+        UpdateOp::Load {
+            silent,
+            source,
+            into,
+        } => {
+            let loader = settings.load.as_ref().expect("checked above");
+            let document = match loader.fetch(source) {
+                Ok(document) => document,
+                Err(e) if *silent && !matches!(e, Error::Cancelled { .. }) => {
+                    return Ok((deleted, inserted));
+                }
+                Err(e) => return Err(e),
+            };
+            let into = into.as_ref().map(|name| Term::Iri(name.clone()));
+            let (mut blanks, mut seen) = (HashMap::new(), HashSet::new());
+            for quad in document.quads() {
+                cancel::poll();
+                let new = &mut |label: &_| blank(&mut blanks, label, &mut names.blanks);
+                let mut quad = replace_blanks(quad, new);
+                if quad.graph.is_none() {
+                    quad.graph.clone_from(&into);
+                }
+                if seen.insert(quad.clone()) {
+                    inserted.push(quad);
+                }
             }
         }
         UpdateOp::Clear { silent, target } | UpdateOp::Drop { silent, target } => {

@@ -1,6 +1,7 @@
 //! Bindings of SPARQL used by `chronograph.sparql`: queries over snapshots and updates of
 //! workspaces. The documented API is the Python module; these functions are its native half.
 
+mod outside;
 mod standing;
 
 use chronograph_core as core;
@@ -11,6 +12,7 @@ use pyo3::types::{PyList, PyTuple};
 
 use crate::cancel::{Compute, Objects, items, list};
 use crate::{PyGraph, PySnapshot, arg, query::error, to_py_err};
+use outside::Outside;
 
 fn invalid(message: String) -> PyErr {
     to_py_err(core::Error::InvalidArgument(message))
@@ -59,9 +61,10 @@ fn node_rows<'py>(py: Python<'py>, from: &[Vec<Option<Term>>]) -> PyResult<Bound
 
 /// Runs a query (see ``chronograph.sparql.query``) and returns ``("select", variables, rows)``
 /// with rows of node IDs (``None`` for unbound), ``("ask", bool, None)`` or ``("graph", triples,
-/// None)``.
+/// None)``. ``service``, called with an IRI and the text of a query, answers the ``SERVICE`` patterns with
+/// ``chronograph.sparql.Solutions``.
 #[pyfunction]
-#[pyo3(signature = (snapshot, text, bindings=Vec::new(), base=None, now=None, seed=0, max_solutions=None))]
+#[pyo3(signature = (snapshot, text, bindings=Vec::new(), base=None, now=None, seed=0, max_solutions=None, service=None))]
 #[allow(clippy::too_many_arguments)]
 fn _sparql_query<'py>(
     py: Python<'py>,
@@ -72,18 +75,21 @@ fn _sparql_query<'py>(
     now: Option<String>,
     #[pyo3(from_py_with = arg::seed)] seed: u64,
     #[pyo3(from_py_with = arg::max_solutions)] max_solutions: Option<u64>,
+    service: Option<Py<PyAny>>,
 ) -> PyResult<Bound<'py, PyTuple>> {
+    let service = service.map(Outside::new);
     let options = QueryOptions {
         base,
         bindings: self::bindings(bindings)?,
         now,
         seed,
         max_solutions,
+        service: service.as_ref().map(outside::service),
     };
-    let (s, owned) = (snapshot.inner.clone(), text.to_owned());
+    let s = snapshot.inner.clone();
     let result = py
-        .compute(move || sparql::query(&s, &owned, &options))?
-        .map_err(|e| error(text, e))?;
+        .compute(|| sparql::query(&s, text, &options))?
+        .map_err(|e| outside::raised(service.as_deref(), e, |e| error(text, e)))?;
     answer(py, result)
 }
 
@@ -137,6 +143,10 @@ fn written(result: core::Result<QueryResult>, format: &str) -> core::Result<Stri
     }
 }
 
+fn id_rows(rows: &Bound<'_, PyAny>) -> PyResult<Vec<Vec<Option<String>>>> {
+    items(rows)?.map(|row| row?.extract()).collect()
+}
+
 /// Writes solutions, whose rows are node IDs (``None`` for unbound), in the results format ``json``,
 /// ``csv``, ``tsv`` or ``xml``.
 #[pyfunction]
@@ -146,19 +156,20 @@ fn _sparql_solutions(
     rows: &Bound<'_, PyAny>,
     format: &str,
 ) -> PyResult<String> {
-    let rows = items(rows)?.map(|row| row?.extract::<Vec<Option<String>>>());
-    let rows = rows.collect::<PyResult<Vec<_>>>()?;
-    py.compute(|| {
-        let term = |id: Option<String>| id.map(|id| Term::from_node_id(&id)).transpose();
-        let terms = |row: Vec<Option<String>>| {
-            core::cancel::poll();
-            row.into_iter().map(term).collect()
-        };
-        let rows: core::Result<_> = rows.into_iter().map(terms).collect();
-        let solutions = rows.and_then(|rows| Solutions::new(variables, rows));
-        written(solutions.map(QueryResult::Solutions), format)
-    })?
-    .map_err(to_py_err)
+    let rows = id_rows(rows)?;
+    py.compute(|| written(solutions(variables, rows).map(QueryResult::Solutions), format))?
+        .map_err(to_py_err)
+}
+
+/// Solutions of rows of node IDs.
+fn solutions(variables: Vec<String>, rows: Vec<Vec<Option<String>>>) -> core::Result<Solutions> {
+    let term = |id: Option<String>| id.map(|id| Term::from_node_id(&id)).transpose();
+    let terms = |row: Vec<Option<String>>| {
+        core::cancel::poll();
+        row.into_iter().map(term).collect()
+    };
+    let rows: core::Result<_> = rows.into_iter().map(terms).collect();
+    Solutions::new(variables, rows?)
 }
 
 /// Reads the result of a ``SELECT`` or ``ASK`` query, a ``str`` or bytes-like data, from the results
@@ -180,9 +191,11 @@ fn _sparql_boolean(value: bool, format: &str) -> PyResult<String> {
 }
 
 /// Runs an update request on the workspace ``graph`` (see ``chronograph.sparql.update``) and
-/// returns ``(operations, deleted, inserted)``. On error the workspace is unchanged.
+/// returns ``(operations, deleted, inserted)``. On error the workspace is unchanged. ``load``, called with
+/// an IRI, answers ``LOAD`` with ``(data, format)`` or a snapshot.
 #[pyfunction]
-#[pyo3(signature = (graph, text, base=None, now=None, seed=0, max_solutions=None))]
+#[pyo3(signature = (graph, text, base=None, now=None, seed=0, max_solutions=None, load=None))]
+#[allow(clippy::too_many_arguments)]
 fn _sparql_update(
     py: Python<'_>,
     graph: PyRef<'_, PyGraph>,
@@ -191,19 +204,19 @@ fn _sparql_update(
     now: Option<String>,
     #[pyo3(from_py_with = arg::seed)] seed: u64,
     #[pyo3(from_py_with = arg::max_solutions)] max_solutions: Option<u64>,
+    load: Option<Py<PyAny>>,
 ) -> PyResult<(usize, usize, usize)> {
+    let load = load.map(Outside::new);
     let options = UpdateOptions {
         base,
         now,
         seed,
         max_solutions,
+        load: load.as_ref().map(outside::loader),
     };
-    let owned = text.to_owned();
     let stats = graph
-        .taken(py, |g| {
-            py.compute(move || sparql::update(g, &owned, &options))
-        })?
-        .map_err(|e| error(text, e))?;
+        .taken(py, |g| py.compute(|| sparql::update(g, text, &options)))?
+        .map_err(|e| outside::raised(load.as_deref(), e, |e| error(text, e)))?;
     Ok((stats.operations, stats.deleted, stats.inserted))
 }
 

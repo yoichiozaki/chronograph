@@ -84,6 +84,7 @@ pub(crate) mod prebound;
 mod read;
 mod regex;
 mod results;
+mod service;
 mod standing;
 pub(crate) mod store;
 mod update;
@@ -104,6 +105,7 @@ use store::{GraphSel, Store, Tid};
 pub(crate) use change::append;
 pub use read::{ResultsFormat, read_results};
 pub use results::{Assertion, QueryResult, Solutions};
+pub use service::{Document, Loader, Service};
 pub use standing::{QueryChanges, StandingQuery, StandingStats, query_history, standing_query};
 pub use update::UpdateStats;
 
@@ -135,6 +137,10 @@ pub struct QueryOptions {
     /// `LimitExceeded` beyond it. A step whose solutions are not all needed (because of `LIMIT`, `ASK`
     /// or `EXISTS`) stops before.
     pub max_solutions: Option<u64>,
+    /// Who answers the `SERVICE` patterns, for example by a request over the network, which Chronograph does
+    /// not make itself. Without it, `SERVICE` is an error, and one solution that binds nothing if it is
+    /// `SILENT`. Standing queries and [`query_history`] do not use it.
+    pub service: Option<Service>,
 }
 
 /// Options of [`update`].
@@ -149,6 +155,9 @@ pub struct UpdateOptions {
     pub seed: u64,
     /// The most solutions any step may produce (see [`QueryOptions::max_solutions`]).
     pub max_solutions: Option<u64>,
+    /// Who fetches the documents of `LOAD`. Without it, `LOAD` is an error, and does nothing if it is
+    /// `SILENT`.
+    pub load: Option<Loader>,
 }
 
 fn settings(
@@ -178,6 +187,8 @@ fn settings(
         max_solutions: max,
         update: false,
         exact_order: false,
+        service: None,
+        load: None,
     })
 }
 
@@ -227,7 +238,10 @@ type Bindings = Vec<(ast::Var, Term)>;
 
 fn inputs(q: &ast::Query, options: &QueryOptions) -> Result<(Bindings, Settings)> {
     let base = q.base.clone().or_else(|| options.base.clone());
-    let settings = settings(&base, &options.now, options.seed, options.max_solutions)?;
+    let settings = Settings {
+        service: options.service.clone(),
+        ..settings(&base, &options.now, options.seed, options.max_solutions)?
+    };
     let mut bindings = Vec::with_capacity(options.bindings.len());
     let mut names = HashSet::with_capacity(options.bindings.len());
     for (name, term) in &options.bindings {
@@ -302,12 +316,15 @@ impl Update {
     /// Runs the request on `graph` (as [`update`]).
     pub fn run(&self, graph: &mut Graph, options: &UpdateOptions) -> Result<UpdateStats> {
         require_rdf_graph(graph.is_directed(), graph.is_multigraph())?;
-        let settings = settings(
-            &options.base,
-            &options.now,
-            options.seed,
-            options.max_solutions,
-        )?;
+        let settings = Settings {
+            load: options.load.clone(),
+            ..settings(
+                &options.base,
+                &options.now,
+                options.seed,
+                options.max_solutions,
+            )?
+        };
         update::run(graph, &self.ops, &settings)
     }
 }
@@ -318,7 +335,7 @@ fn run_query(
     bindings: &[(ast::Var, Term)],
     settings: Settings,
 ) -> Result<QueryResult> {
-    let (plan, dataset) = translate(store, q, bindings)?;
+    let (plan, dataset) = translate(store, q, bindings, settings.service.is_some())?;
     evaluate(store, &plan, dataset, settings)
 }
 
@@ -326,9 +343,11 @@ fn translate(
     store: &mut Store,
     q: &ast::Query,
     bindings: &[(ast::Var, Term)],
+    services: bool,
 ) -> Result<(algebra::Plan, Dataset)> {
     let plan = {
         let mut t = algebra::Translator::new(store);
+        t.services = services;
         t.set_initial(bindings);
         algebra::compile_with(&mut t, q).map_err(unbox)?
     };

@@ -6,11 +6,12 @@
 mod common;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chronograph_core::rdf::{self, Format, ParseOptions, Quad, Term, Triple};
 use chronograph_core::sparql::{
-    self, Query, QueryOptions, QueryResult, ResultsFormat, Update, UpdateOptions,
+    self, Query, QueryOptions, QueryResult, ResultsFormat, Service, Update, UpdateOptions,
 };
 use chronograph_core::{Error, Graph, Nodes, Snapshot, Value, diff, merge_with};
 use common::{ONE_IN, small_stack};
@@ -7019,4 +7020,251 @@ fn nested_and_damaged_results_do_not_crash() {
     );
     let e = read(&text, Json).unwrap_err();
     assert!(matches!(e, Error::LimitExceeded(_)), "{e}");
+}
+
+/// A service that is another snapshot, and the queries that it gets.
+fn remote(s: &Snapshot) -> (QueryOptions, Arc<Mutex<Vec<String>>>) {
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let (s, log) = (s.clone(), asked.clone());
+    let service = Service::new(move |_, text| {
+        log.lock().unwrap().push(text.to_owned());
+        let result = sparql::query(&s, text, &QueryOptions::default())?;
+        Ok(result.solutions().expect("a SELECT").clone())
+    });
+    let options = QueryOptions {
+        service: Some(service),
+        ..QueryOptions::default()
+    };
+    (options, asked)
+}
+
+fn sorted_rows(result: &QueryResult) -> Vec<Vec<Option<String>>> {
+    let row = |r: &Vec<Option<Term>>| r.iter().map(|t| t.as_ref().map(Term::to_string)).collect();
+    let rows = result.solutions().unwrap().rows().iter();
+    let mut rows: Vec<Vec<_>> = rows.map(row).collect();
+    rows.sort();
+    rows
+}
+
+/// `SERVICE` on another snapshot is what `GRAPH` is on a snapshot that holds both.
+#[test]
+fn a_service_gives_what_one_query_over_both_graphs_gives() {
+    let patterns = [
+        "?a :p ?b . SERVICE <urn:far> { ?b :q ?c }",
+        "SERVICE <urn:far> { ?b :q ?c } ?a :p ?b",
+        "?a :p ?b . SERVICE <urn:far> { ?a :q ?c OPTIONAL { ?c :p ?d } }",
+        "?a :p ?b OPTIONAL { SERVICE <urn:far> { ?b :q ?c } }",
+        "?a :p ?b OPTIONAL { SERVICE <urn:far> { ?b :q ?c } FILTER(?a != ?c) }",
+        "?a :p ?b OPTIONAL { ?b :q ?c } SERVICE <urn:far> { ?c :p ?d }",
+        "?a :p ?b OPTIONAL { ?b :q ?c } SERVICE <urn:far> { ?a :p ?c } SERVICE <urn:far> { ?c ?r ?d }",
+        "?a :p ?b MINUS { SERVICE <urn:far> { ?b :q ?a } }",
+        "?a :p ?b FILTER EXISTS { SERVICE <urn:far> { ?b :q ?c } }",
+        "{ ?a :p ?b } UNION { ?b :q ?a } { SERVICE <urn:far> { ?b :p ?c } } FILTER(?a != ?c)",
+        "?a :p ?b . SERVICE <urn:far> { SELECT ?b (COUNT(*) AS ?n) { ?b ?r ?c } GROUP BY ?b }",
+        "?a :p ?b . SERVICE <urn:far> { ?c :q ?b FILTER(!BOUND(?a)) BIND(STR(?c) AS ?d) }",
+        "?a :p ?b . BIND(<urn:far> AS ?g) SERVICE ?g { ?b :q ?c } ?c :p ?d",
+        "?a :p ?b . SERVICE <urn:far> { :n1 :p :n2 }",
+        "?a :p ?b . SERVICE <urn:far> { ?b :q [ :p ?c ] } FILTER(RAND() < 2)",
+    ];
+    let mut rng = Rng(842);
+    for round in 0..30 {
+        let nodes = 2 + rng.below(if round % 10 == 0 { 60 } else { 8 });
+        let mut triples = |n: usize| -> String {
+            let mut out = String::new();
+            for _ in 0..rng.below(n) {
+                let (s, o) = (rng.below(nodes), rng.below(nodes));
+                let p = rng.pick(&["p", "q"]);
+                let o = if rng.below(6) == 0 {
+                    format!("{o}")
+                } else {
+                    format!(":n{o}")
+                };
+                out.push_str(&format!(":n{s} :{p} {o} . "));
+            }
+            out
+        };
+        let size = if round % 10 == 0 { 600 } else { 25 };
+        let (near, far) = (triples(size), triples(size));
+        let prefix = "PREFIX : <http://example.org/> ";
+        let near_only = parse(&format!("{prefix}{near}"), Format::TriG);
+        let far_only = parse(&format!("{prefix}{far}"), Format::TriG);
+        let both = parse(
+            &format!("{prefix}{near} <urn:far> {{ {far} }}"),
+            Format::TriG,
+        );
+        let (options, _) = remote(&far_only);
+        for pattern in patterns {
+            let text = format!("{prefix}SELECT * {{ {pattern} }}");
+            let found = sparql::query(&near_only, &text, &options).unwrap();
+            let one = text.replace("SERVICE", "GRAPH");
+            let one = sparql::query(&both, &one, &QueryOptions::default()).unwrap();
+            assert_eq!(
+                sorted_rows(&found),
+                sorted_rows(&one),
+                "{text}\n{near}\n---\n{far}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_service_gets_a_query_with_the_values_that_are_bound() {
+    let near = parse(
+        "PREFIX : <http://example.org/> :a :p :x, \"1\"@en--ltr . :b :p :x, _:b, <<( :a :b \"\\n\" )>> .",
+        Format::Turtle,
+    );
+    let (options, asked) = remote(&parse("", Format::Turtle));
+    let text = "BASE <http://example.org/> PREFIX : <> PREFIX a: <a#>
+        SELECT ?s { ?s :p ?o . SERVICE SILENT <far> { # the pattern }
+            ?o :q ?x, _:y, <z> FILTER(?x > 1) } # what follows
+        }";
+    sparql::query(&near, text, &options).unwrap();
+    let start = "BASE <http://example.org/>\nPREFIX : <http://example.org/>\n\
+        PREFIX a: <http://example.org/a#>\nSELECT ?o ?x WHERE { # the pattern }
+            ?o :q ?x, _:y, <z> FILTER(?x > 1) }";
+    let mut asked = std::mem::take(&mut *asked.lock().unwrap());
+    // The blank node means nothing there: the solution with it asks without it.
+    asked.sort_by_key(String::len);
+    assert_eq!(asked[0], start);
+    let values = asked[1].strip_prefix(start).unwrap();
+    let values: BTreeSet<&str> = values.lines().filter(|l| !l.is_empty()).collect();
+    let expected = [
+        "VALUES (?o) {",
+        "  (<http://example.org/x>)",
+        "  (\"1\"@en--ltr)",
+        "  (<<( <http://example.org/a> <http://example.org/b> \"\\n\" )>>)",
+        "}",
+    ];
+    assert_eq!(values, expected.into_iter().collect());
+    assert_eq!(asked.len(), 2);
+}
+
+#[test]
+fn a_service_is_asked_block_by_block() {
+    let doc: String = (0..250)
+        .map(|i| format!("<urn:s{i}> <urn:p> <urn:o{}> .\n", i % 125))
+        .collect();
+    let near = parse(&doc, Format::NTriples);
+    let far = parse("<urn:o3> <urn:q> 1, 2 .", Format::Turtle);
+    let (options, asked) = remote(&far);
+    let count = |text: &str| {
+        let rows = sparql::query(&near, text, &options).unwrap();
+        let asked = std::mem::take(&mut *asked.lock().unwrap());
+        let values = asked.iter().map(|text| text.matches("\n  (").count());
+        (rows.solutions().unwrap().len(), values.collect::<Vec<_>>())
+    };
+    let ordered = "SELECT * { { SELECT * { ?s <urn:p> ?o } ORDER BY ?o } ";
+    // Two solutions share each object.
+    let query = format!("{ordered} SERVICE <urn:far> {{ ?o <urn:q> ?x }} }}");
+    assert_eq!(count(&query), (4, vec![50, 50, 25]));
+    let query = format!("{ordered} OPTIONAL {{ SERVICE <urn:far> {{ ?o <urn:q> ?x }} }} }}");
+    assert_eq!(count(&query), (252, vec![50, 50, 25]));
+    let query = format!("{ordered} SERVICE <urn:far> {{ ?a <urn:q> ?x }} }} LIMIT 3");
+    assert_eq!(count(&query), (3, vec![0]));
+    // Nobody is asked for the solutions of nothing.
+    let query = "SELECT * { ?s <urn:none> ?o SERVICE <urn:far> { ?o <urn:q> ?x } }";
+    assert_eq!(count(query), (0, vec![]));
+    // The steps of a group do not recurse, however many they are.
+    let many = format!(
+        "SELECT * {{ {} }}",
+        "SERVICE <urn:far> { <urn:o3> <urn:q> 1 } ".repeat(5_000)
+    );
+    let small = small_stack(1);
+    let run = move || sparql::query(&far, &many, &options).unwrap();
+    let rows = small.spawn(run).unwrap().join().unwrap();
+    assert_eq!(rows.solutions().unwrap().len(), 1);
+}
+
+#[test]
+fn the_answers_of_a_service_are_checked() {
+    let near = parse(
+        "<urn:a> <urn:p> <urn:b>, 1 . _:x <urn:p> _:y .",
+        Format::Turtle,
+    );
+    let with = |answer: fn() -> chronograph_core::Result<sparql::Solutions>| QueryOptions {
+        service: Some(Service::new(move |_, _| answer())),
+        max_solutions: Some(5),
+        ..QueryOptions::default()
+    };
+    let run = |text: &str, options: &QueryOptions| sparql::query(&near, text, options);
+    let blank = |label| Some(Term::blank(label).unwrap());
+
+    let failing = with(|| Err(Error::InvalidArgument("no route".into())));
+    let error = run("SELECT * { SERVICE <urn:far> { ?s ?p ?o } }", &failing).unwrap_err();
+    assert_eq!(error, Error::InvalidArgument("no route".into()));
+    let silent = "SELECT * { ?s <urn:p> 1 SERVICE SILENT <urn:far> { ?s <urn:q> ?x } }";
+    let rows = run(silent, &failing).unwrap();
+    assert_eq!(
+        rows.solutions().unwrap().rows(),
+        [[Some(Term::iri("urn:a").unwrap()), None]]
+    );
+    // A computation that is to stop does stop.
+    let stopped = with(|| Err(Error::Cancelled { timed_out: true }));
+    assert_eq!(
+        run(silent, &stopped).unwrap_err(),
+        Error::Cancelled { timed_out: true }
+    );
+
+    // Only an IRI names a service.
+    let named = |silent: &str| {
+        format!(
+            "SELECT * {{ <urn:a> <urn:p> ?g FILTER(isLiteral(?g)) SERVICE {silent} ?g {{ ?s ?p ?o }} }}"
+        )
+    };
+    let nothing = with(|| sparql::Solutions::new(vec![], vec![]));
+    assert!(
+        matches!(run(&named(""), &nothing), Err(Error::InvalidArgument(m)) if m.contains("\"1\""))
+    );
+    assert_eq!(
+        run(&named("SILENT"), &nothing)
+            .unwrap()
+            .solutions()
+            .unwrap()
+            .len(),
+        1
+    );
+    let unbound = run("SELECT * { SERVICE ?g { ?s ?p ?o } }", &nothing);
+    assert!(matches!(unbound, Err(Error::InvalidArgument(m)) if m.contains("without a value")));
+
+    // Other columns do not count, missing ones are unbound, and too many solutions are an error.
+    let other =
+        with(|| sparql::Solutions::new(vec!["z".into()], vec![vec![Some(Term::iri("urn:z")?)]]));
+    let rows = run("SELECT * { SERVICE <urn:far> { ?s ?p ?o } }", &other).unwrap();
+    assert_eq!(rows.solutions().unwrap().rows(), [[None, None, None]]);
+    let many = with(|| sparql::Solutions::new(vec!["s".into()], vec![vec![None]; 6]));
+    let rows = run("SELECT * { SERVICE SILENT <urn:far> { ?s ?p ?o } }", &many);
+    assert!(matches!(rows, Err(Error::LimitExceeded(_))));
+
+    // Blank nodes are those of one answer, and none of ours.
+    let ours = near
+        .nodes()
+        .iter()
+        .find_map(|n| n.strip_prefix("_:").map(str::to_owned));
+    let ours = ours.unwrap();
+    let answer = vec![
+        vec![blank(&ours), blank(&ours)],
+        vec![blank("other"), blank(&ours)],
+    ];
+    let options = QueryOptions {
+        service: Some(Service::new(move |_, _| {
+            sparql::Solutions::new(vec!["x".into(), "y".into()], answer.clone())
+        })),
+        ..QueryOptions::default()
+    };
+    let query = "SELECT * { SERVICE <urn:a> { ?x ?p ?y } SERVICE <urn:b> { ?x2 ?p ?y2 } }";
+    let query = query.replace("?x2 ?p ?y2", "?x ?p ?z");
+    assert_eq!(run(&query, &options).unwrap().solutions().unwrap().len(), 0);
+    let rows = run("SELECT ?x ?y { SERVICE <urn:a> { ?x ?p ?y } }", &options).unwrap();
+    let rows = rows.solutions().unwrap().rows();
+    assert_eq!(rows[0][0], rows[0][1]);
+    assert_ne!(rows[1][0], rows[1][1]);
+    assert_eq!(rows[0][0], rows[1][1]);
+    assert_ne!(rows[0][0], blank(&ours));
+
+    // Standing queries ask nobody.
+    let text = "SELECT * { SERVICE <urn:far> { ?s ?p ?o } }";
+    assert!(matches!(
+        sparql::standing_query(&near, text, &other),
+        Err(Error::InvalidArgument(_))
+    ));
 }

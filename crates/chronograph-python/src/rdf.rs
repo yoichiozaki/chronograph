@@ -23,7 +23,7 @@ mod exc {
 }
 
 /// Core errors as Python exceptions, with `RdfSyntaxError` for syntax errors.
-fn rdf_err(e: core::Error) -> PyErr {
+pub(crate) fn rdf_err(e: core::Error) -> PyErr {
     let message = e.to_string();
     match e {
         core::Error::RdfSyntax {

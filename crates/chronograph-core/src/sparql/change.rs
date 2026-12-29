@@ -55,7 +55,7 @@ pub(super) fn new_label(kind: &str, n: u64) -> Arc<str> {
 pub(crate) fn append(g: &mut Graph, document: &Dataset, work_limit: Option<u64>) -> Result<()> {
     let new = |label: &Arc<str>| Term::blank_unchecked(format!("new {label}").into());
     let quads = document.quads().iter().inspect(|_| poll());
-    let quads = quads.map(|q| replace_blanks(q, &new));
+    let quads = quads.map(|q| replace_blanks(q, &mut { new }));
     let quads: Vec<Quad> = quads.collect();
     g.transaction(|g| {
         let store = Store::of_graph(g);
@@ -162,23 +162,26 @@ fn triple_term(q: &Quad) -> String {
 }
 
 /// `q` with every blank node, also inside triple terms, replaced by what `f` makes of its label.
-fn replace_blanks(q: &Quad, f: &dyn Fn(&Arc<str>) -> Term) -> Quad {
-    fn term(t: &Term, f: &dyn Fn(&Arc<str>) -> Term) -> Term {
-        match t {
-            Term::BlankNode(b) => f(b.label_arc()),
-            Term::Triple(t) => Term::from(Triple::unchecked(
-                term(t.subject(), f),
-                t.predicate().clone(),
-                term(t.object(), f),
-            )),
-            _ => t.clone(),
-        }
-    }
+pub(super) fn replace_blanks(q: &Quad, f: &mut dyn FnMut(&Arc<str>) -> Term) -> Quad {
+    let mut term = |t| map_blanks(t, f);
     Quad {
-        subject: term(&q.subject, f),
+        subject: term(&q.subject),
         predicate: q.predicate.clone(),
-        object: term(&q.object, f),
-        graph: q.graph.as_ref().map(|g| term(g, f)),
+        object: term(&q.object),
+        graph: q.graph.as_ref().map(term),
+    }
+}
+
+/// `t` with every blank node, also inside a triple term, replaced by what `f` makes of its label.
+pub(super) fn map_blanks(t: &Term, f: &mut dyn FnMut(&Arc<str>) -> Term) -> Term {
+    match t {
+        Term::BlankNode(b) => f(b.label_arc()),
+        Term::Triple(t) => Term::from(Triple::unchecked(
+            map_blanks(t.subject(), f),
+            t.predicate().clone(),
+            map_blanks(t.object(), f),
+        )),
+        _ => t.clone(),
     }
 }
 
@@ -436,7 +439,7 @@ impl<'a> Region<'a> {
         let mut quads = std::mem::take(&mut self.quads);
         for (q, there) in changes {
             poll();
-            let q = replace_blanks(q, &|label| {
+            let q = replace_blanks(q, &mut |label| {
                 Term::blank_unchecked(self.reifiers.get(label).unwrap_or(label).clone())
             });
             if there {
@@ -465,7 +468,7 @@ impl<'a> Region<'a> {
             .iter()
             .map(|q| {
                 poll();
-                replace_blanks(q, &|label| {
+                replace_blanks(q, &mut |label| {
                     Term::blank_unchecked(names.get(label).unwrap_or(label).clone())
                 })
             })
@@ -670,7 +673,7 @@ impl<'a> Region<'a> {
             let mut labels = Vec::new();
             quad_labels(q, &mut labels);
             if labels.iter().any(|label| !fixed.contains(*label)) {
-                open.push(replace_blanks(q, &|label| {
+                open.push(replace_blanks(q, &mut |label| {
                     if fixed.contains(label) {
                         // No IRI starts like this.
                         Term::iri_unchecked(format!("_:{label}").into())

@@ -153,6 +153,9 @@ pub(crate) enum Elem {
         silent: bool,
         name: TermPat,
         group: Group,
+        /// The declarations that hold for the group, and the group as it is written.
+        prologue: Arc<str>,
+        text: Arc<str>,
     },
     /// `BIND(expression AS ?var)`, with the byte offset of the variable for errors.
     Bind(Expr, Var, usize),
