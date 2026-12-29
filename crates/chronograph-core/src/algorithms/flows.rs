@@ -294,6 +294,24 @@ pub fn edge_connectivity(snapshot: &Snapshot, s: Option<&str>, t: Option<&str>) 
     }
 }
 
+/// The edges that leave the source side of `s` after a maximum flow, from that side to the other.
+/// A directed edge back into the side is none of them.
+fn crossing(
+    g: &Frozen,
+    net: &Network,
+    arcs: &[(usize, usize, usize)],
+    s: usize,
+) -> Vec<(usize, usize)> {
+    let side = net.source_side(s);
+    arcs.iter()
+        .filter_map(|&(u, v, _)| match (side[u], side[v]) {
+            (true, false) => Some((u, v)),
+            (false, true) if !g.directed => Some((v, u)),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Global minimum edge cut size and one cut (as arcs/edges).
 fn global_edge_cut(g: &Frozen) -> (usize, Vec<(usize, usize)>) {
     let n = g.n();
@@ -310,20 +328,7 @@ fn global_edge_cut(g: &Frozen) -> (usize, Vec<(usize, usize)>) {
         let (mut net, arcs) = network(g, true);
         let f = net.max_flow(a, b, best.0 as u128) as usize;
         if f < best.0 {
-            let side = net.source_side(a);
-            let cut = arcs
-                .iter()
-                .filter_map(|&(u, v, _)| {
-                    if side[u] && !side[v] {
-                        Some((u, v))
-                    } else if !g.directed && side[v] && !side[u] {
-                        Some((v, u))
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            best = (f, cut);
+            best = (f, crossing(g, &net, &arcs, a));
         }
     }
     best
@@ -343,18 +348,7 @@ pub fn minimum_edge_cut(
             distinct(a, b)?;
             let (mut net, arcs) = network(&g, true);
             net.max_flow(a, b, u128::MAX);
-            let side = net.source_side(a);
-            arcs.iter()
-                .filter_map(|&(u, v, _)| {
-                    if side[u] && !side[v] {
-                        Some((u, v))
-                    } else if !g.directed && side[v] && !side[u] {
-                        Some((v, u))
-                    } else {
-                        None
-                    }
-                })
-                .collect()
+            crossing(&g, &net, &arcs, a)
         }
         (None, None) => global_edge_cut(&g).1,
         _ => {
