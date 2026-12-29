@@ -43,14 +43,19 @@ pub(crate) fn params(params: Option<&Bound<'_, PyAny>>) -> PyResult<BTreeMap<Str
     Ok(values)
 }
 
-/// The Python exception for an error of a statement: a syntax error reports the character
-/// position in ``text`` (the core reports a byte offset).
+/// The Python exception for an error of a statement.
 pub(crate) fn error(text: &str, e: core::Error) -> PyErr {
+    error_in("query", text, e)
+}
+
+/// The Python exception for an error of a text in ``language``: a syntax error reports the character
+/// position in ``text`` (the core reports a byte offset).
+pub(crate) fn error_in(language: &str, text: &str, e: core::Error) -> PyErr {
     match e {
         core::Error::QuerySyntax { message, position } => {
             let at = text[..position.min(text.len())].chars().count();
             exc::QuerySyntaxError::new_err((
-                format!("query syntax error at position {at}: {message}"),
+                format!("{language} syntax error at position {at}: {message}"),
                 at,
             ))
         }
