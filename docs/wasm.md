@@ -271,10 +271,10 @@ cg.query(v2.snapshot, "MATCH (n) RETURN n LIMIT 1", {}, 1);
 | `ontology_changes` | `index`, `other`: two `reasoner` indexes with the same profile and graphs (`IndexMismatchError` otherwise) in one lineage | `{version, added, removed}`: what only `other` entails and what only `index` does, `{triples, unsatisfiable, inconsistencies}` |
 | `ontology_materialize` | `index` (a `reasoner`), `message` ("materialize"), `graph` | child snapshot with the inferred triples, in the graph the reasoner reads or in `graph` |
 | `ontology_rules` | `profile` ("owl-rl") | `[{name, table, covered, note}]` |
-| `ontology_align` | `a`, `b`, `threshold` (0.6), `structural` (true), `properties` (true), `subsumptions` (false) | correspondences `[{source, target, relation, confidence, kind, matcher}]` |
+| `ontology_align` | `a`, `b`, `left_graph`, `right_graph`, `threshold` (0.6), `structural` (true), `properties` (true), `subsumptions` (false) | correspondences `[{source, target, relation, confidence, kind, matcher}]` |
 | `ontology_evaluate` | `found`, `reference` | `{precision, recall, f1, true_positives, false_positives, false_negatives}` |
-| `ontology_repair` | `a`, `b`, `alignment`, `method` ("auto"), `profile`, `exact_limit` (40), `max_nodes` | `{alignment, kept, removed, conflicts, method, optimal, loss, ...}` |
-| `ontology_integrate` | `a`, `b`, `alignment`, `repair` (true), `method`, `profile`, `vocabulary` ("owl" or "skos"), `provenance`, `message` ("integrate") | the integrated snapshot's summary with `taxonomy`, `correspondences`, `repair` and `report` |
+| `ontology_repair` | `a`, `b`, `alignment`, `left_graph`, `right_graph`, `method` ("auto"), `profile`, `exact_limit` (40), `max_nodes` | `{alignment, kept, removed, conflicts, method, optimal, loss, ...}` |
+| `ontology_integrate` | `a`, `b`, `alignment`, `left_graph`, `right_graph`, `graph`, `repair` (true), `method`, `profile`, `vocabulary` ("owl" or "skos"), `provenance`, `message` ("integrate") | the integrated snapshot's summary with `taxonomy`, `correspondences`, `repair` and `report` |
 | `ontology_generate` | `seed` (0), `classes`, `properties`, `synonyms`, `label_noise`, `structure_noise`, `drop`, `extra`, `disjointness` | `{a, b, reference}`: two Turtle documents and the reference alignment |
 | `release` | `snapshots` ([]), `indexes` ([]), `programs` ([]) | `{released}` |
 | `handles` | | `{snapshots, indexes}`, and `programs` if there are any |
@@ -445,8 +445,8 @@ differences are structural: the graph argument is the request's `snapshot`;
 Python's positional sizes; `min_cost_flow` takes `capacity` as a list `[[u, v, capacity], ...]`
 instead of Python's mapping of pairs. `transitive_closure` takes `reflexive` as in Python: `false` by
 default (self-loops at the nodes on cycles), `true` (at every node) or `null` (none); here and in
-the `graph` of `ontology_materialize` an explicit `null` differs from a missing field (elsewhere
-`null` counts as absent). `generate` builds the 38 graphs of the generator module (`karate_club_graph`,
+the `graph` of `ontology_materialize` and the `graph` and `right_graph` of `ontology_integrate` an
+explicit `null` differs from a missing field (elsewhere `null` counts as absent). `generate` builds the 38 graphs of the generator module (`karate_club_graph`,
 `barabasi_albert_graph`, `stochastic_block_model`, `havel_hakimi_graph` with `degree_sequence`,
 …) with the Python argument names; generated graphs are root snapshots of new lineages.
 
