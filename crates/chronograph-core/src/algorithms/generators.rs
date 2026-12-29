@@ -650,20 +650,9 @@ pub fn powerlaw_cluster_graph(n: usize, m: usize, p: f64, seed: u64) -> Result<S
     build(false, n, pairs, "powerlaw cluster graph")
 }
 
-/// Watts–Strogatz small world: a ring where each node joins its `k` nearest neighbors (`k / 2`
-/// on each side), then each edge `(u, v)` is rewired with probability `p` to `(u, w)` for a
-/// random `w` avoiding self-loops and duplicates. `k == n` gives the complete graph.
-pub fn watts_strogatz_graph(n: usize, k: usize, p: f64, seed: u64) -> Result<Snapshot> {
+/// The neighbors of every node in a ring where each node joins the `k / 2` next ones on each side.
+fn ring_lattice(n: usize, k: usize) -> Result<Vec<BTreeSet<usize>>> {
     let ticker = Ticker::new();
-    check_p(p)?;
-    if k > n {
-        return Err(Error::InvalidArgument("k must be at most n".into()));
-    }
-    if k == n {
-        return complete_graph(n, false);
-    }
-    edges_fit(nodes(n)? as u128 * (k / 2) as u128)?;
-    let mut rng = Rng::new(seed);
     let mut adj: Vec<BTreeSet<usize>> = per_node(n, BTreeSet::new())?;
     for j in 1..=k / 2 {
         for u in 0..n {
@@ -673,6 +662,33 @@ pub fn watts_strogatz_graph(n: usize, k: usize, p: f64, seed: u64) -> Result<Sna
             adj[v].insert(u);
         }
     }
+    Ok(adj)
+}
+
+/// The undirected graph with these neighbors.
+fn build_adjacency(adj: &[BTreeSet<usize>], message: &str) -> Result<Snapshot> {
+    let pairs: Vec<(usize, usize)> = adj
+        .iter()
+        .enumerate()
+        .flat_map(|(u, nbrs)| nbrs.range(u + 1..).map(move |&v| (u, v)))
+        .collect();
+    build(false, adj.len(), pairs, message)
+}
+
+/// Watts–Strogatz small world: a ring where each node joins its `k` nearest neighbors (`k / 2`
+/// on each side), then each edge `(u, v)` is rewired with probability `p` to `(u, w)` for a
+/// random `w` avoiding self-loops and duplicates. `k == n` gives the complete graph.
+pub fn watts_strogatz_graph(n: usize, k: usize, p: f64, seed: u64) -> Result<Snapshot> {
+    check_p(p)?;
+    if k > n {
+        return Err(Error::InvalidArgument("k must be at most n".into()));
+    }
+    if k == n {
+        return complete_graph(n, false);
+    }
+    edges_fit(nodes(n)? as u128 * (k / 2) as u128)?;
+    let mut rng = Rng::new(seed);
+    let mut adj = ring_lattice(n, k)?;
     for j in 1..=k / 2 {
         for u in 0..n {
             let v = (u + j) % n;
@@ -688,16 +704,7 @@ pub fn watts_strogatz_graph(n: usize, k: usize, p: f64, seed: u64) -> Result<Sna
             }
         }
     }
-    let pairs: Vec<(usize, usize)> = (0..n)
-        .flat_map(|u| {
-            adj[u]
-                .iter()
-                .filter(move |&&v| u < v)
-                .map(move |&v| (u, v))
-                .collect::<Vec<_>>()
-        })
-        .collect();
-    build(false, n, pairs, "watts-strogatz graph")
+    build_adjacency(&adj, "watts-strogatz graph")
 }
 
 /// Newman–Watts–Strogatz small world: the ring lattice of [`watts_strogatz_graph`] plus, for
@@ -705,7 +712,6 @@ pub fn watts_strogatz_graph(n: usize, k: usize, p: f64, seed: u64) -> Result<Sna
 /// that is neither `u` nor already adjacent to it (skipped if `u` is adjacent to every node).
 /// `k == n` gives the complete graph.
 pub fn newman_watts_strogatz_graph(n: usize, k: usize, p: f64, seed: u64) -> Result<Snapshot> {
-    let ticker = Ticker::new();
     check_p(p)?;
     if k > n {
         return Err(Error::InvalidArgument("k must be at most n".into()));
@@ -716,18 +722,8 @@ pub fn newman_watts_strogatz_graph(n: usize, k: usize, p: f64, seed: u64) -> Res
     // The lattice edges and at most one shortcut each.
     edges_fit(2 * nodes(n)? as u128 * (k / 2) as u128)?;
     let mut rng = Rng::new(seed);
-    let mut adj: Vec<BTreeSet<usize>> = per_node(n, BTreeSet::new())?;
-    let mut lattice = Vec::new();
-    for j in 1..=k / 2 {
-        for u in 0..n {
-            ticker.tick();
-            let v = (u + j) % n;
-            adj[u].insert(v);
-            adj[v].insert(u);
-            lattice.push(u);
-        }
-    }
-    for u in lattice {
+    let mut adj = ring_lattice(n, k)?;
+    for u in (0..k / 2).flat_map(|_| 0..n) {
         if rng.unit() < p && adj[u].len() < n - 1 {
             let mut w = rng.below(n as u64) as usize;
             while w == u || adj[u].contains(&w) {
@@ -737,16 +733,7 @@ pub fn newman_watts_strogatz_graph(n: usize, k: usize, p: f64, seed: u64) -> Res
             adj[w].insert(u);
         }
     }
-    let pairs: Vec<(usize, usize)> = (0..n)
-        .flat_map(|u| {
-            adj[u]
-                .iter()
-                .filter(move |&&v| u < v)
-                .map(move |&v| (u, v))
-                .collect::<Vec<_>>()
-        })
-        .collect();
-    build(false, n, pairs, "newman-watts-strogatz graph")
+    build_adjacency(&adj, "newman-watts-strogatz graph")
 }
 
 /// Random `d`-regular graph on `n` nodes, every such graph with (almost exactly) the same
