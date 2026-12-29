@@ -424,6 +424,16 @@ for (const format of ["rdfxml", "jsonld"]) check(`${format} adds the exported tr
   assert.deepEqual(other.query("sparql", imported.version, "SELECT ?o { ?s <urn:p> ?o } ORDER BY ?s").rows, [['"hello"@en'], ['"before"']]);
 });
 
+check("an import says what it left out", () => {
+  const own = bare();
+  const report = ({ dropped, dropped_count }) => [dropped_count, dropped.map(({ value, line, column }) => [value, line, column]).sort((a, b) => a[1] - b[1])];
+  const jsonld = '{"@id": "urn:s", "urn:p": "o",\n "name": "Ada",\n "age": 36}';
+  const position = (text, part) => { const before = text.slice(0, text.indexOf(part)).split("\n"); return [before.length, before.at(-1).length + 1]; };
+  assert.deepEqual(report(own.importText("main", jsonld, "jsonld")), [2, ["name", "age"].map((name) => [name, ...position(jsonld, `"${name}"`)])]);
+  assert.deepEqual(own.query("sparql", own.head().version, "SELECT * { ?s ?p ?o }").rows, [["urn:s", "urn:p", '"o"']]);
+  assert.deepEqual(report(own.importText("main", "<urn:s> <urn:p> 1 .", "turtle")), [0, []]);
+});
+
 check("a value is the same whether an edge holds it or a triple", () => {
   const doubles = ["0.0E0", "-0.0E0", "1.0E0", "9.0E-1", "2.5E-1", "1.0E21", "1.0E-7", "1.2345678901234567E-300", "5.0E-324", "1.7976931348623157E308", "INF", "-INF", "NaN", "0.9", "9.0e-1", "09.0E-1", "+1.0E0", "1E0", "x", ""];
   const integers = ["0", "-1", "9007199254740991", "9007199254740992", "9223372036854775807", "-9223372036854775808", "9223372036854775808", "-0", "+1", "01", " 1", ""];
@@ -850,6 +860,32 @@ check("parameters typed as JSON are as exact as the literals of a query, watched
   assert.deepEqual(parseParams(" \n"), {});
   for (const bad of ["[1]", "3", "1.0", "null", '"x"']) assert.throws(() => parseParams(bad), /must be a JSON object/, bad);
   for (const bad of ["{", "{} x", '{"x": 1, "x": 2}', "{x: 1}"]) assert.throws(() => parseParams(bad), /not valid JSON/, bad);
+});
+
+check("JSON parameters are RDF terms for SPARQL, as if written in its text: queries, updates, watches and histories", () => {
+  // JSON, and the same value as SPARQL writes it.
+  const values = [
+    ["9007199254740993", "9007199254740993"], ["-9223372036854775808", "-9223372036854775808"], ["18446744073709551617", "18446744073709551617"], ["0", "0"],
+    ["1.0", "1.0E0"], ["-0.0", "-0.0E0"], ["0.1", "1.0E-1"], ["1e21", "1.0E21"], ["true", "true"], ["false", "false"],
+    ['"\\"9\\""', '"9"'], ['"\\"9\\"@en"', '"9"@en'], ['"urn:o"', "<urn:o>"],
+  ];
+  const own = bare();
+  for (const [json, written] of values) {
+    const params = parseParams(`{"x": ${json}}`);
+    const { version } = own.update("sparql", "main", `INSERT DATA { <urn:s> <urn:p> ${written} }`);
+    const query = "SELECT ?x { <urn:s> <urn:p> ?x }";
+    const [[id]] = own.query("sparql", version, query).rows;
+    assert.deepEqual(own.query("sparql", version, query, params).rows, [[id]], json);
+    assert.deepEqual(own.queryHistory("sparql", version, query, params).spans.map(({ row, since, until }) => [row, since, until]), [[[id], version, null]], json);
+    const watch = own.startWatch("main", query, params, "sparql");
+    own.update("sparql", "main", "DELETE DATA { <urn:s> <urn:p> ?x }".replace("?x", written));
+    own.update("sparql", "main", "INSERT DATA { <urn:s> <urn:p> ?x }", "again", params);
+    assert.deepEqual(watch.feed.map(({ added, removed }) => [added, removed]), [[[], [[id]]], [[[id]], []]], json);
+    own.update("sparql", "main", "DELETE DATA { <urn:s> <urn:p> ?x }", "gone", params);
+    assert.deepEqual(own.query("sparql", own.head().version, query).rows, [], json);
+  }
+  const { version } = own.head();
+  for (const none of ["null", "[1]", '{"n": 1}']) assert.throws(() => own.query("sparql", version, "ASK {}", parseParams(`{"x": ${none}}`)), /the parameter x .* RDF term/, none);
 });
 
 check("an answer keeps the type of its numbers, and its exact text is a parameter that is the same", () => {
