@@ -522,8 +522,9 @@ Each operation starts with the same bindings. They are available in templates an
 Unused names are allowed. `BASE`, `PREFIX` and `seed` do not change a parameter's value.
 
 In `INSERT DATA` and `DELETE DATA` only variables supplied as parameters are allowed. A blank node
-in a parameter, even inside a triple term, refers to the workspace node with that label, not a
-fresh template node. A parameter can also name a graph, including after `WITH`, `USING` or
+in a parameter, even inside a triple term, refers to the workspace node with that label at the
+start of the request. It stays the same node even if an operation changes its label.
+A parameter can also name a graph, including after `WITH`, `USING` or
 `CREATE GRAPH`. A graph parameter must be an IRI; otherwise the error points to the variable.
 
 ```python

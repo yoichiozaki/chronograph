@@ -6294,6 +6294,22 @@ fn update_parameters_equal_written_terms() {
 }
 
 #[test]
+fn a_parameter_does_not_follow_a_reused_blank_node_label() {
+    let before = parse("_:a <urn:p> 1 . _:b <urn:p> 1 .", Format::Turtle);
+    let expected = parse("_:a <urn:p> 1 . _:b <urn:q> 2 .", Format::Turtle);
+    for q in rdf::to_dataset(&before).unwrap().quads() {
+        let mut g = before.branch();
+        let options = UpdateOptions {
+            bindings: vec![("b".into(), q.subject().clone())],
+            ..Default::default()
+        };
+        let text = "DELETE DATA { ?b <urn:p> 1 }; INSERT DATA { ?b <urn:q> 2 }";
+        sparql::update(&mut g, text, &options).unwrap();
+        assert_eq!(g.commit("").content_digest(), expected.content_digest());
+    }
+}
+
+#[test]
 fn update_parameters_do_not_enter_select_subqueries() {
     let mut g = Graph::new_multi(true);
     let options = UpdateOptions {

@@ -1086,7 +1086,6 @@ impl<'a> Parser<'a> {
         if let Some(v) = self.var_token()? {
             return Ok(TermPat::Var(v));
         }
-
         Ok(TermPat::Term(Term::Iri(self.iri()?)))
     }
 
