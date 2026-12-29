@@ -469,14 +469,15 @@ pub(crate) fn run(
                 ("converged", Json::Bool(lp.converged())),
             ]))
         }
-        "louvain_communities" => json(alg::louvain_communities(
+        "louvain_communities" => json(alg::louvain_communities_with_max_moves(
             s,
             a.f64_or("resolution", 1.0)?,
             a.f64_or("threshold", 1e-7)?,
             a.u64_or("seed", 0)?,
             weighted(false)?,
+            a.opt_u32("max_moves")?,
         )?),
-        "leiden_communities" => json(alg::leiden_communities(
+        "leiden_communities" => json(alg::leiden_communities_with_max_moves(
             s,
             a.f64_or("resolution", 1.0)?,
             a.str_or("metric", "cpm")?,
@@ -484,6 +485,7 @@ pub(crate) fn run(
             a.opt_usize("max_level")?,
             a.u64_or("seed", 0)?,
             weighted(false)?,
+            a.opt_u32("max_moves")?,
         )?),
         "greedy_modularity_communities" => json(alg::greedy_modularity_communities(
             s,
@@ -557,7 +559,7 @@ pub(crate) fn run(
                 ("nodes", nodes.to_json()),
             ]))
         }
-        "find_cliques" => json(alg::find_cliques(s)?),
+        "find_cliques" => json(alg::find_cliques_with_limit(s, a.opt_usize("limit")?)?),
         "max_clique" => json(alg::max_clique(s)?),
         "clique_number" => json(alg::clique_number(s)?),
         "greedy_color" => json(alg::greedy_color(
@@ -595,11 +597,12 @@ pub(crate) fn run(
             weighted(true)?,
             a.opt_u128("cutoff")?,
         )?),
-        "all_shortest_paths" => json(alg::all_shortest_paths(
+        "all_shortest_paths" => json(alg::all_shortest_paths_with_limit(
             s,
             a.str("source")?,
             a.str("target")?,
             weighted(true)?,
+            a.opt_usize("limit")?,
         )?),
         "k_shortest_paths" => json(alg::k_shortest_paths(
             s,

@@ -22,8 +22,8 @@ mod compact;
 mod context;
 mod expand;
 mod from_rdf;
-pub(crate) mod inverse;
-mod json;
+mod inverse;
+pub(crate) mod json;
 mod to_rdf;
 
 use std::cell::Cell;
