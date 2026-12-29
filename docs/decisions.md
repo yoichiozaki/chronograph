@@ -2408,7 +2408,9 @@ order.
        merge, and `rebase`, `amend` and `publish` make a merge again as a merge. They replayed the
        changes of the merge commit, which brought back what the new base had undone, and was a
        conflict where the new base was a later version of the branch merged. What the original had of
-       the merged version counts as known, because the commits before it are made again, too.
+       the merged version counts as known, because the commits before it are made again, too. And
+       what the merged version has of those commits counts as known to it: their copies are no
+       changes that it lacks, or it would lose what it has undone of them (#747).
        `compact_ref` keeps every content, so a merge whose base it drops keeps its changes.
      - **Work.** A merge visits the versions later than the base, and reads the commits that one side
        alone contains, latest first and only as far as it has to
@@ -3551,16 +3553,26 @@ order.
        removal stands, with everything at the element, or the element is there as the other side has it. In RDF the
        conflict is about a triple, and the side that wins has said everything about it, annotations included.
      - **The result is a commit like any other.** It is stored as one whose content does not follow from its parents, so
-       a rebase, a load or another merge does not ask again, and nobody needs the rule to read it.
-     - **A merge that is made again has its decisions with it (#730 to #732, #743).** At first a settled merge was
+       a rebase, a load or another merge does not ask again, and nobody needs the rule to read it. How somebody has come to
+       a content does not count anywhere, only which merge of the two versions gives the same. So a version in memory and
+       the one that a repository loads take part in later merges in the same way.
+     - **A merge that is made again has its decisions with it (#730 to #732, #743, #745).** At first a settled merge was
        replayed like a commit with changes of its own. So a rebase brought back what others had taken back, forgot that
        nodes were implied, and asked again. Then the answers were searched: which ones give the content of the merge? A
        review found eleven kinds of histories in which the search failed, for example after 17 other merges, or if a
-       commit had undone another one. Now nobody needs the answers (`decided.rs`). The two versions are merged again with
-       every conflict decided for the first one, and what the merge has instead holds wherever both sides have what they
-       had. That is one rule for values, nodes, edges and triples. A test compares it with its definition, value by
-       value, for 7,000 merges that are made again on two random versions each. A run with fifty times as many found
-       three more mistakes.
+       commit had undone another one. Now nobody needs the answers (`decided.rs`). What the merge has made of its first
+       version, what its conflicts were about, and what it has left alone where a change of the other side comes now: all
+       of that holds wherever both sides have what they had. That is one rule for values, nodes and edges, and for what is
+       said about a triple. This is one value if it was in conflict, and otherwise each annotation is one.
+     - **Random histories need rules that hold whatever has happened.** The first test compared such a merge with its
+       definition, value by value, and it excused what followed a question. A third review then found eight more kinds of
+       histories: two merges in a row, or a value that the other side had passed on the way. So now three lines of
+       commits merge each other with any decisions, and four things must be true of every rebase. Beside something
+       unrelated all comes out as it was, and nobody is asked. An answer stands. What nobody has known does not go
+       without a question. What the caller has decided against does not come back. Runs with 80 million such histories,
+       on the machines of the CI, found ten more mistakes, most of them one in a million. After that, the older models of
+       merges (decision 101) ran with 100,000 histories instead of some hundred, with annotated triples and with merges that
+       something else has made. They found six more.
      - Rejected: storing the decisions in the commit. Its ID would depend on how somebody has come to a content, and
        merges that other tools have made would have none.
      - Rejected: a version with conflicts in it, which Dolt keeps in tables. No index could move to it, and every reader

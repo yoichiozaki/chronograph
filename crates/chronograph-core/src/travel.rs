@@ -13,7 +13,7 @@ use std::sync::Arc;
 use crate::cancel::poll;
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
-use crate::version::{VersionId, VersionMeta};
+use crate::version::{VersionId, VersionMeta, nearest};
 
 impl Snapshot {
     /// The caller-supplied timestamp of this commit (see [`crate::Graph::commit_at`]), `None`
@@ -118,5 +118,32 @@ impl Snapshot {
         }
         out.reverse();
         out
+    }
+}
+
+/// Versions that were rebuilt from others, the last one of each line of parents. The next one to be
+/// rebuilt is often near one of them: the merges of a branch follow its commits, and what they have
+/// merged is a line, too, or began at one of these commits.
+#[derive(Default)]
+pub(crate) struct Rewound(Vec<Snapshot>);
+
+impl Rewound {
+    /// The lines that are kept.
+    const LINES: usize = 8;
+
+    /// Rebuilds `version`, which shares an ancestor with `snapshot`, from the nearest one.
+    pub(crate) fn version(&mut self, snapshot: &Snapshot, version: &Arc<VersionMeta>) -> Snapshot {
+        let kept = self.0.iter().map(Snapshot::meta);
+        let from: Vec<_> = kept.chain([snapshot.meta()]).collect();
+        let (near, passed) = nearest(&from, version);
+        let made = self.0.get(near).unwrap_or(snapshot).rewind(version);
+        // Whether the way does not lead back and forth again.
+        let is_on_line = |from: &Snapshot| from.depth().abs_diff(version.depth) == passed;
+        if self.0.get(near).is_some_and(is_on_line) {
+            self.0.remove(near);
+        }
+        self.0.truncate(Self::LINES - 1);
+        self.0.insert(0, made.clone());
+        made
     }
 }

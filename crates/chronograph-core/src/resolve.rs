@@ -154,7 +154,8 @@ impl<'r> MergeOptions<'r> {
     }
 
     /// Asks `resolver` about every conflict, once for each. Its error ends the call, and nothing has
-    /// changed. A function that replays several commits asks for each of them.
+    /// changed. A function that replays several commits asks for each of them, and
+    /// [`crate::Repository::publish_with`] asks again if it has to start again.
     pub fn with_resolver(
         mut self,
         resolver: impl FnMut(&Conflict) -> Result<Resolution> + 'r,

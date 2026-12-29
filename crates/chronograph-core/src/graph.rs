@@ -336,6 +336,8 @@ pub(crate) mod work {
         pub(crate) static PATH_ENTRIES: Cell<usize> = const { Cell::new(0) };
         /// Parent links followed between two versions, also by walks that find no connection.
         pub(crate) static LINKS_FOLLOWED: Cell<usize> = const { Cell::new(0) };
+        /// Commits undone or made again to rebuild a version.
+        pub(crate) static COMMITS_PASSED: Cell<usize> = const { Cell::new(0) };
         /// Persistent-vector iterators created (each allocates its traversal stack).
         pub(crate) static PVEC_ITERATORS: Cell<usize> = const { Cell::new(0) };
         /// Pairs of common versions that a merge has compared to find what it starts from in a statement.
@@ -683,13 +685,17 @@ pub(crate) struct Merging {
 }
 
 impl Merging {
-    /// For a merge of `version` that is not explained.
-    pub(crate) fn unexplained(version: &Snapshot) -> Merging {
+    /// For a merge of `version`, with what it has changed itself if it is explained.
+    pub(crate) fn new(version: &Snapshot, own: Option<Own>) -> Merging {
         Merging {
             version: version.inner.meta.clone(),
-            explained: false,
-            own: Own::default(),
+            explained: own.is_some(),
+            own: own.unwrap_or_default(),
         }
+    }
+
+    pub(crate) fn unexplained(version: &Snapshot) -> Merging {
+        Merging::new(version, None)
     }
 }
 
@@ -2085,6 +2091,12 @@ impl Graph {
             .unwrap_or_else(empty_attrs))
     }
 
+    /// What a commit would record now as the changes since the parent.
+    pub(crate) fn delta(&self) -> CommitDelta {
+        let pending = self.pending.clone();
+        pending.map(Pending::into_delta).unwrap_or_default()
+    }
+
     /// Freezes the working state into a new immutable version and makes it this workspace's
     /// parent. Every commit, including an empty one, receives a new version ID. The state is
     /// shared, not copied (`O(1)`); normalizing the `p` keys touched since the last commit into
@@ -2478,6 +2490,8 @@ impl Snapshot {
         };
         let mut again = Vec::new();
         walk_back(&self.inner.meta, target, |of_self, version| {
+            #[cfg(test)]
+            work::add(&work::COMMITS_PASSED, 1);
             if of_self {
                 g.undo(&version.delta, &names);
             } else {

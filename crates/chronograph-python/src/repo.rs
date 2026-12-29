@@ -396,13 +396,15 @@ impl PyRepository {
     /// merge, are recognized by their IDs and not replayed, a merge is made again, and a snapshot
     /// that has merged the tip is published as it is. If the ref was deleted meanwhile, RefConflictError
     /// (``actual`` is None) and it stays deleted: publish with ``base=None`` to create it again.
+    /// After an exception the ref is as it was, and commits that were stored before stay until ``gc``.
     /// Use ``update`` for read-modify-write. ``implied_nodes=True`` lets nodes follow from their edges
     /// in a replay (see ``Graph.apply_diff``). Always pass it for RDF: then two writers conflict only
     /// if they have changed the same triple in different ways. Returns the published version.
     ///
     /// ``resolve`` settles the conflicts of a replay as in ``merge``: ``"ours"`` is what the ref holds
     /// by then (the first writer wins), and ``"theirs"`` the commit of ``snapshot`` that is replayed (the
-    /// last writer wins).
+    /// last writer wins). If yet another writer moves the ref during the replay, that starts again on the
+    /// newest tip, and a function is called again, also for conflicts that it has seen.
     ///
     /// ``check`` is called with every version before the ref moves to it: with ``snapshot`` itself, and
     /// whenever another writer was faster, with what comes out of the replay. If it raises, or returns

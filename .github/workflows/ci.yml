@@ -103,14 +103,14 @@ jobs:
             os: ubuntu-latest
             dist: wheels
             pythons: ["3.14t"]
-          - name: tests
+          - name: tests, other tools
             id: tests
             os: ubuntu-latest
-            full: tests
-          - name: campaigns, benchmark smoke, other tools
+            full: tests,alternatives
+          - name: campaigns, benchmark smoke
             id: campaigns
             os: ubuntu-latest
-            full: campaigns,smoke,alternatives
+            full: campaigns,smoke
           - name: optimized tests
             id: release
             os: ubuntu-latest

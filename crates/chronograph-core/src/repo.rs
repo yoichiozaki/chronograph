@@ -68,12 +68,13 @@ use crate::codec::{Reader, invalid, put_bytes, put_value, put_varint, unzigzag, 
 use crate::diff::{GraphDiff, commit_diff};
 use crate::error::{Error, Result};
 use crate::graph::{Graph, Merging, Snapshot};
-use crate::merge::{Nodes, make_merge};
+use crate::merge::{Nodes, RULES, make_merge};
 use crate::resolve::MergeOptions;
-use crate::rewrite::{replay, replay_commit};
+use crate::rewrite::{copy_commit, replay};
 use crate::sha256::{Sha256, hex};
+use crate::travel::Rewound;
 use crate::version::{
-    VersionMeta, contained, contained_until, have_one_root, is_descendant, lowest_common_ancestor,
+    VersionMeta, contained, contained_until, have_one_root, lowest_common_ancestor,
 };
 
 mod gc;
@@ -493,7 +494,7 @@ fn remake(
     // later merges cheaper (`VersionMeta::explained`). The object need not have been made like that,
     // and it does not say whether nodes followed from their edges then.
     if let (Some(parent), Some(merged)) = (&parent, &merged) {
-        for nodes in [Nodes::Explicit, Nodes::Implied] {
+        for nodes in RULES {
             if let Ok(version) = make_merge(parent, None, merged, &mut nodes.into(), commit)
                 && version.commit_id() == id
             {
@@ -531,38 +532,6 @@ fn remake(
         return Err(invalid(format!("commit {id} does not reproduce its ID")));
     }
     Ok(version)
-}
-
-/// Versions that were rebuilt from others, the last one of each line of parents. The merges of a branch
-/// follow its commits, so the next one to be rebuilt is often near one of them.
-#[derive(Default)]
-struct Rewound(Vec<Snapshot>);
-
-impl Rewound {
-    /// The lines that are kept.
-    const LINES: usize = 8;
-
-    /// Rebuilds `version`, which `snapshot` contains.
-    fn version(&mut self, snapshot: &Snapshot, version: &Arc<VersionMeta>) -> Snapshot {
-        let far = |from: &Snapshot| from.depth().abs_diff(version.depth);
-        let on_line = |from: &Snapshot| {
-            is_descendant(from.meta(), version) || is_descendant(version, from.meta())
-        };
-        // Whether two versions are on one line takes as many steps as they are apart.
-        let mut near: Vec<usize> = (0..self.0.len()).collect();
-        near.sort_by_key(|&i| far(&self.0[i]));
-        let near = near.into_iter().find(|&i| on_line(&self.0[i]));
-        let near = near.filter(|&i| far(&self.0[i]) <= far(snapshot) || !on_line(snapshot));
-        let made = near.map_or(snapshot, |i| &self.0[i]).rewind(version);
-        match near {
-            Some(i) => self.0[i] = made.clone(),
-            None => {
-                self.0.truncate(Self::LINES - 1);
-                self.0.insert(0, made.clone());
-            }
-        }
-        made
-    }
 }
 
 /// The versions that commits are still to be made on, by a key. Each is let go of when the last
@@ -2234,7 +2203,8 @@ impl Repository {
     /// [`Error::ReplayConflict`] if a commit does not apply on the new tip; `UnrelatedLineage` if
     /// the tip's history holds no commit of `snapshot`'s; `RefConflict` with `expected: base` and
     /// `actual: None` if the ref no longer exists, because there is no tip to replay on and
-    /// creating the ref again would undo its deletion (publish with `base` `None` to do that).
+    /// creating the ref again would undo its deletion (publish with `base` `None` to do that). After an
+    /// error the ref is as it was, and commits that were stored before stay until [`Repository::gc`].
     ///
     /// For versions that hold RDF, use [`Repository::publish_with`] and [`Nodes::Implied`].
     pub fn publish(
@@ -2251,7 +2221,8 @@ impl Repository {
     /// two writers conflict only if they have changed the same triple in different ways.
     ///
     /// The options can also settle conflicts ([`MergeOptions`]): `ours` is what the ref holds by then,
-    /// `theirs` the commit of `snapshot` that is replayed.
+    /// `theirs` the commit of `snapshot` that is replayed. If yet another writer moves the ref during the
+    /// replay, that starts again on the newest tip, and a function is asked again.
     pub fn publish_with<'r>(
         &self,
         name: &str,
@@ -2359,17 +2330,17 @@ impl Repository {
         base: Option<CommitId>,
         options: &mut MergeOptions<'_>,
     ) -> Result<Snapshot> {
-        let (mine, tip) = (snapshot.meta(), theirs.meta());
+        let (mine, tip) = (&snapshot.inner.meta, theirs.meta());
         let shared = newest_held(mine, tip).ok_or(Error::UnrelatedLineage)?;
         let mut own = Vec::new();
         let mut cur = mine;
-        while !std::ptr::eq(cur, shared) && base != Some(known_id(cur)) {
+        while !std::ptr::eq(&**cur, shared) && base != Some(known_id(cur)) {
             own.push(cur);
-            let parent = cur.parent.as_deref();
+            let parent = cur.parent.as_ref();
             cur = parent.expect("the shared commit is an ancestor");
         }
         // A `base` after the shared commit was withdrawn from the ref by others, and stays so.
-        let withdrawn = !std::ptr::eq(cur, shared);
+        let withdrawn = !std::ptr::eq(&**cur, shared);
         if !withdrawn && newest_held(tip, mine).is_some_and(|held| std::ptr::eq(held, tip)) {
             return Ok(snapshot.clone());
         }
@@ -2726,13 +2697,7 @@ fn shortened(tip: &Snapshot, cut: &Arc<VersionMeta>) -> Result<Snapshot> {
         let on = parent.expect("a version that descends from `cut` has a parent that does");
         // The content stays, although a merge can have another base in the new history. Then it is a
         // commit with these changes that records the merge (see `VersionMeta::explained`).
-        last = replay_commit(
-            tip,
-            version,
-            &on,
-            merged.as_ref(),
-            &mut Nodes::Explicit.into(),
-        )?;
+        last = copy_commit(tip, version, &on, merged.as_ref())?;
         bases.add(version.seq, &last);
     }
     Ok(last)
@@ -4244,7 +4209,7 @@ mod tests {
             work();
             let loaded = handle.load(id).unwrap();
             let work = work();
-            assert!(work <= 12 * n, "{work} steps for {n} merges");
+            assert!(work <= 13 * n, "{work} steps for {n} merges");
             assert_eq!(loaded.commit_id(), id);
         }
     }

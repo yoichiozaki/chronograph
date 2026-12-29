@@ -2315,17 +2315,25 @@ def campaigns(r: Runner) -> None:
         parse=campaign_counts,
         evidence=campaign,
     )
+    again = ["a_merge_made_again", "a_merge_is_made_again", "histories_with_merges", "answers_stand"]
     r.run(
         "merges that are made again (5,000 each for eight kinds of graphs)",
-        [*cargo, "--test", "merge_rules", "--", "a_merge_made_again", "a_merge_is_made_again"],
+        [*cargo, "--test", "merge_rules", "--", *again],
         env=dict(r.env, CHRONOGRAPH_PROPTEST_CASES="5000", CHRONOGRAPH_PROPTEST_SEED="20261229"),
         parse=cargo_test_counts,
         timeout=LONG_STEP_LIMIT,
     )
-    models = ["merges_of_annotated_triples", "versions_of_rdf"]
+    models = ["merge_base::tests::merges", "merge_base::tests::crossed_merges"]
     r.run(
-        "models of merges (400 histories of annotated triples each)",
-        [*cargo, "--lib", "--test", "implied_nodes", "--", *models],
+        "merges against their definition (2,000 histories each)",
+        [*cargo, "--lib", "--", *models],
+        env=dict(r.env, CHRONOGRAPH_PROPTEST_CASES="2000", CHRONOGRAPH_PROPTEST_SEED="20261229"),
+        parse=cargo_test_counts,
+        timeout=LONG_STEP_LIMIT,
+    )
+    r.run(
+        "versions of RDF as sets of triples (400 histories)",
+        [*cargo, "--test", "implied_nodes", "--", "versions_of_rdf"],
         env=dict(r.env, CHRONOGRAPH_PROPTEST_CASES="400"),
         parse=cargo_test_counts,
         timeout=LONG_STEP_LIMIT,

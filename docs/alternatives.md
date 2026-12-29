@@ -430,7 +430,7 @@ assert [again[i] for i in paths[number["work"]]] == ["home", "tunnel", "work"]
   in December 2026.
 - A graph of NetworkX has one state. Who asks for last week needs a copy from last week.
 
-**Here.** With `backend="chronograph"`, or with a variable in the environment for a program that nobody touches, [247
+**Here.** With `backend="chronograph"`, or with two variables in the environment for a program that nobody touches, [247
 functions](networkx.md) run natively. What they return is what NetworkX returns: the same nodes and types, the same one of
 two shortest paths, the same order. And every version is a graph for them, one from last week or from a branch:
 

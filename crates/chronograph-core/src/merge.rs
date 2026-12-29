@@ -10,11 +10,10 @@ use crate::cancel::{self, Ticker};
 use crate::diff::GraphDiff;
 use crate::error::{AttrTarget, Error, Result};
 use crate::graph::{Graph, Merging, Snapshot, edge_target, node_target};
-use crate::merge_base::incoming;
+use crate::merge_base::{First, incoming};
 use crate::rdf::annotations::{self, Reader};
 use crate::resolve::{MergeOptions, Theirs};
-use crate::rewrite::merge_again;
-use crate::version::{VersionId, VersionMeta, best_common};
+use crate::version::{CommitDelta, Own, VersionId, best_common};
 
 /// Whether nodes are entities of their own or follow from their edges, for the functions that apply
 /// changes with the three-way rule: [`Graph::apply_diff_with`], [`merge_with`],
@@ -901,7 +900,7 @@ pub fn merge_with<'r>(
 /// Merges `theirs` into `ours` with a commit made by `commit`. For `also` see [`incoming`].
 pub(crate) fn make_merge(
     ours: &Snapshot,
-    also: Option<&Arc<VersionMeta>>,
+    also: Option<First<'_>>,
     theirs: &Snapshot,
     options: &mut MergeOptions<'_>,
     commit: impl FnOnce(&mut Graph) -> Result<Snapshot>,
@@ -913,34 +912,62 @@ pub(crate) fn make_merge(
 /// whether.
 pub(crate) fn make_merge_and(
     ours: &Snapshot,
-    also: Option<&Arc<VersionMeta>>,
+    also: Option<First<'_>>,
     theirs: &Snapshot,
     options: &mut MergeOptions<'_>,
     own: impl FnOnce(&mut Graph, &GraphDiff, &mut MergeOptions<'_>) -> Result<bool>,
     commit: impl FnOnce(&mut Graph) -> Result<Snapshot>,
 ) -> Result<Snapshot> {
     let incoming = incoming(ours, also, theirs, options.nodes)?;
-    let plain = incoming.plain;
-    let explained = incoming.explained && plain;
+    let explained = incoming.explained && incoming.plain;
     let expected = incoming.expected(ours);
     let mut g = ours.branch();
     let changes = incoming.changes(ours, theirs);
     let settled = g.apply_settled(&changes, Theirs::Version(&|| theirs.clone()), options)?;
-    // What a rule has decided is a change of the merge itself.
     let settled = own(&mut g, &changes, options)? || settled;
-    let explained = explained && !settled;
-    let own = explained.then(|| expected.others(ours, &g));
-    let merging = Merging {
-        version: theirs.inner.meta.clone(),
-        explained,
-        own: own.unwrap_or_default(),
+    let own = if explained && !settled {
+        Some(expected.others(ours, &g))
+    } else if settled || also.is_some() {
+        // The commit does not tell what `also` was, nor what somebody has decided. So it is a merge without that,
+        // if one gives the same. Otherwise what has been decided is a change of the merge itself.
+        let other = match options.nodes {
+            Nodes::Explicit => Nodes::Implied,
+            Nodes::Implied => Nodes::Explicit,
+        };
+        // (By its own rule, a merge that is not made again has had a conflict.)
+        let rules = if also.is_some() { &RULES } else { &[other][..] };
+        explain(&g.delta(), ours, theirs, rules).and_then(|(_, own)| own)
+    } else {
+        None
     };
-    g.merging = Some(merging);
-    let merged = commit(&mut g)?;
-    // The commit does not tell what `also` was. So it is the merge without it, if that is the same.
-    let again = (!plain).then(|| merge_again(&merged, merged.meta(), ours, theirs));
-    let again = again.flatten().map(|(again, _)| again);
-    Ok(again.unwrap_or(merged))
+    g.merging = Some(Merging::new(theirs, own));
+    commit(&mut g)
+}
+
+/// The rules by which a merge can have been made. The first one that gives its content counts.
+pub(crate) const RULES: [Nodes; 2] = [Nodes::Explicit, Nodes::Implied];
+
+/// How a merge of `theirs` into `ours` comes to the changes `made` without a conflict, if it does: by which of
+/// `rules`, and what it has changed itself then, provided that everything else comes from a commit
+/// ([`VersionMeta::explained`]). Neither a repository nor a version knows how a merge was made, so what gives the
+/// same is what counts.
+///
+/// [`VersionMeta::explained`]: crate::version::VersionMeta::explained
+pub(crate) fn explain(
+    made: &CommitDelta,
+    ours: &Snapshot,
+    theirs: &Snapshot,
+    rules: &[Nodes],
+) -> Option<(Nodes, Option<Own>)> {
+    rules.iter().find_map(|&nodes| {
+        let incoming = incoming(ours, None, theirs, nodes).ok()?;
+        let (explained, expected) = (incoming.explained, incoming.expected(ours));
+        let mut g = ours.branch();
+        let changes = incoming.changes(ours, theirs);
+        g.apply_elements(&changes, nodes).ok()?;
+        let is_same = g.delta().changes_the_same(made);
+        is_same.then(|| (nodes, explained.then(|| expected.others(ours, &g))))
+    })
 }
 
 /// The versions that a [`merge()`] of `a` and `b` starts from: those that both contain and that no

@@ -268,6 +268,14 @@ impl CommitDelta {
         self
     }
 
+    /// Whether both change the same, whoever has made it.
+    pub(crate) fn changes_the_same(&self, other: &CommitDelta) -> bool {
+        self.nodes == other.nodes
+            && self.edges == other.edges
+            && self.node_attrs() == other.node_attrs()
+            && self.edge_attrs() == other.edge_attrs()
+    }
+
     pub(crate) fn node_attrs(&self) -> &[NodeAttrChange] {
         self.rest.as_ref().map_or(&[], |rest| &rest.node_attrs)
     }
@@ -392,7 +400,9 @@ pub(crate) struct VersionMeta {
     /// them alone contains. Then only commits have changed anything, and none of its own is in the
     /// merge, except for [`CommitDelta::own_nodes`] and [`CommitDelta::own_edges`]. True of almost all
     /// merges that these functions have made without a conflict to settle ([`crate::MergeOptions`]); a
-    /// repository can hold others, too. See `merge_base`.
+    /// repository can hold others, too. How somebody has come to the content does not matter
+    /// ([`crate::merge::explain`]), so a version from a repository is like the one that was stored. See
+    /// `merge_base`.
     pub(crate) explained: bool,
     /// For a root made by [`crate::Snapshot::without_history`], the version whose content it
     /// took over ([`VersionMeta::successor`]); that version itself is not kept alive.
@@ -567,6 +577,36 @@ pub(crate) fn walk_back<'a>(
         crate::graph::work::add(&crate::graph::work::LINKS_FOLLOWED, 1);
     }
     Some(x)
+}
+
+/// Which of the versions in `from` is the nearest one to `to`, which shares an ancestor with at least
+/// one of them, and how many versions [`walk_back`] passes from there. Costs as many steps for each of
+/// them, up to a factor.
+pub(crate) fn nearest(from: &[&VersionMeta], to: &VersionMeta) -> (usize, u64) {
+    let ticker = Ticker::new();
+    let distance = |from: &VersionMeta, most: u64| {
+        let (mut x, mut y, mut passed) = (from, to, 0);
+        while !std::ptr::eq(x, y) {
+            ticker.tick();
+            if passed == most {
+                return None;
+            }
+            let newer = if x.seq > y.seq { &mut x } else { &mut y };
+            *newer = newer.parent.as_deref()?;
+            passed += 1;
+            #[cfg(test)]
+            crate::graph::work::add(&crate::graph::work::LINKS_FOLLOWED, 1);
+        }
+        Some(passed)
+    };
+    let mut limits = (0..u64::BITS).map(|bits| 1 << bits);
+    let found = limits.find_map(|most| {
+        let all = from.iter().enumerate();
+        all.filter_map(|(i, from)| Some((distance(from, most)?, i)))
+            .min()
+    });
+    let (passed, i) = found.expect("the versions share an ancestor");
+    (i, passed)
 }
 
 /// The commits between `a` and `b`: those that lead to each of them from a common starting point,
@@ -943,17 +983,20 @@ impl<'a> Meeting<'a> {
 pub(crate) fn line_beyond<'a>(
     base: &'a Arc<VersionMeta>,
     tip: &'a Arc<VersionMeta>,
-) -> Result<Vec<&'a VersionMeta>> {
+) -> Result<Vec<&'a Arc<VersionMeta>>> {
     let mut merges = false;
-    let mut line = Vec::new();
-    walk_back(base, tip, |of_base, version| {
-        if of_base {
-            merges |= version.merged.is_some();
-        } else {
-            line.push(version);
-        }
+    let common = walk_back(base, tip, |of_base, version| {
+        merges |= of_base && version.merged.is_some();
     })
     .ok_or(Error::UnrelatedLineage)?;
+    let ticker = Ticker::new();
+    let mut line = Vec::new();
+    let mut version = tip;
+    while !std::ptr::eq(&**version, common) {
+        ticker.tick();
+        line.push(version);
+        version = version.parent.as_ref().expect("it leads to the ancestor");
+    }
     if merges && !line.is_empty() {
         let beyond = kept_beyond(tip, base);
         let beyond: HashSet<u64> = beyond.into_iter().map(|v| v.seq).collect();

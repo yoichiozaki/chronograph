@@ -33,7 +33,7 @@ use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 use crate::rdf::annotations::{self, Base, Part, Place, Reader, Said, Sides, Statement, Step};
 use crate::rdf::mapping::plain_record;
-use crate::symbols::{Handle, NamesView};
+use crate::symbols::{Handle, NamesView, SymbolTable};
 use crate::version::{ParallelKey, VersionMeta, is_descendant};
 
 /// Commits, to find those among them that concern a statement.
@@ -142,7 +142,23 @@ enum Told<'s> {
     Parts(Vec<(Part<'s>, &'s Said)>),
 }
 
-impl Search<'_> {
+impl<'s> Search<'s> {
+    /// For a statement of which a version has the triple term.
+    fn new(statement: &'s Statement, symbols: &SymbolTable) -> Self {
+        let (u, v, key) = &statement.place;
+        let ends = symbols.lookup(u).zip(symbols.lookup(v));
+        let term = symbols.lookup(&statement.term);
+        Search {
+            statement,
+            edge: ends.map(|ends| (ends, key.clone())),
+            term: term.expect("a version has it"),
+            steps: HashMap::new(),
+            decided: HashMap::new(),
+            compared: 0,
+            seen: Vec::new(),
+        }
+    }
+
     /// Counts one more pair of versions that are compared.
     fn count(&mut self) -> Result<()> {
         if self.compared == MAX_PAIRS {
@@ -211,7 +227,7 @@ impl<'a> Split<'a> {
         let (trail, commits) = (&mut self.trails[side], &self.walk.own[side]);
         for commit in &commits[trail.read..] {
             // A merge has no changes of its own.
-            if commit.merged.is_none() {
+            if commit.merged.is_none() && !self.left_out.contains(&commit.seq) {
                 trail.add(commit, names);
             }
         }
@@ -221,10 +237,10 @@ impl<'a> Split<'a> {
 }
 
 impl<'a> ByElement<'a> {
-    /// What the base and `theirs` say about the triples that the two sides can differ in, if such a
-    /// triple has ever had a reifier. Without one, it has one annotation at most in every version, and
-    /// its parallel edge says everything: then the rule for edges is this one.
-    pub(super) fn statements(&mut self) -> Result<Vec<(Statement, Sides)>> {
+    /// The triples about which the two sides can say something else, if such a triple has ever had a reifier.
+    /// Without one, it has one annotation at most in every version, and its parallel edge says everything: then
+    /// the rule for edges is the one for the triple.
+    fn differing_statements(&self) -> impl Iterator<Item = Statement> + use<> {
         let symbols = &self.ours.inner.lineage.symbols;
         let mut found: HashMap<Place, Statement> = HashMap::new();
         for ((u, v), key) in self.touched() {
@@ -235,8 +251,37 @@ impl<'a> ByElement<'a> {
                 found.insert(statement.place.clone(), statement);
             }
         }
+        found.into_values()
+    }
+
+    /// Whether the merge is [`VersionMeta::explained`] does not depend on the rule by which it is made. So where
+    /// parallel edges are decided one by one, it takes a look at the triples as well.
+    pub(super) fn explain_statements(&mut self) {
+        let symbols = &self.ours.inner.lineage.symbols;
+        for statement in self.differing_statements() {
+            poll();
+            let held = [self.ours, self.theirs].map(|s| Reader::of_snapshot(s).held(&statement));
+            let [Some(ours), Some(theirs)] = held else {
+                continue;
+            };
+            if ours.said() == theirs.said() {
+                continue;
+            }
+            let mut search = Search::new(&statement, symbols);
+            let mut sides = [THEIRS, OURS].into_iter();
+            let is_silent = |side| self.has_changed(&mut search, Pair::Sides, side) == Some(false);
+            if sides.all(is_silent) {
+                self.explained = false;
+                return;
+            }
+        }
+    }
+
+    /// What the base and `theirs` say about the [`ByElement::differing_statements`].
+    pub(super) fn statements(&mut self) -> Result<Vec<(Statement, Sides)>> {
+        let symbols = &self.ours.inner.lineage.symbols;
         let mut known = Vec::new();
-        for statement in found.into_values() {
+        for statement in self.differing_statements() {
             poll();
             let held = [self.ours, self.theirs].map(|s| Reader::of_snapshot(s).held(&statement));
             let [Some(ours), Some(theirs)] = held else {
@@ -246,17 +291,7 @@ impl<'a> ByElement<'a> {
             if now == after {
                 continue;
             }
-            let (u, v, key) = &statement.place;
-            let ends = symbols.lookup(u).zip(symbols.lookup(v));
-            let mut search = Search {
-                statement: &statement,
-                edge: ends.map(|ends| (ends, key.clone())),
-                term: symbols.lookup(&statement.term).expect("asked for above"),
-                steps: HashMap::new(),
-                decided: HashMap::new(),
-                compared: 0,
-                seen: Vec::new(),
-            };
+            let mut search = Search::new(&statement, symbols);
             let versions = [(self.ours, &now), (self.theirs, &after)];
             let versions = versions.map(|(side, said)| (&side.inner.meta, said));
             let Some((base, disputed)) = self.start(&mut search, Pair::Sides, versions, 0)? else {

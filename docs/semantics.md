@@ -268,8 +268,9 @@ edges](#nodes-implied-by-their-edges)). `resolve` [settles](#settling-conflicts)
   `onto` has got through a [merge](#changes-and-merges). Each commit's own changes are applied with
   the three-way rule of `apply_diff` and committed with the original message and timestamp. A merge
   is made again, with the same merged version: it brings what the new base does not have of that
-  version yet, and decides [as it did](#settling-conflicts). The call returns the new tip (`onto`
-  itself when there is nothing to replay).
+  version yet, and decides [as it did](#settling-conflicts). Commits that this version knows are
+  nothing new for it when they are replayed. The call returns the new tip (`onto` itself when there
+  is nothing to replay).
   `ReplayConflictError` (a `MergeConflictError` with `.version_id` and `.conflicts`) names the first
   commit that does not apply; `InvalidValueError` if a replayed timestamp would precede the new base.
 - `amend(snapshot, version_id, changes, message="amend")` corrects an earlier version (the root
@@ -576,7 +577,7 @@ With it, conflicts are settled, and all the rest is merged as before:
 - A function: it gets every `Conflict` and returns `"ours"`, `"theirs"`, `conflict.settle(value)` with
   another weight or attribute (`None`: without the edge or the attribute), or `None`, which leaves the
   conflict as it is. The call then fails with what is left. If the function raises, the call ends with its
-  exception. In both cases nothing has changed.
+  exception. In both cases nothing has changed, and a ref stays where it was.
 
 (In Rust, the functions with `_with` at the end take `MergeOptions` with a `Resolution` or a function; in
 [WebAssembly](wasm.md#operations), the requests take the field `resolve`: a side, or a list of the
@@ -637,7 +638,9 @@ The merge that comes out is a commit like any other, and what it has decided sta
 the two branches begins after it, and loading it asks nothing. When `rebase`, `amend` or `publish` make it
 again, a decision holds wherever both sides have what they had: the version on which the merge is made now,
 and the merged version with what the new base has made of it since. So nobody is asked twice, also where the
-commits before the merge meet what it has merged, and what the new base has taken back does not return:
+commits before the merge meet what it has merged, and what the new base has taken back does not return. (In
+RDF, that goes for each annotation of a triple, unless the merge has had a conflict about the triple: then it
+goes for the triple as a whole.)
 
 ```python
 later = right.branch()
@@ -651,7 +654,8 @@ assert moved.weight("depot", "shop") == 7 and not moved.has_node("kiosk")
 ```
 
 A value that neither side had is a change of the merge itself, and it is made again like the change of a
-commit. Everything else is a new conflict, for `resolve` or for the caller.
+commit. Everything else is a new conflict, for `resolve` or for the caller. The answer counts more than an
+older decision about the same thing, and it is about what the conflict names and nothing else.
 
 ## Traversals, shortest paths and structure
 
@@ -1195,7 +1199,9 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
   writer's own commits are replayed on the new tip (by the three-way rule of `rebase`) and the update
   is retried: disjoint changes combine, identical changes agree, conflicting changes raise
   `ReplayConflictError`, and no update is lost. [`resolve`](#settling-conflicts) settles them instead:
-  `"ours"` for the first writer, `"theirs"` for the last one, or a function. For RDF, pass `implied_nodes=True`
+  `"ours"` for the first writer, `"theirs"` for the last one, or a function. If yet another writer moves the
+  ref while the commits are replayed, that starts again on the newest tip, and the function is asked again,
+  also about conflicts that it has seen. For RDF, pass `implied_nodes=True`
   ([why](#nodes-implied-by-their-edges)): then two writers conflict only where they have changed the
   same triple in different ways. Its own commits are those after `base`, from parent to parent, that the
   tip's history does not hold; for a snapshot that does not descend from `base` (a merge into the
@@ -1273,8 +1279,8 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
 
 ### Garbage collection
 
-Commits are never deleted on their own: those of deleted refs, of attempts that lost a race and of
-histories that `compact_ref` has shortened stay stored until `gc` runs.
+Commits are never deleted on their own: those of deleted refs, of a `publish` that lost a race or failed
+after that, and of histories that `compact_ref` has shortened stay stored until `gc` runs.
 
 - `gc(*, keep_commits=(), min_age_seconds=3600.0, dry_run=False)` deletes the commits that no ref
   reaches, and the temporary files that interrupted writers left behind. It returns a `GcReport`:
