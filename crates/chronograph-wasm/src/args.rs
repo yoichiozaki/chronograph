@@ -77,6 +77,11 @@ impl<'a> Args<'a> {
         format!("{}.{key}", self.what)
     }
 
+    /// The names of the fields.
+    pub(crate) fn keys(&self) -> impl Iterator<Item = &'a str> + use<'a> {
+        self.entries.iter().map(|(key, _)| key.as_str())
+    }
+
     /// The value of `key` as it is, `None` if there is no such field.
     pub(crate) fn read(&self, key: &str) -> Option<&'a Json> {
         let i = self.entries.iter().position(|(k, _)| k == key)?;
