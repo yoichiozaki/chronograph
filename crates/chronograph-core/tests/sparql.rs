@@ -7473,3 +7473,146 @@ fn a_load_that_fails_undoes_the_request() {
     assert_eq!(error, Error::Cancelled { timed_out: false });
     assert!(!g.has_uncommitted_edits());
 }
+
+fn updating(service: Option<Service>) -> UpdateOptions {
+    UpdateOptions {
+        service,
+        ..UpdateOptions::default()
+    }
+}
+
+/// `SERVICE` on another snapshot in `WHERE` is what `GRAPH` is in a workspace that holds both.
+#[test]
+fn an_update_from_a_service_is_one_from_a_graph_of_the_workspace() {
+    let prologue = "PREFIX : <http://example.org/> ";
+    let requests = [
+        "INSERT { ?a :r ?c } WHERE { ?a :p ?b . SERVICE <urn:far> { ?b :q ?c } }",
+        "DELETE { ?a :p ?b } INSERT { ?b :r [ :of ?a ] } WHERE { ?a :p ?b SERVICE <urn:far> { ?a ?r ?b } }",
+        "INSERT { GRAPH :g { ?a ?r ?b } } WHERE { SERVICE <urn:far> { ?a ?r ?b } }",
+        "INSERT { ?a :p ?c } WHERE { ?a :p ?b . SERVICE <urn:far> { ?b :q ?c } } ;
+         DELETE { ?a :q ?b } INSERT { ?a :r ?d } WHERE { ?a :q ?b ; :p ?c . SERVICE <urn:far> { ?c :p ?d } }",
+        "WITH :g INSERT { ?a :p ?b } WHERE { SERVICE <urn:far> { ?a :p ?b } } ;
+         DELETE { GRAPH :g { ?a :p ?b } } WHERE { GRAPH :g { ?a :p ?b } MINUS { SERVICE <urn:far> { ?b :q ?a } } }",
+    ];
+    let mut inserted = 0;
+    for seed in 1..=40 {
+        let mut rng = Rng(seed);
+        let mut triples = || -> String {
+            let node = |rng: &mut Rng| format!("<http://example.org/n{}>", rng.below(6));
+            (0..12)
+                .map(|_| {
+                    let (a, b) = (node(&mut rng), node(&mut rng));
+                    let p = ["p", "q"][rng.below(2)];
+                    format!("{a} <http://example.org/{p}> {b} .\n")
+                })
+                .collect()
+        };
+        let (near, far) = (triples(), triples());
+        let both = format!("{near}{}", far.replace(" .\n", " <urn:far> .\n"));
+        let (near, both) = (parse(&near, Format::NTriples), parse(&both, Format::NQuads));
+        let service = remote(&parse(&far, Format::NTriples)).0.service;
+        for request in requests {
+            let mut g = near.branch();
+            let text = format!("{prologue}{request}");
+            let stats = sparql::update(&mut g, &text, &updating(service.clone())).unwrap();
+            let mut expected = both.branch();
+            let text = format!("{}; DROP GRAPH <urn:far>", text.replace("SERVICE", "GRAPH"));
+            sparql::update(&mut expected, &text, &UpdateOptions::default()).unwrap();
+            let (g, expected) = (g.commit(""), expected.commit(""));
+            assert_eq!(nquads(&g), nquads(&expected), "seed {seed}: {request}");
+            inserted += stats.inserted;
+        }
+    }
+    assert!(inserted > 500, "{inserted}");
+}
+
+/// Each operation asks when its turn comes, with values that the ones before it have made.
+#[test]
+fn a_service_is_asked_about_what_the_operations_before_have_made() {
+    let far = parse(
+        "<urn:b> <urn:q> _:x . _:x <urn:q> <urn:c> . <urn:c> <urn:q> _:y .",
+        Format::Turtle,
+    );
+    let (options, asked) = remote(&far);
+    let mut g = parse("<urn:a> <urn:p> <urn:gone> .", Format::Turtle).branch();
+    let request = "BASE <urn:x> INSERT DATA { <urn:a> <urn:p> <urn:b> } ;
+        DELETE DATA { <urn:a> <urn:p> <urn:gone> } ;
+        PREFIX far: <urn:> INSERT { ?s <urn:p> ?x } WHERE { ?s <urn:p> ?o SERVICE far:far { ?o far:q ?x } } ;
+        INSERT { ?s <urn:p> ?x } WHERE { ?s <urn:p> ?o SERVICE <urn:far> { ?o far:q/far:q ?x } }";
+    let stats = sparql::update(&mut g, request, &updating(options.service)).unwrap();
+    assert_eq!((stats.operations, stats.inserted), (4, 3));
+    let asked = std::mem::take(&mut *asked.lock().unwrap());
+    let values: Vec<_> = asked
+        .iter()
+        .map(|text| text.split("\nVALUES ").nth(1).unwrap_or("none"))
+        .collect();
+    // The second one also asks without a value, for the blank node that the first one has brought.
+    let mut sorted = values.clone();
+    sorted.sort();
+    assert_eq!(
+        sorted,
+        ["(?o) {\n  (<urn:b>)\n}", "(?o) {\n  (<urn:b>)\n}", "none"]
+    );
+    assert_eq!(values[0], sorted[0]);
+    assert!(
+        asked[1].starts_with("BASE <urn:x>\nPREFIX far: <urn:>\n"),
+        "{}",
+        asked[1]
+    );
+    let s = g.commit("");
+    let expected = "<urn:a> <urn:p> <urn:b>, _:x, <urn:c> .";
+    assert_eq!(nquads(&s), nquads(&parse(expected, Format::Turtle)));
+}
+
+#[test]
+fn a_service_that_fails_undoes_the_update() {
+    let far = parse("<urn:b> <urn:q> 1 .", Format::Turtle);
+    let service = |error: Error| {
+        let far = far.clone();
+        Service::new(move |iri, text| {
+            if iri.as_str() == "urn:down" {
+                return Err(error.clone());
+            }
+            let result = sparql::query(&far, text, &QueryOptions::default())?;
+            Ok(result.solutions().unwrap().clone())
+        })
+    };
+    let down = Error::InvalidArgument("no route".into());
+    let stopped = Error::Cancelled { timed_out: false };
+    let start = parse("<urn:a> <urn:p> <urn:b> .", Format::Turtle);
+    let request = |second: &str| {
+        format!(
+            "INSERT {{ ?a <urn:q> ?x }} WHERE {{ ?a <urn:p> ?b SERVICE <urn:up> {{ ?b <urn:q> ?x }} }} ;
+             INSERT {{ ?a <urn:r> 2 . ?a <urn:s> ?y }} WHERE {{ ?a <urn:q> ?x SERVICE {second} {{ ?x <urn:q> ?y }} }}"
+        )
+    };
+    let mut g = start.branch();
+    for (second, error) in [
+        ("<urn:down>", &down),
+        ("<urn:down>", &stopped),
+        ("SILENT <urn:down>", &stopped),
+    ] {
+        let options = updating(Some(service(error.clone())));
+        let failed = sparql::update(&mut g, &request(second), &options).unwrap_err();
+        assert_eq!(&failed, error);
+        assert!(!g.has_uncommitted_edits());
+    }
+    // One solution without bindings: the triple with ?y is left out.
+    let ignored = request("SILENT <urn:down>");
+    sparql::update(&mut g, &ignored, &updating(Some(service(down)))).unwrap();
+    let expected = "<urn:a> <urn:p> <urn:b> ; <urn:q> 1 ; <urn:r> 2 .";
+    assert_eq!(
+        nquads(&g.commit("")),
+        nquads(&parse(expected, Format::Turtle))
+    );
+    // Nobody to ask.
+    let mut g = start.branch();
+    let error = sparql::update(&mut g, &request("<urn:down>"), &updating(None)).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("SERVICE <urn:up> is not supported"),
+        "{error}"
+    );
+    assert!(!g.has_uncommitted_edits());
+}

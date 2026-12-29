@@ -894,6 +894,46 @@ class Updates(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "in use"):
             sparql.update(g, f"LOAD <{EX}a>", load=lambda _: g.commit())
 
+    def test_the_caller_answers_service_in_updates(self) -> None:
+        far = rdf.parse(f"<{EX}b> <{EX}q> 1 . <{EX}c> <{EX}q> 2 .", "turtle")
+        asked = []
+
+        def service(iri: str, text: str) -> sparql.Solutions:
+            asked.append(text.partition("VALUES")[2].count(f"<{EX}"))
+            if iri == EX + "down":
+                raise error
+            return _solutions(sparql.query(far, text))
+
+        def load(iri: str) -> tuple[str, str]:
+            if iri == EX + "down":
+                raise unread
+            return f"<a> <p> <{iri}> .", "turtle"
+
+        # Two exceptions with the same text, of which the first is ignored.
+        error, unread = KeyError("down"), KeyError("down")
+        g = cg.Graph(directed=True, multigraph=True)
+        pull = f"INSERT {{ ?o <{EX}r> ?x }} WHERE {{ ?s <{EX}p> ?o SERVICE <{EX}far> {{ ?o <{EX}q> ?x }} }}"
+        text = f"LOAD <{EX}b> ; LOAD <{EX}c> ; {pull}"
+        self.assertEqual(sparql.update(g, text, load=load, service=service), sparql.UpdateResult(3, 0, 4))
+        self.assertEqual(asked, [2])
+        rows = _solutions(sparql.query(g.commit(), f"SELECT ?o ?x {{ ?o <{EX}r> ?x }}")).rows
+        self.assertEqual(sorted(rows), [(EX + "b", rdf.literal(1)), (EX + "c", rdf.literal(2))])
+        failing = pull.replace(EX + "far", EX + "down")
+        for request, expected in [
+            (f"CLEAR ALL ; LOAD <{EX}b> ; LOAD SILENT <{EX}down> ; {failing}", error),
+            (f"{failing.replace('SERVICE', 'SERVICE SILENT')} ; LOAD <{EX}down>", unread),
+        ]:
+            with self.assertRaises(KeyError) as caught:
+                sparql.update(g, request, load=load, service=service)
+            self.assertIs(caught.exception, expected)
+            self.assertFalse(g.uncommitted)
+        with self.assertRaisesRegex(cg.InvalidValueError, "SERVICE"):
+            sparql.update(g, pull, load=load)
+        with self.assertRaisesRegex(TypeError, "service must be callable, not str"):
+            sparql.update(g, pull, service="urn:far")  # type: ignore[arg-type]
+        with self.assertRaisesRegex(RuntimeError, "in use"):
+            sparql.update(g, pull, service=lambda *_: g.commit())  # type: ignore[arg-type, return-value]
+
     def test_blank_nodes_keep_the_rdf_mapping(self) -> None:
         g = cg.Graph(directed=True, multigraph=True)
         sparql.update(g, f"INSERT DATA {{ _:a <{EX}p> _:b . _:b <{EX}q> 1 }}")

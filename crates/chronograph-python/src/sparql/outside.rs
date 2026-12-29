@@ -30,11 +30,7 @@ impl Kept {
     }
 
     /// The exception for an error of the call: that of a function if it is the reason.
-    pub(super) fn raised(
-        &self,
-        e: core::Error,
-        other: impl FnOnce(core::Error) -> PyErr,
-    ) -> PyErr {
+    pub(super) fn raised(&self, e: core::Error, other: impl FnOnce(core::Error) -> PyErr) -> PyErr {
         let kept = self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
         match kept {
             Some((error, exception)) if error == e => exception,
