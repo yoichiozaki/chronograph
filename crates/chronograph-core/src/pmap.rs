@@ -502,6 +502,13 @@ impl<K: Clone, V: Clone> PMap<K, V> {
     }
 }
 
+/// Where part `i` starts, and the one before it ends, when `n` items are cut into `parts` parts as
+/// equal as possible (`i` from 0 to `parts`). The product need not fit the `usize` of a 32-bit
+/// machine.
+pub(crate) fn part_start(n: usize, parts: usize, i: usize) -> usize {
+    (n as u64 * i as u64 / parts as u64) as usize
+}
+
 /// `items` in consecutive chunks of between `MAX / 2` and `MAX` items (fewer for a single
 /// chunk), as even as possible.
 fn even_chunks<T>(items: Vec<T>) -> Vec<Vec<T>> {
@@ -652,6 +659,26 @@ mod tests {
             shrunk.check(&rev);
             assert_eq!(shrunk.len(), n - n.min(300));
             assert_eq!(entries(&map), sorted, "the bulk-built version is unchanged");
+        }
+    }
+
+    #[test]
+    fn parts_are_even_and_cover_everything() {
+        // The last product is 2^32 here; tests/wasm/smoke.mjs builds such a tree with 32 bits.
+        let start = |i| part_start(524_288, 8192, i);
+        assert_eq!((start(0), start(8191), start(8192)), (0, 524_224, 524_288));
+        for (n, parts) in [(1, 1), (65, 2), (1000, 16), (4097, 65)] {
+            assert_eq!(
+                (part_start(n, parts, 0), part_start(n, parts, parts)),
+                (0, n)
+            );
+            for i in 0..parts {
+                let size = part_start(n, parts, i + 1) - part_start(n, parts, i);
+                assert!(
+                    size == n / parts || size == n.div_ceil(parts),
+                    "{n} {parts} {i}"
+                );
+            }
         }
     }
 

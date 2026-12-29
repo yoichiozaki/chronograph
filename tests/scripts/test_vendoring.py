@@ -18,6 +18,7 @@ from types import ModuleType
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+import vendor_w3c_jsonld
 import vendor_w3c_rdf
 import vendor_w3c_shacl
 import vendor_w3c_sparql
@@ -49,17 +50,34 @@ RDF_TESTS = {
     }.items()
 }
 RDF_CANON = {"tests/manifest.ttl": test_list("c.nq"), "tests/c.nq": b"<s> <p> <c> <g> .\n"}
+JSONLD = {
+    "tests/LICENSE.md": b"license\n",
+    "tests/context.jsonld": b"{}",
+    "tests/toRdf-manifest.jsonld": b'{"sequence":[{"input":"toRdf/a.jsonld","expect":"toRdf/a.nq"}]}',
+    "tests/toRdf/a.jsonld": b'{"@context":"a-context.jsonld"}',
+    "tests/toRdf/a-context.jsonld": b'{"@context":{}}',
+    "tests/toRdf/a.nq": CRLF,
+    "tests/fromRdf-manifest.jsonld": b'{"sequence":[{"input":"fromRdf/a.nq"}]}',
+    "tests/fromRdf/a.nq": CRLF,
+}
+SPARQL_SUITES = {
+    "sparql10": vendor_w3c_sparql.SUITES_10,
+    "sparql11": vendor_w3c_sparql.SUITES,
+    "sparql12": vendor_w3c_sparql.SUITES_12,
+}
 SPARQL = {
     f"sparql/{version}/{suite}/{file}": data
-    for version, suites in (("sparql11", vendor_w3c_sparql.SUITES), ("sparql12", vendor_w3c_sparql.SUITES_12))
+    for version, suites in SPARQL_SUITES.items()
     for suite in suites
     for file, data in {
         "manifest.ttl": test_list("q.rq"),
         "q.rq": f"SELECT * {{ ?{suite.replace('-', '_')} ?p ?o }}\n".encode(),
     }.items()
 }
-INCLUDES = "".join(f"  <{suite}/manifest.ttl>\n" for suite in vendor_w3c_sparql.SUITES_12)
-SPARQL["sparql/sparql12/manifest.ttl"] = f"<> mf:include (\n{INCLUDES}) .\n".encode()
+for version in ("sparql10", "sparql12"):
+    includes = "".join(f"  <{suite}/manifest.ttl>\n" for suite in SPARQL_SUITES[version])
+    SPARQL[f"sparql/{version}/manifest.ttl"] = f"<> mf:include (\n{includes}) .\n".encode()
+SPARQL["sparql/sparql10/LICENSE"] = b"license\n"
 CORE = "data-shapes-test-suite/tests/core"
 SHACL_SPARQL = "data-shapes-test-suite/tests/sparql"
 SHACL = {
@@ -78,11 +96,12 @@ class Refresh(unittest.TestCase):
 
     # Script, clones, and for every directory that it replaces where that is in which clone.
     SCRIPTS: tuple[tuple[ModuleType, list[dict[str, bytes]], dict[str, tuple[int, str]]], ...] = (
+        (vendor_w3c_jsonld, [JSONLD], {"json-ld-api": (0, "tests/")}),
         (vendor_w3c_rdf, [RDF_TESTS, RDF_CANON], {"rdf-tests": (0, ""), "rdf-canon": (1, "")}),
         (
             vendor_w3c_sparql,
             [SPARQL],
-            {version: (0, f"sparql/{version}/") for version in ("sparql11", "sparql12")},
+            {version: (0, f"sparql/{version}/") for version in SPARQL_SUITES},
         ),
         (vendor_w3c_shacl, [SHACL], {"core": (0, f"{CORE}/"), "sparql": (0, f"{SHACL_SPARQL}/")}),
     )
@@ -151,19 +170,24 @@ class Refresh(unittest.TestCase):
     def test_another_or_an_incomplete_source_changes_nothing(self) -> None:
         for module, clones, suites in self.SCRIPTS:
             old = self.destination(module, list(suites))
+            suffix, empty, first = "manifest.ttl", b"# nothing\n<> a mf:Manifest .\n", "manifest.ttl"
+            if module is vendor_w3c_jsonld:
+                suffix, empty, first = "-manifest.jsonld", b'{"sequence":[]}', r"(?:LICENSE\.md|context\.jsonld)"
+            elif module is vendor_w3c_sparql:
+                first = r"(?:LICENSE|manifest\.ttl)"  # which one comes first depends on the system
             # A valid checkout of something else: this repository.
             with self.subTest(module.__name__, source="another repository"):
-                with self.assertRaisesRegex(SystemExit, "manifest.ttl is missing.*Nothing was changed"):
+                with self.assertRaisesRegex(SystemExit, f"{first} is missing.*Nothing was changed"):
                     self.run_script(module, *[REAL_ROOT] * len(clones))
                 self.assertEqual(self.content(), old)
             roots = [self.clone(f"{module.__name__}-{i}", files) for i, files in enumerate(clones)]
             below = [file for file in clones[-1] if file.count("/") == min(f.count("/") for f in clones[-1])]
-            manifest = roots[-1] / next(file for file in below if file.endswith("manifest.ttl"))
-            tests = sorted(file for file in clones[-1] if not file.endswith("manifest.ttl"))
+            manifest = roots[-1] / next(file for file in below if file.endswith(suffix))
+            tests = sorted(file for file in clones[-1] if not file.endswith(suffix))
             named = roots[-1] / tests[0]
             for what, file, data, reason in (
-                ("no manifest", manifest, None, "manifest.ttl is missing"),
-                ("a manifest without tests", manifest, b"# nothing\n<> a mf:Manifest .\n", "names no test"),
+                ("no manifest", manifest, None, f"{manifest.name} is missing"),
+                ("a manifest without tests", manifest, empty, "names no test"),
                 ("a file that a manifest names is missing", named, None, f"{named.name} is missing"),
                 ("an edited file", named, b"edited\n", f"{named.name} differs from commit"),
                 ("other line endings", named, named.read_bytes().replace(b"\n", b"\r\n"), "converted by core.autocrlf"),
@@ -247,12 +271,16 @@ class VendoredSuites(unittest.TestCase):
         def files(directory: Path) -> set[Path]:
             return {file for file in directory.rglob("*") if file.is_file()}
 
+        jsonld = vendor_w3c_jsonld.DEST / "json-ld-api"
+        self.assertEqual(vendor_w3c_jsonld.inventory(jsonld), files(jsonld))
         rdf = {name: vendor_w3c_rdf.DEST / name for name in ("rdf-tests", "rdf-canon")}
         self.assertEqual(vendor_w3c_rdf.inventory(rdf), {name: files(path) for name, path in rdf.items()})
         sparql = vendor_w3c_sparql.DEST / "sparql11"
         self.assertEqual(vendor_w3c_sparql.inventory(sparql), files(sparql))
+        sparql = vendor_w3c_sparql.DEST / "sparql10"
+        self.assertEqual(vendor_w3c_sparql.inventory_10(sparql), files(sparql))
         sparql = vendor_w3c_sparql.DEST / "sparql12"
-        self.assertEqual(vendor_w3c_sparql.inventory_12(sparql), files(sparql))
+        self.assertEqual(vendor_w3c_sparql.inventory_all(sparql, vendor_w3c_sparql.SUITES_12), files(sparql))
         shacl = vendor_w3c_shacl.DEST
         named = {
             file for part in vendor_w3c_shacl.PARTS for file in vendor_w3c_shacl.files_of(shacl / part / "manifest.ttl")

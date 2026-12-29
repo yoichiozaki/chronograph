@@ -269,8 +269,9 @@ pub fn tutte_polynomial(snapshot: &Snapshot) -> Result<BTreeMap<(u32, u32), u128
 /// Chromatic polynomial of an undirected graph as coefficients `[a_0, a_1, ...]` of
 /// `P(k) = sum a_i k^i` (the number of proper colorings with `k` colors), from
 /// `P(k) = (-1)^(n - c) k^c T(1 - k, 0)` for `n` nodes and `c` components, where `T(x, 0)` is
-/// the product of the blocks' (see [`tutte_polynomial`]). A self-loop makes it zero. Weights are
-/// ignored. Exact; `Overflow` if a coefficient does not fit `i128`.
+/// the product of the blocks' (see [`tutte_polynomial`]). A self-loop makes it zero, as no color
+/// differs from itself, while `is_proper_coloring` and the coloring functions ignore self-loops.
+/// Weights are ignored. Exact; `Overflow` if a coefficient does not fit `i128`.
 pub fn chromatic_polynomial(snapshot: &Snapshot) -> Result<Vec<i128>> {
     let g = snapshot.frozen();
     require_undirected(&g)?;

@@ -19,7 +19,7 @@ use super::eval::{Eval, Row};
 use super::hash::{Hash, hex_digest};
 use super::numeric::{Dec, Num, Op as NumOp, f64_to_dec, is_numeric_type};
 use super::pipeline::Cursor;
-use super::store::{Store, Tid, nesting, triple_id, triple_parts};
+use super::store::{Store, Tid, checked_triple_id, triple_parts};
 use crate::error::Error;
 use crate::rdf::{
     BaseDirection, Literal, MAX_NESTING, RDF_DIR_LANG_STRING, RDF_LANG_STRING, Term,
@@ -324,9 +324,9 @@ fn equal_values(a: Typed, b: Typed, same: impl FnOnce() -> bool) -> Er<bool> {
             xsd::equal(&x, &y).ok_or(Fail::Expr)
         }
         (Typed::Triple(x), Typed::Triple(y)) => equal_triples(&x, &y),
-        (Typed::Resource | Typed::Triple(_), _) | (_, Typed::Resource | Typed::Triple(_)) => {
-            Ok(same())
-        }
+        // No literal with a datatype is a string with a language, whatever its value is.
+        (Typed::Lang(..) | Typed::Resource | Typed::Triple(_), _)
+        | (_, Typed::Lang(..) | Typed::Resource | Typed::Triple(_)) => Ok(same()),
         (Typed::Opaque, _) | (_, Typed::Opaque) => {
             if same() {
                 Ok(true)
@@ -356,12 +356,12 @@ fn equal_triples(mut a: &str, mut b: &str) -> Er<bool> {
 pub(crate) enum SortKey {
     Blank(String),
     Iri(String),
-    /// Numbers by exact value (NaN last), then datatype and lexical form.
-    Num(Exact, String, String),
-    Bool(bool, String),
-    /// Date-times on the time line (a value without time zone as if UTC), then the form.
-    DateTime((i128, String), String),
-    Date((i128, String), String),
+    /// Numbers by exact value (NaN last).
+    Num(Exact),
+    Bool(bool),
+    /// Date-times on the time line (a value without time zone as if UTC).
+    DateTime((i128, String)),
+    Date((i128, String)),
     Str(String),
     Lang(String, String),
     Other(String, String),
@@ -400,10 +400,10 @@ fn sort_rank(k: &SortKey) -> u8 {
     match k {
         SortKey::Blank(_) => 0,
         SortKey::Iri(_) => 1,
-        SortKey::Num(..) => 2,
-        SortKey::Bool(..) => 3,
-        SortKey::DateTime(..) => 4,
-        SortKey::Date(..) => 5,
+        SortKey::Num(_) => 2,
+        SortKey::Bool(_) => 3,
+        SortKey::DateTime(_) => 4,
+        SortKey::Date(_) => 5,
         SortKey::Str(_) => 6,
         SortKey::Lang(..) => 7,
         SortKey::Other(..) => 8,
@@ -411,8 +411,10 @@ fn sort_rank(k: &SortKey) -> u8 {
     }
 }
 
-/// The total order of `ORDER BY`: unbound, blank nodes, IRIs, literals (numbers, booleans,
-/// date-times, dates, strings, language-tagged strings, other datatypes), triple terms.
+/// The order of `ORDER BY`: unbound, blank nodes, IRIs, literals (numbers, booleans, date-times,
+/// dates, strings, language-tagged strings, other datatypes), triple terms. Different terms with the
+/// same value are equal (`1`, `01` and `1.0`), so the next condition decides, and in the end the
+/// order of the solutions.
 pub(crate) fn compare_keys(a: Option<&SortKey>, b: Option<&SortKey>) -> Ordering {
     let (a, b) = match (a, b) {
         (None, None) => return Ordering::Equal,
@@ -431,12 +433,11 @@ pub(crate) fn compare_keys(a: Option<&SortKey>, b: Option<&SortKey>) -> Ordering
         (SortKey::Triple(x), SortKey::Triple(y)) => compare_keys(Some(&x.0), Some(&y.0))
             .then_with(|| x.1.cmp(&y.1))
             .then_with(|| compare_keys(Some(&x.2), Some(&y.2))),
-        (SortKey::Num(x, dx, lx), SortKey::Num(y, dy, ly)) => {
-            x.cmp(y).then_with(|| dx.cmp(dy)).then_with(|| lx.cmp(ly))
+        (SortKey::Num(x), SortKey::Num(y)) => x.cmp(y),
+        (SortKey::Bool(x), SortKey::Bool(y)) => x.cmp(y),
+        (SortKey::DateTime(x), SortKey::DateTime(y)) | (SortKey::Date(x), SortKey::Date(y)) => {
+            x.cmp(y)
         }
-        (SortKey::Bool(x, lx), SortKey::Bool(y, ly)) => x.cmp(y).then_with(|| lx.cmp(ly)),
-        (SortKey::DateTime(x, lx), SortKey::DateTime(y, ly))
-        | (SortKey::Date(x, lx), SortKey::Date(y, ly)) => x.cmp(y).then_with(|| lx.cmp(ly)),
         (SortKey::Lang(x, lx), SortKey::Lang(y, ly))
         | (SortKey::Other(x, lx), SortKey::Other(y, ly)) => x.cmp(y).then_with(|| lx.cmp(ly)),
         _ => Ordering::Equal,
@@ -486,10 +487,10 @@ fn key_of(v: &View<'_>, id: &str) -> SortKey {
             None => SortKey::Other(String::new(), id.to_string()),
         },
         View::Lit(l) => match typed(v) {
-            Typed::Num(n) => SortKey::Num(exact(&n), l.dt.to_string(), l.lex.to_string()),
-            Typed::Bool(b) => SortKey::Bool(b, l.lex.to_string()),
-            Typed::DateTime(x) => SortKey::DateTime(instant(&x), l.lex.to_string()),
-            Typed::Date(x) => SortKey::Date(instant(&x), l.lex.to_string()),
+            Typed::Num(n) => SortKey::Num(exact(&n)),
+            Typed::Bool(b) => SortKey::Bool(b),
+            Typed::DateTime(x) => SortKey::DateTime(instant(&x)),
+            Typed::Date(x) => SortKey::Date(instant(&x)),
             Typed::Str(s) => SortKey::Str(s),
             Typed::Lang(s, lang) => SortKey::Lang(s, lang),
             _ => SortKey::Other(l.dt.to_string(), id.to_string()),
@@ -739,7 +740,7 @@ impl Eval<'_> {
 
     /// The lexical form and language of a string literal (simple, `xsd:string` or
     /// language-tagged).
-    fn string_lit(&self, v: &Val) -> Option<(String, Option<Arc<str>>)> {
+    pub(crate) fn string_lit(&self, v: &Val) -> Option<(String, Option<Arc<str>>)> {
         match v {
             Val::Str(s, l) => Some((s.clone(), l.clone())),
             Val::Id(_) => match view(self.store, v) {
@@ -757,16 +758,6 @@ impl Eval<'_> {
     fn simple(&self, v: &Val) -> Option<String> {
         match self.string_lit(v) {
             Some((s, None)) => Some(s),
-            _ => None,
-        }
-    }
-
-    /// The string a term contributes to `GROUP_CONCAT`: the lexical form of a literal or the
-    /// IRI (`None` for blank nodes and triple terms).
-    pub(crate) fn string_of(&self, t: Tid) -> Option<String> {
-        match decode(self.store.id(t)) {
-            View::Lit(l) => Some(l.lex.into_owned()),
-            View::Iri(i) => Some(i.into_owned()),
             _ => None,
         }
     }
@@ -842,8 +833,7 @@ impl Eval<'_> {
     /// `TRIPLE(s, p, o)`: an expression error if RDF has no such triple term.
     fn triple_value(&self, parts: &[Val]) -> Er<Val> {
         let [s, p, o] = [0, 1, 2].map(|i| self.id_of(&parts[i]));
-        match triple_id([&s, &p, &o]) {
-            Some(_) if nesting(&o) >= MAX_NESTING => Err(Fail::Hard(Box::new(too_deep()))),
+        match checked_triple_id([&s, &p, &o]).map_err(Box::new)? {
             Some(id) => Ok(Val::Triple(id)),
             None => bad(),
         }
@@ -1060,27 +1050,22 @@ impl Eval<'_> {
                     },
                     None => None,
                 };
-                let rs = start.round().to_f64();
-                let out: String = match len {
-                    None => s
-                        .chars()
-                        .enumerate()
-                        .filter(|(i, _)| (*i as f64 + 1.0) >= rs)
-                        .map(|(_, c)| c)
-                        .collect(),
-                    Some(l) => {
-                        let rl = l.round().to_f64();
-                        s.chars()
-                            .enumerate()
-                            .filter(|(i, _)| {
-                                let p = *i as f64 + 1.0;
-                                p >= rs && p < rs + rl
-                            })
-                            .map(|(_, c)| c)
-                            .collect()
-                    }
+                // XPath computes with doubles; exact numbers need no rounding.
+                let position = |n: Num| match n.round() {
+                    Num::Float(x) => Num::Double(f64::from(x)),
+                    n => n,
                 };
-                Ok(Val::Str(out, lang))
+                let start = position(start);
+                let end = match len {
+                    Some(n) => match Num::op(NumOp::Add, &start, &position(n)) {
+                        Some(end) => chars_before(&end).unwrap_or(0),
+                        None => return bad(),
+                    },
+                    None => usize::MAX,
+                };
+                let first = chars_before(&start).unwrap_or(usize::MAX);
+                let n = end.saturating_sub(first);
+                Ok(Val::Str(s.chars().skip(first).take(n).collect(), lang))
             }
             StrLen => {
                 let Some((s, _)) = self.string_lit(&v[0]) else {
@@ -1372,11 +1357,13 @@ impl Eval<'_> {
         } else {
             None
         };
+        let is_time = matches!(source, xsd::DATE_TIME | xsd::DATE_TIME_STAMP | xsd::DATE);
         match dt {
             xsd::STRING => Ok(Val::Str(
                 match (&n, boolean) {
                     (Some(n), _) => n.lexical_for_string(),
                     (None, Some(b)) => b.to_string(),
+                    _ if is_time => xsd::canonical_lexical(&l.lex, source).ok_or(Fail::Expr)?,
                     _ => l.lex.into_owned(),
                 },
                 None,
@@ -1443,6 +1430,25 @@ impl Eval<'_> {
             }
             _ => bad(),
         }
+    }
+}
+
+/// How many characters come before the integral position `p` of a text without end, where 1 is the
+/// first position (`None` for NaN).
+fn chars_before(p: &Num) -> Option<usize> {
+    let exact = |i: &crate::bigint::BigInt| {
+        if i.is_negative() {
+            return 0;
+        }
+        i.to_u64()
+            .and_then(|i| usize::try_from(i.saturating_sub(1)).ok())
+            .unwrap_or(usize::MAX)
+    };
+    match p {
+        Num::Int(i) => Some(exact(i)),
+        Num::Dec(d) => d.to_integer().as_ref().map(exact),
+        Num::Float(x) => chars_before(&Num::Double(f64::from(*x))),
+        Num::Double(x) => (!x.is_nan()).then_some((x - 1.0) as usize),
     }
 }
 

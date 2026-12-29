@@ -6,6 +6,8 @@
 //! Then exact counters, policies, budgets, fallbacks, error fidelity and sharing on small
 //! graphs. The rows of the random queries also check what `column_kinds` says of their columns.
 
+mod common;
+
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 
@@ -17,6 +19,8 @@ use chronograph_core::{
 };
 use proptest::prelude::*;
 use proptest::test_runner::{Config, RngSeed, TestCaseError, TestRunner};
+
+use common::small_stack;
 
 // ---------------------------------------------------------------------------------------------
 // Random queries.
@@ -389,7 +393,8 @@ impl QueryGen {
             .any(|f| item.contains(f))
     }
 
-    /// A `WITH` that keeps some of the variables, some under another name, and perhaps groups.
+    /// A `WITH` that keeps some of the variables, some under another name (at times that of
+    /// another variable), and perhaps groups.
     fn with(&mut self) -> String {
         if self.rng.chance(15) && !self.nodes.is_empty() {
             let filter = if self.rng.chance(50) {
@@ -406,6 +411,12 @@ impl QueryGen {
             ..QueryGen::default()
         };
         let mut items: Vec<String> = Vec::new();
+        let old: Vec<String> = [&before.nodes, &before.rels, &before.trails, &before.values]
+            .into_iter()
+            .flatten()
+            .cloned()
+            .collect();
+        let mut taken: Vec<String> = Vec::new();
         for (from, to) in [
             (&before.nodes, &mut self.nodes),
             (&before.rels, &mut self.rels),
@@ -417,14 +428,24 @@ impl QueryGen {
                 if !self.rng.chance(70) {
                     continue;
                 }
-                if self.rng.chance(75) {
-                    items.push(v.clone());
-                    to.push(v.clone());
+                let name = if self.rng.chance(65) {
+                    v.clone()
+                } else if self.rng.chance(50) && !old.is_empty() {
+                    old[self.rng.below(old.len() as u64) as usize].clone()
                 } else {
                     self.names += 1;
-                    items.push(format!("{v} AS w{}", self.names));
-                    to.push(format!("w{}", self.names));
+                    format!("w{}", self.names)
+                };
+                if taken.contains(&name) {
+                    continue;
                 }
+                items.push(if name == *v {
+                    name.clone()
+                } else {
+                    format!("{v} AS {name}")
+                });
+                to.push(name.clone());
+                taken.push(name);
             }
         }
         // Values read the variables before the projection.
@@ -1480,8 +1501,7 @@ fn the_longest_maintained_queries_fit_a_small_stack() {
             assert_fresh(&moved);
         }
     };
-    let small = std::thread::Builder::new().stack_size(1 << 20);
-    small.spawn(run).unwrap().join().unwrap();
+    small_stack(1).spawn(run).unwrap().join().unwrap();
 }
 
 /// What the commits changed is counted whether an update is maintained, refused by the policy or
@@ -1527,6 +1547,58 @@ fn changes_are_counted_however_the_result_is_obtained() {
                 let st = moved.stats();
                 let got = (st.changed_nodes, st.changed_edges);
                 assert_eq!(got, want, "{text}, {policy:?}: {:?}", st.mode);
+            }
+        }
+    }
+}
+
+/// Columns with the names of variables that other items return: the rows follow every version.
+#[test]
+fn columns_hide_variables_after_distinct_and_aggregation_on_every_version() {
+    let mut g = Graph::directed();
+    for (id, a, b) in [("x", 1, 2), ("y", 2, 1), ("z", 3, 0)] {
+        let attrs = [("a", Value::from(a)), ("b", Value::from(b))];
+        g.add_node_with_attrs(id, attrs).unwrap();
+    }
+    let mut pairs = vec![(1, 2), (2, 1), (3, 0)];
+    let mut versions = vec![(g.commit(""), pairs.clone())];
+    for (at, id, a, b) in [(0, "x", 4, 1), (2, "z", 1, 5), (1, "y", 0, 3)] {
+        g.set_node_attr(id, "a", a).unwrap();
+        g.set_node_attr(id, "b", b).unwrap();
+        pairs[at] = (a, b);
+        versions.push((g.commit(""), pairs.clone()));
+    }
+    let row = |(a, b): &(i64, i64)| vec![Value::Int(*a), Value::Int(*b)];
+    type Expected = fn(&mut Vec<(i64, i64)>);
+    let cases: [(&str, Expected); 4] = [
+        ("RETURN DISTINCT a AS b, b AS c ORDER BY b", |p| p.sort()),
+        (
+            "RETURN DISTINCT a AS b, b AS c ORDER BY b DESC LIMIT 1",
+            |p| {
+                p.sort();
+                p.drain(..p.len() - 1);
+            },
+        ),
+        ("RETURN a AS b, sum(b) AS a ORDER BY a", |p| {
+            p.sort_by_key(|(_, b)| *b)
+        }),
+        (
+            "WITH a AS b, b AS c, count(*) AS n WHERE b = 1 RETURN b, c",
+            |p| p.retain(|(a, _)| *a == 1),
+        ),
+    ];
+    for (text, expected) in cases {
+        let text = format!("MATCH (n) WITH n.a AS a, n.b AS b {text}");
+        for policy in [UpdatePolicy::Dynamic, UpdatePolicy::Conservative] {
+            let mut sq = standing(&versions[0].0, &text, policy);
+            assert!(sq.is_maintained(), "{text}");
+            for (version, pairs) in &versions {
+                sq = sq.at(version).unwrap();
+                let mut pairs = pairs.clone();
+                expected(&mut pairs);
+                let expected: Vec<_> = pairs.iter().map(row).collect();
+                assert_eq!(rows(&sq), expected, "{text}");
+                assert_fresh(&sq);
             }
         }
     }

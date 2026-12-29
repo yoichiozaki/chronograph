@@ -3,9 +3,10 @@
 in order, like a notebook, so a page can build on its earlier examples. Tracebacks point at the
 Markdown line of the failing statement.
 
-Blocks that need a package that is not installed (NetworkX, rdflib, PyArrow, Polars, pandas) are left
-out, unless ``CHRONOGRAPH_REQUIRE_NETWORKX=1`` or ``CHRONOGRAPH_REQUIRE_ARROW=1`` (set by
-``scripts/verify.py`` and CI) demands it. So the blocks after them must not build on them.
+Blocks that need a package that is not installed (NetworkX, rdflib, PyArrow, Polars, pandas, SciPy and other
+graph libraries) are left out, unless ``CHRONOGRAPH_REQUIRE_NETWORKX=1``, ``..._ARROW=1``, ``..._SCIPY=1`` or
+``..._ALTERNATIVES=1`` (set by ``scripts/verify.py`` and CI) demands it. So the blocks after them must not
+build on them.
 """
 
 from __future__ import annotations
@@ -31,6 +32,11 @@ OPTIONAL = {
     "pyarrow": (re.compile(r"\b(pyarrow|from_arrow|to_arrow)\b"), "CHRONOGRAPH_REQUIRE_ARROW"),
     "polars": (re.compile(r"\bpolars\b"), "CHRONOGRAPH_REQUIRE_ARROW"),
     "pandas": (re.compile(r"\bpandas\b"), "CHRONOGRAPH_REQUIRE_ARROW"),
+    "scipy": (re.compile(r"\bscipy\b"), "CHRONOGRAPH_REQUIRE_SCIPY"),
+    "igraph": (re.compile(r"\bigraph\b"), "CHRONOGRAPH_REQUIRE_ALTERNATIVES"),
+    "rustworkx": (re.compile(r"\brustworkx\b"), "CHRONOGRAPH_REQUIRE_ALTERNATIVES"),
+    "networkit": (re.compile(r"\bnetworkit\b"), "CHRONOGRAPH_REQUIRE_ALTERNATIVES"),
+    "owlrl": (re.compile(r"\bowlrl\b"), "CHRONOGRAPH_REQUIRE_ALTERNATIVES"),
 }
 
 
@@ -130,7 +136,7 @@ class Documentation(unittest.TestCase):
         import inspect
 
         import chronograph as cg
-        from chronograph import ontology, rdf, shacl
+        from chronograph import ontology, rdf, shacl, sparql
 
         def root(directed: bool) -> cg.Snapshot:
             return cg.from_edges([("a", "b", 1), ("b", "c", 2)], directed=directed)
@@ -149,12 +155,13 @@ class Documentation(unittest.TestCase):
             "dominators": (arcs, lambda s: cg.dominators(s, "a")),
             "datalog": (arcs, lambda s: cg.datalog(s, "next(X, Y) :- edge(X, Y, _).")),
             "standing_query": (arcs, lambda s: cg.standing_query(s, "MATCH (a)-->(b) RETURN a, b")),
+            "sparql.standing_query": (triples, lambda s: sparql.standing_query(s, "SELECT * { ?s ?p ?o }")),
             "ontology.reasoner": (triples, ontology.reasoner),
             "shacl.validator": (triples, lambda s: shacl.validator(s, shacl.Shapes(shapes))),
             "pagerank_index": (arcs, cg.pagerank_index),
             "local_index": (arcs, lambda s: cg.local_index(s, lambda version, node: len(version.neighbors(node)))),
         }
-        public = [getattr(module, name) for module in (cg, ontology, shacl) for name in module.__all__]
+        public = [getattr(module, name) for module in (cg, ontology, shacl, sparql) for name in module.__all__]
         classes = {member for member in public if inspect.isclass(member) and hasattr(member, "at")}
         everywhere: set[str] = set()
         onward: set[str] = set()

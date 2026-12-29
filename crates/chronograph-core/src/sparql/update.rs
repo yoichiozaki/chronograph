@@ -10,8 +10,7 @@ use std::sync::Arc;
 
 use super::algebra::{Op, TTriple, Translator};
 use super::ast::{
-    DatasetClause, Elem, GraphTarget, Group, Operation, QuadPattern, TermPat, TransferKind,
-    UpdateOp,
+    DatasetClause, GraphTarget, Group, Operation, QuadPattern, TermPat, TransferKind, UpdateOp,
 };
 use super::change::{change, new_label};
 use super::eval::{Dataset, Eval, Random, Row, Settings};
@@ -97,10 +96,6 @@ fn effect(
     match op {
         UpdateOp::InsertData(quads) => inserted = ground_quads(quads, &mut names.blanks)?,
         UpdateOp::DeleteData(quads) => deleted = ground_quads(quads, &mut names.blanks)?,
-        UpdateOp::DeleteWhere(quads) => {
-            let pattern = quads_pattern(quads);
-            deleted = modify(store, None, quads, &[], None, &pattern, settings, names)?.0;
-        }
         UpdateOp::Modify {
             with,
             delete,
@@ -155,7 +150,7 @@ fn effect(
             }
         }
         UpdateOp::Create { silent, graph } => {
-            if store.named_graphs().contains(graph.as_arc()) && !*silent {
+            if !*silent && store.has_graph(graph.as_arc())? {
                 return Err(Error::InvalidArgument(format!(
                     "the graph <{}> already exists",
                     graph.as_str()
@@ -196,40 +191,6 @@ fn effect(
         }
     }
     Ok((deleted, inserted))
-}
-
-/// The group pattern of `DELETE WHERE`: its quads as triples and `GRAPH` blocks.
-fn quads_pattern(quads: &[QuadPattern]) -> Group {
-    let mut elems = Vec::new();
-    let mut default = Vec::new();
-    let mut graphs: Vec<(TermPat, Vec<super::ast::TriplePattern>)> = Vec::new();
-    for q in quads {
-        let t = super::ast::TriplePattern {
-            subject: q.triple.subject.clone(),
-            predicate: match &q.triple.predicate {
-                TermPat::Var(v) => super::ast::Pred::Var(v.clone()),
-                TermPat::Term(Term::Iri(i)) => {
-                    super::ast::Pred::Path(super::ast::Path::Iri(i.clone()))
-                }
-                other => unreachable!("a predicate is a variable or an IRI, not {other:?}"),
-            },
-            object: q.triple.object.clone(),
-        };
-        match &q.graph {
-            None => default.push(t),
-            Some(name) => match graphs.iter_mut().find(|(n, _)| n == name) {
-                Some((_, ts)) => ts.push(t),
-                None => graphs.push((name.clone(), vec![t])),
-            },
-        }
-    }
-    if !default.is_empty() {
-        elems.push(Elem::Triples(default));
-    }
-    for (name, ts) in graphs {
-        elems.push(Elem::Graph(name, Group::Elems(vec![Elem::Triples(ts)])));
-    }
-    Group::Elems(elems)
 }
 
 /// Evaluates the pattern of `DELETE ... INSERT ... WHERE` and instantiates its templates.

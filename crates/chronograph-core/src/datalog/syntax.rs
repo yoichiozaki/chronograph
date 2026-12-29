@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use crate::error::{Error, Result};
+use crate::rdf::lex::hex_digits;
 
 use super::term::Term;
 
@@ -185,7 +186,7 @@ pub(crate) fn syntax_error(message: impl Into<String>, position: usize) -> Error
 enum Tok {
     /// A name starting with a lowercase letter: relations, keywords, built-ins.
     Lower(String),
-    /// A variable: a name starting with an uppercase letter or `_` and a letter or digit.
+    /// A variable: a name starting with an uppercase letter or `_` and a letter.
     Upper(String),
     /// The anonymous variable `_`.
     Wild,
@@ -262,6 +263,11 @@ impl<'a> Lexer<'a> {
             } else if c == '_' && !lx.src[lx.pos + 1..].starts_with(is_name_char) {
                 lx.pos += 1;
                 Tok::Wild
+            } else if c == '_' && !lx.src[lx.pos + 1..].starts_with(is_name_start) {
+                return Err(syntax_error(
+                    "a variable that starts with _ needs a letter after it",
+                    start,
+                ));
             } else if is_name_start(c) || c == '_' {
                 let name = lx.take_while(is_name_char).to_owned();
                 let rest = &lx.src[lx.pos..];
@@ -385,13 +391,9 @@ impl<'a> Lexer<'a> {
                         'r' => out.push('\r'),
                         'u' | 'U' => {
                             let n = if e == 'u' { 4 } else { 8 };
-                            let digits = self.src.get(self.pos..self.pos + n).unwrap_or("");
-                            let code = (digits.len() == n
-                                && digits.chars().all(|c| c.is_ascii_hexdigit()))
-                            .then(|| u32::from_str_radix(digits, 16).ok())
-                            .flatten()
-                            .and_then(char::from_u32)
-                            .ok_or_else(|| syntax_error("invalid \\u escape", at))?;
+                            let code = hex_digits(self.src, self.pos, n)
+                                .and_then(char::from_u32)
+                                .ok_or_else(|| syntax_error("invalid \\u escape", at))?;
                             self.pos += n;
                             out.push(code);
                         }

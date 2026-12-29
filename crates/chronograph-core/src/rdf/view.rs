@@ -79,9 +79,13 @@ impl RdfQuad {
 /// Triple access to a snapshot that holds RDF (a directed multigraph, see [`super::parse`]):
 /// every quad, the quads of a subject, a predicate or an object, and membership tests.
 ///
-/// Creating a view is `O(1)`. Subject and object lookups read the adjacency (`O(log n + d)`
-/// for degree `d`), membership tests one parallel edge (`O(log n + log d)`); the predicate index
-/// is built on first use (`O(m)`) and kept with the view.
+/// Creating a view is `O(1)`. For `d` distinct neighbors and `k` matching records, a subject
+/// lookup sorts the neighbors (`O(log n + d log d + k)`). An object lookup searches each
+/// incoming subject's bucket (`O(log n + d log n + k)`), where `n` is the node count.
+/// Membership searches one bucket and its `p` parallel keys (`O(log n + log p)`).
+/// The first predicate lookup indexes `m` records in expected `O(b log b + m)` time for `b`
+/// distinct subject-object pairs, without sorting isolated nodes. Later lookups take expected
+/// `O(1)` time. These bounds count string operations as constant time.
 ///
 /// ```
 /// use chronograph_core::rdf::{self, Format, ParseOptions, RdfView};
@@ -120,13 +124,8 @@ impl RdfView {
         &self.snapshot
     }
 
-    fn quads_of_edge(&self, h: Handle, v: Handle, out: &mut Vec<RdfQuad>) {
+    fn quads_of_edge(&self, h: Handle, v: Handle, records: &Attrs, out: &mut Vec<RdfQuad>) {
         let names = self.snapshot.names();
-        let state = self.snapshot.state();
-        let records = state
-            .edge_attr_map((h, v))
-            .cloned()
-            .unwrap_or_else(empty_attrs);
         let (subject, object) = (names.arc(h), names.arc(v));
         for (key, rec) in records.iter() {
             cancel::poll();
@@ -140,15 +139,29 @@ impl RdfView {
         }
     }
 
+    fn append_subject(&self, h: Handle, out: &mut Vec<RdfQuad>) {
+        let Some(bucket) = self.snapshot.state().edge_attr_bucket(h) else {
+            return;
+        };
+        // Buckets are in handle order, but the keys of each pair are already in ID order.
+        let names = self.snapshot.names();
+        let mut pairs: Vec<_> = bucket.iter().collect();
+        cancel::sort_by(&mut pairs, |a, b| names.get(a.0).cmp(names.get(b.0)));
+        for (v, records) in pairs {
+            self.quads_of_edge(h, *v, records, out);
+        }
+    }
+
     /// Every quad, sorted by subject, object and edge key (UTF-8 order of node IDs).
     pub fn quads(&self) -> Vec<RdfQuad> {
         let names = self.snapshot.names();
         let state = self.snapshot.state();
         let mut out = Vec::with_capacity(self.snapshot.edge_count());
-        for h in self.snapshot.sorted_handles(&names) {
-            for a in state.out(h) {
-                self.quads_of_edge(h, a.node, &mut out);
-            }
+        let mut subjects = Vec::new();
+        state.edge_attrs.for_each(|h, _| subjects.push(h as Handle));
+        cancel::sort_by(&mut subjects, |&a, &b| names.get(a).cmp(names.get(b)));
+        for h in subjects {
+            self.append_subject(h, &mut out);
         }
         out
     }
@@ -177,9 +190,7 @@ impl RdfView {
             return Vec::new();
         };
         let mut out = Vec::new();
-        for a in self.snapshot.state().out(h) {
-            self.quads_of_edge(h, a.node, &mut out);
-        }
+        self.append_subject(h, &mut out);
         out
     }
 
@@ -189,8 +200,11 @@ impl RdfView {
             return Vec::new();
         };
         let mut out = Vec::new();
-        for a in self.snapshot.state().inc(h) {
-            self.quads_of_edge(a.node, h, &mut out);
+        let state = self.snapshot.state();
+        for a in state.inc(h) {
+            if let Some(records) = state.edge_attr_map((a.node, h)) {
+                self.quads_of_edge(a.node, h, records, &mut out);
+            }
         }
         out
     }

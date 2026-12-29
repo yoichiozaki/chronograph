@@ -41,8 +41,7 @@ def main(arguments: list[str]) -> int:
     if built.returncode != 0:
         return built.returncode
     debug = Path(env.get("CARGO_TARGET_DIR", ROOT / "target")) / "debug"
-    names = ("lib_native.so", "lib_native.dylib", "_native.dll")
-    assemble(next(debug / name for name in names if (debug / name).exists()), PACKAGES)
+    assemble(verify.native_library(debug), PACKAGES)
     # Of several paths the first one counts.
     paths = [str(PACKAGES), *filter(None, [os.environ.get("PYTHONPATH")])]
     env = dict(os.environ, PYTHONPATH=os.pathsep.join(paths))

@@ -14,6 +14,7 @@ Example::
         return moved, moved.stats
 """
 
+from chronograph._errors import Resolve, Settled
 from chronograph._types import (
     ArrowStream,
     AttrInput,
@@ -29,6 +30,7 @@ from chronograph._types import (
     FloatInput,
     FlowObjectiveKind,
     FlowStats,
+    HistoryStats,
     LinearProgramStats,
     LocalIndexStats,
     Mode,
@@ -38,6 +40,7 @@ from chronograph._types import (
     Policy,
     RelationKind,
     SpanningForestStats,
+    StandingSparqlStats,
     StandingStats,
     StrongStats,
     TriangleStats,
@@ -59,6 +62,7 @@ __all__ = [
     "FloatInput",
     "FlowObjectiveKind",
     "FlowStats",
+    "HistoryStats",
     "LinearProgramStats",
     "LocalIndexStats",
     "Mode",
@@ -67,7 +71,10 @@ __all__ = [
     "PathsStats",
     "Policy",
     "RelationKind",
+    "Resolve",
+    "Settled",
     "SpanningForestStats",
+    "StandingSparqlStats",
     "StandingStats",
     "StrongStats",
     "TriangleStats",

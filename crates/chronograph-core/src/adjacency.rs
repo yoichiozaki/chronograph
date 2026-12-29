@@ -13,6 +13,7 @@ use std::cmp::Ordering;
 use std::iter::FusedIterator;
 use std::sync::{Arc, OnceLock};
 
+use crate::pmap::part_start;
 use crate::symbols::{Handle, NamesView};
 
 /// Adjacency entry: neighbor handle plus weight, packed into 12 bytes.
@@ -162,6 +163,8 @@ impl Bucket {
     /// The entries in neighbor order.
     #[inline]
     pub(crate) fn view(&self) -> Neighbors<'_> {
+        #[cfg(test)]
+        crate::graph::work::add(&crate::graph::work::BUCKET_VIEWS, 1);
         match self {
             Bucket::Flat(a) => Neighbors {
                 first: a,
@@ -438,7 +441,7 @@ fn cut(entries: &[Adj], out: &mut Vec<Block>) {
     let k = n.div_ceil(BLOCK);
     let mut from = 0;
     for j in 1..=k {
-        let to = n * j / k;
+        let to = part_start(n, k, j);
         out.push(Block {
             start: 0,
             entries: Arc::from(&entries[from..to]),
@@ -503,7 +506,11 @@ impl<'a> Neighbors<'a> {
         if i >= self.len {
             return None;
         }
-        let k = self.rest.partition_point(|b| b.start <= i);
+        let k = self.rest.partition_point(|b| {
+            #[cfg(test)]
+            crate::graph::work::add(&crate::graph::work::BLOCKS_COMPARED, 1);
+            b.start <= i
+        });
         let block = &self.rest[k - 1];
         block.entries.get(i - block.start)
     }

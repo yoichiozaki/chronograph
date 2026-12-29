@@ -1,0 +1,2 @@
+# Keep the fixtures byte for byte as published.
+json-ld-api/** -text

@@ -11,11 +11,13 @@ use chronograph_core as core;
 use core::Remote;
 use pyo3::exceptions::{PyRuntimeError, PyTypeError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict, PyList, PyString};
+use pyo3::pyclass::{PyTraverseError, PyVisit};
+use pyo3::types::{PyBool, PyBytes, PyDict, PyList, PyString};
 
 use crate::arg::{self, Items};
-use crate::cancel::{self, Compute, list, program};
-use crate::{IntoPyResult, PyGraph, PySnapshot, cannot_pickle, rule, type_name};
+use crate::cancel::{self, Compute, Failure, list, program};
+use crate::resolve::Resolve;
+use crate::{IntoPyResult, PyGraph, PySnapshot, cannot_pickle, exc, type_name};
 
 fn parse_id(id: &str) -> PyResult<core::CommitId> {
     id.parse::<core::CommitId>().py()
@@ -363,7 +365,8 @@ impl PyRepository {
     /// systems would keep in the same file (InvalidValueError), nor above or below another one
     /// (``a`` and ``a/b``: RepositoryError). RepositoryLockedError if somebody holds the lock file
     /// of the ref for longer than ``lock_timeout``, or that of a ref which cannot exist beside a
-    /// new one.
+    /// new one. If a RepositoryError says that a directory could not be synced, the ref has moved, but may
+    /// be back after a crash: look at it with ``get_ref``.
     #[pyo3(signature = (name, commit_id, *, expected))]
     fn update_ref(
         &self,
@@ -394,10 +397,26 @@ impl PyRepository {
     /// merge, are recognized by their IDs and not replayed, a merge is made again, and a snapshot
     /// that has merged the tip is published as it is. If the ref was deleted meanwhile, RefConflictError
     /// (``actual`` is None) and it stays deleted: publish with ``base=None`` to create it again.
+    /// LineageError if ``snapshot`` shares no commit with the tip, also if the tip is ``base``: use
+    /// ``update_ref`` to put another history in the place of the published one.
+    /// After an exception the ref is as it was (but see ``update_ref`` about a RepositoryError), and
+    /// commits that were stored before stay until ``gc``.
     /// Use ``update`` for read-modify-write. ``implied_nodes=True`` lets nodes follow from their edges
     /// in a replay (see ``Graph.apply_diff``). Always pass it for RDF: then two writers conflict only
     /// if they have changed the same triple in different ways. Returns the published version.
-    #[pyo3(signature = (name, snapshot, *, base, implied_nodes = false))]
+    ///
+    /// ``resolve`` settles the conflicts of a replay as in ``merge``: ``"ours"`` is what the ref holds
+    /// by then (the first writer wins), and ``"theirs"`` the commit of ``snapshot`` that is replayed (the
+    /// last writer wins). If yet another writer moves the ref during the replay, that starts again on the
+    /// newest tip, and a function is called again, also for conflicts that it has seen.
+    ///
+    /// ``check`` is called with every version before the ref moves to it: with ``snapshot`` itself, and
+    /// whenever another writer was faster, with what comes out of the replay. If it raises, or returns
+    /// False (InvalidValueError), the ref stays as it is. So a rule about the whole graph holds for
+    /// every version that the ref gets like this, also where two changes keep it one by one and break
+    /// it together. The commits that a version brings along are not checked one by one.
+    #[pyo3(signature = (name, snapshot, *, base, implied_nodes = false, resolve = None, check = None))]
+    #[allow(clippy::too_many_arguments)]
     fn publish(
         &self,
         py: Python<'_>,
@@ -405,12 +424,14 @@ impl PyRepository {
         snapshot: PyRef<'_, PySnapshot>,
         base: Option<&str>,
         implied_nodes: bool,
+        resolve: Option<&Bound<'_, PyAny>>,
+        check: Option<Py<PyAny>>,
     ) -> PyResult<PySnapshot> {
         let (base, snap, repo) = (parse_opt(base)?, snapshot.inner.clone(), &self.inner);
-        let nodes = rule(implied_nodes);
-        let inner = py
-            .compute(move || repo.publish_with(name, &snap, base, nodes))
-            .py()?;
+        let check = Check::read(py, name, check)?;
+        let inner = Resolve::read(resolve)?.run_with(py, implied_nodes, move |options| {
+            repo.publish_checked(name, &snap, base, options, |version| check.ask(version))
+        })?;
         Ok(PySnapshot { inner })
     }
 
@@ -420,7 +441,8 @@ impl PyRepository {
     /// writes nothing. If another writer moved the ref meanwhile, ``edit`` runs again on the new
     /// tip, so every update sees all earlier ones (counters and checks across the graph are
     /// safe). ``edit``'s exception aborts the update; InvalidValueError if the returned version
-    /// neither descends from the tip nor has merged it. Returns the published version.
+    /// neither descends from the tip nor has merged it (LineageError if they share no commit). Returns the
+    /// published version.
     fn update(&self, py: Python<'_>, name: &str, edit: Py<PyAny>) -> PyResult<PySnapshot> {
         let repo = &self.inner;
         let edit = |tip: Option<&core::Snapshot>| {
@@ -448,11 +470,13 @@ impl PyRepository {
     /// changes are combined, ReplayConflictError if they conflict). Nothing is written if the block
     /// raises or neither edits the graph nor commits it; an edit counts although it changes nothing
     /// (``Graph.uncommitted``). ``Transaction.snapshot`` is the published version afterwards.
-    /// ``implied_nodes`` is that of ``publish``: always True for RDF.
+    /// ``implied_nodes``, ``resolve`` and ``check`` are those of ``publish``; the first one is always True
+    /// for RDF.
     #[pyo3(signature = (
         name, *, message = "", timestamp = None, directed = None, multigraph = None,
-        implied_nodes = false
+        implied_nodes = false, resolve = None, check = None
     ))]
+    #[allow(clippy::too_many_arguments)]
     fn transaction(
         slf: &Bound<'_, Self>,
         name: String,
@@ -461,15 +485,19 @@ impl PyRepository {
         directed: Option<bool>,
         multigraph: Option<bool>,
         implied_nodes: bool,
+        resolve: Option<&Bound<'_, PyAny>>,
+        check: Option<Py<PyAny>>,
     ) -> PyResult<PyTransaction> {
         Ok(PyTransaction {
             repo: slf.clone().unbind(),
+            check: Check::read(slf.py(), &name, check)?,
             name,
             message: message.to_owned(),
             timestamp,
             directed,
             multigraph,
-            nodes: rule(implied_nodes),
+            implied_nodes,
+            resolve: Resolve::read(resolve)?,
             state: TxState::Ready,
         })
     }
@@ -586,7 +614,8 @@ impl PyRepository {
     /// does every commit younger than ``min_age_seconds``, with its history: the age counts from
     /// when the commit was last stored or fetched, or from when a ref let go of it. The minimum age
     /// protects commits that are held by their IDs alone, for example between ``store`` and
-    /// ``update_ref``. ``dry_run`` changes nothing and reports what would be deleted.
+    /// ``update_ref``. ``dry_run`` changes nothing and reports what would be deleted. (Another handle
+    /// that remembers a deleted commit still loads it from memory, until ``forget()``.)
     ///
     /// Other threads and processes can read and write meanwhile, whatever the minimum age: a
     /// commit that a ref reaches is never missing. Every commit that stays is read and checked; if
@@ -932,6 +961,54 @@ impl PyRepositoryServer {
     }
 }
 
+/// The argument ``check`` of a function that publishes: a function that sees each version before the ref
+/// moves to it.
+struct Check {
+    function: Option<Py<PyAny>>,
+    name: String,
+}
+
+impl Check {
+    fn read(py: Python<'_>, name: &str, function: Option<Py<PyAny>>) -> PyResult<Check> {
+        if let Some(function) = &function
+            && !function.bind(py).is_callable()
+        {
+            return Err(PyTypeError::new_err(format!(
+                "check must be a function, not {}",
+                type_name(function.bind(py))
+            )));
+        }
+        Ok(Check {
+            function,
+            name: name.to_owned(),
+        })
+    }
+
+    fn ask(&self, version: &core::Snapshot) -> Result<(), Failure> {
+        let Some(function) = &self.function else {
+            return Ok(());
+        };
+        program(|py| {
+            let version = PySnapshot {
+                inner: version.clone(),
+            };
+            let answer = function.bind(py).call1((version,))?;
+            match answer.cast::<PyBool>() {
+                Ok(answer) if answer.is_true() => Ok(()),
+                Ok(_) => Err(exc::InvalidValueError::new_err((format!(
+                    "the check refuses the version for ref {:?}",
+                    self.name
+                ),))),
+                Err(_) if answer.is_none() => Ok(()),
+                Err(_) => Err(PyTypeError::new_err(format!(
+                    "the check must raise, or return a bool or None, not {}",
+                    type_name(&answer)
+                ))),
+            }
+        })
+    }
+}
+
 enum TxState {
     Ready,
     Open {
@@ -954,7 +1031,9 @@ pub(crate) struct PyTransaction {
     timestamp: Option<i64>,
     directed: Option<bool>,
     multigraph: Option<bool>,
-    nodes: core::Nodes,
+    implied_nodes: bool,
+    resolve: Resolve,
+    check: Check,
     state: TxState,
 }
 
@@ -1033,9 +1112,9 @@ impl PyTransaction {
         }
         let repo = &self.repo.get().inner;
         let (name, message, timestamp) = (&self.name, &self.message, self.timestamp);
-        let nodes = self.nodes;
+        let (resolve, check) = (&self.resolve, &self.check);
         let publish = |workspace: &mut core::Graph| {
-            py.compute(move || -> core::Result<Option<core::Snapshot>> {
+            resolve.run_with(py, self.implied_nodes, move |options| {
                 // A new ref whose block neither edited nor committed: nothing to publish.
                 if base.is_none()
                     && workspace.parent_id().is_none()
@@ -1047,7 +1126,7 @@ impl PyTransaction {
                     Some(b) if b.version_id() == next.version_id() => Ok(next.clone()),
                     base => {
                         let base = base.as_ref().map(core::Snapshot::commit_id);
-                        repo.publish_with(name, next, base, nodes)
+                        repo.publish_checked(name, next, base, options, |v| check.ask(v))
                     }
                 };
                 // If it is not published, the graph of the block has not been committed either.
@@ -1057,7 +1136,6 @@ impl PyTransaction {
                 };
                 Ok(Some(published))
             })
-            .py()
         };
         self.state = TxState::Committed(graph.get().taken(py, publish)?);
         Ok(false)
@@ -1078,6 +1156,24 @@ impl PyTransaction {
     #[getter]
     fn name(&self) -> &str {
         &self.name
+    }
+
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        visit.call(&self.repo)?;
+        visit.call(&self.check.function)?;
+        if let Resolve::Ask(function) = &self.resolve {
+            visit.call(function)?;
+        }
+        match &self.state {
+            TxState::Open { graph, .. } => visit.call(graph),
+            _ => Ok(()),
+        }
+    }
+
+    fn __clear__(&mut self) {
+        self.check.function = None;
+        self.resolve = Resolve::Always(core::Resolution::Unresolved);
+        self.state = TxState::Aborted;
     }
 
     fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<()> {

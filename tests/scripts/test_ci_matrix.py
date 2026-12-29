@@ -29,7 +29,7 @@ PLATFORMS = {
 FAMILIES = {"abi3", "cp314t", "abi3t"}
 # What has the same result on every system, so that Linux does it alone; and what no job needs to do, because the
 # wheel for CPython 3.13 is tested in the same way, with more packages to compare with (`numpy` in verify.python_tests).
-LINUX_ONLY = {"campaigns", "controls", "smoke", "coverage", "dependencies", "crate-tests"}
+LINUX_ONLY = {"campaigns", "controls", "smoke", "alternatives", "coverage", "dependencies", "crate-tests"}
 IN_WHEELS = {"ffi"}
 # What two jobs of a system do. On Windows the four versions of this wheel would take longer than anything else.
 TWICE = {("windows-latest", "build abi3")}
@@ -195,7 +195,16 @@ class Site(unittest.TestCase):
         self.assertIn("exit $failed", run)
         # Code of a pull request runs without the rights that a deployment has.
         self.assertNotRegex(pages["build"], r"permissions:|environment:|if: github.event_name == 'pull_request'")
-        self.assertIn("    if: github.event_name != 'pull_request'\n", pages["deploy"])
+        self.assertIn(
+            "    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'\n", pages["deploy"]
+        )
+
+    def test_manual_runs_off_main_upload_only_a_preview(self) -> None:
+        pages = jobs("pages.yml")
+        publish = "github.event_name != 'pull_request' && github.ref == 'refs/heads/main'"
+        preview = "always() && (github.event_name == 'pull_request' || github.ref != 'refs/heads/main')"
+        self.assertIn(f"- if: {preview}\n        uses: actions/upload-artifact@", pages["build"])
+        self.assertIn(f"- if: {publish}\n        uses: actions/upload-pages-artifact@", pages["build"])
 
     def test_it_runs_every_test_of_the_module_without_a_browser(self) -> None:
         run = {" ".join(c.split()[:2]) for c in commands(jobs("pages.yml")["build"])}

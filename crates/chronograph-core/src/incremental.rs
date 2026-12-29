@@ -459,7 +459,6 @@ impl<'s> Push<'s> {
         let epoch = (snapshot.node_count() + snapshot.edge_count()).max(64) as u64;
         let mut queue: VecDeque<Handle> = VecDeque::new();
         let mut queued: HashSet<Handle> = HashSet::new();
-        // Touched nodes in the order they were first touched (a deterministic order).
         let mut touched: Vec<Handle> = Vec::new();
         let mut seen: HashSet<Handle> = HashSet::new();
         for h in initial {
@@ -470,6 +469,7 @@ impl<'s> Push<'s> {
                 queue.push_back(h);
             }
         }
+        let mut sorted = touched.len();
         loop {
             let eps = self.threshold(tolerance * strictness);
             // Pushes never increase Σ|r| (each removes |r_v| and spreads at most d·|r_v|).
@@ -481,11 +481,11 @@ impl<'s> Push<'s> {
                 if rv.abs() <= eps {
                     continue;
                 }
-                self.pushes += 1;
-                if self.pushes > limit {
+                if self.pushes >= limit {
                     return Err(Stop::Limit);
                 }
-                if self.pushes - epoch_start.0 >= epoch {
+                let next = self.pushes + 1;
+                if next - epoch_start.0 >= epoch {
                     let now = self.est.absolute.value();
                     let target = n * eps;
                     if epoch_start.1 > 0.0 && now > target {
@@ -495,12 +495,13 @@ impl<'s> Push<'s> {
                         } else {
                             f64::INFINITY
                         };
-                        if needed > 4.0 * (limit - self.pushes) as f64 {
+                        if needed > 4.0 * (limit - next) as f64 {
                             return Err(Stop::Stalled);
                         }
                     }
-                    epoch_start = (self.pushes, now);
+                    epoch_start = (next, now);
                 }
+                self.pushes = next;
                 self.est.r.set(h as usize, Some(0.0), &mut self.copies);
                 self.est.residual.add(-rv);
                 self.est.absolute.add(-rv.abs());
@@ -549,6 +550,11 @@ impl<'s> Push<'s> {
             est.scale /= c;
             // Rescaling grows the residuals by the same factor; recheck the touched nodes.
             let eps = self.threshold(tolerance * strictness);
+            if touched.len() != sorted {
+                let names = snapshot.names();
+                touched.sort_unstable_by(|a, b| names.get(*a).cmp(names.get(*b)));
+                sorted = touched.len();
+            }
             for &h in &touched {
                 if Self::get(&self.est.r, h).abs() > eps && queued.insert(h) {
                     queue.push_back(h);
@@ -661,31 +667,60 @@ impl PageRankIndex {
         let changes = diff(&self.snapshot, target)?;
         let (old, new) = (&self.snapshot, target);
         if old.node_count() == 0 {
-            return self.rebuild(target, "the previous version has no nodes", 0);
+            return self.rebuild(
+                target,
+                "the previous version has no nodes",
+                new.node_count(),
+                0,
+            );
         }
         if new.node_count() == 0 {
-            return self.rebuild(target, "the target version has no nodes", 0);
+            return self.rebuild(
+                target,
+                "the target version has no nodes",
+                old.node_count(),
+                0,
+            );
+        }
+        if changes.added_nodes.is_empty()
+            && changes.removed_nodes.is_empty()
+            && changes.added_edges.is_empty()
+            && changes.removed_edges.is_empty()
+        {
+            return Ok(Self {
+                snapshot: target.clone(),
+                mode: UpdateMode::Incremental,
+                stats: PageRankStats::default(),
+                ..self.clone()
+            });
         }
         match self.update(&changes, target) {
             Ok(index) => Ok(index),
-            Err((stop, pushes)) => self.rebuild(target, stop.reason(), pushes),
+            Err((stop, touched, pushes)) => self.rebuild(target, stop.reason(), touched, pushes),
         }
     }
 
-    fn rebuild(&self, target: &Snapshot, reason: &str, pushes: u64) -> Result<PageRankIndex> {
+    fn rebuild(
+        &self,
+        target: &Snapshot,
+        reason: &str,
+        touched: usize,
+        pushes: u64,
+    ) -> Result<PageRankIndex> {
         let mut rebuilt = PageRankIndex::build(target, self.damping, self.tolerance)?;
         rebuilt.mode = UpdateMode::Rebuild;
         rebuilt.stats.reason = Some(reason.to_string());
+        rebuilt.stats.touched_nodes = touched;
         rebuilt.stats.pushes += pushes;
         Ok(rebuilt)
     }
 
-    /// The incremental update, or why it stopped and the pushes it took.
+    /// The incremental update, or why it stopped, the direct count and the pushes it took.
     fn update(
         &self,
         changes: &GraphDiff,
         target: &Snapshot,
-    ) -> std::result::Result<PageRankIndex, (Stop, u64)> {
+    ) -> std::result::Result<PageRankIndex, (Stop, usize, u64)> {
         let ticker = Ticker::new();
         let (old, new) = (&self.snapshot, target);
         let d = self.damping;
@@ -795,13 +830,13 @@ impl PageRankIndex {
         // residual the row changes moved (pushes they trigger are counted separately).
         let mut direct: HashSet<Handle> =
             rows.iter().chain(&added).chain(&removed).copied().collect();
-        let mut seeds: Vec<(Handle, f64)> = sparse.into_iter().collect();
-        seeds.sort_unstable_by(|a, b| by_id(&a.0, &b.0));
-        for (h, delta) in seeds {
+        queue.extend(sparse.keys().copied().filter(|&h| ns.contains(h)));
+        queue.sort_unstable_by(by_id);
+        queue.dedup();
+        for &h in &queue {
             ticker.tick();
-            if ns.contains(h) {
+            if let Some(&delta) = sparse.get(&h) {
                 push.add_residual(h, delta);
-                queue.push(h);
                 if delta != 0.0 {
                     direct.insert(h);
                 }
@@ -811,7 +846,7 @@ impl PageRankIndex {
         let limit = push_limit(new, d, self.tolerance);
         let cleanup = push
             .settle(queue, self.tolerance, limit)
-            .map_err(|stop| (stop, push.pushes))?;
+            .map_err(|stop| (stop, touched, push.pushes))?;
         let mut index = PageRankIndex {
             snapshot: new.clone(),
             damping: d,

@@ -22,6 +22,7 @@ __all__ = [
     "FloatInput",
     "FlowObjectiveKind",
     "FlowStats",
+    "HistoryStats",
     "LinearProgramStats",
     "LocalIndexStats",
     "Mode",
@@ -31,6 +32,7 @@ __all__ = [
     "Policy",
     "RelationKind",
     "SpanningForestStats",
+    "StandingSparqlStats",
     "StandingStats",
     "StrongStats",
     "TriangleStats",
@@ -283,6 +285,35 @@ class DatalogStep(TypedDict):
     text: str | None
     bindings: dict[str, AttrValue]
     premises: list[int]
+
+
+class HistoryStats(TypedDict):
+    """The counters of :attr:`chronograph.QueryHistory.stats`."""
+
+    versions: int
+    incremental: int
+    evaluated: int
+    reason: str | None
+    work: int
+
+
+class StandingSparqlStats(TypedDict):
+    """The counters of :attr:`chronograph.sparql.StandingQuery.stats`."""
+
+    mode: Mode
+    reason: str | None
+    version_steps: int
+    changed_triples: int
+    scanned_triples: int
+    compared_rows: int
+    delta_rows: int
+    affected_groups: int
+    group_rows: int
+    replanned: int
+    added_rows: int
+    removed_rows: int
+    work: int
+    copied_blocks: int
 
 
 class StandingStats(TypedDict):

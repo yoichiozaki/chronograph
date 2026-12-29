@@ -10,10 +10,10 @@ use crate::cancel::{self, Ticker};
 use crate::diff::GraphDiff;
 use crate::error::{AttrTarget, Error, Result};
 use crate::graph::{Graph, Merging, Snapshot, edge_target, node_target};
-use crate::merge_base::incoming;
+use crate::merge_base::{First, incoming};
 use crate::rdf::annotations::{self, Reader};
-use crate::rewrite::merge_again;
-use crate::version::{VersionId, VersionMeta, best_common};
+use crate::resolve::{MergeOptions, Theirs};
+use crate::version::{CommitDelta, Own, VersionId, best_common};
 
 /// Whether nodes are entities of their own or follow from their edges, for the functions that apply
 /// changes with the three-way rule: [`Graph::apply_diff_with`], [`merge_with`],
@@ -296,7 +296,23 @@ impl Graph {
     /// assert!(!w.has_node("a")); // its last edge is gone
     /// # Ok::<(), chronograph_core::Error>(())
     /// ```
-    pub fn apply_diff_with(&mut self, changes: &GraphDiff, nodes: Nodes) -> Result<()> {
+    pub fn apply_diff_with<'r>(
+        &mut self,
+        changes: &GraphDiff,
+        options: impl Into<MergeOptions<'r>>,
+    ) -> Result<()> {
+        self.combine(changes, Theirs::Changes(changes), &mut options.into())
+            .map(drop)
+    }
+
+    /// [`Graph::apply_diff_with`] for changes of `theirs`. Whether a conflict was settled.
+    pub(crate) fn combine(
+        &mut self,
+        changes: &GraphDiff,
+        theirs: Theirs<'_>,
+        options: &mut MergeOptions<'_>,
+    ) -> Result<bool> {
+        let nodes = options.nodes;
         if nodes == Nodes::Implied && self.lineage.multi && self.is_directed() && !self.unlocked {
             let now = Reader::of_graph(self);
             let records = changes.edge_attr_changes.iter();
@@ -306,15 +322,15 @@ impl Graph {
                 self.plan_multi(changes, nodes)?;
                 let mut changes = changes.clone();
                 settled.put_into(&mut changes, &now);
-                return self.apply_elements(&changes, nodes);
+                return self.apply_settled(&changes, theirs, options);
             }
         }
-        self.apply_elements(changes, nodes)
+        self.apply_settled(changes, theirs, options)
     }
 
     /// [`Graph::apply_diff_with`] for a change set in which annotations have been settled
     /// ([`annotations`]), if there are any: element by element.
-    fn apply_elements(&mut self, changes: &GraphDiff, nodes: Nodes) -> Result<()> {
+    pub(crate) fn apply_elements(&mut self, changes: &GraphDiff, nodes: Nodes) -> Result<()> {
         if self.lineage.multi && !self.unlocked {
             // Parallel edges are records; the projected edges follow from them.
             let plan = self.plan_multi(changes, nodes)?;
@@ -462,10 +478,14 @@ impl Graph {
             }
             if after.is_some() && nodes == Nodes::Explicit {
                 kept.insert(key(u, v));
-                // Every distinct missing endpoint is its own conflict (a self-loop's once).
+                // Every distinct missing endpoint is its own conflict (a self-loop's once). In a multigraph,
+                // an edge whose weight follows from a parallel edge that is left, although the change
+                // removes a node of it, is what keeps this node in use.
                 let ends: &[&str] = if u == v { &[u] } else { &[u, v] };
+                let is_left =
+                    |n: &str| self.lineage.multi && ours.is_some() && self.find(n).is_some();
                 let mut missing = false;
-                for &node in ends.iter().filter(|n| !exists_after(n)) {
+                for &node in ends.iter().filter(|n| !exists_after(n) && !is_left(n)) {
                     conflicts.push(Conflict::MissingEndpoint {
                         u: u.to_string(),
                         v: v.to_string(),
@@ -685,6 +705,18 @@ impl Graph {
         Ok(plan)
     }
 
+    /// The reasons why a change set cannot be applied.
+    pub(crate) fn conflicts(&self, changes: &GraphDiff, nodes: Nodes) -> Result<Vec<Conflict>> {
+        let records;
+        let changes = if self.lineage.multi {
+            records = self.plan_multi(changes, nodes)?;
+            &records
+        } else {
+            changes
+        };
+        Ok(self.plan(changes, nodes)?.conflicts)
+    }
+
     /// The nodes that come and those that go with a change set, sorted, if they follow from its edges
     /// and attributes. What is in conflict does not count.
     fn implied_nodes(&self, changes: &GraphDiff) -> Result<[Vec<Arc<str>>; 2]> {
@@ -846,45 +878,96 @@ pub fn merge_at(
 /// assert_eq!(text, "<urn:y> <urn:q> \"d\" .\n"); // and neither has a triple of x left
 /// # Ok::<(), chronograph_core::Error>(())
 /// ```
-pub fn merge_with(
+pub fn merge_with<'r>(
     ours: &Snapshot,
     theirs: &Snapshot,
     message: &str,
     timestamp: Option<i64>,
-    nodes: Nodes,
+    options: impl Into<MergeOptions<'r>>,
 ) -> Result<Snapshot> {
-    make_merge(ours, None, theirs, nodes, |g| match timestamp {
-        Some(t) => g.commit_at(message, t),
-        None => Ok(g.commit(message)),
-    })
+    make_merge(
+        ours,
+        None,
+        theirs,
+        &mut options.into(),
+        |g| match timestamp {
+            Some(t) => g.commit_at(message, t),
+            None => Ok(g.commit(message)),
+        },
+    )
 }
 
 /// Merges `theirs` into `ours` with a commit made by `commit`. For `also` see [`incoming`].
 pub(crate) fn make_merge(
     ours: &Snapshot,
-    also: Option<&Arc<VersionMeta>>,
+    also: Option<First<'_>>,
     theirs: &Snapshot,
-    nodes: Nodes,
+    options: &mut MergeOptions<'_>,
     commit: impl FnOnce(&mut Graph) -> Result<Snapshot>,
 ) -> Result<Snapshot> {
-    let incoming = incoming(ours, also, theirs, nodes)?;
-    let plain = incoming.plain;
-    let explained = incoming.explained && plain;
+    make_merge_and(ours, also, theirs, options, |_, _, _| Ok(false), commit)
+}
+
+/// [`make_merge`], and the merge makes changes itself, beside the change set that it brings: `own` tells
+/// whether.
+pub(crate) fn make_merge_and(
+    ours: &Snapshot,
+    also: Option<First<'_>>,
+    theirs: &Snapshot,
+    options: &mut MergeOptions<'_>,
+    own: impl FnOnce(&mut Graph, &GraphDiff, &mut MergeOptions<'_>) -> Result<bool>,
+    commit: impl FnOnce(&mut Graph) -> Result<Snapshot>,
+) -> Result<Snapshot> {
+    let incoming = incoming(ours, also, theirs, options.nodes)?;
+    let explained = incoming.explained && incoming.plain;
     let expected = incoming.expected(ours);
     let mut g = ours.branch();
-    g.apply_elements(&incoming.changes(ours, theirs), nodes)?;
-    let own = explained.then(|| expected.others(ours, &g));
-    let merging = Merging {
-        version: theirs.inner.meta.clone(),
-        explained,
-        own: own.unwrap_or_default(),
+    let changes = incoming.changes(ours, theirs);
+    let settled = g.apply_settled(&changes, Theirs::Version(&|| theirs.clone()), options)?;
+    let settled = own(&mut g, &changes, options)? || settled;
+    let own = if explained && !settled {
+        Some(expected.others(ours, &g))
+    } else if settled || also.is_some() {
+        // The commit does not tell what `also` was, nor what somebody has decided. So it is a merge without that,
+        // if one gives the same. Otherwise what has been decided is a change of the merge itself.
+        let other = match options.nodes {
+            Nodes::Explicit => Nodes::Implied,
+            Nodes::Implied => Nodes::Explicit,
+        };
+        // (By its own rule, a merge that is not made again has had a conflict.)
+        let rules = if also.is_some() { &RULES } else { &[other][..] };
+        explain(&g.delta(), ours, theirs, rules).and_then(|(_, own)| own)
+    } else {
+        None
     };
-    g.merging = Some(merging);
-    let merged = commit(&mut g)?;
-    // The commit does not tell what `also` was. So it is the merge without it, if that is the same.
-    let again = (!plain).then(|| merge_again(&merged, merged.meta(), ours, theirs));
-    let again = again.flatten().map(|(again, _)| again);
-    Ok(again.unwrap_or(merged))
+    g.merging = Some(Merging::new(theirs, own));
+    commit(&mut g)
+}
+
+/// The rules by which a merge can have been made. The first one that gives its content counts.
+pub(crate) const RULES: [Nodes; 2] = [Nodes::Explicit, Nodes::Implied];
+
+/// How a merge of `theirs` into `ours` comes to the changes `made` without a conflict, if it does: by which of
+/// `rules`, and what it has changed itself then, provided that everything else comes from a commit
+/// ([`VersionMeta::explained`]). Neither a repository nor a version knows how a merge was made, so what gives the
+/// same is what counts.
+///
+/// [`VersionMeta::explained`]: crate::version::VersionMeta::explained
+pub(crate) fn explain(
+    made: &CommitDelta,
+    ours: &Snapshot,
+    theirs: &Snapshot,
+    rules: &[Nodes],
+) -> Option<(Nodes, Option<Own>)> {
+    rules.iter().find_map(|&nodes| {
+        let incoming = incoming(ours, None, theirs, nodes).ok()?;
+        let (explained, expected) = (incoming.explained, incoming.expected(ours));
+        let mut g = ours.branch();
+        let changes = incoming.changes(ours, theirs);
+        g.apply_elements(&changes, nodes).ok()?;
+        let is_same = g.delta().changes_the_same(made);
+        is_same.then(|| (nodes, explained.then(|| expected.others(ours, &g))))
+    })
 }
 
 /// The versions that a [`merge()`] of `a` and `b` starts from: those that both contain and that no
@@ -960,11 +1043,29 @@ pub fn merge_changes(ours: &Snapshot, theirs: &Snapshot) -> Result<GraphDiff> {
 /// Without `Nodes::Implied` here, that holds only as long as [`merge_bases`] finds one version.
 /// Otherwise the change set can add a node without its edges, because each element is decided by
 /// itself.
-pub fn merge_changes_with(ours: &Snapshot, theirs: &Snapshot, nodes: Nodes) -> Result<GraphDiff> {
+pub fn merge_changes_with<'r>(
+    ours: &Snapshot,
+    theirs: &Snapshot,
+    options: impl Into<MergeOptions<'r>>,
+) -> Result<GraphDiff> {
+    let mut options = options.into();
+    let nodes = options.nodes;
     let incoming = incoming(ours, None, theirs, nodes)?.beyond(ours);
     let mut changes = incoming.changes(ours, theirs);
+    let now = ours.branch();
+    if options.settles() {
+        let conflicts = now.conflicts(&changes, nodes)?;
+        if !conflicts.is_empty() {
+            let version = || theirs.clone();
+            let theirs = Theirs::Version(&version);
+            changes = now.settled(&changes, conflicts, theirs, &mut options)?;
+            if ours.is_multigraph() {
+                changes = now.plan_multi(&changes, nodes)?; // with the edges that follow
+            }
+        }
+    }
     if nodes == Nodes::Implied {
-        [changes.added_nodes, changes.removed_nodes] = ours.branch().implied_nodes(&changes)?;
+        [changes.added_nodes, changes.removed_nodes] = now.implied_nodes(&changes)?;
     }
     Ok(changes)
 }

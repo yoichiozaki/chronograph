@@ -87,7 +87,7 @@ enum Mv {
     Edge(String, String, u64),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 enum Ex {
     Int(i64),
     Null,
@@ -118,6 +118,44 @@ enum Cond {
     /// `=`, `<`, `<=`, `>` or `>=` a value.
     Is(&'static str, &'static str, Ex),
     In(&'static str, Vec<Ex>),
+}
+
+/// A `WITH` whose columns may take the names of variables, also of others than they return.
+#[derive(Clone, Debug)]
+struct Projection {
+    distinct: bool,
+    items: Vec<(Ex, &'static str)>,
+    /// `count(*)` or the `sum` of an expression, as a last column.
+    aggregate: Option<(Option<Ex>, &'static str)>,
+    order: Vec<(Key, bool)>,
+    limit: Option<usize>,
+    filter: Option<Filter>,
+}
+
+#[derive(Clone, Debug)]
+enum Key {
+    Of(Ex),
+    /// The `sum` over the rows of the group.
+    Sum(Ex),
+}
+
+#[derive(Clone, Debug)]
+enum Filter {
+    More(Ex, i64),
+    /// `EXISTS { MATCH (a)-->(b) }`: names that are not in scope are new variables.
+    Leads(&'static str, &'static str),
+}
+
+impl Projection {
+    /// Whether only the columns are left after it.
+    fn closed(&self) -> bool {
+        self.distinct || self.aggregate.is_some()
+    }
+
+    fn columns(&self) -> Vec<&'static str> {
+        let items = self.items.iter().map(|(_, c)| *c);
+        items.chain(self.aggregate.iter().map(|a| a.1)).collect()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -176,6 +214,7 @@ enum Clause {
     },
     /// `WITH` of variables.
     With(Vec<&'static str>),
+    Project(Projection),
     Set(Vec<SetI>),
     Remove(Vec<RemI>),
     /// `DELETE` or `DETACH DELETE` (`true`) of variables, one by one or (`true`) as a list.
@@ -214,6 +253,44 @@ fn set_text(items: &[SetI]) -> String {
         })
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+fn projection_text(p: &Projection) -> String {
+    let sum = |e: &Ex| format!("sum({})", ex_text(e));
+    let mut items: Vec<String> = p
+        .items
+        .iter()
+        .map(|(e, c)| format!("{} AS {c}", ex_text(e)))
+        .collect();
+    if let Some((e, c)) = &p.aggregate {
+        let e = e.as_ref().map_or("count(*)".into(), sum);
+        items.push(format!("{e} AS {c}"));
+    }
+    let distinct = if p.distinct { "DISTINCT " } else { "" };
+    let mut t = format!("WITH {distinct}{}", items.join(", "));
+    let keys: Vec<String> = p
+        .order
+        .iter()
+        .map(|(key, desc)| {
+            let key = match key {
+                Key::Of(e) => ex_text(e),
+                Key::Sum(e) => sum(e),
+            };
+            format!("{key}{}", if *desc { " DESC" } else { "" })
+        })
+        .collect();
+    if !keys.is_empty() {
+        t += &format!(" ORDER BY {}", keys.join(", "));
+    }
+    if let Some(n) = p.limit {
+        t += &format!(" LIMIT {n}");
+    }
+    match &p.filter {
+        None => {}
+        Some(Filter::More(e, k)) => t += &format!(" WHERE {} > {k}", ex_text(e)),
+        Some(Filter::Leads(a, b)) => t += &format!(" WHERE EXISTS {{ MATCH ({a})-->({b}) }}"),
+    }
+    t
 }
 
 fn text(clauses: &[Clause]) -> String {
@@ -319,6 +396,7 @@ fn text(clauses: &[Clause]) -> String {
                 format!("FOREACH ({var} IN [{}] | {})", items.join(", "), text(body))
             }
             Clause::With(vars) => format!("WITH {}", vars.join(", ")),
+            Clause::Project(p) => projection_text(p),
             Clause::Set(items) => format!("SET {}", set_text(items)),
             Clause::Remove(items) => format!(
                 "REMOVE {}",
@@ -427,6 +505,82 @@ impl Interp {
                 _ => Mv::Null,
             },
         }
+    }
+
+    fn sum(&self, e: &Ex, rows: &[&Row]) -> Mv {
+        let values = rows.iter().map(|row| match self.eval(e, row) {
+            Mv::Int(x) => x,
+            _ => 0,
+        });
+        Mv::Int(values.sum())
+    }
+
+    /// The rows after a projection: groups in the order of their first rows.
+    fn project(&self, p: &Projection, rows: &[Row]) -> Vec<Row> {
+        let mut groups: Vec<(Vec<Mv>, Vec<&Row>)> = Vec::new();
+        for row in rows {
+            let values: Vec<Mv> = p.items.iter().map(|(e, _)| self.eval(e, row)).collect();
+            match groups.iter_mut().find(|(v, _)| p.closed() && *v == values) {
+                Some((_, members)) => members.push(row),
+                None => groups.push((values, vec![row])),
+            }
+        }
+        let columns = p.columns();
+        // Each with its keys and with what `ORDER BY` and `WHERE` read: the columns, and below
+        // them the variables before the projection or, if they are gone, those that are items.
+        let mut out: Vec<(Vec<Mv>, Row, Row)> = Vec::new();
+        for (mut values, members) in groups {
+            let mut scope = Row::new();
+            if !p.closed() {
+                scope = members[0].clone();
+            }
+            for ((e, _), value) in p.items.iter().zip(&values) {
+                if let Ex::Var(v) = e {
+                    scope.insert(v, value.clone());
+                }
+            }
+            if let Some((e, _)) = &p.aggregate {
+                let count = Mv::Int(members.len() as i64);
+                values.push(e.as_ref().map_or(count, |e| self.sum(e, &members)));
+            }
+            let row: Row = columns.iter().copied().zip(values).collect();
+            scope.extend(row.clone());
+            let key = |key: &Key| match key {
+                Key::Sum(e) => self.sum(e, &members),
+                Key::Of(e) => match p.items.iter().find(|(x, _)| x == e) {
+                    // An expression equal to an item, whose variable no column hides.
+                    Some((Ex::Prop(v, _), c)) if !columns.contains(v) => row[c].clone(),
+                    _ => self.eval(e, &scope),
+                },
+            };
+            let keys = p.order.iter().map(|(k, _)| key(k)).collect();
+            out.push((keys, row, scope));
+        }
+        // Null is the largest value.
+        let rank = |v: &Mv| match v {
+            Mv::Int(x) => (0, *x),
+            _ => (1, 0),
+        };
+        out.sort_by(|(a, ..), (b, ..)| {
+            let pairs = a.iter().zip(b).zip(&p.order);
+            pairs.fold(std::cmp::Ordering::Equal, |so_far, ((a, b), (_, desc))| {
+                let o = rank(a).cmp(&rank(b));
+                so_far.then(if *desc { o.reverse() } else { o })
+            })
+        });
+        out.truncate(p.limit.unwrap_or(usize::MAX));
+        out.retain(|(_, _, scope)| match &p.filter {
+            None => true,
+            Some(Filter::More(e, k)) => matches!(self.eval(e, scope), Mv::Int(x) if x > *k),
+            Some(Filter::Leads(a, b)) => self.m.nodes.keys().any(|x| {
+                let fits = |v: &str, id: &String| {
+                    !scope.contains_key(v) || self.look(scope, v) == Mv::Node(id.clone())
+                };
+                let ends = self.m.out(x);
+                fits(a, x) && ends.iter().any(|(y, _)| fits(b, y) && (a != b || x == y))
+            }),
+        });
+        out.into_iter().map(|(_, row, _)| row).collect()
     }
 
     fn node_fits(&self, id: &str, label: Option<&str>, prop: Option<(&str, i64)>) -> bool {
@@ -674,7 +828,10 @@ impl Interp {
                     attrs.insert((*k).into(), Value::Int(v));
                 }
                 _ if merge => return Err(Fail("MERGE with null".into())),
-                _ => {}
+                // The last value of a property counts, and null is none.
+                _ => {
+                    attrs.remove(*k);
+                }
             }
         }
         let id = self.fresh_id();
@@ -720,6 +877,7 @@ impl Interp {
                 .iter()
                 .map(|row| vars.iter().map(|v| (*v, self.look(row, v))).collect())
                 .collect(),
+            Clause::Project(p) => self.project(p, &rows),
             Clause::Foreach { var, items, body } => {
                 for row in &rows {
                     let items: Vec<Mv> = items.iter().map(|e| self.eval(e, row)).collect();
@@ -835,9 +993,10 @@ impl Interp {
                     let key = self.m.key(&u, &v);
                     let mut attrs = Props::new();
                     for (k, x) in props {
-                        if let Mv::Int(v) = self.eval(x, &row) {
-                            attrs.insert((*k).into(), Value::Int(v));
-                        }
+                        match self.eval(x, &row) {
+                            Mv::Int(v) => attrs.insert((*k).into(), Value::Int(v)),
+                            _ => attrs.remove(*k),
+                        };
                     }
                     let w = match weight.as_ref().map(|w| self.eval(w, &row)) {
                         Some(Mv::Int(w)) if w < 0 => {
@@ -1249,6 +1408,92 @@ fn random_foreach(rng: &mut Rng, nodes: &Vars, rels: &Vars, ints: &Vars, depth: 
     Clause::Foreach { var, items, body }
 }
 
+/// A projection that uses the names of the variables again, and what the names mean after it.
+fn random_projection(rng: &mut Rng, before: [&Vars; 3]) -> (Projection, [Vars; 3]) {
+    const NAMES: [&str; 9] = ["a", "b", "c", "n", "m", "r", "s", "t", "x"];
+    let [nodes, _, ints] = before;
+    let kind_of = |scope: &[(&str, usize)], v: &str| {
+        let found = scope.iter().find(|(name, _)| *name == v);
+        found.map(|(_, kind)| *kind)
+    };
+    let vars: Vec<(&'static str, usize)> = (0..3)
+        .flat_map(|kind| before[kind].iter().map(move |v| (*v, kind)))
+        .collect();
+    let mut columns: Vec<(&'static str, usize)> = Vec::new();
+    let mut items = Vec::new();
+    for _ in 0..1 + rng.below(3) {
+        let (e, kind) = if vars.is_empty() || rng.below(3) == 0 {
+            (random_ex(rng, nodes, ints), 2)
+        } else {
+            let (v, kind) = *rng.pick(&vars);
+            (Ex::Var(v), kind)
+        };
+        let name = match &e {
+            Ex::Var(v) if rng.below(3) == 0 => *v,
+            // Often the name of a variable, which the column hides.
+            _ if !vars.is_empty() && rng.below(2) == 0 => rng.pick(&vars).0,
+            _ => *rng.pick(&NAMES),
+        };
+        if kind_of(&columns, name).is_none() {
+            columns.push((name, kind));
+            items.push((e, name));
+        }
+    }
+    let name = *rng.pick(&NAMES);
+    let aggregate = (rng.below(3) == 0 && kind_of(&columns, name).is_none()).then(|| {
+        columns.push((name, 2));
+        let sum = rng.below(2) == 0;
+        (sum.then(|| random_ex(rng, nodes, ints)), name)
+    });
+    let mut p = Projection {
+        distinct: rng.below(2) == 0,
+        items,
+        aggregate,
+        order: Vec::new(),
+        limit: (rng.below(4) == 0).then(|| 1 + rng.below(3) as usize),
+        filter: None,
+    };
+    // What `ORDER BY` and `WHERE` may read.
+    let mut scope = columns.clone();
+    for (v, kind) in vars {
+        let item = |(e, _): &(Ex, &str)| *e == Ex::Var(v);
+        if kind_of(&scope, v).is_none() && (!p.closed() || p.items.iter().any(item)) {
+            scope.push((v, kind));
+        }
+    }
+    let of = |scope: &[(&'static str, usize)], kind| -> Vars {
+        let those = scope.iter().filter(|(_, k)| *k == kind);
+        those.map(|(v, _)| *v).collect()
+    };
+    let (seen_nodes, seen_ints) = (of(&scope, 0), of(&scope, 2));
+    let int_columns = of(&columns, 2);
+    for _ in 0..rng.below(3) {
+        let whole = |(e, _): &&(Ex, &str)| matches!(e, Ex::Prop(v, _) if columns.iter().all(|(c, _)| c != v));
+        let key = match (rng.below(4), p.items.iter().find(whole)) {
+            (0, _) if p.aggregate.is_some() => Key::Sum(random_ex(rng, nodes, ints)),
+            (1, Some((e, _))) => Key::Of(e.clone()),
+            (2, _) if !int_columns.is_empty() => Key::Of(Ex::Var(rng.pick(&int_columns))),
+            _ => Key::Of(random_ex(rng, &seen_nodes, &seen_ints)),
+        };
+        p.order.push((key, rng.below(2) == 0));
+    }
+    let ends: Vars = NAMES[..5]
+        .iter()
+        .copied()
+        .filter(|v| matches!(kind_of(&scope, v), None | Some(0)))
+        .collect();
+    p.filter = match rng.below(4) {
+        0 => Some(Filter::More(
+            random_ex(rng, &seen_nodes, &seen_ints),
+            rng.below(3) as i64,
+        )),
+        1 if !ends.is_empty() => Some(Filter::Leads(rng.pick(&ends), rng.pick(&ends))),
+        _ => None,
+    };
+    let after = [0, 1, 2].map(|kind| of(&columns, kind));
+    (p, after)
+}
+
 /// A random statement whose variables are always in scope.
 fn random_statement(rng: &mut Rng) -> Vec<Clause> {
     let mut nodes: Vec<&'static str> = Vec::new();
@@ -1261,9 +1506,10 @@ fn random_statement(rng: &mut Rng) -> Vec<Clause> {
         let unused: Vec<&'static str> = fresh_nodes
             .iter()
             .copied()
-            .filter(|v| !nodes.contains(v))
+            .filter(|v| !nodes.contains(v) && !rels.contains(v) && !ints.contains(v))
             .collect();
-        let choice = rng.below(17);
+        let used = |v: &str| [&nodes, &rels, &ints].iter().any(|vars| vars.contains(&v));
+        let choice = rng.below(19);
         let clause = match choice {
             0 | 1 if !unused.is_empty() => {
                 let var = *rng.pick(&unused);
@@ -1288,7 +1534,7 @@ fn random_statement(rng: &mut Rng) -> Vec<Clause> {
                     cond,
                 }
             }
-            2 if unused.len() >= 2 && !rels.contains(&"r") => {
+            2 if unused.len() >= 2 && !used("r") => {
                 let (a, b) = (unused[0], unused[1]);
                 nodes.extend([a, b]);
                 rels.push("r");
@@ -1300,7 +1546,7 @@ fn random_statement(rng: &mut Rng) -> Vec<Clause> {
                     prop: (rng.below(3) == 0).then(|| (*rng.pick(&KEYS), rng.below(4) as i64)),
                 }
             }
-            3 if !ints.contains(&"x") => {
+            3 if !used("x") => {
                 ints.push("x");
                 let items = (0..rng.below(4))
                     .map(|_| (rng.below(5) != 0).then(|| rng.below(4) as i64))
@@ -1321,7 +1567,7 @@ fn random_statement(rng: &mut Rng) -> Vec<Clause> {
             }
             5 if !nodes.is_empty() => {
                 let (a, b) = (*rng.pick(&nodes), *rng.pick(&nodes));
-                let r = (!rels.contains(&"s") && rng.below(2) == 0).then_some("s");
+                let r = (!used("s") && rng.below(2) == 0).then_some("s");
                 rels.extend(r);
                 Clause::CreateEdge {
                     a,
@@ -1369,7 +1615,12 @@ fn random_statement(rng: &mut Rng) -> Vec<Clause> {
                 }
                 Clause::With(kept)
             }
-            10..=12 if !nodes.is_empty() && !rels.contains(&"t") => {
+            16..=18 => {
+                let (p, after) = random_projection(rng, [&nodes, &rels, &ints]);
+                [nodes, rels, ints] = after;
+                Clause::Project(p)
+            }
+            10..=12 if !nodes.is_empty() && !used("t") => {
                 let (a, b) = (*rng.pick(&nodes), *rng.pick(&nodes));
                 rels.push("t");
                 let mut actions = || {
@@ -1438,6 +1689,7 @@ fn random_statement(rng: &mut Rng) -> Vec<Clause> {
                 | Clause::MatchEdge { .. }
                 | Clause::Unwind(..)
                 | Clause::With(_)
+                | Clause::Project(_)
         )
     );
     match rng.below(3) {
@@ -1461,6 +1713,31 @@ fn random_statement(rng: &mut Rng) -> Vec<Clause> {
         _ if !last_writes => clauses.push(Clause::Count),
         _ => {}
     }
+    clauses
+}
+
+/// Rows with two numbers and nodes, projected once or twice, and all that is left of them.
+fn random_projections(rng: &mut Rng) -> Vec<Clause> {
+    let mut vars: [Vars; 3] = [vec!["n"], Vec::new(), vec!["x", "t"]];
+    let mut clauses = Vec::new();
+    for v in ["x", "t"] {
+        let items = (0..2 + rng.below(2)).map(|_| Some(rng.below(4) as i64));
+        clauses.push(Clause::Unwind(items.collect(), v));
+    }
+    clauses.push(Clause::MatchNode {
+        optional: true,
+        var: "n",
+        label: None,
+        prop: None,
+        cond: None,
+    });
+    for _ in 0..1 + rng.below(2) {
+        let (p, after) = random_projection(rng, [&vars[0], &vars[1], &vars[2]]);
+        vars = after;
+        clauses.push(Clause::Project(p));
+    }
+    let left = vars.iter().flatten().map(|v| Ex::Var(v));
+    clauses.push(Clause::Return(left.collect()));
     clauses
 }
 
@@ -1565,4 +1842,27 @@ fn random_statements_match_the_reference_interpreter() {
         ok > cases as usize && failed > cases as usize / 20,
         "too few statements of a kind: {ok} ok, {failed} failed"
     );
+}
+
+#[test]
+fn random_projections_match_the_reference_interpreter() {
+    let number = |name: &str| std::env::var(name).ok().and_then(|v| v.parse().ok());
+    let cases: u64 = number("CHRONOGRAPH_PROPTEST_CASES").unwrap_or(1_000);
+    let seed: u64 = number("CHRONOGRAPH_PROPTEST_SEED").unwrap_or(20261222);
+    let mut rows_seen = 0;
+    for case in 0..cases {
+        let mut rng = Rng::new(seed.wrapping_mul(1_000_003).wrapping_add(case));
+        let (model, mut g) = random_graph(&mut rng);
+        let clauses = random_projections(&mut rng);
+        let statement = text(&clauses);
+        let Ok(expected) = Interp::new(&model).run(&clauses) else {
+            panic!("case {case}: the interpreter refuses {statement}");
+        };
+        match execute(&mut g, &statement, &BTreeMap::new()) {
+            Ok(r) => assert_eq!(r.rows, expected, "case {case}: rows of {statement}"),
+            Err(e) => panic!("case {case}: {statement} failed with {e}, expected {expected:?}"),
+        }
+        rows_seen += expected.len();
+    }
+    assert!(rows_seen > cases as usize, "too few rows: {rows_seen}");
 }

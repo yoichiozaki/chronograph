@@ -14,7 +14,8 @@ usage:
                         [--out FILE]
   chronograph-bench rdf [--entities N] [--rep N] [--out FILE]
   chronograph-bench sparql [--entities N] [--rep N] [--out FILE]
+  chronograph-bench standing-sparql [--triples 100000|1000000] [--rep N] [--out FILE]
   chronograph-bench revert [--commits N] [--merges N] [--rep N] [--out FILE]
 Cohorts are distinct names among nonimproving,local,global,decrease,delete,mixed for --kind sssp and
-insert,delete for --kind conn. K, E and the counts of the last three commands are at least 1,
+insert,delete for --kind conn. K, E and the counts of the last four commands are at least 1,
 --retain-limit needs --family retain, and a command refuses the flags of the others.

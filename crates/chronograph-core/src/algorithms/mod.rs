@@ -53,7 +53,7 @@
 // indexed loops read more clearly here than the iterator chains this lint suggests.
 #![allow(clippy::needless_range_loop)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use crate::cancel;
@@ -363,6 +363,18 @@ pub(crate) fn to_groups(g: &Frozen, groups: Vec<Vec<usize>>) -> Vec<Vec<Arc<str>
     groups.into_iter().map(|c| to_ids(g, c)).collect()
 }
 
+/// `NodeNotFound` for the smallest key of `values` that is no node.
+fn known<T>(g: &Frozen, values: &HashMap<String, T>) -> Result<()> {
+    let unknown = values.keys().filter(|id| {
+        g.tick();
+        g.find(id).is_none()
+    });
+    match unknown.min() {
+        Some(id) => Err(Error::NodeNotFound(id.clone())),
+        None => Ok(()),
+    }
+}
+
 /// A new root snapshot (a new lineage) with the given nodes and edges, for algorithms whose
 /// result is a graph. Edges must be distinct (in either orientation if undirected).
 pub(crate) fn new_snapshot(
@@ -445,9 +457,25 @@ fn check_probability(name: &str, x: f64) -> Result<()> {
 /// fails ends the process, so an algorithm whose tables grow with the square of its input asks before it
 /// starts.
 fn check_memory(bytes: u128, what: std::fmt::Arguments<'_>) -> Result<()> {
-    let fits = usize::try_from(bytes).is_ok_and(|bytes| {
+    check_more_memory(0, bytes, what)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The bytes that [`check_more_memory`] takes for all the memory there is.
+    static MEMORY: std::cell::Cell<u128> = const { std::cell::Cell::new(u128::MAX) };
+}
+
+/// [`check_memory`] for `more` bytes of something that already holds `held`.
+fn check_more_memory(held: u128, more: u128, what: std::fmt::Arguments<'_>) -> Result<()> {
+    let bytes = held.saturating_add(more);
+    let fits = usize::try_from(more).is_ok_and(|more| {
+        #[cfg(test)]
+        if bytes > MEMORY.get() {
+            return false;
+        }
         let mut room: Vec<u8> = Vec::new();
-        let fits = room.try_reserve_exact(bytes).is_ok();
+        let fits = room.try_reserve_exact(more).is_ok();
         std::hint::black_box(room);
         fits
     });

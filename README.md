@@ -55,19 +55,52 @@ live = cg.sssp(base, "Tokyo", policy="dynamic")  # repairs closures and slowdown
 assert live.at(outage.commit("closure, again")).mode == "incremental"
 ```
 
+## Beside other tools
+
+You can do each of these jobs with other software, and each time something about it is hard: a copy of the graph for
+every scenario, a dynamic algorithm that knows only the last state, Git conflicts where nothing is wrong, inferences that
+stay when their reason is gone. [Compared with other tools](docs/alternatives.md) goes through eighteen jobs: how others do
+them, what is hard about that, what Chronograph does instead, and when you should take the other tool.
+
+Most of them are measured with the tools themselves, on a network of 20,000 nodes and 120,000 edges and on 10,000 triples.
+All tools must give the same answers:
+
+<!-- ALTERNATIVES summary:START -->
+| | Chronograph | The best of the others | |
+| --- | ---: | ---: | --- |
+| A what-if scenario: ten changes to a network, and which distances they change | 0.051 ms | NetworKit: 0.12 ms | **2.3 times** less |
+| One change of a stream, and a distance after it | 5.8 µs | NetworKit: 4.9 µs | 1.2 times more |
+| Memory for one more version | 15 KiB | pyrsistent: 13 KiB | 1.2 times more |
+| What has changed between two versions | 0.0033 ms | SciPy: 1.5 ms | **440 times** less |
+| Another version in a repository on disk | 1.3 ms | DoltLite: 0.49 ms | 2.5 times more |
+| The answer of a SPARQL query after a change | 0.13 ms | Oxigraph: 1.8 ms | **13 times** less |
+| The answer of a Cypher query after a change | 0.054 ms | Ladybug: 2.7 ms | **50 times** less |
+| All inferences (OWL 2 RL) after a change | 0.58 ms | reasonable: 167 ms | **290 times** less |
+| A SHACL report after a change | 0.018 ms | pySHACL: 281 ms | **16,000 times** less |
+| Reading a Turtle file | 9.0 ms | Oxigraph: 14 ms | **1.6 times** less |
+| All distances in a graph that does not change | 8.9 ms | NetworKit: 5.4 ms | 1.6 times more |
+| PageRank of a graph that does not change | 14 ms | NetworKit: 3.4 ms | 4.0 times more |
+<!-- ALTERNATIVES summary:END -->
+
+What follows a change is much cheaper than to compute again; what is computed once is not. **[See it in your
+browser](https://yoichiozaki.github.io/chronograph/demo/beside/):** *what if this road were closed?*, asked for every road of
+a town, by hand on the left and with Chronograph on the right.
+
+[![Side by side: two maps of a town, on which a road has the colour of the delay that its closure would cause. By hand, a quarter of the 17,926 roads is done after 2.0 seconds; with Chronograph, all of them were done after 0.9](site/demo/beside/preview.jpg)](https://yoichiozaki.github.io/chronograph/demo/beside/)
+
 ## What you get
 
 | | |
 |---|---|
 | Graphs | Directed or undirected graphs, isolated nodes, self-loops, exact integer weights `0..=2**64-1`, string IDs compared byte-wise (no normalization); [multigraphs](docs/semantics.md#multigraphs) with keyed parallel edges; typed [attributes](docs/semantics.md#attributes) (bool, 64-bit int, float, str, lists, maps) on nodes and edges, versioned like the rest. |
 | Versions | `Graph` is a mutable workspace; `commit()` returns an immutable `Snapshot`; `Snapshot.branch()` starts an independent workspace in O(1). History, ancestry and common-ancestor queries; optional commit [timestamps with time travel](docs/semantics.md#timestamps-and-time-travel) (`as_of`, `ancestor`, `parent` rebuild earlier versions exactly) and [new histories](docs/semantics.md#endless-histories-without_history) that bound the memory of an endless stream (`without_history`); [corrections](docs/semantics.md#corrections-rebase-amend-and-revert) with `rebase`, `amend` and `revert`. |
-| Diffs and merges | `diff(a, b)` between any two versions of a lineage (net added/removed nodes and edges, weight and attribute changes); three-way `merge(ours, theirs)`, which starts from what both sides contain also when they were merged before and lets nodes follow from their edges [where that is what they mean](docs/semantics.md#nodes-implied-by-their-edges), as in RDF, and `Graph.apply_diff` (cherry-pick, revert), with every conflict reported and nothing changed on failure; change-set algebra (`inverse`, checked composition `then`), `diff_by_content` across lineages, SHA-256 `content_digest`, per-node, per-edge and per-attribute histories. |
-| Repositories | [Durable repositories](docs/semantics.md#repositories) shared by processes and machines: content-addressed `commit_id`s equal in every process, verified immutable objects, compare-and-swap refs, `publish` (replays on a moved tip), serializable `update`, `transaction()`, merges that keep both of their sides, garbage collection (`gc`), and replication with `push`, `fetch`, `pull` and `clone_to`, also [over HTTP](docs/semantics.md#replication-over-http) (`Repository.serve`, `RemoteRepository`). |
+| Diffs and merges | `diff(a, b)` between any two versions of a lineage (net added/removed nodes and edges, weight and attribute changes); three-way `merge(ours, theirs)`, which starts from what both sides contain also when they were merged before and lets nodes follow from their edges [where that is what they mean](docs/semantics.md#nodes-implied-by-their-edges), as in RDF, and `Graph.apply_diff` (cherry-pick, revert), with every conflict reported and nothing changed on failure, or [settled](docs/semantics.md#settling-conflicts) by a side or by a function of yours; change-set algebra (`inverse`, checked composition `then`), `diff_by_content` across lineages, SHA-256 `content_digest`, per-node, per-edge and per-attribute histories. |
+| Repositories | [Durable repositories](docs/semantics.md#repositories) shared by processes and machines: content-addressed `commit_id`s equal in every process, verified immutable objects, compare-and-swap refs, `publish` (replays on a moved tip), serializable `update`, `transaction()`, [checks](docs/recipes.md#guard-a-shared-branch-with-a-check) that every new tip has to pass, merges that keep both of their sides, garbage collection (`gc`), and replication with `push`, `fetch`, `pull` and `clone_to`, also [over HTTP](docs/semantics.md#replication-over-http) (`Repository.serve`, `RemoteRepository`). |
 | Incremental indexes | Persistent shortest paths (`sssp`, from a source or, reversed, to a target), connectivity (undirected or weak), strongly connected components with exact reachability, triangle counts and clustering, core numbers (k-cores), maximum flow with the canonical minimum cut, minimum spanning forests, dominator trees and PageRank with a proven error bound, all moving to descendant versions with `at()` (PageRank and `local_index`, which keeps any node-local function current, to any version of the lineage); so do [Datalog](docs/datalog.md) programs, RDFS / OWL 2 RL [reasoners](docs/ontology.md), [SHACL validators](docs/shacl.md) and [standing queries](docs/standing-queries.md). The default *conservative* policy updates incrementally on insertions (and cost decreases) and rebuilds otherwise; the *dynamic* policy also repairs removals. Exact answers (distances, components, reachability, counts, core numbers, flow values, minimum cuts, spanning forests and dominator trees) always equal a fresh build, while a shortest-path witness may be another path of the same cost; PageRank stays within its error bound, and `local_index` values equal a fresh computation for functions that depend only on their radius. `stats` record the work and, for the shortest-path, connectivity, strong-component, triangle, core, flow, spanning-forest and dominator indexes, every rebuild reason. |
-| Queries | [`cg.query(snapshot, text, params)`](docs/query.md) on any version and [`cg.execute(graph, text, params)`](docs/query.md#changing-a-workspace) on a workspace: an openCypher subset (patterns with labels, types and variable-length trails, `WHERE`, `WITH`, `UNWIND`, `OPTIONAL MATCH`, `UNION`, `CASE`, aggregation, ordering, parameters) with `CREATE`, `MERGE`, `SET`, `REMOVE`, `DELETE` and `FOREACH` applied atomically and deterministically (the revised semantics of Green et al., checked with the openCypher TCK); [standing queries](docs/standing-queries.md) kept current across versions with row-level change feeds; [SPARQL 1.1](docs/sparql.md) queries and updates over RDF, with the triple terms and annotations of SPARQL 1.2. |
-| Knowledge graphs | [RDF 1.2](docs/rdf.md) interchange (N-Triples, N-Quads, Turtle and TriG with triple terms and annotations, RDFC-1.0 canonicalization): every triple is a keyed parallel edge, so ontology releases diff, merge and branch like any graph; incremental [Datalog](docs/datalog.md) with recursion, stratified negation, aggregates and explanations; RDFS and OWL 2 RL [reasoning, ontology alignment, coherence repair and integration](docs/ontology.md); [SHACL validation](docs/shacl.md) with constraints written in SPARQL and recursive shapes. Checked with the W3C test suites and against rdflib, owlrl and pyshacl. |
+| Queries | [`cg.query(snapshot, text, params)`](docs/query.md) on any version and [`cg.execute(graph, text, params)`](docs/query.md#changing-a-workspace) on a workspace: an openCypher subset (patterns with labels, types and variable-length trails, `WHERE`, `WITH`, `UNWIND`, `OPTIONAL MATCH`, `UNION`, `CASE`, aggregation, ordering, parameters) with `CREATE`, `MERGE`, `SET`, `REMOVE`, `DELETE` and `FOREACH` applied atomically and deterministically (the revised semantics of Green et al., checked with the openCypher TCK); [SPARQL 1.1](docs/sparql.md) queries and updates over RDF, with the triple terms and annotations of SPARQL 1.2. For both languages, [standing queries](docs/standing-queries.md) kept current across versions with row-level change feeds, and [`query_history`](docs/recipes.md#ask-when-something-was-the-case): which rows a query has had in the past, and when. |
+| Knowledge graphs | [RDF 1.2](docs/rdf.md) interchange (N-Triples, N-Quads, Turtle, TriG, RDF/XML and JSON-LD, with triple terms and annotations; RDFC-1.0 canonicalization): every triple is a keyed parallel edge, so ontology releases diff, merge and branch like any graph, also [as files in Git](docs/git.md); incremental [Datalog](docs/datalog.md) with recursion, stratified negation, aggregates and explanations; RDFS and OWL 2 RL [reasoning, ontology alignment, coherence repair and integration](docs/ontology.md); [SHACL validation](docs/shacl.md) with constraints written in SPARQL and recursive shapes. Checked with the W3C test suites and against rdflib, owlrl and pyshacl. |
 | Algorithm library | [`chronograph.algorithms`](docs/library.md): more than 300 static algorithms in the spirit of NetworkX on any snapshot — paths (also with fractional or negative costs and time-respecting paths), distances, components, centralities, clustering, communities (Louvain, Leiden, label propagation, ...), matchings, flows and cuts, cliques, coloring, isomorphism and Weisfeiler–Lehman hashing, spectral measures, planarity, chordal graphs and tree decompositions, traveling salesman tours, random walks and personalized PageRank, layouts, operators, [exact linear programming](docs/linear-programming.md) with verified certificates and warm starts, and multicommodity flows — plus [`chronograph.generators`](docs/library.md#generators) (40 classic, named and seeded random graphs). Deterministic (ties by ID, explicit seeds) and checked against NetworkX's pure-Python implementations, brute force and exact linear algebra. |
-| Persistence and interop | Canonical, versioned, checksummed [snapshot format](docs/format.md); atomic `save`/`load`; pickling; `from_edges`, `from_networkx`, `to_networkx` (multigraphs and attributes included); [`from_arrow` and `to_arrow`](docs/semantics.md#arrow-tables) for PyArrow tables and the data frames of Polars, pandas and DuckDB; [`rdf.from_rdflib` and `rdf.to_rdflib`](docs/rdf.md#rdflib-graphs). |
+| Persistence and interop | Canonical, versioned, checksummed [snapshot format](docs/format.md); atomic `save`/`load`; pickling; `from_edges`, `from_networkx`, `to_networkx` (multigraphs and attributes included); [`from_arrow` and `to_arrow`](docs/semantics.md#arrow-tables) for PyArrow tables and the data frames of Polars, pandas and DuckDB; [`to_csr`](docs/recipes.md#hand-a-version-to-scipy-igraph-rustworkx-or-networkit), arrays for SciPy, igraph, rustworkx and NetworKit; [`rdf.from_rdflib` and `rdf.to_rdflib`](docs/rdf.md#rdflib-graphs). |
 | Browsers and GPUs | A dependency-free [WebAssembly build](docs/wasm.md) with a JSON API and the in-browser [Playground](https://yoichiozaki.github.io/chronograph/playground/); [GPU kernels](docs/gpu.md) (wgpu: Vulkan, DirectX 12, Metal) for breadth-first levels, shortest paths and components (exact) and PageRank. |
 | Python | Typed (`py.typed`, stubs verified with `mypy.stubtest`), exception classes that also subclass the built-ins, GIL released during native work, thread-safe workspaces; Ctrl+C and [time limits](docs/python-api.md#stopping-long-calls) stop a call and leave nothing half-done; CPython 3.11–3.15 and free-threaded 3.14t/3.15t. |
 | Rust | `chronograph-core` crate: the same API plus `IncrementalAlgorithm` / `Index` to add your own versioned algorithms without touching storage, and `algorithms::compressed_adjacency` for zero-copy access to a snapshot's CSR arrays. |
@@ -90,10 +123,10 @@ with provenance. Every step is a commit, and the reasoner, the validator and a s
 follow every version incrementally —
 [interactive page](https://yoichiozaki.github.io/chronograph/demo/ontology/).
 
-Read next: [Python API](docs/python-api.md) · [algorithm library](docs/library.md) ·
+Read next: [Compared with other tools](docs/alternatives.md) · [Python API](docs/python-api.md) · [algorithm library](docs/library.md) ·
 [query language](docs/query.md) · [standing queries](docs/standing-queries.md) ·
 [RDF](docs/rdf.md) · [SPARQL](docs/sparql.md) · [Datalog](docs/datalog.md) ·
-[ontologies](docs/ontology.md) · [SHACL](docs/shacl.md) ·
+[ontologies](docs/ontology.md) · [SHACL](docs/shacl.md) · [graphs in Git](docs/git.md) ·
 [linear programs](docs/linear-programming.md) · [Constellation](docs/constellation.md) ·
 [Resilience Lab](docs/resilience-lab.md) · [Ontology Studio](docs/ontology-studio.md) ·
 [WebAssembly](docs/wasm.md) · [GPU kernels](docs/gpu.md) ·
@@ -270,8 +303,8 @@ What remains deliberately limited:
 - **Weights.** Edge weights stay exact nonnegative 64-bit integers for the incremental indexes;
   fractional and negative costs live in attributes and are read by the 16 real-cost functions.
 - **Incremental coverage.** The indexes above, Datalog programs, reasoners, SHACL validators,
-  standing queries and `local_index` follow versions; the other library functions, SPARQL
-  queries and ontology alignment recompute on the snapshot they are given. An update whose work
+  standing queries in Cypher and SPARQL and `local_index` follow versions; the other library functions
+  and ontology alignment recompute on the snapshot they are given. An update whose work
   exceeds its [work budget](docs/semantics.md#work-budgets) rebuilds, with the reason recorded.
 - **Query languages.** Cypher covers the clauses listed in the [query language](docs/query.md)
   (no named paths, `CALL` or temporal types). `MATCH` and `MERGE` [look nodes up](docs/query.md#results-and-errors)

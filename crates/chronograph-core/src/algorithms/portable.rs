@@ -97,6 +97,17 @@ fn ln_near_one(f: f64, e: f64) -> f64 {
     e * LN_2_HIGH - (correction - f)
 }
 
+/// Nearest integer, ties away from zero. Compare the exact fractional part: adding half
+/// first can round the predecessor of 0.5 up to 1.
+pub(crate) fn round(x: f64) -> f64 {
+    let whole = x.trunc();
+    if (x - whole).abs() >= 0.5 {
+        whole + x.signum()
+    } else {
+        whole
+    }
+}
+
 /// The exponential function.
 pub(crate) fn exp(x: f64) -> f64 {
     if x.is_nan() {
@@ -105,7 +116,7 @@ pub(crate) fn exp(x: f64) -> f64 {
     // Beyond these bounds the result is infinite or 0.
     let x = x.clamp(-1000.0, 1000.0);
     // x = k ln 2 + r with |r| <= ln 2 / 2.
-    let k = (x * std::f64::consts::LOG2_E).round();
+    let k = round(x * std::f64::consts::LOG2_E);
     let r = (x - k * LN_2_HIGH) - k * LN_2_LOW;
     // e^r - 1 to the 13th power: the next term is below 2^-57.
     let mut series = 0.0;
@@ -186,6 +197,13 @@ pub(super) fn sin_cos(x: f64) -> (f64, f64) {
         _ => (-c, s),
     };
     (if x < 0.0 { -sin } else { sin }, cos)
+}
+
+/// Remove whole turns before adding angles or taking multiples of them.
+pub(super) fn reduced_angle(x: f64) -> f64 {
+    let (q, r) = quarter_turns(x.abs());
+    let angle = f64::from(q) * std::f64::consts::FRAC_PI_2 + r;
+    if x < 0.0 { -angle } else { angle }
 }
 
 /// `x >= 0` as `(q, r)`: `x` is `q pi/2 + r` plus whole turns, `q` is below 4 and `|r|` at most

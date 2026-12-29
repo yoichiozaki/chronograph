@@ -218,3 +218,22 @@ fn union_by_size_keeps_long_merge_chains_shallow() {
     assert!(st.find_steps <= 2 * 12, "{st:?}");
     assert!(idx.connected("p0000", "p4095").unwrap());
 }
+
+#[test]
+fn a_union_copies_the_paths_of_both_roots() {
+    // 33 nodes fill one leaf of the trie and start a second one. A union writes the entries of
+    // both roots: root and leaf if they share the leaf, one more block otherwise.
+    let mut g = Graph::undirected();
+    g.add_nodes((0..33).map(|i| i.to_string())).unwrap();
+    let base = g.commit("isolated");
+    let index = connectivity(&base).unwrap();
+    for (v, blocks) in [("31", 2), ("32", 3)] {
+        let mut w = base.branch();
+        w.add_edge("0", v, 1).unwrap();
+        let joined = index.at(&w.commit("joined")).unwrap();
+        let s = joined.stats();
+        assert_eq!((s.unions, s.copied_blocks), (1, blocks), "{v}");
+        assert!(joined.connected("0", v).unwrap());
+        assert_eq!(joined.component_count(), 32);
+    }
+}

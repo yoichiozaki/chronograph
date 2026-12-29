@@ -17,7 +17,7 @@ from typing import Any
 
 import chronograph as cg
 from chronograph import algorithms as alg
-from chronograph import generators, ontology, rdf
+from chronograph import generators, ontology, rdf, sparql
 from chronograph import typing as names
 
 
@@ -113,6 +113,7 @@ class Types(unittest.TestCase):
             for step in program.explain(relation, fact) or []:
                 self.check(step, names.DatalogStep)
         self.check(cg.standing_query(base, "MATCH (n) RETURN n").stats, names.StandingStats)
+        self.check(sparql.standing_query(rdf.parse("", "nt"), "ASK {}").stats, names.StandingSparqlStats)
         self.check(ontology.reasoner(rdf.parse("", "turtle")).stats, names.DatalogStats)
 
     def test_every_literal_is_accepted_and_no_other_text(self) -> None:
@@ -191,6 +192,25 @@ class Types(unittest.TestCase):
         for i, call in enumerate(refused):
             with self.subTest(i):
                 self.assertRaises(TypeError, call)
+
+    def test_connectivity_takes_both_ends_or_neither(self) -> None:
+        s = cg.from_edges([("a", "b"), ("b", "c")], directed=False)
+        numbers: list[int] = [alg.edge_connectivity(s), alg.edge_connectivity(s, "a", "c")]
+        numbers += [alg.node_connectivity(s), alg.node_connectivity(s, s="a", t="c")]
+        self.assertEqual(numbers, [1, 1, 1, 1])
+        edges: list[tuple[str, str]] = alg.minimum_edge_cut(s, "a", "c")
+        nodes: list[str] = alg.minimum_node_cut(s, "a", "c")
+        self.assertEqual((len(edges), nodes), (1, ["b"]))
+        self.assertEqual((len(alg.minimum_edge_cut(s)), alg.minimum_node_cut(s)), (1, ["b"]))
+        refused: list[Callable[[], object]] = [
+            lambda: alg.edge_connectivity(s, s="a"),  # type: ignore[call-overload]
+            lambda: alg.node_connectivity(s, t="a"),  # type: ignore[call-overload]
+            lambda: alg.minimum_edge_cut(s, "a"),  # type: ignore[call-overload]
+            lambda: alg.minimum_node_cut(s, s="a"),  # type: ignore[call-overload]
+        ]
+        for i, call in enumerate(refused):
+            with self.subTest(i):
+                self.assertRaises(cg.InvalidValueError, call)
 
     def test_the_package_does_not_hide_the_module_of_the_standard_library(self) -> None:
         code = (

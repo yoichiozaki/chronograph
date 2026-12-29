@@ -64,15 +64,22 @@ TEST_DATA = [
         "crates/chronograph-core/tests/data/w3c/LICENSE.md",
     ),
     (
+        "W3C JSON-LD test suite (json-ld-api, toRdf and fromRdf), an unmodified subset",
+        "W3C 3-clause BSD License (also offered under the W3C Test Suite License)",
+        "https://github.com/w3c/json-ld-api",
+        "crates/chronograph-core/tests/data/w3c-jsonld/LICENSE.md",
+    ),
+    (
         "W3C SHACL test suite (the SHACL Core and SHACL-SPARQL tests of data-shapes), an unmodified subset",
         "W3C Software and Document License",
         "https://github.com/w3c/data-shapes",
         "crates/chronograph-core/tests/data/shacl/LICENSE.md",
     ),
     (
-        "W3C SPARQL 1.1 and SPARQL 1.2 test suites (rdf-tests, sparql/sparql11 and sparql/sparql12), an "
-        "unmodified subset",
-        "W3C 3-clause BSD License (also offered under the W3C Test Suite License)",
+        "W3C SPARQL 1.0, 1.1 and 1.2 test suites (rdf-tests, sparql/sparql10, sparql/sparql11 and "
+        "sparql/sparql12), an unmodified subset",
+        "W3C 3-clause BSD License (also offered under the W3C Test Suite License); SPARQL 1.0 under the W3C "
+        "Software Notice and License (2002)",
         "https://github.com/w3c/rdf-tests",
         "crates/chronograph-core/tests/data/w3c-sparql/LICENSE.md",
     ),

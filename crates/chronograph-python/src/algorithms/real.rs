@@ -63,22 +63,22 @@ macro_rules! source_cutoff_binding {
             snapshot: PyRef<'_, PySnapshot>,
             source: &Bound<'_, PyAny>,
             weight: &str,
-            #[pyo3(from_py_with = arg::cutoff)] cutoff: Option<f64>,
+            #[pyo3(from_py_with = arg::cutoff)] cutoff: Option<alg::Cutoff>,
         ) -> Out<'py> {
             let (g, s, w) = (snapshot.inner.clone(), check_id(source, "source")?, weight.to_owned());
-            py.compute(move || alg::$name(&g, &s, &w, cutoff)).py()?.to_py(py)
+            py.compute(move || alg::$name(&g, &s, &w, cutoff.unwrap_or_default())).py()?.to_py(py)
         }
     };
 }
 
 source_cutoff_binding!(
     /// ``({node: cost}, {node: path})`` for every node reached from ``source`` with cost at most
-    /// ``cutoff`` (Dijkstra; nonnegative costs).
+    /// ``cutoff`` (Dijkstra; nonnegative costs), and for ``source`` with any ``cutoff``.
     single_source_dijkstra
 );
 source_cutoff_binding!(
     /// ``{node: cost}`` for every node reached from ``source`` with cost at most ``cutoff``
-    /// (Dijkstra; nonnegative costs).
+    /// (Dijkstra; nonnegative costs), and for ``source`` with any ``cutoff``.
     single_source_dijkstra_path_length
 );
 
@@ -153,23 +153,23 @@ graph_binding!(
 );
 
 /// ``{source: {target: cost}}`` for all pairs up to ``cutoff`` (Dijkstra from every node;
-/// nonnegative costs).
+/// nonnegative costs), and for every node with itself with any ``cutoff``.
 #[pyfunction]
 #[pyo3(signature = (snapshot, *, weight = "weight", cutoff = None))]
 fn all_pairs_dijkstra_path_length<'py>(
     py: Python<'py>,
     snapshot: PyRef<'_, PySnapshot>,
     weight: &str,
-    #[pyo3(from_py_with = arg::cutoff)] cutoff: Option<f64>,
+    #[pyo3(from_py_with = arg::cutoff)] cutoff: Option<alg::Cutoff>,
 ) -> Out<'py> {
     let (g, w) = (snapshot.inner.clone(), weight.to_owned());
-    py.compute(move || alg::all_pairs_dijkstra_path_length(&g, &w, cutoff))
+    py.compute(move || alg::all_pairs_dijkstra_path_length(&g, &w, cutoff.unwrap_or_default()))
         .py()?
         .to_py(py)
 }
 
 /// ``{node: cost}`` from the nearest of ``sources``, up to ``cutoff`` (Dijkstra; nonnegative
-/// costs).
+/// costs), and for ``sources`` with any ``cutoff``.
 #[pyfunction]
 #[pyo3(signature = (snapshot, sources, *, weight = "weight", cutoff = None))]
 fn multi_source_dijkstra_path_length<'py>(
@@ -177,16 +177,18 @@ fn multi_source_dijkstra_path_length<'py>(
     snapshot: PyRef<'_, PySnapshot>,
     sources: &Bound<'_, PyAny>,
     weight: &str,
-    #[pyo3(from_py_with = arg::cutoff)] cutoff: Option<f64>,
+    #[pyo3(from_py_with = arg::cutoff)] cutoff: Option<alg::Cutoff>,
 ) -> Out<'py> {
     let (g, s, w) = (
         snapshot.inner.clone(),
         ids(sources, "sources")?,
         weight.to_owned(),
     );
-    py.compute(move || alg::multi_source_dijkstra_path_length(&g, &refs(&s), &w, cutoff))
-        .py()?
-        .to_py(py)
+    py.compute(move || {
+        alg::multi_source_dijkstra_path_length(&g, &refs(&s), &w, cutoff.unwrap_or_default())
+    })
+    .py()?
+    .to_py(py)
 }
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {

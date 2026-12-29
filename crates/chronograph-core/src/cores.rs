@@ -12,11 +12,11 @@
 //! ([`crate::pvec`]) stores, per node, the core number, the number of neighbors after the node
 //! (`deg+` in the paper), a position label inside its level and its neighbors in the level's
 //! doubly linked list; a second persistent trie, indexed by core number, holds each level's size
-//! and endpoints, so an update path-copies only the levels it changes and shares the others
-//! (all of them when no core number changes). Builds peel a node of minimum remaining degree at
-//! every step (smallest-last order, the paper's "small `deg+` first" heuristic), at first the
-//! one with the smallest ID, which yields the core numbers, a k-order and every `deg+` in
-//! `O(n + m)`.
+//! and endpoints, so an update path-copies only the records it changes and shares the others. A
+//! node that moves inside its level leaves that record alone unless it was or becomes an endpoint.
+//! Builds peel a node of minimum remaining degree at every step (smallest-last order, the paper's
+//! "small `deg+` first" heuristic), at first the one with the smallest ID, which yields the core
+//! numbers, a k-order and every `deg+` in `O(n + m)`.
 //!
 //! Advancing to a descendant processes the changed edges one at a time against the graph
 //! "previous version, minus the removals processed so far, plus the insertions processed so
@@ -154,7 +154,7 @@ struct CoreInner {
     levels: PVec<Option<Level>>,
     /// The largest core number with a level (`0` without nodes).
     top: u32,
-    stats: CoreStats,
+    stats: Arc<CoreStats>,
 }
 
 /// Immutable core-number index of one undirected version. Cloning is `O(1)`.
@@ -874,7 +874,7 @@ impl CoreNumbers {
                 nodes: PVec::from_dense(&dense),
                 top: levels.len().saturating_sub(1) as u32,
                 levels: PVec::from_dense(&levels),
-                stats,
+                stats: Arc::new(stats),
             }),
         }
     }
@@ -1007,7 +1007,7 @@ impl CoreNumbers {
                 nodes,
                 levels,
                 top,
-                stats,
+                stats: Arc::new(stats),
             }),
         })
     }

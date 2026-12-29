@@ -937,7 +937,6 @@ function renderQuery(panel) {
     S.query = { ...S.query, ...chosen, explained: null };
     render();
   };
-  const updateMode = backend.id === "sparql" && examples[q.example]?.update;
   const watch = studio.watch;
   /** The query and its parameters as they stand in the form. */
   const typed = () => {
@@ -963,23 +962,25 @@ function renderQuery(panel) {
       ),
       h("label", { for: "query-text" }, "Text"),
       h("textarea", { id: "query-text", rows: "12", spellcheck: "false", oninput: (e) => { S.query.text = e.target.value; } }, q.text),
-      // An update request takes no parameters.
-      backend.id !== "datalog" && !updateMode ? [h("label", { for: "query-params" }, "Parameters (JSON)"), h("textarea", { id: "query-params", rows: "3", spellcheck: "false", oninput: (e) => { S.query.params = e.target.value; } }, q.params)] : null,
+      backend.id !== "datalog" ? [h("label", { for: "query-params" }, "Parameters (JSON)"), h("textarea", { id: "query-params", rows: "3", spellcheck: "false", oninput: (e) => { S.query.params = e.target.value; } }, q.params)] : null,
       h("div", { class: "row" },
-        updateMode
+        button(`Run on version ${rec.version}`, () => act(() => {
+          const { text, params } = typed();
+          const out = studio.ask(backend.id, rec.version, text, params, examples[q.example]?.show ?? null);
+          S.query.explained = null;
+          return `${plural(out.rows.length, "row")} in ${ms(out.ms)}.`;
+        }), { class: "act primary", id: "run-query" }),
+        // Only the engine can tell for sure whether a text is a query or an update, so both are there.
+        backend.id === "sparql"
           ? button(`Commit the update on ${S.branch}`, () => act(() => {
-            const { text } = typed();
+            const { text, params } = typed();
+            if (Object.keys(params).length) throw new Error("an update takes no parameters: write the values into its text");
             const example = examples[q.example];
             const out = studio.update("sparql", S.branch, text, text === example.text ? example.title.replace(/^Update: /, "") : "SPARQL update");
             studio.forget();
             return `${committed(out)} · ${plural(out.update.operations, "operation")}, ${plural(out.update.deleted, "quad")} deleted, ${fmt(out.update.inserted)} inserted in ${ms(out.update.ms)}`;
-          }), { class: "act primary", id: "run-update" })
-          : button(`Run on version ${rec.version}`, () => act(() => {
-            const { text, params } = typed();
-            const out = studio.ask(backend.id, rec.version, text, params, examples[q.example]?.show ?? null);
-            S.query.explained = null;
-            return `${plural(out.rows.length, "row")} in ${ms(out.ms)}.`;
-          }), { class: "act primary", id: "run-query" }),
+          }), { id: "run-update" })
+          : null,
         backend.id === "cypher"
           ? watch
             ? button("Stop watching", () => act(() => { studio.stopWatch(); return "Stopped watching."; }), { id: "watch" })

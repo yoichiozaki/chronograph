@@ -478,6 +478,14 @@ check("Datalog indexes follow versions and explain their facts", () => {
   cg.release([next.snapshot], [index.index, moved.index]);
 });
 
+check("a relation of half a million facts is built with 32-bit sizes", () => {
+  const edits = Array.from({ length: 1024 }, (_, i) => ({ op: "add_node", id: String(i), attrs: i < 512 ? { label: "L" } : {} }));
+  const { snapshot } = cg.create({ edits });
+  const index = cg.call("index", { snapshot, kind: "datalog", program: 'pair(X, Y) :- node(X), label(Y, "L").' });
+  assert.deepEqual([index.facts, index.relations.pair], [1024 * 512, 1024 * 512]);
+  cg.release([snapshot], [index.index]);
+});
+
 check("Datalog facts and standing-query rows keep the type of their numbers", () => {
   const nested = { list: [float(1), 1, [float(2)]], map: { f: float(0), i: 0, $int: float(3) } };
   const { snapshot } = cg.create({ edits: [{ op: "add_node", id: "a", attrs: { x: 1, zero: -0, half: 0.5, inf: Infinity, big: 2n ** 62n, nested } }] });
@@ -561,6 +569,47 @@ check("Datalog refuses deep nesting and evaluates long chains within the module'
   cg.release([snapshot]);
 });
 
+check("JSON-LD uses only supplied contexts and expands named graphs", () => {
+  const base = "https://example.org/";
+  const format = "json-ld";
+  const contexts = { [`${base}ctx`]: { "@context": { count: "urn:count" } } };
+  const data = JSON.stringify({ "@context": "ctx", "@id": "g", "@graph": [{ "@id": "x", count: 5 }] });
+  const request = { format, data, base, contexts };
+  const expected = [`${base}x`, "urn:count", '"5"^^<http://www.w3.org/2001/XMLSchema#integer>', `${base}g`];
+  assert.deepEqual(cg.call("rdf_parse_dataset", request).quads, [expected]);
+  const { snapshot } = cg.call("rdf_parse", request);
+  const written = cg.call("rdf_serialize", { snapshot, format: "application/ld+json", use_native_types: true });
+  assert.deepEqual(JSON.parse(written.data), [{ "@id": base + "g", "@graph": [{ "@id": base + "x", "urn:count": [{ "@value": 5 }] }] }]);
+  const next = cg.call("rdf_commit", { ...request, parent: snapshot });
+  const more = cg.call("rdf_append", { parent: next.snapshot, format, data: '{"@id":"urn:y","p":"text"}', expand_context: { p: "urn:p" } });
+  assert.equal(more.edges, 2);
+  assert.equal(cg.call("rdf_canonicalize", request).data, `<${base}x> <urn:count> ${expected[2]} <${base}g> .\n`);
+  assert.throws(() => cg.call("rdf_parse", { format, data, base }), (e) =>
+    e.name === "RdfSyntaxError" && e.message.includes(base + "ctx"));
+  assert.throws(() => cg.call("rdf_parse", { format, data: '{"😀":0,\n"x":]}' }), (e) =>
+    e.name === "RdfSyntaxError" && e.details.line === 2 && e.details.column === 5 && e.details.offset === 13);
+  assert.throws(() => cg.call("rdf_parse", { format, data: "[".repeat(50000) }), /nesting/);
+  assert.throws(() => cg.call("rdf_parse", { format, data: '{"urn:p":'.repeat(40) + '1' + '}'.repeat(40) }), /nesting/);
+  const label = { "@value": "a", "@language": "en", "@direction": "rtl" };
+  const spec = { format, rdf_direction: "i18n-datatype" };
+  const text = JSON.stringify({ "@id": "urn:s", "@type": "urn:C", "urn:p": label });
+  const tagged = cg.call("rdf_parse", { ...spec, data: text });
+  const full = cg.call("rdf_serialize", { ...spec, snapshot: tagged.snapshot, use_rdf_type: true });
+  assert.deepEqual(JSON.parse(full.data), [{
+    "@id": "urn:s", "urn:p": [label], "http://www.w3.org/1999/02/22-rdf-syntax-ns#type": [{ "@id": "urn:C" }],
+  }]);
+  assert.throws(() => cg.call("rdf_parse", { ...request, contexts: { "urn:c": 1 } }), (e) => e.name === "RequestError");
+  const terms = { format, data: '{"@id":"urn:s","$int":"o"}' };
+  for (const expand_context of ['{"$int":"urn:p"}', { $int: "urn:p" }, { "@context": { $int: "urn:p" } }]) {
+    assert.deepEqual(cg.call("rdf_parse_dataset", { ...terms, expand_context }).quads, [["urn:s", "urn:p", '"o"', null]]);
+  }
+  for (const expand_context of [3, 3n, Infinity]) {
+    assert.throws(() => cg.call("rdf_parse_dataset", { ...terms, expand_context }), (e) => e.name === "RequestError");
+  }
+  assert.throws(() => cg.call("rdf_serialize", { format, snapshot, use_native_types: 1 }), (e) => e.name === "RequestError");
+  cg.release([snapshot, next.snapshot, more.snapshot, tagged.snapshot]);
+});
+
 check("versions of RDF are merged by their triples", () => {
   const nt = (snapshot) => cg.call("rdf_serialize", { snapshot, format: "nt" }).data;
   const v1 = cg.call("rdf_parse", { format: "turtle", data: '<urn:x> <urn:p> "a", "b" . <urn:y> <urn:p> "c" .' });
@@ -590,9 +639,38 @@ check("RDF documents are appended with blank nodes of their own", () => {
   // The same document as a replacement leaves one person.
   const only = cg.call("rdf_commit", { parent: both.snapshot, format: "turtle", data: person("Ben") });
   assert.equal(only.nodes, ann.nodes);
+  const xml = cg.call("rdf_serialize", { snapshot: only.snapshot, format: "rdfxml", prefixes: { ex: "http://ex/" } }).data;
+  assert.ok(xml.includes("<rdf:RDF") && xml.includes("ex:name"));
+  const fromXml = cg.call("rdf_parse", { format: "application/rdf+xml", data: xml });
+  assert.equal(fromXml.digest, only.digest);
+  assert.throws(() => cg.call("rdf_parse", { format: "rdfxml", data: "<rdf:RDF>" }),
+    (e) => e.name === "RdfSyntaxError" && e.details.line === 1);
   assert.throws(() => cg.call("rdf_append", { parent: both.snapshot, format: "turtle", data: "_:person <http://ex/name> ." }),
     (e) => e.name === "RdfSyntaxError" && e.details.column === 27);
-  cg.release([ann.snapshot, both.snapshot, only.snapshot]);
+  cg.release([ann.snapshot, both.snapshot, only.snapshot, fromXml.snapshot]);
+});
+
+check("standing SPARQL moves with index_at, including ASK, row feeds and timelines", () => {
+  const { snapshot } = cg.call("rdf_parse", { format: "nt", data: "<urn:a> <urn:p> <urn:b> ." });
+  const next = cg.call("sparql_update", { parent: snapshot, update: "INSERT DATA { <urn:a> <urn:q> <urn:c> }" });
+  const indexes = [];
+  for (const query of ["SELECT ?o ?x { ?s <urn:p> ?o OPTIONAL { ?s <urn:q> ?x } }", "ASK { ?s <urn:q> ?x }"]) {
+    const params = { s: "urn:a" };
+    const before = cg.call("index", { kind: "standing_sparql", snapshot, query, params, policy: "dynamic" });
+    const after = cg.call("index_at", { index: before.index, snapshot: next.snapshot });
+    assert.deepEqual([before.maintained, after.mode, after.stats.changed_triples], [true, "incremental", 1]);
+    for (const [index, v] of [[before.index, snapshot], [after.index, next.snapshot]]) {
+      assert.deepEqual(cg.call("index_read", { index }), cg.call("sparql_query", { snapshot: v, query, params }));
+    }
+    const feed = cg.call("standing_changes", { index: before.index, other: after.index });
+    assert.deepEqual(feed.added, query.startsWith("ASK") ? [[]] : [["urn:b", "urn:c"]]);
+    assert.deepEqual(feed.removed, query.startsWith("ASK") ? [] : [["urn:b", null]]);
+    assert.deepEqual(cg.call("standing_timeline", { index: before.index, snapshots: [next.snapshot] }), [feed]);
+    indexes.push(before.index, after.index);
+  }
+  assert.throws(() => cg.call("standing_changes", { index: indexes[0], other: indexes[2] }),
+    (e) => e.name === "IndexMismatchError");
+  cg.release([snapshot, next.snapshot], indexes);
 });
 
 check("SPARQL nests 128 levels on the module's stack and no deeper; length costs none", () => {

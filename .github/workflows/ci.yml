@@ -1,9 +1,13 @@
 name: CI
 
+# A pull request into another branch is one of several that are tested together, once that branch has a pull request into
+# main. The jobs of this workflow, of macos.yml and the build of pages.yml are required checks of main (settings of the
+# repository, "main: required checks"): whoever renames one has to change it there, too.
 on:
   push:
     branches: [main]
   pull_request:
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -106,7 +110,7 @@ jobs:
           - name: tests
             id: tests
             os: ubuntu-latest
-            full: tests
+            full: tests,alternatives
           - name: campaigns, benchmark smoke
             id: campaigns
             os: ubuntu-latest

@@ -1,8 +1,9 @@
 """Static graph algorithms on a :class:`~chronograph.Snapshot`, in the spirit of NetworkX.
 
 Every function takes a snapshot first and node IDs as ``str``, runs in native code without
-holding the GIL, and returns plain Python values: dicts keyed by node ID (in sorted order),
-lists, tuples and numbers. Conventions shared by the whole module:
+holding the GIL (except A* with a Python heuristic), and returns plain Python values: dicts
+keyed by node ID (in sorted order), lists, tuples and numbers. Conventions shared by the whole
+module:
 
 * **Deterministic.** Results never depend on insertion order: nodes and neighbors are
   processed in sorted ID order and ties are broken by ID. Randomized algorithms take a

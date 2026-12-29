@@ -76,6 +76,7 @@ FINGERPRINT_INPUTS = (
     "Cargo.lock",
     "rust-toolchain.toml",
     "pyproject.toml",
+    "requirements-alternatives.txt",
     "requirements-dev.txt",
     "requirements-test.txt",
     # What cargo and maturin leave out of the packages, and the line endings of what they pack.
@@ -168,8 +169,10 @@ class GpuTests(CargoTests):
 # without these tests, still compiles.
 CONFORMANCE_TESTS = (
     "opencypher_tck",
+    "w3c_jsonld_test_suites",
     "w3c_rdf_test_suites",
     "w3c_shacl_core_tests",
+    "w3c_sparql10_suite",
     "w3c_sparql11_suite",
     "w3c_sparql12_suite",
 )
@@ -765,6 +768,8 @@ def fingerprint_inputs(root: Path = ROOT) -> list[str]:
     project = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8")).get("project", {})
     readme = project.get("readme")
     extra = [readme["file"] if isinstance(readme, dict) else readme] if readme else []
+    if (root / ".github" / "lab").is_dir():
+        extra.append(".github/lab")  # scripts and integration inputs of the lab workflow
     for pattern in project.get("license-files", []):
         extra += [p.relative_to(root).as_posix() for p in sorted(root.glob(pattern))]
     return sorted({*FINGERPRINT_INPUTS, *MARKDOWN_PAGES, *extra} - {LEDGER})
@@ -1968,6 +1973,12 @@ def install_instrumented(r: Runner, py: Path, library: Path, tmp: Path, env: dic
     return r.run(name, [py, "-I", script, ROOT / "python" / "chronograph", library], env=env).status == "PASS"
 
 
+def native_library(directory: Path) -> Path:
+    """Cargo's extension for this system, even when another system shares the target directory."""
+    name = "_native.dll" if os.name == "nt" else ("lib_native.dylib" if sys.platform == "darwin" else "lib_native.so")
+    return directory / name
+
+
 def coverage_pass(r: Runner, cov_json: Path) -> bool:
     """Line coverage of chronograph-core from one set of instrumented binaries: its Rust tests,
     the external consumer's tests and the Python test suite run against an instrumented
@@ -2005,11 +2016,9 @@ def coverage_pass(r: Runner, cov_json: Path) -> bool:
     if rust.status != "PASS" or build.status != "PASS":
         return False
     built = Path(env.get("CARGO_TARGET_DIR", ROOT / "target")) / AS_RELEASED[-1]
-    library = next(
-        (built / f for f in ("lib_native.so", "lib_native.dylib", "_native.dll") if (built / f).exists()), None
-    )
-    if library is None:
-        r.check("coverage: instrumented extension module present", lambda: (False, f"no lib_native.* in {built}"))
+    library = native_library(built)
+    if not library.is_file():
+        r.check("coverage: instrumented extension module present", lambda: (False, f"missing {library}"))
         return False
     tmp = Path(tempfile.mkdtemp(prefix="chronograph coverage "))
     try:
@@ -2194,6 +2203,22 @@ def license_inventory(r: Runner, workspaces: Sequence[tuple[str, Path]] = CARGO_
     return not flagged and not problems, "\n".join([*problems, note, *lines])
 
 
+def built_and_installed(r: Runner, tmp: Path, label: str, interpreter: str) -> Path | None:
+    """Builds a wheel and installs it into a venv of its own. Returns the Python there, or None if there is no wheel."""
+    # Build for the interpreter of the venv: without `--python`, uv may pick another installed CPython (for example
+    # 3.15, or a free-threaded build) and produce a wheel the venv cannot install.
+    build = ["uv", "build", "--wheel", "--python", interpreter, "--out-dir", tmp / "dist"]
+    if r.run(f"{label}build wheel (isolated)", build).status != "PASS":
+        return None
+    wheel = next((tmp / "dist").glob("*.whl"))
+    venv = tmp / "venv"
+    py = venv_python(venv)
+    r.run(f"{label}fresh venv", ["uv", "venv", "--python", interpreter, venv])
+    r.run(f"{label}install wheel", [*INSTALL_ARTIFACT, "--python", py, wheel])
+    r.check(f"{label}installed files equal the wheel's", lambda: check_installed(py, wheel_files(wheel)))
+    return py
+
+
 def ffi_pass(r: Runner) -> None:
     tmp = Path(tempfile.mkdtemp(prefix="chronograph ffi "))
     try:
@@ -2203,19 +2228,9 @@ def ffi_pass(r: Runner) -> None:
 
 
 def _ffi_pass(r: Runner, tmp: Path) -> None:
-    # Build for the interpreter of the venv below: without `--python`, uv may pick another
-    # installed CPython (for example 3.15, or a free-threaded build) and produce a wheel the venv
-    # cannot install.
-    version = uv_python_request(this_python())
-    build = ["uv", "build", "--wheel", "--python", version, "--out-dir", tmp / "dist"]
-    if r.run("FFI: build wheel (isolated)", build).status != "PASS":
+    py = built_and_installed(r, tmp, "FFI: ", uv_python_request(this_python()))
+    if py is None:
         return
-    wheel = next((tmp / "dist").glob("*.whl"))
-    venv = tmp / "venv"
-    py = venv_python(venv)
-    r.run("FFI: fresh venv", ["uv", "venv", "--python", version, venv])
-    r.run("FFI: install wheel", [*INSTALL_ARTIFACT, "--python", py, wheel])
-    r.check("FFI: installed files equal the wheel's", lambda: check_installed(py, wheel_files(wheel)))
     outside = tmp / "outside"
     outside.mkdir()
     r.run(
@@ -2260,10 +2275,25 @@ def campaigns(r: Runner) -> None:
         parse=campaign_counts,
         evidence=campaign,
     )
-    models = ["merges_of_annotated_triples", "versions_of_rdf"]
+    again = ["a_merge_made_again", "a_merge_is_made_again", "histories_with_merges", "answers_stand"]
     r.run(
-        "models of merges (400 histories of annotated triples each)",
-        [*cargo, "--lib", "--test", "implied_nodes", "--", *models],
+        "merges that are made again (5,000 each for eight kinds of graphs)",
+        [*cargo, "--test", "merge_rules", "--", *again],
+        env=dict(r.env, CHRONOGRAPH_PROPTEST_CASES="5000", CHRONOGRAPH_PROPTEST_SEED="20261229"),
+        parse=cargo_test_counts,
+        timeout=LONG_STEP_LIMIT,
+    )
+    models = ["merge_base::tests::merges", "merge_base::tests::crossed_merges"]
+    r.run(
+        "merges against their definition (2,000 histories each)",
+        [*cargo, "--lib", "--", *models],
+        env=dict(r.env, CHRONOGRAPH_PROPTEST_CASES="2000", CHRONOGRAPH_PROPTEST_SEED="20261229"),
+        parse=cargo_test_counts,
+        timeout=LONG_STEP_LIMIT,
+    )
+    r.run(
+        "versions of RDF as sets of triples (400 histories)",
+        [*cargo, "--test", "implied_nodes", "--", "versions_of_rdf"],
         env=dict(r.env, CHRONOGRAPH_PROPTEST_CASES="400"),
         parse=cargo_test_counts,
         timeout=LONG_STEP_LIMIT,
@@ -2289,6 +2319,35 @@ def benchmark_smoke(r: Runner) -> None:
             "benchmark smoke report",
             [sys.executable, ROOT / "scripts" / "bench_report.py", ROOT / "build" / "bench" / run_id],
         )
+
+
+def alternatives(r: Runner) -> None:
+    """The jobs of docs/alternatives.md with every tool of the comparison, at a small size: their answers agree. And
+    the examples of the documentation that use these tools."""
+    tmp = Path(tempfile.mkdtemp(prefix="chronograph alternatives "))
+    try:
+        # The interpreter itself, not another one of its version: DoltLite takes the place of the SQLite library, which
+        # the builds that uv downloads have within.
+        py = built_and_installed(r, tmp, "other tools: ", sys.executable)
+        requirements = ["uv", "pip", "install", "--python", str(py), "-r", ROOT / "requirements-alternatives.txt"]
+        if py is None or r.run("other tools: install them (pinned)", requirements).status != "PASS":
+            return
+        # Two of them have wheels for Linux only.
+        script = [py, ROOT / "scripts" / "bench_alternatives.py", *(["--require"] if sys.platform == "linux" else [])]
+        r.run(
+            "other tools: every job at a small size, with equal answers",
+            [*script, "--size", "small", "--run-id", f"verify-alternatives-{r.out_dir.name}"],
+        )
+        r.run(
+            "other tools: the examples of the documentation",
+            [py, "-I", "-m", "unittest", "discover", "-v", "-s", PY_TESTS, "-t", PY_TESTS, "-p", "test_docs.py"],
+            cwd=tmp,
+            env=dict(r.env, CHRONOGRAPH_REQUIRE_ALTERNATIVES="1", CHRONOGRAPH_REQUIRE_SCIPY="1"),
+            parse=unittest_counts,
+            evidence=UnitTests(),
+        )
+    finally:
+        remove_temp(tmp)
 
 
 def coverage(r: Runner) -> None:
@@ -2354,6 +2413,7 @@ FULL: dict[str, Callable[[Runner], None]] = {
     "controls": controls,
     "ffi": ffi_pass,
     "smoke": benchmark_smoke,
+    "alternatives": alternatives,
     "coverage": coverage,
     "dependencies": dependency_checks,
 }

@@ -162,6 +162,32 @@ print("the rest")
                 build = "test --locked --profile fast --no-run --message-format=json-render-diagnostics"
                 self.assertEqual(calls, [build, "test --locked --profile fast --doc"])
 
+    def test_filters_and_harness_arguments_reach_only_the_selected_targets(self) -> None:
+        message = artifact(self.root, "tool", "bin", sys.executable)
+        package = ["-p", "crate", "--profile", "fast"]
+        harness = ["--", "--ignored"]
+        for target in ([], ["--test", "merge"], ["--lib"], ["--bin=tool"], ["--doc"]):
+            with (
+                self.subTest(target=target),
+                mock.patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, message)) as cargo,
+                mock.patch.object(parallel_cargo_test, "run_all", return_value=[]) as run,
+                mock.patch.dict(os.environ),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                args = [*package, *target, "only_this_test"]
+                self.assertEqual(parallel_cargo_test.main([*args, *harness]), 0)
+                calls = [call.args[0] for call in cargo.call_args_list]
+                if target == ["--doc"]:
+                    self.assertEqual(calls, [["cargo", "test", *args, *harness]])
+                    run.assert_not_called()
+                    continue
+                (program,) = run.call_args.args[0]
+                self.assertEqual(program.command, (sys.executable, "only_this_test", "--ignored"))
+                self.assertEqual(program.target, "tool")
+                self.assertIn("--no-run", calls[0])
+                self.assertNotIn("--", calls[0])
+                self.assertEqual(calls[1:], [] if target else [["cargo", "test", *args, "--doc", *harness]])
+
     def test_nothing_runs_after_a_build_that_fails(self) -> None:
         (self.root / "messages").write_text(artifact(self.root, "good", "test", self.script("good", "I run")))
         code, output, calls = self.run_main("--broken")

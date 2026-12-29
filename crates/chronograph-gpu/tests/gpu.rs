@@ -254,6 +254,34 @@ fn a_larger_graph_uses_many_workgroups(gpu: &mut Gpu) {
     });
 }
 
+/// Places of the grids of the largest graphs, whose buffers would not fit here: an invocation gets
+/// the vertex that 64-bit arithmetic gives it, or none of the graph's when that is past the end.
+fn spare_workgroups_of_the_largest_graphs_find_no_vertex(gpu: &mut Gpu) {
+    let width = 65_535u32;
+    // One node, the last size whose spare workgroups stay below 2^24, the next one, the largest.
+    for n in [1, 4_294_901_760, 4_294_901_761, u32::MAX - 1] {
+        let groups = n.div_ceil(256);
+        let x = groups.min(width);
+        let last = x * groups.div_ceil(x) - 1;
+        // The ends of the grid, of the graph and of the indexes of 32 bits.
+        let places: Vec<[u32; 4]> = [0, 1, groups - 1, groups, (1 << 24) - 1, 1 << 24, last]
+            .into_iter()
+            .filter(|&group| group <= last)
+            .flat_map(|group| [0, 1, 253, 254, 255].map(|lid| [group % x, group / x, x, lid]))
+            .collect();
+        let got = gpu.vertices_at(&places).unwrap();
+        for (&[wx, wy, x, lid], v) in places.iter().zip(got) {
+            let wide = (u64::from(wy) * u64::from(x) + u64::from(wx)) * 256 + u64::from(lid);
+            let expected = (wide < u64::from(n)).then_some(wide);
+            let found = (v < n).then_some(u64::from(v));
+            assert_eq!(
+                found, expected,
+                "{n} nodes, workgroup ({wx}, {wy}), local {lid}"
+            );
+        }
+    }
+}
+
 /// A kernel test: it runs on the one device of the harness.
 type Test = fn(&mut Gpu);
 
@@ -286,6 +314,10 @@ const TESTS: &[(&str, Test)] = &[
     (
         "a_larger_graph_uses_many_workgroups",
         a_larger_graph_uses_many_workgroups,
+    ),
+    (
+        "spare_workgroups_of_the_largest_graphs_find_no_vertex",
+        spare_workgroups_of_the_largest_graphs_find_no_vertex,
     ),
 ];
 

@@ -16,12 +16,19 @@ use std::thread::Thread;
 use std::time::Duration;
 
 use crate::cancel;
+use crate::pmap::part_start;
 
 /// Number of chunks results are combined from (fixed, for determinism).
 pub(crate) const CHUNKS: usize = 16;
 
 /// Estimated work below which a single thread is used.
 const PARALLEL_WORK: usize = 1 << 16;
+
+#[cfg(test)]
+thread_local! {
+    static TEST_CAP: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    static PARALLEL_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// Environment variable that caps the number of threads.
 const THREADS_VAR: &str = "CHRONOGRAPH_NUM_THREADS";
@@ -37,6 +44,10 @@ fn parse_thread_limit(value: Option<&str>) -> Option<usize> {
 
 /// Maximum number of threads, fixed on first use.
 fn max_threads() -> usize {
+    #[cfg(test)]
+    if let Some(limit) = TEST_CAP.get() {
+        return limit;
+    }
     static LIMIT: OnceLock<usize> = OnceLock::new();
     *LIMIT.get_or_init(|| {
         parse_thread_limit(std::env::var(THREADS_VAR).ok().as_deref()).unwrap_or_else(|| {
@@ -73,12 +84,16 @@ pub(crate) fn chunked<S, R: Send>(
         return Vec::new();
     }
     let chunks = items.min(CHUNKS);
-    let range = |c: usize| (c * items / chunks)..((c + 1) * items / chunks);
+    let range = |c: usize| part_start(items, chunks, c)..part_start(items, chunks, c + 1);
     let threads = if cost < PARALLEL_WORK {
         1
     } else {
         max_threads().min(chunks)
     };
+    #[cfg(test)]
+    if threads > 1 {
+        PARALLEL_CALLS.set(PARALLEL_CALLS.get() + 1);
+    }
     let next = AtomicUsize::new(0);
     let results: Vec<Mutex<Option<R>>> = (0..chunks).map(|_| Mutex::new(None)).collect();
     let run = || {
@@ -160,6 +175,52 @@ pub(crate) fn map_items<S, T: Send>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flow_pricing_and_verification_obey_the_thread_cap() {
+        use crate::algorithms::{Commodity, FlowObjective, multicommodity_flow};
+        use crate::{Graph, Rational};
+
+        let mut g = Graph::new(true);
+        let ids: Vec<_> = (0..65).map(|i| i.to_string()).collect();
+        g.add_nodes(ids.iter().map(String::as_str)).unwrap();
+        g.add_nodes(["t"]).unwrap();
+        for u in &ids {
+            for v in &ids {
+                if u != v {
+                    g.add_edge(u, v, 1).unwrap();
+                }
+            }
+        }
+        let s = g.commit("isolated sink");
+        let list: Vec<_> = ids
+            .iter()
+            .map(|u| Commodity::new(u.as_str(), "t", None))
+            .collect();
+        for k in [63, 64] {
+            let solve = |cap| {
+                TEST_CAP.set(Some(cap));
+                PARALLEL_CALLS.set(0);
+                let f = multicommodity_flow(&s, &list[..k], FlowObjective::MaxTotal).unwrap();
+                assert_eq!(f.value(), Some(&Rational::zero()));
+                let parallel = cap == 2 && k == 64;
+                let calls = PARALLEL_CALLS.replace(0);
+                if parallel {
+                    assert!(calls >= 2);
+                } else {
+                    assert_eq!(calls, 0);
+                }
+                f.verify(&s, &list[..k]).unwrap();
+                assert_eq!(PARALLEL_CALLS.get(), usize::from(parallel));
+                TEST_CAP.set(None);
+                f
+            };
+            let (one, two) = (solve(1), solve(2));
+            assert_eq!(one.bound(), two.bound());
+            assert_eq!(one.lengths(), two.lengths());
+            assert_eq!(one.potentials(), two.potentials());
+        }
+    }
 
     #[test]
     fn thread_limit_accepts_only_positive_integers() {

@@ -10,7 +10,7 @@ use chronograph_core::lp::{Goal, LinearProgram, LpBasis, LpOptions, Relation};
 use chronograph_core::{BigInt, Rational, Snapshot};
 
 use crate::args::Args;
-use crate::convert::{ApiError, dict, read_float, type_name, uint};
+use crate::convert::{ApiError, dict, is_decimal, read_float, read_int, type_name, uint};
 use crate::json::{Json, obj};
 
 /// A rational as `"p/q"`.
@@ -48,10 +48,11 @@ pub(crate) fn read_rational(j: &Json, what: &str) -> Result<Rational, ApiError> 
         Json::Float(x) => float(*x),
         Json::Str(s) => s.parse::<Rational>().map_err(|_| invalid()),
         Json::Obj(entries) => match entries.as_slice() {
-            [(key, Json::Str(digits))] if key == "$int" => digits
+            [(key, Json::Str(digits))] if key == "$int" && is_decimal(digits) => digits
                 .parse::<BigInt>()
                 .map(Rational::from_integer)
                 .map_err(|_| ApiError::request(format!("{what}: invalid $int {digits:?}"))),
+            [(key, _)] if key == "$int" => read_int(j, what).map(Rational::from),
             // How JavaScript sends -0, a number wrapped as a float, NaN and the infinities.
             [(key, _)] if key == "$float" => float(read_float(j, what)?),
             _ => Err(invalid()),

@@ -7,8 +7,9 @@ use std::sync::Arc;
 
 use super::clustering::{DegreeKind, parse_degree, strength_of};
 use super::frozen::Frozen;
-use super::operators::complement_edges;
+use super::operators::{complement_edges, missing_pairs};
 use super::{NodeMap, check_memory, require_directed, require_nodes, to_ids, to_map};
+use crate::bigint::{BigInt, ratio_to_f64};
 use crate::cancel::Large;
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
@@ -138,6 +139,34 @@ pub fn numeric_assortativity_coefficient(
         .unzip();
     subtract_first(&mut xs);
     subtract_first(&mut ys);
+    pearson(&xs, &ys)
+}
+
+/// Numeric assortativity of integer measurements, subtracting the first source and
+/// the first target separately before rounding either difference.
+pub fn integer_assortativity_coefficient(
+    snapshot: &Snapshot,
+    values: &HashMap<String, BigInt>,
+) -> f64 {
+    let g = snapshot.frozen();
+    let data: Vec<_> = g.ids.iter().map(|id| values.get(id.as_ref())).collect();
+    let mut pairs = arcs(&g).filter_map(|(u, v)| Some((data[u]?, data[v]?)));
+    let Some((x0, y0)) = pairs.next() else {
+        return f64::NAN;
+    };
+    // Opposite measurements near the float limit can differ by twice that limit.
+    let scale = BigInt::one().shl(
+        values
+            .values()
+            .map(BigInt::bits)
+            .max()
+            .unwrap_or(0)
+            .saturating_sub(1022),
+    );
+    let difference = |x: &BigInt, first: &BigInt| ratio_to_f64(&(x - first), &scale);
+    let (xs, ys): (Vec<_>, Vec<_>) = std::iter::once((0.0, 0.0))
+        .chain(pairs.map(|(x, y)| (difference(x, x0), difference(y, y0))))
+        .unzip();
     pearson(&xs, &ys)
 }
 
@@ -289,13 +318,8 @@ pub fn non_edges(snapshot: &Snapshot) -> Result<Vec<(Arc<str>, Arc<str>)>> {
         format_args!("a list of the {count} pairs without an edge"),
     )?;
     let mut out = Large::new(Vec::with_capacity(count as usize));
-    for u in 0..g.n() {
-        let start = if g.directed { 0 } else { u + 1 };
-        for v in start..g.n() {
-            if u != v && !g.has_edge(u, v) {
-                out.push((g.id(u), g.id(v)));
-            }
-        }
+    for (u, v) in missing_pairs(&g) {
+        out.push((g.id(u), g.id(v)));
     }
     Ok(out.into_inner())
 }

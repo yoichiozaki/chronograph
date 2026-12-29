@@ -99,7 +99,8 @@ macro_rules! dfs_binding {
 
 dfs_binding!(
     /// Depth-first tree edges in discovery order, from ``source`` or from every unvisited node
-    /// in ID order.
+    /// in ID order. As in NetworkX, a start node is expanded whatever ``depth_limit`` is, so 0 gives
+    /// what 1 gives.
     dfs_edges
 );
 dfs_binding!(
@@ -107,8 +108,8 @@ dfs_binding!(
     dfs_preorder_nodes
 );
 dfs_binding!(
-    /// Depth-first postorder (see ``dfs_edges``); nodes at the depth limit are not expanded and
-    /// do not appear.
+    /// Depth-first postorder (see ``dfs_edges``); nodes at the depth limit, other than
+    /// a start node, are not expanded and do not appear.
     dfs_postorder_nodes
 );
 dfs_binding!(
@@ -324,6 +325,10 @@ fn astar(
         )));
     }
     let goal = PyString::new(py, &t);
+    // The search keeps the interpreter: to take it for every estimate can last a thousand times as
+    // long while other threads run. What comes before it, the adjacency of the snapshot, is made
+    // without it, here by the shortest of all searches.
+    py.compute(|| alg::has_path(&g, &s, &s))?.py()?;
     let failure: RefCell<Option<PyErr>> = RefCell::new(None);
     let mut estimate = |node: &str| -> core::Result<u128> {
         program(|_| heuristic_value(&h.call1((node, &goal))?)).map_err(|e| {

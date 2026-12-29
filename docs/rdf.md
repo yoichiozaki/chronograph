@@ -1,19 +1,22 @@
 # RDF
 
-Chronograph reads and writes RDF 1.2 natively: [N-Triples], [N-Quads], [Turtle] and [TriG],
-including triple terms, reifiers, annotations and directional language tags. A document becomes
-a snapshot, so ontologies and knowledge graphs can be versioned, diffed, merged and analysed like
-any other graph, and written back without losing anything. Canonicalization follows
+Chronograph reads and writes RDF 1.2 natively: [N-Triples], [N-Quads], [Turtle], [TriG] and
+[RDF/XML], including triple terms, reifiers, annotations and directional language tags. It also reads
+and writes [JSON-LD 1.1](#json-ld-11) without a network connection. A document
+becomes a snapshot, so ontologies and knowledge graphs can be versioned, diffed, merged and
+analysed like any other graph, and written back without losing anything. Canonicalization follows
 [RDFC-1.0] (W3C Recommendation, 2024).
 
 The Python module is `chronograph.rdf`, the Rust module `chronograph_core::rdf`, and the
 WebAssembly API has the [`rdf_*` operations](wasm.md#operations). [SHACL](shacl.md) validates the
 RDF a snapshot holds against shapes and keeps the validation current from version to version.
+rdflib and Oxigraph read and write such files as well: [compared with them](alternatives.md#rdf-and-sparql).
 
 [N-Triples]: https://www.w3.org/TR/rdf12-n-triples/
 [N-Quads]: https://www.w3.org/TR/rdf12-n-quads/
 [Turtle]: https://www.w3.org/TR/rdf12-turtle/
 [TriG]: https://www.w3.org/TR/rdf12-trig/
+[RDF/XML]: https://www.w3.org/TR/rdf12-xml/
 [RDFC-1.0]: https://www.w3.org/TR/rdf-canon/
 
 ```python
@@ -60,9 +63,11 @@ assert rdf.parse(turtle, "turtle").content_digest() == v2.content_digest()
 
 ## The mapping
 
-A snapshot holds RDF as a **directed multigraph**. The mapping is lossless in both directions:
+A snapshot holds RDF as a **directed multigraph**. The mapping is lossless in both directions
+with the RDF 1.2 formats:
 `parse(serialize(s))` gives `s` back for every snapshot that `parse`, `load_into` or `append_into`
-made, and a snapshot that RDF cannot represent is rejected with an error that says why.
+made (after a merge, an append can leave [gaps in the labels](#merging-versions) of blank nodes that it
+does not concern), and a snapshot that RDF cannot represent is rejected with an error that says why.
 
 **Nodes.** Every term that is the subject or the object of a triple is one node. Its node ID is
 the term's *node ID*, and the three kinds of terms cannot collide:
@@ -85,7 +90,7 @@ keyed by the **predicate IRI**. RDF graphs are sets, so a key occurs at most onc
 nodes. Downstream features ([Datalog](datalog.md), OWL 2 RL, SHACL, [SPARQL](sparql.md)) rely on
 this shape: every triple is an edge, every subject and object a node.
 
-**Datasets.** A dataset (N-Quads, TriG) is **one snapshot**. A triple of a named graph is keyed by
+**Datasets.** A dataset (N-Quads, TriG, JSON-LD) is **one snapshot**. A triple of a named graph is keyed by
 the predicate IRI, a space and the graph name's node ID, for example
 `http://example.org/p http://example.org/g` (`rdf.edge_key(p, g)`). IRIs contain no spaces, so
 keys split unambiguously, and a release of a dataset is still one commit with one diff.
@@ -235,8 +240,9 @@ document with the statements of both:
 It is all or nothing, like `load_into`: after an error the workspace and its uncommitted changes are
 as before. Like a SPARQL [update](sparql.md#updates), an append writes only what the document changes
 and leaves alone what RDF does not see (weights, attributes of nodes, isolated nodes). Its cost
-follows the document and the blank nodes connected to its own; the first one with a blank node also
-makes an index of the workspace's blank nodes, which the workspace keeps.
+follows the document, the blank nodes connected to its own and the equal structures that have to take
+other numbers; the first one with a blank node also makes an index of the workspace's blank nodes, which
+the workspace keeps.
 
 ## Merging versions
 
@@ -309,6 +315,15 @@ same are only counted: if more than two branches add and delete such ones, how m
 on the order of the merges. The `kind` of a conflict is `"attribute"`, with the
 subject and the object as `edge` and the triple's [edge key](#the-mapping) as `key`.
 
+[`resolve`](semantics.md#settling-conflicts) settles these conflicts. The side that wins has said everything
+about the triple, whether it is there and all of its annotations:
+
+```python
+other = annotate(cases, "seen by Ben")               # one and other: two first annotations
+for resolve, note in (("ours", '"seen by Ann"'), ("theirs", '"seen by Ben"')):
+    assert notes(cg.merge(one, other, implied_nodes=True, resolve=resolve)) == [note]
+```
+
 A reifier with an IRI, or one that says more than literals or that other triples mention, is a resource
 like any other, and its triples merge one by one. Without the option, the engine compares nodes as well,
 and annotations where they are kept:
@@ -329,6 +344,9 @@ try:
 except cg.InvalidValueError as error:
     assert "1980" in str(error)
 ```
+
+Documents that live in Git can be compared and merged in the same way, with Chronograph as the driver
+([graphs in Git](git.md)).
 
 Several writers can keep RDF in one ref of a repository. RDF needs a multigraph, so say that for a ref
 that does not exist yet:
@@ -353,6 +371,10 @@ A merge knows a blank node by its label, and the label [describes the node](#the
 - Blank nodes about which the same is said have the same label. So two branches that each add such a node
   have one in the merge, because a merge takes equal changes for one. Updates one after the other,
   `append_into` and [`ontology.integrate`](ontology.md#integration) keep the two apart.
+- A merge does not rename blank nodes. If one branch has removed some of several equal ones and the other
+  has added more, the numbers in their labels can have gaps, and loading the same triples gives other
+  labels. An update or append that adds or removes such a blank node closes the gaps among those equal to
+  it, and `rdf.parse(rdf.serialize(merged, "nt"), "nt")` closes all.
 
 `implied_nodes` makes no difference to either. Give an IRI to what several branches edit, and to things
 that are two although nothing tells them apart.
@@ -384,41 +406,184 @@ assert patients(cg.merge(one, other, implied_nodes=True)) == 2
 | N-Quads | `nquads`, `nq`, `n-quads`, `application/n-quads` | `.nq` | yes |
 | Turtle | `turtle`, `ttl`, `text/turtle` | `.ttl` | no |
 | TriG | `trig`, `application/trig` | `.trig` | yes |
+| RDF/XML | `rdfxml`, `rdf/xml`, `rdf-xml`, `xml`, `application/rdf+xml` | `.rdf`, `.owl`, `.xml` | no |
+| [JSON-LD 1.1](#json-ld-11) | `jsonld`, `json-ld`, `application/ld+json` | `.jsonld` | yes |
 
-**Reading.** The parsers are streaming (`parse_dataset` / Rust `parse_quads` deliver quads
+**Reading.** The first four parsers are streaming (`parse_dataset` / Rust `parse_quads` deliver quads
 without building a snapshot and with the blank node labels of the document, so they can be traced
 back to it; blank nodes without a label get `g0`, `g1`, ..., leaving out the numbers that the
-document uses anywhere) and accept the full grammars of RDF 1.2:
+document uses anywhere) and accept the full grammars of RDF 1.2 ([decision 119](decisions.md) for
+RDF/XML):
 
-- `@prefix` / `PREFIX`, `@base` / `BASE`, `VERSION` / `@version`, and relative IRIs resolved
-  against the base (the `base` argument, then `BASE` directives) per RFC 3986 §5.2; IRIs are
-  checked against RFC 3987;
+- `@prefix` / `PREFIX`, `@base` / `BASE`, `VERSION` / `@version` (Turtle and TriG), `xmlns`,
+  `xml:base` and `rdf:version` (RDF/XML), and relative IRIs resolved against the base (the `base`
+  argument, then `BASE` or `xml:base`) per RFC 3986 §5.2; IRIs are checked against RFC 3987;
 - every string form (`"..."`, `'...'`, `"""..."""`, `'''...'''`) and escape (`\t`, `\u0041`,
   `\U0001F600`, ...), numbers and booleans as shorthand, `a`, collections `( ... )` and blank node
-  property lists `[ ... ]`;
-- language tags checked against BCP 47, with an optional base direction (`"x"@ar--rtl`);
+  property lists `[ ... ]` (Turtle and TriG);
+- in RDF/XML ([RDF 1.1 XML Syntax](https://www.w3.org/TR/rdf-syntax-grammar/), W3C Recommendation,
+  and the [RDF 1.2 XML Syntax] Working Draft of 10 December 2026): a dependency-free XML 1.0
+  (Fifth Edition) and Namespaces in XML 1.0 parser with the XML declaration, comments, processing
+  instructions, CDATA sections, character and predefined entities, and general entities declared in
+  an internal `<!DOCTYPE ... [ <!ENTITY ...> ]>` subset (used heavily by `.owl` ontologies), the
+  default values and types of attributes that `<!ATTLIST ...>` declares there, with depth and
+  expansion bounds that stop "billion laughs" and quadratic blowup in linear time; typed node elements, property attributes (including `rdf:type`), `rdf:about`, `rdf:ID` (checked for
+  uniqueness per resolved base IRI), `rdf:nodeID`, `rdf:resource`, `rdf:datatype`, `rdf:li` and
+  `rdf:_n`, `rdf:parseType` `Resource`, `Collection`, `Literal` (Exclusive XML Canonicalization)
+  and `Triple` (when `rdf:version="1.2"` is in scope; otherwise the statement is left out, as the W3C
+  test `rdf12-xml-tt-01` has it), statement reification via `rdf:ID` on
+  property elements, `rdf:annotation` and `rdf:annotationNodeID`, `xml:lang`, and `its:dir` (when
+  `rdf:version` is `"1.2"` or `"1.2-basic"`), plus rejection of withdrawn and misplaced `rdf:`
+  syntax terms;
+- language tags checked against BCP 47, with an optional base direction (`"x"@ar--rtl`, or
+  `xml:lang="ar"` with `its:dir="rtl"`);
 - triple terms `<<( s p o )>>`, reified triples `<< s p o ~ r >>`, reifiers `~ r` and
-  annotations `{| ... |}` (Turtle and TriG), and triple terms in N-Triples and N-Quads.
+  annotations `{| ... |}` (Turtle and TriG), `rdf:parseType="Triple"`, `rdf:annotation` and
+  `rdf:annotationNodeID` (RDF/XML), and triple terms in N-Triples and N-Quads.
 
-Input is UTF-8 (`str`, bytes, or a path; a leading byte order mark is skipped). Errors are
-`RdfSyntaxError` (an `InvalidValueError`) with `line`, `column` (in characters) and `offset` (in
-bytes of the UTF-8 input, a byte order mark included); malformed input never crashes.
+[RDF 1.2 XML Syntax]: https://www.w3.org/TR/2026/WD-rdf12-xml-20261210/
+
+Input is UTF-8 (`str`, bytes, or a path; a leading byte order mark is skipped), and RDF/XML bytes
+or files may also be UTF-16 (`LE` or `BE`) with a byte order mark; bytes that their XML declaration
+calls `us-ascii` must be ASCII. Errors are `RdfSyntaxError` (an `InvalidValueError`) with `line`,
+`column` (in characters) and `offset` (in bytes of the input, a byte order mark included); malformed
+input never crashes.
+
+```python
+owl_xml = """<?xml version="1.0"?>
+<!DOCTYPE rdf:RDF [ <!ENTITY owl "http://www.w3.org/2002/07/owl#"> ]>
+<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+         xmlns:rdfs="http://www.w3.org/2000/01/rdf-schema#"
+         xmlns:owl="&owl;"
+         xml:base="http://example.org/ont">
+  <owl:Class rdf:ID="Flu" rdfs:label="Influenza"/>
+</rdf:RDF>
+"""
+ont = rdf.parse(owl_xml, "rdfxml")
+assert sorted(rdf.triples(ont)) == [
+    rdf.Triple("http://example.org/ont#Flu", rdf.RDF + "type", rdf.OWL + "Class"),
+    rdf.Triple("http://example.org/ont#Flu", rdf.RDFS + "label", '"Influenza"'),
+]
+xml_back = rdf.serialize(ont, "rdfxml")
+assert "<owl:Class " in xml_back
+assert rdf.parse(xml_back, "rdfxml").content_digest() == ont.content_digest()
+```
 
 **Writing.** N-Triples and N-Quads are written in canonical form: one statement per line, lines
-sorted, so the output is byte-for-byte deterministic. Turtle and TriG are written for people:
-prefixes compacted (only the prefixes used are declared; `rdf`, `rdfs`, `xsd`, `owl` and `attr`
-are known without being given), triples grouped by subject, `a` for `rdf:type`, numbers and
-booleans as shorthand when their lexical form is canonical (so readers that normalize numerals
-keep them exact), collections, blank nodes inline where they occur once (with their label where
-the brackets would nest too deep), annotation blocks, and `VERSION "1.2"` only when RDF 1.2
-features are used.
+sorted, so the output is byte-for-byte deterministic. Turtle, TriG and RDF/XML are written
+deterministically for people: prefixes compacted (only the prefixes used are declared; `rdf`,
+`rdfs`, `xsd`, `owl` and `attr` are known without being given), triples grouped by subject, inline
+blank nodes where they occur once, collections (`( ... )` in Turtle/TriG, `rdf:parseType="Collection"`
+for resource lists in RDF/XML), and RDF 1.2 markers (`VERSION "1.2"` or `rdf:version="1.2"` /
+`its:version="2.0"`) only when RDF 1.2 features are used. Turtle and TriG also write `a` for
+`rdf:type`, numeric and boolean shorthand when their lexical form is canonical, and `{| ... |}`
+annotation blocks; RDF/XML uses an unannotated `rdf:type` class IRI as the typed node element name
+where XML allows it, `rdf:annotationNodeID` for primary blank-node annotations and
+`rdf:parseType="Triple"` for triple terms, and rejects upfront (before writing anything) named
+graphs, predicate IRIs without a trailing XML `NCName` or equal to reserved RDF/XML syntax names,
+and control characters (`U+0000`–`U+001F` other than tab, LF and CR, plus `U+FFFE`/`U+FFFF`) that
+XML 1.0 forbids.
 
-**Not supported**, each rejected with an error that names it: RDF/XML, JSON-LD and other
-syntaxes; generalized RDF (literals or blank nodes as predicates, literals as subjects); the
-pre-standard RDF-star syntax `<< s p o >>` as a term in N-Triples and N-Quads (RDF 1.2 writes
-triple terms as `<<( s p o )>>`); nesting of triple terms, collections, blank node property
-lists or annotations deeper than 64 levels together (`MAX_NESTING`), where the triple term of an
-annotated or reified triple counts too.
+**Not supported**, each rejected with an error that names it: other syntaxes; generalized RDF in the RDF 1.2
+formats (literals or blank nodes as predicates, literals as subjects); the pre-standard
+RDF-star syntax `<< s p o >>` as a term in N-Triples and N-Quads (RDF 1.2 writes triple terms as
+`<<( s p o )>>`); external DTD subsets, external entities or parameter entities in XML (nothing
+external is ever loaded), XML 1.1, and XML encodings other than UTF-8 and UTF-16 with a byte order
+mark; XML element nesting deeper than 256 levels; and nesting of triple terms, collections, blank
+node property lists or annotations deeper than 64 levels together (`MAX_NESTING`), where the triple
+term of an annotated or reified triple counts too.
+
+## JSON-LD 1.1
+
+Read a [JSON-LD 1.1](https://www.w3.org/TR/json-ld11/) document as a dataset, not as a tree
+of JSON properties. A name like `author` means what its context says. Supply the document URL
+as `base` for relative references and **bring the contexts**: `contexts` maps absolute URLs to
+JSON documents with a top-level `@context`, as text or dictionaries. Nothing is fetched,
+not even an `@import` or a context scoped to a property or type. A missing context is a
+`RdfSyntaxError` that names its URL. A relative context reference in a remote document
+uses that document's URL, not the base of the data.
+
+```python
+from chronograph import rdf
+
+contexts = {
+    "https://books.example/terms": {
+        "@context": {
+            "author": {"@id": "https://schema.org/author", "@type": "@id"},
+            "title": "https://schema.org/name",
+        }
+    }
+}
+doc = '{"@context":"terms","@id":"b/7","title":"Leaves","author":"people/1"}'
+book = rdf.parse(doc, "json-ld", base="https://books.example/", contexts=contexts)
+assert rdf.Triple("https://books.example/b/7", "https://schema.org/author",
+                  "https://books.example/people/1") in rdf.triples(book)
+expanded = rdf.serialize(book, "jsonld")
+assert rdf.canonicalize(expanded, "jsonld") == rdf.canonicalize(book)
+```
+
+`parse`, `parse_dataset`, `load_into`, `append_into` and `canonicalize` on documents take the
+same options. `expand_context` gives an initial context, before any in the document: a URL
+in `contexts`, a dictionary with or without the `@context` wrapper, a list or JSON text.
+For example, `rdf.parse('{"count":3}', "jsonld", expand_context={"count":"urn:count"})`.
+The position of a mistake in `expand_context` is the place in the document that needs it (the start,
+or where a scoped context is applied), and the message has the line and the column in `expand_context`.
+In Rust, `Format::JsonLd` uses the defaults. `rdf::jsonld::Options` supplies these options to
+its `parse`, `parse_dataset`, `load_into`, `append_into`, `write` and `serialize` methods;
+`contexts` holds JSON text, and the usual `ParseOptions` supplies `base` and `work_limit` for
+snapshots and workspace imports. [Version a response from an API](recipes.md#version-a-json-ld-response).
+
+**What is read.** The [JSON-LD API algorithms](https://www.w3.org/TR/json-ld11-api/) process
+scoped and protected contexts, expand terms, lists, maps, `@reverse`, `@included`, `@nest` and
+named `@graph` objects, then make the RDF dataset. As in those algorithms, a property without
+an IRI mapping, a blank predicate, a resource left relative (also by an `@base` that is no
+valid IRI) or an ill-formed language tag can
+give **no triple**, not an error. Give an `@vocab` or define the terms; JSON without a context
+is not a generic graph import. Duplicate object keys are invalid, even if one is escaped.
+Syntax errors have positions as above; processing errors include the JSON-LD error code.
+
+- `parse_dataset` returns distinct sorted quads after expansion of the whole document, not a
+  stream in source order. Blank nodes get stable labels on the way into a snapshot as usual.
+- A boolean becomes `xsd:boolean`. An integral JSON number of magnitude below 10²¹ becomes an
+  exact `xsd:integer`, even above 2⁵³. Other numbers and numbers coerced to `xsd:double`
+  use canonical double notation, with all digits that tell the number from its neighbours (the
+  algorithms round `0.30000000000000004` to `3.0E-1`, and so do other processors, whose canonical
+  forms differ then). An explicit datatype overrides the inferred one.
+  `@json` gives `rdf:JSON` with [JCS](https://www.rfc-editor.org/rfc/rfc8785) lexical form:
+  keys ordered by UTF-16, compact escaping and binary64 numbers. Overflow to infinity is an error.
+- JSON-LD 1.1 ignores `@direction` by default. To retain it, use the same `rdf_direction` on
+  input and output: `"i18n-datatype"` (an IRI under `https://www.w3.org/ns/i18n#`) or
+  `"compound-literal"` (a blank node with `rdf:value`, `rdf:direction` and optional `rdf:language`).
+  If several blank nodes would give the same value of one property, the writer keeps all
+  but one explicit so that reading the document does not merge them.
+  These experimental encodings are **not** RDF 1.2 directional language tags. JSON-LD 1.1 has
+  no syntax for those or for triple terms. Writing either, including an annotation that needs
+  a triple term, raises `InvalidValueError`. Use TriG for these.
+
+**What is written.** A deterministic array of expanded nodes, with full IRIs, named graphs
+under `@graph` and ordinary lists under `@list`. Shared cells, cycles and deeply nested lists
+stay explicit. There is no compaction (`prefixes` do not apply), framing, HTML extraction,
+generalized RDF or 1.0 processing mode. By default, numbers keep their lexical forms as typed
+strings. A noncanonical `rdf:JSON` string keeps its explicit datatype so reading it back
+does not change its spelling. So does a JSON value that would nest too deeply in the output.
+An invalid one is an error. Two options:
+
+- `use_native_types=True` writes booleans, integers and finite doubles as JSON values and
+  `rdf:JSON` as `@json`. Integers that would overflow binary64 stay typed strings.
+  Lexical forms and even datatypes can change, e.g. `1.0E0` becomes `1`.
+- `use_rdf_type=True` writes `rdf:type` like other properties instead of as `@type`. Use it
+  if the explicit type of a list cell matters: the standard `@list` conversion absorbs an
+  optional `@type` of `rdf:List`.
+
+**Limits.** At most 64 levels of JSON arrays and objects and 32 recursive steps of
+expansion, context processing and term dependencies together. Cyclic term mappings and ordinary
+recursive context inclusions are errors. A separate work limit (4,000,000 units plus 64 per
+input byte) charges context processing, term table copies, repeated IRI expansion and quad
+generation before small inputs can multiply their size without bound. Exceeding it raises
+`LimitExceededError`. In Python, converting one context supplied as objects to JSON has its
+own limit of 4,000,000 units (16 per value plus string and key lengths); pass text for a
+larger context. `work_limit` controls only the blank node labelling below.
+See [decision 120](decisions.md).
 
 ## Canonicalization
 
@@ -426,7 +591,10 @@ annotated or reified triple counts too.
 isomorphic datasets give equal text. `hash` selects SHA-256 (the default) or SHA-384. RDFC-1.0 is
 defined for RDF 1.1 datasets, which it handles exactly; for RDF 1.2 triple terms, blank nodes
 inside a triple term are related with their nested position (for example `os`, the subject of the
-object) and the predicates on the way.
+object) and the predicates on the way. RDFC-1.0 does not say which blank node comes first when its
+hashes are equal, although that can change the text (for example with blank nodes as graph names).
+Chronograph then takes the numbering with the smallest list of whole quads, never the order of the
+input; for such a dataset another implementation may give another text.
 
 Some datasets need a lot of work: RDFC-1.0 explores the permutations of blank nodes that it cannot
 tell apart by their neighbourhoods, which grows factorially for cliques and quadratically for long
@@ -473,7 +641,9 @@ subclass of `int`, `float` or `Decimal` is the number it stores.
 `rdf.compare` follows the XPath/SPARQL operator mapping: numbers are promoted and
 compared by value, strings by code point, `false < true`, dates and times on the time line, where
 a time without a time zone compares with one that has a time zone only when they are more than
-14 hours apart; incomparable values give `None`. The Rust `xsd` module is the same value space
+14 hours apart; incomparable values give `None`. The year zero may be written `0000` or `-0000`.
+A date or time whose year does not fit in 64 bits is well-formed, but its value is not known: `rdf.compare`
+gives `None` for it. The Rust `xsd` module is the same value space
 (`xsd::parse`, `is_well_formed`, `canonical_lexical`, `compare`, `equal`), shared by the features
 that build on RDF.
 
@@ -481,7 +651,7 @@ that build on RDF.
 
 `rdf.from_rdflib(graph, *, message="", work_limit=None)` reads a `Graph` or a `Dataset` of
 [rdflib](https://rdflib.readthedocs.io/), and `rdf.to_rdflib(snapshot, *, dataset=False)` makes one.
-So rdflib can supply what it reads and Chronograph does not, such as RDF/XML, JSON-LD and its stores,
+So rdflib can supply what it reads and Chronograph does not, such as N3, RDFa and its stores,
 and its tools can work on any version. Nothing is written or parsed in between:
 
 ```python
@@ -536,6 +706,9 @@ let nq = rdf::serialize(&s, Format::NQuads, &Prefixes::new())?;
 let canonical = rdf::canonicalize(&s, &Default::default())?;
 ```
 
+`Literal::from_ref(&view)?` checks that the datatype, language and direction of a `LiteralRef`
+agree and lowercases the language tag. It does not change the lexical form.
+
 `RdfView` gives triple access to a snapshot: all quads, the quads of a subject, an object, a
 predicate (indexed on first use) or a graph, membership tests and annotations. `Dataset` holds
 quads without a snapshot (`parse_dataset`, `merge`, `canonicalize`, `is_isomorphic`,
@@ -545,20 +718,45 @@ quads without a snapshot (`parse_dataset`, `merge`, `canonicalize`, `is_isomorph
 ## Conformance and verification
 
 The W3C test suites of [rdf-tests](https://github.com/w3c/rdf-tests) (RDF 1.1 and RDF 1.2
-N-Triples, N-Quads, Turtle and TriG) and [rdf-canon](https://github.com/w3c/rdf-canon) (RDFC-1.0)
-are vendored under `crates/chronograph-core/tests/data/w3c` with their licenses, and all 1,233
-tests pass, none excluded: 109 positive and 113 negative N-Triples and N-Quads syntax tests, 82
-canonical-form tests, 238 positive and 259 negative Turtle and TriG syntax tests, 346 evaluation
-tests (compared by isomorphism), and 86 RDFC-1.0 tests (64 evaluation, 21 identifier map and one
-poison dataset that must hit the work limit). The numbers of tests of every kind are pinned and
-were counted independently with rdflib. Every input that parses (775 of them) is also taken
-through a snapshot and every writer and must come back unchanged. These are an unmodified subset
-of the W3C suites, run for software development: they are not a claim of conformance.
+N-Triples, N-Quads, Turtle, TriG and RDF/XML) and [rdf-canon](https://github.com/w3c/rdf-canon)
+(RDFC-1.0) are vendored under `crates/chronograph-core/tests/data/w3c` with their licenses, and all
+1,430 tests pass, none excluded: 109 positive and 113 negative N-Triples and N-Quads syntax tests,
+82 canonical-form tests, 238 positive and 259 negative Turtle and TriG syntax tests, 42 negative
+RDF/XML syntax tests, 501 evaluation tests (346 Turtle/TriG and 155 RDF/XML, compared by
+isomorphism), and 86 RDFC-1.0 tests (64 evaluation, 21 identifier map and one poison dataset that
+must hit the work limit). The numbers of tests of every kind are pinned and were counted
+independently with rdflib. Every input that parses (930 of them) is also taken through a snapshot
+and the RDF 1.2 writers and must come back unchanged. These are an unmodified subset of the W3C suites,
+run for software development: they are not a claim of conformance.
+
+The [W3C JSON-LD API tests](https://github.com/w3c/json-ld-api) are vendored separately
+under `crates/chronograph-core/tests/data/w3c-jsonld` with their licence. `tests/jsonld_w3c.rs`
+pins all counts and checks 502 cases, including the non-normative direction and JCS examples:
+
+- `toRdf`: 340 evaluations by dataset isomorphism against the published N-Quads, 16 positive
+  syntax cases and 93 errors with their exact codes. The manifest and every context are local.
+- `fromRdf`: 51 evaluations by JSON-LD object comparison (order matters for `@list`, not for
+  sets) using a separate JSON reader, and two invalid JSON literals.
+- All 20 exclusions require JSON-LD 1.0. In `toRdf`, `specVersion` selects 1.0 for
+  `#t0118`, `#te014`, `#te026`, `#te038`, `#te071`, `#te115`, `#te116`, `#ter02`, `#ter03`,
+  `#ter24`, `#ter32`; `processingMode` requests 1.0 for `#tc029`, `#te075`, `#tep02`,
+  `#ter21`, `#ter42`, `#tpi01`, `#tso01`, `#ttn01`. `#t0118` and `#te075` also require
+  generalized RDF. In `fromRdf`, `#t0008` is specific to 1.0; `#tli03` tests its 1.1 semantics.
+
+On generated JSON-LD documents `tests/python/test_jsonld.py` checks both directions by
+rdflib graph isomorphism. rdflib 7.6.0 starts serialization at IRIs and unreferenced blank
+nodes, so it can omit a disconnected cycle of blank nodes. For that direction only, the
+generator adds links from an IRI to blank subjects before writing. Its JSON-LD writer also
+uses native numbers even with `use_native_types=False`; the comparison uses canonical integers
+and booleans, not padded numerals or doubles. Its reader can flatten an implicit `@graph`
+container into the default graph. On the W3C VC 2.0 signed university degree example (11)
+it reads the same 14 triples but puts the five proof triples in the default graph. It reads
+the expanded output, which names the graph explicitly, as the same dataset.
 
 The Python tests use [rdflib](https://rdflib.readthedocs.io/) as an independent oracle: graph
-isomorphism with the expected results of every RDF 1.1 Turtle and TriG evaluation test, with
-rdflib's reading of the N-Triples syntax tests, and of randomized graphs written by either
-library or converted without text. Randomized datasets round-trip through snapshots in every format (a property test),
+isomorphism with the expected results of every RDF 1.1 Turtle, TriG and RDF/XML evaluation test,
+with rdflib's reading of the N-Triples syntax tests, and of randomized graphs written by either
+library (including RDF/XML in both directions) or converted without text. Randomized datasets round-trip through snapshots in every RDF 1.2 format (a property test),
 random and corrupted input never panics, and [mutation controls](verification.md#mutation-controls) cover
 RDFC-1.0, stable labels, annotation folding, imports, escaping, language tags, IRI resolution and
 time zones.
@@ -570,3 +768,18 @@ blank nodes and annotations), building the snapshot (stable labels, folding and 
 takes about as long as reading N-Triples or Turtle into quads: 2.4 s for both together on a loaded
 machine. `Snapshot.from_bytes` loads the same snapshot in 0.5 s. See [the
 measurements](performance.md#rdf-interchange-05).
+
+**JSON-LD 1.1.** Median MB/s read / written in five processes on Linux x86-64,
+Intel Xeon Platinum 8573C, CPython 3.13.18, installed release wheels
+([lab run 52387566846](https://github.com/yoichiozaki/chronograph/actions/runs/52387566846),
+`e8025c88`). Each row was checked by dataset isomorphism before timing. The readers had
+the same text in memory with contexts already inserted; the writers had a snapshot,
+quads or a graph. One warm-up and 1–40 calls per cell and process. The context accounts
+for most bytes in the first two inputs. Throughput uses input bytes for reading and each writer's own
+output size, not necessarily the same number of bytes.
+
+| Document | Triples | Chronograph | PyOxigraph 0.5.14 | rdflib 7.6.0 |
+|---|---:|---:|---:|---:|
+| Four schema.org examples | 48 | 20.37 / 52.52 | 22.94 / 129.24 | 11.47 / 7.09 |
+| W3C VC 2.0 university degree (example 4) | 8 | 38.63 / 51.15 | 16.69 / 141.41 | 9.91 / 7.19 |
+| schema.org 30.1, current HTTPS vocabulary | 17,515 | 22.78 / 51.16 | 35.25 / 175.06 | 5.02 / 8.04 |

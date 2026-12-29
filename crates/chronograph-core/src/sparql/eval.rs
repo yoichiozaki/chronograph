@@ -170,7 +170,7 @@ pub(crate) struct Eval<'a> {
     scopes: u64,
     /// The blank nodes of `BNODE(string)`, by the scope of the solution and the string.
     pub(crate) bnode_labels: HashMap<(u64, String), Arc<str>>,
-    /// The regular expressions of `REGEX` and `REPLACE`, compiled once.
+    /// The regular expressions of `REGEX` and `REPLACE` that are compiled.
     pub(crate) patterns: super::regex::Patterns,
 }
 
@@ -539,12 +539,11 @@ impl<'a> Eval<'a> {
         Ok(match agg.func {
             AggFunc::Count => Some(self.integer(values.len() as u64)),
             // "Avg(M) = "0"^^xsd:integer, where Count(M) = 0", and Count leaves out the errors
-            // (sections 18.5.1.2 and 18.5.1.4). Sum does not.
+            // (sections 18.5.1.2 and 18.5.1.4).
             AggFunc::Avg if values.is_empty() => Some(self.integer(0)),
+            // An error is one of the values to add or to concatenate, and the lowest of all.
+            AggFunc::Sum | AggFunc::Avg | AggFunc::Min | AggFunc::GroupConcat if errors > 0 => None,
             AggFunc::Sum | AggFunc::Avg => {
-                if errors > 0 {
-                    return Ok(None);
-                }
                 let mut total = Val::integer(0);
                 for &t in &values {
                     self.store.tick();
@@ -588,8 +587,8 @@ impl<'a> Eval<'a> {
                 let mut parts = Vec::with_capacity(values.len());
                 for &t in &values {
                     self.store.tick();
-                    match self.string_of(t) {
-                        Some(s) => parts.push(s),
+                    match self.string_lit(&Val::Id(t)) {
+                        Some((s, _)) => parts.push(s),
                         None => return Ok(None),
                     }
                 }

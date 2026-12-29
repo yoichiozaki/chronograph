@@ -5,6 +5,8 @@
 //! closure, same-generation and reachability against other oracles, the RDF view of a
 //! multigraph with an OWL 2 RL-like rule set, errors, limits, policies and sharing.
 
+mod common;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -15,6 +17,8 @@ use chronograph_core::{
 };
 use proptest::prelude::*;
 use proptest::test_runner::{Config, RngSeed, TestCaseError, TestRunner};
+
+use common::small_stack;
 
 // ---------------------------------------------------------------------------------------------
 // The oracle: programs as data, rendered to text for the engine and evaluated naively here.
@@ -1169,14 +1173,22 @@ fn run_history(seed: u64, directed: bool, edits: &[Edit]) -> Result<(), String> 
                 let c = pc.at(&s).map_err(|e| ctx(&e.to_string()))?;
                 let jump = root_dynamic.at(&s).map_err(|e| ctx(&e.to_string()))?;
                 let inputs = snapshot_db(&s);
-                for (label, from, idx) in [
-                    ("dynamic update", parent, &d),
-                    ("conservative update", parent, &c),
-                    ("jump from the root", &root, &jump),
+                for (label, from, was, idx) in [
+                    ("dynamic update", parent, pd, &d),
+                    ("conservative update", parent, pc, &c),
+                    ("jump from the root", &root, &root_dynamic, &jump),
                 ] {
                     check(&s, idx, label)?;
                     if idx.mode() == UpdateMode::Rebuild && idx.stats().reason.is_none() {
                         return Err(ctx(&format!("{label}: a rebuild without a reason")));
+                    }
+                    let st = idx.stats();
+                    if st.mode == UpdateMode::Incremental
+                        && was.fact_count() + st.inserted_facts
+                            != idx.fact_count() + st.deleted_facts
+                    {
+                        let (from, to) = (was.fact_count(), idx.fact_count());
+                        return Err(ctx(&format!("{label}: {from} facts to {to} with {st:?}")));
                     }
                     let want = changed_inputs(&p, &snapshot_db(from), &inputs);
                     let got = idx.stats().changed_facts;
@@ -1898,8 +1910,7 @@ fn programs_are_checked_with_positions() {
 
 /// Runs `f` with the stack of the WebAssembly build, 1 MB (here without optimization).
 fn on_a_small_stack(f: impl FnOnce() + Send + 'static) {
-    let thread = std::thread::Builder::new().stack_size(1 << 20).spawn(f);
-    thread.unwrap().join().unwrap();
+    small_stack(1).spawn(f).unwrap().join().unwrap();
 }
 
 #[test]
@@ -1987,6 +1998,19 @@ fn chains_of_any_length_are_evaluated_or_refused() {
     });
 }
 
+#[test]
+fn a_clause_has_at_most_65535_variables() {
+    let clause = |n: usize| {
+        let body: Vec<String> = (0..n).map(|i| format!("X{i} = 0")).collect();
+        format!("r :- {}.", body.join(", "))
+    };
+    assert_eq!(values(&clause(65_535), "r"), vec![Vec::<Term>::new()]);
+    let program = clause(65_536);
+    let (message, position) = syntax_error(&program);
+    assert_eq!(message, "too many variables in one clause");
+    assert_eq!(&program[position..], "X65535 = 0.");
+}
+
 fn values(program: &str, rel: &str) -> Vec<Vec<Term>> {
     let mut g = Graph::directed();
     g.add_nodes(["a", "b"]).unwrap();
@@ -1994,6 +2018,30 @@ fn values(program: &str, rel: &str) -> Vec<Vec<Term>> {
     g.set_node_attr("a", "big", i64::MAX).unwrap();
     g.set_node_attr("b", "big", i64::MAX).unwrap();
     dynamic(&g.commit(""), program).relation(rel).unwrap()
+}
+
+#[test]
+fn the_smallest_integer_has_a_remainder_by_minus_one() {
+    let min = i128::MIN;
+    for (expr, want) in [
+        (format!("{min} % -1"), vec![vec![Term::Int(0)]]),
+        (format!("{min} / -1"), vec![]),
+        (format!("{min} % 0"), vec![]),
+    ] {
+        assert_eq!(values(&format!("r(X) :- X = {expr}."), "r"), want, "{expr}");
+    }
+}
+
+#[test]
+fn a_named_variable_has_a_letter_after_the_underscore() {
+    for name in ["_1", "__", "_1a", "__a"] {
+        let (message, position) = syntax_error(&format!("r({name}) :- {name} = 7."));
+        assert_eq!(position, 2, "{name}: {message}");
+    }
+    assert_eq!(
+        values("r(_a1) :- _a1 = 7, node(_).", "r"),
+        vec![vec![Term::Int(7)]]
+    );
 }
 
 #[test]
@@ -3291,6 +3339,65 @@ fn work_counters_are_exact_on_a_tiny_graph() {
         (1, 3, 0, 0)
     );
     assert_eq!(s.iterations, 1);
+}
+
+#[test]
+fn facts_restored_in_later_rounds_count_as_rederived() {
+    const RULES: &str = "r(\"n0\"). r(X) :- label(X, \"x\"). r(Y) :- r(X), edge(X, Y).";
+    for n in [3u64, 9] {
+        let mut g = Graph::directed();
+        let node = |i: u64| format!("n{i}");
+        for i in 0..n {
+            g.add_node(&node(i)).unwrap();
+        }
+        for i in 1..n {
+            g.add_edge(&node(i - 1), &node(i), 1).unwrap();
+        }
+        g.set_node_attr("n1", "label", "x").unwrap();
+        let before = dynamic(&g.commit(""), RULES);
+        g.remove_node_attr("n1", "label").unwrap();
+        let after = before.at(&g.commit("")).unwrap();
+        assert_eq!(after.relation("r").unwrap(), before.relation("r").unwrap());
+        let s = after.stats();
+        assert_eq!(
+            (
+                s.mode,
+                s.overdeleted_facts,
+                s.rederived_facts,
+                s.deleted_facts,
+                s.inserted_facts
+            ),
+            (UpdateMode::Incremental, n - 1, n - 1, 0, 0)
+        );
+    }
+}
+
+#[test]
+fn the_facts_of_groups_count_in_an_update() {
+    let mut g = Graph::undirected();
+    let mut d = dynamic(&g.commit(""), "r(N) :- N = count : { node(_) }, N > 2.");
+    assert_eq!((d.fact_count(), d.stats().inserted_facts), (0, 0));
+    // The group comes, changes its value, changes it with a fact of `r`, and goes.
+    let steps = [
+        ("a", "", 1, 1, 0),
+        ("b", "", 1, 1, 1),
+        ("c", "", 2, 2, 1),
+        ("", "b c", 1, 1, 2),
+        ("", "a", 0, 0, 1),
+    ];
+    for (add, remove, facts, inserted, deleted) in steps {
+        g.add_nodes(add.split_whitespace()).unwrap();
+        for v in remove.split_whitespace() {
+            g.remove_node(v).unwrap();
+        }
+        d = d.at(&g.commit("")).unwrap();
+        let s = d.stats();
+        assert_eq!(
+            (s.mode, d.fact_count(), s.inserted_facts, s.deleted_facts),
+            (UpdateMode::Incremental, facts, inserted, deleted),
+            "+{add} -{remove}"
+        );
+    }
 }
 
 #[test]

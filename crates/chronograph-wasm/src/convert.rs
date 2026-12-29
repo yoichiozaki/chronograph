@@ -13,9 +13,12 @@
 //! * `{"$map": {...}}`: an attribute map whose only key is itself one of the three tag names.
 
 use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::sync::Arc;
 
-use chronograph_core::{AttrTarget, Attrs, Conflict, Error, ErrorKind, GraphDiff, Value};
+use chronograph_core::{
+    AttrTarget, Attrs, Conflict, Error, ErrorKind, GraphDiff, Resolution, Value,
+};
 
 use crate::json::{Json, obj};
 
@@ -255,6 +258,64 @@ fn conflict_json(c: &Conflict) -> Json {
     }
 }
 
+/// What tells a conflict from the others: these fields of [`conflict_json`], as text.
+fn conflict_name(of: &Json) -> String {
+    let fields = ["kind", "edge", "node", "key"].map(|key| match of {
+        Json::Obj(entries) => {
+            let found = entries.iter().find(|(k, _)| k == key);
+            found.map_or(Json::Null, |(_, value)| value.clone())
+        }
+        _ => Json::Null,
+    });
+    Json::Arr(fields.into()).to_text()
+}
+
+/// Decisions about conflicts, by what each conflict is about.
+pub(crate) struct Decisions(HashMap<String, Resolution>);
+
+impl Decisions {
+    /// Reads a list of conflicts as an error has listed them, each one with `take` (`"ours"` or
+    /// `"theirs"`) or `value` (a weight or the value of an attribute; `null` removes it).
+    pub(crate) fn read(items: &[Json]) -> Result<Decisions, ApiError> {
+        let mut out = HashMap::new();
+        for (i, item) in items.iter().enumerate() {
+            let what = format!("resolve[{i}]");
+            let Json::Obj(entries) = item else {
+                return Err(ApiError::request(format!("{what} must be an object")));
+            };
+            let get = |key: &str| entries.iter().find(|(k, _)| k == key).map(|(_, v)| v);
+            let resolution = match (get("take"), get("value")) {
+                (Some(Json::Str(side)), None) if side == "ours" => Resolution::Ours,
+                (Some(Json::Str(side)), None) if side == "theirs" => Resolution::Theirs,
+                (None, Some(value)) => {
+                    let is_edge = matches!(get("kind"), Some(Json::Str(kind)) if kind == "edge");
+                    match value {
+                        Json::Null if is_edge => Resolution::Weight(None),
+                        value if is_edge => Resolution::Weight(Some(weight(value, &what)?)),
+                        value => Resolution::Value(opt_value_in(value, &what)?),
+                    }
+                }
+                _ => {
+                    return Err(ApiError::request(format!(
+                        "{what} needs \"take\" (\"ours\" or \"theirs\") or \"value\""
+                    )));
+                }
+            };
+            if out.insert(conflict_name(item), resolution).is_some() {
+                return Err(ApiError::request(format!(
+                    "{what} decides about a conflict of an earlier entry"
+                )));
+            }
+        }
+        Ok(Decisions(out))
+    }
+
+    pub(crate) fn about(&self, conflict: &Conflict) -> Resolution {
+        let found = self.0.get(&conflict_name(&conflict_json(conflict)));
+        found.cloned().unwrap_or(Resolution::Unresolved)
+    }
+}
+
 /// An integer: a JSON number inside the safe range, `{"$int": "<decimal>"}` outside it.
 pub(crate) fn int(x: i128) -> Json {
     if (-MAX_SAFE..=MAX_SAFE).contains(&x) {
@@ -341,7 +402,7 @@ pub(crate) fn read_int(j: &Json, what: &str) -> Result<i128, ApiError> {
 }
 
 /// Whether `s` is a canonical decimal integer: optional `-`, no leading zeros, no `-0`.
-fn is_decimal(s: &str) -> bool {
+pub(crate) fn is_decimal(s: &str) -> bool {
     let digits = s.strip_prefix('-').unwrap_or(s);
     !digits.is_empty()
         && digits.bytes().all(|b| b.is_ascii_digit())
@@ -529,6 +590,41 @@ pub(crate) fn dict(j: &Json) -> Option<&[(String, Json)]> {
         None => Some(entries),
         Some(("$map", Json::Obj(inner))) => Some(inner),
         Some(_) => None,
+    }
+}
+
+/// The JSON that `j` stands for, without the tags, to be written into a document that others read (a
+/// context of JSON-LD). Integers keep all their digits; JSON has nothing for NaN and the infinities.
+pub(crate) fn plain_json(j: &Json, what: &str) -> Result<Json, ApiError> {
+    if let Some(entries) = dict(j) {
+        let plain = entries
+            .iter()
+            .map(|(k, v)| Ok((k.clone(), plain_json(v, what)?)))
+            .collect::<Result<_, ApiError>>()?;
+        return Ok(Json::Obj(plain));
+    }
+    match j {
+        Json::Arr(items) => items
+            .iter()
+            .map(|x| plain_json(x, what))
+            .collect::<Result<_, _>>()
+            .map(Json::Arr),
+        Json::Obj(entries) => match tag(entries) {
+            Some(("$int", Json::Str(digits))) if is_decimal(digits) => {
+                Ok(Json::Written(digits.clone()))
+            }
+            Some(("$int", _)) => read_int(j, what).map(Json::Int),
+            Some(("$float", _)) => match read_float(j, what)? {
+                x if x.is_finite() => Ok(Json::Float(x)),
+                x => Err(ApiError::request(format!(
+                    "{what}: {x} is no number of JSON"
+                ))),
+            },
+            _ => Err(ApiError::request(format!(
+                "{what}: $map must hold an object"
+            ))),
+        },
+        other => Ok(other.clone()),
     }
 }
 

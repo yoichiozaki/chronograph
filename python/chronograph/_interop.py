@@ -14,8 +14,14 @@ from itertools import islice
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, TypeVar, cast, runtime_checkable
 
-from chronograph._errors import DuplicateEdgeError, DuplicateNodeError, EdgeExistsError, InvalidValueError
-from chronograph._native import Graph, Snapshot, _draft, _watched
+from chronograph._errors import (
+    ComputationCancelledError,
+    DuplicateEdgeError,
+    DuplicateNodeError,
+    EdgeExistsError,
+    InvalidValueError,
+)
+from chronograph._native import Graph, Snapshot, _arrow_arguments, _draft, _watched
 
 __all__ = ["from_edges", "from_networkx", "load", "save", "to_networkx"]
 
@@ -37,11 +43,15 @@ class _NetworkXGraph(Protocol[_Node_co]):
 
 if TYPE_CHECKING:
     import networkx as nx
+    import numpy as np
 else:
-    # What the annotations mean at run time (typing.get_type_hints): NetworkX is optional, and only
-    # its stubs have generic classes.
+    # What the annotations mean at run time (typing.get_type_hints): NetworkX and NumPy are optional,
+    # and only the stubs of NetworkX have generic classes.
     nx = types.SimpleNamespace(Graph=_NetworkXGraph)
+    np = types.SimpleNamespace(integer={Any: int})
 
+#: What the items of an edge list are.
+_EDGES = "edges must be (u, v) pairs, (u, v, weight) triples or (u, v, weight, attrs) quadruples"
 #: Edges per native batch of the importers (read at each call).
 _CHUNK = 1_000_000
 #: The deepest nesting of lists and maps in an attribute value (the core's ``MAX_VALUE_DEPTH``).
@@ -242,6 +252,22 @@ def _message(message: object) -> str:
     return text
 
 
+def _default_weight(value: Any) -> int:
+    """The weight of edges that have none, which an importer checks before it reads anything, whether
+    an edge needs it or not."""
+    return _arrow_arguments(value, None)[0]
+
+
+def _is_row(item: object) -> bool:
+    """Whether an object has values in an order, as a row of a NumPy array or of a data frame has, and is no text."""
+    kind = type(item)
+    return (
+        hasattr(kind, "__len__")
+        and hasattr(kind, "__getitem__")
+        and not isinstance(item, (str, bytes, bytearray, Mapping))
+    )
+
+
 def _require_snapshot(value: object) -> None:
     """TypeError unless ``value`` is a snapshot: other objects have methods of the same names (an
     ``int`` has ``to_bytes``)."""
@@ -263,52 +289,82 @@ def from_edges(
 
     ``edges`` yields ``(u, v)`` pairs (weight ``default_weight``), ``(u, v, weight)`` triples or
     ``(u, v, weight, attrs)`` quadruples whose ``attrs`` mapping becomes the edge's attributes
-    (``None`` for none; anything else that is not a mapping raises ``TypeError``).
+    (``None`` for none; anything else that is not a mapping raises ``TypeError``). An item can be any
+    sequence, also a row of a NumPy array, but no text, ``set`` or mapping (``TypeError``).
     Every endpoint becomes a node; ``nodes`` adds further (for example isolated) nodes. Node IDs
-    must be strings and weights integers in ``0..=2**64 - 1``. A repeated edge raises
+    must be strings and weights integers in ``0..=2**64 - 1``, ``default_weight`` even if no edge
+    uses it. A repeated edge raises
     :class:`~chronograph.DuplicateEdgeError` (for undirected graphs in either orientation), unless
     ``multigraph=True``: then every item becomes a parallel edge with an automatic key.
 
     The input is read once and imported as it is read, in chunks of at most 1,000,000 items
     (with the nodes they introduce), so a generator can stream a large edge list: only one chunk
     is staged at a time. Each ``attrs`` mapping is copied when its item is read, so a generator
-    may reuse one mapping (and the lists or mappings inside it) for every item. An error stops
-    the import and discards what it added: no snapshot is created.
+    may reuse one mapping (and the lists or mappings inside it) for every item. The first item that
+    is wrong stops the import with its error, which discards what was added: no snapshot is created.
 
     Example::
 
         snap = cg.from_edges([("a", "b", 2), ("b", "c")], directed=False, message="import")
     """
     graph = _draft(directed, multigraph)
-    message = _message(message)
+    message, default_weight = _message(message), _default_weight(default_weight)
     size = _CHUNK
     known: set[str] = set()
     # The staged chunk: the nodes it introduces, its edges (multigraphs: with their attributes, the
-    # keys being automatic) and the attributes of a simple graph's edges.
+    # keys being automatic) and the attributes of a simple graph's edges, by their positions.
     new_nodes: list[str] = []
     staged: list[tuple[Any, ...]] = []
-    attributes: dict[tuple[Any, Any], Any] = {}
+    attributes: dict[int, Any] = {}
 
     def note(node: Any) -> None:
         if isinstance(node, str) and node not in known:
             known.add(node)
             new_nodes.append(node)
 
+    def add_one_by_one(added: bool) -> None:
+        """Raises the error of the first staged item that is wrong. Only attributes can be, if the edges are
+        ``added``."""
+        for i, (u, v, *rest) in enumerate(_watched(staged)):
+            if added:
+                if i in attributes:
+                    graph.set_edge_attributes({(u, v): attributes[i]})
+                continue
+            for node in (u, v):
+                if isinstance(node, str) and not graph.has_node(node):
+                    graph.add_node(node)
+            if multigraph:
+                graph.add_parallel_edge(u, v, *rest[1:])
+            else:
+                graph.add_edge(u, v, rest[0], attributes.get(i))
+
     def flush() -> None:
-        if new_nodes:
-            graph.add_nodes(new_nodes)
-            new_nodes.clear()
-        if multigraph and staged:
-            graph.add_parallel_edges(cast("list[tuple[str, str, None, int, Any]]", staged))
-        elif staged:
-            try:
+        added = False
+        error: Exception | None = None
+        try:
+            if new_nodes:
+                graph.add_nodes(new_nodes)
+            if multigraph and staged:
+                graph.add_parallel_edges(cast("list[tuple[str, str, None, int, Any]]", staged))
+            elif staged:
                 graph.add_edges(cast("list[tuple[str, str, int]]", staged))
+                added = True
+                if attributes:
+                    graph.set_edge_attributes({staged[i][:2]: attrs for i, attrs in attributes.items()})
+        except (ComputationCancelledError, MemoryError):
+            raise
+        except Exception as exc:
+            error = exc
+        if error is not None:
+            try:
+                # A batch checks nodes, edges and attributes one after the other, not item by item.
+                add_one_by_one(added)
             except EdgeExistsError as exc:
                 raise _repeated(exc) from None
-            if attributes:
-                graph.set_edge_attributes(attributes)
-                attributes.clear()
+            raise error
+        new_nodes.clear()
         staged.clear()
+        attributes.clear()
 
     for node in _watched(nodes):
         if not isinstance(node, str):
@@ -316,31 +372,35 @@ def from_edges(
         note(_exact_id(node))
         if len(new_nodes) >= size:
             flush()
+    flush()
     for edge in _watched(edges):
         attrs: Any = None
-        if len(edge) == 2:
-            u, v = edge
-            w: Any = default_weight
-        elif len(edge) == 3:
-            u, v, w = edge
-        elif len(edge) == 4:
-            u, v, w, attrs = edge
-            if attrs is not None:
-                attrs = _captured_attrs(attrs)
-        else:
-            raise TypeError(
-                f"edges must be (u, v) pairs, (u, v, weight) triples or (u, v, weight, attrs) "
-                f"quadruples, got length {len(edge)}"
-            )
+        try:
+            if not isinstance(edge, (tuple, list)) and not _is_row(edge):
+                raise TypeError(f"{_EDGES}, got {type(edge).__name__}")
+            if len(edge) == 2:
+                u, v = edge
+                w: Any = default_weight
+            elif len(edge) == 3:
+                u, v, w = edge
+            elif len(edge) == 4:
+                u, v, w, attrs = edge
+                if attrs is not None:
+                    attrs = _captured_attrs(attrs)
+            else:
+                raise TypeError(f"{_EDGES}, got length {len(edge)}")
+        except Exception:
+            flush()  # an earlier item that is wrong comes first
+            raise
         u, v = _exact_id(u), _exact_id(v)
         note(u)
         note(v)
         if multigraph:
             staged.append((u, v, None, w, attrs))
         else:
-            staged.append((u, v, w))
             if attrs is not None:
-                attributes[(u, v)] = attrs
+                attributes[len(staged)] = attrs
+            staged.append((u, v, w))
         if len(staged) >= size:
             flush()
     flush()
@@ -351,7 +411,7 @@ def from_networkx(
     graph: nx.Graph[_Node],
     *,
     weight: str | None = "weight",
-    default_weight: int = 1,
+    default_weight: int | np.integer[Any] = 1,
     node_id: Callable[[_Node], str] | None = None,
     attributes: bool = False,
     message: str = "",
@@ -360,7 +420,8 @@ def from_networkx(
 
     Edge weights are read from the ``weight`` attribute (``default_weight`` where it is absent;
     ``weight=None`` ignores it and uses ``default_weight`` for every edge) and must be integers in
-    ``0..=2**64 - 1`` (NumPy integers are converted, whichever of the two supplies the weight).
+    ``0..=2**64 - 1`` (NumPy integers are converted, whichever of the two supplies the weight),
+    ``default_weight`` even if no edge uses it.
     Node IDs must be strings unless ``node_id`` maps each node of ``graph`` to a unique string
     (for example ``node_id=str``, or a function of the graph's node type).
     With ``attributes=True`` every other node and edge attribute is copied too: keys must be
@@ -375,7 +436,7 @@ def from_networkx(
     weight, attributes = _text_or_none("weight", weight), _switch("attributes", attributes)
     if not (node_id is None or callable(node_id)):
         raise TypeError(f"node_id must be callable, not {type(node_id).__name__}")
-    message = _message(message)
+    message, default = _message(message), _default_weight(_plain(default_weight))
     convert: Callable[[_Node], Any] = node_id if node_id is not None else (lambda node: node)
     ids: dict[_Node, Any] = {}
     seen: dict[Any, _Node] = {}
@@ -402,7 +463,7 @@ def from_networkx(
 
         def parallel() -> Iterator[tuple[Any, Any, str, Any, dict[str, Any] | None]]:
             for u, v, key, data in graph.edges(keys=True, data=True):  # type: ignore[call-overload, unused-ignore]
-                w = _plain(default_weight if weight is None else data.get(weight, default_weight))
+                w = default if weight is None else _plain(data.get(weight, default))
                 yield ids[u], ids[v], str(key), w, _imported_attrs(data, weight) if attributes else None
 
         # The native batches read the generator themselves, so that whichever problem comes first
@@ -414,7 +475,7 @@ def from_networkx(
 
     def triples() -> Iterable[tuple[Any, Any, Any]]:
         for u, v, data in _watched(graph.edges(data=True)):
-            w = _plain(default_weight if weight is None else data.get(weight, default_weight))
+            w = default if weight is None else _plain(data.get(weight, default))
             yield (ids[u], ids[v], w)
 
     for chunk in _chunks(triples()):

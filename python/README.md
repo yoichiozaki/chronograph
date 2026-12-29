@@ -69,21 +69,27 @@ assert links.rows == (("Osaka", 4), ("Tokyo", 6))
 The baseline stays as it is, and so does every other version. The
 [recipes](https://yoichiozaki.github.io/chronograph/docs/recipes.html) and the
 [Python guide](https://yoichiozaki.github.io/chronograph/docs/python-api.html) go on from here.
+[Compared with other tools](https://yoichiozaki.github.io/chronograph/docs/alternatives.html) shows how the
+same jobs are done with NetworkX, igraph, NetworKit, SciPy, Git, rdflib, Oxigraph and others, what is hard about
+that, what you gain here, and when to take the other tool.
 
 ## What you get
 
 - **Versions**: [diffs and three-way merges](https://yoichiozaki.github.io/chronograph/docs/semantics.html)
-  that report every conflict, time travel, `rebase`, `amend` and `revert`, multigraphs, typed attributes,
+  that report every conflict or settle it by your rule, time travel, `rebase`, `amend` and `revert`, multigraphs,
+  typed attributes,
   and [repositories](https://yoichiozaki.github.io/chronograph/docs/semantics.html#repositories) with
   content-addressed commits that processes and machines share.
 - **Incremental indexes**: shortest paths, connectivity, strong components, triangles, core numbers,
   maximum flow, minimum spanning forests, dominator trees and PageRank
   ([how they work](https://yoichiozaki.github.io/chronograph/docs/algorithms.html)).
 - **Queries**: a subset of [openCypher](https://yoichiozaki.github.io/chronograph/docs/query.html) with
-  updates, [standing queries](https://yoichiozaki.github.io/chronograph/docs/standing-queries.html),
-  [Datalog](https://yoichiozaki.github.io/chronograph/docs/datalog.html) and
-  [SPARQL](https://yoichiozaki.github.io/chronograph/docs/sparql.html) (1.1, with the triple terms of 1.2).
-- **Knowledge graphs**: [RDF 1.2](https://yoichiozaki.github.io/chronograph/docs/rdf.html),
+  updates, [SPARQL](https://yoichiozaki.github.io/chronograph/docs/sparql.html) (1.1, with the triple terms of 1.2)
+  and [Datalog](https://yoichiozaki.github.io/chronograph/docs/datalog.html);
+  [standing queries](https://yoichiozaki.github.io/chronograph/docs/standing-queries.html) that stay up to date, and
+  the history of what a query has returned.
+- **Knowledge graphs**: [RDF 1.2](https://yoichiozaki.github.io/chronograph/docs/rdf.html) in Turtle, TriG,
+  N-Triples, N-Quads, RDF/XML and JSON-LD, [diffs and merges in Git](https://yoichiozaki.github.io/chronograph/docs/git.html),
   [RDFS and OWL 2 RL reasoning, ontology alignment and repair](https://yoichiozaki.github.io/chronograph/docs/ontology.html)
   and [SHACL](https://yoichiozaki.github.io/chronograph/docs/shacl.html) validation.
 - **[More than 300 algorithms](https://yoichiozaki.github.io/chronograph/docs/library.html)** in the
@@ -92,7 +98,7 @@ The baseline stays as it is, and so does every other version. The
   verified certificates.
 - **Conversions** from and to NetworkX, rdflib and
   [data frames](https://yoichiozaki.github.io/chronograph/docs/semantics.html#arrow-tables)
-  (PyArrow, Polars, pandas, DuckDB).
+  (PyArrow, Polars, pandas, DuckDB), and arrays for SciPy, igraph, rustworkx and NetworKit.
 - **Python**: type stubs, exceptions that are also the built-in ones, the GIL released during native work,
   workspaces that threads can share, and calls that Ctrl+C or a time limit stops without a trace.
 

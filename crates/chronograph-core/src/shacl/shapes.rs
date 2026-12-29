@@ -991,12 +991,18 @@ impl<'g> Compiler<'g> {
             Some(f) => string(node, FLAGS, &f)?,
             None => String::new(),
         };
-        for p in g.objects(node, PATTERN) {
-            let pattern = string(node, PATTERN, &p)?;
-            let re = Regex::new(&pattern, &flags).map_err(|e| match e {
+        let compile = |pattern: &str| {
+            Regex::new(pattern, &flags).map_err(|e| match e {
                 Error::InvalidArgument(why) => invalid(node, why),
                 other => other,
-            })?;
+            })
+        };
+        let patterns = g.objects(node, PATTERN);
+        if patterns.is_empty() && !flags.is_empty() {
+            compile("")?;
+        }
+        for p in patterns {
+            let re = compile(&string(node, PATTERN, &p)?)?;
             out.push(Constraint::Pattern(Arc::new(re)));
         }
         for list in g.objects(node, LANGUAGE_IN) {

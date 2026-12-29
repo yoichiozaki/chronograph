@@ -261,14 +261,16 @@ returns the same content as the root of a history of its own, in `O(1)` and shar
 History is append-only: corrections create new commits and leave the original versions as they
 were, so the uncorrected and the corrected history can be compared with `diff`. For versions that hold
 RDF, pass `implied_nodes=True` to each of the three ([nodes implied by their
-edges](#nodes-implied-by-their-edges)).
+edges](#nodes-implied-by-their-edges)). `resolve` [settles](#settling-conflicts) what would be a conflict.
 
 - `rebase(snapshot, onto)` replays the commits of `snapshot` that `onto` does not contain on top of
   `onto`, oldest first: those after the lowest common ancestor of the two, without the ones that
   `onto` has got through a [merge](#changes-and-merges). Each commit's own changes are applied with
   the three-way rule of `apply_diff` and committed with the original message and timestamp. A merge
   is made again, with the same merged version: it brings what the new base does not have of that
-  version yet. The call returns the new tip (`onto` itself when there is nothing to replay).
+  version yet, and decides [as it did](#settling-conflicts). Commits that this version knows are
+  nothing new for it when they are replayed. The call returns the new tip (`onto` itself when there
+  is nothing to replay).
   `ReplayConflictError` (a `MergeConflictError` with `.version_id` and `.conflicts`) names the first
   commit that does not apply; `InvalidValueError` if a replayed timestamp would precede the new base.
 - `amend(snapshot, version_id, changes, message="amend")` corrects an earlier version (the root
@@ -348,11 +350,14 @@ scanning graphs (without a common ancestor, by comparing the contents); see
 
 `diff_by_content(old, new)` compares the contents of any two snapshots of the same graph kind,
 even from different lineages (for example a snapshot and its reloaded copy): it sorts their node
-IDs and merges the sorted node, edge and attribute lists, in `O(n log n + m)` plus the size of
-the attributes it compares. Within one lineage it equals `diff(old, new)`;
+IDs and merges the sorted node and edge lists in `O(n log n + m)`. If either snapshot has
+attributes, add `O(m log(d + 1))` for edge attribute lookups (`d` is the maximum degree)
+and the size of the attributes compared. Within one lineage it equals `diff(old, new)`;
 `GraphKindError` if one graph is directed and the other is not.
 
 ## Changes and merges
+
+(What these rules spare one: [six merges](alternatives.md#merges), done with other tools as well.)
 
 A `Diff` is also a **change set**. `Diff(added_nodes=…, removed_nodes=…, added_edges=…,
 removed_edges=…, weight_changes=…, node_attr_changes=…, edge_attr_changes=…)` builds one from
@@ -386,13 +391,19 @@ Change sets form an algebra over their *before* and *after* values, that is over
 transitions:
 
 - `d.inverse()` swaps them, and `diff(a, b).inverse() == diff(b, a)`.
-- `a.then(b, *, directed)` is the single transition equivalent to `a` followed by `b`. Wherever
+- `a.then(b, *, directed, multigraph=False)` is the single transition equivalent to `a` followed by `b`. Wherever
   both touch the same node, edge or attribute, `b` must start from the value `a` ends with
   (otherwise `InvalidValueError` names the element); entries that end where they started cancel.
   `directed` states how edges are keyed (`(v, u)` is the edge `(u, v)` when undirected).
   `diff(a, b).then(diff(b, c), directed=…) == diff(a, c)`, and whenever both
   `x.then(y).then(z)` and `x.then(y.then(z))` are defined they are equal. A cancelled entry no
   longer constrains what follows it, so the first can be defined when the second is not.
+- By default, multigraph changes must include all projected edge changes, as `diff` does.
+  If either input may omit them, use `multigraph=True` (Rust: `then_multigraph`) throughout
+  the composition. Each listed edge change must accompany a parallel-edge record change for
+  that pair. This mode composes the records and omits all projected edges from the result:
+  applying it recomputes them. The result therefore agrees with the direct diff on application,
+  not necessarily as a list of entries.
 
 These identities hold for applications that start from every entry's *before* value, such as
 `diff(a, b)` applied to `a`: then applying `d` and then `d.inverse()` restores the starting
@@ -557,7 +568,101 @@ stays, and one that `theirs` has kept without its last edge goes with that edge.
 `rebase`, `amend` and `publish` make merges again. A merge that comes out as it is only with implied
 nodes is made again like that, also without the option: what was no conflict does not become one
 afterwards. A repository does not need to know. When it loads a merge, it finds out what gives the same
-content, and commit IDs do not depend on the option.
+content, and commit IDs do not depend on the option. (A merge for which a
+[rule](#settling-conflicts) has kept every node that is in use has such a content, too, and is made again
+like that.)
+
+### Settling conflicts
+
+Everything that applies the three-way rule takes `resolve=`, too. Without it, a conflict fails the call.
+With it, conflicts are settled, and all the rest is merged as before:
+
+- `"ours"`: what is there already wins. That is the version that a merge goes into, the workspace of
+  `apply_diff`, the new base on which `rebase`, `amend` and `publish` replay commits, and for `revert` what
+  has changed since.
+- `"theirs"`: the change wins, that is the merged version, the change set, the replayed commit or the undoing.
+- A function: it gets every `Conflict` and returns `"ours"`, `"theirs"`, `conflict.settle(value)` with
+  another weight or attribute (`None`: without the edge or the attribute), or `None`, which leaves the
+  conflict as it is. The call then fails with what is left. If the function raises, the call ends with its
+  exception. In both cases nothing has changed, and a ref stays where it was.
+
+(In Rust, the functions with `_with` at the end take `MergeOptions` with a `Resolution` or a function; in
+[WebAssembly](wasm.md#operations), the requests take the field `resolve`: a side, or a list of the
+conflicts that the error had, each with its decision.)
+
+```python
+import chronograph as cg
+
+g = cg.Graph(directed=True)
+g.add_node("depot")
+g.add_node("shop", {"price": 10})
+g.add_edge("depot", "shop", 5)
+base = g.commit("base")
+left, right, closed = base.branch(), base.branch(), base.branch()
+left.set_weight("depot", "shop", 7)
+left.update_node_attrs("shop", {"price": 12, "phone": "555"})
+right.set_weight("depot", "shop", 4)
+right.set_node_attr("shop", "price", 9)
+closed.remove_node("shop")
+left, right, closed = left.commit("left"), right.commit("right"), closed.commit("closed")
+
+ours = cg.merge(left, right, resolve="ours")
+assert ours.weight("depot", "shop") == 7
+assert ours.node_attrs("shop") == {"price": 12, "phone": "555"}
+
+def rule(conflict):
+    if conflict.kind == "edge":
+        return conflict.settle(max(conflict.ours, conflict.theirs))      # the longer estimate
+    return "theirs" if conflict.key == "price" else None                 # and nothing else
+
+merged = cg.merge(left, right, resolve=rule)
+assert merged.weight("depot", "shop") == 7 and merged.node_attr("shop", "price") == 9
+assert cg.merge(right, merged).content_digest() == merged.content_digest()   # decided once
+
+assert cg.merge(left, closed, resolve="ours").content_digest() == left.content_digest()
+assert cg.merge(left, closed, resolve="theirs").nodes() == ["depot"]
+```
+
+A weight, an attribute or a parallel edge that both sides have changed gets the value of the winner. Each
+attribute is a conflict of its own, so the winner's other changes and the loser's both stay. A conflict can
+also be about whether something is there, because one side has removed what the other one has changed or
+linked to. Nothing tells whether an edge went for its own sake or with its node, so the **removal as a
+whole** wins or loses:
+
+- If it wins, everything that the other side has made of the element goes, too: the attributes, and the
+  edges at a node.
+- If it loses, the element is there as the other side has it: with its attributes, and a node with those of
+  its edges whose other end is there. (A change set for `apply_diff` knows only its own changes: it brings
+  back what these say, and an edge whose weight it does not name stays a conflict.)
+- An element with several conflicts is there as soon as one of them is decided like that. The others then
+  count for the attribute or the edges that they are about.
+- For RDF, with `implied_nodes=True`, the winner has said everything about the triple: whether it is
+  asserted, and all of its annotations. (A change set says that only of the annotations that it names.)
+
+So `merge(a, b, resolve="ours")` has the content of `merge(b, a, resolve="theirs")`.
+
+The merge that comes out is a commit like any other, and what it has decided stays decided. The next merge of
+the two branches begins after it, and loading it asks nothing. When `rebase`, `amend` or `publish` make it
+again, a decision holds wherever both sides have what they had: the version on which the merge is made now,
+and the merged version with what the new base has made of it since. So nobody is asked twice, also where the
+commits before the merge meet what it has merged, and what the new base has taken back does not return. (In
+RDF, that goes for each annotation of a triple, unless the merge has had a conflict about the triple: then it
+goes for the triple as a whole.)
+
+```python
+later = right.branch()
+later.add_node("kiosk")
+later = later.commit("a kiosk")
+both = cg.merge(left, later, resolve="ours")                   # 7 or 4? It stays 7
+undone = cg.revert(later, later.version_id)                    # no kiosk after all
+
+moved = cg.rebase(both, undone)                                # asks nothing
+assert moved.weight("depot", "shop") == 7 and not moved.has_node("kiosk")
+```
+
+A value that neither side had is a change of the merge itself, and it is made again like the change of a
+commit. Everything else is a new conflict, for `resolve` or for the caller. The answer counts more than an
+older decision about the same thing, and it is about what the conflict names and nothing else.
 
 ## Traversals, shortest paths and structure
 
@@ -668,10 +773,11 @@ of guessing between weak and strong connectivity.
   `Paths.at`. Weights never matter.
 - Conservative: any node or edge removal on the way rebuilds with a reason.
 - Dynamic: a removed edge keeps the update incremental if its endpoints are still connected in the
-  target (verified by a bounded search from both of them, which always continues on the side that
-  has read less, so removing an edge at a hub is no dearer than at its other end), and a removed
-  node does if it was isolated in the previous version (no edge to another node; a self-loop does
-  not count). A removal that disconnects a component, a removed node with an edge to another node,
+  target (verified by a bounded search from both endpoints). The search expands one node on the
+  side that would have read fewer entries after expanding its next node, breaking ties in favor
+  of the smaller endpoint ID. A node removal stays incremental if the node was isolated in
+  the previous version (no edge to another node; a self-loop does not count).
+  A removal that disconnects a component, a removed node with an edge to another node,
   or searches that exceed their [work budget](#work-budgets) rebuild with a reason.
 
 ### Analytics indexes
@@ -714,8 +820,9 @@ fresh build's and are not exposed.
   `clustering(node)` = `2t / (d (d - 1))` with `d` the number of neighbors other than the node
   itself (`0.0` when `d < 2`), `average_clustering()` (mean over all nodes, `0.0` without nodes)
   and `transitivity()` (three times the triangles divided by the connected triples, `0.0` without
-  triples). Self-loops and weights are ignored. Insertions are incremental under both policies and
-  removals under `"dynamic"`; an update whose adjacency scans exceed its
+  triples). Self-loops and weights do not affect these results. A loop counts once in the degree
+  used to orient edges during a build, so it can change the work. Insertions are incremental
+  under both policies and removals under `"dynamic"`; an update whose adjacency scans exceed its
   [work budget](#work-budgets) rebuilds with a reason.
 - **`CoreNumbers`** (undirected graphs): the core number of a node is the largest `k` such that it
   belongs to a subgraph in which every node has at least `k` neighbors (self-loops and weights
@@ -810,6 +917,14 @@ fresh build's and are not exposed.
   every `at` a rebuild with the reason). An update raises an error exactly when `query` does on
   the target.
   An update whose work exceeds its [work budget](#work-budgets) rebuilds with a reason.
+- **`sparql.StandingQuery`** (`sparql.standing_query`, directed multigraphs; see
+  [standing SPARQL queries](sparql.md#standing-queries)) holds the result of a `SELECT` or
+  `ASK`. It agrees with `sparql.query` on every version, including row order, ties, pages
+  and errors. It maintains occurrences and joins in persistent trees, revisits changed groups
+  and invalidates the reads of correlated `EXISTS` expressions. Conservative maintains insertions;
+  dynamic also maintains removals. The same lineage and descendant rules apply. A move that
+  exceeds its [budget](#work-budgets) rebuilds. A query without an incremental plan (for example
+  a path with `+` or a call to `RAND`) rebuilds with a reason on every move.
 - **`shacl.Validator`** (`shacl.validator(data, shapes, *, policy="conservative", graph=None)`,
   directed multigraphs holding RDF; `GraphKindError` otherwise; see [SHACL](shacl.md)) holds the
   SHACL validation of the data graph (the default graph, a named graph or a union of
@@ -832,8 +947,9 @@ fresh build's and are not exposed.
 
 #### Work budgets
 
-Bounded searches and scans count adjacency entries: every edge has two, one in the list of each
-endpoint if undirected, one in the tail's outgoing and one in the head's incoming list if directed.
+Bounded searches and scans count adjacency entries. An undirected edge has one per distinct
+endpoint (one in total for a loop). A directed edge has one in the tail's outgoing list and
+one in the head's incoming list, even for a loop.
 The budgets are computed from the target version, `n` being its number of nodes and `m` its number
 of edges. One update rebuilds with a reason as soon as its work would exceed:
 
@@ -841,14 +957,15 @@ of edges. One update rebuilds with a reason as soon as its work would exceed:
 |---|---|---|
 | `Components` (dynamic) | entries examined by all reconnection searches | `max(1024, ⌊(n + m) / 4⌋)` |
 | `StrongComponents` | entries examined by the ordered searches of inserted arcs (including the checks for a source or sink end); separately, by the certificate repairs and bypass searches of removed arcs | `max(1024, ⌊(n + m) / 4⌋)` each |
-| `StrongComponents` (one inserted arc whose label interval spans at least a quarter of the labels in use) | entries examined by that arc's ordered searches | `max(1024, ⌊(n + m) / 64⌋)`, within the budget above |
-| `Triangles` | entries scanned | `max(4096, 2 (n + 2m))` |
+| `StrongComponents` (one inserted arc whose label interval spans at least a quarter of the labels in use) | entries examined by that arc's ordered searches (including the checks for a source or sink end) | `max(1024, ⌊(n + m) / 64⌋)`, within the budget above |
+| `Triangles` | entries scanned (the shorter list of each changed edge) | `max(4096, 2 (n + 2m))` |
 | `CoreNumbers` | entries scanned plus k-order positions reassigned | `max(4096, n + 2m)` |
 | `MaxFlow` (dynamic repairs) | entries examined by the rerouting searches | `max(4096, 4 (n + 2m))` |
-| `MaxFlow` (previous flow 0) | entries examined by the search from the new residual arcs leaving the old source side | `max(4096, ⌊s · m / (2n)⌋)`: an eighth of a level search over the old source side (`s` nodes) |
-| `SpanningForest` | entries read by the cut rule plus parent links read or rewritten by path searches and re-rootings | `max(4096, n + 2m)` |
-| `Dominators` | entries examined (depth-based searches, searches for newly reachable nodes, subtree enumerations and local Lengauer–Tarjan runs) plus nodes written | `max(4096, ⌊(n + 2m) / 4⌋)` |
+| `MaxFlow` (previous flow 0) | entries examined by the search from the new residual arcs leaving the old source side | `max(4096, ⌊s · m / (2n)⌋)`: from the average degree, an estimated eighth of a level search over the old source side (`s` nodes). It does not follow the actual size of the next search: see [maximum flow](algorithms.md#maximum-flow-and-minimum-cut-incremental) |
+| `SpanningForest` | entries read by the cut rule plus parent links read by path searches and re-rootings and links that re-rootings reverse. Setting the link of one node to cut, hang up or reweight an edge is not counted: at most two such writes per changed edge | `max(4096, n + 2m)` |
+| `Dominators` | entries examined (depth-based searches, searches for newly reachable nodes, subtree enumerations and local Lengauer–Tarjan runs) plus nodes written (a recomputed node whose entry stays the same is not) | `max(4096, ⌊(n + 2m) / 4⌋)` |
 | `StandingQuery` | candidate nodes and edges examined by the delta queries in both versions (prefix searches and the query's own search), plus seeds | `max(4096, w)`, with `w` the work of the last full evaluation in the standing query's history |
+| `sparql.StandingQuery` | scan entries, triple candidates, pair comparisons, operator visits and occurrences emitted ([details](sparql.md#what-an-update-does)) | `max(4096, w)`, with `w` the work of the last full evaluation |
 | `shacl.Validator` | adjacency entries (or facts of a reasoner) examined by the search for the pairs to validate again, plus its steps; validating them has no budget, since a full validation validates them as well | `max(4096, ⌊w · f / (2 f₀)⌋)`: half of a full validation of the version that the update starts from, which has `f` (shape, focus node) pairs, with `w` the work of the last full validation (build or rebuild) in the validator's history and `f₀` its pairs, both with those pairs that updates added since, as long as the version has more of them than `f₀` |
 
 Because of the floors, work below 1,024 (or 4,096) entries never exhausts a budget, however small
@@ -926,6 +1043,7 @@ which only `new` has, and `removed`, which only `old` has:
 |---|---|
 | `Datalog` | the facts, `{relation: facts}` with an entry for every relation that the program defines |
 | `StandingQuery` | the rows, a multiset difference ([standing queries](standing-queries.md#change-feeds-and-timelines)) |
+| `sparql.StandingQuery` | the solution pages as multisets of RDF node IDs; for `ASK`, one empty row for true and none for false ([standing SPARQL](sparql.md#standing-queries)) |
 | `shacl.Validator` | the validation results, a multiset difference: violations that are new and violations that are resolved |
 | `ontology.Reasoner` | the entailed `triples`, the `unsatisfiable_classes` and the `inconsistencies` |
 
@@ -939,7 +1057,7 @@ which only `new` has, and `removed`, which only `old` has:
 - The cost is that of the parts the two indexes do not share: the blocks and tree nodes that the
   updates between them rewrote, or everything if one of them was built anew. `Components` and
   `StrongComponents` also read the smaller one of the two components that a listed node was and is in,
-  and `StandingQuery` reads both results unless `at` made one of the two from the other.
+  and standing queries in both languages read both results unless `at` made one of the two from the other.
 - `PageRankIndex` has no `diff`. Its scores are approximations within `error_bound`, and an update
   moves nearly all of them, so a list of the scores that differ would not say what changed.
 
@@ -970,18 +1088,19 @@ keeps nodes in the order in which the lineage first saw their IDs: `copied_block
 | `changed_labels` | Distinct nodes whose label was written or invalidated (SSSP). |
 | `seed_checks` | Changed arcs examined as improvement seeds (SSSP). |
 | `heap_pushes`, `heap_pops` | Priority-queue operations; pops include stale entries (SSSP). |
-| `copied_blocks` | Persistent-trie nodes (labels, union-find entries, certificates and boundary lists, per-node counts, the k-order and its table of levels, flows, cut sets, forest links, dominator-tree entries) newly allocated by an incremental update: copies of shared nodes and new nodes, a grown root included; every other block is shared with the previous index. 0 for builds and rebuilds. For a densified SSSP update: the label-trie nodes of its result (working copies made before the switch to the dense array are dropped and not counted). |
+| `copied_blocks` | Persistent-trie nodes (labels, union-find entries, certificates and boundary lists, per-node counts, the k-order and its table of levels, flows, cut sets, forest links, dominator-tree entries) newly allocated by an incremental update: copies of shared nodes and new nodes, a grown root included. 0 for builds and rebuilds. Sparse SSSP counts even allocations later discarded when a block is pruned or shared again. Densified SSSP counts only allocations for the result, not working copies made before the switch to the dense array. |
 | `invalidated_labels`, `densified` | SSSP, dynamic policy: labels invalidated by removed or more expensive arcs. SSSP, both policies: whether the update reached `max(256, bound / 16)` label writes (repeated writes of a label included; `bound` is the length of a dense array, a slot for every ID that the lineage knew when the version's history got its newest one) and finished on such an array in the loop of a fresh build. It is still an incremental update (it starts from the previous labels and settles only the labels that improve or were invalidated), and results are identical either way. |
 | `added_nodes`, `removed_nodes`, `verified_removals`, `unions`, `find_steps` | Connectivity: singleton components added and removed, removed edges verified to keep their endpoints connected, successful unions, parent links followed. |
-| `ordered_insertions`, `searched_insertions`, `merged_components`, `relabelled_components`, `recomputed_components` | Strong components: inserted arcs that respected the topological order, and those against it (reordered by searches, or by moving a source or sink end), components absorbed by cycles, components whose topological label moved, components recomputed after removals (also `added_nodes`, `removed_nodes`, `verified_removals` — removed arcs shown to keep their component strongly connected, by its certificate or a bypass search —, `tree_repairs` — removed certificate-tree arcs replaced by another arc, one per tree —, `find_steps`). |
+| `ordered_insertions`, `searched_insertions`, `merged_components`, `relabelled_components`, `recomputed_components` | Strong components: inserted arcs that respected the topological order, and those against it (reordered by searches, or by moving a source or sink end), components absorbed by cycles, components whose topological label moved (not those that only gave up a part of their label interval), components recomputed after removals (also `added_nodes`, `removed_nodes`, `verified_removals` — removed arcs shown to keep their component strongly connected, by its certificate or a bypass search —, `tree_repairs` — removed certificate-tree arcs replaced by another arc, one per tree —, `find_steps`). |
 | `inserted_edges`, `removed_edges`, `changed_triangles`, `changed_nodes` | Triangles: edges processed, triangles created or destroyed, nodes whose count changed. |
 | `candidates`, `promoted`, `demoted`, `relabeled_nodes` | Core numbers: nodes that became candidates for a higher core number, core numbers raised and lowered by one, k-order positions reassigned. |
 | `phases`, `augmenting_paths`, `repaired_pairs`, `reused_cut` | Max flow: Dinic phases (including the one proving maximality), augmenting and rerouting paths, node pairs whose flow exceeded a reduced capacity, whether the previous cut was reused. |
-| `tree_steps`, `inserted_edges`, `removed_edges`, `swapped_edges`, `reconnected_edges` | Spanning forest: parent links read by path searches and re-rootings plus links rewritten (0 for builds), edges offered by the cycle rule (inserted edges and cheaper non-forest edges), forest edges cut by the cut rule (dynamic), offered edges that replaced the heaviest edge of their path, cuts reconnected by a crossing edge. `scanned_edges` counts the entries the cut rule read (and every entry for builds). |
-| `searched_insertions`, `affected_nodes`, `moved_nodes`, `reached_nodes`, `recomputed_regions`, `recomputed_nodes`, `lost_nodes` | Dominator trees: inserted arcs (or heads of arcs leaving newly reachable nodes) that needed a depth-based search, nodes whose immediate dominator those searches changed, nodes whose depth they changed (the subtrees of the affected nodes; both counted per search), nodes that became reachable, subtrees recomputed after removals and their nodes, nodes that became unreachable (removed nodes not included). |
+| `tree_steps`, `inserted_edges`, `removed_edges`, `swapped_edges`, `reconnected_edges` | Spanning forest: parent links read by path searches and re-rootings plus links that re-rootings reversed (0 for builds; the link that hangs a tree below its new parent is not counted), edges offered by the cycle rule (inserted edges and cheaper non-forest edges), forest edges cut by the cut rule (dynamic), offered edges that replaced the heaviest edge of their path, cuts reconnected by a crossing edge. `scanned_edges` counts the entries the cut rule read (and every entry for builds). |
+| `searched_insertions`, `affected_nodes`, `moved_nodes`, `reached_nodes`, `recomputed_regions`, `recomputed_nodes`, `lost_nodes` | Dominator trees: inserted arcs (or heads of arcs leaving newly reachable nodes) that needed a depth-based search, nodes whose immediate dominator those searches changed, nodes whose depth they changed (the subtrees of the affected nodes; both counted per search), nodes that became reachable, subtrees recomputed after removals and their nodes (each finished run counts, also when a larger subtree replaced it or the update then rebuilt), nodes that became unreachable (removed nodes not included). |
 | `touched_nodes`, `pushes`, `cleanup` | PageRank index: distinct nodes whose arcs, existence or residual the change itself altered (not those the pushes reach), push operations (including those of an update abandoned for a rebuild), whether a cleanup recomputed the residual and pushed every node. |
 | `changed_facts`, `inserted_facts`, `deleted_facts`, `overdeleted_facts`, `rederived_facts`, `derivations`, `iterations`, `work` | Datalog: snapshot facts changed by the commits, derived facts added and removed, recursive facts deleted and put back, rule instances enumerated, semi-naive rounds and work units (see [Datalog](datalog.md#incremental-maintenance)). |
 | `changed_nodes`, `changed_edges`, `seeds`, `delta_rows`, `added_rows`, `removed_rows`, `affected_groups`, `work` | Standing queries: nodes and edges whose state, as far as the query reads it, changed; seeds of the delta queries; matches they lost and gained; rows of the change feed; groups evaluated again; work units. `copied_blocks` counts the nodes of the persistent result (rows, groups, members) an update copied or allocated (see [standing queries](standing-queries.md#stats)). |
+| `changed_triples`, `scanned_triples`, `compared_rows`, `delta_rows`, `affected_groups`, `group_rows`, `replanned`, `added_rows`, `removed_rows`, `work`, `copied_blocks` | Standing SPARQL queries: changes in the selected triples, candidates read, pairs inspected, occurrences emitted, groups and members visited, pattern inputs reordered, page changes, work units and B+ tree nodes allocated or copied by maintenance ([details](sparql.md#what-an-update-does)). |
 | `changed_triples`, `affected_focus_nodes`, `validated_focus_nodes`, `inserted_results`, `removed_results`, `search_steps`, `work` | SHACL: triples of the data graph changed by the commits (net), (shape, focus node) pairs found by the dependency search and those validated again, results gained and lost, search steps and work units (see [SHACL](shacl.md#incremental-validation)). |
 
 ## Persistence
@@ -1013,6 +1132,7 @@ keeps nodes in the order in which the lineage first saw their IDs: `copied_block
 ## Repositories
 
 A `Repository` keeps whole version histories on disk, shared by threads, processes and machines.
+(Files, Git and databases do that, too: [compared with them](alternatives.md#versions-that-several-programs-share).)
 
 - `Snapshot.commit_id` is the content-addressed ID (SHA-256, 64 lowercase hex digits) of a
   version **and its whole history**: the root content and every commit's message, timestamp and
@@ -1084,11 +1204,14 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
   The error names the lock file, for a server too. Reading refs and objects takes no lock. Windows lets
   nobody open what another writer is deleting at that moment, though, so readers and writers wait until
   it is gone, for at most 10 seconds (`RepositoryError` then).
-- `publish(name, snapshot, *, base, implied_nodes=False)` stores the snapshot and moves the ref from
-  `base` (the commit the snapshot was built from) to it. If another writer moved the ref first, the
+- `publish(name, snapshot, *, base, implied_nodes=False, resolve=None, check=None)` stores the snapshot and
+  moves the ref from `base` (the commit the snapshot was built from) to it. If another writer moved the ref first, the
   writer's own commits are replayed on the new tip (by the three-way rule of `rebase`) and the update
   is retried: disjoint changes combine, identical changes agree, conflicting changes raise
-  `ReplayConflictError`, and no update is lost. For RDF, pass `implied_nodes=True`
+  `ReplayConflictError`, and no update is lost. [`resolve`](#settling-conflicts) settles them instead:
+  `"ours"` for the first writer, `"theirs"` for the last one, or a function. If yet another writer moves the
+  ref while the commits are replayed, that starts again on the newest tip, and the function is asked again,
+  also about conflicts that it has seen. For RDF, pass `implied_nodes=True`
   ([why](#nodes-implied-by-their-edges)): then two writers conflict only where they have changed the
   same triple in different ways. Its own commits are those after `base`, from parent to parent, that the
   tip's history does not hold; for a snapshot that does not descend from `base` (a merge into the
@@ -1096,17 +1219,26 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
   made again with the same merged version, and a snapshot that has merged the tip is published as it
   is. Commits are compared by **commit ID**: nothing that `base` or the tip holds is ever replayed, so
   what other writers took back stays taken back, whichever version of the base the snapshot was built
-  from. A tip that shares no commit with the snapshot raises `LineageError`. If the ref was
+  from. A tip that shares no commit with the snapshot raises `LineageError`, whether or not somebody has
+  moved the ref: what was published gives way to another history only with `update_ref`. If the ref was
   **deleted**, there is no tip to replay on: `publish` raises `RefConflictError` with the `base` given
   as `.expected` and `.actual` `None`, and the ref stays deleted until someone publishes with
   `base=None`.
+- **Checks.** Two changes can each be right and wrong together: a link that closes a cycle, the second of two
+  values that must be one. `check=` of `publish` and `transaction` takes a function that gets the version
+  which is about to become the tip. If it raises, or returns `False` (`InvalidValueError`), nothing is
+  published and the ref stays where it is. After a replay on the tip of another writer the check runs again,
+  on what came out. So if every writer passes the check, the ref has never named a version that fails it.
+  (The server of a repository does not check: it stores what it gets.) An index of the last version that was
+  let through moves to the next one, so a check costs what the change costs, and not the size of the graph
+  ([recipe](recipes.md#guard-a-shared-branch-with-a-check), [with SHACL](shacl.md#a-gate-for-a-shared-graph)).
 - `update(name, edit)` is a **serializable** read-modify-write: `edit(tip)` returns the next version
   built from the tip, by commits on it or by merging it (`None` if the ref does not exist; returning
   the tip itself writes nothing), and if the ref moved meanwhile `edit` runs again on the new tip.
   Every update sees all earlier ones, so counters and checks across the whole graph are safe; with
   `publish`, two concurrent increments of the same value would agree and collapse into one.
 - `transaction(name, *, message="", timestamp=None, directed=None, multigraph=None,
-  implied_nodes=False)` is a context manager around `publish`: the block edits a workspace branched
+  implied_nodes=False, resolve=None, check=None)` is a context manager around `publish`: the block edits a workspace branched
   from the tip, which is committed and published on a normal exit. If the ref does not exist, that is a
   new graph, directed unless `directed=False` and a multigraph if `multigraph=True`; otherwise the two
   must match the tip when they are given (`InvalidValueError`). Nothing is written if the block raises, or
@@ -1147,7 +1279,8 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
   On POSIX the directory is synced too, and so is the parent of every directory created (the
   repository, object fan-out directories, nested ref directories) and the directory of a deleted
   ref; a write or deletion is reported as done only once these syncs succeed, and a failed sync
-  raises `RepositoryError` (the change may or may not survive a crash). Objects are written after
+  raises `RepositoryError`. (If it was that of a ref, the ref has moved by then, but may be back after a
+  crash. So look at it with `get_ref` before you do the same again.) Objects are written after
   those they build on, each durable before the next, so a crash leaves whole files and every stored
   commit's history present. Windows offers no directory sync through the standard library, so
   there the file system's metadata journal is relied upon. An object that another process is
@@ -1158,15 +1291,16 @@ A `Repository` keeps whole version histories on disk, shared by threads, process
 
 ### Garbage collection
 
-Commits are never deleted on their own: those of deleted refs, of attempts that lost a race and of
-histories that `compact_ref` has shortened stay stored until `gc` runs.
+Commits are never deleted on their own: those of deleted refs, of a `publish` that lost a race or failed
+after that, and of histories that `compact_ref` has shortened stay stored until `gc` runs.
 
 - `gc(*, keep_commits=(), min_age_seconds=3600.0, dry_run=False)` deletes the commits that no ref
   reaches, and the temporary files that interrupted writers left behind. It returns a `GcReport`:
   the IDs `removed` (sorted), the `freed_bytes` of their objects, how many commits refs and
   `keep_commits` reach (`reachable`), how many others were kept for their age (`recent`), and how
   many `temporary_files` were deleted. With `dry_run=True` it changes nothing and reports what it
-  would delete. The same from a shell:
+  would delete; both wait for writers that are at work, for at most `lock_timeout` after a temporary file
+  has last changed. The same from a shell:
   `python -m chronograph gc PATH [--min-age SECONDS] [--keep COMMIT] [--dry-run] [--json]`.
 - **What stays.** The histories of all refs and of `keep_commits` (an iterable of commit IDs; one ID
   alone raises `TypeError`) stay, with all that was merged into them, and so does every commit
@@ -1203,7 +1337,9 @@ histories that `compact_ref` has shortened stay stored until `gc` runs.
   delete the branch. A commit ID covers the whole history, so all these commits have **new IDs**: no
   ID ever stands for a history that is not there. Whoever works on the old history is cut off from
   the new one: a `publish` based on it raises `LineageError`, and in a copy of the repository `pull`
-  raises `NotFastForwardError` until the copy deletes its own ref. The old commits stay stored until
+  raises `NotFastForwardError` until the copy deletes its own ref. (There is one exception. If the version
+  that becomes the root has the content, message and time of the old root, the two are one commit. Then
+  the histories belong together, and a `publish` is replayed on the new tip as always.) The old commits stay stored until
   `gc` deletes them, and as long as another ref reaches them.
 - **To remove data for good**, for example a dataset committed by mistake: commit its removal,
   shorten every ref whose history holds it, and collect with `min_age_seconds=0`; then do the same
@@ -1282,7 +1418,10 @@ histories that `compact_ref` has shortened stay stored until `gc` runs.
 
 - `from_edges(edges, *, directed=True, nodes=(), default_weight=1, message="", multigraph=False)`
   builds the root of a new lineage from `(u, v)` pairs, `(u, v, weight)` triples and
-  `(u, v, weight, attrs)` quadruples (with `multigraph=True`, each one a parallel edge).
+  `(u, v, weight, attrs)` quadruples (with `multigraph=True`, each one a parallel edge). An item can
+  be any sequence, also a row of a NumPy array. A text, a `set` or a mapping is a `TypeError`: `"ab"` is
+  not the edge from `a` to `b`. The first item that is wrong is the one reported. As in `from_networkx`
+  and `from_arrow`, a wrong `default_weight` is an error even if no edge uses it.
 - `from_networkx(g, *, weight="weight", default_weight=1, node_id=None, attributes=False,
   message="")` converts a NetworkX `Graph`, `DiGraph`, `MultiGraph` or `MultiDiGraph` (the last two
   into multigraphs, keys converted with `str`); node IDs must
@@ -1297,10 +1436,22 @@ histories that `compact_ref` has shortened stay stored until `gc` runs.
   `InvalidValueError`).
 - `from_arrow(edges, nodes=None, ...)` and `to_arrow(snapshot, ...)` convert tables, and so the data
   frames of Polars, pandas and others; see [Arrow tables](#arrow-tables).
-- NetworkX and PyArrow are optional and imported only by the functions that need them.
-- RDF: `chronograph.rdf` reads and writes N-Triples, N-Quads, Turtle and TriG (RDF 1.2) as
-  directed multigraphs (every triple a parallel edge keyed by its predicate), converts graphs of
-  rdflib in both directions and canonicalizes with RDFC-1.0; see [RDF](rdf.md) for the mapping.
+- `to_csr(snapshot, *, weight=None, reverse=False)` gives the edges as arrays in compressed sparse rows, a
+  `CsrArrays`, to SciPy, NumPy and the libraries that build a graph from arrays. A node is its position
+  among the sorted IDs (`nodes`), as in the [view](#algorithm-library-cache) that the library runs on and
+  that the arrays are copied from. `indptr` (`int64`), `indices` and `rows` (`int32`) and `weights` are
+  read-only `memoryview`s of plain memory. The weights are the exact `uint64`; with `weight`, the values of
+  that edge attribute as `float64`, read as by the [functions with that
+  argument](library.md#fractional-and-negative-costs). With `reverse`, the rows have the edges that arrive.
+  An undirected graph has each edge in two rows (a self-loop in one), and a multigraph an entry per
+  connected pair, with the smallest weight. `to_scipy()` makes a `scipy.sparse.csr_array`.
+- NetworkX, PyArrow and SciPy are optional and imported only by the functions that need them.
+- RDF: `chronograph.rdf` reads and writes N-Triples, N-Quads, Turtle and TriG (RDF 1.2) and
+  [JSON-LD 1.1](rdf.md#json-ld-11) as directed multigraphs (every triple a parallel edge keyed by its
+  predicate), converts graphs of rdflib in both directions and canonicalizes with RDFC-1.0; see
+  [RDF](rdf.md) for the mapping.
+  JSON-LD expansion uses only the contexts supplied by the caller. The writer uses full IRIs and
+  rejects triple terms and directional language-tagged literals, which JSON-LD 1.1 cannot express.
   `chronograph.sparql` queries such snapshots and updates such workspaces with SPARQL 1.1,
   atomically; see [SPARQL](sparql.md).
 - Ontologies: `chronograph.ontology` reasons over such snapshots with RDFS and OWL 2 RL (a
@@ -1397,7 +1548,8 @@ An `int` parameter such as a size, a limit, a seed or a timestamp also takes an 
 takes for an int (`operator.index`): one whose type has `__index__`, as NumPy's integers do. The same
 holds for a bound in time, the position of a variable or constraint of a linear program (also as a key
 of a sparse row) and the estimates that a heuristic returns to A*. A `float` parameter takes one whose
-type has `__float__` or else `__index__`. An attribute of the object with such a name does not count.
+type has `__float__` or else `__index__`; the `cutoff` of real costs asks for `__index__` first, because
+it compares an int exactly. An attribute of the object with such a name does not count.
 The annotations tell these parameters apart: `SupportsIndex`, `chronograph.typing.FloatInput`, and `int`
 or `float` for a number that must be one itself.
 The numbers in a graph, a query or a Datalog program (weights, attribute
@@ -1443,7 +1595,7 @@ class overrides `items()`: that method gives the entries then, as for every othe
 | Malformed, unsafe or unstratifiable [Datalog](datalog.md) program | `QuerySyntax { message, position }` | `QuerySyntaxError` (`ValueError`; `.position`) |
 | Datalog evaluation above `max_facts` or `max_work` | `LimitExceeded(message)` | `LimitExceededError` (`OverflowError`) |
 | Malformed [RDF](rdf.md) document (or one that is not UTF-8) | `RdfSyntax { message, line, column, offset }` | `RdfSyntaxError` (`InvalidValueError`, `ValueError`; `.line`, `.column`, `.offset`) |
-| [RDFC-1.0](rdf.md#canonicalization) canonicalization past its work limit | `LimitExceeded(message)` | `LimitExceededError` (`OverflowError`) |
+| [RDFC-1.0](rdf.md#canonicalization) canonicalization or [JSON-LD](rdf.md#json-ld-11) expansion past its work limit | `LimitExceeded(message)` | `LimitExceededError` (`OverflowError`) |
 | Ill-formed [SHACL](shacl.md) shapes graph (a [recursion through a negation](shacl.md#recursive-shapes) and queries that cannot be used included), a validation that one of its queries ends with `?failure`, invalid `sh:pattern` or regular expression | `InvalidArgument` | `InvalidValueError` (`ValueError`) |
 | Malformed or invalid [SPARQL](sparql.md) query or update request | `QuerySyntax { message, position }` | `QuerySyntaxError` (`ValueError`; `.position`) |
 | SPARQL evaluation above `max_solutions` | `LimitExceeded(message)` | `LimitExceededError` (`OverflowError`) |
@@ -1487,7 +1639,8 @@ in a conflict are exact, also in a pickle: with them a change can be made again 
 - On free-threaded CPython (3.14t, 3.15t) the extension runs without the GIL; the guarantees above
   are unchanged and tested under contention.
 - The [algorithm library](library.md)'s closeness, harmonic and betweenness centralities (and the
-  edge betweenness behind `girvan_newman`) run on up to 16 worker threads for large inputs. The
+  edge betweenness behind `girvan_newman`), as well as the per-source searches for initial paths,
+  pricing and certificate checks in `multicommodity_flow`, run on up to 16 threads for large inputs. The
   environment variable `CHRONOGRAPH_NUM_THREADS` (a positive integer, read once per process; other
   values are ignored) caps them; the default cap is the available parallelism. Sources are split
   into 16 fixed chunks combined in order, so results do not depend on the thread count. Apart from
@@ -1563,8 +1716,9 @@ an [extension](extension.md), call `cancel::poll`.
 The [algorithm library](library.md) runs on a compressed adjacency view of a snapshot: node `i` is
 the `i`-th ID in UTF-8 byte order and every neighbor list is sorted the same way, which is what
 makes its tie-breaking deterministic. The view is built on the first library call on a snapshot
-(`O(n log n + m)` time; about `24(n + m)` bytes: 12 per adjacency entry, of which an undirected
-edge and a directed arc each have two, and about 28 per node), stored in the snapshot and shared
+(`O(n log n + m)` time; 12 bytes per adjacency entry, of which an undirected edge and a directed arc
+each have two, 28 per node of an undirected and 36 of a directed graph on a 64-bit machine, and the
+index described below), stored in the snapshot and shared
 by every later call and thread; it is never rebuilt, because a snapshot never changes, and it is
 freed with the snapshot. `copy.copy` and `copy.deepcopy` of a snapshot share it; a new version
 (even `branch().commit()` without edits) and a deserialized snapshot build their own, and
@@ -1576,9 +1730,10 @@ the lineage. The order comes from a table of ID ranks that the lineage caches (4
 handle), extended to the version's largest handle by sorting the missing ones only; a version of
 which fewer than a quarter of the handles up to there are nodes, such as a small branch after
 another branch brought in many IDs, sorts its own nodes instead. The index is an array over the
-same handles while that is at most 16 slots per node and edge, and a sorted list with binary
-search beyond, so building a view takes `O((n + m) log n)` time and at most about `64(n + m)`
-bytes of transient memory whatever other branches did.
+same handles (4 bytes each) while that is at most 16 slots per node and edge, and a sorted list with
+binary search beyond (8 bytes per node), so building a view takes `O((n + m) log n)` time whatever
+other branches did. The index stays with the view, because queries look nodes up in it: 4 bytes per
+node if every handle is a node, and at most `64(n + m)` bytes.
 
 ## Exact linear programs
 

@@ -1,14 +1,14 @@
-//! Bindings of standing queries: ``_StandingQuery`` and ``_standing_query``, wrapped by
-//! ``chronograph._standing``.
+//! Bindings of standing queries: ``_StandingQuery``, ``_standing_query`` and ``_query_history``, wrapped
+//! by ``chronograph._standing``.
 
 use chronograph_core as core;
-use core::query::{QueryChanges, StandingOptions, StandingQuery, StandingStats};
+use core::query::{HistoryStats, QueryChanges, StandingOptions, StandingQuery, StandingStats};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 
 use crate::attrs::value_to_py;
 use crate::cancel::{Compute, Objects};
-use crate::{PySnapshot, cannot_pickle, parse_policy, query};
+use crate::{IntoPyResult, PySnapshot, cannot_pickle, parse_policy, query};
 
 fn stats<'py>(py: Python<'py>, s: &StandingStats) -> PyResult<Bound<'py, PyDict>> {
     let d = PyDict::new(py);
@@ -203,9 +203,71 @@ fn _standing_query(
         .map_err(|e| query::error(text, e))
 }
 
-/// Adds ``_StandingQuery`` and ``_standing_query`` to the extension module.
+fn history_stats<'py>(py: Python<'py>, s: &HistoryStats) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("versions", s.versions)?;
+    d.set_item("incremental", s.incremental)?;
+    d.set_item("evaluated", s.evaluated)?;
+    d.set_item("reason", s.reason.as_deref())?;
+    d.set_item("work", s.work)?;
+    Ok(d)
+}
+
+/// ``(since, until, since_time, until_time)``.
+type Span = (String, Option<String>, Option<i64>, Option<i64>);
+
+/// ``(columns, rows, spans, stats)``.
+pub(crate) type History<'py> = (
+    Vec<String>,
+    Bound<'py, PyList>,
+    Vec<Span>,
+    Bound<'py, PyDict>,
+);
+
+/// The parts of a history, whose rows ``rows`` makes objects of.
+pub(crate) fn history<'py, R>(
+    py: Python<'py>,
+    found: core::QueryHistory<R>,
+    rows: impl FnOnce(&[R]) -> PyResult<Bound<'py, PyList>>,
+) -> PyResult<History<'py>> {
+    let spans = found.spans.into_iter();
+    let (values, spans): (Vec<R>, Vec<Span>) = spans
+        .map(|s| {
+            let (since, until) = (s.since.to_string(), s.until.map(|v| v.to_string()));
+            (s.row, (since, until, s.since_time, s.until_time))
+        })
+        .unzip();
+    let stats = history_stats(py, &found.stats)?;
+    Ok((found.columns, rows(&values)?, spans, stats))
+}
+
+/// ``(columns, rows, spans, stats)``: the rows that a query has had along a history, and the versions
+/// of each (see ``chronograph.query_history``).
+#[pyfunction]
+#[pyo3(signature = (snapshot, text, params = None, since = None))]
+fn _query_history<'py>(
+    py: Python<'py>,
+    snapshot: PyRef<'_, PySnapshot>,
+    text: &str,
+    params: Option<&Bound<'_, PyAny>>,
+    since: Option<&str>,
+) -> PyResult<History<'py>> {
+    let values = query::params(params)?;
+    let since = since.map(str::parse::<core::VersionId>).transpose().py()?;
+    let (snap, owned) = (snapshot.inner.clone(), text.to_owned());
+    let found = py
+        .compute(move || core::query_history(&snap, &owned, &values, since))?
+        .map_err(|e| query::error(text, e))?;
+    let objects = Objects::default();
+    history(py, found, |rows| {
+        query::rows(py, rows, &|| objects.next(py))
+    })
+}
+
+/// Adds ``_StandingQuery``, ``_standing_query`` and ``_query_history`` to the extension module.
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyStandingQuery>()?;
     m.add_function(wrap_pyfunction!(_standing_query, m)?)?;
+    m.add_function(wrap_pyfunction!(_query_history, m)?)?;
     Ok(())
 }

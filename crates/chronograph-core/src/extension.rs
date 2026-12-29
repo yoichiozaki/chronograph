@@ -362,7 +362,7 @@ pub struct Index<A: IncrementalAlgorithm> {
     snapshot: Snapshot,
     state: Arc<A::State>,
     mode: UpdateMode,
-    reason: Option<String>,
+    reason: Option<Arc<str>>,
     version_steps: u64,
 }
 
@@ -434,7 +434,7 @@ impl<A: IncrementalAlgorithm> Index<A> {
             snapshot: target.clone(),
             state: Arc::new(state),
             mode,
-            reason: updated.reason,
+            reason: updated.reason.map(Arc::from),
             version_steps,
         })
     }

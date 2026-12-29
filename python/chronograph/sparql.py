@@ -22,9 +22,9 @@ from __future__ import annotations
 
 import datetime
 import decimal
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
-from typing import SupportsIndex, TypeAlias
+from typing import NoReturn, SupportsIndex, TypeAlias
 
 from chronograph import rdf
 from chronograph._errors import InvalidValueError
@@ -34,19 +34,28 @@ from chronograph._native import (
     Snapshot,
     _sparql_boolean,
     _sparql_query,
+    _sparql_query_history,
     _sparql_solutions,
     _sparql_update,
+    _standing_sparql,
+    _StandingSparql,
     _watched,
 )
 from chronograph._query import _index
+from chronograph._standing import QueryHistory, _history
+from chronograph._types import Mode, Policy, StandingSparqlStats
 
 __all__ = [
     "Param",
+    "QueryChanges",
     "QueryResult",
     "Solutions",
+    "StandingQuery",
     "Triples",
     "UpdateResult",
     "query",
+    "query_history",
+    "standing_query",
     "to_json",
     "to_xml",
     "update",
@@ -220,6 +229,188 @@ def query(
     if kind == "ask":
         return bool(a)
     return Triples(tuple(rdf.Triple(*t) for t in _watched(a)))
+
+
+@dataclass(frozen=True)
+class QueryChanges:
+    """The multiset difference of two results, with the destination ``version_id``.
+    Both :class:`Solutions` have the query's variables. Rows are in lexicographic node ID
+    order, unbound first. ``ASK`` has one empty row for true and no rows for false."""
+
+    version_id: str
+    added: Solutions
+    removed: Solutions
+
+
+class StandingQuery:
+    """An immutable SPARQL index. Create one with :func:`standing_query`, move a copy with
+    :meth:`at`. Every version remains usable. Copies share state and cannot be pickled."""
+
+    __slots__ = ("_native", "_result")
+
+    def __init__(self, native: _StandingSparql) -> None:
+        if not isinstance(native, _StandingSparql):
+            raise TypeError("create standing SPARQL queries with chronograph.sparql.standing_query()")
+        self._native = native
+        self._result: Solutions | bool | None = None
+
+    @property
+    def result(self) -> Solutions | bool:
+        """The result of :func:`query` on this snapshot, including order and duplicates."""
+        result = self._result
+        if result is None:
+            answer, rows = self._native.result()
+            result = Solutions(self.variables, tuple(rows)) if answer is None else answer
+            self._result = result
+        return result
+
+    @property
+    def variables(self) -> tuple[str, ...]:
+        """The projected variables without ``?``. Empty for ``ASK``."""
+        return tuple(self._native.variables)
+
+    def __len__(self) -> int:
+        """Rows in the result page. One or zero for ``ASK``."""
+        return self._native.row_count
+
+    @property
+    def text(self) -> str:
+        """Original query text."""
+        return self._native.text
+
+    @property
+    def params(self) -> dict[str, str]:
+        """Initial bindings as RDF node IDs, in a new dict."""
+        return self._native.params
+
+    @property
+    def maintained(self) -> bool:
+        """Whether this version has an incremental plan. If false, the next move rebuilds."""
+        return self._native.maintained
+
+    @property
+    def mode(self) -> Mode:
+        """How this version was obtained: ``build``, ``incremental`` or ``rebuild``."""
+        return self._native.mode
+
+    @property
+    def policy(self) -> Policy:
+        """The policy used by future :meth:`at` calls."""
+        return self._native.policy
+
+    @property
+    def stats(self) -> StandingSparqlStats:
+        """Work counters and rebuild reason, in a new dict. See ``docs/sparql.md``."""
+        return self._native.stats
+
+    @property
+    def snapshot(self) -> Snapshot:
+        """The indexed snapshot."""
+        return self._native.snapshot
+
+    @property
+    def version_id(self) -> str:
+        """The indexed version."""
+        return self._native.version_id
+
+    def at(self, target: Snapshot) -> StandingQuery:
+        """Return an index for the same version or a descendant (:class:`~chronograph.LineageError`
+        otherwise). Errors are those of :func:`query` on the target and leave this version intact."""
+        return StandingQuery(self._native.at(target))
+
+    def with_policy(self, policy: Policy) -> StandingQuery:
+        """Share this version with a different policy for future moves."""
+        return StandingQuery(self._native.with_policy(policy))
+
+    def changes(self, other: StandingQuery) -> QueryChanges:
+        """The added and removed rows from here to ``other``, even between siblings.
+        Both queries must have the same text and options (:class:`~chronograph.IndexMismatchError`)
+        and lineage (:class:`~chronograph.LineageError`); policies and ``max_solutions`` may differ.
+        Positions alone do not count."""
+        if not isinstance(other, StandingQuery):
+            raise TypeError(f"other must be a SPARQL StandingQuery, not {type(other).__name__}")
+        return self._changes(*self._native.changes(other._native))
+
+    def timeline(self, versions: Iterable[Snapshot]) -> list[QueryChanges]:
+        """One change feed per version. Each must be the previous version or a descendant,
+        starting with this snapshot. Errors as for :meth:`at`."""
+        return [self._changes(*change) for change in self._native.timeline(list(versions))]
+
+    def _changes(
+        self, version: str, added: list[tuple[str | None, ...]], removed: list[tuple[str | None, ...]]
+    ) -> QueryChanges:
+        names = self.variables
+        return QueryChanges(version, Solutions(names, tuple(added)), Solutions(names, tuple(removed)))
+
+    def __copy__(self) -> StandingQuery:
+        return self
+
+    def __deepcopy__(self, memo: object) -> StandingQuery:
+        return self
+
+    def __reduce__(self) -> NoReturn:
+        raise TypeError("cannot pickle 'StandingQuery' object")
+
+    def __repr__(self) -> str:
+        return (
+            f"sparql.StandingQuery(version_id={self.version_id!r}, rows={len(self)}, mode={self.mode!r}, "
+            f"policy={self.policy!r}, maintained={self.maintained})"
+        )
+
+
+def standing_query(
+    snapshot: Snapshot,
+    text: str,
+    params: Mapping[str, Param] | None = None,
+    *,
+    base: str | None = None,
+    now: datetime.datetime | str | None = None,
+    seed: SupportsIndex = 0,
+    max_solutions: SupportsIndex | None = None,
+    policy: Policy = "conservative",
+) -> StandingQuery:
+    """Evaluate a SPARQL ``SELECT`` or ``ASK`` and keep its result across versions.
+
+    Options and errors as for :func:`query`. ``policy="conservative"`` maintains insertions;
+    ``"dynamic"`` maintains removals too. A move that exceeds the work budget rebuilds.
+    So do calls with sequence-dependent functions, repeated, optional or negated paths,
+    or a full scan above ``max_solutions``. :attr:`StandingQuery.stats` gives the reason.
+    ``CONSTRUCT`` and ``DESCRIBE`` raise :class:`~chronograph.InvalidValueError`.
+    """
+    bindings = [_param(k, v) for k, v in rdf._entries("params", params)]
+    if isinstance(now, datetime.datetime):
+        now = now.isoformat()
+    return StandingQuery(_standing_sparql(snapshot, text, bindings, base, now, seed, max_solutions, policy))
+
+
+def query_history(
+    snapshot: Snapshot,
+    text: str,
+    params: Mapping[str, Param] | None = None,
+    *,
+    since: str | None = None,
+    base: str | None = None,
+    now: datetime.datetime | str | None = None,
+    seed: SupportsIndex = 0,
+    max_solutions: SupportsIndex | None = None,
+) -> QueryHistory:
+    """The solutions that a ``SELECT`` has had in the versions of a history, each with the versions in which it
+    came and went.
+
+    The versions are those from ``since`` (a version ID; the beginning of the history if omitted) to
+    ``snapshot``, along the line of parents, and the result is what running :func:`query` on every one of
+    them gives, as :func:`chronograph.query_history` describes it. The rows of its spans hold node IDs, and
+    ``None`` for a variable without a value. For an ``ASK``, the spans have no columns: each is a time during
+    which the answer was true.
+
+    One :func:`standing_query` with the dynamic policy moves along the history, so the cost follows what
+    the commits have changed. Options and errors as for :func:`query`, also if it fails on one version only;
+    :class:`~chronograph.LineageError` for a ``since`` that is not in the history of ``snapshot``.
+    """
+    bindings = [_param(k, v) for k, v in rdf._entries("params", params)]
+    if isinstance(now, datetime.datetime):
+        now = now.isoformat()
+    return _history(_sparql_query_history(snapshot, text, bindings, since, base, now, seed, max_solutions))
 
 
 def to_json(result: Solutions | bool) -> str:

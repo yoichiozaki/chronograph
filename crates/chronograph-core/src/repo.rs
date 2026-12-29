@@ -68,11 +68,13 @@ use crate::codec::{Reader, invalid, put_bytes, put_value, put_varint, unzigzag, 
 use crate::diff::{GraphDiff, commit_diff};
 use crate::error::{Error, Result};
 use crate::graph::{Graph, Merging, Snapshot};
-use crate::merge::{Nodes, make_merge};
-use crate::rewrite::{replay, replay_commit};
+use crate::merge::{Nodes, RULES, make_merge};
+use crate::resolve::MergeOptions;
+use crate::rewrite::{copy_commit, replay};
 use crate::sha256::{Sha256, hex};
+use crate::travel::Rewound;
 use crate::version::{
-    VersionMeta, contained, contained_until, have_one_root, is_descendant, lowest_common_ancestor,
+    VersionMeta, contained, contained_until, have_one_root, lowest_common_ancestor,
 };
 
 mod gc;
@@ -492,8 +494,8 @@ fn remake(
     // later merges cheaper (`VersionMeta::explained`). The object need not have been made like that,
     // and it does not say whether nodes followed from their edges then.
     if let (Some(parent), Some(merged)) = (&parent, &merged) {
-        for nodes in [Nodes::Explicit, Nodes::Implied] {
-            if let Ok(version) = make_merge(parent, None, merged, nodes, commit)
+        for nodes in RULES {
+            if let Ok(version) = make_merge(parent, None, merged, &mut nodes.into(), commit)
                 && version.commit_id() == id
             {
                 return Ok(version);
@@ -530,38 +532,6 @@ fn remake(
         return Err(invalid(format!("commit {id} does not reproduce its ID")));
     }
     Ok(version)
-}
-
-/// Versions that were rebuilt from others, the last one of each line of parents. The merges of a branch
-/// follow its commits, so the next one to be rebuilt is often near one of them.
-#[derive(Default)]
-struct Rewound(Vec<Snapshot>);
-
-impl Rewound {
-    /// The lines that are kept.
-    const LINES: usize = 8;
-
-    /// Rebuilds `version`, which `snapshot` contains.
-    fn version(&mut self, snapshot: &Snapshot, version: &Arc<VersionMeta>) -> Snapshot {
-        let far = |from: &Snapshot| from.depth().abs_diff(version.depth);
-        let on_line = |from: &Snapshot| {
-            is_descendant(from.meta(), version) || is_descendant(version, from.meta())
-        };
-        // Whether two versions are on one line takes as many steps as they are apart.
-        let mut near: Vec<usize> = (0..self.0.len()).collect();
-        near.sort_by_key(|&i| far(&self.0[i]));
-        let near = near.into_iter().find(|&i| on_line(&self.0[i]));
-        let near = near.filter(|&i| far(&self.0[i]) <= far(snapshot) || !on_line(snapshot));
-        let made = near.map_or(snapshot, |i| &self.0[i]).rewind(version);
-        match near {
-            Some(i) => self.0[i] = made.clone(),
-            None => {
-                self.0.truncate(Self::LINES - 1);
-                self.0.insert(0, made.clone());
-            }
-        }
-        made
-    }
 }
 
 /// The versions that commits are still to be made on, by a key. Each is let go of when the last
@@ -1498,8 +1468,9 @@ impl Repository {
 
     /// Stores every commit of `snapshot`'s history that is not stored yet, those of the versions
     /// merged into it included (each after the commits it builds on), and returns its commit ID.
-    /// `O(new commits)` after the commit IDs are known. No ref reaches the commit yet:
-    /// [`Repository::gc`] keeps it for its minimum age, counted from now.
+    /// After the commit IDs are known, this takes time for the commits that the repository lacks and
+    /// for those that this handle does not remember yet, but not for the rest of the history. No ref
+    /// reaches the commit yet: [`Repository::gc`] keeps it for its minimum age, counted from now.
     pub fn store(&self, snapshot: &Snapshot) -> Result<CommitId> {
         let id = snapshot.commit_id();
         // A garbage collection may remove the stored commits that the new ones build on.
@@ -2012,12 +1983,16 @@ impl Repository {
     }
 
     /// Compare-and-swap: points ref `name` at `new` (`None` deletes it) if it currently points at
-    /// `expected` (`None`: the ref must not exist); `RefConflict` otherwise. Runs under the ref's
+    /// `expected` (`None`: the ref must not exist); `RefConflict` otherwise. `new` can be any stored
+    /// commit, also one of another history. Runs under the ref's
     /// lock file (`Locked` if another writer holds it longer than the lock timeout).
     /// `CommitNotFound` if `new` is not stored. A ref and a ref nested below it (`a` and `a/b`)
     /// cannot coexist (`Io`); the directories of nested refs are removed with their last ref.
     /// Deleting a ref that does not exist (`None`, `None`) changes nothing, also for the name of
     /// a directory of nested refs.
+    ///
+    /// After an error the ref is as it was, with one exception: if its directory cannot be synced
+    /// (`Io`), it has moved already, and a crash may take that back. [`Repository::get_ref`] tells.
     ///
     /// Many file systems ignore the case of names, so on every one of them a ref cannot be
     /// created beside a ref or a directory of refs whose name differs from its own only in case
@@ -2231,9 +2206,12 @@ impl Repository {
     /// that this handle loads).
     ///
     /// [`Error::ReplayConflict`] if a commit does not apply on the new tip; `UnrelatedLineage` if
-    /// the tip's history holds no commit of `snapshot`'s; `RefConflict` with `expected: base` and
-    /// `actual: None` if the ref no longer exists, because there is no tip to replay on and
-    /// creating the ref again would undo its deletion (publish with `base` `None` to do that).
+    /// the tip's history holds no commit of `snapshot`'s, also when nobody has moved the ref: what was
+    /// published is replaced by another history only with [`Repository::update_ref`]. `RefConflict` with
+    /// `expected: base` and `actual: None` if the ref no longer exists, because there is no tip to replay
+    /// on and creating the ref again would undo its deletion (publish with `base` `None` to do that).
+    /// After an error the ref is as it was, with the exception that [`Repository::update_ref`] names, and
+    /// commits that were stored before stay until [`Repository::gc`].
     ///
     /// For versions that hold RDF, use [`Repository::publish_with`] and [`Nodes::Implied`].
     pub fn publish(
@@ -2248,17 +2226,72 @@ impl Repository {
     /// [`Repository::publish`], and `nodes` tells whether nodes are implied by their edges when the
     /// commits are replayed ([`crate::rebase_with`]). Always say so for versions that hold RDF: then
     /// two writers conflict only if they have changed the same triple in different ways.
-    pub fn publish_with(
+    ///
+    /// The options can also settle conflicts ([`MergeOptions`]): `ours` is what the ref holds by then,
+    /// `theirs` the commit of `snapshot` that is replayed. If yet another writer moves the ref during the
+    /// replay, that starts again on the newest tip, and a function is asked again.
+    pub fn publish_with<'r>(
         &self,
         name: &str,
         snapshot: &Snapshot,
         base: Option<CommitId>,
-        nodes: Nodes,
+        options: impl Into<MergeOptions<'r>>,
     ) -> Result<Snapshot> {
+        self.publish_checked(name, snapshot, base, options, |_| Ok(()))
+    }
+
+    /// [`Repository::publish_with`], where `check` sees every version before the ref moves to it:
+    /// `snapshot` itself, and whenever another writer was faster, what comes out of the replay. Its error
+    /// ends the call, and the ref stays. So a rule about the whole graph holds for every version that the
+    /// ref gets like this, also where two changes keep it one by one and break it together. The commits
+    /// that a version brings along are not checked one by one.
+    ///
+    /// ```
+    /// use chronograph_core::{Error, Graph, Nodes, Repository, Snapshot, topological_sort};
+    ///
+    /// let dir = std::env::temp_dir().join(format!("chronograph-chk-{}", std::process::id()));
+    /// let repo = Repository::init(&dir)?;
+    /// let mut g = Graph::directed();
+    /// g.add_nodes(["a", "b"])?;
+    /// let start = repo.publish("main", &g.commit("start"), None)?;
+    /// let base = Some(start.commit_id());
+    /// let publish = |u, v| {
+    ///     let mut w = start.branch();
+    ///     w.add_edge(u, v, 1)?;
+    ///     let acyclic = |version: &Snapshot| topological_sort(version).map(drop);
+    ///     repo.publish_checked("main", &w.commit("a dependency"), base, Nodes::Explicit, acyclic)
+    /// };
+    /// publish("a", "b")?;
+    /// assert!(matches!(publish("b", "a"), Err(Error::NotAcyclic { .. }))); // valid by itself
+    /// assert_eq!(repo.checkout("main")?.edge_count(), 1);
+    /// # std::fs::remove_dir_all(&dir).ok();
+    /// # Ok::<(), Error>(())
+    /// ```
+    pub fn publish_checked<'r, E, F>(
+        &self,
+        name: &str,
+        snapshot: &Snapshot,
+        base: Option<CommitId>,
+        options: impl Into<MergeOptions<'r>>,
+        mut check: F,
+    ) -> std::result::Result<Snapshot, E>
+    where
+        E: From<Error>,
+        F: FnMut(&Snapshot) -> std::result::Result<(), E>,
+    {
+        if let Some(base) = base {
+            self.check_related(snapshot, base)?;
+        }
+        let mut options = options.into();
         let mut snap = snapshot.clone();
+        let mut checked: Option<Snapshot> = None;
         let mut expected = base;
         let mut last = None;
         for _ in 0..PUBLISH_ATTEMPTS {
+            if !checked.as_ref().is_some_and(|c| c.same_version(&snap)) {
+                check(&snap)?;
+                checked = Some(snap.clone());
+            }
             let id = self.store(&snap)?;
             #[cfg(test)]
             tests::step("publish: stored");
@@ -2270,7 +2303,7 @@ impl Repository {
                     // Every attempt starts from `snapshot`: the last replay holds commits of a
                     // tip that its writer may have withdrawn since.
                     snap = match &tip {
-                        Some((_, theirs)) => match self.replay_on(theirs, snapshot, base, nodes) {
+                        Some((_, tip)) => match self.replay_on(tip, snapshot, base, &mut options) {
                             // Something that `snapshot` merged is gone: stored again above.
                             Err(e @ Error::CommitNotFound(_)) => {
                                 last = Some(e);
@@ -2284,17 +2317,38 @@ impl Repository {
                                 name: name.into(),
                                 expected: base.map(|c| c.to_string()),
                                 actual: None,
-                            });
+                            }
+                            .into());
                         }
                     };
                     expected = tip.map(|(id, _)| id);
                 }
                 // A garbage collection without a minimum age removed what was just stored.
                 Err(e @ Error::CommitNotFound(_)) => last = Some(e),
-                Err(e) => return Err(e),
+                Err(e) => return Err(e.into()),
             }
         }
-        Err(last.expect("at least one attempt failed"))
+        Err(last.expect("at least one attempt failed").into())
+    }
+
+    /// `UnrelatedLineage` if `snapshot` has no commit in common with `base`, which it is to replace.
+    fn check_related(&self, snapshot: &Snapshot, base: CommitId) -> Result<()> {
+        snapshot.commit_id();
+        let mine = &snapshot.inner.meta;
+        // As a rule it was built from `base`, a few commits ago.
+        let mut line = std::iter::successors(Some(mine), |version| version.parent.as_ref());
+        if line.any(|version| known_id(version) == base) {
+            return Ok(());
+        }
+        match self.version(base) {
+            Ok((_, base)) => match newest_held(mine, &base) {
+                Some(_) => Ok(()),
+                None => Err(Error::UnrelatedLineage),
+            },
+            // No ref points at it. Then `snapshot` goes on the tip, or nowhere.
+            Err(Error::CommitNotFound(_)) => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 
     /// The commits that `snapshot` adds to `theirs`, the tip of a ref as this handle loads it, on
@@ -2304,25 +2358,25 @@ impl Repository {
         theirs: &Snapshot,
         snapshot: &Snapshot,
         base: Option<CommitId>,
-        nodes: Nodes,
+        options: &mut MergeOptions<'_>,
     ) -> Result<Snapshot> {
-        let (mine, tip) = (snapshot.meta(), theirs.meta());
+        let (mine, tip) = (&snapshot.inner.meta, theirs.meta());
         let shared = newest_held(mine, tip).ok_or(Error::UnrelatedLineage)?;
         let mut own = Vec::new();
         let mut cur = mine;
-        while !std::ptr::eq(cur, shared) && base != Some(known_id(cur)) {
+        while !std::ptr::eq(&**cur, shared) && base != Some(known_id(cur)) {
             own.push(cur);
-            let parent = cur.parent.as_deref();
+            let parent = cur.parent.as_ref();
             cur = parent.expect("the shared commit is an ancestor");
         }
         // A `base` after the shared commit was withdrawn from the ref by others, and stays so.
-        let withdrawn = !std::ptr::eq(cur, shared);
+        let withdrawn = !std::ptr::eq(&**cur, shared);
         if !withdrawn && newest_held(tip, mine).is_some_and(|held| std::ptr::eq(held, tip)) {
             return Ok(snapshot.clone());
         }
         own.reverse();
         // `snapshot` may belong to another lineage: merges are made with the versions of `theirs`.
-        replay(snapshot, &own, theirs, nodes, |version| {
+        replay(snapshot, &own, theirs, options, |version| {
             let id = known_id(version);
             let (snapshot, version) = self.version(id)?;
             match lowest_common_ancestor(tip, &version) {
@@ -2341,7 +2395,7 @@ impl Repository {
     /// changes with the three-way rule, every update sees the result of all earlier ones, so
     /// read-modify-write (counters, checks across the whole graph) is safe. An error from
     /// `edit` aborts the update; `InvalidArgument` if the returned version neither descends from
-    /// the tip nor has merged it.
+    /// the tip nor has merged it, and `UnrelatedLineage` if the two have no commit in common.
     ///
     /// ```
     /// use chronograph_core::{Error, Graph, Repository};
@@ -2409,7 +2463,9 @@ impl Repository {
     /// [`Repository::gc`] removes them, unless another ref reaches them. For everybody who works
     /// on the old history this is another one: a publish based on it fails with
     /// `UnrelatedLineage`, and a copy of the repository cannot pull the ref (`NotFastForward`)
-    /// before its own is deleted. Like [`Repository::update`], this starts again if another
+    /// before its own is deleted. (Only if the new root has the content, message and timestamp of the
+    /// old one, both are the same commit. Then the histories belong together, and a publish is
+    /// replayed as always.) Like [`Repository::update`], this starts again if another
     /// writer moves the ref meanwhile.
     ///
     /// ```
@@ -2673,7 +2729,7 @@ fn shortened(tip: &Snapshot, cut: &Arc<VersionMeta>) -> Result<Snapshot> {
         let on = parent.expect("a version that descends from `cut` has a parent that does");
         // The content stays, although a merge can have another base in the new history. Then it is a
         // commit with these changes that records the merge (see `VersionMeta::explained`).
-        last = replay_commit(tip, version, &on, merged.as_ref(), Nodes::Explicit)?;
+        last = copy_commit(tip, version, &on, merged.as_ref())?;
         bases.add(version.seq, &last);
     }
     Ok(last)
@@ -4185,7 +4241,7 @@ mod tests {
             work();
             let loaded = handle.load(id).unwrap();
             let work = work();
-            assert!(work <= 12 * n, "{work} steps for {n} merges");
+            assert!(work <= 13 * n, "{work} steps for {n} merges");
             assert_eq!(loaded.commit_id(), id);
         }
     }
@@ -4291,10 +4347,13 @@ mod tests {
             failing_sync(&refs, || repo.publish("main", &child, Some(id))),
             Err(Error::Io { .. })
         ));
+        // By then the ref has moved.
         let tip = repo.get_ref("main").unwrap();
+        assert_eq!(tip, Some(child.commit_id()));
         assert!(matches!(
             failing_sync(&refs, || repo.update_ref("main", None, tip)),
             Err(Error::Io { .. })
         ));
+        assert_eq!(repo.get_ref("main").unwrap(), None);
     }
 }

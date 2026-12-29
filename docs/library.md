@@ -11,7 +11,10 @@ graphs it returned the same results 3.1–152× faster
 ([performance](performance.md#algorithm-library-against-networkx-03)). The parameters, defaults and
 return types are in the API reference of
 [algorithms](https://yoichiozaki.github.io/chronograph/docs/reference/algorithms.html) and
-[generators](https://yoichiozaki.github.io/chronograph/docs/reference/generators.html).
+[generators](https://yoichiozaki.github.io/chronograph/docs/reference/generators.html). NetworKit
+and igraph are faster at many of these on one graph
+([measured](alternatives.md#one-graph-that-does-not-change)); what they do not give are
+[exact and repeatable results](alternatives.md#exact-and-repeatable-results) for every version.
 
 ```python
 import chronograph as cg
@@ -74,9 +77,12 @@ assert width >= alg.clique_number(club) - 1
   memory for it: the [spectral measures](#spectral-measures), communicability and what is made of it,
   resistances and Kemeny's constant, `floyd_warshall`, `simrank_similarity`, tours,
   `number_of_spanning_trees`, `minimum_cycle_basis`, `maximum_independent_set`, and the spring,
-  Kamada–Kawai and spectral layouts. So do `non_edges`, link prediction scores for all pairs, and
-  distances and paths between all pairs without a `cutoff`. Some systems promise more memory than they
-  have, by a page file that grows or as macOS does, so look at `n` yourself before you call them.
+  Kamada–Kawai and spectral layouts. So do `non_edges` and link prediction scores for all pairs.
+  How much the distances and paths between all pairs take is known only as they are found: these
+  functions raise the error before they start if the nodes that reach each other both ways are too
+  many already (without a `cutoff`), and otherwise before the first row, with all of its paths, that
+  there is no memory for. Some systems promise more memory than they have, by a page file that grows
+  or as macOS does, so look at `n` yourself before you call them.
 - **Versions.** Every function computes on one snapshot. To follow versions, use the incremental
   indexes: `sssp`, `connectivity`, `strong_components`, `triangles`, `core_numbers`, `max_flow`,
   `spanning_forest` (the forest of `minimum_spanning_forest`), `dominators` and, for any node-local
@@ -87,8 +93,11 @@ assert width >= alg.clique_number(club) - 1
   ([semantics](semantics.md#incremental-pagerank-and-local-measures)).
 - **Cost.** The first call on a snapshot builds a compressed adjacency view in ID order
   (`O(n log n + m)` time, `O((n + m) log n)` on a version that uses few of its lineage's IDs;
-  about `24(n + m)` bytes kept), cached in the snapshot and freed with it
-  ([semantics](semantics.md#algorithm-library-cache)). Native work runs without the GIL, and Ctrl+C
+  about 32 to 44 bytes per node and 24 per edge kept, and more on a version that uses few of those
+  IDs), cached in the snapshot and freed with it
+  ([semantics](semantics.md#algorithm-library-cache)). [A few functions](#compressed-adjacency-rust)
+  that the package also has outside of this module do without the view. Native work runs without the GIL, except for
+  a search that calls a Python [heuristic](#heuristic-estimates), and Ctrl+C
   or a [`cancellation`](python-api.md#stopping-long-calls) with a timeout stops it.
 - **Threads.** Closeness, harmonic and betweenness centralities (and the edge betweenness behind
   `girvan_newman`) split their sources into 16 fixed chunks that run on several threads for large
@@ -105,18 +114,18 @@ Notation below: `n` nodes, `m` edges, `k` the size of a chosen subset, `Δ` the 
 |---|---|---|
 | `bfs`, `dfs` | Versioned-API traversals (also `chronograph.bfs`/`dfs`) on the persistent adjacency, not the compressed view | `O(N + n h + m)` ([dense marks and trie walks](algorithms.md#traversals)) |
 | `bfs_edges`, `bfs_layers`, `bfs_predecessors`, `bfs_successors` | Breadth-first search with NetworkX's `depth_limit`, `reverse` and multi-source semantics | `O(n + m)` |
-| `dfs_edges`, `dfs_preorder_nodes`, `dfs_postorder_nodes`, `dfs_predecessors`, `dfs_successors` | Iterative depth-first search (NetworkX depth semantics) | `O(n + m)` |
+| `dfs_edges`, `dfs_preorder_nodes`, `dfs_postorder_nodes`, `dfs_predecessors`, `dfs_successors` | Iterative depth-first search (NetworkX depth semantics: a start node is always expanded, so `depth_limit=0` gives what 1 gives) | `O(n + m)` |
 | `descendants`, `ancestors`, `has_path`, `node_connected_component` | Reachability | `O(n + m)` |
 
 ## Shortest paths
 
 | Function | Method | Cost |
 |---|---|---|
-| `shortest_path`, `shortest_path_length` | Dijkstra on a binary heap with a push per strict improvement (`weighted=False`: BFS), early exit at the target | `O((n + m) log n)`; BFS `O(n + m)` |
+| `shortest_path`, `shortest_path_length` | Dijkstra on a binary heap with a push per strict improvement (`weighted=False`: BFS), early exit at the target. A weighted `shortest_path` reads the [persistent adjacency](#compressed-adjacency-rust) | `O((n + m) log n)`, for a weighted `shortest_path` `O(bound)` more; BFS `O(n + m)` |
 | `single_source_shortest_path_length`, `single_target_shortest_path_length`, `multi_source_shortest_path_length` | One search, with `cutoff` | `O((n + m) log n)`; BFS `O(n + m)` |
 | `single_source_shortest_path` | One search, then every path built from the tree | the search + the total path length `L` (`Θ(n^2)` on a path graph) |
 | `bidirectional_dijkstra` | Bidirectional Dijkstra | `O((n + m) log n)` |
-| `astar_path`, `astar_path_length` | A* with a Python heuristic (called with the GIL, at most once per node) | `n` heuristic calls and, with a [consistent](#heuristic-estimates) estimate, `O((n + m) log n)`; exponential in the worst case with one that is only admissible |
+| `astar_path`, `astar_path_length` | A* with a Python heuristic (called at most once per node; the search keeps the GIL) | `n` heuristic calls and, with a [consistent](#heuristic-estimates) estimate, `O((n + m) log n)`; exponential in the worst case with one that is only admissible |
 | `all_pairs_shortest_path_length`, `all_pairs_shortest_path` | One search per source; the path form builds every path | `O(n (n + m) log n)`; paths add their total length (`Θ(n^3)` on a path graph) |
 | `floyd_warshall` | Floyd–Warshall | `O(n^3)` |
 | `all_shortest_paths` | All equal-cost simple paths, backwards through the tight predecessor arcs (zero-cost arcs can make them cyclic); a predecessor is taken only if the source stays reachable without revisiting the path, as a reachability search kept while it stays valid shows | one shortest-path search plus at most `O(n + m)` per node of each path |
@@ -159,17 +168,21 @@ sums would round the difference away (NetworkX's float comparisons miss such cyc
 does so, too, if the whole numbers along a path can add up to more than `2**53`, that is if the
 largest one times the number of nodes does; otherwise it compares float sums, which hold every
 sum of whole numbers. The spanning forests compare the costs of the edges exactly. A cost whose
-float sum leaves the `float` range raises `LimitExceededError` where it is reported; the path
-functions still return such a path.
+sum leaves the `float` range raises `LimitExceededError` where it is reported (a sum with a
+fraction also if only a part of it does); the path functions still return such a path.
+
+`cutoff` is the highest cost of a path, itself included. An `int` is compared as it is, not as the
+nearest float, and so is any object with `__index__`, such as NumPy's integers. As in NetworkX, the
+sources are in the result with cost 0 whatever the `cutoff`, also with a negative one.
 
 | Function | Method | Cost |
 |---|---|---|
-| `dijkstra_path`, `dijkstra_path_length`, `single_source_dijkstra`, `single_source_dijkstra_path_length`, `multi_source_dijkstra_path_length` | Dijkstra on nonnegative costs (a negative one raises `InvalidValueError`), with `cutoff` | `O((n + m) log n)` |
+| `dijkstra_path`, `dijkstra_path_length`, `single_source_dijkstra`, `single_source_dijkstra_path_length`, `multi_source_dijkstra_path_length` | Dijkstra on nonnegative costs (a negative one raises `InvalidValueError`), with `cutoff` | `O((n + m) log n)`; the paths of `single_source_dijkstra` add their total length (`Θ(n^2)` on a path graph) |
 | `all_pairs_dijkstra_path_length` | Dijkstra from every node | `O(n (n + m) log n)` |
-| `bellman_ford_path`, `bellman_ford_path_length`, `single_source_bellman_ford`, `single_source_bellman_ford_path_length` | Bellman–Ford in rounds over the improved nodes on exact costs; after round `n` the predecessor graph yields the negative cycle | `O(n m)` worst case |
+| `bellman_ford_path`, `bellman_ford_path_length`, `single_source_bellman_ford`, `single_source_bellman_ford_path_length` | Bellman–Ford in rounds over the improved nodes on exact costs; after round `n` the predecessor graph yields the negative cycle | `O(n m)` worst case; the paths of `single_source_bellman_ford` add their total length |
 | `all_pairs_bellman_ford_path_length` | Bellman–Ford from every node | `O(n² m)` worst case |
 | `negative_edge_cycle`, `find_negative_cycle` | Bellman–Ford from every node at once, or from `source`; the cycle starts at its smallest ID | `O(n m)` worst case |
-| `johnson` | Johnson: Bellman–Ford potentials, then Dijkstra on the reweighted costs, all in exact arithmetic | `O(n m + n (n + m) log n)` |
+| `johnson` | Johnson: Bellman–Ford potentials, then Dijkstra on the reweighted costs, all in exact arithmetic | `O(n m + n (n + m) log n)`; the paths add their total length (`Θ(n^3)` on a path graph) |
 | `minimum_spanning_edges`, `maximum_spanning_edges` | Kruskal on the costs, ties by `(u, v)` | `O(m log m)` |
 
 ```python
@@ -215,13 +228,15 @@ brute-force enumeration of journeys.
 |---|---|---|
 | `earliest_arrival_times`, `earliest_arrival_path` | One pass over the contacts in time order; the path as `(u, v, departure)` contacts | `O(n + c log c)` for `c` contacts |
 | `latest_departure_times` | One reverse pass towards a target | `O(n + c log c)` |
-| `fastest_temporal_durations` | Shortest duration (arrival minus departure), non-dominated `(start, arrival)` pairs per node | `O(n + c log c + c d)` |
-| `shortest_temporal_distances` | Smallest total duration, or with `hops=True` fewest contacts; non-dominated `(arrival, distance)` pairs | `O(n + c log c + c d)` |
+| `fastest_temporal_durations` | Shortest duration (arrival minus departure), non-dominated `(start, arrival)` pairs per node | `O(n + (c + r)(log c + d))` |
+| `shortest_temporal_distances` | Smallest total duration, or with `hops=True` fewest contacts; non-dominated `(arrival, distance)` pairs | `O(n + (c + r)(log c + d))` |
 | `time_window` | The graph of the contacts with `start <= time < end` (a new lineage). Ints and floats compare by value, as in Python, so contacts at one instant are in the same windows | `O(n log n + m log m + c)` for `c` contacts, plus copying the kept attributes |
 
-`d` is the number of non-dominated pairs kept per node (at most the contacts reaching it). Within
-one instant, a contact is revisited only when an instantaneous contact improves the node it
-leaves (enters, for latest departures), so a chain of same-instant contacts costs linear work.
+`d` is the maximum number of non-dominated pairs kept per node. `r` counts extra contact visits
+within the same instant. A contact is revisited only when an instantaneous contact improves the
+node it leaves (enters, for latest departures). Improvements before its next visit share that
+visit. A chain needs only linearly many visits, but even with `d = 1` a better pair can replace
+the current one between visits.
 
 ```python
 flights = cg.Graph(directed=True)                       # minutes since midnight
@@ -251,6 +266,9 @@ assert morning.edge_attr("HND", "ITM", "time") == [480]
 | `resistance_distance`, `effective_graph_resistance` | Gaussian elimination of the grounded Laplacian without subtractions (the star-mesh transform), so results keep a small relative error at any weight scale | `O(n^3)` |
 | `kemeny_constant` | `Σ d(u) d(v) R(u, v) / Σ d(v)` over the pairs of nodes, with the total weights `d` and the resistance distances `R` for the weights as conductances, from the same elimination. An eigenvalue formula would subtract from 1 what rounding cannot tell from 1 when the walk seldom leaves a node or a group | `O(n^3)` |
 
+HyperANF reports the running maximum of the estimated pair counts: changing estimators must
+not undo a reachable pair. `effective_diameter` interpolates on that same sequence.
+
 ## Components and connectivity
 
 | Function | Method | Cost |
@@ -259,7 +277,7 @@ assert morning.edge_attr("HND", "ITM", "time") == [480]
 | `weakly_connected_components`, `number_weakly_connected_components`, `is_weakly_connected` | Directed graphs as undirected | `O(n + m)` |
 | `strongly_connected_components`, `number_strongly_connected_components`, `is_strongly_connected`, `condensation` | Iterative Tarjan | `O(n + m)` |
 | `attracting_components`, `number_attracting_components`, `is_attracting_component`, `is_semiconnected` | On the condensation | `O(n + m)` |
-| `biconnected_components`, `biconnected_component_edges`, `is_biconnected`, `articulation_points`, `bridges` | Iterative Hopcroft–Tarjan | `O(n + m)` |
+| `biconnected_components`, `biconnected_component_edges`, `is_biconnected`, `articulation_points`, `bridges` | Iterative Hopcroft–Tarjan | `O(n + m)` for the search; add `O(m log n)` to sort the biconnected node or edge lists |
 | `isolates`, `is_isolate`, `number_of_isolates` | Degree scan | `O(n)` |
 | `edge_connectivity`, `minimum_edge_cut` | Unit-capacity flows from one node to every other (`n - 1`; `n` around a cycle of all nodes if directed), or one flow between `s` and `t` | `O(n · maxflow)` |
 | `node_connectivity`, `minimum_node_cut` | Flows on the split network: Esfahanian–Hakimi on undirected graphs (`n - 1 - δ + δ(δ - 1)/2` pairs for the minimum degree `δ`), every ordered non-adjacent pair on directed ones, or one flow between `s` and `t` | `O((n + δ^2) · maxflow)` undirected, `O(n^2 · maxflow)` directed |
@@ -270,13 +288,13 @@ assert morning.edge_attr("HND", "ITM", "time") == [480]
 |---|---|---|
 | `degree_centrality`, `in_degree_centrality`, `out_degree_centrality` | Degree / `(n - 1)` | `O(n)` |
 | `closeness_centrality`, `harmonic_centrality` | Wasserman–Faust closeness (incoming distances, as NetworkX), harmonic sums | `O(n (n + m) log n)` |
-| `betweenness_centrality`, `edge_betweenness_centrality`, `betweenness_centrality_subset` | Brandes, sources in parallel; `k` + `seed` samples sources (Brandes–Pich) with NetworkX 3.5+ rescaling. Every equal-cost path counts, including those along zero-weight edges between equally distant nodes; only inside a cycle of such edges (every zero-weight undirected edge is one), where counting simple paths is #P-hard, an edge counts just from the endpoint the search settles first | `O(n (n + m) log n)`; unweighted `O(n (n + m))` |
+| `betweenness_centrality`, `edge_betweenness_centrality`, `betweenness_centrality_subset` | Brandes, sources in parallel; `k` + `seed` samples sources (Brandes–Pich) with NetworkX 3.5+ rescaling. Every equal-cost path counts, including those along zero-weight edges between equally distant nodes; only inside a cycle of such edges (every zero-weight undirected edge is one), where counting simple paths is #P-hard, an edge counts just from the endpoint the search settles first. No shortest path returns to its source, so edges into the source are left out before the cycles are looked for | `O(n (n + m) log n)`; unweighted `O(n (n + m))` |
 | `eigenvector_centrality`, `katz_centrality`, `hits` | Power iteration as NetworkX's pure-Python versions; `ConvergenceError` past `max_iter` | `O(iterations · m)` |
 | `pagerank` | LDBC Graphalytics PageRank (returns `PageRankResult`) | `O(iterations · m)` |
 | `personalized_pagerank` | `networkx.pagerank` (personalization, `nstart`, dangling vectors, weights), same iteration order | `O(iterations · m)` |
 | `laplacian_centrality`, `voterank` | Laplacian energy drop; VoteRank spreaders | `O(Σ d(v)^2)`, `O(k m)` |
 | `subgraph_centrality`, `estrada_index` | Diagonal of the matrix exponential of the adjacency, component by component as for `communicability`, and its sum (`LimitExceededError` beyond the floating-point range, which takes an eigenvalue above about 709) | `O(n^3 log n)` |
-| `communicability`, `communicability_betweenness_centrality` | Matrix exponential of the adjacency by a Taylor polynomial and repeated squaring, adding only nonnegative terms, so even the tiny values between distant nodes keep a small relative error (`LimitExceededError` beyond the floating-point range) | `O(n^3 log n)`; communicability betweenness `O(n^4 log n)` per component |
+| `communicability`, `communicability_betweenness_centrality` | Matrix exponential of the adjacency by a Taylor polynomial and repeated squaring, adding only nonnegative terms, so even the tiny values between distant nodes keep a small relative error (`LimitExceededError` beyond the floating-point range) | `O(n^3 log n)`; betweenness `O(n + m)` setup plus `O(k^4 log k)` per component of size `k ≥ 3` |
 
 `hits` gives every node `1/n` where no edge has a strength: in a graph without edges, and with
 `weighted=True` in one whose weights are all 0.
@@ -288,23 +306,23 @@ alone, and they are computed for `beta = ±1`, to which `tol` then refers.
 
 | Function | Method | Cost |
 |---|---|---|
-| `triangles`, `clustering`, `average_clustering`, `transitivity`, `square_clustering`, `generalized_degree` | Sorted-adjacency intersections; weighted (geometric mean) and directed clustering as NetworkX | `O(Σ d(v)^2)` |
+| `triangles`, `clustering`, `average_clustering`, `transitivity`, `square_clustering`, `generalized_degree` | Sorted-adjacency intersections; weighted (geometric mean) and directed clustering as NetworkX | `O(n + Σ d(v)^2)`; weighted undirected clustering adds `O(log(Δ + 1))` per triangle for weight lookups |
 | `rich_club_coefficient`, `average_neighbor_degree`, `average_degree_connectivity` | Degree statistics | `O(n + m)` |
-| `common_neighbors`, `jaccard_coefficient`, `adamic_adar_index`, `resource_allocation_index`, `preferential_attachment`, `common_neighbor_centrality` | Link prediction scores for given pairs or all non-edges | `O(d(u) + d(v))` per pair; `common_neighbor_centrality` with `alpha < 1` adds one breadth-first search per distinct first node (`O(n + m)` each, `O(n)` memory) |
+| `common_neighbors`, `jaccard_coefficient`, `adamic_adar_index`, `resource_allocation_index`, `preferential_attachment`, `common_neighbor_centrality` | Link prediction scores for given pairs or all non-edges | `O(1 + d(u) + d(v))` per pair after ID lookup or `O(n^2)` non-edge enumeration; Adamic–Adar and resource allocation add `O(log(Δ + 1))` per common neighbor to check for loops; `common_neighbor_centrality` with `alpha < 1` adds one breadth-first search per distinct first node (`O(n + m)` each, `O(n)` memory) |
 | `simrank_similarity` | SimRank iteration (one pair, one source's row, one target's column or all; NetworkX ignores a `target` given without `source` and returns all) | `O(iterations · Σ d(u) d(v))` |
-| `density`, `degree_histogram`, `degree_assortativity_coefficient`, `numeric_assortativity_coefficient`, `attribute_assortativity_coefficient` | Pearson assortativity (NaN when undefined) on differences taken before any rounding, so degrees above `2**53` and values with a large common offset stay distinct; labels are counted exactly | `O(n + m)` |
+| `density`, `degree_histogram`, `degree_assortativity_coefficient`, `numeric_assortativity_coefficient`, `attribute_assortativity_coefficient` | Pearson assortativity (NaN when undefined) on exact differences for degrees and for measurements that are all plain Python integers; other measurements are read as floats before subtraction. Labels are counted exactly | `O(n + m)` |
 | `overall_reciprocity`, `reciprocity`, `is_regular`, `is_k_regular`, `is_complete`, `is_empty`, `number_of_selfloops`, `nodes_with_selfloops`, `non_edges` | Scans | `O(n + m)` (`non_edges` `O(n^2)`) |
 
 ## Directed acyclic graphs
 
 | Function | Method | Cost |
 |---|---|---|
-| `topological_sort`, `lexicographical_topological_sort`, `is_directed_acyclic_graph`, `topological_generations`, `all_topological_sorts` | Kahn's algorithm with a min-heap that every node enters once (lexicographically smallest order; `NotAcyclicError` with a cycle); all orders by backtracking, `limit` stops early | `O(m + n log n)`; all orders `O((m + n log n) log n)` for each one returned |
-| `dag_longest_path`, `dag_longest_path_length` | Dynamic programming in topological order | `O(m + n log n)` |
+| `topological_sort`, `lexicographical_topological_sort`, `topological_generations`, `all_topological_sorts` | Kahn's algorithm with a min-heap for the lexicographically smallest order (`NotAcyclicError` with a cycle); sorted generations; all orders by backtracking, `limit` stops early | `O(m + n log n)`; all orders `O((m + n log n) log n)` for each one returned |
+| `is_directed_acyclic_graph`, `dag_longest_path`, `dag_longest_path_length` | FIFO Kahn check; longest paths by dynamic programming in that order | `O(n + m)` |
 | `transitive_closure`, `transitive_reduction` | Reachability per node (new snapshots) | `O(n m)` |
-| `lowest_common_ancestor`, `all_pairs_lowest_common_ancestor` | Ancestor sets; a batch keeps an endpoint's set until its last use, at most `max(2, 2^24 / n)` sets at once (least recently used out) | `O(n + m)` per pair, `O(n + 2^24)` extra memory |
+| `lowest_common_ancestor`, `all_pairs_lowest_common_ancestor` | Ancestor sets; a batch keeps an endpoint's set until its last use, at most `max(2, 2^24 / n)` sets at once (least recently used out) | `O(n + m)` for validation and per pair; `O(n + 2^24)` scratch in the engine, plus `O(p)` for Python conversion of `p` pairs |
 | `is_d_separator`, `is_minimal_d_separator`, `find_minimal_d_separator` | Moralized ancestral graph | `O(n + m)` |
-| `markov_blanket` | Parents, children and the children's other parents | `O(Σ d(child))` |
+| `markov_blanket` | Parents, children and the children's other parents | After ID lookup, `O(1 + indegree(v))` for a sink; otherwise `O(n + indegree(v) + Σ d(child))` including the scan for sorted output |
 | `dominator_tree` | Lengauer–Tarjan with path compression, iterative (versioned API; the index `dominators` keeps it current across versions) | `O(m log n)` |
 
 ## Cycles, paths and tours
@@ -313,12 +331,12 @@ alone, and they are computed for `beta = ±1`, to which `tol` then refers.
 |---|---|---|
 | `find_cycle`, `girth` | DFS; BFS from every node | `O(n + m)`; `O(n m)` |
 | `simple_cycles` | Johnson's algorithm, or Gupta and Suzumura's bounded search when `length_bound` is below `n` (as NetworkX), from each node `s` in ID order within the strongly connected component of `s` (its biconnected blocks if undirected) among the nodes not before `s`, so acyclic regions are never explored; `limit` stops early | `O((n + m)(c + 1))` for `c` cycles; bounded by `k`: `O((c + n)(k - 1) d^k)` for average degree `d` |
-| `cycle_basis`, `minimum_cycle_basis` | Paton (exact NetworkX port); de Pina with the lifted-graph search | `O(n m)`; `O(m^2 n)` |
+| `cycle_basis`, `minimum_cycle_basis` | Paton (exact NetworkX port); de Pina with lifted-graph searches and bit-vector witnesses | `O(n m)`; for rank `r = m - n + number of components`, `O(n + m log n + r n (n + m log n) + r² ⌈m/64⌉)` including witness updates |
 | `is_eulerian`, `is_semieulerian`, `has_eulerian_path`, `eulerian_circuit`, `eulerian_path` | Hierholzer | `O(n + m)` |
 | `all_simple_paths`, `is_simple_path` | Iterative DFS with `cutoff` (NetworkX ≥ 3.4 semantics), continuing only through neighbors from which a target off the path is within the remaining edges, as a reachability search kept while it stays valid shows | at most `O(n + m)` per node of each path |
 | `hamiltonian_path`, `hamiltonian_cycle` | Exact dynamic programming over subsets; at most 22 nodes | `O(2^n n^2)` bit operations (`n (n - 1) 2^(n - 2)` extensions on a complete graph), `4 · 2^n` bytes |
 | `feedback_arc_set` | Eades–Lin–Smyth ordering, or exact (minimum) by subset DP per strongly connected component of at most 20 nodes | `O(n + m)` per pass; exact `O(2^k k^2)` |
-| `traveling_salesman_problem` | Tour over chosen nodes on the metric closure, expanded into paths; `method`: `christofides`, `greedy`, `two_opt` (2-opt + relocation, `O(1)` move pricing), `simulated_annealing`, `threshold_accepting` (seeded), `exact` (Held–Karp, ≤ 16 nodes) | closure `O(k (n + m) log n)` + method |
+| `traveling_salesman_problem` | Tour over chosen nodes on the metric closure, expanded into paths; `method`: `christofides`, `greedy`, `two_opt` (2-opt + relocation of single nodes, also of the first one, until no move helps; `O(1)` move pricing), `simulated_annealing`, `threshold_accepting` (seeded), `exact` (Held–Karp, ≤ 16 nodes) | closure `O(k (n + m) log n)` + method |
 | `christofides`, `greedy_tsp` | On a complete graph's weights, as NetworkX | `O(n^3)`, `O(n^2)` |
 | `is_tournament`, `tournament_hamiltonian_path`, `score_sequence` | Tournament checks; insertion Hamiltonian path | `O(n^2)` |
 
@@ -333,7 +351,7 @@ alone, and they are computed for `beta = ±1`, to which `tol` then refers.
 | `steiner_tree` | Mehlhorn or Kou approximation | `O((n + m) log n)` / `O(k (n + m) log n)` |
 | `is_chordal`, `chordal_graph_cliques`, `chordal_graph_treewidth` | Maximum cardinality search and the Tarjan–Yannakakis test | `O(n + m log n)` |
 | `complete_to_chordal_graph` | MCS-M minimal triangulation (minimax path searches) | `O(n m log n)` |
-| `treewidth_min_degree`, `treewidth_min_fill_in`, `treewidth_exact` | Elimination heuristics building `(width, bags, tree_edges)` as NetworkX's `treewidth_decomp`; exact by subset DP for components of at most 20 nodes | heuristics `O(n · Δ^2)` per step; exact `O(2^k k^2)` |
+| `treewidth_min_degree`, `treewidth_min_fill_in`, `treewidth_exact` | Elimination heuristics building `(width, bags, tree_edges)` as NetworkX's `treewidth_decomp`; exact by subset DP for components of at most 20 nodes, whose decompositions are joined at the first bag | heuristics `O(n · Δ^2)` per step; exact `O(2^k k^2)` per component of `k` nodes and `O(n + m)` around them |
 
 ## Matchings, covers and assignment
 
@@ -356,11 +374,11 @@ alone, and they are computed for `beta = ±1`, to which `tol` then refers.
 | `find_cliques`, `node_clique_number` | Bron–Kerbosch with Tomita pivoting over a degeneracy order | `O(3^{n/3})` worst case |
 | `max_clique`, `clique_number` | Branch and bound with coloring bounds | exponential worst case |
 | `max_weight_clique` | NetworkX's branch and bound with greedy independent-set bounds | exponential worst case |
-| `greedy_color`, `is_proper_coloring` | Greedy with NetworkX's strategies (largest first, smallest last, DSatur, independent set, connected sequential, random) | `O(n + m)`–`O(n^2)` |
-| `chromatic_number`, `optimal_coloring` | DSatur branch and bound | exponential worst case |
-| `chromatic_polynomial`, `tutte_polynomial` | Deletion–contraction with loops and bridges factored out, on each block (biconnected component) separately, the block polynomials multiplied; exact integer coefficients (`LimitExceededError` if a coefficient does not fit 128 bits) | `O(Σ_B τ_B m_B log m_B)` for the blocks `B`, with `τ_B ≤ C(m_B, n_B − 1)` spanning trees, plus `O(n (n + m) (r + 1)² log(n + m))` for the products, `r = m − n + c` |
+| `greedy_color`, `is_proper_coloring` | Greedy with NetworkX's strategies (largest first, smallest last, DSatur, independent set, connected sequential, random); self-loops are ignored | `O(n + m)`–`O(n^2)`; `independent_set` `O(n^2 + k m)` for `k` sets, on a complete graph `O(n^2)` |
+| `chromatic_number`, `optimal_coloring` | DSatur branch and bound; self-loops are ignored | exponential worst case |
+| `chromatic_polynomial`, `tutte_polynomial` | Deletion–contraction with loops and bridges factored out, on each block (biconnected component) separately, the block polynomials multiplied; a graph with a self-loop has no proper coloring here and the chromatic polynomial `[0]`, while the coloring functions above ignore self-loops; exact integer coefficients (`LimitExceededError` if a coefficient does not fit 128 bits) | `O(Σ_B τ_B m_B log m_B)` for the blocks `B`, with `τ_B ≤ C(m_B, n_B − 1)` spanning trees, plus `O(n (n + m) (r + 1)² log(n + m))` for the products, `r = m − n + c` |
 | `core_number`, `k_core`, `k_shell`, `k_crust`, `k_corona`, `onion_layers` | Batagelj–Zaveršnik peeling | `O(n + m)` |
-| `truss_numbers`, `k_truss` | Triangle-support peeling; triangles found by probing the smaller endpoint row in the larger | `O(m^{1.5} log m)` |
+| `truss_numbers`, `k_truss` | Triangle-support peeling; triangles found by probing the smaller endpoint row in the larger; `k_truss` takes `k ≥ 2` | `O(m^{1.5} log m)` |
 | `densest_subgraph` | Charikar's peeling and Greedy++ iterations | `O(iterations · m log n)` |
 
 ## Flows and cuts
@@ -387,12 +405,12 @@ arithmetic before they return; see [linear programs](linear-programming.md).
 
 | Function | Method | Cost |
 |---|---|---|
-| `modularity`, `partition_quality`, `is_partition` | Newman modularity (Leicht–Newman if directed, `resolution`); coverage and performance | `O(n + m)` |
+| `modularity`, `partition_quality`, `is_partition` | Newman modularity (Leicht–Newman if directed, `resolution`); coverage and performance. Empty communities are allowed, except in `quotient_graph` | `O(n + m)` |
 | `louvain_communities` | Louvain with NetworkX's local moving and aggregation (seeded) | ~`O(m log n)` |
 | `leiden_communities` | Leiden: fast local moving, refinement into well-connected subcommunities, aggregation; `metric` CPM (default, as NetworkX) or modularity; every community connected (seeded) | ~`O(m log n)` |
 | `greedy_modularity_communities` | Clauset–Newman–Moore with lazy heaps, merge for merge equal to NetworkX (`cutoff`, `best_n`) | `O(m d log n)` |
 | `label_propagation_communities`, `asyn_lpa_communities`, `fast_label_propagation_communities`, `label_propagation` | Semi-synchronous (deterministic, equal to NetworkX), asynchronous and fast label propagation (seeded); LDBC CDLP. The first two raise `ConvergenceError` instead of returning labels that are not all most frequent after `10 n + 100` rounds or `100 n + 100` sweeps | `O(iterations · m)` |
-| `k_clique_communities`, `girvan_newman`, `kernighan_lin_bisection` | Clique percolation; edge-betweenness removal hierarchy; Kernighan–Lin with NetworkX's heap tie-breaking | output-sensitive; `O(m^2 n)`; `O(iterations · m log n)` |
+| `k_clique_communities`, `girvan_newman`, `kernighan_lin_bisection` | Clique percolation (every maximal clique is enumerated and those of at least `k` nodes are held, unless a greedy coloring with fewer than `k` colors rules them out); edge-betweenness removal hierarchy; Kernighan–Lin with NetworkX's heap tie-breaking | `O(3^{n/3})` cliques in the worst case, also for an empty result, and a comparison of every two held cliques that share a node; `O(m^2 n)`; `O(iterations · m log n)` |
 
 A non-finite `resolution` (and Louvain's `threshold`) raises `InvalidValueError` in
 `modularity`, `louvain_communities`, `greedy_modularity_communities` and
@@ -403,7 +421,8 @@ finite: it multiplies the product of two shares of the total degree, which is at
 
 | Function | Method | Cost |
 |---|---|---|
-| `is_isomorphic`, `find_isomorphism`, `all_isomorphisms`, `could_be_isomorphic` | Color refinement (class by class, all but the largest part of a split class again), then VF2++-style matching order with an explicit stack of cursors (free host nodes of each color in linked lists, no candidate copies: `O(n + m)` space); `weighted` matches weights | refinement and order `O((n + m) log^2 n)`; the search exponential in the worst case, nearly linear when no choice has to be taken back |
+| `is_isomorphic`, `find_isomorphism`, `all_isomorphisms` | Color refinement (class by class, all but the largest part of a split class again), then VF2++-style matching order with an explicit stack of cursors (free host nodes of each color in linked lists, no candidate copies: `O(n + m)` space); `weighted` matches weights | refinement and order `O((n + m) log^2 n)`; the search exponential in the worst case, nearly linear when no choice has to be taken back |
+| `could_be_isomorphic` | Equal degrees, then triangles, then maximal cliques of the nodes (NetworkX's necessary conditions; only degrees if directed); the cliques are counted without being stored | `O(n + m)` space; the cliques take `O(3^{n/3})` time in the worst case |
 | `subgraph_isomorphisms`, `is_subgraph_isomorphic` | Induced (default) or not (monomorphisms); mappings pattern → host | exponential worst case |
 | `weisfeiler_lehman_graph_hash`, `weisfeiler_lehman_subgraph_hashes` | Weisfeiler–Lehman with BLAKE2b, identical to NetworkX ≥ 3.5 (node labels, edge weights) | `O(iterations · m log m)` |
 
@@ -424,7 +443,9 @@ eigenvalue is repeated, as in complete graphs, cycles and grids of equal sides, 
 projection of the first node onto the eigenspace (of the next one if that projection is 0). So
 the vector is unique, whatever the solver finds first. `spectral_ordering` sorts by decreasing
 value and breaks ties by ID. Values are tied if they follow each other within the rounding errors:
-`16 n ε` over the relative gap to the next eigenvalue, at most `1e-8`. Symmetric nodes, whose
+`16 n ε` over the relative gap to the next eigenvalue, at most `1e-8`. This is also the threshold
+for a zero coordinate or projection. For a repeated eigenvalue, normalizing the projection
+divides the tie tolerance by its length, still capped at `1e-8`. Symmetric nodes, whose
 values are equal, are therefore in ID order.
 
 ```python
@@ -439,9 +460,9 @@ assert abs(alg.algebraic_connectivity(pairs, weighted=True) - 1) < 1e-15
 
 | Function | Method | Cost |
 |---|---|---|
-| `triadic_census` | Batagelj–Mrvar subquadratic census (16 MAN types) | `O(m Δ)` |
+| `triadic_census` | Batagelj–Mrvar census (16 MAN types), marking arc directions for each adjacent pair | `O(n + m Δ)` |
 | `constraint`, `local_constraint`, `effective_size` | Burt's structural holes (Borgatti's form for unweighted undirected graphs) | `O(Σ d(v)^2 log Δ)` |
-| `harmonic_function`, `local_and_global_consistency` | Label spreading as NetworkX's node classification (any hashable labels) | `O(max_iter · m · classes)` |
+| `harmonic_function`, `local_and_global_consistency` | Label spreading as NetworkX's node classification (any hashable labels; of equal ones such as `1` and `True`, the one of the smallest node ID is returned). `harmonic_function` keeps the given labels from the first round on; with `max_iter=0` both give every node the first class | `O(max_iter · m · classes)` |
 
 ## Walks and local clustering
 
@@ -449,7 +470,10 @@ assert abs(alg.algebraic_connectivity(pairs, weighted=True) - 1) < 1e-15
 |---|---|---|
 | `random_walks`, `node2vec_walks` | Uniform or weighted walks (DeepWalk); node2vec's `p`/`q` second-order bias, recomputed over the current node's neighbors at every step (seeded) | `O(n + m + walks · length · log Δ)`; node2vec `O(n + m + walks · length · Δ log Δ)` |
 | `approximate_personalized_pagerank` | Andersen–Chung–Lang push on the lazy walk; residual below `epsilon · d(v)`; `alpha` in `(0, 1]` with `1 - alpha` rounding below 1 (`LimitExceededError` if it takes more than `2**32` pushes, at once where that is certain) | at most `1 / (epsilon · alpha)` pushes, on a small graph about `n ln(1 / epsilon) / alpha` |
-| `sweep_cut`, `pagerank_nibble` | Best-conductance prefix of a score order; PageRank-Nibble local cluster (the push above, then a sweep) | `O(Σ d(v) + k log k)` for the sweep |
+| `sweep_cut`, `pagerank_nibble` | Best-conductance prefix in decreasing order of positive scores; PageRank-Nibble uses the push above, then sweeps by degree-normalized score | For `k` positive scores, expected `O(Σ d(v) + k log k)` over those nodes after ID lookup (`O(log n)` per supplied score). Add `O(n + m)` for weighted volume or Nibble's walk and degree setup |
+
+In exact arithmetic the push scores are lower bounds. Floating-point rounding can put a score
+slightly above its exact value even for tiny `epsilon`; no score exceeds 1.
 
 ## Planarity and layouts
 
@@ -483,11 +507,11 @@ their attributes, its edges do not.
 |---|---|---|
 | `subgraph`, `edge_subgraph`, `ego_graph`, `complement`, `reverse`, `to_directed`, `to_undirected` | New snapshots | `O(n + m)` (`complement` `O(n^2)`) |
 | `union`, `disjoint_union`, `compose`, `intersection`, `difference`, `symmetric_difference` | Set operations on node and edge sets | `O((n + m) log(n + m))` |
-| `cartesian_product`, `tensor_product`, `strong_product`, `lexicographic_product`, `line_graph` | Products with `a<separator>b` node IDs; line graphs | output-sized |
+| `cartesian_product`, `tensor_product`, `strong_product`, `lexicographic_product`, `line_graph` | Products with `a<separator>b` node IDs; line graphs. Two equal IDs raise `InvalidValueError`: choose another `separator` (one character that is in no node ID is always safe) | output-sized |
 | `power` | `k`-th power: a breadth-first search from every node, no farther than `k` hops | the edges at the nodes within `k - 1` hops of every node: `O(n + m)` for `k = 1`, `O(Σ d(v)^2)` for `k = 2` |
 | `contracted_nodes`, `quotient_graph`, `relabel_nodes` | Contraction, block graphs, renaming (mapping or callable) | `O(n + m)` |
 | `double_edge_swap`, `connected_double_edge_swap`, `directed_edge_swap` | Degree-preserving swaps (connectivity kept by Gkantsidis et al.'s window) | `O(nswap · Δ)` (+ connectivity checks) |
-| `random_reference`, `lattice_reference`, `sigma`, `omega` | Maslov–Sneppen and Sporns reference graphs; small-world coefficients | `O(niter · m · (n + m))` |
+| `random_reference`, `lattice_reference`, `sigma`, `omega` | Maslov–Sneppen and Sporns reference graphs (a graph with fewer than `(n - 1) / 2` edges comes back unchanged: a round makes `floor(2m / (n - 1))` attempts); small-world coefficients | `O(niter · m · (n + m))` |
 
 ## Generators
 
@@ -495,7 +519,7 @@ their attributes, its edges do not.
 `grid_2d_graph`'s `"i,j"`, `hypercube_graph`'s bit strings and the named datasets). Sizes are
 checked before anything is built: more than `2**32 - 2` nodes, or an edge count that cannot be
 allocated, raises `LimitExceededError` (as in the products, complements and line graphs above).
-Deterministic families equal their NetworkX namesakes edge for edge:
+The classic and the named graphs equal their NetworkX namesakes edge for edge:
 
 - Classic: `empty_graph`, `complete_graph`, `cycle_graph`, `path_graph`, `star_graph`,
   `wheel_graph`, `complete_bipartite_graph`, `complete_multipartite_graph`, `turan_graph`,
@@ -504,14 +528,18 @@ Deterministic families equal their NetworkX namesakes edge for edge:
   `binomial_tree`, `caveman_graph`, `connected_caveman_graph`.
 - Named: `karate_club_graph` (Zachary's weights with `weighted=True`; `karate_club_mr_hi` lists
   Mr. Hi's faction), `florentine_families_graph`, `petersen_graph`, `krackhardt_kite_graph`.
-- Random (seeded): `gnp_random_graph` (geometric skipping, `O(n + m)`), `gnm_random_graph`,
+- Random (seeded): `gnp_random_graph` (geometric skipping), `gnm_random_graph`,
   `barabasi_albert_graph`, `powerlaw_cluster_graph`, `watts_strogatz_graph`,
   `newman_watts_strogatz_graph`, `random_regular_graph`, `stochastic_block_model` (geometric
-  skipping per block pair), `planted_partition_graph`, `random_geometric_graph` (grid buckets,
-  expected `O(n + m)`), `random_labeled_tree`, `random_tournament`.
-- Degree sequences: `havel_hakimi_graph`, `is_graphical` (Erdős–Gallai in `O(n log n)`).
+  skipping per block pair), `planted_partition_graph`, `random_geometric_graph` (grid
+  buckets), `random_labeled_tree`, `random_tournament`. Geometric skipping and grid buckets find
+  the edges in (expected) `O(n + m)`. Building the version then sorts the neighbors of every node.
+- Degree sequences: `havel_hakimi_graph` (deterministic, but with
+  [other ties](#deliberate-differences-from-networkx) than NetworkX), `is_graphical`
+  (Erdős–Gallai in `O(n log n)`).
 
-Domains are those of NetworkX: `turan_graph` needs `1 <= r <= n`, `random_regular_graph`
+Domains are those of NetworkX: the offsets of `circulant_graph` may be negative, `turan_graph`
+needs `1 <= r <= n`, `random_regular_graph`
 `d < n` (so no graph without nodes) and `random_labeled_tree` at least one node. Two
 degenerate sizes differ on purpose: `hypercube_graph(0)` is the single node `"0"` (NetworkX
 returns the null graph although `Q_n` has `2**n` nodes), and `full_rary_tree(0, n)` raises
@@ -529,10 +557,18 @@ assert alg.sigma(a, niter=2, nrand=2, seed=1) > 1               # a small world
 ## Compressed adjacency (Rust)
 
 Every function above that takes a snapshot runs on a compressed sparse row (CSR) view of it,
-except the versioned-API ones (`bfs`, `dfs`, `dominator_tree`), which read the persistent
-adjacency; `linear_sum_assignment` and the generators take no snapshot. The view is built once
-per snapshot ([cost](semantics.md#algorithm-library-cache)) and cached. Rust code can read it
-without copying through
+except those of the versioned API; `linear_sum_assignment` and the generators take no snapshot.
+
+- `bfs`, `dfs`, a weighted `shortest_path`, `strongly_connected_components`, `topological_sort`,
+  `minimum_spanning_forest`, `bridges`, `articulation_points` and `dominator_tree` read the
+  persistent adjacency. A single query on a new version so costs no view, but every call fills arrays
+  with a slot for each handle below the version's [`bound`](algorithms.md), which is larger than `n`
+  if the version uses few of its lineage's IDs: `O(bound)` time and memory on top of the costs above.
+- `pagerank` and `label_propagation` make arrays of their own in ID order on every call, in the time
+  that building the view takes.
+
+The view is built once per snapshot ([cost](semantics.md#algorithm-library-cache)) and cached. Rust
+code can read it without copying through
 `chronograph_core::algorithms::compressed_adjacency(&snapshot)`: `ids()` (node `i` is the `i`-th
 ID in UTF-8 byte order), `node_index(id)`, `out_offsets()`, `out_targets()` and `out_weights()`
 for the outgoing arcs, and `in_offsets()`, `in_sources()` and `in_weights()` for the incoming
@@ -590,12 +626,14 @@ inputs with a sensible answer, or has a bug:
 - `union` raises on overlapping node sets, `relabel_nodes` raises instead of merging nodes, and
   `intersection`, `difference` and `symmetric_difference` accept different node sets.
 - `contracted_nodes` and `to_undirected` keep the smaller weight on collisions; `quotient_graph`
-  weighs a directed block arc by the arcs in its own direction and raises `LimitExceededError`
+  raises `InvalidValueError` for an empty block, which has no member to name it (NetworkX adds a
+  node for it), weighs a directed block arc by the arcs in its own direction and raises `LimitExceededError`
   when a block's total weight exceeds the largest edge weight, `2**64 - 1`.
 - `bipartite_density` raises `InvalidValueError` unless `nodes` is one side of a bipartition
   (NetworkX divides by zero for an empty or full side and returns a number for sides that
   contain an edge); `bipartite_vertex_cover` likewise rejects a matching that is not a maximum
   matching of the graph.
+- `k_truss` raises `InvalidValueError` for `k < 2` (NetworkX returns the 2-truss).
 - `complete_to_chordal_graph` always returns the MCS-M elimination order (NetworkX returns zeros
   for chordal input); `communicability_betweenness_centrality` gives 0, not NaN, to pairs in
   different components; Kamada–Kawai uses stress majorization and the largest distance plus one
@@ -609,6 +647,10 @@ inputs with a sensible answer, or has a bug:
   ends in proportion to the degrees, so that `p=0` is the Barabási–Albert model. NetworkX counts a
   node that a triangle has reached once more when it is drawn: about half of its graphs with `n=40`,
   `m=3` and `p=0.5` miss edges.
+- `havel_hakimi_graph` joins the node of largest remaining degree to the next largest ones, and takes
+  the smaller number first among equal degrees. NetworkX takes the node that came last to a degree,
+  so that both graphs have the degrees asked for but can have other edges, and it numbers only the
+  nodes of positive degree: for `[0, 1, 1]` it joins 0 and 1.
 - `random_regular_graph` follows the random pairing of edge ends with random switches of edges,
   because the pairing alone prefers some graphs (on 6 nodes with `d=2`, two triangles 31% of the
   time instead of 14%).

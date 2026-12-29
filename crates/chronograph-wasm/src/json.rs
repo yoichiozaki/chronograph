@@ -22,8 +22,8 @@ pub(crate) enum Json {
     Str(String),
     Arr(Vec<Json>),
     Obj(Vec<(String, Json)>),
-    /// A document that the library has written, for a response. The parser never gives one, and it can
-    /// nest deeper than a request.
+    /// JSON that is already written: a document of the library for a response, which can nest deeper
+    /// than a request, or an integer beyond `i128` in a context of JSON-LD. The parser never gives one.
     Written(String),
 }
 
@@ -84,7 +84,6 @@ impl Json {
     }
 
     /// The compact serialization of `self`.
-    #[cfg(test)]
     pub(crate) fn to_text(&self) -> String {
         let mut out = String::new();
         self.write(&mut out);

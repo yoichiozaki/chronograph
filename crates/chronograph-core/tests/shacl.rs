@@ -12,7 +12,7 @@ use chronograph_core::ontology::{Profile, Reasoner};
 use chronograph_core::rdf::{self, Dataset, Format, Graphs, ParseOptions, Quad, RdfView};
 use chronograph_core::shacl::{Path, Shapes, ValidationResult, Validator};
 use chronograph_core::{Error, Graph, Snapshot, UpdateMode, UpdatePolicy, Value};
-use common::ONE_IN;
+use common::{ONE_IN, small_stack};
 
 const EX: &str = "http://example.org/";
 const SH: &str = "http://www.w3.org/ns/shacl#";
@@ -1602,7 +1602,7 @@ fn shapes_graphs_follow_the_syntax_rules_of_the_recommendation() {
     let count = |group: &str| cases.iter().filter(|(n, _)| n.starts_with(group)).count();
     assert_eq!(
         (count("ok/"), count("ill/"), count("beyond/")),
-        (13, 93, 76)
+        (13, 93, 77)
     );
 }
 
@@ -1710,8 +1710,8 @@ fn shapes_nest_as_deep_as_the_limit_whatever_their_order() {
     };
     // The main thread of a program on Windows has a stack of 1 MiB.
     std::thread::scope(|scope| {
-        let small = std::thread::Builder::new().stack_size(1 << 20);
-        small.spawn_scoped(scope, nest).unwrap().join().unwrap();
+        let nested = small_stack(1).spawn_scoped(scope, nest);
+        nested.unwrap().join().unwrap();
     });
 }
 
@@ -3156,7 +3156,6 @@ fn queries_nest_as_deep_as_sparql_allows() {
     ];
     // The stack of WebAssembly, 1 MiB. A build without optimizations needs up to three times as much.
     let mib = if cfg!(debug_assertions) { 3 } else { 1 };
-    let thread = std::thread::Builder::new().stack_size(mib << 20);
     let test = move || {
         let mut g = Graph::new_multi(true);
         load(&mut g, "ex:a ex:p 1 .");
@@ -3191,7 +3190,7 @@ fn queries_nest_as_deep_as_sparql_allows() {
             );
         }
     };
-    thread.spawn(test).unwrap().join().unwrap();
+    small_stack(mib).spawn(test).unwrap().join().unwrap();
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -258,19 +258,26 @@ pub(super) fn category_of(c: char) -> u32 {
 
 fn loose(name: &str) -> String {
     name.chars()
-        .filter(|c| !matches!(c, ' ' | '-' | '_'))
+        .filter(|&c| c != '-')
         .flat_map(char::to_lowercase)
         .collect()
 }
 
 /// The set of a character property `\p{name}`: a general category (`Lu`, `L`, ...) or a block
 /// (`IsBasicLatin`; block names are those of Blocks.txt without spaces, also matched loosely,
-/// ignoring case, spaces, hyphens and underscores). `None` for an unknown name.
+/// ignoring case and hyphens). `None` for an unknown name and for one with other characters than
+/// letters, digits and hyphens, which XML Schema does not allow (production `IsBlock`).
 pub(super) fn property(name: &str) -> Option<CharSet> {
     if let Some(mask) = category_mask(name) {
         return Some(categories(mask));
     }
     let block = name.strip_prefix("Is")?;
+    if !block
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return None;
+    }
     let found = BLOCKS.iter().find(|(n, _, _)| *n == block).or_else(|| {
         let wanted = loose(block);
         BLOCKS.iter().find(|(n, _, _)| loose(n) == wanted)

@@ -658,8 +658,8 @@ class Integration:
     correspondences, whose confidence, matcher and provenance are edge attributes."""
     taxonomy: Snapshot
     """The taxonomy view: a simple directed graph with a node per group of equivalent named
-    classes (its smallest IRI; attributes ``members`` and ``ontologies``) and an edge from each
-    group to each of its direct superclass groups."""
+    classes, without the terms of RDF, RDFS, OWL and XSD (its smallest IRI; attributes ``members``
+    and ``ontologies``) and an edge from each group to each of its direct superclass groups."""
     correspondences: tuple[Correspondence, ...]
     """The correspondences written, sorted."""
     repair: Repair | None

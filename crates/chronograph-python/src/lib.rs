@@ -24,6 +24,7 @@ mod arg;
 mod arrow;
 mod attrs;
 mod cancel;
+mod csr;
 mod datalog;
 mod dominators;
 mod incremental;
@@ -33,6 +34,7 @@ mod ontology;
 mod query;
 mod rdf;
 mod repo;
+mod resolve;
 mod shacl;
 mod spanning;
 mod sparql;
@@ -41,6 +43,7 @@ mod standing;
 use arg::Items;
 use attrs::{Slot, Target, attrs_to_dict, check_key, extract_attrs, option_to_py, to_value};
 use cancel::{Compute, Objects, dict, list};
+use resolve::Resolve;
 
 /// Exception classes of `chronograph._errors`, imported on first use.
 mod exc {
@@ -567,8 +570,9 @@ impl PyGraph {
                 Workspace::Lost => return Err(unusable()),
                 Workspace::Taken(by) if *by == thread::current().id() => {
                     return Err(PyRuntimeError::new_err(
-                        "this Graph is in use by the call that this code (a signal handler or \
-                         finalizer) has interrupted",
+                        "this Graph is in use by the call that has called this code (a function \
+                         given to it) or that this code (a signal handler or finalizer) has \
+                         interrupted",
                     ));
                 }
                 Workspace::Taken(_) => drop(workspace),
@@ -703,8 +707,8 @@ fn convert_items<T>(
     mut convert: impl FnMut(&Bound<'_, PyAny>) -> PyResult<T>,
 ) -> PyResult<(Vec<T>, Option<PyErr>)> {
     let mut out = Vec::new();
-    for item in items.try_iter()? {
-        objects.next(items.py())?;
+    let mut iter = items.try_iter()?;
+    while let Some(item) = objects.read(items.py(), &mut iter)? {
         match item.and_then(|item| convert(&item)) {
             Ok(x) => out.push(x),
             Err(e) => return Ok((out, Some(e))),
@@ -720,8 +724,8 @@ fn node_attr_items(
     objects: &Objects,
 ) -> PyResult<(Vec<NodeAttrItem>, Option<PyErr>)> {
     let mut out = Vec::new();
-    for entry in attrs::elements(values)? {
-        objects.next(values.py())?;
+    let mut entries = attrs::elements(values)?;
+    while let Some(entry) = objects.read(values.py(), &mut entries)? {
         let converted = entry.and_then(|(node, attrs)| {
             let node = check_id(&node, "node id")?;
             let mut items = Vec::new();
@@ -743,8 +747,8 @@ fn edge_attr_items(
     objects: &Objects,
 ) -> PyResult<(Vec<EdgeAttrItem>, Option<PyErr>)> {
     let mut out = Vec::new();
-    for entry in attrs::elements(values)? {
-        objects.next(values.py())?;
+    let mut entries = attrs::elements(values)?;
+    while let Some(entry) = objects.read(values.py(), &mut entries)? {
         let converted = entry.and_then(|(edge, attrs)| {
             let (u, v) = extract_pair(&edge)?;
             let mut items = Vec::new();
@@ -1124,16 +1128,24 @@ impl PyGraph {
     /// So no conflict is about a node. A node that stood alone before stays unless the change removes
     /// it, and one that the change adds is there afterwards. In RDF, each annotation of a triple comes
     /// and goes by itself as well, wherever a version keeps it.
-    #[pyo3(signature = (changes, *, implied_nodes = false))]
+    ///
+    /// ``resolve`` settles conflicts as in ``merge``: ``"ours"`` keeps what the workspace has, and
+    /// ``"theirs"`` makes the change. What comes back here has what the change set says about it, and
+    /// no more: where that does not tell the weight of an edge, it stays a conflict. (``merge``,
+    /// ``rebase`` and ``revert`` know the whole version.)
+    #[pyo3(signature = (changes, *, implied_nodes = false, resolve = None))]
     fn apply_diff(
         &self,
         py: Python<'_>,
         changes: PyRef<'_, PyDiff>,
         implied_nodes: bool,
+        resolve: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<()> {
-        let (changes, nodes) = (changes.inner.clone(), rule(implied_nodes));
+        let (changes, resolve) = (changes.inner.clone(), Resolve::read(resolve)?);
         self.taken(py, |g| {
-            py.compute(move || g.apply_diff_with(&changes, nodes)).py()
+            resolve.run(py, implied_nodes, move |options| {
+                g.apply_diff_with(&changes, options)
+            })
         })
     }
 
@@ -2259,8 +2271,8 @@ fn extract_names(items: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<Arc<str>>> {
     let mut out = Vec::new();
     if let Some(items) = items {
         let objects = Objects::default();
-        for item in items.try_iter()? {
-            objects.next(items.py())?;
+        let mut iter = items.try_iter()?;
+        while let Some(item) = objects.read(items.py(), &mut iter)? {
             out.push(check_id(&item?, "node id")?.into());
         }
     }
@@ -2271,8 +2283,8 @@ fn extract_weighted(items: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<core::Weig
     let mut out = Vec::new();
     if let Some(items) = items {
         let objects = Objects::default();
-        for item in items.try_iter()? {
-            objects.next(items.py())?;
+        let mut iter = items.try_iter()?;
+        while let Some(item) = objects.read(items.py(), &mut iter)? {
             let (u, v, w) = extract_triple(&item?)?;
             out.push((u.into(), v.into(), w));
         }
@@ -2295,8 +2307,8 @@ fn extract_node_attr_changes(
     let mut out = Vec::new();
     if let Some(items) = items {
         let objects = Objects::default();
-        for item in items.try_iter()? {
-            objects.next(items.py())?;
+        let mut iter = items.try_iter()?;
+        while let Some(item) = objects.read(items.py(), &mut iter)? {
             let item = item?;
             check_arity(
                 &item,
@@ -2320,8 +2332,8 @@ fn extract_edge_attr_changes(
     let mut out = Vec::new();
     if let Some(items) = items {
         let objects = Objects::default();
-        for item in items.try_iter()? {
-            objects.next(items.py())?;
+        let mut iter = items.try_iter()?;
+        while let Some(item) = objects.read(items.py(), &mut iter)? {
             let item = item?;
             check_arity(
                 &item,
@@ -2509,11 +2521,26 @@ impl PyDiff {
     /// The net change of applying this change set and then ``other``, sorted like diff()
     /// output; entries that cancel out disappear. ``directed`` tells how to match edges (for
     /// undirected graphs (u, v) and (v, u) are one edge). InvalidValueError if ``other`` does not
-    /// start where this one ends, or if a change set lists a key twice.
-    #[pyo3(signature = (other, *, directed))]
-    fn then(&self, py: Python<'_>, other: PyRef<'_, PyDiff>, directed: bool) -> PyResult<PyDiff> {
+    /// start where this one ends, or if a change set lists a key twice. Set ``multigraph=True``
+    /// to compose parallel-edge records without their optional projected edges.
+    #[pyo3(signature = (other, *, directed, multigraph=false))]
+    fn then(
+        &self,
+        py: Python<'_>,
+        other: PyRef<'_, PyDiff>,
+        directed: bool,
+        multigraph: bool,
+    ) -> PyResult<PyDiff> {
         let (a, b) = (self.inner.clone(), other.inner.clone());
-        let inner = py.compute(move || a.then(&b, directed)).py()?;
+        let inner = py
+            .compute(move || {
+                if multigraph {
+                    a.then_multigraph(&b, directed)
+                } else {
+                    a.then(&b, directed)
+                }
+            })
+            .py()?;
         Ok(PyDiff::from(inner))
     }
 
@@ -2609,8 +2636,19 @@ fn diff_since_common_ancestor(
 /// annotations counts. Two versions without isolated nodes give a merge without them, so
 /// ``rdf.serialize`` can write it, and ``merge(theirs, ours)`` gives the same content or conflicts as
 /// well.
+///
+/// ``resolve`` settles conflicts instead of raising them; everything else is merged as before.
+/// ``"ours"`` or ``"theirs"`` lets that side win every conflict. A function is called with each
+/// ``Conflict`` and returns ``"ours"``, ``"theirs"``, a value of its own (``conflict.settle(value)``), or
+/// None to leave it: then MergeConflictError lists what is left. Its exceptions come through. Where one
+/// side has removed a node or an edge that the other one has changed or linked to, the removal wins or
+/// loses as a whole: if it wins, all of that goes, too, and if it loses, the element is there as the
+/// other side has it, with its attributes, and a node with those of its edges whose other end is there.
+/// So ``merge(a, b, resolve="ours")`` has the content of ``merge(b, a, resolve="theirs")``.
 #[pyfunction]
-#[pyo3(signature = (ours, theirs, message = "", *, timestamp = None, implied_nodes = false))]
+#[pyo3(signature = (
+    ours, theirs, message = "", *, timestamp = None, implied_nodes = false, resolve = None
+))]
 fn merge(
     py: Python<'_>,
     ours: PyRef<'_, PySnapshot>,
@@ -2618,16 +2656,16 @@ fn merge(
     message: &str,
     #[pyo3(from_py_with = arg::timestamp)] timestamp: Option<i64>,
     implied_nodes: bool,
+    resolve: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<PySnapshot> {
     let (a, b, message) = (
         ours.inner.clone(),
         theirs.inner.clone(),
         message.to_string(),
     );
-    let nodes = rule(implied_nodes);
-    let inner = py
-        .compute(move || core::merge_with(&a, &b, &message, timestamp, nodes))
-        .py()?;
+    let inner = Resolve::read(resolve)?.run(py, implied_nodes, move |options| {
+        core::merge_with(&a, &b, &message, timestamp, options)
+    })?;
     Ok(PySnapshot { inner })
 }
 
@@ -2640,19 +2678,22 @@ fn merge(
 /// With ``implied_nodes=True`` (always for RDF), the same holds for ``merge`` and
 /// ``Graph.apply_diff`` with that option. The nodes in the Diff are those that come and go with
 /// everything else in it that is no conflict.
+///
+/// ``resolve`` is that of ``merge``: the Diff is what a merge with it changes, without conflicts, or
+/// MergeConflictError lists what it leaves open.
 #[pyfunction]
-#[pyo3(signature = (ours, theirs, *, implied_nodes = false))]
+#[pyo3(signature = (ours, theirs, *, implied_nodes = false, resolve = None))]
 fn merge_changes(
     py: Python<'_>,
     ours: PyRef<'_, PySnapshot>,
     theirs: PyRef<'_, PySnapshot>,
     implied_nodes: bool,
+    resolve: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<PyDiff> {
     let (a, b) = (ours.inner.clone(), theirs.inner.clone());
-    let nodes = rule(implied_nodes);
-    let inner = py
-        .compute(move || core::merge_changes_with(&a, &b, nodes))
-        .py()?;
+    let inner = Resolve::read(resolve)?.run(py, implied_nodes, move |options| {
+        core::merge_changes_with(&a, &b, options)
+    })?;
     Ok(PyDiff::from(inner))
 }
 
@@ -2696,18 +2737,21 @@ fn common_ancestor(
 /// commit that does not apply; InvalidValueError if a replayed timestamp would precede the new
 /// base. The original versions are unchanged. ``implied_nodes=True`` (always for RDF) lets nodes
 /// follow from their edges, see ``Graph.apply_diff``; a merge that needs it is made again like that
-/// in any case.
+/// in any case. ``resolve`` settles the conflicts of each commit as in ``merge``: ``"ours"`` is what the
+/// new base has by then, and ``"theirs"`` the commit that is replayed.
 #[pyfunction]
-#[pyo3(signature = (snapshot, onto, *, implied_nodes = false))]
+#[pyo3(signature = (snapshot, onto, *, implied_nodes = false, resolve = None))]
 fn rebase(
     py: Python<'_>,
     snapshot: PyRef<'_, PySnapshot>,
     onto: PyRef<'_, PySnapshot>,
     implied_nodes: bool,
+    resolve: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<PySnapshot> {
     let (a, b) = (snapshot.inner.clone(), onto.inner.clone());
-    let nodes = rule(implied_nodes);
-    let inner = py.compute(move || core::rebase_with(&a, &b, nodes)).py()?;
+    let inner = Resolve::read(resolve)?.run(py, implied_nodes, move |options| {
+        core::rebase_with(&a, &b, options)
+    })?;
     Ok(PySnapshot { inner })
 }
 
@@ -2715,9 +2759,12 @@ fn rebase(
 /// ``changes`` (a Diff, three-way rule) with ``message``, and the later commits up to
 /// ``snapshot`` are replayed on it (see ``rebase``). Returns the corrected tip; the original
 /// history is unchanged. ``implied_nodes=True`` (always for RDF) lets nodes follow from their edges
-/// for both, see ``Graph.apply_diff``.
+/// for both, see ``Graph.apply_diff``. ``resolve`` settles the conflicts of the correction and of the
+/// commits after it as in ``merge`` and ``rebase``.
 #[pyfunction]
-#[pyo3(signature = (snapshot, version_id, changes, message = "amend", *, implied_nodes = false))]
+#[pyo3(signature = (
+    snapshot, version_id, changes, message = "amend", *, implied_nodes = false, resolve = None
+))]
 fn amend(
     py: Python<'_>,
     snapshot: PyRef<'_, PySnapshot>,
@@ -2725,6 +2772,7 @@ fn amend(
     changes: PyRef<'_, PyDiff>,
     message: &str,
     implied_nodes: bool,
+    resolve: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<PySnapshot> {
     let id = version_id.parse::<core::VersionId>().py()?;
     let (s, d, m) = (
@@ -2732,10 +2780,9 @@ fn amend(
         changes.inner.clone(),
         message.to_owned(),
     );
-    let nodes = rule(implied_nodes);
-    let inner = py
-        .compute(move || core::amend_with(&s, id, &d, &m, nodes))
-        .py()?;
+    let inner = Resolve::read(resolve)?.run(py, implied_nodes, move |options| {
+        core::amend_with(&s, id, &d, &m, options)
+    })?;
     Ok(PySnapshot { inner })
 }
 
@@ -2746,22 +2793,26 @@ fn amend(
 /// ``snapshot`` or an ancestor). LineageError for a commit of another lineage or one
 /// ``snapshot`` does not contain; InvalidValueError for the root. ``implied_nodes=True`` (always for
 /// RDF) lets nodes follow from their edges, see ``Graph.apply_diff``: a commit that has introduced a
-/// term can be undone although later triples use it, and the term stays with them.
+/// term can be undone although later triples use it, and the term stays with them. ``resolve`` settles
+/// conflicts as in ``merge``: ``"ours"`` keeps what is there now, and ``"theirs"`` brings back what was
+/// there before the commit.
 #[pyfunction]
-#[pyo3(signature = (snapshot, version_id, message = "revert", *, implied_nodes = false))]
+#[pyo3(signature = (
+    snapshot, version_id, message = "revert", *, implied_nodes = false, resolve = None
+))]
 fn revert(
     py: Python<'_>,
     snapshot: PyRef<'_, PySnapshot>,
     version_id: &str,
     message: &str,
     implied_nodes: bool,
+    resolve: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<PySnapshot> {
     let id = version_id.parse::<core::VersionId>().py()?;
     let (s, m) = (snapshot.inner.clone(), message.to_owned());
-    let nodes = rule(implied_nodes);
-    let inner = py
-        .compute(move || core::revert_with(&s, id, &m, nodes))
-        .py()?;
+    let inner = Resolve::read(resolve)?.run(py, implied_nodes, move |options| {
+        core::revert_with(&s, id, &m, options)
+    })?;
     Ok(PySnapshot { inner })
 }
 
@@ -2919,7 +2970,8 @@ fn minimum_spanning_forest<'py>(
 
 /// Structural diff old -> new by comparing content: works for snapshots of any lineages (for
 /// example after Snapshot.from_bytes()), with the same result as diff() within one lineage.
-/// O(n log n + m). GraphKindError if one graph is directed and the other is not.
+/// O(n log n + m), plus O(m log(d + 1)) for maximum degree d and the size of the
+/// attributes if either snapshot has attributes. GraphKindError for different graph kinds.
 #[pyfunction]
 fn diff_by_content(
     py: Python<'_>,
@@ -3743,6 +3795,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(core_numbers, m)?)?;
     m.add_function(wrap_pyfunction!(max_flow, m)?)?;
     arrow::register(m)?;
+    csr::register(m)?;
     algorithms::register(m)?;
     lp::register(m)?;
     rdf::register(m)?;

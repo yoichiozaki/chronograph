@@ -50,6 +50,21 @@ def journeys(contacts: list[Contact], x: str, start: float, end: float) -> list[
 
 
 class TemporalPaths(unittest.TestCase):
+    def test_empty_times_still_validate_scalar_duration(self) -> None:
+        g = cg.Graph(directed=True)
+        g.add_nodes(["a"])
+        g.add_edge("a", "a", 1, {"time": [], "duration": 0})
+        s = g.commit()
+        self.assertEqual(alg.earliest_arrival_times(s, "a", 0), {"a": 0})
+        self.assertEqual(alg.time_window(s, 0, 1).edges(), [])
+        for duration in (-1, "bad"):
+            g.set_edge_attr("a", "a", "duration", duration)
+            s = g.commit()
+            with self.assertRaises(cg.InvalidValueError):
+                alg.earliest_arrival_times(s, "a", 0)
+            with self.assertRaises(cg.InvalidValueError):
+                alg.time_window(s, 0, 1)
+
     def test_against_brute_force(self) -> None:
         for seed in range(120):
             floats = seed % 3 == 0

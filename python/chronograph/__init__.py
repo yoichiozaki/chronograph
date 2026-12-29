@@ -35,6 +35,7 @@ timeout or from another thread.
 from chronograph import algorithms, generators, ontology, rdf, shacl, sparql
 from chronograph._analytics import LabelPropagationResult, PageRankResult, label_propagation, pagerank
 from chronograph._arrow import ArrowTables, from_arrow, to_arrow
+from chronograph._csr import CsrArrays, to_csr
 from chronograph._errors import (
     AttributeNotFoundError,
     ChronographError,
@@ -136,7 +137,14 @@ from chronograph._native import (
     triangles,
 )
 from chronograph._query import QueryResult, query
-from chronograph._standing import QueryChanges, StandingQuery, standing_query
+from chronograph._standing import (
+    QueryChanges,
+    QueryHistory,
+    RowSpan,
+    StandingQuery,
+    query_history,
+    standing_query,
+)
 from chronograph._types import AttrInput, AttrValue
 
 __all__ = [
@@ -155,6 +163,7 @@ __all__ = [
     "Conflict",
     "ConvergenceError",
     "CoreNumbers",
+    "CsrArrays",
     "Datalog",
     "DatalogChanges",
     "Diff",
@@ -191,6 +200,7 @@ __all__ = [
     "ParallelEdgeNotFoundError",
     "Paths",
     "QueryChanges",
+    "QueryHistory",
     "QueryResult",
     "QuerySyntaxError",
     "RdfSyntaxError",
@@ -202,6 +212,7 @@ __all__ = [
     "RepositoryError",
     "RepositoryLockedError",
     "RepositoryServer",
+    "RowSpan",
     "SinkMissingError",
     "Snapshot",
     "SnapshotFormatError",
@@ -246,6 +257,7 @@ __all__ = [
     "pagerank",
     "pagerank_index",
     "query",
+    "query_history",
     "rdf",
     "rebase",
     "revert",
@@ -259,6 +271,7 @@ __all__ = [
     "strong_components",
     "strongly_connected_components",
     "to_arrow",
+    "to_csr",
     "to_networkx",
     "topological_sort",
     "triangles",

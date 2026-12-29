@@ -14,6 +14,7 @@ from typing import Any, Literal, Never, Self, SupportsIndex, TypedDict, TypeVar,
 
 from typing_extensions import Buffer
 
+from chronograph._errors import Resolve
 from chronograph._types import (
     AttrInput,
     AttrValue,
@@ -28,6 +29,7 @@ from chronograph._types import (
     FloatInput,
     FlowObjectiveKind,
     FlowStats,
+    HistoryStats,
     LinearProgramStats,
     LocalIndexStats,
     Mode,
@@ -37,6 +39,7 @@ from chronograph._types import (
     Policy,
     RelationKind,
     SpanningForestStats,
+    StandingSparqlStats,
     StandingStats,
     StrongStats,
     TriangleStats,
@@ -77,11 +80,14 @@ __all__ = [
     "_ShaclShapes",
     "_ShaclValidator",
     "_StandingQuery",
+    "_StandingSparql",
     "__version__",
     "_arrow_add_edges",
     "_arrow_add_nodes",
     "_arrow_arguments",
     "_arrow_tables",
+    "_csr_arrays",
+    "_csr_rows",
     "_draft",
     "_exact_arithmetic",
     "_execute",
@@ -98,6 +104,7 @@ __all__ = [
     "_open_repository",
     "_pagerank",
     "_query",
+    "_query_history",
     "_rdf_append_into",
     "_rdf_blank",
     "_rdf_canonicalize",
@@ -124,9 +131,11 @@ __all__ = [
     "_snapshot_from_bytes",
     "_sparql_boolean",
     "_sparql_query",
+    "_sparql_query_history",
     "_sparql_solutions",
     "_sparql_update",
     "_standing_query",
+    "_standing_sparql",
     "_static_triangles",
     "_watched",
     "adamic_adar_index",
@@ -588,7 +597,7 @@ class Graph:
     def remove_nodes(self, ids: Iterable[str]) -> None: ...
     def remove_edges(self, edges: Iterable[tuple[str, str] | list[str]]) -> None: ...
     def set_weights(self, edges: Iterable[tuple[str, str, int] | list[str | int]]) -> None: ...
-    def apply_diff(self, changes: Diff, *, implied_nodes: bool = False) -> None: ...
+    def apply_diff(self, changes: Diff, *, implied_nodes: bool = False, resolve: Resolve | None = None) -> None: ...
     def has_node(self, id: str) -> bool: ...
     def has_edge(self, u: str, v: str) -> bool: ...
     def weight(self, u: str, v: str) -> int: ...
@@ -803,7 +812,7 @@ class Diff:
     @property
     def is_empty(self) -> bool: ...
     def inverse(self) -> Diff: ...
-    def then(self, other: Diff, *, directed: bool) -> Diff: ...
+    def then(self, other: Diff, *, directed: bool, multigraph: bool = False) -> Diff: ...
     def __len__(self) -> int: ...
     def __eq__(self, value: object, /) -> bool: ...
     def __copy__(self) -> Self: ...
@@ -1090,7 +1099,16 @@ class Repository:
     def get_ref(self, name: str) -> str | None: ...
     def update_ref(self, name: str, commit_id: str | None, *, expected: str | None) -> None: ...
     def checkout(self, name: str) -> Snapshot: ...
-    def publish(self, name: str, snapshot: Snapshot, *, base: str | None, implied_nodes: bool = False) -> Snapshot: ...
+    def publish(
+        self,
+        name: str,
+        snapshot: Snapshot,
+        *,
+        base: str | None,
+        implied_nodes: bool = False,
+        resolve: Resolve | None = None,
+        check: Callable[[Snapshot], bool | None] | None = None,
+    ) -> Snapshot: ...
     def update(self, name: str, edit: Callable[[Snapshot | None], Snapshot]) -> Snapshot: ...
     def transaction(
         self,
@@ -1101,6 +1119,8 @@ class Repository:
         directed: bool | None = None,
         multigraph: bool | None = None,
         implied_nodes: bool = False,
+        resolve: Resolve | None = None,
+        check: Callable[[Snapshot], bool | None] | None = None,
     ) -> Transaction: ...
     def push(self, remote: Repository | RemoteRepository, name: str) -> str: ...
     def fetch(self, remote: Repository | RemoteRepository, name: str) -> str: ...
@@ -1270,15 +1290,31 @@ def merge(
     *,
     timestamp: SupportsIndex | None = None,
     implied_nodes: bool = False,
+    resolve: Resolve | None = None,
 ) -> Snapshot: ...
 def merge_bases(a: Snapshot, b: Snapshot) -> list[str]: ...
-def merge_changes(ours: Snapshot, theirs: Snapshot, *, implied_nodes: bool = False) -> Diff: ...
-def rebase(snapshot: Snapshot, onto: Snapshot, *, implied_nodes: bool = False) -> Snapshot: ...
+def merge_changes(
+    ours: Snapshot, theirs: Snapshot, *, implied_nodes: bool = False, resolve: Resolve | None = None
+) -> Diff: ...
+def rebase(
+    snapshot: Snapshot, onto: Snapshot, *, implied_nodes: bool = False, resolve: Resolve | None = None
+) -> Snapshot: ...
 def amend(
-    snapshot: Snapshot, version_id: str, changes: Diff, message: str = "amend", *, implied_nodes: bool = False
+    snapshot: Snapshot,
+    version_id: str,
+    changes: Diff,
+    message: str = "amend",
+    *,
+    implied_nodes: bool = False,
+    resolve: Resolve | None = None,
 ) -> Snapshot: ...
 def revert(
-    snapshot: Snapshot, version_id: str, message: str = "revert", *, implied_nodes: bool = False
+    snapshot: Snapshot,
+    version_id: str,
+    message: str = "revert",
+    *,
+    implied_nodes: bool = False,
+    resolve: Resolve | None = None,
 ) -> Snapshot: ...
 def bfs(snapshot: Snapshot, source: str) -> list[str]: ...
 def dfs(snapshot: Snapshot, source: str) -> list[str]: ...
@@ -1360,6 +1396,13 @@ def _arrow_tables(
     snapshot: Snapshot, names: tuple[str, str, str, str | None, str], limit: int
 ) -> tuple[list[tuple[str, list[_ArrowArray]]], list[tuple[str, list[_ArrowArray]]]]: ...
 
+# Arrays (wrapped by chronograph._csr).
+
+def _csr_arrays(
+    snapshot: Snapshot, weight: str | None = None, reverse: bool = False
+) -> tuple[tuple[str, ...], bytes, bytes, bytes, bool]: ...
+def _csr_rows(indptr: bytes) -> bytes: ...
+
 # Standing queries (wrapped by chronograph.StandingQuery).
 
 StandingChanges = tuple[str, list[tuple[AttrValue | None, ...]], list[tuple[AttrValue | None, ...]]]
@@ -1404,29 +1447,68 @@ def _standing_query(
     policy: Policy = "conservative",
 ) -> _StandingQuery: ...
 
+# (The columns, the rows, for each of them the versions and times since and until which it was there, and the stats.)
+_QueryHistory = tuple[
+    list[str],
+    list[tuple[AttrValue | None, ...]],
+    list[tuple[str, str | None, int | None, int | None]],
+    HistoryStats,
+]
+
+def _query_history(
+    snapshot: Snapshot,
+    text: str,
+    params: Mapping[str, AttrInput | None] | None = None,
+    since: str | None = None,
+) -> _QueryHistory: ...
+
 # RDF interchange (wrapped by chronograph.rdf).
 
 _RDF_ATTRIBUTE_NAMESPACE: str
 
 def _rdf_parse(
-    data: str | Buffer, format: str, base: str | None = None, message: str = "", work_limit: SupportsIndex | None = None
+    data: str | Buffer,
+    format: str,
+    base: str | None = None,
+    message: str = "",
+    work_limit: SupportsIndex | None = None,
+    ld: tuple[list[tuple[str, str]], str | None, str | None] | None = None,
 ) -> Snapshot: ...
 def _rdf_parse_quads(
-    data: str | Buffer, format: str, base: str | None = None
+    data: str | Buffer,
+    format: str,
+    base: str | None = None,
+    ld: tuple[list[tuple[str, str]], str | None, str | None] | None = None,
 ) -> list[tuple[str, str, str, str | None]]: ...
 def _rdf_load_into(
-    graph: Graph, data: str | Buffer, format: str, base: str | None = None, work_limit: SupportsIndex | None = None
+    graph: Graph,
+    data: str | Buffer,
+    format: str,
+    base: str | None = None,
+    work_limit: SupportsIndex | None = None,
+    ld: tuple[list[tuple[str, str]], str | None, str | None] | None = None,
 ) -> None: ...
 def _rdf_append_into(
-    graph: Graph, data: str | Buffer, format: str, base: str | None = None, work_limit: SupportsIndex | None = None
+    graph: Graph,
+    data: str | Buffer,
+    format: str,
+    base: str | None = None,
+    work_limit: SupportsIndex | None = None,
+    ld: tuple[list[tuple[str, str]], str | None, str | None] | None = None,
 ) -> None: ...
-def _rdf_serialize(snapshot: Snapshot, format: str, prefixes: Sequence[tuple[str, str]]) -> str: ...
+def _rdf_serialize(
+    snapshot: Snapshot,
+    format: str,
+    prefixes: Sequence[tuple[str, str]],
+    ld: tuple[bool, bool, str | None] | None = None,
+) -> str: ...
 def _rdf_canonicalize(
     source: Snapshot | str | Buffer,
     format: str | None = None,
     base: str | None = None,
     hash: str = "sha256",
     work_limit: SupportsIndex | None = None,
+    ld: tuple[list[tuple[str, str]], str | None, str | None] | None = None,
 ) -> str: ...
 def _rdf_graphs(snapshot: Snapshot) -> list[str]: ...
 def _rdf_quads(
@@ -1650,6 +1732,63 @@ def _ontology_generate(
 
 # SPARQL (wrapped by chronograph.sparql).
 
+@final
+class _StandingSparql:
+    """The native state of ``chronograph.sparql.StandingQuery``."""
+
+    def __new__(cls, _: Never, /) -> Self: ...
+    def result(self) -> tuple[bool | None, list[tuple[str | None, ...]]]: ...
+    @property
+    def variables(self) -> list[str]: ...
+    @property
+    def row_count(self) -> int: ...
+    @property
+    def text(self) -> str: ...
+    @property
+    def params(self) -> dict[str, str]: ...
+    @property
+    def maintained(self) -> bool: ...
+    @property
+    def mode(self) -> Mode: ...
+    @property
+    def policy(self) -> Policy: ...
+    @property
+    def stats(self) -> StandingSparqlStats: ...
+    @property
+    def version_id(self) -> str: ...
+    @property
+    def snapshot(self) -> Snapshot: ...
+    def at(self, target: Snapshot) -> _StandingSparql: ...
+    def changes(
+        self, other: _StandingSparql
+    ) -> tuple[str, list[tuple[str | None, ...]], list[tuple[str | None, ...]]]: ...
+    def timeline(
+        self, versions: Sequence[Snapshot]
+    ) -> list[tuple[str, list[tuple[str | None, ...]], list[tuple[str | None, ...]]]]: ...
+    def with_policy(self, policy: Policy) -> _StandingSparql: ...
+    def __copy__(self) -> Self: ...
+    def __deepcopy__(self, memo: object, /) -> Self: ...
+
+def _sparql_query_history(
+    snapshot: Snapshot,
+    text: str,
+    params: list[tuple[str, str]],
+    since: str | None,
+    base: str | None,
+    now: str | None,
+    seed: SupportsIndex,
+    max_solutions: SupportsIndex | None,
+) -> _QueryHistory: ...
+def _standing_sparql(
+    snapshot: Snapshot,
+    text: str,
+    params: Sequence[tuple[str, str]],
+    base: str | None,
+    now: str | None,
+    seed: SupportsIndex,
+    max_solutions: SupportsIndex | None,
+    policy: Policy,
+) -> _StandingSparql: ...
 def _sparql_query(
     snapshot: Snapshot,
     text: str,
@@ -2174,10 +2313,22 @@ def maximum_flow(snapshot: Snapshot, source: str, sink: str) -> tuple[int, list[
 def maximum_flow_value(snapshot: Snapshot, source: str, sink: str) -> int: ...
 def minimum_cut(snapshot: Snapshot, source: str, sink: str) -> tuple[int, tuple[list[str], list[str]]]: ...
 def minimum_cut_value(snapshot: Snapshot, source: str, sink: str) -> int: ...
-def edge_connectivity(snapshot: Snapshot, s: str | None = None, t: str | None = None) -> int: ...
-def node_connectivity(snapshot: Snapshot, s: str | None = None, t: str | None = None) -> int: ...
-def minimum_edge_cut(snapshot: Snapshot, s: str | None = None, t: str | None = None) -> list[Edge]: ...
-def minimum_node_cut(snapshot: Snapshot, s: str | None = None, t: str | None = None) -> list[str]: ...
+@overload
+def edge_connectivity(snapshot: Snapshot, s: None = None, t: None = None) -> int: ...
+@overload
+def edge_connectivity(snapshot: Snapshot, s: str, t: str) -> int: ...
+@overload
+def node_connectivity(snapshot: Snapshot, s: None = None, t: None = None) -> int: ...
+@overload
+def node_connectivity(snapshot: Snapshot, s: str, t: str) -> int: ...
+@overload
+def minimum_edge_cut(snapshot: Snapshot, s: None = None, t: None = None) -> list[Edge]: ...
+@overload
+def minimum_edge_cut(snapshot: Snapshot, s: str, t: str) -> list[Edge]: ...
+@overload
+def minimum_node_cut(snapshot: Snapshot, s: None = None, t: None = None) -> list[str]: ...
+@overload
+def minimum_node_cut(snapshot: Snapshot, s: str, t: str) -> list[str]: ...
 def stoer_wagner(snapshot: Snapshot, *, weighted: bool = True) -> tuple[int, tuple[list[str], list[str]]]: ...
 def gomory_hu_tree(snapshot: Snapshot) -> list[tuple[str, str, int]]: ...
 def min_cost_flow(

@@ -92,6 +92,16 @@ impl Interner {
     }
 }
 
+/// The number that `n` hexadecimal digits at byte `at` of `text` write, for the escapes `\uXXXX`
+/// and `\UXXXXXXXX`; `None` if something else is there (`from_str_radix` alone would take a sign).
+pub(crate) fn hex_digits(text: &str, at: usize, n: usize) -> Option<u32> {
+    let digits = text.get(at..at + n)?;
+    if !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u32::from_str_radix(digits, 16).ok()
+}
+
 /// A cursor over a document.
 pub(crate) struct Lexer<'a> {
     pub(crate) text: &'a str,
@@ -152,15 +162,15 @@ impl<'a> Lexer<'a> {
         match self.peek_char() {
             None => "the end of the input".into(),
             Some(c) if c.is_control() || c == ' ' => format!("{:?}", c),
-            Some(_) => {
+            Some(c) => {
                 let rest = &self.text[self.pos..];
                 let end = rest
                     .char_indices()
                     .take(12)
                     .take_while(|(_, c)| !c.is_whitespace())
                     .last()
-                    .map_or(0, |(i, c)| i + c.len_utf8());
-                format!("{:?}", &rest[..end.max(1).min(rest.len())])
+                    .map_or(c.len_utf8(), |(i, c)| i + c.len_utf8());
+                format!("{:?}", &rest[..end])
             }
         }
     }
@@ -180,8 +190,7 @@ impl<'a> Lexer<'a> {
                 return Err(self.error(escape_start, "invalid escape sequence"));
             }
         };
-        let digits = self.text.get(self.pos + 1..self.pos + 1 + n);
-        let Some(digits) = digits.filter(|d| d.bytes().all(|b| b.is_ascii_hexdigit())) else {
+        let Some(code) = hex_digits(self.text, self.pos + 1, n) else {
             return Err(self.error(
                 escape_start,
                 format!(
@@ -190,13 +199,12 @@ impl<'a> Lexer<'a> {
                 ),
             ));
         };
-        let code = u32::from_str_radix(digits, 16).expect("hex digits");
         let c = char::from_u32(code).ok_or_else(|| {
             self.error(
                 escape_start,
                 format!(
-                    "escape \\{}{digits} is not a Unicode scalar value",
-                    char::from(self.b[self.pos])
+                    "escape \\{} is not a Unicode scalar value",
+                    &self.text[self.pos..self.pos + 1 + n]
                 ),
             )
         })?;

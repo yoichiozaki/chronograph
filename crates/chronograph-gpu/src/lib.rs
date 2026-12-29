@@ -259,6 +259,36 @@ impl Gpu {
         self.max_grid = limit.clamp(1, MAX_GRID);
     }
 
+    /// The vertex index that the kernels compute for each `[workgroup x, workgroup y, grid width,
+    /// local index]`, so that places of grids too large to run can be checked. For tests.
+    #[doc(hidden)]
+    pub fn vertices_at(&self, places: &[[u32; 4]]) -> Result<Vec<u32>> {
+        let kernel = kernel(
+            &self.device,
+            "vertices_at",
+            "@group(0) @binding(0) var<storage, read> places: array<vec4<u32>>;
+            @group(0) @binding(1) var<storage, read_write> vertices: array<u32>;
+            @compute @workgroup_size(1)
+            fn main(@builtin(workgroup_id) id: vec3<u32>) {
+                let p = places[id.x];
+                vertices[id.x] = vertex(vec3(p.xy, 0u), vec3(p.z, 1u, 1u), p.w);
+            }",
+            &[Binding::Read, Binding::ReadWrite],
+            &["main"],
+        );
+        let vertices = self.storage("vertices", &vec![0u32; places.len()])?;
+        let group = self.bind(&kernel, &[&self.storage("places", places)?, &vertices]);
+        let mut encoder = self.encoder();
+        {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&kernel.pipelines[0]);
+            pass.set_bind_group(0, &group, &[]);
+            pass.dispatch_workgroups(places.len() as u32, 1, 1);
+        }
+        self.queue.submit([encoder.finish()]);
+        self.download(&vertices, places.len())
+    }
+
     /// Prepares `snapshot` for the kernels: its compressed adjacency (built once per snapshot
     /// and shared with the CPU library) is copied to the device on first use by a kernel that
     /// needs it, then reused by every later call on the returned graph.
@@ -829,7 +859,9 @@ fn kernel(
     });
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some(label),
-        source: wgpu::ShaderSource::Wgsl(source.into()),
+        source: wgpu::ShaderSource::Wgsl(
+            format!("{source}\n{}", include_str!("shaders/vertex.wgsl")).into(),
+        ),
     });
     let pipelines = entry_points
         .iter()

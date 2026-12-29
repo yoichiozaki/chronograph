@@ -2319,7 +2319,11 @@ fn everybody_can_work_during_garbage_collections() {
                                 None => Graph::directed().commit(&message),
                             }
                         });
-                        let held = repo.get_ref(&own).unwrap();
+                        let mut held = repo.get_ref(&own).unwrap();
+                        if tips[0].is_none() {
+                            // Another history, which does not replace what is there by itself.
+                            repo.update_ref(&own, None, held.take()).unwrap();
+                        }
                         let published = repo.publish(&own, &next[0], held).unwrap();
                         let held = mine.get_ref(&copied).unwrap();
                         mine.update_ref(&copied, Some(mine.store(&next[1]).unwrap()), held)
@@ -2459,6 +2463,61 @@ fn a_compacted_ref_is_another_history() {
     repo.publish("main", &next, Some(compacted.commit_id()))
         .unwrap();
     assert_eq!(repo.log(next.commit_id()).unwrap().len(), 3);
+}
+
+/// The commit of a root is its content, message and time. If the new root has those of the old one,
+/// they are one commit, and the two histories belong together.
+#[test]
+fn a_compacted_ref_can_begin_like_the_old_history() {
+    let tmp = TempDir::new("compact-same");
+    let repo = Repository::init(tmp.path("r")).unwrap();
+    let root = Graph::directed().commit("nothing yet");
+    let mut taken_back = grow(&root, "x").branch();
+    taken_back.remove_node("x").unwrap();
+    let old = taken_back.commit("nothing yet");
+    repo.publish("main", &old, None).unwrap();
+    let compacted = repo.compact_ref("main", 0).unwrap();
+    assert_eq!(compacted.commit_id(), root.commit_id());
+    let late = repo.publish("main", &grow(&old, "y"), Some(old.commit_id()));
+    let late = late.unwrap();
+    assert!(late.has_node("y"));
+    assert_eq!(repo.log(late.commit_id()).unwrap().len(), 2);
+}
+
+/// What was published is replaced by another history only on purpose, whether or not somebody else
+/// was faster.
+#[test]
+fn a_publish_never_replaces_another_history() {
+    let tmp = TempDir::new("publish-other");
+    let repo = Repository::init(tmp.path("r")).unwrap();
+    let ([root, main], _) = main_and_trial(&repo);
+    let other = Graph::undirected().commit("other");
+    let cut = grow(&main, "grown").without_history();
+    let tip = Some(main.commit_id());
+    for base in [main.commit_id(), root.commit_id(), other.commit_id()] {
+        for snapshot in [&other, &cut] {
+            for repo in [&repo, &fresh(&repo)] {
+                let refused = repo.publish("main", snapshot, Some(base));
+                assert!(
+                    matches!(refused, Err(Error::UnrelatedLineage)),
+                    "{refused:?}"
+                );
+                assert_eq!(repo.get_ref("main").unwrap(), tip);
+            }
+        }
+    }
+    // Equal commits are the same history, whoever has made them.
+    let twin = fresh(&repo).checkout("main").unwrap();
+    assert!(!twin.same_lineage(&main));
+    let grown = repo.publish("main", &grow(&twin, "twin"), tip).unwrap();
+    // A corrected commit has the ones before it in common with what it replaces.
+    let corrected = repo.publish("main", &grow(&twin, "corrected"), Some(grown.commit_id()));
+    let corrected = corrected.unwrap().commit_id();
+    assert_eq!(repo.get_ref("main").unwrap(), Some(corrected));
+    // On purpose.
+    let id = repo.store(&other).unwrap();
+    repo.update_ref("main", Some(id), Some(corrected)).unwrap();
+    assert_eq!(repo.checkout("main").unwrap().node_count(), 0);
 }
 
 /// Compacting is an update like any other: it does not undo what others publish meanwhile.

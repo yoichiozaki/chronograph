@@ -8,13 +8,14 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use chronograph_core::algorithms::{
-    all_pairs_bellman_ford_path_length, all_pairs_dijkstra_path_length, bellman_ford_path,
-    bellman_ford_path_length, dijkstra_path, dijkstra_path_length, find_negative_cycle, johnson,
-    maximum_spanning_edges, minimum_spanning_edges, multi_source_dijkstra_path_length,
-    negative_edge_cycle, single_source_bellman_ford, single_source_bellman_ford_path_length,
-    single_source_dijkstra, single_source_dijkstra_path_length,
+    all_pairs_bellman_ford_path_length, all_pairs_dijkstra_path_length, arc_values,
+    bellman_ford_path, bellman_ford_path_length, compressed_adjacency, dijkstra_path,
+    dijkstra_path_length, find_negative_cycle, johnson, maximum_spanning_edges,
+    minimum_spanning_edges, multi_source_dijkstra_path_length, negative_edge_cycle,
+    single_source_bellman_ford, single_source_bellman_ford_path_length, single_source_dijkstra,
+    single_source_dijkstra_path_length,
 };
-use chronograph_core::{Error, Graph, Snapshot, Value};
+use chronograph_core::{BigInt, Error, Graph, Snapshot, Value};
 use common::Rng;
 
 fn name(i: usize) -> String {
@@ -1162,6 +1163,53 @@ fn the_cheapest_parallel_edge_is_chosen_by_exact_cost() {
             w.add_parallel_edge(u, v, None, 1, [("cost", Value::Int(-n - 1))])
                 .unwrap();
             assert!(negative_edge_cycle(&w.commit("cheaper"), "cost").unwrap());
+        }
+    }
+}
+
+/// The costs beside the rows of the compressed adjacency, in both directions.
+#[test]
+fn every_entry_of_the_adjacency_has_the_cost_of_its_arc() {
+    for seed in 0..40 {
+        let case = random_case(&mut Rng::new(seed), seed % 2 == 0, seed % 3 == 0);
+        let csr = compressed_adjacency(&case.snapshot);
+        let sides = [
+            (false, csr.out_offsets(), csr.out_targets()),
+            (true, csr.in_offsets(), csr.in_sources()),
+        ];
+        for (incoming, offsets, ends) in sides {
+            let values = arc_values(&case.snapshot, "cost", incoming).unwrap();
+            assert_eq!(values.len(), case.arcs.len(), "seed {seed}");
+            for row in 0..case.n {
+                for at in offsets[row]..offsets[row + 1] {
+                    let end = ends[at] as usize;
+                    let arc = if incoming { (end, row) } else { (row, end) };
+                    assert_eq!(values[at], case.arcs[&arc], "seed {seed}: {arc:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn integer_cutoffs_are_not_rounded() {
+    // Units of 1 and of 1/2: 2^53 + 1 and 2^53 + 3 are no floats.
+    for last in [1.0, 0.5] {
+        let big = (1u64 << 53) + 1;
+        let mut g = Graph::directed();
+        g.add_nodes(["a", "b", "c"]).unwrap();
+        g.add_edge("a", "b", big).unwrap();
+        g.add_edge("b", "c", 1).unwrap();
+        g.set_edge_attr("b", "c", "cost", last).unwrap();
+        let s = g.commit("costs");
+        for (cutoff, reached) in [(-1, 1), (0, 1), (big as i64 - 1, 1), (big as i64, 2)] {
+            let cutoff = BigInt::from(cutoff);
+            let got = single_source_dijkstra_path_length(&s, "a", "cost", cutoff.clone()).unwrap();
+            assert_eq!(got.len(), reached, "{cutoff}");
+        }
+        for cutoff in [BigInt::from(big as i64 + 1), BigInt::from(i64::MAX)] {
+            let got = single_source_dijkstra_path_length(&s, "a", "cost", cutoff).unwrap();
+            assert_eq!(got.len(), 3);
         }
     }
 }

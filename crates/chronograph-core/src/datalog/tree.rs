@@ -16,6 +16,7 @@ use std::cmp::Ordering;
 use std::sync::Arc;
 
 use crate::cancel::{self, Ticker};
+use crate::pmap::part_start;
 
 /// Key words per leaf (a leaf of binary tuples holds 64 entries).
 const LEAF_WORDS: usize = 128;
@@ -407,7 +408,7 @@ impl<V: Clone> Tree<V> {
         let ticker = Ticker::new();
         for i in 0..leaves {
             ticker.tick();
-            let end = n * (i + 1) / leaves;
+            let end = part_start(n, leaves, i + 1);
             let leaf_keys = keys[start * arity..end * arity].to_vec();
             let leaf_vals: Vec<V> = values.by_ref().take(end - start).collect();
             let low = leaf_keys[..arity].to_vec();
@@ -425,7 +426,7 @@ impl<V: Clone> Tree<V> {
             let mut items = level.into_iter();
             let mut start = 0;
             for g in 0..groups {
-                let end = total * (g + 1) / groups;
+                let end = part_start(total, groups, g + 1);
                 let mut seps = Vec::new();
                 let mut kids = Vec::with_capacity(end - start);
                 let mut low = Vec::new();

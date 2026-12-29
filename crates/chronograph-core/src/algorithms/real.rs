@@ -12,8 +12,9 @@
 //!
 //! Distances are reported as `f64`, added up along each path from its source as Python would:
 //! whole-number costs exactly and rounded once, others as floats. A cost of `+inf` makes an edge
-//! impassable for paths; `NaN`, `-inf` and non-numeric values are rejected. A distance whose
-//! float sum leaves the `f64` range is an [`Error::Overflow`].
+//! impassable for paths; `NaN`, `-inf` and non-numeric values are rejected. A distance that leaves
+//! the `f64` range (once a path has a cost with a fraction, at any point from there on) is an
+//! [`Error::Overflow`].
 //!
 //! Integer attributes and weights are 64 bits wide and stay exact, also beyond `2^53`, where
 //! floats skip integers: a cost is kept as the nearest `f64` and what rounding took from it.
@@ -27,7 +28,7 @@
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
-use super::components::check_pairs;
+use super::components::{Pairs, check_pairs, path_ids};
 use super::fixed::{Exact, Scale, with_exact};
 use super::frozen::{Frozen, NONE};
 use super::{
@@ -35,9 +36,11 @@ use super::{
     require_undirected, to_map,
 };
 use crate::attrs::Value;
-use crate::cancel::{self, Large};
+use crate::bigint::BigInt;
+use crate::cancel::{self, Large, Ticker};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
+use crate::rational::Rational;
 
 /// Floats represent every integer up to `2^53`.
 const WHOLE_FLOATS: u64 = 1 << 53;
@@ -65,12 +68,74 @@ impl Cost {
         self.float < f64::INFINITY
     }
 
-    /// The value of a whole number of at most 64 bits.
-    fn whole(self) -> Option<i128> {
-        // 2^64
-        const LIMIT: f64 = 18_446_744_073_709_551_616.0;
-        (self.float.abs() <= LIMIT && self.float.trunc() == self.float)
-            .then(|| self.float as i128 + i128::from(self.rest))
+    fn is_whole(self) -> bool {
+        self.float.trunc() == self.float
+    }
+}
+
+/// The highest cost of the paths that a Dijkstra search follows: a float, an integer of any size,
+/// which is compared as it is and not as the nearest float, or no limit (the default). The sources
+/// are always reached, also with a negative limit.
+#[derive(Clone, Debug, Default)]
+pub struct Cutoff(Limit);
+
+#[derive(Clone, Debug, Default)]
+enum Limit {
+    #[default]
+    Unlimited,
+    Float(f64),
+    Integer(BigInt),
+}
+
+impl From<Option<f64>> for Cutoff {
+    fn from(cutoff: Option<f64>) -> Cutoff {
+        Cutoff(cutoff.map_or(Limit::Unlimited, Limit::Float))
+    }
+}
+
+impl From<BigInt> for Cutoff {
+    fn from(cutoff: BigInt) -> Cutoff {
+        Cutoff(Limit::Integer(cutoff))
+    }
+}
+
+impl Cutoff {
+    fn check(&self) -> Result<()> {
+        match self.0 {
+            Limit::Float(k) if k.is_nan() => {
+                Err(Error::InvalidArgument("cutoff must not be NaN".into()))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn is_unlimited(&self) -> bool {
+        matches!(self.0, Limit::Unlimited)
+    }
+
+    /// The largest float that is not above the limit.
+    fn float(&self) -> f64 {
+        match &self.0 {
+            Limit::Unlimited => f64::INFINITY,
+            Limit::Float(k) => *k,
+            Limit::Integer(k) => {
+                let nearest = k.to_f64();
+                let above = match Rational::from_f64(nearest) {
+                    Some(nearest) => nearest.numer() > k,
+                    None => nearest > 0.0,
+                };
+                if above { nearest.next_down() } else { nearest }
+            }
+        }
+    }
+
+    /// The limit in units of `scale`, `None` if no sum is above it.
+    fn exact<T: Exact>(&self, scale: &Scale) -> Option<T> {
+        match &self.0 {
+            Limit::Unlimited => None,
+            Limit::Float(k) => scale.floor(*k),
+            Limit::Integer(k) => scale.floor_integer(k),
+        }
     }
 }
 
@@ -104,19 +169,34 @@ impl Costs {
                 }
             }
         }
-        let invalid = |u: usize, v: usize, value: &Value| {
-            Error::InvalidArgument(format!(
-                "edge ({:?}, {:?}): attribute {weight:?} must be an int, a float or +inf, got \
-                 {value}",
-                &*g.ids[u], &*g.ids[v]
-            ))
+        // The walks follow the order of insertion: the least invalid edge in ID order is known
+        // at their end, with the least of the values of parallel edges.
+        let mut invalid: Option<((usize, usize), String)> = None;
+        let mut report = |u: usize, v: usize, value: &Value| {
+            let edge = if g.directed {
+                (u, v)
+            } else {
+                (u.min(v), u.max(v))
+            };
+            if invalid.as_ref().is_none_or(|(least, _)| edge <= *least) {
+                let found = (edge, value.to_string());
+                if invalid.as_ref().is_none_or(|least| found < *least) {
+                    invalid = Some(found);
+                }
+            }
         };
         if snapshot.is_multigraph() {
             // The cheapest parallel edge: its cost attribute, or its own weight without one.
             let mut set = vec![false; out.float.len()];
             for_each_parallel_edge(snapshot, g, |u, v, w, attrs| {
                 let cost = match attrs.get(weight) {
-                    Some(value) => number(value).ok_or_else(|| invalid(u, v, value))?,
+                    Some(value) => match number(value) {
+                        Some(cost) => cost,
+                        None => {
+                            report(u, v, value);
+                            return Ok(());
+                        }
+                    },
                     None => Cost::integer(i128::from(w)),
                 };
                 let mut slots = vec![slot(g.out(u), g.out_start(u), v)];
@@ -136,13 +216,23 @@ impl Costs {
                 let Some(value) = attrs.get(weight) else {
                     return Ok(());
                 };
-                let cost = number(value).ok_or_else(|| invalid(u, v, value))?;
+                let Some(cost) = number(value) else {
+                    report(u, v, value);
+                    return Ok(());
+                };
                 out.set(slot(g.out(u), g.out_start(u), v), cost);
                 if !g.directed && u != v {
                     out.set(slot(g.out(v), g.out_start(v), u), cost);
                 }
                 Ok(())
             })?;
+        }
+        if let Some(((u, v), value)) = invalid {
+            return Err(Error::InvalidArgument(format!(
+                "edge ({:?}, {:?}): attribute {weight:?} must be an int, a float or +inf, got \
+                 {value}",
+                &*g.ids[u], &*g.ids[v]
+            )));
         }
         // Every float from 2^52 on is a whole number, so this bounds the other sums, too.
         let whole = out
@@ -260,12 +350,15 @@ impl Tree {
         }
     }
 
-    /// A tree from an acyclic predecessor forest: every reached node's float cost is its
-    /// parent's plus the arc's cost, summed from the root as Python would. Whole numbers add up
-    /// exactly and are rounded once; from the first other cost on, the sum is a float.
-    fn along(g: &Frozen, costs: &Costs, pred: Vec<u32>, reached: Vec<bool>) -> Tree {
+    /// A tree from an acyclic predecessor forest and its exact costs in units of `scale`: every
+    /// reached node's float cost is its parent's plus the arc's cost, summed from the root as
+    /// Python would. Whole numbers add up exactly, so their sum is the exact cost, rounded once;
+    /// from the first other cost on, the sum is a float.
+    fn along<T: Exact>(g: &Frozen, costs: &Costs, scale: &Scale, labels: Labels<T>) -> Tree {
+        let (exact, pred) = labels;
+        let reached: Vec<bool> = exact.iter().map(Option::is_some).collect();
         let mut dist = vec![f64::INFINITY; g.n()];
-        let mut whole: Vec<Option<i128>> = vec![None; g.n()];
+        let mut whole = vec![false; g.n()];
         let mut done = vec![false; g.n()];
         let mut stack = Vec::new();
         for v in 0..g.n() {
@@ -278,14 +371,17 @@ impl Tree {
                 x = pred[x] as usize;
             }
             if !done[x] {
-                (dist[x], whole[x]) = (0.0, Some(0));
+                (dist[x], whole[x]) = (0.0, true);
                 done[x] = true;
             }
             while let Some(y) = stack.pop() {
                 let p = pred[y] as usize;
                 let cost = costs.arc(g, p, y);
-                whole[y] = whole[p].zip(cost.whole()).map(|(a, b)| a + b);
-                dist[y] = whole[y].map_or(dist[p] + cost.float, |x| x as f64);
+                whole[y] = whole[p] && cost.is_whole();
+                dist[y] = match exact[y] {
+                    Some(sum) if whole[y] => scale.whole_to_f64(sum),
+                    _ => dist[p] + cost.float,
+                };
                 done[y] = true;
             }
         }
@@ -298,6 +394,11 @@ impl Tree {
 
     fn reached(&self, v: usize) -> bool {
         self.reached[v]
+    }
+
+    /// How many nodes are reached.
+    fn count(&self) -> usize {
+        self.reached.iter().filter(|&&r| r).count()
     }
 
     /// The float cost of a reached node; `Overflow` if it is not representable.
@@ -359,13 +460,14 @@ fn dijkstra(
     g: &Frozen,
     costs: &Costs,
     sources: &[usize],
-    cutoff: Option<f64>,
+    cutoff: &Cutoff,
     target: Option<usize>,
 ) -> Tree {
     if costs.large_integers {
         return exact_search(g, costs, sources, cutoff, target);
     }
     let n = g.n();
+    let limit = cutoff.float();
     let mut dist = vec![f64::INFINITY; n];
     let mut pred = vec![NONE; n];
     let mut settled = vec![false; n];
@@ -385,7 +487,7 @@ fn dijkstra(
         for (&v, &c) in g.out(u).iter().zip(costs.out(g, u)) {
             let v = v as usize;
             let next = d + c;
-            if cutoff.is_some_and(|k| next > k) {
+            if next > limit {
                 continue;
             }
             if next < dist[v] {
@@ -403,7 +505,7 @@ fn exact_search(
     g: &Frozen,
     costs: &Costs,
     sources: &[usize],
-    cutoff: Option<f64>,
+    cutoff: &Cutoff,
     target: Option<usize>,
 ) -> Tree {
     let scale = costs.scale(g);
@@ -464,14 +566,13 @@ fn exact_dijkstra_tree<T: Exact>(
     costs: &Costs,
     scale: &Scale,
     sources: &[usize],
-    cutoff: Option<f64>,
+    cutoff: &Cutoff,
     target: Option<usize>,
 ) -> Tree {
-    let limit = cutoff.and_then(|k| scale.floor::<T>(k));
+    let limit = cutoff.exact::<T>(scale);
     let cost = |slot: usize| costs.exact(scale, slot);
-    let (dist, pred) = exact_dijkstra::<T>(g, sources, limit, target, cost);
-    let reached = dist.iter().map(Option::is_some).collect();
-    Tree::along(g, costs, pred, reached)
+    let labels = exact_dijkstra::<T>(g, sources, limit, target, cost);
+    Tree::along(g, costs, scale, labels)
 }
 
 /// Bellman–Ford from `sources` in rounds on exact costs (see [`Scale`]): round k relaxes the
@@ -495,9 +596,8 @@ fn exact_bellman_ford<T: Exact>(
     scale: &Scale,
     sources: &[usize],
 ) -> std::result::Result<Tree, Vec<usize>> {
-    let (dist, pred) = exact_distances::<T>(g, costs, scale, sources)?;
-    let reached = dist.iter().map(Option::is_some).collect();
-    Ok(Tree::along(g, costs, pred, reached))
+    let labels = exact_distances::<T>(g, costs, scale, sources)?;
+    Ok(Tree::along(g, costs, scale, labels))
 }
 
 /// Exact distances (`None` if unreached) and predecessors.
@@ -612,22 +712,15 @@ fn require_nonnegative(g: &Frozen, costs: &Costs, weight: &str) -> Result<()> {
     }
 }
 
-fn check_cutoff(cutoff: Option<f64>) -> Result<()> {
-    match cutoff {
-        Some(k) if k.is_nan() => Err(Error::InvalidArgument("cutoff must not be NaN".into())),
-        _ => Ok(()),
-    }
-}
-
 /// Dijkstra tree from `sources` after validating the costs.
 fn checked_dijkstra(
     snapshot: &Snapshot,
     sources: &[&str],
     weight: &str,
-    cutoff: Option<f64>,
+    cutoff: &Cutoff,
     target: Option<&str>,
 ) -> Result<(Frozen, Tree)> {
-    check_cutoff(cutoff)?;
+    cutoff.check()?;
     let g = snapshot.frozen();
     let starts = g.indexes(sources)?;
     let target = target.map(|t| g.index(t)).transpose()?;
@@ -654,9 +747,53 @@ pub fn dijkstra_path(
     target: &str,
     weight: &str,
 ) -> Result<Option<Path>> {
-    let (g, tree) = checked_dijkstra(snapshot, &[source], weight, None, Some(target))?;
+    let (g, tree) = checked_dijkstra(
+        snapshot,
+        &[source],
+        weight,
+        &Cutoff::default(),
+        Some(target),
+    )?;
     let t = g.index(target)?;
     Ok(tree.reached(t).then(|| tree.path(&g, t)))
+}
+
+/// The costs of all edges, as the functions of this module read them from the attribute `weight`,
+/// parallel to the entries of the [`super::CompressedAdjacency`]: to its outgoing arcs or, if `incoming`,
+/// to its incoming ones. An integer that a float does not hold is rounded.
+///
+/// ```
+/// use chronograph_core::algorithms::{arc_values, compressed_adjacency};
+/// use chronograph_core::Graph;
+///
+/// let mut g = Graph::directed();
+/// g.add_nodes(["a", "b", "c"])?;
+/// g.add_edge_with_attrs("a", "c", 1, [("km", 2.5.into())])?;
+/// g.add_edge_with_attrs("b", "a", 1, [("km", 0.5.into())])?;
+/// g.add_edge("b", "c", 4)?;
+/// let v1 = g.commit("v1");
+/// assert_eq!(compressed_adjacency(&v1).out_targets(), [2, 0, 2]);
+/// assert_eq!(arc_values(&v1, "km", false)?, [2.5, 0.5, 4.0]);
+/// assert_eq!(arc_values(&v1, "km", true)?, [0.5, 2.5, 4.0]); // b -> a, a -> c, b -> c
+/// # Ok::<(), chronograph_core::Error>(())
+/// ```
+pub fn arc_values(snapshot: &Snapshot, weight: &str, incoming: bool) -> Result<Vec<f64>> {
+    let g = snapshot.frozen();
+    let values = Costs::of(snapshot, &g, weight)?.float;
+    if !incoming || !g.directed {
+        return Ok(values);
+    }
+    // The arcs into a node come in the order of their sources, as its row has them.
+    let (rows, ticker) = (g.rows(), Ticker::new());
+    let mut next = rows.in_arrays().0.to_vec();
+    let mut out = vec![0.0; values.len()];
+    for (&v, value) in rows.out_arrays().1.iter().zip(values) {
+        ticker.tick();
+        let at = &mut next[v as usize];
+        out[*at] = value;
+        *at += 1;
+    }
+    Ok(out)
 }
 
 /// Cost of a cheapest path `source → target` (Dijkstra), `None` if unreachable.
@@ -666,67 +803,76 @@ pub fn dijkstra_path_length(
     target: &str,
     weight: &str,
 ) -> Result<Option<f64>> {
-    let (g, tree) = checked_dijkstra(snapshot, &[source], weight, None, Some(target))?;
+    let (g, tree) = checked_dijkstra(
+        snapshot,
+        &[source],
+        weight,
+        &Cutoff::default(),
+        Some(target),
+    )?;
     let t = g.index(target)?;
     tree.reached(t).then(|| tree.length(t)).transpose()
 }
 
 /// Costs and cheapest paths from `source` to every node it reaches with cost at most `cutoff`
-/// (Dijkstra).
+/// (Dijkstra), and to itself with any `cutoff`. `O(m log n)` plus the total length of the paths.
 pub fn single_source_dijkstra(
     snapshot: &Snapshot,
     source: &str,
     weight: &str,
-    cutoff: Option<f64>,
+    cutoff: impl Into<Cutoff>,
 ) -> Result<(NodeMap<f64>, NodeMap<Path>)> {
-    let (g, tree) = checked_dijkstra(snapshot, &[source], weight, cutoff, None)?;
+    let (g, tree) = checked_dijkstra(snapshot, &[source], weight, &cutoff.into(), None)?;
     Ok((tree.lengths(&g)?, tree.paths(&g)))
 }
 
 /// Costs of cheapest paths from `source` to every node it reaches with cost at most `cutoff`
-/// (Dijkstra).
+/// (Dijkstra), and to itself with any `cutoff`.
 pub fn single_source_dijkstra_path_length(
     snapshot: &Snapshot,
     source: &str,
     weight: &str,
-    cutoff: Option<f64>,
+    cutoff: impl Into<Cutoff>,
 ) -> Result<NodeMap<f64>> {
-    let (g, tree) = checked_dijkstra(snapshot, &[source], weight, cutoff, None)?;
+    let (g, tree) = checked_dijkstra(snapshot, &[source], weight, &cutoff.into(), None)?;
     tree.lengths(&g)
 }
 
 /// Cost from the nearest of `sources` to every node they reach with cost at most `cutoff`
-/// (Dijkstra). `InvalidArgument` if `sources` is empty.
+/// (Dijkstra), and to themselves with any `cutoff`. `InvalidArgument` if `sources` is empty.
 pub fn multi_source_dijkstra_path_length(
     snapshot: &Snapshot,
     sources: &[&str],
     weight: &str,
-    cutoff: Option<f64>,
+    cutoff: impl Into<Cutoff>,
 ) -> Result<NodeMap<f64>> {
     if sources.is_empty() {
         return Err(Error::InvalidArgument("sources must not be empty".into()));
     }
-    let (g, tree) = checked_dijkstra(snapshot, sources, weight, cutoff, None)?;
+    let (g, tree) = checked_dijkstra(snapshot, sources, weight, &cutoff.into(), None)?;
     tree.lengths(&g)
 }
 
-/// Costs of cheapest paths between all pairs, up to `cutoff` (Dijkstra from every node).
-/// `O(n m log n)`.
+/// Costs of cheapest paths between all pairs, up to `cutoff` (Dijkstra from every node), which
+/// does not limit the pairs of a node with itself. `O(n m log n)`.
 pub fn all_pairs_dijkstra_path_length(
     snapshot: &Snapshot,
     weight: &str,
-    cutoff: Option<f64>,
+    cutoff: impl Into<Cutoff>,
 ) -> Result<NodeMap<NodeMap<f64>>> {
-    check_cutoff(cutoff)?;
+    let cutoff = cutoff.into();
+    cutoff.check()?;
     let g = snapshot.frozen();
     let costs = Costs::of(snapshot, &g, weight)?;
     require_nonnegative(&g, &costs, weight)?;
-    if cutoff.is_none() {
+    if cutoff.is_unlimited() {
         check_pairs::<f64>(&g)?;
     }
+    let mut pairs = Pairs::default();
     let mut out = Large::new(NodeMap::new());
     for s in 0..g.n() {
-        let tree = dijkstra(&g, &costs, &[s], cutoff, None);
+        let tree = dijkstra(&g, &costs, &[s], &cutoff, None);
+        pairs.add_row::<f64>(tree.count(), 0)?;
         out.insert(g.id(s), tree.lengths(&g)?);
     }
     Ok(out.into_inner())
@@ -764,7 +910,8 @@ fn target_index(snapshot: &Snapshot, source: &str, target: &str) -> Result<usize
     g.index(target)
 }
 
-/// Costs and cheapest paths from `source` to every node it reaches (Bellman–Ford).
+/// Costs and cheapest paths from `source` to every node it reaches (Bellman–Ford). `O(nm)` plus
+/// the total length of the paths.
 pub fn single_source_bellman_ford(
     snapshot: &Snapshot,
     source: &str,
@@ -794,9 +941,11 @@ pub fn all_pairs_bellman_ford_path_length(
     let g = snapshot.frozen();
     let costs = Costs::of(snapshot, &g, weight)?;
     check_pairs::<f64>(&g)?;
+    let mut pairs = Pairs::default();
     let mut out = Large::new(NodeMap::new());
     for s in 0..g.n() {
         let tree = bellman_ford(&g, &costs, &[s]).map_err(|cycle| negative_cycle(&g, cycle))?;
+        pairs.add_row::<f64>(tree.count(), 0)?;
         out.insert(g.id(s), tree.lengths(&g)?);
     }
     Ok(out.into_inner())
@@ -830,7 +979,7 @@ pub fn find_negative_cycle(
 /// Bellman–Ford pass for node potentials, then Dijkstra from every node on the reweighted,
 /// nonnegative costs). Potentials, reweighted costs and distances are exact, so reweighting
 /// never merges the costs of different paths. `NegativeCycle` if the graph has one.
-/// `O(nm log n)`.
+/// `O(nm + n (n + m) log n)` plus the total length of the paths, which is up to `O(n³)`.
 pub fn johnson(snapshot: &Snapshot, weight: &str) -> Result<NodeMap<NodeMap<Path>>> {
     let g = snapshot.frozen();
     let costs = Costs::of(snapshot, &g, weight)?;
@@ -859,14 +1008,16 @@ fn exact_johnson<T: Exact>(
             reduced.push(cost.map(|c| c.add(potential[u]).sub(potential[v as usize])));
         }
     }
-    Ok(to_map(
-        g,
-        (0..g.n()).map(|s| {
-            let (dist, pred) = exact_dijkstra(g, &[s], None, None, |slot| reduced[slot]);
-            let reached: Vec<bool> = dist.iter().map(Option::is_some).collect();
-            (s, tree_paths(g, &pred, &reached))
-        }),
-    ))
+    let mut pairs = Pairs::default();
+    let mut out = Large::new(NodeMap::new());
+    for s in 0..g.n() {
+        let (dist, pred) = exact_dijkstra(g, &[s], None, None, |slot| reduced[slot]);
+        let reached: Vec<bool> = dist.iter().map(Option::is_some).collect();
+        let count = reached.iter().filter(|&&r| r).count();
+        pairs.add_row::<Path>(count, path_ids(&pred, |v| reached[v]))?;
+        out.insert(g.id(s), tree_paths(g, &pred, &reached));
+    }
+    Ok(out.into_inner())
 }
 
 /// A minimum spanning forest of an undirected graph under the costs in attribute `weight`

@@ -2,6 +2,14 @@
 
 ## Concepts
 
+**Can't I do this with NetworkX, igraph, Neo4j, Git or a triple store?** Yes, most of it, and
+[Compared with other tools](alternatives.md) shows how, job by job: what is hard about it there, what Chronograph
+does instead, and what you gain, measured with the tools themselves. If your graph does not change, you do not need
+Chronograph.
+
+**What are other tools better at?** Graphs larger than memory, clusters, SQL, full-text and vector search, OWL 2 DL,
+integer programs, drawing, and age: [a list with names](alternatives.md#what-others-do-better).
+
 **Is a path computed across snapshots a time-respecting path?** No. Every query and algorithm runs
 inside one version, and commit order is version history, not event time. Chronograph has two
 separate notions of time: optional commit timestamps order the versions themselves
@@ -37,7 +45,8 @@ every platform.
 connectivity, strong components, triangles, core numbers, maximum flow, minimum spanning forests and
 dominator trees are persistent indexes that move to descendant versions with `at()`; so are
 [Datalog](datalog.md) programs, [reasoners](ontology.md), [SHACL validators](shacl.md) and
-[standing queries](standing-queries.md). Their results always equal a fresh build. `pagerank_index`
+standing queries in [Cypher](standing-queries.md) and [SPARQL](sparql.md#standing-queries).
+Their results always equal a fresh build. `pagerank_index`
 keeps PageRank within a guaranteed L1 error bound (`tolerance`) of the exact scores, and
 `local_index` keeps any node-local function current by recomputing it only near the changes; both
 move to any version of the lineage
@@ -85,7 +94,7 @@ reports a rebuild with that reason.
 
 **Can I move an index to a sibling or an ancestor?** It depends on the index. The persistent
 indexes (`sssp`, `connectivity`, `strong_components`, `triangles`, `core_numbers`, `max_flow`,
-`spanning_forest`, `dominators`, `datalog`, `standing_query`, `ontology.reasoner`,
+`spanning_forest`, `dominators`, `datalog`, `standing_query`, `sparql.standing_query`, `ontology.reasoner`,
 `shacl.validator`) move only to the same version or a descendant; a sibling or an ancestor raises
 `LineageError`. Keep the index of the common ancestor (`common_ancestor(a, b)` tells you which
 version that is) and call `at()` from there, or build a new index. `pagerank_index` and
@@ -113,14 +122,34 @@ for index in (ranks, degree):
 
 **How do I combine two branches?** `merge(ours, theirs)` creates a new commit on `ours` with what
 `theirs` has changed since the version that both have in common; `merge_changes(ours, theirs)` shows
-it beforehand. Conflicting changes raise `MergeConflictError` with every conflict listed; resolve
-them on one side and merge again. See
+it beforehand. Conflicting changes raise `MergeConflictError` with every conflict listed, unless
+`resolve=` says what becomes of them. See
 [recipes](recipes.md#combine-independent-projects-with-a-merge).
+
+**Can a merge decide conflicts by itself?** Yes: `resolve="ours"` or `"theirs"` lets one side win, and a
+function decides about each conflict, or leaves it. That works for `merge`, `apply_diff`, `rebase`, `amend`,
+`revert`, and for `publish` and `transaction`, where `"theirs"` means that the last writer wins
+([settling conflicts](semantics.md#settling-conflicts)).
+
+**How do I keep broken versions out of a shared branch?** With `check=` of `publish` and `transaction`: a
+function that sees each version before it becomes the tip, also after the changes of two writers were put
+together ([recipe](recipes.md#guard-a-shared-branch-with-a-check)).
+
+**When did an answer change, and since when has it been like that?** `query_history(snapshot, text)` lists
+every row that a query has had along the history, with the versions and times in which it came and went
+([recipe](recipes.md#ask-when-something-was-the-case)). `node_history`, `edge_history` and the like tell
+that about one element.
 
 **Why does merging two versions of my RDF raise a conflict about a node, or leave one that
 `rdf.serialize` refuses?** Because the terms of RDF have no life of their own, and `merge` has to be
 told: pass `implied_nodes=True`, also to `rebase`, `revert`, `publish` and the others that combine
 changes ([merging versions of RDF](rdf.md#merging-versions)).
+
+**My ontology is a file in Git. What do I gain?** Diffs and merges of what the file says: `python -m
+chronograph` is a diff and a merge driver for Turtle, TriG, N-Triples, N-Quads, RDF/XML (`.owl`, `.rdf`) and saved
+snapshots (`.chrono`), and shows diffs of JSON-LD. Two branches that add something at the same place are merged, a new
+order of the lines is no change, and a merge that would break a SHACL shape is a conflict
+([graphs in Git](git.md)).
 
 **Can I merge the same branch more than once?** Yes. The merge commit records what it merged, so
 the next merge starts from there and brings only what is new
@@ -201,6 +230,11 @@ in the same environment.
 
 ## Python usage
 
+**Why does JSON-LD say "loading remote context failed" for a URL that opens in a browser?**
+Chronograph never opens a connection. Supply a copy of the context document as text or a
+dictionary, keyed by that exact URL in `contexts=`. Include its imports too. A relative URL
+needs `base=`. See [offline JSON-LD](rdf.md#json-ld-11).
+
 **`TypeError` when passing a number as an ID or a float as a weight.** IDs must be `str` and weights
 must be `int` (not `bool`). Negative weights raise `InvalidWeightError` (a `ValueError`), weights
 above `2**64 - 1` raise `LimitExceededError` (an `OverflowError`). `from_networkx(g,
@@ -233,6 +267,11 @@ that makes tables and pass the table on: `cg.from_arrow(pl.read_csv("edges.csv")
 `cg.from_arrow(pyarrow.parquet.read_table("edges.parquet"), source="from", target="to")`,
 `cg.from_arrow(duckdb.sql("SELECT ..."))`. `cg.to_arrow(snapshot)` leads back
 ([tables and data frames](python-api.md#tables-and-data-frames)).
+
+**Can I use the algorithms of SciPy, igraph or another library on a version?** Yes. `cg.to_csr(snapshot)`
+gives it as arrays in compressed sparse rows without making an object per edge, `cg.to_csr(snapshot).to_scipy()`
+as a sparse matrix, and `cg.to_networkx(snapshot)` as a graph of NetworkX
+([lines for each library](recipes.md#hand-a-version-to-scipy-igraph-rustworkx-or-networkit)).
 
 **`from_arrow` says that a column must hold integers, not double.** Weights are exact integers, and
 pandas turns integers into floats as soon as a value is missing. Convert the column to the pandas type

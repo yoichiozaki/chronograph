@@ -245,7 +245,8 @@ pub fn connected_double_edge_swap(
 ) -> Result<(Snapshot, usize)> {
     let g = snapshot.frozen();
     require_undirected(&g)?;
-    check_swappable(&g, 2)?;
+    // With four nodes, too few edges for a swap leave the graph disconnected.
+    check_swappable(&g, 0)?;
     let mut s = Swappable::new(&g);
     if !s.is_connected() {
         return Err(super::not_connected(&g));
@@ -360,7 +361,8 @@ pub fn directed_edge_swap(
 /// requires and it disconnects `a` from `b`. Every draw counts as an attempt, including one
 /// whose endpoints coincide (NetworkX draws again without counting it, which never ends on a
 /// graph without two disjoint edges, such as a star), so the work is bounded and such a graph
-/// comes back unchanged.
+/// comes back unchanged. So does one with fewer than `(n - 1) / 2` edges, whose rounds have no
+/// attempts, at once.
 fn rewire(
     g: &Frozen,
     niter: usize,
@@ -372,7 +374,12 @@ fn rewire(
     let mut rng = Rng::new(seed);
     let (n, m) = (g.n() as u128, g.edges as u128);
     let attempts = (n * m) / (n * n.saturating_sub(1) / 2).max(1);
-    for _ in 0..(niter as u128).saturating_mul(m) {
+    let rounds = if attempts == 0 {
+        0
+    } else {
+        (niter as u128).saturating_mul(m)
+    };
+    for _ in 0..rounds {
         for _ in 0..attempts {
             let a = s.by_degree(&mut rng);
             let c = s.by_degree(&mut rng);
@@ -406,7 +413,9 @@ fn rewire(
 
 /// A random reference graph (Maslov and Sneppen) with the same degrees, by `niter * m` rounds
 /// of double edge swaps (as NetworkX's `random_reference`), connectivity kept if
-/// `connectivity`. Undirected graphs with at least four nodes and two edges.
+/// `connectivity`. Undirected graphs with at least four nodes and two edges. A round makes
+/// `floor(2m / (n - 1))` attempts, so a graph with fewer than `(n - 1) / 2` edges comes back
+/// unchanged.
 pub fn random_reference(
     snapshot: &Snapshot,
     niter: usize,

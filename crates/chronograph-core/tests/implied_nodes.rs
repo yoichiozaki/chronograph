@@ -13,8 +13,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use chronograph_core::rdf::{self, Format, ParseOptions, Prefixes, Term};
 use chronograph_core::sparql::{self, UpdateOptions};
 use chronograph_core::{
-    Attrs, Conflict, Error, Graph, GraphDiff, Nodes, Repository, Result, Snapshot, Value,
-    amend_with, diff, merge_bases, merge_changes_with, merge_with, rebase_with, revert_with,
+    Attrs, Conflict, Error, Graph, GraphDiff, MergeOptions, Nodes, Repository, Resolution, Result,
+    Snapshot, Value, amend_with, diff, merge_bases, merge_changes_with, merge_with, rebase_with,
+    revert_with,
 };
 use common::{ONE_IN, Rng};
 
@@ -469,6 +470,12 @@ type Expected = std::result::Result<Triples, BTreeSet<Triple>>;
 /// by itself. It is a conflict if the parallel edge of a triple holds three different things, unless
 /// all three assert the triple and one side still has an annotation of the common version.
 fn three_way(ours: &Triples, before: &Triples, after: &Triples) -> Expected {
+    settled(ours, before, after, None)
+}
+
+/// [`three_way`], where `ours` or the other side wins every conflict: it has said everything about the
+/// triple.
+fn settled(ours: &Triples, before: &Triples, after: &Triples, wins: Option<bool>) -> Expected {
     let (mut out, mut conflicts) = (ours.clone(), BTreeSet::new());
     let nothing = Said::default();
     for t in before.keys().chain(after.keys()) {
@@ -478,7 +485,12 @@ fn three_way(ours: &Triples, before: &Triples, after: &Triples) -> Expected {
         let asserted = now.asserted && old.asserted && new.asserted;
         let keeps_one = |side: &Said| !side.notes.is_disjoint(&old.notes);
         if x != y && y != z && x != z && !(asserted && (keeps_one(now) || keeps_one(new))) {
-            conflicts.insert(t.clone());
+            match wins {
+                None => drop(conflicts.insert(t.clone())),
+                Some(true) => {}
+                Some(false) if *new == nothing => drop(out.remove(t)),
+                Some(false) => drop(out.insert(t.clone(), new.clone())),
+            }
             continue;
         }
         let gone = &old.notes - &new.notes;
@@ -1004,6 +1016,8 @@ fn random_history(rng: &mut Rng, steps: usize) -> History {
 struct Seen {
     merges: usize,
     conflicts: usize,
+    /// Conflicts that a rule has settled, once for each side.
+    settled: usize,
     /// Merges of versions that begin at crossed merges, and those among them with different triples.
     crossed: [usize; 2],
     /// Merges in which a term goes that no side has removed, or stays although one has.
@@ -1034,6 +1048,16 @@ impl History {
                 let [base, one, two] = [&base.snapshot, one, two].map(terms);
                 let by_themselves = &(&(&one & &two) | &(&one - &base)) | &(&two - &base);
                 seen.followed += usize::from(terms(s) != by_themselves);
+            }
+            if merged.is_err() {
+                for (resolution, wins) in [(Resolution::Ours, true), (Resolution::Theirs, false)] {
+                    let rule = MergeOptions::from(Nodes::Implied).with_resolution(resolution);
+                    let made = applied(merge_with(one, two, "", None, rule));
+                    let triples = [&ours.triples, &base.triples, &theirs.triples];
+                    let expected = settled(triples[0], triples[1], triples[2], Some(wins));
+                    assert_eq!(in_triples(&name, made), expected, "{name}, ours: {wins}");
+                }
+                seen.settled += 1;
             }
             three_way(&ours.triples, &base.triples, &theirs.triples)
         } else if let Some(base) = self.merged_by_both(&ours.holds, &theirs.holds) {

@@ -56,6 +56,21 @@ pub(crate) struct ClausePlan<'q> {
     pub(crate) wanted: Option<usize>,
 }
 
+impl RelPat {
+    pub(crate) fn check_edge(&self, slot: Option<usize>, row: &Row) -> Result<()> {
+        if let Some(value) = slot.and_then(|s| row[s].as_ref())
+            && !matches!(value, V::Null | V::Edge(..))
+        {
+            return Err(err(format!(
+                "variable `{}` is a {}, not a relationship",
+                self.var.as_deref().unwrap_or(""),
+                value.type_name()
+            )));
+        }
+        Ok(())
+    }
+}
+
 impl ClausePlan<'_> {
     /// Adds the indexes that the lookups of the clause can use.
     pub(crate) fn kinds(&self, out: &mut Vec<Kind>) {
@@ -225,9 +240,16 @@ impl<'a, G: GraphView> Search<'_, 'a, '_, G> {
                     Some(Found::Run(nodes)) => Candidates::Run(nodes),
                 },
             },
-            Step::Expand { rel, .. } => match rel.hops {
-                None => Candidates::Neighbors(self.neighbors(from, rel)?),
-                Some((min, _)) if min > view.edge_count() as u64 => Candidates::Node(None),
+            Step::Expand { rel, rel_slot, .. } => match rel.hops {
+                None => {
+                    rel.check_edge(*rel_slot, row)?;
+                    Candidates::Neighbors(self.neighbors(from, rel)?)
+                }
+                Some((min, max))
+                    if max.is_some_and(|m| m < min) || min > view.edge_count() as u64 =>
+                {
+                    Candidates::Node(None)
+                }
                 Some((min, max)) => Candidates::Trails(Trails {
                     min,
                     max,

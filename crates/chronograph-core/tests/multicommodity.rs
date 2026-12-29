@@ -18,6 +18,44 @@ fn r(n: i64) -> Rational {
 
 struct Rng(u64);
 
+#[test]
+fn reopening_an_unpriced_lane_requires_a_new_certificate() {
+    let mut g = Graph::new(true);
+    g.add_nodes(["s", "t"]).unwrap();
+    g.add_edge("s", "t", 0).unwrap();
+    let closed = g.commit("closed");
+    g.set_weight("s", "t", 1).unwrap();
+    let open = g.commit("open");
+    for (objective, demand) in [
+        (FlowObjective::MaxTotal, None),
+        (FlowObjective::MaxConcurrent, Some(r(1))),
+    ] {
+        let list = [Commodity::new("s", "t", demand)];
+        for (s, capacity) in [(&closed, 0), (&open, 1)] {
+            let f = multicommodity_flow(s, &list, objective.clone()).unwrap();
+            assert_eq!(f.value(), Some(&r(capacity)));
+            assert_eq!(f.bound(), &r(capacity));
+            assert_eq!(f.lengths().is_empty(), capacity == 0);
+            check_certificate(s, &list, &f);
+        }
+    }
+}
+
+#[test]
+fn pricing_adds_one_of_two_tied_improvements_per_round() {
+    let mut g = Graph::new(true);
+    g.add_nodes(["s", "a", "b", "t"]).unwrap();
+    for (u, v) in [("s", "a"), ("s", "b"), ("a", "t"), ("b", "t"), ("s", "t")] {
+        g.add_edge(u, v, 1).unwrap();
+    }
+    let s = g.commit("three paths");
+    let list = [Commodity::new("s", "t", None)];
+    let f = multicommodity_flow(&s, &list, FlowObjective::MaxTotal).unwrap();
+    assert_eq!(f.value(), Some(&r(3)));
+    assert_eq!((f.stats().columns, f.stats().rounds), (3, 3));
+    check_certificate(&s, &list, &f);
+}
+
 impl Rng {
     fn next(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);

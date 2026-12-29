@@ -900,7 +900,7 @@ function applyLayout(pairs, animate = true) {
   motion = null;
   const scale = 300 * Math.max(1, Math.sqrt(pairs.length / 30));
   const target = new Map(pairs.map(([id, [x, y]]) => [id, { x: x * scale, y: y * scale }]));
-  if (!animate) {
+  if (!animate || matchMedia("(prefers-reduced-motion: reduce)").matches) {
     for (const [id, p] of target) S.positions.set(id, p);
     fit();
     return;

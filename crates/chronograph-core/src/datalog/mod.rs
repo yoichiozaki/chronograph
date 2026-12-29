@@ -31,7 +31,8 @@
 //!   `V = max E : { body }`. Expressions use `+ - * / %` on integers and the functions
 //!   `strlen`, `concat` (one or more strings), `substr(S, start, length)` (in characters),
 //!   `lower`, `upper`, `to_string` and `to_int`. Parentheses, function calls and signs nest at
-//!   most 128 levels deep, and a body holds at most 128 atoms, negated atoms and aggregates.
+//!   most 128 levels deep, and a body holds at most 128 atoms, negated atoms and aggregates. A
+//!   rule and each aggregate's body have at most 65,535 variables.
 //! * **Semantics.** Sets of facts, least fixpoint, stratified: a relation may not depend on
 //!   itself through negation or an aggregate. Equality is exact and typed (`1 != 1.0`);
 //!   `<` and the other orderings compare numbers by value, strings by UTF-8 bytes and booleans,
@@ -182,14 +183,16 @@ pub struct DatalogStats {
     /// Snapshot facts of the relations the program reads that differ between the previous
     /// version and the target, whether the index was updated or rebuilt (0 for a build).
     pub changed_facts: u64,
-    /// Derived facts added: every derived fact for a build or rebuild.
+    /// Derived facts added, one per aggregate group included: every derived fact for a build or
+    /// rebuild.
     pub inserted_facts: u64,
     /// Derived facts removed.
     pub deleted_facts: u64,
     /// Facts of recursive relations deleted because they lost a derivation and had none left
     /// from facts of lower ranks (some come back through rederivation).
     pub overdeleted_facts: u64,
-    /// Overdeleted facts that still had a derivation, put back by rederivation.
+    /// Overdeleted facts that the target version has all the same: put back because a derivation
+    /// was left, in whatever round, or gained.
     pub rederived_facts: u64,
     /// Rule instances (matches of a rule body) enumerated.
     pub derivations: u64,
@@ -315,7 +318,7 @@ struct Inner {
     snapshot: Snapshot,
     options: DatalogOptions,
     store: Store,
-    stats: DatalogStats,
+    stats: Arc<DatalogStats>,
     /// The last full evaluation in this index's history, with what updates added to it.
     full: Evaluation,
 }
@@ -402,7 +405,7 @@ impl Datalog {
                 snapshot: snapshot.clone(),
                 options,
                 store,
-                stats,
+                stats: Arc::new(stats),
                 full,
             }),
         })
@@ -422,7 +425,7 @@ impl Datalog {
                 snapshot: target.clone(),
                 options: inner.options,
                 store,
-                stats,
+                stats: Arc::new(stats),
                 full,
             }),
         })
@@ -510,7 +513,7 @@ impl Datalog {
                         snapshot: target.clone(),
                         options: inner.options,
                         store,
-                        stats,
+                        stats: Arc::new(stats),
                         full,
                     }),
                 })

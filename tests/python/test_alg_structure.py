@@ -7,7 +7,9 @@ import itertools
 import math
 import random
 import statistics
+import sys
 import unittest
+from collections.abc import Callable
 from fractions import Fraction
 from typing import Any, ClassVar
 
@@ -233,6 +235,20 @@ class Statistics(OracleCase):
             self.assertAlmostEqual(alg.attribute_assortativity_coefficient(s, labels), want, places=9)
         self.assertTrue(math.isnan(alg.degree_assortativity_coefficient(cg.from_edges([], nodes=["a"]))))
 
+    def test_assortativity_refuses_unknown_nodes_and_skips_nodes_without_a_value(self) -> None:
+        s = cg.from_edges([("a", "b"), ("b", "c"), ("c", "d")], directed=False)
+        part = alg.subgraph(s, ["a", "b", "c"])
+        calls: list[tuple[Callable[..., float], dict[str, Any]]] = [
+            (alg.numeric_assortativity_coefficient, {"a": 1, "b": 2, "c": 4}),
+            (alg.numeric_assortativity_coefficient, {"a": 1.5, "b": 2, "c": 4}),
+            (alg.attribute_assortativity_coefficient, {"a": "x", "b": "y", "c": "y"}),
+        ]
+        for function, values in calls:
+            with self.subTest(function.__name__, values=values):
+                self.assertEqual(function(s, values), function(part, values))
+                with self.assertRaisesRegex(cg.NodeNotFoundError, "'missing'"):
+                    function(s, {**values, "missing": values["a"]})
+
     def test_assortativity_of_nearly_equal_numbers(self) -> None:
         # Strengths above 2**53 and values with a common offset were once rounded to the same float.
         rng = random.Random(309)
@@ -263,6 +279,11 @@ class Statistics(OracleCase):
                     self.assertAlmostEqual(got, want, places=12)
         edge = cg.from_edges([("a", "b")], directed=False)
         self.assertEqual(alg.numeric_assortativity_coefficient(edge, {"a": 1.0, "b": math.nextafter(1.0, 2.0)}), -1.0)
+
+    def test_assortativity_of_adjacent_measurements(self) -> None:
+        s = cg.from_edges([("a", "b")], directed=False)
+        for a, b in ((2**53, 2**53 + 1), (float(2**53), math.nextafter(float(2**53), math.inf))):
+            self.assertEqual(alg.numeric_assortativity_coefficient(s, {"a": a, "b": b}), -1.0)
 
 
 @needs_networkx
@@ -535,6 +556,15 @@ class Trees(OracleCase):
         k = cg.from_networkx(nx.relabel_nodes(nx.complete_graph(150), str))
         with self.assertRaises(cg.LimitExceededError):
             alg.number_of_spanning_trees(k)
+
+    def test_tree_count_above_max_rounds_down(self) -> None:
+        m = 2**64 - 1
+        weights = [m - 1535] + [m] * 15
+        self.assertGreater(math.prod(weights), sys.float_info.max)
+        self.assertEqual(float(math.prod(weights)), sys.float_info.max)
+        s = cg.from_edges([(str(i), str(i + 1), w) for i, w in enumerate(weights)], directed=False)
+        with self.assertRaises(cg.LimitExceededError):
+            alg.number_of_spanning_trees(s, weighted=True)
 
     def test_branchings(self) -> None:
         def total(edges: list[tuple[str, str, int]]) -> int:

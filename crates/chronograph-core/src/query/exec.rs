@@ -13,8 +13,8 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use super::analysis::{
-    check_functions, free_vars, has_aggregate, is_aggregate, mentioned, missing_param,
-    no_aggregates, parts, to_columns, ungrouped,
+    check_functions, free_vars, has_aggregate, is_aggregate, mentioned, mentioned_in,
+    missing_param, no_aggregates, parts, to_columns, ungrouped,
 };
 use super::eval::{Cx, Members, Scope};
 use super::lists::{Lists, Recent};
@@ -81,20 +81,23 @@ pub(crate) struct Names<'n> {
     /// Whether the expression is an argument of an aggregate: that goes through the rows before
     /// the projection, which have no columns.
     aggregated: bool,
+    /// Whether the projection aggregates or is `DISTINCT`, so that only its columns are left.
+    projected: bool,
 }
 
 impl<'n> Names<'n> {
     /// The variables of `rows` alone.
     pub(crate) fn of(rows: &'n Layout) -> Self {
-        Names::after(rows, &[])
+        Names::after(rows, &[], false)
     }
 
     /// The columns of a projection of `rows`, and the variables of `rows`.
-    fn after(rows: &'n Layout, columns: &'n [(Expr, String)]) -> Self {
+    fn after(rows: &'n Layout, columns: &'n [(Expr, String)], projected: bool) -> Self {
         Names {
             rows,
             columns,
             aggregated: false,
+            projected,
         }
     }
 
@@ -104,6 +107,25 @@ impl<'n> Names<'n> {
 
     fn has(&self, name: &str) -> bool {
         self.rows.has(name) || !self.aggregated && self.is_column(name)
+    }
+
+    /// The name under which a subquery inside comprehensions that bind `locals` reads `name` from
+    /// outside. `None` if it is a new variable of the subquery, as it is when only the columns are
+    /// left and it is neither one of them nor the expression of one.
+    fn outer<'v>(&self, name: &'v str, locals: &[&str]) -> Option<&'v str>
+    where
+        'n: 'v,
+    {
+        let local = locals.contains(&name);
+        if local || self.aggregated || !self.projected || self.is_column(name) {
+            return (local || self.has(name)).then_some(name);
+        }
+        let is_name = |e: &Expr| matches!(e, Expr::Var(v) if v == name);
+        let (_, column) = self.columns.iter().find(|(e, _)| is_name(e))?;
+        // A comprehension that binds the name of the column would capture it: the variable stays,
+        // and is refused like one that the comprehension itself reads.
+        let captured = locals.contains(&column.as_str());
+        Some(if captured { name } else { column })
     }
 
     /// The error for `name`, which is not among them.
@@ -509,15 +531,15 @@ fn conjuncts<'q>(e: &'q Expr, out: &mut Vec<Condition<'q>>) {
 
 /// The value of `SKIP` or `LIMIT` (`None` without one): a nonnegative integer.
 fn page_count(
-    params: &BTreeMap<String, Value>,
+    planner: &mut Planner<'_, '_>,
     e: &Option<Expr>,
     what: &str,
 ) -> Result<Option<usize>> {
     let Some(e) = e else { return Ok(None) };
-    no_aggregates(e)?;
+    planner.check_expr(e, Names::of(&Layout::default()))?;
     let cx = Cx {
         view: &EmptyView,
-        params,
+        params: planner.params,
         program: None,
     };
     let slots = Slots::default();
@@ -542,8 +564,9 @@ pub(crate) struct Planner<'q, 'p> {
     /// The outer variables each subquery reads (once the expression that tests it was checked):
     /// those of the rows, and those of the comprehensions around it.
     pub(crate) imports: Vec<Vec<String>>,
-    /// The subqueries found in expressions that are still to be planned.
-    pending: VecDeque<usize>,
+    /// The subqueries found in expressions that are still to be planned, each with its own names
+    /// for its `imports`.
+    pending: VecDeque<(usize, Vec<String>)>,
 }
 
 /// Plans `stmt` (see [`Planner`]).
@@ -590,11 +613,10 @@ pub(crate) fn plan<'q>(
     // Planning a subquery finds the ones inside it. They wait for their turn, because planning
     // each where it appears would recurse into every level.
     let mut subs: Vec<Option<SubPlan>> = stmt.subqueries.iter().map(|_| None).collect();
-    while let Some(k) = planner.pending.pop_front() {
-        let imported = planner.imports[k].clone();
-        let (mut plan, _) = planner.query(&stmt.subqueries[k], imported.clone())?;
+    while let Some((k, names)) = planner.pending.pop_front() {
+        let (mut plan, _) = planner.query(&stmt.subqueries[k], names)?;
         plan.note_wanted(Some(1));
-        let imports = imported.into_iter().enumerate().map(|(i, n)| (n, i));
+        let imports = planner.imports[k].iter().cloned().zip(0..);
         subs[k] = Some(SubPlan {
             imports: imports.collect(),
             plan,
@@ -764,7 +786,7 @@ impl<'q> Planner<'q, '_> {
         let known = |v: &str| locals.contains(&v) || visible.has(v);
         match e {
             Expr::Var(v) if !known(v) => Err(visible.unknown(v)),
-            Expr::Exists(k) => self.note_subquery(*k, &known),
+            Expr::Exists(k, _) => self.note_subquery(k.0, visible, locals),
             _ => {
                 let aggregate = matches!(e, Expr::Call { name, .. } if is_aggregate(name));
                 let visible = Names {
@@ -781,22 +803,28 @@ impl<'q> Planner<'q, '_> {
         }
     }
 
-    /// Notes subquery `k` to be planned later. It reads the variables around it for which `known`
-    /// holds; a pattern predicate may not introduce others.
+    /// Notes subquery `k` to be planned later. It reads the variables around it (see
+    /// [`Names::outer`]); a pattern predicate may not introduce others.
     #[inline(never)]
-    fn note_subquery(&mut self, k: usize, known: &dyn Fn(&str) -> bool) -> Result<()> {
-        let names = mentioned(&self.stmt.subqueries[k].clauses, &self.stmt.subqueries);
+    fn note_subquery(&mut self, k: usize, visible: Names<'_>, locals: &[&str]) -> Result<()> {
+        let clauses = &self.stmt.subqueries[k].clauses;
+        // Nested EXISTS can introduce names of their own, but still need outer imports.
         if self.stmt.predicates[k]
-            && let Some(v) = names.iter().find(|v| !known(v))
+            && let Some(v) = mentioned_in(clauses, false)
+                .into_iter()
+                .find(|v| visible.outer(v, locals).is_none())
         {
             return Err(err(format!(
                 "a pattern predicate cannot introduce the variable `{v}`; bind it before, or use \
                  EXISTS {{ MATCH ... }}"
             )));
         }
-        let read = names.into_iter().filter(|v| known(v));
-        self.imports[k] = read.map(str::to_owned).collect();
-        self.pending.push_back(k);
+        let read = mentioned(clauses)
+            .into_iter()
+            .filter_map(|v| Some((visible.outer(v, locals)?.to_owned(), v.to_owned())));
+        let (outer, inner) = read.unzip();
+        self.imports[k] = outer;
+        self.pending.push_back((k, inner));
         Ok(())
     }
 
@@ -964,9 +992,16 @@ impl<'q> Planner<'q, '_> {
                 }
             }
         }
-        // What `ORDER BY` and `WHERE` read: the columns, and the variables before the projection.
-        let visible = Names::after(layout, &items);
         let projected = aggregating || p.distinct;
+        // What `ORDER BY` and `WHERE` read: the columns, and the variables before the projection.
+        let visible = Names::after(layout, &items, projected);
+        // The items that an equal expression stands for. A column hides the variable of its name:
+        // where an item reads that variable, the same expression after it reads the column.
+        let hides = |(e, c): &&(Expr, String)| !matches!(e, Expr::Var(v) if v == c);
+        let hidden: HashSet<&str> = items.iter().filter(hides).map(|(_, c)| &**c).collect();
+        let unhidden = |v: &str| !hidden.contains(v);
+        let mut readable = items.clone();
+        readable.retain(|(e, _)| ungrouped(e, &[], &unhidden, &self.imports).is_none());
         let after = || {
             if aggregating {
                 "aggregation".to_owned()
@@ -976,19 +1011,20 @@ impl<'q> Planner<'q, '_> {
         };
         let mut order = Vec::with_capacity(p.order.len());
         for (e, desc) in &p.order {
-            self.check_names(e, visible)?;
-            if !aggregating && has_aggregate(e) {
+            // A repeated EXISTS reads the column, not a new subquery in the narrower scope.
+            let e = if projected {
+                to_columns(e, &readable, &self.imports)
+            } else {
+                e.clone()
+            };
+            self.check_names(&e, visible)?;
+            if !aggregating && has_aggregate(&e) {
                 return Err(err(format!(
                     "ORDER BY can use aggregates only when a {clause} item aggregates"
                 )));
             }
-            if !projected {
-                order.push((e.clone(), *desc));
-                continue;
-            }
-            let e = to_columns(e, &items);
             let column = |v: &str| columns.contains(v);
-            if let Some(v) = ungrouped(&e, &[], &column, &self.imports) {
+            if projected && let Some(v) = ungrouped(&e, &[], &column, &self.imports) {
                 return Err(err(format!(
                     "after {} ORDER BY can only use the returned columns (or expressions \
                      equal to {clause} items), and `{v}` is not one",
@@ -1002,7 +1038,7 @@ impl<'q> Planner<'q, '_> {
             Some(e) => {
                 self.check_where(e, seg, visible)?;
                 if projected {
-                    let e = to_columns(e, &items);
+                    let e = to_columns(e, &readable, &self.imports);
                     let column = |v: &str| columns.contains(v);
                     if let Some(v) = ungrouped(&e, &[], &column, &self.imports) {
                         return Err(err(format!(
@@ -1018,8 +1054,8 @@ impl<'q> Planner<'q, '_> {
             }
         };
         let page = (
-            page_count(self.params, &p.skip, "SKIP")?.unwrap_or(0),
-            page_count(self.params, &p.limit, "LIMIT")?,
+            page_count(self, &p.skip, "SKIP")?.unwrap_or(0),
+            page_count(self, &p.limit, "LIMIT")?,
         );
         let next = with.then(|| {
             let names = items.iter().map(|(_, c)| c.clone()).collect();

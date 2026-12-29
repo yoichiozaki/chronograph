@@ -1,13 +1,13 @@
 //! The standing-query operations of the protocol: `StandingQuery` indexes (kind
-//! `"standing_query"` of `index`, moved with `index_at`, read with `index_read`), and the change
-//! feeds `standing_changes` and `standing_timeline`.
+//! `"standing_query"` of `index`, moved with `index_at`, read with `index_read`), the change
+//! feeds `standing_changes` and `standing_timeline`, and `query_history`.
 
 use chronograph_core::query::{QueryChanges, StandingOptions, StandingQuery};
-use chronograph_core::{Snapshot, Value};
+use chronograph_core::{QueryHistory, Snapshot, Value, VersionId, query_history};
 
-use crate::api::{policy, query_error};
+use crate::api::{Index, opt_int, policy, query_error};
 use crate::args::Args;
-use crate::convert::{ApiError, read_int, read_params, typed_value_json, uint};
+use crate::convert::{ApiError, WriteValue, read_int, read_params, typed_value_json, uint};
 use crate::json::{Json, obj};
 
 /// The `standing_query` kind of `index`: `query`, `params` (optional), `policy`
@@ -92,20 +92,75 @@ fn changes_json(c: &QueryChanges) -> Json {
     ])
 }
 
+/// `query_history` (`snapshot`, `query`, `params`, `since`): the rows that the query has had along the
+/// history, each with the versions in which it came and went.
+pub(crate) fn history(s: &Snapshot, a: &Args<'_>, write: WriteValue) -> Result<Json, ApiError> {
+    let text = a.str("query")?;
+    let params = a
+        .opt("params")
+        .map(read_params)
+        .transpose()?
+        .unwrap_or_default();
+    let found = query_history(s, text, &params, since(a)?).map_err(|e| query_error(text, e))?;
+    Ok(history_json(&found, |row| {
+        Json::Arr(row.iter().map(write).collect())
+    }))
+}
+
+/// Where a history begins: the version `since`, if there is one.
+pub(crate) fn since(a: &Args<'_>) -> Result<Option<VersionId>, ApiError> {
+    let since = a.opt_str("since")?;
+    Ok(since.map(str::parse::<VersionId>).transpose()?)
+}
+
+pub(crate) fn history_json<R>(found: &QueryHistory<R>, row: impl Fn(&R) -> Json) -> Json {
+    let spans = found.spans.iter().map(|span| {
+        let until = span.until.map(|v| Json::Str(v.to_string()));
+        obj([
+            ("row", row(&span.row)),
+            ("since", Json::Str(span.since.to_string())),
+            ("until", until.unwrap_or(Json::Null)),
+            ("since_time", opt_int(span.since_time)),
+            ("until_time", opt_int(span.until_time)),
+        ])
+    });
+    let (st, n) = (&found.stats, |x: u64| uint(u128::from(x)));
+    let columns = found.columns.iter().cloned().map(Json::Str);
+    obj([
+        ("columns", Json::Arr(columns.collect())),
+        ("spans", Json::Arr(spans.collect())),
+        (
+            "stats",
+            obj([
+                ("versions", n(st.versions)),
+                ("incremental", n(st.incremental)),
+                ("evaluated", n(st.evaluated)),
+                ("reason", st.reason.clone().map_or(Json::Null, Json::Str)),
+                ("work", n(st.work)),
+            ]),
+        ),
+    ])
+}
+
 /// `standing_changes` (`index`, `other`: two standing-query indexes) and `standing_timeline`
 /// (`index`, `snapshots`: snapshot handles). `standing` looks up a standing-query index handle,
 /// `resolve` a snapshot handle.
 pub(crate) fn run<'s>(
     op: &str,
     a: &Args<'_>,
-    standing: &dyn Fn(&str) -> Result<&'s StandingQuery, ApiError>,
+    standing: &dyn Fn(&str) -> Result<&'s Index, ApiError>,
     resolve: &dyn Fn(u64) -> Option<Snapshot>,
 ) -> Result<Json, ApiError> {
     match op {
-        "standing_changes" => {
-            let (q, other) = (standing("index")?, standing("other")?);
-            Ok(changes_json(&q.changes(other)?))
-        }
+        "standing_changes" => match (standing("index")?, standing("other")?) {
+            (Index::Standing(q), Index::Standing(other)) => Ok(changes_json(&q.changes(other)?)),
+            (Index::StandingSparql(q), Index::StandingSparql(other)) => {
+                Ok(crate::standing_sparql::changes(&q.changes(other)?))
+            }
+            _ => Err(
+                chronograph_core::Error::IndexMismatch("different query languages".into()).into(),
+            ),
+        },
         "standing_timeline" => {
             let q = standing("index")?;
             let field = a.field("snapshots");
@@ -129,10 +184,23 @@ pub(crate) fn run<'s>(
                 })?;
                 versions.push(s);
             }
-            let line = q
-                .timeline(&versions)
-                .map_err(|e| query_error(q.text(), e))?;
-            Ok(Json::Arr(line.iter().map(changes_json).collect()))
+            match q {
+                Index::Standing(q) => {
+                    let line = q
+                        .timeline(&versions)
+                        .map_err(|e| query_error(q.text(), e))?;
+                    Ok(Json::Arr(line.iter().map(changes_json).collect()))
+                }
+                Index::StandingSparql(q) => {
+                    let line = q
+                        .timeline(&versions)
+                        .map_err(|e| query_error(q.text(), e))?;
+                    Ok(Json::Arr(
+                        line.iter().map(crate::standing_sparql::changes).collect(),
+                    ))
+                }
+                _ => unreachable!("checked by the standing index lookup"),
+            }
         }
         other => Err(ApiError::request(format!("unknown op {other:?}"))),
     }
@@ -157,6 +225,67 @@ mod tests {
             Some(e) => e.clone(),
             None => panic!("{request} unexpectedly succeeded: {}", r.to_text()),
         }
+    }
+
+    #[test]
+    fn a_query_history_says_when_each_row_came_and_went() {
+        let mut s = Session::new();
+        ok(
+            &mut s,
+            r#"{"op":"create","edits":[{"op":"add_node","id":"a","attrs":{"x":1}},{"op":"add_node","id":"b"}],"timestamp":10}"#,
+        );
+        for (parent, id, value) in [(1, "b", "1"), (2, "b", "2.5")] {
+            let edit = format!(r#"{{"op":"set_node_attr","id":"{id}","key":"x","value":{value}}}"#);
+            let time = 10 * (parent + 1);
+            let commit = r#""op":"commit","parent""#;
+            ok(
+                &mut s,
+                &format!(r#"{{{commit}:{parent},"edits":[{edit}],"timestamp":{time}}}"#),
+            );
+        }
+        let versions = [1, 2, 3].map(|v| {
+            let info = ok(&mut s, &format!(r#"{{"op":"info","snapshot":{v}}}"#));
+            info.get("version").unwrap().to_text()
+        });
+        let text = r#""query":"MATCH (n) WHERE n.x > $low RETURN n.x AS x","params":{"low":0}"#;
+        let request = format!(r#"{{"op":"query_history","snapshot":3,{text}}}"#);
+        let h = ok(&mut s, &request);
+        let [v1, v2, v3] = &versions;
+        let spans = [
+            format!(r#"{{"row":[1],"since":{v1},"until":null,"since_time":10,"until_time":null}}"#),
+            format!(r#"{{"row":[1],"since":{v2},"until":{v3},"since_time":20,"until_time":30}}"#),
+            format!(
+                r#"{{"row":[2.5],"since":{v3},"until":null,"since_time":30,"until_time":null}}"#
+            ),
+        ];
+        assert_eq!(h.get("columns").unwrap().to_text(), r#"["x"]"#);
+        assert_eq!(
+            h.get("spans").unwrap().to_text(),
+            format!("[{}]", spans.join(","))
+        );
+        let count = |h: &Json, name: &str| h.get("stats").unwrap().get(name).unwrap().to_text();
+        let counts = ["versions", "incremental", "evaluated", "reason"];
+        assert_eq!(counts.map(|name| count(&h, name)), ["3", "2", "1", "null"]);
+
+        // From a later version on, and what is refused.
+        let since = |v: &str| {
+            request
+                .replace('}', "")
+                .replace("low\":0", &format!("low\":0}},\"since\":{v}}}"))
+        };
+        assert_eq!(count(&ok(&mut s, &since(v3)), "versions"), "1");
+        let name = |e: Json| e.get("name").unwrap().to_text();
+        let earlier = since(v3).replace(r#""snapshot":3"#, r#""snapshot":2"#);
+        assert_eq!(name(err(&mut s, &earlier)), r#""LineageError""#);
+        assert_eq!(
+            name(err(&mut s, &since(r#""x""#))),
+            r#""InvalidValueError""#
+        );
+        let e = err(
+            &mut s,
+            r#"{"op":"query_history","snapshot":3,"query":"MATCH (é"}"#,
+        );
+        assert_eq!(name(e), r#""QuerySyntaxError""#);
     }
 
     #[test]

@@ -201,16 +201,29 @@ assert combined.weight("depot", "south") == 4 and combined.has_edge("mall", "sta
 
 team_c = base.branch()
 team_c.set_weight("depot", "south", 9)
+plan_c = team_c.commit("narrow depot-south")
 try:
-    cg.merge(combined, team_c.commit("narrow depot-south"))
+    cg.merge(combined, plan_c)
     raise AssertionError("expected a conflict")
 except cg.MergeConflictError as exc:
     (conflict,) = exc.conflicts
     assert (conflict.edge, conflict.base, conflict.ours, conflict.theirs) == (("depot", "south"), 6, 4, 9)
 ```
 
-To resolve a conflict, edit one side (for example accept the other value with `set_weight`),
-commit, and merge again.
+A rule settles conflicts: one side wins, or a function decides about each. What it leaves is still
+reported, so a rule can say what is known and leave the rest to a person
+([what `resolve` does](semantics.md#settling-conflicts)):
+
+```python
+first = cg.merge(combined, plan_c, "as it was planned first", resolve="ours")
+assert first.weight("depot", "south") == 4
+
+def longer(conflict):                                      # the longer of two estimates is the safe one
+    return conflict.settle(max(conflict.ours, conflict.theirs)) if conflict.kind == "edge" else None
+
+safe = cg.merge(combined, plan_c, "the longer time", resolve=longer)
+assert safe.weight("depot", "south") == 9 and safe.has_edge("mall", "stadium")
+```
 
 Team B goes on, and its branch is merged again. A merge starts from what was merged before, so it
 brings only what is new. `merge_changes` shows that before anything is committed:
@@ -222,6 +235,63 @@ review = cg.merge_changes(combined, plan_b2)
 assert review.weight_changes == [("airport", "harbor", 3, 2)] and len(review) == 1
 updated = cg.merge(combined, plan_b2, "team B, second part")
 assert cg.diff(combined, updated) == review
+```
+
+## Guard a shared branch with a check
+
+Two changes can each be fine and break a rule together. `check=` of `publish` and `transaction` sees every
+version before it becomes the tip, also one that was put together from the changes of two writers, and
+refuses it with an exception or with `False`. The index of the version that everybody starts from moves to
+the version in question, so the check costs what the change costs:
+
+```python
+import tempfile
+
+plan = cg.from_edges([("design", "build"), ("build", "test"), ("design", "docs")])    # what comes before what
+
+with tempfile.TemporaryDirectory() as tmp:
+    repo = cg.Repository.init(tmp)
+    start = repo.publish("plan", plan, base=None)
+    order = cg.strong_components(start, policy="dynamic")
+
+    def acyclic(version):
+        return order.at(version).is_acyclic()
+
+    one, other = start.branch(), start.branch()            # two writers who do not know of each other
+    one.add_edge("test", "docs")
+    other.add_edge("docs", "build")
+    repo.publish("plan", one.commit("document what is tested"), base=start.commit_id, check=acyclic)
+    try:
+        repo.publish("plan", other.commit("build what is documented"), base=start.commit_id, check=acyclic)
+        raise AssertionError("expected a refusal")
+    except cg.InvalidValueError as exc:
+        print(exc)                                         # together: build, test, docs, build
+    tip = repo.checkout("plan")
+    assert tip.has_edge("test", "docs") and not tip.has_edge("docs", "build")
+```
+
+With a [validator](shacl.md#a-gate-for-a-shared-graph) as the check, a knowledge graph stays valid.
+
+## Ask when something was the case
+
+`query_history` runs a query on every version of a history and says of each row when it came and when it
+went. It keeps the result up to date from version to version instead of asking again:
+
+```python
+staff = cg.Graph(directed=True)
+staff.add_nodes(["Ann", "Ben", "Cleo"])
+staff.add_edge("Ann", "Ben", attrs={"type": "REPORTS_TO"})
+staff.commit("founded", timestamp=2023)
+staff.remove_edge("Ann", "Ben")
+staff.add_edge("Ann", "Cleo", attrs={"type": "REPORTS_TO"})
+staff.commit("reorganised", timestamp=2024)
+staff.remove_edge("Ann", "Cleo")
+staff.add_edge("Ann", "Ben", attrs={"type": "REPORTS_TO"})
+now = staff.commit("back again", timestamp=2026)
+
+history = cg.query_history(now, "MATCH (e)-[:REPORTS_TO]->(boss) WHERE id(e) = $who RETURN id(boss)", {"who": "Ann"})
+spans = [(*span.row, span.since_time, span.until_time) for span in history.spans]
+assert spans == [("Ben", 2023, 2024), ("Cleo", 2024, 2026), ("Ben", 2026, None)]
 ```
 
 ## Cherry-pick and revert
@@ -412,6 +482,26 @@ repaired = flow.at(closure.commit("link closed"))
 assert (repaired.mode, repaired.value) == ("incremental", 9)
 ```
 
+## Watch an RDF graph for newly missing values
+
+A [standing SPARQL query](sparql.md#standing-queries) can report just the resources that
+lost their last value, without sending all the rows back to Python.
+
+```python
+from chronograph import rdf, sparql
+
+catalog = rdf.parse('<urn:item> a <urn:Product> ; <urn:price> 12 .', "turtle")
+missing = sparql.standing_query(
+    catalog,
+    "SELECT ?item { ?item a <urn:Product> FILTER NOT EXISTS { ?item <urn:price> ?price } }",
+    policy="dynamic",
+)
+edit = catalog.branch()
+sparql.update(edit, "DELETE WHERE { <urn:item> <urn:price> ?price }")
+later = missing.at(edit.commit("withdraw price"))
+assert missing.changes(later).added.column("item") == ["urn:item"]
+```
+
 ## Compare graphs from different sources
 
 Content digests and content diffs work across lineages, for example between a graph loaded from
@@ -458,6 +548,87 @@ assert nodes.sort("rank", descending=True)["id"][0] == "c"
 
 The same works for the graphs of rdflib ([RDF](rdf.md#rdflib-graphs)). See
 [the mapping of types](semantics.md#arrow-tables) for what a column can hold.
+
+## Hand a version to SciPy, igraph, rustworkx or NetworKit
+
+`to_csr` gives a version to everything that computes on arrays: the nodes become numbers in the order of
+their IDs, and `csr.nodes` leads back. Every version gives its arrays, whatever has been edited since, and
+the numbers of the nodes do not depend on the order in which anything was added.
+
+```python
+from scipy.sparse import csgraph
+
+csr = cg.to_csr(base)                                      # undirected: each edge is in two rows
+minutes = csgraph.dijkstra(csr.to_scipy(), indices=csr.index("depot"))
+assert dict(zip(csr.nodes, minutes)) == cg.sssp(base, "depot").distances()
+```
+
+Graph libraries take the ends of the edges. For an undirected graph, give them each edge once:
+
+```python
+import igraph
+
+pairs = [(u, v, w) for u, v, w in zip(csr.rows, csr.indices, csr.weights) if csr.directed or u <= v]
+g = igraph.Graph(len(csr.nodes), [(u, v) for u, v, _ in pairs], directed=csr.directed)
+g.vs["name"], g.es["weight"] = csr.nodes, [w for _, _, w in pairs]
+assert g.distances("depot", "airport", weights="weight") == [[cg.sssp(base, "depot").distance_to("airport")]]
+```
+
+```python
+import rustworkx
+
+pairs = [(u, v, w) for u, v, w in zip(csr.rows, csr.indices, csr.weights) if csr.directed or u <= v]
+g = rustworkx.PyDiGraph() if csr.directed else rustworkx.PyGraph()
+g.add_nodes_from(csr.nodes)                                # the numbers are the same in a new graph
+g.extend_from_weighted_edge_list(pairs)
+assert rustworkx.number_connected_components(g) == len(cg.connectivity(base).components())
+```
+
+NetworKit reads arrays of coordinates, so NumPy can choose the edges:
+
+```python
+import networkit
+import numpy as np
+
+rows, ends, weights = (np.asarray(part) for part in (csr.rows, csr.indices, csr.weights))
+once = slice(None) if csr.directed else rows <= ends
+coordinates = weights[once].astype(float), (rows[once], ends[once])
+g = networkit.GraphFromCoo(coordinates, n=len(csr.nodes), weighted=True, directed=csr.directed)
+assert g.numberOfEdges() == base.edge_count
+```
+
+The other way, [`from_arrow`](python-api.md#tables-and-data-frames) makes a version from columns of source,
+target and weight.
+
+## Version a JSON-LD response
+
+An API returns the whole catalogue each day. Keep the context document with the responses:
+the same bytes can mean different triples if the context changes. Here the two responses are
+already in memory, and neither import makes an HTTP request.
+
+```python
+import chronograph as cg
+from chronograph import rdf
+
+api = "https://catalog.example/items/"
+contexts = {api + "terms": {"@context": {"price": "https://schema.org/price"}}}
+before = b'{"@context":"terms","@id":"17","price":300}'
+after = b'{"@context":"terms","@id":"17","price":280}'
+
+first = rdf.parse(before, "jsonld", base=api, contexts=contexts, message="Monday")
+catalogue = first.branch()
+rdf.load_into(catalogue, after, "jsonld", base=api, contexts=contexts)
+second = catalogue.commit("Tuesday")
+change = cg.diff(first, second)
+assert change.removed_nodes == [rdf.literal(300)]
+assert change.added_nodes == [rdf.literal(280)]
+assert rdf.triples(second) == [rdf.Triple(api + "17", "https://schema.org/price", rdf.literal(280))]
+```
+
+Use `load_into` for replacements, `append_into` for an additional source. A missing context
+or a malformed response leaves the workspace untouched. The version records the RDF data,
+not the spelling of a key or the order of JSON members. To send an expanded document that
+needs no context, use `rdf.serialize(second, "jsonld")` ([options](rdf.md#json-ld-11)).
 
 ## Work with NetworkX
 

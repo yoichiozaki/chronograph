@@ -40,8 +40,8 @@ The following are **public API** and follow the policy above:
   `FlowStats`, `SpanningForestStats`, `DominatorStats`, `PageRankStats`, `LocalStats`,
   `StorageFootprint`, `SsspOptions`, `ConnectivityOptions`, `PageRankOptions`, `DatalogOptions`,
   `DatalogStats`, `DatalogChanges`, `StandingOptions`, `StandingStats`, `QueryChanges`,
-  `ServerOptions`, `GcOptions`, `GcReport` and `CommitInfo`, and in the modules
-  `datalog::{Step, StepKind}`, `shacl::{ShaclStats, ValidationChanges}` and the option, result and
+  `QueryHistory`, `RowSpan`, `HistoryStats`, `Resolution`, `ServerOptions`, `GcOptions`, `GcReport` and
+  `CommitInfo`, and in the modules `rdf::Format`, `datalog::{Step, StepKind}`, `shacl::{ShaclStats, ValidationChanges}` and the option, result and
   report types of `ontology`.
 - Results: values, the determinism rules (ID order, tie breaking, lexicographically smallest
   topological order, unique spanning forest) and therefore every reported order, witness path and

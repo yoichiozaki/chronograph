@@ -83,6 +83,7 @@ pub(crate) mod places;
 pub(crate) mod prebound;
 mod regex;
 mod results;
+mod standing;
 pub(crate) mod store;
 mod update;
 
@@ -93,14 +94,15 @@ use crate::cancel::Large;
 use crate::error::{Error, Result};
 use crate::graph::{Graph, Snapshot};
 use crate::rdf::mapping::require_rdf_graph;
-use crate::rdf::{Literal, Term, Triple, xsd};
+use crate::rdf::{Literal, Term, xsd};
 
 use algebra::{Output, TPos};
 use eval::{Dataset, Eval, Random, Row, Settings};
 use store::{GraphSel, Store, Tid};
 
 pub(crate) use change::append;
-pub use results::{QueryResult, Solutions};
+pub use results::{Assertion, QueryResult, Solutions};
+pub use standing::{QueryChanges, StandingQuery, StandingStats, query_history, standing_query};
 pub use update::UpdateStats;
 
 /// The result of the functions that recurse along the nesting of a query: the error is behind a
@@ -189,7 +191,39 @@ pub fn query(snapshot: &Snapshot, text: &str, options: &QueryOptions) -> Result<
 }
 
 fn run_parsed(snapshot: &Snapshot, q: &ast::Query, options: &QueryOptions) -> Result<QueryResult> {
+    measured(snapshot, q, options).map(|(answer, _)| answer)
+}
+
+/// Work of the ordinary SPARQL cursor, for comparison with [`StandingStats`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueryStats {
+    /// Triples returned by scans, including those inside paths and EXISTS.
+    pub scanned_triples: u64,
+    /// Pairs of solutions compared at joins and MINUS.
+    pub compared_rows: u64,
+}
+
+fn measured(
+    snapshot: &Snapshot,
+    q: &ast::Query,
+    options: &QueryOptions,
+) -> Result<(QueryResult, QueryStats)> {
     require_rdf_graph(snapshot.is_directed(), snapshot.is_multigraph())?;
+    let (bindings, settings) = inputs(q, options)?;
+    let mut store = Store::of_snapshot(snapshot);
+    let result = run_query(&mut store, q, &bindings, settings)?;
+    Ok((
+        result,
+        QueryStats {
+            scanned_triples: store.matched,
+            compared_rows: store.compared,
+        },
+    ))
+}
+
+type Bindings = Vec<(ast::Var, Term)>;
+
+fn inputs(q: &ast::Query, options: &QueryOptions) -> Result<(Bindings, Settings)> {
     let base = q.base.clone().or_else(|| options.base.clone());
     let settings = settings(&base, &options.now, options.seed, options.max_solutions)?;
     let mut bindings = Vec::with_capacity(options.bindings.len());
@@ -202,8 +236,7 @@ fn run_parsed(snapshot: &Snapshot, q: &ast::Query, options: &QueryOptions) -> Re
         }
         bindings.push((Arc::<str>::from(name), term.clone()));
     }
-    let mut store = Store::of_snapshot(snapshot);
-    run_query(&mut store, q, &bindings, settings)
+    Ok((bindings, settings))
 }
 
 /// An empty RDF snapshot, to run the checks that need a compiled plan.
@@ -231,6 +264,15 @@ impl Query {
     /// given to [`Query::parse`], except by `IRI()`).
     pub fn run(&self, snapshot: &Snapshot, options: &QueryOptions) -> Result<QueryResult> {
         run_parsed(snapshot, &self.ast, options)
+    }
+
+    /// Like [`Query::run`], returning the work of this evaluation alongside its answer.
+    pub fn run_with_stats(
+        &self,
+        snapshot: &Snapshot,
+        options: &QueryOptions,
+    ) -> Result<(QueryResult, QueryStats)> {
+        measured(snapshot, &self.ast, options)
     }
 }
 
@@ -274,6 +316,15 @@ fn run_query(
     bindings: &[(ast::Var, Term)],
     settings: Settings,
 ) -> Result<QueryResult> {
+    let (plan, dataset) = translate(store, q, bindings)?;
+    evaluate(store, &plan, dataset, settings)
+}
+
+fn translate(
+    store: &mut Store,
+    q: &ast::Query,
+    bindings: &[(ast::Var, Term)],
+) -> Result<(algebra::Plan, Dataset)> {
     let plan = {
         let mut t = algebra::Translator::new(store);
         t.set_initial(bindings);
@@ -289,6 +340,15 @@ fn run_query(
             named: None,
         },
     };
+    Ok((plan, dataset))
+}
+
+fn evaluate(
+    store: &mut Store,
+    plan: &algebra::Plan,
+    dataset: Dataset,
+    settings: Settings,
+) -> Result<QueryResult> {
     let mut random = Random::new(settings.seed);
     let mut ev = Eval::new(store, plan.slots, dataset, settings, &mut random);
     let mut solutions = ev.solutions(&plan.op);
@@ -329,9 +389,9 @@ fn run_query(
 /// A triple of a result graph, `None` if its subject is not an IRI or a blank node or its
 /// predicate not an IRI. Any term can be its object: a triple is not a term, so it does not
 /// count as a level of nesting.
-fn asserted(s: Term, p: Term, o: Term) -> Option<Triple> {
+fn asserted(s: Term, p: Term, o: Term) -> Option<Assertion> {
     match p {
-        Term::Iri(p) if s.is_resource() => Some(Triple::unchecked(s, p, o)),
+        Term::Iri(p) if s.is_resource() => Some(Assertion(s, p, o)),
         _ => None,
     }
 }
@@ -341,9 +401,9 @@ fn construct(
     ev: &mut Eval<'_>,
     rows: &[Row],
     template: &[algebra::TTriple],
-) -> Result<Vec<Triple>> {
+) -> Result<Vec<Assertion>> {
     let mut out = Large::new(Vec::new());
-    let mut seen: Large<HashSet<Triple>> = Large::new(HashSet::new());
+    let mut seen: Large<HashSet<Assertion>> = Large::new(HashSet::new());
     for row in rows {
         ev.store.tick();
         let mut blanks: HashMap<Arc<str>, Term> = HashMap::new();
@@ -372,7 +432,7 @@ fn construct(
 
 /// Concise bounded descriptions: the triples of each resource in the default graph, and those
 /// of the blank nodes they lead to.
-fn describe(ev: &mut Eval<'_>, rows: &[Row], targets: &[TPos]) -> Result<Vec<Triple>> {
+fn describe(ev: &mut Eval<'_>, rows: &[Row], targets: &[TPos]) -> Result<Vec<Assertion>> {
     let mut resources: Vec<Tid> = Vec::new();
     let mut listed: HashSet<Tid> = HashSet::new();
     for t in targets {
@@ -397,7 +457,7 @@ fn describe(ev: &mut Eval<'_>, rows: &[Row], targets: &[TPos]) -> Result<Vec<Tri
     }
     let graph = ev.dataset.default.clone();
     let mut out = Vec::new();
-    let mut seen: HashSet<Triple> = HashSet::new();
+    let mut seen: HashSet<Assertion> = HashSet::new();
     let mut visited: HashSet<Tid> = HashSet::new();
     let mut queue: Vec<Tid> = resources;
     while let Some(r) = queue.pop() {

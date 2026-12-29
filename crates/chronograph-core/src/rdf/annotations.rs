@@ -188,18 +188,7 @@ impl Statement {
         record: Option<[&Option<Value>; 2]>,
         reifiers: impl Iterator<Item = Vec<Change<'c>>>,
     ) -> Option<Step> {
-        let mut notes = [Notes::new(), Notes::new()];
-        if let Some(records) = record {
-            for (notes, record) in notes.iter_mut().zip(records) {
-                notes.extend(self.folded(record.as_ref())?);
-            }
-        }
-        for rows in reifiers {
-            for (side, notes) in notes.iter_mut().enumerate() {
-                notes.extend(self.whole(&rows, side));
-            }
-        }
-        let [before, after] = &notes;
+        let [before, after] = &self.told(record, reifiers)?;
         let only = |of: &Notes, other: &Notes| -> Notes {
             let only = of.iter().filter(|(label, _)| !other.contains_key(*label));
             only.map(|(label, attrs)| (label.clone(), attrs.clone()))
@@ -211,6 +200,27 @@ impl Statement {
             gone: only(before, after),
             come: only(after, before),
         })
+    }
+
+    /// The annotations that a change set tells of, before and after it: for the arguments see
+    /// [`Statement::step`].
+    fn told<'c>(
+        &self,
+        record: Option<[&Option<Value>; 2]>,
+        reifiers: impl Iterator<Item = Vec<Change<'c>>>,
+    ) -> Option<[Notes; 2]> {
+        let mut notes = [Notes::new(), Notes::new()];
+        if let Some(records) = record {
+            for (notes, record) in notes.iter_mut().zip(records) {
+                notes.extend(self.folded(record.as_ref())?);
+            }
+        }
+        for rows in reifiers {
+            for (side, notes) in notes.iter_mut().enumerate() {
+                notes.extend(self.whole(&rows, side));
+            }
+        }
+        Some(notes)
     }
 
     /// What there is to do where the record of the parallel edge is in conflict: annotations in triples
@@ -269,6 +279,24 @@ impl Statement {
             let (u, v) = (q.subject.to_node_id(), q.object.to_node_id());
             (u.into(), v.into(), key.into())
         })
+    }
+
+    /// What makes `version`, which keeps the statement like `held`, say this about it. `None` if one of the
+    /// blank nodes that this takes is more than an annotation there.
+    pub(crate) fn make(
+        &self,
+        version: &Reader<'_>,
+        held: &Held,
+        said: &Said,
+    ) -> Option<Vec<EdgeAttrDiff>> {
+        let then = said.loaded();
+        let mut new = then.loose().filter(|(label, _)| !held.is_loose(label));
+        if new.any(|(label, _)| version.find(&format!("_:{label}")).is_some()) {
+            return None;
+        }
+        let mut edits = Vec::new();
+        self.edits(held, &then, &mut edits);
+        Some(edits)
     }
 
     /// The changes that lead from one way to keep the statement to another one.
@@ -398,6 +426,47 @@ impl Said {
     }
 }
 
+/// What a merge that is made again makes of a statement that it has put together from what its two sides say. Each
+/// part comes out as it did if both sides have it like then. What neither of them has said is a change of the merge
+/// itself, which it makes again. The first four are the versions of the merge, with `before` for the other side as a
+/// whole. It is made on `tip` now, with what the merge brings that gives `now`, and `other` is the other side.
+pub(crate) fn put_together(
+    [ours, theirs, made, before]: [&Said; 4],
+    [tip, now, other]: [&Said; 3],
+) -> Said {
+    let (moved, brought) = (tip.differing(ours), now.differing(tip));
+    let others = [before, theirs].map(|seen| other.differing(seen));
+    let holds = |part: &Part<'_>| {
+        let is_seen = others.iter().any(|differing| !differing.contains(part));
+        !moved.contains(part) && (is_seen || brought.contains(part))
+    };
+    let parts = now.differing(made).into_iter().filter(holds);
+    let parts: Vec<_> = parts.map(|part| (part, made)).collect();
+    let mut then = now.clone();
+    then.take_over(&parts);
+
+    let sides = [theirs, before].map(|side| made.differing(side));
+    let mut own = made.differing(ours);
+    own.retain(|part| sides.iter().all(|differing| differing.contains(part)));
+    if own.contains(&Part::Asserted) {
+        then.asserted = made.asserted;
+    }
+    let only = |of: &Notes, other: &Notes| -> Notes {
+        let is_own = |label: &Arc<str>| {
+            !other.contains_key(label) && own.contains(&Part::Notes(says(label)))
+        };
+        let only = of.iter().filter(|(label, _)| is_own(label));
+        only.map(|(label, attrs)| (label.clone(), attrs.clone()))
+            .collect()
+    };
+    let [gone, come] = [
+        only(&ours.notes, &made.notes),
+        only(&made.notes, &ours.notes),
+    ];
+    exchange(&mut then.notes, &gone, &come);
+    then
+}
+
 /// One thing that a version says about a statement: whether it is asserted, or its annotations that say
 /// the same ([`says`]).
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -511,6 +580,10 @@ impl<'a> Reader<'a> {
     /// The parallel edges from `u` to `v`.
     fn records(&self, u: &str, v: &str) -> Option<&'a Arc<Attrs>> {
         self.state.edge_attr_map((self.find(u)?, self.find(v)?))
+    }
+
+    pub(crate) fn record(&self, [u, v, key]: [&str; 3]) -> Option<&'a Value> {
+        self.records(u, v)?.get(key)
     }
 
     /// How it keeps a statement. `None` if the parallel edge is no triple.
@@ -740,6 +813,134 @@ pub(crate) fn settle<'c>(
         entry.settle(now, &rows, &mut settled);
     }
     (!settled.replaced.is_empty() || !settled.edits.is_empty()).then_some(settled)
+}
+
+/// The parallel edge that asserts the triple that this one is about: which it asserts itself, or which its
+/// blank node annotates. `None` if it is about none whose annotations are elements of their own.
+pub(crate) fn triple_of(edge: [&str; 3]) -> Option<Place> {
+    Statement::of(edge, |_| true).map(|statement| statement.place)
+}
+
+/// Whether two versions say the same about the triple of a parallel edge, or have the same edge if it is
+/// about none.
+pub(crate) fn says_the_same(edge: [&str; 3], a: &Reader<'_>, b: &Reader<'_>) -> bool {
+    match made_equal(edge, a, b) {
+        Some((_, edits)) => edits.is_empty(),
+        None => a.record(edge) == b.record(edge),
+    }
+}
+
+/// What makes `now` say about the triple of a parallel edge what `then` says: every parallel edge in which
+/// one of the two keeps the triple and its annotations, and what changes of them. `None` if there is
+/// nothing beside the parallel edge itself.
+pub(crate) fn made_equal(
+    edge: [&str; 3],
+    now: &Reader<'_>,
+    then: &Reader<'_>,
+) -> Option<(Vec<Place>, Vec<EdgeAttrDiff>)> {
+    let known = |term: &str| now.find(term).is_some() || then.find(term).is_some();
+    let statement = Statement::of(edge, known)?;
+    let (from, to) = (now.held(&statement)?, then.held(&statement)?);
+    let mut places = vec![statement.place.clone()];
+    for (label, attrs) in from.loose().chain(to.loose()) {
+        places.extend(statement.edges(label, attrs));
+    }
+    let mut edits = Vec::new();
+    statement.edits(&from, &to, &mut edits);
+    Some((places, edits))
+}
+
+/// What is known of the side that changes come from.
+pub(crate) enum Then<'a> {
+    Version(Reader<'a>),
+    Changes(ByTriple<'a>),
+}
+
+impl Then<'_> {
+    /// [`made_equal`], as far as it is known.
+    pub(crate) fn made_equal(
+        &self,
+        edge: [&str; 3],
+        now: &Reader<'_>,
+    ) -> Option<(Vec<Place>, Vec<EdgeAttrDiff>)> {
+        match self {
+            Then::Version(then) => made_equal(edge, now, then),
+            Then::Changes(told) => told.made_equal(edge, now),
+        }
+    }
+}
+
+/// What a change set says about triples as a whole.
+pub(crate) struct ByTriple<'c> {
+    records: HashMap<[&'c str; 3], [&'c Option<Value>; 2]>,
+    /// The changes of the edges of each blank node.
+    rows: HashMap<&'c str, Vec<Change<'c>>>,
+    /// The blank nodes that begin or cease to reify a triple term, by its node ID and the key of the edge.
+    reifiers: HashMap<[&'c str; 2], BTreeSet<&'c str>>,
+}
+
+impl<'c> ByTriple<'c> {
+    pub(crate) fn new(changes: &'c GraphDiff) -> Self {
+        let ticker = Ticker::new();
+        let mut out = ByTriple {
+            records: HashMap::new(),
+            rows: HashMap::new(),
+            reifiers: HashMap::new(),
+        };
+        for (u, v, key, before, after) in &changes.edge_attr_changes {
+            ticker.tick();
+            if u.starts_with("_:") {
+                let rows = out.rows.entry(u).or_default();
+                rows.push(([u, v, key], [before, after]));
+            }
+            if is_reification(u, v, key) {
+                out.reifiers.entry([v, key]).or_default().insert(u);
+            }
+            out.records.insert([u, v, key], [before, after]);
+        }
+        out
+    }
+
+    /// [`made_equal`], for what the change set tells of the triple: whether it is asserted then, and
+    /// the annotations that come, go or move.
+    fn made_equal(
+        &self,
+        edge: [&str; 3],
+        now: &Reader<'_>,
+    ) -> Option<(Vec<Place>, Vec<EdgeAttrDiff>)> {
+        // The key of the edges from reifiers depends on the graph only.
+        let graph = split_key(edge[2]).1;
+        let reifies = edge_key(RDF_REIFIES, graph);
+        let known =
+            |term: &str| now.find(term).is_some() || self.reifiers.contains_key(&[term, &*reifies]);
+        let statement = Statement::of(edge, known)?;
+        let from = now.held(&statement)?;
+        let (u, v, key) = &statement.place;
+        let record = self.records.get(&[&**u, &**v, &**key]).copied();
+        let reifiers = self.reifiers.get(&[&*statement.term, &*statement.reifies]);
+        let rows = reifiers.into_iter().flatten().map(|r| self.rows[r].clone());
+        let [before, after] = statement.told(record, rows)?;
+
+        let mut said = from.said();
+        if let Some([_, record]) = record {
+            said.asserted = record.is_some();
+        }
+        exchange(&mut said.notes, &before, &after);
+        let to = said.loaded();
+        let is_new = |label: &Arc<str>| !from.is_loose(label);
+        let mut new = to.loose().filter(|(label, _)| is_new(label));
+        if new.any(|(label, _)| now.find(&format!("_:{label}")).is_some()) {
+            return None; // that is more than an annotation here
+        }
+        let mut places = vec![statement.place.clone()];
+        let told = before.iter().chain(&after);
+        for (label, attrs) in from.loose().chain(to.loose()).chain(told) {
+            places.extend(statement.edges(label, attrs));
+        }
+        let mut edits = Vec::new();
+        statement.edits(&from, &to, &mut edits);
+        Some((places, edits))
+    }
 }
 
 impl<'c> Concerned<'c> {

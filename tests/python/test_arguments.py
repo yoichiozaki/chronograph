@@ -25,6 +25,7 @@ import unittest
 import warnings
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from importlib.util import find_spec
 from pathlib import Path
 from types import ModuleType
 from typing import Any, Literal, TypeVar, cast
@@ -49,6 +50,7 @@ try:
     import rdflib
 except ImportError:  # pragma: no cover - requirements-test.txt installs rdflib
     rdflib = None  # type: ignore[assignment]
+SCIPY = find_spec("scipy") is not None
 
 PAGES = generator().collect()
 """The public names of every module, with their signatures."""
@@ -127,6 +129,8 @@ def calls() -> Iterator[Call]:
                         yield Call(prefix + entry.name, page.name, None, parameters(signature))
             if entry.kind == "class":
                 for member in entry.members:
+                    if member.name == "to_scipy" and not SCIPY:
+                        continue
                     if member.kind == "method" and not member.name.startswith("__"):
                         for signature in member.signatures:
                             label = f"{prefix}{entry.name}.{member.name}"
@@ -326,6 +330,7 @@ class Arguments(unittest.TestCase):
             "Snapshot": s,
             "Graph": self.workspace,
             "Diff": cg.diff(s, s),
+            "Conflict": cg.Conflict("edge", ("a", "b"), ours=1, theirs=2),
             "Paths": cg.sssp(s, "a"),
             "StrongComponents": cg.strong_components(s),
             "Components": cg.connectivity(undirected),
@@ -338,6 +343,7 @@ class Arguments(unittest.TestCase):
             "LocalIndex": cg.local_index(s, lambda snapshot, node: node),
             "Datalog": cg.datalog(s, "r(X) :- node(X)."),
             "StandingQuery": cg.standing_query(s, "MATCH (n) RETURN n"),
+            "sparql.StandingQuery": sparql.standing_query(zoo, "SELECT * { ?s ?p ?o }"),
             "QueryResult": cg.query(s, "MATCH (n) RETURN n"),
             "PageRankResult": cg.pagerank(s),
             "LabelPropagationResult": cg.label_propagation(s),
@@ -348,6 +354,7 @@ class Arguments(unittest.TestCase):
             "Shapes": shapes,
             "Validator": shacl.validator(zoo, shapes),
             "Reasoner": reasoner,
+            "CsrArrays": cg.to_csr(s),
             "Correspondence": ontology.Correspondence("http://ex/a", "http://ex/b"),
             "Triple": rdf.Triple("http://ex/a", "http://ex/p", "http://ex/b"),
             "Inconsistency": ontology.Inconsistency("rule", ("http://ex/a",)),
@@ -408,6 +415,8 @@ class Arguments(unittest.TestCase):
             if not leaf:
                 yield nx.Graph([("a", "b")])
             return
+        if ast.unparse(node.value) == "np.integer":  # stands beside int, which the values are of
+            return
         if name == leaf:
             yield wrong
         if name == "Literal":
@@ -452,13 +461,23 @@ class Arguments(unittest.TestCase):
             formatted = call.module == "rdf" and p.name == "format" and type(source) is not cg.Snapshot
             if p is not replaced and not p.required and not formatted:
                 continue
-            chosen = value if p is replaced else self.argument(p)
+            qualified = f"{call.module}.{ast.unparse(p.annotation)}"
+            if p is replaced:
+                chosen = value
+            elif qualified in self.objects:
+                chosen = self.objects[qualified]
+            else:
+                chosen = self.argument(p)
             source = chosen if p.name == "source" else source
             if p.kind != "keyword" and p.required:
                 positional.append(chosen)
             else:
                 keywords[p.name] = chosen
-        owner = module(call.module) if call.owner is None else self.objects[call.owner]
+        owner = (
+            module(call.module)
+            if call.owner is None
+            else self.objects.get(f"{call.module}.{call.owner}", self.objects[call.owner])
+        )
         function = getattr(owner, call.label.rpartition(".")[2])
         return lambda: function(*positional, **keywords)
 
@@ -916,9 +935,44 @@ class Arguments(unittest.TestCase):
         def personalized(name: str) -> Callable[[Any], object]:
             return lambda x: algorithms.personalized_pagerank(path, **{name: x}, max_iter=2, tol=9)
 
+        def settled(value: Any) -> object:
+            sides = [s.branch(), s.branch()]
+            for i, graph in enumerate(sides):
+                graph.set_node_attr("a", "k", i)
+            ours, theirs = (graph.commit() for graph in sides)
+            return cg.merge(ours, theirs, resolve=lambda conflict: conflict.settle(value)).node_attrs("a")
+
+        def jsonld(method: str, name: str) -> Callable[[Any], object]:
+            context = '"@context":["urn:first","urn:second"],' if name == "contexts" else ""
+            doc = "{" + context + '"@id":"urn:s","p":1,"q":2}'
+
+            def read(value: Any) -> object:
+                options: dict[str, Any] = {name: value}
+                if method == "parse":
+                    return rdf.quads(rdf.parse(doc, "jsonld", **options))
+                if method == "parse_dataset":
+                    return rdf.parse_dataset(doc, "jsonld", **options)
+                if method == "canonicalize":
+                    return rdf.canonicalize(doc, "jsonld", **options)
+                graph = cg.Graph(multigraph=True)
+                getattr(rdf, method)(graph, doc, "jsonld", **options)
+                return rdf.quads(graph.commit())
+
+            return read
+
         attrs = {"x": [1, {"y": [2], "z": [3]}, {"y": [4]}], "y": [[5], [6]], "z": {"x": [7], "y": [8]}}
         numbers = {"a": 1, "b": 3, "c": 7}
+        definitions = {"p": {"@id": "urn:p"}, "q": {"@id": "urn:q"}}
+        contexts = {
+            "urn:first": {"@context": {"p": definitions["p"]}},
+            "urn:second": {"@context": {"q": definitions["q"]}},
+        }
         cases: dict[tuple[str, str], tuple[Callable[[Any], object], Any]] = {
+            **{
+                (f"rdf.{method}", name): (jsonld(method, name), content)
+                for method in ("parse", "parse_dataset", "canonicalize", "append_into", "load_into")
+                for name, content in (("contexts", contexts), ("expand_context", definitions))
+            },
             ("Graph.add_node", "attrs"): (lambda x: edited(s, lambda g: g.add_node("n", x)), attrs),
             ("Graph.add_edge", "attrs"): (lambda x: edited(s, lambda g: g.add_edge("a", "c", 1, x)), attrs),
             ("Graph.set_node_attr", "value"): (lambda x: edited(s, lambda g: g.set_node_attr("a", "k", x)), attrs),
@@ -959,6 +1013,8 @@ class Arguments(unittest.TestCase):
             ("from_edges", "edges"): (lambda x: cg.from_edges([("a", "b", 1, x)]).edges(data=True), attrs),
             ("local_index", "function"): (lambda x: cg.local_index(s, lambda *_: x).values(), attrs),
             ("query", "params"): (lambda x: cg.query(s, "RETURN $x, $y, $z", x).rows, attrs),
+            ("query_history", "params"): (lambda x: cg.query_history(s, "RETURN $x, $y, $z", x).spans, attrs),
+            ("Conflict.settle", "value"): (settled, attrs),
             ("execute", "params"): (lambda x: cg.execute(s.branch(), "RETURN $x, $y, $z", x).rows, attrs),
             ("standing_query", "params"): (lambda x: cg.standing_query(s, "RETURN $x, $y, $z", x).params, attrs),
             ("Datalog.contains", "fact"): (lambda x: lists.contains("r", x), [[1], [2]]),
@@ -1027,7 +1083,12 @@ class Arguments(unittest.TestCase):
         fixed = {(f"rdf.{f}", "prefixes") for f in ("compact", "expand", "serialize")}
         fixed |= {(f"ontology.{f}", "alignment") for f in ("integrate", "repair")}
         fixed |= {("ontology.evaluate", "found"), ("ontology.evaluate", "reference")}
-        fixed |= {("sparql.Triples.serialize", "prefixes"), ("sparql.query", "params")}
+        fixed |= {
+            ("sparql.Triples.serialize", "prefixes"),
+            ("sparql.query", "params"),
+            ("sparql.query_history", "params"),
+            ("sparql.standing_query", "params"),
+        }
         fixed |= {("algorithms.relabel_nodes", "mapping"), ("algorithms.max_weight_clique", "weights")}
         fixed |= {
             (f"algorithms.{f}", "labels")
@@ -1245,6 +1306,8 @@ class Arguments(unittest.TestCase):
             ("compact", lambda x: [rdf.compact(iri + "x", x) for iri in iris.values()], iris),
             ("serialize", lambda x: rdf.serialize(zoo, prefixes=x), {"a": "http://ex/", "A": "http://ex/A"}),
             ("query", lambda x: list(cast(Any, sparql.query(zoo, "SELECT ?a ?A {}", x))), {"a": 1, "A": 2}),
+            ("standing", lambda x: sparql.standing_query(zoo, "SELECT ?a ?A {}", x).result, {"a": 1, "A": 2}),
+            ("history", lambda x: sparql.query_history(zoo, "SELECT ?a ?A {}", x).spans, {"a": 1, "A": 2}),
             ("add_edge", edited, {"k": 1, "K": {"k": 1, "K": 2}}),
             ("from_edges", lambda x: cg.from_edges([("a", "b", 1, x)]).edges(data=True), {"k": 1, "K": 2}),
             ("within", lambda x: cg.from_edges([("a", "b", 1, {"x": [x]})]).edges(data=True), {"k": 1, "K": 2}),
@@ -1311,10 +1374,10 @@ LISTS = 'r(X, Y) :- eattr(U, V, "x", X), eattr(U, V, "y", Y).'
 """A Datalog program whose facts hold the lists of a snapshot."""
 RESULTS = {"ExecuteResult", "RepositoryServer"}
 """The classes that the sweeps leave out: a QueryResult, and a server that would have to run."""
-SIGNED = {("", name) for name in ("timestamp", "start", "end", "demand", "subset_key")}
+SIGNED = {("", name) for name in ("timestamp", "start", "end", "demand", "subset_key", "offsets")}
 """The integer parameters that take negative values."""
 WIDE = {
-    *(("", name) for name in ("capacity", "demand", "cutoff")),
+    *(("", name) for name in ("capacity", "demand", "cutoff", "offsets")),
     *(("ego_graph", "radius"), ("power", "k")),
 }
 """The integer parameters of 128 bits, by function (or ``""``) and name."""

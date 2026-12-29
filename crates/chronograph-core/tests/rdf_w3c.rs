@@ -1,6 +1,7 @@
 //! The W3C RDF test suites, vendored under `tests/data/w3c` (licenses and sources in
-//! `tests/data/w3c/LICENSE.md`): the N-Triples, N-Quads, Turtle and TriG syntax, evaluation and
-//! canonical-form tests of RDF 1.1 and RDF 1.2, and the RDFC-1.0 canonicalization tests.
+//! `tests/data/w3c/LICENSE.md`): the N-Triples, N-Quads, Turtle, TriG and RDF/XML syntax,
+//! evaluation and canonical-form tests of RDF 1.1 and RDF 1.2, and the RDFC-1.0 canonicalization
+//! tests.
 //!
 //! Manifests are read with the library's own Turtle parser; the number of tests of every kind is
 //! pinned, so that a parser defect cannot silently drop tests. Evaluation results are compared by
@@ -155,18 +156,33 @@ fn round_trip(input: &str, format: Format, base: &str, raw: &Dataset) -> Result<
             raw.to_nquads()
         ));
     }
-    let writers = if format.has_datasets() {
-        [Format::NQuads, Format::TriG]
+    let writers: &[Format] = if format.has_datasets() {
+        &[Format::NQuads, Format::TriG]
+    } else if format == Format::RdfXml {
+        &[Format::NTriples, Format::Turtle, Format::RdfXml]
     } else {
-        [Format::NTriples, Format::Turtle]
+        &[Format::NTriples, Format::Turtle]
     };
-    for w in writers {
+    for &w in writers {
         let text =
             rdf::serialize(&s, w, &Prefixes::new()).map_err(|e| format!("serialize {w:?}: {e}"))?;
         let again = rdf::parse(&text, w, &ParseOptions::default(), "")
             .map_err(|e| format!("parse the {w:?} output: {e}\n{text}"))?;
         if again.content_digest() != s.content_digest() {
             return Err(format!("{w:?} round trip changed the snapshot:\n{text}"));
+        }
+    }
+    if !format.has_datasets() && format != Format::RdfXml {
+        match rdf::serialize(&s, Format::RdfXml, &Prefixes::new()) {
+            Ok(text) => {
+                let again = rdf::parse(&text, Format::RdfXml, &ParseOptions::default(), "")
+                    .map_err(|e| format!("parse the RdfXml output: {e}\n{text}"))?;
+                if again.content_digest() != s.content_digest() {
+                    return Err(format!("RdfXml round trip changed the snapshot:\n{text}"));
+                }
+            }
+            Err(Error::InvalidArgument(_)) => {}
+            Err(e) => return Err(format!("unexpected RdfXml serialize error: {e}")),
         }
     }
     Ok(())
@@ -181,6 +197,8 @@ fn format_of(kind: &str) -> Format {
         Format::Turtle
     } else if kind.starts_with("TestTrig") {
         Format::TriG
+    } else if kind.starts_with("TestXML") {
+        Format::RdfXml
     } else {
         panic!("unknown test kind {kind}")
     }
@@ -210,7 +228,7 @@ fn run(t: &Test, round_trips: &mut usize) -> Result<(), String> {
     let dataset = parsed.map_err(|e| format!("rejected valid input: {e}"))?;
     match kind {
         _ if kind.ends_with("PositiveSyntax") => {}
-        "TestTurtleEval" | "TestTrigEval" => {
+        "TestTurtleEval" | "TestTrigEval" | "TestXMLEval" => {
             let result = t.result.as_deref().expect("eval test result");
             let result_format = if kind == "TestTrigEval" {
                 Format::NQuads
@@ -293,10 +311,12 @@ fn w3c_rdf_test_suites() {
         "rdf/rdf11/rdf-n-quads",
         "rdf/rdf11/rdf-turtle",
         "rdf/rdf11/rdf-trig",
+        "rdf/rdf11/rdf-xml",
         "rdf/rdf12/rdf-n-triples",
         "rdf/rdf12/rdf-n-quads",
         "rdf/rdf12/rdf-turtle",
         "rdf/rdf12/rdf-trig",
+        "rdf/rdf12/rdf-xml",
     ] {
         manifest(&format!("{RDF_TESTS}{suite}/manifest.ttl"), &mut tests);
     }
@@ -348,10 +368,12 @@ fn w3c_rdf_test_suites() {
         ("TestTurtleEval", 177),
         ("TestTurtleNegativeSyntax", 130),
         ("TestTurtlePositiveSyntax", 115),
+        ("TestXMLEval", 155),
+        ("TestXMLNegativeSyntax", 42),
     ]
     .into_iter()
     .collect();
     let found: BTreeMap<&str, usize> = counts.iter().map(|(k, (ran, _))| (*k, *ran)).collect();
     assert_eq!(found, expected);
-    assert_eq!(round_trips, 775);
+    assert_eq!(round_trips, 930);
 }

@@ -5,7 +5,8 @@
 //! ([`crate::pvec`]): one `(parent, size)` entry per node, union by size, and **no path
 //! compression** (queries never mutate shared state). A find follows at most `O(log n)` parent
 //! links (union by size), each a persistent-trie read of `O(log_32 n)`, so a query costs
-//! `O(log n · log_32 n)`. A union path-copies one trie path (`O(log_32 n)` nodes of 32 entries).
+//! `O(log n · log_32 n)`. A union path-copies at most two trie paths (`O(log_32 n)` nodes of 32
+//! entries), those of the two roots, which share their common blocks.
 //! Builds label components by BFS so every initial tree has depth one, below the member with the
 //! smallest ID. The root of a component always knows that member, which names the component
 //! ([`Components::representative`]).
@@ -15,8 +16,8 @@
 //!
 //! * `Conservative` (default, the 0.1 contract): any node or edge removal rebuilds with a reason.
 //! * `Dynamic`: for every removed edge the index searches the target version from both endpoints
-//!   for another connection between them, always on the side that has read less, so that a hub
-//!   does not make the removal of its edge to a leaf expensive;
+//!   for another connection between them, choosing the side with the smaller projected total
+//!   after its next node (first endpoint on ties), so even a hub's edge to a leaf is cheap;
 //!   removed nodes must have been isolated (alone in their old component, read from the
 //!   union-find; a self-loop does not count). If every removed edge's endpoints stay connected, the
 //!   components of the target are exactly the old components merged by the inserted edges (any
@@ -174,7 +175,7 @@ struct ComponentsInner {
     options: ConnectivityOptions,
     dsu: PVec<DsuEntry>,
     count: usize,
-    stats: ConnectivityStats,
+    stats: Arc<ConnectivityStats>,
 }
 
 /// Immutable connected-components index of one version. Cloning is `O(1)`.
@@ -239,13 +240,51 @@ pub(crate) enum Reach {
     OverBudget,
 }
 
-/// One side of [`meet`]: breadth-first from one end.
+/// One side of [`meet_by`]: breadth-first from one end.
 struct Side {
     seen: Set<Handle>,
     /// Nodes whose neighbors were not examined yet.
     queue: VecDeque<Handle>,
     /// Adjacency entries examined.
     read: u64,
+}
+
+/// Strong connectivity follows just one direction per side, already in ID order.
+pub(crate) fn meet<'a>(
+    ends: [Handle; 2],
+    rows: impl Fn(usize, Handle) -> [Neighbors<'a>; 2],
+    skips: impl Fn(usize, Handle, Handle) -> bool,
+    enters: impl FnMut(Handle) -> bool,
+    budget: &mut u64,
+    scanned: &mut u64,
+) -> Reach {
+    meet_by(
+        ends,
+        rows,
+        |rows| rows.into_iter().flatten().map(|entry| entry.node),
+        skips,
+        enters,
+        budget,
+        scanned,
+    )
+}
+
+/// Merge lazily so a meeting or the budget can stop even a large row early.
+/// Reciprocal arcs and the two entries of a loop each keep both budget charges.
+fn weak_neighbors<'a>(
+    [out, inc]: [Neighbors<'a>; 2],
+    order: &'a IdOrder,
+) -> impl Iterator<Item = Handle> + 'a {
+    let mut out = out.into_iter().peekable();
+    let mut inc = inc.into_iter().peekable();
+    std::iter::from_fn(move || {
+        match (out.peek(), inc.peek()) {
+            (Some(a), Some(b)) if order.cmp(a.node, b.node).is_gt() => inc.next(),
+            (Some(_), _) => out.next(),
+            _ => inc.next(),
+        }
+        .map(|entry| entry.node)
+    })
 }
 
 /// Whether the searches from the two nodes `ends` meet. The one from `ends[side]` follows the
@@ -256,9 +295,10 @@ struct Side {
 /// tie one of the first. So neither side examines more entries than the other one has in reach.
 /// Every entry examined costs one unit of `budget` and counts in `scanned`, successful or not; the
 /// search stops at the first entry that meets the other side, and as soon as the budget is spent.
-pub(crate) fn meet<'a>(
+fn meet_by<'a, I: Iterator<Item = Handle>>(
     ends: [Handle; 2],
     rows: impl Fn(usize, Handle) -> [Neighbors<'a>; 2],
+    entries: impl Fn([Neighbors<'a>; 2]) -> I,
     skips: impl Fn(usize, Handle, Handle) -> bool,
     mut enters: impl FnMut(Handle) -> bool,
     budget: &mut u64,
@@ -288,13 +328,12 @@ pub(crate) fn meet<'a>(
             (second, first)
         };
         let x = side.queue.pop_front().expect("a node is left");
-        for entry in rows(next, x).into_iter().flatten() {
+        for y in entries(rows(next, x)) {
             if *budget == 0 {
                 return Reach::OverBudget;
             }
             *budget -= 1;
             *scanned += 1;
-            let y = entry.node;
             if skips(next, x, y) {
                 continue;
             }
@@ -389,7 +428,7 @@ impl Components {
                 options,
                 dsu: PVec::from_dense(&dense),
                 count: starts.len(),
-                stats,
+                stats: Arc::new(stats),
             }),
         }
     }
@@ -505,7 +544,15 @@ impl Components {
                 for (u, v) in cut {
                     let ends = order.ends(u, v).into();
                     let (u, v) = (names.get(u), names.get(v));
-                    match meet(ends, rows, |_, _, _| false, |_| true, &mut budget, scanned) {
+                    match meet_by(
+                        ends,
+                        rows,
+                        |rows| weak_neighbors(rows, &order),
+                        |_, _, _| false,
+                        |_| true,
+                        &mut budget,
+                        scanned,
+                    ) {
                         Reach::Connected => stats.verified_removals += 1,
                         Reach::Disconnected => {
                             let reason =
@@ -600,7 +647,7 @@ impl Components {
                 options: self.inner.options,
                 dsu,
                 count,
-                stats,
+                stats: Arc::new(stats),
             }),
         })
     }

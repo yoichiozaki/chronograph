@@ -297,6 +297,112 @@ fn conflicts_are_reported_and_nothing_is_registered() {
     assert_eq!(name(&e), "ReplayConflictError");
 }
 
+/// A rule settles conflicts in every operation that applies changes: a side, or the conflicts of the error
+/// with a decision for each.
+#[test]
+fn conflicts_are_settled_by_a_side_or_one_by_one() {
+    let mut s = Session::new();
+    let base = create(&mut s, true, &DAG);
+    let mut commit = |weight: u64, big: &str| {
+        let edits = format!(
+            r#"[{{"op":"set_weight","u":"a","v":"b","weight":{weight}}},
+                {{"op":"set_node_attr","id":"a","key":"k","value":{big}}}]"#
+        );
+        let op = format!(r#"{{"op":"commit","parent":{base},"edits":{edits}}}"#);
+        handle(&ok(&mut s, &op))
+    };
+    let (x, y) = (
+        commit(7, r#"{"$float":"0x4000000000000000"}"#),
+        commit(8, "3"),
+    );
+    let on = format!(r#""ours":{x},"theirs":{y}"#);
+    let read = |s: &mut Session, made: i128| {
+        let content = ok(
+            s,
+            &format!(r#"{{"op":"content","snapshot":{made},"typed":true}}"#),
+        );
+        let Json::Arr(edges) = content.at("edges") else {
+            panic!()
+        };
+        let Json::Arr(nodes) = content.at("nodes") else {
+            panic!()
+        };
+        (int(edges[0].at("weight")), nodes[0].at("attrs").to_text())
+    };
+    for (side, weight, k) in [
+        ("ours", 7, r#"{"k":{"$float":"0x4000000000000000"}}"#),
+        ("theirs", 8, r#"{"k":3}"#),
+    ] {
+        for op in [
+            format!(r#""op":"merge",{on}"#),
+            format!(r#""op":"rebase","snapshot":{y},"onto":{x}"#),
+        ] {
+            let made = handle(&ok(&mut s, &format!(r#"{{{op},"resolve":"{side}"}}"#)));
+            assert_eq!(read(&mut s, made), (weight, k.to_string()), "{op} {side}");
+            let changes = ok(
+                &mut s,
+                &format!(r#"{{"op":"merge_changes",{on},"resolve":"{side}"}}"#),
+            );
+            let diff = ok(
+                &mut s,
+                &format!(r#"{{"op":"diff","old":{x},"new":{made}}}"#),
+            );
+            assert_eq!(changes, diff);
+        }
+    }
+
+    let e = err(&mut s, &format!(r#"{{"op":"merge",{on}}}"#));
+    let Json::Arr(conflicts) = e.at("conflicts") else {
+        panic!()
+    };
+    // As JavaScript would do it: `{...conflict, take: "ours"}`.
+    let with = |conflict: &Json, decision: &str| {
+        let text = conflict.to_text();
+        format!("{},{decision}}}", text.strip_suffix('}').unwrap())
+    };
+    let decide = |a: &str, b: &str| {
+        let decisions = [with(&conflicts[0], a), with(&conflicts[1], b)].join(",");
+        format!(r#"{{"op":"merge",{on},"resolve":[{decisions}]}}"#)
+    };
+    let made = handle(&ok(
+        &mut s,
+        &decide(r#""take":"theirs""#, r#""take":"ours""#),
+    ));
+    assert_eq!(
+        read(&mut s, made),
+        (8, r#"{"k":{"$float":"0x4000000000000000"}}"#.to_string())
+    );
+    let made = handle(&ok(&mut s, &decide(r#""value":9"#, r#""value":2.5"#)));
+    assert_eq!(read(&mut s, made), (9, r#"{"k":2.5}"#.to_string()));
+    let made = handle(&ok(&mut s, &decide(r#""value":9"#, r#""value":null"#)));
+    assert_eq!(read(&mut s, made), (9, "{}".to_string()));
+
+    // One that is left out stays a conflict, and what makes no sense is refused.
+    let live = s.live_handles();
+    let one = format!(r#"[{}]"#, with(&conflicts[0], r#""take":"ours""#));
+    let e = err(&mut s, &format!(r#"{{"op":"merge",{on},"resolve":{one}}}"#));
+    assert_eq!(name(&e), "MergeConflictError");
+    assert_eq!(e.at("conflicts"), &Json::Arr(vec![conflicts[1].clone()]));
+    let twice = with(&conflicts[0], r#""take":"ours""#);
+    for resolve in [
+        r#""mine""#.to_string(),
+        "1".to_string(),
+        "[1]".to_string(),
+        format!("[{}]", conflicts[0].to_text()),
+        format!("[{}]", with(&conflicts[0], r#""take":"mine""#)),
+        format!("[{}]", with(&conflicts[0], r#""take":"ours","value":1"#)),
+        format!("[{}]", with(&conflicts[0], r#""value":-1"#)),
+        format!("[{twice},{twice}]"),
+    ] {
+        let e = err(
+            &mut s,
+            &format!(r#"{{"op":"merge",{on},"resolve":{resolve}}}"#),
+        );
+        assert_eq!(name(&e), "RequestError", "{resolve}");
+    }
+    assert_eq!(s.live_handles(), live);
+}
+
 #[test]
 fn edits_apply_all_or_nothing() {
     let mut s = Session::new();
@@ -629,6 +735,99 @@ fn dictionaries_whose_only_key_is_a_tag_name_are_escaped() {
         ),
     );
     assert_eq!(rows.at("rows").to_text(), r#"[["a"]]"#);
+}
+
+#[test]
+fn contexts_of_json_ld_are_read_without_tags() {
+    let mut s = Session::new();
+    let quads = |data: &str, contexts: &str| {
+        format!(
+            r#"{{"op":"rdf_parse_dataset","format":"jsonld","data":{},{contexts}}}"#,
+            Json::Str(data.into()).to_text()
+        )
+    };
+    for key in ["$int", "$float", "$map"] {
+        let doc = format!(r#"{{"@id":"urn:s","{key}":"o"}}"#);
+        let remote = format!(r#"{{"@context":"urn:c","@id":"urn:s","{key}":"o"}}"#);
+        let term = format!(r#"{{"$map":{{"{key}":"urn:p"}}}}"#);
+        let scoped = format!(r#"{{"$map":{{"{key}":{{"@id":"urn:p","@context":{term}}}}}}}"#);
+        for request in [
+            quads(&doc, &format!(r#""expand_context":{term}"#)),
+            quads(&doc, &format!(r#""expand_context":{{"@context":{term}}}"#)),
+            quads(
+                &doc,
+                &format!(r#""expand_context":[{{"x":"urn:x"}},{term}]"#),
+            ),
+            quads(&doc, &format!(r#""expand_context":{scoped}"#)),
+            quads(
+                &remote,
+                &format!(r#""contexts":{{"urn:c":{{"@context":{term}}}}}"#),
+            ),
+        ] {
+            assert_eq!(
+                ok(&mut s, &request).at("quads").to_text(),
+                r#"[["urn:s","urn:p","\"o\"",null]]"#,
+                "{request}"
+            );
+        }
+    }
+    // A number is no context, and the wrapper sends float(1.1) and large integers as tags.
+    for number in [
+        "3",
+        r#"{"$int":"3"}"#,
+        r#"{"$float":"inf"}"#,
+        r#"{"$map":5}"#,
+    ] {
+        for contexts in [
+            format!(r#""expand_context":{number}"#),
+            format!(r#""contexts":{{"urn:c":{number}}}"#),
+        ] {
+            let e = err(&mut s, &quads("{}", &contexts));
+            assert_eq!(name(&e), "RequestError");
+            assert_eq!(
+                text(e.at("message")),
+                "a JSON-LD context must be text or an object"
+            );
+        }
+    }
+    let version = |x: &str| quads("{}", &format!(r#""expand_context":{{"@version":{x}}}"#));
+    ok(&mut s, &version(r#"{"$float":"0x3ff199999999999a"}"#));
+    for (x, class, why) in [
+        (
+            r#"{"$int":"1"}"#,
+            "RdfSyntaxError",
+            "invalid @version value",
+        ),
+        (
+            r#"{"$float":"NaN"}"#,
+            "RequestError",
+            "expand_context: NaN is no number of JSON",
+        ),
+        (
+            r#"{"$int":"01"}"#,
+            "RequestError",
+            "expand_context: invalid $int \"01\"",
+        ),
+        (
+            r#"{"$map":5}"#,
+            "RequestError",
+            "expand_context: $map must hold an object",
+        ),
+    ] {
+        let e = err(&mut s, &version(x));
+        assert_eq!(name(&e), class, "{x}");
+        assert!(text(e.at("message")).contains(why), "{}", e.to_text());
+    }
+    let digits = "9".repeat(60);
+    let context = parse(&format!(
+        r#"[-0.5,{{"$int":"-{digits}"}},{{"$float":"0x8000000000000000"}}]"#
+    ));
+    assert_eq!(
+        crate::convert::plain_json(&context.unwrap(), "x")
+            .unwrap()
+            .to_text(),
+        format!("[-0.5,-{digits},-0.0]")
+    );
 }
 
 #[test]
@@ -2420,6 +2619,10 @@ fn exact_inputs_take_tagged_floats() {
         (r#"{"$float":"0.5"}"#, "invalid $float"),
         (r#"{"$float":0.5}"#, "must be a number"),
         (r#"{"$float":"NaN","x":1}"#, "must be a number"),
+        (r#"{"$int":"+5"}"#, "invalid $int \"+5\""),
+        (r#"{"$int":"01"}"#, "invalid $int \"01\""),
+        (r#"{"$int":"-0"}"#, "invalid $int \"-0\""),
+        (r#"{"$int":5}"#, "$int must hold a string, not an integer"),
     ] {
         for request in [
             flow(bad),
@@ -2433,6 +2636,27 @@ fn exact_inputs_take_tagged_floats() {
             assert_eq!(name(&e), "RequestError", "{request}");
             assert!(text(e.at("message")).contains(why), "{}", e.to_text());
         }
+    }
+}
+
+/// An offset names the same step as its remainder.
+#[test]
+fn circulant_offsets_may_be_negative() {
+    let mut s = Session::new();
+    for (n, offsets, edges) in [
+        (3, "[-1]", 3),
+        (5, "[-7, 2]", 5),
+        (5, "[-1, 2]", 10),
+        (0, "[-1]", 0),
+    ] {
+        let created = ok(
+            &mut s,
+            &format!(
+                r#"{{"op":"generate","generator":"circulant_graph","args":{{"n":{n},"offsets":{offsets}}}}}"#
+            ),
+        );
+        let size = (int(created.at("nodes")), int(created.at("edges")));
+        assert_eq!(size, (n, edges), "{offsets}");
     }
 }
 

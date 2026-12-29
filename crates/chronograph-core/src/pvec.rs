@@ -417,6 +417,68 @@ impl<S: Slot, const L: usize> PVec<S, L> {
         out
     }
 
+    /// After path copying from `base`, re-share blocks whose contents were restored.
+    /// Only unshared paths present in both tries need comparison.
+    pub(crate) fn reshare_restored(&mut self, base: &Self)
+    where
+        S: PartialEq,
+    {
+        fn restore<S: PartialEq, const L: usize>(
+            new: &mut Arc<Branch<S, L>>,
+            old: Old<'_, S, L>,
+            ticker: &Ticker,
+        ) {
+            if let Old::Node(prev) = old
+                && Arc::ptr_eq(new, prev)
+            {
+                return;
+            }
+            let mut same = true;
+            match Arc::get_mut(new).expect("path copies are unique until published") {
+                Branch::Inner(kids) => {
+                    for (k, child) in kids.iter_mut().enumerate() {
+                        let prev = old.kid(k);
+                        if let Some(node) = child
+                            && !matches!(prev, Old::Absent)
+                        {
+                            restore(node, prev, ticker);
+                        }
+                        same &= match prev {
+                            Old::Node(node) => same_node(child, Some(node)),
+                            Old::Absent => child.is_none(),
+                            Old::Above(..) => false,
+                        };
+                    }
+                }
+                Branch::Leaves(kids) => {
+                    for (k, child) in kids.iter_mut().enumerate() {
+                        let prev = old.leaf(k);
+                        if same_node(child, prev) {
+                            continue;
+                        }
+                        ticker.tick();
+                        if let (Some(leaf), Some(base)) = (child, prev)
+                            && leaf.slots == base.slots
+                        {
+                            *leaf = base.clone();
+                        } else {
+                            same = false;
+                        }
+                    }
+                }
+            }
+            if same && let Old::Node(prev) = old {
+                *new = prev.clone();
+            }
+        }
+
+        let old = match self.height - base.height {
+            0 => Old::Node(&base.root),
+            above => Old::Above(&base.root, above),
+        };
+        restore(&mut self.root, old, &Ticker::new());
+    }
+
     /// Builds a trie holding exactly `dense` (vacant beyond its end) that reuses every leaf and
     /// branch of `base` whose contents are unchanged, so the result shares untouched regions with
     /// `base` exactly as path copying would, and returns it with the number of slots whose

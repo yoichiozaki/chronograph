@@ -506,6 +506,14 @@ class HashingTests(OracleCase):
                     )
                     self.assertEqual(got, want)
 
+    def test_labels_name_exactly_the_nodes(self) -> None:
+        s = cg.from_edges([], nodes=["a", "b"])
+        for function in (alg.weisfeiler_lehman_graph_hash, alg.weisfeiler_lehman_subgraph_hashes):
+            with self.assertRaisesRegex(cg.NodeNotFoundError, "'c'"):
+                function(s, node_labels={"a": 1, "b": 1, "d": 2, "c": 2})
+            with self.assertRaisesRegex(cg.InvalidValueError, "has no label"):
+                function(s, node_labels={"a": 1})
+
     def test_isomorphic_graphs_hash_equally(self) -> None:
         s = gen.random_regular_graph(3, 12, seed=2)
         t = alg.relabel_nodes(s, lambda v: f"x{v}")
@@ -771,6 +779,22 @@ class SpectralTests(unittest.TestCase):
 class TiedNodes(unittest.TestCase):
     """Nodes with the same coordinate in the Fiedler vector follow each other in ID order."""
 
+    def test_small_first_projection(self) -> None:
+        w = 2**42
+        s = cg.from_edges([("a", "d", w), ("b", "d", 1), ("c", "d", 1)], directed=False)
+        x = alg.fiedler_vector(s, weighted=True, normalized=True)
+        self.assertAlmostEqual(x["a"], math.sqrt(2 / (w + 2)), places=14)
+        for leaf in "bc":
+            self.assertAlmostEqual(x[leaf], -math.sqrt(w / (2 * (w + 2))), places=12)
+        self.assertAlmostEqual(x["d"], 0, places=14)
+        self.assertEqual(alg.spectral_ordering(s, weighted=True, normalized=True), list("adbc"))
+
+    def test_small_first_coordinate_sets_the_sign(self) -> None:
+        for w in (2**37, 2**39):
+            s = cg.from_edges([("a", "b", w), ("a", "c", w + 1)], directed=False)
+            self.assertGreater(alg.fiedler_vector(s, weighted=True)["a"], 0)
+            self.assertEqual(alg.spectral_ordering(s, weighted=True), list("cab"))
+
     def test_ties_keep_the_id_order_under_every_labeling(self) -> None:
         edges = [(0, 1), (1, 3), (1, 4), (2, 3), (2, 4)]
         s = cg.from_edges([(str(u), str(v)) for u, v in edges], directed=False)
@@ -972,6 +996,23 @@ class OperatorTests(OracleCase):
             alg.is_isomorphic(alg.cartesian_product(gen.path_graph(3), gen.path_graph(4)), gen.grid_2d_graph(3, 4))
         )
 
+    def test_equal_ids_need_another_separator(self) -> None:
+        products = (alg.cartesian_product, alg.tensor_product, alg.strong_product, alg.lexicographic_product)
+        s = cg.from_edges([("a", "a,a")], directed=False)
+        for product in products:
+            with self.subTest(product.__name__):
+                with self.assertRaisesRegex(cg.InvalidValueError, 'separator "," .* "a,a,a"'):
+                    product(s, s)
+                self.assertEqual(product(s, s, separator="/").nodes(), ["a,a/a", "a,a/a,a", "a/a", "a/a,a"])
+        arcs = cg.from_edges([("a", "a|a"), ("a|a", "a")])
+        with self.assertRaisesRegex(cg.InvalidValueError, r'separator "\|" .* "a\|a\|a"'):
+            alg.line_graph(arcs)
+        line = alg.line_graph(arcs, separator="/")
+        self.assertEqual(edge_set(line), {("a/a|a", "a|a/a"), ("a|a/a", "a/a|a")})
+        # No ID contains this separator, but it overlaps with them.
+        first, second = (cg.from_edges([], nodes=nodes) for nodes in (["b", "ba"], ["ay", "y"]))
+        self.assertRaises(cg.InvalidValueError, alg.cartesian_product, first, second, separator="aa")
+
     def test_impossible_products_raise_size_errors(self) -> None:
         # More pairs of nodes than a version holds, or more edges than any memory.
         many = gen.empty_graph(70_000)
@@ -1018,6 +1059,17 @@ class OperatorTests(OracleCase):
                 alg.relabel_nodes(s, {nodes[0]: nodes[1]})
             with self.assertRaises(TypeError):
                 alg.relabel_nodes(s, {nodes[0]: 3})  # type: ignore[dict-item]
+            with self.assertRaisesRegex(cg.NodeNotFoundError, "'missing'"):
+                alg.relabel_nodes(s, {nodes[0]: "x", "missing": "y"})
+
+    def test_quotient_names_the_empty_block(self) -> None:
+        one, none = gen.empty_graph(1), gen.empty_graph(0)
+        for s, blocks, empty in ((one, [["0"], []], 1), (one, [[], ["0"]], 0), (none, [[], []], 0)):
+            self.assertTrue(alg.is_partition(s, blocks))
+            with self.assertRaisesRegex(cg.InvalidValueError, f"block {empty} is empty"):
+                alg.quotient_graph(s, blocks)
+        self.assertFalse(alg.is_partition(one, [[]]))
+        self.assertEqual(alg.quotient_graph(none, []).node_count, 0)
 
 
 def nx_to(g: Any, directed: bool) -> cg.Snapshot:
@@ -1120,6 +1172,11 @@ class GeneratorTests(OracleCase):
             (gen.turan_graph(7, 3), nx.turan_graph(7, 3)),
             (gen.circulant_graph(6, [1, 2]), nx.circulant_graph(6, [1, 2])),
             (gen.circulant_graph(4, [0, 4]), nx.circulant_graph(4, [0, 4])),
+            *(
+                (gen.circulant_graph(n, offsets), nx.circulant_graph(n, offsets))
+                for n in (0, 1, 3, 6)
+                for offsets in ([-1], [1, -1], [-2, 1], [-n], [n, -2 * n], [-n - 1], [2**64 - 1], [-(2**64)])
+            ),
             (gen.ladder_graph(4), nx.ladder_graph(4)),
             (gen.circular_ladder_graph(4), nx.circular_ladder_graph(4)),
             (gen.barbell_graph(4, 2), nx.barbell_graph(4, 2)),
@@ -1250,6 +1307,13 @@ class GeneratorTests(OracleCase):
             else:
                 with self.assertRaises(cg.InvalidValueError):
                     gen.havel_hakimi_graph(seq)
+        # Equal degrees are taken in the order of the numbers. NetworkX has other edges.
+        s = gen.havel_hakimi_graph([1, 1, 1, 1, 2])
+        self.assertEqual([s.out_degree(str(i)) for i in range(5)], [1, 1, 1, 1, 2])
+        self.assertEqual(s.edges(), [("0", "4", 1), ("1", "4", 1), ("2", "3", 1)])
+        self.assertEqual(set(nx.havel_hakimi_graph([1, 1, 1, 1, 2]).edges()), {(0, 1), (2, 4), (3, 4)})
+        self.assertEqual(gen.havel_hakimi_graph([0, 1, 1]).edges(), [("1", "2", 1)])
+        self.assertEqual(set(nx.havel_hakimi_graph([0, 1, 1]).edges()), {(0, 1)})
         self.assertFalse(gen.is_graphical([-1, 1]))
         with self.assertRaises(cg.InvalidValueError):
             gen.havel_hakimi_graph([2, -1])

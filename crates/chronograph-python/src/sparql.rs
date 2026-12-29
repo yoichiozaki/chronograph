@@ -1,8 +1,10 @@
 //! Bindings of SPARQL used by `chronograph.sparql`: queries over snapshots and updates of
 //! workspaces. The documented API is the Python module; these functions are its native half.
 
+mod standing;
+
 use chronograph_core as core;
-use core::rdf::{Term, Triple};
+use core::rdf::Term;
 use core::sparql::{self, QueryOptions, QueryResult, Solutions, UpdateOptions};
 use pyo3::prelude::*;
 use pyo3::types::{PyList, PyTuple};
@@ -29,12 +31,30 @@ fn bindings(items: Vec<(String, String)>) -> PyResult<Vec<(String, Term)>> {
         .collect()
 }
 
-fn triple_ids(t: &Triple) -> (String, String, String) {
+fn triple_ids(t: &sparql::Assertion) -> (String, String, String) {
     (
         t.subject().to_node_id(),
         t.predicate().as_str().to_owned(),
         t.object().to_node_id(),
     )
+}
+
+fn solution_rows<'py>(py: Python<'py>, sol: &Solutions) -> PyResult<Bound<'py, PyList>> {
+    node_rows(py, sol.rows())
+}
+
+/// Rows of terms as tuples of node IDs.
+fn node_rows<'py>(py: Python<'py>, from: &[Vec<Option<Term>>]) -> PyResult<Bound<'py, PyList>> {
+    let (rows, objects) = (PyList::empty(py), Objects::default());
+    for row in from {
+        objects.next(py)?;
+        let ids: Vec<Option<String>> = row
+            .iter()
+            .map(|t| t.as_ref().map(Term::to_node_id))
+            .collect();
+        rows.append(PyTuple::new(py, ids)?)?;
+    }
+    Ok(rows)
 }
 
 /// Runs a query (see ``chronograph.sparql.query``) and returns ``("select", variables, rows)``
@@ -66,15 +86,7 @@ fn _sparql_query<'py>(
         .map_err(|e| error(text, e))?;
     match result {
         QueryResult::Solutions(sol) => {
-            let (rows, objects) = (PyList::empty(py), Objects::default());
-            for row in sol.rows() {
-                objects.next(py)?;
-                let ids: Vec<Option<String>> = row
-                    .iter()
-                    .map(|t| t.as_ref().map(Term::to_node_id))
-                    .collect();
-                rows.append(PyTuple::new(py, ids)?)?;
-            }
+            let rows = solution_rows(py, &sol)?;
             let variables = PyTuple::new(py, sol.variables())?;
             PyTuple::new(
                 py,
@@ -180,6 +192,7 @@ fn _sparql_update(
 
 /// Adds the SPARQL functions to the extension module.
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    standing::register(m)?;
     m.add_function(wrap_pyfunction!(_sparql_query, m)?)?;
     m.add_function(wrap_pyfunction!(_sparql_update, m)?)?;
     m.add_function(wrap_pyfunction!(_sparql_solutions, m)?)?;

@@ -4,7 +4,11 @@ Notation: `n` nodes and `m` logical edges in the version at hand, `N` the lineag
 (distinct IDs ever interned; `N ≥ n`), `bound` one past the largest handle the version's history
 stored (`n ≤ bound ≤ N`), `d(x)` the degree of `x`, `W = 32` the trie fanout and `h = ⌈log_32 N⌉`
 the trie height (within one level for the node trie, whose leaves hold 8 entries). Costs exclude
-converting results to Python objects.
+converting results to Python objects. A term `bound` or `N` is for arrays with a slot for each handle:
+it is about `n`, unless the version has only a small part of the nodes that its lineage has seen before.
+
+Other libraries have algorithms that follow changes as well. Which ones, and what differs, is
+[on the page about other tools](alternatives.md#a-stream-of-changes).
 
 ## Storage
 
@@ -42,7 +46,9 @@ immutable **blocks** of 16 to 64 entries ([decision 63](decisions.md)).
 - **A version that comes as a whole** (`Snapshot.from_bytes`, `rdf.parse`, `rdf.load_into` for a
   workspace without nodes) is written from the leaves up, in one pass over its nodes, edges and
   attributes in ID order: `O(n + m)`, without a lookup, search or sort per edge. A new lineage gives
-  the nodes their handles in that order, so its table of ID ranks is known from the start. The tries
+  the nodes their handles in that order, so its table of ID ranks is known from the start. Where other
+  branches have interned the IDs in another order, the nodes and the edges with attributes are sorted
+  by their handles in addition. The tries
   and buckets are those that the edits would have made. Equal attribute maps of the source become
   one allocation, as far as that shows without a search: per predicate in RDF, among the last
   maps read in a file, per key and weight in `add_parallel_edges`. A document for a workspace that
@@ -86,7 +92,8 @@ immutable **blocks** of 16 to 64 entries ([decision 63](decisions.md)).
 | `apply_diff` (`K` entries) | `O(K)` validation lookups + incident scans of removed nodes + the batch costs above |
 | `commit` | `O(p log p)` for `p` pending keys |
 | `branch` | `O(1)` |
-| ancestry check / delta path | `O(depth difference)` |
+| ancestry check | `O(depth difference)` |
+| delta path | `O(commits on the path)` time and space: the depth difference, or up to the depth of the target if the path crosses a `without_history` cut |
 | `nodes()` / `edges()` | `O(n log n)` / `O(n log n + m)` (sorted output) |
 | drop | `O(uniquely owned trie nodes, buckets, blocks and deltas)`, iterative |
 
@@ -174,8 +181,9 @@ rebases. It does so with nodes that follow from their edges, too, and `tests/imp
 every function that applies the rule with a model that knows sets of triples only.
 
 **Change-set algebra.** `inverse` swaps the before and after value of every entry (`O(K)`).
-`then` merges the two sorted entry lists of `a` and `b` (undirected edge keys normalized to
-`u <= v` first): a key in one list keeps its entry; a key in both must satisfy `a.after ==
+`then` indexes the `K` entries of `a` and `b` in ordered maps in `O(K log K)` time (undirected
+edge keys normalized to `u <= v` first). In multigraph mode the index drops projected edges
+in favour of their records. A merge walk keeps a key in one map; a key in both must satisfy `a.after ==
 b.before` (otherwise `IncompatibleDiffs` names it) and becomes `(a.before, b.after)`, dropped when
 the two are equal. `O(K_a + K_b)` after sorting. Applying `a` and then `b` from a state that holds
 every *before* value of `a` moves every key from its first before value to its last after value,
@@ -207,7 +215,7 @@ the remaining input before allocation, and writes the version in one pass: `O(by
 
 ## Traversals
 
-- BFS marks on enqueue; DFS uses explicit `(vertex, next neighbor index)` frames, which reproduces
+- BFS marks on enqueue; DFS uses an explicit stack of iterators over neighbors, which reproduces
   the preorder of a recursive DFS that visits neighbors in ID order. Both are `O(N + n h + m)` time
   (dense visited array plus trie walks).
 
@@ -220,10 +228,12 @@ the remaining input before allocation, and writes the version in one pass: `O(by
 - **Topological order:** Kahn's algorithm with a min-heap keyed by ID rank, which yields the
   lexicographically smallest order. Every node enters the heap once: `O(N + n h + m)` plus
   `O(n log n)`. If nodes remain, a cycle is extracted from
-  them by walking remaining predecessors until a node repeats (`O(n)`), so `NotAcyclic` always
-  carries a real cycle.
+  them by walking remaining predecessors until a node repeats, so `NotAcyclic` always carries a
+  real cycle. The walk visits a node once but may read all of its predecessors to find a remaining
+  one, and it keeps an array of positions: `O(N + n + m)`.
 - **Minimum spanning forest:** Kruskal on edges sorted by `(weight, rank(u), rank(v))` with a
-  temporary union-find (path halving), `O(m log m)` for the sort plus near-linear finds. The total
+  temporary union-find (path halving). Allow `O(n log n)` for ID ranks, `O(bound)` for parents
+  and `O(n h + m)` to collect edges, then `O(m log m)` for the sort plus near-linear finds. The total
   order on edges makes the forest unique; self-loops are skipped.
 - **Bridges and articulation points:** Hopcroft–Tarjan low links in one iterative DFS (the same
   frame stack as Tarjan's algorithm). A tree edge `p → c` is a bridge when `low(c) > pre(p)`; the
@@ -232,12 +242,15 @@ the remaining input before allocation, and writes the version in one pass: `O(by
   more DFS children. `O(N + n h + m)` plus sorting.
 - **Dominator tree:** Lengauer–Tarjan with path compression ("simple" version, iterative DFS and
   iterative `eval`): semidominators in reverse preorder, then immediate dominators in preorder.
-  `O(m log n)`. The immediate dominator of a reachable node is unique, so the result is canonical;
+  `O(bound)` to initialize preorder numbers, then `O(m log n)` for the reachable edges and
+  ordering the result. The immediate dominator of a reachable node is unique, so the result is canonical;
   `tests/resilience.rs` compares it with the definition (removing each candidate and re-running a
   reachability search) on random graphs.
 - **PageRank and label propagation:** synchronous iterations over arrays indexed by node rank
-  (nodes in ID order). PageRank keeps every node's incoming neighbors in rank order and adds the
-  contributions in that order, plus the dangling mass, so the floating-point sum, and therefore
+  (nodes in ID order). Before iteration both sort the IDs in `O(n log n)` and build neighbor
+  lists in `O(n h + bound + m)` with a dense handle index, or `O(n h + m log n)` after sorting
+  an `n`-entry index when handles are sparse. PageRank adds the contributions of incoming
+  neighbors in rank order, plus the dangling mass, so the floating-point sum, and therefore
   every score, is the same for the same content; each iteration is `O(n + m)`. CDLP counts the
   labels of all neighbors (both arc directions on directed graphs) in a sorted buffer per node and
   takes the most frequent, smallest label on ties: `O(n + m log d)` per iteration. Both are batch
@@ -309,15 +322,16 @@ also unchanged (an improved predecessor would have strictly improved them); ever
 has a predecessor that was either unchanged or settled earlier, so predecessor chains remain
 acyclic, including with zero-cost cycles.
 
-**Cost.** `O(c log c + (S + L) log Q + L h)` where `c` is the number of changed arcs, `S` the
-`scanned_edges`, `L` the `changed_labels`, `Q` the heap size and `h` the label-trie height
-(each changed label path-copies at most `h + 1` trie nodes; `copied_blocks` counts the copies).
-Insertions entirely inside an unreachable region cost `O(c log c)` and scan nothing (asserted on a
-12,000-node graph). The worst case is a change that improves most of the graph: the update then
-does the work of a full Dijkstra, though only for the vertices that improve. Past a bounded
-number of label writes it continues on a dense array in the fresh build's own loop (see
-[dense working labels](#dense-working-labels)), so its persistence overhead is that bounded
-prefix plus two `O(bound)` conversions.
+**Cost.** `O(k + c log c + (S + L) log Q + L h)` where `k` is the number of commits on the path
+(`version_steps`), `c` the number of changes in them, `S` the `scanned_edges`, `L` the
+`changed_labels`, `Q` the heap size and `h` the label-trie height (each changed label path-copies at
+most `h + 1` trie nodes; `copied_blocks` counts the copies). Insertions entirely inside an
+unreachable region cost `O(k + c log c)` and scan nothing (asserted on a 12,000-node graph). The
+worst case is a change that improves most of the graph: the update then does the work of a full
+Dijkstra, though only for the vertices that improve. Past a bounded number of label writes it
+continues on a dense array in the fresh build's own loop (see
+[dense working labels](#dense-working-labels)), so its persistence overhead is that bounded prefix
+plus two `O(bound)` conversions.
 
 **Conservative policy.** Removing a node or an edge or raising a weight on any commit of the path
 triggers a full rebuild on the target (mode `rebuild`, with a reason). This is deliberately
@@ -353,10 +367,10 @@ into a vertex outside `A`, whose old label already satisfied the triangle inequa
 contradicts the assumption. Predecessor chains stay acyclic because a label's last write happens
 after its predecessor's, and untouched labels keep untouched predecessors.
 
-**Cost.** `O(|A| + Σ_{x ∈ A} indeg(x) + (S + L) log Q + L h)` with the symbols of the insertion
-case; the threshold bounds it by about one build. Tests compare every version of random histories
-(4 configurations × directed/undirected × 260 steps, plus 1,000 + 1,000 campaign histories) with
-Bellman-Ford and check witnesses and determinism.
+**Cost.** `O(k + c log c + |A| + Σ_{x ∈ A} indeg(x) + (S + L) log Q + L h)` with the symbols of the
+insertion case; the threshold bounds all but the first two terms by about one build. Tests compare
+every version of random histories (4 configurations × directed/undirected × 260 steps, plus 1,000 +
+1,000 campaign histories) with Bellman-Ford and check witnesses and determinism.
 
 ### Dense working labels
 
@@ -374,8 +388,12 @@ trie whose labels did not change**, including invalidated labels restored to the
 comparison also counts `changed_labels`: the labels that differ, plus the invalidated labels
 restored unchanged (every other written label strictly improved).
 
+After a sparse repair with invalidations, the update compares only path-copied blocks with
+the previous trie, skipping shared subtrees. It reuses restored leaves and branches too,
+but `copied_blocks` still counts the temporary allocations.
+
 Both representations, and switches after any number of writes, produce identical labels and
-counters (tests force each one and compare with Bellman-Ford); `stats["densified"]` reports the
+search counters (tests force each one and compare with Bellman-Ford); `stats["densified"]` reports the
 switch, which describes the storage like `copied_blocks`: `bound` counts handles that other branches
 took, too. Invalidations of the dynamic policy count as writes, and an affected region at least as
 large as the threshold converts before it is invalidated. The threshold is a ski-rental choice: a
@@ -415,7 +433,8 @@ reconnect its endpoints. The search expands one node at a time, on the side that
 fewer entries after it. No side examines more than all entries of the other side's component, so
 removing the only edge between a small part and the rest costs at most twice the small part, and the
 search for an edge between a hub and a leaf starts at the leaf. Ties go to the endpoint with the
-smaller ID.
+smaller ID. For weak connectivity the search merges outgoing and incoming lists by neighbor ID,
+counting reciprocal arcs separately.
 **Correctness:** if every removed edge's endpoints stay connected in the target, any old path can be
 rerouted around each removed edge, so every old component is still connected; inserted edges are
 then unioned as usual, and no target component can be larger than the old components merged by the
@@ -497,10 +516,11 @@ times a step of Tarjan's algorithm, so past that point a rebuild is cheaper, and
 with a reason. An arc whose label interval covers at least a quarter of `[0, next label)` may close
 a cycle through a quarter of the graph; an update whose cycles run through most of the graph must
 rewrite most union-find entries, which costs about as much as a rebuild whatever the method. Such
-arcs are therefore processed first (widest first), each with searches limited to
-`max(1024, (n + m) / 64)` entries: an update of that kind rebuilds after a sixty-fourth of the
-graph instead of a quarter, while a wide arc whose searches stay small (for example between two
-short chains far apart in the order) is still processed incrementally.
+arcs are therefore processed first (widest first), each with searches (the checks
+for a source or sink end included) limited to `max(1024, (n + m) / 64)` entries: an update of that
+kind rebuilds after a sixty-fourth of the graph instead of a quarter, while a wide arc whose searches
+stay small (for example between two short chains far apart in the order) is still processed
+incrementally.
 
 **Removals** (dynamic policy). An arc between two components never changes the partition and keeps
 the order valid. For an arc `x → y` removed inside a component `C` with a certificate: if the arc is
@@ -531,17 +551,18 @@ otherwise searches forward from `u` through components whose labels lie between 
 
 ## Triangles (incremental)
 
-Builds use the degree-ordered "forward" algorithm (each triangle found once from its smallest vertex
-by intersecting forward lists after orienting edges from smaller to larger `(degree, ID)`; one
-pass over the adjacency builds the lists, and only they are intersected, each at most `√(2m)` long):
-`O(n + m^{3/2})`, and `O(n + m)` on a star. Inserting or removing an edge `{u, v}` creates or
+Builds orient edges from smaller to larger `(adjacency length, ID)`. A loop counts once in
+that length but never enters a forward list or counts towards clustering degrees. One pass
+builds the forward lists, each at most `√(2m)` long. Intersecting them finds each triangle once
+from its smallest vertex: `O(bound + m^{3/2})`, and `O(bound + m)` on a star, plus ID ranking.
+Inserting or removing an edge `{u, v}` creates or
 destroys exactly the triangles `{u, v, w}` for the common neighbors `w` of `u` and `v` in the graph
 "previous version, minus the removals processed so far, plus the insertions processed so far"; edges
 of one batch are processed one at a time against that graph, so a triangle formed by several new
 edges is counted once (by the last of them). Common neighbors come from walking the smaller
 neighborhood and binary searching the larger: `O(min(d_u, d_v) · log max(d_u, d_v))` per edge. Only
-the nodes whose count changes are written. An update scanning more than `max(4096, 2 (n + 2m))`
-entries rebuilds.
+the nodes whose count changes are written. An update rebuilds before it walks a list with which it
+would scan more than `max(4096, 2 (n + 2m))` entries.
 
 ## Core numbers (incremental)
 
@@ -552,8 +573,8 @@ such that every node has at most `core` neighbors after it. Lemma 5.1 of that pa
 `deg⁺(v)` counts the neighbors after `v`. Builds peel a node of minimum remaining degree at every
 step (smallest-last order, which is the paper's "small `deg⁺` first" heuristic): the running
 maximum of the removed degrees is the core number, the removal order is a k-order and each node's
-remaining degree when removed is its `deg⁺`. `O(n + m)` with a bucket queue, which holds the nodes
-of one degree in ID order at first.
+remaining degree when removed is its `deg⁺`. `O(bound + m)` with a bucket queue, which holds the nodes
+of one degree in ID order at first, plus `O(n log n)` to obtain that order.
 
 Each node's entry (core number, `deg⁺`, a `u64` position label inside its level, and the previous
 and next node of its level) lives in a persistent trie; each level is a doubly linked list whose
@@ -607,18 +628,21 @@ blocking flows by iterative DFS with current-arc pointers).
   capacity, so the new `S` contains the old one. The index searches only from the residual arcs that
   the update created from `S` to outside `S` (before the update such an arc had no residual
   capacity, otherwise its head would have been in `S`). If that search misses the sink, no
-  augmenting path exists: the previous flow is still maximum and `S` grows by the nodes found. The
-  cost is proportional to the growth instead of a search over the whole source side, and `S` is a
-  persistent set of handles, so growing it copies only the trie paths to the new members (`O(g log
-  n)` for `g` new nodes) and shares every other block with the previous index; this is the reuse of
-  the previous solution's search trees that Kohli and Torr use for dynamic graph cuts. If the search
-  reaches the sink, Dinic continues from the previous flow. A flow of value 0 has nothing to
-  continue from: once the sink is reachable the update *is* a solve from zero, and the search only
-  delayed it. So the search then gets at most `max(4096, ⌊|S| · m / (2n)⌋)` entries, an eighth of
-  what a level search over `S` reads (about `4m / n` entries per node: both lists of each node, read
-  and tested); when it reaches the sink or spends that budget, the update solves from zero and
-  reports a rebuild with that reason. The waste is at most an eighth of the first level search of
-  the solve that follows.
+  augmenting path exists: the previous flow is still maximum and `S` grows by the nodes found.
+  Finding them reads both adjacency lists of every node found and tests the residual neighbors, so
+  the cost follows the degrees of the new members, not only their number, but it is no search over
+  the whole source side. `S` is a persistent set of handles, so adding `g` found nodes copies only
+  the trie paths to them (`O(g log n)`) and shares every other block with the previous index; this
+  is the reuse of the previous solution's search trees that Kohli and Torr use for dynamic graph
+  cuts. If the search reaches the sink, Dinic continues from the previous flow. A flow of value 0
+  has nothing to continue from: once the sink is reachable the update *is* a solve from zero, and
+  the search only delayed it. So the search then gets at most `max(4096, ⌊|S| · m / (2n)⌋)` entries.
+  The second term is an estimate of an eighth of a level search over `S`, with the average degree
+  (about `4m / n` entries per node: both lists of each node, read and tested); when it reaches the
+  sink or spends that budget, the update solves from zero and reports a rebuild with that reason.
+  The waste is at most that budget. It can be more than an eighth of the first level search of the
+  solve that follows: on small graphs, where the floor of 4,096 entries allows a complete search,
+  and where `S` has fewer arcs than the average degree suggests.
 - **Removals and capacity decreases** rebuild under the conservative policy. Under the dynamic
   policy they may leave the flow and the cut alone: if no pair carries more than its new capacity,
   the flow stays feasible, and if no residual arc from a node of `S`, removed or not, to a remaining
@@ -653,8 +677,8 @@ by `(weight, smaller endpoint ID, larger endpoint ID)`. No two edges are equal i
 the minimum spanning forest `F(G)` is unique, and every update below changes `F` exactly as the
 graph changes; the result always equals a fresh build. Each tree is rooted and every node stores
 its parent and the weight of the edge to it in a persistent trie; builds root each tree at the
-middle of one of its longest paths (three breadth-first searches over the forest after
-Kruskal's `O(m log m)`), which is also the order the index visits trees in: by smallest ID.
+middle of one of its longest paths (three breadth-first searches over the forest, `O(bound)`, after
+Kruskal's `O(m log m)`), and the index visits the trees by their smallest ID.
 
 An update applies the net changes of the version path (the conservative policy: the insertions and
 non-increasing weights of every commit) as a sequence of single-edge changes, keeping `F` equal to
@@ -701,10 +725,11 @@ workload, whose forest is a path. Dynamic trees (link-cut trees for path maxima,
 with the levels of Holm, de Lichtenberg and Thorup for replacement edges) bound both
 polylogarithmically, but their amortized bounds do not survive branching (an expensive operation
 can be repeated from the same old version) and they have no simple persistent design. The work of
-one update (entries read by the cut rule plus links read or written) is budgeted at
-`max(4096, n + 2m)`, about the cost of a fresh build in the same units; past it the index
-rebuilds with a reason. `src/msf.rs` unit
-tests check the path search, the tie order of the heaviest edge, the replacement search and the
+one update (entries read by the cut rule, links read, and links reversed by re-rootings) is budgeted
+at `max(4096, n + 2m)`, about the cost of a fresh build in the same units; past it the index
+rebuilds with a reason. The single link that a cut, a reattachment or a lower weight sets is not
+counted: these are at most two writes per changed edge. `src/msf.rs` unit tests check the path
+search, the tie order of the heaviest edge, the replacement search and the
 forest's structure (links are edges with their weights, no cycles, counts and total) after every
 step of random histories; `tests/spanning_forest.rs` compares every version with Kruskal on a
 plain map model and with a cycle-property certificate.
@@ -782,14 +807,15 @@ reachable nodes rebuild with a reason; a node hit under the root does so at once
 enumerating its subtree. The decremental algorithm of the paper recomputes the same subtree with
 SNCA.
 
-Every update stops with a reason before its work — adjacency entries examined plus entries written —
-exceeds `max(4096, ⌊(n + 2m) / 4⌋)`, checked inside the searches and inside the local
-Lengauer–Tarjan runs; an incremental step costs about three times a step of a fresh build. The
-unit tests in `src/dominators.rs` compare the search's affected nodes with Lemma 2.5 evaluated by
-brute force and with fresh builds, and every entry (depth, jump pointer, the tree itself) with a
-fresh Lengauer–Tarjan run after every step of random histories under both policies, with and
-without the budgets; `tests/dominators.rs` compares random branching histories with the
-definition (deleting a candidate dominator and retesting reachability) and with `dominator_tree`.
+Every update stops with a reason before its work — adjacency entries examined plus node entries
+written, without those that a recomputation leaves as they are — exceeds
+`max(4096, ⌊(n + 2m) / 4⌋)`, checked inside the searches and inside the local Lengauer–Tarjan runs;
+an incremental step costs about three times a step of a fresh build. The unit tests in `src/dominators.rs` compare the
+search's affected nodes with Lemma 2.5 evaluated by brute force and with fresh builds, and every
+entry (depth, jump pointer, the tree itself) with a fresh Lengauer–Tarjan run after every step of
+random histories under both policies, with and without the budgets; `tests/dominators.rs` compares
+random branching histories with the definition (deleting a candidate dominator and retesting
+reachability) and with `dominator_tree`.
 
 ## Determinism
 
@@ -802,9 +828,10 @@ The same holds for what the incremental indexes decide and count. A handle is th
 lineage first saw an ID, on whatever branch, and `bound` counts the IDs of other branches too, so an
 index that followed them would do other work, or rebuild, because of a branch that was dropped.
 Indexes take changed nodes and edges in ID order; what a search meets from there on follows, because
-adjacency lists have that order, too. Budgets grow with `n` and `m`. A build that starts from every
-node needs the nodes in ID order: `O(n log n)`, once per lineage, unless a batch of edges or another
-build has already computed the [ranks](#dijkstra-builds). `src/tests.rs` follows every kind of index
+adjacency lists have that order, too. Budgets grow with `n` and `m`. Strong components and
+core numbers sort the starting nodes on every build:
+`O(n log n)` comparisons. Cached [ranks](#dijkstra-builds) replace string comparisons with
+integer comparisons, not the sort. `src/tests.rs` follows every kind of index
 along random histories on two lineages that differ in discarded branches only, with budgets small
 enough to run out, and compares modes, reasons, counters and results. What handles decide is the
 storage: which nodes share a block, so `copied_blocks`, and when an update of shortest paths is worth

@@ -53,7 +53,15 @@ RUST_API = "rustdoc/chronograph_core/index.html"
 # The documentation by topic, as the sidebar of every page lists it: Markdown sources, modules of the
 # Python API reference (scripts/api_reference.py) and other pages, each with the name it goes by.
 GROUPS = [
-    ("Start", [("README.md", "Overview"), ("docs/recipes.md", "Recipes"), ("docs/faq.md", "FAQ")]),
+    (
+        "Start",
+        [
+            ("README.md", "Overview"),
+            ("docs/alternatives.md", "Other tools"),
+            ("docs/recipes.md", "Recipes"),
+            ("docs/faq.md", "FAQ"),
+        ],
+    ),
     (
         "Python",
         [("docs/python-api.md", "Guide"), *((f"module:{m}", m) for m in api_reference.MODULES)],
@@ -82,6 +90,7 @@ GROUPS = [
             ("docs/sparql.md", "SPARQL"),
             ("docs/shacl.md", "SHACL"),
             ("docs/ontology.md", "Ontologies"),
+            ("docs/git.md", "Graphs in Git"),
         ],
     ),
     (
@@ -121,6 +130,7 @@ GROUPS = [
 ]
 DEMOS = [
     ("demo/index.html", "Interactive demo"),
+    ("demo/beside/index.html", "Side by side"),
     ("demo/constellation/index.html", "Constellation"),
     ("demo/resilience/index.html", "Resilience Lab"),
     ("demo/ontology/index.html", "Ontology Studio"),
@@ -130,6 +140,7 @@ PAGES = {
     "CHANGELOG.md": "changelog.html",
     "SECURITY.md": "security.html",
     "CONTRIBUTING.md": "contributing.html",
+    "docs/alternatives.md": "docs/alternatives.html",
     "docs/python-api.md": "docs/python-api.html",
     "docs/library.md": "docs/library.html",
     "docs/linear-programming.md": "docs/linear-programming.html",
@@ -140,6 +151,7 @@ PAGES = {
     "docs/datalog.md": "docs/datalog.html",
     "docs/shacl.md": "docs/shacl.html",
     "docs/ontology.md": "docs/ontology.html",
+    "docs/git.md": "docs/git.html",
     "docs/wasm.md": "docs/wasm.html",
     "docs/gpu.md": "docs/gpu.html",
     "docs/recipes.md": "docs/recipes.html",

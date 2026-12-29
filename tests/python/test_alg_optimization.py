@@ -83,6 +83,22 @@ class Matching(OracleCase):
 
 @needs_networkx
 class Bipartite(OracleCase):
+    def test_automatic_top_contains_the_smallest_node(self) -> None:
+        for s, bottom in [(gen.path_graph(1), []), (cg.from_edges([("1", "0")], directed=True), ["1"])]:
+            with self.subTest(bottom=bottom):
+                self.assertEqual(alg.bipartite_sets(s), (["0"], bottom))
+                self.assertEqual(alg.bipartite_sets(s, bottom), (bottom, ["0"]))
+
+    def test_shortest_matching_phases(self) -> None:
+        edges = [(u, v) for u, v in ("ax", "ay", "az", "by", "bz", "cx")]
+        s = cg.from_edges(edges, directed=False)
+        first = alg.hopcroft_karp_matching(cg.from_edges(edges[:-1], directed=False), ["a", "b"])
+        self.assertEqual(first, [("a", "x"), ("b", "y")])
+        final = alg.hopcroft_karp_matching(s, ["a", "b", "c"])
+        # c has only x, already taken in phase one. The second phase flips c-x-a-z.
+        self.assertEqual(len(set(first) ^ set(final)), 3)
+        self.assertEqual(final, [("a", "z"), ("b", "y"), ("c", "x")])
+
     def test_recognition_and_matching(self) -> None:
         for seed in SEEDS:
             s, g, top = random_bipartite(seed, 8, 10, 25)
@@ -257,6 +273,10 @@ class Cohesion(OracleCase):
                 for k in (2, 3, 4):
                     want = nx.k_truss(g, k)
                     self.assertEqual(alg.k_truss(s, k), sorted(tuple(sorted(e)) for e in want.edges()))
+        for k in (0, 1):
+            with self.assertRaises(cg.InvalidValueError):
+                alg.k_truss(gen.path_graph(2), k)
+        self.assertEqual(alg.k_truss(gen.path_graph(2), 2), [("0", "1")])
         with self.assertRaises(cg.InvalidValueError):
             alg.core_number(cg.from_edges([("a", "a")], directed=False))
 
@@ -279,6 +299,30 @@ class Cohesion(OracleCase):
 
 @needs_networkx
 class Flows(OracleCase):
+    def test_maximum_flow_visits_the_smaller_neighbor_first(self) -> None:
+        edges = [(u, v) for u, v in ("sa", "sb", "bc", "ac", "ct")]
+        for order in (edges, edges[::-1]):
+            s = cg.from_edges(order, directed=True)
+            self.assertEqual(alg.maximum_flow(s, "s", "t"), (1, [("a", "c", 1), ("c", "t", 1), ("s", "a", 1)]))
+
+    def test_capacity_keys_that_normalize_to_the_same_edge(self) -> None:
+        class Name(str):
+            def __eq__(self, other: object) -> bool:
+                return self is other
+
+            __hash__ = str.__hash__
+
+        s = cg.from_edges([("a", "b")], directed=False)
+        entries = [(("a", "b"), 0), ((Name("a"), "b"), 1)]
+        for demand in ({"a": -1, "b": 1}, {"a": 0, "b": 0}):
+            for order in (entries, entries[::-1]):
+                caps = dict(order)
+                self.assertEqual(len(caps), 2)
+                equal = dict.fromkeys(caps, 1)
+                self.assertEqual(alg.min_cost_flow(s, demand, equal), alg.min_cost_flow(s, demand))
+                with self.assertRaisesRegex(cg.InvalidValueError, "conflicting capacities"):
+                    alg.min_cost_flow(s, demand, caps)
+
     def test_max_flow_and_cuts(self) -> None:
         for seed, directed in itertools.product(range(8), (False, True)):
             s, g = random_pair(seed, 16, 45, directed=directed, wmax=20)

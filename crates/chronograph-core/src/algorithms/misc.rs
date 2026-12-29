@@ -11,23 +11,38 @@ use crate::cancel::{Ticker, poll_by};
 use crate::error::{Error, Result};
 use crate::graph::Snapshot;
 
+#[cfg(test)]
+thread_local! {
+    static BLANKET_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static LOCAL_SLOTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The Markov blanket of `node` in a directed graph (a Bayesian network): its parents, its
 /// children and the other parents of its children, sorted.
 pub fn markov_blanket(snapshot: &Snapshot, node: &str) -> Result<Nodes> {
     let g = snapshot.frozen();
     require_directed(&g)?;
     let v = g.index(node)?;
+    let parents = g.inc(v);
+    let children = g.out(v);
+    #[cfg(test)]
+    BLANKET_VISITS.set(BLANKET_VISITS.get() + parents.len());
+    if children.is_empty() {
+        return Ok(to_ids(&g, parents.iter().map(|&p| p as usize)));
+    }
     let mut keep = vec![false; g.n()];
-    for &p in g.inc(v) {
+    for &p in parents {
         keep[p as usize] = true;
     }
-    for &c in g.out(v) {
+    for &c in children {
         keep[c as usize] = true;
         for &p in g.inc(c as usize) {
             keep[p as usize] = true;
         }
     }
     keep[v] = false;
+    #[cfg(test)]
+    BLANKET_VISITS.set(BLANKET_VISITS.get() + keep.len());
     Ok(to_ids(&g, (0..g.n()).filter(|&x| keep[x])))
 }
 
@@ -140,13 +155,17 @@ pub fn max_weight_clique(
 /// even the tiny `G_pq` of distant pairs keep a small relative error and every share lies in
 /// `[0, 1]`; `Overflow`
 /// if some `G_pq` is below about `2^-960` times the largest value (very long paths), where no
-/// share can be computed reliably. Undirected graphs; `O(n^4 log n)` over the largest
-/// component.
+/// share can be computed reliably. Undirected graphs; `O(n + m)` setup and `O(k^4 log k)`
+/// per component of size `k >= 3`.
 pub fn communicability_betweenness_centrality(snapshot: &Snapshot) -> Result<NodeMap<f64>> {
     let g = snapshot.frozen();
     require_undirected(&g)?;
     let n = g.n();
     let mut score = vec![0.0f64; n];
+    // Every neighbor belongs to the current component, so no old entry can be read.
+    let mut local = vec![0; n];
+    #[cfg(test)]
+    LOCAL_SLOTS.set(LOCAL_SLOTS.get() + local.len());
     // Smallest denominator, relative to the largest entry, whose relative error stays small.
     let reliable = times_pow2(1.0, -960);
     for comp in weak_components(&g) {
@@ -154,7 +173,6 @@ pub fn communicability_betweenness_centrality(snapshot: &Snapshot) -> Result<Nod
         if k < 3 {
             continue;
         }
-        let mut local = vec![usize::MAX; n];
         for (i, &v) in comp.iter().enumerate() {
             local[v] = i;
         }
@@ -476,7 +494,10 @@ pub fn neighborhood_function(
             break;
         }
         counters = next;
-        out.push(counters.iter().map(Hll::estimate).sum());
+        // Switching from linear counting to raw HLL can lower the estimate, but
+        // every pair already reached is still reachable at the next hop.
+        let estimate = counters.iter().map(Hll::estimate).sum::<f64>();
+        out.push(estimate.max(out[out.len() - 1]));
         t += 1;
     }
     Ok(out)
@@ -522,6 +543,49 @@ mod tests {
     use super::super::rng::Rng;
     use super::*;
     use crate::rational::Rational;
+
+    #[test]
+    fn sink_blanket_visits_only_parents() {
+        for count in [0, 1, 32] {
+            let mut graph = crate::Graph::directed();
+            graph.add_node("sink").unwrap();
+            let parents: Vec<_> = (0..count).map(|i| format!("parent{i:02}")).collect();
+            for p in &parents {
+                graph.add_node(p).unwrap();
+                graph.add_edge(p, "sink", 1).unwrap();
+            }
+            for i in 0..64 {
+                graph.add_node(&format!("other{i}")).unwrap();
+            }
+            let snapshot = graph.commit("in-star");
+            BLANKET_VISITS.set(0);
+            let result = markov_blanket(&snapshot, "sink").unwrap();
+            assert!(
+                result
+                    .iter()
+                    .map(|p| &**p)
+                    .eq(parents.iter().map(String::as_str))
+            );
+            assert_eq!(BLANKET_VISITS.get(), count);
+        }
+    }
+
+    #[test]
+    fn communicability_initializes_local_slots_once_across_triangles() {
+        // Off-diagonal entries of exp(A) on K3 and on the edge left after cutting a vertex.
+        let full = (2.0_f64.exp() - (-1.0_f64).exp()) / 3.0;
+        let share = 1.0 - 1.0_f64.sinh() / full;
+        for triangles in [1, 2, 16] {
+            let snapshot = crate::algorithms::generators::caveman_graph(triangles, 3).unwrap();
+            let n = triangles * 3;
+            LOCAL_SLOTS.set(0);
+            let scores = communicability_betweenness_centrality(&snapshot).unwrap();
+            let expected = 2.0 * share / ((n - 1) * (n - 2)) as f64;
+            assert_eq!(scores.len(), n);
+            assert!(scores.values().all(|x| (x - expected).abs() < 1e-14));
+            assert_eq!(LOCAL_SLOTS.get(), n);
+        }
+    }
 
     /// The smallest and largest exact total over all ways to pair every row with a column of its
     /// own (`cost` has at most as many rows as columns).

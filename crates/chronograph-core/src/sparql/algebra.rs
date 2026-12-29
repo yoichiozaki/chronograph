@@ -452,20 +452,31 @@ impl<'s> Translator<'s> {
     // ----- graph patterns -----
 
     pub(crate) fn group(&mut self, g: &Group) -> Result<Op> {
+        let (op, filters) = self.parts(g)?;
+        Ok(if filters.is_empty() {
+            op
+        } else {
+            Op::Filter(filters, Box::new(op))
+        })
+    }
+
+    /// The pattern of a group and the filters that stand in the group itself, not in a group inside.
+    fn parts(&mut self, g: &Group) -> Result<(Op, Vec<CExpr>)> {
         let start = self.initial.take();
         match g {
             Group::SubSelect(q) => {
                 let sub = self.subquery(q)?;
-                Ok(match start {
+                let op = match start {
                     Some((t, _)) => join(t, sub),
                     None => sub,
-                })
+                };
+                Ok((op, Vec::new()))
             }
             Group::Elems(elems) => self.elems(elems, start),
         }
     }
 
-    fn elems(&mut self, elems: &[Elem], start: Option<(Op, Vec<Var>)>) -> Result<Op> {
+    fn elems(&mut self, elems: &[Elem], start: Option<(Op, Vec<Var>)>) -> Result<(Op, Vec<CExpr>)> {
         let (op, vars) = start.unwrap_or((Op::Unit, Vec::new()));
         let mut g = Partial {
             op,
@@ -475,11 +486,7 @@ impl<'s> Translator<'s> {
         for e in elems {
             self.element(e, &mut g)?;
         }
-        Ok(if g.filters.is_empty() {
-            g.op
-        } else {
-            Op::Filter(g.filters, Box::new(g.op))
-        })
+        Ok((g.op, g.filters))
     }
 
     fn element(&mut self, e: &Elem, g: &mut Partial) -> Result<()> {
@@ -491,11 +498,10 @@ impl<'s> Translator<'s> {
             }
             Elem::Optional(p) => {
                 g.in_scope.extend(scope_vars_group(p));
-                let step = match self.group(p)? {
-                    Op::Filter(fs, inner) => Step::LeftJoin(*inner, Some(CExpr::And(fs))),
-                    a => Step::LeftJoin(a, None),
-                };
-                g.then(step);
+                // Only the filters of the group itself see the solutions before it (section 18.2.2.6).
+                let (a, filters) = self.parts(p)?;
+                let condition = (!filters.is_empty()).then_some(CExpr::And(filters));
+                g.then(Step::LeftJoin(a, condition));
             }
             Elem::Minus(p) => {
                 let a = self.group(p)?;
@@ -513,7 +519,14 @@ impl<'s> Translator<'s> {
                 g.join(Op::Graph(name, inner));
             }
             // `SILENT` makes a service that cannot be called one solution that binds nothing.
-            Elem::Service { silent: true, .. } => {}
+            Elem::Service {
+                silent: true,
+                name,
+                group,
+            } => {
+                g.in_scope.extend(name.var().cloned());
+                g.in_scope.extend(scope_vars_group(group));
+            }
             Elem::Service { name, .. } => self.refuse(name),
             Elem::Bind(expr, v, at) => self.bind(expr, v, *at, g)?,
             Elem::Values(values) => {
@@ -766,7 +779,12 @@ impl<'s> Translator<'s> {
             }
             Expr::Function(iri, args) => match (cast_target(iri.as_str()), &args[..]) {
                 (Some(dt), [a]) => self.boxed(a, names).map(|a| CExpr::Cast(dt, a)),
-                _ => Ok(CExpr::Unknown),
+                _ => {
+                    for arg in args {
+                        self.expr_with(arg, names)?;
+                    }
+                    Ok(CExpr::Unknown)
+                }
             },
             Expr::Exists(g, not) => self.exists(g, *not),
             Expr::Aggregate(a) => names(self, Name::Aggregate(a)).map(CExpr::Var),

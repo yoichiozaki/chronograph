@@ -7,7 +7,8 @@ so it runs in any WebAssembly engine with no access to the network, files or clo
 [Playground](https://yoichiozaki.github.io/chronograph/playground/) is a complete application
 built on it, and so are the [Ontology Studio](ontology-studio.md), which integrates two
 ontologies with the RDF, ontology, SHACL, SPARQL and standing-query operations, and
-[Constellation](constellation.md), which commits tens of thousands of versions per second.
+[Constellation](constellation.md), which commits tens of thousands of versions per second. What other
+libraries for browsers have, and what they lack: [compared with them](alternatives.md#in-a-browser).
 
 ```js
 import { load } from "./chronograph.js";
@@ -51,8 +52,8 @@ edits, message, timestamp)`, `merge(ours, theirs, message, timestamp, options)` 
 theirs, options)` (`options` are more fields, such as `{ implied_nodes: true }`, in a plain object or a
 `Map` like those of `call`; one that is an argument already, such as `message`, is a `TypeError`),
 `diff(old, new)`, `content(snapshot)`, `history(snapshot)`, `query(snapshot, text, params)`,
-`execute(parent, text, params, message, timestamp)`, `run(snapshot, algorithm, args)` and
-`release(snapshots, indexes)`.
+`queryHistory(snapshot, text, params, since)`, `execute(parent, text, params, message, timestamp)`,
+`run(snapshot, algorithm, args)` and `release(snapshots, indexes, programs)`.
 `memoryBytes` is the size of the module's memory.
 In Node.js:
 `load(await readFile("chronograph_wasm.wasm"))`.
@@ -99,7 +100,7 @@ exactly one key, that keep values exact where JSON or JavaScript cannot:
 |---|---|
 | `{"$int": "<decimal>"}` | an integer outside ±(2^53 − 1) (JavaScript's safe range), for example a `u64` weight or a distance; accepted on input for any integer |
 | `{"$float": "NaN" \| "inf" \| "-inf" \| "0x<16 hex digits>"}` | a non-finite float; the hex form carries exact IEEE 754 bits (output: NaNs with a nonstandard payload, and integral floats in change sets, conflicts, Datalog facts and standing queries; input: any float) |
-| `{"$map": {...}}` | an object whose only key is itself one of the three tag names: an attribute map at any depth, the `attrs` of an edit, query `params`, a map keyed by node IDs (`personalization`, `node_labels`) or an `args` object; the wrapper escapes every such object |
+| `{"$map": {...}}` | an object whose only key is itself one of the three tag names: an attribute map at any depth, the `attrs` of an edit, query `params`, a map keyed by node IDs (`personalization`, `node_labels`), an `args` object or a context of JSON-LD; the wrapper escapes every such object |
 
 The forms mean the same everywhere. Where an object belongs, `{"$int": "3"}` and `{"$float": "inf"}`
 are numbers, and refused like `3`, not objects with a key `$int` or `$float`.
@@ -174,7 +175,9 @@ lengths, potentials, bound, stats}`, with `flows` one `[u, v, flow]` list per co
 query syntax errors the `position` (in
 `query`, or `update` for `sparql_update`) as a UTF-16 offset (a JavaScript string index), and
 for `RdfSyntaxError` the `line`, the `column` (UTF-16 code units, 1-based) and the `offset`
-(UTF-16 code units from the start of `data`).
+(UTF-16 code units from the start of `data`). For a mistake in `expand_context` they
+are the place in `data` that needs it (the start of `data`, or where a scoped context is applied), and
+the message has the line and the column in `expand_context` (in characters).
 
 ## Operations
 
@@ -194,11 +197,11 @@ digest, as the content is the same.
 | `commit` | `parent`, `edits`, `message`, `timestamp` | child snapshot of `parent` |
 | `advance` | `parent`, `commits`: `[{edits, message, timestamp}, ...]`, `indexes` ([]), `watch` ([]) | the entries committed in turn on `parent`, a version each, and `indexes` moved through all of them ([below](#streams-of-commits)) |
 | `without_history` | `snapshot` | the same content as the root of a new history, in constant time ([semantics](semantics.md#endless-histories-without_history)): bounds the memory of an endless stream |
-| `apply_diff` | `snapshot`, `diff`, `message`, `timestamp`, `implied_nodes` (false) | `diff` applied with the three-way rule. `implied_nodes`, here and below: whether [nodes are implied by their edges](semantics.md#nodes-implied-by-their-edges); always `true` for [RDF](rdf.md#merging-versions) |
-| `merge` | `ours`, `theirs`, `message` ("merge"), `timestamp`, `implied_nodes` (false) | three-way merge commit |
-| `rebase` | `snapshot`, `onto`, `implied_nodes` (false) | `snapshot`'s commits that `onto` does not contain, replayed onto `onto` |
-| `amend` | `snapshot`, `version`, `diff`, `message` ("amend"), `implied_nodes` (false) | history corrected at `version` |
-| `revert` | `snapshot`, `version`, `message` ("revert"), `implied_nodes` (false) | commit undoing `version`, a commit of the snapshot's history or one that a merge brought in (`LineageError` otherwise) |
+| `apply_diff` | `snapshot`, `diff`, `message`, `timestamp`, `implied_nodes` (false), `resolve` | `diff` applied with the three-way rule. Here and below, `implied_nodes` says whether [nodes are implied by their edges](semantics.md#nodes-implied-by-their-edges), always `true` for [RDF](rdf.md#merging-versions), and `resolve` [settles conflicts](semantics.md#settling-conflicts): `"ours"`, `"theirs"`, or a list with the `conflicts` of the error, each with `take` (`"ours"` or `"theirs"`) or `value` (a weight or an attribute, `null` to remove it) |
+| `merge` | `ours`, `theirs`, `message` ("merge"), `timestamp`, `implied_nodes` (false), `resolve` | three-way merge commit |
+| `rebase` | `snapshot`, `onto`, `implied_nodes` (false), `resolve` | `snapshot`'s commits that `onto` does not contain, replayed onto `onto` |
+| `amend` | `snapshot`, `version`, `diff`, `message` ("amend"), `implied_nodes` (false), `resolve` | history corrected at `version` |
+| `revert` | `snapshot`, `version`, `message` ("revert"), `implied_nodes` (false), `resolve` | commit undoing `version`, a commit of the snapshot's history or one that a merge brought in (`LineageError` otherwise) |
 | `ancestor` | `snapshot`, `version` | that version of the history |
 | `parent` | `snapshot` | the parent version, or `null` |
 | `as_of` | `snapshot`, `time` | newest version at or before `time`, or `null` |
@@ -211,11 +214,13 @@ digest, as the content is the same.
 | `edge_attr_history` | `snapshot`, `u`, `v`, `key`, `typed` (false) | the same for an edge |
 | `parallel_edge_history` | `snapshot`, `u`, `v`, `key`, `typed` (false) | `[{version, before, after}]` `{weight, attrs}` of one parallel edge of a multigraph (`null` = absent) |
 | `diff`, `diff_by_content` | `old`, `new` | change set (below) |
-| `merge_changes` | `ours`, `theirs`, `implied_nodes` (false) | what `merge`, with the same `implied_nodes`, changes in `ours`, or cannot decide ([semantics](semantics.md#changes-and-merges)), as a change set (below) |
+| `merge_changes` | `ours`, `theirs`, `implied_nodes` (false), `resolve` | what `merge`, with the same options, changes in `ours`, or cannot decide ([semantics](semantics.md#changes-and-merges)), as a change set (below) |
 | `merge_bases` | `a`, `b` | the IDs of the versions that a merge of the two starts from, newest first: one, unless branches have merged each other |
 | `common_ancestor` | `a`, `b` | version ID, from the parents alone |
 | `is_ancestor` | `a`, `b` | whether `a` is an ancestor of (or equal to) `b` |
 | `query` | `snapshot`, `query`, `params` ({}), `typed` (false) | `{columns, kinds, rows}` ([query language](query.md); [kinds of columns](#protocol)) |
+| `query_history` | `snapshot`, `query`, `params` ({}), `since` (a version of the history), `typed` (false) | `{columns, spans: [{row, since, until, since_time, until_time}], stats}`: every row that the query has had along the history, with the versions in which it came and went ([details](standing-queries.md#what-a-query-has-returned-query_history)) |
+| `sparql_query_history` | `snapshot`, `query`, `params`, `base`, `now`, `seed`, `max_solutions` as for `sparql_query`, `since` | the same for the solutions of a SPARQL `SELECT` or `ASK`, with node IDs in the rows ([details](sparql.md#what-a-query-has-returned-query_history)) |
 | `execute` | `parent`, `query`, `params` ({}), `edits` ([]), `message` (""), `timestamp`, `typed` (false) | child snapshot of `parent` with the `edits` and then the statement applied ([changing a workspace](query.md#changing-a-workspace)): the summary plus `columns`, `kinds`, `rows` and `counters` (`{nodes_created, nodes_deleted, edges_created, edges_deleted, properties_set, labels_added, labels_removed}`); nothing is registered when it fails |
 | `run` | `snapshot`, `algorithm`, `args` ({}) | the algorithm's result; operators return a snapshot |
 | `linear_program` | `objective`, `constraints` ([]), `bounds`, `maximize` (false), `float_guidance` (true), `basis` | an exact linear program's `{status, objective, x, duals, reduced_costs, ray, basis, stats}` ([above](#protocol)) |
@@ -225,7 +230,8 @@ digest, as the content is the same.
 | `generate` | `generator`, `args` ({}) | snapshot of a generated graph |
 | `to_bytes` | `snapshot` | `{data}`: the [snapshot format](format.md), base64 |
 | `from_bytes` | `data` | snapshot read from base64 bytes |
-| `rdf_parse` | `data` (an [RDF](rdf.md) document), `format` (`ntriples`, `nquads`, `turtle`, `trig`), `base`, `message` (""), `timestamp`, `work_limit` | root snapshot of a new lineage (a directed multigraph) |
+| `rdf_parse` | `data` (an [RDF](rdf.md) document as text), `format` (`ntriples`, `nquads`, `turtle`, `trig`, `rdfxml`, `jsonld`), `base`, `message` (""), `timestamp`, `work_limit` | root snapshot of a new lineage (a directed multigraph) |
+| `rdf_parse_dataset` | `data`, `format`, `base` | `{quads: [[subject, predicate, object, graph], ...]}`: sorted distinct quads as node IDs without a snapshot; `null` for the default graph |
 | `rdf_commit` | `parent`, `data`, `format`, `base`, `message` (""), `timestamp`, `work_limit` | child of `parent` holding the document; its diff from `parent` is the triple-level change |
 | `rdf_append` | as for `rdf_commit` | child of `parent` with the document [added](rdf.md#the-mapping): the RDF merge, in which the document's blank nodes are new ones |
 | `rdf_serialize` | `snapshot`, `format` ("turtle"), `prefixes` ({prefix: namespace}) | `{data}`: the document |
@@ -241,8 +247,9 @@ digest, as the content is the same.
 | `explain` | `index`, and `relation`, `fact` for a `datalog` index; `triple`, `class` or `inconsistency` for a `reasoner` | the steps of a derivation, or `null` |
 | `datalog` | `snapshot`, `program`, `max_facts`, `max_work` | `{relations: {name: [facts]}}` |
 | `index` with `kind` `"standing_query"` | `snapshot`, `query`, `params` ({}), `policy` ("conservative") ([standing queries](standing-queries.md#rust-and-webassembly)) | index summary with `maintained`, `columns` and `rows` (the row count); `index_at` moves it, `index_read` returns `{columns, rows}` like `query`, with [typed values](#operations) |
-| `standing_changes` | `index`, `other`: two `standing_query` indexes of one query (`IndexMismatchError` otherwise) in one lineage | `{version, added, removed}`: the rows added and removed from `index`'s result to `other`'s |
-| `standing_timeline` | `index` (a `standing_query` index), `snapshots`: handles of versions, each the same as or a descendant of the one before | `[{version, added, removed}, ...]`, one feed per version |
+| `index` with `kind` `"standing_sparql"` | `snapshot`, `query` (a [standing SPARQL](sparql.md#standing-queries) `SELECT` or `ASK`), `params`, `base`, `now`, `seed`, `max_solutions` as for `sparql_query`; `policy` ("conservative") | index summary with `maintained`, `variables` and `rows` (the row count); `index_at` moves it, `index_read` returns the same SPARQL results JSON as `sparql_query` |
+| `standing_changes` | `index`, `other`: two `standing_query` or two `standing_sparql` indexes of one query with the same options (`IndexMismatchError` otherwise; policies and `max_solutions` may differ) in one lineage | `{version, added, removed}`: multiset difference of the result pages; SPARQL rows are arrays of RDF node IDs in `variables` order (`null` for unbound, one empty row for `ASK` true) |
+| `standing_timeline` | `index` (either kind of standing query), `snapshots`: handles of versions, each the same as or a descendant of the one before | `[{version, added, removed}, ...]`, one feed per version |
 | `shacl_validate` | `data` (a snapshot) and `graph`, or `reasoner` (an index); `shapes` or `shapes_data`, `shapes_format`, `shapes_base`, `shapes_graph` | `{conforms, results}` ([SHACL](shacl.md#webassembly)) |
 | `shacl_changes` | `index`, `other`: two `shacl` indexes with the same shapes and data graph, or entailments of the same profile (`IndexMismatchError` otherwise), in one lineage | `{version, added, removed}`: the results that only `other` has and those that only `index` has |
 | `shacl_report` | `index` (a `shacl` index) | snapshot of the validation report graph |
@@ -256,6 +263,14 @@ digest, as the content is the same.
 | `ontology_generate` | `seed` (0), `classes`, `properties`, `synonyms`, `label_noise`, `structure_noise`, `drop`, `extra`, `disjointness` | `{a, b, reference}`: two Turtle documents and the reference alignment |
 | `release` | `snapshots` ([]), `indexes` ([]), `programs` ([]) | `{released}` |
 | `handles` | | `{snapshots, indexes}`, and `programs` if there are any |
+
+For [JSON-LD 1.1](rdf.md#json-ld-11) (`jsonld`, `json-ld`, `application/ld+json`),
+`rdf_parse`, `rdf_parse_dataset`, `rdf_commit`, `rdf_append` and `rdf_canonicalize` on a
+document accept `contexts` (absolute URL → document with `@context`, as text or an object)
+and `expand_context` (an initial context). The module makes no requests. `rdf_serialize`
+writes expanded JSON-LD and accepts `use_native_types` and `use_rdf_type` (both false by
+default). Readers and writer accept `rdf_direction` (`"i18n-datatype"` or `"compound-literal"`).
+Pass the document itself as a string to keep its number tokens and syntax error positions.
 
 Version IDs are strings (`"3:7"`), valid within the module instance.
 
@@ -324,7 +339,7 @@ integral float values (at any depth) are `$float` tags, which the wrapper return
 objects (usable in arithmetic through `valueOf()`) and sends back as floats, so the float `1.0`
 never becomes the integer `1`. The same form keeps the types of conflict details (`base`, `ours`,
 `theirs`), of [Datalog](datalog.md#webassembly) facts and bindings (`datalog_changes` included), which
-can be sent back to `index_read` and `explain`, and of the rows of [standing queries](standing-queries.md)
+can be sent back to `index_read` and `explain`, and of the rows of [standing Cypher queries](standing-queries.md)
 (`index_read`, `standing_changes`, `standing_timeline`), where a change from `1` to `1.0` removes one
 row and adds another. The attributes of `content` and the rows of `query` and `execute` have it when
 the request says `"typed": true`: use it when you send attributes back, for example with

@@ -26,11 +26,13 @@ impl Rng {
     }
 }
 
-/// How often a random test runs, `CHRONOGRAPH_PROPTEST_CASES` times in a campaign.
-fn cases(default: u64) -> u64 {
-    let given = std::env::var("CHRONOGRAPH_PROPTEST_CASES").ok();
-    let given = given.and_then(|n| n.parse().ok());
-    given.unwrap_or(default / ONE_IN as u64)
+/// The seeds of a random test. In a campaign, that is `CHRONOGRAPH_PROPTEST_CASES` of them, beginning
+/// with `CHRONOGRAPH_PROPTEST_SEED`.
+fn seeds(default: u64) -> std::ops::Range<u64> {
+    let given = |name| std::env::var(name).ok()?.parse().ok();
+    let first = given("CHRONOGRAPH_PROPTEST_SEED").unwrap_or(0);
+    let count = given("CHRONOGRAPH_PROPTEST_CASES").unwrap_or(default / ONE_IN as u64);
+    first..first + count
 }
 
 /// Whether there are more than so many, or the share of [`ONE_IN`].
@@ -304,6 +306,18 @@ fn statements(content: &Content) -> BTreeMap<Triple, Said> {
         }
     }
     out
+}
+
+/// Whether every triple is in the form that loading gives it.
+fn is_loaded(content: &Content) -> bool {
+    statements(content).iter().all(|(t, said)| {
+        let (u, v, key) = t.clone();
+        let record = said.record.iter().cloned();
+        let record = record.map(|value| ((u.clone(), Some(v.clone()), Some(key.clone())), value));
+        let notes = said.notes.values().flatten();
+        let edges = record.chain(notes.map(|(x, y)| (x.clone(), y.clone())));
+        edges.collect::<Content>() == as_loaded(t, &said.fact().loaded())
+    })
 }
 
 /// The parallel edges with which a loaded document says this about a triple.
@@ -1043,7 +1057,8 @@ fn any_rule(rng: &mut Rng, rules: &[Nodes]) -> Nodes {
 
 /// A history of about `steps` versions: commits, reverts of what the version contains, merges of
 /// any two versions (also back and forth, and of merges), branches with merges that are rebased and,
-/// if `foreign`, merges that keep anything of their two sides. All but the last use one of `rules`.
+/// if `foreign`, merges in which one side wins every conflict, and others that keep anything of their two
+/// sides. All but the last use one of `rules`.
 fn random_history(
     rng: &mut Rng,
     steps: usize,
@@ -1110,6 +1125,12 @@ fn random_history(
             7 if foreign => {
                 let edits = rng.below(3);
                 history.meet_somehow(from, other, |w| (0..edits).for_each(|_| edit(rng, w)));
+            }
+            10 if foreign => {
+                let wins = [Resolution::Ours, Resolution::Theirs][rng.below(2) as usize].clone();
+                let options = MergeOptions::from(rule).with_resolution(wins);
+                let settled = merge_with(&ours, &theirs, "settled", None, options).unwrap();
+                history.push(settled, Some(from), Some(other));
             }
             _ => {
                 if let Ok(s) = merge_with(&ours, &theirs, "merge", None, rule) {
@@ -1193,7 +1214,8 @@ fn crossed_history(rng: &mut Rng, foreign: bool) -> (History, usize) {
 
 impl History {
     /// What a merge of several versions says does not depend on whether somebody has made it: the ones of
-    /// exactly the versions `best` that `a` or `b` contains say it, too, if their nodes are implied.
+    /// exactly the versions `best` that `a` or `b` contains say it, too, if their nodes are implied. (One can come
+    /// out like that by the other rule only, while this one has a conflict and keeps the same.)
     fn check_base(&self, best: &[usize], a: usize, b: usize) {
         let common: BTreeSet<usize> = &self.0[a].holds & &self.0[b].holds;
         for m in self.0[a].holds.union(&self.0[b].holds).copied() {
@@ -1206,7 +1228,9 @@ impl History {
             for t in made.facts.keys().chain(known) {
                 if self.base_fact(best, t) != (self.fact(m, t), false) {
                     let implied = self.again(m, Nodes::Implied);
-                    assert_ne!(implied.content, made.content, "{best:?} in {m}: {t:?}");
+                    let is_implied =
+                        implied.conflicts.is_empty() && implied.content == made.content;
+                    assert!(!is_implied, "{best:?} in {m}: {t:?}");
                 }
             }
         }
@@ -1269,8 +1293,10 @@ impl History {
     /// Rebases version `from` onto version `onto`, and checks that against its definition: what
     /// `onto` does not contain is made again, a commit with its own changes, and a merge as one
     /// that knows of the merged version what the new and the old parent know. Nodes follow from their
-    /// edges in a merge that was made like that, too, whatever `rule` says. Returns how many merges with
-    /// several bases have been made again.
+    /// edges in a merge that was made like that, too, whatever `rule` says. A merge that something else has
+    /// made has decided about conflicts, also of the commits before it ([`History::check_made_again`]). So has
+    /// one that comes out without a conflict only by the other rule.
+    /// Returns how many merges with several bases have been made again.
     fn rebase(&mut self, from: usize, onto: usize, rule: Nodes) -> usize {
         let line = |v: usize| std::iter::successors(Some(v), |&v| self.0[v].parent);
         let known = &self.0[onto].holds;
@@ -1279,27 +1305,59 @@ impl History {
         let depth = line(onto).count();
         let result = rebase_with(&self.0[from].version, &self.0[onto].version, rule);
         let (first, mut tip, mut crossed) = (self.0.len(), onto, 0);
-        for &v in &path {
+        // (If nodes are entities of their own now, one that has made them follow from their edges has, too.)
+        let is_plain = |made: Nodes| made == Nodes::Explicit || made == rule;
+        let decides = path
+            .iter()
+            .map(|&v| self.0[v].merged.is_some() && !self.made_with(v).is_some_and(is_plain));
+        let decides: Vec<bool> = decides.collect();
+        let last_decision = decides.iter().rposition(|decides| *decides);
+        let is_disputed = |history: &History, v: usize| {
+            let then = history.again(v, rule);
+            !then.conflicts.is_empty() || !is_valid(&then.content, history.is_multi())
+        };
+        for (i, &v) in path.iter().enumerate() {
             let (made, ours) = (&self.0[v], &self.0[tip]);
             let old = &self.0[made.parent.unwrap()];
-            let made_with = made
-                .merged
-                .and_then(|merged| Some((merged, self.made_with(v)?)));
-            let outcome = match made_with {
-                Some((merged, made_with)) => {
-                    let rule = match made_with {
-                        Nodes::Implied => Nodes::Implied,
-                        Nodes::Explicit => rule,
-                    };
-                    let known = &ours.holds | &old.holds;
+            // What a merge knows on its first side, without the copies of what the other side contains.
+            let known = |merged: usize| {
+                let copies = (0..i).filter(|&j| self.0[merged].holds.contains(&path[j]));
+                let copies: BTreeSet<usize> = copies.map(|j| first + j).collect();
+                &(&ours.holds | &old.holds) - &copies
+            };
+            let made_with = made.merged.and_then(|_| self.made_with(v));
+            let rule = made_with.filter(|&made| !is_plain(made)).unwrap_or(rule);
+            let outcome = match made.merged {
+                Some(merged) => {
+                    let known = known(merged);
                     let best = self.best(&known, &self.0[merged].holds);
-                    crossed += usize::from(best.len() > 1);
+                    crossed += usize::from(made_with.is_some() && best.len() > 1);
                     self.merge(&ours.content, &known, merged, rule)
                 }
                 // The changes of a commit are those since its parent.
                 None => self.merge(&ours.content, &old.holds, v, rule),
             };
             let valid = is_valid(&outcome.content, self.is_multi());
+            // One that only the other rule makes without a conflict can have been settled like that.
+            let is_foreign = decides[i] && (made_with.is_none() || is_disputed(self, v));
+            let is_open = is_foreign || !outcome.conflicts.is_empty() || !valid;
+            if is_open && last_decision.is_some_and(|last| i <= last) {
+                // Without the version there is nothing to go on from.
+                let Ok(rebased) = &result else {
+                    self.0.truncate(first);
+                    return 0;
+                };
+                let (id, ..) = rebased.timeline()[depth + i];
+                let version = rebased.ancestor(id).unwrap();
+                if is_foreign {
+                    let base = self.0[path[0]].parent.unwrap();
+                    self.check_made_again(v, [tip, base, onto], &outcome, &version, rule);
+                }
+                let merged = made.merged;
+                self.add(content(&version), version, Some(tip), merged);
+                tip = self.0.len() - 1;
+                continue;
+            }
             if !outcome.conflicts.is_empty() || !valid {
                 let id = made.version.version_id().to_string();
                 let error = result.unwrap_err();
@@ -1320,6 +1378,110 @@ impl History {
             assert_eq!(content(&made.version), made.content);
         }
         crossed
+    }
+
+    /// Checks what has become of merge `v`, which something else has made, on version `tip`: what both sides
+    /// have as they had it comes out as it did, and everything else as in a merge, `natural`. One side is
+    /// `tip`. The other one is what the merge brings of the version merged, or what the new base has of it, as
+    /// the old one had.
+    fn check_made_again(
+        &self,
+        v: usize,
+        [tip, base, onto]: [usize; 3],
+        natural: &Outcome,
+        moved: &Snapshot,
+        rule: Nodes,
+    ) {
+        let made = &self.0[v];
+        let [old, merged] = [made.parent, made.merged].map(|link| &self.0[link.unwrap()]);
+        let [before, other] = [base, onto].map(|v| {
+            let first = crate::MergeOptions::from(rule).with_resolution(crate::Resolution::Ours);
+            content(&merge_with(&self.0[v].version, &merged.version, "", None, first).unwrap())
+        });
+        let moved = content(moved);
+        let facts = |content: &Content| -> BTreeMap<Triple, Fact> {
+            let said = statements(content).into_iter();
+            said.map(|(t, said)| (t, said.fact())).collect()
+        };
+        let known = [&before, &other, &moved].map(facts);
+        let of_natural = facts(&natural.content);
+        let all = [&old.facts, &merged.facts, &made.facts, &self.0[tip].facts];
+        let triples = all.into_iter().chain(&known).flat_map(|facts| facts.keys());
+        let triples: BTreeSet<&Triple> = triples.collect();
+        let then = self.again(v, rule);
+        let of_then = facts(&then.content);
+        for t in &triples {
+            let fact = |facts: &BTreeMap<Triple, Fact>| facts.get(*t).cloned().unwrap_or_default();
+            let [o, theirs, m, x] = all.map(fact);
+            let [b, s, r] = known.each_ref().map(fact);
+            let [n, p] = [&of_natural, &of_then].map(fact);
+            let (u, w, key) = (*t).clone();
+            let record = (u, Some(w), Some(key));
+            let of_reifiers = natural.changed.keys().any(|(u, ..)| u.starts_with("_:"));
+            // One about which there was a conflict, or that the parallel edge says on both sides, is one thing. The
+            // others have parts.
+            let is_one = then.conflicts.contains(&record)
+                || [&o, &theirs, &m].iter().all(|fact| fact.is_simple());
+            let is_all = natural.changed.contains_key(&record) && (n == theirs || n == p);
+            let says = [&o, &theirs, &m, &x, &b, &s, &r, &n];
+            let says = says.iter().flat_map(|fact| &fact.notes);
+            let says: BTreeSet<Option<&str>> = says.map(|(says, _)| Some(&**says)).collect();
+            let parts = if is_one {
+                vec![None]
+            } else {
+                says.into_iter().chain([None]).collect()
+            };
+            for part in parts {
+                let only = |fact: &Fact| match part {
+                    Some(says) => fact.only(says),
+                    None if is_one => fact.clone(),
+                    None => fact.assertion(),
+                };
+                let [o, theirs, m, x] = [&o, &theirs, &m, &x].map(only);
+                let [b, s, r, n] = [&b, &s, &r, &n].map(only);
+                let is_brought = if is_one { is_all } else { n != x };
+                if x == o && (is_brought || s == theirs || s == b) {
+                    assert_eq!(r, m, "{part:?} of {t:?} in {v}");
+                } else if !of_reifiers && (m == o || m == theirs) && natural.conflicts.is_empty() {
+                    assert_eq!(r, n, "{part:?} of {t:?} in {v}");
+                }
+            }
+        }
+        if !triples.is_empty() {
+            let mut sides = [old, merged, made, &self.0[tip]].into_iter();
+            assert!(!sides.all(|made| is_loaded(&made.content)) || is_loaded(&moved));
+            return;
+        }
+        // Values that can be there in all of these versions.
+        let contents = [
+            &old.content,
+            &merged.content,
+            &made.content,
+            &self.0[tip].content,
+            &before,
+            &other,
+            &natural.content,
+            &moved,
+        ];
+        let has_all = |x: &Element| contents.iter().all(|content| content.contains_key(x));
+        let multi = self.is_multi();
+        let is_value = |(u, v, key): &Element| match (v, key) {
+            (None, Some(_)) => has_all(&(u.clone(), None, None)),
+            (Some(v), Some(_)) if !multi => has_all(&(u.clone(), Some(v.clone()), None)),
+            (Some(v), Some(_)) => [u, v]
+                .iter()
+                .all(|id| has_all(&((*id).clone(), None, None))),
+            _ => false,
+        };
+        let keys = contents.iter().flat_map(|content| content.keys());
+        for x in keys.filter(|x| is_value(x)).collect::<BTreeSet<_>>() {
+            let [o, theirs, m, now, b, s, n, r] = contents.map(|content| content.get(x));
+            if now == o && (natural.changed.contains_key(x) || s == theirs || s == b) {
+                assert_eq!(r, m, "{x:?} in {v}");
+            } else if (m == o || m == theirs) && !natural.conflicts.contains(x) {
+                assert_eq!(r, n, "{x:?} in {v}");
+            }
+        }
     }
 
     /// Checks the merge of version `b` into `a`, given as snapshots of one lineage.
@@ -1512,10 +1674,22 @@ enum About {
     OneTriple,
 }
 
+/// Tells the seed if a check fails.
+struct Named(u64);
+
+impl Drop for Named {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            eprintln!("failed with seed {}", self.0);
+        }
+    }
+}
+
 /// Checks merges with each of `rules` on random histories that were made with them.
 fn merges_of(rules: &[Nodes], seeds: std::ops::Range<u64>, about: About) -> Counts {
     let mut counts = Counts::default();
     for seed in seeds {
+        let _named = Named(seed);
         let mut rng = Rng(462 + seed);
         let foreign = seed % 4 == 0;
         let history = if about == About::OneTriple {
@@ -1636,7 +1810,7 @@ fn merges_of(rules: &[Nodes], seeds: std::ops::Range<u64>, about: About) -> Coun
 
 #[test]
 fn merges_equal_their_definition() {
-    let counts = merges_of(&[Nodes::Explicit], 0..cases(160), About::Graphs);
+    let counts = merges_of(&[Nodes::Explicit], seeds(160), About::Graphs);
     let enough = more([
         (counts.crossed, 1000),
         (counts.conflicts, 1000),
@@ -1644,17 +1818,17 @@ fn merges_equal_their_definition() {
     ]);
     assert!(enough, "{counts:?}");
     assert!(counts.unexplained * 100 < counts.merges, "{counts:?}");
-    assert_eq!([counts.implied, counts.own_nodes, counts.own_edges], [0; 3]);
+    assert_eq!([counts.implied, counts.own_edges], [0; 2]);
 }
 
 /// The same where nodes follow from their edges, in all merges or in some.
 #[test]
 fn merges_that_imply_their_nodes_equal_their_definition() {
-    for (rules, seeds) in [
-        (&[Nodes::Implied][..], 0..cases(160)),
-        (&[Nodes::Explicit, Nodes::Implied], 1000..1000 + cases(160)),
+    for rules in [
+        &[Nodes::Implied][..],
+        &[Nodes::Explicit, Nodes::Implied][..],
     ] {
-        let counts = merges_of(rules, seeds, About::Graphs);
+        let counts = merges_of(rules, seeds(160), About::Graphs);
         let enough = more([
             (counts.crossed, 1000),
             (counts.conflicts, 1000),
@@ -1672,7 +1846,7 @@ fn merges_that_imply_their_nodes_equal_their_definition() {
 /// the parallel edge of its triple or in triples of a reifier.
 #[test]
 fn merges_of_annotated_triples_equal_their_definition() {
-    let counts = merges_of(&[Nodes::Implied], 0..cases(60), About::Triples);
+    let counts = merges_of(&[Nodes::Implied], seeds(60), About::Triples);
     let enough = more([
         (counts.crossed, 300),
         (counts.conflicts, 100),
@@ -1688,7 +1862,7 @@ fn merges_of_annotated_triples_equal_their_definition() {
 #[test]
 fn crossed_merges_about_a_triple_equal_their_definition() {
     work::take(&work::STATEMENTS_COMPARED);
-    let counts = merges_of(&[Nodes::Implied], 0..cases(180), About::OneTriple);
+    let counts = merges_of(&[Nodes::Implied], seeds(180), About::OneTriple);
     let compared = work::take(&work::STATEMENTS_COMPARED);
     let enough = more([
         (counts.crossed_again, 100),
@@ -1738,6 +1912,37 @@ fn annotated(says: [&str; 2]) -> Snapshot {
         "",
     );
     annotate(&g.unwrap(), &says.map(|says| format!("+{says}")))
+}
+
+/// Something else has made a merge of parts of what its two sides say about a triple: it is asserted as in the
+/// one, and has the annotation that the other one has. On a base that has taken that annotation back, only the
+/// first part is as it was.
+#[test]
+fn a_triple_put_together_is_made_again_part_by_part() {
+    let start = annotated(["b", "c"]);
+    let noted = annotate(&start, &["+a".to_string()]);
+    let mut w = noted.branch();
+    let options = crate::sparql::UpdateOptions::default();
+    crate::sparql::update(&mut w, "DELETE DATA { <urn:s> <urn:p> <urn:o> }", &options).unwrap();
+    let theirs = w.commit("not asserted any more");
+
+    let mut w = start.branch();
+    let note = diff(&start, &noted).unwrap();
+    w.apply_diff_with(&note, Nodes::Implied).unwrap();
+    w.merging = Some(Merging::unexplained(&theirs));
+    let made = w.commit("asserted, and with the annotation");
+    assert_eq!(content(&made), content(&noted));
+
+    let onto = annotate(&noted, &["-a".to_string()]);
+    let moved = rebase_with(&made, &onto, Nodes::Implied).unwrap();
+    assert_eq!(content(&moved), content(&start));
+    // The other way round, nothing has been taken back.
+    let onto = annotate(&start, &["+d".to_string()]);
+    let moved = rebase_with(&made, &onto, Nodes::Implied).unwrap();
+    assert_eq!(
+        content(&moved),
+        content(&annotate(&noted, &["+d".to_string()]))
+    );
 }
 
 /// Two branches that merge each other in every round, after both have changed what is said about a
@@ -1894,6 +2099,57 @@ fn a_merge_takes_the_same_work_after_any_number_of_merges() {
         let [short, long] = loads;
         let linear = short.iter().zip(&long).all(|(a, b)| 2 * b < 5 * a);
         assert!(linear, "{case}: {short:?}, {long:?}");
+    }
+}
+
+/// A rebase makes every version again that a commit has merged, and those about which the caller decides, each
+/// from one that is near.
+#[test]
+fn a_rebase_rebuilds_versions_from_near_ones() {
+    let commit = |on: &Snapshot, node: &str, key: &str, value: i64| {
+        let mut w = on.branch();
+        w.set_node_attr(node, key, value).unwrap();
+        w.commit("commit")
+    };
+    let theirs = || MergeOptions::default().with_resolution(Resolution::Theirs);
+    let passed = |case: usize, n: i64| {
+        let mut g = Graph::directed();
+        g.add_nodes(["a", "b", "c"]).unwrap();
+        let root = g.commit("root");
+        let (mut tip, mut other) = (root.clone(), root.clone());
+        let mut onto = commit(&root, "c", "k", 1);
+        for i in 0..n {
+            match case {
+                // Another branch is merged again and again, without a conflict or with one that is settled.
+                0 | 1 => {
+                    other = commit(&other, "b", "k", i);
+                    tip = commit(&tip, ["a", "b"][case], "k", -i - 1);
+                }
+                // Every branch begins at the last version.
+                2 => {
+                    other = commit(&tip, "b", "k", i);
+                    tip = commit(&tip, "a", "k", i);
+                }
+                // No merges, but every commit is in conflict with the new base.
+                _ => {
+                    tip = commit(&tip, "a", &i.to_string(), 1);
+                    onto = commit(&onto, "a", &i.to_string(), 2);
+                    continue;
+                }
+            }
+            tip = merge_with(&tip, &other, "merge", None, theirs()).unwrap();
+        }
+        work::take(&work::COMMITS_PASSED);
+        let moved = rebase_with(&tip, &onto, theirs()).unwrap();
+        let passed = work::take(&work::COMMITS_PASSED);
+        for node in ["a", "b"] {
+            assert_eq!(moved.node_attrs(node), tip.node_attrs(node), "{case}");
+        }
+        passed
+    };
+    for case in 0..4 {
+        let [few, many] = [50, 100].map(|n| passed(case, n));
+        assert!(few > 50 && many < 5 * few / 2, "{case}: {few}, {many}");
     }
 }
 
@@ -2141,6 +2397,37 @@ fn a_merge_that_is_not_explained_is_made_again_with_the_rule_that_gives_the_same
 /// A repository can hold a merge that something else has made. Its content stays, whatever a merge of
 /// the two versions would give.
 #[test]
+fn a_settled_merge_is_known_as_the_one_that_the_other_rule_makes() {
+    let mut g = Graph::undirected();
+    g.add_nodes(["a", "b"]).unwrap();
+    let start = g.commit("two nodes");
+    let mut w = start.branch();
+    w.remove_node("b").unwrap();
+    let removed = w.commit("one node");
+    let mut w = start.branch();
+    w.add_edge("a", "b", 1).unwrap();
+    let linked = w.commit("an edge");
+
+    // Where nodes follow from their edges, this is no conflict and gives the same.
+    let wins = MergeOptions::new().with_resolution(Resolution::Theirs);
+    let settled = merge_with(&removed, &linked, "settled", None, wins).unwrap();
+    let dir = TempDir::new();
+    let repo = Repository::init(&dir.0).unwrap();
+    let id = repo.store(&settled).unwrap();
+    let loaded = Repository::open(&dir.0).unwrap().load(id).unwrap();
+    for version in [settled, loaded] {
+        assert_eq!(version.meta().made_with(), Some(Nodes::Implied));
+        let own = version.meta().delta.own_nodes();
+        assert_eq!(
+            own.iter()
+                .map(|n| version.names().get(*n).to_string())
+                .collect::<Vec<_>>(),
+            ["b"]
+        );
+    }
+}
+
+#[test]
 fn a_merge_made_in_another_way_keeps_its_content() {
     let set = |on: &Snapshot, node: &str| {
         let mut w = on.branch();
@@ -2170,6 +2457,40 @@ fn a_merge_made_in_another_way_keeps_its_content() {
         (has(&moved), moved.meta().explained),
         ([false, true, true], true)
     );
+
+    // Linked nodes that it has removed itself go again. What others have made of them is a question for each.
+    let edited = |on: &Snapshot, edit: &dyn Fn(&mut Graph)| {
+        let mut w = on.branch();
+        edit(&mut w);
+        w.commit("")
+    };
+    let linked = edited(&root, &|w| {
+        w.add_edges([("a", "b", 1), ("a", "c", 1), ("b", "c", 1)])
+            .unwrap();
+    });
+    let removed = edited(&set(&linked, "a"), &|w| {
+        w.remove_nodes(["b", "c"]).unwrap();
+        w.merging = Some(Merging::unexplained(&set(&linked, "b")));
+    });
+    let nodes = |s: &Snapshot| s.nodes().len();
+    let elsewhere = edited(&linked, &|w| w.add_node("d").unwrap());
+    assert_eq!(nodes(&rebase(&removed, &elsewhere).unwrap()), 2);
+    let used = edited(&linked, &|w| {
+        w.set_weights([("a", "b", 5), ("a", "c", 5)]).unwrap();
+    });
+    let Err(Error::ReplayConflict { conflicts, .. }) = rebase(&removed, &used) else {
+        panic!("no question");
+    };
+    let expected = ["b", "c"].map(|node| Conflict::NodeInUse {
+        node: node.into(),
+        edges: vec![("a".into(), node.into())],
+    });
+    assert_eq!(conflicts, expected);
+    for (side, count) in [(Resolution::Ours, 3), (Resolution::Theirs, 1)] {
+        let options = MergeOptions::new().with_resolution(side);
+        let moved = rebase_with(&removed, &used, options).unwrap();
+        assert_eq!(nodes(&moved), count);
+    }
 
     // Its change of `a` is no commit's, but it counts as one.
     let later = merge(&merged, &set(&theirs, "c"), "merge theirs again").unwrap();

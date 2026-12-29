@@ -1032,6 +1032,7 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
         row: &mut Row,
         emit: &mut Emit<'_>,
     ) -> Res<()> {
+        rel.pat.check_edge(rel.slot, row)?;
         let view = self.cx.view;
         let forced = match self.forced[t] {
             Some(Choice::Edge(hop)) => Some(hop),
@@ -1089,7 +1090,7 @@ impl<'s, 'a, 'p, 'q> Search<'s, 'a, 'p, 'q> {
     ) -> Res<()> {
         let view = self.cx.view;
         let (min, max) = rel.pat.hops.expect("a variable length");
-        if min > view.edge_count() as u64 {
+        if max.is_some_and(|m| m < min) || min > view.edge_count() as u64 {
             return Ok(());
         }
         let (first, more) = match &self.forced[t] {

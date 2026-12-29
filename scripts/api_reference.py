@@ -160,6 +160,8 @@ def _fields(node: ast.ClassDef, file: Path) -> dict[str, str]:
     for item in node.body if _has_fields(node) else ():
         if isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name):
             default = f" = {ast.unparse(item.value)}" if item.value is not None else ""
+            if default.startswith(" = field("):  # it says other things about the field than a default
+                default = ""
             out[item.target.id] = f"{item.target.id}: {ast.unparse(item.annotation)}{default}"
     return out
 
@@ -345,6 +347,7 @@ def collect() -> list[Module]:
             "_errors.py",
             "_analytics.py",
             "_arrow.py",
+            "_csr.py",
             "_execute.py",
             "_interop.py",
             "_query.py",

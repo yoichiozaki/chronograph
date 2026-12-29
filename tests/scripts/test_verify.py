@@ -32,6 +32,7 @@ from typing import Any
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+import dev_python
 import verify
 
 REAL_ROOT = Path(__file__).resolve().parents[2]
@@ -359,6 +360,31 @@ class Interpreters(unittest.TestCase):
 
 
 class InstalledArtifacts(unittest.TestCase):
+    def test_shared_target_uses_the_native_library_of_this_system(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            debug = Path(directory) / "debug"
+            debug.mkdir()
+            systems = [
+                ("posix", "linux", "lib_native.so"),
+                ("posix", "darwin", "lib_native.dylib"),
+                ("nt", "win32", "_native.dll"),
+            ]
+            for _, _, name in systems:
+                (debug / name).touch()
+            for system, platform, name in systems:
+                env = {"CARGO_TARGET_DIR": directory}
+                with (
+                    self.subTest(platform=platform),
+                    mock.patch.object(verify, "os", types.SimpleNamespace(name=system)),
+                    mock.patch.object(sys, "platform", platform),
+                    mock.patch.object(verify, "toolchain_environment", return_value=(env, None)),
+                    mock.patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0)),
+                    mock.patch.object(dev_python, "assemble") as assemble,
+                ):
+                    self.assertEqual(dev_python.main([]), 0)
+                    assemble.assert_called_once_with(debug / name, dev_python.PACKAGES)
+                    self.assertEqual(verify.native_library(debug), debug / name)
+
     def test_installed_files_must_equal_the_artifact(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -951,6 +977,7 @@ INPUTS = {
     "LICENSE-MIT": "mit\n",
     "LICENSE-APACHE": "apache\n",
     "NOTICE.txt": "notices\n",
+    "requirements-alternatives.txt": "igraph==1.0.0\n",
     "requirements-test.txt": "networkx==3.7\n",
     ".github/workflows/ci.yml": 'python: ["3.11", "3.15"]\n',
     ".gitignore": "/build/\n",

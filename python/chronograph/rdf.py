@@ -1,5 +1,5 @@
-"""RDF 1.2 interchange: read and write N-Triples, N-Quads, Turtle and TriG, canonicalize with
-RDFC-1.0, and inspect the terms and triples a snapshot holds.
+"""RDF interchange: read and write N-Triples, N-Quads, Turtle, TriG, RDF/XML and JSON-LD 1.1, canonicalize
+with RDFC-1.0, and inspect the terms and triples a snapshot holds.
 
 A snapshot holds RDF as a directed multigraph: every subject and object is a node whose ID is
 the term's *node ID* (an IRI as it is, ``_:label`` for a blank node, the canonical N-Triples
@@ -26,18 +26,19 @@ from __future__ import annotations
 
 import datetime
 import decimal
+import json
 import operator
 import os
 import pathlib
 import re
 import sys
 import types
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, SupportsIndex, TypeAlias, TypeVar, overload
 
 from chronograph import _interop
-from chronograph._errors import InvalidValueError
+from chronograph._errors import InvalidValueError, LimitExceededError
 from chronograph._native import (
     _RDF_ATTRIBUTE_NAMESPACE,
     Graph,
@@ -74,8 +75,10 @@ __all__ = [
     "XSD",
     "Format",
     "GraphSelection",
+    "JsonLdContext",
     "NativeValue",
     "Quad",
+    "RdfDirection",
     "Source",
     "Term",
     "Triple",
@@ -126,20 +129,34 @@ PREFIXES: Mapping[str, str] = types.MappingProxyType(
 """The prefixes :func:`serialize`, :func:`expand` and :func:`compact` know without being told
 (read-only: pass others as ``prefixes``)."""
 
-Format: TypeAlias = Literal["ntriples", "nquads", "turtle", "trig"]
-"""A format name. Also accepted: ``nt``, ``n-triples``, ``nq``, ``n-quads``, ``ttl`` and the
-media types ``application/n-triples``, ``application/n-quads``, ``text/turtle`` and
-``application/trig`` (case-insensitive)."""
+Format: TypeAlias = Literal["ntriples", "nquads", "turtle", "trig", "rdfxml", "jsonld"]
+"""A format name. Also accepted: ``nt``, ``n-triples``, ``nq``, ``n-quads``, ``ttl``, ``rdf/xml``, ``rdf-xml``,
+``xml``, ``json-ld`` and the media types ``application/n-triples``, ``application/n-quads``, ``text/turtle``,
+``application/trig``, ``application/rdf+xml`` and ``application/ld+json`` (case-insensitive)."""
+JsonLdContext: TypeAlias = str | Mapping[str, object]
+"""A JSON-LD context document as JSON text or a dictionary with an ``@context`` entry."""
+RdfDirection: TypeAlias = Literal["i18n-datatype", "compound-literal"]
+"""Experimental JSON-LD 1.1 mappings of ``@direction`` to RDF."""
 Source: TypeAlias = str | bytes | bytearray | memoryview | os.PathLike[str]
-"""A document: its text (``str``), its UTF-8 bytes, or the path of a file (``os.PathLike``,
-for example :class:`pathlib.Path`; a plain ``str`` is always the text itself)."""
+"""A document: its text (``str``), its UTF-8 bytes (or UTF-16 with a byte order mark for RDF/XML),
+or the path of a file (``os.PathLike``, for example :class:`pathlib.Path`; a plain ``str`` is
+always the text itself)."""
 GraphSelection: TypeAlias = str | Iterable[str | None] | None
 """The graphs of a dataset that are read as one RDF graph: the default graph (``None``), the named
 graph with a node ID, or the union of several of them, with every triple once."""
 NativeValue: TypeAlias = str | bool | int | decimal.Decimal | float | datetime.date | datetime.datetime
 """The Python value of a literal (see :func:`value`)."""
 
-_EXTENSIONS = {".nt": "ntriples", ".nq": "nquads", ".ttl": "turtle", ".trig": "trig"}
+_EXTENSIONS = {
+    ".nt": "ntriples",
+    ".nq": "nquads",
+    ".ttl": "turtle",
+    ".trig": "trig",
+    ".rdf": "rdfxml",
+    ".owl": "rdfxml",
+    ".xml": "rdfxml",
+    ".jsonld": "jsonld",
+}
 
 _V = TypeVar("_V")
 
@@ -204,7 +221,7 @@ def _read(source: Source, format: str | None) -> tuple[str | bytes | bytearray |
             if format is None:
                 raise InvalidValueError(
                     f"cannot tell the RDF format of {str(path)!r} from its extension "
-                    "(.nt, .nq, .ttl, .trig); pass format="
+                    "(.nt, .nq, .ttl, .trig, .rdf, .owl, .xml, .jsonld); pass format="
                 )
         return path.read_bytes(), format
     if format is None:
@@ -224,6 +241,65 @@ def _check_graph(graph: str | None) -> None:
         raise InvalidValueError(f"a graph name must be an IRI or a blank node, not {graph!r}")
 
 
+def _context_text(value: JsonLdContext | list[object], *, initial: bool = False) -> str:
+    if isinstance(value, str):
+        return str.__str__(value)
+    if not isinstance(value, Mapping) and not (initial and isinstance(value, list)):
+        raise TypeError("a JSON-LD context document must be JSON text or a mapping")
+
+    # Read each yielded value before advancing the mapping. A small Python DAG
+    # can denote a huge JSON tree, so bound that conversion before json.dumps.
+    remaining = 4_000_000
+
+    def copy(item: object, depth: int) -> object:
+        nonlocal remaining
+        if depth > 64:
+            raise InvalidValueError("JSON-LD context nesting exceeds 64 levels")
+        remaining -= 16 + (str.__len__(item) if isinstance(item, str) else 0)
+        if remaining < 0:
+            raise LimitExceededError("JSON-LD context conversion work limit exceeded")
+        if isinstance(item, str):
+            return str.__str__(item)
+        if item is None or isinstance(item, (bool, int, float)):
+            return item
+        if isinstance(item, Mapping):
+            obj: dict[str, object] = {}
+            for key, child in _entries("context", item):
+                if not isinstance(key, str):
+                    raise TypeError("a JSON-LD context key must be a str")
+                name = str.__str__(key)
+                if name in obj:
+                    raise InvalidValueError(f"duplicate JSON-LD context key {name!r}")
+                remaining -= len(name)
+                obj[name] = copy(child, depth + 1)
+            return obj
+        if isinstance(item, Sequence) and not isinstance(item, (bytes, bytearray, memoryview)):
+            return [copy(child, depth + 1) for child in item]
+        raise TypeError(f"a JSON-LD context cannot contain a {type(item).__name__}")
+
+    document = copy(value, 0)
+    try:
+        return json.dumps(document, allow_nan=False, separators=(",", ":"))
+    except (RecursionError, ValueError) as error:
+        raise InvalidValueError(f"invalid JSON-LD context: {error}") from error
+
+
+def _jsonld_read(
+    contexts: Mapping[str, JsonLdContext] | None,
+    expand_context: JsonLdContext | list[object] | None,
+    rdf_direction: RdfDirection | None,
+) -> tuple[list[tuple[str, str]], str | None, str | None] | None:
+    if contexts is None and expand_context is None and rdf_direction is None:
+        return None
+    remote = []
+    for url, value in _entries("contexts", contexts):
+        if not isinstance(url, str):
+            raise TypeError("a JSON-LD context URL must be a str")
+        remote.append((str.__str__(url), _context_text(value)))
+    initial = None if expand_context is None else _context_text(expand_context, initial=True)
+    return remote, initial, rdf_direction
+
+
 def parse(
     source: Source,
     format: Format | str | None = None,
@@ -231,26 +307,44 @@ def parse(
     base: str | None = None,
     message: str = "",
     work_limit: SupportsIndex | None = None,
+    contexts: Mapping[str, JsonLdContext] | None = None,
+    expand_context: JsonLdContext | list[object] | None = None,
+    rdf_direction: RdfDirection | None = None,
 ) -> Snapshot:
     """The snapshot of an RDF document: the root of a new lineage (a directed multigraph),
     committed with ``message``. ``format`` may be omitted for a path with a known extension.
-    ``base`` resolves relative IRIs in Turtle and TriG. ``work_limit`` bounds the RDFC-1.0 work
-    that labels blank nodes (default ``1_000_000 + 1_000`` per blank node).
+    ``base`` resolves relative IRIs in Turtle, TriG, RDF/XML and JSON-LD. ``work_limit`` bounds the
+    RDFC-1.0 work that labels blank nodes (default ``1_000_000 + 1_000`` per blank node).
+
+    JSON-LD 1.1 never fetches a URL. Supply ``contexts`` (absolute URL to document with
+    ``@context``, as a dict or JSON text), including any scoped or imported contexts.
+    ``expand_context`` supplies an initial context (a URL, JSON text, dict or list).
+    ``rdf_direction`` maps ``@direction`` to RDF; by default JSON-LD 1.1 ignores it.
 
     :class:`~chronograph.RdfSyntaxError` (with ``line``, ``column`` and ``offset``) for
     malformed input, :class:`~chronograph.LimitExceededError` when the work limit is exceeded.
     """
     data, fmt = _read(source, format)
-    return _rdf_parse(data, fmt, base, message, work_limit)
+    return _rdf_parse(data, fmt, base, message, work_limit, _jsonld_read(contexts, expand_context, rdf_direction))
 
 
-def parse_dataset(source: Source, format: Format | str | None = None, *, base: str | None = None) -> list[Quad]:
+def parse_dataset(
+    source: Source,
+    format: Format | str | None = None,
+    *,
+    base: str | None = None,
+    contexts: Mapping[str, JsonLdContext] | None = None,
+    expand_context: JsonLdContext | list[object] | None = None,
+    rdf_direction: RdfDirection | None = None,
+) -> list[Quad]:
     """The quads of an RDF document in document order, without building a snapshot. Blank
-    nodes keep the document's labels (Turtle and TriG label the others ``g0``, ``g1``, ...,
-    leaving out the numbers of labels that occur anywhere in the document), and annotations stay
-    reifying triples. Errors as for :func:`parse`."""
+    nodes keep the document's labels (Turtle, TriG and RDF/XML label the others ``g0``, ``g1``,
+    ..., leaving out the numbers of labels that occur anywhere in the document), and annotations
+    stay reifying triples. JSON-LD expands the whole document first and returns distinct sorted
+    quads. Options and errors as for :func:`parse`."""
     data, fmt = _read(source, format)
-    return [Quad(*q) for q in _watched(_rdf_parse_quads(data, fmt, base))]
+    ld = _jsonld_read(contexts, expand_context, rdf_direction)
+    return [Quad(*q) for q in _watched(_rdf_parse_quads(data, fmt, base, ld))]
 
 
 def load_into(
@@ -260,6 +354,9 @@ def load_into(
     *,
     base: str | None = None,
     work_limit: SupportsIndex | None = None,
+    contexts: Mapping[str, JsonLdContext] | None = None,
+    expand_context: JsonLdContext | list[object] | None = None,
+    rdf_direction: RdfDirection | None = None,
 ) -> None:
     """Replaces the content of ``graph`` (a directed multigraph workspace) with a document,
     changing only what differs: the next commit's :func:`~chronograph.diff` is exactly the
@@ -267,7 +364,7 @@ def load_into(
     on error ``graph`` is unchanged. Arguments and errors as for :func:`parse`;
     :class:`~chronograph.GraphKindError` if ``graph`` is not a directed multigraph."""
     data, fmt = _read(source, format)
-    _rdf_load_into(graph, data, fmt, base, work_limit)
+    _rdf_load_into(graph, data, fmt, base, work_limit, _jsonld_read(contexts, expand_context, rdf_direction))
 
 
 def append_into(
@@ -277,6 +374,9 @@ def append_into(
     *,
     base: str | None = None,
     work_limit: SupportsIndex | None = None,
+    contexts: Mapping[str, JsonLdContext] | None = None,
+    expand_context: JsonLdContext | list[object] | None = None,
+    rdf_direction: RdfDirection | None = None,
 ) -> None:
     """Adds a document to the content of ``graph`` (a directed multigraph workspace). The result is
     the RDF merge of the two: blank nodes, ``base`` and prefixes are local to a document, so its
@@ -292,7 +392,7 @@ def append_into(
     the blank nodes that the document brings or concerns. Arguments and errors as for
     :func:`load_into`."""
     data, fmt = _read(source, format)
-    _rdf_append_into(graph, data, fmt, base, work_limit)
+    _rdf_append_into(graph, data, fmt, base, work_limit, _jsonld_read(contexts, expand_context, rdf_direction))
 
 
 def _entries(name: str, mapping: Mapping[str, _V] | None) -> Iterable[tuple[str, _V]]:
@@ -307,18 +407,36 @@ def _entries(name: str, mapping: Mapping[str, _V] | None) -> Iterable[tuple[str,
     return [*dict.items(mapping)] if getattr(type(mapping), "items", None) is dict.items else mapping.items()
 
 
-def serialize(snapshot: Snapshot, format: Format | str = "turtle", *, prefixes: Mapping[str, str] | None = None) -> str:
+def serialize(
+    snapshot: Snapshot,
+    format: Format | str = "turtle",
+    *,
+    prefixes: Mapping[str, str] | None = None,
+    use_native_types: bool = False,
+    use_rdf_type: bool = False,
+    rdf_direction: RdfDirection | None = None,
+) -> str:
     """The RDF a snapshot holds, as text: canonical N-Triples or N-Quads (sorted lines,
-    byte-for-byte deterministic) or readable Turtle or TriG. ``prefixes`` (prefix → namespace)
-    extend :data:`PREFIXES`; only the prefixes used are declared. ``parse(serialize(s))``
-    gives ``s`` back for snapshots made by :func:`parse` or :func:`load_into`.
+    byte-for-byte deterministic), readable Turtle, TriG or RDF/XML, or expanded JSON-LD. ``prefixes``
+    (prefix → namespace) extend :data:`PREFIXES` in Turtle, TriG and RDF/XML, where only the
+    prefixes used are declared.
 
-    :class:`~chronograph.InvalidValueError` for a snapshot RDF cannot represent (node
-    attributes, isolated nodes, weights other than 1, keys that are not predicate IRIs, literal
-    subjects, attribute values without a literal form) and for named graphs in N-Triples or
-    Turtle; :class:`~chronograph.GraphKindError` unless the snapshot is a directed multigraph.
+    In JSON-LD, ``use_native_types`` writes native booleans and numbers (which can change
+    lexical forms and datatypes), ``use_rdf_type`` keeps ``rdf:type`` as a property instead of
+    ``@type``, and ``rdf_direction`` recognizes the corresponding direction mapping.
+    Triple terms and RDF 1.2 directional strings have no JSON-LD 1.1 representation, and RDF/XML
+    has none for some predicates and characters: both are refused.
+
+    :class:`~chronograph.InvalidValueError` for a snapshot RDF or the chosen format cannot
+    represent (node attributes, isolated nodes, weights other than 1, keys that are not predicate
+    IRIs, literal subjects, attribute values without a literal form, predicates without an XML
+    local name in RDF/XML, or named graphs in N-Triples, Turtle or RDF/XML);
+    :class:`~chronograph.GraphKindError` unless the snapshot is a directed multigraph.
     """
-    return _rdf_serialize(snapshot, format, [*_entries("prefixes", prefixes)])
+    native = _interop._switch("use_native_types", use_native_types)
+    ordinary = _interop._switch("use_rdf_type", use_rdf_type)
+    ld = (native, ordinary, rdf_direction) if native or ordinary or rdf_direction is not None else None
+    return _rdf_serialize(snapshot, format, [*_entries("prefixes", prefixes)], ld)
 
 
 def _default_graph(dataset: Any) -> Any:
@@ -412,16 +530,23 @@ def canonicalize(
     base: str | None = None,
     hash: Literal["sha256", "sha384"] = "sha256",
     work_limit: SupportsIndex | None = None,
+    contexts: Mapping[str, JsonLdContext] | None = None,
+    expand_context: JsonLdContext | list[object] | None = None,
+    rdf_direction: RdfDirection | None = None,
 ) -> str:
     """The RDFC-1.0 canonical N-Quads of a snapshot or a document: isomorphic datasets give
     equal text. ``hash`` is the RDFC-1.0 hash algorithm; ``work_limit`` bounds the work
     (default ``1_000_000 + 1_000`` per blank node) and :class:`~chronograph.LimitExceededError`
-    says when it is exceeded. ``format`` and ``base`` are for documents, as for :func:`parse`."""
+    says when it is exceeded. ``format``, ``base`` and the JSON-LD options are for documents,
+    as for :func:`parse`."""
+    ld = _jsonld_read(contexts, expand_context, rdf_direction)
     if isinstance(source, Snapshot):
         _no_document(format, base)
+        if ld is not None:
+            raise InvalidValueError("JSON-LD options are for documents, and a snapshot is given")
         return _rdf_canonicalize(source, None, None, hash, work_limit)
     data, fmt = _read(source, format)
-    return _rdf_canonicalize(data, fmt, base, hash, work_limit)
+    return _rdf_canonicalize(data, fmt, base, hash, work_limit, ld)
 
 
 def quads(snapshot: Snapshot) -> list[Quad]:
@@ -571,12 +696,15 @@ def _no_value(node_id: str, why: str) -> InvalidValueError:
     return InvalidValueError(f"{node_id} has no exact Python value: {why}")
 
 
+_YEAR = "the year is outside 1 to 9999"
+
+
 def _temporal(node_id: str, canonical: str, has_time: bool) -> datetime.date | datetime.datetime:
     m = _DATE_TIME.match(canonical)
     assert m is not None, canonical
     year, month, day, hour, minute, second, fraction, tz = m.groups()
     if not 1 <= int(year) <= 9999:
-        raise _no_value(node_id, "the year is outside 1 to 9999")
+        raise _no_value(node_id, _YEAR)
     if not has_time:
         if tz is not None:
             raise _no_value(node_id, "datetime.date has no time zone")
@@ -606,7 +734,10 @@ def value(node_id: str) -> NativeValue:
     if t.language is not None:
         return t.value
     assert t.datatype is not None
-    parsed = _rdf_xsd(t.value, t.datatype)
+    try:
+        parsed = _rdf_xsd(t.value, t.datatype)
+    except LimitExceededError:
+        raise _no_value(node_id, _YEAR) from None
     if parsed is None:
         raise _no_value(node_id, f"the datatype <{t.datatype}> is not supported")
     primitive, canonical, number = parsed
@@ -628,7 +759,7 @@ def is_well_formed(node_id: str) -> bool | None:
     """Whether a literal's lexical form is in the lexical space of its datatype (``sh:datatype``
     semantics): ``None`` for datatypes other than strings, ``xsd:boolean``, the numeric types,
     ``xsd:date``, ``xsd:dateTime`` and ``xsd:dateTimeStamp``; ``True`` for language-tagged
-    strings. :class:`~chronograph.InvalidValueError` for a non-literal."""
+    strings and for a year of any size. :class:`~chronograph.InvalidValueError` for a non-literal."""
     t = _literal_parts(node_id)
     if t.language is not None:
         return True
@@ -637,14 +768,16 @@ def is_well_formed(node_id: str) -> bool | None:
         supported = _rdf_xsd(t.value, t.datatype) is not None
     except InvalidValueError:
         return False
+    except LimitExceededError:
+        return True
     return True if supported else None
 
 
 def compare(a: str, b: str) -> Literal[-1, 0, 1] | None:
     """The order of two literals by value, as the XPath/SPARQL operators define it: ``-1``,
     ``0`` or ``1``, or ``None`` when they are incomparable (different kinds of values, NaN,
-    unsupported or ill-typed literals, language-tagged strings, a date with and one without a
-    time zone less than 14 hours apart). Numbers compare across types (``1`` equals
+    unsupported or ill-typed literals, language-tagged strings, years that do not fit in 64
+    bits, a date with and one without a time zone less than 14 hours apart). Numbers compare across types (``1`` equals
     ``1.0E0``)."""
     return _rdf_compare(a, b)
 

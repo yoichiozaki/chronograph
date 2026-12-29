@@ -8,6 +8,8 @@ flows on it by column generation, with certificates of the same kind. Both live 
 (`chronograph_core::lp`, `chronograph_core::algorithms::multicommodity_flow`), on its own big
 integers and rationals (no dependencies), and are available in Python, where results are
 `fractions.Fraction`s, and in [WebAssembly](wasm.md), where rationals are `"p/q"` strings.
+What a solver with floats makes of a plan that is impossible by a billionth, and when to take one all
+the same: [compared with other tools](alternatives.md#exact-linear-programs).
 
 ```python
 from fractions import Fraction
@@ -145,8 +147,10 @@ The floating-point simplex only proposes, so it may give up. After `20 (m + n) +
 `m` constraints and `n` variables, or `200 (m + n)` if that is less, and as many again for step 4, it
 hands over the basis it has. When a number leaves the range of a `float`, a coefficient above
 `1.8e308` or a product of smaller ones, its basis means nothing and is dropped. A singular basis is
-repaired by swapping in logical variables. `exact_pivots` tells whether step 5 was needed: for none of
-the measured programs, and for one of the 5,000 random ones that are
+repaired by swapping in logical variables. `exact_pivots` counts pivots in step 5, not calls to it.
+The exact simplex can finish at initialization without a pivot, for example by putting a bounded
+variable at its upper bound in a maximization with no constraints and a cost of `2**1024`.
+There were exact pivots for none of the measured programs and for one of the 5,000 random ones
 [compared with HiGHS](performance.md#exact-linear-programs-and-multicommodity-flows-05).
 
 `float_guidance=False` skips steps 2 to 4 and runs the exact simplex from the given basis, or from
@@ -283,7 +287,8 @@ assert over.status == "infeasible" and over.value is None and over.bound > 0
 
 ### Certificates
 
-Write `dist(k)` for the shortest distance from the source to the sink of commodity `k` under
+Use only edges of positive capacity for the certificate. Write `dist(k)` for the shortest
+distance from the source to the sink of commodity `k` on those edges under
 the lengths (plus the unit costs for `"min_cost"`), `c_e` for the capacities and `d_k` for the
 demands. The certificate satisfies:
 
@@ -297,8 +302,10 @@ demands. The certificate satisfies:
 By weak duality, the bound limits every feasible flow: from above when maximizing, from below
 for costs. Every result is checked, flows and certificate, with the check's own shortest-path
 searches before it is returned (`MulticommodityFlow::verify` in Rust). An edge with a positive
-length is saturated in every optimal flow (complementary slackness). One more unit of its
-capacity raises a maximum by at most its length, and an edge without a length gains nothing.
+length is saturated in every optimal flow (complementary slackness). On an edge of positive
+capacity, one more unit raises a maximum by at most its length (zero if not listed).
+For an edge of capacity zero, solve again after reopening it: even an unlisted edge can be
+the only route from source to sink.
 The [Resilience Lab](resilience-lab.md#product-families) reads its bottlenecks this way.
 
 ### Method
@@ -313,8 +320,9 @@ Path-based column generation (Ford and Fulkerson, 1958) on the exact solver:
    and every use of an edge raises its price by the share of the capacity that it takes. That solves
    the problem nearly, so the prices of the first master problem are nearly the final ones.
 2. Pricing runs one Dijkstra search per distinct source under the master problem's dual edge
-   prices (plus the unit costs for `"min_cost"`), and adds every path whose reduced cost is
-   negative. Of the shortest paths it takes one with the fewest edges.
+   prices (plus the unit costs for `"min_cost"`). For each commodity with a negative reduced
+   cost path, it adds one shortest such path, breaking ties by the fewest edges. Other improving
+   paths may enter in later rounds.
 3. Rounds use the floating-point simplex, which keeps its basis and its factorization from one to the
    next, while it finds paths. Then the last basis is proved, or corrected, as above, and priced again
    with its exact duals: shortest paths on integers scaled by the common denominator of the lengths.
@@ -332,6 +340,9 @@ because its costs are edge attributes.
 
 ## Errors
 
+- `LimitExceededError` for more than 2³¹ variables or more than 2³¹ constraints, including in a
+  generated master problem, or more than 2³² − 1 arcs in a flow network (each undirected edge
+  of positive capacity counts twice; self-loops and zero capacities do not count).
 - `TypeError` for an argument of the wrong type, for example a constraint that is not a
   triple, or a `bool` or `str` given as a number.
 - `InvalidValueError` for:

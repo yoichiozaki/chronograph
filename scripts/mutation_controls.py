@@ -7,7 +7,7 @@ Each mutation re-introduces one realistic defect and must be caught by one speci
 ``crates/chronograph-core/tests/remote.rs``, the new histories in
 ``crates/chronograph-core/tests/without_history.rs``, Datalog's values in
 ``crates/chronograph-core/tests/datalog.rs``, SPARQL in
-``crates/chronograph-core/tests/sparql.rs``, the core crate's unit tests (storage,
+``crates/chronograph-core/tests/{sparql,standing_sparql}.rs``, the core crate's unit tests (storage,
 arithmetic, RDF, SPARQL, ontologies), or the WebAssembly crate's unit tests). The
 original checkout is never modified. The script also runs the quick property campaign against
 one mutant to show that the campaign detects it and writes a minimized failure report.
@@ -88,6 +88,11 @@ SSSP = "crates/chronograph-core/src/sssp.rs"
 CONN = "crates/chronograph-core/src/connectivity.rs"
 DSU = "crates/chronograph-core/src/dsu.rs"
 MERGE = "crates/chronograph-core/src/merge.rs"
+RESOLVE = "crates/chronograph-core/src/resolve.rs"
+DECIDED = "crates/chronograph-core/src/decided.rs"
+AGAIN = "crates/chronograph-core/src/decided/again.rs"
+TRAVEL = "crates/chronograph-core/src/travel.rs"
+SPANS = "crates/chronograph-core/src/spans.rs"
 STRONG = "crates/chronograph-core/src/strong.rs"
 TRIANGLES = "crates/chronograph-core/src/triangles.rs"
 CORES = "crates/chronograph-core/src/cores.rs"
@@ -144,6 +149,9 @@ RDF_IRI = "crates/chronograph-core/src/rdf/iri.rs"
 RDF_XSD = "crates/chronograph-core/src/rdf/xsd.rs"
 RDF_WRITER = "crates/chronograph-core/src/rdf/writer.rs"
 RDF_TURTLE = "crates/chronograph-core/src/rdf/turtle.rs"
+JSONLD = "crates/chronograph-core/src/rdf/jsonld"
+RDF_XML = "crates/chronograph-core/src/rdf/xml.rs"
+RDF_RDFXML = "crates/chronograph-core/src/rdf/rdfxml.rs"
 STANDING = "crates/chronograph-core/src/query/standing/search.rs"
 STANDING_API = "crates/chronograph-core/src/query/standing/mod.rs"
 STANDING_STATE = "crates/chronograph-core/src/query/standing/state.rs"
@@ -163,6 +171,7 @@ SPARQL_CHANGE = "crates/chronograph-core/src/sparql/change.rs"
 SPARQL_PLACES = "crates/chronograph-core/src/sparql/places.rs"
 SHACL_DATA = "crates/chronograph-core/src/shacl/data.rs"
 SPARQL_PREBOUND = "crates/chronograph-core/src/sparql/prebound.rs"
+LIVE_SPARQL = "crates/chronograph-core/src/sparql/standing"
 REGEX_VM = "crates/chronograph-core/src/regex/vm.rs"
 REGEX_PARSE = "crates/chronograph-core/src/regex/parse.rs"
 ONTOLOGY_RULES = "crates/chronograph-core/src/ontology/rules.rs"
@@ -338,8 +347,8 @@ MUTATIONS = [
     Mutation(
         "triangle insertions see edges of the same batch not processed yet",
         TRIANGLES,
-        "            let common = common_neighbors(state, &names, &pending, u, v, &mut stats.scanned_edges);",
-        "            let common = common_neighbors(state, &names, &HashSet::new(), u, v, &mut stats.scanned_edges);",
+        "            let Some(common) = common_neighbors(state, &names, &pending, u, v, scanned, budget)",
+        "            let Some(common) = common_neighbors(state, &names, &HashSet::new(), u, v, scanned, budget)",
         "triangle_formed_in_one_commit_counts_once",
     ),
     Mutation(
@@ -394,8 +403,8 @@ MUTATIONS = [
     Mutation(
         "change-set composition skips the boundary check",
         DIFF,
-        "                Some(state) if state.1 != before => {\n                    let what",
-        "                Some(state) if false && state.1 != before => {\n                    let what",
+        "if held != expected {",
+        "if false && held != expected {",
         "composition_rejects_mismatched_boundaries",
     ),
     Mutation(
@@ -908,7 +917,7 @@ MUTATIONS = [
     Mutation(
         "a garbage collection does not wait for writers that have begun (an object loses its history)",
         GC,
-        "        report.temporary_files = self.settle(now)?;",
+        "        report.temporary_files = self.settle(now, true)?;",
         "        report.temporary_files = 0;",
         "repo::gc::tests::an_object_is_never_stored_without_its_history_during_a_collection",
         target="lib",
@@ -965,6 +974,54 @@ MUTATIONS = [
         target="repository",
     ),
     Mutation(
+        "a history asks for the name of a node that a transaction has taken back (it panics)",
+        GRAPH,
+        "            None if state.contains(hu) && state.contains(hv) => {",
+        "            None if state.contains(hu) || state.contains(hv) => {",
+        "tests::a_history_does_not_need_the_name_of_what_a_transaction_has_taken_back",
+        target="lib",
+    ),
+    Mutation(
+        "a load that is stopped leaves its IDs to the branches beside it",
+        BULK,
+        "            return self.transaction(|g| g.fill_in(content));",
+        "            return self.attempt(false, |g| g.fill_in(content));",
+        "cancel::tests::parallel_edges_and_triples_change_as_a_whole_or_not_at_all",
+        target="lib",
+    ),
+    Mutation(
+        "a load that is stopped leaves its IDs in a new graph",
+        BULK,
+        "                    self.0.symbols.restore(mark);",
+        "                    let _ = mark;",
+        "cancel::tests::parallel_edges_and_triples_change_as_a_whole_or_not_at_all",
+        target="lib",
+    ),
+    Mutation(
+        "a batch of attributes asks for a name again to report an error (it can be another one by then)",
+        GRAPH,
+        "                target: node_target(ids[i]),",
+        "                target: node_target(items[i].0.as_ref()),",
+        "a_batch_asks_every_name_once_also_for_an_error",
+        target="attributes",
+    ),
+    Mutation(
+        "a publish replaces the published history by another one if nobody else has moved the ref",
+        REPO,
+        "        if let Some(base) = base {\n            self.check_related(snapshot, base)?;\n",
+        "        if let Some(base) = base.filter(|_| false) {\n            self.check_related(snapshot, base)?;\n",
+        "a_publish_never_replaces_another_history",
+        target="repository",
+    ),
+    Mutation(
+        "a garbage collection does not see what is left of an interrupted creation of the repository",
+        GC,
+        '            if !is_dir && is_temporary(&name.to_string_lossy(), &format!(".{MARKER}.")) {\n',
+        '            if is_dir && is_temporary(&name.to_string_lossy(), &format!(".{MARKER}.")) {\n',
+        "repo::gc::tests::what_is_left_of_an_interrupted_creation_is_deleted",
+        target="lib",
+    ),
+    Mutation(
         "a publish replays what the tip has merged (removed content comes back)",
         REPO,
         "            branches.extend(version.merged.as_deref());\n",
@@ -1013,15 +1070,15 @@ MUTATIONS = [
     Mutation(
         "a back arc moves its origin's component without checking that no arc enters it",
         STRONG,
-        "        if ey.span >= 2 && self.has_outside(rx, false) == Some(false) {",
-        "        if ey.span >= 2 && self.has_outside(rx, false).is_some() {",
+        "        if ey.span >= 2 && self.has_outside(rx, false)? == Some(false) {",
+        "        if ey.span >= 2 && self.has_outside(rx, false)?.is_some() {",
         "only_sources_and_sinks_move_without_a_search",
     ),
     Mutation(
         "a back arc moves its target's component without checking that no arc leaves it",
         STRONG,
-        "        if ex.span >= 2 && self.has_outside(ry, true) == Some(false) {",
-        "        if ex.span >= 2 && self.has_outside(ry, true).is_some() {",
+        "        if ex.span >= 2 && self.has_outside(ry, true)? == Some(false) {",
+        "        if ex.span >= 2 && self.has_outside(ry, true)?.is_some() {",
         "only_sources_and_sinks_move_without_a_search",
     ),
     Mutation(
@@ -1286,8 +1343,8 @@ MUTATIONS = [
     Mutation(
         "the conservative Datalog policy takes a label for deleted that the other label attribute still provides",
         DATALOG_EDB,
-        "before.into_iter().find(|l| !after.contains(l))?;",
-        "before.into_iter().find(|_| after.len() < usize::MAX)?;",
+        "before.into_iter().filter(|l| !after.contains(l)).min()?;",
+        "before.into_iter().filter(|_| after.len() < usize::MAX).min()?;",
         "conservative_rebuilds_follow_the_facts_that_commits_delete",
         target="datalog",
     ),
@@ -1887,6 +1944,35 @@ MUTATIONS = [
         target="sparql",
     ),
     Mutation(
+        "a filter in a group inside an OPTIONAL sees the solutions before it",
+        SPARQL_ALGEBRA,
+        "                let (a, filters) = self.parts(p)?;\n",
+        "                let (a, filters) = match self.parts(p)? {\n"
+        "                    (Op::Filter(fs, a), own) if own.is_empty() => (*a, fs),\n"
+        "                    parts => parts,\n"
+        "                };\n",
+        "a_filter_in_a_group_of_its_own_does_not_see_the_solutions_before_an_optional",
+        target="sparql",
+    ),
+    Mutation(
+        "ORDER BY puts equal values in the order of their texts before it asks the next condition",
+        SPARQL_EVAL,
+        "                let c = if *descending { c.reverse() } else { c };\n",
+        "                let id = |t: &Option<Tid>| t.map(|t| self.store.id(t));\n"
+        "                let c = c.then_with(|| id(x).cmp(&id(y)));\n"
+        "                let c = if *descending { c.reverse() } else { c };\n",
+        "equal_values_leave_the_order_to_the_next_condition",
+        target="sparql",
+    ),
+    Mutation(
+        "MIN and GROUP_CONCAT leave out what is unbound",
+        SPARQL_EVAL,
+        "            AggFunc::Sum | AggFunc::Avg | AggFunc::Min | AggFunc::GroupConcat if errors > 0 => None,\n",
+        "            AggFunc::Sum | AggFunc::Avg if errors > 0 => None,\n",
+        "an_unbound_value_is_a_value_to_an_aggregate",
+        target="sparql",
+    ),
+    Mutation(
         "a new blank node gets the label of one inside a triple term that is a parameter",
         SPARQL_ALGEBRA,
         "            self.store.reserve(t);\n",
@@ -1913,8 +1999,8 @@ MUTATIONS = [
     Mutation(
         "a SPARQL pattern finds a triple term inside another one only if a triple has it as its object",
         SPARQL_STORE,
-        "        if !object {",
-        "        if false && !object {",
+        "        if !object || self.standing.is_some() {",
+        "        if false && !object || self.standing.is_some() {",
         "patterns_match_triple_terms_like_a_search_through_all_triples",
         target="sparql",
     ),
@@ -1925,6 +2011,110 @@ MUTATIONS = [
         "            match Some(term) {",
         "from_equals_the_merge_written_out",
         target="sparql",
+    ),
+    Mutation(
+        "only the first triple of a standing SPARQL pattern sees a change",
+        f"{LIVE_SPARQL}/flow/pattern.rs",
+        "for (k, _) in l.probes.with(&hit.pattern) {",
+        "for (k, _) in l.probes.with(&hit.pattern).filter(|_| i == 0) {",
+        "a_batch_can_change_both_sides_of_a_join",
+        target="standing_sparql",
+    ),
+    Mutation(
+        "a standing SPARQL OPTIONAL counts pairs its filter rejects",
+        f"{LIVE_SPARQL}/flow/join.rs",
+        "if let Some(expr) = condition {",
+        "if let Some(expr) = condition.filter(|_| false) {",
+        "standing_sparql_optional_tracks_passing_matches_only",
+        target="standing_sparql",
+    ),
+    Mutation(
+        "a standing SPARQL MINUS removes solutions sharing no bound variable",
+        f"{LIVE_SPARQL}/flow/join.rs",
+        "if !minus || shared {",
+        "if !minus || shared || true {",
+        "standing_sparql_minus_needs_a_shared_binding",
+        target="standing_sparql",
+    ),
+    Mutation(
+        "a standing SPARQL EXISTS forgets its reads after evaluation",
+        f"{LIVE_SPARQL}/flow.rs",
+        "l.watches.remember(k, self.ev.store, self.w)?;",
+        "let _ = access(self.ev.store).take();",
+        "standing_sparql_exists_remembers_an_unsuccessful_scan",
+        target="standing_sparql",
+    ),
+    Mutation(
+        "a standing SPARQL page follows its end but not its beginning",
+        f"{LIVE_SPARQL}/flow/group.rs",
+        "for cut in [begin, end] {",
+        "for cut in [end] {",
+        "standing_sparql_pages_move_even_when_the_added_row_is_not_on_the_page",
+        target="standing_sparql",
+    ),
+    Mutation(
+        "a standing SPARQL query keeps the order of a superseded plan",
+        f"{LIVE_SPARQL}/flow/pattern.rs",
+        "if Some(&r) != l.plans.get(&key) {",
+        "if false && Some(&r) != l.plans.get(&key) {",
+        "standing_sparql_replans_ties_and_order_sensitive_aggregates",
+        target="standing_sparql",
+    ),
+    Mutation(
+        "a standing SPARQL merge loses a triple when one graph loses it",
+        f"{LIVE_SPARQL}/data.rs",
+        "} else if n == 1 {",
+        "} else if n >= 1 {",
+        "standing_sparql_union_of_from_graphs_counts_a_triple_once",
+        target="standing_sparql",
+    ),
+    Mutation(
+        "a standing SPARQL feed removes a duplicate only once",
+        f"{LIVE_SPARQL}/mod.rs",
+        "*counts.entry(row).or_default() -= 1;",
+        "counts.insert(row, -1);",
+        "standing_sparql_optional_tracks_passing_matches_only",
+        target="standing_sparql",
+    ),
+    Mutation(
+        "standing SPARQL ignores changes of annotations on existing edges",
+        f"{LIVE_SPARQL}/data.rs",
+        "let presence = before.is_some() != after.is_some();",
+        "let presence = before.is_some() != after.is_some(); if !presence { continue; }",
+        "standing_sparql_annotation_changes_do_not_lose_the_assertion",
+        target="standing_sparql",
+    ),
+    Mutation(
+        "a standing SPARQL update does not stop at its work budget",
+        f"{LIVE_SPARQL}/mod.rs",
+        "if self.stats.work > self.limit {",
+        "if false && self.stats.work > self.limit {",
+        "standing_sparql_large_changes_record_an_abandoned_update",
+        target="standing_sparql",
+    ),
+    Mutation(
+        "a standing SPARQL update checks the budget only after a whole EXISTS",
+        f"{LIVE_SPARQL}/data.rs",
+        "if store.matched.saturating_add(store.compared) > self.limit {",
+        "if false && store.matched.saturating_add(store.compared) > self.limit {",
+        "the_budget_stops_a_single_large_exists_before_it_finishes",
+        target="standing_sparql",
+    ),
+    Mutation(
+        "a standing SPARQL query skips a named graph before evaluating its initial VALUES",
+        f"{LIVE_SPARQL}/reads.rs",
+        "Op::Steps(first, _) => requires_triple(first),",
+        "Op::Steps(_, _) => true,",
+        "an_intermediate_limit_precedes_a_miss_in_a_named_graph",
+        target="standing_sparql",
+    ),
+    Mutation(
+        "a standing SPARQL COUNT of a variable includes unbound occurrences",
+        f"{LIVE_SPARQL}/flow/group.rs",
+        "if v[s].is_some() {",
+        "if true || v[s].is_some() {",
+        "a_variable_count_skips_unbound_members_without_reading_the_group",
+        target="standing_sparql",
     ),
     Mutation(
         "a SPARQL update renames blank nodes with attributes (the attributes are lost)",
@@ -1961,16 +2151,16 @@ MUTATIONS = [
     Mutation(
         "a SPARQL update leaves a gap in the numbers of equal blank node structures",
         SPARQL_CHANGE,
-        "            if family.components.len() < family.free.len() {",
-        "            if false && family.components.len() < family.free.len() {",
+        "while let Some(copy) = family.last(from) {",
+        "while let Some(copy) = family.last(from).filter(|_| false) {",
         "random_updates_equal_loading_the_resulting_dataset",
         target="sparql",
     ),
     Mutation(
         "a SPARQL update looks for the copies of a structure by the first blank node, which can be an annotation",
-        SPARQL_CHANGE,
-        "family.nodes.insert(node);",
-        "family.nodes.insert(node.map(|_| 0));",
+        SPARQL_PLACES,
+        "        let entry = [a, b, c, d, copy, node];\n",
+        "        if node > 1 {\n            return;\n        }\n        let entry = [a, b, c, d, copy, node];\n",
         "copies_are_counted_by_the_blank_nodes_that_are_there",
         target="sparql",
     ),
@@ -2244,21 +2434,20 @@ MUTATIONS = [
     Mutation(
         "revert undoes a merged-in commit against the merge base (its branch's earlier commits too)",
         "crates/chronograph-core/src/rewrite.rs",
-        "    let changes = commit_diff(snapshot, meta).inverse();\n",
-        '    let parent = meta.parent.as_deref().expect("not the root");\n'
+        "    let changes = commit_diff(snapshot, meta).inverse();\n    let mut w = snapshot.branch();\n",
         '    let base = crate::version::lowest_common_ancestor(snapshot.meta(), parent).expect("one lineage");\n'
         "    let mut changes = GraphDiff::default();\n"
         '    for m in crate::version::descendant_path(base, meta).expect("a descendant") {\n'
         "        changes = changes.then(&commit_diff(snapshot, m), snapshot.is_directed())?;\n"
         "    }\n"
-        "    let changes = changes.inverse();\n",
+        "    let changes = changes.inverse();\n    let mut w = snapshot.branch();\n",
         "revert_undoes_a_merged_commit_against_its_own_parent",
     ),
     Mutation(
         "a merge does not record the version it merged (merged-in commits cannot be reverted)",
         MERGE,
-        "    g.merging = Some(merging);\n    let merged = commit(&mut g)?;",
-        "    let merged = commit(&mut g)?;",
+        "    g.merging = Some(Merging::new(theirs, own));\n",
+        "    drop(Merging::new(theirs, own));\n",
         "revert_undoes_a_merged_commit_against_its_own_parent",
     ),
     Mutation(
@@ -2304,8 +2493,8 @@ MUTATIONS = [
     Mutation(
         "a merge whose nodes follow from their edges is made again as if they did not",
         "crates/chronograph-core/src/rewrite.rs",
-        "                        let implied = [nodes, made_with].contains(&Nodes::Implied);",
-        "                        let implied = [nodes, nodes].contains(&Nodes::Implied);",
+        "            options.nodes = decisions.rule(at);\n",
+        "",
         "a_merge_is_made_again_with_the_rule_that_made_it",
         target="implied_nodes",
     ),
@@ -2483,6 +2672,376 @@ MUTATIONS = [
         target="lib",
     ),
     Mutation(
+        "a merge that a rule has settled counts as one without changes of its own (what lost comes back)",
+        MERGE,
+        "    let own = if explained && !settled {\n",
+        "    let own = if explained {\n",
+        "later_merges_start_from_a_merge_that_a_rule_has_settled",
+        target="merge_rules",
+    ),
+    Mutation(
+        "a node that a rule keeps loses the edges that the removal took along",
+        RESOLVE,
+        "                if !is_kept(self.stays(u) || self.stays(v)) {\n",
+        "                if !is_kept(false) {\n",
+        "the_side_that_wins_has_what_it_has_made",
+        target="merge_rules",
+    ),
+    Mutation(
+        "a node that a rule brings back has only the edges that the change names",
+        RESOLVE,
+        "            None if is_kept(self.returns(u) || self.returns(v)) => {\n",
+        "            None if is_kept(false) => {\n",
+        "the_side_that_wins_has_what_it_has_made",
+        target="merge_rules",
+    ),
+    Mutation(
+        "an edge that comes without a conflict is lost with one of its attributes",
+        RESOLVE,
+        "                let (_, after) = change.filter(|(before, _)| before.is_none())?;\n",
+        "                let (_, after) = change.filter(|_| !disputed)?;\n",
+        "crossed_merges_give_the_same_in_both_directions",
+        target="merge_rules",
+    ),
+    Mutation(
+        "an edge that stays with its node loses what the merge base had of it",
+        RESOLVE,
+        "                let attrs = if along {\n",
+        "                let attrs = if along && false {\n",
+        "crossed_merges_give_the_same_in_both_directions",
+        target="merge_rules",
+    ),
+    Mutation(
+        "a change set that loses a triple leaves its annotations",
+        "crates/chronograph-core/src/rdf/annotations.rs",
+        "        for (label, attrs) in from.loose().chain(to.loose()).chain(told) {\n",
+        "        for (label, attrs) in from.loose().chain(to.loose()).chain(told).take(0) {\n",
+        "a_change_set_wins_or_loses_a_triple_as_a_whole",
+        target="merge_rules",
+    ),
+    Mutation(
+        "an answer about an edge is overruled by what a merge that is made again had made of it",
+        AGAIN,
+        "        match self.again.answers.current.values.contains(part) {",
+        "        match self.again.answers.current.values.contains(part) && false {",
+        "an_answer_about_an_edge_stands_where_its_end_comes_back_with_it",
+        target="merge_rules",
+    ),
+    Mutation(
+        "an answer brings back what the new base of a merge that is made again has taken away",
+        AGAIN,
+        "            .extend(again.wanted(true).map(|(id, _)| id.clone()));",
+        "            .extend(again.wanted(true).map(|(id, _)| id.clone()).take(0));",
+        "what_a_node_has_lost_does_not_come_back_with_an_answer",
+        target="merge_rules",
+    ),
+    Mutation(
+        "a merge that is made again asks about its conflicts once more",
+        DECIDED,
+        "            if here.is_some_and(|merge| merge.has_had(conflict, tip)) {\n",
+        "            if here.is_some_and(|merge| merge.at == 0 && merge.has_had(conflict, tip)) {\n",
+        "a_merge_is_made_again_with_what_it_has_decided",
+        target="merge_rules",
+    ),
+    Mutation(
+        "an edge that the caller takes away stays for an older decision about its attributes",
+        DECIDED,
+        "        weight.is_some() && self.answers.borrow().refused.get(&part) == weight.as_ref()\n",
+        "        weight.is_some() && self.answers.borrow().refused.get(&part) == weight.as_ref() && false\n",
+        "what_the_caller_takes_away_does_not_stay_for_an_older_decision",
+        target="merge_rules",
+    ),
+    Mutation(
+        "what a merge has decided counts for a conflict with other values",
+        DECIDED,
+        "            ) => (ours, theirs) == (o, t),\n",
+        "            ) => (ours, theirs) == (o, t) || true,\n",
+        "an_answer_counts_more_than_an_older_decision",
+        target="merge_rules",
+    ),
+    Mutation(
+        "what a merge has decided about a node counts for other edges there",
+        DECIDED,
+        "                edges == e && pairs.all(|ends| now.edge(&ends) == then.edge(&ends))\n",
+        "                edges == e && pairs.all(|ends| now.edge(&ends).is_some())\n",
+        "another_use_of_a_node_is_another_conflict",
+        target="merge_rules",
+    ),
+    Mutation(
+        "what a merge has decided does not count for the commits before it",
+        DECIDED,
+        "            if later.any(|merge| merge.knows(conflict, tip)) {\n",
+        "            if later.any(|merge| merge.at == 0 && merge.knows(conflict, tip)) {\n",
+        "a_merge_is_made_again_with_what_it_has_decided",
+        target="merge_rules",
+    ),
+    Mutation(
+        "a merge before another one takes the value that it has rejected itself",
+        DECIDED,
+        "                return Ok(here.map_or(Resolution::Theirs, |merge| merge.outcome(conflict)));\n",
+        "                return Ok(here.map_or(Resolution::Theirs, |_| Resolution::Theirs));\n",
+        "a_merge_goes_on_with_its_own_value_until_a_later_one_decides",
+        target="merge_rules",
+    ),
+    Mutation(
+        "what a merge has decided counts for the commits before it although it had no conflict there",
+        DECIDED,
+        "        self.values.contains(part) || self.absent.contains_key(&part.0)\n",
+        "        self.values.contains(part) || self.absent.contains_key(&part.0) || !part.0.0.is_empty()\n",
+        "a_decision_is_only_about_what_was_in_conflict",
+        target="merge_rules",
+    ),
+    Mutation(
+        "a decision about one node counts for another one that a commit before the merge needs",
+        DECIDED,
+        "            is_there == theirs.has(of) && (is_there || self.absent.contains_key(of))\n",
+        "            is_there == theirs.has(of) && (is_there || !self.absent.is_empty())\n",
+        "a_decision_is_only_about_what_was_in_conflict",
+        target="merge_rules",
+    ),
+    Mutation(
+        "a merge that keeps a node without edges is taken for one where nodes follow from their edges",
+        DECIDED,
+        "            false => !Content::of_snapshot(version).is_alone(id),\n",
+        "            false => version.has_node(id) || true,\n",
+        "a_merge_keeps_what_its_two_versions_do_not_give_any_more",
+        target="merge_rules",
+    ),
+    Mutation(
+        "what the caller has decided against comes with a change of the merge itself",
+        DECIDED,
+        "            w.combine(&own, Theirs::Version(&|| answered.clone()), options)?;\n",
+        "            let _ = answered;\n"
+        "            w.combine(&own, Theirs::Version(&|| merge.made.clone()), options)?;\n",
+        "what_the_caller_has_refused_does_not_come_with_something_else",
+        target="merge_rules",
+    ),
+    Mutation(
+        "a merge that is made again brings back what others have taken back",
+        AGAIN,
+        "        self.has_seen(part, held(&self.other()?, part).as_ref())\n",
+        "        self.has_seen(part, held(&self.other()?, part).as_ref()).map(|_| true)\n",
+        "a_merge_is_made_again_with_what_it_has_decided",
+        target="merge_rules",
+    ),
+    Mutation(
+        "a merge that is made again overrules what the new base has made of its own side",
+        AGAIN,
+        "        held(&Content::of_snapshot(self.tip), part) == held(&self.ours, part)\n",
+        "        held(&Content::of_snapshot(self.tip), part) == held(&self.ours, part) || true\n",
+        "a_merge_made_again_equals_its_definition",
+        target="merge_rules",
+    ),
+    Mutation(
+        "a merge that is made again takes the edges of a node away that its other side has again",
+        AGAIN,
+        "            if self.other()?.has(&of) && !self.before()?.has(&of) && !self.theirs.has(&of) {\n",
+        "            if self.other()?.has(&of) && !self.before()?.has(&of) && self.ours.has(&of) && false {\n",
+        "a_merge_is_made_again_with_what_it_has_decided",
+        target="merge_rules",
+    ),
+    Mutation(
+        "a value that a merge took away comes back with a node that others have made again",
+        AGAIN,
+        "            if self.other()?.has(&of) && !self.before()?.has(&of) && !self.theirs.has(&of) {\n",
+        "            if self.other()?.has(&of) && !self.before()?.has(&of) {\n",
+        "a_value_stays_away_whatever_has_become_of_its_node",
+        target="merge_rules",
+    ),
+    Mutation(
+        "a node comes back with a merge that is made again although nothing speaks for it any more",
+        AGAIN,
+        "            if is_same {\n                return Ok(true);\n",
+        "            if is_same || true {\n                return Ok(true);\n",
+        "a_decision_about_a_node_needs_no_conflict",
+        target="merge_rules",
+    ),
+    Mutation(
+        "an older decision about a node counts more than the answer to a question about the same edges",
+        AGAIN,
+        "        value.is_some() && all.any(|refused| refused.get(part) == value)\n",
+        "        value.is_some() && all.any(|refused| refused.get(part) == value) && false\n",
+        "an_answer_counts_more_than_an_older_decision",
+        target="merge_rules",
+    ),
+    Mutation(
+        "an edge that a merge has kept is lost if the new base has changed it before",
+        AGAIN,
+        "        Ok(self.theirs.has(of) || (!is_brought && self.before()?.has(of)))\n",
+        "        let _ = is_brought;\n        Ok(self.theirs.has(of) || self.before()?.has(of))\n",
+        "a_merge_keeps_what_its_two_versions_do_not_give_any_more",
+        target="merge_rules",
+    ),
+    Mutation(
+        "what a merge has brought back is lost without a question where others have something else",
+        AGAIN,
+        "        let is_merged = self.brought.has(part) || self.places(part).any(is_missing);\n",
+        "        let is_merged = self.brought.has(part) || self.merge.entities(&part.0).any(is_missing);\n",
+        "what_a_merge_has_brought_back_is_in_question_with_another_value",
+        target="merge_rules",
+    ),
+    Mutation(
+        "a node that an answer has kept loses what the merge has decided about its attributes",
+        AGAIN,
+        "        if !has_come && again.is_ours(&part) && again.is_theirs(&part)? {\n",
+        "        if !has_come && again.is_ours(&part) && again.is_theirs(&part)? && false {\n",
+        "a_node_comes_back_as_the_other_side_has_it_now",
+        target="merge_rules",
+    ),
+    Mutation(
+        "a merge that is made again takes an edge away with something new and does not ask",
+        AGAIN,
+        "        if holds && self.is_known(of)? {\n",
+        "        if holds && (self.is_known(of)? || true) {\n",
+        "an_edge_that_a_merge_has_removed_goes_as_it_was",
+        target="merge_rules",
+    ),
+    Mutation(
+        "a merge that is made again forgets the values that neither side had",
+        AGAIN,
+        "                Some(before) => self.own.weight_changes.push((u, v, before, weight)),\n",
+        "                Some(before) => drop((u, v, before, weight)),\n",
+        "a_settled_merge_does_not_bring_back_what_was_taken_back",
+        target="merge_rules",
+    ),
+    Mutation(
+        "a rebase rebuilds every version from the newest one",
+        TRAVEL,
+        "        let made = self.0.get(near).unwrap_or(snapshot).rewind(version);\n",
+        "        let made = snapshot.rewind(version);\n",
+        "merge_base::tests::a_rebase_rebuilds_versions_from_near_ones",
+        target="lib",
+    ),
+    Mutation(
+        "a merge that is made again takes away what it had left alone",
+        AGAIN,
+        "        let decided: BTreeSet<Part> = values.chain(named.cloned()).chain(brought).collect();\n",
+        "        let brought = brought.filter(|_| false);\n"
+        "        let decided: BTreeSet<Part> = values.chain(named.cloned()).chain(brought).collect();\n",
+        "what_a_merge_has_left_alone_stays",
+        target="merge_rules",
+    ),
+    Mutation(
+        "a merge that is made again takes a triple of parts from both sides for one thing",
+        AGAIN,
+        "            if !merge.values.contains(&part) && self.parts(&place, versions).is_some() {\n",
+        "            if false && !merge.values.contains(&part) && self.parts(&place, versions).is_some() {\n",
+        "merge_base::tests::a_triple_put_together_is_made_again_part_by_part",
+        target="lib",
+    ),
+    Mutation(
+        "the edges of an annotation are decided apart from its triple",
+        AGAIN,
+        "            places.extend(changed(&place, &tip, &now).0);\n",
+        "            places.retain(|_| false);\n",
+        "another_annotation_of_a_triple_is_another_conflict",
+        target="merge_rules",
+    ),
+    Mutation(
+        "a merge that has decided about a triple counts as one without a decision after a load",
+        "crates/chronograph-core/src/merge_base.rs",
+        "            merge.explain_statements();\n",
+        "",
+        "a_merge_about_a_triple_counts_the_same_after_a_load",
+        target="merge_rules",
+    ),
+    Mutation(
+        "a settled merge does not know that it is one without a conflict by the other rule for nodes",
+        MERGE,
+        "    } else if settled || also.is_some() {\n",
+        "    } else if also.is_some() {\n",
+        "merge_base::tests::a_settled_merge_is_known_as_the_one_that_the_other_rule_makes",
+        target="lib",
+    ),
+    Mutation(
+        "a merge by the other rule for nodes is made again as if somebody had decided about them",
+        DECIDED,
+        "        Some(merge.by_rule.as_deref().unwrap_or(merge))\n",
+        "        Some(merge)\n",
+        "a_merge_is_made_again_by_its_own_rule",
+        target="merge_rules",
+    ),
+    Mutation(
+        "a merge that a rebase makes again takes copies of what the other side knows for its news",
+        "crates/chronograph-core/src/merge_base.rs",
+        "        sides.leave_out(copies);\n",
+        "        drop(copies);\n",
+        "copies_of_commits_that_the_other_side_knows_are_no_news",
+        target="rewrite",
+    ),
+    Mutation(
+        "a merge that is made again decides about a triple whose annotations have changed",
+        "crates/chronograph-core/src/rdf/annotations.rs",
+        "        Some((_, edits)) => edits.is_empty(),\n",
+        "        Some((_, _)) => a.record(edge) == b.record(edge),\n",
+        "another_annotation_of_a_triple_is_another_conflict",
+        target="merge_rules",
+    ),
+    Mutation(
+        "an edge that a crossed merge brings back has only a part of its attributes",
+        RESOLVE,
+        "                let along = (is_wanted || self.stays(u) || self.stays(v))\n",
+        "                let along = (self.stays(u) || self.stays(v))\n",
+        "what_a_crossed_merge_brings_back_is_whole",
+        target="merge_rules",
+    ),
+    Mutation(
+        "the order of the parameters makes another query",
+        "crates/chronograph-core/src/sparql/standing/mod.rs",
+        "            && self.variables() == other.variables()\n",
+        "            && self.options == other.options\n",
+        "changes_compare_the_parameters_and_not_their_order",
+        target="standing_sparql",
+    ),
+    Mutation(
+        "a change set brings back an edge whose weight it does not know",
+        RESOLVE,
+        "                    if now.weight(&ends).is_none() && !changes.weights.contains_key(&ends) {\n",
+        "                    if now.weight(&ends).is_some() && !changes.weights.contains_key(&ends) {\n",
+        "a_change_set_brings_back_what_it_knows",
+        target="merge_rules",
+    ),
+    Mutation(
+        "a node that a parallel edge keeps in use is a missing end as well",
+        MERGE,
+        "                    |n: &str| self.lineage.multi && ours.is_some() && self.find(n).is_some();\n",
+        "                    |n: &str| self.lineage.multi && ours.is_none() && self.find(n).is_some();\n",
+        "the_side_that_wins_has_what_it_has_made",
+        target="merge_rules",
+    ),
+    Mutation(
+        "a ref moves to what a replay has made, and no check has seen it",
+        REPO,
+        "            if !checked.as_ref().is_some_and(|c| c.same_version(&snap)) {\n",
+        "            if checked.is_none() {\n",
+        "a_check_sees_every_version_that_a_ref_gets",
+        target="merge_rules",
+    ),
+    Mutation(
+        "the first of two equal rows is the one that goes from a history",
+        SPANS,
+        '            let span = open.and_then(Vec::pop).expect("a row that goes was there");\n',
+        '            let span = open.map(|open| open.remove(0)).expect("a row that goes was there");\n',
+        "a_history_has_the_rows_of_every_version",
+        target="query_history",
+    ),
+    Mutation(
+        "the history of a query begins before the version that it shall begin with",
+        SPANS,
+        "        if first.is_some_and(|first| Arc::ptr_eq(first, version)) {\n",
+        "        if first.is_some_and(|first| Arc::ptr_eq(first, version)) && line.len() > 3 {\n",
+        "a_history_has_the_rows_of_every_version",
+        target="query_history",
+    ),
+    Mutation(
+        "the arrays of the arcs into the nodes have the costs of those out of them",
+        "crates/chronograph-core/src/algorithms/real.rs",
+        "    if !incoming || !g.directed {\n        return Ok(values);\n",
+        "    if incoming || !g.directed {\n        return Ok(values);\n",
+        "every_entry_of_the_adjacency_has_the_cost_of_its_arc",
+        target="real_weights",
+    ),
+    Mutation(
         "an edge whose removal is in conflict takes its nodes with it",
         MERGE,
         "            let goes = lost.is_empty() && !disputed.contains(&key(u, v));\n",
@@ -2506,6 +3065,102 @@ MUTATIONS = [
         "                Some(self.value::<EdgeAttrs>(one, edge, &super::Known::Sides))\n",
         "both_sides_of_crossed_merges_start_from_what_they_have_merged",
         target="implied_nodes",
+    ),
+    Mutation(
+        "a node in a list is lost if the statement about the list cannot be said in RDF (JSON-LD)",
+        f"{JSONLD}/to_rdf.rs",
+        "                Item::List(items) => self.embedded(items, graph)?,",
+        "                Item::List(_) => {}",
+        "nodes_and_graphs_are_kept_whatever_they_stand_in",
+        target="jsonld",
+    ),
+    Mutation(
+        "a carriage return that an entity stands for becomes a line feed (RDF/XML)",
+        RDF_XML,
+        "        if c != '\\r' || !self.is_in_document() {",
+        "        if c != '\\r' {",
+        "rdf::tests::line_ends_are_normalized_in_the_document_and_not_in_entities",
+        target="lib",
+    ),
+    Mutation(
+        "JSON-LD writes a 21-digit integer as a double",
+        f"{JSONLD}/to_rdf.rs",
+        "if places > 21 || places < significant.len()",
+        "if places >= 21 || places < significant.len()",
+        "decimal_tokens_become_integers_until_the_exact_boundary",
+        target="jsonld",
+    ),
+    Mutation(
+        "JSON-LD sorts JSON literal keys by Unicode scalar instead of UTF-16",
+        f"{JSONLD}/json.rs",
+        "a.0.encode_utf16().cmp(b.0.encode_utf16())",
+        "a.0.cmp(b.0)",
+        "json_literals_use_utf16_order_and_ecmascript_numbers",
+        target="jsonld",
+    ),
+    Mutation(
+        "JSON-LD assigns an anonymous node a label that occurs later",
+        f"{JSONLD}/to_rdf.rs",
+        "if !self.labels.contains(name.as_str())",
+        "if true",
+        "generated_labels_do_not_capture_later_references",
+        target="jsonld",
+    ),
+    Mutation(
+        "JSON-LD reverses a twice-reversed property",
+        f"{JSONLD}/expand.rs",
+        "prop.reverse = !prop.reverse;",
+        "prop.reverse = true;",
+        "reverse_and_double_reverse_stay_in_the_named_graph",
+        target="jsonld",
+    ),
+    Mutation(
+        "JSON-LD folds a list with a shared cell",
+        f"{JSONLD}/from_rdf.rs",
+        ".and_modify(|v| *v = None)",
+        ".and_modify(|v| *v = Some(q))",
+        "the_writer_keeps_shared_cells_and_self_references_explicit",
+        target="jsonld",
+    ),
+    Mutation(
+        "RDF/XML entity expansion ignores the document budget (quadratic blowup)",
+        RDF_XML,
+        "        self.remaining_expansion -= val.len();\n",
+        "        let _ = val.len();\n",
+        "rdf::tests::entity_expansion_stops_billion_laughs_and_quadratic_blowup",
+        target="lib",
+    ),
+    Mutation(
+        "duplicate rdf:ID values under the same base are accepted",
+        RDF_RDFXML,
+        "        if !self.seen_ids.insert(iri.as_arc().clone()) {\n",
+        "        if false && !self.seen_ids.insert(iri.as_arc().clone()) {\n",
+        "rdf::tests::rdf_id_uniqueness_is_checked_per_resolved_base",
+        target="lib",
+    ),
+    Mutation(
+        "an anonymous blank node in RDF/XML takes a label used by rdf:nodeID further on",
+        RDF_RDFXML,
+        "            collect_g_numbers(self.text, &mut set);\n",
+        "",
+        "rdf::tests::rdfxml_generated_labels_avoid_document_and_entity_node_ids",
+        target="lib",
+    ),
+    Mutation(
+        "carriage returns in RDF/XML text are written unescaped (normalized to line feeds)",
+        RDF_XML,
+        "            '>' => out.push_str(\"&gt;\"),\n            '\\r' => out.push_str(\"&#xD;\"),\n",
+        "            '>' => out.push_str(\"&gt;\"),\n            '\\r' => out.push('\\r'),\n",
+        "rdf::tests::rdfxml_preserves_whitespace_and_canonical_xml_literals",
+        target="lib",
+    ),
+    Mutation(
+        'its:dir sets a base direction in RDF/XML without rdf:version="1.2"',
+        RDF_RDFXML,
+        "        matches!(self, RdfVersion::V12Basic | RdfVersion::V12)\n",
+        "        true\n",
+        "rdf::tests::rdf12_xml_constructs_follow_version_scoping",
+        target="lib",
     ),
 ]
 
@@ -2645,6 +3300,8 @@ def run_mutants(runner: verify.Runner, env: dict[str, str], tmp: Path, chosen: S
     runner.extra["selected"] = f"{len(chosen)} of {len(MUTATIONS)}"
     # Nobody debugs these programs, and hardly anything is built twice.
     env = dict(env, CARGO_TARGET_DIR=str(tmp / "target"), CARGO_INCREMENTAL="0", CARGO_PROFILE_DEV_DEBUG="0")
+    # A frame has room for every body of its function, too much for the tests of deep nesting on a small stack.
+    env["CHRONOGRAPH_TEST_STACK_KIB"] = str(16 << 10)
     env.pop(SWITCH, None)
     mutations: dict[int, Mutation] = {}
     originals: dict[str, str] = {}

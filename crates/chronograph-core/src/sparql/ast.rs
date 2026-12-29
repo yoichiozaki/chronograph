@@ -493,7 +493,6 @@ pub(crate) struct Operation {
 pub(crate) enum UpdateOp {
     InsertData(Vec<QuadPattern>),
     DeleteData(Vec<QuadPattern>),
-    DeleteWhere(Vec<QuadPattern>),
     Modify {
         with: Option<Iri>,
         delete: Vec<QuadPattern>,

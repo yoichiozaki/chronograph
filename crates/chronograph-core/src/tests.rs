@@ -1518,6 +1518,157 @@ fn intern_elsewhere(s: &Snapshot, n: usize) {
 }
 
 #[test]
+fn static_work_grows_with_isolates_even_without_edges() {
+    use crate::graph::work::{BUCKET_VIEWS, HANDLE_SLOTS, INDEX_SLOTS, SORTED_NODE_LISTS, take};
+
+    let mut g = Graph::undirected();
+    g.add_node("root").unwrap();
+    let root = g.commit("");
+    // Leave a gap so the dense arrays and the node scans have different sizes.
+    root.branch().add_nodes(["x", "y", "z"]).unwrap();
+    for (start, n) in [(1, 1), (1, 2), (2, 64)] {
+        g.add_nodes((start..n).rev().map(|i| format!("i{i}")))
+            .unwrap();
+        let s = g.commit("");
+        let bound = if n == 1 { 1 } else { n + 3 };
+        take(&BUCKET_VIEWS);
+        assert!(minimum_spanning_forest(&s).unwrap().is_empty());
+        assert_eq!((take(&BUCKET_VIEWS), take(&HANDLE_SLOTS)), (n, bound));
+        assert!(dominator_tree(&s, "root").unwrap().is_empty());
+        assert_eq!((take(&BUCKET_VIEWS), take(&HANDLE_SLOTS)), (1, bound));
+
+        take(&SORTED_NODE_LISTS);
+        take(&INDEX_SLOTS);
+        let pr = pagerank(&s, PageRankOptions::new()).unwrap();
+        assert_eq!((pr.iterations(), pr.scores().len()), (1, n));
+        assert_eq!((take(&SORTED_NODE_LISTS), take(&INDEX_SLOTS)), (1, bound));
+        let lp = label_propagation(&s, 10);
+        assert_eq!((lp.iterations(), lp.labels().len()), (1, n));
+        assert_eq!((take(&SORTED_NODE_LISTS), take(&INDEX_SLOTS)), (1, bound));
+    }
+}
+
+#[test]
+fn warm_ranks_still_order_shuffled_isolates_on_each_build() {
+    use crate::graph::work::{RANK_COMPARISONS, RANK_SLOTS, take};
+    for mut g in [Graph::directed(), Graph::undirected()] {
+        let mut ids: Vec<_> = shuffled(&mut 42, 64)
+            .into_iter()
+            .map(|i| format!("z{i}"))
+            .collect();
+        g.add_nodes(&ids).unwrap();
+        let s = g.commit("");
+        let mut sibling = s.branch();
+        sibling.add_nodes((0..4096).map(|i| i.to_string())).unwrap();
+        let larger = sibling.commit("");
+        assert_eq!(larger.tie_ranks(true).unwrap().len(), 4096 + ids.len());
+        ids.sort();
+        let names = s.names();
+        assert!(s.nodes_by_id().iter().map(|&h| names.get(h)).eq(&ids));
+        take(&RANK_SLOTS);
+        for _ in 0..2 {
+            take(&RANK_COMPARISONS);
+            if s.is_directed() {
+                assert_eq!(strong_components(&s).unwrap().component_count(), ids.len());
+            } else {
+                assert_eq!(core_numbers(&s).unwrap().degeneracy(), 0);
+            }
+            assert!(take(&RANK_COMPARISONS) > ids.len());
+            assert_eq!(take(&RANK_SLOTS), 0);
+        }
+    }
+}
+
+#[test]
+fn encoding_searches_for_both_endpoints_but_digest_uses_names() {
+    use crate::graph::work::{ENDPOINT_SEARCHES, take};
+    for n in [4, 64] {
+        let mut g = Graph::directed();
+        let ids: Vec<_> = (0..n).map(|i| i.to_string()).collect();
+        g.add_nodes(&ids).unwrap();
+        g.add_edges(ids.iter().flat_map(|u| ids.iter().map(move |v| (u, v, 1))))
+            .unwrap();
+        let s = g.commit("");
+        take(&ENDPOINT_SEARCHES);
+        let bytes = s.to_bytes();
+        assert_eq!(take(&ENDPOINT_SEARCHES), 2 * n * n);
+        let decoded = Snapshot::from_bytes(&bytes).unwrap();
+        assert_eq!(decoded.edges(), s.edges());
+        assert_eq!(decoded.content_digest(), s.content_digest());
+        assert_eq!(take(&ENDPOINT_SEARCHES), 0);
+        assert_eq!(decoded.to_bytes(), bytes);
+    }
+}
+
+#[test]
+fn add_edges_reports_the_first_duplicate_or_missing_endpoint() {
+    for (mut g, v) in [(Graph::directed(), "a"), (Graph::undirected(), "b")] {
+        g.add_nodes(["a", "b"]).unwrap();
+        let edge = ("a", v, 1);
+        let reverse = (v, "a", 1);
+        let missing = ("a", "gone", 1);
+        assert_eq!(
+            g.add_edges([edge, reverse, missing]),
+            Err(Error::DuplicateEdge(v.into(), "a".into()))
+        );
+        assert_eq!(
+            g.add_edges([missing, edge, reverse]),
+            Err(Error::NodeNotFound("gone".into()))
+        );
+        assert_eq!(g.edge_count(), 0);
+    }
+}
+
+#[test]
+fn removing_the_last_arc_replaces_both_buckets_with_shared_empty_arrays() {
+    let mut g = Graph::directed();
+    g.add_nodes(["a", "b"]).unwrap();
+    g.add_edge("a", "b", 1).unwrap();
+    let mut w = g.commit("").branch();
+    w.remove_edge("a", "b").unwrap();
+    let stats = w.storage_stats();
+    assert_eq!(
+        (stats.buckets_rebuilt, stats.bucket_entries_written),
+        (2, 0)
+    );
+    let s = w.commit("");
+    assert!(
+        s.state()
+            .entry(handle(&s, "a"))
+            .unwrap()
+            .out
+            .is_shared_empty()
+    );
+    assert!(
+        s.state()
+            .entry(handle(&s, "b"))
+            .unwrap()
+            .inc
+            .is_shared_empty()
+    );
+}
+
+#[test]
+fn loops_count_once_for_triangle_orientation_but_not_for_clustering() {
+    for (node, entries, scans) in [(None, 4, 4), (Some("a"), 5, 5), (Some("c"), 5, 6)] {
+        let mut g = Graph::undirected();
+        g.add_nodes(["a", "b", "c"]).unwrap();
+        g.add_edges([("a", "b", 1), ("b", "c", 1)]).unwrap();
+        if let Some(id) = node {
+            g.add_edge(id, id, 1).unwrap();
+        }
+        let s = g.commit("");
+        assert_eq!(connectivity(&s).unwrap().stats().scanned_edges, entries);
+        let t = triangles(&s).unwrap();
+        assert_eq!(t.stats().scanned_edges, scans);
+        assert_eq!(t.triangle_count(), 0);
+        g.add_edge("a", "c", 1).unwrap();
+        let closed = triangles(&g.commit("")).unwrap();
+        assert_eq!(closed.clustering(node.unwrap_or("a")).unwrap(), 1.0);
+    }
+}
+
+#[test]
 fn ordering_neighbors_ranks_no_handles_that_other_branches_interned() {
     use crate::graph::work::{RANK_SLOTS, take};
     let mut g = Graph::directed();
@@ -1559,6 +1710,53 @@ fn a_small_branch_with_a_late_id_ranks_and_indexes_its_own_nodes_only() {
     let full = Snapshot::from_bytes(&s.to_bytes()).unwrap();
     algorithms::compressed_adjacency(&full);
     assert_eq!((take(&RANK_SLOTS), take(&INDEX_SLOTS)), (3, 3));
+}
+
+#[test]
+fn hashing_an_empty_graph_takes_no_time_for_the_iterations() {
+    use crate::algorithms::{weisfeiler_lehman_graph_hash, weisfeiler_lehman_subgraph_hashes};
+    let hashes = |iterations| {
+        let s = Graph::directed().commit("empty");
+        let graph = weisfeiler_lehman_graph_hash(&s, iterations, 16, false, None).unwrap();
+        let nodes = weisfeiler_lehman_subgraph_hashes(&s, iterations, 16, false, None, false);
+        (graph, nodes.unwrap().len())
+    };
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::spawn(move || send.send(hashes(usize::MAX)));
+    let many = receive.recv_timeout(std::time::Duration::from_secs(60));
+    assert_eq!(many, Ok(hashes(1)));
+}
+
+#[test]
+fn the_index_by_handle_has_at_most_16_slots_per_node_and_edge() {
+    use crate::algorithms::frozen::HandleIndex;
+    for (edges, bound, array) in [(0, 16, true), (0, 17, false), (0, 31, false), (1, 32, true)] {
+        match HandleIndex::new(&[15], edges, bound) {
+            HandleIndex::Array(slots) => assert_eq!((array, slots.len()), (true, bound)),
+            HandleIndex::Sorted(nodes) => assert_eq!((array, nodes.len()), (false, 1)),
+        }
+    }
+}
+
+#[test]
+fn a_weighted_shortest_path_builds_no_view_but_labels_every_handle() {
+    let mut g = Graph::directed();
+    g.add_node("a").unwrap();
+    let base = g.commit("one node");
+    intern_elsewhere(&base, 300);
+    let mut w = base.branch();
+    w.add_node("b").unwrap();
+    w.add_edges([("a", "b", 1)]).unwrap();
+    let s = w.commit("a sparse branch");
+    assert_eq!(
+        shortest_path(&s, "a", "b").unwrap(),
+        Some(vec!["a".into(), "b".into()])
+    );
+    assert!(s.frozen_if_built().is_none());
+    let labels = algo::dijkstra_dense(&s, 0, None, false, false, &mut Default::default());
+    assert_eq!((s.node_count(), labels.unwrap().len()), (2, 302));
+    algorithms::shortest_path_length(&s, "a", "b", true).unwrap();
+    assert_eq!(s.frozen_if_built().unwrap().n(), 2);
 }
 
 /// Results on a version that uses few of the handles below its bound equal those on a compacted
@@ -1842,6 +2040,29 @@ fn a_failed_transaction_takes_back_a_filled_version() {
     let s = w.commit("loaded");
     assert_eq!((s.nodes().len(), s.state().bound, symbols.len()), (2, 2, 2));
     assert_eq!(diff(&empty, &s).unwrap().len(), 4);
+}
+
+#[test]
+fn a_history_does_not_need_the_name_of_what_a_transaction_has_taken_back() {
+    let mut g = Graph::undirected();
+    g.add_nodes(["u", "v"]).unwrap();
+    g.add_edge("u", "v", 3).unwrap();
+    let s = g.commit("");
+    let symbols = &s.inner.lineage.symbols;
+    // A reader has looked the handle up while the transaction ran, and goes on when that has failed.
+    let mut looked_up = None;
+    let failed = s.branch().transaction(|g| {
+        g.add_node("tmp")?;
+        looked_up = symbols.lookup("tmp");
+        g.add_node("u")
+    });
+    assert_eq!(failed, Err(Error::NodeExists("u".into())));
+    let (u, tmp) = (symbols.lookup("u").unwrap(), looked_up.unwrap());
+    assert_eq!(symbols.lookup("tmp"), None);
+    for (a, b) in [(u, tmp), (tmp, u), (tmp, tmp)] {
+        assert_eq!(s.history_of_edge(a, b), []);
+    }
+    assert_eq!(s.edge_history("v", "u").len(), 1);
 }
 
 #[test]
@@ -3986,7 +4207,7 @@ fn components_with_several_nodes_move_as_sources_and_sinks() {
             s.relabelled_components,
             s.merged_components
         ),
-        (2, 4, 0),
+        (2, 3, 0),
         "{s:?}"
     );
     assert_eq!(moved.components(), strongly_connected_components(&target));
@@ -4040,6 +4261,31 @@ fn core_numbers_keep_a_valid_k_order_across_updates() {
         incremental > 300 && candidates > 100 && promoted > 50 && demoted > 50,
         "{totals:?}"
     );
+}
+
+#[test]
+fn a_move_inside_a_level_copies_it_only_if_its_ends_change() {
+    // Both edges leave every node at core 1. a - c takes a, the first node of the level, from its
+    // place; b - c moves nothing.
+    let mut g = Graph::undirected();
+    g.add_nodes(["a", "b", "c", "d"]).unwrap();
+    g.add_edges([("a", "b", 1), ("c", "d", 1)]).unwrap();
+    let base = g.commit("two edges");
+    let index = CoreNumbers::build(&base).unwrap();
+    for (x, shared, copied) in [("a", false, 4), ("b", true, 2)] {
+        let mut w = base.branch();
+        w.add_edge(x, "c", 1).unwrap();
+        let target = w.commit("joined");
+        let moved = index.at(&target).unwrap();
+        let s = moved.stats();
+        assert_eq!((s.mode, s.promoted), (UpdateMode::Incremental, 0), "{s:?}");
+        assert_eq!(s.copied_blocks, copied, "{x}");
+        assert_eq!(moved.shares_levels_with(&index), shared, "{x}");
+        moved.check_invariants().unwrap();
+        let fresh = CoreNumbers::build(&target).unwrap();
+        assert_eq!(moved.core_numbers(), fresh.core_numbers());
+        assert_eq!(moved.core_numbers(), index.core_numbers());
+    }
 }
 
 #[test]
@@ -4329,4 +4575,130 @@ fn changes_of_a_validation_read_little_of_many_results() {
             assert!(read <= 300, "read {read} of 5,000 results");
         }
     }
+}
+
+#[test]
+fn depth_first_searches_open_each_neighbor_list_once() {
+    use crate::graph::work::{BLOCKS_COMPARED, BUCKET_VIEWS, take};
+    // From the first degree at which lists are chunked.
+    for n in [65usize, 130, 260] {
+        let ids: Vec<String> = (0..n).map(|i| format!("{i:03}")).collect();
+        for directed in [true, false] {
+            let mut g = Graph::new(directed);
+            g.add_nodes(&ids).unwrap();
+            let pairs = (0..n).flat_map(|i| (if directed { 0 } else { i }..n).map(move |j| (i, j)));
+            g.add_edges(pairs.map(|(i, j)| (&ids[i], &ids[j], 1)))
+                .unwrap();
+            let s = g.commit("complete");
+            assert_eq!(s.out_degree(&ids[0]), Ok(n));
+            take(&BLOCKS_COMPARED);
+            assert!(s.state().out(0).get(64).is_some());
+            assert!(take(&BLOCKS_COMPARED) > 0, "a position is searched for");
+            let check = |name: &str, run: &dyn Fn()| {
+                take(&BUCKET_VIEWS);
+                run();
+                let work = (take(&BLOCKS_COMPARED), take(&BUCKET_VIEWS));
+                assert!(
+                    work.0 == 0 && work.1 <= 4 * n,
+                    "{name}, {n} nodes, directed: {directed}: (blocks compared, lists opened) = {work:?}"
+                );
+            };
+            check("dfs", &|| assert_eq!(dfs(&s, &ids[0]).unwrap().len(), n));
+            check("strongly_connected_components", &|| {
+                assert_eq!(strongly_connected_components(&s).len(), 1);
+            });
+            check("dominator_tree", &|| {
+                assert_eq!(dominator_tree(&s, &ids[0]).unwrap().len(), n - 1);
+            });
+            check("Dominators", &|| {
+                assert_eq!(Dominators::build(&s, &ids[0]).unwrap().tree().len(), n - 1);
+            });
+            if directed {
+                check("StrongComponents", &|| {
+                    let index = StrongComponents::build(&s).unwrap();
+                    assert_eq!(index.component_count(), 1);
+                });
+            } else {
+                check("bridges", &|| assert!(bridges(&s).unwrap().is_empty()));
+                check("articulation_points", &|| {
+                    assert!(articulation_points(&s).unwrap().is_empty());
+                });
+            }
+        }
+    }
+}
+
+#[test]
+fn extracting_a_cycle_examines_each_arc_at_most_once() {
+    use crate::graph::work::{CYCLE_PROBES, take};
+    // Each node of a cycle has all the `k` nodes before the cycle as its first predecessors.
+    for k in [2usize, 20, 80] {
+        let before: Vec<String> = (0..k).map(|i| format!("a{i:02}")).collect();
+        let cycle: Vec<String> = (0..k).map(|i| format!("x{i:02}")).collect();
+        let mut g = Graph::directed();
+        g.add_nodes(before.iter().chain(&cycle)).unwrap();
+        g.add_edges(
+            before
+                .iter()
+                .flat_map(|u| cycle.iter().map(move |v| (u, v, 1))),
+        )
+        .unwrap();
+        g.add_edges((0..k).map(|i| (&cycle[i], &cycle[(i + 1) % k], 1)))
+            .unwrap();
+        let s = g.commit("a cycle behind a complete bipartite graph");
+        take(&CYCLE_PROBES);
+        let Err(Error::NotAcyclic { cycle: found }) = topological_sort(&s) else {
+            panic!("the graph has a cycle");
+        };
+        assert_eq!(found.len(), k + 1);
+        // All arcs, and so not `O(n)`: see "Topological order" in `docs/algorithms.md`.
+        assert_eq!(take(&CYCLE_PROBES), k * (k + 1));
+        assert_eq!(s.edge_count(), k * (k + 1));
+    }
+}
+
+#[test]
+fn attributed_content_diff_has_logarithmic_bucket_cost_per_edge() {
+    use crate::graph::work::{ATTRIBUTE_MAPS_COMPARED as COMPARED, take};
+    for n in [9usize, 33, 65] {
+        let mut g = Graph::directed();
+        let ids: Vec<_> = (0..n).map(|i| i.to_string()).collect();
+        g.add_nodes(ids.iter().map(String::as_str)).unwrap();
+        for u in &ids {
+            for v in &ids {
+                g.add_edge(u, v, 1).unwrap();
+                g.set_edge_attr(u, v, "a", 0).unwrap();
+            }
+        }
+        let s = g.commit("");
+        let t = Snapshot::from_bytes(&s.to_bytes()).unwrap();
+        take(&COMPARED);
+        assert!(diff_by_content(&s, &t).unwrap().is_empty());
+        let per_edge = n.ilog2() as usize + 2;
+        assert!(take(&COMPARED) <= 2 * n * n * per_edge);
+    }
+}
+
+#[test]
+fn a_path_across_a_history_cut_visits_every_commit_after_the_cut() {
+    use crate::graph::work::{PATH_ENTRIES, take};
+    let mut g = Graph::directed();
+    g.add_node("s").unwrap();
+    let mut base = g.commit("node");
+    for _ in 0..64 {
+        base = g.commit("before the cut");
+    }
+    let mut w = base.without_history().branch();
+    let mut target = base.clone();
+    for _ in 0..64 {
+        target = w.commit("after the cut");
+    }
+    assert_eq!((base.depth(), target.depth()), (64, 64));
+    let index = ShortestPaths::build(&base, "s").unwrap();
+    take(&PATH_ENTRIES);
+    let moved = index.at(&target).unwrap();
+    assert_eq!(take(&PATH_ENTRIES), 64);
+    let s = moved.stats();
+    assert_eq!((s.version_steps, s.changed_edges), (64, 0));
+    assert_eq!(moved.distances(), index.distances());
 }

@@ -40,8 +40,9 @@
 //! would have the value of the one that has them all. So it is enough to look at what one of them
 //! lacks.
 //!
-//! A merge that is not explained counts as a commit that can have changed everything. Merges are
-//! seldom like that unless something else has written them to a repository.
+//! A merge that is not explained counts as a commit that can have changed everything. Merges are like
+//! that if a rule has settled a conflict in them ([`crate::MergeOptions`]), or if something else has
+//! written them to a repository, and seldom otherwise.
 //!
 //! # Nodes that follow from their edges
 //!
@@ -77,7 +78,7 @@ use crate::rdf::annotations::{self, Place, Reader, Settled};
 use crate::symbols::{Handle, NamesView};
 use crate::version::{
     CommitDelta, Meeting, Own, ParallelKey, VersionMeta, best_common, descendant_path,
-    is_descendant, paths_between, straight,
+    is_descendant, line_beyond, paths_between, straight,
 };
 
 /// Pairs of versions that are compared at most to find the base of one element. More would take that
@@ -389,11 +390,31 @@ impl Incoming {
     }
 }
 
+/// The other history of a merge that is made again on another version.
+#[derive(Clone, Copy)]
+pub(crate) struct First<'a> {
+    /// The version that it was made on first.
+    pub(crate) parent: &'a Arc<VersionMeta>,
+    /// How many commits up to there have been made again as well. Each of them has a copy on the line of
+    /// parents that leads to the version that the merge is made on now.
+    pub(crate) commits: usize,
+}
+
+impl First<'_> {
+    /// The copies that lead to `tip` of those commits that `other` contains.
+    fn copies(&self, tip: &Arc<VersionMeta>, other: &Arc<VersionMeta>) -> Result<HashSet<u64>> {
+        let news = line_beyond(other, self.parent)?.len();
+        let line = std::iter::successors(Some(tip), |version| version.parent.as_ref());
+        let known = line.take(self.commits).skip(news);
+        Ok(known.map(|version| version.seq).collect())
+    }
+}
+
 /// What a merge of `theirs` into `ours` applies.
 ///
-/// A merge that is made again on another version has a second history on this side: `also` is the
-/// version it was made on first. The commits up to there were made again as well, so what they had
-/// seen of `theirs` counts as known.
+/// A merge that is made again on another version has a second history on this side, `also`. The commits
+/// up to there were made again as well, so what they had seen of `theirs` counts as known. And what
+/// `theirs` has seen of them is known there: their copies are no changes that `theirs` lacks.
 ///
 /// Where nodes follow from their edges (`rule`), it leaves out those of `theirs` that only come if an
 /// edge or an attribute of theirs does.
@@ -401,7 +422,7 @@ impl Incoming {
 /// `UnrelatedLineage` without a common ancestor.
 pub(crate) fn incoming(
     ours: &Snapshot,
-    also: Option<&Arc<VersionMeta>>,
+    also: Option<First<'_>>,
     theirs: &Snapshot,
     rule: crate::Nodes,
 ) -> Result<Incoming> {
@@ -453,9 +474,10 @@ pub(crate) fn incoming(
     {
         return Ok(since(base, &path, true));
     }
-    let heads: Vec<_> = [Some(mine), also].into_iter().flatten().collect();
-    let sides = Split::new(&heads, other);
-    let plain = also.is_none() || {
+    let heads = [Some(mine), also.map(|first| first.parent)].into_iter();
+    let heads: Vec<_> = heads.flatten().collect();
+    let mut sides = Split::new(&heads, other);
+    let mut plain = also.is_none() || {
         let best = best_common(&[mine], other);
         let same = |v: &&Arc<VersionMeta>| sides.best.iter().any(|w| Arc::ptr_eq(v, w));
         best.len() == sides.best.len() && best.iter().all(same)
@@ -469,6 +491,11 @@ pub(crate) fn incoming(
         }
         _ => {}
     }
+    if let Some(first) = also {
+        let copies = first.copies(mine, other)?;
+        plain &= copies.is_empty();
+        sides.leave_out(copies);
+    }
     let one = sides.best.len() == 1;
     let mut merge = ByElement::new(ours, theirs, sides, plain);
     let (nodes, apart) = if implied {
@@ -481,6 +508,9 @@ pub(crate) fn incoming(
     let known = if annotated {
         merge.statements()?
     } else {
+        if ours.is_multigraph() && ours.is_directed() {
+            merge.explain_statements();
+        }
         Vec::new()
     };
     let (edge_attrs, open) = merge.settle_edges(&known)?;
@@ -540,8 +570,12 @@ struct Changed {
 }
 
 impl Changed {
-    fn read(&mut self, commits: &[&Arc<VersionMeta>]) {
+    /// Reads those `commits` that have not been read yet, without those with the numbers `left_out`.
+    fn read(&mut self, commits: &[&Arc<VersionMeta>], left_out: &HashSet<u64>) {
         for version in &commits[self.read..] {
+            if left_out.contains(&version.seq) {
+                continue;
+            }
             if version.merged.is_some() {
                 self.anything |= !version.explained;
                 self.nodes.extend(version.delta.own_nodes());
@@ -570,6 +604,8 @@ struct Split<'a> {
     best: Rc<[&'a Arc<VersionMeta>]>,
     walk: Meeting<'a>,
     changed: [Changed; 2],
+    /// The numbers of commits that do not count although only one side contains them.
+    left_out: HashSet<u64>,
     /// The commits of each side, for statements.
     trails: [Trail<'a>; 2],
 }
@@ -589,15 +625,23 @@ impl<'a> Split<'a> {
             best: best.into(),
             walk,
             changed: Default::default(),
+            left_out: HashSet::new(),
             trails: Default::default(),
         };
         split.read();
         split
     }
 
+    /// Leaves out the commits with these numbers, before anybody has asked for something.
+    fn leave_out(&mut self, commits: HashSet<u64>) {
+        self.left_out = commits;
+        self.changed = Default::default();
+        self.read();
+    }
+
     fn read(&mut self) {
         for (changed, commits) in self.changed.iter_mut().zip(&self.walk.own) {
-            changed.read(commits);
+            changed.read(commits, &self.left_out);
         }
     }
 

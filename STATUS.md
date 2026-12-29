@@ -2,6 +2,101 @@
 Evidence-backed status. Superseded results are marked *stale*. Raw logs live under ignored `build/evidence/`
 and benchmark data under ignored `build/bench/`.
 
+## Checks of the whole library (in progress, 2026-12-29)
+
+The owner asked for a hunt for mistakes by three models (gpt-6.3-astra, Claude Opus 5.6, Gemini 4 Carbon), and for all of them
+to be corrected. Each reviewer has a part of the library: the engine, the query languages, knowledge graphs, algorithms, and the
+browser with the tools. They only read and run small examples. What they find becomes an issue of the milestone "Checks of the
+whole library", grouped by files, so that several people and cloud agents can correct at the same time.
+
+- The first round had 158 findings, in 29 issues: #750 to #764, #768, #773 to #783, #786 and #787.
+- Corrected first: wrong answers of SPARQL (#750), a publish that could replace a history (#758), names that a discarded
+  edit leaves behind (#759), and statements that got lost in the new formats (#786). The harness for the W3C suites had
+  skipped manifests without a name, and therefore all of SPARQL 1.0. Its 484 tests are vendored and pass now.
+- Corrected by cloud agents (Claude Opus 5.6 and gpt-6.3-astra), each in a pull request of its own: all others. Their changes
+  have been read, some have been corrected, and they are merged into one branch, so that one run of the CI sees all of them
+  together. Pull requests into such a branch start no CI.
+- What came out of reading them: a check of both operands of `AND` had broken the usual guard of a division (#787, decision
+  126), and `from_edges` had refused the rows of a NumPy array (#757).
+- Two naive interpreters, for SPARQL and for Cypher, came out of the first round and are tests now (decision 127). Before
+  that, they agreed with the engine in 260,000 random cases.
+- In the second round the reviewers have exchanged their parts. The query languages and formats had 49 findings (#807 to #814,
+  #823 and #824), most of them small. All but #814 are corrected here (decision 128). The algorithms had 14 (#827 and #828, agents
+  work on them). The engine, the bindings and the knowledge graphs are being read, and the browser comes next.
+- Then: what the reviewers think is missing, and what they would simplify.
+
+## Beside other tools (2026-12-29)
+
+The owner wants a situation in which others can do what this library does, but only with difficulties that it solves, and in
+which it gives something on top. He asked to find out whether that is so, to add what is missing, and to show it in the
+documentation and on the site.
+
+**Found out** by four surveys of more than eighty tools: their documentation, source code and package indexes. They asked
+in both directions, so they also found what the users of those tools would miss here. That became issues (milestone "Beside
+other tools"):
+
+| Missing before | Now |
+|---|---|
+| a conflict could only fail a merge | `resolve=`: a side, or a function that decides (#717) |
+| nothing stood between a writer and a shared branch | `check=` for `publish` and `transaction` (#718) |
+| "since when?" had an answer for facts only | `query_history` for Cypher and SPARQL (#719) |
+| no way to hand a version to SciPy, igraph and others | `to_csr` (#721) |
+| most ontologies are `.owl` files | RDF/XML, read and written (#722) |
+| what web services send | JSON-LD 1.1, without a network connection (#723) |
+| standing queries in Cypher only | in SPARQL as well (#724) |
+| Git merges graphs by lines | `python -m chronograph` `text`, `diff` and `merge` (#725) |
+| code for NetworkX has to be rewritten | a backend (#720), in a pull request of its own |
+
+**Shown** on [a page](docs/alternatives.md) with eighteen jobs: how others do each, what is hard about that, what this library
+does instead, what one gains, and when to take the other tool. `scripts/bench_alternatives.py` does most of them with fifteen
+tools and compares the answers; CI does that with every push. The guide of each feature leads to its job. A
+[live page](https://yoichiozaki.github.io/chronograph/demo/beside/) does one job twice at the same time in the browser.
+
+**Measured** in run 52422334076 (AMD EPYC 7763, medians of five processes), each against the fastest of the others:
+
+| | Chronograph | The best of the others |
+|---|---:|---|
+| a scenario of ten changes, and which distances change | 0.051 ms | NetworKit 0.12 ms |
+| one change of a stream, and a distance after it | 5.8 µs | NetworKit 4.9 µs |
+| memory for one more version | 15 KiB | pyrsistent 13 KiB |
+| what has changed between two versions | 0.0033 ms | SciPy 1.5 ms |
+| one more version on disk | 1.3 ms | DoltLite 0.49 ms |
+| the answer of a query after a change: SPARQL, Cypher | 0.13 ms, 0.054 ms | Oxigraph 1.8 ms, Ladybug 2.7 ms |
+| all inferences (OWL 2 RL), a SHACL report after a change | 0.58 ms, 0.018 ms | reasonable 167 ms, pySHACL 281 ms |
+| all distances, PageRank in a graph that does not change | 8.9 ms, 14 ms | NetworKit 5.4 ms, 3.4 ms |
+
+- **What others do better** stands on the page with the names of the tools: age, size beyond memory, SQL, clusters, speed on
+  one graph that does not change (NetworKit), OWL 2 DL, integer programs, drawing.
+- **What the measurements taught.** Several first versions were unfair, some in our favour: distances taken as a Python list
+  from NetworKit, functions of others that the table said do not exist, a statement in Cypher there and direct calls here
+  (#740, #741). And the memory of one more version was 24 KiB in one run and 2.6 in the next, because fifty small versions do
+  not show in the memory of a process.
+- **Two reviews of the new code**, by gpt-6.3-astra and Gemini 4 Carbon, had 19 findings, of which 18 were right (#728 to
+  #742). The worst: a merge that had settled a conflict brought back what others had taken back when it was rebased or
+  published (#730), and merges of files lost a blank node or an annotation (#737). One is what the standard wants (#734).
+- **A second round** showed that the fix of #730 was the wrong idea (#743): the decisions of a merge were searched, and in
+  eleven kinds of histories not found, or found where they did not belong. Now they are not needed: what a merge has instead
+  of its first parent's side holds wherever both sides have what they had. A random test compares that with its definition,
+  value by value. It found nine mistakes in the new code as well.
+- **A third round** (#745) showed that this test was too kind: its histories had one merge, and a question of any kind
+  excused what followed. The reviewer found eight more kinds of histories. Now lines of commits merge each other with any
+  decisions, and four rules must hold whatever has happened: beside something unrelated everything comes out as it was and
+  nobody is asked, an answer stands, what nobody has known does not go without a question, and what the caller has refused
+  does not come back. That is a strong test. In ten campaigns on the machines of the CI, with more than eighty million
+  histories (runs 52463648697, 52475115634, 52479490814, 52483078533, 52489976206, 52498794600, 52513947705, 52527423727,
+  52537982106 and 52544941870), it found twelve more mistakes in the new code, most of them one in a million, and one in
+  merges without any conflict (#747). The last two are #772: the correction of one was the other. With both corrected, the
+  same histories pass (run 52554982659).
+- **The models from before** (decision 101) had run with 160 histories. With 100,000 (runs 52509089515 and 52518754338) they
+  found six more kinds of cases (#749), of which two are older than this work: a merge that a repository loads could take part
+  in later merges in another way than the one in memory. In the runs 52527414493 and 52537971972, 108,000 more histories for
+  each of the four models agree, and 30,000 in run 52554991880, after one of the run before had shown that a property of the
+  model excused too little. CI has 2,000 now.
+
+**Evidence.** Commit `b92e7811` has passed CI (run 52532242020, 18 of 18 jobs: the comparison with all fifteen tools, wheels
+for three systems, and every mutation control among them) and the checks of the site in a browser (run 52532241985). The runs
+of the commits after it are named in pull request [#727](https://github.com/yoichiozaki/chronograph/pull/727).
+
 ## Faster tests and CI (complete, 2026-12-29)
 
 The owner asked for faster tests and CI. What a push costs, in minutes:

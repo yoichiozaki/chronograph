@@ -1,8 +1,9 @@
 # Ontologies
 
 `chronograph.ontology` (Rust `chronograph_core::ontology`, WebAssembly
-[`ontology_*` operations](#webassembly)) works on ontologies held as [RDF](rdf.md) snapshots,
-so that every step of an integration is a commit:
+[`ontology_*` operations](#webassembly)) works on ontologies held as [RDF](rdf.md) snapshots (read
+natively from `.owl` / `.rdf` RDF/XML files, Turtle, TriG, N-Triples or N-Quads with
+`rdf.parse`), so that every step of an integration is a commit:
 
 - **Reasoning.** `ontology.reasoner(snapshot, profile)` computes the RDFS or OWL 2 RL/RDF
   entailments of a snapshot with built-in [Datalog](datalog.md) programs, decides subsumption and
@@ -16,6 +17,10 @@ so that every step of an integration is a commit:
 - **Integration.** `ontology.integrate(a, b, alignment)` merges two ontologies into one snapshot
   whose correspondences keep their provenance as RDF 1.2 annotations, with a taxonomy view and a
   report.
+
+Other tools do each of these. What is hard about it there, and which of them is better at what:
+[inferences when something is taken back](alternatives.md#inferences-when-something-is-taken-back) and
+[two ontologies in one](alternatives.md#two-ontologies-in-one).
 
 ## Tutorial: integrating two ontologies
 
@@ -322,8 +327,9 @@ own), which stays an individual of its own. What the rules say about a literal a
 RDF, so `triples()` leaves it out, and the closure holds the types of literals only where a rule can
 read them. The same goes for the pairs of literals that differ: they are in the closure when an axiom
 uses `owl:differentFrom` like any other property, in a property chain or a restriction, as a
-subproperty or an inverse. There is a pair for every two literals of the graph with different values,
-so the facts of such an ontology grow with the square of their number, up to `max_facts`.
+subproperty or an inverse, or gives it another name with `owl:sameAs`. There is a pair for every two
+literals of the graph with different values, so the facts of such an ontology grow with the square of
+their number, up to `max_facts`.
 When a contradiction makes two different literals the same, everything follows about both;
 the reasoner lists the pairs and not each datatype that one of them has only through the other.
 The RDFS profile compares literals by their node IDs.
@@ -755,7 +761,8 @@ asserts is never removed: removing it changes nothing.
 
 - `"greedy"`, in the style of ALCOMO and LogMap, adds the correspondences by decreasing
   confidence (ties in sorted order) and keeps each one that makes no new class unsatisfiable:
-  a maximal coherent subset, after one reasoner update per correspondence.
+  a maximal coherent subset, after one reasoner update per correspondence and those that
+  minimize the conflict of each one it removes.
 - `"exact"` computes a minimum-weight hitting set of the conflicts found so far by branch and
   bound, with weights the confidences in millionths (exact integers), removes it and reasons
   again; new unsatisfiable classes give new conflicts, until none is left (implicit hitting
@@ -807,12 +814,16 @@ stable as well. Two versions of one lineage are one ontology that was edited, so
 - `taxonomy`: a simple directed graph with a node per group of equivalent named classes (its
   smallest IRI; attributes `members` and `ontologies`, `["a"]`, `["b"]` or `["a", "b"]`) and an
   edge to each direct superclass group: the transitive reduction of the entailed subsumptions
-  between groups. `ontologies` names those that have a member of the group as a class, in the
-  sense of [`align`](#alignment); a class that only the reasoner finds, for example through a
-  subproperty of `rdfs:subClassOf`, comes from the ontologies whose triples mention it.
+  between groups. The terms of RDF, RDFS, OWL and XSD, such as `owl:Thing` and `rdfs:Resource`, are
+  left out, also when an ontology mentions them. `ontologies` names those that have a member of
+  the group as a class, in the sense of [`align`](#alignment); a class that only the reasoner
+  finds, for example through a subproperty of `rdfs:subClassOf`, comes from the ontologies whose
+  triples mention it, and one that no ontology mentions from `a` if it is the source of a
+  correspondence and from `b` if it is a target.
 - `correspondences`, `repair` and `report`: the correspondences kept, the repair, and the
-  counts `triples`, `classes`, `groups`, `merged_groups`, `taxonomy_edges`, `correspondences`,
-  `removed`, `written` (new triples of correspondences), `already_asserted`,
+  counts `triples`, `classes` (those of the taxonomy), `groups`, `merged_groups`,
+  `taxonomy_edges`, `correspondences`, `removed`, `written` (new triples of correspondences),
+  `already_asserted`,
   `cross_subsumptions` (entailed subsumptions between classes of different ontologies that are
   not equivalences), `inconsistencies`, and the list `unsatisfiable`.
 

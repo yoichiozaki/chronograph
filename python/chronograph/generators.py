@@ -7,8 +7,9 @@ uses ``"i,j"``, ``hypercube_graph`` bit strings and the named datasets their own
 every edge has weight 1 except in ``karate_club_graph(weighted=True)``.
 
 Deterministic generators build the same graphs as their NetworkX namesakes (with ``str``
-node names). Random generators take a ``seed`` (default 0) and return the same graph on every
-platform, but not the graph NetworkX draws for the same seed.
+node names), except that ``havel_hakimi_graph`` breaks ties by node number. Random generators
+take a ``seed`` (default 0) and return the same graph on every platform, but not the graph
+NetworkX draws for the same seed.
 
 Example::
 

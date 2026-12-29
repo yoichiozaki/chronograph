@@ -30,7 +30,7 @@ use crate::rdf::check::{Ends, Kind, NO_PREDICATE, check_edge, why_no_triple};
 use crate::rdf::mapping::{
     attribute_triples, key_of, mark_blanks, reifier, split_key, with_predicate,
 };
-use crate::rdf::{Graphs, Iri, Quad, RDF_REIFIES, Term, Triple};
+use crate::rdf::{Graphs, Iri, MAX_NESTING, Quad, RDF_REIFIES, Term, Triple};
 use crate::symbols::{Handle, NamesView};
 use crate::version::Lineage;
 
@@ -91,6 +91,15 @@ pub(crate) fn triple_id([s, p, o]: [&str; 3]) -> Option<String> {
     Some(id)
 }
 
+/// [`triple_id`], but `LimitExceeded` for a term that would nest deeper than any can.
+pub(super) fn checked_triple_id(parts: [&str; 3]) -> Result<Option<String>> {
+    let id = triple_id(parts);
+    if id.is_some() && nesting(parts[2]) >= MAX_NESTING {
+        return Err(super::expr::too_deep());
+    }
+    Ok(id)
+}
+
 /// The node IDs of the parts of a triple term, given its own (known to be canonical); `None` for
 /// any other term.
 pub(crate) fn triple_parts(id: &str) -> Option<[&str; 3]> {
@@ -138,6 +147,23 @@ pub(crate) fn with_labels(id: &str, new: &mut dyn FnMut(&str) -> Option<String>)
         (None, None) => None,
         (a, b) => triple_id([a.as_deref().unwrap_or(s), p, b.as_deref().unwrap_or(o)]),
     }
+}
+
+/// Whether the blank node with this label is a new one of an update (see [`super::change::new_label`]).
+pub(super) fn is_new(label: &str) -> bool {
+    label.contains(' ')
+}
+
+/// Whether the node ID is that of a new blank node, or of a triple term with one in it.
+fn has_new_blank(mut id: &str) -> bool {
+    let new = |id: &str| id.strip_prefix("_:").is_some_and(is_new);
+    while let Some([s, _, o]) = triple_parts(id) {
+        if new(s) {
+            return true;
+        }
+        id = o;
+    }
+    new(id)
 }
 
 /// The term with a node ID that an evaluation has. Its blank nodes may be new ones, which an update
@@ -196,7 +222,7 @@ impl Source {
     }
 
     /// The live nodes in node ID order.
-    fn sorted_nodes(&self) -> Vec<Handle> {
+    pub(super) fn sorted_nodes(&self) -> Vec<Handle> {
         let mut hs: Vec<Handle> = Vec::with_capacity(self.state.node_count());
         self.state.nodes.for_each(|h, _| hs.push(h as Handle));
         match self.state.ranks(&self.lineage.symbols, true) {
@@ -210,11 +236,11 @@ impl Source {
 /// The attributes of an edge as the triples of a reifier.
 pub(crate) struct Annotation {
     /// The node ID of the reifier, or why there is none: the attributes are no annotation.
-    label: Result<Arc<str>>,
+    pub(super) label: Result<Arc<str>>,
     graph: Option<Arc<str>>,
     /// The predicates and the node IDs of the objects of the reifier's triples, `rdf:reifies` first.
     /// Without a reifier they tell which patterns read the attributes, and an object can be missing.
-    quads: Vec<(Arc<str>, Option<Arc<str>>)>,
+    pub(super) quads: Vec<(Arc<str>, Option<Arc<str>>)>,
 }
 
 /// The annotation triples of a snapshot (edge attributes unfolded into blank reifiers, as
@@ -242,7 +268,7 @@ pub(crate) struct Index {
     /// The keys of each named graph (`None`: the default graph), sorted.
     keys_by_graph: HashMap<Option<Arc<str>>, Vec<Arc<str>>>,
     /// Node IDs of the named graphs, sorted.
-    pub(crate) graphs: Vec<Arc<str>>,
+    pub(crate) graphs: Arc<[Arc<str>]>,
     /// Labels of blank nodes that need not be nodes: inside triple terms, names of graphs, and
     /// the reifiers of the annotations.
     hidden: HashSet<Arc<str>>,
@@ -343,7 +369,7 @@ impl Index {
             by_key: by_key.into_iter().map(|(k, v)| (k, v.into())).collect(),
             keys,
             keys_by_graph,
-            graphs,
+            graphs: graphs.into(),
             hidden,
             annotations,
             no_subjects,
@@ -399,7 +425,7 @@ impl Index {
 }
 
 /// Calls `f` with the node ID of every blank node in `t`.
-fn each_blank(t: &Term, f: &mut dyn FnMut(&str)) {
+pub(super) fn each_blank(t: &Term, f: &mut dyn FnMut(&str)) {
     match t {
         Term::BlankNode(_) => f(&t.to_node_id()),
         Term::Triple(t) => {
@@ -449,7 +475,7 @@ fn build_annotations(
 }
 
 /// What the attributes of the edge from `s` to `o` with this key are as an annotation.
-fn annotation(
+pub(super) fn annotation(
     src: &Source,
     s: &str,
     o: &str,
@@ -529,7 +555,7 @@ impl GraphSel {
     }
 
     /// Whether these graphs have the triples of the edges with this graph in their key.
-    fn admits(&self, graph: Option<&str>) -> bool {
+    pub(super) fn admits(&self, graph: Option<&str>) -> bool {
         match self {
             GraphSel::Default => graph.is_none(),
             GraphSel::Named(g) => graph == Some(g),
@@ -605,6 +631,7 @@ struct Merge {
 /// The terms and data of one evaluation.
 pub(crate) struct Store {
     pub(crate) src: Source,
+    pub(super) standing: Option<Box<super::standing::Access>>,
     snapshot: Option<Snapshot>,
     local: OnceLock<Arc<Index>>,
     extra: Vec<Arc<str>>,
@@ -652,6 +679,7 @@ impl Store {
     fn new(src: Source, snapshot: Option<Snapshot>) -> Store {
         Store {
             src,
+            standing: None,
             snapshot,
             local: OnceLock::new(),
             extra: Vec::new(),
@@ -718,9 +746,14 @@ impl Store {
         check_edge(self.src.names.get(s), self.src.names.get(o), key)
     }
 
+    /// The node of a term. A node that is no term can have the ID of a new blank node, but is not it.
+    fn node(&self, id: &str) -> Option<Handle> {
+        self.src.find(id).filter(|_| !has_new_blank(id))
+    }
+
     /// The ID of the term with node ID `id`.
     pub(crate) fn intern_id(&mut self, id: &str) -> Tid {
-        if let Some(h) = self.src.find(id) {
+        if let Some(h) = self.node(id) {
             return Tid::node(h);
         }
         if let Some(t) = self.extra_index.get(id) {
@@ -789,13 +822,17 @@ impl Store {
     /// The triple term with these parts; `None` if RDF has no such term or, for an `object` of a
     /// triple pattern, if no triple of the data has it as its object.
     pub(crate) fn triple(&mut self, parts: [Tid; 3], object: bool) -> Result<Option<Tid>> {
-        let Some(id) = triple_id(parts.map(|t| self.id(t))) else {
+        let texts = parts.map(|t| self.id(t));
+        if object && nesting(texts[2]) >= MAX_NESTING {
+            return Ok(None); // no triple of any data has such an object
+        }
+        let Some(id) = checked_triple_id(texts)? else {
             return Ok(None);
         };
-        if !object {
+        if !object || self.standing.is_some() {
             return Ok(Some(self.intern_id(&id)));
         }
-        if let Some(h) = self.src.find(&id) {
+        if let Some(h) = self.node(&id) {
             return Ok(Some(Tid::node(h)));
         }
         // It may be that of an annotation. In a merge its blank nodes can have other labels than in
@@ -860,12 +897,45 @@ impl Store {
 
     /// The named graphs of the store, sorted by node ID.
     pub(crate) fn named_graphs(&self) -> Vec<Arc<str>> {
-        self.index().graphs.clone()
+        self.graph_names().to_vec()
+    }
+
+    /// A graph suffix alone is not evidence of a triple. If none of the edges is RDF,
+    /// report the first one, without making unrelated bad edges affect selective reads.
+    pub(super) fn has_graph(&mut self, name: &Arc<str>) -> Result<bool> {
+        let index = self.index();
+        let Some(keys) = index.keys_by_graph.get(&Some(name.clone())) else {
+            return Ok(false);
+        };
+        for key in keys {
+            self.tick();
+            if crate::rdf::iri::is_absolute(split_key(key).0) {
+                for &(s, o) in index.by_key[key].iter() {
+                    self.tick();
+                    if index.fit(s, o) {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        let (s, o) = index.by_key[&keys[0]][0];
+        check_edge(self.src.names.get(s), self.src.names.get(o), &keys[0])?;
+        Ok(true)
+    }
+
+    pub(super) fn graph_names(&self) -> Arc<[Arc<str>]> {
+        match &self.standing {
+            Some(access) => access.graphs(),
+            None => self.index().graphs.clone(),
+        }
     }
 
     /// The number of distinct neighbors of `t`, outgoing or incoming (0 for a term that is not
     /// a node): how many edges a triple pattern with `t` at that end reads.
     pub(crate) fn degree(&self, t: Tid, outgoing: bool) -> u64 {
+        if let Some(access) = &self.standing {
+            access.degree(self.id_arc(t), outgoing);
+        }
         let source = self.merge.as_ref().and_then(|m| m.sources.get(&t));
         match source.map_or(t, |&(_, t)| t).handle() {
             Some(h) if outgoing => self.src.state.out(h).len() as u64,
@@ -878,6 +948,9 @@ impl Store {
     /// have some of them twice, and annotations are counted for all graphs). It comes from the
     /// index, whether that existed before or not.
     pub(crate) fn predicate_count(&self, p: Tid, sel: &GraphSel) -> u64 {
+        if let Some(access) = &self.standing {
+            return access.count(self.id_arc(p), sel);
+        }
         let index = self.index();
         let pred = self.id(p);
         let count = |key: &Arc<str>| index.by_key.get(key).map_or(0, |pairs| pairs.len());
@@ -894,14 +967,20 @@ impl Store {
     /// edges, then annotation triples. In a merge of several graphs (`GraphSel::Union`) a triple
     /// is given once.
     pub(crate) fn scan(&self, pattern: [Option<Tid>; 3], sel: &GraphSel) -> Scan {
-        let part = match (sel, &self.merge) {
-            (GraphSel::Union(graphs), Some(_)) => Part::Merge(Box::new(Merged {
-                graphs: graphs.clone(),
-                graph: 0,
-                scan: None,
-                seen: HashSet::new(),
-            })),
-            _ => Part::Start,
+        let part = if let Some(access) = &self.standing {
+            Part::Standing(Box::new(
+                access.scan(pattern.map(|t| t.map(|t| self.id_arc(t))), sel),
+            ))
+        } else {
+            match (sel, &self.merge) {
+                (GraphSel::Union(graphs), Some(_)) => Part::Merge(Box::new(Merged {
+                    graphs: graphs.clone(),
+                    graph: 0,
+                    scan: None,
+                    seen: HashSet::new(),
+                })),
+                _ => Part::Start,
+            }
         };
         Scan {
             pattern,
@@ -914,6 +993,10 @@ impl Store {
     /// Makes `graphs` the graphs that `GraphSel::Union` merges, in a dataset with the named
     /// graphs `named`.
     pub(crate) fn merge(&mut self, graphs: &Graphs, named: &BTreeSet<Arc<str>>) {
+        if self.standing.is_some() {
+            // A merge that has to relabel blank nodes uses the ordinary evaluator.
+            return;
+        }
         let index = self.index();
         let names = named.iter().map(|g| &**g);
         let dataset: HashSet<&str> = graphs.iter().flatten().chain(names).collect();
@@ -1137,8 +1220,7 @@ impl Store {
 
     /// The ID of a term if the store or the query already knows it, without adding it.
     pub(crate) fn find_term(&self, id: &str) -> Option<Tid> {
-        self.src
-            .find(id)
+        self.node(id)
             .map(Tid::node)
             .or_else(|| self.lookup_extra(id))
     }
@@ -1240,6 +1322,7 @@ enum Part {
     Annotations(Arc<Index>, Candidates),
     /// With the other triples of a merge.
     Merge(Box<Merged>),
+    Standing(Box<super::standing::Scan>),
     End,
 }
 
@@ -1357,6 +1440,7 @@ impl Scan {
                     found
                 }
                 Part::Merge(merged) => return merged.next(store, self.pattern),
+                Part::Standing(scan) => return scan.next(store),
                 Part::Start => {
                     self.part = store.edges(self.pattern, sel);
                     None

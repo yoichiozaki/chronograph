@@ -790,8 +790,8 @@ const OWL_RULES: &[Rule] = &[
     // these. Without a relation of its own, a new literal would be compared with every owl:sameAs.
     // `about`: the triples about the property, which are few, so that the rules after them do not have
     // to look at all others. `paired(P)`: some rule can read which literals are different, because an
-    // axiom gives owl:differentFrom to a rule for any property. What such a rule reads about the same
-    // property under another name, eq-rep-s and eq-rep-o say about this one. That the property is
+    // axiom gives owl:differentFrom to a rule for any property. Another name of the property is such an
+    // axiom, for eq-rep-p: the name can be one that rules read, like owl:sameAs. That the property is
     // irreflexive or excludes owl:sameAs may stand in any ontology: prp-irp and prp-pdw read `clash`.
     rule(
         "dt-diff",
@@ -805,6 +805,7 @@ const OWL_RULES: &[Rule] = &[
             "about(S, P, owl:differentFrom) :- t(S, P, owl:differentFrom).",
             "t(X, rdf:type, C) :- about(owl:differentFrom, rdfs:domain, C), literal(X, _).",
             "t(X, rdf:type, C) :- about(owl:differentFrom, rdfs:range, C), literal(X, _).",
+            "paired(owl:differentFrom) :- about(owl:differentFrom, owl:sameAs, P), P != owl:differentFrom.",
             "paired(owl:differentFrom) :- about(owl:differentFrom, rdfs:subPropertyOf, P), P != owl:differentFrom.",
             "paired(owl:differentFrom) :- about(owl:differentFrom, owl:inverseOf, P), P != owl:differentFrom.",
             "paired(owl:differentFrom) :- about(P, owl:inverseOf, owl:differentFrom), P != owl:differentFrom.",

@@ -3,7 +3,7 @@
 //! approximate personalized PageRank by push (Andersen, Chung and Lang), sweep cuts and
 //! PageRank-Nibble local clustering.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use super::frozen::Frozen;
 use super::portable::{ln, ln_1p};
@@ -355,6 +355,8 @@ pub fn node2vec_walks(
 /// Degrees for the lazy walk of [`approximate_personalized_pagerank`]: weighted (or edge)
 /// degree with a self-loop counted twice, and the adjacency rows with self-loops doubled.
 fn walk_rows(g: &Frozen, weighted: bool) -> (Vec<Vec<(usize, f64)>>, Vec<f64>) {
+    #[cfg(test)]
+    WALK_BUILDS.set(WALK_BUILDS.get() + 1);
     let rows: Vec<Vec<(usize, f64)>> = (0..g.n())
         .map(|v| {
             g.out(v)
@@ -376,8 +378,9 @@ fn walk_rows(g: &Frozen, weighted: bool) -> (Vec<Vec<(usize, f64)>>, Vec<f64>) {
 
 /// Approximate personalized PageRank by push (Andersen, Chung and Lang): an approximation `p`
 /// of the PageRank vector of the lazy random walk `(I + D^-1 A) / 2` with teleport
-/// probability `alpha` to the uniform distribution on `seeds`, such that the exact vector minus
-/// `p` is nonnegative and the residual of every node `v` is below `epsilon * d(v)`. Pushes are
+/// probability `alpha` to the uniform distribution on `seeds`. In exact arithmetic `p` is a
+/// componentwise lower bound; accumulated rounding can put a score above its exact value.
+/// The residual of every node `v` of positive degree is below `epsilon * d(v)`. Pushes are
 /// processed first in, first out. Returns the nodes with a positive score. Undirected graphs
 /// only; `alpha` in `(0, 1]` with `1 - alpha` rounding below 1, `epsilon > 0`.
 ///
@@ -394,7 +397,7 @@ pub fn approximate_personalized_pagerank(
 ) -> Result<NodeMap<f64>> {
     let g = snapshot.frozen();
     require_undirected(&g)?;
-    let (p, _) = appr(&g, seeds, alpha, epsilon, weighted)?;
+    let (p, _, _) = appr(&g, seeds, alpha, epsilon, weighted)?;
     Ok(to_map(
         &g,
         p.into_iter().enumerate().filter(|&(_, x)| x > 0.0),
@@ -448,14 +451,14 @@ fn least_pushes(
     least
 }
 
-/// The scores and the number of pushes that they took.
+/// The scores, the number of pushes that they took and the degrees for normalization.
 fn appr(
     g: &Frozen,
     seeds: &[&str],
     alpha: f64,
     epsilon: f64,
     weighted: bool,
-) -> Result<(Vec<f64>, u64)> {
+) -> Result<(Vec<f64>, u64, Vec<f64>)> {
     // Each push moves the share `alpha` of a residual into the estimate, which needs
     // `1 - alpha < 1` in floating point; otherwise a residual can be pushed forever.
     if !(alpha > 0.0 && alpha <= 1.0 && 1.0 - alpha < 1.0) {
@@ -524,8 +527,14 @@ fn appr(
             }
         }
     }
-    p.iter_mut().for_each(|x| *x /= UNIT);
-    Ok((p, pushes))
+    p.iter_mut().for_each(|x| *x = (*x / UNIT).min(1.0));
+    Ok((p, pushes, degree))
+}
+
+#[cfg(test)]
+thread_local! {
+    static SWEEP_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static WALK_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The best prefix of `order` by conductance (volume with self-loops counted twice, as
@@ -533,34 +542,43 @@ fn appr(
 /// volume on both sides. Volumes and cuts are exact integers, and each prefix's conductance
 /// is the float ratio [`super::conductance`] reports for it.
 fn sweep(g: &Frozen, order: &[usize], weighted: bool) -> Option<(f64, Vec<usize>)> {
-    let w = |x: u64| if weighted { u128::from(x) } else { 1 };
-    let degree: Vec<u128> = (0..g.n())
-        .map(|v| {
-            let loops = if g.has_self_loop(v) {
-                g.weight(v, v).map_or(0, w)
-            } else {
-                0
-            };
-            g.out_w(v).iter().map(|&x| w(x)).sum::<u128>() + loops
-        })
-        .collect();
-    let total: u128 = degree.iter().sum();
-    let mut inside = vec![false; g.n()];
+    let w = |x: u64| {
+        #[cfg(test)]
+        SWEEP_READS.set(SWEEP_READS.get() + 1);
+        if weighted { u128::from(x) } else { 1 }
+    };
+    // Each logical edge contributes twice, including loops.
+    let total = if weighted {
+        let mut sum = 0;
+        for v in 0..g.n() {
+            for (&u, &x) in g.out(v).iter().zip(g.out_w(v)) {
+                if u as usize >= v {
+                    sum += w(x);
+                }
+            }
+        }
+        2 * sum
+    } else {
+        2 * g.edges as u128
+    };
+    let mut inside = HashSet::with_capacity(order.len());
     let (mut vol, mut cut) = (0u128, 0u128);
     let mut best: Option<(f64, usize)> = None;
     for (i, &v) in order.iter().enumerate() {
-        inside[v] = true;
-        vol += degree[v];
+        inside.insert(v);
         for (&u, &x) in g.out(v).iter().zip(g.out_w(v)) {
             let u = u as usize;
+            let weight = w(x);
+            vol += weight;
             if u == v {
+                vol += weight;
                 continue;
             }
             // An edge to the prefix joined the cut when its other end did.
-            if inside[u] {
-                cut -= w(x);
+            if inside.contains(&u) {
+                cut -= weight;
             } else {
-                cut += w(x);
+                cut += weight;
             }
         }
         let denominator = vol.min(total - vol);
@@ -589,14 +607,15 @@ pub fn sweep_cut(
 ) -> Result<(f64, Nodes)> {
     let g = snapshot.frozen();
     require_undirected(&g)?;
-    let mut score = vec![f64::NAN; g.n()];
+    let mut score = HashMap::new();
     for &(node, value) in scores {
-        score[g.index(node)?] = value;
+        score.insert(g.index(node)?, value);
     }
-    let mut order: Vec<usize> = (0..g.n()).filter(|&v| score[v] > 0.0).collect();
-    cancel::sort_by(&mut order, |&a, &b| {
-        score[b].total_cmp(&score[a]).then(a.cmp(&b))
+    let mut ranked: Vec<_> = score.into_iter().filter(|&(_, x)| x > 0.0).collect();
+    cancel::sort_by(&mut ranked, |&(a, x), &(b, y)| {
+        y.total_cmp(&x).then(a.cmp(&b))
     });
+    let order: Vec<_> = ranked.into_iter().map(|(v, _)| v).collect();
     sweep(&g, &order, weighted)
         .map(|(phi, nodes)| (phi, to_ids(&g, nodes)))
         .ok_or_else(|| {
@@ -616,8 +635,7 @@ pub fn pagerank_nibble(
 ) -> Result<(f64, Nodes)> {
     let g = snapshot.frozen();
     require_undirected(&g)?;
-    let (p, _) = appr(&g, seeds, alpha, epsilon, weighted)?;
-    let (_, degree) = walk_rows(&g, weighted);
+    let (p, _, degree) = appr(&g, seeds, alpha, epsilon, weighted)?;
     let mut order: Vec<usize> = (0..g.n())
         .filter(|&v| p[v] > 0.0 && degree[v] > 0.0)
         .collect();
@@ -725,6 +743,30 @@ mod tests {
         assert_eq!(pick(&[0.0, 2.0, 2.0], 2.0), 1);
         assert_eq!(pick(&[0.0, 2.0, 2.0], 1.5), 1);
         assert_eq!(pick(&[1.0, 1.0, 3.0], 0.5), 0);
+    }
+
+    #[test]
+    fn unweighted_sweep_reads_only_prefix_edges() {
+        for n in [0, 8, 32] {
+            let names: Vec<_> = (0..n).map(|i| i.to_string()).collect();
+            let mut edges = vec![("a", "b", 1)];
+            for (i, u) in names.iter().enumerate() {
+                for v in &names[..i] {
+                    edges.push((u, v, 1));
+                }
+            }
+            let s = snapshot(false, &[], &edges);
+            let _ = s.frozen();
+            SWEEP_READS.set(0);
+            let (phi, nodes) = sweep_cut(&s, &[("a", 1.0)], false).unwrap();
+            assert_eq!((phi, nodes), (1.0, vec![Arc::from("a")]));
+            assert_eq!(SWEEP_READS.get(), 1);
+            assert!(sweep_cut(&s, &[("a", 0.0)], false).is_err());
+            WALK_BUILDS.set(0);
+            let cluster = pagerank_nibble(&s, &["a"], 1.0, 1e-4, false).unwrap();
+            assert_eq!(cluster, (1.0, vec![Arc::from("a")]));
+            assert_eq!(WALK_BUILDS.get(), 1);
+        }
     }
 
     #[test]
@@ -892,7 +934,7 @@ mod tests {
                     scores = next;
                 }
                 for epsilon in [5e-324, 1e-320, 1e-310, 1e-300] {
-                    let (p, pushes) = appr(&g, &["a"], alpha, epsilon, true).unwrap();
+                    let (p, pushes, _) = appr(&g, &["a"], alpha, epsilon, true).unwrap();
                     for (p, want) in p.iter().zip(&scores) {
                         assert!(
                             (p - want).abs() < 1e-12,
@@ -932,7 +974,7 @@ mod tests {
             let seeds = &nodes[..1 + rng.below(2) as usize];
             let alpha = [0.9, 0.15, 0.01][rng.below(3) as usize];
             let epsilon = [0.5, 1e-3, 1e-12, 1e-200][rng.below(4) as usize];
-            let (_, pushes) = appr(&g, seeds, alpha, epsilon, true).unwrap();
+            let (_, pushes, _) = appr(&g, seeds, alpha, epsilon, true).unwrap();
             let start = g.indexes(seeds).unwrap();
             let least = least_pushes(&rows, &degree, &start, alpha, epsilon);
             assert!(least <= pushes as f64 + 1e-9, "{least} {pushes}");

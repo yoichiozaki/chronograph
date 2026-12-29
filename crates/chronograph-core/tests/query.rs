@@ -9,7 +9,7 @@ use chronograph_core::query::{ColumnKind, column_kinds};
 use chronograph_core::{
     BigInt, Error, Graph, QueryResult, Rational, Snapshot, Value, execute, query,
 };
-use common::Rng;
+use common::{Rng, small_stack};
 
 fn run(s: &Snapshot, text: &str) -> QueryResult {
     query(s, text, &BTreeMap::new()).unwrap_or_else(|e| panic!("{text}: {e}"))
@@ -1633,16 +1633,205 @@ fn labels_types_properties_ordering_and_paging() {
 }
 
 #[test]
+fn cypher_repeated_exists_orders_by_the_distinct_item() {
+    for seed in 0..20 {
+        let snap = random_graph(seed);
+        for item in [
+            "EXISTS { MATCH (a)-->(b) }",
+            "EXISTS { MATCH (n) WHERE n = a }",
+            "NOT EXISTS { MATCH (b)-->(a) }",
+            "a.x",
+        ] {
+            let q = format!("MATCH (a)-->(b) RETURN DISTINCT {item} AS x ORDER BY");
+            assert_eq!(
+                run(&snap, &format!("{q} {item}")).rows,
+                run(&snap, &format!("{q} x")).rows
+            );
+        }
+    }
+}
+
+#[test]
+fn cypher_integer_limits_agree_with_wider_arithmetic() {
+    let snap = random_graph(1);
+    for x in [i128::from(i64::MIN), i128::from(i64::MAX)] {
+        for y in [-1, 0, 1] {
+            for (op, exact) in [
+                ("+", Some(x + y)),
+                ("-", Some(x - y)),
+                ("*", Some(x * y)),
+                ("/", x.checked_div(y)),
+                ("%", x.checked_rem(y)),
+            ] {
+                let text = format!("UNWIND [{x}] AS x RETURN x {op} {y}");
+                let result = query(&snap, &text, &BTreeMap::new());
+                if let Some(n) = exact.and_then(|n| i64::try_from(n).ok()) {
+                    assert_eq!(result.unwrap().rows, [vec![Value::Int(n)]], "{text}");
+                } else {
+                    assert!(matches!(result, Err(Error::InvalidArgument(_))), "{text}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn cypher_float_literals_must_be_finite() {
+    let snap = random_graph(1);
+    assert_eq!(
+        run(&snap, "RETURN 1.7976931348623157e308").rows,
+        [vec![Value::Float(f64::MAX)]]
+    );
+    for text in ["RETURN 1e999", "RETURN -1.8e308"] {
+        assert!(
+            matches!(
+                query(&snap, text, &BTreeMap::new()),
+                Err(Error::QuerySyntax { .. })
+            ),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn cypher_empty_hop_ranges_match_nothing() {
+    let snap = one_edge();
+    for range in ["3..1", "2..1", "1..0", "..0"] {
+        assert!(
+            run(&snap, &format!("MATCH (a)-[*{range}]->(b) RETURN a"))
+                .rows
+                .is_empty()
+        );
+    }
+}
+
+#[test]
+fn cypher_two_arrowheads_match_either_direction() {
+    let snap = one_edge();
+    for rel in ["<-->", "<-[e]->", "<-[*1..2]->"] {
+        let q = |r: &str| run(&snap, &format!("MATCH (a){r}(b) RETURN a, b ORDER BY a, b")).rows;
+        assert_eq!(q(rel), q(&rel[1..rel.len() - 1]));
+    }
+}
+
+#[test]
+fn cypher_list_can_start_with_membership() {
+    assert_eq!(
+        run(&random_graph(1), "WITH 1 AS x RETURN [x IN [1, 2], 3]").rows,
+        [vec![Value::List([Value::Bool(true), Value::Int(3)].into())]]
+    );
+}
+
+#[test]
+fn cypher_doubled_backticks_quote_a_backtick() {
+    assert_eq!(
+        run(&random_graph(1), "RETURN {`b``c`: 1}.`b``c` AS `a``b`").columns,
+        ["a`b"]
+    );
+}
+
+#[test]
+fn cypher_unary_plus_requires_a_number() {
+    let snap = random_graph(1);
+    assert!(matches!(
+        query(&snap, "RETURN +'a'", &BTreeMap::new()),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert_eq!(
+        run(&snap, "RETURN +-9223372036854775808, +null").rows,
+        [vec![Value::Int(i64::MIN), Value::Null]]
+    );
+}
+
+#[test]
+fn cypher_logical_operators_refuse_other_literals_and_guard_what_follows() {
+    // What cannot be a boolean is an error before the statement runs, wherever it stands.
+    for text in [
+        "RETURN false AND 1",
+        "RETURN true OR 'a'",
+        "RETURN null XOR 1.5",
+        "RETURN NOT []",
+        "MATCH (n) WHERE false AND ({a: 1} OR true) RETURN n",
+        "UNWIND [] AS x RETURN x AND [1]",
+    ] {
+        assert!(
+            matches!(
+                query(&random_graph(1), text, &BTreeMap::new()),
+                Err(Error::InvalidArgument(m)) if m.contains("needs a boolean, got a")
+            ),
+            "{text}"
+        );
+    }
+    // Any other operand is evaluated only if those before it leave the result open.
+    let rows = |text: &str| run(&random_graph(1), text).rows;
+    let guarded = "UNWIND [0, 2, null] AS x RETURN x <> 0 AND 6 / x = 3, x = 0 OR 6 / x = 3";
+    assert_eq!(
+        rows(guarded),
+        [
+            [Value::Bool(false), Value::Bool(true)],
+            [Value::Bool(true), Value::Bool(true)],
+            [Value::Null, Value::Null]
+        ]
+    );
+    let within = "RETURN [x IN [0, 2] WHERE NOT (x = 0 OR 6 / x = 3)] AS none";
+    assert_eq!(rows(within), [[Value::List([].into())]]);
+    for open in [
+        "true AND 1 / 0 = 1",
+        "null AND 1 / 0 = 1",
+        "false OR 1 / 0 = 1",
+    ] {
+        assert!(
+            query(
+                &random_graph(1),
+                &format!("RETURN {open}"),
+                &BTreeMap::new()
+            )
+            .is_err(),
+            "{open}"
+        );
+    }
+}
+
+#[test]
+fn cypher_relationship_variables_reject_booleans() {
+    assert!(matches!(
+        query(
+            &one_edge(),
+            "WITH true AS r MATCH ()-[r]-() RETURN r",
+            &BTreeMap::new()
+        ),
+        Err(Error::InvalidArgument(_))
+    ));
+}
+
+#[test]
+fn cypher_round_uses_the_exact_half() {
+    let snap = random_graph(1);
+    for sign in [1.0, -1.0] {
+        for (x, expected) in [
+            (0.5_f64.next_down(), 0.0),
+            (0.5, 1.0),
+            (0.5_f64.next_up(), 1.0),
+        ] {
+            assert_eq!(
+                with(&snap, "RETURN round($x)", &[("x", Value::Float(sign * x))]).rows,
+                [vec![Value::Float(sign * expected)]]
+            );
+        }
+    }
+}
+
+#[test]
 fn syntax_and_runtime_errors() {
     let snap = random_graph(1);
     let syntax = [
         ("MATCH (a RETURN a", 9),
         ("RETURN 'abc", 7),
-        ("MATCH (a)<-[e]->(b) RETURN a", 16),
+        ("MATCH (a)<-[e]->>(b) RETURN a", 16),
         ("CREATE (a) RETURN a", 0),
         ("MATCH (a) RETURN a LIMIT", 24),
         ("RETURN 1 +", 10),
-        ("MATCH (a)-[*3..1]->(b) RETURN a", 12),
+        ("MATCH (a)-[*-3..1]->(b) RETURN a", 12),
         ("RETURN 99999999999999999999", 7),
         ("RETURN $", 7),
         ("RETURN 1 ;; 2", 9),
@@ -1772,6 +1961,158 @@ fn aggregates_in_order_by_read_the_rows_before_the_projection() {
         let text = "MATCH (n) RETURN n.v AS k, count(*) AS c ORDER BY sum(k)";
         let e = query(snap, text, &BTreeMap::new()).unwrap_err().to_string();
         assert!(e.contains("which have no column `k`"), "{e}");
+    }
+}
+
+/// After aggregation or `DISTINCT` too, a column hides the variable of its name: a naive
+/// computation, and the same projection of rows that are distinct anyway without `DISTINCT`.
+#[test]
+fn columns_hide_variables_after_distinct_and_aggregation() {
+    let snap = Graph::directed().commit("");
+    let rows = "UNWIND [[1, 2], [2, 1], [3, 0], [0, 3]] AS p WITH p[0] AS a, p[1] AS b";
+    let ask = |text: &str| -> Vec<Vec<i64>> {
+        let int = |v: &Value| match v {
+            Value::Int(x) => *x,
+            other => panic!("{text}: {other:?}"),
+        };
+        let r = run(&snap, &format!("{rows} {text}"));
+        r.rows
+            .iter()
+            .map(|row| row.iter().map(int).collect())
+            .collect()
+    };
+    let up = [[0, 3], [1, 2], [2, 1], [3, 0]];
+    let down = [[3, 0], [2, 1], [1, 2], [0, 3]];
+    for (text, expected) in [
+        (
+            "WITH DISTINCT a AS b, b AS c WHERE b = 1 RETURN b, c",
+            &up[1..2],
+        ),
+        (
+            "WITH a AS b, b AS c, count(*) AS n WHERE b = 1 RETURN b, c",
+            &up[1..2],
+        ),
+        ("RETURN DISTINCT a AS b, b AS c ORDER BY b", &up),
+        (
+            "RETURN DISTINCT a AS b, b AS c ORDER BY b DESC LIMIT 1",
+            &down[..1],
+        ),
+        ("RETURN a AS b, sum(b) AS a ORDER BY a", &down),
+        // The aggregate still reads the variable.
+        (
+            "RETURN a AS b, sum(b) AS a ORDER BY sum(b) + b, sum(b)",
+            &down,
+        ),
+    ] {
+        assert_eq!(ask(text), expected, "{text}");
+    }
+    for items in [
+        "a AS b, b AS c",
+        "b AS a, a AS b",
+        "a AS a, b AS b",
+        "a % 3 AS a, a AS b, b AS c",
+        "a AS b, b + 1 AS c",
+        "a AS b, b + 1 AS a",
+        "a + 1 AS a, b + 1 AS b",
+    ] {
+        for key in ["a", "b", "-b", "a + 1", "b + 1", "b + 1 + a", "a % 3 - b"] {
+            for rest in [
+                format!("ORDER BY {key}"),
+                format!("ORDER BY {key} DESC LIMIT 2"),
+                format!("WHERE {key} > 1"),
+            ] {
+                let expected = ask(&format!("WITH {items}, 1 AS n {rest} RETURN *"));
+                for text in [
+                    format!("WITH DISTINCT {items}, 1 AS n {rest} RETURN *"),
+                    format!("WITH {items}, count(*) AS n {rest} RETURN *"),
+                ] {
+                    assert_eq!(ask(&text), expected, "{text}");
+                }
+            }
+        }
+    }
+}
+
+/// After aggregation or `DISTINCT`, a subquery reads the columns (and variables that are items);
+/// every other name is a new variable in it: brute force on the arcs.
+#[test]
+fn subqueries_after_distinct_and_aggregation_may_use_the_names_that_are_gone() {
+    for seed in 0..60 {
+        let snap = random_graph(3_000 + seed);
+        let arcs = arcs(&snap);
+        let leads = |a: &str, b: &str| arcs.iter().any(|(u, v, _)| u == a && v == b);
+        let starts: BTreeSet<&String> = arcs.iter().map(|(a, ..)| a).collect();
+        let ends: BTreeSet<&String> = arcs.iter().map(|(_, b, _)| b).collect();
+        let both: Vec<Vec<Value>> = starts.intersection(&ends).map(|a| vec![s(a)]).collect();
+        let ask = |text: &str| run(&snap, &format!("MATCH (a)-->(b) {text}")).rows;
+        for text in [
+            "WITH a, count(*) AS n WHERE EXISTS { MATCH (b)-->(a) } RETURN id(a) ORDER BY id(a)",
+            "WITH DISTINCT a WHERE EXISTS { MATCH (b)-->(a) } RETURN id(a) ORDER BY id(a)",
+            // A variable that is an item is read from its column.
+            "WITH DISTINCT a AS x WHERE EXISTS { MATCH (b)-->(a) } RETURN id(x) ORDER BY id(x)",
+            "WITH a AS x, count(*) AS n WHERE EXISTS { MATCH (b)-->(x) WHERE \
+             EXISTS { MATCH (b)-->(a) } } RETURN id(x) ORDER BY id(x)",
+            "WITH DISTINCT a AS x WHERE any(y IN [x] WHERE EXISTS { MATCH (b)-->(a) WHERE a = y }) \
+             RETURN id(x) ORDER BY id(x)",
+        ] {
+            assert_eq!(ask(text), both, "seed {seed}: {text}");
+        }
+        // The column `a` hides the variable `a`, although that is an item too.
+        let back: Vec<Vec<Value>> = arcs
+            .iter()
+            .filter(|(x, a, _)| leads(a, x))
+            .map(|(x, a, _)| vec![s(x), s(a)])
+            .collect();
+        for text in [
+            "WITH DISTINCT b AS a, a AS x WHERE EXISTS { MATCH (a)-->(x) } \
+             RETURN id(x), id(a) ORDER BY id(x), id(a)",
+            "WITH b AS a, a AS x, count(*) AS n WHERE (a)-->(x) \
+             RETURN id(x), id(a) ORDER BY id(x), id(a)",
+        ] {
+            assert_eq!(ask(text), back, "seed {seed}: {text}");
+        }
+        let ids =
+            |order: &[&String]| -> Vec<Vec<Value>> { order.iter().map(|a| vec![s(a)]).collect() };
+        let mut order: Vec<&String> = starts.iter().copied().collect();
+        order.sort_by_key(|a| (ends.contains(a), *a));
+        assert_eq!(
+            ask(
+                "WITH DISTINCT a ORDER BY EXISTS { MATCH (b)-->(a) }, id(a) \
+                 RETURN id(a)"
+            ),
+            ids(&order),
+            "seed {seed}"
+        );
+        // Inside an aggregate it reads the rows before the projection.
+        let returned = |a: &str| {
+            let back = arcs.iter().filter(|(u, v, _)| u == a && leads(v, a));
+            back.count()
+        };
+        order.sort_by_key(|a| (returned(a), *a));
+        assert_eq!(
+            ask("WITH a, count(*) AS n \
+                 ORDER BY sum(CASE WHEN EXISTS { MATCH (b)-->(a) } THEN 1 ELSE 0 END), id(a) \
+                 RETURN id(a)"),
+            ids(&order),
+            "seed {seed}"
+        );
+    }
+    let snap = random_graph(0);
+    for (text, why) in [
+        (
+            "MATCH (a)-->(b) WITH DISTINCT a WHERE (a)-->(b) RETURN a",
+            "cannot introduce the variable `b`",
+        ),
+        // The variable of the comprehension must not capture the column.
+        (
+            "MATCH (a)-->(b) WITH DISTINCT a AS x WHERE any(x IN [1] WHERE (a)-->()) RETURN x",
+            "`a` is not one",
+        ),
+    ] {
+        let e = query(&snap, text, &BTreeMap::new())
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains(why), "{text}: {e}");
     }
 }
 
@@ -2087,8 +2428,7 @@ fn operators_bind_as_documented() {
 /// the stack and takes about three times as much.
 fn on_a_small_stack(f: impl FnOnce() + Send + 'static) {
     let mib = if cfg!(debug_assertions) { 3 } else { 1 };
-    let thread = std::thread::Builder::new().stack_size(mib << 20);
-    thread.spawn(f).unwrap().join().unwrap();
+    small_stack(mib).spawn(f).unwrap().join().unwrap();
 }
 
 /// A graph with the edge a -> b.

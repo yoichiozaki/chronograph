@@ -316,6 +316,40 @@ fn reference_graphs_terminate_without_admissible_swaps() {
     }
 }
 
+/// Rounds without attempts draw nothing, so that no cancellation stopped `niter * m` of them.
+#[test]
+fn reference_graphs_without_attempts_return_at_once() {
+    let same = in_time(|| {
+        let mut g = Graph::undirected();
+        g.add_nodes(["a", "b", "c", "d", "e", "f"]).unwrap();
+        g.add_edges([("a", "b", 1), ("c", "d", 2)]).unwrap();
+        let s = g.commit("sparse");
+        [false, true].iter().all(|&connectivity| {
+            [random_reference, lattice_reference].iter().all(|make| {
+                edge_list(&make(&s, usize::MAX, connectivity, 0).unwrap()) == edge_list(&s)
+            })
+        })
+    });
+    assert!(same);
+}
+
+/// With fewer than two edges the number of edges was once reported instead.
+#[test]
+fn connected_swaps_need_a_connected_graph_whatever_its_edges() {
+    let edges = [("a", "b", 1), ("c", "d", 1)];
+    for m in 0..=2 {
+        let mut g = Graph::undirected();
+        g.add_nodes(["a", "b", "c", "d"]).unwrap();
+        g.add_edges(edges[..m].iter().copied()).unwrap();
+        let result = connected_double_edge_swap(&g.commit("four"), 1, 0);
+        assert!(matches!(result, Err(Error::NotConnected(_))), "{m} edges");
+    }
+    let mut g = Graph::undirected();
+    g.add_nodes(["a", "b", "c"]).unwrap();
+    let result = connected_double_edge_swap(&g.commit("three"), 1, 0);
+    assert!(matches!(result, Err(Error::InvalidArgument(_))));
+}
+
 #[test]
 fn reference_graphs_keep_degrees() {
     let mut rng = 1u64;

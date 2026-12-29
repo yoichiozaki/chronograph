@@ -20,10 +20,11 @@
 //! stays a node.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ops::Range;
 use std::sync::Arc;
 
 use super::places::Places;
-use super::store::{Source, Store};
+use super::store::{Source, Store, is_new};
 use crate::attrs::{Attrs, Value};
 use crate::cancel::{poll, poll_by, sort};
 use crate::error::{Error, Result};
@@ -42,14 +43,11 @@ type Edge = (Arc<str>, Arc<str>, Arc<str>);
 /// The parallel edges to write, with their records, or `None` for those to remove.
 type Edits = Vec<(Edge, Option<Value>)>;
 
-/// The label of a blank node that the workspace does not have yet. Labels of the data have no space,
-/// so nothing can be mistaken for it; [`change`] gives it one of theirs.
+/// The label of a blank node that the workspace does not have yet. Labels of the data have no space, so
+/// no term can be mistaken for it; [`change`] gives it one of theirs. A node that is no term can have any
+/// ID, also this one, so nobody may look for a new blank node in the workspace (see [`is_new`]).
 pub(super) fn new_label(kind: &str, n: u64) -> Arc<str> {
     format!("{kind} {n}").into()
-}
-
-fn is_new(label: &str) -> bool {
-    label.contains(' ')
 }
 
 /// Adds a document to the dataset that `g` holds: the RDF merge of the two, in which the blank nodes
@@ -84,9 +82,17 @@ pub(super) fn change(
     let changes = deleted.map(|q| (q, false));
     for (q, there) in changes.chain(inserted.iter().map(|q| (q, true))) {
         poll_by(4);
+        let mut labels = Vec::new();
+        quad_labels(q, &mut labels);
+        let new = labels.iter().any(|label| is_new(label));
         let edge = edge_of(q);
-        let rec = store.src.record(&edge.0, &edge.1, &edge.2);
-        if store.has_annotation(q).unwrap_or(rec.is_some()) == there {
+        let rec = if new {
+            None
+        } else {
+            store.src.record(&edge.0, &edge.1, &edge.2)
+        };
+        let known = if new { None } else { store.has_annotation(q) };
+        if known.unwrap_or(rec.is_some()) == there {
             continue;
         }
         if there {
@@ -96,8 +102,6 @@ pub(super) fn change(
         }
         // Most quads are one parallel edge and nothing else depends on them: they have no blank
         // node, and nothing in the workspace annotates their triple.
-        let mut labels = Vec::new();
-        quad_labels(q, &mut labels);
         let attributes = rec.and_then(decode_record).map(|(_, attrs)| attrs);
         if labels.is_empty()
             && attributes.is_none_or(|attrs| attrs.is_empty())
@@ -252,8 +256,13 @@ impl<'a> Region<'a> {
     }
 
     /// Adds a triple that a reifier may annotate: its parallel edge, if it is asserted, and the
-    /// reifiers that the workspace has for it in this graph.
+    /// reifiers that the workspace has for it in this graph. (It has none for one with a new blank node.)
     fn annotate(&mut self, q: Quad) {
+        let mut labels = Vec::new();
+        quad_labels(&q, &mut labels);
+        if labels.iter().any(|label| is_new(label)) {
+            return;
+        }
         let src = &self.store.src;
         let (term, key) = (
             triple_term(&q),
@@ -502,8 +511,8 @@ impl<'a> Region<'a> {
     }
 
     /// The labels that change: every blank node of `quads` gets the one that loading the dataset
-    /// would give it, unless its component has something that RDF does not see. If copies of a
-    /// component went, this adds the last copies to `quads`, which take over their numbers.
+    /// would give it, unless its component has something that RDF does not see. If numbers of copies
+    /// of a component are free then, this adds the last copies to `quads`, which take them.
     fn labels(&mut self, quads: &mut HashSet<Quad>) -> Result<HashMap<Arc<str>, Arc<str>>> {
         let fixed = self.fixed(quads);
         let mut free: HashSet<Arc<str>> = self
@@ -514,59 +523,32 @@ impl<'a> Region<'a> {
             .collect();
         let mut families: BTreeMap<String, Family> = BTreeMap::new();
         for label in &free {
-            if let Some((key, copy, node)) = parse_stable_label(label) {
-                let family = families.entry(key.into()).or_default();
-                family.free.insert(copy);
-                family.nodes.insert(node);
+            if let Some((key, copy, _)) = parse_stable_label(label) {
+                families.entry(key.into()).or_default().free.insert(copy);
             }
         }
         for c in self.components(quads, &fixed)? {
             let family = families.entry(c.key().into()).or_default();
-            family
-                .nodes
-                .extend(c.nodes.iter().map(|(_, n)| end(&c, *n)));
             family.components.push(c);
         }
-
-        let mut last: HashSet<Arc<str>> = HashSet::new();
-        for (key, family) in &families {
-            if family.components.len() < family.free.len() {
-                let copies = self.copies(key, family);
-                let gone = family.free.range(..copies).count();
-                let left = copies - gone + family.components.len();
-                let numbers = (left..copies).filter(|n| !family.free.contains(n));
-                last.extend(numbers.filter_map(|n| self.member(key, n, family)));
-            }
+        for (key, family) in &mut families {
+            poll();
+            // A blank node that keeps its label keeps the number.
+            family.free.retain(|&copy| {
+                let members = self.places.members(key, copy);
+                !members.is_empty() && members.iter().all(|label| free.contains(label))
+            });
+            family.copies = self.places.copies(key);
+            family.rest = family.copies.clone();
+            let there: usize = family.copies.iter().map(Range::len).sum();
+            family.end = there - family.free.len() + family.components.len();
         }
-        if !last.is_empty() {
-            for label in &last {
-                self.reach(label);
-            }
-            self.read_blanks();
-            let more = std::mem::take(&mut self.quads);
-            for c in self.components(&more, &self.fixed(&more))? {
-                // A component that was edited by hand can have a label that is not its own.
-                let copy = c.nodes.iter().find_map(|(label, _)| last.get(label));
-                if let Some((key, copy, _)) = copy.and_then(|label| parse_stable_label(label))
-                    && key == c.key()
-                {
-                    let family = families.get_mut(key).expect("the family of a copy");
-                    family.free.insert(copy);
-                    free.extend(c.nodes.iter().map(|(label, _)| label.clone()));
-                    family.components.push(c);
-                }
-            }
-            quads.extend(more);
-        }
+        self.close(&mut families, &mut free, quads)?;
 
         let mut names = HashMap::new();
         for (key, family) in &families {
             poll();
-            if family.components.is_empty() {
-                continue;
-            }
-            let more = (self.copies(key, family)..).filter(|n| !family.free.contains(n));
-            let mut numbers = family.free.iter().copied().chain(more);
+            let mut numbers = family.numbers();
             for c in &family.components {
                 poll_by(4);
                 let label = |copy: usize, n: usize| -> Arc<str> {
@@ -584,6 +566,62 @@ impl<'a> Region<'a> {
             }
         }
         Ok(names)
+    }
+
+    /// Takes the copies of each family that have a number from `end` on out of the workspace, to give them
+    /// one of those that are free before it. A copy that has to keep its label leaves one number less to
+    /// fill, so another one may have to move instead. Each round reads as many more as had to stay so far:
+    /// this takes few rounds, but reads all copies if all of them have to stay.
+    fn close(
+        &mut self,
+        families: &mut BTreeMap<String, Family>,
+        free: &mut HashSet<Arc<str>>,
+        quads: &mut HashSet<Quad>,
+    ) -> Result<()> {
+        // What was read on the way, by the labels of the blank nodes.
+        let mut read: Vec<Option<Component>> = Vec::new();
+        let mut places: HashMap<Arc<str>, usize> = HashMap::new();
+        loop {
+            let mut last: Vec<(String, usize, Arc<str>)> = Vec::new();
+            for (key, family) in &mut *families {
+                let mut from = family.end;
+                while let Some(copy) = family.last(from) {
+                    poll();
+                    let member = self.places.members(key, copy).swap_remove(0);
+                    self.reach(&member);
+                    last.push((key.clone(), copy, member));
+                    from = family.end.saturating_sub(family.stay);
+                }
+            }
+            if last.is_empty() {
+                return Ok(());
+            }
+            self.read_blanks();
+            let more = std::mem::take(&mut self.quads);
+            for c in self.components(&more, &self.fixed(&more))? {
+                places.extend(c.nodes.iter().map(|(label, _)| (label.clone(), read.len())));
+                read.push(Some(c));
+            }
+            quads.extend(more);
+            for (key, copy, member) in last {
+                let family = families.get_mut(&key).expect("the family of a copy");
+                if copy < family.end {
+                    continue;
+                }
+                // A component that was edited by hand can have a label that is not its own.
+                let c = places
+                    .get(&member)
+                    .and_then(|&i| read[i].take_if(|c| c.key() == key));
+                if let Some(c) = c {
+                    family.free.insert(copy);
+                    free.extend(c.nodes.iter().map(|(label, _)| label.clone()));
+                    family.components.push(c);
+                } else {
+                    family.stay += 1;
+                    family.end -= 1;
+                }
+            }
+        }
     }
 
     /// The blank nodes of the workspace that keep their labels: a blank node or a quad of their
@@ -669,37 +707,6 @@ impl<'a> Region<'a> {
         });
         n
     }
-
-    /// The label of a blank node that the workspace has of the copy number `copy` of a component. It
-    /// need not have all of them, whatever their canonical numbers are: attributes can stand for a
-    /// reifier.
-    fn member(&self, key: &str, copy: usize, family: &Family) -> Option<Arc<str>> {
-        let mut labels = family.nodes.iter().map(|&n| stable_label(key, copy, n));
-        labels.find(|label| self.exists(label)).map(Arc::from)
-    }
-
-    /// How many copies of a component the workspace has, by their labels: the mapping numbers them
-    /// without a gap. (After edits by hand there can be one; then this is the end of some run.)
-    fn copies(&self, key: &str, family: &Family) -> usize {
-        let there = |copy: usize| self.member(key, copy, family).is_some();
-        if !there(0) {
-            return 0;
-        }
-        let mut end = 1;
-        while there(end) {
-            end *= 2;
-        }
-        let mut last = end / 2;
-        while end - last > 1 {
-            let middle = last + (end - last) / 2;
-            if there(middle) {
-                last = middle;
-            } else {
-                end = middle;
-            }
-        }
-        end
-    }
 }
 
 /// The components of a region that have the same hash, and so labels that differ in the number of
@@ -708,10 +715,47 @@ impl<'a> Region<'a> {
 struct Family {
     /// Numbers of copies that the workspace has and that lose their labels.
     free: BTreeSet<usize>,
-    /// What the labels of the blank nodes of a copy end with (see [`stable_label`]): of all of them if
-    /// `components` has one, else of those that the workspace has.
-    nodes: BTreeSet<Option<usize>>,
     components: Vec<Component>,
+    /// The numbers of all copies that the workspace has, and those that nobody looked at yet. A merge or
+    /// an edit by hand can leave holes in them.
+    copies: Vec<Range<usize>>,
+    rest: Vec<Range<usize>>,
+    /// Where the numbers end if no hole is left, except for the copies after it that have to stay.
+    end: usize,
+    /// How many of those there are.
+    stay: usize,
+}
+
+impl Family {
+    /// The last of the copies that nobody looked at yet, if its number is not less than `from`.
+    fn last(&mut self, from: usize) -> Option<usize> {
+        while let Some(run) = self.rest.last_mut() {
+            if run.end <= from {
+                return None;
+            }
+            match run.next_back() {
+                Some(copy) if self.free.contains(&copy) => {}
+                Some(copy) => return Some(copy),
+                None => drop(self.rest.pop()),
+            }
+        }
+        None
+    }
+
+    /// The numbers that no copy has or that are free, in ascending order.
+    fn numbers(&self) -> impl Iterator<Item = usize> {
+        let ends = self.copies.iter().map(|run| run.end);
+        let starts = self.copies.iter().map(|run| run.start);
+        let holes = std::iter::once(0)
+            .chain(ends)
+            .zip(starts.chain([usize::MAX]));
+        let mut holes = holes.flat_map(|(from, to)| from..to).peekable();
+        let mut free = self.free.iter().copied().peekable();
+        std::iter::from_fn(move || match (free.peek(), holes.peek()) {
+            (Some(a), Some(b)) if a < b => free.next(),
+            _ => holes.next(),
+        })
+    }
 }
 
 /// What the label of the blank node with the canonical number `n` of a component ends with.

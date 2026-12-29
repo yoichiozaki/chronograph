@@ -8,20 +8,20 @@ use chronograph_core::lp::LinearProgram;
 use chronograph_core::ontology::Reasoner;
 use chronograph_core::query::{ColumnKind, column_kinds};
 use chronograph_core::{
-    Attrs, Components, ConnectivityOptions, Direction, Error, Graph, Nodes, PageRankIndex,
-    SNAPSHOT_FORMAT_VERSION, Savepoint, ShortestPaths, Snapshot, SsspOptions, UpdateMode,
-    UpdatePolicy, VERSION, Value, ValueChange, VersionId, amend_with, common_ancestor, diff,
-    diff_by_content, execute, merge_bases, merge_changes_with, merge_with, query, rebase_with,
-    revert_with,
+    Attrs, Components, ConnectivityOptions, Direction, Error, Graph, MergeOptions, Nodes,
+    PageRankIndex, Resolution, SNAPSHOT_FORMAT_VERSION, Savepoint, ShortestPaths, Snapshot,
+    SsspOptions, UpdateMode, UpdatePolicy, VERSION, Value, ValueChange, VersionId, amend_with,
+    common_ancestor, diff, diff_by_content, execute, merge_bases, merge_changes_with, merge_with,
+    query, rebase_with, revert_with,
 };
 
 use crate::args::{Args, What};
 use crate::convert::{
-    ApiError, WriteValue, base64_decode, base64_encode, diff_json, float, int, map_json,
+    ApiError, Decisions, WriteValue, base64_decode, base64_encode, diff_json, float, int, map_json,
     read_attrs, read_diff, read_int, read_params, type_name, typed_value_json, uint, value_json,
 };
 use crate::json::{self, Json, obj};
-use crate::{datalog, exact, library, ontology, stream};
+use crate::{datalog, exact, library, ontology, standing, stream};
 
 /// An incremental index held by the session.
 pub(crate) enum Index {
@@ -30,6 +30,7 @@ pub(crate) enum Index {
     PageRank(PageRankIndex),
     Datalog(chronograph_core::Datalog),
     Standing(chronograph_core::StandingQuery),
+    StandingSparql(chronograph_core::sparql::StandingQuery),
     Shacl(chronograph_core::shacl::Validator),
     Reasoner(Reasoner),
 }
@@ -43,6 +44,9 @@ impl Index {
             Index::PageRank(p) => Index::PageRank(p.at(target)?),
             Index::Datalog(d) => Index::Datalog(d.at(target)?),
             Index::Standing(q) => Index::Standing(crate::standing::at(q, target)?),
+            Index::StandingSparql(q) => {
+                Index::StandingSparql(q.at(target).map_err(|e| query_error(q.text(), e))?)
+            }
             Index::Shacl(v) => Index::Shacl(v.at(target)?),
             Index::Reasoner(r) => Index::Reasoner(r.at(target)?),
         })
@@ -56,6 +60,7 @@ impl Index {
             Index::PageRank(p) => p.snapshot(),
             Index::Datalog(d) => d.snapshot(),
             Index::Standing(q) => q.snapshot(),
+            Index::StandingSparql(q) => q.snapshot(),
             Index::Shacl(v) => v.snapshot(),
             Index::Reasoner(r) => r.snapshot(),
         }
@@ -69,6 +74,7 @@ impl Index {
             Index::PageRank(p) => p.mode(),
             Index::Datalog(d) => d.mode(),
             Index::Standing(q) => q.mode(),
+            Index::StandingSparql(q) => q.mode(),
             Index::Shacl(v) => v.mode(),
             Index::Reasoner(r) => r.mode(),
         }
@@ -155,7 +161,7 @@ fn opt_str_json(s: Option<String>) -> Json {
     s.map_or(Json::Null, Json::Str)
 }
 
-fn opt_int(x: Option<i64>) -> Json {
+pub(crate) fn opt_int(x: Option<i64>) -> Json {
     x.map_or(Json::Null, |x| int(i128::from(x)))
 }
 
@@ -213,12 +219,28 @@ fn values(a: &Args) -> Result<WriteValue, ApiError> {
     })
 }
 
-/// Whether nodes follow from their edges where a request applies changes: `"implied_nodes": true`.
-fn nodes(a: &Args) -> Result<Nodes, ApiError> {
-    Ok(if a.bool_or("implied_nodes", false)? {
+/// How a request brings changes together: whether nodes follow from their edges (`"implied_nodes":
+/// true`), and what becomes of conflicts (`"resolve"`: a side, or a list of decisions).
+fn options(a: &Args) -> Result<MergeOptions<'static>, ApiError> {
+    let nodes = if a.bool_or("implied_nodes", false)? {
         Nodes::Implied
     } else {
         Nodes::Explicit
+    };
+    let options = MergeOptions::from(nodes);
+    Ok(match a.opt("resolve") {
+        None | Some(Json::Null) => options,
+        Some(Json::Str(side)) if side == "ours" => options.with_resolution(Resolution::Ours),
+        Some(Json::Str(side)) if side == "theirs" => options.with_resolution(Resolution::Theirs),
+        Some(Json::Arr(items)) => {
+            let decisions = Decisions::read(items)?;
+            options.with_resolver(move |conflict| Ok(decisions.about(conflict)))
+        }
+        Some(_) => {
+            return Err(ApiError::request(
+                "resolve must be \"ours\", \"theirs\" or a list of decisions",
+            ));
+        }
     })
 }
 
@@ -549,6 +571,7 @@ fn index_summary(handle: u64, index: &Index) -> Json {
         }
         Index::Datalog(d) => datalog::summary(handle, d),
         Index::Standing(q) => crate::standing::summary(handle, q),
+        Index::StandingSparql(q) => crate::standing_sparql::summary(handle, q),
         Index::Shacl(v) => crate::shacl::summary(handle, v),
         Index::Reasoner(r) => ontology::summary(handle, r),
     }
@@ -924,29 +947,29 @@ impl Session {
             }
             "apply_diff" => {
                 let mut g = self.snapshot(a, "snapshot")?.branch();
-                g.apply_diff_with(&read_diff(a.req("diff")?)?, nodes(a)?)?;
+                g.apply_diff_with(&read_diff(a.req("diff")?)?, options(a)?)?;
                 let (message, t) = (a.str_or("message", "")?, a.opt_i64("timestamp")?);
                 Out::Snapshot(commit(&mut g, message, t)?)
             }
             "merge" => {
                 let (ours, theirs) = (self.snapshot(a, "ours")?, self.snapshot(a, "theirs")?);
                 let (message, t) = (a.str_or("message", "merge")?, a.opt_i64("timestamp")?);
-                Out::Snapshot(merge_with(&ours, &theirs, message, t, nodes(a)?)?)
+                Out::Snapshot(merge_with(&ours, &theirs, message, t, options(a)?)?)
             }
             "rebase" => {
                 let (s, onto) = (self.snapshot(a, "snapshot")?, self.snapshot(a, "onto")?);
-                Out::Snapshot(rebase_with(&s, &onto, nodes(a)?)?)
+                Out::Snapshot(rebase_with(&s, &onto, options(a)?)?)
             }
             "amend" => {
                 let s = self.snapshot(a, "snapshot")?;
                 let (v, changes) = (version(a, "version")?, read_diff(a.req("diff")?)?);
                 let message = a.str_or("message", "amend")?;
-                Out::Snapshot(amend_with(&s, v, &changes, message, nodes(a)?)?)
+                Out::Snapshot(amend_with(&s, v, &changes, message, options(a)?)?)
             }
             "revert" => {
                 let (s, v) = (self.snapshot(a, "snapshot")?, version(a, "version")?);
                 let message = a.str_or("message", "revert")?;
-                Out::Snapshot(revert_with(&s, v, message, nodes(a)?)?)
+                Out::Snapshot(revert_with(&s, v, message, options(a)?)?)
             }
             "ancestor" => {
                 let (s, v) = (self.snapshot(a, "snapshot")?, version(a, "version")?);
@@ -1024,7 +1047,7 @@ impl Session {
             }
             "merge_changes" => {
                 let (ours, theirs) = (self.snapshot(a, "ours")?, self.snapshot(a, "theirs")?);
-                Out::Value(diff_json(&merge_changes_with(&ours, &theirs, nodes(a)?)?))
+                Out::Value(diff_json(&merge_changes_with(&ours, &theirs, options(a)?)?))
             }
             "merge_bases" => {
                 let (x, y) = (self.snapshot(a, "a")?, self.snapshot(a, "b")?);
@@ -1050,6 +1073,10 @@ impl Session {
                 let result = query(&s, text, &params).map_err(|e| query_error(text, e))?;
                 let table = table(text, &params, result.columns, &result.rows, write)?;
                 Out::Value(Json::Obj(table))
+            }
+            "query_history" => {
+                let (s, write) = (self.snapshot(a, "snapshot")?, values(a)?);
+                Out::Value(standing::history(&s, a, write)?)
             }
             "execute" => {
                 let parent = self.snapshot(a, "parent")?;
@@ -1145,10 +1172,13 @@ impl Session {
                     )?),
                     "datalog" => Index::Datalog(datalog::build(&s, a)?),
                     "standing_query" => Index::Standing(crate::standing::build(&s, a)?),
+                    "standing_sparql" => {
+                        Index::StandingSparql(crate::standing_sparql::build(&s, a)?)
+                    }
                     "reasoner" => Index::Reasoner(ontology::build(&s, a)?),
                     other => {
                         return Err(ApiError::request(format!(
-                            "request.kind must be \"shortest_paths\", \"components\", \"pagerank\", \"datalog\", \"standing_query\", \"shacl\" or \"reasoner\", not {other:?}"
+                            "request.kind must be \"shortest_paths\", \"components\", \"pagerank\", \"datalog\", \"standing_query\", \"standing_sparql\", \"shacl\" or \"reasoner\", not {other:?}"
                         )));
                     }
                 })
@@ -1244,6 +1274,7 @@ impl Session {
                 ]),
                 Index::Datalog(d) => datalog::read(d, a)?,
                 Index::Standing(q) => crate::standing::read(q),
+                Index::StandingSparql(q) => Json::Written(q.result().to_json()?),
                 Index::Shacl(v) => crate::shacl::read(v, a)?,
                 Index::Reasoner(r) => ontology::read(r, a)?,
             }),
@@ -1259,7 +1290,7 @@ impl Session {
             "datalog" => Out::Value(datalog::evaluate(&self.snapshot(a, "snapshot")?, a)?),
             op if op.starts_with("standing_") => {
                 let standing = |key: &str| match self.index(a, key)? {
-                    Index::Standing(q) => Ok(q),
+                    q @ (Index::Standing(_) | Index::StandingSparql(_)) => Ok(q),
                     _ => Err(ApiError::request(format!(
                         "{}: {op} needs a standing query index",
                         a.field(key)
@@ -1290,6 +1321,10 @@ impl Session {
                     ontology::Output::Snapshot(s) => Out::Snapshot(s),
                     ontology::Output::SnapshotWith(s, extra) => Out::Executed(s, None, extra),
                 }
+            }
+            "sparql_query_history" => {
+                let s = self.snapshot(a, "snapshot")?;
+                Out::Value(crate::standing_sparql::history(&s, a)?)
             }
             "sparql_query" => {
                 match crate::sparql::query(&self.snapshot(a, "snapshot")?, a, &query_error)? {

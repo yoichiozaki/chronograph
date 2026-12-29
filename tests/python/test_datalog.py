@@ -13,6 +13,7 @@ cycles.
 from __future__ import annotations
 
 import copy
+import math
 import random
 import re
 import threading
@@ -164,6 +165,15 @@ def check_explanation(d: cg.Datalog, s: cg.Snapshot, steps: list[DatalogStep]) -
 
 
 class DatalogTest(unittest.TestCase):
+    def test_conservative_rebuild_names_the_smallest_removed_label(self) -> None:
+        for labels in (["Zed", "Alpha"], ["Alpha", "Zed"]):
+            g = cg.Graph()
+            g.add_node("a", {"labels": labels})
+            d = cg.datalog(g.commit("v1"), "has_label(X, L) :- label(X, L).", policy="conservative")
+            g.del_node_attr("a", "labels")
+            reason = d.at(g.commit("v2")).stats["reason"]
+            self.assertIn('label "Alpha" of node "a" removed', reason or "")
+
     def test_relations_and_members(self) -> None:
         g = cg.Graph(directed=True)
         g.add_nodes(["a", "b", "c"])
@@ -202,6 +212,24 @@ class DatalogTest(unittest.TestCase):
         self.assertTrue(d.contains("w", ("a", 2**64 - 1, 2**64)))
         self.assertFalse(d.contains("f", ("b", 1)))
         self.assertTrue(d.contains("t", ("a", ["x", 1.5, None])))
+
+    def test_nans_come_after_every_other_number(self) -> None:
+        negative, positive = math.copysign(math.nan, -1.0), math.copysign(math.nan, 1.0)
+        g = cg.Graph()
+        g.add_node("a", {"p": positive, "n": negative, "i": 0, "low": -math.inf, "high": math.inf})
+        g.add_node("b", {"p": positive, "n": negative})
+        d = cg.datalog(
+            g.commit(),
+            "r(X) :- attr(_, _, X). low(N, M) :- node(N), M = min V : { attr(N, _, V) }."
+            " high(M) :- M = max V : { r(V) }.",
+        )
+
+        def shown(x: object) -> object:
+            return math.copysign(1.0, x) if isinstance(x, float) and math.isnan(x) else str(x)
+
+        self.assertEqual([shown(x) for (x,) in d.relation("r")], ["-inf", "0", "inf", -1.0, 1.0])
+        self.assertEqual([(n, shown(x)) for n, x in d.relation("low")], [("a", "-inf"), ("b", -1.0)])
+        self.assertEqual([shown(x) for (x,) in d.relation("high")], [1.0])
 
     def test_random_histories_match_the_definitions(self) -> None:
         listed = 0
