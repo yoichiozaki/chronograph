@@ -142,7 +142,7 @@ pub type Explanation = Vec<ExplanationStep>;
 
 /// The relation names that explanations use for what the programs of the profiles define. Rules of
 /// one's own cannot define them.
-const RELATIONS: &[&str] = &[
+pub(super) const RELATIONS: &[&str] = &[
     "triple",
     "inconsistent",
     "class",

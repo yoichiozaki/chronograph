@@ -3,7 +3,7 @@
 
 use std::time::{Duration, Instant};
 
-use super::reasoner::strings;
+use super::reasoner::{RELATIONS, strings};
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -2144,9 +2144,12 @@ fn class_level_rules_decide_subsumption_and_satisfiability() {
                     assert_eq!(steps[0].relation, "unsat");
                     let used: Vec<_> = steps.iter().filter_map(|s| s.rule.as_deref()).collect();
                     assert!(used.contains(rule), "case {k}: {c}: {used:?}");
-                    assert!(steps.iter().all(|s| s.relation != "other"), "{steps:?}");
+                    assert!(
+                        steps.iter().all(|s| RELATIONS.contains(&&*s.relation)),
+                        "{steps:?}"
+                    );
                     check_explanation(&r, &steps);
-                    explained.extend(used);
+                    explained.extend(used.into_iter().map(str::to_owned));
                 }
             }
         }
@@ -2155,7 +2158,7 @@ fn class_level_rules_decide_subsumption_and_satisfiability() {
     let missing: Vec<_> = rules::OWL_VALUE_RULES
         .iter()
         .map(|rule| rule.name)
-        .filter(|name| !explained.contains(name))
+        .filter(|&name| !explained.contains(name))
         .collect();
     assert!(missing.is_empty(), "{missing:?}");
     // The intersection is not a subclass of the conjuncts' subclass at the instance level.
@@ -2450,7 +2453,7 @@ fn conclusions_about_classes_hold_in_every_small_model() {
             let steps = r.explain_unsatisfiable(&class).unwrap().unwrap();
             check_explanation(&r, &steps);
             let new = |rule: &str| rules::OWL_VALUE_RULES.iter().any(|r| r.name == rule);
-            by_values += u32::from(steps.iter().filter_map(|s| s.rule).any(new));
+            by_values += u32::from(steps.iter().filter_map(|s| s.rule.as_deref()).any(new));
         }
         let (on_properties, on_classes): (Vec<Axiom>, Vec<Axiom>) =
             small.axioms.iter().partition(|a| {
@@ -2507,10 +2510,8 @@ fn conclusions_about_classes_hold_in_every_small_model() {
             classes: [0; 4].map(|_: u8| bits(2)),
             values: [[0; 4]; 3],
         };
-        for p in 0..3 {
-            for x in 0..size {
-                m.values[p][x] = bits(1);
-            }
+        for values in &mut m.values {
+            values[..size].fill_with(|| bits(1));
         }
         // Independent properties are seldom inverses or subproperties.
         for p in 0..3 {
@@ -3596,9 +3597,18 @@ fn rules_of_ones_own_that_cannot_stand_are_errors_at_their_place() {
     for profile in [Profile::Rdfs, Profile::OwlRl] {
         let r = Reasoner::build(&s, profile).unwrap();
         for (name, _) in r.datalog().relations().iter().filter(|r| &*r.0 != "t") {
-            let rule = format!("{name}(X) :- t(X, _, _).");
-            let error = with_rules(&s, &rule).map(|_| ()).unwrap_err().to_string();
-            assert!(error.contains("not for rules"), "{name}: {error}");
+            assert!(RELATIONS.contains(&&**name), "{name}");
+            for rule in [
+                format!("{name}(X) :- t(X, _, _)."),
+                format!("mine(X) :- t(X, _, _), {name}(X)."),
+            ] {
+                // The clauses of the snapshot may be read, but not derived.
+                if **name == *"triple" && rule.starts_with("mine") {
+                    continue;
+                }
+                let error = with_rules(&s, &rule).map(|_| ()).unwrap_err().to_string();
+                assert!(error.contains("not for rules"), "{rule}: {error}");
+            }
         }
     }
 }
