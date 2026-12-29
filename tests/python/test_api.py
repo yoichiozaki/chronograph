@@ -576,12 +576,12 @@ class Ownership(unittest.TestCase):
             its["version_id"] = getattr(obj, "version_id", None)
             if isinstance(obj, cg.StandingQuery):
                 its["other"] = obj.at(self.later)
-            elif isinstance(obj, sparql.StandingQuery):
+            elif isinstance(obj, (sparql.StandingQuery, ontology.Reasoner, shacl.Validator)):
                 its["versions"] = [obj.snapshot]
             elif isinstance(obj, cg.Diff):
                 its["other"] = obj.inverse()
             elif isinstance(obj, algorithms.LinearProgramResult):
-                its["program"] = self.programs[obj.status != "optimal"]
+                its |= {"program": self.programs[obj.status != "optimal"], "variable": 0, "constraint": 0}
             elif isinstance(obj, algorithms.MulticommodityFlowResult):
                 its |= {"snapshot": self.new, "commodities": [("a", "c")]}
             required = [p for p in inspect.signature(value).parameters.values() if p.default is p.empty]
@@ -595,6 +595,8 @@ class Ownership(unittest.TestCase):
             for name in dir(obj):
                 if name.startswith("_") or name in inherited:
                     continue
+                if name in ("cost_range", "rhs_range") and getattr(obj, "status", "optimal") != "optimal":
+                    continue  # there is no basis whose range it could be
                 with self.subTest(kind=kind, member=name):
                     try:
                         first = read(obj, name)
@@ -617,11 +619,14 @@ class Ownership(unittest.TestCase):
             "StandingQuery": {"result", "params", "stats", "changes", "timeline"},
             "LinearProgramResult": {"x", "duals", "reduced_costs", "ray", "stats"},
             "MulticommodityFlowResult": {"routed", "flows", "lengths", "potentials", "stats"},
-            "Datalog": {"relation", "relations", "explain", "stats"},
+            "Datalog": {"relation", "relations", "explain", "stats", "timeline"},
             "DatalogChanges": {"added", "removed"},
             "LocalIndex": {"value", "values", "stats"},
-            "Reasoner": {"triples", "equivalent_classes", "explain", "explain_unsatisfiable", "explain_inconsistency"},
-            "Validator": {"results", "stats"},
+            "Reasoner": {
+                *("triples", "equivalent_classes", "explain", "explain_unsatisfiable", "explain_inconsistency"),
+                "timeline",
+            },
+            "Validator": {"results", "stats", "timeline"},
             "MergeConflictError": {"conflicts"},
         }.items():
             self.assertLessEqual(names, found[kind], kind)

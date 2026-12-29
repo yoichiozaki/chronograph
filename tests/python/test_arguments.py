@@ -1143,6 +1143,10 @@ class Arguments(unittest.TestCase):
             ("from_edges", "edges"): (lambda x: cg.from_edges([("a", "b", 1, x)]).edges(data=True), attrs),
             ("local_index", "function"): (lambda x: cg.local_index(s, lambda *_: x).values(), attrs),
             ("query", "params"): (lambda x: cg.query(s, "RETURN $x, $y, $z", x).rows, attrs),
+            ("explain", "params"): (
+                lambda x: cg.explain(s, "UNWIND [1, 2, 7] AS n WITH n WHERE n IN $z.x RETURN $y, n", x, run=True),
+                attrs,
+            ),
             ("query_history", "params"): (lambda x: cg.query_history(s, "RETURN $x, $y, $z", x).spans, attrs),
             ("Conflict.settle", "value"): (settled, attrs),
             ("execute", "params"): (lambda x: cg.execute(s.branch(), "RETURN $x, $y, $z", x).rows, attrs),
@@ -1231,6 +1235,7 @@ class Arguments(unittest.TestCase):
             ("sparql.select", "params"),
             ("sparql.ask", "params"),
             ("sparql.construct", "params"),
+            ("sparql.explain", "params"),
             ("sparql.query_history", "params"),
             ("sparql.standing_query", "params"),
             ("sparql.update", "params"),

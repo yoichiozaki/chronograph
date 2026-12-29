@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import ipaddress
 import json
 import os
@@ -317,9 +318,15 @@ def _print(data: bytes) -> None:
     if not hasattr(sys.stdout, "buffer"):
         sys.stdout.write(data.decode())
         return
-    sys.stdout.flush()
-    sys.stdout.buffer.write(data)
-    sys.stdout.buffer.flush()
+    try:
+        sys.stdout.flush()
+        sys.stdout.buffer.write(data)
+        sys.stdout.buffer.flush()
+    except OSError as exc:
+        # The C library of Windows calls a pipe that nobody reads any more an invalid argument.
+        if os.name == "nt" and exc.errno == errno.EINVAL:
+            raise BrokenPipeError(errno.EPIPE, os.strerror(errno.EPIPE)) from exc
+        raise
 
 
 def _lines(lines: list[str]) -> bytes:
