@@ -412,6 +412,12 @@ fn hash_str(s: &str) -> u64 {
     h.finish()
 }
 
+impl std::hash::Hash for Term {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        state.write_u64(hash(self));
+    }
+}
+
 fn hash(t: &Term) -> u64 {
     let mut h = Hasher::new();
     match t {

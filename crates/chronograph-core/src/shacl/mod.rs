@@ -183,6 +183,7 @@ use crate::rdf::blank::{Labels, Origin, Shared};
 use crate::rdf::check::is_triple;
 use crate::rdf::graphs::Held;
 use crate::rdf::{self, Dataset, Format, Graphs, RDF_TYPE, RdfView};
+use crate::spans::{Follow, Moved, QueryHistory, along};
 use crate::sssp::{UpdateMode, UpdatePolicy};
 use crate::symbols::Handle;
 use crate::version::{VersionId, VersionMeta, descendant_path};
@@ -1382,6 +1383,12 @@ impl Validator {
         })
     }
 
+    /// One [`Validator::changes`] per target, each the previous version or a descendant,
+    /// starting at this validator. An error identifies the failing target.
+    pub fn timeline(&self, versions: &[Snapshot]) -> Result<Vec<ValidationChanges>> {
+        crate::spans::timeline(self, versions, Self::at, Self::changes)
+    }
+
     /// The same validator with another update policy for future [`Validator::at`] calls. `O(1)`.
     pub fn with_policy(&self, policy: UpdatePolicy) -> Validator {
         Validator {
@@ -1503,4 +1510,50 @@ impl Validator {
 /// Validates the default graph of `data` against `shapes` once.
 pub fn validate(data: &Snapshot, shapes: &Shapes) -> Result<ValidationReport> {
     Ok(Validator::build(data, shapes)?.report())
+}
+
+/// Spans of validation results from `since` (or the root) through `snapshot` along
+/// its parent line. Each occurrence of a repeated result has its own span.
+pub fn history(
+    snapshot: &Snapshot,
+    graphs: &Graphs,
+    shapes: &Shapes,
+    policy: UpdatePolicy,
+    since: Option<VersionId>,
+) -> Result<QueryHistory<ValidationResult>> {
+    along(snapshot, since, |first| {
+        Validator::build_on(first, graphs, shapes, policy)
+    })
+}
+
+impl Follow for Validator {
+    type Row = ValidationResult;
+    type Key = ValidationResult;
+
+    fn key(row: &Self::Row) -> Self::Key {
+        row.clone()
+    }
+
+    fn columns(&self) -> Vec<String> {
+        vec!["result".into()]
+    }
+
+    fn rows(&self) -> Vec<Self::Row> {
+        self.results().to_vec()
+    }
+
+    fn next(&self, version: &Snapshot) -> Result<Moved<Self>> {
+        let query = self.at(version)?;
+        let changes = self.changes(&query)?;
+        Ok(Moved {
+            query,
+            added: changes.added,
+            removed: changes.removed,
+        })
+    }
+
+    fn effort(&self) -> (UpdateMode, Option<&String>, u64) {
+        let stats = self.stats();
+        (stats.mode, stats.reason.as_ref(), stats.work)
+    }
 }

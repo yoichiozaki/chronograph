@@ -14,6 +14,7 @@ use crate::once::Once;
 use crate::rdf::check::check_graphs;
 use crate::rdf::mapping::edge_key;
 use crate::rdf::{Graphs, RdfView};
+use crate::spans::{Follow, Moved, QueryHistory, along};
 use crate::sssp::{UpdateMode, UpdatePolicy};
 use crate::version::VersionId;
 
@@ -644,6 +645,12 @@ impl Reasoner {
         })
     }
 
+    /// One [`Reasoner::changes`] per target, each the previous version or a descendant,
+    /// starting at this reasoner. An error identifies the failing target.
+    pub fn timeline(&self, versions: &[Snapshot]) -> Result<Vec<EntailmentChanges>> {
+        crate::spans::timeline(self, versions, Self::at, Self::changes)
+    }
+
     /// The entailed triples, generalized ones included: facts `(subject, predicate, object)`. The
     /// column orders (S, P, O) and (P, O, S) can be scanned: `cax-sco` and `rdfs9` join in both.
     pub(crate) fn triple_facts(&self) -> Facts<'_> {
@@ -823,5 +830,76 @@ impl Reasoner {
         let mut g = self.snapshot().branch();
         g.add_records(&edges)?;
         Ok(g.commit(message))
+    }
+}
+
+/// Spans of entailed RDF triples (including assertions) from `since` or the root through
+/// `snapshot` along its parent line. `None` matches any node ID in that position.
+pub fn history(
+    snapshot: &Snapshot,
+    graphs: &Graphs,
+    profile: Profile,
+    options: DatalogOptions,
+    pattern: (Option<&str>, Option<&str>, Option<&str>),
+    since: Option<VersionId>,
+) -> Result<QueryHistory<(String, String, String)>> {
+    along(snapshot, since, |first| {
+        Ok(Triples {
+            reasoner: Reasoner::build_on(first, graphs, profile, options)?,
+            pattern,
+        })
+    })
+}
+
+struct Triples<'a> {
+    reasoner: Reasoner,
+    pattern: (Option<&'a str>, Option<&'a str>, Option<&'a str>),
+}
+
+impl Triples<'_> {
+    fn matching(&self, mut triples: Vec<TripleIds>) -> Vec<TripleIds> {
+        let (subject, predicate, object) = self.pattern;
+        triples.retain(|(s, p, o)| {
+            cancel::poll();
+            subject.is_none_or(|id| id == s)
+                && predicate.is_none_or(|id| id == p)
+                && object.is_none_or(|id| id == o)
+        });
+        triples
+    }
+}
+
+impl Follow for Triples<'_> {
+    type Row = TripleIds;
+    type Key = TripleIds;
+
+    fn key(row: &Self::Row) -> Self::Key {
+        row.clone()
+    }
+
+    fn columns(&self) -> Vec<String> {
+        vec!["subject".into(), "predicate".into(), "object".into()]
+    }
+
+    fn rows(&self) -> Vec<Self::Row> {
+        self.matching(self.reasoner.triples())
+    }
+
+    fn next(&self, version: &Snapshot) -> Result<Moved<Self>> {
+        let reasoner = self.reasoner.at(version)?;
+        let changes = self.reasoner.changes(&reasoner)?;
+        Ok(Moved {
+            query: Self {
+                reasoner,
+                pattern: self.pattern,
+            },
+            added: self.matching(changes.added.triples),
+            removed: self.matching(changes.removed.triples),
+        })
+    }
+
+    fn effort(&self) -> (UpdateMode, Option<&String>, u64) {
+        let stats = self.reasoner.stats();
+        (stats.mode, stats.reason.as_ref(), stats.work)
     }
 }

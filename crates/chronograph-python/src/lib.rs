@@ -88,6 +88,10 @@ mod exc {
 fn to_py_err(e: core::Error) -> PyErr {
     use core::Error as E;
     let msg = e.to_string();
+    let e = match e {
+        E::AtVersion { source, .. } => *source,
+        e => e,
+    };
     match e {
         E::NodeNotFound(id) => exc::NodeNotFoundError::new_err((id,)),
         E::EdgeNotFound(u, v) => exc::EdgeNotFoundError::new_err(((u, v),)),

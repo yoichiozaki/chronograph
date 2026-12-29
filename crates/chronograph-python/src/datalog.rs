@@ -8,6 +8,7 @@ use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
 
 use crate::attrs::{to_value, value_to_py};
 use crate::cancel::{Compute, Objects, sequence};
+use crate::standing::{History, history, snapshots};
 use crate::{IntoPyResult, PySnapshot, arg, cannot_pickle, exc, parse_policy, type_name};
 
 pub(crate) fn datalog_stats<'py>(
@@ -186,6 +187,21 @@ impl PyDatalog {
         let (a, b) = (self.inner.clone(), other.inner.clone());
         let inner = py.compute(move || a.changes(&b)).py()?;
         Ok(PyDatalogChanges { inner })
+    }
+
+    /// The changes for each snapshot in ``versions``, starting here. Each snapshot must be the
+    /// preceding one or a descendant of it.
+    fn timeline(
+        &self,
+        py: Python<'_>,
+        versions: &Bound<'_, PyAny>,
+    ) -> PyResult<Vec<PyDatalogChanges>> {
+        let (me, versions) = (self.inner.clone(), snapshots(versions)?);
+        let line = py.compute(move || me.timeline(&versions)).py()?;
+        Ok(line
+            .into_iter()
+            .map(|inner| PyDatalogChanges { inner })
+            .collect())
     }
 
     /// Number of facts of a relation the program defines.
@@ -368,10 +384,37 @@ pub(crate) fn datalog(
         .map_err(|(text, e)| program_err(&text, e))
 }
 
-/// Adds ``Datalog``, ``DatalogChanges`` and ``datalog`` to the extension module.
+/// The versions in which each fact of ``relation`` held.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+#[pyo3(signature = (snapshot, program, relation, policy, max_facts, max_work, since))]
+fn _datalog_history<'py>(
+    py: Python<'py>,
+    snapshot: PyRef<'_, PySnapshot>,
+    program: &str,
+    relation: String,
+    policy: &str,
+    #[pyo3(from_py_with = arg::max_facts)] max_facts: u64,
+    #[pyo3(from_py_with = arg::max_work)] max_work: u64,
+    since: Option<&str>,
+) -> PyResult<History<'py>> {
+    let options = DatalogOptions::new()
+        .with_policy(parse_policy(policy)?)
+        .with_max_facts(max_facts)
+        .with_max_work(max_work);
+    let since = since.map(str::parse::<core::VersionId>).transpose().py()?;
+    let (snap, text) = (snapshot.inner.clone(), program.to_owned());
+    let found = py
+        .compute(move || core::datalog_history_with(&snap, &text, &relation, options, since))?
+        .map_err(|e| program_err(program, e))?;
+    history(py, found, |rows| facts_to_py(py, rows))
+}
+
+/// Adds the Datalog bindings to the extension module.
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyDatalog>()?;
     m.add_class::<PyDatalogChanges>()?;
     m.add_function(wrap_pyfunction!(datalog, m)?)?;
+    m.add_function(wrap_pyfunction!(_datalog_history, m)?)?;
     Ok(())
 }

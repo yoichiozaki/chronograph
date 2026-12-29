@@ -58,7 +58,7 @@ pub use integrate::{
 pub(crate) use reasoner::is_rdf;
 pub use reasoner::{
     EntailmentChanges, EntailmentCounts, Entailments, Explanation, ExplanationKind,
-    ExplanationStep, INFERRED_ATTRIBUTE, Inconsistency, Reasoner,
+    ExplanationStep, INFERRED_ATTRIBUTE, Inconsistency, Reasoner, history,
 };
 pub use repair::{Conflict, Removal, Repair, RepairMethod, RepairOptions, repair};
 pub use rules::{RuleInfo, RuleTable, rule_table};

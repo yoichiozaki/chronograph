@@ -275,6 +275,9 @@ cg.query(v2.snapshot, "MATCH (n) RETURN n LIMIT 1", {}, 1);
 | `query_explain` | `snapshot`, `query`, `params` ({}), `run` (false), `max_rows` | `{steps, maintained, reason, text}`: [how the query is answered](slow-queries.md). Each step is `{kind, part, binds, access, lookup, estimate, rows, tried, steps}`; `rows` and `tried` are `null` without `run` |
 | `query_history` | `snapshot`, `query`, `params` ({}), `since` (a version of the history), `max_rows`, `typed` (false) | `{columns, spans: [{row, since, until, since_time, until_time}], stats}`: every row that the query has had along the history, with the versions in which it came and went ([details](standing-queries.md#what-a-query-has-returned-query_history)) |
 | `sparql_query_history` | `snapshot`, `query`, `params`, `base`, `now`, `seed`, `max_solutions` as for `sparql_query`, `since` | the same for the solutions of a SPARQL `SELECT` or `ASK`, with node IDs in the rows ([details](sparql.md#what-a-query-has-returned-query_history)) |
+| `datalog_history` | `snapshot`, `program`, `relation`, `since`, `policy`, `max_facts`, `max_work` | as for `query_history`, with a fact of the relation as `row` and columns `"0"`, `"1"`, … |
+| `ontology_history` | `snapshot`, `subject`, `predicate`, `object` (omit any to match all node IDs there), `since`, `profile`, `graph`, `policy`, `max_facts`, `max_work` | as for `query_history`, with an entailed triple `[subject, predicate, object]` as `row`, including asserted triples |
+| `shacl_history` | `snapshot`, `graph`, `shapes` or `shapes_data`, `shapes_format`, `shapes_base`, `shapes_graph`, `since`, `policy` | as for `query_history`, with one column `"result"` and a validation result object as `row`; validates the asserted data against fixed shapes |
 | `execute` | `parent`, `query`, `params` ({}), `max_rows`, `edits` ([]), `message` (""), `timestamp`, `typed` (false) | child snapshot of `parent` with the `edits` and then the statement applied ([changing a workspace](query.md#changing-a-workspace)): the summary plus `columns`, `kinds`, `rows` and `counters` (`{nodes_created, nodes_deleted, edges_created, edges_deleted, properties_set, labels_added, labels_removed}`); nothing is registered when it fails |
 | `run` | `snapshot`, `algorithm`, `args` ({}) | the algorithm's result; operators return a snapshot |
 | `linear_program` | `objective`, `constraints` ([]), `bounds`, `maximize` (false), `float_guidance` (true), `basis`, `max_pivots`, `rhs_ranges`, `cost_ranges` | an exact linear program's `{status, objective, x, duals, reduced_costs, ray, basis, stats}`, with `by_name` if it has names and the ranges asked for ([above](#protocol)) |
@@ -305,7 +308,10 @@ cg.query(v2.snapshot, "MATCH (n) RETURN n LIMIT 1", {}, 1);
 | `index` with `kind` `"standing_query"` | `snapshot`, `query`, `params` ({}), `policy` ("conservative"), `max_rows` ([standing queries](standing-queries.md#rust-and-webassembly)) | index summary with `maintained`, `columns` and `rows` (the row count); `index_at` moves it, `index_read` returns `{columns, rows}` like `query`, with [typed values](#operations) |
 | `index` with `kind` `"standing_sparql"` | `snapshot`, `query` (a [standing SPARQL](sparql.md#standing-queries) `SELECT` or `ASK`), `params`, `base`, `now`, `seed`, `max_solutions` as for `sparql_query`; `policy` ("conservative") | index summary with `maintained`, `variables` and `rows` (the row count); `index_at` moves it, `index_read` returns the same SPARQL results JSON as `sparql_query` |
 | `standing_changes` | `index`, `other`: two `standing_query` or two `standing_sparql` indexes of one query with the same options (`IndexMismatchError` otherwise; policies, `max_rows` and `max_solutions` may differ) in one lineage | `{version, added, removed}`: multiset difference of the result pages; SPARQL rows are arrays of RDF node IDs in `variables` order (`null` for unbound, one empty row for `ASK` true) |
-| `standing_timeline` | `index` (either kind of standing query), `snapshots`: handles of versions, each the same as or a descendant of the one before | `[{version, added, removed}, ...]`, one feed per version |
+| `standing_timeline` | `index` (either kind of standing query), `snapshots`: handles of versions, each the same as or a descendant of the one before, starting at the index | `[{version, added, removed}, ...]`, one feed per version |
+| `datalog_timeline` | `index` (`datalog`), `snapshots` as for `standing_timeline` | one `datalog_changes` feed per version |
+| `shacl_timeline` | `index` (`shacl`), `snapshots` as for `standing_timeline` (also for a validator of entailments, which moves its reasoner itself) | one `shacl_changes` feed per version |
+| `ontology_timeline` | `index` (`reasoner`), `snapshots` as for `standing_timeline` | one `ontology_changes` feed per version |
 | `shacl_validate` | `data` (a snapshot) and `graph`, or `reasoner` (an index); `shapes` or `shapes_data`, `shapes_format`, `shapes_base`, `shapes_graph` | `{conforms, results}` ([SHACL](shacl.md#webassembly)) |
 | `shacl_changes` | `index`, `other`: two `shacl` indexes with the same shapes and data graph, or entailments of the same profile (`IndexMismatchError` otherwise), in one lineage | `{version, added, removed}`: the results that only `other` has and those that only `index` has |
 | `shacl_report` | `index` (a `shacl` index) | snapshot of the validation report graph |
@@ -430,7 +436,8 @@ new]]}`, with `null` for "not set"; missing lists are empty. A change set replay
 integral float values (at any depth) are `$float` tags, which the wrapper returns as `Float64`
 objects (usable in arithmetic through `valueOf()`) and sends back as floats, so the float `1.0`
 never becomes the integer `1`. The same form keeps the types of conflict details (`base`, `ours`,
-`theirs`), of [Datalog](datalog.md#webassembly) facts and bindings (`datalog_changes` included), which
+`theirs`), of [Datalog](datalog.md#webassembly) facts and bindings (including `datalog_changes`,
+`datalog_timeline` and `datalog_history`), which
 can be sent back to `index_read` and `explain`, and of the rows of [standing Cypher queries](standing-queries.md)
 (`index_read`, `standing_changes`, `standing_timeline`), where a change from `1` to `1.0` removes one
 row and adds another. The attributes of `content` and the rows of `query` and `execute` have it when

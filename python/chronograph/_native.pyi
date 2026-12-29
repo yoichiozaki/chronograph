@@ -98,6 +98,7 @@ __all__ = [
     "_arrow_tables",
     "_csr_arrays",
     "_csr_rows",
+    "_datalog_history",
     "_draft",
     "_exact_arithmetic",
     "_execute",
@@ -112,6 +113,7 @@ __all__ = [
     "_ontology_align",
     "_ontology_evaluate",
     "_ontology_generate",
+    "_ontology_history",
     "_ontology_integrate",
     "_ontology_reasoner",
     "_ontology_repair",
@@ -144,6 +146,7 @@ __all__ = [
     "_rdf_triple",
     "_rdf_xsd",
     "_sequence_allowed",
+    "_shacl_history",
     "_shacl_shapes",
     "_shacl_validator",
     "_shacl_validator_of_reasoner",
@@ -1062,6 +1065,7 @@ class Datalog:
     def with_policy(self, policy: Policy) -> Datalog: ...
     def at(self, target: Snapshot) -> Datalog: ...
     def changes(self, other: Datalog) -> DatalogChanges: ...
+    def timeline(self, versions: Iterable[Snapshot]) -> list[DatalogChanges]: ...
     def __copy__(self) -> Self: ...
     def __deepcopy__(self, memo: object, /) -> Self: ...
 
@@ -1388,6 +1392,15 @@ def datalog(
     max_facts: SupportsIndex = 10_000_000,
     max_work: SupportsIndex = 1_000_000_000,
 ) -> Datalog: ...
+def _datalog_history(
+    snapshot: Snapshot,
+    program: str,
+    relation: str,
+    policy: Policy,
+    max_facts: SupportsIndex,
+    max_work: SupportsIndex,
+    since: str | None,
+) -> _QueryHistory: ...
 def _pagerank(
     snapshot: Snapshot, damping: FloatInput, max_iterations: SupportsIndex, tolerance: FloatInput
 ) -> tuple[list[tuple[str, float]], int, bool]: ...
@@ -1512,12 +1525,13 @@ def _standing_query(
 ) -> _StandingQuery: ...
 
 # (The columns, the rows, for each of them the versions and times since and until which it was there, and the stats.)
-_QueryHistory = tuple[
+_History = tuple[
     list[str],
-    list[tuple[AttrValue | None, ...]],
+    _T,
     list[tuple[str, str | None, int | None, int | None]],
     HistoryStats,
 ]
+_QueryHistory = _History[list[tuple[AttrValue | None, ...]]]
 
 def _query_history(
     snapshot: Snapshot,
@@ -1958,6 +1972,7 @@ class _ShaclValidator:
     def at(self, target: Snapshot) -> _ShaclValidator: ...
     def at_reasoner(self, target: _Reasoner) -> _ShaclValidator: ...
     def changes(self, other: _ShaclValidator) -> tuple[str, list[_ShaclResult], list[_ShaclResult]]: ...
+    def timeline(self, versions: Iterable[Snapshot]) -> list[tuple[str, list[_ShaclResult], list[_ShaclResult]]]: ...
     def with_policy(self, policy: Policy) -> _ShaclValidator: ...
 
 def _shacl_shapes(
@@ -1967,6 +1982,9 @@ def _shacl_validator(
     snapshot: Snapshot, shapes: _ShaclShapes, policy: Policy, graphs: Sequence[str | None]
 ) -> _ShaclValidator: ...
 def _shacl_validator_of_reasoner(reasoner: _Reasoner, shapes: _ShaclShapes, policy: Policy) -> _ShaclValidator: ...
+def _shacl_history(
+    snapshot: Snapshot, shapes: _ShaclShapes, policy: Policy, graphs: Sequence[str | None], since: str | None
+) -> _History[list[_ShaclResult]]: ...
 
 # Ontology toolkit (wrapped by chronograph.ontology).
 
@@ -2028,6 +2046,7 @@ class _Reasoner:
     def materialize_into(self, graph: str | None, message: str) -> Snapshot: ...
     def at(self, target: Snapshot) -> _Reasoner: ...
     def changes(self, other: _Reasoner) -> tuple[str, _Entailments, _Entailments]: ...
+    def timeline(self, versions: Iterable[Snapshot]) -> list[tuple[str, _Entailments, _Entailments]]: ...
     def with_policy(self, policy: str) -> _Reasoner: ...
 
 def _ontology_reasoner(
@@ -2038,6 +2057,16 @@ def _ontology_reasoner(
     max_work: SupportsIndex,
     graphs: Sequence[str | None],
 ) -> _Reasoner: ...
+def _ontology_history(
+    snapshot: Snapshot,
+    profile: str,
+    policy: Policy,
+    max_facts: SupportsIndex,
+    max_work: SupportsIndex,
+    graphs: Sequence[str | None],
+    pattern: tuple[str | None, str | None, str | None],
+    since: str | None,
+) -> _QueryHistory: ...
 def _ontology_rules(profile: str) -> list[tuple[str, str, bool, str]]: ...
 def _ontology_align(
     a: Snapshot, b: Snapshot, threshold: FloatInput, structural: bool, properties: bool, subsumptions: bool

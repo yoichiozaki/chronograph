@@ -5,9 +5,10 @@
 
 use chronograph_core::datalog::DatalogOptions;
 use chronograph_core::ontology::{
-    AlignOptions, Correspondence, Entailments, EntityKind, Explanation, Inconsistency,
-    IntegrateOptions, PairOptions, Profile, Reasoner, Relation, Repair, RepairMethod,
-    RepairOptions, Vocabulary, align, evaluate, generate_pair, integrate, repair, rule_table,
+    AlignOptions, Correspondence, EntailmentChanges, Entailments, EntityKind, Explanation,
+    Inconsistency, IntegrateOptions, PairOptions, Profile, Reasoner, Relation, Repair,
+    RepairMethod, RepairOptions, Vocabulary, align, evaluate, generate_pair, integrate, repair,
+    rule_table,
 };
 use chronograph_core::rdf::{self, Format, Prefixes};
 use chronograph_core::{Snapshot, UpdatePolicy};
@@ -16,6 +17,7 @@ use crate::args::Args;
 use crate::convert::{ApiError, float, uint, value_json};
 use crate::json::{Json, obj};
 use crate::rdf::graphs_json;
+use crate::standing::{history_json, since};
 
 /// What an ontology operation produced.
 pub(crate) enum Output {
@@ -55,14 +57,17 @@ fn policy(a: &Args) -> Result<UpdatePolicy, ApiError> {
     }
 }
 
+fn options(a: &Args) -> Result<DatalogOptions, ApiError> {
+    let d = DatalogOptions::new();
+    Ok(d.with_policy(policy(a)?)
+        .with_max_facts(a.u64_or("max_facts", d.max_facts)?)
+        .with_max_work(a.u64_or("max_work", d.max_work)?))
+}
+
 /// The `reasoner` kind of `index`: `snapshot`, `profile` ("owl-rl"), `graph` (what it reads, see
 /// [`Args::graphs`]), `policy` ("conservative"), `max_facts`, `max_work`.
 pub(crate) fn build(s: &Snapshot, a: &Args) -> Result<Reasoner, ApiError> {
-    let d = DatalogOptions::new();
-    let options = DatalogOptions::new()
-        .with_policy(policy(a)?)
-        .with_max_facts(a.u64_or("max_facts", d.max_facts)?)
-        .with_max_work(a.u64_or("max_work", d.max_work)?);
+    let options = options(a)?;
     let graphs = a.graphs("graph")?;
     Ok(Reasoner::build_on(s, &graphs, profile(a)?, options)?)
 }
@@ -143,10 +148,8 @@ fn inconsistencies_json(found: &[Inconsistency]) -> Json {
     Json::Arr(found.iter().map(one).collect())
 }
 
-/// `ontology_changes` (`index`, `other`: two reasoners) → `{version, added, removed}`, each
-/// `{triples, unsatisfiable, inconsistencies}` as `index_read` lists them.
-pub(crate) fn changes(r: &Reasoner, other: &Reasoner) -> Result<Json, ApiError> {
-    let c = r.changes(other)?;
+/// One feed of `ontology_changes` or `ontology_timeline`.
+pub(crate) fn changes(c: &EntailmentChanges) -> Json {
     let entailments = |e: &Entailments| {
         obj([
             ("triples", triples_json(&e.triples)),
@@ -154,11 +157,11 @@ pub(crate) fn changes(r: &Reasoner, other: &Reasoner) -> Result<Json, ApiError> 
             ("inconsistencies", inconsistencies_json(&e.inconsistencies)),
         ])
     };
-    Ok(obj([
+    obj([
         ("version", Json::Str(c.version_id.to_string())),
         ("added", entailments(&c.added)),
         ("removed", entailments(&c.removed)),
-    ]))
+    ])
 }
 
 /// `index_read` on a reasoner: `query` (`"triples"` by default, `"inferred"`, `"classes"`,
@@ -394,6 +397,22 @@ pub(crate) fn run(
     reasoner: &dyn Fn(&str) -> Result<Reasoner, ApiError>,
 ) -> Result<Output, ApiError> {
     Ok(match op {
+        "ontology_history" => {
+            let pattern = (
+                a.opt_str("subject")?,
+                a.opt_str("predicate")?,
+                a.opt_str("object")?,
+            );
+            let found = chronograph_core::ontology::history(
+                &snapshot("snapshot")?,
+                &a.graphs("graph")?,
+                profile(a)?,
+                options(a)?,
+                pattern,
+                since(a)?,
+            )?;
+            Output::Value(history_json(&found, |(s, p, o)| strs(&[s, p, o])))
+        }
         "ontology_materialize" => {
             let r = reasoner("index")?;
             let message = a.str_or("message", "materialize")?;

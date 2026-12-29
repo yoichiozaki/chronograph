@@ -10,6 +10,12 @@ use crate::attrs::value_to_py;
 use crate::cancel::{Compute, Objects};
 use crate::{IntoPyResult, PySnapshot, cannot_pickle, parse_policy, query};
 
+pub(crate) fn snapshots(versions: &Bound<'_, PyAny>) -> PyResult<Vec<core::Snapshot>> {
+    crate::cancel::sequence(versions, "an ordered iterable of snapshots")?
+        .map(|s| Ok(s?.extract::<PyRef<'_, PySnapshot>>()?.inner.clone()))
+        .collect()
+}
+
 fn stats<'py>(py: Python<'py>, s: &StandingStats) -> PyResult<Bound<'py, PyDict>> {
     let d = PyDict::new(py);
     d.set_item("mode", s.mode.as_str())?;

@@ -1301,21 +1301,48 @@ impl Session {
                     Index::Datalog(d) => Some(d),
                     _ => None,
                 })?;
-                Out::Value(datalog::changes(x, y)?)
+                Out::Value(datalog::changes(&x.changes(y)?))
             }
             "shacl_changes" => {
                 let (x, y) = self.compared(a, op, "shacl", |i| match i {
                     Index::Shacl(v) => Some(v),
                     _ => None,
                 })?;
-                Out::Value(crate::shacl::changes(x, y)?)
+                Out::Value(crate::shacl::changes(&x.changes(y)?))
             }
             "ontology_changes" => {
                 let (x, y) = self.compared(a, op, "reasoner", |i| match i {
                     Index::Reasoner(r) => Some(r),
                     _ => None,
                 })?;
-                Out::Value(ontology::changes(x, y)?)
+                Out::Value(ontology::changes(&x.changes(y)?))
+            }
+            "datalog_timeline" | "shacl_timeline" | "ontology_timeline" => {
+                let versions = || standing::snapshots(a, &|h| self.snapshots.get(&h).cloned());
+                let feeds = match (op, self.index(a, "index")?) {
+                    ("datalog_timeline", Index::Datalog(d)) => d
+                        .timeline(&versions()?)?
+                        .iter()
+                        .map(datalog::changes)
+                        .collect(),
+                    ("shacl_timeline", Index::Shacl(v)) => v
+                        .timeline(&versions()?)?
+                        .iter()
+                        .map(crate::shacl::changes)
+                        .collect(),
+                    ("ontology_timeline", Index::Reasoner(r)) => r
+                        .timeline(&versions()?)?
+                        .iter()
+                        .map(ontology::changes)
+                        .collect(),
+                    _ => {
+                        return Err(ApiError::request(format!(
+                            "{}: wrong index kind for {op}",
+                            a.field("index")
+                        )));
+                    }
+                };
+                Out::Value(Json::Arr(feeds))
             }
             "index_read" => Out::Value(match self.index(a, "index")? {
                 Index::Paths(p) => match a.opt_str("node")? {
@@ -1387,6 +1414,7 @@ impl Session {
                 }
             }),
             "datalog" => Out::Value(datalog::evaluate(&self.snapshot(a, "snapshot")?, a)?),
+            "datalog_history" => Out::Value(datalog::history(&self.snapshot(a, "snapshot")?, a)?),
             op if op.starts_with("standing_") => {
                 let standing = |key: &str| match self.index(a, key)? {
                     q @ (Index::Standing(_) | Index::StandingSparql(_)) => Ok(q),
@@ -1398,6 +1426,7 @@ impl Session {
                 let resolve = |h: u64| self.snapshots.get(&h).cloned();
                 Out::Value(crate::standing::run(op, a, &standing, &resolve)?)
             }
+            "shacl_history" => Out::Value(crate::shacl::history(a, &|k| self.snapshot(a, k))?),
             "shacl_validate" => {
                 let read = crate::shacl::Handles {
                     snapshot: &|k| self.snapshot(a, k),

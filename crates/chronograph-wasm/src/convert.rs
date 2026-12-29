@@ -94,6 +94,10 @@ impl From<Error> for ApiError {
     fn from(e: Error) -> Self {
         let message = e.to_string();
         let kind = kind_name(e.kind());
+        let e = match e {
+            Error::AtVersion { source, .. } => *source,
+            e => e,
+        };
         let (name, details): (&'static str, Vec<(&'static str, Json)>) = match &e {
             Error::NodeNotFound(n) => ("NodeNotFoundError", vec![("node", Json::Str(n.clone()))]),
             Error::EdgeNotFound(u, v) => ("EdgeNotFoundError", vec![("edge", pair(u, v))]),
