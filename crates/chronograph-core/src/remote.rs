@@ -94,6 +94,8 @@ use crate::repo::{
     history_holds, name_below, refusal, sha256,
 };
 
+/// The failures that a server reports: the status and the name in the first line of the reply. Clients
+/// and servers of other versions know them.
 mod wire {
     pub type Kind = (u16, &'static str);
     pub const COMMIT_NOT_FOUND: Kind = (404, "CommitNotFound");
@@ -1700,11 +1702,12 @@ impl Reply {
         Reply::text(400, format!("BadRequest\n{why}"))
     }
 
-    /// The reply for an error of the repository: its kind and the fields clients rebuild.
+    /// A kind of failure and the fields that clients rebuild the error from.
     fn failure((status, kind): wire::Kind, fields: impl fmt::Display) -> Reply {
         Reply::text(status, format!("{kind}\n{fields}"))
     }
 
+    /// The reply for an error of the repository.
     fn error(e: &Error) -> Reply {
         match e {
             Error::CommitNotFound(id) => Reply::failure(wire::COMMIT_NOT_FOUND, id),

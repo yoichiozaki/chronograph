@@ -1162,6 +1162,14 @@ Versioned knowledge graphs, live queries and exact optimization
 - **Ontology Studio**: the engine runs in a worker, so a long computation can be stopped, and the history is restored. SPARQL
   queries can be watched like those in Cypher, *Over time* shows since when and until when each row of an answer was there, and
   documents in all six formats can be imported and exported (#833).
+- **Servers and remote repositories, second check**: `python -m chronograph serve` completes its requests on SIGTERM, Ctrl+Break and
+  when the console is closed, too, and not only on Ctrl+C. A client begins with the address that has answered before, so
+  `http://localhost` is no longer slow on Windows. A push whose answer was lost succeeds if its commit has arrived, also when
+  others have pushed since. A server that confirms another commit than the one sent is not believed. `Repository.log` takes
+  `limit=` and lists the newest commits first then, without reading the rest (#865).
+- **The core, second check**: `pagerank_index` reaches strict tolerances that it refused, the error about a deep attribute of a parallel
+  edge names the limit of 30 levels, and `conflict.settle` takes integers up to `2**64 - 1` as the weight of a parallel edge. In Rust,
+  `BigInt` and `Rational` follow width, sign and padding of a format for every size (#866).
 - **Static algorithms, second check**: without `top_nodes`, the smallest node of each component is on top in
   `hopcroft_karp_matching` and `bipartite_vertex_cover`, as in `bipartite_sets`. `circulant_graph` takes any integer as an offset.
   `minimum_node_cut(s, a, a)` says that the nodes must differ. `adamic_adar_index` raises `InvalidValueError` for a pair `(u, u)`
