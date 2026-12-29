@@ -767,7 +767,7 @@ fn write_atomic(
     keep_existing: bool,
     ready: impl Fn() -> Result<()>,
 ) -> Result<bool> {
-    try_write_atomic(path, data, keep_existing, ready).map_err(|e| e.error)
+    try_write_atomic(path, data, keep_existing, None, ready).map_err(|e| e.error)
 }
 
 /// Why a file was not written.
@@ -792,11 +792,13 @@ impl From<Error> for Unwritten {
     }
 }
 
-/// [`write_atomic`] for callers that act on the kind of the error.
+/// [`write_atomic`] for callers that act on the kind of the error, or that `held` protects from others:
+/// without that lock nothing is renamed.
 fn try_write_atomic(
     path: &Path,
     data: &[u8],
     keep_existing: bool,
+    held: Option<&LockFile>,
     ready: impl Fn() -> Result<()>,
 ) -> std::result::Result<bool, Unwritten> {
     let _finish = Aside::new();
@@ -828,6 +830,9 @@ fn try_write_atomic(
         let renamed = retrying(&tmp, || {
             if keep_existing && path.exists() {
                 return Ok(Ok(false));
+            }
+            if let Some(Err(e)) = held.map(LockFile::check) {
+                return Ok(Err(e));
             }
             match fs::rename(&tmp, path) {
                 // Windows only says that the access is denied, as it does for other reasons.
@@ -1176,8 +1181,9 @@ fn is_lock(path: &Path) -> bool {
     path.extension().is_some_and(|end| end == "lock")
 }
 
-/// An exclusive lock file, removed on drop. Windows needs it open (see [`LockFile::create`]).
-struct LockFile(PathBuf, #[allow(dead_code)] fs::File);
+/// An exclusive lock file, removed on drop. It stays open, so that its holder can tell whether it is still
+/// there ([`LockFile::check`]).
+struct LockFile(PathBuf, fs::File);
 
 impl LockFile {
     /// Creates the lock file `path`, waiting for others that hold it (`Locked` after `timeout`), unless
@@ -1226,10 +1232,13 @@ impl LockFile {
             use std::os::windows::fs::OpenOptionsExt;
             const GENERIC_WRITE: u32 = 0x4000_0000;
             const DELETE: u32 = 0x0001_0000;
+            const FILE_SHARE_READ_WRITE: u32 = 0x0000_0003;
             const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
-            // Windows deletes the file when this process ends, whatever ends it.
+            // Windows deletes the file when this process ends, whatever ends it, and until then lets
+            // nobody else delete it.
             options
                 .access_mode(GENERIC_WRITE | DELETE)
+                .share_mode(FILE_SHARE_READ_WRITE)
                 .custom_flags(FILE_FLAG_DELETE_ON_CLOSE);
         }
         let mut file = options.open(path)?;
@@ -1240,6 +1249,41 @@ impl LockFile {
         };
         let _ = file.write_all(holder.as_bytes());
         Ok(LockFile(path.to_path_buf(), file))
+    }
+
+    /// An error unless this still keeps others out. A lock can get lost while its holder is at work:
+    /// somebody deletes the file by hand, or a file server closes it when the connection breaks, which
+    /// deletes it (see [`LockFile::create`]). So its holder asks directly before it changes what the lock
+    /// protects.
+    fn check(&self) -> io::Result<()> {
+        #[cfg(unix)]
+        let state = {
+            use std::os::unix::fs::MetadataExt;
+            let id = |file: fs::Metadata| (file.dev(), file.ino());
+            // No other file gets this number while it is open.
+            let mine = self.1.metadata().map(id);
+            mine.and_then(|mine| Ok(fs::symlink_metadata(&self.0).map(id)? == mine))
+        };
+        #[cfg(not(unix))]
+        let state = {
+            use std::io::{Seek, SeekFrom};
+            // What Windows knows of the file can be older than the loss of the connection. A write that
+            // has arrived is not.
+            let mut file = &self.1;
+            let id = std::process::id().to_string();
+            (file.seek(SeekFrom::Start(0)))
+                .and_then(|_| file.write_all(id.as_bytes()))
+                .and_then(|()| flush(file))
+                .map(|()| true)
+        };
+        let why = match state {
+            Ok(true) => return Ok(()),
+            Ok(false) => "another one is in its place".to_owned(),
+            Err(e) => e.to_string(),
+        };
+        // Of no kind that callers take for something else.
+        let lost = format!("the lock {} was lost: {why}", self.0.display());
+        Err(io::Error::other(lost))
     }
 
     /// Removes the lock file `path` if the process that created it is known to run no more, and returns
@@ -1255,7 +1299,7 @@ impl LockFile {
         guard.push(".lock");
         let guard = Path::new(&guard);
         match LockFile::create(guard) {
-            Ok(_held) => is_dead() && fs::remove_file(path).is_ok(),
+            Ok(held) => is_dead() && held.check().is_ok() && fs::remove_file(path).is_ok(),
             Err(_) => {
                 LockFile::remove_dead(guard);
                 false
@@ -1327,7 +1371,10 @@ impl Drop for LockFile {
         // Left behind, it would keep out every writer until somebody deletes it by hand. So nothing
         // stops this either.
         let _finish = Aside::new();
-        let _ = retrying(&self.0, || fs::remove_file(&self.0));
+        // Windows deletes it when it is closed. Elsewhere it could be the lock of somebody else by now.
+        if cfg!(not(windows)) && self.check().is_ok() {
+            let _ = retrying(&self.0, || fs::remove_file(&self.0));
+        }
     }
 }
 
@@ -1650,7 +1697,7 @@ impl Repository {
         bytes: &[u8],
         keep_existing: bool,
     ) -> std::result::Result<(), Unwritten> {
-        let written = try_write_atomic(path, bytes, keep_existing, || {
+        let written = try_write_atomic(path, bytes, keep_existing, None, || {
             links.iter().try_for_each(|link| self.require(link))
         })?;
         match written {
@@ -2403,7 +2450,10 @@ impl Repository {
         match new {
             Some(id) => {
                 let content = format!("{id}\n");
-                let written = write_atomic(&path, content.as_bytes(), false, || self.require(id));
+                let ready = || self.require(id);
+                let written =
+                    try_write_atomic(&path, content.as_bytes(), false, Some(&held), ready)
+                        .map_err(|e| e.error);
                 if creates && !matches!(written, Ok(true)) {
                     drop(held);
                     self.prune_ref_dirs(dir);
@@ -2418,7 +2468,13 @@ impl Repository {
                 })
             }
             None => {
-                match retrying(&path, || fs::remove_file(&path)) {
+                #[cfg(test)]
+                tests::step("ref: delete");
+                let removed = retrying(&path, || match held.check() {
+                    Ok(()) => fs::remove_file(&path).map(Ok),
+                    Err(e) => Ok(Err(e)),
+                });
+                match removed.and_then(|removed| removed) {
                     Ok(()) => {
                         #[cfg(test)]
                         tests::observe(tests::Event::Removed(path.clone()));
@@ -3954,6 +4010,70 @@ mod tests {
         }
     }
 
+    /// A lock that was deleted by hand, or by a file server that lost the connection, is held by somebody
+    /// else by now. Then the ref stays as it is, and so does that lock.
+    #[test]
+    fn a_writer_that_has_lost_its_lock_moves_nothing() {
+        let tmp = TempDir::new("lost");
+        let repo = Repository::init(tmp.0.join("r")).unwrap();
+        let (parent, child) = two_commits();
+        let [parent, child] = [parent, child].map(|c| repo.store(&c).unwrap());
+        repo.update_ref("main", Some(parent), None).unwrap();
+        let changes = [
+            ("main", Some(child), Some(parent), "write: ready"),
+            ("main", None, Some(parent), "ref: delete"),
+            ("p/new", Some(child), None, "write: ready"),
+        ];
+        for (name, new, expected, moment) in changes {
+            for by_another in [false, true] {
+                let lock = repo.path().join("refs").join(format!("{name}.lock"));
+                let path = lock.clone();
+                let hook = move |at: &str| {
+                    if at == moment {
+                        let deleted = fs::remove_file(&path);
+                        // Windows lets nobody delete it.
+                        assert_eq!(deleted.is_ok(), cfg!(not(windows)), "{deleted:?}");
+                        if by_another && deleted.is_ok() {
+                            fs::write(&path, "another").unwrap();
+                        }
+                    }
+                };
+                let made = interleaved(hook, || repo.update_ref(name, new, expected));
+                if cfg!(windows) {
+                    made.unwrap();
+                    assert!(!lock.exists());
+                    repo.update_ref(name, expected, new).unwrap();
+                    continue;
+                }
+                assert!(
+                    matches!(&made, Err(Error::Io { message, .. }) if message.contains("lost")),
+                    "{name}, {new:?}: {made:?}"
+                );
+                assert_eq!(repo.refs().unwrap(), [("main".to_string(), parent)]);
+                assert_eq!(lock.exists(), by_another);
+                if by_another {
+                    fs::remove_file(&lock).unwrap();
+                }
+            }
+        }
+        let left = read_entries(&repo.path().join("refs")).unwrap();
+        let unfinished = |name: &OsString| name.to_string_lossy().ends_with(".tmp");
+        assert!(!left.iter().any(|(name, _)| unfinished(name)), "{left:?}");
+    }
+
+    /// A handle that a file server has closed takes no more writes. One that was opened for reading does
+    /// not, either.
+    #[cfg(windows)]
+    #[test]
+    fn a_lock_whose_handle_is_no_longer_good_is_lost() {
+        let tmp = TempDir::new("handle");
+        let path = tmp.0.join("a.lock");
+        LockFile::create(&path).unwrap().check().unwrap();
+        fs::write(&path, "").unwrap();
+        let lock = LockFile(path.clone(), fs::File::open(&path).unwrap());
+        lock.check().unwrap_err();
+    }
+
     /// Another writer that deletes the last ref in a directory removes it, although somebody is
     /// about to create a ref there.
     #[test]
@@ -4065,14 +4185,16 @@ mod tests {
         use std::os::windows::fs::OpenOptionsExt;
         const FILE_SHARE_READ: u32 = 1;
         const FILE_SHARE_WRITE: u32 = 2;
-        let read_for_a_while = |path: &Path| {
+        const FILE_SHARE_DELETE: u32 = 4;
+        let read_for_a_while = |path: &Path, others_may: u32| -> io::Result<()> {
             let mut options = OpenOptions::new();
-            options.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
-            let file = options.read(true).open(path).unwrap();
+            options.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | others_may);
+            let file = options.read(true).open(path)?;
             std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_millis(100));
                 drop(file);
             });
+            Ok(())
         };
         let tmp = TempDir::new("read-meanwhile");
         let repo = Repository::init(tmp.0.join("r")).unwrap();
@@ -4082,13 +4204,16 @@ mod tests {
         let held = lock.clone();
         let hook = move |at: &str| {
             if at == "ref: locked" {
-                read_for_a_while(&held);
+                // Who would keep others from deleting the lock does not get it.
+                read_for_a_while(&held, 0).unwrap_err();
+                read_for_a_while(&held, FILE_SHARE_DELETE).unwrap();
             }
         };
         interleaved(hook, || repo.update_ref("main", Some(id), None)).unwrap();
-        assert!(!lock.exists());
-        read_for_a_while(&refs.join("main"));
+        // This waits until nobody reads the last lock any more.
+        read_for_a_while(&refs.join("main"), 0).unwrap();
         repo.update_ref("main", None, Some(id)).unwrap();
+        assert!(!lock.exists());
         assert_eq!(repo.refs().unwrap(), []);
     }
 
@@ -4216,9 +4341,9 @@ mod tests {
         repo.publish("main", &child, Some(root.commit_id()))
             .unwrap();
         let elapsed = begun.elapsed();
-        assert!(fs::metadata(&path).unwrap().modified().unwrap() > old);
         fs::set_permissions(&path, writable).unwrap();
         assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+        assert!(fs::metadata(&path).unwrap().modified().unwrap() > old);
     }
 
     /// The time of a ref file tells it from others where numbers do not.

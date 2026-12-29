@@ -185,6 +185,24 @@ fn each_file(dir: PathBuf, mut f: impl FnMut(PathBuf) -> Result<()>) -> Result<(
     Ok(())
 }
 
+/// The lock of this collection, and when it was last seen to be held.
+struct Held<'a>(&'a LockFile, Option<Instant>);
+
+impl Held<'_> {
+    /// An error if the lock was lost: then another collection may be at work, and what this one takes for
+    /// garbage may be needed by now.
+    fn check(&mut self) -> Result<()> {
+        // Off Unix asking takes a write to the disk, about as long as storing a commit does.
+        const GOOD_FOR: Duration = Duration::from_millis(10);
+        if cfg!(unix) || self.1.is_none_or(|seen| seen.elapsed() > GOOD_FOR) {
+            let LockFile(path, _) = self.0;
+            self.0.check().map_err(|e| io_error(path, e))?;
+            self.1 = Some(Instant::now());
+        }
+        Ok(())
+    }
+}
+
 /// The commits that stay.
 struct Kept<'a> {
     repo: &'a Repository,
@@ -310,14 +328,15 @@ impl Repository {
         let mut garbage: Vec<CommitId> = found.keys().copied().collect();
         garbage.retain(|id| !kept.commits.contains(id));
         garbage.sort_unstable();
-        if options.dry_run {
+        let Some(lock) = &lock else {
             report.freed_bytes = garbage.iter().map(|id| found[id].1).sum();
             report.removed = garbage;
             report.temporary_files = self.settle(now, false)?;
             return Ok(report);
-        }
+        };
 
-        self.discard(&garbage)?;
+        let mut held = Held(lock, None);
+        self.discard(&garbage, &mut held)?;
         kept.trash.extend(&garbage);
         step("gc: discarded");
         report.temporary_files = self.settle(now, true)?;
@@ -338,6 +357,7 @@ impl Repository {
         let mut dirs = BTreeSet::new();
         for id in self.newest_first(&kept.trash) {
             step("gc: delete");
+            held.check()?;
             let path = self.trash_path(id);
             match retrying(&path, || fs::remove_file(&path)) {
                 Ok(()) => {
@@ -398,10 +418,11 @@ impl Repository {
     }
 
     /// Moves the objects of `garbage` to the trash and returns once all moves are durable.
-    fn discard(&self, garbage: &[CommitId]) -> Result<()> {
+    fn discard(&self, garbage: &[CommitId], held: &mut Held) -> Result<()> {
         let mut dirs = BTreeSet::new();
         for &id in garbage {
             step("gc: discard");
+            held.check()?;
             let (from, to) = (self.object_path(id), self.trash_path(id));
             match retrying(&from, || fs::rename(&from, &to)) {
                 Ok(()) => {
@@ -1035,6 +1056,55 @@ mod tests {
             },
             |repo, scene| repo.update_ref("trial", None, Some(scene.old.commit_id())),
         );
+    }
+
+    /// Somebody deletes the lock of a collection by hand, and another one begins. The first one deletes
+    /// nothing any more, and leaves that lock where it is.
+    #[test]
+    fn a_collection_that_has_lost_its_lock_deletes_nothing_more() {
+        for (moment, moved) in [("gc: discard", 1), ("gc: delete", 2)] {
+            let tmp = TempDir::new("gc-lost");
+            let repo = Repository::init(tmp.0.join("r")).unwrap();
+            let old = Graph::directed().commit("old");
+            let garbage = [old.clone(), old.branch().commit("older")];
+            for commit in &garbage {
+                repo.store(commit).unwrap();
+            }
+            let lock = repo.path().join("gc.lock");
+            let (path, mut steps) = (lock.clone(), 0);
+            let hook = move |at: &str| {
+                if at == moment {
+                    steps += 1;
+                }
+                // Before the second commit is moved, or the first one is deleted.
+                if at == moment && steps == if moment == "gc: discard" { 2 } else { 1 } {
+                    let deleted = fs::remove_file(&path);
+                    // Windows lets nobody delete it.
+                    assert_eq!(deleted.is_ok(), cfg!(not(windows)), "{deleted:?}");
+                    if deleted.is_ok() {
+                        fs::write(&path, "another").unwrap();
+                    }
+                }
+            };
+            let options = GcOptions::new().with_min_age(Duration::ZERO);
+            let collected = interleaved(hook, || repo.gc(&options));
+            if cfg!(windows) {
+                assert_eq!(collected.unwrap().removed.len(), 2);
+                assert!(!lock.exists());
+                continue;
+            }
+            assert!(
+                matches!(&collected, Err(Error::Io { message, .. }) if message.contains("lost")),
+                "{moment}: {collected:?}"
+            );
+            assert_eq!(fs::read(&lock).unwrap(), b"another");
+            assert_eq!(repo.stored(Repository::trash_path).unwrap().len(), moved);
+            for commit in &garbage {
+                open(&repo).load(commit.commit_id()).unwrap();
+            }
+            fs::remove_file(&lock).unwrap();
+            assert_eq!(repo.gc(&options).unwrap().removed.len(), 2);
+        }
     }
 
     /// A rename opens the file before it moves it, and a deletion in between could follow the file
