@@ -10,6 +10,7 @@ use pyo3::types::{PyDict, PyList};
 use crate::cancel::{Compute, list};
 use crate::ontology::PyReasoner;
 use crate::rdf::{Document, GraphNames, graph_names, graphs_arg};
+use crate::standing::{History, history, snapshots};
 use crate::{IntoPyResult, PySnapshot, cannot_pickle, parse_policy, to_py_err};
 
 mod exc {
@@ -102,6 +103,15 @@ type ResultTuple = (
 
 /// `(version_id, added, removed)`.
 type Changes<'py> = (String, Bound<'py, PyList>, Bound<'py, PyList>);
+
+fn changes_tuple(py: Python<'_>, c: core::shacl::ValidationChanges) -> PyResult<Changes<'_>> {
+    let tuples = |results: &[ValidationResult]| list(py, results.iter().map(result_tuple));
+    Ok((
+        c.version_id.to_string(),
+        tuples(&c.added)?,
+        tuples(&c.removed)?,
+    ))
+}
 
 /// A predicate path is its IRI, any other path SPARQL property path syntax.
 fn path_text(p: &Path) -> String {
@@ -249,12 +259,18 @@ impl PyValidator {
     ) -> PyResult<Changes<'py>> {
         let (a, b) = (self.inner.clone(), other.inner.clone());
         let c = py.compute(move || a.changes(&b)).py()?;
-        let tuples = |results: &[ValidationResult]| list(py, results.iter().map(result_tuple));
-        Ok((
-            c.version_id.to_string(),
-            tuples(&c.added)?,
-            tuples(&c.removed)?,
-        ))
+        changes_tuple(py, c)
+    }
+
+    /// The changes at each snapshot in order.
+    fn timeline<'py>(
+        &self,
+        py: Python<'py>,
+        versions: &Bound<'_, PyAny>,
+    ) -> PyResult<Vec<Changes<'py>>> {
+        let (me, versions) = (self.inner.clone(), snapshots(versions)?);
+        let line = py.compute(move || me.timeline(&versions)).py()?;
+        line.into_iter().map(|c| changes_tuple(py, c)).collect()
     }
 
     fn with_policy(&self, policy: &str) -> PyResult<PyValidator> {
@@ -286,6 +302,27 @@ fn _shacl_validator(
     Ok(PyValidator { inner })
 }
 
+/// The versions in which each validation result appeared.
+#[pyfunction]
+#[pyo3(signature = (snapshot, shapes, policy, graphs, since))]
+fn _shacl_history<'py>(
+    py: Python<'py>,
+    snapshot: PyRef<'_, PySnapshot>,
+    shapes: PyRef<'_, PyShapes>,
+    policy: &str,
+    graphs: GraphNames,
+    since: Option<&str>,
+) -> PyResult<History<'py>> {
+    let policy = parse_policy(policy)?;
+    let graphs = graphs_arg(&graphs)?;
+    let since = since.map(str::parse::<core::VersionId>).transpose().py()?;
+    let (s, shapes) = (snapshot.inner.clone(), shapes.inner.clone());
+    let found = py
+        .compute(move || core::shacl::history(&s, &graphs, &shapes, policy, since))
+        .py()?;
+    history(py, found, |rows| list(py, rows.iter().map(result_tuple)))
+}
+
 /// Validates what a reasoner entails against compiled shapes.
 #[pyfunction]
 fn _shacl_validator_of_reasoner(
@@ -307,6 +344,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyShapes>()?;
     m.add_class::<PyValidator>()?;
     m.add_function(wrap_pyfunction!(_shacl_shapes, m)?)?;
+    m.add_function(wrap_pyfunction!(_shacl_history, m)?)?;
     m.add_function(wrap_pyfunction!(_shacl_validator, m)?)?;
     m.add_function(wrap_pyfunction!(_shacl_validator_of_reasoner, m)?)?;
     Ok(())

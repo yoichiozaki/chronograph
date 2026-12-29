@@ -577,6 +577,19 @@ shapes, and so are those of two documents that say the same with the same node I
 nodes, the data must share those of both or of neither). The cost follows
 the results that `at` replaced between the two versions, not the number of all results.
 
+**Which release broke the shape?** `timeline` gives one `ValidationChanges` per step.
+`shacl.history` follows the results along the [parent history](standing-queries.md#what-a-query-has-returned-query_history).
+It takes the shapes, data graph and policy of `validator` on a snapshot and an optional starting
+version ID `since`. Each occurrence of a result has its own span.
+
+```python
+fixed, broken = v.timeline([v2.snapshot, v3.snapshot])
+assert len(fixed.removed) == 2 and broken.added == (new,)
+past = shacl.history(v3.snapshot, shapes, since=v.version_id)
+(still_open,) = [s for s in past.spans if s.until is None]
+assert still_open.row == (new,) and still_open.since == v3.version_id
+```
+
 ### A gate for a shared graph
 
 The `check` of a [repository's](semantics.md#repositories) `publish` and `transaction` sees each version
@@ -734,7 +747,7 @@ patterns and texts.
 
 ## WebAssembly
 
-The [WebAssembly protocol](wasm.md) has an index kind and three operations:
+The [WebAssembly protocol](wasm.md) has these operations:
 
 | `op` | Fields | Result |
 |---|---|---|
@@ -742,6 +755,8 @@ The [WebAssembly protocol](wasm.md) has an index kind and three operations:
 | `index_at` | `index`, and `snapshot` or, for a validator of entailments, `reasoner` | the summary of the moved index |
 | `index_read` | `index`, `node` (optional) | `{conforms, results: [{focus_node, path, value, source_shape, constraint_component, severity, messages, source_constraint}]}`, sorted; the results of the focus node `node` only if given |
 | `shacl_changes` | `index`, `other`: two versions of one validation | `{version, added: [results], removed: [results]}` |
+| `shacl_timeline` | `index`, `snapshots` | an array of `shacl_changes` feeds |
+| `shacl_history` | `snapshot`, `since`, `graph`, `policy` and the shapes as for `index` | `{columns, spans, stats}` for the results |
 | `shacl_validate` | `data` (a snapshot) and `graph`, or `reasoner`; `shapes` or `shapes_data`, `shapes_format`, `shapes_base`, `shapes_graph` | `{conforms, results}`: a one-shot validation |
 | `shacl_report` | `index` | the report graph as a new snapshot (serialize it with `rdf_serialize`) |
 
@@ -769,6 +784,8 @@ let entailed = Validator::from_reasoner(&reasoner, &shapes, UpdatePolicy::Dynami
 let next = entailed.at_reasoner(&reasoner.at(&later)?)?;              // or entailed.at(&later)?
 let moved = v.at(&later)?;                                           // stats(), mode(), results_for()
 let feed = v.changes(&moved)?;                                       // ValidationChanges { version_id, added, removed }
+let feeds = v.timeline(std::slice::from_ref(&later))?;
+let past = shacl::history(&later, v.graphs(), &shapes, v.policy(), None)?;
 let report = moved.report().to_snapshot("report")?;                   // or to_dataset()
 let once = shacl::validate(&snapshot, &shapes)?;                     // a ValidationReport
 let re = Regex::new(r"^\p{Lu}\w*$", "")?;                            // is_match, find, replace

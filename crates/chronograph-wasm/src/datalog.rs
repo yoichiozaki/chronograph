@@ -5,12 +5,13 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use chronograph_core::datalog::{Datalog, DatalogOptions, StepKind, Term};
-use chronograph_core::{Error, Snapshot, UpdateMode, UpdatePolicy, Value};
+use chronograph_core::datalog::{Datalog, DatalogChanges, DatalogOptions, StepKind, Term};
+use chronograph_core::{Error, Snapshot, UpdateMode, UpdatePolicy, Value, datalog_history_with};
 
 use crate::args::Args;
 use crate::convert::{ApiError, int, read_int, read_value, typed_value_json, uint};
 use crate::json::{Json, obj};
+use crate::standing::{history_json, since};
 
 /// A term as JSON that keeps its type through JavaScript, so that a fact that was read can be
 /// sent back to test or explain it: integers as exact integers (`$int` outside the safe range),
@@ -151,19 +152,24 @@ pub(crate) fn read(d: &Datalog, a: &Args<'_>) -> Result<Json, ApiError> {
     Ok(obj([("facts", facts_json(&d.relation(name)?))]))
 }
 
-/// `datalog_changes` (`index`, `other`) → `{version, added: {name: [facts]}, removed}`, an entry
-/// for every relation that the program defines.
-pub(crate) fn changes(d: &Datalog, other: &Datalog) -> Result<Json, ApiError> {
-    let c = d.changes(other)?;
+pub(crate) fn history(s: &Snapshot, a: &Args<'_>) -> Result<Json, ApiError> {
+    let text = a.str("program")?;
+    let found = datalog_history_with(s, text, a.str("relation")?, options(a)?, since(a)?)
+        .map_err(|e| program_error(text, e))?;
+    Ok(history_json(&found, |row| tuple_json(row)))
+}
+
+/// One feed of `datalog_changes` or `datalog_timeline`, with an entry for every relation.
+pub(crate) fn changes(c: &DatalogChanges) -> Json {
     let relations = |facts: &BTreeMap<Arc<str>, Vec<Vec<Term>>>| {
         let entry = |(name, facts): (&Arc<str>, &Vec<_>)| (name.to_string(), facts_json(facts));
         Json::Obj(facts.iter().map(entry).collect())
     };
-    Ok(obj([
+    obj([
         ("version", Json::Str(c.version_id.to_string())),
         ("added", relations(&c.added)),
         ("removed", relations(&c.removed)),
-    ]))
+    ])
 }
 
 /// `explain`: `index`, `relation`, `fact` → the steps of a derivation, or `null`.
@@ -329,6 +335,64 @@ mod tests {
             let request = format!(r#"{{"op":"datalog_changes","index":2,"other":{other}}}"#);
             assert_eq!(err(&mut s, &request).at("name"), &Json::Str(name.into()));
         }
+    }
+
+    #[test]
+    fn timeline_and_history_keep_typed_facts_and_name_the_failed_version() {
+        let mut s = Session::new();
+        let root = ok(&mut s, r#"{"op":"create"}"#);
+        let program = r#"r(1). r(1.0) :- node(_)."#;
+        ok(
+            &mut s,
+            &format!(r#"{{"op":"index","kind":"datalog","snapshot":1,"program":"{program}"}}"#),
+        );
+        let next = ok(
+            &mut s,
+            r#"{"op":"commit","parent":1,"edits":[{"op":"add_node","id":"a"}]}"#,
+        );
+        let line = ok(
+            &mut s,
+            r#"{"op":"datalog_timeline","index":2,"snapshots":[3,3]}"#,
+        );
+        let Json::Arr(feeds) = line else {
+            panic!("feeds")
+        };
+        assert_eq!(
+            feeds[0].at("added").at("r").to_text(),
+            r#"[[{"$float":"0x3ff0000000000000"}]]"#
+        );
+        assert_eq!(feeds[1].at("added").at("r").to_text(), "[]");
+        let history = ok(
+            &mut s,
+            &format!(
+                r#"{{"op":"datalog_history","snapshot":3,"program":"{program}","relation":"r","since":{}}}"#,
+                next.at("version").to_text()
+            ),
+        );
+        let Json::Arr(spans) = history.at("spans") else {
+            panic!("spans")
+        };
+        assert_eq!(spans.len(), 2);
+        assert!(
+            spans
+                .iter()
+                .all(|span| span.at("since") == next.at("version"))
+        );
+        assert!(
+            spans
+                .iter()
+                .any(|span| span.at("row").to_text() == r#"[{"$float":"0x3ff0000000000000"}]"#)
+        );
+        let e = err(
+            &mut s,
+            r#"{"op":"datalog_timeline","index":2,"snapshots":[3,1]}"#,
+        );
+        assert_eq!(e.at("name").to_text(), r#""LineageError""#);
+        assert!(
+            e.at("message")
+                .to_text()
+                .contains(crate::testing::text(root.at("version")))
+        );
     }
 
     #[test]

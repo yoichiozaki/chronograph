@@ -27,12 +27,14 @@ Example::
 from __future__ import annotations
 
 import os
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Literal, NamedTuple, NoReturn, TypedDict
 
 from chronograph._errors import InvalidValueError
 from chronograph._native import (
     Snapshot,
+    _shacl_history,
     _shacl_shapes,
     _shacl_validator,
     _shacl_validator_of_reasoner,
@@ -40,6 +42,7 @@ from chronograph._native import (
     _ShaclValidator,
     _watched,
 )
+from chronograph._standing import QueryHistory, _history
 from chronograph.ontology import Reasoner
 from chronograph.rdf import Format, GraphSelection, Source, _graph_names, _no_document, _read, _selection
 
@@ -53,6 +56,7 @@ __all__ = [
     "ValidationChanges",
     "ValidationResult",
     "Validator",
+    "history",
     "validator",
 ]
 
@@ -275,6 +279,14 @@ class Validator:
         version, added, removed = self._native.changes(other._native)
         return ValidationChanges(version, tuple(_results(added)), tuple(_results(removed)))
 
+    def timeline(self, versions: Iterable[Snapshot]) -> list[ValidationChanges]:
+        """One :meth:`changes` per snapshot, starting here. Each must be the preceding snapshot
+        or a descendant of it."""
+        return [
+            ValidationChanges(version, tuple(_results(added)), tuple(_results(removed)))
+            for version, added, removed in self._native.timeline(versions)
+        ]
+
     def with_policy(self, policy: Literal["conservative", "dynamic"]) -> Validator:
         """The same validator with another update policy for future :meth:`at` calls."""
         return Validator(self._native.with_policy(policy))
@@ -372,3 +384,20 @@ def validator(
             raise InvalidValueError("a reasoner has the graphs that it was made for: leave graph out")
         return Validator(_shacl_validator_of_reasoner(data._native, shapes._native, policy))
     return Validator(_shacl_validator(data, shapes._native, policy, _graph_names(graph)))
+
+
+def history(
+    snapshot: Snapshot,
+    shapes: Shapes | Snapshot,
+    *,
+    since: str | None = None,
+    policy: Literal["conservative", "dynamic"] = "conservative",
+    graph: GraphSelection = None,
+) -> QueryHistory:
+    """When each validation result held, from version ``since`` or the root. Each row contains
+    one :class:`ValidationResult`. The shapes, policy and data graphs are those of :func:`validator`
+    on a snapshot."""
+    if not isinstance(shapes, Shapes):
+        shapes = Shapes(shapes)
+    columns, results, spans, stats = _shacl_history(snapshot, shapes._native, policy, _graph_names(graph), since)
+    return _history((columns, ((r,) for r in _results(results)), spans, stats))

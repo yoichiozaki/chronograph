@@ -399,9 +399,23 @@ before = ontology.reasoner(pet, "rdfs")
 g = pet.branch()
 g.add_node("http://ex/Pet")
 g.add_parallel_edge("http://ex/Cat", "http://ex/Pet", key=SUB)
-now = before.changes(before.at(g.commit("cats are pets")))
+cats = g.commit("cats are pets")
+now = before.changes(before.at(cats))
 assert ("http://ex/tom", TYPE, "http://ex/Pet") in now.added.triples
 assert now.removed == ontology.Entailments((), (), ())
+```
+
+**Since when was Tom a pet?** `timeline` gives the whole `EntailmentChanges` at each step.
+`ontology.history` follows the matching triples, assertions included, along the
+[parent history](standing-queries.md#what-a-query-has-returned-query_history). Omit a subject,
+predicate or object (or pass `None`) to match any node ID. The options are those of `reasoner`
+plus `since`, an optional starting version ID.
+
+```python
+assert before.timeline([cats])[0].added == now.added
+past = ontology.history(cats, "rdfs", subject="http://ex/tom", predicate=TYPE, object="http://ex/Pet")
+(pet_span,) = past.spans
+assert pet_span.since == cats.version_id and pet_span.until is None
 ```
 
 ### Named graphs
@@ -830,7 +844,7 @@ stable as well. Two versions of one lineage are one ontology that was edited, so
 
 ## WebAssembly
 
-The [WebAssembly protocol](wasm.md) has an index kind and eight operations. Snapshots come from
+The [WebAssembly protocol](wasm.md) has these operations. Snapshots come from
 `rdf_parse` and `rdf_commit`; correspondences are objects
 `{source, target, relation, confidence, kind, matcher}` (defaults `"="`, 1, `"class"`,
 `"manual"`).
@@ -842,6 +856,8 @@ The [WebAssembly protocol](wasm.md) has an index kind and eight operations. Snap
 | `index_read` | `index`, `query`: `"triples"` (default), `"inferred"`, `"classes"`, `"subsumptions"`, `"equivalent_classes"`, `"unsatisfiable"`, `"inconsistencies"`, `"contains"` (with `triple`), `"is_subclass"` (with `sub`, `sup`), `"superclasses"` or `"subclasses"` (with `class`) | `{triples}`, `{classes}`, `{subsumptions}`, `{groups}`, `{inconsistencies: [{rule, terms}]}`, `{contains}` or `{is_subclass}` |
 | `explain` | `index`, and `triple`, `class` (unsatisfiable) or `inconsistency` (`{rule, terms}`) | `[{relation, fact, rule, kind, premises}]`, or `null` |
 | `ontology_changes` | `index`, `other`: two versions of one reasoner | `{version, added, removed}`, both `{triples, unsatisfiable, inconsistencies}` |
+| `ontology_timeline` | `index`, `snapshots` | an array of `ontology_changes` feeds |
+| `ontology_history` | `snapshot`, `subject`, `predicate`, `object`, `since` and the reasoner options | `{columns, spans, stats}` for the triples |
 | `ontology_materialize` | `index`, `message` ("materialize"), `graph` (the graph the reasoner reads; `null` for the default graph) | the summary of the materialized snapshot |
 | `ontology_rules` | `profile` ("owl-rl") | `[{name, table, covered, note}]` |
 | `ontology_align` | `a`, `b`, `threshold` (0.6), `structural` (true), `properties` (true), `subsumptions` (false) | correspondences |
@@ -881,6 +897,9 @@ let fixed = repair(&zoo, &vet, &found, &RepairOptions::new())?;
 let merged = integrate(&zoo, &vet, &found, &IntegrateOptions::new())?;
 let moved = r.at(&later)?;                                 // incremental, like Datalog::at
 let change = r.changes(&moved)?;                           // EntailmentChanges { version_id, added, removed }
+let feeds = r.timeline(std::slice::from_ref(&later))?;
+let past = chronograph_core::ontology::history(&later, r.graphs(), r.profile(),
+    DatalogOptions::new(), (None, Some("urn:knows"), None), None)?;
 
 let graphs = Graphs::union([Some("urn:onto"), Some("urn:data")])?;   // None: the default graph
 let of_graphs = Reasoner::build_on(&dataset, &graphs, Profile::OwlRl, DatalogOptions::new())?;

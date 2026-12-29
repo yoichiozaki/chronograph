@@ -641,7 +641,9 @@ assert degrees.diff(moved) == {"a": (2, 3), "d": (1, 2)}      # e is new: cg.dif
 Any two versions of a lineage compare, siblings included; every index has `diff` but
 `PageRankIndex`, whose approximate scores all move a little. The indexes over rules, queries, shapes
 and ontologies below have `changes(other)` instead, which lists what appeared and what disappeared
-([semantics](semantics.md#differences-between-two-versions-of-an-index)).
+([semantics](semantics.md#differences-between-two-versions-of-an-index)). Their `timeline(versions)`
+returns a list of those changes, one per snapshot, starting at the index. Each snapshot must be the
+same as or a descendant of the preceding one. An error names the version where the walk failed.
 
 ## Static algorithms: `chronograph.algorithms` and `chronograph.generators`
 
@@ -947,6 +949,8 @@ assert ("Tokyo", "Kobe") in found.added["reach"] and found.removed == {"reach": 
 | `Datalog.relation(name)`, `.count(name)`, `.contains(name, fact)`, `.relations()`, `.fact_count` | Sorted facts as tuples; their number; one fact; `{name: arity}` of the derived relations; all derived facts. |
 | `Datalog.explain(name, fact)` | A derivation as a list of step dicts (`relation`, `fact`, `kind`, `clause`, `text`, `bindings`, `premises`), or `None`. |
 | `Datalog.changes(other)` | The facts that appear and disappear from this version to `other`'s (`IndexMismatchError` for another program): `DatalogChanges` with `version_id`, and `added` and `removed` as `{name: facts}`, an entry for every derived relation. |
+| `Datalog.timeline(versions)` | One `DatalogChanges` per snapshot. |
+| `datalog_history(snapshot, program, relation, *, since=None, policy="conservative", max_facts=10_000_000, max_work=1_000_000_000)` | A `QueryHistory` of the facts of a derived relation from version ID `since` (the root by default). The columns are `"0"`, `"1"`, …; the limits apply to each version. |
 | `Datalog.at(target)`, `.with_policy(policy)`, `.mode`, `.policy`, `.stats`, `.version_id`, `.snapshot`, `.program` | As for the other indexes; `stats` adds `changed_facts`, `inserted_facts`, `deleted_facts`, `overdeleted_facts`, `rederived_facts`, `derivations`, `iterations` and `work`. |
 
 ## RDF: `chronograph.rdf`
@@ -1025,6 +1029,8 @@ assert any(t.object == shacl.SH + "ValidationReport" for t in rdf.triples(check.
 | `Validator.conforms`, `.results`, `.result_count`, `.results_for(node)`, `.focus_node_count` | Whether there is no result; the sorted `ValidationResult(focus_node, path, value, source_shape, constraint_component, severity, messages, source_constraint)` tuples; their number; those of one focus node; the (shape, focus node) pairs validated. |
 | `Validator.report()` | The report graph (`sh:ValidationReport`) as the root snapshot of a new lineage. |
 | `Validator.changes(other)` | The results that appear and disappear from this version to `other`'s (`IndexMismatchError` for other shapes or another data graph): `ValidationChanges` (frozen dataclass) with `version_id`, `added` and `removed`. |
+| `Validator.timeline(versions)` | One `ValidationChanges` per snapshot. |
+| `shacl.history(snapshot, shapes, *, since=None, policy="conservative", graph=None)` | A `QueryHistory` of validation results on the selected graphs from version ID `since` (the root by default). Its one column, `result`, holds a `ValidationResult`. |
 | `Validator.at(target)`, `.with_policy(policy)`, `.mode`, `.policy`, `.stats`, `.version_id`, `.snapshot`, `.shapes`, `.graph`, `.reasoner` | As for the other indexes (a validator of entailments moves its `reasoner` along, or takes the moved one as `target`); `stats` adds `changed_triples`, `affected_focus_nodes`, `validated_focus_nodes`, `inserted_results`, `removed_results`, `search_steps` and `work`. |
 | `shacl.SH`, `shacl.VIOLATION`, `shacl.WARNING`, `shacl.INFO` | The SHACL namespace and the three severities. |
 
@@ -1046,6 +1052,8 @@ assert reasoner.is_subclass("http://ex/Cat", "http://ex/Animal") and reasoner.un
 |---|---|
 | `ontology.reasoner(snapshot, profile="owl-rl", *, graph=None, policy="conservative", max_facts=10_000_000, max_work=1_000_000_000)` | A `Reasoner` over the default graph, or over the graphs that `graph` selects: `triples()`, `inferred()`, `contains`, `classes()`, `is_subclass`, `superclasses(cls)`, `subclasses(cls)`, `subsumptions()`, `equivalent_classes()`, `unsatisfiable_classes()`, `inconsistencies()`, `explain`, `materialize`, and `at` / `with_policy` / `mode` / `stats` as for the other indexes. |
 | `Reasoner.changes(other)` | The entailments that appear and disappear from this version to `other`'s (`IndexMismatchError` for another profile or other graphs): `EntailmentChanges` (frozen dataclass) with `version_id`, and `added` and `removed` as `Entailments(triples, unsatisfiable_classes, inconsistencies)`. |
+| `Reasoner.timeline(versions)` | One `EntailmentChanges` per snapshot. |
+| `ontology.history(snapshot, profile="owl-rl", *, subject=None, predicate=None, object=None, since=None, graph=None, policy="conservative", max_facts=10_000_000, max_work=1_000_000_000)` | A `QueryHistory` of entailed triples (assertions included) from version ID `since` (the root by default). Match node IDs or leave `None` for any term. Every row holds all three IDs: `subject`, `predicate`, `object`. |
 | `ontology.align(a, b, *, threshold=0.6, structural=True, properties=True, subsumptions=False)`, `ontology.evaluate(found, reference)` | Scored `Correspondence(source, target, relation, confidence, kind, matcher)`s between two ontologies; precision, recall and F1 against a reference. |
 | `ontology.repair(a, b, alignment, *, method="auto", profile="owl-rl", exact_limit=40, max_nodes=1_000_000)` | The correspondences to remove so that no class becomes unsatisfiable (`Repair`: `kept`, `removed` with their conflicts, `optimal`, `loss`). |
 | `ontology.integrate(a, b, alignment, *, repair=True, vocabulary="owl", provenance="chronograph.ontology", message="integrate")` | An `Integration`: the integrated snapshot (correspondences annotated with `confidence`, `matcher`, `provenance`), a taxonomy view and a report. |

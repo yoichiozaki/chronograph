@@ -142,6 +142,7 @@ from chronograph._standing import (
     QueryHistory,
     RowSpan,
     StandingQuery,
+    datalog_history,
     query_history,
     standing_query,
 )
@@ -234,6 +235,7 @@ __all__ = [
     "connectivity",
     "core_numbers",
     "datalog",
+    "datalog_history",
     "dfs",
     "diff",
     "diff_by_content",

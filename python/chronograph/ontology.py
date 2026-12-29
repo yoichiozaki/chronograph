@@ -42,6 +42,7 @@ from chronograph._native import (
     _ontology_align,
     _ontology_evaluate,
     _ontology_generate,
+    _ontology_history,
     _ontology_integrate,
     _ontology_reasoner,
     _ontology_repair,
@@ -50,6 +51,7 @@ from chronograph._native import (
     _sequence_allowed,
     _watched,
 )
+from chronograph._standing import QueryHistory, _history
 from chronograph._types import DatalogStats, FloatInput
 from chronograph.rdf import OWL, RDFS, GraphSelection, Triple, _graph_names, _selection
 from chronograph.rdf import iri as _iri
@@ -73,6 +75,7 @@ __all__ = [
     "align",
     "evaluate",
     "generate_pair",
+    "history",
     "integrate",
     "reasoner",
     "repair",
@@ -345,6 +348,14 @@ class Reasoner:
         version, added, removed = self._native.changes(other._native)
         return EntailmentChanges(version, _entailments(added), _entailments(removed))
 
+    def timeline(self, versions: Iterable[Snapshot]) -> list[EntailmentChanges]:
+        """One :meth:`changes` per snapshot, starting here. Each must be the preceding snapshot
+        or a descendant of it."""
+        return [
+            EntailmentChanges(version, _entailments(added), _entailments(removed))
+            for version, added, removed in self._native.timeline(versions)
+        ]
+
     def with_policy(self, policy: Literal["conservative", "dynamic"]) -> Reasoner:
         """The same reasoner with another update policy for future :meth:`at` calls."""
         return Reasoner(self._native.with_policy(policy))
@@ -387,6 +398,28 @@ def reasoner(
     triple, :class:`~chronograph.LimitExceededError` past the limits."""
     graphs = _graph_names(graph)
     return Reasoner(_ontology_reasoner(snapshot, profile, policy, max_facts, max_work, graphs))
+
+
+def history(
+    snapshot: Snapshot,
+    profile: Profile = "owl-rl",
+    *,
+    subject: str | None = None,
+    predicate: str | None = None,
+    object: str | None = None,
+    since: str | None = None,
+    graph: GraphSelection = None,
+    policy: Literal["conservative", "dynamic"] = "conservative",
+    max_facts: SupportsIndex = 10_000_000,
+    max_work: SupportsIndex = 1_000_000_000,
+) -> QueryHistory:
+    """When each matching triple was entailed, asserted triples included, from version ``since``
+    or the root. ``subject``, ``predicate`` and ``object`` are node IDs or ``None`` for any term.
+    Each row holds all three IDs. The other options are those of :func:`reasoner`."""
+    pattern = (subject, predicate, object)
+    return _history(
+        _ontology_history(snapshot, profile, policy, max_facts, max_work, _graph_names(graph), pattern, since)
+    )
 
 
 def rules(profile: Profile = "owl-rl") -> list[RuleInfo]:

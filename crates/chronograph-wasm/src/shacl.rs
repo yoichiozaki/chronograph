@@ -4,13 +4,14 @@
 
 use chronograph_core::ontology::Reasoner;
 use chronograph_core::rdf;
-use chronograph_core::shacl::{Shapes, ValidationResult, Validator};
+use chronograph_core::shacl::{Shapes, ValidationChanges, ValidationResult, Validator};
 use chronograph_core::{Snapshot, UpdatePolicy};
 
 use crate::args::Args;
 use crate::convert::{ApiError, uint};
 use crate::json::{Json, obj};
 use crate::rdf::graphs_json;
+use crate::standing::{history_json, since};
 
 /// Resolves the handle in a field of the request.
 type Resolve<'a, T> = &'a dyn Fn(&str) -> Result<T, ApiError>;
@@ -180,14 +181,24 @@ pub(crate) fn read(v: &Validator, a: &Args<'_>) -> Result<Json, ApiError> {
     ]))
 }
 
-/// `shacl_changes` (`index`, `other`) → `{version, added: [results], removed: [results]}`.
-pub(crate) fn changes(v: &Validator, other: &Validator) -> Result<Json, ApiError> {
-    let c = v.changes(other)?;
-    Ok(obj([
+pub(crate) fn history(a: &Args<'_>, snapshot: Resolve<'_, Snapshot>) -> Result<Json, ApiError> {
+    let found = chronograph_core::shacl::history(
+        &snapshot("snapshot")?,
+        &a.graphs("graph")?,
+        &shapes(a, snapshot)?,
+        policy(a)?,
+        since(a)?,
+    )?;
+    Ok(history_json(&found, result_json))
+}
+
+/// One feed of `shacl_changes` or `shacl_timeline`.
+pub(crate) fn changes(c: &ValidationChanges) -> Json {
+    obj([
         ("version", Json::Str(c.version_id.to_string())),
         ("added", results_json(&c.added)),
         ("removed", results_json(&c.removed)),
-    ]))
+    ])
 }
 
 /// The one-shot `shacl_validate`: `data` (a snapshot) and `graph`, or `reasoner`; the shapes →

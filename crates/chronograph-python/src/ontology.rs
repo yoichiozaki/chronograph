@@ -15,6 +15,7 @@ use pyo3::types::{PyDict, PyList};
 use crate::cancel::{self, Compute, list};
 use crate::datalog::datalog_stats;
 use crate::rdf::{GraphNames, graph_names, graphs_arg};
+use crate::standing::{History, history, snapshots};
 use crate::{IntoPyResult, PySnapshot, arg, cannot_pickle, exc, parse_policy, to_py_err};
 
 fn profile_arg(name: &str) -> PyResult<Profile> {
@@ -37,6 +38,15 @@ type StepTuple = (
 
 /// `(triples, unsatisfiable classes, inconsistencies)`.
 type EntailmentTuple = (Vec<Triple>, Vec<String>, Vec<(String, Vec<String>)>);
+type Changes = (String, EntailmentTuple, EntailmentTuple);
+
+fn changes_tuple(c: core::ontology::EntailmentChanges) -> Changes {
+    (
+        c.version_id.to_string(),
+        entailment_tuple(c.added),
+        entailment_tuple(c.removed),
+    )
+}
 
 fn inconsistency_tuples(found: Vec<Inconsistency>) -> Vec<(String, Vec<String>)> {
     found.into_iter().map(|i| (i.rule, i.terms)).collect()
@@ -166,18 +176,17 @@ impl PyReasoner {
     }
 
     /// ``(version_id, added, removed)`` from this version to ``other``.
-    fn changes(
-        &self,
-        py: Python<'_>,
-        other: PyRef<'_, PyReasoner>,
-    ) -> PyResult<(String, EntailmentTuple, EntailmentTuple)> {
+    fn changes(&self, py: Python<'_>, other: PyRef<'_, PyReasoner>) -> PyResult<Changes> {
         let (a, b) = (self.inner.clone(), other.inner.clone());
         let c = py.compute(move || a.changes(&b)).py()?;
-        Ok((
-            c.version_id.to_string(),
-            entailment_tuple(c.added),
-            entailment_tuple(c.removed),
-        ))
+        Ok(changes_tuple(c))
+    }
+
+    /// The changes at each snapshot in order.
+    fn timeline(&self, py: Python<'_>, versions: &Bound<'_, PyAny>) -> PyResult<Vec<Changes>> {
+        let (me, versions) = (self.inner.clone(), snapshots(versions)?);
+        let line = py.compute(move || me.timeline(&versions)).py()?;
+        Ok(line.into_iter().map(changes_tuple).collect())
     }
 
     fn explain(
@@ -270,6 +279,39 @@ fn _ontology_reasoner(
         .compute(move || Reasoner::build_on(&snap, &graphs, profile, options))?
         .map_err(to_py_err)?;
     Ok(PyReasoner { inner })
+}
+
+/// The versions in which a triple matching ``pattern`` was entailed.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+#[pyo3(signature = (snapshot, profile, policy, max_facts, max_work, graphs, pattern, since))]
+fn _ontology_history<'py>(
+    py: Python<'py>,
+    snapshot: PyRef<'_, PySnapshot>,
+    profile: &str,
+    policy: &str,
+    #[pyo3(from_py_with = arg::max_facts)] max_facts: u64,
+    #[pyo3(from_py_with = arg::max_work)] max_work: u64,
+    graphs: GraphNames,
+    pattern: (Option<String>, Option<String>, Option<String>),
+    since: Option<&str>,
+) -> PyResult<History<'py>> {
+    let profile = profile_arg(profile)?;
+    let graphs = graphs_arg(&graphs)?;
+    let options = DatalogOptions::new()
+        .with_policy(parse_policy(policy)?)
+        .with_max_facts(max_facts)
+        .with_max_work(max_work);
+    let since = since.map(str::parse::<core::VersionId>).transpose().py()?;
+    let snap = snapshot.inner.clone();
+    let found = py
+        .compute(move || {
+            let (s, p, o) = pattern;
+            let pattern = (s.as_deref(), p.as_deref(), o.as_deref());
+            core::ontology::history(&snap, &graphs, profile, options, pattern, since)
+        })
+        .py()?;
+    history(py, found, |rows| list(py, rows.iter().cloned()))
 }
 
 /// `(name, table, covered, note)` for every rule of a profile.
@@ -546,6 +588,7 @@ fn _ontology_generate(
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyReasoner>()?;
     m.add_function(wrap_pyfunction!(_ontology_reasoner, m)?)?;
+    m.add_function(wrap_pyfunction!(_ontology_history, m)?)?;
     m.add_function(wrap_pyfunction!(_ontology_rules, m)?)?;
     m.add_function(wrap_pyfunction!(_ontology_align, m)?)?;
     m.add_function(wrap_pyfunction!(_ontology_evaluate, m)?)?;

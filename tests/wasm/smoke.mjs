@@ -513,6 +513,9 @@ check("Datalog indexes follow versions and explain their facts", () => {
   const changes = cg.call("datalog_changes", { index: index.index, other: moved.index });
   assert.deepEqual([changes.version, changes.added, changes.removed.reach.length], [moved.version, { reach: [] }, 4 * 4]);
   assert.deepEqual(changes.removed.reach[0], ["a", "e"]);
+  assert.deepEqual(cg.call("datalog_timeline", { index: index.index, snapshots: [next.snapshot] }), [changes]);
+  const history = cg.call("datalog_history", { snapshot: next.snapshot, program, relation: "reach" });
+  assert.deepEqual(history.spans.filter(s => s.until === next.version).map(s => s.row), changes.removed.reach);
   const steps = cg.call("explain", { index: moved.index, relation: "reach", fact: ["a", "d"] });
   assert.equal(steps[0].kind, "rule");
   assert.ok(steps.every((s) => s.kind === "rule" || s.relation === "edge"));
@@ -871,6 +874,9 @@ check("SHACL indexes follow RDF versions", () => {
   assert.deepEqual([moved.mode, moved.conforms, moved.stats.affected_focus_nodes], ["incremental", true, 1]);
   const changes = cg.call("shacl_changes", { index: index.index, other: moved.index });
   assert.deepEqual(changes, { version: moved.version, added: [], removed: [result] });
+  assert.deepEqual(cg.call("shacl_timeline", { index: index.index, snapshots: [v2.snapshot] }), [changes]);
+  const history = cg.call("shacl_history", { snapshot: v2.snapshot, shapes_data: shapes });
+  assert.deepEqual(history.spans.map(s => [s.row, s.since, s.until]), [[result, v1.version, v2.version]]);
   const report = cg.call("shacl_report", { index: index.index });
   assert.equal(report.multigraph, true);
   assert.deepEqual(cg.call("shacl_validate", { data: v2.snapshot, shapes_data: shapes }), { conforms: true, results: [] });
@@ -993,6 +999,11 @@ check("ontology reasoners follow versions; alignments are evaluated, repaired an
   const changes = cg.call("ontology_changes", { index: index.index, other: moved.index });
   assert.ok(changes.added.triples.some(([s, p, o]) => s === ex("kitty") && p === type && o === ex("Animal")));
   assert.deepEqual(changes.removed, { triples: [], unsatisfiable: [], inconsistencies: [] });
+  assert.deepEqual(cg.call("ontology_timeline", { index: index.index, snapshots: [next.snapshot] }), [changes]);
+  const history = cg.call("ontology_history", {
+    snapshot: next.snapshot, subject: ex("kitty"), predicate: type, object: ex("Animal"),
+  });
+  assert.deepEqual(history.spans.map(s => [s.row, s.since, s.until]), [[[ex("kitty"), type, ex("Animal")], next.version, null]]);
   const materialized = cg.call("ontology_materialize", { index: moved.index });
   const closed = cg.call("index", { snapshot: materialized.snapshot, kind: "reasoner" });
   assert.deepEqual([closed.triples, closed.inferred], [moved.triples, 0]);
