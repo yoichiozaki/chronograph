@@ -4,7 +4,7 @@
 
 cargo runs one program after the other, and near the end of each most processors have nothing to do. This lets cargo
 build the programs, starts them where cargo would, and then lets cargo run the examples in the documentation. It takes
-the arguments of `cargo test` that say what to build, and prints what the programs print, in one piece when a program
+the build options, test name and harness arguments of `cargo test`, and prints each program's output in full when it
 ends. If nothing ends for a minute, it says what runs, with what that has printed so far. All programs run, whatever
 the others say.
 """
@@ -29,11 +29,32 @@ AT_ONCE = 4
 PATIENCE = 60.0
 # The exit code of cargo if a test fails.
 FAILED = 101
+NAMED_TARGETS = {"--bin", "--example", "--test", "--bench"}
+TARGETS = NAMED_TARGETS | {"--lib", "--bins", "--examples", "--tests", "--benches", "--all-targets"}
+# Only separate option values can be mistaken for a test name. Cargo validates the options itself.
+WITH_VALUE = NAMED_TARGETS | {
+    "-p",
+    "--package",
+    "--exclude",
+    "-F",
+    "--features",
+    "-j",
+    "--jobs",
+    "--profile",
+    "--target",
+    "--target-dir",
+    "-m",
+    "--manifest-path",
+    "--color",
+    "--config",
+    "--message-format",
+    "-Z",
+}
 
 
 @dataclass(frozen=True)
 class Program:
-    """A test program of a package: the unit tests of its library (`lib`), or a file in `tests/`."""
+    """A test program of a package, named by its target (`lib` for the library)."""
 
     package: str
     target: str
@@ -72,15 +93,15 @@ class Run:
         return data.decode("utf-8", errors="replace").replace("\r\n", "\n")
 
 
-def programs(messages: str) -> list[Program]:
+def programs(messages: str, arguments: Sequence[str] = ()) -> list[Program]:
     """The test programs that a build has made, from its messages (`--message-format=json`)."""
     found = []
     for line in messages.splitlines():
         message = json.loads(line) if line.startswith("{") else {}
         if message.get("reason") == "compiler-artifact" and message["executable"] and message["profile"]["test"]:
             directory, target = Path(message["manifest_path"]).parent, message["target"]
-            name = target["name"] if target["kind"] == ["test"] else "lib"
-            found.append(Program(directory.name, name, (message["executable"],), directory))
+            name = target["name"] if target["kind"][0] in {"test", "bin", "example", "bench"} else "lib"
+            found.append(Program(directory.name, name, (message["executable"], *arguments), directory))
     return found
 
 
@@ -109,14 +130,29 @@ def main(argv: Sequence[str], cargo: Sequence[str] = ("cargo",)) -> int:
     for stream in (sys.stdout, sys.stderr):
         if isinstance(stream, io.TextIOWrapper):
             stream.reconfigure(errors="backslashreplace")
-    test = [*cargo, "test", *argv]
+    split = argv.index("--") if "--" in argv else len(argv)
+    options = argv[:split]
+    test = [*cargo, "test", *options]
+    if "--doc" in options or "--no-run" in options:
+        return subprocess.run([*cargo, "test", *argv]).returncode
+    arguments = []
+    selected = False
+    remaining = iter(options)
+    for option in remaining:
+        if option.partition("=")[0] in TARGETS:
+            selected = True
+        if option in WITH_VALUE:
+            next(remaining, None)
+        elif not option.startswith("-"):
+            arguments.append(option)
+    arguments.extend(argv[split + 1 :])
     build = subprocess.run(
         [*test, "--no-run", "--message-format=json-render-diagnostics"], stdout=subprocess.PIPE, encoding="utf-8"
     )
     if build.returncode:
         return build.returncode
     # The unit tests are in the largest program by far, and take longest. The others fill the time beside them.
-    tests = sorted(programs(build.stdout), key=lambda test: -Path(test.command[0]).stat().st_size)
+    tests = sorted(programs(build.stdout, arguments), key=lambda test: -Path(test.command[0]).stat().st_size)
     processors = os.cpu_count() or 1
     jobs = min(AT_ONCE, processors)
     # On a machine with many processors, at most two tests for each: every one of them needs memory.
@@ -131,7 +167,7 @@ def main(argv: Sequence[str], cargo: Sequence[str] = ("cargo",)) -> int:
     for run in sorted(runs, key=lambda run: -run.seconds)[:10]:
         print(f"{run.seconds:8.1f} s  {run.program.name}")
     sys.stdout.flush()
-    examples = subprocess.run([*test, "--doc"]).returncode
+    examples = 0 if selected else subprocess.run([*test, "--doc", *argv[split:]]).returncode
     failed = [f"{run.program.name} (exit code {run.code})" for run in runs if run.code]
     if failed:
         print(f"error: {len(failed)} of {len(runs)} test programs failed: {', '.join(failed)}", flush=True)

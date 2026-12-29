@@ -1973,6 +1973,12 @@ def install_instrumented(r: Runner, py: Path, library: Path, tmp: Path, env: dic
     return r.run(name, [py, "-I", script, ROOT / "python" / "chronograph", library], env=env).status == "PASS"
 
 
+def native_library(directory: Path) -> Path:
+    """Cargo's extension for this system, even when another system shares the target directory."""
+    name = "_native.dll" if os.name == "nt" else ("lib_native.dylib" if sys.platform == "darwin" else "lib_native.so")
+    return directory / name
+
+
 def coverage_pass(r: Runner, cov_json: Path) -> bool:
     """Line coverage of chronograph-core from one set of instrumented binaries: its Rust tests,
     the external consumer's tests and the Python test suite run against an instrumented
@@ -2010,11 +2016,9 @@ def coverage_pass(r: Runner, cov_json: Path) -> bool:
     if rust.status != "PASS" or build.status != "PASS":
         return False
     built = Path(env.get("CARGO_TARGET_DIR", ROOT / "target")) / AS_RELEASED[-1]
-    library = next(
-        (built / f for f in ("lib_native.so", "lib_native.dylib", "_native.dll") if (built / f).exists()), None
-    )
-    if library is None:
-        r.check("coverage: instrumented extension module present", lambda: (False, f"no lib_native.* in {built}"))
+    library = native_library(built)
+    if not library.is_file():
+        r.check("coverage: instrumented extension module present", lambda: (False, f"missing {library}"))
         return False
     tmp = Path(tempfile.mkdtemp(prefix="chronograph coverage "))
     try:
