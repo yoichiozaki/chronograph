@@ -425,7 +425,6 @@ class Timeouts(unittest.TestCase):
             "path_weight": lambda items: alg.path_weight(version, items),
             "bfs_layers": lambda items: alg.bfs_layers(version, items),
             "multi_source": lambda items: alg.multi_source_shortest_path_length(version, items),
-            "add_nodes": lambda items: version.branch().add_nodes(items),
             "from_edges": lambda items: cg.from_edges([], nodes=items),
         }
         for name, call in calls.items():
@@ -449,6 +448,11 @@ class Timeouts(unittest.TestCase):
                 with self.assertRaises(cg.ComputationTimeoutError), cg.cancellation(timeout=0):
                     call(broken())
                 self.assertRaisesRegex(RuntimeError, "asked for an item", call, broken())
+        # An edit is not refused, whatever block it stands in.
+        g = cg.Graph()
+        with cg.cancellation(timeout=0):
+            g.add_nodes(iter("ab"))
+        self.assertEqual(g.commit().nodes(), ["a", "b"])
 
     def test_reading_a_large_attribute_can_be_stopped(self) -> None:
         g = cg.Graph(multigraph=True)

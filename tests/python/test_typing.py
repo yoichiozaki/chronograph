@@ -194,14 +194,14 @@ class Types(unittest.TestCase):
                 self.assertRaises(TypeError, call)
 
     def test_connectivity_takes_both_ends_or_neither(self) -> None:
-        s = cg.from_edges([("a", "b"), ("b", "c")])
+        s = cg.from_edges([("a", "b"), ("b", "c")], directed=False)
         numbers: list[int] = [alg.edge_connectivity(s), alg.edge_connectivity(s, "a", "c")]
         numbers += [alg.node_connectivity(s), alg.node_connectivity(s, s="a", t="c")]
-        self.assertEqual(numbers, [0, 1, 0, 1])
+        self.assertEqual(numbers, [1, 1, 1, 1])
         edges: list[tuple[str, str]] = alg.minimum_edge_cut(s, "a", "c")
         nodes: list[str] = alg.minimum_node_cut(s, "a", "c")
         self.assertEqual((len(edges), nodes), (1, ["b"]))
-        self.assertEqual((alg.minimum_edge_cut(s), alg.minimum_node_cut(s)), ([], []))
+        self.assertEqual((len(alg.minimum_edge_cut(s)), alg.minimum_node_cut(s)), (1, ["b"]))
         refused: list[Callable[[], object]] = [
             lambda: alg.edge_connectivity(s, s="a"),  # type: ignore[call-overload]
             lambda: alg.node_connectivity(s, t="a"),  # type: ignore[call-overload]

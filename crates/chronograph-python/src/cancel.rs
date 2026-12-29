@@ -374,10 +374,10 @@ pub(crate) fn items<'py>(
     let (py, objects) = (obj.py(), Objects::default());
     let mut items = obj.try_iter()?;
     Ok(std::iter::from_fn(move || {
-        objects
-            .read(py, &mut items)
-            .transpose()
-            .map(Result::flatten)
+        match objects.read(py, &mut items) {
+            Ok(item) => item,
+            Err(stopped) => Some(Err(stopped)),
+        }
     }))
 }
 
