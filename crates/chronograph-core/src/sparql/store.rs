@@ -30,7 +30,7 @@ use crate::rdf::check::{Ends, Kind, NO_PREDICATE, check_edge, why_no_triple};
 use crate::rdf::mapping::{
     attribute_triples, key_of, mark_blanks, reifier, split_key, with_predicate,
 };
-use crate::rdf::{Graphs, Iri, Quad, RDF_REIFIES, Term, Triple};
+use crate::rdf::{Graphs, Iri, MAX_NESTING, Quad, RDF_REIFIES, Term, Triple};
 use crate::symbols::{Handle, NamesView};
 use crate::version::Lineage;
 
@@ -91,9 +91,10 @@ pub(crate) fn triple_id([s, p, o]: [&str; 3]) -> Option<String> {
     Some(id)
 }
 
+/// [`triple_id`], but `LimitExceeded` for a term that would nest deeper than any can.
 pub(super) fn checked_triple_id(parts: [&str; 3]) -> Result<Option<String>> {
     let id = triple_id(parts);
-    if id.is_some() && nesting(parts[2]) >= crate::rdf::MAX_NESTING {
+    if id.is_some() && nesting(parts[2]) >= MAX_NESTING {
         return Err(super::expr::too_deep());
     }
     Ok(id)
@@ -799,7 +800,11 @@ impl Store {
     /// The triple term with these parts; `None` if RDF has no such term or, for an `object` of a
     /// triple pattern, if no triple of the data has it as its object.
     pub(crate) fn triple(&mut self, parts: [Tid; 3], object: bool) -> Result<Option<Tid>> {
-        let Some(id) = checked_triple_id(parts.map(|t| self.id(t)))? else {
+        let texts = parts.map(|t| self.id(t));
+        if object && nesting(texts[2]) >= MAX_NESTING {
+            return Ok(None); // no triple of any data has such an object
+        }
+        let Some(id) = checked_triple_id(texts)? else {
             return Ok(None);
         };
         if !object || self.standing.is_some() {

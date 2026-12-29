@@ -187,6 +187,11 @@ class AgainstTheRecommendation(unittest.TestCase):
             self.assertTrue(sparql.query(snapshot, query, {"x": x}))
             with self.assertRaises(cg.LimitExceededError):
                 sparql.query(snapshot, query, {"x": f"<<( <urn:a> <urn:p> {x} )>>"})
+        # No triple has an object that nests deeper, so a pattern with one matches nothing.
+        for pattern in [f"?s ?q {term}", f"FILTER EXISTS {{ ?s ?q {term} }}"]:
+            query, deep = f"ASK {{ {pattern} }}", {"x": f"<<( <urn:a> <urn:p> {x} )>>"}
+            self.assertFalse(sparql.query(snapshot, query, deep))
+            self.assertFalse(sparql.standing_query(snapshot, query, deep).result)
 
     def test_random_queries(self) -> None:
         kinds: collections.Counter[str] = collections.Counter()
