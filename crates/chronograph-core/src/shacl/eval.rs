@@ -297,6 +297,7 @@ impl<'c, 'd> Eval<'c, 'd> {
                 self.data
                     .with_predicate(p, &mut self.work)
                     .into_iter()
+                    .inspect(|_| crate::cancel::poll())
                     .map(|(s, _)| s),
             );
         }
@@ -305,6 +306,7 @@ impl<'c, 'd> Eval<'c, 'd> {
                 self.data
                     .with_predicate(p, &mut self.work)
                     .into_iter()
+                    .inspect(|_| crate::cancel::poll())
                     .map(|(_, o)| o),
             );
         }

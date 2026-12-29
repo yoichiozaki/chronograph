@@ -48,6 +48,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use crate::bigint::BigInt;
+use crate::cancel::{self, Ticker};
 use crate::error::{Error, Result};
 use crate::rational::{Fractions, Rational, Sum};
 use form::{Form, Var};
@@ -412,8 +413,10 @@ impl LinearProgram {
     ) -> Result<usize> {
         let row = self.rows.len();
         check_position(row)?;
-        let mut coefficients: Vec<(usize, Rational)> = coefficients.into_iter().collect();
+        let ticker = Ticker::new();
+        let mut coefficients = cancel::collect(coefficients.into_iter().inspect(|_| ticker.tick()));
         for (j, _) in &coefficients {
+            ticker.tick();
             if *j >= self.costs.len() {
                 return Err(Error::InvalidArgument(format!(
                     "constraint {row}: unknown variable {j} (there are {})",
@@ -421,7 +424,7 @@ impl LinearProgram {
                 )));
             }
         }
-        coefficients.sort_by_key(|(j, _)| *j);
+        cancel::stable_sort_by(&mut coefficients, |a, b| a.0.cmp(&b.0));
         if let Some(w) = coefficients.windows(2).find(|w| w[0].0 == w[1].0) {
             return Err(Error::InvalidArgument(format!(
                 "constraint {row}: variable {} appears more than once",
@@ -589,7 +592,9 @@ impl LinearProgram {
     fn form(&self) -> Form<Rational> {
         let rows = self.rows.iter().map(|row| &*row.coefficients);
         let mut form = Form::from_rows(self.costs.len(), rows);
+        let ticker = Ticker::new();
         for row in &self.rows {
+            ticker.tick();
             let b = Some(row.rhs.clone());
             let (lower, upper) = match row.relation {
                 Relation::LessEqual => (None, b),
@@ -599,6 +604,7 @@ impl LinearProgram {
             form.add_row(lower, upper);
         }
         for ((c, lower), upper) in self.costs.iter().zip(&self.lower).zip(&self.upper) {
+            ticker.tick();
             let cost = match self.goal {
                 Goal::Minimize => c.clone(),
                 Goal::Maximize => -c,
@@ -988,7 +994,9 @@ impl LpSolution {
     /// Whether the values, which `x` has over one denominator, are feasible: how the left-hand sides
     /// compare with the right-hand sides, or what is violated.
     fn check_values(&self, lp: &LinearProgram, x: &Fractions) -> Checked<Vec<Ordering>> {
+        let ticker = Ticker::new();
         for (j, v) in self.values.iter().enumerate() {
+            ticker.tick();
             if lp.lower[j].as_ref().is_some_and(|l| v < l)
                 || lp.upper[j].as_ref().is_some_and(|u| v > u)
             {
@@ -998,6 +1006,7 @@ impl LpSolution {
         let unit = Rational::from(x.denominator.clone());
         let mut orders = Vec::with_capacity(lp.rows.len());
         for (i, row) in lp.rows.iter().enumerate() {
+            ticker.tick();
             let a = row.dot(&x.numerators);
             let order = a.cmp(&(&row.rhs * &unit));
             if !row.relation.holds(order) {
@@ -1022,7 +1031,9 @@ impl LpSolution {
             Goal::Minimize => sign,
             Goal::Maximize => sign.reverse(),
         };
+        let ticker = Ticker::new();
         for (i, y) in self.duals.iter().enumerate() {
+            ticker.tick();
             if !lp.rows[i].relation.allows_dual(sense(y.signum())) {
                 return Err(format!("dual {i} has the wrong sign"));
             }
@@ -1038,6 +1049,7 @@ impl LpSolution {
         let (g, from_rows) = lp.combined(y);
         let mut from_bounds = Sum::new();
         for (j, (d, g)) in d.iter().zip(g).enumerate() {
+            ticker.tick();
             let expected = &(&lp.costs[j] * &unit) - &g.total();
             if !expected.is_integer() || expected.numer() != d {
                 return Err(format!("reduced cost {j} does not match the duals"));
@@ -1075,7 +1087,9 @@ impl LpSolution {
         if self.duals.len() != lp.rows.len() {
             return Err("wrong number of Farkas multipliers".into());
         }
+        let ticker = Ticker::new();
         for (i, y) in self.duals.iter().enumerate() {
+            ticker.tick();
             if !lp.rows[i].relation.allows_dual(y.signum()) {
                 return Err(format!("Farkas multiplier {i} has the wrong sign"));
             }
@@ -1084,6 +1098,7 @@ impl LpSolution {
         let (g, rhs) = lp.combined(&y.numerators);
         let mut best = Rational::zero();
         for (j, g) in g.into_iter().map(Sum::total).enumerate() {
+            ticker.tick();
             let bound = match g.signum() {
                 Ordering::Greater => &lp.upper[j],
                 Ordering::Less => &lp.lower[j],
@@ -1111,7 +1126,9 @@ impl LpSolution {
             return Err("wrong number of values".into());
         }
         self.check_values(lp, &Fractions::new(self.values.iter()))?;
+        let ticker = Ticker::new();
         for (j, r) in self.ray.iter().enumerate() {
+            ticker.tick();
             if (r.is_positive() && lp.upper[j].is_some())
                 || (r.is_negative() && lp.lower[j].is_some())
             {
@@ -1120,6 +1137,7 @@ impl LpSolution {
         }
         let ray = Fractions::new(self.ray.iter());
         for (i, row) in lp.rows.iter().enumerate() {
+            ticker.tick();
             if !row.relation.holds(row.dot(&ray.numerators).signum()) {
                 return Err(format!("the ray leaves constraint {i}"));
             }

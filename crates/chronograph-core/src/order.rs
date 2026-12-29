@@ -101,12 +101,18 @@ pub(crate) fn end_ids(names: &NamesView, directed: bool, (u, v): (Handle, Handle
 /// numbers of nodes and edges, but at least `least`, so that small graphs are always updated.
 pub(crate) fn budget(work: usize, least: u64) -> u64 {
     #[cfg(test)]
+    if let Some(limit) = EXACT.get() {
+        return limit;
+    }
+    #[cfg(test)]
     let least = LEAST.get().unwrap_or(least);
     (work as u64).max(least)
 }
 
 #[cfg(test)]
 thread_local! {
+    /// Override even the graph-size term for boundary tests.
+    pub(crate) static EXACT: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
     /// Replaces the least work of [`budget`] on this thread, so that updates of small graphs run
     /// out of it.
     pub(crate) static LEAST: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
