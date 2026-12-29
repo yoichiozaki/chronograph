@@ -668,6 +668,35 @@ except cg.NotConnectedError as exc:
     assert isinstance(exc, ValueError)
 ```
 
+For `all_simple_paths`, `all_shortest_paths`, `find_cliques` and `all_topological_sorts`,
+`limit` stops the search at a prefix of the sorted answers (`None` by default). To read
+more, double the limit and skip the prefix already seen. Each call restarts the search.
+For all-pairs shortest paths, pass blocks of source IDs instead: `sources` selects rows
+of `all_pairs_shortest_path`, `all_pairs_shortest_path_length`, `all_pairs_dijkstra_path_length`,
+`all_pairs_bellman_ford_path_length` and `johnson` without restricting destinations.
+
+```python
+seen, limit = 0, 2
+while True:
+    cliques = alg.find_cliques(kite, limit=limit)
+    for clique in cliques[seen:]:
+        assert clique
+    if len(cliques) < limit:
+        break
+    seen, limit = limit, 2 * limit
+
+nodes = kite.nodes()
+total = 0
+for start in range(0, len(nodes), 3):
+    rows = alg.all_pairs_dijkstra_path_length(kite, sources=nodes[start:start + 3])
+    total += sum(sum(row.values()) for row in rows.values())
+assert total > 0
+```
+
+`louvain_communities` and `leiden_communities` take `max_moves` (`None` by default).
+It counts local moves across levels, not visits or refinement. A further move raises
+`ConvergenceError` rather than returning a partial partition.
+
 ## Persistence and interoperability
 
 ```python
@@ -1159,7 +1188,7 @@ built-in exception that matches, if there is one:
 | `MergeConflictError` | `ValueError` | conflicting change set or merge | `.conflicts` |
 | `ReplayConflictError` | `ValueError` | a commit that does not apply during `rebase` or `amend` (a `MergeConflictError`) | `.version_id`, `.conflicts` |
 | `NotConnectedError` | `ValueError` | an algorithm-library measure that needs a connected (strongly connected) graph | |
-| `ConvergenceError` | `RuntimeError` | an iteration of the algorithm library that misses its tolerance within `max_iter` | `.iterations` |
+| `ConvergenceError` | `RuntimeError` | an iteration that misses its tolerance within `max_iter`, or a community search needing more than `max_moves` local moves | `.iterations` |
 | `LimitExceededError` | `OverflowError` | weight above `2**64 - 1`, attribute integer or timestamp outside 64 bits, any numeric argument outside the range of its type (a negative size, limit or `seed`, a `port` above 65,535, an `int` too large for a `float`), distance or size overflow, too many IDs, RDF canonicalization past its work limit, a dense matrix that does not fit into memory, a transfer of more than 2²⁴ commits between repositories | |
 | `RepositoryError` | `OSError` | a path that is not a repository, a file-system failure, an unreachable `RemoteRepository` or a wrong token | |
 | `RepositoryLockedError` | `TimeoutError` | a ref lock held longer than `lock_timeout` (a `RepositoryError`) | |
