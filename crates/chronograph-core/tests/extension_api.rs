@@ -354,3 +354,54 @@ fn copies_of_an_index_share_its_reason() {
         }
     }
 }
+
+/// Logs the timestamp and the time of every step.
+#[derive(Default)]
+struct Times(Mutex<Vec<(Option<i64>, Option<i64>)>>);
+
+impl IncrementalAlgorithm for Times {
+    type State = ();
+
+    fn build(&self, _view: &Snapshot) -> Result<()> {
+        Ok(())
+    }
+
+    fn advance(&self, _: &(), delta: &DeltaPath<'_>, _: &Snapshot) -> Result<Updated<()>> {
+        let times = delta.steps().map(|s| (s.timestamp(), s.time()));
+        self.0.lock().unwrap().extend(times);
+        Ok(Updated::incremental(()))
+    }
+}
+
+#[test]
+fn steps_tell_a_timestamp_from_an_inherited_time() {
+    let mut g = Graph::directed();
+    let root = g.commit("root");
+    g.commit("no time yet");
+    let stamped = g.commit_at("stamped", -5).unwrap();
+    g.commit("inherits");
+    g.commit_at("the same time again", -5).unwrap();
+    g.commit_at("later", 7).unwrap();
+    let last = g.commit("inherits again");
+    let expected = [
+        (None, None),
+        (Some(-5), Some(-5)),
+        (None, Some(-5)),
+        (Some(-5), Some(-5)),
+        (Some(7), Some(7)),
+        (None, Some(7)),
+    ];
+    let index = Index::build(Times::default(), &root).unwrap();
+    let index = index.at(&last).unwrap();
+    assert_eq!(*index.algorithm().0.lock().unwrap(), expected);
+    // The ancestor with the timestamp is the version of the index or lies before it.
+    let index = Index::build(Times::default(), &stamped).unwrap();
+    let index = index.at(&last).unwrap();
+    assert_eq!(*index.algorithm().0.lock().unwrap(), expected[2..]);
+    // A version without history is no step, and what follows inherits its time.
+    let cut = last.without_history();
+    let next = cut.branch().commit("after the cut");
+    let index = Index::build(Times::default(), &last).unwrap();
+    let index = index.at(&next).unwrap();
+    assert_eq!(*index.algorithm().0.lock().unwrap(), [(None, Some(7))]);
+}
