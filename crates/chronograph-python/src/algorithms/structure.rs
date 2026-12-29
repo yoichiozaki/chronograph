@@ -15,28 +15,6 @@ use super::{
 use crate::cancel::{Compute, dict};
 use crate::{IntoPyResult, PySnapshot, arg, check_id, exc};
 
-macro_rules! plain {
-    ($(#[$doc:meta])* $name:ident) => {
-        $(#[$doc])*
-        #[pyfunction]
-        fn $name<'py>(py: Python<'py>, snapshot: PyRef<'_, PySnapshot>) -> Out<'py> {
-            let g = snapshot.inner.clone();
-            py.compute(move || alg::$name(&g)).py()?.to_py(py)
-        }
-    };
-}
-
-macro_rules! infallible {
-    ($(#[$doc:meta])* $name:ident) => {
-        $(#[$doc])*
-        #[pyfunction]
-        fn $name<'py>(py: Python<'py>, snapshot: PyRef<'_, PySnapshot>) -> Out<'py> {
-            let g = snapshot.inner.clone();
-            py.compute(move || alg::$name(&g))?.to_py(py)
-        }
-    };
-}
-
 macro_rules! with_nodes {
     ($(#[$doc:meta])* $name:ident, $arg:literal) => {
         $(#[$doc])*
@@ -49,22 +27,6 @@ macro_rules! with_nodes {
             let g = snapshot.inner.clone();
             let v = ids(nodes, $arg)?;
             py.compute(move || alg::$name(&g, &refs(&v))).py()?.to_py(py)
-        }
-    };
-}
-
-macro_rules! weighted {
-    ($(#[$doc:meta])* $name:ident, $default:tt) => {
-        $(#[$doc])*
-        #[pyfunction]
-        #[pyo3(signature = (snapshot, *, weighted = $default))]
-        fn $name<'py>(
-            py: Python<'py>,
-            snapshot: PyRef<'_, PySnapshot>,
-            weighted: bool,
-        ) -> Out<'py> {
-            let g = snapshot.inner.clone();
-            py.compute(move || alg::$name(&g, weighted)).py()?.to_py(py)
         }
     };
 }

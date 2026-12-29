@@ -36,12 +36,10 @@ fn optional_nodes(obj: Option<&Bound<'_, PyAny>>, what: &str) -> PyResult<Option
 // ---------------------------------------------------------------------------------------------
 // Social network measures
 
-/// ``{triad type: count}`` of a directed graph (the sixteen MAN types).
-#[pyfunction]
-fn triadic_census<'py>(py: Python<'py>, snapshot: PyRef<'_, PySnapshot>) -> Out<'py> {
-    let g = snapshot.inner.clone();
-    py.compute(move || alg::triadic_census(&g)).py()?.to_py(py)
-}
+plain!(
+    /// ``{triad type: count}`` of a directed graph (the sixteen MAN types).
+    triadic_census
+);
 
 /// Burt's local constraint of ``u`` on ``v``.
 #[pyfunction]
@@ -358,17 +356,6 @@ fn pagerank_nibble<'py>(
 
 // ---------------------------------------------------------------------------------------------
 // Chordal graphs and tree decompositions
-
-macro_rules! plain {
-    ($(#[$doc:meta])* $name:ident) => {
-        $(#[$doc])*
-        #[pyfunction]
-        fn $name<'py>(py: Python<'py>, snapshot: PyRef<'_, PySnapshot>) -> Out<'py> {
-            let g = snapshot.inner.clone();
-            py.compute(move || alg::$name(&g)).py()?.to_py(py)
-        }
-    };
-}
 
 plain!(
     /// Whether the graph is chordal.
