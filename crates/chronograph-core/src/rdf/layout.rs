@@ -298,7 +298,7 @@ impl<'d> Layout<'d> {
                 _ => false,
             };
             if in_place && !depth.contains_key(b) {
-                self.to_top(b, &mut stack, &mut depth);
+                self.label_at_top(b, &mut stack, &mut depth);
                 self.explore(&mut stack, &mut depth);
             }
         }
@@ -312,7 +312,7 @@ impl<'d> Layout<'d> {
                 continue;
             }
             if self.too_deep(b, d) {
-                self.to_top(b, stack, depth);
+                self.label_at_top(b, stack, depth);
                 continue;
             }
             depth.insert(b, d);
@@ -334,7 +334,7 @@ impl<'d> Layout<'d> {
     }
 
     /// Gives `b` its label, and goes on with what is nested in it then.
-    fn to_top(
+    fn label_at_top(
         &mut self,
         b: &'d str,
         stack: &mut Vec<(&'d str, usize)>,
