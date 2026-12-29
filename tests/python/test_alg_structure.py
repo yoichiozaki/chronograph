@@ -7,6 +7,7 @@ import itertools
 import math
 import random
 import statistics
+import sys
 import unittest
 from fractions import Fraction
 from typing import Any, ClassVar
@@ -263,6 +264,11 @@ class Statistics(OracleCase):
                     self.assertAlmostEqual(got, want, places=12)
         edge = cg.from_edges([("a", "b")], directed=False)
         self.assertEqual(alg.numeric_assortativity_coefficient(edge, {"a": 1.0, "b": math.nextafter(1.0, 2.0)}), -1.0)
+
+    def test_assortativity_of_adjacent_measurements(self) -> None:
+        s = cg.from_edges([("a", "b")], directed=False)
+        for a, b in ((2**53, 2**53 + 1), (float(2**53), math.nextafter(float(2**53), math.inf))):
+            self.assertEqual(alg.numeric_assortativity_coefficient(s, {"a": a, "b": b}), -1.0)
 
 
 @needs_networkx
@@ -535,6 +541,15 @@ class Trees(OracleCase):
         k = cg.from_networkx(nx.relabel_nodes(nx.complete_graph(150), str))
         with self.assertRaises(cg.LimitExceededError):
             alg.number_of_spanning_trees(k)
+
+    def test_tree_count_above_max_rounds_down(self) -> None:
+        m = 2**64 - 1
+        weights = [m - 1535] + [m] * 15
+        self.assertGreater(math.prod(weights), sys.float_info.max)
+        self.assertEqual(float(math.prod(weights)), sys.float_info.max)
+        s = cg.from_edges([(str(i), str(i + 1), w) for i, w in enumerate(weights)], directed=False)
+        with self.assertRaises(cg.LimitExceededError):
+            alg.number_of_spanning_trees(s, weighted=True)
 
     def test_branchings(self) -> None:
         def total(edges: list[tuple[str, str, int]]) -> int:

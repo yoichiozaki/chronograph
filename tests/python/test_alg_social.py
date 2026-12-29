@@ -301,6 +301,13 @@ class WalkTests(unittest.TestCase):
         with self.assertRaises(cg.InvalidValueError):
             alg.approximate_personalized_pagerank(two_cliques(3), "a0", alpha=0.0)
 
+    def test_single_loop_push_rounding(self) -> None:
+        s = cg.from_edges([("a", "a")], directed=False)
+        for epsilon in (1e-6, 1e-25, 5e-324):
+            score = alg.approximate_personalized_pagerank(s, "a", alpha=0.18, epsilon=epsilon)["a"]
+            self.assertLessEqual(score, 1.0)
+            self.assertAlmostEqual(score, 1.0, delta=2 * epsilon + 1e-14)
+
     def test_approximate_ppr_refuses_endless_work(self) -> None:
         # The bound 1 / (alpha * epsilon) overflowed to infinity, and the calls never returned.
         pair = cg.from_edges([("a", "b", 1)], directed=False)

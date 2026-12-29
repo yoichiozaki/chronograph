@@ -771,6 +771,22 @@ class SpectralTests(unittest.TestCase):
 class TiedNodes(unittest.TestCase):
     """Nodes with the same coordinate in the Fiedler vector follow each other in ID order."""
 
+    def test_small_first_projection(self) -> None:
+        w = 2**42
+        s = cg.from_edges([("a", "d", w), ("b", "d", 1), ("c", "d", 1)], directed=False)
+        x = alg.fiedler_vector(s, weighted=True, normalized=True)
+        self.assertAlmostEqual(x["a"], math.sqrt(2 / (w + 2)), places=14)
+        for leaf in "bc":
+            self.assertAlmostEqual(x[leaf], -math.sqrt(w / (2 * (w + 2))), places=12)
+        self.assertAlmostEqual(x["d"], 0, places=14)
+        self.assertEqual(alg.spectral_ordering(s, weighted=True, normalized=True), list("adbc"))
+
+    def test_small_first_coordinate_sets_the_sign(self) -> None:
+        for w in (2**37, 2**39):
+            s = cg.from_edges([("a", "b", w), ("a", "c", w + 1)], directed=False)
+            self.assertGreater(alg.fiedler_vector(s, weighted=True)["a"], 0)
+            self.assertEqual(alg.spectral_ordering(s, weighted=True), list("cab"))
+
     def test_ties_keep_the_id_order_under_every_labeling(self) -> None:
         edges = [(0, 1), (1, 3), (1, 4), (2, 3), (2, 4)]
         s = cg.from_edges([(str(u), str(v)) for u, v in edges], directed=False)
