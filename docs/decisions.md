@@ -3965,3 +3965,16 @@ order.
      - **A rooted branching may leave nodes out, a rooted arborescence may not** (`NotConnectedError`), as their names say.
      - **Where an order counts, a mapping, a set and a text are errors.** Python goes through all of them, and so
        `linear_program({0: 3, 1: 2}, ...)` optimized the keys. A generator is still fine, since whoever writes one gives it an order.
+132. **What the third look at the whole library corrected (0.5, #888, #897 to #899).**
+     - **A call asks for signals once more directly before a change**, however short it was, because a `KeyboardInterrupt` that comes out
+       of a call has to mean that nothing has changed. What is left is the moment of the change itself: microseconds as a rule, and some
+       milliseconds with tens of thousands of new names. To take a change back afterwards would not do, since another thread may have
+       seen it.
+     - **SHACL: shapes that need entailments are refused where there are none.** The Recommendation wants a failure if a processor does
+       not support the regime that `sh:entailment` names (section 1.5). A reasoner has the entailments of RDFS under both of its
+       profiles. It is refused for the regimes of OWL, because OWL 2 RL is a part of them only.
+     - **SHACL: a class is a target if it is declared as a shape.** Section 2.1.3.3 asks for the type `sh:NodeShape` or `sh:PropertyShape`.
+       pySHACL takes every shape that is a class. We follow the text: who gives a class a constraint without the type gets no target,
+       and the guide says so.
+     - **Limits count while facts are collected.** An update can collect more changes than it keeps, because some cancel each other. If
+       these alone are more than the limit, it starts afresh, and the fresh evaluation decides whether the limit is passed.

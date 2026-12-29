@@ -1203,6 +1203,24 @@ Versioned knowledge graphs, live queries and exact optimization
   and `DELETE DATA` and as names of graphs, so nobody has to quote values. In Rust `UpdateOptions::bindings` (#841). `YEAR`,
   `MONTH`, `DAY`, `TZ` and `TIMEZONE` answer for an `xsd:date`, too, and dates and times can be cast into each other; the
   standard has an error there (#841).
+- **Ctrl+C and changes**: a call looks for Ctrl+C once more directly before it changes a graph or moves a ref. Before, `KeyboardInterrupt`
+  could come out of `rdf.load_into`, `sparql.update`, `Graph.apply_diff`, `execute` or a transaction whose change had been made, and
+  running it again made the change twice. A `Transaction` can be read while its version is published, a `check` may answer with
+  NumPy's `True`, what an object raises while it gives its bytes comes out as it is, and the methods of an index that read all of
+  the graph let other threads run and can be stopped (#888).
+- **Datalog, second check**: `max_facts` stops an evaluation as soon as there are too many facts, and not when all are collected. A
+  history that was cut by `without_history` costs an index nothing. The work of an aggregate counts everything that it reads and
+  writes. A dictionary gives back what it no longer needs, and a node with many labels takes no quadratic time (#897).
+- **SHACL, second check**: `Validator.results_for(node)` returns the results about `node`, also those of nested property shapes, and no
+  longer those of its neighbors. `at` fails where a new validation fails because of an edge that is no triple. The search for the
+  affected nodes keeps to its budget. A deactivated shape causes no work. Shapes with `sh:entailment` are refused unless they are
+  validated against a reasoner and need RDFS, and a class targets its instances only if it is declared as a shape, as the
+  Recommendation says ([why](docs/decisions.md), #898).
+- **Ontologies, second check**: `ontology.align` can be stopped while it compares long names, and compares them in quadratic instead
+  of cubic time. Another name for a datatype (`owl:sameAs`) no longer hides what follows from its literals. `explain` returns `None`
+  for what the reasoner does not hold to be a triple. `Reasoner.subclasses` is new, and `superclasses` reads only its own rows (#899).
+- **Playground**: the engine runs in a worker. What takes longer than a moment has a name and a button to stop it, and the history is as
+  before then. The six formats of RDF can be opened and saved (#832).
 - **Ontology Studio**: the engine runs in a worker, so a long computation can be stopped, and the history is restored. SPARQL
   queries can be watched like those in Cypher, *Over time* shows since when and until when each row of an answer was there, and
   documents in all six formats can be imported and exported (#833).

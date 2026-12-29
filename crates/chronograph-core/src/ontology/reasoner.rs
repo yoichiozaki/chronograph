@@ -513,7 +513,10 @@ impl Reasoner {
             // Only the second column of ptype can be an anonymous class.
             let named = |id| {
                 let mut found = false;
-                classes.scan(&[0], &[id], |_| found = true);
+                classes.scan(&[0], &[id], |_| {
+                    found = true;
+                    false
+                });
                 found
             };
             if order[0] == 1 && !named(id) {
@@ -524,6 +527,7 @@ impl Reasoner {
                 if order[0] == 1 || named(pair[1]) {
                     out.push(classes.string(pair[1]).unwrap().to_string());
                 }
+                true
             });
             cancel::sort(&mut out);
         }

@@ -391,8 +391,12 @@ class Writers(unittest.TestCase):
         with self.assertRaisesRegex(cg.InvalidValueError, "the check refuses"), refused as g:
             g.add_node("c")
         self.assertIn("aborted", repr(refused))
+
+        def always(answer: object) -> Callable[[cg.Snapshot], Any]:
+            return lambda _: answer
+
         for wrong in (1, np.int64(1), "yes"):
-            tx = self.repo.transaction("main", check=lambda _, wrong=wrong: wrong)
+            tx = self.repo.transaction("main", check=always(wrong))
             with self.assertRaisesRegex(TypeError, "bool or None, not"), tx as g:
                 g.add_node("c")
 
