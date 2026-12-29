@@ -913,6 +913,48 @@ fn nested_shapes_are_followed_through_references() {
 }
 
 #[test]
+fn shapes_that_require_entailments_are_refused_without_them() {
+    let shape = "ex:S sh:targetClass ex:Person ; sh:property [ sh:path ex:name ; sh:minCount 1 ] .";
+    let requiring = |regimes: &str| shapes(&format!("ex:shapes sh:entailment {regimes} . {shape}"));
+    let mut g = Graph::new_multi(true);
+    load(
+        &mut g,
+        "ex:teaches rdfs:domain ex:Person . ex:ann ex:teaches ex:logic .",
+    );
+    let data = g.commit("v1");
+    let rdfs = "<http://www.w3.org/ns/entailment/RDFS>";
+    let direct = "<http://www.w3.org/ns/entailment/OWL-Direct>";
+    // What the shapes require, and whether a reasoner gives that.
+    for (regimes, given) in [
+        (rdfs.to_string(), true),
+        (direct.to_string(), false),
+        ("ex:unknown".to_string(), false),
+        (format!("{rdfs} , {direct}"), false),
+    ] {
+        let s = requiring(&regimes);
+        let e = Validator::build(&data, &s).unwrap_err().to_string();
+        assert!(e.contains("sh:entailment"), "{e}");
+        assert_eq!(e.contains("ontology.reasoner"), given, "{e}");
+        for profile in [Profile::Rdfs, Profile::OwlRl] {
+            let r = Reasoner::build_with(&data, profile, DatalogOptions::new()).unwrap();
+            match Validator::from_reasoner(&r, &s, UpdatePolicy::Dynamic) {
+                Ok(v) => {
+                    assert!(given, "{regimes}");
+                    let missing = (ex("ann"), "MinCountConstraintComponent".into(), None);
+                    assert_eq!(summary(&v), [missing]);
+                }
+                Err(Error::InvalidArgument(e)) => {
+                    assert!(!given && e.contains("sh:entailment"), "{regimes}: {e}");
+                }
+                Err(e) => panic!("{regimes}: {e}"),
+            }
+        }
+    }
+    // Shapes that require nothing read what they are given.
+    assert!(Validator::build(&data, &shapes(shape)).unwrap().conforms());
+}
+
+#[test]
 fn target_membership_follows_types_subjects_and_objects() {
     let s = shapes(
         "ex:ByClass a sh:NodeShape ; sh:targetClass ex:Person ;

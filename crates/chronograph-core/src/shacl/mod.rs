@@ -706,6 +706,27 @@ impl Source {
         };
         Err(Error::IndexMismatch(why.into()))
     }
+
+    /// `InvalidArgument` if the shapes graph requires entailments that this data graph does not have
+    /// (section 1.5 of the Recommendation).
+    fn check_entailments(&self, c: &Compiled) -> Result<()> {
+        let unknown = |regime: &&Arc<str>| &***regime != vocab::RDFS_ENTAILMENT;
+        let why = match (self, c.entailments.iter().find(unknown)) {
+            (_, Some(regime)) => format!(
+                "{regime} (sh:entailment), which is not supported: the profiles of a reasoner give \
+                 {} only",
+                vocab::RDFS_ENTAILMENT
+            ),
+            (Source::Asserted(..), None) if !c.entailments.is_empty() => format!(
+                "{} (sh:entailment), and a snapshot is validated as it is: validate a reasoner over \
+                 it instead (`ontology.reasoner` in Python, `Validator::from_reasoner` in Rust)",
+                vocab::RDFS_ENTAILMENT
+            ),
+            _ => return Ok(()),
+        };
+        let why = format!("the shapes graph requires the entailment regime {why}");
+        Err(Error::InvalidArgument(why))
+    }
 }
 
 /// A fresh validation of `source`: the store and the work.
@@ -921,7 +942,8 @@ impl fmt::Debug for Validator {
 impl Validator {
     /// Validates the default graph of `snapshot` (a directed multigraph that holds RDF) against
     /// `shapes`, with the conservative policy. `InvalidArgument` if the shapes read a parallel edge
-    /// that is no triple (see [`crate::rdf`]).
+    /// that is no triple (see [`crate::rdf`]), or if they require entailments (`sh:entailment`), which
+    /// only [`Validator::from_reasoner`] has.
     pub fn build(snapshot: &Snapshot, shapes: &Shapes) -> Result<Validator> {
         Validator::build_with(snapshot, shapes, UpdatePolicy::Conservative, None)
     }
@@ -958,6 +980,10 @@ impl Validator {
     /// moved already. The reasoner keeps its own policy; `policy` says how the validator follows the
     /// entailments. A closed shape sees every entailment, for example `x owl:sameAs x` under OWL 2
     /// RL.
+    ///
+    /// Shapes that require the entailment regime `http://www.w3.org/ns/entailment/RDFS`
+    /// (`sh:entailment`) are accepted under every profile, and those that require another one refused
+    /// (`InvalidArgument`): OWL 2 RL is only a part of the regimes of OWL.
     pub fn from_reasoner(
         reasoner: &Reasoner,
         shapes: &Shapes,
@@ -967,6 +993,7 @@ impl Validator {
     }
 
     fn build_from(source: Source, shapes: &Shapes, policy: UpdatePolicy) -> Result<Validator> {
+        source.check_entailments(&shapes.inner.compiled)?;
         let (store, work) = fresh(shapes, &source)?;
         let mut stats = ShaclStats::new(UpdateMode::Build);
         stats.validated_focus_nodes = store.focus_count;

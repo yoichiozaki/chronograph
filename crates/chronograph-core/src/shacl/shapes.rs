@@ -349,6 +349,8 @@ pub(crate) struct Compiled {
     pub(crate) predicates: BTreeSet<Arc<str>>,
     /// What can make the queries fail, if there are any.
     pub(crate) hazards: Option<Hazards>,
+    /// The entailment regimes that the shapes graph requires (`sh:entailment`), sorted.
+    pub(crate) entailments: BTreeSet<Arc<str>>,
 }
 
 impl Compiled {
@@ -1231,6 +1233,7 @@ fn check_parameters(
         closed: c.closed,
         predicates: BTreeSet::new(),
         hazards: None,
+        entailments: BTreeSet::new(),
     };
     let snapshot = g.snapshot()?;
     let graphs = Graphs::default();
@@ -1337,5 +1340,8 @@ pub(crate) fn compile(g: &Triples) -> Result<Compiled> {
         closed: c.closed,
         predicates,
         hazards,
+        entailments: (g.with_predicate(ENTAILMENT).iter())
+            .map(|(_, regime)| regime.clone())
+            .collect(),
     })
 }
