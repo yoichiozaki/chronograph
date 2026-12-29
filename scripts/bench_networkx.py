@@ -352,23 +352,17 @@ def summary(results: dict[str, Any]) -> str:
     for way in first:
         cells = [shown(results["conversions"][str(edges)][way]) for edges in results["edges"]]
         lines.append(f"| {way} | {' | '.join(cells)} |")
-    sizes = [f"{edges:,} edges" for edges in results["edges"]]
-    lines += [
-        "",
-        "Each cell: NetworkX · the first call with the backend · the next one. The last column is the call for a "
-        f"version with {sizes[-1]}.",
-        "",
-        f"| Function | {' | '.join(sizes)} | A version |",
-        f"|---|{'---|' * len(sizes)}---|",
-    ]
-    rows: dict[str, list[dict[str, float]]] = {}
-    for row in results["rows"]:
-        rows.setdefault(row["function"], []).append(row["seconds"])
-    for function, own in rows.items():
-        name = SHOWN.get(function, function)
-        cells = [" · ".join(shown(times.get(way)) for way in ("networkx", "first", "next")) for times in own]
-        cells.append(shown(own[-1]["version"]))
-        lines.append(f"| `{name}{'`' if name.count('`') % 2 == 0 else ''} | {' | '.join(cells)} |")
+    for edges in reversed(results["edges"]):
+        lines += [
+            "",
+            f"| With {edges:,} edges | NetworkX | The first call | The next one | For a version |",
+            "|---|---:|---:|---:|---:|",
+        ]
+        for row in results["rows"]:
+            if row["edges"] == edges:
+                name = SHOWN.get(row["function"], row["function"])
+                cells = [shown(row["seconds"].get(way)) for way in ("networkx", "first", "next", "version")]
+                lines.append(f"| `{name}{'`' if name.count('`') % 2 == 0 else ''} | {' | '.join(cells)} |")
     return "\n".join(lines) + "\n"
 
 

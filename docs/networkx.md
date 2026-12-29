@@ -554,31 +554,56 @@ The graphs are random, with four edges for each node and whole numbers as weight
 | a version, from its graph | 762 µs | 9.36 ms | 148 ms |
 | the adjacency of a version, once | 31.3 µs | 160 µs | 2.55 ms |
 
-Each cell: NetworkX · the first call with the backend · the next one. The last column is the call for a version with 100,000 edges. A dash stands for more than a minute.
+How long a call takes: in NetworkX, with the backend for the first time and once the graph has been converted, and
+for a version in the place of the graph. A dash stands for more than a minute.
 
-| Function | 1,000 edges | 10,000 edges | 100,000 edges | A version |
-|---|---|---|---|---|
-| `connected_components` | 56.1 µs · 104 µs · 17.8 µs | 1.23 ms · 1.51 ms · 104 µs | 23.7 ms · 23.1 ms · 1.55 ms | 3.94 ms |
-| `single_source_shortest_path_length` | 66.2 µs · 115 µs · 25 µs | 1.31 ms · 1.56 ms · 160 µs | 25.6 ms · 25.5 ms · 2.21 ms | 4.26 ms |
-| `single_source_dijkstra_path_length` | 424 µs · 192 µs · 47.3 µs | 7 ms · 2.86 ms · 620 µs | 142 ms · 48.8 ms · 9.24 ms | 12.7 ms |
-| `single_source_dijkstra_path` | 510 µs · 226 µs · 79.2 µs | 8.39 ms · 3.27 ms · 1.05 ms | 167 ms · 55.4 ms · 15.1 ms | 20.9 ms |
-| `dfs_preorder_nodes` | 187 µs · 116 µs · 29.6 µs | 2.89 ms · 1.57 ms · 182 µs | 45.4 ms · 26.3 ms · 2.31 ms | 3.66 ms |
-| `shortest_path_length` of two nodes | 14.3 µs · 104 µs · 17.8 µs | 16.6 µs · 1.38 ms · 18.6 µs | 68.1 µs · 23 ms · 24 µs | 13.8 µs |
-| `dijkstra_path_length` of two nodes | 297 µs · 170 µs · 29.8 µs | 5.14 ms · 2.57 ms · 372 µs | 29.9 ms · 36.5 ms · 2.14 ms | 2.15 ms |
-| `betweenness_centrality`, `k=100` | 33.6 ms · 753 µs · 634 µs | 486 ms · 8.32 ms · 6.23 ms | 10.5 s · 124 ms · 99.2 ms | 103 ms |
-| `closeness_centrality` | 16.4 ms · 732 µs · 616 µs | 3.24 s · 51 ms · 49.4 ms | — · 5.67 s · 5.64 s | 5.65 s |
-| `pagerank` | 1.16 ms · 227 µs · 90.8 µs | 8.49 ms · 2.89 ms · 635 µs | 130 ms · 49.3 ms · 4.75 ms | 7.85 ms |
-| `triangles` | 802 µs · 333 µs · 81.6 µs | 9.15 ms · 4.13 ms · 834 µs | 129 ms · 51.3 ms · 8.57 ms | 8.03 ms |
-| `clustering` | 3.17 ms · 339 µs · 104 µs | 35.3 ms · 4.34 ms · 979 µs | 424 ms · 51.8 ms · 10.1 ms | 9.94 ms |
-| `core_number` | 367 µs · 290 µs · 58.1 µs | 5.46 ms · 3.62 ms · 573 µs | 106 ms · 49.8 ms · 6.57 ms | 6 ms |
-| `find_cliques` | 1.4 ms · 834 µs · 728 µs | 16.8 ms · 9.88 ms · 7.97 ms | 239 ms · 123 ms · 92.7 ms | 102 ms |
-| `label_propagation_communities` | 3.76 ms · 474 µs · 228 µs | 62 ms · 5.97 ms · 2.52 ms | 979 ms · 74.4 ms · 30.4 ms | 33.1 ms |
-| `minimum_spanning_edges` | 949 µs · 273 µs · 121 µs | 13.1 ms · 3.7 ms · 1.28 ms | 211 ms · 57.8 ms · 14 ms | 17.1 ms |
-| `greedy_color` | 247 µs · 409 µs · 145 µs | 3.44 ms · 4.62 ms · 1.43 ms | 59 ms · 57.8 ms · 14.2 ms | 19.8 ms |
-| `strongly_connected_components` | 165 µs · 113 µs · 27.5 µs | 2.69 ms · 1.64 ms · 246 µs | 45.7 ms · 31 ms · 3.29 ms | 5.77 ms |
-| `topological_sort` | 157 µs · 118 µs · 33.7 µs | 2.09 ms · 1.63 ms · 227 µs | 35.8 ms · 26.4 ms · 2.19 ms | 3.69 ms |
-| `dag_longest_path_length` | 617 µs · 155 µs · 35.1 µs | 8.14 ms · 2.15 ms · 222 µs | 148 ms · 38.7 ms · 2.52 ms | 3.06 ms |
-| `number_of_isolates` | 26.8 µs · 113 µs · 22.5 µs | 229 µs · 1.57 ms · 161 µs | 5.74 ms · 27.5 ms · 1.77 ms | 1.47 ms |
+| With 100,000 edges | NetworkX | The first call | The next one | For a version |
+|---|---:|---:|---:|---:|
+| `connected_components` | 23.7 ms | 23.1 ms | 1.55 ms | 3.94 ms |
+| `single_source_shortest_path_length` | 25.6 ms | 25.5 ms | 2.21 ms | 4.26 ms |
+| `single_source_dijkstra_path_length` | 142 ms | 48.8 ms | 9.24 ms | 12.7 ms |
+| `single_source_dijkstra_path` | 167 ms | 55.4 ms | 15.1 ms | 20.9 ms |
+| `dfs_preorder_nodes` | 45.4 ms | 26.3 ms | 2.31 ms | 3.66 ms |
+| `shortest_path_length` of two nodes | 68.1 µs | 23 ms | 24 µs | 13.8 µs |
+| `dijkstra_path_length` of two nodes | 29.9 ms | 36.5 ms | 2.14 ms | 2.15 ms |
+| `betweenness_centrality`, `k=100` | 10.5 s | 124 ms | 99.2 ms | 103 ms |
+| `closeness_centrality` | — | 5.67 s | 5.64 s | 5.65 s |
+| `pagerank` | 130 ms | 49.3 ms | 4.75 ms | 7.85 ms |
+| `triangles` | 129 ms | 51.3 ms | 8.57 ms | 8.03 ms |
+| `clustering` | 424 ms | 51.8 ms | 10.1 ms | 9.94 ms |
+| `core_number` | 106 ms | 49.8 ms | 6.57 ms | 6 ms |
+| `find_cliques` | 239 ms | 123 ms | 92.7 ms | 102 ms |
+| `label_propagation_communities` | 979 ms | 74.4 ms | 30.4 ms | 33.1 ms |
+| `minimum_spanning_edges` | 211 ms | 57.8 ms | 14 ms | 17.1 ms |
+| `greedy_color` | 59 ms | 57.8 ms | 14.2 ms | 19.8 ms |
+| `strongly_connected_components` | 45.7 ms | 31 ms | 3.29 ms | 5.77 ms |
+| `topological_sort` | 35.8 ms | 26.4 ms | 2.19 ms | 3.69 ms |
+| `dag_longest_path_length` | 148 ms | 38.7 ms | 2.52 ms | 3.06 ms |
+| `number_of_isolates` | 5.74 ms | 27.5 ms | 1.77 ms | 1.47 ms |
+
+| With 1,000 edges | NetworkX | The first call | The next one | For a version |
+|---|---:|---:|---:|---:|
+| `connected_components` | 56.1 µs | 104 µs | 17.8 µs | 17.7 µs |
+| `single_source_shortest_path_length` | 66.2 µs | 115 µs | 25 µs | 23.4 µs |
+| `single_source_dijkstra_path_length` | 424 µs | 192 µs | 47.3 µs | 42.9 µs |
+| `single_source_dijkstra_path` | 510 µs | 226 µs | 79.2 µs | 88.2 µs |
+| `dfs_preorder_nodes` | 187 µs | 116 µs | 29.6 µs | 23.5 µs |
+| `shortest_path_length` of two nodes | 14.3 µs | 104 µs | 17.8 µs | 7.84 µs |
+| `dijkstra_path_length` of two nodes | 297 µs | 170 µs | 29.8 µs | 20.9 µs |
+| `betweenness_centrality`, `k=100` | 33.6 ms | 753 µs | 634 µs | 670 µs |
+| `closeness_centrality` | 16.4 ms | 732 µs | 616 µs | 637 µs |
+| `pagerank` | 1.16 ms | 227 µs | 90.8 µs | 96.7 µs |
+| `triangles` | 802 µs | 333 µs | 81.6 µs | 63.2 µs |
+| `clustering` | 3.17 ms | 339 µs | 104 µs | 85.5 µs |
+| `core_number` | 367 µs | 290 µs | 58.1 µs | 41.2 µs |
+| `find_cliques` | 1.4 ms | 834 µs | 728 µs | 744 µs |
+| `label_propagation_communities` | 3.76 ms | 474 µs | 228 µs | 234 µs |
+| `minimum_spanning_edges` | 949 µs | 273 µs | 121 µs | 124 µs |
+| `greedy_color` | 247 µs | 409 µs | 145 µs | 144 µs |
+| `strongly_connected_components` | 165 µs | 113 µs | 27.5 µs | 26.9 µs |
+| `topological_sort` | 157 µs | 118 µs | 33.7 µs | 30.3 µs |
+| `dag_longest_path_length` | 617 µs | 155 µs | 35.1 µs | 22.1 µs |
+| `number_of_isolates` | 26.8 µs | 113 µs | 22.5 µs | 15.6 µs |
 
 - **A conversion takes about as long as one pass of NetworkX through the graph.** So the first call of a function that
   goes through the graph once gains little: 23.1 ms instead of 23.7 ms for
