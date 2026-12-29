@@ -388,6 +388,50 @@ check("components_changes lists the nodes whose component has another name", () 
   cg.release([cut.snapshot], [index.index, moved.index]);
 });
 
+check("the indexes of the structure move between versions and answer for nodes and pairs", () => {
+  const next = cg.commit(base.snapshot, [{ op: "add_edge", u: "b", v: "d", weight: 2n ** 60n }]);
+  const move = (kind, args = {}) => {
+    const built = cg.call("index", { snapshot: base.snapshot, kind, policy: "dynamic", ...args });
+    const moved = cg.call("index_at", { index: built.index, snapshot: next.snapshot });
+    const read = (of = {}) => cg.call("index_read", { index: moved.index, ...of });
+    return { built, moved, read, release: () => cg.release([], [built.index, moved.index]) };
+  };
+  const triangles = move("triangles");
+  assert.deepEqual([triangles.built.triangle_count, triangles.moved.triangle_count], [1, 2]);
+  assert.deepEqual(triangles.read({ node: "b" }), { triangles: 2, clustering: 2 / 3 });
+  const cores = move("core_numbers");
+  assert.deepEqual([cores.moved.degeneracy, cores.read({ node: "f" })], [2, { core_number: 1 }]);
+  const flow = move("max_flow", { source: "a", sink: "d" });
+  assert.deepEqual([flow.built.value, flow.moved.value], [1, 3]);
+  assert.deepEqual(flow.read({ node: "d" }), { on_source_side: false });
+  const forest = move("spanning_forest");
+  assert.deepEqual([forest.moved.total_weight, forest.read({ node: "b", other: "d" })], [8, { in_forest: false }]);
+  const tree = move("dominators", { root: "a" });
+  assert.deepEqual([tree.built.reachable_count, tree.read({ node: "d", other: "f" })], [6, { dominates: true }]);
+  for (const index of [triangles, cores, flow, forest, tree]) index.release();
+
+  const ring = cg.create({ directed: true, edits: ["a", "b"].map((id) => ({ op: "add_node", id })) });
+  const strong = cg.call("index", { snapshot: ring.snapshot, kind: "strong_components" });
+  const arc = cg.commit(ring.snapshot, [{ op: "add_edge", u: "a", v: "b", weight: 1 }]);
+  const moved = cg.call("index_at", { index: strong.index, snapshot: arc.snapshot });
+  assert.deepEqual(
+    cg.call("index_read", { index: moved.index, node: "a", other: "b" }),
+    { strongly_connected: false, reaches: true },
+  );
+  assert.throws(() => cg.call("index_read", { index: moved.index, other: "b" }), /request\.node/);
+  cg.release([next.snapshot, ring.snapshot, arc.snapshot], [strong.index, moved.index]);
+});
+
+check("minimum-cost flows take demands and capacities", () => {
+  const unit = 2n ** 60n;
+  const demand = { a: -2n * unit, c: 2n * unit };
+  // Half goes by a-c for 2, half by a-b-c for 3 per unit.
+  assert.deepEqual(cg.run(base.snapshot, "min_cost_flow", { demand, capacity: [["c", "a", unit]] }), {
+    cost: 5n * unit,
+    flows: [["a", "b", unit], ["a", "c", unit], ["b", "c", unit]],
+  });
+});
+
 check("advance commits a stream, one version per entry, and moves indexes through it", () => {
   const paths = cg.call("index", { snapshot: base.snapshot, kind: "shortest_paths", source: "a", policy: "dynamic" });
   const parts = cg.call("index", { snapshot: base.snapshot, kind: "components", policy: "dynamic" });

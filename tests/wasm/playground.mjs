@@ -642,6 +642,9 @@ check("flows mark the edges they use, their direction and the amounts of every c
   const line = graph(false, [..."abcd"], [["a", "b", 2], ["b", "c", 3], ["c", "d", 5]]);
   const back = drawn(line, "maximum_flow", { source: "c", sink: "a" });
   assert.deepEqual([[...back.edgeLabels], [...back.arrows], back.label], [[['["a","b"]', "flow 2"], ['["b","c"]', "flow 2"]], ['["b","a"]', '["c","b"]'], "maximum_flow: value 2"]);
+  const cheap = drawn(line, "min_cost_flow", { demand: { c: -2, a: 2 } });
+  assert.deepEqual([[...cheap.edgeLabels], [...cheap.arrows].sort(), cheap.label], [[...back.edgeLabels], ['["b","a"]', '["c","b"]'], "min_cost_flow: cost 10"]);
+  assert.deepEqual([["a", "c"], ["a", "a"]].map((selected) => template("min_cost_flow", { ids: [..."abcd"], selected })), [{ demand: { a: -1, c: 1 } }, { demand: { a: 0 } }]);
   const both = drawn(line, "multicommodity_flow", { commodities: [["d", "a", 1], ["a", "c", "1/2"]] });
   assert.deepEqual(Object.fromEntries(both.edgeLabels), { '["a","b"]': "flow 1 + 1/2", '["b","c"]': "flow 1 + 1/2", '["c","d"]': "flow 1" });
   assert.deepEqual([...both.arrows].sort(), ['["a","b"]', '["b","a"]', '["b","c"]', '["c","b"]', '["d","c"]']);

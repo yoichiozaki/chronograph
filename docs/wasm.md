@@ -135,6 +135,7 @@ different things, or an object, the parts have names:
 | `maximum_flow` | `{value, flows}` |
 | `minimum_cut`, `stoer_wagner` | `{value, partition}`, the partition as two arrays of nodes |
 | `multicommodity_flow` | see below |
+| `min_cost_flow` | `{cost, flows}` |
 | `bidirectional_dijkstra` | `{length, path}`, or `null` if there is no path |
 | `pagerank` | `{scores, iterations, converged}` |
 | `hits` | `{hubs, authorities}` |
@@ -238,9 +239,9 @@ digest, as the content is the same.
 | `rdf_canonicalize` | `snapshot`, or `data`, `format` and `base`; `hash` ("sha256" or "sha384"), `work_limit` | `{data, work}`: RDFC-1.0 canonical N-Quads and the work it took |
 | `sparql_query` | `snapshot`, `query` ([SPARQL](sparql.md) 1.1 with the triple terms of 1.2), `params` ({variable: node ID}), `base`, `now`, `seed` (0), `max_solutions`, `format` ("json", "csv", "tsv" or "xml"); `graph` ("triples" or "snapshot") and `message` ("") for `CONSTRUCT` and `DESCRIBE` | `SELECT` and `ASK`: the SPARQL 1.1 Query Results JSON Format (`{head, results}`, `{head, boolean}`), or `{text}` with the document in another [results format](sparql.md#results-formats) (`InvalidValueError` for CSV or TSV of an `ASK`, and for any of them of a graph); `CONSTRUCT` and `DESCRIBE`: `{triples: [[s, p, o]]}` (node IDs), or with `graph: "snapshot"` the root snapshot of a new lineage holding them |
 | `sparql_update` | `parent`, `update` (a [SPARQL 1.1 Update](sparql.md#updates) request), `params` ({variable: node ID}, for every operation), `base`, `now`, `seed` (0), `max_solutions`, `message` (""), `timestamp` | child snapshot of `parent` with the request applied: the summary plus `operations`, `deleted` and `inserted` (quads); nothing is registered when it fails |
-| `index` | `snapshot`, `kind`, and per kind: `source`, `direction` ("forward"), `policy` ("conservative") for `shortest_paths`; `weak` (false), `policy` for `components`; `damping` (0.85), `tolerance` (1e-6) for `pagerank`; `program`, `policy`, `max_facts`, `max_work` for `datalog` ([Datalog](datalog.md#webassembly)); `shapes` (a snapshot) or `shapes_data`, `shapes_format` ("turtle") and `shapes_base`, `shapes_graph`, `policy`, `graph` for `shacl`, which takes `reasoner` (an index) instead of `snapshot` and `graph` to validate its entailments ([SHACL](shacl.md#webassembly)); `profile` ("owl-rl" or "rdfs"), `graph`, `policy`, `max_facts`, `max_work` for `reasoner` ([ontologies](ontology.md#webassembly)) | index summary `{index, kind, version, mode, stats, ...}` |
+| `index` | `snapshot`, `kind`, and per kind: `source`, `direction` ("forward"), `policy` ("conservative") for `shortest_paths`; `weak` (false), `policy` for `components`; `damping` (0.85), `tolerance` (1e-6) for `pagerank`; `policy` for `strong_components`, `triangles`, `core_numbers` and `spanning_forest`, with `source` and `sink` for `max_flow` and with `root` for `dominators` ([below](#indexes-of-the-structure)); `program`, `policy`, `max_facts`, `max_work` for `datalog` ([Datalog](datalog.md#webassembly)); `shapes` (a snapshot) or `shapes_data`, `shapes_format` ("turtle") and `shapes_base`, `shapes_graph`, `policy`, `graph` for `shacl`, which takes `reasoner` (an index) instead of `snapshot` and `graph` to validate its entailments ([SHACL](shacl.md#webassembly)); `profile` ("owl-rl" or "rdfs"), `graph`, `policy`, `max_facts`, `max_work` for `reasoner` ([ontologies](ontology.md#webassembly)) | index summary `{index, kind, version, mode, stats, ...}` |
 | `index_at` | `index`, `snapshot` (or `reasoner`, the moved index, for a `shacl` index that validates its entailments) | the index moved to a descendant version (`mode` = `incremental` or `rebuild`, with work counters) |
-| `index_read` | `index`, `node` (optional); `relation`, `fact` (optional) for `datalog`; `query` ("triples") and its arguments for `reasoner` | distances and tree, or one `{distance, path}`; components or one `{component_size, representative}`; PageRank `{scores, error_bound}`; Datalog `{facts}` or `{contains}`; SHACL `{conforms, results}` (of the focus node `node` only if given); the reasoner's answer |
+| `index_read` | `index`, `node` (optional), `other` (optional, for [some kinds](#indexes-of-the-structure)); `relation`, `fact` (optional) for `datalog`; `query` ("triples") and its arguments for `reasoner` | distances and tree, or one `{distance, path}`; components or one `{component_size, representative}`; PageRank `{scores, error_bound}`; the [indexes of the structure](#indexes-of-the-structure); Datalog `{facts}` or `{contains}`; SHACL `{conforms, results}` (of the focus node `node` only if given); the reasoner's answer |
 | `paths_changes` | `index`, `other`: two `shortest_paths` indexes of one source and direction in one lineage | `[[node, distance in index, distance in other], ...]`: the nodes of both versions whose distance differs (`null` = unreachable) |
 | `components_changes` | `index`, `other`: two `components` indexes in one lineage | `[[node, name in index, name in other], ...]`: the nodes of both versions whose component is named differently, by its smallest node ID (`representative`) |
 | `datalog_changes` | `index`, `other`: two `datalog` indexes of one program (`IndexMismatchError` otherwise) in one lineage | `{version, added, removed}`: the facts that only `other` has and those that only `index` has, `{name: [facts]}` with an entry for every relation of the program |
@@ -293,6 +294,25 @@ committed:
 
 Consecutive `add_parallel_edge` edits are applied as one batch, which writes the parallel edges of
 each pair of nodes once.
+
+### Indexes of the structure
+
+Six kinds of `index` keep the structure of the graph up to date, as the
+[incremental analytics](python-api.md#incremental-analytics-strong-components-triangles-cores-flows)
+of Python do, with the same arguments, defaults and errors. `policy` is `"conservative"` (the default) or `"dynamic"`. The summary holds `mode`, `stats`
+and the numbers of the second column; `index_read` gives the whole answer, what one `node` has, or
+the relation between `node` and `other`:
+
+| Kind | In the summary | `index_read` | with `node` | with `node` and `other` |
+|---|---|---|---|---|
+| `strong_components` (directed) | `component_count` | `{components, component_count}` | `{component_size, representative}` | `{strongly_connected, reaches}`: `reaches` if a path leads from `node` to `other` |
+| `triangles` (undirected) | `triangle_count` | `{triangles, triangle_count}`: `[[node, triangles], ...]` | `{triangles, clustering}` | |
+| `core_numbers` (undirected) | `degeneracy` | `{core_numbers, degeneracy}`: `[[node, core number], ...]` | `{core_number}` | |
+| `max_flow` | `source`, `sink`, `value` | `{value, source_side, cut_edges}`: a minimum cut, its edges as `[[u, v, capacity], ...]` | `{on_source_side}` | |
+| `spanning_forest` (undirected) | `edge_count`, `total_weight` | `{edges, total_weight}`: `[[u, v, weight], ...]` | `{neighbors}`: `[[node, weight], ...]` along edges of the forest | `{in_forest}`: whether the edge between them is in the forest |
+| `dominators` | `root`, `reachable_count` | `{tree, reachable_count}`: `[[node, immediate dominator], ...]` without the root | `{reachable, idom}`: `idom` is `null` for the root and for a node that the root does not reach | `{dominates}`: whether `node` dominates `other` |
+
+`other` needs `node`, and the kinds without an entry in the last column refuse it.
 
 ### Streams of commits
 
@@ -347,7 +367,7 @@ the request says `"typed": true`: use it when you send attributes back, for exam
 
 ## Algorithms and generators
 
-`run` exposes 163 functions of the [algorithm library](library.md) with the argument names and
+`run` exposes 164 functions of the [algorithm library](library.md) with the argument names and
 defaults of the Python bindings (`version` lists the names, not their signatures; the API reference
 of the [algorithms](https://yoichiozaki.github.io/chronograph/docs/reference/algorithms.html) and
 [generators](https://yoichiozaki.github.io/chronograph/docs/reference/generators.html) gives the arguments): centralities and PageRank,
@@ -370,6 +390,7 @@ graph (`subgraph`, `ego_graph`, `complement`, `reverse`, `line_graph`, `transiti
 | `dominator_tree` | `root` |
 | `maximum_flow`, `maximum_flow_value`, `minimum_cut` | `source`, `sink` |
 | `multicommodity_flow` | `commodities` (`[[source, sink], [source, sink, demand], ...]`) |
+| `min_cost_flow` | `demand` (`{node: integer}`, negative for a supply) |
 | `voronoi_cells` | `centers` |
 | `steiner_tree` | `terminals` |
 | `common_neighbors` | `u`, `v` |
@@ -390,7 +411,8 @@ differences are structural: the graph argument is the request's `snapshot`;
 `is_isomorphic` takes the second graph as the snapshot handle `other` (Python's `b`);
 `kernighan_lin_bisection` takes the optional initial `side` (one half) instead of Python's
 `partition` pair; `generate`'s `complete_multipartite_graph` takes the list `sizes` instead of
-Python's positional sizes. `transitive_closure` takes `reflexive` as in Python: `false` by
+Python's positional sizes; `min_cost_flow` takes `capacity` as a list `[[u, v, capacity], ...]`
+instead of Python's mapping of pairs. `transitive_closure` takes `reflexive` as in Python: `false` by
 default (self-loops at the nodes on cycles), `true` (at every node) or `null` (none); here and in
 the `graph` of `ontology_materialize` an explicit `null` differs from a missing field (elsewhere
 `null` counts as absent). `generate` builds the 38 graphs of the generator module (`karate_club_graph`,
