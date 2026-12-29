@@ -3446,6 +3446,26 @@ fn exact_repairs_are_minimal_against_brute_force() {
 // Integration.
 
 #[test]
+fn taxonomy_keeps_both_paths_to_a_shared_ancestor() {
+    let direct = [(":Z", ":B"), (":Z", ":C"), (":B", ":A"), (":C", ":A")];
+    let a = classes(&[], &[], &direct);
+    let b = classes(&[], &[], &[(":Y", ":X")]);
+    let alignment = [eq(":A", ":Y", 1.0)];
+    let out = integrate(&a, &b, &alignment, &IntegrateOptions::new()).unwrap();
+    for (x, y) in direct.into_iter().chain([(":A", ":X")]) {
+        assert!(out.taxonomy.has_edge(&id(x), &id(y)));
+    }
+    assert_eq!(out.taxonomy.edge_count(), 5);
+    let r = out.report;
+    assert_eq!(
+        (r.classes, r.groups, r.merged_groups, r.taxonomy_edges),
+        (6, 5, 1, 5)
+    );
+    // Z, B and C are below Y; all four classes of a are below X.
+    assert_eq!(r.cross_subsumptions, 7);
+}
+
+#[test]
 fn integration_records_provenance_and_builds_a_taxonomy() {
     let a = labelled(
         &[(":a/Animal", "Animal"), (":a/Cat", "Cat")],

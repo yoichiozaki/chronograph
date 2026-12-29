@@ -339,29 +339,14 @@ impl<'a> Sources<'a> {
     }
 }
 
-/// The taxonomy view of a reasoner's classes and the counts that come with it.
-fn taxonomy(
-    r: &Reasoner,
-    a: &Snapshot,
-    b: &Snapshot,
-    written: &[Correspondence],
-) -> Result<(Snapshot, IntegrationReport)> {
-    let sources = Sources::new(a, b, written)?;
-    let classes: Vec<String> = r
-        .classes()
-        .into_iter()
-        .filter(|c| !language_term(c))
-        .collect();
-    let known: BTreeSet<&str> = classes.iter().map(String::as_str).collect();
-    let listed = known.iter().inspect(|_| cancel::poll_by(4));
-    let source: BTreeMap<&str, [bool; 2]> = listed.map(|&c| (c, sources.of(c))).collect();
-    // Groups of equivalent classes, by their smallest member.
+/// Groups of equivalent classes, by their smallest member.
+fn class_groups(r: &Reasoner, source: &BTreeMap<String, [bool; 2]>) -> BTreeMap<String, String> {
     let mut group: BTreeMap<String, String> =
-        classes.iter().map(|c| (c.clone(), c.clone())).collect();
+        source.keys().map(|c| (c.clone(), c.clone())).collect();
     for members in r.equivalent_classes() {
         let members: Vec<String> = members
             .into_iter()
-            .filter(|m| known.contains(m.as_str()))
+            .filter(|m| source.contains_key(m))
             .collect();
         if let Some(root) = members.first() {
             for m in &members {
@@ -369,7 +354,18 @@ fn taxonomy(
             }
         }
     }
-    let mut supers: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    group
+}
+
+type Supers = BTreeMap<String, BTreeSet<String>>;
+
+/// Count cross-ontology pairs of classes before coalescing pairs of groups.
+fn group_subsumptions(
+    r: &Reasoner,
+    group: &BTreeMap<String, String>,
+    source: &BTreeMap<String, [bool; 2]>,
+) -> (Supers, usize) {
+    let mut supers = Supers::new();
     let mut cross = 0usize;
     for (x, y) in r.subsumptions() {
         cancel::poll();
@@ -385,16 +381,91 @@ fn taxonomy(
             cross += 1;
         }
     }
-    let mut members: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for (c, root) in &group {
-        members.entry(root.clone()).or_default().push(c.clone());
+    (supers, cross)
+}
+
+fn direct_superclasses(supers: &Supers) -> Vec<(&str, &str, u64)> {
+    let mut edges = Vec::new();
+    for (g, ups) in supers {
+        // A strict superclass has fewer ancestors. Visit the closest groups first,
+        // then emit the uncovered ones in the original IRI order.
+        let mut ordered: Vec<_> = ups
+            .iter()
+            .inspect(|_| cancel::poll())
+            .filter_map(|u| supers.get(u).map(|above| (u, above)))
+            .collect();
+        cancel::sort_by(&mut ordered, |a, b| b.1.len().cmp(&a.1.len()));
+        let mut covered = BTreeSet::new();
+        for (u, above) in ordered {
+            cancel::poll();
+            if !covered.contains(u) {
+                covered.extend(above.iter().inspect(|_| cancel::poll()));
+            }
+        }
+        for u in ups {
+            cancel::poll();
+            if !covered.contains(u) {
+                edges.push((g.as_str(), u.as_str(), 1));
+            }
+        }
     }
+    edges
+}
+
+#[derive(Default)]
+struct Group {
+    members: Vec<String>,
+    sides: [bool; 2],
+}
+
+fn taxonomy_counts(
+    r: &Reasoner,
+    sources: &Sources<'_>,
+) -> (BTreeMap<String, Group>, Supers, IntegrationReport) {
+    let source: BTreeMap<_, _> = r
+        .classes()
+        .into_iter()
+        .filter(|c| !language_term(c))
+        .inspect(|_| cancel::poll_by(4))
+        .map(|c| {
+            let sides = sources.of(&c);
+            (c, sides)
+        })
+        .collect();
+    let group = class_groups(r, &source);
+    let (supers, cross) = group_subsumptions(r, &group, &source);
+    let mut groups: BTreeMap<String, Group> = BTreeMap::new();
+    for (c, root) in group {
+        cancel::poll();
+        let g = groups.entry(root).or_default();
+        let [a, b] = source[&c];
+        g.sides[0] |= a;
+        g.sides[1] |= b;
+        g.members.push(c);
+    }
+    let report = IntegrationReport {
+        classes: source.len(),
+        groups: groups.len(),
+        merged_groups: groups.values().filter(|g| g.sides == [true, true]).count(),
+        cross_subsumptions: cross,
+        ..IntegrationReport::default()
+    };
+    (groups, supers, report)
+}
+
+/// The taxonomy view of a reasoner's classes and the counts that come with it.
+fn taxonomy(
+    r: &Reasoner,
+    a: &Snapshot,
+    b: &Snapshot,
+    written: &[Correspondence],
+) -> Result<(Snapshot, IntegrationReport)> {
+    let sources = Sources::new(a, b, written)?;
+    let (groups, supers, mut report) = taxonomy_counts(r, &sources);
     let mut t = Graph::directed().draft();
-    let mut merged = 0usize;
-    for (root, list) in &members {
+    for (root, group) in &groups {
         cancel::poll_by(4);
-        let [in_a, in_b] = [0, 1].map(|i| list.iter().any(|c| source[c.as_str()][i]));
-        merged += usize::from(in_a && in_b);
+        let [in_a, in_b] = group.sides;
         let mut sides = Vec::new();
         if in_a {
             sides.push(Value::Str("a".into()));
@@ -407,33 +478,20 @@ fn taxonomy(
             [
                 (
                     "members",
-                    Value::List(list.iter().map(|m| Value::Str(m.as_str().into())).collect()),
+                    Value::List(
+                        group
+                            .members
+                            .iter()
+                            .map(|m| Value::Str(m.as_str().into()))
+                            .collect(),
+                    ),
                 ),
                 ("ontologies", Value::List(sides.into())),
             ],
         )?;
     }
-    let mut edges = Vec::new();
-    for (g, ups) in &supers {
-        // Direct superclass groups: those that are not above another superclass group.
-        for u in ups {
-            let indirect = ups
-                .iter()
-                .inspect(|_| cancel::poll())
-                .any(|v| v != u && supers.get(v).is_some_and(|s| s.contains(u)));
-            if !indirect {
-                edges.push((g.as_str(), u.as_str(), 1));
-            }
-        }
-    }
+    let edges = direct_superclasses(&supers);
     t.add_edges(edges.iter().copied())?;
-    let report = IntegrationReport {
-        classes: classes.len(),
-        groups: members.len(),
-        merged_groups: merged,
-        taxonomy_edges: edges.len(),
-        cross_subsumptions: cross,
-        ..IntegrationReport::default()
-    };
+    report.taxonomy_edges = edges.len();
     Ok((t.commit("taxonomy"), report))
 }
