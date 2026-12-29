@@ -629,7 +629,9 @@ subclass of `int`, `float` or `Decimal` is the number it stores.
 `rdf.compare` follows the XPath/SPARQL operator mapping: numbers are promoted and
 compared by value, strings by code point, `false < true`, dates and times on the time line, where
 a time without a time zone compares with one that has a time zone only when they are more than
-14 hours apart; incomparable values give `None`. The Rust `xsd` module is the same value space
+14 hours apart; incomparable values give `None`. The year zero may be written `0000` or `-0000`.
+A date or time whose year does not fit in 64 bits is well-formed, but its value is not known: `rdf.compare`
+gives `None` for it. The Rust `xsd` module is the same value space
 (`xsd::parse`, `is_well_formed`, `canonical_lexical`, `compare`, `equal`), shared by the features
 that build on RDF.
 

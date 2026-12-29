@@ -587,8 +587,8 @@ impl<'a> Eval<'a> {
                 let mut parts = Vec::with_capacity(values.len());
                 for &t in &values {
                     self.store.tick();
-                    match self.string_of(t) {
-                        Some(s) => parts.push(s),
+                    match self.string_lit(&Val::Id(t)) {
+                        Some((s, _)) => parts.push(s),
                         None => return Ok(None),
                     }
                 }

@@ -7,9 +7,10 @@
 //! and `xsd:dateTimeStamp` with optional time zones. Other datatypes are *unrecognized*:
 //! [`parse`] returns `None` for them.
 //!
-//! Lexical forms follow XSD 1.1 strictly: no leading or trailing white space. Comparisons
-//! follow XPath: numbers are promoted (integer → decimal → float → double) and compared by value,
-//! strings by code point, `false < true`, and dates and times on the time line, where a value
+//! Lexical forms follow XSD 1.1 strictly: no leading or trailing white space. A year is a 64-bit
+//! integer: a date or time whose year does not fit is well-formed, but [`parse`] cannot give its
+//! value. Comparisons follow XPath: numbers are promoted (integer → decimal → float → double) and
+//! compared by value, strings by code point, `false < true`, and dates and times on the time line, where a value
 //! without a time zone is compared with one that has a time zone only when they are more than
 //! 14 hours apart (otherwise the order is indeterminate, `None`). Values of different kinds are
 //! incomparable (`None`).
@@ -411,46 +412,38 @@ fn days_in_month(year: i64, month: u8) -> u8 {
     }
 }
 
-/// Parses `-?YYYY-MM-DD` and returns the date (without time zone) and the rest of the text.
-fn parse_ymd(s: &str) -> Option<(Date, &str)> {
-    let (negative, body) = match s.strip_prefix('-') {
-        Some(rest) => (true, rest),
-        None => (false, s),
-    };
+/// Parses `-?YYYY-MM-DD` and returns the date (without time zone) and the rest of the text. The
+/// date is `None` if only its year does not fit in 64 bits.
+fn parse_ymd(s: &str) -> Option<(Option<Date>, &str)> {
+    let body = s.strip_prefix('-').unwrap_or(s);
     let dash = body.find('-')?;
     let year_text = &body[..dash];
     if year_text.len() < 4
         || !year_text.bytes().all(|b| b.is_ascii_digit())
         || (year_text.len() > 4 && year_text.starts_with('0'))
-        || year_text.len() > 18
     {
         return None;
     }
-    let mut year: i64 = year_text.parse().ok()?;
-    if negative {
-        if year == 0 {
-            return None; // "-0000" is not allowed
-        }
-        year = -year;
-    }
+    // With the sign, which only the smallest year needs. "-0000" is the year zero.
+    let year = s[..s.len() - body.len() + dash].parse::<i64>().ok();
+    // Leap years repeat every 400 years, so the last four digits decide.
+    let in_cycle: i64 = year_text[dash - 4..].parse().ok()?;
     let rest = &body[dash + 1..];
     let month = digits_n(rest.get(..2)?, 2)? as u8;
     if rest.as_bytes().get(2) != Some(&b'-') {
         return None;
     }
     let day = digits_n(rest.get(3..5)?, 2)? as u8;
-    if !(1..=12).contains(&month) || day == 0 || day > days_in_month(year, month) {
+    if !(1..=12).contains(&month) || day == 0 || day > days_in_month(in_cycle, month) {
         return None;
     }
-    Some((
-        Date {
-            year,
-            month,
-            day,
-            tz: None,
-        },
-        &rest[5..],
-    ))
+    let date = year.map(|year| Date {
+        year,
+        month,
+        day,
+        tz: None,
+    });
+    Some((date, &rest[5..]))
 }
 
 /// Parses an optional time zone (`Z`, `+hh:mm`, `-hh:mm`) that must make up all of `s`.
@@ -476,14 +469,16 @@ fn parse_tz(s: &str) -> Option<Option<i16>> {
     Some(Some(sign * (h * 60 + m) as i16))
 }
 
-fn parse_date(s: &str) -> Option<Date> {
-    let (mut date, rest) = parse_ymd(s)?;
-    date.tz = parse_tz(rest)?;
-    Some(date)
+/// `None` for a text that is no date, `Some(None)` for a year that does not fit in 64 bits.
+fn parse_date(s: &str) -> Option<Option<Date>> {
+    let (date, rest) = parse_ymd(s)?;
+    let tz = parse_tz(rest)?;
+    Some(date.map(|date| Date { tz, ..date }))
 }
 
-fn parse_date_time(s: &str) -> Option<DateTime> {
-    let (mut date, rest) = parse_ymd(s)?;
+/// As [`parse_date`], for a date and time.
+fn parse_date_time(s: &str, needs_tz: bool) -> Option<Option<DateTime>> {
+    let (date, rest) = parse_ymd(s)?;
     let rest = rest.strip_prefix('T')?;
     let (hour, minute, second) = (
         digits_n(rest.get(..2)?, 2)?,
@@ -503,34 +498,39 @@ fn parse_date_time(s: &str) -> Option<DateTime> {
         fraction = after[..n].trim_end_matches('0');
         rest = &after[n..];
     }
-    date.tz = parse_tz(rest)?;
+    let tz = parse_tz(rest)?;
+    if needs_tz && tz.is_none() {
+        return None;
+    }
+    let date = date.map(|date| Date { tz, ..date });
     if hour == 24 {
         if minute != 0 || second != 0 || !fraction.is_empty() {
             return None;
         }
         // 24:00:00 is midnight at the end of the day: the next day's 00:00:00.
-        let next = next_day(&date);
-        return Some(DateTime {
-            date: next,
+        let next = date.and_then(|date| next_day(&date));
+        return Some(next.map(|date| DateTime {
+            date,
             hour: 0,
             minute: 0,
             second: 0,
             fraction: "".into(),
-        });
+        }));
     }
     if hour > 23 || minute > 59 || second > 59 {
         return None;
     }
-    Some(DateTime {
+    Some(date.map(|date| DateTime {
         date,
         hour: hour as u8,
         minute: minute as u8,
         second: second as u8,
         fraction: fraction.into(),
-    })
+    }))
 }
 
-fn next_day(d: &Date) -> Date {
+/// The day after `d`, unless its year does not fit in 64 bits.
+fn next_day(d: &Date) -> Option<Date> {
     let mut n = d.clone();
     if n.day < days_in_month(n.year, n.month) {
         n.day += 1;
@@ -538,11 +538,11 @@ fn next_day(d: &Date) -> Date {
         n.month += 1;
         n.day = 1;
     } else {
-        n.year += 1;
+        n.year = n.year.checked_add(1)?;
         n.month = 1;
         n.day = 1;
     }
-    n
+    Some(n)
 }
 
 fn integer_range(datatype: &str) -> Option<(Option<i128>, Option<i128>)> {
@@ -574,9 +574,15 @@ pub fn is_supported(datatype: &str) -> bool {
 
 /// The value of the literal `lexical^^datatype`: `None` if the datatype is not supported,
 /// `Some(Err(InvalidArgument))` if the lexical form is not in its lexical space (an ill-typed
-/// literal), `Some(Ok(value))` otherwise.
+/// literal), `Some(Err(LimitExceeded))` if it is, but the year of the value does not fit in 64
+/// bits, `Some(Ok(value))` otherwise.
 pub fn parse(lexical: &str, datatype: &str) -> Option<Result<Value>> {
     let bad = || Some(Err(ill_formed(lexical, datatype)));
+    let beyond = || {
+        Some(Err(Error::LimitExceeded(format!(
+            "the year of {lexical:?} does not fit in 64 bits"
+        ))))
+    };
     if let Some((low, high)) = integer_range(datatype) {
         let Some(d) = parse_integer(lexical) else {
             return bad();
@@ -612,13 +618,17 @@ pub fn parse(lexical: &str, datatype: &str) -> Option<Result<Value>> {
             None => return bad(),
         },
         DATE => match parse_date(lexical) {
-            Some(d) => Value::Date(d),
+            Some(Some(d)) => Value::Date(d),
+            Some(None) => return beyond(),
             None => return bad(),
         },
-        DATE_TIME | DATE_TIME_STAMP => match parse_date_time(lexical) {
-            Some(t) if datatype == DATE_TIME || t.date.tz.is_some() => Value::DateTime(t),
-            _ => return bad(),
-        },
+        DATE_TIME | DATE_TIME_STAMP => {
+            match parse_date_time(lexical, datatype == DATE_TIME_STAMP) {
+                Some(Some(t)) => Value::DateTime(t),
+                Some(None) => return beyond(),
+                None => return bad(),
+            }
+        }
         _ => return None,
     };
     Some(Ok(value))
@@ -626,11 +636,12 @@ pub fn parse(lexical: &str, datatype: &str) -> Option<Result<Value>> {
 
 /// Whether `lexical` is in the lexical space of `datatype`: `None` for unsupported datatypes.
 pub fn is_well_formed(lexical: &str, datatype: &str) -> Option<bool> {
-    parse(lexical, datatype).map(|r| r.is_ok())
+    parse(lexical, datatype).map(|r| matches!(r, Ok(_) | Err(Error::LimitExceeded(_))))
 }
 
 /// The canonical lexical form of `lexical^^datatype` in that datatype, if the datatype is
-/// supported and the literal well-formed. For the integer family the form is the integer's.
+/// supported and the literal has a value that [`parse`] can give. For the integer family the form
+/// is the integer's.
 pub fn canonical_lexical(lexical: &str, datatype: &str) -> Option<String> {
     Some(parse(lexical, datatype)?.ok()?.canonical())
 }
@@ -899,7 +910,7 @@ mod tests {
         assert_eq!(is_well_formed("2023-02-29", DATE), Some(false));
         assert_eq!(is_well_formed("2024-02-29", DATE), Some(true));
         assert_eq!(is_well_formed("0000-02-29", DATE), Some(true));
-        assert_eq!(is_well_formed("-0000-01-01", DATE), Some(false));
+        assert_eq!(is_well_formed("-0000-01-01", DATE), Some(true));
         assert_eq!(is_well_formed("02024-01-01", DATE), Some(false));
         assert_eq!(
             is_well_formed("2024-01-01T00:00:00+14:01", DATE_TIME),
@@ -925,6 +936,89 @@ mod tests {
             compare(&v("2024-01-01", DATE), &t("2024-01-01T00:00:00")),
             None
         );
+    }
+
+    #[test]
+    fn the_year_zero_has_two_spellings() {
+        for (rest, datatype) in [
+            ("-01-01", DATE),
+            ("-02-29Z", DATE),
+            ("-02-29T12:00:00", DATE_TIME),
+            ("-12-31T23:59:59.5+09:00", DATE_TIME_STAMP),
+        ] {
+            let (plain, signed) = (format!("0000{rest}"), format!("-0000{rest}"));
+            assert_eq!(v(&signed, datatype), v(&plain, datatype));
+            assert_eq!(v(&signed, datatype).canonical(), plain);
+        }
+        assert_eq!(
+            v("-0001-12-31T24:00:00Z", DATE_TIME),
+            v("-0000-01-01T00:00:00Z", DATE_TIME)
+        );
+        for bad in ["-0000-02-30", "-00000-01-01", "-000-01-01", "--0000-01-01"] {
+            assert_eq!(is_well_formed(bad, DATE), Some(false), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_year_that_does_not_fit_is_a_limit_and_not_ill_typed() {
+        let (max, min) = (i64::MAX, i64::MIN);
+        for (text, canonical) in [
+            (
+                "999999999999999999-12-31T24:00:00Z".to_string(),
+                "1000000000000000000-01-01T00:00:00Z".to_string(),
+            ),
+            (
+                format!("{}-12-31T24:00:00Z", max - 1),
+                format!("{max}-01-01T00:00:00Z"),
+            ),
+            (
+                format!("{min}-12-31T24:00:00Z"),
+                format!("{}-01-01T00:00:00Z", min + 1),
+            ),
+            (
+                format!("{max}-12-31T23:59:59.9Z"),
+                format!("{max}-12-31T23:59:59.9Z"),
+            ),
+        ] {
+            let value = v(&text, DATE_TIME);
+            assert_eq!(value.canonical(), canonical);
+            assert_eq!(v(&canonical, DATE_TIME), value, "{text}");
+            assert_eq!(compare(&value, &value), Some(Ordering::Equal));
+        }
+        let (above, below) = ("9223372036854775808", "-9223372036854775809");
+        for (text, datatype) in [
+            (format!("{above}-02-29"), DATE), // a leap year
+            (format!("{below}-01-01Z"), DATE),
+            (format!("{above}-01-01T00:00:00"), DATE_TIME),
+            (format!("{below}-12-31T24:00:00Z"), DATE_TIME_STAMP),
+            (format!("{max}-12-31T24:00:00Z"), DATE_TIME),
+        ] {
+            let result = parse(&text, datatype).unwrap();
+            assert!(
+                matches!(result, Err(Error::LimitExceeded(_))),
+                "{text}: {result:?}"
+            );
+            assert_eq!(is_well_formed(&text, datatype), Some(true), "{text}");
+            assert_eq!(canonical_lexical(&text, datatype), None, "{text}");
+        }
+        for (text, datatype) in [
+            (format!("{above}-02-30"), DATE),
+            ("9223372036854775809-02-29".to_string(), DATE),
+            ("9223372036854775900-02-29".to_string(), DATE),
+            (format!("0{above}-01-01"), DATE),
+            (format!("{above}-01-01x"), DATE),
+            (format!("{above}-01-01T24:00:01Z"), DATE_TIME),
+            (format!("{above}-01-01T25:00:00Z"), DATE_TIME),
+            (format!("{above}-01-01T00:00:00"), DATE_TIME_STAMP),
+            (format!("{max}-12-31T24:00:00"), DATE_TIME_STAMP),
+        ] {
+            let result = parse(&text, datatype).unwrap();
+            assert!(
+                matches!(result, Err(Error::InvalidArgument(_))),
+                "{text}: {result:?}"
+            );
+            assert_eq!(is_well_formed(&text, datatype), Some(false), "{text}");
+        }
     }
 
     #[test]

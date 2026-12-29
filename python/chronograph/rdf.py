@@ -696,12 +696,15 @@ def _no_value(node_id: str, why: str) -> InvalidValueError:
     return InvalidValueError(f"{node_id} has no exact Python value: {why}")
 
 
+_YEAR = "the year is outside 1 to 9999"
+
+
 def _temporal(node_id: str, canonical: str, has_time: bool) -> datetime.date | datetime.datetime:
     m = _DATE_TIME.match(canonical)
     assert m is not None, canonical
     year, month, day, hour, minute, second, fraction, tz = m.groups()
     if not 1 <= int(year) <= 9999:
-        raise _no_value(node_id, "the year is outside 1 to 9999")
+        raise _no_value(node_id, _YEAR)
     if not has_time:
         if tz is not None:
             raise _no_value(node_id, "datetime.date has no time zone")
@@ -731,7 +734,10 @@ def value(node_id: str) -> NativeValue:
     if t.language is not None:
         return t.value
     assert t.datatype is not None
-    parsed = _rdf_xsd(t.value, t.datatype)
+    try:
+        parsed = _rdf_xsd(t.value, t.datatype)
+    except LimitExceededError:
+        raise _no_value(node_id, _YEAR) from None
     if parsed is None:
         raise _no_value(node_id, f"the datatype <{t.datatype}> is not supported")
     primitive, canonical, number = parsed
@@ -753,7 +759,7 @@ def is_well_formed(node_id: str) -> bool | None:
     """Whether a literal's lexical form is in the lexical space of its datatype (``sh:datatype``
     semantics): ``None`` for datatypes other than strings, ``xsd:boolean``, the numeric types,
     ``xsd:date``, ``xsd:dateTime`` and ``xsd:dateTimeStamp``; ``True`` for language-tagged
-    strings. :class:`~chronograph.InvalidValueError` for a non-literal."""
+    strings and for a year of any size. :class:`~chronograph.InvalidValueError` for a non-literal."""
     t = _literal_parts(node_id)
     if t.language is not None:
         return True
@@ -762,14 +768,16 @@ def is_well_formed(node_id: str) -> bool | None:
         supported = _rdf_xsd(t.value, t.datatype) is not None
     except InvalidValueError:
         return False
+    except LimitExceededError:
+        return True
     return True if supported else None
 
 
 def compare(a: str, b: str) -> Literal[-1, 0, 1] | None:
     """The order of two literals by value, as the XPath/SPARQL operators define it: ``-1``,
     ``0`` or ``1``, or ``None`` when they are incomparable (different kinds of values, NaN,
-    unsupported or ill-typed literals, language-tagged strings, a date with and one without a
-    time zone less than 14 hours apart). Numbers compare across types (``1`` equals
+    unsupported or ill-typed literals, language-tagged strings, years that do not fit in 64
+    bits, a date with and one without a time zone less than 14 hours apart). Numbers compare across types (``1`` equals
     ``1.0E0``)."""
     return _rdf_compare(a, b)
 

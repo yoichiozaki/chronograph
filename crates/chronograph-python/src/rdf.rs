@@ -643,7 +643,8 @@ fn _rdf_triple(subject: &str, predicate: &str, object: &str) -> PyResult<String>
 
 /// `(primitive datatype, canonical lexical form, value of a float or double)` of a literal of
 /// a supported datatype, `None` for other datatypes; `InvalidValueError` for an ill-typed
-/// literal. The float is exact (an `xsd:float` widened to a double).
+/// literal, `LimitExceededError` for a year that does not fit in 64 bits. The float is exact (an
+/// `xsd:float` widened to a double).
 #[pyfunction]
 fn _rdf_xsd(lexical: &str, datatype: &str) -> PyResult<Option<(String, String, Option<f64>)>> {
     match rdf::xsd::parse(lexical, datatype) {
