@@ -1035,7 +1035,8 @@ impl Validator {
     ///
     /// An update validates again the (shape, focus node) pairs whose targets or reads a
     /// changed triple touches, in either version. It rebuilds with the reason when
-    /// `rdfs:subClassOf` changes alter the subclasses of a class the shapes use, when a merge or
+    /// `rdfs:subClassOf` changes alter the subclasses of a class the shapes use or lead from a class
+    /// to an edge that is no triple, when a merge or
     /// another branch changes which blank nodes of the constraints the data shares, when a query can
     /// fail on the data (it may read an edge that is no triple, or make a triple term that is nested
     /// too deep), or when the search for those pairs takes more than half the work of a full
@@ -1190,6 +1191,17 @@ impl Validator {
                         "rdfs:subClassOf triples changed the subclasses of <{class}>, whose \
                          instances the shapes use"
                     ));
+                }
+            }
+            // Whether a node is an instance is found out upwards from its types. Such a walk can now
+            // come to an edge that is no triple, and only a full validation says whether one does.
+            // (What a reasoner entails needs no walk, and it has checked the edges.)
+            if let Source::Asserted(..) = target {
+                let sub = |ch: &&Change| !ch.gone && &*ch.p == vocab::RDFS_SUB_CLASS_OF;
+                new.above(changes.iter().filter(sub).map(|ch| ch.s.clone()));
+                if let Some(e) = new.data.check().err() {
+                    stats.work = old.work + new.work;
+                    return Some(e.to_string());
                 }
             }
         }

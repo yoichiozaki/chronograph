@@ -1907,6 +1907,50 @@ fn a_validation_fails_where_it_reads_an_edge_that_is_no_triple() {
     check_equal_to_fresh(&next, "after an edge that nobody reads");
 }
 
+/// The subject, the object and the key of an edge.
+type Edge<'a> = [&'a str; 3];
+
+#[test]
+fn a_class_check_fails_where_it_walks_up_to_an_edge_that_is_no_triple() {
+    let shapes = shapes("ex:S sh:targetNode ex:x ; sh:not [ sh:class ex:B ] .");
+    let kind = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
+    let under = "http://www.w3.org/2000/01/rdf-schema#subClassOf";
+    let [x, a, c, other] = ["x", "A", "C", "Other"].map(ex);
+    let build = |s: &Snapshot, policy| Validator::build_with(s, &shapes, policy, None);
+    // The wrong edges that are there before, the change, and whether a validation reads a wrong edge.
+    let cases: [(&[Edge], Edge, bool); 4] = [
+        (&[], [&a, "bad", under], true),
+        (&[[&c, "bad", under]], [&a, &c, under], true),
+        (&[], [&other, "bad", under], false),
+        (&[[&c, "bad", under]], [&other, &c, under], false),
+    ];
+    for policy in [UpdatePolicy::Dynamic, UpdatePolicy::Conservative] {
+        for (wrong, change, read) in cases {
+            let mut g = Graph::new_multi(true);
+            toggle(&mut g, [&x, &a, kind]);
+            wrong.iter().for_each(|edge| toggle(&mut g, *edge));
+            let v = build(&g.commit("before"), policy).unwrap();
+            toggle(&mut g, change);
+            let after = g.commit("after");
+            match (v.at(&after), build(&after, policy)) {
+                (Ok(moved), Ok(_)) => {
+                    assert!(!read, "{change:?}");
+                    check_equal_to_fresh(&moved, "a wrong edge that nothing reads");
+                    // It stays there, and costs later updates nothing.
+                    toggle(&mut g, [&x, &c, &ex("p")]);
+                    let next = moved.at(&g.commit("later")).unwrap();
+                    assert_eq!(next.mode(), UpdateMode::Incremental, "{:?}", next.stats());
+                }
+                (Err(moved), Err(new)) => {
+                    assert!(read, "{change:?}: {new}");
+                    assert_eq!(moved, new);
+                }
+                (moved, new) => panic!("{policy:?} {change:?}: {moved:?}, but a new one: {new:?}"),
+            }
+        }
+    }
+}
+
 /// Follows versions with random edges, some of them no triples, with a validator and a reasoner. Counts
 /// the versions on which each of them succeeds and fails.
 fn follow_versions(mut seed: u64, steps: usize) -> [[usize; 2]; 2] {
