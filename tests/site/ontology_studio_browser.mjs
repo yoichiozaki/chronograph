@@ -498,7 +498,7 @@ await browserChecks(page, async (t) => {
   const counted = [];
   for (const inferred of [false, true]) {
     await evaluate(`document.getElementById("export-inferred").checked = ${inferred}`);
-    for (const format of ["turtle", "trig", "ntriples", "nquads"]) {
+    for (const format of ["turtle", "trig", "ntriples", "nquads", "rdfxml", "jsonld"]) {
       await evaluate(`document.getElementById("export-format").value = "${format}"`);
       await click("run-export");
       (figures[inferred] ??= new Set()).add((await Promise.all(["triples written", inferred ? "triples kept, with the entailments" : "triples kept by the version", "provenance annotations", "triples marked inferred"].map(figure))).join(" "));
@@ -517,7 +517,7 @@ await browserChecks(page, async (t) => {
   })()`);
   check("every format shows the same figures", JSON.stringify([...figures.false, ...figures.true]) === JSON.stringify(expected), JSON.stringify([[...figures.false], [...figures.true], expected]));
   check("an export has as many triples as it says, a line for each", counted.length === 4 && counted.every(([said, lines]) => said === lines), JSON.stringify(counted));
-  const types = [".ttl text/turtle", ".trig application/trig", ".nt application/n-triples", ".nq application/n-quads"].map((file) => `${file};charset=utf-8`);
+  const types = [".ttl text/turtle", ".trig application/trig", ".nt application/n-triples", ".nq application/n-quads", ".rdf application/rdf+xml", ".jsonld application/ld+json"].map((file) => `${file};charset=utf-8`);
   check("a file has the ending and the media type of its format", JSON.stringify(files) === JSON.stringify([...types, ...types.map((file) => `-closure${file}`)]), files.join(", "));
   await show("history");
   const rows = await evaluate(`document.querySelector("#history table").tBodies[0].rows.length`);
@@ -707,4 +707,43 @@ await browserChecks(page, async (t) => {
     undone.push(await undoing());
   }
   check("a commit can be undone, and the undo, too", undone.every((x) => x.offered === x.contained && !x.hers && x.chosen === x.head) && undone[1].digest !== undone[0].digest && undone[2].digest === undone[0].digest && /^Undo: Undo: SPARQL update/.test(await status()) && (await alert()) === "", `${JSON.stringify(undone)} ${await status()} ${await alert()}`);
+
+  await show("repair");
+  await click("compute-repair");
+  await show("query");
+  await language("sparql");
+  const ask = "ASK { <urn:watch> <urn:p> <urn:o> }";
+  await fill("query-text", ask);
+  await click("watch");
+  await update("INSERT DATA { <urn:watch> <urn:p> <urn:o> }");
+  const stateBeforeStop = () => evaluate(`JSON.stringify([studio.order, [...studio.branches], studio.head().digest])`);
+  const confirmed = await stateBeforeStop();
+  await fill("query-text", "SELECT (COUNT(*) AS ?n) { ?a ?b ?c . ?d ?e ?f . ?g ?h ?i }");
+  await evaluate(`document.getElementById("run-query").click()`);
+  await until(`!document.getElementById("stop").hidden && document.getElementById("stop").dataset.running === "ask"`, "the worker started the large join");
+  await evaluate(`document.getElementById("stop").click()`);
+  await until(`document.getElementById("studio").getAttribute("aria-busy") === "false"`, "history replay");
+  check("stop restores the branches, versions, content and watch, without a late answer", (await status()).startsWith("Stopped") && confirmed === await stateBeforeStop() && await evaluate(`studio.watch.version === studio.head().version && !studio.result`), await alert());
+  await update("DELETE DATA { <urn:watch> <urn:p> <urn:o> }");
+  const watched = await cells("#query .wide");
+  check("ASK gains and loses the true row across a restart", watched.length === 2 && watched[0][3] === "true" && watched[1][4] === "true" && watched.every((r) => r[2]), JSON.stringify(watched));
+  await fill("query-text", ask);
+  await click("query-history");
+  await narrow("query spans");
+  await on("since-0");
+  await key("Enter");
+  check("a keyboard user can open the start of a span", await evaluate(`document.getElementById("version").value === studio.watch.feed[0].version`));
+  await click("run-query");
+  check("the answer there agrees with the span", await evaluate(`studio.result.rows[0][0] === true`));
+  await click("watch");
+  await show("export");
+  for (const [format, data] of [
+    ["jsonld", '{"@id":"urn:jsonld","urn:p":{"@id":"urn:o"}}'],
+    ["rdfxml", '<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:x="urn:"><rdf:Description rdf:about="urn:rdfxml"><x:p rdf:resource="urn:o"/></rdf:Description></rdf:RDF>'],
+  ]) {
+    await choose("import-format", format);
+    await fill("import-text", data);
+    await click("run-import");
+    check(`${format} adds a triple`, await evaluate(`studio.holds(studio.head().version, ["urn:${format}", "urn:p", "urn:o"])`), await alert());
+  }
 });

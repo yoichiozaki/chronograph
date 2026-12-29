@@ -28,6 +28,7 @@ const S = {
   merge: null,
   query: { backend: "cypher", example: 0, text: null, params: "{}", explained: null, exact: false }, // no text: that of the example
   exported: null,
+  importing: "",
   diff: null,
 };
 
@@ -934,7 +935,7 @@ function renderQuery(panel) {
   /** Another language or example: the answer on display is not its answer. */
   const choose = (chosen) => {
     studio.forget();
-    S.query = { ...S.query, ...chosen, explained: null };
+    S.query = { ...S.query, ...chosen, explained: null, history: null };
     render();
   };
   const watch = studio.watch;
@@ -947,7 +948,7 @@ function renderQuery(panel) {
   fill(
     panel,
     h("h2", { tabindex: "-1" }, "Query"),
-    h("p", {}, "Query the viewed version with SPARQL, Cypher or Datalog. SPARQL updates commit on the selected branch, a Cypher query can be watched as a standing query that follows the branch, and Datalog explains every fact it derives."),
+    h("p", {}, "Watch Cypher or SPARQL SELECT and ASK on a branch, or see their answers over time up to the viewed version. SPARQL updates commit on the selected branch. Datalog explains every fact it derives."),
     h(
       "div",
       { class: "box" },
@@ -981,19 +982,49 @@ function renderQuery(panel) {
             return `${committed(out)} · ${plural(out.update.operations, "operation")}, ${plural(out.update.deleted, "quad")} deleted, ${fmt(out.update.inserted)} inserted in ${ms(out.update.ms)}`;
           }), { id: "run-update" })
           : null,
-        backend.id === "cypher"
+        backend.id !== "datalog" ? button("Over time", () => act(() => {
+          const { text, params } = typed();
+          q.history = studio.queryHistory(backend.id, rec.version, text, params);
+          q.offset = 0;
+          return `${plural(q.history.spans.length, "span")} across ${plural(q.history.stats.versions, "version")}.`;
+        }), { id: "query-history" }) : null,
+        backend.id !== "datalog"
           ? watch
             ? button("Stop watching", () => act(() => { studio.stopWatch(); return "Stopped watching."; }), { id: "watch" })
             : button(`Watch on ${S.branch}`, () => act(() => {
               const { text, params } = typed();
-              const w = studio.startWatch(S.branch, text, params);
+              const w = studio.startWatch(S.branch, text, params, backend.id);
               return `Watching ${plural(w.index.rows, "row")} on ${S.branch}: every later commit there moves the standing query.`;
             }), { id: "watch" })
           : null,
       ),
     ),
+    q.history ? querySpans(q) : null,
     result ? queryResult(result) : null,
     watch || studio.stopped ? watchFeed(watch ?? studio.stopped) : null,
+  );
+}
+
+function querySpans(q) {
+  const { spans, columns, version, query, rdf } = q.history;
+  const open = (v, id) => button(v, () => act(() => {
+    S.version = v;
+    return `Viewing version ${v}.`;
+  }), { id, "aria-label": `View version ${v}` });
+  const page = (label, step) => button(label, () => {
+    q.offset += step;
+    render();
+  }, { id: `spans-${label}`, disabled: q.offset + step < 0 || q.offset + step >= spans.length });
+  return h("div", { class: "box" },
+    h("h3", {}, `Over time through version ${version}`),
+    h("pre", {}, query),
+    h("p", {}, "Each occurrence has a span. Open a version to run the query there. An empty solution (ASK true) is shown as true."),
+    spans.length ? wide(table("Answer spans", [...(columns.length ? columns : ["Answer"]), "Present from", "First absent"],
+      spans.slice(q.offset, q.offset + SHOWN).map(({ row, since, until }, i) => [
+        ...(row.length ? row.map((x) => h("span", { class: "literal mono" }, exactText(x, rdf))) : ["true"]),
+        open(since, `since-${i}`), until ? open(until, `until-${i}`) : `Still present at ${version}`,
+      ]))) : h("p", {}, "No rows in this history."),
+    spans.length > SHOWN ? h("div", { class: "row" }, page("Previous", -SHOWN), `${q.offset + 1}–${Math.min(q.offset + SHOWN, spans.length)} of ${spans.length}`, page("Next", SHOWN)) : null,
   );
 }
 
@@ -1033,16 +1064,17 @@ function queryResult(result) {
 }
 
 function watchFeed(w) {
-  const rows = (list, feed) => (list.length ? list.map((r) => h("div", {}, r.map((x, i) => [i ? " · " : "", cell(x, feed)]))) : "–");
+  const rows = (list, feed) => (list.length ? list.map((r) => h("div", {}, r.length ? r.map((x, i) => [i ? " · " : "", cell(x, feed)]) : "true")) : "–");
   return h(
     "div",
     { class: "box" },
     h("h3", {}, w.error ? `The query watched on ${w.branch} until version ${w.version}` : `Watched query on ${w.branch}`),
+    h("pre", {}, w.text),
     w.error
       ? h("p", { class: "small", id: "watch-ended" }, `It fails on the data of version ${w.at}: ${describeError(w.error)}`)
       : h("p", { class: "small" }, `Standing query at version ${w.version}: ${plural(w.index.rows, "row")}. Commit on ${w.branch} to see its change feed.`),
     w.feed.length
-      ? wide(table("Change feed", ["Version", "Commit", "Mode", "Added", "Removed", "Time"], w.feed.map((f) => [f.version, f.message, chip(f.mode, f.mode), rows(f.added, f), rows(f.removed, { ...f, version: f.from }), ms(f.ms)]), [5]))
+      ? wide(table("Change feed", ["Version", "Commit", "Mode", "Added", "Removed", "Time", "Reason for rebuild"], w.feed.map((f) => [f.version, f.message, chip(f.mode, f.mode), rows(f.added, f), rows(f.removed, { ...f, version: f.from }), ms(f.ms), f.stats.reason ?? "–"]), [5]))
       : null,
   );
 }
@@ -1070,6 +1102,16 @@ function renderExport(panel) {
         S.exported = { ...result, version: rec.version };
         return `${plural(result.triples, "triple")} written, ${fmt(result.data.length)} characters in ${ms(result.ms)}.`;
       }), { class: "act primary", id: "run-export" }),
+    ),
+    h("div", { class: "box" },
+      h("h3", {}, "Import RDF"),
+      h("label", { for: "import-text" }, "Paste a document to add to the branch head as one commit. Blank nodes are new."),
+      h("textarea", { id: "import-text", rows: "5", spellcheck: "false", oninput: (e) => { S.importing = e.target.value; } }, S.importing),
+      h("div", { class: "row" },
+        h("label", { for: "import-format" }, "Import format"),
+        choice("import-format", FORMATS.map((f) => [f.id, f.name]), "turtle"),
+        button(`Import on ${S.branch}`, () => act(() => committed(studio.importText(S.branch, $("import-text").value, $("import-format").value))), { id: "run-import" }),
+      ),
     ),
     out
       ? h(

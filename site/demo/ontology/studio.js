@@ -69,6 +69,8 @@ export const FORMATS = [
   { id: "trig", name: "TriG", ending: "trig", type: "application/trig" },
   { id: "ntriples", name: "N-Triples", ending: "nt", type: "application/n-triples" },
   { id: "nquads", name: "N-Quads", ending: "nq", type: "application/n-quads" },
+  { id: "rdfxml", name: "RDF/XML", ending: "rdf", type: "application/rdf+xml" },
+  { id: "jsonld", name: "JSON-LD", ending: "jsonld", type: "application/ld+json" },
 ];
 
 const clock = () => globalThis.performance.now();
@@ -1314,14 +1316,23 @@ RETURN id(t) AS triple, property, id(v) AS value ORDER BY triple, property, valu
     return this.cg.call("explain", { index: result.index, relation: result.relation, fact });
   }
 
-  /** Watches a Cypher query: a standing query on the head of `branch` that every later commit on
+  queryHistory(backend, version, query, params = {}) {
+    const snapshot = this.record(version).snapshot;
+    const rdf = backend === "sparql";
+    const history = this.cg.call(rdf ? "sparql_query_history" : "query_history", { snapshot, query, params, ...(!rdf && { typed: true }) });
+    return { ...history, version, query, rdf };
+  }
+
+  /** Watches a Cypher or SPARQL query: a standing query on the head of `branch` that every later commit on
    * the branch moves with index_at, recording the rows each commit adds and removes. It takes the
    * place of the query watched before. */
-  startWatch(branch, text, params = {}) {
+  startWatch(branch, text, params = {}, backend = "cypher") {
     const head = this.head(branch);
-    const index = this.cg.call("index", { snapshot: head.snapshot, kind: "standing_query", query: text, params, policy: "dynamic" });
+    const rdf = backend === "sparql";
+    const kind = rdf ? "standing_sparql" : "standing_query";
+    const index = this.cg.call("index", { snapshot: head.snapshot, kind, query: text, params, policy: "dynamic" });
     this.stopWatch();
-    this.watch = { branch, text, params, index, version: head.version, feed: [] };
+    this.watch = { branch, text, params, rdf, index, version: head.version, feed: [] };
     return this.watch;
   }
 
@@ -1347,9 +1358,9 @@ RETURN id(t) AS triple, property, id(v) AS value ORDER BY triple, property, valu
     let literals = [];
     try {
       // A row that is gone may name a node that is gone too.
-      literals = [...this.literalsIn(changes.added, rec.snapshot), ...this.literalsIn(changes.removed, this.record(w.version).snapshot)];
+      literals = [...this.literalsIn(changes.added, rec.snapshot, w.rdf), ...this.literalsIn(changes.removed, this.record(w.version).snapshot, w.rdf)];
     } catch {}
-    w.feed.push({ version: rec.version, from: w.version, message: rec.message, mode: moved.mode, stats: moved.stats, ms, ...changes, literals: new Set(literals) });
+    w.feed.push({ version: rec.version, from: w.version, message: rec.message, mode: moved.mode, stats: moved.stats, ms, ...changes, rdf: w.rdf, literals: new Set(literals) });
     this.cg.release([], [w.index.index]);
     w.index = moved;
     w.version = rec.version;
@@ -1361,7 +1372,14 @@ RETURN id(t) AS triple, property, id(v) AS value ORDER BY triple, property, valu
     this.stopped = null;
   }
 
-  // ------------------------------------------------------------ export
+  // ------------------------------------------------------------ import and export
+
+  importText(branch, data, format = "turtle") {
+    const parent = this.head(branch);
+    const message = `Import ${FORMATS.find((f) => f.id === format).name}`;
+    const summary = this.cg.call("rdf_append", { parent: parent.snapshot, data, format, message });
+    return this.adopt(summary, parent, { branch, kind: "import" });
+  }
 
   /** A version as RDF text, optionally with the reasoner's entailments, marked `attr:inferred`. The counts
    * are those of the text in any format (`TEXT_COUNTS`); `kept` is how many triples the version counts,
