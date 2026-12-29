@@ -9,7 +9,6 @@ import json
 import os
 import subprocess
 import sys
-import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -17,6 +16,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 import parallel_cargo_test
 import verify
+from _helpers import temporary_directory
 from parallel_cargo_test import Program, programs, run_all
 
 # Two of these end only if both run at the same time.
@@ -57,9 +57,7 @@ def artifact(directory: Path, target: str, kind: str, executable: str | None, *,
 
 class CargoTest(unittest.TestCase):
     def setUp(self) -> None:
-        directory = tempfile.TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
-        self.root = Path(directory.name).resolve()
+        self.root = temporary_directory(self).resolve()
 
     def script(self, name: str, *lines: str, code: int = 0) -> str:
         """An executable file that prints these lines and ends with this code."""

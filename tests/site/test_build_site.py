@@ -23,6 +23,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+import api_reference
 import build_site
 import decisions
 import third_party_notices
@@ -55,15 +56,20 @@ WINDOWS_RUSTDOC = {
 }
 
 
+def site_directory(tmp: Path) -> Path:
+    out = tmp / "site"
+    for data in ("demo/data.json", "demo/resilience/data.json"):
+        (out / data).parent.mkdir(parents=True, exist_ok=True)
+        (out / data).write_text("{}", encoding="utf-8")
+    return out
+
+
 class SiteBuild(unittest.TestCase):
     def setUp(self) -> None:
         (ROOT / "build").mkdir(exist_ok=True)
         self.tmp = Path(tempfile.mkdtemp(prefix="test-site-", dir=ROOT / "build"))
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
-        self.out = self.tmp / "site"
-        for data in ("demo/data.json", "demo/resilience/data.json"):
-            (self.out / data).parent.mkdir(parents=True, exist_ok=True)
-            (self.out / data).write_text("{}", encoding="utf-8")
+        self.out = site_directory(self.tmp)
         self.stale = self.out / "playground" / "chronograph.wasm"
         self.stale.parent.mkdir(parents=True)
         self.stale.write_bytes(b"\0asm\x01\0\0\0 engine of an earlier build")
@@ -78,6 +84,17 @@ class SiteBuild(unittest.TestCase):
         ):
             code = build_site.main(["--out", str(self.out)])
         return code, err.getvalue()
+
+    def test_links_preserve_uri_schemes_and_point_to_the_offline_home_page(self) -> None:
+        for uri in ("HTTPS://example.org/", "git+ssh://example.org/repo", "a1.b-c:value", "x:value"):
+            with self.subTest(uri=uri):
+                self.assertEqual(build_site.rewrite_link(uri, "README.md"), uri)
+                self.assertEqual(build_site.reference_link(uri), uri)
+        for target in (build_site.SITE, build_site.SITE + "/"):
+            with self.subTest(target=target):
+                self.assertEqual(build_site.rewrite_link(target, "README.md"), "index.html")
+                self.assertEqual(build_site.rewrite_link(target, "docs/library.md"), "../index.html")
+                self.assertEqual(build_site.reference_link(target), "../../index.html")
 
     def test_a_missing_engine_stops_the_build_before_it_writes(self) -> None:
         missing = self.tmp / "target" / "chronograph_wasm.wasm"
@@ -171,35 +188,36 @@ class SiteBuild(unittest.TestCase):
         self.assertIn('href="../demo/ontology/index.html"', doc)
 
     def test_the_resilience_lab_ships_with_everything_it_loads(self) -> None:
-        engine = self.tmp / "chronograph_wasm.wasm"
-        engine.write_bytes(ENGINE)
-        code, err = self.build(engine)
-        self.assertEqual(code, 0, err)
-        lab = self.out / "demo" / "resilience"
-        page = (lab / "index.html").read_text(encoding="utf-8")
-        self.assertNotRegex(page, r'<(script|link)[^>]+(src|href)="(https?:)?//')
+        lab, page = self.build_demo("resilience")
         self.assertRegex(page, r'<script type="module" src="app.js">')
-        for ref in set(re.findall(r'(?:href|src)="([^"#?]+)"', page)):
-            if not ref.startswith("https://github.com/"):
-                self.assertTrue((lab / ref).resolve().is_file(), ref)
-        imported = {"app.js"}
-        for module in ("app.js", "claims.js", "player.js", "report.js", "timeline.js"):
-            text = (lab / module).read_text(encoding="utf-8")
-            imported.update(re.findall(r'from "\./([^"]+)"', text))
-            self.assertNotRegex(text, r'(import|fetch)\s*\(?\s*["\']https?:')
-        self.assertEqual(imported, {"app.js", "claims.js", "player.js", "report.js", "timeline.js"})
+        imported = self.check_demo_modules(lab)
+        shared = {
+            "app.js",
+            "claims.js",
+            "components.js",
+            "map.js",
+            "playback.js",
+            "player.js",
+            "report.js",
+            "timeline.js",
+        }
+        tabs = {"annual.js", "engine.js", "events.js", "families.js", "history.js", "plan.js", "replay.js", "risk.js"}
+        self.assertEqual(imported, shared | tabs)
 
-    def test_constellation_ships_with_everything_it_loads(self) -> None:
+    def build_demo(self, name: str) -> tuple[Path, str]:
         engine = self.tmp / "chronograph_wasm.wasm"
         engine.write_bytes(ENGINE)
         code, err = self.build(engine)
         self.assertEqual(code, 0, err)
-        demo = self.out / "demo" / "constellation"
+        demo = self.out / "demo" / name
         page = (demo / "index.html").read_text(encoding="utf-8")
         self.assertNotRegex(page, r'<(script|link)[^>]+(src|href)="(https?:)?//')
         for ref in set(re.findall(r'(?:href|src)="([^"#?]+)"', page)):
             if not ref.startswith("https://github.com/"):
                 self.assertTrue((demo / ref).resolve().is_file(), ref)
+        return demo, page
+
+    def check_demo_modules(self, demo: Path) -> set[str]:
         # The modules reachable from the page and from its worker, and the files they fetch.
         found = {"app.js"}
         queue = ["app.js"]
@@ -212,6 +230,11 @@ class SiteBuild(unittest.TestCase):
             for target in re.findall(r'from "(\.\./[^"]+)"|engine: "(\.\./[^"]+)"|fetch\("([^"]+)"\)', text):
                 self.assertTrue((demo / "".join(target)).resolve().is_file(), "".join(target))
         self.assertEqual(found, {p.name for p in demo.glob("*.js")})
+        return found
+
+    def test_constellation_ships_with_everything_it_loads(self) -> None:
+        demo, page = self.build_demo("constellation")
+        self.check_demo_modules(demo)
         doc = (self.out / "docs" / "constellation.html").read_text(encoding="utf-8")
         self.assertIn('href="../demo/constellation/index.html"', doc)
         # The picture: in the README, on the documentation page, and on the cards of shared links.
@@ -278,10 +301,7 @@ class Pages(unittest.TestCase):
         (ROOT / "build").mkdir(exist_ok=True)
         tmp = Path(tempfile.mkdtemp(prefix="test-pages-", dir=ROOT / "build"))
         cls.addClassCleanup(shutil.rmtree, tmp, ignore_errors=True)
-        cls.out = tmp / "site"
-        for data in ("demo/data.json", "demo/resilience/data.json"):
-            (cls.out / data).parent.mkdir(parents=True, exist_ok=True)
-            (cls.out / data).write_text("{}", encoding="utf-8")
+        cls.out = site_directory(tmp)
         engine = tmp / "chronograph_wasm.wasm"
         engine.write_bytes(ENGINE)
         icon = f'<img src="{build_site.SITE}/assets/icon.svg">'
@@ -383,6 +403,19 @@ class Pages(unittest.TestCase):
             text,
         )
         self.assertIn("Snapshot.branch", named)
+
+    def test_member_links_lead_to_their_definitions(self) -> None:
+        modules = api_reference.collect()
+        for module in modules:
+            page = self.pages[api_reference.page_of(module.name)]
+            definitions = set(re.findall(r'<dt id="([^"]+)">', page))
+            links = api_reference.links_of(modules, module)
+            for entry in module.entries:
+                for member in entry.members:
+                    name = f"{entry.name}.{member.name}"
+                    anchor = api_reference.anchor(module.name, name)
+                    self.assertIn(anchor, definitions)
+                    self.assertEqual(links[name], f"#{anchor}")
 
     def test_the_reference_shows_signatures_with_method_and_cost(self) -> None:
         page = self.pages["docs/reference/algorithms.html"]
