@@ -52,14 +52,16 @@ def read(path: str, name: str | None = None, format: str | None = None) -> Docum
     return Document(name, data, found)
 
 
-def _graph(document: Document, base: str | None, root: cg.Snapshot | None = None) -> cg.Snapshot:
+def _graph(
+    document: Document, base: str | None, root: cg.Snapshot | None = None, *, for_git: bool = True
+) -> cg.Snapshot:
     """The graph in a document: a version of its own, or one that comes after ``root``, with which it can be
     compared and merged then."""
     try:
         if document.format != _SNAPSHOT:
             work = cg.Graph(directed=True, multigraph=True) if root is None else root.branch()
             # Git gives an empty file for one that is not there, which is no document in XML and JSON.
-            empty = not document.data.strip()
+            empty = for_git and not document.data.strip()
             reports: list[dict[str, str | int]] = []
             rdf.load_into(
                 work,
@@ -82,7 +84,7 @@ def _graph(document: Document, base: str | None, root: cg.Snapshot | None = None
             return own
         work = root.branch()
         work.apply_diff(cg.diff_by_content(root, own))
-        return work.commit(own.message)
+        return work.commit(own.message, timestamp=None if for_git else own.timestamp)
     except cg.ChronographError as exc:
         raise NoGraphError(f"{document.name}: {exc}") from exc
 
@@ -159,6 +161,18 @@ def diff(old: Document, new: Document, *, base: str | None = None) -> list[str]:
         raise cg.InvalidValueError(f"{old.name} and {new.name} are different kinds of graphs: only one holds RDF")
     known = prefixes(new, old, base=base)
     before, after = (set(_text(_graph(d, base), d.format, known)) for d in (old, new))
+    return _changes(before, after)
+
+
+def snapshot_text(graph: cg.Snapshot) -> list[str]:
+    return _text(graph, _SNAPSHOT, {})
+
+
+def snapshot_diff(old: cg.Snapshot, new: cg.Snapshot) -> list[str]:
+    return _changes(set(snapshot_text(old)), set(snapshot_text(new)))
+
+
+def _changes(before: set[str], after: set[str]) -> list[str]:
     changes = [(line, "-") for line in before - after] + [(line, "+") for line in after - before]
     return [f"{sign} {line}" for line, sign in sorted(changes)]
 
