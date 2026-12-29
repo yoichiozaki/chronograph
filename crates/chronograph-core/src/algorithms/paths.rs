@@ -8,6 +8,7 @@
 
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, BinaryHeap, HashSet, VecDeque};
+use std::sync::Arc;
 
 use super::components::{Pairs, check_pairs, path_ids};
 use super::frozen::{Frozen, NONE};
@@ -365,6 +366,79 @@ pub fn astar_path(
     Ok(None)
 }
 
+type SearchRow<T> = dyn Fn(&Frozen, usize, &mut Pairs) -> Result<NodeMap<T>> + Send;
+
+/// Rows of an all-pairs search in source ID order. Each step searches one source and
+/// checks memory for that row only. The caller decides how many rows to keep.
+pub struct PathRows<T> {
+    g: Frozen,
+    next: usize,
+    search: Box<SearchRow<T>>,
+}
+
+impl<T> std::fmt::Debug for PathRows<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PathRows")
+            .field("remaining", &(self.g.n() - self.next))
+            .finish_non_exhaustive()
+    }
+}
+
+impl<T> Iterator for PathRows<T> {
+    type Item = Result<(Arc<str>, NodeMap<T>)>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let s = self.next;
+        if s == self.g.n() {
+            return None;
+        }
+        self.next += 1;
+        Some((self.search)(&self.g, s, &mut Pairs::default()).map(|row| (self.g.id(s), row)))
+    }
+}
+
+impl<T: Send + 'static> PathRows<T> {
+    pub(super) fn new(
+        g: Frozen,
+        search: impl Fn(&Frozen, usize, &mut Pairs) -> Result<NodeMap<T>> + Send + 'static,
+    ) -> Self {
+        Self {
+            g,
+            next: 0,
+            search: Box::new(search),
+        }
+    }
+
+    /// Compute a block of rows, independently of the iterator's position. Each distinct
+    /// source is searched once, in ID order. Memory is checked for the whole block.
+    pub fn collect_sources(&self, sources: &[&str]) -> Result<NodeMap<NodeMap<T>>> {
+        let indices = sources
+            .iter()
+            .map(|id| self.g.index(id))
+            .collect::<Result<BTreeSet<_>>>()?;
+        self.collect_rows(indices)
+    }
+
+    pub(super) fn collect_all(self, check: bool) -> Result<NodeMap<NodeMap<T>>> {
+        if check {
+            check_pairs::<T>(&self.g)?;
+        }
+        self.collect_rows(0..self.g.n())
+    }
+
+    fn collect_rows(
+        &self,
+        indices: impl IntoIterator<Item = usize>,
+    ) -> Result<NodeMap<NodeMap<T>>> {
+        let mut pairs = Pairs::default();
+        let mut out = Large::new(NodeMap::new());
+        for s in indices {
+            out.insert(self.g.id(s), (self.search)(&self.g, s, &mut pairs)?);
+        }
+        Ok(out.into_inner())
+    }
+}
+
 /// Distances between every ordered pair of nodes that are connected by a path (one search per
 /// source: `O(n (m + n) log n)`, `O(n (n + m))` unweighted), up to `cutoff`.
 pub fn all_pairs_shortest_path_length(
@@ -372,24 +446,25 @@ pub fn all_pairs_shortest_path_length(
     weighted: bool,
     cutoff: Option<u128>,
 ) -> Result<NodeMap<NodeMap<u128>>> {
-    let g = snapshot.frozen();
-    if cutoff.is_none() {
-        check_pairs::<u128>(&g)?;
-    }
-    let mut pairs = Pairs::default();
-    let mut out = Large::new(NodeMap::new());
-    for s in 0..g.n() {
-        let tree = search(&g, &[s], weighted, false, cutoff, None);
+    all_pairs_shortest_path_length_rows(snapshot, weighted, cutoff).collect_all(cutoff.is_none())
+}
+
+/// [`all_pairs_shortest_path_length`] one source at a time.
+pub fn all_pairs_shortest_path_length_rows(
+    snapshot: &Snapshot,
+    weighted: bool,
+    cutoff: Option<u128>,
+) -> PathRows<u128> {
+    PathRows::new(snapshot.frozen(), move |g, s, pairs| {
+        let tree = search(g, &[s], weighted, false, cutoff, None);
         pairs.add_row::<u128>(tree.dist.iter().filter(|&&d| d != INF).count(), 0)?;
-        let row = to_map(
-            &g,
+        Ok(to_map(
+            g,
             (0..g.n())
                 .filter(|&v| tree.dist[v] != INF)
                 .map(|v| (v, tree.dist[v])),
-        );
-        out.insert(g.id(s), row);
-    }
-    Ok(out.into_inner())
+        ))
+    })
 }
 
 /// One shortest path between every ordered pair of connected nodes, up to `cutoff`.
@@ -399,27 +474,28 @@ pub fn all_pairs_shortest_path(
     weighted: bool,
     cutoff: Option<u128>,
 ) -> Result<NodeMap<NodeMap<Path>>> {
-    let g = snapshot.frozen();
-    if cutoff.is_none() {
-        check_pairs::<Path>(&g)?;
-    }
-    let mut pairs = Pairs::default();
-    let mut out = Large::new(NodeMap::new());
-    for s in 0..g.n() {
-        let tree = search(&g, &[s], weighted, false, cutoff, None);
+    all_pairs_shortest_path_rows(snapshot, weighted, cutoff).collect_all(cutoff.is_none())
+}
+
+/// [`all_pairs_shortest_path`] one source at a time.
+pub fn all_pairs_shortest_path_rows(
+    snapshot: &Snapshot,
+    weighted: bool,
+    cutoff: Option<u128>,
+) -> PathRows<Path> {
+    PathRows::new(snapshot.frozen(), move |g, s, pairs| {
+        let tree = search(g, &[s], weighted, false, cutoff, None);
         pairs.add_row::<Path>(
             tree.dist.iter().filter(|&&d| d != INF).count(),
             path_ids(&tree.pred, |v| tree.dist[v] != INF),
         )?;
-        let row = to_map(
-            &g,
+        Ok(to_map(
+            g,
             (0..g.n())
                 .filter(|&v| tree.dist[v] != INF)
-                .map(|v| (v, ids_path(&g, &tree.path(v)))),
-        );
-        out.insert(g.id(s), row);
-    }
-    Ok(out.into_inner())
+                .map(|v| (v, ids_path(g, &tree.path(v)))),
+        ))
+    })
 }
 
 /// All-pairs distances by the Floyd–Warshall recurrence on a dense matrix: `O(n^3)` time,
@@ -1119,6 +1195,44 @@ mod tests {
             needs_what_it_holds(|| all_pairs_bellman_ford_path_length(s, "cost"), |_| 0);
             needs_what_it_holds(|| johnson(s, "cost"), Vec::len);
         }
+    }
+
+    #[test]
+    fn all_pairs_rows_charge_only_the_rows_kept() {
+        use super::super::{
+            all_pairs_bellman_ford_path_length_rows, all_pairs_dijkstra_path_length_rows,
+            johnson_rows,
+        };
+
+        let s = snapshot(false, &[], &[("a", "b", 1), ("b", "c", 1)]);
+        let distances = floyd_warshall(&s, true).unwrap();
+        let paths = all_pairs_shortest_path(&s, true, None).unwrap();
+        let costs = all_pairs_dijkstra_path_length(&s, "cost", None).unwrap();
+        // Enough for the longest row of paths, but not even two such rows.
+        MEMORY.set(held(
+            &NodeMap::from([(s.frozen().id(0), paths["a"].clone())]),
+            Vec::len,
+        ));
+        let lengths =
+            all_pairs_shortest_path_length_rows(&s, true, None).collect::<Result<NodeMap<_>>>();
+        let routes = all_pairs_shortest_path_rows(&s, true, None).collect::<Result<NodeMap<_>>>();
+        let block = all_pairs_shortest_path_rows(&s, true, None).collect_sources(&["a", "c"]);
+        let dijkstra = all_pairs_dijkstra_path_length_rows(&s, "cost", None)
+            .unwrap()
+            .collect::<Result<NodeMap<_>>>();
+        let bellman = all_pairs_bellman_ford_path_length_rows(&s, "cost")
+            .unwrap()
+            .collect::<Result<NodeMap<_>>>();
+        let reweighted = johnson_rows(&s, "cost")
+            .unwrap()
+            .collect::<Result<NodeMap<_>>>();
+        MEMORY.set(u128::MAX);
+        assert_eq!(lengths.unwrap(), distances);
+        assert_eq!(routes.unwrap(), paths);
+        assert!(matches!(block, Err(Error::LimitExceeded(_))));
+        assert_eq!(dijkstra.unwrap(), costs);
+        assert_eq!(bellman.unwrap(), costs);
+        assert_eq!(reweighted.unwrap(), paths);
     }
 
     /// All-pairs distances by Floyd–Warshall (`None` if unreachable).

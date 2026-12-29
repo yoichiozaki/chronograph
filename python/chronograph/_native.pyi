@@ -1903,10 +1903,18 @@ def astar_path_length(
     weighted: bool = True,
 ) -> int | None: ...
 def all_pairs_shortest_path_length(
-    snapshot: Snapshot, *, weighted: bool = True, cutoff: SupportsIndex | None = None
+    snapshot: Snapshot,
+    *,
+    weighted: bool = True,
+    cutoff: SupportsIndex | None = None,
+    sources: Iterable[str] | None = None,
 ) -> dict[str, dict[str, int]]: ...
 def all_pairs_shortest_path(
-    snapshot: Snapshot, *, weighted: bool = True, cutoff: SupportsIndex | None = None
+    snapshot: Snapshot,
+    *,
+    weighted: bool = True,
+    cutoff: SupportsIndex | None = None,
+    sources: Iterable[str] | None = None,
 ) -> dict[str, dict[str, Path]]: ...
 def floyd_warshall(snapshot: Snapshot, *, weighted: bool = True) -> dict[str, dict[str, int]]: ...
 def all_shortest_paths(
@@ -1929,7 +1937,11 @@ def multi_source_dijkstra_path_length(
     snapshot: Snapshot, sources: Iterable[str], *, weight: str = "weight", cutoff: FloatInput | None = None
 ) -> dict[str, float]: ...
 def all_pairs_dijkstra_path_length(
-    snapshot: Snapshot, *, weight: str = "weight", cutoff: FloatInput | None = None
+    snapshot: Snapshot,
+    *,
+    weight: str = "weight",
+    cutoff: FloatInput | None = None,
+    sources: Iterable[str] | None = None,
 ) -> dict[str, dict[str, float]]: ...
 def bellman_ford_path(snapshot: Snapshot, source: str, target: str, *, weight: str = "weight") -> Path | None: ...
 def bellman_ford_path_length(
@@ -1942,11 +1954,13 @@ def single_source_bellman_ford_path_length(
     snapshot: Snapshot, source: str, *, weight: str = "weight"
 ) -> dict[str, float]: ...
 def all_pairs_bellman_ford_path_length(
-    snapshot: Snapshot, *, weight: str = "weight"
+    snapshot: Snapshot, *, weight: str = "weight", sources: Iterable[str] | None = None
 ) -> dict[str, dict[str, float]]: ...
 def negative_edge_cycle(snapshot: Snapshot, *, weight: str = "weight") -> bool: ...
 def find_negative_cycle(snapshot: Snapshot, source: str, *, weight: str = "weight") -> Path | None: ...
-def johnson(snapshot: Snapshot, *, weight: str = "weight") -> dict[str, dict[str, Path]]: ...
+def johnson(
+    snapshot: Snapshot, *, weight: str = "weight", sources: Iterable[str] | None = None
+) -> dict[str, dict[str, Path]]: ...
 def minimum_spanning_edges(snapshot: Snapshot, *, weight: str = "weight") -> list[tuple[str, str, float]]: ...
 def maximum_spanning_edges(snapshot: Snapshot, *, weight: str = "weight") -> list[tuple[str, str, float]]: ...
 
